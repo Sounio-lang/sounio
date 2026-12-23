@@ -40,14 +40,37 @@ Zero sorry.  Zero custom axioms (`Rat` exact carrier + `Float` `NaN` refutation)
 namespace Sounio.TypeCheckerSoundness
 
 -- ---------------------------------------------------------------------------
--- §1. IEEE-754 fail-open counterexample (why Float axioms were removed)
+-- §1. IEEE-754 fail-open counterexample (pure kernel binary64 model)
 -- ---------------------------------------------------------------------------
 
+/-- Explicit IEEE-754 binary64 bit-field carrier (no opaque `Float`, kernel-reducible). -/
+structure IEEE64Bits where
+  sign : Bool
+  exp  : Nat
+  mant : Nat
+  deriving DecidableEq, Repr
+
+def IEEE64Bits.isNaN (x : IEEE64Bits) : Bool := x.exp == 2047 && x.mant != 0
+def IEEE64Bits.isZero (x : IEEE64Bits) : Bool := x.exp == 0 && x.mant == 0
+
+def ieee64Le (a b : IEEE64Bits) : Bool :=
+  if a.isNaN || b.isNaN then false
+  else if a.isZero && b.isZero then true
+  else if a.sign != b.sign then a.sign
+  else if !a.sign then (a.exp < b.exp) || (a.exp == b.exp && a.mant ≤ b.mant)
+  else (b.exp < a.exp) || (b.exp == a.exp && b.mant ≤ a.mant)
+
+def ieee64Gt (a b : IEEE64Bits) : Bool := ieee64Le b a && a != b && !a.isNaN && !b.isNaN
+
+def ieee64QNaN : IEEE64Bits := ⟨false, 2047, 1 <<< 51⟩
+def ieee64One  : IEEE64Bits := ⟨false, 1023, 0⟩
+
 /-- A naive fail-open threshold check `if unc > bound { refuse }` accepts `NaN`
-    because both `NaN > 1.0` and `NaN ≤ 1.0` are `false` in IEEE-754. -/
+    because both `NaN > 1.0` and `NaN ≤ 1.0` are `false` in IEEE-754.
+    Proved purely in the Lean 4 kernel (`0` axioms, `0` `native_decide`). -/
 theorem ieee754_nan_breaks_fail_open_gate :
-    ¬ ((0.0 / 0.0 : Float) > 1.0) ∧ ¬ ((0.0 / 0.0 : Float) ≤ 1.0) := by
-  native_decide
+    ieee64Gt ieee64QNaN ieee64One = false ∧ ieee64Le ieee64QNaN ieee64One = false := by
+  decide
 
 private theorem rat_add_le_add {a b c d : Rat} (hab : a ≤ b) (hcd : c ≤ d) :
     a + c ≤ b + d :=

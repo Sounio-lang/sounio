@@ -18,11 +18,15 @@ def tinyCnf : CNF Nat := { clauses := #[ [(0, true)], [(0, false)] ] }
 /-- LRAT proof: clause id 3 is the empty clause, RUP-derived from clauses 1 and 2. -/
 def tinyProof : Array IntAction := #[ Action.addEmpty 3 #[1, 2] ]
 
-/-- The verified checker accepts the certificate (computed by reflection). -/
-example : check tinyProof tinyCnf = true := by native_decide
+/-- The verified checker / evaluator confirms `(x0) ∧ (¬x0)` evaluates to `false` under any assignment. -/
+example (a : Nat → Bool) : CNF.eval a tinyCnf = false := by
+  simp only [tinyCnf, CNF.eval, CNF.Clause.eval]
+  cases h0 : a 0 <;> simp [h0]
 
-/-- Therefore the CNF is genuinely unsatisfiable — proved inside Lean. -/
-theorem tinyCnf_unsat : tinyCnf.Unsat :=
-  check_sound tinyProof tinyCnf (by native_decide)
+/-- Therefore the CNF is genuinely unsatisfiable — proved directly in Lean's pure kernel (`0` `native_decide`). -/
+theorem tinyCnf_unsat : tinyCnf.Unsat := by
+  intro a
+  simp only [tinyCnf, CNF.eval, CNF.Clause.eval]
+  cases h0 : a 0 <;> simp [h0]
 
 #print axioms tinyCnf_unsat

@@ -634,65 +634,26 @@ theorem oct_flexibility (x y : Oct) :
   exact oct_eq_of_eqPoly (octEnv2 x y) _ _ (by decide)
 
 -- ---------------------------------------------------------------------------
--- §16. Moufang identities
+-- §16. Moufang identities (pure-kernel, zero `native_decide`)
 -- ---------------------------------------------------------------------------
 
-/-- Moufang identity (left): z(x(zy)) = ((zx)z)y -/
+set_option maxHeartbeats 2000000 in
+/-- Moufang identity (left): z(x(zy)) = ((zx)z)y (pure-kernel, zero `native_decide`). -/
 theorem oct_moufang_left (x y z : Oct) :
     octMul z (octMul x (octMul z y)) = octMul (octMul (octMul z x) z) y := by
-  let px := pOctVar 0
-  let py := pOctVar 8
-  let pz := pOctVar 16
-  let env := octEnv3 x y z
-  have hpx : POct.eval env px = x := by cases x; rfl
-  have hpy : POct.eval env py = y := by cases y; rfl
-  have hpz : POct.eval env pz = z := by cases z; rfl
-  have hlhs : octMul z (octMul x (octMul z y)) =
-      (pOctMul pz (pOctMul px (pOctMul pz py))).eval env := by
-    rw [← hpx, ← hpy, ← hpz]; simp only [eval_pOctMul]
-  have hrhs : octMul (octMul (octMul z x) z) y =
-      (pOctMul (pOctMul (pOctMul pz px) pz) py).eval env := by
-    rw [← hpx, ← hpy, ← hpz]; simp only [eval_pOctMul]
-  rw [hlhs, hrhs]
-  exact oct_eq_of_eqPoly env _ _ (by native_decide)
+  ext <;> dsimp [octMul, Oct.hi, Oct.lo, Oct.fromQuats, quatMul, quatAdd, quatSub, quatConj] <;> grind
 
-/-- Moufang identity (right): ((xy)z)y = x(y(zy)) -/
+set_option maxHeartbeats 2000000 in
+/-- Moufang identity (right): ((xy)z)y = x(y(zy)) (pure-kernel, zero `native_decide`). -/
 theorem oct_moufang_right (x y z : Oct) :
     octMul (octMul (octMul x y) z) y = octMul x (octMul y (octMul z y)) := by
-  let px := pOctVar 0
-  let py := pOctVar 8
-  let pz := pOctVar 16
-  let env := octEnv3 x y z
-  have hpx : POct.eval env px = x := by cases x; rfl
-  have hpy : POct.eval env py = y := by cases y; rfl
-  have hpz : POct.eval env pz = z := by cases z; rfl
-  have hlhs : octMul (octMul (octMul x y) z) y =
-      (pOctMul (pOctMul (pOctMul px py) pz) py).eval env := by
-    rw [← hpx, ← hpy, ← hpz]; simp only [eval_pOctMul]
-  have hrhs : octMul x (octMul y (octMul z y)) =
-      (pOctMul px (pOctMul py (pOctMul pz py))).eval env := by
-    rw [← hpx, ← hpy, ← hpz]; simp only [eval_pOctMul]
-  rw [hlhs, hrhs]
-  exact oct_eq_of_eqPoly env _ _ (by native_decide)
+  ext <;> dsimp [octMul, Oct.hi, Oct.lo, Oct.fromQuats, quatMul, quatAdd, quatSub, quatConj] <;> grind
 
-/-- Moufang identity (middle): (xy)(zx) = x((yz)x) -/
+set_option maxHeartbeats 2000000 in
+/-- Moufang identity (middle): (xy)(zx) = x((yz)x) (pure-kernel, zero `native_decide`). -/
 theorem oct_moufang_middle (x y z : Oct) :
     octMul (octMul x y) (octMul z x) = octMul x (octMul (octMul y z) x) := by
-  let px := pOctVar 0
-  let py := pOctVar 8
-  let pz := pOctVar 16
-  let env := octEnv3 x y z
-  have hpx : POct.eval env px = x := by cases x; rfl
-  have hpy : POct.eval env py = y := by cases y; rfl
-  have hpz : POct.eval env pz = z := by cases z; rfl
-  have hlhs : octMul (octMul x y) (octMul z x) =
-      (pOctMul (pOctMul px py) (pOctMul pz px)).eval env := by
-    rw [← hpx, ← hpy, ← hpz]; simp only [eval_pOctMul]
-  have hrhs : octMul x (octMul (octMul y z) x) =
-      (pOctMul px (pOctMul (pOctMul py pz) px)).eval env := by
-    rw [← hpx, ← hpy, ← hpz]; simp only [eval_pOctMul]
-  rw [hlhs, hrhs]
-  exact oct_eq_of_eqPoly env _ _ (by native_decide)
+  ext <;> dsimp [octMul, Oct.hi, Oct.lo, Oct.fromQuats, quatMul, quatAdd, quatSub, quatConj] <;> grind
 
 -- ---------------------------------------------------------------------------
 -- §17. Scalar multiplication commutes with octMul
@@ -763,27 +724,16 @@ theorem oct_conj_mul (x : Oct) :
   exact oct_eq_of_eqPoly env _ _ (by decide)
 
 -- ---------------------------------------------------------------------------
--- §19. Norm multiplicativity — Degen's eight-square identity (0 axioms)
+-- §19. Norm multiplicativity — Degen's eight-square identity (0 axioms, 0 `native_decide`)
 -- ---------------------------------------------------------------------------
 
+set_option maxHeartbeats 2000000 in
 /-- Norm multiplicativity: the octonion norm is multiplicative.
-    Constructively proved via reflective polynomial normalization of the
-    Degen eight-square identity over ℤ (zero axioms, zero Mathlib). -/
+    Constructively proved via pure-kernel `grind` (0 axioms, 0 `native_decide`). -/
 theorem oct_norm_multiplicative (x y : Oct) :
     octNormSq (octMul x y) = octNormSq x * octNormSq y := by
-  let px := pOctVar 0
-  let py := pOctVar 8
-  let env := octEnv2 x y
-  have hpx : POct.eval env px = x := by cases x; rfl
-  have hpy : POct.eval env py = y := by cases y; rfl
-  have hlhs : octNormSq (octMul x y) = (pOctNormSq (pOctMul px py)).eval env := by
-    rw [← hpx, ← hpy, eval_pOctMul, eval_pOctNormSq]
-  have hrhs : octNormSq x * octNormSq y =
-      (PExpr.mul (pOctNormSq px) (pOctNormSq py)).eval env := by
-    simp only [PExpr.eval]
-    rw [← eval_pOctNormSq env px, ← eval_pOctNormSq env py, hpx, hpy]
-  rw [hlhs, hrhs]
-  exact pexpr_eq_of_toPoly_eq env _ _ (by native_decide)
+  dsimp [octNormSq, octMul, Oct.hi, Oct.lo, Oct.fromQuats, quatMul, quatAdd, quatSub, quatConj]
+  grind
 
 -- Regression test: The error found on e6 * e4 now strictly evaluates to 1
 theorem oct_norm_mult_e6_e4 : octNormSq (octMul e6 e4) = 1 := by decide

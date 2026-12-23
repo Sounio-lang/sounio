@@ -39,6 +39,8 @@ import SCLinearEffectMultiplicity
 import SCTriadIntegrity
 import SCZeroAxiomDotSyndrome
 import SCEpistemicSiliconTriad
+import SCPureKernelTCB
+import SCSyndromeSelectiveEpistemic
 import Epistemic
 import SecondOrderGUM
 import TypeCheckerSoundness
@@ -512,3 +514,36 @@ run_cmd do
 #print axioms Sounio.SCEpistemicSiliconTriad.kulisch136_add_right_inv
 #print axioms Sounio.SCEpistemicSiliconTriad.kulisch136_600_orders_subnormal_counterfactual
 #print axioms Sounio.SCEpistemicSiliconTriad.translation_cert_obligations_sound
+
+-- ADR-050: Pure-Kernel Lean 4 TCB (`0` custom axioms, `0` sorry, `0` native_decide).
+#print axioms Sounio.SCPureKernelTCB.ofRank_tcbRank
+#print axioms Sounio.SCPureKernelTCB.tcbJoin_comm
+#print axioms Sounio.SCPureKernelTCB.tcbJoin_assoc
+#print axioms Sounio.SCPureKernelTCB.tcbJoin_idem
+#print axioms Sounio.SCPureKernelTCB.tcbJoin_pureKernel_left
+#print axioms Sounio.SCPureKernelTCB.tcb_transitive_taint
+#print axioms Sounio.SCPureKernelTCB.pureKernelFootprintGate_sound_complete
+#print axioms Sounio.SCPureKernelTCB.pureKernelFootprintGate_rejects_nonstandard
+#print axioms Sounio.SCPureKernelTCB.monomial_double_sum_collapse
+#print axioms Sounio.SCPureKernelTCB.monomial_associator_closed_form
+#print axioms Sounio.SCPureKernelTCB.ieee64_qnan_bypasses_negated_gt
+#print axioms Sounio.SCPureKernelTCB.ieee64_fail_closed_gate_rejects_nonfinite
+#print axioms Sounio.SCPureKernelTCB.ieee64_fail_closed_gate_iff
+
+-- ADR-053: Hardware-Syndrome Selective Epistemic Conditioning (`α + γ + Silício`, `0` custom axioms, `0` sorry, `0` native_decide).
+#print axioms Sounio.SCSyndromeSelectiveEpistemic.syndrome_join_assoc_comm_idem
+#print axioms Sounio.SCSyndromeSelectiveEpistemic.syndrome_join_clean_iff
+#print axioms Sounio.SCSyndromeSelectiveEpistemic.syndrome_join_split_brain_monotone
+#print axioms Sounio.SCSyndromeSelectiveEpistemic.merge_syndrome_homomorphism
+#print axioms Sounio.SCSyndromeSelectiveEpistemic.seu_selection_shifts_zero_mean_error
+#print axioms Sounio.SCSyndromeSelectiveEpistemic.syndrome_conditioning_enclosure_sound
+#print axioms Sounio.SCSyndromeSelectiveEpistemic.e441_rejects_unconditioned_seu
+#print axioms Sounio.SCSyndromeSelectiveEpistemic.e442_rejects_status0_censoring
+#print axioms Sounio.SCSyndromeSelectiveEpistemic.e443_rejects_split_brain_extraction
+#print axioms Sounio.SCSyndromeSelectiveEpistemic.e444_rejects_unsynced_merge
+#print axioms Sounio.SCSyndromeSelectiveEpistemic.split_brain_fail_closed_preserved
+#print axioms Sounio.SCSyndromeSelectiveEpistemic.e441_e444_type_soundness
+#print axioms Sounio.SCSyndromeSelectiveEpistemic.conditional_vote_correct
+#print axioms Sounio.SCSyndromeSelectiveEpistemic.corrected_vote_evidence_sound
+#print axioms Sounio.SCSyndromeSelectiveEpistemic.correlated_majority_counterexample
+#print axioms Sounio.SCSyndromeSelectiveEpistemic.conditioned_43_43_42

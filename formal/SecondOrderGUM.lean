@@ -313,7 +313,7 @@ theorem second_order_dominates_first_order_rat
   have htrace : (0 : Rat) ≤ traceTerm h (sigmaFactor l) := by
     rw [traceTerm_eq_sum_sq h l h_sym]
     exact sum8x8_nonneg_rat (fun r s => rat_sq_nonneg (projectedHess h l r s))
-  have half_nonneg : (0 : Rat) ≤ (1 / 2 : Rat) := by native_decide
+  have half_nonneg : (0 : Rat) ≤ (1 / 2 : Rat) := by grind
   have hprod : (0 : Rat) ≤ (1 / 2 : Rat) * traceTerm h (sigmaFactor l) :=
     Rat.mul_nonneg half_nonneg htrace
   simpa [Rat.add_zero] using

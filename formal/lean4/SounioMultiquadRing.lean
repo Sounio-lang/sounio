@@ -94,22 +94,22 @@ theorem qmulTerm_symm (x y : QF) (i idx : Nat) :
 theorem perm_range_xor (idx : Nat) (hidx : idx < 16) :
     (List.range 16).map (fun i => i ^^^ idx) ~ List.range 16 := by
   match idx with
-  | 0 => native_decide
-  | 1 => native_decide
-  | 2 => native_decide
-  | 3 => native_decide
-  | 4 => native_decide
-  | 5 => native_decide
-  | 6 => native_decide
-  | 7 => native_decide
-  | 8 => native_decide
-  | 9 => native_decide
-  | 10 => native_decide
-  | 11 => native_decide
-  | 12 => native_decide
-  | 13 => native_decide
-  | 14 => native_decide
-  | 15 => native_decide
+  | 0 => decide
+  | 1 => decide
+  | 2 => decide
+  | 3 => decide
+  | 4 => decide
+  | 5 => decide
+  | 6 => decide
+  | 7 => decide
+  | 8 => decide
+  | 9 => decide
+  | 10 => decide
+  | 11 => decide
+  | 12 => decide
+  | 13 => decide
+  | 14 => decide
+  | 15 => decide
   | idx + 16 => omega
 
 theorem foldl_add_pointwise {α} (l : List α) (f g : α → Int) (init : Int)
@@ -209,22 +209,22 @@ def scaleC (c : Int) (x : QF) : QF := (x.1.map (· * c), x.2)
 theorem basis_mul_law :
     ∀ i ∈ List.range 16, ∀ j ∈ List.range 16,
       qmul (basis i) (basis j) = scaleC (bcoeff (Nat.land i j)) (basis (Nat.xor i j)) := by
-  native_decide
+  decide
 
 /-- `√3 · √3 = 3`  (basis 1, shared prime 3, mask 1⊕1 = 0 ⇒ rational). -/
-theorem sqrt3_sq  : qmul (basis 1) (basis 1) = scaleC 3 (basis 0) := by native_decide
+theorem sqrt3_sq  : qmul (basis 1) (basis 1) = scaleC 3 (basis 0) := by decide
 /-- `√5 · √5 = 5`. -/
-theorem sqrt5_sq  : qmul (basis 2) (basis 2) = scaleC 5 (basis 0) := by native_decide
+theorem sqrt5_sq  : qmul (basis 2) (basis 2) = scaleC 5 (basis 0) := by decide
 /-- `√7 · √7 = 7`. -/
-theorem sqrt7_sq  : qmul (basis 4) (basis 4) = scaleC 7 (basis 0) := by native_decide
+theorem sqrt7_sq  : qmul (basis 4) (basis 4) = scaleC 7 (basis 0) := by decide
 /-- `√11 · √11 = 11`. -/
-theorem sqrt11_sq : qmul (basis 8) (basis 8) = scaleC 11 (basis 0) := by native_decide
+theorem sqrt11_sq : qmul (basis 8) (basis 8) = scaleC 11 (basis 0) := by decide
 /-- `√3 · √5 = √15`  (no shared prime ⇒ mask 1⊕2 = 3, coefficient 1). -/
-theorem sqrt3_sqrt5  : qmul (basis 1) (basis 2) = basis 3 := by native_decide
+theorem sqrt3_sqrt5  : qmul (basis 1) (basis 2) = basis 3 := by decide
 /-- `√3 · √15 = 3·√5`  (shared prime 3: mask 1∧3 = 1 ⇒ bcoeff 3; 1⊕3 = 2 = √5). -/
-theorem sqrt3_sqrt15 : qmul (basis 1) (basis 3) = scaleC 3 (basis 2) := by native_decide
+theorem sqrt3_sqrt15 : qmul (basis 1) (basis 3) = scaleC 3 (basis 2) := by decide
 /-- `√15 · √35 = 5·√21`  (shared prime 5: 3∧6 = 2 ⇒ bcoeff 5; 3⊕6 = 5 = √21). -/
-theorem sqrt15_sqrt35 : qmul (basis 3) (basis 6) = scaleC 5 (basis 5) := by native_decide
+theorem sqrt15_sqrt35 : qmul (basis 3) (basis 6) = scaleC 5 (basis 5) := by decide
 
 /-! ## More certified ring laws (no Mathlib): additive associativity + multiplicative unit -/
 

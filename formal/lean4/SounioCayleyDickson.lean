@@ -43,6 +43,9 @@ Mirrors Sounio implementation:
   - `self-hosted/ir/algebra.sio:ir_can_reassociate_triple`
 -/
 
+set_option maxRecDepth 200000
+set_option maxHeartbeats 4000000
+
 namespace Sounio.CayleyDickson
 
 -- ================================================================
@@ -54,25 +57,26 @@ namespace Sounio.CayleyDickson
     table: e_a · e_b = cdSigma(a, b, bits) · e_{a XOR b}.
 
     This matches `cd_sigma_ct` in `self-hosted/check/cayley_dickson.sio`. -/
-def cdSigma (a b bits : Nat) : Int :=
-  if a = 0 ∨ b = 0 then 1
-  else if bits ≤ 1 then -1
-  else
-    let half := Nat.shiftLeft 1 (bits - 1)
-    let aHi := a ≥ half
-    let bHi := b ≥ half
-    let aLo := a &&& (half - 1)
-    let bLo := b &&& (half - 1)
-    if !aHi ∧ !bHi then cdSigma aLo bLo (bits - 1)
-    else if !aHi ∧ bHi then cdSigma bLo aLo (bits - 1)
-    else if aHi ∧ !bHi then
-      if bLo = 0 then cdSigma aLo bLo (bits - 1)
-      else -(cdSigma aLo bLo (bits - 1))
-    else -- both hi
-      if bLo = 0 then -(cdSigma bLo aLo (bits - 1))
-      else cdSigma bLo aLo (bits - 1)
-termination_by bits
-decreasing_by all_goals omega
+def cdSigma (a b : Nat) : Nat → Int
+  | 0 => if a == 0 || b == 0 then 1 else -1
+  | 1 => if a == 0 || b == 0 then 1 else -1
+  | bitsSub2 + 2 =>
+    if a == 0 || b == 0 then 1
+    else
+      let bits := bitsSub2 + 2
+      let half := Nat.shiftLeft 1 (bits - 1)
+      let aHi := a ≥ half
+      let bHi := b ≥ half
+      let aLo := a &&& (half - 1)
+      let bLo := b &&& (half - 1)
+      if !aHi && !bHi then cdSigma aLo bLo (bitsSub2 + 1)
+      else if !aHi && bHi then cdSigma bLo aLo (bitsSub2 + 1)
+      else if aHi && !bHi then
+        if bLo == 0 then cdSigma aLo bLo (bitsSub2 + 1)
+        else -(cdSigma aLo bLo (bitsSub2 + 1))
+      else -- both hi
+        if bLo == 0 then -(cdSigma bLo aLo (bitsSub2 + 1))
+        else cdSigma bLo aLo (bitsSub2 + 1)
 
 /-- Octonionic sign function: cdSigma specialized to bits = 3.
     Maps basis element pairs to their multiplication sign. -/
@@ -143,20 +147,20 @@ def waveBinaryCount : Nat :=
 -- ================================================================
 
 /-- There are exactly 343 imaginary triples. -/
-theorem triple_count : allImagTriples.length = 343 := by native_decide
+theorem triple_count : allImagTriples.length = 343 := by decide
 
 /-- **The 168 Theorem (Fano count).**
     Exactly 175 of 343 ordered triples of imaginary octonion basis
     elements are Fano (associative). -/
-theorem fano_count_175 : fanoCount = 175 := by native_decide
+theorem fano_count_175 : fanoCount = 175 := by decide
 
 /-- **The 168 Theorem (non-Fano count).**
     Exactly 168 of 343 triples are non-Fano (non-associative).
     168 = |PSL(2,7)|, the automorphism group of the Fano plane PG(2,2). -/
-theorem non_fano_count_168 : nonFanoCount = 168 := by native_decide
+theorem non_fano_count_168 : nonFanoCount = 168 := by decide
 
 /-- The counts partition the 343 triples. -/
-theorem partition_343 : fanoCount + nonFanoCount = 343 := by native_decide
+theorem partition_343 : fanoCount + nonFanoCount = 343 := by decide
 
 -- ================================================================
 -- §5. Binary Norm Theorem
@@ -165,20 +169,20 @@ theorem partition_343 : fanoCount + nonFanoCount = 343 := by native_decide
 /-- **Binary Norm Theorem (Theorem A).**
     For all imaginary basis triples, wave(i,j,k) ∈ {-2, 0, +2}.
     Since α, β ∈ {±1}, we have α - β ∈ {-2, 0, +2}. -/
-theorem wave_binary : waveBinaryCount = 343 := by native_decide
+theorem wave_binary : waveBinaryCount = 343 := by decide
 
 -- ================================================================
 -- §6. The 84/84 Duality
 -- ================================================================
 
 /-- Exactly 84 triples have wave = +2 (forward arrows). -/
-theorem arrow_forward_84 : forwardCount = 84 := by native_decide
+theorem arrow_forward_84 : forwardCount = 84 := by decide
 
 /-- Exactly 84 triples have wave = -2 (backward arrows). -/
-theorem arrow_backward_84 : backwardCount = 84 := by native_decide
+theorem arrow_backward_84 : backwardCount = 84 := by decide
 
 /-- Forward and backward arrow counts are equal (perfect duality). -/
-theorem arrow_symmetry : forwardCount = backwardCount := by native_decide
+theorem arrow_symmetry : forwardCount = backwardCount := by decide
 
 -- ================================================================
 -- §7. Dagger (time-reversal) structure
@@ -194,7 +198,7 @@ def dagger (t : Nat × Nat × Nat) : Nat × Nat × Nat :=
 theorem dagger_reversal :
     countTriples (fun t =>
       waveFunc (dagger t).1 (dagger t).2.1 (dagger t).2.2 ==
-      -(waveFunc t.1 t.2.1 t.2.2)) = 343 := by native_decide
+      -(waveFunc t.1 t.2.1 t.2.2)) = 343 := by decide
 
 /-- No non-Fano triple is self-dual under the dagger.
     If wave(i,j,k) ≠ 0, then wave(k,j,i) ≠ wave(i,j,k).
@@ -203,7 +207,7 @@ theorem no_nonfano_self_dual :
     countTriples (fun t =>
       !isFano t.1 t.2.1 t.2.2 &&
       (waveFunc t.1 t.2.1 t.2.2 == waveFunc (dagger t).1 (dagger t).2.1 (dagger t).2.2))
-    = 0 := by native_decide
+    = 0 := by decide
 
 -- ================================================================
 -- §8. Bidirectional typing correspondence
@@ -218,7 +222,7 @@ theorem no_nonfano_self_dual :
 theorem bidir_fano_correspondence :
     countTriples (fun t =>
       (alphaSign t.1 t.2.1 t.2.2 == betaSign t.1 t.2.1 t.2.2) ==
-      isFano t.1 t.2.1 t.2.2) = 343 := by native_decide
+      isFano t.1 t.2.1 t.2.2) = 343 := by decide
 
 -- ================================================================
 -- §9. Algebraic property hierarchy
@@ -267,7 +271,7 @@ def fanoLines : List (Nat × Nat × Nat) :=
   [(1, 2, 3), (1, 4, 5), (1, 6, 7), (2, 4, 6), (2, 5, 7), (3, 4, 7), (3, 5, 6)]
 
 /-- Verify there are exactly 7 Fano lines. -/
-theorem fano_line_count : fanoLines.length = 7 := by native_decide
+theorem fano_line_count : fanoLines.length = 7 := by decide
 
 -- ================================================================
 -- §11. Cross-validation with Sounio compiler predicate
@@ -282,6 +286,6 @@ theorem fano_line_count : fanoLines.length = 7 := by native_decide
 theorem compiler_predicate_match :
     countTriples (fun t =>
       isFano t.1 t.2.1 t.2.2 ==
-      (waveFunc t.1 t.2.1 t.2.2 == 0)) = 343 := by native_decide
+      (waveFunc t.1 t.2.1 t.2.2 == 0)) = 343 := by decide
 
 end Sounio.CayleyDickson

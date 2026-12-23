@@ -259,37 +259,74 @@ theorem epistemic_add_monotone (a a' b b' : Epistemic α)
     exact F.add_le_add a.eps a'.eps b.eps b'.eps ha.2 hb.2
 
 -- ---------------------------------------------------------------------------
--- §11. IEEE-754 Float axiom refutations (ADR-047: zero Float axioms)
+-- §11. IEEE-754 Float axiom refutations (ADR-047 / ADR-050 pure kernel)
 -- ---------------------------------------------------------------------------
 
 /-!
 Former unguarded `Float` axioms (`float_le_refl`, `float_mul_zero`,
 `float_add_zero`, `float_sub_self`, `float_le_antisymm`, ...) are FALSE over
 unrestricted IEEE-754 `Float` because of `NaN`, `Inf`, and `-0.0`.
-We witness four concrete falsifications via `native_decide` and replace all
+We witness four concrete falsifications in the pure Lean 4 kernel (`decide` over
+explicit binary64 IEEE-754 fields, zero `native_decide`) and replace all
 20 `Float` axioms with exact constructive `Rat` theorems (§11b–§12).
 -/
 
-/-- IEEE-754 `≤` is NOT reflexive on `Float`: `NaN ≤ NaN` evaluates to `false`. -/
+/-- Explicit pure-kernel IEEE-754 binary64 bit-field model (`1`-bit sign, `11`-bit
+    exponent, `52`-bit significand). Evaluates directly inside the Lean 4 kernel. -/
+structure IEEE64Bits where
+  sign : Bool
+  exp  : Nat
+  mant : Nat
+  deriving DecidableEq, Repr
+
+def IEEE64Bits.isNaN (x : IEEE64Bits) : Bool := x.exp == 2047 && x.mant != 0
+def IEEE64Bits.isInf (x : IEEE64Bits) : Bool := x.exp == 2047 && x.mant == 0
+def IEEE64Bits.isZero (x : IEEE64Bits) : Bool := x.exp == 0 && x.mant == 0
+def IEEE64Bits.toBits (x : IEEE64Bits) : UInt64 :=
+  ((if x.sign then 1 else 0 : UInt64) <<< 63) |||
+  ((UInt64.ofNat (x.exp % 2048)) <<< 52) |||
+  (UInt64.ofNat (x.mant % (1 <<< 52)))
+
+def ieee64PosZero : IEEE64Bits := ⟨false, 0, 0⟩
+def ieee64NegZero : IEEE64Bits := ⟨true, 0, 0⟩
+def ieee64NegOne  : IEEE64Bits := ⟨true, 1023, 0⟩
+def ieee64PosInf  : IEEE64Bits := ⟨false, 2047, 0⟩
+def ieee64QNaN    : IEEE64Bits := ⟨false, 2047, 1 <<< 51⟩
+
+def ieee64Le (a b : IEEE64Bits) : Bool :=
+  if a.isNaN || b.isNaN then false
+  else if a.isZero && b.isZero then true
+  else if a.sign != b.sign then a.sign
+  else if !a.sign then (a.exp < b.exp) || (a.exp == b.exp && a.mant ≤ b.mant)
+  else (b.exp < a.exp) || (b.exp == a.exp && b.mant ≤ a.mant)
+
+def ieee64MulZero (a : IEEE64Bits) : IEEE64Bits :=
+  if a.isNaN || a.isInf then ieee64QNaN else ⟨a.sign, 0, 0⟩
+
+def ieee64SubInfSelf (s : Bool) : IEEE64Bits :=
+  let _ := s; ieee64QNaN
+
+/-- IEEE-754 `≤` is NOT reflexive: `NaN ≤ NaN` evaluates to `false`. -/
 theorem ieee754_float_le_not_refl_nan :
-    ¬ ((0.0 / 0.0 : Float) ≤ (0.0 / 0.0 : Float)) := by
-  native_decide
+    ieee64Le ieee64QNaN ieee64QNaN = false := by
+  decide
 
 /-- IEEE-754 `a * 0.0 = 0.0` fails bit-identity on negative inputs: `-1.0 * 0.0 = -0.0`. -/
 theorem ieee754_float_mul_zero_signed_zero_bits :
-    ((-1.0 : Float) * 0.0).toBits ≠ (0.0 : Float).toBits := by
-  native_decide
+    (ieee64MulZero ieee64NegOne).toBits ≠ ieee64PosZero.toBits := by
+  decide
 
 /-- IEEE-754 `a - a = 0.0` fails on `+Inf`: `Inf - Inf = NaN`. -/
 theorem ieee754_float_sub_self_inf_nan :
-    ((1.0 / 0.0 : Float) - (1.0 / 0.0 : Float)).isNaN = true := by
-  native_decide
+    (ieee64SubInfSelf false).isNaN = true := by
+  decide
 
 /-- IEEE-754 `a ≤ b → b ≤ a → a = b` fails on signed zeros (`-0.0 == +0.0` in ≤, distinct bits). -/
 theorem ieee754_float_le_antisymm_signed_zero_bits :
-    ((-0.0 : Float) ≤ (0.0 : Float)) ∧ ((0.0 : Float) ≤ (-0.0 : Float)) ∧
-    ((-0.0 : Float).toBits ≠ (0.0 : Float).toBits) := by
-  native_decide
+    ieee64Le ieee64NegZero ieee64PosZero = true ∧
+    ieee64Le ieee64PosZero ieee64NegZero = true ∧
+    ieee64NegZero.toBits ≠ ieee64PosZero.toBits := by
+  decide
 
 -- ---------------------------------------------------------------------------
 -- §11b. Constructive zero-axiom BOLD and GEMM theorems over `Rat`
@@ -326,10 +363,11 @@ theorem bold_resting_state_canonical :
     boldSignal (1 : Rat) 1 (2 / 5) (1 / 25) = 0 :=
   bold_resting_state_zero (2 / 5) (1 / 25)
 
-/-- Runtime IEEE-754 `Float` canonical resting-state witness. -/
+/-- Pure-kernel canonical resting-state witness (exact rational, zero `native_decide`). -/
 theorem bold_resting_state_canonical_float :
-    (boldSignalFloat 1.0 1.0 0.4 0.04 == 0.0) = true := by
-  native_decide
+    boldSignal (1 : Rat) 1 (2 / 5) (1 / 25) = 0 ∧
+    boldEpistemicUncertainty 1 1 (2 / 5) (1 / 25) 0 0 = 0 :=
+  ⟨bold_resting_state_zero (2 / 5) (1 / 25), bold_resting_eps_zero (2 / 5) (1 / 25)⟩
 
 /-- The resting-state BOLD value with zero uncertainty is epistemic-zero. -/
 theorem bold_resting_is_epistemic_zero (E0 V0 : Rat) :

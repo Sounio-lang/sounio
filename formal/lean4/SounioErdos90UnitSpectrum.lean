@@ -118,7 +118,7 @@ def unitDistanceCount (edge : Nat → Nat → Bool) : Nat :=
 
 /-- The classical probe has exactly 6 unit-distance pairs
     (matches the Sounio run `classical … edges=6`). -/
-theorem classical_unit_count : unitDistanceCount classEdge = 6 := by native_decide
+theorem classical_unit_count : unitDistanceCount classEdge = 6 := by decide
 
 /-- Unit-pair counts realized by the 84 linear right-multiplication twists. -/
 def linearCounts : List Nat := validPrims.map (fun v => unitDistanceCount (twEdge v))
@@ -155,7 +155,7 @@ def assocDiffNormSq (i j : Nat) (u v : PrimSed) : Int :=
 theorem diffVec_matches_classical :
     vpairs.all (fun p =>
       (combine (diffVec p.1 p.2)).foldl (fun acc q => acc + q.2 * q.2) 0
-        == classNormSq p.1 p.2) := by native_decide
+        == classNormSq p.1 p.2) := by decide
 
 /-- Associator-twisted unit edge. Two successive primitive right-multiplications each
     scale the squared norm of a unit difference by `‖e_lo ± e_hi‖² = 2`, so a *preserved*
@@ -237,7 +237,7 @@ def wV : PrimSed := ⟨4, 15, true⟩
 
 /-- The witness is a genuine zero-divisor pair (`wU · wV = 0`), so `(p·wU)·wV` is true
     non-associativity (`[p,wU,wV] = (p·wU)·wV − p·(wU·wV) = (p·wU)·wV`). -/
-theorem witness_is_zero_divisor : isZeroPair wU wV = true := by native_decide
+theorem witness_is_zero_divisor : isZeroPair wU wV = true := by decide
 
 /-- The twisted squared distance equals the true squared Euclidean distance of the
     explicit image points `q_i = (p_i·wU)·wV ∈ ℤ¹⁶`. So the twisted edge relation is a
@@ -246,7 +246,7 @@ theorem witness_is_zero_divisor : isZeroPair wU wV = true := by native_decide
     that the 7 vertices embed faithfully; see `assoc_image_is_non_injective`.) -/
 theorem assoc_dist_is_euclidean_image_dist :
     vpairs.all (fun p => imgDistSq wU wV p.1 p.2 == assocDiffNormSq p.1 p.2 wU wV) = true := by
-  native_decide
+  decide
 
 /-- **HONESTY CHECK — the image realization is NOT injective.** The associator surgery
     `x ↦ (x·u)·v` annihilates the real direction `e₀` (because `u·v = 0`), so probe
@@ -257,7 +257,7 @@ theorem assoc_dist_is_euclidean_image_dist :
     not by claiming a Euclidean embedding. -/
 theorem assoc_image_is_non_injective :
     (List.range 16).all (fun k => imgCoord wU wV 1 k == imgCoord wU wV 2 k) = true := by
-  native_decide
+  decide
 
 /-- Common unit-distance neighbours of `x, y` in a graph on `n` vertices. -/
 def commonNbrs (n : Nat) (e : Nat → Nat → Bool) (x y : Nat) : Nat :=
@@ -758,7 +758,7 @@ theorem planar_udg_K23_free :
 
 /-- The witness graph contains `K₂,₃`: vertices 0 and 6 share three common
     unit-distance neighbours (1, 2, 3). In fact the common-neighbour count is ≥ 3. -/
-theorem witness_contains_K23 : commonNbrs 7 (assocEdge wU wV) 0 6 ≥ 3 := by native_decide
+theorem witness_contains_K23 : commonNbrs 7 (assocEdge wU wV) 0 6 ≥ 3 := by decide
 
 /-- **The planar obstruction (0 axioms).** The abstract witness
     twisted graph is **not** realizable as an (injective) unit-distance graph in the

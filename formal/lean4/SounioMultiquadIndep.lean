@@ -78,9 +78,9 @@ theorem no_rat_sqrt (m : Nat) (hns : ∀ k : Nat, k * k ≠ m) :
       = Rat.divInt (↑m : Int) (↑(1 : Nat)) := by
     rw [← Rat.divInt_mul_divInt, hqd, hq, hmd]
   -- cross-multiply: this is the INTEGER identity
-  have h1ne : (↑(1 : Nat) : Int) ≠ 0 := by native_decide
+  have h1ne : (↑(1 : Nat) : Int) ≠ 0 := by decide
   have hkey0 := (Rat.divInt_eq_divInt_iff hbb h1ne).mp hq2
-  have hone : (↑(1 : Nat) : Int) = 1 := by native_decide
+  have hone : (↑(1 : Nat) : Int) = 1 := by decide
   rw [hone, Int.mul_one] at hkey0
   -- hkey0 : q.num * q.num = ↑m * (↑q.den * ↑q.den)
   -- take natAbs to land in ℕ
@@ -117,11 +117,11 @@ theorem nonpos_of_forall_pos_le {c : Rat} (h : ∀ ε : Rat, 0 < ε → c ≤ ε
   have hhalf : 0 < c * (1 / 2) := rat_half_pos hc
   have hle := h (c * (1 / 2)) hhalf
   have h2 : c * 2 ≤ c := by
-    have hm := Rat.mul_le_mul_of_nonneg_right hle (by native_decide : (0 : Rat) ≤ 2)
-    rwa [Rat.mul_assoc, show ((1 / 2 : Rat) * 2) = 1 from by native_decide, Rat.mul_one] at hm
+    have hm := Rat.mul_le_mul_of_nonneg_right hle (by grind : (0 : Rat) ≤ 2)
+    rwa [Rat.mul_assoc, show ((1 / 2 : Rat) * 2) = 1 from by grind, Rat.mul_one] at hm
   have h3 : c + c ≤ c := by
     rwa [show c * 2 = c + c from by
-      rw [show (2 : Rat) = 1 + 1 from by native_decide, Rat.mul_add, Rat.mul_one]] at h2
+      rw [show (2 : Rat) = 1 + 1 from by grind, Rat.mul_add, Rat.mul_one]] at h2
   have h4 := (Rat.add_le_add_right (a := c + c) (b := c) (c := -c)).mpr h3
   rw [Rat.add_assoc, Rat.add_neg_cancel, Rat.add_zero] at h4
   exact hcon h4
@@ -155,7 +155,7 @@ theorem ofRat_inj {x y : Rat}
 theorem one_le_radicand (m : Nat)
     (hm : m = 3 ∨ m = 5 ∨ m = 11 ∨ m = 15 ∨ m = 33 ∨ m = 55 ∨ m = 165) :
     (1 : Rat) ≤ (m : Rat) := by
-  rcases hm with h|h|h|h|h|h|h <;> subst h <;> native_decide
+  rcases hm with h|h|h|h|h|h|h <;> subst h <;> decide
 
 /-- The sum of two null sequences is null (the ε/2 triangle). -/
 theorem tendsToZero_add {f g : Nat → Rat} (hf : TendsToZero f) (hg : TendsToZero g) :
@@ -270,7 +270,7 @@ theorem four_regroup (w x z : Real) :
 
 /-- `Rat` cross-term identity: `a·b + a·b = 2·a·b`. -/
 theorem rat_cross (a b : Rat) : a * b + a * b = 2 * a * b := by
-  rw [show (2 : Rat) = 1 + 1 from by native_decide, Rat.add_mul, Rat.one_mul, Rat.add_mul]
+  rw [show (2 : Rat) = 1 + 1 from by grind, Rat.add_mul, Rat.one_mul, Rat.add_mul]
 
 /-- `Rat` diagonal identity: `b·(b·3) = 3·(b·b)`. -/
 theorem rat_diag (b : Rat) : b * (b * 3) = 3 * (b * b) := by
@@ -293,7 +293,7 @@ theorem rat_mul_eq_zero {a b : Rat} (h : a * b = 0) : a = 0 ∨ b = 0 := by
 /-- `(√3)² = 3` in the quotient reals: `rootR_sq 0` collapsed through `rfOfNat_real` to `qR 3`. -/
 theorem R3_sq : mulR (rootR 0) (rootR 0) = qR 3 := by
   rw [rootR_sq 0, rfOfNat_real (primeNatLit 0)]
-  have H : rfOfNat Rat.add 0 1 (primeNatLit 0) = (3 : Rat) := by native_decide
+  have H : rfOfNat Rat.add 0 1 (primeNatLit 0) = (3 : Rat) := by dsimp [primeNatLit, rfOfNat]; grind
   show mkR (SounioRealCauchy.ofRat (rfOfNat Rat.add 0 1 (primeNatLit 0)))
       = mkR (SounioRealCauchy.ofRat (3 : Rat))
   rw [H]
@@ -309,7 +309,7 @@ theorem R3_irrational : ¬ ∃ q : Rat, rootR 0 = qR q := by
   apply no_rat_sqrt 3 (not_sq_radicand 3 (Or.inl rfl))
   refine ⟨q, ?_⟩
   rw [← h3]
-  native_decide
+  decide
 
 /-- **The square expansion in `ℚ(√3)`.** `(a + b√3)² = (a² + 3b²) + (2ab)√3`. Proved by
     `right`/`left` distributivity, collapsing the four cross terms with `mulR_assoc`/`mulR_comm`,
@@ -370,17 +370,17 @@ theorem sqrt5_not_in_Q_sqrt3 :
   rcases rat_mul_eq_zero hcross with h2a | hb0
   · -- 2·a = 0 ⇒ a = 0 (since 2 ≠ 0)
     rcases rat_mul_eq_zero h2a with h2 | ha0
-    · exact absurd h2 (by native_decide : (2 : Rat) ≠ 0)
+    · exact absurd h2 (by grind : (2 : Rat) ≠ 0)
     · -- a = 0 ⇒ 3·(b·b) = 5 ⇒ (3b)² = 15, contradicting no_rat_sqrt 15
       rw [ha0, Rat.zero_mul, Rat.zero_add] at hdiag
       have hb15 : (3 * b) * (3 * b) = (15 : Rat) := by
-        rw [rat_three b, hdiag]; native_decide
+        rw [rat_three b, hdiag]; decide
       exact no_rat_sqrt 15 (not_sq_radicand 15 (Or.inr (Or.inr (Or.inr (Or.inl rfl)))))
-        ⟨3 * b, by rw [hb15]; native_decide⟩
+        ⟨3 * b, by rw [hb15]; decide⟩
   · -- b = 0 ⇒ a·a = 5, contradicting no_rat_sqrt 5
     rw [hb0, Rat.mul_zero, Rat.mul_zero, Rat.add_zero] at hdiag
     exact no_rat_sqrt 5 (not_sq_radicand 5 (Or.inr (Or.inl rfl)))
-      ⟨a, by rw [hdiag]; native_decide⟩
+      ⟨a, by rw [hdiag]; decide⟩
 
 #print axioms sqrt5_not_in_Q_sqrt3
 
@@ -445,7 +445,7 @@ theorem rat_acb (a b c : Rat) : a * (c * b) = c * (a * b) := by
     (`primeNatLit 1 = 5`). -/
 theorem R5_sq : mulR (rootR 1) (rootR 1) = qR 5 := by
   rw [rootR_sq 1, rfOfNat_real (primeNatLit 1)]
-  have H : rfOfNat Rat.add 0 1 (primeNatLit 1) = (5 : Rat) := by native_decide
+  have H : rfOfNat Rat.add 0 1 (primeNatLit 1) = (5 : Rat) := by dsimp [primeNatLit, rfOfNat]; grind
   show mkR (SounioRealCauchy.ofRat (rfOfNat Rat.add 0 1 (primeNatLit 1)))
       = mkR (SounioRealCauchy.ofRat (5 : Rat))
   rw [H]
@@ -460,7 +460,7 @@ theorem R5_irrational : ¬ ∃ q : Rat, rootR 1 = qR q := by
   apply no_rat_sqrt 5 (not_sq_radicand 5 (Or.inr (Or.inl rfl)))
   refine ⟨q, ?_⟩
   rw [← h5]
-  native_decide
+  decide
 
 /-- **ℚ-linear independence of `{1, √5}`.** If `p + q√5 = r`, then `p = r` and `q = 0`. -/
 theorem indep_1_R5 (p q r : Rat)
@@ -511,15 +511,15 @@ theorem sqrt3_not_in_Q_sqrt5 :
   obtain ⟨hdiag, hcross⟩ := indep_1_R5 (a * a + 5 * (c * c)) (2 * a * c) 3 h
   rcases rat_mul_eq_zero hcross with h2a | hc0
   · rcases rat_mul_eq_zero h2a with h2 | ha0
-    · exact absurd h2 (by native_decide : (2 : Rat) ≠ 0)
+    · exact absurd h2 (by grind : (2 : Rat) ≠ 0)
     · rw [ha0, Rat.zero_mul, Rat.zero_add] at hdiag
       have hc15 : (5 * c) * (5 * c) = (15 : Rat) := by
-        rw [rat_five c, hdiag]; native_decide
+        rw [rat_five c, hdiag]; decide
       exact no_rat_sqrt 15 (not_sq_radicand 15 (Or.inr (Or.inr (Or.inr (Or.inl rfl)))))
-        ⟨5 * c, by rw [hc15]; native_decide⟩
+        ⟨5 * c, by rw [hc15]; decide⟩
   · rw [hc0, Rat.mul_zero, Rat.mul_zero, Rat.add_zero] at hdiag
     exact no_rat_sqrt 3 (not_sq_radicand 3 (Or.inl rfl))
-      ⟨a, by rw [hdiag]; native_decide⟩
+      ⟨a, by rw [hdiag]; decide⟩
 
 /-! ### 6.3. The fourth generator `√15`, the product table, and the squared-norm expansion. -/
 
@@ -542,7 +542,7 @@ theorem R15_sq : mulR R15 R15 = qR 15 := by
       mulR_assoc (rootR 0) (rootR 1) (rootR 1),
       ← mulR_assoc (rootR 0) (rootR 0) (mulR (rootR 1) (rootR 1)),
       R3_sq, R5_sq, qR_mul]
-  have h : (3 : Rat) * 5 = 15 := by native_decide
+  have h : (3 : Rat) * 5 = 15 := by grind
   rw [h]
 
 /-- Product table: `√3·√15 = 3·√5`. -/
@@ -614,14 +614,14 @@ theorem E_sq4 (a b c d : Rat) :
   have hTC : (a*a + 3*(b*b)) + 5*(c*c + 3*(d*d))
       = a*a + 3*(b*b) + 5*(c*c) + 15*(d*d) := by
     rw [Rat.mul_add, ← Rat.mul_assoc 5 3 (d*d),
-        show (5:Rat)*3 = 15 from by native_decide, ← Rat.add_assoc]
+        show (5:Rat)*3 = 15 from by grind, ← Rat.add_assoc]
   have hT3c : 2*a*b + 5*(2*c*d) = 2*a*b + 10*(c*d) := by
     rw [← Rat.mul_assoc 5 (2*c) d, ← Rat.mul_assoc 5 2 c,
-        show (5:Rat)*2 = 10 from by native_decide, Rat.mul_assoc 10 c d]
+        show (5:Rat)*2 = 10 from by grind, Rat.mul_assoc 10 c d]
   have h3bd : 3*(b*d) + 3*(b*d) = 6*(b*d) := by
-    rw [← Rat.add_mul, show (3:Rat)+3 = 6 from by native_decide]
+    rw [← Rat.add_mul, show (3:Rat)+3 = 6 from by grind]
   have h2bc : b*c + b*c = 2*(b*c) := by
-    rw [show (2:Rat) = 1+1 from by native_decide, Rat.add_mul, Rat.one_mul]
+    rw [show (2:Rat) = 1+1 from by grind, Rat.add_mul, Rat.one_mul]
   have hT5c : (a*c+3*(b*d)) + (a*c+3*(b*d)) = 2*a*c + 6*(b*d) := by
     rw [add_swap4, rat_cross a c, h3bd]
   have hT15c : (a*d+b*c) + (a*d+b*c) = 2*a*d + 2*(b*c) := by
@@ -681,7 +681,7 @@ theorem Qsqrt5_no_zero_div (a b c d : Rat)
             rw [Rat.mul_assoc c c (c⁻¹ * c⁻¹), ← Rat.mul_assoc c c⁻¹ c⁻¹, hcc, Rat.one_mul, hcc]
           rw [inner, Rat.mul_one]
         exact no_rat_sqrt 5 (not_sq_radicand 5 (Or.inr (Or.inl rfl)))
-          ⟨a * c⁻¹, by rw [key]; native_decide⟩
+          ⟨a * c⁻¹, by rw [key]; decide⟩
     have hab : a*b = -(5*(c*d)) := rat_eq_neg_of_add_eq_zero h1
     have h2c : c*b + a*d = 0 := by rw [Rat.add_comm]; exact h2
     have hcb : c*b = -(a*d) := rat_eq_neg_of_add_eq_zero h2c
@@ -739,7 +739,7 @@ theorem rat_fifteen (d : Rat) : (15 * d) * (15 * d) = 15 * (15 * (d * d)) := by
 /-- `Rat`: from `2·x = 0` recover `x = 0` (since `2 ≠ 0`). -/
 theorem rat_of_two_mul_zero {x : Rat} (h : 2 * x = 0) : x = 0 := by
   rcases rat_mul_eq_zero h with h2 | hx
-  · exact absurd h2 (by native_decide : (2 : Rat) ≠ 0)
+  · exact absurd h2 (by grind : (2 : Rat) ≠ 0)
   · exact hx
 
 /-- Negation distributes over `addR` on the quotient reals (pointwise `Rat.neg_add`). -/
@@ -820,7 +820,7 @@ theorem N5_ne_zero (q t : Rat) (hqt : ¬ (q = 0 ∧ t = 0)) : q*q - 5*(t*t) ≠ 
         rw [Rat.mul_assoc t t (t⁻¹ * t⁻¹), ← Rat.mul_assoc t t⁻¹ t⁻¹, htt, Rat.one_mul, htt]
       rw [inner, Rat.mul_one]
     exact no_rat_sqrt 5 (not_sq_radicand 5 (Or.inr (Or.inl rfl)))
-      ⟨q * t⁻¹, by rw [key]; native_decide⟩
+      ⟨q * t⁻¹, by rw [key]; decide⟩
 
 /-- **The `ℚ(√5)` inverse.** For `(q,t) ≠ (0,0)`, the element `q + t√5` has explicit inverse
     `(q/N) + (0 − t/N)√5` with `N = q² − 5t²`: their product is `1`. The off-diagonal coefficient
@@ -925,7 +925,7 @@ theorem sqrt11_not_in_Q_sqrt3_sqrt5 :
   have hab : a*b + 5*(c*d) = 0 := by
     apply rat_of_two_mul_zero
     rw [Rat.mul_add, ← Rat.mul_assoc 2 a b, ← Rat.mul_assoc 2 5 (c*d),
-        show (2:Rat)*5 = 10 from by native_decide]
+        show (2:Rat)*5 = 10 from by grind]
     exact hC3
   have hadbc : a*d + b*c = 0 := by
     apply rat_of_two_mul_zero
@@ -937,23 +937,23 @@ theorem sqrt11_not_in_Q_sqrt3_sqrt5 :
     rw [ha0, Rat.mul_zero, Rat.zero_mul, Rat.zero_add] at hC5
     have hbd : b * d = 0 := by
       rcases rat_mul_eq_zero hC5 with h6 | hbd'
-      · exact absurd h6 (by native_decide : (6 : Rat) ≠ 0)
+      · exact absurd h6 (by grind : (6 : Rat) ≠ 0)
       · exact hbd'
     rw [ha0, hc0, Rat.mul_zero, Rat.mul_zero, Rat.zero_add, Rat.add_zero] at hC1
     -- hC1 : 3*(b*b) + 15*(d*d) = 11
     rcases rat_mul_eq_zero hbd with hb0 | hd0
     · -- b = 0 ⇒ 15*(d*d) = 11 ⇒ (15d)² = 165
       rw [hb0, Rat.mul_zero, Rat.mul_zero, Rat.zero_add] at hC1
-      have h165 : (15 * d) * (15 * d) = (165 : Rat) := by rw [rat_fifteen d, hC1]; native_decide
+      have h165 : (15 * d) * (15 * d) = (165 : Rat) := by rw [rat_fifteen d, hC1]; decide
       exact no_rat_sqrt 165
         (not_sq_radicand 165 (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr rfl)))))))
-        ⟨15 * d, by rw [h165]; native_decide⟩
+        ⟨15 * d, by rw [h165]; decide⟩
     · -- d = 0 ⇒ 3*(b*b) = 11 ⇒ (3b)² = 33
       rw [hd0, Rat.mul_zero, Rat.mul_zero, Rat.add_zero] at hC1
-      have h33 : (3 * b) * (3 * b) = (33 : Rat) := by rw [rat_three b, hC1]; native_decide
+      have h33 : (3 * b) * (3 * b) = (33 : Rat) := by rw [rat_three b, hC1]; decide
       exact no_rat_sqrt 33
         (not_sq_radicand 33 (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl rfl))))))
-        ⟨3 * b, by rw [h33]; native_decide⟩
+        ⟨3 * b, by rw [h33]; decide⟩
   · -- b = 0, d = 0
     rw [hb0, Rat.zero_mul, Rat.mul_zero, Rat.add_zero] at hC5
     have hac : a * c = 0 := by
@@ -966,15 +966,15 @@ theorem sqrt11_not_in_Q_sqrt3_sqrt5 :
     rcases rat_mul_eq_zero hac with ha0 | hc0
     · -- a = 0 ⇒ 5*(c*c) = 11 ⇒ (5c)² = 55
       rw [ha0, Rat.mul_zero, Rat.zero_add] at hC1
-      have h55 : (5 * c) * (5 * c) = (55 : Rat) := by rw [rat_five c, hC1]; native_decide
+      have h55 : (5 * c) * (5 * c) = (55 : Rat) := by rw [rat_five c, hC1]; decide
       exact no_rat_sqrt 55
         (not_sq_radicand 55 (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl rfl)))))))
-        ⟨5 * c, by rw [h55]; native_decide⟩
+        ⟨5 * c, by rw [h55]; decide⟩
     · -- c = 0 ⇒ a*a = 11
       rw [hc0, Rat.mul_zero, Rat.mul_zero, Rat.add_zero] at hC1
       exact no_rat_sqrt 11
         (not_sq_radicand 11 (Or.inr (Or.inr (Or.inl rfl))))
-        ⟨a, by rw [hC1]; native_decide⟩
+        ⟨a, by rw [hC1]; decide⟩
 
 #print axioms sqrt11_not_in_Q_sqrt3_sqrt5
 
@@ -1034,7 +1034,7 @@ theorem sqrt11_not_in_Q_sqrt3_sqrt5 :
     (`primeNatLit 3 = 11`). Copy of `R5_sq` at index `3`. -/
 theorem R11_sq : mulR (rootR 3) (rootR 3) = qR 11 := by
   rw [rootR_sq 3, rfOfNat_real (primeNatLit 3)]
-  have H : rfOfNat Rat.add 0 1 (primeNatLit 3) = (11 : Rat) := by native_decide
+  have H : rfOfNat Rat.add 0 1 (primeNatLit 3) = (11 : Rat) := by dsimp [primeNatLit, rfOfNat]; grind
   show mkR (SounioRealCauchy.ofRat (rfOfNat Rat.add 0 1 (primeNatLit 3)))
       = mkR (SounioRealCauchy.ofRat (11 : Rat))
   rw [H]
@@ -1116,7 +1116,7 @@ theorem E_mul35 (a b c d e f g h : Rat) :
     rw [leftDistribR, qR_mul, ← mulR_assoc, qR_mul]
   have hC1 : (a*e + 3*(b*f)) + 5*(c*g + 3*(d*h)) = a*e + 3*(b*f) + 5*(c*g) + 15*(d*h) := by
     rw [Rat.mul_add, ← Rat.mul_assoc 5 3 (d*h),
-        show (5:Rat)*3 = 15 from by native_decide, ← Rat.add_assoc]
+        show (5:Rat)*3 = 15 from by grind, ← Rat.add_assoc]
   have hC3 : (a*f + b*e) + 5*(c*h + d*g) = a*f + b*e + 5*(c*h) + 5*(d*g) := by
     rw [Rat.mul_add, ← Rat.add_assoc]
   have hC5 : (a*g + 3*(b*h)) + (e*c + 3*(f*d)) = a*g + c*e + 3*(b*h) + 3*(d*f) := by
@@ -1185,11 +1185,11 @@ theorem M35_components_ne_zero (a b c d : Rat)
   have hStep2 : a*a+5*(c*c) = 3*(b*b) + 15*(d*d) := eq_add_of_sub_eq hStep1
   have hcoord0 : a*a+5*(c*c) = 3*(b*b+5*(d*d)) := by
     rw [hStep2, Rat.mul_add 3 (b*b) (5*(d*d)), ← Rat.mul_assoc 3 5 (d*d),
-        show (3:Rat)*5 = 15 from by native_decide]
+        show (3:Rat)*5 = 15 from by grind]
   rcases Classical.em (b = 0 ∧ d = 0) with hbd0 | hbd
   · obtain ⟨hb0, hd0⟩ := hbd0
     have h1 : a*a + 5*(c*c) = 0 := by
-      rw [hcoord0, hb0, hd0]; native_decide
+      rw [hcoord0, hb0, hd0]; decide
     have hac : a*c = 0 := by
       have hM1'' : 2*(a*c) = 6*(b*d) := hM1'
       rw [hb0, hd0, Rat.mul_zero, Rat.mul_zero] at hM1''
@@ -1203,7 +1203,7 @@ theorem M35_components_ne_zero (a b c d : Rat)
       := Q5_inv b d hbd
     have hcoord1 : 2*a*c = 3*(2*b*d) := by
       rw [Rat.mul_assoc 2 a c, hM1', Rat.mul_assoc 2 b d, ← Rat.mul_assoc 3 2 (b*d),
-          show (3:Rat)*2 = 6 from by native_decide]
+          show (3:Rat)*2 = 6 from by grind]
     have h3Q2 :
         mulR (qR 3) (mulR (addR (qR b) (mulR (qR d) (rootR 1)))
                           (addR (qR b) (mulR (qR d) (rootR 1))))
@@ -1229,7 +1229,7 @@ theorem M35_components_ne_zero (a b c d : Rat)
                   (addR (qR (b/(b*b-5*(d*d)))) (mulR (qR (0 - d/(b*b-5*(d*d)))) (rootR 1)))),
           ← mulR_sq_interchange (addR (qR b) (mulR (qR d) (rootR 1)))
             (addR (qR (b/(b*b-5*(d*d)))) (mulR (qR (0 - d/(b*b-5*(d*d)))) (rootR 1))),
-          hQinv, qR_mul, qR_mul, show (3:Rat) * (1 * 1) = 3 from by native_decide]
+          hQinv, qR_mul, qR_mul, show (3:Rat) * (1 * 1) = 3 from by grind]
     exact sqrt3_not_in_Q_sqrt5
       ⟨a*(b/(b*b-5*(d*d))) + 5*(c*(0 - d/(b*b-5*(d*d)))),
        a*(0 - d/(b*b-5*(d*d))) + c*(b/(b*b-5*(d*d))),
@@ -1285,9 +1285,9 @@ theorem Q35_inv (a b c d : Rat) (hne : ¬ (a = 0 ∧ b = 0 ∧ c = 0 ∧ d = 0))
       = addR (qR (a*a+5*(c*c)-3*(b*b)-15*(d*d)))
              (mulR (qR (2*(a*c)-6*(b*d))) (rootR 1)) := by
     have htwo : a*c + a*c = 2*(a*c) := by
-      rw [show (2:Rat) = 1+1 from by native_decide, Rat.add_mul, Rat.one_mul]
+      rw [show (2:Rat) = 1+1 from by grind, Rat.add_mul, Rat.one_mul]
     have hsix : 3*(b*d) + 3*(b*d) = 6*(b*d) := by
-      rw [← Rat.add_mul 3 3 (b*d), show (3:Rat)+3 = 6 from by native_decide]
+      rw [← Rat.add_mul 3 3 (b*d), show (3:Rat)+3 = 6 from by grind]
     have hC1eq : a*a + 3*(b*(0-b)) + 5*(c*c) + 15*(d*(0-d))
         = a*a+5*(c*c)-3*(b*b)-15*(d*d) := by
       rw [rat_zero_sub b, Rat.mul_neg b b, Rat.mul_neg 3 (b*b),
