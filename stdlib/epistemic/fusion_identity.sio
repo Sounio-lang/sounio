@@ -583,13 +583,8 @@ fn store_axis(x: Fused, axis: FusionAxis, id: i64) -> Fused with Mut {
 
 fn fusion_abs(x: f64) -> f64 { if x < 0.0 { return 0.0 - x } x }
 
-// Diagonalize the equilibrated, real symmetric covariance with plane
-// rotations. If an unbiased null direction exists, projecting the constraint
-// onto the nullspace attains zero variance. Otherwise apply the inverse on
-// the positive eigenspace. For positive definite Sigma this is exactly
-// Sigma^-1 1 / (1^T Sigma^-1 1), without forming an inverse.
 struct JointSolution {
-    weights: [f64; 4], status: i64, offending: i64, other: i64,
+    status: i64, offending: i64, other: i64,
 }
 
 fn covariance_validation_bound(n: i64) -> f64 {
@@ -601,8 +596,10 @@ fn covariance_validation_bound(n: i64) -> f64 {
     operations * unit_roundoff / (1.0 - operations * unit_roundoff)
 }
 
-fn solve_joint(sigma: [f64; 16], n: i64, validate_only: bool) -> JointSolution with Mut, Div, Panic {
-    var out = JointSolution { weights: [0.0; 4], status: 4, offending: 0, other: 1 }
+// Validate an equilibrated, real symmetric covariance with plane rotations.
+// The production weight solve is the explicit contrast QR path below.
+fn solve_joint(sigma: [f64; 16], n: i64) -> JointSolution with Mut, Div, Panic {
+    var out = JointSolution { status: 4, offending: 0, other: 1 }
     var scale: [f64; 4] = [1.0; 4]
     var smallest = 0.0
     var zero = 0 - 1
@@ -621,10 +618,8 @@ fn solve_joint(sigma: [f64; 16], n: i64, validate_only: bool) -> JointSolution w
     }
     if zero >= 0 { scale[zero] = smallest }
     var m: [f64; 16] = [0.0; 16]
-    var q: [f64; 16] = [0.0; 16]
     i = 0
     while i < n {
-        q[4*i+i] = 1.0
         var j = 0
         while j < n {
             let h = sigma[4*i+j] / scale[i] / scale[j]
@@ -675,66 +670,26 @@ fn solve_joint(sigma: [f64; 16], n: i64, validate_only: bool) -> JointSolution w
                 m[4*i+r] = sin_t*ip + cos_t*ir
                 m[4*r+i] = m[4*i+r]
             }
-            let qp = q[4*i+p]
-            let qr = q[4*i+r]
-            q[4*i+p] = cos_t*qp - sin_t*qr
-            q[4*i+r] = sin_t*qp + cos_t*qr
             i = i + 1
         }
         rotations = rotations + 1
     }
     let eigen_bound = covariance_validation_bound(n)
-    var projection: [f64; 4] = [0.0; 4]
-    var null_norm = 0.0
     i = 0
     while i < n {
         let eigen = m[4*i+i]
         if eigen < 0.0 - eigen_bound { out.offending = i; return out }
-        var j = 0
-        while j < n {
-            projection[i] = projection[i] + q[4*j+i] * (smallest / scale[j])
-            j = j + 1
-        }
-        if eigen <= 0.0 { null_norm = null_norm + projection[i] * projection[i] }
         i = i + 1
     }
-    if validate_only { out.status = 0; return out }
-    let use_null = null_norm > 1.0e-28
-    var total = 0.0
-    i = 0
-    while i < n {
-        let eigen = m[4*i+i]
-        var coeff = 0.0
-        if use_null && eigen <= 0.0 { coeff = projection[i] }
-        if !use_null && eigen > 0.0 { coeff = projection[i] / eigen }
-        var j = 0
-        while j < n {
-            out.weights[j] = out.weights[j] + coeff * q[4*j+i] * (smallest / scale[j])
-            j = j + 1
-        }
-        total = total + coeff * projection[i]
-        i = i + 1
-    }
-    if !(total > 0.0 && total - total == 0.0) { out.status = 6; return out }
-    i = 0
-    while i < n { out.weights[i] = out.weights[i] / total; i = i + 1 }
     out.status = 0
     out
 }
 
-// The covariance entries of nearly identical readings share almost all their
-// digits.  Forming Sigma and then solving for its weights loses the small
-// private direction.  This solver works in the difference coordinates used by
-// the objective directly: M is the Gram matrix of D_i = axis_i - axis_0 and
-// rhs_i = -D_i dot axis_0.  The explicit source and observation-residual
-// components below are the same components used by fusion_cov, but no
-// subtraction of nearly equal total variances is performed.
+// The explicit source and observation-residual components below form the rows
+// of the contrast system; no subtraction of nearly equal total variances is
+// performed.
 struct DifferenceSolution {
     weights: [f64; 4], residual_variance: f64, status: i64, offending: i64, other: i64,
-}
-
-fn difference_amplitude(axis: Fused, reference: Fused, id: i64) -> f64 with Mut {
-    source_contrast_amplitude(axis.cv, reference.cv, id)
 }
 
 fn add_difference_source(ids: &![i64; 12], count: &!i64, id: i64) with Mut {
@@ -788,235 +743,6 @@ fn difference_dot(left_child: Fused, left_parent: Fused, right_child: Fused, rig
         out = out + left * right * correlated_residual_variance(ob.reading)
         i = i + 1
     }
-    out
-}
-
-fn difference_rhs(axis: Fused, reference: Fused, union: Fused) -> f64 with Mut, Div, Panic {
-    var ids: [i64; 12] = [0; 12]
-    var count = 0
-    var i = 0
-    while i < axis.cv.source_count {
-        add_difference_source(&!ids, &!count, get_source_id(axis.cv, i))
-        i = i + 1
-    }
-    i = 0
-    while i < reference.cv.source_count {
-        add_difference_source(&!ids, &!count, get_source_id(reference.cv, i))
-        i = i + 1
-    }
-    var out = 0.0
-    i = 0
-    while i < count {
-        out = out - difference_amplitude(axis, reference, ids[i]) * source_amplitude(reference.cv, ids[i])
-        i = i + 1
-    }
-    i = 0
-    while i < union.count {
-        let ob = observation_at(union, i)
-        let delta = fusion_weight(axis, ob.id) - fusion_weight(reference, ob.id)
-        out = out - delta * fusion_weight(reference, ob.id) * correlated_residual_variance(ob.reading)
-        i = i + 1
-    }
-    out
-}
-
-// Dot an edge contrast (child - parent) with the root reading.  Edge
-// contrasts are chosen by the minimum spanning tree below, so a close pair is
-// never forced to subtract its amplitudes from a distant axis.
-fn contrast_root_dot(child: Fused, parent: Fused, root: Fused, union: Fused) -> f64 with Mut, Div, Panic {
-    var ids: [i64; 12] = [0; 12]
-    var count = 0
-    var i = 0
-    while i < child.cv.source_count {
-        add_difference_source(&!ids, &!count, get_source_id(child.cv, i))
-        i = i + 1
-    }
-    i = 0
-    while i < parent.cv.source_count {
-        add_difference_source(&!ids, &!count, get_source_id(parent.cv, i))
-        i = i + 1
-    }
-    i = 0
-    while i < root.cv.source_count {
-        add_difference_source(&!ids, &!count, get_source_id(root.cv, i))
-        i = i + 1
-    }
-    var out = 0.0
-    i = 0
-    while i < count {
-        let edge = source_contrast_amplitude(child.cv, parent.cv, ids[i])
-        out = out + edge * source_amplitude(root.cv, ids[i])
-        i = i + 1
-    }
-    i = 0
-    while i < union.count {
-        let ob = observation_at(union, i)
-        let edge = fusion_weight(child, ob.id) - fusion_weight(parent, ob.id)
-        out = out + edge * fusion_weight(root, ob.id) * correlated_residual_variance(ob.reading)
-        i = i + 1
-    }
-    out
-}
-
-fn solve_differences(matrix: [f64; 16], rhs: [f64; 4], n: i64) -> DifferenceSolution with Mut, Div, Panic {
-    var out = DifferenceSolution { weights: [0.0; 4], residual_variance: 0.0, status: 4, offending: 0, other: 1 }
-    var scale: [f64; 4] = [1.0; 4]
-    var smallest = 0.0
-    var zero_count = 0
-    var zero = 0 - 1
-    var i = 0
-    while i < n {
-        let diagonal = matrix[4*i+i]
-        if !(diagonal >= 0.0 && diagonal - diagonal == 0.0) {
-            out.offending = i
-            out.other = i
-            return out
-        }
-        if diagonal == 0.0 {
-            zero_count = zero_count + 1
-            zero = i
-            if rhs[i] != 0.0 {
-                out.offending = i
-                out.other = i
-                return out
-            }
-        } else {
-            scale[i] = sqrt(diagonal)
-            if smallest == 0.0 || scale[i] < smallest { smallest = scale[i] }
-        }
-        i = i + 1
-    }
-    // All differences are exactly zero. The caller applies the deterministic
-    // equal split after mapping the contrast coefficients back to axes.
-    if smallest == 0.0 {
-        i = 0
-        while i < n {
-            out.weights[i] = 0.0
-            i = i + 1
-        }
-        out.status = 0
-        return out
-    }
-    if zero_count == 1 { scale[zero] = smallest }
-
-    var m: [f64; 16] = [0.0; 16]
-    var q: [f64; 16] = [0.0; 16]
-    i = 0
-    while i < n {
-        q[4*i+i] = 1.0
-        var j = 0
-        while j < n {
-            let h = matrix[4*i+j] / scale[i] / scale[j]
-            if !(fusion_abs(h) <= 1.000000000000004) || ((i == zero || j == zero) && h != 0.0) {
-                out.offending = i
-                out.other = j
-                return out
-            }
-            m[4*i+j] = h
-            j = j + 1
-        }
-        i = i + 1
-    }
-    var rotations = 0
-    while true {
-        var p = 0
-        var r = 1
-        var largest = 0.0
-        i = 0
-        while i < n {
-            var j = i + 1
-            while j < n {
-                let h = fusion_abs(m[4*i+j])
-                if h > largest { p = i; r = j; largest = h }
-                j = j + 1
-            }
-            i = i + 1
-        }
-        if largest <= 2.3e-16 { break }
-        if rotations == 128 {
-            out.status = 6
-            out.offending = p
-            out.other = r
-            return out
-        }
-        let off = m[4*p+r]
-        let tau = (m[4*r+r] - m[4*p+p]) / (2.0 * off)
-        let sign = if tau < 0.0 { 0.0 - 1.0 } else { 1.0 }
-        let t = sign / (fusion_abs(tau) + sqrt(1.0 + tau*tau))
-        let cos_t = 1.0 / sqrt(1.0 + t*t)
-        let sin_t = t * cos_t
-        m[4*p+p] = m[4*p+p] - t * off
-        m[4*r+r] = m[4*r+r] + t * off
-        m[4*p+r] = 0.0
-        m[4*r+p] = 0.0
-        i = 0
-        while i < n {
-            if i != p && i != r {
-                let ip = m[4*i+p]
-                let ir = m[4*i+r]
-                m[4*i+p] = cos_t*ip - sin_t*ir
-                m[4*p+i] = m[4*i+p]
-                m[4*i+r] = sin_t*ip + cos_t*ir
-                m[4*r+i] = m[4*i+r]
-            }
-            let qp = q[4*i+p]
-            let qr = q[4*i+r]
-            q[4*i+p] = cos_t*qp - sin_t*qr
-            q[4*i+r] = sin_t*qp + cos_t*qr
-            i = i + 1
-        }
-        rotations = rotations + 1
-    }
-
-    var scaled_rhs: [f64; 4] = [0.0; 4]
-    i = 0
-    while i < n { scaled_rhs[i] = rhs[i] / scale[i]; i = i + 1 }
-    var z: [f64; 4] = [0.0; 4]
-    var norm_rhs = 0.0
-    i = 0
-    while i < n { norm_rhs = norm_rhs + scaled_rhs[i] * scaled_rhs[i]; i = i + 1 }
-    norm_rhs = sqrt(norm_rhs)
-    i = 0
-    while i < n {
-        let eigen = m[4*i+i]
-        var projection = 0.0
-        var j = 0
-        while j < n { projection = projection + q[4*j+i] * scaled_rhs[j]; j = j + 1 }
-        if eigen < 0.0 - 4.0e-15 {
-            out.offending = i
-            out.other = i
-            return out
-        }
-        if eigen <= 0.0 {
-            // This is the existing equilibrated PSD backward-error bound from
-            // solve_joint, applied to the null projection rather than tuned to
-            // an input scale or to the near-identical measurement cells.
-            if fusion_abs(projection) > 4.0e-15 * (1.0 + norm_rhs) {
-                out.offending = i
-                out.other = i
-                return out
-            }
-        } else {
-            let coeff = projection / eigen
-            j = 0
-            while j < n { z[j] = z[j] + coeff * q[4*j+i]; j = j + 1 }
-        }
-        i = i + 1
-    }
-    i = 0
-    while i < n {
-        out.weights[i+1] = z[i] / scale[i]
-        i = i + 1
-    }
-    var sum = 0.0
-    i = 1
-    while i <= n { sum = sum + out.weights[i]; i = i + 1 }
-    out.weights[0] = 1.0 - sum
-    if !(out.weights[0] - out.weights[0] == 0.0) {
-        out.status = 6
-        return out
-    }
-    out.status = 0
     out
 }
 
@@ -1230,7 +956,7 @@ fn correct_overlap(automatic: bool, node: i64, x: Fused, y: Fused, common: Fused
     sigma[8] = sigma[2]
     sigma[6] = fusion_cov(y, common)
     sigma[9] = sigma[6]
-    let check = solve_joint(sigma, 3, true)
+    let check = solve_joint(sigma, 3)
     if check.status != 0 {
         let first = operand_at(x, y, common, common, check.offending)
         let second = operand_at(x, y, common, common, check.other)
@@ -1321,7 +1047,7 @@ pub fn fuse_joint(n: i64, a: Fused, b: Fused, c: Fused, d: Fused) -> Fused with 
         }
         i = i + 1
     }
-    let validation = solve_joint(sigma, union.axes, true)
+    let validation = solve_joint(sigma, union.axes)
     if validation.status != 0 {
         let x = unpack_axis(union, joint_axis_at(union, validation.offending))
         let y = unpack_axis(union, joint_axis_at(union, validation.other))
