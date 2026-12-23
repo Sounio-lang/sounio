@@ -21,6 +21,7 @@ export HOME="$work/home" TMPDIR="$work/tmp" XDG_CACHE_HOME="$work/home/.cache" L
 git init -q "$work/src"
 cd "$work/src"
 git fetch -q --depth 1000 --no-tags https://github.com/Sounio-lang/sounio.git refs/heads/fix/l5-joint-differences
+git -c advice.detachedHead=false checkout -q --detach FETCH_HEAD
 CXX=$(command -v g++ || command -v c++ || command -v clang++)
 "$CXX" -std=c++23 -O2 -Wall -Wextra -pedantic tests/measure/l5_joint_attack_followup/attack_analyze.cpp -o "$work/attack_analyze"
 git -c advice.detachedHead=false checkout -q --detach "$pin"
