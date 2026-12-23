@@ -80,7 +80,9 @@ int main(int argc, char**argv) {
             const GLS exact = solve(c, false);
             const auto it = sio.find(static_cast<long long>(id) * 10 + method);
             if (it == sio.end()) throw std::runtime_error("missing SIO row");
-            const long double u = exact_mean_ld(exact.variance);
+            F exact_u;
+            mpfr_sqrt(exact_u.x, exact.variance.x, MPFR_RNDN);
+            const long double u = exact_mean_ld(exact_u);
             const long double exact_mean = exact_mean_ld(exact.mean);
             const long double err = it->second.status == 0
                 ? std::abs(static_cast<long double>(it->second.mean) - exact_mean) / u
