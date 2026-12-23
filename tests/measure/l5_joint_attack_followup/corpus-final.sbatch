@@ -20,6 +20,9 @@ export HOME="$work/home" TMPDIR="$work/tmp" XDG_CACHE_HOME="$work/home/.cache" L
 tar -xf /orangefs/training/claude/l5-joint-differences-fix/source-a31632b723.tar -C "$work/src" --strip-components=1
 cd "$work/src"
 printf '%s\n' "$pin" > "$out/head"
+git init -q
+git -c user.name=measurement -c user.email=measurement@example.invalid commit --allow-empty -qm staged-source
+export SOUNIO_TEST_SOUC_BIN="$PWD/bin/souc"
 export SOUNIO_STDLIB_PATH="$PWD/stdlib" SOUNIO_MADAROS_NOCACHE=1
 ./bin/souc --version > "$out/compiler-version"
 rc=0

@@ -21,7 +21,7 @@ exec > "$out/driver.log" 2>&1
 export HOME="$work/home" TMPDIR="$work/tmp" XDG_CACHE_HOME="$work/home/.cache" LC_ALL=C
 tar -xf /orangefs/training/claude/l5-joint-differences-fix/source-a31632b723.tar -C "$work/src" --strip-components=1
 cd "$work/src"
-test "$(git rev-parse HEAD)" = "$pin" 2>/dev/null || printf '%s\n' "$pin" > "$out/commit"
+printf '%s\n' "$pin" > "$out/commit"
 printf '%s\n' "$pin" > "$out/commit"
 export SOUNIO_STDLIB_PATH="$PWD/stdlib"
 libdir=/orangefs/training/claude/l5-joint-near-identical/libs

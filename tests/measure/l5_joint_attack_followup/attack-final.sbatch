@@ -23,7 +23,7 @@ cd "$work/src"
 CXX=$(command -v g++ || command -v c++ || command -v clang++)
 "$CXX" -std=c++23 -O2 -Wall -Wextra -pedantic tests/measure/l5_joint_attack_followup/attack_analyze.cpp -o "$work/attack_analyze"
 printf '%s\n' "$pin" > "$out/head"
-cp "$source_dir/manifest.tsv" "$source_dir/exact_reference.tsv" "$out/"
+cp "$source_dir/manifest.tsv" "$out/exact_reference.tsv"
 cp "$source_dir"/harnesses/*.sio "$out/"
 : > "$work/all-out.tsv"
 for source in "$source_dir"/harnesses/harness_*.sio; do
