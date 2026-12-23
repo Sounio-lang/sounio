@@ -1007,8 +1007,86 @@ fn solve_differences(matrix: [f64; 16], rhs: [f64; 4], n: i64) -> DifferenceSolu
     out
 }
 
+fn qr_row_norm(rows: [f64; 80], rhs: [f64; 20], row: i64, n: i64) -> f64 with Mut {
+    var sum = rhs[row] * rhs[row]
+    var compensation = 0.0
+    var c = 0
+    while c < n {
+        let term = rows[4*row+c] * rows[4*row+c]
+        let corrected = term - compensation
+        let next = sum + corrected
+        compensation = (next - sum) - corrected
+        sum = next
+        c = c + 1
+    }
+    sum
+}
+
+fn qr_column_norm(rows: [f64; 80], row_start: i64, row_count: i64, column: i64) -> f64 with Mut {
+    var sum = 0.0
+    var compensation = 0.0
+    var row = row_start
+    while row < row_count {
+        let term = rows[4*row+column] * rows[4*row+column]
+        let corrected = term - compensation
+        let next = sum + corrected
+        compensation = (next - sum) - corrected
+        sum = next
+        row = row + 1
+    }
+    sqrt(sum)
+}
+
+fn qr_column_dot(rows: [f64; 80], row_start: i64, row_count: i64, left: i64, right: i64) -> f64 with Mut {
+    var sum = 0.0
+    var compensation = 0.0
+    var row = row_start
+    while row < row_count {
+        let term = rows[4*row+left] * rows[4*row+right]
+        let corrected = term - compensation
+        let next = sum + corrected
+        compensation = (next - sum) - corrected
+        sum = next
+        row = row + 1
+    }
+    sum
+}
+
+fn qr_column_rhs_dot(rows: [f64; 80], rhs: [f64; 20], row_start: i64, row_count: i64, column: i64) -> f64 with Mut {
+    var sum = 0.0
+    var compensation = 0.0
+    var row = row_start
+    while row < row_count {
+        let term = rows[4*row+column] * rhs[row]
+        let corrected = term - compensation
+        let next = sum + corrected
+        compensation = (next - sum) - corrected
+        sum = next
+        row = row + 1
+    }
+    sum
+}
+
+fn qr_row_dot(rows: [f64; 80], weights: [f64; 4], row: i64, n: i64) -> f64 with Mut {
+    var sum = 0.0
+    var compensation = 0.0
+    var c = 0
+    while c < n {
+        let term = rows[4*row+c] * weights[c]
+        let corrected = term - compensation
+        let next = sum + corrected
+        compensation = (next - sum) - corrected
+        sum = next
+        c = c + 1
+    }
+    sum
+}
+
 // QR form of the difference solve.  The rows are explicit source-amplitude
-// and observation-residual components, so no D'D Gram matrix is formed.
+// and observation-residual components, so no D'D Gram matrix is formed.  All
+// reductions use compensated sums: the hard family deliberately puts source
+// rows many orders of magnitude apart, and an un-compensated dot product can
+// otherwise spoil the residual used by iterative refinement.
 fn solve_differences_qr(rows: [f64; 80], rhs: [f64; 20], row_count: i64, n: i64) -> DifferenceSolution with Mut, Div, Panic {
     var out = DifferenceSolution { weights: [0.0; 4], residual_variance: 0.0, status: 6, offending: 0, other: 1 }
     var a = rows
@@ -1023,9 +1101,7 @@ fn solve_differences_qr(rows: [f64; 80], rhs: [f64; 20], row_count: i64, n: i64)
         var best_norm = 0.0
         var r = i
         while r < row_count {
-            var norm = b[r] * b[r]
-            var c = 0
-            while c < n { norm = norm + a[4*r+c] * a[4*r+c]; c = c + 1 }
+            let norm = qr_row_norm(a, b, r, n)
             if norm > best_norm { best_norm = norm; best = r }
             r = r + 1
         }
@@ -1046,10 +1122,7 @@ fn solve_differences_qr(rows: [f64; 80], rhs: [f64; 20], row_count: i64, n: i64)
     var column_scale: [f64; 4] = [1.0; 4]
     var c = 0
     while c < n {
-        var norm = 0.0
-        i = 0
-        while i < row_count { norm = norm + a[4*i+c] * a[4*i+c]; i = i + 1 }
-        norm = sqrt(norm)
+        let norm = qr_column_norm(a, 0, row_count, c)
         if norm > 0.0 { column_scale[c] = norm }
         c = c + 1
     }
@@ -1070,9 +1143,7 @@ fn solve_differences_qr(rows: [f64; 80], rhs: [f64; 20], row_count: i64, n: i64)
         var pivot_norm = 0.0
         c = rank
         while c < n {
-            var norm = 0.0
-            i = rank
-            while i < row_count { norm = norm + a[4*i+c] * a[4*i+c]; i = i + 1 }
+            let norm = qr_column_norm(a, rank, row_count, c)
             if norm > pivot_norm { pivot_norm = norm; pivot = c }
             c = c + 1
         }
@@ -1091,30 +1162,21 @@ fn solve_differences_qr(rows: [f64; 80], rhs: [f64; 20], row_count: i64, n: i64)
             permutation[rank] = permutation[pivot]
             permutation[pivot] = tmp_perm
         }
-        var column_norm = 0.0
-        i = rank
-        while i < row_count { column_norm = column_norm + a[4*i+rank] * a[4*i+rank]; i = i + 1 }
-        column_norm = sqrt(column_norm)
+        let column_norm = qr_column_norm(a, rank, row_count, rank)
         let sign = if a[4*rank+rank] < 0.0 { 0.0 - 1.0 } else { 1.0 }
         let alpha = sign * column_norm
         a[4*rank+rank] = a[4*rank+rank] + alpha
-        var vtv = 0.0
-        i = rank
-        while i < row_count { vtv = vtv + a[4*i+rank] * a[4*i+rank]; i = i + 1 }
+        let vtv = qr_column_dot(a, rank, row_count, rank, rank)
         if !(vtv > 0.0) { out.offending = rank; out.other = rank; return out }
         c = rank + 1
         while c < n {
-            var dot = 0.0
-            i = rank
-            while i < row_count { dot = dot + a[4*i+rank] * a[4*i+c]; i = i + 1 }
+            let dot = qr_column_dot(a, rank, row_count, rank, c)
             let factor = 2.0 * dot / vtv
             i = rank
             while i < row_count { a[4*i+c] = a[4*i+c] - factor * a[4*i+rank]; i = i + 1 }
             c = c + 1
         }
-        var dot_rhs = 0.0
-        i = rank
-        while i < row_count { dot_rhs = dot_rhs + a[4*i+rank] * b[i]; i = i + 1 }
+        let dot_rhs = qr_column_rhs_dot(a, b, rank, row_count, rank)
         let rhs_factor = 2.0 * dot_rhs / vtv
         i = rank
         while i < row_count { b[i] = b[i] - rhs_factor * a[4*i+rank]; i = i + 1 }
@@ -1140,8 +1202,16 @@ fn solve_differences_qr(rows: [f64; 80], rhs: [f64; 20], row_count: i64, n: i64)
         i = i + 1
     }
     var residual = 0.0
+    var residual_compensation = 0.0
     i = rank
-    while i < row_count { residual = residual + b[i] * b[i]; i = i + 1 }
+    while i < row_count {
+        let term = b[i] * b[i]
+        let corrected = term - residual_compensation
+        let next = residual + corrected
+        residual_compensation = (next - residual) - corrected
+        residual = next
+        i = i + 1
+    }
     out.residual_variance = residual
     out.status = 0
     out
@@ -1430,15 +1500,13 @@ pub fn fuse_joint(n: i64, a: Fused, b: Fused, c: Fused, d: Fused) -> Fused with 
     }
     var refinement_rhs: [f64; 20] = [0.0; 20]
     var refinement = 0
-    while refinement < 2 {
+    // Iterative refinement is bounded by the number of unknowns, with two
+    // extra passes for the initial solve and the final backward-error pass;
+    // this is dimensional, not a data-tuned stopping threshold.
+    while refinement < edges + 2 {
         var row = 0
         while row < row_count {
-            var reconstructed = 0.0
-            var edge = 0
-            while edge < edges {
-                reconstructed = reconstructed + rows[4*row+edge] * sol.weights[edge]
-                edge = edge + 1
-            }
+            let reconstructed = qr_row_dot(rows, sol.weights, row, edges)
             refinement_rhs[row] = row_rhs[row] - reconstructed
             row = row + 1
         }
@@ -1449,16 +1517,16 @@ pub fn fuse_joint(n: i64, a: Fused, b: Fused, c: Fused, d: Fused) -> Fused with 
         refinement = refinement + 1
     }
     sol.residual_variance = 0.0
+    var residual_compensation = 0.0
     var residual_row = 0
     while residual_row < row_count {
-        var reconstructed = 0.0
-        var edge = 0
-        while edge < edges {
-            reconstructed = reconstructed + rows[4*residual_row+edge] * sol.weights[edge]
-            edge = edge + 1
-        }
+        let reconstructed = qr_row_dot(rows, sol.weights, residual_row, edges)
         let residual = row_rhs[residual_row] - reconstructed
-        sol.residual_variance = sol.residual_variance + residual * residual
+        let term = residual * residual
+        let corrected = term - residual_compensation
+        let next = sol.residual_variance + corrected
+        residual_compensation = (next - sol.residual_variance) - corrected
+        sol.residual_variance = next
         residual_row = residual_row + 1
     }
     var axis_weights: [f64; 4] = [0.0; 4]
