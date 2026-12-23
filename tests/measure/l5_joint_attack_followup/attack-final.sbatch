@@ -21,13 +21,13 @@ export HOME="$work/home" TMPDIR="$work/tmp" XDG_CACHE_HOME="$work/home/.cache" L
 git init -q "$work/src"
 cd "$work/src"
 git fetch -q --depth 1000 --no-tags https://github.com/Sounio-lang/sounio.git refs/heads/fix/l5-joint-differences
+CXX=$(command -v g++ || command -v c++ || command -v clang++)
+"$CXX" -std=c++23 -O2 -Wall -Wextra -pedantic tests/measure/l5_joint_attack_followup/attack_analyze.cpp -o "$work/attack_analyze"
 git -c advice.detachedHead=false checkout -q --detach "$pin"
 test "$(git rev-parse HEAD)" = "$pin"
 printf '%s\n' "$pin" > "$out/head"
 cp "$source_dir/manifest.tsv" "$source_dir/exact_reference.tsv" "$out/"
 cp "$source_dir"/harnesses/*.sio "$out/"
-CXX=$(command -v g++ || command -v c++ || command -v clang++)
-"$CXX" -std=c++23 -O2 -Wall -Wextra -pedantic tests/measure/l5_joint_attack_followup/attack_analyze.cpp -o "$work/attack_analyze"
 : > "$work/all-out.tsv"
 for source in "$source_dir"/harnesses/harness_*.sio; do
   name=$(basename "$source" .sio)
