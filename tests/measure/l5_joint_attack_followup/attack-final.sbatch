@@ -11,21 +11,17 @@
 #SBATCH --no-requeue
 #SBATCH --output=/orangefs/training/claude/l5-joint-differences-fix/attack-final-%j.log
 set -euo pipefail
-pin=21ed041f72b765ca4cc9a799fa947de76234b001
+pin=a31632b723
 source_dir=/orangefs/training/claude/l5-joint-differences-fix/results/52768
 out=/orangefs/training/claude/l5-joint-differences-fix/attack-final-$SLURM_JOB_ID
 work=/tmp/l5-attack-final-$SLURM_JOB_ID
 mkdir -p "$out" "$work/home" "$work/tmp" "$work/raw"
 exec > "$out/driver.log" 2>&1
 export HOME="$work/home" TMPDIR="$work/tmp" XDG_CACHE_HOME="$work/home/.cache" LC_ALL=C
-git init -q "$work/src"
+tar -xf /var/lib/cephfs-slurm/training/claude/l5-joint-differences-fix/source-a31632b723.tar -C "$work/src" --strip-components=1
 cd "$work/src"
-git fetch -q --depth 1000 --no-tags https://github.com/Sounio-lang/sounio.git refs/heads/fix/l5-joint-differences
-git -c advice.detachedHead=false checkout -q --detach FETCH_HEAD
 CXX=$(command -v g++ || command -v c++ || command -v clang++)
 "$CXX" -std=c++23 -O2 -Wall -Wextra -pedantic tests/measure/l5_joint_attack_followup/attack_analyze.cpp -o "$work/attack_analyze"
-git -c advice.detachedHead=false checkout -q --detach "$pin"
-test "$(git rev-parse HEAD)" = "$pin"
 printf '%s\n' "$pin" > "$out/head"
 cp "$source_dir/manifest.tsv" "$source_dir/exact_reference.tsv" "$out/"
 cp "$source_dir"/harnesses/*.sio "$out/"

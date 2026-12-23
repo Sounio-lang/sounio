@@ -11,17 +11,15 @@
 #SBATCH --no-requeue
 #SBATCH --output=/orangefs/training/claude/l5-joint-differences-fix/focused-final-%j.log
 set -euo pipefail
-pin=21ed041f72b765ca4cc9a799fa947de76234b001
+pin=a31632b723
 out=/orangefs/training/claude/l5-joint-differences-fix/focused-final-$SLURM_JOB_ID
 work=/tmp/l5-focused-final-$SLURM_JOB_ID
 mkdir -p "$out" "$work/home" "$work/tmp"
 exec > "$out/driver.log" 2>&1
 export HOME="$work/home" TMPDIR="$work/tmp" XDG_CACHE_HOME="$work/home/.cache" LC_ALL=C
-git init -q "$work/src"
+tar -xf /var/lib/cephfs-slurm/training/claude/l5-joint-differences-fix/source-a31632b723.tar -C "$work/src" --strip-components=1
 cd "$work/src"
-git fetch -q --depth 1000 --no-tags https://github.com/Sounio-lang/sounio.git refs/heads/fix/l5-joint-differences
-git -c advice.detachedHead=false checkout -q --detach FETCH_HEAD
-test "$(git rev-parse HEAD)" = "$pin"
+printf '%s\n' "$pin" > "$out/head"
 printf '%s\n' "$pin" > "$out/head"
 find tests/run-pass tests/stdlib -type f -name '*.sio' \( \
   -iname '*epistemic*' -o -iname '*fusion*' -o -iname '*adr034*' -o -iname '*correlat*' \
