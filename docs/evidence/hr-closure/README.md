@@ -110,3 +110,49 @@ directory with the three [Vitis files](vitis/).
 cp docs/evidence/hr-closure/vitis/* "$out/"
 (cd "$out" && bash run.sh)
 ```
+
+## Measurements on the composed inputs
+
+Slurm 51472 produced Gen1 with SHA-256
+`83dd4819ad17ca7439e496a08b535ec97440594d0005c3d33aa16c1e6be6e84b`.
+Slurm 51503 built the native driver from the same inputs and passed
+[18 threshold controls](driver.txt). The combined Lean report covered
+1,219 theorems, including 16 SCRev theorems using only the permitted
+`propext` and `Quot.sound` axioms. The four C++ oracle checks passed,
+including the counterexample separating the core lint from semantic
+bijectivity. ADR-038 and ADR-039 compiler and twin gates passed.
+
+| CUDA device | R3 completed calls | R3 forced CPU | R5 compared words | R5 differences |
+| --- | --- | --- | --- | --- |
+| NVIDIA L4 | 18 (51476) | refused | 24,576 (51497) | 0 |
+| NVIDIA RTX 4000 Ada | 18 (51479) | refused | 24,576 (51496) | 0 |
+| NVIDIA RTX A5000 | 18 (51483) | refused | 24,576 (51495) | 0 |
+
+The [device receipts](gpu.json) include SHA-256 digests for binaries and
+logs. The same x86-64 ELF ran on all three workers. The standalone
+sm_89 and sm_121 audit outputs had SHA-256
+`55caff80dad7c6963a023e99570ea94beb1f3e3515e1123da85f7fce7c985421`
+and `2f7f8c9e5dbd34e70af3cd486e12aed25ae8f8a1736167ef37b19a4f408d2793`.
+The sm_121 static check grants no GB10 execution credit.
+
+The [Vitis 2025.1 results](rtl.json) target xcu250-figd2104-2L-e at
+4 ns. Each top passed C simulation and XSIM Verilog co-simulation for
+four transactions. The opposite direction in each round trip runs in
+the C++ testbench. C++17 failed in the bundled standard headers, so
+these runs used GNU C++14. Identical emitted files went to both runs.
+The original inverse names passed synthesis but co-simulation collapsed
+a double underscore during wrapper lookup. The [Tcl script](vitis/check.tcl)
+aliases the inverse top at preprocessing time for both translation
+units. The forward runs used the original names.
+
+| Top | Estimated period (ns) | Synthesis interval (cycles) | RTL interval (cycles) |
+| --- | ---: | ---: | ---: |
+| 16D forward | 3.148 | 637–919 | 1,033 |
+| 16D inverse | 3.128 | 369–507 | 612 |
+| 32D forward | 3.630 | 414–1,780 | 1,897 |
+| 32D inverse | 3.552 | 541–1,907 | 2,037 |
+
+All four reports give `PipelineType=no`. The requested II=1 was missed.
+The 16D forward schedule reports carried dependencies on AXI reads
+and requests. The measurements end at RTL. They give no physical U250
+execution or post-route timing result for these four tops.
