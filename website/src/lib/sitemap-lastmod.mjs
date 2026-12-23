@@ -5,8 +5,8 @@
  * An .astro route also takes the git day of page-specific local imports
  * under website/src (.astro, .ts, .tsx, .js, .mjs, .mdx, .json), walked
  * transitively with cycle protection. Layouts, components/common, styles,
- * and site-wide i18n stay out of that walk: a navbar or locale-JSON edit
- * must not stamp every URL.
+ * site-wide i18n, and this lastmod helper stay out of that walk: a navbar,
+ * locale-JSON, or sitemap-dating edit must not stamp content URLs.
  */
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
@@ -161,8 +161,9 @@ function underSrc(absPath) {
 }
 
 /**
- * Site chrome and site-wide copy. Walking these would bump lastmod on
- * almost every URL when Header, BaseLayout, or en.json changes.
+ * Site chrome, site-wide copy, and the lastmod helper itself.
+ * Walking these would bump lastmod when Header, BaseLayout, en.json,
+ * or sitemap-lastmod.mjs changes, even if the page body did not.
  */
 function isSiteChrome(absPath) {
   const rel = posixRel(srcRoot(), absPath);
@@ -171,7 +172,8 @@ function isSiteChrome(absPath) {
     rel.startsWith('components/common/') ||
     rel.startsWith('styles/') ||
     rel === 'lib/i18n.ts' ||
-    rel.startsWith('i18n/')
+    rel.startsWith('i18n/') ||
+    rel === 'lib/sitemap-lastmod.mjs'
   );
 }
 
