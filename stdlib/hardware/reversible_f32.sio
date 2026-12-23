@@ -1,0 +1,90 @@
+// HR10.1: explicit, caller-owned state for the HR9 binary32 protocol.
+module hardware::reversible_f32
+
+use hardware::spatial_reproducible::{kulisch_f32_zero, kulisch_f32_add_bits, kulisch_f32_to_bits_rn}
+
+pub const F32_REMOVE: i64 = 4294967296
+pub const F32_QUERY: i64 = 8589934592
+pub const F32_RESET: i64 = 12884901888
+
+// Only translation is reversible. Keep counts until projection so removing
+// one of several equal NaNs, infinities or signed zeros preserves the rest.
+reversible fn translate_f32_state(s: &![i64; 15], delta: &[i64; 15]) with Mut {
+    s[0] += delta[0]
+    s[1] += delta[1]
+    s[2] += delta[2]
+    s[3] += delta[3]
+    s[4] += delta[4]
+    s[5] += delta[5]
+    s[6] += delta[6]
+    s[7] += delta[7]
+    s[8] += delta[8]
+    s[9] += delta[9]
+    s[10] += delta[10]
+    s[11] += delta[11]
+    s[12] += delta[12]
+    s[13] += delta[13]
+    s[14] += delta[14]
+}
+
+fn project_f32_state(s: &[i64; 15], out: &![i64; 16]) with Mut, Panic, Div {
+    var result = kulisch_f32_zero()
+    for k in 0..10 {
+        result.limbs[k as usize] = s[k as usize]
+    }
+    if s[10] > 0 {
+        result.nan_flag = 1
+    }
+    if s[11] > 0 {
+        result.pos_inf = 1
+    }
+    if s[12] > 0 {
+        result.neg_inf = 1
+    }
+    if s[13] > 0 {
+        result.all_neg_zero = 1
+    }
+    if s[14] > 0 {
+        result.all_neg_zero = 2
+    }
+    for k in 0..15 {
+        out[k as usize] = s[k as usize]
+    }
+    out[15] = kulisch_f32_to_bits_rn(&result)
+}
+
+// Start with a zeroed state and disjoint output. The caller guarantees at
+// most 4096 live words and membership of every removed bit pattern.
+// Slots 0..9 are signed uncarried limbs, followed by counts of NaN, +inf,
+// -inf, -0 and all other finite words. Only QUERY writes out (state + RN-even).
+// INSERT takes the low 32 bits, REMOVE adds bit 32. Reserved commands do nothing.
+pub fn f32_step(s: &![i64; 15], event: i64, out: &![i64; 16]) with Mut, Panic, Div {
+    if event == F32_RESET {
+        for k in 0..15 {
+            s[k as usize] = 0
+        }
+    } else if event == F32_QUERY {
+        project_f32_state(s, out)
+    } else if event >= 0 && event < F32_QUERY {
+        var a = kulisch_f32_zero()
+        kulisch_f32_add_bits(&!a, event)
+        var delta: [i64; 15] = [0; 15]
+        for k in 0..10 {
+            delta[k as usize] = a.limbs[k as usize]
+        }
+        delta[10] = a.nan_flag
+        delta[11] = a.pos_inf
+        delta[12] = a.neg_inf
+        if a.all_neg_zero == 1 {
+            delta[13] = 1
+        }
+        if a.all_neg_zero == 2 {
+            delta[14] = 1
+        }
+        if ((event >> 32) & 1) == 1 {
+            invert translate_f32_state(s, &delta)
+        } else {
+            translate_f32_state(s, &delta)
+        }
+    }
+}

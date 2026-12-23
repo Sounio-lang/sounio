@@ -1,0 +1,1313 @@
+//! tools/c3-cose/c3_agy_adapter.sio
+//! Cross-lane conformance adapter (L2): runs the Claude-lane Sounio verifier
+//! (crypto::cose_sign1_slh::cose_sign1_slh_verify) on the Antigravity-lane corpus
+//! (p3a_valid.tsv: 216, p3b_mutations.tsv: 119, p3d_boundary.tsv: 2,
+//! p3c_tasks.tsv: 191,830 single-bit flips) and compares every row's accept/refuse
+//! verdict and SLH-DSA call count against agy/36143/results/*.tsv.
+//!
+//! Usage:
+//!   c3_agy_adapter <agy_36143_dir> <out_dir> <jobs>
+//!
+//! Any differing row is logged with its full input (pk_hex, aad_hex, cose_hex)
+//! to <out_dir>/l2_anomalies.tsv. Verify-only; Sounio never signs.
+
+use crypto::cbor::{CborBytes, cbor_bytes_empty}
+use crypto::slh_dsa_sha2_128s::{slh_reset_compress_count, slh_get_compress_count}
+use crypto::cose_sign1_slh::{
+    CoseSlhWork, CoseSlhReport, cose_slh_work_new, cose_slh_report_new, cose_sign1_slh_verify,
+    COSE_SLH_OK,
+}
+
+const SYS_READ: i64 = 0
+const SYS_WRITE: i64 = 1
+const SYS_OPEN: i64 = 2
+const SYS_CLOSE: i64 = 3
+const SYS_FORK: i64 = 57
+const SYS_EXIT: i64 = 60
+const SYS_WAIT4: i64 = 61
+const SYS_MKDIR: i64 = 83
+const SYS_UNLINK: i64 = 87
+const SYS_CLOCK: i64 = 228
+const O_WCT: i64 = 577
+
+const PSLOT: i64 = 1024
+const RBUF_CAP: i64 = 65536
+const LINE_CAP: i64 = 327680
+const MAX_FIELDS: i64 = 24
+const WBUF0_CAP: i64 = 1048576
+const WBUF1_CAP: i64 = 262144
+const MAX_OBJS: i64 = 256
+const ARENA_CAP: i64 = 4194304
+const MAX_TASKS: i64 = 200000
+const MAX_JOBS: i64 = 48
+
+// Command-line parsing (/proc/self/cmdline)
+var CMD: [u8; 16384] = [0; 16384]
+var ARG_OFF: [i64; 64] = [0; 64]
+var ARG_N: i64 = 0
+var PATHS: [u8; 8192] = [0; 8192]
+var PLEN: [i64; 8] = [0; 8]
+var TS_BUF: [i64; 2] = [0; 2]
+var WAITW: [i64; 1] = [0; 1]
+var COPY_BUF: [u8; 65536] = [0; 65536]
+
+// Dual-channel streaming line reader
+var R_FD: [i64; 2] = [-1; 2]
+var R_POS: [i64; 2] = [0; 2]
+var R_END: [i64; 2] = [0; 2]
+var R_EOF: [i64; 2] = [0; 2]
+var R_BUF: [u8; 131072] = [0; 131072]
+var L_BUF: [u8; 655360] = [0; 655360]
+var L_LEN: [i64; 2] = [0; 2]
+var F_CNT: [i64; 2] = [0; 2]
+var F_S: [i64; 48] = [0; 48]
+var F_E: [i64; 48] = [0; 48]
+
+// Dual-slot buffered writer (slot 0: results/summary, slot 1: anomalies)
+var W_FD: [i64; 2] = [-1; 2]
+var W_LEN: [i64; 2] = [0; 2]
+var W_BUF0: [u8; 1048576] = [0; 1048576]
+var W_BUF1: [u8; 262144] = [0; 262144]
+
+// Stored P3a valid objects (reused by P3c bit-flip workers)
+var ARENA: [u8; 4194304] = [0; 4194304]
+var ARENA_USED: i64 = 0
+var OBJ_COUNT: i64 = 0
+var OBJ_ID_BUF: [u8; 8192] = [0; 8192]
+var OBJ_ID_LEN: [i64; 256] = [0; 256]
+var OBJ_BASE: [i64; 256] = [0; 256]
+var OBJ_PK_LEN: [i64; 256] = [0; 256]
+var OBJ_AAD_LEN: [i64; 256] = [0; 256]
+var OBJ_COSE_LEN: [i64; 256] = [0; 256]
+var OBJ_PROT_OFF: [i64; 256] = [0; 256]
+var OBJ_PROT_LEN: [i64; 256] = [0; 256]
+var OBJ_PAY_OFF: [i64; 256] = [0; 256]
+var OBJ_PAY_LEN: [i64; 256] = [0; 256]
+var OBJ_SIG_OFF: [i64; 256] = [0; 256]
+var OBJ_SIG_LEN: [i64; 256] = [0; 256]
+
+// Stored P3c tasks and reference results
+var TASK_COUNT: i64 = 0
+var T_OBJ: [i64; 200000] = [0; 200000]
+var T_MODE: [u8; 200000] = [0; 200000]
+var T_REG: [u8; 200000] = [0; 200000]
+var T_OFF: [i64; 200000] = [0; 200000]
+var T_BIT: [u8; 200000] = [0; 200000]
+var TASK_FOR_ROW: [i64; 200000] = [0; 200000]
+var R_SIO_ACC: [u8; 200000] = [0; 200000]
+var R_SIO_SLH: [i64; 200000] = [0; 200000]
+var R_TWIN_ACC: [u8; 200000] = [0; 200000]
+var R_TWIN_SLH: [i64; 200000] = [0; 200000]
+
+var WORKER_PIDS: [i64; 48] = [0; 48]
+
+// ------------------------------------------------------------------ utilities
+fn die(msg: string) with IO, Mut, Panic {
+    print("FATAL: ")
+    println(msg)
+    syscall6(SYS_EXIT, 2, 0, 0, 0, 0, 0)
+}
+
+fn now_ms() -> i64 with IO, Mut, Panic, Div {
+    syscall6(SYS_CLOCK, 1, &! TS_BUF, 0, 0, 0, 0)
+    return TS_BUF[0] * 1000 + (TS_BUF[1] / 1000000)
+}
+
+fn pptr(slot: i64) -> i64 {
+    return (PATHS as i64) + slot * PSLOT
+}
+
+fn p_reset(slot: i64) with Mut, Panic {
+    PLEN[slot as usize] = 0
+    PATHS[(slot * PSLOT) as usize] = 0
+}
+
+fn p_byte(slot: i64, b: i64) with IO, Mut, Panic {
+    let n = PLEN[slot as usize]
+    if n >= PSLOT - 2 { die("path too long") }
+    PATHS[(slot * PSLOT + n) as usize] = (b & 255) as u8
+    PATHS[(slot * PSLOT + n + 1) as usize] = 0
+    PLEN[slot as usize] = n + 1
+}
+
+fn p_lit(slot: i64, s: string) with IO, Mut, Panic {
+    let n = str_len(s)
+    var i: i64 = 0
+    while i < n {
+        p_byte(slot, str_char_at(s, i))
+        i = i + 1
+    }
+}
+
+fn p_int(slot: i64, v: i64) with IO, Mut, Panic, Div {
+    if v >= 10 { p_int(slot, v / 10) }
+    p_byte(slot, 48 + (v % 10))
+}
+
+fn arg_len(i: i64) -> i64 with Panic {
+    var n: i64 = 0
+    let base = ARG_OFF[i as usize]
+    while (CMD[(base + n) as usize] as i64) != 0 {
+        n = n + 1
+    }
+    return n
+}
+
+fn p_arg(slot: i64, arg_idx: i64) with IO, Mut, Panic {
+    let n = arg_len(arg_idx)
+    let base = ARG_OFF[arg_idx as usize]
+    var i: i64 = 0
+    while i < n {
+        p_byte(slot, (CMD[(base + i) as usize] as i64) & 255)
+        i = i + 1
+    }
+}
+
+fn path_agy(slot: i64, rel: string) with IO, Mut, Panic {
+    p_reset(slot)
+    p_arg(slot, 1)
+    p_byte(slot, 47)
+    p_lit(slot, rel)
+}
+
+fn path_out(slot: i64, stem: string, num: i64, ext: string) with IO, Mut, Panic, Div {
+    p_reset(slot)
+    p_arg(slot, 2)
+    p_byte(slot, 47)
+    p_lit(slot, stem)
+    if num >= 0 { p_int(slot, num) }
+    p_lit(slot, ext)
+}
+
+fn load_cmdline() with IO, Mut, Panic {
+    p_reset(0)
+    p_lit(0, "/proc/self/cmdline")
+    let fd = syscall6(SYS_OPEN, pptr(0), 0, 0, 0, 0, 0)
+    if fd < 0 { die("cannot open /proc/self/cmdline") }
+    var n: i64 = 0
+    while n < 16000 {
+        let r = syscall6(SYS_READ, fd, (CMD as i64) + n, 16000 - n, 0, 0, 0)
+        if r == -4 { continue }
+        if r <= 0 { break }
+        n = n + r
+    }
+    syscall6(SYS_CLOSE, fd, 0, 0, 0, 0, 0)
+    var start: i64 = 0
+    var i: i64 = 0
+    while i < n {
+        if (CMD[i as usize] as i64) == 0 {
+            if ARG_N < 63 {
+                ARG_OFF[ARG_N as usize] = start
+                ARG_N = ARG_N + 1
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+}
+
+fn arg_int(idx: i64) -> i64 with IO, Mut, Panic {
+    let n = arg_len(idx)
+    if n <= 0 { die("empty integer argument") }
+    let base = ARG_OFF[idx as usize]
+    var r: i64 = 0
+    var i: i64 = 0
+    while i < n {
+        let c = (CMD[(base + i) as usize] as i64) & 255
+        if c < 48 || c > 57 { die("invalid integer argument") }
+        r = r * 10 + (c - 48)
+        i = i + 1
+    }
+    return r
+}
+
+// ------------------------------------------------------------------ reader
+fn r_open(c: i64, pslot: i64) with IO, Mut, Panic {
+    let fd = syscall6(SYS_OPEN, pptr(pslot), 0, 0, 0, 0, 0)
+    if fd < 0 { die("cannot open input file") }
+    R_FD[c as usize] = fd
+    R_POS[c as usize] = 0
+    R_END[c as usize] = 0
+    R_EOF[c as usize] = 0
+    L_LEN[c as usize] = 0
+}
+
+fn r_close(c: i64) with IO, Mut, Panic {
+    let fd = R_FD[c as usize]
+    if fd >= 0 {
+        syscall6(SYS_CLOSE, fd, 0, 0, 0, 0, 0)
+        R_FD[c as usize] = -1
+    }
+}
+
+fn r_byte(c: i64) -> i64 with IO, Mut, Panic {
+    let cu = c as usize
+    if R_POS[cu] >= R_END[cu] {
+        if R_EOF[cu] != 0 { return -1 }
+        var got: i64 = -4
+        while got == -4 {
+            got = syscall6(SYS_READ, R_FD[cu], (R_BUF as i64) + c * RBUF_CAP, RBUF_CAP, 0, 0, 0)
+        }
+        if got < 0 { die("read error") }
+        if got == 0 {
+            R_EOF[cu] = 1
+            return -1
+        }
+        R_POS[cu] = 0
+        R_END[cu] = got
+    }
+    let pos = R_POS[cu]
+    R_POS[cu] = pos + 1
+    return (R_BUF[(c * RBUF_CAP + pos) as usize] as i64) & 255
+}
+
+fn r_next_line(c: i64) -> bool with IO, Mut, Panic {
+    let cu = c as usize
+    let base = c * LINE_CAP
+    var n: i64 = 0
+    while true {
+        let b = r_byte(c)
+        if b < 0 {
+            if n == 0 {
+                L_LEN[cu] = 0
+                return false
+            }
+            break
+        }
+        if b == 10 { break }
+        if n >= LINE_CAP - 1 { die("input line exceeds LINE_CAP") }
+        L_BUF[(base + n) as usize] = b as u8
+        n = n + 1
+    }
+    if n > 0 && ((L_BUF[(base + n - 1) as usize] as i64) & 255) == 13 {
+        n = n - 1
+    }
+    L_LEN[cu] = n
+    return true
+}
+
+// Next non-empty, non-'#'-comment line, split on '\t'.
+fn r_next_row(c: i64) -> bool with IO, Mut, Panic {
+    let cu = c as usize
+    let base = c * LINE_CAP
+    while r_next_line(c) {
+        let n = L_LEN[cu]
+        if n == 0 { continue }
+        if ((L_BUF[base as usize] as i64) & 255) == 35 { continue }
+        var fc: i64 = 0
+        var cur: i64 = 0
+        var i: i64 = 0
+        while i <= n {
+            var sep = false
+            if i == n {
+                sep = true
+            } else {
+                if ((L_BUF[(base + i) as usize] as i64) & 255) == 9 { sep = true }
+            }
+            if sep {
+                if fc < MAX_FIELDS {
+                    F_S[(c * MAX_FIELDS + fc) as usize] = cur
+                    F_E[(c * MAX_FIELDS + fc) as usize] = i
+                    fc = fc + 1
+                }
+                cur = i + 1
+            }
+            i = i + 1
+        }
+        F_CNT[cu] = fc
+        return true
+    }
+    return false
+}
+
+fn l_ch(c: i64, pos: i64) -> i64 with Panic {
+    return (L_BUF[(c * LINE_CAP + pos) as usize] as i64) & 255
+}
+
+fn f_start(c: i64, f: i64) -> i64 with Panic {
+    return F_S[(c * MAX_FIELDS + f) as usize]
+}
+
+fn f_end(c: i64, f: i64) -> i64 with Panic {
+    return F_E[(c * MAX_FIELDS + f) as usize]
+}
+
+fn f_eq_lit(c: i64, f: i64, s: string) -> bool with Panic {
+    let st = f_start(c, f)
+    let en = f_end(c, f)
+    let n = str_len(s)
+    if en - st != n { return false }
+    var i: i64 = 0
+    while i < n {
+        if l_ch(c, st + i) != str_char_at(s, i) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn f_eq_fields(c0: i64, f0: i64, c1: i64, f1: i64) -> bool with Panic {
+    let s0 = f_start(c0, f0)
+    let e0 = f_end(c0, f0)
+    let s1 = f_start(c1, f1)
+    let e1 = f_end(c1, f1)
+    if e0 - s0 != e1 - s1 { return false }
+    let n = e0 - s0
+    var i: i64 = 0
+    while i < n {
+        if l_ch(c0, s0 + i) != l_ch(c1, s1 + i) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn f_eq_obj_id(c: i64, f: i64, oidx: i64) -> bool with Panic {
+    let st = f_start(c, f)
+    let en = f_end(c, f)
+    let n = OBJ_ID_LEN[oidx as usize]
+    if en - st != n { return false }
+    let base = oidx * 32
+    var i: i64 = 0
+    while i < n {
+        if l_ch(c, st + i) != ((OBJ_ID_BUF[(base + i) as usize] as i64) & 255) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn f_int(c: i64, f: i64) -> i64 with IO, Mut, Panic {
+    let st = f_start(c, f)
+    let en = f_end(c, f)
+    if en <= st { die("empty integer field") }
+    var r: i64 = 0
+    var i: i64 = st
+    while i < en {
+        let ch = l_ch(c, i)
+        if ch < 48 || ch > 57 { die("non-digit in integer field") }
+        r = r * 10 + (ch - 48)
+        i = i + 1
+    }
+    return r
+}
+
+fn hex_nib(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    return -1
+}
+
+fn hex_digit(n: i64) -> i64 {
+    let d = n & 15
+    if d < 10 { return 48 + d }
+    return 87 + d
+}
+
+fn decode_cbor_field(c: i64, f: i64, dst: &!CborBytes) -> bool with Mut, Panic {
+    let st = f_start(c, f)
+    let n = f_end(c, f) - st
+    if (n & 1) != 0 { return false }
+    let blen = n >> 1
+    var i: i64 = 0
+    while i < blen {
+        let h0 = hex_nib(l_ch(c, st + (i << 1)))
+        let h1 = hex_nib(l_ch(c, st + (i << 1) + 1))
+        if h0 < 0 || h1 < 0 { return false }
+        if i < 70000 { (*dst).data[i as usize] = ((h0 << 4) | h1) as u8 }
+        i = i + 1
+    }
+    (*dst).len = blen
+    return true
+}
+
+fn decode_pk_field(c: i64, f: i64, pk: &![u8; 64]) -> i64 with Mut, Panic {
+    let st = f_start(c, f)
+    let n = f_end(c, f) - st
+    if (n & 1) != 0 { return -1 }
+    let blen = n >> 1
+    var i: i64 = 0
+    while i < blen {
+        let h0 = hex_nib(l_ch(c, st + (i << 1)))
+        let h1 = hex_nib(l_ch(c, st + (i << 1) + 1))
+        if h0 < 0 || h1 < 0 { return -1 }
+        if i < 64 { (*pk)[i as usize] = ((h0 << 4) | h1) as u8 }
+        i = i + 1
+    }
+    return blen
+}
+
+// ------------------------------------------------------------------ writer
+fn write_all(fd: i64, addr: i64, len: i64) with IO, Mut, Panic {
+    var sent: i64 = 0
+    while sent < len {
+        let k = syscall6(SYS_WRITE, fd, addr + sent, len - sent, 0, 0, 0)
+        if k > 0 {
+            sent = sent + k
+        } else if k != -4 {
+            die("write failed")
+        }
+    }
+}
+
+fn w_open(slot: i64, pslot: i64) with IO, Mut, Panic {
+    let fd = syscall6(SYS_OPEN, pptr(pslot), O_WCT, 420, 0, 0, 0)
+    if fd < 0 { die("cannot create output file") }
+    W_FD[slot as usize] = fd
+    W_LEN[slot as usize] = 0
+}
+
+fn w_flush(slot: i64) with IO, Mut, Panic {
+    let su = slot as usize
+    let n = W_LEN[su]
+    if n > 0 {
+        if slot == 0 {
+            write_all(W_FD[0], W_BUF0 as i64, n)
+        } else {
+            write_all(W_FD[1], W_BUF1 as i64, n)
+        }
+        W_LEN[su] = 0
+    }
+}
+
+fn w_close(slot: i64) with IO, Mut, Panic {
+    w_flush(slot)
+    let su = slot as usize
+    if W_FD[su] >= 0 {
+        syscall6(SYS_CLOSE, W_FD[su], 0, 0, 0, 0, 0)
+        W_FD[su] = -1
+    }
+}
+
+fn w_byte(slot: i64, b: i64) with IO, Mut, Panic {
+    let su = slot as usize
+    if slot == 0 {
+        if W_LEN[0] >= WBUF0_CAP { w_flush(0) }
+        let pos = W_LEN[0]
+        W_BUF0[pos as usize] = (b & 255) as u8
+        W_LEN[0] = pos + 1
+    } else {
+        if W_LEN[1] >= WBUF1_CAP { w_flush(1) }
+        let pos = W_LEN[1]
+        W_BUF1[pos as usize] = (b & 255) as u8
+        W_LEN[1] = pos + 1
+    }
+}
+
+fn w_lit(slot: i64, s: string) with IO, Mut, Panic {
+    let n = str_len(s)
+    var i: i64 = 0
+    while i < n {
+        w_byte(slot, str_char_at(s, i))
+        i = i + 1
+    }
+}
+
+fn w_tab(slot: i64) with IO, Mut, Panic { w_byte(slot, 9) }
+fn w_nl(slot: i64) with IO, Mut, Panic { w_byte(slot, 10) }
+
+fn w_int(slot: i64, v: i64) with IO, Mut, Panic, Div {
+    if v < 0 {
+        w_byte(slot, 45)
+        w_int(slot, 0 - v)
+        return
+    }
+    if v >= 10 { w_int(slot, v / 10) }
+    w_byte(slot, 48 + (v % 10))
+}
+
+fn w_field(slot: i64, c: i64, f: i64) with IO, Mut, Panic {
+    let st = f_start(c, f)
+    let en = f_end(c, f)
+    var i: i64 = st
+    while i < en {
+        w_byte(slot, l_ch(c, i))
+        i = i + 1
+    }
+}
+
+fn w_obj_id(slot: i64, oidx: i64) with IO, Mut, Panic {
+    let n = OBJ_ID_LEN[oidx as usize]
+    let base = oidx * 32
+    var i: i64 = 0
+    while i < n {
+        w_byte(slot, (OBJ_ID_BUF[(base + i) as usize] as i64) & 255)
+        i = i + 1
+    }
+}
+
+fn w_hex_byte(slot: i64, b: i64) with IO, Mut, Panic {
+    w_byte(slot, hex_digit((b >> 4) & 15))
+    w_byte(slot, hex_digit(b & 15))
+}
+
+fn w_hex_pk(slot: i64, pk: &[u8; 64], pk_len: i64) with IO, Mut, Panic {
+    var lim = pk_len
+    if lim > 64 { lim = 64 }
+    var i: i64 = 0
+    while i < lim {
+        w_hex_byte(slot, ((*pk)[i as usize] as i64) & 255)
+        i = i + 1
+    }
+}
+
+fn w_hex_cbor(slot: i64, buf: &CborBytes) with IO, Mut, Panic {
+    var lim = (*buf).len
+    if lim > 70000 { lim = 70000 }
+    var i: i64 = 0
+    while i < lim {
+        w_hex_byte(slot, ((*buf).data[i as usize] as i64) & 255)
+        i = i + 1
+    }
+}
+
+fn append_file_and_unlink(dst_fd: i64, pslot: i64) with IO, Mut, Panic {
+    let fd = syscall6(SYS_OPEN, pptr(pslot), 0, 0, 0, 0, 0)
+    if fd < 0 { die("cannot open worker part file") }
+    while true {
+        let r = syscall6(SYS_READ, fd, COPY_BUF as i64, 65536, 0, 0, 0)
+        if r == -4 { continue }
+        if r < 0 { die("read worker part failed") }
+        if r == 0 { break }
+        write_all(dst_fd, COPY_BUF as i64, r)
+    }
+    syscall6(SYS_CLOSE, fd, 0, 0, 0, 0, 0)
+    syscall6(SYS_UNLINK, pptr(pslot), 0, 0, 0, 0, 0)
+}
+
+// ------------------------------------------------------------------ verdicts
+fn parse_accept_word(c: i64, f: i64) -> i64 with IO, Mut, Panic {
+    if f_eq_lit(c, f, "ACCEPT") { return 1 }
+    if f_eq_lit(c, f, "REJECT") { return 0 }
+    die("unexpected verdict token (expected ACCEPT or REJECT)")
+    return 0
+}
+
+fn parse_accept_char(c: i64, f: i64) -> i64 with IO, Mut, Panic {
+    if f_eq_lit(c, f, "A") { return 1 }
+    if f_eq_lit(c, f, "R") { return 0 }
+    die("unexpected P3c verdict token (expected A or R)")
+    return 0
+}
+
+fn verdict_word(acc: i64) -> string {
+    if acc != 0 { return "ACCEPT" }
+    return "REJECT"
+}
+
+fn verdict_char(acc: i64) -> string {
+    if acc != 0 { return "A" }
+    return "R"
+}
+
+fn mode_name(m: i64) -> string {
+    if m == 0 { return "exhaustive" }
+    return "random"
+}
+
+fn reg_name(r: i64) -> string {
+    if r == 0 { return "protected" }
+    if r == 1 { return "payload" }
+    if r == 2 { return "external_aad" }
+    return "signature"
+}
+
+fn log_case_anomaly(
+    phase: string, acc: i64, calls: i64,
+    agy_sio_acc: i64, agy_sio_slh: i64, agy_twin_acc: i64, agy_twin_slh: i64,
+    pk_f: i64, aad_f: i64, cose_f: i64,
+) with IO, Mut, Panic, Div {
+    w_field(1, 0, 0)
+    w_tab(1); w_lit(1, phase)
+    w_tab(1); w_lit(1, verdict_word(acc))
+    w_tab(1); w_int(1, calls)
+    w_tab(1); w_lit(1, verdict_word(agy_sio_acc))
+    w_tab(1); w_int(1, agy_sio_slh)
+    w_tab(1); w_lit(1, verdict_word(agy_twin_acc))
+    w_tab(1); w_int(1, agy_twin_slh)
+    w_tab(1); w_field(1, 0, pk_f)
+    w_tab(1); w_field(1, 0, aad_f)
+    w_tab(1); w_field(1, 0, cose_f)
+    w_nl(1)
+}
+
+fn write_case_result_row(
+    phase: string, acc: i64, calls: i64, agy_twin_acc: i64, agy_twin_slh: i64,
+) with IO, Mut, Panic, Div {
+    w_field(0, 0, 0)
+    w_tab(0); w_lit(0, phase)
+    w_tab(0); w_lit(0, verdict_word(acc))
+    w_tab(0); w_int(0, calls)
+    w_tab(0); w_lit(0, verdict_word(agy_twin_acc))
+    w_tab(0); w_int(0, agy_twin_slh)
+    w_nl(0)
+}
+
+// ------------------------------------------------------------------ P3c worker
+fn load_arena_obj(
+    oidx: i64, pk: &![u8; 64], aad: &!CborBytes, obj: &!CborBytes,
+) -> i64 with Mut, Panic {
+    let u = oidx as usize
+    let base = OBJ_BASE[u]
+    let pkl = OBJ_PK_LEN[u]
+    let aadl = OBJ_AAD_LEN[u]
+    let cosel = OBJ_COSE_LEN[u]
+    var i: i64 = 0
+    while i < pkl {
+        (*pk)[i as usize] = ARENA[(base + i) as usize]
+        i = i + 1
+    }
+    let aad_base = base + pkl
+    i = 0
+    while i < aadl {
+        (*aad).data[i as usize] = ARENA[(aad_base + i) as usize]
+        i = i + 1
+    }
+    (*aad).len = aadl
+    let cose_base = aad_base + aadl
+    i = 0
+    while i < cosel {
+        (*obj).data[i as usize] = ARENA[(cose_base + i) as usize]
+        i = i + 1
+    }
+    (*obj).len = cosel
+    return pkl
+}
+
+fn run_p3c_worker(w: i64, lo: i64, hi: i64) with IO, Mut, Panic, Div {
+    path_out(0, "part_p3c_", w, ".tsv")
+    w_open(0, 0)
+    path_out(1, "part_anom_", w, ".tsv")
+    w_open(1, 1)
+
+    var ws = cose_slh_work_new()
+    var obj = cbor_bytes_empty()
+    var aad = cbor_bytes_empty()
+    var pk: [u8; 64] = [0; 64]
+    var pk_len: i64 = 0
+    var loaded: i64 = -1
+    var rep = cose_slh_report_new()
+
+    var tested: i64 = 0
+    var accepted: i64 = 0
+    var refused: i64 = 0
+    var total_calls: i64 = 0
+    var silent: i64 = 0
+    var mismatches: i64 = 0
+
+    var reg_tot: [i64; 4] = [0; 4]
+    var reg_ref: [i64; 4] = [0; 4]
+    var reg_calls: [i64; 4] = [0; 4]
+
+    var r: i64 = lo
+    while r < hi {
+        let ru = r as usize
+        let t = TASK_FOR_ROW[ru]
+        let tu = t as usize
+        let oidx = T_OBJ[tu]
+        if oidx != loaded {
+            pk_len = load_arena_obj(oidx, &!pk, &!aad, &!obj)
+            loaded = oidx
+        }
+
+        let mode = (T_MODE[tu] as i64) & 255
+        let reg = (T_REG[tu] as i64) & 255
+        let boff = T_OFF[tu]
+        let bit = (T_BIT[tu] as i64) & 255
+        let mask = 1 << (bit as u8)
+
+        var orig: u8 = 0
+        var flip_pos: i64 = 0
+        if reg == 2 {
+            flip_pos = boff
+            orig = aad.data[flip_pos as usize]
+            aad.data[flip_pos as usize] = (((orig as i64) & 255) ^ mask) as u8
+        } else {
+            var base_off: i64 = OBJ_PROT_OFF[oidx as usize]
+            if reg == 1 { base_off = OBJ_PAY_OFF[oidx as usize] }
+            if reg == 3 { base_off = OBJ_SIG_OFF[oidx as usize] }
+            flip_pos = base_off + boff
+            orig = obj.data[flip_pos as usize]
+            obj.data[flip_pos as usize] = (((orig as i64) & 255) ^ mask) as u8
+        }
+
+        slh_reset_compress_count()
+        let verdict = cose_sign1_slh_verify(&!ws, &obj, &aad, &pk, pk_len, &!rep)
+        let hashed = slh_get_compress_count()
+
+        var acc: i64 = 0
+        if verdict == COSE_SLH_OK { acc = 1 }
+        let calls = rep.verifier_calls
+
+        var bad_inst = false
+        if (calls == 0 && hashed != 0) || (calls != 0 && hashed == 0) {
+            silent = silent + 1
+            bad_inst = true
+        }
+
+        let agy_sio_acc = (R_SIO_ACC[ru] as i64) & 255
+        let agy_sio_slh = R_SIO_SLH[ru]
+        let agy_twin_acc = (R_TWIN_ACC[ru] as i64) & 255
+        let agy_twin_slh = R_TWIN_SLH[ru]
+
+        if bad_inst || acc != agy_sio_acc || calls != agy_sio_slh || acc != agy_twin_acc || calls != agy_twin_slh {
+            mismatches = mismatches + 1
+            w_obj_id(1, oidx)
+            w_byte(1, 58); w_lit(1, mode_name(mode))
+            w_byte(1, 58); w_lit(1, reg_name(reg))
+            w_byte(1, 58); w_int(1, boff)
+            w_byte(1, 58); w_int(1, bit)
+            w_tab(1); w_lit(1, "P3c")
+            w_tab(1); w_lit(1, verdict_char(acc))
+            w_tab(1); w_int(1, calls)
+            w_tab(1); w_lit(1, verdict_char(agy_sio_acc))
+            w_tab(1); w_int(1, agy_sio_slh)
+            w_tab(1); w_lit(1, verdict_char(agy_twin_acc))
+            w_tab(1); w_int(1, agy_twin_slh)
+            w_tab(1); w_hex_pk(1, &pk, pk_len)
+            w_tab(1); w_hex_cbor(1, &aad)
+            w_tab(1); w_hex_cbor(1, &obj)
+            w_nl(1)
+        }
+
+        if reg == 2 {
+            aad.data[flip_pos as usize] = orig
+        } else {
+            obj.data[flip_pos as usize] = orig
+        }
+
+        tested = tested + 1
+        total_calls = total_calls + calls
+        reg_tot[reg as usize] = reg_tot[reg as usize] + 1
+        reg_calls[reg as usize] = reg_calls[reg as usize] + calls
+        if acc != 0 {
+            accepted = accepted + 1
+        } else {
+            refused = refused + 1
+            reg_ref[reg as usize] = reg_ref[reg as usize] + 1
+        }
+
+        w_obj_id(0, oidx)
+        w_tab(0); w_lit(0, mode_name(mode))
+        w_tab(0); w_lit(0, reg_name(reg))
+        w_tab(0); w_int(0, boff)
+        w_tab(0); w_int(0, bit)
+        w_tab(0); w_lit(0, verdict_char(acc))
+        w_tab(0); w_int(0, calls)
+        w_tab(0); w_lit(0, verdict_char(agy_twin_acc))
+        w_tab(0); w_int(0, agy_twin_slh)
+        w_nl(0)
+
+        r = r + 1
+    }
+
+    w_close(0)
+    w_close(1)
+
+    path_out(0, "part_stat_", w, ".tsv")
+    w_open(0, 0)
+    w_int(0, tested)
+    w_tab(0); w_int(0, accepted)
+    w_tab(0); w_int(0, refused)
+    w_tab(0); w_int(0, total_calls)
+    w_tab(0); w_int(0, silent)
+    w_tab(0); w_int(0, mismatches)
+    var k: i64 = 0
+    while k < 4 {
+        w_tab(0); w_int(0, reg_tot[k as usize])
+        w_tab(0); w_int(0, reg_ref[k as usize])
+        w_tab(0); w_int(0, reg_calls[k as usize])
+        k = k + 1
+    }
+    w_nl(0)
+    w_close(0)
+}
+
+// ------------------------------------------------------------------ main
+fn main() -> i64 with IO, Mut, Panic, Div {
+    let t0 = now_ms()
+    load_cmdline()
+    if ARG_N < 4 {
+        die("usage: c3_agy_adapter <agy_36143_dir> <out_dir> <jobs>")
+    }
+    var jobs = arg_int(3)
+    if jobs < 1 { jobs = 1 }
+    if jobs > MAX_JOBS { jobs = MAX_JOBS }
+
+    p_reset(0)
+    p_arg(0, 2)
+    syscall6(SYS_MKDIR, pptr(0), 493, 0, 0, 0, 0)
+
+    // Open global anomalies log on writer slot 1
+    path_out(1, "l2_anomalies", -1, ".tsv")
+    w_open(1, 1)
+    w_lit(1, "id\tphase\tclaude_verdict\tclaude_slh\tagy_sio_verdict\tagy_sio_slh\tagy_twin_verdict\tagy_twin_slh\tpk_hex\taad_hex\tcose_hex\n")
+
+    var ws = cose_slh_work_new()
+    var obj = cbor_bytes_empty()
+    var aad = cbor_bytes_empty()
+    var pk: [u8; 64] = [0; 64]
+    var rep = cose_slh_report_new()
+
+    var silent_total: i64 = 0
+    var anomalies_total: i64 = 0
+
+    // -------------------- 1. P3a (216 valid objects) --------------------
+    path_agy(0, "corpus/p3a_valid.tsv")
+    r_open(0, 0)
+    path_agy(2, "results/p3a_results.tsv")
+    r_open(1, 2)
+    if !r_next_row(1) || !f_eq_lit(1, 0, "id") { die("missing p3a_results.tsv header") }
+
+    path_out(3, "l2_p3a_results", -1, ".tsv")
+    w_open(0, 3)
+    w_lit(0, "id\tphase\tsio_verdict\tsio_slh\ttwin_verdict\ttwin_slh\n")
+
+    var p3a_rows: i64 = 0
+    var p3a_acc: i64 = 0
+    var p3a_ref: i64 = 0
+    var p3a_calls: i64 = 0
+    var p3a_mism: i64 = 0
+
+    while r_next_row(0) {
+        if F_CNT[0] != 10 { die("p3a_valid.tsv row must have 10 fields") }
+        if !r_next_row(1) || F_CNT[1] != 6 { die("p3a_results.tsv row missing or malformed") }
+        if !f_eq_fields(0, 0, 1, 0) || !f_eq_lit(1, 1, "P3a") {
+            die("p3a row id/phase mismatch between corpus and results")
+        }
+
+        let pk_len = decode_pk_field(0, 1, &!pk)
+        if pk_len < 0 || !decode_cbor_field(0, 2, &!aad) || !decode_cbor_field(0, 3, &!obj) {
+            die("p3a hex decode failed")
+        }
+
+        // Store object in ARENA for P3c
+        let oidx = OBJ_COUNT
+        if oidx >= MAX_OBJS { die("too many p3a objects") }
+        if pk_len != 32 || aad.len > 70000 || obj.len > 70000 { die("unexpected p3a lengths") }
+        if ARENA_USED + pk_len + aad.len + obj.len > ARENA_CAP { die("p3a arena overflow") }
+
+        let id_s = f_start(0, 0)
+        let id_n = f_end(0, 0) - id_s
+        if id_n <= 0 || id_n > 31 { die("invalid p3a id length") }
+        var j: i64 = 0
+        while j < id_n {
+            OBJ_ID_BUF[(oidx * 32 + j) as usize] = l_ch(0, id_s + j) as u8
+            j = j + 1
+        }
+        OBJ_ID_LEN[oidx as usize] = id_n
+        OBJ_BASE[oidx as usize] = ARENA_USED
+        OBJ_PK_LEN[oidx as usize] = pk_len
+        OBJ_AAD_LEN[oidx as usize] = aad.len
+        OBJ_COSE_LEN[oidx as usize] = obj.len
+        OBJ_PROT_OFF[oidx as usize] = f_int(0, 4)
+        OBJ_PROT_LEN[oidx as usize] = f_int(0, 5)
+        OBJ_PAY_OFF[oidx as usize] = f_int(0, 6)
+        OBJ_PAY_LEN[oidx as usize] = f_int(0, 7)
+        OBJ_SIG_OFF[oidx as usize] = f_int(0, 8)
+        OBJ_SIG_LEN[oidx as usize] = f_int(0, 9)
+
+        j = 0
+        while j < pk_len {
+            ARENA[(ARENA_USED + j) as usize] = pk[j as usize]
+            j = j + 1
+        }
+        ARENA_USED = ARENA_USED + pk_len
+        j = 0
+        while j < aad.len {
+            ARENA[(ARENA_USED + j) as usize] = aad.data[j as usize]
+            j = j + 1
+        }
+        ARENA_USED = ARENA_USED + aad.len
+        j = 0
+        while j < obj.len {
+            ARENA[(ARENA_USED + j) as usize] = obj.data[j as usize]
+            j = j + 1
+        }
+        ARENA_USED = ARENA_USED + obj.len
+        OBJ_COUNT = oidx + 1
+
+        slh_reset_compress_count()
+        let verdict = cose_sign1_slh_verify(&!ws, &obj, &aad, &pk, pk_len, &!rep)
+        let hashed = slh_get_compress_count()
+        var acc: i64 = 0
+        if verdict == COSE_SLH_OK { acc = 1 }
+        let calls = rep.verifier_calls
+
+        var bad_inst = false
+        if (calls == 0 && hashed != 0) || (calls != 0 && hashed == 0) {
+            silent_total = silent_total + 1
+            bad_inst = true
+        }
+
+        let agy_sio_acc = parse_accept_word(1, 2)
+        let agy_sio_slh = f_int(1, 3)
+        let agy_twin_acc = parse_accept_word(1, 4)
+        let agy_twin_slh = f_int(1, 5)
+
+        if bad_inst || acc != agy_sio_acc || calls != agy_sio_slh || acc != agy_twin_acc || calls != agy_twin_slh {
+            p3a_mism = p3a_mism + 1
+            anomalies_total = anomalies_total + 1
+            log_case_anomaly("P3a", acc, calls, agy_sio_acc, agy_sio_slh, agy_twin_acc, agy_twin_slh, 1, 2, 3)
+        }
+
+        write_case_result_row("P3a", acc, calls, agy_twin_acc, agy_twin_slh)
+        p3a_rows = p3a_rows + 1
+        p3a_calls = p3a_calls + calls
+        if acc != 0 { p3a_acc = p3a_acc + 1 } else { p3a_ref = p3a_ref + 1 }
+    }
+    if r_next_row(1) { die("trailing rows in p3a_results.tsv") }
+    r_close(0)
+    r_close(1)
+    w_close(0)
+
+    // -------------------- 2. P3b (119 mutations) --------------------
+    path_agy(0, "corpus/p3b_mutations.tsv")
+    r_open(0, 0)
+    path_agy(2, "results/p3b_results.tsv")
+    r_open(1, 2)
+    if !r_next_row(1) || !f_eq_lit(1, 0, "id") { die("missing p3b_results.tsv header") }
+
+    path_out(3, "l2_p3b_results", -1, ".tsv")
+    w_open(0, 3)
+    w_lit(0, "id\tphase\tsio_verdict\tsio_slh\ttwin_verdict\ttwin_slh\n")
+
+    var p3b_rows: i64 = 0
+    var p3b_acc: i64 = 0
+    var p3b_ref: i64 = 0
+    var p3b_calls: i64 = 0
+    var p3b_mism: i64 = 0
+
+    while r_next_row(0) {
+        if F_CNT[0] != 6 { die("p3b_mutations.tsv row must have 6 fields") }
+        if !r_next_row(1) || F_CNT[1] != 6 { die("p3b_results.tsv row missing or malformed") }
+        if !f_eq_fields(0, 0, 1, 0) || !f_eq_lit(1, 1, "P3b") {
+            die("p3b row id/phase mismatch between corpus and results")
+        }
+
+        let pk_len = decode_pk_field(0, 3, &!pk)
+        if pk_len < 0 || !decode_cbor_field(0, 4, &!aad) || !decode_cbor_field(0, 5, &!obj) {
+            die("p3b hex decode failed")
+        }
+
+        slh_reset_compress_count()
+        let verdict = cose_sign1_slh_verify(&!ws, &obj, &aad, &pk, pk_len, &!rep)
+        let hashed = slh_get_compress_count()
+        var acc: i64 = 0
+        if verdict == COSE_SLH_OK { acc = 1 }
+        let calls = rep.verifier_calls
+
+        var bad_inst = false
+        if (calls == 0 && hashed != 0) || (calls != 0 && hashed == 0) {
+            silent_total = silent_total + 1
+            bad_inst = true
+        }
+
+        let agy_sio_acc = parse_accept_word(1, 2)
+        let agy_sio_slh = f_int(1, 3)
+        let agy_twin_acc = parse_accept_word(1, 4)
+        let agy_twin_slh = f_int(1, 5)
+
+        if bad_inst || acc != agy_sio_acc || calls != agy_sio_slh || acc != agy_twin_acc || calls != agy_twin_slh {
+            p3b_mism = p3b_mism + 1
+            anomalies_total = anomalies_total + 1
+            log_case_anomaly("P3b", acc, calls, agy_sio_acc, agy_sio_slh, agy_twin_acc, agy_twin_slh, 3, 4, 5)
+        }
+
+        write_case_result_row("P3b", acc, calls, agy_twin_acc, agy_twin_slh)
+        p3b_rows = p3b_rows + 1
+        p3b_calls = p3b_calls + calls
+        if acc != 0 { p3b_acc = p3b_acc + 1 } else { p3b_ref = p3b_ref + 1 }
+    }
+    if r_next_row(1) { die("trailing rows in p3b_results.tsv") }
+    r_close(0)
+    r_close(1)
+    w_close(0)
+
+    // -------------------- 3. P3d (2 boundary objects) --------------------
+    path_agy(0, "corpus/p3d_boundary.tsv")
+    r_open(0, 0)
+    path_agy(2, "results/p3d_results.tsv")
+    r_open(1, 2)
+    if !r_next_row(1) || !f_eq_lit(1, 0, "id") { die("missing p3d_results.tsv header") }
+
+    path_out(3, "l2_p3d_results", -1, ".tsv")
+    w_open(0, 3)
+    w_lit(0, "id\tphase\tsio_verdict\tsio_slh\ttwin_verdict\ttwin_slh\n")
+
+    var p3d_rows: i64 = 0
+    var p3d_acc: i64 = 0
+    var p3d_ref: i64 = 0
+    var p3d_calls: i64 = 0
+    var p3d_mism: i64 = 0
+
+    while r_next_row(0) {
+        if F_CNT[0] != 5 { die("p3d_boundary.tsv row must have 5 fields") }
+        if !r_next_row(1) || F_CNT[1] != 6 { die("p3d_results.tsv row missing or malformed") }
+        if !f_eq_fields(0, 0, 1, 0) || !f_eq_lit(1, 1, "P3d") {
+            die("p3d row id/phase mismatch between corpus and results")
+        }
+
+        let pk_len = decode_pk_field(0, 1, &!pk)
+        if pk_len < 0 || !decode_cbor_field(0, 2, &!aad) || !decode_cbor_field(0, 3, &!obj) {
+            die("p3d hex decode failed")
+        }
+        if obj.len != f_int(0, 4) { die("p3d declared byte_len mismatch") }
+
+        slh_reset_compress_count()
+        let verdict = cose_sign1_slh_verify(&!ws, &obj, &aad, &pk, pk_len, &!rep)
+        let hashed = slh_get_compress_count()
+        var acc: i64 = 0
+        if verdict == COSE_SLH_OK { acc = 1 }
+        let calls = rep.verifier_calls
+
+        var bad_inst = false
+        if (calls == 0 && hashed != 0) || (calls != 0 && hashed == 0) {
+            silent_total = silent_total + 1
+            bad_inst = true
+        }
+
+        let agy_sio_acc = parse_accept_word(1, 2)
+        let agy_sio_slh = f_int(1, 3)
+        let agy_twin_acc = parse_accept_word(1, 4)
+        let agy_twin_slh = f_int(1, 5)
+
+        if bad_inst || acc != agy_sio_acc || calls != agy_sio_slh || acc != agy_twin_acc || calls != agy_twin_slh {
+            p3d_mism = p3d_mism + 1
+            anomalies_total = anomalies_total + 1
+            log_case_anomaly("P3d", acc, calls, agy_sio_acc, agy_sio_slh, agy_twin_acc, agy_twin_slh, 1, 2, 3)
+        }
+
+        write_case_result_row("P3d", acc, calls, agy_twin_acc, agy_twin_slh)
+        p3d_rows = p3d_rows + 1
+        p3d_calls = p3d_calls + calls
+        if acc != 0 { p3d_acc = p3d_acc + 1 } else { p3d_ref = p3d_ref + 1 }
+    }
+    if r_next_row(1) { die("trailing rows in p3d_results.tsv") }
+    r_close(0)
+    r_close(1)
+    w_close(0)
+
+    // Flush anomalies log before forking P3c workers
+    w_flush(1)
+
+    // -------------------- 4. P3c (191,830 single-bit flips) --------------------
+    path_agy(0, "corpus/p3c_tasks.tsv")
+    r_open(0, 0)
+    while r_next_row(0) {
+        if F_CNT[0] != 6 { die("p3c_tasks.tsv row must have 6 fields") }
+        let tidx = TASK_COUNT
+        if tidx >= MAX_TASKS { die("too many p3c tasks") }
+        let oidx = f_int(0, 0)
+        if oidx < 0 || oidx >= OBJ_COUNT { die("p3c invalid obj_idx") }
+        if !f_eq_obj_id(0, 1, oidx) { die("p3c obj_id does not match obj_idx") }
+
+        var mode: i64 = -1
+        if f_eq_lit(0, 2, "exhaustive") { mode = 0 }
+        if f_eq_lit(0, 2, "random") { mode = 1 }
+        if mode < 0 { die("p3c unknown mode") }
+
+        var reg: i64 = -1
+        var rlen: i64 = 0
+        if f_eq_lit(0, 3, "protected") { reg = 0; rlen = OBJ_PROT_LEN[oidx as usize] }
+        if f_eq_lit(0, 3, "payload") { reg = 1; rlen = OBJ_PAY_LEN[oidx as usize] }
+        if f_eq_lit(0, 3, "external_aad") { reg = 2; rlen = OBJ_AAD_LEN[oidx as usize] }
+        if f_eq_lit(0, 3, "signature") { reg = 3; rlen = OBJ_SIG_LEN[oidx as usize] }
+        if reg < 0 { die("p3c unknown region") }
+
+        let boff = f_int(0, 4)
+        let bit = f_int(0, 5)
+        if boff < 0 || boff >= rlen || bit < 0 || bit >= 8 { die("p3c offset/bit out of range") }
+
+        let tu = tidx as usize
+        T_OBJ[tu] = oidx
+        T_MODE[tu] = mode as u8
+        T_REG[tu] = reg as u8
+        T_OFF[tu] = boff
+        T_BIT[tu] = bit as u8
+        TASK_COUNT = tidx + 1
+    }
+    r_close(0)
+
+    // agy/36143/results/p3c_results.tsv concatenates 16 shards (task_idx % 16 == shard)
+    var row_pos: i64 = 0
+    var sh: i64 = 0
+    while sh < 16 {
+        var t: i64 = sh
+        while t < TASK_COUNT {
+            TASK_FOR_ROW[row_pos as usize] = t
+            row_pos = row_pos + 1
+            t = t + 16
+        }
+        sh = sh + 1
+    }
+    if row_pos != TASK_COUNT { die("shard mapping count mismatch") }
+
+    path_agy(0, "results/p3c_results.tsv")
+    r_open(0, 0)
+    if !r_next_row(0) || !f_eq_lit(0, 0, "obj_id") { die("missing p3c_results.tsv header") }
+
+    var r_idx: i64 = 0
+    while r_next_row(0) {
+        if F_CNT[0] != 9 { die("p3c_results.tsv row must have 9 fields") }
+        if r_idx >= TASK_COUNT { die("extra rows in p3c_results.tsv") }
+        let t = TASK_FOR_ROW[r_idx as usize]
+        let tu = t as usize
+        let oidx = T_OBJ[tu]
+        let mode = (T_MODE[tu] as i64) & 255
+        let reg = (T_REG[tu] as i64) & 255
+        if !f_eq_obj_id(0, 0, oidx) || !f_eq_lit(0, 1, mode_name(mode)) || !f_eq_lit(0, 2, reg_name(reg)) {
+            die("p3c_results.tsv row key mismatch")
+        }
+        if f_int(0, 3) != T_OFF[tu] || f_int(0, 4) != ((T_BIT[tu] as i64) & 255) {
+            die("p3c_results.tsv offset/bit mismatch")
+        }
+        let ru = r_idx as usize
+        R_SIO_ACC[ru] = parse_accept_char(0, 5) as u8
+        R_SIO_SLH[ru] = f_int(0, 6)
+        R_TWIN_ACC[ru] = parse_accept_char(0, 7) as u8
+        R_TWIN_SLH[ru] = f_int(0, 8)
+        r_idx = r_idx + 1
+    }
+    r_close(0)
+    if r_idx != TASK_COUNT { die("p3c_results.tsv row count mismatch") }
+
+    // Fork parallel P3c workers
+    let parent_anom_fd = W_FD[1]
+    var w: i64 = 0
+    while w < jobs {
+        let lo = (w * TASK_COUNT) / jobs
+        let hi = ((w + 1) * TASK_COUNT) / jobs
+        let pid = syscall6(SYS_FORK, 0, 0, 0, 0, 0, 0)
+        if pid < 0 { die("fork failed") }
+        if pid == 0 {
+            if parent_anom_fd >= 0 {
+                syscall6(SYS_CLOSE, parent_anom_fd, 0, 0, 0, 0, 0)
+            }
+            W_FD[0] = -1; W_LEN[0] = 0
+            W_FD[1] = -1; W_LEN[1] = 0
+            run_p3c_worker(w, lo, hi)
+            syscall6(SYS_EXIT, 0, 0, 0, 0, 0, 0)
+        }
+        WORKER_PIDS[w as usize] = pid
+        w = w + 1
+    }
+
+    w = 0
+    while w < jobs {
+        var wp: i64 = -4
+        while wp == -4 {
+            WAITW[0] = 0
+            wp = syscall6(SYS_WAIT4, WORKER_PIDS[w as usize], &! WAITW, 0, 0, 0, 0)
+        }
+        if wp != WORKER_PIDS[w as usize] { die("wait4 failed for P3c worker") }
+        let st = WAITW[0] & 65535
+        if (st & 127) != 0 || ((st >> 8) & 255) != 0 {
+            die("P3c worker exited non-zero")
+        }
+        w = w + 1
+    }
+
+    // Assemble l2_p3c_results.tsv, append worker anomalies, and sum worker stats
+    path_out(3, "l2_p3c_results", -1, ".tsv")
+    w_open(0, 3)
+    w_lit(0, "obj_id\tmode\tregion\tbyte_off\tbit_idx\tsio_verdict\tsio_slh\ttwin_verdict\ttwin_slh\n")
+    w_flush(0)
+
+    var p3c_rows: i64 = 0
+    var p3c_acc: i64 = 0
+    var p3c_ref: i64 = 0
+    var p3c_calls: i64 = 0
+    var p3c_mism: i64 = 0
+    var reg_tot: [i64; 4] = [0; 4]
+    var reg_ref: [i64; 4] = [0; 4]
+    var reg_calls: [i64; 4] = [0; 4]
+
+    w = 0
+    while w < jobs {
+        path_out(4, "part_p3c_", w, ".tsv")
+        append_file_and_unlink(W_FD[0], 4)
+
+        path_out(4, "part_anom_", w, ".tsv")
+        append_file_and_unlink(W_FD[1], 4)
+
+        path_out(4, "part_stat_", w, ".tsv")
+        r_open(0, 4)
+        if !r_next_row(0) || F_CNT[0] != 18 { die("malformed worker stat file") }
+        p3c_rows = p3c_rows + f_int(0, 0)
+        p3c_acc = p3c_acc + f_int(0, 1)
+        p3c_ref = p3c_ref + f_int(0, 2)
+        p3c_calls = p3c_calls + f_int(0, 3)
+        silent_total = silent_total + f_int(0, 4)
+        let wm = f_int(0, 5)
+        p3c_mism = p3c_mism + wm
+        anomalies_total = anomalies_total + wm
+        var k: i64 = 0
+        while k < 4 {
+            reg_tot[k as usize] = reg_tot[k as usize] + f_int(0, 6 + 3 * k)
+            reg_ref[k as usize] = reg_ref[k as usize] + f_int(0, 7 + 3 * k)
+            reg_calls[k as usize] = reg_calls[k as usize] + f_int(0, 8 + 3 * k)
+            k = k + 1
+        }
+        r_close(0)
+        syscall6(SYS_UNLINK, pptr(4), 0, 0, 0, 0, 0)
+        w = w + 1
+    }
+
+    w_close(0)
+    w_close(1)
+
+    let wall_ms = now_ms() - t0
+    let total_rows = p3a_rows + p3b_rows + p3d_rows + p3c_rows
+    var l2_ok = true
+    if p3a_rows != 216 || p3b_rows != 119 || p3d_rows != 2 || p3c_rows != 191830 { l2_ok = false }
+    if p3a_mism != 0 || p3b_mism != 0 || p3d_mism != 0 || p3c_mism != 0 { l2_ok = false }
+    if silent_total != 0 || anomalies_total != 0 { l2_ok = false }
+
+    path_out(0, "l2_summary", -1, ".txt")
+    w_open(0, 0)
+    w_lit(0, "wall_ms="); w_int(0, wall_ms); w_nl(0)
+    w_lit(0, "workers="); w_int(0, jobs); w_nl(0)
+    w_lit(0, "p3a_rows="); w_int(0, p3a_rows)
+    w_lit(0, " accepted="); w_int(0, p3a_acc)
+    w_lit(0, " refused="); w_int(0, p3a_ref)
+    w_lit(0, " calls="); w_int(0, p3a_calls)
+    w_lit(0, " mismatches="); w_int(0, p3a_mism); w_nl(0)
+    w_lit(0, "p3b_rows="); w_int(0, p3b_rows)
+    w_lit(0, " accepted="); w_int(0, p3b_acc)
+    w_lit(0, " refused="); w_int(0, p3b_ref)
+    w_lit(0, " calls="); w_int(0, p3b_calls)
+    w_lit(0, " mismatches="); w_int(0, p3b_mism); w_nl(0)
+    w_lit(0, "p3d_rows="); w_int(0, p3d_rows)
+    w_lit(0, " accepted="); w_int(0, p3d_acc)
+    w_lit(0, " refused="); w_int(0, p3d_ref)
+    w_lit(0, " calls="); w_int(0, p3d_calls)
+    w_lit(0, " mismatches="); w_int(0, p3d_mism); w_nl(0)
+    w_lit(0, "p3c_rows="); w_int(0, p3c_rows)
+    w_lit(0, " accepted="); w_int(0, p3c_acc)
+    w_lit(0, " refused="); w_int(0, p3c_ref)
+    w_lit(0, " calls="); w_int(0, p3c_calls)
+    w_lit(0, " mismatches="); w_int(0, p3c_mism); w_nl(0)
+    var rk: i64 = 0
+    while rk < 4 {
+        w_lit(0, "p3c_region="); w_lit(0, reg_name(rk))
+        w_lit(0, " rows="); w_int(0, reg_tot[rk as usize])
+        w_lit(0, " refused="); w_int(0, reg_ref[rk as usize])
+        w_lit(0, " calls="); w_int(0, reg_calls[rk as usize]); w_nl(0)
+        rk = rk + 1
+    }
+    w_lit(0, "total_rows="); w_int(0, total_rows); w_nl(0)
+    w_lit(0, "silent_instrumentation_mismatches="); w_int(0, silent_total); w_nl(0)
+    w_lit(0, "anomalies_logged="); w_int(0, anomalies_total); w_nl(0)
+    if l2_ok {
+        w_lit(0, "L2=held\n")
+    } else {
+        w_lit(0, "L2=failed\n")
+    }
+    w_close(0)
+
+    if l2_ok {
+        println("C3_AGY_ADAPTER L2=held total_rows=192167 anomalies=0")
+        return 0
+    }
+    println("C3_AGY_ADAPTER L2=failed")
+    return 1
+}

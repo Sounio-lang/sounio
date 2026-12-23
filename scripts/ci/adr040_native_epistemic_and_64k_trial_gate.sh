@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # adr040_native_epistemic_and_64k_trial_gate.sh — ADR-040 (EPI40) CI gate.
 # Verifies:
-#   1. All 8 pre-codegen compile-fail witnesses (E361..E364, E371..E374) refuse
+#   1. All 13 pre-codegen compile-fail witnesses (E361..E364, E371..E374) refuse
 #      cleanly via `sounio_expect_refusal` with zero artifact emission.
 #   2. Positive native witness (`adr040_native_selective_anytime_rung3.sio`) +
 #      regression witness (`fusion_identity_gls.sio`) compile and pass cleanly.
@@ -52,6 +52,8 @@ TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/adr040-gate.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 NEG_CASES=(
+  "tests/compile-fail/hr_c8_e361_unchecked_contrast.sio:E361"
+  "tests/compile-fail/hr_c8_e361_unrelated_drop.sio:E361"
   "tests/compile-fail/adr040_e361_post_selection_unconditioned_fusion.sio:E361"
   "tests/compile-fail/adr040_e361_interprocedural_rademacher_or_gt15.sio:E361"
   "tests/compile-fail/adr040_e361_rademacher_or_gt15_cov_only_insufficient.sio:E361"
@@ -82,10 +84,11 @@ for spec in "${NEG_CASES[@]}"; do
   echo "PASS [$tag] refused pre-codegen with error[$code]"
   neg_checked=$((neg_checked + 1))
 done
-require_min_count "$neg_checked" 11 "compile-fail witnesses"
+require_min_count "$neg_checked" 13 "compile-fail witnesses"
 
 for pos_spec in \
   "tests/run-pass/adr040_native_selective_anytime_rung3.sio:ADR040_NATIVE_EPISTEMIC_PASS:" \
+  "tests/run-pass/hr_c8_statistical_admission.sio:HR_C8_ADMISSION_PASS:" \
   "tests/run-pass/fusion_identity_gls.sio:W1 PASS:" \
   "benchmarks/gpu/adr040_64k_selective_ville_rung3_trial.sio:ADR040_64K_TRIAL_CPU_PASS:--cpu-only"; do
   IFS=':' read -r pos_src pos_pat pos_args <<< "$pos_spec"
@@ -116,4 +119,4 @@ for pos_spec in \
 done
 
 gate_measured_yes
-gate_pass "neg=${neg_checked}/11 pos=2/2 trial_cpu=1/1"
+gate_pass "neg=${neg_checked}/13 pos=3/3 trial_cpu=1/1"

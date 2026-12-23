@@ -150,11 +150,11 @@ function sameDocument(english, localized) {
 }
 
 /**
- * `compiler/effect-system` and `effects` were rewritten in English. Most
- * locale files are still the previous short pages, so a prose inequality is
- * not a translation: a locale file joins only when it shares identifiers with
- * the English page (`/zh/` effect-system is a full translation of the
- * current checker page). Other documents keep the prose test.
+ * `compiler/effect-system` and `effects` were rewritten in English. A locale
+ * file joins when it shares identifiers with the English page, so a short
+ * page that merely differs in prose stays out. `compiler/effect-system` is
+ * translated in every locale. `effects` locale files are still the previous
+ * short pages. Other documents keep the prose test.
  */
 const SAME_DOCUMENT_SLUGS = new Set(['compiler/effect-system', 'effects']);
 
@@ -316,6 +316,20 @@ export function canonicalPathname(pathname) {
 export function isIndexableUrl(pathname) {
   if (isRedirectPath(pathname)) return false;
   return indexableLocales(pathname).includes(localeFromPath(pathname));
+}
+
+/**
+ * Href for a shell page from a given locale. Use the locale URL only when
+ * that URL is indexable. Otherwise use the English URL. A built stub that
+ * is noindex (for example `/pt/install/`) is not a crawl target.
+ *
+ * @param {string} bare trailing-slash path without a locale prefix
+ * @param {string} locale
+ */
+export function indexableLocalePath(bare, locale) {
+  const candidate = localizedPath(bare, locale);
+  if (isIndexableUrl(candidate)) return candidate;
+  return localizedPath(bare, 'en');
 }
 
 /**

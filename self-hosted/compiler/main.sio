@@ -54,7 +54,7 @@ use module_frontend::{module_frontend_identity_pass}
 use module_frontend::{load_multimodule_ir, load_multimodule_ir_traced, load_multimodule_ir_into, load_multimodule_ir_fn_count_traced, load_multimodule_ir_probe_summary, load_multimodule_ir_probe_summary_traced, empty_load_multimodule_ir_trace, module_frontend_compile_imported_to_file, module_frontend_compile_imported_to_file_for_target, module_frontend_compile_imported_to_file_for_target_with_preflight, module_frontend_try_fast_warm_compile_to_file}
 use module_frontend::{preflight_multimodule_frontend, load_multimodule_epistemic_into, MultiModuleIrResult, MultiModuleFrontendResult, LoadMultimoduleIrTrace, empty_multimodule_ir_result, bridge_lower_single_module_box, ModuleFrontendLowerBoxResult, module_frontend_import_files_from_source, ImportPathList, module_frontend_preflight_shared_active}
 use module_frontend::{ModuleClosure, module_frontend_collect_ast_closure_into, module_frontend_file_maybe_has_use, module_frontend_preflight_check_single_shared, module_frontend_preflight_collect_shared_into, module_frontend_preflight_identity_shared, module_frontend_preflight_prepare_shared, module_frontend_preflight_set_paths, module_frontend_preflight_publish_shared, module_frontend_preflight_session_end}
-use check::check::{checker_swap_native_libm}
+use check::check::{checker_swap_native_libm, checker_persistent_target, checker_persistent_fpga, checker_take_persistent, checker_take_records}
 use module_parse::{ImportList, load_module_file, extract_imports_from_ast, file_exists}
 use frontend_callsite_probe::{run_frontend_callsite_probe}
 use claim_executor::{claim_executor_verify}
@@ -96,6 +96,8 @@ use gpu::epistemic_spirv::*
 use gpu::ptx::*
 use gpu::kaxi_to_ptx::*
 use compiler::codegen::hardware::fpga_emit::{fpga_emit_file, fpga_file_has_spatial_contract, fpga_emit_lean_cert}
+use compiler::codegen::hardware::persistent::{fpga_emit_service}
+use compiler::codegen::hardware::records::{fpga_emit_records}
 use gpu::metal::*
 use gpu::cuda_tile::*
 use gpu::kaxi_backend::{kaxi_asm_to_string}
@@ -1830,6 +1832,10 @@ fn compiler_visibility_preflight(source_path: string) -> bool with IO, Mut, Pani
 fn compiler_visibility_preflight_with_handoff(
     source_path: string
 ) -> bool with IO, Mut, Panic, Div, Alloc {
+    compiler_checked_handoff(source_path, "")
+}
+
+fn compiler_checked_handoff(source_path: string, fpga_output: string) -> bool with IO, Mut, Panic, Div, Alloc {
     // Copilot review (PR #2515): AST_PATH_RANGE_NAME_OVERFLOWED and
     // AST_NAMED_ITEM_TERMINAL_OVERFLOWED (parser/ast.sio) are durable
     // process-global flags this function's own verdicts below fold in
@@ -1927,6 +1933,7 @@ fn compiler_visibility_preflight_with_handoff(
         print("share-preflight: typecheck_count=1 modules=1 verdict=")
         print_int(single_verdict)
         print("\n")
+        if ok { compiler_capture_service(&closure, source_path, fpga_output) }
         module_frontend_preflight_session_end()
         return ok
     }
@@ -1997,6 +2004,7 @@ fn compiler_visibility_preflight_with_handoff(
         module_frontend_preflight_session_end()
         return false
     }
+    compiler_capture_service(&closure, source_path, fpga_output)
     module_frontend_preflight_publish_shared(closure.paths, closure.node_count, verdict)
     true
 }
@@ -2068,6 +2076,7 @@ fn run_science_boundary_closure_report(
 }
 
 fn run_check_mode(args: ArgList, flag_index: i64) with IO, Mut, Panic, Div, Alloc {
+    checker_persistent_target(false)
     let source_path = compiler_mode_source_arg(args, flag_index, "--check")
     if !compiler_preflight_source_input(source_path) {
         panic("check failed")
@@ -3112,7 +3121,7 @@ fn compiler_build_native_target(source_path: string, out_path: string, optimize:
     if !compiler_preflight_source_input(source_path) {
         panic("native-v2-compile failed: source not readable")
     }
-    if !verify_claims {
+    if !verify_claims && !compiler_storage_skip_warm(source_path) {
         let fast_rc = module_frontend_try_fast_warm_compile_to_file(source_path, out_path, optimize, requested_target, explicit_target)
         if fast_rc >= 0 {
             let _restored_math_fast = checker_swap_native_libm(previous_math)
@@ -3140,6 +3149,74 @@ fn compiler_build_native_target(source_path: string, out_path: string, optimize:
     rc
 }
 
+// A hint can only request a full parse. Only the FnDef bit selects storage.
+// Skip cached lowering for candidates until its key covers the storage plan.
+fn compiler_storage_hint(path: string) -> bool with IO, Mut, Panic, Div {
+    let src = read_file(path)
+    let n = str_len(src)
+    var i: i64 = 0
+    while i + 7 <= n {
+        if src[i as usize] == (115 as i8) {
+            var k: i64 = 1
+            while k < 7 && src[(i + k) as usize] == (str_char_at("storage", k) as i8) { k = k + 1 }
+            if k == 7 { return true }
+        }
+        if i + 10 <= n && src[i as usize] == (112 as i8) {
+            var j: i64 = 1
+            while j < 10 && src[(i + j) as usize] == (str_char_at("persistent", j) as i8) { j = j + 1 }
+            if j == 10 { return true }
+        }
+        i = i + 1
+    }
+    false
+}
+
+fn compiler_storage_skip_warm(path: string) -> bool with IO, Mut, Panic, Div {
+    if str_len(read_env("SOUNIO_MODULE_IR_CACHE_DIR")) == 0 { return false }
+    compiler_storage_hint(path)
+}
+
+fn compiler_fpga_preflight_needed(path: string) -> bool with IO, Mut, Panic, Div, Alloc {
+    compiler_storage_hint(path) || module_frontend_file_maybe_has_use(path) || fpga_file_has_spatial_contract(path)
+}
+
+// The single-module frontend drops its AST before returning. Consume the
+// checked declaration after the entire verdict, before either teardown.
+fn compiler_capture_service(closure: &ModuleClosure, input: string, output: string) with IO, Mut, Panic, Div, Alloc {
+    if str_len(output) == 0 { return }
+    match checker_take_records() {
+        Some(storage) => {
+            fpga_emit_records(&(*storage), output)
+            return
+        }
+        None => {}
+    }
+    match checker_take_persistent() {
+        None => { fpga_emit_file(input, output) }
+        Some(plan) => fpga_emit_service(&(*plan), &(*closure).paths, (*closure).node_count, output),
+    }
+}
+
+fn compiler_fpga_dispatch(input: string, output: string, certified: bool) -> bool with IO, Mut, Panic, Div, Alloc {
+    if str_len(output) == 0 { return false }
+    // The certificate path has already preflighted and rejected storage.
+    if !certified && compiler_fpga_preflight_needed(input) {
+        let ok = compiler_checked_handoff(input, output)
+        module_frontend_preflight_session_end()
+        return ok
+    }
+    fpga_emit_file(input, output)
+    true
+}
+
+fn compiler_storage_target(target: string, cert: string) with Mut, Panic, Div {
+    if str_eq(target, "fpga-u250") && str_len(cert) == 0 {
+        checker_persistent_fpga()
+    } else {
+        checker_persistent_target(str_len(cert) > 0 || !(str_eq(target, "") || str_eq(target, "native") || str_eq(target, "native-auto")))
+    }
+}
+
 fn run_native_v2_compile_mode(args: ArgList, flag_index: i64) with IO, Mut, Panic, Div, Alloc {
     let execute_after_compile = arg_list_get(args, flag_index) == "run"
     let source_path = compiler_mode_source_arg(args, flag_index, "--native-v2-compile")
@@ -3153,22 +3230,24 @@ fn run_native_v2_compile_mode(args: ArgList, flag_index: i64) with IO, Mut, Pani
     // capability as the actual compile, without relaxing Linux/check defaults.
     let requested_target = compiler_mode_option_string(args, "-t", "--target", "native")
     let lean_cert_path = compiler_mode_option_string(args, "--emit-lean-cert", "--emit-lean-cert", "")
+    compiler_storage_target(requested_target, lean_cert_path)
+    if compiler_mode_has_flag(args, "--gpu-target") { checker_persistent_target(true) }
     if str_eq(requested_target, "fpga-u250") {
         // FPGA U250 target (SIO-307, ADR-022 / ADR-037 / ADR-044 / ADR-049):
         // Spatial-contract kernels run full typecheck + RecMII/ResMII/reproducibility
         // verification before emitting Vitis HLS C++ and optional Lean 4 certificates.
-        if fpga_file_has_spatial_contract(source_path) || str_len(lean_cert_path) > 0 {
+        if str_len(lean_cert_path) > 0 {
             if !compiler_visibility_preflight_with_handoff(source_path) {
                 println("note: preflight covers module-closure parsing AND the full multi-module typecheck; see the diagnostics above for the actual cause")
                 panic("fpga-u250 spatial contract check failed")
             }
-        }
-        if str_len(lean_cert_path) > 0 {
             if fpga_emit_lean_cert(source_path, lean_cert_path) != 0 {
                 panic("fpga-u250 lean cert emission failed (E420)")
             }
         }
-        fpga_emit_file(source_path, out_path)
+        if !compiler_fpga_dispatch(source_path, out_path, str_len(lean_cert_path) > 0) {
+            panic("fpga-u250 spatial contract check failed")
+        }
         print("native_v2_compile: emitted path=")
         print(out_path)
         print("\n")
@@ -5232,6 +5311,7 @@ fn compile(opts: CompilerOptions) -> CompileResult with IO, Mut, Panic, Div, All
 }
 
 fn compile_with_target_options(opts: CompilerOptions) -> CompileResult with IO, Mut, Panic, Div, Alloc {
+    compiler_storage_target(opts.target, opts.emit_lean_cert)
     if !file_exists(opts.input_file) {
         var file_errors = compile_errors_new()
         file_errors = compile_errors_push(file_errors, compile_format_error_at(opts.input_file, 0, 0, "could not read input file"))
@@ -5266,21 +5346,17 @@ fn compile_with_target_options(opts: CompilerOptions) -> CompileResult with IO, 
 
     if str_eq(opts.target, "fpga-u250") {
         // FPGA U250 target (SIO-307, ADR-022 / ADR-037 / ADR-044 / ADR-049):
-        if fpga_file_has_spatial_contract(opts.input_file) && str_len(opts.emit_lean_cert) == 0 {
-            if !compiler_visibility_preflight_with_handoff(opts.input_file) {
-                println("note: preflight covers module-closure parsing AND the full multi-module typecheck; see the diagnostics above for the actual cause")
-                var fpga_errors = compile_errors_new()
-                fpga_errors = compile_errors_push(fpga_errors, "error: preflight failed (spatial/reproducibility contract check — see run_check_mode output above)")
-                return CompileResult {
-                    success: false,
-                    errors: fpga_errors,
-                    output: "",
-                }
-            }
-        }
         var fpga_output = opts.output_file
         if str_len(fpga_output) == 0 { fpga_output = "fpga_kernel.cpp" }
-        fpga_emit_file(opts.input_file, fpga_output)
+        if !compiler_fpga_dispatch(opts.input_file, fpga_output, str_len(opts.emit_lean_cert) > 0) {
+            var fpga_errors = compile_errors_new()
+            fpga_errors = compile_errors_push(fpga_errors, "error: preflight failed (spatial/reproducibility contract check — see run_check_mode output above)")
+            return CompileResult {
+                success: false,
+                errors: fpga_errors,
+                output: "",
+            }
+        }
         return CompileResult {
             success: true,
             errors: compile_errors_new(),
@@ -5305,6 +5381,7 @@ fn compile_with_target_options(opts: CompilerOptions) -> CompileResult with IO, 
     let fast_explicit_target = opts.target != "" && opts.target != "native" && opts.target != "native-auto"
     let fast_target_spec = native_resolve_target(opts.target, "auto", fast_explicit_target)
     if !opts.emit_manifest && !opts.emit_ast && !opts.emit_tokens && !opts.use_profile &&
+       !compiler_storage_skip_warm(opts.input_file) &&
        str_len(opts.gpu_target) == 0 && !str_eq(opts.target, "llvm") && !str_eq(opts.target, "wasm") &&
        !str_eq(opts.target, "fpga-u250") && module_frontend_file_maybe_has_use(opts.input_file) &&
        (fast_target_spec.arch_id == ARCH_X86_64() || fast_target_spec.arch_id == ARCH_AARCH64()) &&
@@ -30649,6 +30726,12 @@ fn run_gpu_compile_pipeline(
     gpu_target: string,
     gpu_binary_format: string
 ) -> i32 with IO, Mut, Div, Panic, Alloc {
+    if compiler_storage_hint(input_path) || module_frontend_file_maybe_has_use(input_path) {
+        checker_persistent_target(true)
+        // exit_process is a stub in the seed. Report a failing command even
+        // when the GPU dispatch caller would otherwise return success.
+        if !compiler_visibility_preflight(input_path) { panic("GPU storage preflight failed") }
+    }
     gpu_param_plan_clear_refusal()
     print("GPU dispatch: input=")
     print(input_path)
@@ -31424,6 +31507,7 @@ fn main() with IO, Mut, Panic, Div, Alloc {
         println("")
     }
 
+    compiler_storage_target(opts.target, opts.emit_lean_cert)
     if compiler_try_default_native_v2_single(opts) {
         return
     }

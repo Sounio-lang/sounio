@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ADR-053 Gate: Hardware-Syndrome Selective Epistemic Conditioning (alpha + gamma + Silicon, E421..E425)
+# ADR-053 Gate: Hardware-Syndrome Selective Epistemic Conditioning (alpha + gamma + Silicon, E441..E445)
 
 set -euo pipefail
 
@@ -40,15 +40,15 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "${TMP}"' EXIT
 
 NEG_CASES=(
-  "tests/compile-fail/adr053_e421_unconditioned_seu_fusion.sio|E421"
-  "tests/compile-fail/adr053_e422_hardware_censoring_bias.sio|E422"
-  "tests/compile-fail/adr053_e423_split_brain_extraction.sio|E423"
-  "tests/compile-fail/adr053_e424_unsynced_spatial_merge.sio|E424"
-  "tests/compile-fail/adr053_e425_reference_is_lane.sio|E425"
-  "tests/compile-fail/adr053_e425_repeated_lane.sio|E425"
-  "tests/compile-fail/adr053_e425_unconditioned.sio|E425"
-  "tests/compile-fail/adr053_e425_wrong_vote.sio|E425"
-  "tests/compile-fail/adr053_e425_bare_exact.sio|E425"
+  "tests/compile-fail/adr053_e441_unconditioned_seu_fusion.sio|E441"
+  "tests/compile-fail/adr053_e442_hardware_censoring_bias.sio|E442"
+  "tests/compile-fail/adr053_e443_split_brain_extraction.sio|E443"
+  "tests/compile-fail/adr053_e444_unsynced_spatial_merge.sio|E444"
+  "tests/compile-fail/adr053_e445_reference_is_lane.sio|E445"
+  "tests/compile-fail/adr053_e445_repeated_lane.sio|E445"
+  "tests/compile-fail/adr053_e445_unconditioned.sio|E445"
+  "tests/compile-fail/adr053_e445_wrong_vote.sio|E445"
+  "tests/compile-fail/adr053_e445_bare_exact.sio|E445"
 )
 
 neg_count=0

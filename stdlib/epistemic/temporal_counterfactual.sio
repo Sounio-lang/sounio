@@ -17,7 +17,7 @@
 //        I_joint = I_factual + I_cf - I_prefix
 //      verifying zero double-counting of 0..k-1 evidence.
 
-use math::pure::{abs, max, sqrt}
+use math::pure::{abs, is_finite, sqrt}
 
 // ============================================================================
 // 1. ADR-025 CANTELLI DECISION-FLIP FRAGILITY & EULER ATTRIBUTION
@@ -51,6 +51,11 @@ pub struct Adr025Attribution2 {
     pub refused: bool,
 }
 
+// Negative uncertainty distinguishes invalid input from a valid over-budget bound.
+fn adr025_invalid_pair() -> Adr025Attribution2 {
+    Adr025Attribution2 { eps_flip: 1.0, score: 0.0, u_score: -1.0, share_a: 0.0, share_b: 0.0, refused: true }
+}
+
 /// Evaluates ADR-025 Cantelli flip bound and exact 2-input Euler attribution shares
 /// for a score `s` with partial derivatives `c_a, c_b`, standard uncertainties
 /// `u_a, u_b`, covariance `cov_ab`, threshold `t`, and flip budget `budget`.
@@ -64,9 +69,17 @@ pub fn adr025_evaluate_2input(
     cov_ab: f64,
     budget: f64
 ) -> Adr025Attribution2 with Mut, Div, Panic {
+    let limit = u_a * u_b
+    if !is_finite(score) || !is_finite(threshold) || !is_finite(c_a) || !is_finite(c_b)
+        || !is_finite(u_a) || !is_finite(u_b) || u_a < 0.0 || u_b < 0.0
+        || !is_finite(limit) || !is_finite(cov_ab) || abs(cov_ab) > limit
+        || !is_finite(budget) || budget < 0.0 || budget > 1.0 {
+        return adr025_invalid_pair()
+    }
     let var_a = c_a * c_a * u_a * u_a
     let var_b = c_b * c_b * u_b * u_b
-    let var_s = max(0.0, var_a + var_b + 2.0 * c_a * c_b * cov_ab)
+    let var_s = var_a + var_b + 2.0 * c_a * c_b * cov_ab
+    if !is_finite(var_s) || var_s < 0.0 { return adr025_invalid_pair() }
     let u_s = sqrt(var_s)
     let eps = adr025_cantelli_flip_bound(score, threshold, u_s)
     var share_a = 0.0
@@ -77,6 +90,7 @@ pub fn adr025_evaluate_2input(
         share_a = (c_a * cov_as) / var_s
         share_b = (c_b * cov_bs) / var_s
     }
+    if !is_finite(eps) || !is_finite(share_a) || !is_finite(share_b) { return adr025_invalid_pair() }
     Adr025Attribution2 {
         eps_flip: eps,
         score: score,
@@ -95,6 +109,10 @@ pub struct Adr025EvalN {
     pub refused: bool,
 }
 
+fn adr025_invalid_n() -> Adr025EvalN {
+    Adr025EvalN { eps_flip: 1.0, score: 0.0, u_score: -1.0, shares: [0.0; 8], refused: true }
+}
+
 /// Evaluates ADR-025 Cantelli flip bound and Euler variance attribution across
 /// up to 8 independent measured inputs.
 pub fn adr025_evaluate_n(
@@ -107,14 +125,20 @@ pub fn adr025_evaluate_n(
 ) -> Adr025EvalN with Mut, Div, Panic {
     var var_s = 0.0
     var k: i64 = 0
-    let n = if n_inputs < 0 { 0 } else if n_inputs > 8 { 8 } else { n_inputs }
+    if n_inputs < 1 || n_inputs > 8 || !is_finite(score) || !is_finite(threshold)
+        || !is_finite(budget) || budget < 0.0 || budget > 1.0 { return adr025_invalid_n() }
+    let n = n_inputs
     while k < n {
+        if !is_finite((*sens)[k as usize]) || !is_finite((*std_u)[k as usize])
+            || (*std_u)[k as usize] < 0.0 { return adr025_invalid_n() }
         let term = (*sens)[k as usize] * (*std_u)[k as usize]
         var_s = var_s + term * term
         k = k + 1
     }
-    let u_s = sqrt(max(0.0, var_s))
+    if !is_finite(var_s) { return adr025_invalid_n() }
+    let u_s = sqrt(var_s)
     let eps = adr025_cantelli_flip_bound(score, threshold, u_s)
+    if !is_finite(eps) { return adr025_invalid_n() }
     var shares: [f64; 8] = [0.0; 8]
     if var_s > 0.0 {
         k = 0
@@ -197,7 +221,7 @@ pub fn temporal_adr025_eval_day(
         score, threshold, c_scr, u_scr_assay, c_cyp, u_cyp_assay, 0.0, budget
     )
     TemporalEvsiDayResult {
-        day: day,
+        day: if base.u_score < 0.0 || rem.u_score < 0.0 { -1 } else { day },
         eps_base: base.eps_flip,
         eps_remeas: rem.eps_flip,
         delta_eps_flip: base.eps_flip - rem.eps_flip,
@@ -205,6 +229,15 @@ pub fn temporal_adr025_eval_day(
         share_cyp: base.share_b,
         u_base: base.u_score,
         u_remeas: rem.u_score,
+    }
+}
+
+// Invalid days invalidate the whole ranking. Never return a partial optimum.
+fn temporal_invalid_report() -> TemporalEvsiReport {
+    TemporalEvsiReport {
+        best_day: -1, max_delta_eps: 0.0, eps_base_at_best: 1.0, eps_remeas_at_best: 1.0,
+        share_scr_at_best: 0.0, share_cyp_at_best: 0.0, day_deltas: [0.0; 32],
+        day_eps_base: [0.0; 32], day_eps_remeas: [0.0; 32], horizon: 0,
     }
 }
 
@@ -222,7 +255,8 @@ pub fn temporal_adr025_retrospective_evsi(
     u_cyp_assay: f64,
     horizon: i64
 ) -> TemporalEvsiReport with Mut, Div, Panic {
-    let h = if horizon < 1 { 1 } else if horizon > 32 { 32 } else { horizon }
+    if horizon < 1 || horizon > 32 { return temporal_invalid_report() }
+    let h = horizon
     var deltas: [f64; 32] = [0.0; 32]
     var eps_b: [f64; 32] = [0.0; 32]
     var eps_r: [f64; 32] = [0.0; 32]
@@ -248,6 +282,7 @@ pub fn temporal_adr025_retrospective_evsi(
             u_cyp_assay,
             0.05
         )
+        if res.day < 0 { return temporal_invalid_report() }
         deltas[k as usize] = res.delta_eps_flip
         eps_b[k as usize] = res.eps_base
         eps_r[k as usize] = res.eps_remeas

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # adr041_noncommutative_triad_gate.sh — ADR-041 (`η × θ × ι`) CI gate.
 # Verifies:
-#   1. All 7 pre-codegen compile-fail witnesses (E375..E379) refuse cleanly via
+#   1. All 9 pre-codegen compile-fail witnesses (E375..E379) refuse cleanly via
 #      `sounio_expect_refusal` with zero artifact emission.
 #   2. Positive native witness (`adr041_noncommutative_triad.sio`) + regression witness
 #      (`adr040_native_selective_anytime_rung3.sio`) compile and pass cleanly.
@@ -52,6 +52,8 @@ TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/adr041-gate.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 NEG_CASES=(
+  "tests/compile-fail/hr_c8_e379_literal.sio:E379"
+  "tests/compile-fail/hr_c8_e379_unrelated.sio:E379"
   "tests/compile-fail/adr041_e375_transitive_collider_chain_abduction.sio:E375"
   "tests/compile-fail/adr041_e375_escaped_dropped_mediator_pair.sio:E375"
   "tests/compile-fail/adr041_e376_nonlinear_over_collapsed_group_het.sio:E376"
@@ -78,7 +80,7 @@ for spec in "${NEG_CASES[@]}"; do
   echo "PASS [$tag] refused pre-codegen with error[$code]"
   neg_checked=$((neg_checked + 1))
 done
-require_min_count "$neg_checked" 7 "compile-fail witnesses"
+require_min_count "$neg_checked" 9 "compile-fail witnesses"
 
 for pos_spec in \
   "tests/run-pass/adr041_noncommutative_triad.sio:ADR041_NONCOMMUTATIVE_TRIAD_PASS:" \
@@ -112,4 +114,4 @@ for pos_spec in \
 done
 
 gate_measured_yes
-gate_pass "neg=${neg_checked}/7 pos=2/2 trial_cpu=1/1"
+gate_pass "neg=${neg_checked}/9 pos=2/2 trial_cpu=1/1"

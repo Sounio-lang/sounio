@@ -242,6 +242,58 @@ fn parse_reaction_declaration(p: Parser) -> Parser with Mut, IO, Panic, Div {
 
 // Nested study functions use ordinary module checking and lowering. Their AST
 // signatures already carry the implicit Hypothesis effect.
+fn info_finish(parser_state: Parser, items: Option<Box<ItemList>>) -> (Parser, Option<Box<ItemList>>) with Mut, Panic, IO, Alloc, Div {
+    var p = info_resolve_pipelines(parser_state, items)
+    var rev_items_opt = items
+    // Only requests for named inverses pay for the duplicate scan.
+    var pending = INFO_INVERSES
+    INFO_INVERSES = None
+    while true {
+        match pending {
+            None => break,
+            Some(node) => {
+                let inv = (*node).head
+                if info_name_taken(rev_items_opt, inv.name) {
+                    p = p.storage_error("error[E434]: inverse name already declared")
+                } else {
+                    rev_items_opt = parser_add_top_level_item(rev_items_opt, inv)
+                }
+                pending = (*node).tail
+            }
+        }
+    }
+    // A user declaration overrides the native wrapping builtin. Check
+    // both module orders, including generated and imported declarations.
+    var scan = rev_items_opt
+    while true {
+        match scan {
+            None => break,
+            Some(entry) => {
+                if info_wrap_op((*entry).head.name) != 0 { INFO_WRAP_SHADOW = true }
+                scan = (*entry).tail
+            }
+        }
+    }
+    if INFO_AFFINE_USED && INFO_WRAP_SHADOW {
+        p = p.storage_error("error[E435]: affine contracts require unshadowed wrapping builtins")
+    }
+    (p, rev_items_opt)
+}
+
+fn info_name_taken(items: Option<Box<ItemList>>, name: Name) -> bool with Mut, Panic, Div {
+    var cur = items
+    while true {
+        match cur {
+            None => break,
+            Some(node) => {
+                if name_eq((*node).head.name, name) { return true }
+                cur = (*node).tail
+            }
+        }
+    }
+    false
+}
+
 fn parser_add_top_level_item(rev: Option<Box<ItemList>>, item: Item) -> Option<Box<ItemList>> with Mut, Panic, Div, Alloc {
     var items = Some(Box::new(ItemList { head: item, tail: rev }))
     if item.kind == ItemKind::ItemStudy {
@@ -822,6 +874,7 @@ fn rev_synthesize_inverses_in_items(items: Option<Box<ItemList>>) -> Option<Box<
                                 ast_rev_mark_synthesized(inv_name)
                                 let inv_body = rev_invert_fn_body((*fd).body, (*fd).return_type)
                                 let inv_fd = FnDef {
+                                    record_storage: None, persistent_mhz: 0,
                                     name: inv_name,
                                     params: (*fd).params,
                                     return_type: (*fd).return_type,
@@ -908,6 +961,9 @@ fn parse_program_loop(mut_p: Parser) -> Program with Mut, IO, Panic, Div, Alloc 
             rev_items_opt = parser_add_top_level_item(rev_items_opt, item)
         }
     }
+    let finished = info_finish(p, rev_items_opt)
+    p = finished.0
+    rev_items_opt = finished.1
 
     if parser_truncated_literal_count() > 0 {
         p.had_error = true
@@ -982,6 +1038,9 @@ fn parse_items_loop(mut_p: Parser) -> Option<Box<ItemList>> with Mut, IO, Panic,
             rev_items_opt = parser_add_top_level_item(rev_items_opt, item)
         }
     }
+    let finished = info_finish(p, rev_items_opt)
+    p = finished.0
+    rev_items_opt = finished.1
     // Refuse, do not truncate. A shortened string that still compiles is a lie
     // (measured 2026-08-17: 128-char println printed 127 and exited 0). Raising
     // Name to 384 covers self-host (max ~335); anything still past the cap is

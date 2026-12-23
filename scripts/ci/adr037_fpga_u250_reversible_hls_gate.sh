@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # adr037_fpga_u250_reversible_hls_gate.sh — ADR-037 §16.2 Single-Source Dual Reversible
-# Vitis HLS (`souc -t fpga-u250`) & 6th-Target Bit-Exact Parity Gate.
+# Vitis HLS (`souc -t fpga-u250`) & host C++ simulation (no synthesis or device claim).
 #
 # Verifies:
 #   1. Single-source `reversible fn` / `kernel reversible fn` files compile through
@@ -118,7 +118,7 @@ require_text "#pragma STDC FP_CONTRACT OFF" "${CPP_16D}"
 require_text "#pragma HLS ARRAY_PARTITION variable=s complete dim=1" "${CPP_16D}"
 require_text "#pragma HLS INTERFACE m_axi port=s offset=slave bundle=gmem" "${CPP_16D}"
 require_text "for (int64_t k = (4) - 1; k >= (1); k--)" "${CPP_16D}"
-require_text "(s[14] > 401 || (s[14] <= 399 && s[14] > -999999600))" "${CPP_16D}"
+require_min_count "$(count_matches "s[14] > 400" "${CPP_16D}" --fixed)" 2 "preserved forward and inverse guard"
 require_min_count "$(count_matches "#pragma HLS PIPELINE II=1" "${CPP_16D}" --fixed)" 2 "PIPELINE II=1 in ${CPP_16D}"
 require_min_count "$(count_matches "#pragma HLS ARRAY_PARTITION" "${CPP_16D}" --fixed)" 2 "ARRAY_PARTITION in ${CPP_16D}"
 if [[ "$(count_matches "std::fma" "${CPP_16D}" --fixed)" -ne 0 ]]; then
@@ -195,8 +195,11 @@ reversible fn bad_fma(s: &![i64; 16], x: f64) with Mut {
 fn main() -> i32 { 0 }
 EOF
 
+sed 's/} ensure (s\[14\] > 400)/} ensure (s[2] > 0)/' "$SRC_16D" > "$TMP/neg_guard.sio"
+require_text "} ensure (s[2] > 0)" "$TMP/neg_guard.sio"
+
 neg_ok=0
-for tag in neg_while neg_landauer neg_fma; do
+for tag in neg_while neg_landauer neg_fma neg_guard; do
   sounio_capture_rc NEG_RC "${TMP}/${tag}.log" -- ./bin/souc compile "${TMP}/${tag}.sio" -t fpga-u250 -o "${TMP}/${tag}.cpp"
   sounio_expect_failed_exit "${NEG_RC}" "${TMP}/${tag}.log" \
     || gate_fail "${tag}.sio was unexpectedly accepted by fpga-u250 (rc=${NEG_RC}, $(sounio_refusal_reason))"
@@ -204,18 +207,51 @@ for tag in neg_while neg_landauer neg_fma; do
   echo "PASS [${tag}] refused by fpga-u250 (rc=${NEG_RC}, no artifact)"
   neg_ok=$((neg_ok + 1))
 done
-require_min_count "${neg_ok}" 3 "negative refusal controls"
+require_min_count "${neg_ok}" 4 "negative refusal controls"
 
 # 5. Native Sounio x86_64 execution of 16D and 32D witnesses.
 NAT_16D_BIN="${TMP}/native_16d.elf"
 NAT_32D_BIN="${TMP}/native_32d.elf"
-./bin/souc compile "${SRC_16D}" -o "${NAT_16D_BIN}" >"${TMP}/nat16.compile.log" 2>&1 \
+# Instrument the native witness only. Keep the emitted HLS source untouched.
+# Record the counterfactual inside the probe, before uncomputation.
+sed '/digest_100k = fnv_mix(digest_100k, st\[0\])/i\
+        var trace_i: i64 = 0\
+        while trace_i < 16 { print_int(st[trace_i as usize]); println(""); trace_i = trace_i + 1 }
+' "$SRC_16D" > "$TMP/native16.sio"
+sed '
+/let obs_heart = st\[2\]/i\
+        var trace_i: i64 = 0\
+        while trace_i < 32 { print_int(st[trace_i as usize]); println(""); trace_i = trace_i + 1 }
+/^fn probe_heart_mass_q17/s/-> i64 {/-> i64 with IO, Mut, Panic {/
+/^fn probe_heart_mass_q17/a\
+    var trace_i: i64 = 0\
+    while trace_i < 32 { print_int((*s)[trace_i as usize]); println(""); trace_i = trace_i + 1 }
+' "$SRC_32D" > "$TMP/native32.sio"
+
+compare_words() {
+  local dim=$1 n=$2
+  for side in nat hls; do
+    head -n "$n" "$TMP/$side$dim.run.log" > "$TMP/$side$dim.words"
+    [[ $(grep -Ec '^-?[0-9]+$' "$TMP/$side$dim.words") == "$n" ]] || gate_fail "missing $side $dim words"
+  done
+  cmp "$TMP/nat$dim.words" "$TMP/hls$dim.words" || gate_fail "$dim forward state mismatch"
+  for bit in 62 63; do
+    # Slot 11 was outside the old four-slot checksum.
+    awk -v v="$(( $(sed -n '12p' "$TMP/hls$dim.words") ^ (1 << bit) ))" 'NR==12 {$0=v} {print}' \
+      "$TMP/hls$dim.words" > "$TMP/mutated"
+    if cmp -s "$TMP/nat$dim.words" "$TMP/mutated"; then gate_fail "missed bit $bit"; fi
+  done
+  echo "PASS [host ${dim}D] $n signed words equal, bit 62/63 controls rejected"
+  sha256sum "$TMP/nat$dim.words" "$TMP/hls$dim.words"
+}
+
+./bin/souc compile "$TMP/native16.sio" -o "${NAT_16D_BIN}" >"${TMP}/nat16.compile.log" 2>&1 \
   || { cat "${TMP}/nat16.compile.log" >&2 || true; gate_fail "native compile failed for ${SRC_16D}"; }
 require_elf "${NAT_16D_BIN}" "native 16D ELF missing"
 chmod +x "${NAT_16D_BIN}"
 "${NAT_16D_BIN}" >"${TMP}/nat16.run.log" 2>&1 \
-  || { cat "${TMP}/nat16.run.log" >&2 || true; gate_fail "native 16D run failed"; }
-cat "${TMP}/nat16.run.log"
+  || { tail -n 2 "${TMP}/nat16.run.log" >&2 || true; gate_fail "native 16D run failed"; }
+tail -n 2 "${TMP}/nat16.run.log"
 require_text "100k_roundtrip=100000/100000" "${TMP}/nat16.run.log"
 require_text "sol_replay=96/96" "${TMP}/nat16.run.log"
 require_text "unscaled_hits=2/24 scaled_hits=1/24 unique_tid=8" "${TMP}/nat16.run.log"
@@ -223,13 +259,13 @@ require_text "ADR037_FPGA_U250_16D_PASS" "${TMP}/nat16.run.log"
 NAT_16D_DIGEST="$(sed -n 's/.*digest_100k=\([0-9a-f]\{16\}\).*/\1/p' "${TMP}/nat16.run.log" | head -n 1)"
 require_nonempty "${NAT_16D_DIGEST}" "native 16D digest_100k"
 
-./bin/souc compile "${SRC_32D}" -o "${NAT_32D_BIN}" >"${TMP}/nat32.compile.log" 2>&1 \
+./bin/souc compile "$TMP/native32.sio" -o "${NAT_32D_BIN}" >"${TMP}/nat32.compile.log" 2>&1 \
   || { cat "${TMP}/nat32.compile.log" >&2 || true; gate_fail "native compile failed for ${SRC_32D}"; }
 require_elf "${NAT_32D_BIN}" "native 32D ELF missing"
 chmod +x "${NAT_32D_BIN}"
 "${NAT_32D_BIN}" >"${TMP}/nat32.run.log" 2>&1 \
-  || { cat "${TMP}/nat32.run.log" >&2 || true; gate_fail "native 32D run failed"; }
-cat "${TMP}/nat32.run.log"
+  || { tail -n 2 "${TMP}/nat32.run.log" >&2 || true; gate_fail "native 32D run failed"; }
+tail -n 2 "${TMP}/nat32.run.log"
 require_text "restored=4096/4096" "${TMP}/nat32.run.log"
 require_text "max_liouville_err=0 global_max_base_leak=0" "${TMP}/nat32.run.log"
 require_text "ADR037_R5_PATHION32_U250_PASS" "${TMP}/nat32.run.log"
@@ -307,6 +343,7 @@ int main() {
         int64_t ml = 12 + (idx & 15LL);
         int64_t mh = ml + 3;
         clinical_pk_fpga_step(st, md, ml, mh, dose_r, day_r, 131072);
+        for (int j = 0; j < 16; ++j) std::printf("%lld\n", (long long)st[j]);
         digest_100k = fnv_mix(digest_100k, st[0]);
         digest_100k = fnv_mix(digest_100k, st[4]);
         digest_100k = fnv_mix(digest_100k, st[8]);
@@ -472,6 +509,7 @@ int main() {
             if (dl > max_d_leak) max_d_leak = dl;
         }
 
+        for (int j = 0; j < 32; ++j) std::printf("%lld\n", (long long)st[j]);
         int64_t obs_heart = st[2];
         int64_t saved[32];
         std::memcpy(saved, st, sizeof(st));
@@ -483,6 +521,7 @@ int main() {
         for (int64_t d = k_from; d < 30; d++) {
             clinical_32d_circ28_step(st, u_cf, d);
         }
+        for (int j = 0; j < 32; ++j) std::printf("%lld\n", (long long)st[j]);
         int64_t cf_heart = st[2];
         for (int64_t d = 29; d >= k_from; d--) {
             clinical_32d_circ28_step__rev_inv(st, u_cf, d);
@@ -509,7 +548,7 @@ int main() {
         h = fnv1a_step(h, sh);
     }
 
-    std::printf("HLS_U250 cohort_hash=%016llx restored=%lld/%lld max_liouville_err=%lld global_max_base_leak=%lld\n",
+    std::printf("HLS_HOST cohort_hash=%016llx restored=%lld/%lld max_liouville_err=%lld global_max_base_leak=%lld\n",
                 (unsigned long long)h, (long long)restored, (long long)n_patients,
                 (long long)max_l, (long long)max_d);
 
@@ -524,8 +563,9 @@ EOF
   -o "${TMP}/tb_16d" "${CPP_16D}" "${TMP}/tb_16d.cpp" -lm \
   || gate_fail "C++23 -Werror build failed for ${CPP_16D}"
 "${TMP}/tb_16d" >"${TMP}/hls16.run.log" 2>&1 \
-  || { cat "${TMP}/hls16.run.log" >&2 || true; gate_fail "HLS 16D testbench failed"; }
-cat "${TMP}/hls16.run.log"
+  || { tail -n 2 "${TMP}/hls16.run.log" >&2 || true; gate_fail "HLS 16D testbench failed"; }
+tail -n 1 "${TMP}/hls16.run.log"
+compare_words 16 1600000
 HLS_16D_DIGEST="$(sed -n 's/.*digest_100k=\([0-9a-f]\{16\}\).*/\1/p' "${TMP}/hls16.run.log" | head -n 1)"
 if [[ "${HLS_16D_DIGEST}" != "${NAT_16D_DIGEST}" ]]; then
   gate_fail "16D parity mismatch: HLS=${HLS_16D_DIGEST} != x86_64=${NAT_16D_DIGEST}"
@@ -536,13 +576,37 @@ echo "PASS [16D-parity] HLS == native x86_64 digest_100k=${HLS_16D_DIGEST} (0 bi
   -o "${TMP}/tb_32d" "${CPP_32D}" "${TMP}/tb_32d.cpp" -lm \
   || gate_fail "C++23 -Werror build failed for ${CPP_32D}"
 "${TMP}/tb_32d" >"${TMP}/hls32.run.log" 2>&1 \
-  || { cat "${TMP}/hls32.run.log" >&2 || true; gate_fail "HLS 32D testbench failed"; }
-cat "${TMP}/hls32.run.log"
+  || { tail -n 2 "${TMP}/hls32.run.log" >&2 || true; gate_fail "HLS 32D testbench failed"; }
+tail -n 1 "${TMP}/hls32.run.log"
+compare_words 32 262144
 HLS_32D_HASH="$(sed -n 's/.*cohort_hash=\([0-9a-f]\{16\}\).*/\1/p' "${TMP}/hls32.run.log" | head -n 1)"
 if [[ "${HLS_32D_HASH}" != "${NAT_32D_HASH}" || "${HLS_32D_HASH}" != "2138716f0d0568a7" ]]; then
-  gate_fail "32D 6th-target parity mismatch: HLS=${HLS_32D_HASH} native=${NAT_32D_HASH} expected=2138716f0d0568a7"
+  gate_fail "32D host parity mismatch: HLS=${HLS_32D_HASH} native=${NAT_32D_HASH} expected=2138716f0d0568a7"
 fi
-echo "PASS [32D-6th-target-parity] HLS == native x86_64 == 2138716f0d0568a7 (4096/4096 restored, 0 diffs)"
+echo "PASS [32D-host-parity] HLS == native x86_64 == 2138716f0d0568a7 (4096/4096 restored, 0 diffs)"
 
+cat > "$TMP/round.cpp" <<'EOF'
+#include "clinical_16d_u250.cpp"
+#include <limits>
+int main(int argc, char **argv) {
+    if (argc == 1)
+        return qlift_rn(0.5,1) || qlift_rn(-0.5,1) || qlift_rn(1.5,1)!=2 ||
+               qlift_rn(-1.5,1)!=-2 || qlift_rn(2.5,1)!=2 || qlift_rn(-2.5,1)!=-2;
+    if (argv[1][0]=='d' && std::fesetround(FE_DOWNWARD)) return 2;
+    volatile auto invalid = qlift_rn(argv[1][0]=='n' ? std::numeric_limits<double>::quiet_NaN() :
+                                    argv[1][0]=='r' ? 0x1p63 : 0.5, 1);
+    (void)invalid;
+    return 0;
+}
+EOF
+"${CXX_CMD[@]}" -std=c++23 -O2 -ffp-contract=off "$TMP/round.cpp" -o "$TMP/round"
+"$TMP/round"
+ulimit -c 0
+for mode in downward nan range; do
+  rc=0
+  "$TMP/round" "$mode" || rc=$?
+  [[ "$rc" == 134 ]] || gate_fail "expected SIGABRT for $mode, got $rc"
+done
+echo "PASS [host rounding] six ties and three rejected inputs"
 gate_measured_yes
-gate_pass "dual_hls=2/2 neg=${neg_ok}/3 parity_16d=${HLS_16D_DIGEST} parity_32d=${HLS_32D_HASH}"
+gate_pass "dual_hls=2/2 neg=${neg_ok}/4 parity_16d=${HLS_16D_DIGEST} parity_32d=${HLS_32D_HASH}"

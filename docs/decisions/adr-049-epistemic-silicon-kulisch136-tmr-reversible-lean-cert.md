@@ -1,3 +1,12 @@
+<!-- docs:meta
+topic_id: repo.docs.decisions.adr-049-epistemic-silicon-kulisch136-tmr-reversible-lean-cert
+authority: repo_only
+audience: users
+last_validated: unvalidated
+validated_by: none
+source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.decisions.adr-049-epistemic-silicon-kulisch136-tmr-reversible-lean-cert
+-->
+
 # ADR-049: Epistemic Silicon Triad — Unified 250 MHz Radix-2^32 TMR Superaccumulator, O(1) Reversible Unaccumulation, and Per-Compilation Lean 4 Certificates
 
 - **Status:** Accepted

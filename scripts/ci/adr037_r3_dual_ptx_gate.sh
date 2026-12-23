@@ -12,8 +12,7 @@
 #   4. CPU fallback oracle (`SOUNIO_GPU_FORCE_CPU=1`) passes all checks:
 #      batch_1024x4000_parity_diffs=0, batch_rt_diffs=0, sol_replay_words=96/96,
 #      unscaled_hits=2/24, scaled_hits=1/24 unique_tid=8, ADR037_R3_SILICON_DUAL_PTX PASS.
-#   5. When a live CUDA GPU is visible via `nvidia-smi`, also executes the same binary
-#      directly on GPU hardware and asserts identical parity & outputs.
+#   5. --require-device verifies all completed CUDA calls via a forwarding driver.
 
 set -euo pipefail
 
@@ -24,8 +23,10 @@ cd "$ROOT_DIR"
 gate_name "adr037_r3_dual_ptx_gate"
 
 REQUIRE_PASS=0
+REQUIRE_DEVICE=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --require-device) REQUIRE_DEVICE=1; REQUIRE_PASS=1; shift ;;
     --require-pass) REQUIRE_PASS=1; shift ;;
     *) gate_fail "unknown argument: $1" ;;
   esac
@@ -168,12 +169,19 @@ SOUNIO_GPU_FORCE_CPU=1 "$ELF_X86" >"$CPU_OUT" 2>&1
 cat "$CPU_OUT"
 verify_run_output "cpu-oracle" "$CPU_OUT"
 
+bash tests/gpu/adr037_copy_failure.sh
+sha256sum "$PTX_SM89" "$PTX_SM121" "$ELF_X86"
 gpu_mode="cpu-only"
-if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then
+if [[ "$REQUIRE_DEVICE" == 1 ]]; then
   GPU_OUT="$TMP_DIR/run_gpu.log"
-  "$ELF_X86" >"$GPU_OUT" 2>&1
+  g++ -shared -fPIC -O2 tests/gpu/adr037_driver_trace.cpp -o "$TMP_DIR/libcuda.so.1" -ldl
+  bash tests/gpu/adr037_verify_device.sh "$ELF_X86" "$TMP_DIR" >"$GPU_OUT"
   cat "$GPU_OUT"
   verify_run_output "cuda-gpu" "$GPU_OUT"
+  if SOUNIO_GPU_FORCE_CPU=1 bash tests/gpu/adr037_verify_device.sh "$ELF_X86" "$TMP_DIR" >"$TMP_DIR/forced" 2>&1; then
+    gate_fail "strict device verification accepted forced CPU execution"
+  fi
+  require_text "ADR037_R3_SILICON_DUAL_PTX PASS" "$TMP_DIR/forced"
   gpu_mode="cpu+cuda-gpu"
 fi
 

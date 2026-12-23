@@ -1,0 +1,1 @@
+Bootstrap contributors can now return early from L2 functions with return followed by an i64 expression, including from inside a while loop. The standalone return gate verifies the emitted bytes and native results without the lean_single seed.

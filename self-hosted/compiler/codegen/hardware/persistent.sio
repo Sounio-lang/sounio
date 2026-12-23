@@ -1,0 +1,319 @@
+// HR10.3. Only the checked, closed storage profile reaches this backend.
+// Never reparse source text or select a function by name.
+use parser::ast::*
+use compiler::codegen::hardware::fpga_emit::{FpgaBuf, fpga_buf_new, fpga_buf_push, fpga_buf_push_str, fpga_buf_push_line, fpga_int_to_str}
+
+fn svc_refuse(reason: string) with IO, Mut, Panic {
+    print("error[E428]: ")
+    println(reason)
+    panic("persistent HLS emission refused")
+}
+
+// Local identifiers are prefixed. Public names must remain valid verbatim.
+fn svc_reserved(n: Name) -> bool with Mut, Panic, Div, Alloc {
+    var words = ""
+    words = str_concat(words, "alignas alignof and and_eq asm auto bitand bitor bool break case catch char char16_t char32_t ")
+    words = str_concat(words, "class compl const constexpr const_cast continue decltype default delete do double dynamic_cast ")
+    words = str_concat(words, "else enum explicit export extern false float for friend goto if inline int long mutable ")
+    words = str_concat(words, "namespace new noexcept not not_eq nullptr operator or or_eq private protected public register ")
+    words = str_concat(words, "reinterpret_cast return short signed sizeof static static_assert static_cast struct switch ")
+    words = str_concat(words, "template this thread_local throw true try typedef typeid typename union unsigned using virtual ")
+    words = str_concat(words, "void volatile wchar_t while xor xor_eq main int64_t sio_step ")
+
+    var start: i64 = 0
+    var i: i64 = 0
+    let size = str_len(words)
+    while i < size {
+        if str_char_at(words, i) == 32 {
+            if i - start == n.len {
+                var j: i64 = 0
+                while j < n.len && n.buf[j as usize] == (str_char_at(words, start + j) as i8) { j = j + 1 }
+                if j == n.len { return true }
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    false
+}
+
+fn svc_id(b: &!FpgaBuf, n: Name, local: bool) with IO, Mut, Panic, Div, Alloc {
+    if local { fpga_buf_push_str(b, "v_") }
+    if !local && svc_reserved(n) { svc_refuse("reserved HLS top name") }
+    if n.len < 1 { svc_refuse("missing HLS identifier") }
+    var i: i64 = 0
+    while i < n.len {
+        let x = n.buf[i as usize]
+        if !((x >= 65 && x <= 90) || (x >= 97 && x <= 122) || x == 95 || (i > 0 && x >= 48 && x <= 57)) {
+            svc_refuse("unsupported HLS identifier")
+        }
+        fpga_buf_push(b, x)
+        i = i + 1
+    }
+}
+
+fn svc_binary(op: BinaryOp) -> string with IO, Mut, Panic {
+    if op == BinaryOp::OpAdd { return "+" }
+    if op == BinaryOp::OpSub { return "-" }
+    if op == BinaryOp::OpMul { return "*" }
+    if op == BinaryOp::OpDiv { return "/" }
+    if op == BinaryOp::OpRem { return "%" }
+    if op == BinaryOp::OpEq { return "==" }
+    if op == BinaryOp::OpNe { return "!=" }
+    if op == BinaryOp::OpLt { return "<" }
+    if op == BinaryOp::OpLe { return "<=" }
+    if op == BinaryOp::OpGt { return ">" }
+    if op == BinaryOp::OpGe { return ">=" }
+    if op == BinaryOp::OpAnd { return "&&" }
+    if op == BinaryOp::OpOr { return "||" }
+    if op == BinaryOp::OpBitAnd { return "&" }
+    if op == BinaryOp::OpBitOr { return "|" }
+    if op == BinaryOp::OpBitXor { return "^" }
+    if op == BinaryOp::OpShl { return "<<" }
+    if op == BinaryOp::OpShr { return ">>" }
+    svc_refuse("unsupported HLS operator")
+    ""
+}
+
+fn svc_value_block(b: &!FpgaBuf, blk: &Block) with IO, Mut, Panic, Div, Alloc {
+    match (*blk).stmts {
+        None => svc_refuse("missing branch value"),
+        Some(sn) => {
+            if (*sn).head.kind != StmtKind::StmtExpr { svc_refuse("expected branch expression") }
+            match (*sn).tail {
+                Some(_) => svc_refuse("multiple statements in value branch"),
+                None => {}
+            }
+            svc_operand(b, (*sn).head.expr)
+        }
+    }
+}
+
+fn svc_operand(b: &!FpgaBuf, value: Option<Box<Expr> >) with IO, Mut, Panic, Div, Alloc {
+    match value {
+        Some(x) => svc_expr(b, &(*x), false),
+        None => svc_refuse("missing operand"),
+    }
+}
+
+fn svc_body(b: &!FpgaBuf, blk: Option<Box<Block> >, value: bool) with IO, Mut, Panic, Div, Alloc {
+    match blk {
+        Some(bb) => {
+            if value { svc_value_block(b, &(*bb)) }
+            else { svc_block(b, &(*bb)) }
+        }
+        None => svc_refuse("missing block"),
+    }
+}
+
+fn svc_expr(b: &!FpgaBuf, e: &Expr, statement: bool) with IO, Mut, Panic, Div, Alloc {
+    let k = (*e).kind
+    if k == ExprKind::ExprIntLit {
+        fpga_buf_push_str(b, fpga_int_to_str((*e).int_val))
+        fpga_buf_push_str(b, "LL")
+    } else if k == ExprKind::ExprIdent {
+        svc_id(b, (*e).name, true)
+    } else if k == ExprKind::ExprBoolTrue {
+        fpga_buf_push_str(b, "true")
+    } else if k == ExprKind::ExprBoolFalse {
+        fpga_buf_push_str(b, "false")
+    } else if k == ExprKind::ExprCast {
+        // The checker permits only a bounded, nonnegative index as usize.
+        svc_operand(b, (*e).left)
+    } else if k == ExprKind::ExprIndex {
+        svc_operand(b, (*e).left)
+        fpga_buf_push_str(b, "[")
+        svc_operand(b, (*e).right)
+        fpga_buf_push_str(b, "]")
+    } else if k == ExprKind::ExprBinary {
+        fpga_buf_push_str(b, "(")
+        svc_operand(b, (*e).left)
+        fpga_buf_push_str(b, " ")
+        fpga_buf_push_str(b, svc_binary((*e).bin_op))
+        fpga_buf_push_str(b, " ")
+        svc_operand(b, (*e).right)
+        fpga_buf_push_str(b, ")")
+    } else if k == ExprKind::ExprUnary {
+        let op = (*e).un_op
+        if op == UnaryOp::OpNeg { fpga_buf_push_str(b, "(-") }
+        else if op == UnaryOp::OpNot { fpga_buf_push_str(b, "(!") }
+        else if op == UnaryOp::OpBitNot { fpga_buf_push_str(b, "(~") }
+        else { svc_refuse("unsupported HLS unary operator") }
+        svc_operand(b, (*e).left)
+        fpga_buf_push_str(b, ")")
+    } else if k == ExprKind::ExprBlock {
+        svc_body(b, (*e).block, !statement)
+    } else if k == ExprKind::ExprIf {
+        if statement { fpga_buf_push_str(b, "if ") }
+        fpga_buf_push_str(b, "(")
+        svc_operand(b, (*e).left)
+        if statement { fpga_buf_push_str(b, ") ") }
+        else { fpga_buf_push_str(b, " ? ") }
+        svc_body(b, (*e).block, !statement)
+        match (*e).else_expr {
+            Some(alt) => {
+                if statement { fpga_buf_push_str(b, "else ") }
+                else { fpga_buf_push_str(b, " : ") }
+                svc_expr(b, &(*alt), statement)
+            }
+            None => { if !statement { svc_refuse("incomplete ternary") } }
+        }
+        if !statement { fpga_buf_push_str(b, ")") }
+    } else if k == ExprKind::ExprForIn && statement {
+        fpga_buf_push_str(b, "for (int64_t ")
+        svc_id(b, (*e).name, true)
+        fpga_buf_push_str(b, " = 0; ")
+        svc_id(b, (*e).name, true)
+        fpga_buf_push_str(b, " < ")
+        match (*e).left {
+            Some(iter) => svc_operand(b, (*iter).right),
+            None => svc_refuse("missing loop bound"),
+        }
+        fpga_buf_push_str(b, "; ++")
+        svc_id(b, (*e).name, true)
+        fpga_buf_push_str(b, ") ")
+        svc_body(b, (*e).block, false)
+    } else {
+        svc_refuse("unsupported expression in persistent HLS service")
+    }
+}
+
+// Untyped bindings in this closed subset carry integers or predicates.
+// Never silently widen an explicitly narrow or unsigned local.
+fn svc_local_type(ty: Option<Box<TypeExpr> >) -> string with IO, Mut, Panic, Div {
+    match ty {
+        None => return "int64_t ",
+        Some(t) => {
+            if (*t).kind == TypeExprKind::TypeNamed && (*t).path.seg_count == 1 {
+                let seg = (*t).path.segments
+                let n = Name { buf: seg.head_buf, len: seg.head_len }
+                if name_eq_lit(n, "i64") { return "int64_t " }
+                if name_eq_lit(n, "bool") { return "bool " }
+            }
+        }
+    }
+    svc_refuse("persistent HLS locals require i64 or bool")
+    ""
+}
+
+fn svc_block(b: &!FpgaBuf, blk: &Block) with IO, Mut, Panic, Div, Alloc {
+    fpga_buf_push_line(b, "{")
+    var cur = (*blk).stmts
+    while true {
+        match cur {
+            None => break,
+            Some(sn) => {
+                let st = (*sn).head
+                if st.kind == StmtKind::StmtLet || st.kind == StmtKind::StmtVar {
+                    fpga_buf_push_str(b, svc_local_type(st.ty))
+                    svc_id(b, st.name, true)
+                    fpga_buf_push_str(b, " = ")
+                    svc_operand(b, st.expr)
+                    fpga_buf_push_line(b, ";")
+                } else if st.kind == StmtKind::StmtAssign {
+                    svc_operand(b, st.target)
+                    if st.assign_op == AssignOp::AssignEq { fpga_buf_push_str(b, " = ") }
+                    else if st.assign_op == AssignOp::AssignAdd { fpga_buf_push_str(b, " += ") }
+                    else if st.assign_op == AssignOp::AssignSub { fpga_buf_push_str(b, " -= ") }
+                    else if st.assign_op == AssignOp::AssignMul { fpga_buf_push_str(b, " *= ") }
+                    else if st.assign_op == AssignOp::AssignDiv { fpga_buf_push_str(b, " /= ") }
+                    else if st.assign_op == AssignOp::AssignRem { fpga_buf_push_str(b, " %= ") }
+                    else if st.assign_op == AssignOp::AssignBitXor { fpga_buf_push_str(b, " ^= ") }
+                    else { svc_refuse("unsupported persistent assignment") }
+                    svc_operand(b, st.expr)
+                    fpga_buf_push_line(b, ";")
+                } else {
+                    match st.expr {
+                        Some(e) => {
+                            svc_expr(b, &(*e), true)
+                            if (*e).kind != ExprKind::ExprForIn && (*e).kind != ExprKind::ExprIf && (*e).kind != ExprKind::ExprBlock {
+                                fpga_buf_push_line(b, ";")
+                            }
+                        }
+                        None => svc_refuse("missing statement"),
+                    }
+                }
+                cur = (*sn).tail
+            }
+        }
+    }
+    fpga_buf_push_line(b, "}")
+}
+
+// Fingerprint the complete input, without exposing local paths in the HLS.
+fn svc_hash(path: string) -> i64 with IO, Mut, Panic, Div {
+    let src = read_file(path)
+    let n = str_len(src)
+    var h: i64 = 17
+    var i: i64 = 0
+    while i < n {
+        h = (h * 131 + (src[i as usize] as i64) + 256) % 2147483647
+        i = i + 1
+    }
+    h
+}
+
+pub fn fpga_emit_service(plan: &PersistentPlan, paths: &[string; 256], count: i64, output: string) with IO, Mut, Panic, Div, Alloc {
+    var b = fpga_buf_new()
+    let fd = (*plan).decl
+    let arity = (*plan).arity
+    let width = fpga_int_to_str((*plan).state_len)
+    if (*plan).owner != 0 || count < 1 || fd.persistent_mhz <= 0 { svc_refuse("incomplete persistent plan") }
+    fpga_buf_push_str(&!b, "// Sounio persistent v1 fpga-u250 clock_mhz=")
+    fpga_buf_push_str(&!b, fpga_int_to_str(fd.persistent_mhz))
+    fpga_buf_push_str(&!b, " decl=")
+    fpga_buf_push_str(&!b, fpga_int_to_str(fd.span.start))
+    fpga_buf_push_str(&!b, "..")
+    fpga_buf_push_line(&!b, fpga_int_to_str(fd.span.end))
+    var i: i64 = 0
+    while i < count {
+        fpga_buf_push_str(&!b, "// module ")
+        fpga_buf_push_str(&!b, fpga_int_to_str(i))
+        fpga_buf_push_str(&!b, " hash131=")
+        fpga_buf_push_line(&!b, fpga_int_to_str(svc_hash(paths[i as usize])))
+        i = i + 1
+    }
+    fpga_buf_push_line(&!b, "#include <stdint.h>")
+    fpga_buf_push_str(&!b, "static void sio_step(")
+    var args = fd.params
+    i = 0
+    while true {
+        match args {
+            None => break,
+            Some(p) => {
+                if i > 0 { fpga_buf_push_str(&!b, ", ") }
+                fpga_buf_push_str(&!b, "int64_t ")
+                if i != 1 { fpga_buf_push_str(&!b, "*") }
+                svc_id(&!b, (*p).head.name, true)
+                args = (*p).tail
+                i = i + 1
+            }
+        }
+    }
+    fpga_buf_push_str(&!b, ") ")
+    svc_block(&!b, &fd.body)
+    fpga_buf_push_str(&!b, "extern \"C\" void ")
+    svc_id(&!b, fd.name, false)
+    fpga_buf_push_str(&!b, "(")
+    if arity >= 2 { fpga_buf_push_str(&!b, "int64_t event") }
+    if arity == 3 { fpga_buf_push_str(&!b, ", int64_t *out") }
+    fpga_buf_push_line(&!b, ") {")
+    if arity >= 2 { fpga_buf_push_line(&!b, "#pragma HLS INTERFACE s_axilite port=event") }
+    if arity == 3 {
+        fpga_buf_push_str(&!b, "#pragma HLS INTERFACE m_axi port=out offset=slave bundle=gmem1 depth=")
+        fpga_buf_push_line(&!b, fpga_int_to_str((*plan).output_len))
+    }
+    fpga_buf_push_line(&!b, "#pragma HLS INTERFACE s_axilite port=return")
+    fpga_buf_push_str(&!b, "static int64_t state[")
+    fpga_buf_push_str(&!b, width)
+    fpga_buf_push_line(&!b, "] = {};")
+    fpga_buf_push_line(&!b, "#pragma HLS ARRAY_PARTITION variable=state complete dim=1")
+    fpga_buf_push_str(&!b, "sio_step(state")
+    if arity >= 2 { fpga_buf_push_str(&!b, ", event") }
+    if arity == 3 { fpga_buf_push_str(&!b, ", out") }
+    fpga_buf_push_line(&!b, ");")
+    fpga_buf_push_line(&!b, "}")
+    let written = write_file(output, b.data, b.len)
+    if written < 0 || file_size(output) != b.len { svc_refuse("failed writing persistent HLS") }
+    println("SIO_FPGA_PERSISTENT_V1_OK")
+}

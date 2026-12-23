@@ -2192,6 +2192,7 @@ fn ns_summary_has_def(sig_id: i64) -> bool with Mut, Panic, Div {
 
 fn ns_summary_find_def(sig_id: i64) -> FnDef with Mut, Panic, Div {
     var fd = FnDef {
+        record_storage: None, persistent_mhz: 0,
         name: empty_name(),
         params: None,
         return_type: None,
@@ -2359,6 +2360,7 @@ pub fn checker_new() -> Checker with Mut, Panic, Div, Alloc {
 var CHECK_EXPECTED_MONO_ENUM_IDX: i64 = -1
 
 pub fn checker_init_in_place(raw: *mut Checker) with Mut, Panic, Div, Alloc {
+    PERSIST_TOP_COUNT = 0
     // Fresh per Checker instance -- every entry point that allocates one
     // (check_modules_verdict_boot4_with_visibility et al.) calls this once
     // before its own collect-items pass, so this is the correct, single
@@ -11832,7 +11834,7 @@ fn d22_check_builtin_call(c: *mut Checker, e: Expr) -> (bool, TypeEntry) with Mu
     if kind == 4 {
         let hw = epi40_eval_opt(c, first_arg, 0)
         if (hw.flags & 8388608) != 0 {
-            checker_report_error_at_inplace(c, e.span, 425, 0, 0, 0)
+            checker_report_error_at_inplace(c, e.span, 445, 0, 0, 0)
             return (true, ty_error())
         }
     }
@@ -20516,7 +20518,7 @@ fn rev_chk_stmt_expr_reversible(c: *mut Checker, ex: &Expr, in_cf: bool) with Mu
             None => {}
         }
         let w_after = REV_CHK_W_CUR_COUNT
-        // Check Ruling 1: W(S1 U S2) intersect R(cond) == empty unless valid explicit ensure q.
+        // Check Ruling 1: W(S1 U S2) intersect R(cond) == empty even with an explicit ensure.
         REV_CHK_R_CUR_COUNT = 0
         match (*ex).left {
             Some(cond) => rev_chk_collect_expr_reads(c, &(*cond), (*ex).span, true),
@@ -20536,23 +20538,21 @@ fn rev_chk_stmt_expr_reversible(c: *mut Checker, ex: &Expr, in_cf: bool) with Mu
             wi = wi + 1
         }
         let ens = ast_if_ensure_find((*ex).span)
-        if !ens.found {
-            if cond_mutated {
-                checker_report_error_at_inplace(c, (*ex).span, 357, 0, 0, 0)
-            }
-        } else {
-            if ens.ensure_expr.kind == ExprKind::ExprBoolTrue || ens.ensure_expr.kind == ExprKind::ExprBoolFalse {
-                checker_report_error_at_inplace(c, (*ex).span, 357, 0, 0, 0)
-            } else if cond_mutated {
-                match (*ex).left {
-                    Some(cond) => {
-                        if rev_chk_exprs_syntactically_equal(&(*cond), &ens.ensure_expr) {
-                            checker_report_error_at_inplace(c, (*ex).span, 357, 0, 0, 0)
-                        }
+        // The inverse branches on ensure. Require an unchanged discriminator
+        // until the checker can prove a distinct postcondition for each arm.
+        var valid_join = !cond_mutated
+        if ens.found {
+            match (*ex).left {
+                Some(cond) => {
+                    if !rev_chk_exprs_syntactically_equal(&(*cond), &ens.ensure_expr) {
+                        valid_join = false
                     }
-                    None => {}
                 }
+                None => { valid_join = false }
             }
+        }
+        if !valid_join {
+            checker_report_error_at_inplace(c, (*ex).span, 357, 0, 0, 0)
         }
         return
     }
@@ -20581,7 +20581,7 @@ fn rev_chk_stmt_expr_reversible(c: *mut Checker, ex: &Expr, in_cf: bool) with Mu
             Some(ce) => {
                 if (*ce).kind == ExprKind::ExprIdent {
                     let cname = (*ce).name
-                    if name_eq_lit(cname, "swap") {
+                    if name_eq_lit(cname, "swap") && checker_fn_sigs_find_inplace(c, cname) < 0 {
                         let a0 = expr_list_head((*ex).args)
                         let a1 = expr_list_second((*ex).args)
                         match a0 {
@@ -21348,7 +21348,303 @@ fn spatial_chk_block_inplace(c: *mut Checker, blk: &Block, loop_depth: i64, tier
     }
 }
 
+// HR10.2. Only indexed access to state/output is legal. The v1 body is
+// closed: no calls, references, globals, captures or indirect stores.
+// Local names are scoped to blocks, and cannot shadow either array.
+var RECORD_PLAN: Option<Box<RecordStorage> > = None
+
+pub fn checker_take_records() -> Option<Box<RecordStorage> > with Mut {
+    let result = RECORD_PLAN
+    RECORD_PLAN = None
+    result
+}
+
+var PERSIST_UNSUPPORTED: bool = false
+var PERSIST_FPGA: bool = false
+var PERSIST_PLAN: Option<Box<PersistentPlan> > = None
+
+pub fn checker_persistent_fpga() with Mut {
+    checker_persistent_target(false)
+    PERSIST_FPGA = true
+}
+
+pub fn checker_take_persistent() -> Option<Box<PersistentPlan> > with Mut {
+    let plan = PERSIST_PLAN
+    PERSIST_PLAN = None
+    plan
+}
+
+pub fn checker_persistent_target(unsupported: bool) with Mut {
+    PERSIST_PLAN = None
+    RECORD_PLAN = None
+    PERSIST_FPGA = false
+    PERSIST_UNSUPPORTED = unsupported
+}
+
+var PERSIST_TOP_COUNT: i64 = 0
+var PERSIST_LOCAL_COUNT: i64 = 0
+var PERSIST_LOCALS: [Name; 128]
+// Positive bounds denote vector lengths, negative bounds denote the
+// exclusive limit of a zero-based loop variable. Zero denotes a scalar.
+var PERSIST_BOUNDS: [i64; 128] = [0; 128]
+
+fn persist_slot(n: Name) -> i64 with Mut, Panic, Div {
+    var i = PERSIST_LOCAL_COUNT
+    while i > 0 {
+        i = i - 1
+        if name_eq(PERSIST_LOCALS[i as usize], n) { return i }
+    }
+    0 - 1
+}
+
+fn persist_bind(n: Name, bound: i64) -> bool with Mut, Panic, Div {
+    if PERSIST_LOCAL_COUNT >= 128 || persist_slot(n) >= 0 { return false }
+    PERSIST_LOCALS[PERSIST_LOCAL_COUNT as usize] = n
+    PERSIST_BOUNDS[PERSIST_LOCAL_COUNT as usize] = bound
+    PERSIST_LOCAL_COUNT = PERSIST_LOCAL_COUNT + 1
+    true
+}
+
+fn persist_i64(t: &TypeExpr) -> bool with Mut, Panic, Div {
+    if (*t).kind != TypeExprKind::TypeNamed || (*t).path.seg_count != 1 { return false }
+    match (*t).type_args { Some(_) => return false, None => {} }
+    name_eq_lit(checker_copy_string_list_to_name((*t).path.segments), "i64")
+}
+
+fn persist_vector(t: &TypeExpr) -> i64 with Mut, Panic, Div {
+    if (*t).kind != TypeExprKind::TypeRefMut { return 0 }
+    match (*t).inner {
+        None => return 0,
+        Some(a) => {
+            if (*a).kind != TypeExprKind::TypeArray { return 0 }
+            match (*a).inner {
+                None => return 0,
+                Some(elem) => { if !persist_i64(&(*elem)) { return 0 } }
+            }
+            match (*a).array_size {
+                None => return 0,
+                Some(sz) => {
+                    if (*sz).kind == ExprKind::ExprIntLit && (*sz).int_val >= 1 && (*sz).int_val <= 16 { return (*sz).int_val }
+                }
+            }
+        }
+    }
+    0
+}
+
+fn persist_signature(fd: &FnDef) -> i64 with Mut, Panic, Div {
+    var params = (*fd).params
+    var count: i64 = 0
+    while true {
+        match params {
+            None => break,
+            Some(p) => {
+                let arr = persist_vector(&(*p).head.ty)
+                if count == 0 && arr == 0 { return 422 }
+                if count > 2 || (count == 1 && !persist_i64(&(*p).head.ty)) || (count == 2 && arr == 0) { return 423 }
+                if !persist_bind((*p).head.name, arr) { return 423 }
+                count = count + 1
+                params = (*p).tail
+            }
+        }
+    }
+    if count == 0 { return 422 }
+    match (*fd).return_type { Some(_) => return 423, None => {} }
+    var effects = (*fd).effects
+    var has_mut = false
+    while true {
+        match effects {
+            None => break,
+            Some(e) => {
+                let id = effect_name_to_id((*e).head.name_buf, (*e).head.name_len)
+                if id == 1 { has_mut = true }
+                else if id != 3 && id != 4 { return 424 }
+                effects = (*e).tail
+            }
+        }
+    }
+    if !has_mut { return 424 }
+    0
+}
+
+fn persist_loop_bound(e: &Expr) -> i64 with Mut, Panic, Div {
+    if (*e).kind != ExprKind::ExprRange || (*e).bin_op != BinaryOp::OpRange { return 0 }
+    match (*e).left {
+        None => return 0,
+        Some(lo) => { if (*lo).kind != ExprKind::ExprIntLit || (*lo).int_val != 0 { return 0 } }
+    }
+    match (*e).right {
+        None => return 0,
+        Some(hi) => {
+            if (*hi).kind == ExprKind::ExprIntLit && (*hi).int_val > 0 && (*hi).int_val <= 4096 { return (*hi).int_val }
+        }
+    }
+    0
+}
+
+fn persist_index(e: &Expr, width: i64) -> bool with Mut, Panic, Div {
+    if (*e).kind == ExprKind::ExprIntLit { return (*e).int_val >= 0 && (*e).int_val < width }
+    if (*e).kind == ExprKind::ExprIdent {
+        let slot = persist_slot((*e).name)
+        if slot < 0 { return false }
+        let limit = 0 - PERSIST_BOUNDS[slot as usize]
+        return limit > 0 && limit <= width
+    }
+    if (*e).kind == ExprKind::ExprCast {
+        match (*e).cast_type {
+            None => return false,
+            Some(t) => {
+                if (*t).kind != TypeExprKind::TypeNamed || !name_eq_lit(checker_copy_string_list_to_name((*t).path.segments), "usize") { return false }
+            }
+        }
+        match (*e).left {
+            Some(v) => return persist_index(&(*v), width),
+            None => {}
+        }
+    }
+    false
+}
+
+fn persist_expr(e: &Expr) -> i64 with Mut, Panic, Div {
+    let k = (*e).kind
+    if k == ExprKind::ExprIntLit || k == ExprKind::ExprBoolTrue || k == ExprKind::ExprBoolFalse { return 0 }
+    if k == ExprKind::ExprIdent {
+        let slot = persist_slot((*e).name)
+        if slot < 0 { return 423 }
+        if PERSIST_BOUNDS[slot as usize] > 0 { return 423 }
+        return 0
+    }
+    if k == ExprKind::ExprIndex {
+        match (*e).left {
+            None => return 423,
+            Some(base) => {
+                if (*base).kind != ExprKind::ExprIdent { return 423 }
+                let slot = persist_slot((*base).name)
+                if slot < 0 { return 423 }
+                let width = PERSIST_BOUNDS[slot as usize]
+                if width <= 0 { return 423 }
+                match (*e).right {
+                    None => return 423,
+                    Some(idx) => { if !persist_index(&(*idx), width) { return 423 } }
+                }
+                return 0
+            }
+        }
+    } else {
+        if k == ExprKind::ExprBlock && (*e).name.len != 0 { return 424 }
+        if k == ExprKind::ExprUnary {
+            if (*e).un_op == UnaryOp::OpRef || (*e).un_op == UnaryOp::OpRefMut || (*e).un_op == UnaryOp::OpDeref { return 423 }
+        } else if k != ExprKind::ExprBinary && k != ExprKind::ExprIf && k != ExprKind::ExprBlock && k != ExprKind::ExprForIn && k != ExprKind::ExprRange {
+            return 424
+        }
+        match (*e).left {
+            Some(l) => { let r = persist_expr(&(*l)); if r != 0 { return r } }
+            None => {}
+        }
+    }
+    match (*e).right {
+        Some(v) => { let r = persist_expr(&(*v)); if r != 0 { return r } }
+        None => {}
+    }
+    let saved = PERSIST_LOCAL_COUNT
+    if k == ExprKind::ExprForIn {
+        match (*e).left {
+            None => return 423,
+            Some(iter) => {
+                let bound = persist_loop_bound(&(*iter))
+                if bound == 0 || !persist_bind((*e).name, 0 - bound) { return 423 }
+            }
+        }
+    }
+    match (*e).block {
+        Some(b) => { let r = persist_block(&(*b)); if r != 0 { return r } }
+        None => {}
+    }
+    PERSIST_LOCAL_COUNT = saved
+    match (*e).else_expr {
+        Some(alt) => return persist_expr(&(*alt)),
+        None => {}
+    }
+    0
+}
+
+fn persist_block(b: &Block) -> i64 with Mut, Panic, Div {
+    let saved = PERSIST_LOCAL_COUNT
+    var cur = (*b).stmts
+    while true {
+        match cur {
+            None => break,
+            Some(sn) => {
+                let st = (*sn).head
+                match st.target {
+                    Some(dst) => {
+                        if (*dst).kind != ExprKind::ExprIdent && (*dst).kind != ExprKind::ExprIndex { return 423 }
+                        if (*dst).kind == ExprKind::ExprIdent {
+                            let slot = persist_slot((*dst).name)
+                            if slot < 0 { return 423 }
+                            if PERSIST_BOUNDS[slot as usize] != 0 { return 423 }
+                        }
+                        let r = persist_expr(&(*dst))
+                        if r != 0 { return r }
+                    }
+                    None => {}
+                }
+                match st.expr {
+                    Some(value) => {
+                        let r = persist_expr(&(*value))
+                        if r != 0 { return r }
+                    }
+                    None => return 423,
+                }
+                if st.kind == StmtKind::StmtLet || st.kind == StmtKind::StmtVar {
+                    if !persist_bind(st.name, 0) { return 423 }
+                }
+                cur = (*sn).tail
+            }
+        }
+    }
+    PERSIST_LOCAL_COUNT = saved
+    0
+}
+
+fn persist_check(c: *mut Checker, fd: &FnDef) with Mut, Panic, Div, Alloc, IO {
+    PERSIST_TOP_COUNT = PERSIST_TOP_COUNT + 1
+    PERSIST_LOCAL_COUNT = 0
+    var code = persist_signature(fd)
+    let arity = PERSIST_LOCAL_COUNT
+    if code == 0 { code = persist_block(&(*fd).body) }
+    if code == 0 && PERSIST_TOP_COUNT > 1 { code = 425 }
+    if code == 0 && PERSIST_UNSUPPORTED { code = 426 }
+    if code == 0 && PERSIST_FPGA {
+        // Module zero is the input. Never expose a dependency as a top.
+        if (*c).current_module_id != 0 {
+            code = 426
+        } else {
+            PERSIST_PLAN = Some(Box::new(PersistentPlan {
+                decl: *fd, owner: (*c).current_module_id, arity: arity,
+                state_len: PERSIST_BOUNDS[0],
+                output_len: if arity == 3 { PERSIST_BOUNDS[2] } else { 0 },
+            }))
+        }
+    }
+    if code != 0 { checker_report_error_at_inplace(c, (*fd).span, code, 0, 0, 0) }
+}
+
 fn spatial_chk_fn_inplace(c: *mut Checker, fd: &FnDef) with Mut, Panic, Div, Alloc, IO {
+    match (*fd).record_storage {
+        Some(storage) => {
+            PERSIST_TOP_COUNT = PERSIST_TOP_COUNT + 1
+            if PERSIST_TOP_COUNT > 1 {
+                checker_report_error_at_inplace(c, (*fd).span, 425, 0, 0, 0)
+            } else if PERSIST_UNSUPPORTED || (PERSIST_FPGA && (*c).current_module_id != 0) {
+                checker_report_error_at_inplace(c, (*fd).span, 426, 0, 0, 0)
+            } else if PERSIST_FPGA {
+                RECORD_PLAN = Some(storage)
+            }
+        }
+        None => {}
+    }
+    if (*fd).persistent_mhz > 0 { persist_check(c, fd) }
     let sp_idx = ast_spatial_find_at((*fd).name, (*fd).span)
     if sp_idx < 0 { return }
     let req_ii = ast_spatial_ii(sp_idx)
@@ -21796,27 +22092,33 @@ var TMR_K136_HAS_LIFT: bool = false
 var TMR_K136_EXTRACTS_VALUE: bool = false
 var TMR_K136_IN_STATUS0_GUARD: bool = false
 
-fn tmr_expr_unwrap_ref(e: &Expr) -> &Expr with Mut, Panic, Div {
-    var cur = e
-    var steps: i64 = 0
-    while steps < 4 && (*cur).kind == ExprKind::ExprUnary && ((*cur).un_op == UnaryOp::OpRef || (*cur).un_op == UnaryOp::OpRefMut) {
-        match (*cur).left {
-            Some(inner) => { cur = &(*inner) }
-            None => { break }
+// Inspect each typed Expr while its match binding is live. In a self-hosted
+// compiler returning &(*inner) from the walk can expose a dead stack slot.
+fn tmr_operand_ref(e: &Expr) -> bool with Mut, Panic, Div {
+    (*e).kind == ExprKind::ExprUnary && ((*e).un_op == UnaryOp::OpRef || (*e).un_op == UnaryOp::OpRefMut)
+}
+
+fn tmr_expr_same_at(a: &Expr, b: &Expr, da: i64, db: i64) -> bool with Mut, Panic, Div {
+    if da < 4 && tmr_operand_ref(a) {
+        match (*a).left {
+            Some(inner) => return tmr_expr_same_at(&(*inner), b, da + 1, db),
+            None => {}
         }
-        steps = steps + 1
     }
-    cur
+    if db < 4 && tmr_operand_ref(b) {
+        match (*b).left {
+            Some(inner) => return tmr_expr_same_at(a, &(*inner), da, db + 1),
+            None => {}
+        }
+    }
+    if (*a).kind != (*b).kind { return false }
+    if (*a).kind == ExprKind::ExprIdent { return name_eq((*a).name, (*b).name) }
+    if (*a).kind == ExprKind::ExprIntLit { return (*a).int_val == (*b).int_val }
+    false
 }
 
 fn tmr_expr_same(a: &Expr, b: &Expr) -> bool with Mut, Panic, Div {
-    let ua = tmr_expr_unwrap_ref(a)
-    let ub = tmr_expr_unwrap_ref(b)
-    if (*ua).kind != (*ub).kind { return false }
-    let k = (*ua).kind
-    if k == ExprKind::ExprIdent { return name_eq((*ua).name, (*ub).name) }
-    if k == ExprKind::ExprIntLit { return (*ua).int_val == (*ub).int_val }
-    false
+    tmr_expr_same_at(a, b, 0, 0)
 }
 
 fn tmr_expr_is_syndrome_or_status_call(e: &Expr) -> bool with Mut, Panic, Div {
@@ -22277,6 +22579,24 @@ fn adr049_expr_mentions_finite_guard(e: &Expr) -> bool with Mut, Panic, Div {
     false
 }
 
+// Rounding records a seal. Unaddition only reads the seal and float tables.
+fn adr049_bad_carrier(e: &Expr, rounding: bool, depth: i64) -> bool with Mut, Panic, Div {
+    if depth < 4 && tmr_operand_ref(e) {
+        match (*e).left {
+            Some(inner) => return adr049_bad_carrier(&(*inner), rounding, depth + 1),
+            None => {}
+        }
+    }
+    if (*e).kind == ExprKind::ExprIdent {
+        if rounding {
+            adr049_seal_name((*e).name)
+            return false
+        }
+        return adr049_is_float_local((*e).name) || adr049_is_sealed_name((*e).name)
+    }
+    !rounding && (*e).kind == ExprKind::ExprFloatLit
+}
+
 fn adr049_chk_expr_inplace(c: *mut Checker, e: &Expr) with Mut, Panic, Div, Alloc, IO {
     let k = (*e).kind
     if k == ExprKind::ExprIf {
@@ -22335,10 +22655,7 @@ fn adr049_chk_expr_inplace(c: *mut Checker, e: &Expr) with Mut, Panic, Div, Allo
                 } else if name_eq_lit(cn, "kulisch136_to_bits_rn") {
                     match (*e).args {
                         Some(a0) => {
-                            let u = tmr_expr_unwrap_ref(&(*a0).head)
-                            if (*u).kind == ExprKind::ExprIdent {
-                                adr049_seal_name((*u).name)
-                            }
+                            let _recorded = adr049_bad_carrier(&(*a0).head, true, 0)
                         }
                         None => {}
                     }
@@ -22346,14 +22663,7 @@ fn adr049_chk_expr_inplace(c: *mut Checker, e: &Expr) with Mut, Panic, Div, Allo
                     var bad_carrier = false
                     match (*e).args {
                         Some(a0) => {
-                            let u = tmr_expr_unwrap_ref(&(*a0).head)
-                            if (*u).kind == ExprKind::ExprFloatLit {
-                                bad_carrier = true
-                            } else if (*u).kind == ExprKind::ExprIdent {
-                                if adr049_is_float_local((*u).name) || adr049_is_sealed_name((*u).name) {
-                                    bad_carrier = true
-                                }
-                            }
+                            bad_carrier = adr049_bad_carrier(&(*a0).head, false, 0)
                         }
                         None => {}
                     }
@@ -22521,7 +22831,7 @@ fn adr049_chk_fn_inplace(c: *mut Checker, fd: &FnDef) with Mut, Panic, Div, Allo
 }
 
 // ============================================================
-// ADR-053: Hardware-Syndrome Selective Epistemic Conditioning (`E421..E425`)
+// ADR-053: Hardware-Syndrome Selective Epistemic Conditioning (`E441..E445`)
 // ============================================================
 
 var ADR053_SK_NAMES: [Name; 64]
@@ -22534,7 +22844,7 @@ var ADR053_SPLIT_BRAIN_GUARD_DEPTH: i64 = 0
 var ADR053_IN_SPLIT_BRAIN_BRANCH: i64 = 0
 var ADR053_HAS_SYNDROME_JOIN: bool = false
 var ADR053_HAS_UNSYNCED_MERGE: bool = false
-var ADR053_FORCE_E424: bool = false
+var ADR053_FORCE_E444: bool = false
 var ADR053_UNSYNCED_MERGE_SPAN: Span
 
 var ADR053_CENSOR_STACK: [bool; 32] = [false; 32]
@@ -23003,7 +23313,7 @@ fn adr053_chk_expr_inplace(c: *mut Checker, e: &Expr) with Mut, Panic, Div, Allo
                 Some(base) => {
                     if adr053_expr_is_sk_ref(&(*base)) {
                         if ADR053_IN_SPLIT_BRAIN_BRANCH > 0 || ADR053_SPLIT_BRAIN_GUARD_DEPTH == 0 {
-                            checker_report_error_at_inplace(c, (*e).span, 423, 0, 0, 0)
+                            checker_report_error_at_inplace(c, (*e).span, 443, 0, 0, 0)
                         }
                     }
                 }
@@ -23013,7 +23323,7 @@ fn adr053_chk_expr_inplace(c: *mut Checker, e: &Expr) with Mut, Panic, Div, Allo
             match (*e).left {
                 Some(base) => {
                     if adr053_expr_is_vote_ref(&(*base)) {
-                        checker_report_error_at_inplace(c, (*e).span, 423, 0, 0, 0)
+                        checker_report_error_at_inplace(c, (*e).span, 443, 0, 0, 0)
                     }
                 }
                 None => {}
@@ -23025,7 +23335,7 @@ fn adr053_chk_expr_inplace(c: *mut Checker, e: &Expr) with Mut, Panic, Div, Allo
             Some(ce) => {
                 let cn = rev_callee_leaf_name(&(*ce))
                 if name_eq_lit(cn, "unwrap_silicon_unchecked") {
-                    checker_report_error_at_inplace(c, (*e).span, 423, 0, 0, 0)
+                    checker_report_error_at_inplace(c, (*e).span, 443, 0, 0, 0)
                 } else if name_eq_lit(cn, "kulisch136_lane_step") {
                     match (*e).args {
                         Some(a0) => {
@@ -23044,7 +23354,7 @@ fn adr053_chk_expr_inplace(c: *mut Checker, e: &Expr) with Mut, Panic, Div, Allo
                     ADR053_HAS_SYNDROME_JOIN = true
                 } else if name_eq_lit(cn, "kulisch136_merge_unchecked")
                     || name_eq_lit(cn, "kulisch136_merge_shards_unchecked") {
-                    ADR053_FORCE_E424 = true
+                    ADR053_FORCE_E444 = true
                     ADR053_UNSYNCED_MERGE_SPAN = (*e).span
                 } else if adr053_name_starts_with(cn, "kulisch136_merge_")
                     && !name_eq_lit(cn, "kulisch136_merge_with_syndrome") {
@@ -23206,7 +23516,7 @@ fn adr053_chk_fn_inplace(c: *mut Checker, fd: &FnDef) with Mut, Panic, Div, Allo
     let saved_br = ADR053_IN_SPLIT_BRAIN_BRANCH
     let saved_sj = ADR053_HAS_SYNDROME_JOIN
     let saved_um = ADR053_HAS_UNSYNCED_MERGE
-    let saved_f4 = ADR053_FORCE_E424
+    let saved_f4 = ADR053_FORCE_E444
     let saved_sp = ADR053_UNSYNCED_MERGE_SPAN
     ADR053_SK_COUNT = 0
     ADR053_VOTE_COUNT = 0
@@ -23215,7 +23525,7 @@ fn adr053_chk_fn_inplace(c: *mut Checker, fd: &FnDef) with Mut, Panic, Div, Allo
     ADR053_IN_SPLIT_BRAIN_BRANCH = 0
     ADR053_HAS_SYNDROME_JOIN = false
     ADR053_HAS_UNSYNCED_MERGE = false
-    ADR053_FORCE_E424 = false
+    ADR053_FORCE_E444 = false
     ADR053_UNSYNCED_MERGE_SPAN = (*fd).span
     var pcur = (*fd).params
     while true {
@@ -23233,8 +23543,8 @@ fn adr053_chk_fn_inplace(c: *mut Checker, fd: &FnDef) with Mut, Panic, Div, Allo
         }
     }
     adr053_chk_block_inplace(c, &(*fd).body)
-    if ADR053_FORCE_E424 || (ADR053_HAS_UNSYNCED_MERGE && !ADR053_HAS_SYNDROME_JOIN) {
-        checker_report_error_at_inplace(c, ADR053_UNSYNCED_MERGE_SPAN, 424, 0, 0, 0)
+    if ADR053_FORCE_E444 || (ADR053_HAS_UNSYNCED_MERGE && !ADR053_HAS_SYNDROME_JOIN) {
+        checker_report_error_at_inplace(c, ADR053_UNSYNCED_MERGE_SPAN, 444, 0, 0, 0)
     }
     ADR053_SK_COUNT = saved_sk
     ADR053_VOTE_COUNT = saved_vt
@@ -23243,7 +23553,7 @@ fn adr053_chk_fn_inplace(c: *mut Checker, fd: &FnDef) with Mut, Panic, Div, Allo
     ADR053_IN_SPLIT_BRAIN_BRANCH = saved_br
     ADR053_HAS_SYNDROME_JOIN = saved_sj
     ADR053_HAS_UNSYNCED_MERGE = saved_um
-    ADR053_FORCE_E424 = saved_f4
+    ADR053_FORCE_E444 = saved_f4
     ADR053_UNSYNCED_MERGE_SPAN = saved_sp
 }
 
@@ -23309,8 +23619,8 @@ fn checker_check_rev_call_inplace(c: *mut Checker, e: Expr) -> (bool, TypeEntry)
         }
         return (true, ty_i64())
     }
-    // 3. `swap(&!a, &!b) -> ()`
-    if name_eq_lit(cname, "swap") {
+    // 3. `swap(&!a, &!b) -> ()` is a fallback. A declared swap owns its signature.
+    if name_eq_lit(cname, "swap") && checker_fn_sigs_find_inplace(c, cname) < 0 {
         let argc = expr_list_handle_count(expr_list_handle(e.args))
         if argc != 2 {
             checker_report_error_at_inplace(c, e.span, 10, 0, 0, 0)
@@ -24674,11 +24984,8 @@ fn epi40_eval(c: *mut Checker, e: Expr, depth: i64) -> Epi40Info with Mut, Panic
                 return joined
             }
             if name_eq_lit(cname, "contrast_orthogonal") || name_eq_lit(cname, "drop_selection") {
-                var i0 = epi40_eval_opt(c, a0_opt, depth + 1)
-                i0.sel_ns = 0
-                i0.sel_class = 0
-                i0.flags = i0.flags | 8
-                return i0
+                // A unary assertion or disjoint second argument cannot erase an earlier selection.
+                return epi40_eval_opt(c, a0_opt, depth + 1)
             }
             if name_eq_lit(cname, "justify_conditional_covariance") {
                 var i0 = epi40_eval_opt(c, a0_opt, depth + 1)
@@ -24792,9 +25099,8 @@ fn epi40_eval(c: *mut Checker, e: Expr, depth: i64) -> Epi40Info with Mut, Panic
                 return vi
             }
             if name_eq_lit(cname, "attach_reversible_transcript") {
-                var si = epi40_eval_opt(c, a0_opt, depth + 1)
-                si.flags = si.flags & (0 - 1 - 1024)
-                return si
+                // A raw i64 does not bind the history to this damped state.
+                return epi40_eval_opt(c, a0_opt, depth + 1)
             }
             if name_eq_lit(cname, "witness_syndrome_1moment_only") {
                 var si = epi40_zero()
@@ -24825,6 +25131,10 @@ fn epi40_eval(c: *mut Checker, e: Expr, depth: i64) -> Epi40Info with Mut, Panic
                     let rad = if jp.1 >= 0 { jp.1 } else { 0 - jp.1 }
                     let lo = sp.1 - rad
                     let hi = sp.1 + rad
+                    if rad < 0 || lo > sp.1 || hi < sp.1 {
+                        ci.flags = ci.flags | 16384
+                        return ci
+                    }
                     ci.clarke_lo = lo
                     ci.clarke_hi = hi
                     ci.has_clarke_bounds = true
@@ -24834,7 +25144,7 @@ fn epi40_eval(c: *mut Checker, e: Expr, depth: i64) -> Epi40Info with Mut, Panic
                         ci.flags = ci.flags | 32768
                     }
                 } else {
-                    ci.flags = ci.flags | 32768
+                    ci.flags = ci.flags | 16384
                 }
                 return ci
             }
@@ -24843,7 +25153,7 @@ fn epi40_eval(c: *mut Checker, e: Expr, depth: i64) -> Epi40Info with Mut, Panic
                 ci.flags = 8192
                 let lp = epi42_const_int_val(c, a0_opt)
                 let hp = epi42_const_int_val(c, a1_opt)
-                if lp.0 && hp.0 {
+                if lp.0 && hp.0 && lp.1 <= hp.1 {
                     ci.clarke_lo = lp.1
                     ci.clarke_hi = hp.1
                     ci.has_clarke_bounds = true
@@ -24853,7 +25163,7 @@ fn epi40_eval(c: *mut Checker, e: Expr, depth: i64) -> Epi40Info with Mut, Panic
                         ci.flags = ci.flags | 32768
                     }
                 } else {
-                    ci.flags = ci.flags | 32768
+                    ci.flags = ci.flags | 16384
                 }
                 return ci
             }
@@ -24868,6 +25178,11 @@ fn epi40_eval(c: *mut Checker, e: Expr, depth: i64) -> Epi40Info with Mut, Panic
                 if ia.has_clarke_bounds && ib.has_clarke_bounds {
                     let lo = ia.clarke_lo + ib.clarke_lo
                     let hi = ia.clarke_hi + ib.clarke_hi
+                    if lo > hi || (ib.clarke_lo > 0 && lo < ia.clarke_lo) || (ib.clarke_lo < 0 && lo > ia.clarke_lo)
+                        || (ib.clarke_hi > 0 && hi < ia.clarke_hi) || (ib.clarke_hi < 0 && hi > ia.clarke_hi) {
+                        ci.flags = ci.flags | 16384
+                        return ci
+                    }
                     ci.clarke_lo = lo
                     ci.clarke_hi = hi
                     ci.has_clarke_bounds = true
@@ -24876,10 +25191,8 @@ fn epi40_eval(c: *mut Checker, e: Expr, depth: i64) -> Epi40Info with Mut, Panic
                     } else {
                         ci.flags = ci.flags | 32768
                     }
-                } else if ((ia.flags | ib.flags) & 16384) != 0 && ((ia.flags & ib.flags) & 32768) == 0 {
-                    ci.flags = ci.flags | 16384
                 } else {
-                    ci.flags = ci.flags | 32768
+                    ci.flags = ci.flags | 16384
                 }
                 return ci
             }
@@ -25678,11 +25991,11 @@ fn epi40_check_fusion_operand_inplace(c: *mut Checker, span: Span, ai: Epi40Info
     epi40_record_consumer_param_masks(c, ai, check_mean, check_cov)
     if !adr053_in_exempt_stdlib(c) {
         if (ai.flags & 33554432) != 0 || adr053_cur_censor() || ADR053_FUNC_CENSOR_GUARD {
-            checker_report_error_at_inplace(c, span, 422, 0, 0, 0)
+            checker_report_error_at_inplace(c, span, 442, 0, 0, 0)
             return true
         }
         if (ai.flags & 8388608) != 0 && (ai.flags & 16777216) == 0 {
-            checker_report_error_at_inplace(c, span, 421, 0, 0, 0)
+            checker_report_error_at_inplace(c, span, 441, 0, 0, 0)
             return true
         }
     }
@@ -25720,7 +26033,7 @@ fn epi41_check_sealed_arg_inplace(c: *mut Checker, span: Span, ai: Epi40Info) ->
     false
 }
 
-// E425 checks the shape and binding of the evidence. Only the runtime
+// E445 checks the shape and binding of the evidence. Only the runtime
 // verifier can compare the lane contents and the observed packet.
 fn adr053_borrowed_acc_name(arg: Option<Box<Expr> >) -> Name with Mut, Panic, Div {
     match arg {
@@ -25797,7 +26110,7 @@ fn epi40_check_call_post_args_inplace(c: *mut Checker, e: Expr) with Mut, Panic,
         let vi = epi40_eval_opt(c, a0, 0)
         let ci = epi40_eval_opt(c, a5, 0)
         if ((vi.flags | ci.flags) & 33554432) != 0 || adr053_cur_censor() || ADR053_FUNC_CENSOR_GUARD {
-            checker_report_error_at_inplace(c, e.span, 422, 0, 0, 0)
+            checker_report_error_at_inplace(c, e.span, 442, 0, 0, 0)
             return
         }
         let l0 = adr053_borrowed_acc_name(a1)
@@ -25808,7 +26121,7 @@ fn epi40_check_call_post_args_inplace(c: *mut Checker, e: Expr) with Mut, Panic,
             || name_eq(l0, l1) || name_eq(l0, l2) || name_eq(l1, l2)
             || name_eq(spec, l0) || name_eq(spec, l1) || name_eq(spec, l2)
             || !adr053_condition_matches(a0, a5) {
-            checker_report_error_at_inplace(c, e.span, 425, 0, 0, 0)
+            checker_report_error_at_inplace(c, e.span, 445, 0, 0, 0)
         }
         return
     }
@@ -25880,12 +26193,12 @@ fn epi40_check_call_post_args_inplace(c: *mut Checker, e: Expr) with Mut, Panic,
         let xi = epi40_eval_opt(c, a0, 0)
         let yi = epi40_eval_opt(c, a1, 0)
         if ((xi.flags | yi.flags) & 33554432) != 0 || adr053_cur_censor() || ADR053_FUNC_CENSOR_GUARD {
-            checker_report_error_at_inplace(c, e.span, 422, 0, 0, 0)
+            checker_report_error_at_inplace(c, e.span, 442, 0, 0, 0)
             return
         }
         if ((xi.flags & 8388608) != 0 && (xi.flags & 16777216) == 0)
             || ((yi.flags & 8388608) != 0 && (yi.flags & 16777216) == 0) {
-            checker_report_error_at_inplace(c, e.span, 421, 0, 0, 0)
+            checker_report_error_at_inplace(c, e.span, 441, 0, 0, 0)
             return
         }
         if epi40_cur_sel_class() == 3 || xi.sel_class == 3 || yi.sel_class == 3 {
@@ -25894,14 +26207,14 @@ fn epi40_check_call_post_args_inplace(c: *mut Checker, e: Expr) with Mut, Panic,
         return
     }
 
-    // ADR-053 E421 / E422: hardware-syndrome conditioning & censoring gates
+    // ADR-053 E441 / E442: hardware-syndrome conditioning & censoring gates
     if name_eq_lit(cname, "fuse_syndrome_conditioned") {
         let ai = epi40_eval_opt(c, a0, 0)
         let bi = epi40_eval_opt(c, a1, 0)
         let vai = epi40_eval_opt(c, a2, 0)
         let vbi = epi40_eval_opt(c, a3, 0)
         if ((ai.flags | bi.flags | vai.flags | vbi.flags) & 33554432) != 0 || adr053_cur_censor() || ADR053_FUNC_CENSOR_GUARD {
-            checker_report_error_at_inplace(c, e.span, 422, 0, 0, 0)
+            checker_report_error_at_inplace(c, e.span, 442, 0, 0, 0)
         }
         return
     }
@@ -25909,11 +26222,11 @@ fn epi40_check_call_post_args_inplace(c: *mut Checker, e: Expr) with Mut, Panic,
         let fi = epi40_eval_opt(c, a0, 0)
         let si = epi40_eval_opt(c, a1, 0)
         if ((fi.flags | si.flags) & 33554432) != 0 || adr053_cur_censor() || ADR053_FUNC_CENSOR_GUARD {
-            checker_report_error_at_inplace(c, e.span, 422, 0, 0, 0)
+            checker_report_error_at_inplace(c, e.span, 442, 0, 0, 0)
             return
         }
         if (fi.flags & 16777216) == 0 && ((fi.flags | si.flags) & 8388608) != 0 {
-            checker_report_error_at_inplace(c, e.span, 421, 0, 0, 0)
+            checker_report_error_at_inplace(c, e.span, 441, 0, 0, 0)
         }
         return
     }
@@ -26042,7 +26355,7 @@ fn epi40_check_call_post_args_inplace(c: *mut Checker, e: Expr) with Mut, Panic,
     // ADR-042 E382: raw STE or zero-straddling Clarke quantization tube refused at descent certification
     if name_eq_lit(cname, "certify_descent_step") {
         let gi = epi40_eval_opt(c, a0, 0)
-        if (gi.flags & 4096) != 0 || (gi.flags & 16384) != 0 || (gi.flags & 40960) == 0 {
+        if !gi.has_clarke_bounds || gi.clarke_lo > gi.clarke_hi || (gi.flags & 4096) != 0 || (gi.flags & 16384) != 0 || (gi.flags & 32768) == 0 {
             checker_report_error_at_inplace(c, e.span, 382, 0, 0, 0)
         }
         return
@@ -26067,9 +26380,10 @@ fn epi40_check_call_post_args_inplace(c: *mut Checker, e: Expr) with Mut, Panic,
             let tn = epi42_const_int_val(c, a3)
             let ts = epi42_const_int_val(c, a4)
             var bad = ri.refused_kind != 1
-            if dt.0 && tn.0 && ts.0 {
-                if dt.1 < 0 || (tn.1 + dt.1 >= ts.1) { bad = true }
-                if ri.t_seal >= 0 && (tn.1 + dt.1 >= ri.t_seal) { bad = true }
+            if !dt.0 || !tn.0 || !ts.0 || ri.t_now < 0 || tn.1 < ri.t_now || ts.1 != ri.t_seal {
+                bad = true
+            } else if dt.1 < 0 || tn.1 >= ts.1 || dt.1 >= ts.1 - tn.1 {
+                bad = true
             }
             if bad { checker_report_error_at_inplace(c, e.span, 384, 0, 0, 0) }
             return
@@ -26081,16 +26395,17 @@ fn epi40_check_call_post_args_inplace(c: *mut Checker, e: Expr) with Mut, Panic,
             let ts = epi42_const_int_val(c, a5)
             var bad = ri.refused_kind != 2
             if evsi.0 && evsi.1 <= 0 { bad = true }
-            if dt.0 && tn.0 && ts.0 {
-                if dt.1 < 0 || (tn.1 + dt.1 >= ts.1) { bad = true }
-                if ri.t_seal >= 0 && (tn.1 + dt.1 >= ri.t_seal) { bad = true }
+            if !dt.0 || !tn.0 || !ts.0 || ri.t_now < 0 || tn.1 < ri.t_now || ts.1 != ri.t_seal {
+                bad = true
+            } else if dt.1 < 0 || tn.1 >= ts.1 || dt.1 >= ts.1 - tn.1 {
+                bad = true
             }
             if bad { checker_report_error_at_inplace(c, e.span, 384, 0, 0, 0) }
             return
         }
         if name_eq_lit(cname, "prescribe_optimal_tdm_window") {
             let gi = epi40_eval_opt(c, a1, 0)
-            if (gi.flags & 4096) != 0 || (gi.flags & 16384) != 0 || (gi.flags & 40960) == 0 {
+            if !gi.has_clarke_bounds || gi.clarke_lo > gi.clarke_hi || (gi.flags & 4096) != 0 || (gi.flags & 16384) != 0 || (gi.flags & 32768) == 0 {
                 checker_report_error_at_inplace(c, e.span, 382, 0, 0, 0)
                 return
             }
@@ -26099,9 +26414,10 @@ fn epi40_check_call_post_args_inplace(c: *mut Checker, e: Expr) with Mut, Panic,
             let tn = epi42_const_int_val(c, a4)
             let ts = epi42_const_int_val(c, a5)
             var bad = ri.refused_kind != 3
-            if cand.0 && dt.0 && tn.0 && ts.0 {
-                if dt.1 < 0 || cand.1 < tn.1 || (cand.1 + dt.1 >= ts.1) { bad = true }
-                if ri.t_seal >= 0 && (cand.1 + dt.1 >= ri.t_seal) { bad = true }
+            if !dt.0 || !tn.0 || !ts.0 || !cand.0 || cand.1 < tn.1 || ri.t_now < 0 || tn.1 < ri.t_now || ts.1 != ri.t_seal {
+                bad = true
+            } else if dt.1 < 0 || cand.1 >= ts.1 || dt.1 >= ts.1 - cand.1 {
+                bad = true
             }
             if bad { checker_report_error_at_inplace(c, e.span, 384, 0, 0, 0) }
             return
@@ -26113,9 +26429,10 @@ fn epi40_check_call_post_args_inplace(c: *mut Checker, e: Expr) with Mut, Panic,
         let ts = epi42_const_int_val(c, a4)
         var bad = ri.refused_kind != 4
         if bits.0 && bits.1 <= 0 { bad = true }
-        if dt.0 && tn.0 && ts.0 {
-            if dt.1 < 0 || (tn.1 + dt.1 >= ts.1) { bad = true }
-            if ri.t_seal >= 0 && (tn.1 + dt.1 >= ri.t_seal) { bad = true }
+        if !dt.0 || !tn.0 || !ts.0 || ri.t_now < 0 || tn.1 < ri.t_now || ts.1 != ri.t_seal {
+            bad = true
+        } else if dt.1 < 0 || tn.1 >= ts.1 || dt.1 >= ts.1 - tn.1 {
+            bad = true
         }
         if bad { checker_report_error_at_inplace(c, e.span, 384, 0, 0, 0) }
         return
@@ -26125,7 +26442,7 @@ fn epi40_check_call_post_args_inplace(c: *mut Checker, e: Expr) with Mut, Panic,
     if name_eq_lit(cname, "pack_obs_syndrome") {
         let ps = epi42_const_int_val(c, a2)
         let sp = epi42_const_int_val(c, a3)
-        if !ps.0 || !sp.0 || ps.1 <= 0 || sp.1 < 0 || ps.1 <= 2 * sp.1 {
+        if !ps.0 || !sp.0 || ps.1 <= 0 || sp.1 < 0 || sp.1 > (ps.1 - 1) / 2 {
             checker_report_error_at_inplace(c, e.span, 385, 0, 0, 0)
         }
         return
@@ -26133,7 +26450,7 @@ fn epi40_check_call_post_args_inplace(c: *mut Checker, e: Expr) with Mut, Panic,
     if name_eq_lit(cname, "witness_syndrome_2moment") {
         let ht = epi42_const_int_val(c, a2)
         let ma = epi42_const_int_val(c, a3)
-        if !ht.0 || !ma.0 || ht.1 <= 0 || ma.1 <= 0 {
+        if !ht.0 || !ma.0 || ht.1 <= 0 || ht.1 > 3037000499 || ma.1 <= 0 {
             checker_report_error_at_inplace(c, e.span, 385, 0, 0, 0)
             return
         }
@@ -27953,15 +28270,19 @@ fn checker_check_io_builtin_effects_inplace(c: *mut Checker, span: Span, source:
     checker_check_callee_effects_named_inplace(c, span, effects_io, 1, source)
 }
 
-    fn checker_release_call_arg_borrows_inplace(c: *mut Checker, args: Option<Box<ExprList> >, params: Option<Box<FnParamList> >) with Mut, Panic, Div, Alloc, IO {
-        match args {
-            None => {}
+fn checker_release_call_arg_borrows_inplace(c: *mut Checker, args: Option<Box<ExprList> >, params: Option<Box<FnParamList> >) with Mut, Panic, Div, Alloc, IO {
+    // Keep the stack bounded even for long calls and variadic tails.
+    var arg_cursor = args
+    var param_cursor = params
+    while true {
+        match arg_cursor {
+            None => { break }
             Some(arg_list) => {
                 let arg_expr = (*arg_list).head
                 var implicit_release_kind: i64 = 0  // 0=none, 1=shared, 2=exclusive
                 var next_params: Option<Box<FnParamList> > = None
 
-                match params {
+                match param_cursor {
                     None => {}
                     Some(param_list) => {
                         let param = (*param_list).head
@@ -27994,10 +28315,12 @@ fn checker_check_io_builtin_effects_inplace(c: *mut Checker, span: Span, source:
                     }
                 }
 
-                checker_release_call_arg_borrows_inplace(c, (*arg_list).tail, next_params)
+                arg_cursor = (*arg_list).tail
+                param_cursor = next_params
             }
         }
     }
+}
 
 fn checker_check_call_arg_borrow_boundary_inplace(c: *mut Checker, arg_expr: Expr, param_ty: TypeEntry, call_span: Span) with Mut, Panic, Div, Alloc, IO {
     if arg_expr.kind != ExprKind::ExprIdent {
@@ -34532,7 +34855,7 @@ fn print_error_help_rev(code: i64) with IO, Mut, Panic, Div {
         print("   |\n   = help: ensure the mutated target place and all RHS reads/arguments have provably disjoint footprints\n")
     }
     else if code == 357 {
-        print("   |\n   = help: add a distinguishing `ensure <post_cond>` on `if ... else ...`, and avoid mutating `for` bounds\n")
+        print("   |\n   = help: preserve the branch predicate, repeat it verbatim in optional `ensure`, and avoid mutating `for` bounds\n")
     }
     else if code == 358 {
         print("   |\n   = help: use exact integer targets for `+=`/`-=`/`^=`, `swap(&!a, &!b)` for `f64`/`f32`, and declare target functions `reversible fn`\n")
@@ -34614,16 +34937,16 @@ fn print_error_message_epi40(code: i64) with IO, Mut, Panic, Div {
     else if code == 418 { print("kulisch136_unadd_bits called on lossy floating-point carrier or after terminal RNE seal") }
     else if code == 419 { print("kulisch136_unadd_bits called without kulisch136_operands_finite_bits guard or clears non-finite taint") }
     else if code == 420 { print("--emit-lean-cert requested for kernel lacking verified spatial, epistemic, or fault-tolerant contract") }
-    else if code == 421 { print("unconditioned hardware-syndrome vote or SiliconKnowledgeF64 passed into fusion or clinical verdict") }
-    else if code == 422 { print("selective hardware censoring filters CorrectedSEU runs by status == 0 before fusion without conditioning selection") }
-    else if code == 423 { print("SplitBrain (status == 2) value or raw_bits extracted without fail-closed RefusedHardwareSplitBrain guard") }
-    else if code == 425 { print("hardware exactness requires a verified voter and two replicas matching an independent reference") }
-    else if code == 424 { print("parallel Kulisch136Acc shard merge (kulisch136_merge_*) omits homomorphic syndrome_join lattice reduction") }
+    else if code == 441 { print("unconditioned hardware-syndrome vote or SiliconKnowledgeF64 passed into fusion or clinical verdict") }
+    else if code == 442 { print("selective hardware censoring filters CorrectedSEU runs by status == 0 before fusion without conditioning selection") }
+    else if code == 443 { print("SplitBrain (status == 2) value or raw_bits extracted without fail-closed RefusedHardwareSplitBrain guard") }
+    else if code == 445 { print("hardware exactness requires a verified voter and two replicas matching an independent reference") }
+    else if code == 444 { print("parallel Kulisch136Acc shard merge (kulisch136_merge_*) omits homomorphic syndrome_join lattice reduction") }
 }
 
 fn print_error_help_epi40(code: i64) with IO, Mut, Panic, Div {
     if code == 361 {
-        print("   |\n   = help: condition both mean and covariance via `selective_fuse_polyhedral`, certify `contrast_orthogonal`, or re-measure on an independent assay\n")
+        print("   |\n   = help: condition both mean and covariance via `selective_fuse_polyhedral`, or re-measure on an independent assay\n")
     }
     else if code == 362 {
         print("   |\n   = help: ensure `target` and `screened_by` share zero aleatory/batch sources in `ns_table`\n")
@@ -34662,7 +34985,7 @@ fn print_error_help_epi40(code: i64) with IO, Mut, Panic, Div {
         print("   |\n   = help: combine all visits/observations belonging to `group_id` before calling `seal_fold_group`\n")
     }
     else if code == 379 {
-        print("   |\n   = help: lift inputs to the lane FixedQ width via `q_lane_from_int` and witness forensic uniqueness with `attach_reversible_transcript`\n")
+        print("   |\n   = help: lift inputs to the lane FixedQ width via `q_lane_from_int` and avoid claiming uniqueness for damped states from raw transcript words\n")
     }
     else if code == 381 {
         print("   |\n   = help: pass a pure `reversible fn` kernel with stack/register state instead of a `tape_allocated_primal` trace\n")
@@ -34781,17 +35104,17 @@ fn print_error_help_epi40(code: i64) with IO, Mut, Panic, Div {
     else if code == 420 {
         print("   |\n   = help: annotate the target kernel with `@epistemic_silicon`, `@exact_dot`, or `@fault_tolerant` before passing `--emit-lean-cert`\n")
     }
-    else if code == 421 {
+    else if code == 441 {
         print("   |\n   = help: condition the hardware-syndrome provenance via `condition_on_hardware_syndrome` or `fuse_syndrome_conditioned` before `fuse_joint*` / `pbpk_clinical_verdict`\n")
     }
-    else if code == 422 {
+    else if code == 442 {
         print("   |\n   = help: keep both `status == 0` and `CorrectedSEU` (`status == 1`) strata and condition the physical selection event via `condition_on_hardware_syndrome` / `fuse_syndrome_conditioned`\n")
     }
-    else if code == 423 {
+    else if code == 443 {
         print("   |\n   = help: extract via `unwrap_silicon_safe` or guard `.value`/`.raw_bits` with an explicit fail-closed `status == 2` -> `RefusedHardwareSplitBrain` refusal\n")
     }
-    else if code == 425 { print("   |\n   = help: use silicon_claim_exact(vote, &a, &b, &c, &reference, condition_on_hardware_syndrome(obs, vote, prior, bound)) with distinct bindings\n") }
-    else if code == 424 {
+    else if code == 445 { print("   |\n   = help: use silicon_claim_exact(vote, &a, &b, &c, &reference, condition_on_hardware_syndrome(obs, vote, prior, bound)) with distinct bindings\n") }
+    else if code == 444 {
         print("   |\n   = help: pair parallel SLR/GPU shard merges with homomorphic `syndrome_join` / `syndrome_join_votes` or call `kulisch136_merge_with_syndrome`\n")
     }
 }
@@ -34956,24 +35279,29 @@ fn print_error_note_epi40(code: i64) with IO, Mut, Panic, Div {
     else if code == 420 {
         print("   = note: zero-axiom Lean 4 translation certificates verify scheduling, banking, and TMR obligations specific to a contracted hardware kernel\n")
     }
-    else if code == 421 {
+    else if code == 441 {
         print("   = note: a corrected hardware SEU (`status = 1`) couples physical regime to observation error; unconditioned GLS/clinical fusion understates variance and miscalibrates safety margins\n")
     }
-    else if code == 422 {
+    else if code == 442 {
         print("   = note: under regime-coupled SEUs, dropping `status = 1` runs (`status == 0` post-selection) shifts a centered error mean `0` to nonzero (`-1/3` / `+1/3`), inducing silent clinical bias\n")
     }
-    else if code == 423 {
+    else if code == 443 {
         print("   = note: `status = 2` SplitBrain means three-lane TMR lost majority agreement; reading `.value` or `.raw_bits` without `RefusedHardwareSplitBrain` leaks uncertified garbage\n")
     }
-    else if code == 425 { print("   = note: two replicas can agree on the same error even when status is 1 and the syndrome is conditioned\n") }
-    else if code == 424 {
+    else if code == 445 { print("   = note: two replicas can agree on the same error even when status is 1 and the syndrome is conditioned\n") }
+    else if code == 444 {
         print("   = note: parallel SLR/GPU Kulisch136 reduction must satisfy the homomorphism `merge(a, b)` <-> `syndrome_join(syn_a, syn_b)` to conserve fault provenance across tiles\n")
     }
 }
 
 fn print_error_message(code: i64) with IO, Mut, Panic, Div {
+    if code == 422 { print("@persistent requires &![i64; N] with literal N in 1..16"); return }
+    if code == 423 { print("@persistent requires disjoint indexed storage and unit return"); return }
+    if code == 424 { print("@persistent requires Mut and a closed body without calls or capture"); return }
+    if code == 425 { print("only one @persistent or @storage service per compilation"); return }
+    if code == 426 { print("@persistent or @storage target or certificate unavailable, use native or U250 without --emit-lean-cert"); return }
     if code >= 355 && code <= 359 { print_error_message_rev(code); return }
-    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 389) || (code >= 391 && code <= 425) { print_error_message_epi40(code); return }
+    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 389) || (code >= 391 && code <= 420) || (code >= 441 && code <= 445) { print_error_message_epi40(code); return }
     // Basic types (1-10)
     if code == 1 { print("this binding expects a different type") }
     else if code == 2 { print("cannot assign this value to the target") }
@@ -35256,7 +35584,7 @@ fn print_error_message(code: i64) with IO, Mut, Panic, Div {
 // Print help text for error codes (actionable fix suggestions)
 fn print_error_help(code: i64) with IO, Mut, Panic, Div {
     if code >= 355 && code <= 359 { print_error_help_rev(code); return }
-    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 389) || (code >= 391 && code <= 425) { print_error_help_epi40(code); return }
+    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 389) || (code >= 391 && code <= 420) || (code >= 441 && code <= 445) { print_error_help_epi40(code); return }
     // Basic types (1-10) - top 10 most common errors
     if code == 1 {
         print("   |\n   = help: the variable declaration and assigned value have incompatible types\n")
@@ -35663,7 +35991,7 @@ fn print_error_help(code: i64) with IO, Mut, Panic, Div {
 // Print note text for error codes (additional context)
 fn print_error_note(code: i64) with IO, Mut, Panic, Div {
     if code >= 355 && code <= 359 { print_error_note_rev(code); return }
-    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 389) || (code >= 391 && code <= 425) { print_error_note_epi40(code); return }
+    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 389) || (code >= 391 && code <= 420) || (code >= 441 && code <= 445) { print_error_note_epi40(code); return }
     // Basic types (1-10)
     if code == 1 {
         print("   = note: Sounio requires explicit type conversions—use `as` to convert between compatible types\n")
@@ -45431,7 +45759,11 @@ impl Checker {
                 }
                 if (*cb).kind != ExprKind::ExprIdent { return 0 }
                 if name_eq_lit(cname, "qlift_rn") { return 2 }
-                if name_eq_lit(cname, "swap") || name_eq_lit(cname, "seal_irrevocable") || name_eq_lit(cname, "rollback_revivable") {
+                if name_eq_lit(cname, "swap") {
+                    if fn_sig_table_find_prefer_module(self.fn_sigs, cname, self.current_module_id) >= 0 { return 0 }
+                    return 3
+                }
+                if name_eq_lit(cname, "seal_irrevocable") || name_eq_lit(cname, "rollback_revivable") {
                     return 3
                 }
                 if (*cb).int_val == rev_counterfactual_mark() || name_eq_lit(cname, "__sounio_counterfactual") || name_eq_lit(cname, "counterfactual") {

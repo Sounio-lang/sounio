@@ -22,6 +22,17 @@ import SCNonCommutativeTriad
 import SCCyberneticLoop
 import SCReversibleAffineDoob
 import SCSpatialReproducibleFpga
+import SCPersistentF32
+import SCServiceInformation
+import SCWordInformation
+import SCInformationContract
+import SCInformationInverse
+import SCInformationAffine
+import SCInformationRecovery
+import SCInformationPipeline
+import SCInformationPacked
+import SCInformationForward
+import SCInformationFrame
 import NonAssocHessian
 import SCStructureConstantCert
 import SCLinearEffectMultiplicity
@@ -281,6 +292,121 @@ run_cmd do
 #print axioms Sounio.SCSpatialReproducibleFpga.double_rounding_loop_diverges
 #print axioms Sounio.SCSpatialReproducibleFpga.subnormal_sum_zero_ulp
 
+-- HR11.1 normalized word observations
+#print axioms Sounio.SCWordInformation.affine_keep
+#print axioms Sounio.SCWordInformation.affine_loss
+#print axioms Sounio.SCWordInformation.affine_side
+#print axioms Sounio.SCWordInformation.xor_keep
+#print axioms Sounio.SCWordInformation.xor_loss
+#print axioms Sounio.SCWordInformation.xor_side
+
+-- HR11.0 information preserved by service observations
+#print axioms Sounio.SCServiceInformation.same_equivalence
+#print axioms Sounio.SCServiceInformation.singleton_classes
+#print axioms Sounio.SCServiceInformation.insert_class
+#print axioms Sounio.SCServiceInformation.remove_class
+#print axioms Sounio.SCServiceInformation.query_class
+#print axioms Sounio.SCServiceInformation.step_class
+#print axioms Sounio.SCServiceInformation.final_class
+#print axioms Sounio.SCServiceInformation.history_class
+#print axioms Sounio.SCServiceInformation.valid_history_class
+#print axioms Sounio.SCServiceInformation.forgotten_input
+#print axioms Sounio.SCServiceInformation.tiny_value
+#print axioms Sounio.SCServiceInformation.one_value
+#print axioms Sounio.SCServiceInformation.initial_value
+#print axioms Sounio.SCServiceInformation.translated_value
+#print axioms Sounio.SCServiceInformation.tiny_rne
+#print axioms Sounio.SCServiceInformation.translated_rne
+#print axioms Sounio.SCServiceInformation.tiny_category
+#print axioms Sounio.SCServiceInformation.finite_observation
+#print axioms Sounio.SCServiceInformation.initial_bits
+#print axioms Sounio.SCServiceInformation.translated_bits
+#print axioms Sounio.SCServiceInformation.initial_injective
+#print axioms Sounio.SCServiceInformation.translated_injective
+#print axioms Sounio.SCServiceInformation.restored
+#print axioms Sounio.SCServiceInformation.rounded_not_injective
+#print axioms Sounio.SCServiceInformation.reset_not_injective
+#print axioms Sounio.SCServiceInformation.final_injective_iff
+#print axioms Sounio.SCServiceInformation.history_injective_iff
+#print axioms Sounio.SCServiceInformation.ensemble_classes
+#print axioms Sounio.SCServiceInformation.ensemble_valid
+#print axioms Sounio.SCServiceInformation.recovery_class
+#print axioms Sounio.SCServiceInformation.inventory_collision
+#print axioms Sounio.SCServiceInformation.no_membership_decoder
+#print axioms Sounio.SCServiceInformation.saved_reset
+#print axioms Sounio.SCServiceInformation.overwrite_class
+#print axioms Sounio.SCServiceInformation.tagged_injective
+#print axioms Sounio.SCServiceInformation.swap_reset
+#print axioms Sounio.SCServiceInformation.discard_saved_not_injective
+
+-- HR11–12: public recovery theorems, including frame rejection and round trip.
+#print axioms Sounio.SCInformationContract.table
+#print axioms Sounio.SCInformationContract.collision
+#print axioms Sounio.SCInformationContract.recovery
+#print axioms Sounio.SCInformationContract.fixed_side
+#print axioms Sounio.SCInformationContract.unconditional
+#print axioms Sounio.SCInformationContract.needs_side
+#print axioms Sounio.SCInformationContract.certified_given
+#print axioms Sounio.SCInformationContract.certified_alone
+#print axioms Sounio.SCInformationAffine.normalized
+#print axioms Sounio.SCInformationAffine.odd_unit
+#print axioms Sounio.SCInformationAffine.certified
+#print axioms Sounio.SCInformationAffine.fixed_collision
+#print axioms Sounio.SCInformationAffine.even_collision
+#print axioms Sounio.SCInformationAffine.side_collision
+#print axioms Sounio.SCInformationRecovery.tag_range
+#print axioms Sounio.SCInformationRecovery.reassemble
+#print axioms Sounio.SCInformationRecovery.lower_bound
+#print axioms Sounio.SCInformationRecovery.record_eq
+#print axioms Sounio.SCInformationRecovery.certified
+#print axioms Sounio.SCInformationRecovery.minimal_bits
+#print axioms Sounio.SCInformationPipeline.append_correct
+#print axioms Sounio.SCInformationPipeline.fold_correct
+#print axioms Sounio.SCInformationPipeline.collapse_correct
+#print axioms Sounio.SCInformationPipeline.certified_pipeline
+#print axioms Sounio.SCInformationPipeline.minimal_bits
+#print axioms Sounio.SCInformationPipeline.compose_width
+#print axioms Sounio.SCInformationPipeline.width_witness
+#print axioms Sounio.SCInformationPipeline.fold_width
+#print axioms Sounio.SCInformationPipeline.global_width
+#print axioms Sounio.SCInformationPacked.counts
+#print axioms Sounio.SCInformationPacked.roundtrip
+#print axioms Sounio.SCInformationPacked.recovery
+#print axioms Sounio.SCInformationPacked.frame
+#print axioms Sounio.SCInformationForward.empty
+#print axioms Sounio.SCInformationForward.specialize
+#print axioms Sounio.SCInformationForward.invariant
+#print axioms Sounio.SCInformationForward.decode
+#print axioms Sounio.SCInformationForward.different_banks
+#print axioms Sounio.SCInformationFrame.reject
+#print axioms Sounio.SCInformationFrame.roundtrip
+#print axioms Sounio.SCInformationFrame.join
+
+-- HR10.4 persistent session specification
+#print axioms Sounio.SCPersistentF32.finite_decode_exact
+#print axioms Sounio.SCPersistentF32.rebuild_exact
+#print axioms Sounio.SCPersistentF32.add_sub
+#print axioms Sounio.SCPersistentF32.sub_add
+#print axioms Sounio.SCPersistentF32.rebuild_perm
+#print axioms Sounio.SCPersistentF32.remove_one
+#print axioms Sounio.SCPersistentF32.trace_refines_rebuild
+#print axioms Sounio.SCPersistentF32.capacity_preserved
+#print axioms Sounio.SCPersistentF32.query_neutral
+#print axioms Sounio.SCPersistentF32.reset_erases
+#print axioms Sounio.SCPersistentF32.repeated_query_remove
+#print axioms Sounio.SCPersistentF32.reset_idempotent
+#print axioms Sounio.SCPersistentF32.reset_replay
+#print axioms Sounio.SCPersistentF32.lost_ack_blocks_retry
+#print axioms Sounio.SCPersistentF32.fenced_recovery
+#print axioms Sounio.SCPersistentF32.shifted_bound
+#print axioms Sounio.SCPersistentF32.limb_bound
+#print axioms Sounio.SCPersistentF32.delta_bound
+#print axioms Sounio.SCPersistentF32.rebuilt_bound
+#print axioms Sounio.SCPersistentF32.raw_limb_fits
+#print axioms Sounio.SCPersistentF32.counter_bound
+#print axioms Sounio.SCPersistentF32.exact_carry
+#print axioms Sounio.SCPersistentF32.carry_fits
+
 -- ADR-045: Certified Algebraic Laws from Structure Constants & Constructive Fano Decidability.
 #print axioms Sounio.NonAssocHessian.sum_parity_misclassifies_fano_123_and_nonfano_124
 #print axioms Sounio.NonAssocHessian.door_beta_fano_naive_eq_corrected
@@ -411,12 +537,12 @@ run_cmd do
 #print axioms Sounio.SCSyndromeSelectiveEpistemic.merge_syndrome_homomorphism
 #print axioms Sounio.SCSyndromeSelectiveEpistemic.seu_selection_shifts_zero_mean_error
 #print axioms Sounio.SCSyndromeSelectiveEpistemic.syndrome_conditioning_enclosure_sound
-#print axioms Sounio.SCSyndromeSelectiveEpistemic.e421_rejects_unconditioned_seu
-#print axioms Sounio.SCSyndromeSelectiveEpistemic.e422_rejects_status0_censoring
-#print axioms Sounio.SCSyndromeSelectiveEpistemic.e423_rejects_split_brain_extraction
-#print axioms Sounio.SCSyndromeSelectiveEpistemic.e424_rejects_unsynced_merge
+#print axioms Sounio.SCSyndromeSelectiveEpistemic.e441_rejects_unconditioned_seu
+#print axioms Sounio.SCSyndromeSelectiveEpistemic.e442_rejects_status0_censoring
+#print axioms Sounio.SCSyndromeSelectiveEpistemic.e443_rejects_split_brain_extraction
+#print axioms Sounio.SCSyndromeSelectiveEpistemic.e444_rejects_unsynced_merge
 #print axioms Sounio.SCSyndromeSelectiveEpistemic.split_brain_fail_closed_preserved
-#print axioms Sounio.SCSyndromeSelectiveEpistemic.e421_e424_type_soundness
+#print axioms Sounio.SCSyndromeSelectiveEpistemic.e441_e444_type_soundness
 #print axioms Sounio.SCSyndromeSelectiveEpistemic.conditional_vote_correct
 #print axioms Sounio.SCSyndromeSelectiveEpistemic.corrected_vote_evidence_sound
 #print axioms Sounio.SCSyndromeSelectiveEpistemic.correlated_majority_counterexample

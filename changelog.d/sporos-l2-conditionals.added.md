@@ -1,0 +1,1 @@
+Bootstrap contributors can now use if-else expressions in L2 with signed integer comparisons. The compiler checks both arms, and the generated ELF evaluates only the selected arm. The differential gate verifies branch selection, nested expressions, and overflow behavior against the committed lean_single seed.

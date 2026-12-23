@@ -6,7 +6,7 @@ import SCEpistemicSiliconTriad
   (`0` axioms, `0` sorry, `0` `native_decide`)
 
   Unifies Selective Epistemic Conditioning (`α`), Spatial Shard Reduction (`γ`),
-  and Hardware TMR Fault Syndromes (`Silício`, `E421..E424`):
+  and Hardware TMR Fault Syndromes (`Silício`, `E441..E444`):
 
     1. Pillar γ (`syndrome_join_assoc_comm_idem`, `merge_syndrome_homomorphism`):
        Bounded join-semilattice `(Clean < CorrectedSEU < SplitBrain)` with 3-lane
@@ -22,8 +22,8 @@ import SCEpistemicSiliconTriad
        `condition_on_hardware_syndrome` restores exact unbiased stratum-weighted
        expectation (`0`) and conservative certified enclosure enclosing all
        realized errors and the true parameter `0`.
-    3. Operational Type Soundness (`e421_e424_type_soundness`):
-       Every program accepted by the `E421..E424` contract enforces syndrome
+    3. Operational Type Soundness (`e441_e444_type_soundness`):
+       Every program accepted by the `E441..E444` contract enforces syndrome
        conditioning on silicon provenance, forbids `status == 0` censoring bias,
        preserves fail-closed `RefusedHardwareSplitBrain` on `status == 2`, and
        enforces homomorphic `syndrome_join` on spatial shard merges.
@@ -229,14 +229,14 @@ theorem syndrome_conditioning_enclosure_sound :
     (∀ p ∈ seuRegimeOutcomes, cond.lo ≤ (p.1 : Rat) ∧ (p.1 : Rat) ≤ cond.hi) := by
   decide +kernel
 
-/-! ## Operational Soundness of `E421..E424` Contracts -/
+/-! ## Operational Soundness of `E441..E444` Contracts -/
 
 inductive SiliconErrorCode where
   | ok
-  | e421UnconditionedSEU
-  | e422HardwareCensoringBias
-  | e423SplitBrainExtraction
-  | e424UnsyncedSpatialMerge
+  | e441UnconditionedSEU
+  | e442HardwareCensoringBias
+  | e443SplitBrainExtraction
+  | e444UnsyncedSpatialMerge
 deriving DecidableEq, Repr
 
 structure SiliconTermState where
@@ -264,40 +264,40 @@ deriving DecidableEq, Repr
 def evalSiliconAction (st : SiliconTermState) (act : SiliconAction) : SiliconVerdict :=
   match act with
   | .fuseJointOrClinicalVerdict =>
-      if st.filteredStatus0 then .rejected .e422HardwareCensoringBias
-      else if st.hasVoteProvenance && !st.syndromeConditioned then .rejected .e421UnconditionedSEU
+      if st.filteredStatus0 then .rejected .e442HardwareCensoringBias
+      else if st.hasVoteProvenance && !st.syndromeConditioned then .rejected .e441UnconditionedSEU
       else if st.status == .splitBrain then .refusedHardwareSplitBrain
       else .acceptedClinical
   | .extractRawValueOrBits =>
       if !st.splitBrainGuarded || st.status == .splitBrain then
         if st.splitBrainGuarded && st.status == .splitBrain then .refusedHardwareSplitBrain
-        else .rejected .e423SplitBrainExtraction
+        else .rejected .e443SplitBrainExtraction
       else .acceptedClinical
   | .mergeParallelShards =>
-      if st.spatialMerged && !st.syndromeJoined then .rejected .e424UnsyncedSpatialMerge
+      if st.spatialMerged && !st.syndromeJoined then .rejected .e444UnsyncedSpatialMerge
       else if st.status == .splitBrain then .refusedHardwareSplitBrain
       else .acceptedClinical
 
-theorem e421_rejects_unconditioned_seu (st : SiliconTermState)
+theorem e441_rejects_unconditioned_seu (st : SiliconTermState)
     (hunc : st.filteredStatus0 = false)
     (hprov : st.hasVoteProvenance = true)
     (hnotcond : st.syndromeConditioned = false) :
-    evalSiliconAction st .fuseJointOrClinicalVerdict = .rejected .e421UnconditionedSEU := by
+    evalSiliconAction st .fuseJointOrClinicalVerdict = .rejected .e441UnconditionedSEU := by
   simp [evalSiliconAction, hunc, hprov, hnotcond]
 
-theorem e422_rejects_status0_censoring (st : SiliconTermState)
+theorem e442_rejects_status0_censoring (st : SiliconTermState)
     (hcens : st.filteredStatus0 = true) :
-    evalSiliconAction st .fuseJointOrClinicalVerdict = .rejected .e422HardwareCensoringBias := by
+    evalSiliconAction st .fuseJointOrClinicalVerdict = .rejected .e442HardwareCensoringBias := by
   simp [evalSiliconAction, hcens]
 
-theorem e423_rejects_split_brain_extraction (st : SiliconTermState)
+theorem e443_rejects_split_brain_extraction (st : SiliconTermState)
     (hunguarded : st.splitBrainGuarded = false) :
-    evalSiliconAction st .extractRawValueOrBits = .rejected .e423SplitBrainExtraction := by
+    evalSiliconAction st .extractRawValueOrBits = .rejected .e443SplitBrainExtraction := by
   simp [evalSiliconAction, hunguarded]
 
-theorem e424_rejects_unsynced_merge (st : SiliconTermState)
+theorem e444_rejects_unsynced_merge (st : SiliconTermState)
     (hm : st.spatialMerged = true) (hnj : st.syndromeJoined = false) :
-    evalSiliconAction st .mergeParallelShards = .rejected .e424UnsyncedSpatialMerge := by
+    evalSiliconAction st .mergeParallelShards = .rejected .e444UnsyncedSpatialMerge := by
   simp [evalSiliconAction, hm, hnj]
 
 theorem split_brain_fail_closed_preserved (st : SiliconTermState) (act : SiliconAction)
@@ -308,7 +308,7 @@ theorem split_brain_fail_closed_preserved (st : SiliconTermState) (act : Silicon
   · cases st.splitBrainGuarded <;> decide
   · cases st.spatialMerged <;> cases st.syndromeJoined <;> decide
 
-theorem e421_e424_type_soundness (st : SiliconTermState) (act : SiliconAction)
+theorem e441_e444_type_soundness (st : SiliconTermState) (act : SiliconAction)
     (hacc : evalSiliconAction st act = .acceptedClinical) :
     st.status ≠ .splitBrain ∧
     (act = .fuseJointOrClinicalVerdict →
@@ -369,7 +369,7 @@ structure CorrectedVoteEvidence (st : SiliconTermState)
 theorem corrected_vote_evidence_sound {st : SiliconTermState} {ref a b c observed : Kulisch136}
     (e : CorrectedVoteEvidence st ref a b c observed) :
     st.syndromeConditioned = true ∧ observed = ref := by
-  have h := e421_e424_type_soundness st .fuseJointOrClinicalVerdict e.accepted
+  have h := e441_e444_type_soundness st .fuseJointOrClinicalVerdict e.accepted
   exact ⟨(h.2.1 rfl).2 e.tracked, conditional_vote_correct e.voter e.replicas⟩
 
 /-- Reuse the single-lane theorem with the roles of reference and corruption

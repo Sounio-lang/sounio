@@ -191,6 +191,12 @@ jobs:
         env:
           GEN2_BASE_REV: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.sha }}
         run: bash scripts/ci/gen2_receipt_gate.sh --strict-if-key-differs "$GEN2_BASE_REV"
+      - name: Check SMDC build and Slurm harness syntax
+        run: |
+          bash -n scripts/ci/smdc_v3_build.sh
+          bash -n scripts/ci/smdc_v3_test.sh
+          bash -n scripts/ci/smdc_v3.sbatch
+          bash -n scripts/ci/smdc_directional.sbatch
       - name: Workflow gate reference ratchet before expensive jobs
         run: bash scripts/ci/gate_workflow_reference_ratchet.sh
       - name: ADR-037 C++23 reference oracle twin
@@ -276,6 +282,8 @@ jobs:
         env:
           KNOWLEDGE_SILENT_DROP_SLURM: "0"
         run: bash scripts/ci/knowledge_annotation_silent_drop_gate.sh
+      - name: N-26 factored stdlib reference twin
+        run: bash scripts/ci/factor_reference_gate.sh
       - name: Upload accusation receipts
         if: always()
         uses: actions/upload-artifact@v4
@@ -1513,6 +1521,10 @@ jobs:
         run: node scripts/ci/epistemic_phase_b_lookup_contract.mjs "$PWD" --compiler /tmp/sounio-source-bootstrap-selfhost-linux-x86_64/artifacts/souc-stage2
       - name: Execute x86 generic and imported aggregate ABI regressions
         run: bash scripts/ci/bootstrap_generic_array_layout_gate.sh /tmp/sounio-source-bootstrap-selfhost-linux-x86_64/artifacts/souc-stage2
+      - name: Check ARM64 receiver loans across the local variable boundary
+        env:
+          SOUC_BIN: /tmp/sounio-source-bootstrap-selfhost-linux-x86_64/artifacts/souc-stage2
+        run: bash scripts/ci/lean_single_receiver_loan_gate.sh
       - name: Cross-compile ARM64 nested-store witness
         env:
           SOUNIO_ARM64_WITNESS_COMPILER: /tmp/sounio-source-bootstrap-selfhost-linux-x86_64/artifacts/souc-stage2
@@ -2015,6 +2027,12 @@ jobs:
         env:
           MADAROS_RAW_BIN: /tmp/sounio-madaros-current-source-f64-lowering/madaros
         run: bash scripts/ci/madaros_loop_region_gate.sh
+      # Positive scalar globals must not be classified from their magnitude;
+      # real global handles retain the barrier and remain readable.
+      - name: Global store barriers are type-directed
+        env:
+          MADAROS_RAW_BIN: /tmp/sounio-madaros-current-source-f64-lowering/madaros
+        run: bash scripts/ci/madaros_global_store_barrier_gate.sh
       - name: KL-3 specializer caps and method turbofish fail closed
         env:
           SOUNIO_MADAROS_BIN: /tmp/sounio-madaros-current-source-f64-lowering/madaros
@@ -2770,7 +2788,7 @@ jobs:
   # job reports (#3681: 2704 programs, 123 listed failures, none new), so the job
   # is in the CI Decision list: a program that passes under Madaros on main and
   # fails under this pull request's Madaros turns the pull request red.
-  # Refresh the baseline with SOUNIO_MADAROS_CORPUS_REFRESH=1.
+  # The main nightly runs one complete corpus and uploads its measured baseline.
   madaros-corpus-regression:
     name: Madaros Corpus Regression (${{ matrix.shard }})
     needs: [impact, fast-checks, current-source-madaros]
@@ -2780,7 +2798,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+        shard: ${{ fromJSON((github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.nightly == true || inputs.nightly == 'true')))) && '[0]' || '[0,1,2,3,4,5,6,7]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/current-source-madaros
@@ -2801,6 +2819,7 @@ jobs:
           SOUNIO_TEST_JOBS: 2
           SOUNIO_MADAROS_CORPUS_SHARD: ${{ strategy.job-index }}
           SOUNIO_MADAROS_CORPUS_SHARDS: ${{ strategy.job-total }}
+          SOUNIO_MADAROS_CORPUS_REFRESH: ${{ (github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.nightly == true || inputs.nightly == 'true')))) && '1' || '0' }}
           # Every compile also runs the merge lookups linearly and refuses on any
           # disagreement with the per-name index (module_frontend.sio). A
           # divergence shows up here as a new compile failure with its message.
@@ -2808,6 +2827,14 @@ jobs:
         run: |
           set -o pipefail
           bash scripts/ci/madaros_corpus_regression_gate.sh 2>&1 | tee "$RUNNER_TEMP/madaros-corpus.log"
+      - name: Upload measured main baseline candidate
+        if: success() && (github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.nightly == true || inputs.nightly == 'true'))))
+        uses: actions/upload-artifact@v4
+        with:
+          name: madaros-corpus-baseline-${{ github.sha }}
+          path: tests/madaros_corpus_baseline.txt
+          if-no-files-found: error
+          retention-days: 30
       - name: Summarise
         if: always()
         run: grep -a '^\[madaros-corpus\]' "$RUNNER_TEMP/madaros-corpus.log" | tail -60 >> "$GITHUB_STEP_SUMMARY" || true
@@ -3079,7 +3106,7 @@ jobs:
           MADAROS_RAW_BIN: /tmp/madaros-ci.elf
           SOUNIO_WITNESS_GLOB: tests/compiler/epistemic_payload_gate/*.sio
         run: bash scripts/ci/madaros_epistemic_payload_gate.sh
-      - name: ADR-037 §16.2 FPGA U250 dual reversible HLS & 6th-target parity against the fresh build
+      - name: ADR-037 §16.2 FPGA U250 dual reversible HLS host simulation against the fresh build
         env:
           MADAROS_RAW_BIN: /tmp/madaros-ci.elf
         run: |
@@ -3274,6 +3301,8 @@ jobs:
           bash scripts/ci/fmri_smyrnis_s1_s3_gate.sh
           bash scripts/ci/fmri_smyrnis_s4_gate.sh
           bash scripts/ci/fmri_smyrnis_phase0_gate.sh
+          bash scripts/ci/fmri_a1_surface_gate.sh
+          bash scripts/ci/fmri_a2_fingerprint_gate.sh
       - name: Bioresorbable scaffold hydrolysis, percolation mechanics & drug-release PBPK gate
         if: matrix.group == 'integration'
         env:
@@ -3637,6 +3666,16 @@ jobs:
           (cd formal && lake build sporos-asm)
           sh bootstrap/model/l1_0_diff.sh --selftest
           sh bootstrap/model/l1_0_diff.sh 1 400 1500
+      # L1 is checked against Lean and must reproduce its SPR1 image.
+      # L2 runs the native acceptance and refusal corpus with pinned ELF bytes.
+      - name: Bootstrap L1 and L2 compiler gates
+        env:
+          MSIZE: '268435456'
+        run: |
+          python3 -u bootstrap/model/l1_diff.py
+          bash bootstrap/model/l2_diff.sh --no-lean-single
+          bash bootstrap/model/l2_ddc.sh prepare "$RUNNER_TEMP/l2-packet"
+          bash bootstrap/model/l2_ddc.sh verify "$RUNNER_TEMP/l2-packet" "$RUNNER_TEMP/l2-ddc"
       # X86Uni (X86Int plus the seeds' narrow forms) against the CPU, 60,000 cases
       # over every form; the narrow forms at least 1,200 cases each.
       - name: Bootstrap X86Uni CPU differential
@@ -3737,11 +3776,15 @@ jobs:
               await github.rest.issues.create({ ...context.repo, title, body, labels: ['fixed-point-regression'] });
             }
 
+  information-recovery:
+    uses: ./.github/workflows/adr044-spatial-reproducible-fpga.yml
+
   ci-decision:
     name: CI Decision
     if: always()
     needs:
       - impact
+      - information-recovery
       - gen2-merge-lane-gate
       - fast-checks
       - contracts
