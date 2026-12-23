@@ -18387,9 +18387,12 @@ fn nc_emit_gpu_device_launch_call_into(
             nc_core_load_temp_to_rax(nc, scratch_base + 55)
             nc_emit_call_rax(nc)
             nc_emit_test_eax_eax(nc)
-            let j_dtoh = (*nc).code.len
-            nc_emit_jnz_rel32(nc)
-            if clean_count < 32 { clean_sites[clean_count as usize] = j_dtoh; clean_count = clean_count + 1 }
+            // Host output may already have changed, even for a failed first
+            // copy. Never replay the kernel on a partially published state.
+            let copied = (*nc).code.len
+            nc_emit_jz_rel32(nc)
+            nc_emit_exit_code(nc, 74)
+            nc_patch_u32_le(nc, copied + 2, (*nc).code.len - (copied + 6))
         }
         k = k + 1
     }
@@ -21024,13 +21027,11 @@ fn a64_preview_emit_gpu_device_launch_call_into(
             out.code = a64_emit_ldr(out.code, A64_X9, A64_X9, 88)
             out.code = a64_emit_blr(out.code, A64_X9)
             out.code = a64_emit_mov_w(out.code, A64_X0, A64_X0)
-            if cln_count < 32 {
-                cln_pos[cln_count as usize] = out.code.len
-                cln_kind[cln_count as usize] = 2
-                cln_aux[cln_count as usize] = A64_X0
-                cln_count = cln_count + 1
-            }
-            out.code = a64_emit_cbnz(out.code, A64_X0, 0)
+            // Same fail-stop contract as x86. Skip exit_group on success.
+            out.code = a64_emit_cbz(out.code, A64_X0, 16)
+            out.code = a64_emit_movz(out.code, A64_X0, 74, 0)
+            out.code = a64_emit_movz(out.code, A64_X8, 94, 0)
+            out.code = a64_emit_svc(out.code, 0)
         }
         k = k + 1
     }
