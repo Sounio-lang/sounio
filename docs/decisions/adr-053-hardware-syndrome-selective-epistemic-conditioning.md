@@ -46,7 +46,7 @@ Even a faithful voter accepts the wrong value in the second case.
 2. **Stdlib Combinators (`stdlib/hardware/epistemic_kulisch_tmr.sio`):**
    - `syndrome_join` / `syndrome_join_votes` / `kulisch136_merge_with_syndrome`: bounded join-semilattice `(Clean < CorrectedSEU < SplitBrain)` homomorphism over `Kulisch136Acc` shards.
    - `unwrap_silicon_safe` & `HardwareClinicalVerdict::RefusedHardwareSplitBrain`: fail-closed extraction.
-   - `silicon_observation_to_fused`, `condition_on_hardware_syndrome`, `fuse_syndrome_conditioned`, `pbpk_clinical_verdict`: syndrome-conditioned GLS fusion and clinical safety gating.
+   - `silicon_observation_to_fused`, `condition_on_hardware_syndrome`, `fuse_syndrome_conditioned`, `pbpk_clinical_verdict`: syndrome-conditioned GLS fusion and clinical safety gating. `silicon_observation_to_fused` stores `base_u` as standard uncertainty and keeps confidence in `[0, 1]`. Split-brain refusal stays on `accepted`/`status`. `condition_on_hardware_syndrome` writes the added residual onto the observation reading so later fusion reconstructs it; already-fused packets are refused rather than given a scalar inflation.
 3. **Pure-Kernel Lean 4 Formalization (`formal/SCSyndromeSelectiveEpistemic.lean`):**
    - Zero `axiom`, zero `sorry`, zero `native_decide`.
    - Mechanizes `syndrome_join_assoc_comm_idem`, `merge_syndrome_homomorphism`, `seu_selection_shifts_zero_mean_error`, `syndrome_conditioning_enclosure_sound`, and `e441_e444_type_soundness`.
