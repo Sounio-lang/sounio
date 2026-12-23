@@ -13,14 +13,14 @@
 # PREDICTION: see the committed tests/measure/l5_joint_near_identical/output/PREDICTION.md.
 # MODEL: near-common-source GLS is ill-conditioned at small e; sequential uses its difference path, while joint uses Jacobi/eigenvector reconstruction.
 set -euo pipefail
-pin=775380525f
+pin=21dc57407f3ea8e65aff03c54776de7bbfec3a28
 out=/orangefs/training/claude/l5-joint-differences-fix/near-final-$SLURM_JOB_ID
 work=/tmp/l5-joint-near-identical-$SLURM_JOB_ID
 mkdir -p "$out" "$work"/{home,tmp,build,data}
 export HOME="$work/home" TMPDIR="$work/tmp" XDG_CACHE_HOME="$work/home/.cache" LC_ALL=C
 git init -q "$work/src"
 cd "$work/src"
-git fetch -q --depth 1 --no-tags https://github.com/Sounio-lang/sounio.git "$pin"
+git fetch -q --depth 1 --no-tags https://github.com/Sounio-lang/sounio.git refs/heads/fix/l5-joint-differences
 git -c advice.detachedHead=false checkout -q --detach FETCH_HEAD
 test "$(git rev-parse HEAD)" = "$pin"
 printf '%s\n' "$pin" > "$out/commit"

@@ -11,14 +11,14 @@
 #SBATCH --no-requeue
 #SBATCH --output=/orangefs/training/claude/l5-joint-differences-fix/focused-final-%j.log
 set -euo pipefail
-pin=775380525f
+pin=21dc57407f3ea8e65aff03c54776de7bbfec3a28
 out=/orangefs/training/claude/l5-joint-differences-fix/focused-final-$SLURM_JOB_ID
 work=/tmp/l5-focused-final-$SLURM_JOB_ID
 mkdir -p "$out" "$work/home" "$work/tmp"
 export HOME="$work/home" TMPDIR="$work/tmp" XDG_CACHE_HOME="$work/home/.cache" LC_ALL=C
 git init -q "$work/src"
 cd "$work/src"
-git fetch -q --depth 1 --no-tags https://github.com/Sounio-lang/sounio.git "$pin"
+git fetch -q --depth 1 --no-tags https://github.com/Sounio-lang/sounio.git refs/heads/fix/l5-joint-differences
 git -c advice.detachedHead=false checkout -q --detach FETCH_HEAD
 test "$(git rev-parse HEAD)" = "$pin"
 printf '%s\n' "$pin" > "$out/head"
