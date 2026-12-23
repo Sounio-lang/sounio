@@ -18,7 +18,7 @@ work=/tmp/l5-attack-final-$SLURM_JOB_ID
 mkdir -p "$out" "$work/home" "$work/tmp" "$work/raw"
 exec > "$out/driver.log" 2>&1
 export HOME="$work/home" TMPDIR="$work/tmp" XDG_CACHE_HOME="$work/home/.cache" LC_ALL=C
-tar -xf /var/lib/cephfs-slurm/training/claude/l5-joint-differences-fix/source-a31632b723.tar -C "$work/src" --strip-components=1
+tar -xf /home/devsounio/.paradev/shared/l5-joint-source-a31632b723.tar -C "$work/src" --strip-components=1
 cd "$work/src"
 CXX=$(command -v g++ || command -v c++ || command -v clang++)
 "$CXX" -std=c++23 -O2 -Wall -Wextra -pedantic tests/measure/l5_joint_attack_followup/attack_analyze.cpp -o "$work/attack_analyze"
