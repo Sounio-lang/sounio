@@ -579,6 +579,15 @@ struct JointSolution {
     weights: [f64; 4], status: i64, offending: i64, other: i64,
 }
 
+fn covariance_validation_bound(n: i64) -> f64 {
+    let unit_roundoff = 2.220446049250313e-16
+    // Equilibration, symmetric storage, and at most n Jacobi updates each
+    // contribute a bounded multiply/add.  gamma_k is the standard
+    // k-operation floating-point backward-error bound.
+    let operations = (n*n + 6*n + 8) as f64
+    operations * unit_roundoff / (1.0 - operations * unit_roundoff)
+}
+
 fn solve_joint(sigma: [f64; 16], n: i64, validate_only: bool) -> JointSolution with Mut, Div, Panic {
     var out = JointSolution { weights: [0.0; 4], status: 4, offending: 0, other: 1 }
     var scale: [f64; 4] = [1.0; 4]
@@ -661,12 +670,13 @@ fn solve_joint(sigma: [f64; 16], n: i64, validate_only: bool) -> JointSolution w
         }
         rotations = rotations + 1
     }
+    let eigen_bound = covariance_validation_bound(n)
     var projection: [f64; 4] = [0.0; 4]
     var null_norm = 0.0
     i = 0
     while i < n {
         let eigen = m[4*i+i]
-        if eigen < 0.0 - 4.0e-15 { out.offending = i; return out }
+        if eigen < 0.0 - eigen_bound { out.offending = i; return out }
         var j = 0
         while j < n {
             projection[i] = projection[i] + q[4*j+i] * (smallest / scale[j])
@@ -707,7 +717,7 @@ fn solve_joint(sigma: [f64; 16], n: i64, validate_only: bool) -> JointSolution w
 // components below are the same components used by fusion_cov, but no
 // subtraction of nearly equal total variances is performed.
 struct DifferenceSolution {
-    weights: [f64; 4], status: i64, offending: i64, other: i64,
+    weights: [f64; 4], residual_variance: f64, status: i64, offending: i64, other: i64,
 }
 
 fn difference_amplitude(axis: Fused, reference: Fused, id: i64) -> f64 with Mut {
@@ -836,7 +846,7 @@ fn contrast_root_dot(child: Fused, parent: Fused, root: Fused, union: Fused) -> 
 }
 
 fn solve_differences(matrix: [f64; 16], rhs: [f64; 4], n: i64) -> DifferenceSolution with Mut, Div, Panic {
-    var out = DifferenceSolution { weights: [0.0; 4], status: 4, offending: 0, other: 1 }
+    var out = DifferenceSolution { weights: [0.0; 4], residual_variance: 0.0, status: 4, offending: 0, other: 1 }
     var scale: [f64; 4] = [1.0; 4]
     var smallest = 0.0
     var zero_count = 0
@@ -993,6 +1003,136 @@ fn solve_differences(matrix: [f64; 16], rhs: [f64; 4], n: i64) -> DifferenceSolu
         out.status = 6
         return out
     }
+    out.status = 0
+    out
+}
+
+// QR form of the difference solve.  The rows are explicit source-amplitude
+// and observation-residual components, so no D'D Gram matrix is formed.
+fn solve_differences_qr(rows: [f64; 80], rhs: [f64; 20], row_count: i64, n: i64) -> DifferenceSolution with Mut, Div, Panic {
+    var out = DifferenceSolution { weights: [0.0; 4], residual_variance: 0.0, status: 6, offending: 0, other: 1 }
+    var a = rows
+    var b = rhs
+    var permutation: [i64; 4] = [0, 1, 2, 3]
+    var i = 0
+    // Decreasing row norm is a deterministic scaling improvement for the
+    // Householder updates.  The right-hand side is included in the ordering
+    // norm so a source-free residual row is not moved after a large source row.
+    while i < row_count {
+        var best = i
+        var best_norm = 0.0
+        var r = i
+        while r < row_count {
+            var norm = b[r] * b[r]
+            var c = 0
+            while c < n { norm = norm + a[4*r+c] * a[4*r+c]; c = c + 1 }
+            if norm > best_norm { best_norm = norm; best = r }
+            r = r + 1
+        }
+        if best != i {
+            var c = 0
+            while c < 4 {
+                let tmp = a[4*i+c]
+                a[4*i+c] = a[4*best+c]
+                a[4*best+c] = tmp
+                c = c + 1
+            }
+            let tmp_rhs = b[i]
+            b[i] = b[best]
+            b[best] = tmp_rhs
+        }
+        i = i + 1
+    }
+    var max_column_norm = 0.0
+    var c = 0
+    while c < n {
+        var norm = 0.0
+        i = 0
+        while i < row_count { norm = norm + a[4*i+c] * a[4*i+c]; i = i + 1 }
+        norm = sqrt(norm)
+        if norm > max_column_norm { max_column_norm = norm }
+        c = c + 1
+    }
+    if !(max_column_norm - max_column_norm == 0.0) { return out }
+    let unit_roundoff = 2.220446049250313e-16
+    let operation_count = (row_count + n + 2) as f64
+    let gamma = operation_count * unit_roundoff / (1.0 - operation_count * unit_roundoff)
+    let rank_bound = gamma * max_column_norm
+    var rank = 0
+    while rank < n {
+        var pivot = rank
+        var pivot_norm = 0.0
+        c = rank
+        while c < n {
+            var norm = 0.0
+            i = rank
+            while i < row_count { norm = norm + a[4*i+c] * a[4*i+c]; i = i + 1 }
+            if norm > pivot_norm { pivot_norm = norm; pivot = c }
+            c = c + 1
+        }
+        pivot_norm = sqrt(pivot_norm)
+        if !(pivot_norm - pivot_norm == 0.0) { out.offending = rank; out.other = rank; return out }
+        if pivot_norm <= rank_bound { break }
+        if pivot != rank {
+            i = 0
+            while i < row_count {
+                let tmp = a[4*i+rank]
+                a[4*i+rank] = a[4*i+pivot]
+                a[4*i+pivot] = tmp
+                i = i + 1
+            }
+            let tmp_perm = permutation[rank]
+            permutation[rank] = permutation[pivot]
+            permutation[pivot] = tmp_perm
+        }
+        var column_norm = 0.0
+        i = rank
+        while i < row_count { column_norm = column_norm + a[4*i+rank] * a[4*i+rank]; i = i + 1 }
+        column_norm = sqrt(column_norm)
+        let sign = if a[4*rank+rank] < 0.0 { 0.0 - 1.0 } else { 1.0 }
+        let alpha = sign * column_norm
+        a[4*rank+rank] = a[4*rank+rank] + alpha
+        var vtv = 0.0
+        i = rank
+        while i < row_count { vtv = vtv + a[4*i+rank] * a[4*i+rank]; i = i + 1 }
+        if !(vtv > 0.0) { out.offending = rank; out.other = rank; return out }
+        c = rank + 1
+        while c < n {
+            var dot = 0.0
+            i = rank
+            while i < row_count { dot = dot + a[4*i+rank] * a[4*i+c]; i = i + 1 }
+            let factor = 2.0 * dot / vtv
+            i = rank
+            while i < row_count { a[4*i+c] = a[4*i+c] - factor * a[4*i+rank]; i = i + 1 }
+            c = c + 1
+        }
+        var dot_rhs = 0.0
+        i = rank
+        while i < row_count { dot_rhs = dot_rhs + a[4*i+rank] * b[i]; i = i + 1 }
+        let rhs_factor = 2.0 * dot_rhs / vtv
+        i = rank
+        while i < row_count { b[i] = b[i] - rhs_factor * a[4*i+rank]; i = i + 1 }
+        a[4*rank+rank] = 0.0 - alpha
+        i = rank + 1
+        while i < row_count { a[4*i+rank] = 0.0; i = i + 1 }
+        rank = rank + 1
+    }
+    var z: [f64; 4] = [0.0; 4]
+    i = rank - 1
+    while i >= 0 {
+        var value = b[i]
+        c = i + 1
+        while c < rank { value = value - a[4*i+c] * z[c]; c = c + 1 }
+        if a[4*i+i] == 0.0 { out.offending = i; out.other = i; return out }
+        z[i] = value / a[4*i+i]
+        i = i - 1
+    }
+    i = 0
+    while i < rank { out.weights[permutation[i]] = z[i]; i = i + 1 }
+    var residual = 0.0
+    i = rank
+    while i < row_count { residual = residual + b[i] * b[i]; i = i + 1 }
+    out.residual_variance = residual
     out.status = 0
     out
 }
@@ -1214,23 +1354,65 @@ pub fn fuse_joint(n: i64, a: Fused, b: Fused, c: Fused, d: Fused) -> Fused with 
         selected[best_child] = 1
         edges = edges + 1
     }
-    var matrix: [f64; 16] = [0.0; 16]
-    var rhs: [f64; 4] = [0.0; 4]
+    var ids: [i64; 16] = [0; 16]
+    var sources = 0
     i = 0
-    while i < edges {
-        let child = unpack_axis(union, joint_axis_at(union, children[i]))
-        let parent = unpack_axis(union, joint_axis_at(union, parents[i]))
-        rhs[i] = 0.0 - contrast_root_dot(child, parent, reference, union)
+    while i < union.axes {
+        let axis = unpack_axis(union, joint_axis_at(union, i))
         var j = 0
-        while j < edges {
-            let other_child = unpack_axis(union, joint_axis_at(union, children[j]))
-            let other_parent = unpack_axis(union, joint_axis_at(union, parents[j]))
-            matrix[4*i+j] = difference_dot(child, parent, other_child, other_parent, union)
+        while j < axis.cv.source_count {
+            let id = get_source_id(axis.cv, j)
+            var k = 0
+            while k < sources && ids[k] != id { k = k + 1 }
+            if id != 0 && k == sources {
+                ids[sources] = id
+                sources = sources + 1
+            }
             j = j + 1
         }
         i = i + 1
     }
-    let sol = solve_differences(matrix, rhs, edges)
+    var rows: [f64; 80] = [0.0; 80]
+    var row_rhs: [f64; 20] = [0.0; 20]
+    var row_count = 0
+    i = 0
+    while i < sources {
+        var edge = 0
+        while edge < edges {
+            let child = unpack_axis(union, joint_axis_at(union, children[edge]))
+            let parent = unpack_axis(union, joint_axis_at(union, parents[edge]))
+            rows[4*row_count+edge] = source_contrast_amplitude(child.cv, parent.cv, ids[i])
+            edge = edge + 1
+        }
+        row_rhs[row_count] = 0.0 - source_amplitude(reference.cv, ids[i])
+        row_count = row_count + 1
+        i = i + 1
+    }
+    i = 0
+    while i < union.count {
+        let ob = observation_at(union, i)
+        let sd = sqrt(correlated_residual_variance(ob.reading))
+        var edge = 0
+        while edge < edges {
+            let child = unpack_axis(union, joint_axis_at(union, children[edge]))
+            let parent = unpack_axis(union, joint_axis_at(union, parents[edge]))
+            rows[4*row_count+edge] = (fusion_weight(child, ob.id) - fusion_weight(parent, ob.id)) * sd
+            edge = edge + 1
+        }
+        row_rhs[row_count] = 0.0 - fusion_weight(reference, ob.id) * sd
+        row_count = row_count + 1
+        i = i + 1
+    }
+    var edge_norms: [f64; 4] = [0.0; 4]
+    i = 0
+    while i < edges {
+        var norm = 0.0
+        var row = 0
+        while row < row_count { norm = norm + rows[4*row+i] * rows[4*row+i]; row = row + 1 }
+        edge_norms[i] = norm
+        i = i + 1
+    }
+    let sol = solve_differences_qr(rows, row_rhs, row_count, edges)
     if sol.status != 0 {
         let x = unpack_axis(union, joint_axis_at(union, children[sol.offending]))
         let y = unpack_axis(union, joint_axis_at(union, children[sol.other]))
@@ -1240,7 +1422,7 @@ pub fn fuse_joint(n: i64, a: Fused, b: Fused, c: Fused, d: Fused) -> Fused with 
     axis_weights[root_index] = 1.0
     i = 0
     while i < edges {
-        let coefficient = sol.weights[i + 1]
+        let coefficient = sol.weights[i]
         axis_weights[parents[i]] = axis_weights[parents[i]] - coefficient
         axis_weights[children[i]] = axis_weights[children[i]] + coefficient
         i = i + 1
@@ -1253,7 +1435,7 @@ pub fn fuse_joint(n: i64, a: Fused, b: Fused, c: Fused, d: Fused) -> Fused with 
     while i < union.axes { component[i] = i; i = i + 1 }
     i = 0
     while i < edges {
-        if matrix[4*i+i] == 0.0 {
+        if edge_norms[i] == 0.0 {
             let left = component[parents[i]]
             let right = component[children[i]]
             var k = 0
@@ -1307,9 +1489,7 @@ pub fn fuse_joint(n: i64, a: Fused, b: Fused, c: Fused, d: Fused) -> Fused with 
     var out = union
     // Each axis has at most four source IDs. Accumulate all signed amplitudes
     // before enforcing the four surviving slots of the observed joint value.
-    var ids: [i64; 16] = [0; 16]
     var amplitudes: [f64; 16] = [0.0; 16]
-    var sources = 0
     var mean = reference.cv.value
     var confidence = correlated_confidence(reference.cv)
     var exact_axis = 0 - 1
@@ -1410,6 +1590,16 @@ pub fn fuse_joint(n: i64, a: Fused, b: Fused, c: Fused, d: Fused) -> Fused with 
         }
         i = i + 1
     }
+    // The transformed QR tail is the orthogonal residual of the complete
+    // source-plus-observation vector.  Preserve that norm even when a source
+    // component was pruned as roundoff; the untracked remainder is an
+    // explicit residual, so uncertainty is not silently discarded.
+    var source_variance = 0.0
+    i = 0
+    while i < sources { source_variance = source_variance + amplitudes[i] * amplitudes[i]; i = i + 1 }
+    var residual_variance = sol.residual_variance - source_variance
+    if residual_variance < 0.0 { residual_variance = 0.0 }
+    cv = correlated_set_residual(cv, residual_variance)
     set_fused_value(out, cv)
 }
 
