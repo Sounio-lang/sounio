@@ -226,7 +226,7 @@ pub fn exponential_sample(dist: Exponential, rng: PcgState) -> (PcgState, f64) {
 }
 
 pub fn exponential_mean(dist: Exponential) -> f64 { 1.0 / dist.rate }
-pub fn exponential_variance(dist: Exponential) -> f64 { 1.0 / (dist.rate * dist.rate) }
+pub fn exponential_variance(dist: Exponential) -> f64 { 1.0 / dist.rate / dist.rate }
 
 // ============================================================================
 // GAMMA DISTRIBUTION
@@ -284,6 +284,15 @@ fn gamma_sample_shape_ge1(shape: f64, rng: PcgState) -> (PcgState, f64) {
     return (current_rng, shape)
 }
 
+// exp for results that can be very small: lean_single's exp returns 0 below -500.
+fn exp_tail(x: f64) -> f64 {
+    if x < -400.0 {
+        let half = exp(0.5 * x)
+        return half * half
+    }
+    return exp(x)
+}
+
 pub fn gamma_sample(dist: Gamma, rng: PcgState) -> (PcgState, f64) with Mut, Div, Panic {
     if dist.shape >= 1.0 {
         let result = gamma_sample_shape_ge1(dist.shape, rng)
@@ -292,22 +301,31 @@ pub fn gamma_sample(dist: Gamma, rng: PcgState) -> (PcgState, f64) with Mut, Div
         // For shape < 1: use Gamma(1+shape) * U^(1/shape)
         let g_result = gamma_sample_shape_ge1(1.0 + dist.shape, rng)
         let u_result = dst_pcg64_next_f64_nonzero(g_result.0)
-        let scale_factor = libm_pow(u_result.1, 1.0 / dist.shape)
-        return (u_result.0, g_result.1 * scale_factor / dist.rate)
+        let v = g_result.1 * libm_pow(u_result.1, 1.0 / dist.shape)
+        if v < 1.0e-200 && dist.shape > 0.0 && dist.rate > 0.0 {
+            // The power underflows, but a small rate can bring the draw back in range
+            let log_v = log(g_result.1) + log(u_result.1) / dist.shape
+            return (u_result.0, exp_tail(log_v - log(dist.rate)))
+        }
+        return (u_result.0, v / dist.rate)
     }
 }
 
-// scale * log(X) for a draw X of Gamma(shape, 1) with shape below 1, made from the
-// same uniforms as gamma_sample. It is finite for every scale up to shape, also
-// where X itself underflows to 0.
+// scale * log(X) for a draw X of Gamma(shape, 1), made from the same uniforms as
+// gamma_sample. It is finite for every scale up to shape, also where X itself
+// underflows to 0.
 fn gamma_log_sample(shape: f64, scale: f64, rng: PcgState) -> (PcgState, f64) {
+    if shape >= 1.0 {
+        let result = gamma_sample_shape_ge1(shape, rng)
+        return (result.0, scale * log(result.1))
+    }
     let g_result = gamma_sample_shape_ge1(1.0 + shape, rng)
     let u_result = dst_pcg64_next_f64_nonzero(g_result.0)
     return (u_result.0, scale * log(g_result.1) + scale / shape * log(u_result.1))
 }
 
 pub fn gamma_mean(dist: Gamma) -> f64 { dist.shape / dist.rate }
-pub fn gamma_variance(dist: Gamma) -> f64 { dist.shape / (dist.rate * dist.rate) }
+pub fn gamma_variance(dist: Gamma) -> f64 { dist.shape / dist.rate / dist.rate }
 
 // ============================================================================
 // BETA DISTRIBUTION
@@ -340,32 +358,38 @@ pub fn beta_sample(dist: Beta, rng: PcgState) -> (PcgState, f64) with Mut, Div, 
 
     let x = r1.1
     let y = r2.1
-    // Above 1e-200 a draw that underflowed to 0 changes the ratio by less than 1e-15,
-    // also on lean_single, where exp returns 0 from e^-500 = 7e-218 down.
-    if x + y > 1.0e-200 || !(dist.alpha > 0.0 && dist.beta > 0.0) {
+    if (x >= 1.0e-200 && y >= 1.0e-200) || !(dist.alpha > 0.0 && dist.beta > 0.0) {
+        // Halved, because the sum of two huge draws can overflow
+        if x + y > 1.0e308 { return (r2.0, 0.5 * x / (0.5 * x + 0.5 * y)) }
         return (r2.0, x / (x + y))
     }
 
-    // Otherwise the ratio is 0 / 0 or has lost digits: take the same two draws on
-    // the log scale. Both shapes are below 1 here, because a draw of a larger one
-    // is never this small.
+    // A draw this small has lost digits or underflowed to 0: take the same two draws
+    // on the log scale.
     let scale = if dist.alpha < dist.beta { dist.alpha } else { dist.beta }
     let l1 = gamma_log_sample(dist.alpha, scale, rng)
     let l2 = gamma_log_sample(dist.beta, scale, l1.0)
     let diff = (l1.1 - l2.1) / scale
     if diff < 0.0 {
-        let odds = exp(diff)
+        let odds = exp_tail(diff)
         return (l2.0, odds / (1.0 + odds))
     }
-    return (l2.0, 1.0 / (1.0 + exp(0.0 - diff)))
+    return (l2.0, 1.0 / (1.0 + exp_tail(0.0 - diff)))
 }
 
 pub fn beta_mean(dist: Beta) -> f64 {
-    dist.alpha / (dist.alpha + dist.beta)
+    let ab = dist.alpha + dist.beta
+    // Halved where the sum of the shapes overflows
+    if ab > 1.0e308 { return 0.5 * dist.alpha / (0.5 * dist.alpha + 0.5 * dist.beta) }
+    return dist.alpha / ab
 }
 
 pub fn beta_variance(dist: Beta) -> f64 {
     let ab = dist.alpha + dist.beta
+    if ab > 1.0e308 {
+        let half = 0.5 * dist.alpha + 0.5 * dist.beta
+        return (0.5 * dist.alpha / half) * (0.5 * dist.beta / half) / half * 0.5
+    }
     return (dist.alpha / ab) * (dist.beta / ab) / (ab + 1.0)
 }
 
