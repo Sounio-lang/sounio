@@ -127,13 +127,15 @@ bijectivity. ADR-038 and ADR-039 compiler and twin gates passed.
 | NVIDIA L4 | 18 (51476) | refused | 24,576 (51497) | 0 |
 | NVIDIA RTX 4000 Ada | 18 (51479) | refused | 24,576 (51496) | 0 |
 | NVIDIA RTX A5000 | 18 (51483) | refused | 24,576 (51495) | 0 |
+| NVIDIA GB10 (AArch64) | 18 (51484) | refused | 24,576 (51737) | 0 |
 
 The [device receipts](gpu.json) include SHA-256 digests for binaries and
-logs. The same x86-64 ELF ran on all three workers. The standalone
+logs. The first three workers used the same x86-64 ELF. The GB10 executed
+an AArch64 build from the same R3 source. The standalone
 sm_89 and sm_121 audit outputs had SHA-256
 `55caff80dad7c6963a023e99570ea94beb1f3e3515e1123da85f7fce7c985421`
 and `2f7f8c9e5dbd34e70af3cd486e12aed25ae8f8a1736167ef37b19a4f408d2793`.
-The sm_121 static check grants no GB10 execution credit.
+The GB10 execution evidence comes from the driver trace in job 51484.
 
 The [Vitis 2025.1 results](rtl.json) target xcu250-figd2104-2L-e at
 4 ns. Each top passed C simulation and XSIM Verilog co-simulation for
