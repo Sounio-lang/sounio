@@ -10,7 +10,7 @@
 #SBATCH --no-requeue
 #SBATCH --output=/orangefs/training/claude/l5-joint-differences-fix/focused-%j.log
 set -euo pipefail
-pin=c880e76d6e593e593264f305da07d85ba3ee4c1f
+pin=2725f6b436131d6e20438d34dcda8275eda070d2
 out=/orangefs/training/claude/l5-joint-differences-fix/focused-$SLURM_JOB_ID
 work=/tmp/l5-attack-focused-$SLURM_JOB_ID
 mkdir -p "$out" "$work/home" "$work/tmp"
