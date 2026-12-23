@@ -11,10 +11,11 @@
 #SBATCH --no-requeue
 #SBATCH --output=/orangefs/training/claude/l5-joint-differences-fix/focused-final-%j.log
 set -euo pipefail
-pin=21dc57407f3ea8e65aff03c54776de7bbfec3a28
+pin=daa672c905984b3c40d9bbeceee88b250eeb3212
 out=/orangefs/training/claude/l5-joint-differences-fix/focused-final-$SLURM_JOB_ID
 work=/tmp/l5-focused-final-$SLURM_JOB_ID
 mkdir -p "$out" "$work/home" "$work/tmp"
+exec > "$out/driver.log" 2>&1
 export HOME="$work/home" TMPDIR="$work/tmp" XDG_CACHE_HOME="$work/home/.cache" LC_ALL=C
 git init -q "$work/src"
 cd "$work/src"

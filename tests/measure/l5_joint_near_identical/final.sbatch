@@ -13,10 +13,11 @@
 # PREDICTION: see the committed tests/measure/l5_joint_near_identical/output/PREDICTION.md.
 # MODEL: near-common-source GLS is ill-conditioned at small e; sequential uses its difference path, while joint uses Jacobi/eigenvector reconstruction.
 set -euo pipefail
-pin=21dc57407f3ea8e65aff03c54776de7bbfec3a28
+pin=daa672c905984b3c40d9bbeceee88b250eeb3212
 out=/orangefs/training/claude/l5-joint-differences-fix/near-final-$SLURM_JOB_ID
 work=/tmp/l5-joint-near-identical-$SLURM_JOB_ID
 mkdir -p "$out" "$work"/{home,tmp,build,data}
+exec > "$out/driver.log" 2>&1
 export HOME="$work/home" TMPDIR="$work/tmp" XDG_CACHE_HOME="$work/home/.cache" LC_ALL=C
 git init -q "$work/src"
 cd "$work/src"
