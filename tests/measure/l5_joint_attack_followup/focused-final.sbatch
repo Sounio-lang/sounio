@@ -14,7 +14,7 @@ set -euo pipefail
 pin=a31632b723
 out=/orangefs/training/claude/l5-joint-differences-fix/focused-final-$SLURM_JOB_ID
 work=/tmp/l5-focused-final-$SLURM_JOB_ID
-mkdir -p "$out" "$work/home" "$work/tmp"
+mkdir -p "$out" "$work/home" "$work/tmp" "$work/src"
 exec > "$out/driver.log" 2>&1
 export HOME="$work/home" TMPDIR="$work/tmp" XDG_CACHE_HOME="$work/home/.cache" LC_ALL=C
 tar -xf /orangefs/training/claude/l5-joint-differences-fix/source-a31632b723.tar -C "$work/src" --strip-components=1

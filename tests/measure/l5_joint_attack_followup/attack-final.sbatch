@@ -15,7 +15,7 @@ pin=a31632b723
 source_dir=/orangefs/training/claude/l5-joint-differences-fix/results/52768
 out=/orangefs/training/claude/l5-joint-differences-fix/attack-final-$SLURM_JOB_ID
 work=/tmp/l5-attack-final-$SLURM_JOB_ID
-mkdir -p "$out" "$work/home" "$work/tmp" "$work/raw"
+mkdir -p "$out" "$work/home" "$work/tmp" "$work/raw" "$work/src"
 exec > "$out/driver.log" 2>&1
 export HOME="$work/home" TMPDIR="$work/tmp" XDG_CACHE_HOME="$work/home/.cache" LC_ALL=C
 tar -xf /orangefs/training/claude/l5-joint-differences-fix/source-a31632b723.tar -C "$work/src" --strip-components=1
