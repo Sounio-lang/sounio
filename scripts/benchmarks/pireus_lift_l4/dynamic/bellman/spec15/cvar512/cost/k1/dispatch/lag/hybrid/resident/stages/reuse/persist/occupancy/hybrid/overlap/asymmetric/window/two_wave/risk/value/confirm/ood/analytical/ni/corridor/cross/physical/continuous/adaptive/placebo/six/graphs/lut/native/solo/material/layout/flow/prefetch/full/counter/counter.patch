@@ -1,0 +1,138 @@
+--- base.sio
++++ gp2_counter_l4.sio
+@@ -1,6 +1,7 @@
+ // Linux x86-64 Value-W232 full schedule on the original D layout. stdin is bank size, groups, bank, ids from the
+ // external CPU oracle. No oracle or fixture calls occur inside this ELF.
+-use hetero::cuda_exec::{CudaExec, CudaQueue, ce_open, ce_arg, ce_function, ce_alloc, ce_h2d, ce_d2h, ce_event_elapsed_ms, ce_queue, ce_queue_stream, ce_queue_wait, ce_queue_fill, ce_prepare_timed, ce_queue_start, ce_queue_stop_ms, ce_enqueue}
++use hetero::cuda_exec::{CudaExec, CudaQueue, ce_open, ce_arg, ce_function, ce_alloc, ce_h2d, ce_d2h, ce_queue, ce_queue_stream, ce_queue_wait, ce_queue_fill, ce_prepare_timed, ce_queue_start, ce_queue_stop_ms, ce_enqueue}
++use tensor2::convert::{f32_bits_to_f64}
+ use hetero::probe_cuda::{pb_cstr}
+
+ extern "C" {
+@@ -84,6 +85,8 @@
+     if clear(read_i64(p,20),0,4,work) != 0 { return 102 }
+     // Publish prior route, width and score before either stream starts.
+     if copy(rec+8,read_i64(p,21),12,work) != 0 { return 107 }
++    // Override only the published width. All graphs perform the same copy.
++    if copy(rec+12,read_i64(p,107),4,work) != 0 { return 118 }
+     if mark(read_i64(p,17),work) != 0 { return 103 }
+     if wait_event(probe,read_i64(p,17),0) != 0 { return 104 }
+     if launch(read_i64(p,25),1,1,1,128,1,1,0,probe,read_i64(p,30),0) != 0 { return 105 }
+@@ -217,9 +220,9 @@
+     let q = ce_queue(&g)
+     let t = ce_prepare_timed(&g)
+     if !q.ok || !t.ok { return 2 }
+-    let p = heap_alloc(856) as i64
++    let p = heap_alloc(864) as i64
+     var i: i64 = 0
+-    while i < 107 { write_i64(p,i,0); i = i+1 }
++    while i < 108 { write_i64(p,i,0); i = i+1 }
+     bind_api(&g,p)
+     write_i64(p,15,ce_queue_stream(&q))
+     let create_stream = driver(&g,"cuStreamCreateWithPriority") as fn(i64,i64,i64) -> i32
+@@ -247,7 +250,12 @@
+     if snap == 0 || state == 0 || data == 0 || out == 0 || err == 0 || panel == 0 { return 11 }
+     write_i64(p,19,ce_alloc(&g,16384))
+     write_i64(p,20,ce_alloc(&g,16))
+-    write_i64(p,21,ce_alloc(&g,24))
++    // Private history clones, plus the two fixed widths as packed u32.
++    let histories = ce_alloc(&g,80)
++    if histories == 0 { return 59 }
++    write_i64(cpu,0,232*4294967296)
++    if ce_h2d(&g,histories+72,cpu as *mut u8,8) != 0 { return 60 }
++    write_i64(p,21,histories)
+     write_i64(p,22,ce_alloc(&g,4100))
+     write_i64(p,23,ce_alloc(&g,(n+1)*4))
+     write_i64(p,24,n)
+@@ -300,6 +308,12 @@
+     write_i64(p,106,advance)
+     if read_i64(p,105) == 0 { return 55 }
+     let handles = heap_alloc(64) as i64
++    // The queue stop has already synchronized all events in this chain.
++    let elapsed_raw = driver(&g,"cuEventElapsedTime")
++    if elapsed_raw == 0 { return 62 }
++    let elapsed_fn = elapsed_raw as fn(i64,i64,i64) -> i32
++    let elapsed_cell = heap_alloc(8) as i64
++    write_i64(elapsed_cell,0,0)
+     let ev = heap_alloc(8*1276) as i64
+     i = 0
+     while i < 1276 {
+@@ -317,10 +331,15 @@
+         set_arg(pubargs,8,if mode < 3 { mode-1 } else { 0-1 })
+         set_arg(bargs,9,audit)
+         write_i64(p,33,audit)
+-        let arms: i64 = 1
++        let arms: i64 = 3
++        if !workers(&g,p,steps) { return 17 }
+         var flavor: i64 = 0
+         while flavor < arms {
+-            if !workers(&g,p,steps) { return 17 }
++            let history = histories+24*flavor
++            write_i64(p,21,history)
++            set_arg(advance,1,history)
++            let width_source = if flavor == 2 { history+4 } else { histories+72+4*flavor }
++            write_i64(p,107,width_source)
+             if mode == 4 {
+                 let func = read_i64(p,26)
+                 if occ(cpu,func,64,0) != 0 || attr(cpu+8,4,func) != 0 { return 53 }
+@@ -352,13 +371,17 @@
+             // Stage the whole sequence before any replay. Maps stay resident.
+             if ce_h2d(&g,ids,(maps+first*131072) as *mut u8,(last-first)*131072) != 0 { return 10 }
+             // Separate audit, CUDA stage timings and uninstrumented rounds.
+-            var rep = if mode < 4 { 0 } else { 0-2 }
+-            let rounds = if mode < 4 { 1 } else { 8 }
++            var rep = if mode < 4 { 0 } else { 0-1 }
++            let rounds = if mode < 4 { 1 } else { 12 }
+             while rep < rounds {
+                 var slot: i64 = 0
+                 while slot < arms {
+-                    let arm = slot
+-                    let profile = rep == 0-1
++                    // Rotate all six permutations in both timing passes.
++                    let order = (seq+rep+6)%6
++                    let stride = if order < 3 { 1 } else { 2 }
++                    let arm = (order+stride*slot)%3
++                    write_i64(p,21,histories+24*arm)
++                    let profile = mode == 4 && rep >= 6
+                     let wall = stamp(ts)
+                     if !ce_queue_start(&t,&q) { return 21 }
+                     if !ce_queue_fill(&q,read_i64(p,21),0,24) { return 56 }
+@@ -378,7 +401,7 @@
+                         write_i64(p,34,read_i64(handles,arm))
+                         if gp2_dispatch(p as *mut i64,1) != 0 { return 34 }
+                         if profile && mark(read_i64(ev,pos+3),work) != 0 { return 35 }
+-                        if audit == 1 || rep == 0-2 {
++                        if audit == 1 || rep == 0-1 {
+                             set_arg(pack,8,1)
+                             if !ce_enqueue(&t,&q,panel,256,256,pack as *mut u8) { return 36 }
+                         }
+@@ -393,6 +416,15 @@
+                             let route = if mode == 1 || mode == 2 { mode-1 } else { read_i64(header,2) }
+                             if ce_d2h(&g,cpu as *mut u8,read_i64(p,19),48) != 0 { return 41 }
+                             if word32(cpu,0) != route || word32(cpu,8) != route+1 { return 42 }
++                            var width: i64 = 0
++                            var prior: i64 = 0
++                            if batch > first {
++                                prior = read_i64(header-104,7)
++                                width = read_i64(header-104,8)
++                            }
++                            if arm == 0 { width = 0 }
++                            if arm == 1 { width = 232 }
++                            if word32(cpu,2) != prior || word32(cpu,3) != width { return 61 }
+                             if mode == 3 {
+                                 if ce_d2h(&g,cpu as *mut u8,read_i64(p,21),24) != 0 { return 57 }
+                                 i = 0
+@@ -430,10 +462,11 @@
+                             i = 0
+                             while i < last-first {
+                                 let pos = 4+i*4
+-                                print("stage ");print_int(first+i);print(" ");print_int(arm)
++                                print("stage ");print_int(first+i);print(" ");print_int(arm);print(" ");print_int(rep)
+                                 var j: i64 = 0
+                                 while j < 4 {
+-                                    let ns = (ce_event_elapsed_ms(&g,read_i64(ev,4),read_i64(ev,pos+j))*1000000.0) as i64
++                                    if elapsed_fn(elapsed_cell,read_i64(ev,4),read_i64(ev,pos+j)) != 0 { return 63 }
++                                    let ns = (f32_bits_to_f64(read_i64(elapsed_cell,0) & 4294967295)*1000000.0) as i64
+                                     print(" ");print_int(ns)
+                                     j = j+1
+                                 }
