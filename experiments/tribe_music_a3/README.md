@@ -71,3 +71,21 @@ The job files and `g0low_judge.cpp` are kept as they ran. Two checks are not ins
   43127 pass it (2,188 rows each); this was checked on 2026-12-20, after the run.
 - `g0low_judge.cpp` does not validate its input. Run `g0low_compare.cpp` first, which checks the
   columns and the expected cells and replicates. It passed before the judge was used.
+
+## Q5: loudness and spread (2026-12-22)
+Two rival explanations of the Q4 gain, tested on the real data after the Q4 results were known.
+
+| File | What it does |
+|---|---|
+| `q5.sio`, `q5.sbatch`, `q5_validate.awk` | the 32 estimators and the contrasts H1 to H9 in Sounio, and a key check |
+| `q5.cpp`, `q5_cpp.sbatch`, `q5_cpp_real.sbatch`, `q5_tests.cpp` | the same in C++23, and the hand-derived cases |
+| `q5_compare.cpp` | checks the full key schema and 1e-9; `--q4` compares the shared values with a Q4 table |
+| `q5_real.sbatch` | the one run on real data |
+
+- Real data: Slurm 51222, 2,615 values, largest difference between the two programs 1.7e-15. Both
+  reproduce the 124 shared Q4 values within 7.8e-16.
+- Loudness removed instead of TRIBE leaves I_diff on auditory cortex unchanged (0.390 to 0.391). With
+  loudness already removed, the right prediction still adds +0.035 over the wrong ones (3.0 SE).
+- Removing the prediction only outside auditory cortex does not produce the gain (-0.005, -1.1 SE).
+  This was predicted to be positive and failed. It is not proof that no spread exists.
+- Five of seven predictions held.
