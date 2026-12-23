@@ -440,16 +440,16 @@ export const SPANISH_SEARCH = {
 
 /**
  * Simplified Chinese copy for pages whose /zh/ file is a current translation
- * of the English page (an indexable member of the hreflang cluster). English
- * queries such as "effect system" reached the old /zh/ stub because its title
- * and description were English. Mirrors ENGLISH_SEARCH for the same path; the
+ * of the English page (an indexable member of the hreflang cluster). Latin
+ * "effect system" is omitted from the title and description so Google does
+ * not serve /zh/learn/compiler/effect-system/ for the English query. The
  * visible H1 stays the document title.
  */
 export const CHINESE_SEARCH = {
   '/learn/compiler/effect-system/': {
-    title: 'Sounio 效果系统（Effect system）：已声明效果详解',
+    title: 'Sounio 效果系统：已声明效果详解',
     description:
-      '效果系统（effect system）：把副作用写进类型。Sounio 在编译期检查已声明的 with 子句（E035）。附检查器源码地图；入门请先读效果系统指南。',
+      '效果系统：把副作用写进类型。Sounio 在编译期检查已声明的 with 子句（E035）。附检查器源码地图；入门请先读效果系统指南。',
   },
 };
 
@@ -493,8 +493,9 @@ for (const [page, copy] of SEARCH_COPY) {
   // in the meta description. Priority pages, including Spanish, stay in
   // 50–60 and 120–155. Snippet pages use the indexable English range.
   if (page.startsWith('zh:')) {
-    // CJK counts one code unit per character. 12–40 units with the Latin
-    // keyword fits the pixel width of 50–60 Latin characters.
+    // CJK counts one code unit per character. 12–40 units fits the pixel
+    // width of 50–60 Latin characters. Latin "effect system" is excluded
+    // so an English query does not land on the Chinese URL.
     if (copy.title.length < 12 || copy.title.length > 40) {
       throw new Error(page + ' title length ' + copy.title.length + ' is outside 12–40');
     }

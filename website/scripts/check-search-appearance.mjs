@@ -6,6 +6,9 @@
  * English page still only warns when the title is longer than 60 or the
  * description is longer than 155. Non-English pages are not length-checked.
  * Pages listed in src/lib/search-appearance.mjs must match that copy.
+ * A non-Latin-script localized page (zh, ja, zh-hk, el) fails when its
+ * <title> or <meta name="description"> includes the Latin phrase
+ * "effect system" (case-insensitive).
  * Every built page must have one H1. Learn pages must carry TechArticle
  * and a BreadcrumbList taken from the visible breadcrumb. SoftwareApplication
  * stays on the home page. SoftwareSourceCode is on the home page and
@@ -573,6 +576,7 @@ if (!distStat?.isDirectory()) {
 }
 
 const EFFECT_SYSTEM_LOCALES = ['pt', 'el', 'zh', 'ja', 'es', 'zh-hk'];
+const NON_LATIN_SCRIPT_LOCALES = new Set(['zh', 'ja', 'zh-hk', 'el']);
 
 // The sentence each locale used when handlers were still described as absent.
 const STALE_EFFECT_SYSTEM_CLAIMS = {
@@ -853,6 +857,16 @@ for await (const file of walk(dist)) {
   }
 
   if (locale !== 'en') {
+    if (NON_LATIN_SCRIPT_LOCALES.has(locale)) {
+      const localizedTitle = titleOf(html);
+      const localizedDescription = descriptionOf(html);
+      if (/effect system/i.test(localizedTitle)) {
+        errors.push(`${route}: <title> includes Latin "effect system"`);
+      }
+      if (/effect system/i.test(localizedDescription)) {
+        errors.push(`${route}: meta description includes Latin "effect system"`);
+      }
+    }
     if (bare === '/learn/epistemic/uncertainty/' && locale === 'pt') {
       for (const error of uncertaintyAppearanceErrors(route, html, blocks, UNCERTAINTY_PT)) errors.push(error);
     }
