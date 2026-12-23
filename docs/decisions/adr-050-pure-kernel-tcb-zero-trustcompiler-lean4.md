@@ -1,3 +1,12 @@
+<!-- docs:meta
+topic_id: repo.docs.decisions.adr-050-pure-kernel-tcb-zero-trustcompiler-lean4
+authority: repo_only
+audience: users
+last_validated: unvalidated
+validated_by: none
+source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.decisions.adr-050-pure-kernel-tcb-zero-trustcompiler-lean4
+-->
+
 # ADR-050: Pure-Kernel Lean 4 Trusted Computing Base (`0` `trustCompiler` Headline Theorems & `0 / 98` Primary `formal/` `native_decide`)
 
 - **Status:** Accepted

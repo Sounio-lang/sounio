@@ -1,3 +1,12 @@
+<!-- docs:meta
+topic_id: repo.docs.decisions.adr-053-hardware-syndrome-selective-epistemic-conditioning
+authority: repo_only
+audience: users
+last_validated: unvalidated
+validated_by: none
+source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.decisions.adr-053-hardware-syndrome-selective-epistemic-conditioning
+-->
+
 # ADR-053: Hardware-Syndrome Selective Epistemic Conditioning (`α + γ + Silício`)
 
 - **Status:** Accepted
