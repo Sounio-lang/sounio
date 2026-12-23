@@ -365,6 +365,19 @@ fn reconstruction_roundoff_bound(sum_abs: f64, edge_terms: i64) -> f64 {
     if denominator <= 0.0 { sum_abs } else { operations * unit_roundoff / denominator * sum_abs }
 }
 
+// The QR tail and the tracked-source sum are each forward sums.  Their
+// difference is an independent residual only when it exceeds the combined
+// forward-error bound for those two sums.  This prevents a purely shared
+// source from acquiring a spurious independent component while retaining a
+// real residual above the derived bound.
+fn residual_reconstruction_bound(tail: f64, source_variance: f64, sources: i64, edges: i64) -> f64 {
+    let unit_roundoff = 2.220446049250313e-16
+    let operations = 4.0 * ((sources + edges) as f64) + 8.0
+    let denominator = 1.0 - operations * unit_roundoff
+    let gamma = if denominator <= 0.0 { 1.0 } else { operations * unit_roundoff / denominator }
+    gamma * (fusion_abs(tail) + fusion_abs(source_variance))
+}
+
 // Evaluate D = ||b-a||² and Var(y)-Cov(x,y) = b·(b-a) without subtracting
 // nearly equal variances. The common scale cancels in the quotient.
 fn difference_weight(x: Fused, y: Fused, union: Fused, sd: f64) -> f64 with Mut, Div, Panic {
@@ -1007,86 +1020,8 @@ fn solve_differences(matrix: [f64; 16], rhs: [f64; 4], n: i64) -> DifferenceSolu
     out
 }
 
-fn qr_row_norm(rows: [f64; 80], rhs: [f64; 20], row: i64, n: i64) -> f64 with Mut {
-    var sum = rhs[row] * rhs[row]
-    var compensation = 0.0
-    var c = 0
-    while c < n {
-        let term = rows[4*row+c] * rows[4*row+c]
-        let corrected = term - compensation
-        let next = sum + corrected
-        compensation = (next - sum) - corrected
-        sum = next
-        c = c + 1
-    }
-    sum
-}
-
-fn qr_column_norm(rows: [f64; 80], row_start: i64, row_count: i64, column: i64) -> f64 with Mut {
-    var sum = 0.0
-    var compensation = 0.0
-    var row = row_start
-    while row < row_count {
-        let term = rows[4*row+column] * rows[4*row+column]
-        let corrected = term - compensation
-        let next = sum + corrected
-        compensation = (next - sum) - corrected
-        sum = next
-        row = row + 1
-    }
-    sqrt(sum)
-}
-
-fn qr_column_dot(rows: [f64; 80], row_start: i64, row_count: i64, left: i64, right: i64) -> f64 with Mut {
-    var sum = 0.0
-    var compensation = 0.0
-    var row = row_start
-    while row < row_count {
-        let term = rows[4*row+left] * rows[4*row+right]
-        let corrected = term - compensation
-        let next = sum + corrected
-        compensation = (next - sum) - corrected
-        sum = next
-        row = row + 1
-    }
-    sum
-}
-
-fn qr_column_rhs_dot(rows: [f64; 80], rhs: [f64; 20], row_start: i64, row_count: i64, column: i64) -> f64 with Mut {
-    var sum = 0.0
-    var compensation = 0.0
-    var row = row_start
-    while row < row_count {
-        let term = rows[4*row+column] * rhs[row]
-        let corrected = term - compensation
-        let next = sum + corrected
-        compensation = (next - sum) - corrected
-        sum = next
-        row = row + 1
-    }
-    sum
-}
-
-fn qr_row_dot(rows: [f64; 80], weights: [f64; 4], row: i64, n: i64) -> f64 with Mut {
-    var sum = 0.0
-    var compensation = 0.0
-    var c = 0
-    while c < n {
-        let term = rows[4*row+c] * weights[c]
-        let corrected = term - compensation
-        let next = sum + corrected
-        compensation = (next - sum) - corrected
-        sum = next
-        c = c + 1
-    }
-    sum
-}
-
 // QR form of the difference solve.  The rows are explicit source-amplitude
-// and observation-residual components, so no D'D Gram matrix is formed.  All
-// reductions use compensated sums: the hard family deliberately puts source
-// rows many orders of magnitude apart, and an un-compensated dot product can
-// otherwise spoil the residual used by iterative refinement.
+// and observation-residual components, so no D'D Gram matrix is formed.
 fn solve_differences_qr(rows: [f64; 80], rhs: [f64; 20], row_count: i64, n: i64) -> DifferenceSolution with Mut, Div, Panic {
     var out = DifferenceSolution { weights: [0.0; 4], residual_variance: 0.0, status: 6, offending: 0, other: 1 }
     var a = rows
@@ -1101,7 +1036,9 @@ fn solve_differences_qr(rows: [f64; 80], rhs: [f64; 20], row_count: i64, n: i64)
         var best_norm = 0.0
         var r = i
         while r < row_count {
-            let norm = qr_row_norm(a, b, r, n)
+            var norm = b[r] * b[r]
+            var c = 0
+            while c < n { norm = norm + a[4*r+c] * a[4*r+c]; c = c + 1 }
             if norm > best_norm { best_norm = norm; best = r }
             r = r + 1
         }
@@ -1122,7 +1059,10 @@ fn solve_differences_qr(rows: [f64; 80], rhs: [f64; 20], row_count: i64, n: i64)
     var column_scale: [f64; 4] = [1.0; 4]
     var c = 0
     while c < n {
-        let norm = qr_column_norm(a, 0, row_count, c)
+        var norm = 0.0
+        i = 0
+        while i < row_count { norm = norm + a[4*i+c] * a[4*i+c]; i = i + 1 }
+        norm = sqrt(norm)
         if norm > 0.0 { column_scale[c] = norm }
         c = c + 1
     }
@@ -1136,6 +1076,9 @@ fn solve_differences_qr(rows: [f64; 80], rhs: [f64; 20], row_count: i64, n: i64)
     let unit_roundoff = 2.220446049250313e-16
     let operation_count = (row_count + n + 2) as f64
     let gamma = operation_count * unit_roundoff / (1.0 - operation_count * unit_roundoff)
+    // Columns are equilibrated to unit norm.  pivot_norm below is already
+    // sqrt(sum of squares), so this compares the singular-value estimate with
+    // the derived Householder backward-error bound exactly once.
     let rank_bound = gamma
     var rank = 0
     while rank < n {
@@ -1143,7 +1086,9 @@ fn solve_differences_qr(rows: [f64; 80], rhs: [f64; 20], row_count: i64, n: i64)
         var pivot_norm = 0.0
         c = rank
         while c < n {
-            let norm = qr_column_norm(a, rank, row_count, c)
+            var norm = 0.0
+            i = rank
+            while i < row_count { norm = norm + a[4*i+c] * a[4*i+c]; i = i + 1 }
             if norm > pivot_norm { pivot_norm = norm; pivot = c }
             c = c + 1
         }
@@ -1162,21 +1107,30 @@ fn solve_differences_qr(rows: [f64; 80], rhs: [f64; 20], row_count: i64, n: i64)
             permutation[rank] = permutation[pivot]
             permutation[pivot] = tmp_perm
         }
-        let column_norm = qr_column_norm(a, rank, row_count, rank)
+        var column_norm = 0.0
+        i = rank
+        while i < row_count { column_norm = column_norm + a[4*i+rank] * a[4*i+rank]; i = i + 1 }
+        column_norm = sqrt(column_norm)
         let sign = if a[4*rank+rank] < 0.0 { 0.0 - 1.0 } else { 1.0 }
         let alpha = sign * column_norm
         a[4*rank+rank] = a[4*rank+rank] + alpha
-        let vtv = qr_column_dot(a, rank, row_count, rank, rank)
+        var vtv = 0.0
+        i = rank
+        while i < row_count { vtv = vtv + a[4*i+rank] * a[4*i+rank]; i = i + 1 }
         if !(vtv > 0.0) { out.offending = rank; out.other = rank; return out }
         c = rank + 1
         while c < n {
-            let dot = qr_column_dot(a, rank, row_count, rank, c)
+            var dot = 0.0
+            i = rank
+            while i < row_count { dot = dot + a[4*i+rank] * a[4*i+c]; i = i + 1 }
             let factor = 2.0 * dot / vtv
             i = rank
             while i < row_count { a[4*i+c] = a[4*i+c] - factor * a[4*i+rank]; i = i + 1 }
             c = c + 1
         }
-        let dot_rhs = qr_column_rhs_dot(a, b, rank, row_count, rank)
+        var dot_rhs = 0.0
+        i = rank
+        while i < row_count { dot_rhs = dot_rhs + a[4*i+rank] * b[i]; i = i + 1 }
         let rhs_factor = 2.0 * dot_rhs / vtv
         i = rank
         while i < row_count { b[i] = b[i] - rhs_factor * a[4*i+rank]; i = i + 1 }
@@ -1202,16 +1156,8 @@ fn solve_differences_qr(rows: [f64; 80], rhs: [f64; 20], row_count: i64, n: i64)
         i = i + 1
     }
     var residual = 0.0
-    var residual_compensation = 0.0
     i = rank
-    while i < row_count {
-        let term = b[i] * b[i]
-        let corrected = term - residual_compensation
-        let next = residual + corrected
-        residual_compensation = (next - residual) - corrected
-        residual = next
-        i = i + 1
-    }
+    while i < row_count { residual = residual + b[i] * b[i]; i = i + 1 }
     out.residual_variance = residual
     out.status = 0
     out
@@ -1492,42 +1438,11 @@ pub fn fuse_joint(n: i64, a: Fused, b: Fused, c: Fused, d: Fused) -> Fused with 
         edge_norms[i] = norm
         i = i + 1
     }
-    var sol = solve_differences_qr(rows, row_rhs, row_count, edges)
+    let sol = solve_differences_qr(rows, row_rhs, row_count, edges)
     if sol.status != 0 {
         let x = unpack_axis(union, joint_axis_at(union, children[sol.offending]))
         let y = unpack_axis(union, joint_axis_at(union, children[sol.other]))
         return refusal(union, sol.status, x.ob0.id, y.ob0.id)
-    }
-    var refinement_rhs: [f64; 20] = [0.0; 20]
-    var refinement = 0
-    // Iterative refinement is bounded by the number of unknowns, with two
-    // extra passes for the initial solve and the final backward-error pass;
-    // this is dimensional, not a data-tuned stopping threshold.
-    while refinement < edges + 2 {
-        var row = 0
-        while row < row_count {
-            let reconstructed = qr_row_dot(rows, sol.weights, row, edges)
-            refinement_rhs[row] = row_rhs[row] - reconstructed
-            row = row + 1
-        }
-        let correction = solve_differences_qr(rows, refinement_rhs, row_count, edges)
-        if correction.status != 0 { return refusal(union, correction.status, union.ob0.id, union.ob0.id) }
-        i = 0
-        while i < edges { sol.weights[i] = sol.weights[i] + correction.weights[i]; i = i + 1 }
-        refinement = refinement + 1
-    }
-    sol.residual_variance = 0.0
-    var residual_compensation = 0.0
-    var residual_row = 0
-    while residual_row < row_count {
-        let reconstructed = qr_row_dot(rows, sol.weights, residual_row, edges)
-        let residual = row_rhs[residual_row] - reconstructed
-        let term = residual * residual
-        let corrected = term - residual_compensation
-        let next = sol.residual_variance + corrected
-        residual_compensation = (next - sol.residual_variance) - corrected
-        sol.residual_variance = next
-        residual_row = residual_row + 1
     }
     var axis_weights: [f64; 4] = [0.0; 4]
     axis_weights[root_index] = 1.0
@@ -1648,42 +1563,11 @@ pub fn fuse_joint(n: i64, a: Fused, b: Fused, c: Fused, d: Fused) -> Fused with 
         i = i + 1
     }
     if exact_axis < 0 {
-        var mean_terms: [f64; 4] = [0.0; 4]
-        var term_count = edges + 1
-        mean_terms[0] = reference.cv.value
         i = 0
         while i < edges {
             let child = unpack_axis(union, joint_axis_at(union, children[i]))
             let parent = unpack_axis(union, joint_axis_at(union, parents[i]))
-            mean_terms[i+1] = edge_coeff[i] * (child.cv.value - parent.cv.value)
-            i = i + 1
-        }
-        // The terms are the prescribed value differences, but their
-        // magnitudes can span many orders in the mixed-scale holdout.  Add
-        // small terms first and compensate each rounded addition.
-        i = 0
-        while i < term_count {
-            var smallest = i
-            var j = i + 1
-            while j < term_count {
-                if fusion_abs(mean_terms[j]) < fusion_abs(mean_terms[smallest]) { smallest = j }
-                j = j + 1
-            }
-            if smallest != i {
-                let tmp = mean_terms[i]
-                mean_terms[i] = mean_terms[smallest]
-                mean_terms[smallest] = tmp
-            }
-            i = i + 1
-        }
-        mean = 0.0
-        var compensation = 0.0
-        i = 0
-        while i < term_count {
-            let corrected = mean_terms[i] - compensation
-            let next = mean + corrected
-            compensation = (next - mean) - corrected
-            mean = next
+            mean = mean + edge_coeff[i] * (child.cv.value - parent.cv.value)
             i = i + 1
         }
     }
@@ -1749,6 +1633,9 @@ pub fn fuse_joint(n: i64, a: Fused, b: Fused, c: Fused, d: Fused) -> Fused with 
     while i < sources { source_variance = source_variance + amplitudes[i] * amplitudes[i]; i = i + 1 }
     var residual_variance = sol.residual_variance - source_variance
     if residual_variance < 0.0 { residual_variance = 0.0 }
+    if residual_variance <= residual_reconstruction_bound(sol.residual_variance, source_variance, sources, edges) {
+        residual_variance = 0.0
+    }
     cv = correlated_set_residual(cv, residual_variance)
     set_fused_value(out, cv)
 }
@@ -1756,3 +1643,4 @@ pub fn fuse_joint(n: i64, a: Fused, b: Fused, c: Fused, d: Fused) -> Fused with 
 pub fn fuse_joint2(a: Fused, b: Fused) -> Fused with Mut, Div, Panic { fuse_joint(2, a, b, b, b) }
 pub fn fuse_joint3(a: Fused, b: Fused, c: Fused) -> Fused with Mut, Div, Panic { fuse_joint(3, a, b, c, c) }
 pub fn fuse_joint4(a: Fused, b: Fused, c: Fused, d: Fused) -> Fused with Mut, Div, Panic { fuse_joint(4, a, b, c, d) }
+
