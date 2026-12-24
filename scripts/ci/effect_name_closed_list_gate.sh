@@ -422,22 +422,24 @@ def derive_closed_list(src: str) -> dict:
     }
 
 
+MASK_START = re.compile(r'//|/\*|"')
+
+
 def mask_comments_and_strings(text: str) -> str:
     out = []
     i = 0
     n = len(text)
-    while i < n:
-        ch = text[i]
-        if ch == "/" and i + 1 < n and text[i + 1] == "/":
-            out.extend("  ")
-            i += 2
-            while i < n and text[i] != "\n":
-                out.append(" ")
-                i += 1
+    while match := MASK_START.search(text, i):
+        start = match.start()
+        out.append(text[i:start])
+        i = match.end()
+        if match[0] == "//":
+            end = text.find("\n", i)
+            i = n if end < 0 else end
+            out.append(" " * (i - start))
             continue
-        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+        if match[0] == "/*":
             out.extend("  ")
-            i += 2
             while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
                 out.append("\n" if text[i] == "\n" else " ")
                 i += 1
@@ -445,9 +447,8 @@ def mask_comments_and_strings(text: str) -> str:
                 out.extend("  ")
                 i += 2
             continue
-        if ch == '"':
+        if match[0] == '"':
             out.append(" ")
-            i += 1
             while i < n:
                 if text[i] == "\\" and i + 1 < n:
                     out.extend("  ")
@@ -459,9 +460,7 @@ def mask_comments_and_strings(text: str) -> str:
                     break
                 out.append("\n" if text[i] == "\n" else " ")
                 i += 1
-            continue
-        out.append(ch)
-        i += 1
+    out.append(text[i:])
     return "".join(out)
 
 
@@ -492,6 +491,7 @@ def extract_with_names(text: str) -> list[tuple[int, str]]:
     """Parser-faithful `with` names. Stop on comma+Ident+Colon (next param)."""
     masked = mask_comments_and_strings(text)
     hits = []
+    line, offset = 1, 0
     for m in WITH_RE.finditer(masked):
         pos = m.end()
         while True:
@@ -500,6 +500,12 @@ def extract_with_names(text: str) -> list[tuple[int, str]]:
             if not im:
                 break
             name = im.group(0)
+            # A nested 'with' can revisit a payload after the outer list.
+            if im.start() < offset:
+                line, offset = 1, 0
+            line += masked.count("\n", offset, im.start())
+            offset = im.start()
+            hits.append((line, name))
             after = skip_ws(masked, skip_payload(masked, im.end()))
             if after < len(masked) and masked[after] == ",":
                 nxt = skip_ws(masked, after + 1)
@@ -507,9 +513,7 @@ def extract_with_names(text: str) -> list[tuple[int, str]]:
                 if im2:
                     after2 = skip_ws(masked, skip_payload(masked, im2.end()))
                     if after2 < len(masked) and masked[after2] == ":":
-                        hits.append((masked.count("\n", 0, im.start()) + 1, name))
                         break
-            hits.append((masked.count("\n", 0, im.start()) + 1, name))
             pos = after
             if pos < len(masked) and masked[pos] == ",":
                 pos += 1
@@ -660,6 +664,7 @@ if mode == "selftest":
     # so the test is not vacuously green.
     old_raw = extract_with_names(old.read_text(encoding="utf-8"))
     positive_hits = extract_with_names(positive.read_text(encoding="utf-8"))
+    nested_hits = extract_with_names("with IO(\nwith Mut\n), Alloc")
 
     comment_ok = comment_hits == [(3, "IO")]
     string_ok = string_hits == [(1, "IO")]
@@ -683,7 +688,8 @@ if mode == "selftest":
     fx_old_ok = skip_path(fx_old_rel)
 
     checks = [
-        ("positive_io_not_accused", positive_ok and fx_pos_ok),
+        ("positive_io_not_accused", positive_ok and fx_pos_ok
+         and nested_hits == [(1, "IO"), (3, "Alloc"), (2, "Mut")]),
         ("negative_comment_a_the_ignored", comment_ok and fx_comment_ok),
         ("negative_string_ignored", string_ok and fx_string_ok),
         ("negative_sio_old_ignored", old_skipped and old_would_have_counted and fx_old_ok),
