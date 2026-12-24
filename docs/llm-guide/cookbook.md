@@ -642,7 +642,7 @@ fn select_unary(which: i64) -> fn(i64) -> i64 with Mut, Panic, Div {
     else { double }
 }
 
-fn select_binary(which: i64) -> fn(i64, i64) -> i64 with Mut, Panic, Div {
+fn select_binary(which: i64) -> fn(i64, i64) -> (i64, i64) with Mut, Panic, Div {
     if which == 0 { add }
     else { sub }
 }
@@ -883,6 +883,8 @@ See [actual case logs](example-results.json) under `cook-vec`.
 
 <!-- llm:example cook-vec -->
 ```sio
+//@ run-pass
+//@ expect-stdout: VEC_STDLIB_OK
 // Run-proof for stdlib collections::vec (VecF64). By-reference API -> default Madaros.
 use collections::vec::*
 fn main() -> i32 with IO, Mut, Div, Panic {
