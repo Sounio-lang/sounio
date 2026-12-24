@@ -1104,6 +1104,8 @@ exit-zero rule. Check-only entries do not establish runtime behavior.
 
 <!-- llm:example cook-vec -->
 ```sio
+//@ run-pass
+//@ expect-stdout: VEC_STDLIB_OK
 // Run-proof for stdlib collections::vec (VecF64). By-reference API -> default Madaros.
 use collections::vec::*
 fn main() -> i32 with IO, Mut, Div, Panic {
