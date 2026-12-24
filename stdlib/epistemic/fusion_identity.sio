@@ -463,14 +463,11 @@ fn ordered_seq(x: Fused, y: Fused, swapped: bool) -> Fused with Mut, Div, Panic 
     if !(s * s <= u * v * 1.000000000000004) { return refusal(x, 4, x.ob0.id, y.ob0.id) }
     let d = u + v - 2.0 * s
     var w = 0.0
-    if d <= 1.0e-7 {
+    if c != 0.0 {
         let union = append_pedigree(x, y, 0.0)
         if union.status != 0 { return union }
         w = difference_weight(x, y, union, sqrt(scale))
-    } else if vx == c {
-        // D = (vy - c) + (vx - c) equals the numerator at this endpoint.
-        w = 1.0
-    } else { w = (v - s) / d }
+    } else { w = v / d }
     fused_pair(x, y, w, 1.0 - w, swapped)
 }
 
@@ -821,9 +818,12 @@ fn solve_differences_qr(rows: [f64; 80], rhs: [f64; 20], deltas: [f64; 4], row_c
         var best_norm = 0.0
         var r = i
         while r < row_count {
-            var norm = add_square(0.0, b[r])
+            var norm = 0.0
             var c = 0
             while c < n { norm = add_square(norm, a[4*r+c]); c = c + 1 }
+            // A constant source belongs entirely in the tail. Mixing it
+            // into a reflector can bury much smaller private differences.
+            if norm > 0.0 { norm = add_square(norm, b[r]) }
             if norm < 0.0 { return out }
             if norm > best_norm { best_norm = norm; best = r }
             r = r + 1
@@ -1124,10 +1124,7 @@ pub fn fuse_joint(n: i64, a: Fused, b: Fused, c: Fused, d: Fused) -> Fused with 
     i = 0
     while i < union.axes {
         let x = unpack_axis(union, joint_axis_at(union, i))
-        let xu = correlated_uncertainty(x.cv)
-        let xv = xu * xu
-        if !(xv - xv == 0.0 && xv >= 0.0) { return refusal(union, 6, x.ob0.id, x.ob0.id) }
-        sigma[i*4+i] = xv
+        sigma[i*4+i] = correlated_variance(x.cv)
         var j = 0
         while j < i {
             let y = unpack_axis(union, joint_axis_at(union, j))
@@ -1376,33 +1373,21 @@ pub fn fuse_joint(n: i64, a: Fused, b: Fused, c: Fused, d: Fused) -> Fused with 
         let operand = unpack_axis(union, joint_axis_at(union, i))
         let conf = correlated_confidence(operand.cv)
         if conf < confidence { confidence = conf }
-        var j = 0
-        while j < operand.cv.source_count {
-            let id = get_source_id(operand.cv, j)
-            if id != 0 {
-                var k = 0
-                while k < sources && ids[k] != id { k = k + 1 }
-                if k == sources {
-                    if sources == 16 { return refusal(out, 5, id, operand.ob0.id) }
-                    ids[k] = id
-                    sources = sources + 1
-                }
-            }
-            j = j + 1
-        }
         i = i + 1
     }
     if exact_axis < 0 {
+        // Round the large anchor only once, after summing the small changes.
+        var change = 0.0
         i = 0
         while i < edges {
             let child = unpack_axis(union, joint_axis_at(union, children[i]))
             let parent = unpack_axis(union, joint_axis_at(union, parents[i]))
             let delta = child.cv.value - parent.cv.value
             if !(delta - delta == 0.0) { return refusal(out, 6, child.ob0.id, parent.ob0.id) }
-            mean = mean + edge_coeff[i] * delta
-            if !(mean - mean == 0.0) { return refusal(out, 6, child.ob0.id, parent.ob0.id) }
+            change = change + edge_coeff[i] * delta
             i = i + 1
         }
+        mean = mean + change
     }
 
     // Reconstruct observation residual coefficients in difference form too.
