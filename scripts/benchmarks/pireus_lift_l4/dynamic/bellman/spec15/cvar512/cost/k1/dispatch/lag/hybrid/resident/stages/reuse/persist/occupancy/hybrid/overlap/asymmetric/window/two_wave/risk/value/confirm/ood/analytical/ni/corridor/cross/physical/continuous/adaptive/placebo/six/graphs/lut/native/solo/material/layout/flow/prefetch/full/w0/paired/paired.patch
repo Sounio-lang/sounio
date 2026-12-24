@@ -1,0 +1,109 @@
+--- gp2_w0_l4.sio
++++ paired.sio
+@@ -103,4 +103,8 @@
+     if launch(read_i64(p,28),grid,1,1,32,1,1,0,work,dargs,0) != 0 { return 114 }
+     if launch(read_i64(p,29),grid,1,1,32,1,1,0,work,dargs,0) != 0 { return 115 }
++    // The shadow history never feeds the width, score or route.
++    if read_i64(p,107) == 1 {
++        if launch(read_i64(p,105),1,1,1,1,1,1,0,work,read_i64(p,106),0) != 0 { return 117 }
++    }
+     0
+ }
+@@ -137,5 +141,5 @@
+         i = i+1
+     }
+-    if kernels != 6 || probes != 1 { return 209 }
++    if kernels != 6+read_i64(p,107) || probes != 1 { return 209 }
+     0
+ }
+@@ -217,7 +221,7 @@
+     let t = ce_prepare_timed(&g)
+     if !q.ok || !t.ok { return 2 }
+-    let p = heap_alloc(840) as i64
++    let p = heap_alloc(864) as i64
+     var i: i64 = 0
+-    while i < 105 { write_i64(p,i,0); i = i+1 }
++    while i < 108 { write_i64(p,i,0); i = i+1 }
+     bind_api(&g,p)
+     write_i64(p,15,ce_queue_stream(&q))
+@@ -292,4 +296,13 @@
+     bind_arg(retry_args,7,read_i64(p,19)+28)
+     write_i64(p,104,retry_args)
++    let history = ce_alloc(&g,24)
++    let expected = heap_alloc(22016*24) as i64
++    if history == 0 || !input_bytes(expected,22016*24) { return 60 }
++    let advance = heap_alloc(16) as i64
++    bind_arg(advance,0,read_i64(p,19))
++    bind_arg(advance,1,history)
++    write_i64(p,105,module_fn(&g,"policy.cubin","advance"))
++    write_i64(p,106,advance)
++    if read_i64(p,105) == 0 { return 55 }
+     let handles = heap_alloc(64) as i64
+     let ev = heap_alloc(8*1276) as i64
+@@ -310,8 +323,11 @@
+         set_arg(bargs,9,audit)
+         write_i64(p,33,audit)
+-        let arms: i64 = 1
++        let arms: i64 = 2
++        let graphs = if mode == 4 { 4 } else { 2 }
+         var flavor: i64 = 0
+-        while flavor < arms {
+-            if !workers(&g,p,steps) { return 17 }
++        if !workers(&g,p,steps) { return 17 }
++        while flavor < graphs {
++            // Capture native, shadow, shadow, native on the same buffers.
++            write_i64(p,107,if flavor == 1 || flavor == 2 { 1 } else { 0 })
+             if mode == 4 {
+                 let func = read_i64(p,26)
+@@ -350,6 +366,10 @@
+                 var slot: i64 = 0
+                 while slot < arms {
+-                    let arm = slot
+-                    let profile = rep == 0-1
++                    // Cross capture order with execution order every four pairs.
++                    let turn = (seq+rep+4)%4
++                    let arm = (slot+turn%2)%2
++                    let graph = if mode == 4 && ((rep < 0 && rep == 0-1) || (rep >= 0 && turn >= 2)) { 3-arm } else { arm }
++                    let profile = false
++                    if !ce_queue_fill(&q,history,0,24) || !ce_queue_wait(&q) { return 59 }
+                     let wall = stamp(ts)
+                     if !ce_queue_start(&t,&q) { return 21 }
+@@ -368,8 +388,8 @@
+                         }
+                         if profile && mark(read_i64(ev,pos+2),work) != 0 { return 33 }
+-                        write_i64(p,34,read_i64(handles,arm))
++                        write_i64(p,34,read_i64(handles,graph))
+                         if gp2_dispatch(p as *mut i64,1) != 0 { return 34 }
+                         if profile && mark(read_i64(ev,pos+3),work) != 0 { return 35 }
+-                        if audit == 1 || rep == 0-2 {
++                        if audit == 1 || rep < 0 {
+                             set_arg(pack,8,1)
+                             if !ce_enqueue(&t,&q,panel,256,256,pack as *mut u8) { return 36 }
+@@ -391,4 +411,13 @@
+                             let retry_code = if route == prior { 2 } else { route }
+                             if word32(cpu,9) != retry_code { return 58 }
++                            if mode == 3 {
++                                if ce_d2h(&g,cpu as *mut u8,history,24) != 0 { return 61 }
++                                i = 0
++                                while i < 6 {
++                                    let want = if arm == 1 { word32(expected,(batch-2)*6+i) } else { 0 }
++                                    if word32(cpu,i) != want { return 62 }
++                                    i = i+1
++                                }
++                            }
+                             if ce_d2h(&g,cpu as *mut u8,read_i64(p,20),16) != 0 { return 43 }
+                             i = 0
+@@ -410,5 +439,5 @@
+                         if rep >= 0 {
+                             print("time ");print_int(seq);print(" ");print_int(last-first)
+-                            print(" ");print_int(rep);print(" ");print_int(arm)
++                            print(" ");print_int(rep);print(" ");print_int(arm);print(" ");print_int(graph)
+                             print(" ");print_int(device);print(" ");print_int(elapsed);println("")
+                         }
+@@ -437,5 +466,5 @@
+         print("verified ");print_int(mode);println("")
+         i = 0
+-        while i < arms {
++        while i < graphs {
+             if release(read_i64(handles,i)) != 0 { return 49 }
+             i = i+1
