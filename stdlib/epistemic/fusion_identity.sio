@@ -216,30 +216,35 @@ fn fusion_cov(x: Fused, y: Fused) -> f64 with Mut, Div, Panic {
     c
 }
 
-fn set_fused_value(x: Fused, cv: CorrelatedValue) -> Fused with Mut, Div, Panic {
+// A negative sentinel propagates through a sum whose squares cannot be
+// represented at normal precision. Never pass it to sqrt or set_residual.
+fn add_square(sum: f64, x: f64) -> f64 {
+    let square = x * x
+    let total = sum + square
+    if sum < 0.0 || !(total - total == 0.0) || (x != 0.0 && square < 2.2250738585072014e-308) { return -1.0 }
+    total
+}
+
+fn set_fused_value(x: Fused, cv: CorrelatedValue, repeated: bool) -> Fused with Mut, Div, Panic {
     if !correlated_identity_complete(cv) { return refusal(x, 5, x.ob0.id, fusion_observation_id(x, x.count - 1)) }
-    var residual = 0.0
-    var i = 0
-    residual = correlated_residual_variance(cv)
-    if !(residual - residual == 0.0 && residual >= 0.0 && cv.value - cv.value == 0.0) {
-        return refusal(x, 6, x.ob0.id, fusion_observation_id(x, x.count - 1))
-    }
-    var total = residual
-    while i < cv.source_count {
-        let amplitude = get_source_sens(cv, i) * get_source_u(cv, i)
-        let square = amplitude * amplitude
-        if !(square - square == 0.0 && square >= 0.0) { return refusal(x, 6, x.ob0.id, fusion_observation_id(x, x.count - 1)) }
-        total = total + square
-        if !(total - total == 0.0) { return refusal(x, 6, x.ob0.id, fusion_observation_id(x, x.count - 1)) }
-        i = i + 1
-    }
-    let uncertainty = correlated_uncertainty(cv)
-    let uncertainty_square = uncertainty * uncertainty
-    if !(uncertainty - uncertainty == 0.0 && uncertainty >= 0.0 && uncertainty_square - uncertainty_square == 0.0) {
-        return refusal(x, 6, x.ob0.id, fusion_observation_id(x, x.count - 1))
-    }
     var out = x
     out.cv = cv
+    // Only a repeated observation needs its residual recomputed from the
+    // combined pedigree. Otherwise retain the QR tail, including pruned terms.
+    if repeated {
+        var residual = 0.0
+        var i = 0
+        while i < x.count {
+            let ob = observation_at(x, i)
+            residual = residual + ob.weight * ob.weight * correlated_residual_variance(ob.reading)
+            i = i + 1
+        }
+        if !(residual >= 0.0 && residual - residual == 0.0) { return refusal(x, 6, x.ob0.id, x.ob0.id) }
+        out.cv = correlated_set_residual(cv, residual)
+    }
+    if add_square(0.0, correlated_uncertainty(out.cv)) < 0.0 || !(cv.value - cv.value == 0.0) {
+        return refusal(x, 6, x.ob0.id, fusion_observation_id(x, x.count - 1))
+    }
     out
 }
 
@@ -278,16 +283,7 @@ fn tie_weight(x: Fused, y: Fused, pedigree: Fused) -> f64 with Mut, Div, Panic {
 }
 
 fn try_linear_cv(x: CorrelatedValue, y: CorrelatedValue, a: f64, b: f64, out: &!CorrelatedValue) -> bool with Mut, Div, Panic {
-    var value = a * x.value + b * y.value
-    if a + b == 1.0 {
-        if correlated_uncertainty(x) <= correlated_uncertainty(y) {
-            value = x.value + b * (y.value - x.value)
-        } else {
-            value = y.value + a * (x.value - y.value)
-        }
-    }
-    if !(value - value == 0.0) { return false }
-    try_combine_correlated(x, y, a, b, value, out)
+    try_combine_correlated(x, y, a, b, a * x.value + b * y.value, out)
 }
 
 fn fused_pair(x: Fused, y: Fused, a: f64, b: f64) -> Fused with Mut, Div, Panic {
@@ -295,14 +291,15 @@ fn fused_pair(x: Fused, y: Fused, a: f64, b: f64) -> Fused with Mut, Div, Panic 
     out = append_pedigree(out, y, b)
     if out.status != 0 { return out }
     var cv = x.cv
-    if a + b == 1.0 {
-        let delta = if correlated_uncertainty(x.cv) <= correlated_uncertainty(y.cv) { y.cv.value - x.cv.value } else { x.cv.value - y.cv.value }
-        if !(delta - delta == 0.0) { return refusal(out, 6, out.ob0.id, fusion_observation_id(out, out.count - 1)) }
-    }
-    if !try_linear_cv(x.cv, y.cv, a, b, &!cv) {
+    // fuse_seq orders the pair with the precise operand second, so a is
+    // computed directly even when subtracting b from one would lose it.
+    var mean = a * x.cv.value + b * y.cv.value
+    if a + b == 1.0 { mean = y.cv.value + a * (x.cv.value - y.cv.value) }
+    if !(mean - mean == 0.0) { return refusal(out, 6, x.ob0.id, y.ob0.id) }
+    if !try_combine_correlated(x.cv, y.cv, a, b, mean, &!cv) {
         return refusal(out, 5, out.ob0.id, fusion_observation_id(out, out.count - 1))
     }
-    set_fused_value(out, cv)
+    set_fused_value(out, cv, out.count < x.count + y.count)
 }
 
 fn valid_operand(x: Fused) -> Fused with Mut {
@@ -323,9 +320,10 @@ fn valid_operand(x: Fused) -> Fused with Mut {
         if !(unit - unit == 0.0 && unit >= 0.0 && sens - sens == 0.0) {
             return refusal(x, 4, x.ob0.id, x.ob0.id)
         }
+        if add_square(0.0, unit * sens) < 0.0 || (unit != 0.0 && sens != 0.0 && unit * sens == 0.0) { return refusal(x, 6, x.ob0.id, x.ob0.id) }
         i = i + 1
     }
-    let v = correlated_variance(x.cv)
+    let v = add_square(0.0, uncertainty)
     if !(v - v == 0.0 && v >= 0.0 && x.cv.value - x.cv.value == 0.0) {
         return refusal(x, 6, x.ob0.id, x.ob0.id)
     }
@@ -437,6 +435,13 @@ pub fn fuse_seq(x: Fused, y: Fused) -> Fused with Mut, Div, Panic {
     let right = valid_operand(y)
     if left.status != 0 { return left }
     if right.status != 0 { return right }
+    let ux = correlated_uncertainty(x.cv)
+    let uy = correlated_uncertainty(y.cv)
+    if ux < uy || (ux == uy && x.ob0.id < y.ob0.id) { return ordered_seq(y, x) }
+    ordered_seq(x, y)
+}
+
+fn ordered_seq(x: Fused, y: Fused) -> Fused with Mut, Div, Panic {
     let common = partial_common(x, y)
     if common.count > 0 && common.count < x.count && common.count < y.count {
         return refusal(x, 2, common.id0, if common.count == 2 { common.id1 } else { common.id0 })
@@ -445,7 +450,7 @@ pub fn fuse_seq(x: Fused, y: Fused) -> Fused with Mut, Div, Panic {
     let vy = correlated_variance(y.cv)
     let c = fusion_cov(x, y)
     let scale = if vx > vy { vx } else { vy }
-    if scale == 0.0 { return refusal(x, 4, x.ob0.id, y.ob0.id) }
+    if scale == 0.0 { return refusal(x, 4, y.ob0.id, x.ob0.id) }
     let u = vx / scale
     let v = vy / scale
     let s = c / scale
@@ -796,7 +801,7 @@ fn difference_dot(left_child: Fused, left_parent: Fused, right_child: Fused, rig
 
 // QR form of the difference solve.  The rows are explicit source-amplitude
 // and observation-residual components, so no D'D Gram matrix is formed.
-fn solve_differences_qr(rows: [f64; 80], rhs: [f64; 20], row_count: i64, n: i64) -> DifferenceSolution with Mut, Div, Panic {
+fn solve_differences_qr(rows: [f64; 80], rhs: [f64; 20], deltas: [f64; 4], row_count: i64, n: i64) -> DifferenceSolution with Mut, Div, Panic {
     var out = DifferenceSolution { weights: [0.0; 4], residual_variance: 0.0, status: 6, offending: 0, other: 1 }
     var a = rows
     var b = rhs
@@ -810,17 +815,10 @@ fn solve_differences_qr(rows: [f64; 80], rhs: [f64; 20], row_count: i64, n: i64)
         var best_norm = 0.0
         var r = i
         while r < row_count {
-            let rhs_square = b[r] * b[r]
-            if !(rhs_square - rhs_square == 0.0 && rhs_square >= 0.0) { return out }
-            var norm = rhs_square
+            var norm = add_square(0.0, b[r])
             var c = 0
-            while c < n {
-                let square = a[4*r+c] * a[4*r+c]
-                if !(square - square == 0.0 && square >= 0.0) { return out }
-                norm = norm + square
-                if !(norm - norm == 0.0) { return out }
-                c = c + 1
-            }
+            while c < n { norm = add_square(norm, a[4*r+c]); c = c + 1 }
+            if norm < 0.0 { return out }
             if norm > best_norm { best_norm = norm; best = r }
             r = r + 1
         }
@@ -843,13 +841,8 @@ fn solve_differences_qr(rows: [f64; 80], rhs: [f64; 20], row_count: i64, n: i64)
     while c < n {
         var norm = 0.0
         i = 0
-        while i < row_count {
-            let square = a[4*i+c] * a[4*i+c]
-            if !(square - square == 0.0 && square >= 0.0) { return out }
-            norm = norm + square
-            if !(norm - norm == 0.0) { return out }
-            i = i + 1
-        }
+        while i < row_count { norm = add_square(norm, a[4*i+c]); i = i + 1 }
+        if norm < 0.0 { return out }
         norm = sqrt(norm)
         if norm > 0.0 { column_scale[c] = norm }
         c = c + 1
@@ -876,28 +869,14 @@ fn solve_differences_qr(rows: [f64; 80], rhs: [f64; 20], row_count: i64, n: i64)
         while c < n {
             var norm = 0.0
             i = rank
-            while i < row_count {
-                let square = a[4*i+c] * a[4*i+c]
-                if !(square - square == 0.0 && square >= 0.0) { out.offending = rank; out.other = c; return out }
-                norm = norm + square
-                if !(norm - norm == 0.0) { out.offending = rank; out.other = c; return out }
-                i = i + 1
-            }
+            while i < row_count { norm = add_square(norm, a[4*i+c]); i = i + 1 }
+            if norm < 0.0 { return out }
             if norm > pivot_norm { pivot_norm = norm; pivot = c }
             c = c + 1
         }
         pivot_norm = sqrt(pivot_norm)
         if !(pivot_norm - pivot_norm == 0.0) { out.offending = rank; out.other = rank; return out }
-        if pivot_norm <= rank_bound {
-            var represented_nonzero = false
-            i = rank
-            while i < row_count {
-                if a[4*i+pivot] != 0.0 { represented_nonzero = true }
-                i = i + 1
-            }
-            if represented_nonzero { out.offending = rank; out.other = rank; return out }
-            break
-        }
+        if pivot_norm <= rank_bound { break }
         if pivot != rank {
             i = 0
             while i < row_count {
@@ -910,28 +889,12 @@ fn solve_differences_qr(rows: [f64; 80], rhs: [f64; 20], row_count: i64, n: i64)
             permutation[rank] = permutation[pivot]
             permutation[pivot] = tmp_perm
         }
-        var column_norm = 0.0
-        i = rank
-        while i < row_count {
-            let square = a[4*i+rank] * a[4*i+rank]
-            if !(square - square == 0.0 && square >= 0.0) { out.offending = rank; out.other = rank; return out }
-            column_norm = column_norm + square
-            if !(column_norm - column_norm == 0.0) { out.offending = rank; out.other = rank; return out }
-            i = i + 1
-        }
-        column_norm = sqrt(column_norm)
         let sign = if a[4*rank+rank] < 0.0 { 0.0 - 1.0 } else { 1.0 }
-        let alpha = sign * column_norm
+        let alpha = sign * pivot_norm
         a[4*rank+rank] = a[4*rank+rank] + alpha
         var vtv = 0.0
         i = rank
-        while i < row_count {
-            let square = a[4*i+rank] * a[4*i+rank]
-            if !(square - square == 0.0 && square >= 0.0) { out.offending = rank; out.other = rank; return out }
-            vtv = vtv + square
-            if !(vtv - vtv == 0.0) { out.offending = rank; out.other = rank; return out }
-            i = i + 1
-        }
+        while i < row_count { vtv = add_square(vtv, a[4*i+rank]); i = i + 1 }
         if !(vtv > 0.0) { out.offending = rank; out.other = rank; return out }
         c = rank + 1
         while c < n {
@@ -954,6 +917,34 @@ fn solve_differences_qr(rows: [f64; 80], rhs: [f64; 20], row_count: i64, n: i64)
         while i < row_count { a[4*i+rank] = 0.0; i = i + 1 }
         rank = rank + 1
     }
+    // A mean is unique iff the scaled value differences lie in the row
+    // space of R. Solve R11' y = delta1, then test every remaining column
+    // against R12' y. Exact zero edges get equal weights below instead.
+    if rank < n {
+        var y: [f64; 4] = [0.0; 4]
+        c = 0
+        while c < n {
+            let edge = permutation[c]
+            var mismatch = deltas[edge] / column_scale[edge]
+            var magnitude = fusion_abs(mismatch)
+            i = 0
+            while i < rank && i < c {
+                let term = a[4*i+c] * y[i]
+                mismatch = mismatch - term
+                magnitude = magnitude + fusion_abs(term)
+                i = i + 1
+            }
+            if c < rank {
+                y[c] = mismatch / a[4*c+c]
+            } else {
+                // Difference, scaling, triangular solve and dot product
+                // add at most 4*rank+2 roundings to the QR error budget.
+                let bound = (gamma + (4.0 * (rank as f64) + 2.0) * unit_roundoff) * magnitude
+                if !(fusion_abs(mismatch) <= bound) { out.offending = edge; out.other = permutation[0]; return out }
+            }
+            c = c + 1
+        }
+    }
     var z: [f64; 4] = [0.0; 4]
     i = rank - 1
     while i >= 0 {
@@ -972,13 +963,8 @@ fn solve_differences_qr(rows: [f64; 80], rhs: [f64; 20], row_count: i64, n: i64)
     }
     var residual = 0.0
     i = rank
-    while i < row_count {
-        let square = b[i] * b[i]
-        if !(square - square == 0.0 && square >= 0.0) { out.offending = i; out.other = i; return out }
-        residual = residual + square
-        if !(residual - residual == 0.0) { out.offending = i; out.other = i; return out }
-        i = i + 1
-    }
+    while i < row_count { residual = add_square(residual, b[i]); i = i + 1 }
+    if residual < 0.0 { return out }
     out.residual_variance = residual
     out.status = 0
     out
@@ -1085,7 +1071,7 @@ fn correct_overlap(automatic: bool, node: i64, x: Fused, y: Fused, common: Fused
     if !try_linear_cv(x.cv, y.cv, a, b, &!ab) || !try_linear_cv(ab, common.cv, 1.0, c, &!cv) {
         return refusal(out, 5, out.ob0.id, fusion_observation_id(out, out.count - 1))
     }
-    set_fused_value(out, cv)
+    set_fused_value(out, cv, true)
 }
 
 pub fn fuse_seq_overlap_at(node: i64, x: Fused, y: Fused, common: Fused) -> Fused with Mut, Div, Panic {
@@ -1156,22 +1142,7 @@ pub fn fuse_joint(n: i64, a: Fused, b: Fused, c: Fused, d: Fused) -> Fused with 
     // Choose a deterministic root and a minimum-spanning tree in the explicit
     // difference norm. This is a derived pivot rule: close readings remain a
     // direct edge even when both are far from the root.
-    var root_index = 0
-    var root_axis = unpack_axis(union, joint_axis_at(union, 0))
-    var root_u = correlated_uncertainty(root_axis.cv)
-    var root_id = root_axis.ob0.id
-    i = 1
-    while i < union.axes {
-        let candidate = unpack_axis(union, joint_axis_at(union, i))
-        let candidate_u = correlated_uncertainty(candidate.cv)
-        let candidate_id = candidate.ob0.id
-        if candidate_u < root_u || (candidate_u == root_u && candidate_id < root_id) {
-            root_index = i
-            root_u = candidate_u
-            root_id = candidate_id
-        }
-        i = i + 1
-    }
+    let root_index = 0
     let reference = unpack_axis(union, joint_axis_at(union, root_index))
     let differences = union.axes - 1
     var selected: [i64; 4] = [0; 4]
@@ -1251,9 +1222,20 @@ pub fn fuse_joint(n: i64, a: Fused, b: Fused, c: Fused, d: Fused) -> Fused with 
         row_count = row_count + 1
         i = i + 1
     }
+    // Residual rows also need a canonical order when norms tie.
+    var slots: [i64; 4] = [0, 1, 2, 3]
     i = 0
     while i < union.count {
-        let ob = observation_at(union, i)
+        var j = i + 1
+        while j < union.count {
+            if fusion_observation_id(union, slots[j]) < fusion_observation_id(union, slots[i]) {
+                let tmp = slots[i]
+                slots[i] = slots[j]
+                slots[j] = tmp
+            }
+            j = j + 1
+        }
+        let ob = observation_at(union, slots[i])
         let sd = sqrt(correlated_residual_variance(ob.reading))
         var edge = 0
         while edge < edges {
@@ -1267,21 +1249,20 @@ pub fn fuse_joint(n: i64, a: Fused, b: Fused, c: Fused, d: Fused) -> Fused with 
         i = i + 1
     }
     var edge_norms: [f64; 4] = [0.0; 4]
+    var deltas: [f64; 4] = [0.0; 4]
     i = 0
     while i < edges {
         var norm = 0.0
         var row = 0
-        while row < row_count {
-            let square = rows[4*row+i] * rows[4*row+i]
-            if !(square - square == 0.0 && square >= 0.0) { return refusal(union, 6, union.ob0.id, union.ob0.id) }
-            norm = norm + square
-            if !(norm - norm == 0.0) { return refusal(union, 6, union.ob0.id, union.ob0.id) }
-            row = row + 1
-        }
+        while row < row_count { norm = add_square(norm, rows[4*row+i]); row = row + 1 }
+        if norm < 0.0 { return refusal(union, 6, union.ob0.id, union.ob0.id) }
         edge_norms[i] = norm
+        if norm > 0.0 {
+            deltas[i] = (joint_axis_at(union, children[i])).cv.value - (joint_axis_at(union, parents[i])).cv.value
+        }
         i = i + 1
     }
-    let sol = solve_differences_qr(rows, row_rhs, row_count, edges)
+    let sol = solve_differences_qr(rows, row_rhs, deltas, row_count, edges)
     if sol.status != 0 {
         let x = unpack_axis(union, joint_axis_at(union, children[sol.offending]))
         let y = unpack_axis(union, joint_axis_at(union, children[sol.other]))
@@ -1440,7 +1421,6 @@ pub fn fuse_joint(n: i64, a: Fused, b: Fused, c: Fused, d: Fused) -> Fused with 
     // Reconstruct source amplitudes from the reference plus the small
     // differences, rather than summing nearly equal weighted amplitudes.
     var k = 0
-    var pruned_source_variance = 0.0
     while k < sources {
         amplitudes[k] = source_amplitude(reference.cv, ids[k])
         var sum_abs = fusion_abs(amplitudes[k])
@@ -1455,17 +1435,7 @@ pub fn fuse_joint(n: i64, a: Fused, b: Fused, c: Fused, d: Fused) -> Fused with 
             edge_terms = edge_terms + 1
             i = i + 1
         }
-        if amplitudes[k] != 0.0 && fusion_abs(amplitudes[k]) <= reconstruction_roundoff_bound(sum_abs, edge_terms) {
-            let pruned_square = amplitudes[k] * amplitudes[k]
-            if !(pruned_square - pruned_square == 0.0 && pruned_square >= 0.0) {
-                return refusal(out, 6, ids[k], out.ob0.id)
-            }
-            pruned_source_variance = pruned_source_variance + pruned_square
-            if !(pruned_source_variance - pruned_source_variance == 0.0) {
-                return refusal(out, 6, ids[k], out.ob0.id)
-            }
-            amplitudes[k] = 0.0
-        }
+        if fusion_abs(amplitudes[k]) <= reconstruction_roundoff_bound(sum_abs, edge_terms) { amplitudes[k] = 0.0 }
         k = k + 1
     }
     var cv = correlated_independent(mean, 0.0, confidence)
@@ -1488,27 +1458,21 @@ pub fn fuse_joint(n: i64, a: Fused, b: Fused, c: Fused, d: Fused) -> Fused with 
     var source_variance = 0.0
     i = 0
     while i < sources {
-        let square = amplitudes[i] * amplitudes[i]
-        if !(square - square == 0.0 && square >= 0.0) { return refusal(out, 6, out.ob0.id, out.ob0.id) }
-        source_variance = source_variance + square
-        if !(source_variance - source_variance == 0.0) { return refusal(out, 6, out.ob0.id, out.ob0.id) }
+        source_variance = add_square(source_variance, amplitudes[i])
         i = i + 1
     }
-    if !(sol.residual_variance - sol.residual_variance == 0.0 && sol.residual_variance >= 0.0) {
-        return refusal(out, 6, out.ob0.id, out.ob0.id)
-    }
-    // A pruned positive source is represented in this residual because the
-    // stored source variance excludes it: stored sources plus this tail still
-    // equal the QR tail.
+    if source_variance < 0.0 { return refusal(out, 6, out.ob0.id, out.ob0.id) }
     var residual_variance = sol.residual_variance - source_variance
-    if !(residual_variance - residual_variance == 0.0 && residual_variance >= 0.0) {
-        return refusal(out, 6, out.ob0.id, out.ob0.id)
+    if residual_variance < 0.0 {
+        // The two evaluations may round in opposite directions. Accept
+        // only an excess within the relative uncertainty contract.
+        if source_variance > sol.residual_variance * 1.000002 { return refusal(out, 6, out.ob0.id, out.ob0.id) }
+        residual_variance = 0.0
     }
     cv = correlated_set_residual(cv, residual_variance)
-    set_fused_value(out, cv)
+    set_fused_value(out, cv, false)
 }
 
 pub fn fuse_joint2(a: Fused, b: Fused) -> Fused with Mut, Div, Panic { fuse_joint(2, a, b, b, b) }
 pub fn fuse_joint3(a: Fused, b: Fused, c: Fused) -> Fused with Mut, Div, Panic { fuse_joint(3, a, b, c, c) }
 pub fn fuse_joint4(a: Fused, b: Fused, c: Fused, d: Fused) -> Fused with Mut, Div, Panic { fuse_joint(4, a, b, c, d) }
-
