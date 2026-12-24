@@ -642,7 +642,7 @@ fn select_unary(which: i64) -> fn(i64) -> i64 with Mut, Panic, Div {
     else { double }
 }
 
-fn select_binary(which: i64) -> fn(i64, i64) -> (i64, i64) with Mut, Panic, Div {
+fn select_binary(which: i64) -> fn(i64, i64) -> i64 with Mut, Panic, Div {
     if which == 0 { add }
     else { sub }
 }
