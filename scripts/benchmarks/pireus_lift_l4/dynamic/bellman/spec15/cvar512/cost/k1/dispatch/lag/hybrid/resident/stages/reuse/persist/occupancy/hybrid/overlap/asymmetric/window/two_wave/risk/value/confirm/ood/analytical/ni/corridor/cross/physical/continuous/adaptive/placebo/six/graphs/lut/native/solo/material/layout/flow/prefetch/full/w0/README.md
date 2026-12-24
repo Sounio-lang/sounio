@@ -1,6 +1,7 @@
 # GP2 native W0 on five fresh L4 panels
 
-Apply w0.patch to benchmarks/gpu/gp2_full_l4.sio via build.sh.
+build.sh uses the frozen benchmarks/gpu/gp2_w0_l4.sio directly.
+The original w0.patch remains available for comparison with gp2_full_l4.sio.
 The native Sounio host captures six kernels, carries the prior route
 in four bytes, initializes it to B at each sequence boundary and
 checks that width and score stay zero. The CPU oracle still uses the

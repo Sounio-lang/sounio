@@ -1,5 +1,7 @@
 # Symmetric integer lifting on NVIDIA L4
 
+[GP2 performance reference on L4](../../../benchmarks/gpu/GP2.md) · native W0 without Value prediction.
+
 The fixed Round-2 schedule compiles as two direct literal calls to the Madaros
 CPU primitive and as two sm_89 PTX kernels. The PTX emitter specializes those
 plans and keeps the doubled A coordinates and the changing B coordinate in
