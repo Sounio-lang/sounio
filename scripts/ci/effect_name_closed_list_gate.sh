@@ -664,6 +664,7 @@ if mode == "selftest":
     # so the test is not vacuously green.
     old_raw = extract_with_names(old.read_text(encoding="utf-8"))
     positive_hits = extract_with_names(positive.read_text(encoding="utf-8"))
+    nested_hits = extract_with_names("with IO(\nwith Mut\n), Alloc")
 
     comment_ok = comment_hits == [(3, "IO")]
     string_ok = string_hits == [(1, "IO")]
@@ -687,7 +688,8 @@ if mode == "selftest":
     fx_old_ok = skip_path(fx_old_rel)
 
     checks = [
-        ("positive_io_not_accused", positive_ok and fx_pos_ok),
+        ("positive_io_not_accused", positive_ok and fx_pos_ok
+         and nested_hits == [(1, "IO"), (3, "Alloc"), (2, "Mut")]),
         ("negative_comment_a_the_ignored", comment_ok and fx_comment_ok),
         ("negative_string_ignored", string_ok and fx_string_ok),
         ("negative_sio_old_ignored", old_skipped and old_would_have_counted and fx_old_ok),
