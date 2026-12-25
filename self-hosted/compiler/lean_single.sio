@@ -19940,6 +19940,38 @@ fn compile_value_loop_x86() with IO, Mut, Panic, Div {
     VALUE_LOOP_HASH = outer_hash
 }
 
+// An untyped integer literal may be narrowed in a byte-array context.
+// Validate the whole expression before compacting its fresh qword slots.
+// Forward copy is safe because every destination precedes the next source.
+fn contextual_byte_array_x86(t: i64, ty: i64, h: i64) with Mut, Panic, Div {
+    if ty != 8 || EXPR_TY != 8 || arr_hash_esiz(h) != 1 || arr_hash_esiz(EXPR_TY_HASH) != 8 { return }
+    let n = arr_hash_alen(h)
+    if n <= 0 || arr_hash_alen(EXPR_TY_HASH) != n || TK[t as usize] != 41 || TK[(EP - 1) as usize] != 42 { return }
+    var j = t + 1
+    var count: i64 = 0
+    while j < EP - 1 {
+        let neg = TK[j as usize] == 18
+        if neg { j = j + 1 }
+        if TK[j as usize] != 4 || TV[j as usize] < 0 || TV[j as usize] > 128 || (!neg && TV[j as usize] == 128) { return }
+        count = count + 1
+        j = j + 1
+        if TK[j as usize] == 27 && count == 1 && j + 2 == EP - 1 && TK[(j + 1) as usize] == 4 {
+            count = TV[(j + 1) as usize]
+            break
+        }
+        if TK[j as usize] == 28 { j = j + 1 } else if j != EP - 1 { return }
+    }
+    if count != n { return }
+    em(0x31); em(0xc9)
+    let again = CL
+    em(0x8a); em(0x14); em(0xc8)
+    em(0x88); em(0x14); em(0x08)
+    em(0x48); em(0xff); em(0xc1)
+    em(0x48); em(0x81); em(0xf9); em32(n)
+    em(0x75); em((again - CL - 1) & 255)
+    EXPR_TY_HASH = h
+}
+
 fn compile_primary() with IO, Mut, Panic, Div {
     if tc_reject_rust_macro_at(EP) { }
     LAST_EXPR_IS_CLOSURE = 0
@@ -25009,6 +25041,7 @@ fn compile_primary() with IO, Mut, Panic, Div {
             let csh_ok = csh_base + 1120 <= 140000
             if csh_ok { CALL_SH_TOP = csh_base + 1120 }
             while TK[EP as usize] != 7 && TK[EP as usize] != 0 {
+                let arg_begin = EP
                 compile_or()
                 if argc < 16 { fsh_cr[argc as usize] = fsh_expr_agg() }
                 if csh_ok && argc < 16 { call_sh_capture(csh_base + argc * 70) }
@@ -25047,6 +25080,7 @@ fn compile_primary() with IO, Mut, Panic, Div {
                     SCAN_TY = 0
                     SCAN_TY_HASH = 0
                 }
+                contextual_byte_array_x86(arg_begin, SCAN_TY, SCAN_TY_HASH)
                 if FSH_ACTIVE != 0 && fi >= 0 && argc < 16 { fsh_ch[argc as usize] = fsh_param_struct_hash(SCAN_TY, SCAN_TY_HASH) }
                 if (SCAN_TY == 0 || SCAN_TY == 2) && unit_call_arg_mismatch(SCAN_TY_HASH, EXPR_UNIT, EXPR_UNIT_DIM) {
                     tc_linear_violation(call_tok, "unit mismatch in call argument")
@@ -34389,6 +34423,7 @@ fn compile_stmt() with IO, Mut, Panic, Div {
                 lean_uninit_set_zero_expr(decl_ty, decl_ty_hash)
             } else {
                 compile_or()
+                contextual_byte_array_x86(init_tok, decl_ty, decl_ty_hash)
             }
             if decl_ty == 13 && (EXPR_TY == 2 || EXPR_IS_F64 == 1) {
                 emit_widen_f64_to_f128_x86()
