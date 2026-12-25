@@ -353,10 +353,13 @@ let item st =
     advance st;
     let b = name st in
     p st "{";
-    let ms = ref [meth st] in
-    while peek st = P ";" do advance st; ms := meth st :: !ms done;
-    p st "}";
-    Bound (b, List.rev !ms)
+    if b = "Precise" && peek st = P "}" then (advance st; Bound (b, []))
+    else begin
+      let ms = ref [meth st] in
+      while peek st = P ";" do advance st; ms := meth st :: !ms done;
+      p st "}";
+      Bound (b, List.rev !ms)
+    end
   | ID "impl" ->
     advance st;
     let b = name st in
