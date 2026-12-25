@@ -9271,53 +9271,227 @@ fn rev_inverse_name(t: i64) with Mut, Panic, Div {
     TE[(REV_OUT - 1) as usize] = SRC_LEN
 }
 
+fn rev_ident(t: i64, name: string) with Mut, Panic, Div {
+    let at = SRC_LEN
+    append_src_lit(name)
+    rev_put(t, 3)
+    TS[(REV_OUT - 1) as usize] = at
+    TE[(REV_OUT - 1) as usize] = SRC_LEN
+}
+
+fn rev_integer(t: i64, v: i64) with Mut, Panic {
+    rev_put(t, 4)
+    TV[(REV_OUT - 1) as usize] = v
+}
+
+fn rev_line(t: i64, stop: i64) -> i64 with Mut, Panic {
+    var i = t
+    while i < stop && TL[i as usize] == TL[t as usize] && TK[i as usize] != 27 { i = i + 1 }
+    i
+}
+
+fn rev_scalar_helper(t: i64) -> bool with Mut, Panic {
+    if token_is_ident_text(t, "qlift_rn") { return true }
+    var j: i64 = 0
+    while j < TC - 1 {
+        if TK[j as usize] == 1 && tok_text_same(j + 1, t) {
+            j = j + 2
+            while j < TC && TK[j as usize] != 8 {
+                if TK[j as usize] == 44 || TK[j as usize] == 19 { return false }
+                if token_is_ident_text(j, "with") {
+                    return token_is_ident_text(j + 1, "Div") && TK[(j + 2) as usize] == 8
+                }
+                j = j + 1
+            }
+            return j < TC
+        }
+        j = j + 1
+    }
+    false
+}
+
+// Expand local constants at their use. Reject a read of a lane changed
+// since definition, or of the destination of this shear.
+fn rev_delta(first: i64, start: i64, end: i64, state: i64, changed: i64, depth: i64) with IO, Mut, Panic, Div {
+    if depth > 32 { tc_error_hard(start, "reversible expression nesting limit"); return }
+    var i = start
+    while i < end {
+        if TK[i as usize] == 16 || TK[i as usize] >= 900 { tc_error_hard(i, "assignment in reversible delta"); return }
+        if TK[i as usize] == 3 {
+            if tok_text_same(i, state) {
+                let lane = TV[(i + 2) as usize]
+                if TK[(i + 1) as usize] != 41 || TK[(i + 2) as usize] != 4 || TK[(i + 3) as usize] != 42 || lane >= 64 || (changed & (1 << lane)) != 0 {
+                    tc_coded_error(i, 356, "reversible delta must be independent of its target lane"); return
+                }
+            } else if TK[(i + 1) as usize] == 6 {
+                if !rev_scalar_helper(i) { tc_error_hard(i, "unproved side effect in reversible delta"); return }
+            } else {
+                var j = start - 1
+                var mask = changed
+                var expanded = false
+                while j >= first {
+                    if TK[j as usize] == 11 && tok_text_same(j + 1, i) && TK[(j + 2) as usize] == 16 {
+                        rev_put(i, 6)
+                        rev_delta(first, j + 3, rev_line(j, start), state, mask, depth + 1)
+                        rev_put(i, 7)
+                        expanded = true
+                        break
+                    }
+                    if TK[j as usize] >= 900 && j >= first + 4 { mask = mask | (1 << TV[(j - 2) as usize]) }
+                    j = j - 1
+                }
+                if expanded { i = i + 1; continue }
+            }
+        }
+        rev_put(i, TK[i as usize])
+        i = i + 1
+    }
+}
+
+fn rev_loop(first: i64, end: i64, state: i64, backward: bool) with IO, Mut, Panic, Div {
+    let lo = TV[(first + 3) as usize]
+    let hi = TV[(first + 5) as usize]
+    if TK[(first + 3) as usize] != 4 || TK[(first + 5) as usize] != 4 || TK[(first + 6) as usize] != 8 || hi > 64 || hi < lo {
+        tc_error_hard(first, "expected bounded reversible range"); return
+    }
+    var v = lo
+    while v < hi {
+        let k = if backward { hi - 1 - (v - lo) } else { v }
+        let save = REV_OUT
+        var q = first + 7
+        while q < end - 1 {
+            if tok_text_same(q, state) && TK[(q + 1) as usize] == 41 && TK[(q + 2) as usize] == 4 && TK[(q + 3) as usize] == 19 && tok_text_same(q + 4, first + 1) {
+                var idx = TV[(q + 2) as usize] * k
+                rev_range(q, q + 2)
+                q = q + 5
+                if TK[q as usize] == 17 && TK[(q + 1) as usize] == 4 { idx = idx + TV[(q + 1) as usize]; q = q + 2 }
+                rev_integer(q - 1, idx)
+            } else {
+                if tok_text_same(q, first + 1) { rev_integer(q, k) } else { rev_put(q, TK[q as usize]) }
+                q = q + 1
+            }
+        }
+        let tmp = REV_OUT
+        rev_shear_body(save, tmp, state, backward)
+        var out = save
+        q = tmp
+        while q < REV_OUT { tok_copy(out, q); q = q + 1; out = out + 1 }
+        REV_OUT = out
+        v = v + 1
+    }
+}
+
 fn rev_shear_body(first: i64, end: i64, state: i64, backward: bool) with IO, Mut, Panic, Div {
-    var p = first
-    while p < end {
-        var a = p
-        var b = p + 1
-        if backward {
-            b = end - (p - first)
-            a = b - 1
-            while a > first && TL[(a - 1) as usize] == TL[a as usize] { a = a - 1 }
-        } else {
-            while b < end && TL[b as usize] == TL[a as usize] { b = b + 1 }
+    if first >= end { return }
+    if token_is_ident_text(first, "swap") {
+        if end - first != 16 || TK[(first + 5) as usize] != 19 || TK[(first + 12) as usize] != 19 || tok_text_same(first + 6, first + 13) { tc_error_hard(first, "expected disjoint reversible swap"); return }
+        rev_ident(first, "__rev_swap")
+        rev_put(first, 6); rev_put(first + 6, 3); rev_put(first, 28); rev_put(first + 13, 3); rev_put(first, 7)
+        return
+    }
+    if TK[first as usize] == 13 {
+        var open = first + 1
+        while open < end && TK[open as usize] != 8 { open = open + 1 }
+        let close = find_matching_body_close(open)
+        let other = close + 2
+        let last = find_matching_body_close(other)
+        if last + 4 >= end || TK[(close + 1) as usize] != 14 || !token_is_ident_text(last + 1, "ensure") || end - last - 4 != open - first - 1 {
+            tc_coded_error(first, 357, "expected reversible ensure guard"); return
         }
-        if b - a < 7 || !tok_text_same(a, state) || TK[(a + 1) as usize] != 41
-            || TK[(a + 2) as usize] != 4 || TK[(a + 3) as usize] != 42 || TK[(a + 5) as usize] != 16 {
-            tc_error_hard(a, "unsupported reversible update: expected a constant-lane shear")
-            return
-        }
-        var op = TK[(a + 4) as usize] - 900
-        if op != 17 && op != 18 && op != 56 {
-            tc_error_hard(a, "expected a reversible addition, subtraction or xor")
-            return
-        }
-        var r = a + 6
-        while r < b {
-            if TK[r as usize] == 3 && tok_text_same(r, state) {
-                if r + 3 >= b || TK[(r + 1) as usize] != 41 || TK[(r + 2) as usize] != 4
-                    || TK[(r + 3) as usize] != 42 || TV[(r + 2) as usize] == TV[(a + 2) as usize] {
-                    tc_error_hard(r, "reversible delta must be independent of its target lane")
-                    return
+        var g = first + 1
+        while g < open {
+            if !tok_text_same(g, last + 3 + g - first - 1) { tc_error_hard(g, "unproved reversible branch guard"); return }
+            if tok_text_same(g, state) {
+                var r = open
+                while r < last {
+                    if TK[r as usize] >= 900 && TV[(r - 2) as usize] == TV[(g + 2) as usize] { tc_error_hard(g, "branch changes its guard"); return }
+                    r = r + 1
                 }
             }
-            if TK[r as usize] == 16 || TK[r as usize] >= 900 || (TK[r as usize] == 3 && TK[(r + 1) as usize] == 6) {
-                tc_error_hard(r, "unproved side effect in reversible delta")
-                return
-            }
-            r = r + 1
+            g = g + 1
         }
-        if backward && op != 56 { op = 35 - op }
-        rev_range(a, a + 4)
-        rev_put(a + 5, 16)
-        rev_range(a, a + 4)
-        rev_put(a + 4, op)
-        rev_put(a + 5, 6)
-        rev_range(a + 6, b)
-        rev_put(b - 1, 7)
-        p = p + (b - a)
+        rev_range(first, open + 1)
+        rev_shear_body(open + 1, close, state, backward)
+        rev_range(close, other + 1)
+        rev_shear_body(other + 1, last, state, backward)
+        rev_put(last, 9)
+        return
     }
+    var starts: [i64; 512] = [0; 512]
+    var stops: [i64; 512] = [0; 512]
+    var n: i64 = 0
+    var p = first
+    while p < end {
+        if TK[p as usize] == 27 { p = p + 1; continue }
+        if n >= 512 { tc_error_hard(p, "reversible schedule capacity"); return }
+        starts[n as usize] = p
+        if TK[p as usize] == 54 { p = find_matching_body_close(p + 6) + 1 }
+        else { p = rev_line(p, end) }
+        stops[n as usize] = p
+        n = n + 1
+    }
+    p = 0
+    while p < n {
+        let idx = if backward { n - p - 1 } else { p }
+        let a = starts[idx as usize]
+        let b = stops[idx as usize]
+        p = p + 1
+        if TK[a as usize] == 54 { rev_loop(a, b, state, backward); continue }
+        if TK[a as usize] == 11 {
+            if TK[(a + 2) as usize] != 16 { tc_error_hard(a, "expected immutable reversible delta"); return }
+            let before = REV_OUT
+            rev_delta(first, a + 3, b, state, 0, 0)
+            REV_OUT = before
+            continue
+        }
+        if b - a < 7 || !tok_text_same(a, state) || TK[(a + 1) as usize] != 41 || TK[(a + 2) as usize] != 4 || TK[(a + 3) as usize] != 42 || TK[(a + 5) as usize] != 16 {
+            tc_coded_error(a, if TK[a as usize] == 19 { 358 } else { 355 }, "expected a constant-lane shear"); return
+        }
+        var op = TK[(a + 4) as usize] - 900
+        if op != 17 && op != 18 && op != 56 { tc_error_hard(a, "expected reversible addition, subtraction or xor"); return }
+        if backward && op != 56 { op = 35 - op }
+        rev_range(a, a + 4); rev_put(a + 5, 16); rev_range(a, a + 4); rev_put(a + 4, op); rev_put(a + 5, 6)
+        rev_delta(first, a + 6, b, state, 1 << TV[(a + 2) as usize], 0)
+        rev_put(b - 1, 7)
+    }
+}
+// Rewind a suffix and replay its replacement. Repeat with the streams
+// exchanged after the probe so the caller retains the observed state.
+fn rev_counterfactual(p: i64) -> i64 with Mut, Panic, Div, IO {
+    if p + 34 >= TC || TK[(p + 4) as usize] != 8 || TK[(p + 34) as usize] != 9 || !token_is_ident_text(p + 5, "state") || !token_is_ident_text(p + 11, "step") || !token_is_ident_text(p + 15, "observed") || !token_is_ident_text(p + 19, "intervention") || !token_is_ident_text(p + 23, "from") || !token_is_ident_text(p + 27, "horizon") || !token_is_ident_text(p + 31, "probe") {
+        tc_error_hard(p, "invalid counterfactual schedule"); return TC
+    }
+    var field: i64 = 5
+    while field <= 31 {
+        let width = if field == 5 { 6 } else { 4 }
+        if TK[(p + field + 1) as usize] != 43 || (field < 31 && TK[(p + field + width - 1) as usize] != 28) {
+            tc_error_hard(p + field, "invalid counterfactual field"); return TC
+        }
+        field = field + width
+    }
+    if TK[(p + 7) as usize] != 44 || TK[(p + 8) as usize] != 32 { tc_error_hard(p, "expected mutable counterfactual state"); return TC }
+    rev_put(p, 12); rev_ident(p, "$cf_t"); rev_put(p, 16); rev_range(p + 29, p + 30); rev_put(p, 27)
+    var phase: i64 = 0
+    while phase < 4 {
+        let back = phase % 2 == 0
+        let data = if phase == 0 || phase == 3 { p + 17 } else { p + 21 }
+        let bound = if back { p + 25 } else { p + 29 }
+        rev_put(p, 15); rev_ident(p, "$cf_t")
+        rev_put(p, if back { 24 } else { 23 }); rev_range(bound, bound + 1); rev_put(p, 8)
+        if back {
+            rev_ident(p, "$cf_t"); rev_put(p, 16); rev_ident(p, "$cf_t"); rev_put(p, 18); rev_integer(p, 1); rev_put(p, 27)
+            rev_inverse_name(p + 13)
+        } else { rev_put(p + 13, 3) }
+        rev_put(p + 13, 6); rev_range(p + 7, p + 10); rev_put(p, 28); rev_put(data, 3)
+        rev_put(p, 41); rev_ident(p, "$cf_t"); rev_put(p, 42); rev_put(p, 28); rev_ident(p, "$cf_t"); rev_put(p, 7); rev_put(p, 27)
+        if !back { rev_ident(p, "$cf_t"); rev_put(p, 16); rev_ident(p, "$cf_t"); rev_put(p, 17); rev_integer(p, 1) }
+        rev_put(p, 9)
+        if phase == 1 {
+            rev_range(p, p + 3); rev_put(p + 33, 3); rev_put(p + 33, 6); rev_range(p + 7, p + 10); rev_put(p, 7); rev_put(p, 27)
+        }
+        phase = phase + 1
+    }
+    p + 35
 }
 
 fn tc_coded_error(t: i64, code: i64, msg: string) with IO, Mut, Panic {
@@ -9598,6 +9772,23 @@ fn rev_lower() with IO, Mut, Panic, Div {
     REV_OUT = TC
     var p: i64 = 0
     while p < TC {
+        if TK[p as usize] == 11 && p + 3 < TC && TK[(p + 2) as usize] == 16 && token_is_ident_text(p + 3, "counterfactual") {
+            p = rev_counterfactual(p)
+            continue
+        }
+        if token_is_ident_text(p, "seal_irrevocable") && p + 10 < TC && TK[(p + 1) as usize] == 6 && TK[(p + 2) as usize] == 44 && TK[(p + 3) as usize] == 32 && TK[(p + 4) as usize] == 6 && TK[(p + 5) as usize] == 19 && TK[(p + 7) as usize] == 7 && TK[(p + 8) as usize] == 50 && TK[(p + 10) as usize] == 7 {
+            p = p + 11
+            continue
+        }
+        if token_is_ident_text(p, "seal_irrevocable") && p + 5 < TC && TK[(p + 1) as usize] == 6 && TK[(p + 2) as usize] == 44 && TK[(p + 3) as usize] == 32 && TK[(p + 5) as usize] == 7 {
+            var q = p + 6
+            while q < TC - 5 && TK[q as usize] != 1 {
+                if (token_is_ident_text(q, "invert") && tok_text_same(q + 5, p + 4)) || (token_is_ident_text(q, "rollback_revivable") && tok_text_same(q + 4, p + 4)) { tc_coded_error(q, 359, "cannot invert sealed state"); return }
+                q = q + 1
+            }
+            p = p + 6
+            continue
+        }
         if token_is_ident_text(p, "reversible") && p + 4 < TC && TK[(p + 1) as usize] == 1 {
             var open = p + 5
             while open < TC && TK[open as usize] != 8 { open = open + 1 }
@@ -10032,6 +10223,7 @@ fn lex_all() with IO, Mut, Panic, Div {
                 LEX_ERROR_KIND = 10
             }
             var k: i64 = 3
+            if src_match(s, l, "reversible") || src_match(s, l, "seal_irrevocable") { REV_PENDING = 1 }
             if src_match(s, l, "fn") { k = 1 }
             if src_match(s, l, "return") { k = 2 }
             if src_match(s, l, "let") { k = 11 }
@@ -57955,6 +58147,12 @@ fn main() -> i64 with IO, Mut, Panic, Div, Alloc {
     if IMPORT_RESOLUTION_FAILED != 0 { return 1 }
     strip_extern_blocks()
     append_native_prelude()
+    if src_scan_contains("reversible fn") {
+        if src_scan_contains("qlift_rn(") {
+            append_src_lit("\nfn qlift_rn(x: f64, scale: i64) -> i64 { let u = x * (scale as f64) let t = u as i64 let d = u - (t as f64) if d > 0.5 || (d == 0.5 && (t & 1) == 1) { return t + 1 } if d < -0.5 || (d == -0.5 && (t & 1) == 1) { return t - 1 } t }\n")
+        }
+        if src_scan_contains("swap(") { append_src_lit("\nfn __rev_swap(a: &!f64, b: &!f64) with Mut { let old = *a; *a = *b; *b = old }\n") }
+    }
     lex_all()
     let gls_runtime = TARGET_ARCH == 0 && (has_call_token("meet") || has_call_token("meet_birge") || has_call_token("en_of") || has_call_token("birge_of") || has_call_token("neff_of") || has_call_token("contest") || has_call_token("retract"))
     let iv_runtime = TARGET_ARCH == 0 && has_call_token("knight")
