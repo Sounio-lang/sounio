@@ -1605,8 +1605,67 @@ fn fpga_resident_emit(out: &!FpgaBuf, sig: &FpgaFnSig, direction: string) with M
     fpga_buf_push_line(out, "}")
 }
 
+// The reversible statement parser consumes lines between the two outer
+// braces. Isolate that range even for a compact definition. Inner braces
+// belong to expressions and control flow and must stay where they are.
+fn fpga_resident_source(raw: string) -> string with Mut, Panic, Div, Alloc {
+    let n = str_len(raw)
+    var text = ""
+    var start: i64 = 0
+    var i: i64 = 0
+    var depth: i64 = 0
+    var quoted = false
+    while i < n {
+        let c = str_char_at(raw, i) as i64
+        if quoted {
+            if c == 92 && i + 1 < n { i = i + 1 }
+            else if c == 34 { quoted = false }
+        } else if c == 34 {
+            quoted = true
+        } else if c == 47 && i + 1 < n && str_char_at(raw, i + 1) == 47 {
+            text = str_concat(text, str_slice(raw, start, i))
+            while i < n && str_char_at(raw, i) != 10 { i = i + 1 }
+            start = i
+        } else if c == 47 && i + 1 < n && str_char_at(raw, i + 1) == 42 {
+            text = str_concat(str_concat(text, str_slice(raw, start, i)), " ")
+            var nesting: i64 = 1
+            i = i + 2
+            while i < n && nesting > 0 {
+                let b = str_char_at(raw, i) as i64
+                if b == 47 && i + 1 < n && str_char_at(raw, i + 1) == 42 {
+                    nesting = nesting + 1
+                    i = i + 1
+                } else if b == 42 && i + 1 < n && str_char_at(raw, i + 1) == 47 {
+                    nesting = nesting - 1
+                    i = i + 1
+                } else if b == 10 {
+                    text = str_concat(text, "\n")
+                }
+                i = i + 1
+            }
+            if nesting != 0 { panic("SIO_FPGA_RESIDENT_FAIL: unterminated block comment") }
+            start = i
+            i = i - 1
+        } else if c == 123 {
+            if depth == 0 {
+                text = str_concat(str_concat(text, str_slice(raw, start, i + 1)), "\n")
+                start = i + 1
+            }
+            depth = depth + 1
+        } else if c == 125 {
+            depth = depth - 1
+            if depth == 0 {
+                text = str_concat(str_concat(text, str_slice(raw, start, i)), "\n}\n")
+                start = i + 1
+            }
+        }
+        i = i + 1
+    }
+    str_concat(text, str_slice(raw, start, n))
+}
+
 pub fn fpga_emit_resident_file(input: string, output: string, inverse: bool) -> i64 with IO, Mut, Panic, Div, Alloc {
-    let src = read_file(input)
+    let src = fpga_resident_source(read_file(input))
     if fpga_src_has_spatial_contract(src) {
         println("SIO_FPGA_RESIDENT_FAIL: incompatible spatial contract")
         return 1
@@ -1618,9 +1677,18 @@ pub fn fpga_emit_resident_file(input: string, output: string, inverse: bool) -> 
         return 1
     }
     write_file(output, buf.data, buf.len)
-    if str_len(read_file(output)) != buf.len {
+    let written = read_file(output)
+    if str_len(written) != buf.len {
         println("SIO_FPGA_RESIDENT_FAIL: incomplete output")
         return 1
+    }
+    var offset: i64 = 0
+    while offset < buf.len {
+        if (str_char_at(written, offset) as i8) != buf.data[offset as usize] {
+            println("SIO_FPGA_RESIDENT_FAIL: output differs from generated kernel")
+            return 1
+        }
+        offset = offset + 1
     }
     println(str_concat("SIO_FPGA_RESIDENT_OK ", direction))
     0
