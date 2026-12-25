@@ -192,6 +192,7 @@ var CL_FNSIG_EFF: [i64; 8] = [0; 8]
 // ST[i*66+2..65] = field name hashes (up to 64 fields)
 var ST: [i64; 133120] = [0; 133120]
 // Per-struct field type metadata, indexed as si*64 + fi
+var ST_FWD_ARRAY: [i64; 131072] = [0; 131072]
 var ST_FTY: [i64; 131072] = [0; 131072]
 var ST_FHASH: [i64; 131072] = [0; 131072]
 var ST_COUNT: i64 = 0
@@ -617,6 +618,7 @@ var MEAS_KNOW_IDX:  i64 = 0
 // β⁵ covariance: per-function cache mapping Knowledge<T> variable index → (vseed, sseed) slots
 // Reusing the same slots for repeated .value accesses on the same variable enables slot-identity
 // detection in subtraction: left_vshadow == right_vshadow → Var(x−x) = 0.
+var KM_CHANNEL: [i64; 64] = [0; 64]
 var KM_CACHE_VI:    [i64; 32] = [-1; 32]
 var KM_CACHE_VS:    [i64; 32] = [-1; 32]
 var KM_CACHE_SS:    [i64; 32] = [-1; 32]
@@ -28417,6 +28419,7 @@ fn compile_postfix_tail() with IO, Mut, Panic, Div {
                     var b4_sxj: i64 = -1
                     var b4_sxs: i64 = -1
                     var km_cached: i64 = 0
+                    var km_channel = MEAS_KNOW_IDX
                     if LAST_EXPR_VAR_IDX >= 0 {
                         var ci: i64 = 0
                         while ci < KM_CACHE_COUNT {
@@ -28432,6 +28435,7 @@ fn compile_postfix_tail() with IO, Mut, Panic, Div {
                                 b4_sseed_7 = KM_CACHE_SS_7[ci as usize]
                                 b4_sxj = KM_CACHE_SXJ[ci as usize]
                                 b4_sxs = KM_CACHE_SXS[ci as usize]
+                                km_channel = KM_CHANNEL[ci as usize]
                                 km_cached = 1
                                 ci = KM_CACHE_COUNT
                             }
@@ -28512,6 +28516,7 @@ fn compile_postfix_tail() with IO, Mut, Panic, Div {
                         emit_load_var(b4_valsave)
                         // Register in cache for future reuse
                         if LAST_EXPR_VAR_IDX >= 0 && KM_CACHE_COUNT < 32 {
+                            KM_CHANNEL[KM_CACHE_COUNT as usize] = km_channel
                             KM_CACHE_VI[KM_CACHE_COUNT as usize] = LAST_EXPR_VAR_IDX
                             KM_CACHE_VS[KM_CACHE_COUNT as usize] = b4_vseed
                             KM_CACHE_SS[KM_CACHE_COUNT as usize] = b4_sseed
@@ -28552,13 +28557,12 @@ fn compile_postfix_tail() with IO, Mut, Panic, Div {
                     EXPR_HSHADOW_55 = -1; EXPR_HSHADOW_56 = -1; EXPR_HSHADOW_57 = -1
                     EXPR_HSHADOW_66 = -1; EXPR_HSHADOW_67 = -1
                     EXPR_HSHADOW_77 = -1
-                    // GTT: this .value access seeds channel (MEAS_KNOW_IDX - 1),
-                    // since MEAS_KNOW_IDX was just incremented above.  The topology
-                    // of the resulting scalar is the singleton {just-seeded channel}.
+                    // Reusing a measurement must recover its own bit even
+                    // when other measurements were read more recently.
                     // β⁹ week-4: EXPR_PARAM_USED intentionally preserved from the
                     // base variable load — the scalar still depends on the same
                     // caller parameter whose Knowledge<T> we just extracted.
-                    EXPR_CH_SET = 1 << (MEAS_KNOW_IDX - 1)
+                    EXPR_CH_SET = 1 << km_channel
                     EXPR_TY = knowledge_hash_inner_ty(base_data_hash)
                     EXPR_TY_HASH = knowledge_hash_inner_hash(base_data_hash)
                     if EXPR_TY == 2 { EXPR_IS_F64 = 1 } else { EXPR_IS_F64 = 0 }
@@ -40720,6 +40724,12 @@ fn resolve_forward_struct_types() with Mut, Panic, Div {
     while fix_si < ST_COUNT {
         var fix_fi: i64 = 0
         while fix_fi < ST[(fix_si * 130 + 1) as usize] {
+            let slot = fix_si * 128 + fix_fi
+            let forward = ST_FWD_ARRAY[slot as usize]
+            if forward != 0 && st_find(forward) >= 0 {
+                let array = ST_FHASH[slot as usize]
+                ST_FHASH[slot as usize] = arr_ty_hash_with_elem(arr_hash_alen(array), arr_hash_esiz(array), 6, forward)
+            }
             resolve_type_deep(ST_FTY[(fix_si * 128 + fix_fi) as usize], ST_FHASH[(fix_si * 128 + fix_fi) as usize])
             ST_FTY[(fix_si * 128 + fix_fi) as usize] = RESOLVE_TY
             ST_FHASH[(fix_si * 128 + fix_fi) as usize] = RESOLVE_TY_HASH
@@ -41532,6 +41542,9 @@ fn compile_all() -> i64 with IO, Mut, Panic, Div {
                             p = p + 1
                             scan_type(p)
                             if SCAN_TY == 13 { tc_error_hard(p, "f128 struct fields are not implemented") }
+                            if SCAN_TY == 8 && arr_hash_elem_ty(SCAN_TY_HASH) == 0 && TK[(p + 1) as usize] == 3 {
+                                ST_FWD_ARRAY[(si * 128 + ffi) as usize] = gl_name_hash(TS[(p + 1) as usize], TE[(p + 1) as usize])
+                            }
                             ST_FTY[(si * 128 + ffi) as usize] = SCAN_TY
                             ST_FHASH[(si * 128 + ffi) as usize] = SCAN_TY_HASH
                             p = SCAN_TY_NEXT
