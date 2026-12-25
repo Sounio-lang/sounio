@@ -35855,11 +35855,6 @@ fn compile_stmt() with IO, Mut, Panic, Div {
         // this declaration's initializer (#2817).
         if has_eq == 1 && is_arr == 1 && arr_len > 0 && TK[EP as usize] == 41 && array_init_is_repeat(EP) {
             // Local array with repeat initializer [V; N]: splat V into every slot.
-            // (Previously V was SKIPPED and the slots were always zero-filled — the
-            //  [V;N] non-zero-splat miscompile. We now mirror the already-correct
-            //  global path (emit_global_inits_x86): compile V into rax, then rep-store.
-            //  Byte-element arrays keep the zero-fill — non-zero byte splat is a
-            //  documented remaining gap, so this is no regression for them.)
             EP = EP + 1  // skip [
             let val_ep = EP                       // remember where the fill value V starts
             skip_past_matching_bracket()
@@ -35955,36 +35950,34 @@ fn compile_stmt() with IO, Mut, Panic, Div {
                 emit_store_var(ptr_slot)
                 return
             }
-            // Compute the fill value into rax. For 8-byte elements (i64/f64/ptr) splat
-            // the real V; var_add_arr emits no code and the rdi setup below does not
-            // clobber rax, so V survives into the rep-store.
-            var fill_zero: i64 = 1
-            if arr_esiz != 1 {
-                EP = val_ep
-                compile_or()
-                let v_is_f64 = EXPR_IS_F64
-                EP = after_ep
-                if v_is_f64 == 1 {
-                    em(0x66); em(0x48); em(0x0f); em(0x7e); em(0xc0)  // movq rax, xmm0
-                }
-                fill_zero = 0
+            // Evaluate V once. Its expression can allocate more locals, so
+            // retain the destination's storage before lowering it.
+            let spill = LAST_LOCAL_BSS_SPILL
+            let addr = LAST_LOCAL_BSS_ADDR
+            EP = val_ep
+            compile_or()
+            EP = after_ep
+            if EXPR_IS_F64 == 1 {
+                em(0x66); em(0x48); em(0x0f); em(0x7e); em(0xc0)  // movq rax, xmm0
             }
-            if LAST_LOCAL_BSS_SPILL != 0 {
-                em(0x48); em(0xbf); em64(LAST_LOCAL_BSS_ADDR)
+            if spill != 0 {
+                em(0x48); em(0xbf); em64(addr)
             } else {
                 em(0x48); em(0x8d); em(0xbd)  // lea rdi, [rbp + disp32]  (lowest array addr)
                 em32(0 - (base + nslots - 1) * 8)
             }
-            if fill_zero == 1 {
-                em(0x48); em(0x31); em(0xc0)  // xor rax, rax (byte-array path: zero-fill)
+            if arr_esiz == 1 {
+                em(0xb9); em32(arr_len)
+                em(0xf3); em(0xaa)  // rep stosb, including a partial final word
+            } else {
+                em(0xb9); em32(nslots)
+                em(0xf3); em(0x48); em(0xab)
             }
-            em(0xb9); em32(nslots)         // mov ecx, nslots (zero-extends to rcx)
-            em(0xf3); em(0x48); em(0xab)  // rep stosq (splats rax across all slots)
             // Store lea (pointer to array start) in ptr_slot
             // Array slots are base..base+nslots-1, addresses [rbp-base*8]..[rbp-(base+nslots-1)*8]
             // Pointer must point to lowest address so arr[i] = [ptr + i*8] addresses upward
-            if LAST_LOCAL_BSS_SPILL != 0 {
-                em(0x48); em(0xb8); em64(LAST_LOCAL_BSS_ADDR)
+            if spill != 0 {
+                em(0x48); em(0xb8); em64(addr)
             } else {
                 em(0x48); em(0x8d); em(0x85)  // lea rax, [rbp + disp32]
                 em32(0 - (base + nslots - 1) * 8)
