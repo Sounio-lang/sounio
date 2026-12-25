@@ -16193,6 +16193,329 @@ fn compile_knight_x86(tok: i64) with IO, Mut, Panic, Div {
     EXPR_IS_F64 = 0
 }
 
+// Immutable contest handles index snapshots of the contributing readings.
+// The runtime state is on the current frame. Capture primals and tangent
+// slots once so retract cannot reevaluate the original expressions.
+var GLS_N: i64 = 0
+var GLS_COUNT: [i64; 256] = [0; 256]
+var GLS_VI: [i64; 2048] = [-1; 2048]
+var GLS_X: [i64; 2048] = [0; 2048]
+var GLS_SX: [i64; 2048] = [-1; 2048]
+var GLS_SH: [i64; 143360] = [-1; 143360]
+
+fn gls_kind(p: i64) -> i64 with Panic, Mut {
+    if token_is_ident_text(p, "meet") { return 0 }
+    if token_is_ident_text(p, "meet_birge") { return 1 }
+    if token_is_ident_text(p, "en_of") { return 2 }
+    if token_is_ident_text(p, "birge_of") { return 3 }
+    if token_is_ident_text(p, "neff_of") { return 4 }
+    if token_is_ident_text(p, "contest") { return 5 }
+    if token_is_ident_text(p, "retract") { return 6 }
+    -1
+}
+
+fn gls_snapshot(pos: i64, vi: i64) with Mut, Panic {
+    GLS_X[pos as usize] = NEXT_SLOT
+    NEXT_SLOT = NEXT_SLOT + 1
+    emit_store_var(GLS_X[pos as usize])
+    GLS_VI[pos as usize] = vi
+    GLS_SX[pos as usize] = sx_snap()
+    call_sh_capture(CALL_SH_TOP)
+    var j: i64 = 0
+    while j < 70 {
+        GLS_SH[(pos*70+j) as usize] = CALL_SH[(CALL_SH_TOP+j) as usize]
+        j = j + 1
+    }
+}
+
+fn gls_cov(i: i64, j: i64) -> i64 with Mut, Panic {
+    let a = i * 70
+    let b = j * 70
+    emit_fo_cov_slot_x86(GLS_SH[a as usize], GLS_SH[b as usize],
+        GLS_SH[(a+1) as usize], GLS_SH[(a+2) as usize], GLS_SH[(a+3) as usize], GLS_SH[(a+4) as usize],
+        GLS_SH[(a+5) as usize], GLS_SH[(a+6) as usize], GLS_SH[(a+7) as usize], GLS_SH[(a+8) as usize],
+        GLS_SH[(b+1) as usize], GLS_SH[(b+2) as usize], GLS_SH[(b+3) as usize], GLS_SH[(b+4) as usize],
+        GLS_SH[(b+5) as usize], GLS_SH[(b+6) as usize], GLS_SH[(b+7) as usize], GLS_SH[(b+8) as usize],
+        GLS_SX[i as usize], GLS_SX[j as usize])
+}
+
+fn gls_weighted(start: i64, n: i64, j: i64, base: i64) -> i64 with Mut, Panic {
+    var i: i64 = 0
+    var slot: i64 = -1
+    while i < n {
+        let dx = GLS_SH[((start+i)*70+j) as usize]
+        if dx >= 0 {
+            emit_load_var(dx); em(0x50); emit_load_var(base-72-i); em(0x59)
+            emit_f64_mul_from_rcx_rax_x86()
+            if slot < 0 {
+                slot = NEXT_SLOT
+                NEXT_SLOT = NEXT_SLOT + 1
+            } else {
+                em(0x50); emit_load_var(slot); em(0x59); emit_f64_add_from_rcx_rax_x86()
+            }
+            emit_store_var(slot)
+        }
+        i = i + 1
+    }
+    slot
+}
+
+fn compile_gls_x86(p: i64, kind: i64) with IO, Mut, Panic, Div {
+    if GLS_N >= 255 || CALL_SH_TOP + 70 > 140000 { tc_error_hard(p, "contest capacity exceeded"); return }
+    if fn_find_lit("__gls8") < 0 { tc_error_hard(p, "GLS prelude missing"); return }
+    GLS_N = GLS_N + 1
+    let id = GLS_N
+    var start = id * 8
+    var n: i64 = 0
+    var lim: i64 = 4607182418800017408
+    EP = EP + 1
+    let arg = EP
+    let vi = var_find_idx(TS[arg as usize], TE[arg as usize])
+    let existing = vi >= 0 && VAR_TY[vi as usize] == 30
+    if existing {
+        let from_id = VAR_TY_HASH[vi as usize]
+        n = GLS_COUNT[from_id as usize]
+        EP = EP + 1
+        if kind == 6 {
+            if TK[EP as usize] != 28 { tc_coded_error(p, 307, "expected a contest source"); return }
+            EP = EP + 1
+            let drop = var_find_idx(TS[EP as usize], TE[EP as usize])
+            EP = EP + 1
+            if TK[EP as usize] != 28 || !token_is_ident_text(EP+1, "because") || TK[(EP+2) as usize] != 43
+                || TK[(EP+3) as usize] != 5 || TE[(EP+3) as usize] - TS[(EP+3) as usize] <= 2 {
+                tc_coded_error(p, 306, "retract requires a reason")
+                return
+            }
+            EP = EP + 4
+            var i: i64 = 0
+            var kept: i64 = 0
+            while i < n {
+                let old = from_id*8+i
+                let dst = start+kept
+                if drop < 0 || GLS_VI[old as usize] != drop {
+                    GLS_VI[dst as usize] = GLS_VI[old as usize]
+                    GLS_SX[dst as usize] = GLS_SX[old as usize]
+                    GLS_X[dst as usize] = GLS_X[old as usize]
+                    var j: i64 = 0
+                    while j < 70 {
+                        GLS_SH[(dst*70+j) as usize] = GLS_SH[(old*70+j) as usize]
+                        j = j + 1
+                    }
+                    kept = kept + 1
+                }
+                i = i + 1
+            }
+            if kept == 0 || kept + 1 != n { tc_coded_error(p, 307, "expected a unique contest source"); return }
+            n = kept
+        } else if kind == 5 { tc_error_hard(p, "nested contest"); return }
+        else { start = from_id * 8 }
+    } else {
+        if kind == 6 { tc_coded_error(p, 307, "expected a contest"); return }
+        while EP < TC && TK[EP as usize] != 7 {
+            if n >= 8 { tc_coded_error(p, 10, "at most eight readings"); return }
+            if kind == 0 && token_is_ident_text(EP, "consistency") && TK[(EP+1) as usize] == 43 {
+                EP = EP + 2
+                if TK[EP as usize] != 53 { tc_coded_error(p, 305, "expected literal consistency limit"); return }
+                flt_fill_bits_tok(EP)
+                lim = FLT_BITS
+                EP = EP + 1
+                break
+            }
+            let first = EP
+            expr_clear_derivative_shadows()
+            compile_or()
+            if EXPR_TY != 2 { tc_error_hard(p, "expected a measured scalar"); return }
+            var src: i64 = -1
+            if EP == first + 1 { src = var_find_idx(TS[first as usize], TE[first as usize]) }
+            gls_snapshot(start+n, src)
+            n = n + 1
+            if TK[EP as usize] != 28 { break }
+            EP = EP + 1
+        }
+    }
+    if TK[EP as usize] != 7 || n == 0 || (n == 1 && !(existing && (kind == 0 || kind == 6))) || (kind == 2 && n != 2) {
+        tc_coded_error(p, 10, "invalid number of readings")
+        return
+    }
+    EP = EP + 1
+    expr_clear_derivative_shadows()
+    LAST_EXPR_VAR_IDX = -1
+    if kind >= 5 {
+        GLS_COUNT[id as usize] = n
+        emit_imm64(id)
+        EXPR_TY = 30
+        EXPR_TY_HASH = id
+        EXPR_IS_F64 = 0
+        return
+    }
+    let base = NEXT_SLOT + 80
+    NEXT_SLOT = base + 1
+    var i: i64 = 0
+    while i < n {
+        emit_load_var(GLS_X[(start+i) as usize])
+        emit_store_var(base-i)
+        var j: i64 = 0
+        while j <= i {
+            let cov = gls_cov(start+i, start+j)
+            emit_load_var(cov)
+            emit_store_var(base-8-i*8-j)
+            if i != j { emit_store_var(base-8-j*8-i) }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    emit_lea_var(base); em(0x50)
+    emit_imm64(n); em(0x50)
+    emit_imm64(kind); em(0x50)
+    emit_imm64(lim); em(0x50)
+    emit_direct_fn_call_x86(fn_find_lit("__gls8"), 4)
+    if kind < 2 {
+        em(0x50)
+        EXPR_VSHADOW = base-80
+        EXPR_SSHADOW = gls_weighted(start, n, 1, base)
+        EXPR_SSHADOW_1 = gls_weighted(start, n, 2, base)
+        EXPR_SSHADOW_2 = gls_weighted(start, n, 3, base)
+        EXPR_SSHADOW_3 = gls_weighted(start, n, 4, base)
+        EXPR_SSHADOW_4 = gls_weighted(start, n, 5, base)
+        EXPR_SSHADOW_5 = gls_weighted(start, n, 6, base)
+        EXPR_SSHADOW_6 = gls_weighted(start, n, 7, base)
+        EXPR_SSHADOW_7 = gls_weighted(start, n, 8, base)
+        i = 0
+        while i < 24 {
+            EXPR_SX[i as usize] = gls_weighted(start, n, 10+i, base)
+            i = i + 1
+        }
+        if H_XCALL != 0 {
+            let h = NEXT_SLOT
+            NEXT_SLOT = h + 36
+            i = 0
+            while i < 36 {
+                let slot = gls_weighted(start, n, 34+i, base)
+                emit_spill_shadow_slot(h+i, slot)
+                i = i + 1
+            }
+            kl16g_bind_htri(h)
+        }
+        em(0x58)
+    }
+    EXPR_TY = 2
+    EXPR_IS_F64 = 1
+    EXPR_TY_HASH = 0
+    expr_set_unit_from_type(2, 0)
+}
+
+fn append_gls_runtime() with Mut, Panic, Div {
+    append_src_lit("fn __gls8(out: *mut i64, n: i64, mode: i64, lim: f64) -> f64 with Mut, Panic, Div {\n")
+    append_src_lit("    var x: [f64; 8] = [0.0; 8]\n")
+    append_src_lit("    var v: [f64; 64] = [0.0; 64]\n")
+    append_src_lit("    var inv: [f64; 64] = [0.0; 64]\n")
+    append_src_lit("    var w: [f64; 8] = [0.0; 8]\n")
+    append_src_lit("    var i: i64 = 0\n")
+    append_src_lit("    while i < n {\n")
+    append_src_lit("        x[i] = bits_to_f64(read_i64(out, i))\n")
+    append_src_lit("        inv[i*8+i] = 1.0\n")
+    append_src_lit("        var j: i64 = 0\n")
+    append_src_lit("        while j < n {\n")
+    append_src_lit("            v[i*8+j] = bits_to_f64(read_i64(out, 8+i*8+j))\n")
+    append_src_lit("            j = j + 1\n")
+    append_src_lit("        }\n")
+    append_src_lit("        i = i + 1\n")
+    append_src_lit("    }\n")
+    append_src_lit("    i = 0\n")
+    append_src_lit("    while i < n {\n")
+    append_src_lit("        var j: i64 = 0\n")
+    append_src_lit("        while j < i {\n")
+    append_src_lit("            let d = x[i] - x[j]\n")
+    append_src_lit("            let u2 = v[i*8+i] + v[j*8+j] - 2.0 * v[i*8+j]\n")
+    append_src_lit("            if mode == 2 {\n")
+    append_src_lit("                assert(u2 > 0.0)\n")
+    append_src_lit("                let en = d / (2.0 * sqrt(u2))\n")
+    append_src_lit("                if en < 0.0 { return 0.0 - en }\n")
+    append_src_lit("                return en\n")
+    append_src_lit("            }\n")
+    append_src_lit("            if mode == 0 { assert(d*d <= 4.0 * lim * lim * u2) }\n")
+    append_src_lit("            j = j + 1\n")
+    append_src_lit("        }\n")
+    append_src_lit("        i = i + 1\n")
+    append_src_lit("    }\n")
+    append_src_lit("    var k: i64 = 0\n")
+    append_src_lit("    while k < n {\n")
+    append_src_lit("        let pivot = v[k*8+k]\n")
+    append_src_lit("        assert(pivot > 0.0 && pivot - pivot == 0.0)\n")
+    append_src_lit("        var j: i64 = 0\n")
+    append_src_lit("        while j < n {\n")
+    append_src_lit("            v[k*8+j] = v[k*8+j] / pivot\n")
+    append_src_lit("            inv[k*8+j] = inv[k*8+j] / pivot\n")
+    append_src_lit("            j = j + 1\n")
+    append_src_lit("        }\n")
+    append_src_lit("        i = 0\n")
+    append_src_lit("        while i < n {\n")
+    append_src_lit("            if i != k {\n")
+    append_src_lit("                let factor = v[i*8+k]\n")
+    append_src_lit("                j = 0\n")
+    append_src_lit("                while j < n {\n")
+    append_src_lit("                    v[i*8+j] = v[i*8+j] - factor * v[k*8+j]\n")
+    append_src_lit("                    inv[i*8+j] = inv[i*8+j] - factor * inv[k*8+j]\n")
+    append_src_lit("                    j = j + 1\n")
+    append_src_lit("                }\n")
+    append_src_lit("            }\n")
+    append_src_lit("            i = i + 1\n")
+    append_src_lit("        }\n")
+    append_src_lit("        k = k + 1\n")
+    append_src_lit("    }\n")
+    append_src_lit("    i = 0\n")
+    append_src_lit("    var sum = 0.0\n")
+    append_src_lit("    var neff = 0.0\n")
+    append_src_lit("    while i < n {\n")
+    append_src_lit("        var j: i64 = 0\n")
+    append_src_lit("        while j < n {\n")
+    append_src_lit("            w[i] = w[i] + inv[i*8+j]\n")
+    append_src_lit("            if mode == 4 {\n")
+    append_src_lit("                let si = sqrt(bits_to_f64(read_i64(out, 8+i*9)))\n")
+    append_src_lit("                let sj = sqrt(bits_to_f64(read_i64(out, 8+j*9)))\n")
+    append_src_lit("                neff = neff + si * inv[i*8+j] * sj\n")
+    append_src_lit("            }\n")
+    append_src_lit("            j = j + 1\n")
+    append_src_lit("        }\n")
+    append_src_lit("        sum = sum + w[i]\n")
+    append_src_lit("        i = i + 1\n")
+    append_src_lit("    }\n")
+    append_src_lit("    if mode == 4 { return neff }\n")
+    append_src_lit("    assert(sum > 0.0)\n")
+    append_src_lit("    var mean = 0.0\n")
+    append_src_lit("    i = 0\n")
+    append_src_lit("    while i < n {\n")
+    append_src_lit("        w[i] = w[i] / sum\n")
+    append_src_lit("        if mode < 2 { assert(w[i] >= 0.0) }\n")
+    append_src_lit("        mean = mean + w[i] * x[i]\n")
+    append_src_lit("        i = i + 1\n")
+    append_src_lit("    }\n")
+    append_src_lit("    var scale = 1.0\n")
+    append_src_lit("    if mode == 1 || mode == 3 {\n")
+    append_src_lit("        var q = 0.0\n")
+    append_src_lit("        i = 0\n")
+    append_src_lit("        while i < n {\n")
+    append_src_lit("            var j: i64 = 0\n")
+    append_src_lit("            while j < n {\n")
+    append_src_lit("                q = q + (x[i]-mean) * inv[i*8+j] * (x[j]-mean)\n")
+    append_src_lit("                j = j + 1\n")
+    append_src_lit("            }\n")
+    append_src_lit("            i = i + 1\n")
+    append_src_lit("        }\n")
+    append_src_lit("        let rb = sqrt(q / ((n-1) as f64))\n")
+    append_src_lit("        if mode == 3 { return rb }\n")
+    append_src_lit("        if rb > 1.0 { scale = rb }\n")
+    append_src_lit("    }\n")
+    append_src_lit("    i = 0\n")
+    append_src_lit("    while i < n {\n")
+    append_src_lit("        write_i64(out, 72+i, f64_to_bits(w[i]*scale))\n")
+    append_src_lit("        i = i + 1\n")
+    append_src_lit("    }\n")
+    append_src_lit("    write_i64(out, 80, f64_to_bits(scale*scale/sum))\n")
+    append_src_lit("    mean\n")
+    append_src_lit("}\n")
+}
+
 fn append_iv_runtime() with Mut, Panic, Div {
     append_src_lit("var __iv_serial: i64 = 0\n")
     append_src_lit("fn __iv_fresh() -> i64 with Mut {\n")
@@ -22400,6 +22723,10 @@ fn compile_primary() with IO, Mut, Panic, Div {
                 compile_or()
                 if EXPR_TY != 2 || TK[EP as usize] != 7 { tc_error_hard(name_tok, "require expects one f64 value"); return }
                 EP = EP + 1
+                return
+            }
+            if ident_fi < 0 && gls_kind(name_tok) >= 0 {
+                compile_gls_x86(name_tok, gls_kind(name_tok))
                 return
             }
             if IV_ACTIVE && ident_fi < 0 && src_match(ns, ne - ns, "knight") {
@@ -34773,6 +35100,9 @@ fn compile_stmt() with IO, Mut, Panic, Div {
             } else {
                 compile_or()
                 contextual_byte_array_x86(init_tok, decl_ty, decl_ty_hash)
+                if EXPR_TY == 30 && (decl_ty != 0 || decl_is_mut != 0) {
+                    tc_error_hard(init_tok, "cannot implicitly coerce contested evidence")
+                }
             }
             if decl_ty == 13 && (EXPR_TY == 2 || EXPR_IS_F64 == 1) {
                 emit_widen_f64_to_f128_x86()
@@ -40215,6 +40545,7 @@ fn fsh_scan_active() -> bool with Panic, Mut {
         if TK[p as usize] == 3 && TK[(p + 1) as usize] == 6 {
             let a = TS[p as usize]
             let l = TE[p as usize] - a
+            if gls_kind(p) >= 0 { return true }
             if src_match(a, l, "correlate") || src_match(a, l, "second_order_mean") || src_match(a, l, "covariance_of") || src_match(a, l, "variance_of") || src_match(a, l, "sensitivity_of")
                 || src_match(a, l, "hessian_wrt") || src_match(a, l, "hessian_of") || src_match(a, l, "uncertainty_of") {
                 return true
@@ -42142,6 +42473,7 @@ fn compile_all() -> i64 with IO, Mut, Panic, Div {
     EXPR_HSHADOW_77 = -1
         RHO_COUNT = 0
         MEAS_CALL_IDX = 0
+        GLS_N = 0
         MEAS_KNOW_IDX = 0
         KM_CACHE_COUNT = 0
         // #2776: a fresh field-shadow table per function.
@@ -56987,10 +57319,12 @@ fn main() -> i64 with IO, Mut, Panic, Div, Alloc {
     if IMPORT_RESOLUTION_FAILED != 0 { return 1 }
     strip_extern_blocks()
     append_native_prelude()
+    lex_all()
+    let gls_runtime = TARGET_ARCH == 0 && (has_call_token("meet") || has_call_token("meet_birge") || has_call_token("en_of") || has_call_token("birge_of") || has_call_token("neff_of") || has_call_token("contest") || has_call_token("retract"))
+    let iv_runtime = TARGET_ARCH == 0 && has_call_token("knight")
+    if gls_runtime { append_gls_runtime() }
     IV_START = SRC_LEN
-    if TARGET_ARCH == 0 && src_scan_contains("knight") {
-        append_iv_runtime()
-    }
+    if iv_runtime { append_iv_runtime() }
     print("total source: "); print_int(SRC_LEN); print(" bytes\n")
     if SRC_OVERFLOW != 0 {
         print("error: source too large: ")
@@ -57002,7 +57336,7 @@ fn main() -> i64 with IO, Mut, Panic, Div, Alloc {
     }
     if precheck_knightian_conflict() != 0 { return 1 }
     if precheck_temporal_window_conflict() != 0 { return 1 }
-    lex_all()
+    if gls_runtime || iv_runtime { lex_all() }
     if TOKEN_OVERFLOW != 0 {
         print("error: source too large: the token buffer of ")
         print_int(token_capacity())
