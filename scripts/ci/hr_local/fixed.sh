@@ -13,6 +13,8 @@ bash scripts/ci/madaros_fixed_point_gate.sh > "$out/gate.log" 2>&1
 grep -F MADAROS_FIXED_POINT_OK "$out/gate.log"
 cmp "$out/fp/madaros.gen2" "$out/fp/madaros.gen3"
 sha256sum "$MADAROS_BIN" "$out/fp"/madaros.gen{2,3}
+# The launcher limits address space independently of the Slurm allocation.
+export MADAROS_VMEM_LIMIT_KB=${MADAROS_VMEM_LIMIT_KB:-67108864}
 for compiler in "$MADAROS_BIN" "$out/fp/madaros.gen2"; do
     dest="$out/${compiler##*/}-emit"
     mkdir "$dest"

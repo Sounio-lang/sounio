@@ -1,0 +1,1 @@
+The bundled Linux x86-64 Madaros now emits standalone Vitis HLS kernels for reversible 16D and 32D batches with `-t fpga-u250-resident-fwd` and `-t fpga-u250-resident-inv`. The existing `fpga-u250` ABI remains available.

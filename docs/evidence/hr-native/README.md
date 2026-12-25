@@ -11,13 +11,12 @@ source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.evidence.hr-na
 
 [Acceptance plan](PLAN.md) · [Backend](../../../self-hosted/compiler/codegen/hardware/fpga_emit.sio) · [Build and test scripts](../../../scripts/ci/hr_local/)
 
-Use a Madaros build containing the resident backend. The public launcher
-accepts a raw compiler path through `MADAROS_RAW_BIN`. From the repository
-root, the following commands generate four complete Vitis translation
-units. The source files can have any name.
+From a clean Linux x86-64 checkout, run these commands at the repository
+root. The bundled Madaros emits four complete Vitis translation units.
+The source files can have any name. To test a rebuilt compiler, set
+`MADAROS_RAW_BIN` to its absolute path before running the commands.
 
 ```bash
-export MADAROS_RAW_BIN=/absolute/path/to/rebuilt/madaros
 s16=examples/fpga/adr037_reversible_clinical_u250.sio
 s32=examples/fpga/adr037_r5_pathion32_u250.sio
 for dir in fwd inv; do
@@ -130,6 +129,20 @@ The fresh reports are in `hls.tgz`. The compiler runs are in `53845`
 and `54226`. The XRT inputs, output and controller record are under
 `device`. The [earlier archive](../hr-local/README.md) contains the
 verified route reports and XSIM traces.
+
+## Distributed compiler
+
+With `SOUNIO_REQUIRE_COMMITTED_MADAROS=1`, the launcher reproduced the
+[complete input manifest](../hr-local/inputs.sha256). CI checks both
+directions, the original ABI, 4096 tuples per width, unsupported
+signatures and synthetic trace mutations on the host.
+
+[Slurm job 54502](shipped-physical.json) exercised the same verified
+image on the physical U250 using these vectors. All four kernels again
+issued 2048 valid states in 2048 resident clocks in each of three full
+batches. The 694,656 output words and all cadence words matched.
+The raw capture matched job 53854 byte for byte. The run directory is
+`/orangefs/training/hr-official-20261225/device`.
 
 ## Reproduction and reuse
 
