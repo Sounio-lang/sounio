@@ -49260,6 +49260,47 @@ impl Lowerer {
         lo_r.lower_binary_expr_after_operands_ref(e, lhs, rhs, lhs_f + rhs_f + ws)
     }
 
+    // Apply the sign mask as (x xor mask) - mask across the whole word.
+    // A zero mask copies x. All ones negate x, including a carry from
+    // the low limb. Scratch never aliases either input to the division.
+    fn wide_apply_sign(self, dst: i64, src: i64, sign_reg: i64, limbs: i64) -> Lowerer with Mut, Panic, Div, Alloc, IO {
+        let buf = self.fresh_wide_reg(limbs * 2)
+        var lo = buf.0
+        let flipped = buf.1
+        let mask = flipped + limbs
+        var i: i64 = 0
+        while i < limbs {
+            lo = lo.emit(ir_copy(mask + i, sign_reg))
+            lo = lo.emit(ir_binop(flipped + i, src + i, BinaryOp::OpBitXor, sign_reg))
+            i = i + 1
+        }
+        lo.emit(ir_wide_sub(dst, flipped, mask, limbs))
+    }
+
+    fn wide_signed_divrem(self, dst: i64, lhs: i64, rhs: i64, limbs: i64, rem: bool) -> Lowerer with Mut, Panic, Div, Alloc, IO {
+        let shift = self.emit_i64_const(63)
+        let shifted = shift.0
+        let buf = shifted.fresh_wide_reg(3 + 2 * limbs)
+        var lo = buf.0
+        let a_sign = buf.1
+        let b_sign = a_sign + 1
+        let out_sign = a_sign + 2
+        let a = a_sign + 3
+        let b = a + limbs
+        lo = lo.emit(ir_binop(a_sign, lhs + limbs - 1, BinaryOp::OpShr, shift.1))
+        lo = lo.emit(ir_binop(b_sign, rhs + limbs - 1, BinaryOp::OpShr, shift.1))
+        lo = lo.wide_apply_sign(a, lhs, a_sign, limbs)
+        lo = lo.wide_apply_sign(b, rhs, b_sign, limbs)
+        // Keep the existing unsigned divider and its two scratch ranges.
+        if rem {
+            lo = lo.emit(ir_wide_mod_full(dst, a, b, limbs))
+            return lo.wide_apply_sign(dst, dst, a_sign, limbs)
+        }
+        lo = lo.emit(ir_binop(out_sign, a_sign, BinaryOp::OpBitXor, b_sign))
+        lo = lo.emit(ir_wide_div_full(dst, a, b, limbs))
+        lo.wide_apply_sign(dst, dst, out_sign, limbs)
+    }
+
     fn lower_binary_expr_after_operands_ref(
         self,
         e: &Expr,
@@ -49546,8 +49587,10 @@ impl Lowerer {
             } else if e.bin_op == BinaryOp::OpMul {
                 return (lo3.emit(ir_wide_mul(dst, lhs, rhs, limbs)), dst)
             } else if e.bin_op == BinaryOp::OpDiv {
+                if wide_signed == 1 { return (lo3.wide_signed_divrem(dst, lhs, rhs, limbs, false), dst) }
                 return (lo3.emit(ir_wide_div_full(dst, lhs, rhs, limbs)), dst)
             } else if e.bin_op == BinaryOp::OpRem {
+                if wide_signed == 1 { return (lo3.wide_signed_divrem(dst, lhs, rhs, limbs, true), dst) }
                 return (lo3.emit(ir_wide_mod_full(dst, lhs, rhs, limbs)), dst)
             } else if cmp_op >= 0 {
                 return (lo3.emit(ir_wide_cmp(dst, lhs, rhs, limbs, cmp_op)), dst)
