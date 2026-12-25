@@ -32260,6 +32260,54 @@ fn emit_store_field_offset(offset: i64, arm64: bool) with Mut, Panic, Div {
 // and stores the RHS at the final address + accumulated offset. Because it returns before
 // the expression-statement fall-through, the statement is also correctly typed as a unit
 // (LAST_STMT_HAS_VALUE stays 0), which is what makes it legal as a tail-if arm.
+// A call returning &!T is a place. Evaluate the receiver exactly once
+// and preserve the address across evaluation of the right-hand side.
+fn try_call_field_store_x86() -> bool with IO, Mut, Panic, Div {
+    if EP + 2 >= TC || TK[EP as usize] != 3 || TK[(EP + 1) as usize] != 6 { return false }
+    var q = EP + 2
+    var depth: i64 = 1
+    while q < TC && depth > 0 {
+        if TK[q as usize] == 6 { depth = depth + 1 }
+        if TK[q as usize] == 7 { depth = depth - 1 }
+        q = q + 1
+    }
+    if q + 2 >= TC || TK[q as usize] != 50 || TK[(q + 1) as usize] != 3 || TK[(q + 2) as usize] != 16 { return false }
+    let root = EP
+    compile_primary()
+    let ty = EXPR_TY
+    let h = EXPR_TY_HASH
+    let addr = NEXT_SLOT
+    NEXT_SLOT = addr + 1
+    emit_store_var(addr)
+    let field = q + 1
+    EP = q + 3
+    compile_or()
+    if ty != 10 || ref_hash_inner_ty(h) != 6 || ref_hash_mut(h) == 0 {
+        tc_error_hard(root, "field assignment through a call requires a mutable struct reference")
+        return true
+    }
+    if !current_fn_allows_mutation() { tc_effect_violation(root, 2, FN_EFFECTS[CURRENT_FN as usize]) }
+    let si = st_find(ref_hash_inner_hash(h))
+    if si < 0 || st_private_access_denied(si, field) {
+        tc_error_hard(field, "inaccessible field")
+        return true
+    }
+    ST_QUERY_NS = TS[field as usize]
+    ST_QUERY_NE = TE[field as usize]
+    let fh = gl_name_hash(ST_QUERY_NS, ST_QUERY_NE)
+    let off = st_field_offset(si, fh)
+    let ft = st_field_ty(si, fh)
+    let fhash = st_field_hash(si, fh)
+    ST_QUERY_NS = -1
+    ST_QUERY_NE = -1
+    if off < 0 || !ty_eq(ft, fhash, EXPR_TY, EXPR_TY_HASH) {
+        tc_error_hard(field, "invalid field or assignment type mismatch")
+        return true
+    }
+    emit_store_to_pointer_offset_x86(addr, off, ft, fhash)
+    true
+}
+
 fn compile_chained_field_store(arm64: bool) with IO, Mut, Panic, Div {
     // Serves BOTH root spellings, which differ only in where the name sits and how many
     // tokens precede the chain: `(*name)<chain>` and the auto-deref `name<chain>`. The
@@ -35862,6 +35910,7 @@ fn compile_stmt() with IO, Mut, Panic, Div {
     }
 
     // Expression statement
+    if try_call_field_store_x86() { return }
     let expr_stmt_start = EP
     compile_or()
     // An assignment whose target matched none of the shapes above. It used to
