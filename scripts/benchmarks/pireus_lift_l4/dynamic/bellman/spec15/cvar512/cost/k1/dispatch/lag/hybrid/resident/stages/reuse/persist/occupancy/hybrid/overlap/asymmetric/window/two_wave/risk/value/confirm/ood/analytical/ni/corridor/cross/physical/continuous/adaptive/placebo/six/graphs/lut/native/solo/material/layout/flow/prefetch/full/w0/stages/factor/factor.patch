@@ -1,0 +1,140 @@
+--- base.sio
++++ factor.sio
+@@ -1,5 +1,6 @@
+ // Linux x86-64 W0 full schedule on the original D layout. stdin is bank size, groups, bank, ids from the
+ // external CPU oracle. No oracle or fixture calls occur inside this ELF.
+-use hetero::cuda_exec::{CudaExec, CudaQueue, ce_open, ce_arg, ce_function, ce_alloc, ce_h2d, ce_d2h, ce_event_elapsed_ms, ce_queue, ce_queue_stream, ce_queue_wait, ce_queue_fill, ce_prepare_timed, ce_queue_start, ce_queue_stop_ms, ce_enqueue}
++use hetero::cuda_exec::{CudaExec, CudaQueue, ce_open, ce_arg, ce_function, ce_alloc, ce_h2d, ce_d2h, ce_queue, ce_queue_stream, ce_queue_wait, ce_queue_fill, ce_prepare_timed, ce_queue_start, ce_queue_stop_ms, ce_enqueue}
++use tensor2::convert::{f32_bits_to_f64}
+ use hetero::probe_cuda::{pb_cstr}
+
+@@ -209,4 +210,9 @@
+ }
+
++fn order4(slot: i64) -> i64 {
++    if slot < 2 { return slot }
++    5-slot
++}
++
+ fn main() -> i32 with IO, Mut, Alloc, Panic, Div {
+     let ts = heap_alloc(16) as i64
+@@ -293,4 +299,9 @@
+     write_i64(p,104,retry_args)
+     let handles = heap_alloc(64) as i64
++    let raw_elapsed = driver(&g,"cuEventElapsedTime")
++    if raw_elapsed == 0 { return 61 }
++    let elapsed_fn = raw_elapsed as fn(i64,i64,i64) -> i32
++    let cell = heap_alloc(8) as i64
++    write_i64(cell,0,0)
+     let ev = heap_alloc(8*1276) as i64
+     i = 0
+@@ -310,24 +321,11 @@
+         set_arg(bargs,9,audit)
+         write_i64(p,33,audit)
+-        let arms: i64 = 1
+-        var flavor: i64 = 0
+-        while flavor < arms {
+-            if !workers(&g,p,steps) { return 17 }
+-            if mode == 4 {
+-                let func = read_i64(p,26)
+-                if occ(cpu,func,64,0) != 0 || attr(cpu+8,4,func) != 0 { return 53 }
+-                let blocks = word32(cpu,0)
+-                let regs = word32(cpu,2)
+-                print("resources ");print_int(flavor);print(" ");print_int(blocks);print(" ");print_int(regs);println("")
+-                if blocks < 8 || regs > 128 { return 54 }
+-            }
+-            i = 34
+-            while i < 102 { write_i64(p,i,0); i = i+1 }
+-            let rc = gp2_dispatch(p as *mut i64,0)
+-            if rc != 0 || read_i64(p,34) == 0 { print("prepare ");print_int(rc);return 18 }
+-            write_i64(handles,flavor,read_i64(p,34))
+-            flavor = flavor+1
+-        }
+-        if !ce_queue_wait(&q) { return 19 }
++        let arms: i64 = 4
++        if !workers(&g,p,steps) { return 17 }
++        let baselineB = read_i64(p,26)
++        let baselineD = read_i64(p,27)
++        let fast = if steps == 16 { module_fn(&g,"Fast16.cubin","dyn") } else { module_fn(&g,"Fast250.cubin","dyn") }
++        let cancel = if steps == 16 { module_fn(&g,"Cancel16.cubin","dyn") } else { module_fn(&g,"Cancel250.cubin","dyn") }
++        if fast == 0 || cancel == 0 { return 62 }
+         var first = if mode < 3 { 0 } else { 2 }
+         let end = if mode < 3 { 2 } else { 22018 }
+@@ -344,12 +342,35 @@
+             // Stage the whole sequence before any replay. Maps stay resident.
+             if ce_h2d(&g,ids,(maps+first*131072) as *mut u8,(last-first)*131072) != 0 { return 10 }
+-            // Separate audit, CUDA stage timings and uninstrumented rounds.
+-            var rep = if mode < 4 { 0 } else { 0-2 }
+-            let rounds = if mode < 4 { 1 } else { 8 }
++            // Cross capture index with execution order by sequence ID.
++            let rotation = if mode < 3 { 0 } else { seq%4 }
++            var flavor: i64 = 0
++            while flavor < arms {
++                let variant = (rotation+flavor)%4
++                write_i64(p,26,if variant >= 2 { fast } else { baselineB })
++                write_i64(p,27,if variant%2 == 1 { cancel } else { baselineD })
++                if mode == 4 && first == 2 {
++                    let func = read_i64(p,26)
++                    if occ(cpu,func,64,0) != 0 || attr(cpu+8,4,func) != 0 { return 53 }
++                    let blocks = word32(cpu,0)
++                    let regs = word32(cpu,2)
++                    print("resources ");print_int(variant);print(" ");print_int(blocks);print(" ");print_int(regs);println("")
++                    if blocks < 8 || regs > 128 { return 54 }
++                }
++                i = 34
++                while i < 102 { write_i64(p,i,0); i = i+1 }
++                let rc = gp2_dispatch(p as *mut i64,0)
++                if rc != 0 || read_i64(p,34) == 0 { print("prepare ");print_int(rc);return 18 }
++                write_i64(handles,variant,read_i64(p,34))
++                flavor = flavor+1
++            }
++            if !ce_queue_wait(&q) { return 19 }
++            var rep = if mode < 4 { 0 } else { 0-1 }
++            let rounds = if mode < 4 { 1 } else { 4 }
+             while rep < rounds {
+                 var slot: i64 = 0
+                 while slot < arms {
+-                    let arm = slot
+-                    let profile = rep == 0-1
++                    let col = if rep == 1 || rep == 3 { 3-slot } else { slot }
++                    let arm = if mode < 4 { slot } else { (seq/4+order4(col))%4 }
++                    let profile = mode == 4 && rep >= 0 && rep < 2
+                     let wall = stamp(ts)
+                     if !ce_queue_start(&t,&q) { return 21 }
+@@ -371,5 +392,5 @@
+                         if gp2_dispatch(p as *mut i64,1) != 0 { return 34 }
+                         if profile && mark(read_i64(ev,pos+3),work) != 0 { return 35 }
+-                        if audit == 1 || rep == 0-2 {
++                        if audit == 1 || rep < 0 {
+                             set_arg(pack,8,1)
+                             if !ce_enqueue(&t,&q,panel,256,256,pack as *mut u8) { return 36 }
+@@ -417,8 +438,9 @@
+                             while i < last-first {
+                                 let pos = 4+i*4
+-                                print("stage ");print_int(first+i);print(" ");print_int(arm)
++                                print("stage ");print_int(rep);print(" ");print_int(first+i);print(" ");print_int(arm)
+                                 var j: i64 = 0
+                                 while j < 4 {
+-                                    let ns = (ce_event_elapsed_ms(&g,read_i64(ev,4),read_i64(ev,pos+j))*1000000.0) as i64
++                                    if elapsed_fn(cell,read_i64(ev,4),read_i64(ev,pos+j)) != 0 { return 63 }
++                                    let ns = (f32_bits_to_f64(read_i64(cell,0) & 4294967295)*1000000.0) as i64
+                                     print(" ");print_int(ns)
+                                     j = j+1
+@@ -433,12 +455,12 @@
+                 rep = rep+1
+             }
++            i = 0
++            while i < arms {
++                if release(read_i64(handles,i)) != 0 { return 49 }
++                i = i+1
++            }
+             first = last
+         }
+         print("verified ");print_int(mode);println("")
+-        i = 0
+-        while i < arms {
+-            if release(read_i64(handles,i)) != 0 { return 49 }
+-            i = i+1
+-        }
+         mode = mode+1
+     }
