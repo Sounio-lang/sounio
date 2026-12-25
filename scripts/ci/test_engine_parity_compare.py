@@ -54,6 +54,23 @@ class ParityComparison(unittest.TestCase):
         subprocess.run(cmd, check=True, capture_output=True)
         self.assertEqual(self.baseline.read_text(), "")
 
+    def test_subset_cannot_retire_or_lose_its_filter(self):
+        gate = Path(__file__).with_name("engine_parity_gate.sh")
+        for args in (["--only"], ["--only", ""], ["--only", "--update-baseline"],
+                     ["--only", "some", "--only", "other"],
+                     ["--only", "some", "--update-baseline"]):
+            with self.subTest(args=args):
+                result = subprocess.run(["bash", gate, *args], timeout=5, capture_output=True)
+                self.assertEqual(result.returncode, 2)
+
+    def test_same_engine_is_refused(self):
+        gate = Path(__file__).with_name("engine_parity_gate.sh")
+        env = {"SOUNIO_PARITY_MADAROS": sys.executable,
+               "SOUNIO_PARITY_LEAN": sys.executable}
+        result = subprocess.run(["bash", gate], env=env, timeout=5, capture_output=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b"independent compilers", result.stderr)
+
     def test_duplicate_baseline(self):
         self.baseline.write_text("NEITHER\ta\nDIVERGE\ta\n")
         with self.assertRaises(ValueError):

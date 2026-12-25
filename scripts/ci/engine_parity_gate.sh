@@ -77,7 +77,12 @@ ONLY=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --update-baseline) UPDATE_BASELINE=1; shift ;;
-        --only) ONLY="${2:-}"; shift 2 ;;
+        --only)
+            if [[ -z "${2:-}" || "${2:-}" == --* || -n "$ONLY" ]]; then
+                echo "engine-parity: expected one nonempty --only pattern" >&2
+                exit 2
+            fi
+            ONLY="$2"; shift 2 ;;
         *) echo "engine-parity: unknown argument: $1" >&2; exit 2 ;;
     esac
 done
@@ -85,6 +90,11 @@ done
 if [[ -n "$ONLY" && "$UPDATE_BASELINE" = 1 ]]; then
     echo "[engine-parity] FAIL: a subset cannot replace the full baseline" >&2
     exit 2
+fi
+
+if [[ "$MADAROS" -ef "$LEAN" ]]; then
+    echo "[engine-parity] FAIL: two independent compilers required" >&2
+    exit 1
 fi
 
 for bin in "$MADAROS" "$LEAN"; do
@@ -254,7 +264,7 @@ collect_sources() {
 }
 
 if [ -n "$ONLY" ]; then
-    sources=$(find tests/run-pass -name '*.sio' | grep -F "$ONLY" | sort | collect_sources)
+    sources=$(find tests/run-pass -name '*.sio' | grep -F -- "$ONLY" | sort | collect_sources)
 else
     sources=$(find tests/run-pass -name '*.sio' | sort | collect_sources)
 fi
@@ -280,7 +290,10 @@ echo "[engine-parity] lean   =$LEAN"
 
 printf '%s\n' "$sources" \
     | xargs -P "$JOBS" -I{} "$WORK/parity_one.sh" {} "$MADAROS" "$LEAN" "$WORK" "$TIMEOUT" \
-    > "$WORK/results.tsv" 2>/dev/null
+    > "$WORK/results.tsv" || {
+        echo "[engine-parity] FAIL: parity worker failed" >&2
+        exit 1
+    }
 
 sort -o "$WORK/results.tsv" "$WORK/results.tsv"
 
