@@ -70,12 +70,13 @@ for scg in "$CORPUS"/*.scg; do
     continue
   fi
   expected="$(cat "$expect_file")"
-  actual="$("$BIN" "$scg" 2>&1)" || true
-  if [[ "$actual" == "$expected" ]]; then
+  rc=0
+  actual="$("$BIN" "$scg")" || rc=$?
+  if [[ $rc -eq 0 && "$actual" == "$expected" ]]; then
     agree=$((agree + 1))
     echo "agree    $name  $actual"
   else
-    echo "DISAGREE $name  expected: $expected  got: $actual"
+    echo "DISAGREE $name  expected: $expected  got: rc=$rc '$actual'"
   fi
 done
 
