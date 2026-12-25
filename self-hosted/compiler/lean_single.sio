@@ -14296,6 +14296,19 @@ fn emit_bulk_copy_to_slots_x86(nslots: i64, base: i64) with Mut, Panic, Div {
     }
 }
 
+// Aggregates that escape as integer addresses must outlive their frame.
+// Use the aggregate pool, independent of the resettable Box arena.
+var REGION_VISIBLE: i64 = 0
+var REGION_ESCAPES: i64 = 0
+fn promote_struct_x86(hash: i64) with Mut, Panic, Div {
+    let n = struct_like_nslots(hash)
+    if n <= 0 { return }
+    em(0x50)
+    emit_pool_alloc_x86(n * 8)
+    em(0x5a)
+    emit_copy_agg_to_ptr_x86(6, hash)
+}
+
 fn materialize_aggregate_expr_x86() with Mut, Panic, Div {
     if EXPR_TY == 8 {
         let nslots = arr_storage_slots(EXPR_TY_HASH)
@@ -22366,7 +22379,7 @@ fn compile_primary() with IO, Mut, Panic, Div {
             // __pool_mark() -> i64: read-only observation of the aggregate
             // pool bump cursor (diagnostics; deliberately NO __pool_reset —
             // pool blocks have arbitrary lifetime).
-            if fn_find(ns, ne) < 0 && src_match(ns, ne - ns, "__pool_mark") {
+            if fn_find(ns, ne) < 0 && (src_match(ns, ne - ns, "__pool_mark") || src_match(ns, ne - ns, "__rgn_cursor")) {
                 EP = EP + 1
                 if TK[EP as usize] == 7 { EP = EP + 1 }
                 emit_load_abs_qword_to_rax_x86(GL_BSS_BASE + AGG_POOL_CURSOR_BSS_OFF)
@@ -26515,6 +26528,7 @@ fn compile_primary() with IO, Mut, Panic, Div {
                     EXPR_TY = 6
                     EXPR_TY_HASH = sh
                 }
+                if REGION_ESCAPES != 0 && EXPR_TY == 6 { promote_struct_x86(sh) }
                 // Track if this struct is linear/affine
                 LAST_EXPR_IS_LINEAR = ST_LINEAR[si as usize]
                 LAST_EXPR_IS_AFFINE = ST_AFFINE[si as usize]
@@ -27011,6 +27025,9 @@ fn compile_postfix_tail() with IO, Mut, Panic, Div {
                 if src_dim == 0 || cast_dim == 0 || src_dim != cast_dim {
                     tc_arity_error(tp, "incompatible unit dimensions")
                 }
+            }
+            if src_ty == 6 && cast_ty == 1 && st_find(src_hash) >= 0 && (src_match(tns, tne - tns, "i64") || src_match(tns, tne - tns, "u64")) {
+                promote_struct_x86(src_hash)
             }
             if cast_ty == 14 || src_ty == 14 {
                 if cast_ty == 14 && src_ty == 1 && src_is_f64 == 0 {
@@ -41666,6 +41683,7 @@ fn compile_all() -> i64 with IO, Mut, Panic, Div {
     GPU_RT_CULAUNCHKERNEL_PTR_BSS_OFF = bss_alloc_aligned(8)
     B5_RET_VSHADOW_BSS_OFF = bss_alloc_aligned(8)
     LOGN_RET = bss_alloc_aligned(24)
+    REGION_VISIBLE = if has_call_token("__rgn_cursor") { 1 } else { 0 }
     B5_ARG_VSHADOW_BSS_OFF = bss_alloc_aligned(128)
     B16_RET_SSHADOW_BSS_OFF = bss_alloc_aligned(8)
     B16_RET_SSHADOW_1_BSS_OFF = bss_alloc_aligned(8)
@@ -42717,6 +42735,16 @@ fn compile_all() -> i64 with IO, Mut, Panic, Div {
         }
         p = body_open + 1
         CURRENT_BODY_CLOSE = body_close
+        REGION_ESCAPES = 0
+        if REGION_VISIBLE != 0 {
+            // Scalar leaf frames need no persistent allocation. A syscall
+            // may retain addresses, and cursor reads observe live storage.
+            var rp = body_open + 1
+            while rp < body_close {
+                if TK[(rp + 1) as usize] == 6 && (token_is_ident_text(rp, "syscall6") || token_is_ident_text(rp, "__rgn_cursor")) { REGION_ESCAPES = 1; break }
+                rp = rp + 1
+            }
+        }
 
         // Save error count before compiling this function's body
         let fn_err_before = TC_FN_ERR_COUNT
