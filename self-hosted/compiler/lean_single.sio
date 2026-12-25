@@ -9106,6 +9106,405 @@ fn lex_is_hexdig(c: i64) -> bool {
     return (c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)
 }
 
+// Expand straight-line shears after module resolution. Each update is
+// invertible iff its delta is independent of its destination. Require
+// literal lanes and pure arithmetic here, refusing unproved aliasing.
+var REV_OUT: i64 = 0
+var REV_PENDING: i64 = 0
+
+fn rev_put(t: i64, k: i64) with Mut, Panic {
+    if REV_OUT >= token_capacity() - 1 { TOKEN_OVERFLOW = 1; return }
+    tok_copy(REV_OUT, t)
+    TK[REV_OUT as usize] = k
+    REV_OUT = REV_OUT + 1
+}
+
+fn rev_range(start: i64, stop: i64) with Mut, Panic {
+    var t = start
+    while t < stop {
+        rev_put(t, TK[t as usize])
+        t = t + 1
+    }
+}
+
+fn rev_inverse_name(t: i64) with Mut, Panic, Div {
+    let start = SRC_LEN
+    append_src_lit("$inverse$")
+    var i = TS[t as usize]
+    while i < TE[t as usize] && SRC_LEN < SRC_CAP - 1 {
+        SRC[SRC_LEN as usize] = SRC[i as usize]
+        SRC_LEN = SRC_LEN + 1
+        i = i + 1
+    }
+    if i < TE[t as usize] { SRC_OVERFLOW = 1 }
+    rev_put(t, 3)
+    TS[(REV_OUT - 1) as usize] = start
+    TE[(REV_OUT - 1) as usize] = SRC_LEN
+}
+
+fn rev_shear_body(first: i64, end: i64, state: i64, backward: bool) with IO, Mut, Panic, Div {
+    var p = first
+    while p < end {
+        var a = p
+        var b = p + 1
+        if backward {
+            b = end - (p - first)
+            a = b - 1
+            while a > first && TL[(a - 1) as usize] == TL[a as usize] { a = a - 1 }
+        } else {
+            while b < end && TL[b as usize] == TL[a as usize] { b = b + 1 }
+        }
+        if b - a < 7 || !tok_text_same(a, state) || TK[(a + 1) as usize] != 41
+            || TK[(a + 2) as usize] != 4 || TK[(a + 3) as usize] != 42 || TK[(a + 5) as usize] != 16 {
+            tc_error_hard(a, "unsupported reversible update: expected a constant-lane shear")
+            return
+        }
+        var op = TK[(a + 4) as usize] - 900
+        if op != 17 && op != 18 && op != 56 {
+            tc_error_hard(a, "expected a reversible addition, subtraction or xor")
+            return
+        }
+        var r = a + 6
+        while r < b {
+            if TK[r as usize] == 3 && tok_text_same(r, state) {
+                if r + 3 >= b || TK[(r + 1) as usize] != 41 || TK[(r + 2) as usize] != 4
+                    || TK[(r + 3) as usize] != 42 || TV[(r + 2) as usize] == TV[(a + 2) as usize] {
+                    tc_error_hard(r, "reversible delta must be independent of its target lane")
+                    return
+                }
+            }
+            if TK[r as usize] == 16 || TK[r as usize] >= 900 || (TK[r as usize] == 3 && TK[(r + 1) as usize] == 6) {
+                tc_error_hard(r, "unproved side effect in reversible delta")
+                return
+            }
+            r = r + 1
+        }
+        if backward && op != 56 { op = 35 - op }
+        rev_range(a, a + 4)
+        rev_put(a + 5, 16)
+        rev_range(a, a + 4)
+        rev_put(a + 4, op)
+        rev_put(a + 5, 6)
+        rev_range(a + 6, b)
+        rev_put(b - 1, 7)
+        p = p + (b - a)
+    }
+}
+
+fn rev_error(t: i64, code: i64, msg: string) with IO, Mut, Panic {
+    print("error[E"); print_int(code); print("]: "); print(msg)
+    print(" at "); print_src_loc_for_tok(t); print("\n")
+    TYPECHECK_FAILED = 1
+}
+
+// Resolve local immutable witnesses in the caller. A missing operand is
+// represented by token -1; never infer a numeric certificate from it.
+fn rev_arg(call: i64, n: i64) -> i64 with Mut, Panic {
+    if call < 0 || call + 2 >= TC || TK[(call + 1) as usize] != 6 { return -1 }
+    var q = call + 2
+    var j: i64 = 0
+    var depth: i64 = 0
+    while q < TC {
+        let k = TK[q as usize]
+        if depth == 0 && k == 7 { break }
+        if j == n { return q }
+        if k == 6 || k == 41 || k == 8 { depth = depth + 1 }
+        if k == 7 || k == 42 || k == 9 { depth = depth - 1 }
+        if depth == 0 && k == 28 { j = j + 1 }
+        q = q + 1
+    }
+    return -1
+}
+
+fn rev_origin(t: i64) -> i64 with Mut, Panic {
+    if t < 0 || t + 1 >= TC || TK[t as usize] != 3 || TK[(t + 1) as usize] == 6 { return t }
+    var p = t - 1
+    var depth: i64 = 0
+    while p > 0 && TK[p as usize] != 1 {
+        if TK[p as usize] == 9 { depth = depth + 1 }
+        if TK[p as usize] == 8 && depth > 0 { depth = depth - 1 }
+        if depth == 0 && TK[p as usize] == 11 && tok_text_same(p + 1, t) {
+            var q = p + 2
+            while q < t && TK[q as usize] != 16 { q = q + 1 }
+            if q + 1 < t { return q + 1 }
+            return -1
+        }
+        p = p - 1
+    }
+    return t
+}
+
+fn rev_input(call: i64, n: i64) -> i64 with Mut, Panic {
+    rev_origin(rev_arg(call, n))
+}
+
+fn rev_const(call: i64, n: i64) -> i64 with Mut, Panic {
+    let t = rev_input(call, n)
+    if t < 0 { return -9223372036854775807 }
+    if TK[t as usize] == 4 { return TV[t as usize] }
+    if TK[t as usize] == 18 && t + 1 < TC && TK[(t + 1) as usize] == 4 { return 0 - TV[(t + 1) as usize] }
+    return -9223372036854775807
+}
+
+fn rev_definition(t: i64) -> i64 with Mut, Panic {
+    if t < 0 { return -1 }
+    var p: i64 = 1
+    while p + 1 < TC {
+        if TK[p as usize] == 1 && tok_text_same(p + 1, t) { return p }
+        p = p + 1
+    }
+    return -1
+}
+
+fn rev_kind(p: i64) -> i64 with Mut, Panic {
+    if token_is_ident_text(p, "refuse_moral_collider") { return 1 }
+    if token_is_ident_text(p, "refuse_mendelian_tail") { return 2 }
+    if token_is_ident_text(p, "refuse_tube_straddle") { return 3 }
+    if token_is_ident_text(p, "refuse_clarke_ambiguity") { return 4 }
+    0
+}
+
+fn rev_prescription(p: i64) -> i64 with Mut, Panic {
+    if token_is_ident_text(p, "prescribe_mediator_stratification") { return 1 }
+    if token_is_ident_text(p, "prescribe_el_genotyping") { return 2 }
+    if token_is_ident_text(p, "prescribe_optimal_tdm_window") { return 3 }
+    if token_is_ident_text(p, "prescribe_precision_refinement") { return 4 }
+    if token_is_ident_text(p, "prescribe_before_endogenous_seal") { return 5 }
+    0
+}
+
+// Bounds are signed and limited to a safe range for interval addition.
+fn rev_clarke(t: i64, upper: bool, depth: i64) -> i64 with Mut, Panic, Div {
+    let unknown = -9223372036854775807
+    if depth > 12 { return unknown }
+    if token_is_ident_text(t, "clarke_tube_literal") {
+        if upper { return rev_const(t, 1) }
+        return rev_const(t, 0)
+    }
+    if token_is_ident_text(t, "adjoint_o1_clarke_step") {
+        let g = rev_const(t, 2)
+        let r = rev_const(t, 3)
+        if g == unknown || r == unknown || g > 4611686018427387903 || g < -4611686018427387903 || r < 0 || r > 4611686018427387903 { return unknown }
+        if upper { return g + r }
+        return g - r
+    }
+    if token_is_ident_text(t, "clarke_join") {
+        let a = rev_clarke(rev_input(t, 0), upper, depth + 1)
+        let b = rev_clarke(rev_input(t, 1), upper, depth + 1)
+        if a == unknown || b == unknown { return unknown }
+        let sum = ls_wadd(a, b)
+        if (a < 0 && b < 0 && sum >= 0) || (a > 0 && b > 0 && sum <= 0) { return unknown }
+        return sum
+    }
+    unknown
+}
+
+fn rev_check_tube(p: i64, t: i64) with IO, Mut, Panic, Div {
+    let lo = rev_clarke(t, false, 0)
+    let hi = rev_clarke(t, true, 0)
+    if lo == -9223372036854775807 || hi == -9223372036854775807 || lo > hi || (lo <= 0 && hi >= 0) {
+        rev_error(p, 382, "descent requires an ordered Clarke interval excluding zero")
+    }
+}
+
+fn rev_check_time(p: i64, kind: i64) with IO, Mut, Panic, Div {
+    let source = rev_input(p, 0)
+    let mechanism = if kind == 5 { rev_const(p, 1) } else { kind }
+    let first = if kind == 1 || kind == 4 { 2 } else { 3 }
+    let dt = rev_const(p, first)
+    let now = rev_const(p, first + 1)
+    let seal = rev_const(source, 1)
+    if mechanism != rev_kind(source) || rev_const(source, 0) < 0 || now < rev_const(source, 0) || now >= seal || dt < 0 {
+        rev_error(p, 384, "invalid mechanism or decision time")
+        return
+    }
+    if kind == 5 {
+        let env = rev_input(p, 5)
+        let lower = rev_const(env, 0)
+        if !token_is_ident_text(env, "seal_envelope_literal") || (lower >= 0 && (now >= lower || dt >= lower - now)) {
+            rev_error(p, 389, "arrival lacks a certified lower seal bound")
+        }
+        return
+    }
+    var start = now
+    if kind == 3 {
+        rev_check_tube(p, rev_input(p, 1))
+        start = rev_const(p, 2)
+    }
+    if start < now || start >= seal || dt >= seal - start || rev_const(p, first + 2) != seal {
+        rev_error(p, 384, "arrival must strictly precede seal")
+    }
+}
+
+// A returned pair may share a dropped mediator. Follow the connected
+// component formed by identifiers co-occurring in branch conditions.
+fn rev_coupled(call: i64) -> bool with Mut, Panic, Div {
+    let f = rev_definition(call)
+    if f < 0 { return false }
+    var a = f + 2
+    while a < TC && TK[a as usize] != 8 { a = a + 1 }
+    let end = find_matching_body_close(a)
+    var link: [i64; 64] = [-1; 64]
+    var group: [i64; 64] = [0; 64]
+    var count: i64 = 0
+    var i = a + 1
+    while i < end {
+        if TK[i as usize] == 13 {
+            var root: i64 = -1
+            var j = i + 1
+            while j < end && TK[j as usize] != 8 {
+                if TK[j as usize] == 3 && TK[(j - 1) as usize] != 50 && TK[(j + 1) as usize] != 6 {
+                    var k: i64 = 0
+                    while k < count && !tok_text_same(j, link[k as usize]) { k = k + 1 }
+                    if k == count {
+                        if count == 64 { return true }
+                        link[count as usize] = j
+                        group[count as usize] = count
+                        count = count + 1
+                    }
+                    let old = group[k as usize]
+                    if root < 0 { root = old }
+                    var v: i64 = 0
+                    while v < count {
+                        if group[v as usize] == old { group[v as usize] = root }
+                        v = v + 1
+                    }
+                }
+                j = j + 1
+            }
+        }
+        if TK[i as usize] == 2 && i + 2 < end && TK[(i + 2) as usize] == 8 {
+            let stop = find_matching_body_close(i + 2)
+            var q = i + 3
+            var fields: [i64; 64] = [0; 64]
+            while q + 1 < stop {
+                if TK[q as usize] == 43 {
+                    var k: i64 = 0
+                    while k < count {
+                        if tok_text_same(q + 1, link[k as usize]) {
+                            let g = group[k as usize]
+                            if fields[g as usize] != 0 { return true }
+                            fields[g as usize] = 1
+                        }
+                        k = k + 1
+                    }
+                }
+                q = q + 1
+            }
+        }
+        i = i + 1
+    }
+    false
+}
+
+fn rev_check_call(p: i64) with IO, Mut, Panic, Div {
+    let a = rev_input(p, 0)
+    let b = rev_input(p, 1)
+    if token_is_ident_text(p, "assert_independent_pair") && a == b && rev_coupled(a) {
+        rev_error(p, 375, "independence not proven after selection")
+    }
+    if token_is_ident_text(p, "nonlinear_reciprocal_exposure") && token_is_ident_text(b, "mean_across_groups") {
+        rev_error(p, 376, "nonlinear exposure on collapsed groups")
+    }
+    if token_is_ident_text(p, "decide_individual_safety") && token_is_ident_text(a, "mean_across_groups") {
+        rev_error(p, 377, "group average cannot certify individual safety")
+    }
+    if token_is_ident_text(p, "decide_gaussian_tail") && (token_is_ident_text(a, "mean_across_groups") || token_is_ident_text(a, "group_unit_observation")) {
+        rev_error(p, 377, "unresolved mixture cannot certify Gaussian tails")
+    }
+    if token_is_ident_text(p, "group_unit_observation") {
+        var q = p - 1
+        while q > 0 && TK[q as usize] != 1 {
+            if token_is_ident_text(q, "seal_fold_group") && rev_const(q, 1) == rev_const(p, 3) { rev_error(p, 378, "sealed group reopened") }
+            q = q - 1
+        }
+    }
+    if token_is_ident_text(p, "q_inject_scaled") && (rev_const(p, 1) < 0 || rev_const(p, 1) != rev_const(p, 3)) {
+        rev_error(p, 379, "incompatible fixed-point scales")
+    }
+    if token_is_ident_text(p, "certify_forensic_unique") && (token_is_ident_text(a, "qlift_damped_lane") || (token_is_ident_text(a, "attach_reversible_transcript") && token_is_ident_text(rev_input(a, 0), "qlift_damped_lane"))) {
+        rev_error(p, 379, "lossy lane lacks a matching reversible transcript")
+    }
+    if token_is_ident_text(p, "adjoint_o1_raw_ste") || token_is_ident_text(p, "adjoint_o1_clarke_step") {
+        if !token_is_ident_text(rev_definition(a) - 1, "reversible") || token_is_ident_text(b, "tape_allocated_primal") {
+            rev_error(p, 381, "adjoint requires a tape-free reversible primal")
+        }
+    }
+    if token_is_ident_text(p, "certify_descent_step") { rev_check_tube(p, a) }
+    if token_is_ident_text(p, "unwrap_or_default_dose") { rev_error(p, 383, "refusal cannot be defaulted") }
+    if rev_kind(p) != 0 {
+        var uses: i64 = 0
+        var q = p + 1
+        while q < TC && TK[q as usize] != 1 {
+            if rev_prescription(q) != 0 && rev_input(q, 0) == p { uses = uses + 1 }
+            q = q + 1
+        }
+        if uses != 1 { rev_error(p, 383, "refusal must be discharged exactly once") }
+    }
+    let kind = rev_prescription(p)
+    if kind != 0 { rev_check_time(p, kind) }
+    if token_is_ident_text(p, "decode_syndrome_o1") && !token_is_ident_text(a, "witness_syndrome_2moment") {
+        rev_error(p, 385, "decoding needs two syndrome moments")
+    }
+    if token_is_ident_text(p, "contract_affine_fwd") || token_is_ident_text(p, "contract_affine_bwd") || token_is_ident_text(p, "falsify_bidirectional_meet") {
+        if !token_is_ident_text(rev_definition(a) - 1, "reversible") || token_is_ident_text(b, "drop_ulp_radius") || token_is_ident_text(rev_input(p, 2), "drop_ulp_radius") {
+            rev_error(p, 386, "reversible step and retained ULP radius required")
+        }
+    }
+    if token_is_ident_text(p, "unwrap_dark_point_unchecked") || token_is_ident_text(p, "extract_dark_bounds_checked") {
+        if !token_is_ident_text(a, "certify_nonempty_meet") { rev_error(p, 387, "uncertified latent extraction") }
+    }
+    if token_is_ident_text(p, "fuse_seq") || token_is_ident_text(p, "fuse_joint2") {
+        if token_is_ident_text(b, "sample_persistent_at") {
+            let tau = rev_input(b, 1)
+            if token_is_ident_text(tau, "adaptive_tdm_clock") || (tau >= 0 && TK[tau as usize] == 13) {
+                rev_error(p, 388, "endogenous sample requires an innovation")
+            }
+        }
+    }
+}
+
+fn rev_lower() with IO, Mut, Panic, Div {
+    if REV_PENDING == 0 { return }
+    REV_OUT = TC
+    var p: i64 = 0
+    while p < TC {
+        if token_is_ident_text(p, "reversible") && p + 4 < TC && TK[(p + 1) as usize] == 1 {
+            var open = p + 5
+            while open < TC && TK[open as usize] != 8 { open = open + 1 }
+            let end = find_matching_body_close(open)
+            if end >= TC { tc_error_hard(p, "unterminated reversible function"); return }
+            rev_range(p + 1, open + 1)
+            rev_shear_body(open + 1, end, p + 4, false)
+            if TYPECHECK_FAILED != 0 { return }
+            rev_put(end, 9)
+            rev_put(p + 1, 1)
+            rev_inverse_name(p + 2)
+            rev_range(p + 3, open + 1)
+            rev_shear_body(open + 1, end, p + 4, true)
+            rev_put(end, 9)
+            p = end + 1
+        } else if token_is_ident_text(p, "invert") && p + 2 < TC && TK[(p + 1) as usize] == 3 && TK[(p + 2) as usize] == 6 {
+            rev_inverse_name(p + 1)
+            p = p + 2
+        } else {
+            if p > 0 && p + 1 < TC && TK[p as usize] == 3 && TK[(p + 1) as usize] == 6 && TK[(p - 1) as usize] != 1 && tok_is_in_main_file(p) {
+                rev_check_call(p)
+            }
+            if TK[p as usize] >= 900 { tc_compound_assign_lex(p); return }
+            rev_put(p, TK[p as usize])
+            p = p + 1
+        }
+    }
+    if TOKEN_OVERFLOW != 0 { tc_error_hard(0, "reversible expansion exceeds token capacity"); return }
+    var i: i64 = 0
+    while TC + i < REV_OUT {
+        tok_copy(i, TC + i)
+        i = i + 1
+    }
+    TC = i
+}
+
 fn lex_all() with IO, Mut, Panic, Div {
     TC = 0
     DOC_COUNT = 0
@@ -9583,13 +9982,8 @@ fn lex_all() with IO, Mut, Panic, Div {
         if c == 61 && p + 1 < SRC_LEN && sb(p + 1) == 62 { TK[TC as usize] = 52; TS[TC as usize] = p; TE[TC as usize] = p + 2; TL[TC as usize] = cur_line; TC = TC + 1; p = p + 2; continue }
         if c == 38 && p + 1 < SRC_LEN && sb(p + 1) == 38 { TK[TC as usize] = 30; TS[TC as usize] = p; TE[TC as usize] = p + 2; TL[TC as usize] = cur_line; TC = TC + 1; p = p + 2; continue }
         if c == 124 && p + 1 < SRC_LEN && sb(p + 1) == 124 { TK[TC as usize] = 31; TS[TC as usize] = p; TE[TC as usize] = p + 2; TL[TC as usize] = cur_line; TC = TC + 1; p = p + 2; continue }
-        // Compound assignment (E260). lean_single has no `op=` statement form: `x += e`
-        // used to lex as `x` `+` `=` `e`, fall through compile_stmt to the expression-
-        // statement arm, and compile as a discarded expression -- `x` unchanged, no
-        // diagnostic. Refuse it here, where both backends share one token stream. The
-        // operator token is still emitted (and `=` lexed as before) so parsing proceeds
-        // exactly as it did; the typecheck gate in compile_all / compile_all_arm64 then
-        // refuses to write the binary.
+        // Preserve compound operators for reversible lowering. Other
+        // contexts still receive E260 before code generation.
         if (c == 60 || c == 62) && p + 2 < SRC_LEN && sb(p + 1) == c && sb(p + 2) == 61 {
             if c == 62 { TK[TC as usize] = 39 } else { TK[TC as usize] = 40 }
             TS[TC as usize] = p; TE[TC as usize] = p + 2; TL[TC as usize] = cur_line; TC = TC + 1; p = p + 2
@@ -9605,8 +9999,8 @@ fn lex_all() with IO, Mut, Panic, Div {
             if c == 38 { cak = 44 }
             if c == 124 { cak = 45 }
             if c == 94 { cak = 56 }
-            TK[TC as usize] = cak; TS[TC as usize] = p; TE[TC as usize] = p + 1; TL[TC as usize] = cur_line; TC = TC + 1; p = p + 1
-            tc_compound_assign_lex(TC - 1)
+            REV_PENDING = 1
+            TK[TC as usize] = 900 + cak; TS[TC as usize] = p; TE[TC as usize] = p + 1; TL[TC as usize] = cur_line; TC = TC + 1; p = p + 1
             continue
         }
         if c == 62 && p + 1 < SRC_LEN && sb(p + 1) == 62 { TK[TC as usize] = 39; TS[TC as usize] = p; TE[TC as usize] = p + 2; TL[TC as usize] = cur_line; TC = TC + 1; p = p + 2; continue }
@@ -54898,6 +55292,8 @@ fn main() -> i64 with IO, Mut, Panic, Div {
     // refuse differing same-named structs) before any pass reads a name.
     lmr_resolve()
     if LMR_FAILED != 0 { return 1 }
+    rev_lower()
+    if TYPECHECK_FAILED != 0 { return 1 }
     if SRC_OVERFLOW != 0 {
         print("error: source too large after module-local renaming\n")
         return 1
