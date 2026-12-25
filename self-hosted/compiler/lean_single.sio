@@ -769,6 +769,9 @@ var FSH_S7:  [i64; 16384] = [-1; 16384]
 // Channels 8..31 of each entry (24 words per entry), and the extra-channel
 // slots the next fsh_put stores (it resets them to -1 afterwards).
 var FSH_X:   [i64; 393216] = [-1; 393216]
+// A field Hessian uses a contiguous triangular block in the local frame.
+var FSH_HBASE: [i64; 16384] = [-1; 16384]
+var FSH_PUT_HBASE: i64 = -1
 var FSH_PUT_SX: [i64; 24] = [-1; 24]
 var EXPR_AGG0: i64 = -1
 var EXPR_AGG0_END: i64 = -1
@@ -796,8 +799,8 @@ var FSH_ARG_WORDS: i64 = 512
 // own (callee: CURRENT_FN; caller: the callee it just called) and then clears
 // it. A call through a path that does not write the block (an indirect call,
 // say) therefore reads zeros, never another call's shadows.
-var FSH_PEND_SLOT: [i64; 16896] = [0; 16896]
-var FSH_PEND_ADDR: [i64; 16896] = [0; 16896]
+var FSH_PEND_SLOT: [i64; 35328] = [0; 35328]
+var FSH_PEND_ADDR: [i64; 35328] = [0; 35328]
 var FSH_PEND_N: i64 = 0
 // sigma^2 of the caller's first-order channels 0-7, so a callee can form the
 // covariance of two values that depend on the same caller input
@@ -12905,6 +12908,7 @@ fn fsh_put(key: i64, v: i64, s0: i64, s1: i64, s2: i64, s3: i64, s4: i64, s5: i6
             if FSH_GEN[idx as usize] != FSH_GEN_CUR || FSH_KEY[idx as usize] == key {
                 FSH_GEN[idx as usize] = FSH_GEN_CUR
                 FSH_KEY[idx as usize] = key
+                FSH_HBASE[idx as usize] = FSH_PUT_HBASE
                 FSH_V[idx as usize] = v
                 FSH_S0[idx as usize] = s0; FSH_S1[idx as usize] = s1; FSH_S2[idx as usize] = s2; FSH_S3[idx as usize] = s3
                 FSH_S4[idx as usize] = s4; FSH_S5[idx as usize] = s5; FSH_S6[idx as usize] = s6; FSH_S7[idx as usize] = s7
@@ -12918,12 +12922,14 @@ fn fsh_put(key: i64, v: i64, s0: i64, s1: i64, s2: i64, s3: i64, s4: i64, s5: i6
         }
     }
     var r: i64 = 0
+    FSH_PUT_HBASE = -1
     while r < 24 { FSH_PUT_SX[r as usize] = -1; r = r + 1 }
 }
 
 // Channel words carried per f64 field across a call: variance + channels 0-7,
 // and channels 8..31 when they can cross calls at all (SX_XCALL).
 fn fsh_nch() -> i64 with Mut {
+    if H_XCALL != 0 { return 69 }
     if SX_XCALL != 0 { return 33 }
     9
 }
@@ -12931,6 +12937,7 @@ fn fsh_nch() -> i64 with Mut {
 fn fsh_del(key: i64) with Mut, Panic, Div {
     let idx = fsh_find(key)
     if idx >= 0 {
+        FSH_HBASE[idx as usize] = -1
         FSH_V[idx as usize] = -1
         FSH_S0[idx as usize] = -1; FSH_S1[idx as usize] = -1; FSH_S2[idx as usize] = -1; FSH_S3[idx as usize] = -1
         FSH_S4[idx as usize] = -1; FSH_S5[idx as usize] = -1; FSH_S6[idx as usize] = -1; FSH_S7[idx as usize] = -1
@@ -12965,6 +12972,7 @@ fn fsh_copy_region(dst0: i64, src0: i64, nwords: i64) with Mut, Panic, Div {
         if src0 != -1 && si >= 0 {
             var j: i64 = 0
             while j < 24 { FSH_PUT_SX[j as usize] = FSH_X[(si * 24 + j) as usize]; j = j + 1 }
+            FSH_PUT_HBASE = FSH_HBASE[si as usize]
             fsh_put(dst0 - w, FSH_V[si as usize], FSH_S0[si as usize], FSH_S1[si as usize], FSH_S2[si as usize], FSH_S3[si as usize],
                 FSH_S4[si as usize], FSH_S5[si as usize], FSH_S6[si as usize], FSH_S7[si as usize])
         } else {
@@ -12978,6 +12986,12 @@ fn fsh_copy_region(dst0: i64, src0: i64, nwords: i64) with Mut, Panic, Div {
 fn fsh_set_from_expr(key: i64) with Mut, Panic, Div {
     var j: i64 = 0
     while j < 24 { FSH_PUT_SX[j as usize] = EXPR_SX[j as usize]; j = j + 1 }
+    if H_XCALL != 0 {
+        FSH_PUT_HBASE = NEXT_SLOT
+        NEXT_SLOT = NEXT_SLOT + 36
+        kl16g_snapshot_htri()
+        kl16g_spill_htri(FSH_PUT_HBASE)
+    }
     fsh_put(key, EXPR_VSHADOW, EXPR_SSHADOW, EXPR_SSHADOW_1, EXPR_SSHADOW_2, EXPR_SSHADOW_3,
         EXPR_SSHADOW_4, EXPR_SSHADOW_5, EXPR_SSHADOW_6, EXPR_SSHADOW_7)
 }
@@ -13014,7 +13028,9 @@ fn fsh_load_to_expr(key: i64) with Mut, Panic, Div {
         EXPR_SSHADOW_1 = -1; EXPR_SSHADOW_2 = -1; EXPR_SSHADOW_3 = -1; EXPR_SSHADOW_4 = -1
         EXPR_SSHADOW_5 = -1; EXPR_SSHADOW_6 = -1; EXPR_SSHADOW_7 = -1; sx_clear()
     }
-    fsh_clear_expr_hessian()
+    if idx >= 0 && FSH_HBASE[idx as usize] >= 0 {
+        kl16g_bind_htri(FSH_HBASE[idx as usize])
+    } else { fsh_clear_expr_hessian() }
 }
 
 fn fsh_type_is_plain_struct(ty: i64, ty_hash: i64) -> bool with Panic, Mut {
@@ -13082,6 +13098,11 @@ fn fsh_chan_slot(idx: i64, c: i64) -> i64 with Mut {
     if c == 6 { return FSH_S5[idx as usize] }
     if c == 7 { return FSH_S6[idx as usize] }
     if c == 8 { return FSH_S7[idx as usize] }
+    if c >= 33 {
+        let base = FSH_HBASE[idx as usize]
+        if base < 0 { return -1 }
+        return base + c - 33
+    }
     FSH_X[(idx * 24 + c - 9) as usize]
 }
 
@@ -13113,7 +13134,7 @@ fn fsh_emit_bss_to_region_x86(region: i64, ty_hash: i64, bss_off: i64, stride: i
     fsh_collect_words(ty_hash)
     var i: i64 = 0
     while i < FSH_WORDS_N && j0 + i < stride {
-        var sl: [i64; 33] = [-1; 33]
+        var sl: [i64; 69] = [-1; 69]
         var c: i64 = 0
         while c < fsh_nch() {
             emit_load_abs_qword_to_rax_x86(GL_BSS_BASE + bss_off + (c * stride + j0 + i) * 8)
@@ -13125,6 +13146,7 @@ fn fsh_emit_bss_to_region_x86(region: i64, ty_hash: i64, bss_off: i64, stride: i
         }
         var xj: i64 = 0
         while xj < 24 { FSH_PUT_SX[xj as usize] = sl[(9 + xj) as usize]; xj = xj + 1 }
+        FSH_PUT_HBASE = sl[33]
         fsh_put(region - FSH_WORDS[i as usize], sl[0], sl[1], sl[2], sl[3], sl[4], sl[5], sl[6], sl[7], sl[8])
         i = i + 1
     }
@@ -13221,7 +13243,7 @@ fn fsh_pend_region_x86(region: i64, ty_hash: i64, bss_off: i64, stride: i64, j0:
     fsh_collect_words(ty_hash)
     var i: i64 = 0
     while i < FSH_WORDS_N && j0 + i < stride {
-        var sl: [i64; 33] = [-1; 33]
+        var sl: [i64; 69] = [-1; 69]
         var c: i64 = 0
         while c < fsh_nch() {
             let ns = NEXT_SLOT
@@ -13229,7 +13251,7 @@ fn fsh_pend_region_x86(region: i64, ty_hash: i64, bss_off: i64, stride: i64, j0:
             emit_imm64(0)
             emit_store_var(ns)
             sl[c as usize] = ns
-            if FSH_PEND_N < 16896 {
+            if FSH_PEND_N < 35328 {
                 FSH_PEND_SLOT[FSH_PEND_N as usize] = ns
                 FSH_PEND_ADDR[FSH_PEND_N as usize] = GL_BSS_BASE + bss_off + (c * stride + j0 + i) * 8
                 FSH_PEND_N = FSH_PEND_N + 1
@@ -13238,6 +13260,7 @@ fn fsh_pend_region_x86(region: i64, ty_hash: i64, bss_off: i64, stride: i64, j0:
         }
         var xj: i64 = 0
         while xj < 24 { FSH_PUT_SX[xj as usize] = sl[(9 + xj) as usize]; xj = xj + 1 }
+        FSH_PUT_HBASE = sl[33]
         fsh_put(region - FSH_WORDS[i as usize], sl[0], sl[1], sl[2], sl[3], sl[4], sl[5], sl[6], sl[7], sl[8])
         i = i + 1
     }
@@ -33867,6 +33890,17 @@ fn compile_stmt() with IO, Mut, Panic, Div {
                     VAR_SSHADOW_6[vix as usize] = fs6
                     VAR_SSHADOW_7[vix as usize] = fs7
                     VAR_HSHADOW_00[vix as usize] = fh
+                    if H_XCALL != 0 {
+                        // The loop back edge must update all mixed partials.
+                        NEXT_SLOT = fh + 36
+                        kl16g_snapshot_htri()
+                        kl16g_spill_htri(fh)
+                        var hj: i64 = 1
+                        while hj < 36 {
+                            var_shadow_set(9 + hj, vix, fh + hj)
+                            hj = hj + 1
+                        }
+                    }
                     // #2776: fixed slots for the extra channels too.
                     if FSH_ACTIVE != 0 && vix < 2048 {
                         var fsx: i64 = 0
@@ -33893,41 +33927,43 @@ fn compile_stmt() with IO, Mut, Panic, Div {
                     VAR_SSHADOW_7[vix as usize] = EXPR_SSHADOW_7
                     VAR_HSHADOW_00[vix as usize] = EXPR_HSHADOW_00
                 }
-                VAR_HSHADOW_01[vix as usize] = EXPR_HSHADOW_01
-                VAR_HSHADOW_02[vix as usize] = EXPR_HSHADOW_02
-                VAR_HSHADOW_03[vix as usize] = EXPR_HSHADOW_03
-                VAR_HSHADOW_11[vix as usize] = EXPR_HSHADOW_11
-                VAR_HSHADOW_12[vix as usize] = EXPR_HSHADOW_12
-                VAR_HSHADOW_13[vix as usize] = EXPR_HSHADOW_13
-                VAR_HSHADOW_22[vix as usize] = EXPR_HSHADOW_22
-                VAR_HSHADOW_23[vix as usize] = EXPR_HSHADOW_23
-                VAR_HSHADOW_33[vix as usize] = EXPR_HSHADOW_33
-                VAR_HSHADOW_04[vix as usize] = EXPR_HSHADOW_04
-                VAR_HSHADOW_05[vix as usize] = EXPR_HSHADOW_05
-                VAR_HSHADOW_06[vix as usize] = EXPR_HSHADOW_06
-                VAR_HSHADOW_07[vix as usize] = EXPR_HSHADOW_07
-                VAR_HSHADOW_14[vix as usize] = EXPR_HSHADOW_14
-                VAR_HSHADOW_15[vix as usize] = EXPR_HSHADOW_15
-                VAR_HSHADOW_16[vix as usize] = EXPR_HSHADOW_16
-                VAR_HSHADOW_17[vix as usize] = EXPR_HSHADOW_17
-                VAR_HSHADOW_24[vix as usize] = EXPR_HSHADOW_24
-                VAR_HSHADOW_25[vix as usize] = EXPR_HSHADOW_25
-                VAR_HSHADOW_26[vix as usize] = EXPR_HSHADOW_26
-                VAR_HSHADOW_27[vix as usize] = EXPR_HSHADOW_27
-                VAR_HSHADOW_34[vix as usize] = EXPR_HSHADOW_34
-                VAR_HSHADOW_35[vix as usize] = EXPR_HSHADOW_35
-                VAR_HSHADOW_36[vix as usize] = EXPR_HSHADOW_36
-                VAR_HSHADOW_37[vix as usize] = EXPR_HSHADOW_37
-                VAR_HSHADOW_44[vix as usize] = EXPR_HSHADOW_44
-                VAR_HSHADOW_45[vix as usize] = EXPR_HSHADOW_45
-                VAR_HSHADOW_46[vix as usize] = EXPR_HSHADOW_46
-                VAR_HSHADOW_47[vix as usize] = EXPR_HSHADOW_47
-                VAR_HSHADOW_55[vix as usize] = EXPR_HSHADOW_55
-                VAR_HSHADOW_56[vix as usize] = EXPR_HSHADOW_56
-                VAR_HSHADOW_57[vix as usize] = EXPR_HSHADOW_57
-                VAR_HSHADOW_66[vix as usize] = EXPR_HSHADOW_66
-                VAR_HSHADOW_67[vix as usize] = EXPR_HSHADOW_67
-                VAR_HSHADOW_77[vix as usize] = EXPR_HSHADOW_77
+                if H_XCALL == 0 || decl_is_mut != 1 || EXPR_IS_F64 != 1 {
+                    VAR_HSHADOW_01[vix as usize] = EXPR_HSHADOW_01
+                    VAR_HSHADOW_02[vix as usize] = EXPR_HSHADOW_02
+                    VAR_HSHADOW_03[vix as usize] = EXPR_HSHADOW_03
+                    VAR_HSHADOW_11[vix as usize] = EXPR_HSHADOW_11
+                    VAR_HSHADOW_12[vix as usize] = EXPR_HSHADOW_12
+                    VAR_HSHADOW_13[vix as usize] = EXPR_HSHADOW_13
+                    VAR_HSHADOW_22[vix as usize] = EXPR_HSHADOW_22
+                    VAR_HSHADOW_23[vix as usize] = EXPR_HSHADOW_23
+                    VAR_HSHADOW_33[vix as usize] = EXPR_HSHADOW_33
+                    VAR_HSHADOW_04[vix as usize] = EXPR_HSHADOW_04
+                    VAR_HSHADOW_05[vix as usize] = EXPR_HSHADOW_05
+                    VAR_HSHADOW_06[vix as usize] = EXPR_HSHADOW_06
+                    VAR_HSHADOW_07[vix as usize] = EXPR_HSHADOW_07
+                    VAR_HSHADOW_14[vix as usize] = EXPR_HSHADOW_14
+                    VAR_HSHADOW_15[vix as usize] = EXPR_HSHADOW_15
+                    VAR_HSHADOW_16[vix as usize] = EXPR_HSHADOW_16
+                    VAR_HSHADOW_17[vix as usize] = EXPR_HSHADOW_17
+                    VAR_HSHADOW_24[vix as usize] = EXPR_HSHADOW_24
+                    VAR_HSHADOW_25[vix as usize] = EXPR_HSHADOW_25
+                    VAR_HSHADOW_26[vix as usize] = EXPR_HSHADOW_26
+                    VAR_HSHADOW_27[vix as usize] = EXPR_HSHADOW_27
+                    VAR_HSHADOW_34[vix as usize] = EXPR_HSHADOW_34
+                    VAR_HSHADOW_35[vix as usize] = EXPR_HSHADOW_35
+                    VAR_HSHADOW_36[vix as usize] = EXPR_HSHADOW_36
+                    VAR_HSHADOW_37[vix as usize] = EXPR_HSHADOW_37
+                    VAR_HSHADOW_44[vix as usize] = EXPR_HSHADOW_44
+                    VAR_HSHADOW_45[vix as usize] = EXPR_HSHADOW_45
+                    VAR_HSHADOW_46[vix as usize] = EXPR_HSHADOW_46
+                    VAR_HSHADOW_47[vix as usize] = EXPR_HSHADOW_47
+                    VAR_HSHADOW_55[vix as usize] = EXPR_HSHADOW_55
+                    VAR_HSHADOW_56[vix as usize] = EXPR_HSHADOW_56
+                    VAR_HSHADOW_57[vix as usize] = EXPR_HSHADOW_57
+                    VAR_HSHADOW_66[vix as usize] = EXPR_HSHADOW_66
+                    VAR_HSHADOW_67[vix as usize] = EXPR_HSHADOW_67
+                    VAR_HSHADOW_77[vix as usize] = EXPR_HSHADOW_77
+                }
                 // β⁹ GTT: persist the RHS expression's channel topology
                 // into the newly-bound variable, then reset EXPR_CH_SET.
                 VAR_DISCARDED[vix as usize] = EXPR_DISCARDED
@@ -34151,6 +34187,10 @@ fn compile_stmt() with IO, Mut, Panic, Div {
                             EXPR_SSHADOW_4, EXPR_SSHADOW_5, EXPR_SSHADOW_6, EXPR_SSHADOW_7,
                             EXPR_HSHADOW_00
                         )
+                        if H_XCALL != 0 {
+                            kl16g_snapshot_htri()
+                            kl16g_spill_htri(dh)
+                        }
                     }
                     // #2776: and the extra channels' fixed slots.
                     if ty_vi < 2048 {
