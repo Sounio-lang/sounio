@@ -26,6 +26,11 @@ done
 printf 'agreement %d/%d\n' "$agree" "$total"
 [[ $agree -eq $total && $total -gt 0 ]]
 
+printf '# G0\nrun let x=1in x\n' > "$work/adjacent-in.scg"
+printf 'typed num\n' > "$work/expected"
+"$driver" "$work/adjacent-in.scg" > "$work/actual"
+diff -u "$work/expected" "$work/actual"
+
 # The shared large-coefficient witnesses cover exact arithmetic. Exercise the
 # resource boundary separately so exit 2 cannot be mistaken for a verdict.
 {
