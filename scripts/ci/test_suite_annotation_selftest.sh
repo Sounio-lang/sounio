@@ -149,12 +149,14 @@ fn main() -> i32 with IO {
 SIO
             printf '%s\n' "$src" > "$TMP/native.list"
             expect_rc 1 "$TMP/native.log" run_list "$TMP/native.list"
-            grep -Fq "missing stdout" "$TMP/native.log" || fail "$key did not reject log-only output"
+            marker="missing stdout: 77"
+            if [[ "$key" == expect-stdout-contains ]]; then marker="missing stdout contains: 77"; fi
+            grep -Fq "$marker" "$TMP/native.log" || fail "$key: expected harness diagnostic '$marker'"
             grep -Fq "$src" "$SOUNIO_TEST_RESULTS_DIR/result_1.log" || fail "compiler log lost"
 
             sed -i 's/println("0")/println("177")/' "$src"
             expect_rc 0 "$TMP/native.log" run_list "$TMP/native.list"
-            grep -Fq "PASS" "$TMP/native.log" || fail "$key rejected partial output"
+            grep -Fq "PASS  ${src##*/}" "$TMP/native.log" || fail "$key rejected partial output"
 
             sed -i 's/return 0/return 9/' "$src"
             expect_rc 1 "$TMP/native.log" run_list "$TMP/native.list"
