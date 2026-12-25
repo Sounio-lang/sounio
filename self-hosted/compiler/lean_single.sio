@@ -7454,7 +7454,8 @@ fn stmt_is_deref_indexed_elem_field_store(p0: i64) -> bool with Panic, Mut {
 // stmt_is_field_field_store_shape at :23245.
 fn stmt_is_ident_indexed_elem_field_store(p0: i64) -> bool with Panic, Mut {
     if TK[p0 as usize] != 3 { return false }        // bare-ident root
-    if TK[(p0 + 1) as usize] != 50 { return false } // must start with `. field`, not `[`
+    let array_root = TK[(p0 + 1) as usize] == 41
+    if !array_root && TK[(p0 + 1) as usize] != 50 { return false }
     var p = p0 + 1
     var saw_index: i64 = 0
     var fields: i64 = 0
@@ -7473,13 +7474,14 @@ fn stmt_is_ident_indexed_elem_field_store(p0: i64) -> bool with Panic, Mut {
                 if TK[p as usize] == 42 { depth = depth - 1 }
                 p = p + 1
             }
-            saw_index = 1
+            saw_index = saw_index + 1
             continue
         }
         if TK[p as usize] == 16 {                   // =
             // As the deref twin: three or more field hops with no index
             // (`s.builder.func.abi = abi`, self-hosted/hlir/lower.sio:524-1993) had no
             // handler and lost the store.
+            if array_root && saw_index < 2 { return false }
             if saw_index == 0 && fields < 3 { return false }
             if p < p0 + 3 { return false }
             // Same two terminal forms as the deref twin: `. field =` (field of an element)
@@ -7615,7 +7617,7 @@ fn ident_chain_root_supported(p0: i64) -> bool with Panic, Mut, Div {
         let it = ptr_hash_inner_ty(vh)
         return it == 6 || it == 8
     }
-    return vt == 6
+    return vt == 6 || vt == 8
 }
 
 fn token_chain_root_is_pointer(p0: i64) -> bool with Panic, Mut, Div {
@@ -19426,6 +19428,11 @@ fn compile_primary() with IO, Mut, Panic, Div {
                 if ty_eq(elem_ty, elem_hash, EXPR_TY, EXPR_TY_HASH) == false {
                     tc_error_hard(EP - 1, "array literal elements must have the same type")
                 }
+            }
+            // A named aggregate in a literal contributes a value, even
+            // when several elements were initialized from the same place.
+            if (elem_ty == 6 || elem_ty == 8) && LAST_EXPR_VAR_IDX >= 0 {
+                materialize_aggregate_array_element_x86(arr_ty_hash_for_elem_type(arr_count, 8, elem_ty, elem_hash))
             }
             emit_store_var(base + arr_count - 1 - idx)
             idx = idx + 1
@@ -31310,7 +31317,8 @@ fn resolve_struct_index_by_field(fh: i64) -> i64 with Panic, Div, Mut {
 fn materialize_aggregate_array_element_x86(array_hash: i64) with Mut, Panic, Div {
     let elem_hash = arr_hash_elem_hash(array_hash)
     if elem_hash == 0 { return }
-    let elem_nslots = struct_like_nslots(elem_hash)
+    let kind = if arr_hash_elem_ty(array_hash) == 8 { 8 } else { 6 }
+    let elem_nslots = if kind == 8 { arr_storage_slots(elem_hash) } else { struct_like_nslots(elem_hash) }
     if elem_nslots <= 0 { return }
     let src_slot = NEXT_SLOT
     NEXT_SLOT = NEXT_SLOT + 1
@@ -31322,7 +31330,7 @@ fn materialize_aggregate_array_element_x86(array_hash: i64) with Mut, Panic, Div
     emit_load_var(src_slot)
     em(0x48); em(0x89); em(0xc2)
     emit_load_var(dst_slot)
-    emit_copy_agg_to_ptr_x86(6, elem_hash)
+    emit_copy_agg_to_ptr_x86(kind, elem_hash)
 }
 
 fn materialize_aggregate_array_element_a64(array_hash: i64) with Mut, Panic, Div {
@@ -32322,6 +32330,10 @@ fn compile_chained_field_store(arm64: bool) with IO, Mut, Panic, Div {
     // the pointer to the struct's inline slots). Only the TYPE derivation differs.
     var cur_ty = VAR_TY[lvi as usize]
     var cur_hash = VAR_TY_HASH[lvi as usize]
+    if TK[(name_tok + 1) as usize] == 41 {
+        if cur_ty == 8 && VAR_MUT[lvi as usize] == 0 { tc_error_hard(name_tok, "cannot assign through immutable array binding") }
+        if cur_ty == 10 && ref_hash_mut(cur_hash) == 0 { tc_shared_ref_store(name_tok) }
+    }
     if type_is_pointer_like(cur_ty, cur_hash) {
         if root_inner == 1 && cur_ty == 10 && ref_hash_mut(cur_hash) == 0 {
             tc_shared_ref_store(name_tok)
@@ -33015,8 +33027,8 @@ fn compile_stmt() with IO, Mut, Panic, Div {
                 // Knowledge<T> element: scan the full type so the kind=7 element hash
                 // is captured (`[Knowledge[f64]; N]`); the single-token path below only
                 // handles simple names + registered structs.
-                if src_match(TS[EP as usize], TE[EP as usize] - TS[EP as usize], "Knowledge")
-                   && (TK[(EP + 1) as usize] == 41 || TK[(EP + 1) as usize] == 23) {
+                if TK[EP as usize] == 41 || (src_match(TS[EP as usize], TE[EP as usize] - TS[EP as usize], "Knowledge")
+                   && (TK[(EP + 1) as usize] == 41 || TK[(EP + 1) as usize] == 23)) {
                     scan_type(EP)
                     arr_elem_ty = SCAN_TY
                     arr_elem_hash = SCAN_TY_HASH
