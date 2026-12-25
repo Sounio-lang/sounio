@@ -21264,6 +21264,191 @@ fn inline_draw_x86(fi: i64) with IO, Mut, Panic, Div {
     EXPR_IS_F64 = if EXPR_TY == 2 { 1 } else { 0 }
 }
 
+// Single-shot unary i64 handlers. Each activation links a prompt in its
+// own stack frame (previous, operation, saved rsp, saved rbp, entry).
+// A tail resume returns to perform. An abort restores the prompt's
+// stack and bypasses the return clause, including across helper calls.
+var PROMPT_TOP: i64 = -1
+var PROMPT_MAY_ABORT: i64 = 0
+
+fn prompt_linear_live() -> bool with Mut, Panic {
+    var i: i64 = 0
+    while i < VAR_COUNT {
+        if VAR_LINEAR[i as usize] == 1 && VAR_MOVED[i as usize] == 0 { return true }
+        i = i + 1
+    }
+    false
+}
+
+fn prompt_addr() -> i64 with Mut, Panic, Div {
+    if PROMPT_TOP < 0 { PROMPT_TOP = GL_BSS_BASE + bss_alloc_aligned(8) }
+    PROMPT_TOP
+}
+
+fn prompt_op(effect_tok: i64, op: i64) -> i64 with Mut, Panic {
+    gl_name_hash(TS[effect_tok as usize], TE[effect_tok as usize]) * 65537 + gl_name_hash(TS[op as usize], TE[op as usize])
+}
+
+fn prompt_bind(t: i64) with Mut, Panic {
+    let slot = var_add(TS[t as usize], TE[t as usize])
+    emit_store_var(slot)
+    VAR_TY[(VAR_COUNT - 1) as usize] = 1
+}
+
+fn prompt_result() with Mut {
+    EXPR_TY = 1; EXPR_TY_HASH = 0; EXPR_IS_F64 = 0
+    LAST_EXPR_VAR_IDX = -1
+}
+
+fn prompt_perform(effect_tok: i64) with IO, Mut, Panic, Div {
+    let mask = user_effect_lookup(TS[effect_tok as usize], TE[effect_tok as usize])
+    if mask == 0 || (mask & FN_EFFECTS[CURRENT_FN as usize]) == 0 { tc_coded_error(effect_tok, 35, "operation outside declared or handled effects") }
+    let mode = prompt_mode(effect_tok, effect_tok + 2)
+    let op = prompt_op(effect_tok, effect_tok + 2)
+    EP = effect_tok + 4
+    compile_or()
+    if TK[EP as usize] != 7 || EXPR_TY != 1 { tc_error_hard(effect_tok, "expected a unary i64 operation"); return }
+    EP = EP + 1
+    if (mode == 2 || (PROMPT_MAY_ABORT & mask) != 0) && prompt_linear_live() {
+        tc_coded_error(effect_tok, if mode == 0 { 298 } else { 401 }, "live linear resource across abortable operation")
+    }
+    em(0x50)
+    emit_load_abs_qword_to_rax_x86(prompt_addr())
+    em(0x48); em(0xba); em64(op)
+    let loop_pc = CL
+    em(0x48); em(0x85); em(0xc0); em(0x75); em(2); em(0x0f); em(0x0b) // missing prompt traps
+    em(0x48); em(0x39); em(0x50); em(8)
+    em(0x74); em(8)
+    em(0x48); em(0x8b); em(0x00)
+    em(0xe9); let again = CL; em32(0); patch32(again, loop_pc)
+    em(0x48); em(0x89); em(0xc2) // rdx = matching frame
+    em(0x58); em(0x55)
+    em(0x48); em(0x8b); em(0x6a); em(24)
+    em(0xff); em(0x52); em(32)
+    em(0x5d)
+    prompt_result()
+}
+
+fn prompt_clause(mode: i64, at: i64, base: i64) -> bool with IO, Mut, Panic, Div {
+    let resumes = token_is_ident_text(EP, "resume")
+    if mode == 1 && !resumes { tc_coded_error(at, 399, "once operation must resume on every path") }
+    if mode == 2 && resumes { tc_coded_error(at, 400, "never operation cannot resume") }
+    if resumes { EP = EP + 1 }
+    compile_or()
+    if EXPR_TY != 1 { tc_error_hard(at, "expected i64 clause result") }
+    if resumes {
+        em(0xc3)
+    } else {
+        em(0x48); em(0x8b); em(0xa5); em32(0 - (base - 2) * 8)
+    }
+    resumes
+}
+
+fn prompt_mode(effect_tok: i64, op: i64) -> i64 with IO, Mut, Panic, Div {
+    var j: i64 = 0
+    while j + 3 < TC {
+        if token_is_ident_text(j, "effect") && tok_text_same(j + 1, effect_tok) && TK[(j + 2) as usize] == 8 {
+            let end = find_matching_body_close(j + 2)
+            var q = j + 3
+            var mode: i64 = 0
+            while q < end {
+                if token_is_ident_text(q, "resumes") {
+                    if token_is_ident_text(q + 2, "once") { mode = 1 }
+                    if token_is_ident_text(q + 2, "never") { mode = 2 }
+                    if token_is_ident_text(q + 2, "at_most_once") { mode = 3 }
+                }
+                if TK[q as usize] == 1 && (tok_text_same(q + 1, op) || token_is_ident_text(op, "_")) { return mode }
+                q = q + 1
+            }
+            break
+        }
+        j = j + 1
+    }
+    tc_error_hard(op, "unknown effect operation")
+    0
+}
+
+fn compile_prompt_x86(effect_tok: i64) with IO, Mut, Panic, Div {
+    let open = effect_tok + 2
+    let close = find_matching_body_close(open)
+    let on = close + 3
+    let end = find_matching_body_close(close + 2)
+    if end >= TC || !token_is_ident_text(on, "on") { tc_error_hard(effect_tok, "expected an operation clause"); return }
+    let mode = prompt_mode(effect_tok, on + 1)
+    if token_is_ident_text(on + 1, "_") && mode == 1 { tc_coded_error(on, 399, "once operation requires explicit resume"); return }
+    if TK[(on + 2) as usize] != 6 || TK[(on + 4) as usize] != 7 { tc_error_hard(on, "expected one operation argument"); return }
+    // Nonlocal exits would leave a dangling link to this stack frame.
+    var stmt = open + 1
+    while stmt < close {
+        if TK[stmt as usize] == 2 || token_is_ident_text(stmt, "break") || token_is_ident_text(stmt, "continue") {
+            tc_error_hard(stmt, "nonlocal exit in single-shot handler"); return
+        }
+        stmt = stmt + 1
+    }
+    let vc = VAR_COUNT
+    let top = prompt_addr()
+    NEXT_SLOT = NEXT_SLOT + 5
+    let base = NEXT_SLOT - 1
+    emit_load_abs_qword_to_rax_x86(top); emit_store_var(base)
+    emit_imm64(prompt_op(effect_tok, on + 1)); emit_store_var(base - 1)
+    em(0x48); em(0x89); em(0xe0); emit_store_var(base - 2)
+    em(0x48); em(0x89); em(0xe8); emit_store_var(base - 3)
+    em(0x48); em(0x8d); em(0x05); let entry = CL; em32(0)
+    emit_store_var(base - 4)
+    em(0x48); em(0x8d); em(0x85); em32(0 - base * 8)
+    emit_store_rax_to_abs_qword_x86(top)
+    em(0xe9); let run = CL; em32(0)
+    patch32(entry, CL)
+    prompt_bind(on + 3)
+    EP = on + 6
+    let block = TK[EP as usize] == 8
+    if block { EP = EP + 1 }
+    var abort1: i64 = -1
+    if TK[EP as usize] == 13 {
+        EP = EP + 1
+        compile_or()
+        if TK[EP as usize] != 8 || TK[(EP + 1) as usize] != 2 { tc_error_hard(on, "expected a tail operation return"); return }
+        EP = EP + 2
+        em(0x48); em(0x85); em(0xc0); em(0x0f); em(0x84); let fall = CL; em32(0)
+        if !prompt_clause(mode, on, base) { em(0xe9); abort1 = CL; em32(0) }
+        patch32(fall, CL)
+        if TK[EP as usize] != 9 { tc_error_hard(on, "expected end of conditional"); return }
+        EP = EP + 1
+    }
+    var abort2: i64 = -1
+    if !prompt_clause(mode, on, base) { em(0xe9); abort2 = CL; em32(0) }
+    if block && TK[EP as usize] == 9 { EP = EP + 1 }
+    let ret = EP
+    if TK[ret as usize] != 2 || TK[(ret + 1) as usize] != 6 || TK[(ret + 3) as usize] != 7 { tc_error_hard(on, "expected return clause"); return }
+    VAR_COUNT = vc
+    patch32(run, CL)
+    let old_mask = FN_EFFECTS[CURRENT_FN as usize]
+    let mask = user_effect_lookup(TS[effect_tok as usize], TE[effect_tok as usize])
+    FN_EFFECTS[CURRENT_FN as usize] = old_mask | mask
+    let old_abandon = PROMPT_MAY_ABORT
+    if mode != 1 && (abort1 >= 0 || abort2 >= 0) { PROMPT_MAY_ABORT = old_abandon | mask }
+    EP = open
+    compile_primary()
+    PROMPT_MAY_ABORT = old_abandon
+    FN_EFFECTS[CURRENT_FN as usize] = old_mask
+    var vi = vc
+    while vi < VAR_COUNT {
+        if VAR_LINEAR[vi as usize] != 0 && VAR_MOVED[vi as usize] == 0 { tc_coded_error(open, 40, "unconsumed linear value in handler") }
+        vi = vi + 1
+    }
+    VAR_COUNT = vc
+    prompt_bind(ret + 2)
+    EP = ret + 5
+    compile_or()
+    if EP != end { tc_error_hard(ret, "expected end of handler") }
+    if abort1 >= 0 { patch32(abort1, CL) }
+    if abort2 >= 0 { patch32(abort2, CL) }
+    em(0x50); emit_load_var(base); emit_store_rax_to_abs_qword_x86(top); em(0x58)
+    VAR_COUNT = vc
+    EP = end + 1
+    prompt_result()
+}
+
 fn compile_primary() with IO, Mut, Panic, Div {
     if tc_reject_rust_macro_at(EP) { }
     LAST_EXPR_IS_CLOSURE = 0
@@ -22289,6 +22474,10 @@ fn compile_primary() with IO, Mut, Panic, Div {
         EP = EP + 1
         let name_tok = EP - 1
         // A builtin handler masks its own effect only for the lexical block.
+        if src_match(ns, ne - ns, "perform") && EP + 3 < TC && TK[(EP + 1) as usize] == 50 && TK[(EP + 3) as usize] == 6 && user_effect_lookup(TS[EP as usize], TE[EP as usize]) != 0 {
+            prompt_perform(EP)
+            return
+        }
         if src_match(ns, ne - ns, "handle") && TK[EP as usize] == 23 && TK[(EP+1) as usize] == 3
             && TK[(EP+2) as usize] == 24 && TK[(EP+3) as usize] == 8 {
             let mask = effect_builtin_mask(TS[(EP+1) as usize], TE[(EP+1) as usize])
@@ -22300,6 +22489,10 @@ fn compile_primary() with IO, Mut, Panic, Div {
                 compile_primary()
                 FN_EFFECTS[CURRENT_FN as usize] = old
                 VAR_COUNT = vc
+                return
+            }
+            if TARGET_OS == 0 {
+                compile_prompt_x86(EP + 1)
                 return
             }
         }
@@ -26569,6 +26762,9 @@ fn compile_primary() with IO, Mut, Panic, Div {
             if fi >= 0 {
                 if FN_ARITY[fi as usize] != argc { tc_wrong_arity_hard(call_tok, FN_ARITY[fi as usize], argc) }
                 let callee_eff = effect_call_mask(FN_EFFECTS[fi as usize])
+                if (callee_eff & PROMPT_MAY_ABORT) != 0 && prompt_linear_live() {
+                    tc_coded_error(name_tok, 402, "live linear resource across abortable helper")
+                }
                 let caller_eff = effect_call_mask(FN_EFFECTS[CURRENT_FN as usize])
                 let callee_is_import = (FN_EFFECTS[fi as usize] & 2048) != 0
                 let caller_is_import = (FN_EFFECTS[CURRENT_FN as usize] & 2048) != 0
@@ -27313,7 +27509,7 @@ fn compile_primary() with IO, Mut, Panic, Div {
             // Use-after-move check: only for linear/affine struct variables
             if vi >= 0 && VAR_MOVED[vi as usize] == 1 && (VAR_LINEAR[vi as usize] == 1 || VAR_AFFINE[vi as usize] == 1) {
                 if VAR_LINEAR[vi as usize] == 1 {
-                    tc_linear_violation(EP - 1, "use of moved value")
+                    tc_coded_error(EP - 1, 39, "use of moved value")
                 } else {
                     tc_linear_violation(EP - 1, "use of moved value")
                 }
