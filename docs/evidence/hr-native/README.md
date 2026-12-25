@@ -62,7 +62,7 @@ The supported rate refers to independent states already loaded
 into local banks. Transfer, pipeline fill and drain are separate.
 A trajectory with feedback must wait for its previous result.
 
-## Compiler validation
+## Initial compiler validation
 
 The [build receipt](compiler.json) pins the compiler at `089ee97a43`.
 Job 53845 checked the tree, built Gen2 and verified IR parity on six
@@ -76,8 +76,8 @@ including the inverse calls, and passed the target checks.
 The canonical single-job reproduction is `fixed.sh` below. Allow
 four hours for the full job on the reference CPU node.
 
-The normal worktree build uses Gen1 in `artifacts/self-hosted/madaros`.
-The repository's prebuilt binary was left unchanged. When explicitly
+The initial tests used a local Gen1. The [distributed compiler](#distributed-compiler)
+now includes these targets. When explicitly
 selecting the fixed-point Gen2 via the launcher, also set
 `MADAROS_VMEM_LIMIT_KB=67108864` for that invocation. The default
 32 GiB virtual address limit returned 184. A 64 GiB limit passed
@@ -132,17 +132,26 @@ verified route reports and XSIM traces.
 
 ## Distributed compiler
 
+[Slurm job 54662](../gen2-fixpoint/39936b1dd91aee2d57acbe1d92bb92c5b8e1d203f17e2b1f207b28aa03c26f46.md) rebuilt the distributed executable and verified the Gen2 and Gen3 fixed point.
+
 With `SOUNIO_REQUIRE_COMMITTED_MADAROS=1`, the launcher reproduced the
 [complete input manifest](../hr-local/inputs.sha256). CI checks both
 directions, the original ABI, 4096 tuples per width, unsupported
 signatures and synthetic trace mutations on the host.
 
-[Slurm job 54502](shipped-physical.json) exercised the same verified
+[Slurm job 54502](physical-54502.json) exercised the same verified
 image on the physical U250 using these vectors. All four kernels again
 issued 2048 valid states in 2048 resident clocks in each of three full
 batches. The 694,656 output words and all cadence words matched.
 The raw capture matched job 53854 byte for byte. The run directory is
 `/orangefs/training/hr-official-20261225/device`.
+
+After review, the compiler learned to preserve statements on the same
+line as the outer braces, ignore nested block comments and compare
+output bytes on readback. [Job 54665](shipped-physical.json) repeated
+the physical checks with the corrected distribution. The full input
+manifest and raw capture matched job 54502 byte for byte. Its run
+directory is `/orangefs/training/hr-official-20261225/device-54662`.
 
 ## Reproduction and reuse
 
