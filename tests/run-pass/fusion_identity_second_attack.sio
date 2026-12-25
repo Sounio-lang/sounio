@@ -1,0 +1,79 @@
+//@ run-pass
+//@ expect-stdout: L5 SECOND ATTACK PASS
+use epistemic::correlation::{correlated_from_source, correlated_independent, combine_correlated, correlated_set_residual, correlated_residual_variance, correlated_uncertainty}
+use epistemic::fusion_identity::{Fused, fusion_observation, fuse_seq, fuse_joint2, fuse_joint3, fuse_joint4}
+
+fn reading(id: i64, value: f64, sens: f64, unit: f64, residual: f64) -> Fused with Mut, Div, Panic {
+    let src = correlated_from_source(0.0, 1, unit, 1.0)
+    let cv = combine_correlated(correlated_independent(value, 0.0, 1.0), src, 1.0, sens, value)
+    fusion_observation(id, correlated_set_residual(cv, residual))
+}
+
+fn private_noise() -> bool with Mut, Div, Panic {
+    let p = fuse_joint2(reading(10, 100.0, 1.0, 1.0e5, 1.0e-6), reading(20, 100.2, 1.0, 1.0e5, 4.0e-6))
+    let q = fuse_joint2(reading(30, 99.6, -1.0, 1.0e5, 1.0e-6), reading(40, 99.8, -1.0, 1.0e5, 4.0e-6))
+    let r = fuse_seq(p, q)
+    let v = correlated_residual_variance(p.cv)
+    let u = correlated_uncertainty(r.cv)
+    r.status == 0 && v > 7.999999e-7 && v < 8.000001e-7 && u > 0.00063245 && u < 0.00063246
+}
+
+fn ill_conditioned() -> bool with Mut, Div, Panic {
+    let x = correlated_from_source(0.0, 1, 100.0, 1.0)
+    let y = correlated_from_source(0.0, 2, 100.0, 1.0)
+    let a = fusion_observation(10, combine_correlated(x, y, 1.0, 1.0, 25.0))
+    let b = fusion_observation(20, combine_correlated(x, y, bits_to_f64(0 - 4610068591539890327), bits_to_f64(0 - 4610068591539884205), 25.0))
+    let r = fuse_joint2(a, b)
+    r.status == 0 && correlated_uncertainty(r.cv) > 0.0
+}
+
+fn decimal_agreement() -> bool with Mut, Div, Panic {
+    let a = reading(10, 10.1, 0.1, 1.0, 0.0)
+    let b = reading(20, 10.2, 0.2, 1.0, 0.0)
+    let c = reading(30, 10.3, 0.3, 1.0, 0.0)
+    let d = reading(40, 10.300001, 0.3, 1.0, 0.0)
+    (fuse_joint3(a, b, c)).status == 0 && (fuse_joint3(a, b, d)).status == 6
+}
+
+fn sparse(id: i64, a: f64, b: f64, c: f64, d: f64, res: f64) -> Fused with Mut, Div, Panic {
+    let x = combine_correlated(correlated_from_source(0.0, 1, 1.0e-9, 1.0), correlated_from_source(0.0, 2, 1.0e-9, 1.0), a, b, 0.0)
+    let y = combine_correlated(correlated_from_source(0.0, 3, 1.0e-9, 1.0), correlated_from_source(0.0, 4, 1.0e-9, 1.0), c, d, 0.0)
+    fusion_observation(id, correlated_set_residual(combine_correlated(x, y, 1.0, 1.0, 10.0), res))
+}
+
+fn tiny_term() -> bool with Mut, Div, Panic {
+    let x = 0.3
+    let y = 0.1 + 0.2
+    let r = fuse_joint4(sparse(10,x,x,x,x,0.0), sparse(20,y,y,y,x,1.0e12), sparse(30,y,x,x,y,1.0e12), sparse(40,x,y,x,x,1.0e12))
+    r.status == 0 && correlated_uncertainty(r.cv) > 0.0
+}
+
+fn composite_order() -> bool with Mut, Div, Panic {
+    let a = reading(10, 100.0, 1.0, 0.01, 0.0)
+    let b = reading(20, -50.0, 1.0, 0.01, 0.0)
+    let c = reading(30, -49.9999999, 1.0, 0.01, 0.0)
+    let p = fuse_seq(fuse_seq(a, b), c)
+    let x = fuse_seq(p, a)
+    let y = fuse_seq(a, p)
+    x.status == 0 && y.status == 0 && f64_to_bits(x.cv.value) == f64_to_bits(y.cv.value)
+}
+
+fn refusal_order() -> bool with Mut, Div, Panic {
+    let a = fusion_observation(40, correlated_independent(1.0, 0.0, 1.0))
+    let b = fusion_observation(10, correlated_independent(2.0, 0.0, 1.0))
+    let r = fuse_seq(a, b)
+    r.status == 4 && r.offending_a == 40 && r.offending_b == 10
+}
+
+fn main() -> i32 with IO, Mut, Div, Panic {
+    var failures = 0
+    if !private_noise() { println("RC-3"); failures = failures + 1 }
+    if !ill_conditioned() { println("RC-4"); failures = failures + 1 }
+    if !decimal_agreement() { println("RC-1"); failures = failures + 1 }
+    if !tiny_term() { println("RC-5"); failures = failures + 1 }
+    if !composite_order() { println("RC-6"); failures = failures + 1 }
+    if !refusal_order() { println("RC-7"); failures = failures + 1 }
+    if failures != 0 { return 1 }
+    println("L5 SECOND ATTACK PASS")
+    0
+}
