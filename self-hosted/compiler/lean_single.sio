@@ -839,6 +839,7 @@ var B5_ARG_VCOUNT:  i64 = 0
 // Gated on B16_ACTIVE to avoid binary bloat on programs that never call
 // sensitivity_of() or hessian_of(). See: KL-16c PR #2539.
 var B16_ACTIVE: i64 = 0
+var VARIANCE_ACTIVE: bool = false
 
 // KL-16c/d inter-procedural FO + H[0,0]: mirror β⁵ variance path.
 // Caller captures per-arg EXPR_SSHADOW(_1..7) / EXPR_HSHADOW_00 before the
@@ -17157,6 +17158,12 @@ var BUILTIN_SLOT_CNT: i64 = 0
 // by `let v = variance_of(s)` and turned every later `v + 1.0`, `v * 2.0` into 0.
 fn expr_clear_derivative_shadows() with Mut {
     EXPR_VSHADOW = -1
+    clear_tangents_x86()
+    EXPR_CH_SET = 0
+    EXPR_PARAM_USED = 0
+}
+
+fn clear_tangents_x86() with Mut {
     EXPR_SSHADOW = -1
     EXPR_SSHADOW_1 = -1; EXPR_SSHADOW_2 = -1; EXPR_SSHADOW_3 = -1; EXPR_SSHADOW_4 = -1; EXPR_SSHADOW_5 = -1; EXPR_SSHADOW_6 = -1; EXPR_SSHADOW_7 = -1; sx_clear()
     EXPR_HSHADOW_00 = -1; EXPR_HSHADOW_01 = -1; EXPR_HSHADOW_02 = -1; EXPR_HSHADOW_03 = -1
@@ -17170,8 +17177,6 @@ fn expr_clear_derivative_shadows() with Mut {
     EXPR_HSHADOW_55 = -1; EXPR_HSHADOW_56 = -1; EXPR_HSHADOW_57 = -1
     EXPR_HSHADOW_66 = -1; EXPR_HSHADOW_67 = -1
     EXPR_HSHADOW_77 = -1
-    EXPR_CH_SET = 0
-    EXPR_PARAM_USED = 0
 }
 
 fn compile_measure_call_x86(call_tok: i64) with IO, Mut, Panic, Div {
@@ -24393,7 +24398,7 @@ fn compile_primary() with IO, Mut, Panic, Div {
                     // Save/restore rcx — emit_store_rax_to_abs_qword_x86 clobbers it.
                     em(0x51)
                     var b5_pvi: i64 = 0
-                    while b5_pvi < B5_ARG_VCOUNT && b5_pvi < 16 {
+                    while VARIANCE_ACTIVE && b5_pvi < B5_ARG_VCOUNT && b5_pvi < 16 {
                         let b5_avs = B5_VSHADOW[b5_pvi as usize]
                         if b5_avs >= 0 {
                             emit_load_var(b5_avs)
@@ -24405,7 +24410,7 @@ fn compile_primary() with IO, Mut, Panic, Div {
                     }
                     // KL-16c/d: store arg FO ch0–7 + H[0,0] into BSS (same rcx-save window)
                     var b16_pvi: i64 = 0
-                    while b16_pvi < B5_ARG_VCOUNT && b16_pvi < 16 {
+                    while B16_ACTIVE != 0 && b16_pvi < B5_ARG_VCOUNT && b16_pvi < 16 {
                         let b16_ss = B16_SSHADOW[b16_pvi as usize]
                         if b16_ss >= 0 { emit_load_var(b16_ss) } else { emit_imm64(0) }
                         emit_store_rax_to_abs_qword_x86(GL_BSS_BASE + B16_ARG_SSHADOW_BSS_OFF + b16_pvi * 8)
@@ -24532,7 +24537,7 @@ fn compile_primary() with IO, Mut, Panic, Div {
                 // conservative argument-variance sum when exact is 0 (covers
                 // callee bodies with unsupported ops like division).
                 EXPR_VSHADOW = -1
-                if EXPR_IS_F64 == 1 {
+                if VARIANCE_ACTIVE && EXPR_IS_F64 == 1 {
                     // Save f64 result (RAX holds bit-cast of return value) to temp slot
                     let b5_res = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
                     emit_store_var(b5_res)
@@ -24593,57 +24598,59 @@ fn compile_primary() with IO, Mut, Panic, Div {
                         EXPR_VSHADOW = b5_exact_slot
                     }
                     // KL-16c/d: load callee FO ch0–7 + H[0,0] from BSS; clear
-                    // other HSHADOW pairs so last-arg Hessian leak dies.
-                    emit_load_abs_qword_to_rax_x86(GL_BSS_BASE + B16_RET_SSHADOW_BSS_OFF)
-                    let b16_sret = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                    emit_store_var(b16_sret)
-                    EXPR_SSHADOW = b16_sret
-                    emit_load_abs_qword_to_rax_x86(GL_BSS_BASE + B16_RET_SSHADOW_1_BSS_OFF)
-                    let b16_sret1 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                    emit_store_var(b16_sret1)
-                    EXPR_SSHADOW_1 = b16_sret1
-                    emit_load_abs_qword_to_rax_x86(GL_BSS_BASE + B16_RET_SSHADOW_2_BSS_OFF)
-                    let b16_sret2 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                    emit_store_var(b16_sret2)
-                    EXPR_SSHADOW_2 = b16_sret2
-                    emit_load_abs_qword_to_rax_x86(GL_BSS_BASE + B16_RET_SSHADOW_3_BSS_OFF)
-                    let b16_sret3 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                    emit_store_var(b16_sret3)
-                    EXPR_SSHADOW_3 = b16_sret3
-                    emit_load_abs_qword_to_rax_x86(GL_BSS_BASE + B16_RET_SSHADOW_4_BSS_OFF)
-                    let b16_sret4 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                    emit_store_var(b16_sret4)
-                    EXPR_SSHADOW_4 = b16_sret4
-                    emit_load_abs_qword_to_rax_x86(GL_BSS_BASE + B16_RET_SSHADOW_5_BSS_OFF)
-                    let b16_sret5 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                    emit_store_var(b16_sret5)
-                    EXPR_SSHADOW_5 = b16_sret5
-                    emit_load_abs_qword_to_rax_x86(GL_BSS_BASE + B16_RET_SSHADOW_6_BSS_OFF)
-                    let b16_sret6 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                    emit_store_var(b16_sret6)
-                    EXPR_SSHADOW_6 = b16_sret6
-                    emit_load_abs_qword_to_rax_x86(GL_BSS_BASE + B16_RET_SSHADOW_7_BSS_OFF)
-                    let b16_sret7 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                    emit_store_var(b16_sret7)
-                    EXPR_SSHADOW_7 = b16_sret7
-                    // #2776: channels 8..31 of the result (zero slots for a
-                    // callee that does not touch them).
-                    if SX_XCALL != 0 { sx_emit_ret_load_x86() } else { sx_clear() }
-                    emit_load_abs_qword_to_rax_x86(GL_BSS_BASE + B16_RET_HSHADOW_00_BSS_OFF)
-                    let b16_hret = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                    emit_store_var(b16_hret)
-                    EXPR_HSHADOW_00 = b16_hret
-                    EXPR_HSHADOW_01 = -1; EXPR_HSHADOW_02 = -1; EXPR_HSHADOW_03 = -1
-                    EXPR_HSHADOW_11 = -1; EXPR_HSHADOW_12 = -1; EXPR_HSHADOW_13 = -1
-                    EXPR_HSHADOW_22 = -1; EXPR_HSHADOW_23 = -1; EXPR_HSHADOW_33 = -1
-                    EXPR_HSHADOW_04 = -1; EXPR_HSHADOW_05 = -1; EXPR_HSHADOW_06 = -1; EXPR_HSHADOW_07 = -1
-                    EXPR_HSHADOW_14 = -1; EXPR_HSHADOW_15 = -1; EXPR_HSHADOW_16 = -1; EXPR_HSHADOW_17 = -1
-                    EXPR_HSHADOW_24 = -1; EXPR_HSHADOW_25 = -1; EXPR_HSHADOW_26 = -1; EXPR_HSHADOW_27 = -1
-                    EXPR_HSHADOW_34 = -1; EXPR_HSHADOW_35 = -1; EXPR_HSHADOW_36 = -1; EXPR_HSHADOW_37 = -1
-                    EXPR_HSHADOW_44 = -1; EXPR_HSHADOW_45 = -1; EXPR_HSHADOW_46 = -1; EXPR_HSHADOW_47 = -1
-                    EXPR_HSHADOW_55 = -1; EXPR_HSHADOW_56 = -1; EXPR_HSHADOW_57 = -1
-                    EXPR_HSHADOW_66 = -1; EXPR_HSHADOW_67 = -1; EXPR_HSHADOW_77 = -1
-                    if H_XCALL != 0 { h_emit_load_x86(H_RET_OFF, -1) }
+                    if B16_ACTIVE != 0 {
+                        // other HSHADOW pairs so last-arg Hessian leak dies.
+                        emit_load_abs_qword_to_rax_x86(GL_BSS_BASE + B16_RET_SSHADOW_BSS_OFF)
+                        let b16_sret = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
+                        emit_store_var(b16_sret)
+                        EXPR_SSHADOW = b16_sret
+                        emit_load_abs_qword_to_rax_x86(GL_BSS_BASE + B16_RET_SSHADOW_1_BSS_OFF)
+                        let b16_sret1 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
+                        emit_store_var(b16_sret1)
+                        EXPR_SSHADOW_1 = b16_sret1
+                        emit_load_abs_qword_to_rax_x86(GL_BSS_BASE + B16_RET_SSHADOW_2_BSS_OFF)
+                        let b16_sret2 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
+                        emit_store_var(b16_sret2)
+                        EXPR_SSHADOW_2 = b16_sret2
+                        emit_load_abs_qword_to_rax_x86(GL_BSS_BASE + B16_RET_SSHADOW_3_BSS_OFF)
+                        let b16_sret3 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
+                        emit_store_var(b16_sret3)
+                        EXPR_SSHADOW_3 = b16_sret3
+                        emit_load_abs_qword_to_rax_x86(GL_BSS_BASE + B16_RET_SSHADOW_4_BSS_OFF)
+                        let b16_sret4 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
+                        emit_store_var(b16_sret4)
+                        EXPR_SSHADOW_4 = b16_sret4
+                        emit_load_abs_qword_to_rax_x86(GL_BSS_BASE + B16_RET_SSHADOW_5_BSS_OFF)
+                        let b16_sret5 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
+                        emit_store_var(b16_sret5)
+                        EXPR_SSHADOW_5 = b16_sret5
+                        emit_load_abs_qword_to_rax_x86(GL_BSS_BASE + B16_RET_SSHADOW_6_BSS_OFF)
+                        let b16_sret6 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
+                        emit_store_var(b16_sret6)
+                        EXPR_SSHADOW_6 = b16_sret6
+                        emit_load_abs_qword_to_rax_x86(GL_BSS_BASE + B16_RET_SSHADOW_7_BSS_OFF)
+                        let b16_sret7 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
+                        emit_store_var(b16_sret7)
+                        EXPR_SSHADOW_7 = b16_sret7
+                        // #2776: channels 8..31 of the result (zero slots for a
+                        // callee that does not touch them).
+                        if SX_XCALL != 0 { sx_emit_ret_load_x86() } else { sx_clear() }
+                        emit_load_abs_qword_to_rax_x86(GL_BSS_BASE + B16_RET_HSHADOW_00_BSS_OFF)
+                        let b16_hret = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
+                        emit_store_var(b16_hret)
+                        EXPR_HSHADOW_00 = b16_hret
+                        EXPR_HSHADOW_01 = -1; EXPR_HSHADOW_02 = -1; EXPR_HSHADOW_03 = -1
+                        EXPR_HSHADOW_11 = -1; EXPR_HSHADOW_12 = -1; EXPR_HSHADOW_13 = -1
+                        EXPR_HSHADOW_22 = -1; EXPR_HSHADOW_23 = -1; EXPR_HSHADOW_33 = -1
+                        EXPR_HSHADOW_04 = -1; EXPR_HSHADOW_05 = -1; EXPR_HSHADOW_06 = -1; EXPR_HSHADOW_07 = -1
+                        EXPR_HSHADOW_14 = -1; EXPR_HSHADOW_15 = -1; EXPR_HSHADOW_16 = -1; EXPR_HSHADOW_17 = -1
+                        EXPR_HSHADOW_24 = -1; EXPR_HSHADOW_25 = -1; EXPR_HSHADOW_26 = -1; EXPR_HSHADOW_27 = -1
+                        EXPR_HSHADOW_34 = -1; EXPR_HSHADOW_35 = -1; EXPR_HSHADOW_36 = -1; EXPR_HSHADOW_37 = -1
+                        EXPR_HSHADOW_44 = -1; EXPR_HSHADOW_45 = -1; EXPR_HSHADOW_46 = -1; EXPR_HSHADOW_47 = -1
+                        EXPR_HSHADOW_55 = -1; EXPR_HSHADOW_56 = -1; EXPR_HSHADOW_57 = -1
+                        EXPR_HSHADOW_66 = -1; EXPR_HSHADOW_67 = -1; EXPR_HSHADOW_77 = -1
+                        if H_XCALL != 0 { h_emit_load_x86(H_RET_OFF, -1) }
+                    } else { clear_tangents_x86() }
                     // Restore f64 result
                     emit_load_var(b5_res)
                 }
@@ -34518,7 +34525,7 @@ fn compile_stmt() with IO, Mut, Panic, Div {
             lce = lce + 1
         }
         // β⁵: store return variance to global BSS for inter-procedural propagation
-        if EXPR_IS_F64 == 1 {
+        if VARIANCE_ACTIVE && EXPR_IS_F64 == 1 {
             em(0x50)  // push rax (save return value)
             if EXPR_VSHADOW >= 0 {
                 emit_load_var(EXPR_VSHADOW)
@@ -34527,26 +34534,28 @@ fn compile_stmt() with IO, Mut, Panic, Div {
             }
             emit_store_rax_to_abs_qword_x86(GL_BSS_BASE + B5_RET_VSHADOW_BSS_OFF)
             // KL-16c/d: store FO ch0–7 + H[0,0] alongside variance
-            if EXPR_SSHADOW >= 0 { emit_load_var(EXPR_SSHADOW) } else { emit_imm64(0) }
-            emit_store_rax_to_abs_qword_x86(GL_BSS_BASE + B16_RET_SSHADOW_BSS_OFF)
-            if EXPR_SSHADOW_1 >= 0 { emit_load_var(EXPR_SSHADOW_1) } else { emit_imm64(0) }
-            emit_store_rax_to_abs_qword_x86(GL_BSS_BASE + B16_RET_SSHADOW_1_BSS_OFF)
-            if EXPR_SSHADOW_2 >= 0 { emit_load_var(EXPR_SSHADOW_2) } else { emit_imm64(0) }
-            emit_store_rax_to_abs_qword_x86(GL_BSS_BASE + B16_RET_SSHADOW_2_BSS_OFF)
-            if EXPR_SSHADOW_3 >= 0 { emit_load_var(EXPR_SSHADOW_3) } else { emit_imm64(0) }
-            emit_store_rax_to_abs_qword_x86(GL_BSS_BASE + B16_RET_SSHADOW_3_BSS_OFF)
-            if EXPR_SSHADOW_4 >= 0 { emit_load_var(EXPR_SSHADOW_4) } else { emit_imm64(0) }
-            emit_store_rax_to_abs_qword_x86(GL_BSS_BASE + B16_RET_SSHADOW_4_BSS_OFF)
-            if EXPR_SSHADOW_5 >= 0 { emit_load_var(EXPR_SSHADOW_5) } else { emit_imm64(0) }
-            emit_store_rax_to_abs_qword_x86(GL_BSS_BASE + B16_RET_SSHADOW_5_BSS_OFF)
-            if EXPR_SSHADOW_6 >= 0 { emit_load_var(EXPR_SSHADOW_6) } else { emit_imm64(0) }
-            emit_store_rax_to_abs_qword_x86(GL_BSS_BASE + B16_RET_SSHADOW_6_BSS_OFF)
-            if EXPR_SSHADOW_7 >= 0 { emit_load_var(EXPR_SSHADOW_7) } else { emit_imm64(0) }
-            emit_store_rax_to_abs_qword_x86(GL_BSS_BASE + B16_RET_SSHADOW_7_BSS_OFF)
-            if EXPR_HSHADOW_00 >= 0 { emit_load_var(EXPR_HSHADOW_00) } else { emit_imm64(0) }
-            emit_store_rax_to_abs_qword_x86(GL_BSS_BASE + B16_RET_HSHADOW_00_BSS_OFF)
-            if SX_XCALL != 0 { sx_emit_ret_store_x86() }
-            if H_XCALL != 0 { h_emit_store_x86(H_RET_OFF, -1) }
+            if B16_ACTIVE != 0 {
+                if EXPR_SSHADOW >= 0 { emit_load_var(EXPR_SSHADOW) } else { emit_imm64(0) }
+                emit_store_rax_to_abs_qword_x86(GL_BSS_BASE + B16_RET_SSHADOW_BSS_OFF)
+                if EXPR_SSHADOW_1 >= 0 { emit_load_var(EXPR_SSHADOW_1) } else { emit_imm64(0) }
+                emit_store_rax_to_abs_qword_x86(GL_BSS_BASE + B16_RET_SSHADOW_1_BSS_OFF)
+                if EXPR_SSHADOW_2 >= 0 { emit_load_var(EXPR_SSHADOW_2) } else { emit_imm64(0) }
+                emit_store_rax_to_abs_qword_x86(GL_BSS_BASE + B16_RET_SSHADOW_2_BSS_OFF)
+                if EXPR_SSHADOW_3 >= 0 { emit_load_var(EXPR_SSHADOW_3) } else { emit_imm64(0) }
+                emit_store_rax_to_abs_qword_x86(GL_BSS_BASE + B16_RET_SSHADOW_3_BSS_OFF)
+                if EXPR_SSHADOW_4 >= 0 { emit_load_var(EXPR_SSHADOW_4) } else { emit_imm64(0) }
+                emit_store_rax_to_abs_qword_x86(GL_BSS_BASE + B16_RET_SSHADOW_4_BSS_OFF)
+                if EXPR_SSHADOW_5 >= 0 { emit_load_var(EXPR_SSHADOW_5) } else { emit_imm64(0) }
+                emit_store_rax_to_abs_qword_x86(GL_BSS_BASE + B16_RET_SSHADOW_5_BSS_OFF)
+                if EXPR_SSHADOW_6 >= 0 { emit_load_var(EXPR_SSHADOW_6) } else { emit_imm64(0) }
+                emit_store_rax_to_abs_qword_x86(GL_BSS_BASE + B16_RET_SSHADOW_6_BSS_OFF)
+                if EXPR_SSHADOW_7 >= 0 { emit_load_var(EXPR_SSHADOW_7) } else { emit_imm64(0) }
+                emit_store_rax_to_abs_qword_x86(GL_BSS_BASE + B16_RET_SSHADOW_7_BSS_OFF)
+                if EXPR_HSHADOW_00 >= 0 { emit_load_var(EXPR_HSHADOW_00) } else { emit_imm64(0) }
+                emit_store_rax_to_abs_qword_x86(GL_BSS_BASE + B16_RET_HSHADOW_00_BSS_OFF)
+                if SX_XCALL != 0 { sx_emit_ret_store_x86() }
+                if H_XCALL != 0 { h_emit_store_x86(H_RET_OFF, -1) }
+            }
             em(0x58)  // pop rax (restore return value)
         }
         // #2776: a struct return value's field shadows, for the caller.
@@ -39105,6 +39114,10 @@ fn compile_all() -> i64 with IO, Mut, Panic, Div {
     // without them `mid(x) * mid(x)` multiplied two values the caller could not
     // tell were the same quantity, and lost the correlation (var 2.0, not 4.0).
     B16_ACTIVE = if src_scan_contains("sensitivity_of") || src_scan_contains("hessian_of") || FSH_ACTIVE != 0 { 1 } else { 0 }
+    // The shadow ABI is internal to a single bundle. Pure numeric bundles
+    // cannot observe variance, including through a checked truncation.
+    VARIANCE_ACTIVE = B16_ACTIVE != 0 || src_scan_contains("Knowledge") || has_call_token("measure")
+        || src_scan_contains("+-") || has_call_token("require_exact") || has_call_token("drop_uncertainty")
     var selfrw_p: i64 = 0
     while selfrw_p < TC {
         if TK[selfrw_p as usize] == 75 {
@@ -40972,51 +40985,53 @@ fn compile_all() -> i64 with IO, Mut, Panic, Div {
         // β⁵: load argument variance values from global BSS array into
         // parameter VAR_VSHADOW slots so callee body sees caller variances.
         param_vi = 0
-        while param_vi < VAR_COUNT && param_vi < 16 {
+        while VARIANCE_ACTIVE && param_vi < VAR_COUNT && param_vi < 16 {
             if VAR_IS_F64[param_vi as usize] == 1 {
                 let pvs = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
                 emit_load_abs_qword_to_rax_x86(GL_BSS_BASE + B5_ARG_VSHADOW_BSS_OFF + param_vi * 8)
                 emit_store_var(pvs)
                 VAR_VSHADOW[param_vi as usize] = pvs
                 // KL-16c/d: seed FO ch0–7 + H[0,0] from caller BSS
-                let pss = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                emit_load_abs_qword_to_rax_x86(GL_BSS_BASE + B16_ARG_SSHADOW_BSS_OFF + param_vi * 8)
-                emit_store_var(pss)
-                VAR_SSHADOW[param_vi as usize] = pss
-                let pss1 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                emit_load_abs_qword_to_rax_x86(GL_BSS_BASE + B16_ARG_SSHADOW_1_BSS_OFF + param_vi * 8)
-                emit_store_var(pss1)
-                VAR_SSHADOW_1[param_vi as usize] = pss1
-                let pss2 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                emit_load_abs_qword_to_rax_x86(GL_BSS_BASE + B16_ARG_SSHADOW_2_BSS_OFF + param_vi * 8)
-                emit_store_var(pss2)
-                VAR_SSHADOW_2[param_vi as usize] = pss2
-                let pss3 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                emit_load_abs_qword_to_rax_x86(GL_BSS_BASE + B16_ARG_SSHADOW_3_BSS_OFF + param_vi * 8)
-                emit_store_var(pss3)
-                VAR_SSHADOW_3[param_vi as usize] = pss3
-                let pss4 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                emit_load_abs_qword_to_rax_x86(GL_BSS_BASE + B16_ARG_SSHADOW_4_BSS_OFF + param_vi * 8)
-                emit_store_var(pss4)
-                VAR_SSHADOW_4[param_vi as usize] = pss4
-                let pss5 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                emit_load_abs_qword_to_rax_x86(GL_BSS_BASE + B16_ARG_SSHADOW_5_BSS_OFF + param_vi * 8)
-                emit_store_var(pss5)
-                VAR_SSHADOW_5[param_vi as usize] = pss5
-                let pss6 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                emit_load_abs_qword_to_rax_x86(GL_BSS_BASE + B16_ARG_SSHADOW_6_BSS_OFF + param_vi * 8)
-                emit_store_var(pss6)
-                VAR_SSHADOW_6[param_vi as usize] = pss6
-                let pss7 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                emit_load_abs_qword_to_rax_x86(GL_BSS_BASE + B16_ARG_SSHADOW_7_BSS_OFF + param_vi * 8)
-                emit_store_var(pss7)
-                VAR_SSHADOW_7[param_vi as usize] = pss7
-                let phs = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                emit_load_abs_qword_to_rax_x86(GL_BSS_BASE + B16_ARG_HSHADOW_00_BSS_OFF + param_vi * 8)
-                emit_store_var(phs)
-                VAR_HSHADOW_00[param_vi as usize] = phs
-                if SX_XCALL != 0 { sx_emit_param_load_x86(param_vi) }
-                if H_XCALL != 0 { h_emit_load_x86(H_ARG_OFF + param_vi * 288, param_vi) }
+                if B16_ACTIVE != 0 {
+                    let pss = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
+                    emit_load_abs_qword_to_rax_x86(GL_BSS_BASE + B16_ARG_SSHADOW_BSS_OFF + param_vi * 8)
+                    emit_store_var(pss)
+                    VAR_SSHADOW[param_vi as usize] = pss
+                    let pss1 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
+                    emit_load_abs_qword_to_rax_x86(GL_BSS_BASE + B16_ARG_SSHADOW_1_BSS_OFF + param_vi * 8)
+                    emit_store_var(pss1)
+                    VAR_SSHADOW_1[param_vi as usize] = pss1
+                    let pss2 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
+                    emit_load_abs_qword_to_rax_x86(GL_BSS_BASE + B16_ARG_SSHADOW_2_BSS_OFF + param_vi * 8)
+                    emit_store_var(pss2)
+                    VAR_SSHADOW_2[param_vi as usize] = pss2
+                    let pss3 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
+                    emit_load_abs_qword_to_rax_x86(GL_BSS_BASE + B16_ARG_SSHADOW_3_BSS_OFF + param_vi * 8)
+                    emit_store_var(pss3)
+                    VAR_SSHADOW_3[param_vi as usize] = pss3
+                    let pss4 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
+                    emit_load_abs_qword_to_rax_x86(GL_BSS_BASE + B16_ARG_SSHADOW_4_BSS_OFF + param_vi * 8)
+                    emit_store_var(pss4)
+                    VAR_SSHADOW_4[param_vi as usize] = pss4
+                    let pss5 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
+                    emit_load_abs_qword_to_rax_x86(GL_BSS_BASE + B16_ARG_SSHADOW_5_BSS_OFF + param_vi * 8)
+                    emit_store_var(pss5)
+                    VAR_SSHADOW_5[param_vi as usize] = pss5
+                    let pss6 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
+                    emit_load_abs_qword_to_rax_x86(GL_BSS_BASE + B16_ARG_SSHADOW_6_BSS_OFF + param_vi * 8)
+                    emit_store_var(pss6)
+                    VAR_SSHADOW_6[param_vi as usize] = pss6
+                    let pss7 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
+                    emit_load_abs_qword_to_rax_x86(GL_BSS_BASE + B16_ARG_SSHADOW_7_BSS_OFF + param_vi * 8)
+                    emit_store_var(pss7)
+                    VAR_SSHADOW_7[param_vi as usize] = pss7
+                    let phs = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
+                    emit_load_abs_qword_to_rax_x86(GL_BSS_BASE + B16_ARG_HSHADOW_00_BSS_OFF + param_vi * 8)
+                    emit_store_var(phs)
+                    VAR_HSHADOW_00[param_vi as usize] = phs
+                    if SX_XCALL != 0 { sx_emit_param_load_x86(param_vi) }
+                    if H_XCALL != 0 { h_emit_load_x86(H_ARG_OFF + param_vi * 288, param_vi) }
+                }
             }
             param_vi = param_vi + 1
         }
