@@ -63,16 +63,20 @@ with open('$SRC', 'r') as f:
 
 main_start = None
 for i, line in enumerate(lines):
-    if line.strip() == 'fn main() -> i64 with IO, Mut, Panic, Div {':
+    if line.startswith('fn main() -> i64 with ') and line.rstrip().endswith('{'):
         main_start = i
         break
 
+if main_start is None:
+    raise SystemExit('cannot locate the lean_single entry point')
 insert_after = None
 for i in range(main_start, min(main_start + 20, len(lines))):
     if lines[i].strip() == '}' and i > main_start + 2:
         insert_after = i
         break
 
+if insert_after is None:
+    raise SystemExit('cannot locate the main argument guard')
 dispatch = [
     '    let first = get_arg(0)\n',
     '    if first == "ontology" {\n',
