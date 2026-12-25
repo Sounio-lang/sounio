@@ -670,7 +670,13 @@ var SX_XCALL: i64 = 0
 // so a call nested in a LATER argument -- `add(b, dbl(a))` -- cannot overwrite
 // the B5/B16 entries of the earlier ones. Before, var(add(b, dbl(a))) read
 // var(a) + 4 var(a) = 0.0125 for an analytic var(b) + 4 var(a) = 0.05.
-var CALL_SH: [i64; 65536] = [-1; 65536]
+// Each of 16 arguments has 10 base shadows, 24 extended sensitivities
+// and 36 entries in the same triangular order as kl16g_snapshot_htri.
+var CALL_SH: [i64; 140000] = [-1; 140000]
+var H_XCALL: i64 = 0
+var H_ARG_OFF: i64 = 0
+var H_RET_OFF: i64 = 0
+var H_ARGS: [i64; 576] = [-1; 576]
 var CALL_SH_TOP: i64 = 0
 // β⁶ multi-channel sensitivity: shadow buffers for channels 1-3 (∂y/∂xₖ)
 var EXPR_SSHADOW_1:  i64 = -1
@@ -14147,6 +14153,7 @@ fn cl_emit_param_shadows_x86(n: i64) with Mut {
                 c = c + 1
             }
             if SX_XCALL != 0 { sx_emit_param_load_x86(vi) }
+            if H_XCALL != 0 { h_emit_load_x86(H_ARG_OFF + vi * 288, vi) }
         }
         vi = vi + 1
     }
@@ -14247,6 +14254,7 @@ fn cl_emit_ret_shadows_x86() with Mut {
         c = c + 1
     }
     if SX_XCALL != 0 { sx_emit_ret_store_x86() }
+    if H_XCALL != 0 { h_emit_store_x86(H_RET_OFF, -1) }
     em(0x58)
 }
 
@@ -14279,6 +14287,7 @@ fn ind_emit_args_store_x86() with Mut {
     }
     fsh_emit_chvar_store_x86()
     if SX_XCALL != 0 { sx_emit_call_args_store_x86(B5_ARG_VCOUNT) }
+    if H_XCALL != 0 { h_emit_args_x86(B5_ARG_VCOUNT) }
     emit_imm64(9221120237041090560)   // quiet NaN bits: "callee wrote nothing"
     emit_store_rax_to_abs_qword_x86(GL_BSS_BASE + B5_RET_VSHADOW_BSS_OFF)
 }
@@ -14346,6 +14355,7 @@ fn ind_emit_ret_load_x86() with Mut {
         c = c + 1
     }
     if SX_XCALL != 0 { sx_emit_ret_load_x86() } else { sx_clear() }
+    if H_XCALL != 0 { h_emit_load_x86(H_RET_OFF, -1) }
     em(0x58)
 }
 
@@ -23507,12 +23517,12 @@ fn compile_primary() with IO, Mut, Panic, Div {
             B5_ARG_VCOUNT = 0
             B9_ARG_CH_COUNT = 0
             let csh_base = CALL_SH_TOP
-            let csh_ok = csh_base + 544 <= 65536
-            if csh_ok { CALL_SH_TOP = csh_base + 544 }
+            let csh_ok = csh_base + 1120 <= 140000
+            if csh_ok { CALL_SH_TOP = csh_base + 1120 }
             while TK[EP as usize] != 7 && TK[EP as usize] != 0 {
                 compile_or()
                 if argc < 16 { fsh_cr[argc as usize] = fsh_expr_agg() }
-                if csh_ok && argc < 16 { call_sh_capture(csh_base + argc * 34) }
+                if csh_ok && argc < 16 { call_sh_capture(csh_base + argc * 70) }
                 // β⁵: capture variance shadow for this argument
                 if argc < 16 { B5_VSHADOW[argc as usize] = EXPR_VSHADOW }
                 B5_ARG_VCOUNT = argc + 1
@@ -23631,7 +23641,7 @@ fn compile_primary() with IO, Mut, Panic, Div {
             if TK[EP as usize] == 7 { EP = EP + 1 }
             if csh_ok {
                 var csh_i: i64 = 0
-                while csh_i < argc && csh_i < 16 { call_sh_restore(csh_base + csh_i * 34, csh_i); csh_i = csh_i + 1 }
+                while csh_i < argc && csh_i < 16 { call_sh_restore(csh_base + csh_i * 70, csh_i); csh_i = csh_i + 1 }
                 B5_ARG_VCOUNT = argc
                 CALL_SH_TOP = csh_base
             }
@@ -23783,6 +23793,7 @@ fn compile_primary() with IO, Mut, Panic, Div {
                         fsh_emit_chvar_store_x86()
                     }
                     if SX_XCALL != 0 { sx_emit_call_args_store_x86(B5_ARG_VCOUNT) }
+                    if H_XCALL != 0 { h_emit_args_x86(B5_ARG_VCOUNT) }
                     em(0x59)
                     emit_direct_fn_call_x86(fi, abi_argc)
                 }
@@ -23974,6 +23985,7 @@ fn compile_primary() with IO, Mut, Panic, Div {
                     EXPR_HSHADOW_44 = -1; EXPR_HSHADOW_45 = -1; EXPR_HSHADOW_46 = -1; EXPR_HSHADOW_47 = -1
                     EXPR_HSHADOW_55 = -1; EXPR_HSHADOW_56 = -1; EXPR_HSHADOW_57 = -1
                     EXPR_HSHADOW_66 = -1; EXPR_HSHADOW_67 = -1; EXPR_HSHADOW_77 = -1
+                    if H_XCALL != 0 { h_emit_load_x86(H_RET_OFF, -1) }
                     // Restore f64 result
                     emit_load_var(b5_res)
                 }
@@ -25590,15 +25602,15 @@ fn compile_postfix_tail() with IO, Mut, Panic, Div {
                     // #2776: channels 8..31 of each argument, stacked like a
                     // plain call's (CALL_SH); the receiver's words stay -1.
                     let m_csb = CALL_SH_TOP
-                    let m_csok = SX_XCALL != 0 && m_csb + 544 <= 65536
+                    let m_csok = (SX_XCALL != 0 || H_XCALL != 0) && m_csb + 1120 <= 140000
                     if m_csok {
-                        CALL_SH_TOP = m_csb + 544
+                        CALL_SH_TOP = m_csb + 1120
                         var m_ci: i64 = 0
-                        while m_ci < 34 { CALL_SH[(m_csb + m_ci) as usize] = -1; m_ci = m_ci + 1 }
+                        while m_ci < 70 { CALL_SH[(m_csb + m_ci) as usize] = -1; m_ci = m_ci + 1 }
                     }
                     while TK[EP as usize] != 7 && TK[EP as usize] != 0 {
                         compile_or()
-                        if m_csok && margc < 16 { call_sh_capture(m_csb + margc * 34) }
+                        if m_csok && margc < 16 { call_sh_capture(m_csb + margc * 70) }
                         if margc < 16 {
                             if FSH_ACTIVE != 0 { m_cr[margc as usize] = fsh_expr_agg() }
                             m_sh[margc as usize] = EXPR_VSHADOW
@@ -25671,14 +25683,11 @@ fn compile_postfix_tail() with IO, Mut, Panic, Div {
                     if m_csok {
                         var m_xi: i64 = 0
                         while m_xi < margc && m_xi < 16 {
-                            var m_xj: i64 = 0
-                            while m_xj < 24 {
-                                B16_SX[(m_xi * 24 + m_xj) as usize] = CALL_SH[(m_csb + m_xi * 34 + 10 + m_xj) as usize]
-                                m_xj = m_xj + 1
-                            }
+                            call_sh_restore(m_csb + m_xi * 70, m_xi)
                             m_xi = m_xi + 1
                         }
-                        sx_emit_call_args_store_x86(margc)
+                        if SX_XCALL != 0 { sx_emit_call_args_store_x86(margc) }
+                        if H_XCALL != 0 { h_emit_args_x86(margc) }
                         CALL_SH_TOP = m_csb
                     }
                     // Check if method returns aggregate (needs SRET)
@@ -25758,6 +25767,7 @@ fn compile_postfix_tail() with IO, Mut, Panic, Div {
                                 }
                             }
                             if SX_XCALL != 0 { sx_emit_ret_load_x86() }
+                            if H_XCALL != 0 { h_emit_load_x86(H_RET_OFF, -1) }
                             em(0x58)
                         } else if fsh_type_is_plain_struct(EXPR_TY, EXPR_TY_HASH) {
                             let m_rr = fsh_virt_region()
@@ -34035,6 +34045,7 @@ fn compile_stmt() with IO, Mut, Panic, Div {
             if EXPR_HSHADOW_00 >= 0 { emit_load_var(EXPR_HSHADOW_00) } else { emit_imm64(0) }
             emit_store_rax_to_abs_qword_x86(GL_BSS_BASE + B16_RET_HSHADOW_00_BSS_OFF)
             if SX_XCALL != 0 { sx_emit_ret_store_x86() }
+            if H_XCALL != 0 { h_emit_store_x86(H_RET_OFF, -1) }
             em(0x58)  // pop rax (restore return value)
         }
         // #2776: a struct return value's field shadows, for the caller.
@@ -38356,7 +38367,44 @@ fn sx_scan_many_measures() -> bool with Panic, Mut {
     false
 }
 
+fn h_emit_store_x86(base: i64, arg: i64) with Mut {
+    if arg < 0 { kl16g_snapshot_htri() }
+    var j: i64 = 0
+    while j < 36 {
+        let sl = if arg < 0 { KL16G_HTRI[j as usize] } else { H_ARGS[(arg * 36 + j) as usize] }
+        if sl >= 0 { emit_load_var(sl) } else { emit_imm64(0) }
+        emit_store_rax_to_abs_qword_x86(GL_BSS_BASE + base + j * 8)
+        j = j + 1
+    }
+}
+
+fn h_emit_load_x86(base: i64, param: i64) with Mut {
+    let start = NEXT_SLOT
+    NEXT_SLOT = start + 36
+    var j: i64 = 0
+    while j < 36 {
+        emit_load_abs_qword_to_rax_x86(GL_BSS_BASE + base + j * 8)
+        emit_store_var(start + j)
+        if param >= 0 { var_shadow_set(9 + j, param, start + j) }
+        j = j + 1
+    }
+    if param < 0 { kl16g_bind_htri(start) }
+}
+
+fn h_emit_args_x86(n: i64) with Mut {
+    var i: i64 = 0
+    while i < n && i < 16 {
+        h_emit_store_x86(H_ARG_OFF + i * 288, i)
+        i = i + 1
+    }
+}
+
 fn call_sh_capture(b: i64) with Mut {
+    if H_XCALL != 0 {
+        kl16g_snapshot_htri()
+        var k: i64 = 0
+        while k < 36 { CALL_SH[(b + 34 + k) as usize] = KL16G_HTRI[k as usize]; k = k + 1 }
+    }
     CALL_SH[b as usize] = EXPR_VSHADOW
     CALL_SH[(b + 1) as usize] = EXPR_SSHADOW
     CALL_SH[(b + 2) as usize] = EXPR_SSHADOW_1
@@ -38373,6 +38421,10 @@ fn call_sh_capture(b: i64) with Mut {
 
 // Put argument `a`'s snapshot back into the B5/B16 globals the call site reads.
 fn call_sh_restore(b: i64, a: i64) with Mut {
+    if H_XCALL != 0 {
+        var k: i64 = 0
+        while k < 36 { H_ARGS[(a * 36 + k) as usize] = CALL_SH[(b + 34 + k) as usize]; k = k + 1 }
+    }
     B5_VSHADOW[a as usize] = CALL_SH[b as usize]
     if B16_ACTIVE == 1 {
         B16_SSHADOW[a as usize] = CALL_SH[(b + 1) as usize]
@@ -38503,6 +38555,7 @@ fn compile_all() -> i64 with IO, Mut, Panic, Div {
     // concrete target to rewrite to, and bodyless trait methods must keep
     // `Self` unresolved (there is nothing else to check it against there).
     FSH_ACTIVE = if fsh_scan_active() { 1 } else { 0 }
+    H_XCALL = if TARGET_ARCH == 0 && has_call_token("hessian_of") { 1 } else { 0 }
     KNOW_FSH = if TARGET_ARCH == 0 && FSH_ACTIVE != 0 && has_call_token("covariance_of") { 1 } else { 0 }
     SX_XCALL = if FSH_ACTIVE != 0 && sx_scan_many_measures() { 1 } else { 0 }
     // #2776: variance_of needs the first-order channels across calls too --
@@ -39299,6 +39352,10 @@ fn compile_all() -> i64 with IO, Mut, Panic, Div {
     B16_ARG_SSHADOW_6_BSS_OFF = bss_alloc_aligned(128)
     B16_ARG_SSHADOW_7_BSS_OFF = bss_alloc_aligned(128)
     B16_ARG_HSHADOW_00_BSS_OFF = bss_alloc_aligned(128)
+    if H_XCALL != 0 {
+        H_ARG_OFF = bss_alloc_aligned(4608)
+        H_RET_OFF = bss_alloc_aligned(288)
+    }
     // #2776: field shadows across calls (9 channels x words, see FSH_*).
     if FSH_ACTIVE != 0 {
         FSH_RET_BSS_OFF = bss_alloc_aligned(fsh_nch() * FSH_RET_WORDS * 8 + 8)
@@ -40404,6 +40461,7 @@ fn compile_all() -> i64 with IO, Mut, Panic, Div {
                 emit_store_var(phs)
                 VAR_HSHADOW_00[param_vi as usize] = phs
                 if SX_XCALL != 0 { sx_emit_param_load_x86(param_vi) }
+                if H_XCALL != 0 { h_emit_load_x86(H_ARG_OFF + param_vi * 288, param_vi) }
             }
             param_vi = param_vi + 1
         }
@@ -40631,6 +40689,7 @@ fn compile_all() -> i64 with IO, Mut, Panic, Div {
                 if EXPR_HSHADOW_00 >= 0 { emit_load_var(EXPR_HSHADOW_00) } else { emit_imm64(0) }
                 emit_store_rax_to_abs_qword_x86(GL_BSS_BASE + B16_RET_HSHADOW_00_BSS_OFF)
                 if SX_XCALL != 0 { sx_emit_ret_store_x86() }
+                if H_XCALL != 0 { h_emit_store_x86(H_RET_OFF, -1) }
                 em(0x58)
             }
             // #2776: an expression-bodied struct return (`fn mk(..) -> P { P { .. } }`).
