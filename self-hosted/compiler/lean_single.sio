@@ -20831,7 +20831,8 @@ fn compile_primary() with IO, Mut, Panic, Div {
                 EXPR_SSHADOW_1 = -1; EXPR_SSHADOW_2 = -1; EXPR_SSHADOW_3 = -1; EXPR_SSHADOW_4 = -1; EXPR_SSHADOW_5 = -1; EXPR_SSHADOW_6 = -1; EXPR_SSHADOW_7 = -1; sx_clear()
                 return
             }
-            if src_match(ns, ne - ns, "hessian_of") {
+            if src_match(ns, ne - ns, "hessian_of") || src_match(ns, ne - ns, "hessian_wrt") {
+                let named_source = src_match(ns, ne - ns, "hessian_wrt")
                 // hessian_of(x: f64, j: i64, k: i64) -> f64
                 // Returns ∂²x/∂input_j∂input_k via the β⁷ second-order shadow channels (j≤k by convention).
                 EP = EP + 1  // skip (
@@ -20876,11 +20877,17 @@ fn compile_primary() with IO, Mut, Panic, Div {
                 let b7h_saved_h77 = EXPR_HSHADOW_77
                 if TK[EP as usize] == 28 { EP = EP + 1 }
                 var b7h_j: i64 = 0
-                if TK[EP as usize] == 4 { b7h_j = TV[EP as usize] }
+                if named_source {
+                    b7h_j = hessian_source_channel(EP)
+                    if TK[(EP + 1) as usize] != 28 { tc_error_hard(EP, "E312: expected a named measurement") }
+                } else if TK[EP as usize] == 4 { b7h_j = TV[EP as usize] }
                 compile_or()  // second arg (j)
                 if TK[EP as usize] == 28 { EP = EP + 1 }
                 var b7h_k: i64 = 0
-                if TK[EP as usize] == 4 { b7h_k = TV[EP as usize] }
+                if named_source {
+                    b7h_k = hessian_source_channel(EP)
+                    if TK[(EP + 1) as usize] != 7 { tc_error_hard(EP, "E312: expected a named measurement") }
+                } else if TK[EP as usize] == 4 { b7h_k = TV[EP as usize] }
                 compile_or()  // third arg (k)
                 if TK[EP as usize] == 7 { EP = EP + 1 }
                 // Normalize so j ≤ k
@@ -23304,6 +23311,20 @@ fn compile_primary() with IO, Mut, Panic, Div {
                 }
                 EXPR_TY_HASH = 0
                 if TK[EP as usize] == 7 { EP = EP + 1 }
+                return
+            }
+            if src_match(ns, ne - ns, "bits_to_f64") {
+                EP = EP + 1
+                compile_or()
+                if EXPR_TY != 1 || TK[EP as usize] != 7 {
+                    tc_error_hard(name_tok, "bits_to_f64 expects one integer bit pattern")
+                    return
+                }
+                EP = EP + 1
+                EXPR_TY = 2
+                EXPR_IS_F64 = 1
+                EXPR_TY_HASH = 0
+                expr_clear_derivative_shadows()
                 return
             }
             if src_match(ns, ne - ns, "f64_to_bits") {
@@ -38325,6 +38346,27 @@ fn src_scan_contains(kw: string) -> bool with Panic, Mut {
 
 // #2776: does the program ask for an uncertainty (a CALL, not a mention in a
 // comment or a string)? Gates the per-field shadow machinery.
+// The channel is allocated on .value extraction, not in declaration
+// order. An unused measurement therefore cannot shift a named query.
+fn hessian_source_channel(tok: i64) -> i64 with IO, Mut, Panic, Div {
+    if TK[tok as usize] == 3 {
+        let vi = var_find_idx(TS[tok as usize], TE[tok as usize])
+        var i: i64 = 0
+        while i < KM_CACHE_COUNT {
+            if vi >= 0 && KM_CACHE_VI[i as usize] == vi {
+                var j: i64 = 0
+                while j < 8 {
+                    if CHANNEL_INPUT_VAR_SLOT[j as usize] == KM_CACHE_VS[i as usize] { return j }
+                    j = j + 1
+                }
+            }
+            i = i + 1
+        }
+    }
+    tc_error_hard(tok, "E312: expected a measured source in the expression's gradient topology")
+    return -1
+}
+
 fn has_call_token(name: string) -> bool with Mut, Panic {
     var i: i64 = 0
     while i + 1 < TC {
@@ -38341,7 +38383,7 @@ fn fsh_scan_active() -> bool with Panic, Mut {
             let a = TS[p as usize]
             let l = TE[p as usize] - a
             if src_match(a, l, "covariance_of") || src_match(a, l, "variance_of") || src_match(a, l, "sensitivity_of")
-                || src_match(a, l, "hessian_of") || src_match(a, l, "uncertainty_of") {
+                || src_match(a, l, "hessian_wrt") || src_match(a, l, "hessian_of") || src_match(a, l, "uncertainty_of") {
                 return true
             }
         }
@@ -38555,7 +38597,7 @@ fn compile_all() -> i64 with IO, Mut, Panic, Div {
     // concrete target to rewrite to, and bodyless trait methods must keep
     // `Self` unresolved (there is nothing else to check it against there).
     FSH_ACTIVE = if fsh_scan_active() { 1 } else { 0 }
-    H_XCALL = if TARGET_ARCH == 0 && has_call_token("hessian_of") { 1 } else { 0 }
+    H_XCALL = if TARGET_ARCH == 0 && (has_call_token("hessian_of") || has_call_token("hessian_wrt")) { 1 } else { 0 }
     KNOW_FSH = if TARGET_ARCH == 0 && FSH_ACTIVE != 0 && has_call_token("covariance_of") { 1 } else { 0 }
     SX_XCALL = if FSH_ACTIVE != 0 && sx_scan_many_measures() { 1 } else { 0 }
     // #2776: variance_of needs the first-order channels across calls too --
