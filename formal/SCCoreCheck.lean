@@ -17,9 +17,11 @@ private partial def tokenize : List Char → Check (List String)
   | c :: cs => do
     if c.isWhitespace then tokenize cs
     else if nameChar c then
-      let tail := cs.takeWhile nameChar
+      let tail := cs.takeWhile (if c.isDigit then Char.isDigit else nameChar)
       return String.ofList (c :: tail) :: (← tokenize (cs.drop tail.length))
     else return String.singleton c :: (← tokenize cs)
+
+#guard (tokenize "let x=1in x".toList).toOption == some ["let", "x", "=", "1", "in", "x"]
 
 abbrev P := StateT (List String) (Except String)
 
