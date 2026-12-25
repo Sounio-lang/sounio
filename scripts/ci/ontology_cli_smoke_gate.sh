@@ -393,7 +393,8 @@ test_unresolved
 )
 
 # Validate the very list we dispatch, even when compilation exits as known debt.
-declare -f "${cases[@]}" | python3 scripts/ci/ontology_cli_inventory.py "$TOTAL_TESTS" "${cases[@]}"
+mapfile -t definitions < <(compgen -A function test_)
+declare -f "${definitions[@]}" | python3 scripts/ci/ontology_cli_inventory.py "$TOTAL_TESTS" "${cases[@]}"
 compile_test_binary
 
 echo "[ontology-smoke] running tests..."

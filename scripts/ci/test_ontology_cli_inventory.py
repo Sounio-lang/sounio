@@ -62,6 +62,7 @@ exit 1
         for old, new in [
             ("\ntest_unresolved\n", "\n"),
             ("\ntest_unresolved\n", "\ntest_batch\n"),
+            ("cases=(", "test_forgotten() { :; }\ncases=("),
             ("NONEXISTENT:999", "ALG:0000001"),
             ("grep -q 'unresolved'", "grep -q 'resolved'"),
         ]:
