@@ -11604,7 +11604,7 @@ fn fn_find_free_linear(ns: i64, ne: i64) -> i64 with Panic, Mut {
     return fn_find_linear(ns, ne)
 }
 
-fn fn_find_free(ns: i64, ne: i64) -> i64 with Panic, Mut {
+fn fn_find_free(ns: i64, ne: i64) -> i64 with Panic, Mut, Div {
     fn_lookup_index_sync()
     let h = gl_name_hash(ns, ne)
     var entry = FN_LOOKUP_HEAD[(h & 65535) as usize]
@@ -11616,6 +11616,10 @@ fn fn_find_free(ns: i64, ne: i64) -> i64 with Panic, Mut {
             if first < 0 { first = i }
         }
         entry = FN_LOOKUP_NEXT[i as usize]
+    }
+    if first < 0 {
+        if src_match(ns, ne - ns, "str_index_of") { return fn_find_lit("__native_str_index_of") }
+        if src_match(ns, ne - ns, "str_index_of_from") { return fn_find_lit("__native_str_index_of_from") }
     }
     return first
 }
@@ -52822,6 +52826,10 @@ fn lmr_mod_export_owner(m: i64, n: i64, depth: i64) -> i64 with Panic, Mut {
 
 // Which definer does module x mean by collision name c? -1: no import (keep
 // the old binding), -2: refused (diagnostic printed).
+fn lmr_has_intrinsic(n: i64) -> bool with Mut, Panic {
+    return token_is_ident_text(n, "str_index_of") || token_is_ident_text(n, "str_index_of_from")
+}
+
 fn lmr_resolve_in_module(x: i64, c: i64) -> i64 with IO, Mut, Panic {
     let n = LMR_DEF_TOK[LMR_C_DEF[c as usize] as usize]
     if lmr_mod_defines(x, n) >= 0 { return lmr_global_owner(x, n) }
@@ -52882,7 +52890,13 @@ fn lmr_resolve_in_module(x: i64, c: i64) -> i64 with IO, Mut, Panic {
             let def_mod = LMR_DEF_MOD[LMR_C_DEF[c as usize] as usize]
             var kd: i64 = 0
             while kd < LMR_MOD_USE_N {
-                if LMR_MOD_USE_TGT[kd as usize] == def_mod { return def_mod }
+                if LMR_MOD_USE_TGT[kd as usize] == def_mod {
+                    if !lmr_has_intrinsic(n) { return def_mod }
+                    // A private function or selective import of another
+                    // symbol must not capture the caller's intrinsic.
+                    let use_tok = LMR_MOD_USE_TOK[kd as usize]
+                    if use_tok >= 0 && !lmr_use_has_brace(use_tok, lmr_use_end(use_tok)) && lmr_mod_export_owner(def_mod, n, 0) == def_mod { return def_mod }
+                }
                 kd = kd + 1
             }
         }
@@ -53214,7 +53228,7 @@ fn lmr_bind_collisions(globals: bool) with IO, Mut, Panic, Div {
                 print("  here rather than bind a call to another module's function.\n")
                 LMR_FAILED = 1
                 return
-            } else if !globals && lmr_mod_is_braced_only(LMR_DEF_MOD[i as usize]) && LMR_C_COUNT < 4096 {
+            } else if !globals && (lmr_mod_is_braced_only(LMR_DEF_MOD[i as usize]) || (LMR_DEF_MOD[i as usize] != 0 && lmr_has_intrinsic(ti))) && LMR_C_COUNT < 4096 {
                 LMR_C_DEF[LMR_C_COUNT as usize] = i
                 LMR_C_D1[LMR_C_COUNT as usize] = -1
                 LMR_C_COUNT = LMR_C_COUNT + 1
@@ -53521,6 +53535,24 @@ fn append_native_prelude() with Mut, Panic, Div {
     append_src_lit("    return 1\n")
     append_src_lit("}\n\n")
 
+    append_src_lit("fn __native_str_index_of_from(hay: string, needle: string, start: i64) -> i64 with Mut, Panic {\n")
+    append_src_lit("    if start < 0 { return -1 }\n")
+    append_src_lit("    let n = str_len(needle)\n")
+    append_src_lit("    let last = str_len(hay) - n\n")
+    append_src_lit("    var i = start\n")
+    append_src_lit("    while i <= last {\n")
+    append_src_lit("        var j: i64 = 0\n")
+    append_src_lit("        while j < n && str_char_at(hay, i + j) == str_char_at(needle, j) { j = j + 1 }\n")
+    append_src_lit("        if j == n { return i }\n")
+    append_src_lit("        i = i + 1\n")
+    append_src_lit("    }\n")
+    append_src_lit("    return -1\n")
+    append_src_lit("}\n")
+    append_src_lit("\n")
+    append_src_lit("fn __native_str_index_of(hay: string, needle: string) -> i64 with Mut, Panic {\n")
+    append_src_lit("    __native_str_index_of_from(hay, needle, 0)\n")
+    append_src_lit("}\n")
+    append_src_lit("\n")
     append_src_lit("fn __native_abs_i64(x: i64) -> i64 {\n")
     append_src_lit("    if x < 0 { return 0 - x }\n")
     append_src_lit("    x\n")
