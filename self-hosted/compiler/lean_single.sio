@@ -325,6 +325,8 @@ var USER_EFFECT_NE: [i64; 24] = [0; 24]
 var USER_EFFECT_COUNT: i64 = 0
 var CURRENT_FN: i64 = 0
 var CURRENT_BODY_CLOSE: i64 = 0
+// Only active while lowering an x86 CPU fallback kernel body.
+var KERNEL_NEXT_LANE: i64 = -1
 // When inside an `impl Type { ... }` block, this is set to Type's hash.
 // Functions registered while this is non-zero get FN_RECV_HASH set automatically.
 var CURRENT_IMPL_RECV_HASH: i64 = 0
@@ -15654,7 +15656,9 @@ fn emit_heap_realloc_x86() with Mut, Panic {
 // reserving big costs ~0 RSS until touched. emit_heap_alloc_x86 (heap_vec/map,
 // explicitly freed) is intentionally NOT routed here.
 // ============================================================================
-fn arena_chunk_bytes() -> i64 { return 2147483648 }  // 2 GiB per chunk
+// Leave virtual address space for the independent aggregate pool. Oversize
+// Box allocations grow the next mapping to the request size plus slack.
+fn arena_chunk_bytes() -> i64 { return 67108864 }  // 64 MiB initially
 // Sized so image (~3.3 GiB) + a few chunks stay under the bin/madaros
 // wrapper's ulimit -v guards (8 GiB check / 16 GiB run): the adaptive
 // refill keeps TOTAL arena unbounded in 2 GiB steps, and packing (the
@@ -34132,6 +34136,11 @@ fn compile_stmt() with IO, Mut, Panic, Div {
             if fsh_rn > 0 { fsh_emit_set_tag_x86(fsh_ret_tag_off(), CURRENT_FN) }
             em(0x58)
         }
+        if KERNEL_NEXT_LANE >= 0 && CURRENT_RET_TY == 5 {
+            em(0xe9)
+            em32(KERNEL_NEXT_LANE - (CL + 4))
+            return
+        }
         em(0x48); em(0x81); em(0xc4); record_frame_patch(); em32(0)
         if CURRENT_SRET_SLOT > 0 {
             em(0x4c); em(0x89); em(0xe0)  // mov rax, r12 (return SRET ptr)
@@ -40547,7 +40556,16 @@ fn compile_all() -> i64 with IO, Mut, Panic, Div {
         if kernel_uses_gpu_builtins != 0 && kernel_extent_slot > 0 {
             em(0x31); em(0xc0)
             emit_store_gpu_thread_id_x86()
+            // A bare return completes one lane, including in nested branches.
+            // The first lane enters the bound check without incrementing.
+            em(0xe9)
+            let first_lane = CL
+            em32(0)
             let kernel_loop_top = CL
+            emit_load_gpu_thread_id_x86()
+            em(0x48); em(0x83); em(0xc0); em(1)
+            emit_store_gpu_thread_id_x86()
+            patch32(first_lane, CL)
             emit_load_gpu_thread_id_x86()
             em(0x50)
             emit_load_var(kernel_extent_slot)
@@ -40560,14 +40578,13 @@ fn compile_all() -> i64 with IO, Mut, Panic, Div {
             let kernel_loop_end = CL
             em32(0)
             EP = p
+            KERNEL_NEXT_LANE = kernel_loop_top
             var kernel_body_depth: i64 = 1
             while EP < TC && EP < CURRENT_BODY_CLOSE && kernel_body_depth > 0 {
                 if TK[EP as usize] == 9 { kernel_body_depth = kernel_body_depth - 1; if kernel_body_depth == 0 { EP = EP + 1; continue } else { EP = EP + 1; continue } }
                 compile_stmt()
             }
-            emit_load_gpu_thread_id_x86()
-            em(0x48); em(0x83); em(0xc0); em(1)
-            emit_store_gpu_thread_id_x86()
+            KERNEL_NEXT_LANE = -1
             em(0xe9)
             em32(kernel_loop_top - (CL + 4))
             patch32(kernel_loop_end, CL)
