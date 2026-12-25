@@ -827,6 +827,7 @@ var FSH_CHVAR_BSS_OFF: i64 = 0
 // Operations:
 //   .value access    → EXPR_CH_SET = 1 << (MEAS_KNOW_IDX - 1)  (just-seeded channel)
 //   a + b, a * b,... → EXPR_DISCARDED = left_drop || EXPR_DISCARDED
+        EXPR_UNTRACKED = lost || EXPR_UNTRACKED
         EXPR_CH_SET = left_ch_set | right_ch_set  (union)
 //   let x = e        → VAR_CH_SET[x] = EXPR_CH_SET
 //   load x           → EXPR_CH_SET = VAR_CH_SET[x]
@@ -838,6 +839,18 @@ var FSH_CHVAR_BSS_OFF: i64 = 0
 // A method only authorizes the immediately enclosing truncating operator.
 var EXPR_DISCARDED: bool = false
 var VAR_DISCARDED: [bool; 2048] = [false; 2048]
+var VAR_UNTRACKED: [bool; 2048] = [false; 2048]
+var EXPR_UNTRACKED: bool = false
+
+fn array_shadow_key(vi: i64, pos: i64) -> i64 with Mut, Panic, Div {
+    if FSH_ACTIVE == 0 || vi < 0 || VAR_TY[vi as usize] != 8 { return -1 }
+    let h = VAR_TY_HASH[vi as usize]
+    if arr_hash_elem_ty(h) != 2 || TK[pos as usize] != 4 || TK[(pos + 1) as usize] != 42 { return -1 }
+    let index = TV[pos as usize]
+    if index < 0 || index >= arr_hash_alen(h) { return -1 }
+    // Frame slot and literal subscript uniquely identify an element.
+    0 - 1099511627776 - VAR_SLOT[vi as usize] * 4294967296 - index
+}
 var METHOD_END: i64 = -1
 var EXPR_CH_SET: i64 = 0
 var VAR_CH_SET:  [i64; 2048] = [0; 2048]
@@ -11623,6 +11636,7 @@ fn local_meta_add(
     VAR_TY_HASH[idx as usize] = ty_hash
     VAR_UNSIGNED[idx as usize] = 0
     VAR_DISCARDED[idx as usize] = false
+    VAR_UNTRACKED[idx as usize] = false
     VAR_MEAS_ID[idx as usize] = 0
     VAR_CH_SET[idx as usize] = 0
     VAR_PARAM_USED[idx as usize] = 0
@@ -21044,6 +21058,7 @@ fn compile_primary() with IO, Mut, Panic, Div {
     EXPR_TY = 0
     EXPR_TY_HASH = 0
     EXPR_DISCARDED = false
+    EXPR_UNTRACKED = false
     // GTT: fresh primary expression starts with empty channel topology.
     EXPR_CH_SET = 0
     EXPR_PARAM_USED = 0
@@ -23261,6 +23276,7 @@ fn compile_primary() with IO, Mut, Panic, Div {
                 compile_or()
                 if TK[EP as usize] == 7 { EP = EP + 1 }
                 var b4_vshadow: i64 = EXPR_VSHADOW
+                if EXPR_UNTRACKED { tc_error_hard(name_tok, "GUM_UNTRACKED_CONTAINER: dynamic array index lost measured channels") }
                 if b4_arg_vi >= 0 && VAR_VSHADOW[b4_arg_vi as usize] >= 0 {
                     b4_vshadow = VAR_VSHADOW[b4_arg_vi as usize]
                 }
@@ -27019,6 +27035,11 @@ fn compile_primary() with IO, Mut, Panic, Div {
                         EXPR_TY_HASH = elem_hash
                         expr_set_unit_from_type(EXPR_TY, EXPR_TY_HASH)
                         if elem_ty == 2 { EXPR_IS_F64 = 1 } else { EXPR_IS_F64 = 0 }
+                        if FSH_ACTIVE != 0 && elem_ty == 2 && lvi >= 0 {
+                            let key = array_shadow_key(lvi, name_tok + 2)
+                            if key != -1 { fsh_load_to_expr(key) }
+                            EXPR_UNTRACKED = VAR_UNTRACKED[lvi as usize]
+                        }
                     } else if is_arr_ty == 1 && lesiz == 1 {
                         em(0x48); em(0x0f); if elem_ty == 0 { em(0xb6) } else { em(0xbe) }; em(0x04); em(0x08)  // movsx rax, byte [rax + rcx]
                         EXPR_TY = 1
@@ -27132,6 +27153,7 @@ fn compile_primary() with IO, Mut, Panic, Div {
                 EXPR_HSHADOW_77 = VAR_HSHADOW_77[vi as usize]
                 // β⁹ GTT: restore the variable's channel topology on load.
                 EXPR_DISCARDED = VAR_DISCARDED[vi as usize]
+                EXPR_UNTRACKED = VAR_UNTRACKED[vi as usize]
                 EXPR_CH_SET = VAR_CH_SET[vi as usize]
                 EXPR_PARAM_USED = VAR_PARAM_USED[vi as usize]
                 // #2776: an aggregate local names its field-shadow region.
@@ -29074,6 +29096,7 @@ fn compile_multiplicative() with IO, Mut, Panic, Div {
         let left_sx = sx_snap()
         // GTT: capture LHS channel topology before right operand compiles (which resets EXPR_CH_SET).
         let left_drop = EXPR_DISCARDED
+        let lost = EXPR_UNTRACKED
         let left_method = METHOD_END == op_tok
         let left_ch_set = EXPR_CH_SET
         let left_param_used = EXPR_PARAM_USED
@@ -30567,6 +30590,7 @@ fn compile_additive() with IO, Mut, Panic, Div {
         let left_ha_77 = EXPR_HSHADOW_77
         // β⁹ GTT: capture LHS channel topology before RHS compiles (which resets EXPR_CH_SET).
         let left_drop = EXPR_DISCARDED
+        let lost = EXPR_UNTRACKED
         let left_ch_set_a = EXPR_CH_SET
         let left_param_used_a = EXPR_PARAM_USED
         EXPR_VSHADOW = -1
@@ -31179,6 +31203,7 @@ fn compile_additive() with IO, Mut, Panic, Div {
         }
         // β⁹ GTT: channel topology of a + b, a - b is the union of operand topologies.
         EXPR_DISCARDED = left_drop || EXPR_DISCARDED
+        EXPR_UNTRACKED = lost || EXPR_UNTRACKED
         EXPR_CH_SET = left_ch_set_a | right_ch_set_a
         EXPR_PARAM_USED = left_param_used_a | right_param_used_a
         expr_mark_unsigned(add_left_uns)
@@ -35960,6 +35985,7 @@ fn compile_stmt() with IO, Mut, Panic, Div {
                 // β⁹ GTT: persist the RHS expression's channel topology
                 // into the newly-bound variable, then reset EXPR_CH_SET.
                 VAR_DISCARDED[vix as usize] = EXPR_DISCARDED
+                VAR_UNTRACKED[vix as usize] = EXPR_UNTRACKED
                 VAR_CH_SET[vix as usize] = EXPR_CH_SET
                 VAR_PARAM_USED[vix as usize] = EXPR_PARAM_USED
                 EXPR_VSHADOW = -1
@@ -36208,6 +36234,7 @@ fn compile_stmt() with IO, Mut, Panic, Div {
                 }
                 // β⁹ GTT: update channel topology on var reassignment (mirrors let-declaration path)
                 VAR_DISCARDED[ty_vi as usize] = EXPR_DISCARDED
+                VAR_UNTRACKED[ty_vi as usize] = EXPR_UNTRACKED
                 VAR_CH_SET[ty_vi as usize] = EXPR_CH_SET
                 VAR_PARAM_USED[ty_vi as usize] = EXPR_PARAM_USED
             }
@@ -36277,6 +36304,12 @@ fn compile_stmt() with IO, Mut, Panic, Div {
         compile_or()  // value in rax
         // Seq<T> subscript store: seq[i] = v is sugar for seq.set(i, v) (local).
         let seq_svi = var_find_idx(ns, ne)
+        if FSH_ACTIVE != 0 && seq_svi >= 0 && VAR_TY[seq_svi as usize] == 8 && EXPR_TY == 2 {
+            let key = array_shadow_key(seq_svi, name_tok + 2)
+            if key != -1 {
+                em(0x50); fsh_set_from_expr(key); em(0x58)
+            } else if EXPR_VSHADOW >= 0 { VAR_UNTRACKED[seq_svi as usize] = true }
+        }
         if seq_svi >= 0 && VAR_TY[seq_svi as usize] == 12 {
             let seq_vslot = NEXT_SLOT
             NEXT_SLOT = NEXT_SLOT + 1
