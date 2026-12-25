@@ -2407,6 +2407,8 @@ fn unit_builtin_type_name_h(h: i64) -> bool with Panic, Mut {
         || h == str_lit_hash("mol") || h == str_lit_hash("cm3") || h == str_lit_hash("cal")
         || h == str_lit_hash("mg_dL") || h == str_lit_hash("mmol_L") || h == str_lit_hash("U_L")
         || h == str_lit_hash("mm_h") || h == str_lit_hash("mL") || h == str_lit_hash("L")
+        || h == str_lit_hash("J") || h == str_lit_hash("eV") || h == str_lit_hash("keV")
+        || h == str_lit_hash("MeV") || h == str_lit_hash("GeV")
 }
 
 // A source file that declares a struct/enum/type alias under a built-in unit's
@@ -20092,6 +20094,15 @@ fn compile_primary() with IO, Mut, Panic, Div {
         LAST_LITERAL_F64_DENOM = fl_denom
         if LAST_LITERAL_F64_DENOM == 0 { LAST_LITERAL_F64_DENOM = 1 }
         if flit_uh != 0 { EXPR_UNIT = flit_uh; EXPR_UNIT_DIM = unit_lookup_dim(flit_uh) }
+        else if TK[EP as usize] == 23 && TE[(EP - 1) as usize] == TS[EP as usize]
+            && TK[(EP + 1) as usize] == 3 && TK[(EP + 2) as usize] == 24 {
+            let u = gl_name_hash(TS[(EP + 1) as usize], TE[(EP + 1) as usize])
+            if unit_is_registered_h(u) {
+                EXPR_UNIT = u
+                EXPR_UNIT_DIM = unit_lookup_dim(u)
+                EP = EP + 3
+            }
+        }
         return
     }
     if k == 48 {
@@ -22152,6 +22163,7 @@ fn compile_primary() with IO, Mut, Panic, Div {
                 EXPR_IS_F64 = 1
                 EXPR_TY = 2
                 EXPR_TY_HASH = 0
+                expr_set_unit_from_type(2, 0)
                 expr_clear_derivative_shadows()
                 return
             }
@@ -35826,7 +35838,7 @@ fn compile_stmt() with IO, Mut, Panic, Div {
             var merge_sx: i64 = -1
             var merge_h_base: i64 = -1
             var do_shadow_merge: i64 = 0
-            if then_has_value == 1 && then_ty == 2 {
+            if VARIANCE_ACTIVE && then_has_value == 1 && then_ty == 2 {
                 do_shadow_merge = 1
                 merge_s0 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
                 merge_s1 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
@@ -40218,24 +40230,27 @@ fn compile_all() -> i64 with IO, Mut, Panic, Div {
                     p = p + 1  // skip '='
                     while p < TC && (TK[p as usize] == 4 || TK[p as usize] == 53 || TK[p as usize] == 50 || TK[p as usize] == 19) { p = p + 1 }
                     var derived_dim: i64 = 0
-                    if p < TC && TK[p as usize] == 3 {
-                        let buns = TS[p as usize]
-                        let bune = TE[p as usize]
-                        let base_hash = gl_name_hash(buns, bune)
-                        derived_dim = unit_lookup_dim(base_hash)
-                        p = p + 1
-                        while p < TC && (TK[p as usize] == 19 || TK[p as usize] == 20) {
-                            let unit_op = TK[p as usize]
+                    var op: i64 = 19
+                    if TK[p as usize] == 20 { op = 20; p = p + 1 }
+                    var more = true
+                    while more && p < TC {
+                        var term: i64 = 0
+                        if TK[p as usize] == 3 {
+                            term = unit_lookup_dim(gl_name_hash(TS[p as usize], TE[p as usize]))
                             p = p + 1
-                            while p < TC && (TK[p as usize] == 4 || TK[p as usize] == 53 || TK[p as usize] == 50) { p = p + 1 }
-                            if p < TC && TK[p as usize] == 3 {
-                                let rhs_hash = gl_name_hash(TS[p as usize], TE[p as usize])
-                                let rhs_dim = unit_lookup_dim(rhs_hash)
-                                if unit_op == 19 { derived_dim = dim_add(derived_dim, rhs_dim) }
-                                else { derived_dim = dim_sub(derived_dim, rhs_dim) }
-                                p = p + 1
-                            }
-                        }
+                        } else if TK[p as usize] == 6 {
+                            scan_unit_factor(p, 0)
+                            if SCAN_UNIT_FACTOR_NEXT < 0 { break }
+                            term = SCAN_UNIT_FACTOR_DIM
+                            p = SCAN_UNIT_FACTOR_NEXT
+                        } else if TK[p as usize] == 4 || TK[p as usize] == 53 {
+                            p = p + 1
+                        } else { break }
+                        if op == 19 { derived_dim = dim_add(derived_dim, term) }
+                        else { derived_dim = dim_sub(derived_dim, term) }
+                        op = TK[p as usize]
+                        more = op == 19 || op == 20
+                        if more { p = p + 1 }
                     }
                     unit_register_h(uhash, derived_dim)
                     unit_mark_user_h(uhash)
