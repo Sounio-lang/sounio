@@ -14480,6 +14480,39 @@ fn emit_store_to_pointer_offset_x86(lslot: i64, byte_off: i64, target_ty: i64, t
     return
 }
 
+// Nested arrays use pointer slots. Give each repeated element independent
+// backing storage at every dimension, evaluating the initializer just once.
+fn repeat_array_x86(src: i64, dst: i64, n: i64, hash: i64, splat: bool) with Mut, Panic, Div {
+    let stride = arr_storage_slots(hash) * 8
+    if stride <= 0 || n <= 0 { return }
+    let i = NEXT_SLOT
+    let block = i + 1
+    let value = i + 2
+    let target = i + 3
+    NEXT_SLOT = i + 4
+    emit_pool_alloc_x86(stride * n)
+    emit_store_var(block)
+    emit_imm64(0); emit_store_var(i)
+    let top = CL
+    emit_load_var(i); em(0x48); em(0x89); em(0xc1)
+    emit_load_var(src)
+    if !splat { em(0x48); em(0x8b); em(0x04); em(0xc8) }
+    emit_store_var(value)
+    emit_load_var(block); em(0x48); em(0x89); em(0xc2)
+    emit_store_var(target)
+    emit_load_var(dst); em(0x48); em(0x89); em(0x14); em(0xc8)
+    if arr_hash_elem_ty(hash) == 8 {
+        repeat_array_x86(value, target, arr_hash_alen(hash), arr_hash_elem_hash(hash), false)
+    } else {
+        emit_load_var(value); em(0x48); em(0x89); em(0xc2)
+        emit_load_var(target); emit_copy_agg_to_ptr_x86(8, hash)
+    }
+    emit_load_var(block); em(0x48); em(0x05); em32(stride); emit_store_var(block)
+    emit_load_var(i); em(0x48); em(0xff); em(0xc0); emit_store_var(i)
+    em(0x48); em(0x3d); em32(n); em(0x0f); em(0x8c); em32(top - CL - 4)
+    emit_load_var(dst)
+}
+
 fn fill_repeat_struct_array_slots_x86(dst_start: i64, field_hash: i64) with Mut, Panic, Div {
     let nslots = arr_storage_slots(field_hash)
     let elem_hash = arr_hash_elem_hash(field_hash)
@@ -20895,7 +20928,15 @@ fn compile_primary() with IO, Mut, Panic, Div {
             EP = EP + 1
             if TK[EP as usize] == 42 { EP = EP + 1 }
             let arr_hash = arr_ty_hash_for_elem_type(rep_count, 8, elem_ty, elem_hash)
-            if elem_ty == 6 {
+            if elem_ty == 8 && rep_count > 0 {
+                let source = NEXT_SLOT
+                let dest = source + 1
+                NEXT_SLOT = dest + 1 + rep_count
+                emit_store_var(source)
+                em(0x48); em(0x8d); em(0x85); em32(0 - (dest + rep_count) * 8)
+                emit_store_var(dest)
+                repeat_array_x86(source, dest, rep_count, elem_hash, true)
+            } else if elem_ty == 6 {
                 // Struct element: each element occupies struct_nslots qwords
                 // The array itself is pointer-per-slot (arr_hash has esiz 8, as
                 // every struct-element array does): rep_count frame slots, slot
@@ -35061,6 +35102,18 @@ fn compile_stmt() with IO, Mut, Panic, Div {
             // element per slot from the once-compiled V.
             let dcl_elem_ty = arr_hash_elem_ty(decl_ty_hash)
             let dcl_elem_hash = arr_hash_elem_hash(decl_ty_hash)
+            if dcl_elem_ty == 8 && LAST_LOCAL_BSS_SPILL == 0 {
+                EP = val_ep
+                compile_or()
+                EP = after_ep
+                let src_slot = NEXT_SLOT
+                NEXT_SLOT = NEXT_SLOT + 1
+                emit_store_var(src_slot)
+                em(0x48); em(0x8d); em(0x85); em32(0 - (base + nslots - 1) * 8)
+                emit_store_var(ptr_slot)
+                repeat_array_x86(src_slot, ptr_slot, nslots, dcl_elem_hash, true)
+                return
+            }
             if (dcl_elem_ty == 6 || knowledge_hash_is(dcl_elem_hash)) && struct_like_nslots(dcl_elem_hash) > 0 && LAST_LOCAL_BSS_SPILL == 0 {
                 let d_nsl = struct_like_nslots(dcl_elem_hash)
                 EP = val_ep
