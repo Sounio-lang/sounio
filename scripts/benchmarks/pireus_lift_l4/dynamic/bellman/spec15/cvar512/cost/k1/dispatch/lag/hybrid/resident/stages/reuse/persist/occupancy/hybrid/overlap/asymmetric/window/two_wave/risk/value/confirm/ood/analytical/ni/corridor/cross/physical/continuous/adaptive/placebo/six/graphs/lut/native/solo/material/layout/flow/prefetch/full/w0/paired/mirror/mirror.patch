@@ -1,0 +1,287 @@
+--- paired.sio
++++ mirror.sio
+@@ -213,4 +213,17 @@
+ }
+
++// ABBA, BAAB, AAAA, BBBB. B computes Value without applying it.
++fn mirror_arm(layout: i64, graph: i64) -> i64 {
++    if layout >= 2 { return layout-2 }
++    if graph == 1 || graph == 2 { return 1-layout }
++    layout
++}
++
++// Cyclic shifts of 0 1 3 2 balance positions and ordered neighbours.
++fn mirror_order(i: i64) -> i64 {
++    if i >= 2 { return 5-i }
++    i
++}
++
+ fn main() -> i32 with IO, Mut, Alloc, Panic, Div {
+     let ts = heap_alloc(16) as i64
+@@ -323,27 +336,9 @@
+         set_arg(bargs,9,audit)
+         write_i64(p,33,audit)
+-        let arms: i64 = 2
+-        let graphs = if mode == 4 { 4 } else { 2 }
+-        var flavor: i64 = 0
+         if !workers(&g,p,steps) { return 17 }
+-        while flavor < graphs {
+-            // Capture native, shadow, shadow, native on the same buffers.
+-            write_i64(p,107,if flavor == 1 || flavor == 2 { 1 } else { 0 })
+-            if mode == 4 {
+-                let func = read_i64(p,26)
+-                if occ(cpu,func,64,0) != 0 || attr(cpu+8,4,func) != 0 { return 53 }
+-                let blocks = word32(cpu,0)
+-                let regs = word32(cpu,2)
+-                print("resources ");print_int(flavor);print(" ");print_int(blocks);print(" ");print_int(regs);println("")
+-                if blocks < 8 || regs > 128 { return 54 }
+-            }
+-            i = 34
+-            while i < 102 { write_i64(p,i,0); i = i+1 }
+-            let rc = gp2_dispatch(p as *mut i64,0)
+-            if rc != 0 || read_i64(p,34) == 0 { print("prepare ");print_int(rc);return 18 }
+-            write_i64(handles,flavor,read_i64(p,34))
+-            flavor = flavor+1
+-        }
+-        if !ce_queue_wait(&q) { return 19 }
++        // Audit both kernel paths once per batch. Every timed graph also
++        // checks all batches in its own untimed warmup.
++        let graphs = if mode == 3 { 2 } else { 4 }
++        let layouts = if mode == 3 { 1 } else { 4 }
+         var first = if mode < 3 { 0 } else { 2 }
+         let end = if mode < 3 { 2 } else { 22018 }
+@@ -360,114 +355,139 @@
+             // Stage the whole sequence before any replay. Maps stay resident.
+             if ce_h2d(&g,ids,(maps+first*131072) as *mut u8,(last-first)*131072) != 0 { return 10 }
+-            // Separate audit, CUDA stage timings and uninstrumented rounds.
+-            var rep = if mode < 4 { 0 } else { 0-2 }
+-            let rounds = if mode < 4 { 1 } else { 8 }
+-            while rep < rounds {
+-                var slot: i64 = 0
+-                while slot < arms {
+-                    // Cross capture order with execution order every four pairs.
+-                    let turn = (seq+rep+4)%4
+-                    let arm = (slot+turn%2)%2
+-                    let graph = if mode == 4 && ((rep < 0 && rep == 0-1) || (rep >= 0 && turn >= 2)) { 3-arm } else { arm }
+-                    let profile = false
+-                    if !ce_queue_fill(&q,history,0,24) || !ce_queue_wait(&q) { return 59 }
+-                    let wall = stamp(ts)
+-                    if !ce_queue_start(&t,&q) { return 21 }
+-                    if !ce_queue_fill(&q,read_i64(p,19),0,4) { return 56 }
+-                    var batch = first
+-                    while batch < last {
+-                        let index = batch-first
+-                        let idptr = ids+index*131072
+-                        let pos = 4+4*index
+-                        set_arg(pack,1,idptr)
+-                        if profile && mark(read_i64(ev,pos),work) != 0 { return 25 }
+-                        if copy(mapbuf,idptr,131072,work) != 0 { return 28 }
+-                        if profile && mark(read_i64(ev,pos+1),work) != 0 { return 29 }
+-                        if audit == 1 {
+-                            if !ce_queue_fill(&q,out,165,n*(if steps == 16 { 640 } else { 2496 })) { return 32 }
+-                        }
+-                        if profile && mark(read_i64(ev,pos+2),work) != 0 { return 33 }
+-                        write_i64(p,34,read_i64(handles,graph))
+-                        if gp2_dispatch(p as *mut i64,1) != 0 { return 34 }
+-                        if profile && mark(read_i64(ev,pos+3),work) != 0 { return 35 }
+-                        if audit == 1 || rep < 0 {
+-                            set_arg(pack,8,1)
+-                            if !ce_enqueue(&t,&q,panel,256,256,pack as *mut u8) { return 36 }
+-                        }
+-                        if audit == 1 {
+-                            if !ce_queue_wait(&q) { return 38 }
+-                            if ce_d2h(&g,cpu as *mut u8,err,8) != 0 { return 39 }
+-                            if read_i64(cpu,0) != 0 {
+-                                print("diff ");print_int(batch);print(" ");print_int(arm);print(" ");print_int(read_i64(cpu,0));println("")
+-                                return 40
++            var block: i64 = 0
++            while block < layouts {
++                let row = if mode < 4 { 0 } else { seq%4 }
++                let layout = (row+mirror_order(block))%4
++                var flavor: i64 = 0
++                while flavor < graphs {
++                    // Recreate the four handles in slot order for every layout.
++                    write_i64(p,107,mirror_arm(layout,flavor))
++                    if mode == 4 && first == 2 {
++                        let func = read_i64(p,26)
++                        if occ(cpu,func,64,0) != 0 || attr(cpu+8,4,func) != 0 { return 53 }
++                        let blocks = word32(cpu,0)
++                        let regs = word32(cpu,2)
++                        print("resources ");print_int(flavor);print(" ");print_int(blocks);print(" ");print_int(regs);println("")
++                        if blocks < 8 || regs > 128 { return 54 }
++                    }
++                    i = 34
++                    while i < 102 { write_i64(p,i,0); i = i+1 }
++                    let rc = gp2_dispatch(p as *mut i64,0)
++                    if rc != 0 || read_i64(p,34) == 0 { print("prepare ");print_int(rc);return 18 }
++                    write_i64(handles,flavor,read_i64(p,34))
++                    flavor = flavor+1
++                }
++                if !ce_queue_wait(&q) { return 19 }
++                var rep = if mode < 4 { 0 } else { 0-1 }
++                let rounds = if mode < 4 { 1 } else { 2 }
++                while rep < rounds {
++                    var slot: i64 = 0
++                    while slot < graphs {
++                        let column = if rep == 1 { 3-slot } else { slot }
++                        let rotation = if mode < 4 { 0 } else { (seq/4+layout)%4 }
++                        let graph = (rotation+mirror_order(column))%graphs
++                        let arm = mirror_arm(layout,graph)
++                        let profile = false
++                        if !ce_queue_fill(&q,history,0,24) || !ce_queue_wait(&q) { return 59 }
++                        let wall = stamp(ts)
++                        if !ce_queue_start(&t,&q) { return 21 }
++                        if !ce_queue_fill(&q,read_i64(p,19),0,4) { return 56 }
++                        var batch = first
++                        while batch < last {
++                            let index = batch-first
++                            let idptr = ids+index*131072
++                            let pos = 4+4*index
++                            set_arg(pack,1,idptr)
++                            if profile && mark(read_i64(ev,pos),work) != 0 { return 25 }
++                            if copy(mapbuf,idptr,131072,work) != 0 { return 28 }
++                            if profile && mark(read_i64(ev,pos+1),work) != 0 { return 29 }
++                            if audit == 1 {
++                                if !ce_queue_fill(&q,out,165,n*(if steps == 16 { 640 } else { 2496 })) { return 32 }
++                            }
++                            if profile && mark(read_i64(ev,pos+2),work) != 0 { return 33 }
++                            write_i64(p,34,read_i64(handles,graph))
++                            if gp2_dispatch(p as *mut i64,1) != 0 { return 34 }
++                            if profile && mark(read_i64(ev,pos+3),work) != 0 { return 35 }
++                            if audit == 1 || rep < 0 {
++                                set_arg(pack,8,1)
++                                if !ce_enqueue(&t,&q,panel,256,256,pack as *mut u8) { return 36 }
+                             }
+-                            let header = groups+batch*56
+-                            let route = if mode == 1 || mode == 2 { mode-1 } else { read_i64(header,2) }
+-                            if ce_d2h(&g,cpu as *mut u8,read_i64(p,19),48) != 0 { return 41 }
+-                            if word32(cpu,0) != route || word32(cpu,8) != route+1 { return 42 }
+-                            var prior: i64 = 0
+-                            if batch > first { prior = read_i64(header-56,2) }
+-                            if word32(cpu,2) != prior || word32(cpu,3) != 0 || word32(cpu,4) != 0 { return 57 }
+-                            let retry_code = if route == prior { 2 } else { route }
+-                            if word32(cpu,9) != retry_code { return 58 }
+-                            if mode == 3 {
+-                                if ce_d2h(&g,cpu as *mut u8,history,24) != 0 { return 61 }
++                            if audit == 1 {
++                                if !ce_queue_wait(&q) { return 38 }
++                                if ce_d2h(&g,cpu as *mut u8,err,8) != 0 { return 39 }
++                                if read_i64(cpu,0) != 0 {
++                                    print("diff ");print_int(batch);print(" ");print_int(arm);print(" ");print_int(read_i64(cpu,0));println("")
++                                    return 40
++                                }
++                                let header = groups+batch*56
++                                let route = if mode == 1 || mode == 2 { mode-1 } else { read_i64(header,2) }
++                                if ce_d2h(&g,cpu as *mut u8,read_i64(p,19),48) != 0 { return 41 }
++                                if word32(cpu,0) != route || word32(cpu,8) != route+1 { return 42 }
++                                var prior: i64 = 0
++                                if batch > first { prior = read_i64(header-56,2) }
++                                if word32(cpu,2) != prior || word32(cpu,3) != 0 || word32(cpu,4) != 0 { return 57 }
++                                let retry_code = if route == prior { 2 } else { route }
++                                if word32(cpu,9) != retry_code { return 58 }
++                                if mode == 3 {
++                                    if ce_d2h(&g,cpu as *mut u8,history,24) != 0 { return 61 }
++                                    i = 0
++                                    while i < 6 {
++                                        let want = if arm == 1 { word32(expected,(batch-2)*6+i) } else { 0 }
++                                        if word32(cpu,i) != want { return 62 }
++                                        i = i+1
++                                    }
++                                }
++                                if ce_d2h(&g,cpu as *mut u8,read_i64(p,20),16) != 0 { return 43 }
+                                 i = 0
+-                                while i < 6 {
+-                                    let want = if arm == 1 { word32(expected,(batch-2)*6+i) } else { 0 }
+-                                    if word32(cpu,i) != want { return 62 }
++                                while i < 4 {
++                                    if word32(cpu,i) != read_i64(header,3+i) { return 44 }
+                                     i = i+1
+                                 }
+                             }
+-                            if ce_d2h(&g,cpu as *mut u8,read_i64(p,20),16) != 0 { return 43 }
+-                            i = 0
+-                            while i < 4 {
+-                                if word32(cpu,i) != read_i64(header,3+i) { return 44 }
+-                                i = i+1
+-                            }
++                            batch = batch+1
+                         }
+-                        batch = batch+1
+-                    }
+-                    let device = (ce_queue_stop_ms(&t,&q)*1000000.0) as i64
+-                    let elapsed = stamp(ts)-wall
+-                    if device <= 0 || elapsed <= 0 { return 45 }
+-                    if mode == 4 {
+-                        set_arg(pack,8,1)
+-                        if !ce_enqueue(&t,&q,panel,256,256,pack as *mut u8) { return 46 }
+-                        if !ce_queue_wait(&q) { return 47 }
+-                        if ce_d2h(&g,cpu as *mut u8,err,8) != 0 || read_i64(cpu,0) != 0 { return 48 }
+-                        if rep >= 0 {
+-                            print("time ");print_int(seq);print(" ");print_int(last-first)
+-                            print(" ");print_int(rep);print(" ");print_int(arm);print(" ");print_int(graph)
+-                            print(" ");print_int(device);print(" ");print_int(elapsed);println("")
+-                        }
+-                        if profile {
+-                            i = 0
+-                            while i < last-first {
+-                                let pos = 4+i*4
+-                                print("stage ");print_int(first+i);print(" ");print_int(arm)
+-                                var j: i64 = 0
+-                                while j < 4 {
+-                                    let ns = (ce_event_elapsed_ms(&g,read_i64(ev,4),read_i64(ev,pos+j))*1000000.0) as i64
+-                                    print(" ");print_int(ns)
+-                                    j = j+1
++                        let device = (ce_queue_stop_ms(&t,&q)*1000000.0) as i64
++                        let elapsed = stamp(ts)-wall
++                        if device <= 0 || elapsed <= 0 { return 45 }
++                        if mode == 4 {
++                            set_arg(pack,8,1)
++                            if !ce_enqueue(&t,&q,panel,256,256,pack as *mut u8) { return 46 }
++                            if !ce_queue_wait(&q) { return 47 }
++                            if ce_d2h(&g,cpu as *mut u8,err,8) != 0 || read_i64(cpu,0) != 0 { return 48 }
++                            if rep >= 0 {
++                                print("time ");print_int(seq);print(" ");print_int(last-first)
++                                print(" ");print_int(rep);print(" ");print_int(arm);print(" ");print_int(graph);print(" ");print_int(layout)
++                                print(" ");print_int(device);print(" ");print_int(elapsed);println("")
++                            }
++                            if profile {
++                                i = 0
++                                while i < last-first {
++                                    let pos = 4+i*4
++                                    print("stage ");print_int(first+i);print(" ");print_int(arm)
++                                    var j: i64 = 0
++                                    while j < 4 {
++                                        let ns = (ce_event_elapsed_ms(&g,read_i64(ev,4),read_i64(ev,pos+j))*1000000.0) as i64
++                                        print(" ");print_int(ns)
++                                        j = j+1
++                                    }
++                                    println("")
++                                    i = i+1
+                                 }
+-                                println("")
+-                                i = i+1
+                             }
+                         }
++                        slot = slot+1
+                     }
+-                    slot = slot+1
++                    rep = rep+1
+                 }
+-                rep = rep+1
++                i = 0
++                while i < graphs {
++                    if release(read_i64(handles,i)) != 0 { return 49 }
++                    i = i+1
++                }
++                block = block+1
+             }
+             first = last
+         }
+         print("verified ");print_int(mode);println("")
+-        i = 0
+-        while i < graphs {
+-            if release(read_i64(handles,i)) != 0 { return 49 }
+-            i = i+1
+-        }
+         mode = mode+1
+     }
