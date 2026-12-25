@@ -50,7 +50,10 @@ additional failures. The latter two groups comprised 298 Madaros-only,
 * The bootstrap compiler keeps module identities and local shadowing separate.
   It copies inline tuple fields, preserves aggregate lifetimes and fills packed
   arrays including the partial last word. The signed i256 implementation uses
-  four limbs. The Lorenz witnesses declare their imported Mod effect.
+  four limbs. Each Lorenz witness declares a local marker for the imported
+  `with Mod` signatures. This gives the seed a distinct effect bit without
+  reserving a builtin. Substituting a different local effect in the caller
+  still produces E035. The closed-list count stays at 2,824.
 * The x86 path carries measurement sensitivities through calls, aggregates and
   literal array indices. It distinguishes an unavailable channel from a known
   zero. The decision frontend uses the shared EL classifier. The two compilers
