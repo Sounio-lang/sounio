@@ -619,16 +619,16 @@ var MEAS_KNOW_IDX:  i64 = 0
 // Reusing the same slots for repeated .value accesses on the same variable enables slot-identity
 // detection in subtraction: left_vshadow == right_vshadow → Var(x−x) = 0.
 var KM_CHANNEL: [i64; 64] = [0; 64]
-var KM_CACHE_VI:    [i64; 32] = [-1; 32]
-var KM_CACHE_VS:    [i64; 32] = [-1; 32]
-var KM_CACHE_SS:    [i64; 32] = [-1; 32]
-var KM_CACHE_SS_1:  [i64; 32] = [-1; 32]
-var KM_CACHE_SS_2:  [i64; 32] = [-1; 32]
-var KM_CACHE_SS_3:  [i64; 32] = [-1; 32]
-var KM_CACHE_SS4:  [i64; 32] = [-1; 32]
-var KM_CACHE_SS_5:  [i64; 32] = [-1; 32]
-var KM_CACHE_SS_6:  [i64; 32] = [-1; 32]
-var KM_CACHE_SS_7:  [i64; 32] = [-1; 32]
+var KM_CACHE_VI:    [i64; 64] = [-1; 64]
+var KM_CACHE_VS:    [i64; 64] = [-1; 64]
+var KM_CACHE_SS:    [i64; 64] = [-1; 64]
+var KM_CACHE_SS_1:  [i64; 64] = [-1; 64]
+var KM_CACHE_SS_2:  [i64; 64] = [-1; 64]
+var KM_CACHE_SS_3:  [i64; 64] = [-1; 64]
+var KM_CACHE_SS4:  [i64; 64] = [-1; 64]
+var KM_CACHE_SS_5:  [i64; 64] = [-1; 64]
+var KM_CACHE_SS_6:  [i64; 64] = [-1; 64]
+var KM_CACHE_SS_7:  [i64; 64] = [-1; 64]
 var KM_CACHE_COUNT: i64 = 0
 // β¹⁰: per-channel input variance slots (σ² of the k-th Knowledge .value seed).
 // Enables FO GUM reconstruction: Var(y) = Σ_k (∂y/∂x_k)² · σ²_k, including
@@ -654,18 +654,18 @@ var CHANNEL_INPUT_VAR_SLOT: [i64; 8] = [-1; 8]
 // every site handles them in a loop. Before them, a function with a 9th
 // measured input gave that input all-zero sensitivities, so `a - b` of two such
 // inputs read variance 0 and `a * a * a` lost the self-correlation (0.2 for an
-// analytic 9 a^4 var(a) = 0.36). EXPR_SX[j] / VAR_SX[vi * 24 + j] are the
+// analytic 9 a^4 var(a) = 0.36). EXPR_SX[j] / VAR_SX[vi * SX_WIDTH + j] are the
 // sensitivity slots of channel 8 + j, CHVAR_SX[j] its sigma^2 slot. Operand
 // snapshots are taken into SX_ARENA (reset per function); an arena overflow
 // just loses the extra channels of that operand.
-var EXPR_SX: [i64; 24] = [-1; 24]
-var VAR_SX: [i64; 49152] = [-1; 49152]
-var CHVAR_SX: [i64; 24] = [-1; 24]
+var EXPR_SX: [i64; 2144] = [-1; 2144]
+var VAR_SX: [i64; 4390912] = [-1; 4390912]
+var CHVAR_SX: [i64; 56] = [-1; 56]
 var SX_ARENA: [i64; 1048576] = [-1; 1048576]
 var SX_TOP: i64 = 0
-var KM_CACHE_SXJ: [i64; 32] = [-1; 32]
-var KM_CACHE_SXS: [i64; 32] = [-1; 32]
-var B16_SX: [i64; 384] = [-1; 384]
+var KM_CACHE_SXJ: [i64; 64] = [-1; 64]
+var KM_CACHE_SXS: [i64; 64] = [-1; 64]
+var B16_SX: [i64; 34304] = [-1; 34304]
 var B16_ARG_SX_BSS_OFF: i64 = 0
 var B16_RET_SX_BSS_OFF: i64 = 0
 var SX_CHVAR_BSS_OFF: i64 = 0
@@ -13640,7 +13640,7 @@ fn fsh_emit_fresh_channel_x86(k_vi: i64, ch: i64) with Mut, Panic {
             if ch == 5 { sl = VAR_SSHADOW_5[vi as usize] }
             if ch == 6 { sl = VAR_SSHADOW_6[vi as usize] }
             if ch == 7 { sl = VAR_SSHADOW_7[vi as usize] }
-            if ch >= 8 && vi < 2048 { sl = VAR_SX[(vi * 24 + ch - 8) as usize] }
+            if ch >= 8 && vi < 2048 { sl = VAR_SX[(vi * SX_WIDTH + ch - 8) as usize] }
             if sl >= 0 {
                 emit_imm64(0)
                 emit_store_var(sl)
@@ -14870,14 +14870,130 @@ fn emit_f64_div_from_rcx_rax_x86() with Mut {
 }
 
 // ─── #2776 extra first-order channels (see EXPR_SX) ───
+// The low 8x8 triangle uses the original dense ABI. Reserve additional
+// pairs only for queried entries and (for the mean) the covariance trace.
+// Both components travel with the extended sensitivities through calls.
+var SX_FIRST: i64 = 24
+var SX_WIDTH: i64 = 24
+var SX_ROW: [i64; 2144] = [0; 2144]
+var SX_COL: [i64; 2144] = [0; 2144]
+var SX_SAVED: [i64; 140000] = [-1; 140000]
+
+fn sx_pair(j: i64, k: i64) -> i64 with Mut {
+    var i = SX_FIRST
+    while i < SX_WIDTH {
+        if SX_ROW[i as usize] == j && SX_COL[i as usize] == k { return i }
+        i = i + 1
+    }
+    -1
+}
+
+fn sx_request(x: i64, y: i64) with Mut {
+    let j = if x < y { x } else { y }
+    let k = if x < y { y } else { x }
+    if j < 0 || k < 8 || k >= 64 || sx_pair(j, k) >= 0 { return }
+    SX_ROW[SX_WIDTH as usize] = j
+    SX_COL[SX_WIDTH as usize] = k
+    SX_WIDTH = SX_WIDTH + 1
+}
+
+fn sx_plan() with Mut, Panic {
+    if TARGET_ARCH != 0 || SX_XCALL == 0 { return }
+    var n: i64 = 0
+    var p: i64 = 0
+    while p + 1 < TC {
+        if TK[(p + 1) as usize] == 6 && token_is_ident_text(p, "measure") { n = n + 1 }
+        p = p + 1
+    }
+    if n > 32 { SX_FIRST = 56 }
+    SX_WIDTH = SX_FIRST
+    if H_XCALL == 0 { return }
+    if has_call_token("second_order_mean") {
+        var j: i64 = 8
+        while j < n && j < 64 { sx_request(j, j); j = j + 1 }
+    }
+    p = 0
+    while p + 5 < TC {
+        if TK[(p + 1) as usize] == 6 && token_is_ident_text(p, "hessian_of") {
+            var q = p + 2
+            var depth: i64 = 0
+            while q + 4 < TC {
+                let t = TK[q as usize]
+                if depth == 0 && (t == 28 || t == 7) { break }
+                if t == 6 || t == 41 { depth = depth + 1 }
+                if t == 7 || t == 42 { depth = depth - 1 }
+                q = q + 1
+            }
+            if q + 3 < TC && TK[(q + 1) as usize] == 4 && TK[(q + 3) as usize] == 4 {
+                sx_request(TV[(q + 1) as usize], TV[(q + 3) as usize])
+            }
+        }
+        p = p + 1
+    }
+}
+
+fn sx_gradient(base: i64, ch: i64) -> i64 with Mut {
+    if ch < 8 { return sx_at(base, SX_WIDTH + ch) }
+    sx_at(base, ch - 8)
+}
+
+fn sx_current(ch: i64) -> i64 with Mut {
+    if ch == 0 { return EXPR_SSHADOW }
+    if ch == 1 { return EXPR_SSHADOW_1 }
+    if ch == 2 { return EXPR_SSHADOW_2 }
+    if ch == 3 { return EXPR_SSHADOW_3 }
+    if ch == 4 { return EXPR_SSHADOW_4 }
+    if ch == 5 { return EXPR_SSHADOW_5 }
+    if ch == 6 { return EXPR_SSHADOW_6 }
+    if ch == 7 { return EXPR_SSHADOW_7 }
+    EXPR_SX[(ch - 8) as usize]
+}
+
+fn sx_add_product(x: i64, y: i64) with Mut {
+    if x < 0 || y < 0 { return }
+    em(0x50)
+    emit_load_var(x); em(0x50); emit_load_var(y)
+    em(0x59); emit_f64_mul_from_rcx_rax_x86()
+    em(0x59); emit_f64_add_from_rcx_rax_x86()
+}
+
+fn sx_product_pairs(a: i64, b: i64, av: i64, bv: i64, quotient: i64) with Mut {
+    var i = SX_FIRST
+    while i < SX_WIDTH {
+        let j = SX_ROW[i as usize]
+        let k = SX_COL[i as usize]
+        let ha = sx_at(a, i)
+        let hb = sx_at(b, i)
+        let aj = sx_gradient(a, j)
+        let ak = sx_gradient(a, k)
+        let bj = sx_gradient(b, j)
+        let bk = sx_gradient(b, k)
+        var h: i64 = -1
+        if quotient >= 0 {
+            h = emit_div_pair_x86(bv, quotient, ha, hb, sx_current(j), sx_current(k), bj, bk)
+        } else if ha >= 0 || hb >= 0 || (aj >= 0 && bk >= 0) || (ak >= 0 && bj >= 0) {
+            emit_imm64(0)
+            sx_add_product(ha, bv)
+            sx_add_product(aj, bk)
+            sx_add_product(ak, bj)
+            sx_add_product(av, hb)
+            h = NEXT_SLOT
+            NEXT_SLOT = h + 1
+            emit_store_var(h)
+        }
+        EXPR_SX[i as usize] = h
+        i = i + 1
+    }
+}
+
 fn sx_clear() with Mut {
     var j: i64 = 0
-    while j < 24 { EXPR_SX[j as usize] = -1; j = j + 1 }
+    while j < SX_WIDTH { EXPR_SX[j as usize] = -1; j = j + 1 }
 }
 
 fn sx_any() -> bool with Mut {
     var j: i64 = 0
-    while j < 24 {
+    while j < SX_WIDTH {
         if EXPR_SX[j as usize] >= 0 { return true }
         j = j + 1
     }
@@ -14886,11 +15002,15 @@ fn sx_any() -> bool with Mut {
 
 // Snapshot EXPR_SX into the arena; returns its base, or -1 when full.
 fn sx_snap() -> i64 with Mut {
-    if SX_TOP + 24 > 1048576 { return -1 }
+    if SX_TOP + SX_WIDTH + 8 > 1048576 { return -1 }
     let base = SX_TOP
     var j: i64 = 0
-    while j < 24 { SX_ARENA[(base + j) as usize] = EXPR_SX[j as usize]; j = j + 1 }
-    SX_TOP = SX_TOP + 24
+    while j < SX_WIDTH { SX_ARENA[(base + j) as usize] = EXPR_SX[j as usize]; j = j + 1 }
+    if SX_WIDTH > SX_FIRST {
+        var ch: i64 = 0
+        while ch < 8 { SX_ARENA[(base + SX_WIDTH + ch) as usize] = sx_current(ch); ch = ch + 1 }
+    }
+    SX_TOP = SX_TOP + SX_WIDTH + 8
     base
 }
 
@@ -14902,7 +15022,7 @@ fn sx_at(base: i64, j: i64) -> i64 with Mut {
 fn sx_any_at(base: i64) -> bool with Mut {
     if base < 0 { return false }
     var j: i64 = 0
-    while j < 24 {
+    while j < SX_WIDTH {
         if SX_ARENA[(base + j) as usize] >= 0 { return true }
         j = j + 1
     }
@@ -14911,13 +15031,13 @@ fn sx_any_at(base: i64) -> bool with Mut {
 
 fn sx_restore(base: i64) with Mut {
     var j: i64 = 0
-    while j < 24 { EXPR_SX[j as usize] = sx_at(base, j); j = j + 1 }
+    while j < SX_WIDTH { EXPR_SX[j as usize] = sx_at(base, j); j = j + 1 }
 }
 
 fn sx_load_var(vi: i64) with Mut {
     var j: i64 = 0
-    while j < 24 {
-        if vi >= 0 && vi < 2048 { EXPR_SX[j as usize] = VAR_SX[(vi * 24 + j) as usize] } else { EXPR_SX[j as usize] = -1 }
+    while j < SX_WIDTH {
+        if vi >= 0 && vi < 2048 { EXPR_SX[j as usize] = VAR_SX[(vi * SX_WIDTH + j) as usize] } else { EXPR_SX[j as usize] = -1 }
         j = j + 1
     }
 }
@@ -14925,13 +15045,13 @@ fn sx_load_var(vi: i64) with Mut {
 fn sx_store_var(vi: i64) with Mut {
     if vi < 0 || vi >= 2048 { return }
     var j: i64 = 0
-    while j < 24 { VAR_SX[(vi * 24 + j) as usize] = EXPR_SX[j as usize]; j = j + 1 }
+    while j < SX_WIDTH { VAR_SX[(vi * SX_WIDTH + j) as usize] = EXPR_SX[j as usize]; j = j + 1 }
 }
 
 fn sx_clear_var(vi: i64) with Mut {
     if vi < 0 || vi >= 2048 { return }
     var j: i64 = 0
-    while j < 24 { VAR_SX[(vi * 24 + j) as usize] = -1; j = j + 1 }
+    while j < SX_WIDTH { VAR_SX[(vi * SX_WIDTH + j) as usize] = -1; j = j + 1 }
 }
 
 // x86: EXPR_SX[j] = ls ± rs per channel (op 17 add, 18 sub). Clobbers rax, rcx.
@@ -14943,16 +15063,16 @@ fn sx_emit_call_args_store_x86(nargs: i64) with Mut {
     var a: i64 = 0
     while a < nargs && a < 16 {
         var j: i64 = 0
-        while j < 24 {
-            let s = B16_SX[(a * 24 + j) as usize]
+        while j < SX_WIDTH {
+            let s = B16_SX[(a * SX_WIDTH + j) as usize]
             if s >= 0 { emit_load_var(s) } else { emit_imm64(0) }
-            emit_store_rax_to_abs_qword_x86(GL_BSS_BASE + B16_ARG_SX_BSS_OFF + (a * 24 + j) * 8)
+            emit_store_rax_to_abs_qword_x86(GL_BSS_BASE + B16_ARG_SX_BSS_OFF + (a * SX_WIDTH + j) * 8)
             j = j + 1
         }
         a = a + 1
     }
     var k: i64 = 0
-    while k < 24 {
+    while k < SX_FIRST {
         let iv = CHVAR_SX[k as usize]
         if iv >= 0 { emit_load_var(iv) } else { emit_imm64(0) }
         emit_store_rax_to_abs_qword_x86(GL_BSS_BASE + SX_CHVAR_BSS_OFF + k * 8)
@@ -14962,19 +15082,19 @@ fn sx_emit_call_args_store_x86(nargs: i64) with Mut {
 
 fn sx_emit_param_load_x86(vi: i64) with Mut {
     var j: i64 = 0
-    while j < 24 {
-        emit_load_abs_qword_to_rax_x86(GL_BSS_BASE + B16_ARG_SX_BSS_OFF + (vi * 24 + j) * 8)
+    while j < SX_WIDTH {
+        emit_load_abs_qword_to_rax_x86(GL_BSS_BASE + B16_ARG_SX_BSS_OFF + (vi * SX_WIDTH + j) * 8)
         let s = NEXT_SLOT
         NEXT_SLOT = NEXT_SLOT + 1
         emit_store_var(s)
-        VAR_SX[(vi * 24 + j) as usize] = s
+        VAR_SX[(vi * SX_WIDTH + j) as usize] = s
         j = j + 1
     }
 }
 
 fn sx_emit_chvar_load_x86() with Mut {
     var k: i64 = 0
-    while k < 24 {
+    while k < SX_FIRST {
         emit_load_abs_qword_to_rax_x86(GL_BSS_BASE + SX_CHVAR_BSS_OFF + k * 8)
         let s = NEXT_SLOT
         NEXT_SLOT = NEXT_SLOT + 1
@@ -14987,7 +15107,7 @@ fn sx_emit_chvar_load_x86() with Mut {
 // Clobbers rax, rcx; the caller saves the return value around it.
 fn sx_emit_ret_store_x86() with Mut {
     var j: i64 = 0
-    while j < 24 {
+    while j < SX_WIDTH {
         let s = EXPR_SX[j as usize]
         if s >= 0 { emit_load_var(s) } else { emit_imm64(0) }
         emit_store_rax_to_abs_qword_x86(GL_BSS_BASE + B16_RET_SX_BSS_OFF + j * 8)
@@ -14997,7 +15117,7 @@ fn sx_emit_ret_store_x86() with Mut {
 
 fn sx_emit_ret_load_x86() with Mut {
     var j: i64 = 0
-    while j < 24 {
+    while j < SX_WIDTH {
         emit_load_abs_qword_to_rax_x86(GL_BSS_BASE + B16_RET_SX_BSS_OFF + j * 8)
         let s = NEXT_SLOT
         NEXT_SLOT = NEXT_SLOT + 1
@@ -15068,7 +15188,7 @@ fn var_shadow_get(f: i64, vi: i64) -> i64 with Mut {
     if f == 47 { return VAR_DECL_LOOP[vi as usize] }
     if f == 48 { return VAR_CH_SET[vi as usize] }
     if f == 49 { return VAR_PARAM_USED[vi as usize] }
-    VAR_SX[(vi * 24 + f - 50) as usize]
+    VAR_SX[(vi * SX_WIDTH + f - 50) as usize]
 }
 
 fn var_shadow_set(f: i64, vi: i64, v: i64) with Mut {
@@ -15122,7 +15242,7 @@ fn var_shadow_set(f: i64, vi: i64, v: i64) with Mut {
     if f == 47 { VAR_DECL_LOOP[vi as usize] = v; return }
     if f == 48 { VAR_CH_SET[vi as usize] = v; return }
     if f == 49 { VAR_PARAM_USED[vi as usize] = v; return }
-    VAR_SX[(vi * 24 + f - 50) as usize] = v
+    VAR_SX[(vi * SX_WIDTH + f - 50) as usize] = v
 }
 
 // Save locals 0..n; returns the arena base, or -1 when it does not fit.
@@ -15395,7 +15515,7 @@ fn ind_emit_ret_load_x86() with Mut {
 fn sx_emit_addsub_x86(lsx: i64, rsx: i64, op: i64) with Mut {
     sx_clear()
     var j: i64 = 0
-    while j < 24 {
+    while j < SX_WIDTH {
         let ls = sx_at(lsx, j)
         let rs = sx_at(rsx, j)
         if ls >= 0 || rs >= 0 {
@@ -15417,7 +15537,7 @@ fn sx_emit_addsub_x86(lsx: i64, rsx: i64, op: i64) with Mut {
 fn sx_emit_mul_x86(lsx: i64, rsx: i64, lval: i64, rval: i64) with Mut {
     sx_clear()
     var j: i64 = 0
-    while j < 24 {
+    while j < SX_FIRST {
         let ls = sx_at(lsx, j)
         let rs = sx_at(rsx, j)
         if ls >= 0 || rs >= 0 {
@@ -15444,7 +15564,7 @@ fn sx_emit_mul_x86(lsx: i64, rsx: i64, lval: i64, rval: i64) with Mut {
 fn sx_emit_div_x86(lsx: i64, rsx: i64, lval: i64, rval: i64) with Mut {
     sx_clear()
     var j: i64 = 0
-    while j < 24 {
+    while j < SX_FIRST {
         let ls = sx_at(lsx, j)
         let rs = sx_at(rsx, j)
         if ls >= 0 || rs >= 0 {
@@ -15483,7 +15603,7 @@ fn sx_emit_div_x86(lsx: i64, rsx: i64, lval: i64, rval: i64) with Mut {
 fn sx_emit_scale_x86(asx: i64, dslot: i64) with Mut {
     sx_clear()
     var j: i64 = 0
-    while j < 24 {
+    while j < SX_FIRST {
         let s = sx_at(asx, j)
         if s >= 0 {
             let res = NEXT_SLOT
@@ -15504,7 +15624,7 @@ fn sx_emit_scale_x86(asx: i64, dslot: i64) with Mut {
 fn sx_emit_lincomb_x86(asx: i64, bsx: i64, fa: i64, fb: i64) with Mut {
     sx_clear()
     var j: i64 = 0
-    while j < 24 {
+    while j < SX_FIRST {
         let sa = sx_at(asx, j)
         let sb = sx_at(bsx, j)
         if sa >= 0 || sb >= 0 {
@@ -15529,7 +15649,7 @@ fn sx_emit_lincomb_x86(asx: i64, bsx: i64, fa: i64, fb: i64) with Mut {
 // ls² with rs ignored (mode 2, variance). Clobbers rax, rcx.
 fn sx_emit_accum_x86(acc_slot: i64, lsx: i64, rsx: i64, mode: i64) with Mut {
     var j: i64 = 0
-    while j < 24 {
+    while j < SX_FIRST {
         let iv = CHVAR_SX[j as usize]
         let ls = sx_at(lsx, j)
         let rs = sx_at(rsx, j)
@@ -23227,12 +23347,12 @@ fn compile_primary() with IO, Mut, Panic, Div {
                     if b4s_saved_s6 >= 0 { emit_load_var(b4s_saved_s6) } else { emit_imm64(0) }
                 } else if b4s_k == 7 {
                     if b4s_saved_s7 >= 0 { emit_load_var(b4s_saved_s7) } else { emit_imm64(0) }
-                } else if b4s_k >= 8 && b4s_k < 32 {
+                } else if b4s_k >= 8 && b4s_k < SX_FIRST + 8 {
                     // #2776: an extra channel. A named variable's own slots win,
                     // as for channels 1-3 above.
                     var b4s_x = sx_at(b4s_saved_sx, b4s_k - 8)
-                    if b4s_arg_vi >= 0 && b4s_arg_vi < 2048 && VAR_SX[(b4s_arg_vi * 24 + b4s_k - 8) as usize] >= 0 {
-                        b4s_x = VAR_SX[(b4s_arg_vi * 24 + b4s_k - 8) as usize]
+                    if b4s_arg_vi >= 0 && b4s_arg_vi < 2048 && VAR_SX[(b4s_arg_vi * SX_WIDTH + b4s_k - 8) as usize] >= 0 {
+                        b4s_x = VAR_SX[(b4s_arg_vi * SX_WIDTH + b4s_k - 8) as usize]
                     }
                     if b4s_x >= 0 { emit_load_var(b4s_x) } else { emit_imm64(0) }
                 } else {
@@ -23274,6 +23394,12 @@ fn compile_primary() with IO, Mut, Panic, Div {
                         emit_f64_add_from_rcx_rax_x86()
                     }
                     ch = ch + 1
+                }
+                var ix = SX_FIRST
+                while ix < SX_WIDTH {
+                    let j = SX_ROW[ix as usize]
+                    if j == SX_COL[ix as usize] { sx_add_product(EXPR_SX[ix as usize], CHVAR_SX[(j - 8) as usize]) }
+                    ix = ix + 1
                 }
                 var pair: i64 = 0
                 while pair < RHO_COUNT {
@@ -23339,6 +23465,7 @@ fn compile_primary() with IO, Mut, Panic, Div {
                 // GTT: capture the first-arg's channel topology before j/k args overwrite EXPR_CH_SET.
                 let b7h_ch_set = EXPR_CH_SET
                 // Save Hessian shadow state before j/k args overwrite EXPR_HSHADOW via compile_primary()
+                let extended = sx_snap()
                 let b7h_saved_h00 = EXPR_HSHADOW_00; let b7h_saved_h01 = EXPR_HSHADOW_01
                 let b7h_saved_h02 = EXPR_HSHADOW_02; let b7h_saved_h03 = EXPR_HSHADOW_03
                 let b7h_saved_h11 = EXPR_HSHADOW_11; let b7h_saved_h12 = EXPR_HSHADOW_12
@@ -23505,6 +23632,10 @@ fn compile_primary() with IO, Mut, Panic, Div {
                 } else if b7h_j == 7 && b7h_k == 7 {
                     b7h_slot = b7h_saved_h77
                     if b7h_arg_vi >= 0 && VAR_HSHADOW_77[b7h_arg_vi as usize] >= 0 { b7h_slot = VAR_HSHADOW_77[b7h_arg_vi as usize] }
+                }
+                if b7h_k >= 8 {
+                    let pos = sx_pair(b7h_j, b7h_k)
+                    if pos >= 0 { b7h_slot = sx_at(extended, pos) }
                 }
                 if b7h_slot >= 0 { emit_load_var(b7h_slot) } else { emit_imm64(0) }
                 EXPR_IS_F64 = 1
@@ -25776,6 +25907,13 @@ fn compile_primary() with IO, Mut, Panic, Div {
                             EXPR_HSHADOW_57 = emit_hessian_pair_x86(math_deriv_slot, math_deriv2_slot, math_s5, math_s7, math_h57)
                             EXPR_HSHADOW_66 = emit_hessian_pair_x86(math_deriv_slot, math_deriv2_slot, math_s6, math_s6, math_h66)
                             EXPR_HSHADOW_67 = emit_hessian_pair_x86(math_deriv_slot, math_deriv2_slot, math_s6, math_s7, math_h67)
+                            var hx = SX_FIRST
+                            while hx < SX_WIDTH {
+                                let sj = sx_gradient(math_sx, SX_ROW[hx as usize])
+                                let sk = sx_gradient(math_sx, SX_COL[hx as usize])
+                                EXPR_SX[hx as usize] = emit_hessian_pair_x86(math_deriv_slot, math_deriv2_slot, sj, sk, sx_at(math_sx, hx))
+                                hx = hx + 1
+                            }
                             EXPR_HSHADOW_77 = emit_hessian_pair_x86(math_deriv_slot, math_deriv2_slot, math_s7, math_s7, math_h77)
                         }
                         emit_load_var(math_res_slot)  // restore primal result to rax
@@ -26079,7 +26217,7 @@ fn compile_primary() with IO, Mut, Panic, Div {
                 }
                 if SX_XCALL != 0 && argc < 16 {
                     var sxa: i64 = 0
-                    while sxa < 24 { B16_SX[(argc * 24 + sxa) as usize] = EXPR_SX[sxa as usize]; sxa = sxa + 1 }
+                    while sxa < SX_WIDTH { B16_SX[(argc * SX_WIDTH + sxa) as usize] = EXPR_SX[sxa as usize]; sxa = sxa + 1 }
                 }
                 // β⁹ GTT: capture this argument's channel topology before the
                 // next arg's compile_or() overwrites EXPR_CH_SET.
@@ -28641,7 +28779,7 @@ fn compile_postfix_tail() with IO, Mut, Panic, Div {
                         if MEAS_KNOW_IDX == 7 { emit_imm64(4607182418800017408) } else { emit_imm64(0) }
                         emit_store_var(b4_sseed_7)
                         // #2776: inputs 9..32 seed an extra channel (EXPR_SX).
-                        if MEAS_KNOW_IDX >= 8 && MEAS_KNOW_IDX < 32 {
+                        if MEAS_KNOW_IDX >= 8 && MEAS_KNOW_IDX < SX_FIRST + 8 {
                             b4_sxj = MEAS_KNOW_IDX - 8
                             b4_sxs = NEXT_SLOT
                             NEXT_SLOT = NEXT_SLOT + 1
@@ -28649,7 +28787,8 @@ fn compile_postfix_tail() with IO, Mut, Panic, Div {
                             emit_store_var(b4_sxs)
                             CHVAR_SX[b4_sxj as usize] = b4_vseed
                         }
-                        if MEAS_KNOW_IDX >= 32 {
+                        if MEAS_KNOW_IDX >= SX_FIRST + 8 {
+                            if H_XCALL != 0 && MEAS_KNOW_IDX >= 64 { tc_error_hard(method_tok, "Hessian source exceeds channel capacity: refused instead of reading 0") }
                             // Past the last channel: no sensitivity at all, rather
                             // than eight zero ones that claim the value depends on
                             // nothing (they made `a - b` of two such inputs read 0).
@@ -28660,7 +28799,7 @@ fn compile_postfix_tail() with IO, Mut, Panic, Div {
                         // Restore .value (emit_imm64 overwrote rax)
                         emit_load_var(b4_valsave)
                         // Register in cache for future reuse
-                        if LAST_EXPR_VAR_IDX >= 0 && KM_CACHE_COUNT < 32 {
+                        if LAST_EXPR_VAR_IDX >= 0 && KM_CACHE_COUNT < 64 {
                             KM_CHANNEL[KM_CACHE_COUNT as usize] = km_channel
                             KM_CACHE_VI[KM_CACHE_COUNT as usize] = LAST_EXPR_VAR_IDX
                             KM_CACHE_VS[KM_CACHE_COUNT as usize] = b4_vseed
@@ -29414,6 +29553,7 @@ fn compile_multiplicative() with IO, Mut, Panic, Div {
         // #2776: extra channels 8..31, same product rule.
         if left_f64 == 1 && op == 19 && fsh_sx_live {
             sx_emit_mul_x86(left_sx, right_sx, b4_lval_slot, b4_rval_slot)
+            sx_product_pairs(left_sx, right_sx, b4_lval_slot, b4_rval_slot, -1)
         }
         // β¹¹: rebuild Var from FO sensitivities after product sens is complete.
         // KL-16c: do NOT overwrite when GUM product variance already ran.
@@ -30230,6 +30370,7 @@ fn compile_multiplicative() with IO, Mut, Panic, Div {
         // #2776: extra channels 8..31, same quotient rule.
         if left_f64 == 1 && op == 20 && fsh_sx_live {
             sx_emit_div_x86(left_sx, right_sx, b4_lval_slot, b4_rval_slot)
+            sx_product_pairs(left_sx, right_sx, b4_lval_slot, b4_rval_slot, b4_result_slot_d)
         }
         // Differentiate a = q*b twice. Even a constant numerator has
         // curvature when the denominator depends on both queried inputs.
@@ -35800,11 +35941,11 @@ fn compile_stmt() with IO, Mut, Panic, Div {
                         // #2776: fixed slots for the extra channels too.
                         if FSH_ACTIVE != 0 && vix < 2048 {
                             var fsx: i64 = 0
-                            while fsx < 24 {
+                            while fsx < SX_WIDTH {
                                 let fxs = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
                                 if EXPR_SX[fsx as usize] >= 0 { emit_load_var(EXPR_SX[fsx as usize]) } else { emit_imm64(0) }
                                 emit_store_var(fxs)
-                                VAR_SX[(vix * 24 + fsx) as usize] = fxs
+                                VAR_SX[(vix * SX_WIDTH + fsx) as usize] = fxs
                                 fsx = fsx + 1
                             }
                         } else {
@@ -36047,8 +36188,8 @@ fn compile_stmt() with IO, Mut, Panic, Div {
                     // #2776: and the extra channels' fixed slots.
                     if ty_vi < 2048 {
                         var dsx: i64 = 0
-                        while dsx < 24 {
-                            let dxs = VAR_SX[(ty_vi * 24 + dsx) as usize]
+                        while dsx < SX_WIDTH {
+                            let dxs = VAR_SX[(ty_vi * SX_WIDTH + dsx) as usize]
                             if dxs >= 0 {
                                 if EXPR_SX[dsx as usize] >= 0 { emit_load_var(EXPR_SX[dsx as usize]) } else { emit_imm64(0) }
                                 emit_store_var(dxs)
@@ -40992,6 +41133,7 @@ fn call_sh_capture(b: i64) with Mut {
     CALL_SH[(b + 8) as usize] = EXPR_SSHADOW_7
     CALL_SH[(b + 9) as usize] = EXPR_HSHADOW_00
     var j: i64 = 0
+    if SX_WIDTH > 24 { SX_SAVED[b as usize] = sx_snap() }
     while j < 24 { CALL_SH[(b + 10 + j) as usize] = EXPR_SX[j as usize]; j = j + 1 }
 }
 
@@ -41015,7 +41157,10 @@ fn call_sh_restore(b: i64, a: i64) with Mut {
     }
     if SX_XCALL != 0 {
         var j: i64 = 0
-        while j < 24 { B16_SX[(a * 24 + j) as usize] = CALL_SH[(b + 10 + j) as usize]; j = j + 1 }
+        if SX_WIDTH > 24 {
+            while j < SX_WIDTH { B16_SX[(a * SX_WIDTH + j) as usize] = sx_at(SX_SAVED[b as usize], j); j = j + 1 }
+        }
+        while j < 24 { B16_SX[(a * SX_WIDTH + j) as usize] = CALL_SH[(b + 10 + j) as usize]; j = j + 1 }
     }
 }
 
@@ -41136,6 +41281,7 @@ fn compile_all() -> i64 with IO, Mut, Panic, Div {
     LOGN_ACTIVE = if TARGET_ARCH == 0 && has_call_token("exp") && (has_call_token("second_order_mean") || has_call_token("variance_of")) { 1 } else { 0 }
     KNOW_FSH = if TARGET_ARCH == 0 && FSH_ACTIVE != 0 && (has_call_token("covariance_of") || has_call_token("observe") || has_call_token("correlate")) { 1 } else { 0 }
     SX_XCALL = if FSH_ACTIVE != 0 && sx_scan_many_measures() { 1 } else { 0 }
+    sx_plan()
     // #2776: variance_of needs the first-order channels across calls too --
     // without them `mid(x) * mid(x)` multiplied two values the caller could not
     // tell were the same quantity, and lost the correlation (var 2.0, not 4.0).
@@ -41986,9 +42132,9 @@ fn compile_all() -> i64 with IO, Mut, Panic, Div {
         FSH_CHVAR_BSS_OFF = bss_alloc_aligned(64)
     }
     if SX_XCALL != 0 {
-        B16_ARG_SX_BSS_OFF = bss_alloc_aligned(16 * 24 * 8)
-        B16_RET_SX_BSS_OFF = bss_alloc_aligned(24 * 8)
-        SX_CHVAR_BSS_OFF = bss_alloc_aligned(24 * 8)
+        B16_ARG_SX_BSS_OFF = bss_alloc_aligned(16 * SX_WIDTH * 8)
+        B16_RET_SX_BSS_OFF = bss_alloc_aligned(SX_WIDTH * 8)
+        SX_CHVAR_BSS_OFF = bss_alloc_aligned(SX_FIRST * 8)
     }
     AST_ARENA_BASE_BSS_OFF = bss_alloc_aligned(8)
     AST_ARENA_CURSOR_BSS_OFF = bss_alloc_aligned(8)
@@ -42880,7 +43026,7 @@ fn compile_all() -> i64 with IO, Mut, Panic, Div {
         EXPR_AGG0 = -1
         SX_TOP = 0
         var sxr: i64 = 0
-        while sxr < 24 { CHVAR_SX[sxr as usize] = -1; sxr = sxr + 1 }
+        while sxr < SX_FIRST { CHVAR_SX[sxr as usize] = -1; sxr = sxr + 1 }
         CHANNEL_INPUT_VAR_SLOT[0] = 0 - 1; CHANNEL_INPUT_VAR_SLOT[1] = 0 - 1; CHANNEL_INPUT_VAR_SLOT[2] = 0 - 1; CHANNEL_INPUT_VAR_SLOT[3] = 0 - 1
         CHANNEL_INPUT_VAR_SLOT[4] = 0 - 1; CHANNEL_INPUT_VAR_SLOT[5] = 0 - 1; CHANNEL_INPUT_VAR_SLOT[6] = 0 - 1; CHANNEL_INPUT_VAR_SLOT[7] = 0 - 1
 
