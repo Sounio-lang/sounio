@@ -19180,6 +19180,45 @@ fn emit_math_variance_x86(input: i64, derivative: i64) with Mut {
     EXPR_VSHADOW = out
 }
 
+// Each break leaves its value in rax. All edges target the instruction
+// after the back edge, so the result survives even a nested value loop.
+var VALUE_LOOP_DEPTH: i64 = -1
+var VALUE_LOOP_TY: i64 = -1
+var VALUE_LOOP_HASH: i64 = 0
+
+fn compile_value_loop_x86() with IO, Mut, Panic, Div {
+    let start = EP
+    EP = EP + 2
+    if LOOP_DEPTH >= 16 { tc_error_hard(start, "too many nested loops"); return }
+    let outer_depth = VALUE_LOOP_DEPTH
+    let outer_ty = VALUE_LOOP_TY
+    let outer_hash = VALUE_LOOP_HASH
+    let outer_vars = VAR_COUNT
+    let saved_bc = BREAK_COUNT
+    let top = CL
+    LOOP_TOP[LOOP_DEPTH as usize] = top
+    LOOP_DEPTH = LOOP_DEPTH + 1
+    VALUE_LOOP_DEPTH = LOOP_DEPTH
+    VALUE_LOOP_TY = -1
+    VALUE_LOOP_HASH = 0
+    gtt_loop_snapshot()
+    while ep_before_body_close() && TK[EP as usize] != 9 && TK[EP as usize] != 0 { compile_stmt() }
+    if TK[EP as usize] == 9 { EP = EP + 1 } else { tc_error_hard(start, "unclosed loop") }
+    em(0xe9); em32(top - (CL + 4))
+    gtt_loop_union()
+    var i = saved_bc
+    while i < BREAK_COUNT { patch32(BREAK_PATCH[i as usize], CL); i = i + 1 }
+    BREAK_COUNT = saved_bc
+    LOOP_DEPTH = LOOP_DEPTH - 1
+    VAR_COUNT = outer_vars
+    EXPR_TY = if VALUE_LOOP_TY < 0 { 5 } else { VALUE_LOOP_TY }
+    EXPR_TY_HASH = VALUE_LOOP_HASH
+    EXPR_IS_F64 = if EXPR_TY == 2 { 1 } else { 0 }
+    VALUE_LOOP_DEPTH = outer_depth
+    VALUE_LOOP_TY = outer_ty
+    VALUE_LOOP_HASH = outer_hash
+}
+
 fn compile_primary() with IO, Mut, Panic, Div {
     if tc_reject_rust_macro_at(EP) { }
     LAST_EXPR_IS_CLOSURE = 0
@@ -19217,6 +19256,10 @@ fn compile_primary() with IO, Mut, Panic, Div {
     EXPR_HSHADOW_66 = -1; EXPR_HSHADOW_67 = -1
     EXPR_HSHADOW_77 = -1
     let k = TK[EP as usize]
+    if token_is_ident_text(EP, "loop") && TK[(EP + 1) as usize] == 8 {
+        compile_value_loop_x86()
+        return
+    }
     // Integer literal
     if k == 4 {
         let v = TV[EP as usize]
@@ -34397,7 +34440,23 @@ fn compile_stmt() with IO, Mut, Panic, Div {
             EP = EP + 1
             return
         }
+        let break_tok = EP
         EP = EP + 1
+        let has_operand = TK[EP as usize] != 9 && TK[EP as usize] != 27 && TK[EP as usize] != 0 && TL[EP as usize] == TL[break_tok as usize]
+        if has_operand {
+            compile_or()
+            if VALUE_LOOP_DEPTH != LOOP_DEPTH { tc_error_hard(break_tok, "E308: break value requires loop") }
+        }
+        if VALUE_LOOP_DEPTH == LOOP_DEPTH {
+            let bt = if has_operand { EXPR_TY } else { 5 }
+            let bh = if has_operand { EXPR_TY_HASH } else { 0 }
+            if VALUE_LOOP_TY >= 0 && (VALUE_LOOP_TY != bt || !ty_eq(VALUE_LOOP_TY, VALUE_LOOP_HASH, bt, bh)) {
+                tc_error_hard(break_tok, "E308: loop break values have inconsistent types")
+            }
+            VALUE_LOOP_TY = bt
+            VALUE_LOOP_HASH = bh
+        }
+        if BREAK_COUNT >= 64 { tc_error_hard(break_tok, "too many break sites"); return }
         em(0xe9)  // jmp rel32
         BREAK_PATCH[BREAK_COUNT as usize] = CL
         BREAK_COUNT = BREAK_COUNT + 1
