@@ -36,7 +36,7 @@
 #
 # Usage
 #   scripts/ci/engine_parity_gate.sh                    # gate against baseline
-#   scripts/ci/engine_parity_gate.sh --update-baseline  # regenerate baseline
+#   scripts/ci/engine_parity_gate.sh --update-baseline  # retire verified agreements
 #   scripts/ci/engine_parity_gate.sh --only PATTERN     # triage a subset
 #
 # `--only` is triage only. It must never replace the full baseline.
@@ -309,24 +309,13 @@ nondet_n=$(grep -c '^NONDETERMINISTIC' "$WORK/results.tsv" || true)
 
 echo "[engine-parity] agree=$agree diverge=$diverge madaros-only=$mad_only lean-only=$lean_only neither=$neither timeout=$timedout nondet=$nondet_n"
 
-# The baseline records every non-AGREE verdict. AGREE is the goal state and is
-# deliberately not recorded, so the file shrinks as the engines converge.
-grep -v '^AGREE' "$WORK/results.tsv" > "$WORK/observed.txt" || true
-
-if [ "$UPDATE_BASELINE" = 1 ]; then
-    cp "$WORK/observed.txt" "$BASELINE"
-    echo "[engine-parity] baseline updated: $(wc -l < "$BASELINE") entries"
-    exit 0
-fi
-
 if [ ! -f "$BASELINE" ]; then
-    echo "[engine-parity] FAIL: no baseline at $BASELINE — run with --update-baseline" >&2
+    echo "[engine-parity] FAIL: restore missing reference $BASELINE from version control" >&2
     exit 1
 fi
 
 scope=full
 if [[ -n "$ONLY" ]]; then scope=subset; fi
-exec_status=0
-python3 scripts/ci/engine_parity_compare.py "$scope" "$WORK/expected.txt" \
-    "$WORK/results.tsv" "$BASELINE" || exec_status=$?
-exit "$exec_status"
+if [[ "$UPDATE_BASELINE" = 1 ]]; then scope=retire; fi
+exec python3 scripts/ci/engine_parity_compare.py "$scope" "$WORK/expected.txt" \
+    "$WORK/results.tsv" "$BASELINE"

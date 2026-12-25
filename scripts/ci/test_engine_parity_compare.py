@@ -1,3 +1,5 @@
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -39,6 +41,18 @@ class ParityComparison(unittest.TestCase):
         for other in ["", "AGREE\ta", "AGREE\tc", "UNKNOWN\tb", "AGREE\tb\tmore"]:
             with self.subTest(other=other), self.assertRaises(ValueError):
                 self.check("AGREE\ta\n" + other)
+
+    def test_retirement_requires_complete_clean_evidence(self):
+        cmd = [sys.executable, Path(__file__).with_name("engine_parity_compare.py"),
+               "retire", self.selection, self.results, self.baseline]
+        for rows in ("AGREE\ta\n", "AGREE\ta\nTIMEOUT\tb\n",
+                     "LEAN-ONLY\ta\nAGREE\tb\n"):
+            self.results.write_text(rows)
+            self.assertNotEqual(subprocess.run(cmd, capture_output=True).returncode, 0)
+            self.assertEqual(self.baseline.read_text(), "NEITHER\ta\n")
+        self.results.write_text("AGREE\ta\nAGREE\tb\n")
+        subprocess.run(cmd, check=True, capture_output=True)
+        self.assertEqual(self.baseline.read_text(), "")
 
     def test_duplicate_baseline(self):
         self.baseline.write_text("NEITHER\ta\nDIVERGE\ta\n")

@@ -41,7 +41,7 @@ def compare(expected, results, baseline, scoped=False):
 
 def main():
     scope, selection, results, baseline = sys.argv[1:]
-    if scope not in ("full", "subset"):
+    if scope not in ("full", "subset", "retire"):
         raise ValueError("unknown scope")
     fixed, changed, missing = compare(Path(selection), Path(results), Path(baseline),
                                       scoped=scope == "subset")
@@ -56,6 +56,12 @@ def main():
     if changed or missing:
         print("[engine-parity] FAIL: unexpected verdicts or missing programs", file=sys.stderr)
         return 1
+    if scope == "retire" and fixed:
+        reference = Path(baseline)
+        retired = {name for name, _ in fixed}
+        lines = reference.read_text().splitlines()
+        reference.write_text("".join(line + "\n" for line in lines
+                                     if line.split("\t")[1] not in retired))
     print(f"[engine-parity] PASS: no new engine divergences ({scope})")
     return 0
 
