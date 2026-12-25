@@ -220,6 +220,11 @@ var PENDING_PRIV_SI: i64 = 0 - 1
 // EN[i*256+0] = name hash
 // EN[i*256+1] = variant count
 // EN[i*256+2..255] = variant name hashes (up to 254 variants)
+// Unit-only enums remain integer discriminants. An enum with tuple
+// variants uses an aggregate-pool pointer to [tag, fields...] for every case.
+var EN_TAGGED: [i64; 256] = [0; 256]
+var EN_FIELDS: [i64; 65536] = [0; 65536]
+var EN_ARITY: [i64; 65536] = [0; 65536]
 var EN: [i64; 65536] = [0; 65536]
 var EN_COUNT: i64 = 0
 var MATCH_ENDS: [i64; 32] = [0; 32]
@@ -8402,7 +8407,7 @@ fn scan_type(p0: i64) with IO, Mut, Panic, Div {
             elem_hash = gl_name_hash(ens, ene)
         }
         SCAN_TY = 8
-        if src_match(ens, ene - ens, "i8") {
+        if src_match(ens, ene - ens, "i8") || src_match(ens, ene - ens, "u8") {
             SCAN_TY_ESIZ = 1
         } else {
             SCAN_TY_ESIZ = 8
@@ -22068,6 +22073,12 @@ fn compile_primary() with IO, Mut, Panic, Div {
             ne = TE[EP as usize]
             EP = EP + 1  // skip terminal segment name
         }
+        if TK[EP as usize] == 51 && TK[(EP + 1) as usize] == 23 && en_find(gl_name_hash(ns, ne)) >= 0 {
+            var after = EP + 2
+            while after < TC && TK[after as usize] != 24 && TK[after as usize] != 8 { after = after + 1 }
+            if TK[after as usize] == 24 { after = after + 1 }
+            if TK[after as usize] == 51 { EP = after }
+        }
         // Enum::Variant — look up discriminant
         if TK[EP as usize] == 51 {
             let vns = TS[(EP + 1) as usize]
@@ -22093,6 +22104,40 @@ fn compile_primary() with IO, Mut, Panic, Div {
                 // It's an enum variant
                 EP = EP + 1  // skip ::
                 EP = EP + 1  // skip variant name
+                let ei = en_find(eh)
+                if EN_TAGGED[ei as usize] != 0 {
+                    let arity = EN_ARITY[(ei * 256 + disc) as usize]
+                    let vals = NEXT_SLOT
+                    NEXT_SLOT = vals + arity
+                    var count: i64 = 0
+                    if TK[EP as usize] == 6 {
+                        EP = EP + 1
+                        while count < arity && TK[EP as usize] != 7 {
+                            compile_or()
+                            emit_store_var(vals + count)
+                            count = count + 1
+                            if TK[EP as usize] != 28 { break }
+                            EP = EP + 1
+                        }
+                        if TK[EP as usize] != 7 { tc_error_hard(EP, "expected end of enum payload") }
+                        else { EP = EP + 1 }
+                    }
+                    if count != arity { tc_wrong_arity(name_tok, arity, count) }
+                    emit_pool_alloc_x86((arity + 1) * 8)
+                    em(0x48); em(0xc7); em(0x00); em32(disc)
+                    em(0x48); em(0x89); em(0xc2)
+                    var j: i64 = 0
+                    while j < count {
+                        emit_load_var(vals + j)
+                        em(0x48); em(0x89); em(0x82); em32((j + 1) * 8)
+                        j = j + 1
+                    }
+                    em(0x48); em(0x89); em(0xd0)
+                    EXPR_IS_F64 = 0
+                    EXPR_TY = 7
+                    EXPR_TY_HASH = eh
+                    return
+                }
                 em(0x48); em(0xb8); em64(disc)
                 // Consume trailing () if present (unit variants)
                 if TK[EP as usize] == 6 {
@@ -26649,7 +26694,7 @@ fn compile_primary() with IO, Mut, Panic, Div {
                 let slot = var_find(ns, ne)
                 if slot >= 0 {
                     let lalen = var_find_alen(ns, ne)
-                    let lesiz = var_find_esiz(ns, ne)
+                    var lesiz = var_find_esiz(ns, ne)
                     let lvi = var_find_idx(ns, ne)
                     var elem_ty = 1
                     var elem_hash: i64 = 0
@@ -26662,6 +26707,7 @@ fn compile_primary() with IO, Mut, Panic, Div {
                         // &! [T; N] reference param: VAR_TY==10, inner type is array (ty==8)
                         if VAR_TY[lvi as usize] == 10 {
                             if ref_hash_inner_ty(VAR_TY_HASH[lvi as usize]) == 8 {
+                                lesiz = arr_hash_esiz(ref_hash_inner_hash(VAR_TY_HASH[lvi as usize]))
                                 is_arr_ty = 1
                                 if type_is_slice_ref(VAR_TY[lvi as usize], VAR_TY_HASH[lvi as usize]) { is_slice_ty = 1 }
                                 if arr_hash_elem_ty(ref_hash_inner_hash(VAR_TY_HASH[lvi as usize])) != 0 {
@@ -26688,7 +26734,7 @@ fn compile_primary() with IO, Mut, Panic, Div {
                         expr_set_unit_from_type(EXPR_TY, EXPR_TY_HASH)
                         if elem_ty == 2 { EXPR_IS_F64 = 1 } else { EXPR_IS_F64 = 0 }
                     } else if is_arr_ty == 1 && lesiz == 1 {
-                        em(0x48); em(0x0f); em(0xbe); em(0x04); em(0x08)  // movsx rax, byte [rax + rcx]
+                        em(0x48); em(0x0f); if elem_ty == 0 { em(0xb6) } else { em(0xbe) }; em(0x04); em(0x08)  // movsx rax, byte [rax + rcx]
                         EXPR_TY = 1
                         EXPR_TY_HASH = 0
                         EXPR_IS_F64 = 0
@@ -35028,7 +35074,7 @@ fn compile_stmt() with IO, Mut, Panic, Div {
                     let etne = TE[EP as usize]
                     arr_elem_ty = type_name_kind(etns, etne)
                     if arr_elem_ty == 6 || arr_elem_ty == 7 { arr_elem_hash = gl_name_hash(etns, etne) }
-                    if src_match(etns, etne - etns, "i8") { arr_esiz = 1 }
+                    if src_match(etns, etne - etns, "i8") || src_match(etns, etne - etns, "u8") { arr_esiz = 1 }
                     if src_match(etns, etne - etns, "u8") { arr_elem_u8 = 1 }
                     EP = EP + 1  // skip element type
                 }
@@ -37356,6 +37402,8 @@ fn compile_stmt() with IO, Mut, Panic, Div {
             var is_var_bind: i64 = 0
             var disc: i64 = -1
             var arm_is_tagged: i64 = 0
+            var en_bind: i64 = 0
+            var en_key: i64 = 0
             var bind_ns: i64 = 0
             var bind_ne: i64 = 0
             var has_binding: i64 = 0
@@ -37424,6 +37472,24 @@ fn compile_stmt() with IO, Mut, Panic, Div {
                     let vh = gl_name_hash(TS[EP as usize], TE[EP as usize])
                     EP = EP + 1
                     disc = en_variant_value(eh, vh)
+                    let ei = en_find(eh)
+                    if disc >= 0 && EN_TAGGED[ei as usize] != 0 {
+                        arm_is_tagged = 1
+                        en_key = ei * 256 + disc
+                        if TK[EP as usize] == 6 {
+                            EP = EP + 1
+                            en_bind = EP
+                            var cnt: i64 = 0
+                            while TK[EP as usize] == 3 {
+                                cnt = cnt + 1
+                                EP = EP + 1
+                                if TK[EP as usize] != 28 { break }
+                                EP = EP + 1
+                            }
+                            if TK[EP as usize] != 7 || cnt != EN_ARITY[en_key as usize] { tc_error_hard(EP, "enum pattern arity mismatch"); return }
+                            EP = EP + 1
+                        }
+                    }
                 } else if match_arm_const_int(pns, pne) != 0 && CONST_FOUND_VAL >= 0 {
                     // #2377: a module-level integer constant is a value pattern.
                     disc = CONST_FOUND_VAL; EP = EP + 1
@@ -37777,6 +37843,25 @@ fn compile_stmt() with IO, Mut, Panic, Div {
                     em(0x59)  // pop rcx (tag)
                     em(0x48); em(0x39); em(0xc1)  // cmp rcx, rax
                     em(0x0f); em(0x85); let skip_patch = CL; em32(0)  // jne skip
+                    if en_bind > 0 {
+                        var j: i64 = 0
+                        var pos = EN_FIELDS[en_key as usize]
+                        while j < EN_ARITY[en_key as usize] {
+                            scan_type(pos)
+                            pos = SCAN_TY_NEXT + 1
+                            let tok = en_bind + 2 * j
+                            let sl = var_add(TS[tok as usize], TE[tok as usize])
+                            if sl >= 0 {
+                                emit_load_var(match_slot)
+                                em(0x48); em(0x8b); em(0x80); em32(8 * (1 + j))
+                                emit_store_var(sl)
+                                VAR_TY[(VAR_COUNT - 1) as usize] = SCAN_TY
+                                VAR_TY_HASH[(VAR_COUNT - 1) as usize] = SCAN_TY_HASH
+                                VAR_IS_F64[(VAR_COUNT - 1) as usize] = if SCAN_TY == 2 { 1 } else { 0 }
+                            }
+                            j = j + 1
+                        }
+                    }
                     // Bind inner value if pattern has binding
                     if has_binding == 1 {
                         emit_load_var(match_slot)
@@ -41534,7 +41619,11 @@ fn compile_all() -> i64 with IO, Mut, Panic, Div {
             let ei = EN_COUNT
             let base = ei * 256
             EN[base as usize] = eh
+            EN_TAGGED[ei as usize] = 0
             p = p + 1  // skip name
+            if TK[p as usize] == 23 {
+                while p < TC && TK[p as usize] != 8 { p = p + 1 }
+            }
             if TK[p as usize] == 8 { p = p + 1 }  // skip {
             var vc: i64 = 0
             var inner_depth: i64 = 0
@@ -41556,6 +41645,23 @@ fn compile_all() -> i64 with IO, Mut, Panic, Div {
                 if inner_depth == 0 && TK[p as usize] == 3 && vc < 254 {
                     let vh = gl_name_hash(TS[p as usize], TE[p as usize])
                     EN[(base + 2 + vc) as usize] = vh
+                    let key = base + vc
+                    EN_ARITY[key as usize] = 0
+                    if TK[(p + 1) as usize] == 6 {
+                        EN_FIELDS[key as usize] = p + 2
+                        p = p + 2
+                        var level: i64 = 0
+                        while p < TC && (level > 0 || TK[p as usize] != 7) {
+                            if level == 0 && (p == EN_FIELDS[key as usize] || TK[(p - 1) as usize] == 28) {
+                                EN_ARITY[key as usize] = EN_ARITY[key as usize] + 1
+                                EN_TAGGED[ei as usize] = 1
+                            }
+                            if TK[p as usize] == 6 || TK[p as usize] == 23 || TK[p as usize] == 41 { level = level + 1 }
+                            if TK[p as usize] == 7 || TK[p as usize] == 24 || TK[p as usize] == 42 { level = level - 1 }
+                            if TK[p as usize] == 39 && level >= 2 { level = level - 2 }
+                            p = p + 1
+                        }
+                    }
                     vc = vc + 1
                 }
                 p = p + 1
@@ -41636,7 +41742,7 @@ fn compile_all() -> i64 with IO, Mut, Panic, Div {
                     var elem_hash: i64 = 0
                     if elem_ty == 6 || elem_ty == 7 { elem_hash = gl_name_hash(etns, etne) }
                     var esiz: i64 = 8
-                    if src_match(etns, etne - etns, "i8") { esiz = 1 }
+                    if src_match(etns, etne - etns, "i8") || src_match(etns, etne - etns, "u8") { esiz = 1 }
                     // A struct element is stored pointer-per-slot, exactly like a
                     // local `[S; N]` (#1655): 8-byte slots here, element storage in
                     // a backing block. This used to reserve the elements INLINE
