@@ -414,18 +414,34 @@ fn source_uncertainty(cv: CorrelatedValue, id: i64) -> f64 with Mut {
     0.0
 }
 
+// Low part of a binary64 product by Dekker splitting. If the splitter
+// would overflow, keep the original rounded product.
+fn product_error(x: f64, y: f64) -> f64 {
+    let a = 134217729.0 * x
+    let b = 134217729.0 * y
+    if !(a - a == 0.0 && b - b == 0.0) { return 0.0 }
+    let hx = a - (a - x)
+    let hy = b - (b - y)
+    let lx = x - hx
+    let ly = y - hy
+    ((hx * hy - x * y) + lx * hy + hx * ly) + lx * ly
+}
+
 // Preserve a small primary contrast when two readings carry the same source
 // uncertainty.  Forming sens*u in both readings and subtracting loses that
 // contrast when the sensitivities are almost equal.  If the primary u differs,
 // the two products are the available representation and are subtracted
-// directly.
+// with their low parts retained.
 fn source_contrast_amplitude(child: CorrelatedValue, parent: CorrelatedValue, id: i64) -> f64 with Mut {
     let child_u = source_uncertainty(child, id)
     let parent_u = source_uncertainty(parent, id)
     let child_sens = source_sensitivity(child, id)
     let parent_sens = source_sensitivity(parent, id)
     if child_u == parent_u { (child_sens - parent_sens) * child_u }
-    else { child_sens * child_u - parent_sens * parent_u }
+    else {
+        let delta = child_sens * child_u - parent_sens * parent_u
+        delta + (product_error(child_sens, child_u) - product_error(parent_sens, parent_u))
+    }
 }
 
 // A reconstructed amplitude has one initial term and at most four
@@ -796,6 +812,7 @@ fn solve_joint(sigma: [f64; 16], n: i64) -> JointSolution with Mut, Div, Panic {
 // of the contrast system; no subtraction of nearly equal total variances is
 // performed.
 struct DifferenceSolution {
+    projected: [f64; 20],
     weights: [f64; 4], residual_variance: f64, status: i64, offending: i64, other: i64,
 }
 
@@ -857,11 +874,16 @@ fn difference_dot(left_child: Fused, left_parent: Fused, right_child: Fused, rig
 // QR form of the difference solve.  The rows are explicit source-amplitude
 // and observation-residual components, so no D'D Gram matrix is formed.
 fn solve_differences_qr(rows: [f64; 80], rhs: [f64; 20], deltas: [f64; 4], value_error: [f64; 4], amplitude_error: [f64; 4], row_count: i64, n: i64) -> DifferenceSolution with Mut, Div, Panic {
-    var out = DifferenceSolution { weights: [0.0; 4], residual_variance: 0.0, status: 6, offending: 0, other: 1 }
+    var out = DifferenceSolution { projected: [0.0; 20], weights: [0.0; 4], residual_variance: 0.0, status: 6, offending: 0, other: 1 }
     var a = rows
     var b = rhs
+    var row_id: [i64; 20] = [0; 20]
+    var diagonal: [f64; 4] = [0.0; 4]
+    var squares: [f64; 4] = [0.0; 4]
     var permutation: [i64; 4] = [0, 1, 2, 3]
     var i = 0
+    while i < row_count { row_id[i] = i; i = i + 1 }
+    i = 0
     // Decreasing row norm is a deterministic scaling improvement for the
     // Householder updates.  The right-hand side is included in the ordering
     // norm so a source-free residual row is not moved after a large source row.
@@ -888,6 +910,9 @@ fn solve_differences_qr(rows: [f64; 80], rhs: [f64; 20], deltas: [f64; 4], value
                 a[4*best+c] = tmp
                 c = c + 1
             }
+            let tmp_row = row_id[i]
+            row_id[i] = row_id[best]
+            row_id[best] = tmp_row
             let tmp_rhs = b[i]
             b[i] = b[best]
             b[best] = tmp_rhs
@@ -975,9 +1000,10 @@ fn solve_differences_qr(rows: [f64; 80], rhs: [f64; 20], deltas: [f64; 4], value
         let rhs_factor = 2.0 * dot_rhs / vtv
         i = rank
         while i < row_count { b[i] = b[i] - rhs_factor * a[4*i+rank]; i = i + 1 }
+        // Keep reflector tails below R for the reverse projection.
+        diagonal[rank] = a[4*rank+rank]
+        squares[rank] = vtv
         a[4*rank+rank] = 0.0 - alpha
-        i = rank + 1
-        while i < row_count { a[4*i+rank] = 0.0; i = i + 1 }
         rank = rank + 1
     }
     // A mean is unique iff the scaled value differences lie in the row
@@ -1054,6 +1080,23 @@ fn solve_differences_qr(rows: [f64; 80], rhs: [f64; 20], deltas: [f64; 4], value
         i = i + 1
     }
     if !normal_sum(residual, nonzero) { return out }
+    // Q [0; tail] gives the fitted residual in original coordinates.
+    // rhs is the negative reference, hence the sign on unpacking. This
+    // avoids squaring reconstruction noise after near-total cancellation.
+    c = rank - 1
+    while c >= 0 {
+        a[4*c+c] = diagonal[c]
+        b[c] = 0.0
+        var dot = 0.0
+        i = c + 1
+        while i < row_count { dot = dot + a[4*i+c] * b[i]; i = i + 1 }
+        let factor = 2.0 * dot / squares[c]
+        i = c
+        while i < row_count { b[i] = b[i] - factor * a[4*i+c]; i = i + 1 }
+        c = c - 1
+    }
+    i = 0
+    while i < row_count { out.projected[row_id[i]] = 0.0 - b[i]; i = i + 1 }
     out.residual_variance = residual
     out.status = 0
     out
@@ -1519,7 +1562,7 @@ pub fn fuse_joint(n: i64, a: Fused, b: Fused, c: Fused, d: Fused) -> Fused with 
             i = i + 1
         }
         if fusion_abs(amplitudes[k]) <= reconstruction_roundoff_bound(sum_abs, edge_terms) {
-            residual_variance = add_square(residual_variance, amplitudes[k])
+            residual_variance = add_square(residual_variance, sol.projected[k])
             amplitudes[k] = 0.0
         }
         k = k + 1
