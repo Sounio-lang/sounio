@@ -20543,6 +20543,96 @@ fn primary_fallback_report(tok: i64) with IO, Mut, Panic {
 
 // #3551: use the same derivative as the sensitivity chain rule for GUM variance.
 // The caller saves/restores the primal result around shadow emission.
+// Preserve the affine exp argument for moment queries only. Arithmetic on
+// the result uses ordinary derivatives, even for a product of exponentials.
+var LOGN_RET: i64 = 0
+var LOGN_ACTIVE: i64 = 0
+var LOGN_SLOT: [i64; 262144] = [0; 262144]
+var LOGN_OWNER: [i64; 262144] = [0; 262144]
+
+fn logn_find(v: i64) -> i64 with Mut, Panic {
+    if LOGN_ACTIVE == 0 || v < 0 || v >= 262144 || LOGN_OWNER[v as usize] != CURRENT_FN + 1 { return 0 }
+    LOGN_SLOT[v as usize]
+}
+
+fn logn_alloc(v: i64) -> i64 with Mut, Panic {
+    if LOGN_ACTIVE == 0 || v < 0 || v >= 262144 { return 0 }
+    LOGN_SLOT[v as usize] = NEXT_SLOT
+    LOGN_OWNER[v as usize] = CURRENT_FN + 1
+    NEXT_SLOT = NEXT_SLOT + 3
+    NEXT_SLOT - 3
+}
+
+fn logn_capture(u: i64, v: i64) with Mut, Panic {
+    let z = logn_alloc(EXPR_VSHADOW)
+    if z == 0 { return }
+    emit_load_var(u); emit_store_var(z + 1)
+    emit_load_var(v); emit_store_var(z + 2)
+    // Any nonzero second derivative disqualifies the affine rule.
+    emit_imm64(0)
+    var i: i64 = 0
+    while i < 36 {
+        let h = KL16G_HTRI[i as usize]
+        if h >= 0 {
+            em(0x50); emit_load_var(h); em(0x59)
+            em(0x48); em(0x09); em(0xc8)
+        }
+        i = i + 1
+    }
+    em(0x48); em(0x01); em(0xc0) // discard sign of zero
+    em(0x0f); em(0x94); em(0xc0)
+    em(0x0f); em(0xb6); em(0xc0)
+    emit_store_var(z)
+}
+
+fn logn_return() with Mut, Panic {
+    if LOGN_ACTIVE == 0 { return }
+    let z = logn_find(EXPR_VSHADOW)
+    var i: i64 = 0
+    while i < 3 {
+        if z > 0 { emit_load_var(z + i) } else { emit_imm64(0) }
+        emit_store_rax_to_abs_qword_x86(GL_BSS_BASE + LOGN_RET + i * 8)
+        i = i + 1
+    }
+}
+
+fn logn_receive() with Mut, Panic {
+    let z = logn_alloc(EXPR_VSHADOW)
+    if z == 0 { return }
+    var i: i64 = 0
+    while i < 3 {
+        emit_load_abs_qword_to_rax_x86(GL_BSS_BASE + LOGN_RET + i * 8)
+        emit_store_var(z + i)
+        i = i + 1
+    }
+}
+
+fn logn_query(v: i64, mean: bool) with Mut, Panic, Div {
+    let z = logn_find(v)
+    if z == 0 { return }
+    let fi = fn_find_lit("__native_exp_f64")
+    if fi < 0 { return }
+    em(0x50); emit_load_var(z); em(0x48); em(0x85); em(0xc0); em(0x58)
+    em(0x0f); em(0x84); let skip = CL; em32(0)
+    emit_load_var(z + 1); em(0x50)
+    if mean {
+        emit_load_var(z + 2); em(0x50); emit_imm64(4602678819172646912)
+        em(0x59); emit_f64_mul_from_rcx_rax_x86()
+    } else {
+        em(0x59); emit_f64_add_from_rcx_rax_x86(); em(0x50)
+        emit_load_var(z + 2)
+    }
+    em(0x59); emit_f64_add_from_rcx_rax_x86()
+    emit_push(); emit_direct_fn_call_x86(fi, 1)
+    if !mean {
+        em(0x50); emit_load_var(z + 2); emit_push(); emit_direct_fn_call_x86(fi, 1)
+        em(0x50); emit_imm64(4607182418800017408)
+        em(0x59); emit_f64_sub_from_rcx_rax_x86()
+        em(0x59); emit_f64_mul_from_rcx_rax_x86()
+    }
+    patch32(skip, CL)
+}
+
 fn emit_math_variance_x86(input: i64, derivative: i64) with Mut {
     EXPR_VSHADOW = -1
     if input < 0 { return }
@@ -22812,6 +22902,7 @@ fn compile_primary() with IO, Mut, Panic, Div {
                 }
                 if b4_vshadow >= 0 {
                     emit_load_var(b4_vshadow)
+                    logn_query(b4_vshadow, false)
                 } else if knowledge_hash_is(EXPR_TY_HASH) {
                     // #2827: `variance_of(k)` on a Knowledge value (a local
                     // returned by `mk(..)`, say) read 0; its variance is the
@@ -22965,6 +23056,7 @@ fn compile_primary() with IO, Mut, Panic, Div {
                 emit_load_var(nominal)
                 em(0x59)
                 emit_f64_add_from_rcx_rax_x86()
+                logn_query(EXPR_VSHADOW, true)
                 expr_clear_derivative_shadows()
                 EXPR_IS_F64 = 1
                 EXPR_TY = 2
@@ -25133,6 +25225,7 @@ fn compile_primary() with IO, Mut, Panic, Div {
                         emit_drop_call_args_x86(1)
                         em(0x31); em(0xc0)
                     }
+                    if LOGN_ACTIVE != 0 { kl16g_snapshot_htri() }
                     // β⁶/β⁷: chain rule — compute f'(arg) and f''(arg), propagate all shadow channels
                     EXPR_SSHADOW = -1; EXPR_SSHADOW_1 = -1; EXPR_SSHADOW_2 = -1; EXPR_SSHADOW_3 = -1; EXPR_SSHADOW_4 = -1; EXPR_SSHADOW_5 = -1; EXPR_SSHADOW_6 = -1; EXPR_SSHADOW_7 = -1; sx_clear()
                     EXPR_HSHADOW_00 = -1; EXPR_HSHADOW_01 = -1; EXPR_HSHADOW_02 = -1; EXPR_HSHADOW_03 = -1
@@ -25237,6 +25330,7 @@ fn compile_primary() with IO, Mut, Panic, Div {
                         }
                         emit_store_var(math_deriv_slot)
                         emit_math_variance_x86(math_v, math_deriv_slot)
+                        if math_v >= 0 && src_match(ns, ne - ns, "exp") { logn_capture(math_arg_slot, math_v) }
                         // Propagate: sens_k(f(x)) = f'(arg) · sens_k(x)
                         if math_s0 >= 0 {
                             let msr0 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
@@ -26136,6 +26230,7 @@ fn compile_primary() with IO, Mut, Panic, Div {
                     } else if b5_exact_slot >= 0 {
                         EXPR_VSHADOW = b5_exact_slot
                     }
+                    logn_receive()
                     // KL-16c/d: load callee FO ch0–7 + H[0,0] from BSS; clear
                     if B16_ACTIVE != 0 {
                         // other HSHADOW pairs so last-arg Hessian leak dies.
@@ -36150,6 +36245,7 @@ fn compile_stmt() with IO, Mut, Panic, Div {
                 emit_imm64(0)
             }
             emit_store_rax_to_abs_qword_x86(GL_BSS_BASE + B5_RET_VSHADOW_BSS_OFF)
+            logn_return()
             // KL-16c/d: store FO ch0–7 + H[0,0] alongside variance
             if B16_ACTIVE != 0 {
                 if EXPR_SSHADOW >= 0 { emit_load_var(EXPR_SSHADOW) } else { emit_imm64(0) }
@@ -40763,6 +40859,7 @@ fn compile_all() -> i64 with IO, Mut, Panic, Div {
     IV_ACTIVE = TARGET_ARCH == 0 && has_call_token("knight")
     FSH_ACTIVE = if fsh_scan_active() { 1 } else { 0 }
     H_XCALL = if TARGET_ARCH == 0 && (has_call_token("second_order_mean") || has_call_token("hessian_of") || has_call_token("hessian_wrt")) { 1 } else { 0 }
+    LOGN_ACTIVE = if TARGET_ARCH == 0 && has_call_token("exp") && (has_call_token("second_order_mean") || has_call_token("variance_of")) { 1 } else { 0 }
     KNOW_FSH = if TARGET_ARCH == 0 && FSH_ACTIVE != 0 && (has_call_token("covariance_of") || has_call_token("observe")) { 1 } else { 0 }
     SX_XCALL = if FSH_ACTIVE != 0 && sx_scan_many_measures() { 1 } else { 0 }
     // #2776: variance_of needs the first-order channels across calls too --
@@ -41559,6 +41656,7 @@ fn compile_all() -> i64 with IO, Mut, Panic, Div {
     GPU_RT_CUMEMCPYDTOH_PTR_BSS_OFF = bss_alloc_aligned(8)
     GPU_RT_CULAUNCHKERNEL_PTR_BSS_OFF = bss_alloc_aligned(8)
     B5_RET_VSHADOW_BSS_OFF = bss_alloc_aligned(8)
+    LOGN_RET = bss_alloc_aligned(24)
     B5_ARG_VSHADOW_BSS_OFF = bss_alloc_aligned(128)
     B16_RET_SSHADOW_BSS_OFF = bss_alloc_aligned(8)
     B16_RET_SSHADOW_1_BSS_OFF = bss_alloc_aligned(8)
@@ -42919,6 +43017,7 @@ fn compile_all() -> i64 with IO, Mut, Panic, Div {
                 // call's variance (or 0, then the argument-variance sum).
                 if EXPR_VSHADOW >= 0 { emit_load_var(EXPR_VSHADOW) } else { emit_imm64(0) }
                 emit_store_rax_to_abs_qword_x86(GL_BSS_BASE + B5_RET_VSHADOW_BSS_OFF)
+                logn_return()
                 if EXPR_SSHADOW >= 0 { emit_load_var(EXPR_SSHADOW) } else { emit_imm64(0) }
                 emit_store_rax_to_abs_qword_x86(GL_BSS_BASE + B16_RET_SSHADOW_BSS_OFF)
                 if EXPR_SSHADOW_1 >= 0 { emit_load_var(EXPR_SSHADOW_1) } else { emit_imm64(0) }
