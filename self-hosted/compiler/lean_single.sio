@@ -13270,10 +13270,105 @@ fn emit_i256_from_i64(unsigned: i64) with Mut, Panic, Div {
     }
 }
 
+// Negate the four words at rdi when rax is negative. MOV preserves borrow.
+fn emit_i256_apply_sign() with Mut, Panic {
+    em(0x48); em(0x85); em(0xc0)
+    em(0x0f); em(0x89); let skip = CL; em32(0)
+    em(0x31); em(0xd2)
+    var i: i64 = 0
+    while i < 32 {
+        em(0x48); em(0x89); em(0xd0)
+        em(0x48); em(0x1b); em(0x47); em(i)
+        em(0x48); em(0x89); em(0x47); em(i)
+        i = i + 8
+    }
+    patch32(skip, CL)
+}
+
+// Restoring division. r8 starts as |dividend| and ends as the quotient.
+// Keep the divisor and remainder private on the stack so neither operand
+// is overwritten. Truncate toward zero, with remainder signed as dividend.
+fn emit_i256_divrem(rem: bool) with Mut, Panic {
+    em(0x48); em(0x83); em(0xec); em(64)
+    em(0x4c); em(0x8b); em(0x4e); em(24) // r9 = dividend high
+    if !rem { em(0x4c); em(0x33); em(0x4f); em(24) }
+    em(0x31); em(0xd2)
+    var i: i64 = 0
+    while i < 32 {
+        em(0x48); em(0x8b); em(0x46); em(i)
+        em(0x49); em(0x89); em(0x40); em(i)
+        em(0x48); em(0x8b); em(0x47); em(i)
+        em(0x48); em(0x89); em(0x44); em(0x24); em(i)
+        em(0x48); em(0x09); em(0xc2)
+        i = i + 8
+    }
+    em(0x75); em(2); em(0xf7); em(0xf2) // div edx raises #DE on zero
+    em(0x4c); em(0x89); em(0xc7)
+    em(0x48); em(0x8b); em(0x47); em(24)
+    emit_i256_apply_sign()
+    em(0x48); em(0x89); em(0xe7)
+    em(0x48); em(0x8b); em(0x47); em(24)
+    emit_i256_apply_sign()
+    em(0x48); em(0x8d); em(0x77); em(32)
+    em(0x31); em(0xc0)
+    i = 0
+    while i < 32 {
+        em(0x48); em(0x89); em(0x46); em(i)
+        i = i + 8
+    }
+    em(0xb9); em32(256)
+    let top = CL
+    em(0xf8) // clc
+    i = 0
+    while i < 32 {
+        em(0x49); em(0xd1); em(0x50); em(i) // rcl [r8+i],1
+        i = i + 8
+    }
+    i = 0
+    while i < 32 {
+        em(0x48); em(0xd1); em(0x56); em(i)
+        i = i + 8
+    }
+    // Subtract trial divisor and restore if the remainder borrowed.
+    em(0xf8)
+    i = 0
+    while i < 32 {
+        em(0x48); em(0x8b); em(0x47); em(i)
+        em(0x48); em(0x19); em(0x46); em(i)
+        i = i + 8
+    }
+    em(0x0f); em(0x82); let restore = CL; em32(0)
+    em(0x49); em(0x83); em(0x08); em(1)
+    em(0xe9); let next_bit = CL; em32(0)
+    patch32(restore, CL)
+    em(0xf8)
+    i = 0
+    while i < 32 {
+        em(0x48); em(0x8b); em(0x47); em(i)
+        em(0x48); em(0x11); em(0x46); em(i)
+        i = i + 8
+    }
+    patch32(next_bit, CL)
+    em(0xff); em(0xc9)
+    em(0x0f); em(0x85); em32(0); patch32(CL - 4, top)
+    if rem {
+        i = 0
+        while i < 32 {
+            em(0x48); em(0x8b); em(0x46); em(i)
+            em(0x49); em(0x89); em(0x40); em(i)
+            i = i + 8
+        }
+    }
+    em(0x4c); em(0x89); em(0xc7)
+    em(0x4c); em(0x89); em(0xc8)
+    emit_i256_apply_sign()
+    em(0x48); em(0x83); em(0xc4); em(64)
+}
+
 // lhs saved on stack, rhs in rax. rsi/rdi are the operands, r8 the result.
 fn emit_i256_arithmetic(op_tok: i64, op: i64) with IO, Mut, Panic, Div {
-    if EXPR_TY != 14 || (op != 17 && op != 18 && op != 19) {
-        tc_error_hard(op_tok, "expected i256 operands for addition, subtraction or multiplication")
+    if EXPR_TY != 14 || (op != 17 && op != 18 && op != 19 && op != 20 && op != 29) {
+        tc_error_hard(op_tok, "expected i256 operands for integer arithmetic")
         em(0x59)
         return
     }
@@ -13282,7 +13377,9 @@ fn emit_i256_arithmetic(op_tok: i64, op: i64) with IO, Mut, Panic, Div {
     em(0x49); em(0x89); em(0xc0)
     em(0x5f); em(0x5e)
     var i: i64 = 0
-    if op == 19 {
+    if op == 20 || op == 29 {
+        emit_i256_divrem(op == 29)
+    } else if op == 19 {
         // Each partial product contributes its low and high words and
         // propagates carry through the remaining words modulo 2^256.
         em(0x31); em(0xc9)
@@ -41776,7 +41873,9 @@ fn compile_all() -> i64 with IO, Mut, Panic, Div {
     IV_ACTIVE = TARGET_ARCH == 0 && has_call_token("knight")
     FSH_ACTIVE = if fsh_scan_active() { 1 } else { 0 }
     H_XCALL = if TARGET_ARCH == 0 && (has_call_token("second_order_mean") || has_call_token("hessian_of") || has_call_token("hessian_wrt")) { 1 } else { 0 }
-    LOGN_ACTIVE = if TARGET_ARCH == 0 && has_call_token("exp") && (has_call_token("second_order_mean") || has_call_token("variance_of")) { 1 } else { 0 }
+    // The first-order GUM path uses the chain rule. Only the second-order
+    // path carries the Hessian needed to establish an affine exponent.
+    LOGN_ACTIVE = if H_XCALL != 0 && has_call_token("exp") { 1 } else { 0 }
     KNOW_FSH = if TARGET_ARCH == 0 && FSH_ACTIVE != 0 && (has_call_token("covariance_of") || has_call_token("observe") || has_call_token("correlate")) { 1 } else { 0 }
     SX_XCALL = if FSH_ACTIVE != 0 && sx_scan_many_measures() { 1 } else { 0 }
     sx_plan()
