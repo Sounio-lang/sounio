@@ -13758,6 +13758,29 @@ fn emit_i64_to_f64_in_rax_x86() with Mut {
     em(0x66); em(0x48); em(0x0f); em(0x7e); em(0xc0)
 }
 
+// Chain rule for a unary function. A missing derivative contributes no
+// term. Adding a synthesized +0 would erase a negative zero, and a missing
+// gradient multiplied by an infinite derivative would manufacture NaN.
+fn emit_hessian_pair_x86(d1: i64, d2: i64, sj: i64, sk: i64, h: i64) -> i64 with Mut {
+    let cross = sj >= 0 && sk >= 0
+    if !cross && h < 0 { return -1 }
+    let dst = NEXT_SLOT
+    NEXT_SLOT = NEXT_SLOT + 1
+    if cross {
+        emit_load_var(d2); em(0x50)
+        emit_load_var(sj); em(0x59); emit_f64_mul_from_rcx_rax_x86()
+        em(0x50); emit_load_var(sk); em(0x59); emit_f64_mul_from_rcx_rax_x86()
+    }
+    if h >= 0 {
+        if cross { em(0x50) }
+        emit_load_var(d1); em(0x50)
+        emit_load_var(h); em(0x59); emit_f64_mul_from_rcx_rax_x86()
+        if cross { em(0x59); emit_f64_add_from_rcx_rax_x86() }
+    }
+    emit_store_var(dst)
+    return dst
+}
+
 fn emit_f64_add_from_rcx_rax_x86() with Mut {
     em(0x66); em(0x48); em(0x0f); em(0x6e); em(0xc1)
     em(0x66); em(0x48); em(0x0f); em(0x6e); em(0xc8)
@@ -23004,534 +23027,64 @@ fn compile_primary() with IO, Mut, Panic, Div {
                                 em(0x48); em(0xb9)
                                 em(0x00); em(0x00); em(0x00); em(0x00); em(0x00); em(0x00); em(0x00); em(0x80)
                                 em(0x48); em(0x31); em(0xc8)               // negate → -2·tanh·sech²
-                            } else if src_match(ns, ne - ns, "asin") {
-                                // f''(x) = arg·f'(x)³  where f'(x) = 1/sqrt(1-arg²)
-                                emit_load_var(math_arg_slot); em(0x50)     // push arg
-                                emit_load_var(math_deriv_slot); em(0x50)   // push f'
-                                emit_load_var(math_deriv_slot); em(0x50)   // push f'
-                                emit_load_var(math_deriv_slot)             // rax = f'
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86() // f'²
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86() // f'³
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86() // arg·f'³
-                            } else if src_match(ns, ne - ns, "acos") {
-                                // f''(x) = -arg/(1-arg²)^(3/2) = arg·f'(acos)³
-                                // f'(acos) is negative, so f'³ is negative, arg·f'³ is correct without extra negate
-                                emit_load_var(math_arg_slot); em(0x50)     // push arg
-                                emit_load_var(math_deriv_slot); em(0x50)   // push f' (negative)
-                                emit_load_var(math_deriv_slot); em(0x50)   // push f'
-                                emit_load_var(math_deriv_slot)             // rax = f'
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86() // f'² (positive)
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86() // f'³ (negative)
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86() // arg·f'³ = f''(acos)
+                            } else if src_match(ns, ne - ns, "asin") || src_match(ns, ne - ns, "acos") {
+                                // u = 1-x*x. Compute x/(u*sqrt(u)) before the
+                                // acos subtraction to preserve rounding and signed zero.
+                                emit_load_var(math_arg_slot); em(0x50)
+                                emit_imm64(4607182418800017408); em(0x50)
+                                emit_load_var(math_arg_slot); em(0x48); em(0x89); em(0xc1)
+                                emit_f64_mul_from_rcx_rax_x86()
+                                em(0x59); emit_f64_sub_from_rcx_rax_x86()
+                                em(0x50)
+                                em(0x66); em(0x48); em(0x0f); em(0x6e); em(0xc0)
+                                em(0xf2); em(0x0f); em(0x51); em(0xc0)
+                                em(0x66); em(0x48); em(0x0f); em(0x7e); em(0xc0)
+                                em(0x59); emit_f64_mul_from_rcx_rax_x86()
+                                em(0x59); emit_f64_div_from_rcx_rax_x86()
+                                if src_match(ns, ne - ns, "acos") {
+                                    em(0x31); em(0xc9); emit_f64_sub_from_rcx_rax_x86()
+                                }
                             } else {
                                 emit_imm64(0)
                             }
                             emit_store_var(math_deriv2_slot)
                             // H_jk(f(g)) = f''(g)*s_j(g)*s_k(g) + f'(g)*H_jk(g)
-                            // Pair (0,0)
-                            if math_h00 >= 0 || (math_s0 >= 0) {
-                                let mhr00 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                                emit_load_var(math_deriv2_slot); em(0x50)
-                                if math_s0 >= 0 { emit_load_var(math_s0) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                if math_s0 >= 0 { emit_load_var(math_s0) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                emit_load_var(math_deriv_slot); em(0x50)
-                                if math_h00 >= 0 { emit_load_var(math_h00) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86()
-                                em(0x59); emit_f64_add_from_rcx_rax_x86()
-                                emit_store_var(mhr00); EXPR_HSHADOW_00 = mhr00
-                            }
-                            // Pair (0,1)
-                            if math_h01 >= 0 || (math_s0 >= 0 && math_s1 >= 0) {
-                                let mhr01 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                                emit_load_var(math_deriv2_slot); em(0x50)
-                                if math_s0 >= 0 { emit_load_var(math_s0) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                if math_s1 >= 0 { emit_load_var(math_s1) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                emit_load_var(math_deriv_slot); em(0x50)
-                                if math_h01 >= 0 { emit_load_var(math_h01) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86()
-                                em(0x59); emit_f64_add_from_rcx_rax_x86()
-                                emit_store_var(mhr01); EXPR_HSHADOW_01 = mhr01
-                            }
-                            // Pair (0,2)
-                            if math_h02 >= 0 || (math_s0 >= 0 && math_s2 >= 0) {
-                                let mhr02 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                                emit_load_var(math_deriv2_slot); em(0x50)
-                                if math_s0 >= 0 { emit_load_var(math_s0) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                if math_s2 >= 0 { emit_load_var(math_s2) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                emit_load_var(math_deriv_slot); em(0x50)
-                                if math_h02 >= 0 { emit_load_var(math_h02) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86()
-                                em(0x59); emit_f64_add_from_rcx_rax_x86()
-                                emit_store_var(mhr02); EXPR_HSHADOW_02 = mhr02
-                            }
-                            // Pair (0,3)
-                            if math_h03 >= 0 || (math_s0 >= 0 && math_s3 >= 0) {
-                                let mhr03 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                                emit_load_var(math_deriv2_slot); em(0x50)
-                                if math_s0 >= 0 { emit_load_var(math_s0) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                if math_s3 >= 0 { emit_load_var(math_s3) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                emit_load_var(math_deriv_slot); em(0x50)
-                                if math_h03 >= 0 { emit_load_var(math_h03) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86()
-                                em(0x59); emit_f64_add_from_rcx_rax_x86()
-                                emit_store_var(mhr03); EXPR_HSHADOW_03 = mhr03
-                            }
-                            // Pair (1,1)
-                            if math_h11 >= 0 || (math_s1 >= 0) {
-                                let mhr11 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                                emit_load_var(math_deriv2_slot); em(0x50)
-                                if math_s1 >= 0 { emit_load_var(math_s1) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                if math_s1 >= 0 { emit_load_var(math_s1) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                emit_load_var(math_deriv_slot); em(0x50)
-                                if math_h11 >= 0 { emit_load_var(math_h11) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86()
-                                em(0x59); emit_f64_add_from_rcx_rax_x86()
-                                emit_store_var(mhr11); EXPR_HSHADOW_11 = mhr11
-                            }
-                            // Pair (1,2)
-                            if math_h12 >= 0 || (math_s1 >= 0 && math_s2 >= 0) {
-                                let mhr12 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                                emit_load_var(math_deriv2_slot); em(0x50)
-                                if math_s1 >= 0 { emit_load_var(math_s1) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                if math_s2 >= 0 { emit_load_var(math_s2) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                emit_load_var(math_deriv_slot); em(0x50)
-                                if math_h12 >= 0 { emit_load_var(math_h12) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86()
-                                em(0x59); emit_f64_add_from_rcx_rax_x86()
-                                emit_store_var(mhr12); EXPR_HSHADOW_12 = mhr12
-                            }
-                            // Pair (1,3)
-                            if math_h13 >= 0 || (math_s1 >= 0 && math_s3 >= 0) {
-                                let mhr13 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                                emit_load_var(math_deriv2_slot); em(0x50)
-                                if math_s1 >= 0 { emit_load_var(math_s1) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                if math_s3 >= 0 { emit_load_var(math_s3) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                emit_load_var(math_deriv_slot); em(0x50)
-                                if math_h13 >= 0 { emit_load_var(math_h13) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86()
-                                em(0x59); emit_f64_add_from_rcx_rax_x86()
-                                emit_store_var(mhr13); EXPR_HSHADOW_13 = mhr13
-                            }
-                            // Pair (2,2)
-                            if math_h22 >= 0 || (math_s2 >= 0) {
-                                let mhr22 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                                emit_load_var(math_deriv2_slot); em(0x50)
-                                if math_s2 >= 0 { emit_load_var(math_s2) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                if math_s2 >= 0 { emit_load_var(math_s2) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                emit_load_var(math_deriv_slot); em(0x50)
-                                if math_h22 >= 0 { emit_load_var(math_h22) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86()
-                                em(0x59); emit_f64_add_from_rcx_rax_x86()
-                                emit_store_var(mhr22); EXPR_HSHADOW_22 = mhr22
-                            }
-                            // Pair (2,3)
-                            if math_h23 >= 0 || (math_s2 >= 0 && math_s3 >= 0) {
-                                let mhr23 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                                emit_load_var(math_deriv2_slot); em(0x50)
-                                if math_s2 >= 0 { emit_load_var(math_s2) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                if math_s3 >= 0 { emit_load_var(math_s3) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                emit_load_var(math_deriv_slot); em(0x50)
-                                if math_h23 >= 0 { emit_load_var(math_h23) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86()
-                                em(0x59); emit_f64_add_from_rcx_rax_x86()
-                                emit_store_var(mhr23); EXPR_HSHADOW_23 = mhr23
-                            }
-                            // Pair (3,3)
-                            if math_h33 >= 0 || (math_s3 >= 0) {
-                                let mhr33 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                                emit_load_var(math_deriv2_slot); em(0x50)
-                                if math_s3 >= 0 { emit_load_var(math_s3) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                if math_s3 >= 0 { emit_load_var(math_s3) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                emit_load_var(math_deriv_slot); em(0x50)
-                                if math_h33 >= 0 { emit_load_var(math_h33) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86()
-                                em(0x59); emit_f64_add_from_rcx_rax_x86()
-                                emit_store_var(mhr33); EXPR_HSHADOW_33 = mhr33
-                            }
-                            // Pair (0,4)
-                            if math_h04 >= 0 || (math_s0 >= 0 && math_s4 >= 0) {
-                                let mhr04 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                                emit_load_var(math_deriv2_slot); em(0x50)
-                                if math_s0 >= 0 { emit_load_var(math_s0) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                if math_s4 >= 0 { emit_load_var(math_s4) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                emit_load_var(math_deriv_slot); em(0x50)
-                                if math_h04 >= 0 { emit_load_var(math_h04) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86()
-                                em(0x59); emit_f64_add_from_rcx_rax_x86()
-                                emit_store_var(mhr04); EXPR_HSHADOW_04 = mhr04
-                            }
-                            // Pair (0,5)
-                            if math_h05 >= 0 || (math_s0 >= 0 && math_s5 >= 0) {
-                                let mhr05 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                                emit_load_var(math_deriv2_slot); em(0x50)
-                                if math_s0 >= 0 { emit_load_var(math_s0) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                if math_s5 >= 0 { emit_load_var(math_s5) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                emit_load_var(math_deriv_slot); em(0x50)
-                                if math_h05 >= 0 { emit_load_var(math_h05) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86()
-                                em(0x59); emit_f64_add_from_rcx_rax_x86()
-                                emit_store_var(mhr05); EXPR_HSHADOW_05 = mhr05
-                            }
-                            // Pair (0,6)
-                            if math_h06 >= 0 || (math_s0 >= 0 && math_s6 >= 0) {
-                                let mhr06 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                                emit_load_var(math_deriv2_slot); em(0x50)
-                                if math_s0 >= 0 { emit_load_var(math_s0) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                if math_s6 >= 0 { emit_load_var(math_s6) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                emit_load_var(math_deriv_slot); em(0x50)
-                                if math_h06 >= 0 { emit_load_var(math_h06) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86()
-                                em(0x59); emit_f64_add_from_rcx_rax_x86()
-                                emit_store_var(mhr06); EXPR_HSHADOW_06 = mhr06
-                            }
-                            // Pair (0,7)
-                            if math_h07 >= 0 || (math_s0 >= 0 && math_s7 >= 0) {
-                                let mhr07 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                                emit_load_var(math_deriv2_slot); em(0x50)
-                                if math_s0 >= 0 { emit_load_var(math_s0) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                if math_s7 >= 0 { emit_load_var(math_s7) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                emit_load_var(math_deriv_slot); em(0x50)
-                                if math_h07 >= 0 { emit_load_var(math_h07) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86()
-                                em(0x59); emit_f64_add_from_rcx_rax_x86()
-                                emit_store_var(mhr07); EXPR_HSHADOW_07 = mhr07
-                            }
-                            // Pair (1,4)
-                            if math_h14 >= 0 || (math_s1 >= 0 && math_s4 >= 0) {
-                                let mhr14 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                                emit_load_var(math_deriv2_slot); em(0x50)
-                                if math_s1 >= 0 { emit_load_var(math_s1) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                if math_s4 >= 0 { emit_load_var(math_s4) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                emit_load_var(math_deriv_slot); em(0x50)
-                                if math_h14 >= 0 { emit_load_var(math_h14) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86()
-                                em(0x59); emit_f64_add_from_rcx_rax_x86()
-                                emit_store_var(mhr14); EXPR_HSHADOW_14 = mhr14
-                            }
-                            // Pair (1,5)
-                            if math_h15 >= 0 || (math_s1 >= 0 && math_s5 >= 0) {
-                                let mhr15 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                                emit_load_var(math_deriv2_slot); em(0x50)
-                                if math_s1 >= 0 { emit_load_var(math_s1) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                if math_s5 >= 0 { emit_load_var(math_s5) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                emit_load_var(math_deriv_slot); em(0x50)
-                                if math_h15 >= 0 { emit_load_var(math_h15) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86()
-                                em(0x59); emit_f64_add_from_rcx_rax_x86()
-                                emit_store_var(mhr15); EXPR_HSHADOW_15 = mhr15
-                            }
-                            // Pair (1,6)
-                            if math_h16 >= 0 || (math_s1 >= 0 && math_s6 >= 0) {
-                                let mhr16 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                                emit_load_var(math_deriv2_slot); em(0x50)
-                                if math_s1 >= 0 { emit_load_var(math_s1) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                if math_s6 >= 0 { emit_load_var(math_s6) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                emit_load_var(math_deriv_slot); em(0x50)
-                                if math_h16 >= 0 { emit_load_var(math_h16) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86()
-                                em(0x59); emit_f64_add_from_rcx_rax_x86()
-                                emit_store_var(mhr16); EXPR_HSHADOW_16 = mhr16
-                            }
-                            // Pair (1,7)
-                            if math_h17 >= 0 || (math_s1 >= 0 && math_s7 >= 0) {
-                                let mhr17 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                                emit_load_var(math_deriv2_slot); em(0x50)
-                                if math_s1 >= 0 { emit_load_var(math_s1) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                if math_s7 >= 0 { emit_load_var(math_s7) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                emit_load_var(math_deriv_slot); em(0x50)
-                                if math_h17 >= 0 { emit_load_var(math_h17) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86()
-                                em(0x59); emit_f64_add_from_rcx_rax_x86()
-                                emit_store_var(mhr17); EXPR_HSHADOW_17 = mhr17
-                            }
-                            // Pair (2,4)
-                            if math_h24 >= 0 || (math_s2 >= 0 && math_s4 >= 0) {
-                                let mhr24 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                                emit_load_var(math_deriv2_slot); em(0x50)
-                                if math_s2 >= 0 { emit_load_var(math_s2) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                if math_s4 >= 0 { emit_load_var(math_s4) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                emit_load_var(math_deriv_slot); em(0x50)
-                                if math_h24 >= 0 { emit_load_var(math_h24) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86()
-                                em(0x59); emit_f64_add_from_rcx_rax_x86()
-                                emit_store_var(mhr24); EXPR_HSHADOW_24 = mhr24
-                            }
-                            // Pair (2,5)
-                            if math_h25 >= 0 || (math_s2 >= 0 && math_s5 >= 0) {
-                                let mhr25 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                                emit_load_var(math_deriv2_slot); em(0x50)
-                                if math_s2 >= 0 { emit_load_var(math_s2) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                if math_s5 >= 0 { emit_load_var(math_s5) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                emit_load_var(math_deriv_slot); em(0x50)
-                                if math_h25 >= 0 { emit_load_var(math_h25) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86()
-                                em(0x59); emit_f64_add_from_rcx_rax_x86()
-                                emit_store_var(mhr25); EXPR_HSHADOW_25 = mhr25
-                            }
-                            // Pair (2,6)
-                            if math_h26 >= 0 || (math_s2 >= 0 && math_s6 >= 0) {
-                                let mhr26 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                                emit_load_var(math_deriv2_slot); em(0x50)
-                                if math_s2 >= 0 { emit_load_var(math_s2) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                if math_s6 >= 0 { emit_load_var(math_s6) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                emit_load_var(math_deriv_slot); em(0x50)
-                                if math_h26 >= 0 { emit_load_var(math_h26) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86()
-                                em(0x59); emit_f64_add_from_rcx_rax_x86()
-                                emit_store_var(mhr26); EXPR_HSHADOW_26 = mhr26
-                            }
-                            // Pair (2,7)
-                            if math_h27 >= 0 || (math_s2 >= 0 && math_s7 >= 0) {
-                                let mhr27 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                                emit_load_var(math_deriv2_slot); em(0x50)
-                                if math_s2 >= 0 { emit_load_var(math_s2) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                if math_s7 >= 0 { emit_load_var(math_s7) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                emit_load_var(math_deriv_slot); em(0x50)
-                                if math_h27 >= 0 { emit_load_var(math_h27) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86()
-                                em(0x59); emit_f64_add_from_rcx_rax_x86()
-                                emit_store_var(mhr27); EXPR_HSHADOW_27 = mhr27
-                            }
-                            // Pair (3,4)
-                            if math_h34 >= 0 || (math_s3 >= 0 && math_s4 >= 0) {
-                                let mhr34 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                                emit_load_var(math_deriv2_slot); em(0x50)
-                                if math_s3 >= 0 { emit_load_var(math_s3) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                if math_s4 >= 0 { emit_load_var(math_s4) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                emit_load_var(math_deriv_slot); em(0x50)
-                                if math_h34 >= 0 { emit_load_var(math_h34) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86()
-                                em(0x59); emit_f64_add_from_rcx_rax_x86()
-                                emit_store_var(mhr34); EXPR_HSHADOW_34 = mhr34
-                            }
-                            // Pair (3,5)
-                            if math_h35 >= 0 || (math_s3 >= 0 && math_s5 >= 0) {
-                                let mhr35 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                                emit_load_var(math_deriv2_slot); em(0x50)
-                                if math_s3 >= 0 { emit_load_var(math_s3) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                if math_s5 >= 0 { emit_load_var(math_s5) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                emit_load_var(math_deriv_slot); em(0x50)
-                                if math_h35 >= 0 { emit_load_var(math_h35) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86()
-                                em(0x59); emit_f64_add_from_rcx_rax_x86()
-                                emit_store_var(mhr35); EXPR_HSHADOW_35 = mhr35
-                            }
-                            // Pair (3,6)
-                            if math_h36 >= 0 || (math_s3 >= 0 && math_s6 >= 0) {
-                                let mhr36 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                                emit_load_var(math_deriv2_slot); em(0x50)
-                                if math_s3 >= 0 { emit_load_var(math_s3) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                if math_s6 >= 0 { emit_load_var(math_s6) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                emit_load_var(math_deriv_slot); em(0x50)
-                                if math_h36 >= 0 { emit_load_var(math_h36) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86()
-                                em(0x59); emit_f64_add_from_rcx_rax_x86()
-                                emit_store_var(mhr36); EXPR_HSHADOW_36 = mhr36
-                            }
-                            // Pair (3,7)
-                            if math_h37 >= 0 || (math_s3 >= 0 && math_s7 >= 0) {
-                                let mhr37 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                                emit_load_var(math_deriv2_slot); em(0x50)
-                                if math_s3 >= 0 { emit_load_var(math_s3) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                if math_s7 >= 0 { emit_load_var(math_s7) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                emit_load_var(math_deriv_slot); em(0x50)
-                                if math_h37 >= 0 { emit_load_var(math_h37) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86()
-                                em(0x59); emit_f64_add_from_rcx_rax_x86()
-                                emit_store_var(mhr37); EXPR_HSHADOW_37 = mhr37
-                            }
-                            // Pair (4,4)
-                            if math_h44 >= 0 || (math_s4 >= 0) {
-                                let mhr44 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                                emit_load_var(math_deriv2_slot); em(0x50)
-                                if math_s4 >= 0 { emit_load_var(math_s4) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                if math_s4 >= 0 { emit_load_var(math_s4) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                emit_load_var(math_deriv_slot); em(0x50)
-                                if math_h44 >= 0 { emit_load_var(math_h44) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86()
-                                em(0x59); emit_f64_add_from_rcx_rax_x86()
-                                emit_store_var(mhr44); EXPR_HSHADOW_44 = mhr44
-                            }
-                            // Pair (4,5)
-                            if math_h45 >= 0 || (math_s4 >= 0 && math_s5 >= 0) {
-                                let mhr45 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                                emit_load_var(math_deriv2_slot); em(0x50)
-                                if math_s4 >= 0 { emit_load_var(math_s4) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                if math_s5 >= 0 { emit_load_var(math_s5) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                emit_load_var(math_deriv_slot); em(0x50)
-                                if math_h45 >= 0 { emit_load_var(math_h45) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86()
-                                em(0x59); emit_f64_add_from_rcx_rax_x86()
-                                emit_store_var(mhr45); EXPR_HSHADOW_45 = mhr45
-                            }
-                            // Pair (4,6)
-                            if math_h46 >= 0 || (math_s4 >= 0 && math_s6 >= 0) {
-                                let mhr46 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                                emit_load_var(math_deriv2_slot); em(0x50)
-                                if math_s4 >= 0 { emit_load_var(math_s4) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                if math_s6 >= 0 { emit_load_var(math_s6) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                emit_load_var(math_deriv_slot); em(0x50)
-                                if math_h46 >= 0 { emit_load_var(math_h46) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86()
-                                em(0x59); emit_f64_add_from_rcx_rax_x86()
-                                emit_store_var(mhr46); EXPR_HSHADOW_46 = mhr46
-                            }
-                            // Pair (4,7)
-                            if math_h47 >= 0 || (math_s4 >= 0 && math_s7 >= 0) {
-                                let mhr47 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                                emit_load_var(math_deriv2_slot); em(0x50)
-                                if math_s4 >= 0 { emit_load_var(math_s4) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                if math_s7 >= 0 { emit_load_var(math_s7) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                emit_load_var(math_deriv_slot); em(0x50)
-                                if math_h47 >= 0 { emit_load_var(math_h47) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86()
-                                em(0x59); emit_f64_add_from_rcx_rax_x86()
-                                emit_store_var(mhr47); EXPR_HSHADOW_47 = mhr47
-                            }
-                            // Pair (5,5)
-                            if math_h55 >= 0 || (math_s5 >= 0) {
-                                let mhr55 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                                emit_load_var(math_deriv2_slot); em(0x50)
-                                if math_s5 >= 0 { emit_load_var(math_s5) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                if math_s5 >= 0 { emit_load_var(math_s5) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                emit_load_var(math_deriv_slot); em(0x50)
-                                if math_h55 >= 0 { emit_load_var(math_h55) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86()
-                                em(0x59); emit_f64_add_from_rcx_rax_x86()
-                                emit_store_var(mhr55); EXPR_HSHADOW_55 = mhr55
-                            }
-                            // Pair (5,6)
-                            if math_h56 >= 0 || (math_s5 >= 0 && math_s6 >= 0) {
-                                let mhr56 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                                emit_load_var(math_deriv2_slot); em(0x50)
-                                if math_s5 >= 0 { emit_load_var(math_s5) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                if math_s6 >= 0 { emit_load_var(math_s6) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                emit_load_var(math_deriv_slot); em(0x50)
-                                if math_h56 >= 0 { emit_load_var(math_h56) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86()
-                                em(0x59); emit_f64_add_from_rcx_rax_x86()
-                                emit_store_var(mhr56); EXPR_HSHADOW_56 = mhr56
-                            }
-                            // Pair (5,7)
-                            if math_h57 >= 0 || (math_s5 >= 0 && math_s7 >= 0) {
-                                let mhr57 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                                emit_load_var(math_deriv2_slot); em(0x50)
-                                if math_s5 >= 0 { emit_load_var(math_s5) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                if math_s7 >= 0 { emit_load_var(math_s7) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                emit_load_var(math_deriv_slot); em(0x50)
-                                if math_h57 >= 0 { emit_load_var(math_h57) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86()
-                                em(0x59); emit_f64_add_from_rcx_rax_x86()
-                                emit_store_var(mhr57); EXPR_HSHADOW_57 = mhr57
-                            }
-                            // Pair (6,6)
-                            if math_h66 >= 0 || (math_s6 >= 0) {
-                                let mhr66 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                                emit_load_var(math_deriv2_slot); em(0x50)
-                                if math_s6 >= 0 { emit_load_var(math_s6) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                if math_s6 >= 0 { emit_load_var(math_s6) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                emit_load_var(math_deriv_slot); em(0x50)
-                                if math_h66 >= 0 { emit_load_var(math_h66) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86()
-                                em(0x59); emit_f64_add_from_rcx_rax_x86()
-                                emit_store_var(mhr66); EXPR_HSHADOW_66 = mhr66
-                            }
-                            // Pair (6,7)
-                            if math_h67 >= 0 || (math_s6 >= 0 && math_s7 >= 0) {
-                                let mhr67 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                                emit_load_var(math_deriv2_slot); em(0x50)
-                                if math_s6 >= 0 { emit_load_var(math_s6) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                if math_s7 >= 0 { emit_load_var(math_s7) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                emit_load_var(math_deriv_slot); em(0x50)
-                                if math_h67 >= 0 { emit_load_var(math_h67) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86()
-                                em(0x59); emit_f64_add_from_rcx_rax_x86()
-                                emit_store_var(mhr67); EXPR_HSHADOW_67 = mhr67
-                            }
-                            // Pair (7,7)
-                            if math_h77 >= 0 || (math_s7 >= 0) {
-                                let mhr77 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                                emit_load_var(math_deriv2_slot); em(0x50)
-                                if math_s7 >= 0 { emit_load_var(math_s7) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                if math_s7 >= 0 { emit_load_var(math_s7) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86(); em(0x50)
-                                emit_load_var(math_deriv_slot); em(0x50)
-                                if math_h77 >= 0 { emit_load_var(math_h77) } else { emit_imm64(0) }
-                                em(0x59); emit_f64_mul_from_rcx_rax_x86()
-                                em(0x59); emit_f64_add_from_rcx_rax_x86()
-                                emit_store_var(mhr77); EXPR_HSHADOW_77 = mhr77
-                            }
+                            EXPR_HSHADOW_00 = emit_hessian_pair_x86(math_deriv_slot, math_deriv2_slot, math_s0, math_s0, math_h00)
+                            EXPR_HSHADOW_01 = emit_hessian_pair_x86(math_deriv_slot, math_deriv2_slot, math_s0, math_s1, math_h01)
+                            EXPR_HSHADOW_02 = emit_hessian_pair_x86(math_deriv_slot, math_deriv2_slot, math_s0, math_s2, math_h02)
+                            EXPR_HSHADOW_03 = emit_hessian_pair_x86(math_deriv_slot, math_deriv2_slot, math_s0, math_s3, math_h03)
+                            EXPR_HSHADOW_04 = emit_hessian_pair_x86(math_deriv_slot, math_deriv2_slot, math_s0, math_s4, math_h04)
+                            EXPR_HSHADOW_05 = emit_hessian_pair_x86(math_deriv_slot, math_deriv2_slot, math_s0, math_s5, math_h05)
+                            EXPR_HSHADOW_06 = emit_hessian_pair_x86(math_deriv_slot, math_deriv2_slot, math_s0, math_s6, math_h06)
+                            EXPR_HSHADOW_07 = emit_hessian_pair_x86(math_deriv_slot, math_deriv2_slot, math_s0, math_s7, math_h07)
+                            EXPR_HSHADOW_11 = emit_hessian_pair_x86(math_deriv_slot, math_deriv2_slot, math_s1, math_s1, math_h11)
+                            EXPR_HSHADOW_12 = emit_hessian_pair_x86(math_deriv_slot, math_deriv2_slot, math_s1, math_s2, math_h12)
+                            EXPR_HSHADOW_13 = emit_hessian_pair_x86(math_deriv_slot, math_deriv2_slot, math_s1, math_s3, math_h13)
+                            EXPR_HSHADOW_14 = emit_hessian_pair_x86(math_deriv_slot, math_deriv2_slot, math_s1, math_s4, math_h14)
+                            EXPR_HSHADOW_15 = emit_hessian_pair_x86(math_deriv_slot, math_deriv2_slot, math_s1, math_s5, math_h15)
+                            EXPR_HSHADOW_16 = emit_hessian_pair_x86(math_deriv_slot, math_deriv2_slot, math_s1, math_s6, math_h16)
+                            EXPR_HSHADOW_17 = emit_hessian_pair_x86(math_deriv_slot, math_deriv2_slot, math_s1, math_s7, math_h17)
+                            EXPR_HSHADOW_22 = emit_hessian_pair_x86(math_deriv_slot, math_deriv2_slot, math_s2, math_s2, math_h22)
+                            EXPR_HSHADOW_23 = emit_hessian_pair_x86(math_deriv_slot, math_deriv2_slot, math_s2, math_s3, math_h23)
+                            EXPR_HSHADOW_24 = emit_hessian_pair_x86(math_deriv_slot, math_deriv2_slot, math_s2, math_s4, math_h24)
+                            EXPR_HSHADOW_25 = emit_hessian_pair_x86(math_deriv_slot, math_deriv2_slot, math_s2, math_s5, math_h25)
+                            EXPR_HSHADOW_26 = emit_hessian_pair_x86(math_deriv_slot, math_deriv2_slot, math_s2, math_s6, math_h26)
+                            EXPR_HSHADOW_27 = emit_hessian_pair_x86(math_deriv_slot, math_deriv2_slot, math_s2, math_s7, math_h27)
+                            EXPR_HSHADOW_33 = emit_hessian_pair_x86(math_deriv_slot, math_deriv2_slot, math_s3, math_s3, math_h33)
+                            EXPR_HSHADOW_34 = emit_hessian_pair_x86(math_deriv_slot, math_deriv2_slot, math_s3, math_s4, math_h34)
+                            EXPR_HSHADOW_35 = emit_hessian_pair_x86(math_deriv_slot, math_deriv2_slot, math_s3, math_s5, math_h35)
+                            EXPR_HSHADOW_36 = emit_hessian_pair_x86(math_deriv_slot, math_deriv2_slot, math_s3, math_s6, math_h36)
+                            EXPR_HSHADOW_37 = emit_hessian_pair_x86(math_deriv_slot, math_deriv2_slot, math_s3, math_s7, math_h37)
+                            EXPR_HSHADOW_44 = emit_hessian_pair_x86(math_deriv_slot, math_deriv2_slot, math_s4, math_s4, math_h44)
+                            EXPR_HSHADOW_45 = emit_hessian_pair_x86(math_deriv_slot, math_deriv2_slot, math_s4, math_s5, math_h45)
+                            EXPR_HSHADOW_46 = emit_hessian_pair_x86(math_deriv_slot, math_deriv2_slot, math_s4, math_s6, math_h46)
+                            EXPR_HSHADOW_47 = emit_hessian_pair_x86(math_deriv_slot, math_deriv2_slot, math_s4, math_s7, math_h47)
+                            EXPR_HSHADOW_55 = emit_hessian_pair_x86(math_deriv_slot, math_deriv2_slot, math_s5, math_s5, math_h55)
+                            EXPR_HSHADOW_56 = emit_hessian_pair_x86(math_deriv_slot, math_deriv2_slot, math_s5, math_s6, math_h56)
+                            EXPR_HSHADOW_57 = emit_hessian_pair_x86(math_deriv_slot, math_deriv2_slot, math_s5, math_s7, math_h57)
+                            EXPR_HSHADOW_66 = emit_hessian_pair_x86(math_deriv_slot, math_deriv2_slot, math_s6, math_s6, math_h66)
+                            EXPR_HSHADOW_67 = emit_hessian_pair_x86(math_deriv_slot, math_deriv2_slot, math_s6, math_s7, math_h67)
+                            EXPR_HSHADOW_77 = emit_hessian_pair_x86(math_deriv_slot, math_deriv2_slot, math_s7, math_s7, math_h77)
                         }
                         emit_load_var(math_res_slot)  // restore primal result to rax
                     }
@@ -53725,7 +53278,7 @@ fn append_native_prelude() with Mut, Panic, Div {
     append_src_lit("    if d < 0 { d = 0 }\n")
     append_src_lit("    if d > 12 { d = 12 }\n")
     append_src_lit("    var y = x\n")
-    append_src_lit("    if y < 0.0 {\n")
+    append_src_lit("    if y < 0.0 || (y == 0.0 && 1.0 / y < 0.0) {\n")
     append_src_lit("        print_char(45)\n")
     append_src_lit("        y = 0.0 - y\n")
     append_src_lit("    }\n")
