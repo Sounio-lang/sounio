@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from engine_parity_compare import FAILURES, compare
+from engine_parity_compare import FAILURES, compare, partition
 
 
 class ParityComparison(unittest.TestCase):
@@ -70,6 +70,18 @@ class ParityComparison(unittest.TestCase):
         result = subprocess.run(["bash", gate], env=env, timeout=5, capture_output=True)
         self.assertEqual(result.returncode, 1)
         self.assertIn(b"independent compilers", result.stderr)
+
+    def test_scheduling_never_drops_paths_or_reads_body_comments(self):
+        headers = ["", "//@ timeout: 119", "//@ timeout: 120", "//@ timeout: 900",
+                   "\n" * 8 + "//@ timeout: 300"]
+        paths = [self.selection.with_name(str(i)) for i in range(len(headers))]
+        for path, header in zip(paths, headers):
+            path.write_text(header)
+        self.selection.write_text("".join(f"{p}\n" for p in paths))
+        partition(self.selection, self.results, self.baseline)
+        self.assertEqual(self.results.read_text().splitlines(), list(map(str, paths[2:4])))
+        self.assertEqual(self.baseline.read_text().splitlines(),
+                         list(map(str, paths[:2] + paths[4:])))
 
     def test_duplicate_baseline(self):
         self.baseline.write_text("NEITHER\ta\nDIVERGE\ta\n")

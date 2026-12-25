@@ -153,6 +153,9 @@ run_engine() {
         ( ulimit -v 8000000 2>/dev/null || true; timeout "$to" "$lean" "$src" "$elf" ) >/dev/null 2>&1
         crc=$?
     fi
+    if [ "$crc" -ge 124 ]; then
+        echo "[engine-parity] compile $kind rc=$crc $src" >&2
+    fi
     if [ ! -s "$elf" ]; then
         # EXACTLY 124 is timeout(1) reporting that IT killed the compiler.
         # Anything above that is 128+signal -- a crash, not a clock. Using
@@ -164,6 +167,9 @@ run_engine() {
     chmod +x "$elf" 2>/dev/null
     timeout "$to" "$elf" >"$out" 2>/dev/null
     local rc=$?
+    if [ "$rc" -ge 124 ]; then
+        echo "[engine-parity] execute $kind rc=$rc $src" >&2
+    fi
     rm -f "$elf"
     # A crash or timeout is not an output to compare, so neither can be mistaken
     # for agreement -- but they are reported differently. Exactly 124 is the
@@ -288,12 +294,23 @@ echo "[engine-parity] progress: wc -l $WORK/results.tsv   (of $total)"
 echo "[engine-parity] madaros=$MADAROS"
 echo "[engine-parity] lean   =$LEAN"
 
-printf '%s\n' "$sources" \
-    | xargs -P "$JOBS" -I{} "$WORK/parity_one.sh" {} "$MADAROS" "$LEAN" "$WORK" "$TIMEOUT" \
-    > "$WORK/results.tsv" || {
+# Avoid co-scheduling memory-intensive integrations on the hosted runner.
+# Both queues use the same worker, limits and verdicts. Check their union
+# against the original selection below, independently of the partition.
+printf '%s\n' "$sources" | sort > "$WORK/expected.txt" || exit 1
+python3 scripts/ci/engine_parity_compare.py partition "$WORK/expected.txt" \
+    "$WORK/serial" "$WORK/parallel" || exit 1
+for queue in serial parallel; do
+    [ -s "$WORK/$queue" ] || continue
+    workers=$JOBS
+    if [ "$queue" = serial ]; then workers=1; fi
+    echo "[engine-parity] $queue jobs=$workers paths=$(wc -l < "$WORK/$queue")"
+    xargs -P "$workers" -I{} "$WORK/parity_one.sh" {} "$MADAROS" "$LEAN" "$WORK" "$TIMEOUT" \
+        < "$WORK/$queue" >> "$WORK/results.tsv" || {
         echo "[engine-parity] FAIL: parity worker failed" >&2
         exit 1
     }
+done
 
 sort -o "$WORK/results.tsv" "$WORK/results.tsv"
 
@@ -303,7 +320,7 @@ sort -o "$WORK/results.tsv" "$WORK/results.tsv"
 # failure every count below reads 0, observed.txt reads empty, and comm
 # reports "no new divergences"; zero evidence must not read as a clean run
 # (the same contract the v2 suite's result-completeness asserts enforce).
-printf '%s\n' "$sources" | sort > "$WORK/expected.txt"
+
 n_rows=$(grep -c . "$WORK/results.tsv" || true)
 if [ "$n_rows" -ne "$total" ]; then
     echo "[engine-parity] FAIL: incomplete results -- $n_rows of $total programs answered" >&2
@@ -330,5 +347,5 @@ fi
 scope=full
 if [[ -n "$ONLY" ]]; then scope=subset; fi
 if [[ "$UPDATE_BASELINE" = 1 ]]; then scope=retire; fi
-exec python3 scripts/ci/engine_parity_compare.py "$scope" "$WORK/expected.txt" \
+python3 scripts/ci/engine_parity_compare.py "$scope" "$WORK/expected.txt" \
     "$WORK/results.tsv" "$BASELINE"

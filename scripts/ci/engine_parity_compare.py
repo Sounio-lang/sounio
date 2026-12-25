@@ -1,6 +1,8 @@
 """Strict, path-keyed accounting for the two-engine nightly."""
 from pathlib import Path
+import re
 import sys
+from itertools import islice
 
 FAILURES = {"DIVERGE", "MADAROS-ONLY", "LEAN-ONLY", "NEITHER", "TIMEOUT",
             "NONDETERMINISTIC"}
@@ -39,8 +41,22 @@ def compare(expected, results, baseline, scoped=False):
     return fixed, changed, sorted(missing)
 
 
+def partition(selection, serial, parallel):
+    # Scheduling only. The parity deadline remains independent of annotations.
+    with serial.open("w") as single, parallel.open("w") as pool:
+        for name in selection.read_text().splitlines():
+            with open(name, "rb") as source:
+                budgets = (re.match(rb"^//@\s*timeout:\s*(\d+)\b", line)
+                           for line in islice(source, 8))
+                heavy = any(m and int(m[1]) >= 120 for m in budgets)
+            print(name, file=single if heavy else pool)
+
+
 def main():
     scope, selection, results, baseline = sys.argv[1:]
+    if scope == "partition":
+        partition(Path(selection), Path(results), Path(baseline))
+        return 0
     if scope not in ("full", "subset", "retire"):
         raise ValueError("unknown scope")
     fixed, changed, missing = compare(Path(selection), Path(results), Path(baseline),
