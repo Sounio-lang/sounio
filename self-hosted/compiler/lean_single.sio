@@ -6815,6 +6815,7 @@ fn print_scaled_million(v: i64) with IO, Mut, Panic, Div {
 }
 
 fn print_type_label(ty: i64, ty_hash: i64) with IO, Mut, Panic, Div {
+    if ty == 14 { print("i256"); return }
     if ty == 0 {
         if knowledge_hash_is(ty_hash) {
             print("Knowledge<")
@@ -8329,6 +8330,12 @@ fn scan_type(p0: i64) with IO, Mut, Panic, Div {
             return
         }
         if name_is_wide_int_spelling(ns, ne) && st_find(gl_name_hash(ns, ne)) < 0 && en_find(gl_name_hash(ns, ne)) < 0 {
+            if TARGET_ARCH == 0 && TARGET_OS == 0 && src_match(ns, ne - ns, "i256") {
+                SCAN_TY = 14
+                SCAN_TY_HASH = 0
+                SCAN_TY_NEXT = p + 1
+                return
+            }
             tc_wide_int_refused(p)
             SCAN_TY = 0
             SCAN_TY_HASH = 0
@@ -12051,6 +12058,113 @@ fn emit_f128_rhs_widen_if_f64() with IO, Mut, Panic, Div {
     if EXPR_TY == 2 || EXPR_IS_F64 == 1 {
         emit_widen_f64_to_f128_x86()
     }
+}
+
+// Signed i256 scalar values on x86-64 are immutable, four little-endian
+// words. Each expression owns a fresh result and passes its address in
+// one normal argument slot. No conversion through floating point.
+fn emit_i256_from_i64(unsigned: i64) with Mut, Panic, Div {
+    em(0x50)
+    emit_arena_alloc_x86(32)
+    em(0x59)
+    em(0x48); em(0x89); em(0x08) // mov [rax],rcx
+    if unsigned != 0 {
+        em(0x31); em(0xc9)
+    } else {
+        em(0x48); em(0xc1); em(0xf9); em(63)
+    }
+    var i: i64 = 8
+    while i < 32 {
+        em(0x48); em(0x89); em(0x48); em(i)
+        i = i + 8
+    }
+}
+
+// lhs saved on stack, rhs in rax. rsi/rdi are the operands, r8 the result.
+fn emit_i256_arithmetic(op_tok: i64, op: i64) with IO, Mut, Panic, Div {
+    if EXPR_TY != 14 || (op != 17 && op != 18 && op != 19) {
+        tc_error_hard(op_tok, "expected i256 operands for addition, subtraction or multiplication")
+        em(0x59)
+        return
+    }
+    em(0x50)
+    emit_arena_alloc_x86(32)
+    em(0x49); em(0x89); em(0xc0)
+    em(0x5f); em(0x5e)
+    var i: i64 = 0
+    if op == 19 {
+        // Each partial product contributes its low and high words and
+        // propagates carry through the remaining words modulo 2^256.
+        em(0x31); em(0xc9)
+        while i < 32 {
+            em(0x49); em(0x89); em(0x48); em(i)
+            i = i + 8
+        }
+        i = 0
+        while i < 32 {
+            var j: i64 = 0
+            while i + j < 32 {
+                em(0x48); em(0x8b); em(0x46); em(i)
+                em(0x48); em(0xf7); em(0x67); em(j) // mul [rdi+j]
+                em(0x49); em(0x01); em(0x40); em(i + j)
+                if i + j < 24 {
+                    em(0x49); em(0x11); em(0x50); em(i + j + 8)
+                }
+                var k = i + j + 16
+                while k < 32 {
+                    em(0x49); em(0x11); em(0x48); em(k)
+                    k = k + 8
+                }
+                j = j + 8
+            }
+            i = i + 8
+        }
+    } else {
+        while i < 32 {
+            em(0x48); em(0x8b); em(0x46); em(i)
+            em(0x48)
+            if op == 17 {
+                if i == 0 { em(0x03) } else { em(0x13) }
+            } else {
+                if i == 0 { em(0x2b) } else { em(0x1b) }
+            }
+            em(0x47); em(i)
+            em(0x49); em(0x89); em(0x40); em(i)
+            i = i + 8
+        }
+    }
+    em(0x4c); em(0x89); em(0xc0)
+    EXPR_TY = 14; EXPR_TY_HASH = 0; EXPR_IS_F64 = 0
+}
+
+fn emit_i256_compare(op_tok: i64, op: i64) with IO, Mut, Panic, Div {
+    if EXPR_TY != 14 { tc_error_hard(op_tok, "comparison requires two i256 operands") }
+    em(0x48); em(0x89); em(0xc7)
+    em(0x5e)
+    // Implement > and <= by reversing operands before signed subtraction.
+    if op == 24 || op == 25 { em(0x48); em(0x87); em(0xfe) }
+    em(0x31); em(0xc9)
+    var i: i64 = 0
+    while i < 32 {
+        em(0x48); em(0x8b); em(0x46); em(i)
+        if op == 21 || op == 22 {
+            em(0x48); em(0x33); em(0x47); em(i)
+            em(0x48); em(0x09); em(0xc1)
+        } else {
+            em(0x48)
+            if i == 0 { em(0x2b) } else { em(0x1b) }
+            em(0x47); em(i)
+        }
+        i = i + 8
+    }
+    em(0x0f)
+    if op == 21 { em(0x94) }
+    else if op == 22 { em(0x95) }
+    else if op == 23 || op == 24 { em(0x9c) }
+    else { em(0x9d) }
+    em(0xc0)
+    em(0x0f); em(0xb6); em(0xc0)
+    EXPR_TY = 4; EXPR_TY_HASH = 0; EXPR_IS_F64 = 0
 }
 
 fn emit_f128_binop_x86(op: i64, lhs_lo: i64, lhs_hi: i64) with Mut, Panic, Div {
@@ -18289,6 +18403,7 @@ fn fmt_skip_to_call_close(tok: i64) with Mut, Panic {
 // Print the value compile_or just left in rax/xmm0, as println does, without
 // the newline.
 fn fmt_emit_value_x86(name_tok: i64) with IO, Mut, Panic, Div {
+    if EXPR_TY == 14 { tc_error_hard(name_tok, "printing i256 requires an explicit conversion") }
     if EXPR_TY == 13 {
         tc_error_hard(name_tok, "printing f128 is not implemented; print `x as f64`")
     }
@@ -20166,6 +20281,7 @@ fn compile_primary() with IO, Mut, Panic, Div {
                     fmt_skip_to_call_close(EP - 1)
                 } else {
                     compile_or()
+                    if EXPR_TY == 14 { tc_error_hard(name_tok, "printing i256 requires an explicit conversion") }
                     if EXPR_TY == 13 {
                         tc_error_hard(name_tok, "printing f128 is not implemented; print `x as f64`")
                     }
@@ -20205,6 +20321,7 @@ fn compile_primary() with IO, Mut, Panic, Div {
                     emit_print_nl()
                 } else {
                     compile_or()
+                    if EXPR_TY == 14 { tc_error_hard(name_tok, "printing i256 requires an explicit conversion") }
                     if EXPR_TY == 13 {
                         tc_error_hard(name_tok, "printing f128 is not implemented; print `x as f64`")
                     }
@@ -20245,6 +20362,7 @@ fn compile_primary() with IO, Mut, Panic, Div {
             if fn_find(ns, ne) < 0 && src_match(ns, ne - ns, "print_int") {
                 EP = EP + 1; compile_or()
                 builtin_one_arg_refuse_rest(name_tok)
+                if EXPR_TY == 14 { tc_error_hard(name_tok, "printing i256 requires an explicit conversion") }
                 // Observation boundary: printing Unobserved<T> is IO that collapses uncertainty
                 if ty_is_unobserved(EXPR_TY) && (FN_EFFECTS[CURRENT_FN as usize] & 64) == 0 {
                     tc_observe_boundary(name_tok, "cannot print Unobserved<T> — IO collapses uncertainty")
@@ -20260,6 +20378,7 @@ fn compile_primary() with IO, Mut, Panic, Div {
             if fn_find(ns, ne) < 0 && src_match(ns, ne - ns, "print_f64") {
                 EP = EP + 1; compile_or()
                 builtin_one_arg_refuse_rest(name_tok)
+                if EXPR_TY == 14 { tc_error_hard(name_tok, "printing i256 requires an explicit conversion") }
                 // Observation boundary: printing Unobserved<T> is IO that collapses uncertainty
                 if ty_is_unobserved(EXPR_TY) && (FN_EFFECTS[CURRENT_FN as usize] & 64) == 0 {
                     tc_observe_boundary(name_tok, "cannot print Unobserved<T> — IO collapses uncertainty")
@@ -24794,6 +24913,19 @@ fn compile_postfix_tail() with IO, Mut, Panic, Div {
                     tc_arity_error(tp, "incompatible unit dimensions")
                 }
             }
+            if cast_ty == 14 || src_ty == 14 {
+                if cast_ty == 14 && src_ty == 1 && src_is_f64 == 0 {
+                    emit_i256_from_i64(expr_unsigned_now())
+                } else if cast_ty == 1 && src_ty == 14 && (src_match(tns, tne - tns, "i64") || src_match(tns, tne - tns, "u64")) {
+                    em(0x48); em(0x8b); em(0x00)
+                } else if cast_ty != src_ty {
+                    tc_error_hard(tp, "unsupported i256 conversion")
+                }
+                EXPR_TY = cast_ty; EXPR_TY_HASH = 0; EXPR_IS_F64 = 0
+                expr_mark_unsigned(tok_is_unsigned_int_name(tp))
+                EP = SCAN_TY_NEXT
+                continue
+            }
             if src_ty == 13 || cast_ty == 13 {
                 if src_ty == 13 && cast_ty == 13 {
                     // identity
@@ -26365,6 +26497,13 @@ fn compile_multiplicative() with IO, Mut, Panic, Div {
         let mul_left_lit = if mul_lstart >= 0 { operand_is_int_literal(mul_lstart, op_tok) } else { 0 }
         mul_lstart = -1
         EP = EP + 1
+        if EXPR_TY == 14 {
+            em(0x50)
+            compile_postfix()
+            emit_i256_arithmetic(op_tok, op)
+            lhs_end_line = TL[(EP - 1) as usize]
+            continue
+        }
         let rhs_start = EP
         var rhs_const_known: i64 = 0
         var rhs_const_val: i64 = 0
@@ -28029,6 +28168,12 @@ fn compile_additive() with IO, Mut, Panic, Div {
         let op = TK[EP as usize]
         let add_left_uns = expr_unsigned_now()
         EP = EP + 1
+        if EXPR_TY == 14 {
+            em(0x50)
+            compile_multiplicative()
+            emit_i256_arithmetic(op_tok, op)
+            continue
+        }
         // Array/string concatenation: ++ operator
         if op == 74 {
             let left_ty_pp = EXPR_TY
@@ -29157,6 +29302,12 @@ fn compile_comparison() with IO, Mut, Panic, Div {
         let left_raw_ty = EXPR_TY
         let left_raw_hash = EXPR_TY_HASH
         EP = EP + 1
+        if left_raw_ty == 14 {
+            em(0x50)
+            compile_bitor()
+            emit_i256_compare(op_tok, op)
+            return
+        }
         if left_raw_ty == 13 {
             let lhs_lo_c = NEXT_SLOT
             NEXT_SLOT = NEXT_SLOT + 1
