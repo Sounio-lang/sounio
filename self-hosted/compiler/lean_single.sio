@@ -1200,7 +1200,7 @@ fn ty_slot_count(ty: i64, ty_hash: i64) -> i64 with Panic, Div, Mut {
     if type_is_option_inline(ty, ty_hash) { return 2 }
     if ty == 11 { return 1 }
     if ty == 13 { return 2 }
-    if knowledge_hash_is(ty_hash) { return 3 }
+    if knowledge_hash_is(ty_hash) { if IV_ACTIVE { return 9 }; return 3 }
     return 1
 }
 
@@ -4708,16 +4708,34 @@ fn unobserved_hash_inner_hash(h: i64) -> i64 with Panic, Div, Mut {
     return (h - unobserved_hash_base()) / 4096
 }
 
-fn knowledge_hash_make_mode(inner_ty: i64, inner_hash: i64, meta_mode: i64, eps_scaled: i64) -> i64 {
+// A name hash occupies 37 bits. Intern it before packing the 27 bits
+// of scalar, precision and provenance metadata into a signed word.
+var KNOW_INNER: [i64; 65536] = [0; 65536]
+var KNOW_INNER_N: i64 = 0
+
+fn knowledge_inner_id(h: i64) -> i64 with Panic, Mut {
+    if h == 0 { return 0 }
+    var i: i64 = 1
+    while i <= KNOW_INNER_N {
+        if KNOW_INNER[i as usize] == h { return i }
+        i = i + 1
+    }
+    if i >= 65536 { panic("Knowledge inner type table exhausted") }
+    KNOW_INNER[i as usize] = h
+    KNOW_INNER_N = i
+    i
+}
+
+fn knowledge_hash_make_mode(inner_ty: i64, inner_hash: i64, meta_mode: i64, eps_scaled: i64) -> i64 with Panic, Mut {
     let eps_code =
         if eps_scaled < -1 { 0 }
         else { if eps_scaled >= 0 { eps_scaled + 2 } else { 1 } }
     let packed_ty = inner_ty + meta_mode * 16
-    let packed = eps_code + (packed_ty * 1048576) + (inner_hash * 134217728)
+    let packed = eps_code + (packed_ty * 1048576) + (knowledge_inner_id(inner_hash) * 134217728)
     return 0 - packed
 }
 
-fn knowledge_hash_make(inner_ty: i64, inner_hash: i64, eps_scaled: i64) -> i64 {
+fn knowledge_hash_make(inner_ty: i64, inner_hash: i64, eps_scaled: i64) -> i64 with Panic, Mut {
     return knowledge_hash_make_mode(inner_ty, inner_hash, 0, eps_scaled)
 }
 
@@ -4733,7 +4751,7 @@ fn knowledge_hash_meta_mode(h: i64) -> i64 with Panic, Mut {
 
 fn knowledge_hash_inner_hash(h: i64) -> i64 with Panic, Mut {
     let packed = 0 - h
-    return packed / 134217728
+    return KNOW_INNER[(packed / 134217728) as usize]
 }
 
 // Bit 26 is orthogonal to confidence and the underlying scalar type.
@@ -4745,6 +4763,7 @@ fn knowledge_trusted(h: i64) -> bool with Panic, Mut {
 fn knowledge_hash_eps(h: i64) -> i64 with Panic, Mut {
     let packed = 0 - h
     let eps_code = packed % 1048576
+    if eps_code == 1048575 { return 0 } // exact with released Knightian trace
     if eps_code == 0 { return -2 }
     if eps_code == 1 { return -1 }
     return eps_code - 2
@@ -5270,7 +5289,7 @@ fn type_is_aggregate(ty: i64, ty_hash: i64) -> bool with Panic, Div, Mut {
 }
 
 fn struct_like_nslots(ty_hash: i64) -> i64 with Panic, Div, Mut {
-    if knowledge_hash_is(ty_hash) { return 3 }
+    if knowledge_hash_is(ty_hash) { if IV_ACTIVE { return 9 }; return 3 }
     // Size-hint sentinel: 1000000007 + nslots, set after .0 tuple field access
     if ty_hash >= 1000000007 && ty_hash < 1000001007 { return ty_hash - 1000000007 }
     let si = st_find(ty_hash)
@@ -5324,8 +5343,8 @@ fn ty_eq(k1: i64, h1: i64, k2: i64, h2: i64) -> bool with Panic, Div, Mut {
             let req_eps = knowledge_hash_eps(h1)
             let got_eps = knowledge_hash_eps(h2)
             if req_mode == 3 {
-                if got_mode == 3 { return true }
-                return got_mode == 0 && got_eps < 0
+                // A bottom requirement imposes no precision bound.
+                return true
             }
             if req_mode == 2 {
                 if got_mode == 3 { return false }
@@ -5401,7 +5420,7 @@ fn ret_agg_nslots(ty: i64, ty_hash: i64) -> i64 with Panic, Div, Mut {
     if type_is_option_inline(ty, ty_hash) { return 2 }
     // Knowledge types use negative hashes, but only for type 0 (unresolved Knowledge)
     // or type 6 (struct-like). NOT for enums (ty==7) or scalars.
-    if knowledge_hash_is(ty_hash) && ty != 7 && ty != 1 && ty != 4 { return 3 }
+    if knowledge_hash_is(ty_hash) && ty != 7 && ty != 1 && ty != 4 { if IV_ACTIVE { return 9 }; return 3 }
     if ty == 0 && ty_hash != 0 {
         let fwd_si = st_find(ty_hash)
         if fwd_si >= 0 { return st_total_size(fwd_si) / 8 }
@@ -8750,7 +8769,7 @@ fn scan_type(p0: i64) with IO, Mut, Panic, Div {
             while TK[p as usize] == 28 {
                 p = p + 1
                 let meta_start = p
-                if TK[p as usize] == 3 && src_match(TS[p as usize], TE[p as usize] - TS[p as usize], "epsilon") {
+                if (token_is_ident_text(p, "epsilon") || tok_is_unicode_epsilon(p)) && TK[(p + 1) as usize] == 23 {
                     if saw_eps_meta != 0 { invalid_eps = 1 }
                     saw_eps_meta = 1
                     p = p + 1
@@ -8767,7 +8786,7 @@ fn scan_type(p0: i64) with IO, Mut, Panic, Div {
                         invalid_eps = 1
                         p = skip_type_meta_item(meta_start, close_tk)
                     }
-                } else if tok_is_unicode_epsilon(p) {
+                } else if tok_is_unicode_epsilon(p) || token_is_ident_text(p, "epsilon") {
                     if saw_eps_meta != 0 { invalid_eps = 1 }
                     saw_eps_meta = 1
                     p = p + 1
@@ -15539,6 +15558,7 @@ fn emit_min_positive_f64_bits_x86() with Mut {
 // by scripts/ci/correlated_effect_gate.sh against Madaros specifically -- it
 // is `//@ ignore`d out of the general suite this engine's checker runs under.
 fn tc_check_correlated_same_slot(op_tok: i64, left_var_idx: i64, right_var_idx: i64, left_hash: i64, right_hash: i64) with IO, Mut, Panic, Div {
+    if IV_ACTIVE && knowledge_hash_is(left_hash) && knowledge_hash_meta_mode(left_hash) == 3 { return }
     if !(knowledge_hash_is(left_hash) || knowledge_hash_is(right_hash)) {
         return
     }
@@ -15630,6 +15650,293 @@ fn knowledge_tangent_x86(op: i64, lhs: i64, rhs: i64, x: i64, y: i64, result: i6
     fsh_stamp(result)
 }
 
+// Knightian bounds travel with values in bundles using knight(). The first
+// three words retain the ordinary Knowledge layout. Words 3..8 hold low,
+// high, identity, integral multiplier and the original two endpoints.
+var IV_ACTIVE: bool = false
+var IV_START: i64 = 0
+var IV_N: i64 = 0
+var IV_NAME: [i64; 4096] = [0; 4096]
+var IV_LO: [i64; 4096] = [0; 4096]
+var IV_HI: [i64; 4096] = [0; 4096]
+var IV_FORM_N: i64 = 0
+var IV_ID: [i64; 8192] = [0; 8192]
+var IV_COEF: [i64; 8192] = [0; 8192]
+
+fn iv_alloc() -> i64 with Mut {
+    if IV_ACTIVE { NEXT_SLOT = NEXT_SLOT + 6 }
+    let base = NEXT_SLOT
+    NEXT_SLOT = NEXT_SLOT + 3
+    base
+}
+
+fn iv_point(base: i64) with Mut {
+    if !IV_ACTIVE { return }
+    emit_load_var(base + 2)
+    emit_store_var(base - 1); emit_store_var(base - 2)
+    emit_store_var(base - 5); emit_store_var(base - 6)
+    emit_imm64(0)
+    emit_store_var(base - 3); emit_store_var(base - 4)
+}
+
+fn iv_push_address(slot: i64) with Mut {
+    em(0x48); em(0x8d); em(0x85); em32(0 - slot * 8)
+    em(0x50)
+}
+
+fn iv_push_operand(slot: i64, ty: i64, hash: i64, tok: i64) with IO, Mut, Panic, Div {
+    if knowledge_hash_is(hash) {
+        emit_load_var(slot)
+        em(0x50)
+    } else {
+        let base = iv_alloc()
+        emit_load_operand_value_x86(slot, ty, hash, tok)
+        emit_store_var(base + 2)
+        iv_point(base)
+        iv_push_address(base + 2)
+    }
+}
+
+// The bottom mode has no numeric epsilon. Its payload indexes the static
+// proof of a single named affine term. Unsupported forms remain bottom.
+fn iv_form(id: i64, c: i64) -> i64 with Mut, Panic {
+    if id <= 0 || IV_FORM_N >= 8190 || c < -1000000000000 || c > 1000000000000 {
+        return knowledge_hash_make_mode(2, 0, 3, -1)
+    }
+    IV_FORM_N = IV_FORM_N + 1
+    IV_ID[IV_FORM_N as usize] = id
+    IV_COEF[IV_FORM_N as usize] = c
+    knowledge_hash_make_mode(2, 0, 3, IV_FORM_N)
+}
+
+fn iv_term(h: i64) -> i64 with Mut, Panic {
+    if !knowledge_hash_is(h) || knowledge_hash_meta_mode(h) != 3 { return 0 }
+    let t = knowledge_hash_eps(h)
+    if t <= 0 || t > IV_FORM_N { return 0 }
+    t
+}
+
+// Parse the source digits, never the rounded token mantissa or exponent.
+fn iv_decimal(t: i64) -> i64 with Panic, Mut {
+    var i = TS[t as usize]
+    var n: i64 = 0
+    var frac: i64 = -1
+    while i < TE[t as usize] {
+        let ch = sb(i)
+        if ch == 46 && frac < 0 { frac = 0 }
+        else if ch >= 48 && ch <= 57 {
+            n = n * 10 + ch - 48
+            if frac >= 0 { frac = frac + 1 }
+            if frac > 6 || n > 1000000000000 { return -1 }
+        } else { return -1 }
+        i = i + 1
+    }
+    if frac < 0 { return -1 }
+    while frac < 6 {
+        n = n * 10
+        if n > 1000000000000 { return -1 }
+        frac = frac + 1
+    }
+    n
+}
+
+fn iv_binary(tok: i64, op: i64, lhs: i64, lt: i64, lh: i64, rhs: i64, rt: i64, rh: i64, dst: i64, fallback: i64) -> i64 with IO, Mut, Panic, Div {
+    if !IV_ACTIVE { return fallback }
+    let a = iv_term(lh)
+    let b = iv_term(rh)
+    var hash = fallback
+    if (knowledge_hash_is(lh) && knowledge_hash_meta_mode(lh) == 3)
+        || (knowledge_hash_is(rh) && knowledge_hash_meta_mode(rh) == 3) {
+        hash = knowledge_hash_make_mode(2, 0, 3, -1)
+    }
+    var zero = false
+    if (op == 17 || op == 18) && a > 0 && b > 0 && IV_ID[a as usize] == IV_ID[b as usize] {
+        let ca = IV_COEF[a as usize]
+        let cb = IV_COEF[b as usize]
+        let c = if op == 17 { ca + cb } else { ca - cb }
+        if c == 0 { zero = true } else { hash = iv_form(IV_ID[a as usize], c) }
+    }
+    // Only a syntactically isolated literal can certify a zero factor.
+    // Bound the exact decimal grid before multiplying. No binary64 test.
+    if op == 19 && tok >= 2 && lt == 2 && knowledge_hash_is(rh) && knowledge_hash_meta_mode(rh) == 3
+        && TK[(tok - 1) as usize] == 53
+        && (TK[(tok - 2) as usize] == 16 || TK[(tok - 2) as usize] == 6 || TK[(tok - 2) as usize] == 17 || TK[(tok - 2) as usize] == 18) {
+        let scale = iv_decimal(tok - 1)
+        if scale == 0 { zero = true }
+        else if scale > 0 && b > 0 && IV_COEF[b as usize] == 1000000 {
+            hash = iv_form(IV_ID[b as usize], scale)
+        }
+    }
+    if zero {
+        emit_imm64(0)
+        emit_store_var(dst + 2)
+        emit_store_var(dst + 1)
+        iv_point(dst)
+        // Reserve the top code outside [0, 1000000] for a released source.
+        return knowledge_hash_make(2, 0, 1048573)
+    }
+    iv_push_address(dst + 2)
+    iv_push_operand(lhs, lt, lh, tok)
+    iv_push_operand(rhs, rt, rh, tok)
+    emit_imm64(op); em(0x50)
+    emit_direct_fn_call_x86(fn_find_lit("__iv_interval"), 4)
+    hash
+}
+
+fn iv_bound() -> i64 with IO, Mut, Panic, Div {
+    let neg = TK[EP as usize] == 18
+    if neg { EP = EP + 1 }
+    if TK[EP as usize] != 53 {
+        tc_coded_error(EP, 314, "knight requires constant binary64 bounds")
+        return 0
+    }
+    flt_fill_bits_tok(EP)
+    let bits = FLT_BITS
+    if FLT_BITS_OK != 1 || bits >= 9218868437227405312 { tc_coded_error(EP, 314, "invalid Knightian bound") }
+    EP = EP + 1
+    if neg && bits != 0 { return bits | (1 << 63) }
+    bits
+}
+
+fn compile_knight_x86(tok: i64) with IO, Mut, Panic, Div {
+    EP = EP + 1
+    let name = EP
+    if TK[EP as usize] != 5 || TK[(EP + 1) as usize] != 28 { tc_coded_error(tok, 314, "knight requires a literal name"); return }
+    EP = EP + 2
+    let lo = iv_bound()
+    if TK[EP as usize] != 28 { tc_coded_error(tok, 314, "missing upper bound"); return }
+    EP = EP + 1
+    let hi = iv_bound()
+    if (lo >= 0 && (hi < 0 || lo > hi)) || (lo < 0 && hi < 0 && lo < hi) {
+        tc_coded_error(tok, 314, "reversed Knightian bounds")
+    }
+    if TK[EP as usize] != 28 || !token_is_ident_text(EP + 1, "identity") || TK[(EP + 2) as usize] != 43 {
+        tc_coded_error(tok, 335, "knight requires identity"); return
+    }
+    EP = EP + 3
+    var id: i64 = 0
+    if token_is_ident_text(EP, "quantity") {
+        var i: i64 = 1
+        while i <= IV_N {
+            if tok_text_same(IV_NAME[i as usize], name) {
+                if IV_LO[i as usize] != lo || IV_HI[i as usize] != hi { tc_coded_error(tok, 314, "conflicting bounds for named quantity") }
+                id = i
+            }
+            i = i + 1
+        }
+        if id == 0 {
+            if IV_N >= 4095 { tc_error_hard(tok, "too many Knightian sources"); return }
+            IV_N = IV_N + 1
+            id = IV_N
+            IV_NAME[id as usize] = name
+            IV_LO[id as usize] = lo
+            IV_HI[id as usize] = hi
+        }
+        EP = EP + 1
+    } else if token_is_ident_text(EP, "occurrence") && TK[(EP + 1) as usize] == 6 && token_is_ident_text(EP + 2, "author")
+        && TK[(EP + 3) as usize] == 6 && TK[(EP + 4) as usize] == 5 && TK[(EP + 5) as usize] == 7 && TK[(EP + 6) as usize] == 7 {
+        EP = EP + 7
+    } else { tc_coded_error(tok, 337, "expected quantity or occurrence(author(label))"); return }
+    if TK[EP as usize] != 7 { tc_error_hard(tok, "unexpected knight argument"); return }
+    EP = EP + 1
+    let base = iv_alloc()
+    emit_imm64(lo); emit_store_var(base - 1); emit_store_var(base - 5)
+    emit_imm64(hi); emit_store_var(base - 2); emit_store_var(base - 6)
+    if id == 0 { emit_direct_fn_call_x86(fn_find_lit("__iv_fresh"), 0) } else { emit_imm64(id) }
+    emit_store_var(base - 3)
+    emit_imm64(1); emit_store_var(base - 4)
+    emit_imm64(0); emit_store_var(base); emit_store_var(base + 1)
+    emit_imm64(lo); em(0x50); emit_imm64(4602678819172646912); em(0x59); emit_f64_mul_from_rcx_rax_x86()
+    em(0x50)
+    emit_imm64(hi); em(0x50); emit_imm64(4602678819172646912); em(0x59); emit_f64_mul_from_rcx_rax_x86()
+    em(0x59); emit_f64_add_from_rcx_rax_x86()
+    emit_store_var(base + 2)
+    em(0x48); em(0x8d); em(0x85); em32(0 - (base + 2) * 8)
+    expr_clear_derivative_shadows()
+    EXPR_TY = 0
+    EXPR_TY_HASH = iv_form(id, 1000000)
+    EXPR_IS_F64 = 0
+}
+
+fn append_iv_runtime() with Mut, Panic, Div {
+    append_src_lit("var __iv_serial: i64 = 0\n")
+    append_src_lit("fn __iv_fresh() -> i64 with Mut {\n")
+    append_src_lit("    __iv_serial = __iv_serial - 1\n")
+    append_src_lit("    __iv_serial\n")
+    append_src_lit("}\n")
+    append_src_lit("fn __iv_interval(out: *mut i64, a: *mut i64, b: *mut i64, op: i64) -> i64 with Mut, Panic, Div {\n")
+    append_src_lit("    let al = bits_to_f64(read_i64(a, 3))\n")
+    append_src_lit("    let ah = bits_to_f64(read_i64(a, 4))\n")
+    append_src_lit("    let bl = bits_to_f64(read_i64(b, 3))\n")
+    append_src_lit("    let bh = bits_to_f64(read_i64(b, 4))\n")
+    append_src_lit("    let ai = read_i64(a, 5)\n")
+    append_src_lit("    let bi = read_i64(b, 5)\n")
+    append_src_lit("    let ac = read_i64(a, 6)\n")
+    append_src_lit("    let bc = read_i64(b, 6)\n")
+    append_src_lit("    var lo = 0.0\n")
+    append_src_lit("    var hi = 0.0\n")
+    append_src_lit("    var id = 0\n")
+    append_src_lit("    var k = 1\n")
+    append_src_lit("    let inf = bits_to_f64(0x7ff0000000000000)\n")
+    append_src_lit("    if op == 17 || op == 18 {\n")
+    append_src_lit("        if ai != 0 && ai == bi && ac >= -1000000 && ac <= 1000000 && bc >= -1000000 && bc <= 1000000 {\n")
+    append_src_lit("            id = ai\n")
+    append_src_lit("            k = if op == 17 { ac + bc } else { ac - bc }\n")
+    append_src_lit("        } else if op == 17 {\n")
+    append_src_lit("            lo = __iv_down(al + bl)\n")
+    append_src_lit("            hi = __iv_up(ah + bh)\n")
+    append_src_lit("        } else {\n")
+    append_src_lit("            lo = __iv_down(al - bh)\n")
+    append_src_lit("            hi = __iv_up(ah - bl)\n")
+    append_src_lit("        }\n")
+    append_src_lit("    } else if op == 20 && bl <= 0.0 && bh >= 0.0 {\n")
+    append_src_lit("        lo = 0.0 - inf\n")
+    append_src_lit("        hi = inf\n")
+    append_src_lit("    } else if op == 19 && ai != 0 && bi == 0 && bl == bh && bl >= -1000000.0 && bl <= 1000000.0 && (bl a")
+    append_src_lit("s i64) as f64 == bl && ac >= -1000000 && ac <= 1000000 {\n")
+    append_src_lit("        id = ai\n")
+    append_src_lit("        k = ac * (bl as i64)\n")
+    append_src_lit("    } else {\n")
+    append_src_lit("        lo = inf\n")
+    append_src_lit("        hi = 0.0 - inf\n")
+    append_src_lit("        var j = 0\n")
+    append_src_lit("        while j < 4 {\n")
+    append_src_lit("            let x = if j < 2 { al } else { ah }\n")
+    append_src_lit("            let y = if j % 2 == 0 { bl } else { bh }\n")
+    append_src_lit("            let l = if op == 19 { __iv_down(x * y) } else { __iv_down(x / y) }\n")
+    append_src_lit("            let h = if op == 19 { __iv_up(x * y) } else { __iv_up(x / y) }\n")
+    append_src_lit("            if l < lo { lo = l }\n")
+    append_src_lit("            if h > hi { hi = h }\n")
+    append_src_lit("            if l != l || h != h { lo = 0.0 - inf; hi = inf }\n")
+    append_src_lit("            j = j + 1\n")
+    append_src_lit("        }\n")
+    append_src_lit("    }\n")
+    append_src_lit("    if id != 0 {\n")
+    append_src_lit("        let x = bits_to_f64(read_i64(a, 7))\n")
+    append_src_lit("        let y = bits_to_f64(read_i64(a, 8))\n")
+    append_src_lit("        if k > 0 {\n")
+    append_src_lit("            lo = __iv_down(x * (k as f64))\n")
+    append_src_lit("            hi = __iv_up(y * (k as f64))\n")
+    append_src_lit("        } else if k < 0 {\n")
+    append_src_lit("            lo = __iv_down(y * (k as f64))\n")
+    append_src_lit("            hi = __iv_up(x * (k as f64))\n")
+    append_src_lit("        }\n")
+    append_src_lit("        write_i64(out, 7, f64_to_bits(x))\n")
+    append_src_lit("        write_i64(out, 8, f64_to_bits(y))\n")
+    append_src_lit("    } else {\n")
+    append_src_lit("        if lo != lo || hi != hi { lo = 0.0 - inf; hi = inf }\n")
+    append_src_lit("        id = __iv_fresh()\n")
+    append_src_lit("        write_i64(out, 7, f64_to_bits(lo))\n")
+    append_src_lit("        write_i64(out, 8, f64_to_bits(hi))\n")
+    append_src_lit("    }\n")
+    append_src_lit("    write_i64(out, 3, f64_to_bits(lo))\n")
+    append_src_lit("    write_i64(out, 4, f64_to_bits(hi))\n")
+    append_src_lit("    write_i64(out, 5, id)\n")
+    append_src_lit("    write_i64(out, 6, k)\n")
+    append_src_lit("    0\n")
+    append_src_lit("}\n")
+}
+
 fn compile_knowledge_addsub_x86(op_tok: i64, op: i64, left_ty: i64, left_hash: i64, right_ty: i64, right_hash: i64, lhs_region: i64, rhs_region: i64) with IO, Mut, Panic, Div {
     let rhs_slot = NEXT_SLOT
     NEXT_SLOT = NEXT_SLOT + 1
@@ -15638,8 +15945,7 @@ fn compile_knowledge_addsub_x86(op_tok: i64, op: i64, left_ty: i64, left_hash: i
     NEXT_SLOT = NEXT_SLOT + 1
     em(0x58)
     emit_store_var(lhs_slot)
-    let base_slot = NEXT_SLOT
-    NEXT_SLOT = NEXT_SLOT + 3
+    let base_slot = iv_alloc()
 
     emit_load_operand_value_x86(lhs_slot, left_ty, left_hash, op_tok)
     em(0x50)
@@ -15672,11 +15978,13 @@ fn compile_knowledge_addsub_x86(op_tok: i64, op: i64, left_ty: i64, left_hash: i
         emit_store_var(y)
         knowledge_tangent_x86(op, lhs_region, rhs_region, x, y, base_slot + 2)
     }
+    let kh = knowledge_binary_result_hash(op, left_ty, left_hash, right_ty, right_hash)
+    let result_hash = iv_binary(op_tok, op, lhs_slot, left_ty, left_hash, rhs_slot, right_ty, right_hash, base_slot, kh)
     em(0x48); em(0x8d); em(0x85)
     em32(0 - (base_slot + 2) * 8)
     EXPR_IS_F64 = 0
     EXPR_TY = 0
-    EXPR_TY_HASH = knowledge_binary_result_hash(op, left_ty, left_hash, right_ty, right_hash)
+    EXPR_TY_HASH = result_hash
 }
 
 fn compile_knowledge_muldiv_x86(op_tok: i64, op: i64, left_ty: i64, left_hash: i64, right_ty: i64, right_hash: i64, lhs_region: i64, rhs_region: i64) with IO, Mut, Panic, Div {
@@ -15687,8 +15995,7 @@ fn compile_knowledge_muldiv_x86(op_tok: i64, op: i64, left_ty: i64, left_hash: i
     NEXT_SLOT = NEXT_SLOT + 1
     em(0x58)
     emit_store_var(lhs_slot)
-    let base_slot = NEXT_SLOT
-    NEXT_SLOT = NEXT_SLOT + 3
+    let base_slot = iv_alloc()
 
     emit_load_operand_value_x86(lhs_slot, left_ty, left_hash, op_tok)
     em(0x50)
@@ -15782,11 +16089,13 @@ fn compile_knowledge_muldiv_x86(op_tok: i64, op: i64, left_ty: i64, left_hash: i
         emit_store_var(y)
         knowledge_tangent_x86(op, lhs_region, rhs_region, x, y, base_slot + 2)
     }
+    let kh = knowledge_binary_result_hash(op, left_ty, left_hash, right_ty, right_hash)
+    let result_hash = iv_binary(op_tok, op, lhs_slot, left_ty, left_hash, rhs_slot, right_ty, right_hash, base_slot, kh)
     em(0x48); em(0x8d); em(0x85)
     em32(0 - (base_slot + 2) * 8)
     EXPR_IS_F64 = 0
     EXPR_TY = 0
-    EXPR_TY_HASH = knowledge_binary_result_hash(op, left_ty, left_hash, right_ty, right_hash)
+    EXPR_TY_HASH = result_hash
 }
 
 // ─── aarch64 twins: Knowledge<T> arithmetic (issue: a64 had none of this at
@@ -17286,6 +17595,14 @@ var LAST_EXPR_IS_LINEAR: i64 = 0
 var LAST_EXPR_IS_AFFINE: i64 = 0
 // Track VAR index of last struct identifier loaded (-1 if not applicable)
 var LAST_EXPR_VAR_IDX: i64 = -1
+var LAST_K_FIELD: i64 = -1
+
+// A projection names a slot inside the owner. Preserve the owner index
+// separately for the borrow checker and use the offset for identity only.
+fn knowledge_place() -> i64 with Mut {
+    if LAST_K_FIELD < 0 || LAST_EXPR_VAR_IDX < 0 { return LAST_EXPR_VAR_IDX }
+    return 1048576 + LAST_K_FIELD * 1048576 + LAST_EXPR_VAR_IDX
+}
 // For a Seq method receiver that is a struct FIELD (e.g. obj.items.push(v)): a
 // stack slot holding the ADDRESS of the cell that stores the Seq pointer, so a
 // grow can write the moved pointer back into the field. -1 = receiver was not a
@@ -17475,8 +17792,7 @@ fn compile_measure_call_x86(call_tok: i64) with IO, Mut, Panic, Div {
     if TK[EP as usize] == 7 { EP = EP + 1 }
     if argc <= 0 { tc_wrong_arity(call_tok, 2, 0) }
     let eps_scaled = infer_measure_eps_scaled(value_tok, unc_tok)
-    let base_slot = NEXT_SLOT
-    NEXT_SLOT = NEXT_SLOT + 3
+    let base_slot = iv_alloc()
     if value_slot >= 0 { emit_load_var(value_slot) } else { em(0x31); em(0xc0) }
     emit_store_var(base_slot + 2)
     if unc_slot >= 0 {
@@ -17514,6 +17830,7 @@ fn compile_measure_call_x86(call_tok: i64) with IO, Mut, Panic, Div {
         emit_imm64(4607182418800017408)
     }
     emit_store_var(base_slot)
+    iv_point(base_slot)
     em(0x48); em(0x8d); em(0x85)
     em32(0 - (base_slot + 2) * 8)
     EXPR_IS_F64 = 0
@@ -17666,8 +17983,7 @@ fn compile_require_confidence_call_x86(call_tok: i64) with IO, Mut, Panic, Div {
 
 fn compile_knowledge_literal_x86() with IO, Mut, Panic, Div {
     EP = EP + 1
-    let base_slot = NEXT_SLOT
-    NEXT_SLOT = NEXT_SLOT + 3
+    let base_slot = iv_alloc()
     var value_ty: i64 = 0
     var value_hash: i64 = 0
     var saw_value: i64 = 0
@@ -17761,6 +18077,7 @@ fn compile_knowledge_literal_x86() with IO, Mut, Panic, Div {
         emit_imm64(4607182418800017408)
         emit_store_var(base_slot)
     }
+    iv_point(base_slot)
     em(0x48); em(0x8d); em(0x85)
     em32(0 - (base_slot + 2) * 8)
     EXPR_IS_F64 = 0
@@ -17931,8 +18248,7 @@ fn emit_seq_push_uncertain_at_place_x86(slot_place: i64, slot_v: i64, slot_conf:
 // compile-time confidence gates see it (Contribution 2 substrate).
 fn compile_knowledge_paren_x86() with IO, Mut, Panic, Div {
     EP = EP + 1  // skip '('
-    let base_slot = NEXT_SLOT
-    NEXT_SLOT = NEXT_SLOT + 3
+    let base_slot = iv_alloc()
     var value_ty: i64 = 0
     var value_hash: i64 = 0
     var saw_value: i64 = 0
@@ -17984,7 +18300,7 @@ fn compile_knowledge_paren_x86() with IO, Mut, Panic, Div {
                 em(0x66); em(0x48); em(0x0f); em(0x7e); em(0xc0)
                 emit_store_var(base_slot + 1)
                 saw_var = 1
-            } else if is_eps_uni || src_match(fns, fne - fns, "confidence") || src_match(fns, fne - fns, "epsilon") {
+            } else if is_eps_uni || src_match(fns, fne - fns, "e") || src_match(fns, fne - fns, "confidence") || src_match(fns, fne - fns, "epsilon") {
                 if field_ty != 2 {
                     if ty_is_numeric(field_ty) {
                         emit_i64_to_f64_in_rax_x86()
@@ -18034,6 +18350,7 @@ fn compile_knowledge_paren_x86() with IO, Mut, Panic, Div {
         emit_imm64(4607182418800017408)
         emit_store_var(base_slot)
     }
+    iv_point(base_slot)
     em(0x48); em(0x8d); em(0x85)
     em32(0 - (base_slot + 2) * 8)
     EXPR_IS_F64 = 0
@@ -19504,6 +19821,7 @@ fn compile_primary() with IO, Mut, Panic, Div {
     LAST_EXPR_IS_LINEAR = 0
     LAST_EXPR_IS_AFFINE = 0
     LAST_EXPR_VAR_IDX = -1
+    LAST_K_FIELD = -1
     SEQ_RECV_PLACE_SLOT = -1
     EXPR_TY = 0
     EXPR_TY_HASH = 0
@@ -21564,6 +21882,25 @@ fn compile_primary() with IO, Mut, Panic, Div {
                 compile_or()
                 if EXPR_TY != 2 || TK[EP as usize] != 7 { tc_error_hard(name_tok, "require expects one f64 value"); return }
                 EP = EP + 1
+                return
+            }
+            if IV_ACTIVE && ident_fi < 0 && src_match(ns, ne - ns, "knight") {
+                compile_knight_x86(name_tok)
+                return
+            }
+            if ns >= IV_START && (src_match(ns, ne - ns, "__iv_down") || src_match(ns, ne - ns, "__iv_up")) {
+                // Generated interval primitive. Restore the caller's MXCSR
+                // after one directed operation, including the FTZ/DAZ bits.
+                em(0x48); em(0x83); em(0xec); em(16)
+                em(0x0f); em(0xae); em(0x1c); em(0x24)
+                em(0xc7); em(0x44); em(0x24); em(4)
+                if src_match(ns, ne - ns, "__iv_down") { em32(0x3f80) } else { em32(0x5f80) }
+                em(0x0f); em(0xae); em(0x54); em(0x24); em(4)
+                EP = EP + 1
+                compile_or()
+                if TK[EP as usize] == 7 { EP = EP + 1 }
+                em(0x0f); em(0xae); em(0x14); em(0x24)
+                em(0x48); em(0x83); em(0xc4); em(16)
                 return
             }
             if ident_fi < 0 && src_match(ns, ne - ns, "correlate") {
@@ -24584,6 +24921,8 @@ fn compile_primary() with IO, Mut, Panic, Div {
                     if type_has_knowledge(SCAN_TY, SCAN_TY_HASH) || type_has_knowledge(EXPR_TY, EXPR_TY_HASH) {
                         if knowledge_trusted(SCAN_TY_HASH) && !knowledge_trusted(EXPR_TY_HASH) {
                             tc_error_hard(call_tok, "error[E244]: Knowledge provenance boundary mismatch")
+                        } else if IV_ACTIVE && knowledge_hash_is(EXPR_TY_HASH) && knowledge_hash_is(SCAN_TY_HASH) && knowledge_hash_meta_mode(SCAN_TY_HASH) != 3 && knowledge_hash_eps(SCAN_TY_HASH) >= 0 && (knowledge_hash_meta_mode(EXPR_TY_HASH) == 3 || knowledge_hash_eps(EXPR_TY_HASH) < 0) {
+                            tc_coded_error(call_tok, 314, "live Knightian uncertainty at precision boundary")
                         } else {
                             tc_epistemic_boundary(call_tok)
                         }
@@ -24811,6 +25150,7 @@ fn compile_primary() with IO, Mut, Panic, Div {
                     em(0x59)
                     emit_direct_fn_call_x86(fi, abi_argc)
                 }
+                LAST_EXPR_VAR_IDX = -1
                 EXPR_TY = FN_RET_TY[fi as usize]
                 EXPR_TY_HASH = FN_RET_HASH[fi as usize]
                 expr_set_unit_from_type(EXPR_TY, EXPR_TY_HASH)
@@ -27148,6 +27488,16 @@ fn compile_postfix_tail() with IO, Mut, Panic, Div {
                     EXPR_TY = knowledge_hash_inner_ty(base_data_hash)
                     EXPR_TY_HASH = knowledge_hash_inner_hash(base_data_hash)
                     if EXPR_TY == 2 { EXPR_IS_F64 = 1 } else { EXPR_IS_F64 = 0 }
+                } else if IV_ACTIVE && src_match(fns, fne - fns, "iv") {
+                    if TK[EP as usize] != 50 || TK[(EP + 1) as usize] != 4 || TV[(EP + 1) as usize] > 1 {
+                        tc_error_hard(method_tok, "expected interval endpoint .0 or .1")
+                        return
+                    }
+                    em(0x48); em(0x8b); em(0x40); em(24 + 8 * TV[(EP + 1) as usize])
+                    EP = EP + 2
+                    EXPR_TY = 2
+                    EXPR_TY_HASH = 0
+                    EXPR_IS_F64 = 1
                 } else if src_match(fns, fne - fns, "variance") {
                     em(0x48); em(0x8b); em(0x40); em(8)
                     EXPR_TY = 2
@@ -27184,6 +27534,7 @@ fn compile_postfix_tail() with IO, Mut, Panic, Div {
                         if off >= 0 {
                             EXPR_TY = st_field_ty(bsi, fh)
                             EXPR_TY_HASH = st_field_hash(bsi, fh)
+                            if knowledge_hash_is(EXPR_TY_HASH) { LAST_K_FIELD = off }
                             expr_set_unit_from_type(EXPR_TY, EXPR_TY_HASH)
                         ST_QUERY_NS = -1
                         ST_QUERY_NE = -1
@@ -27344,7 +27695,7 @@ fn compile_multiplicative() with IO, Mut, Panic, Div {
         let left_hash = EXPR_TY_HASH
         // R6 Correlated: frozen before the right operand's compile overwrites it
         // -- see tc_check_correlated_same_slot / compile_additive's twin capture.
-        let left_var_idx = LAST_EXPR_VAR_IDX
+        let left_var_idx = knowledge_place()
         // Gen 19: capture unit dim before push (EXPR_UNIT_DIM is global, will be overwritten)
         let left_udim = EXPR_UNIT_DIM
         // β⁴: capture LHS shadow slots and save LHS value for GUM/AD propagation
@@ -27435,7 +27786,7 @@ fn compile_multiplicative() with IO, Mut, Panic, Div {
         }
         let right_ty = EXPR_TY
         let right_hash = EXPR_TY_HASH
-        let right_var_idx = LAST_EXPR_VAR_IDX
+        let right_var_idx = knowledge_place()
         let right_udim = EXPR_UNIT_DIM
         // β⁴: capture RHS shadow slots and save RHS value
         // always save rval for f64 mul — needed for b²·var(a) even when var(b)=0
@@ -28720,8 +29071,7 @@ fn compile_additive() with IO, Mut, Panic, Div {
         // the signs continues to mean addition of a negated expression.
         if op == 17 && TK[EP as usize] == 18 && TE[op_tok as usize] == TS[EP as usize] {
             if EXPR_TY != 2 { tc_error_hard(op_tok, "expected f64 value before +-") }
-            let base_slot = NEXT_SLOT
-            NEXT_SLOT = NEXT_SLOT + 3
+            let base_slot = iv_alloc()
             emit_store_var(base_slot + 2)
             EP = EP + 1
             let sigma = EP
@@ -28733,6 +29083,7 @@ fn compile_additive() with IO, Mut, Panic, Div {
             emit_store_var(base_slot + 1)
             em(0x31); em(0xc0)
             emit_store_var(base_slot)
+            iv_point(base_slot)
             em(0x48); em(0x8d); em(0x85)
             em32(0 - (base_slot + 2) * 8)
             var eps: i64 = -1
@@ -28813,7 +29164,7 @@ fn compile_additive() with IO, Mut, Panic, Div {
         // identifier primary sets (compile_primary), reset to -1 by every OTHER
         // primary kind. Frozen here before the right operand's compile overwrites
         // it, so left_var_idx/right_var_idx below are directly comparable.
-        let left_var_idx = LAST_EXPR_VAR_IDX
+        let left_var_idx = knowledge_place()
         let left_unit = EXPR_UNIT
         let left_unit_dim = EXPR_UNIT_DIM
         // PR-8: capture LHS literal state for compile-time constant folding
@@ -28895,7 +29246,7 @@ fn compile_additive() with IO, Mut, Panic, Div {
         compile_multiplicative()
         let right_ty = EXPR_TY
         let right_hash = EXPR_TY_HASH
-        let right_var_idx = LAST_EXPR_VAR_IDX
+        let right_var_idx = knowledge_place()
         let right_unit = EXPR_UNIT
         let right_unit_dim = EXPR_UNIT_DIM
         // β⁹ GTT: capture RHS channel topology before the merge resets EXPR_CH_SET.
@@ -33723,7 +34074,7 @@ fn compile_stmt() with IO, Mut, Panic, Div {
             // element per slot from the once-compiled V.
             let dcl_elem_ty = arr_hash_elem_ty(decl_ty_hash)
             let dcl_elem_hash = arr_hash_elem_hash(decl_ty_hash)
-            if dcl_elem_ty == 6 && struct_like_nslots(dcl_elem_hash) > 0 && LAST_LOCAL_BSS_SPILL == 0 {
+            if (dcl_elem_ty == 6 || knowledge_hash_is(dcl_elem_hash)) && struct_like_nslots(dcl_elem_hash) > 0 && LAST_LOCAL_BSS_SPILL == 0 {
                 let d_nsl = struct_like_nslots(dcl_elem_hash)
                 EP = val_ep
                 compile_or()
@@ -33888,7 +34239,9 @@ fn compile_stmt() with IO, Mut, Panic, Div {
             }
             if (decl_ty != 0 || decl_ty_hash != 0) && ty_eq(decl_ty, decl_ty_hash, EXPR_TY, EXPR_TY_HASH) == false {
                 if type_has_knowledge(decl_ty, decl_ty_hash) || type_has_knowledge(EXPR_TY, EXPR_TY_HASH) {
-                    tc_epistemic_boundary(EP)
+                    if knowledge_hash_is(EXPR_TY_HASH) && (0 - EXPR_TY_HASH) % 1048576 == 1048575 {
+                        tc_error_hard(EP, "type mismatch: Knowledge[f64, Knightian, released]")
+                    } else { tc_epistemic_boundary(EP) }
                 } else {
                     tc_decl_init_mismatch(EP - 1, decl_ty, decl_ty_hash, EXPR_TY, EXPR_TY_HASH)
                 }
@@ -33934,6 +34287,10 @@ fn compile_stmt() with IO, Mut, Panic, Div {
                 var bind_hash = EXPR_TY_HASH
                 if decl_ty != 0 || decl_ty_hash != 0 { bind_hash = decl_ty_hash }
                 let before_vc = VAR_COUNT
+                if IV_ACTIVE && decl_is_mut == 1 && knowledge_hash_is(bind_hash) {
+                    // Mutation invalidates affine identity, including through references.
+                    bind_hash = knowledge_hash_make_mode(knowledge_hash_inner_ty(bind_hash), knowledge_hash_inner_hash(bind_hash), 3, -1)
+                }
                 FSH_BIND_SRC = fsh_expr_agg()
                 bind_struct_local_from_rax_x86(ns, ne, bind_hash)
                 if VAR_COUNT > before_vc {
@@ -34155,56 +34512,65 @@ fn compile_stmt() with IO, Mut, Panic, Div {
                     if EXPR_VSHADOW >= 0 { emit_load_var(EXPR_VSHADOW) }
                     else { emit_imm64(0) }
                     emit_store_var(fixed_vs)
-                    // KL-16f: FO + H[0,0] live in fixed slots too. EXPR_SSHADOW*
-                    // are metadata into ephemeral expression slots; a loop
-                    // `s = s + x` would otherwise keep the last iteration (or 0).
-                    let fs0 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                    let fs1 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                    let fs2 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                    let fs3 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                    let fs4 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                    let fs5 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                    let fs6 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                    let fs7 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                    let fh = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                    emit_kl16e_spill_fo_h00(
-                        fs0, fs1, fs2, fs3, fs4, fs5, fs6, fs7, fh,
-                        EXPR_SSHADOW, EXPR_SSHADOW_1, EXPR_SSHADOW_2, EXPR_SSHADOW_3,
-                        EXPR_SSHADOW_4, EXPR_SSHADOW_5, EXPR_SSHADOW_6, EXPR_SSHADOW_7,
-                        EXPR_HSHADOW_00
-                    )
-                    VAR_SSHADOW[vix as usize] = fs0
-                    VAR_SSHADOW_1[vix as usize] = fs1
-                    VAR_SSHADOW_2[vix as usize] = fs2
-                    VAR_SSHADOW_3[vix as usize] = fs3
-                    VAR_SSHADOW_4[vix as usize] = fs4
-                    VAR_SSHADOW_5[vix as usize] = fs5
-                    VAR_SSHADOW_6[vix as usize] = fs6
-                    VAR_SSHADOW_7[vix as usize] = fs7
-                    VAR_HSHADOW_00[vix as usize] = fh
-                    if H_XCALL != 0 {
-                        // The loop back edge must update all mixed partials.
-                        NEXT_SLOT = fh + 36
-                        kl16g_snapshot_htri()
-                        kl16g_spill_htri(fh)
-                        var hj: i64 = 1
-                        while hj < 36 {
-                            var_shadow_set(9 + hj, vix, fh + hj)
-                            hj = hj + 1
+                    if B16_ACTIVE == 0 {
+                        var j: i64 = 1
+                        while j <= 9 {
+                            var_shadow_set(j, vix, -1)
+                            j = j + 1
                         }
-                    }
-                    // #2776: fixed slots for the extra channels too.
-                    if FSH_ACTIVE != 0 && vix < 2048 {
-                        var fsx: i64 = 0
-                        while fsx < 24 {
-                            let fxs = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                            if EXPR_SX[fsx as usize] >= 0 { emit_load_var(EXPR_SX[fsx as usize]) } else { emit_imm64(0) }
-                            emit_store_var(fxs)
-                            VAR_SX[(vix * 24 + fsx) as usize] = fxs
-                            fsx = fsx + 1
-                        }
-                    } else {
                         sx_clear_var(vix)
+                    } else {
+                        // KL-16f: FO + H[0,0] live in fixed slots too. EXPR_SSHADOW*
+                        // are metadata into ephemeral expression slots; a loop
+                        // `s = s + x` would otherwise keep the last iteration (or 0).
+                        let fs0 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
+                        let fs1 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
+                        let fs2 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
+                        let fs3 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
+                        let fs4 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
+                        let fs5 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
+                        let fs6 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
+                        let fs7 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
+                        let fh = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
+                        emit_kl16e_spill_fo_h00(
+                            fs0, fs1, fs2, fs3, fs4, fs5, fs6, fs7, fh,
+                            EXPR_SSHADOW, EXPR_SSHADOW_1, EXPR_SSHADOW_2, EXPR_SSHADOW_3,
+                            EXPR_SSHADOW_4, EXPR_SSHADOW_5, EXPR_SSHADOW_6, EXPR_SSHADOW_7,
+                            EXPR_HSHADOW_00
+                        )
+                        VAR_SSHADOW[vix as usize] = fs0
+                        VAR_SSHADOW_1[vix as usize] = fs1
+                        VAR_SSHADOW_2[vix as usize] = fs2
+                        VAR_SSHADOW_3[vix as usize] = fs3
+                        VAR_SSHADOW_4[vix as usize] = fs4
+                        VAR_SSHADOW_5[vix as usize] = fs5
+                        VAR_SSHADOW_6[vix as usize] = fs6
+                        VAR_SSHADOW_7[vix as usize] = fs7
+                        VAR_HSHADOW_00[vix as usize] = fh
+                        if H_XCALL != 0 {
+                            // The loop back edge must update all mixed partials.
+                            NEXT_SLOT = fh + 36
+                            kl16g_snapshot_htri()
+                            kl16g_spill_htri(fh)
+                            var hj: i64 = 1
+                            while hj < 36 {
+                                var_shadow_set(9 + hj, vix, fh + hj)
+                                hj = hj + 1
+                            }
+                        }
+                        // #2776: fixed slots for the extra channels too.
+                        if FSH_ACTIVE != 0 && vix < 2048 {
+                            var fsx: i64 = 0
+                            while fsx < 24 {
+                                let fxs = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
+                                if EXPR_SX[fsx as usize] >= 0 { emit_load_var(EXPR_SX[fsx as usize]) } else { emit_imm64(0) }
+                                emit_store_var(fxs)
+                                VAR_SX[(vix * 24 + fsx) as usize] = fxs
+                                fsx = fsx + 1
+                            }
+                        } else {
+                            sx_clear_var(vix)
+                        }
                     }
                 } else {
                     sx_store_var(vix)
@@ -39487,6 +39853,7 @@ fn compile_all() -> i64 with IO, Mut, Panic, Div {
     // directly. Trait blocks (kw 75) are skipped entirely — they have no
     // concrete target to rewrite to, and bodyless trait methods must keep
     // `Self` unresolved (there is nothing else to check it against there).
+    IV_ACTIVE = TARGET_ARCH == 0 && has_call_token("knight")
     FSH_ACTIVE = if fsh_scan_active() { 1 } else { 0 }
     H_XCALL = if TARGET_ARCH == 0 && (has_call_token("second_order_mean") || has_call_token("hessian_of") || has_call_token("hessian_wrt")) { 1 } else { 0 }
     KNOW_FSH = if TARGET_ARCH == 0 && FSH_ACTIVE != 0 && has_call_token("covariance_of") { 1 } else { 0 }
@@ -44119,7 +44486,7 @@ fn compile_knowledge_paren_a64() with IO, Mut, Panic, Div {
                 emit_f64_binop_a64(0x1E610800)
                 emit_store_var_a64(base_slot + 1)
                 saw_var = 1
-            } else if is_eps_uni || src_match(fns, fne - fns, "confidence") || src_match(fns, fne - fns, "epsilon") {
+            } else if is_eps_uni || src_match(fns, fne - fns, "e") || src_match(fns, fne - fns, "confidence") || src_match(fns, fne - fns, "epsilon") {
                 if field_ty != 2 {
                     if ty_is_numeric(field_ty) {
                         em32(0x9E620000)
@@ -56038,6 +56405,10 @@ fn main() -> i64 with IO, Mut, Panic, Div {
     if IMPORT_RESOLUTION_FAILED != 0 { return 1 }
     strip_extern_blocks()
     append_native_prelude()
+    IV_START = SRC_LEN
+    if TARGET_ARCH == 0 && src_scan_contains("knight") {
+        append_iv_runtime()
+    }
     print("total source: "); print_int(SRC_LEN); print(" bytes\n")
     if SRC_OVERFLOW != 0 {
         print("error: source too large: ")
