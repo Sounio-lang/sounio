@@ -4173,6 +4173,22 @@ fn token_is_ident_text(ti: i64, text: string) -> bool with Panic, Mut {
     return src_match(TS[ti as usize], TE[ti as usize] - TS[ti as usize], text)
 }
 
+// GPU coordinates have both property and empty-method spellings.
+// Return the token after .x, or zero for a different expression.
+fn gpu_coordinate_end(t: i64) -> i64 with Panic, Mut {
+    if t + 4 >= TC || TK[t as usize] != 3 || !src_match(TS[t as usize], TE[t as usize] - TS[t as usize], "gpu") { return 0 }
+    if TK[(t + 1) as usize] != 50 || TK[(t + 2) as usize] != 3 { return 0 }
+    let b = TS[(t + 2) as usize]
+    let size = TE[(t + 2) as usize] - b
+    if !src_match(b, size, "thread_id") && !src_match(b, size, "block_id") && !src_match(b, size, "block_dim") { return 0 }
+    var p = t + 3
+    if TK[p as usize] == 6 && TK[(p + 1) as usize] == 7 { p = p + 2 }
+    if p + 1 >= TC || TK[p as usize] != 50 { return 0 }
+    p = p + 1
+    if !src_match(TS[p as usize], TE[p as usize] - TS[p as usize], "x") { return 0 }
+    return p + 1
+}
+
 fn token_is_gpu_builtin_name(ti: i64) -> bool with Panic, Mut {
     if ti < 0 || ti >= TC { return false }
     if TK[ti as usize] != 3 { return false }
@@ -4201,7 +4217,7 @@ fn kernel_body_uses_gpu_builtins(body_start: i64) -> i64 with Panic, Mut {
             depth = depth + 1
         } else if TK[p as usize] == 9 {
             depth = depth - 1
-        } else if token_is_gpu_builtin_name(p) {
+        } else if token_is_gpu_builtin_name(p) || gpu_coordinate_end(p) > 0 {
             return 1
         }
         p = p + 1
@@ -19943,6 +19959,25 @@ fn compile_primary() with IO, Mut, Panic, Div {
                 inf_gi = inf_gi + 1
             }
         }
+        if FN_IS_KERNEL[CURRENT_FN as usize] != 0 && src_match(ns, ne - ns, "gpu") && var_find(ns, ne) < 0 {
+            let after_coord = gpu_coordinate_end(name_tok)
+            if after_coord > 0 {
+                let key_start = TS[(name_tok + 2) as usize]
+                let key_size = TE[(name_tok + 2) as usize] - key_start
+                // The CPU fallback has a single linear lane counter.
+                // Keep the public spelling consistent with the call form.
+                if src_match(key_start, key_size, "block_dim") {
+                    emit_imm64(1)
+                } else if src_match(key_start, key_size, "block_id") {
+                    emit_imm64(0)
+                } else {
+                    emit_load_gpu_thread_id_x86()
+                }
+                EP = after_coord
+                EXPR_TY = 1; EXPR_TY_HASH = 0; EXPR_IS_F64 = 0
+                return
+            }
+        }
             let ident_fi = fn_find_free(ns, ne)
         // Function call: ident(args)
         // Disambiguate: if `(` is on a line below the ident, treat as a new stmt,
@@ -19969,8 +20004,7 @@ fn compile_primary() with IO, Mut, Panic, Div {
                     if TK[EP as usize] == 28 { EP = EP + 1 }
                 }
                 if TK[EP as usize] == 7 { EP = EP + 1 }
-                emit_load_gpu_thread_id_x86()
-                em(0x48); em(0xc1); em(0xe8); em(8)
+                emit_imm64(0)
                 EXPR_IS_F64 = 0
                 EXPR_TY = 1
                 EXPR_TY_HASH = 0
@@ -19983,7 +20017,7 @@ fn compile_primary() with IO, Mut, Panic, Div {
                     if TK[EP as usize] == 28 { EP = EP + 1 }
                 }
                 if TK[EP as usize] == 7 { EP = EP + 1 }
-                emit_imm64(256)
+                emit_imm64(1)
                 EXPR_IS_F64 = 0
                 EXPR_TY = 1
                 EXPR_TY_HASH = 0
