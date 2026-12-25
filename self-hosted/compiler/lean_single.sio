@@ -12014,6 +12014,90 @@ fn emit_xmm0_to_rax_rdx_x86() with Mut {
     em(0x48); em(0x83); em(0xc4); em(16)
 }
 
+// External C calls use the Linux SysV ABI, independently of the scalar
+// intrinsics and their derivative propagation. Cache symbols per image.
+var C_POW_OFF: i64 = -1
+var C_GAMMA_OFF: i64 = -1
+
+fn emit_loader_call_x86(target: i64, nargs: i64) with Mut {
+    NEEDS_GPU_RUNTIME_DYNLINK = 1
+    if nargs == 2 { em(0x5e) }
+    em(0x5f)
+    emit_load_abs_qword_to_rax_x86(target)
+    emit_call_rax_aligned_x86()
+}
+
+fn emit_libm_lookup_x86(sym: string, slot: i64) with Mut, Panic, Div {
+    emit_load_abs_qword_to_rax_x86(GL_BSS_BASE + slot)
+    em(0x48); em(0x85); em(0xc0)
+    em(0x0f); em(0x85)
+    let ready = CL; em32(0)
+    emit_inline_cstr_from_string_x86("libm.so.6")
+    em(0x50)
+    emit_imm64(2)
+    em(0x50)
+    emit_loader_call_x86(gpu_dyn_linux_x86_got_slot_dlopen(), 2)
+    em(0x48); em(0x85); em(0xc0)
+    em(0x0f); em(0x85)
+    let loaded = CL; em32(0)
+    emit_f128_die_x86("error: extern math requires libm.so.6\n")
+    patch32(loaded, CL)
+    em(0x50)
+    emit_inline_cstr_from_string_x86(sym)
+    em(0x50)
+    emit_loader_call_x86(gpu_dyn_linux_x86_got_slot_dlsym(), 2)
+    em(0x48); em(0x85); em(0xc0)
+    em(0x0f); em(0x85)
+    let found = CL; em32(0)
+    emit_f128_die_x86("error: missing external math symbol\n")
+    patch32(found, CL)
+    emit_store_rax_to_abs_qword_x86(GL_BSS_BASE + slot)
+    patch32(ready, CL)
+}
+
+fn compile_math_ffi_x86(tok: i64, gamma: bool) with IO, Mut, Panic, Div {
+    EP = EP + 1
+    compile_or()
+    if EXPR_TY != 2 { tc_error_hard(tok, "external math expects f64") }
+    em(0x50)
+    if gamma {
+        if C_GAMMA_OFF < 0 { C_GAMMA_OFF = bss_alloc_aligned(8) }
+        // Evaluate at extended precision before rounding once to double.
+        // SysV passes long double on the stack and returns it in ST(0).
+        emit_libm_lookup_x86("tgammal", C_GAMMA_OFF)
+        em(0xdd); em(0x04); em(0x24)
+        em(0x59)
+        em(0x41); em(0x54)
+        em(0x49); em(0x89); em(0xe4)
+        em(0x48); em(0x83); em(0xe4); em(0xf0)
+        em(0x48); em(0x83); em(0xec); em(16)
+        em(0xdb); em(0x3c); em(0x24)
+        em(0xff); em(0xd0)
+        em(0xdd); em(0x1c); em(0x24)
+        em(0x58)
+        em(0x4c); em(0x89); em(0xe4)
+        em(0x41); em(0x5c)
+    } else {
+        if TK[EP as usize] != 28 { tc_error_hard(tok, "pow expects two f64 arguments"); return }
+        EP = EP + 1
+        compile_or()
+        if EXPR_TY != 2 { tc_error_hard(tok, "external math expects f64") }
+        em(0x50)
+        if C_POW_OFF < 0 { C_POW_OFF = bss_alloc_aligned(8) }
+        emit_libm_lookup_x86("pow", C_POW_OFF)
+        em(0x59); em(0x66); em(0x48); em(0x0f); em(0x6e); em(0xc9)
+        em(0x59); em(0x66); em(0x48); em(0x0f); em(0x6e); em(0xc1)
+        emit_call_rax_aligned_x86()
+        em(0x66); em(0x48); em(0x0f); em(0x7e); em(0xc0)
+    }
+    if TK[EP as usize] != 7 { tc_error_hard(tok, "unexpected external math argument"); return }
+    EP = EP + 1
+    expr_clear_derivative_shadows()
+    EXPR_TY = 2
+    EXPR_IS_F64 = 1
+    EXPR_TY_HASH = 0
+}
+
 fn emit_f128_die_x86(msg: string) with Mut, Panic, Div {
     emit_inline_cstr_from_string_x86(msg)
     emit_print_cstr()
@@ -23245,6 +23329,38 @@ fn compile_primary() with IO, Mut, Panic, Div {
             }
             // β⁷ Tier 3: two-arg pow(x,y) = exp(y*ln(x)) with full Hessian propagation
             let extern_c_math_stub = extern_stub_matches_src(ns, ne)
+            if extern_c_math_stub == 1 && TARGET_OS == 0 {
+                if src_match(ns, ne - ns, "tgamma") || (src_match(ns, ne - ns, "pow") && !VARIANCE_ACTIVE) {
+                    compile_math_ffi_x86(name_tok, src_match(ns, ne - ns, "tgamma"))
+                    return
+                }
+                if src_match(ns, ne - ns, "dlopen") || src_match(ns, ne - ns, "dlsym") || src_match(ns, ne - ns, "dlclose") {
+                    EP = EP + 1
+                    compile_or()
+                    em(0x50)
+                    if src_match(ns, ne - ns, "dlclose") {
+                        emit_loader_call_x86(gpu_dyn_linux_x86_got_slot_dlclose(), 1)
+                        em(0x48); em(0x98)
+                    } else {
+                        if TK[EP as usize] != 28 { tc_error_hard(name_tok, "expected second loader argument"); return }
+                        EP = EP + 1
+                        compile_or()
+                        em(0x50)
+                        if src_match(ns, ne - ns, "dlopen") { emit_loader_call_x86(gpu_dyn_linux_x86_got_slot_dlopen(), 2) }
+                        else { emit_loader_call_x86(gpu_dyn_linux_x86_got_slot_dlsym(), 2) }
+                    }
+                    if TK[EP as usize] != 7 { tc_error_hard(name_tok, "unexpected loader argument"); return }
+                    EP = EP + 1
+                    EXPR_TY = 1
+                    EXPR_TY_HASH = 0
+                    if !src_match(ns, ne - ns, "dlclose") {
+                        EXPR_TY = 11
+                        EXPR_TY_HASH = ptr_hash_make(1, 0, 1)
+                    }
+                    EXPR_IS_F64 = 0
+                    return
+                }
+            }
             if (ident_fi < 0 || extern_c_math_stub == 1) && src_match(ns, ne - ns, "pow") {
                 EP = EP + 1
                 compile_or()
@@ -24921,7 +25037,14 @@ fn compile_primary() with IO, Mut, Panic, Div {
                         CD[hof_jmp_patch as usize] = (CL - hof_jmp_patch - 1) as i8
                         emit_drop_call_args_x86(argc + call_extra_stack_args_x86(argc, 5))
                     } else {
-                        emit_indirect_fn_call_x86(call_vslot, abi_argc, FNSIG_RET_TY[call_sig as usize], FNSIG_RET_HASH[call_sig as usize])
+                        if call_is_closure == 2 && abi_argc <= 6 {
+                            emit_setup_direct_call_args_x86(abi_argc)
+                            emit_load_var(call_vslot)
+                            emit_call_rax_aligned_x86()
+                            emit_drop_call_args_x86(abi_argc)
+                        } else {
+                            emit_indirect_fn_call_x86(call_vslot, abi_argc, FNSIG_RET_TY[call_sig as usize], FNSIG_RET_HASH[call_sig as usize])
+                        }
                     }
                     if ind_shadow { ind_emit_ret_load_x86() }
                     if call_sig > 0 {
@@ -25253,7 +25376,7 @@ fn compile_primary() with IO, Mut, Panic, Div {
                 EXPR_TY = VAR_TY[vi as usize]
                 EXPR_TY_HASH = VAR_TY_HASH[vi as usize]
                 if VAR_ALEN[vi as usize] > 0 { LAST_ALEN = VAR_ALEN[vi as usize] }
-                if VAR_IS_CLOSURE[vi as usize] == 1 { LAST_EXPR_IS_CLOSURE = 1 }
+                if VAR_IS_CLOSURE[vi as usize] != 0 { LAST_EXPR_IS_CLOSURE = VAR_IS_CLOSURE[vi as usize] }
                 // PR-4: propagate tracked literal value so cross-binding refinement
                 // checks fire on `let x = -5; takes_pos(x)`.
                 if VAR_LIT_DATA[(vi * 2 + 0) as usize] == 1 {
@@ -25565,6 +25688,9 @@ fn compile_postfix_tail() with IO, Mut, Panic, Div {
             scan_type(tp)
             var cast_ty = SCAN_TY
             var cast_hash = SCAN_TY_HASH
+            // An integer or raw address cast to fn is an untagged code
+            // pointer. A language closure carries an environment instead.
+            if cast_ty == 9 && (src_ty == 1 || src_ty == 11) { LAST_EXPR_IS_CLOSURE = 2 }
             if cast_ty == 0 && name_is_wide_float_spelling(tns, tne) {
                 tc_wide_float_refused(tp)
             } else if cast_ty == 0 && name_is_wide_int_spelling(tns, tne) {
@@ -33992,7 +34118,7 @@ fn compile_stmt() with IO, Mut, Panic, Div {
                     VAR_ESIZ[vix as usize] = arr_hash_esiz(VAR_TY_HASH[vix as usize])
                 }
                 // fn-type values always need closure-ABI dispatch (tagged thunk or struct)
-                if EXPR_TY == 9 { LAST_EXPR_IS_CLOSURE = 1 }
+                if EXPR_TY == 9 && LAST_EXPR_IS_CLOSURE != 2 { LAST_EXPR_IS_CLOSURE = 1 }
                 VAR_IS_CLOSURE[(VAR_COUNT - 1) as usize] = LAST_EXPR_IS_CLOSURE
                 VAR_MUT[(VAR_COUNT - 1) as usize] = decl_is_mut
                 // Set linear/affine flag if RHS was a linear/affine struct literal
@@ -34377,7 +34503,7 @@ fn compile_stmt() with IO, Mut, Panic, Div {
             }
             EXPR_VSHADOW = -1; EXPR_SSHADOW = -1; EXPR_SSHADOW_1 = -1; EXPR_SSHADOW_2 = -1; EXPR_SSHADOW_3 = -1; EXPR_SSHADOW_4 = -1; EXPR_SSHADOW_5 = -1; EXPR_SSHADOW_6 = -1; EXPR_SSHADOW_7 = -1; sx_clear()
             // Update closure flag on reassignment
-            if EXPR_TY == 9 { LAST_EXPR_IS_CLOSURE = 1 }
+            if EXPR_TY == 9 && LAST_EXPR_IS_CLOSURE != 2 { LAST_EXPR_IS_CLOSURE = 1 }
             var vi: i64 = VAR_COUNT - 1
             while vi >= 0 {
                 if name_eq(VAR_NS[vi as usize], VAR_NE[vi as usize], ns, ne) {
