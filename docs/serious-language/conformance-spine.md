@@ -92,3 +92,16 @@ Standalone runs default to `/tmp/sounio-serious-conformance-<timestamp>`. The co
 - It does not prove parity between `lean_single.sio` and the modular compiler tree.
 - It does not make GPU, ontology federation, package-registry, editor-tooling, or full stdlib claims.
 - It does not replace the full suite, self-host gates, Lean proof status audit, or paper-bundle review.
+
+## Checker controls
+
+`tests/conformance/required.v1.json` lists mandatory IDs and modes independently
+of the v1 TSV. Overrides must include them exactly once. For deterministic
+text cases, `stdout` matches the complete program output byte for byte, including
+the final newline. The gate sets `SOUNIO_RUN_PROGRAM_STDOUT_ONLY=1` so Madaros
+sends build logs to stderr without changing normal CLI output. The GUM and
+BMI examples retain their TSV text checks, not a numerical oracle.
+
+Required negative checks must exit 1 and report the listed primary error code
+with the TSV message. Run `bash scripts/ci/serious_language_conformance_selftest.sh`
+for the Fast Checks controls. They use a stub, not a compiler qualification.
