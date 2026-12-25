@@ -39,9 +39,7 @@
 #   scripts/ci/engine_parity_gate.sh --update-baseline  # regenerate baseline
 #   scripts/ci/engine_parity_gate.sh --only PATTERN     # triage a subset
 #
-# `--only` is for triage and for regenerating a scoped baseline. Do NOT gate
-# with it: the observed set is compared against the WHOLE baseline, so every
-# entry outside the filter reads as "improved". Gate on the full corpus.
+# `--only` is triage only. It must never replace the full baseline.
 #   SOUNIO_PARITY_JOBS=8 scripts/ci/engine_parity_gate.sh
 #
 # Environment
@@ -83,6 +81,11 @@ while [ $# -gt 0 ]; do
         *) echo "engine-parity: unknown argument: $1" >&2; exit 2 ;;
     esac
 done
+
+if [[ -n "$ONLY" && "$UPDATE_BASELINE" = 1 ]]; then
+    echo "[engine-parity] FAIL: a subset cannot replace the full baseline" >&2
+    exit 2
+fi
 
 for bin in "$MADAROS" "$LEAN"; do
     if [ ! -x "$bin" ]; then
@@ -287,11 +290,11 @@ sort -o "$WORK/results.tsv" "$WORK/results.tsv"
 # failure every count below reads 0, observed.txt reads empty, and comm
 # reports "no new divergences"; zero evidence must not read as a clean run
 # (the same contract the v2 suite's result-completeness asserts enforce).
+printf '%s\n' "$sources" | sort > "$WORK/expected.txt"
 n_rows=$(grep -c . "$WORK/results.tsv" || true)
 if [ "$n_rows" -ne "$total" ]; then
     echo "[engine-parity] FAIL: incomplete results -- $n_rows of $total programs answered" >&2
     cut -f2 "$WORK/results.tsv" | sort > "$WORK/answered.txt"
-    printf '%s\n' "$sources" | sort > "$WORK/expected.txt"
     comm -13 "$WORK/answered.txt" "$WORK/expected.txt" | sed 's/^/  no-verdict: /' >&2
     exit 1
 fi
@@ -321,22 +324,9 @@ if [ ! -f "$BASELINE" ]; then
     exit 1
 fi
 
-new=$(comm -13 "$BASELINE" "$WORK/observed.txt" || true)
-fixed=$(comm -23 "$BASELINE" "$WORK/observed.txt" || true)
-
-new_count=$(printf '%s\n' "$new" | grep -c . || true)
-fixed_count=$(printf '%s\n' "$fixed" | grep -c . || true)
-
-if [ "$fixed_count" -gt 0 ]; then
-    echo "[engine-parity] $fixed_count entries improved (now agreeing or newly running):"
-    printf '%s\n' "$fixed" | sed 's/^/  + /'
-fi
-
-if [ "$new_count" -gt 0 ]; then
-    echo "[engine-parity] FAIL: $new_count new engine divergences" >&2
-    printf '%s\n' "$new" | sed 's/^/  - /' >&2
-    exit 1
-fi
-
-echo "[engine-parity] PASS: no new engine divergences ($(wc -l < "$BASELINE") known)"
-exit 0
+scope=full
+if [[ -n "$ONLY" ]]; then scope=subset; fi
+exec_status=0
+python3 scripts/ci/engine_parity_compare.py "$scope" "$WORK/expected.txt" \
+    "$WORK/results.tsv" "$BASELINE" || exec_status=$?
+exit "$exec_status"
