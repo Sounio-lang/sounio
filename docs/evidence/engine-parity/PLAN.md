@@ -3,7 +3,7 @@ topic_id: repo.docs.evidence.engine-parity.plan
 authority: repo_only
 audience: users
 last_validated: 2026-12-25
-validated_by: slurm-55681
+validated_by: slurm-55899
 source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.evidence.engine-parity.plan
 -->
 
@@ -50,13 +50,16 @@ additional failures. The latter two groups comprised 298 Madaros-only,
 * The bootstrap compiler keeps module identities and local shadowing separate.
   It copies inline tuple fields, preserves aggregate lifetimes and fills packed
   arrays including the partial last word. The signed i256 implementation uses
-  four limbs. Each Lorenz witness declares a local marker for the imported
+  four limbs, including signed division and remainder. Madaros uses
+  magnitude division and restores the quotient and dividend signs.
+  Each Lorenz witness declares a local marker for the imported
   `with Mod` signatures. This gives the seed a distinct effect bit without
   reserving a builtin. Substituting a different local effect in the caller
   still produces E035. The closed-list count stays at 2,824.
 * The x86 path carries measurement sensitivities through calls, aggregates and
   literal array indices. It distinguishes an unavailable channel from a known
-  zero. The decision frontend uses the shared EL classifier. The two compilers
+  zero. First-order GUM uses the derivative of exp. Lognormal moments
+  require the second-order path with its Hessian information. The decision frontend uses the shared EL classifier. The two compilers
   still build and execute each source independently.
 * Reversible schedules rewind, intervene and restore the observed suffix.
   Unary single-shot i64 handlers check linear consumption and return to the
@@ -71,22 +74,28 @@ additional failures. The latter two groups comprised 298 Madaros-only,
 
 ### Reproduction
 
-The committed compiler input at `065b188a365bf9bbd111bc896c8f9b3c1b6b5e70`
+The committed compiler input at `663942fed39b7fdc77baeb25614efa5b3c34215d`
 produced the following x86-64 artifacts.
 
 | Artifact | SHA-256 |
 | --- | --- |
-| lean_single, identical final two generations | `5d7ddf4f8862204540b6d96ae0b980d51c17402e017f4dff5c05b55452cc8324` |
-| source-built Madaros, independent builds 55625 and 55626 | `c01ae7cd2282d980cc5918b68c1595d0964717d798b09b682b73dda534ec09fd` |
+| lean_single, identical final two generations | `9de05ee0ba618cce370c1d26a97ea5cb81efcc126a37b6520803711e8c6799c8` |
+| source-built Madaros, independent builds 55863 and 55868 | `ea9fb11c57ec7f9f272c374f20d578238df29ad753e83f422c9e4445d772f40e` |
 
-Slurm 55628 passed all 25 component gates. The self-parse gate checked 596
+Slurm 55864 passed all 25 component gates. The self-parse gate checked 596
 tracked sources with seven previously recorded exceptions and no additions.
 The import-error gate requires the valid projection `.2` of a triple to
 print 1234 and the invalid `.3` to fail without writing an ELF.
-The committed seed rejected 90 focused negative controls without producing
+The committed seed rejected 91 focused negative controls without producing
 executables. Both engines agreed on all seven decision programs. The separate
 C++ checker in `tests/oracles/judgement/check_cert.cpp` accepted all 1,322
 certificates extracted from their byte-identical outputs.
+
+The AArch64 variance gate matched x86 in all 23 cases under QEMU.
+The live Sporos L2 registry probe grew from 256 to 2,048 signatures.
+The old and new sources reproduced their respective ELF digests and
+both returned 42. The independent C++23 and Sounio L2 checks agreed
+on 1,824 native observations.
 
 Run from a clean Linux x86-64 checkout.
 
@@ -106,29 +115,34 @@ an AGREE observation. The updater cannot add or reclassify failures.
 
 ## Reconciliation
 
-Slurm 55625 recorded 3,029 verdicts with four workers. The diagnostic
-copy of the worker retained compiler logs and exit codes. Replaying the
-original sorted set difference also yielded zero new rows. All 3,023
-original programs remained in the selection. Six new witnesses cover
+Slurm 55868 recorded 3,030 verdicts with four workers. The diagnostic
+copy retained compiler logs and exit codes. It failed against the intermediate
+reference because the restored first-order GUM contract once again produced
+the original DIVERGE for `gum_transcendental_variance_lean_single.sio`.
+The seed must report 0.073891. Madaros uses the exact lognormal variance.
+This program was outside the alert. The comparator replay against the
+original 1,011 rows passed with zero unexpected or missing results.
+The original sorted set difference also yielded zero new rows. All 3,023
+original programs remained in the selection. Seven new witnesses cover
 i256 arithmetic, GPU coordinates, bare break in a match arm, nested
-record projection, byte-array tails and local shadowing.
+record projection, byte-array tails, local shadowing and a nested indexed store.
 
-| Verdict | December 25 nightly | Slurm 55625 |
+| Verdict | December 25 nightly | Slurm 55868 |
 | --- | ---: | ---: |
-| AGREE | 2,052 | 2,474 |
-| DIVERGE | 52 | 14 |
-| MADAROS-ONLY | 886 | 517 |
+| AGREE | 2,052 | 2,479 |
+| DIVERGE | 52 | 15 |
+| MADAROS-ONLY | 886 | 512 |
 | LEAN-ONLY | 21 | 15 |
 | NEITHER | 10 | 8 |
 | TIMEOUT | 1 | 0 |
 | NONDETERMINISTIC | 1 | 1 |
 
 The [per-program ledger](reconciliation.tsv) covers the 535 paths in the
-alert and 87 additional retirements. Columns give the previous reference,
+alert and 91 additional retirements. Columns give the previous reference,
 the failing nightly, the final observation and both compiler and program
-exit codes. A dash means no program ran. The 456 deletions from the reference
+exit codes. A dash means no program ran. The 460 deletions from the reference
 are all AGREE. There were no additions or verdict substitutions. The remaining
-555 entries retain their exact original classifications.
+551 entries retain their exact original classifications.
 
 Of the 535 paths, 534 produced byte-identical stdout. The remaining witness,
 `ns_unknown_absorb_trace.sio`, returned from NEITHER to the recorded LEAN-ONLY.
@@ -148,24 +162,38 @@ Outside the incident, `kl14d_dlopen.sio` returned 1 in both engines without
 the shared library. The dedicated Madaros gate and a separate lean_single
 run both passed with `libkl14d_dl.so` built from the repository fixture.
 
-| Slurm 55625 data | SHA-256 |
+| Slurm 55868 data | SHA-256 |
 | --- | --- |
-| Selected paths | `b0d49795207b9811a2c968c79971f3d93976e7a8ca2b6ac0e2dc6acfcd8d725a` |
-| Sorted verdicts | `a816333a8b1c221e698c8c534a2012ac03fd5787bdfbf5051bf2d55e881cc21a` |
-| Retained reference | `b42521987fa1716f416478a3dba02af1aa3f7d9eb4b6e322637cfca36dd04376` |
+| Selected paths | `ae6a796dd713b9c20428e18d244912300b93b5a56b25ad5177be85e69aa5521e` |
+| Sorted verdicts | `a15a90fa4dc664fb293d9de328ec91bd212c7b3036e685effc7a0990e44eb6fd` |
+| Retained reference | `85cd513659bae521aff3adaccf0ac00810c951c34c7bf99a06ddd8770f632748` |
 
-Slurm 55681 repeated the standard gate without diagnostic instrumentation
-from a clean checkout at `2a8fdfcc5b17545e59e3ad879ba3533b792b4564`.
-It rebuilt Madaros byte-for-byte, ran the comparator controls, returned
-the same counts and reported zero new agreements, unexpected results or
-missing paths against the reduced reference. The tracked tree stayed clean.
+The [first dispatch](https://github.com/Sounio-lang/sounio/actions/runs/51838723311)
+passed. A [second dispatch](https://github.com/Sounio-lang/sounio/actions/runs/51842110433)
+reported LEAN-ONLY for `darwin_pbpk_steady_state_endpoints.sio`, previously
+a timeout. The gate now schedules programs declaring at least 120 seconds
+in the first eight lines serially before the four-worker pool. Both queues
+use the same compiler memory cap, fixed 120-second limits and comparator.
+Their union must match the original selection exactly.
+
+Slurm 55899 rebuilt from `ed0b2537ce693a16d5b7108e6b1d257bca40478d`
+and ran the uninstrumented gate against the reduced reference. All 93
+serial and 2,937 parallel cases were present. The counts matched the table
+with zero unexpected verdicts, missing cases, new agreements or timeouts.
+The source-built Madaros matched Slurm 55863 byte for byte. The nine
+comparator and scheduling controls passed and the checkout stayed clean.
+
 Slurm 55690 independently verified the three nonzero exits in the alert,
-including `outside_mask=9` and the pinned M5 output marker.
+including `outside_mask=9` and the pinned M5 output marker. A repeat
+with the final two binaries reproduced all six outputs byte for byte.
 
 The nightly contract is a differential regression check. In particular,
 `madaros_struct_reassign_store_no_alias.sio` is outside the alert and remains
 MADAROS-ONLY. The lean_single child exited 139 on both the original and final
-instrumented runs. Three other pre-existing DIVERGE cases in the GPU ABI
+instrumented runs. Slurm 55899 confirmed the same status. Six dynamic
+linking witnesses also returned 127 on Madaros without their fixture
+libraries in the nightly environment. These results retain their original
+verdicts. Three other pre-existing DIVERGE cases in the GPU ABI
 group depend on the host. On the 5860, intermediate run 55621 recorded
 lean_single runtime timeouts for `gpu_param_names_read_mut`,
 `gpu_param_names_readonly_pair` and `gpu_readonly_multi_slice`. Their original
