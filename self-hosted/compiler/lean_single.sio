@@ -814,13 +814,19 @@ var FSH_CHVAR_BSS_OFF: i64 = 0
 //
 // Operations:
 //   .value access    → EXPR_CH_SET = 1 << (MEAS_KNOW_IDX - 1)  (just-seeded channel)
-//   a + b, a * b,... → EXPR_CH_SET = left_ch_set | right_ch_set  (union)
+//   a + b, a * b,... → EXPR_DISCARDED = left_drop || EXPR_DISCARDED
+        EXPR_CH_SET = left_ch_set | right_ch_set  (union)
 //   let x = e        → VAR_CH_SET[x] = EXPR_CH_SET
 //   load x           → EXPR_CH_SET = VAR_CH_SET[x]
 //   hessian_of(e,j,k)→ require bits j, k in EXPR_CH_SET; else tc_error
 //
 // This is the GTT MVP: type-level refusal of hessian_of queries that ask
 // for Hessian entries outside the expression's channel topology.
+// Discard provenance is independent of the gradient channel set.
+// A method only authorizes the immediately enclosing truncating operator.
+var EXPR_DISCARDED: bool = false
+var VAR_DISCARDED: [bool; 2048] = [false; 2048]
+var METHOD_END: i64 = -1
 var EXPR_CH_SET: i64 = 0
 var VAR_CH_SET:  [i64; 2048] = [0; 2048]
 
@@ -8784,6 +8790,10 @@ fn scan_type(p0: i64) with IO, Mut, Panic, Div {
                             invalid_eps = 1
                         }
                     }
+                } else if token_is_ident_text(p, "ValidWhile") && TK[(p + 1) as usize] == 6
+                    && TK[(p + 2) as usize] == 35 && TK[(p + 3) as usize] == 7 {
+                    // A constant true validity predicate is discharged statically.
+                    p = p + 4
                 } else if TK[p as usize] == 3 && src_match(TS[p as usize], TE[p as usize] - TS[p as usize], "ValidUntil") {
                     p = p + 1
                     if TK[p as usize] == 6 {
@@ -9228,7 +9238,7 @@ fn rev_shear_body(first: i64, end: i64, state: i64, backward: bool) with IO, Mut
     }
 }
 
-fn rev_error(t: i64, code: i64, msg: string) with IO, Mut, Panic {
+fn tc_coded_error(t: i64, code: i64, msg: string) with IO, Mut, Panic {
     print("error[E"); print_int(code); print("]: "); print(msg)
     print(" at "); print_src_loc_for_tok(t); print("\n")
     TYPECHECK_FAILED = 1
@@ -9340,7 +9350,7 @@ fn rev_check_tube(p: i64, t: i64) with IO, Mut, Panic, Div {
     let lo = rev_clarke(t, false, 0)
     let hi = rev_clarke(t, true, 0)
     if lo == -9223372036854775807 || hi == -9223372036854775807 || lo > hi || (lo <= 0 && hi >= 0) {
-        rev_error(p, 382, "descent requires an ordered Clarke interval excluding zero")
+        tc_coded_error(p, 382, "descent requires an ordered Clarke interval excluding zero")
     }
 }
 
@@ -9352,14 +9362,14 @@ fn rev_check_time(p: i64, kind: i64) with IO, Mut, Panic, Div {
     let now = rev_const(p, first + 1)
     let seal = rev_const(source, 1)
     if mechanism != rev_kind(source) || rev_const(source, 0) < 0 || now < rev_const(source, 0) || now >= seal || dt < 0 {
-        rev_error(p, 384, "invalid mechanism or decision time")
+        tc_coded_error(p, 384, "invalid mechanism or decision time")
         return
     }
     if kind == 5 {
         let env = rev_input(p, 5)
         let lower = rev_const(env, 0)
         if !token_is_ident_text(env, "seal_envelope_literal") || (lower >= 0 && (now >= lower || dt >= lower - now)) {
-            rev_error(p, 389, "arrival lacks a certified lower seal bound")
+            tc_coded_error(p, 389, "arrival lacks a certified lower seal bound")
         }
         return
     }
@@ -9369,7 +9379,7 @@ fn rev_check_time(p: i64, kind: i64) with IO, Mut, Panic, Div {
         start = rev_const(p, 2)
     }
     if start < now || start >= seal || dt >= seal - start || rev_const(p, first + 2) != seal {
-        rev_error(p, 384, "arrival must strictly precede seal")
+        tc_coded_error(p, 384, "arrival must strictly precede seal")
     }
 }
 
@@ -9438,37 +9448,37 @@ fn rev_check_call(p: i64) with IO, Mut, Panic, Div {
     let a = rev_input(p, 0)
     let b = rev_input(p, 1)
     if token_is_ident_text(p, "assert_independent_pair") && a == b && rev_coupled(a) {
-        rev_error(p, 375, "independence not proven after selection")
+        tc_coded_error(p, 375, "independence not proven after selection")
     }
     if token_is_ident_text(p, "nonlinear_reciprocal_exposure") && token_is_ident_text(b, "mean_across_groups") {
-        rev_error(p, 376, "nonlinear exposure on collapsed groups")
+        tc_coded_error(p, 376, "nonlinear exposure on collapsed groups")
     }
     if token_is_ident_text(p, "decide_individual_safety") && token_is_ident_text(a, "mean_across_groups") {
-        rev_error(p, 377, "group average cannot certify individual safety")
+        tc_coded_error(p, 377, "group average cannot certify individual safety")
     }
     if token_is_ident_text(p, "decide_gaussian_tail") && (token_is_ident_text(a, "mean_across_groups") || token_is_ident_text(a, "group_unit_observation")) {
-        rev_error(p, 377, "unresolved mixture cannot certify Gaussian tails")
+        tc_coded_error(p, 377, "unresolved mixture cannot certify Gaussian tails")
     }
     if token_is_ident_text(p, "group_unit_observation") {
         var q = p - 1
         while q > 0 && TK[q as usize] != 1 {
-            if token_is_ident_text(q, "seal_fold_group") && rev_const(q, 1) == rev_const(p, 3) { rev_error(p, 378, "sealed group reopened") }
+            if token_is_ident_text(q, "seal_fold_group") && rev_const(q, 1) == rev_const(p, 3) { tc_coded_error(p, 378, "sealed group reopened") }
             q = q - 1
         }
     }
     if token_is_ident_text(p, "q_inject_scaled") && (rev_const(p, 1) < 0 || rev_const(p, 1) != rev_const(p, 3)) {
-        rev_error(p, 379, "incompatible fixed-point scales")
+        tc_coded_error(p, 379, "incompatible fixed-point scales")
     }
     if token_is_ident_text(p, "certify_forensic_unique") && (token_is_ident_text(a, "qlift_damped_lane") || (token_is_ident_text(a, "attach_reversible_transcript") && token_is_ident_text(rev_input(a, 0), "qlift_damped_lane"))) {
-        rev_error(p, 379, "lossy lane lacks a matching reversible transcript")
+        tc_coded_error(p, 379, "lossy lane lacks a matching reversible transcript")
     }
     if token_is_ident_text(p, "adjoint_o1_raw_ste") || token_is_ident_text(p, "adjoint_o1_clarke_step") {
         if !token_is_ident_text(rev_definition(a) - 1, "reversible") || token_is_ident_text(b, "tape_allocated_primal") {
-            rev_error(p, 381, "adjoint requires a tape-free reversible primal")
+            tc_coded_error(p, 381, "adjoint requires a tape-free reversible primal")
         }
     }
     if token_is_ident_text(p, "certify_descent_step") { rev_check_tube(p, a) }
-    if token_is_ident_text(p, "unwrap_or_default_dose") { rev_error(p, 383, "refusal cannot be defaulted") }
+    if token_is_ident_text(p, "unwrap_or_default_dose") { tc_coded_error(p, 383, "refusal cannot be defaulted") }
     if rev_kind(p) != 0 {
         var uses: i64 = 0
         var q = p + 1
@@ -9476,26 +9486,26 @@ fn rev_check_call(p: i64) with IO, Mut, Panic, Div {
             if rev_prescription(q) != 0 && rev_input(q, 0) == p { uses = uses + 1 }
             q = q + 1
         }
-        if uses != 1 { rev_error(p, 383, "refusal must be discharged exactly once") }
+        if uses != 1 { tc_coded_error(p, 383, "refusal must be discharged exactly once") }
     }
     let kind = rev_prescription(p)
     if kind != 0 { rev_check_time(p, kind) }
     if token_is_ident_text(p, "decode_syndrome_o1") && !token_is_ident_text(a, "witness_syndrome_2moment") {
-        rev_error(p, 385, "decoding needs two syndrome moments")
+        tc_coded_error(p, 385, "decoding needs two syndrome moments")
     }
     if token_is_ident_text(p, "contract_affine_fwd") || token_is_ident_text(p, "contract_affine_bwd") || token_is_ident_text(p, "falsify_bidirectional_meet") {
         if !token_is_ident_text(rev_definition(a) - 1, "reversible") || token_is_ident_text(b, "drop_ulp_radius") || token_is_ident_text(rev_input(p, 2), "drop_ulp_radius") {
-            rev_error(p, 386, "reversible step and retained ULP radius required")
+            tc_coded_error(p, 386, "reversible step and retained ULP radius required")
         }
     }
     if token_is_ident_text(p, "unwrap_dark_point_unchecked") || token_is_ident_text(p, "extract_dark_bounds_checked") {
-        if !token_is_ident_text(a, "certify_nonempty_meet") { rev_error(p, 387, "uncertified latent extraction") }
+        if !token_is_ident_text(a, "certify_nonempty_meet") { tc_coded_error(p, 387, "uncertified latent extraction") }
     }
     if token_is_ident_text(p, "fuse_seq") || token_is_ident_text(p, "fuse_joint2") {
         if token_is_ident_text(b, "sample_persistent_at") {
             let tau = rev_input(b, 1)
             if token_is_ident_text(tau, "adaptive_tdm_clock") || (tau >= 0 && TK[tau as usize] == 13) {
-                rev_error(p, 388, "endogenous sample requires an innovation")
+                tc_coded_error(p, 388, "endogenous sample requires an innovation")
             }
         }
     }
@@ -11233,6 +11243,7 @@ fn local_meta_add(
     VAR_TY[idx as usize] = ty
     VAR_TY_HASH[idx as usize] = ty_hash
     VAR_UNSIGNED[idx as usize] = 0
+    VAR_DISCARDED[idx as usize] = false
     VAR_DECL_LOOP[idx as usize] = LOOP_DEPTH
     // KL-16b: fresh locals must not inherit shadow slots from a prior
     // function that reused the same VAR_* index after VAR_COUNT reset.
@@ -19228,6 +19239,7 @@ fn compile_primary() with IO, Mut, Panic, Div {
     SEQ_RECV_PLACE_SLOT = -1
     EXPR_TY = 0
     EXPR_TY_HASH = 0
+    EXPR_DISCARDED = false
     // GTT: fresh primary expression starts with empty channel topology.
     EXPR_CH_SET = 0
     EXPR_PARAM_USED = 0
@@ -21216,6 +21228,61 @@ fn compile_primary() with IO, Mut, Panic, Div {
             }
             if src_match(ns, ne - ns, "require_confidence") {
                 compile_require_confidence_call_x86(name_tok)
+                return
+            }
+            if ident_fi < 0 && src_match(ns, ne - ns, "with_method") {
+                EP = EP + 1
+                compile_or()
+                if EP + 4 >= TC || TK[EP as usize] != 28 || !token_is_ident_text(EP + 1, "method")
+                    || TK[(EP + 2) as usize] != 43 || !token_is_ident_text(EP + 3, "interval") || TK[(EP + 4) as usize] != 7 {
+                    tc_coded_error(name_tok, 353, "expected method: interval")
+                    return
+                }
+                EP = EP + 5
+                METHOD_END = EP
+                return
+            }
+            if ident_fi < 0 && src_match(ns, ne - ns, "require_exact") {
+                EP = EP + 1
+                compile_or()
+                if EXPR_DISCARDED || EXPR_CH_SET != 0 || EXPR_VSHADOW >= 0 || EXPR_TY != 2 || TK[EP as usize] != 7 {
+                    tc_coded_error(name_tok, 352, "require_exact refuses sources, unknown evidence and discards")
+                }
+                if TK[EP as usize] == 7 { EP = EP + 1 }
+                return
+            }
+            if ident_fi < 0 && src_match(ns, ne - ns, "drop_uncertainty") {
+                EP = EP + 1
+                let input_tok = EP
+                compile_or()
+                if EXPR_TY == 0 && knowledge_hash_is(EXPR_TY_HASH) {
+                    let input_hash = EXPR_TY_HASH
+                    EXPR_TY = knowledge_hash_inner_ty(input_hash)
+                    EXPR_TY_HASH = knowledge_hash_inner_hash(input_hash)
+                    em(0x48); em(0x8b); em(0x00)
+                }
+                if EXPR_TY != 2 { tc_error_hard(input_tok, "drop_uncertainty requires a floating input") }
+                if EP + 4 >= TC || TK[EP as usize] != 28 || !token_is_ident_text(EP + 1, "reason")
+                    || TK[(EP + 2) as usize] != 43 || TK[(EP + 3) as usize] != 5
+                    || TE[(EP + 3) as usize] - TS[(EP + 3) as usize] <= 2 || TK[(EP + 4) as usize] != 7 {
+                    tc_coded_error(name_tok, 351, "drop_uncertainty requires a nonempty literal reason")
+                    return
+                }
+                print("certificate: discard at "); print_src_loc_for_tok(name_tok)
+                print(" via "); lmr_print_tok(input_tok); print(" reason "); lmr_print_tok(EP + 3); print("\n")
+                EP = EP + 5
+                EXPR_IS_F64 = 1
+                expr_clear_derivative_shadows()
+                EXPR_DISCARDED = true
+                EXPR_CH_SET = 0
+                EXPR_PARAM_USED = 0
+                return
+            }
+            if ident_fi < 0 && src_match(ns, ne - ns, "require") {
+                EP = EP + 1
+                compile_or()
+                if EXPR_TY != 2 || TK[EP as usize] != 7 { tc_error_hard(name_tok, "require expects one f64 value"); return }
+                EP = EP + 1
                 return
             }
             if ident_fi < 0 && src_match(ns, ne - ns, "covariance_of") {
@@ -24988,6 +25055,7 @@ fn compile_primary() with IO, Mut, Panic, Div {
                 EXPR_HSHADOW_67 = VAR_HSHADOW_67[vi as usize]
                 EXPR_HSHADOW_77 = VAR_HSHADOW_77[vi as usize]
                 // β⁹ GTT: restore the variable's channel topology on load.
+                EXPR_DISCARDED = VAR_DISCARDED[vi as usize]
                 EXPR_CH_SET = VAR_CH_SET[vi as usize]
                 EXPR_PARAM_USED = VAR_PARAM_USED[vi as usize]
                 // #2776: an aggregate local names its field-shadow region.
@@ -25027,7 +25095,7 @@ fn compile_primary() with IO, Mut, Panic, Div {
             }
             var_mark_used(ns, ne)
             // Linear variable consumed inside a loop — would be consumed multiple times
-            if vi >= 0 && VAR_LINEAR[vi as usize] == 1 && LOOP_DEPTH > 0 {
+            if vi >= 0 && VAR_LINEAR[vi as usize] == 1 && LOOP_DEPTH > VAR_DECL_LOOP[vi as usize] {
                 tc_linear_violation(EP - 1, "linear value consumed in loop body")
             }
             // Affine variable used more than once
@@ -25226,6 +25294,7 @@ fn compile_postfix_tail() with IO, Mut, Panic, Div {
             let src_ty = EXPR_TY
             let src_hash = EXPR_TY_HASH
             let src_is_f64 = EXPR_IS_F64
+            let method_cast = METHOD_END == EP - 1
             let tns = TS[EP as usize]
             let tne = TE[EP as usize]
             scan_type(tp)
@@ -25281,6 +25350,7 @@ fn compile_postfix_tail() with IO, Mut, Panic, Div {
                 continue
             }
             if cast_ty == 1 && src_is_f64 == 1 {
+                if EXPR_CH_SET != 0 && !method_cast { tc_coded_error(EP, 350, "sourced cast needs a declared method") }
                 em(0x66); em(0x48); em(0x0f); em(0x6e); em(0xc0)
                 em(0xf2); em(0x48); em(0x0f); em(0x2c); em(0xc0)
             }
@@ -26876,6 +26946,8 @@ fn compile_multiplicative() with IO, Mut, Panic, Div {
         let left_sshadow_7 = EXPR_SSHADOW_7
         let left_sx = sx_snap()
         // GTT: capture LHS channel topology before right operand compiles (which resets EXPR_CH_SET).
+        let left_drop = EXPR_DISCARDED
+        let left_method = METHOD_END == op_tok
         let left_ch_set = EXPR_CH_SET
         let left_param_used = EXPR_PARAM_USED
         let left_hsh_00 = EXPR_HSHADOW_00; let left_hsh_01 = EXPR_HSHADOW_01
@@ -26967,6 +27039,9 @@ fn compile_multiplicative() with IO, Mut, Panic, Div {
         let fsh_sx_live = sx_any_at(left_sx) || sx_any_at(right_sx)
         // GTT: capture RHS channel topology before the big EXPR_* reset below.
         let right_ch_set = EXPR_CH_SET
+        if op == 20 && left_ty == 1 && ((left_ch_set != 0 && !left_method) || (right_ch_set != 0 && METHOD_END != EP)) {
+            tc_coded_error(op_tok, 350, "sourced integer division needs a declared method")
+        }
         let right_param_used = EXPR_PARAM_USED
         let right_hsh_00 = EXPR_HSHADOW_00; let right_hsh_01 = EXPR_HSHADOW_01
         let right_hsh_02 = EXPR_HSHADOW_02; let right_hsh_03 = EXPR_HSHADOW_03
@@ -28332,6 +28407,7 @@ fn compile_additive() with IO, Mut, Panic, Div {
         let left_ha_66 = EXPR_HSHADOW_66; let left_ha_67 = EXPR_HSHADOW_67
         let left_ha_77 = EXPR_HSHADOW_77
         // β⁹ GTT: capture LHS channel topology before RHS compiles (which resets EXPR_CH_SET).
+        let left_drop = EXPR_DISCARDED
         let left_ch_set_a = EXPR_CH_SET
         let left_param_used_a = EXPR_PARAM_USED
         EXPR_VSHADOW = -1
@@ -28943,6 +29019,7 @@ fn compile_additive() with IO, Mut, Panic, Div {
             }
         }
         // β⁹ GTT: channel topology of a + b, a - b is the union of operand topologies.
+        EXPR_DISCARDED = left_drop || EXPR_DISCARDED
         EXPR_CH_SET = left_ch_set_a | right_ch_set_a
         EXPR_PARAM_USED = left_param_used_a | right_param_used_a
         expr_mark_unsigned(add_left_uns)
@@ -33724,6 +33801,7 @@ fn compile_stmt() with IO, Mut, Panic, Div {
                 VAR_HSHADOW_77[vix as usize] = EXPR_HSHADOW_77
                 // β⁹ GTT: persist the RHS expression's channel topology
                 // into the newly-bound variable, then reset EXPR_CH_SET.
+                VAR_DISCARDED[vix as usize] = EXPR_DISCARDED
                 VAR_CH_SET[vix as usize] = EXPR_CH_SET
                 VAR_PARAM_USED[vix as usize] = EXPR_PARAM_USED
                 EXPR_VSHADOW = -1
@@ -33966,6 +34044,7 @@ fn compile_stmt() with IO, Mut, Panic, Div {
                     VAR_SSHADOW_3[ty_vi as usize] = EXPR_SSHADOW_3
                 }
                 // β⁹ GTT: update channel topology on var reassignment (mirrors let-declaration path)
+                VAR_DISCARDED[ty_vi as usize] = EXPR_DISCARDED
                 VAR_CH_SET[ty_vi as usize] = EXPR_CH_SET
                 VAR_PARAM_USED[ty_vi as usize] = EXPR_PARAM_USED
             }
@@ -47270,7 +47349,7 @@ fn compile_primary_a64() with IO, Mut, Panic, Div {
             var_mark_used(ns, ne)
             // Linear value consumed inside a loop -- it would be consumed more
             // than once (mirror of the x86 ident-load site).
-            if vi >= 0 && VAR_LINEAR[vi as usize] == 1 && LOOP_DEPTH > 0 {
+            if vi >= 0 && VAR_LINEAR[vi as usize] == 1 && LOOP_DEPTH > VAR_DECL_LOOP[vi as usize] {
                 tc_linear_violation(EP - 1, "linear value consumed in loop body")
             }
             // Affine value used more than once.
