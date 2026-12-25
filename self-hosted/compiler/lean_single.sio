@@ -1,11 +1,8 @@
 use parser::ast::*
 use check::owl_el::*
-// bootstrap/mini_native.sio — Self-contained native compiler for Sounio subset.
-// Compiles: fn, return, print("str"), let/var, arithmetic, if/else, while, function calls.
-// Produces standalone x86-64 Linux ELF. No imports — boot4 compatible.
-//
-// Usage: boot4.elf bootstrap/mini_native.sio /tmp/mini_native.elf
-//        /tmp/mini_native.elf input.sio output.elf
+// Source-tracking native compiler. The decision kernel uses the shared
+// ontology AST and EL classifier. Build from the repository root with
+// scripts/dev/refresh_lean_seed.sh and the committed bootstrap compiler.
 
 // ─── Global buffers ───
 var SRC: [i8; 16777216] = [0; 16777216]
@@ -22486,7 +22483,9 @@ fn compile_primary() with IO, Mut, Panic, Div {
                 let vc = VAR_COUNT
                 FN_EFFECTS[CURRENT_FN as usize] = old | mask
                 EP = EP + 3
+                HANDLED_FLOAT_DEPTH = HANDLED_FLOAT_DEPTH + 1
                 compile_primary()
+                HANDLED_FLOAT_DEPTH = HANDLED_FLOAT_DEPTH - 1
                 FN_EFFECTS[CURRENT_FN as usize] = old
                 VAR_COUNT = vc
                 return
@@ -35587,6 +35586,42 @@ fn tc_shared_ref_store(tok: i64) -> i64 with IO, Mut, Panic {
     return 0
 }
 
+// The native scalar representation coalesces f32 and f64. Keep enough
+// source information at a handled branch join to distinguish a contextual
+// literal from an already typed operand. Track all arms independent of order.
+var HANDLED_FLOAT_DEPTH: i64 = 0
+
+fn handled_float_arm(stop: i64) -> i64 with Mut, Panic, Div {
+    if HANDLED_FLOAT_DEPTH == 0 || LAST_STMT_HAS_VALUE == 0 || LAST_STMT_TY != 2 { return 0 }
+    var end = stop
+    if end > 0 && TK[(end - 1) as usize] == 9 { end = end - 1 }
+    var p = end - 1
+    let floor = FN_NAME_TOK[CURRENT_FN as usize]
+    while p > floor && TK[(p - 1) as usize] != 8 && TK[(p - 1) as usize] != 52 && TK[(p - 1) as usize] != 27 && TL[(p - 1) as usize] == TL[p as usize] { p = p - 1 }
+    if TK[p as usize] == 18 { p = p + 1 }
+    if p + 1 == end && TK[p as usize] == 53 {
+        flt_fill_bits_tok(p)
+        if FLT_BITS_OK == 0 || FLT_BITS > 0x47efffffe0000000 { return 2 }
+        return 0
+    }
+    var flags: i64 = 0
+    while p < end {
+        if TK[p as usize] == 3 {
+            var j = p - 1
+            while j > floor {
+                if TK[(j + 1) as usize] == 43 && tok_text_same(j, p) {
+                    if token_is_ident_text(j + 2, "f32") { flags = flags | 1 }
+                    if token_is_ident_text(j + 2, "f64") { flags = flags | 2 }
+                    break
+                }
+                j = j - 1
+            }
+        }
+        p = p + 1
+    }
+    flags
+}
+
 fn compile_stmt() with IO, Mut, Panic, Div {
     let k = TK[EP as usize]
     LAST_STMT_HAS_VALUE = 0
@@ -37389,6 +37424,7 @@ fn compile_stmt() with IO, Mut, Panic, Div {
         if TK[EP as usize] == 8 { EP = EP + 1 }
         while ep_before_body_close() && TK[EP as usize] != 9 && TK[EP as usize] != 0 { compile_stmt() }
         // β⁹ GTT week-6 stage-2: capture then-body's tail channel-set topology.
+        let then_width = handled_float_arm(EP)
         let if_then_ch_set = EXPR_CH_SET
         let then_has_value = LAST_STMT_HAS_VALUE
         let then_ty = LAST_STMT_TY
@@ -37496,6 +37532,7 @@ fn compile_stmt() with IO, Mut, Panic, Div {
             // Nested else-if (compile_stmt recursion) already propagates union
             // per this same rule, so EXPR_CH_SET is the full union from the
             // recursive call.
+            if (then_width | handled_float_arm(EP)) == 3 { tc_coded_error(if_tok, 7, "branches have incompatible float types") }
             let if_else_ch_set = EXPR_CH_SET
             let else_s0 = EXPR_SSHADOW
             let else_s1 = EXPR_SSHADOW_1
@@ -38097,6 +38134,7 @@ fn compile_stmt() with IO, Mut, Panic, Div {
         var match_ends: [i64; 256] = [0; 256]
         var match_ty: i64 = 0
         var match_hash: i64 = 0
+        var arm_width: i64 = 0
         var match_have_ty: i64 = 0
         var match_all_value: i64 = 1
         var match_arms: i64 = 0
@@ -38389,6 +38427,7 @@ fn compile_stmt() with IO, Mut, Panic, Div {
                 // β⁹ GTT week-7: OR arm's tail EXPR_CH_SET into the running union.
                 match_arms_ch_union = match_arms_ch_union | EXPR_CH_SET
                 // Count each alternative as a separate arm for exhaustiveness
+                arm_width = arm_width | handled_float_arm(EP)
                 match_arms = match_arms + OR_ALT_COUNT
                 if LAST_STMT_HAS_VALUE == 1 {
                     if match_have_ty == 0 { match_have_ty = 1; match_ty = LAST_STMT_TY; match_hash = LAST_STMT_TY_HASH }
@@ -38469,6 +38508,7 @@ fn compile_stmt() with IO, Mut, Panic, Div {
                     if TK[EP as usize] == 9 { EP = EP + 1 }
                 } else { compile_stmt() }
                 match_arms_ch_union = match_arms_ch_union | EXPR_CH_SET
+                arm_width = arm_width | handled_float_arm(EP)
                 match_arms = match_arms + 1
                 if LAST_STMT_HAS_VALUE == 1 {
                     if match_have_ty == 0 { match_have_ty = 1; match_ty = LAST_STMT_TY; match_hash = LAST_STMT_TY_HASH }
@@ -38523,6 +38563,7 @@ fn compile_stmt() with IO, Mut, Panic, Div {
                 } else { compile_stmt() }
                 // β⁹ GTT week-7: OR var-binding arm's tail EXPR_CH_SET into union.
                 match_arms_ch_union = match_arms_ch_union | EXPR_CH_SET
+                arm_width = arm_width | handled_float_arm(EP)
                 match_arms = match_arms + 1
                 // No guard → acts as wildcard for exhaustiveness
                 if vb_has_guard == 0 { if match_arms < 1000000 { match_arms = 1000000 } }
@@ -38602,7 +38643,8 @@ fn compile_stmt() with IO, Mut, Panic, Div {
                     }
                     // β⁹ GTT week-7: OR tagged-variant arm's tail EXPR_CH_SET into union.
                     match_arms_ch_union = match_arms_ch_union | EXPR_CH_SET
-                    match_arms = match_arms + 1
+                    arm_width = arm_width | handled_float_arm(EP)
+                match_arms = match_arms + 1
                     if LAST_STMT_HAS_VALUE == 1 {
                         if match_have_ty == 0 {
                             match_have_ty = 1
@@ -38637,7 +38679,8 @@ fn compile_stmt() with IO, Mut, Panic, Div {
                     }
                     // β⁹ GTT week-7: OR plain-enum arm's tail EXPR_CH_SET into union.
                     match_arms_ch_union = match_arms_ch_union | EXPR_CH_SET
-                    match_arms = match_arms + 1
+                    arm_width = arm_width | handled_float_arm(EP)
+                match_arms = match_arms + 1
                     if LAST_STMT_HAS_VALUE == 1 {
                         if match_have_ty == 0 {
                             match_have_ty = 1
@@ -38668,6 +38711,7 @@ fn compile_stmt() with IO, Mut, Panic, Div {
                 }
                 // β⁹ GTT week-7: OR wildcard arm's tail EXPR_CH_SET into union.
                 match_arms_ch_union = match_arms_ch_union | EXPR_CH_SET
+                arm_width = arm_width | handled_float_arm(EP)
                 match_arms = match_arms + 1
                 if LAST_STMT_HAS_VALUE == 1 {
                     if match_have_ty == 0 {
@@ -38700,6 +38744,7 @@ fn compile_stmt() with IO, Mut, Panic, Div {
             LAST_STMT_TY_HASH = 0
             return
         }
+        if arm_width == 3 { tc_coded_error(EP - 1, 18, "match arms have incompatible float types") }
         if match_arms > 0 && match_all_value == 1 && match_have_ty == 1 {
             LAST_STMT_HAS_VALUE = 1
             LAST_STMT_TY = match_ty
