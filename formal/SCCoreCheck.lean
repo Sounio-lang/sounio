@@ -252,6 +252,17 @@ def checkFile (source : String) : Check GTy := do
   let (_,env,run) ← readModule source
   infer env [] [] [] run
 
+private def methodError (dispatch impl : String) : String :=
+  let source := "# G1\nbound Read { m : Self -> num }\n" ++ impl ++ s!"\nrun Read.m[{dispatch}](drop(1))\n"
+  match checkFile source with
+  | .error code => code
+  | .ok _ => ""
+
+#guard methodError "num" "" == "E315"
+#guard methodError "Knowledge" "" == "E315"
+#guard methodError "num" "impl Read for num { m = 0 }" == "E351"
+#guard methodError "Knowledge" "impl Read for Knowledge { m = 0 }" == "E351"
+
 private def srcKey : Src → List Nat
   | .quantity n => [0,n]
   | .occurrence n (.io d r) => [1,n,d,r]
