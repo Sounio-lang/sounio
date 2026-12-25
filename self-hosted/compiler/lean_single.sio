@@ -4709,7 +4709,7 @@ fn knowledge_hash_make_mode(inner_ty: i64, inner_hash: i64, meta_mode: i64, eps_
         if eps_scaled < -1 { 0 }
         else { if eps_scaled >= 0 { eps_scaled + 2 } else { 1 } }
     let packed_ty = inner_ty + meta_mode * 16
-    let packed = eps_code + (packed_ty * 1048576) + (inner_hash * 67108864)
+    let packed = eps_code + (packed_ty * 1048576) + (inner_hash * 134217728)
     return 0 - packed
 }
 
@@ -4729,7 +4729,13 @@ fn knowledge_hash_meta_mode(h: i64) -> i64 with Panic, Mut {
 
 fn knowledge_hash_inner_hash(h: i64) -> i64 with Panic, Mut {
     let packed = 0 - h
-    return packed / 67108864
+    return packed / 134217728
+}
+
+// Bit 26 is orthogonal to confidence and the underlying scalar type.
+// Source, Literature and Measured satisfy the same provenance boundary.
+fn knowledge_trusted(h: i64) -> bool with Panic, Mut {
+    return h < 0 && ((0 - h) / 67108864) % 2 == 1
 }
 
 fn knowledge_hash_eps(h: i64) -> i64 with Panic, Mut {
@@ -5308,6 +5314,7 @@ fn ty_eq(k1: i64, h1: i64, k2: i64, h2: i64) -> bool with Panic, Div, Mut {
             if ty_eq(knowledge_hash_inner_ty(h1), knowledge_hash_inner_hash(h1), knowledge_hash_inner_ty(h2), knowledge_hash_inner_hash(h2)) == false {
                 return false
             }
+            if knowledge_trusted(h1) && !knowledge_trusted(h2) { return false }
             let req_mode = knowledge_hash_meta_mode(h1)
             let got_mode = knowledge_hash_meta_mode(h2)
             let req_eps = knowledge_hash_eps(h1)
@@ -8724,6 +8731,7 @@ fn scan_type(p0: i64) with IO, Mut, Panic, Div {
             let inner_ty = SCAN_TY
             let inner_hash = SCAN_TY_HASH
             var meta_mode: i64 = 0
+            var trusted = false
             var eps_scaled: i64 = -1
             var invalid_eps: i64 = 0
             var saw_eps_meta: i64 = 0
@@ -8805,7 +8813,9 @@ fn scan_type(p0: i64) with IO, Mut, Panic, Div {
                         p = skip_type_meta_item(meta_start, close_tk)
                     }
                 } else if TK[p as usize] == 3 {
-                    // Accept ignorable provenance/evidence tags like Derived.
+                    if token_is_ident_text(p, "Measured") || token_is_ident_text(p, "Source") || token_is_ident_text(p, "Literature") {
+                        trusted = true
+                    }
                     p = p + 1
                 } else {
                     invalid_eps = 1
@@ -8831,6 +8841,7 @@ fn scan_type(p0: i64) with IO, Mut, Panic, Div {
                 SCAN_TY_HASH = knowledge_hash_make_mode(inner_ty, inner_hash, meta_mode, -2)
             } else {
                 SCAN_TY_HASH = knowledge_hash_make_mode(inner_ty, inner_hash, meta_mode, eps_scaled)
+                if trusted { SCAN_TY_HASH = SCAN_TY_HASH - 67108864 }
             }
             SCAN_TY_NEXT = p
             return
@@ -17267,7 +17278,7 @@ fn compile_measure_call_x86(call_tok: i64) with IO, Mut, Panic, Div {
     em32(0 - (base_slot + 2) * 8)
     EXPR_IS_F64 = 0
     EXPR_TY = 0
-    EXPR_TY_HASH = knowledge_hash_make(value_ty, value_hash, eps_scaled)
+    EXPR_TY_HASH = knowledge_hash_make(value_ty, value_hash, eps_scaled) - 67108864
 }
 
 fn compile_acknowledge_call_x86(call_tok: i64) with IO, Mut, Panic, Div {
@@ -24215,7 +24226,11 @@ fn compile_primary() with IO, Mut, Panic, Div {
                 }
                 if SCAN_TY != 13 && (SCAN_TY != 0 || SCAN_TY_HASH != 0) && call_arg_type_compatible(SCAN_TY, SCAN_TY_HASH, EXPR_TY, EXPR_TY_HASH) == false {
                     if type_has_knowledge(SCAN_TY, SCAN_TY_HASH) || type_has_knowledge(EXPR_TY, EXPR_TY_HASH) {
-                        tc_epistemic_boundary(call_tok)
+                        if knowledge_trusted(SCAN_TY_HASH) && !knowledge_trusted(EXPR_TY_HASH) {
+                            tc_error_hard(call_tok, "error[E244]: Knowledge provenance boundary mismatch")
+                        } else {
+                            tc_epistemic_boundary(call_tok)
+                        }
                     } else {
                         let ont_r = try_tc_ontology_call_error(call_tok, SCAN_TY_HASH, EXPR_TY_HASH)
                         if ont_r == 0 { tc_linear_violation(call_tok, "error[E001]: Type mismatch in call argument — declared type does not match") }
@@ -25367,7 +25382,19 @@ fn compile_postfix_tail() with IO, Mut, Panic, Div {
                 continue
             }
             if cast_ty == 1 && src_is_f64 == 1 {
-                if EXPR_CH_SET != 0 && !method_cast { tc_coded_error(EP, 350, "sourced cast needs a declared method") }
+                if EXPR_CH_SET != 0 && !method_cast {
+                    if EXPR_PARAM_USED != 0 && EXPR_VSHADOW >= 0 {
+                        // Unknown parameter sources require a runtime exactness
+                        // check. Both signed zeros pass. NaNs cannot pass.
+                        em(0x50)
+                        emit_load_var(EXPR_VSHADOW)
+                        em(0x48); em(0xd1); em(0xe0)
+                        emit_int_trap_x86(0x74, "uncertain cast requires a declared method")
+                        em(0x58)
+                    } else {
+                        tc_coded_error(EP, 350, "sourced cast needs a declared method")
+                    }
+                }
                 em(0x66); em(0x48); em(0x0f); em(0x6e); em(0xc0)
                 em(0xf2); em(0x48); em(0x0f); em(0x2c); em(0xc0)
             }
@@ -28320,6 +28347,36 @@ fn compile_additive() with IO, Mut, Panic, Div {
         let op = TK[EP as usize]
         let add_left_uns = expr_unsigned_now()
         EP = EP + 1
+        // Adjacent +- is one uncertainty operator. Whitespace between
+        // the signs continues to mean addition of a negated expression.
+        if op == 17 && TK[EP as usize] == 18 && TE[op_tok as usize] == TS[EP as usize] {
+            if EXPR_TY != 2 { tc_error_hard(op_tok, "expected f64 value before +-") }
+            let base_slot = NEXT_SLOT
+            NEXT_SLOT = NEXT_SLOT + 3
+            emit_store_var(base_slot + 2)
+            EP = EP + 1
+            let sigma = EP
+            compile_multiplicative()
+            if EXPR_TY != 2 { tc_error_hard(op_tok, "expected f64 uncertainty after +-") }
+            em(0x66); em(0x48); em(0x0f); em(0x6e); em(0xc0)
+            em(0xf2); em(0x0f); em(0x59); em(0xc0)
+            em(0x66); em(0x48); em(0x0f); em(0x7e); em(0xc0)
+            emit_store_var(base_slot + 1)
+            em(0x31); em(0xc0)
+            emit_store_var(base_slot)
+            em(0x48); em(0x8d); em(0x85)
+            em32(0 - (base_slot + 2) * 8)
+            var eps: i64 = -1
+            if EP == sigma + 1 {
+                let scale = tok_scaled_million(sigma)
+                if scale >= 0 && scale <= 1000000 { eps = scale * scale / 1000000 }
+            }
+            expr_clear_derivative_shadows()
+            EXPR_IS_F64 = 0
+            EXPR_TY = 0
+            EXPR_TY_HASH = knowledge_hash_make(2, 0, eps)
+            continue
+        }
         if EXPR_TY == 14 {
             em(0x50)
             compile_multiplicative()
@@ -43117,7 +43174,7 @@ fn compile_measure_call_a64(call_tok: i64) with IO, Mut, Panic, Div {
     emit_lea_var_a64(base_slot + 2)
     EXPR_IS_F64 = 0
     EXPR_TY = 0
-    EXPR_TY_HASH = knowledge_hash_make(value_ty, value_hash, eps_scaled)
+    EXPR_TY_HASH = knowledge_hash_make(value_ty, value_hash, eps_scaled) - 67108864
 }
 
 // ─── Seq (a64) ───
@@ -46657,7 +46714,11 @@ fn compile_primary_a64() with IO, Mut, Panic, Div {
                 }
                 if (SCAN_TY != 0 || SCAN_TY_HASH != 0) && call_arg_type_compatible(SCAN_TY, SCAN_TY_HASH, EXPR_TY, EXPR_TY_HASH) == false {
                     if type_has_knowledge(SCAN_TY, SCAN_TY_HASH) || type_has_knowledge(EXPR_TY, EXPR_TY_HASH) {
-                        tc_epistemic_boundary(call_tok)
+                        if knowledge_trusted(SCAN_TY_HASH) && !knowledge_trusted(EXPR_TY_HASH) {
+                            tc_error_hard(call_tok, "error[E244]: Knowledge provenance boundary mismatch")
+                        } else {
+                            tc_epistemic_boundary(call_tok)
+                        }
                     } else {
                         let ont_r = try_tc_ontology_call_error(call_tok, SCAN_TY_HASH, EXPR_TY_HASH)
                         if ont_r == 0 { tc_linear_violation(call_tok, "error[E001]: Type mismatch in call argument — declared type does not match") }
