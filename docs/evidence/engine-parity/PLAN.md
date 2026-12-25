@@ -3,7 +3,7 @@ topic_id: repo.docs.evidence.engine-parity.plan
 authority: repo_only
 audience: users
 last_validated: 2026-12-25
-validated_by: slurm-55899
+validated_by: slurm-55985
 source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.evidence.engine-parity.plan
 -->
 
@@ -74,15 +74,18 @@ additional failures. The latter two groups comprised 298 Madaros-only,
 
 ### Reproduction
 
-The committed compiler input at `663942fed39b7fdc77baeb25614efa5b3c34215d`
+The committed compiler input at `ff4f5367d4bf31e2710ed0a5d424237a3958c384`
 produced the following x86-64 artifacts.
 
 | Artifact | SHA-256 |
 | --- | --- |
-| lean_single, identical final two generations | `9de05ee0ba618cce370c1d26a97ea5cb81efcc126a37b6520803711e8c6799c8` |
-| source-built Madaros, independent builds 55863 and 55868 | `ea9fb11c57ec7f9f272c374f20d578238df29ad753e83f422c9e4445d772f40e` |
+| lean_single, identical final two generations | `f72fec9b68f6477637422085e46bd9c76f4b5022ff42d594ec5a6e8c7314d4ea` |
+| source-built Madaros, independent builds 55983 and 55985 | `d8654a205d14dc126c63fe751507e2633e0d1421e5fba48e0482a42e5a9be897` |
 
-Slurm 55864 passed all 25 component gates. The self-parse gate checked 596
+Slurm 55986 passed all 26 component gates. After extracting the
+Hessian query from `compile_primary`, Madaros compiled the seed within
+the existing 65,536-instruction ceiling. That compiler reproduced the
+committed seed byte for byte. The self-parse gate checked 596
 tracked sources with seven previously recorded exceptions and no additions.
 The import-error gate requires the valid projection `.2` of a triple to
 print 1234 and the invalid `.3` to fail without writing an ELF.
@@ -96,6 +99,16 @@ The live Sporos L2 registry probe grew from 256 to 2,048 signatures.
 The old and new sources reproduced their respective ELF digests and
 both returned 42. The independent C++23 and Sounio L2 checks agreed
 on 1,824 native observations.
+
+The [whole-source bootstrap](../../../bootstrap/roots/sporos/README.md#verify-the-whole-source-bootstrap)
+builds the pinned standalone frontend twice with L2, checks its historical
+fixed point and uses it to compile the live source and its four imports
+twice. The direct L2 language cannot parse imports. The packet includes
+the additional source stage and the full module closure. The independently
+built compiler reproduced the reference from Gen2 through Gen7, with
+1,491 nonempty function intervals. Each of six individual mutations
+to the four modules, standalone source and standalone executable was
+rejected by the verifier.
 
 Run from a clean Linux x86-64 checkout.
 
@@ -182,6 +195,11 @@ serial and 2,937 parallel cases were present. The counts matched the table
 with zero unexpected verdicts, missing cases, new agreements or timeouts.
 The source-built Madaros matched Slurm 55863 byte for byte. The nine
 comparator and scheduling controls passed and the checkout stayed clean.
+
+The [scheduled-case replay](https://github.com/Sounio-lang/sounio/actions/runs/51855620506)
+passed on GitHub before the Hessian extraction. Slurm 55985 reran the
+full clean gate after that extraction in 31m49s and reproduced every
+count. Its source-built compiler matched Slurm 55983.
 
 Slurm 55690 independently verified the three nonzero exits in the alert,
 including `outside_mask=9` and the pinned M5 output marker. A repeat
