@@ -25616,35 +25616,31 @@ fn compile_postfix_tail() with IO, Mut, Panic, Div {
             if TK[EP as usize] == 4 {
                 let tup_idx = TV[EP as usize]
                 EP = EP + 1
-                if tup_idx > 1 {
-                    tc_error_hard(method_tok, "tuple index out of bounds")
-                }
-                // True slot counts from the element-type cache. Keys are now unique
-                // per element kind, so the cache is reliable. The packed 3-digit decode
-                // truncates for elements >= 1000 slots, which mis-routed `.1` of a
-                // large-first tuple to the aggregate path (returning a pointer instead
-                // of the scalar value) and truncated `.0` copies.
-                let tup_first_slots = tup_first_slots_true(EXPR_TY_HASH)
-                let tup_total_slots = tup_total_slots_true(EXPR_TY_HASH)
-                let tup_last_slots = tup_total_slots - tup_first_slots
-                // For a 3+-element tuple, `.1` is element INDEX 1, not "everything
-                // after element 0" (tup_last_slots) and not the LAST element (Bug G
-                // / issue #601) — recover its own slot count from the full cache
-                // row when present. `.2`+ remain rejected above (unchanged scope).
                 let fa_ci = tup_cache_lookup(EXPR_TY_HASH)
-                var elem1_slots_true: i64 = tup_last_slots
-                if fa_ci >= 0 && TUP_CACHE_TCOUNT[fa_ci as usize] > 2 && tup_idx == 1 {
-                    let e1s = ty_slot_count(TUP_CACHE_ELEM_TY[(fa_ci * 16 + 1) as usize], TUP_CACHE_ELEM_HASH[(fa_ci * 16 + 1) as usize])
-                    if e1s > 0 { elem1_slots_true = e1s }
+                var arity: i64 = 2
+                if fa_ci >= 0 { arity = TUP_CACHE_TCOUNT[fa_ci as usize] }
+                if tup_idx < 0 || tup_idx >= arity || tup_idx >= 16 {
+                    tc_error_hard(method_tok, "tuple index out of bounds")
+                    continue
                 }
-                let elem_slots = if tup_idx == 0 { tup_first_slots } else { elem1_slots_true }
-                if tup_idx == 0 {
-                    // rax already points to first element, keep as-is for now
-                } else {
-                    let byte_offset = tup_first_slots * 8   // .1 offset (collision-safe)
-                    if byte_offset > 0 && byte_offset < 2000000000 {
-                        em(0x48); em(0x05); em32(byte_offset)  // add rax, offset
+                let tup_first_slots = tup_first_slots_true(EXPR_TY_HASH)
+                let tup_last_slots = tup_total_slots_true(EXPR_TY_HASH) - tup_first_slots
+                var elem_slots = if tup_idx == 0 { tup_first_slots } else { tup_last_slots }
+                var offset_slots = if tup_idx == 0 { 0 } else { tup_first_slots }
+                // Full cache rows describe heterogeneous tuples in order.
+                // Compute the offset from the widths of all preceding elements.
+                if arity > 2 {
+                    offset_slots = 0
+                    var k: i64 = 0
+                    while k <= tup_idx {
+                        let pos = fa_ci * 16 + k
+                        elem_slots = ty_slot_count(TUP_CACHE_ELEM_TY[pos as usize], TUP_CACHE_ELEM_HASH[pos as usize])
+                        if k < tup_idx { offset_slots = offset_slots + elem_slots }
+                        k = k + 1
                     }
+                }
+                if offset_slots > 0 {
+                    em(0x48); em(0x05); em32(offset_slots * 8)
                 }
                 if elem_slots == 1 {
                     // Scalar element: dereference so rax holds the value. Take the type
@@ -25663,8 +25659,8 @@ fn compile_postfix_tail() with IO, Mut, Panic, Div {
                             EXPR_TY = TUP_CACHE_FIRST_TY[sc_ci as usize]
                             EXPR_TY_HASH = TUP_CACHE_FIRST_HASH[sc_ci as usize]
                         } else if TUP_CACHE_TCOUNT[sc_ci as usize] > 2 {
-                            EXPR_TY = TUP_CACHE_ELEM_TY[(sc_ci * 16 + 1) as usize]
-                            EXPR_TY_HASH = TUP_CACHE_ELEM_HASH[(sc_ci * 16 + 1) as usize]
+                            EXPR_TY = TUP_CACHE_ELEM_TY[(sc_ci * 16 + tup_idx) as usize]
+                            EXPR_TY_HASH = TUP_CACHE_ELEM_HASH[(sc_ci * 16 + tup_idx) as usize]
                         } else {
                             EXPR_TY = TUP_CACHE_LAST_TY[sc_ci as usize]
                             EXPR_TY_HASH = TUP_CACHE_LAST_HASH[sc_ci as usize]
@@ -25684,8 +25680,8 @@ fn compile_postfix_tail() with IO, Mut, Panic, Div {
                             EXPR_TY = TUP_CACHE_FIRST_TY[tup_ci as usize]
                             EXPR_TY_HASH = TUP_CACHE_FIRST_HASH[tup_ci as usize]
                         } else if TUP_CACHE_TCOUNT[tup_ci as usize] > 2 {
-                            EXPR_TY = TUP_CACHE_ELEM_TY[(tup_ci * 16 + 1) as usize]
-                            EXPR_TY_HASH = TUP_CACHE_ELEM_HASH[(tup_ci * 16 + 1) as usize]
+                            EXPR_TY = TUP_CACHE_ELEM_TY[(tup_ci * 16 + tup_idx) as usize]
+                            EXPR_TY_HASH = TUP_CACHE_ELEM_HASH[(tup_ci * 16 + tup_idx) as usize]
                         } else {
                             EXPR_TY = TUP_CACHE_LAST_TY[tup_ci as usize]
                             EXPR_TY_HASH = TUP_CACHE_LAST_HASH[tup_ci as usize]
