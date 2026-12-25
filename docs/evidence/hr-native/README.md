@@ -132,7 +132,7 @@ verified route reports and XSIM traces.
 
 ## Distributed compiler
 
-[Slurm job 54662](../gen2-fixpoint/39936b1dd91aee2d57acbe1d92bb92c5b8e1d203f17e2b1f207b28aa03c26f46.md) rebuilt the distributed executable and verified the Gen2 and Gen3 fixed point.
+[Slurm job 54785](../gen2-fixpoint/d08aaf0d0dc1e0b3276e5ebaaaaea206733e19e287a1eb9647e492d71480065f.md) rebuilt the distributed executable and verified the Gen2 and Gen3 fixed point.
 
 With `SOUNIO_REQUIRE_COMMITTED_MADAROS=1`, the launcher reproduced the
 [complete input manifest](../hr-local/inputs.sha256). CI checks both
@@ -148,10 +148,15 @@ The raw capture matched job 53854 byte for byte. The run directory is
 
 After review, the compiler learned to preserve statements on the same
 line as the outer braces, ignore nested block comments and compare
-output bytes on readback. [Job 54665](shipped-physical.json) repeated
+output bytes on readback. [Job 54665](physical-54665.json) repeated
 the physical checks with the corrected distribution. The full input
 manifest and raw capture matched job 54502 byte for byte. Its run
 directory is `/orangefs/training/hr-official-20261225/device-54662`.
+
+The final distribution includes a PTX signature correction for Pireus.
+[Job 54788](shipped-physical.json) replayed the four kernels from that
+distribution on the U250. The input manifest and trace again matched.
+The run directory is `/orangefs/training/hr-official-20261225/device-54785`.
 
 ## Reproduction and reuse
 
