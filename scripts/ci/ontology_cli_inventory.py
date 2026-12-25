@@ -9,9 +9,9 @@ MANIFEST = Path(__file__).parent / "fixtures/ontology_cli_cases.sha256"
 
 
 def fingerprint(body: str) -> str:
-    # Bash normalizes comments and indentation. Ignore result labels, but
-    # retain the actual verdict, assertions and literal batch input.
-    body = re.sub(r'^ +(ok|fail) "[^"\n]*";?$', r"\1", body, flags=re.M)
+    # Ignore only static result labels. Shell expansions can fail before
+    # the verdict is recorded, so keep dynamic arguments in the inventory.
+    body = re.sub(r'^ +(ok|fail) "[^"$`\\\n]*";?$', r"\1", body, flags=re.M)
     return hashlib.sha256(body.encode()).hexdigest()
 
 

@@ -63,6 +63,7 @@ exit 1
             ("\ntest_unresolved\n", "\n"),
             ("\ntest_unresolved\n", "\ntest_batch\n"),
             ("cases=(", "test_forgotten() { :; }\ncases=("),
+            ('ok "resolve CURIE"', 'ok "resolve CURIE $n"'),
             ("NONEXISTENT:999", "ALG:0000001"),
             ("grep -q 'unresolved'", "grep -q 'resolved'"),
         ]:
