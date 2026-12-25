@@ -11259,6 +11259,9 @@ fn local_meta_add(
     VAR_TY_HASH[idx as usize] = ty_hash
     VAR_UNSIGNED[idx as usize] = 0
     VAR_DISCARDED[idx as usize] = false
+    VAR_MEAS_ID[idx as usize] = 0
+    VAR_CH_SET[idx as usize] = 0
+    VAR_PARAM_USED[idx as usize] = 0
     VAR_DECL_LOOP[idx as usize] = LOOP_DEPTH
     // KL-16b: fresh locals must not inherit shadow slots from a prior
     // function that reused the same VAR_* index after VAR_COUNT reset.
@@ -15101,6 +15104,10 @@ fn emit_fo_channel_contrib_sub_x86(acc_slot: i64, ls: i64, rs: i64, ch: i64) wit
 fn emit_fo_channel_cov_x86(acc_slot: i64, ls: i64, rs: i64, ch: i64) with Mut {
     if ch < 0 || ch >= 8 { return }
     let iv = CHANNEL_INPUT_VAR_SLOT[ch as usize]
+    emit_cov_product(acc_slot, ls, rs, iv)
+}
+
+fn emit_cov_product(acc_slot: i64, ls: i64, rs: i64, iv: i64) with Mut {
     if iv < 0 { return }
     if ls < 0 || rs < 0 { return }
     emit_load_var(ls)
@@ -15148,6 +15155,38 @@ fn emit_fo_cov_slot_x86(
     emit_fo_channel_cov_x86(cov, ls6, rs6, 6)
     emit_fo_channel_cov_x86(cov, ls7, rs7, 7)
     sx_emit_accum_x86(cov, lsx, rsx, 0)
+    if RHO_COUNT > 0 {
+        var lv8: [i64; 8] = [-1; 8]
+        lv8[0] = ls0
+        lv8[1] = ls1
+        lv8[2] = ls2
+        lv8[3] = ls3
+        lv8[4] = ls4
+        lv8[5] = ls5
+        lv8[6] = ls6
+        lv8[7] = ls7
+        var rv8: [i64; 8] = [-1; 8]
+        rv8[0] = rs0
+        rv8[1] = rs1
+        rv8[2] = rs2
+        rv8[3] = rs3
+        rv8[4] = rs4
+        rv8[5] = rs5
+        rv8[6] = rs6
+        rv8[7] = rs7
+        var i: i64 = 0
+        while i < RHO_COUNT {
+            let a = RHO_LEFT[i as usize]
+            let b = RHO_RIGHT[i as usize]
+            let la = if a < 8 { lv8[a as usize] } else { sx_at(lsx, a - 8) }
+            let lb = if b < 8 { lv8[b as usize] } else { sx_at(lsx, b - 8) }
+            let ra = if a < 8 { rv8[a as usize] } else { sx_at(rsx, a - 8) }
+            let rb = if b < 8 { rv8[b as usize] } else { sx_at(rsx, b - 8) }
+            emit_cov_product(cov, la, rb, RHO_SLOT[i as usize])
+            emit_cov_product(cov, lb, ra, RHO_SLOT[i as usize])
+            i = i + 1
+        }
+    }
     return cov
 }
 
@@ -17202,7 +17241,96 @@ fn clear_tangents_x86() with Mut {
     EXPR_HSHADOW_77 = -1
 }
 
+// Distinct source pairs used in the current function. Rebinding a pair
+// overwrites its covariance in this invocation's stack frame.
+var VAR_MEAS_ID: [i64; 2048] = [0; 2048]
+var RHO_COUNT: i64 = 0
+var RHO_RESERVED: i64 = 0
+var RHO_LEFT: [i64; 496] = [0; 496]
+var RHO_RIGHT: [i64; 496] = [0; 496]
+var RHO_SLOT: [i64; 496] = [0; 496]
+
+fn rho_source(v: i64) -> i64 with Mut {
+    if v < 0 { return -1 }
+    var i: i64 = 0
+    while i < 8 {
+        if CHANNEL_INPUT_VAR_SLOT[i as usize] == v { return i }
+        i = i + 1
+    }
+    while i < 32 {
+        if CHVAR_SX[(i - 8) as usize] == v { return i }
+        i = i + 1
+    }
+    -1
+}
+
+fn compile_correlate_x86(tok: i64) with IO, Mut, Panic, Div {
+    EP = EP + 1
+    expr_clear_derivative_shadows()
+    let left_vi = var_find_idx(TS[EP as usize], TE[EP as usize])
+    compile_or()
+    let lv = EXPR_VSHADOW
+    if TK[EP as usize] != 28 { tc_error_hard(tok, "correlate expects three arguments"); return }
+    EP = EP + 1
+    expr_clear_derivative_shadows()
+    let right_vi = var_find_idx(TS[EP as usize], TE[EP as usize])
+    compile_or()
+    let rv = EXPR_VSHADOW
+    if TK[EP as usize] != 28 { tc_error_hard(tok, "correlate expects a correlation"); return }
+    EP = EP + 1
+    let start = EP
+    compile_or()
+    let lit = if TK[start as usize] == 18 { start + 1 } else { start }
+    if TK[EP as usize] != 7 { tc_error_hard(tok, "correlate expects three arguments"); return }
+    if EP == lit + 1 && tok_scaled_million(lit) > 1000000 { tc_coded_error(tok, 332, "correlation outside [-1,1]") }
+    EP = EP + 1
+    if EXPR_TY == 1 { emit_i64_to_f64_in_rax_x86() }
+    else if EXPR_TY != 2 { tc_error_hard(tok, "expected a numeric correlation") }
+    var a = rho_source(lv)
+    var b = rho_source(rv)
+    if (left_vi >= 0 && left_vi == right_vi) || (a >= 0 && a == b) {
+        tc_coded_error(tok, 333, "cannot correlate a source with itself")
+        return
+    }
+    if a < 0 || b < 0 || (left_vi >= 0 && VAR_MEAS_ID[left_vi as usize] > 64)
+        || (right_vi >= 0 && VAR_MEAS_ID[right_vi as usize] > 64) {
+        tc_coded_error(tok, 303, "unresolved correlation source refused instead of reading 0")
+        return
+    }
+    if a > b { let tmp = a; a = b; b = tmp }
+    var idx: i64 = 0
+    while idx < RHO_COUNT && (RHO_LEFT[idx as usize] != a || RHO_RIGHT[idx as usize] != b) { idx = idx + 1 }
+    if idx == RHO_COUNT {
+        RHO_LEFT[idx as usize] = a
+        RHO_RIGHT[idx as usize] = b
+        if idx >= RHO_RESERVED { tc_error_hard(tok, "correlation slot unavailable"); return }
+        RHO_COUNT = RHO_COUNT + 1
+    }
+    // Ordered bit magnitudes also reject NaN and infinities.
+    em(0x50)
+    em(0x48); em(0xd1); em(0xe0)
+    em(0x48); em(0xb9); em64(9214364837600034816)
+    em(0x48); em(0x39); em(0xc8)
+    emit_int_trap_x86(0x76, "correlation outside [-1,1]")
+    emit_load_var(lv)
+    emit_sqrt_builtin_x86()
+    em(0x50)
+    emit_load_var(rv)
+    emit_sqrt_builtin_x86()
+    em(0x59)
+    emit_f64_mul_from_rcx_rax_x86()
+    em(0x59)
+    emit_f64_mul_from_rcx_rax_x86()
+    emit_store_var(RHO_SLOT[idx as usize])
+    expr_clear_derivative_shadows()
+    emit_imm64(0)
+    EXPR_TY = 5
+    EXPR_TY_HASH = 0
+    EXPR_IS_F64 = 0
+}
+
 fn compile_measure_call_x86(call_tok: i64) with IO, Mut, Panic, Div {
+    MEAS_CALL_IDX = MEAS_CALL_IDX + 1
     EP = EP + 1
     var value_ty: i64 = 0
     var value_hash: i64 = 0
@@ -21345,6 +21473,10 @@ fn compile_primary() with IO, Mut, Panic, Div {
                 EP = EP + 1
                 return
             }
+            if ident_fi < 0 && src_match(ns, ne - ns, "correlate") {
+                compile_correlate_x86(name_tok)
+                return
+            }
             if ident_fi < 0 && src_match(ns, ne - ns, "covariance_of") {
                 EP = EP + 1
                 expr_clear_derivative_shadows()
@@ -21524,6 +21656,30 @@ fn compile_primary() with IO, Mut, Panic, Div {
                         emit_f64_add_from_rcx_rax_x86()
                     }
                     ch = ch + 1
+                }
+                var pair: i64 = 0
+                while pair < RHO_COUNT {
+                    let a = RHO_LEFT[pair as usize]
+                    let b = RHO_RIGHT[pair as usize]
+                    if b < 8 {
+                        let hidx = if b < 4 { a * (9 - a) / 2 + b - a }
+                            else if a < 4 { 10 + a * 4 + b - 4 }
+                            else { 36 - (8 - a) * (9 - a) / 2 + b - a }
+                        let h = KL16G_HTRI[hidx as usize]
+                        if h >= 0 {
+                            em(0x50)
+                            emit_load_var(h)
+                            em(0x50)
+                            emit_load_var(RHO_SLOT[pair as usize])
+                            em(0x59)
+                            emit_f64_mul_from_rcx_rax_x86()
+                            em(0x50); em(0x59)
+                            emit_f64_add_from_rcx_rax_x86()
+                            em(0x59)
+                            emit_f64_add_from_rcx_rax_x86()
+                        }
+                    }
+                    pair = pair + 1
                 }
                 em(0x50)
                 emit_imm64(4602678819172646912)
@@ -33579,6 +33735,7 @@ fn compile_stmt() with IO, Mut, Panic, Div {
                 VAR_MUT[(VAR_COUNT - 1) as usize] = decl_is_mut
             }
         } else {
+            let init_tok = EP
             if has_eq == 0 {
                 // `var x: T` with no initializer (#2817): bind zero. Used to be
                 // compile_or(), which consumed the next statement as the value.
@@ -33986,6 +34143,7 @@ fn compile_stmt() with IO, Mut, Panic, Div {
                 EXPR_CH_SET = 0
                 EXPR_PARAM_USED = 0
             }
+            if VAR_COUNT > 0 && token_is_ident_text(init_tok, "measure") { VAR_MEAS_ID[(VAR_COUNT - 1) as usize] = MEAS_CALL_IDX }
         }
         return
     }
@@ -38980,7 +39138,7 @@ fn fsh_scan_active() -> bool with Panic, Mut {
         if TK[p as usize] == 3 && TK[(p + 1) as usize] == 6 {
             let a = TS[p as usize]
             let l = TE[p as usize] - a
-            if src_match(a, l, "second_order_mean") || src_match(a, l, "covariance_of") || src_match(a, l, "variance_of") || src_match(a, l, "sensitivity_of")
+            if src_match(a, l, "correlate") || src_match(a, l, "second_order_mean") || src_match(a, l, "covariance_of") || src_match(a, l, "variance_of") || src_match(a, l, "sensitivity_of")
                 || src_match(a, l, "hessian_wrt") || src_match(a, l, "hessian_of") || src_match(a, l, "uncertainty_of") {
                 return true
             }
@@ -40898,6 +41056,7 @@ fn compile_all() -> i64 with IO, Mut, Panic, Div {
     EXPR_HSHADOW_55 = -1; EXPR_HSHADOW_56 = -1; EXPR_HSHADOW_57 = -1
     EXPR_HSHADOW_66 = -1; EXPR_HSHADOW_67 = -1
     EXPR_HSHADOW_77 = -1
+        RHO_COUNT = 0
         MEAS_CALL_IDX = 0
         MEAS_KNOW_IDX = 0
         KM_CACHE_COUNT = 0
@@ -41169,6 +41328,22 @@ fn compile_all() -> i64 with IO, Mut, Panic, Div {
         }
         EXPR_PARAM_USED = 0
 
+        // Start each covariance at zero even when its declaration is
+        // conditional. A repeated declaration replaces the previous value.
+        RHO_RESERVED = 0
+        if FSH_ACTIVE != 0 {
+            var rp = p
+            while rp < body_close && RHO_RESERVED < 496 {
+                if token_is_ident_text(rp, "correlate") && TK[(rp + 1) as usize] == 6 {
+                    RHO_SLOT[RHO_RESERVED as usize] = NEXT_SLOT
+                    emit_imm64(0)
+                    emit_store_var(NEXT_SLOT)
+                    NEXT_SLOT = NEXT_SLOT + 1
+                    RHO_RESERVED = RHO_RESERVED + 1
+                }
+                rp = rp + 1
+            }
+        }
         // Emit non-zero global initializers once, at main's entry.
         // BSS already zeros globals, so this only matters for inits like
         // `var PI: f64 = 3.14159` where the declared value is not zero.
