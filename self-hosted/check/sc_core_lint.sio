@@ -1,0 +1,942 @@
+// Core Lint over generic Sounio Core (SC) — L2/E12 start.
+//
+// Design: docs/compiler/SC_CORE_LINT_E12.md. Shape: SC_GENERIC_SHAPE_P1.md
+// (tabs / e [tau] / where, gate P1 approved with conditions). Step-1 typing:
+// SC_GRAMMAR_AND_TYPING.md section 4.
+//
+// The lint READS elaborated SC: type arguments live in the tapp node and are
+// never re-derived. Every refusal records a named obligation (code below);
+// bound refusals are E315-class and must coincide with the elaborator's E315
+// under the same obligation name OBL-BOUND-<Trait>-on-<alpha>.
+//
+// Self-contained start: no pipeline wiring (no elaborator exists yet), no
+// OCaml twin (E13), no Lean edits (E11). Flat arrays, scl_ prefix, helpers
+// before callers. Test runner: scl_run_tests() -> passed, or -failed.
+
+// Obligation codes (names in SC_CORE_LINT_E12.md section 3)
+let SCL_OBL_SCOPE: i64 = 1
+let SCL_OBL_TAPP_MISSING: i64 = 2
+let SCL_OBL_TAPP_ARITY: i64 = 3
+let SCL_OBL_BOUND: i64 = 4
+let SCL_OBL_CONTRACT: i64 = 5
+let SCL_OBL_REQUIRE: i64 = 6
+let SCL_OBL_REQUIRE_EXACT: i64 = 7
+let SCL_OBL_KNIGHT_BOUNDS: i64 = 8
+let SCL_OBL_KNIGHT_CONSISTENT: i64 = 9
+let SCL_OBL_PROJ: i64 = 10
+let SCL_OBL_VAR: i64 = 11
+let SCL_OBL_TYPE: i64 = 12
+
+// Contract P: only the P1 minimum exists until E11 fixes the language.
+let SCL_P_NONE: i64 = 0
+let SCL_P_PRESERVES_NO_K: i64 = 1
+
+// Type kinds
+let SCL_TY_NUM: i64 = 0
+let SCL_TY_KN: i64 = 1
+let SCL_TY_PAIR: i64 = 2
+let SCL_TY_VAR: i64 = 3
+
+// Expression kinds (step-1 constructors, plus tapp / call / boundop)
+let SCL_E_LIT: i64 = 0
+let SCL_E_KNIGHT: i64 = 1
+let SCL_E_GAUSS: i64 = 2
+let SCL_E_VAR: i64 = 3
+let SCL_E_LET: i64 = 4
+let SCL_E_ADD: i64 = 5
+let SCL_E_SUB: i64 = 6
+let SCL_E_SCALE: i64 = 7
+let SCL_E_MULK: i64 = 8
+let SCL_E_PAIR: i64 = 9
+let SCL_E_FST: i64 = 10
+let SCL_E_SND: i64 = 11
+let SCL_E_TAPP: i64 = 12
+let SCL_E_CALL: i64 = 13
+let SCL_E_OPAQUE: i64 = 14
+let SCL_E_REQUIRE: i64 = 15
+let SCL_E_REQUIRE_EXACT: i64 = 16
+let SCL_E_BOUNDOP: i64 = 17
+
+pub struct ScTy {
+    pub kind: i64,
+    pub alpha: i64,
+    pub a_mask: i64,
+    pub k_mask: i64,
+    pub a_unk: bool,
+    pub k_unk: bool,
+    pub form: i64,
+    pub lhs: i64,
+    pub rhs: i64,
+}
+
+// Static Knightian form (Lean `Option LinF`), 3-state abstraction:
+// 0 untracked (none), 1 tracked quiet (some l, not live), 2 tracked live.
+// Cancellation of two live forms is untracked here (conservative: a require
+// then needs K empty). Full LinF coefficients are E13-alignment work.
+let SCL_FORM_NONE: i64 = 0
+let SCL_FORM_QUIET: i64 = 1
+let SCL_FORM_LIVE: i64 = 2
+
+pub struct ScExpr {
+    pub kind: i64,
+    pub a: i64,
+    pub b: i64,
+    pub aux: i64,
+    pub aux2: i64,
+    pub lo: i64,
+    pub hi: i64,
+}
+
+// One explicit type application e [tau, ...]: arguments READ, never inferred.
+// arg_ty[i] is a ScTy index; arg_concrete[i] is the concrete type id used for
+// impl lookup (the head the surface impl table keys on, e.g. i64/bool ids in
+// tests). Both come from the elaborator; the lint derives neither.
+pub struct ScTapp {
+    pub item: i64,
+    pub count: i64,
+    pub arg_ty: [i64; 4],
+    pub arg_concrete: [i64; 4],
+}
+
+pub struct ScItem {
+    pub tabs_count: i64,
+    pub alphas: [i64; 4],
+    pub bound_trait: [i64; 4],
+    pub contract: [i64; 4],
+    pub param_var: i64,
+    pub param_ty: i64,
+    pub ret_ty: i64,
+    pub body: i64,
+}
+
+pub struct ScImpl {
+    pub trait_id: i64,
+    pub type_id: i64,
+    pub k_injects: bool,
+}
+
+pub struct ScLintCtx {
+    pub tys: [ScTy; 256],
+    pub ty_count: i64,
+    pub exprs: [ScExpr; 256],
+    pub expr_count: i64,
+    pub tapps: [ScTapp; 64],
+    pub tapp_count: i64,
+    pub items: [ScItem; 32],
+    pub item_count: i64,
+    pub impls: [ScImpl; 64],
+    pub impl_count: i64,
+    pub env_var: [i64; 64],
+    pub env_ty: [i64; 64],
+    pub env_count: i64,
+    pub cur_item: i64,
+    pub depth: i64,
+    pub ref_code: [i64; 64],
+    pub ref_a: [i64; 64],
+    pub ref_b: [i64; 64],
+    pub ref_count: i64,
+}
+
+fn scl_empty_ty() -> ScTy {
+    ScTy { kind: 0, alpha: 0 - 1, a_mask: 0, k_mask: 0, a_unk: false, k_unk: false, form: 0, lhs: 0 - 1, rhs: 0 - 1 }
+}
+
+fn scl_empty_expr() -> ScExpr {
+    ScExpr { kind: 0, a: 0 - 1, b: 0 - 1, aux: 0, aux2: 0, lo: 0, hi: 0 }
+}
+
+fn scl_empty_tapp() -> ScTapp {
+    ScTapp { item: 0 - 1, count: 0, arg_ty: [0 - 1, 0 - 1, 0 - 1, 0 - 1], arg_concrete: [0 - 1, 0 - 1, 0 - 1, 0 - 1] }
+}
+
+fn scl_empty_item() -> ScItem {
+    ScItem { tabs_count: 0, alphas: [0 - 1, 0 - 1, 0 - 1, 0 - 1], bound_trait: [0, 0, 0, 0], contract: [0, 0, 0, 0], param_var: 0, param_ty: 0 - 1, ret_ty: 0 - 1, body: 0 - 1 }
+}
+
+fn scl_empty_impl() -> ScImpl {
+    ScImpl { trait_id: 0, type_id: 0, k_injects: false }
+}
+
+fn scl_ctx_new() -> ScLintCtx with Mut, Panic, Div {
+    var ctx = ScLintCtx {
+        tys: [scl_empty_ty(); 256], ty_count: 0,
+        exprs: [scl_empty_expr(); 256], expr_count: 0,
+        tapps: [scl_empty_tapp(); 64], tapp_count: 0,
+        items: [scl_empty_item(); 32], item_count: 0,
+        impls: [scl_empty_impl(); 64], impl_count: 0,
+        env_var: [0; 64], env_ty: [0; 64], env_count: 0,
+        cur_item: 0 - 1, depth: 0,
+        ref_code: [0; 64], ref_a: [0; 64], ref_b: [0; 64], ref_count: 0,
+    }
+    ctx
+}
+
+// Source sets are masks over source ids 0..40; a fresh residue of node n
+// takes bit 41 + (n mod 20). Capacity is a start-of-E12 limit, stated here.
+fn scl_bit(id: i64) -> i64 with Mut, Panic, Div {
+    var r: i64 = 1
+    var i: i64 = 0
+    while i < id {
+        r = r * 2
+        i = i + 1
+    }
+    r
+}
+
+fn scl_refuse(ctx: &! ScLintCtx, code: i64, a: i64, b: i64) with Mut, Panic, Div {
+    if ctx.ref_count >= 64 { return }
+    ctx.ref_code[ctx.ref_count as usize] = code
+    ctx.ref_a[ctx.ref_count as usize] = a
+    ctx.ref_b[ctx.ref_count as usize] = b
+    ctx.ref_count = ctx.ref_count + 1
+}
+
+fn scl_has_refusal(ctx: &ScLintCtx, code: i64) -> bool with Mut, Panic, Div {
+    var i: i64 = 0
+    while i < ctx.ref_count {
+        if ctx.ref_code[i as usize] == code { return true }
+        i = i + 1
+    }
+    false
+}
+
+fn scl_add_ty(ctx: &! ScLintCtx, ty: ScTy) -> i64 with Mut, Panic, Div {
+    let idx = ctx.ty_count
+    ctx.tys[idx as usize] = ty
+    ctx.ty_count = ctx.ty_count + 1
+    idx
+}
+
+fn scl_ty_num(ctx: &! ScLintCtx) -> i64 with Mut, Panic, Div {
+    scl_add_ty(ctx, ScTy { kind: 0, alpha: 0 - 1, a_mask: 0, k_mask: 0, a_unk: false, k_unk: false, form: 0, lhs: 0 - 1, rhs: 0 - 1 })
+}
+
+fn scl_ty_kn(ctx: &! ScLintCtx, a_mask: i64, k_mask: i64, a_unk: bool, k_unk: bool, form: i64) -> i64 with Mut, Panic, Div {
+    scl_add_ty(ctx, ScTy { kind: 1, alpha: 0 - 1, a_mask: a_mask, k_mask: k_mask, a_unk: a_unk, k_unk: k_unk, form: form, lhs: 0 - 1, rhs: 0 - 1 })
+}
+
+fn scl_ty_var(ctx: &! ScLintCtx, alpha: i64) -> i64 with Mut, Panic, Div {
+    scl_add_ty(ctx, ScTy { kind: 3, alpha: alpha, a_mask: 0, k_mask: 0, a_unk: false, k_unk: false, form: 0, lhs: 0 - 1, rhs: 0 - 1 })
+}
+
+fn scl_ty_pair(ctx: &! ScLintCtx, lhs: i64, rhs: i64) -> i64 with Mut, Panic, Div {
+    scl_add_ty(ctx, ScTy { kind: 2, alpha: 0 - 1, a_mask: 0, k_mask: 0, a_unk: false, k_unk: false, form: 0, lhs: lhs, rhs: rhs })
+}
+
+fn scl_add_expr(ctx: &! ScLintCtx, e: ScExpr) -> i64 with Mut, Panic, Div {
+    let idx = ctx.expr_count
+    ctx.exprs[idx as usize] = e
+    ctx.expr_count = ctx.expr_count + 1
+    idx
+}
+
+fn scl_expr(ctx: &! ScLintCtx, kind: i64, a: i64, b: i64, aux: i64, aux2: i64) -> i64 with Mut, Panic, Div {
+    scl_add_expr(ctx, ScExpr { kind: kind, a: a, b: b, aux: aux, aux2: aux2, lo: 0, hi: 0 })
+}
+
+fn scl_impl_known(ctx: &ScLintCtx, trait_id: i64, type_id: i64) -> i64 with Mut, Panic, Div {
+    var i: i64 = 0
+    while i < ctx.impl_count {
+        if ctx.impls[i as usize].trait_id == trait_id && ctx.impls[i as usize].type_id == type_id { return i }
+        i = i + 1
+    }
+    0 - 1
+}
+
+// Scope: every alpha in a type must be among the item's tabs alphas.
+fn scl_ty_scope_ok(ctx: &! ScLintCtx, ty_idx: i64, item: i64) -> bool with Mut, Panic, Div {
+    let ty = ctx.tys[ty_idx as usize]
+    if ty.kind == 3 {
+        var i: i64 = 0
+        while i < ctx.items[item as usize].tabs_count {
+            if ctx.items[item as usize].alphas[i as usize] == ty.alpha { return true }
+            i = i + 1
+        }
+        scl_refuse(ctx, SCL_OBL_SCOPE, ty.alpha, item)
+        return false
+    }
+    if ty.kind == 2 {
+        let l = scl_ty_scope_ok(ctx, ty.lhs, item)
+        let r = scl_ty_scope_ok(ctx, ty.rhs, item)
+        return l && r
+    }
+    true
+}
+
+// Substitution at a tapp: alpha_i |-> arg_ty[i]. Reads the tapp only.
+fn scl_subst_ty(ctx: &! ScLintCtx, ty_idx: i64, item: i64, tapp: i64) -> i64 with Mut, Panic, Div {
+    let ty = ctx.tys[ty_idx as usize]
+    if ty.kind == 3 {
+        var i: i64 = 0
+        while i < ctx.items[item as usize].tabs_count {
+            if ctx.items[item as usize].alphas[i as usize] == ty.alpha {
+                return ctx.tapps[tapp as usize].arg_ty[i as usize]
+            }
+            i = i + 1
+        }
+        scl_refuse(ctx, SCL_OBL_SCOPE, ty.alpha, item)
+        return 0 - 1
+    }
+    if ty.kind == 2 {
+        let l = scl_subst_ty(ctx, ty.lhs, item, tapp)
+        if l < 0 { return 0 - 1 }
+        let r = scl_subst_ty(ctx, ty.rhs, item, tapp)
+        if r < 0 { return 0 - 1 }
+        return scl_ty_pair(ctx, l, r)
+    }
+    ty_idx
+}
+
+// E315 coincidence check: each where bound of the callee, re-checked on the
+// explicit argument. Refusal names (trait, alpha) — the same obligation the
+// elaborator's E315 names (SC_CORE_LINT_E12.md section 2.2).
+fn scl_check_tapp_bounds(ctx: &! ScLintCtx, tapp: i64) -> bool with Mut, Panic, Div {
+    let item = ctx.tapps[tapp as usize].item
+    var ok = true
+    var i: i64 = 0
+    while i < ctx.items[item as usize].tabs_count {
+        let tr = ctx.items[item as usize].bound_trait[i as usize]
+        if tr != 0 {
+            let concrete = ctx.tapps[tapp as usize].arg_concrete[i as usize]
+            let impl_idx = scl_impl_known(ctx, tr, concrete)
+            if impl_idx < 0 {
+                scl_refuse(ctx, SCL_OBL_BOUND, tr, ctx.items[item as usize].alphas[i as usize])
+                ok = false
+            } else if ctx.items[item as usize].contract[i as usize] == 1 && ctx.impls[impl_idx as usize].k_injects {
+                scl_refuse(ctx, SCL_OBL_CONTRACT, tr, concrete)
+                ok = false
+            }
+        }
+        i = i + 1
+    }
+    ok
+}
+
+// PreservesNoK hole, aligned to E11 fixation (SC_GENERIC_SHAPE_P1.md 8.2,
+// Lean `holeTy`/`holeClean` in formal/SCCore.lean): the A set is ALWAYS
+// Unknown (the contract constrains only K); clean iff the operand is `num`,
+// or Knowledge with K = Known(empty) and a tracked quiet form. An abstract
+// (tvar) or pair operand is a conservative open hole, never discharged.
+fn scl_contract_hole_ty(ctx: &! ScLintCtx, operand_ty: i64) -> i64 with Mut, Panic, Div {
+    let ty = ctx.tys[operand_ty as usize]
+    if ty.kind == 0 {
+        return scl_ty_kn(ctx, 0, 0, true, false, SCL_FORM_QUIET)
+    }
+    if ty.kind == 1 && !ty.k_unk && ty.k_mask == 0 && ty.form == SCL_FORM_QUIET {
+        return scl_ty_kn(ctx, 0, 0, true, false, SCL_FORM_QUIET)
+    }
+    scl_ty_kn(ctx, 0, 0, true, true, SCL_FORM_NONE)
+}
+
+// Where-clause lookup in the enclosing item (Lean `boundOf Δ tv`): returns
+// the contract of the bound on `alpha`, or -1 when undeclared. Calling
+// through an undeclared bound is refused, E315 class (spec 8.2).
+fn scl_bound_of(ctx: &ScLintCtx, alpha: i64) -> i64 with Mut, Panic, Div {
+    if ctx.cur_item < 0 { return 0 - 1 }
+    var i: i64 = 0
+    while i < ctx.items[ctx.cur_item as usize].tabs_count {
+        if ctx.items[ctx.cur_item as usize].alphas[i as usize] == alpha && ctx.items[ctx.cur_item as usize].bound_trait[i as usize] != 0 {
+            return ctx.items[ctx.cur_item as usize].contract[i as usize]
+        }
+        i = i + 1
+    }
+    0 - 1
+}
+
+fn scl_env_lookup(ctx: &ScLintCtx, var_id: i64) -> i64 with Mut, Panic, Div {
+    var i: i64 = ctx.env_count - 1
+    while i >= 0 {
+        if ctx.env_var[i as usize] == var_id { return ctx.env_ty[i as usize] }
+        i = i - 1
+    }
+    0 - 1
+}
+
+// Join for + / - (mul_node < 0) and source-driven *n (mul_node = node id).
+fn scl_join_ty(ctx: &! ScLintCtx, t1: i64, t2: i64, mul_node: i64) -> i64 with Mut, Panic, Div {
+    let x = ctx.tys[t1 as usize]
+    let y = ctx.tys[t2 as usize]
+    if x.kind == 0 && y.kind == 0 { return scl_ty_num(ctx) }
+    if x.kind == 2 || y.kind == 2 || x.kind == 3 || y.kind == 3 {
+        scl_refuse(ctx, SCL_OBL_TYPE, x.kind, y.kind)
+        return 0 - 1
+    }
+    var a_mask: i64 = 0
+    var k_mask: i64 = 0
+    var a_unk = false
+    var k_unk = false
+    if x.kind == 1 {
+        a_mask = a_mask | x.a_mask
+        k_mask = k_mask | x.k_mask
+        a_unk = a_unk || x.a_unk
+        k_unk = k_unk || x.k_unk
+    }
+    if y.kind == 1 {
+        a_mask = a_mask | y.a_mask
+        k_mask = k_mask | y.k_mask
+        a_unk = a_unk || y.a_unk
+        k_unk = k_unk || y.k_unk
+    }
+    if mul_node >= 0 && x.kind == 1 && y.kind == 1 {
+        let fresh = scl_bit(41 + (mul_node % 20))
+        let all_empty = !x.a_unk && !x.k_unk && !y.a_unk && !y.k_unk && x.a_mask == 0 && x.k_mask == 0 && y.a_mask == 0 && y.k_mask == 0
+        if !all_empty { a_mask = a_mask | fresh }
+        let no_k = !x.k_unk && !y.k_unk && x.k_mask == 0 && y.k_mask == 0
+        if !no_k { k_mask = k_mask | fresh }
+    }
+    var form: i64 = 0
+    if x.kind == 0 { form = y.form }
+    if y.kind == 0 { form = x.form }
+    if x.kind == 1 && y.kind == 1 {
+        if x.form == 1 && y.form == 1 { form = 1 }
+        if mul_node < 0 && ((x.form == 2 && y.form == 1) || (x.form == 1 && y.form == 2)) { form = 2 }
+    }
+    scl_ty_kn(ctx, a_mask, k_mask, a_unk, k_unk, form)
+}
+
+fn scl_typeof(ctx: &! ScLintCtx, e_idx: i64) -> i64 with Mut, Panic, Div {
+    let e = ctx.exprs[e_idx as usize]
+    if e.kind == 0 { return scl_ty_num(ctx) }
+    if e.kind == 1 {
+        if e.lo > e.hi {
+            scl_refuse(ctx, SCL_OBL_KNIGHT_BOUNDS, e.aux, e_idx)
+            return 0 - 1
+        }
+        return scl_ty_kn(ctx, 0, scl_bit(e.aux), false, false, SCL_FORM_LIVE)
+    }
+    if e.kind == 2 { return scl_ty_kn(ctx, scl_bit(e.aux), 0, false, false, SCL_FORM_QUIET) }
+    if e.kind == 3 {
+        let t = scl_env_lookup(ctx, e.aux)
+        if t < 0 { scl_refuse(ctx, SCL_OBL_VAR, e.aux, e_idx) }
+        return t
+    }
+    if e.kind == 4 {
+        let t1 = scl_typeof(ctx, e.a)
+        if t1 < 0 { return 0 - 1 }
+        ctx.env_var[ctx.env_count as usize] = e.aux
+        ctx.env_ty[ctx.env_count as usize] = t1
+        ctx.env_count = ctx.env_count + 1
+        let t2 = scl_typeof(ctx, e.b)
+        ctx.env_count = ctx.env_count - 1
+        return t2
+    }
+    if e.kind == 5 || e.kind == 6 {
+        let t1 = scl_typeof(ctx, e.a)
+        if t1 < 0 { return 0 - 1 }
+        let t2 = scl_typeof(ctx, e.b)
+        if t2 < 0 { return 0 - 1 }
+        return scl_join_ty(ctx, t1, t2, 0 - 1)
+    }
+    if e.kind == 7 {
+        let t = scl_typeof(ctx, e.a)
+        if t < 0 { return 0 - 1 }
+        if ctx.tys[t as usize].kind == 2 {
+            scl_refuse(ctx, SCL_OBL_TYPE, e_idx, 0)
+            return 0 - 1
+        }
+        return t
+    }
+    if e.kind == 8 {
+        let t1 = scl_typeof(ctx, e.a)
+        if t1 < 0 { return 0 - 1 }
+        let t2 = scl_typeof(ctx, e.b)
+        if t2 < 0 { return 0 - 1 }
+        return scl_join_ty(ctx, t1, t2, e.aux)
+    }
+    if e.kind == 9 {
+        let t1 = scl_typeof(ctx, e.a)
+        if t1 < 0 { return 0 - 1 }
+        let t2 = scl_typeof(ctx, e.b)
+        if t2 < 0 { return 0 - 1 }
+        return scl_ty_pair(ctx, t1, t2)
+    }
+    if e.kind == 10 || e.kind == 11 {
+        let t = scl_typeof(ctx, e.a)
+        if t < 0 { return 0 - 1 }
+        if ctx.tys[t as usize].kind != 2 {
+            scl_refuse(ctx, SCL_OBL_PROJ, e_idx, 0)
+            return 0 - 1
+        }
+        if e.kind == 10 { return ctx.tys[t as usize].lhs }
+        return ctx.tys[t as usize].rhs
+    }
+    if e.kind == 13 {
+        // Plain call of a tabs item: the lint does not infer. Refuse.
+        if ctx.items[e.aux as usize].tabs_count > 0 {
+            scl_refuse(ctx, SCL_OBL_TAPP_MISSING, e.aux, e_idx)
+            return 0 - 1
+        }
+        return ctx.items[e.aux as usize].ret_ty
+    }
+    if e.kind == 12 {
+        let tapp = e.aux2
+        let item = ctx.tapps[tapp as usize].item
+        if ctx.tapps[tapp as usize].count != ctx.items[item as usize].tabs_count {
+            scl_refuse(ctx, SCL_OBL_TAPP_ARITY, item, e_idx)
+            return 0 - 1
+        }
+        if !scl_check_tapp_bounds(ctx, tapp) { return 0 - 1 }
+        let ta = scl_typeof(ctx, e.a)
+        if ta < 0 { return 0 - 1 }
+        if ctx.depth >= 16 {
+            scl_refuse(ctx, SCL_OBL_TYPE, item, e_idx)
+            return 0 - 1
+        }
+        // Lean gcall: type the argument-instantiated body under the
+        // callee's bounds (env [(param, ta)]), not merely the substituted
+        // return type. Env and enclosing item are restored afterwards.
+        var saved_var: [i64; 64] = [0; 64]
+        var saved_ty: [i64; 64] = [0; 64]
+        var si: i64 = 0
+        while si < ctx.env_count {
+            saved_var[si as usize] = ctx.env_var[si as usize]
+            saved_ty[si as usize] = ctx.env_ty[si as usize]
+            si = si + 1
+        }
+        let saved_count = ctx.env_count
+        let saved_item = ctx.cur_item
+        ctx.env_var[0] = ctx.items[item as usize].param_var
+        ctx.env_ty[0] = ta
+        ctx.env_count = 1
+        ctx.cur_item = item
+        ctx.depth = ctx.depth + 1
+        let bt = scl_typeof(ctx, ctx.items[item as usize].body)
+        ctx.depth = ctx.depth - 1
+        var ri: i64 = 0
+        while ri < saved_count {
+            ctx.env_var[ri as usize] = saved_var[ri as usize]
+            ctx.env_ty[ri as usize] = saved_ty[ri as usize]
+            ri = ri + 1
+        }
+        ctx.env_count = saved_count
+        ctx.cur_item = saved_item
+        if bt < 0 { return 0 - 1 }
+        return scl_subst_ty(ctx, bt, item, tapp)
+    }
+    if e.kind == 14 {
+        let ta = scl_typeof(ctx, e.a)
+        if ta < 0 { return 0 - 1 }
+        return scl_ty_kn(ctx, 0, 0, true, true, SCL_FORM_NONE)
+    }
+    if e.kind == 15 || e.kind == 16 {
+        let t = scl_typeof(ctx, e.a)
+        if t < 0 { return 0 - 1 }
+        let ty = ctx.tys[t as usize]
+        if ty.kind == 0 { return scl_ty_num(ctx) }
+        if ty.kind != 1 {
+            scl_refuse(ctx, SCL_OBL_TYPE, e_idx, 0)
+            return 0 - 1
+        }
+        if e.kind == 15 {
+            // Lean reqOK: K empty, or tracked form not live (A1 release).
+            let req_ok = (!ty.k_unk && ty.k_mask == 0) || ty.form == SCL_FORM_QUIET
+            if !req_ok {
+                scl_refuse(ctx, SCL_OBL_REQUIRE, e_idx, 0)
+                return 0 - 1
+            }
+        } else {
+            if ty.k_unk || ty.a_unk || ty.k_mask != 0 || ty.a_mask != 0 {
+                scl_refuse(ctx, SCL_OBL_REQUIRE_EXACT, e_idx, 0)
+                return 0 - 1
+            }
+        }
+        return scl_ty_num(ctx)
+    }
+    if e.kind == 17 {
+        // Bound-op hole (Lean mcall): aux = alpha, aux2 = trait. The
+        // contract is READ from the enclosing item's where clause; an
+        // undeclared bound refuses here, naming OBL-BOUND (E315 class).
+        let contract = scl_bound_of(ctx, e.aux)
+        if contract < 0 {
+            scl_refuse(ctx, SCL_OBL_BOUND, e.aux2, e.aux)
+            return 0 - 1
+        }
+        let t = scl_typeof(ctx, e.a)
+        if t < 0 { return 0 - 1 }
+        if contract == SCL_P_PRESERVES_NO_K {
+            return scl_contract_hole_ty(ctx, t)
+        }
+        // Declared bound without a contract: no guarantee, open hole.
+        return scl_ty_kn(ctx, 0, 0, true, true, SCL_FORM_NONE)
+    }
+    scl_refuse(ctx, SCL_OBL_TYPE, e_idx, e.kind)
+    0 - 1
+}
+
+// Whole-program knight consistency (E314): one name, one bound pair.
+fn scl_check_knight_consistency(ctx: &! ScLintCtx) -> bool with Mut, Panic, Div {
+    var ok = true
+    var i: i64 = 0
+    while i < ctx.expr_count {
+        if ctx.exprs[i as usize].kind == 1 {
+            var j: i64 = i + 1
+            while j < ctx.expr_count {
+                if ctx.exprs[j as usize].kind == 1 && ctx.exprs[j as usize].aux == ctx.exprs[i as usize].aux {
+                    if ctx.exprs[j as usize].lo != ctx.exprs[i as usize].lo || ctx.exprs[j as usize].hi != ctx.exprs[i as usize].hi {
+                        scl_refuse(ctx, SCL_OBL_KNIGHT_CONSISTENT, ctx.exprs[i as usize].aux, j)
+                        ok = false
+                    }
+                }
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+    ok
+}
+
+// Lint every item: alpha scope, then body typed under (param_var : param_ty).
+// Impls under a PreservesNoK obligation are refused at the impl when the
+// bound they could satisfy is declared with that contract and they inject K.
+fn scl_lint_program(ctx: &! ScLintCtx) -> bool with Mut, Panic, Div {
+    var ok = true
+    var i: i64 = 0
+    while i < ctx.item_count {
+        if !scl_ty_scope_ok(ctx, ctx.items[i as usize].param_ty, i) { ok = false }
+        if !scl_ty_scope_ok(ctx, ctx.items[i as usize].ret_ty, i) { ok = false }
+        ctx.env_count = 0
+        ctx.env_var[0] = ctx.items[i as usize].param_var
+        ctx.env_ty[0] = ctx.items[i as usize].param_ty
+        ctx.env_count = 1
+        ctx.cur_item = i
+        let bt = scl_typeof(ctx, ctx.items[i as usize].body)
+        if bt < 0 { ok = false }
+        i = i + 1
+    }
+    ctx.cur_item = 0 - 1
+    if !scl_check_knight_consistency(ctx) { ok = false }
+    if ctx.ref_count > 0 { ok = false }
+    ok
+}
+
+// ============================================================================
+// TESTS (repo convention: *_run_tests() -> passed, or -failed)
+// Test ids: trait Shape=1, concrete i64=10, bool=11, alpha T=1.
+// ============================================================================
+
+fn scl_assert(cond: bool, passed: &! i64, failed: &! i64) with Mut, Panic, Div {
+    if cond { *passed = *passed + 1 } else { *failed = *failed + 1 }
+}
+
+fn scl_add_impl(ctx: &! ScLintCtx, trait_id: i64, type_id: i64, k_injects: bool) with Mut, Panic, Div {
+    ctx.impls[ctx.impl_count as usize] = ScImpl { trait_id: trait_id, type_id: type_id, k_injects: k_injects }
+    ctx.impl_count = ctx.impl_count + 1
+}
+
+// needs<T: Shape (+ contract)>(x: T) -> T { x }, param var 0.
+fn scl_make_needs(ctx: &! ScLintCtx, contract: i64) -> i64 with Mut, Panic, Div {
+    let tv = scl_ty_var(ctx, 1)
+    let body = scl_expr(ctx, 3, 0 - 1, 0 - 1, 0, 0)
+    var it = scl_empty_item()
+    it.tabs_count = 1
+    it.alphas[0] = 1
+    it.bound_trait[0] = 1
+    it.contract[0] = contract
+    it.param_var = 0
+    it.param_ty = tv
+    it.ret_ty = tv
+    it.body = body
+    let idx = ctx.item_count
+    ctx.items[idx as usize] = it
+    ctx.item_count = ctx.item_count + 1
+    idx
+}
+
+fn scl_add_tapp1(ctx: &! ScLintCtx, item: i64, arg_ty: i64, concrete: i64) -> i64 with Mut, Panic, Div {
+    var tp = scl_empty_tapp()
+    tp.item = item
+    tp.count = 1
+    tp.arg_ty[0] = arg_ty
+    tp.arg_concrete[0] = concrete
+    let idx = ctx.tapp_count
+    ctx.tapps[idx as usize] = tp
+    ctx.tapp_count = ctx.tapp_count + 1
+    idx
+}
+
+fn scl_test_bounds(passed: &! i64, failed: &! i64) with Mut, Panic, Div {
+    // 1: needs[i64] accepted (impl Shape for i64) — E315 coincidence, accept side
+    var c1 = scl_ctx_new()
+    scl_add_impl(&! c1, 1, 10, false)
+    let it1 = scl_make_needs(&! c1, 0)
+    let n1 = scl_ty_num(&! c1)
+    let tp1 = scl_add_tapp1(&! c1, it1, n1, 10)
+    let lit1 = scl_expr(&! c1, 0, 0 - 1, 0 - 1, 0, 0)
+    let call1 = scl_expr(&! c1, 12, lit1, 0 - 1, 0, tp1)
+    scl_assert(scl_typeof(&! c1, call1) >= 0 && c1.ref_count == 0, passed, failed)
+
+    // 2: needs[bool] refused naming OBL-BOUND (trait=1, alpha=1) — E315 side
+    var c2 = scl_ctx_new()
+    scl_add_impl(&! c2, 1, 10, false)
+    let it2 = scl_make_needs(&! c2, 0)
+    let n2 = scl_ty_num(&! c2)
+    let tp2 = scl_add_tapp1(&! c2, it2, n2, 11)
+    let lit2 = scl_expr(&! c2, 0, 0 - 1, 0 - 1, 0, 0)
+    let call2 = scl_expr(&! c2, 12, lit2, 0 - 1, 0, tp2)
+    let r2 = scl_typeof(&! c2, call2)
+    scl_assert(r2 < 0 && scl_has_refusal(&c2, SCL_OBL_BOUND) && c2.ref_a[0] == 1 && c2.ref_b[0] == 1, passed, failed)
+
+    // 3: tapp arity 0 against tabs 1
+    var c3 = scl_ctx_new()
+    let it3 = scl_make_needs(&! c3, 0)
+    var tp3 = scl_empty_tapp()
+    tp3.item = it3
+    tp3.count = 0
+    c3.tapps[0] = tp3
+    c3.tapp_count = 1
+    let lit3 = scl_expr(&! c3, 0, 0 - 1, 0 - 1, 0, 0)
+    let call3 = scl_expr(&! c3, 12, lit3, 0 - 1, 0, 0)
+    scl_assert(scl_typeof(&! c3, call3) < 0 && scl_has_refusal(&c3, SCL_OBL_TAPP_ARITY), passed, failed)
+
+    // 4: plain call of a tabs item: no re-derivation, OBL-TAPP-MISSING
+    var c4 = scl_ctx_new()
+    let it4 = scl_make_needs(&! c4, 0)
+    let lit4 = scl_expr(&! c4, 0, 0 - 1, 0 - 1, 0, 0)
+    let call4 = scl_expr(&! c4, 13, lit4, 0 - 1, it4, 0)
+    scl_assert(scl_typeof(&! c4, call4) < 0 && scl_has_refusal(&c4, SCL_OBL_TAPP_MISSING), passed, failed)
+
+    // 5: PreservesNoK impl that injects K refused (OBL-CONTRACT)
+    var c5 = scl_ctx_new()
+    scl_add_impl(&! c5, 1, 10, true)
+    let it5 = scl_make_needs(&! c5, 1)
+    let n5 = scl_ty_num(&! c5)
+    let tp5 = scl_add_tapp1(&! c5, it5, n5, 10)
+    scl_assert(!scl_check_tapp_bounds(&! c5, tp5) && scl_has_refusal(&c5, SCL_OBL_CONTRACT), passed, failed)
+
+    // 6: free alpha in return type of a non-generic item (OBL-SCOPE)
+    var c6 = scl_ctx_new()
+    let bad = scl_ty_var(&! c6, 99)
+    let num6 = scl_ty_num(&! c6)
+    let lit6 = scl_expr(&! c6, 0, 0 - 1, 0 - 1, 0, 0)
+    var it6 = scl_empty_item()
+    it6.param_ty = num6
+    it6.ret_ty = bad
+    it6.body = lit6
+    c6.items[0] = it6
+    c6.item_count = 1
+    scl_assert(!scl_lint_program(&! c6) && scl_has_refusal(&c6, SCL_OBL_SCOPE), passed, failed)
+}
+
+fn scl_test_epistemic(passed: &! i64, failed: &! i64) with Mut, Panic, Div {
+    // 7: require(gauss) accepted; requireExact(gauss) refused
+    var c7 = scl_ctx_new()
+    let g7 = scl_expr(&! c7, 2, 0 - 1, 0 - 1, 5, 0)
+    let r7 = scl_expr(&! c7, 15, g7, 0 - 1, 0, 0)
+    scl_assert(scl_typeof(&! c7, r7) >= 0, passed, failed)
+    var c7b = scl_ctx_new()
+    let g7b = scl_expr(&! c7b, 2, 0 - 1, 0 - 1, 5, 0)
+    let r7b = scl_expr(&! c7b, 16, g7b, 0 - 1, 0, 0)
+    scl_assert(scl_typeof(&! c7b, r7b) < 0 && scl_has_refusal(&c7b, SCL_OBL_REQUIRE_EXACT), passed, failed)
+
+    // 8: require(knight) refused OBL-REQUIRE; knight lo>hi refused separately
+    var c8 = scl_ctx_new()
+    let k8 = scl_add_expr(&! c8, ScExpr { kind: 1, a: 0 - 1, b: 0 - 1, aux: 3, aux2: 0, lo: 0, hi: 1 })
+    let r8 = scl_expr(&! c8, 15, k8, 0 - 1, 0, 0)
+    scl_assert(scl_typeof(&! c8, r8) < 0 && scl_has_refusal(&c8, SCL_OBL_REQUIRE), passed, failed)
+    var c8b = scl_ctx_new()
+    let k8b = scl_add_expr(&! c8b, ScExpr { kind: 1, a: 0 - 1, b: 0 - 1, aux: 3, aux2: 0, lo: 2, hi: 1 })
+    scl_assert(scl_typeof(&! c8b, k8b) < 0 && scl_has_refusal(&c8b, SCL_OBL_KNIGHT_BOUNDS), passed, failed)
+
+    // 9: require(opaque ..) refused (Unknown K)
+    var c9 = scl_ctx_new()
+    let l9 = scl_expr(&! c9, 0, 0 - 1, 0 - 1, 0, 0)
+    let o9 = scl_expr(&! c9, 14, l9, 0 - 1, 0, 0)
+    let r9 = scl_expr(&! c9, 15, o9, 0 - 1, 0, 0)
+    scl_assert(scl_typeof(&! c9, r9) < 0 && scl_has_refusal(&c9, SCL_OBL_REQUIRE), passed, failed)
+
+    // 10: conflicting bounds for one named source (OBL-KNIGHT-CONSISTENT)
+    var c10 = scl_ctx_new()
+    let ka = scl_add_expr(&! c10, ScExpr { kind: 1, a: 0 - 1, b: 0 - 1, aux: 3, aux2: 0, lo: 0, hi: 1 })
+    let kb = scl_add_expr(&! c10, ScExpr { kind: 1, a: 0 - 1, b: 0 - 1, aux: 3, aux2: 0, lo: 0, hi: 2 })
+    scl_assert(!scl_check_knight_consistency(&! c10) && scl_has_refusal(&c10, SCL_OBL_KNIGHT_CONSISTENT), passed, failed)
+
+    // 11: snd (knight, lit) passes require; fst refuses (per-field projection)
+    var c11 = scl_ctx_new()
+    let k11 = scl_add_expr(&! c11, ScExpr { kind: 1, a: 0 - 1, b: 0 - 1, aux: 3, aux2: 0, lo: 0, hi: 1 })
+    let l11 = scl_expr(&! c11, 0, 0 - 1, 0 - 1, 0, 0)
+    let p11 = scl_expr(&! c11, 9, k11, l11, 0, 0)
+    let s11 = scl_expr(&! c11, 11, p11, 0 - 1, 0, 0)
+    let ok11 = scl_expr(&! c11, 15, s11, 0 - 1, 0, 0)
+    scl_assert(scl_typeof(&! c11, ok11) >= 0, passed, failed)
+
+    // 12: E11 hole rule (spec 8.2). Declared PreservesNoK bound in the
+    // enclosing item; clean gauss operand discharges require...
+    var c12 = scl_ctx_new()
+    let host12 = scl_make_needs(&! c12, 1)
+    c12.cur_item = host12
+    let g12 = scl_expr(&! c12, 2, 0 - 1, 0 - 1, 5, 0)
+    let h12 = scl_expr(&! c12, 17, g12, 0 - 1, 1, 1)
+    let r12 = scl_expr(&! c12, 15, h12, 0 - 1, 0, 0)
+    scl_assert(scl_typeof(&! c12, r12) >= 0, passed, failed)
+    // ...but never requireExact: the hole A set is always Unknown.
+    var c12x = scl_ctx_new()
+    let host12x = scl_make_needs(&! c12x, 1)
+    c12x.cur_item = host12x
+    let l12x = scl_expr(&! c12x, 0, 0 - 1, 0 - 1, 0, 0)
+    let h12x = scl_expr(&! c12x, 17, l12x, 0 - 1, 1, 1)
+    let r12x = scl_expr(&! c12x, 16, h12x, 0 - 1, 0, 0)
+    scl_assert(scl_typeof(&! c12x, r12x) < 0 && scl_has_refusal(&c12x, SCL_OBL_REQUIRE_EXACT), passed, failed)
+    // Bound declared without contract: open hole, require refuses.
+    var c12b = scl_ctx_new()
+    let host12b = scl_make_needs(&! c12b, 0)
+    c12b.cur_item = host12b
+    let g12b = scl_expr(&! c12b, 2, 0 - 1, 0 - 1, 5, 0)
+    let h12b = scl_expr(&! c12b, 17, g12b, 0 - 1, 1, 1)
+    let r12b = scl_expr(&! c12b, 15, h12b, 0 - 1, 0, 0)
+    scl_assert(scl_typeof(&! c12b, r12b) < 0 && scl_has_refusal(&c12b, SCL_OBL_REQUIRE), passed, failed)
+    // Undeclared bound: refused naming OBL-BOUND (E315 class, spec 8.2).
+    var c12c = scl_ctx_new()
+    let g12c = scl_expr(&! c12c, 2, 0 - 1, 0 - 1, 5, 0)
+    let h12c = scl_expr(&! c12c, 17, g12c, 0 - 1, 1, 1)
+    scl_assert(scl_typeof(&! c12c, h12c) < 0 && scl_has_refusal(&c12c, SCL_OBL_BOUND) && c12c.ref_a[0] == 1 && c12c.ref_b[0] == 1, passed, failed)
+    // Abstract (tvar) operand never discharges, however clean later (8.2).
+    var c12d = scl_ctx_new()
+    let host12d = scl_make_needs(&! c12d, 1)
+    c12d.cur_item = host12d
+    let tv12d = scl_ty_var(&! c12d, 1)
+    c12d.env_var[0] = 0
+    c12d.env_ty[0] = tv12d
+    c12d.env_count = 1
+    let v12d = scl_expr(&! c12d, 3, 0 - 1, 0 - 1, 0, 0)
+    let h12d = scl_expr(&! c12d, 17, v12d, 0 - 1, 1, 1)
+    let r12d = scl_expr(&! c12d, 15, h12d, 0 - 1, 0, 0)
+    scl_assert(scl_typeof(&! c12d, r12d) < 0 && scl_has_refusal(&c12d, SCL_OBL_REQUIRE), passed, failed)
+}
+
+// P1 coincidence (E315): one SC encoding per surface witness of
+// tests/sc_generic_p1/. Expected: 8 accepted, p1_bound_refused refused
+// naming OBL-BOUND — the same verdicts ./bin/souc check gives the surface
+// corpus (coincidence_p1.sh runs both sides).
+fn scl_p1_call(ctx: &! ScLintCtx, item: i64, arg_ty: i64, concrete: i64) -> i64 with Mut, Panic, Div {
+    let tp = scl_add_tapp1(ctx, item, arg_ty, concrete)
+    let lit = scl_expr(ctx, 0, 0 - 1, 0 - 1, 0, 0)
+    scl_expr(ctx, 12, lit, 0 - 1, 0, tp)
+}
+
+fn scl_make_identity(ctx: &! ScLintCtx) -> i64 with Mut, Panic, Div {
+    let tv = scl_ty_var(ctx, 1)
+    let body = scl_expr(ctx, 3, 0 - 1, 0 - 1, 0, 0)
+    var it = scl_empty_item()
+    it.tabs_count = 1
+    it.alphas[0] = 1
+    it.param_var = 0
+    it.param_ty = tv
+    it.ret_ty = tv
+    it.body = body
+    let idx = ctx.item_count
+    ctx.items[idx as usize] = it
+    ctx.item_count = ctx.item_count + 1
+    idx
+}
+
+fn scl_test_p1_coincidence(passed: &! i64, failed: &! i64) with Mut, Panic, Div {
+    // p1_identity_infer + p1_turbofish_explicit: same SC node e [tau].
+    var ca = scl_ctx_new()
+    let ia = scl_make_identity(&! ca)
+    let na = scl_ty_num(&! ca)
+    let call_ca = scl_p1_call(&! ca, ia, na, 10)
+    scl_assert(scl_typeof(&! ca, call_ca) >= 0 && ca.ref_count == 0, passed, failed)
+    var cb = scl_ctx_new()
+    let ib = scl_make_identity(&! cb)
+    let nb = scl_ty_num(&! cb)
+    let call_cb = scl_p1_call(&! cb, ib, nb, 10)
+    scl_assert(scl_typeof(&! cb, call_cb) >= 0 && cb.ref_count == 0, passed, failed)
+    // p1_bound_valid: needs[i64] with impl Shape for i64.
+    var cc = scl_ctx_new()
+    scl_add_impl(&! cc, 1, 10, false)
+    let ic = scl_make_needs(&! cc, 0)
+    let nc = scl_ty_num(&! cc)
+    let call_cc = scl_p1_call(&! cc, ic, nc, 10)
+    scl_assert(scl_typeof(&! cc, call_cc) >= 0 && cc.ref_count == 0, passed, failed)
+    // p1_bound_refused: needs[bool], no impl: OBL-BOUND (Shape, T).
+    var cd = scl_ctx_new()
+    scl_add_impl(&! cd, 1, 10, false)
+    let idd = scl_make_needs(&! cd, 0)
+    let nd = scl_ty_num(&! cd)
+    let call_cd = scl_p1_call(&! cd, idd, nd, 11)
+    let rd = scl_typeof(&! cd, call_cd)
+    scl_assert(rd < 0 && scl_has_refusal(&cd, SCL_OBL_BOUND) && cd.ref_a[0] == 1 && cd.ref_b[0] == 1, passed, failed)
+    // p1_assoc_impl: impl tabs outer, Stack::of [i64].
+    var ce = scl_ctx_new()
+    let ie = scl_make_identity(&! ce)
+    let ne = scl_ty_num(&! ce)
+    let call_ce = scl_p1_call(&! ce, ie, ne, 10)
+    scl_assert(scl_typeof(&! ce, call_ce) >= 0 && ce.ref_count == 0, passed, failed)
+    // p1_method_nocapture: keep<T outer, U inner>, tapp [U-concrete, i64].
+    var cf = scl_ctx_new()
+    let tvf = scl_ty_var(&! cf, 1)
+    let bodyf = scl_expr(&! cf, 3, 0 - 1, 0 - 1, 0, 0)
+    var itf = scl_empty_item()
+    itf.tabs_count = 2
+    itf.alphas[0] = 1
+    itf.alphas[1] = 2
+    itf.param_var = 0
+    itf.param_ty = tvf
+    itf.ret_ty = tvf
+    itf.body = bodyf
+    cf.items[0] = itf
+    cf.item_count = 1
+    let nf = scl_ty_num(&! cf)
+    var tpf = scl_empty_tapp()
+    tpf.item = 0
+    tpf.count = 2
+    tpf.arg_ty[0] = nf
+    tpf.arg_ty[1] = nf
+    tpf.arg_concrete[0] = 10
+    tpf.arg_concrete[1] = 10
+    cf.tapps[0] = tpf
+    cf.tapp_count = 1
+    let litf = scl_expr(&! cf, 0, 0 - 1, 0 - 1, 0, 0)
+    let callf = scl_expr(&! cf, 12, litf, 0 - 1, 0, 0)
+    scl_assert(scl_typeof(&! cf, callf) >= 0 && cf.ref_count == 0, passed, failed)
+    // p1_callback_tuple: identity over a pair-typed argument value.
+    var cg = scl_ctx_new()
+    let ig = scl_make_identity(&! cg)
+    let ng = scl_ty_num(&! cg)
+    let pg = scl_ty_pair(&! cg, ng, ng)
+    let call_cg = scl_p1_call(&! cg, ig, pg, 10)
+    scl_assert(scl_typeof(&! cg, call_cg) >= 0 && cg.ref_count == 0, passed, failed)
+    // p1_phantom_struct: make<T> with T unused; tapp still carries [i64].
+    var ch = scl_ctx_new()
+    let numh = scl_ty_num(&! ch)
+    let lith = scl_expr(&! ch, 0, 0 - 1, 0 - 1, 0, 0)
+    var ith = scl_empty_item()
+    ith.tabs_count = 1
+    ith.alphas[0] = 1
+    ith.param_var = 0
+    ith.param_ty = numh
+    ith.ret_ty = numh
+    ith.body = lith
+    ch.items[0] = ith
+    ch.item_count = 1
+    let call_ch = scl_p1_call(&! ch, 0, numh, 10)
+    scl_assert(scl_typeof(&! ch, call_ch) >= 0 && ch.ref_count == 0, passed, failed)
+    // p1_bound_method_hole: template double<T: Dup>(x: T) { bound-op(x) }
+    // lints clean as a template (open hole, no require through it).
+    var ci = scl_ctx_new()
+    let tvi = scl_ty_var(&! ci, 1)
+    let vi = scl_expr(&! ci, 3, 0 - 1, 0 - 1, 0, 0)
+    let holei = scl_expr(&! ci, 17, vi, 0 - 1, 1, 1)
+    var iti = scl_empty_item()
+    iti.tabs_count = 1
+    iti.alphas[0] = 1
+    iti.bound_trait[0] = 1
+    iti.contract[0] = 0
+    iti.param_var = 0
+    iti.param_ty = tvi
+    iti.ret_ty = tvi
+    iti.body = holei
+    ci.items[0] = iti
+    ci.item_count = 1
+    scl_assert(scl_lint_program(&! ci) && ci.ref_count == 0, passed, failed)
+}
+
+fn scl_run_tests() -> i64 with Mut, Panic, Div {
+    var passed: i64 = 0
+    var failed: i64 = 0
+    scl_test_bounds(&! passed, &! failed)
+    scl_test_epistemic(&! passed, &! failed)
+    scl_test_p1_coincidence(&! passed, &! failed)
+    if failed > 0 { return 0 - failed }
+    passed
+}

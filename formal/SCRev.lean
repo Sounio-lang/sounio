@@ -1000,39 +1000,39 @@ theorem obskey_normF_empty (n d r : Nat) :
 
 private theorem typeOf_obsKey (fns : List Expr) (fuel : Nat) (Γ : List (Nat × Ty))
     (p : List Nat) (n d r : Nat) (lo hi : Int) (hle : lo ≤ hi) :
-    typeOf fns (fuel + 1) Γ p (obsKeyExpr n lo hi d r) =
+    typeOf [] fns (fuel + 1) Γ [] p (obsKeyExpr n lo hi d r) =
       some (.kn (.known []) (.known [.occurrence n (.io d r)])
         (some [(.occurrence n (.io d r), 1)])) := by
   simp [typeOf, obsKeyExpr, hle, Ident.src]
 
 private theorem typeOf_authorKey (fns : List Expr) (fuel : Nat) (Γ : List (Nat × Ty))
     (p : List Nat) (n a : Nat) (lo hi : Int) (hle : lo ≤ hi) :
-    typeOf fns (fuel + 1) Γ p (authorKeyExpr n lo hi a) =
+    typeOf [] fns (fuel + 1) Γ [] p (authorKeyExpr n lo hi a) =
       some (.kn (.known []) (.known [.occurrence n (.author a)])
         (some [(.occurrence n (.author a), 1)])) := by
   simp [typeOf, authorKeyExpr, hle, Ident.src]
 
 private theorem typeOf_add_of {fns : List Expr} {fuel : Nat} {Γ : List (Nat × Ty)}
     {p : List Nat} {a b : Expr} {ta tb tr : Ty}
-    (ha : typeOf fns fuel Γ p a = some ta)
-    (hb : typeOf fns fuel Γ p b = some tb)
+    (ha : typeOf [] fns fuel Γ [] p a = some ta)
+    (hb : typeOf [] fns fuel Γ [] p b = some tb)
     (ht : tyAdd ta tb = some tr) :
-    typeOf fns (fuel + 1) Γ p (.add a b) = some tr := by
+    typeOf [] fns (fuel + 1) Γ [] p (.add a b) = some tr := by
   simp [typeOf, ha, hb, ht]
 
 private theorem typeOf_sub_of {fns : List Expr} {fuel : Nat} {Γ : List (Nat × Ty)}
     {p : List Nat} {a b : Expr} {ta tb tb' tr : Ty}
-    (ha : typeOf fns fuel Γ p a = some ta)
-    (hb : typeOf fns fuel Γ p b = some tb)
+    (ha : typeOf [] fns fuel Γ [] p a = some ta)
+    (hb : typeOf [] fns fuel Γ [] p b = some tb)
     (hs : tyScale (-1) tb = some tb')
     (ht : tyAdd ta tb' = some tr) :
-    typeOf fns (fuel + 1) Γ p (.sub a b) = some tr := by
+    typeOf [] fns (fuel + 1) Γ [] p (.sub a b) = some tr := by
   simp [typeOf, ha, hb, hs, ht]
 
 private theorem typeOf_require_of {fns : List Expr} {fuel : Nat} {Γ : List (Nat × Ty)}
     {p : List Nat} {a : Expr} {A K : SSet} {f : Option LinF}
-    (ha : typeOf fns fuel Γ p a = some (.kn A K f)) :
-    typeOf fns (fuel + 1) Γ p (.require a) =
+    (ha : typeOf [] fns fuel Γ [] p a = some (.kn A K f)) :
+    typeOf [] fns (fuel + 1) Γ [] p (.require a) =
       if reqOK K f then some .num else none := by
   simp [typeOf, ha]
 
@@ -1044,10 +1044,10 @@ private theorem typeOf_require_of {fns : List Expr} {fuel : Nat} {Γ : List (Nat
 theorem obskey_forward_invert_releases (fns : List Expr) (fuel : Nat) (Γ : List (Nat × Ty))
     (p : List Nat) (acc : Expr) (A : SSet) (n d r : Nat) (lo hi : Int)
     (hle : lo ≤ hi)
-    (hacc : typeOf fns (fuel + 1) Γ p acc = some (.kn A (.known []) (some []))) :
+    (hacc : typeOf [] fns (fuel + 1) Γ [] p acc = some (.kn A (.known []) (some []))) :
     normF [(.occurrence n (.io d r), 1), (.occurrence n (.io d r), -1)] = [] ∧
     live [(.occurrence n (.io d r), 1), (.occurrence n (.io d r), -1)] = false ∧
-    typeOf fns (fuel + 4) Γ p
+    typeOf [] fns (fuel + 4) Γ [] p
       (.require (.sub (.add acc (obsKeyExpr n lo hi d r)) (obsKeyExpr n lo hi d r))) =
         some .num := by
   refine ⟨obskey_normF_empty n d r, ?_, ?_⟩
@@ -1069,10 +1069,10 @@ theorem obskey_forward_invert_releases (fns : List Expr) (fuel : Nat) (Γ : List
 theorem author_forward_invert_never_releases (fns : List Expr) (fuel : Nat) (Γ : List (Nat × Ty))
     (p : List Nat) (acc : Expr) (A : SSet) (n a : Nat) (lo hi : Int)
     (hle : lo ≤ hi)
-    (hacc : typeOf fns (fuel + 1) Γ p acc = some (.kn A (.known []) (some []))) :
+    (hacc : typeOf [] fns (fuel + 1) Γ [] p acc = some (.kn A (.known []) (some []))) :
     live [(.occurrence n (.author a), 1), (.occurrence n (.author a), -1)] = true ∧
     normF [(.occurrence n (.author a), 1), (.occurrence n (.author a), -1)] ≠ [] ∧
-    typeOf fns (fuel + 4) Γ p
+    typeOf [] fns (fuel + 4) Γ [] p
       (.require (.sub (.add acc (authorKeyExpr n lo hi a)) (authorKeyExpr n lo hi a))) =
         none := by
   have hlive : live [(.occurrence n (.author a), 1), (.occurrence n (.author a), -1)] = true := by

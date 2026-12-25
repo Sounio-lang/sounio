@@ -146,6 +146,11 @@ run_cmd do
 #print axioms SCCore.consistentB_sound
 #print axioms SCCore.consistent_perm
 
+-- E11 (L2 generic SC): re-proved (a)(b) plus obligation (e).
+#print axioms SCCore.mono_subst
+#print axioms SCCore.mono_generic_generic
+#print axioms SCCore.hole_fill_var
+
 -- ADR-032 Amendment A1: declared Knightian identity, release of E230 by proved cancellation.
 #print axioms SCCore.normF_releasing_coeff
 #print axioms SCCore.normF_nonreleasing
