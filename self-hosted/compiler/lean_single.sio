@@ -21282,9 +21282,8 @@ fn prompt_addr() -> i64 with Mut, Panic, Div {
     PROMPT_TOP
 }
 
-fn prompt_op(effect_tok: i64, op: i64) -> i64 with Mut, Panic {
-    gl_name_hash(TS[effect_tok as usize], TE[effect_tok as usize]) * 65537 + gl_name_hash(TS[op as usize], TE[op as usize])
-}
+// Resolved declaration token, unique even across same-named operations.
+var PROMPT_OPERATION: i64 = -1
 
 fn prompt_bind(t: i64) with Mut, Panic {
     let slot = var_add(TS[t as usize], TE[t as usize])
@@ -21301,7 +21300,7 @@ fn prompt_perform(effect_tok: i64) with IO, Mut, Panic, Div {
     let mask = user_effect_lookup(TS[effect_tok as usize], TE[effect_tok as usize])
     if mask == 0 || (mask & FN_EFFECTS[CURRENT_FN as usize]) == 0 { tc_coded_error(effect_tok, 35, "operation outside declared or handled effects") }
     let mode = prompt_mode(effect_tok, effect_tok + 2)
-    let op = prompt_op(effect_tok, effect_tok + 2)
+    let op = PROMPT_OPERATION
     EP = effect_tok + 4
     compile_or()
     if TK[EP as usize] != 7 || EXPR_TY != 1 { tc_error_hard(effect_tok, "expected a unary i64 operation"); return }
@@ -21354,7 +21353,7 @@ fn prompt_mode(effect_tok: i64, op: i64) -> i64 with IO, Mut, Panic, Div {
                     if token_is_ident_text(q + 2, "never") { mode = 2 }
                     if token_is_ident_text(q + 2, "at_most_once") { mode = 3 }
                 }
-                if TK[q as usize] == 1 && (tok_text_same(q + 1, op) || token_is_ident_text(op, "_")) { return mode }
+                if TK[q as usize] == 1 && (tok_text_same(q + 1, op) || token_is_ident_text(op, "_")) { PROMPT_OPERATION = q; return mode }
                 q = q + 1
             }
             break
@@ -21387,7 +21386,7 @@ fn compile_prompt_x86(effect_tok: i64) with IO, Mut, Panic, Div {
     NEXT_SLOT = NEXT_SLOT + 5
     let base = NEXT_SLOT - 1
     emit_load_abs_qword_to_rax_x86(top); emit_store_var(base)
-    emit_imm64(prompt_op(effect_tok, on + 1)); emit_store_var(base - 1)
+    emit_imm64(PROMPT_OPERATION); emit_store_var(base - 1)
     em(0x48); em(0x89); em(0xe0); emit_store_var(base - 2)
     em(0x48); em(0x89); em(0xe8); emit_store_var(base - 3)
     em(0x48); em(0x8d); em(0x05); let entry = CL; em32(0)
@@ -38644,7 +38643,7 @@ fn compile_stmt() with IO, Mut, Panic, Div {
                     // β⁹ GTT week-7: OR tagged-variant arm's tail EXPR_CH_SET into union.
                     match_arms_ch_union = match_arms_ch_union | EXPR_CH_SET
                     arm_width = arm_width | handled_float_arm(EP)
-                match_arms = match_arms + 1
+                    match_arms = match_arms + 1
                     if LAST_STMT_HAS_VALUE == 1 {
                         if match_have_ty == 0 {
                             match_have_ty = 1
@@ -38680,7 +38679,7 @@ fn compile_stmt() with IO, Mut, Panic, Div {
                     // β⁹ GTT week-7: OR plain-enum arm's tail EXPR_CH_SET into union.
                     match_arms_ch_union = match_arms_ch_union | EXPR_CH_SET
                     arm_width = arm_width | handled_float_arm(EP)
-                match_arms = match_arms + 1
+                    match_arms = match_arms + 1
                     if LAST_STMT_HAS_VALUE == 1 {
                         if match_have_ty == 0 {
                             match_have_ty = 1
@@ -56056,6 +56055,37 @@ fn lmr_is_def_tok(t: i64) -> bool with Panic, Mut {
     return false
 }
 
+// A colliding module global can be shadowed by a parameter or a typed
+// local. Skip completed blocks while walking back to the enclosing fn.
+fn lmr_local_shadows_global(q: i64, start: i64) -> bool with Mut, Panic {
+    if lmr_is_def_tok(q) { return false }
+    if q > start && (TK[(q - 1) as usize] == 11 || TK[(q - 1) as usize] == 12 || TK[(q - 1) as usize] == 54) { return true }
+    var t = q - 1
+    var closed: i64 = 0
+    while t > start {
+        let k = TK[t as usize]
+        if k == 9 { closed = closed + 1 }
+        if k == 8 && closed > 0 { closed = closed - 1 }
+        if closed == 0 {
+            if k == 1 { break }
+            if k == 3 && lmr_tok_name_eq(t, q) {
+                let prev = TK[(t - 1) as usize]
+                if prev == 11 || prev == 12 || prev == 54 {
+                    if lmr_is_def_tok(t) { return false }
+                    return true
+                }
+                if (prev == 6 || prev == 28) && TK[(t + 1) as usize] == 43 {
+                    var j = t - 1
+                    while j > start && TK[j as usize] != 6 && TK[j as usize] != 8 && TK[j as usize] != 7 { j = j - 1 }
+                    if j >= start + 2 && TK[j as usize] == 6 && TK[(j - 2) as usize] == 1 { return true }
+                }
+            }
+        }
+        t = t - 1
+    }
+    false
+}
+
 fn lmr_arrow_follows_on_line(t: i64) -> bool with Panic, Mut {
     var q: i64 = t + 1
     while q < TC && TL[q as usize] == TL[t as usize] && TK[q as usize] != 77 && TK[q as usize] != 0 {
@@ -56358,7 +56388,7 @@ fn lmr_bind_collisions(globals: bool) with IO, Mut, Panic, Div {
                     if q + 1 < TC { next = TK[(q + 1) as usize] }
                     if globals {
                         if target >= 0 && prev != 50 && prev != 1 && next != 6 && !lmr_is_use_line_tok(q) {
-                            if next != 43 || lmr_is_def_tok(q) {
+                            if lmr_is_def_tok(q) || (next != 43 && !lmr_local_shadows_global(q, mstart)) {
                                 lmr_rewrite_tok(q, target, d1)
                             }
                         }
