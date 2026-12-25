@@ -2474,14 +2474,18 @@ def elaborate (m : ModuleEnv) (Δ : Params) (Γ : List (String × GTy)) (p : Lis
   | .method bn mn dispatch a => do
     let methods ← orTypeError (m.bounds.lookup bn)
     let sig ← orTypeError (methods.lookup mn)
+    match dispatch with
+    | some t =>
+      unless wellScoped Δ t && evidence Δ m.dicts t bn do throw "E315"
+    | none =>
+      unless m.dicts.contains (bn,.knowledge) do throw "E315"
     let (arg,x) ← elaborate m Δ Γ p a
     let receiver := dispatch.getD top
     match dispatch with
     | some t =>
-      unless wellScoped Δ t && evidence Δ m.dicts t bn &&
-          typeEq (selfType t sig.input) arg do throw "E315"
+      unless typeEq (selfType t sig.input) arg do throw "E315"
     | none =>
-      unless m.dicts.contains (bn,.knowledge) && wildcardMatches sig.input arg do throw "E315"
+      unless wildcardMatches sig.input arg do throw "E315"
     let result := match sig.result with
       | .ordinary t => sealType (selfType receiver t)
       | .tracked c => view (allPrecise Δ arg) c
