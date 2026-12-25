@@ -24979,12 +24979,13 @@ fn compile_primary() with IO, Mut, Panic, Div {
                 let fri = fn_find(TS[(EP - 1) as usize], TE[(EP - 1) as usize])
                 if fri >= 0 {
                     let fn_arity = FN_ARITY[fri as usize]
-                    // thunk_size = 3 bytes/arg (shift) + 5 (call rel32) + 1 (ret)
-                    let thunk_size = fn_arity * 3 + 6
-                    // Align thunk to even byte so tagged-ptr bit-0 trick is safe
-                    if CL & 1 != 0 { em(0x90) }
-                    em(0xeb); em(thunk_size)  // jmp short past thunk
-                    let cl_thunk_start = CL    // always even after alignment
+                    // The tagged address must be even. Patch the skip
+                    // from actual code size, including spilled arguments.
+                    if CL & 1 == 0 { em(0x90) }
+                    em(0xe9)
+                    let skip_adapter = CL
+                    em32(0)
+                    let cl_thunk_start = CL
                     // Emit arg shifts: reg[i] ← reg[i+1] to drop env_ptr slot
                     // regs: rdi=0, rsi=1, rdx=2, rcx=3, r8=4, r9=5
                     var shi: i64 = 0
@@ -24996,6 +24997,19 @@ fn compile_primary() with IO, Mut, Panic, Div {
                         else if shi == 4 { em(0x4d); em(0x89); em(0xc8) }  // mov r8, r9
                         shi = shi + 1
                     }
+                    // The closure environment consumed rdi. Restore
+                    // argument six from the stack into r9, then push
+                    // arguments N..7. Each push moves rsp down one word,
+                    // so the displacement to the next argument is fixed.
+                    let spilled = call_extra_stack_args_x86(fn_arity, 6)
+                    if fn_arity >= 6 {
+                        em(0x4c); em(0x8b); em(0x4c); em(0x24); em(8)
+                    }
+                    var rest = spilled
+                    while rest > 0 {
+                        em(0xff); em(0xb4); em(0x24); em32(8 + spilled * 8)
+                        rest = rest - 1
+                    }
                     em(0xe8)   // call rel32
                     if FN_OFF[fri as usize] != -1 {
                         em32(FN_OFF[fri as usize] - (CL + 4))
@@ -25006,7 +25020,9 @@ fn compile_primary() with IO, Mut, Panic, Div {
                         PATCH_COUNT = PATCH_COUNT + 1
                         em32(0)
                     }
+                    emit_drop_call_args_x86(spilled)
                     em(0xc3)  // ret
+                    patch32(skip_adapter, CL)
                     // Tagged thunk: lea rax, [rip+thunk_start]; or rax, 1 (bit 0 = fn ref tag)
                     em(0x48); em(0x8d); em(0x05); em32(cl_thunk_start - (CL + 4))
                     em(0x48); em(0x83); em(0xc8); em(0x01)  // or rax, 1
