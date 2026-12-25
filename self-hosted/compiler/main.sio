@@ -95,7 +95,7 @@ use gpu::hlir_to_gpu::*
 use gpu::epistemic_spirv::*
 use gpu::ptx::*
 use gpu::kaxi_to_ptx::*
-use compiler::codegen::hardware::fpga_emit::{fpga_emit_file, fpga_file_has_spatial_contract, fpga_emit_lean_cert}
+use compiler::codegen::hardware::fpga_emit::{fpga_emit_file, fpga_emit_resident_file, fpga_file_has_spatial_contract, fpga_emit_lean_cert}
 use compiler::codegen::hardware::persistent::{fpga_emit_service}
 use compiler::codegen::hardware::records::{fpga_emit_records}
 use gpu::metal::*
@@ -3197,8 +3197,23 @@ fn compiler_capture_service(closure: &ModuleClosure, input: string, output: stri
     }
 }
 
-fn compiler_fpga_dispatch(input: string, output: string, certified: bool) -> bool with IO, Mut, Panic, Div, Alloc {
+fn compiler_fpga_resident(target: string) -> bool {
+    str_eq(target, "fpga-u250-resident-fwd") || str_eq(target, "fpga-u250-resident-inv")
+}
+
+fn compiler_fpga_target(target: string) -> bool {
+    str_eq(target, "fpga-u250") || compiler_fpga_resident(target)
+}
+
+fn compiler_fpga_dispatch(input: string, output: string, certified: bool, target: string) -> bool with IO, Mut, Panic, Div, Alloc {
     if str_len(output) == 0 { return false }
+    if compiler_fpga_resident(target) {
+        if certified { return false }
+        let checked = compiler_visibility_preflight_with_handoff(input)
+        module_frontend_preflight_session_end()
+        if !checked { return false }
+        return fpga_emit_resident_file(input, output, str_eq(target, "fpga-u250-resident-inv")) == 0
+    }
     // The certificate path has already preflighted and rejected storage.
     if !certified && compiler_fpga_preflight_needed(input) {
         let ok = compiler_checked_handoff(input, output)
@@ -3209,7 +3224,15 @@ fn compiler_fpga_dispatch(input: string, output: string, certified: bool) -> boo
     true
 }
 
-fn compiler_storage_target(target: string, cert: string) with Mut, Panic, Div {
+fn compiler_storage_target(target: string, cert: string) with IO, Mut, Panic, Div, Alloc {
+    if starts_with(target, "fpga-u250-resident") && !compiler_fpga_resident(target) {
+        println("SIO_FPGA_RESIDENT_FAIL: expected fpga-u250-resident-fwd or fpga-u250-resident-inv")
+        panic("unknown resident target")
+    }
+    if compiler_fpga_resident(target) && str_len(cert) > 0 {
+        println("SIO_FPGA_RESIDENT_FAIL: certificate unsupported for resident kernels")
+        panic("incompatible resident certificate")
+    }
     if str_eq(target, "fpga-u250") && str_len(cert) == 0 {
         checker_persistent_fpga()
     } else {
@@ -3232,7 +3255,7 @@ fn run_native_v2_compile_mode(args: ArgList, flag_index: i64) with IO, Mut, Pani
     let lean_cert_path = compiler_mode_option_string(args, "--emit-lean-cert", "--emit-lean-cert", "")
     compiler_storage_target(requested_target, lean_cert_path)
     if compiler_mode_has_flag(args, "--gpu-target") { checker_persistent_target(true) }
-    if str_eq(requested_target, "fpga-u250") {
+    if compiler_fpga_target(requested_target) {
         // FPGA U250 target (SIO-307, ADR-022 / ADR-037 / ADR-044 / ADR-049):
         // Spatial-contract kernels run full typecheck + RecMII/ResMII/reproducibility
         // verification before emitting Vitis HLS C++ and optional Lean 4 certificates.
@@ -3245,7 +3268,7 @@ fn run_native_v2_compile_mode(args: ArgList, flag_index: i64) with IO, Mut, Pani
                 panic("fpga-u250 lean cert emission failed (E420)")
             }
         }
-        if !compiler_fpga_dispatch(source_path, out_path, str_len(lean_cert_path) > 0) {
+        if !compiler_fpga_dispatch(source_path, out_path, str_len(lean_cert_path) > 0, requested_target) {
             panic("fpga-u250 spatial contract check failed")
         }
         print("native_v2_compile: emitted path=")
@@ -3294,7 +3317,7 @@ fn compiler_try_default_native_v2_single(opts: CompilerOptions) -> bool with IO,
     if str_len(opts.gpu_target) > 0 || str_len(opts.emit_lean_cert) > 0 {
         return false
     }
-    if str_eq(opts.target, "llvm") || str_eq(opts.target, "wasm") || str_eq(opts.target, "fpga-u250") {
+    if str_eq(opts.target, "llvm") || str_eq(opts.target, "wasm") || compiler_fpga_target(opts.target) {
         return false
     }
     if !compiler_preflight_source_input(opts.input_file) {
@@ -5344,11 +5367,11 @@ fn compile_with_target_options(opts: CompilerOptions) -> CompileResult with IO, 
         }
     }
 
-    if str_eq(opts.target, "fpga-u250") {
+    if compiler_fpga_target(opts.target) {
         // FPGA U250 target (SIO-307, ADR-022 / ADR-037 / ADR-044 / ADR-049):
         var fpga_output = opts.output_file
         if str_len(fpga_output) == 0 { fpga_output = "fpga_kernel.cpp" }
-        if !compiler_fpga_dispatch(opts.input_file, fpga_output, str_len(opts.emit_lean_cert) > 0) {
+        if !compiler_fpga_dispatch(opts.input_file, fpga_output, str_len(opts.emit_lean_cert) > 0, opts.target) {
             var fpga_errors = compile_errors_new()
             fpga_errors = compile_errors_push(fpga_errors, "error: preflight failed (spatial/reproducibility contract check — see run_check_mode output above)")
             return CompileResult {
@@ -5383,7 +5406,7 @@ fn compile_with_target_options(opts: CompilerOptions) -> CompileResult with IO, 
     if !opts.emit_manifest && !opts.emit_ast && !opts.emit_tokens && !opts.use_profile &&
        !compiler_storage_skip_warm(opts.input_file) &&
        str_len(opts.gpu_target) == 0 && !str_eq(opts.target, "llvm") && !str_eq(opts.target, "wasm") &&
-       !str_eq(opts.target, "fpga-u250") && module_frontend_file_maybe_has_use(opts.input_file) &&
+       !compiler_fpga_target(opts.target) && module_frontend_file_maybe_has_use(opts.input_file) &&
        (fast_target_spec.arch_id == ARCH_X86_64() || fast_target_spec.arch_id == ARCH_AARCH64()) &&
        fast_target_spec.os_id == OS_LINUX() {
         let fast_rc = module_frontend_try_fast_warm_compile_to_file(opts.input_file, opts.output_file, opts.optimize, opts.target, fast_explicit_target)

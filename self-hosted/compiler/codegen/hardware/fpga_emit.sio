@@ -9,12 +9,13 @@
 // Kernel selection: the first fn whose name is not "main".
 
 pub struct FpgaBuf {
+    pub diagnostic: string,
     pub data: [i8; 65536],
     pub len: i64,
 }
 
 pub fn fpga_buf_new() -> FpgaBuf {
-    FpgaBuf { data: [0; 65536], len: 0 }
+    FpgaBuf { diagnostic: "", data: [0; 65536], len: 0 }
 }
 
 pub fn fpga_buf_push(buf: &!FpgaBuf, b: i8) with Mut, Panic {
@@ -788,6 +789,7 @@ pub fn fpga_semi_at(s: string, idx: i64) -> string with Mut, Panic, Div, Alloc {
 
 // Parse fn signature into cret, pnames, pdecls, parrays (packed with '|').
 pub struct FpgaFnSig {
+    pub state_mut: bool,
     pub name: string,
     pub cret: string,
     pub pnames: string,
@@ -819,6 +821,7 @@ pub fn fpga_parse_sig(sig_line: string, is_rev: bool) -> FpgaFnSig with Mut, Pan
         cret = fpga_c_base(ret_sio)
         if cret == "" { panic("SIO_FPGA_EMIT_FAIL: unsupported return type") }
     }
+    var state_mut = false
     var pnames = ""
     var pdecls = ""
     var parrays = ""
@@ -845,6 +848,7 @@ pub fn fpga_parse_sig(sig_line: string, is_rev: bool) -> FpgaFnSig with Mut, Pan
                     if colon < 0 { panic("SIO_FPGA_EMIT_FAIL: parameter needs name: type") }
                     let pname = fs_trim(fs_sub(part, 0, colon))
                     let ptype = fs_trim(fs_sub(part, colon + 1, str_len(part)))
+                    if str_len(pnames) == 0 { state_mut = fs_starts(ptype, "&!") }
                     let decl = if is_rev { fpga_rev_decl_for(pname, ptype) } else { fpga_rev_decl_for(pname, ptype) }
                     let is_arr = fpga_decl_is_array(decl)
                     if str_len(pnames) > 0 {
@@ -861,7 +865,7 @@ pub fn fpga_parse_sig(sig_line: string, is_rev: bool) -> FpgaFnSig with Mut, Pan
             i = i + 1
         }
     }
-    FpgaFnSig { name: name, cret: cret, pnames: pnames, pdecls: pdecls, parrays: parrays }
+    FpgaFnSig { state_mut: state_mut, name: name, cret: cret, pnames: pnames, pdecls: pdecls, parrays: parrays }
 }
 
 pub fn fpga_join_params(pdecls: string) -> string with Mut, Panic, Div, Alloc {
@@ -1471,13 +1475,233 @@ pub fn fpga_line_starts_cont_op(nxt: string) -> bool with Mut, Panic, Div, Alloc
         || fs_starts(t, "& ") || fs_starts(t, "| ") || fs_starts(t, "^ ")
 }
 
+// Resident ABI v1. Only the outer driver owns AXI ports. Each state and
+// parameter has a dedicated local bank. State words are signed 64-bit values.
+fn fpga_resident_emit(out: &!FpgaBuf, sig: &FpgaFnSig, direction: string) with Mut, Panic, Div, Alloc {
+    let count = fs_pack_count(sig.pnames)
+    if !sig.state_mut || sig.cret != "void" || count < 1 {
+        out.diagnostic = "expected a mutable state procedure"; return
+    }
+    let base = str_concat("int64_t ", fs_pack_get(sig.pnames, 0))
+    let state = fs_pack_get(sig.pdecls, 0)
+    var dim: i64 = 0
+    if state == str_concat(base, "[16]") { dim = 16 }
+    if state == str_concat(base, "[32]") { dim = 32 }
+    if dim == 0 { out.diagnostic = "expected &![i64; 16] or &![i64; 32]"; return }
+    let width = dim + count - 1
+    if width > 34 { out.diagnostic = "more than 34 input banks"; return }
+    var callee = sig.name
+    if direction == "inv" { callee = str_concat(callee, "__rev_inv") }
+    let top = str_concat(str_concat("hr", fpga_int_to_str(dim)), str_concat("_", direction))
+    var call = str_concat(callee, "(s")
+    var j: i64 = 1
+    while j < count {
+        if fs_pack_get(sig.pdecls, j) != str_concat("int64_t ", fs_pack_get(sig.pnames, j)) {
+            out.diagnostic = "expected i64 value parameters"; return
+        }
+        call = str_concat(call, str_concat(", input[", str_concat(fpga_int_to_str(dim + j - 1), "][i]")))
+        j = j + 1
+    }
+    fpga_buf_push_line(out, "")
+    fpga_buf_push_line(out, "#include <hls_stream.h>")
+    fpga_buf_push_line(out, "#include <ap_int.h>")
+    fpga_buf_push_str(out, "static constexpr unsigned D = ")
+    fpga_buf_push_str(out, fpga_int_to_str(dim))
+    fpga_buf_push_str(out, ", W = ")
+    fpga_buf_push_str(out, fpga_int_to_str(width))
+    fpga_buf_push_line(out, ", MAX_ROWS = 2048;")
+    fpga_buf_push_line(out, "using Packet = ap_uint<64*D+1>;")
+    fpga_buf_push_line(out, "")
+    fpga_buf_push_line(out, "static void evaluate(const int64_t input[W][MAX_ROWS], unsigned rows, unsigned gap,")
+    fpga_buf_push_line(out, "                     hls::stream<Packet>& completed) {")
+    fpga_buf_push_line(out, "#pragma HLS INLINE off")
+    fpga_buf_push_line(out, "#pragma HLS ARRAY_PARTITION variable=input complete dim=1")
+    fpga_buf_push_line(out, "issue:")
+    fpga_buf_push_line(out, "    for (unsigned i=0; i<rows; ++i) {")
+    fpga_buf_push_line(out, "#pragma HLS PIPELINE II=1")
+    fpga_buf_push_line(out, "        int64_t s[D];")
+    fpga_buf_push_line(out, "#pragma HLS ARRAY_PARTITION variable=s complete")
+    fpga_buf_push_line(out, "        for (unsigned j=0; j<D; ++j) {")
+    fpga_buf_push_line(out, "#pragma HLS UNROLL")
+    fpga_buf_push_line(out, "            s[j]=input[j][i];")
+    fpga_buf_push_line(out, "        }")
+    fpga_buf_push_line(out, str_concat("        ", str_concat(call, ");")))
+    fpga_buf_push_line(out, "        Packet result;")
+    fpga_buf_push_line(out, "        for (unsigned j=0; j<D; ++j) {")
+    fpga_buf_push_line(out, "#pragma HLS UNROLL")
+    fpga_buf_push_line(out, "            result.range(64*j+63,64*j)=s[j];")
+    fpga_buf_push_line(out, "        }")
+    fpga_buf_push_line(out, "        result[64*D]=(i!=gap);")
+    fpga_buf_push_line(out, "        completed.write(result);")
+    fpga_buf_push_line(out, "    }")
+    fpga_buf_push_line(out, "}")
+    fpga_buf_push_line(out, "")
+    fpga_buf_push_line(out, "// A nonblocking poll samples the actual packet stream once per clock.")
+    fpga_buf_push_line(out, "// Count from the first valid result through the last, including empty slots.")
+    fpga_buf_push_line(out, "static void observe(hls::stream<Packet>& completed, unsigned rows,")
+    fpga_buf_push_line(out, "                    int64_t output[D][MAX_ROWS], uint64_t& report) {")
+    fpga_buf_push_line(out, "#pragma HLS INLINE off")
+    fpga_buf_push_line(out, "#pragma HLS ARRAY_PARTITION variable=output complete dim=1")
+    fpga_buf_push_line(out, "    unsigned received=0, valid=0, tick=0, first=0, last=0;")
+    fpga_buf_push_line(out, "sample:")
+    fpga_buf_push_line(out, "    while (received<rows) {")
+    fpga_buf_push_line(out, "#pragma HLS PIPELINE II=1")
+    fpga_buf_push_line(out, "        Packet p;")
+    fpga_buf_push_line(out, "        if (completed.read_nb(p)) {")
+    fpga_buf_push_line(out, "            if (p[64*D]) {")
+    fpga_buf_push_line(out, "                if (valid==0) first=tick;")
+    fpga_buf_push_line(out, "                last=tick;")
+    fpga_buf_push_line(out, "                ++valid;")
+    fpga_buf_push_line(out, "            }")
+    fpga_buf_push_line(out, "            for (unsigned j=0; j<D; ++j) {")
+    fpga_buf_push_line(out, "#pragma HLS UNROLL")
+    fpga_buf_push_line(out, "                output[j][received]=p.range(64*j+63,64*j).to_uint64();")
+    fpga_buf_push_line(out, "            }")
+    fpga_buf_push_line(out, "            ++received;")
+    fpga_buf_push_line(out, "        }")
+    fpga_buf_push_line(out, "        ++tick;")
+    fpga_buf_push_line(out, "    }")
+    fpga_buf_push_line(out, "    report=(uint64_t(valid)<<32) | unsigned(last-first+1);")
+    fpga_buf_push_line(out, "}")
+    fpga_buf_push_line(out, "")
+    fpga_buf_push_line(out, "static void run_local(const int64_t input[W][MAX_ROWS], int64_t output[D][MAX_ROWS],")
+    fpga_buf_push_line(out, "                      unsigned rows, unsigned gap, uint64_t& report) {")
+    fpga_buf_push_line(out, "#pragma HLS INLINE off")
+    fpga_buf_push_line(out, "#pragma HLS DATAFLOW")
+    fpga_buf_push_line(out, "    hls::stream<Packet> completed;")
+    fpga_buf_push_line(out, "#pragma HLS STREAM variable=completed depth=4")
+    fpga_buf_push_line(out, "    evaluate(input,rows,gap,completed);")
+    fpga_buf_push_line(out, "    observe(completed,rows,output,report);")
+    fpga_buf_push_line(out, "}")
+    fpga_buf_push_line(out, "")
+    fpga_buf_push_line(out, "// Structure of arrays. Each bank contains one coordinate across independent rows.")
+    fpga_buf_push_line(out, str_concat("extern \"C\" void ", str_concat(top, "(const int64_t *src, int64_t *dst, unsigned rows, unsigned gap) {")))
+    fpga_buf_push_line(out, "#pragma HLS INTERFACE m_axi port=src offset=slave bundle=gmem depth=69632")
+    fpga_buf_push_line(out, "#pragma HLS INTERFACE m_axi port=dst offset=slave bundle=gmem depth=65537")
+    fpga_buf_push_line(out, "#pragma HLS INTERFACE s_axilite port=src bundle=control")
+    fpga_buf_push_line(out, "#pragma HLS INTERFACE s_axilite port=dst bundle=control")
+    fpga_buf_push_line(out, "#pragma HLS INTERFACE s_axilite port=rows bundle=control")
+    fpga_buf_push_line(out, "#pragma HLS INTERFACE s_axilite port=gap bundle=control")
+    fpga_buf_push_line(out, "#pragma HLS INTERFACE s_axilite port=return bundle=control")
+    fpga_buf_push_line(out, "    if (!rows || rows>MAX_ROWS) return;")
+    fpga_buf_push_line(out, "    int64_t input[W][MAX_ROWS], output[D][MAX_ROWS];")
+    fpga_buf_push_line(out, "#pragma HLS ARRAY_PARTITION variable=input complete dim=1")
+    fpga_buf_push_line(out, "#pragma HLS ARRAY_PARTITION variable=output complete dim=1")
+    fpga_buf_push_line(out, "#pragma HLS BIND_STORAGE variable=input type=ram_1p impl=bram")
+    fpga_buf_push_line(out, "#pragma HLS BIND_STORAGE variable=output type=ram_1p impl=bram")
+    fpga_buf_push_line(out, "    for (unsigned j=0;j<W;++j)")
+    fpga_buf_push_line(out, "        for (unsigned i=0;i<rows;++i) {")
+    fpga_buf_push_line(out, "#pragma HLS PIPELINE II=1")
+    fpga_buf_push_line(out, "            input[j][i]=src[j*rows+i];")
+    fpga_buf_push_line(out, "        }")
+    fpga_buf_push_line(out, "    uint64_t report;")
+    fpga_buf_push_line(out, "    run_local(input,output,rows,gap,report);")
+    fpga_buf_push_line(out, "    for (unsigned j=0;j<D;++j)")
+    fpga_buf_push_line(out, "        for (unsigned i=0;i<rows;++i) {")
+    fpga_buf_push_line(out, "#pragma HLS PIPELINE II=1")
+    fpga_buf_push_line(out, "            dst[j*rows+i]=output[j][i];")
+    fpga_buf_push_line(out, "        }")
+    fpga_buf_push_line(out, "    dst[D*rows]=report;")
+    fpga_buf_push_line(out, "}")
+}
+
+// The reversible statement parser consumes lines between the two outer
+// braces. Isolate that range even for a compact definition. Inner braces
+// belong to expressions and control flow and must stay where they are.
+fn fpga_resident_source(raw: string) -> string with Mut, Panic, Div, Alloc {
+    let n = str_len(raw)
+    var text = ""
+    var start: i64 = 0
+    var i: i64 = 0
+    var depth: i64 = 0
+    var quoted = false
+    while i < n {
+        let c = str_char_at(raw, i) as i64
+        if quoted {
+            if c == 92 && i + 1 < n { i = i + 1 }
+            else if c == 34 { quoted = false }
+        } else if c == 34 {
+            quoted = true
+        } else if c == 47 && i + 1 < n && str_char_at(raw, i + 1) == 47 {
+            text = str_concat(text, str_slice(raw, start, i))
+            while i < n && str_char_at(raw, i) != 10 { i = i + 1 }
+            start = i
+        } else if c == 47 && i + 1 < n && str_char_at(raw, i + 1) == 42 {
+            text = str_concat(str_concat(text, str_slice(raw, start, i)), " ")
+            var nesting: i64 = 1
+            i = i + 2
+            while i < n && nesting > 0 {
+                let b = str_char_at(raw, i) as i64
+                if b == 47 && i + 1 < n && str_char_at(raw, i + 1) == 42 {
+                    nesting = nesting + 1
+                    i = i + 1
+                } else if b == 42 && i + 1 < n && str_char_at(raw, i + 1) == 47 {
+                    nesting = nesting - 1
+                    i = i + 1
+                } else if b == 10 {
+                    text = str_concat(text, "\n")
+                }
+                i = i + 1
+            }
+            if nesting != 0 { panic("SIO_FPGA_RESIDENT_FAIL: unterminated block comment") }
+            start = i
+            i = i - 1
+        } else if c == 123 {
+            if depth == 0 {
+                text = str_concat(str_concat(text, str_slice(raw, start, i + 1)), "\n")
+                start = i + 1
+            }
+            depth = depth + 1
+        } else if c == 125 {
+            depth = depth - 1
+            if depth == 0 {
+                text = str_concat(str_concat(text, str_slice(raw, start, i)), "\n}\n")
+                start = i + 1
+            }
+        }
+        i = i + 1
+    }
+    str_concat(text, str_slice(raw, start, n))
+}
+
+pub fn fpga_emit_resident_file(input: string, output: string, inverse: bool) -> i64 with IO, Mut, Panic, Div, Alloc {
+    let src = fpga_resident_source(read_file(input))
+    if fpga_src_has_spatial_contract(src) {
+        println("SIO_FPGA_RESIDENT_FAIL: incompatible spatial contract")
+        return 1
+    }
+    let direction = if inverse { "inv" } else { "fwd" }
+    let buf = fpga_emit_rev_functions(src, false, direction)
+    if str_len(buf.diagnostic) > 0 {
+        println(str_concat("SIO_FPGA_RESIDENT_FAIL: ", buf.diagnostic))
+        return 1
+    }
+    write_file(output, buf.data, buf.len)
+    let written = read_file(output)
+    if str_len(written) != buf.len {
+        println("SIO_FPGA_RESIDENT_FAIL: incomplete output")
+        return 1
+    }
+    var offset: i64 = 0
+    while offset < buf.len {
+        if (str_char_at(written, offset) as i8) != buf.data[offset as usize] {
+            println("SIO_FPGA_RESIDENT_FAIL: output differs from generated kernel")
+            return 1
+        }
+        offset = offset + 1
+    }
+    println(str_concat("SIO_FPGA_RESIDENT_OK ", direction))
+    0
+}
+
 pub fn fpga_emit_hls_reversible(src: string) -> FpgaBuf with Mut, Panic, Div, Alloc {
-    fpga_emit_rev_functions(src, false)
+    fpga_emit_rev_functions(src, false, "")
 }
 
 // A reversible helper of a spatial kernel operates on local arrays.
 // Only the outer kernel owns AXI ports and the pipeline directive.
-fn fpga_emit_rev_functions(src: string, local_helpers: bool) -> FpgaBuf with Mut, Panic, Div, Alloc {
+fn fpga_emit_rev_functions(src: string, local_helpers: bool, direction: string) -> FpgaBuf with Mut, Panic, Div, Alloc {
+    var out = fpga_buf_new()
     let nlines = fs_line_count(src)
     var fn_sig: [string; 64] = [""; 64]
     var fn_start: [i64; 64] = [0; 64]
@@ -1488,6 +1712,9 @@ fn fpga_emit_rev_functions(src: string, local_helpers: bool) -> FpgaBuf with Mut
     var fn_inline_body: [string; 64] = [""; 64]
     var fn_count: i64 = 0
     var rev_fns = "|"
+    let resident = str_len(direction) > 0
+    let linkage = if resident { "static inline " } else { "extern \"C\" " }
+    var entry: i64 = 0 - 1
 
     var li: i64 = 0
     while li < nlines {
@@ -1531,6 +1758,8 @@ fn fpga_emit_rev_functions(src: string, local_helpers: bool) -> FpgaBuf with Mut
                 fn_needed[fn_count as usize] = is_rev
                 fn_name[fn_count as usize] = sig.name
                 if is_rev {
+                    if resident && entry >= 0 { out.diagnostic = "multiple reversible entries"; return out }
+                    entry = fn_count
                     rev_fns = str_concat(rev_fns, str_concat(sig.name, "|"))
                 }
                 fn_count = fn_count + 1
@@ -1541,6 +1770,7 @@ fn fpga_emit_rev_functions(src: string, local_helpers: bool) -> FpgaBuf with Mut
         }
     }
 
+    if resident && entry < 0 { out.diagnostic = "missing reversible entry"; return out }
     // Call-graph reachability from `reversible fn`s (ignore host-only helpers used solely by `main`).
     var changed = true
     while changed {
@@ -1576,7 +1806,6 @@ fn fpga_emit_rev_functions(src: string, local_helpers: bool) -> FpgaBuf with Mut
         }
     }
 
-    var out = fpga_buf_new()
     fpga_buf_push_line(&!out, "// Generated by souc --target fpga-u250 (ADR-037 §16.2 dual reversible HLS).")
     fpga_buf_push_line(&!out, "#ifndef __SYNTHESIS__")
     fpga_buf_push_line(&!out, "#if defined(__GNUC__) || defined(__clang__)")
@@ -1632,7 +1861,7 @@ fn fpga_emit_rev_functions(src: string, local_helpers: bool) -> FpgaBuf with Mut
             let sig = fpga_parse_sig(fn_sig[fi as usize], fn_is_rev[fi as usize])
             let joined = fpga_join_params(sig.pdecls)
             if fn_is_rev[fi as usize] {
-                fpga_buf_push_str(&!out, "extern \"C\" ")
+                fpga_buf_push_str(&!out, linkage)
                 fpga_buf_push_str(&!out, sig.cret)
                 fpga_buf_push_str(&!out, " ")
                 fpga_buf_push_str(&!out, sig.name)
@@ -1640,7 +1869,7 @@ fn fpga_emit_rev_functions(src: string, local_helpers: bool) -> FpgaBuf with Mut
                 fpga_buf_push_str(&!out, joined)
                 fpga_buf_push_line(&!out, ");")
 
-                fpga_buf_push_str(&!out, "extern \"C\" ")
+                fpga_buf_push_str(&!out, linkage)
                 fpga_buf_push_str(&!out, sig.cret)
                 fpga_buf_push_str(&!out, " ")
                 fpga_buf_push_str(&!out, sig.name)
@@ -1757,7 +1986,7 @@ fn fpga_emit_rev_functions(src: string, local_helpers: bool) -> FpgaBuf with Mut
             // Emit forward and inverse entrypoints (pass=0 -> fwd, pass=1 -> inv).
             var pass: i64 = 0
             while pass < 2 {
-                fpga_buf_push_str(&!out, "extern \"C\" ")
+                fpga_buf_push_str(&!out, linkage)
                 fpga_buf_push_str(&!out, sig.cret)
                 fpga_buf_push_str(&!out, " ")
                 fpga_buf_push_str(&!out, sig.name)
@@ -1765,7 +1994,17 @@ fn fpga_emit_rev_functions(src: string, local_helpers: bool) -> FpgaBuf with Mut
                 fpga_buf_push_str(&!out, "(")
                 fpga_buf_push_str(&!out, joined)
                 fpga_buf_push_line(&!out, ") {")
-                if local_helpers {
+                if resident {
+                    // Preserve line positions across ABI variants for HLS source maps.
+                    fpga_buf_push_line(&!out, "")
+                    fpga_buf_push_line(&!out, str_concat(str_concat("    #pragma HLS ARRAY_PARTITION variable=", fs_pack_get(sig.pnames, 0)), " complete dim=1"))
+                    var slot: i64 = 1
+                    while slot < fs_pack_count(sig.pnames) {
+                        fpga_buf_push_line(&!out, "")
+                        slot = slot + 1
+                    }
+                    fpga_buf_push_line(&!out, "    #pragma HLS INLINE")
+                } else if local_helpers {
                     fpga_buf_push_line(&!out, "    #pragma HLS INLINE")
                 } else {
                     let pc = fs_pack_count(sig.pnames)
@@ -1803,6 +2042,10 @@ fn fpga_emit_rev_functions(src: string, local_helpers: bool) -> FpgaBuf with Mut
     fpga_buf_push_line(&!out, "#pragma GCC diagnostic pop")
     fpga_buf_push_line(&!out, "#endif")
     fpga_buf_push_line(&!out, "#endif")
+    if resident {
+        let kernel_sig = fpga_parse_sig(fn_sig[entry as usize], true)
+        fpga_resident_emit(&!out, &kernel_sig, direction)
+    }
     out
 }
 
@@ -3134,7 +3377,7 @@ pub fn fpga_emit_hls_spatial(src: string) -> FpgaBuf with Mut, Panic, Div, Alloc
     var out = fpga_buf_new()
     let has_helpers = fpga_src_has_reversible_fn(src)
     if has_helpers {
-        out = fpga_emit_rev_functions(src, true)
+        out = fpga_emit_rev_functions(src, true, "")
     }
     fpga_buf_push_line(&!out, "// Generated by souc --target fpga-u250 (ADR-044 verified spatial Kulisch HLS).")
     fpga_buf_push_str(&!out, "// Kernel: ")
