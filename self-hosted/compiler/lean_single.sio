@@ -12527,7 +12527,7 @@ fn fsh_load_to_expr(key: i64) with Mut, Panic, Div {
 }
 
 fn fsh_type_is_plain_struct(ty: i64, ty_hash: i64) -> bool with Panic, Mut {
-    if knowledge_hash_is(ty_hash) { return false }
+    if knowledge_hash_is(ty_hash) { return KNOW_FSH != 0 }
     if ty == 6 { return st_find(ty_hash) >= 0 }
     if ty == 0 && ty_hash != 0 { return st_find(ty_hash) >= 0 }
     false
@@ -12545,6 +12545,13 @@ fn fsh_param_struct_hash(ty: i64, ty_hash: i64) -> i64 with Panic, Mut, Div {
 
 fn fsh_collect_words_rec(ty_hash: i64, base: i64, depth: i64) with Mut, Panic, Div {
     if depth > 8 { return }
+    if KNOW_FSH != 0 && knowledge_hash_is(ty_hash) {
+        if FSH_WORDS_N < 512 {
+            FSH_WORDS[FSH_WORDS_N as usize] = base
+            FSH_WORDS_N = FSH_WORDS_N + 1
+        }
+        return
+    }
     let si = st_find(ty_hash)
     if si < 0 { return }
     let fc = ST[(si * 130 + 1) as usize]
@@ -12804,10 +12811,13 @@ fn bind_struct_local_from_rax_x86(ns: i64, ne: i64, ty_hash: i64) with Mut, Pani
     // #2776: the new local is a copy of the source aggregate, so it gets a copy
     // of the source's field shadows (FSH_BIND_SRC, set by the caller from the
     // initialiser's region; -1 clears them).
-    if FSH_ACTIVE != 0 && knowledge_hash_is(ty_hash) == false {
+    if FSH_ACTIVE != 0 && (KNOW_FSH != 0 || knowledge_hash_is(ty_hash) == false) {
         var region: i64 = base + nslots - 1
         if spill { region = fsh_virt_region() }
         fsh_copy_region(region, FSH_BIND_SRC, nslots)
+        if KNOW_FSH != 0 && knowledge_hash_is(ty_hash) {
+            knowledge_seed_local_x86(region, VAR_COUNT - 1)
+        }
         VAR_AGG0[(VAR_COUNT - 1) as usize] = region
         VAR_AGG0_GEN[(VAR_COUNT - 1) as usize] = FSH_GEN_CUR
     }
@@ -14877,7 +14887,81 @@ fn tc_check_correlated_same_slot(op_tok: i64, left_var_idx: i64, right_var_idx: 
     }
 }
 
-fn compile_knowledge_addsub_x86(op_tok: i64, op: i64, left_ty: i64, left_hash: i64, right_ty: i64, right_hash: i64) with IO, Mut, Panic, Div {
+// A Knowledge value is an aggregate. Store its GUM tangent on word zero
+// using the same side table as an f64 field, without changing its public ABI.
+var KNOW_FSH: i64 = 0
+
+fn knowledge_record_channels(key: i64, variance: i64, channels: [i64; 32]) with Mut, Panic, Div {
+    var j: i64 = 0
+    while j < 24 {
+        FSH_PUT_SX[j as usize] = channels[(j + 8) as usize]
+        j = j + 1
+    }
+    fsh_put(key, variance, channels[0], channels[1], channels[2], channels[3],
+        channels[4], channels[5], channels[6], channels[7])
+}
+
+fn knowledge_seed_local_x86(region: i64, vi: i64) with Mut, Panic, Div {
+    if fsh_find(region) >= 0 || MEAS_KNOW_IDX >= 32 { return }
+    let k = MEAS_KNOW_IDX
+    MEAS_KNOW_IDX = k + 1
+    let variance = NEXT_SLOT
+    let unit_slot = NEXT_SLOT + 1
+    NEXT_SLOT = NEXT_SLOT + 2
+    em(0x50)
+    em(0x48); em(0x8b); em(0x40); em(8)
+    emit_store_var(variance)
+    emit_imm64(4607182418800017408)
+    emit_store_var(unit_slot)
+    if k < 8 { CHANNEL_INPUT_VAR_SLOT[k as usize] = variance }
+    else { CHVAR_SX[(k - 8) as usize] = variance }
+    fsh_emit_fresh_channel_x86(vi, k)
+    em(0x58)
+    var channels: [i64; 32] = [-1; 32]
+    channels[k as usize] = unit_slot
+    knowledge_record_channels(region, variance, channels)
+}
+
+// Propagate a pair of tangent vectors through the primal operation.
+// The result's variance is stored alongside its derivatives.
+fn knowledge_tangent_x86(op: i64, lhs: i64, rhs: i64, x: i64, y: i64, result: i64) with Mut, Panic, Div {
+    let li = fsh_find(lhs)
+    let ri = fsh_find(rhs)
+    if li < 0 && ri < 0 { return }
+    var channels: [i64; 32] = [-1; 32]
+    var k: i64 = 0
+    while k < 32 {
+        let dx = fsh_chan_slot(li, k + 1)
+        let dy = fsh_chan_slot(ri, k + 1)
+        if dx >= 0 || dy >= 0 {
+            if dx >= 0 { emit_load_var(dx) } else { emit_imm64(0) }
+            if op == 19 {
+                em(0x50); emit_load_var(y); em(0x59); emit_f64_mul_from_rcx_rax_x86()
+            }
+            em(0x50)
+            if dy >= 0 { emit_load_var(dy) } else { emit_imm64(0) }
+            if op == 19 || op == 20 {
+                em(0x50)
+                if op == 19 { emit_load_var(x) } else { emit_load_var(result) }
+                em(0x59); emit_f64_mul_from_rcx_rax_x86()
+            }
+            em(0x59)
+            if op == 17 || op == 19 { emit_f64_add_from_rcx_rax_x86() }
+            else { emit_f64_sub_from_rcx_rax_x86() }
+            if op == 20 {
+                em(0x50); emit_load_var(y); em(0x59); emit_f64_div_from_rcx_rax_x86()
+            }
+            channels[k as usize] = NEXT_SLOT
+            emit_store_var(NEXT_SLOT)
+            NEXT_SLOT = NEXT_SLOT + 1
+        }
+        k = k + 1
+    }
+    knowledge_record_channels(result, result - 1, channels)
+    fsh_stamp(result)
+}
+
+fn compile_knowledge_addsub_x86(op_tok: i64, op: i64, left_ty: i64, left_hash: i64, right_ty: i64, right_hash: i64, lhs_region: i64, rhs_region: i64) with IO, Mut, Panic, Div {
     let rhs_slot = NEXT_SLOT
     NEXT_SLOT = NEXT_SLOT + 1
     emit_store_var(rhs_slot)
@@ -14909,6 +14993,16 @@ fn compile_knowledge_addsub_x86(op_tok: i64, op: i64, left_ty: i64, left_hash: i
     emit_min_positive_f64_bits_x86()
     emit_store_var(base_slot)
 
+    if KNOW_FSH != 0 {
+        let x = NEXT_SLOT
+        let y = NEXT_SLOT + 1
+        NEXT_SLOT = NEXT_SLOT + 2
+        emit_load_operand_value_x86(lhs_slot, left_ty, left_hash, op_tok)
+        emit_store_var(x)
+        emit_load_operand_value_x86(rhs_slot, right_ty, right_hash, op_tok)
+        emit_store_var(y)
+        knowledge_tangent_x86(op, lhs_region, rhs_region, x, y, base_slot + 2)
+    }
     em(0x48); em(0x8d); em(0x85)
     em32(0 - (base_slot + 2) * 8)
     EXPR_IS_F64 = 0
@@ -14916,7 +15010,7 @@ fn compile_knowledge_addsub_x86(op_tok: i64, op: i64, left_ty: i64, left_hash: i
     EXPR_TY_HASH = knowledge_binary_result_hash(op, left_ty, left_hash, right_ty, right_hash)
 }
 
-fn compile_knowledge_muldiv_x86(op_tok: i64, op: i64, left_ty: i64, left_hash: i64, right_ty: i64, right_hash: i64) with IO, Mut, Panic, Div {
+fn compile_knowledge_muldiv_x86(op_tok: i64, op: i64, left_ty: i64, left_hash: i64, right_ty: i64, right_hash: i64, lhs_region: i64, rhs_region: i64) with IO, Mut, Panic, Div {
     let rhs_slot = NEXT_SLOT
     NEXT_SLOT = NEXT_SLOT + 1
     emit_store_var(rhs_slot)
@@ -15009,6 +15103,16 @@ fn compile_knowledge_muldiv_x86(op_tok: i64, op: i64, left_ty: i64, left_hash: i
     emit_min_positive_f64_bits_x86()
     emit_store_var(base_slot)
 
+    if KNOW_FSH != 0 {
+        let x = NEXT_SLOT
+        let y = NEXT_SLOT + 1
+        NEXT_SLOT = NEXT_SLOT + 2
+        emit_load_operand_value_x86(lhs_slot, left_ty, left_hash, op_tok)
+        emit_store_var(x)
+        emit_load_operand_value_x86(rhs_slot, right_ty, right_hash, op_tok)
+        emit_store_var(y)
+        knowledge_tangent_x86(op, lhs_region, rhs_region, x, y, base_slot + 2)
+    }
     em(0x48); em(0x8d); em(0x85)
     em32(0 - (base_slot + 2) * 8)
     EXPR_IS_F64 = 0
@@ -20566,6 +20670,44 @@ fn compile_primary() with IO, Mut, Panic, Div {
                 compile_require_confidence_call_x86(name_tok)
                 return
             }
+            if ident_fi < 0 && src_match(ns, ne - ns, "covariance_of") {
+                EP = EP + 1
+                expr_clear_derivative_shadows()
+                compile_or()
+                let lv = EXPR_VSHADOW
+                let ls0 = EXPR_SSHADOW
+                let ls1 = EXPR_SSHADOW_1
+                let ls2 = EXPR_SSHADOW_2
+                let ls3 = EXPR_SSHADOW_3
+                let ls4 = EXPR_SSHADOW_4
+                let ls5 = EXPR_SSHADOW_5
+                let ls6 = EXPR_SSHADOW_6
+                let ls7 = EXPR_SSHADOW_7
+                let lsx = sx_snap()
+                if EXPR_TY != 2 || TK[EP as usize] != 28 {
+                    tc_error_hard(name_tok, "covariance_of expects two f64 expressions")
+                    return
+                }
+                EP = EP + 1
+                expr_clear_derivative_shadows()
+                compile_or()
+                if EXPR_TY != 2 || TK[EP as usize] != 7 {
+                    tc_error_hard(name_tok, "covariance_of expects two f64 expressions")
+                    return
+                }
+                EP = EP + 1
+                let rsx = sx_snap()
+                let cov = emit_fo_cov_slot_x86(lv, EXPR_VSHADOW,
+                    ls0, ls1, ls2, ls3, ls4, ls5, ls6, ls7,
+                    EXPR_SSHADOW, EXPR_SSHADOW_1, EXPR_SSHADOW_2, EXPR_SSHADOW_3,
+                    EXPR_SSHADOW_4, EXPR_SSHADOW_5, EXPR_SSHADOW_6, EXPR_SSHADOW_7, lsx, rsx)
+                emit_load_var(cov)
+                EXPR_IS_F64 = 1
+                EXPR_TY = 2
+                EXPR_TY_HASH = 0
+                expr_clear_derivative_shadows()
+                return
+            }
             if src_match(ns, ne - ns, "variance_of") {
                 // variance_of(x: f64) -> f64
                 // Returns the GUM variance tracked for x via the β⁴ shadow buffer.
@@ -23650,7 +23792,13 @@ fn compile_primary() with IO, Mut, Panic, Div {
                 if EXPR_TY == 2 { EXPR_IS_F64 = 1 } else { EXPR_IS_F64 = 0 }
                 // #2776: a struct result's field shadows, from the callee's FSH_RET.
                 var fsh_ret_region: i64 = -1
-                if FSH_ACTIVE != 0 && fsh_type_is_plain_struct(EXPR_TY, EXPR_TY_HASH) {
+                var inherited = false
+                var ia: i64 = 0
+                while ia < argc && ia < 16 {
+                    if fsh_ch[ia as usize] != 0 { inherited = true }
+                    ia = ia + 1
+                }
+                if FSH_ACTIVE != 0 && fsh_type_is_plain_struct(EXPR_TY, EXPR_TY_HASH) && (!knowledge_hash_is(EXPR_TY_HASH) || inherited) {
                     fsh_ret_region = fsh_virt_region()
                     em(0x50)  // push rax (result pointer)
                     FSH_PEND_N = 0
@@ -25763,6 +25911,14 @@ fn compile_postfix_tail() with IO, Mut, Panic, Div {
                     if (FN_EFFECTS[CURRENT_FN as usize] & 512) == 0 {
                         tc_epistemic_value_access(method_tok)
                     }
+                    if KNOW_FSH != 0 && fsh_base != -1 && fsh_find(fsh_base) >= 0 {
+                        fsh_load_to_expr(fsh_base)
+                        em(0x48); em(0x8b); em(0x00)
+                        EXPR_TY = knowledge_hash_inner_ty(base_data_hash)
+                        EXPR_TY_HASH = knowledge_hash_inner_hash(base_data_hash)
+                        EXPR_IS_F64 = if EXPR_TY == 2 { 1 } else { 0 }
+                        continue
+                    }
                     // β⁴/β⁵ covariance: save variance/sensitivity shadow before loading .value
                     // rax = pointer to Knowledge struct: [0]=value [8]=variance [16]=confidence
                     // β⁵: reuse vseed/sseed for the same Knowledge<T> variable so that
@@ -26088,6 +26244,7 @@ fn compile_multiplicative() with IO, Mut, Panic, Div {
         // operands must have matching numeric types" on the manufactured
         // multiplication instead of compiling `*n = 999` as its own statement.
         if TK[EP as usize] == 19 && TL[EP as usize] > lhs_end_line { return }
+        let lhs_region = fsh_expr_agg()
         let op_tok = EP
         let op = TK[EP as usize]
         // #2830: unsigned `/` `%` when both operands are typed unsigned (or one is
@@ -26312,7 +26469,7 @@ fn compile_multiplicative() with IO, Mut, Panic, Div {
             // (b) inlining scalar shadow propagation around the Knowledge
             //     multiplication — both are Phase 5 architectural work.
             tc_check_correlated_same_slot(op_tok, left_var_idx, right_var_idx, left_hash, right_hash)
-            compile_knowledge_muldiv_x86(op_tok, op, left_ty, left_hash, right_ty, right_hash)
+            compile_knowledge_muldiv_x86(op_tok, op, left_ty, left_hash, right_ty, right_hash, lhs_region, fsh_expr_agg())
             continue
         }
         // β⁸ Phase 2: algebra-aware Hessian gate (refuses propagation over
@@ -27763,6 +27920,7 @@ fn compile_multiplicative() with IO, Mut, Panic, Div {
 fn compile_additive() with IO, Mut, Panic, Div {
     compile_multiplicative()
     while TK[EP as usize] == 17 || TK[EP as usize] == 18 || TK[EP as usize] == 74 {
+        let lhs_region = fsh_expr_agg()
         let op_tok = EP
         let op = TK[EP as usize]
         let add_left_uns = expr_unsigned_now()
@@ -27998,7 +28156,7 @@ fn compile_additive() with IO, Mut, Panic, Div {
                     }
                 }
                 tc_check_correlated_same_slot(op_tok, left_var_idx, right_var_idx, left_hash, right_hash)
-                compile_knowledge_addsub_x86(op_tok, op, left_ty, left_hash, right_ty, right_hash)
+                compile_knowledge_addsub_x86(op_tok, op, left_ty, left_hash, right_ty, right_hash, lhs_region, fsh_expr_agg())
             } else {
                 if left_ty != 0 && right_ty != 0 {
                     if ty_is_numeric(left_ty) == false || ty_is_numeric(right_ty) == false {
@@ -38156,13 +38314,22 @@ fn src_scan_contains(kw: string) -> bool with Panic, Mut {
 
 // #2776: does the program ask for an uncertainty (a CALL, not a mention in a
 // comment or a string)? Gates the per-field shadow machinery.
+fn has_call_token(name: string) -> bool with Mut, Panic {
+    var i: i64 = 0
+    while i + 1 < TC {
+        if TK[(i + 1) as usize] == 6 && token_is_ident_text(i, name) { return true }
+        i = i + 1
+    }
+    false
+}
+
 fn fsh_scan_active() -> bool with Panic, Mut {
     var p: i64 = 0
     while p + 1 < TC {
         if TK[p as usize] == 3 && TK[(p + 1) as usize] == 6 {
             let a = TS[p as usize]
             let l = TE[p as usize] - a
-            if src_match(a, l, "variance_of") || src_match(a, l, "sensitivity_of")
+            if src_match(a, l, "covariance_of") || src_match(a, l, "variance_of") || src_match(a, l, "sensitivity_of")
                 || src_match(a, l, "hessian_of") || src_match(a, l, "uncertainty_of") {
                 return true
             }
@@ -38336,6 +38503,7 @@ fn compile_all() -> i64 with IO, Mut, Panic, Div {
     // concrete target to rewrite to, and bodyless trait methods must keep
     // `Self` unresolved (there is nothing else to check it against there).
     FSH_ACTIVE = if fsh_scan_active() { 1 } else { 0 }
+    KNOW_FSH = if TARGET_ARCH == 0 && FSH_ACTIVE != 0 && has_call_token("covariance_of") { 1 } else { 0 }
     SX_XCALL = if FSH_ACTIVE != 0 && sx_scan_many_measures() { 1 } else { 0 }
     // #2776: variance_of needs the first-order channels across calls too --
     // without them `mid(x) * mid(x)` multiplied two values the caller could not
