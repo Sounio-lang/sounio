@@ -9274,7 +9274,7 @@ fn rev_shear_body(first: i64, end: i64, state: i64, backward: bool) with IO, Mut
 }
 
 fn tc_coded_error(t: i64, code: i64, msg: string) with IO, Mut, Panic {
-    print("error[E"); print_int(code); print("]: "); print(msg)
+    print("error[E"); if code < 100 { print("0") }; if code < 10 { print("0") }; print_int(code); print("]: "); print(msg)
     print(" at "); print_src_loc_for_tok(t); print("\n")
     TYPECHECK_FAILED = 1
 }
@@ -17872,6 +17872,95 @@ fn compile_sample_uniform_x86(tok: i64) with IO, Mut, Panic, Div {
     EXPR_TY_HASH = 0
 }
 
+// Independent scalar observation. The posterior shares the prior channels
+// with gain R/(P+R) and contributes one fresh observation channel.
+fn compile_observe_x86(tok: i64) with IO, Mut, Panic, Div {
+    EP = EP + 1
+    compile_or()
+    if !knowledge_hash_is(EXPR_TY_HASH) || knowledge_hash_inner_ty(EXPR_TY_HASH) != 2
+        || knowledge_hash_meta_mode(EXPR_TY_HASH) == 3 || TK[EP as usize] != 28 {
+        tc_coded_error(tok, 9, "observe requires a scalar Knowledge prior")
+        fmt_skip_to_call_close(tok + 1)
+        if EP < TC { EP = EP + 1 }
+        return
+    }
+    let region = fsh_expr_agg()
+    let base = iv_alloc()
+    let mean = NEXT_SLOT
+    let pv = mean + 1
+    let obs = mean + 2
+    let ov = mean + 3
+    let pw = mean + 4
+    let ow = mean + 5
+    NEXT_SLOT = mean + 6
+    em(0x50); em(0x48); em(0x8b); em(0x00); emit_store_var(mean)
+    em(0x58); em(0x50); em(0x48); em(0x8b); em(0x40); em(8); emit_store_var(pv)
+    em(0x58); em(0x48); em(0x8b); em(0x40); em(16); emit_store_var(base)
+    EP = EP + 1
+    compile_or()
+    if EXPR_TY != 2 || TK[EP as usize] != 28 {
+        tc_coded_error(tok, 9, "observe requires a scalar reading and uncertainty")
+        fmt_skip_to_call_close(tok + 1)
+        if EP < TC { EP = EP + 1 }
+        return
+    }
+    emit_store_var(obs)
+    EP = EP + 1
+    if token_is_ident_text(EP, "uncertainty") && TK[(EP + 1) as usize] == 43 { EP = EP + 2 }
+    compile_or()
+    if EXPR_TY != 2 || TK[EP as usize] != 7 {
+        tc_coded_error(tok, 9, "observe requires scalar uncertainty")
+        fmt_skip_to_call_close(tok + 1)
+        if EP < TC { EP = EP + 1 }
+        return
+    }
+    EP = EP + 1
+    em(0x48); em(0x89); em(0xc1); emit_f64_mul_from_rcx_rax_x86()
+    emit_store_var(ov)
+    em(0x50); emit_load_var(pv); em(0x59); emit_f64_add_from_rcx_rax_x86()
+    em(0x50); em(0x50)
+    emit_load_var(ov); em(0x48); em(0x89); em(0xc1); em(0x58); emit_f64_div_from_rcx_rax_x86()
+    emit_store_var(pw)
+    emit_load_var(pv); em(0x48); em(0x89); em(0xc1); em(0x58); emit_f64_div_from_rcx_rax_x86()
+    emit_store_var(ow)
+    em(0x50); emit_load_var(obs); em(0x59); emit_f64_mul_from_rcx_rax_x86()
+    em(0x50)
+    emit_load_var(mean); em(0x50); emit_load_var(pw); em(0x59); emit_f64_mul_from_rcx_rax_x86()
+    em(0x59); emit_f64_add_from_rcx_rax_x86()
+    emit_store_var(base + 2)
+    emit_load_var(pv); em(0x50); emit_load_var(pw); em(0x59); emit_f64_mul_from_rcx_rax_x86()
+    emit_store_var(base + 1)
+    iv_point(base)
+    if KNOW_FSH != 0 {
+        let ri = fsh_find(region)
+        if MEAS_KNOW_IDX >= 32 { tc_error_hard(tok, "observe channel limit exceeded"); return }
+        var channels: [i64; 32] = [-1; 32]
+        var k: i64 = 0
+        while ri >= 0 && k < 32 {
+            let dx = fsh_chan_slot(ri, k + 1)
+            if dx >= 0 {
+                emit_load_var(dx); em(0x50); emit_load_var(pw); em(0x59); emit_f64_mul_from_rcx_rax_x86()
+                channels[k as usize] = NEXT_SLOT
+                emit_store_var(NEXT_SLOT)
+                NEXT_SLOT = NEXT_SLOT + 1
+            }
+            k = k + 1
+        }
+        let idx = MEAS_KNOW_IDX
+        MEAS_KNOW_IDX = idx + 1
+        channels[idx as usize] = ow
+        if idx < 8 { CHANNEL_INPUT_VAR_SLOT[idx as usize] = ov }
+        else { CHVAR_SX[(idx - 8) as usize] = ov }
+        knowledge_record_channels(base + 2, base + 1, channels)
+        fsh_stamp(base + 2)
+    }
+    em(0x48); em(0x8d); em(0x85); em32(0 - (base + 2) * 8)
+    LAST_EXPR_VAR_IDX = -1
+    EXPR_TY = 0
+    EXPR_TY_HASH = knowledge_hash_make(2, 0, -1)
+    EXPR_IS_F64 = 0
+}
+
 fn compile_acknowledge_call_x86(call_tok: i64) with IO, Mut, Panic, Div {
     // acknowledge(k: Knowledge<T>, reason: String) -> T
     // Does NOT require `with Epistemic` — explicit uncertainty acknowledgment
@@ -21841,6 +21930,7 @@ fn compile_primary() with IO, Mut, Panic, Div {
                 return
             }
             if ident_fi < 0 && src_match(ns, ne - ns, "sample_uniform") { compile_sample_uniform_x86(name_tok); return }
+            if ident_fi < 0 && src_match(ns, ne - ns, "observe") { compile_observe_x86(name_tok); return }
             if src_match(ns, ne - ns, "acknowledge") {
                 compile_acknowledge_call_x86(name_tok)
                 return
@@ -39891,7 +39981,7 @@ fn compile_all() -> i64 with IO, Mut, Panic, Div {
     IV_ACTIVE = TARGET_ARCH == 0 && has_call_token("knight")
     FSH_ACTIVE = if fsh_scan_active() { 1 } else { 0 }
     H_XCALL = if TARGET_ARCH == 0 && (has_call_token("second_order_mean") || has_call_token("hessian_of") || has_call_token("hessian_wrt")) { 1 } else { 0 }
-    KNOW_FSH = if TARGET_ARCH == 0 && FSH_ACTIVE != 0 && has_call_token("covariance_of") { 1 } else { 0 }
+    KNOW_FSH = if TARGET_ARCH == 0 && FSH_ACTIVE != 0 && (has_call_token("covariance_of") || has_call_token("observe")) { 1 } else { 0 }
     SX_XCALL = if FSH_ACTIVE != 0 && sx_scan_many_measures() { 1 } else { 0 }
     // #2776: variance_of needs the first-order channels across calls too --
     // without them `mid(x) * mid(x)` multiplied two values the caller could not
