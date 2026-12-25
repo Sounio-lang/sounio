@@ -35374,7 +35374,10 @@ fn compile_stmt() with IO, Mut, Panic, Div {
                         let ens = TS[EP as usize]; let ene = TE[EP as usize]
                         if ene - ens == 1 && sb(ens) == 95 { ewild = 1; EP = EP + 1 }
                         else if TK[(EP + 1) as usize] == 51 { let eeh = gl_name_hash(ens, ene); EP = EP + 2; let evh = gl_name_hash(TS[EP as usize], TE[EP as usize]); EP = EP + 1; edisc = en_variant_value(eeh, evh); etagged = 1 }
-                        else { ewild = 1; EP = EP + 1 }
+                        else {
+                            // A bare tuple element binds the element itself.
+                            ewild = 1; ehasbind = 1; ebns = ens; ebne = ene; EP = EP + 1
+                        }
                     }
                     else { EP = EP + 1 }
                     TPAT_DISC[tpat_count as usize] = edisc
@@ -35572,7 +35575,9 @@ fn compile_stmt() with IO, Mut, Panic, Div {
                     if TPAT_HAS_BIND[tei as usize] == 1 {
                         let toff = if tei == 0 { 0 } else { elem1_off }
                         emit_load_var(match_slot)
-                        em(0x48); em(0x8d); em(0x80); em32(toff + 8)  // lea rax,[tuple+toff+8]
+                        let tagged = TPAT_TAGGED[tei as usize] == 1
+                        let payload_off = if tagged { toff + 8 } else { toff }
+                        em(0x48); em(0x8d); em(0x80); em32(payload_off)
                         em(0x48); em(0x8b); em(0x00)  // mov rax,[..] = element payload (inline, slot after tag)
                         let tbslot = var_add(TPAT_BIND_NS[tei as usize], TPAT_BIND_NE[tei as usize])
                         if tbslot >= 0 {
@@ -35580,7 +35585,10 @@ fn compile_stmt() with IO, Mut, Panic, Div {
                             if VAR_COUNT > 0 {
                                 let tbvi = VAR_COUNT - 1
                                 let eoh = if tei == 0 { tup_e0_hash } else { tup_e1_hash }
-                                if option_hash_is(eoh) {
+                                if !tagged && tmci >= 0 {
+                                    VAR_TY[tbvi as usize] = if tei == 0 { TUP_CACHE_FIRST_TY[tmci as usize] } else { TUP_CACHE_LAST_TY[tmci as usize] }
+                                    VAR_TY_HASH[tbvi as usize] = eoh
+                                } else if option_hash_is(eoh) {
                                     VAR_TY[tbvi as usize] = option_hash_inner_ty(eoh)
                                     VAR_TY_HASH[tbvi as usize] = option_hash_inner_hash(eoh)
                                 }
@@ -40692,7 +40700,11 @@ fn compile_all() -> i64 with IO, Mut, Panic, Div {
             // Reserve the Box::new bump arena before any global init or body runs
             // (global inits may themselves Box-allocate). Emitted once, at main's entry.
             emit_ast_arena_init_x86()
+            // Imported initializers can follow the closing brace of main.
+            let saved_body_close = CURRENT_BODY_CLOSE
+            CURRENT_BODY_CLOSE = 0
             emit_global_inits_x86()
+            CURRENT_BODY_CLOSE = saved_body_close
             EP = save_ep
             EXPR_TY = save_expr_ty
             EXPR_TY_HASH = save_expr_ty_hash
@@ -52641,10 +52653,66 @@ fn lmr_mod_is_braced_only(d: i64) -> bool with Panic, Mut {
 // Returns the defining module (>= 0) if module m exports a top-level free fn
 // named like token n — either directly (`pub fn`) or via `pub use` re-export —
 // or -1 if not exported, or -2 if re-exported ambiguously from two definers.
+var LMR_MODULE_MARK: [i64; 1025] = [0; 1025]
+var LMR_GLOBAL_PASS: bool = false
+
+// Two roots may load the same source. Compare its parent/file path and
+// token stream before sharing global storage. Never deduplicate functions.
+fn lmr_same_source(a: i64, b: i64) -> bool with Panic, Mut {
+    if a <= 0 || b <= 0 || a > 1024 || b > 1024 { return false }
+    var i = LMR_MODULE_MARK[a as usize]
+    var j = LMR_MODULE_MARK[b as usize]
+    var ia = TS[i as usize] - 2
+    var ib = TS[j as usize] - 2
+    var slash: i64 = 0
+    while ia >= 0 && ib >= 0 && slash < 2 {
+        if sb(ia) != sb(ib) { return false }
+        if sb(ia) == 1 { break }
+        if sb(ia) == 47 { slash = slash + 1 }
+        ia = ia - 1
+        ib = ib - 1
+    }
+    i = i + 1
+    j = j + 1
+    while i < TC && j < TC {
+        let end_a = TK[i as usize] == 77 || TK[i as usize] == 0 || LMR_TOK_MOD[i as usize] != a
+        let end_b = TK[j as usize] == 77 || TK[j as usize] == 0 || LMR_TOK_MOD[j as usize] != b
+        if end_a || end_b { return end_a && end_b }
+        if TK[i as usize] != TK[j as usize] || !lmr_tok_name_eq(i, j) { return false }
+        i = i + 1
+        j = j + 1
+    }
+    return false
+}
+
+fn lmr_global_owner(m: i64, n: i64) -> i64 with Panic, Mut {
+    if !LMR_GLOBAL_PASS || m <= 0 { return m }
+    var i: i64 = 0
+    while i < LMR_DEF_COUNT {
+        let other = LMR_DEF_MOD[i as usize]
+        if other >= m { return m }
+        if lmr_tok_name_eq(LMR_DEF_TOK[i as usize], n) && lmr_same_source(other, m) { return other }
+        i = i + 1
+    }
+    return m
+}
+
+var LMR_EXPORT_STACK: [i64; 1025] = [0; 1025]
+
+// Follow only public re-exports. A named edge wins over every glob edge,
+// even if the glob appeared first. Track the current path, not a global
+// visited set, so a diamond still checks both paths for ambiguity.
 fn lmr_mod_export_owner(m: i64, n: i64, depth: i64) -> i64 with Panic, Mut {
-    if lmr_mod_exports(m, n) { return m }
-    if depth >= 8 { return -1 }
-    var owner: i64 = -1
+    if lmr_mod_exports(m, n) { return lmr_global_owner(m, n) }
+    if depth >= LMR_MOD_COUNT || depth >= 1025 { return -1 }
+    var i: i64 = 0
+    while i < depth {
+        if LMR_EXPORT_STACK[i as usize] == m { return -1 }
+        i = i + 1
+    }
+    LMR_EXPORT_STACK[depth as usize] = m
+    var named: i64 = -1
+    var glob: i64 = -1
     var ri: i64 = 0
     while ri < LMR_USE_COUNT {
         if LMR_USE_MOD[ri as usize] == m {
@@ -52652,26 +52720,38 @@ fn lmr_mod_export_owner(m: i64, n: i64, depth: i64) -> i64 with Panic, Mut {
             let tgt = LMR_USE_TGT[ri as usize]
             if ut > 0 && TK[(ut - 1) as usize] == 49 && TL[(ut - 1) as usize] == TL[ut as usize] && tgt >= 0 && tgt != m {
                 let ue = lmr_use_end(ut)
-                if lmr_use_names(ut, ue, n) || lmr_use_is_glob(ut, ue) {
+                let by_name = lmr_use_names(ut, ue, n)
+                if by_name || lmr_use_is_glob(ut, ue) {
                     let sub = lmr_mod_export_owner(tgt, n, depth + 1)
-                    if sub == -2 { return -2 }
-                    if sub >= 0 {
-                        if owner >= 0 && owner != sub { return -2 }
-                        owner = sub
+                    if sub != -1 {
+                        if by_name {
+                            if named != -1 && named != sub { return -2 }
+                            named = sub
+                        } else if glob != -1 && glob != sub {
+                            if LMR_GLOBAL_PASS && sub >= 0 && glob >= 0 {
+                                // The facade itself binds the first loaded global.
+                                if sub < glob { glob = sub }
+                            } else {
+                                glob = -2
+                            }
+                        } else {
+                            glob = sub
+                        }
                     }
                 }
             }
         }
         ri = ri + 1
     }
-    return owner
+    if named != -1 { return named }
+    return glob
 }
 
 // Which definer does module x mean by collision name c? -1: no import (keep
 // the old binding), -2: refused (diagnostic printed).
 fn lmr_resolve_in_module(x: i64, c: i64) -> i64 with IO, Mut, Panic {
     let n = LMR_DEF_TOK[LMR_C_DEF[c as usize] as usize]
-    if lmr_mod_defines(x, n) >= 0 { return x }
+    if lmr_mod_defines(x, n) >= 0 { return lmr_global_owner(x, n) }
     let d1 = LMR_C_D1[c as usize]
     var explicit: i64 = -1
     var glob1: i64 = -1
@@ -52926,7 +53006,10 @@ fn lmr_resolve() with IO, Mut, Panic, Div {
     var m: i64 = 0
     var t: i64 = 0
     while t < TC {
-        if TK[t as usize] == 77 { m = m + 1 }
+        if TK[t as usize] == 77 {
+            m = m + 1
+            if m <= 1024 { LMR_MODULE_MARK[m as usize] = t }
+        }
         if LMR_PRELUDE_SRC_START >= 0 && TS[t as usize] >= LMR_PRELUDE_SRC_START && TK[t as usize] != 0 {
             LMR_TOK_MOD[t as usize] = -1
         } else {
@@ -52995,6 +53078,40 @@ fn lmr_resolve() with IO, Mut, Panic, Div {
         if ms0 < TC && TK[ms0 as usize] == 77 { ms0 = ms0 + 1 }
         mx0 = mx0 + 1
     }
+    // Keep function and global definitions in separate namespaces. Queue
+    // both sets of rewrites before changing any of the original spellings.
+    lmr_bind_collisions(false)
+    LMR_DEF_COUNT = 0
+    depth = 0
+    t = 0
+    while t + 1 < TC {
+        let k = TK[t as usize]
+        if k == 77 { depth = 0 }
+        if k == 8 { depth = depth + 1 }
+        if k == 9 && depth > 0 { depth = depth - 1 }
+        if depth == 0 && LMR_TOK_MOD[t as usize] >= 0 && TK[(t + 1) as usize] == 3 {
+            if k == 11 || k == 12 || (k == 3 && src_match(TS[t as usize], TE[t as usize] - TS[t as usize], "const")) {
+                if LMR_DEF_COUNT >= 65536 {
+                    print("error[module_name_resolution]: too many global definitions\n")
+                    LMR_FAILED = 1
+                    return
+                }
+                LMR_DEF_TOK[LMR_DEF_COUNT as usize] = t + 1
+                LMR_DEF_MOD[LMR_DEF_COUNT as usize] = LMR_TOK_MOD[t as usize]
+                // Global values are reachable through globs without pub.
+                LMR_DEF_PUB[LMR_DEF_COUNT as usize] = 1
+                LMR_DEF_COUNT = LMR_DEF_COUNT + 1
+            }
+        }
+        t = t + 1
+    }
+    LMR_GLOBAL_PASS = true
+    lmr_bind_collisions(true)
+    LMR_GLOBAL_PASS = false
+    lmr_apply_rewrites()
+}
+
+fn lmr_bind_collisions(globals: bool) with IO, Mut, Panic, Div {
     // 3. collision names (defined in two or more modules) and symbols in
     // modules reached exclusively via braced `{...}` selective imports.
     LMR_C_COUNT = 0
@@ -53024,7 +53141,7 @@ fn lmr_resolve() with IO, Mut, Panic, Div {
                 print("  here rather than bind a call to another module's function.\n")
                 LMR_FAILED = 1
                 return
-            } else if lmr_mod_is_braced_only(LMR_DEF_MOD[i as usize]) && LMR_C_COUNT < 4096 {
+            } else if !globals && lmr_mod_is_braced_only(LMR_DEF_MOD[i as usize]) && LMR_C_COUNT < 4096 {
                 LMR_C_DEF[LMR_C_COUNT as usize] = i
                 LMR_C_D1[LMR_C_COUNT as usize] = -1
                 LMR_C_COUNT = LMR_C_COUNT + 1
@@ -53064,7 +53181,13 @@ fn lmr_resolve() with IO, Mut, Panic, Div {
                     if q > 0 { prev = TK[(q - 1) as usize] }
                     var next: i64 = 0
                     if q + 1 < TC { next = TK[(q + 1) as usize] }
-                    if prev == 1 {
+                    if globals {
+                        if target >= 0 && prev != 50 && prev != 1 && next != 6 && !lmr_is_use_line_tok(q) {
+                            if next != 43 || lmr_is_def_tok(q) {
+                                lmr_rewrite_tok(q, target, d1)
+                            }
+                        }
+                    } else if prev == 1 {
                         // a definition: only a non-first definer is renamed
                         if lmr_is_def_tok(q) && x != d1 {
                             lmr_rewrite_tok(q, x, d1)
@@ -53137,7 +53260,9 @@ fn lmr_resolve() with IO, Mut, Panic, Div {
         if mstart < TC && TK[mstart as usize] == 77 { mstart = mstart + 1 }
         x = x + 1
     }
-    // 5. apply
+}
+
+fn lmr_apply_rewrites() with IO, Mut, Panic, Div {
     var w: i64 = 0
     while w < LMR_RW_COUNT {
         let rt = LMR_RW_TOK[w as usize]
