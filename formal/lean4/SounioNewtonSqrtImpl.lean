@@ -64,13 +64,13 @@ theorem prod_yy_cc (y c : Rat) : (y + y) * (c + c) = (y * c + y * c) + (y * c + 
 
 theorem quarter_four (p : Rat) : ((p + p) + (p + p)) * (1 / 4) = p := by
   have hs : p * (1 / 4) + p * (1 / 4) = p * (1 / 2) := by
-    rw [← Rat.mul_add, show (1 / 4 + 1 / 4 : Rat) = 1 / 2 from by native_decide]
+    rw [← Rat.mul_add, show (1 / 4 + 1 / 4 : Rat) = 1 / 2 from by first | decide | grind]
   calc ((p + p) + (p + p)) * (1 / 4)
       = (p + p) * (1 / 4) + (p + p) * (1 / 4) := by rw [Rat.add_mul]
     _ = (p * (1 / 4) + p * (1 / 4)) + (p * (1 / 4) + p * (1 / 4)) := by rw [Rat.add_mul]
     _ = p * (1 / 2) + p * (1 / 2) := by rw [hs]
     _ = p * ((1 / 2) + (1 / 2)) := by rw [← Rat.mul_add]
-    _ = p * 1 := by rw [show ((1 / 2 : Rat) + (1 / 2)) = 1 from by native_decide]
+    _ = p * 1 := by rw [show ((1 / 2 : Rat) + (1 / 2)) = 1 from by first | decide | grind]
     _ = p := by rw [Rat.mul_one]
 
 theorem valpart (p y : Rat) (hyc : y * (p * y⁻¹) = p) :
@@ -112,7 +112,7 @@ theorem ge_one_of_sq {x : Rat} (h0 : 0 < x) (hsq : 1 ≤ x * x) : 1 ≤ x := by
   exact absurd hsq (Rat.not_le.mpr hlt)
 
 theorem inv_le_one {x : Rat} (hx : 1 ≤ x) : x⁻¹ ≤ 1 := by
-  have h01 : (0 : Rat) < 1 := by native_decide
+  have h01 : (0 : Rat) < 1 := by first | decide | grind
   have hx0 : 0 < x := Std.lt_of_lt_of_le h01 hx
   have hxne : x ≠ 0 := fun h => by rw [h] at hx0; exact Rat.lt_irrefl hx0
   have hq0 : 0 ≤ x⁻¹ := Rat.le_of_lt (Rat.inv_pos.mpr hx0)
@@ -128,7 +128,7 @@ theorem le_of_mul_le_mul_left {a b c : Rat} (hc : 0 < c) (h : c * a ≤ c * b) :
   rwa [← Rat.mul_assoc, ← Rat.mul_assoc, hinv, Rat.one_mul, Rat.one_mul] at h2
 
 theorem le_add_one (a : Rat) : a ≤ a + 1 := by
-  have h := (Rat.add_le_add_left (a := 0) (b := 1) (c := a)).mpr (by native_decide : (0 : Rat) ≤ 1)
+  have h := (Rat.add_le_add_left (a := 0) (b := 1) (c := a)).mpr (by first | decide | grind : (0 : Rat) ≤ 1)
   rwa [Rat.add_zero] at h
 
 theorem rat_add_pos {a b : Rat} (ha : 0 < a) (hb : 0 < b) : 0 < a + b := by
@@ -170,7 +170,7 @@ theorem err_step (p y : Rat) (hyq : y * y⁻¹ = 1) :
   calc ((y + p * y⁻¹) * (1 / 2)) * ((y + p * y⁻¹) * (1 / 2)) - p
       = ((y + p * y⁻¹) * (y + p * y⁻¹)) * ((1 / 2) * (1 / 2)) - p := by rw [sq_prod]
     _ = ((y + p * y⁻¹) * (y + p * y⁻¹)) * (1 / 4) - p := by
-          rw [show ((1 / 2 : Rat) * (1 / 2)) = 1 / 4 from by native_decide]
+          rw [show ((1 / 2 : Rat) * (1 / 2)) = 1 / 4 from by first | decide | grind]
     _ = ((y - p * y⁻¹) * (y - p * y⁻¹) + (y + y) * ((p * y⁻¹) + (p * y⁻¹))) * (1 / 4) - p := by
           rw [expand]
     _ = ((y - p * y⁻¹) * (y - p * y⁻¹)) * (1 / 4)
@@ -187,7 +187,7 @@ theorem mono_eq_gen (p y : Rat) (hyq : y * y⁻¹ = 1) :
   have hsub : (y * y - p) * y⁻¹ = y - p * y⁻¹ := by
     rw [rsub_mul, Rat.mul_assoc, hyq, Rat.mul_one]
   have hyhalf : y * (1 / 2) + y * (1 / 2) = y := by
-    rw [← Rat.mul_add, show ((1 / 2 : Rat) + (1 / 2)) = 1 from by native_decide, Rat.mul_one]
+    rw [← Rat.mul_add, show ((1 / 2 : Rat) + (1 / 2)) = 1 from by first | decide | grind, Rat.mul_one]
   have hA : (y + p * y⁻¹) * (1 / 2) = y * (1 / 2) + (p * y⁻¹) * (1 / 2) := by rw [Rat.add_mul]
   have hB : ((y * y - p) * y⁻¹) * (1 / 2) = y * (1 / 2) - (p * y⁻¹) * (1 / 2) := by
     rw [hsub, rsub_mul]
@@ -207,7 +207,7 @@ theorem mono_eq_gen (p y : Rat) (hyq : y * y⁻¹ = 1) :
 /-- Combined invariant proven by induction. -/
 theorem newton_inv (p : Rat) (hp1 : 1 ≤ p) :
     ∀ n, 1 ≤ newton p n ∧ p ≤ newton p n * newton p n := by
-  have h01 : (0 : Rat) < 1 := by native_decide
+  have h01 : (0 : Rat) < 1 := by first | decide | grind
   have hp0 : (0 : Rat) ≤ p := Rat.le_trans (Rat.le_of_lt h01) hp1
   have hppos : 0 < p := Std.lt_of_lt_of_le h01 hp1
   intro n
@@ -226,7 +226,7 @@ theorem newton_inv (p : Rat) (hp1 : 1 ≤ p) :
       have hdef : newton p (n + 1) = (newton p n + p * (newton p n)⁻¹) * (1 / 2) := rfl
       have hpos : 0 < newton p (n + 1) := by
         rw [hdef]
-        exact Rat.mul_pos (rat_add_pos hx0 (Rat.mul_pos hppos hqpos)) (by native_decide)
+        exact Rat.mul_pos (rat_add_pos hx0 (Rat.mul_pos hppos hqpos)) (by first | decide | grind)
       have he0 : 0 ≤ newton p n * newton p n - p := sub_nonneg_of_le hsq
       have hsqsub : newton p (n + 1) * newton p (n + 1) - p
           = ((newton p n * newton p n - p) * (newton p n * newton p n - p))
@@ -236,7 +236,7 @@ theorem newton_inv (p : Rat) (hp1 : 1 ≤ p) :
               * (((newton p n)⁻¹ * (newton p n)⁻¹) * (1 / 4)) := by
         apply Rat.mul_nonneg (Rat.mul_nonneg he0 he0)
         apply Rat.mul_nonneg (Rat.mul_nonneg (Rat.le_of_lt hqpos) (Rat.le_of_lt hqpos))
-        native_decide
+        grind
       have hsqn1 : p ≤ newton p (n + 1) * newton p (n + 1) := by
         apply le_of_sub_nonneg
         rw [hsqsub]; exact hrhs
@@ -255,7 +255,7 @@ theorem regroup_gen (e b : Rat) : (e * e) * (b * (1 / 4)) = (e * (e * b)) * (1 /
 
 theorem error_contract (p : Rat) (hp1 : 1 ≤ p) (n : Nat) :
     newton p (n + 1) * newton p (n + 1) - p ≤ (newton p n * newton p n - p) * (1 / 4) := by
-  have h01 : (0 : Rat) < 1 := by native_decide
+  have h01 : (0 : Rat) < 1 := by first | decide | grind
   have hp0 : (0 : Rat) ≤ p := Rat.le_trans (Rat.le_of_lt h01) hp1
   have hx1 : 1 ≤ newton p n := newton_ge_one p hp1 n
   have hsq : p ≤ newton p n * newton p n := newton_sq_ge p hp1 n
@@ -283,7 +283,7 @@ theorem error_contract (p : Rat) (hp1 : 1 ≤ p) (n : Nat) :
     have h := Rat.mul_le_mul_of_nonneg_left hle1 he0
     rwa [Rat.mul_one] at h
   rw [hsqsub, regroup_gen (newton p n * newton p n - p) ((newton p n)⁻¹ * (newton p n)⁻¹)]
-  exact Rat.mul_le_mul_of_nonneg_right hle2 (by native_decide)
+  exact Rat.mul_le_mul_of_nonneg_right hle2 (by first | decide | grind)
 
 /-! ## Geometric factor `q4 n = (1/4)^n` and its decay. -/
 
@@ -292,14 +292,14 @@ def q4 : Nat → Rat
   | n + 1 => q4 n * (1 / 4)
 
 theorem q4_nonneg : ∀ n, 0 ≤ q4 n
-  | 0 => by native_decide
+  | 0 => by first | decide | grind
   | n + 1 => by
       show 0 ≤ q4 n * (1 / 4)
-      exact Rat.mul_nonneg (q4_nonneg n) (by native_decide)
+      exact Rat.mul_nonneg (q4_nonneg n) (by first | decide | grind)
 
 theorem q4_step_le (n : Nat) : q4 (n + 1) ≤ q4 n := by
   show q4 n * (1 / 4) ≤ q4 n
-  have h := Rat.mul_le_mul_of_nonneg_left (show (1 / 4 : Rat) ≤ 1 from by native_decide) (q4_nonneg n)
+  have h := Rat.mul_le_mul_of_nonneg_left (show (1 / 4 : Rat) ≤ 1 from by first | decide | grind) (q4_nonneg n)
   rwa [Rat.mul_one] at h
 
 theorem q4_anti : ∀ {N n : Nat}, N ≤ n → q4 n ≤ q4 N := by
@@ -315,15 +315,15 @@ theorem hquarter {m : Rat} (hm : 0 ≤ m) : (m + 2) * (1 / 4) ≤ m + 1 := by
     calc (m + 2) * (1 / 4) + (m * (3 / 4) + 1 / 2)
         = (m * (1 / 4) + 2 * (1 / 4)) + (m * (3 / 4) + 1 / 2) := by rw [Rat.add_mul]
       _ = (m * (1 / 4) + 1 / 2) + (m * (3 / 4) + 1 / 2) := by
-            rw [show ((2 : Rat) * (1 / 4)) = 1 / 2 from by native_decide]
+            rw [show ((2 : Rat) * (1 / 4)) = 1 / 2 from by first | decide | grind]
       _ = (m * (1 / 4) + m * (3 / 4)) + (1 / 2 + 1 / 2) := by rw [add_swap4]
       _ = m * ((1 / 4) + (3 / 4)) + (1 / 2 + 1 / 2) := by rw [← Rat.mul_add]
       _ = m * 1 + 1 := by
-            rw [show ((1 / 4 : Rat) + (3 / 4)) = 1 from by native_decide,
-              show ((1 / 2 : Rat) + (1 / 2)) = 1 from by native_decide]
+            rw [show ((1 / 4 : Rat) + (3 / 4)) = 1 from by first | decide | grind,
+              show ((1 / 2 : Rat) + (1 / 2)) = 1 from by first | decide | grind]
       _ = m + 1 := by rw [Rat.mul_one]
   rw [← hid, Rat.add_comm ((m + 2) * (1 / 4)) (m * (3 / 4) + 1 / 2), Rat.add_sub_cancel]
-  exact rat_add_nonneg (Rat.mul_nonneg hm (by native_decide)) (by native_decide)
+  exact rat_add_nonneg (Rat.mul_nonneg hm (by first | decide | grind)) (by first | decide | grind)
 
 theorem q4_bound (n : Nat) : ((n : Rat) + 1) * q4 n ≤ 1 := by
   induction n with
@@ -335,7 +335,7 @@ theorem q4_bound (n : Nat) : ((n : Rat) + 1) * q4 n ≤ 1 := by
       show (((n + 1 : Nat) : Rat) + 1) * q4 (n + 1) ≤ 1
       rw [show ((n + 1 : Nat) : Rat) = (n : Rat) + 1 from by simp]
       show (((n : Rat) + 1) + 1) * (q4 n * (1 / 4)) ≤ 1
-      rw [Rat.add_assoc (n : Rat) 1 1, show ((1 : Rat) + 1) = 2 from by native_decide,
+      rw [Rat.add_assoc (n : Rat) 1 1, show ((1 : Rat) + 1) = 2 from by first | decide | grind,
         show ((n : Rat) + 2) * (q4 n * (1 / 4)) = (((n : Rat) + 2) * (1 / 4)) * q4 n from by
           rw [Rat.mul_comm (q4 n) (1 / 4), ← Rat.mul_assoc]]
       exact Rat.le_trans
@@ -351,7 +351,7 @@ theorem exists_pow_le (δ : Rat) (hδ : 0 < δ) : ∃ N, q4 N ≤ δ := by
     have h1 : (1 : Rat) ≤ (N : Rat) + 1 := by
       have h := (Rat.add_le_add_right (a := 0) (b := (N : Rat)) (c := 1)).mpr Rat.natCast_nonneg
       rwa [Rat.zero_add] at h
-    exact Std.lt_of_lt_of_le (by native_decide) h1
+    exact Std.lt_of_lt_of_le (by first | decide | grind) h1
   have key : ((N : Rat) + 1) * q4 N ≤ ((N : Rat) + 1) * δ := by
     refine Rat.le_trans hb ?_
     have hδne : δ ≠ 0 := fun hh => by rw [hh] at hδ; exact Rat.lt_irrefl hδ
@@ -375,7 +375,7 @@ theorem decay (p : Rat) (hp1 : 1 ≤ p) (n : Nat) :
   | succ n ih =>
       have hc := error_contract p hp1 n
       refine Rat.le_trans hc ?_
-      have h1 := Rat.mul_le_mul_of_nonneg_right ih (show (0 : Rat) ≤ 1 / 4 from by native_decide)
+      have h1 := Rat.mul_le_mul_of_nonneg_right ih (show (0 : Rat) ≤ 1 / 4 from by first | decide | grind)
       refine Rat.le_trans h1 ?_
       show ((p * p - p) * q4 n) * (1 / 4) ≤ (p * p - p) * q4 (n + 1)
       rw [show q4 (n + 1) = q4 n * (1 / 4) from rfl, ← Rat.mul_assoc]
@@ -383,7 +383,7 @@ theorem decay (p : Rat) (hp1 : 1 ≤ p) (n : Nat) :
 
 theorem decay_modulus (p : Rat) (hp1 : 1 ≤ p) (δ : Rat) (hδ : 0 < δ) :
     ∃ N, ∀ m, N ≤ m → newton p m * newton p m - p ≤ δ := by
-  have h01 : (0 : Rat) < 1 := by native_decide
+  have h01 : (0 : Rat) < 1 := by first | decide | grind
   have hp0 : (0 : Rat) ≤ p := Rat.le_trans (Rat.le_of_lt h01) hp1
   have hE0 : 0 ≤ p * p - p := by
     have hpp : p ≤ p * p := by
@@ -415,7 +415,7 @@ theorem decay_modulus (p : Rat) (hp1 : 1 ≤ p) (δ : Rat) (hδ : 0 < δ) :
 /-! ## Monotonicity and the telescoping Cauchy bound. -/
 
 theorem mono_step (p : Rat) (hp1 : 1 ≤ p) (n : Nat) : 0 ≤ newton p n - newton p (n + 1) := by
-  have h01 : (0 : Rat) < 1 := by native_decide
+  have h01 : (0 : Rat) < 1 := by first | decide | grind
   have hx1 : 1 ≤ newton p n := newton_ge_one p hp1 n
   have hx0 : 0 < newton p n := Std.lt_of_lt_of_le h01 hx1
   have hxne : newton p n ≠ 0 := fun h => by rw [h] at hx0; exact Rat.lt_irrefl hx0
@@ -424,11 +424,11 @@ theorem mono_step (p : Rat) (hp1 : 1 ≤ p) (n : Nat) : 0 ≤ newton p n - newto
   have hq0 : 0 ≤ (newton p n)⁻¹ := Rat.le_of_lt (Rat.inv_pos.mpr hx0)
   have hdef : newton p (n + 1) = (newton p n + p * (newton p n)⁻¹) * (1 / 2) := rfl
   rw [hdef, mono_eq_gen p (newton p n) hyq]
-  exact Rat.mul_nonneg (Rat.mul_nonneg he0 hq0) (by native_decide)
+  exact Rat.mul_nonneg (Rat.mul_nonneg he0 hq0) (by first | decide | grind)
 
 theorem mono_step_bound (p : Rat) (hp1 : 1 ≤ p) (n : Nat) :
     newton p n - newton p (n + 1) ≤ (newton p n * newton p n - p) * (1 / 2) := by
-  have h01 : (0 : Rat) < 1 := by native_decide
+  have h01 : (0 : Rat) < 1 := by first | decide | grind
   have hx1 : 1 ≤ newton p n := newton_ge_one p hp1 n
   have hx0 : 0 < newton p n := Std.lt_of_lt_of_le h01 hx1
   have hxne : newton p n ≠ 0 := fun h => by rw [h] at hx0; exact Rat.lt_irrefl hx0
@@ -437,7 +437,7 @@ theorem mono_step_bound (p : Rat) (hp1 : 1 ≤ p) (n : Nat) :
   have hinv1 : (newton p n)⁻¹ ≤ 1 := inv_le_one hx1
   have hdef : newton p (n + 1) = (newton p n + p * (newton p n)⁻¹) * (1 / 2) := rfl
   rw [hdef, mono_eq_gen p (newton p n) hyq]
-  apply Rat.mul_le_mul_of_nonneg_right _ (by native_decide)
+  apply Rat.mul_le_mul_of_nonneg_right _ (by first | decide | grind)
   have h := Rat.mul_le_mul_of_nonneg_left hinv1 he0
   rwa [Rat.mul_one] at h
 
@@ -450,11 +450,11 @@ theorem per_step (p : Rat) (hp1 : 1 ≤ p) (k : Nat) :
   refine Rat.le_trans hmb ?_
   have hstep1 : (newton p (k + 1) * newton p (k + 1) - p) * (2 / 3)
       ≤ (newton p k * newton p k - p) * (1 / 6) := by
-    have h := Rat.mul_le_mul_of_nonneg_right hc (by native_decide : (0 : Rat) ≤ 2 / 3)
-    rwa [Rat.mul_assoc, show ((1 / 4 : Rat) * (2 / 3)) = 1 / 6 from by native_decide] at h
+    have h := Rat.mul_le_mul_of_nonneg_right hc (by first | decide | grind : (0 : Rat) ≤ 2 / 3)
+    rwa [Rat.mul_assoc, show ((1 / 4 : Rat) * (2 / 3)) = 1 / 6 from by first | decide | grind] at h
   have h2 : (newton p k * newton p k - p) * (1 / 2)
       = (newton p k * newton p k - p) * (2 / 3) - (newton p k * newton p k - p) * (1 / 6) := by
-    rw [← rmul_sub, show ((2 / 3 : Rat) - (1 / 6)) = 1 / 2 from by native_decide]
+    rw [← rmul_sub, show ((2 / 3 : Rat) - (1 / 6)) = 1 / 2 from by first | decide | grind]
   have hR : ((newton p k * newton p k - p) - (newton p (k + 1) * newton p (k + 1) - p)) * (2 / 3)
       = (newton p k * newton p k - p) * (2 / 3)
           - (newton p (k + 1) * newton p (k + 1) - p) * (2 / 3) :=
@@ -520,7 +520,7 @@ theorem newton_sq_tendsto (p : Rat) (hp1 : 1 ≤ p) :
 theorem newton_cauchy (p : Rat) (hp1 : 1 ≤ p) :
     Sounio.RealCauchy.IsCauchy (newton p) := by
   intro ε hε
-  have hδ : 0 < ε * (3 / 2) := Rat.mul_pos hε (by native_decide)
+  have hδ : 0 < ε * (3 / 2) := Rat.mul_pos hε (by first | decide | grind)
   obtain ⟨N, hN⟩ := decay_modulus p hp1 (ε * (3 / 2)) hδ
   refine ⟨N, fun m n hm hn => ?_⟩
   have key : ∀ a b : Nat, a ≤ b → N ≤ a → newton p a - newton p b ≤ ε := by
@@ -530,10 +530,10 @@ theorem newton_cauchy (p : Rat) (hp1 : 1 ≤ p) :
     have heb : 0 ≤ newton p b * newton p b - p := sub_nonneg_of_le (newton_sq_ge p hp1 b)
     have hstep : ((newton p a * newton p a - p) - (newton p b * newton p b - p)) * (2 / 3)
         ≤ (newton p a * newton p a - p) * (2 / 3) :=
-      Rat.mul_le_mul_of_nonneg_right (sub_le_self _ heb) (by native_decide)
+      Rat.mul_le_mul_of_nonneg_right (sub_le_self _ heb) (by first | decide | grind)
     have hea : (newton p a * newton p a - p) * (2 / 3) ≤ ε := by
-      have h := Rat.mul_le_mul_of_nonneg_right (hN a ha) (by native_decide : (0 : Rat) ≤ 2 / 3)
-      rwa [Rat.mul_assoc, show ((3 / 2 : Rat) * (2 / 3)) = 1 from by native_decide, Rat.mul_one] at h
+      have h := Rat.mul_le_mul_of_nonneg_right (hN a ha) (by first | decide | grind : (0 : Rat) ≤ 2 / 3)
+      rwa [Rat.mul_assoc, show ((3 / 2 : Rat) * (2 / 3)) = 1 from by first | decide | grind, Rat.mul_one] at h
     exact Rat.le_trans ht (Rat.le_trans hstep hea)
   rcases Nat.le_total m n with hmn | hnm
   · refine ⟨key m n hmn hm, ?_⟩

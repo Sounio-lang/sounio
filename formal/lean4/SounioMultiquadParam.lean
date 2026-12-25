@@ -144,33 +144,36 @@ generic `sqrtR`, because both are the class of the Newton iteration on the same 
 The bridge lets us discharge concrete `IndepMultiquad` instances through the proven `indep8`. -/
 
 theorem sqrtR_3 : sqrtR 3 = rootR 0 := by
-  have hp : (1 : Rat) ≤ ((3 : Nat) : Rat) := by native_decide
+  have hp : (1 : Rat) ≤ ((3 : Nat) : Rat) := by grind
   unfold sqrtR
   rw [dif_pos hp]
   apply mk_eq_of_seq_eq
   intro n
   show newton ((3 : Nat) : Rat) n = (newtonC 0).seq n
-  have harg : ((3 : Nat) : Rat) = rfOfNat Rat.add 0 1 (primeNatLit 0) := by native_decide
+  have harg : ((3 : Nat) : Rat) = rfOfNat Rat.add 0 1 (primeNatLit 0) := by
+    dsimp [primeNatLit, rfOfNat]; grind
   rw [harg]; rfl
 
 theorem sqrtR_5 : sqrtR 5 = rootR 1 := by
-  have hp : (1 : Rat) ≤ ((5 : Nat) : Rat) := by native_decide
+  have hp : (1 : Rat) ≤ ((5 : Nat) : Rat) := by grind
   unfold sqrtR
   rw [dif_pos hp]
   apply mk_eq_of_seq_eq
   intro n
   show newton ((5 : Nat) : Rat) n = (newtonC 1).seq n
-  have harg : ((5 : Nat) : Rat) = rfOfNat Rat.add 0 1 (primeNatLit 1) := by native_decide
+  have harg : ((5 : Nat) : Rat) = rfOfNat Rat.add 0 1 (primeNatLit 1) := by
+    dsimp [primeNatLit, rfOfNat]; grind
   rw [harg]; rfl
 
 theorem sqrtR_11 : sqrtR 11 = rootR 3 := by
-  have hp : (1 : Rat) ≤ ((11 : Nat) : Rat) := by native_decide
+  have hp : (1 : Rat) ≤ ((11 : Nat) : Rat) := by grind
   unfold sqrtR
   rw [dif_pos hp]
   apply mk_eq_of_seq_eq
   intro n
   show newton ((11 : Nat) : Rat) n = (newtonC 3).seq n
-  have harg : ((11 : Nat) : Rat) = rfOfNat Rat.add 0 1 (primeNatLit 3) := by native_decide
+  have harg : ((11 : Nat) : Rat) = rfOfNat Rat.add 0 1 (primeNatLit 3) := by
+    dsimp [primeNatLit, rfOfNat]; grind
   rw [harg]; rfl
 
 /-! ## 6. Concrete independence for `{3,11}` (|S|=2, degree 4) via the proven `indep8`.

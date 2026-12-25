@@ -205,17 +205,17 @@ theorem exBeq_iff : ∀ x y : Fin 6, exBeq x y = true ↔ x = y :=
     contradicts the established axiom 2). -/
 theorem ex2_add4_rejected :
     applyEdit2 exC exBeq [3, 2, 1] (.add 4) = [3, 2, 1] := by
-  native_decide
+  decide
 
 /-- Surgical removal: axiom 2 (the conflicting partner) is excised; all
     occurrences go. -/
 theorem ex2_remove2 : removeAxiom exBeq 2 [3, 2, 1] = [3, 1] := by
-  native_decide
+  decide
 
 /-- After the repair, re-adding axiom 4 is accepted. -/
 theorem ex2_readd4_accepted :
     applyEdit2 exC exBeq (removeAxiom exBeq 2 [3, 2, 1]) (.add 4) = [4, 3, 1] := by
-  native_decide
+  decide
 
 /-- Mixed edit script: add 1, 2, 3; add 4 (rejected); remove 2;
     add 4 (accepted). -/
@@ -225,13 +225,13 @@ def exEdits2 : List (Edit (Fin 6)) :=
 /-- The chain ends in exactly {4,3,1}: axiom 2 was surgically removed to
     admit axiom 4. -/
 theorem ex2_evolve : evolve2 exC exBeq [] exEdits2 = [4, 3, 1] := by
-  native_decide
+  decide
 
 /-- The version {3,2,1} reached after adding 1, 2, 3 is consistent (via
     the addition-only invariant of `OntologyEvolution`). -/
 theorem ex2_v321_consistent : Consistent exC [3, 2, 1] :=
   Sounio.OntologyEvolution.mem_versions_consistent (v := []) (edits := [1, 2, 3])
-    (by trivial) (by native_decide)
+    (by trivial) (by decide)
 
 /-- The repaired final version {4,3,1} is consistent (via the generalised
     invariant applied to the mixed script, not by enumeration). -/
@@ -247,7 +247,7 @@ theorem ex2_retry :
         4 :: removeAxiom exBeq 2 [3, 2, 1] ∧
       Consistent exC (applyEdit2 exC exBeq (removeAxiom exBeq 2 [3, 2, 1]) (.add 4)) :=
   repair_retry exBeq_iff (k := 2)
-    (by decide) (by native_decide) (by native_decide) ex2_v321_consistent
+    (by decide) (by decide) (by decide) ex2_v321_consistent
 
 /-- Every recorded version of the mixed chain is consistent (via the
     general invariant, not by enumeration). -/

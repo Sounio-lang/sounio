@@ -191,10 +191,28 @@ jobs:
         env:
           GEN2_BASE_REV: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.sha }}
         run: bash scripts/ci/gen2_receipt_gate.sh --strict-if-key-differs "$GEN2_BASE_REV"
+      - name: Check SMDC build and Slurm harness syntax
+        run: |
+          bash -n scripts/ci/smdc_v3_build.sh
+          bash -n scripts/ci/smdc_v3_test.sh
+          bash -n scripts/ci/smdc_v3.sbatch
+          bash -n scripts/ci/smdc_directional.sbatch
       - name: Workflow gate reference ratchet before expensive jobs
         run: bash scripts/ci/gate_workflow_reference_ratchet.sh
+      - name: Install OCaml and Dune for the generic SC twin
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ocaml ocaml-dune
+      - name: ADR-033 generic SC OCaml twin
+        run: bash scripts/ci/sc_lint_ml.sh
+      - name: ADR-033 refusal traces stay separate from verdicts
+        run: |
+          SC_LINT_TRACE=1 bash scripts/ci/sc_lint_ml.sh 2> "$RUNNER_TEMP/sc-trace.log"
+          grep -E '^refused at lint\.ml:[0-9]+$' "$RUNNER_TEMP/sc-trace.log" >&2
       - name: ADR-037 C++23 reference oracle twin
         run: bash scripts/ci/adr037_formal_and_twin_gate.sh --twin-only
+      - name: ADR-038 C++23 selective inference & affine tube oracle twin
+        run: bash scripts/ci/adr038_selective_inference_gate.sh --twin-only
+      - name: ADR-039 C++23 anytime stopping, Rung-3 abduction & numerical oracle twin
+        run: bash scripts/ci/adr039_anytime_rung3_num_gate.sh --twin-only
       - name: E041 meaning agrees across registry, diagnostics and docs
         run: bash scripts/ci/diagnostic_e041_meaning_gate.sh
       - name: Materialize the committed Madaros prebuilt
@@ -909,6 +927,25 @@ jobs:
       - name: Madaros prebuilt receipt matches its binary
         if: matrix.shard == 'core-c'
         run: bash scripts/ci/madaros_receipt_gate.sh
+      - name: U250 resident kernels from the shipped Madaros
+        if: matrix.shard == 'core-c'
+        env:
+          SOUNIO_REQUIRE_COMMITTED_MADAROS: '1'
+        run: |
+          # Vitis, Slurm and XRT run on dedicated hardware.
+          for script in scripts/ci/hr_local/fixed.sh scripts/ci/hr_local/synth.sh \
+            scripts/ci/hr_local/sim.sh scripts/ci/hr_local/export.sh \
+            scripts/ci/hr_local/link.sh scripts/ci/hr_local/stage.sh \
+            scripts/ci/hr_local/validate_native.sh scripts/ci/hr_local/physical.sbatch
+          do
+            bash -n "$script"
+          done
+          scratch=$(mktemp -d)
+          trap 'rm -rf "$scratch"' EXIT
+          bash scripts/ci/hr_local/targets.sh "$scratch/targets"
+          bash scripts/ci/hr_local/prepare.sh "$scratch/stage"
+          cmp docs/evidence/hr-local/inputs.sha256 "$scratch/stage/inputs.sha256"
+          python3 -B scripts/ci/hr_local/controls.py "$scratch/stage"
       # 67% of gates carry no emptiness guard. This one is ratcheted: the known
       # set may only shrink, and a NEW gate without a guard is red.
       # Compiles the word instead of modelling the parser. A static version was
@@ -1511,6 +1548,10 @@ jobs:
         run: node scripts/ci/epistemic_phase_b_lookup_contract.mjs "$PWD" --compiler /tmp/sounio-source-bootstrap-selfhost-linux-x86_64/artifacts/souc-stage2
       - name: Execute x86 generic and imported aggregate ABI regressions
         run: bash scripts/ci/bootstrap_generic_array_layout_gate.sh /tmp/sounio-source-bootstrap-selfhost-linux-x86_64/artifacts/souc-stage2
+      - name: Check ARM64 receiver loans across the local variable boundary
+        env:
+          SOUC_BIN: /tmp/sounio-source-bootstrap-selfhost-linux-x86_64/artifacts/souc-stage2
+        run: bash scripts/ci/lean_single_receiver_loan_gate.sh
       - name: Cross-compile ARM64 nested-store witness
         env:
           SOUNIO_ARM64_WITNESS_COMPILER: /tmp/sounio-source-bootstrap-selfhost-linux-x86_64/artifacts/souc-stage2
@@ -1870,6 +1911,26 @@ jobs:
         env:
           MADAROS_RAW_BIN: /tmp/sounio-madaros-current-source-f64-lowering/madaros
         run: bash scripts/ci/pathion_32d_annihilator_gate.sh
+      - name: ADR-037 (SC_rev) reversible & counterfactual calculus gate
+        env:
+          MADAROS_RAW_BIN: /tmp/sounio-madaros-current-source-f64-lowering/madaros
+        run: bash scripts/ci/adr037_reversible_calculus_gate.sh --require-pass
+      - name: ADR-037 Station R3 single-source dual PTX + IEEE-754 .rn.f64 gate
+        env:
+          MADAROS_RAW_BIN: /tmp/sounio-madaros-current-source-f64-lowering/madaros
+        run: bash scripts/ci/adr037_r3_dual_ptx_gate.sh --require-pass
+      - name: ADR-038 Selective Epistemic Inference, Column-Space Sufficiency, and Affine Tube gate
+        env:
+          MADAROS_RAW_BIN: /tmp/sounio-madaros-current-source-f64-lowering/madaros
+        run: bash scripts/ci/adr038_selective_inference_gate.sh --require-pass
+      - name: ADR-039 Anytime Ville Stopping, Rung-3 Abduction, and Numerical Epistemics gate
+        env:
+          MADAROS_RAW_BIN: /tmp/sounio-madaros-current-source-f64-lowering/madaros
+        run: bash scripts/ci/adr039_anytime_rung3_num_gate.sh --require-pass
+      - name: ADR-040 Native Selective, Anytime, Rung-3, and Numerical Epistemics Typechecker gate
+        env:
+          MADAROS_RAW_BIN: /tmp/sounio-madaros-current-source-f64-lowering/madaros
+        run: bash scripts/ci/adr040_native_epistemic_and_64k_trial_gate.sh --require-pass
       # SIO-207: signed integer overflow fails closed (trap, not silent wrap);
       # wrapping_* keep the explicit wrap; out-of-range narrow constants are
       # refused (E300). Reuses the ELF built above.
@@ -3072,6 +3133,13 @@ jobs:
           MADAROS_RAW_BIN: /tmp/madaros-ci.elf
           SOUNIO_WITNESS_GLOB: tests/compiler/epistemic_payload_gate/*.sio
         run: bash scripts/ci/madaros_epistemic_payload_gate.sh
+      - name: ADR-037 §16.2 FPGA U250 dual reversible HLS host simulation against the fresh build
+        env:
+          MADAROS_RAW_BIN: /tmp/madaros-ci.elf
+        run: |
+          ulimit -s 1048576 2>/dev/null || true
+          bash scripts/ci/fpga_souc_target_gate.sh
+          bash scripts/ci/adr037_fpga_u250_reversible_hls_gate.sh --require-pass
       - name: KL-5 epsilon operator polarity against both engines
         env:
           MADAROS_RAW_BIN: /tmp/madaros-ci.elf
@@ -3250,7 +3318,7 @@ jobs:
           SOUNIO_BUILD_LOCK: ${{ runner.temp }}/stdlib-deep-build.lock
         run: bash scripts/ci/demo_aris_bdq_gate.sh
       - name: Smyrnis ADR-036 fMRI Phase 0 gates (S0+SL1, S1+S3, S4, S2/S5/S6/S7/S8)
-        if: matrix.group == 'integration'
+        if: matrix.group == 'core'
         env:
           SOUC_BIN: ${{ runner.temp }}/stdlib-deep-compiler/madaros.elf
           TMPDIR: ${{ runner.temp }}/stdlib-deep-tmp
@@ -3268,6 +3336,14 @@ jobs:
           SOUC_BIN: ${{ runner.temp }}/stdlib-deep-compiler/madaros.elf
           TMPDIR: ${{ runner.temp }}/stdlib-deep-tmp
         run: bash scripts/ci/biomaterials_scaffold_gate.sh
+      - name: ADR-037 SC_rev reversible calculus & Station R5 clinical counterfactual gates
+        if: matrix.group == 'integration'
+        env:
+          MADAROS_RAW_BIN: ${{ runner.temp }}/stdlib-deep-compiler/madaros.elf
+          TMPDIR: ${{ runner.temp }}/stdlib-deep-tmp
+        run: |
+          bash scripts/ci/adr037_reversible_calculus_gate.sh --require-pass
+          bash scripts/ci/adr037_r5_clinical_counterfactual_gate.sh --require-pass
       - name: Upload compact replay receipts
         if: always()
         uses: actions/upload-artifact@v4
@@ -3727,11 +3803,15 @@ jobs:
               await github.rest.issues.create({ ...context.repo, title, body, labels: ['fixed-point-regression'] });
             }
 
+  information-recovery:
+    uses: ./.github/workflows/adr044-spatial-reproducible-fpga.yml
+
   ci-decision:
     name: CI Decision
     if: always()
     needs:
       - impact
+      - information-recovery
       - gen2-merge-lane-gate
       - fast-checks
       - contracts

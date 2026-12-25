@@ -46,8 +46,8 @@ case "${1:-}" in
     run_report "$REPO_ROOT/formal" Bootstrap/AxiomReport.lean Bootstrap.SporosX1Comp Sporos.LabelsSound Sporos.ShadowSub
     ;;
   "")
-    run_report "$REPO_ROOT/formal" AxiomReport.lean OntologyELPlusClosureComplete ElfLinker TypeChecker TrustSemiring EpistemicSafety EpistemicStat EpistemicJoint SCCore SCRev N26FactorModel N26Certificate N26GroupModel
-    run_report "$REPO_ROOT/formal/lean4" AxiomReport.lean SounioHydrogenPbox SounioGradedModal Det SounioForceFieldComplex SounioModulePrivacy SounioPrivateOperands SounioPrivateExecution SounioRawCallStack SounioExportPermissions SounioHeapWT SounioModuleWTReview
+    run_report "$REPO_ROOT/formal" AxiomReport.lean OntologyELPlusClosureComplete ElfLinker TypeChecker TrustSemiring EpistemicSafety EpistemicStat EpistemicJoint SCCore SCRev SCSelective SCAnytimeRung3Num SCNonCommutativeTriad SCCyberneticLoop SCReversibleAffineDoob SCSpatialReproducibleFpga SCPersistentF32 SCServiceInformation SCWordInformation SCInformationContract SCInformationInverse SCInformationAffine SCInformationRecovery SCInformationPipeline SCInformationPacked SCInformationForward SCInformationFrame NonAssocHessian SCStructureConstantCert SCLinearEffectMultiplicity SCTriadIntegrity SCZeroAxiomDotSyndrome SCEpistemicSiliconTriad SCPureKernelTCB SCSyndromeSelectiveEpistemic Epistemic HessianAD SecondOrderGUM TypeCheckerSoundness OctonionAlgebra FreeConvolveRTransform GradientTopologyBridge N26FactorModel N26Certificate N26GroupModel
+    run_report "$REPO_ROOT/formal/lean4" AxiomReport.lean SounioHydrogenPbox SounioGradedModal Det SounioForceFieldComplex SounioModulePrivacy SounioPrivateOperands SounioPrivateExecution SounioRawCallStack SounioExportPermissions SounioHeapWT SounioModuleWTReview SounioImpossibilityChain SounioErdos90UnitSpectrum SounioIEEE754Spec SounioFloatInstance SounioPBoxSemantics SounioTacrolimusDDI
     ;;
   *) fail "usage: $0 [--bootstrap]" ;;
 esac

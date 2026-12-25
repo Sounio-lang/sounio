@@ -1,9 +1,15 @@
 /**
  * Sitemap <lastmod> from a content date or the file's last git commit.
  * Build time is not a date. A missing date is null, not today.
+ *
+ * An .astro route also takes the git day of page-specific local imports
+ * under website/src (.astro, .ts, .tsx, .js, .mjs, .mdx, .json), walked
+ * transitively with cycle protection. Layouts, components/common, styles,
+ * site-wide i18n, and this lastmod helper stay out of that walk: a navbar,
+ * locale-JSON, or sitemap-dating edit must not stamp content URLs.
  */
 import { execFileSync } from 'node:child_process';
-import { readFileSync, readdirSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import path from 'node:path';
 
 const LOCALES = ['pt', 'el', 'zh', 'ja', 'es', 'zh-hk'];
@@ -137,6 +143,101 @@ function gitDay(absPath) {
   return loadGitDays().get(rel) ?? null;
 }
 
+const LOCAL_IMPORT_EXTS = ['.astro', '.ts', '.tsx', '.js', '.mjs', '.mdx', '.json'];
+const IMPORT_SPEC_RE =
+  /\bfrom\s+['"]([^'"]+)['"]|\bimport\s+['"]([^'"]+)['"]|\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
+
+function srcRoot() {
+  return path.join(websiteRoot(), 'src');
+}
+
+function posixRel(from, absPath) {
+  return path.relative(from, absPath).split(path.sep).join('/');
+}
+
+function underSrc(absPath) {
+  const rel = posixRel(srcRoot(), absPath);
+  return Boolean(rel) && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+/**
+ * Site chrome, site-wide copy, and the lastmod helper itself.
+ * Walking these would bump lastmod when Header, BaseLayout, en.json,
+ * or sitemap-lastmod.mjs changes, even if the page body did not.
+ */
+function isSiteChrome(absPath) {
+  const rel = posixRel(srcRoot(), absPath);
+  return (
+    rel.startsWith('layouts/') ||
+    rel.startsWith('components/common/') ||
+    rel.startsWith('styles/') ||
+    rel === 'lib/i18n.ts' ||
+    rel.startsWith('i18n/') ||
+    rel === 'lib/sitemap-lastmod.mjs'
+  );
+}
+
+function stripComments(text) {
+  return text.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1');
+}
+
+function importSpecs(absPath) {
+  if (!/\.(astro|ts|tsx|js|mjs|mdx)$/.test(absPath)) return [];
+  const text = stripComments(readFileSync(absPath, 'utf8'));
+  const specs = [];
+  for (const match of text.matchAll(IMPORT_SPEC_RE)) {
+    specs.push(match[1] || match[2] || match[3]);
+  }
+  return specs;
+}
+
+function resolveLocalImport(fromFile, spec) {
+  let base;
+  if (spec.startsWith('@/')) base = path.join(srcRoot(), spec.slice(2));
+  else if (spec.startsWith('.')) base = path.resolve(path.dirname(fromFile), spec);
+  else return null;
+  const candidates = [
+    base,
+    ...LOCAL_IMPORT_EXTS.map((ext) => `${base}${ext}`),
+    ...LOCAL_IMPORT_EXTS.map((ext) => path.join(base, `index${ext}`)),
+  ];
+  for (const candidate of candidates) {
+    if (!existsSync(candidate) || !statSync(candidate).isFile()) continue;
+    if (!underSrc(candidate)) return null;
+    if (!LOCAL_IMPORT_EXTS.includes(path.extname(candidate))) return null;
+    return candidate;
+  }
+  return null;
+}
+
+/** Page file plus local content imports. Chrome is neither dated nor walked. */
+export function localContentFiles(absPath) {
+  const files = [];
+  const seen = new Set();
+  const stack = [absPath];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (seen.has(current)) continue;
+    seen.add(current);
+    if (current !== absPath && isSiteChrome(current)) continue;
+    files.push(current);
+    for (const spec of importSpecs(current)) {
+      const resolved = resolveLocalImport(current, spec);
+      if (resolved) stack.push(resolved);
+    }
+  }
+  return files;
+}
+
+function gitDayWithLocalImports(absPath) {
+  let day = gitDay(absPath);
+  if (!absPath.endsWith('.astro')) return day;
+  for (const file of localContentFiles(absPath)) {
+    day = laterDate(day, gitDay(file));
+  }
+  return day;
+}
+
 function normalizePath(pathname) {
   if (!pathname.startsWith('/')) pathname = `/${pathname}`;
   if (pathname !== '/' && !pathname.endsWith('/')) pathname = `${pathname}/`;
@@ -184,7 +285,7 @@ function buildTable() {
     const bare = route.replace(/\/?\[lang\]\/?/, '/').replace(/^\/+|\/+$/g, '');
     for (const locale of locales) {
       const parts = [locale, bare].filter(Boolean);
-      registerFile(map, `/${parts.join('/')}/`, abs, null);
+      bump(map, `/${parts.join('/')}/`, resolveLastmod({ contentDate: null, gitDate: gitDayWithLocalImports(abs) }));
     }
   }
 

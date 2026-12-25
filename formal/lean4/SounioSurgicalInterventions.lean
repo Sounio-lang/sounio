@@ -1,4 +1,6 @@
 import SounioZeroDivisorBridge
+set_option maxRecDepth 200000
+set_option maxHeartbeats 4000000
 
 /-!
 # Sounio Surgical Interventions
@@ -78,7 +80,7 @@ def alice_kernel : List PrimSed := annihilatorsOfA
 /-- The alice kernel has exactly 4 basis primitives. -/
 theorem alice_kernel_is_4d : alice_kernel.length = 4 := by
   unfold alice_kernel
-  native_decide
+  decide
 
 /-- Every alice-kernel basis vector is annihilated by A = e3+e10 (the
     structural witness that contributions encoded in this subspace can
@@ -95,7 +97,7 @@ theorem unlearning_kernel_exact :
 theorem alice_kernel_fully_annihilated :
     alice_kernel.all (fun v => isZeroPair primA v) := by
   unfold alice_kernel
-  native_decide
+  decide
 
 -- ================================================================
 -- §3. Theorem 2: Editing locality (G5, Editable<T>)
@@ -119,7 +121,7 @@ theorem editing_locality_kernel_bound :
     validPrims.all (fun u =>
       (orderedZDPairs.filter (fun p => p.1 == u)).all
         (fun p => xorLabel p.2 == xorLabel u)) := by
-  native_decide
+  decide
 
 -- ================================================================
 -- §4. Theorem 3: Capability removal preserves complement (G7)
@@ -147,7 +149,7 @@ theorem capability_removal_preserves_complement :
     validPrims.all (fun u =>
       (validPrims.filter (fun v =>
         u ≠ v && ¬(isZeroPair u v))).length == 79) := by
-  native_decide
+  decide
 
 -- ================================================================
 -- §5. Propositional scaffold — connection to Sounio type system
@@ -238,7 +240,7 @@ theorem composition_preserves_orthogonal_complement :
                     u ≠ v && ¬(isZeroPair u v))
       -- the two index sets are disjoint:
       ann.all (fun v => ¬(comp.contains v))) := by
-  native_decide
+  decide
 
 /-- Complementary cardinality sanity check used in Paper G's Tables 1-2:
     annihilator size = 4, complement size = 79, primitive-total = 84 = 4 + 1 + 79. -/
@@ -247,7 +249,7 @@ theorem composition_cardinality_balance :
       let a := (orderedZDPairs.filter (fun p => p.1 == u)).length
       let c := (validPrims.filter (fun v => u ≠ v && ¬(isZeroPair u v))).length
       a + 1 + c == 84) := by
-  native_decide
+  decide
 
 -- ================================================================
 -- §7. Theorem 5: Audit witness is a derivation (G9)
@@ -299,7 +301,7 @@ fp-exact when called on a state it was armed against. -/
 theorem revive_inverse_property :
     annihilatorsOfA.all (fun v =>
       isZeroPair primA v) := by
-  native_decide
+  decide
 
 /-- The revive window is well-defined: there exists a canonical set of
     primitives (the 4D kernel) on which revival is fp-exact, and the
@@ -310,7 +312,7 @@ theorem revive_window_well_defined :
     alice_kernel.length = 4 ∧
     (validPrims.filter (fun v => primA ≠ v && ¬(isZeroPair primA v))).length = 79 := by
   refine ⟨alice_kernel_is_4d, ?_⟩
-  native_decide
+  decide
 
 -- ================================================================
 -- §9. Unified 6-fold surgical calculus

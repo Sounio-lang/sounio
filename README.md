@@ -84,6 +84,16 @@ export SOUNIO_STDLIB_PATH="$PWD/stdlib"
 
 For setup and route details, read [INSTALL.md](INSTALL.md), [Madaros status](docs/MADAROS_STATUS.md) and the [launcher](bin/souc). Historical setup notes can describe different artifacts; the selected compiler, host and source revision determine the route.
 
+## Reversible FPGA kernels
+
+On Linux x86-64 the bundled Madaros emits a complete Vitis HLS kernel for each direction.
+
+```bash
+./bin/souc compile examples/fpga/adr037_reversible_clinical_u250.sio -t fpga-u250-resident-fwd -o hr16_fwd.cpp
+```
+
+Use `fpga-u250-resident-inv` for the inverse. The [U250 guide](docs/evidence/hr-native/README.md) covers both widths, the memory layout and physical measurements. Each of the four example kernels issued one independent state per clock during the resident phase. Loading and draining the batch take additional cycles.
+
 ## Read the evidence
 
 Source, distributed binaries, individual test lanes and remote CI are separate evidence. When reporting a result, identify the source revision, selected compiler and test route.

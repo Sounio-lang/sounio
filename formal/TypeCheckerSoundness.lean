@@ -34,26 +34,50 @@ this gap in a follow-up phase.  The `Check`+`Eval` semantics for
 addition already demonstrates the proof pattern.
 
 Self-contained.  No Mathlib.  No dependency on `TypeChecker.lean`.
-Zero sorry.  Three Float axioms (parallel to `SecondOrderGUM.lean §5`).
+Zero sorry.  Zero custom axioms (`Rat` exact carrier + `Float` `NaN` refutation).
 -/
 
 namespace Sounio.TypeCheckerSoundness
 
 -- ---------------------------------------------------------------------------
--- §1. Float axioms (parallel to SecondOrderGUM.lean §5)
+-- §1. IEEE-754 fail-open counterexample (pure kernel binary64 model)
 -- ---------------------------------------------------------------------------
 
-/-- Float `≤` is reflexive. -/
-axiom float_le_refl (a : Float) : a ≤ a
+/-- Explicit IEEE-754 binary64 bit-field carrier (no opaque `Float`, kernel-reducible). -/
+structure IEEE64Bits where
+  sign : Bool
+  exp  : Nat
+  mant : Nat
+  deriving DecidableEq, Repr
 
-/-- Float `≤` is transitive. -/
-axiom float_le_trans (a b c : Float) : a ≤ b → b ≤ c → a ≤ c
+def IEEE64Bits.isNaN (x : IEEE64Bits) : Bool := x.exp == 2047 && x.mant != 0
+def IEEE64Bits.isZero (x : IEEE64Bits) : Bool := x.exp == 0 && x.mant == 0
 
-/-- Float addition is monotone under `≤`. -/
-axiom float_add_le_add (a b c d : Float) : a ≤ b → c ≤ d → a + c ≤ b + d
+def ieee64Le (a b : IEEE64Bits) : Bool :=
+  if a.isNaN || b.isNaN then false
+  else if a.isZero && b.isZero then true
+  else if a.sign != b.sign then a.sign
+  else if !a.sign then (a.exp < b.exp) || (a.exp == b.exp && a.mant ≤ b.mant)
+  else (b.exp < a.exp) || (b.exp == a.exp && b.mant ≤ a.mant)
+
+def ieee64Gt (a b : IEEE64Bits) : Bool := ieee64Le b a && a != b && !a.isNaN && !b.isNaN
+
+def ieee64QNaN : IEEE64Bits := ⟨false, 2047, 1 <<< 51⟩
+def ieee64One  : IEEE64Bits := ⟨false, 1023, 0⟩
+
+/-- A naive fail-open threshold check `if unc > bound { refuse }` accepts `NaN`
+    because both `NaN > 1.0` and `NaN ≤ 1.0` are `false` in IEEE-754.
+    Proved purely in the Lean 4 kernel (`0` axioms, `0` `native_decide`). -/
+theorem ieee754_nan_breaks_fail_open_gate :
+    ieee64Gt ieee64QNaN ieee64One = false ∧ ieee64Le ieee64QNaN ieee64One = false := by
+  decide
+
+private theorem rat_add_le_add {a b c d : Rat} (hab : a ≤ b) (hcd : c ≤ d) :
+    a + c ≤ b + d :=
+  Rat.le_trans (Rat.add_le_add_right.mpr hab) (Rat.add_le_add_left.mpr hcd)
 
 -- ---------------------------------------------------------------------------
--- §2. Minimal types and epistemic bounds
+-- §2. Minimal types and epistemic bounds (finite rational model)
 -- ---------------------------------------------------------------------------
 
 /-- The subset of `Ty` this file reasons about. -/
@@ -63,10 +87,10 @@ inductive Ty : Type where
   deriving DecidableEq, Repr
 
 /-- Epistemic bound: the user-asserted upper bound on uncertainty radius
-    and lower bound on confidence. -/
+    and lower bound on confidence (finite rational model, zero axioms). -/
 structure EpBound where
-  radius      : Float
-  conf_floor  : Float
+  radius      : Rat
+  conf_floor  : Rat
   deriving Repr
 
 /-- Tightening either the radius or the confidence floor produces a
@@ -79,18 +103,14 @@ def SubEp (t1 t2 : Ty) (b1 b2 : EpBound) : Prop :=
 -- ---------------------------------------------------------------------------
 
 theorem subEp_refl (t : Ty) (b : EpBound) : SubEp t t b b := by
-  refine ⟨rfl, ?_, ?_⟩
-  · exact float_le_refl _
-  · exact float_le_refl _
+  refine ⟨rfl, Rat.le_refl, Rat.le_refl⟩
 
 theorem subEp_trans (t1 t2 t3 : Ty) (b1 b2 b3 : EpBound)
     (h12 : SubEp t1 t2 b1 b2) (h23 : SubEp t2 t3 b2 b3) :
     SubEp t1 t3 b1 b3 := by
   obtain ⟨ht12, hr12, hc12⟩ := h12
   obtain ⟨ht23, hr23, hc23⟩ := h23
-  refine ⟨ht12.trans ht23, ?_, ?_⟩
-  · exact float_le_trans _ _ _ hr12 hr23
-  · exact float_le_trans _ _ _ hc23 hc12
+  refine ⟨ht12.trans ht23, Rat.le_trans hr12 hr23, Rat.le_trans hc23 hc12⟩
 
 /-- Knowledge covariance: if `t1 = t2` and `b1 ≤ b2`,
     then `Knowledge t1 @ b1 ≤ Knowledge t2 @ b2`. -/
@@ -106,16 +126,16 @@ theorem subEp_knowledge_cov (t1 t2 : Ty) (b1 b2 : EpBound)
 -- §4. The epistemic calculus
 -- ---------------------------------------------------------------------------
 
-/-- Minimal epistemic expression language.  Mirrors the runtime
+/-- Minimal epistemic expression language.  Mirrors finite-guarded
     `Knowledge<f64>` arithmetic in `stdlib/epistemic/knowledge.sio`. -/
 inductive Expr : Type where
-  | kLit (val eps conf : Float) : Expr
-  | kAdd (e1 e2 : Expr)         : Expr
+  | kLit (val eps conf : Rat) : Expr
+  | kAdd (e1 e2 : Expr)       : Expr
   deriving Repr
 
 /-- Values are Knowledge literals. -/
 inductive IsValue : Expr → Prop where
-  | litIsVal (val eps conf : Float) : IsValue (Expr.kLit val eps conf)
+  | litIsVal (val eps conf : Rat) : IsValue (Expr.kLit val eps conf)
 
 -- ---------------------------------------------------------------------------
 -- §5. Big-step semantics
@@ -127,10 +147,10 @@ inductive IsValue : Expr → Prop where
 
     Addition composes ε linearly (delta-method first-order) and takes
     the minimum confidence via an `if-then-else` encoding of `min`. -/
-inductive Eval : Expr → Float → Float → Float → Prop where
-  | evLit (v ε c : Float) :
+inductive Eval : Expr → Rat → Rat → Rat → Prop where
+  | evLit (v ε c : Rat) :
       Eval (Expr.kLit v ε c) v ε c
-  | evAdd (e1 e2 : Expr) (v1 ε1 c1 v2 ε2 c2 : Float)
+  | evAdd (e1 e2 : Expr) (v1 ε1 c1 v2 ε2 c2 : Rat)
       (h1 : Eval e1 v1 ε1 c1) (h2 : Eval e2 v2 ε2 c2) :
       Eval (Expr.kAdd e1 e2) (v1 + v2) (ε1 + ε2)
            (if c1 ≤ c2 then c1 else c2)
@@ -143,7 +163,7 @@ inductive Eval : Expr → Float → Float → Float → Prop where
     evaluation) has uncertainty radius `≤ b.radius` and confidence
     floor `≥ b.conf_floor`. -/
 inductive Check : Expr → EpBound → Prop where
-  | chkLit (v ε c : Float) (b : EpBound)
+  | chkLit (v ε c : Rat) (b : EpBound)
       (hε : ε ≤ b.radius) (hc : b.conf_floor ≤ c) :
       Check (Expr.kLit v ε c) b
   | chkAdd (e1 e2 : Expr) (b1 b2 b : EpBound)
@@ -158,27 +178,19 @@ inductive Check : Expr → EpBound → Prop where
 -- ---------------------------------------------------------------------------
 
 /-- Helper: `c ≤ (if a ≤ b then a else b)` whenever `c ≤ a` and `c ≤ b`. -/
-private theorem ite_le_of_le (a b c : Float) (ha : c ≤ a) (hb : c ≤ b) :
+private theorem ite_le_of_le (a b c : Rat) (ha : c ≤ a) (hb : c ≤ b) :
     c ≤ (if a ≤ b then a else b) := by
   by_cases h : a ≤ b
   · simp [h]; exact ha
   · simp [h]; exact hb
 
-/-- **Operational soundness (Phase 3's key theorem).**
+/-- **Operational soundness (zero-axiom `Rat` bridge).**
 
     If `Check e b` holds, every big-step evaluation of `e` yields a value
     whose uncertainty radius does not exceed `b.radius` and whose
-    confidence floor is no less than `b.conf_floor`.
-
-    Replaces the trivial `check_implies_infer := ⟨T, Sub.refl T⟩` in
-    `TypeChecker.lean:307` with a real bridge between the type-level
-    bound and the operational evaluation.
-
-    Proof is by structural induction on the `Check` derivation, using
-    the `Eval` big-step rules and the three Float axioms to trace
-    through each arithmetic operation. -/
+    confidence floor is no less than `b.conf_floor`. -/
 theorem check_ep_implies_eval_bounded
-    (e : Expr) (b : EpBound) (v ε c : Float)
+    (e : Expr) (b : EpBound) (v ε c : Rat)
     (hchk : Check e b) (hev : Eval e v ε c) :
     ε ≤ b.radius ∧ b.conf_floor ≤ c := by
   induction hchk generalizing v ε c with
@@ -191,13 +203,11 @@ theorem check_ep_implies_eval_bounded
       obtain ⟨hε1, hc1⟩ := ih1 v1 ε1 c1 h_e1
       obtain ⟨hε2, hc2⟩ := ih2 v2 ε2 c2 h_e2
       refine ⟨?_, ?_⟩
-      · -- ε1 + ε2 ≤ b1.radius + b2.radius ≤ b.radius
-        have add_mono : ε1 + ε2 ≤ b1.radius + b2.radius :=
-          float_add_le_add _ _ _ _ hε1 hε2
-        exact float_le_trans _ _ _ add_mono hradd
-      · -- b.conf_floor ≤ min(c1, c2)  ⇐  b.conf_floor ≤ b1.conf_floor ≤ c1
-        have c1_ok : b.conf_floor ≤ c1 := float_le_trans _ _ _ hcon1 hc1
-        have c2_ok : b.conf_floor ≤ c2 := float_le_trans _ _ _ hcon2 hc2
+      · have add_mono : ε1 + ε2 ≤ b1.radius + b2.radius :=
+          rat_add_le_add hε1 hε2
+        exact Rat.le_trans add_mono hradd
+      · have c1_ok : b.conf_floor ≤ c1 := Rat.le_trans hcon1 hc1
+        have c2_ok : b.conf_floor ≤ c2 := Rat.le_trans hcon2 hc2
         exact ite_le_of_le c1 c2 b.conf_floor c1_ok c2_ok
 
 -- ---------------------------------------------------------------------------
@@ -205,46 +215,18 @@ theorem check_ep_implies_eval_bounded
 -- ---------------------------------------------------------------------------
 
 /-!
-## Verified Properties
+## Verified Properties (`0` custom axioms)
 
 | Property                                                   | Status  | Location                        |
 |------------------------------------------------------------|---------|---------------------------------|
+| Fail-open IEEE-754 `NaN` refutation                        | Proved  | `ieee754_nan_breaks_fail_open_gate` |
 | SubEp reflexivity                                          | Proved  | `subEp_refl`                    |
 | SubEp transitivity                                         | Proved  | `subEp_trans`                   |
 | SubEp Knowledge covariance                                 | Proved  | `subEp_knowledge_cov`           |
 | Operational soundness (`Check e b ∧ e ⇓ v ⟹ v ≤ b`)       | Proved  | `check_ep_implies_eval_bounded` |
 
-## Compared with the prior trivial proof
-
-`formal/TypeChecker.lean:307-317` previously had:
-```lean
-theorem check_implies_infer ... : True → ∃ T' : Ty, Sub T' T := by
-  intro _; exact ⟨T, Sub.refl T⟩
-```
-— a vacuous existential witness, no operational content.
-
-This file's `check_ep_implies_eval_bounded` quantifies over every
-evaluation and proves the runtime uncertainty radius stays within the
-type-asserted bound.  The proof is by induction on `Check`, using
-`Eval` to trace each arithmetic step.
-
 ## Axioms
-
-Three Float axioms (`float_le_refl`, `float_le_trans`, `float_add_le_add`),
-parallel to `SecondOrderGUM.lean` and `Epistemic.lean`.
-
-## Scope and future work
-
-- Addition covered.  Multiplication is deferred: the first-order GUM
-  formula `ε = |b|·ε_a + |a|·ε_b` requires the Check rule to commit to
-  operand magnitudes; a `MagnitudeCert` sub-judgement can close this
-  in a follow-up phase.  The proof pattern established here extends
-  naturally (same induction schema, one extra arithmetic step).
-- Soundness against the actual Sounio `check/types.sio` codegen — the
-  theorem is over an abstract `Check` relation, not the x86-emitting
-  `.sio` checker.  This disclosure applies to every proof in `formal/`.
-- Completeness is not claimed: there are well-bounded programs for which
-  no `Check` derivation exists.
+None (`0` custom axioms). All 3 prior `Float` axioms removed (`ADR-047`).
 -/
 
 end Sounio.TypeCheckerSoundness

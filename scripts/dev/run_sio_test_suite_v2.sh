@@ -28,6 +28,8 @@
 #   //@ requires: FEATURE     — feature dependency (gpu|llvm|madaros|lean_single|slow|vendor-material)
 #   //@ flaky                 — known flaky test
 #   //@ timeout: SECONDS      — override default timeout
+#   FILE.sio.madaros-stack-kib — Madaros worker stack in KiB (512 MiB to 1 GiB)
+#                               unless MADAROS_STACK_KB was set by the caller
 #
 # Unknown `expect-*` / `expected-*` header keys fail the test. They used to
 # be skipped silently, so `expect-stdout-contains` asserted nothing.
@@ -852,6 +854,24 @@ _run_test_case() {
             return
         fi
         timeout_val="$configured_timeout"
+    fi
+
+    # Keep resource-heavy fixtures byte-identical and isolate the setting
+    # to this worker. Never claim a reservation the OS refused to grant.
+    if [[ "$suite_engine" == madaros && -f "$file.madaros-stack-kib" ]]; then
+        local stack_kib
+        stack_kib=$(< "$file.madaros-stack-kib")
+        if [[ ! "$stack_kib" =~ ^[1-9][0-9]{5,6}$ ]] || (( stack_kib < 524288 || stack_kib > 1048576 )); then
+            write_result fail "invalid Madaros stack sidecar (expected 524288..1048576 KiB)"
+            return
+        fi
+        if [[ -z "${MADAROS_STACK_KB:-}" ]]; then
+            if ! ulimit -Ss "$stack_kib" 2>/dev/null; then
+                write_result fail "cannot reserve $stack_kib KiB of Madaros stack"
+                return
+            fi
+            local -x MADAROS_STACK_KB="$stack_kib"
+        fi
     fi
 
     # Execute test

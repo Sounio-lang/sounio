@@ -1,0 +1,1 @@
+Sitemap lastmod for an `.astro` route now includes the git day of that page's local content imports, so a rewrite under `website/src/components/honesty/` updates `/honesty/` and `/pt/honesty/`. Layout, header, and site-wide i18n files stay out of the walk.

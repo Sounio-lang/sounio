@@ -1,0 +1,1 @@
+Added forward and inverse U250 HLS emission for ADR-037. The host gate compares every word at the 16D forward and 32D observed and intervention checkpoints. The pipeline pragma requests II=1. Hardware timing depends on the synthesized design.

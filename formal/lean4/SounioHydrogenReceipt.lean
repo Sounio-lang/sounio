@@ -54,7 +54,7 @@ def crfRat : Rat :=
     Closed by bignum evaluation of `(107/100)^25` — nothing transcendental
     is asserted without proof. -/
 theorem crf_bracket : (857/10000 : Rat) ≤ crfRat ∧ crfRat ≤ (859/10000 : Rat) := by
-  constructor <;> native_decide
+  constructor <;> (dsimp [crfRat]; grind)
 
 -- ================================================================
 -- S2. IDM receipt (bayes_pilot.sio)
@@ -67,11 +67,11 @@ def idmHi (k n s : Rat) : Rat := (k + s) / (n + s)
 /-- After 30 cycles with 27 holds and `s = 2`, the guarantee interval is
     exactly `[27/32, 29/32]`. -/
 theorem idm_final : idmLo 27 30 2 = (27/32 : Rat) ∧ idmHi 27 30 2 = (29/32 : Rat) := by
-  constructor <;> native_decide
+  constructor <;> (dsimp [idmLo, idmHi]; grind)
 
 /-- Remaining ignorance after 30 cycles: exactly `1/16` (6.25 pp). -/
 theorem idm_width : idmHi 27 30 2 - idmLo 27 30 2 = (1/16 : Rat) := by
-  native_decide
+  dsimp [idmHi, idmLo]; grind
 
 /-- The frequentist estimate does NOT certify at cycle 27 (24/27 < 0.90);
     it certifies exactly at cycle 30 (27/30 ≥ 0.90). The interval's
@@ -80,13 +80,16 @@ theorem crossing_order :
     (24/27 : Rat) < (9/10 : Rat)
     ∧ (27/30 : Rat) ≥ (9/10 : Rat)
     ∧ idmLo 27 30 2 < (9/10 : Rat) := by
-  refine ⟨?_, ?_, ?_⟩ <;> native_decide
+  refine ⟨?_, ?_, ?_⟩
+  · grind
+  · grind
+  · dsimp [idmLo]; grind
 
 /-- Campaign size at the assumed fleet rate 0.93: the 0.90 guarantee
     needs `0.90·s/(r − 0.90) = 60` cycles exactly. -/
 theorem campaign_size :
     (9/10 : Rat) * 2 / ((93/100 : Rat) - 9/10) = 60 := by
-  native_decide
+  grind
 
 -- ================================================================
 -- S3. The never-crosses theorem (general, not numeric)
@@ -133,7 +136,7 @@ theorem stage1_bracket :
     ∧ prodCost crfRat (46/1000) (44/100) ≤ (3925/1000 : Rat)
     ∧ (4663/1000 : Rat) ≤ prodCost crfRat (52/1000) (35/100)
     ∧ prodCost crfRat (52/1000) (35/100) ≤ (4664/1000 : Rat) := by
-  refine ⟨?_, ?_, ?_, ?_⟩ <;> native_decide
+  refine ⟨?_, ?_, ?_, ?_⟩ <;> (dsimp [prodCost, crfRat]; grind)
 
 /-- Stage 3, storage: `[0.953, 0.954] ∋ stor(45 cyc)` and
     `[1.430, 1.431] ∋ stor(30 cyc)`. -/
@@ -142,7 +145,7 @@ theorem stage3_bracket :
     ∧ storCost crfRat 45 ≤ (954/1000 : Rat)
     ∧ (1430/1000 : Rat) ≤ storCost crfRat 30
     ∧ storCost crfRat 30 ≤ (1431/1000 : Rat) := by
-  refine ⟨?_, ?_, ?_, ?_⟩ <;> native_decide
+  refine ⟨?_, ?_, ?_, ?_⟩ <;> (dsimp [storCost, crfRat]; grind)
 
 /-- The delivered-cost interval: best corner in `[5.113, 5.114]`,
     worst corner in `[7.920, 7.921]` — the `[5.11, 7.92] €/kg` the demo
@@ -154,12 +157,12 @@ theorem delivered_bracket :
     ∧ delivered crfRat (46/1000) (44/100) 44 (5/1000) (3/1000) 45 ≤ (5114/1000 : Rat)
     ∧ (7920/1000 : Rat) ≤ delivered crfRat (52/1000) (35/100) 89 (2/100) (6/1000) 30
     ∧ delivered crfRat (52/1000) (35/100) 89 (2/100) (6/1000) 30 ≤ (7921/1000 : Rat) := by
-  refine ⟨?_, ?_, ?_, ?_⟩ <;> native_decide
+  refine ⟨?_, ?_, ?_, ?_⟩ <;> (dsimp [delivered, prodCost, comprCost, storCost, crfRat]; grind)
 
 /-- The nominal point estimate: `[6.277, 6.278] ∋ delivered(nominal)`. -/
 theorem nominal_bracket :
     (6277/1000 : Rat) ≤ delivered crfRat (49/1000) (395/1000) (665/10) (125/10000) (45/10000) (3729/100)
     ∧ delivered crfRat (49/1000) (395/1000) (665/10) (125/10000) (45/10000) (3729/100) ≤ (6278/1000 : Rat) := by
-  constructor <;> native_decide
+  constructor <;> (dsimp [delivered, prodCost, comprCost, storCost, crfRat]; grind)
 
 end Sounio.HydrogenReceipt

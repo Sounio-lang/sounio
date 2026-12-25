@@ -1,0 +1,1 @@
+Added `ADR-044` verified spatial compilation contracts (`@pipeline`, `@clock`, `@memory_ports`, `@unroll`, `@reproducible`, `@exact_rounded`), static `RecMII`/`ResMII` and exact-reduction checks (`E391..E394`), pure Sounio 10-limb `KulischF32Acc` stdlib, Vitis HLS spatial emitter, and Lean 4 core formalization (`SCSpatialReproducibleFpga.lean`).

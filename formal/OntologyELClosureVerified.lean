@@ -657,7 +657,7 @@ theorem conflictB_iff {t : List (Axiom (Fin n))} {c c' : Fin n} :
 section BiomedVerified
 
 /-- Lymphokine ⊑* Molecule is computed (boolean side). -/
-theorem cv_subB_0_2 : subB biomedTBox 0 2 = true := by native_decide
+theorem cv_subB_0_2 : subB biomedTBox 0 2 = true := by decide
 
 /-- The same fact, now *derived* through the verified soundness direction —
     the boolean computation and the two-hop `SubDer` derivation of
@@ -666,11 +666,11 @@ theorem cv_subder_0_2 : SubDer biomedTBox 0 2 := subB_sound cv_subB_0_2
 
 /-- TherapeuticFusionProtein ⊑* Molecule, via the boolean side. -/
 theorem cv_subder_7_2 : SubDer biomedTBox 7 2 :=
-  subB_sound (by native_decide)
+  subB_sound (by decide)
 
 /-- Organ ⊑* SkeletalMuscleOnly is NOT computed, and (by the contrapositive
     of completeness) NOT derivable either: disjointness is not subsumption. -/
-theorem cv_subB_5_6_false : subB biomedTBox 5 6 = false := by native_decide
+theorem cv_subB_5_6_false : subB biomedTBox 5 6 = false := by decide
 
 theorem cv_no_sub_5_6 : ¬ SubDer biomedTBox 5 6 := by
   intro h
@@ -679,7 +679,7 @@ theorem cv_no_sub_5_6 : ¬ SubDer biomedTBox 5 6 := by
   exact Bool.noConfusion h1
 
 /-- The fusion protein vs lymphokine conflict is computed... -/
-theorem cv_conflictB_7_0 : conflictB biomedTBox 7 0 = true := by native_decide
+theorem cv_conflictB_7_0 : conflictB biomedTBox 7 0 = true := by decide
 
 /-- ...and is a genuine semantic conflict, re-derived through
     `conflictB_sound` rather than the constructor-built witness of §7. -/
@@ -688,10 +688,10 @@ theorem cv_derived_7_0 : DerivedConflict biomedTBox 7 0 :=
 
 /-- The incoherent fusion protein self-conflicts, boolean side. -/
 theorem cv_derived_7_7 : DerivedConflict biomedTBox 7 7 :=
-  conflictB_sound (by native_decide)
+  conflictB_sound (by decide)
 
 /-- Lymphokine vs Heart: no conflict, on either side. -/
-theorem cv_conflictB_0_4 : conflictB biomedTBox 0 4 = false := by native_decide
+theorem cv_conflictB_0_4 : conflictB biomedTBox 0 4 = false := by decide
 
 theorem cv_no_conflict_0_4 : ¬ DerivedConflict biomedTBox 0 4 := by
   intro h
@@ -701,7 +701,7 @@ theorem cv_no_conflict_0_4 : ¬ DerivedConflict biomedTBox 0 4 := by
 
 /-- Symmetry through the boolean oracle, matching `check_conflictB_0_7`. -/
 theorem cv_derived_0_7 : DerivedConflict biomedTBox 0 7 :=
-  conflictB_sound (by native_decide)
+  conflictB_sound (by decide)
 
 end BiomedVerified
 
