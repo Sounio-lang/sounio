@@ -4492,6 +4492,7 @@ fn effect_builtin_mask(ns: i64, ne: i64) -> i64 with Panic, Mut {
     if src_match(ns, l, "Approx") { return 262144 }
     if src_match(ns, l, "Causal") { return 524288 }
     if src_match(ns, l, "NaturalityG2") { return 1048576 }
+    if src_match(ns, l, "Sampling") { return 4194304 }
     if src_match(ns, l, "Correlated") { return 2097152 }
     return 0
 }
@@ -17838,6 +17839,39 @@ fn compile_measure_call_x86(call_tok: i64) with IO, Mut, Panic, Div {
     EXPR_TY_HASH = knowledge_hash_make(value_ty, value_hash, eps_scaled) - 67108864
 }
 
+// Store state minus one so zero-initialized BSS starts the stream at 1.
+// The update is modulo 2^64, like the native Sampling intrinsic.
+var SAMPLE_STATE: i64 = -1
+fn compile_sample_uniform_x86(tok: i64) with IO, Mut, Panic, Div {
+    let caller = FN_EFFECTS[CURRENT_FN as usize]
+    if (caller & 4194304) == 0 { tc_effect_call_violation(tok, 4194304, caller) }
+    if TK[(EP + 1) as usize] != 7 {
+        tc_arity_error(tok, "sample_uniform expects no arguments")
+        EP = EP + 1
+        return
+    }
+    EP = EP + 2
+    if SAMPLE_STATE < 0 { SAMPLE_STATE = bss_alloc_aligned(8) }
+    em(0x48); em(0xbf); em64(GL_BSS_BASE + SAMPLE_STATE)
+    em(0x48); em(0x8b); em(0x07)
+    let retry = CL
+    em(0x48); em(0x8d); em(0x50); em(1)  // rdx = state
+    em(0x48); em(0xb9); em64(6364136223846793005)
+    em(0x48); em(0x0f); em(0xaf); em(0xd1)
+    em(0x48); em(0xb9); em64(1442695040888963406)
+    em(0x48); em(0x01); em(0xca)
+    em(0xf0); em(0x48); em(0x0f); em(0xb1); em(0x17)
+    em(0x75); em((retry - CL - 1) & 255)
+    em(0x48); em(0x8d); em(0x42); em(1)
+    em(0x48); em(0xc1); em(0xe8); em(11)
+    emit_i64_to_f64_in_rax_x86()
+    em(0x48); em(0xb9); em64(0x3ca0000000000000)
+    emit_f64_mul_from_rcx_rax_x86()
+    EXPR_TY = 2
+    EXPR_IS_F64 = 1
+    EXPR_TY_HASH = 0
+}
+
 fn compile_acknowledge_call_x86(call_tok: i64) with IO, Mut, Panic, Div {
     // acknowledge(k: Knowledge<T>, reason: String) -> T
     // Does NOT require `with Epistemic` — explicit uncertainty acknowledgment
@@ -21806,6 +21840,7 @@ fn compile_primary() with IO, Mut, Panic, Div {
                 compile_measure_call_x86(name_tok)
                 return
             }
+            if ident_fi < 0 && src_match(ns, ne - ns, "sample_uniform") { compile_sample_uniform_x86(name_tok); return }
             if src_match(ns, ne - ns, "acknowledge") {
                 compile_acknowledge_call_x86(name_tok)
                 return
@@ -41182,6 +41217,7 @@ fn compile_all() -> i64 with IO, Mut, Panic, Div {
                         // R6 Correlated = bit 21 (2097152) — see tc_check_correlated_same_slot.
                         // Without its own bit this fell into the "unmatched" catch-all below
                         // (bit 32), indistinguishable from any OTHER unrecognized effect name.
+                        if src_match(ens, ene - ens, "Sampling") { FN_EFFECTS[eff_fi as usize] = FN_EFFECTS[eff_fi as usize] | 4194304; matched_builtin = 1 }
                         if src_match(ens, ene - ens, "Correlated") { FN_EFFECTS[eff_fi as usize] = FN_EFFECTS[eff_fi as usize] | 2097152; matched_builtin = 1 }
                         // Gen 21 Phase A″: Confidence(N) is a reader-friendly alias for
                         // Epistemic(N). Same bit, same FN_EPISTEMIC_MIN slot. N is an
