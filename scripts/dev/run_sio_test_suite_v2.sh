@@ -876,6 +876,7 @@ _run_test_case() {
 
     # Execute test
     local output=""
+    local stdout_file=""
     local exit_code=0
     local test_output=""
     local first_diag=""
@@ -905,7 +906,17 @@ _run_test_case() {
                 mapfile -t run_args < "${file}.args"
                 run_args=(-- "${run_args[@]}")
             fi
-            output=$(timeout "$timeout_val" "$SOUC_BIN" run "$file" "${run_args[@]}" 2>&1) || exit_code=$?
+            if (( ${#expect_stdout[@]} || ${#expect_stdout_contains[@]} )); then
+                # Keep the combined transcript for diagnostics and xfail, but
+                # only match program stdout. pipefail retains the run status.
+                stdout_file="$TEST_TMP/stdout_$idx"
+                output=$({
+                    SOUNIO_RUN_PROGRAM_STDOUT_ONLY=1 timeout "$timeout_val" "$SOUC_BIN" run "$file" "${run_args[@]}" |
+                        tee "$stdout_file"
+                } 2>&1) || exit_code=$?
+            else
+                output=$(timeout "$timeout_val" "$SOUC_BIN" run "$file" "${run_args[@]}" 2>&1) || exit_code=$?
+            fi
             raw_exit=$exit_code
             if [[ $exit_code -eq 124 ]]; then
                 test_output="run timed out after ${timeout_val}s"
@@ -944,8 +955,12 @@ _run_test_case() {
         # absent. The here-string form has no writer process to lose writes.
         # Guarded by scripts/ci/sigpipe_hygiene_gate.sh.
         if [[ $exit_code -eq 0 ]]; then
+            local stdout="$output"
+            if [[ -n "$stdout_file" ]]; then
+                stdout=$(<"$stdout_file")
+            fi
             for pattern in "${expect_stdout[@]}"; do
-                if ! grep -qF -- "$pattern" <<<"$output"; then
+                if ! grep -qF -- "$pattern" <<<"$stdout"; then
                     exit_code=1
                     test_output="missing stdout: $pattern"
                     break
@@ -953,7 +968,7 @@ _run_test_case() {
             done
             if [[ $exit_code -eq 0 ]]; then
                 for pattern in "${expect_stdout_contains[@]}"; do
-                    if ! grep -qF -- "$pattern" <<<"$output"; then
+                    if ! grep -qF -- "$pattern" <<<"$stdout"; then
                         exit_code=1
                         test_output="missing stdout contains: $pattern"
                         break
