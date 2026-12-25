@@ -20,6 +20,39 @@ for dir in fwd inv; do
 done
 grep -F 'shift_row(s, input[16][i]);' "$out/fwd.cpp"
 grep -F 'shift_row__rev_inv(s, input[16][i]);' "$out/inv.cpp"
+# Direct compiler users do not get the launcher's output cleanup.
+# Root can overwrite mode 0444, so only exercise an actually unwritable file.
+if [[ ${SOUNIO_REQUIRE_COMMITTED_MADAROS:-0} == 1 ]]; then
+    sed 's/row\[3\]/row[4]/g' "$out/fwd.cpp" > "$out/stale.cpp"
+    chmod 444 "$out/stale.cpp"
+    if [[ ! -w "$out/stale.cpp" ]]; then
+        if ./bin/madaros-linux-x86_64 compile "$out/step.sio" -t fpga-u250-resident-fwd \
+            -o "$out/stale.cpp" > "$out/stale.log" 2>&1; then
+            echo "accepted stale kernel" >&2
+            exit 1
+        fi
+        grep -F 'SIO_FPGA_RESIDENT_FAIL: output differs' "$out/stale.log"
+    fi
+fi
+# Operations touching either outer brace must survive both passes.
+grep -F '__sio_rev_add(row[3], delta);' "$out/fwd.cpp"
+grep -F '__sio_rev_sub(row[3], delta);' "$out/fwd.cpp"
+tr '\n' ' ' < "$out/step.sio" > "$out/compact.sio"
+cat > "$out/edges.sio" <<'SIO'
+/* ignored
+@pipeline(ii = 1)
+/* nested */
+reversible fn disabled(row: &![i64; 16]) with Mut { row[2] += 1 }
+*/
+reversible fn shift_row(row: &![i64; 16], delta: i64) with Mut { row[3] += /* ignored */ delta
+}
+SIO
+sed '2{N;s/\n/ /;}' "$out/step.sio" > "$out/closing.sio"
+for form in compact edges closing; do
+    ./bin/souc compile "$out/$form.sio" -t fpga-u250-resident-fwd \
+        -o "$out/$form.cpp" > "$out/$form.log" 2>&1
+    cmp "$out/fwd.cpp" "$out/$form.cpp"
+done
 reject() {
     local name=$1
     shift

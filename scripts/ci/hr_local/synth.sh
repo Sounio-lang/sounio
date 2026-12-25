@@ -6,7 +6,7 @@ status=0
 for top in "$@"; do
     export TOP=$top
     rc=0
-    vitis-run --mode hls --tcl synth.tcl > "$top.log" 2>&1 || rc=$?
+    vitis-run --mode hls --tcl synth.tcl > "$top.synth.log" 2>&1 || rc=$?
     echo "$rc" > "$top.exit"
     if (( rc )); then status=1; fi
 done
