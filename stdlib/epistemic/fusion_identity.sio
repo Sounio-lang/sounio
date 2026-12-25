@@ -399,7 +399,7 @@ fn fused_pair(x: Fused, y: Fused, a: f64, b: f64, low: f64, swapped: bool) -> Fu
         if source_contrast_amplitude(x.cv, y.cv, get_source_id(x.cv, k)) != 0.0 { same = false }
         k = k + 1
     }
-    if same {
+    if same && correlated_residual_variance(cv) - correlated_residual_variance(cv) == 0.0 {
         let original = if correlated_confidence(x.cv) < correlated_confidence(y.cv) { x.cv } else { y.cv }
         cv = correlated_set_residual(original, correlated_residual_variance(cv))
         cv.value = mean
@@ -497,62 +497,6 @@ fn reconstruction_roundoff_bound(sum_abs: f64, edge_terms: i64) -> f64 {
     let operations = 2.0 * (edge_terms as f64)
     let denominator = 1.0 - operations * unit_roundoff
     if denominator <= 0.0 { sum_abs } else { operations * unit_roundoff / denominator * sum_abs }
-}
-
-fn add_difference_source(ids: &![i64; 16], count: &!i64, id: i64) with Mut {
-    if id == 0 { return }
-    var i = 0
-    while i < *count {
-        if (*ids)[i] == id { return }
-        i = i + 1
-    }
-    (*ids)[*count] = id
-    *count = *count + 1
-}
-
-fn difference_dot(left_child: Fused, left_parent: Fused, right_child: Fused, right_parent: Fused, union: Fused) -> Expansion with Mut, Div, Panic {
-    var ids: [i64; 16] = [0; 16]
-    var count = 0
-    var i = 0
-    while i < left_child.cv.source_count {
-        add_difference_source(&!ids, &!count, get_source_id(left_child.cv, i))
-        i = i + 1
-    }
-    i = 0
-    while i < left_parent.cv.source_count {
-        add_difference_source(&!ids, &!count, get_source_id(left_parent.cv, i))
-        i = i + 1
-    }
-    i = 0
-    while i < right_child.cv.source_count {
-        add_difference_source(&!ids, &!count, get_source_id(right_child.cv, i))
-        i = i + 1
-    }
-    i = 0
-    while i < right_parent.cv.source_count {
-        add_difference_source(&!ids, &!count, get_source_id(right_parent.cv, i))
-        i = i + 1
-    }
-    var out = scalar_term(0.0)
-    i = 0
-    while i < count {
-        let left = minus_term(amplitude_term(left_child.cv, ids[i]), amplitude_term(left_parent.cv, ids[i]))
-        let right = minus_term(amplitude_term(right_child.cv, ids[i]), amplitude_term(right_parent.cv, ids[i]))
-        out = plus_term(out, times_term(left, right))
-        i = i + 1
-    }
-    let slots = observation_order(union)
-    i = 0
-    while i < union.count {
-        let ob = observation_at(union, slots[i])
-        let id = ob.id
-        let left = fusion_weight(left_child, id) - fusion_weight(left_parent, id)
-        let right = fusion_weight(right_child, id) - fusion_weight(right_parent, id)
-        let product = times_term(scalar_term(left), scalar_term(right))
-        out = plus_term(out, times_term(product, scalar_term(correlated_residual_variance(ob.reading))))
-        i = i + 1
-    }
-    out
 }
 
 // Evaluate D = ||b-a||² and Var(y)-Cov(x,y) = b·(b-a) without subtracting
@@ -917,14 +861,70 @@ fn solve_joint(sigma: [f64; 16], n: i64) -> JointSolution with Mut, Div, Panic {
 // of the contrast system; no subtraction of nearly equal total variances is
 // performed.
 struct DifferenceSolution {
-    projected: [f64; 20], triangular: [f64; 16], pivot: [i64; 4], full_rank: bool,
+    projected: [f64; 20], triangular: [f64; 16], pivot: [i64; 4], can_refine: bool,
     weights: [f64; 4], residual_variance: f64, status: i64, offending: i64, other: i64,
+}
+
+fn add_difference_source(ids: &![i64; 16], count: &!i64, id: i64) with Mut {
+    if id == 0 { return }
+    var i = 0
+    while i < *count {
+        if (*ids)[i] == id { return }
+        i = i + 1
+    }
+    (*ids)[*count] = id
+    *count = *count + 1
+}
+
+fn difference_dot(left_child: Fused, left_parent: Fused, right_child: Fused, right_parent: Fused, union: Fused) -> Expansion with Mut, Div, Panic {
+    var ids: [i64; 16] = [0; 16]
+    var count = 0
+    var i = 0
+    while i < left_child.cv.source_count {
+        add_difference_source(&!ids, &!count, get_source_id(left_child.cv, i))
+        i = i + 1
+    }
+    i = 0
+    while i < left_parent.cv.source_count {
+        add_difference_source(&!ids, &!count, get_source_id(left_parent.cv, i))
+        i = i + 1
+    }
+    i = 0
+    while i < right_child.cv.source_count {
+        add_difference_source(&!ids, &!count, get_source_id(right_child.cv, i))
+        i = i + 1
+    }
+    i = 0
+    while i < right_parent.cv.source_count {
+        add_difference_source(&!ids, &!count, get_source_id(right_parent.cv, i))
+        i = i + 1
+    }
+    var out = scalar_term(0.0)
+    i = 0
+    while i < count {
+        let left = minus_term(amplitude_term(left_child.cv, ids[i]), amplitude_term(left_parent.cv, ids[i]))
+        let right = minus_term(amplitude_term(right_child.cv, ids[i]), amplitude_term(right_parent.cv, ids[i]))
+        out = plus_term(out, times_term(left, right))
+        i = i + 1
+    }
+    let slots = observation_order(union)
+    i = 0
+    while i < union.count {
+        let ob = observation_at(union, slots[i])
+        let id = ob.id
+        let left = fusion_weight(left_child, id) - fusion_weight(left_parent, id)
+        let right = fusion_weight(right_child, id) - fusion_weight(right_parent, id)
+        let product = times_term(scalar_term(left), scalar_term(right))
+        out = plus_term(out, times_term(product, scalar_term(correlated_residual_variance(ob.reading))))
+        i = i + 1
+    }
+    out
 }
 
 // QR form of the difference solve.  The rows are explicit source-amplitude
 // and observation-residual components, so no D'D Gram matrix is formed.
 fn solve_differences_qr(rows: [f64; 80], rhs: [f64; 20], deltas: [f64; 4], value_error: [f64; 4], amplitude_error: [f64; 4], row_count: i64, n: i64) -> DifferenceSolution with Mut, Div, Panic {
-    var out = DifferenceSolution { triangular: [0.0; 16], pivot: [0; 4], full_rank: false, projected: [0.0; 20], weights: [0.0; 4], residual_variance: 0.0, status: 6, offending: 0, other: 1 }
+    var out = DifferenceSolution { triangular: [0.0; 16], pivot: [0; 4], can_refine: false, projected: [0.0; 20], weights: [0.0; 4], residual_variance: 0.0, status: 6, offending: 0, other: 1 }
     var a = rows
     var b = rhs
     var row_id: [i64; 20] = [0; 20]
@@ -1130,10 +1130,13 @@ fn solve_differences_qr(rows: [f64; 80], rhs: [f64; 20], deltas: [f64; 4], value
         i = i + 1
     }
     if !normal_sum(residual, nonzero) { return out }
-    out.full_rank = rank == n
+    out.can_refine = rank == n
     out.pivot = permutation
     i = 0
     while i < rank {
+        // Refinement uses R twice. A unit-column pivot below sqrt(eps)
+        // can amplify a rounded stationarity error by 1/eps or more.
+        if fusion_abs(a[4*i+i]) <= sqrt(unit_roundoff) { out.can_refine = false }
         c = i
         while c < rank {
             out.triangular[4*i+c] = a[4*i+c] * column_scale[permutation[c]]
@@ -1196,7 +1199,6 @@ fn refine_mean(sol: DifferenceSolution, union: Fused, parents: [i64; 4], childre
         var j = i + 1
         while j < n { t = t - sol.triangular[4*i+j] * step[sol.pivot[j]]; j = j + 1 }
         step[p] = t / sol.triangular[4*i+i]
-        // Refinement through R'R loses twice the condition in digits.
         // Reject a step outside the square-root epsilon neighborhood.
         if !(fusion_abs(step[p]) <= 1.4901161193847656e-8 * (1.0 + fusion_abs(sol.weights[p]))) { return zero }
         i = i - 1
@@ -1608,7 +1610,7 @@ pub fn fuse_joint(n: i64, a: Fused, b: Fused, c: Fused, d: Fused) -> Fused with 
     if exact_axis < 0 {
         // Round the large anchor only once, after summing the small changes.
         var correction: [f64; 4] = [0.0; 4]
-        if sol.full_rank && !remap_edges { correction = refine_mean(sol, union, parents, children, edges) }
+        if sol.can_refine && !remap_edges { correction = refine_mean(sol, union, parents, children, edges) }
         var change = scalar_term(0.0)
         i = 0
         while i < edges {
@@ -1643,8 +1645,7 @@ pub fn fuse_joint(n: i64, a: Fused, b: Fused, c: Fused, d: Fused) -> Fused with 
         i = i + 1
     }
 
-    // Reconstruct source amplitudes from the reference plus the small
-    // differences, rather than summing nearly equal weighted amplitudes.
+    // Combine repeated weights before squaring each private contribution.
     var residual_variance = 0.0
     i = 0
     while i < out.count {
@@ -1652,6 +1653,7 @@ pub fn fuse_joint(n: i64, a: Fused, b: Fused, c: Fused, d: Fused) -> Fused with 
         residual_variance = residual_variance + ob.weight * correlated_residual_variance(ob.reading) * ob.weight
         i = i + 1
     }
+    // Use the reverse projection when the contrast sum loses all digits.
     var k = 0
     while k < sources {
         amplitudes[k] = source_amplitude(reference.cv, ids[k])
