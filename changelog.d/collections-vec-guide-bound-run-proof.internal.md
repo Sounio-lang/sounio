@@ -7,6 +7,8 @@ carry the annotated bytes, and the example manifest records the new source
 hash with `source_revision` advanced to the commit that introduces them. The
 canonical harness now executes the proof instead of reporting a
 `no-annotation` skip. Program behavior, assertions, and expected output are
-unchanged; the recorded job `14651` receipt in
-`docs/llm-guide/example-results.json` is left untouched as the historical
-record of the pre-annotation bytes.
+unchanged. The job `14651` receipt in
+`docs/llm-guide/example-results.json` is preserved as the historical record
+of the pre-annotation bytes; the receipt/catalog resynchronization and the
+fresh `cook-vec` observation land in the companion fragment
+`collections-vec-receipt-resync.internal.md`.
