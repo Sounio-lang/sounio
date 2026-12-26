@@ -11,41 +11,27 @@ source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.getting-starte
 
 Sounio is a self-hosted scientific programming language whose compiler, **Madaros**, tracks measurement uncertainty (aleatory and Knightian), units, and effects.
 
-This guide is verified against commit `faa353fb53626fba3c6ee585a7a82ea5dd52f205`. The older `QUICK_START_GUIDE.md` has been folded into this page and [`guide/tutorial.md`](guide/tutorial.md).
+For checksums and troubleshooting, see [INSTALL.md](../INSTALL.md#linux-x86-64).
 
 ## 1. Prerequisites and Platform Support
 
 - **Linux x86-64 (default prebuilt)**: the repository tracks the compressed Madaros prebuilt at `bin/madaros-linux-x86_64.gz` with its SHA-256 checksum at `bin/madaros-linux-x86_64.sha256` (`scripts/lib/materialize_madaros_prebuilt.sh`). No Rust or Cargo toolchain is required.
 - **macOS Apple Silicon**: follow the native ARM64 build guide in [`docs/compiler/MADAROS_MACOS_ARM64.md`](compiler/MADAROS_MACOS_ARM64.md) (the Linux x86-64 ELF does not run on macOS).
 
-## 2. Clone, Materialize, and Run Hello World
+## 2. Set up the compiler
+
+On **Linux x86-64**, start in a writable directory with Git, HTTPS CA certificates, Bash, gzip and GNU coreutils. Install Node.js for the launcher’s advisory checks. The first invocation unpacks and verifies the bundled Madaros compiler. Keep the checkout intact and run the remaining commands from its root.
 
 ```bash
-git clone https://github.com/Sounio-lang/sounio.git
+git clone --depth 1 https://github.com/Sounio-lang/sounio.git
 cd sounio
-
-# Materialize and SHA-256 verify bin/madaros-linux-x86_64 (also runs automatically on first ./bin/souc call)
-bash scripts/lib/materialize_madaros_prebuilt.sh
-
-./bin/souc --version
 ./bin/souc info
-./bin/souc check examples/hello.sio
-./bin/souc run examples/hello.sio
+./bin/souc --version
 ```
-
-`./bin/souc run examples/hello.sio` prints `Hello, Sounio` (`examples/hello.sio`).
-
-When invoking `./bin/souc` from outside the repository root, set `SOUNIO_STDLIB_PATH`:
-
-```bash
-export SOUNIO_STDLIB_PATH=/path/to/sounio/stdlib
-```
-
-Inside the repository root, `./bin/souc` resolves `stdlib/` automatically (`AGENTS.md`, `bin/souc`).
 
 ## 3. Your First Program and Project
 
-Snippet [`docs/snippets/guide/hello.sio`](snippets/guide/hello.sio):
+Save this program as `hello.sio` beside the `bin/` directory, not inside it. It matches the [Hello snippet](snippets/guide/hello.sio).
 
 ```sio
 fn main() -> i32 with IO {
@@ -54,17 +40,20 @@ fn main() -> i32 with IO {
 }
 ```
 
-Common compiler CLI commands (`bin/souc:177-218`):
+`main` is the entry point. `with IO` allows the call to `println`, and `return 0` signals success. Run these commands in order, stopping on failure:
 
 ```bash
-./bin/souc check file.sio              # parse, resolve, and typecheck
-./bin/souc compile file.sio -o out.elf # compile to a native x86-64 ELF
-./bin/souc run file.sio                # compile to a temporary ELF and execute
-./bin/souc init my_project             # create a minimal sounio.toml project
-./bin/souc fmt file.sio                # format source to stdout
+./bin/souc check hello.sio
+./bin/souc compile hello.sio -o hello.elf
+./hello.elf
+./bin/souc run hello.sio
 ```
 
-To force the legacy single-file bootstrap seed (`bin/souc-lean-single-x86_64`), set `SOUNIO_SOUC_ENGINE=lean_single` (`bin/souc:431-443`).
+Look for `check: OK`. `compile` writes the executable without running it. `./hello.elf` prints `Hello, Sounio` and exits with status 0. `run` builds a temporary executable and prints the same greeting after the compiler logs.
+
+An `E-SRB-000` warning with `mode=advisory verdict=UNKNOWN` means the science boundary could not be classified. It is separate from the type check and program output.
+
+To create a project, use `./bin/souc init my_project`. For work outside the checkout, see [installation](guide/installation.md).
 
 ## 4. Rebuilding the Compiler from Source (Optional or for Recent `self-hosted/` Features)
 

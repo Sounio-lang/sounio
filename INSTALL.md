@@ -10,11 +10,10 @@ On Linux x86-64 the commands below are the whole first-contact path, including t
 
 Linux x86-64 needs:
 
-- `git`
-- `bash`
-- `gzip` — the first `./bin/souc` decompresses the committed prebuilt
-- `sha256sum` from GNU coreutils
-- about 2 GB of free disk
+- Git and HTTPS CA certificates
+- Bash, gzip and GNU coreutils (including `sha256sum` and `timeout`)
+- Node.js (`node`) for the launcher’s advisory checks
+- about 2 GB of free disk in a writable directory that permits execution
 
 Measured on 27 October 2026, Linux x86-64, `main` at `75fd75c587a799169d59954cd50f2f327eed5f4e`: `git clone --depth 1` occupied 1.1 GB. The first `./bin/souc` then wrote `bin/madaros-linux-x86_64` (129,918,841 bytes). The tree was 1.3 GB after that. A clone without `--depth 1` also downloads history and is larger.
 
@@ -29,10 +28,9 @@ uname -sm
 
 `--depth 1` fetches the current commit and not the history. Keep the revision that `git rev-parse HEAD` prints.
 
-From the repository root:
+Stay in the repository root for all remaining commands. Keep the checkout intact: `make install` copies only the launcher, not the scripts and compiler it needs. You do not need a global command or a standard library override here.
 
-```sh
-export SOUNIO_STDLIB_PATH="$PWD/stdlib"
+```bash
 ./bin/souc info
 ./bin/souc --version
 ```
@@ -49,23 +47,33 @@ The checksum file names `madaros-linux-x86_64` with no directory. Run it from `b
 
 A match prints `madaros-linux-x86_64: OK`.
 
-```sh
-./bin/souc check examples/hello.sio
-./bin/souc run examples/hello.sio
-```
+### Write and run your first program
 
-Run the second command only if the check succeeds. `souc --help` does not list `--quiet` or `--silent`. `run` prints compiler log lines and then the program's own output. `run` prints `Hello, Sounio`, with exit status zero. Those log lines are the compiler, not the program.
+In the fresh checkout, create `hello.sio` next to `bin/`. The following block overwrites that file if it exists.
 
-`./bin/souc compile examples/hello.sio -o hello.elf` writes an ELF and does not print `Hello, Sounio`. You do not need that step to see the message.
-
-The program is `examples/hello.sio`:
-
-```sounio
+```bash
+cat > hello.sio <<'EOF'
 fn main() -> i32 with IO {
     println("Hello, Sounio")
     return 0
 }
+EOF
 ```
+
+Run one command at a time. Stop on failure so you do not run an older executable.
+
+```bash
+./bin/souc check hello.sio
+./bin/souc compile hello.sio -o hello.elf
+./hello.elf
+./bin/souc run hello.sio
+```
+
+Look for `check: OK`. `compile` writes the executable without running it. `./hello.elf` prints `Hello, Sounio` and exits with status 0. `run` builds a temporary executable and prints the same greeting after the compiler logs.
+
+An `E-SRB-000` warning with `mode=advisory verdict=UNKNOWN` means the science boundary could not be classified. It is separate from the type check and program output. If you see `node: command not found`, install Node.js and repeat the commands.
+
+### Other compiler modes
 
 Force the legacy bootstrap seed only when a page names it:
 

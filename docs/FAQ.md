@@ -90,15 +90,29 @@ Under ADR-032 Amendment A1.4 (`self-hosted/check/check.sio:15844-15950`), `knigh
 
 ### How do I install and run Sounio?
 
+On **Linux x86-64**, start in a writable directory with Git, HTTPS CA certificates, Bash, gzip and GNU coreutils. Install Node.js for the launcher’s advisory checks. Stay in the repository root after `cd sounio`. Stop if a command fails.
+
 ```bash
-git clone https://github.com/Sounio-lang/sounio.git
+git clone --depth 1 https://github.com/Sounio-lang/sounio.git
 cd sounio
-bash scripts/lib/materialize_madaros_prebuilt.sh
-./bin/souc check examples/hello.sio
-./bin/souc run examples/hello.sio
+./bin/souc info
+./bin/souc --version
+
+cat > hello.sio <<'EOF'
+fn main() -> i32 with IO {
+    println("Hello, Sounio")
+    return 0
+}
+EOF
+./bin/souc check hello.sio
+./bin/souc compile hello.sio -o hello.elf
+./hello.elf
+./bin/souc run hello.sio
 ```
 
-See [Getting Started](GETTING_STARTED.md) for `SOUNIO_STDLIB_PATH`, `SOUNIO_SOUC_ENGINE=lean_single`, and Slurm build instructions via [`scripts/slurm/checks.sbatch.in`](../scripts/slurm/checks.sbatch.in).
+Look for `check: OK`. `compile` writes the executable without running it. `./hello.elf` prints `Hello, Sounio` and exits with status 0. `run` builds a temporary executable and prints the same greeting after the compiler logs.
+
+Use the checkout rather than copying `bin/souc` alone. See [installation](../INSTALL.md#linux-x86-64) for the checksum and advisory warnings.
 
 ### Where can I look up compiler error codes?
 
