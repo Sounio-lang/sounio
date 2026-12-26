@@ -220,18 +220,24 @@ theorem stage1Code_decA :
   rw [← decASt_finish, hex_flatten, ← runChunks_eq]
   exact chunks_finish
 
-/-! ### Subroutines -/
+/-! ### Subroutines
+
+Right-associate the generated chunks in the proof goals before decoding.
+This avoids traversing nested left prefixes for each indexed byte. -/
 
 set_option maxHeartbeats 0 in
 theorem stage1_l32 : L32Code stage1Im aL32 := by
+  simp only [stage1Im, stage1Code, X86Min.Data.sporosStage1, List.append_assoc]
   constructor <;> decide +kernel
 
 set_option maxHeartbeats 0 in
 theorem stage1_rdc : RDCCode stage1Im aRDC aL32 := by
+  simp only [stage1Im, stage1Code, X86Min.Data.sporosStage1, List.append_assoc]
   constructor <;> decide +kernel
 
 set_option maxHeartbeats 0 in
 theorem stage1_annl : ANNLCode stage1Im aANNL aL32 := by
+  simp only [stage1Im, stage1Code, X86Min.Data.sporosStage1, List.append_assoc]
   constructor <;> decide +kernel
 
 /-! ### Walk dispatch -/
@@ -240,72 +246,88 @@ set_option maxHeartbeats 0 in
 theorem stage1_walk :
     WalkCode stage1Im aWalk aWordDone aPrim aLit aStr aPick aTor aFromr
       aRfetch aLocget aLocset aJmp aJz aCall aRet := by
+  simp only [stage1Im, stage1Code, X86Min.Data.sporosStage1, List.append_assoc]
   constructor <;> decide +kernel
 
 /-! ### Small handlers -/
 
 set_option maxHeartbeats 0 in
 theorem stage1_lit : LitCode stage1Im aLit aFallTail := by
+  simp only [stage1Im, stage1Code, X86Min.Data.sporosStage1, List.append_assoc]
   constructor <;> decide +kernel
 
 set_option maxHeartbeats 0 in
 theorem stage1_str : StrCode stage1Im aStr aFallTail := by
+  simp only [stage1Im, stage1Code, X86Min.Data.sporosStage1, List.append_assoc]
   constructor <;> decide +kernel
 
 set_option maxHeartbeats 0 in
 theorem stage1_tor : TorCode stage1Im aTor aFallTail := by
+  simp only [stage1Im, stage1Code, X86Min.Data.sporosStage1, List.append_assoc]
   constructor <;> decide +kernel
 
 set_option maxHeartbeats 0 in
 theorem stage1_fromr : FromrCode stage1Im aFromr aFallTail := by
+  simp only [stage1Im, stage1Code, X86Min.Data.sporosStage1, List.append_assoc]
   constructor <;> decide +kernel
 
 set_option maxHeartbeats 0 in
 theorem stage1_rfetch : RfetchCode stage1Im aRfetch aFallTail := by
+  simp only [stage1Im, stage1Code, X86Min.Data.sporosStage1, List.append_assoc]
   constructor <;> decide +kernel
 
 set_option maxHeartbeats 0 in
 theorem stage1_pick : PickCode stage1Im aPick aFallTail aL32 := by
+  simp only [stage1Im, stage1Code, X86Min.Data.sporosStage1, List.append_assoc]
   constructor <;> decide +kernel
 
 set_option maxHeartbeats 0 in
 theorem stage1_locget : LocgetCode stage1Im aLocget aFallTail aL32 := by
+  simp only [stage1Im, stage1Code, X86Min.Data.sporosStage1, List.append_assoc]
   constructor <;> decide +kernel
 
 set_option maxHeartbeats 0 in
 theorem stage1_locset : LocsetCode stage1Im aLocset aFallTail aL32 := by
+  simp only [stage1Im, stage1Code, X86Min.Data.sporosStage1, List.append_assoc]
   constructor <;> decide +kernel
 
 /-! ### Control handlers -/
 
 set_option maxHeartbeats 0 in
 theorem stage1_prim : PrimCode stage1Im aPrim aFallTail aNoneTail aEff := by
+  simp only [stage1Im, stage1Code, X86Min.Data.sporosStage1, List.append_assoc]
   constructor <;> decide +kernel
 
 set_option maxHeartbeats 0 in
 theorem stage1_ret : RetCode stage1Im aRet aNoneTail := by
+  simp only [stage1Im, stage1Code, X86Min.Data.sporosStage1, List.append_assoc]
   constructor <;> decide +kernel
 
 set_option maxHeartbeats 0 in
 theorem stage1_call : CallCode stage1Im aCall aFallTail aL32 := by
+  simp only [stage1Im, stage1Code, X86Min.Data.sporosStage1, List.append_assoc]
   constructor <;> decide +kernel
 
 set_option maxHeartbeats 0 in
 theorem stage1_jmp : JmpCode stage1Im aJmp aNoneTail aL32 aANNL := by
+  simp only [stage1Im, stage1Code, X86Min.Data.sporosStage1, List.append_assoc]
   constructor <;> decide +kernel
 
 set_option maxHeartbeats 0 in
 theorem stage1_jz : JzCode stage1Im aJz aFallTail aL32 aANNL := by
+  simp only [stage1Im, stage1Code, X86Min.Data.sporosStage1, List.append_assoc]
   constructor <;> decide +kernel
 
 /-! ### Tails -/
 
 set_option maxHeartbeats 0 in
 theorem stage1_fall : FallCode stage1Im aFallTail aWalk aL32 aANNL := by
+  simp only [stage1Im, stage1Code, X86Min.Data.sporosStage1, List.append_assoc]
   constructor <;> decide +kernel
 
 set_option maxHeartbeats 0 in
 theorem stage1_none : NoneCode stage1Im aNoneTail aWalk aL32 aANNL := by
+  simp only [stage1Im, stage1Code, X86Min.Data.sporosStage1, List.append_assoc]
   constructor <;> decide +kernel
 
 /-- Every abstract checker decode fact holds for the real image. -/
@@ -318,12 +340,14 @@ theorem stage1_allCode : AllCode stage1Im :=
 set_option maxHeartbeats 0 in
 /-- Every abstract outer-loop decode fact holds for the real image. -/
 theorem stage1_outerCode : OuterCode stage1Im := by
+  simp only [stage1Im, stage1Code, X86Min.Data.sporosStage1, List.append_assoc]
   constructor <;> decide +kernel
 
 set_option maxHeartbeats 0 in
 /-- Every refusal-only decode fact holds for the real image. -/
 theorem stage1_refuseCode : RefuseCode stage1Im := by
   refine ⟨?_, by decide +kernel, by decide +kernel⟩
+  simp only [stage1Im, stage1Code, X86Min.Data.sporosStage1, List.append_assoc]
   constructor <;> decide +kernel
 
 end SporosX1
