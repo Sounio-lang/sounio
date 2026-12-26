@@ -9,6 +9,15 @@
 // No reassociation of a sequential subtree is performed here.
 use epistemic::correlation::{CorrelatedValue, correlated_identity_complete, correlated_from_source, correlated_confidence, correlated_independent, correlated_uncertainty, correlated_variance, correlated_residual_variance, correlated_set_residual, get_source_id, get_source_sens, get_source_u, covariance, combine_correlated, try_combine_correlated}
 
+// Created reading IDs occupy the positive 31-bit range below this limit.
+// External IDs use its complement, so the namespaces are disjoint without
+// remapping caller data.  The limit is also below the arithmetic envelope of
+// correction node labels.  ID 0 remains the independent-source sentinel and
+// is a valid external observation ID; legacy fusion_observation still accepts
+// every i64 exactly as before.
+pub let READING_CREATED_ID_LIMIT: i64 = 2147483647
+var READING_NEXT_ID: i64 = 1
+
 pub struct FusionObservation {
     pub id: i64,
     pub weight: f64,
@@ -88,6 +97,27 @@ fn refusal(x: Fused, status: i64, a: i64, b: i64) -> Fused with Mut {
     out.offending_a = a
     out.offending_b = b
     out
+}
+
+// Allocate one identity for this dynamic evaluation. Copies of the returned
+// Fused carry the same observation ID. Exhaustion is sticky at the boundary:
+// do not increment, wrap, or reuse an earlier ID.
+pub fn reading(cv: CorrelatedValue) -> Fused with Mut {
+    let id = READING_NEXT_ID
+    if id < 1 || id >= READING_CREATED_ID_LIMIT {
+        return refusal(fusion_observation(id, cv), 5, id, id)
+    }
+    READING_NEXT_ID = id + 1
+    fusion_observation(id, cv)
+}
+
+// External IDs are preserved verbatim. A positive ID below the limit belongs
+// to the created namespace and is refused explicitly rather than remapped.
+pub fn fusion_observation_external(id: i64, cv: CorrelatedValue) -> Fused with Mut {
+    if id > 0 && id < READING_CREATED_ID_LIMIT {
+        return refusal(fusion_observation(id, cv), 5, id, id)
+    }
+    fusion_observation(id, cv)
 }
 
 fn observation_at(x: Fused, slot: i64) -> FusionObservation {

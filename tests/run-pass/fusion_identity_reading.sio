@@ -1,0 +1,93 @@
+//@ run-pass
+//@ expect-stdout: READING IDENTITY PASS
+
+use epistemic::correlation::{correlated_independent, correlated_uncertainty}
+use epistemic::fusion_identity::{Fused, READING_CREATED_ID_LIMIT, fusion_observation, fusion_observation_external, fusion_observation_id, fuse_joint2, fuse_joint3, fuse_seq, reading}
+
+fn same_result(a: Fused, b: Fused) -> bool {
+    a.status == b.status &&
+        f64_to_bits(a.cv.value) == f64_to_bits(b.cv.value) &&
+        f64_to_bits(correlated_uncertainty(a.cv)) == f64_to_bits(correlated_uncertainty(b.cv)) &&
+        f64_to_bits(a.chi_square) == f64_to_bits(b.chi_square) &&
+        a.dof == b.dof &&
+        f64_to_bits(a.solver.value) == f64_to_bits(b.solver.value) &&
+        a.solver.is_bound == b.solver.is_bound &&
+        f64_to_bits(a.input.value) == f64_to_bits(b.input.value) &&
+        a.input.is_bound == b.input.is_bound
+}
+
+fn main() -> i32 with IO, Mut, Div, Panic {
+    let cv = correlated_independent(10.0, 1.0, 1.0)
+
+    // A dynamic evaluation gets a fresh identity; copying preserves it.
+    let first = reading(cv)
+    let second = reading(cv)
+    let copied = first
+    if fusion_observation_id(first, 0) == fusion_observation_id(second, 0) { return 1 }
+    if fusion_observation_id(copied, 0) != fusion_observation_id(first, 0) { return 2 }
+    let repeated = fuse_joint2(first, copied)
+    if repeated.status != 0 || repeated.count != 1 || fusion_observation_id(repeated, 0) != fusion_observation_id(first, 0) { return 3 }
+
+    // Copies identify the same leaf, so their partial overlap is refused by
+    // ADR-034 rather than mistaken for three independent observations.
+    let left = fuse_joint2(copied, second)
+    let third = reading(cv)
+    let right = fuse_joint2(first, third)
+    let partial = fuse_seq(left, right)
+    if partial.status != 2 || partial.offending_a != fusion_observation_id(first, 0) { return 4 }
+
+    // One call site in a loop still allocates distinct readings, all within
+    // the existing four-observation fusion capacity.
+    var all = reading(cv)
+    var i = 0
+    while i < 3 {
+        let next = reading(cv)
+        all = fuse_joint2(all, next)
+        if all.status != 0 { return 5 }
+        i = i + 1
+    }
+    if all.count != 4 { return 6 }
+
+    // The external namespace includes 0 and the upper complement edge. The
+    // created range is rejected verbatim, never remapped.
+    let ext_zero = fusion_observation_external(0, cv)
+    let ext_upper = fusion_observation_external(READING_CREATED_ID_LIMIT, cv)
+    let ext_negative = fusion_observation_external(-1, cv)
+    let bad_low = fusion_observation_external(1, cv)
+    let bad_high = fusion_observation_external(READING_CREATED_ID_LIMIT - 1, cv)
+    if ext_zero.status != 0 || ext_upper.status != 0 || ext_negative.status != 0 { return 7 }
+    if fusion_observation_id(ext_zero, 0) != 0 || fusion_observation_id(ext_upper, 0) != READING_CREATED_ID_LIMIT || fusion_observation_id(ext_negative, 0) != -1 { return 8 }
+    if bad_low.status != 5 || bad_high.status != 5 { return 9 }
+    if fusion_observation_id(bad_low, 0) != 1 || fusion_observation_id(bad_high, 0) != READING_CREATED_ID_LIMIT - 1 { return 10 }
+    let fresh = reading(cv)
+    if fusion_observation_id(fresh, 0) == fusion_observation_id(ext_zero, 0) ||
+        fusion_observation_id(fresh, 0) == fusion_observation_id(ext_upper, 0) ||
+        fusion_observation_id(fresh, 0) == fusion_observation_id(ext_negative, 0) { return 11 }
+
+    // Existing external-ID conflict behavior remains status 2.
+    let same_external_a = fusion_observation_external(-77, cv)
+    var changed = cv
+    changed.value = 11.0
+    let same_external_b = fusion_observation_external(-77, changed)
+    let inconsistent = fuse_joint2(same_external_a, same_external_b)
+    if inconsistent.status != 2 || inconsistent.offending_a != -77 || inconsistent.offending_b != -77 { return 12 }
+
+    // With the same relative ID order, all three constructors have the same
+    // numerical result and rounding diagnostics.
+    let ra = reading(cv)
+    let rb = reading(cv)
+    let rc = reading(cv)
+    let ea = fusion_observation_external(-100, cv)
+    let eb = fusion_observation_external(-99, cv)
+    let ec = fusion_observation_external(-98, cv)
+    let la = fusion_observation(100, cv)
+    let lb = fusion_observation(101, cv)
+    let lc = fusion_observation(102, cv)
+    let created_result = fuse_joint3(ra, rb, rc)
+    let external_result = fuse_joint3(ea, eb, ec)
+    let legacy_result = fuse_joint3(la, lb, lc)
+    if !same_result(created_result, external_result) || !same_result(created_result, legacy_result) { return 13 }
+
+    println("READING IDENTITY PASS")
+    return 0
+}
