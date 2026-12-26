@@ -13,9 +13,13 @@ Work through these ten lessons in order, starting from a passed recipe for the
 pinned profile. Keep its imports, data representation, and effects together.
 Quarantined failures are retained separately as diagnostic labs. Every
 Sounio fence below is the **entire unmodified repository file** identified above
-it. Its marker binds it to the [curated example manifest](example-manifest.json). These are
-source-inspected files from baseline
-`f5b2c5850be9f3d3995719ffcade44a6d851658a`. Their recorded outcomes are in
+it. Its marker binds it to the [curated example manifest](example-manifest.json). Except for
+`cook-vec` in section 9, these are source-inspected files from baseline
+`f5b2c5850be9f3d3995719ffcade44a6d851658a`, byte-identical at the manifest's
+recorded baseline `9187eb31e06a6ea5e1468306359f2826facbb2aa`. The `cook-vec`
+fence carries the same file with two suite-annotation comment lines added after
+job `14651`; its recorded result is the disclosed post-hoc observation named in
+section 9, not the historical job. Recorded outcomes are in
 [the actual results](example-results.json) and
 [execution receipt](reviews/example-execution.md), not inferred from source annotations.
 
@@ -878,11 +882,14 @@ References: [module syntax](../spec/2026-10/01-lexical-syntax-and-modules.md),
 
 Source: [`tests/stdlib/collections/test_vec_stdlib.sio`](../../tests/stdlib/collections/test_vec_stdlib.sio). Example ID: `cook-vec`.
 
-**Recorded result — pinned profile, job `14651`.** `run-passed`, observed exit `0`; reason `ok`. Only the recorded `run` stage is established.
-See [actual case logs](example-results.json) under `cook-vec`.
+**Recorded result — post-hoc observation `local-2026-12-25-cook-vec-annotation`.** `run-passed`, observed exit `0`; reason `ok`. Only the recorded `run` stage is established.
+The annotated source below was executed on 2026-12-25 with the committed prebuilt compiler (`cc3afc78fd0f`); job `14651` observed the pre-annotation bytes on the pinned profile (`125c25703ac4`) and remains the historical receipt for the other cases.
+See [actual case logs](example-results.json) under `cook-vec` and the `execution.post_hoc_observations` disclosure there.
 
 <!-- llm:example cook-vec -->
 ```sio
+//@ run-pass
+//@ expect-stdout: VEC_STDLIB_OK
 // Run-proof for stdlib collections::vec (VecF64). By-reference API -> default Madaros.
 use collections::vec::*
 fn main() -> i32 with IO, Mut, Div, Panic {

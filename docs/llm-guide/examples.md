@@ -13,8 +13,13 @@ Choose a task below, read one complete program, and run the matching command.
 Do not load the whole atlas into a small model: retrieve the relevant example,
 its contract, the needed API, and the matching guide section.
 
-Every Sounio block is copied verbatim from the named repository source at
-`f5b2c5850be9f3d3995719ffcade44a6d851658a`. The manifest stores its hash.
+Every Sounio block is copied verbatim from the named repository source at the
+manifest's recorded baseline. Except for `cook-vec`, every block is byte-identical
+to the originally inspected `f5b2c5850be9f3d3995719ffcade44a6d851658a`; the
+`cook-vec` block carries the same file with two suite-annotation comment lines
+added at `9187eb31e06a6ea5e1468306359f2826facbb2aa`, and its recorded outcome is
+the disclosed post-hoc observation, not job `14651`. The manifest stores each
+source hash.
 The structural validator rejects edits that make these blocks drift from source.
 A source fixture is not automatically a passing example: inspect each entry’s
 verification in the [manifest](example-manifest.json) and the
@@ -1104,6 +1109,8 @@ exit-zero rule. Check-only entries do not establish runtime behavior.
 
 <!-- llm:example cook-vec -->
 ```sio
+//@ run-pass
+//@ expect-stdout: VEC_STDLIB_OK
 // Run-proof for stdlib collections::vec (VecF64). By-reference API -> default Madaros.
 use collections::vec::*
 fn main() -> i32 with IO, Mut, Div, Panic {
