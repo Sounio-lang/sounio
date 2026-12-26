@@ -76,4 +76,21 @@ reject abandon '/let receipt/,$c\    0\n}'
 reject early '/let first/i\    if true { return 0 }'
 reject effect 's/Epistemic, //'
 reject io 's/IO, //'
+"$SOUC_BIN" build tests/compiler/robust_many/filtration_lifetime.sio -o "$tmp/lifetime"
+(
+    cd "$tmp"
+    for row in '01234560 0' '0123456x -192' '11234560 -256'; do
+        read -r bits expected <<<"$row"
+        printf '%s' "$bits" >bits.dat
+        if [[ ${ROBUST_TRACE:-0} == 1 ]]; then
+            timeout 15 strace -qq -e mmap,munmap -o trace ./lifetime >actual
+            require_nonempty_file trace
+            [[ $(count_matches '^munmap\(.* = 0$' trace) == 64 ]]
+            [[ $(count_matches '^mmap\(' trace) == 65 ]]
+        else
+            timeout 15 ./lifetime >actual
+        fi
+        [[ $(cat actual) == "$expected" ]]
+    done
+)
 echo FILTRATION_PREFIX_OK

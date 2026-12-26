@@ -74,4 +74,12 @@ reject premature 's/require_available(h2,right/require_available(h1,right/' 476
 reject wrong_field 's/200000,8)/200000,9)/' 450
 reject overflow 's/100+bit/9223372036854775807+bit/' 476
 reject cubic 's/lineage_square(z)/lineage_square(z)*x/' 476
-echo TEMPORAL_PRECISION_OK plans=36 histories=144 controls=7
+reject mixed_right '/let policy/i\    let lost = available_by(h2,other*x,10)' 476
+reject mixed_left '/let policy/i\    let lost = available_by(h2,x*other,10)' 476
+reject shadow '/^fn main/i fn twice(v:i64) -> i64 { 2*v*v }
+ /let policy/i\    let lineage_square = twice' 476
+sed 's/lineage_square(z)/lineage_square(z)+0/' "$original" >"$tmp/zero.sio"
+sed -n '2,5p' "$table" >"$tmp/want"
+"$SOUC_BIN" build "$tmp/zero.sio" -o "$tmp/zero"
+run_paths ./zero
+echo TEMPORAL_PRECISION_OK plans=36 histories=144 controls=11
