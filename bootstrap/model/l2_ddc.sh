@@ -5,6 +5,22 @@ here=$(cd "$(dirname "$0")" && pwd)
 action=${1:?prepare or verify}
 packet=$(realpath -m "${2:?packet}")
 sha() { sha256sum -- "$1" | cut -d' ' -f1; }
+# The live compiler imports the ontology AST and classifier. Stage their
+# transitive source closure explicitly, including on a disconnected worker.
+modules=(self-hosted/parser/ast.sio self-hosted/check/owl_el.sio
+         self-hosted/lexer/span.sio self-hosted/io/env.sio)
+names=(seed.elf lean_single.sio l1-0.spb l1.spb l2.spb X.elf ddc-sio ddc-cpp l2_ddc.sh
+       standalone.sio standalone.elf "${modules[@]}")
+copy_modules() {
+    local src=$1 dst=$2 m
+    for m in "${modules[@]}"; do
+        install -D -m 644 "$src/$m" "$dst/$m"
+    done
+}
+check_imports() {
+    # A new transitive import must be part of the hashed packet too.
+    awk '$1 == "import:" {print $2}' "$1" | sort | cmp - <(printf '%s\n' "${modules[@]}" | sort)
+}
 if [[ $action == prepare ]]; then
     root=$(git -C "$here" rev-parse --show-toplevel)
     seed=$root/bin/souc-lean-single-x86_64
@@ -27,10 +43,29 @@ if [[ $action == prepare ]]; then
     test ! -s "$packet/build.stderr"
     cp "$root/self-hosted/compiler/lean_single.sio" "$packet/lean_single.sio"
     cp "$seed" "$packet/seed.elf"
-    for x in X.elf repeat.elf; do
-        timeout 180 "$here/sporos_vm" "$packet/l2.spb" "${MSIZE:-268435456}" < "$packet/lean_single.sio" > "$packet/$x" 2> "$packet/$x.stderr"
+    # L2 accepts a single translation unit. Build the last standalone
+    # frontend from source (7fb5dca1eb), independently of any seed ELF.
+    # Pin both the input and the reproduced historical fixed point.
+    gzip -dc "$here/l2-corpus/standalone.sio.gz" > "$packet/standalone.sio"
+    [[ $(sha "$packet/standalone.sio") == c7421a39bfd7622d11816bc1829ac5c8c1d460ae6d50c7c453cb2e39305eb0ff ]]
+    for x in standalone.elf standalone-repeat.elf; do
+        timeout 180 "$here/sporos_vm" "$packet/l2.spb" "${MSIZE:-268435456}" < "$packet/standalone.sio" > "$packet/$x" 2> "$packet/$x.stderr"
         test ! -s "$packet/$x.stderr"
     done
+    cmp "$packet"/{standalone,standalone-repeat}.elf
+    copy_modules "$root" "$packet"
+    (
+        cd "$packet"
+        export SOUNIO_STDLIB_PATH="$PWD/stdlib"
+        chmod u+x standalone.elf
+        timeout 180 ./standalone.elf standalone.sio historical.elf > historical.log
+        [[ $(sha historical.elf) == 672847d644dcbeafc109af67f8f6680b6ef9c10ef0eaf52479f70d8b72ecf830 ]]
+        for x in X.elf repeat.elf; do
+            timeout 180 ./standalone.elf lean_single.sio "$x" > "$x.log" 2> "$x.stderr"
+            test ! -s "$x.stderr"
+            check_imports "$x.log"
+        done
+    )
     cmp "$packet"/{X,repeat}.elf
     test "$(sha "$packet/X.elf")" != "$(sha "$packet/seed.elf")"
     source "$root/scripts/lib/resolve_souc.sh"
@@ -38,7 +73,7 @@ if [[ $action == prepare ]]; then
     SOUNIO_SOUC_ENGINE=madaros "$SOUC_BIN" compile "$here/l2_ddc.sio" -o "$packet/ddc-sio"
     "${CXX:-c++}" -std=c++23 -O2 "$here/l2_ddc.cpp" -o "$packet/ddc-cpp"
     cp "$here/l2_ddc.sh" "$packet/"
-    (cd "$packet" && sha256sum seed.elf lean_single.sio l1-0.spb l1.spb l2.spb X.elf ddc-sio ddc-cpp l2_ddc.sh > SHA256SUMS)
+    (cd "$packet" && sha256sum "${names[@]}" > SHA256SUMS)
     jq -Rn --arg head "$(git -C "$root" rev-parse HEAD)" \
         --arg source "$(jq -er .source.sha256 "$receipt")" --argjson memory "${MSIZE:-268435456}" \
         '{checkout_head:$head, reference_recorded_source_sha256:$source, spr1_memory_bytes:$memory,
@@ -50,13 +85,14 @@ fi
 [[ $action == verify && $# == 3 ]]
 work=$(realpath -m "$3")
 mkdir "$work"
-names=(seed.elf lean_single.sio l1-0.spb l1.spb l2.spb X.elf ddc-sio ddc-cpp l2_ddc.sh)
 (cd "$packet" && sha256sum "${names[@]}") | cmp - "$packet/SHA256SUMS"
 for name in "${names[@]}"; do
     [[ $(sha "$packet/$name") == "$(jq -er --arg name "$name" '.input_sha256[$name]' "$packet/inputs.json")" ]]
 done
 cmp "$0" "$packet/l2_ddc.sh"
+copy_modules "$packet" "$work"
 cd "$work"
+export SOUNIO_STDLIB_PATH="$PWD/stdlib"
 cp "$packet"/{X.elf,seed.elf,lean_single.sio} .
 chmod u+x X.elf seed.elf
 compile() {
@@ -64,6 +100,7 @@ compile() {
     shift 2
     test ! -e compiler.elf
     timeout 180 "./$compiler.elf" lean_single.sio compiler.elf "$@" > "$label.log" 2> "$label.stderr"
+    check_imports "$label.log"
     test "$(od -An -tx1 -N4 compiler.elf | tr -d ' ')" = 7f454c46
     mv compiler.elf "$label.elf"
     chmod u+x "$label.elf"
