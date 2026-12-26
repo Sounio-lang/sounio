@@ -15296,6 +15296,11 @@ fn lower_param_struct_type_name(ty: &TypeExpr) -> Name with Mut, Panic, Div {
     ir_empty_name()
 }
 
+// Field slots of variance_field_key that no struct field reaches, used to give
+// all reads of one Knowledge object one variance register.
+let KN_VAR_SHARED_KEY: i64 = 1023
+let KN_VAR_MUTABLE_KEY: i64 = 1022
+
 // Index of a kernel's launch-extent parameter: the first `i64` parameter.
 // Mirrors lean_single's kernel_extent_slot discovery (lean_single.sio:29210) so
 // both engines agree on which argument bounds the lane loop. -1 when the kernel
@@ -29255,9 +29260,22 @@ impl Lowerer {
         if !ir_name_eq_lit(self.lookup_local_struct_type(name), "Knowledge") {
             return (self, -1)
         }
-        let pair = self.fresh_reg()
-        var lo = pair.0
-        let dst = pair.1
+        // Every read of one Knowledge object must land in the SAME vreg: the FO
+        // pass keys its channels by the variance register, so a fresh register per
+        // read made `h.value - h.value` two independent sources. The load is still
+        // emitted at every read, so the register is defined on every path that
+        // reaches the read. A `var` binding can be replaced between reads, so
+        // no register is shared for it here.
+        var lo = self
+        var dst = self.lookup_variance_for_field(base, KN_VAR_SHARED_KEY)
+        if dst < 0 {
+            let pair = self.fresh_reg()
+            lo = pair.0
+            dst = pair.1
+            if self.lookup_variance_for_field(base, KN_VAR_MUTABLE_KEY) < 0 {
+                lo = lo.bind_variance_for_field(base, KN_VAR_SHARED_KEY, dst)
+            }
+        }
         var instr = ir_field_get(dst, base, 1, make_name("variance"))
         instr.imm_flags = IR_FLOAT_REG_MARKER_FLAG
         lo = lo.emit(instr)
@@ -41067,6 +41085,10 @@ impl Lowerer {
                     || (*rhs_lit).kind == ExprKind::ExprBoolFalse
             }
             None => {}
+        }
+        if is_mut && ir_name_eq_lit(lo.lookup_local_struct_type(s.name), "Knowledge") {
+            let kn_base = lo.lookup_local(s.name)
+            lo = lo.bind_variance_for_field(kn_base, KN_VAR_MUTABLE_KEY, kn_base)
         }
         if is_mut && lo.fo_nchan > 0 && !bind_as_ref && fixed_array_len < 0 && !rhs_is_int_or_bool_lit {
             lo = lo.alloc_variance_slot_for_local(s.name)
