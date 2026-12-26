@@ -1,0 +1,10 @@
+#!/bin/bash
+set -euo pipefail
+ulimit -c 0
+echo JOB=$SLURM_JOB_ID
+nvidia-smi --query-gpu=name,driver_version,memory.free --format=csv
+sha256sum -c coop.sha frozen.sha panel.sha data.sha
+nvidia-smi --query-gpu=timestamp,clocks.sm,power.draw,temperature.gpu,utilization.memory --format=csv -lms 200 >"$SLURM_JOB_ID.sensors" &
+mon=$!
+trap 'kill "$mon" 2>/dev/null || true' EXIT
+cat size groups bank ids cohort | ./coop
