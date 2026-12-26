@@ -4080,7 +4080,7 @@ theorem annval_step {im : Nat → Option (Ins × Nat)}
     rw [reg_set_self (by
       have : b26.regs.length = s.regs.length := by
         rw [hb26, hb25]; exact hlen24s
-      omega)]
+      rw [this]; exact Nat.lt_of_le_of_lt (show (2 : Nat) ≤ 12 by decide) h12len)]
   have hb27mem : b27.mem = b26.mem := by rw [hb27]; exact rfl
   have e28 : X86Int.step im b27 = .ok { b27.set 2
       (some (aluF .add (p + 12 * (wd.ann.length - (rest'.length + 1)))
@@ -4105,7 +4105,7 @@ theorem annval_step {im : Nat → Option (Ins × Nat)}
         show (b26.set 2 _).regs.length = s.regs.length
         refine List.length_set.trans ?_
         rw [hb26, hb25]; exact hlen24s
-      omega), hadd _ 8 (by omega)]
+      rw [this]; exact Nat.lt_of_le_of_lt (show (2 : Nat) ≤ 12 by decide) h12len), hadd _ 8 (by omega)]
   have gb28 : ∀ q, q ≠ 2 → b28.reg q = b27.reg q := by
     intro q hq
     rw [hb28]
