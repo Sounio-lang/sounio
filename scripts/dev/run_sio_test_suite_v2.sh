@@ -103,7 +103,9 @@ fi
 if [[ -n "${SOUNIO_TEST_SOUC_BIN:-}" ]]; then
     if [[ -r "$SOUNIO_TEST_SOUC_BIN" ]] \
        && [[ "$(head -c 2 "$SOUNIO_TEST_SOUC_BIN" 2>/dev/null)" == "#!" ]]; then
-        export SOUNIO_SOUC_BIN="$SOUNIO_TEST_SOUC_BIN"
+        if [[ ! "$SOUNIO_TEST_SOUC_BIN" -ef "$ROOT_DIR/bin/souc" ]]; then
+            export SOUNIO_SOUC_BIN="$SOUNIO_TEST_SOUC_BIN"
+        fi
         SOUC_BIN="$SOUNIO_TEST_SOUC_BIN"
     else
         export SOUNIO_SOUC_BIN="$SOUNIO_TEST_SOUC_BIN"
@@ -145,7 +147,7 @@ _sounio_engine_md5() {
 # compiler that ran nothing. Measured 2026-10-29 on main 439b42c5: prebuilt
 # materialized, no env set, no artifacts build -- the banner named lean_single
 # (md5 2640b5b1) while every test executed on Madaros v0.80.0.
-if [[ -n "${SOUNIO_TEST_SOUC_BIN:-}" ]]; then
+if [[ -n "${SOUNIO_TEST_SOUC_BIN:-}" && ! "$SOUC_BIN" -ef "$ROOT_DIR/bin/souc" ]]; then
     SOUNIO_ENGINE_KIND="explicit"
     SOUNIO_ENGINE_ELF="$SOUNIO_TEST_SOUC_BIN"
 elif [[ ! "$SOUC_BIN" -ef "$ROOT_DIR/bin/souc" ]]; then
@@ -1202,20 +1204,19 @@ fi
 # Listing above is an inventory operation and must never execute the compiler.
 suite_engine="$SOUNIO_ENGINE_KIND"
 probe_bin="$SOUNIO_ENGINE_ELF"
-if [[ "$probe_bin" -ef "$ROOT_DIR/scripts/ci/souc-native-wrapper.sh" ]]; then
-    # A directly selected native wrapper may guess the mode from a filename
-    # or echo an override. Ask it for the path, then verify the ELF itself.
-    diagnostic_info=$(timeout 5 "$probe_bin" info) || exit 2
-    probe_bin=$(sed -n 's/^raw_elf:[[:blank:]]*//p' <<<"$diagnostic_info")
-fi
 if [[ "$(head -c 2 "$probe_bin" 2>/dev/null)" == '#!' ]]; then
     if diagnostic_info=$(timeout 5 "$probe_bin" info 2>&1); then
+        # Prefer the underlying ELF: native wrapper modes can be guessed
+        # from filenames or overridden by the environment.
+        reported_elf=$(sed -n 's/^raw_elf:[[:blank:]]*//p' <<<"$diagnostic_info")
         raw_modes=$(awk '/^raw_mode:/ {print $0}' <<<"$diagnostic_info")
-        if [[ "$raw_modes" =~ ^raw_mode:[[:blank:]]+modular$ ]]; then suite_engine=madaros
+        if [[ -n "$reported_elf" ]]; then probe_bin="$reported_elf"
+        elif [[ "$raw_modes" =~ ^raw_mode:[[:blank:]]+modular$ ]]; then suite_engine=madaros
         elif [[ "$raw_modes" =~ ^raw_mode:[[:blank:]]+legacy$ ]]; then suite_engine=lean_single
         fi
     fi
-else
+fi
+if [[ "$probe_bin" != "$SOUNIO_ENGINE_ELF" || "$(head -c 2 "$probe_bin" 2>/dev/null)" != '#!' ]]; then
     # Both raw CLIs normally exit 1 without arguments. Check even dispatcher
     # candidates: a file named madaros need not be a modular compiler.
     probe_rc=0

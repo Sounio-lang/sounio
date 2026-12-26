@@ -292,6 +292,9 @@ if [[ "$(uname -sm)" == "Linux x86_64" ]]; then
         check_seed() { check_family "$seed_case" "$madaros_case" madaros "$@"; }
 
         check_madaros
+        check_madaros SOUNIO_TEST_SOUC_BIN="$ROOT_DIR/bin/madaros"
+        check_madaros SOUNIO_TEST_SOUC_BIN="$ROOT_DIR/bin/souc"
+        check_seed SOUNIO_TEST_SOUC_BIN="$ROOT_DIR/bin/souc" SOUNIO_SOUC_ENGINE=lean_single
         check_madaros SOUNIO_TEST_SOUC_BIN="$modular"
         check_madaros SOUNIO_TEST_SOUC_BIN="$modular" SOUNIO_MADAROS_AVAILABLE=1 SOUNIO_SOUC_RAW_MODE=modular
         check_seed SOUNIO_SOUC_ENGINE=lean_single MADAROS_RAW_BIN="$modular"
