@@ -82,6 +82,8 @@ def section(path, audience):
 
 def topics_at(rev):
     topics = {}
+    if not git("ls-tree", rev, "--", REGISTRY):
+        return topics
     registry = json.loads(git("show", f"{rev}:{REGISTRY}"))
     for topic in registry["topics"]:
         if topic.get("repo_doc_path"):
@@ -150,7 +152,7 @@ def inventory(rev):
                 "topic_id": topic.get("topic_id", ""), "audience": audience,
                 "declared_topic": declared[1] if declared else "",
                 "authority": topic.get("authority", ""), "locale": locale,
-                "route_source": route, "review": "pending",
+                "route_source": route if route in files else "", "review": "pending",
             }
         batch.stdin.close()
         if batch.wait():
