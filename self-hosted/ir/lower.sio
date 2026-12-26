@@ -48206,14 +48206,14 @@ impl Lowerer {
             return (lo_call_sys, dst_sys)
         }
         if name_eq_lit(callee_name, "seq_push_uncertain") {
-            let scalar = match e.args {
-                Some(a) => self.lookup_local_array_copy_word_scalar((*a).head.name),
+            let measured = match e.args {
+                Some(a) => self.seq_stores_knowledge(&(*a).head),
                 None => false,
             }
             let params = self.lower_expr_args_raw_ref(&e.args)
             if params.count == 4 {
                 match params.regs.tail {
-                    Some(tail) => return params.lowerer.lower_uncertain_push(params.regs.head, *tail, scalar),
+                    Some(tail) => return params.lowerer.lower_uncertain_push(params.regs.head, *tail, measured),
                     None => {}
                 }
             }
@@ -52563,7 +52563,16 @@ impl Lowerer {
         (data.0.emit(ir_field_get(data.1, seq, 0, make_name("storage"))), data.1)
     }
 
-    fn lower_uncertain_push(self, seq: i64, args: IrRegList, scalar: bool) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
+    // Only Knowledge elements own per-item uncertainty. Other elements
+    // retain their ordinary push representation, including struct pointers.
+    fn seq_stores_knowledge(self, receiver: &Expr) -> bool with Mut, Panic, Div, Alloc {
+        if (*receiver).kind == ExprKind::ExprFieldAccess {
+            return ir_name_eq_lit(self.field_array_elem_type_name_for_base_ref(&(*receiver).left, (*receiver).name), "Knowledge")
+        }
+        ir_name_eq_lit(self.lookup_local_index_elem_struct_type((*receiver).name), "Knowledge")
+    }
+
+    fn lower_uncertain_push(self, seq: i64, args: IrRegList, measured: bool) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
         var lo = self
         let value = args.head
         let confidence = match args.tail { Some(a) => (*a).head, None => IR_INVALID_REG }
@@ -52576,7 +52585,7 @@ impl Lowerer {
             return (lo, IR_INVALID_REG)
         }
         var item = value
-        if !scalar {
+        if measured {
             item = lowerer_fresh_reg_mut(&! lo)
             lo = lo.emit(ir_alloc(item, 0))
             lo = lo.emit(ir_field_set(item, 0, value, make_name("value")))
@@ -53103,13 +53112,13 @@ impl Lowerer {
                 }
             }
             if ir_name_eq_lit(e.name, "push_uncertain") {
-                let scalar = match e.left {
-                    Some(r) => self.lookup_local_array_copy_word_scalar((*r).name),
+                let measured = match e.left {
+                    Some(r) => self.seq_stores_knowledge(&(*r)),
                     None => false,
                 }
                 let base = self.lower_seq_recv_base_ref(&e.left)
                 let params = base.0.lower_expr_args_raw_ref(&e.args)
-                if params.count == 3 { return params.lowerer.lower_uncertain_push(base.1, params.regs, scalar) }
+                if params.count == 3 { return params.lowerer.lower_uncertain_push(base.1, params.regs, measured) }
                 var invalid = params.lowerer
                 lowerer_mark_hard_error(&! invalid)
                 return (invalid, IR_INVALID_REG)

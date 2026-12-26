@@ -226,6 +226,14 @@ elif [ "$ok_m" = 1 ] && [ "$ok_l" = 1 ]; then
         printf 'NONDETERMINISTIC\t%s\n' "$src"
     elif cmp -s "$work/${tag}_mad.out" "$work/${tag}_lean.out" &&
          cmp -s "$work/${tag}_mad.out.rc" "$work/${tag}_lean.out.rc"; then
+        # Equal loader failures do not exercise the indirect call.
+        if [ "$src" = tests/run-pass/kl14d_dlopen.sio ]; then
+            if [ "$(cat "$work/${tag}_mad.out.rc")" != 0 ] ||
+               ! printf '%s\n' 'kl14d_dlopen: PASS' | cmp -s - "$work/${tag}_mad.out"; then
+                echo "[engine-parity] failed dlopen witness: $src" >&2
+                exit 1
+            fi
+        fi
         printf 'AGREE\t%s\n' "$src"
     else
         printf 'DIVERGE\t%s\n' "$src"
@@ -292,7 +300,7 @@ fi
 # Missing dependencies must stop the run before either engine is scored.
 if grep -Eq '/(dynlink_|kl14[bcd]_|sysv_alignment_thunk_witness)' <<<"$sources"; then
     mkdir "$WORK/lib" || exit 1
-    for probe in kl14b_probe kl14c_probe kl14d_a kl14d_b kl14d_align; do
+    for probe in kl14b_probe kl14c_probe kl14d_a kl14d_b kl14d_align kl14d_dl; do
         case "$probe" in
             kl14d_*) fixture="kl14d/lib_${probe#kl14d_}.c" ;;
             *) fixture="${probe%_probe}/$probe.c" ;;
