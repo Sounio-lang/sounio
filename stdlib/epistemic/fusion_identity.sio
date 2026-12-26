@@ -601,7 +601,7 @@ fn enclosed_product(a: Envelope, b: Envelope) -> Envelope with Mut {
     var cost = 1.0e-30*x*y + 1.0e-15*(x*fusion_abs(b.mid.lo) + y*fusion_abs(a.mid.lo)) +
         fusion_abs(a.mid.lo)*fusion_abs(b.mid.lo)
     // Outside the splitter's safe range, force the check to fail closed.
-    if x > 1.0e270 || y > 1.0e270 { cost = bits_to_f64(9218868437227405312) }
+    if x > 1.0e270 || y > 1.0e270 { cost = x*x + y*y }
     Envelope { mid: times_term(a.mid,b.mid),
         err: outward(cost + a.err*(y+b.err) + x*b.err),
         move: outward(a.move*(y+b.err+b.move) + (x+a.err)*b.move) }
@@ -653,7 +653,7 @@ fn checked_source(x: Fused, a: FusionAxis, id: i64) -> Envelope with Mut, Div, P
 fn larger_radius(a: f64, b: f64) -> f64 {
     if a >= b { return a }
     if b >= a { return b }
-    bits_to_f64(9218868437227405312)
+    a + b
 }
 
 // G c = -g in tree coordinates. Test an arbitrary approximate inverse H
@@ -1077,8 +1077,14 @@ fn store_axis(x: Fused, axis: FusionAxis, id: i64) -> Fused with Mut, Div, Panic
         if old.membership == axis.membership &&
             f64_to_bits(old.w0) == f64_to_bits(axis.w0) && f64_to_bits(old.w1) == f64_to_bits(axis.w1) &&
             f64_to_bits(old.w2) == f64_to_bits(axis.w2) && f64_to_bits(old.w3) == f64_to_bits(axis.w3) {
-            if axis_before(x, axis, old) { return set_joint_axis(x, i, axis) }
-            return x
+            var kept = if axis_before(x, axis, old) { axis } else { old }
+            // Equal stored weights need not denote the same perturbed
+            // sequential program. Only a repeated leaf is unambiguous.
+            if axis.solver.value > 0.0 || old.solver.value > 0.0 {
+                kept.solver = RoundingNumber { value: larger_radius(old.solver.value,axis.solver.value), is_bound: false }
+                kept.input = RoundingNumber { value: larger_radius(old.input.value,axis.input.value), is_bound: false }
+            }
+            return set_joint_axis(x, i, kept)
         }
         i = i + 1
     }
@@ -1653,6 +1659,13 @@ fn correct_overlap(automatic: bool, node: i64, x: Fused, y: Fused, common: Fused
     // Information subtraction is not a GLS solve on the three axes.
     // Preserve its status and expose only estimates to subsequent nodes.
     var corrected = set_fused_value(out, cv, true)
+    // The common reading describes the overlap of the two operands.
+    let den = (difference_dot(x,y,x,y,corrected)).hi
+    if den > 0.0 {
+        let z = (x.cv.value-y.cv.value)/sqrt(den)
+        corrected.chi_square = z*z
+        corrected.dof = 1
+    }
     let inherited = fusion_abs(a)*x.solver.value + fusion_abs(b)*y.solver.value + fusion_abs(c)*common.solver.value
     let size = fusion_abs(a*x.cv.value) + fusion_abs(b*y.cv.value) + fusion_abs(c*common.cv.value)
     corrected.solver = RoundingNumber { value: outward(inherited+size*1.49e-8), is_bound: false }
