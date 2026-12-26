@@ -14,3 +14,13 @@ sha256 `688ba178365bdbf7f895d216e9bb97474fc011c74ceecf76bd14cbae42cc7fd4`.
 - Inputs and library outputs will be generated before the table judgment;
   `inputs.tsv` and `outputs.tsv` will therefore exist even if a later qd128
   or verdict check fails.
+
+## Rerun prediction after format correction
+
+The first job completed the numerical run but exposed the documented
+`sci_print` limit: `print_f64_sci` accepts at most 15 significant digits, so
+the first `table.tsv` had `SCI_PRINT_ERROR_BAD_SIG` in its `err` and `eff`
+fields. Before this rerun I predict the same 8,000 cases, qd128 validation,
+summary counters, and verdict bits, with numeric 15-significant-digit `err`
+and `eff` fields and no `SCI_PRINT_ERROR_BAD_SIG` tokens. This is an output
+format correction only; the library and reference arithmetic are unchanged.
