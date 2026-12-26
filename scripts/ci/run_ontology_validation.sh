@@ -119,6 +119,7 @@ EOF
     fi
     rm -rf "$seq_probe_dir"
 
+    python3 "$ROOT_DIR/scripts/ci/test_ontology_cli_inventory.py"
     local gate script
     for gate in "${ONTOLOGY_COMPILE_GATES[@]}"; do
         script="$ROOT_DIR/scripts/ci/$gate"

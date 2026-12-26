@@ -1,0 +1,1 @@
+CI now rejects missing, duplicated or changed ontology CLI smoke cases even when the CLI is unavailable. The existing exception applies only to the exact missing entry point and reports the cases as not run.
