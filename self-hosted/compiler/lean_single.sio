@@ -22958,6 +22958,26 @@ fn compile_hessian_query_x86(named_source: bool) with IO, Mut, Panic, Div {
     EXPR_HSHADOW_77 = -1
 }
 
+// A recursive transformation of the caller's measurements returns
+// derivatives relative to the original inputs. Contract those once at
+// the query. For a fresh draw or loop accumulation the stored variance
+// also includes independent observations outside the last iteration.
+fn recursive_transfer(t: i64) -> bool with Mut, Panic {
+    if TK[t as usize] != 3 || TK[(t+1) as usize] != 6 { return false }
+    let fi = fn_find(TS[t as usize],TE[t as usize])
+    if fi < 0 { return false }
+    var p = FN_BODY_OPEN[fi as usize]+1
+    var recursive = false
+    while p > 0 && p < FN_BODY_CLOSE[fi as usize] {
+        if TK[(p+1) as usize] == 6 {
+            if token_is_ident_text(p,"measure") { return false }
+            if tok_text_same(p,t) { recursive = true }
+        }
+        p = p+1
+    }
+    recursive
+}
+
 fn compile_primary() with IO, Mut, Panic, Div {
     // Synthetic RHS grouping for stable compound stores: x = x op (rhs).
     if TK[EP as usize] == 899 {
@@ -25262,6 +25282,7 @@ fn compile_primary() with IO, Mut, Panic, Div {
                 // Returns the GUM variance tracked for x via the β⁴ shadow buffer.
                 EP = EP + 1  // skip (
                 EXPR_VSHADOW = -1
+                let b4_call = EP
                 var b4_arg_vi: i64 = -1
                 // #2776 (from #1535): the variable's own shadow stands for the
                 // argument only when the argument IS that variable. For
@@ -25279,7 +25300,9 @@ fn compile_primary() with IO, Mut, Panic, Div {
                     b4_vshadow = VAR_VSHADOW[b4_arg_vi as usize]
                 }
                 if b4_vshadow >= 0 {
-                    if EXPR_SSHADOW >= 0 && ((KNOW_FSH != 0 && RHO_COUNT > 0) || (EXPR_PARAM_USED == 0 && CHANNEL_INPUT_VAR_SLOT[0] >= 0 && H_XCALL == 0)) {
+                    let propagated = H_XCALL == 0 && EXPR_PARAM_USED == 0 && CHANNEL_INPUT_VAR_SLOT[0] >= 0
+                        && recursive_transfer(b4_call) && epi_call_close(b4_call) == EP-2
+                    if EXPR_SSHADOW >= 0 && ((KNOW_FSH != 0 && RHO_COUNT > 0) || propagated) {
                         let sx = sx_snap()
                         b4_vshadow = emit_fo_cov_slot_x86(-1, -1,
                             EXPR_SSHADOW, EXPR_SSHADOW_1, EXPR_SSHADOW_2, EXPR_SSHADOW_3, EXPR_SSHADOW_4, EXPR_SSHADOW_5, EXPR_SSHADOW_6, EXPR_SSHADOW_7,
@@ -28581,7 +28604,9 @@ fn compile_primary() with IO, Mut, Panic, Div {
             let sh = gl_name_hash(ns, ne)
             let si = st_find(sh)
             if si >= 0 {
-                if st_private_access_denied(si, name_tok) {
+                // The identifier can be a synthetic specialization name.
+                // The opening brace still belongs to the constructing module.
+                if st_private_access_denied(si, EP) {
                     tc_error_hard(name_tok, "private struct literal")
                 }
                 EP = EP + 1  // skip {
@@ -42613,6 +42638,9 @@ fn mono_struct_literal(t: i64, g: i64) -> i64 with Mut, Panic {
     if TK[tp as usize] == 41 && TK[value as usize] == 41 { tp = tp + 1; value = value + 1 }
     if !span_name_eq(TS[tp as usize], TE[tp as usize], GEN_ST_TP_S[g as usize], GEN_ST_TP_E[g as usize]) { return -1 }
     let k = TK[value as usize]
+    if k == 3 && TK[(value+1) as usize] == 8 {
+        return mono_register_struct(g, TS[value as usize], TE[value as usize])
+    }
     if k == 53 { return mono_register_struct(g, INF_F64_S, INF_F64_E) }
     if k == 4 { return mono_register_struct(g, INF_I64_S, INF_I64_E) }
     if k == 35 || k == 36 { return mono_register_struct(g, INF_BOOL_S, INF_BOOL_E) }
@@ -43210,6 +43238,18 @@ fn mono_pass() with IO, Mut, Panic, Div {
                         ST_PUBLIC[rsi as usize] = ris_public
                         ST_DECL_NS[rsi as usize] = rsn_ns
                         ST_DECL_NE[rsi as usize] = rsn_ne
+                        // Generated names live at the end of the source buffer.
+                        // Visibility follows the actual generic declaration.
+                        var inst: i64 = 0
+                        while inst < MONO_COUNT {
+                            if MONO_IS_ST[inst as usize] == 1 && MAN_BUF_S[inst as usize] == rsn_ns {
+                                let gen = MONO_GEN[inst as usize]
+                                ST_DECL_NS[rsi as usize] = GEN_ST_NS[gen as usize]
+                                ST_DECL_NE[rsi as usize] = GEN_ST_NE[gen as usize]
+                                break
+                            }
+                            inst = inst+1
+                        }
                         p = p + 1
                         if TK[p as usize] == 23 { p = p + 1; while TK[p as usize] != 9 && TK[p as usize] != 0 { p = p + 1 }; if TK[p as usize] == 9 { p = p + 1 }; ST[(rbase + 1) as usize] = 0; ST_COUNT = ST_COUNT + 1; continue }
                         if TK[p as usize] == 8 { p = p + 1 }
@@ -43671,9 +43711,9 @@ fn compile_all() -> i64 with IO, Mut, Panic, Div {
     LOGN_ACTIVE = if H_XCALL != 0 && has_call_token("exp") { 1 } else { 0 }
     SX_XCALL = if FSH_ACTIVE != 0 && sx_scan_many_measures() { 1 } else { 0 }
     sx_plan()
-    // Field shadows store eight inline channels and 24 extended ones.
-    // Wider scalar measurements retain their full channel table.
-    KNOW_FSH = if TARGET_ARCH == 0 && FSH_ACTIVE != 0 && ((SX_FIRST <= 24 && has_call_token("variance_of")) || has_call_token("covariance_of") || has_call_token("observe") || has_call_token("correlate")) { 1 } else { 0 }
+    // A fresh Knowledge returned by a function carries its own variance.
+    // Only cross-source queries also require field sensitivity channels.
+    KNOW_FSH = if TARGET_ARCH == 0 && FSH_ACTIVE != 0 && (has_call_token("covariance_of") || has_call_token("observe") || has_call_token("correlate")) { 1 } else { 0 }
     // #2776: variance_of needs the first-order channels across calls too --
     // without them `mid(x) * mid(x)` multiplied two values the caller could not
     // tell were the same quantity, and lost the correlation (var 2.0, not 4.0).
