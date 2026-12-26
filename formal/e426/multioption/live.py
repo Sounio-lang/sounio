@@ -22,7 +22,7 @@ def record(log, tag, limit):
 def capture(path):
     # The reference projection always comes from the source under test.
     # Obtain the claimed packet and verdict again via the original interface.
-    source = path.read_bytes()
+    source = Path(path).read_bytes()
     runs = []
     for flag in ("--emit-op2-ast", "--emit-e426-returns"):
         run = subprocess.run([os.environ["SOUC_BIN"], "--check", path, flag],
@@ -34,7 +34,7 @@ def capture(path):
         if (run.returncode not in (0, 1) or errors != (["E091"] if bad else [])
                 or ("check: OK" in log) != (not bad)
                 or bad and "through an optional result" not in log
-                or path.read_bytes() != source):
+                or Path(path).read_bytes() != source):
             raise RuntimeError(f"inconsistent check of {path}\n{log}")
         runs.append((record(log, "E426OP2", 4096), bad))
         if flag == "--emit-op2-ast":
@@ -68,13 +68,13 @@ def unit(key, data):
 
 
 def generate(directory, source=None):
-    rows = {"input": capture(source)} if source else {
+    rows = {"input": capture(source)} if source is not None else {
         p.stem: capture(p) for p in sorted(PANEL.glob("*.sio"))
     }
     lines = ["import Live", "set_option maxRecDepth 32768", "set_option maxHeartbeats 16000000"]
     for key, data in rows.items():
         lines.extend(unit(key, data))
-    if not source:
+    if source is None:
         if (len(rows), len({v[3] for v in rows.values()}),
                 sum(v[2] == "true" for v in rows.values())) != (55, 50, 11):
             raise ValueError("incomplete panel")
@@ -101,4 +101,4 @@ def generate(directory, source=None):
 
 
 if __name__ == "__main__":
-    generate(Path(sys.argv[1]), Path(sys.argv[2]) if len(sys.argv) == 3 else None)
+    generate(Path(sys.argv[1]), sys.argv[2] if len(sys.argv) == 3 else None)

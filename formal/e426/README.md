@@ -21,7 +21,10 @@ Lean module containing the input digest, decimal streams and proofs.
 Verify regenerates that module and requires byte equality before checking
 the regenerated module. It never executes a supplied file. Editing even a
 comment in the entry file changes the digest. The digest identifies only
-that file. Imported dependencies are reloaded during each check.
+that file. Imported dependencies are reloaded during each check. The source
+spelling and working directory are preserved for imports. With SOUC_BIN
+set, run `bash formal/e426/runtimeop/test_live.sh` for symlink, working
+directory and modified-certificate regressions.
 
 The driver requires exactly one supported client, one complete packet and
 either success or the single corresponding E091. A verified rejection is
