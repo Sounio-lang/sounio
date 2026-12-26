@@ -8,6 +8,14 @@ from engine_parity_compare import FAILURES, compare, partition
 
 
 class ParityComparison(unittest.TestCase):
+    def test_bootstrap_uses_the_same_binary128_parser(self):
+        root = Path(__file__).resolve().parents[2] / "self-hosted"
+        parser = (root / "parser/f128_literal.sio").read_text()
+        body = parser[parser.index("pub struct F128Lit {"):]
+        expected = body.replace("pub ", "").replace("cursor_source_byte(", "quad_byte(")
+        bootstrap = (root / "compiler/lean_single.sio").read_text()
+        self.assertEqual(bootstrap.count(expected), 1)
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
