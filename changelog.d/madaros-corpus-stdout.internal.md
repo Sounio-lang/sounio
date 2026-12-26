@@ -1,0 +1,1 @@
+The Madaros corpus now checks every `expect-stdout` and `expect-stdout-contains` literal substring against program stdout after a successful run. Previously it checked only the first `expect-stdout` marker.
