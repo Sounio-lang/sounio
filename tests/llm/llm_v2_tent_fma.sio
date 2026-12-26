@@ -278,8 +278,9 @@ fn launch(s: &CudaDriverSession, kernel: i64, dev: i64, host: i64, first: i64,
     after - before
 }
 
-// Fixture-only integer oracle. Round to nearest even at the binary32
-// spacing, including the subnormal grid, before applying result FTZ.
+// Fixture-only integer oracle for rn.ftz. Below N the adjacent
+// precision-24 value is N minus half a subnormal ulp. A tie at
+// N minus a quarter ulp rounds to N. Smaller magnitudes flush.
 fn magnitude(word: i64) -> i64 {
     let exponent = (word >> 23) & 255
     if exponent == 0 { return 0 }
@@ -300,6 +301,10 @@ fn signed_zero(sum: i64) -> i64 {
 
 fn rounded_ftz(sum: i64) -> i64 {
     let mag = exact_abs(sum)
+    if mag < 0x400000000000 {
+        let word = if mag >= 0x3fffffe00000 { 0x00800000 } else { 0 }
+        return signed_zero(sum) | word
+    }
     var shift: i64 = 23
     while (mag >> shift) >= 0x1000000 { shift = shift + 1 }
     var q = mag >> shift
@@ -335,8 +340,7 @@ fn matches(addr: i64, r: Record) -> bool {
 }
 
 fn fixture(s: &CudaDriverSession, kernel: i64, dev: i64, host: i64, enabled: i64,
-           x: i64, b: i64, steps: i64, expected_y: i64, expected_sep: i64) -> bool with IO, Alloc, Mut {
-    let ma: i64 = 0xbfa00000
+           x: i64, ma: i64, b: i64, steps: i64, expected_y: i64, expected_sep: i64) -> bool with IO, Alloc, Mut {
     if launch(s, kernel, dev, host, steps, x, ma, b, enabled) < 0 { return false }
     let meta = host + 2097152
     print("FIXTURE steps=")
@@ -387,16 +391,17 @@ fn fixture(s: &CudaDriverSession, kernel: i64, dev: i64, host: i64, enabled: i64
 
 fn workload(s: &CudaDriverSession, kernel: i64, dev: i64, host: i64) -> bool with IO, Alloc, Mut, Div, Panic {
     let enabled = if hal_getenv_ptr("TENT_DISABLE_DETECTOR") == 0 { 1 } else { 0 }
-    // Exact residuals in subnormal ulps: N-1/4, -N+1/2, +N, -N,
-    // N+1/4, and N+2. The short fixture repeats the first triple's
-    // drive, carrying and validating each history through eight steps.
-    if !fixture(s, kernel, dev, host, enabled, 0x00800005, 0x01100003, 1, 0x00800000, 1)
-        || !fixture(s, kernel, dev, host, enabled, 0x01000001, 0x00c00003, 1, 0x80800000, 1)
-        || !fixture(s, kernel, dev, host, enabled, 0x00800000, 0x01100000, 1, 0x00800000, 0)
-        || !fixture(s, kernel, dev, host, enabled, 0x01000000, 0x00c00000, 1, 0x80800000, 0)
-        || !fixture(s, kernel, dev, host, enabled, 0x00800003, 0x01100002, 1, 0x00800000, 0)
-        || !fixture(s, kernel, dev, host, enabled, 0x00800000, 0x01100001, 1, 0x00800002, 0)
-        || !fixture(s, kernel, dev, host, enabled, 0x00800005, 0x01100003, 8, 0x00800000, 1) {
+    // Distances below N: 1/4 on the positive rounding tie and 1/8
+    // for the negative interior, followed by exact and above-N cases.
+    // The two half-ulp cases flush with their respective signs.
+        || !fixture(s, kernel, dev, host, enabled, 0x01000001, 0xbfb80000, 0x00f00003, 1, 0x80800000, 1)
+        || !fixture(s, kernel, dev, host, enabled, 0x00800000, 0xbfa00000, 0x01100000, 1, 0x00800000, 0)
+        || !fixture(s, kernel, dev, host, enabled, 0x01000000, 0xbfa00000, 0x00c00000, 1, 0x80800000, 0)
+        || !fixture(s, kernel, dev, host, enabled, 0x00800003, 0xbfa00000, 0x01100002, 1, 0x00800000, 0)
+        || !fixture(s, kernel, dev, host, enabled, 0x00800000, 0xbfa00000, 0x01100001, 1, 0x00800002, 0)
+        || !fixture(s, kernel, dev, host, enabled, 0x00800002, 0xbfa00000, 0x01100001, 1, 0, 0)
+        || !fixture(s, kernel, dev, host, enabled, 0x01000001, 0xbfa00000, 0x00c00003, 1, 0x80000000, 0)
+        || !fixture(s, kernel, dev, host, enabled, 0x00800005, 0xbfa00000, 0x01100003, 8, 0x00800000, 1) {
         println("TENT_FIXTURE_FAIL")
         return false
     }
