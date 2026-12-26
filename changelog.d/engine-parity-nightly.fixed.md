@@ -1,0 +1,1 @@
+Restore agreement between the Linux x86-64 bootstrap compiler and Madaros for imported globals, tuple and array values, uncertainty propagation, exact reductions and reversible schedules. The nightly gate now checks every selected program and only retires verified agreements from its reference.

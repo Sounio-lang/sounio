@@ -7,13 +7,8 @@
 # Default OUTPUT_PATH: bin/madaros
 #
 # The build derives a *source-tracking* seed from the current lean_single.sio
-# before compiling main.sio. The checked-in bin/souc-lean-single-x86_64 seed lags
-# the source (it predates the #719 arena/vmem fixes: the 16MB resolve_imports SRC
-# guard and __arena_*/__pool_* intrinsics) and fails main.sio at the import wall
-# ("import too large for SRC buffer: patterns.sio"). Rather than freeze a new seed
-# binary (bootstrap-chain provenance rot is tracked separately in #725), we compile
-# the current lean_single.sio with a committed bootstrap ELF to obtain a fresh seed
-# that carries the current source's features, then compile main.sio with THAT seed.
+# before compiling main.sio. Rebuild from source even when the committed
+# fixed-point seed is current, so local compiler edits are always included.
 # Because these compiles are CPU-heavy, the script serializes through
 # scripts/dev/souc-build-lock.sh so multiple agents do not stampede the workspace pod.
 #
@@ -61,15 +56,15 @@ relax_bootstrap_vmem_limit
 
 # Resolve the bootstrap ELF used to derive the source-tracking seed. It MUST be an
 # ELF — never the bin/souc wrapper (a #!-script that now routes to Madaros); the
-# `#!` guard skips any wrapper. bin/souc-linux-x86_64 is preferred over the older
-# bin/souc-lean-single-x86_64 seed because it tracks the current lean_single.sio
-# source (it can compile it), whereas the committed lean_single seed lags (#725).
+# `#!` guard skips any wrapper. Prefer the same raw fixed-point seed as
+# lean_single_fixed_point_gate.sh. The historical distribution ELF faults
+# when compiling lean_single with the shared EL classifier.
 # An explicitly-provided SOUC_BIN/SOUNIO_SOUC_BIN wins (e.g. a fresh gen3.elf from
 # `make build`).
 resolve_bootstrap_elf() {
     local cand
     for cand in "${SOUC_BIN:-}" "${SOUNIO_SOUC_BIN:-}" \
-                "$ROOT_DIR/bin/souc-linux-x86_64" "$ROOT_DIR/bin/souc-lean-single-x86_64" \
+                "$ROOT_DIR/bin/souc-lean-single-x86_64" "$ROOT_DIR/bin/souc-linux-x86_64" \
                 "$ROOT_DIR/bin/souc"; do
         if [[ -n "$cand" && -x "$cand" && "$(head -c2 "$cand" 2>/dev/null)" != '#!' ]]; then
             echo "$cand"
@@ -77,7 +72,7 @@ resolve_bootstrap_elf() {
         fi
     done
     echo "error: build_modular_madaros: no bootstrap ELF found" >&2
-    echo "  tried (ELF only): SOUC_BIN, SOUNIO_SOUC_BIN, $ROOT_DIR/bin/souc-linux-x86_64, $ROOT_DIR/bin/souc-lean-single-x86_64, $ROOT_DIR/bin/souc" >&2
+    echo "  tried (ELF only): SOUC_BIN, SOUNIO_SOUC_BIN, $ROOT_DIR/bin/souc-lean-single-x86_64, $ROOT_DIR/bin/souc-linux-x86_64, $ROOT_DIR/bin/souc" >&2
     return 1
 }
 
@@ -137,7 +132,7 @@ else
     fi
     TMP_SEED_DIR="$(mktemp -d "${TMPDIR:-/tmp}/madaros-seed.XXXXXX")"
     SEED="$TMP_SEED_DIR/gen_seed.elf"
-    echo "→ deriving source-tracking seed from lean_single.sio (committed seed lags; see #725)"
+    echo "→ deriving source-tracking seed from lean_single.sio"
     echo "  bootstrap ELF: $BOOTSTRAP_ELF"
     echo "  lean src:      $LEAN_SRC"
     echo "  gen seed:      $SEED"

@@ -38,7 +38,7 @@ fail() { echo "[madaros-packed-bytes] FAIL: $*" >&2; exit 1; }
 
 build() {
   local src="$1" out="$2"
-  ( ulimit -s 1572864 2>/dev/null || true; "$MADAROS" build "$src" "$out" ) >"$out.log" 2>&1 \
+  ( ulimit -s 1572864 2>/dev/null || true; "$MADAROS" build "$src" -o "$out" ) >"$out.log" 2>&1 \
     || { tail -n 20 "$out.log" >&2; fail "build failed: $src"; }
   chmod +x "$out"
 }
