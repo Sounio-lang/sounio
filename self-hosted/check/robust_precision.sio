@@ -1,5 +1,5 @@
 // Robust quadratic precision on normalized source coordinates.
-// Input and output vectors are compiler arena handles. No syntax or
+// Input and output vectors are caller-owned vector handles. No syntax or
 // trace state is required by this module. All errors precede output.
 pub fn rp_vector(n: i64) -> i64 with Mut, Alloc, Panic {
     if n < 0 || n > 268435454 { panic("numerical vector exceeds allocator range") }
@@ -104,6 +104,7 @@ pub struct RobustInput {
 
 struct RobustPlan {
     chosen: i64, nominal: i64, gradient: i64, active: i64,
+    point: i64, suffix: i64, prefix: i64,
     curve: i64, absolute: i64, variance: i64,
 }
 
@@ -256,14 +257,14 @@ fn robust_enclosure(plan: *mut RobustPlan, t: *mut RobustInput, upper: bool) -> 
 // Descending lexicographic traversal. Keep the first minimizer.
 // At each prefix, bisect against remaining floors for feasibility
 // and bound the cheapest suffix by charging each remaining cap.
-fn robust_search(t: *mut RobustInput, plan: *mut RobustPlan) -> i64 with Mut, Panic, Alloc, Div {
+fn robust_search(t: *mut RobustInput, plan: *mut RobustPlan) -> i64 with Mut, Panic, Div {
     let floors = (*t).floors
     let caps = (*t).caps
     let prices = (*t).prices
     let n = rp_width(floors)
-    let point = rp_vector(n)
-    let suffix = rp_vector(n+1)
-    let prefix = rp_vector(n+1)
+    let point = (*plan).point
+    let suffix = (*plan).suffix
+    let prefix = (*plan).prefix
     rp_set_word(prefix,0,0)
     rp_set_word(suffix,n as usize,0)
     var k = n
@@ -371,20 +372,38 @@ pub fn robust_solve(t: *mut RobustInput, output: i64) -> i64 with Mut, Panic, Di
         }
         k = k+1
     }
-    let plan = heap_alloc(56) as *mut RobustPlan
-    if (plan as i64) == 0 { panic("robust plan allocation failed") }
-    (*plan).chosen = rp_vector(n)
-    (*plan).nominal = rp_vector(n)
-    (*plan).gradient = rp_vector(n)
-    (*plan).active = rp_vector(n)
-    (*plan).curve = 0
-    (*plan).variance = 0
-    (*plan).absolute = 0
+    // Five n-vectors and two (n+1)-vectors, each with one length word.
+    // Nothing in the private workspace escapes, including on 450/451.
+    let stride = 8*(n+1)
+    let base = heap_alloc(7*stride+16) as i64
+    if base == 0 { panic("robust plan allocation failed") }
+    var scratch = RobustPlan {
+        chosen: rp_slice(base,n), nominal: rp_slice(base+stride,n),
+        gradient: rp_slice(base+2*stride,n), active: rp_slice(base+3*stride,n),
+        point: rp_slice(base+4*stride,n), suffix: rp_slice(base+5*stride,n+1),
+        prefix: rp_slice(base+6*stride+8,n+1), curve: 0, variance: 0, absolute: 0,
+    }
+    let status = robust_run(t,output,monotone,&!scratch as *mut RobustPlan)
+    heap_free(base as *mut u8)
+    status
+}
+
+// Each scratch vector is written before reading. Only the enclosing
+// allocation is passed to heap_free.
+fn rp_slice(base: i64, n: i64) -> i64 with Mut {
+    let ptr = base as *mut i64
+    *ptr = n
+    base
+}
+
+fn robust_run(t: *mut RobustInput, output: i64, monotone: bool, plan: *mut RobustPlan) -> i64 with Mut, Panic, Div {
+    let caps = (*t).caps
+    let n = rp_width(caps)
     // Use a local copy of the handles to preserve caller-owned bounds.
     var local = *t
     if monotone { local.lower = local.upper }
     let model = &!local as *mut RobustInput
-    k = 0
+    var k: i64 = 0
     while k < n {
         rp_set_word((*plan).nominal,k as usize,rp_word(local.lower,k as usize))
         k = k+1
