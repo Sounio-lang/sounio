@@ -1909,6 +1909,9 @@ fn epi40_summary_reset() with Mut {
 struct Op2State {
     modules: [bool; 256],
     emit: bool,
+    export_ast: bool,
+    syntax: [i64; 16384],
+    used: i64,
     active: bool,
     hits: i64,
     site: Span,
@@ -1938,8 +1941,37 @@ pub fn checker_op2_needs_body(module_id: i64) -> bool with Mut, Panic, Div {
     return OP2.modules[module_id as usize]
 }
 
-pub fn checker_emit_op2(on: bool) with Mut {
-    OP2.emit = on
+pub fn checker_emit_op2(on: bool, ast: bool) with Mut {
+    OP2.emit = on || ast
+    OP2.export_ast = ast
+}
+
+// Versioned input to formal/e426/multioption/Live.lean. Only syntax and
+// resolution facts go here. In particular, no binding indices, guard keys,
+// reachability bits, owner classifications or verdicts come from the wire.
+fn op2_ast(v: i64) with Mut, Panic, Div {
+    if !OP2.export_ast { return }
+    if OP2.used < 16384 { OP2.syntax[OP2.used as usize] = v }
+    OP2.used = OP2.used + 1
+}
+
+fn op2_ast_name(n: Name) with Mut, Panic, Div {
+    if !OP2.export_ast { return }
+    op2_ast(n.len)
+    var i = 0
+    while i < n.len {
+        op2_ast((n.buf[i as usize] as i64 + 256) % 256)
+        i = i + 1
+    }
+}
+
+fn op2_ast_access(e: &Expr) with Mut, Panic, Div {
+    if !OP2.export_ast { return }
+    match (*e).left {
+        Some(base) => op2_ast_name((*base).name),
+        None => { OP2.used = 16385 }
+    }
+    op2_ast_name((*e).name)
 }
 
 fn op2_returns(fd: &FnDef) -> bool with Mut, Panic, Div, Alloc, IO {
@@ -1994,6 +2026,7 @@ fn op2_copy(c: *mut Checker, e: &Expr) -> bool with Mut, Panic, Div, Alloc, IO {
     let idx = struct_table_find((*c).structs, OP2.record)
     if idx < 0 { return false }
     var decls = struct_table_get((*c).structs, idx).fields
+    op2_ast_name(checker_copy_string_list_tail_to_name((*e).path.segments))
     var fs = (*e).fields
     while true {
         match fs {
@@ -2008,10 +2041,13 @@ fn op2_copy(c: *mut Checker, e: &Expr) -> bool with Mut, Panic, Div, Alloc, IO {
                     }
                 }
                 if !op2_access(&(*f).head.value, OP2.names[0]) || !name_eq(n, (*f).head.value.name) { return false }
+                op2_ast_name(n)
+                op2_ast_access(&(*f).head.value)
                 fs = (*f).tail
             }
         }
     }
+    op2_ast(0)
     match decls { Some(_) => return false, None => return true }
 }
 
@@ -2044,6 +2080,10 @@ fn op2_decl(fd: &FnDef, id: i64) -> bool with Mut, Panic, Div, Alloc, IO {
     if id < 0 || (*fd).is_kernel || (*fd).is_extern || !op2_returns(fd) { return false }
     match (*fd).effects { Some(_) => return false, None => {} }
     match (*fd).type_params { Some(_) => return false, None => {} }
+    op2_ast(id)
+    op2_ast((*fd).span.start)
+    op2_ast((*fd).span.end)
+    op2_ast_name((*fd).name)
     op2_word(id)
     op2_word((*fd).span.start)
     op2_word((*fd).span.end)
@@ -2064,18 +2104,23 @@ fn op2_decl(fd: &FnDef, id: i64) -> bool with Mut, Panic, Div, Alloc, IO {
                 } else if !name_eq(ty, OP2.record) { return false }
                 OP2.names[j as usize] = n
                 OP2.count = j + 1
+                op2_ast_name(n)
+                op2_ast_name(ty)
                 op2_name(n)
                 ps = (*p).tail
             }
         }
     }
     op2_word(0)
+    op2_ast(0)
     return OP2.count > 0
 }
 
 fn op2_actuals(e: &Expr, tmp: Name) -> bool with Mut, Panic, Div, Alloc, IO {
     op2_word((*e).span.start)
     op2_word((*e).span.end)
+    op2_ast((*e).span.start)
+    op2_ast((*e).span.end)
     if OP2.local_copy { op2_name(tmp) } else { op2_word(0) }
     var args = (*e).args
     var j: i64 = 0
@@ -2086,13 +2131,19 @@ fn op2_actuals(e: &Expr, tmp: Name) -> bool with Mut, Panic, Div, Alloc, IO {
                 if j >= 8 || (*a).label.len != 0 { return false }
                 var k: i64 = 0
                 if (*a).head.kind == ExprKind::ExprIdent {
+                    op2_ast_name((*a).head.name)
+                    op2_ast(0)
                     k = op2_find((*a).head.name)
                     if k == 0 { return false }
                 } else {
                     if !OP2.local_copy || (*a).head.kind != ExprKind::ExprUnary || (*a).head.un_op != UnaryOp::OpRef { return false }
                     match (*a).head.left {
                         None => return false,
-                        Some(v) => { if !op2_id(&(*v), tmp) { return false } }
+                        Some(v) => {
+                            if !op2_id(&(*v), tmp) { return false }
+                            op2_ast_name((*v).name)
+                            op2_ast(1)
+                        }
                     }
                 }
                 op2_word(k)
@@ -2102,6 +2153,7 @@ fn op2_actuals(e: &Expr, tmp: Name) -> bool with Mut, Panic, Div, Alloc, IO {
             }
         }
     }
+    op2_ast(0)
     OP2.argc = j
     return j > 0
 }
@@ -2136,7 +2188,11 @@ fn op2_field(c: *mut Checker, v: &Expr, test: bool) -> i64 with Mut, Panic, Div,
 }
 
 fn op2_payload(c: *mut Checker, v: &Expr) -> i64 with Mut, Panic, Div, Alloc, IO {
-    if (*v).kind != ExprKind::ExprIdent { return op2_field(c, v, false) }
+    if (*v).kind != ExprKind::ExprIdent {
+        op2_ast(2)
+        op2_ast_access(v)
+        return op2_field(c, v, false)
+    }
     let n = (*v).name
     if op2_find(n) != 0 || ast_global_decl_count(n) != 1 || !ast_is_global_const_name(n) { return 0 - 1 }
     // Read the declaration recorded by the parser, including inferred
@@ -2149,6 +2205,8 @@ fn op2_payload(c: *mut Checker, v: &Expr) -> i64 with Mut, Panic, Div, Alloc, IO
     }
     if i == GLOBAL_CONST_NAME_COUNT { return 0 - 1 }
     if GLOBAL_CONST_WORD_TYPE[i as usize] != ast_name_hash(make_name("i64")) { return 0 - 1 }
+    op2_ast(1)
+    op2_ast_name(n)
     op2_word(9)
     op2_name(n)
     return 9
@@ -2182,8 +2240,10 @@ fn op2_exit(c: *mut Checker, e: &Expr, early: bool, hit: bool) -> bool with Mut,
     if early { return false }
 
     op2_word((*e).span.start)
+    op2_ast((*e).span.start)
     var escapes = false
     if (*e).kind == ExprKind::ExprIdent && name_eq_lit((*e).name, "None") {
+        op2_ast(0)
         op2_word(0)
     } else {
         if (*e).kind != ExprKind::ExprCall { return false }
@@ -2242,6 +2302,7 @@ fn op2_branch(c: *mut Checker, e: &Expr, early: bool) -> bool with Mut, Panic, D
     }
     if (*e).kind != ExprKind::ExprIf {
         op2_word(0)
+        op2_ast(0)
         return !early && op2_exit(c, e, false, true)
     }
     if OP2.tested >= 32 { return false }
@@ -2257,6 +2318,7 @@ fn op2_branch(c: *mut Checker, e: &Expr, early: bool) -> bool with Mut, Panic, D
             match (*g).left {
                 None => return false,
                 Some(v) => {
+                    op2_ast_access(&(*v))
                     key = op2_field(c, &(*v), true)
                     if key <= 0 { return false }
                 }
@@ -2282,6 +2344,7 @@ fn op2_branch(c: *mut Checker, e: &Expr, early: bool) -> bool with Mut, Panic, D
             if (*r).kind == ExprKind::ExprIf { return op2_branch(c, &(*r), false) }
             if (*r).kind != ExprKind::ExprBlock { return false }
             op2_word(0)
+            op2_ast(0)
             match (*r).block {
                 None => return false,
                 Some(b) => return op2_arm(c, &(*b), false, true),
@@ -2331,7 +2394,15 @@ fn op2_call(c: *mut Checker, e: &Expr, actual: Name) -> bool with Mut, Panic, Di
     if sig.defining_module_id != (*c).current_module_id { return false }
     match (*e).left {
         None => return false,
-        Some(f) => { if !op2_id(&(*f), sig.name) { return false } }
+        Some(f) => {
+            if !op2_id(&(*f), sig.name) { return false }
+            if !OP2.local_copy { op2_ast(0) }
+            op2_ast(sid)
+            op2_ast(sig.defining_module_id + 1)
+            op2_ast(OP2.site.start)
+            op2_ast(OP2.site.end)
+            op2_ast_name((*f).name)
+        }
     }
 
     if !op2_actuals(e, actual) { return false }
@@ -2340,7 +2411,7 @@ fn op2_call(c: *mut Checker, e: &Expr, actual: Name) -> bool with Mut, Panic, Di
         match ds {
             None => return false,
             Some(d) => {
-                if (*d).sig_id == sid && name_eq((*d).def.name, sig.name) { return op2_selector(c, &(*d).def, sid) }
+                if (*d).sig_id == sid && name_eq((*d).def.name, sig.name) { return op2_selector(c, &(*d).def, (*d).sig_id) }
                 ds = (*d).next
             }
         }
@@ -2349,6 +2420,9 @@ fn op2_call(c: *mut Checker, e: &Expr, actual: Name) -> bool with Mut, Panic, Di
 }
 
 fn op2_client(c: *mut Checker, fd: &FnDef) -> bool with Mut, Panic, Div, Alloc, IO {
+    OP2.used = 0
+    op2_ast(1)
+    op2_ast((*c).current_module_id + 1)
     OP2.len = 0
     OP2.tested = 0
     OP2.bad = false
@@ -2356,17 +2430,20 @@ fn op2_client(c: *mut Checker, fd: &FnDef) -> bool with Mut, Panic, Div, Alloc, 
     if OP2.hits != 1 || !op2_decl(fd, (*c).current_sig_id) { return false }
     let idx = struct_table_find((*c).structs, OP2.record)
     if idx < 0 { return false }
+    op2_ast_name(OP2.record)
     var fields = struct_table_get((*c).structs, idx).fields
     while true {
         match fields {
             None => break,
             Some(f) => {
                 if (*f).head.ty.kind != TypeKind::TyI64 { return false }
+                op2_ast_name((*f).head.name)
                 if field_info_list_has((*f).tail, (*f).head.name) { return false }
                 fields = (*f).tail
             }
         }
     }
+    op2_ast(0)
     var actual = OP2.names[0]
     var cur = (*fd).body.stmts
     match cur {
@@ -2374,6 +2451,7 @@ fn op2_client(c: *mut Checker, fd: &FnDef) -> bool with Mut, Panic, Div, Alloc, 
         Some(s) => {
             if (*s).head.kind == StmtKind::StmtLet {
                 actual = (*s).head.name
+                op2_ast_name(actual)
                 if op2_find(actual) != 0 { return false }
                 if actual.len == 0 { return false }
                 match (*s).head.expr {
@@ -2402,6 +2480,17 @@ fn op2_client(c: *mut Checker, fd: &FnDef) -> bool with Mut, Panic, Div, Alloc, 
     // Keep the rejection even if the packet would overflow or the selector
     // is declared later than the client (outside MO.resolve's source order).
     if OP2.emit && OP2.len <= 4096 && OP2.selector_end <= (*fd).span.end {
+        if OP2.export_ast {
+            if OP2.used > 16384 { return true }
+            print("E426AST")
+            var j = 0
+            while j < OP2.used {
+                print(" ")
+                print_int(OP2.syntax[j as usize])
+                j = j + 1
+            }
+            println("")
+        }
         print("E426OP2")
         var i: i64 = 0
         while i < OP2.len {
