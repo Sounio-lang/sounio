@@ -2976,6 +2976,8 @@ pub fn checker_init_in_place(raw: *mut Checker) with Mut, Panic, Div, Alloc {
     (*raw).current_sig_id = 0 - 1
     (*raw).current_sig_name = empty_name()
     (*raw).in_closure_body = false
+    (*raw).open_prefixes = 0
+    (*raw).history_defs = None
     (*raw).multitest_count = 0
     (*raw).multitest_corrected = false
     (*raw).last_literal_int = 0
@@ -10579,6 +10581,19 @@ fn history_expr(c: *mut Checker, scope: &HistoryScope, e: &Expr, depth: i64) -> 
     if (*e).kind != ExprKind::ExprCall { return 0 }
     let f = expr_opt_get((*e).left)
     if (f as i64) == 0 || (*f).kind != ExprKind::ExprIdent { return 0 }
+    // Lowering prefers a local callable. Never borrow the global summary
+    // for such a call, including a helper parameter or an earlier local.
+    if (*scope).root && type_env_has_binding(&(*c).env,(*f).name) { return 0 }
+    var local_names = (*scope).locals
+    while true {
+        match local_names {
+            Some(binding) => {
+                if name_eq((*binding).name,(*f).name) { return 0 }
+                local_names = (*binding).tail
+            }
+            None => break
+        }
+    }
     let sig = fn_sig_table_find_prefer_module((*c).fn_sigs,(*f).name,(*scope).module_id)
     if sig < 0 { return 0 }
     var defs = (*c).history_defs
@@ -10677,18 +10692,26 @@ fn history_available(c: *mut Checker, e: &Expr, dst: *mut PrefixBinding, k: i64)
                     (*dst).form = form
                     let p = form as *mut HistoryValue
                     var terms = (*p).terms
+                    var raw_read = false
                     while true {
                         match terms {
                             Some(t) => {
-                                if (*t).x != 0 {
-                                    let src = (*t).x as *mut PrefixBinding
-                                    if (*src).role == 265 { (*dst).derived = true }
+                                var axis: i64 = 0
+                                while axis < 2 {
+                                    let id = if axis == 0 { (*t).x } else { (*t).y }
+                                    if id != 0 {
+                                        let src = id as *mut PrefixBinding
+                                        if (*src).role == 265 { (*dst).derived = true }
+                                        else { raw_read = true }
+                                    }
+                                    axis = axis+1
                                 }
                                 terms = (*t).tail
                             }
                             None => break
                         }
                     }
+                    if raw_read && (*dst).derived { return false }
                 } else if index == 2 && k == 265 {
                     if x.kind != ExprKind::ExprIntLit || x.int_val < 0 || x.int_val > 80000000 { return false }
                     (*dst).rate = x.int_val
@@ -10755,6 +10778,7 @@ fn history_expand(id: i64, n: i64, roots: i64, rows: i64, depth: i64) -> i64 wit
         while true {
             match terms {
                 Some(m) => {
+                    if (*m).coeff == 0 { terms = (*m).tail continue }
                     if (*m).y != 0 { return 0-1 }
                     let src = history_expand((*m).x,n,roots,rows,depth+1)
                     if src < 0 { return 0-1 }
@@ -10868,6 +10892,7 @@ fn history_plan(e: &Expr, dst: *mut PrefixBinding, n: i64, t: *mut RobustInput, 
     while true {
         match terms {
             Some(m) => {
+                if (*m).coeff == 0 { terms = (*m).tail continue }
                 let a = history_expand((*m).x,n,roots,(*t).limits,0)
                 let b = history_expand((*m).y,n,roots,(*t).limits,0)
                 if a < 0 || b < 0 { return 450 }
