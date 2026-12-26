@@ -207,7 +207,7 @@ export const ENGLISH_SEARCH = {
   },
   "/learn/stdlib-reference/": {
     title: "Sounio stdlib reference: core and science modules",
-    description: "API reference for the Sounio standard library modules, including the core modules and the science modules.",
+    description: "Explore the Sounio standard library by module. Look up function signatures, return types and required effects for I/O, math and scientific computing.",
   },
   "/learn/stdlib/": {
     title: "Sounio standard library: imports and API docs",
