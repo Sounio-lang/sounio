@@ -55,6 +55,13 @@ git restore --source=HEAD --worktree -- "${gates[@]}"
 # A partial clone need not have unrelated evidence blobs. Use the gate's
 # own key function to materialize only the file it could consult.
 GEN2_RECEIPT_GATE_SOURCE_ONLY=1 source scripts/ci/gen2_receipt_gate.sh
+# The coverage check reads script bodies with git show. A locally missing
+# blob must not look like a script that names no helpers.
+inputs=$(gen2_input_lines "$tmp" HEAD)
+while IFS= read -r input; do
+  [[ $input == *.sh && $input != param\ * ]] || continue
+  git cat-file -e "HEAD:$input" || unknown "cannot inspect $input for input coverage"
+done <<<"$inputs"
 key=$(inputs_key "$tmp" HEAD)
 base_key=$(inputs_key "$tmp" "$base")
 if [[ $key != "$base_key" ]]; then
@@ -77,7 +84,7 @@ fi
 if ((receipt == 0)); then
   grep -Eq '^GEN2_RECEIPT_GATE_OK: gen2 (inputs key unchanged|fixed-point receipt present and consistent)' receipt.log ||
     unknown "no strict receipt verdict"
-elif ! grep -Eq '^GEN2_RECEIPT_(MISSING|BAD|NOT_FIXPOINT|WRONG_COMMIT) ' receipt.log; then
+elif ! grep -Eq '^GEN2_(INPUTS_UNCOVERED|RECEIPT_(MISSING|BAD|NOT_FIXPOINT|WRONG_COMMIT)) ' receipt.log; then
   unknown "cannot verify receipt; check local history and gate diagnostics"
 fi
 if ((lane || receipt)); then

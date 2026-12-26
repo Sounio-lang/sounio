@@ -44,6 +44,8 @@ hooks. Local edits and untracked receipts do not count.
 - `GEN2_MERGE_LANE_REFUSED`: send the change to the train integrator.
 - `GEN2_RECEIPT_MISSING`: the **combined** inputs need a Slurm receipt,
   even on a train. A bad receipt is a separate error, not a missing one.
+- `GEN2_INPUTS_UNCOVERED`: the input list does not cover the build.
+  Review the reported dependencies before requesting a receipt.
 - Exit 1 means refusal; 2 means indeterminate (for example a conflict,
   missing history or unavailable receipt commit). Resolve the conflict or
   fetch the missing history before checking again.
