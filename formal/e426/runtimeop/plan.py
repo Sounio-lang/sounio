@@ -133,7 +133,7 @@ def emit(r):
 
 
 def lean(rows):
-    yield "import Instances\nimport Witness\nimport Reach\nopen Objects\nset_option maxRecDepth 16384\nset_option maxHeartbeats 8000000"
+    yield "import LiveUnits\nimport Witness\nimport Reach\nopen Objects\nset_option maxRecDepth 16384\nset_option maxHeartbeats 8000000"
     for i, r in enumerate(rows):
         u = "u_" + r["k"]
         j = r["j"]

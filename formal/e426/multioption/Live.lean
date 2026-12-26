@@ -137,5 +137,22 @@ theorem sound (h : verify raw packet bad = true) :
         simp [check,r,h.2]
       exact ⟨x,b,rfl,r,anchor r,h.1,Objects.certified canonical,Objects.safe_iff canonical⟩
 
+-- The same decoded unit is consumed by the object trials and the diagnostic.
+theorem verdict (h : verify raw packet bad = true)
+    (present : (decode raw).isSome) :
+    bad = true ↔ ∃ w, Objects.escapes ((decode raw).get present).unit w := by
+  obtain ⟨x,_,hx,_,_,_,eq,_⟩ := sound h
+  have same : (decode raw).get present = x := Option.some.inj ((Option.some_get present).trans hx)
+  rw [same]
+  exact eq
+
+theorem unique (h : verify raw pkt bad = true) (g : verify raw other alt = true) :
+    pkt = other ∧ bad = alt := by
+  unfold verify at h g
+  split at h <;> simp_all
+  split at h <;> simp_all
+
 #print axioms sound
+#print axioms verdict
+#print axioms unique
 end Live
