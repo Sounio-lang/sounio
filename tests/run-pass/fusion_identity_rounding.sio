@@ -1,7 +1,77 @@
 //@ run-pass
 //@ expect-stdout: FUSION ROUNDING PASS
-use epistemic::correlation::{correlated_independent, correlated_from_source, correlated_uncertainty, correlated_set_residual, scale_correlated}
-use epistemic::fusion_identity::{RoundingNumber, fusion_observation, fuse_seq, fuse_joint2, fusion_type_b}
+use epistemic::correlation::{combine_correlated, correlated_independent, correlated_from_source, correlated_uncertainty, correlated_set_residual, scale_correlated}
+use epistemic::fusion_identity::{Fused, fuse_joint3, RoundingNumber, fusion_observation, fuse_seq, fuse_joint2, fusion_type_b}
+
+// Exact positive normal fixtures, all below 2^52. Stage2 lacks bits_to_f64.
+fn fixture(bits: i64) -> f64 with Mut, Div, Panic {
+    let unit = 4503599627370496
+    var x = ((bits % unit) + unit) as f64
+    var k = 1075 - bits / unit
+    while k > 0 { x = x * 0.5; k = k - 1 }
+    assert(f64_to_bits(x) == bits)
+    x
+}
+
+fn sensor(id: i64, value: i64, variance: i64, s: f64, u: f64, t: f64, v: f64) -> Fused with Mut, Div, Panic {
+    var cv = correlated_independent(0.0,0.0,1.0)
+    if u > 0.0 { cv = scale_correlated(correlated_from_source(0.0,1,u,1.0),s) }
+    if v > 0.0 { cv = combine_correlated(cv,correlated_from_source(0.0,2,v,1.0),1.0,t,0.0) }
+    cv = correlated_set_residual(cv,fixture(variance))
+    cv.value = fixture(value)
+    fusion_observation(id,cv)
+}
+
+// Attack 2, 1598. A repeated precise leaf competes with two coarse sensors.
+fn multiscale() with Mut, Div, Panic {
+    let u = fixture(4566543376914506811)
+    let a = sensor(10,4564801081936744944,4393768377050721284,fixture(4547007122018943789),u,0.0,0.0)
+    let b = sensor(20,4694886372538843136,4667555112442941931,fixture(4684290550780657664),u,0.0,0.0)
+    let c = sensor(30,4598859766688636731,4500772759137079897,0.0-2.0,u,0.0,0.0)
+    let d = sensor(40,4691474553598115840,4689097580329860212,0.0-0.75,u,0.0,0.0)
+    let r = fuse_joint3(fuse_seq(a,b),fuse_seq(a,c),d)
+    assert(r.status == 0 && r.solver.is_bound && r.input.is_bound)
+    assert(f64_to_bits(r.cv.value) == 4564786062615952955)
+    assert(r.solver.value + r.input.value < 1.0e-6 * correlated_uncertainty(r.cv))
+}
+
+// Attack 3, 1028. The contrast between seq(a,b) and a almost vanishes.
+fn tiny_contrast() with Mut, Div, Panic {
+    let u = fixture(4521841545992680754)
+    let v = fixture(4526281067826579014)
+    let a = sensor(10,4571455398984884282,4424913081381987593,1.0,u,0.5,v)
+    let b = sensor(20,4671270752559824896,4680106285668245927,fixture(4604480259023595110),u,0.0-fixture(4600877379321698714),v)
+    let c = sensor(30,4572911538845202730,4470198868132577979,0.0-1.0,u,fixture(4608083138725491507),v)
+    let r = fuse_joint3(fuse_seq(a,b),a,c)
+    assert(r.status == 0 && r.solver.is_bound && r.input.is_bound)
+    assert(f64_to_bits(r.cv.value) == 4571461620733146022)
+    assert(r.solver.value + r.input.value < correlated_uncertainty(r.cv))
+}
+
+// Downward truncations of the rational error and a witnessed half-ulp
+// movement. Dropping committed radii misses both of these lower limits.
+fn solver_900() with Mut, Div, Panic {
+    let a = sensor(10,4602570732781590020,4479502626144689839,0.0,0.0,0.0,0.0)
+    let b = sensor(20,4650220822348378931,4591710305162489830,0.0,0.0,0.0,0.0)
+    let c = sensor(30,4572215174256420194,4451844372437002957,0.0,0.0,0.0,0.0)
+    let d = sensor(40,4623339082463209062,4570715552896436489,0.0,0.0,0.0,0.0)
+    let r = fuse_seq(fuse_seq(fuse_seq(fuse_seq(fuse_seq(a,b),c),a),d),c)
+    assert(r.status == 0 && r.solver.is_bound && r.input.is_bound)
+    assert(f64_to_bits(r.cv.value) == 4577908189701865710)
+    assert(r.solver.value >= 1.60854813e-17)
+}
+
+fn input_846() with Mut, Div, Panic {
+    let u = fixture(4627296620635760886)
+    let a = sensor(10,4661796260863279104,4648756817171213607,0.0-0.5,u,0.0,0.0)
+    let b = sensor(20,4661867729119084544,4665730540807433593,fixture(4625590882276894310),u,0.0,0.0)
+    let c = sensor(30,4661867729119084544,4601278254382050002,1.5,u,0.0,0.0)
+    let d = sensor(40,4661933699816751104,4620091875064752167,1.5,u,0.0,0.0)
+    let r = fuse_seq(fuse_seq(a,b),fuse_seq(c,d))
+    assert(r.status == 0 && r.solver.is_bound && r.input.is_bound)
+    assert(f64_to_bits(r.cv.value) == 4661821779558907728)
+    assert(r.input.value >= 1.35747521e-12)
+}
 
 fn main() -> i32 with IO, Mut, Div, Panic {
     let a = fusion_observation(1, correlated_independent(1.0, 1.0, 1.0))
@@ -41,6 +111,10 @@ fn main() -> i32 with IO, Mut, Div, Panic {
     right.value = 1.0
     let extreme = fuse_seq(fusion_observation(6,left),fusion_observation(7,right))
     assert(extreme.status == 0 && !extreme.input.is_bound && extreme.input.value > 0.0)
+    multiscale()
+    tiny_contrast()
+    solver_900()
+    input_846()
     println("FUSION ROUNDING PASS")
     0
 }

@@ -37,7 +37,8 @@ pub fn fusion_type_b(a: RoundingNumber) -> RoundingNumber with Div, Panic {
 // A joint node retains its operand axes so a surrounding joint node can
 // reobserve the original problem. A sequential node commits its coefficients.
 struct FusionAxis {
-    solver: RoundingNumber, input: RoundingNumber, weight_err: f64, weight_move: f64,
+    solver: RoundingNumber, input: RoundingNumber,
+    weight_err: [f64; 4], weight_move: [f64; 4],
     cv: CorrelatedValue,
     membership: i64,
     w0: f64, w1: f64, w2: f64, w3: f64,
@@ -46,7 +47,7 @@ struct FusionAxis {
 pub struct Fused {
     pub solver: RoundingNumber, pub input: RoundingNumber,
     pub chi_square: f64, pub dof: i64,
-    weight_err: f64, weight_move: f64,
+    weight_err: [f64; 4], weight_move: [f64; 4],
     axes: i64, axis0: FusionAxis, axis1: FusionAxis, axis2: FusionAxis, axis3: FusionAxis,
     pub cv: CorrelatedValue,
     pub count: i64,
@@ -68,8 +69,8 @@ pub fn fusion_observation(id: i64, cv: CorrelatedValue) -> Fused {
     let record = empty_correction()
     let zero = RoundingNumber { value: 0.0, is_bound: true }
     let input = RoundingNumber { value: 1.1102230246251565e-16 * fusion_abs(cv.value) + 1.0e-300, is_bound: true }
-    let axis = FusionAxis { solver: zero, input: input, weight_err: 0.0, weight_move: 0.0, cv: cv, membership: 0, w0: 0.0, w1: 0.0, w2: 0.0, w3: 0.0 }
-    Fused { solver: zero, input: input, weight_err: 0.0, weight_move: 0.0, chi_square: 0.0, dof: 0,
+    let axis = FusionAxis { solver: zero, input: input, weight_err: [0.0; 4], weight_move: [0.0; 4], cv: cv, membership: 0, w0: 0.0, w1: 0.0, w2: 0.0, w3: 0.0 }
+    Fused { solver: zero, input: input, weight_err: [0.0; 4], weight_move: [0.0; 4], chi_square: 0.0, dof: 0,
         cv: cv, count: 1, axes: 0, axis0: axis, axis1: axis, axis2: axis, axis3: axis, ob0: ob, ob1: ob, ob2: ob, ob3: ob,
         corrections: 0, first: record, second: record,
         status: 0, offending_a: 0, offending_b: 0 }
@@ -463,6 +464,15 @@ fn source_amplitude(cv: CorrelatedValue, id: i64) -> f64 with Mut {
     0.0
 }
 
+fn source_present(cv: CorrelatedValue, id: i64) -> bool with Mut {
+    var i = 0
+    while i < cv.source_count {
+        if get_source_id(cv,i) == id { return true }
+        i = i + 1
+    }
+    false
+}
+
 fn source_sensitivity(cv: CorrelatedValue, id: i64) -> f64 with Mut {
     if id == 0 { return 0.0 }
     var i = 0
@@ -614,37 +624,38 @@ fn checked_weight(a: FusionAxis, i: i64) -> Envelope with Mut, Div, Panic {
     var j = 0
     while j < i { mask = mask / 2; j = j + 1 }
     if mask % 2 == 0 { return point(0.0) }
-    Envelope { mid: scalar_term(axis_weight(a,i)), err: a.weight_err, move: a.weight_move }
+    Envelope { mid: scalar_term(axis_weight(a,i)), err: a.weight_err[i], move: a.weight_move[i] }
 }
 
-// Use the affine constraint before taking absolute values. In particular,
-// a common source stays common even with very uncertain coefficients.
-fn checked_source(x: Fused, a: FusionAxis, id: i64) -> Envelope with Mut, Div, Panic {
+// An axis sums to one, an edge to zero. Difference the two weights on
+// each shared observation before charging its amplitude movement.
+fn checked_source(amps: [Envelope; 4], a: FusionAxis, b: FusionAxis, edge: bool) -> Envelope with Mut, Div, Panic {
     var base = point(0.0)
     var sum = point(0.0)
     var mask = a.membership
+    var other = if edge { b.membership } else { 0 }
     var i = 0
     var first = true
-    while i < x.count {
-        if mask % 2 == 1 {
-            let cv = (observation_at(x,i)).reading
-            let amp = enclosed_product(leaf_term(source_sensitivity(cv,id)),leaf_term(source_uncertainty(cv,id)))
+    while mask + other > 0 {
+        if mask % 2 == 1 || other % 2 == 1 {
+            let amp = amps[i]
+            var w = checked_weight(a,i)
+            if edge { w = enclosed_diff(w,checked_weight(b,i)) }
             if first {
                 base = amp
-                sum = amp
-                let w = checked_weight(a,i)
-                sum.move = outward((radius(w)+w.move)*amp.move)
+                if !edge { sum = amp }
+                sum.move = 0.0
                 first = false
             }
             else {
-                let w = checked_weight(a,i)
                 var delta = enclosed_diff(amp,base)
                 delta.move = 0.0
                 sum = enclosed_sum(sum,enclosed_product(w,delta))
-                sum.move = outward(sum.move + (radius(w)+w.move)*amp.move)
             }
+            sum.move = outward(sum.move + (radius(w)+w.move)*amp.move)
         }
         mask = mask / 2
+        other = other / 2
         i = i + 1
     }
     sum
@@ -673,6 +684,7 @@ fn check_rounding(result: Fused, axes: [FusionAxis; 4], n: i64, parent: [i64; 4]
     var largest = 0.0
     var least = 1.0e300
     var norm = 0.0
+    var lengths: [f64; 4] = [0.0; 4]
     while i < out.count {
         let cv = (observation_at(out,i)).reading
         scale = larger_radius(scale,fusion_abs(cv.value))
@@ -686,7 +698,7 @@ fn check_rounding(result: Fused, axes: [FusionAxis; 4], n: i64, parent: [i64; 4]
         while j < cv.source_count {
             let id = get_source_id(cv,j)
             add_difference_source(&!ids,&!sources,id)
-            if get_source_sens(cv,j) != source_sensitivity(anchor,id) ||
+            if !source_present(anchor,id) || get_source_sens(cv,j) != source_sensitivity(anchor,id) ||
                 get_source_u(cv,j) != source_uncertainty(anchor,id) { common = false }
             let sens = fusion_abs(get_source_sens(cv,j))
             let unit = get_source_u(cv,j)
@@ -697,6 +709,7 @@ fn check_rounding(result: Fused, axes: [FusionAxis; 4], n: i64, parent: [i64; 4]
             j = j + 1
         }
         norm = larger_radius(norm,length)
+        lengths[i] = length
         i = i + 1
     }
     var good = resolved && n > 0 && out.corrections == 0
@@ -708,21 +721,32 @@ fn check_rounding(result: Fused, axes: [FusionAxis; 4], n: i64, parent: [i64; 4]
     var gram: [Envelope; 16] = [point(0.0); 16]
     var row = 0
     while good && row < sources + out.count {
-        var values: [Envelope; 4] = [point(0.0); 4]
+        var col: [Envelope; 4] = [point(0.0); 4]
         var factor = point(1.0)
         i = 0
-        while i <= n {
-            if row < sources { values[i] = checked_source(out,axes[i],ids[row]) }
-            else {
-                values[i] = checked_weight(axes[i],row-sources)
-                factor = leaf_term(correlated_residual_variance((observation_at(out,row-sources)).reading))
+        if row < sources {
+            var amps: [Envelope; 4] = [point(0.0); 4]
+            let id = ids[row]
+            while i < out.count {
+                let cv = (observation_at(out,i)).reading
+                amps[i] = enclosed_product(leaf_term(source_sensitivity(cv,id)),leaf_term(source_uncertainty(cv,id)))
+                i = i + 1
             }
-            i = i + 1
+            col[n] = checked_source(amps,axes[0],axes[0],false)
+            i = 0
+            while i < n {
+                col[i] = checked_source(amps,axes[child[i]],axes[parent[i]],true)
+                i = i + 1
+            }
+        } else {
+            let q = row-sources
+            factor = leaf_term(correlated_residual_variance((observation_at(out,q)).reading))
+            col[n] = checked_weight(axes[0],q)
+            while i < n {
+                col[i] = enclosed_diff(checked_weight(axes[child[i]],q),checked_weight(axes[parent[i]],q))
+                i = i + 1
+            }
         }
-        var col: [Envelope; 4] = [point(0.0); 4]
-        col[n] = values[0]
-        i = 0
-        while i < n { col[i] = enclosed_diff(values[child[i]],values[parent[i]]); i = i + 1 }
         i = 0
         while i < n {
             let left = enclosed_product(col[i],factor)
@@ -739,6 +763,10 @@ fn check_rounding(result: Fused, axes: [FusionAxis; 4], n: i64, parent: [i64; 4]
     var drift = 0.0
     var residual = 0.0
     var change = 0.0
+    var defects: [f64; 16] = [0.0; 16]
+    var drifts: [f64; 16] = [0.0; 16]
+    var residuals: [f64; 4] = [0.0; 4]
+    var changes: [f64; 4] = [0.0; 4]
     i = 0
     while good && i < n {
         var d = 0.0
@@ -754,7 +782,9 @@ fn check_rounding(result: Fused, axes: [FusionAxis; 4], n: i64, parent: [i64; 4]
             }
             if j < n {
                 let unit = if i == j { 1.0 } else { 0.0 }
-                d = d + radius(enclosed_diff(entry,point(unit)))
+                defects[4*i+j] = radius(enclosed_diff(entry,point(unit)))
+                drifts[4*i+j] = entry.move
+                d = d + defects[4*i+j]
                 h = h + entry.move
                 r = enclosed_sum(r,enclosed_product(entry,point(coeff[j])))
             } else { r = enclosed_sum(r,entry) }
@@ -762,7 +792,9 @@ fn check_rounding(result: Fused, axes: [FusionAxis; 4], n: i64, parent: [i64; 4]
         }
         defect = larger_radius(defect,outward(d))
         drift = larger_radius(drift,outward(h))
-        residual = larger_radius(residual,radius(r))
+        residuals[i] = radius(r)
+        changes[i] = r.move
+        residual = larger_radius(residual,residuals[i])
         change = larger_radius(change,r.move)
         i = i + 1
     }
@@ -772,13 +804,50 @@ fn check_rounding(result: Fused, axes: [FusionAxis; 4], n: i64, parent: [i64; 4]
     if good { dc = outward(residual/(1.0-defect)) }
     let total = outward(defect+drift)
     if good && total < 0.99 { dm = outward((change+drift*dc)/(1.0-total)) }
+    // Each row update is already an enclosure using the current upper
+    // bounds, so earlier reductions can be used immediately in later rows.
+    var errors: [f64; 4] = [dc; 4]
+    var moves: [f64; 4] = [dm; 4]
+    var pass = 0
+    while good && n > 1 && pass < 3 {
+        i = 0
+        while i < n {
+            var s = residuals[i]
+            var j = 0
+            while j < n {
+                s = s + defects[4*i+j]*errors[j]
+                j = j + 1
+            }
+            let limit = outward(s)
+            if limit < errors[i] { errors[i] = limit }
+            i = i + 1
+        }
+        pass = pass + 1
+    }
+    pass = 0
+    while good && n > 1 && total < 0.99 && pass < 3 {
+        i = 0
+        while i < n {
+            var s = changes[i]
+            var j = 0
+            while j < n {
+                let k = 4*i+j
+                s = s + drifts[k]*errors[j] + (defects[k]+drifts[k])*moves[j]
+                j = j + 1
+            }
+            let limit = outward(s)
+            if limit < moves[i] { moves[i] = limit }
+            i = i + 1
+        }
+        pass = pass + 1
+    }
     // Reconstruct absolute axis multipliers before charging inherited
     // errors. A tree vertex can occur on both sides of several edges.
     var weights: [Envelope; 4] = [point(0.0); 4]
     weights[0] = point(1.0)
     i = 0
     while i < n {
-        let w = Envelope { mid: scalar_term(coeff[i]), err: dc, move: dm }
+        let w = Envelope { mid: scalar_term(coeff[i]), err: errors[i], move: moves[i] }
         weights[parent[i]] = enclosed_diff(weights[parent[i]],w)
         weights[child[i]] = enclosed_sum(weights[child[i]],w)
         i = i + 1
@@ -801,14 +870,14 @@ fn check_rounding(result: Fused, axes: [FusionAxis; 4], n: i64, parent: [i64; 4]
         var sum = enclosed_diff(terms[0],point(stored))
         i = 0
         while i < n {
-            let w = Envelope { mid: scalar_term(coeff[i]), err: dc, move: dm }
+            let w = Envelope { mid: scalar_term(coeff[i]), err: errors[i], move: moves[i] }
             sum = enclosed_sum(sum,enclosed_product(w,enclosed_diff(terms[child[i]],terms[parent[i]])))
             i = i + 1
         }
         if slot < 0 { err = radius(sum); movement = sum.move }
         else {
-            out.weight_err = larger_radius(out.weight_err,radius(sum))
-            out.weight_move = larger_radius(out.weight_move,sum.move)
+            out.weight_err[slot] = radius(sum)
+            out.weight_move[slot] = sum.move
         }
         slot = slot + 1
     }
@@ -824,12 +893,33 @@ fn check_rounding(result: Fused, axes: [FusionAxis; 4], n: i64, parent: [i64; 4]
     }
     let private_floor = safe_factors && least > 1.0e-250 && norm < 1.0e120
     if good && !(total < 0.99) {
-        // Even if the perturbed basis can collapse, GLS cannot increase
-        // variance above the largest leaf variance. Positive private noise
-        // then bounds every absolute pedigree coefficient separately.
+        // An operand is selectable, but a leaf inside a committed operand
+        // need not be. Bound each operand by its largest leaf norm.
         if private_floor {
-            out.weight_move = outward(4.0*norm/sqrt(least))
-            movement = outward(4.0*out.weight_move*outward(spread+scale*2.0e-16))
+            var ceiling = norm
+            i = 0
+            while i <= n {
+                var mask = axes[i].membership
+                var peak = 0.0
+                var j = 0
+                while mask > 0 {
+                    if mask % 2 == 1 { peak = larger_radius(peak,lengths[j]) }
+                    j = j + 1
+                    mask = mask / 2
+                }
+                if peak < ceiling { ceiling = peak }
+                i = i + 1
+            }
+            movement = err
+            i = 0
+            while i < out.count {
+                let cv = (observation_at(out,i)).reading
+                let w = outward(3.0*ceiling/sqrt(correlated_residual_variance(cv)))
+                out.weight_move[i] = w
+                let gap = outward(fusion_abs(cv.value-out.cv.value)+2.0e-16*fusion_abs(cv.value))
+                movement = outward(movement+w*gap)
+                i = i + 1
+            }
         } else { good = false }
     }
     if good && common && private_floor {
@@ -840,7 +930,12 @@ fn check_rounding(result: Fused, axes: [FusionAxis; 4], n: i64, parent: [i64; 4]
         let direct = outward(err + l1*outward(spread + 1.2e-16*scale))
         if direct < movement { movement = direct }
     }
-    if !(err < 1.0e250 && movement < 1.0e250 && out.weight_err < 1.0e250 && out.weight_move < 1.0e250) { good = false }
+    if !(err < 1.0e250 && movement < 1.0e250) { good = false }
+    i = 0
+    while good && i < out.count {
+        good = out.weight_err[i] < 1.0e250 && out.weight_move[i] < 1.0e250
+        i = i + 1
+    }
     if !good {
         // No certificate. Use the observed spread and uncertainty as
         // sensitivity scales, retaining all committed estimates.
@@ -1038,7 +1133,7 @@ fn axis_weight(a: FusionAxis, i: i64) -> f64 {
 // Map an operand's observations into the joint node's observation slots.
 fn pack_axis(union: Fused, operand: Fused) -> FusionAxis with Mut, Panic {
     var axis = FusionAxis { solver: operand.solver, input: operand.input,
-        weight_err: operand.weight_err, weight_move: operand.weight_move, cv: operand.cv, membership: 0, w0: 0.0, w1: 0.0, w2: 0.0, w3: 0.0 }
+        weight_err: [0.0; 4], weight_move: [0.0; 4], cv: operand.cv, membership: 0, w0: 0.0, w1: 0.0, w2: 0.0, w3: 0.0 }
     var i = 0
     var bit = 1
     while i < union.count {
@@ -1046,6 +1141,8 @@ fn pack_axis(union: Fused, operand: Fused) -> FusionAxis with Mut, Panic {
         if slot >= 0 {
             let ob = observation_at(operand, slot)
             axis.membership = axis.membership + bit
+            axis.weight_err[i] = operand.weight_err[slot]
+            axis.weight_move[i] = operand.weight_move[slot]
             if i == 0 { axis.w0 = ob.weight }
             if i == 1 { axis.w1 = ob.weight }
             if i == 2 { axis.w2 = ob.weight }
@@ -1062,13 +1159,14 @@ fn unpack_axis(parent: Fused, axis: FusionAxis) -> Fused with Mut, Div, Panic {
     out.cv = axis.cv
     out.solver = axis.solver
     out.input = axis.input
-    out.weight_err = axis.weight_err
-    out.weight_move = axis.weight_move
     var i = 0
     var bits = axis.membership
     while i < parent.count {
         if bits % 2 == 1 {
             let original = observation_at(parent, i)
+            let slot = out.count
+            out.weight_err[slot] = axis.weight_err[i]
+            out.weight_move[slot] = axis.weight_move[i]
             let ob = FusionObservation { id: original.id, weight: axis_weight(axis, i), reading: original.reading }
             out = put_observation(out, ob, 1.0)
         }
