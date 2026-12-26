@@ -644,12 +644,6 @@ theorem oct_moufang_left (x y z : Oct) :
   ext <;> dsimp [octMul, Oct.hi, Oct.lo, Oct.fromQuats, quatMul, quatAdd, quatSub, quatConj] <;> grind
 
 set_option maxHeartbeats 2000000 in
-/-- Moufang identity (right): ((xy)z)y = x(y(zy)) (pure-kernel, zero `native_decide`). -/
-theorem oct_moufang_right (x y z : Oct) :
-    octMul (octMul (octMul x y) z) y = octMul x (octMul y (octMul z y)) := by
-  ext <;> dsimp [octMul, Oct.hi, Oct.lo, Oct.fromQuats, quatMul, quatAdd, quatSub, quatConj] <;> grind
-
-set_option maxHeartbeats 2000000 in
 /-- Moufang identity (middle): (xy)(zx) = x((yz)x) (pure-kernel, zero `native_decide`). -/
 theorem oct_moufang_middle (x y z : Oct) :
     octMul (octMul x y) (octMul z x) = octMul x (octMul (octMul y z) x) := by
@@ -693,6 +687,13 @@ theorem oct_conj_antimultiplicative (x y : Oct) :
 /-- Double conjugation is identity. -/
 theorem oct_conj_involution (x : Oct) : octConj (octConj x) = x := by
   simp only [octConj]; ext <;> simp
+
+set_option maxHeartbeats 2000000 in
+/-- Moufang identity (right): ((xy)z)y = x(y(zy)) (pure-kernel, zero `native_decide`). -/
+theorem oct_moufang_right (x y z : Oct) :
+    octMul (octMul (octMul x y) z) y = octMul x (octMul y (octMul z y)) := by
+  simpa only [oct_conj_antimultiplicative, oct_conj_involution] using
+    congrArg octConj (oct_moufang_left (octConj z) (octConj x) (octConj y))
 
 /-- x + conj(x) = 2·e₀ component only (real part doubled). -/
 theorem oct_conj_add_real (x : Oct) :
