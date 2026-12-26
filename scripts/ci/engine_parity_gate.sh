@@ -280,6 +280,20 @@ else
     sources=$(find tests/run-pass -name '*.sio' | sort | collect_sources)
 fi
 
+# Compile the same shared objects used by the native dynlink gates.
+# Missing dependencies must stop the run before either engine is scored.
+if grep -Eq '/(dynlink_|kl14[bcd]_|sysv_alignment_thunk_witness)' <<<"$sources"; then
+    mkdir "$WORK/lib" || exit 1
+    for probe in kl14b_probe kl14c_probe kl14d_a kl14d_b kl14d_align; do
+        case "$probe" in
+            kl14d_*) fixture="kl14d/lib_${probe#kl14d_}.c" ;;
+            *) fixture="${probe%_probe}/$probe.c" ;;
+        esac
+        gcc -shared -fPIC -O0 -o "$WORK/lib/lib$probe.so" "tests/fixtures/$fixture" || exit 1
+    done
+    export LD_LIBRARY_PATH="$WORK/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
+
 total=$(printf '%s\n' "$sources" | grep -c . || true)
 if [ "$total" -eq 0 ]; then
     echo "[engine-parity] FAIL: no sources selected" >&2
