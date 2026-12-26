@@ -11,8 +11,10 @@ square coefficients. The two axis rows give the signed coefficients
 of the policy coordinates whose covariance is requested. Intermediate
 constraints consist of n signed weights followed by their absolute
 ceiling. All vectors are internal handles allocated by `rp_vector`.
-Supply a separate output vector of n+6 words. The arena must remain
-live for the entire call.
+Supply a separate output vector of n+6 words. Input and output vectors remain caller-owned. The solver releases
+its private workspace before returning, including on failure. On Linux
+x86-64 set `ROBUST_TRACE=1` to compare outstanding mappings under
+strace after one and 4096 successful/infeasible solve pairs.
 
 Source intervals are closed. Price and ceiling inputs use integer
 milli-units as in the temporal contract. The unknown correlation is

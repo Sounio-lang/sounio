@@ -37,54 +37,6 @@ fn rp_abs(z: i64) -> i64 with Mut, Panic {
     z
 }
 
-// Cancellation can make a derivative small even if an individual
-// product exceeds i64. Keep signed high bits and a low 60-bit residue.
-struct PrecisionWeight { upper: i64, residue: i64 }
-
-fn rp_wide_zero() -> PrecisionWeight {
-    PrecisionWeight { upper: 0, residue: 0 }
-}
-
-fn rp_wide_from(n: i64) -> PrecisionWeight with Mut, Panic, Div {
-    let r = n & 1152921504606846975
-    PrecisionWeight { upper: (n-r)/1152921504606846976, residue: r }
-}
-
-fn rp_wide_add(x: PrecisionWeight, y: PrecisionWeight) -> PrecisionWeight with Mut, Panic {
-    var hi = x.upper+y.upper
-    var lo = x.residue+y.residue
-    if lo >= 1152921504606846976 { hi = hi+1 lo = lo-1152921504606846976 }
-    PrecisionWeight { upper: hi, residue: lo }
-}
-
-fn rp_wide_sub(x: PrecisionWeight, y: PrecisionWeight) -> PrecisionWeight with Mut, Panic {
-    var hi = x.upper-y.upper
-    var lo = x.residue-y.residue
-    if lo < 0 { hi = hi-1 lo = lo+1152921504606846976 }
-    PrecisionWeight { upper: hi, residue: lo }
-}
-
-fn rp_wide_fits(x: PrecisionWeight) -> bool with Mut, Panic {
-    x.upper >= 0-8 && x.upper < 8
-}
-
-fn rp_wide_scalar(x: PrecisionWeight) -> i64 with Mut, Panic {
-    x.upper*1152921504606846976+x.residue
-}
-
-fn rp_wide_scale(value: i64, coeff: i64) -> PrecisionWeight with Mut, Panic, Div {
-    var bits = rp_abs(coeff)
-    var step = rp_wide_from(value)
-    var total = rp_wide_zero()
-    while bits > 0 {
-        if bits%2 == 1 { total = rp_wide_add(total,step) }
-        bits = bits/2
-        if bits > 0 { step = rp_wide_add(step,step) }
-    }
-    if coeff < 0 { return rp_wide_sub(rp_wide_zero(),total) }
-    total
-}
-
 fn rp_charge(k: i64, u: i64, room: i64) -> i64 with Mut, Panic, Div {
     if u == 0 { return 0 }
     let bound = room/u
@@ -104,7 +56,7 @@ pub struct RobustInput {
 
 struct RobustPlan {
     chosen: i64, nominal: i64, gradient: i64, active: i64,
-    point: i64, suffix: i64, prefix: i64,
+    point: i64, suffix: i64, prefix: i64, start: i64,
     curve: i64, absolute: i64, variance: i64,
 }
 
@@ -135,15 +87,37 @@ fn robust_extreme(plan: *mut RobustPlan, t: *mut RobustInput, point: i64) -> boo
     var neg = false
     var i: i64 = 0
     while i < n {
-        var value = rp_wide_zero()
+        // Signed high word and a 60-bit residue. Keep the accumulator
+        // scalar: returning a struct per multiply consumes the AArch64
+        // bump heap. The curvature guard bounds sum |H_ij| below 2^40.
+        // Split before multiplying so even 2*x - 2*y can cancel at i64
+        // extrema without first overflowing.
+        let radix = 1152921504606846976
+        var hi: i64 = 0
+        var lo: i64 = 0
         var j: i64 = 0
         while j < n {
             let w = rp_word((*t).h,(i*n+j) as usize)
-            if w != 0 { value = rp_wide_add(value,rp_wide_scale(rp_word((*plan).nominal,j as usize),w)) }
+            let x = rp_word((*plan).nominal,j as usize)
+            var low = x & 1152921504606846975
+            var high = (x-low)/radix
+            var bits = rp_abs(w)
+            while bits > 0 {
+                if bits%2 == 1 {
+                    if w < 0 { hi = hi-high lo = lo-low }
+                    else { hi = hi+high lo = lo+low }
+                    if lo < 0 { hi = hi-1 lo = lo+radix }
+                    if lo >= radix { hi = hi+1 lo = lo-radix }
+                }
+                bits = bits/2
+                low = low+low
+                high = high+high
+                if low >= radix { high = high+1 low = low-radix }
+            }
             j = j+1
         }
-        if !rp_wide_fits(value) { return false }
-        let slope = rp_wide_scalar(value)
+        if hi < 0-8 || hi >= 8 { return false }
+        let slope = hi*radix+lo
         let k = i as usize
         let cap = rp_word(point,k)
         if cap > 0 && (slope < 0-96038388/cap || slope > 96038388/cap) { return false }
@@ -202,7 +176,7 @@ fn precision_fits(t: *mut RobustInput, plan: *mut RobustPlan, point: i64) -> boo
     var curve: i64 = 0
     var i: i64 = 0
     while i < n {
-        rp_set_word((*plan).nominal,i as usize,rp_word((*t).lower,i as usize))
+        rp_set_word((*plan).nominal,i as usize,rp_word((*plan).start,i as usize))
         var j = i
         while j < n {
             let a = rp_abs(rp_word((*t).h,(i*n+j) as usize))
@@ -220,7 +194,7 @@ fn precision_fits(t: *mut RobustInput, plan: *mut RobustPlan, point: i64) -> boo
     while true {
         if !robust_extreme(plan,t,point) { return false }
         if (*plan).absolute > (*t).absolute || (*plan).variance > 1000*room*room { return false }
-        if !robust_advance((*plan).nominal,(*t).lower,(*t).upper) { break }
+        if !robust_advance((*plan).nominal,(*plan).start,(*t).upper) { break }
     }
     true
 }
@@ -375,16 +349,23 @@ pub fn robust_solve(t: *mut RobustInput, output: i64) -> i64 with Mut, Panic, Di
     // Five n-vectors and two (n+1)-vectors, each with one length word.
     // Nothing in the private workspace escapes, including on 450/451.
     let stride = 8*(n+1)
-    let base = heap_alloc(7*stride+16) as i64
-    if base == 0 { panic("robust plan allocation failed") }
-    var scratch = RobustPlan {
-        chosen: rp_slice(base,n), nominal: rp_slice(base+stride,n),
-        gradient: rp_slice(base+2*stride,n), active: rp_slice(base+3*stride,n),
-        point: rp_slice(base+4*stride,n), suffix: rp_slice(base+5*stride,n+1),
-        prefix: rp_slice(base+6*stride+8,n+1), curve: 0, variance: 0, absolute: 0,
-    }
-    let status = robust_run(t,output,monotone,&!scratch as *mut RobustPlan)
-    heap_free(base as *mut u8)
+    // RobustPlan holds eleven i64 words before the vector headers.
+    let plan = heap_alloc(88+7*stride+16) as *mut RobustPlan
+    if (plan as i64) == 0 { panic("robust plan allocation failed") }
+    let base = (plan as i64)+88
+    (*plan).chosen = rp_slice(base,n)
+    (*plan).nominal = rp_slice(base+stride,n)
+    (*plan).gradient = rp_slice(base+2*stride,n)
+    (*plan).active = rp_slice(base+3*stride,n)
+    (*plan).point = rp_slice(base+4*stride,n)
+    (*plan).suffix = rp_slice(base+5*stride,n+1)
+    (*plan).prefix = rp_slice(base+6*stride+8,n+1)
+    (*plan).start = if monotone { (*t).upper } else { (*t).lower }
+    (*plan).curve = 0
+    (*plan).variance = 0
+    (*plan).absolute = 0
+    let status = robust_run(t,output,plan)
+    heap_free(plan as *mut u8)
     status
 }
 
@@ -396,24 +377,20 @@ fn rp_slice(base: i64, n: i64) -> i64 with Mut {
     base
 }
 
-fn robust_run(t: *mut RobustInput, output: i64, monotone: bool, plan: *mut RobustPlan) -> i64 with Mut, Panic, Div {
+fn robust_run(t: *mut RobustInput, output: i64, plan: *mut RobustPlan) -> i64 with Mut, Panic, Div {
     let caps = (*t).caps
     let n = rp_width(caps)
-    // Use a local copy of the handles to preserve caller-owned bounds.
-    var local = *t
-    if monotone { local.lower = local.upper }
-    let model = &!local as *mut RobustInput
     var k: i64 = 0
     while k < n {
-        rp_set_word((*plan).nominal,k as usize,rp_word(local.lower,k as usize))
+        rp_set_word((*plan).nominal,k as usize,rp_word((*plan).start,k as usize))
         k = k+1
     }
     while true {
-        if !robust_extreme(plan,model,caps) { return 450 }
-        if !robust_advance((*plan).nominal,local.lower,local.upper) { break }
+        if !robust_extreme(plan,t,caps) { return 450 }
+        if !robust_advance((*plan).nominal,(*plan).start,(*t).upper) { break }
     }
-    let cost = robust_search(model,plan)
-    if cost < 0 || !precision_fits(model,plan,(*plan).chosen) { return 451 }
+    let cost = robust_search(t,plan)
+    if cost < 0 || !precision_fits(t,plan,(*plan).chosen) { return 451 }
     var l: i64 = 0
     var h = (*t).rms
     while l < h {
