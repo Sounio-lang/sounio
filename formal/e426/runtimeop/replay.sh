@@ -5,8 +5,8 @@ cd "$(dirname "$0")"
 root=$(cd ../../.. && pwd)
 export PYTHONDONTWRITEBYTECODE=1 ELAN_TOOLCHAIN=leanprover/lean4:v4.33.0
 case ${1:-all} in
-  all|kernel|native|trace) mode=${1:-all} ;;
-  *) echo 'Usage: bash replay.sh [all|kernel|native|trace]' >&2; exit 2 ;;
+  all|kernel|native|trace|producer) mode=${1:-all} ;;
+  *) echo 'Usage: bash replay.sh [all|kernel|native|trace|producer]' >&2; exit 2 ;;
 esac
 t=$(mktemp -d)
 trap 'rm -r -- "$t"' EXIT
@@ -29,6 +29,9 @@ fi
 if [[ "$mode" != kernel ]]; then
   ulimit -c 0
   ulimit -s 524288
+  if [[ "$mode" == producer ]]; then
+    : "${SOUC_BIN:?set SOUC_BIN to a current-source Madaros}"
+  fi
   if [[ -z ${SOUC_BIN:-} ]]; then
     bash "$root/scripts/lib/materialize_madaros_prebuilt.sh"
     SOUC_BIN=$root/bin/madaros-linux-x86_64
@@ -38,6 +41,10 @@ if [[ "$mode" != kernel ]]; then
   SOUC_BIN=$(realpath "$SOUC_BIN")
   export SOUC_BIN SOUNIO_STDLIB_PATH="${SOUNIO_STDLIB_PATH:-$root/stdlib}"
   sha256sum "$SOUC_BIN"
+  if [[ "$mode" == producer ]]; then
+    python3 ../multioption/producer.py
+    exit 0
+  fi
   if [[ "$mode" != trace ]]; then
     python3 run.py "$t" >"$t/native.tsv"
     python3 extra.py "$t" >"$t/extra.tsv"
