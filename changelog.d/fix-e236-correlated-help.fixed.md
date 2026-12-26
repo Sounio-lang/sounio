@@ -1,0 +1,1 @@
+The help for E236 no longer advises `with Correlated` where adding it cannot work. For `*`, `/`, `-`, `%`, and for `+` on a function parameter, it now says to compute over `.value` and read `uncertainty_of(result)`. It still advises the effect for `+` on a local binding.

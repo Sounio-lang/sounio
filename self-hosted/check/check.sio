@@ -12498,6 +12498,26 @@ fn checker_knowledge_scalar_status_inplace(c: *mut Checker, e: Expr, left_ty: Ty
     1
 }
 
+// The E236 help. `with Correlated` is advised only where declaring it yields a
+// program that compiles with the right variance: `+` on a binding that is not a
+// function parameter. `*` and `/` stay refused by E230, `%` has no lowering,
+// `-` compiles but reports 2*var for `x - x`, and on a parameter the call-site
+// E230 obligation still fires. Those are sent to the f64 payload instead, where
+// the compiler tracks the shared measurement source itself.
+// Literals are kept short: lean_single, which builds this file, has crashed on
+// long ones (see tc_check_correlated_same_slot there).
+fn checker_print_correlated_help(table: *mut NoiseSetTable, op: BinaryOp, operand_ty: TypeEntry) with Mut, IO, Panic, Div {
+    let is_param = NS_BODY_PARAM_ACTIVE
+        && ns_is_known_singleton_in(table, operand_ty.noise_set_id, NS_BODY_PARAM_SET)
+    if op == BinaryOp::OpAdd && !is_param {
+        print("\n   = help: add `with Correlated` — operands share a slot; GUM independence does not hold\n")
+        return
+    }
+    print("\n   = help: compute over `.value` and read `uncertainty_of(result)`;")
+    print("\n   =       that keeps track of the shared measurement source.")
+    print("\n   =       `with Correlated` does not cover this operation.\n")
+}
+
 // R6 Correlated (id 29): Knowledge binary arith reusing the same ExprIdent
 // requires `with Correlated`. Distinct from E230 anti-garbling (noise symbols).
 // SOUNIO_FORCE_CORRELATED=1 forces every Knowledge arith op (reachability).
@@ -12560,7 +12580,7 @@ fn checker_check_correlated_on_binary_inplace(c: *mut Checker, e: Expr, left_ty:
             checker_report_error_at_inplace(c, e.span, 236, 0, 0, 0)
             print("   = shared binding ")
             e035_print_ident(shared_name)
-            print("\n   = help: add `with Correlated` — operands share a slot; GUM independence does not hold\n")
+            checker_print_correlated_help((*c).ns_table, e.bin_op, left_ty)
         }
     }
     same_slot_identity && has_effect && e.bin_op == BinaryOp::OpAdd
@@ -35485,7 +35505,7 @@ fn print_error_message(code: i64) with IO, Mut, Panic, Div {
     else if code == 205 { print("Audited<T> requires ZD and Witness effects: witness-bearing surgery (G9) must emit a machine-checkable Lean derivation of the ZD-kernel action. `with ZD` alone produces the erasure without evidence; Witness is what makes it checkable. Add `with ZD, Witness` to your function signature.") }
     else if code == 206 { print("Revivable<T> requires ZD and Temporal effects: time-bounded reversible surgery (G10) needs both the ZD annihilator algebra and an explicit Temporal window in which the op can be inverted. After the window, the surgery is irrevocable. Add `with ZD, Temporal` to your function signature.") }
     else if code == 207 { print("Interpretable<T> requires ZD effect: the 168-class canonical basis is the projective ZD-graph of sedenions. Without the ZD effect the compiler cannot guarantee that decomposition/reconstruction is fp-exact. Add `with ZD` to your function signature.") }
-    else if code == 236 { print("binary operation on Knowledge values reuses a correlated binding; independence is not assumed. Add `with Correlated` to the function signature.") }
+    else if code == 236 { print("binary operation on Knowledge values reuses a correlated binding; independence is not assumed.") }
     else if code == 247 { print("ZD locus is not a well-formed sedenion pair eIeJ with 1 <= I < J <= 15") }
     else if code == 213 { print("tuple destructure arity mismatch") }
     else if code == 214 { print("confidence gate violation") }
@@ -44529,11 +44549,11 @@ impl Checker {
     // (checker_check_binary_expr_inplace) can check the OPERANDS in place and bridge here
     // for the operand-type-driven validation. This body never re-checks operands, so it
     // never recurses into check_path_expr — faithful by construction (verbatim move).
-    fn report_correlated_required(self, span: Span, shared: Name) -> Checker with Mut, IO, Panic, Div, Alloc {
+    fn report_correlated_required(self, span: Span, shared: Name, op: BinaryOp, operand_ty: TypeEntry) -> Checker with Mut, IO, Panic, Div, Alloc {
         var c = self.report_error_at(span, 236, 0, 0, 0)
         print("   = shared binding ")
         e035_print_ident(shared)
-        print("\n   = help: add `with Correlated` — operands share a slot; GUM independence does not hold\n")
+        checker_print_correlated_help(c.ns_table, op, operand_ty)
         c
     }
 
@@ -44583,7 +44603,7 @@ impl Checker {
             let corr_id: i64 = 29
             has_effect = has_effect_id(c.current_effects, c.current_effect_count, corr_id)
             if !has_effect {
-                c = c.report_correlated_required(e.span, shared_name)
+                c = c.report_correlated_required(e.span, shared_name, e.bin_op, left_ty)
             }
         }
         (c, same_slot_identity && has_effect && e.bin_op == BinaryOp::OpAdd)
