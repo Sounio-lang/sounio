@@ -211,6 +211,7 @@ run_selftest() {
   cat >"$tmp/fake-souc" <<'EOF'
 #!/usr/bin/env bash
 case "$1" in
+  info) echo 'raw_mode: modular' ;;
   run|check) exit 0 ;;
   *) exit 2 ;;
 esac
