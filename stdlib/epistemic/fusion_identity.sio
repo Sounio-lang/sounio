@@ -624,7 +624,30 @@ fn checked_weight(a: FusionAxis, i: i64) -> Envelope with Mut, Div, Panic {
     var j = 0
     while j < i { mask = mask / 2; j = j + 1 }
     if mask % 2 == 0 { return point(0.0) }
-    Envelope { mid: scalar_term(axis_weight(a,i)), err: a.weight_err[i], move: a.weight_move[i] }
+    let value = axis_weight(a,i)
+    var w = Envelope { mid: scalar_term(value), err: a.weight_err[i], move: a.weight_move[i] }
+    // For a dominant coefficient, rounding 1-small to a single word
+    // can erase most of the contrast. The other slots give an independent
+    // two-part centre for the same exact coefficient. Never change storage.
+    if w.err > 0.0 && fusion_abs(value) >= 0.5 {
+        var complement = point(1.0)
+        mask = a.membership
+        j = 0
+        while mask > 0 {
+            if j != i && mask % 2 == 1 {
+                let other = Envelope { mid: scalar_term(axis_weight(a,j)), err: a.weight_err[j], move: a.weight_move[j] }
+                complement = enclosed_diff(complement,other)
+            }
+            mask = mask / 2
+            j = j + 1
+        }
+        if complement.err < w.err {
+            w.mid = complement.mid
+            w.err = complement.err
+        }
+        if complement.move < w.move { w.move = complement.move }
+    }
+    w
 }
 
 // An axis sums to one, an edge to zero. Difference the two weights on
@@ -684,7 +707,7 @@ fn check_rounding(result: Fused, axes: [FusionAxis; 4], n: i64, parent: [i64; 4]
     var largest = 0.0
     var least = 1.0e300
     var norm = 0.0
-    var lengths: [f64; 4] = [0.0; 4]
+    var shortest = 1.0e300
     while i < out.count {
         let cv = (observation_at(out,i)).reading
         scale = larger_radius(scale,fusion_abs(cv.value))
@@ -709,7 +732,7 @@ fn check_rounding(result: Fused, axes: [FusionAxis; 4], n: i64, parent: [i64; 4]
             j = j + 1
         }
         norm = larger_radius(norm,length)
-        lengths[i] = length
+        if length < shortest { shortest = length }
         i = i + 1
     }
     var good = resolved && n > 0 && out.corrections == 0
@@ -893,29 +916,18 @@ fn check_rounding(result: Fused, axes: [FusionAxis; 4], n: i64, parent: [i64; 4]
     }
     let private_floor = safe_factors && least > 1.0e-250 && norm < 1.0e120
     if good && !(total < 0.99) {
-        // An operand is selectable, but a leaf inside a committed operand
-        // need not be. Bound each operand by its largest leaf norm.
+        // Each exact minimization can select any operand. Inductively
+        // even a committed axis has variance <= each of its leaves'.
         if private_floor {
-            var ceiling = norm
-            i = 0
-            while i <= n {
-                var mask = axes[i].membership
-                var peak = 0.0
-                var j = 0
-                while mask > 0 {
-                    if mask % 2 == 1 { peak = larger_radius(peak,lengths[j]) }
-                    j = j + 1
-                    mask = mask / 2
-                }
-                if peak < ceiling { ceiling = peak }
-                i = i + 1
-            }
+            // Centre on the stored mean, then pay for its discrepancy
+            // from the exact nominal mean. Both absolute weights enter
+            // the change of a coefficient, only the perturbed one here.
             movement = err
             i = 0
             while i < out.count {
                 let cv = (observation_at(out,i)).reading
-                let w = outward(3.0*ceiling/sqrt(correlated_residual_variance(cv)))
-                out.weight_move[i] = w
+                let w = outward(1.01*shortest/sqrt(correlated_residual_variance(cv)))
+                out.weight_move[i] = 2.0*w
                 let gap = outward(fusion_abs(cv.value-out.cv.value)+2.0e-16*fusion_abs(cv.value))
                 movement = outward(movement+w*gap)
                 i = i + 1
