@@ -1,4 +1,5 @@
 """Compare fresh Madaros diagnostics and packet bytes with the Lean fixtures."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -64,18 +65,22 @@ def cache_controls(path, panel):
 
 
 def main():
-    lean = (HERE / "Instances.lean").read_text()
-    wires = {k: json.loads(w) for k, w in re.findall(r"^def w_(\w+) : OP.Wire := (\[.*\])$", lean, re.M)}
-    labels = {k: b == "true" for k, b in re.findall(
-        r"^theorem ok_(\w+) : check u_\1 w_\1 (true|false) = true := by decide \+kernel$", lean, re.M)}
+    labels = {k: v["escape"] for k, v in json.loads((HERE / "labels.json").read_text()).items()}
+    wires = {}
     panel = {p.stem: p for p in (HERE / "panel").glob("*.sio")}
     texts = {p.read_bytes() for p in panel.values()}
-    if panel.keys() != wires.keys() or panel.keys() != labels.keys() or (
+    if panel.keys() != labels.keys() or (
             len(panel), len(texts), sum(labels.values())) != (55, 50, 11):
         raise ValueError("incomplete or inconsistent panel")
     for name, path in sorted(panel.items()):
-        check(path, labels[name], wires[name])
+        log = check(path, labels[name], require_packet=True)
+        line = next(line for line in log.splitlines() if line.startswith("E426OP2 "))
+        wires[name] = list(map(int, line.split()[1:]))
         check(path, labels[name], emit=False)
+    # Preserve the legacy byte-vector regression without importing any fixture AST.
+    digest = hashlib.sha256(json.dumps(wires, sort_keys=True).encode()).hexdigest()
+    if digest != "d03d2f05aab73dbb01193bfcf45790ffc563159816079c4ec942ffe34c75cb65":
+        raise ValueError("historical OP2 packet vectors changed")
     print("OP2 panel PASS (55 packets, 50 distinct texts, 11 E091, 44 accepted, emission on/off)")
     # A distinct owner enables the local arm. Reusing the first owner
     # makes that arm impossible, despite identical selector text.
