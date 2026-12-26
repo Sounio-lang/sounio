@@ -13,7 +13,7 @@ assert __debug__
 d = Path(sys.argv[1]).resolve()
 exe = Path(os.environ["SOUC_BIN"]).resolve()
 sha = lambda b: hashlib.sha256(b).hexdigest()
-rows = json.load(open(Path(sys.argv[1]) / "cases.json"))
+rows = json.loads((d / "cases.json").read_text())
 
 
 def check(i, name, s, want):

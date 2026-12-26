@@ -12,7 +12,7 @@ assert __debug__
 exe = Path(os.environ["SOUC_BIN"]).resolve()
 sha = lambda x: hashlib.sha256(x).hexdigest()
 out = Path(sys.argv[1]).resolve()
-rows = json.load(open(Path(sys.argv[1]) / "cases.json"))
+rows = json.loads((out / "cases.json").read_text())
 wr = csv.writer(sys.stdout, delimiter="\t", lineterminator="\n")
 wr.writerow("id unit group expected root preflight build exit elf".split())
 

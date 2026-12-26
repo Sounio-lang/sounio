@@ -15,7 +15,7 @@ exe = Path(os.environ["SOUC_BIN"]).resolve()
 d = Path(sys.argv[1]).resolve()
 sha = lambda b: hashlib.sha256(b).hexdigest()
 seen = {}
-for i, r in enumerate(json.load(open(Path(sys.argv[1]) / "cases.json"))):
+for i, r in enumerate(json.loads((d / "cases.json").read_text())):
     s = emit(r)
     h = sha(s.encode())
     assert h == r["sha"]

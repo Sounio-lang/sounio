@@ -9,11 +9,10 @@ from pathlib import Path
 assert __debug__
 base = Path("../multioption")
 obj = Path("../objects")
-table = list(csv.DictReader((obj / "table.tsv").open(), delimiter="\t"))
-mat = {
-    k: json.loads(v)
-    for k, v in csv.reader((obj / "matrices.tsv").open(), delimiter="\t")
-}
+with (obj / "table.tsv").open(newline="") as source:
+    table = list(csv.DictReader(source, delimiter="\t"))
+with (obj / "matrices.tsv").open(newline="") as source:
+    mat = {k: json.loads(v) for k, v in csv.reader(source, delimiter="\t")}
 units = json.loads((base / "labels.json").read_text())
 
 
