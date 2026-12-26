@@ -1,0 +1,45 @@
+//@ run-pass
+//@ requires: madaros
+//@ expect-stdout: liveness OK
+//@ description: Builtins and exact-once calls preserve a live permit; abort is allowed after consumption.
+
+effect Step {
+    @resumes(once)
+    fn next(x: i64) -> i64
+}
+
+effect Stop {
+    @resumes(at_most_once)
+    fn stop(x: i64) -> i64
+}
+
+linear struct Permit { id: i64 }
+
+fn spend(p: Permit) -> i64 { p.id }
+fn builtin() -> i64 with IO { 1 }
+fn advance() -> i64 with IO, Step { perform Step.next(2) }
+fn finish() -> i64 with IO, Stop { perform Stop.stop(3) }
+
+fn caller() -> i64 with IO, Step, Stop {
+    let token = Permit { id: 4 }
+    let a = builtin()
+    let b = advance()
+    let c = spend(token)
+    let d = finish()
+    a + b + c + d
+}
+
+fn main() -> i64 with IO, Mut, Panic, Div, Alloc {
+    let result = handle<Stop> {
+        handle<Step> { caller() } with {
+            on next(x) -> { resume(x) }
+            return(y) -> y
+        }
+    } with {
+        on stop(x) -> { resume(x) }
+        return(y) -> y
+    }
+    assert(result == 10)
+    println("liveness OK")
+    0
+}
