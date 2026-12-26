@@ -13,7 +13,7 @@ Builds the rebuilt/current-source ontology validation wrapper.
 
 Environment:
   SOUNIO_VALIDATION_BUILD_DIR     build workspace (default: /tmp/sounio-ontology-validation-build)
-  SOUNIO_VALIDATION_FALLBACK_SOUC fallback compile oracle (default: lean_single ELF)
+  SOUNIO_VALIDATION_FALLBACK_SOUC fallback compile oracle (default: bin/souc)
   SOUNIO_VALIDATION_BOOT4_BIN     boot4 compiler path
 EOF
 }
@@ -330,12 +330,18 @@ run_diagnostics_check() {
   : "\${DIAGNOSTICS_FN_SIG_COUNT:=0}"
 }
 
+# Use the same environment and CLI contract for info, check, compile and run.
+# bin/souc now advertises "compile <file.sio|project-dir>".
+fallback_has_compile() {
+  env -u SOUNIO_SOUC_BIN "\$FALLBACK_SOUC" --help 2>/dev/null | grep -F 'compile <file.sio' >/dev/null
+}
+
 fallback_compile_oracle() {
   local src="\$1"
   local out="\$2"
   local log_path="\$3"
   set +e
-  if "\$FALLBACK_SOUC" --help 2>/dev/null | grep -q "compile <file.sio>"; then
+  if fallback_has_compile; then
     env -u SOUNIO_SOUC_BIN "\$FALLBACK_SOUC" compile "\$src" -o "\$out" >"\$log_path" 2>&1
   else
     env -u SOUNIO_SOUC_BIN SOUNIO_SOUC_ENGINE=lean_single "\$FALLBACK_SOUC" "\$src" "\$out" >"\$log_path" 2>&1
@@ -533,7 +539,7 @@ case "\$cmd" in
       printf '%s\n' "\$DRIVER_CHECK_OUTPUT"
       exit \$DRIVER_CHECK_RC
     fi
-    if "\$FALLBACK_SOUC" --help 2>/dev/null | grep -q "compile <file.sio>"; then
+    if fallback_has_compile; then
       exec env -u SOUNIO_SOUC_BIN "\$FALLBACK_SOUC" compile "\$src" -o "\$out"
     fi
     exec env -u SOUNIO_SOUC_BIN SOUNIO_SOUC_ENGINE=lean_single "\$FALLBACK_SOUC" "\$src" "\$out"
@@ -566,7 +572,7 @@ case "\$cmd" in
     tmp_out="\$(mktemp /tmp/sounio-ontology-validation-run-XXXXXX.elf)"
     trap 'rm -f "\$tmp_out"' EXIT
     set +e
-    if "\$FALLBACK_SOUC" --help 2>/dev/null | grep -q "compile <file.sio>"; then
+    if fallback_has_compile; then
       env -u SOUNIO_SOUC_BIN "\$FALLBACK_SOUC" compile "\$src" -o "\$tmp_out"
     else
       env -u SOUNIO_SOUC_BIN SOUNIO_SOUC_ENGINE=lean_single "\$FALLBACK_SOUC" "\$src" "\$tmp_out"
@@ -589,6 +595,14 @@ case "\$cmd" in
     echo "check_bin=\$CHECK_BIN"
     echo "debug_check_bin=\$DEBUG_CHECK_BIN"
     echo "fallback_souc=\$FALLBACK_SOUC"
+    if fallback_has_compile; then
+      env -u SOUNIO_SOUC_BIN "\$FALLBACK_SOUC" info | sed -n '/^raw_elf:/p; /^raw_mode:/p'
+    elif [[ "\$FALLBACK_SOUC" -ef "\$ROOT_DIR/bin/souc" ]]; then
+      # The raw invocation below explicitly forces the bootstrap engine.
+      echo "raw_mode: legacy"
+    else
+      echo "raw_elf: \$FALLBACK_SOUC"
+    fi
     ;;
   -h|--help|help|"")
     usage
