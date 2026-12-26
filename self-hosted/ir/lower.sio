@@ -1652,6 +1652,14 @@ var FO_LOOP_SCOPE: [i64; 64] = [0; 64]
 // residual slot (compile-time, in lowering order). A straight-line read of a
 // local whose residual was never written adds no residual channel.
 var FO_RESID_NZ: [i64; 128] = [0; 128]
+// Snapshot channels taken when a binding captures a mutable local's uncertainty:
+// (slot register, snapshot register, channel). One entry serves every capture of
+// the same value of the slot, so `let a = v.value; let b = v.value` stay one
+// source; assigning the local forgets its entries. Used at loop depth 0 only.
+var FO_SNAP_SRC: [i64; 64] = [0; 64]
+var FO_SNAP_REG: [i64; 64] = [0; 64]
+var FO_SNAP_CH: [i64; 64] = [0; 64]
+var FO_SNAP_N: i64 = 0
 var FO_LATE_DONE: [i64; 64] = [0; 64]
 var TG_DROP_NAME: Name
 var TG_TAINT_N: i64 = 0
@@ -11477,6 +11485,7 @@ fn lowerer_lower_fn_item_mut(
         fo_cri = fo_cri + 1
     }
     FO_LATE_N = 0
+    FO_SNAP_N = 0
     var fo_rz: i64 = 0
     while fo_rz < 128 {
         FO_RESID_NZ[fo_rz as usize] = 0
@@ -24703,6 +24712,230 @@ impl Lowerer {
         lo.bind_local_variance_reg(name, slot)
     }
 
+    // ---- snapshots of a mutable local's uncertainty ----
+    //
+    // A `var` keeps its variance, sensitivities and residual in fixed registers
+    // that every assignment overwrites. A binding that captures them
+    // (`let a = v.value`, `let z = x`) must hold the value at that point, or
+    // `a` silently takes the uncertainty of whatever `v` is assigned next.
+
+    // True when `reg` is the variance or residual slot of a local with private
+    // slots.
+    fn fo_reg_is_var_slot(self, reg: i64) -> bool with Mut, Panic, Div, Alloc {
+        if reg < 0 { return false }
+        var i: i64 = 0
+        while i < self.fo_bind_count {
+            let resid = (*self.fo_bind).resid[i as usize]
+            if resid >= 0 {
+                if resid == reg { return true }
+                if self.lookup_local_variance_reg((*self.fo_bind).names[i as usize]) == reg { return true }
+            }
+            i = i + 1
+        }
+        false
+    }
+
+    // True when `reg` is a sensitivity slot of a local with private slots.
+    fn fo_reg_is_sens_slot(self, reg: i64, own_row: i64) -> bool with Mut, Panic, Div {
+        var i: i64 = 0
+        while i < self.fo_bind_count {
+            if i != own_row && (*self.fo_bind).resid[i as usize] >= 0 {
+                var k: i64 = 0
+                while k < FO_MAX_CH {
+                    if (*self.fo_bind).sens[(i * FO_MAX_CH + k) as usize] == reg { return true }
+                    k = k + 1
+                }
+            }
+            i = i + 1
+        }
+        false
+    }
+
+    // The snapshot register already standing for `src`, or -1.
+    fn fo_snap_reg_for(self, src: i64) -> i64 with Mut, Panic, Div {
+        if self.loop_depth != 0 { return 0 - 1 }
+        var i: i64 = 0
+        while i < FO_SNAP_N {
+            let ch = FO_SNAP_CH[i as usize]
+            if FO_SNAP_SRC[i as usize] == src && ch < self.fo_nchan && self.fo_sigma2[ch as usize] == FO_SNAP_REG[i as usize] {
+                return FO_SNAP_REG[i as usize]
+            }
+            i = i + 1
+        }
+        0 - 1
+    }
+
+    fn fo_snap_forget(self, src: i64) with Mut, Panic, Div {
+        var i: i64 = 0
+        while i < FO_SNAP_N {
+            if FO_SNAP_SRC[i as usize] == src { FO_SNAP_SRC[i as usize] = 0 - 1 }
+            i = i + 1
+        }
+    }
+
+    // A channel whose sigma^2 is a copy of the slot `src`'s current value. The
+    // copy is emitted at every capture, so it is defined on every path that
+    // reaches one. -1 when the channel table is full.
+    fn fo_snapshot_channel(self, src: i64) -> (Lowerer, i64) with Mut, Panic, Div, IO {
+        var lo = self
+        var snap = lo.fo_snap_reg_for(src)
+        if snap >= 0 {
+            lo = lo.emit(ir_copy(snap, src))
+            lo = lo.emit(ir_mark_float_reg(snap))
+            var k: i64 = 0
+            while k < lo.fo_nchan {
+                if lo.fo_sigma2[k as usize] == snap { return (lo, k) }
+                k = k + 1
+            }
+        }
+        if lo.fo_nchan >= FO_MAX_CH {
+            tg_mark_drop(make_name("<channel table>"))
+            fo_refuse_capacity(false)
+            return (lo, 0 - 1)
+        }
+        let pair = lo.fresh_reg()
+        lo = pair.0
+        snap = pair.1
+        lo = lo.emit(ir_copy(snap, src))
+        lo = lo.emit(ir_mark_float_reg(snap))
+        let ch = lo.fo_nchan
+        lo.fo_sigma2[ch as usize] = snap
+        FO_SIGMA_REG[ch as usize] = 0 - 1
+        FO_CH_DEPTH[ch as usize] = lo.loop_depth
+        lo.fo_nchan = ch + 1
+        if lo.loop_depth == 0 && FO_SNAP_N < 64 {
+            FO_SNAP_SRC[FO_SNAP_N as usize] = src
+            FO_SNAP_REG[FO_SNAP_N as usize] = snap
+            FO_SNAP_CH[FO_SNAP_N as usize] = ch
+            FO_SNAP_N = FO_SNAP_N + 1
+        }
+        (lo, ch)
+    }
+
+    // Replace every slot register the new binding `name` still refers to by a
+    // copy taken here.
+    fn fo_freeze_binding(self, name: Name) -> Lowerer with Mut, Panic, Div, Alloc, IO {
+        var lo = self
+        if lo.fo_nchan <= 0 { return lo }
+        let v = lo.lookup_local_variance_reg(name)
+        if lo.fo_reg_is_var_slot(v) {
+            let pair = lo.fresh_reg()
+            lo = pair.0
+            lo = lo.emit(ir_copy(pair.1, v))
+            lo = lo.emit(ir_mark_float_reg(pair.1))
+            lo = lo.bind_local_variance_reg(name, pair.1)
+        }
+        var row: i64 = 0 - 1
+        var i: i64 = 0
+        while i < lo.fo_bind_count {
+            if ir_name_eq((*lo.fo_bind).names[i as usize], name) {
+                row = i
+                i = lo.fo_bind_count
+            } else {
+                i = i + 1
+            }
+        }
+        if row < 0 { return lo }
+        var k: i64 = 0
+        while k < FO_MAX_CH {
+            var s = (*lo.fo_bind).sens[(row * FO_MAX_CH + k) as usize]
+            if s >= 0 {
+                if lo.fo_reg_is_sens_slot(s, row) {
+                    let pair = lo.fresh_reg()
+                    lo = pair.0
+                    lo = lo.emit(ir_copy(pair.1, s))
+                    lo = lo.emit(ir_mark_float_reg(pair.1))
+                    s = pair.1
+                    var fbc = lo.fo_bind
+                    (*fbc).sens[(row * FO_MAX_CH + k) as usize] = s
+                    lo.fo_bind = fbc
+                }
+                let sig = lo.fo_sigma2[k as usize]
+                if lo.fo_reg_is_var_slot(sig) {
+                    let sp = lo.fo_snapshot_channel(sig)
+                    lo = sp.0
+                    let ch = sp.1
+                    if ch >= 0 {
+                        let prev = (*lo.fo_bind).sens[(row * FO_MAX_CH + ch) as usize]
+                        if prev >= 0 {
+                            let a = lo.fresh_reg()
+                            lo = a.0
+                            lo = lo.emit(ir_binop_typed(a.1, prev, BinaryOp::OpAdd, s, true, true))
+                            lo = lo.emit(ir_mark_float_reg(a.1))
+                            s = a.1
+                        }
+                        var fbm = lo.fo_bind
+                        (*fbm).sens[(row * FO_MAX_CH + ch) as usize] = s
+                        (*fbm).sens[(row * FO_MAX_CH + k) as usize] = 0 - 1
+                        lo.fo_bind = fbm
+                    }
+                }
+            }
+            k = k + 1
+        }
+        lo
+    }
+
+    // `var v = src()` allocates v's slots before v is known to be a Knowledge,
+    // and no variance register exists for a call result, so the slots start at
+    // zero. Load the object's variance field into them: it is all residual, since
+    // no sensitivity row is known for it.
+    fn fo_seed_knowledge_var_slot(self, name: Name) -> Lowerer with Mut, Panic, Div, Alloc, IO {
+        var lo = self
+        let base = lo.lookup_local(name)
+        let vslot = lo.lookup_local_variance_reg(name)
+        if base < 0 || vslot < 0 { return lo }
+        let pair = lo.fresh_reg()
+        lo = pair.0
+        var load = ir_field_get(pair.1, base, 1, make_name("variance"))
+        load.imm_flags = IR_FLOAT_REG_MARKER_FLAG
+        lo = lo.emit(load)
+        lo = lo.emit(ir_mark_float_reg(pair.1))
+        lo = lo.emit(ir_copy(vslot, pair.1))
+        var i: i64 = 0
+        while i < lo.fo_bind_count {
+            if ir_name_eq((*lo.fo_bind).names[i as usize], name) {
+                let resid = (*lo.fo_bind).resid[i as usize]
+                if resid >= 0 {
+                    let z = lo.emit_f64_const(0.0)
+                    lo = z.0
+                    var k: i64 = 0
+                    while k < FO_MAX_CH {
+                        let slot = (*lo.fo_bind).sens[(i * FO_MAX_CH + k) as usize]
+                        if slot >= 0 { lo = lo.emit(ir_copy(slot, z.1)) }
+                        k = k + 1
+                    }
+                    lo = lo.emit(ir_copy(resid, pair.1))
+                    if i < 128 { FO_RESID_NZ[i as usize] = 1 }
+                }
+                return lo
+            }
+            i = i + 1
+        }
+        lo
+    }
+
+    // Sensitivities of a read of `name`: its bound rows plus, for a mutable
+    // local, the residual variance that no row carries (#2827). A residual that
+    // is a literal zero here (straight-line code, no assignment has written it)
+    // adds nothing, and must not take one of the 64 channels: 64 measured
+    // quantities accumulated into a `var` declared first leave no room for it.
+    fn fo_load_read_sens(self, name: Name) -> Lowerer with Mut, Panic, Div, IO {
+        var lo = self.fo_load_local_sens(name)
+        if !lo.fo_expr_has_sens() { return lo }
+        let resid_v = lo.fo_local_resid_slot(name)
+        if resid_v >= 0 && !(lo.loop_depth == 0 && lo.fo_resid_never_written(name)) {
+            let snap = lo.fo_snap_reg_for(resid_v)
+            if snap >= 0 {
+                lo = lo.emit(ir_copy(snap, resid_v))
+                lo = lo.fo_add_channel_for_variance(snap)
+            } else {
+                lo = lo.fo_add_channel_for_variance(resid_v)
+            }
+        }
+        lo
+    }
+
     // Row index of `name` in the FO bind table, creating an all-unbound row if
     // absent. -1 when the table is full (128 locals), in which case callers fall
     // back to the pre-existing rebind behaviour rather than dropping the sens.
@@ -32884,22 +33117,11 @@ impl Lowerer {
             if local_v >= 0 {
                 fo_logn_activate((*e).name)
                 // Prefer bound multi-channel sens; else seed a channel from σ².
-                var lo = self.fo_load_local_sens((*e).name).so_load_local_hess((*e).name)
+                var lo = self.fo_load_read_sens((*e).name).so_load_local_hess((*e).name)
                 if !lo.fo_expr_has_sens() {
                     lo = lo.so_clear_expr_hess()
                     if !fo_variance_is_static_zero(&lo, local_v) {
                         lo = lo.fo_seed_from_variance(local_v, 0 - 1)
-                    }
-                } else {
-                    // #2827: rows cover only the channels that existed at the
-                    // declaration; the rest of the variance is the residual.
-                    // A residual that is a literal zero here (straight-line code, no
-                    // assignment has written it) adds nothing, and must not take one
-                    // of the 64 channels: 64 measured quantities accumulated into a
-                    // `var` declared first leave no room for it.
-                    let resid_v = lo.fo_local_resid_slot((*e).name)
-                    if resid_v >= 0 && !(lo.loop_depth == 0 && lo.fo_resid_never_written((*e).name)) {
-                        lo = lo.fo_add_channel_for_variance(resid_v)
                     }
                 }
                 return (lo, local_v)
@@ -32970,7 +33192,7 @@ impl Lowerer {
                             // N-04: prefer bound multi-channel sensitivities for derived Knowledge
                             // locals (e.g. `let s = a + b`, `let t = twice(a)`, `let r = h.k`)
                             // before falling back to seeding a fresh independent channel from field 1.
-                            let lo_ls = inl_let.0.fo_load_local_sens((*base_expr).name).so_load_local_hess((*base_expr).name)
+                            let lo_ls = inl_let.0.fo_load_read_sens((*base_expr).name).so_load_local_hess((*base_expr).name)
                             if lo_ls.fo_expr_has_sens() {
                                 return lo_ls.fo_emit_var_from_sens()
                             }
@@ -41037,6 +41259,7 @@ impl Lowerer {
         // that line read var(acc) = var(k) = 0.09 and sensitivity 1 to k.
         lo.pending_variance_reg = 0 - 1
         lo = lo.fo_clear_pending_sens()
+        lo = lo.fo_freeze_binding(s.name)
         // #1535: a MUTABLE local needs PRIVATE uncertainty slots so a later
         // assignment can copy into them and the value survives a loop back-edge.
         //
@@ -41068,7 +41291,9 @@ impl Lowerer {
             }
             None => {}
         }
+        var var_slot_unseeded = false
         if is_mut && lo.fo_nchan > 0 && !bind_as_ref && fixed_array_len < 0 && !rhs_is_int_or_bool_lit {
+            var_slot_unseeded = lo.lookup_local_variance_reg(s.name) < 0
             lo = lo.alloc_variance_slot_for_local(s.name)
             lo = lo.fo_alloc_sens_slots_for_local(s.name)
             lo = lo.so_alloc_hess_slots_for_local(s.name)
@@ -41087,7 +41312,12 @@ impl Lowerer {
                 None => {}
             }
         }
-        lo.lower_let_stmt_type_metadata_ref(s, reg, rhs_array_elem_is_float)
+        let typed = lo.lower_let_stmt_type_metadata_ref(s, reg, rhs_array_elem_is_float)
+        // The declared type is known only from here on.
+        if var_slot_unseeded && ir_name_eq_lit(typed.0.lookup_local_struct_type(s.name), "Knowledge") {
+            return (typed.0.fo_seed_knowledge_var_slot(s.name), typed.1)
+        }
+        typed
     }
 
     // `[r0, r1, r2]` whose elements are f64 LOCALS (or calls, fields, indexes the
@@ -42463,6 +42693,8 @@ impl Lowerer {
                                 // uncertainty. Locals with no slot keep the old rebind
                                 // path, which is no worse than before.
                                 let vslot = lo.lookup_local_variance_reg((*target_expr).name)
+                                lo.fo_snap_forget(vslot)
+                                lo.fo_snap_forget(lo.fo_local_resid_slot((*target_expr).name))
                                 if vslot >= 0 {
                                     // #2827: the RHS may read this very local through a
                                     // channel seeded from its slot (`acc = acc + k.value`
@@ -51424,7 +51656,7 @@ impl Lowerer {
             match e.left {
                 Some(base_expr) => {
                     if (*base_expr).kind == ExprKind::ExprIdent {
-                        let lo_ls = lo3.fo_load_local_sens((*base_expr).name)
+                        let lo_ls = lo3.fo_load_read_sens((*base_expr).name)
                         if lo_ls.fo_expr_has_sens() {
                             lo3 = lo_ls
                             lo3.fo_container_note_projection((*base_expr).name)
