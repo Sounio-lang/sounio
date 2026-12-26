@@ -45,3 +45,50 @@ The fixture comes from codex/darwin-map. The main branch at e1830fdee0
 lacks the temporal operations starting with test_martingale. This mode
 must fail there until the checker and lowering are connected. A passing
 kernel check alone does not establish front-end support.
+
+## Sequential acquisition with a rebuilt compiler
+
+Run the following from the repository root. The compiler build should run
+on a build worker. The committed seed predates these intrinsics.
+
+```sh
+ulimit -s 524288
+work=$(mktemp -d)
+bash scripts/ci/build_modular_madaros.sh "$work/madaros"
+export MADAROS_RAW_BIN="$work/madaros" SOUNIO_MADAROS_BIN="$work/madaros"
+export SOUNIO_MADAROS_AVAILABLE=1
+bash scripts/ci/filtration_prefix_gate.sh --proof
+ROBUST_ARM64=1 bash scripts/ci/filtration_prefix_gate.sh
+```
+
+Omit ROBUST_ARM64 when qemu-aarch64 is unavailable. Lean Proofs regenerates
+the shared expected rows. The current-source build runs the native client
+and the rejected programs. The checker recognizes direct immutable bindings
+in a single block with Epistemic, plus IO for open_filtration. A declared
+function of the same name takes precedence. E475 diagnoses an invalid
+test_martingale literal contract. Its null rate is in 1..999 and the
+initial, after-hit and after-miss stakes are in 0..1000.
+
+A prefix can have several predictions. reveal_next seals one against that
+exact prefix. Only advance_filtration on the same prefix, stake binding
+and unused seal exposes the successor. Consumption prevents a second
+reveal or close. Old prefixes remain readable through projections.
+close_filtration produces a receipt with status, count and successes.
+E476 reports protocol violations, including discarded live prefixes,
+escaped handles and explicit early exits with an outstanding obligation.
+This implementation conservatively rejects break and continue while
+any prefix is live. It does not transport handles between blocks or functions.
+
+The file starts with seven ASCII decimal study digits followed by at most
+19,998 binary digits. Alpha is in millionths (1..999999), study ID in
+1..1000000. An exhausted stream retains its last prefix. Status 1 indicates
+threshold crossing, 0 an uncrossed prefix, -2 an absent or empty stream,
+-3 malformed data or a length violation, and -4 a study mismatch. A
+numeric study tag alone cannot authenticate an external instrument.
+
+FiltrationPrefix.lean proves exact binding checks and rejection of replay
+in a seal model. PredictableEvidence.lean and TestMartingales.lean establish
+the mathematical history and wealth rules. The executable comparison covers
+all two-bit histories for one adaptive strategy. It does not prove compiler
+refinement. The next unresolved call in the full temporal fixture is
+available_by, followed by require_available and robust_precision_milli.
