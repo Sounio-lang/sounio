@@ -5,6 +5,7 @@ use ir::ir::*
 use ir::serialize::*
 use ir::soir_v6_writer::*
 use ir::soir_v6_reader::*
+use ir::soir_v6_module::*
 
 let V6_CANARY: i64 = 7070707
 
@@ -83,7 +84,9 @@ fn build_nonempty_legacy_module() -> IrModule with Mut, Panic, Div, Alloc {
         return module
     }
     f0.region = reg0
-    ir_arena_store(ir_region_slot_w(f0.region, 0), ir_load_imm(0, 42))
+    var load = ir_load_imm(0, 42)
+    load.src_site = 4294967338
+    ir_arena_store(ir_region_slot_w(f0.region, 0), load)
     var sret_call = ir_call_sret(1, 1, ir_name_from_bytes(99 as i8, 97 as i8, 108 as i8, 108 as i8, 4), 0, 0, 1)
     sret_call.call_args = Some(Box::new(ir_reg_list_single(0)))
     ir_arena_store(ir_region_slot_w(f0.region, 1), sret_call)
@@ -107,6 +110,45 @@ fn build_nonempty_legacy_module() -> IrModule with Mut, Panic, Div, Alloc {
     ir_fn_set(&! module, 1, f1)
 
     module
+}
+
+fn check_cli_sectioned_profile(original: &IrModule, legacy: &[i8; 131072], legacy_len: i64) -> i64 with Mut, Panic, Div, Alloc {
+    // Only the sectioned profile claims bit-exact float immediates. Inject a
+    // quiet NaN with a payload after the legacy witness has finished.
+    let orig = ir_fn_get(original, 0)
+    let orig_slot = ir_region_slot_w(orig.region, 0)
+    var orig_load = ir_arena_load(orig_slot)
+    var nan_word: i64 = 9221120237041090602
+    orig_load.imm_f64 = read_f64(((&! nan_word) as *mut i64) as *mut f64, 0)
+    ir_arena_store(orig_slot, orig_load)
+    var wire: [i8; 131072] = [0; 131072]
+    let len = soir_cli_encode(original, &! wire)
+    if len <= 160 || wire[0] != 83 as i8 || wire[1] != 79 as i8 ||
+       wire[2] != 73 as i8 || wire[3] != 82 as i8 || wire[4] != 6 as i8 {
+        return 70
+    }
+    if wire[32] != 2 as i8 || wire[64] != 1 as i8 || wire[112] != 2 as i8 { return 71 }
+    if !check_legacy_refusal(&wire, len, SOIR_LEGACY_DESER_ERR_BAD_MAGIC) { return 72 }
+    var scratch = ir_empty_module()
+    if soir_cli_decode(legacy, legacy_len, &! scratch) != SOIR_CLI_ERR_MAGIC { return 73 }
+    if soir_cli_decode(&wire, len - 1, &! scratch) != SOIR_CLI_ERR_FRAME { return 74 }
+    if soir_cli_decode(&wire, len + 1, &! scratch) != SOIR_CLI_ERR_FRAME { return 75 }
+    wire[112] = 1 as i8
+    if soir_cli_decode(&wire, len, &! scratch) != SOIR_CLI_ERR_DIRECTORY { return 76 }
+    wire[112] = 2 as i8
+    if soir_cli_decode(&wire, len, &! scratch) != SOIR_CLI_OK { return 77 }
+    if scratch.fn_count != 2 || scratch.string_count != 1 ||
+       soir_cli_instruction_count(&scratch) != 4 { return 78 }
+    let f = ir_fn_get(&scratch, 0)
+    let load = ir_arena_load(ir_region_slot_r(f.region, 0))
+    if load.imm_i64 != 42 || load.src_site != 4294967338 ||
+       f64_to_bits(load.imm_f64) != nan_word { return 79 }
+    if scratch.string_table[0].len != 4 || scratch.string_table[0].buf[3] != 48 as i8 { return 82 }
+    let call = ir_region_slot_r(f.region, 1)
+    if ir_arena_arg_at(call, 0) != 0 { return 80 }
+    var restored: [i8; 131072] = [0; 131072]
+    if soir_cli_encode(&scratch, &! restored) != len || !bytes_equal(&wire, &restored, len) { return 81 }
+    0
 }
 
 fn main() -> i64 with IO, Mut, Panic, Div, Alloc {
@@ -258,6 +300,9 @@ fn main() -> i64 with IO, Mut, Panic, Div, Alloc {
     if !check_legacy_refusal(&v6_wire, v6_end, SOIR_LEGACY_DESER_ERR_BAD_MAGIC) {
         return 63
     }
+
+    let cli_status = check_cli_sectioned_profile(&mod_orig, &mod_buf, mod_len)
+    if cli_status != 0 { return cli_status }
 
     println("SOIR_D21_FORMAT_SPLIT_PASS")
     0
