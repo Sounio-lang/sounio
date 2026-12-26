@@ -68,6 +68,9 @@ def main(path: str) -> int:
         # guard, four times, while the declaration said something else.
         print("  DIVERGES: a bound check uses a literal instead of reloc_table_capacity()")
         problems += 1
+    # ExternRelocTable owns a separate flag and constructor. Its boundary
+    # test must not mask a missing flag on the ordinary relocation table.
+    text = text.partition("pub struct ExternRelocTable {")[0]
     field = len(OVERFLOW_FIELD.findall(text))
     sets = len(OVERFLOW_SET.findall(text))
     init = len(OVERFLOW_INIT.findall(text))
