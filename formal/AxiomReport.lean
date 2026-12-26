@@ -45,6 +45,7 @@ import Epistemic
 import SecondOrderGUM
 import TypeCheckerSoundness
 import OctonionAlgebra
+import OctonionGraph
 import FreeConvolveRTransform
 import GradientTopologyBridge
 import N26FactorModel
@@ -458,6 +459,14 @@ run_cmd do
 #print axioms Sounio.OctonionAlgebra.oct_left_alternative
 #print axioms Sounio.OctonionAlgebra.oct_moufang_middle
 #print axioms Sounio.OctonionAlgebra.oct_norm_multiplicative
+#print axioms Sounio.OctonionGraph.prodNormSq_append
+#print axioms Sounio.OctonionGraph.evalTree_normSq_eq_prodLeaves
+#print axioms Sounio.OctonionGraph.path_product_norm_invariant
+#print axioms Sounio.OctonionGraph.left_right_norm_equal
+#print axioms Sounio.OctonionGraph.four_element_all_equal
+#print axioms Sounio.OctonionGraph.balanced_norm_equal
+#print axioms Sounio.OctonionGraph.associator_nonzero_witness
+#print axioms Sounio.OctonionGraph.associator_witness_norm_equal
 #print axioms Sounio.SCTriadIntegrity.f64_shift_no_i64_overflow
 #print axioms Sounio.SCTriadIntegrity.f64_three_limb_split_exact
 #print axioms Sounio.SCTriadIntegrity.kulisch72_no_i64_overflow_2p32
