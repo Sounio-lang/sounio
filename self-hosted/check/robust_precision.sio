@@ -1,0 +1,416 @@
+// Robust quadratic precision on normalized source coordinates.
+// Input and output vectors are compiler arena handles. No syntax or
+// trace state is required by this module. All errors precede output.
+pub fn rp_vector(n: i64) -> i64 with Mut, Alloc, Panic {
+    if n < 0 || n > 268435454 { panic("numerical vector exceeds allocator range") }
+    let size = heap_alloc(8+8*n) as *mut i64
+    if (size as i64) == 0 { panic("numerical vector allocation failed") }
+    *size = n
+    var k: i64 = 0
+    while k < n {
+        rp_set_word(size as i64,k as usize,0)
+        k = k+1
+    }
+    size as i64
+}
+
+fn rp_width(base: i64) -> i64 with Mut {
+    if base == 0 { return 0 }
+    let p = base as *mut i64
+    *p
+}
+
+pub fn rp_word(base: i64, index: usize) -> i64 with Mut, Panic {
+    if index >= (rp_width(base) as usize) { panic("invalid integer coordinate") }
+    let p = (base+8+8*(index as i64)) as *mut i64
+    *p
+}
+
+pub fn rp_set_word(base: i64, index: usize, v: i64) with Mut, Panic {
+    if index >= (rp_width(base) as usize) { panic("invalid integer coordinate") }
+    let p = (base+8+8*(index as i64)) as *mut i64
+    *p = v
+}
+
+fn rp_abs(z: i64) -> i64 with Mut, Panic {
+    if z < 0 { return 0-z }
+    z
+}
+
+// Cancellation can make a derivative small even if an individual
+// product exceeds i64. Keep signed high bits and a low 60-bit residue.
+struct PrecisionWeight { upper: i64, residue: i64 }
+
+fn rp_wide_zero() -> PrecisionWeight {
+    PrecisionWeight { upper: 0, residue: 0 }
+}
+
+fn rp_wide_from(n: i64) -> PrecisionWeight with Mut, Panic, Div {
+    let r = n & 1152921504606846975
+    PrecisionWeight { upper: (n-r)/1152921504606846976, residue: r }
+}
+
+fn rp_wide_add(x: PrecisionWeight, y: PrecisionWeight) -> PrecisionWeight with Mut, Panic {
+    var hi = x.upper+y.upper
+    var lo = x.residue+y.residue
+    if lo >= 1152921504606846976 { hi = hi+1 lo = lo-1152921504606846976 }
+    PrecisionWeight { upper: hi, residue: lo }
+}
+
+fn rp_wide_sub(x: PrecisionWeight, y: PrecisionWeight) -> PrecisionWeight with Mut, Panic {
+    var hi = x.upper-y.upper
+    var lo = x.residue-y.residue
+    if lo < 0 { hi = hi-1 lo = lo+1152921504606846976 }
+    PrecisionWeight { upper: hi, residue: lo }
+}
+
+fn rp_wide_fits(x: PrecisionWeight) -> bool with Mut, Panic {
+    x.upper >= 0-8 && x.upper < 8
+}
+
+fn rp_wide_scalar(x: PrecisionWeight) -> i64 with Mut, Panic {
+    x.upper*1152921504606846976+x.residue
+}
+
+fn rp_wide_scale(value: i64, coeff: i64) -> PrecisionWeight with Mut, Panic, Div {
+    var bits = rp_abs(coeff)
+    var step = rp_wide_from(value)
+    var total = rp_wide_zero()
+    while bits > 0 {
+        if bits%2 == 1 { total = rp_wide_add(total,step) }
+        bits = bits/2
+        if bits > 0 { step = rp_wide_add(step,step) }
+    }
+    if coeff < 0 { return rp_wide_sub(rp_wide_zero(),total) }
+    total
+}
+
+fn rp_charge(k: i64, u: i64, room: i64) -> i64 with Mut, Panic, Div {
+    if u == 0 { return 0 }
+    let bound = room/u
+    if k < 0-bound || k > bound { return room+1 }
+    rp_abs(k)*u
+}
+
+// The matrix is the symmetric Hessian of a homogeneous quadratic.
+// first and second are the two axis rows used for covariance reports.
+// Each optional constraint is n signed weights followed by a ceiling.
+pub struct RobustInput {
+    pub low: i64, pub high: i64, pub rms: i64, pub absolute: i64,
+    pub floors: i64, pub caps: i64, pub prices: i64,
+    pub lower: i64, pub upper: i64, pub h: i64,
+    pub first: i64, pub second: i64, pub limits: i64,
+}
+
+struct RobustPlan {
+    chosen: i64, nominal: i64, gradient: i64, active: i64,
+    curve: i64, absolute: i64, variance: i64,
+}
+
+// Advance a Cartesian product without a machine-word bit mask.
+fn robust_advance(point: i64, lower: i64, upper: i64) -> bool with Mut, Panic {
+    var i: i64 = 0
+    while i < rp_width(point) {
+        let k = i as usize
+        if rp_word(point,k) != rp_word(upper,k) {
+            rp_set_word(point,k,rp_word(upper,k))
+            return true
+        }
+        rp_set_word(point,k,rp_word(lower,k))
+        i = i+1
+    }
+    false
+}
+
+// At fixed inputs, scaled variance is 1000 sum a_i^2 plus
+// rho*((sum a_i)^2 - sum a_i^2). Convexity in each deviation
+// requires testing zero as well as its cap for mixed gradients.
+fn robust_extreme(plan: *mut RobustPlan, t: *mut RobustInput, point: i64) -> bool with Mut, Panic, Div {
+    let n = rp_width(point)
+    let g = (*plan).gradient
+    let active = (*plan).active
+    var linear: i64 = 0
+    var pos = false
+    var neg = false
+    var i: i64 = 0
+    while i < n {
+        var value = rp_wide_zero()
+        var j: i64 = 0
+        while j < n {
+            let w = rp_word((*t).h,(i*n+j) as usize)
+            if w != 0 { value = rp_wide_add(value,rp_wide_scale(rp_word((*plan).nominal,j as usize),w)) }
+            j = j+1
+        }
+        if !rp_wide_fits(value) { return false }
+        let slope = rp_wide_scalar(value)
+        let k = i as usize
+        let cap = rp_word(point,k)
+        if cap > 0 && (slope < 0-96038388/cap || slope > 96038388/cap) { return false }
+        let a = slope*cap
+        if a > 0 { pos = true }
+        if a < 0 { neg = true }
+        linear = linear+rp_abs(a)
+        if linear > 96038388 { return false }
+        rp_set_word(g,k,a)
+        rp_set_word(active,k,a)
+        i = i+1
+    }
+    if linear+(*plan).curve > (*plan).absolute { (*plan).absolute = linear+(*plan).curve }
+    while true {
+        var total: i64 = 0
+        var squares: i64 = 0
+        i = 0
+        while i < n {
+            let a = rp_word(active,i as usize)
+            total = total+a
+            squares = squares+a*a
+            i = i+1
+        }
+        let cross = total*total-squares
+        let rho = if cross < 0 { (*t).low } else { (*t).high }
+        let variance = 1000*squares+rho*cross
+        if variance > (*plan).variance { (*plan).variance = variance }
+        if (*t).low >= 0 && (!pos || !neg) { break }
+        i = 0
+        while i < n {
+            let k = i as usize
+            if rp_word(active,k) != 0 { rp_set_word(active,k,0) break }
+            rp_set_word(active,k,rp_word(g,k))
+            i = i+1
+        }
+        if i == n { break }
+    }
+    true
+}
+
+fn precision_fits(t: *mut RobustInput, plan: *mut RobustPlan, point: i64) -> bool with Mut, Panic, Div {
+    let n = rp_width(point)
+    let rows = (*t).limits
+    var start: i64 = 0
+    while start < rp_width(rows) {
+        var remaining = rp_word(rows,(start+n) as usize)
+        var col: i64 = 0
+        while col < n {
+            let w = rp_word(rows,(start+col) as usize)
+            remaining = remaining-rp_charge(w,rp_word(point,col as usize),remaining)
+            if remaining < 0 { return false }
+            col = col+1
+        }
+        start = start+n+1
+    }
+    var curve: i64 = 0
+    var i: i64 = 0
+    while i < n {
+        rp_set_word((*plan).nominal,i as usize,rp_word((*t).lower,i as usize))
+        var j = i
+        while j < n {
+            let a = rp_abs(rp_word((*t).h,(i*n+j) as usize))
+            let w = if i == j { a/2 } else { a }
+            curve = curve+w*rp_word(point,i as usize)*rp_word(point,j as usize)
+            j = j+1
+        }
+        i = i+1
+    }
+    (*plan).curve = (curve+999)/1000
+    (*plan).absolute = 0
+    (*plan).variance = 0
+    let room = (*t).rms-(*plan).curve
+    if room < 0 { return false }
+    while true {
+        if !robust_extreme(plan,t,point) { return false }
+        if (*plan).absolute > (*t).absolute || (*plan).variance > 1000*room*room { return false }
+        if !robust_advance((*plan).nominal,(*t).lower,(*t).upper) { break }
+    }
+    true
+}
+
+// Collect mixed terms before rounding the covariance outwards.
+fn robust_enclosure(plan: *mut RobustPlan, t: *mut RobustInput, upper: bool) -> i64 with Mut, Panic, Div {
+    let sign = if upper { 1 } else { 0-1 }
+    let point = (*plan).chosen
+    let n = rp_width(point)
+    let x = (*t).first
+    let y = (*t).second
+    var out: i64 = 0
+    var i: i64 = 0
+    while i < n {
+        let u = i as usize
+        var j = i
+        while j < n {
+            let v = j as usize
+            var w = rp_word(x,u)*rp_word(y,v)
+            if i != j { w = w+rp_word(x,v)*rp_word(y,u) }
+            let a = sign*w*rp_word(point,u)*rp_word(point,v)
+            let rho = if i == j { 1000 } else if a < 0 { (*t).low } else { (*t).high }
+            if (a > 0 && rho > 0) || (a < 0 && rho < 0) {
+                let mag = rp_abs(a)
+                out = out+(mag/1000)*rp_abs(rho)+((mag%1000)*rp_abs(rho)+999)/1000
+            }
+            j = j+1
+        }
+        i = i+1
+    }
+    sign*out
+}
+
+// Descending lexicographic traversal. Keep the first minimizer.
+// At each prefix, bisect against remaining floors for feasibility
+// and bound the cheapest suffix by charging each remaining cap.
+fn robust_search(t: *mut RobustInput, plan: *mut RobustPlan) -> i64 with Mut, Panic, Alloc, Div {
+    let floors = (*t).floors
+    let caps = (*t).caps
+    let prices = (*t).prices
+    let n = rp_width(floors)
+    let point = rp_vector(n)
+    let suffix = rp_vector(n+1)
+    let prefix = rp_vector(n+1)
+    rp_set_word(prefix,0,0)
+    rp_set_word(suffix,n as usize,0)
+    var k = n
+    while k > 0 {
+        k = k-1
+        let i = k as usize
+        let cap = rp_word(caps,i)
+        let floor = rp_word(floors,i)
+        if cap < floor { return 0-1 }
+        rp_set_word(point,i,floor)
+        let cost = (rp_word(prices,i)+cap)/(cap+1)
+        rp_set_word(suffix,i,rp_word(suffix,(k+1) as usize)+cost)
+    }
+    if !precision_fits(t,plan,point) { return 0-1 }
+    var best = n*80000000+1
+    var fresh = true
+    while k >= 0 {
+        let i = k as usize
+        let floor = rp_word(floors,i)
+        var value = rp_word(point,i)-1
+        if fresh {
+            var low = floor
+            var high = rp_word(caps,i)
+            while low < high {
+                let mid = low+(high-low+1)/2
+                rp_set_word(point,i,mid)
+                if precision_fits(t,plan,point) { low = mid } else { high = mid-1 }
+            }
+            value = low
+        }
+        var descend = false
+        if value >= floor {
+            let cost = rp_word(prefix,i)+(rp_word(prices,i)+value)/(value+1)
+            if cost+rp_word(suffix,(k+1) as usize) < best {
+                rp_set_word(point,i,value)
+                if k+1 == n {
+                    best = cost
+                    var pos: i64 = 0
+                    while pos < n {
+                        rp_set_word((*plan).chosen,pos as usize,rp_word(point,pos as usize))
+                        pos = pos+1
+                    }
+                } else {
+                    rp_set_word(prefix,(k+1) as usize,cost)
+                    descend = true
+                }
+            }
+        }
+        fresh = descend
+        if descend { k = k+1 } else {
+            rp_set_word(point,i,floor)
+            k = k-1
+        }
+    }
+    best
+}
+
+// Reject malformed input (450) separately from an unsatisfiable
+// precision contract (451). The caps bound all arithmetic before
+// search, so overflow cannot silently discard a cheaper point.
+pub fn robust_solve(t: *mut RobustInput, output: i64) -> i64 with Mut, Panic, Div, Alloc {
+    let n = rp_width((*t).caps)
+    if n < 2 || n*n > 268435454 || rp_width(output) != n+6 { return 450 }
+    if rp_width((*t).h) != n*n || rp_width((*t).limits)%(n+1) != 0 { return 450 }
+    if rp_width((*t).floors) != n || rp_width((*t).prices) != n { return 450 }
+    if rp_width((*t).lower) != n || rp_width((*t).upper) != n { return 450 }
+    if rp_width((*t).first) != n || rp_width((*t).second) != n { return 450 }
+    if (*t).low < 0-1000 || (*t).high > 1000 || (*t).low > (*t).high { return 450 }
+    if 1000+(n-1)*(*t).low < 0 || (*t).absolute < 0 || (*t).rms < 0 || (*t).rms > 80000000 { return 450 }
+    var k = n
+    while k < rp_width((*t).limits) {
+        let ceiling = rp_word((*t).limits,k as usize)
+        if ceiling < 0 || ceiling == 9223372036854775807 { return 450 }
+        k = k+n+1
+    }
+    let caps = (*t).caps
+    var room = (9223372036854775807-999)/4096/4096
+    var first_room = 3037000499
+    var second_room = 3037000499
+    var monotone = (*t).low >= 0
+    k = 0
+    while k < n {
+        let i = k as usize
+        let cap = rp_word(caps,i)
+        let price = rp_word((*t).prices,i)
+        if cap < 0 || cap > 4096 || price < 1 || price > 80000000 || rp_word((*t).floors,i) < 0 { return 450 }
+        if rp_word((*t).lower,i) > rp_word((*t).upper,i) { return 450 }
+        if rp_word((*t).lower,i) < 0 { monotone = false }
+        let a = rp_word((*t).first,i)
+        let b = rp_word((*t).second,i)
+        if a < 0-370727 || a > 370727 || b < 0-370727 || b > 370727 { return 450 }
+        first_room = first_room-rp_abs(a)*cap
+        second_room = second_room-rp_abs(b)*cap
+        if first_room < 0 || second_room < 0 { return 450 }
+        var j = k
+        while j < n {
+            let w = rp_word((*t).h,(k*n+j) as usize)
+            if w != rp_word((*t).h,(j*n+k) as usize) { return 450 }
+            if w < 0 { monotone = false }
+            if k == j && w%2 != 0 { return 450 }
+            let c = if k == j { w/2 } else { w }
+            if c < 0-room || c > room { return 450 }
+            room = room-rp_abs(c)
+            j = j+1
+        }
+        k = k+1
+    }
+    let plan = heap_alloc(56) as *mut RobustPlan
+    if (plan as i64) == 0 { panic("robust plan allocation failed") }
+    (*plan).chosen = rp_vector(n)
+    (*plan).nominal = rp_vector(n)
+    (*plan).gradient = rp_vector(n)
+    (*plan).active = rp_vector(n)
+    (*plan).curve = 0
+    (*plan).variance = 0
+    (*plan).absolute = 0
+    // Use a local copy of the handles to preserve caller-owned bounds.
+    var local = *t
+    if monotone { local.lower = local.upper }
+    let model = &!local as *mut RobustInput
+    k = 0
+    while k < n {
+        rp_set_word((*plan).nominal,k as usize,rp_word(local.lower,k as usize))
+        k = k+1
+    }
+    while true {
+        if !robust_extreme(plan,model,caps) { return 450 }
+        if !robust_advance((*plan).nominal,local.lower,local.upper) { break }
+    }
+    let cost = robust_search(model,plan)
+    if cost < 0 || !precision_fits(model,plan,(*plan).chosen) { return 451 }
+    var l: i64 = 0
+    var h = (*t).rms
+    while l < h {
+        let mid = l+(h-l)/2
+        if 1000*mid*mid >= (*plan).variance { h = mid } else { l = mid+1 }
+    }
+    k = 0
+    while k < n {
+        rp_set_word(output,k as usize,rp_word((*plan).chosen,k as usize))
+        k = k+1
+    }
+    rp_set_word(output,n as usize,cost)
+    rp_set_word(output,(n+1) as usize,l+(*plan).curve)
+    rp_set_word(output,(n+2) as usize,(*plan).absolute)
+    rp_set_word(output,(n+3) as usize,((*plan).variance+999)/1000)
+    rp_set_word(output,(n+4) as usize,robust_enclosure(plan,t,false))
+    rp_set_word(output,(n+5) as usize,robust_enclosure(plan,t,true))
+    0
+}
