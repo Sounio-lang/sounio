@@ -16,4 +16,8 @@ int main() {
     std::printf("equal_eps_ab=%.6f\n", std::hypot(u_old, u_old));
     std::printf("same_source_diff=%.6f\n", std::fabs(1.0 - 1.0) * u_old);
     std::printf("scaled=%.6f\n", 10.0 * u_old);
+    std::printf("certain=%.6f\n", 0.0);
+    std::printf("inline_quarter=%.6f\n", 0.25);
+    // y = 1 + m1 + m2 + m3 + m4, independent measurements with u = 0.1.
+    std::printf("four_draws=%.6f\n", std::sqrt(4.0 * 0.1 * 0.1));
 }

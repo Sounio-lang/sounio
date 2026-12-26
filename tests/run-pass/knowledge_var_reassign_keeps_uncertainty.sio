@@ -20,12 +20,30 @@
 //@ expect-stdout: taken_v=0.500000
 //@ expect-stdout: loop_a=0.010000
 //@ expect-stdout: loop_v=0.500000
+//@ expect-stdout: inline_z=0.010000
+//@ expect-stdout: inline_x=0.500000
+//@ expect-stdout: inline_lit_init=0.250000
+//@ expect-stdout: plain_call=0.000000
+//@ expect-stdout: plain_call_use=0.000000
+//@ expect-stdout: k_call=0.500000
+//@ expect-stdout: k_call_use=0.500000
+//@ expect-stdout: k_call_fresh=0.500000
+//@ expect-stdout: fresh_skipped=0.010000
+//@ expect-stdout: fresh_taken=0.500000
+//@ expect-stdout: fresh_sc_skipped=0.000000
+//@ expect-stdout: fresh_sc_taken=0.500000
+//@ expect-stdout: fresh_loop_v=0.500000
+//@ expect-stdout: fresh_loop_y=0.200000
+//@ expect-stdout: fresh_loop_zero_v=0.010000
 //@ expect-stdout: KNOWLEDGE_VAR_REASSIGN_OK
 //
 // A `var` keeps its uncertainty in fixed registers that assignment overwrites.
 // `let a = v.value` bound `a` to those registers, so once any measure() had run
 // `a` read 0.5 after `v` was reassigned. In the same setting `var v = src()`
 // started with a zero variance slot, so `v.value` read 0.
+// Assignment also kept the old uncertainty when the right side was an inline
+// `measure(..).value` or a call, and with no earlier measure() a `var` updated
+// inside an `if` that did not run read an undefined register.
 
 fn src() -> Knowledge<f64> with Epistemic {
     measure(1.78, uncertainty: 0.01)
@@ -127,6 +145,83 @@ fn looped() -> i64 with IO, Mut, Div, Panic, Alloc, Epistemic {
     fails + check("loop_v=", uncertainty_of(v.value), 0.5)
 }
 
+fn src2() -> Knowledge<f64> with Epistemic {
+    measure(2.0, uncertainty: 0.5)
+}
+
+fn plain() -> f64 {
+    7.0
+}
+
+fn inline_measure() -> i64 with IO, Mut, Div, Panic, Alloc, Epistemic {
+    var x = measure(1.78, uncertainty: 0.01).value
+    let z = x
+    x = measure(2.0, uncertainty: 0.5).value
+    var fails: i64 = check("inline_z=", uncertainty_of(z), 0.01)
+    fails = fails + check("inline_x=", uncertainty_of(x), 0.5)
+    var y = 1.0
+    y = measure(2.0, uncertainty: 0.25).value
+    fails + check("inline_lit_init=", uncertainty_of(y), 0.25)
+}
+
+fn opaque_rhs() -> i64 with IO, Mut, Div, Panic, Alloc, Epistemic {
+    var y = measure(1.78, uncertainty: 0.01).value
+    y = plain()
+    var fails: i64 = check("plain_call=", uncertainty_of(y), 0.0)
+    fails = fails + check("plain_call_use=", uncertainty_of(y * 2.0), 0.0)
+    var v = src()
+    v = src2()
+    fails = fails + check("k_call=", uncertainty_of(v.value), 0.5)
+    fails + check("k_call_use=", uncertainty_of(v.value * 1.0), 0.5)
+}
+
+fn opaque_rhs_fresh() -> i64 with IO, Mut, Div, Panic, Alloc, Epistemic {
+    var v = src()
+    v = src2()
+    check("k_call_fresh=", uncertainty_of(v.value), 0.5)
+}
+
+// No measure() has run in the function when the `var` is declared.
+fn fresh_branch(go: bool, label: string, want: f64) -> i64 with IO, Mut, Div, Panic, Alloc, Epistemic {
+    var v = src()
+    if go {
+        v = measure(2.0, uncertainty: 0.5)
+    }
+    check(label, uncertainty_of(v.value), want)
+}
+
+fn fresh_scalar(go: bool, label: string, want: f64) -> i64 with IO, Mut, Div, Panic, Alloc, Epistemic {
+    var y = 1.0
+    if go {
+        y = measure(2.0, uncertainty: 0.5).value
+    }
+    check(label, uncertainty_of(y), want)
+}
+
+// The first measure() of the function sits inside the loop body.
+fn fresh_loop_zero(n: i64) -> i64 with IO, Mut, Div, Panic, Alloc, Epistemic {
+    var v = src()
+    var i = 0
+    while i < n {
+        v = measure(2.0, uncertainty: 0.5)
+        i = i + 1
+    }
+    check("fresh_loop_zero_v=", uncertainty_of(v.value), 0.01)
+}
+
+fn fresh_loop() -> i64 with IO, Mut, Div, Panic, Alloc, Epistemic {
+    var y = 1.0
+    var v = src()
+    var i = 0
+    while i < 4 {
+        v = measure(2.0, uncertainty: 0.5)
+        y = y + measure(2.0, uncertainty: 0.1).value
+        i = i + 1
+    }
+    var fails: i64 = check("fresh_loop_v=", uncertainty_of(v.value), 0.5)
+    fails + check("fresh_loop_y=", uncertainty_of(y), 0.2)
+}
+
 fn main() -> i32 with IO, Mut, Div, Panic, Alloc, Epistemic {
     var fails: i64 = first()
     fails = fails + later()
@@ -136,6 +231,15 @@ fn main() -> i32 with IO, Mut, Div, Panic, Alloc, Epistemic {
     fails = fails + branch(false, "skipped_a=", "skipped_v=", 0.01)
     fails = fails + branch(true, "taken_a=", "taken_v=", 0.5)
     fails = fails + looped()
+    fails = fails + inline_measure()
+    fails = fails + opaque_rhs()
+    fails = fails + opaque_rhs_fresh()
+    fails = fails + fresh_branch(false, "fresh_skipped=", 0.01)
+    fails = fails + fresh_branch(true, "fresh_taken=", 0.5)
+    fails = fails + fresh_scalar(false, "fresh_sc_skipped=", 0.0)
+    fails = fails + fresh_scalar(true, "fresh_sc_taken=", 0.5)
+    fails = fails + fresh_loop()
+    fails = fails + fresh_loop_zero(0)
     if fails != 0 {
         println("KNOWLEDGE_VAR_REASSIGN_FAIL")
         return 1
