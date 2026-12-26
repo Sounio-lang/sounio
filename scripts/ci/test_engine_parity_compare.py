@@ -118,6 +118,36 @@ class ParityComparison(unittest.TestCase):
             self.check("AGREE\ta\nAGREE\tb\n")
 
 
+class PairedControls(unittest.TestCase):
+    def test_original_and_partner_are_both_required(self):
+        import engine_parity_pairs as pairs
+        rows = {str(Path("tests/run-pass") / path.name): "AGREE"
+                for path in pairs.PASS.glob("*.sio")}
+        rows.update(pairs.read_rows(pairs.ROOT / "tests/engine_parity_baseline.txt", baseline=True))
+        self.assertEqual(pairs.check_inventory(rows), 539)
+        for path in ("tests/run-pass/ns_source_cap_unknown_trace.sio",
+                     "tests/run-pass/parity_pair_ns_source_cap_unknown_trace.sio"):
+            with self.assertRaises(ValueError):
+                pairs.check_inventory({k: v for k, v in rows.items() if k != path})
+        with self.assertRaises(ValueError):
+            pairs.check_inventory({**rows, "tests/run-pass/parity_pair_ns_source_cap_unknown_trace.sio": "NEITHER"})
+
+    def test_indirect_call_cannot_inherit_direct_projection(self):
+        from engine_parity_pairs import check_trace
+        trace = "NS_TRACE measure=3\nNS_TRACE measure=1\nNS_TRACE call=1\nNS_TRACE call=-1\nNS_TRACE call=-1"
+        check_trace("ns_indirect_call_top_trace", trace)
+        with self.assertRaises(ValueError):
+            check_trace("ns_indirect_call_top_trace", trace.replace("call=-1", "call=1", 1))
+
+    def test_mpfr_payload_sources_match_generator(self):
+        import runpy
+        root = Path(__file__).resolve().parents[2]
+        render = runpy.run_path(str(root / "scripts/dev/emit_parity_limb_pairs.py"))["render"]
+        for width, name in ((128, "f128_v0b_literal_smoke"), (256, "f256_v0b_literal_forms")):
+            path = root / f"tests/run-pass/parity_pair_{name}.sio"
+            self.assertEqual(render(width, name), path.read_text())
+
+
 class ParityWorker(unittest.TestCase):
     """Exercise the actual nightly worker with independent compiler stubs."""
 

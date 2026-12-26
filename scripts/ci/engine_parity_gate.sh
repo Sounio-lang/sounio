@@ -375,5 +375,11 @@ scope=full
 if [[ -n "$ONLY" ]]; then scope=subset; fi
 if [[ "$UPDATE_BASELINE" = 1 ]]; then scope=retire; fi
 if [[ "$ABSOLUTE" = 1 ]]; then scope=absolute; fi
+# The historical controls retain their own raw verdicts. Check both sides
+# against independent expectations before permitting any retirement.
+if [[ -z "$ONLY" ]]; then
+    python3 -B scripts/ci/engine_parity_pairs.py "$LEAN" "$MADAROS" "$TIMEOUT" \
+        "$WORK/results.tsv" || exit 1
+fi
 python3 scripts/ci/engine_parity_compare.py "$scope" "$WORK/expected.txt" \
     "$WORK/results.tsv" "$BASELINE"
