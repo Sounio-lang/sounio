@@ -1,0 +1,545 @@
+// Linux x86-64, Quadro RTX 8000. Redirect fd 3 and 4 to the observed
+// and predicted little-endian records. HIT and SEPARATED rows are sorted.
+// TENT_DISABLE_DETECTOR=1 must fail the first fixture before the workload.
+use llm::raw_memory::{ptr_read_i64_le, ptr_read_u32_le, ptr_read_u8, ptr_write_i64_le}
+use llm::bf16_kernels::{bf16_cstr_append}
+use llm::hal::{CudaDriverSession, cuda_session_open, cuda_session_close, cuda_session_is_ok,
+    cuda_session_sm_version, cuda_module_load_ptx_ptr_ex, cuda_module_get_fn, cuda_module_unload,
+    cuda_mem_alloc, cuda_mem_free, cuda_memcpy_h2d, cuda_memcpy_d2h, cuda_launch_6param_1d, hal_getenv_ptr}
+
+// Each launch covers 65536 trajectories. The first three 1 MiB planes
+// hold observed records, predicted records, and separation metadata.
+// The tail has eight hit slots per thread. Count every hit and reject
+// the launch on the host if any thread exceeded its slots.
+fn tent_ptx(buf: i64) -> i64 with Mut {
+    var n: i64 = 0
+    n = bf16_cstr_append(buf, n, ".version 7.0\n")
+    n = bf16_cstr_append(buf, n, ".target sm_75\n")
+    n = bf16_cstr_append(buf, n, ".address_size 64\n")
+    n = bf16_cstr_append(buf, n, "\n")
+    n = bf16_cstr_append(buf, n, ".visible .entry tent(\n")
+    n = bf16_cstr_append(buf, n, "    .param .u64 buf, .param .u32 first, .param .u32 fx,\n")
+    n = bf16_cstr_append(buf, n, "    .param .u32 fma_word, .param .u32 fb, .param .u32 enabled) {\n")
+    n = bf16_cstr_append(buf, n, "    .reg .b32 %idx, %i, %tmp, %x, %ma, %b, %key, %fixed_b, %A, %exp;\n")
+    n = bf16_cstr_append(buf, n, "    .reg .b32 %y, %px, %py, %t, %limit, %on, %nhit, %sep;\n")
+    n = bf16_cstr_append(buf, n, "    .reg .b32 %h1, %h2, %z, %ph1, %ph2, %pz, %first_sep, %diff, %later;\n")
+    n = bf16_cstr_append(buf, n, "    .reg .b64 %root, %base, %off, %hitptr, %s, %abs_s, %prod;\n")
+    n = bf16_cstr_append(buf, n, "    .reg .f32 %xf, %maf, %bf, %yf;\n")
+    n = bf16_cstr_append(buf, n, "    .reg .pred %p, %zero, %separates, %negative, %disabled, %fixture;\n")
+    n = bf16_cstr_append(buf, n, "\n")
+    n = bf16_cstr_append(buf, n, "    mov.u32 %idx, %ctaid.x;\n")
+    n = bf16_cstr_append(buf, n, "    mov.u32 %tmp, %ntid.x;\n")
+    n = bf16_cstr_append(buf, n, "    mov.u32 %i, %tid.x;\n")
+    n = bf16_cstr_append(buf, n, "    mad.lo.u32 %idx, %idx, %tmp, %i;\n")
+    n = bf16_cstr_append(buf, n, "    ld.param.u64 %root, [buf];\n")
+    n = bf16_cstr_append(buf, n, "    mul.wide.u32 %off, %idx, 16;\n")
+    n = bf16_cstr_append(buf, n, "    add.u64 %base, %root, %off;\n")
+    n = bf16_cstr_append(buf, n, "    mul.wide.u32 %off, %idx, 128;\n")
+    n = bf16_cstr_append(buf, n, "    add.u64 %hitptr, %root, %off;\n")
+    n = bf16_cstr_append(buf, n, "    add.u64 %hitptr, %hitptr, 3145728;\n")
+    n = bf16_cstr_append(buf, n, "\n")
+    n = bf16_cstr_append(buf, n, "    ld.param.u32 %on, [enabled];\n")
+    n = bf16_cstr_append(buf, n, "    setp.eq.u32 %disabled, %on, 0;\n")
+    n = bf16_cstr_append(buf, n, "    ld.param.u32 %fixed_b, [fb];\n")
+    n = bf16_cstr_append(buf, n, "    ld.param.u32 %x, [fx];\n")
+    n = bf16_cstr_append(buf, n, "    ld.param.u32 %ma, [fma_word];\n")
+    n = bf16_cstr_append(buf, n, "    ld.param.u32 %i, [first];\n")
+    n = bf16_cstr_append(buf, n, "    mov.u32 %limit, 16384;\n")
+    n = bf16_cstr_append(buf, n, "    mov.u32 %key, 0;\n")
+    n = bf16_cstr_append(buf, n, "    setp.ne.u32 %fixture, %fixed_b, 0;\n")
+    n = bf16_cstr_append(buf, n, "    @%fixture mov.u32 %limit, %i;\n")
+    n = bf16_cstr_append(buf, n, "    @%fixture bra INIT;\n")
+    n = bf16_cstr_append(buf, n, "    add.u32 %i, %i, %idx;\n")
+    n = bf16_cstr_append(buf, n, "    mul.lo.u32 %i, %i, 3;\n")
+    n = bf16_cstr_append(buf, n, "    xor.b32 %ma, %i, 0x20261226;\n")
+    n = bf16_cstr_append(buf, n, "    add.u32 %x, %i, 1;\n")
+    n = bf16_cstr_append(buf, n, "    xor.b32 %x, %x, 0x20261226;\n")
+    n = bf16_cstr_append(buf, n, "    add.u32 %key, %i, 2;\n")
+    n = bf16_cstr_append(buf, n, "    xor.b32 %key, %key, 0x20261226;\n")
+    n = bf16_cstr_append(buf, n, "    shr.u32 %tmp, %ma, 16;\n")
+    n = bf16_cstr_append(buf, n, "    xor.b32 %ma, %ma, %tmp;\n")
+    n = bf16_cstr_append(buf, n, "    mul.lo.u32 %ma, %ma, 0x85ebca6b;\n")
+    n = bf16_cstr_append(buf, n, "    shr.u32 %tmp, %ma, 13;\n")
+    n = bf16_cstr_append(buf, n, "    xor.b32 %ma, %ma, %tmp;\n")
+    n = bf16_cstr_append(buf, n, "    mul.lo.u32 %ma, %ma, 0xc2b2ae35;\n")
+    n = bf16_cstr_append(buf, n, "    shr.u32 %tmp, %ma, 16;\n")
+    n = bf16_cstr_append(buf, n, "    xor.b32 %ma, %ma, %tmp;\n")
+    n = bf16_cstr_append(buf, n, "    shr.u32 %tmp, %x, 16;\n")
+    n = bf16_cstr_append(buf, n, "    xor.b32 %x, %x, %tmp;\n")
+    n = bf16_cstr_append(buf, n, "    mul.lo.u32 %x, %x, 0x85ebca6b;\n")
+    n = bf16_cstr_append(buf, n, "    shr.u32 %tmp, %x, 13;\n")
+    n = bf16_cstr_append(buf, n, "    xor.b32 %x, %x, %tmp;\n")
+    n = bf16_cstr_append(buf, n, "    mul.lo.u32 %x, %x, 0xc2b2ae35;\n")
+    n = bf16_cstr_append(buf, n, "    shr.u32 %tmp, %x, 16;\n")
+    n = bf16_cstr_append(buf, n, "    xor.b32 %x, %x, %tmp;\n")
+    n = bf16_cstr_append(buf, n, "    shr.u32 %tmp, %key, 16;\n")
+    n = bf16_cstr_append(buf, n, "    xor.b32 %key, %key, %tmp;\n")
+    n = bf16_cstr_append(buf, n, "    mul.lo.u32 %key, %key, 0x85ebca6b;\n")
+    n = bf16_cstr_append(buf, n, "    shr.u32 %tmp, %key, 13;\n")
+    n = bf16_cstr_append(buf, n, "    xor.b32 %key, %key, %tmp;\n")
+    n = bf16_cstr_append(buf, n, "    mul.lo.u32 %key, %key, 0xc2b2ae35;\n")
+    n = bf16_cstr_append(buf, n, "    shr.u32 %tmp, %key, 16;\n")
+    n = bf16_cstr_append(buf, n, "    xor.b32 %key, %key, %tmp;\n")
+    n = bf16_cstr_append(buf, n, "    and.b32 %ma, %ma, 0x1fffff;\n")
+    n = bf16_cstr_append(buf, n, "    or.b32 %ma, %ma, 0xbfa00000;\n")
+    n = bf16_cstr_append(buf, n, "    and.b32 %x, %x, 0x7fffff;\n")
+    n = bf16_cstr_append(buf, n, "    or.b32 %x, %x, 0x03000000;\n")
+    n = bf16_cstr_append(buf, n, "INIT:\n")
+    n = bf16_cstr_append(buf, n, "    mov.b32 %maf, %ma;\n")
+    n = bf16_cstr_append(buf, n, "    and.b32 %A, %ma, 0x7fffff;\n")
+    n = bf16_cstr_append(buf, n, "    or.b32 %A, %A, 0x800000;\n")
+    n = bf16_cstr_append(buf, n, "    mov.u32 %t, 0;\n")
+    n = bf16_cstr_append(buf, n, "    mov.u32 %nhit, 0;\n")
+    n = bf16_cstr_append(buf, n, "    mov.u32 %first_sep, 0;\n")
+    n = bf16_cstr_append(buf, n, "    mov.u32 %diff, 0;\n")
+    n = bf16_cstr_append(buf, n, "    mov.u32 %later, 0;\n")
+    n = bf16_cstr_append(buf, n, "    mov.u32 %h1, 0x811c9dc5;\n")
+    n = bf16_cstr_append(buf, n, "    mov.u32 %h2, 0x9e3779b9;\n")
+    n = bf16_cstr_append(buf, n, "    mov.u32 %z, 0;\n")
+    n = bf16_cstr_append(buf, n, "    mov.u32 %px, 0;\n")
+    n = bf16_cstr_append(buf, n, "    mov.u32 %ph1, 0;\n")
+    n = bf16_cstr_append(buf, n, "    mov.u32 %ph2, 0;\n")
+    n = bf16_cstr_append(buf, n, "    mov.u32 %pz, 0;\n")
+    n = bf16_cstr_append(buf, n, "LOOP:\n")
+    n = bf16_cstr_append(buf, n, "    @%fixture mov.u32 %b, %fixed_b;\n")
+    n = bf16_cstr_append(buf, n, "    @%fixture bra STEP;\n")
+    n = bf16_cstr_append(buf, n, "    mov.u32 %b, %key;\n")
+    n = bf16_cstr_append(buf, n, "    add.u32 %key, %key, 0x9e3779b9;\n")
+    n = bf16_cstr_append(buf, n, "    shr.u32 %tmp, %b, 16;\n")
+    n = bf16_cstr_append(buf, n, "    xor.b32 %b, %b, %tmp;\n")
+    n = bf16_cstr_append(buf, n, "    mul.lo.u32 %b, %b, 0x85ebca6b;\n")
+    n = bf16_cstr_append(buf, n, "    shr.u32 %tmp, %b, 13;\n")
+    n = bf16_cstr_append(buf, n, "    xor.b32 %b, %b, %tmp;\n")
+    n = bf16_cstr_append(buf, n, "    mul.lo.u32 %b, %b, 0xc2b2ae35;\n")
+    n = bf16_cstr_append(buf, n, "    shr.u32 %tmp, %b, 16;\n")
+    n = bf16_cstr_append(buf, n, "    xor.b32 %b, %b, %tmp;\n")
+    n = bf16_cstr_append(buf, n, "    and.b32 %b, %b, 0x7fffff;\n")
+    n = bf16_cstr_append(buf, n, "    or.b32 %b, %b, 0x03000000;\n")
+    n = bf16_cstr_append(buf, n, "STEP:\n")
+    n = bf16_cstr_append(buf, n, "    mov.b32 %bf, %b;\n")
+    n = bf16_cstr_append(buf, n, "    and.b32 %tmp, %x, 0x7fffffff;\n")
+    n = bf16_cstr_append(buf, n, "    mov.b32 %xf, %tmp;\n")
+    n = bf16_cstr_append(buf, n, "    fma.rn.ftz.f32 %yf, %maf, %xf, %bf;\n")
+    n = bf16_cstr_append(buf, n, "    mov.b32 %y, %yf;\n")
+    n = bf16_cstr_append(buf, n, "    add.u32 %t, %t, 1;\n")
+    n = bf16_cstr_append(buf, n, "    and.b32 %tmp, %y, 0x7fffffff;\n")
+    n = bf16_cstr_append(buf, n, "    setp.ne.u32 %p, %tmp, 0x00800000;\n")
+    n = bf16_cstr_append(buf, n, "    @%p bra OBSERVED;\n")
+    n = bf16_cstr_append(buf, n, "    @%disabled bra OBSERVED;\n")
+    n = bf16_cstr_append(buf, n, "    bfe.u32 %exp, %b, 23, 8;\n")
+    n = bf16_cstr_append(buf, n, "    and.b32 %tmp, %b, 0x7fffff;\n")
+    n = bf16_cstr_append(buf, n, "    or.b32 %tmp, %tmp, 0x800000;\n")
+    n = bf16_cstr_append(buf, n, "    sub.u32 %exp, %exp, 1;\n")
+    n = bf16_cstr_append(buf, n, "    shl.b32 %tmp, %tmp, %exp;\n")
+    n = bf16_cstr_append(buf, n, "    cvt.u64.u32 %s, %tmp;\n")
+    n = bf16_cstr_append(buf, n, "    shl.b64 %s, %s, 23;\n")
+    n = bf16_cstr_append(buf, n, "    bfe.u32 %exp, %x, 23, 8;\n")
+    n = bf16_cstr_append(buf, n, "    and.b32 %tmp, %x, 0x7fffff;\n")
+    n = bf16_cstr_append(buf, n, "    or.b32 %tmp, %tmp, 0x800000;\n")
+    n = bf16_cstr_append(buf, n, "    setp.eq.u32 %zero, %exp, 0;\n")
+    n = bf16_cstr_append(buf, n, "    sub.u32 %exp, %exp, 1;\n")
+    n = bf16_cstr_append(buf, n, "    shl.b32 %tmp, %tmp, %exp;\n")
+    n = bf16_cstr_append(buf, n, "    @%zero mov.u32 %tmp, 0;\n")
+    n = bf16_cstr_append(buf, n, "    mul.wide.u32 %prod, %A, %tmp;\n")
+    n = bf16_cstr_append(buf, n, "    sub.s64 %s, %s, %prod;\n")
+    n = bf16_cstr_append(buf, n, "    abs.s64 %abs_s, %s;\n")
+    n = bf16_cstr_append(buf, n, "    setp.lt.u64 %separates, %abs_s, 0x400000000000;\n")
+    n = bf16_cstr_append(buf, n, "    mov.u32 %sep, 0;\n")
+    n = bf16_cstr_append(buf, n, "    @%separates mov.u32 %sep, 1;\n")
+    n = bf16_cstr_append(buf, n, "    setp.lt.u32 %p, %nhit, 8;\n")
+    n = bf16_cstr_append(buf, n, "    @%p st.global.v4.u32 [%hitptr], {%t, %x, %b, %sep};\n")
+    n = bf16_cstr_append(buf, n, "    @%p add.u64 %hitptr, %hitptr, 16;\n")
+    n = bf16_cstr_append(buf, n, "    add.u32 %nhit, %nhit, 1;\n")
+    n = bf16_cstr_append(buf, n, "    @!%separates bra OBSERVED;\n")
+    n = bf16_cstr_append(buf, n, "    setp.ne.u32 %p, %first_sep, 0;\n")
+    n = bf16_cstr_append(buf, n, "    @%p bra OBSERVED;\n")
+    n = bf16_cstr_append(buf, n, "\n")
+    n = bf16_cstr_append(buf, n, "    mov.u32 %first_sep, %t;\n")
+    n = bf16_cstr_append(buf, n, "    mov.u32 %ph1, %h1;\n")
+    n = bf16_cstr_append(buf, n, "    mov.u32 %ph2, %h2;\n")
+    n = bf16_cstr_append(buf, n, "    mov.u32 %pz, %z;\n")
+    n = bf16_cstr_append(buf, n, "    setp.lt.s64 %negative, %s, 0;\n")
+    n = bf16_cstr_append(buf, n, "    selp.u32 %py, 0x80000000, 0, %negative;\n")
+    n = bf16_cstr_append(buf, n, "OBSERVED:\n")
+    n = bf16_cstr_append(buf, n, "    and.b32 %tmp, %y, 0x7fffffff;\n")
+    n = bf16_cstr_append(buf, n, "    setp.eq.u32 %zero, %tmp, 0;\n")
+    n = bf16_cstr_append(buf, n, "    @%zero add.u32 %z, %z, 1;\n")
+    n = bf16_cstr_append(buf, n, "    xor.b32 %h1, %h1, %y;\n")
+    n = bf16_cstr_append(buf, n, "    mul.lo.u32 %h1, %h1, 16777619;\n")
+    n = bf16_cstr_append(buf, n, "    xor.b32 %h2, %h2, %y;\n")
+    n = bf16_cstr_append(buf, n, "    shf.l.wrap.b32 %h2, %h2, %h2, 13;\n")
+    n = bf16_cstr_append(buf, n, "    mad.lo.u32 %h2, %h2, 0x85ebca6b, 0xc2b2ae35;\n")
+    n = bf16_cstr_append(buf, n, "    mov.b32 %x, %y;\n")
+    n = bf16_cstr_append(buf, n, "    setp.eq.u32 %p, %first_sep, 0;\n")
+    n = bf16_cstr_append(buf, n, "    @%p bra NEXT;\n")
+    n = bf16_cstr_append(buf, n, "    setp.eq.u32 %p, %first_sep, %t;\n")
+    n = bf16_cstr_append(buf, n, "    @%p bra PREDICTED;\n")
+    n = bf16_cstr_append(buf, n, "\n")
+    n = bf16_cstr_append(buf, n, "    and.b32 %tmp, %px, 0x7fffffff;\n")
+    n = bf16_cstr_append(buf, n, "    mov.b32 %xf, %tmp;\n")
+    n = bf16_cstr_append(buf, n, "    fma.rn.ftz.f32 %yf, %maf, %xf, %bf;\n")
+    n = bf16_cstr_append(buf, n, "    mov.b32 %py, %yf;\n")
+    n = bf16_cstr_append(buf, n, "    and.b32 %tmp, %py, 0x7fffffff;\n")
+    n = bf16_cstr_append(buf, n, "    setp.ne.u32 %p, %tmp, 0x00800000;\n")
+    n = bf16_cstr_append(buf, n, "    @%p bra PREDICTED;\n")
+    n = bf16_cstr_append(buf, n, "    bfe.u32 %exp, %b, 23, 8;\n")
+    n = bf16_cstr_append(buf, n, "    and.b32 %tmp, %b, 0x7fffff;\n")
+    n = bf16_cstr_append(buf, n, "    or.b32 %tmp, %tmp, 0x800000;\n")
+    n = bf16_cstr_append(buf, n, "    sub.u32 %exp, %exp, 1;\n")
+    n = bf16_cstr_append(buf, n, "    shl.b32 %tmp, %tmp, %exp;\n")
+    n = bf16_cstr_append(buf, n, "    cvt.u64.u32 %s, %tmp;\n")
+    n = bf16_cstr_append(buf, n, "    shl.b64 %s, %s, 23;\n")
+    n = bf16_cstr_append(buf, n, "    bfe.u32 %exp, %px, 23, 8;\n")
+    n = bf16_cstr_append(buf, n, "    and.b32 %tmp, %px, 0x7fffff;\n")
+    n = bf16_cstr_append(buf, n, "    or.b32 %tmp, %tmp, 0x800000;\n")
+    n = bf16_cstr_append(buf, n, "    setp.eq.u32 %zero, %exp, 0;\n")
+    n = bf16_cstr_append(buf, n, "    sub.u32 %exp, %exp, 1;\n")
+    n = bf16_cstr_append(buf, n, "    shl.b32 %tmp, %tmp, %exp;\n")
+    n = bf16_cstr_append(buf, n, "    @%zero mov.u32 %tmp, 0;\n")
+    n = bf16_cstr_append(buf, n, "    mul.wide.u32 %prod, %A, %tmp;\n")
+    n = bf16_cstr_append(buf, n, "    sub.s64 %s, %s, %prod;\n")
+    n = bf16_cstr_append(buf, n, "    abs.s64 %abs_s, %s;\n")
+    n = bf16_cstr_append(buf, n, "    setp.lt.u64 %separates, %abs_s, 0x400000000000;\n")
+    n = bf16_cstr_append(buf, n, "    @!%separates bra PREDICTED;\n")
+    n = bf16_cstr_append(buf, n, "    add.u32 %later, %later, 1;\n")
+    n = bf16_cstr_append(buf, n, "    setp.lt.s64 %negative, %s, 0;\n")
+    n = bf16_cstr_append(buf, n, "    selp.u32 %py, 0x80000000, 0, %negative;\n")
+    n = bf16_cstr_append(buf, n, "PREDICTED:\n")
+    n = bf16_cstr_append(buf, n, "    and.b32 %tmp, %py, 0x7fffffff;\n")
+    n = bf16_cstr_append(buf, n, "    setp.eq.u32 %zero, %tmp, 0;\n")
+    n = bf16_cstr_append(buf, n, "    @%zero add.u32 %pz, %pz, 1;\n")
+    n = bf16_cstr_append(buf, n, "    xor.b32 %ph1, %ph1, %py;\n")
+    n = bf16_cstr_append(buf, n, "    mul.lo.u32 %ph1, %ph1, 16777619;\n")
+    n = bf16_cstr_append(buf, n, "    xor.b32 %ph2, %ph2, %py;\n")
+    n = bf16_cstr_append(buf, n, "    shf.l.wrap.b32 %ph2, %ph2, %ph2, 13;\n")
+    n = bf16_cstr_append(buf, n, "    mad.lo.u32 %ph2, %ph2, 0x85ebca6b, 0xc2b2ae35;\n")
+    n = bf16_cstr_append(buf, n, "    setp.ne.u32 %p, %y, %py;\n")
+    n = bf16_cstr_append(buf, n, "    @%p add.u32 %diff, %diff, 1;\n")
+    n = bf16_cstr_append(buf, n, "    mov.b32 %px, %py;\n")
+    n = bf16_cstr_append(buf, n, "NEXT:\n")
+    n = bf16_cstr_append(buf, n, "    setp.lt.u32 %p, %t, %limit;\n")
+    n = bf16_cstr_append(buf, n, "    @%p bra LOOP;\n")
+    n = bf16_cstr_append(buf, n, "\n")
+    n = bf16_cstr_append(buf, n, "    st.global.v4.u32 [%base], {%x, %z, %h1, %h2};\n")
+    n = bf16_cstr_append(buf, n, "    setp.eq.u32 %p, %first_sep, 0;\n")
+    n = bf16_cstr_append(buf, n, "    @%p st.global.v4.u32 [%base+1048576], {%x, %z, %h1, %h2};\n")
+    n = bf16_cstr_append(buf, n, "    @!%p st.global.v4.u32 [%base+1048576], {%px, %pz, %ph1, %ph2};\n")
+    n = bf16_cstr_append(buf, n, "    st.global.v4.u32 [%base+2097152], {%first_sep, %diff, %later, %nhit};\n")
+    n = bf16_cstr_append(buf, n, "    ret;\n")
+    n = bf16_cstr_append(buf, n, "}\n")
+    n
+}
+
+fn write_plane(fd: i64, addr: i64) -> bool with IO, Mut, Div, Panic {
+    var pos: i64 = 0
+    while pos < 1048576 {
+        let wrote = syscall6(1, fd, addr + pos, 1048576 - pos, 0, 0, 0)
+        if wrote <= 0 { return false }
+        pos = pos + wrote
+    }
+    true
+}
+
+fn print_word(word: i64) with IO, Mut, Div, Panic {
+    var shift: i64 = 28
+    while shift >= 0 {
+        print_char(str_char_at("0123456789abcdef", (word >> shift) & 15) as i32)
+        shift = shift - 4
+    }
+}
+
+fn monotonic_ns(buf: i64) -> i64 with IO, Mut {
+    let rc = syscall6(228, 1, buf, 0, 0, 0, 0)
+    if rc != 0 { return -1 }
+    ptr_read_i64_le(buf, 0) * 1000000000 + ptr_read_i64_le(buf, 8)
+}
+
+fn launch(s: &CudaDriverSession, kernel: i64, dev: i64, host: i64, first: i64,
+          fx: i64, ma: i64, fb: i64, enabled: i64) -> i64 with IO, Alloc, Mut {
+    // Fixtures use a single thread and the same plane offsets as the workload.
+    var off: i64 = 0
+    while off < 11534336 {
+        let _w = ptr_write_i64_le(host, off, -1)
+        off = off + 8
+    }
+    let blocks = if fb == 0 { 256 } else { 1 }
+    let threads = if fb == 0 { 256 } else { 1 }
+    if cuda_memcpy_h2d(s, dev, host, 11534336) != 0 { return -1 }
+    let before = monotonic_ns(host)
+    let rc = cuda_launch_6param_1d(s, kernel, blocks, threads, dev, first, fx, ma, fb, enabled)
+    let after = monotonic_ns(host)
+    if rc != 0 {
+        print("CUDA launch or sync status=")
+        print_int(rc)
+        println("")
+        return -1
+    }
+    if before < 0 || after < before || cuda_memcpy_d2h(s, host, dev, 11534336) != 0 { return -1 }
+    after - before
+}
+
+// Fixture-only integer oracle. Round to nearest even at the binary32
+// spacing, including the subnormal grid, before applying result FTZ.
+fn magnitude(word: i64) -> i64 {
+    let exponent = (word >> 23) & 255
+    if exponent == 0 { return 0 }
+    (0x800000 | (word & 0x7fffff)) << (exponent - 1)
+}
+
+fn exact_sum(x: i64, ma: i64, b: i64) -> i64 {
+    (magnitude(b) << 23) - (0x800000 | (ma & 0x7fffff)) * magnitude(x)
+}
+
+fn exact_abs(sum: i64) -> i64 {
+    if sum < 0 { 0 - sum } else { sum }
+}
+
+fn signed_zero(sum: i64) -> i64 {
+    if sum < 0 { 0x80000000 } else { 0 }
+}
+
+fn rounded_ftz(sum: i64) -> i64 {
+    let mag = exact_abs(sum)
+    var shift: i64 = 23
+    while (mag >> shift) >= 0x1000000 { shift = shift + 1 }
+    var q = mag >> shift
+    let half = 1 << (shift - 1)
+    let rem = mag & ((1 << shift) - 1)
+    if rem > half || (rem == half && (q & 1) != 0) { q = q + 1 }
+    if q < 0x800000 { return signed_zero(sum) }
+    signed_zero(sum) | (((shift - 23) << 23) + q)
+}
+
+struct Record {
+    word: i64,
+    zeros: i64,
+    h1: i64,
+    h2: i64,
+}
+
+fn advance(r: Record, y: i64) -> Record {
+    let b = r.h2 ^ y
+    let rotated = ((b << 13) | (b >> 19)) & 0xffffffff
+    let zero = if (y & 0x7fffffff) == 0 { 1 } else { 0 }
+    Record {
+        word: y,
+        zeros: r.zeros + zero,
+        h1: ((r.h1 ^ y) * 16777619) & 0xffffffff,
+        h2: (((rotated as u64) * 0x85ebca6bu64 + 0xc2b2ae35u64) & 0xffffffffu64) as i64,
+    }
+}
+
+fn matches(addr: i64, r: Record) -> bool {
+    ptr_read_u32_le(addr, 0) == r.word && ptr_read_u32_le(addr, 4) == r.zeros
+        && ptr_read_u32_le(addr, 8) == r.h1 && ptr_read_u32_le(addr, 12) == r.h2
+}
+
+fn fixture(s: &CudaDriverSession, kernel: i64, dev: i64, host: i64, enabled: i64,
+           x: i64, b: i64, steps: i64, expected_y: i64, expected_sep: i64) -> bool with IO, Alloc, Mut {
+    let ma: i64 = 0xbfa00000
+    if launch(s, kernel, dev, host, steps, x, ma, b, enabled) < 0 { return false }
+    let meta = host + 2097152
+    print("FIXTURE steps=")
+    print_int(steps)
+    print(" y=")
+    print_int(ptr_read_u32_le(host, 0))
+    print(" hits=")
+    print_int(ptr_read_u32_le(meta, 12))
+    print(" first_sep=")
+    print_int(ptr_read_u32_le(meta, 0))
+    println("")
+
+    var a = Record { word: x, zeros: 0, h1: 0x811c9dc5, h2: 0x9e3779b9 }
+    var p = a
+    var first_sep: i64 = 0
+    var hits: i64 = 0
+    var diff: i64 = 0
+    var later: i64 = 0
+    var t: i64 = 1
+    while t <= steps {
+        let sum = exact_sum(a.word, ma, b)
+        let y = rounded_ftz(sum)
+        let hit = (y & 0x7fffffff) == 0x00800000
+        let sep = if hit && exact_abs(sum) < 0x400000000000 { 1 } else { 0 }
+        if t == 1 && (y != expected_y || sep != expected_sep) { return false }
+        if hit {
+            if hits >= 8 { return false }
+            let row = host + 3145728 + 16 * hits
+            if ptr_read_u32_le(row, 0) != t || ptr_read_u32_le(row, 4) != a.word
+                || ptr_read_u32_le(row, 8) != b || ptr_read_u32_le(row, 12) != sep { return false }
+            hits = hits + 1
+        }
+        let pred_sum = exact_sum(p.word, ma, b)
+        var py = rounded_ftz(pred_sum)
+        if (py & 0x7fffffff) == 0x00800000 && exact_abs(pred_sum) < 0x400000000000 {
+            py = signed_zero(pred_sum)
+            if first_sep == 0 { first_sep = t } else { later = later + 1 }
+        }
+        if y != py { diff = diff + 1 }
+        a = advance(a, y)
+        p = advance(p, py)
+        t = t + 1
+    }
+    matches(host, a) && matches(host + 1048576, p)
+        && ptr_read_u32_le(meta, 0) == first_sep && ptr_read_u32_le(meta, 4) == diff
+        && ptr_read_u32_le(meta, 8) == later && ptr_read_u32_le(meta, 12) == hits
+}
+
+fn workload(s: &CudaDriverSession, kernel: i64, dev: i64, host: i64) -> bool with IO, Alloc, Mut, Div, Panic {
+    let enabled = if hal_getenv_ptr("TENT_DISABLE_DETECTOR") == 0 { 1 } else { 0 }
+    // Exact residuals in subnormal ulps: N-1/4, -N+1/2, +N, -N,
+    // N+1/4, and N+2. The short fixture repeats the first triple's
+    // drive, carrying and validating each history through eight steps.
+    if !fixture(s, kernel, dev, host, enabled, 0x00800005, 0x01100003, 1, 0x00800000, 1)
+        || !fixture(s, kernel, dev, host, enabled, 0x01000001, 0x00c00003, 1, 0x80800000, 1)
+        || !fixture(s, kernel, dev, host, enabled, 0x00800000, 0x01100000, 1, 0x00800000, 0)
+        || !fixture(s, kernel, dev, host, enabled, 0x01000000, 0x00c00000, 1, 0x80800000, 0)
+        || !fixture(s, kernel, dev, host, enabled, 0x00800003, 0x01100002, 1, 0x00800000, 0)
+        || !fixture(s, kernel, dev, host, enabled, 0x00800000, 0x01100001, 1, 0x00800002, 0)
+        || !fixture(s, kernel, dev, host, enabled, 0x00800005, 0x01100003, 8, 0x00800000, 1) {
+        println("TENT_FIXTURE_FAIL")
+        return false
+    }
+    println("TENT_FIXTURE_PASS")
+    if enabled == 0 { return false }
+
+    var first: i64 = 0
+    var separating: i64 = 0
+    var boundary: i64 = 0
+    var separated: i64 = 0
+    var differing_steps: i64 = 0
+    var differing_finals: i64 = 0
+    var max_launch_ns: i64 = 0
+    while first < 16777216 {
+        let ns = launch(s, kernel, dev, host, first, 0, 0, 0, 1)
+        if ns < 0 || ns > 5000000000 {
+            print("FAILED_LAUNCH first=")
+            print_int(first)
+            print(" elapsed_ns=")
+            print_int(ns)
+            println("")
+            return false
+        }
+        if ns > max_launch_ns { max_launch_ns = ns }
+        var j: i64 = 0
+        while j < 65536 {
+            let obs = host + 16 * j
+            let pred = obs + 1048576
+            let meta = obs + 2097152
+            let start = ptr_read_u32_le(meta, 0)
+            let diff = ptr_read_u32_le(meta, 4)
+            let later = ptr_read_u32_le(meta, 8)
+            let count = ptr_read_u32_le(meta, 12)
+            if start == 0xffffffff || ptr_read_u32_le(obs, 4) == 0xffffffff
+                || ptr_read_u32_le(pred, 4) == 0xffffffff {
+                println("UNWRITTEN_RECORD")
+                return false
+            }
+            if count > 8 {
+                print("HIT_OVERFLOW trajectory=")
+                print_int(first + j)
+                print(" count=")
+                print_int(count)
+                println("")
+                return false
+            }
+            var hit_index: i64 = 0
+            while hit_index < count {
+                let row = host + 3145728 + 128 * j + 16 * hit_index
+                let step = ptr_read_u32_le(row, 0)
+                let sep = ptr_read_u32_le(row, 12)
+                if step < 1 || step > 16384 || sep > 1 {
+                    println("INVALID_HIT")
+                    return false
+                }
+                print("HIT ")
+                print_int(first + j)
+                print(" ")
+                print_int(step)
+                print(" ")
+                print_word(ptr_read_u32_le(row, 4))
+                print(" ")
+                print_word(ptr_read_u32_le(row, 8))
+                print(" ")
+                print_int(sep)
+                println("")
+                separating = separating + sep
+                boundary = boundary + 1 - sep
+                hit_index = hit_index + 1
+            }
+            if start != 0 {
+                let final_diff = if ptr_read_u32_le(obs, 0) == ptr_read_u32_le(pred, 0) { 0 } else { 1 }
+                print("SEPARATED ")
+                print_int(first + j)
+                print(" ")
+                print_int(start)
+                print(" ")
+                print_int(diff)
+                print(" ")
+                print_int(final_diff)
+                print(" ")
+                print_int(later)
+                println("")
+                separated = separated + 1
+                differing_steps = differing_steps + diff
+                differing_finals = differing_finals + final_diff
+            }
+            j = j + 1
+        }
+        if !write_plane(3, host) || !write_plane(4, host + 1048576) { return false }
+        first = first + 65536
+    }
+    print("trajectories=")
+    print_int(first)
+    print(" separating=")
+    print_int(separating)
+    print(" nonseparating=")
+    print_int(boundary)
+    print(" separated=")
+    print_int(separated)
+    print(" differing_steps=")
+    print_int(differing_steps)
+    print(" differing_finals=")
+    print_int(differing_finals)
+    println(" unwritten=0")
+    print("max_launch_ns=")
+    print_int(max_launch_ns)
+    println("")
+    true
+}
+fn suite(s: &CudaDriverSession) -> bool with IO, Alloc, Mut, Div, Panic {
+    if cuda_session_sm_version(s) != 75 { return false }
+    let host = heap_alloc(11534336) as i64
+    if host == 0 { return false }
+    let _size = tent_ptx(host)
+    let logbuf = host + 16384
+    let mod_handle = cuda_module_load_ptx_ptr_ex(s, host, logbuf, 4096)
+    if mod_handle == 0 {
+        var i: i64 = 0
+        while i < 4096 && ptr_read_u8(logbuf, i) != 0 {
+            print_char(ptr_read_u8(logbuf, i) as i32)
+            i = i + 1
+        }
+        heap_free(host as *mut u8)
+        return false
+    }
+    let kernel = cuda_module_get_fn(s, mod_handle, "tent")
+    let dev = cuda_mem_alloc(s, 11534336)
+    let ok = kernel != 0 && dev != 0 && workload(s, kernel, dev, host)
+    let _free = cuda_mem_free(s, dev)
+    let _unload = cuda_module_unload(s, mod_handle)
+    heap_free(host as *mut u8)
+    ok
+}
+
+fn main() -> i64 with IO, Alloc, Mut, Div, Panic {
+    let s = cuda_session_open("", -1)
+    let ok = cuda_session_is_ok(&s) && suite(&s)
+    let _close = cuda_session_close(s)
+    println(if ok { "TENT_PASS" } else { "TENT_FAIL" })
+    // The archived Linux runtime exits only its main thread. Terminate
+    // the process after closing CUDA so driver threads cannot hold the job.
+    let rc = if ok { 0 } else { 1 }
+    let _exit = syscall6(231, rc, 0, 0, 0, 0, 0)
+    rc
+}
