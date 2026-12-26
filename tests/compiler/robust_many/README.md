@@ -30,6 +30,10 @@ cases use a known optimum. The Lean proofs address mathematical rules,
 including the PSD boundary and corner selection. They do not verify
 arena access or native code generation.
 
+Changes to the solver, gate, fixtures or Lean file select the Lean Proofs
+job. It runs the kernel gate with the committed compiler and records
+the compiler provenance, Lean version and input digests in the job log.
+
 ## Front-end acceptance
 
 `bash scripts/ci/robust_many_gate.sh --language` also builds the original

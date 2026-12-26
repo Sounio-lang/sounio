@@ -11,6 +11,9 @@ trap 'rm -rf "$tmp"' EXIT
 export SOUNIO_STDLIB_PATH="$PWD/stdlib" LC_ALL=C LEAN_PATH="$tmp"
 lean4() { (cd formal && "${LEAN_BIN:-lean}" "$@"); }
 version=$(sed 's/.*:v//' formal/lean-toolchain)
+lean4 --version
+"$SOUC_BIN" --version
+sha256sum self-hosted/check/robust_precision.sio formal/RobustMany.lean tests/compiler/robust_many/*.sio
 [[ $(lean4 --version) == "Lean (version $version,"* ]]
 lean4 -DwarningAsError=true -o "$tmp/RobustMany.olean" RobustMany.lean | tee "$tmp/audit"
 [[ $(grep -c "^'RobustMany\." "$tmp/audit") == 17 ]]
