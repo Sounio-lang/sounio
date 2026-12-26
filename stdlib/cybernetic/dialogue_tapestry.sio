@@ -54,13 +54,20 @@ fn oct8_mul(x: Oct8, y: Oct8) -> Oct8 {
     Oct8 { a: c0, b: c1, c: c2, d: c3, e: c4, f: c5, g: c6, h: c7 }
 }
 
-fn tapestry_sqrt(x: f64) -> f64 with Mut, Div {
+// Newton-Raphson with range reduction (as math::pure::sqrt): sqrt(x) =
+// sqrt(x·4^k) / 2^k with x·4^k in [1, 4). Without the reduction a small radicand
+// is still far from its root after a fixed number of steps.
+fn tapestry_sqrt(x: f64) -> f64 with Mut, Div, Panic {
     if x <= 0.0 { return 0.0 }
-    var y = x
-    y = 0.5 * (y + x / y); y = 0.5 * (y + x / y); y = 0.5 * (y + x / y)
-    y = 0.5 * (y + x / y); y = 0.5 * (y + x / y); y = 0.5 * (y + x / y)
-    y = 0.5 * (y + x / y); y = 0.5 * (y + x / y)
-    y
+    if x / 2.0 == x { return x }   // +inf never reduces
+    var v = x
+    var scale = 1.0
+    while v < 1.0 { v = v * 4.0; scale = scale * 0.5 }
+    while v >= 4.0 { v = v * 0.25; scale = scale * 2.0 }
+    var y = v
+    var i = 0
+    while i < 8 { y = 0.5 * (y + v / y); i = i + 1 }
+    y * scale
 }
 
 fn tapestry_abs(x: f64) -> f64 { if x < 0.0 { 0.0 - x } else { x } }
@@ -83,7 +90,7 @@ fn content_to_octonion(content: [f64; 8]) -> Oct8 with Mut, Div, Panic {
 
 // (i) Associator coherence: ‖[o_prev, o_cur, o_next]‖ = ‖(o_prev·o_cur)·o_next −
 // o_prev·(o_cur·o_next)‖. Zero iff the triple re-parenthesizes associatively.
-pub fn assoc_coherence(o_prev: Oct8, o_cur: Oct8, o_next: Oct8) -> f64 with Mut, Div {
+pub fn assoc_coherence(o_prev: Oct8, o_cur: Oct8, o_next: Oct8) -> f64 with Mut, Div, Panic {
     let left = oct8_mul(oct8_mul(o_prev, o_cur), o_next)
     let right = oct8_mul(o_prev, oct8_mul(o_cur, o_next))
     tapestry_sqrt(oct8_norm_sq(oct8_sub(left, right)))
@@ -91,7 +98,7 @@ pub fn assoc_coherence(o_prev: Oct8, o_cur: Oct8, o_next: Oct8) -> f64 with Mut,
 
 // (ii) Speaker-directional asymmetry: ‖o_a·o_b − o_b·o_a‖. Nonzero because 𝕆 is
 // non-commutative; the swap is observable and attributed by who spoke first.
-pub fn lr_asymmetry(o_a: Oct8, o_b: Oct8) -> f64 with Mut, Div {
+pub fn lr_asymmetry(o_a: Oct8, o_b: Oct8) -> f64 with Mut, Div, Panic {
     tapestry_sqrt(oct8_norm_sq(oct8_sub(oct8_mul(o_a, o_b), oct8_mul(o_b, o_a))))
 }
 
@@ -132,9 +139,10 @@ pub fn fano_mode(o_a: Oct8, o_b: Oct8) -> i64 with Mut, Div, Panic {
 
 // (iii) Zero-divisor proximity of the per-turn sedenion (octonion half =
 // normalized content, sedenion half = normalized affect-uncertainty). Distance to
-// the zero-divisor variety: 0 = balanced norms AND orthogonal halves = the exact
-// `ab=0` regime = dissociation. Identical geometry to `zero_divisor_proximity`,
-// computed here in exact f64 over the raw lift.
+// the zero-divisor variety: 0 = balanced norms AND orthogonal halves AND both
+// halves purely imaginary (content[0] = uncertainty[0] = 0) = the exact `ab=0`
+// regime = dissociation. The scalar term is the share of the sedenion's norm
+// carried by the two scalar slots. Computed in f64 over the raw lift.
 pub fn zd_proximity(content: [f64; 8], uncertainty: [f64; 8]) -> f64 with Mut, Div, Panic {
     var oct_sq: f64 = 0.0
     var sed_sq: f64 = 0.0
@@ -154,7 +162,11 @@ pub fn zd_proximity(content: [f64; 8], uncertainty: [f64; 8]) -> f64 with Mut, D
     let ortho = if oct_n * sed_n > 0.001 {
         tapestry_abs(inner) / (oct_n * sed_n)
     } else { 1.0 }
-    tapestry_sqrt(imbalance * imbalance + ortho * ortho)
+    let total = oct_sq + sed_sq
+    let scalar_sq = if total > 0.0 {
+        (content[0] * content[0] + uncertainty[0] * uncertainty[0]) / total
+    } else { 0.0 }
+    tapestry_sqrt(imbalance * imbalance + ortho * ortho + scalar_sq)
 }
 
 // A single turn of the dyad and the telemetry F emits for it.
