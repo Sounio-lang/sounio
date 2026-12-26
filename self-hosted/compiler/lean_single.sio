@@ -19569,6 +19569,16 @@ var LAST_K_FIELD: i64 = -1
 
 // A projection names a slot inside the owner. Preserve the owner index
 // separately for the borrow checker and use the offset for identity only.
+fn grouped_place(paren_open: i64) with Mut, Panic {
+    var first_inner = paren_open + 1
+    var end_inner = EP
+    while first_inner + 2 < end_inner && TK[first_inner as usize] == 6 && TK[(end_inner - 1) as usize] == 7 {
+        first_inner = first_inner + 1
+        end_inner = end_inner - 1
+    }
+    if !(end_inner == first_inner + 1 && TK[first_inner as usize] == 3) { LAST_EXPR_VAR_IDX = -1 }
+}
+
 fn knowledge_place() -> i64 with Mut {
     if LAST_K_FIELD < 0 || LAST_EXPR_VAR_IDX < 0 { return LAST_EXPR_VAR_IDX }
     return 1048576 + LAST_K_FIELD * 1048576 + LAST_EXPR_VAR_IDX
@@ -23728,13 +23738,7 @@ fn compile_primary() with IO, Mut, Panic, Div {
         // after `(kA * kB)` it named kB and `(kA * kB).value` reused kB's cached
         // variance (0.04 for an analytic 0.25). Grouping a bare name
         // any number of times still denotes the original slot.
-        var first_inner = paren_open + 1
-        var end_inner = EP
-        while first_inner + 2 < end_inner && TK[first_inner as usize] == 6 && TK[(end_inner - 1) as usize] == 7 {
-            first_inner = first_inner + 1
-            end_inner = end_inner - 1
-        }
-        if !(end_inner == first_inner + 1 && TK[first_inner as usize] == 3) { LAST_EXPR_VAR_IDX = -1 }
+        grouped_place(paren_open)
         if TK[EP as usize] == 28 {
             // Tuple literal: (expr1, expr2, ..., exprN).
             // Layout requirement: .0 at lowest address (highest slot), .1 above, etc.
@@ -32369,10 +32373,10 @@ var SUM_PLACES: [i64; 4096] = [0; 4096]
 var SUM_PLACE_COUNT: i64 = 0
 var SUM_DEPTH: i64 = 0
 
-fn compile_sum_operand() with IO, Mut, Panic, Div {
+fn compile_sum_operand(arm: bool) with IO, Mut, Panic, Div {
     let mark = SUM_PLACE_COUNT
     let start = EP
-    compile_multiplicative()
+    if arm { compile_multiplicative_a64() } else { compile_multiplicative() }
     if !knowledge_hash_is(EXPR_TY_HASH) { SUM_PLACE_COUNT = mark; return }
     let place = knowledge_place()
     // Do not treat the arguments of an opaque call as additive leaves.
@@ -32406,7 +32410,7 @@ fn compile_additive() with IO, Mut, Panic, Div {
 
 fn compile_additive_body() with IO, Mut, Panic, Div {
     let first_source = SUM_PLACE_COUNT
-    compile_sum_operand()
+    compile_sum_operand(false)
     while TK[EP as usize] == 17 || TK[EP as usize] == 18 || TK[EP as usize] == 74 {
         let lhs_region = fsh_expr_agg()
         let op_tok = EP
@@ -32611,7 +32615,7 @@ fn compile_additive_body() with IO, Mut, Panic, Div {
         }
         emit_push()
         let split_sources = SUM_PLACE_COUNT
-        compile_sum_operand()
+        compile_sum_operand(false)
         let right_ty = EXPR_TY
         let right_hash = EXPR_TY_HASH
         let right_var_idx = knowledge_place()
@@ -37331,21 +37335,46 @@ fn contest_decl(word: string, id: i64) -> i64 with Mut, Panic {
     }
     found
 }
+fn contest_scalar_family(t: i64, model: i64) -> bool with Mut, Panic {
+    let fam = contest_decl("models",t+4)
+    let pol = contest_decl("policy",t+6)
+    if fam < 0 || fam+5 >= TC || pol < 0 || pol+4 >= TC { return false }
+    let m = contest_decl("type",fam+4)
+    if m < 0 || m+8 >= TC
+        || TK[(m+2) as usize] != 16 || !contest_word(m+3,"Model")
+        || TK[(m+4) as usize] != 23 || TK[(m+6) as usize] != 28 || TK[(m+8) as usize] != 24
+        || TK[(fam+2) as usize] != 16 || TK[(fam+3) as usize] != 41 || TK[(fam+5) as usize] != 42
+        || (model >= 0 && !tok_text_same(fam+4,model)) || !contest_word(pol+2,"for") || !tok_text_same(pol+3,t+2)
+        || !tok_text_same(m+7,t+2) || !tok_text_same(m+5,t+2) || !contest_word(t+2,"i64") {
+        return false
+    }
+    true
+}
+
+// A lift takes its nominal family from the annotation. Validate it before
+// projecting the subject from the Knowledge block into a scalar Contest.
+fn compile_contest_lift(t: i64) with IO, Mut, Panic, Div {
+    let p = EP
+    EP = EP + 2
+    compile_or()
+    if TK[EP as usize] != 7 || !contest_scalar_family(t, -1)
+        || !knowledge_hash_is(EXPR_TY_HASH) || knowledge_hash_inner_ty(EXPR_TY_HASH) != 1 {
+        tc_error_hard(p,"expected one Knowledge<i64> and a matching scalar model, family and policy")
+        return
+    }
+    EP = EP + 1
+    em(0x48); em(0x8b); em(0x00) // mov rax, [rax] (Knowledge.value)
+    EXPR_TY = 31; EXPR_TY_HASH = t; EXPR_IS_F64 = 0
+    LAST_EXPR_VAR_IDX = -1
+}
+
 fn compile_model_contest(t: i64) with IO, Mut, Panic, Div {
     let p = EP
     if !contest_tag(t) || p+5 >= TC || TK[(p+3) as usize] != 42 || !contest_word(p+4,"on") {
         tc_coded_error(p,59,"expected an annotated single-model contest")
         return
     }
-    let m = contest_decl("type",p+2)
-    let fam = contest_decl("models",t+4)
-    let pol = contest_decl("policy",t+6)
-    if m < 0 || fam < 0 || pol < 0 || m+8 >= TC || fam+5 >= TC || pol+4 >= TC
-        || TK[(m+2) as usize] != 16 || !contest_word(m+3,"Model")
-        || TK[(m+4) as usize] != 23 || TK[(m+6) as usize] != 28 || TK[(m+8) as usize] != 24
-        || TK[(fam+2) as usize] != 16 || TK[(fam+3) as usize] != 41 || TK[(fam+5) as usize] != 42
-        || !tok_text_same(fam+4,p+2) || !contest_word(pol+2,"for") || !tok_text_same(pol+3,t+2)
-        || !tok_text_same(m+7,t+2) || !tok_text_same(m+5,t+2) || !contest_word(t+2,"i64") {
+    if !contest_scalar_family(t,p+2) {
         tc_coded_error(p,58,"expected matching scalar model, family and policy")
         return
     }
@@ -37844,6 +37873,8 @@ fn compile_stmt() with IO, Mut, Panic, Div {
                 if token_is_ident_text(EP,"contest") && TK[(EP+1) as usize] == 41 {
                     if decl_ty != 31 { tc_coded_error(EP,59,"contest needs an explicit Contest annotation"); return }
                     compile_model_contest(decl_ty_hash)
+                } else if decl_ty == 31 && token_is_ident_text(EP,"lift_knowledge") && TK[(EP+1) as usize] == 6 {
+                    compile_contest_lift(decl_ty_hash)
                 } else { compile_or() }
                 QUAD_ARRAY_AT = -1
                 // An empty literal has no element from which to infer its type.
@@ -48519,6 +48550,7 @@ fn compile_primary_a64() with IO, Mut, Panic, Div {
     LAST_EXPR_IS_CLOSURE = 0
     LAST_EXPR_IS_LINEAR = 0
     LAST_EXPR_VAR_IDX = -1
+    LAST_K_FIELD = -1
     LAST_EXPR_IS_AFFINE = 0
     // β⁹ GTT: a fresh primary expression starts with empty channel topology
     // (mirror of compile_primary). Without this reset the a64 pass carried the
@@ -49088,6 +49120,7 @@ fn compile_primary_a64() with IO, Mut, Panic, Div {
         return
     }
     if k == 6 {
+        let paren_open = EP
         EP = EP + 1
         // Unit literal `()`: nothing to compile. Without this, compile_or_a64 ran on
         // the `)` and left EXPR_TY at the previous expression's type, so
@@ -49103,6 +49136,7 @@ fn compile_primary_a64() with IO, Mut, Panic, Div {
             return
         }
         compile_or_a64()
+        grouped_place(paren_open)
         if TK[EP as usize] == 28 {
             // Tuple literal `(e0, e1, …, eN)` — a64 port of the x86 twin
             // (compile_primary :~11310). Save each element's x0 to its own temp
@@ -54069,7 +54103,15 @@ fn emit_h_chain_a64(d1: i64, d2: i64, h: i64, sj: i64, sk: i64) -> i64 with IO, 
 
 // ─── ARM64 additive ───
 fn compile_additive_a64() with IO, Mut, Panic, Div {
-    compile_multiplicative_a64()
+    if SUM_DEPTH == 0 { SUM_PLACE_COUNT = 0 }
+    SUM_DEPTH = SUM_DEPTH + 1
+    compile_additive_body_a64()
+    SUM_DEPTH = SUM_DEPTH - 1
+}
+
+fn compile_additive_body_a64() with IO, Mut, Panic, Div {
+    let first_source = SUM_PLACE_COUNT
+    compile_sum_operand(true)
     while TK[EP as usize] == 17 || TK[EP as usize] == 18 || TK[EP as usize] == 74 {
         let op_tok = EP
         let op = TK[EP as usize]
@@ -54107,7 +54149,8 @@ fn compile_additive_a64() with IO, Mut, Panic, Div {
         b7_save_a64(b7_l_a)
         EXPR_VSHADOW = -1; EXPR_SSHADOW = -1; EXPR_SSHADOW_1 = -1; EXPR_SSHADOW_2 = -1; EXPR_SSHADOW_3 = -1; EXPR_SSHADOW_4 = -1; EXPR_SSHADOW_5 = -1; EXPR_SSHADOW_6 = -1; EXPR_SSHADOW_7 = -1; sx_clear()
         emit_push_a64()
-        compile_multiplicative_a64()
+        let split_sources = SUM_PLACE_COUNT
+        compile_sum_operand(true)
         let right_ty = EXPR_TY
         let right_hash = EXPR_TY_HASH
         let right_unit_a = EXPR_UNIT
@@ -54192,7 +54235,12 @@ fn compile_additive_a64() with IO, Mut, Panic, Div {
                 }
             }
             tc_check_correlated_same_slot(op_tok, left_var_idx, right_var_idx, left_hash, right_hash)
-            compile_knowledge_addsub_a64(left_var_idx >= 0 && left_var_idx == right_var_idx, op_tok, op, left_ty, left_hash, right_ty, right_hash)
+            let same_place = left_has_knowledge && right_has_knowledge && left_var_idx >= 0 && left_var_idx == right_var_idx
+            if op == 17 && !same_place && sum_places_overlap(first_source, split_sources) {
+                tc_coded_error(op_tok, 230, "independence-assuming operation over correlated uncertainty")
+            }
+            compile_knowledge_addsub_a64(same_place, op_tok, op, left_ty, left_hash, right_ty, right_hash)
+            LAST_EXPR_VAR_IDX = -1
             B7_TOP = b7_prev_a
             continue
         }
