@@ -1522,7 +1522,9 @@ fn gpu_kernel_ptx_kind_vec_binary_f64() -> i64 { 1 }
 fn gpu_dyn_linux_x86_text_base() -> i64 { 0x400000 }
 fn gpu_dyn_linux_x86_text_off() -> i64 { 4096 }
 fn gpu_dyn_linux_x86_data_off() -> i64 { 8192 }
-fn gpu_dyn_linux_x86_data_base() -> i64 { 0x600000 }
+// Leave room for the entire 64 MiB text buffer and page padding.
+// The fixed BSS segment begins at 0x10000000.
+fn gpu_dyn_linux_x86_data_base() -> i64 { 0x08000000 }
 fn gpu_dyn_linux_x86_got_off() -> i64 { 2048 }
 fn gpu_dyn_linux_x86_got_base() -> i64 { return gpu_dyn_linux_x86_data_base() + gpu_dyn_linux_x86_got_off() }
 fn gpu_dyn_linux_x86_got_slot_dlopen() -> i64 { return gpu_dyn_linux_x86_got_base() + 0 }
@@ -5233,50 +5235,17 @@ fn tok_scaled_million(p: i64) -> i64 with Panic, Mut {
     return -1
 }
 
-fn tok_abs_scaled_million(p: i64) -> i64 with Panic, Div, Mut {
-    let v = tok_scaled_million(p)
-    if v < 0 { return 0 - v }
-    return v
+// measure receives a standard uncertainty. S08 bounds the variance,
+// independent of the nominal value. Round the upper bound outwards.
+fn infer_measure_eps_scaled(unc_tok: i64) -> i64 with Panic, Div, Mut {
+    if unc_tok < 0 { return -1 }
+    if TK[unc_tok as usize] == 4 && TV[unc_tok as usize] > 1 { return -1 }
+    let u = tok_scaled_million(unc_tok)
+    if u < 0 || u > 1000000 { return -1 }
+    return (u*u + 999999) / 1000000
 }
 
-fn infer_measure_eps_scaled(value_tok: i64, unc_tok: i64) -> i64 with Panic, Div, Mut {
-    if value_tok < 0 || unc_tok < 0 { return -1 }
-    let value_scaled = tok_abs_scaled_million(value_tok)
-    let unc_scaled = tok_abs_scaled_million(unc_tok)
-    if value_scaled <= 0 { return -1 }
-    let eps_scaled = (unc_scaled * 1000000) / value_scaled
-    if eps_scaled < 0 || eps_scaled > 1000000 { return -1 }
-    return eps_scaled
-}
-
-fn isqrt_i64(n: i64) -> i64 with Div, Mut {
-    if n <= 0 { return 0 }
-    var x = n
-    var y = (x + 1) / 2
-    while y < x {
-        x = y
-        y = (x + n / x) / 2
-    }
-    return x
-}
-
-fn knowledge_eps_combine_independent(a: i64, b: i64) -> i64 with Panic, Div, Mut {
-    if a < 0 || b < 0 { return -1 }
-    let sum_sq = a * a + b * b
-    var root = isqrt_i64(sum_sq)
-    if root * root < sum_sq { root = root + 1 }
-    if root > 1000000 { root = 1000000 }
-    return root
-}
-
-fn knowledge_eps_combine_relative(a: i64, b: i64) -> i64 {
-    if a < 0 || b < 0 { return -1 }
-    let sum = a + b
-    if sum > 1000000 { return 1000000 }
-    return sum
-}
-
-fn knowledge_binary_result_hash(op: i64, left_ty: i64, left_hash: i64, right_ty: i64, right_hash: i64) -> i64 with Panic, Div, Mut {
+fn knowledge_binary_result_hash(same: bool, op: i64, left_ty: i64, left_hash: i64, right_ty: i64, right_hash: i64) -> i64 with Panic, Div, Mut {
     let left_has = knowledge_hash_is(left_hash)
     let right_has = knowledge_hash_is(right_hash)
     if left_has == false && right_has == false { return 0 }
@@ -5303,10 +5272,9 @@ fn knowledge_binary_result_hash(op: i64, left_ty: i64, left_hash: i64, right_ty:
         return knowledge_hash_make_mode(inner_ty, inner_hash, 3, -1)
     }
     var eps: i64 = -1
-    if op == 17 || op == 18 || op == 29 {
-        eps = knowledge_eps_combine_independent(left_eps, right_eps)
-    } else {
-        eps = knowledge_eps_combine_relative(left_eps, right_eps)
+    if op == 17 && left_mode == 0 && right_mode == 0 && left_eps >= 0 && right_eps >= 0 {
+        eps = if same { 4 * left_eps } else { left_eps + right_eps }
+        if eps > 1000000 { eps = -1 }
     }
     return knowledge_hash_make_mode(inner_ty, inner_hash, 0, eps)
 }
@@ -17915,7 +17883,7 @@ fn append_iv_runtime() with Mut, Panic, Div {
     append_src_lit("}\n")
 }
 
-fn compile_knowledge_addsub_x86(op_tok: i64, op: i64, left_ty: i64, left_hash: i64, right_ty: i64, right_hash: i64, lhs_region: i64, rhs_region: i64) with IO, Mut, Panic, Div {
+fn compile_knowledge_addsub_x86(same: bool, op_tok: i64, op: i64, left_ty: i64, left_hash: i64, right_ty: i64, right_hash: i64, lhs_region: i64, rhs_region: i64) with IO, Mut, Panic, Div {
     let rhs_slot = NEXT_SLOT
     NEXT_SLOT = NEXT_SLOT + 1
     emit_store_var(rhs_slot)
@@ -17937,6 +17905,8 @@ fn compile_knowledge_addsub_x86(op_tok: i64, op: i64, left_ty: i64, left_hash: i
     emit_load_operand_variance_x86(rhs_slot, right_hash)
     em(0x59)
     emit_f64_add_from_rcx_rax_x86()
+    // The two identical readings contribute (1+1)^2 times Var(x).
+    if same && op == 17 { em(0x48); em(0x89); em(0xc1); emit_f64_add_from_rcx_rax_x86() }
     emit_store_var(base_slot + 1)
 
     emit_load_operand_confidence_x86(lhs_slot, left_hash)
@@ -17956,7 +17926,7 @@ fn compile_knowledge_addsub_x86(op_tok: i64, op: i64, left_ty: i64, left_hash: i
         emit_store_var(y)
         knowledge_tangent_x86(op, lhs_region, rhs_region, x, y, base_slot + 2)
     }
-    let kh = knowledge_binary_result_hash(op, left_ty, left_hash, right_ty, right_hash)
+    let kh = knowledge_binary_result_hash(same, op, left_ty, left_hash, right_ty, right_hash)
     let result_hash = iv_binary(op_tok, op, lhs_slot, left_ty, left_hash, rhs_slot, right_ty, right_hash, base_slot, kh)
     em(0x48); em(0x8d); em(0x85)
     em32(0 - (base_slot + 2) * 8)
@@ -18067,7 +18037,7 @@ fn compile_knowledge_muldiv_x86(op_tok: i64, op: i64, left_ty: i64, left_hash: i
         emit_store_var(y)
         knowledge_tangent_x86(op, lhs_region, rhs_region, x, y, base_slot + 2)
     }
-    let kh = knowledge_binary_result_hash(op, left_ty, left_hash, right_ty, right_hash)
+    let kh = knowledge_binary_result_hash(false, op, left_ty, left_hash, right_ty, right_hash)
     let result_hash = iv_binary(op_tok, op, lhs_slot, left_ty, left_hash, rhs_slot, right_ty, right_hash, base_slot, kh)
     em(0x48); em(0x8d); em(0x85)
     em32(0 - (base_slot + 2) * 8)
@@ -18155,7 +18125,7 @@ fn emit_sqrt_builtin_a64() with Mut {
     em32(0x9E660000)  // fmov x0, d0
 }
 
-fn compile_knowledge_addsub_a64(op_tok: i64, op: i64, left_ty: i64, left_hash: i64, right_ty: i64, right_hash: i64) with IO, Mut, Panic, Div {
+fn compile_knowledge_addsub_a64(same: bool, op_tok: i64, op: i64, left_ty: i64, left_hash: i64, right_ty: i64, right_hash: i64) with IO, Mut, Panic, Div {
     let rhs_slot = NEXT_SLOT
     NEXT_SLOT = NEXT_SLOT + 1
     emit_store_var_a64(rhs_slot)
@@ -18178,6 +18148,8 @@ fn compile_knowledge_addsub_a64(op_tok: i64, op: i64, left_ty: i64, left_hash: i
     emit_load_operand_variance_a64(rhs_slot, right_hash)
     emit_pop_x1_a64()
     emit_f64_binop_a64(0x1E612800)
+    // The two identical readings contribute (1+1)^2 times Var(x).
+    if same && op == 17 { emit_push_a64(); emit_pop_x1_a64(); emit_f64_binop_a64(0x1E612800) }
     emit_store_var_a64(base_slot + 1)
 
     emit_load_operand_confidence_a64(lhs_slot, left_hash)
@@ -18190,7 +18162,7 @@ fn compile_knowledge_addsub_a64(op_tok: i64, op: i64, left_ty: i64, left_hash: i
     emit_lea_var_a64(base_slot + 2)
     EXPR_IS_F64 = 0
     EXPR_TY = 0
-    EXPR_TY_HASH = knowledge_binary_result_hash(op, left_ty, left_hash, right_ty, right_hash)
+    EXPR_TY_HASH = knowledge_binary_result_hash(same, op, left_ty, left_hash, right_ty, right_hash)
 }
 
 fn compile_knowledge_muldiv_a64(op_tok: i64, op: i64, left_ty: i64, left_hash: i64, right_ty: i64, right_hash: i64) with IO, Mut, Panic, Div {
@@ -18289,7 +18261,7 @@ fn compile_knowledge_muldiv_a64(op_tok: i64, op: i64, left_ty: i64, left_hash: i
     emit_lea_var_a64(base_slot + 2)
     EXPR_IS_F64 = 0
     EXPR_TY = 0
-    EXPR_TY_HASH = knowledge_binary_result_hash(op, left_ty, left_hash, right_ty, right_hash)
+    EXPR_TY_HASH = knowledge_binary_result_hash(false, op, left_ty, left_hash, right_ty, right_hash)
 }
 
 // ─── Built-in function emitters ───
@@ -19844,7 +19816,7 @@ fn compile_measure_call_x86(call_tok: i64) with IO, Mut, Panic, Div {
     }
     if TK[EP as usize] == 7 { EP = EP + 1 }
     if argc <= 0 { tc_wrong_arity(call_tok, 2, 0) }
-    let eps_scaled = infer_measure_eps_scaled(value_tok, unc_tok)
+    let eps_scaled = infer_measure_eps_scaled(unc_tok)
     let base_slot = iv_alloc()
     if value_slot >= 0 { emit_load_var(value_slot) } else { em(0x31); em(0xc0) }
     emit_store_var(base_slot + 2)
@@ -31171,7 +31143,7 @@ fn compile_multiplicative() with IO, Mut, Panic, Div {
             } else {
                 if left_inner_ty != 0 && right_inner_ty != 0 {
                     if ty_is_numeric(left_inner_ty) == false || ty_is_numeric(right_inner_ty) == false || ty_eq(left_inner_ty, left_inner_hash, right_inner_ty, right_inner_hash) == false {
-                        tc_error(op_tok, "Knowledge arithmetic requires matching numeric operands")
+                        tc_coded_error(op_tok, 36, "Knowledge arithmetic requires matching numeric operands")
                     }
                 }
             }
@@ -32652,11 +32624,11 @@ fn compile_additive() with IO, Mut, Panic, Div {
                 }
                 if left_inner_ty != 0 && right_inner_ty != 0 {
                     if ty_is_numeric(left_inner_ty) == false || ty_is_numeric(right_inner_ty) == false || ty_eq(left_inner_ty, left_inner_hash, right_inner_ty, right_inner_hash) == false {
-                        tc_error(op_tok, "Knowledge arithmetic requires matching numeric operands")
+                        tc_coded_error(op_tok, 36, "Knowledge arithmetic requires matching numeric operands")
                     }
                 }
                 tc_check_correlated_same_slot(op_tok, left_var_idx, right_var_idx, left_hash, right_hash)
-                compile_knowledge_addsub_x86(op_tok, op, left_ty, left_hash, right_ty, right_hash, lhs_region, fsh_expr_agg())
+                compile_knowledge_addsub_x86(left_var_idx >= 0 && left_var_idx == right_var_idx, op_tok, op, left_ty, left_hash, right_ty, right_hash, lhs_region, fsh_expr_agg())
             } else {
                 if left_ty != 0 && right_ty != 0 {
                     if ty_is_numeric(left_ty) == false || ty_is_numeric(right_ty) == false {
@@ -41353,7 +41325,7 @@ fn epistemic_infer_pass() with IO, Mut, Panic, Div {
                                         mq = mq + 1
                                     }
                                     if m_val_tok >= 0 && m_unc_tok >= 0 {
-                                        let eps_scaled = infer_measure_eps_scaled(m_val_tok, m_unc_tok)
+                                        let eps_scaled = infer_measure_eps_scaled(m_unc_tok)
                                         if eps_scaled >= 0 {
                                             m_conf = 1000 - (eps_scaled / 1000)
                                             if m_conf < 0 { m_conf = 0 }
@@ -41528,7 +41500,7 @@ fn epistemic_infer_pass() with IO, Mut, Panic, Div {
                                         nmq = nmq + 1
                                     }
                                     if nm_val_tok >= 0 && nm_unc_tok >= 0 {
-                                        let nm_eps_scaled = infer_measure_eps_scaled(nm_val_tok, nm_unc_tok)
+                                        let nm_eps_scaled = infer_measure_eps_scaled(nm_unc_tok)
                                         if nm_eps_scaled >= 0 {
                                             nested_conf = 1000 - (nm_eps_scaled / 1000)
                                             if nested_conf < 0 { nested_conf = 0 }
@@ -41636,7 +41608,7 @@ fn epistemic_infer_pass() with IO, Mut, Panic, Div {
                             mq = mq + 1
                         }
                         if m_val_tok >= 0 && m_unc_tok >= 0 {
-                            let eps_scaled = infer_measure_eps_scaled(m_val_tok, m_unc_tok)
+                            let eps_scaled = infer_measure_eps_scaled(m_unc_tok)
                             if eps_scaled >= 0 {
                                 m_conf = 1000 - (eps_scaled / 1000)
                                 if m_conf < 0 { m_conf = 0 }
@@ -47829,7 +47801,7 @@ fn compile_measure_call_a64(call_tok: i64) with IO, Mut, Panic, Div {
     }
     if TK[EP as usize] == 7 { EP = EP + 1 }
     if argc <= 0 { tc_wrong_arity(call_tok, 2, 0) }
-    let eps_scaled = infer_measure_eps_scaled(value_tok, unc_tok)
+    let eps_scaled = infer_measure_eps_scaled(unc_tok)
     let base_slot = NEXT_SLOT
     NEXT_SLOT = NEXT_SLOT + 3
     if value_slot >= 0 { emit_load_var_a64(value_slot) } else { em32(0xD2800000) }
@@ -53241,7 +53213,7 @@ fn compile_multiplicative_a64() with IO, Mut, Panic, Div {
                 tc_error(op_tok, "modulo requires integer operands")
             } else if left_inner_ty != 0 && right_inner_ty != 0 {
                 if ty_is_numeric(left_inner_ty) == false || ty_is_numeric(right_inner_ty) == false || ty_eq(left_inner_ty, left_inner_hash, right_inner_ty, right_inner_hash) == false {
-                    tc_error(op_tok, "Knowledge arithmetic requires matching numeric operands")
+                    tc_coded_error(op_tok, 36, "Knowledge arithmetic requires matching numeric operands")
                 }
             }
             tc_check_correlated_same_slot(op_tok, left_var_idx, right_var_idx, left_hash, right_hash)
@@ -54139,11 +54111,11 @@ fn compile_additive_a64() with IO, Mut, Panic, Div {
             }
             if left_inner_ty != 0 && right_inner_ty != 0 {
                 if ty_is_numeric(left_inner_ty) == false || ty_is_numeric(right_inner_ty) == false || ty_eq(left_inner_ty, left_inner_hash, right_inner_ty, right_inner_hash) == false {
-                    tc_error(op_tok, "Knowledge arithmetic requires matching numeric operands")
+                    tc_coded_error(op_tok, 36, "Knowledge arithmetic requires matching numeric operands")
                 }
             }
             tc_check_correlated_same_slot(op_tok, left_var_idx, right_var_idx, left_hash, right_hash)
-            compile_knowledge_addsub_a64(op_tok, op, left_ty, left_hash, right_ty, right_hash)
+            compile_knowledge_addsub_a64(left_var_idx >= 0 && left_var_idx == right_var_idx, op_tok, op, left_ty, left_hash, right_ty, right_hash)
             B7_TOP = b7_prev_a
             continue
         }
