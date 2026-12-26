@@ -20,7 +20,7 @@ Measured on 27 October 2026, Linux x86-64, `main` at `75fd75c587a799169d59954cd5
 ## Linux x86-64
 
 ```sh
-git clone --depth 1 https://github.com/Sounio-lang/sounio.git
+git clone --depth 1 https://github.com/Sounio-lang/sounio.git &&
 cd sounio
 git rev-parse HEAD
 uname -sm
@@ -49,15 +49,17 @@ A match prints `madaros-linux-x86_64: OK`.
 
 ### Write and run your first program
 
-In the fresh checkout, create `hello.sio` next to `bin/`. The following block overwrites that file if it exists.
+In the fresh checkout, create `hello.sio` next to `bin/`. The subshell uses `noclobber` to protect an existing file. Stop if creation fails.
 
 ```bash
+(set -o noclobber
 cat > hello.sio <<'EOF'
 fn main() -> i32 with IO {
     println("Hello, Sounio")
     return 0
 }
 EOF
+)
 ```
 
 Run one command at a time. Stop on failure so you do not run an older executable.

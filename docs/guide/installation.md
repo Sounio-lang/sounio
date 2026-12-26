@@ -16,20 +16,19 @@ Sounio is **self-hosted and prebuilt**. There is no Rust or Cargo build (`Cargo.
 On **Linux x86-64**, start in a writable directory with Git, HTTPS CA certificates, Bash, gzip and GNU coreutils. Install Node.js for the launcher’s advisory checks. Stay in the repository root after `cd sounio`. Stop if a command fails.
 
 ```bash
-git clone --depth 1 https://github.com/Sounio-lang/sounio.git
-cd sounio
-./bin/souc info
-./bin/souc --version
-
-cat > hello.sio <<'EOF'
+git clone --depth 1 https://github.com/Sounio-lang/sounio.git &&
+cd sounio &&
+./bin/souc info &&
+./bin/souc --version &&
+cat > hello.sio <<'EOF' &&
 fn main() -> i32 with IO {
     println("Hello, Sounio")
     return 0
 }
 EOF
-./bin/souc check hello.sio
-./bin/souc compile hello.sio -o hello.elf
-./hello.elf
+./bin/souc check hello.sio &&
+./bin/souc compile hello.sio -o hello.elf &&
+./hello.elf &&
 ./bin/souc run hello.sio
 ```
 
