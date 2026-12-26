@@ -91,11 +91,17 @@ function checkStructuredAuthors(pathname, html, node, errors) {
     for (const item of node) checkStructuredAuthors(pathname, html, item, errors);
     return;
   }
-  const type = node['@type'];
-  if (type === 'TechArticle' && authorEntities(node.author).length === 0) {
+  const types = [node['@type']].flat();
+  if (types.includes('BlogPosting') && !types.includes('TechArticle')) {
+    errors.push(`${pathname}: missing TechArticle type on insight`);
+  }
+  if (types.includes('TechArticle') && (node.publisher?.['@type'] !== 'Organization' || node.publisher.name !== 'Sounio')) {
+    errors.push(`${pathname}: missing Sounio publisher`);
+  }
+  if (types.includes('TechArticle') && authorEntities(node.author).length === 0) {
     errors.push(`${pathname}: TechArticle has no author`);
   }
-  if (type === 'BlogPosting') {
+  if (types.includes('BlogPosting')) {
     const names = authorEntities(node.author).map(authorNameOf).filter((name) => name.length > 0);
     const byline = visibleByline(html);
     if (names.length !== 1 || names[0] !== byline) {
@@ -154,6 +160,10 @@ async function run() {
     process.exit(1);
   }
 
+  const notFound = await readFile(path.join(distDir, '404.html'), 'utf8');
+  if (!notFound.includes('noindex') || notFound.includes('rel="canonical"')) {
+    errors.push('404.html must be noindex without a canonical URL');
+  }
   const locs = await sitemapLocs();
   let withJsonLd = 0;
   let missingJsonLd = 0;
@@ -173,15 +183,21 @@ async function run() {
       continue;
     }
     const blocks = jsonLdBlocks(html);
+    let hasInsight = false;
     let parsed = 0;
     for (const block of blocks) {
       try {
         const data = JSON.parse(block);
         parsed += 1;
+        const types = [data?.['@type']].flat();
+        if (types.includes('TechArticle') && types.includes('BlogPosting')) hasInsight = true;
         checkStructuredAuthors(pathname, html, data, errors);
       } catch (error) {
         errors.push(`${pathname}: JSON-LD did not parse (${error.message})`);
       }
+    }
+    if (/\/insights\/[^/]+\/$/.test(pathname) && !hasInsight) {
+      errors.push(`${pathname}: expected one insight with both article types`);
     }
     if (parsed === 0) {
       missingJsonLd += 1;

@@ -1903,9 +1903,523 @@ fn epi40_summary_reset() with Mut {
     EPI40_FN_COUNT = 0
 }
 
+// OP2 (formal/e426/multioption/Multi.lean). Capture the actual direct
+// resolution in the normal checking pass. Only a complete supported client
+// can add a diagnostic. Never suppress an ordinary checker diagnostic.
+struct Op2State {
+    modules: [bool; 256],
+    emit: bool,
+    active: bool,
+    hits: i64,
+    site: Span,
+    sid: i64,
+    selector_end: i64,
+    defs: Option<Box<NsFnDefNode> >,
+    names: [Name; 8],
+    count: i64,
+    argc: i64,
+    bindings: [i64; 8],
+    record: Name,
+    local_copy: bool,
+    bad: bool,
+    tests: [i64; 32],
+    tested: i64,
+    words: [i64; 4096],
+    len: i64,
+}
+
+var OP2: Op2State
+
+// A clean typecheck receipt contains no packet and does not track all
+// global declaration metadata (including let versus var). Revisit bodies
+// only in candidate modules. Collection precedes the cache lookup.
+pub fn checker_op2_needs_body(module_id: i64) -> bool with Mut, Panic, Div {
+    if module_id < 0 || module_id >= 256 { return true }
+    return OP2.modules[module_id as usize]
+}
+
+pub fn checker_emit_op2(on: bool) with Mut {
+    OP2.emit = on
+}
+
+fn op2_returns(fd: &FnDef) -> bool with Mut, Panic, Div, Alloc, IO {
+    match (*fd).return_type {
+        None => return false,
+        Some(t) => {
+            if (*t).kind != TypeExprKind::TypeNamed || (*t).path.seg_count != 1 { return false }
+            if !name_eq_lit(checker_copy_string_list_tail_to_name((*t).path.segments), "Option") { return false }
+            match (*t).type_args {
+                None => return false,
+                Some(a) => {
+                    match (*a).tail { Some(_) => return false, None => {} }
+                    return name_eq_lit(op2_ref_name(&(*a).head), "i64")
+                }
+            }
+        }
+    }
+}
+
+fn op2_ref_name(t: &TypeExpr) -> Name with Mut, Panic, Div, Alloc, IO {
+    if (*t).kind == TypeExprKind::TypeReference {
+        match (*t).inner {
+            Some(x) => {
+                if (*x).kind == TypeExprKind::TypeNamed && (*x).path.seg_count == 1 {
+                    match (*x).type_args { Some(_) => return empty_name(), None => {} }
+                    return checker_copy_string_list_tail_to_name((*x).path.segments)
+                }
+            }
+            None => {}
+        }
+    }
+    return empty_name()
+}
+
+fn op2_id(e: &Expr, n: Name) -> bool with Mut, Panic, Div, Alloc, IO {
+    return (*e).kind == ExprKind::ExprIdent && name_eq((*e).name, n)
+}
+
+fn op2_access(e: &Expr, base: Name) -> bool with Mut, Panic, Div, Alloc, IO {
+    if (*e).kind != ExprKind::ExprFieldAccess { return false }
+    match (*e).left {
+        None => return false,
+        Some(x) => { return op2_id(&(*x), base) }
+    }
+}
+
+// Pair each initializer with its declaration, in order. Copying from a
+// different argument or skipping even one field invalidates the packet.
+fn op2_copy(c: *mut Checker, e: &Expr) -> bool with Mut, Panic, Div, Alloc, IO {
+    if (*e).kind != ExprKind::ExprStructLit || (*e).path.seg_count != 1 { return false }
+    if !name_eq(checker_copy_string_list_tail_to_name((*e).path.segments), OP2.record) { return false }
+    let idx = struct_table_find((*c).structs, OP2.record)
+    if idx < 0 { return false }
+    var decls = struct_table_get((*c).structs, idx).fields
+    var fs = (*e).fields
+    while true {
+        match fs {
+            None => break,
+            Some(f) => {
+                let n = (*f).head.name
+                match decls {
+                    None => return false,
+                    Some(d) => {
+                        if !name_eq(n, (*d).head.name) || (*d).head.ty.kind != TypeKind::TyI64 { return false }
+                        decls = (*d).tail
+                    }
+                }
+                if !op2_access(&(*f).head.value, OP2.names[0]) || !name_eq(n, (*f).head.value.name) { return false }
+                fs = (*f).tail
+            }
+        }
+    }
+    match decls { Some(_) => return false, None => return true }
+}
+
+fn op2_word(v: i64) with Mut, Panic, Div {
+    if OP2.len < 4096 { OP2.words[OP2.len as usize] = v }
+    OP2.len = OP2.len + 1
+}
+
+fn op2_name(n: Name) with Mut, Panic, Div {
+    op2_word(n.len)
+    var i: i64 = 0
+    while i < n.len {
+        op2_word((n.buf[i as usize] as i64 + 256) % 256)
+        i = i + 1
+    }
+}
+
+// OP2: bind a formal to a caller root, independently of the guard's
+// value source. Zero means the local identity copy of caller argument 1.
+fn op2_find(n: Name) -> i64 with Mut, Panic, Div, Alloc, IO {
+    var j: i64 = 0
+    while j < OP2.count {
+        if name_eq(n, OP2.names[j as usize]) { return j + 1 }
+        j = j + 1
+    }
+    return 0
+}
+
+fn op2_decl(fd: &FnDef, id: i64) -> bool with Mut, Panic, Div, Alloc, IO {
+    if id < 0 || (*fd).is_kernel || (*fd).is_extern || !op2_returns(fd) { return false }
+    match (*fd).effects { Some(_) => return false, None => {} }
+    match (*fd).type_params { Some(_) => return false, None => {} }
+    op2_word(id)
+    op2_word((*fd).span.start)
+    op2_word((*fd).span.end)
+    op2_name((*fd).name)
+    OP2.count = 0
+    var ps = (*fd).params
+    while true {
+        match ps {
+            None => break,
+            Some(p) => {
+                let j = OP2.count
+                let n = (*p).head.name
+                let ty = op2_ref_name(&(*p).head.ty)
+                if j >= 8 || ty.len == 0 || n.len == 0 || op2_find(n) != 0 { return false }
+                if j == 0 {
+                    OP2.record = ty
+                    op2_name(ty)
+                } else if !name_eq(ty, OP2.record) { return false }
+                OP2.names[j as usize] = n
+                OP2.count = j + 1
+                op2_name(n)
+                ps = (*p).tail
+            }
+        }
+    }
+    op2_word(0)
+    return OP2.count > 0
+}
+
+fn op2_actuals(e: &Expr, tmp: Name) -> bool with Mut, Panic, Div, Alloc, IO {
+    op2_word((*e).span.start)
+    op2_word((*e).span.end)
+    if OP2.local_copy { op2_name(tmp) } else { op2_word(0) }
+    var args = (*e).args
+    var j: i64 = 0
+    while true {
+        match args {
+            None => break,
+            Some(a) => {
+                if j >= 8 || (*a).label.len != 0 { return false }
+                var k: i64 = 0
+                if (*a).head.kind == ExprKind::ExprIdent {
+                    k = op2_find((*a).head.name)
+                    if k == 0 { return false }
+                } else {
+                    if !OP2.local_copy || (*a).head.kind != ExprKind::ExprUnary || (*a).head.un_op != UnaryOp::OpRef { return false }
+                    match (*a).head.left {
+                        None => return false,
+                        Some(v) => { if !op2_id(&(*v), tmp) { return false } }
+                    }
+                }
+                op2_word(k)
+                OP2.bindings[j as usize] = k
+                j = j + 1
+                args = (*a).tail
+            }
+        }
+    }
+    OP2.argc = j
+    return j > 0
+}
+
+// OP2 currently admits direct i64 slots and uniquely declared immutable
+// global i64 objects. Locals inside selectors are outside the grammar.
+fn op2_field(c: *mut Checker, v: &Expr, test: bool) -> i64 with Mut, Panic, Div, Alloc, IO {
+    var j: i64 = 0
+    while j < OP2.count {
+        if op2_access(v, OP2.names[j as usize]) {
+            let ty = OP2.record
+            let slot = op2_index(c, ty, (*v).name)
+            if slot == 0 { return 0 - 1 }
+            let k = OP2.bindings[j as usize]
+            op2_word(j + 1)
+            op2_word(slot)
+            op2_name((*v).name)
+            if !test {
+                op2_word(k)
+                return k
+            }
+            // The copy has the same guard values, but a different lifetime.
+            var src = k
+            if src == 0 { src = 1 }
+            let key = 8 * (slot - 1) + src
+            op2_word(key)
+            return key
+        }
+        j = j + 1
+    }
+    return 0 - 1
+}
+
+fn op2_payload(c: *mut Checker, v: &Expr) -> i64 with Mut, Panic, Div, Alloc, IO {
+    if (*v).kind != ExprKind::ExprIdent { return op2_field(c, v, false) }
+    let n = (*v).name
+    if op2_find(n) != 0 || ast_global_decl_count(n) != 1 || !ast_is_global_const_name(n) { return 0 - 1 }
+    // Read the declaration recorded by the parser, including inferred
+    // integer literals. The caller's environment may shadow this global.
+    let h = ast_name_hash(n)
+    var i = 0
+    while i < GLOBAL_CONST_NAME_COUNT {
+        if GLOBAL_CONST_NAME_HASHES[i as usize] == h { break }
+        i = i + 1
+    }
+    if i == GLOBAL_CONST_NAME_COUNT { return 0 - 1 }
+    if GLOBAL_CONST_WORD_TYPE[i as usize] != ast_name_hash(make_name("i64")) { return 0 - 1 }
+    op2_word(9)
+    op2_name(n)
+    return 9
+}
+
+fn op2_index(c: *mut Checker, ty: Name, n: Name) -> i64 with Mut, Panic, Div, Alloc, IO {
+    let si = struct_table_find((*c).structs, ty)
+    if si < 0 { return 0 }
+    var fields = struct_table_get((*c).structs, si).fields
+    var pos: i64 = 1
+    while true {
+        match fields {
+            None => return 0,
+            Some(f) => {
+                if name_eq(n, (*f).head.name) { return pos }
+                fields = (*f).tail
+                pos = pos + 1
+            }
+        }
+    }
+    return 0
+}
+
+fn op2_exit(c: *mut Checker, e: &Expr, early: bool, hit: bool) -> bool with Mut, Panic, Div, Alloc, IO {
+    if (*e).kind == ExprKind::ExprReturn {
+        match (*e).left {
+            None => return false,
+            Some(v) => return op2_exit(c, &(*v), false, hit),
+        }
+    }
+    if early { return false }
+
+    op2_word((*e).span.start)
+    var escapes = false
+    if (*e).kind == ExprKind::ExprIdent && name_eq_lit((*e).name, "None") {
+        op2_word(0)
+    } else {
+        if (*e).kind != ExprKind::ExprCall { return false }
+        match (*e).left {
+            None => return false,
+            Some(f) => { if (*f).kind != ExprKind::ExprIdent || !name_eq_lit((*f).name, "Some") { return false } }
+        }
+        match (*e).args {
+            None => return false,
+            Some(a) => {
+                match (*a).tail { Some(_) => return false, None => {} }
+                if (*a).label.len != 0 || (*a).head.kind != ExprKind::ExprUnary || (*a).head.un_op != UnaryOp::OpRef { return false }
+                match (*a).head.left {
+                    None => return false,
+                    Some(v) => {
+                        let root = op2_payload(c, &(*v))
+                        if root < 0 { return false }
+                        escapes = hit && root == 0
+                    }
+                }
+            }
+        }
+    }
+    if hit { op2_word(1) } else { op2_word(0) }
+    if escapes {
+        OP2.bad = true
+        op2_word(1)
+    } else {
+        op2_word(0)
+    }
+    return true
+}
+
+fn op2_arm(c: *mut Checker, b: &Block, early: bool, hit: bool) -> bool with Mut, Panic, Div, Alloc, IO {
+    match (*b).stmts {
+        None => return false,
+        Some(s) => {
+            match (*s).tail { Some(_) => return false, None => {} }
+            if (*s).head.kind != StmtKind::StmtExpr { return false }
+            match (*s).head.expr {
+                None => return false,
+                Some(v) => return op2_exit(c, &(*v), early, hit),
+            }
+        }
+    }
+}
+
+// In a sequence of field == 0 tests exactly the first test of each
+// distinct (value source, field) pair can win. Setting all tested fields to one reaches default.
+fn op2_branch(c: *mut Checker, e: &Expr, early: bool) -> bool with Mut, Panic, Div, Alloc, IO {
+    if !early && (*e).kind == ExprKind::ExprReturn {
+        match (*e).left {
+            None => return false,
+            Some(v) => return op2_branch(c, &(*v), false),
+        }
+    }
+    if (*e).kind != ExprKind::ExprIf {
+        op2_word(0)
+        return !early && op2_exit(c, e, false, true)
+    }
+    if OP2.tested >= 32 { return false }
+    var key: i64 = 0
+    match (*e).left {
+        None => return false,
+        Some(g) => {
+            if (*g).kind != ExprKind::ExprBinary || (*g).bin_op != BinaryOp::OpEq { return false }
+            match (*g).right {
+                None => return false,
+                Some(z) => { if (*z).kind != ExprKind::ExprIntLit || (*z).int_val != 0 { return false } }
+            }
+            match (*g).left {
+                None => return false,
+                Some(v) => {
+                    key = op2_field(c, &(*v), true)
+                    if key <= 0 { return false }
+                }
+            }
+        }
+    }
+    var hit = true
+    var j: i64 = 0
+    while j < OP2.tested {
+        if OP2.tests[j as usize] == key { hit = false }
+        j = j + 1
+    }
+    OP2.tests[OP2.tested as usize] = key
+    OP2.tested = OP2.tested + 1
+    match (*e).block {
+        None => return false,
+        Some(b) => { if !op2_arm(c, &(*b), early, hit) { return false } }
+    }
+    match (*e).else_expr {
+        None => return early,
+        Some(r) => {
+            if early { return false }
+            if (*r).kind == ExprKind::ExprIf { return op2_branch(c, &(*r), false) }
+            if (*r).kind != ExprKind::ExprBlock { return false }
+            op2_word(0)
+            match (*r).block {
+                None => return false,
+                Some(b) => return op2_arm(c, &(*b), false, true),
+            }
+        }
+    }
+}
+
+fn op2_selector(c: *mut Checker, fd: &FnDef, sid: i64) -> bool with Mut, Panic, Div, Alloc, IO {
+    OP2.selector_end = (*fd).span.end
+    let ty = OP2.record
+    if !op2_decl(fd, sid) || !name_eq(ty, OP2.record) { return false }
+    if OP2.count != OP2.argc { return false }
+    var cur = (*fd).body.stmts
+    while true {
+        match cur {
+            None => return false,
+            Some(s) => {
+                if (*s).head.kind != StmtKind::StmtExpr { return false }
+                match (*s).head.expr {
+                    None => return false,
+                    Some(e) => {
+                        match (*s).tail {
+                            None => return op2_branch(c, &(*e), false),
+                            Some(_) => { if !op2_branch(c, &(*e), true) { return false } }
+                        }
+                    }
+                }
+                cur = (*s).tail
+            }
+        }
+    }
+    return false
+}
+
+fn op2_call(c: *mut Checker, e: &Expr, actual: Name) -> bool with Mut, Panic, Div, Alloc, IO {
+    if (*e).kind == ExprKind::ExprReturn {
+        match (*e).left {
+            None => return false,
+            Some(v) => return op2_call(c, &(*v), actual),
+        }
+    }
+    if (*e).kind != ExprKind::ExprCall || OP2.hits != 1 || OP2.site.start != (*e).span.start || OP2.site.end != (*e).span.end { return false }
+    let sid = OP2.sid
+    if sid == (*c).current_sig_id || sid < 0 || sid >= (*(*c).fn_sigs).count { return false }
+    let sig = fn_sig_table_get((*c).fn_sigs, sid)
+    if sig.defining_module_id != (*c).current_module_id { return false }
+    match (*e).left {
+        None => return false,
+        Some(f) => { if !op2_id(&(*f), sig.name) { return false } }
+    }
+
+    if !op2_actuals(e, actual) { return false }
+    var ds = OP2.defs
+    while true {
+        match ds {
+            None => return false,
+            Some(d) => {
+                if (*d).sig_id == sid && name_eq((*d).def.name, sig.name) { return op2_selector(c, &(*d).def, sid) }
+                ds = (*d).next
+            }
+        }
+    }
+    return false
+}
+
+fn op2_client(c: *mut Checker, fd: &FnDef) -> bool with Mut, Panic, Div, Alloc, IO {
+    OP2.len = 0
+    OP2.tested = 0
+    OP2.bad = false
+    OP2.local_copy = false
+    if OP2.hits != 1 || !op2_decl(fd, (*c).current_sig_id) { return false }
+    let idx = struct_table_find((*c).structs, OP2.record)
+    if idx < 0 { return false }
+    var fields = struct_table_get((*c).structs, idx).fields
+    while true {
+        match fields {
+            None => break,
+            Some(f) => {
+                if (*f).head.ty.kind != TypeKind::TyI64 { return false }
+                if field_info_list_has((*f).tail, (*f).head.name) { return false }
+                fields = (*f).tail
+            }
+        }
+    }
+    var actual = OP2.names[0]
+    var cur = (*fd).body.stmts
+    match cur {
+        None => return false,
+        Some(s) => {
+            if (*s).head.kind == StmtKind::StmtLet {
+                actual = (*s).head.name
+                if op2_find(actual) != 0 { return false }
+                if actual.len == 0 { return false }
+                match (*s).head.expr {
+                    None => return false,
+                    Some(init) => { if !op2_copy(c, &(*init)) { return false } }
+                }
+                OP2.local_copy = true
+                cur = (*s).tail
+            }
+        }
+    }
+    match cur {
+        None => return false,
+        Some(s) => {
+            match (*s).tail { Some(_) => return false, None => {} }
+            if (*s).head.kind != StmtKind::StmtExpr { return false }
+            match (*s).head.expr {
+                None => return false,
+                Some(e) => { if !op2_call(c, &(*e), actual) { return false } }
+            }
+            // E426 is assigned to persistent services on main. Use the existing escape diagnostic.
+            if OP2.bad { checker_report_error_at_inplace(c, (*s).head.span, 91, 1, 0, 0) }
+        }
+    }
+
+    // Keep the rejection even if the packet would overflow or the selector
+    // is declared later than the client (outside MO.resolve's source order).
+    if OP2.emit && OP2.len <= 4096 && OP2.selector_end <= (*fd).span.end {
+        print("E426OP2")
+        var i: i64 = 0
+        while i < OP2.len {
+            print(" ")
+            print_int(OP2.words[i as usize])
+            i = i + 1
+        }
+        println("")
+    }
+    return true
+}
+
 fn ns_summary_reset() with Mut {
     NS_SUMMARY_GEN = NS_SUMMARY_GEN + 1
     NS_FN_DEF_HEAD = None
+    OP2.modules = [false; 256]
+    OP2.defs = None
+    OP2.active = false
     NS_SUM_OBL_HEAD = None
     NS_SUM_ENV_TOP = 0
     NS_SUM_FLD_TOP = 0
@@ -5191,6 +5705,11 @@ fn checker_prove_robust_names_mut(c: *mut Checker, contest_name: Name, policy_na
 // borrows as well as moves. The operation and live borrow state disambiguate
 // the diagnosis while preserving the published codes.
 fn checker_print_site_error(code: i64, detail: i64, limit: i64) with IO, Mut, Panic, Div {
+    if code == 91 && detail == 1 {
+        print("reference to a local variable escapes its scope through an optional result\n")
+        print("   |\n   = help: pass the caller-owned object instead of borrowing a local copy\n")
+        return
+    }
     if code == 35 && detail == 0 - 32 {
         print("effect not declared in function signature (missing: Session for channel protocol)\n")
         return
@@ -5980,6 +6499,11 @@ fn checker_collect_fn_def_inplace(c: *mut Checker, opt: Option<Box<FnDef> >, vis
             // FnSigTable by value (one of the large-aggregate copies the *mut
             // conversion eliminates).
             let sig_id = fn_sig_table_add((*c).fn_sigs, sig)
+            if sig_id >= 0 && op2_returns(&(*fd)) {
+                let mid = (*c).current_module_id
+                if mid >= 0 && mid < 256 { OP2.modules[mid as usize] = true }
+                OP2.defs = Some(Box::new(NsFnDefNode { sig_id: sig_id, def: *fd, next: OP2.defs }))
+            }
             // N2 (codex ruling 2026-08-23): register this fn's call-projection
             // verdict at the SAME index fn_sig_table_add just returned, so
             // checker_propagate_call_result_ns_inplace can look it up in O(1)
@@ -9594,7 +10118,14 @@ fn checker_check_fn_item_inplace(c: *mut Checker, opt: Option<Box<FnDef> >) with
             (*c).escape_provenance = 0
             let saved_enum_ctx = CHECK_EXPECTED_MONO_ENUM_IDX
             CHECK_EXPECTED_MONO_ENUM_IDX = checker_expected_mono_enum_idx_for_type(c, (*c).current_return_type)
+            let op2_errors = (*c).error_count
+            OP2.hits = 0
+            OP2.active = sig_id >= 0 && op2_returns(&(*fd))
             let body_ty = checker_check_block_inplace(c, (*fd).body)
+            if OP2.active {
+                OP2.active = false
+                if (*c).error_count == op2_errors { let _op2 = op2_client(c, &(*fd)) }
+            }
             epi40_finish_fn_summary(c, (*fd).name, (*fd).body)
             epi42_check_unconsumed_refused_inplace(c)
             spatial_chk_fn_inplace(c, &(*fd))
@@ -19224,6 +19755,11 @@ fn checker_check_call_direct_sig_inplace(c: *mut Checker, e: Expr, direct_sig_id
         (*c).last_call_arg_ns = outer_arg_ns_d
         (*c).last_call_arg_ks = outer_arg_ks_d
         return ty_error()
+    }
+    if OP2.active {
+        OP2.hits = OP2.hits + 1
+        OP2.site = e.span
+        OP2.sid = direct_sig_id
     }
     let ns_result = checker_propagate_call_result_ns_with_sig_inplace(c, effective_return_type, direct_sig_id, ns_proj_d.0, e.span)
     ns_call_args_pop()

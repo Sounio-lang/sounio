@@ -77,6 +77,12 @@ The compatibility corpus starts with the corrected pinned 200-program corpus and
 3. Fragments never conflict in the merge queue, because each PR adds its own file and none edits `CHANGELOG.md`. At an RC, `scripts/release/changelog_assemble.sh` writes the section and removes the consumed fragments. Only the release manager edits `CHANGELOG.md` directly.
 4. The gate (`scripts/ci/changelog_fragment_gate.sh`) runs on pull requests in the Impact job. PRs opened before this ADR merged are exempt, so open work by other agents is not failed after the fact.
 
+#### Reporting a soundness refusal
+
+For Sounio 3.0 and later, report epistemic refusals as a distinct upgrade concern. Use `refusal` when a previously accepted program now stops because the assumptions needed to justify its result were violated. This is a source incompatibility under the soundness exception in §3. Other incompatible API or language changes remain `breaking`. A capability that introduces a diagnostic only for new syntax belongs under `added`. Split mixed changes into separate entries.
+
+Record the prior and current toolchains, the same input on both, and their observed outcomes. Identify whether the refusal happens during checking, compilation or execution. Include the diagnostic, the invalid assumption, a minimal reproducer and a supported migration with a passing control. Link the originating PR. If the baseline is unavailable, describe the current check and flag compatibility as unverified. A current negative test alone cannot establish a historical regression. See the [release checklist](../RELEASE_POLICY.md#epistemic-refusals).
+
 ### 5. Support window
 
 1. The current minor receives every kind of fix.

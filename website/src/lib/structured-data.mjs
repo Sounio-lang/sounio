@@ -107,6 +107,7 @@ export function techArticle({
   const article = {
     '@context': 'https://schema.org',
     '@type': 'TechArticle',
+    publisher: { '@type': 'Organization', name: 'Sounio' },
     headline,
     description,
     inLanguage,
@@ -204,7 +205,8 @@ export function blogPosting({
 }) {
   const post = {
     '@context': 'https://schema.org',
-    '@type': 'BlogPosting',
+    '@type': ['BlogPosting', 'TechArticle'],
+    publisher: { '@type': 'Organization', name: 'Sounio' },
     headline,
     description,
     inLanguage,

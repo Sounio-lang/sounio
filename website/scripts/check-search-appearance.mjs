@@ -880,6 +880,9 @@ for await (const file of walk(dist)) {
   const description = descriptionOf(html);
   const robotsTag = html.match(/<meta\b[^>]*name="robots"[^>]*>/i)?.[0] ?? '';
   const indexableEnglish = isIndexableUrl(route) && !/noindex/i.test(attr(robotsTag, 'content'));
+  if (['/learn/stdlib-reference/', '/learn/getting-started/'].includes(route) && description.length < 120) {
+    errors.push(`${route}: description shorter than 120 characters`);
+  }
   if (indexableEnglish) {
     for (const problem of englishSnippetErrors(title, description)) errors.push(`${route}: ${problem}`);
   } else {
