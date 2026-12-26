@@ -134,6 +134,7 @@ fn process_measurement(val: f64) -> Knowledge[f64] with Div, Panic {
 ### 3. Testing and Verification
 
 Before submitting any Pull Request:
+- Fetch the target (`git fetch origin main`), then run `bash scripts/dev/gen2_preflight.sh` on the committed PR branch. See [Gen2 results and other targets](docs/process/trains.md#local-gen2-preflight).
 - Type-check your Sounio files with `./bin/souc check file.sio`
 - Compile and run your Sounio files with `./bin/souc run file.sio`
 - Ensure all automated checks pass: `bash scripts/run_sio_test_suite.sh`
