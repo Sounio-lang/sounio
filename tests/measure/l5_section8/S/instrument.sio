@@ -1,0 +1,574 @@
+// ADR-034 section 8 instrument S.
+// All generation, library calls, qd128 reference arithmetic and verdicts live
+// in Sounio. L5_S8_MODE selects which published stream main emits.
+
+use epistemic::correlation::{CorrelatedValue, correlated_from_source, correlated_independent, correlated_set_residual, correlated_uncertainty, correlated_variance, combine_correlated, get_source_sens, get_source_u}
+use epistemic::fusion_identity::{Fused, fusion_observation_external, fusion_observation_id, fuse_joint2, fuse_joint3, fuse_joint4, fuse_seq}
+use math::qd128::{Qd128, qd_abs, qd_add, qd_cmp, qd_div, qd_eq, qd_from_f64, qd_mul, qd_mul_f64, qd_sub, qd_to_f64, qd_zero}
+use io::sci_print::{print_f64_sci}
+
+struct Gen { x: i64 }
+
+struct ReadingSpec {
+    s: i64, v: f64, q: f64,
+    sens1: f64, u1: f64, sens2: f64, u2: f64,
+    sens3: f64, u3: f64, sens4: f64, u4: f64,
+}
+
+struct CaseSpec { family: i64, n_or_h: i64, n: i64, r1: ReadingSpec, r2: ReadingSpec, r3: ReadingSpec, r4: ReadingSpec }
+
+struct QdLin { c0: Qd128, c1: Qd128, c2: Qd128, c3: Qd128 }
+struct QdCov { m: [Qd128; 16] }
+struct QdNode { value: Qd128, axis_count: i64, axis0: QdLin, axis1: QdLin, axis2: QdLin, axis3: QdLin }
+struct QdAxes { count: i64, l0: QdLin, l1: QdLin, l2: QdLin, l3: QdLin, v0: Qd128, v1: Qd128, v2: Qd128, v3: Qd128 }
+struct ReferenceResult { mean: Qd128, refused: bool }
+
+fn gen_next(g: &!Gen) -> i64 with Mut {
+    (*g).x = (48271 * (*g).x) % 2147483647
+    (*g).x
+}
+
+fn gen_r(g: &!Gen, n: i64) -> i64 with Mut {
+    gen_next(&!(*g)) % n
+}
+
+fn pow2i(e: i64) -> f64 {
+    var out = 1.0
+    var i = 0
+    if e >= 0 {
+        while i < e { out = out * 2.0; i = i + 1 }
+    } else {
+        while i > e { out = out * 0.5; i = i - 1 }
+    }
+    out
+}
+
+fn draw_f(g: &!Gen, lo: i64, hi: i64) -> f64 with Mut {
+    let k = 1 + gen_r(&!(*g), 1048576)
+    let e = lo + gen_r(&!(*g), hi - lo + 1)
+    (k as f64) * pow2i(e - 20)
+}
+
+fn draw_v(g: &!Gen, lo: i64, hi: i64) -> f64 with Mut {
+    let sign = if gen_r(&!(*g), 2) == 1 { 0.0 - 1.0 } else { 1.0 }
+    sign * draw_f(&!(*g), lo, hi)
+}
+
+fn empty_reading() -> ReadingSpec {
+    ReadingSpec { s: 0, v: 0.0, q: 0.0,
+        sens1: 0.0, u1: 0.0, sens2: 0.0, u2: 0.0,
+        sens3: 0.0, u3: 0.0, sens4: 0.0, u4: 0.0 }
+}
+
+fn sens_at(r: ReadingSpec, i: i64) -> f64 {
+    if i == 0 { return r.sens1 }
+    if i == 1 { return r.sens2 }
+    if i == 2 { return r.sens3 }
+    r.sens4
+}
+
+fn unit_at(r: ReadingSpec, i: i64) -> f64 {
+    if i == 0 { return r.u1 }
+    if i == 1 { return r.u2 }
+    if i == 2 { return r.u3 }
+    r.u4
+}
+
+fn set_sens(r: &!ReadingSpec, i: i64, x: f64) with Mut {
+    if i == 0 { (*r).sens1 = x }
+    else if i == 1 { (*r).sens2 = x }
+    else if i == 2 { (*r).sens3 = x }
+    else { (*r).sens4 = x }
+}
+
+fn set_unit(r: &!ReadingSpec, i: i64, x: f64) with Mut {
+    if i == 0 { (*r).u1 = x }
+    else if i == 1 { (*r).u2 = x }
+    else if i == 2 { (*r).u3 = x }
+    else { (*r).u4 = x }
+}
+
+fn draw_c_reading(g: &!Gen, s: i64, lo: i64, hi: i64) -> ReadingSpec with Mut {
+    var r = empty_reading()
+    r.s = s
+    r.v = draw_v(&!(*g), lo, hi)
+    var i = 0
+    while i < s {
+        set_sens(&!r, i, draw_v(&!(*g), -3, 3))
+        set_unit(&!r, i, pow2i(gen_r(&!(*g), 9) - 4))
+        i = i + 1
+    }
+    r.q = draw_f(&!(*g), -20, 10)
+    r
+}
+
+fn draw_case(g: &!Gen, family: i64) -> CaseSpec with Mut {
+    var z = empty_reading()
+    var c = CaseSpec { family: family, n_or_h: 0, n: 0, r1: z, r2: z, r3: z, r4: z }
+    if family == 0 {
+        let s = 1 + gen_r(&!(*g), 4)
+        var a = empty_reading()
+        a.s = s; a.v = draw_v(&!(*g), -3, 10)
+        var i = 0
+        while i < s {
+            set_sens(&!a, i, draw_v(&!(*g), -3, 3))
+            set_unit(&!a, i, 1.0)
+            i = i + 1
+        }
+        let m = 1 + gen_r(&!(*g), 1000)
+        let j = gen_r(&!(*g), 11) - 10
+        let lambda = (m as f64) * pow2i(j)
+        var b = empty_reading()
+        b.s = s; b.v = draw_v(&!(*g), -3, 10)
+        i = 0
+        while i < s {
+            set_sens(&!b, i, lambda * sens_at(a, i))
+            set_unit(&!b, i, 1.0)
+            i = i + 1
+        }
+        c.n_or_h = j; c.n = 2; c.r1 = a; c.r2 = b
+        return c
+    }
+    if family == 1 {
+        let s = 1 + gen_r(&!(*g), 4)
+        var a = empty_reading()
+        a.s = s; a.v = draw_v(&!(*g), -3, 10)
+        var i = 0
+        while i < s {
+            set_sens(&!a, i, draw_v(&!(*g), -1, 1))
+            set_unit(&!a, i, 1.0)
+            i = i + 1
+        }
+        let t = 1 + gen_r(&!(*g), 43)
+        var b = a
+        b.q = 0.0
+        i = 0
+        while i < s {
+            let d = draw_v(&!(*g), -1, 1) * pow2i(0 - t)
+            set_sens(&!b, i, sens_at(a, i) + d)
+            i = i + 1
+        }
+        let dv = draw_v(&!(*g), -1, 1) * pow2i(0 - t)
+        b.v = a.v + dv
+        c.n_or_h = t; c.n = 2; c.r1 = a; c.r2 = b
+        return c
+    }
+    if family == 2 {
+        let n = 2 + gen_r(&!(*g), 3)
+        let s = 1 + gen_r(&!(*g), 4)
+        c.n_or_h = n; c.n = n
+        c.r1 = draw_c_reading(&!(*g), s, -10, 20)
+        c.r2 = draw_c_reading(&!(*g), s, -10, 20)
+        if n >= 3 { c.r3 = draw_c_reading(&!(*g), s, -10, 20) }
+        if n >= 4 { c.r4 = draw_c_reading(&!(*g), s, -10, 20) }
+        return c
+    }
+    let h = gen_r(&!(*g), 4)
+    let s = 1 + gen_r(&!(*g), 3)
+    c.n_or_h = h; c.n = 4
+    c.r1 = draw_c_reading(&!(*g), s, -10, 20)
+    c.r2 = draw_c_reading(&!(*g), s, -10, 20)
+    c.r3 = draw_c_reading(&!(*g), s, -10, 20)
+    c.r4 = draw_c_reading(&!(*g), s, -10, 20)
+    c
+}
+
+fn next_up(x: f64) -> f64 {
+    let b = f64_to_bits(x)
+    if x < 0.0 { bits_to_f64(b - 1) } else { bits_to_f64(b + 1) }
+}
+
+fn next_down(x: f64) -> f64 {
+    let b = f64_to_bits(x)
+    if x < 0.0 { bits_to_f64(b + 1) } else { bits_to_f64(b - 1) }
+}
+
+fn perturb_value(x: f64, g: &!Gen) -> f64 with Mut {
+    let neighbour = if gen_r(&!(*g), 2) == 1 { next_up(x) } else { next_down(x) }
+    x + 0.5 * (neighbour - x)
+}
+
+fn perturb_reading(r0: ReadingSpec, g: &!Gen) -> ReadingSpec with Mut {
+    var r = r0
+    r.v = perturb_value(r.v, &!(*g))
+    var i = 0
+    while i < r.s {
+        set_sens(&!r, i, perturb_value(sens_at(r, i), &!(*g)))
+        set_unit(&!r, i, perturb_value(unit_at(r, i), &!(*g)))
+        i = i + 1
+    }
+    if r.q != 0.0 { r.q = perturb_value(r.q, &!(*g)) }
+    r
+}
+
+fn perturb_case(c0: CaseSpec, g: &!Gen) -> CaseSpec with Mut {
+    var c = c0
+    c.r1 = perturb_reading(c0.r1, &!(*g))
+    c.r2 = perturb_reading(c0.r2, &!(*g))
+    if c.n >= 3 { c.r3 = perturb_reading(c0.r3, &!(*g)) }
+    if c.n >= 4 { c.r4 = perturb_reading(c0.r4, &!(*g)) }
+    c
+}
+
+fn make_cv(r: ReadingSpec) -> CorrelatedValue with Mut, Div, Panic {
+    var out = correlated_independent(r.v, 0.0, 1.0)
+    var i = 0
+    while i < r.s {
+        let source = correlated_from_source(0.0, i + 1, unit_at(r, i), 1.0)
+        out = combine_correlated(out, source, 1.0, sens_at(r, i), r.v)
+        i = i + 1
+    }
+    correlated_set_residual(out, r.q)
+}
+
+fn make_fused(r: ReadingSpec, id: i64) -> Fused with Mut, Div, Panic {
+    fusion_observation_external(id, make_cv(r))
+}
+
+fn library_result(c: CaseSpec) -> Fused with Mut, Div, Panic {
+    let a = make_fused(c.r1, 1)
+    let b = make_fused(c.r2, 2)
+    if c.family == 0 || c.family == 1 { return fuse_seq(a, b) }
+    if c.family == 2 {
+        let cc = make_fused(c.r3, 3)
+        let d = make_fused(c.r4, 4)
+        if c.n == 2 { return fuse_joint2(a, b) }
+        if c.n == 3 { return fuse_joint3(a, b, cc) }
+        return fuse_joint4(a, b, cc, d)
+    }
+    let cc = make_fused(c.r3, 3)
+    let d = make_fused(c.r4, 4)
+    if c.n_or_h == 0 { return fuse_seq(fuse_seq(a, b), cc) }
+    if c.n_or_h == 1 { return fuse_joint2(fuse_seq(a, b), a) }
+    if c.n_or_h == 2 { return fuse_seq(fuse_joint2(a, b), fuse_joint2(cc, d)) }
+    fuse_joint3(fuse_seq(a, b), cc, d)
+}
+
+fn qdlin_zero() -> QdLin { QdLin { c0: qd_zero(), c1: qd_zero(), c2: qd_zero(), c3: qd_zero() } }
+
+fn qdlin_add_scaled(a: QdLin, b: QdLin, wa: Qd128, wb: Qd128) -> QdLin with Mut, Panic {
+    QdLin { c0: qd_add(qd_mul(a.c0, wa), qd_mul(b.c0, wb)), c1: qd_add(qd_mul(a.c1, wa), qd_mul(b.c1, wb)), c2: qd_add(qd_mul(a.c2, wa), qd_mul(b.c2, wb)), c3: qd_add(qd_mul(a.c3, wa), qd_mul(b.c3, wb)) }
+}
+
+fn qdlin_scale(a: QdLin, w: Qd128) -> QdLin with Mut, Panic {
+    QdLin { c0: qd_mul(a.c0, w), c1: qd_mul(a.c1, w), c2: qd_mul(a.c2, w), c3: qd_mul(a.c3, w) }
+}
+
+fn qdlin_cov(a: QdLin, b: QdLin, cov: QdCov) -> Qd128 with Mut, Panic {
+    var out = qd_zero()
+    var i = 0
+    while i < 4 {
+        var ai = qd_zero()
+        var bi = qd_zero()
+        if i == 0 { ai = a.c0; bi = b.c0 }
+        if i == 1 { ai = a.c1; bi = b.c1 }
+        if i == 2 { ai = a.c2; bi = b.c2 }
+        if i == 3 { ai = a.c3; bi = b.c3 }
+        var j = 0
+        while j < 4 {
+            var aj = qd_zero()
+            var bj = qd_zero()
+            if j == 0 { aj = a.c0; bj = b.c0 }
+            if j == 1 { aj = a.c1; bj = b.c1 }
+            if j == 2 { aj = a.c2; bj = b.c2 }
+            if j == 3 { aj = a.c3; bj = b.c3 }
+            out = qd_add(out, qd_mul(qd_mul(ai, cov.m[4*i+j]), bj))
+            j = j + 1
+        }
+        i = i + 1
+    }
+    out
+}
+
+fn qdcov_pair(a: ReadingSpec, b: ReadingSpec, same: bool) -> Qd128 with Mut, Panic {
+    var out = qd_zero()
+    var i = 0
+    while i < a.s {
+        let aa = sens_at(a, i) * unit_at(a, i)
+        let bb = sens_at(b, i) * unit_at(b, i)
+        out = qd_add(out, qd_from_f64(aa * bb))
+        i = i + 1
+    }
+    if same { out = qd_add(out, qd_from_f64(a.q)) }
+    out
+}
+
+fn qdcov_case(c: CaseSpec) -> QdCov with Mut, Panic {
+    let z = qd_zero()
+    let c00 = qdcov_pair(c.r1, c.r1, true)
+    let c01 = qdcov_pair(c.r1, c.r2, false)
+    let c02 = qdcov_pair(c.r1, c.r3, false)
+    let c03 = qdcov_pair(c.r1, c.r4, false)
+    let c11 = qdcov_pair(c.r2, c.r2, true)
+    let c12 = qdcov_pair(c.r2, c.r3, false)
+    let c13 = qdcov_pair(c.r2, c.r4, false)
+    let c22 = qdcov_pair(c.r3, c.r3, true)
+    let c23 = qdcov_pair(c.r3, c.r4, false)
+    let c33 = qdcov_pair(c.r4, c.r4, true)
+    QdCov { m: [c00,c01,c02,c03, c01,c11,c12,c13, c02,c12,c22,c23, c03,c13,c23,c33] }
+}
+
+fn node_leaf(value: Qd128, i: i64) -> QdNode {
+    var l = qdlin_zero()
+    if i == 0 { l.c0 = qd_from_f64(1.0) }
+    if i == 1 { l.c1 = qd_from_f64(1.0) }
+    if i == 2 { l.c2 = qd_from_f64(1.0) }
+    if i == 3 { l.c3 = qd_from_f64(1.0) }
+    let z = qdlin_zero()
+    QdNode { value: value, axis_count: 1, axis0: l, axis1: z, axis2: z, axis3: z }
+}
+
+fn node_axis(n: QdNode, i: i64) -> QdLin {
+    if i == 0 { return n.axis0 }
+    if i == 1 { return n.axis1 }
+    if i == 2 { return n.axis2 }
+    n.axis3
+}
+
+fn node_axis_value(n: QdNode, i: i64, cov: QdCov) -> Qd128 with Mut, Panic {
+    qdlin_cov(node_axis(n, i), node_axis(n, i), cov)
+}
+
+fn axes_empty() -> QdAxes {
+    let z = qdlin_zero()
+    let q = qd_zero()
+    QdAxes { count: 0, l0: z, l1: z, l2: z, l3: z, v0: q, v1: q, v2: q, v3: q }
+}
+
+fn axes_append(a: &!QdAxes, n: QdNode, cov: QdCov) with Mut, Panic {
+    var i = 0
+    while i < n.axis_count {
+        let l = node_axis(n, i)
+        let v = qdlin_cov(l, l, cov)
+        if (*a).count == 0 { (*a).l0 = l; (*a).v0 = v }
+        else if (*a).count == 1 { (*a).l1 = l; (*a).v1 = v }
+        else if (*a).count == 2 { (*a).l2 = l; (*a).v2 = v }
+        else { (*a).l3 = l; (*a).v3 = v }
+        (*a).count = (*a).count + 1
+        i = i + 1
+    }
+}
+
+fn axes_lin(a: QdAxes, i: i64) -> QdLin {
+    if i == 0 { return a.l0 }
+    if i == 1 { return a.l1 }
+    if i == 2 { return a.l2 }
+    a.l3
+}
+
+fn axes_val(a: QdAxes, i: i64) -> Qd128 {
+    if i == 0 { return a.v0 }
+    if i == 1 { return a.v1 }
+    if i == 2 { return a.v2 }
+    a.v3
+}
+
+fn exact_seq(x: QdNode, y: QdNode, cov: QdCov) -> QdNode with Mut, Div, Panic {
+    let vx = qdlin_cov(x.axis0, x.axis0, cov)
+    let vy = qdlin_cov(y.axis0, y.axis0, cov)
+    let cxy = qdlin_cov(x.axis0, y.axis0, cov)
+    let den = qd_sub(qd_add(vx, vy), qd_mul_f64(cxy, 2.0))
+    let w = qd_div(qd_sub(vy, cxy), den)
+    let one = qd_from_f64(1.0)
+    let wb = qd_sub(one, w)
+    let mean = qd_add(qd_mul(x.value, w), qd_mul(y.value, wb))
+    let l = qdlin_add_scaled(x.axis0, y.axis0, w, wb)
+    let z = qdlin_zero()
+    QdNode { value: mean, axis_count: 1, axis0: l, axis1: z, axis2: z, axis3: z }
+}
+
+fn qd_mat_get(a: [Qd128;16], i: i64, j: i64) -> Qd128 { a[4*i+j] }
+fn qd_mat_set(a: &![Qd128;16], i: i64, j: i64, x: Qd128) with Mut { (*a)[4*i+j] = x }
+
+fn exact_joint(n: i64, a: QdNode, b: QdNode, c: QdNode, d: QdNode, cov: QdCov) -> QdNode with Mut, Div, Panic {
+    var axes = axes_empty()
+    axes_append(&!axes, a, cov); axes_append(&!axes, b, cov)
+    if n >= 3 { axes_append(&!axes, c, cov) }
+    if n >= 4 { axes_append(&!axes, d, cov) }
+    var mat: [Qd128;16] = [qd_zero(),qd_zero(),qd_zero(),qd_zero(),qd_zero(),qd_zero(),qd_zero(),qd_zero(),qd_zero(),qd_zero(),qd_zero(),qd_zero(),qd_zero(),qd_zero(),qd_zero(),qd_zero()]
+    var rhs: [Qd128;4] = [qd_from_f64(1.0),qd_from_f64(1.0),qd_from_f64(1.0),qd_from_f64(1.0)]
+    var sol: [Qd128;4] = [qd_zero(),qd_zero(),qd_zero(),qd_zero()]
+    var i = 0
+    while i < axes.count {
+        var j = 0
+        while j < axes.count {
+            qd_mat_set(&!mat, i, j, qdlin_cov(axes_lin(axes,i), axes_lin(axes,j), cov))
+            j = j + 1
+        }
+        i = i + 1
+    }
+    var k = 0
+    while k < axes.count {
+        var pivot = k
+        var p = k + 1
+        while p < axes.count {
+            if qd_cmp(qd_abs(qd_mat_get(mat,p,k)), qd_abs(qd_mat_get(mat,pivot,k))) > 0 { pivot = p }
+            p = p + 1
+        }
+        if pivot != k {
+            var j = k
+            while j < axes.count {
+                let tmp = qd_mat_get(mat,k,j)
+                qd_mat_set(&!mat,k,j,qd_mat_get(mat,pivot,j)); qd_mat_set(&!mat,pivot,j,tmp)
+                j = j + 1
+            }
+            let tv = rhs[k]; rhs[k] = rhs[pivot]; rhs[pivot] = tv
+        }
+        var row = k + 1
+        while row < axes.count {
+            let factor = qd_div(qd_mat_get(mat,row,k), qd_mat_get(mat,k,k))
+            var col = k
+            while col < axes.count {
+                qd_mat_set(&!mat,row,col,qd_sub(qd_mat_get(mat,row,col),qd_mul(factor,qd_mat_get(mat,k,col))))
+                col = col + 1
+            }
+            rhs[row] = qd_sub(rhs[row],qd_mul(factor,rhs[k]))
+            row = row + 1
+        }
+        k = k + 1
+    }
+    i = axes.count - 1
+    while i >= 0 {
+        var sum = rhs[i]
+        var j = i + 1
+        while j < axes.count { sum = qd_sub(sum,qd_mul(qd_mat_get(mat,i,j),sol[j])); j = j + 1 }
+        sol[i] = qd_div(sum,qd_mat_get(mat,i,i))
+        if i == 0 { break }
+        i = i - 1
+    }
+    var denom = qd_zero()
+    i = 0
+    while i < axes.count { denom = qd_add(denom,sol[i]); i = i + 1 }
+    i = 0
+    while i < axes.count { sol[i] = qd_div(sol[i],denom); i = i + 1 }
+    var mean = qd_zero()
+    var l = qdlin_zero()
+    i = 0
+    while i < axes.count {
+        mean = qd_add(mean,qd_mul(axes_val(axes,i),sol[i]))
+        l = qdlin_add_scaled(l,axes_lin(axes,i),qd_from_f64(0.0),sol[i])
+        i = i + 1
+    }
+    QdNode { value: mean, axis_count: axes.count, axis0: axes.l0, axis1: axes.l1, axis2: axes.l2, axis3: axes.l3 }
+}
+
+fn exact_case(c: CaseSpec) -> ReferenceResult with Mut, Div, Panic {
+    let cov = qdcov_case(c)
+    let a = node_leaf(qd_from_f64(c.r1.v), 0)
+    let b = node_leaf(qd_from_f64(c.r2.v), 1)
+    if c.family == 0 || c.family == 1 { return ReferenceResult { mean: exact_seq(a,b,cov).value, refused: false } }
+    let cc = node_leaf(qd_from_f64(c.r3.v), 2)
+    let d = node_leaf(qd_from_f64(c.r4.v), 3)
+    if c.family == 2 {
+        let n = exact_joint(c.n,a,b,cc,d,cov)
+        return ReferenceResult { mean: n.value, refused: false }
+    }
+    if c.n_or_h == 0 { return ReferenceResult { mean: exact_seq(exact_seq(a,b,cov),cc,cov).value, refused: false } }
+    if c.n_or_h == 1 { return ReferenceResult { mean: exact_joint(2,exact_seq(a,b,cov),a,cc,d,cov).value, refused: false } }
+    if c.n_or_h == 2 { return ReferenceResult { mean: exact_seq(exact_joint(2,a,b,cc,d,cov),exact_joint(2,cc,d,a,b,cov),cov).value, refused: false } }
+    ReferenceResult { mean: exact_joint(3,exact_seq(a,b,cov),cc,d,a,cov).value, refused: false }
+}
+
+fn print_i(x: i64) with IO { print_int(x) }
+fn print_bool(x: bool) with IO { if x { print("1") } else { print("0") } }
+
+fn print_reading_input(r: ReadingSpec) with IO, Mut {
+    print_f64_sci(r.v, 17); print(" "); print_f64_sci(r.q, 17)
+    var i = 0
+    while i < r.s { print(" "); print_f64_sci(sens_at(r,i),17); print(" "); print_f64_sci(unit_at(r,i),17); i = i + 1 }
+}
+
+fn print_case_input(id: i64, c: CaseSpec) with IO, Mut {
+    print_i(id); print(" ")
+    if c.family == 0 { print("A") } else if c.family == 1 { print("B") } else if c.family == 2 { print("C") } else { print("D") }
+    print(" "); print_i(c.r1.s); print(" "); print_i(c.n_or_h)
+    print(" "); print_reading_input(c.r1); print(" "); print_reading_input(c.r2)
+    if c.n >= 3 { print(" "); print_reading_input(c.r3) }
+    if c.n >= 4 { print(" "); print_reading_input(c.r4) }
+    println("")
+}
+
+fn print_library_output(id: i64, c: CaseSpec, r: Fused) with IO {
+    print_i(id); print(" ")
+    if c.family == 0 { print("A") } else if c.family == 1 { print("B") } else if c.family == 2 { print("C") } else { print("D") }
+    print(" "); print_i(r.status); print(" "); print_i(f64_to_bits(r.solver.value)); print(" "); print_i(f64_to_bits(r.input.value)); print(" "); print_bool(r.solver.is_bound); print(" "); print_bool(r.input.is_bound); print(" ")
+    print_i(f64_to_bits(r.cv.value)); print(" "); print_i(f64_to_bits(correlated_uncertainty(r.cv))); println("")
+}
+
+fn validate_qd() -> bool with Mut, Div, Panic {
+    let one = qd_from_f64(1.0)
+    let two = qd_from_f64(2.0)
+    let three = qd_from_f64(3.0)
+    let sum = qd_add(one,two)
+    let product = qd_mul(qd_from_f64(1.5),two)
+    let third = qd_div(one,three)
+    let round = qd_mul(third,three)
+    qd_eq(sum,three) && qd_eq(product,three) && qd_cmp(qd_abs(qd_sub(round,one)),qd_from_f64(1.0e-60)) < 0
+}
+
+fn main() -> i32 with IO, Mut, Div, Panic {
+    if !validate_qd() { println("QD128 VALIDATION FAIL"); return 2 }
+    let mode = if arg_count() > 0 { get_arg(0) } else { "summary" }
+    if str_eq(mode,"validate") { println("QD128 VALIDATION PASS: 1+2, 1.5*2, and (1/3)*3 at qd128 precision"); return 0 }
+    if str_eq(mode,"inputs") { print("id family s n_or_h ...\n") }
+    if str_eq(mode,"outputs") { print("id family status solver_bits input_bits solver_is_bound input_is_bound mean_bits u_bits\n") }
+    if str_eq(mode,"table") { print("id family status solver_bits input_bits solver_is_bound input_is_bound mean_bits u_bits err eff solver_ok input_ok flag_ok\n") }
+    if str_eq(mode,"summary") { println("SOUNIO S8 SUMMARY") }
+    var g = Gen { x: 20261226 }
+    var pg = Gen { x: 912367 }
+    var total = 0
+    var solver_fail = 0
+    var input_fail = 0
+    var flag_fail = 0
+    var family_a_status4 = 0
+    var id = 1
+    var family = 0
+    while family < 4 {
+        var k = 0
+        while k < 2000 {
+            let c = draw_case(&!g, family)
+            if str_eq(mode,"inputs") { print_case_input(id,c) }
+            let lib = library_result(c)
+            if str_eq(mode,"outputs") { print_library_output(id,c,lib) }
+            if str_eq(mode,"table") || str_eq(mode,"summary") {
+                let base_ref = exact_case(c)
+                var effect = qd_zero()
+                var p = 0
+                while p < 8 {
+                    let pc = perturb_case(c,&!pg)
+                    let pm = exact_case(pc).mean
+                    let delta = qd_abs(qd_sub(pm,base_ref.mean))
+                    if qd_cmp(delta,effect) > 0 { effect = delta }
+                    p = p + 1
+                }
+                var err = qd_zero()
+                var solver_ok = true
+                var input_ok = true
+                var flag_ok = true
+                if lib.status == 0 {
+                    err = qd_abs(qd_sub(qd_from_f64(lib.cv.value),base_ref.mean))
+                    let solver = qd_from_f64(lib.solver.value)
+                    let input = qd_from_f64(lib.input.value)
+                    solver_ok = !lib.solver.is_bound || qd_cmp(err,solver) <= 0
+                    input_ok = !lib.input.is_bound || qd_cmp(effect,input) <= 0
+                    let u = qd_from_f64(correlated_uncertainty(lib.cv))
+                    flag_ok = qd_cmp(err,qd_mul_f64(u,1.0e-6)) <= 0 || qd_cmp(qd_add(solver,input),qd_mul_f64(u,1.0e-6)) > 0
+                }
+                if !solver_ok { solver_fail = solver_fail + 1 }
+                if !input_ok { input_fail = input_fail + 1 }
+                if !flag_ok { flag_fail = flag_fail + 1 }
+                if family == 0 && lib.status == 4 { family_a_status4 = family_a_status4 + 1 }
+                if str_eq(mode,"table") {
+                    print_library_output(id,c,lib); print_f64_sci(qd_to_f64(err),17); print(" "); print_f64_sci(qd_to_f64(effect),17); print(" "); print_bool(solver_ok); print(" "); print_bool(input_ok); print(" "); print_bool(flag_ok); println("")
+                }
+            }
+            total = total + 1; id = id + 1; k = k + 1
+        }
+        family = family + 1
+    }
+    if str_eq(mode,"summary") {
+        print("cases "); print_i(total); print(" solver_fail "); print_i(solver_fail); print(" input_fail "); print_i(input_fail); print(" flag_fail "); print_i(flag_fail); print(" family_a_status4 "); print_i(family_a_status4); println("")
+        println("qd_precision Qd128 four f64 components approximately 212 binary bits")
+    }
+    return 0
+}

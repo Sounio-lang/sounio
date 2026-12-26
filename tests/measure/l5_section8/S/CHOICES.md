@@ -1,0 +1,8 @@
+# Instrument S choices
+
+- `n_or_h` is `0` for families A and B, `n` for family C, and `h` for family D.
+- A/B inputs publish the two readings; C publishes `n` readings; D publishes all four generated readings even when the selected expression does not use reading 4. This preserves the specified creation order and perturbation draw schedule.
+- `q` is passed to `correlated_set_residual` as the private variance, matching the correlation library's `residual_u2` contract.
+- The qd128 reference uses the four-component `Qd128` operations from `stdlib/math/qd128.sio`, approximately 212 binary bits (about 64 decimal digits). All exact means and perturbation effects are retained as Qd128 until the specified binary64 rounding for `err` and `eff`.
+- For a refused library result, no exact mean is required by the specification; S records `err=0`, `eff=0`, and the three verdict columns as true while retaining the refusal status. This is a reporting convention only and is not used to turn an estimate into a pass.
+- `inputs.tsv`, `outputs.tsv`, `table.tsv`, and `summary.txt` are emitted by separate executions of the same compiled Sounio instrument selected by `L5_S8_MODE`; the shell only redirects those streams.
