@@ -1,0 +1,1 @@
+The engine parity nightly retires 539 historical exceptions. Twelve original controls remain mandatory, alongside twelve executable partners with independent checks. A rejected input never counts as a successful execution.

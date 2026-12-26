@@ -1,0 +1,1 @@
+Linux x86-64 programs built by the bootstrap compiler now terminate with the main return status when a loaded library leaves a background thread running. A worker that finishes a spawn block still exits only its own thread.
