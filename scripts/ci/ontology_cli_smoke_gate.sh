@@ -120,6 +120,9 @@ report_absent_subject() {
     if [[ -r "$DEBT_FILE" ]] && grep -qP "^\\Qscripts/ci/ontology_cli_smoke_gate.sh\\E\\t\\Q$absent\\E$" "$DEBT_FILE"; then
         echo "[ontology-smoke]   Inventoried in scripts/ci/fixtures/vacuous_gate_debt.txt."
         echo "[ontology-smoke]   Tolerated as debt. Delete that line when the subject lands."
+        if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+            echo "**Ontology CLI: NOT RUN** — 0/$TOTAL_TESTS executed; missing $absent (inventoried debt)." >>"$GITHUB_STEP_SUMMARY"
+        fi
         exit 0
     fi
     echo "[ontology-smoke] FAIL: this absence is not inventoried." >&2
@@ -148,11 +151,14 @@ compile_test_binary() {
     else
         compile_cmd=( env SOUNIO_SOUC_ENGINE=lean_single "$SOUC_BIN" "$PATCHED_SRC" "$TEST_BIN" )
     fi
-    if ! "${compile_cmd[@]}" >"$TMP_DIR/build.log" 2>&1; then
+    local rc=0
+    "${compile_cmd[@]}" >"$TMP_DIR/build.log" 2>&1 || rc=$?
+    if (( rc != 0 )); then
         # WHY it could not build decides whether this is a skip or a failure.
         # An absent subject is not an environment limitation.
         local absent=""
-        if grep -qE "(unknown|undefined) identifier .?ontology_run_cli" "$TMP_DIR/build.log"; then
+        if [[ "$rc" == 1 && "$(grep -c '^error' "$TMP_DIR/build.log")" == 1 ]] &&
+            grep -qE '^error\[E200\]: (unknown|undefined) identifier `ontology_run_cli` at ' "$TMP_DIR/build.log"; then
             absent="ontology_run_cli"
         fi
         if [[ -z "$absent" ]]; then
@@ -369,10 +375,7 @@ echo "[ontology-smoke] souc=$SOUC_BIN"
 echo "[ontology-smoke] src=$SRC"
 echo "[ontology-smoke] tmp=$TMP_DIR"
 
-compile_test_binary
-
-echo "[ontology-smoke] running tests..."
-
+cases=(
 test_resolve_curie
 test_resolve_label
 test_resolve_synonym
@@ -391,10 +394,21 @@ test_format_tsv
 test_combined_flags
 test_batch
 test_unresolved
+)
+
+# Validate the very list we dispatch, even when compilation exits as known debt.
+mapfile -t definitions < <(compgen -A function test_)
+declare -f "${definitions[@]}" | python3 scripts/ci/ontology_cli_inventory.py "$TOTAL_TESTS" "${cases[@]}"
+compile_test_binary
+
+echo "[ontology-smoke] running tests..."
+for case_name in "${cases[@]}"; do
+    "$case_name"
+done
 
 printf '[ontology-smoke] results: %d passed, %d failed\n' "$PASS" "$FAIL"
 
-if [[ "$FAIL" -gt 0 ]]; then
+if [[ "$FAIL" -gt 0 || "$PASS" -ne "$TOTAL_TESTS" ]]; then
     exit 1
 fi
 exit 0
