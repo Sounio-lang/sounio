@@ -25,6 +25,7 @@ if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/audit"; then exit 1; fi
 printf 'import RobustMany\n#eval RobustMany.table "%s"\n' "$tmp" >"$tmp/Table.lean"
 lean4 "$tmp/Table.lean"
 require_nonempty_file "$tmp/cases"
+bash scripts/ci/temporal_precision_gate.sh --oracle "$tmp"
 [[ $(wc -l <"$tmp/cases") == 36 ]]
 src=tests/compiler/robust_many
 cp self-hosted/check/robust_precision.sio "$tmp/"
@@ -73,19 +74,7 @@ if [[ ${ROBUST_ARM64:-0} == 1 ]]; then
 fi
 echo 'ROBUST_MANY_KERNEL_OK plans=36 fields=9 controls=2 dimensions=3,4,17,33'
 if [[ $# == 1 ]]; then
-    "$SOUC_BIN" build "$src/temporal_robust_many.sio" -o "$tmp/native"
-    (cd "$tmp"
-     while read -r path; do
-         printf '%s' "$path" >bits.dat
-         timeout 20 ./native </dev/null
-     done <paths >observed
-     [[ $(wc -l <observed) == 4 ]]
-     diff -u case0.expected observed)
-    cp "$src/temporal_lineage_ops.sio" "$tmp/"
-    sed 's/RhoP250/RhoN501/g' "$src/temporal_robust_many.sio" >"$tmp/invalid.sio"
-    rc=0
-    "$SOUC_BIN" build "$tmp/invalid.sio" -o "$tmp/bad" >"$tmp/negative" 2>&1 || rc=$?
-    [[ $rc == 1 && ! -e "$tmp/bad" ]]
-    grep -Fq 'error[E450]' "$tmp/negative"
-    echo 'ROBUST_MANY_LANGUAGE_OK histories=4 rejected=E450'
+    bash scripts/ci/filtration_prefix_gate.sh
+    bash scripts/ci/temporal_precision_gate.sh
+    echo 'ROBUST_MANY_LANGUAGE_OK histories=144 rejected=E450'
 fi

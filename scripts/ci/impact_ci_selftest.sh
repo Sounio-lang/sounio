@@ -44,6 +44,8 @@ done
 expect "$(classify_pr self-hosted/check/robust_precision.sio)" compiler true
 expect "$(classify_pr scripts/ci/filtration_prefix_gate.sh)" compiler true
 expect "$(classify_pr scripts/ci/filtration_prefix_gate.sh)" lean true
+expect "$(classify_pr scripts/ci/temporal_precision_gate.sh)" compiler true
+expect "$(classify_pr scripts/ci/temporal_precision_gate.sh)" lean true
 
 lean="$(classify_pr formal/lean4/SounioGradedModal.lean)"
 expect "$lean" lean true
