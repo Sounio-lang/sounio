@@ -34,12 +34,18 @@ expect() {
 commit start
 git branch topic
 echo new >src/base
+mkdir -p docs/evidence/gen2-fixpoint
+echo unrelated >docs/evidence/gen2-fixpoint/old.log
 commit advance
 git switch -q topic
 echo doc >notes
 commit docs
 # HEAD alone differs from target, but integrating docs keeps the new base key.
+oid=$(git rev-parse target:docs/evidence/gen2-fixpoint/old.log)
+blob=.git/objects/${oid:0:2}/${oid:2}
+mv "$blob" .git/unfetched
 expect 0 target GEN2_MERGE_LANE_OK 'inputs key unchanged' GEN2_PREFLIGHT_OK
+mv .git/unfetched "$blob"
 echo change >src/topic
 commit protected
 expect 1 target GEN2_MERGE_LANE_REFUSED GEN2_RECEIPT_MISSING

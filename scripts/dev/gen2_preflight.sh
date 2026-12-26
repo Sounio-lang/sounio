@@ -52,13 +52,18 @@ echo "Receipt (integration tree $tree):"
 merge=$(git -c user.name=preflight -c user.email=preflight@example.invalid commit-tree "$tree" -m preflight)
 git update-ref --no-deref HEAD "$merge"
 git restore --source=HEAD --worktree -- "${gates[@]}"
-receipts=docs/evidence/gen2-fixpoint
-entries=$(git ls-tree -r HEAD -- "$receipts")
-if [[ -n $entries ]]; then
-  if grep -Eqv '^100(644|755) blob ' <<<"$entries"; then
-    unknown "non-regular receipt path"
+# A partial clone need not have unrelated evidence blobs. Use the gate's
+# own key function to materialize only the file it could consult.
+GEN2_RECEIPT_GATE_SOURCE_ONLY=1 source scripts/ci/gen2_receipt_gate.sh
+key=$(inputs_key "$tmp" HEAD)
+base_key=$(inputs_key "$tmp" "$base")
+if [[ $key != "$base_key" ]]; then
+  path=$RECEIPT_DIR_REL/$key.receipt
+  entry=$(git ls-tree HEAD -- "$path")
+  if [[ -n $entry ]]; then
+    [[ $entry =~ ^100(644|755)\ blob\  ]] || unknown "non-regular receipt path"
+    git restore --source=HEAD --worktree -- "$path"
   fi
-  git restore --source=HEAD --worktree -- "$receipts"
 fi
 receipt=0
 bash scripts/ci/gen2_receipt_gate.sh --strict-if-key-differs "$base" >receipt.log 2>&1 || receipt=$?
