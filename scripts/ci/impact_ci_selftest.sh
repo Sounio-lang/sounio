@@ -38,6 +38,11 @@ expect "$llms_with_site" website true
 expect "$llms_with_site" compiler false
 expect "$llms_with_site" full false
 
+for robust_input in bin/souc bin/madaros bin/madaros-linux-x86_64.gz bin/madaros-linux-x86_64.sha256 scripts/lib/resolve_souc.sh scripts/lib/resolve_madaros.sh scripts/lib/materialize_madaros_prebuilt.sh scripts/lib/gate_assert.sh self-hosted/check/robust_precision.sio tests/compiler/robust_many/solver.sio scripts/ci/robust_many_gate.sh formal/RobustMany.lean; do
+    expect "$(classify_pr "$robust_input")" lean true
+done
+expect "$(classify_pr self-hosted/check/robust_precision.sio)" compiler true
+
 lean="$(classify_pr formal/lean4/SounioGradedModal.lean)"
 expect "$lean" lean true
 expect "$lean" bootstrap false

@@ -134,6 +134,7 @@ else
       formal/Bootstrap/*|formal/Sporos/*|formal/Sporos.lean|bootstrap/model/*) mark bootstrap; recognized=true ;;
       formal/lakefile.lean|formal/lean-toolchain|formal/lake-manifest.json|scripts/ci/lean_axiom_report.sh) mark bootstrap; mark lean; recognized=true ;;
       formal/lean4/*|formal/*.lean) mark lean; recognized=true ;;
+      bin/souc|bin/madaros|bin/madaros-linux-x86_64.gz|bin/madaros-linux-x86_64.sha256|scripts/lib/resolve_souc.sh|scripts/lib/resolve_madaros.sh|scripts/lib/materialize_madaros_prebuilt.sh|scripts/lib/gate_assert.sh|self-hosted/check/robust_precision.sio|tests/compiler/robust_many/*|scripts/ci/robust_many_gate.sh) mark lean; recognized=true ;;
       # The Det.Binary32 silicon witness: its driver and gate belong to the Lean Proofs job.
       tests/oracles/binary32_det/*|scripts/ci/binary32_det_silicon_gate.sh) mark lean; recognized=true ;;
       # The gfx1201 and SASS encoder oracles and the kir 0-draft lowering gates run in Native Linux Regressions.

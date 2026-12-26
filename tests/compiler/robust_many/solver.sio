@@ -1,0 +1,139 @@
+// Normalized inputs for x² - xy + z² and (x+y)z.
+// The second policy has an intermediate ceiling on x+y.
+use robust_precision::*
+
+fn triple(x: i64, y: i64, z: i64) -> i64 with Mut, Alloc, Panic {
+    let v = rp_vector(3)
+    rp_set_word(v,0,x)
+    rp_set_word(v,1,y)
+    rp_set_word(v,2,z)
+    v
+}
+
+fn solve_case(shared: bool, cap: i64, low: i64, high: i64, rms: i64, ceiling: i64, p: i64, q: i64, r: i64, floor: i64) with IO, Mut, Alloc, Div, Panic {
+    let h = rp_vector(9)
+    var i: usize = 0
+    var rows: i64 = 0
+    if shared {
+        rp_set_word(h,2,1)
+        rp_set_word(h,5,1)
+        rp_set_word(h,6,1)
+        rp_set_word(h,7,1)
+        rows = rp_vector(4)
+        rp_set_word(rows,0,1)
+        rp_set_word(rows,1,1)
+        rp_set_word(rows,2,0)
+        rp_set_word(rows,3,5)
+    } else {
+        rp_set_word(h,0,2)
+        rp_set_word(h,1,0-1)
+        rp_set_word(h,3,0-1)
+        rp_set_word(h,8,2)
+    }
+    var query = RobustInput {
+        low: low, high: high, rms: rms, absolute: ceiling,
+        floors: triple(floor,0,0), caps: triple(cap,cap,cap), prices: triple(p,q,r),
+        lower: triple(100,100,100), upper: triple(101,101,101), h: h,
+        first: triple(1,if shared { 1 } else { 0 },0),
+        second: if shared { triple(0,0,1) } else { triple(0,1,0) }, limits: rows,
+    }
+    let result = rp_vector(9)
+    let status = robust_solve(&!query as *mut RobustInput,result)
+    if status != 0 {
+        print_int(status)
+    } else {
+        i = 0
+        while i < 9 {
+            if i != 0 { print(" ") }
+            print_int(rp_word(result,i))
+            i = i+1
+        }
+    }
+    print("\n")
+}
+
+// Positive diagonal policy: all caps are feasible. The minimum
+// is n * ceil(1000000/11), with variance 2020² n(n+1)/2.
+fn check_diagonal(n: i64) with Mut, Alloc, Panic, Div {
+    let caps = rp_vector(n)
+    let prices = rp_vector(n)
+    let lower = rp_vector(n)
+    let upper = rp_vector(n)
+    let h = rp_vector(n*n)
+    var k: i64 = 0
+    while k < n {
+        rp_set_word(caps,k as usize,10)
+        rp_set_word(prices,k as usize,1000000)
+        rp_set_word(lower,k as usize,100)
+        rp_set_word(upper,k as usize,101)
+        rp_set_word(h,(n*k+k) as usize,2)
+        k = k+1
+    }
+    let a = rp_vector(n)
+    let b = rp_vector(n)
+    rp_set_word(a,0,1)
+    rp_set_word(b,1,1)
+    var query = RobustInput {
+        low: 0, high: 500, rms: 80000000, absolute: 100000000,
+        floors: rp_vector(n), caps: caps, prices: prices, lower: lower,
+        upper: upper, h: h, first: a, second: b, limits: 0,
+    }
+    let result = rp_vector(n+6)
+    let budget_floors = query.floors
+    let input = &!query as *mut RobustInput
+    if n == 4 {
+        var trial: i64 = 0
+        while trial < 4096 {
+            rp_set_word(budget_floors,0,0)
+            assert(robust_solve(input,result) == 0)
+            rp_set_word(budget_floors,0,11)
+            assert(robust_solve(input,result) == 451)
+            trial = trial+1
+        }
+    }
+    rp_set_word(budget_floors,0,0)
+    assert(robust_solve(input,result) == 0)
+    assert(rp_word(result,(n-1) as usize) == 10)
+    assert(rp_word(result,n as usize) == 90910*n)
+    assert(rp_word(result,(n+3) as usize) == 2020*2020*n*(n+1)/2)
+    rp_set_word(h,1,1)
+    assert(robust_solve(input,result) == 450)
+    assert(rp_word(result,n as usize) == 90910*n)
+}
+
+// (x-y)^2 has slopes 2 and -2 here. The individual products
+// overflow i64 on both sides of zero, but their difference fits.
+fn check_wide(x: i64) with Mut, Alloc, Panic, Div {
+    let h = rp_vector(9)
+    rp_set_word(h,0,2)
+    rp_set_word(h,1,0-2)
+    rp_set_word(h,3,0-2)
+    rp_set_word(h,4,2)
+    let nominal = triple(x,x-1,0)
+    var query = RobustInput {
+        low: 0, high: 0, rms: 100, absolute: 100,
+        floors: triple(0,0,0), caps: triple(1,1,0), prices: triple(10,10,1),
+        lower: nominal, upper: nominal, h: h,
+        first: triple(1,0,0), second: triple(0,1,0), limits: 0,
+    }
+    let result = rp_vector(9)
+    let input = &!query as *mut RobustInput
+    assert(robust_solve(input,result) == 0)
+    assert(rp_word(result,5) == 5)
+    assert(rp_word(result,6) == 8)
+    rp_set_word(h,1,0)
+    rp_set_word(h,3,0)
+    assert(robust_solve(input,result) == 450)
+}
+
+fn main() -> i64 with IO, Mut, Alloc, Div, Panic {
+    check_wide(9223372036854775807)
+    check_wide(0-9223372036854775807)
+    check_diagonal(4)
+    check_diagonal(17)
+    check_diagonal(33)
+    solve_case(false,10,250,750,1000,1300,500000,300000,200000,0)
+    solve_case(false,10,0-501,750,1000,1300,500000,300000,200000,0)
+    solve_case(false,10,250,750,0,1300,500000,300000,200000,1)
+    0
+}

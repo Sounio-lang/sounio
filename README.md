@@ -20,11 +20,24 @@ source_of_truth: docs/governance/topic-registry.v1.json#repo.frontdoor.readme
 
 **Scientific computing with explicit uncertainty, units and effects — powered by a self-hosted compiler.**
 
-> **Status: research language (pre-1.0).** APIs may change; not recommended for production use. Open limits: [KNOWN_LIMITATIONS.md](docs/compiler/KNOWN_LIMITATIONS.md).
+> **Sounio 3.0 (pre-release)** is a research language. APIs may change. Avoid production use. Open limits: [KNOWN_LIMITATIONS.md](docs/compiler/KNOWN_LIMITATIONS.md).
 
 Sounio is an epistemic systems language created by **Demetrios Chiuratto Agourakis**. Its scientific abstractions and compiler are developed together: measurements carry uncertainty, quantities carry dimensions, and computations declare effects. Explore the language, the compiler and a scientific library spanning eight research domains below.
 
 [Explore the science](#a-scientific-library-across-disciplines) · [Language reference](docs/spec/LANGUAGE_SPECIFICATION.md) · [Explore the compiler](#architecture) · [Start here](#get-started)
+
+## Epistemic refusals in Sounio 3.0
+
+Suppose you keep a measurement only when it exceeds a threshold. That choice can bias the estimate. If you then combine it with a reading that shares its error source, Madaros can refuse the fusion at compile time with **E361**.
+
+```sio
+let chosen = if fx.cv.value > 15.0 { fx } else { fallback }
+let bad = fuse_seq(chosen, fy)
+```
+
+In the [complete example](tests/compile-fail/adr040_e361_post_selection_unconditioned_fusion.sio), `fx` and `fy` share a source. One way to proceed is to use the screen only to decide when to collect two independent follow-up readings. The [passing example](tests/run-pass/adr040_native_selective_anytime_rung3.sio) also shows a selection-aware estimator for a supported threshold model. The compiler can check the dependencies represented in the program. Establishing independence in the experiment remains the researcher's responsibility.
+
+[How to read and migrate a refusal](docs/RELEASE_POLICY.md#epistemic-refusals)
 
 ## Science expressed in the program
 
