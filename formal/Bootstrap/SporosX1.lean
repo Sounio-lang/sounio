@@ -6895,7 +6895,8 @@ theorem Jmp_triple {im : Nat → Option (Ins × Nat)} {entry none l32 annl : Nat
     rw [ha16other i h0]; exact ga15 i h0 h1 h2 h4 h6 h8 h9 h12
   have hslot2 : rd64 a16.mem (sp - 16) = some (entry + 43) := by
     have hv : rd64 m4 (sp - 16) = some ((entry + 43) % W) := rd64_wr64 hm4s
-    rw [Nat.mod_eq_of_lt (by omega)] at hv
+    rw [Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt
+      (Nat.add_le_add_left (show 43 ≤ 82 by decide) entry) hentry)] at hv
     rw [ha16mem]; exact hv
   have e15 : X86Int.step im a16 = .ok { a16.set 4 (some ((sp - 16 + 8) % W)) with
       rip := entry + 43 } :=
@@ -7164,7 +7165,8 @@ theorem Jmp_triple {im : Nat → Option (Ins × Nat)} {entry none l32 annl : Nat
     rw [ha23other i h0]; exact ga22 i h0 h1 h2 h4 h6 h8 h9 h12
   have hslot3 : rd64 a23.mem (sp - 8) = some (entry + 63) := by
     have hv : rd64 m5 (sp - 8) = some ((entry + 63) % W) := rd64_wr64 hm5s
-    rw [Nat.mod_eq_of_lt (by omega)] at hv
+    rw [Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt
+      (Nat.add_le_add_left (show 63 ≤ 82 by decide) entry) hentry)] at hv
     rw [ha23mem]; exact hv
   have e21 : X86Int.step im a23 = .ok { a23.set 4 (some ((sp - 8 + 8) % W)) with
       rip := entry + 63 } :=
@@ -8253,7 +8255,8 @@ theorem Jz_triple {im : Nat → Option (Ins × Nat)} {entry fall l32 annl : Nat}
     rw [ha16other i h0]; exact ga15 i h0 h1 h2 h4 h6 h8 h9 h10 h12
   have hslot2 : rd64 a16.mem (sp - 16) = some (entry + 54) := by
     have hv : rd64 m4 (sp - 16) = some ((entry + 54) % W) := rd64_wr64 hm4s
-    rw [Nat.mod_eq_of_lt (by omega)] at hv
+    rw [Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt
+      (Nat.add_le_add_left (show 54 ≤ 104 by decide) entry) hentry)] at hv
     rw [ha16mem]; exact hv
   have e15 : X86Int.step im a16 = .ok { a16.set 4 (some ((sp - 16 + 8) % W)) with
       rip := entry + 54 } :=
