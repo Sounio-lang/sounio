@@ -38,6 +38,11 @@ expect "$llms_with_site" website true
 expect "$llms_with_site" compiler false
 expect "$llms_with_site" full false
 
+for robust_input in self-hosted/check/robust_precision.sio tests/compiler/robust_many/solver.sio scripts/ci/robust_many_gate.sh formal/RobustMany.lean; do
+    expect "$(classify_pr "$robust_input")" lean true
+done
+expect "$(classify_pr self-hosted/check/robust_precision.sio)" compiler true
+
 lean="$(classify_pr formal/lean4/SounioGradedModal.lean)"
 expect "$lean" lean true
 expect "$lean" bootstrap false
