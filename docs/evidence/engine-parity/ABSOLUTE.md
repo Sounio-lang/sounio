@@ -3,7 +3,7 @@ topic_id: repo.docs.evidence.engine-parity.absolute
 authority: repo_only
 audience: users
 last_validated: 2026-12-26
-validated_by: slurm-57610
+validated_by: slurm-57649
 source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.evidence.engine-parity.absolute
 -->
 
@@ -116,6 +116,27 @@ Slurm 57619 reran all four shards after a TaskProlog failure before shard 1
 in 57609. The suite reported 2,410 passes, zero unexpected failures, 34
 known failures, 43 unexpected passes, 28 tolerated vacuous annotations
 and 2,540 skips. Ontology and observe fixtures passed.
+
+## Composition with OP2
+
+The tested compiler at `a46030b8d24dd668a0fe11528347832c185135bf`
+includes main through `a6a76f03db9d79959bb5c63ca641acf5b4ed1274`
+(live OP2 projections). Slurm 57649 reproduced the 57610 matrix byte
+for byte. The [new nightly](https://github.com/Sounio-lang/sounio/actions/runs/52011749705)
+also observed 3,047 agreements across 3,059 paths with zero divergent
+executions, unstable results, timeouts or missing paths. It recorded
+539 of 551 historical agreements, 12 of 12 original contracts and
+12 of 12 executable partners. Slurm 57648 reproduced the suite counts
+above and passed ontology, observe fixtures and the native fixed point.
+
+The clean Madaros build matched Gen1 in Slurm 57647. Both engines passed
+the sequence, loader, independent and repeated reading probes and rejected
+the two overlapping sums. The Correlated and noise trace gates passed.
+The robust_many kernel checked 36 plans. OP2 producer replay checked
+55 packets (44 accepted and 11 E091 refusals) and Lean checked 497 trials.
+The caller-relative replay accepted the original certificate and detected
+the edited copy. These results cover the merged OP2 sources. They do not
+cover changes in other branches to captured values or temporal precision.
 
 The [path results](paired-run.tsv) use the worker verdict and source path
 as tab-separated columns. The [summary](paired-run.json) binds the matrix
