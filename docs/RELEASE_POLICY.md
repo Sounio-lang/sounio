@@ -25,6 +25,25 @@ The normative rules are in [ADR-018](decisions/adr-018-release-cycle-and-version
 
 "Numerically consistent" is the epistemic test of ADR-018 §3. Shared provenance components are treated as fully correlated and cancel, so only the declared `numerics` component can absorb a difference. Without that component, the test reduces to exact equality.
 
+## Epistemic refusals
+
+A refusal tells you which assumption the checker could not justify. In [this E361 example](../tests/compile-fail/adr040_e361_post_selection_unconditioned_fusion.sio), `fx` and `fy` share a source. Choosing `fx` when its value exceeds 15 changes the error distribution. The unconditional call `fuse_seq(chosen, fy)` can therefore report a biased result.
+
+| Bundled Linux x86-64 Madaros and matching stdlib | Same source, no edits |
+|---|---|
+| `d68311be93` before #4014 | Checked, built and printed `17.000000` |
+| `7fb5dca1eb` from #4032 and `e1830fdee0` | Check and build both stopped with E361 |
+
+The old output demonstrates acceptance. It does not measure the size of the bias. These are repository snapshots, not a comparison with a stable release.
+
+**Migration.** Use a separate screening source and fuse two independent follow-up measurements, or use `selective_fuse_polyhedral` when its selection model applies. Do not relabel dependent data as independent. See the [passing controls](../tests/run-pass/adr040_native_selective_anytime_rung3.sio).
+
+**Before assembling release notes**
+
+- [ ] Run the same witness with both toolchains and record the target, revisions, diagnostic and phase. Mark unverified compatibility explicitly.
+- [ ] Explain the unsound inference, link the reproducer and run the migration. Separate compiler checks, runtime behavior and simulated results from empirical validation.
+- [ ] Apply [ADR-018 §4](decisions/adr-018-release-cycle-and-versioning.md#4-changelog-fragments). Check the rendered refusal section for the diagnostic, originating PR and migration. Keep new capabilities in their own entries.
+
 ## Release Cadence: feature trains
 
 Releases are scoped by feature and bounded by a freeze date:
