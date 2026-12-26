@@ -1,3 +1,5 @@
+import OctonionAlgebra
+
 /-!
 # Sounio.OctonionGraph — Octonion-Labeled Graph Path Products
 
@@ -28,8 +30,6 @@ References:
   - Baez 2002, "The Octonions", Bull. AMS 39(2):145-205
   - Sounio OctonionAlgebra.lean (this repository)
 -/
-
-import «formal».OctonionAlgebra
 
 open Sounio.OctonionAlgebra
 
@@ -95,8 +95,7 @@ theorem prodNormSq_append (xs ys : List Oct) :
   | nil => simp [prodNormSq]
   | cons x rest ih =>
     simp [prodNormSq, List.cons_append]
-    rw [ih]
-    ring
+    rw [ih, Int.mul_assoc]
 
 -- The main structural lemma
 theorem evalTree_normSq_eq_prodLeaves (t : BTree Oct) :
@@ -104,7 +103,6 @@ theorem evalTree_normSq_eq_prodLeaves (t : BTree Oct) :
   induction t with
   | leaf o =>
     simp [evalTree, leaves, prodNormSq]
-    ring
   | node l r ih_l ih_r =>
     simp only [evalTree, leaves]
     rw [oct_norm_multiplicative]
@@ -137,27 +135,19 @@ theorem path_product_norm_invariant (t₁ t₂ : BTree Oct)
     have equal norm-squared. (Special case of the main theorem.) -/
 theorem left_right_norm_equal (a b c : Oct) :
     octNormSq (octMul (octMul a b) c) = octNormSq (octMul a (octMul b c)) := by
-  rw [oct_norm_multiplicative, oct_norm_multiplicative,
-      oct_norm_multiplicative, oct_norm_multiplicative]
-  ring
+  simp only [oct_norm_multiplicative, Int.mul_assoc]
 
 /-- Four-element path: all five Catalan parenthesizations have equal norm. -/
 theorem four_element_all_equal (a b c d : Oct) :
     octNormSq (octMul (octMul (octMul a b) c) d) =
     octNormSq (octMul a (octMul b (octMul c d))) := by
-  rw [oct_norm_multiplicative, oct_norm_multiplicative,
-      oct_norm_multiplicative, oct_norm_multiplicative,
-      oct_norm_multiplicative, oct_norm_multiplicative]
-  ring
+  simp only [oct_norm_multiplicative, Int.mul_assoc]
 
 /-- The balanced parenthesization (a*b)*(c*d) also has the same norm. -/
 theorem balanced_norm_equal (a b c d : Oct) :
     octNormSq (octMul (octMul a b) (octMul c d)) =
     octNormSq (octMul (octMul (octMul a b) c) d) := by
-  rw [oct_norm_multiplicative, oct_norm_multiplicative,
-      oct_norm_multiplicative, oct_norm_multiplicative,
-      oct_norm_multiplicative]
-  ring
+  simp only [oct_norm_multiplicative, Int.mul_assoc]
 
 -- ===========================================================================
 -- §6. Non-associativity witness for graphs
