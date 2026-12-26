@@ -1,0 +1,145 @@
+//@ run-pass
+//@ requires: madaros
+//@ description: a value read from a reassigned `var` keeps its own uncertainty (GUM: u(a)=0.01, u(b)=0.5, u(a+b)=sqrt(0.01^2+0.5^2)); oracle tests/oracles/knowledge_var_reassign_keeps_uncertainty.cpp
+//@ expect-stdout: first_a=0.010000
+//@ expect-stdout: first_b=0.500000
+//@ expect-stdout: first_ab=0.500100
+//@ expect-stdout: a=0.010000
+//@ expect-stdout: b=0.500000
+//@ expect-stdout: ab=0.500100
+//@ expect-stdout: direct_ab=0.014142
+//@ expect-stdout: before=0.010000
+//@ expect-stdout: copy_before=0.010000
+//@ expect-stdout: var_a=0.010000
+//@ expect-stdout: same_diff=0.000000
+//@ expect-stdout: scalar_z=0.010000
+//@ expect-stdout: scalar_x=0.100000
+//@ expect-stdout: skipped_a=0.010000
+//@ expect-stdout: skipped_v=0.010000
+//@ expect-stdout: taken_a=0.010000
+//@ expect-stdout: taken_v=0.500000
+//@ expect-stdout: loop_a=0.010000
+//@ expect-stdout: loop_v=0.500000
+//@ expect-stdout: KNOWLEDGE_VAR_REASSIGN_OK
+//
+// A `var` keeps its uncertainty in fixed registers that assignment overwrites.
+// `let a = v.value` bound `a` to those registers, so once any measure() had run
+// `a` read 0.5 after `v` was reassigned. In the same setting `var v = src()`
+// started with a zero variance slot, so `v.value` read 0.
+
+fn src() -> Knowledge<f64> with Epistemic {
+    measure(1.78, uncertainty: 0.01)
+}
+
+fn close(a: f64, b: f64) -> bool {
+    let d = a - b
+    d < 1.0e-6 && d > 0.0 - 1.0e-6
+}
+
+fn check(label: string, got: f64, want: f64) -> i64 with IO {
+    print(label)
+    print_f64(got)
+    print("\n")
+    if close(got, want) { 0 } else { 1 }
+}
+
+// No measure() has run in this function when `v` is declared.
+fn first() -> i64 with IO, Mut, Div, Panic, Alloc, Epistemic {
+    var v = src()
+    let a = v.value
+    v = measure(2.0, uncertainty: 0.5)
+    let b = v.value
+    var fails: i64 = check("first_a=", uncertainty_of(a), 0.01)
+    fails = fails + check("first_b=", uncertainty_of(b), 0.5)
+    fails + check("first_ab=", uncertainty_of(a + b), 0.5000999900019995)
+}
+
+fn later() -> i64 with IO, Mut, Div, Panic, Alloc, Epistemic {
+    let w = measure(3.0, uncertainty: 0.1)
+    let uw = uncertainty_of(w.value)
+    var v = src()
+    let a = v.value
+    v = measure(2.0, uncertainty: 0.5)
+    let b = v.value
+    var fails: i64 = check("a=", uncertainty_of(a), 0.01)
+    fails = fails + check("b=", uncertainty_of(b), 0.5)
+    fails + check("ab=", uncertainty_of(a + b), 0.5000999900019995)
+}
+
+fn direct() -> i64 with IO, Mut, Div, Panic, Alloc, Epistemic {
+    let w = measure(3.0, uncertainty: 0.1)
+    let uw = uncertainty_of(w.value)
+    var v = measure(1.78, uncertainty: 0.01)
+    let a = v.value
+    v = measure(2.0, uncertainty: 0.01)
+    let b = v.value
+    check("direct_ab=", uncertainty_of(a + b), 0.01414213562373095)
+}
+
+fn before_assignment() -> i64 with IO, Mut, Div, Panic, Alloc, Epistemic {
+    let w = measure(3.0, uncertainty: 0.1)
+    let uw = uncertainty_of(w.value)
+    var v = src()
+    var fails: i64 = check("before=", uncertainty_of(v.value), 0.01)
+    let h = src()
+    var u = h
+    fails = fails + check("copy_before=", uncertainty_of(u.value), 0.01)
+    var a = v.value
+    let c = v.value
+    let d = v.value
+    v = measure(2.0, uncertainty: 0.5)
+    fails = fails + check("var_a=", uncertainty_of(a), 0.01)
+    fails + check("same_diff=", uncertainty_of(c - d), 0.0)
+}
+
+fn scalar() -> i64 with IO, Mut, Div, Panic, Alloc, Epistemic {
+    let k = measure(1.78, uncertainty: 0.01)
+    var x = k.value * 1.0
+    let z = x
+    x = x * 10.0
+    var fails: i64 = check("scalar_z=", uncertainty_of(z), 0.01)
+    fails + check("scalar_x=", uncertainty_of(x), 0.1)
+}
+
+fn branch(go: bool, la: string, lv: string, want_v: f64) -> i64 with IO, Mut, Div, Panic, Alloc, Epistemic {
+    let w = measure(3.0, uncertainty: 0.1)
+    let uw = uncertainty_of(w.value)
+    var v = src()
+    let a = v.value
+    if go {
+        v = measure(2.0, uncertainty: 0.5)
+    }
+    var fails: i64 = check(la, uncertainty_of(a), 0.01)
+    fails + check(lv, uncertainty_of(v.value), want_v)
+}
+
+fn looped() -> i64 with IO, Mut, Div, Panic, Alloc, Epistemic {
+    let w = measure(3.0, uncertainty: 0.1)
+    let uw = uncertainty_of(w.value)
+    var v = src()
+    let a = v.value
+    var i = 0
+    while i < 3 {
+        v = measure(2.0, uncertainty: 0.5)
+        i = i + 1
+    }
+    var fails: i64 = check("loop_a=", uncertainty_of(a), 0.01)
+    fails + check("loop_v=", uncertainty_of(v.value), 0.5)
+}
+
+fn main() -> i32 with IO, Mut, Div, Panic, Alloc, Epistemic {
+    var fails: i64 = first()
+    fails = fails + later()
+    fails = fails + direct()
+    fails = fails + before_assignment()
+    fails = fails + scalar()
+    fails = fails + branch(false, "skipped_a=", "skipped_v=", 0.01)
+    fails = fails + branch(true, "taken_a=", "taken_v=", 0.5)
+    fails = fails + looped()
+    if fails != 0 {
+        println("KNOWLEDGE_VAR_REASSIGN_FAIL")
+        return 1
+    }
+    println("KNOWLEDGE_VAR_REASSIGN_OK")
+    0
+}
