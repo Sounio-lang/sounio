@@ -14218,6 +14218,50 @@ fn lower_name_is_tuple_destructure_temp(n: Name) -> bool {
 // 1 just before lowering a `let`/`var` whose initializer is `owner.f` when
 // lower_place_move_ok holds; emit_place_aggregate_value_copy consumes it.
 // 0 everywhere else, so every other path keeps the copy.
+// An immutable snapshot still needs its own storage when its owner
+// is written later. Restrict this extra copy to observable writes to
+// avoid cloning every field access during compiler self-hosting.
+var LOWER_OWNER_WRITTEN: bool = false
+
+fn lower_place_owner(e: &Expr) -> Name with Mut, Panic, Div {
+    if (*e).kind == ExprKind::ExprIdent { return (*e).name }
+    if (*e).kind == ExprKind::ExprFieldAccess || (*e).kind == ExprKind::ExprIndex || (*e).kind == ExprKind::ExprUnary {
+        match (*e).left {
+            Some(inner) => return lower_place_owner(&(*inner)),
+            None => {}
+        }
+    }
+    ir_empty_name()
+}
+
+fn lower_place_owner_written(head: &Stmt, tail: &Option<Box<StmtList>>) -> bool with Mut, Panic, Div {
+    if (*head).kind != StmtKind::StmtLet { return false }
+    var owner = ir_empty_name()
+    match (*head).expr {
+        Some(e) => {
+            if (*e).kind != ExprKind::ExprFieldAccess && (*e).kind != ExprKind::ExprIndex
+                && !((*e).kind == ExprKind::ExprUnary && (*e).un_op == UnaryOp::OpDeref) { return false }
+            owner = lower_place_owner(&(*e))
+        }
+        None => return false,
+    }
+    if owner.len <= 0 { return false }
+    var cur = tail
+    while true {
+        match *cur {
+            Some(sl) => {
+                match (*sl).head.target {
+                    Some(t) => { if lower_expr_mentions_root_name(&(*t), owner) { return true } }
+                    None => {}
+                }
+                cur = &(*sl).tail
+            }
+            None => break
+        }
+    }
+    false
+}
+
 var LOWER_PLACE_MOVE_OK: i64 = 0
 
 // Set by the assignment lowering around its emit_place_aggregate_value_copy call: an assignment must copy a struct place
@@ -22504,6 +22548,17 @@ impl Lowerer {
     // is the same budgeted deep copy the identifier path uses -- aggregate
     // fields get fresh backing, Box fields keep reference semantics.
     fn emit_place_aggregate_value_copy(self, e: &Expr, reg: i64) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
+        if (*e).kind == ExprKind::ExprIndex {
+            match (*e).left {
+                Some(array) => {
+                    if (*array).kind == ExprKind::ExprIdent {
+                        let n = self.lookup_row_len((*array).name)
+                        if n > 0 { return self.emit_fixed_array_value_copy(reg, n, self.lookup_local_array_elem_float((*array).name)) }
+                    }
+                }
+                None => {}
+            }
+        }
         // A field declared `Box<T>` or `Option<Box<T>>` holds a handle, and
         // `let b = o.f` must bind that handle. expr_receiver_struct_type_ref
         // looks through the Box (it answers `T`, the type a method call or a
@@ -23872,13 +23927,31 @@ impl Lowerer {
         lo
     }
 
+    // Existing scalar-copy metadata uses 0 for unknown, 1 for a
+    // scalar array, 2 for a reference. Negative entries hold the extent
+    // of a row of a nested fixed array of word scalars.
+    fn lookup_row_len(self, name: Name) -> i64 with Mut, Alloc, Panic, Div {
+        var i = (*self.locals).count - 1
+        while i >= 0 {
+            if (*(*self.locals).depths).values[i as usize] <= self.scope_depth && ir_name_eq((*(*self.locals).names).values[i as usize], name) {
+                return 0 - (*(*self.locals).array_copy_word_scalar).values[i as usize]
+            }
+            i = i - 1
+        }
+        0
+    }
+
     fn bind_local_array_copy_word_scalar(self, name: Name) -> Lowerer with Mut, Alloc, Panic, Div {
+        self.bind_local_copy_shape(name, 1)
+    }
+
+    fn bind_local_copy_shape(self, name: Name, shape: i64) -> Lowerer with Mut, Alloc, Panic, Div {
         var lo = self
         var stk = lo.locals
         var i = (*stk).count - 1
         while i >= 0 {
             if (*(*stk).depths).values[i as usize] <= lo.scope_depth && ir_name_eq((*(*stk).names).values[i as usize], name) {
-                (*(*stk).array_copy_word_scalar).values[i as usize] = 1
+                (*(*stk).array_copy_word_scalar).values[i as usize] = shape
                 lo.locals = stk
                 return lo
             }
@@ -28020,12 +28093,13 @@ impl Lowerer {
             if !want_second {
                 return (lo, d1)
             }
-            let ntxp = lo.fo_emit_f64_binop(negtwo, BinaryOp::OpMul, t)
-            lo = ntxp.0
-            let ntx = ntxp.1
-            let d2p = lo.fo_emit_f64_binop(ntx, BinaryOp::OpMul, d1)
-            lo = d2p.0
-            return (lo, d2p.1)
+            // Keep the exact zero at the origin positive, as in the KL-16
+            // witness. Use the same operation order as the native seed.
+            let td = lo.fo_emit_f64_binop(t, BinaryOp::OpMul, d1)
+            lo = td.0
+            let twice = lo.fo_emit_f64_binop(two, BinaryOp::OpMul, td.1)
+            lo = twice.0
+            return lo.fo_emit_f64_binop(zero, BinaryOp::OpSub, twice.1)
         }
         if which == 6 {
             // log: f' = 1/x ; f'' = -1/x^2  (KL-6)
@@ -38725,6 +38799,7 @@ impl Lowerer {
             match *current {
                 Some(list) => {
                     let stmt_ref = &(*list).head
+                    LOWER_OWNER_WRITTEN = lower_place_owner_written(stmt_ref, &(*list).tail)
                     LOWER_PLACE_MOVE_OK = 0
                     if lower_place_move_ok(&blk.stmts, stmt_idx, stmt_ref, &(*list).tail) {
                         LOWER_PLACE_MOVE_OK = 1
@@ -38787,6 +38862,7 @@ impl Lowerer {
                         LOWER_BLOCK_TAIL_WIDE_SIGNED = 1
                         LOWER_BLOCK_TAIL_NARROW = false
                     }
+                    LOWER_OWNER_WRITTEN = false
                     LOWER_PLACE_MOVE_OK = 0
                     stmt_idx = stmt_idx + 1
                     lo = pair.0
@@ -40006,7 +40082,7 @@ impl Lowerer {
                     // A `var` is written in place later, so its copy is taken whatever the struct (as the assignment does):
                     // `var t = *p` of a scalar-only struct, `var x = w.m` of a struct whose arrays sit one struct down, and
                     // `var e = arr[i]` bound the source object and the first write through the var changed the source.
-                    if is_mut && lo.place_force_copy_source_ok(&(*rhs_ident)) { LOWER_PLACE_FORCE_COPY = 1 }
+                    if (is_mut || LOWER_OWNER_WRITTEN) && lo.place_force_copy_source_ok(&(*rhs_ident)) { LOWER_PLACE_FORCE_COPY = 1 }
                     let place_pair = lo.emit_place_aggregate_value_copy(&(*rhs_ident), reg)
                     LOWER_PLACE_FORCE_COPY = 0
                     lo = place_pair.0
@@ -40203,6 +40279,11 @@ impl Lowerer {
                                 if (*alias_tgt).kind == ExprKind::ExprIdent
                                     && !ir_name_eq((*alias_tgt).name, s.name)
                                     && !lo.lookup_local_is_ref((*alias_tgt).name) {
+                                    let extent = lo.lookup_local_fixed_array_len((*alias_tgt).name)
+                                    if extent >= 0 && lo.lookup_local_array_copy_word_scalar((*alias_tgt).name) {
+                                        lo = lo.bind_local_fixed_array_len(s.name, extent)
+                                        lo = lo.bind_local_copy_shape(s.name, 2)
+                                    }
                                     let tgt_base = lo.lookup_local((*alias_tgt).name)
                                     let tgt_ty = lo.lookup_local_struct_type((*alias_tgt).name)
                                     if tgt_base >= 0 && (lo.lookup_local_fixed_array_len((*alias_tgt).name) >= 0
@@ -40540,6 +40621,17 @@ impl Lowerer {
             lo = lo.bind_local_fixed_array_len(s.name, 0 - 1)
         } else if fixed_array_len >= 0 {
             lo = lo.bind_local_fixed_array_len(s.name, fixed_array_len)
+        }
+        if fixed_array_len > 0 && !fixed_array_word_scalar {
+            match s.ty {
+                Some(outer) => {
+                    if (*outer).kind == TypeExprKind::TypeArray {
+                        let row_len = lower_opt_type_word_scalar_array_len(&(*outer).inner)
+                        if row_len > 0 { lo = lo.bind_local_copy_shape(s.name, 0 - row_len) }
+                    }
+                }
+                None => {}
+            }
         }
         if fixed_array_word_scalar {
             lo = lo.bind_local_array_copy_word_scalar(s.name)
@@ -49168,6 +49260,47 @@ impl Lowerer {
         lo_r.lower_binary_expr_after_operands_ref(e, lhs, rhs, lhs_f + rhs_f + ws)
     }
 
+    // Apply the sign mask as (x xor mask) - mask across the whole word.
+    // A zero mask copies x. All ones negate x, including a carry from
+    // the low limb. Scratch never aliases either input to the division.
+    fn wide_apply_sign(self, dst: i64, src: i64, sign_reg: i64, limbs: i64) -> Lowerer with Mut, Panic, Div, Alloc, IO {
+        let buf = self.fresh_wide_reg(limbs * 2)
+        var lo = buf.0
+        let flipped = buf.1
+        let mask = flipped + limbs
+        var i: i64 = 0
+        while i < limbs {
+            lo = lo.emit(ir_copy(mask + i, sign_reg))
+            lo = lo.emit(ir_binop(flipped + i, src + i, BinaryOp::OpBitXor, sign_reg))
+            i = i + 1
+        }
+        lo.emit(ir_wide_sub(dst, flipped, mask, limbs))
+    }
+
+    fn wide_signed_divrem(self, dst: i64, lhs: i64, rhs: i64, limbs: i64, rem: bool) -> Lowerer with Mut, Panic, Div, Alloc, IO {
+        let shift = self.emit_i64_const(63)
+        let shifted = shift.0
+        let buf = shifted.fresh_wide_reg(3 + 2 * limbs)
+        var lo = buf.0
+        let a_sign = buf.1
+        let b_sign = a_sign + 1
+        let out_sign = a_sign + 2
+        let a = a_sign + 3
+        let b = a + limbs
+        lo = lo.emit(ir_binop(a_sign, lhs + limbs - 1, BinaryOp::OpShr, shift.1))
+        lo = lo.emit(ir_binop(b_sign, rhs + limbs - 1, BinaryOp::OpShr, shift.1))
+        lo = lo.wide_apply_sign(a, lhs, a_sign, limbs)
+        lo = lo.wide_apply_sign(b, rhs, b_sign, limbs)
+        // Keep the existing unsigned divider and its two scratch ranges.
+        if rem {
+            lo = lo.emit(ir_wide_mod_full(dst, a, b, limbs))
+            return lo.wide_apply_sign(dst, dst, a_sign, limbs)
+        }
+        lo = lo.emit(ir_binop(out_sign, a_sign, BinaryOp::OpBitXor, b_sign))
+        lo = lo.emit(ir_wide_div_full(dst, a, b, limbs))
+        lo.wide_apply_sign(dst, dst, out_sign, limbs)
+    }
+
     fn lower_binary_expr_after_operands_ref(
         self,
         e: &Expr,
@@ -49454,8 +49587,10 @@ impl Lowerer {
             } else if e.bin_op == BinaryOp::OpMul {
                 return (lo3.emit(ir_wide_mul(dst, lhs, rhs, limbs)), dst)
             } else if e.bin_op == BinaryOp::OpDiv {
+                if wide_signed == 1 { return (lo3.wide_signed_divrem(dst, lhs, rhs, limbs, false), dst) }
                 return (lo3.emit(ir_wide_div_full(dst, lhs, rhs, limbs)), dst)
             } else if e.bin_op == BinaryOp::OpRem {
+                if wide_signed == 1 { return (lo3.wide_signed_divrem(dst, lhs, rhs, limbs, true), dst) }
                 return (lo3.emit(ir_wide_mod_full(dst, lhs, rhs, limbs)), dst)
             } else if cmp_op >= 0 {
                 return (lo3.emit(ir_wide_cmp(dst, lhs, rhs, limbs, cmp_op)), dst)
@@ -50231,7 +50366,13 @@ impl Lowerer {
         }
         match (*e).left {
             Some(mid) => {
-                if (*mid).kind != ExprKind::ExprFieldAccess {
+                if (*mid).kind == ExprKind::ExprMethodCall {
+                    // Only the empty call is an axis. Never drop arguments.
+                    match (*mid).args {
+                        Some(_) => { return 0 }
+                        None => {}
+                    }
+                } else if (*mid).kind != ExprKind::ExprFieldAccess {
                     return 0
                 }
                 let is_gpu = match (*mid).left {
@@ -50919,21 +51060,7 @@ impl Lowerer {
         // Auto-deref and the following IrFieldGet both resolve that integer as a
         // handle (tag 2 selects handle 2, whose payload word 0 is 0). The value
         // is the discriminant; do not field-get through it.
-        // A field named kind is the unit-enum discriminant even when the layout
-        // was seeded without named_type_name_id (literal path leaves that 0, so
-        // field_type_is_enum_discriminant misses). A real `kind: Box<T>` stays a
-        // pointer and still auto-derefs.
-        let base_field_is_kind = match e.left {
-            Some(kind_expr) => {
-                if (*kind_expr).kind == ExprKind::ExprFieldAccess {
-                    ir_name_eq((*kind_expr).name, make_name("kind")) && !base_field_is_ptr
-                } else {
-                    false
-                }
-            }
-            _ => false,
-        }
-        let base_is_enum_tag = base_field_is_kind || match e.left {
+        let base_is_enum_tag = match e.left {
             Some(base_expr_tag) => {
                 if (*base_expr_tag).kind == ExprKind::ExprFieldAccess {
                     match (*base_expr_tag).left {
@@ -51093,9 +51220,7 @@ impl Lowerer {
             // resolve on a later field-get of this register.
             instr.label_id = 5
         } else if lo1.field_type_is_payload_enum_for_owner(&e.left, e.name) {
-            // KL-20, label 6: the field holds a payload-enum CELL handle. Without it
-            // the backend's name fallback treats a field called `kind` as a raw
-            // unit-enum tag, and the cell's tag load returned the handle id.
+            // KL-20, label 6: the field holds a payload-enum cell handle.
             instr.label_id = 6
         }
         if field_is_float || field_array_elem_is_float {

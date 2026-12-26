@@ -104,11 +104,12 @@ echo "=== 2. Run-pass Psi-1 + Psi-2 + Zero-Tape BPTT + Certified vs Indirect ===
   fail "natr_sedenion_reversible_hierarchy.sio failed to build"
 }
 chmod +x "$WORK/natr_hier.elf"
-"$WORK/natr_hier.elf" >"$WORK/hier_run.log" 2>&1 || {
+"$WORK/natr_hier.elf" --benchmark >"$WORK/hier_run.log" 2>&1 || {
   cat "$WORK/hier_run.log" >&2
   fail "natr_sedenion_reversible_hierarchy.sio failed at runtime"
 }
 cat "$WORK/hier_run.log"
+grep -Eq "^CERTIFIED_NS=[1-9][0-9]* INDIRECT_NS=[1-9][0-9]* SPEEDUP=" "$WORK/hier_run.log" || fail "missing timing measurements"
 grep -Fq "NATR_SEDENION_REVERSIBLE_HIERARCHY_PASS" "$WORK/hier_run.log" || fail "missing pass sentinel"
 grep -Fq "MAX_BIT_ERROR=0" "$WORK/hier_run.log" || fail "expected MAX_BIT_ERROR=0"
 grep -Fq "ZERO_TAPE_STATES=0" "$WORK/hier_run.log" || fail "expected ZERO_TAPE_STATES=0"
