@@ -1,0 +1,86 @@
+"""Compare fresh Madaros diagnostics and packet bytes with the Lean fixtures."""
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+COMPILER = Path(os.environ["SOUC_BIN"]).resolve()
+
+
+def check(path, bad, wire=None, route="--check", emit=True):
+    cmd = [COMPILER, route, path]
+    if emit:
+        cmd.append("--emit-e426-returns")
+    result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            timeout=60, text=True)
+    log = result.stdout
+    errors = re.findall(r"error\[(E\d+)\]", log)
+    packets = [line for line in log.splitlines() if line.startswith("E426OP2")]
+    if bad:
+        src = path.read_bytes()
+        start = src.index(b"return choose(")
+        end = src.index(b"}", start) + 1
+        if f" at {start}..{end}:" not in log or "through an optional result" not in log:
+            raise RuntimeError(log)
+    expected = [] if wire is None else ["E426OP2 " + " ".join(map(str, wire))]
+    if (result.returncode != int(bad) or errors != (["E091"] if bad else [])
+            or packets != expected or (not bad and "check: OK" not in log)):
+        raise RuntimeError(f"{cmd} expected escape={bad}, packets={expected}\n{log}")
+
+
+def main():
+    lean = (HERE / "Instances.lean").read_text()
+    wires = {k: json.loads(w) for k, w in re.findall(r"^def w_(\w+) : OP.Wire := (\[.*\])$", lean, re.M)}
+    labels = {k: b == "true" for k, b in re.findall(
+        r"^theorem ok_(\w+) : check u_\1 w_\1 (true|false) = true := by decide \+kernel$", lean, re.M)}
+    panel = {p.stem: p for p in (HERE / "panel").glob("*.sio")}
+    texts = {p.read_bytes() for p in panel.values()}
+    if panel.keys() != wires.keys() or panel.keys() != labels.keys() or (
+            len(panel), len(texts), sum(labels.values())) != (55, 50, 11):
+        raise ValueError("incomplete or inconsistent panel")
+    for name, path in sorted(panel.items()):
+        check(path, labels[name], wires[name])
+        check(path, labels[name], emit=False)
+    print("OP2 panel PASS (55 packets, 50 distinct texts, 11 E091, 44 accepted, emission on/off)")
+    # A distinct owner enables the local arm. Reusing the first owner
+    # makes that arm impossible, despite identical selector text.
+    check(panel["c24"], True, wires["c24"], route="check")
+    check(panel["c54"], False, wires["c54"], route="check")
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "control.sio"
+        elf = Path(directory) / "output"
+        for name in ("c24", "c54"):
+            result = subprocess.run([COMPILER, "build", panel[name], "-o", elf],
+                                    capture_output=True, timeout=60, text=True)
+            log = result.stdout + result.stderr
+            if (result.returncode != int(labels[name]) or elf.exists() == labels[name]
+                    or ("error[E091]" in log) != labels[name] or "E426OP2" in log):
+                raise RuntimeError(f"build {name}: {log}")
+
+        # Unsupported syntax must not publish even a partial packet.
+        src = panel["c24"].read_text()
+        for old, new in [
+            ("value: a1.value", "value: a2.value"),
+            ("flag == 0", "flag != 0"),
+            ("let FALLBACK", "var FALLBACK"),
+            ("return choose", "let extra = 1\n    return choose"),
+        ]:
+            path.write_text(src.replace(old, new))
+            check(path, False)
+
+        # A later bad client must still be diagnosed after the first error.
+        client = src[src.index("fn client"):src.index("pub fn main")]
+        path.write_text(src.replace("pub fn main", client.replace("client", "second") + "pub fn main"))
+        result = subprocess.run([COMPILER, "--check", path], capture_output=True,
+                                timeout=60, text=True)
+        log = result.stdout + result.stderr
+        if result.returncode != 1 or re.findall(r"error\[E091\].*::(\w+) at", log) != ["client", "second"]:
+            raise RuntimeError(log)
+    print("OP2 controls PASS")
+
+
+if __name__ == "__main__":
+    main()

@@ -38,8 +38,8 @@ Passing the same object twice excludes that outcome.
 The Lean fixtures in multioption/Instances.lean include previously captured
 OP2 packets and restricted ASTs. The kernel checks those fixtures and reduces
 each generated case against the object semantics. The native test exercises
-the selected compiler's code generation. It does not require or install the
-historical E426 diagnostic producer. No claim is made about compilation of
+the selected compiler's code generation. It runs independently of the
+diagnostic producer gate. No claim is made about compilation of
 unprojected upstream programs, parser correctness or backend verification.
 
 The manifests pin all supplied panel texts, oracle data, and digests of the
@@ -48,3 +48,36 @@ compiler. To inspect an individual generated source, run the following from
 formal/e426/runtimeop with a zero-based case number.
 
     python3 -B -c 'import plan; print(plan.emit(list(plan.cases())[81]))'
+
+## Check the diagnostic producer
+
+Build a current-source Madaros and compare its output with the fixed Lean
+inputs. Run the kernel mode above to check the reference vectors themselves.
+
+    export SOUC_BIN="$(mktemp -d)/madaros"
+    bash scripts/ci/build_modular_madaros.sh "$SOUC_BIN"
+    bash formal/e426/runtimeop/replay.sh producer
+
+For one packet, run the following command. Expect exit status 1 and E091.
+Replace c24 with c54 to see the same selector with an unreachable local arm.
+
+    "$SOUC_BIN" --check formal/e426/multioption/panel/c24.sio --emit-e426-returns
+
+The flag only controls output. Normal checking rejects a reachable local
+reference with E091. E426OP2 identifies the replay format. Diagnostic E426
+remains reserved for persistent services.
+
+The producer recognizes one direct same-module call between functions
+returning `Option<&i64>`, with one to eight shared references to one record
+of i64 fields. The caller may copy its first argument field by field in
+declaration order. The selector tests up to 32 fields for equality to zero
+before a default exit. Results are None, a borrowed field or a reference to
+an immutable i64 global. Passing the copy preserves the first argument's
+field values but gives the copy a separate lifetime. A repeated test of the
+same field on the same value source cannot win after its first occurrence.
+
+Only complete packets of at most 4096 words with the selector declared before
+the client are printed. The headers use actual signature IDs. The frozen
+Lean units assume IDs 11 and 12. The gate compares all 55 emitted lines and
+verdicts against those units, including 11 rejections. A missing packet
+provides no safety evidence. Other shapes remain subject to ordinary checking.
