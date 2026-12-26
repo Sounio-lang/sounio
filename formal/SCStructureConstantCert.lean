@@ -455,7 +455,7 @@ theorem sed_cd4_laws_certified_1848_flex :
     countNonAssocCD 4 = 1848 ∧
     countPolLeftAltFailuresCD 4 = 672 ∧
     countPolFlexFailuresCD 4 = 0 := by
-  decide
+  decide +kernel
 
 /-- Concrete vector counterexample witnessing the Sedenion basis-square trap:
     `x = e₁ + e₁₀`, `y = e₄`. `(x · x) · y` and `x · (x · y)` differ at basis component `e₁₅`. -/
@@ -470,7 +470,7 @@ theorem sedenion_basis_square_trap :
     countPolLeftAltFailuresCD 4 = 672 ∧
     algMul 16 (cdTable 4) (algMul 16 (cdTable 4) sedTrapX sedTrapX) sedTrapY ⟨15, by decide⟩ ≠
     algMul 16 (cdTable 4) sedTrapX (algMul 16 (cdTable 4) sedTrapX sedTrapY) ⟨15, by decide⟩ := by
-  decide
+  decide +kernel
 
 /-- **Theorem 10:** Corrupting one octonion product sign `(1, 2) ↦ -e₃` breaks `[e₁,e₂,e₄]+[e₂,e₁,e₄]=0`. -/
 theorem corrupted_octonion_sign_flip_breaks_polarized_alt :
@@ -534,7 +534,7 @@ set_option maxHeartbeats 4000000 in
     zero-divisor pairs among the `84` primitive 2-blade elements. -/
 theorem sed_annihilating_pairs_336_projective_168 :
     countSedPrimAnnihilatingPairs = 336 := by
-  decide
+  decide +kernel
 
 -- ===========================================================================
 -- §5. Sedenion Sub-Support Certification & IEEE-754 ZD Collapse Safety
