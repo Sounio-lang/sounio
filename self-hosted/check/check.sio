@@ -377,6 +377,7 @@ pub struct Checker {
     // and published onto the closure's FnSig. A named fn body does NOT set this,
     // so its missing effects still fail E035 (effect_missing and friends).
     pub in_closure_body: bool,
+    pub open_prefixes: i64,
     pub multitest_count: i64,
     pub multitest_corrected: bool,
     pub last_literal_int: i64,
@@ -2308,6 +2309,7 @@ pub fn checker_new() -> Checker with Mut, Panic, Div, Alloc {
         current_sig_id: 0 - 1,
         current_sig_name: empty_name(),
         in_closure_body: false,
+        open_prefixes: 0,
         multitest_count: 0,
         multitest_corrected: false,
         last_literal_int: 0,
@@ -9861,7 +9863,175 @@ fn checker_expr_provenance_opt(c: *mut Checker, opt: Option<Box<Expr> >) -> i64 
     checker_expr_provenance(c, *ptr)
 }
 
+// Block-local protocol. Handles are opaque outside these checked transitions.
+// Each stake and sealed reveal points to the exact immutable prefix it used.
+struct PrefixBinding {
+    name: Name,
+    role: i64,
+    rate: i64,
+    origin: i64,
+    stake: i64,
+    spent: bool,
+    span: Span,
+    tail: Option<Box<PrefixBinding> >,
+}
+
+fn prefix_lookup(xs: Option<Box<PrefixBinding> >, n: Name) -> i64 with Mut, Panic, Div {
+    var cur = xs
+    while true {
+        match cur {
+            Some(p) => {
+                if name_eq((*p).name,n) { return p as i64 }
+                cur = (*p).tail
+            }
+            None => break
+        }
+    }
+    0
+}
+
+fn prefix_kind(n: Name) -> i64 with Mut, Panic, Div {
+    if n.len < 11 || n.len > 18 { return 0 }
+    if name_eq_lit(n,"test_martingale") { return 239 }
+    if name_eq_lit(n,"open_filtration") { return 250 }
+    if name_eq_lit(n,"predict_stake") { return 251 }
+    if name_eq_lit(n,"reveal_next") { return 254 }
+    if name_eq_lit(n,"advance_filtration") { return 255 }
+    if name_eq_lit(n,"close_filtration") { return 257 }
+    if name_eq_lit(n,"stake_permille") { return 258 }
+    if name_eq_lit(n,"filtration_time") { return 259 }
+    if name_eq_lit(n,"filtration_hits") { return 260 }
+    if name_eq_lit(n,"filtration_status") { return 261 }
+    if name_eq_lit(n,"filtration_last") { return 263 }
+    if name_eq_lit(n,"evidence_count") { return 245 }
+    if name_eq_lit(n,"evidence_status") { return 244 }
+    if name_eq_lit(n,"evidence_successes") { return 246 }
+    0
+}
+
+fn prefix_step(c: *mut Checker, e: &Expr, dst: *mut PrefixBinding, k: i64) -> bool with Mut, Panic, Div, Alloc, IO {
+    if !has_effect_id((*c).current_effects,(*c).current_effect_count,8) { return false }
+    if k == 250 && !has_effect_id((*c).current_effects,(*c).current_effect_count,0) { return false }
+    match (*e).type_args { Some(_) => return false, None => {} }
+    let arity = if k == 239 || k == 250 { 4 } else if k == 251 || k == 254 { 2 } else if k == 255 { 3 } else { 1 }
+    var a: [i64; 4] = [0; 4]
+    var cur = (*e).args
+    var i: i64 = 0
+    while true {
+        match cur {
+            None => break,
+            Some(arg) => {
+                if i >= arity || (*arg).label.len != 0 { return false }
+                let x = (*arg).head
+                if k == 250 && i == 3 {
+                    if x.kind != ExprKind::ExprStringLit { return false }
+                } else if k == 239 || k == 250 {
+                    if x.kind != ExprKind::ExprIntLit || x.int_val < 0 || x.int_val > 1000000 { return false }
+                    if k == 239 && x.int_val > 1000 { return false }
+                    a[i as usize] = x.int_val
+                } else {
+                    if x.kind != ExprKind::ExprIdent { return false }
+                    let id = prefix_lookup((*dst).tail,x.name)
+                    if id == 0 { return false }
+                    let t = type_env_lookup(&(*c).env,x.name)
+                    if t.kind != TypeKind::TyNamed || !name_eq_lit(t.name,"$EvidencePrefix") { return false }
+                    a[i as usize] = id
+                }
+                cur = (*arg).tail
+                i = i+1
+            }
+        }
+    }
+    if i != arity { return false }
+    if k == 239 || k == 250 {
+        if a[0] < 1 || a[0] >= 1000 { return false }
+        if k == 250 && (a[1] < 1 || a[1] >= 1000000 || a[2] < 1) { return false }
+        (*dst).rate = a[0]
+        return true
+    }
+    let h = a[0] as *mut PrefixBinding
+    if k >= 244 && k <= 246 { return (*h).role == 257 }
+    if k == 258 { return (*h).role == 251 }
+    if (*h).role != 250 && (*h).role != 255 { return false }
+    if k >= 259 { return true }
+    (*dst).rate = (*h).rate
+    (*dst).origin = a[0]
+    if k == 257 {
+        if (*h).spent { return false }
+        (*h).spent = true
+        return true
+    }
+    let b = a[1] as *mut PrefixBinding
+    if k == 251 { return !(*h).spent && (*b).role == 239 && (*b).rate == (*h).rate }
+    if (*b).role != 251 || (*b).origin != a[0] { return false }
+    if k == 254 {
+        if (*h).spent { return false }
+        (*h).spent = true
+        (*dst).stake = a[1]
+        return true
+    }
+    let event = a[2] as *mut PrefixBinding
+    if (*event).role != 254 || (*event).spent || (*event).origin != a[0] || (*event).stake != a[1] { return false }
+    (*event).spent = true
+    true
+}
+
+fn prefix_mark(c: *mut Checker, s: &Stmt, xs: Option<Box<PrefixBinding> >) -> Option<Box<PrefixBinding> > with Mut, Panic, Div, Alloc, IO {
+    if (*s).kind != StmtKind::StmtLet && (*s).kind != StmtKind::StmtVar { return xs }
+    if prefix_lookup(xs,(*s).name) != 0 {
+        checker_report_error_at_inplace(c,(*s).span,476,0,0,0)
+        return xs
+    }
+    match (*s).expr {
+        Some(e) => {
+            if (*e).kind != ExprKind::ExprCall { return xs }
+            match (*e).left {
+                Some(f) => {
+                    if (*f).kind != ExprKind::ExprIdent { return xs }
+                    let k = prefix_kind((*f).name)
+                    if k == 0 { return xs }
+                    if fn_sig_table_find((*c).fn_sigs,(*f).name) >= 0 || type_env_has_binding(&(*c).env,(*f).name) { return xs }
+                    let node = Box::new(PrefixBinding { name: (*s).name, role: k, rate: 0, origin: 0, stake: 0, spent: false, span: (*s).span, tail: xs })
+                    var ok = (*s).kind == StmtKind::StmtLet && (*s).name.len > 0
+                    match (*s).ty { Some(_) => { ok = false } None => {} }
+                    match (*s).target { Some(_) => { ok = false } None => {} }
+                    if !ok || !prefix_step(c,&(*e),node as *mut PrefixBinding,k) {
+                        checker_report_error_at_inplace(c,(*s).span,if k == 239 { 475 } else { 476 },0,0,0)
+                        return xs
+                    }
+                    if k == 250 { (*c).open_prefixes = (*c).open_prefixes+1 }
+                    if k == 257 { (*c).open_prefixes = (*c).open_prefixes-1 }
+                    let fp = f as *mut Expr
+                    (*fp).op_name = make_name("$checked_prefix")
+                    (*fp).int_val = k
+                    if k == 239 || k == 250 || k == 251 || k == 254 || k == 255 || k == 257 { return Some(node) }
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    xs
+}
+
+fn prefix_finish(c: *mut Checker, xs: Option<Box<PrefixBinding> >) with Mut, Panic, Div, Alloc, IO {
+    var cur = xs
+    while true {
+        match cur {
+            Some(p) => {
+                if !(*p).spent && ((*p).role == 250 || (*p).role == 254 || (*p).role == 255) {
+                    checker_report_error_at_inplace(c,(*p).span,476,0,0,0)
+                }
+                cur = (*p).tail
+            }
+            None => break
+        }
+    }
+}
+
 fn checker_check_stmts_inplace(c: *mut Checker, opt: Option<Box<StmtList> >) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
+    let outer_prefixes = (*c).open_prefixes
+    var prefixes: Option<Box<PrefixBinding> > = None
     let saved_tail_ctx = CHECK_EXPECTED_MONO_ENUM_IDX
     var cursor = opt
     var last_ty = ty_unit()
@@ -9885,6 +10055,7 @@ fn checker_check_stmts_inplace(c: *mut Checker, opt: Option<Box<StmtList> >) -> 
                     Some(_) => {}
                 }
                 CHECK_EXPECTED_MONO_ENUM_IDX = if is_tail_expr { saved_tail_ctx } else { 0 - 1 }
+                prefixes = prefix_mark(c,&(*list).head,prefixes)
                 last_ty = checker_check_stmt_inplace(c, (*list).head)
                 if !is_tail_expr && (*list).head.kind == StmtKind::StmtExpr {
                     epi42_check_discarded_stmt_expr_inplace(c, (*list).head)
@@ -9908,6 +10079,8 @@ fn checker_check_stmts_inplace(c: *mut Checker, opt: Option<Box<StmtList> >) -> 
             None => break
         }
     }
+    prefix_finish(c,prefixes)
+    (*c).open_prefixes = outer_prefixes
     CHECK_EXPECTED_MONO_ENUM_IDX = saved_tail_ctx
     last_ty
 }
@@ -10517,6 +10690,9 @@ fn checker_check_expr_group_b_inplace(c: *mut Checker, e: Expr) -> (bool, TypeEn
     } else { return (false, ty_error()) }
 }
 fn checker_check_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
+    if (*c).open_prefixes > 0 && (e.kind == ExprKind::ExprReturn || e.kind == ExprKind::ExprBreak || e.kind == ExprKind::ExprContinue) {
+        checker_report_error_at_inplace(c,e.span,476,0,0,0)
+    }
     if checker_expr_depth_exceeded((*c).expr_depth) {
         checker_report_error_at_inplace(c, e.span, 61, (*c).expr_depth, MAX_EXPR_DEPTH, 0)
         return ty_error()
@@ -27529,6 +27705,18 @@ fn checker_check_call_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with M
     if !checker_check_decide_call_inplace(c, e) {
         return ty_error()
     }
+    match e.left {
+        Some(pf) => {
+            if name_eq_lit((*pf).op_name,"$checked_prefix") {
+                let k = (*pf).int_val
+                if k == 239 || k == 250 || k == 251 || k == 254 || k == 255 || k == 257 {
+                    return ty_named(make_name("$EvidencePrefix"))
+                }
+                return ty_i64()
+            }
+        }
+        None => {}
+    }
     let d22_bi = d22_check_builtin_call(c, e)
     if d22_bi.0 { return d22_bi.1 }
     if d22_check_trunc_call(c, e) { return ty_error() }
@@ -28787,6 +28975,10 @@ fn checker_check_ident_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
         return ty_error()
     }
     let ident_ty = type_env_lookup(&(*c).env, e.name)
+    if ident_ty.kind == TypeKind::TyNamed && name_eq_lit(ident_ty.name,"$EvidencePrefix") {
+        checker_report_error_at_inplace(c,e.span,476,0,0,0)
+        return ty_error()
+    }
     if ident_ty.kind==TypeKind::TyFn && ident_ty.fn_sig_id>=0 {
         if !checker_binding_is_local_function(c,e.name) {
             if (*c).enforce_visibility && !checker_fn_sig_visible_inplace(c,ident_ty.fn_sig_id) {
@@ -35578,6 +35770,8 @@ fn print_error_message(code: i64) with IO, Mut, Panic, Div {
     else if code == 327 { print("decimal integer literal does not fit a signed 64-bit type: its true value is a u64 bit pattern and would silently wrap negative as i64") }
     else if code == 332 { print("correlation coefficient rho must be in [-1.0, 1.0]") }
     else if code == 333 { print("correlate(a, b, rho) requires two distinct bindings; self-correlation is identically 1.0") }
+    else if code == 475 { print("invalid test martingale: require Epistemic, null in 1..999 and three stakes in 0..1000") }
+    else if code == 476 { print("invalid filtration transition, escaped handle or unconsumed prefix") }
     else { print("unknown error") }
 }
 

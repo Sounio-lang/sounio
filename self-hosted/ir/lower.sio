@@ -13816,6 +13816,42 @@ fn worker_pipe(lo: &! Lowerer, zero: i64) -> (i64, i64) with Mut, Panic, Div, Al
     (rd, wr)
 }
 
+struct PrefixStream {
+    values: [i64; 7],
+}
+
+fn ev_update(lo: &! Lowerer, wealth: i64, stake: i64, delta: i64, scale: i64, cap: i64) with Mut, Panic, Div, IO {
+    let gain = worker_binary(lo,stake,BinaryOp::OpMul,delta)
+    let factor = worker_binary(lo,scale,BinaryOp::OpAdd,gain)
+    let product = worker_binary(lo,wealth,BinaryOp::OpMul,factor)
+    let down = worker_binary(lo,product,BinaryOp::OpDiv,scale)
+    lowerer_emit_mut(lo,ir_copy(wealth,down))
+    let bounded = worker_binary(lo,down,BinaryOp::OpLe,cap)
+    let keep = lowerer_fresh_label_mut(lo)
+    lowerer_emit_mut(lo,ir_branch_true(bounded,keep))
+    lowerer_emit_mut(lo,ir_copy(wealth,cap))
+    lowerer_emit_mut(lo,ir_label(keep))
+}
+
+fn ev_get(lo: &! Lowerer, data: i64, index: i64) -> i64 with Mut, Panic, Div, IO {
+    let off = lowerer_emit_i64_const_mut(lo,index)
+    let dst = lowerer_fresh_reg_mut(lo)
+    lowerer_emit_mut(lo,ir_index_get(dst,data,off))
+    dst
+}
+
+fn ev_set(lo: &! Lowerer, data: i64, index: i64, value: i64) with Mut, Panic, Div, IO {
+    let off = lowerer_emit_i64_const_mut(lo,index)
+    lowerer_emit_mut(lo,ir_index_set(data,off,value))
+}
+
+fn loop_check(lo: &! Lowerer, actual: i64, expected: i64, code: i64, result: i64, done: i64) with Mut, Panic, Div, IO {
+    let error = lowerer_emit_i64_const_mut(lo,0-code)
+    let mismatch = worker_binary(lo,actual,BinaryOp::OpNe,expected)
+    lowerer_emit_mut(lo,ir_copy(result,error))
+    lowerer_emit_mut(lo,ir_branch_true(mismatch,done))
+}
+
 fn lower_worker_spawn(lo: &! Lowerer, expr: &Expr) -> i64 with Mut, Panic, Div, Alloc, IO {
     if !LOWER_LINUX_WORKERS {
         print("error: process workers require the native x86-64 Linux target\n")
@@ -50194,8 +50230,182 @@ impl Lowerer {
         lo
     }
 
+    fn lower_study_stream(self, path_reg: i64, expected: i64, status: i64, invalid: i64, stream: &! PrefixStream) -> Lowerer with Mut, Panic, Div, Alloc, IO {
+        var lo = self
+        let zero = lowerer_emit_i64_const_mut(&!lo,0)
+        let seven = lowerer_emit_i64_const_mut(&!lo,7)
+        let size = lo.emit_runtime_call1(make_name("file_size"),path_reg)
+        lo = size.0
+        let empty = worker_binary(&!lo,size.1,BinaryOp::OpLe,zero)
+        loop_check(&!lo,empty,zero,2,status,invalid)
+        let maxlen = lowerer_emit_i64_const_mut(&!lo,20005)
+        let big = worker_binary(&!lo,size.1,BinaryOp::OpGt,maxlen)
+        loop_check(&!lo,big,zero,3,status,invalid)
+        let short = worker_binary(&!lo,size.1,BinaryOp::OpLt,seven)
+        loop_check(&!lo,short,zero,3,status,invalid)
+        let file = lo.emit_runtime_call1(make_name("read_file"),path_reg)
+        let length = file.0.emit_runtime_call1(make_name("str_len"),file.1)
+        lo = length.0
+        loop_check(&!lo,length.1,size.1,3,status,invalid)
+        let ascii = lowerer_emit_i64_const_mut(&!lo,48)
+        let ten = lowerer_emit_i64_const_mut(&!lo,10)
+        var stream_id = zero
+        var i: usize = 0
+        while i < 7 {
+            let offset = lowerer_emit_i64_const_mut(&!lo,i as i64)
+            let byte = lo.emit_runtime_call2(make_name("str_char_at"),file.1,offset)
+            lo = byte.0
+            let digit = worker_binary(&!lo,byte.1,BinaryOp::OpSub,ascii)
+            let low = worker_binary(&!lo,digit,BinaryOp::OpLt,zero)
+            let high = worker_binary(&!lo,digit,BinaryOp::OpGe,ten)
+            loop_check(&!lo,low,zero,3,status,invalid)
+            loop_check(&!lo,high,zero,3,status,invalid)
+            let tens = worker_binary(&!lo,stream_id,BinaryOp::OpMul,ten)
+            stream_id = worker_binary(&!lo,tens,BinaryOp::OpAdd,digit)
+            i = i+1
+        }
+        loop_check(&!lo,stream_id,expected,4,status,invalid)
+        (*stream).values[0] = size.1
+        (*stream).values[1] = file.1
+        lo
+    }
+
+    // LXIX. A filtration is an immutable receipt prefix plus the private
+    // stream, its size, the null and the last observed bit. A reveal seals
+    // the stake and computes a hidden successor, exposed only by advance.
+    fn lower_filtration(self, e: &Expr, kind: i64) -> (Lowerer,i64) with Mut, Panic, Div, Alloc, IO {
+        var lo = self
+        var args: [i64; 4] = [0; 4]
+        let arity = if kind == 250 || kind == 239 { 4 } else if kind == 251 || kind == 254 { 2 } else if kind == 255 { 3 } else { 1 }
+        var i: i64 = 0
+        while i < arity {
+            let a = lo.fo_lower_nth_arg_value(&e.args,i)
+            lo = a.0
+            args[i as usize] = a.1
+            i = i+1
+        }
+        if kind == 239 {
+            let plan = lowerer_fresh_reg_mut(&!lo)
+            lowerer_emit_mut(&!lo,ir_alloc_array(plan,32,4))
+            i = 0
+            while i < 4 {
+                ev_set(&!lo,plan,i,args[i as usize])
+                i = i+1
+            }
+            return (lo,plan)
+        }
+        let h = args[0]
+        if kind >= 244 && kind <= 246 {
+            let field = ev_get(&!lo,h,kind-244)
+            return (lo,field)
+        }
+        if kind == 263 {
+            let bit = ev_get(&!lo,h,8)
+            return (lo,bit)
+        }
+        if kind == 255 { return (lo,args[2]) }
+        if kind == 257 || kind == 258 { return (lo,h) }
+        if kind >= 259 {
+            let proj = ev_get(&!lo,h,if kind == 261 { 0 } else { kind-258 })
+            return (lo,proj)
+        }
+        let zero = lowerer_emit_i64_const_mut(&!lo,0)
+        let one = lowerer_emit_i64_const_mut(&!lo,1)
+        let unit = lowerer_emit_i64_const_mut(&!lo,1000)
+        let scale = lowerer_emit_i64_const_mut(&!lo,1000000)
+        let finish = lowerer_fresh_label_mut(&!lo)
+        let invalid = lowerer_fresh_label_mut(&!lo)
+        if kind == 250 {
+            let data = lowerer_fresh_reg_mut(&!lo)
+            lowerer_emit_mut(&!lo,ir_alloc_array(data,72,9))
+            i = 0
+            while i < 9 {
+                ev_set(&!lo,data,i,zero)
+                i = i+1
+            }
+            let status = lowerer_fresh_reg_mut(&!lo)
+            var buf = PrefixStream { values: [0; 7] }
+            lo = lo.lower_study_stream(args[3],args[2],status,invalid,&!buf)
+            ev_set(&!lo,data,3,args[1])
+            ev_set(&!lo,data,4,scale)
+            ev_set(&!lo,data,5,buf.values[0])
+            ev_set(&!lo,data,6,buf.values[1])
+            ev_set(&!lo,data,7,h)
+            lowerer_emit_mut(&!lo,ir_jump(finish))
+            lowerer_emit_mut(&!lo,ir_label(invalid))
+            ev_set(&!lo,data,0,status)
+            lowerer_emit_mut(&!lo,ir_label(finish))
+            return (lo,data)
+        }
+        let used = ev_get(&!lo,h,1)
+        let hits = ev_get(&!lo,h,2)
+        if kind == 251 {
+            let prev = ev_get(&!lo,h,8)
+            let three = lowerer_emit_i64_const_mut(&!lo,3)
+            let idx = worker_binary(&!lo,three,BinaryOp::OpSub,prev)
+            lowerer_emit_mut(&!lo,ir_branch_true(used,finish))
+            lowerer_emit_mut(&!lo,ir_copy(idx,one))
+            lowerer_emit_mut(&!lo,ir_label(finish))
+            let bet = lowerer_fresh_reg_mut(&!lo)
+            lowerer_emit_mut(&!lo,ir_index_get(bet,args[1],idx))
+            return (lo,bet)
+        }
+        let data = lowerer_fresh_reg_mut(&!lo)
+        lowerer_emit_mut(&!lo,ir_alloc_array(data,72,9))
+        var cfg: [i64; 9] = [0; 9]
+        i = 0
+        while i < 9 {
+            cfg[i as usize] = ev_get(&!lo,h,i)
+            ev_set(&!lo,data,i,cfg[i as usize])
+            i = i+1
+        }
+        lowerer_emit_mut(&!lo,ir_branch_true(cfg[0],finish))
+        let seven = lowerer_emit_i64_const_mut(&!lo,7)
+        let pos = worker_binary(&!lo,used,BinaryOp::OpAdd,seven)
+        let eof = worker_binary(&!lo,pos,BinaryOp::OpGe,cfg[5])
+        lowerer_emit_mut(&!lo,ir_branch_true(eof,finish))
+        let ch = lo.emit_runtime_call2(make_name("str_char_at"),cfg[6],pos)
+        lo = ch.0
+        let ascii = lowerer_emit_i64_const_mut(&!lo,48)
+        let bit = worker_binary(&!lo,ch.1,BinaryOp::OpSub,ascii)
+        let low = worker_binary(&!lo,bit,BinaryOp::OpLt,zero)
+        let high = worker_binary(&!lo,bit,BinaryOp::OpGt,one)
+        lowerer_emit_mut(&!lo,ir_branch_true(low,invalid))
+        lowerer_emit_mut(&!lo,ir_branch_true(high,invalid))
+        let count = worker_binary(&!lo,used,BinaryOp::OpAdd,one)
+        let successes = worker_binary(&!lo,hits,BinaryOp::OpAdd,bit)
+        let outcome = worker_binary(&!lo,bit,BinaryOp::OpMul,unit)
+        let delta = worker_binary(&!lo,outcome,BinaryOp::OpSub,cfg[7])
+        let cap = lowerer_emit_i64_const_mut(&!lo,1000000000000)
+        ev_update(&!lo,cfg[4],args[1],delta,scale,cap)
+        let test = worker_binary(&!lo,cfg[4],BinaryOp::OpMul,cfg[3])
+        let crossed = worker_binary(&!lo,test,BinaryOp::OpGe,cap)
+        ev_set(&!lo,data,0,crossed)
+        ev_set(&!lo,data,1,count)
+        ev_set(&!lo,data,2,successes)
+        ev_set(&!lo,data,4,cfg[4])
+        ev_set(&!lo,data,8,bit)
+        lowerer_emit_mut(&!lo,ir_jump(finish))
+        lowerer_emit_mut(&!lo,ir_label(invalid))
+        let bad = lowerer_emit_i64_const_mut(&!lo,0-3)
+        ev_set(&!lo,data,0,bad)
+        i = 1
+        while i < 9 {
+            ev_set(&!lo,data,i,zero)
+            i = i+1
+        }
+        lowerer_emit_mut(&!lo,ir_label(finish))
+        (lo,data)
+    }
+
     fn lower_call_expr_ref(self, e: &Expr) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
         var lo = self
+        match (*e).left {
+            Some(pf) => {
+                if ir_name_eq_lit((*pf).op_name,"$checked_prefix") { return lo.lower_filtration(e,(*pf).int_val) }
+            }
+            None => {}
+        }
         let d22_mark = lo.d22_callee_mark(e)
         if d22_mark > 0 {
             match (*e).args {
