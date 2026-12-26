@@ -3,7 +3,7 @@ topic_id: repo.docs.evidence.engine-parity.absolute
 authority: repo_only
 audience: users
 last_validated: 2026-12-26
-validated_by: slurm-57158
+validated_by: slurm-57485
 source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.evidence.engine-parity.absolute
 -->
 
@@ -56,6 +56,15 @@ The original ledger stays fixed at 551 inputs. The regression baseline now
 contains the 12 controls that still lack a running pair. Each has a separate
 `tests/run-pass/parity_pair_*.sio` witness. The nightly verifies both groups
 and prints separate counts. A partner cannot change the original verdict.
+
+The [Slurm matrix summary](paired-run.json) and the
+[GitHub nightly](https://github.com/Sounio-lang/sounio/actions/runs/51989133953)
+at `b0aff3a2bde74d64f41091c3be56bcb29b4534fa` both reported 3,045 agreements
+across 3,057 paths. The 3,045 earlier verdicts were unchanged and all twelve
+new partners agreed. No differences in output or status, timeouts, missing
+paths or unstable repeats were recorded among the running pairs. All twelve
+original contracts passed their independent checks. The raw absolute
+criterion still fails on the twelve original controls.
 
 The [pair checker](../../../scripts/ci/engine_parity_pairs.py) verifies the
 original source hashes and the required diagnostics or successful execution
