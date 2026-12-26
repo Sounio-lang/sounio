@@ -151,7 +151,7 @@ class PairedControls(unittest.TestCase):
 class ParityWorker(unittest.TestCase):
     """Exercise the actual nightly worker with independent compiler stubs."""
 
-    def verdict(self, mad, lean):
+    def verdict(self, mad, lean, source="case.sio"):
         gate = Path(__file__).with_name("engine_parity_gate.sh").read_text()
         worker = gate.split("<<'WORKER'\n", 1)[1].split("\nWORKER\n", 1)[0]
         with tempfile.TemporaryDirectory() as tmp:
@@ -161,12 +161,21 @@ class ParityWorker(unittest.TestCase):
                 compiler.write_text("#!/bin/bash\nout=${!#}\n" + body + "\n")
                 compiler.chmod(0o755)
             result = subprocess.run(
-                ["bash", "-c", worker, "worker", "case.sio", str(root / "mad"),
+                ["bash", "-c", worker, "worker", source, str(root / "mad"),
                  str(root / "lean"), tmp, "2"], capture_output=True, text=True,
                 check=True, timeout=12,
             )
             self.assertEqual(result.stderr.count("unbound variable"), 0)
             return result.stdout
+
+    def test_dlopen_requires_success_even_when_both_engines_agree(self):
+        source = "tests/run-pass/kl14d_dlopen.sio"
+        ok = """printf '#!/bin/sh\\necho kl14d_dlopen: PASS\\nexit 0\\n' >"$out" """
+        self.assertEqual(self.verdict(ok, ok, source), f"AGREE\t{source}\n")
+        for failure in (ok.replace("PASS", "FAIL open"), ok.replace("exit 0", "exit 1")):
+            with self.assertRaises(subprocess.CalledProcessError) as err:
+                self.verdict(failure, failure, source)
+            self.assertIn("failed dlopen witness", err.exception.stderr)
 
     def test_worker_observations(self):
         good = """printf '#!/bin/sh\\necho ok\\nexit 0\\n' >"$out" """
