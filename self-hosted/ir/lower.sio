@@ -135,6 +135,7 @@ struct LowerLocalStack {
     // holding the literal "Box" because twelve sites read it and two test it with ir_name_is_box.
     box_inner_layout: Box<LowerLocalI64Slots>,
     // 1 when local/param is fn(...) -> f64 (or f32); drives IrCallIndirect float markers.
+    fn_array_calls: Box<LowerLocalI64Slots>,
     fn_ptr_ret_float: Box<LowerLocalI64Slots>,
     // Layout of the result of a typed function pointer, -1 when absent.
     fn_ptr_ret_layout: Box<LowerLocalI64Slots>,
@@ -1770,6 +1771,7 @@ fn empty_lower_local_stack() -> LowerLocalStack with Alloc, Mut {
         variance_regs: lowerer_box_local_i64_slots(-1),
         closure_fn_id: lowerer_box_local_i64_slots(-1),
         box_inner_layout: lowerer_box_local_i64_slots(-1),
+        fn_array_calls: lowerer_box_local_i64_slots(0),
         fn_ptr_ret_float: lowerer_box_local_i64_slots(0),
         fn_ptr_ret_layout: lowerer_box_local_i64_slots(-1),
         kn_value_float: lowerer_box_local_i64_slots(0 - 1),
@@ -4129,6 +4131,9 @@ fn lower_option_box_return_layout(module: Box<IrModule>, table: &StructLayoutTab
     return lower_struct_layout_index_of(table, ir_name_at(inner_id))
 }
 
+// Indexed by the same interned-name slot as the tuple array mask.
+var LOWER_FN_TUPLE_SCALARS: [i64; 16384] = [0; 16384]
+var LOWER_FN_ARRAY_CALLS: [i64; 16384] = [0; 16384]
 var LOWER_FN_TUPLE_ARR_COUNT: i64 = 0
 // `h` (from fo_name_hash below) selects the open-addressed bucket only --
 // see LOWER_FN_TUPLE_ARR_NAME_ID's own comment for the exact-identity check
@@ -4374,6 +4379,33 @@ fn lower_fn_tuple_arr_slot_find(h: i64, nid: i64) -> i64 with Mut, Panic, Div {
 // owner's own mask==0 declaration must still occupy this name's slot.
 // Every other caller (lower_fn_tuple_f64_arrays_collect, unchanged) keeps
 // passing force=false, so this adds no behavior change anywhere else.
+struct LowerCallableShape {
+    arrays: i64,
+    scalars: i64,
+    calls: i64,
+}
+
+fn lower_shape(arrays: i64, scalars: i64, calls: i64) -> LowerCallableShape {
+    LowerCallableShape { arrays: arrays, scalars: scalars, calls: calls }
+}
+
+// Tuple masks describe the eventual tuple. A bare array needs a call
+// count so that a function returning an array is never itself an array.
+fn lower_callable_shape(te: &TypeExpr, calls: i64) -> LowerCallableShape with Mut, Panic, Div {
+    if (*te).kind == TypeExprKind::TypeFn {
+        match (*te).inner {
+            Some(ret) => return lower_callable_shape(&(*ret), calls + 1),
+            None => return lower_shape(0, 0, 0),
+        }
+    }
+    if (*te).kind == TypeExprKind::TypeTuple {
+        return lower_shape(lower_type_list_f64_array_mask(&(*te).type_args, 0), lower_type_list_float_mask(&(*te).type_args, 0), 0)
+    }
+    if calls == 0 { return lower_shape(0, lower_type_array_elem_tuple_float_mask(te), 0) }
+    if lower_type_expr_is_array_of_f64(te) { return lower_shape(0, 0, calls) }
+    lower_shape(0, 0, 0)
+}
+
 fn lower_fn_tuple_f64_arrays_collect_one(name: Name, fd_opt_ref: &Option<Box<FnDef>>, force: bool) with Mut, Panic, Div, Alloc {
     match *fd_opt_ref {
         Some(fd) => {
@@ -4382,23 +4414,19 @@ fn lower_fn_tuple_f64_arrays_collect_one(name: Name, fd_opt_ref: &Option<Box<FnD
                 Some(rt) => {
                     if (*rt).kind == TypeExprKind::TypeTuple {
                         lower_fn_tuple_int_mask_note(name, &(*rt))
-                        let mask = lower_type_list_f64_array_mask(&(*rt).type_args, 0)
-                        // Table is sized to IR_MAX_FUNCS (ir.sio:35), the hard
-                        // ceiling on the number of functions any program can
-                        // declare (ir.sio:20 clamps fn_count there too), so this
-                        // guard is a defensive bound rather than a real truncation
-                        // point -- see the LOWER_FN_TUPLE_ARR_COUNT declaration.
-                        // nid<=0: pool overflow for this name (see
-                        // lower_fn_tuple_f64_array_mask's own comment) --
-                        // skip the insert rather than risk two overflowed
-                        // names aliasing onto the same nid=0 identity.
+                    }
+                    let shape = lower_callable_shape(&(*rt), 1)
+                    if (*rt).kind == TypeExprKind::TypeTuple || shape.arrays != 0 || shape.scalars != 0 || shape.calls != 0 {
+                        let mask = shape.arrays
                         let nid = ir_intern_name(name)
-                        if (mask != 0 || force) && nid > 0 && LOWER_FN_TUPLE_ARR_COUNT < IR_MAX_FUNCS {
+                        if (mask != 0 || shape.scalars != 0 || shape.calls != 0 || force) && nid > 0 && LOWER_FN_TUPLE_ARR_COUNT < IR_MAX_FUNCS {
                             let h = fo_name_hash(name)
                             if lower_fn_tuple_arr_slot_find(h, nid) < 0 {
                                 let idx = LOWER_FN_TUPLE_ARR_COUNT
                                 LOWER_FN_TUPLE_ARR_HASH[idx as usize] = h
                                 LOWER_FN_TUPLE_ARR_NAME_ID[idx as usize] = nid
+                                LOWER_FN_TUPLE_SCALARS[idx as usize] = shape.scalars
+                                LOWER_FN_ARRAY_CALLS[idx as usize] = shape.calls
                                 LOWER_FN_TUPLE_ARR_MASK[idx as usize] = mask
                                 LOWER_FN_TUPLE_ARR_COUNT = idx + 1
                                 // Insert into the open-addressed index: probe from
@@ -9846,6 +9874,19 @@ fn lowerer_mark_local_fn_ptr_ret_layout_mut(lo: &! Lowerer, name: Name, layout: 
     }
 }
 
+fn lowerer_bind_array_calls(lo: &! Lowerer, name: Name, calls: i64) with Mut, Alloc, Panic, Div {
+    var locals = (*lo).locals
+    var i = (*locals).count - 1
+    while i >= 0 {
+        if (*(*locals).depths).values[i as usize] <= (*lo).scope_depth && ir_name_eq((*(*locals).names).values[i as usize], name) {
+            (*(*locals).fn_array_calls).values[i as usize] = calls
+            (*lo).locals = locals
+            return
+        }
+        i = i - 1
+    }
+}
+
 fn lowerer_mark_local_fn_ptr_ret_float_mut(
     lo: &! Lowerer,
     name: Name
@@ -10367,10 +10408,12 @@ fn lowerer_lower_fn_params_mut(
                 }
                 // An array-of-tuples param (`&[(f64, f64)]`) carries its ELEMENT
                 // tuple's float mask: see lower_type_array_elem_tuple_float_mask.
-                let param_tuple_float_mask = if (*list).head.ty.kind == TypeExprKind::TypeTuple { lower_type_list_float_mask(&(*list).head.ty.type_args, 0) } else { lower_type_array_elem_tuple_float_mask(&(*list).head.ty) }
-                let param_tuple_arr_mask = if (*list).head.ty.kind == TypeExprKind::TypeTuple { lower_type_list_arr_mask(&(*list).head.ty.type_args, 0) } else { 0 }
+                let param_shape = lower_callable_shape(&(*list).head.ty, 0)
+                let param_tuple_float_mask = param_shape.scalars
+                let param_tuple_arr_mask = param_shape.arrays
                 let param_tuple_int_mask = if (*list).head.ty.kind == TypeExprKind::TypeTuple { lower_type_list_int_mask(&(*list).head.ty.type_args, 0) } else { 0 }
                 lowerer_mark_local_tuple_masks_mut(lo, (*list).head.name, param_tuple_float_mask, param_tuple_arr_mask, param_tuple_int_mask)
+                lowerer_bind_array_calls(lo, (*list).head.name, param_shape.calls)
                 let param_elem_wide_bits = lower_type_expr_array_elem_wide_bits(&(*list).head.ty)
                 if param_elem_wide_bits > 0 {
                     // V0-E.5.7: `[f128; N]` / `&[f128; N]` param — element reads are
@@ -23546,6 +23589,7 @@ impl Lowerer {
                 (*(*stk).variance_regs).values[idx as usize] = -1
                 // Explicit -1: slot reuse across functions — see lowerer_bind_local_mut.
                 (*(*stk).box_inner_layout).values[idx as usize] = 0 - 1
+                (*(*stk).fn_array_calls).values[idx as usize] = 0
                 (*(*stk).fn_ptr_ret_float).values[idx as usize] = 0
                 (*(*stk).fn_ptr_ret_layout).values[idx as usize] = 0 - 1
                 (*(*stk).kn_value_float).values[idx as usize] = 0 - 1
@@ -35561,24 +35605,10 @@ impl Lowerer {
                 }
                 // `mk().1` with no intervening binding: take the mask straight off
                 // the callee's encoded return code.
-                if (*base_expr).kind == ExprKind::ExprCall {
-                    match (*base_expr).left {
-                        Some(callee_expr) => {
-                            let callee_name = self.expr_to_callee_name_ref(&(*callee_expr))
-                            let fn_id = lowerer_lookup_fn_id_by_name_ref(&self, callee_name)
-                            if fn_id >= 0 && fn_id < self.module.fn_count {
-                                let code = ir_fn_get(&(*self.module), fn_id as usize).returns_float
-                                if code >= 1024 {
-                                    return code - 1024
-                                }
-                            }
-                            0
-                        }
-                        _ => 0,
-                    }
-                } else {
-                    0
+                if (*base_expr).kind == ExprKind::ExprCall || (*base_expr).kind == ExprKind::ExprMethodCall {
+                    return self.expr_result_tuple_float_mask_ref(&(*base_expr))
                 }
+                0
             }
             _ => 0,
         }
@@ -35963,8 +35993,8 @@ impl Lowerer {
             return true
         }
         if (*e).kind == ExprKind::ExprIdent {
-            if self.lookup_local_scalar_kind((*e).name) == 2 {
-                return true
+            if self.lookup_local((*e).name) >= 0 && !self.lookup_local_is_global((*e).name) {
+                return self.lookup_local_scalar_kind((*e).name) == 2
             }
             // Module-level `var G: f64` is a BSS slot, not a local with scalar_kind=2.
             // Without this fallback, `print(G)` stays on the char* printer and SEGVs
@@ -36005,8 +36035,8 @@ impl Lowerer {
                         return true
                     }
                     if (*callee_expr).kind == ExprKind::ExprIdent {
-                        if self.lookup_local_fn_ptr_ret_float((*callee_expr).name) {
-                            return true
+                        if self.lookup_local((*callee_expr).name) >= 0 {
+                            return self.lookup_local_fn_ptr_ret_float((*callee_expr).name)
                         }
                     }
                     let fn_id = lowerer_lookup_fn_id_by_name_ref(&self, callee_name)
@@ -38166,8 +38196,10 @@ impl Lowerer {
                         // functions (count resets, arrays don't), so a stale mask
                         // from an earlier function's tuple local at this slot must
                         // not leak into this param.
-                        (*(*locals).tuple_float_mask).values[idx as usize] = if (*list).head.ty.kind == TypeExprKind::TypeTuple { lower_type_list_float_mask(&(*list).head.ty.type_args, 0) } else { lower_type_array_elem_tuple_float_mask(&(*list).head.ty) }
-                        (*(*locals).tuple_arr_mask).values[idx as usize] = if (*list).head.ty.kind == TypeExprKind::TypeTuple { lower_type_list_arr_mask(&(*list).head.ty.type_args, 0) } else { 0 }
+                        let param_shape = lower_callable_shape(&(*list).head.ty, 0)
+                        (*(*locals).fn_array_calls).values[idx as usize] = param_shape.calls
+                        (*(*locals).tuple_float_mask).values[idx as usize] = param_shape.scalars
+                        (*(*locals).tuple_arr_mask).values[idx as usize] = param_shape.arrays
                         (*(*locals).tuple_int_mask).values[idx as usize] = if (*list).head.ty.kind == TypeExprKind::TypeTuple { lower_type_list_int_mask(&(*list).head.ty.type_args, 0) } else { 0 }
                         (*(*locals).box_inner_layout).values[idx as usize] = lower_struct_layout_index_of(&(*lo.struct_layouts), lower_box_or_option_inner_type_name(&(*list).head.ty))
                         if lower_type_expr_is_box(&(*list).head.ty) && lower_box_trace_enabled(1) {
@@ -38988,6 +39020,40 @@ impl Lowerer {
     // plain (non-tuple) f64-array-returning method is recognised here too --
     // needed for tuple-literal slots like `(obj.mk_arr(), 0)` where the slot
     // itself is a single [f64; N] array, not a tuple.
+    // Resolve the callee before binding its destination. A zero mask
+    // from a local shadows a global with the same spelling.
+    fn callable_shape_ref(self, e: &Expr) -> LowerCallableShape with Mut, Panic, Div, Alloc {
+        if (*e).kind == ExprKind::ExprCall {
+            match (*e).left {
+                Some(callee) => {
+                    let shape = self.callable_shape_ref(&(*callee))
+                    return lower_shape(shape.arrays, shape.scalars, if shape.calls > 0 { shape.calls - 1 } else { 0 })
+                }
+                None => return lower_shape(0, 0, 0),
+            }
+        }
+        var name = (*e).name
+        var used: i64 = 0
+        if (*e).kind == ExprKind::ExprMethodCall {
+            let recv = self.lower_method_recv_type(&(*e).left)
+            if recv.len <= 0 { return lower_shape(0, 0, 0) }
+            name = ir_mangle_method_name(recv, name)
+            used = 1
+        } else if (*e).kind == ExprKind::ExprIdent {
+            var i = (*self.locals).count - 1
+            while i >= 0 {
+                if (*(*self.locals).depths).values[i as usize] <= self.scope_depth && ir_name_eq((*(*self.locals).names).values[i as usize], name) {
+                    return lower_shape((*(*self.locals).tuple_arr_mask).values[i as usize], (*(*self.locals).tuple_float_mask).values[i as usize], (*(*self.locals).fn_array_calls).values[i as usize])
+                }
+                i = i - 1
+            }
+        } else { return lower_shape(0, 0, 0) }
+        let idx = lower_fn_tuple_arr_slot_find(fo_name_hash(name), ir_intern_name(name))
+        if idx < 0 { return lower_shape(0, 0, 0) }
+        let depth = LOWER_FN_ARRAY_CALLS[idx as usize]
+        lower_shape(LOWER_FN_TUPLE_ARR_MASK[idx as usize], LOWER_FN_TUPLE_SCALARS[idx as usize], if depth > used { depth - used } else { 0 })
+    }
+
     fn expr_result_is_f64_array_ref(self, e: &Expr) -> bool with Mut, Panic, Div, Alloc {
         if (*e).kind == ExprKind::ExprIndex {
             return self.expr_float_array_depth_ref(e) == 1
@@ -39104,6 +39170,9 @@ impl Lowerer {
         }
         match (*e).left {
             Some(callee_expr) => {
+                let shape = self.callable_shape_ref(&(*callee_expr))
+                if shape.calls == 1 { return true }
+                if (*callee_expr).kind == ExprKind::ExprIdent && self.lookup_local((*callee_expr).name) >= 0 { return false }
                 let callee_name = self.expr_to_callee_name_ref(&(*callee_expr))
                 let fn_id = lowerer_lookup_fn_id_by_name_ref(&self, callee_name)
                 if fn_id >= 0 && fn_id < self.module.fn_count {
@@ -39211,6 +39280,18 @@ impl Lowerer {
         // tuple_float_mask was already tracked and nonzero. A later `t.0`
         // arithmetic read on the re-bound `t` could then take the integer
         // path. Mirrors the array-mask arm's lookup exactly.
+        if (*e).kind == ExprKind::ExprIdent || (*e).kind == ExprKind::ExprCall || (*e).kind == ExprKind::ExprMethodCall {
+            let shape = self.callable_shape_ref(e)
+            if shape.scalars != 0 { return shape.scalars }
+            if (*e).kind == ExprKind::ExprCall {
+                match (*e).left {
+                    Some(callee) => {
+                        if (*callee).kind == ExprKind::ExprIdent && self.lookup_local((*callee).name) >= 0 { return 0 }
+                    }
+                    None => {}
+                }
+            }
+        }
         if (*e).kind == ExprKind::ExprIdent {
             return self.lookup_local_tuple_float_mask((*e).name)
         }
@@ -39370,6 +39451,18 @@ impl Lowerer {
         // expr_is_tuple_slot_f64_array_ref already uses for a direct
         // identifier base on a field access -- this closes the matching gap
         // at the BINDING step instead.
+        if (*e).kind == ExprKind::ExprIdent || (*e).kind == ExprKind::ExprCall || (*e).kind == ExprKind::ExprMethodCall {
+            let shape = self.callable_shape_ref(e)
+            if shape.arrays != 0 { return shape.arrays }
+            if (*e).kind == ExprKind::ExprCall {
+                match (*e).left {
+                    Some(callee) => {
+                        if (*callee).kind == ExprKind::ExprIdent && self.lookup_local((*callee).name) >= 0 { return 0 }
+                    }
+                    None => {}
+                }
+            }
+        }
         if (*e).kind == ExprKind::ExprIdent {
             return self.lookup_local_tuple_arr_mask((*e).name)
         }
@@ -39914,11 +40007,14 @@ impl Lowerer {
         // sibling of tuple_arr_mask, same function, same post-bind lookup
         // shape) has the identical gap and is captured here too rather than
         // left with the twin of the bug just fixed.
+        var rhs_array_calls: i64 = 0
         var rhs_tuple_arr_mask: i64 = 0
         var rhs_tuple_mask: i64 = 0
         var rhs_tuple_int_mask: i64 = 0
         match s.expr {
             Some(rhs_mask_pre) => {
+                let rhs_shape = lo.callable_shape_ref(&(*rhs_mask_pre))
+                rhs_array_calls = rhs_shape.calls
                 rhs_tuple_arr_mask = lo.expr_result_tuple_arr_mask_ref(&(*rhs_mask_pre))
                 rhs_tuple_mask = lo.expr_result_tuple_float_mask_ref(&(*rhs_mask_pre))
                 rhs_tuple_int_mask = lo.expr_result_tuple_int_mask_ref(&(*rhs_mask_pre))
@@ -40149,6 +40245,7 @@ impl Lowerer {
         // CALL-return-type tracking), falling back to the initialiser
         // expression's own mask (covers a CALL initialiser with no
         // annotation) -- same precedence as the scalar mask above.
+        if rhs_array_calls > 0 { lowerer_bind_array_calls(&! lo, s.name, rhs_array_calls) }
         let annotated_tuple_arr_mask = lower_opt_type_tuple_arr_mask(&s.ty)
         if annotated_tuple_arr_mask != 0 {
             lo = lo.bind_local_tuple_arr_mask(s.name, annotated_tuple_arr_mask)
@@ -40963,6 +41060,15 @@ impl Lowerer {
                 }
             }
             return 0
+        }
+        if (*e).kind == ExprKind::ExprCall {
+            match (*e).left {
+                Some(callee) => {
+                    let shape = self.callable_shape_ref(&(*callee))
+                    if shape.calls == 1 { return 1 }
+                }
+                None => {}
+            }
         }
         if (*e).kind == ExprKind::ExprCall {
             match (*e).left {
