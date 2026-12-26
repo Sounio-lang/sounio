@@ -103,7 +103,10 @@ fi
 if [[ -n "${SOUNIO_TEST_SOUC_BIN:-}" ]]; then
     if [[ -r "$SOUNIO_TEST_SOUC_BIN" ]] \
        && [[ "$(head -c 2 "$SOUNIO_TEST_SOUC_BIN" 2>/dev/null)" == "#!" ]]; then
-        if [[ ! "$SOUNIO_TEST_SOUC_BIN" -ef "$ROOT_DIR/bin/souc" ]]; then
+        if [[ "$SOUNIO_TEST_SOUC_BIN" -ef "$ROOT_DIR/bin/souc" ]]; then
+            # The harness override wins. A raw override would receive verbs untranslated.
+            unset SOUNIO_SOUC_BIN
+        else
             export SOUNIO_SOUC_BIN="$SOUNIO_TEST_SOUC_BIN"
         fi
         SOUC_BIN="$SOUNIO_TEST_SOUC_BIN"

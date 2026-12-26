@@ -293,7 +293,7 @@ if [[ "$(uname -sm)" == "Linux x86_64" ]]; then
 
         check_madaros
         check_madaros SOUNIO_TEST_SOUC_BIN="$ROOT_DIR/bin/madaros"
-        check_madaros SOUNIO_TEST_SOUC_BIN="$ROOT_DIR/bin/souc"
+        check_madaros SOUNIO_TEST_SOUC_BIN="$ROOT_DIR/bin/souc" SOUNIO_SOUC_BIN="$seed"
         check_seed SOUNIO_TEST_SOUC_BIN="$ROOT_DIR/bin/souc" SOUNIO_SOUC_ENGINE=lean_single
         check_madaros SOUNIO_TEST_SOUC_BIN="$modular"
         check_madaros SOUNIO_TEST_SOUC_BIN="$modular" SOUNIO_MADAROS_AVAILABLE=1 SOUNIO_SOUC_RAW_MODE=modular
