@@ -20,4 +20,7 @@ int main() {
     std::printf("inline_quarter=%.6f\n", 0.25);
     // y = 1 + m1 + m2 + m3 + m4, independent measurements with u = 0.1.
     std::printf("four_draws=%.6f\n", std::sqrt(4.0 * 0.1 * 0.1));
+    // Variances: fully correlated sum, and a value minus itself.
+    std::printf("loop_corr=%.6f\n", (0.1 + 0.2) * (0.1 + 0.2));
+    std::printf("loop_cancel=%.6f\n", 0.0);
 }

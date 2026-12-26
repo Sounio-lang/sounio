@@ -833,6 +833,22 @@ fn tg_clone_name_idx(idx: i64, ord: i64) -> Name with Mut, Panic, Div {
 // of the internal variance and of the curvature term. An operand that is not
 // `<measure local>.value` (a parameter, a value derived from one) would need
 // the caller's channels, so a call to such a callee is refused (tg_mark_drop).
+// Names assigned in the body of a loop entered so far in the current function.
+// A full table reads as "every name".
+var FO_LOOPW: [i64; 256] = [0; 256]
+var FO_LOOPW_N: i64 = 0
+
+fn fo_loop_writes(n: Name) -> bool with Mut, Panic, Div {
+    if FO_LOOPW_N >= 256 { return true }
+    let id = ir_intern_name(n)
+    var i: i64 = 0
+    while i < FO_LOOPW_N {
+        if FO_LOOPW[i as usize] == id { return true }
+        i = i + 1
+    }
+    false
+}
+
 var TG_CR_M: [i64; 64] = [0; 64]
 var TG_CR_NM: i64 = 0
 var TG_CR_V: [i64; 64] = [0; 64]
@@ -1065,6 +1081,18 @@ fn tg_stmts_call(opt: &Option<Box<StmtList>>, pred: i64, depth: i64) -> bool wit
                             Some(vx) => { if (*vx).kind == ExprKind::ExprStructLit { return true } }
                             None => {}
                         }
+                    }
+                }
+                // pred 10: collect assignment targets into FO_LOOPW.
+                if pred == 10 && (*sl).head.kind == StmtKind::StmtAssign {
+                    match (*sl).head.target {
+                        Some(tx) => {
+                            if (*tx).kind == ExprKind::ExprIdent && FO_LOOPW_N < 256 {
+                                FO_LOOPW[FO_LOOPW_N as usize] = ir_intern_name((*tx).name)
+                                FO_LOOPW_N = FO_LOOPW_N + 1
+                            }
+                        }
+                        None => {}
                     }
                 }
                 if pred == 9 && ((*sl).head.kind == StmtKind::StmtLet || (*sl).head.kind == StmtKind::StmtVar) {
@@ -11489,6 +11517,7 @@ fn lowerer_lower_fn_item_mut(
         fo_cri = fo_cri + 1
     }
     FO_LATE_N = 0
+    FO_LOOPW_N = 0
     FO_SNAP_N = 0
     var fo_rz: i64 = 0
     while fo_rz < 128 {
@@ -24758,7 +24787,6 @@ impl Lowerer {
 
     // The snapshot register already standing for `src`, or -1.
     fn fo_snap_reg_for(self, src: i64) -> i64 with Mut, Panic, Div {
-        if self.loop_depth != 0 { return 0 - 1 }
         var i: i64 = 0
         while i < FO_SNAP_N {
             let ch = FO_SNAP_CH[i as usize]
@@ -24989,7 +25017,9 @@ impl Lowerer {
         var lo = self.fo_load_local_sens(name)
         if !lo.fo_expr_has_sens() { return lo }
         let resid_v = lo.fo_local_resid_slot(name)
-        if resid_v >= 0 && !(lo.loop_depth == 0 && lo.fo_resid_never_written(name)) {
+        // Never written: not so far, and not by a later statement of an
+        // enclosing loop.
+        if resid_v >= 0 && !(lo.fo_resid_never_written(name) && (lo.loop_depth == 0 || !fo_loop_writes(name))) {
             let snap = lo.fo_snap_reg_for(resid_v)
             if snap >= 0 {
                 lo = lo.emit(ir_copy(snap, resid_v))
@@ -25315,6 +25345,25 @@ impl Lowerer {
             li = li + 1
         }
         lo
+    }
+
+    // At loop entry: record what the body assigns, and drop the snapshots of
+    // those locals. A snapshot of any other local stays valid inside the loop.
+    fn fo_note_loop_writes(self, body: &Option<Box<Block>>) -> Lowerer with Mut, Panic, Div, Alloc {
+        let first = FO_LOOPW_N
+        match *body {
+            Some(b) => { let found = tg_stmts_call(&(*b).stmts, 10, 0) }
+            None => {}
+        }
+        var i = first
+        while i < FO_LOOPW_N {
+            let name = ir_name_at(FO_LOOPW[i as usize])
+            self.fo_snap_forget(self.lookup_local_variance_reg(name))
+            self.fo_snap_forget(self.fo_local_resid_slot(name))
+            i = i + 1
+        }
+        if FO_LOOPW_N >= 256 { FO_SNAP_N = 0 }
+        self
     }
 
     fn fo_extend_rows_for_loop(self) -> Lowerer with Mut, Panic, Div, IO, Alloc {
@@ -54074,7 +54123,7 @@ impl Lowerer {
         let lo2 = pair_l_end.0
         let l_end = pair_l_end.1
 
-        var lo = lo2.fo_extend_rows_for_loop()
+        var lo = lo2.fo_note_loop_writes(&e.block).fo_extend_rows_for_loop()
         let rgn_pair = lo.loop_rgn_begin()
         lo = rgn_pair.0
         let rec = rgn_pair.1
@@ -54114,7 +54163,7 @@ impl Lowerer {
         let lo2 = pair_l_end.0
         let l_end = pair_l_end.1
 
-        var lo = lo2.fo_extend_rows_for_loop()
+        var lo = lo2.fo_note_loop_writes(&e.block).fo_extend_rows_for_loop()
         let rgn_pair = lo.loop_rgn_begin()
         lo = rgn_pair.0
         let rec = rgn_pair.1
@@ -54219,7 +54268,7 @@ impl Lowerer {
                 lo = pair_end_lbl.0
                 let l_end = pair_end_lbl.1
 
-                lo = lo.fo_extend_rows_for_loop()
+                lo = lo.fo_note_loop_writes(&e.block).fo_extend_rows_for_loop()
                 let rgn_pair = lo.loop_rgn_begin()
                 lo = rgn_pair.0
                 let rec = rgn_pair.1
@@ -54335,7 +54384,7 @@ impl Lowerer {
         lo = pair_end_lbl.0
         let l_end = pair_end_lbl.1
 
-        lo = lo.fo_extend_rows_for_loop()
+        lo = lo.fo_note_loop_writes(&e.block).fo_extend_rows_for_loop()
         let rgn_pair = lo.loop_rgn_begin()
         lo = rgn_pair.0
         let rec = rgn_pair.1
