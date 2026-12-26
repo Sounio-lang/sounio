@@ -60,7 +60,9 @@ GEN2_RECEIPT_GATE_SOURCE_ONLY=1 source scripts/ci/gen2_receipt_gate.sh
 inputs=$(gen2_input_lines "$tmp" HEAD)
 while IFS= read -r input; do
   [[ $input == *.sh && $input != param\ * ]] || continue
-  git cat-file -e "HEAD:$input" || unknown "cannot inspect $input for input coverage"
+  oid=$(git ls-tree --format='%(objectname)' HEAD -- "$input")
+  [[ -n $oid ]] || continue  # Deleted inputs are keyed as absent.
+  git cat-file -e "$oid" || unknown "cannot inspect $input for input coverage"
 done <<<"$inputs"
 key=$(inputs_key "$tmp" HEAD)
 base_key=$(inputs_key "$tmp" "$base")

@@ -89,4 +89,8 @@ expect 1 HEAD~ GEN2_INPUTS_UNCOVERED GEN2_PREFLIGHT_REFUSED
 oid=$(git rev-parse HEAD:scripts/ci/build.sh)
 mv ".git/objects/${oid:0:2}/${oid:2}" .git/unfetched
 expect 2 HEAD GEN2_PREFLIGHT_INDETERMINATE
+mv .git/unfetched ".git/objects/${oid:0:2}/${oid:2}"
+git rm -q scripts/ci/build.sh
+git commit -qm deleted -- scripts/ci
+expect 1 HEAD~ GEN2_RECEIPT_MISSING GEN2_PREFLIGHT_REFUSED
 echo "Gen2 preflight controls passed"
