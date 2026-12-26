@@ -8305,6 +8305,43 @@ fn lower_type_expr_elem_or_box_inner_name(te: &TypeExpr) -> Name with Mut, Panic
     lower_type_expr_array_elem_name(te)
 }
 
+fn lower_i64_array_literal_pool_base_ref(e: &Expr) -> i64 with Mut, Panic, Div, Alloc {
+    if (*e).kind != ExprKind::ExprArrayLit { return -1 }
+    match (*e).left {
+        Some(_) => return -1,
+        None => {}
+    }
+    var current = &(*e).args
+    var n: i64 = 0
+    while true {
+        match *current {
+            Some(list) => {
+                if (*list).head.kind != ExprKind::ExprIntLit { return -1 }
+                n = n + 1
+                current = &(*list).tail
+            }
+            _ => break
+        }
+    }
+    if n <= 0 { return -1 }
+    let base = ir_const_i64_pool_reserve(n)
+    if base < 0 { return -1 }
+    current = &(*e).args
+    var idx: i64 = 0
+    while true {
+        match *current {
+            Some(list) => {
+                ir_const_i64_pool_set(base + idx, (*list).head.int_val)
+                idx = idx + 1
+                current = &(*list).tail
+            }
+            _ => break
+        }
+    }
+    if idx != n { return -1 }
+    base
+}
+
 fn lower_array_literal_fixed_len_ref(e: &Expr) -> i64 with Alloc, Mut, Div {
     if (*e).kind != ExprKind::ExprArrayLit { return -1 }
     match (*e).left {
@@ -39559,6 +39596,36 @@ impl Lowerer {
         false
     }
 
+    // Keep an ordinary array handle so aliases, returns and foreign calls
+    // observe the same payload as the per-element lowering.
+    fn lower_immutable_array_ref(self, s: &Stmt) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
+        match s.ty {
+            Some(ty) => {
+                if !name_eq_lit(lower_type_expr_array_elem_name(&(*ty)), "i64") {
+                    return self.lower_opt_expr_ref(&s.expr)
+                }
+            }
+            None => {}
+        }
+        match s.expr {
+            Some(rhs) => {
+                let base = lower_i64_array_literal_pool_base_ref(&(*rhs))
+                if base >= 0 {
+                    let n = count_expr_list_ref(&(*rhs).args)
+                    let pair = self.fresh_reg()
+                    var lo = pair.0
+                    var alloc = ir_alloc_array(pair.1, lo.aggregate_storage_bytes(n), n)
+                    alloc.fn_id = base
+                    alloc.imm_flags = IR_CONST_I64_ARRAY_FLAG
+                    lo = lo.emit(alloc)
+                    return (lo, pair.1)
+                }
+            }
+            None => {}
+        }
+        self.lower_opt_expr_ref(&s.expr)
+    }
+
     fn lower_let_stmt_ref(self, s: &Stmt, is_mut: bool) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
         let cl = self.lower_contest_let_ref(s)
         if cl.1 >= 0 { return cl }
@@ -39603,7 +39670,11 @@ impl Lowerer {
             }
             None => {}
         }
-        let pair = lhs_lo.lower_opt_expr_ref(&s.expr)
+        let pair = if IR_CONST_I64_ENABLED && !is_mut && LOWER_PACK_BYTE_HINT == 0 {
+            lhs_lo.lower_immutable_array_ref(s)
+        } else {
+            lhs_lo.lower_opt_expr_ref(&s.expr)
+        }
         LOWER_PACK_BYTE_HINT = 0
         var lo = pair.0
         lo.allow_direct_capturing_closure_literal = false
