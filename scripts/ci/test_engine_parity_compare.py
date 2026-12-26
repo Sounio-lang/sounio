@@ -89,5 +89,47 @@ class ParityComparison(unittest.TestCase):
             self.check("AGREE\ta\nAGREE\tb\n")
 
 
+class ParityWorker(unittest.TestCase):
+    """Exercise the actual nightly worker with independent compiler stubs."""
+
+    def verdict(self, mad, lean):
+        gate = Path(__file__).with_name("engine_parity_gate.sh").read_text()
+        worker = gate.split("<<'WORKER'\n", 1)[1].split("\nWORKER\n", 1)[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for engine, body in (("lean", lean), ("mad", mad)):
+                compiler = root / engine
+                compiler.write_text("#!/bin/bash\nout=${!#}\n" + body + "\n")
+                compiler.chmod(0o755)
+            result = subprocess.run(
+                ["bash", "-c", worker, "worker", "case.sio", str(root / "mad"),
+                 str(root / "lean"), tmp, "2"], capture_output=True, text=True,
+                check=True, timeout=12,
+            )
+            self.assertEqual(result.stderr.count("unbound variable"), 0)
+            return result.stdout
+
+    def test_worker_observations(self):
+        good = """printf '#!/bin/sh\\necho ok\\nexit 0\\n' >"$out" """
+        nonzero = good.replace("exit 0", "exit 1")
+        again = 'if [ -e "$0.seen" ]; then %s; else touch "$0.seen"; %s; fi'
+        for expected, left, right in (
+            ("AGREE", good, good),
+            ("AGREE", nonzero, nonzero),
+            ("DIVERGE", good, nonzero),
+            ("DIVERGE", good.replace("ok", "other"), good),
+            ("NONDETERMINISTIC", good, again % (nonzero, good)),
+            ("NONDETERMINISTIC", again % ("exit 1", good), good),
+            ("NONDETERMINISTIC", good, again % (good.replace("ok", "other"), good)),
+            ("TIMEOUT", good, "exit 124"),
+            ("TIMEOUT", again % ("exit 124", good), good),
+            ("LEAN-ONLY", good + "; exit 1", good),
+            ("MADAROS-ONLY", good, good.replace("exit 0", "exit 139")),
+            ("NEITHER", "exit 1", "exit 1"),
+        ):
+            with self.subTest(expected=expected, left=left, right=right):
+                self.assertEqual(self.verdict(left, right), expected + "\tcase.sio\n")
+
+
 if __name__ == "__main__":
     unittest.main()
