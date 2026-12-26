@@ -64,7 +64,7 @@ int main(int argc,char**argv){
   out<<pt<<' '<<pc<<' '<<i<<' '<<rty<<' '<<rc<<' '<<meas<<' '<<(!found)<<' '<<(found?static_cast<std::int64_t>(i):-1)<<' '<<nested<<' '<<(nested==0&&(n=="measure"||n=="measured"))<<'\n';
   p<<"    actual_query("<<a<<", "<<b<<", "<<input_conf<<")\n";
  };
- p<<"fn main() -> i64 with IO, Mut, Panic {\n    FN_COUNT = 0\n    SRC_LEN = 0\n    fn_lookup_index_reset()\n";
+ p<<"fn main() -> i64 with IO, Mut, Panic, Div {\n    FN_COUNT = 0\n    SRC_LEN = 0\n    fn_lookup_index_reset()\n";
  query("missing",0);add("duplicate",3,211,1);add("duplicate",2,990,0);add("unknown",0,321,0);
  for(auto n:{"duplicate","unknown","missing","dupli","duplicate_more","measure","measured"}){query(n,0);query(n,999);query(n,1000);}
  entries[0].conf=19;p<<"    FN_EFF_CONF[0 as usize] = 19\n";query("duplicate",0);
@@ -88,17 +88,17 @@ if(at>=0||prep>=0){
   else{
    execFileSync(oracle,[path.join(tmp,'main.sio'),path.join(tmp,'expected.txt')],{timeout:30000});
    const globals=['SRC','SRC_LEN','FN_NS','FN_NE','FN_IN_IMPL','FN_RET_TY','FN_EFF_CONF','FN_COUNT','FN_LOOKUP_HEAD','FN_LOOKUP_TAIL','FN_LOOKUP_NEXT','FN_LOOKUP_HASH','FN_LOOKUP_INDEXED'].map(n=>{const m=source.match(new RegExp('^var '+n+':.*$','m'));assert(m,n);return m[0]+'\n';}).join('');
-   const helpers=['sb','gl_name_hash','name_eq','src_match','fn_lookup_index_reset','fn_lookup_index_sync','fn_find','fn_find_free','ety_from_tnk'].map(n=>fn(source,n)+'\n').join('\n');
+   const helpers=['sb','gl_name_hash','span_name_eq','src_match','fn_find_lit','fn_lookup_index_reset','fn_lookup_index_sync','fn_find','fn_find_free','ety_from_tnk'].map(n=>fn(source,n)+'\n').join('\n');
    const main=fs.readFileSync(path.join(tmp,'main.sio'),'utf8'),expected=fs.readFileSync(path.join(tmp,'expected.txt'),'utf8'),darwin=process.platform==='darwin',compiler=path.resolve(process.argv[at+1]);
    function run(label,x,h=helpers){
-    const q=`fn actual_query(ns: i64, ne: i64, initial_conf: i64) with IO, Mut, Panic {\n    let ptns = ns\n    let ptne = ne\n    var param_ty: i64 = 77\n    var param_conf: i64 = initial_conf\n${x.parameter}\n    let rns = ns\n    let rne = ne\n    var rhs_ty: i64 = 77\n    var rhs_conf: i64 = 17\n    var bind_meas_conf: i64 = 94\n${x.rhs}\n    var fallback: i64 = 0\n    if ${x.rhsMiss} { fallback = 1 }\n    let ins = ns\n    let ine = ne\n${x.call}\n    let nns = ns\n    let nne = ne\n${x.nested}\n    var measure_fallback: i64 = 0\n    if ${x.measureGuard} { measure_fallback = 1 }\n    print_int(param_ty); print(" "); print_int(param_conf); print(" "); print_int(rfj); print(" "); print_int(rhs_ty); print(" "); print_int(rhs_conf); print(" "); print_int(bind_meas_conf); print(" "); print_int(fallback); print(" "); print_int(call_fi); print(" "); print_int(nested_conf); print(" "); print_int(measure_fallback); print("\\n")\n}\n`;
+    const q=`fn actual_query(ns: i64, ne: i64, initial_conf: i64) with IO, Mut, Panic, Div {\n    let ptns = ns\n    let ptne = ne\n    var param_ty: i64 = 77\n    var param_conf: i64 = initial_conf\n${x.parameter}\n    let rns = ns\n    let rne = ne\n    var rhs_ty: i64 = 77\n    var rhs_conf: i64 = 17\n    var bind_meas_conf: i64 = 94\n${x.rhs}\n    var fallback: i64 = 0\n    if ${x.rhsMiss} { fallback = 1 }\n    let ins = ns\n    let ine = ne\n${x.call}\n    let nns = ns\n    let nne = ne\n${x.nested}\n    var measure_fallback: i64 = 0\n    if ${x.measureGuard} { measure_fallback = 1 }\n    print_int(param_ty); print(" "); print_int(param_conf); print(" "); print_int(rfj); print(" "); print_int(rhs_ty); print(" "); print_int(rhs_conf); print(" "); print_int(bind_meas_conf); print(" "); print_int(fallback); print(" "); print_int(call_fi); print(" "); print_int(nested_conf); print(" "); print_int(measure_fallback); print("\\n")\n}\n`;
     const src=path.join(tmp,label+'.sio'),bin=path.join(tmp,label);fs.writeFileSync(src,globals+h+q+main);execFileSync(compiler,[src,bin,...(darwin?['--target','aarch64-macos']:[])],{stdio:'pipe',timeout:120000});fs.chmodSync(bin,0o755);if(darwin)execFileSync('codesign',['-s','-','-f',bin],{stdio:'pipe'});const r=spawnSync(bin,[],{encoding:'utf8',timeout:30000,maxBuffer:8*1024*1024});assert(!r.error,label+' unavailable: '+r.error);return r;
    }
    const good=run('actual',snippets);assert.equal(good.status,0,good.stderr);assert.equal(good.stdout,expected,'production Phase-B state differs from independent original C++23 oracle');
    const free={...snippets};for(const k of['parameter','rhs','call','nested'])free[k]=free[k].replaceAll('fn_find(','fn_find_free(');
    const missing={...snippets,rhs:snippets.rhs.replace('if rfj < 0 { rfj = FN_COUNT }','// sentinel conversion omitted')};
    const confidence={...snippets,rhs:snippets.rhs.replace('FN_EFF_CONF[rfj as usize]','1000'),nested:snippets.nested.replace('FN_EFF_CONF[nfj as usize]','1000')};
-   const exact='FN_LOOKUP_HASH[i as usize] == h && name_eq(FN_NS[i as usize], FN_NE[i as usize], ns, ne)';assert(helpers.includes(exact));
+   const exact='FN_LOOKUP_HASH[i as usize] == h && span_name_eq(FN_NS[i as usize], FN_NE[i as usize], ns, ne)';assert(helpers.includes(exact));
    const lostZero=helpers.replace(fn(source,'fn_find'),fn(source,'fn_find').replace(exact,exact+' && i > 0'));
    for(const[label,x,h]of[['free-preference',free,helpers],['missing-rhs-sentinel',missing,helpers],['fabricated-confidence',confidence,helpers],['lost-slot-zero',snippets,lostZero]]){const bad=run(label,x,h);assert(bad.status!==0||bad.stdout!==expected,'accepted faulty Phase-B variant '+label);}
    console.log('EPISTEMIC_PHASE_B_ACTUAL_CPP23_STATE_ORACLE_4_MUTANTS_PASS platform='+process.platform);
