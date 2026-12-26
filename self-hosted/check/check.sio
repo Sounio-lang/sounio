@@ -2110,7 +2110,10 @@ fn op2_field(c: *mut Checker, v: &Expr, test: bool) -> i64 with Mut, Panic, Div,
             op2_word(j + 1)
             op2_word(slot)
             op2_name((*v).name)
-            if !test { op2_word(k); return k }
+            if !test {
+                op2_word(k)
+                return k
+            }
             // The copy has the same guard values, but a different lifetime.
             var src = k
             if src == 0 { src = 1 }
@@ -2127,7 +2130,16 @@ fn op2_payload(c: *mut Checker, v: &Expr) -> i64 with Mut, Panic, Div, Alloc, IO
     if (*v).kind != ExprKind::ExprIdent { return op2_field(c, v, false) }
     let n = (*v).name
     if op2_find(n) != 0 || ast_global_decl_count(n) != 1 || !ast_is_global_const_name(n) { return 0 - 1 }
-    if type_env_lookup(&(*c).env, n).kind != TypeKind::TyI64 { return 0 - 1 }
+    // Read the declaration recorded by the parser, including inferred
+    // integer literals. The caller's environment may shadow this global.
+    let h = ast_name_hash(n)
+    var i = 0
+    while i < GLOBAL_CONST_NAME_COUNT {
+        if GLOBAL_CONST_NAME_HASHES[i as usize] == h { break }
+        i = i + 1
+    }
+    if i == GLOBAL_CONST_NAME_COUNT { return 0 - 1 }
+    if GLOBAL_CONST_WORD_TYPE[i as usize] != ast_name_hash(make_name("i64")) { return 0 - 1 }
     op2_word(9)
     op2_name(n)
     return 9
@@ -2187,7 +2199,12 @@ fn op2_exit(c: *mut Checker, e: &Expr, early: bool, hit: bool) -> bool with Mut,
         }
     }
     if hit { op2_word(1) } else { op2_word(0) }
-    if escapes { OP2.bad = true; op2_word(1) } else { op2_word(0) }
+    if escapes {
+        OP2.bad = true
+        op2_word(1)
+    } else {
+        op2_word(0)
+    }
     return true
 }
 
@@ -2208,6 +2225,12 @@ fn op2_arm(c: *mut Checker, b: &Block, early: bool, hit: bool) -> bool with Mut,
 // In a sequence of field == 0 tests exactly the first test of each
 // distinct (value source, field) pair can win. Setting all tested fields to one reaches default.
 fn op2_branch(c: *mut Checker, e: &Expr, early: bool) -> bool with Mut, Panic, Div, Alloc, IO {
+    if !early && (*e).kind == ExprKind::ExprReturn {
+        match (*e).left {
+            None => return false,
+            Some(v) => return op2_branch(c, &(*v), false),
+        }
+    }
     if (*e).kind != ExprKind::ExprIf {
         op2_word(0)
         return !early && op2_exit(c, e, false, true)

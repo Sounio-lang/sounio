@@ -10,7 +10,7 @@ HERE = Path(__file__).resolve().parent
 COMPILER = Path(os.environ["SOUC_BIN"]).resolve()
 
 
-def check(path, bad, wire=None, route="--check", emit=True):
+def check(path, bad, wire=None, route="--check", emit=True, require_packet=False):
     cmd = [COMPILER, route, path]
     if emit:
         cmd.append("--emit-e426-returns")
@@ -26,8 +26,13 @@ def check(path, bad, wire=None, route="--check", emit=True):
         if f" at {start}..{end}:" not in log or "through an optional result" not in log:
             raise RuntimeError(log)
     expected = [] if wire is None else ["E426OP2 " + " ".join(map(str, wire))]
+    if require_packet:
+        if len(packets) != 1 or not re.fullmatch(r"E426OP2( [0-9]+)+", packets[0]):
+            raise RuntimeError(log)
+    elif packets != expected:
+        raise RuntimeError(f"{cmd} expected packets={expected}\n{log}")
     if (result.returncode != int(bad) or errors != (["E091"] if bad else [])
-            or packets != expected or (not bad and "check: OK" not in log)):
+            or (not bad and "check: OK" not in log)):
         raise RuntimeError(f"{cmd} expected escape={bad}, packets={expected}\n{log}")
 
 
@@ -70,6 +75,20 @@ def main():
         ]:
             path.write_text(src.replace(old, new))
             check(path, False)
+
+        # None as the expected wire means no packet. For these additional
+        # spellings we require a packet but have no frozen Lean vector.
+        branch = "if p1.flag == 0 { Some(&p1.value) } else { None }"
+        prefix, rest = src.split("    if p2.flag")
+        _, suffix = rest.split("    return None")
+        for text in (
+            src.replace("a2", "FALLBACK"),
+            src.replace("FALLBACK: i64", "FALLBACK"),
+            prefix + "    " + branch + suffix,
+            prefix + "    return " + branch + suffix,
+        ):
+            path.write_text(text)
+            check(path, True, require_packet=True)
 
         # A later bad client must still be diagnosed after the first error.
         client = src[src.index("fn client"):src.index("pub fn main")]
