@@ -42,6 +42,8 @@ for robust_input in bin/souc bin/madaros bin/madaros-linux-x86_64.gz bin/madaros
     expect "$(classify_pr "$robust_input")" lean true
 done
 expect "$(classify_pr self-hosted/check/robust_precision.sio)" compiler true
+expect "$(classify_pr scripts/ci/filtration_prefix_gate.sh)" compiler true
+expect "$(classify_pr scripts/ci/filtration_prefix_gate.sh)" lean true
 
 lean="$(classify_pr formal/lean4/SounioGradedModal.lean)"
 expect "$lean" lean true

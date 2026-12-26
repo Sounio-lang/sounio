@@ -14,6 +14,7 @@ export SOUNIO_STDLIB_PATH="$PWD/stdlib" LC_ALL=C LEAN_PATH="$tmp"
 lean4() { (cd formal && "${LEAN_BIN:-lean}" "$@"); }
 version=$(sed 's/.*:v//' formal/lean-toolchain)
 lean4 --version
+bash scripts/ci/filtration_prefix_gate.sh --proof
 "$SOUC_BIN" --version
 sha256sum self-hosted/check/robust_precision.sio formal/RobustMany.lean tests/compiler/robust_many/*.sio
 [[ $(lean4 --version) == "Lean (version $version,"* ]]
