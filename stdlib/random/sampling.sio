@@ -3,30 +3,39 @@
 // Functions for sampling from collections, shuffling, and PK/PD variability.
 //
 // Features:
-// - sample: Random selection from arrays
-// - sample_weighted: Weighted random selection
-// - shuffle: Random permutation
-// - resample: Bootstrap resampling
-// - pk_variability: PK parameter variability (IIV, IOV)
+// - sample_index, sample_one_f64, sample_one_i64: uniform selection
+// - sample_weighted_index: selection with weights
+// - smp_shuffle_f64, shuffle_i64: random permutation, in place
+// - resample_f64: bootstrap resampling
+// - generate_individual_pk, generate_population: PK parameters with
+//   inter-individual variability (IIV)
+// - add_proportional_error, add_additive_error, add_combined_error: residual
+//   error
+//
+// Every function takes the generator and returns it, advanced, as the first
+// element of the result. The generator is the PcgState of random::pcg64_core, the
+// same type that random::distributions uses.
 //
 // References:
 // - Knuth (1997): "The Art of Computer Programming, Vol. 2"
 // - Lavielle (2014): "Mixed Effects Models for the Population Approach"
 
 // ============================================================================
-// RNG (inline from rng.d for self-contained module)
+// GENERATOR (PCG64, shared with random::distributions and random::rng)
 // ============================================================================
 
-// R.2.8 Phase D — SmpPcg64 unified via type alias over canonical PcgState.
 use stdlib::random::pcg64_core::{
-    PcgState, pcg_u_lt, pcg_u128_add, pcg_umod, pcg_step, pcg_next_f64, pcg_next_f64_nonzero,
+    PcgState, pcg_u128_add, pcg_step, pcg_bounded, pcg_next_f64, pcg_next_f64_nonzero,
 }
 
+// Earlier name of PcgState, kept because older probes import it. Write PcgState in
+// signatures: outside this module the checker takes SmpPcg64 for a different type
+// (E008, E009), and lean_single refuses a function that returns it.
 type SmpPcg64 = PcgState
 
 // ─── PCG64-XSL-RR-128/64 step + canonical seeding (matches pcg-cpp) ───────
 
-fn smp_pcg64_new(seed: i64) -> SmpPcg64 {
+pub fn smp_pcg64_new(seed: i64) -> PcgState {
     let inc_hi: i64 = 6364136223846793005
     let inc_lo: i64 = 1442695040888963407
     let s0 = PcgState { state_hi: 0, state_lo: 0, inc_hi: inc_hi, inc_lo: inc_lo }
@@ -38,27 +47,12 @@ fn smp_pcg64_new(seed: i64) -> SmpPcg64 {
     return r2.0
 }
 
-fn smp_pcg64_next_i64(rng: SmpPcg64) -> (SmpPcg64, i64) { return pcg_step(rng) }
+pub fn smp_pcg64_next_i64(rng: PcgState) -> (PcgState, i64) { return pcg_step(rng) }
 
-fn smp_pcg64_next_f64(rng: SmpPcg64) -> (SmpPcg64, f64) { return pcg_next_f64(rng) }
+pub fn smp_pcg64_next_f64(rng: PcgState) -> (PcgState, f64) { return pcg_next_f64(rng) }
 
-// Generate integer in [0, n) with unbiased rejection-modulo.
-fn smp_pcg64_bounded(rng: SmpPcg64, n: i64) -> (SmpPcg64, i64) {
-    if n <= 0 { return (rng, 0) }
-    let neg_n = 0 - n
-    let threshold = pcg_umod(neg_n, n)
-    var current = rng
-    var attempts: i64 = 0
-    while attempts < 100 {
-        let r = pcg_step(current)
-        current = r.0
-        if !pcg_u_lt(r.1, threshold) {
-            return (current, pcg_umod(r.1, n))
-        }
-        attempts = attempts + 1
-    }
-    return (current, 0)
-}
+// Unbiased integer in [0, n); 0 without drawing when n <= 0.
+pub fn smp_pcg64_bounded(rng: PcgState, n: i64) -> (PcgState, i64) { return pcg_bounded(rng, n) }
 
 // ============================================================================
 // NORMAL DISTRIBUTION (for variability)
@@ -73,11 +67,11 @@ extern "C" {
 
 fn smp_pi() -> f64 { 3.14159265358979323846 }
 
-fn smp_pcg64_next_f64_nonzero(rng: SmpPcg64) -> (SmpPcg64, f64) {
+pub fn smp_pcg64_next_f64_nonzero(rng: PcgState) -> (PcgState, f64) {
     return pcg_next_f64_nonzero(rng)
 }
 
-fn sample_normal(mean: f64, std: f64, rng: SmpPcg64) -> (SmpPcg64, f64) {
+pub fn sample_normal(mean: f64, std: f64, rng: PcgState) -> (PcgState, f64) {
     let r1 = smp_pcg64_next_f64_nonzero(rng)
     let r2 = smp_pcg64_next_f64(r1.0)
 
@@ -91,21 +85,23 @@ fn sample_normal(mean: f64, std: f64, rng: SmpPcg64) -> (SmpPcg64, f64) {
 // BASIC SAMPLING
 // ============================================================================
 
-// Sample a single random index from [0, n)
-fn sample_index(n: i64, rng: SmpPcg64) -> (SmpPcg64, i64) {
+// Sample a single random index from [0, n); 0 without drawing when n <= 0
+pub fn sample_index(n: i64, rng: PcgState) -> (PcgState, i64) {
     return smp_pcg64_bounded(rng, n)
 }
 
-// Sample a single element from an f64 array
-fn sample_one_f64(arr: [f64], rng: SmpPcg64) -> (SmpPcg64, f64) {
+// Sample a single element from an f64 array; 0.0 without drawing when it is empty
+pub fn sample_one_f64(arr: [f64], rng: PcgState) -> (PcgState, f64) {
     let n = arr.len() as i64
+    if n == 0 { return (rng, 0.0) }
     let idx_result = smp_pcg64_bounded(rng, n)
     return (idx_result.0, arr[idx_result.1 as usize])
 }
 
-// Sample a single element from an i64 array
-fn sample_one_i64(arr: [i64], rng: SmpPcg64) -> (SmpPcg64, i64) {
+// Sample a single element from an i64 array; 0 without drawing when it is empty
+pub fn sample_one_i64(arr: [i64], rng: PcgState) -> (PcgState, i64) {
     let n = arr.len() as i64
+    if n == 0 { return (rng, 0) }
     let idx_result = smp_pcg64_bounded(rng, n)
     return (idx_result.0, arr[idx_result.1 as usize])
 }
@@ -114,14 +110,30 @@ fn sample_one_i64(arr: [i64], rng: SmpPcg64) -> (SmpPcg64, i64) {
 // WEIGHTED SAMPLING
 // ============================================================================
 
-// Sample index with weights (weights don't need to sum to 1)
-fn sample_weighted_index(weights: [f64], rng: SmpPcg64) -> (SmpPcg64, i64) {
+// Sample index with weights, which need not sum to 1 but have to be finite and not
+// negative: they are not checked. If all of them are 0 the result is the last
+// index, and for an empty array it is -1.
+pub fn sample_weighted_index(weights: [f64], rng: PcgState) -> (PcgState, i64) {
     // Compute total weight
     var total = 0.0
+    var largest = 0.0
     var i: usize = 0
     while i < weights.len() {
         total = total + weights[i]
+        if weights[i] > largest { largest = weights[i] }
         i = i + 1
+    }
+
+    // Where the total overflows, use the weights relative to the largest one
+    var unit = 1.0
+    if total > 1.7976931348623157e308 {
+        unit = largest
+        total = 0.0
+        i = 0
+        while i < weights.len() {
+            total = total + weights[i] / unit
+            i = i + 1
+        }
     }
 
     // Sample uniform [0, total)
@@ -132,7 +144,7 @@ fn sample_weighted_index(weights: [f64], rng: SmpPcg64) -> (SmpPcg64, i64) {
     var cumsum = 0.0
     i = 0
     while i < weights.len() {
-        cumsum = cumsum + weights[i]
+        cumsum = cumsum + weights[i] / unit
         if cumsum > threshold {
             return (u_result.0, i as i64)
         }
@@ -147,8 +159,9 @@ fn sample_weighted_index(weights: [f64], rng: SmpPcg64) -> (SmpPcg64, i64) {
 // SHUFFLING (Fisher-Yates)
 // ============================================================================
 
-// Shuffle an array in place using Fisher-Yates
-fn smp_shuffle_f64(arr: [f64], rng: SmpPcg64) -> (SmpPcg64, [f64]) {
+// Shuffle an f64 array in place using Fisher-Yates. The returned array is `arr`
+// itself, not a copy, so the caller's array holds the new order as well.
+pub fn smp_shuffle_f64(arr: [f64], rng: PcgState) -> (PcgState, [f64]) with Mut {
     var result = arr
     var current_rng = rng
     var i = result.len()
@@ -168,8 +181,8 @@ fn smp_shuffle_f64(arr: [f64], rng: SmpPcg64) -> (SmpPcg64, [f64]) {
     return (current_rng, result)
 }
 
-// Shuffle an i64 array
-fn shuffle_i64(arr: [i64], rng: SmpPcg64) -> (SmpPcg64, [i64]) {
+// Shuffle an i64 array in place, as smp_shuffle_f64 does
+pub fn shuffle_i64(arr: [i64], rng: PcgState) -> (PcgState, [i64]) with Mut {
     var result = arr
     var current_rng = rng
     var i = result.len()
@@ -192,11 +205,13 @@ fn shuffle_i64(arr: [i64], rng: SmpPcg64) -> (SmpPcg64, [i64]) {
 // RESAMPLING (BOOTSTRAP)
 // ============================================================================
 
-// Bootstrap resample: sample n items with replacement
-fn resample_f64(arr: [f64], n: i64, rng: SmpPcg64) -> (SmpPcg64, [f64]) {
+// Bootstrap resample: sample n items with replacement. An empty array has nothing
+// to draw from, so its resample is empty whatever n is.
+pub fn resample_f64(arr: [f64], n: i64, rng: PcgState) -> (PcgState, [f64]) {
     var result: [f64] = []
     var current_rng = rng
     let arr_len = arr.len() as i64
+    if arr_len == 0 { return (rng, result) }
 
     var i: i64 = 0
     while i < n {
@@ -213,14 +228,17 @@ fn resample_f64(arr: [f64], n: i64, rng: SmpPcg64) -> (SmpPcg64, [f64]) {
 // PK/PD VARIABILITY
 // ============================================================================
 
-// Inter-Individual Variability (IIV) parameters
-struct IIV {
-    omega_cl: f64,   // CV for clearance
-    omega_vc: f64,   // CV for central volume
-    omega_ka: f64,   // CV for absorption rate
+// Inter-Individual Variability (IIV) parameters. Each omega is the standard
+// deviation of the logarithm of the parameter between subjects. The coefficient of
+// variation of the parameter itself is sqrt(exp(omega^2) - 1): 30.7% for 0.3 and
+// 53.3% for 0.5.
+pub struct IIV {
+    pub omega_cl: f64,   // clearance
+    pub omega_vc: f64,   // central volume
+    pub omega_ka: f64,   // absorption rate
 }
 
-fn iiv_new(omega_cl: f64, omega_vc: f64, omega_ka: f64) -> IIV {
+pub fn iiv_new(omega_cl: f64, omega_vc: f64, omega_ka: f64) -> IIV {
     IIV {
         omega_cl: omega_cl,
         omega_vc: omega_vc,
@@ -228,8 +246,8 @@ fn iiv_new(omega_cl: f64, omega_vc: f64, omega_ka: f64) -> IIV {
     }
 }
 
-fn iiv_typical() -> IIV {
-    // Typical PK variability (30% CV)
+pub fn iiv_typical() -> IIV {
+    // Typical PK variability: CV about 31% for CL and Vc, 53% for ka
     IIV {
         omega_cl: 0.3,
         omega_vc: 0.3,
@@ -238,16 +256,16 @@ fn iiv_typical() -> IIV {
 }
 
 // Generate individual PK parameters with IIV
-struct IndividualPK {
-    cl: f64,   // Individual clearance
-    vc: f64,   // Individual central volume
-    ka: f64,   // Individual absorption rate constant
+pub struct IndividualPK {
+    pub cl: f64,   // Individual clearance
+    pub vc: f64,   // Individual central volume
+    pub ka: f64,   // Individual absorption rate constant
 }
 
-fn generate_individual_pk(
+pub fn generate_individual_pk(
     pop_cl: f64, pop_vc: f64, pop_ka: f64,
-    iiv: IIV, rng: SmpPcg64
-) -> (SmpPcg64, IndividualPK) {
+    iiv: IIV, rng: PcgState
+) -> (PcgState, IndividualPK) {
     // Sample eta values (random effects)
     let eta_cl_result = sample_normal(0.0, iiv.omega_cl, rng)
     let eta_vc_result = sample_normal(0.0, iiv.omega_vc, eta_cl_result.0)
@@ -264,10 +282,10 @@ fn generate_individual_pk(
 }
 
 // Generate a virtual population
-fn generate_population(
+pub fn generate_population(
     pop_cl: f64, pop_vc: f64, pop_ka: f64,
-    iiv: IIV, n_subjects: i64, rng: SmpPcg64
-) -> (SmpPcg64, [IndividualPK]) {
+    iiv: IIV, n_subjects: i64, rng: PcgState
+) -> (PcgState, [IndividualPK]) {
     var population: [IndividualPK] = []
     var current_rng = rng
 
@@ -287,19 +305,19 @@ fn generate_population(
 // ============================================================================
 
 // Add proportional residual error
-fn add_proportional_error(value: f64, sigma: f64, rng: SmpPcg64) -> (SmpPcg64, f64) {
+pub fn add_proportional_error(value: f64, sigma: f64, rng: PcgState) -> (PcgState, f64) {
     let eps_result = sample_normal(0.0, sigma, rng)
     return (eps_result.0, value * (1.0 + eps_result.1))
 }
 
 // Add additive residual error
-fn add_additive_error(value: f64, sigma: f64, rng: SmpPcg64) -> (SmpPcg64, f64) {
+pub fn add_additive_error(value: f64, sigma: f64, rng: PcgState) -> (PcgState, f64) {
     let eps_result = sample_normal(0.0, sigma, rng)
     return (eps_result.0, value + eps_result.1)
 }
 
 // Add combined (additive + proportional) residual error
-fn add_combined_error(value: f64, sigma_add: f64, sigma_prop: f64, rng: SmpPcg64) -> (SmpPcg64, f64) {
+pub fn add_combined_error(value: f64, sigma_add: f64, sigma_prop: f64, rng: PcgState) -> (PcgState, f64) {
     let eps1_result = sample_normal(0.0, sigma_add, rng)
     let eps2_result = sample_normal(0.0, sigma_prop, eps1_result.0)
     return (eps2_result.0, value * (1.0 + eps2_result.1) + eps1_result.1)

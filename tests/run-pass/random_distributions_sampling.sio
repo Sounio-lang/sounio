@@ -1,0 +1,486 @@
+//@ run-pass
+//@ expect-stdout-contains: RANDOM_DISTRIBUTIONS_SAMPLING_PASS
+// Draws from every distribution in stdlib/random/distributions.sio, seed 42.
+//
+//   first draws  against a Python implementation of the published algorithms
+//                (Box-Muller, Marsaglia-Tsang, Knuth) on the raw stream of
+//                numpy.random.PCG64 2.5.3 with the same state
+//   all draws    the sum of 5000 draws and the raw output that follows them,
+//                against the same implementation
+//   moments      5000 draws against the module's own mean and variance
+//                functions, within five standard errors
+// The seed is fixed, so the result is the same on every run.
+
+use random::pcg64_core::{PcgState}
+use random::distributions::{
+    dst_pcg64_new, dst_pcg64_next_i64, dst_pcg64_next_f64, dst_pcg64_next_f64_nonzero,
+    uniform_new, uniform_standard, uniform_sample, uniform_mean, uniform_variance,
+    normal_new, normal_standard, normal_sample, normal_mean, normal_variance, normal_pdf,
+    lognormal_new, lognormal_from_mean_std, lognormal_sample, lognormal_mean,
+    lognormal_variance,
+    exponential_new, exponential_from_mean, exponential_sample, exponential_mean,
+    exponential_variance,
+    gamma_new, gamma_with_scale, gamma_sample, gamma_mean, gamma_variance,
+    beta_new, beta_uniform, beta_jeffreys, beta_sample, beta_mean, beta_variance,
+    poisson_new, poisson_sample, poisson_mean, poisson_variance,
+    bernoulli_new, bernoulli_sample,
+}
+
+fn draws() -> i64 { 5000 }
+
+fn fabs(x: f64) -> f64 { if x < 0.0 { 0.0 - x } else { x } }
+
+fn check_true(tag: i64, ok: bool) -> i64 with IO {
+    if ok { return 0 }
+    print("FAIL ")
+    print(tag)
+    print("\n")
+    return 1
+}
+
+// Relative agreement to 1e-12: the libm of the reference may round the last
+// digit differently. NaN fails.
+fn check_near(tag: i64, got: f64, want: f64) -> i64 with IO {
+    if fabs(got - want) <= 1.0e-12 * fabs(want) { return 0 }
+    print("FAIL ")
+    print(tag)
+    print(": got ")
+    print_f64(got)
+    print(" want ")
+    print_f64(want)
+    print("\n")
+    return 1
+}
+
+// `s1` is the sum of (x - mean) over the draws. The next raw output shows how many
+// uniforms they took.
+fn check_stream(tag: i64, s1: f64, want: f64, rng: PcgState, raw: i64) -> i64 with IO {
+    if fabs(s1 - want) <= 1.0e-8 && dst_pcg64_next_i64(rng).1 == raw { return 0 }
+    print("FAIL ")
+    print(tag)
+    print(": the sum of the draws is off by ")
+    print_f64(s1 - want)
+    print(" or they took another number of uniforms\n")
+    return 1
+}
+
+// `s1` and `s2` are the sums of (x - mean) and (x - mean)^2 over the draws.
+// The variance of a sample variance is (kurtosis - 1) * variance^2 / n.
+fn check_moments(tag: i64, s1: f64, s2: f64, variance: f64, kurtosis: f64) -> i64
+    with IO, Div
+{
+    let n = draws() as f64
+    let shift = s1 / n
+    let spread = s2 / n - shift * shift
+    let se_mean = sqrt(variance / n)
+    let se_variance = variance * sqrt((kurtosis - 1.0) / n)
+    if fabs(shift) <= 5.0 * se_mean && fabs(spread - variance) <= 5.0 * se_variance {
+        return 0
+    }
+    print("FAIL ")
+    print(tag)
+    print(": mean off by ")
+    print_f64(shift / se_mean)
+    print(" standard errors, variance by ")
+    print_f64((spread - variance) / se_variance)
+    print("\n")
+    return 1
+}
+
+fn test_generator() -> i64 with IO {
+    let a = dst_pcg64_next_i64(dst_pcg64_new(42))
+    let b = dst_pcg64_next_i64(a.0)
+    var fails: i64 = 0
+    fails = fails + check_true(100, a.1 == 2915081201720324186)
+    fails = fails + check_true(101, b.1 == -4912986631573555899)
+    let f = dst_pcg64_next_f64(dst_pcg64_new(42))
+    let g = dst_pcg64_next_f64_nonzero(dst_pcg64_new(42))
+    fails = fails + check_true(102, f.1 == g.1)
+
+    // From this state PCG64 returns 0, which has no logarithm: it is skipped.
+    let zero = PcgState {
+        state_hi: -2619088902524473412, state_lo: -987678123603872899,
+        inc_hi: 6364136223846793005, inc_lo: 1442695040888963407,
+    }
+    let none = dst_pcg64_next_f64(zero)
+    let next = dst_pcg64_next_f64(none.0)
+    fails = fails + check_true(110, none.1 == 0.0)
+    fails = fails + check_true(111, dst_pcg64_next_f64_nonzero(zero).1 == next.1)
+    let x = exponential_sample(exponential_new(1.0), zero)
+    fails = fails + check_near(112, x.1, 0.0 - log(next.1))
+    return fails
+}
+
+fn test_uniform() -> i64 with IO, Mut, Div {
+    let d = uniform_new(2.0, 8.0)
+    let m = uniform_mean(d)
+    var fails: i64 = 0
+    var g = dst_pcg64_new(42)
+    var s1 = 0.0
+    var s2 = 0.0
+    var inside = true
+    var i: i64 = 0
+    while i < draws() {
+        let r = uniform_sample(d, g)
+        g = r.0
+        if i == 0 { fails = fails + check_near(200, r.1, 2.948161211563049) }
+        if i == 1 { fails = fails + check_near(201, r.1, 6.401998766196712) }
+        if r.1 < 2.0 || r.1 >= 8.0 { inside = false }
+        s1 = s1 + (r.1 - m)
+        s2 = s2 + (r.1 - m) * (r.1 - m)
+        i = i + 1
+    }
+    fails = fails + check_true(202, inside)
+    fails = fails + check_stream(203, s1, -189.90128478905973, g, -3222718777975632705)
+    fails = fails + check_moments(204, s1, s2, uniform_variance(d), 1.8)
+    fails = fails + check_true(210, uniform_mean(uniform_standard()) == 0.5)
+    fails = fails + check_near(211, uniform_variance(uniform_standard()), 1.0 / 12.0)
+    return fails
+}
+
+fn test_normal() -> i64 with IO, Mut, Div {
+    let d = normal_new(5.0, 2.0)
+    let m = normal_mean(d)
+    var fails: i64 = 0
+    var g = dst_pcg64_new(42)
+    var s1 = 0.0
+    var s2 = 0.0
+    var i: i64 = 0
+    while i < draws() {
+        let r = normal_sample(d, g)
+        g = r.0
+        if i == 0 { fails = fails + check_near(300, r.1, 4.606414064056235) }
+        if i == 1 { fails = fails + check_near(301, r.1, 4.974743289733548) }
+        s1 = s1 + (r.1 - m)
+        s2 = s2 + (r.1 - m) * (r.1 - m)
+        i = i + 1
+    }
+    fails = fails + check_stream(302, s1, 167.24406664660927, g, -5742047377686841847)
+    fails = fails + check_moments(303, s1, s2, normal_variance(d), 3.0)
+
+    fails = fails + check_near(310, normal_pdf(d, 5.0), 0.19947114020071635)
+    fails = fails + check_near(311, normal_pdf(d, 7.0), 0.12098536225957168)
+    fails = fails + check_near(312, normal_pdf(d, 1.0), 0.02699548325659403)
+    let z = normal_standard()
+    fails = fails + check_true(313, normal_mean(z) == 0.0 && normal_variance(z) == 1.0)
+    return fails
+}
+
+fn test_lognormal() -> i64 with IO, Mut, Div {
+    let d = lognormal_new(0.5, 0.4)
+    let m = lognormal_mean(d)
+    var fails: i64 = 0
+    var g = dst_pcg64_new(42)
+    var s1 = 0.0
+    var s2 = 0.0
+    var i: i64 = 0
+    while i < draws() {
+        let r = lognormal_sample(d, g)
+        g = r.0
+        if i == 0 { fails = fails + check_near(400, r.1, 1.5239152002126526) }
+        if i == 1 { fails = fails + check_near(401, r.1, 1.6404140146711768) }
+        s1 = s1 + (r.1 - m)
+        s2 = s2 + (r.1 - m) * (r.1 - m)
+        i = i + 1
+    }
+    // kurtosis = e^(4 s^2) + 2 e^(3 s^2) + 3 e^(2 s^2) - 3 with s^2 = 0.16
+    fails = fails + check_stream(402, s1, 70.01199585729405, g, -5742047377686841847)
+    fails = fails + check_moments(403, s1, s2, lognormal_variance(d), 6.260013)
+
+    let from = lognormal_from_mean_std(10.0, 3.0)
+    fails = fails + check_near(410, lognormal_mean(from), 10.0)
+    fails = fails + check_near(411, lognormal_variance(from), 9.0)
+    fails = fails + check_true(412, from.sigma > 0.0)
+    return fails
+}
+
+fn test_exponential() -> i64 with IO, Mut, Div {
+    let d = exponential_new(0.5)
+    let m = exponential_mean(d)
+    var fails: i64 = 0
+    var g = dst_pcg64_new(42)
+    var s1 = 0.0
+    var s2 = 0.0
+    var i: i64 = 0
+    while i < draws() {
+        let r = exponential_sample(d, g)
+        g = r.0
+        if i == 0 { fails = fails + check_near(500, r.1, 3.6899804120427544) }
+        if i == 1 { fails = fails + check_near(501, r.1, 0.6194015328125226) }
+        s1 = s1 + (r.1 - m)
+        s2 = s2 + (r.1 - m) * (r.1 - m)
+        i = i + 1
+    }
+    fails = fails + check_stream(502, s1, 281.80087334964423, g, -3222718777975632705)
+    fails = fails + check_moments(503, s1, s2, exponential_variance(d), 9.0)
+    fails = fails + check_near(510, exponential_mean(exponential_from_mean(2.5)), 2.5)
+    return fails
+}
+
+fn gamma_case(
+    tag: i64, shape: f64, rate: f64,
+    first: f64, second: f64, sum: f64, raw: i64
+) -> i64 with IO, Mut, Div, Panic {
+    let d = gamma_new(shape, rate)
+    let m = gamma_mean(d)
+    var fails: i64 = 0
+    var g = dst_pcg64_new(42)
+    var s1 = 0.0
+    var s2 = 0.0
+    var i: i64 = 0
+    while i < draws() {
+        let r = gamma_sample(d, g)
+        g = r.0
+        if i == 0 { fails = fails + check_near(tag, r.1, first) }
+        if i == 1 { fails = fails + check_near(tag + 1, r.1, second) }
+        s1 = s1 + (r.1 - m)
+        s2 = s2 + (r.1 - m) * (r.1 - m)
+        i = i + 1
+    }
+    fails = fails + check_stream(tag + 2, s1, sum, g, raw)
+    return fails + check_moments(tag + 3, s1, s2, gamma_variance(d), 3.0 + 6.0 / shape)
+}
+
+fn test_gamma() -> i64 with IO, Mut, Div, Panic {
+    var fails: i64 = 0
+    fails = fails + gamma_case(
+        600, 2.0, 3.0,
+        0.47509951645222026, 0.29800653865831245, -25.683173386643787, 4592933621716364151)
+    fails = fails + gamma_case(
+        610, 1.0, 1.0,
+        0.5185493296558188, 0.23217746216643512, 51.1974543469206, -1558830976008176223)
+    // Below shape 1 the sampler takes the U^(1/shape) route.
+    fails = fails + gamma_case(
+        620, 0.5, 2.0,
+        0.27012658468602585, 0.07616996556100704, 27.270886542398678, 1573925422408556769)
+    let scaled = gamma_with_scale(2.0, 0.5)
+    fails = fails + check_near(630, gamma_mean(scaled), 1.0)
+    fails = fails + check_near(631, gamma_variance(scaled), 0.5)
+    return fails
+}
+
+fn beta_case(
+    tag: i64, alpha: f64, beta: f64,
+    first: f64, second: f64, sum: f64, raw: i64
+) -> i64 with IO, Mut, Div, Panic {
+    let d = beta_new(alpha, beta)
+    let m = beta_mean(d)
+    var fails: i64 = 0
+    var g = dst_pcg64_new(42)
+    var s1 = 0.0
+    var s2 = 0.0
+    var outside: i64 = 0
+    var i: i64 = 0
+    while i < draws() {
+        let r = beta_sample(d, g)
+        g = r.0
+        if i == 0 { fails = fails + check_near(tag, r.1, first) }
+        if i == 1 { fails = fails + check_near(tag + 1, r.1, second) }
+        if !(r.1 >= 0.0 && r.1 <= 1.0) { outside = outside + 1 }
+        s1 = s1 + (r.1 - m)
+        s2 = s2 + (r.1 - m) * (r.1 - m)
+        i = i + 1
+    }
+    fails = fails + check_true(tag + 2, outside == 0)
+    fails = fails + check_stream(tag + 3, s1, sum, g, raw)
+    let ab = alpha + beta
+    let p = alpha * beta * (ab + 2.0)
+    let excess = 6.0 * ((alpha - beta) * (alpha - beta) * (ab + 1.0) - p) / (p * (ab + 3.0))
+    return fails + check_moments(tag + 4, s1, s2, beta_variance(d), 3.0 + excess)
+}
+
+fn test_beta() -> i64 with IO, Mut, Div, Panic {
+    var fails: i64 = 0
+    fails = fails + beta_case(
+        700, 2.0, 5.0,
+        0.30373586335529296, 0.046486158618970805, -2.654659841950785, 219293087961066858)
+    fails = fails + beta_case(
+        710, 0.5, 0.5,
+        0.780044111017939, 0.9999206963325047, 36.19708111783161, 7192663311473648672)
+    // Here both gamma draws underflow to 0 in about one draw in four.
+    fails = fails + beta_case(
+        720, 0.001, 0.001,
+        1.0, 2.795584868796018e-151, 9.547778734068535, -4393997431438534926)
+    // Here lean_single loses one of them more often, because its exp ends at e^-500.
+    fails = fails + beta_case(
+        730, 0.002, 0.0005,
+        1.0, 1.0, 4.717854687824921, -4393997431438534926)
+    let u = beta_uniform()
+    let j = beta_jeffreys()
+    fails = fails + check_true(740, u.alpha == 1.0 && u.beta == 1.0)
+    fails = fails + check_true(741, j.alpha == 0.5 && j.beta == 0.5)
+    // Parameters are not checked. Shapes of 0 give NaN, and the program goes on.
+    let bad = beta_sample(beta_new(0.0, 0.0), dst_pcg64_new(42))
+    fails = fails + check_true(742, !(bad.1 >= 0.0) && !(bad.1 < 0.0))
+    return fails
+}
+
+// Shapes so small that the logarithm of a Gamma draw overflows as well. A draw is
+// then 0 or 1, and 1 with probability alpha / (alpha + beta), here 1/4.
+fn test_beta_tiny_shapes() -> i64 with IO, Mut, Div, Panic {
+    let tiny = 1.0e-200 * 1.0e-110
+    let d = beta_new(tiny, 3.0 * tiny)
+    var g = dst_pcg64_new(42)
+    var ones: i64 = 0
+    var zeros: i64 = 0
+    var i: i64 = 0
+    while i < draws() {
+        let r = beta_sample(d, g)
+        g = r.0
+        if r.1 == 1.0 { ones = ones + 1 }
+        if r.1 == 0.0 { zeros = zeros + 1 }
+        i = i + 1
+    }
+    var fails: i64 = 0
+    fails = fails + check_true(750, ones == 1222 && zeros == 3778)
+    fails = fails + check_true(751, dst_pcg64_next_i64(g).1 == 7230583283213297950)
+    // The product of these shapes underflows: 1/4 and 3/16 when the sum is negligible
+    fails = fails + check_near(752, beta_variance(beta_new(1.0e-170, 1.0e-170)), 0.25)
+    fails = fails + check_near(753, beta_variance(beta_new(1.0e-170, 3.0e-170)), 0.1875)
+    return fails
+}
+
+// Draws whose intermediate values leave the f64 range although the result does not.
+// beta_tails counts the zeros and adds the logarithms of the draws above 1e-300.
+fn beta_tails(tag: i64, d: Beta, want_zeros: i64, want: f64, raw: i64) -> i64 with IO, Mut, Div, Panic {
+    var g = dst_pcg64_new(42)
+    var zeros: i64 = 0
+    var sum = 0.0
+    var i: i64 = 0
+    while i < 1000 {
+        let r = beta_sample(d, g)
+        g = r.0
+        if r.1 == 0.0 { zeros = zeros + 1 }
+        if r.1 > 1.0e-300 { sum = sum + log(r.1) }
+        i = i + 1
+    }
+    let fails = check_true(tag, zeros == want_zeros) + check_near(tag + 1, sum, want)
+    return fails + check_true(tag + 2, dst_pcg64_next_i64(g).1 == raw)
+}
+
+fn test_extreme_parameters() -> i64 with IO, Mut, Div, Panic {
+    var fails: i64 = 0
+    fails = fails + beta_tails(760, beta_new(0.001, 0.001), 235, -89912.71901534771, 9012928034115855520)
+    fails = fails + beta_tails(763, beta_new(0.002, 3.0), 248, -192146.3198435066, -3316173978777050683)
+
+    let d = gamma_new(0.001, 1.0e-300)
+    var g = dst_pcg64_new(42)
+    var zeros: i64 = 0
+    var sum = 0.0
+    var i: i64 = 0
+    while i < 1000 {
+        let r = gamma_sample(d, g)
+        g = r.0
+        if r.1 == 0.0 { zeros = zeros + 1 }
+        if r.1 > 1.0e-300 { sum = sum + log(r.1) }
+        i = i + 1
+    }
+    fails = fails + check_true(770, zeros == 256)
+    fails = fails + check_near(771, sum, 125949.9493724645)
+    fails = fails + check_true(772, dst_pcg64_next_i64(g).1 == 7143896901772764777)
+
+    let huge = beta_new(1.0e308, 1.0e308)
+    fails = fails + check_near(780, beta_mean(huge), 0.5)
+    fails = fails + check_near(781, beta_sample(huge, dst_pcg64_new(42)).1, 0.5)
+    // 1.25e-309
+    fails = fails + check_near(782, beta_variance(huge) * 1.0e300 * 1.0e9, 1.25)
+    fails = fails + check_near(783, gamma_variance(gamma_new(1.0e-100, 1.0e-200)) / 1.0e300, 1.0)
+    fails = fails + check_near(784, exponential_variance(exponential_new(1.0e-154)) / 1.0e308, 1.0)
+    return fails
+}
+
+fn poisson_case(
+    tag: i64, rate: f64, first: i64, second: i64, sum: f64, raw: i64
+) -> i64 with IO, Mut, Div {
+    let d = poisson_new(rate)
+    let m = poisson_mean(d)
+    var fails: i64 = 0
+    var g = dst_pcg64_new(42)
+    var s1 = 0.0
+    var s2 = 0.0
+    var i: i64 = 0
+    while i < draws() {
+        let r = poisson_sample(d, g)
+        g = r.0
+        if i == 0 { fails = fails + check_true(tag, r.1 == first) }
+        if i == 1 { fails = fails + check_true(tag + 1, r.1 == second) }
+        let x = r.1 as f64
+        s1 = s1 + (x - m)
+        s2 = s2 + (x - m) * (x - m)
+        i = i + 1
+    }
+    fails = fails + check_stream(tag + 2, s1, sum, g, raw)
+    return fails + check_moments(tag + 3, s1, s2, poisson_variance(d), 3.0 + 1.0 / rate)
+}
+
+fn test_poisson() -> i64 with IO, Mut, Div {
+    var fails: i64 = 0
+    fails = fails + poisson_case(800, 4.5, 6, 3, -18.0, -217174690449332618)
+    fails = fails + poisson_case(810, 29.5, 28, 22, 338.0, 4437921800509272728)
+    // From rate 30 the sampler rounds a normal draw, which takes two uniforms.
+    fails = fails + poisson_case(820, 30.0, 29, 30, 452.0, -5742047377686841847)
+    fails = fails + poisson_case(830, 100.0, 98, 100, 819.0, -5742047377686841847)
+    return fails
+}
+
+fn test_bernoulli() -> i64 with IO, Mut, Div {
+    let p = 0.3
+    let d = bernoulli_new(p)
+    var g = dst_pcg64_new(42)
+    var s1 = 0.0
+    var s2 = 0.0
+    var i: i64 = 0
+    while i < draws() {
+        let r = bernoulli_sample(d, g)
+        g = r.0
+        let x = if r.1 { 1.0 } else { 0.0 }
+        s1 = s1 + (x - p)
+        s2 = s2 + (x - p) * (x - p)
+        i = i + 1
+    }
+    let v = p * (1.0 - p)
+    // 1568 successes
+    let fails = check_stream(900, s1, 68.0, g, -3222718777975632705)
+    return fails + check_moments(901, s1, s2, v, 3.0 + (1.0 - 6.0 * v) / v)
+}
+
+// One generator can feed every sampler: they all take and return PcgState.
+fn one_of_each(rng: PcgState) -> (PcgState, f64) with Mut, Div, Panic {
+    let a = uniform_sample(uniform_standard(), rng)
+    let b = normal_sample(normal_standard(), a.0)
+    let c = exponential_sample(exponential_new(1.0), b.0)
+    let d = gamma_sample(gamma_new(2.0, 1.0), c.0)
+    let e = beta_sample(beta_uniform(), d.0)
+    return (e.0, a.1 + b.1 + c.1 + d.1 + e.1)
+}
+
+fn test_shared_generator() -> i64 with IO, Mut, Div, Panic {
+    let a = one_of_each(dst_pcg64_new(7))
+    let b = one_of_each(dst_pcg64_new(7))
+    let c = one_of_each(a.0)
+    var fails: i64 = 0
+    fails = fails + check_true(950, a.1 == b.1)
+    fails = fails + check_true(951, a.1 != c.1)
+    return fails
+}
+
+fn main() -> i32 with IO, Mut, Div, Panic {
+    var fails: i64 = 0
+    fails = fails + test_generator()
+    fails = fails + test_uniform()
+    fails = fails + test_normal()
+    fails = fails + test_lognormal()
+    fails = fails + test_exponential()
+    fails = fails + test_gamma()
+    fails = fails + test_beta()
+    fails = fails + test_beta_tiny_shapes()
+    fails = fails + test_extreme_parameters()
+    fails = fails + test_poisson()
+    fails = fails + test_bernoulli()
+    fails = fails + test_shared_generator()
+    if fails == 0 {
+        print("RANDOM_DISTRIBUTIONS_SAMPLING_PASS\n")
+        return 0
+    }
+    return 1
+}

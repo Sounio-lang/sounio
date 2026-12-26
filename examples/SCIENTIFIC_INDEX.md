@@ -310,4 +310,4 @@ $SOUC run examples/<file>.sio
 
 - [`random/rng_demo.sio`](random/rng_demo.sio) — Random number generator module
 - [`random/distributions_demo.sio`](random/distributions_demo.sio) — Random distribution sampling
-- [`random/sampling_demo.sio`](random/sampling_demo.sio) — Sampling strategies (reservoir, stratified, etc.)
+- [`random/sampling_demo.sio`](random/sampling_demo.sio) — Random choice, weighted choice, shuffle, bootstrap and a PK population

@@ -1,0 +1,348 @@
+//@ run-pass
+//@ requires: madaros
+//@ expect-stdout-contains: RANDOM_SAMPLING_UTILITIES_PASS
+// Every function of stdlib/random/sampling.sio, and normal_sample_pair, seed 42.
+// The expected values come from a Python implementation on the raw stream of
+// numpy.random.PCG64 2.5.3 with the same state. The seed is fixed, so the result is
+// the same on every run. lean_single has no growable arrays, which this module
+// builds, and cannot read the third element of a tuple.
+
+use random::pcg64_core::{PcgState}
+use random::distributions::{
+    dst_pcg64_new, dst_pcg64_next_i64, normal_new, normal_sample_pair,
+}
+use random::sampling::{
+    IIV, IndividualPK,
+    smp_pcg64_new, smp_pcg64_next_i64, smp_pcg64_next_f64, smp_pcg64_next_f64_nonzero,
+    smp_pcg64_bounded, sample_normal,
+    sample_index, sample_one_f64, sample_one_i64, sample_weighted_index,
+    smp_shuffle_f64, shuffle_i64, resample_f64,
+    iiv_new, iiv_typical, generate_individual_pk, generate_population,
+    add_proportional_error, add_additive_error, add_combined_error,
+}
+
+fn fabs(x: f64) -> f64 { if x < 0.0 { 0.0 - x } else { x } }
+
+fn check_true(tag: i64, ok: bool) -> i64 with IO {
+    if ok { return 0 }
+    print("FAIL ")
+    print(tag)
+    print("\n")
+    return 1
+}
+
+// Relative agreement to 1e-12: the libm of the reference may round the last
+// digit differently. NaN fails.
+fn check_near(tag: i64, got: f64, want: f64) -> i64 with IO {
+    if fabs(got - want) <= 1.0e-12 * fabs(want) { return 0 }
+    print("FAIL ")
+    print(tag)
+    print(": got ")
+    print_f64(got)
+    print(" want ")
+    print_f64(want)
+    print("\n")
+    return 1
+}
+
+// The next raw output tells how many draws a function has consumed.
+fn next_raw(rng: PcgState) -> i64 { return smp_pcg64_next_i64(rng).1 }
+
+fn first_raw() -> i64 { 2915081201720324186 }
+
+fn test_generator() -> i64 with IO {
+    let a = smp_pcg64_next_i64(smp_pcg64_new(42))
+    let b = dst_pcg64_next_i64(dst_pcg64_new(42))
+    var fails: i64 = 0
+    fails = fails + check_true(100, a.1 == first_raw())
+    fails = fails + check_true(101, b.1 == first_raw())
+    // random::distributions and random::sampling share one generator type.
+    fails = fails + check_true(102, next_raw(b.0) == -4912986631573555899)
+    let f = smp_pcg64_next_f64(smp_pcg64_new(42))
+    let g = smp_pcg64_next_f64_nonzero(smp_pcg64_new(42))
+    fails = fails + check_true(103, f.1 == g.1 && f.1 > 0.0 && f.1 < 1.0)
+    let n = sample_normal(5.0, 2.0, smp_pcg64_new(42))
+    fails = fails + check_near(104, n.1, 4.606414064056235)
+    // The pair takes the same two uniforms and returns both Box-Muller values.
+    let p = normal_sample_pair(normal_new(5.0, 2.0), smp_pcg64_new(42))
+    fails = fails + check_near(105, p.1, 4.606414064056235)
+    fails = fails + check_near(106, p.2, 1.1783496026980327)
+    fails = fails + check_true(107, next_raw(p.0) == next_raw(n.0))
+    return fails
+}
+
+fn test_index() -> i64 with IO, Mut {
+    let want: [i64; 12] = [6, 7, 8, 8, 5, 1, 7, 1, 8, 1, 7, 1]
+    var fails: i64 = 0
+    var g = smp_pcg64_new(42)
+    var i: i64 = 0
+    while i < 12 {
+        let r = sample_index(10, g)
+        let same = smp_pcg64_bounded(g, 10)
+        g = r.0
+        fails = fails + check_true(200 + i, r.1 == want[i as usize] && same.1 == r.1)
+        i = i + 1
+    }
+    let none = sample_index(0, smp_pcg64_new(42))
+    fails = fails + check_true(220, none.1 == 0 && next_raw(none.0) == first_raw())
+    return fails
+}
+
+fn test_pick() -> i64 with IO, Mut {
+    let xs: [f64] = [10.0, 20.0, 30.0, 40.0, 50.0]
+    let ks: [i64] = [10, 20, 30, 40, 50]
+    let want: [i64; 8] = [20, 30, 40, 40, 10, 20, 30, 20]
+    var fails: i64 = 0
+    var g = smp_pcg64_new(42)
+    var h = smp_pcg64_new(42)
+    var i: i64 = 0
+    while i < 8 {
+        let a = sample_one_f64(xs, g)
+        g = a.0
+        let b = sample_one_i64(ks, h)
+        h = b.0
+        fails = fails + check_true(300 + i, a.1 == (want[i as usize] as f64))
+        fails = fails + check_true(310 + i, b.1 == want[i as usize])
+        i = i + 1
+    }
+    let no_xs: [f64] = []
+    let no_ks: [i64] = []
+    let c = sample_one_f64(no_xs, smp_pcg64_new(42))
+    let d = sample_one_i64(no_ks, smp_pcg64_new(42))
+    fails = fails + check_true(320, c.1 == 0.0 && next_raw(c.0) == first_raw())
+    fails = fails + check_true(321, d.1 == 0 && next_raw(d.0) == first_raw())
+    return fails
+}
+
+fn test_weighted() -> i64 with IO, Mut {
+    let w: [f64] = [1.0, 2.0, 3.0, 4.0]
+    let want: [i64; 12] = [1, 3, 3, 3, 2, 3, 2, 2, 3, 1, 0, 2]
+    let want_count: [i64; 4] = [420, 853, 1160, 1567]
+    var count: [i64; 4] = [0; 4]
+    var fails: i64 = 0
+    var g = smp_pcg64_new(42)
+    var i: i64 = 0
+    while i < 4000 {
+        let r = sample_weighted_index(w, g)
+        g = r.0
+        if i < 12 { fails = fails + check_true(400 + i, r.1 == want[i as usize]) }
+        count[r.1 as usize] = count[r.1 as usize] + 1
+        i = i + 1
+    }
+    i = 0
+    while i < 4 {
+        fails = fails + check_true(420 + i, count[i as usize] == want_count[i as usize])
+        i = i + 1
+    }
+
+    // An index of weight zero is never returned.
+    let gaps: [f64] = [0.0, 3.0, 0.0, 1.0, 0.0]
+    var ones: i64 = 0
+    var threes: i64 = 0
+    g = smp_pcg64_new(42)
+    i = 0
+    while i < 4000 {
+        let r = sample_weighted_index(gaps, g)
+        g = r.0
+        if r.1 == 1 { ones = ones + 1 }
+        if r.1 == 3 { threes = threes + 1 }
+        i = i + 1
+    }
+    fails = fails + check_true(430, ones == 3032 && threes == 968)
+    // Not even for a uniform of exactly 0, which PCG64 returns from this state.
+    let zero = PcgState {
+        state_hi: -2619088902524473412, state_lo: -987678123603872899,
+        inc_hi: 6364136223846793005, inc_lo: 1442695040888963407,
+    }
+    fails = fails + check_true(431, smp_pcg64_next_f64(zero).1 == 0.0)
+    fails = fails + check_true(432, sample_weighted_index(gaps, zero).1 == 1)
+
+    // Weights whose sum overflows are chosen like [1, 1, 0].
+    let huge: [f64] = [1.0e308, 1.0e308, 0.0]
+    let equal: [f64] = [1.0, 1.0, 0.0]
+    var same = true
+    ones = 0
+    g = smp_pcg64_new(42)
+    i = 0
+    while i < 1000 {
+        let r = sample_weighted_index(huge, g)
+        if r.1 != sample_weighted_index(equal, g).1 { same = false }
+        if r.1 == 1 { ones = ones + 1 }
+        g = r.0
+        i = i + 1
+    }
+    fails = fails + check_true(435, same && ones > 400 && ones < 600)
+
+    // Without a positive total weight there is nothing to choose by.
+    let zeros: [f64] = [0.0, 0.0, 0.0]
+    let none: [f64] = []
+    fails = fails + check_true(440, sample_weighted_index(zeros, smp_pcg64_new(42)).1 == 2)
+    fails = fails + check_true(441, sample_weighted_index(none, smp_pcg64_new(42)).1 == -1)
+    return fails
+}
+
+fn test_shuffle() -> i64 with IO, Mut {
+    let want: [i64; 10] = [4, 8, 3, 5, 10, 9, 6, 1, 2, 7]
+    let xs: [f64] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0]
+    let ks: [i64] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    let a = smp_shuffle_f64(xs, smp_pcg64_new(42))
+    let b = shuffle_i64(ks, smp_pcg64_new(42))
+    var fails: i64 = 0
+    fails = fails + check_true(500, a.1.len() == 10 && b.1.len() == 10)
+    var i: i64 = 0
+    while i < 10 {
+        let x = want[i as usize] as f64
+        fails = fails + check_true(510 + i, a.1[i as usize] == x)
+        fails = fails + check_true(520 + i, b.1[i as usize] == want[i as usize])
+        // In place: the array that was passed in holds the permutation too.
+        fails = fails + check_true(530 + i, xs[i as usize] == x)
+        fails = fails + check_true(540 + i, ks[i as usize] == want[i as usize])
+        i = i + 1
+    }
+    // Nine draws for ten elements.
+    fails = fails + check_true(550, next_raw(a.0) == 2429105454160545601)
+    fails = fails + check_true(551, next_raw(b.0) == 2429105454160545601)
+
+    let one: [f64] = [7.0]
+    let none: [i64] = []
+    let c = smp_shuffle_f64(one, smp_pcg64_new(42))
+    let d = shuffle_i64(none, smp_pcg64_new(42))
+    fails = fails + check_true(560, c.1.len() == 1 && c.1[0] == 7.0 && next_raw(c.0) == first_raw())
+    fails = fails + check_true(561, d.1.len() == 0 && next_raw(d.0) == first_raw())
+    return fails
+}
+
+fn test_resample() -> i64 with IO, Mut {
+    let xs: [f64] = [1.5, 2.5, 4.0]
+    let want: [f64; 8] = [4.0, 2.5, 2.5, 1.5, 2.5, 1.5, 2.5, 4.0]
+    let r = resample_f64(xs, 8, smp_pcg64_new(42))
+    var fails: i64 = 0
+    fails = fails + check_true(600, r.1.len() == 8)
+    var i: i64 = 0
+    while i < 8 {
+        fails = fails + check_true(610 + i, r.1[i as usize] == want[i as usize])
+        i = i + 1
+    }
+    fails = fails + check_true(620, next_raw(r.0) == -1116353788535196918)
+    fails = fails + check_true(621, xs.len() == 3 && xs[0] == 1.5 && xs[1] == 2.5 && xs[2] == 4.0)
+
+    // There is nothing to draw from an empty sample.
+    let none: [f64] = []
+    let e = resample_f64(none, 5, smp_pcg64_new(42))
+    let z = resample_f64(xs, 0, smp_pcg64_new(42))
+    let m = resample_f64(xs, -1, smp_pcg64_new(42))
+    fails = fails + check_true(630, e.1.len() == 0 && next_raw(e.0) == first_raw())
+    fails = fails + check_true(631, z.1.len() == 0 && next_raw(z.0) == first_raw())
+    fails = fails + check_true(632, m.1.len() == 0 && next_raw(m.0) == first_raw())
+    return fails
+}
+
+// Mean and variance of 500 values of log(parameter / typical value), within five
+// standard errors of 0 and omega^2.
+fn check_eta(tag: i64, s1: f64, s2: f64, omega: f64) -> i64 with IO, Div {
+    let mean = s1 / 500.0
+    let variance = s2 / 500.0 - mean * mean
+    let v = omega * omega
+    let ok_mean = fabs(mean) <= 5.0 * omega / sqrt(500.0)
+    let ok_variance = fabs(variance - v) <= 5.0 * v * sqrt(2.0 / 500.0)
+    return check_true(tag, ok_mean && ok_variance)
+}
+
+fn test_population() -> i64 with IO, Mut, Div {
+    let iiv: IIV = iiv_typical()
+    var fails: i64 = 0
+    fails = fails + check_true(700, iiv.omega_cl == 0.3 && iiv.omega_vc == 0.3 && iiv.omega_ka == 0.5)
+
+    let one = generate_individual_pk(10.0, 50.0, 1.0, iiv, smp_pcg64_new(42))
+    let who: IndividualPK = one.1
+    fails = fails + check_near(701, who.cl, 9.426710503051906)
+    fails = fails + check_near(702, who.vc, 49.81093303984549)
+    fails = fails + check_near(703, who.ka, 0.6840427452810077)
+    fails = fails + check_true(704, next_raw(one.0) == 7885000673997492397)
+
+    let pop = generate_population(10.0, 50.0, 1.0, iiv, 500, smp_pcg64_new(42))
+    fails = fails + check_true(710, pop.1.len() == 500)
+    fails = fails + check_near(711, pop.1[1].cl, 6.844015608463842)
+    fails = fails + check_near(712, pop.1[499].vc, 35.34454686933443)
+    fails = fails + check_true(713, next_raw(pop.0) == 8364836165414876390)
+    let nobody = generate_population(10.0, 50.0, 1.0, iiv, 0, smp_pcg64_new(42))
+    fails = fails + check_true(714, nobody.1.len() == 0 && next_raw(nobody.0) == first_raw())
+    var c1 = 0.0
+    var c2 = 0.0
+    var v1 = 0.0
+    var v2 = 0.0
+    var k1 = 0.0
+    var k2 = 0.0
+    var i: usize = 0
+    while i < 500 {
+        let c = log(pop.1[i].cl / 10.0)
+        let v = log(pop.1[i].vc / 50.0)
+        let k = log(pop.1[i].ka)
+        c1 = c1 + c
+        c2 = c2 + c * c
+        v1 = v1 + v
+        v2 = v2 + v * v
+        k1 = k1 + k
+        k2 = k2 + k * k
+        i = i + 1
+    }
+    fails = fails + check_eta(720, c1, c2, 0.3)
+    fails = fails + check_eta(721, v1, v2, 0.3)
+    fails = fails + check_eta(722, k1, k2, 0.5)
+
+    // No variability gives the typical subject.
+    let flat = generate_individual_pk(10.0, 50.0, 1.0, iiv_new(0.0, 0.0, 0.0), smp_pcg64_new(42))
+    fails = fails + check_true(730, flat.1.cl == 10.0 && flat.1.vc == 50.0 && flat.1.ka == 1.0)
+    return fails
+}
+
+fn test_residual_error() -> i64 with IO {
+    let p = add_proportional_error(100.0, 0.1, smp_pcg64_new(42))
+    let a = add_additive_error(100.0, 0.5, smp_pcg64_new(42))
+    let c = add_combined_error(100.0, 0.5, 0.1, smp_pcg64_new(42))
+    var fails: i64 = 0
+    fails = fails + check_near(800, p.1, 98.03207032028118)
+    fails = fails + check_near(801, a.1, 99.90160351601406)
+    fails = fails + check_near(802, c.1, 99.77531996468181)
+    // One normal draw takes two uniforms, and the combined model makes two.
+    fails = fails + check_true(810, next_raw(p.0) == -5274028146277922688)
+    fails = fails + check_true(811, next_raw(a.0) == -5274028146277922688)
+    fails = fails + check_true(812, next_raw(c.0) == 8308839764963933125)
+    return fails
+}
+
+// More draws in one loop than the runtime has handles (4194304). It ends normally
+// only if the pair that each draw returns is reclaimed with its iteration, which
+// failed while the signatures named the generator through the alias SmpPcg64: the
+// program stopped with "madaros: handles full".
+fn test_long_loop() -> i64 with IO, Mut, Div {
+    var g = smp_pcg64_new(42)
+    var sum = 0.0
+    var i: i64 = 0
+    while i < 4300000 {
+        let r = smp_pcg64_next_f64(g)
+        g = r.0
+        sum = sum + r.1
+        i = i + 1
+    }
+    // Five standard errors of the mean.
+    return check_true(900, fabs(sum / 4300000.0 - 0.5) <= 0.0007)
+}
+
+fn main() -> i32 with IO, Mut, Div, Panic {
+    var fails: i64 = 0
+    fails = fails + test_generator()
+    fails = fails + test_index()
+    fails = fails + test_pick()
+    fails = fails + test_weighted()
+    fails = fails + test_shuffle()
+    fails = fails + test_resample()
+    fails = fails + test_population()
+    fails = fails + test_residual_error()
+    fails = fails + test_long_loop()
+    if fails == 0 {
+        print("RANDOM_SAMPLING_UTILITIES_PASS\n")
+        return 0
+    }
+    return 1
+}

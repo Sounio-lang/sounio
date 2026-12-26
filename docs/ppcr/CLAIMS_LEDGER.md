@@ -73,7 +73,7 @@ source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.ppcr.claims-le
 | Claim | Tag | Evidence | Notes |
 |---|---|---|---|
 | "Sounio implements simple, permuted-block, stratified, or minimisation randomization." | DO-NOT-CLAIM | Exact searches for these terms returned zero matches in `stdlib/`, `examples/`, `formal/`, and `docs/`. | |
-| "Sounio has generic sampling primitives." | VERIFIED | `stdlib/random/sampling.sio:150-189` implements Fisher–Yates shuffle; `:117-144` implements weighted sampling. | Not clinical randomization. |
+| "Sounio has generic sampling primitives." | VERIFIED | `stdlib/random/sampling.sio:162-202` implements Fisher–Yates shuffle; `:113-156` implements weighted sampling. | Not clinical randomization. |
 
 ---
 

@@ -6,8 +6,11 @@
 // the R.2.4-certified `dst_pcg_*` family; `pcg_umod` is the R.2.5
 // rejection-modulo helper.
 //
-// Stdlib-internal: not part of the user-facing module surface. Callers
-// import explicitly via `use stdlib::random::pcg64_core::{...}`.
+// Users need two things from here. PcgState is the generator that
+// random::distributions, random::sampling and the pcg64_* functions of random::rng
+// take and return: import it to name it in a signature. pcg_step_into and
+// pcg_next_f64_into advance a generator in place, which is faster in a hot loop.
+// The other helpers are internal to the standard library.
 //
 // SIO-207: u64/u128 state arithmetic uses the explicit wrapping_*
 // builtins (plain +-* trap on signed overflow); bit patterns unchanged.
@@ -123,27 +126,35 @@ pub fn pcg_next_f64_nonzero(rng: PcgState) -> (PcgState, f64) {
     (current, 0.0000001)
 }
 
-// Rejection-modulo bounded sampler [0, n). n must be > 0.
-pub fn pcg_bounded(rng: PcgState, n: i64) -> (PcgState, i64) {
-    let result = pcg_step(rng)
-    let v = pcg_umod(result.1, n)
-    return (result.0, v)
+// Unsigned 64-bit x mod n, for n > 0. A negative x stands for x + 2^64. For it
+// q = 2 * floor(x / 2n) is the quotient or one less, so x - q * n is below 2n and
+// one subtraction completes the reduction.
+pub fn pcg_umod(x: i64, n: i64) -> i64 {
+    if x >= 0 { return x % n }
+    let q = (pcg_lshr(x, 1) / n) << 1
+    let rem = wrapping_sub(x, wrapping_mul(q, n))
+    if pcg_u_lt(rem, n) { return rem }
+    return wrapping_sub(rem, n)
 }
 
-// Unsigned 64-bit mod n via binary long-division. n must be > 0.
-// Power-of-two fast path. Used by rejection-modulo in *_bounded.
-pub fn pcg_umod(x: i64, n: i64) -> i64 {
-    let n_minus_1 = n - 1
-    if (n & n_minus_1) == 0 { return x & n_minus_1 }
-    var rem: i64 = 0
-    var i: i64 = 63
-    while i >= 0 {
-        let bit = pcg_lshr(x, i) & 1
-        rem = rem + rem + bit
-        if !pcg_u_lt(rem, n) { rem = rem - n }
-        i = i - 1
+// Unbiased integer in [0, n) by rejection. The lowest 2^64 mod n outputs are
+// drawn again, so every value in the range has the same number of outputs behind
+// it. For n <= 0 it returns 0 and does not advance the generator. Each attempt is
+// rejected with probability below 1/2; after 100 rejections it returns 0.
+pub fn pcg_bounded(rng: PcgState, n: i64) -> (PcgState, i64) {
+    if n <= 0 { return (rng, 0) }
+    let threshold = pcg_umod(0 - n, n)
+    var current = rng
+    var attempts: i64 = 0
+    while attempts < 100 {
+        let result = pcg_step(current)
+        current = result.0
+        if !pcg_u_lt(result.1, threshold) {
+            return (current, pcg_umod(result.1, n))
+        }
+        attempts = attempts + 1
     }
-    return rem
+    return (current, 0)
 }
 
 // Borrowed post-step PCG64-XSL-RR-128/64. Scalar-only hot path: do not call

@@ -17,9 +17,6 @@
 // simple PBPK Monte Carlo; this PCG64 backend is now safe for any new
 // use and is reinstated for high-stream multi-substream work.
 //
-// Sample from common distributions with epistemic awareness.
-// Every sample carries its distributional provenance.
-//
 // Distributions:
 // - Uniform: U(low, high)
 // - Normal: N(mean, std)
@@ -28,6 +25,10 @@
 // - Gamma: Gamma(shape, rate)
 // - Beta: Beta(alpha, beta)
 // - Poisson: Pois(rate)
+// - Bernoulli: Bern(p)
+//
+// Every *_sample function takes the generator and returns it, advanced, as the
+// first element of the result. Constructors do not check their parameters.
 //
 // References:
 // - Devroye (1986): "Non-Uniform Random Variate Generation"
@@ -38,19 +39,19 @@
 // names it does implement (sqrt, exp, log, sin, cos) need no declaration.
 use math::libm::{libm_floor, libm_pow}
 // ============================================================================
-// RNG (inline from rng.d for self-contained module)
+// GENERATOR (PCG64, shared with random::rng and random::sampling)
 // ============================================================================
-
-// R.2.8 Phase D — DstPcg64 unified via type alias over canonical PcgState.
-// Wrappers forward to pcg64_core::pcg_* one-liners. Bit-exact preserved.
 
 use stdlib::random::pcg64_core::{
     PcgState, pcg_u128_add, pcg_step, pcg_next_f64, pcg_next_f64_nonzero,
 }
 
+// Earlier name of PcgState, kept because older probes import it. Write PcgState in
+// signatures: outside this module the checker takes DstPcg64 for a different type
+// (E008, E009), and lean_single refuses a function that returns it.
 type DstPcg64 = PcgState
 
-fn dst_pcg64_new(seed: i64) -> DstPcg64 {
+pub fn dst_pcg64_new(seed: i64) -> PcgState {
     // O'Neill canonical pcg64(seed) with stream=0: inc = PCG_DEFAULT_INCREMENT_128.
     let inc_hi: i64 = 6364136223846793005
     let inc_lo: i64 = 1442695040888963407
@@ -63,11 +64,11 @@ fn dst_pcg64_new(seed: i64) -> DstPcg64 {
     return r2.0
 }
 
-fn dst_pcg64_next_i64(rng: DstPcg64) -> (DstPcg64, i64) { return pcg_step(rng) }
+pub fn dst_pcg64_next_i64(rng: PcgState) -> (PcgState, i64) { return pcg_step(rng) }
 
-fn dst_pcg64_next_f64(rng: DstPcg64) -> (DstPcg64, f64) { return pcg_next_f64(rng) }
+pub fn dst_pcg64_next_f64(rng: PcgState) -> (PcgState, f64) { return pcg_next_f64(rng) }
 
-fn dst_pcg64_next_f64_nonzero(rng: DstPcg64) -> (DstPcg64, f64) { return pcg_next_f64_nonzero(rng) }
+pub fn dst_pcg64_next_f64_nonzero(rng: PcgState) -> (PcgState, f64) { return pcg_next_f64_nonzero(rng) }
 
 // ============================================================================
 // CONSTANTS
@@ -80,20 +81,21 @@ fn e() -> f64 { 2.71828182845904523536 }
 // UNIFORM DISTRIBUTION
 // ============================================================================
 
-struct Uniform {
-    low: f64,
-    high: f64,
+pub struct Uniform {
+    pub low: f64,
+    pub high: f64,
 }
 
 pub fn uniform_new(low: f64, high: f64) -> Uniform {
     Uniform { low: low, high: high }
 }
 
-fn uniform_standard() -> Uniform {
+pub fn uniform_standard() -> Uniform {
     Uniform { low: 0.0, high: 1.0 }
 }
 
-fn uniform_sample(dist: Uniform, rng: DstPcg64) -> (DstPcg64, f64) {
+// In [low, high); low + u * (high - low) can round up to high
+pub fn uniform_sample(dist: Uniform, rng: PcgState) -> (PcgState, f64) {
     let result = dst_pcg64_next_f64(rng)
     let v = dist.low + result.1 * (dist.high - dist.low)
     return (result.0, v)
@@ -112,21 +114,21 @@ pub fn uniform_variance(dist: Uniform) -> f64 {
 // NORMAL (GAUSSIAN) DISTRIBUTION
 // ============================================================================
 
-struct Normal {
-    mean: f64,
-    std: f64,
+pub struct Normal {
+    pub mean: f64,
+    pub std: f64,
 }
 
 pub fn normal_new(mean: f64, std: f64) -> Normal {
     Normal { mean: mean, std: std }
 }
 
-fn normal_standard() -> Normal {
+pub fn normal_standard() -> Normal {
     Normal { mean: 0.0, std: 1.0 }
 }
 
 // Sample using Box-Muller transform
-fn normal_sample(dist: Normal, rng: DstPcg64) -> (DstPcg64, f64) {
+pub fn normal_sample(dist: Normal, rng: PcgState) -> (PcgState, f64) {
     let r1 = dst_pcg64_next_f64_nonzero(rng)
     let rng2 = r1.0
     let u1 = r1.1
@@ -144,7 +146,7 @@ fn normal_sample(dist: Normal, rng: DstPcg64) -> (DstPcg64, f64) {
 }
 
 // Sample using Box-Muller (returns both values)
-fn normal_sample_pair(dist: Normal, rng: DstPcg64) -> (DstPcg64, f64, f64) {
+pub fn normal_sample_pair(dist: Normal, rng: PcgState) -> (PcgState, f64, f64) {
     let r1 = dst_pcg64_next_f64_nonzero(rng)
     let r2 = dst_pcg64_next_f64(r1.0)
 
@@ -160,7 +162,7 @@ fn normal_sample_pair(dist: Normal, rng: DstPcg64) -> (DstPcg64, f64, f64) {
 pub fn normal_mean(dist: Normal) -> f64 { dist.mean }
 pub fn normal_variance(dist: Normal) -> f64 { dist.std * dist.std }
 
-fn normal_pdf(dist: Normal, x: f64) -> f64 {
+pub fn normal_pdf(dist: Normal, x: f64) -> f64 {
     let z = (x - dist.mean) / dist.std
     exp(-0.5 * z * z) / (dist.std * sqrt(2.0 * dst_pi()))
 }
@@ -169,34 +171,34 @@ fn normal_pdf(dist: Normal, x: f64) -> f64 {
 // LOG-NORMAL DISTRIBUTION
 // ============================================================================
 
-struct LogNormal {
-    mu: f64,     // Mean of ln(X)
-    sigma: f64,  // Std of ln(X)
+pub struct LogNormal {
+    pub mu: f64,     // Mean of ln(X)
+    pub sigma: f64,  // Std of ln(X)
 }
 
-fn lognormal_new(mu: f64, sigma: f64) -> LogNormal {
+pub fn lognormal_new(mu: f64, sigma: f64) -> LogNormal {
     LogNormal { mu: mu, sigma: sigma }
 }
 
 // Create from desired mean and std of the distribution (not log-space)
-fn lognormal_from_mean_std(mean: f64, std: f64) -> LogNormal {
+pub fn lognormal_from_mean_std(mean: f64, std: f64) -> LogNormal {
     let variance = std * std
     let mu = log(mean * mean / sqrt(variance + mean * mean))
     let sigma = sqrt(log(1.0 + variance / (mean * mean)))
     LogNormal { mu: mu, sigma: sigma }
 }
 
-fn lognormal_sample(dist: LogNormal, rng: DstPcg64) -> (DstPcg64, f64) {
+pub fn lognormal_sample(dist: LogNormal, rng: PcgState) -> (PcgState, f64) {
     let n = normal_new(dist.mu, dist.sigma)
     let result = normal_sample(n, rng)
     return (result.0, exp(result.1))
 }
 
-fn lognormal_mean(dist: LogNormal) -> f64 {
+pub fn lognormal_mean(dist: LogNormal) -> f64 {
     exp(dist.mu + dist.sigma * dist.sigma / 2.0)
 }
 
-fn lognormal_variance(dist: LogNormal) -> f64 {
+pub fn lognormal_variance(dist: LogNormal) -> f64 {
     let s2 = dist.sigma * dist.sigma
     return (exp(s2) - 1.0) * exp(2.0 * dist.mu + s2)
 }
@@ -205,46 +207,46 @@ fn lognormal_variance(dist: LogNormal) -> f64 {
 // EXPONENTIAL DISTRIBUTION
 // ============================================================================
 
-struct Exponential {
-    rate: f64,  // lambda
+pub struct Exponential {
+    pub rate: f64,  // lambda
 }
 
 pub fn exponential_new(rate: f64) -> Exponential {
     Exponential { rate: rate }
 }
 
-fn exponential_from_mean(mean: f64) -> Exponential {
+pub fn exponential_from_mean(mean: f64) -> Exponential {
     Exponential { rate: 1.0 / mean }
 }
 
-fn exponential_sample(dist: Exponential, rng: DstPcg64) -> (DstPcg64, f64) {
+pub fn exponential_sample(dist: Exponential, rng: PcgState) -> (PcgState, f64) {
     let result = dst_pcg64_next_f64_nonzero(rng)
     let v = -log(result.1) / dist.rate
     return (result.0, v)
 }
 
 pub fn exponential_mean(dist: Exponential) -> f64 { 1.0 / dist.rate }
-fn exponential_variance(dist: Exponential) -> f64 { 1.0 / (dist.rate * dist.rate) }
+pub fn exponential_variance(dist: Exponential) -> f64 { 1.0 / dist.rate / dist.rate }
 
 // ============================================================================
 // GAMMA DISTRIBUTION
 // ============================================================================
 
-struct Gamma {
-    shape: f64,  // alpha > 0
-    rate: f64,   // beta > 0
+pub struct Gamma {
+    pub shape: f64,  // alpha > 0
+    pub rate: f64,   // beta > 0
 }
 
-fn gamma_new(shape: f64, rate: f64) -> Gamma {
+pub fn gamma_new(shape: f64, rate: f64) -> Gamma {
     Gamma { shape: shape, rate: rate }
 }
 
-fn gamma_with_scale(shape: f64, scale: f64) -> Gamma {
+pub fn gamma_with_scale(shape: f64, scale: f64) -> Gamma {
     Gamma { shape: shape, rate: 1.0 / scale }
 }
 
 // Marsaglia & Tsang method for shape >= 1
-fn gamma_sample_shape_ge1(shape: f64, rng: DstPcg64) -> (DstPcg64, f64) {
+fn gamma_sample_shape_ge1(shape: f64, rng: PcgState) -> (PcgState, f64) {
     let d = shape - 1.0 / 3.0
     let c = 1.0 / sqrt(9.0 * d)
     let n = normal_standard()
@@ -282,7 +284,16 @@ fn gamma_sample_shape_ge1(shape: f64, rng: DstPcg64) -> (DstPcg64, f64) {
     return (current_rng, shape)
 }
 
-fn gamma_sample(dist: Gamma, rng: DstPcg64) -> (DstPcg64, f64) with Mut, Div, Panic {
+// exp for results that can be very small: lean_single's exp returns 0 below -500.
+fn exp_tail(x: f64) -> f64 {
+    if x < -400.0 {
+        let half = exp(0.5 * x)
+        return half * half
+    }
+    return exp(x)
+}
+
+pub fn gamma_sample(dist: Gamma, rng: PcgState) -> (PcgState, f64) with Mut, Div, Panic {
     if dist.shape >= 1.0 {
         let result = gamma_sample_shape_ge1(dist.shape, rng)
         return (result.0, result.1 / dist.rate)
@@ -290,37 +301,55 @@ fn gamma_sample(dist: Gamma, rng: DstPcg64) -> (DstPcg64, f64) with Mut, Div, Pa
         // For shape < 1: use Gamma(1+shape) * U^(1/shape)
         let g_result = gamma_sample_shape_ge1(1.0 + dist.shape, rng)
         let u_result = dst_pcg64_next_f64_nonzero(g_result.0)
-        let scale_factor = libm_pow(u_result.1, 1.0 / dist.shape)
-        return (u_result.0, g_result.1 * scale_factor / dist.rate)
+        let v = g_result.1 * libm_pow(u_result.1, 1.0 / dist.shape)
+        if v < 1.0e-200 && dist.shape > 0.0 && dist.rate > 0.0 {
+            // The power underflows, but a small rate can bring the draw back in range
+            let log_v = log(g_result.1) + log(u_result.1) / dist.shape
+            return (u_result.0, exp_tail(log_v - log(dist.rate)))
+        }
+        return (u_result.0, v / dist.rate)
     }
 }
 
-fn gamma_mean(dist: Gamma) -> f64 { dist.shape / dist.rate }
-fn gamma_variance(dist: Gamma) -> f64 { dist.shape / (dist.rate * dist.rate) }
+// scale * log(X) for a draw X of Gamma(shape, 1), made from the same uniforms as
+// gamma_sample. It is finite for every scale up to shape, also where X itself
+// underflows to 0.
+fn gamma_log_sample(shape: f64, scale: f64, rng: PcgState) -> (PcgState, f64) {
+    if shape >= 1.0 {
+        let result = gamma_sample_shape_ge1(shape, rng)
+        return (result.0, scale * log(result.1))
+    }
+    let g_result = gamma_sample_shape_ge1(1.0 + shape, rng)
+    let u_result = dst_pcg64_next_f64_nonzero(g_result.0)
+    return (u_result.0, scale * log(g_result.1) + scale / shape * log(u_result.1))
+}
+
+pub fn gamma_mean(dist: Gamma) -> f64 { dist.shape / dist.rate }
+pub fn gamma_variance(dist: Gamma) -> f64 { dist.shape / dist.rate / dist.rate }
 
 // ============================================================================
 // BETA DISTRIBUTION
 // ============================================================================
 
-struct Beta {
-    alpha: f64,
-    beta: f64,
+pub struct Beta {
+    pub alpha: f64,
+    pub beta: f64,
 }
 
 pub fn beta_new(alpha: f64, beta_val: f64) -> Beta {
     Beta { alpha: alpha, beta: beta_val }
 }
 
-fn beta_uniform() -> Beta {
+pub fn beta_uniform() -> Beta {
     Beta { alpha: 1.0, beta: 1.0 }
 }
 
-fn beta_jeffreys() -> Beta {
+pub fn beta_jeffreys() -> Beta {
     Beta { alpha: 0.5, beta: 0.5 }
 }
 
 // Sample using ratio of gammas: X/(X+Y) where X~Gamma(alpha,1), Y~Gamma(beta,1)
-fn beta_sample(dist: Beta, rng: DstPcg64) -> (DstPcg64, f64) with Mut, Div, Panic {
+pub fn beta_sample(dist: Beta, rng: PcgState) -> (PcgState, f64) with Mut, Div, Panic {
     let g_a = gamma_new(dist.alpha, 1.0)
     let g_b = gamma_new(dist.beta, 1.0)
 
@@ -329,34 +358,58 @@ fn beta_sample(dist: Beta, rng: DstPcg64) -> (DstPcg64, f64) with Mut, Div, Pani
 
     let x = r1.1
     let y = r2.1
-    let v = x / (x + y)
+    if (x >= 1.0e-200 && y >= 1.0e-200) || !(dist.alpha > 0.0 && dist.beta > 0.0) {
+        // Halved, because the sum of two huge draws can overflow
+        if x + y > 1.0e308 { return (r2.0, 0.5 * x / (0.5 * x + 0.5 * y)) }
+        return (r2.0, x / (x + y))
+    }
 
-    return (r2.0, v)
+    // A draw this small has lost digits or underflowed to 0: take the same two draws
+    // on the log scale.
+    let scale = if dist.alpha < dist.beta { dist.alpha } else { dist.beta }
+    let l1 = gamma_log_sample(dist.alpha, scale, rng)
+    let l2 = gamma_log_sample(dist.beta, scale, l1.0)
+    let diff = (l1.1 - l2.1) / scale
+    if diff < 0.0 {
+        let odds = exp_tail(diff)
+        return (l2.0, odds / (1.0 + odds))
+    }
+    return (l2.0, 1.0 / (1.0 + exp_tail(0.0 - diff)))
 }
 
 pub fn beta_mean(dist: Beta) -> f64 {
-    dist.alpha / (dist.alpha + dist.beta)
+    let ab = dist.alpha + dist.beta
+    // Halved where the sum of the shapes overflows
+    if ab > 1.0e308 { return 0.5 * dist.alpha / (0.5 * dist.alpha + 0.5 * dist.beta) }
+    return dist.alpha / ab
 }
 
-fn beta_variance(dist: Beta) -> f64 {
+pub fn beta_variance(dist: Beta) -> f64 {
     let ab = dist.alpha + dist.beta
-    return (dist.alpha * dist.beta) / (ab * ab * (ab + 1.0))
+    if ab > 1.0e308 {
+        let half = 0.5 * dist.alpha + 0.5 * dist.beta
+        return (0.5 * dist.alpha / half) * (0.5 * dist.beta / half) / half * 0.5
+    }
+    return (dist.alpha / ab) * (dist.beta / ab) / (ab + 1.0)
 }
 
 // ============================================================================
 // POISSON DISTRIBUTION
 // ============================================================================
 
-struct Poisson {
-    rate: f64,  // lambda > 0
+pub struct Poisson {
+    pub rate: f64,  // lambda > 0
 }
 
 pub fn poisson_new(rate: f64) -> Poisson {
     Poisson { rate: rate }
 }
 
-// Knuth's algorithm for small lambda
-fn poisson_sample(dist: Poisson, rng: DstPcg64) -> (DstPcg64, i64) {
+// Knuth's algorithm below rate 30. From there on a normal draw rounded to the
+// nearest integer: an approximation, symmetric where the Poisson distribution is
+// skewed. For exact counts at a large rate use poisson_count_draw in
+// stats::checked_count_sampling.
+pub fn poisson_sample(dist: Poisson, rng: PcgState) -> (PcgState, i64) {
     if dist.rate < 30.0 {
         // Knuth's algorithm
         let l = exp(0.0 - dist.rate)
@@ -387,21 +440,21 @@ fn poisson_sample(dist: Poisson, rng: DstPcg64) -> (DstPcg64, i64) {
 }
 
 pub fn poisson_mean(dist: Poisson) -> f64 { dist.rate }
-fn poisson_variance(dist: Poisson) -> f64 { dist.rate }
+pub fn poisson_variance(dist: Poisson) -> f64 { dist.rate }
 
 // ============================================================================
 // BERNOULLI DISTRIBUTION
 // ============================================================================
 
 pub struct Bernoulli {
-    p: f64,
+    pub p: f64,
 }
 
-fn bernoulli_new(p: f64) -> Bernoulli {
+pub fn bernoulli_new(p: f64) -> Bernoulli {
     Bernoulli { p: p }
 }
 
-fn bernoulli_sample(dist: Bernoulli, rng: DstPcg64) -> (DstPcg64, bool) {
+pub fn bernoulli_sample(dist: Bernoulli, rng: PcgState) -> (PcgState, bool) {
     let result = dst_pcg64_next_f64(rng)
     return (result.0, result.1 < dist.p)
 }
