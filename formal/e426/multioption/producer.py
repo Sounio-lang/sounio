@@ -10,12 +10,12 @@ HERE = Path(__file__).resolve().parent
 COMPILER = Path(os.environ["SOUC_BIN"]).resolve()
 
 
-def check(path, bad, wire=None, route="--check", emit=True, require_packet=False):
+def check(path, bad, wire=None, route="--check", emit=True, require_packet=False, env=None):
     cmd = [COMPILER, route, path]
     if emit:
         cmd.append("--emit-e426-returns")
     result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            timeout=60, text=True)
+                            timeout=60, text=True, env=env)
     log = result.stdout
     errors = re.findall(r"error\[(E\d+)\]", log)
     packets = [line for line in log.splitlines() if line.startswith("E426OP2")]
@@ -34,6 +34,33 @@ def check(path, bad, wire=None, route="--check", emit=True, require_packet=False
     if (result.returncode != int(bad) or errors != (["E091"] if bad else [])
             or (not bad and "check: OK" not in log)):
         raise RuntimeError(f"{cmd} expected escape={bad}, packets={expected}\n{log}")
+
+    return log
+
+
+def cache_controls(path, panel):
+    cache = path.parent / "cache"
+    cache.mkdir()
+    env = dict(os.environ, SOUNIO_MODULE_IR_CACHE_DIR=str(cache),
+               SOUNIO_MODULE_IR_CACHE_TRACE="1", SOUNIO_MODULE_TC_CACHE="1",
+               SOUNIO_MODULE_IR_CACHE_READONLY="0")
+    (path.parent / "helper.sio").write_text("pub fn other() -> i64 { 0 }\n")
+
+    def program(name):
+        return "use helper::other\n" + panel[name].read_text().replace(
+            "main() -> i64 { 0 }", "main() -> i64 { other() }")
+
+    path.write_text(program("c54"))
+    check(path, False, emit=False, env=env)
+    warm = check(path, False, require_packet=True, env=env)
+    if "module_tc_cache: hits=1 misses=1" not in warm:
+        raise RuntimeError(warm)
+    src = program("c24")
+    path.write_text(src.replace("let FALLBACK", "var FALLBACK"))
+    check(path, False, emit=False, env=env)
+    path.write_text(src)
+    check(path, True, emit=False, env=env)
+    check(path, True, emit=False, env=dict(env, SOUNIO_MODULE_TC_CACHE="0"))
 
 
 def main():
@@ -98,6 +125,7 @@ def main():
         log = result.stdout + result.stderr
         if result.returncode != 1 or re.findall(r"error\[E091\].*::(\w+) at", log) != ["client", "second"]:
             raise RuntimeError(log)
+        cache_controls(path, panel)
     print("OP2 controls PASS")
 
 

@@ -81,3 +81,8 @@ the client are printed. The headers use actual signature IDs. The frozen
 Lean units assume IDs 11 and 12. The gate compares all 55 emitted lines and
 verdicts against those units, including 11 rejections. A missing packet
 provides no safety evidence. Other shapes remain subject to ordinary checking.
+
+The module typecheck cache stores clean verdicts without packets and omits
+global mutability from its key. Modules declaring candidate functions are
+rechecked even on warm runs. The producer gate verifies that a separate
+helper module still hits the cache.
