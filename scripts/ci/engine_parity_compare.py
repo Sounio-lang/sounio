@@ -20,7 +20,7 @@ def read_rows(path, *, baseline=False):
     return rows
 
 
-def compare(expected, results, baseline, scoped=False):
+def compare(expected, results, baseline, scoped=False, absolute=False):
     paths = expected.read_text().splitlines()
     if not paths or "" in paths or len(paths) != len(set(paths)):
         raise ValueError("empty or duplicate selection")
@@ -36,7 +36,7 @@ def compare(expected, results, baseline, scoped=False):
         if verdict == "AGREE":
             if before:
                 fixed.append((name, before))
-        elif before != verdict:
+        elif absolute or before != verdict:
             changed.append((name, before or "UNLISTED", verdict))
     return fixed, changed, sorted(missing)
 
@@ -57,10 +57,10 @@ def main():
     if scope == "partition":
         partition(Path(selection), Path(results), Path(baseline))
         return 0
-    if scope not in ("full", "subset", "retire"):
+    if scope not in ("full", "subset", "retire", "absolute"):
         raise ValueError("unknown scope")
     fixed, changed, missing = compare(Path(selection), Path(results), Path(baseline),
-                                      scoped=scope == "subset")
+                                      scoped=scope == "subset", absolute=scope == "absolute")
     for name, old in fixed:
         print(f"  {old} -> AGREE\t{name}")
     for name, old, new in changed:
@@ -78,7 +78,10 @@ def main():
         lines = reference.read_text().splitlines()
         reference.write_text("".join(line + "\n" for line in lines
                                      if line.split("\t")[1] not in retired))
-    print(f"[engine-parity] PASS: no new engine divergences ({scope})")
+    if scope == "absolute":
+        print("[engine-parity] PASS: every selected program agrees (absolute)")
+    else:
+        print(f"[engine-parity] PASS: no new engine divergences ({scope})")
     return 0
 
 

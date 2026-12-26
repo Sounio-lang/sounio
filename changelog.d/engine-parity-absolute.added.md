@@ -1,0 +1,1 @@
+The Linux x86-64 bootstrap compiler now handles more wide integer operations, binary128 literals, aggregate returns through function values, linear closures and dynamic calls. The engine parity gate accepts `--absolute` to require repeatable stdout and exit status agreement for every selected program, including historical exceptions.

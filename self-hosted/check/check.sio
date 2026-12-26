@@ -7335,6 +7335,7 @@ fn checker_collect_runtime_builtins_inplace(c: *mut Checker) with Mut, Panic, Di
     checker_bind_import_unknown_inplace(c, make_name("sqrt"))
     checker_bind_import_unknown_inplace(c, make_name("exp"))
     checker_bind_import_unknown_inplace(c, make_name("log"))
+    checker_bind_import_unknown_inplace(c, make_name("ln"))
     checker_bind_import_unknown_inplace(c, make_name("sin"))
     checker_bind_import_unknown_inplace(c, make_name("cos"))
     checker_bind_import_unknown_inplace(c, make_name("tan"))
@@ -7430,6 +7431,7 @@ fn checker_collect_runtime_builtins_inplace(c: *mut Checker) with Mut, Panic, Di
     // multi-module and single-module check both E137 on seq_new / acknowledge —
     // the residual that blocks rapamycin_kaxi_fuse_prior and ontology/model.sio.
     checker_bind_import_unknown_inplace(c, make_name("seq_new"))
+    checker_bind_import_unknown_inplace(c, make_name("seq_push_uncertain"))
     checker_bind_import_unknown_inplace(c, make_name("seq_push"))
     checker_bind_import_unknown_inplace(c, make_name("seq_get"))
     checker_bind_import_unknown_inplace(c, make_name("seq_set"))
@@ -16106,6 +16108,14 @@ fn checker_check_closure_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry wit
 // checker_release_call_arg_borrows_inplace / checker_report_error_at_inplace). Faithful: the
 // pure helpers (name_matches_*, knowledge_inner, ty_*) are unchanged.
 fn checker_check_method_call_with_base_ty_inplace(c: *mut Checker, e: Expr, base_ty: TypeEntry) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
+    if base_ty.kind == TypeKind::TyF64 && (checker_name_requires_dimensionless_arg(e.name) || name_eq_lit(e.name, "sqrt")) {
+        if expr_list_handle_count(expr_list_handle(e.args)) != 0 {
+            checker_report_error_at_inplace(c, e.span, 10, 0, 0, 0)
+            return ty_error()
+        }
+        if !name_eq_lit(e.name, "sqrt") { checker_check_transcendental_arg_unit_inplace(c, e.span, base_ty) }
+        return ty_f64()
+    }
     if base_ty.kind == TypeKind::TyNamed {
         let send = name_eq_lit(base_ty.name, "$LinuxTx") && name_eq_lit(e.name, "send")
         let receive = name_eq_lit(base_ty.name, "$LinuxRx") && name_eq_lit(e.name, "recv")
@@ -16195,8 +16205,7 @@ fn checker_check_method_call_with_base_ty_inplace(c: *mut Checker, e: Expr, base
             return ty_unit()
         }
         if name_matches_str14(e.name, 112, 117, 115, 104, 95, 117, 110, 99, 101, 114, 116, 97, 105, 110) {
-            // push_uncertain
-            checker_check_expr_list_no_type_no_linear_consume_inplace(c, e.args)
+            let result = checker_uncertain_args(c, base_ty, e.args, e.span)
             checker_release_call_arg_borrows_inplace(c, e.args, None)
             return ty_unit()
         }
@@ -16536,7 +16545,7 @@ fn checker_check_expr_list_no_type_no_linear_consume_inplace(c: *mut Checker, op
 // enforce dimensions itself. Keep this in leaf helpers on the in-place spine:
 // growing the by-value Checker call checker breaks the gen2 lowering budget.
 fn checker_name_requires_dimensionless_arg(n: Name) -> bool with Mut, Panic, Div {
-    name_eq_lit(n, "exp") || name_eq_lit(n, "log")
+    name_eq_lit(n, "exp") || name_eq_lit(n, "log") || name_eq_lit(n, "ln")
         || name_eq_lit(n, "sin") || name_eq_lit(n, "cos")
         || name_eq_lit(n, "tan") || name_eq_lit(n, "atan")
         || name_eq_lit(n, "tanh") || name_eq_lit(n, "asin")
@@ -18161,6 +18170,38 @@ fn checker_check_seq_new_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry wit
     // Bare element; binding annotation `var s: Seq<T> = seq_new()` supplies T
     // via types_compatible Seq wildcard (missing/unknown inners).
     ty_seq_named(make_name("Seq"), ty_unknown())
+}
+
+fn checker_uncertain_args(c: *mut Checker, seq: TypeEntry, args: Option<Box<ExprList>>, span: Span) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
+    var rest = args
+    var i: i64 = 0
+    if !is_seq_type(seq) && !is_error_or_unknown(seq) { checker_report_error_at_inplace(c, span, 9, 0, 0, 0) }
+    while i < 3 {
+        match rest {
+            Some(node) => {
+                let actual = checker_check_opt_expr_inplace(c, expr_list_head(rest))
+                var expected = ty_f64()
+                if i == 0 && is_seq_type(seq) {
+                    let elem = seq_elem_type(seq)
+                    expected = if is_knowledge_type(elem) { knowledge_inner(elem) } else { elem }
+                }
+                if !is_error_or_unknown(expected) && !is_error_or_unknown(actual) && !checker_types_compatible_inplace(c, actual, expected) {
+                    checker_report_mismatch_inplace(c, span, 9, expected, actual)
+                }
+                rest = (*node).tail
+            }
+            None => {
+                checker_report_error_at_inplace(c, span, 10, 0, 0, 0)
+                return ty_unit()
+            }
+        }
+        i = i+1
+    }
+    match rest {
+        Some(_) => checker_report_error_at_inplace(c, span, 10, 0, 0, 0)
+        None => {}
+    }
+    ty_unit()
 }
 
 fn checker_check_seq_push_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
@@ -27526,6 +27567,16 @@ fn checker_check_call_metric_forms_inplace(c: *mut Checker, e: Expr) -> (bool, T
     }
     if call_expr_is_builtin_seq_new(e.left) {
         return (true, checker_check_seq_new_expr_inplace(c, e))
+    }
+    match e.left {
+        Some(callee) => {
+            if (*callee).kind == ExprKind::ExprIdent && name_eq_lit((*callee).name, "seq_push_uncertain") {
+                let seq = checker_check_opt_expr_inplace(c, expr_list_head(e.args))
+                let rest = match e.args { Some(args) => (*args).tail, None => None }
+                return (true, checker_uncertain_args(c, seq, rest, e.span))
+            }
+        }
+        None => {}
     }
     if call_expr_is_builtin_seq_push(e.left) {
         return (true, checker_check_seq_push_expr_inplace(c, e))
