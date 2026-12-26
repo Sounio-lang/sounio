@@ -42,7 +42,9 @@ For those PRs the gate also refuses a hand edit to `CHANGELOG.md`, or renaming i
 
 ## Content
 
-Write one paragraph in Markdown, as it should read in the release notes. Start with the effect on the user, not the implementation. Do not include the PR number, because the assembler adds it.
+Write one paragraph in Markdown, as it should read in the release notes. Start with the effect on the user, not the implementation. The assembler adds the PR introducing the fragment when it can infer it from Git history. For a retrospective correction, also cite the original change.
+
+For `refusal`, name the diagnostic and phase, the assumption that failed, a minimal example and the migration. Link the prior acceptance and passing control in the PR. Split new features from confirmed soundness refusals and keep ordinary incompatible changes under `breaking`. See the [worked E361 comparison](../docs/RELEASE_POLICY.md#epistemic-refusals).
 
 ```markdown
 `atan(x)` for `0 < x < 1` used the sign of the base as a branch flag and returned `atan(2)` for `atan(0.5)`. It now agrees with the exact C++23 oracle.

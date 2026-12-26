@@ -23,6 +23,10 @@
 - [ ] Changes printed numbers (kind `numerical` or `numerical-correction`)
 - [ ] Changes what existing programs do or whether they compile (kind `breaking`, `refusal` or `semantics`)
 
+<!-- For a soundness refusal, give the diagnostic and phase, violated assumption,
+     same witness before and after (revisions and results), and a passing migration.
+     Mark unverified compatibility explicitly. See docs/RELEASE_POLICY.md. -->
+
 ## Related Issues
 
 <!-- Link any related issues here, e.g., "Fixes #123" or "Related to #456" -->
