@@ -50243,8 +50243,13 @@ impl Lowerer {
         loop_check(&!lo,big,zero,3,status,invalid)
         let short = worker_binary(&!lo,size.1,BinaryOp::OpLt,seven)
         loop_check(&!lo,short,zero,3,status,invalid)
-        let file = lo.emit_runtime_call1(make_name("read_file"),path_reg)
-        let length = file.0.emit_runtime_call1(make_name("str_len"),file.1)
+        // Read at most one byte past the largest valid input. The buffer
+        // belongs to the prefix, including on malformed input or early EOF.
+        let file = (*stream).values[1]
+        let read = lo.emit_runtime_call2(make_name("$prefix_read"),path_reg,file)
+        lo = read.0
+        loop_check(&!lo,read.1,size.1,3,status,invalid)
+        let length = lo.emit_runtime_call1(make_name("str_len"),file)
         lo = length.0
         loop_check(&!lo,length.1,size.1,3,status,invalid)
         let ascii = lowerer_emit_i64_const_mut(&!lo,48)
@@ -50253,7 +50258,7 @@ impl Lowerer {
         var i: usize = 0
         while i < 7 {
             let offset = lowerer_emit_i64_const_mut(&!lo,i as i64)
-            let byte = lo.emit_runtime_call2(make_name("str_char_at"),file.1,offset)
+            let byte = lo.emit_runtime_call2(make_name("str_char_at"),file,offset)
             lo = byte.0
             let digit = worker_binary(&!lo,byte.1,BinaryOp::OpSub,ascii)
             let low = worker_binary(&!lo,digit,BinaryOp::OpLt,zero)
@@ -50266,7 +50271,6 @@ impl Lowerer {
         }
         loop_check(&!lo,stream_id,expected,4,status,invalid)
         (*stream).values[0] = size.1
-        (*stream).values[1] = file.1
         lo
     }
 
@@ -50304,7 +50308,13 @@ impl Lowerer {
             return (lo,bit)
         }
         if kind == 255 { return (lo,args[2]) }
-        if kind == 257 || kind == 258 { return (lo,h) }
+        if kind == 257 {
+            let storage = ev_get(&!lo,h,6)
+            let drop_buf = lo.emit_runtime_call1(make_name("heap_free"),storage)
+            lo = drop_buf.0
+            return (lo,h)
+        }
+        if kind == 258 { return (lo,h) }
         if kind >= 259 {
             let proj = ev_get(&!lo,h,if kind == 261 { 0 } else { kind-258 })
             return (lo,proj)
@@ -50325,11 +50335,17 @@ impl Lowerer {
             }
             let status = lowerer_fresh_reg_mut(&!lo)
             var buf = PrefixStream { values: [0; 7] }
+            let capacity = lowerer_emit_i64_const_mut(&!lo,20007)
+            let storage = lo.emit_runtime_call1(make_name("heap_alloc"),capacity)
+            lo = storage.0
+            buf.values[1] = storage.1
+            ev_set(&!lo,data,6,storage.1)
+            let missing = worker_binary(&!lo,storage.1,BinaryOp::OpEq,zero)
+            loop_check(&!lo,missing,zero,2,status,invalid)
             lo = lo.lower_study_stream(args[3],args[2],status,invalid,&!buf)
             ev_set(&!lo,data,3,args[1])
             ev_set(&!lo,data,4,scale)
             ev_set(&!lo,data,5,buf.values[0])
-            ev_set(&!lo,data,6,buf.values[1])
             ev_set(&!lo,data,7,h)
             lowerer_emit_mut(&!lo,ir_jump(finish))
             lowerer_emit_mut(&!lo,ir_label(invalid))
@@ -50391,7 +50407,7 @@ impl Lowerer {
         ev_set(&!lo,data,0,bad)
         i = 1
         while i < 9 {
-            ev_set(&!lo,data,i,zero)
+            if i != 6 { ev_set(&!lo,data,i,zero) }
             i = i+1
         }
         lowerer_emit_mut(&!lo,ir_label(finish))
