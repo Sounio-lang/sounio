@@ -29,6 +29,27 @@ class ParityComparison(unittest.TestCase):
         self.results.write_text(text)
         return compare(self.selection, self.results, self.baseline, **options)
 
+    def test_absolute_rejects_even_unchanged_historical_failures(self):
+        for verdict in FAILURES:
+            with self.subTest(verdict=verdict):
+                self.baseline.write_text(f"{verdict}\ta\n")
+                text = f"{verdict}\ta\nAGREE\tb\n"
+                self.assertEqual(self.check(text), ([], [], []))
+                self.assertEqual(self.check(text, absolute=True),
+                                 ([], [("a", verdict, verdict)], []))
+                self.assertEqual(self.check("AGREE\ta\nAGREE\tb\n", absolute=True),
+                                 ([("a", verdict)], [], []))
+        self.selection.write_text("b\n")
+        self.assertEqual(self.check("AGREE\tb\n", absolute=True), ([], [], ["a"]))
+
+    def test_absolute_cannot_be_scoped_or_retire_rows(self):
+        gate = Path(__file__).with_name("engine_parity_gate.sh")
+        for opts in (["--only", "x"], ["--update-baseline"]):
+            result = subprocess.run(["bash", gate, "--absolute", *opts],
+                                    capture_output=True, timeout=5)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn(b"entire corpus", result.stderr)
+
     def test_all_new_nonagreements_still_fail(self):
         for verdict in FAILURES:
             with self.subTest(verdict=verdict):

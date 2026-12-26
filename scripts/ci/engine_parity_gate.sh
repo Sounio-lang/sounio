@@ -35,6 +35,7 @@
 # that conflation is the same bug this gate exists to catch.
 #
 # Usage
+#   scripts/ci/engine_parity_gate.sh --absolute         # require AGREE on every path
 #   scripts/ci/engine_parity_gate.sh                    # gate against baseline
 #   scripts/ci/engine_parity_gate.sh --update-baseline  # retire verified agreements
 #   scripts/ci/engine_parity_gate.sh --only PATTERN     # triage a subset
@@ -72,10 +73,12 @@ default_jobs=$(( cores - 2 ))
 [ "$default_jobs" -gt 8 ] && default_jobs=8
 JOBS="${SOUNIO_PARITY_JOBS:-$default_jobs}"
 
+ABSOLUTE=0
 UPDATE_BASELINE=0
 ONLY=""
 while [ $# -gt 0 ]; do
     case "$1" in
+        --absolute) ABSOLUTE=1; shift ;;
         --update-baseline) UPDATE_BASELINE=1; shift ;;
         --only)
             if [[ -z "${2:-}" || "${2:-}" == --* || -n "$ONLY" ]]; then
@@ -86,6 +89,11 @@ while [ $# -gt 0 ]; do
         *) echo "engine-parity: unknown argument: $1" >&2; exit 2 ;;
     esac
 done
+
+if [[ "$ABSOLUTE" = 1 && ( -n "$ONLY" || "$UPDATE_BASELINE" = 1 ) ]]; then
+    echo "[engine-parity] FAIL: --absolute requires the entire corpus and a read-only baseline" >&2
+    exit 2
+fi
 
 if [[ -n "$ONLY" && "$UPDATE_BASELINE" = 1 ]]; then
     echo "[engine-parity] FAIL: a subset cannot replace the full baseline" >&2
@@ -366,5 +374,6 @@ fi
 scope=full
 if [[ -n "$ONLY" ]]; then scope=subset; fi
 if [[ "$UPDATE_BASELINE" = 1 ]]; then scope=retire; fi
+if [[ "$ABSOLUTE" = 1 ]]; then scope=absolute; fi
 python3 scripts/ci/engine_parity_compare.py "$scope" "$WORK/expected.txt" \
     "$WORK/results.tsv" "$BASELINE"
