@@ -41,10 +41,40 @@ the compiler provenance, Lean version and input digests in the job log.
 `bash scripts/ci/robust_many_gate.sh --language` also builds the original
 `temporal_robust_many.sio` with its imported helpers, compares the output
 on four input streams, and requires E450 for a correlation below −0.500.
-The fixture comes from codex/darwin-map. The main branch at e1830fdee0
-lacks the temporal operations starting with test_martingale. This mode
-must fail there until the checker and lowering are connected. A passing
-kernel check alone does not establish front-end support.
+The same gate expands the contract table into 36 Sounio programs and
+executes each on four histories. Lean regenerates the contract descriptions
+and expected output in temporal.expected. The current-source CI job uses the
+descriptions as compiler inputs and compares the results with those rows.
+The checked-in bootstrap alone cannot compile these temporal operations.
+
+## Availability and precision
+
+`available_by(prefix, value, ceiling)` associates an expression with its
+declared prefix and a nonnegative ceiling in milli-units. Projection with
+`require_available(prefix, binding)` requires that prefix or a descendant.
+An unrelated prefix at the same depth fails with E476. For example,
+`available_by(h1,100+bit,10)` describes the interval [100,101] when
+bit comes from filtration_last(h1). Two primitive declarations are distinct
+coordinates even if they observe the same bit. Reusing one declaration
+preserves its identity. This is a modeling choice about uncertainty sources,
+independent of whether the observed numerical values coincide.
+
+The checked fragment includes integer literals, last-bit observations,
+projections, addition, subtraction, multiplication up to degree two and
+direct calls to pure i64 helpers with immutable locals. Interval arithmetic
+rejects unrepresentable intermediates. Linear intermediate certificates
+retain their own ceilings after expansion to the primitive axes. The final
+policy must be homogeneous quadratic in its direct axes. The solver expands
+the signed rows into a symmetric Hessian and computes the field at compile
+time. The nominal policy value still executes on the acquired observations.
+
+`robust_precision_milli::<RhoP250,RhoP750>(policy,left,right,extra,1000,500000,300000,200000,0)`
+uses the shared correlation interval [0.250,0.750]. After the policy come
+n distinct primitive declarations, one RMS ceiling, n positive prices and a
+zero-based field. Covariance uses the first two direct axes in declaration
+order. A negative endpoint uses RhoN. Individual pairwise intervals, general
+control flow through helpers and higher-order strategy calls are outside
+this frontend. E450 rejects malformed plans and E451 reports infeasibility.
 
 ## Sequential acquisition with a rebuilt compiler
 
@@ -90,5 +120,5 @@ FiltrationPrefix.lean proves exact binding checks and rejection of replay
 in a seal model. PredictableEvidence.lean and TestMartingales.lean establish
 the mathematical history and wealth rules. The executable comparison covers
 all two-bit histories for one adaptive strategy. It does not prove compiler
-refinement. The next unresolved call in the full temporal fixture is
-available_by, followed by require_available and robust_precision_milli.
+refinement. The additional Lean lemmas cover prefix transport,
+exclusion of future histories, mixed differences and cancellation.

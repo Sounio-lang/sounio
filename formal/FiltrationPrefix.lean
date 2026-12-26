@@ -51,3 +51,40 @@ end FiltrationPrefix
 #print axioms FiltrationPrefix.exact_pair
 #print axioms FiltrationPrefix.replay_rejected
 #print axioms FiltrationPrefix.second_stake
+
+namespace FiltrationPrefix
+
+-- A declaration is visible at an extension of its exact history. Equal
+-- lengths alone never suffice to exchange two unrelated prefixes.
+def available (a b : PredictableEvidence.History) : Prop :=
+  a.origin = b.origin ∧ ∃ tail, b.bits = a.bits ++ tail
+
+theorem transport {a b c : PredictableEvidence.History}
+    (ab : available a b) (bc : available b c) : available a c := by
+  obtain ⟨hab,u,hu⟩ := ab
+  obtain ⟨hbc,v,hv⟩ := bc
+  exact ⟨hab.trans hbc,u ++ v,by rw [hv,hu,List.append_assoc]⟩
+
+theorem no_future {a b : PredictableEvidence.History}
+    (later : b.bits.length < a.bits.length) : ¬ available a b := by
+  rintro ⟨_,tail,h⟩
+  rw [h,List.length_append] at later
+  omega
+
+-- history_outer accumulates both orders. This is precisely the mixed
+-- difference of a product of two linear forms, including on the diagonal.
+theorem outer_difference (k a b ai aj bi bj : Int) :
+    k*(a+ai+aj)*(b+bi+bj) - k*(a+ai)*(b+bi) -
+    k*(a+aj)*(b+bj) + k*a*b = k*ai*bj + k*aj*bi := by
+  grind
+
+theorem lineage_cancellation (x y z : Int) :
+    x*x + y*y - y*x - y*y + z*z = x*x - x*y + z*z := by
+  grind
+
+end FiltrationPrefix
+
+#print axioms FiltrationPrefix.transport
+#print axioms FiltrationPrefix.no_future
+#print axioms FiltrationPrefix.outer_difference
+#print axioms FiltrationPrefix.lineage_cancellation
