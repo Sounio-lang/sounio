@@ -24,6 +24,9 @@ fi
 [[ $# == 0 ]]
 source scripts/lib/resolve_souc.sh
 sounio_require_souc
+identity=tests/compiler/robust_many/prefix_identity.sio
+"$SOUC_BIN" build "$identity" -o "$tmp/identity"
+[[ $(timeout 10 "$tmp/identity") == 37 ]]
 "$SOUC_BIN" build "$src" -o "$tmp/native"
 histories() (
     cd "$tmp"
@@ -48,6 +51,8 @@ printf '%s\n' '-3 0 0 0 250 0' '-4 0 0 0 500 0' '0 1 1 1 750 1' '-2 0 0 0 500 0'
 histories ./native
 if [[ ${ROBUST_ARM64:-0} == 1 ]]; then
     "$SOUC_BIN" build "$src" --target aarch64-linux -o "$tmp/arm"
+    "$SOUC_BIN" build "$identity" --target aarch64-linux -o "$tmp/arm_id"
+    [[ $(timeout 10 qemu-aarch64 "$tmp/arm_id") == 37 ]]
     histories qemu-aarch64 ./arm
     echo FILTRATION_ARM64_OK
 fi
