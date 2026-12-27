@@ -1688,6 +1688,8 @@ var FO_SNAP_SRC: [i64; 64] = [0; 64]
 var FO_SNAP_REG: [i64; 64] = [0; 64]
 var FO_SNAP_CH: [i64; 64] = [0; 64]
 var FO_SNAP_N: i64 = 0
+// Scratch copy of one Hessian row while so_freeze_row_hess rebuilds it.
+var SO_FREEZE_H: [i64; 2080] = [0; 2080]
 // Per bind row: 1 + the declaring scope of a `var` that has only a residual slot.
 var FO_ROW_LATE_SCOPE: [i64; 128] = [0; 128]
 var FO_LATE_DONE: [i64; 64] = [0; 64]
@@ -24845,6 +24847,87 @@ impl Lowerer {
         (lo, ch)
     }
 
+    // The second-order half of fo_freeze_binding, run first so that a channel
+    // the gradient moves off is moved on both Hessian axes too. Every entry is
+    // copied, since it may be a slot that a later assignment writes.
+    fn so_freeze_row_hess(self, row: i64) -> Lowerer with Mut, Panic, Div, Alloc, IO {
+        var lo = self
+        if !lo.so_enabled || row >= 128 { return lo }
+        var to: [i64; 64] = [0; 64]
+        var k: i64 = 0
+        while k < FO_MAX_CH {
+            to[k as usize] = k
+            k = k + 1
+        }
+        var idx: i64 = 0
+        while idx < 2080 {
+            SO_FREEZE_H[idx as usize] = (*lo.big).so_bind_hess[(row * 2080 + idx) as usize]
+            idx = idx + 1
+        }
+        let nch = lo.fo_nchan
+        k = 0
+        while k < nch && k < FO_MAX_CH {
+            var used = false
+            var j: i64 = 0
+            while j < FO_MAX_CH {
+                if SO_FREEZE_H[lo.so_hess_idx(j, k) as usize] >= 0 { used = true }
+                j = j + 1
+            }
+            if used && lo.fo_reg_is_var_slot(lo.fo_sigma2[k as usize]) {
+                let sp = lo.fo_snapshot_channel(lo.fo_sigma2[k as usize])
+                lo = sp.0
+                if sp.1 >= 0 { to[k as usize] = sp.1 }
+            }
+            k = k + 1
+        }
+        idx = 0
+        while idx < 2080 {
+            var bg = lo.big
+            (*bg).so_bind_hess[(row * 2080 + idx) as usize] = 0 - 1
+            lo.big = bg
+            idx = idx + 1
+        }
+        var b: i64 = 0
+        while b < FO_MAX_CH {
+            var a: i64 = 0
+            while a <= b {
+                let old = SO_FREEZE_H[lo.so_hess_idx(a, b) as usize]
+                if old >= 0 {
+                    let na = to[a as usize]
+                    let nb = to[b as usize]
+                    let pair = lo.fresh_reg()
+                    lo = pair.0
+                    lo = lo.emit(ir_copy(pair.1, old))
+                    lo = lo.emit(ir_mark_float_reg(pair.1))
+                    var v = pair.1
+                    // Two channels that merge: d2f/dy2 = H_aa + 2 H_ab + H_bb.
+                    if a != b && na == nb {
+                        let tw = lo.fresh_reg()
+                        lo = tw.0
+                        lo = lo.emit(ir_binop_typed(tw.1, v, BinaryOp::OpAdd, v, true, true))
+                        lo = lo.emit(ir_mark_float_reg(tw.1))
+                        v = tw.1
+                    }
+                    let at = row * 2080 + lo.so_hess_idx(na, nb)
+                    let prev = (*lo.big).so_bind_hess[at as usize]
+                    if prev >= 0 {
+                        let sum = lo.fresh_reg()
+                        lo = sum.0
+                        lo = lo.emit(ir_binop_typed(sum.1, prev, BinaryOp::OpAdd, v, true, true))
+                        lo = lo.emit(ir_mark_float_reg(sum.1))
+                        v = sum.1
+                    }
+                    var bg = lo.big
+                    (*bg).so_bind_hess[at as usize] = v
+                    lo.big = bg
+                }
+                a = a + 1
+            }
+            b = b + 1
+        }
+        lo
+    }
+
     // Replace every slot register the new binding `name` still refers to by a
     // copy taken here.
     fn fo_freeze_binding(self, name: Name) -> Lowerer with Mut, Panic, Div, Alloc, IO {
@@ -24872,6 +24955,7 @@ impl Lowerer {
             }
         }
         if row < 0 { return lo }
+        lo = lo.so_freeze_row_hess(row)
         var k: i64 = 0
         while k < FO_MAX_CH {
             var s = (*lo.fo_bind).sens[(row * FO_MAX_CH + k) as usize]

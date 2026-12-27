@@ -12,6 +12,8 @@ previous 0.01 instead of 0.5, and `x = f()` for a plain `f` kept it instead of 0
 With no `measure()` before the declaration, a `var` updated inside an `if` or a
 loop body read an undefined register, printing 0 or an unrelated number.
 `measure(..).value` in an assignment now carries the measurement's uncertainty.
+A value computed from a `var` also keeps its curvature: after reassigning `acc`,
+`second_order_mean` of an earlier `acc * acc` dropped from 4.08 to 4.0.
 Release class: `numerical-correction`.
 
 Exact oracle: `tests/oracles/knowledge_var_reassign_keeps_uncertainty.cpp`,

@@ -23,4 +23,7 @@ int main() {
     // Variances: fully correlated sum, and a value minus itself.
     std::printf("loop_corr=%.6f\n", (0.1 + 0.2) * (0.1 + 0.2));
     std::printf("loop_cancel=%.6f\n", 0.0);
+    // E2[x^2] = mu^2 + var(x) for x = sum of two draws with u = 0.2.
+    std::printf("so_square=%.6f\n", 2.0 * 2.0 + 2.0 * 0.2 * 0.2);
+    std::printf("so_diff=%.6f\n", 0.0);
 }
