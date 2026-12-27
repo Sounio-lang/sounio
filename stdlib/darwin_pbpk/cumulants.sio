@@ -446,6 +446,108 @@ pub fn variance_budget_4th_from_hessian(
     return out
 }
 
+// Mixed third derivative d_i d_jj. Apply clearance increments before the
+// free-fraction multiplier, as in mc28_params_from_sample.
+fn m5_pair_auc(p: PBPKParams28, i: i32, di: f64, j: i32, dj: f64) -> f64 with Mut, Div, Panic {
+    if i < j { return m5_simulate_auc(m5_perturb(m5_perturb(p, i, di), j, dj), 5.0, 168.0) }
+    return m5_simulate_auc(m5_perturb(m5_perturb(p, j, dj), i, di), 5.0, 168.0)
+}
+
+// Contract the third derivative tensor with the diagonal input covariance.
+// Each ordered pair contributes c_i f_ijj v_i v_j, including i=j.
+fn m5_contract_third(p: PBPKParams28, priors: EpPrior28, der: DerivativeBudget) -> DerivativeBudget with Mut, Div, Panic, Epistemic {
+    if !der.success { return m5_derivatives_zero() }
+    var out = der
+    var i: i32 = 0
+    while i < priors.n {
+        let vi = priors.kn[i].variance
+        if vi <= 0.0 { i = i + 1; continue }
+        let hi = m5_step(priors.kn[i].value, vi)
+        let plus = m5_simulate_auc(m5_perturb(p, i, hi), 5.0, 168.0)
+        let minus = m5_simulate_auc(m5_perturb(p, i, 0.0 - hi), 5.0, 168.0)
+        if !m5_solve_ok(plus) || !m5_solve_ok(minus) { return m5_derivatives_zero() }
+        var j: i32 = 0
+        while j < priors.n {
+            if j != i && priors.kn[j].variance > 0.0 {
+                let vj = priors.kn[j].variance
+                let hj = m5_step(priors.kn[j].value, vj)
+                let pp = m5_pair_auc(p, i, hi, j, hj)
+                let pn = m5_pair_auc(p, i, hi, j, 0.0 - hj)
+                let np = m5_pair_auc(p, i, 0.0 - hi, j, hj)
+                let nn = m5_pair_auc(p, i, 0.0 - hi, j, 0.0 - hj)
+                if !m5_solve_ok(pp) || !m5_solve_ok(pn) || !m5_solve_ok(np) || !m5_solve_ok(nn) {
+                    return m5_derivatives_zero()
+                }
+                let dijj = ((pp + pn - 2.0 * plus) - (np + nn - 2.0 * minus)) / (2.0 * hi * hj * hj)
+                out.d3[i] = out.d3[i] + dijj * vj / vi
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// Expand in relative standard deviations, consistently through degree four.
+// For independent lognormal variables k3 = 3 v^2 / mean + O(CV^6),
+// central4 = 3 v^2 + O(CV^6), and excess k4 starts at degree six.
+// The Gaussian quadratic term already lives in the full Hessian budget.
+// Keeping the exact marginal tails here without the other sixth and
+// higher order terms biases the expansion for broad priors.
+fn m5_cv4_from_contraction(
+    derivatives: DerivativeBudget,
+    hessian:     Pbpk28HessianBudget,
+    priors:      EpPrior28,
+    u_mc:        f64,
+) -> VarianceBudget4th with Mut, Div, Panic, Epistemic {
+    var out = m5_variance_zero()
+    if !derivatives.success || !hessian.success { return out }
+    let n = priors.n
+
+    out.var_1st = hessian.var_first_order
+    out.var_hessian = hessian.var_second_order
+
+    var i: i32 = 0
+    var max_abs_corr: f64 = 0.0
+    while i < n {
+        let c = hessian.sensitivity[i]
+        let d = hessian.hessian[i * 8 + i]
+        let e = derivatives.d3[i]
+        let v = priors.kn[i].variance
+        let v_skew = c * d * 3.0 * v * v / priors.kn[i].value
+        let v_cubic = c * e * v * v
+
+        out.var_skewness = out.var_skewness + v_skew
+        out.var_cubic = out.var_cubic + v_cubic
+
+        let abs_corr = m5_abs(v_skew) + m5_abs(v_cubic)
+        if abs_corr > max_abs_corr {
+            max_abs_corr = abs_corr
+            out.dominant_index = i
+        }
+        i = i + 1
+    }
+
+    out.var_total = out.var_hessian + out.var_skewness + out.var_kurtosis + out.var_cubic
+    if out.var_total < 0.0 {
+        out.u_total = 0.0
+    } else {
+        out.u_total = m5_sqrt(out.var_total)
+    }
+    out.u_1st = m5_sqrt(out.var_1st)
+    out.u_2nd_hessian = m5_sqrt(out.var_hessian)
+    out.u_2nd_skewness = if out.var_skewness >= 0.0 { m5_sqrt(out.var_skewness) } else { 0.0 - m5_sqrt(0.0 - out.var_skewness) }
+    out.u_4th_kurtosis = if out.var_kurtosis >= 0.0 { m5_sqrt(out.var_kurtosis) } else { 0.0 - m5_sqrt(0.0 - out.var_kurtosis) }
+    out.u_4th_cubic = if out.var_cubic >= 0.0 { m5_sqrt(out.var_cubic) } else { 0.0 - m5_sqrt(0.0 - out.var_cubic) }
+
+    if u_mc > 1.0e-12 {
+        out.rel_hess_residual = m5_abs(out.u_2nd_hessian - u_mc) / u_mc
+        out.rel_fourth_residual = m5_abs(out.u_total - u_mc) / u_mc
+    }
+    out.success = true
+    return out
+}
+
 // M6 canonical MC truth: u_MC of AUC_blood(0-168 h) from
 // validation/pbpk28_mc_cross_validation.sio (LogNormal priors, N=2000,
 // seed=1729, dt=0.5 h). Re-derived 2026-09-26 after that module moved off the
@@ -455,11 +557,18 @@ pub fn variance_budget_4th_from_hessian(
 pub fn m5_pbpk28_u_mc_canonical() -> f64 { return 0.211790 }
 
 pub fn m5_pbpk28_convergence_budget() -> VarianceBudget4th with Mut, Div, Panic, Epistemic {
-    let prm = ep28_rapamycin_params()
+    var prm = ep28_rapamycin_params()
     let priors = ep28_rapamycin_priors()
+    // Use the same expansion point as mc28_params_from_sample, including
+    // renal clearance. The base drug record contains hepatic CL alone.
+    prm.cl_central = priors.kn[0].value + priors.kn[1].value
+    prm.kp[3] = priors.kn[3].value
+    prm.kp[1] = priors.kn[4].value
+    prm.kp[2] = priors.kn[5].value
+    prm.kp[7] = priors.kn[6].value
     let der = extract_pbpk28_derivatives(prm, priors, 5.0, 168.0)
     let hess = hessian_pbpk28_auc(prm, priors, 5.0, 168.0)
-    variance_budget_4th_from_hessian(der, hess, priors, m5_pbpk28_u_mc_canonical())
+    m5_cv4_from_contraction(m5_contract_third(prm, priors, der), hess, priors, m5_pbpk28_u_mc_canonical())
 }
 
 pub fn m5_pbpk28_second_order_reference() -> Pbpk28HessianBudget with Mut, Div, Panic, Epistemic {
