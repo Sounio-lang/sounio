@@ -1,0 +1,1 @@
+Preserve source identities in fusion and resolve small joint contrasts by QR. Contradictory dependent readings return R6. Fusion now reports separate solver and input rounding diagnostics and supports created and external reading identities.
