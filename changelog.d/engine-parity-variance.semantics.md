@@ -1,0 +1,1 @@
+Repeated use of the same reading in `x + x` now propagates four times its variance in the bootstrap compiler. The static variance bound for a measurement uses squared standard uncertainty. The existing E214 and E215 confidence checks continue to use relative uncertainty.
