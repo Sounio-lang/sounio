@@ -53,3 +53,15 @@ Qd128 division, and the gate reports a bitmask for any remaining failed test.
 I predict the six checks will now pass and publication will proceed; the
 saved present `inputs.tsv` and `outputs.tsv` remain the byte-identical
 comparison targets.
+
+## Follow-up after corrected reference run
+
+Job 57840 passed all six self-tests and both byte-identity checks, but its
+summary still had D-family failures. Audit showed that a joint node was being
+reopened correctly for an outer joint while `exact_seq` incorrectly used its
+first reopened axis when a joint was passed to a sequence. The reference now
+stores a separate committed linear coefficient for every node: a sequence
+uses that coefficient, while an enclosing joint reopens the retained axes.
+Before this next run I predict the D-family failures will disappear, the
+summary will have zero solver/input/flag failures, and the saved input/output
+byte comparisons will still pass.
