@@ -1,0 +1,300 @@
+// Local Laplace approximation for the 2-4-1 XOR network.
+// Four Bernoulli observations, independent N(0,20^2) priors including biases.
+// The MSE solution is only a starting point. No observation replication.
+use nn::epistemic_xor::{XorModel, XorPass, xor_epoch, xor_forward}
+use math::pure::{ln, sqrt}
+
+pub struct XorMatrix { pub a: [f64; 289] }
+pub struct XorObjective { pub loss: f64, pub grad: [f64; 17], pub norm2: f64 }
+
+fn blank_matrix() -> XorMatrix {
+    XorMatrix { a: [0.0; 289] }
+}
+
+pub fn xor_objective(m: &XorModel) -> XorObjective with Mut, Div, Panic, Epistemic {
+    var obj = XorObjective { loss: 0.0, grad: [0.0; 17], norm2: 0.0 }
+    var s = 0
+    while s < 4 {
+        let x = if s >= 2 { 1.0 } else { 0.0 }
+        let y = if s % 2 == 1 { 1.0 } else { 0.0 }
+        let r = xor_forward(m, x, y)
+        let prob = if x == y { 1.0 - r.p } else { r.p }
+        if prob <= 0.0 {
+            obj.loss = 1e100
+            obj.norm2 = 1e100
+            return obj
+        }
+        obj.loss = obj.loss - ln(prob)
+        let slope = if x == y { 1.0 / prob } else { -1.0 / prob }
+        var j = 0
+        while j < 17 {
+            obj.grad[j as usize] = obj.grad[j as usize] + slope * r.jac[j as usize]
+            j = j + 1
+        }
+        s = s + 1
+    }
+    var i = 0
+    while i < 17 {
+        let t = m.theta[i as usize]
+        obj.loss = obj.loss + 0.00125 * t * t
+        let g = obj.grad[i as usize] + 0.0025 * t
+        obj.grad[i as usize] = g
+        obj.norm2 = obj.norm2 + g * g
+        i = i + 1
+    }
+    obj
+}
+
+// Central differences of the full gradient retain the network curvature
+// terms. Symmetrize to remove finite-difference skew. Row-major matrices.
+pub fn xor_hessian(m: &!XorModel, step: f64) -> XorMatrix with Mut, Div, Panic, Epistemic {
+    var h = blank_matrix()
+    var j = 0
+    while j < 17 {
+        let old = m.theta[j as usize]
+        m.theta[j as usize] = old + step
+        let hi = xor_objective(m)
+        m.theta[j as usize] = old - step
+        let lo = xor_objective(m)
+        m.theta[j as usize] = old
+        var i = 0
+        while i < 17 {
+            let v = (hi.grad[i as usize] - lo.grad[i as usize]) / (4.0 * step)
+            h.a[(17*i+j) as usize] = h.a[(17*i+j) as usize] + v
+            h.a[(17*j+i) as usize] = h.a[(17*j+i) as usize] + v
+            i = i + 1
+        }
+        j = j + 1
+    }
+    h
+}
+
+// H + shift I = L L^T. Damping is for optimization only.
+pub fn xor_cholesky(h: &XorMatrix, shift: f64, l: &!XorMatrix) -> bool with Mut, Div, Panic {
+    var i = 0
+    while i < 17 {
+        var j = 0
+        while j <= i {
+            var v = h.a[(17*i+j) as usize]
+            var k = 0
+            while k < j {
+                v = v - l.a[(17*i+k) as usize] * l.a[(17*j+k) as usize]
+                k = k + 1
+            }
+            if i == j {
+                if !(v + shift > 0.0) { return false }
+                l.a[(17*i+j) as usize] = sqrt(v + shift)
+            } else {
+                l.a[(17*i+j) as usize] = v / l.a[(17*j+j) as usize]
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    true
+}
+
+// Return B = L^(-T), so B z has covariance H^(-1) for z ~ N(0,I).
+fn inverse_transpose(l: &XorMatrix) -> XorMatrix with Mut, Div, Panic {
+    var b = blank_matrix()
+    var j = 0
+    while j < 17 {
+        var i = j
+        while i >= 0 {
+            var v = if i == j { 1.0 } else { 0.0 }
+            var k = i + 1
+            while k <= j {
+                v = v - l.a[(17*k+i) as usize] * b.a[(17*k+j) as usize]
+                k = k + 1
+            }
+            b.a[(17*i+j) as usize] = v / l.a[(17*i+i) as usize]
+            i = i - 1
+        }
+        j = j + 1
+    }
+    b
+}
+
+pub fn xor_covariance(b: &XorMatrix) -> XorMatrix with Mut, Panic {
+    var c = blank_matrix()
+    var i = 0
+    while i < 17 {
+        var j = 0
+        while j < 17 {
+            var v = 0.0
+            var k = 0
+            while k < 17 {
+                v = v + b.a[(17*i+k) as usize] * b.a[(17*j+k) as usize]
+                k = k + 1
+            }
+            c.a[(17*i+j) as usize] = v
+            j = j + 1
+        }
+        i = i + 1
+    }
+    c
+}
+
+// Damped Newton with backtracking. Fail closed at a saddle or iteration cap.
+pub fn xor_fit_map(m: &!XorModel) -> XorMatrix with Mut, Div, Panic, Epistemic {
+    var n = 0
+    while n < 10000 {
+        let loss = xor_epoch(m, 4.0)
+        n = n + 1
+    }
+    var iter = 0
+    while iter < 200 {
+        let obj = xor_objective(m)
+        let h = xor_hessian(m, 0.0001)
+        var l = blank_matrix()
+        var shift = 0.0
+        while !xor_cholesky(&h, shift, &!l) {
+            shift = if shift == 0.0 { 0.0001 } else { 2.0 * shift }
+            assert(shift < 100.0)
+        }
+        let b = inverse_transpose(&l)
+        let c = xor_covariance(&b)
+        if obj.norm2 < 1e-16 {
+            assert(shift == 0.0)
+            var u = 0
+            while u < 17 {
+                m.sigma[u as usize] = sqrt(c.a[(18*u) as usize])
+                u = u + 1
+            }
+            return b
+        }
+        var rate = 1.0
+        let saved = m.theta
+        var accepted = false
+        while !accepted {
+            var i = 0
+            while i < 17 {
+                var v = 0.0
+                var j = 0
+                while j < 17 {
+                    v = v + c.a[(17*i+j) as usize] * obj.grad[j as usize]
+                    j = j + 1
+                }
+                m.theta[i as usize] = saved[i as usize] - rate * v
+                i = i + 1
+            }
+            let trial = xor_objective(m)
+            accepted = trial.loss < obj.loss
+            rate = rate * 0.5
+            assert(rate > 1e-12)
+        }
+        iter = iter + 1
+    }
+    assert(false)
+    blank_matrix()
+}
+
+// Delta method with all cross terms. This is a local scale, not coverage.
+pub fn xor_full_u(r: &XorPass, c: &XorMatrix) -> f64 with Mut, Div, Panic, Epistemic {
+    var v = 0.0
+    var i = 0
+    while i < 17 {
+        var j = 0
+        while j < 17 {
+            v = v + r.jac[i as usize] * c.a[(17*i+j) as usize] * r.jac[j as usize]
+            j = j + 1
+        }
+        i = i + 1
+    }
+    assert(v >= 0.0)
+    let prediction: Knowledge<f64> = measure(r.p, uncertainty: sqrt(v))
+    uncertainty_of(prediction.value)
+}
+
+pub struct XorSamples {
+    pub mean: [f64; 4],
+    pub sd: [f64; 4],
+    pub linear_sd: [f64; 4],
+    pub correct: [f64; 4],
+}
+
+// Park-Miller with Marsaglia polar pairs. One common draw for all four
+// rows and their linearizations. scale=1 samples the fitted local Gaussian.
+pub fn xor_mc(m: XorModel, b: &XorMatrix, count: i64, seed: i64, scale: f64) -> XorSamples with Mut, Div, Panic, Epistemic {
+    assert(count > 1 && seed > 0 && seed < 2147483647 && scale >= 0.0)
+    var out = XorSamples { mean: [0.0; 4], sd: [0.0; 4], linear_sd: [0.0; 4], correct: [0.0; 4] }
+    var linear_mean = [0.0; 4]
+    var jac = [0.0; 68]
+    var row = 0
+    while row < 4 {
+        let x = if row >= 2 { 1.0 } else { 0.0 }
+        let y = if row % 2 == 1 { 1.0 } else { 0.0 }
+        let r = xor_forward(&m, x, y)
+        var col = 0
+        while col < 17 {
+            jac[(17*row+col) as usize] = r.jac[col as usize]
+            col = col + 1
+        }
+        row = row + 1
+    }
+    var state = seed
+    var draw = m
+    var n = 0
+    while n < count {
+        var z = [0.0; 18]
+        var k = 0
+        while k < 18 {
+            state = (state * 48271) % 2147483647
+            let a = 2.0 * (state as f64) / 2147483647.0 - 1.0
+            state = (state * 48271) % 2147483647
+            let d = 2.0 * (state as f64) / 2147483647.0 - 1.0
+            let t = a * a + d * d
+            if t > 0.0 && t < 1.0 {
+                let f = sqrt(-2.0 * ln(t) / t)
+                z[k as usize] = a * f
+                z[(k+1) as usize] = d * f
+                k = k + 2
+            }
+        }
+        var i = 0
+        var delta = [0.0; 17]
+        while i < 17 {
+            var v = 0.0
+            var j = 0
+            while j < 17 {
+                v = v + b.a[(17*i+j) as usize] * z[j as usize]
+                j = j + 1
+            }
+            delta[i as usize] = scale * v
+            draw.theta[i as usize] = m.theta[i as usize] + scale * v
+            i = i + 1
+        }
+        n = n + 1
+        var s = 0
+        while s < 4 {
+            let x = if s >= 2 { 1.0 } else { 0.0 }
+            let y = if s % 2 == 1 { 1.0 } else { 0.0 }
+            let r = xor_forward(&draw, x, y)
+            var lin = 0.0
+            var q = 0
+            while q < 17 {
+                lin = lin + jac[(17*s+q) as usize] * delta[q as usize]
+                q = q + 1
+            }
+            // Welford accumulators for nonlinear predictions and linear shifts.
+            let e = r.p - out.mean[s as usize]
+            out.mean[s as usize] = out.mean[s as usize] + e / (n as f64)
+            out.sd[s as usize] = out.sd[s as usize] + e * (r.p - out.mean[s as usize])
+            let u = lin - linear_mean[s as usize]
+            linear_mean[s as usize] = linear_mean[s as usize] + u / (n as f64)
+            out.linear_sd[s as usize] = out.linear_sd[s as usize] + u * (lin - linear_mean[s as usize])
+            if (x == y && r.p < 0.5) || (x != y && r.p >= 0.5) {
+                out.correct[s as usize] = out.correct[s as usize] + 1.0
+            }
+            s = s + 1
+        }
+    }
+    var a = 0
+    while a < 4 {
+        out.sd[a as usize] = sqrt(out.sd[a as usize] / ((count-1) as f64))
+        out.linear_sd[a as usize] = sqrt(out.linear_sd[a as usize] / ((count-1) as f64))
+        out.correct[a as usize] = out.correct[a as usize] / (count as f64)
+        a = a + 1
+    }
+    out
+}

@@ -1,0 +1,106 @@
+// 2-4-1 sigmoid MLP. Slots 3j..3j+2 are input weights and bias of
+// hidden unit j. Slots 12..15 feed the output and 16 is its bias.
+use math::pure::{exp, sqrt}
+
+pub struct XorModel {
+    pub theta: [f64; 17],
+    pub sigma: [f64; 17],
+}
+
+pub struct XorPass {
+    pub p: f64,
+    pub u: f64,
+    pub jac: [f64; 17],
+}
+
+// Illustrative independent standard uncertainties at the current operating
+// point. They describe perturbations of deployed parameters, not a posterior
+// or the result of propagating initialization errors through the optimizer.
+pub fn xor_init() -> XorModel with Mut, Div, Panic {
+    var m = XorModel {
+        theta: [0.5, 0.3, 0.1, 0.4, 0.6, 0.2, -0.6, 0.3, -0.1,
+                0.8, -0.5, 0.3, 0.7, 0.2, -0.4, 0.5, 0.1],
+        sigma: [0.0; 17],
+    }
+    var i = 0
+    while i < 17 {
+        m.sigma[i as usize] = 0.01 + 0.001 * (i as f64)
+        i = i + 1
+    }
+    m
+}
+
+fn xor_sigmoid(z: f64) -> f64 with Div {
+    1.0 / (1.0 + exp(0.0 - z))
+}
+
+// Inputs are exact. Read each Knowledge source separately, then explicitly
+// contract the output Jacobian with the diagonal parameter covariance.
+// A loop reuses one measure site, so independence is indexed by parameter.
+pub fn xor_forward(m: &XorModel, x: f64, y: f64) -> XorPass with Mut, Div, Panic, Epistemic {
+    let w = m.theta
+    var h = [0.0; 4]
+    var z = w[16]
+    var j = 0
+    while j < 4 {
+        let a = j * 3
+        let t = xor_sigmoid(w[a as usize] * x + w[(a+1) as usize] * y + w[(a+2) as usize])
+        h[j as usize] = t
+        z = z + t * w[(12+j) as usize]
+        j = j + 1
+    }
+    let p = xor_sigmoid(z)
+    let d = p * (1.0 - p)
+    var jac = [0.0; 17]
+    jac[16] = d
+    j = 0
+    while j < 4 {
+        let a = j * 3
+        let t = h[j as usize]
+        let b = d * w[(12+j) as usize] * t * (1.0 - t)
+        jac[a as usize] = b * x
+        jac[(a+1) as usize] = b * y
+        jac[(a+2) as usize] = b
+        jac[(12+j) as usize] = d * t
+        j = j + 1
+    }
+    var variance = 0.0
+    var i = 0
+    while i < 17 {
+        let k: Knowledge<f64> = measure(w[i as usize], uncertainty: m.sigma[i as usize])
+        let g = jac[i as usize]
+        let contribution = g * k.value
+        variance = variance + variance_of(contribution)
+        i = i + 1
+    }
+    let prediction: Knowledge<f64> = measure(p, uncertainty: sqrt(variance))
+    XorPass { p: prediction.value, u: uncertainty_of(prediction.value), jac: jac }
+}
+
+// Full-batch descent on mean squared error. Return pre-update MSE.
+// A zero rate evaluates the current network without changing its weights.
+pub fn xor_epoch(m: &!XorModel, rate: f64) -> f64 with Mut, Div, Panic, Epistemic {
+    var grad = [0.0; 17]
+    var loss = 0.0
+    var s = 0
+    while s < 4 {
+        let x = if s >= 2 { 1.0 } else { 0.0 }
+        let y = if s % 2 == 1 { 1.0 } else { 0.0 }
+        let target = if x == y { 0.0 } else { 1.0 }
+        let r = xor_forward(m, x, y)
+        let e = r.p - target
+        loss = loss + e * e
+        var i = 0
+        while i < 17 {
+            grad[i as usize] = grad[i as usize] + 0.5 * e * r.jac[i as usize]
+            i = i + 1
+        }
+        s = s + 1
+    }
+    var k = 0
+    while k < 17 {
+        m.theta[k as usize] = m.theta[k as usize] - rate * grad[k as usize]
+        k = k + 1
+    }
+    loss * 0.25
+}
