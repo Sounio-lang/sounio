@@ -17,7 +17,7 @@ x86-64 set `ROBUST_TRACE=1` to compare outstanding mappings under
 strace after one and 4096 successful/infeasible solve pairs.
 
 Source intervals are closed. Price and ceiling inputs use integer
-milli-units as in the temporal contract. The unknown correlation is
+milli-units as in the temporal contract. With two type arguments the unknown correlation is
 shared by every pair. Its endpoints are in thousandths. The solver
 checks 1000+(n−1)·low ≥ 0 and high ≤ 1000 before planning. It minimizes
 the sum of ceil(price/(1+budget)) and prefers lexicographically larger
@@ -72,9 +72,44 @@ time. The nominal policy value still executes on the acquired observations.
 uses the shared correlation interval [0.250,0.750]. After the policy come
 n distinct primitive declarations, one RMS ceiling, n positive prices and a
 zero-based field. Covariance uses the first two direct axes in declaration
-order. A negative endpoint uses RhoN. Individual pairwise intervals, general
-control flow through helpers and higher-order strategy calls are outside
+order. A negative endpoint uses RhoN. General control flow through helpers and higher-order strategy calls are outside
 this frontend. E450 rejects malformed plans and E451 reports infeasibility.
+
+## Independent intervals for each pair
+
+See [temporal_robust_box.sio](temporal_robust_box.sio). For three sources
+the six arguments `RhoN400,RhoP200,RhoP100,RhoP500,RhoN100,RhoP300`
+specify intervals [−0.4,0.2], [0.1,0.5] and [−0.1,0.3] in order
+(left,right), (left,extra), (right,extra). For n sources use n(n−1)
+arguments, two per strict upper triangle entry in row order. The numeric
+entry point `robust_solve_box` takes two additional caller-owned n×n
+vectors with this same upper triangle in thousandths. The diagonal is
+implicitly 1000. Passing two null handles selects the shared parameter.
+
+Every matrix in the Cartesian product must be positive semidefinite.
+For example, three copies of [0,0.9] pass as one shared parameter.
+The independent box fails E450 because (0,0.9,0.9) has determinant −0.62.
+The checker first tests diagonal dominance. Otherwise it minimizes the
+quadratic form for each sign pattern, ignoring a simultaneous sign flip.
+It tests those matrices by fraction-free elimination with signed base-65536
+digits. A zero pivot is admissible only with a zero remaining row. For the
+worst variance it maximizes each pair contribution using the sign of the
+product of the two scaled gradients. Runtime can grow exponentially with
+the number of varying sources.
+
+The example returns budgets (5,3,2), cost 225001, RMS bound 934, absolute
+bound 1218, variance 869272 and covariance interval [−6,3]. The absolute
+ceiling is independent of the RMS limit of 80000000. The checker reserves
+the largest signed i64 for detecting exhausted intermediate ceilings.
+Source caps remain bounded by 4096.
+
+`bash scripts/ci/temporal_precision_gate.sh --box` uses the rebuilt
+compiler. Lean regenerates box.expected and box.filters with a separate
+three-source oracle that checks all principal minors at all eight corners.
+The gate compares 125 classifications and executes 36 contracts plus five
+permutation or higher-dimensional cases. The largest uses 12 sources.
+RobustBox.lean proves endpoint and pivot rules over integers. Limb storage,
+loop refinement and native lowering remain outside those proofs.
 
 ## Sequential acquisition with a rebuilt compiler
 
@@ -89,6 +124,7 @@ export MADAROS_RAW_BIN="$work/madaros" SOUNIO_MADAROS_BIN="$work/madaros"
 export SOUNIO_MADAROS_AVAILABLE=1
 bash scripts/ci/filtration_prefix_gate.sh --proof
 ROBUST_ARM64=1 bash scripts/ci/filtration_prefix_gate.sh
+ROBUST_ARM64=1 bash scripts/ci/temporal_precision_gate.sh --box
 ```
 
 Omit ROBUST_ARM64 when qemu-aarch64 is unavailable. Lean Proofs regenerates

@@ -1,0 +1,1 @@
+- On Madaros x86-64 Linux, an `extern "C" from "library"` call resolves its symbol in the declared shared library even when an earlier ELF dependency exports the same name. The process exits with status 126 if the declared library does not provide the symbol, including when one of its dependencies exports it.

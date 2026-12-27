@@ -11,6 +11,7 @@ use algebra::sedenion_adaptation::{
     sedenion_annihilation_residual, sedenion_signed_masks_valid, sedenion_recurrence_bad_output,
     sedenion_so4_plan_status, sedenion_so4_macro_ergodic_det_i64, sedenion_boxkite_cms_status,
 }
+use linker::ffi_library::{ffi_implicit_library, ffi_binding_find}
 use check::refinement::*
 use check::gradient_topology::{GTT_QUERY_SEEN}
 use check::types::*
@@ -1444,7 +1445,7 @@ fn setup_intrinsics(tbl: *mut FnSigTable) with Mut, Panic, Div, Alloc {
         effect_count: 0,
         is_kernel: false,
         is_epistemic_kernel: false,
-        is_extern: false, type_params: None,
+        is_extern: false, ffi_binding: 0, type_params: None,
         is_linear_closure: false,
         linear_capture_count: 0,
         epistemic_epsilon: 0.0 - 1.0,
@@ -1516,7 +1517,7 @@ fn setup_intrinsics(tbl: *mut FnSigTable) with Mut, Panic, Div, Alloc {
         effect_count: 0,
         is_kernel: false,
         is_epistemic_kernel: false,
-        is_extern: false, type_params: None,
+        is_extern: false, ffi_binding: 0, type_params: None,
         is_linear_closure: false,
         linear_capture_count: 0,
         epistemic_epsilon: 0.0 - 1.0,
@@ -1559,7 +1560,7 @@ fn setup_intrinsics(tbl: *mut FnSigTable) with Mut, Panic, Div, Alloc {
         effect_count: 0,
         is_kernel: false,
         is_epistemic_kernel: false,
-        is_extern: false, type_params: None,
+        is_extern: false, ffi_binding: 0, type_params: None,
         is_linear_closure: false,
         linear_capture_count: 0,
         epistemic_epsilon: 0.0 - 1.0,
@@ -1611,7 +1612,7 @@ fn setup_intrinsics(tbl: *mut FnSigTable) with Mut, Panic, Div, Alloc {
         effect_count: 0,
         is_kernel: false,
         is_epistemic_kernel: false,
-        is_extern: false, type_params: None,
+        is_extern: false, ffi_binding: 0, type_params: None,
         is_linear_closure: false,
         linear_capture_count: 0,
         epistemic_epsilon: 0.0 - 1.0,
@@ -1651,7 +1652,7 @@ fn setup_intrinsics(tbl: *mut FnSigTable) with Mut, Panic, Div, Alloc {
         effect_count: 0,
         is_kernel: false,
         is_epistemic_kernel: false,
-        is_extern: false, type_params: None,
+        is_extern: false, ffi_binding: 0, type_params: None,
         is_linear_closure: false,
         linear_capture_count: 0,
         epistemic_epsilon: 0.0 - 1.0,
@@ -1697,7 +1698,7 @@ fn setup_intrinsics(tbl: *mut FnSigTable) with Mut, Panic, Div, Alloc {
         effect_count: 0,
         is_kernel: false,
         is_epistemic_kernel: false,
-        is_extern: false, type_params: None,
+        is_extern: false, ffi_binding: 0, type_params: None,
         is_linear_closure: false,
         linear_capture_count: 0,
         epistemic_epsilon: 0.0 - 1.0,
@@ -1731,7 +1732,7 @@ fn setup_intrinsics(tbl: *mut FnSigTable) with Mut, Panic, Div, Alloc {
         effect_count: 0,
         is_kernel: false,
         is_epistemic_kernel: false,
-        is_extern: false, type_params: None,
+        is_extern: false, ffi_binding: 0, type_params: None,
         is_linear_closure: false,
         linear_capture_count: 0,
         epistemic_epsilon: 0.0 - 1.0,
@@ -2806,7 +2807,7 @@ fn ns_summary_find_def(sig_id: i64) -> FnDef with Mut, Panic, Div {
         body: Block { stmts: None, span: Span { file_id: 0, start: 0, end: 0 } },
         span: Span { file_id: 0, start: 0, end: 0 },
         is_kernel: false,
-        is_extern: false,
+        is_extern: false, ffi_binding: 0,
         type_params: None,
     }
     var found = false
@@ -4247,7 +4248,7 @@ fn checker_lower_fn_type_expr_mut(c: *mut Checker, te: TypeExpr) -> TypeEntry wi
         effect_count: eff_pair.count,
         is_kernel: false,
         is_epistemic_kernel: false,
-        is_extern: false, type_params: None,
+        is_extern: false, ffi_binding: 0, type_params: None,
         is_linear_closure: false,
         linear_capture_count: 0,
         epistemic_epsilon: 0.0 - 1.0,
@@ -6452,6 +6453,17 @@ fn checker_collect_fn_params_mut(c: *mut Checker, opt: Option<Box<ParamList> >) 
     }
 }
 
+fn checker_ffi_binding_collision(fd: &FnDef) -> bool with Mut, Panic, Div, Alloc, IO {
+    let name = (*fd).name
+    if (*fd).ffi_binding == 0 { return ffi_binding_find(name) > 0 }
+    name_is_native_backend_builtin(name) || is_native_libm_name(name)
+        || name_eq_lit(name, "main")
+        || name_eq_lit(name, "panic") || name_eq_lit(name, "read_byte")
+        || name_eq_lit(name, "arena_mark") || name_eq_lit(name, "arena_reset")
+        || name_eq_lit(name, "sample_uniform") || name_eq_lit(name, "read_line")
+        || name_eq_lit(name, "untracked_counter")
+}
+
 fn checker_collect_fn_def_inplace(c: *mut Checker, opt: Option<Box<FnDef> >, visibility: Visibility, defining_module: AstPath) with Mut, Panic, Div, Alloc, IO {
     match opt {
         Some(fd) => {
@@ -6462,6 +6474,11 @@ fn checker_collect_fn_def_inplace(c: *mut Checker, opt: Option<Box<FnDef> >, vis
             // after, mirroring the saved_effects pair below.
             let saved_fn_name = (*c).current_fn_name
             (*c).current_fn_name = name
+            if checker_ffi_binding_collision(&(*fd)) {
+                print("error: conflicting declared FFI binding ")
+                println(str_from_bytes(name.buf, name.len))
+                checker_report_error_at_inplace(c, (*fd).span, 250, 0, 0, 0)
+            }
             e035_note_fn(name)
             // Effects must be current BEFORE parameter types lower. The ZD
             // family interrogates `with ZD` at the parameter; collecting the
@@ -6580,7 +6597,7 @@ fn checker_collect_fn_def_inplace(c: *mut Checker, opt: Option<Box<FnDef> >, vis
                 effect_count: kernel_effect_count,
                 is_kernel: is_kernel_fn,
                 is_epistemic_kernel: has_epistemic_param,
-                is_extern: (*fd).is_extern, type_params: (*fd).type_params,
+                is_extern: (*fd).is_extern, ffi_binding: (*fd).ffi_binding, type_params: (*fd).type_params,
                 is_linear_closure: false,
                 linear_capture_count: 0,
                 epistemic_epsilon: 0.0 - 1.0,
@@ -9752,7 +9769,7 @@ fn checker_collect_impl_method_inplace(c: *mut Checker, item: Item, type_name: N
                 effect_count: fn_effect_count,
                 is_kernel: false,
                 is_epistemic_kernel: false,
-                is_extern: false, type_params: (*fd).type_params,
+                is_extern: false, ffi_binding: 0, type_params: (*fd).type_params,
                 is_linear_closure: false,
                 linear_capture_count: 0,
                 epistemic_epsilon: 0.0 - 1.0,
@@ -10783,7 +10800,9 @@ fn history_available(c: *mut Checker, e: &Expr, dst: *mut PrefixBinding, k: i64)
                     }
                     if raw_read && (*dst).derived { return false }
                 } else if index == 2 && k == 265 {
-                    if x.kind != ExprKind::ExprIntLit || x.int_val < 0 || x.int_val > 80000000 { return false }
+                    // Only intermediate charges need room for a one-past-ceiling sentinel.
+                    // Source caps and squared RMS limits are checked separately by the solver.
+                    if x.kind != ExprKind::ExprIntLit || x.int_val < 0 || x.int_val == 9223372036854775807 { return false }
                     (*dst).rate = x.int_val
                 } else { return false }
                 index = index+1
@@ -10912,7 +10931,7 @@ fn history_rows(dst: *mut PrefixBinding, n: i64) -> i64 with Mut, Panic, Div {
     width
 }
 
-fn history_plan(e: &Expr, dst: *mut PrefixBinding, n: i64, t: *mut RobustInput, roots: i64, result: i64) -> i64 with Mut, Alloc, Panic, Div {
+fn history_plan(e: &Expr, dst: *mut PrefixBinding, n: i64, t: *mut RobustInput, roots: i64, result: i64, lo: i64, hi: i64) -> i64 with Mut, Alloc, Panic, Div {
     var args = (*e).args
     var i: i64 = 0
     var field: i64 = 0
@@ -10986,7 +11005,7 @@ fn history_plan(e: &Expr, dst: *mut PrefixBinding, n: i64, t: *mut RobustInput, 
         rp_set_word((*t).second,i as usize,rp_word((*t).limits,(second+i) as usize))
         i = i+1
     }
-    let rc = robust_solve(t,result)
+    let rc = robust_solve_box(t,result,lo,hi)
     if rc == 0 { (*dst).rate = rp_word(result,field as usize) }
     rc
 }
@@ -11005,24 +11024,47 @@ fn history_query(e: &Expr, dst: *mut PrefixBinding, f: *mut Expr) -> i64 with Mu
     if n*n > 268435454 { return 450 }
     var types = (*e).type_args
     match types { None => { types = (*f).type_args } Some(_) => {} }
-    var low: i64 = 0
-    var high: i64 = 0
-    match types {
-        Some(a) => {
-            low = history_rho(&(*a).head)
-            match (*a).tail {
-                Some(b) => {
-                    high = history_rho(&(*b).head)
-                    match (*b).tail { Some(_) => return 450, None => {} }
-                }
-                None => return 450
-            }
+    var cursor = types
+    var arity: i64 = 0
+    while true {
+        match cursor {
+            Some(a) => { arity = arity+1 cursor = (*a).tail }
+            None => break
         }
-        None => return 450
     }
-    if low < 0-1000 || low > high || high > 1000 { return 450 }
+    if arity != 2 && arity != n*(n-1) { return 450 }
     let width = history_rows(dst,n)
     if width > 268435454 { return 450 }
+    var lo: i64 = 0
+    var hi: i64 = 0
+    if arity > 2 { lo = rp_vector(n*n) hi = rp_vector(n*n) }
+    var low: i64 = 0
+    var high: i64 = 0
+    var row: i64 = 0
+    var col: i64 = 1
+    cursor = types
+    while true {
+        match cursor {
+            Some(a) => {
+                low = history_rho(&(*a).head)
+                match (*a).tail {
+                    Some(b) => {
+                        high = history_rho(&(*b).head)
+                        cursor = (*b).tail
+                    }
+                    None => break
+                }
+                if arity > 2 {
+                    let at = (row*n+col) as usize
+                    rp_set_word(lo,at,low)
+                    rp_set_word(hi,at,high)
+                    col = col+1
+                    if col == n { row = row+1 col = row+1 }
+                }
+            }
+            None => break
+        }
+    }
     var query = RobustInput {
         low: low, high: high, rms: 0, absolute: 0, limits: rp_vector(width),
         floors: rp_vector(n), caps: rp_vector(n), prices: rp_vector(n),
@@ -11031,7 +11073,8 @@ fn history_query(e: &Expr, dst: *mut PrefixBinding, f: *mut Expr) -> i64 with Mu
     }
     let roots = rp_vector(n)
     let result = rp_vector(n+6)
-    let rc = history_plan(e,dst,n,&!query as *mut RobustInput,roots,result)
+    let rc = history_plan(e,dst,n,&!query as *mut RobustInput,roots,result,lo,hi)
+    if lo != 0 { heap_free(lo as *mut u8) heap_free(hi as *mut u8) }
     heap_free(roots as *mut u8)
     heap_free(result as *mut u8)
     heap_free(query.limits as *mut u8)
@@ -16931,7 +16974,7 @@ fn checker_check_closure_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry wit
         effect_count: inferred_effect_count,
         is_kernel: false,
         is_epistemic_kernel: false,
-        is_extern: false, type_params: None,
+        is_extern: false, ffi_binding: 0, type_params: None,
         is_linear_closure: capture_linear,
         linear_capture_count: capture_linear_count,
         epistemic_epsilon: capture_epsilon,
@@ -19721,7 +19764,7 @@ fn checker_fn_sig_visible_inplace(c: *mut Checker, sig_id: i64) -> bool with Mut
     // allow-list as E250 (#1622). Without this, the first module that declared
     // `extern "C" { fn sqrt; }` owns a private sig that prefer_module falls
     // through to, and every later module's `sqrt(...)` becomes E175.
-    if sig.is_extern && name_is_native_backend_builtin(sig.name) {
+    if sig.is_extern && sig.ffi_binding == 0 && name_is_native_backend_builtin(sig.name) {
         return true
     }
     let vis_kind = sig.visibility_kind
@@ -20560,7 +20603,7 @@ fn checker_check_call_direct_sig_inplace(c: *mut Checker, e: Expr, direct_sig_id
     // implement. This is the live arm -- a plain ident callee resolves via
     // direct_sig_id and returns below, never reaching the TyFn fallback.
     var refused_unimplemented = false
-    if direct_sig.is_extern && !name_is_native_backend_builtin(direct_sig.name) && !name_is_dynlink_extern(direct_sig.name) {
+    if direct_sig.is_extern && direct_sig.ffi_binding == 0 && !name_is_native_backend_builtin(direct_sig.name) && !name_is_dynlink_extern(direct_sig.name) {
         checker_report_error_at_inplace(c, e.span, 250, 0, 0, 0)
         refused_unimplemented = true
     }
@@ -20734,7 +20777,7 @@ fn checker_check_call_indirect_with_ctx_inplace(c: *mut Checker, e: Expr, callee
         // bodyless instead of giving it a ffi_<name> forwarding body, because
         // a wrapper body carries is_extern false and this arm never fires.
         var refused_unimplemented = false
-        if sig.is_extern && !name_is_native_backend_builtin(sig.name) && !name_is_dynlink_extern(sig.name) {
+        if sig.is_extern && sig.ffi_binding == 0 && !name_is_native_backend_builtin(sig.name) && !name_is_dynlink_extern(sig.name) {
             checker_report_error_at_inplace(c, e.span, 250, 0, 0, 0)
             refused_unimplemented = true
         }
@@ -38419,21 +38462,7 @@ fn checker_check_libm_call_inplace(c: *mut Checker, e: Expr, name: Name) with Mu
 // Kept out of name_is_native_backend_builtin so extern_builtin_mirror_gate
 // stays a two-list truth; E250 sites consult this separately.
 fn name_is_dynlink_extern(n: Name) -> bool with Mut, Panic, Div, Alloc, IO {
-    if name_eq_lit(n, "kl14b_add") { return true }
-    if name_eq_lit(n, "kl14c_add") { return true }
-    if name_eq_lit(n, "kl14c_mul") { return true }
-    if name_eq_lit(n, "kl14c_neg") { return true }
-    if name_eq_lit(n, "kl14d_a") { return true }
-    if name_eq_lit(n, "kl14d_b") { return true }
-    if name_eq_lit(n, "kl14d_align_probe") { return true }   // #2537 witness
-    if name_eq_lit(n, "ZSTD_compress") { return true }
-    if name_eq_lit(n, "ZSTD_decompress") { return true }
-    if name_eq_lit(n, "ZSTD_isError") { return true }
-    if name_eq_lit(n, "dlopen") { return true }
-    if name_eq_lit(n, "dlsym") { return true }
-    if name_eq_lit(n, "dlclose") { return true }
-    if name_eq_lit(n, "dlerror") { return true }
-    false
+    ffi_implicit_library(n) > 0
 }
 
 fn name_is_native_backend_builtin(n: Name) -> bool with Mut, Panic, Div, Alloc, IO {
@@ -41737,7 +41766,7 @@ impl Checker {
             effect_count: effect_count,
             is_kernel: false,
             is_epistemic_kernel: false,
-            is_extern: false, type_params: None,
+            is_extern: false, ffi_binding: 0, type_params: None,
             is_linear_closure: false,
             linear_capture_count: 0,
             epistemic_epsilon: 0.0 - 1.0,
@@ -43773,6 +43802,11 @@ impl Checker {
             Some(fd) => {
                 let __r = self.collect_fn_params((*fd).params)
                 var c = __r.checker
+                if checker_ffi_binding_collision(&(*fd)) {
+                    print("error: conflicting declared FFI binding ")
+                    println(str_from_bytes(name.buf, name.len))
+                    c = c.report_error_at((*fd).span, 250, 0, 0, 0)
+                }
                 let params = __r.params
                 let param_count = __r.count
                 let ret_pair = c.lower_opt_return_type((*fd).return_type)
@@ -43930,7 +43964,7 @@ impl Checker {
                     effect_count: kernel_effect_count,
                     is_kernel: is_kernel_fn,
                     is_epistemic_kernel: has_epistemic_param,
-                    is_extern: (*fd).is_extern, type_params: (*fd).type_params,
+                    is_extern: (*fd).is_extern, ffi_binding: (*fd).ffi_binding, type_params: (*fd).type_params,
                     is_linear_closure: false,
                     linear_capture_count: 0,
                     epistemic_epsilon: 0.0 - 1.0,
@@ -45014,7 +45048,7 @@ impl Checker {
                     effect_count: fn_effect_count,
                     is_kernel: false,
                     is_epistemic_kernel: false,
-                    is_extern: false, type_params: None,
+                    is_extern: false, ffi_binding: 0, type_params: None,
                     is_linear_closure: false,
                     linear_capture_count: 0,
                     epistemic_epsilon: 0.0 - 1.0,
@@ -47473,7 +47507,7 @@ impl Checker {
             // on the in-place arm above, and the fixture that pins it,
             // tests/run-pass/ffi_declared_never_called_is_legal.sio.
             var refused_unimplemented = false
-            if sig.is_extern && !name_is_native_backend_builtin(sig.name) && !name_is_dynlink_extern(sig.name) {
+            if sig.is_extern && sig.ffi_binding == 0 && !name_is_native_backend_builtin(sig.name) && !name_is_dynlink_extern(sig.name) {
                 c = c.report_error_at(e.span, 250, 0, 0, 0)
                 refused_unimplemented = true
             }
@@ -51183,7 +51217,7 @@ impl Checker {
             effect_count: inferred_effect_count,
             is_kernel: false,
             is_epistemic_kernel: false,
-            is_extern: false, type_params: None,
+            is_extern: false, ffi_binding: 0, type_params: None,
             is_linear_closure: capture_linear,
             linear_capture_count: capture_linear_count,
             epistemic_epsilon: capture_epsilon,
