@@ -14,6 +14,7 @@ use algebra::sedenion_adaptation::{
 use check::refinement::*
 use check::gradient_topology::{GTT_QUERY_SEEN}
 use check::types::*
+use check::robust_precision::*
 use check::defs::*
 use check::owl_el::{el_ingest_ontology, el_decide_admissible, el_print_derivation, el_explain_enabled, el_derivation_lines, el_derivation_line, el_theory_count, el_theory_line}
 use check::env::*
@@ -377,6 +378,8 @@ pub struct Checker {
     // and published onto the closure's FnSig. A named fn body does NOT set this,
     // so its missing effects still fail E035 (effect_missing and friends).
     pub in_closure_body: bool,
+    pub history_defs: Option<Box<HistoryDef> >,
+    pub open_prefixes: i64,
     pub multitest_count: i64,
     pub multitest_corrected: bool,
     pub last_literal_int: i64,
@@ -2911,6 +2914,8 @@ pub fn checker_new() -> Checker with Mut, Panic, Div, Alloc {
         current_sig_id: 0 - 1,
         current_sig_name: empty_name(),
         in_closure_body: false,
+        history_defs: None,
+        open_prefixes: 0,
         multitest_count: 0,
         multitest_corrected: false,
         last_literal_int: 0,
@@ -3060,6 +3065,8 @@ pub fn checker_init_in_place(raw: *mut Checker) with Mut, Panic, Div, Alloc {
     (*raw).current_sig_id = 0 - 1
     (*raw).current_sig_name = empty_name()
     (*raw).in_closure_body = false
+    (*raw).open_prefixes = 0
+    (*raw).history_defs = None
     (*raw).multitest_count = 0
     (*raw).multitest_corrected = false
     (*raw).last_literal_int = 0
@@ -6588,6 +6595,14 @@ fn checker_collect_fn_def_inplace(c: *mut Checker, opt: Option<Box<FnDef> >, vis
             // FnSigTable by value (one of the large-aggregate copies the *mut
             // conversion eliminates).
             let sig_id = fn_sig_table_add((*c).fn_sigs, sig)
+            if sig_id >= 0 && !(*fd).is_extern && ret_ty.kind == TypeKind::TyI64 {
+                match (*fd).effects {
+                    None => {
+                        (*c).history_defs = Some(Box::new(HistoryDef { sig_id: sig_id, owner: (*c).current_module_id, def: *fd, next: (*c).history_defs }))
+                    }
+                    Some(_) => {}
+                }
+            }
             if sig_id >= 0 && op2_returns(&(*fd)) {
                 let mid = (*c).current_module_id
                 if mid >= 0 && mid < 256 { OP2.modules[mid as usize] = true }
@@ -10483,7 +10498,765 @@ fn checker_expr_provenance_opt(c: *mut Checker, opt: Option<Box<Expr> >) -> i64 
     checker_expr_provenance(c, *ptr)
 }
 
+// Evaluate a closed, pure integer expression over the current history.
+// For a primitive observation only the interval matters. After a projection
+// a linear term names its distinct certificate, even if two intervals agree.
+struct HistoryTerm {
+    coeff: i64, x: i64, y: i64, tail: Option<Box<HistoryTerm> >,
+}
+struct HistoryValue {
+    low: i64, high: i64, terms: Option<Box<HistoryTerm> >,
+}
+struct HistoryLocal {
+    name: Name, value: i64, tail: Option<Box<HistoryLocal> >,
+}
+struct HistoryScope {
+    inputs: Option<Box<PrefixBinding> >, target: i64, module_id: i64,
+    locals: Option<Box<HistoryLocal> >, root: bool,
+}
+
+fn history_before(earlier: i64, later: i64) -> bool with Mut, Panic, Div {
+    var cursor = later
+    while cursor != 0 {
+        if earlier == cursor { return true }
+        let h = cursor as *mut PrefixBinding
+        cursor = (*h).origin
+    }
+    false
+}
+
+fn history_value(lo: i64, hi: i64, terms: Option<Box<HistoryTerm> >) -> i64 with Mut, Alloc {
+    let p = Box::new(HistoryValue { low: lo, high: hi, terms: terms })
+    (p as *mut HistoryValue) as i64
+}
+
+fn history_product_fits(a: i64,b: i64) -> bool with Mut, Panic, Div {
+    if a == 0 || b == 0 { return true }
+    let bottom = 0-9223372036854775807-1
+    let top = 9223372036854775807
+    if a > 0 {
+        if b > 0 { return a <= top/b }
+        return b >= bottom/a
+    }
+    if b > 0 { return a >= bottom/b }
+    a >= top/b
+}
+
+fn history_plus_fits(a: i64,b: i64,sub: bool) -> bool with Mut, Panic, Div {
+    let bottom = 0-9223372036854775807-1
+    let top = 9223372036854775807
+    if sub {
+        if b < 0 { return a <= top+b }
+        return a >= bottom+b
+    }
+    if b < 0 { return a >= bottom-b }
+    a <= top-b
+}
+
+fn history_binary(left: i64, right: i64, op: BinaryOp) -> i64 with Mut, Panic, Div, Alloc {
+    if left == 0 || right == 0 { return 0 }
+    let a = left as *mut HistoryValue
+    let b = right as *mut HistoryValue
+    if op == BinaryOp::OpAdd || op == BinaryOp::OpSub {
+        let sub = op == BinaryOp::OpSub
+        let first = if sub { (*b).high } else { (*b).low }
+        let last = if sub { (*b).low } else { (*b).high }
+        if !history_plus_fits((*a).low,first,sub) || !history_plus_fits((*a).high,last,sub) { return 0 }
+        var terms = (*a).terms
+        var cur = (*b).terms
+        while true {
+            match cur {
+                Some(p) => {
+                    if sub && (*p).coeff == 0-9223372036854775807-1 { return 0 }
+                    let v = if sub { 0-(*p).coeff } else { (*p).coeff }
+                    terms = Some(Box::new(HistoryTerm { coeff: v, x: (*p).x, y: (*p).y, tail: terms }))
+                    cur = (*p).tail
+                }
+                None => break
+            }
+        }
+        if sub { return history_value((*a).low-first,(*a).high-last,terms) }
+        return history_value((*a).low+first,(*a).high+last,terms)
+    }
+    if op != BinaryOp::OpMul { return 0 }
+    var lo = 9223372036854775807
+    var hi = 0-9223372036854775807-1
+    var i: i64 = 0
+    while i < 4 {
+        let u = if i < 2 { (*a).low } else { (*a).high }
+        let v = if i%2 == 0 { (*b).low } else { (*b).high }
+        if !history_product_fits(u,v) { return 0 }
+        let z = u*v
+        if z < lo { lo = z }
+        if z > hi { hi = z }
+        i = i+1
+    }
+    var out: Option<Box<HistoryTerm> > = None
+    var outer = (*a).terms
+    while true {
+        match outer {
+            Some(p) => {
+                var inner = (*b).terms
+                while true {
+                    match inner {
+                        Some(q) => {
+                            if !history_product_fits((*p).coeff,(*q).coeff) { return 0 }
+                            var x = (*p).x
+                            var y = (*p).y
+                            if x == 0 {
+                                x = (*q).x
+                                y = (*q).y
+                            } else if (*q).x != 0 {
+                                if y != 0 || (*q).y != 0 { return 0 }
+                                y = (*q).x
+                            }
+                            out = Some(Box::new(HistoryTerm { coeff: (*p).coeff*(*q).coeff, x: x, y: y, tail: out }))
+                            inner = (*q).tail
+                        }
+                        None => break
+                    }
+                }
+                outer = (*p).tail
+            }
+            None => break
+        }
+    }
+    history_value(lo,hi,out)
+}
+
+fn history_i64(t: &TypeExpr) -> bool with Mut, Panic, Div, Alloc {
+    if (*t).kind != TypeExprKind::TypeNamed || (*t).path.seg_count != 1 { return false }
+    match (*t).type_args { Some(_) => return false, None => {} }
+    name_eq_lit(checker_copy_string_list_tail_to_name((*t).path.segments),"i64")
+}
+
+fn history_expr(c: *mut Checker, scope: &HistoryScope, e: &Expr, depth: i64) -> i64 with Mut, Panic, Div, Alloc, IO {
+    if checker_expr_depth_exceeded(depth) { return 0 }
+    if (*e).kind == ExprKind::ExprIntLit {
+        let v = (*e).int_val
+        return history_value(v,v,Some(Box::new(HistoryTerm { coeff: v, x: 0, y: 0, tail: None })))
+    }
+    if (*e).kind == ExprKind::ExprIdent {
+        var cur = (*scope).locals
+        while true {
+            match cur {
+                Some(p) => {
+                    if name_eq((*p).name,(*e).name) { return (*p).value }
+                    cur = (*p).tail
+                }
+                None => break
+            }
+        }
+        if !(*scope).root { return 0 }
+        let id = prefix_lookup((*scope).inputs,(*e).name)
+        if id == 0 { return 0 }
+        let b = id as *mut PrefixBinding
+        if !history_before((*b).origin,(*scope).target) { return 0 }
+        if (*b).role == 263 {
+            return history_value(0,1,Some(Box::new(HistoryTerm { coeff: 1, x: id, y: 0, tail: None })))
+        }
+        if (*b).role != 266 { return 0 }
+        let src = (*b).stake as *mut PrefixBinding
+        let domain = (*src).form as *mut HistoryValue
+        return history_value((*domain).low,(*domain).high,Some(Box::new(HistoryTerm { coeff: 1, x: (*b).stake, y: 0, tail: None })))
+    }
+    if (*e).kind == ExprKind::ExprBinary {
+        let lhs = expr_opt_get((*e).left)
+        let rhs = expr_opt_get((*e).right)
+        if (lhs as i64) == 0 || (rhs as i64) == 0 { return 0 }
+        let a = history_expr(c,scope,&(*lhs),depth+1)
+        if a == 0 { return 0 }
+        let b = history_expr(c,scope,&(*rhs),depth+1)
+        return history_binary(a,b,(*e).bin_op)
+    }
+    if (*e).kind != ExprKind::ExprCall { return 0 }
+    let f = expr_opt_get((*e).left)
+    if (f as i64) == 0 || (*f).kind != ExprKind::ExprIdent { return 0 }
+    // Lowering prefers a local callable. Never borrow the global summary
+    // for such a call, including a helper parameter or an earlier local.
+    if (*scope).root && type_env_has_binding(&(*c).env,(*f).name) { return 0 }
+    var local_names = (*scope).locals
+    while true {
+        match local_names {
+            Some(binding) => {
+                if name_eq((*binding).name,(*f).name) { return 0 }
+                local_names = (*binding).tail
+            }
+            None => break
+        }
+    }
+    let sig = fn_sig_table_find_prefer_module((*c).fn_sigs,(*f).name,(*scope).module_id)
+    if sig < 0 { return 0 }
+    var defs = (*c).history_defs
+    while true {
+        match defs {
+            Some(node) => {
+                if (*node).sig_id == sig {
+                    let fd = (*node).def
+                    var frame = HistoryScope { inputs: (*scope).inputs, target: (*scope).target, module_id: (*node).owner, locals: None, root: false }
+                    var params = fd.params
+                    var args = (*e).args
+                    while true {
+                        match params {
+                            Some(p) => {
+                                if !history_i64(&(*p).head.ty) { return 0 }
+                                match args {
+                                    Some(arg) => {
+                                        if (*arg).label.len != 0 { return 0 }
+                                        let v = history_expr(c,scope,&(*arg).head,depth+1)
+                                        if v == 0 { return 0 }
+                                        frame.locals = Some(Box::new(HistoryLocal { name: (*p).head.name, value: v, tail: frame.locals }))
+                                        args = (*arg).tail
+                                    }
+                                    None => return 0
+                                }
+                                params = (*p).tail
+                            }
+                            None => break
+                        }
+                    }
+                    match args { Some(_) => return 0, None => {} }
+                    var stmts = fd.body.stmts
+                    while true {
+                        match stmts {
+                            Some(sn) => {
+                                let s = (*sn).head
+                                let x = expr_opt_get(s.expr)
+                                if (x as i64) == 0 { return 0 }
+                                if s.kind == StmtKind::StmtExpr {
+                                    match (*sn).tail { Some(_) => return 0, None => {} }
+                                    return history_expr(c,&frame,&(*x),depth+1)
+                                }
+                                if s.kind != StmtKind::StmtLet { return 0 }
+                                match s.ty { Some(t) => { if !history_i64(&(*t)) { return 0 } } None => {} }
+                                let value = history_expr(c,&frame,&(*x),depth+1)
+                                if value == 0 { return 0 }
+                                frame.locals = Some(Box::new(HistoryLocal { name: s.name, value: value, tail: frame.locals }))
+                                stmts = (*sn).tail
+                            }
+                            None => return 0
+                        }
+                    }
+                }
+                defs = (*node).next
+            }
+            None => break
+        }
+    }
+    0
+}
+
+struct HistoryDef {
+    sig_id: i64, owner: i64, def: FnDef, next: Option<Box<HistoryDef> >,
+}
+
+fn history_available(c: *mut Checker, e: &Expr, dst: *mut PrefixBinding, k: i64) -> bool with Mut, Panic, Div, Alloc, IO {
+    var args = (*e).args
+    var target: i64 = 0
+    var index: i64 = 0
+    while true {
+        match args {
+            None => break,
+            Some(a) => {
+                if (*a).label.len != 0 { return false }
+                let x = (*a).head
+                if index == 0 || (index == 1 && k == 266) {
+                    if x.kind != ExprKind::ExprIdent { return false }
+                    let id = prefix_lookup((*dst).tail,x.name)
+                    if id == 0 { return false }
+                    let h = id as *mut PrefixBinding
+                    if index == 0 {
+                        if (*h).role != 250 && (*h).role != 255 { return false }
+                        target = id
+                        (*dst).origin = id
+                    } else {
+                        if (*h).role != 265 || !history_before((*h).origin,target) { return false }
+                        (*dst).stake = id
+                        (*dst).origin = (*h).origin
+                    }
+                } else if index == 1 {
+                    let ty = checker_check_expr_inplace(c,x)
+                    if ty.kind != TypeKind::TyI64 { return false }
+                    let scope = HistoryScope { inputs: (*dst).tail, target: target, locals: None, module_id: (*c).current_module_id, root: true }
+                    let form = history_expr(c,&scope,&x,0)
+                    if form == 0 { return false }
+                    (*dst).form = form
+                    let p = form as *mut HistoryValue
+                    var terms = (*p).terms
+                    var raw_read = false
+                    while true {
+                        match terms {
+                            Some(t) => {
+                                var axis: i64 = 0
+                                while axis < 2 {
+                                    let id = if axis == 0 { (*t).x } else { (*t).y }
+                                    if id != 0 {
+                                        let src = id as *mut PrefixBinding
+                                        if (*src).role == 265 { (*dst).derived = true }
+                                        else { raw_read = true }
+                                    }
+                                    axis = axis+1
+                                }
+                                terms = (*t).tail
+                            }
+                            None => break
+                        }
+                    }
+                    if raw_read && (*dst).derived { return false }
+                } else if index == 2 && k == 265 {
+                    if x.kind != ExprKind::ExprIntLit || x.int_val < 0 || x.int_val > 80000000 { return false }
+                    (*dst).rate = x.int_val
+                } else { return false }
+                index = index+1
+                args = (*a).tail
+            }
+        }
+    }
+    (index == 2 && k == 266) || (index == 3 && k == 265)
+}
+
+fn history_rho(t: &TypeExpr) -> i64 with Mut, Panic, Div, Alloc {
+    if (*t).kind != TypeExprKind::TypeNamed || (*t).path.seg_count != 1 { return 2000 }
+    match (*t).type_args { Some(_) => return 2000, None => {} }
+    let n = checker_copy_string_list_tail_to_name((*t).path.segments)
+    if n.len < 5 || n.len > 8 || n.buf[0] != 82 || n.buf[1] != 104 || n.buf[2] != 111 { return 2000 }
+    if n.buf[3] != 80 && n.buf[3] != 78 { return 2000 }
+    var v: i64 = 0
+    var i: i64 = 4
+    while i < n.len {
+        let d = (n.buf[i as usize] as i64)-48
+        if d < 0 || d > 9 { return 2000 }
+        v = v*10+d
+        i = i+1
+    }
+    if n.buf[3] == 78 { return 0-v }
+    v
+}
+
+fn history_axis(roots: i64, n: i64, id: i64) -> i64 with Mut, Panic {
+    var i: i64 = 0
+    while i < n {
+        if rp_word(roots,i as usize) == id { return i }
+        i = i+1
+    }
+    0-1
+}
+
+fn history_add(h: i64, at: usize, delta: i64) -> bool with Mut, Panic, Div {
+    let old = rp_word(h,at)
+    if !history_plus_fits(old,delta,false) { return false }
+    rp_set_word(h,at,old+delta)
+    true
+}
+
+// A row contains the signed sensitivities of one binding followed by its
+// ceiling. Only reachable intermediate bindings receive nonzero rows.
+// References always point backwards in this block. Memoize shared paths.
+fn history_expand(id: i64, n: i64, roots: i64, rows: i64, depth: i64) -> i64 with Mut, Panic, Div, Alloc {
+    if id == 0 || checker_expr_depth_exceeded(depth) { return 0-1 }
+    let b = id as *mut PrefixBinding
+    if (*b).role != 265 { return 0-1 }
+    let row = (*b).row
+    if (*b).expanded { return row }
+    rp_set_word(rows,(row+n) as usize,(*b).rate)
+    if !(*b).derived {
+        let slot = history_axis(roots,n,id)
+        if slot < 0 { return 0-1 }
+        rp_set_word(rows,(row+slot) as usize,1)
+    } else {
+        let v = (*b).form as *mut HistoryValue
+        var terms = (*v).terms
+        while true {
+            match terms {
+                Some(m) => {
+                    if (*m).coeff == 0 { terms = (*m).tail continue }
+                    if (*m).y != 0 { return 0-1 }
+                    let src = history_expand((*m).x,n,roots,rows,depth+1)
+                    if src < 0 { return 0-1 }
+                    var i: i64 = 0
+                    while i < n {
+                        let w = rp_word(rows,(src+i) as usize)
+                        if !history_product_fits(w,(*m).coeff) { return 0-1 }
+                        if !history_add(rows,(row+i) as usize,w*(*m).coeff) { return 0-1 }
+                        i = i+1
+                    }
+                    terms = (*m).tail
+                }
+                None => break
+            }
+        }
+    }
+    (*b).expanded = true
+    row
+}
+
+// Add both halves of the Hessian of coeff * (a . x) * (b . x).
+fn history_outer(t: *mut RobustInput, a: i64, b: i64, n: i64, coeff: i64) -> bool with Mut, Panic, Div {
+    var i: i64 = 0
+    while i < n {
+        let u = rp_word((*t).limits,(a+i) as usize)
+        if !history_product_fits(u,coeff) { return false }
+        let scaled = u*coeff
+        if scaled != 0 {
+            var j: i64 = 0
+            while j < n {
+                let v = rp_word((*t).limits,(b+j) as usize)
+                if !history_product_fits(v,scaled) { return false }
+                let w = v*scaled
+                if !history_add((*t).h,(i*n+j) as usize,w) { return false }
+                if !history_add((*t).h,(j*n+i) as usize,w) { return false }
+                j = j+1
+            }
+        }
+        i = i+1
+    }
+    true
+}
+
+fn history_rows(dst: *mut PrefixBinding, n: i64) -> i64 with Mut, Panic, Div {
+    var cur = (*dst).tail
+    var width: i64 = 0
+    while true {
+        match cur {
+            Some(p) => {
+                if (*p).role == 265 {
+                    let b = p as *mut PrefixBinding
+                    (*b).expanded = false
+                    (*b).row = width
+                    width = width+n+1
+                }
+                cur = (*p).tail
+            }
+            None => break
+        }
+    }
+    width
+}
+
+fn history_plan(e: &Expr, dst: *mut PrefixBinding, n: i64, t: *mut RobustInput, roots: i64, result: i64) -> i64 with Mut, Alloc, Panic, Div {
+    var args = (*e).args
+    var i: i64 = 0
+    var field: i64 = 0
+    var form: i64 = 0
+    while true {
+        match args {
+            None => break,
+            Some(arg) => {
+                let x = (*arg).head
+                if (*arg).label.len != 0 { return 450 }
+                if i <= n {
+                    if x.kind != ExprKind::ExprIdent { return 450 }
+                    let id = prefix_lookup((*dst).tail,x.name)
+                    if id == 0 { return 450 }
+                    let b = id as *mut PrefixBinding
+                    if (*b).role != 265 { return 450 }
+                    if i == 0 {
+                        form = (*b).form
+                        (*t).absolute = (*b).rate
+                    } else {
+                        if (*b).derived || history_axis(roots,i-1,id) >= 0 { return 450 }
+                        let v = (*b).form as *mut HistoryValue
+                        let j = (i-1) as usize
+                        rp_set_word(roots,j,id)
+                        rp_set_word((*t).caps,j,(*b).rate)
+                        rp_set_word((*t).lower,j,(*v).low)
+                        rp_set_word((*t).upper,j,(*v).high)
+                    }
+                } else {
+                    if x.kind != ExprKind::ExprIntLit || x.int_val < 0 || x.int_val > 80000000 { return 450 }
+                    if i == n+1 { (*t).rms = x.int_val }
+                    else if i == 2*n+2 { field = x.int_val }
+                    else { rp_set_word((*t).prices,(i-n-2) as usize,x.int_val) }
+                }
+                args = (*arg).tail
+                i = i+1
+            }
+        }
+    }
+    if form == 0 || field >= n+6 { return 450 }
+    let v = form as *mut HistoryValue
+    var terms = (*v).terms
+    // Rows are allocated in reverse declaration order. Report covariance
+    // between the earliest two distinct direct axes of the final policy.
+    var first: i64 = 0-1
+    var second: i64 = 0-1
+    while true {
+        match terms {
+            Some(m) => {
+                if (*m).coeff == 0 { terms = (*m).tail continue }
+                let a = history_expand((*m).x,n,roots,(*t).limits,0)
+                let b = history_expand((*m).y,n,roots,(*t).limits,0)
+                if a < 0 || b < 0 { return 450 }
+                if a > first { second = first first = a }
+                else if a != first && a > second { second = a }
+                if b > first { second = first first = b }
+                else if b != first && b > second { second = b }
+                if !history_outer(t,a,b,n,(*m).coeff) { return 450 }
+                terms = (*m).tail
+            }
+            None => break
+        }
+    }
+    if first < 0 { return 450 }
+    if second < 0 { second = first }
+    i = 0
+    while i < n {
+        let source = rp_word(roots,i as usize) as *mut PrefixBinding
+        if !(*source).expanded { return 450 }
+        rp_set_word((*t).first,i as usize,rp_word((*t).limits,(first+i) as usize))
+        rp_set_word((*t).second,i as usize,rp_word((*t).limits,(second+i) as usize))
+        i = i+1
+    }
+    let rc = robust_solve(t,result)
+    if rc == 0 { (*dst).rate = rp_word(result,field as usize) }
+    rc
+}
+
+fn history_query(e: &Expr, dst: *mut PrefixBinding, f: *mut Expr) -> i64 with Mut, Panic, Div, Alloc {
+    var args = (*e).args
+    var count: i64 = 0
+    while true {
+        match args {
+            Some(a) => { count = count+1 args = (*a).tail }
+            None => break
+        }
+    }
+    if count < 7 || count%2 != 1 { return 450 }
+    let n = (count-3)/2
+    if n*n > 268435454 { return 450 }
+    var types = (*e).type_args
+    match types { None => { types = (*f).type_args } Some(_) => {} }
+    var low: i64 = 0
+    var high: i64 = 0
+    match types {
+        Some(a) => {
+            low = history_rho(&(*a).head)
+            match (*a).tail {
+                Some(b) => {
+                    high = history_rho(&(*b).head)
+                    match (*b).tail { Some(_) => return 450, None => {} }
+                }
+                None => return 450
+            }
+        }
+        None => return 450
+    }
+    if low < 0-1000 || low > high || high > 1000 { return 450 }
+    let width = history_rows(dst,n)
+    if width > 268435454 { return 450 }
+    var query = RobustInput {
+        low: low, high: high, rms: 0, absolute: 0, limits: rp_vector(width),
+        floors: rp_vector(n), caps: rp_vector(n), prices: rp_vector(n),
+        lower: rp_vector(n), upper: rp_vector(n), h: rp_vector(n*n),
+        first: rp_vector(n), second: rp_vector(n),
+    }
+    let roots = rp_vector(n)
+    let result = rp_vector(n+6)
+    let rc = history_plan(e,dst,n,&!query as *mut RobustInput,roots,result)
+    heap_free(roots as *mut u8)
+    heap_free(result as *mut u8)
+    heap_free(query.limits as *mut u8)
+    heap_free(query.floors as *mut u8)
+    heap_free(query.caps as *mut u8)
+    heap_free(query.prices as *mut u8)
+    heap_free(query.lower as *mut u8)
+    heap_free(query.upper as *mut u8)
+    heap_free(query.h as *mut u8)
+    heap_free(query.first as *mut u8)
+    heap_free(query.second as *mut u8)
+    rc
+}
+
+// Block-local protocol. Handles are opaque outside these checked transitions.
+// Each stake and sealed reveal points to the exact immutable prefix it used.
+struct PrefixBinding {
+    form: i64, derived: bool, row: i64, expanded: bool,
+    name: Name,
+    role: i64,
+    rate: i64,
+    origin: i64,
+    stake: i64,
+    spent: bool,
+    span: Span,
+    tail: Option<Box<PrefixBinding> >,
+}
+
+fn prefix_lookup(xs: Option<Box<PrefixBinding> >, n: Name) -> i64 with Mut, Panic, Div {
+    var cur = xs
+    while true {
+        match cur {
+            Some(p) => {
+                if name_eq((*p).name,n) { return (p as *mut PrefixBinding) as i64 }
+                cur = (*p).tail
+            }
+            None => break
+        }
+    }
+    0
+}
+
+fn prefix_kind(n: Name) -> i64 with Mut, Panic, Div {
+    if n.len == 22 && name_eq_lit(n,"robust_precision_milli") { return 275 }
+    if n.len < 11 || n.len > 18 { return 0 }
+    if name_eq_lit(n,"available_by") { return 265 }
+    if name_eq_lit(n,"require_available") { return 266 }
+    if name_eq_lit(n,"test_martingale") { return 239 }
+    if name_eq_lit(n,"open_filtration") { return 250 }
+    if name_eq_lit(n,"predict_stake") { return 251 }
+    if name_eq_lit(n,"reveal_next") { return 254 }
+    if name_eq_lit(n,"advance_filtration") { return 255 }
+    if name_eq_lit(n,"close_filtration") { return 257 }
+    if name_eq_lit(n,"stake_permille") { return 258 }
+    if name_eq_lit(n,"filtration_time") { return 259 }
+    if name_eq_lit(n,"filtration_hits") { return 260 }
+    if name_eq_lit(n,"filtration_status") { return 261 }
+    if name_eq_lit(n,"filtration_last") { return 263 }
+    if name_eq_lit(n,"evidence_count") { return 245 }
+    if name_eq_lit(n,"evidence_status") { return 244 }
+    if name_eq_lit(n,"evidence_successes") { return 246 }
+    0
+}
+
+fn prefix_step(c: *mut Checker, e: &Expr, dst: *mut PrefixBinding, k: i64) -> bool with Mut, Panic, Div, Alloc, IO {
+    if !has_effect_id((*c).current_effects,(*c).current_effect_count,8) { return false }
+    if k == 250 && !has_effect_id((*c).current_effects,(*c).current_effect_count,0) { return false }
+    match (*e).type_args { Some(_) => return false, None => {} }
+    if k == 265 || k == 266 { return history_available(c,e,dst,k) }
+    let arity = if k == 239 || k == 250 { 4 } else if k == 251 || k == 254 { 2 } else if k == 255 { 3 } else { 1 }
+    var a: [i64; 4] = [0; 4]
+    var cur = (*e).args
+    var i: i64 = 0
+    while true {
+        match cur {
+            None => break,
+            Some(arg) => {
+                if i >= arity || (*arg).label.len != 0 { return false }
+                let x = (*arg).head
+                if k == 250 && i == 3 {
+                    if x.kind != ExprKind::ExprStringLit { return false }
+                } else if k == 239 || k == 250 {
+                    if x.kind != ExprKind::ExprIntLit || x.int_val < 0 || x.int_val > 1000000 { return false }
+                    if k == 239 && x.int_val > 1000 { return false }
+                    a[i as usize] = x.int_val
+                } else {
+                    if x.kind != ExprKind::ExprIdent { return false }
+                    let id = prefix_lookup((*dst).tail,x.name)
+                    if id == 0 { return false }
+                    let t = type_env_lookup(&(*c).env,x.name)
+                    if t.kind != TypeKind::TyNamed || !name_eq_lit(t.name,"$EvidencePrefix") { return false }
+                    a[i as usize] = id
+                }
+                cur = (*arg).tail
+                i = i+1
+            }
+        }
+    }
+    if i != arity { return false }
+    if k == 239 || k == 250 {
+        if a[0] < 1 || a[0] >= 1000 { return false }
+        if k == 250 && (a[1] < 1 || a[1] >= 1000000 || a[2] < 1) { return false }
+        (*dst).rate = a[0]
+        return true
+    }
+    let h = a[0] as *mut PrefixBinding
+    if k >= 244 && k <= 246 { return (*h).role == 257 }
+    if k == 258 { return (*h).role == 251 }
+    if (*h).role != 250 && (*h).role != 255 { return false }
+    if k >= 259 { (*dst).origin = a[0] return true }
+    (*dst).rate = (*h).rate
+    (*dst).origin = a[0]
+    if k == 257 {
+        if (*h).spent { return false }
+        (*h).spent = true
+        return true
+    }
+    let b = a[1] as *mut PrefixBinding
+    if k == 251 { return !(*h).spent && (*b).role == 239 && (*b).rate == (*h).rate }
+    if (*b).role != 251 || (*b).origin != a[0] { return false }
+    if k == 254 {
+        if (*h).spent { return false }
+        (*h).spent = true
+        (*dst).stake = a[1]
+        return true
+    }
+    let event = a[2] as *mut PrefixBinding
+    if (*event).role != 254 || (*event).spent || (*event).origin != a[0] || (*event).stake != a[1] { return false }
+    (*event).spent = true
+    true
+}
+
+fn prefix_mark(c: *mut Checker, s: &Stmt, xs: Option<Box<PrefixBinding> >) -> Option<Box<PrefixBinding> > with Mut, Panic, Div, Alloc, IO {
+    if (*s).kind != StmtKind::StmtLet && (*s).kind != StmtKind::StmtVar { return xs }
+    if prefix_lookup(xs,(*s).name) != 0 {
+        checker_report_error_at_inplace(c,(*s).span,476,0,0,0)
+        return xs
+    }
+    match (*s).expr {
+        Some(e) => {
+            if (*e).kind != ExprKind::ExprCall { return xs }
+            match (*e).left {
+                Some(f) => {
+                    var callee = (*f).name
+                    if (*f).kind != ExprKind::ExprIdent {
+                        if (*f).kind != ExprKind::ExprPath || (*f).path.seg_count != 1 { return xs }
+                        callee = checker_copy_string_list_tail_to_name((*f).path.segments)
+                    }
+                    let k = prefix_kind(callee)
+                    if k == 0 { return xs }
+                    if fn_sig_table_find((*c).fn_sigs,callee) >= 0 || type_env_has_binding(&(*c).env,callee) { return xs }
+                    let node = Box::new(PrefixBinding { form: 0, derived: false, row: 0, expanded: false, name: (*s).name, role: k, rate: 0, origin: 0, stake: 0, spent: false, span: (*s).span, tail: xs })
+                    var ok = (*s).kind == StmtKind::StmtLet && (*s).name.len > 0
+                    match (*s).ty { Some(_) => { ok = false } None => {} }
+                    match (*s).target { Some(_) => { ok = false } None => {} }
+                    if k == 275 {
+                        let cal = f as *mut Expr
+                        let entry = node as *mut PrefixBinding
+                        var rc: i64 = 450
+                        if ok && has_effect_id((*c).current_effects,(*c).current_effect_count,8) {
+                            rc = history_query(&(*e),entry,cal)
+                        }
+                        if rc != 0 { checker_report_error_at_inplace(c,(*s).span,rc,0,0,0) }
+                        (*cal).op_name = make_name("$checked_precision")
+                        (*cal).int_val = (*entry).rate
+                        return xs
+                    }
+                    if !ok || !prefix_step(c,&(*e),node as *mut PrefixBinding,k) {
+                        checker_report_error_at_inplace(c,(*s).span,if k == 239 { 475 } else { 476 },0,0,0)
+                        return xs
+                    }
+                    if k == 250 { (*c).open_prefixes = (*c).open_prefixes+1 }
+                    if k == 257 { (*c).open_prefixes = (*c).open_prefixes-1 }
+                    let fp = f as *mut Expr
+                    (*fp).op_name = make_name("$checked_prefix")
+                    (*fp).int_val = k
+                    if k == 239 || k == 250 || k == 251 || k == 254 || k == 255 || k == 257 || k == 263 || k == 265 || k == 266 { return Some(node) }
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    xs
+}
+
+fn prefix_finish(c: *mut Checker, xs: Option<Box<PrefixBinding> >) with Mut, Panic, Div, Alloc, IO {
+    var cur = xs
+    while true {
+        match cur {
+            Some(p) => {
+                if !(*p).spent && ((*p).role == 250 || (*p).role == 254 || (*p).role == 255) {
+                    checker_report_error_at_inplace(c,(*p).span,476,0,0,0)
+                }
+                cur = (*p).tail
+            }
+            None => break
+        }
+    }
+}
+
 fn checker_check_stmts_inplace(c: *mut Checker, opt: Option<Box<StmtList> >) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
+    let outer_prefixes = (*c).open_prefixes
+    var prefixes: Option<Box<PrefixBinding> > = None
     let saved_tail_ctx = CHECK_EXPECTED_MONO_ENUM_IDX
     var cursor = opt
     var last_ty = ty_unit()
@@ -10507,6 +11280,7 @@ fn checker_check_stmts_inplace(c: *mut Checker, opt: Option<Box<StmtList> >) -> 
                     Some(_) => {}
                 }
                 CHECK_EXPECTED_MONO_ENUM_IDX = if is_tail_expr { saved_tail_ctx } else { 0 - 1 }
+                prefixes = prefix_mark(c,&(*list).head,prefixes)
                 last_ty = checker_check_stmt_inplace(c, (*list).head)
                 if !is_tail_expr && (*list).head.kind == StmtKind::StmtExpr {
                     epi42_check_discarded_stmt_expr_inplace(c, (*list).head)
@@ -10530,6 +11304,8 @@ fn checker_check_stmts_inplace(c: *mut Checker, opt: Option<Box<StmtList> >) -> 
             None => break
         }
     }
+    prefix_finish(c,prefixes)
+    (*c).open_prefixes = outer_prefixes
     CHECK_EXPECTED_MONO_ENUM_IDX = saved_tail_ctx
     last_ty
 }
@@ -11139,6 +11915,9 @@ fn checker_check_expr_group_b_inplace(c: *mut Checker, e: Expr) -> (bool, TypeEn
     } else { return (false, ty_error()) }
 }
 fn checker_check_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
+    if (*c).open_prefixes > 0 && (e.kind == ExprKind::ExprReturn || e.kind == ExprKind::ExprBreak || e.kind == ExprKind::ExprContinue) {
+        checker_report_error_at_inplace(c,e.span,476,0,0,0)
+    }
     if checker_expr_depth_exceeded((*c).expr_depth) {
         checker_report_error_at_inplace(c, e.span, 61, (*c).expr_depth, MAX_EXPR_DEPTH, 0)
         return ty_error()
@@ -28205,6 +28984,19 @@ fn checker_check_call_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with M
     if !checker_check_decide_call_inplace(c, e) {
         return ty_error()
     }
+    match e.left {
+        Some(pf) => {
+            if name_eq_lit((*pf).op_name,"$checked_precision") { return ty_i64() }
+            if name_eq_lit((*pf).op_name,"$checked_prefix") {
+                let k = (*pf).int_val
+                if k == 239 || k == 250 || k == 251 || k == 254 || k == 255 || k == 257 || k == 265 {
+                    return ty_named(make_name("$EvidencePrefix"))
+                }
+                return ty_i64()
+            }
+        }
+        None => {}
+    }
     let d22_bi = d22_check_builtin_call(c, e)
     if d22_bi.0 { return d22_bi.1 }
     if d22_check_trunc_call(c, e) { return ty_error() }
@@ -29463,6 +30255,10 @@ fn checker_check_ident_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
         return ty_error()
     }
     let ident_ty = type_env_lookup(&(*c).env, e.name)
+    if ident_ty.kind == TypeKind::TyNamed && name_eq_lit(ident_ty.name,"$EvidencePrefix") {
+        checker_report_error_at_inplace(c,e.span,476,0,0,0)
+        return ty_error()
+    }
     if ident_ty.kind==TypeKind::TyFn && ident_ty.fn_sig_id>=0 {
         if !checker_binding_is_local_function(c,e.name) {
             if (*c).enforce_visibility && !checker_fn_sig_visible_inplace(c,ident_ty.fn_sig_id) {
@@ -35971,6 +36767,10 @@ fn print_error_note_epi40(code: i64) with IO, Mut, Panic, Div {
 }
 
 fn print_error_message(code: i64) with IO, Mut, Panic, Div {
+    if code == 451 { print("no feasible robust precision plan") return }
+    if code == 450 { print("invalid robust precision contract, lineage or correlation domain") return }
+    if code == 476 { print("invalid filtration transition, escaped handle or unconsumed prefix") return }
+    if code == 475 { print("invalid test martingale: require Epistemic, null in 1..999 and three stakes in 0..1000") return }
     if code == 422 { print("@persistent requires &![i64; N] with literal N in 1..16"); return }
     if code == 423 { print("@persistent requires disjoint indexed storage and unit return"); return }
     if code == 424 { print("@persistent requires Mut and a closed body without calls or capture"); return }
