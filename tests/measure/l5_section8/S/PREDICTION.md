@@ -42,3 +42,14 @@ will be byte-identical to the present artifacts (hashes
 also predict the corrected reference will remove the earlier instrument-only
 verdict failures, so the corrected summary will report zero solver, input and
 flag failures. Any failed prediction will be reported with its published bits.
+
+## Gate follow-up before the next run
+
+Job 57835 stopped at the new reference gate before regenerating any artifacts.
+The first self-test version compared Qd128 results for non-binary-exact
+rationals against `qd_from_f64` versions while requiring `1e-50`; that was an
+instrument-test expectation error. The expected fractions are now formed by
+Qd128 division, and the gate reports a bitmask for any remaining failed test.
+I predict the six checks will now pass and publication will proceed; the
+saved present `inputs.tsv` and `outputs.tsv` remain the byte-identical
+comparison targets.
