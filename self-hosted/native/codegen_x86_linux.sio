@@ -1750,13 +1750,12 @@ fn native_v2_emit_libm_into(nc: &! NativeCompiler, id: i64) with Mut, Panic, Div
     if id == 105 { symbol = make_name("acos") }
     if id == 106 { symbol = make_name("atan2") }
     let float_args = if id == 106 { 2 } else { 1 }
-    native_v2_emit_scalar_ffi_into(nc, symbol, 0, float_args, true)
+    native_v2_emit_scalar_ffi_into(nc, symbol, float_args, true)
 }
 
 // At most two homogeneous f64 parameters. All other supported parameters
 // already occupy the SysV integer argument registers in the internal ABI.
-fn native_v2_emit_scalar_ffi_into(nc: &! NativeCompiler, symbol: Name, library: i64, float_args: i64, float_result: bool) with Mut, Panic, Div, Alloc {
-    nc_emit_byte(nc, 0x55) // push rbp aligns rsp for the SysV call
+fn native_v2_emit_ffi_float_args(nc: &! NativeCompiler, float_args: i64) with Mut, Panic, Div {
     if float_args > 0 {
         // movq xmm0, rdi
         nc_emit_byte(nc, 0x66); nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x0f)
@@ -1767,16 +1766,25 @@ fn native_v2_emit_scalar_ffi_into(nc: &! NativeCompiler, symbol: Name, library: 
         nc_emit_byte(nc, 0x66); nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x0f)
         nc_emit_byte(nc, 0x6e); nc_emit_byte(nc, 0xce)
     }
-    nc_emit_byte(nc, 0xff); nc_emit_byte(nc, 0x15)
-    let disp = (*nc).code.len
-    nc_emit_u32_le(nc, 0)
-    add_extern_reloc_in_library(&! (*nc).extern_relocs, disp, symbol.buf, symbol.len, library)
+}
+
+fn native_v2_emit_ffi_return(nc: &! NativeCompiler, float_result: bool) with Mut, Panic, Div {
     if float_result {
         // movq rax, xmm0
         nc_emit_byte(nc, 0x66); nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x0f)
         nc_emit_byte(nc, 0x7e); nc_emit_byte(nc, 0xc0)
     }
     nc_emit_byte(nc, 0x5d); nc_emit_byte(nc, 0xc3)
+}
+
+fn native_v2_emit_scalar_ffi_into(nc: &! NativeCompiler, symbol: Name, float_args: i64, float_result: bool) with Mut, Panic, Div {
+    nc_emit_byte(nc, 0x55) // push rbp aligns rsp for the SysV call
+    native_v2_emit_ffi_float_args(nc, float_args)
+    nc_emit_byte(nc, 0xff); nc_emit_byte(nc, 0x15)
+    let disp = (*nc).code.len
+    nc_emit_u32_le(nc, 0)
+    add_extern_reloc(&! (*nc).extern_relocs, disp, symbol.buf, symbol.len)
+    native_v2_emit_ffi_return(nc, float_result)
 }
 
 fn native_v2_builtin_id_for_func_ref(func: &IrFunction) -> i64 with Mut, Panic, Div {
@@ -2377,7 +2385,8 @@ fn native_v2_dynlink_conflicting_bindings(nc: &NativeCompiler) -> bool with Mut,
         var j: i64 = 0
         while j < i {
             let prev = (*nc).extern_relocs.entries[j as usize]
-            if native_v2_name_buf_eq(er.sym_buf, er.sym_len, prev.sym_buf, prev.sym_len)
+            if er.sym_len > 0
+               && native_v2_name_buf_eq(er.sym_buf, er.sym_len, prev.sym_buf, prev.sym_len)
                && library != native_v2_dynlink_reloc_library(&prev) { return true }
             j = j + 1
         }
@@ -2392,7 +2401,7 @@ fn native_v2_dynlink_unique_count(nc: &NativeCompiler) -> i64 {
     var i: i64 = 0
     while i < (*nc).extern_relocs.count {
         let er = (*nc).extern_relocs.entries[i as usize]
-        var seen = false
+        var seen = er.sym_len == 0
         var j: i64 = 0
         while j < i {
             let prev = (*nc).extern_relocs.entries[j as usize]
@@ -2449,7 +2458,7 @@ fn native_v2_dynlink_dynstr_need(nc: &NativeCompiler) -> i64 with Mut, Panic, Di
                 need = need + ffi_library_soname(lid).len + 1
             }
         }
-        var dup = false
+        var dup = er.sym_len == 0
         var j: i64 = 0
         while j < i {
             let prev = (*nc).extern_relocs.entries[j as usize]
@@ -2470,7 +2479,7 @@ fn native_v2_dynlink_sym_index(nc: &NativeCompiler, sym_buf: [i8; 384], sym_len:
     var i: i64 = 0
     while i < (*nc).extern_relocs.count {
         let er = (*nc).extern_relocs.entries[i as usize]
-        var seen = false
+        var seen = er.sym_len == 0
         var j: i64 = 0
         while j < i {
             let prev = (*nc).extern_relocs.entries[j as usize]
@@ -2504,15 +2513,157 @@ fn nc_emit_jmp_mem_rip_disp32_into(nc: &! NativeCompiler, disp: i64) with Mut, P
     nc_emit_u32_le(nc, disp)
 }
 
+fn native_v2_ffi_record_library(nc: &! NativeCompiler, library: i64) with Mut, Panic {
+    var i: i64 = 0
+    while i < (*nc).extern_relocs.count {
+        let entry = (*nc).extern_relocs.entries[i as usize]
+        if entry.library_id == library && entry.sym_len == 0 { return }
+        i = i + 1
+    }
+    if (*nc).extern_relocs.count >= extern_reloc_table_capacity() {
+        (*nc).reloc_overflow = true
+        return
+    }
+    let marker: [i8; 384] = [0; 384]
+    add_extern_reloc_in_library(&! (*nc).extern_relocs, -1, marker, 0, library)
+}
+
+fn native_v2_emit_ffi_loader_call(nc: &! NativeCompiler, symbol: Name) with Mut, Panic, Div {
+    if (*nc).extern_relocs.count >= extern_reloc_table_capacity() {
+        (*nc).reloc_overflow = true
+        return
+    }
+    let disp = (*nc).code.len + 2
+    nc_emit_call_mem_rip_disp32_into(nc, 0)
+    add_extern_reloc_in_library(&! (*nc).extern_relocs, disp, symbol.buf, symbol.len, 6) // libdl.so.2
+}
+
+// Shared SysV helper. R10 carries the soname, R11 the symbol. The original
+// argument registers are restored before returning the verified address in RAX.
+fn native_v2_emit_ffi_resolver(nc: &! NativeCompiler) with Mut, Panic, Div {
+    let handle: i64 = -56
+    let symbol: i64 = -64
+    let library_map: i64 = -72
+    let address: i64 = -80
+    let symbol_map: i64 = -88
+    let dl_info: i64 = -120 // sizeof(Dl_info) == 32
+    nc_emit_byte(nc, 0x55) // push rbp
+    nc_emit_mov_rbp_rsp(nc)
+    nc_emit_byte(nc, 0x57) // push rdi
+    nc_emit_byte(nc, 0x56) // push rsi
+    nc_emit_byte(nc, 0x52) // push rdx
+    nc_emit_byte(nc, 0x51) // push rcx
+    nc_emit_byte(nc, 0x41); nc_emit_byte(nc, 0x50) // push r8
+    nc_emit_byte(nc, 0x41); nc_emit_byte(nc, 0x51) // push r9
+    nc_emit_sub_rsp_imm32(nc, 80)
+
+    nc_emit_byte(nc, 0x4c); nc_emit_byte(nc, 0x89); nc_emit_byte(nc, 0xd8) // mov rax, r11
+    nc_emit_store_rax_rbp_disp32(nc, symbol)
+    nc_emit_byte(nc, 0x4c); nc_emit_byte(nc, 0x89); nc_emit_byte(nc, 0xd7) // mov rdi, r10
+    nc_emit_mov_reg_imm(nc, 6, 6) // RTLD_NOW | RTLD_NOLOAD
+    native_v2_emit_ffi_loader_call(nc, make_name("dlopen"))
+    nc_emit_test_rax_rax(nc)
+    nc_emit_jz_rel32(nc)
+    let no_handle = (*nc).code.len - 4
+    nc_emit_store_rax_rbp_disp32(nc, handle)
+
+    nc_emit_mov_rdi_rax(nc)
+    nc_emit_mov_reg_imm(nc, 6, 2) // RTLD_DI_LINKMAP
+    nc_emit_lea_rax_rbp_disp32(nc, library_map)
+    nc_emit_mov_rdx_rax(nc)
+    native_v2_emit_ffi_loader_call(nc, make_name("dlinfo"))
+    nc_emit_byte(nc, 0x85); nc_emit_byte(nc, 0xc0) // test eax, eax
+    nc_emit_jnz_rel32(nc)
+    let no_library_map = (*nc).code.len - 4
+
+    nc_emit_load_rbp_disp32_reg(nc, 7, handle)
+    nc_emit_load_rbp_disp32_reg(nc, 6, symbol)
+    native_v2_emit_ffi_loader_call(nc, make_name("dlsym"))
+    nc_emit_test_rax_rax(nc)
+    nc_emit_jz_rel32(nc)
+    let no_address = (*nc).code.len - 4
+    nc_emit_store_rax_rbp_disp32(nc, address)
+
+    // dlsym(handle) also searches dependencies. Require the exact link map.
+    nc_emit_mov_rdi_rax(nc)
+    nc_emit_lea_rax_rbp_disp32(nc, dl_info)
+    nc_emit_mov_reg_reg(nc, 6, 0)
+    nc_emit_lea_rax_rbp_disp32(nc, symbol_map)
+    nc_emit_mov_rdx_rax(nc)
+    nc_emit_mov_reg_imm(nc, 1, 2) // RTLD_DL_LINKMAP
+    native_v2_emit_ffi_loader_call(nc, make_name("dladdr1"))
+    nc_emit_byte(nc, 0x85); nc_emit_byte(nc, 0xc0) // test eax, eax
+    nc_emit_jz_rel32(nc)
+    let no_symbol_map = (*nc).code.len - 4
+    nc_emit_load_rbp_disp32_reg(nc, 1, library_map)
+    nc_emit_load_rbp_disp32_rax(nc, symbol_map)
+    nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x39); nc_emit_byte(nc, 0xc8) // cmp rax, rcx
+    nc_emit_jnz_rel32(nc)
+    let wrong_library = (*nc).code.len - 4
+
+    // Balance the RTLD_NOLOAD reference. DT_NEEDED keeps the object loaded.
+    nc_emit_load_rbp_disp32_reg(nc, 7, handle)
+    native_v2_emit_ffi_loader_call(nc, make_name("dlclose"))
+    nc_emit_byte(nc, 0x85); nc_emit_byte(nc, 0xc0) // test eax, eax
+    nc_emit_jnz_rel32(nc)
+    let close_failed = (*nc).code.len - 4
+    nc_emit_load_rbp_disp32_rax(nc, address)
+    nc_emit_add_rsp_imm32(nc, 80)
+    nc_emit_byte(nc, 0x41); nc_emit_byte(nc, 0x59) // pop r9
+    nc_emit_byte(nc, 0x41); nc_emit_byte(nc, 0x58) // pop r8
+    nc_emit_byte(nc, 0x59) // pop rcx
+    nc_emit_byte(nc, 0x5a) // pop rdx
+    nc_emit_byte(nc, 0x5e) // pop rsi
+    nc_emit_byte(nc, 0x5f) // pop rdi
+    nc_emit_byte(nc, 0x5d) // pop rbp
+    nc_emit_byte(nc, 0xc3) // ret
+
+    let failure = (*nc).code.len
+    nc_patch_u32_le(nc, no_handle, failure - no_handle - 4)
+    nc_patch_u32_le(nc, no_library_map, failure - no_library_map - 4)
+    nc_patch_u32_le(nc, no_address, failure - no_address - 4)
+    nc_patch_u32_le(nc, no_symbol_map, failure - no_symbol_map - 4)
+    nc_patch_u32_le(nc, wrong_library, failure - wrong_library - 4)
+    nc_patch_u32_le(nc, close_failed, failure - close_failed - 4)
+    let diagnostic = make_name("Madaros: declared FFI symbol not provided by its library\n")
+    let message = nc_rodata_add_name_value(nc, diagnostic)
+    nc_core_emit_write_stderr_rodata_into(nc, message, diagnostic.len)
+    nc_emit_exit_code(nc, 126)
+}
+
 fn native_v2_emit_declared_binding(nc: &! NativeCompiler, binding: i64) with Mut, Panic, Div, Alloc {
     let library = ffi_binding_library(binding)
     if library <= 0 {
         nc_emit_unimplemented_extern_trap_into(nc)
         return
     }
-    let symbol = ffi_binding_name(binding)
+    native_v2_ffi_record_library(nc, library)
+    if (*nc).extern_relocs.ffi_resolver_offset_plus_one == 0 {
+        // The first binding's entry jumps over the shared helper.
+        nc_emit_jmp_rel32(nc)
+        let resolver = (*nc).code.len
+        native_v2_emit_ffi_resolver(nc)
+        nc_patch_u32_le(nc, resolver - 4, (*nc).code.len - resolver)
+        (*nc).extern_relocs.ffi_resolver_offset_plus_one = resolver + 1
+    }
+
+    let soname = nc_rodata_add_name_value(nc, ffi_library_soname(library))
+    let symbol = nc_rodata_add_name_value(nc, ffi_binding_name(binding))
     let abi = ffi_binding_abi(binding)
-    native_v2_emit_scalar_ffi_into(nc, symbol, library, abi / 2, abi % 2 != 0)
+    nc_emit_byte(nc, 0x55) // push rbp aligns rsp for the SysV calls
+    let load_soname = (*nc).code.len
+    nc_emit_lea_rax_rip_disp32(nc, 0)
+    nc_add_rodata_reloc(nc, load_soname + 3, soname)
+    nc_emit_byte(nc, 0x49); nc_emit_byte(nc, 0x89); nc_emit_byte(nc, 0xc2) // mov r10, rax
+    let load_symbol = (*nc).code.len
+    nc_emit_lea_rax_rip_disp32(nc, 0)
+    nc_add_rodata_reloc(nc, load_symbol + 3, symbol)
+    nc_emit_byte(nc, 0x49); nc_emit_byte(nc, 0x89); nc_emit_byte(nc, 0xc3) // mov r11, rax
+    nc_emit_byte(nc, 0xe8) // call rel32
+    nc_emit_u32_le(nc, (*nc).extern_relocs.ffi_resolver_offset_plus_one - 1 - (*nc).code.len - 4)
+    native_v2_emit_ffi_float_args(nc, abi / 2)
+    nc_emit_call_rax(nc)
+    native_v2_emit_ffi_return(nc, abi % 2 != 0)
 }
 
 // Dynlink extern stub: args already in SysV regs from the caller's `call
@@ -24623,7 +24774,7 @@ fn native_v2_build_elf_image_into(nc: &! NativeCompiler, base_addr: i64, entry_o
         var ri0: i64 = 0
         while ri0 < (*nc).extern_relocs.count {
             let er = (*nc).extern_relocs.entries[ri0 as usize]
-            var seen = false
+            var seen = er.sym_len == 0
             var j: i64 = 0
             while j < ri0 {
                 let prev = (*nc).extern_relocs.entries[j as usize]
