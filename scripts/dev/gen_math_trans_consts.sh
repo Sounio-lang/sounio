@@ -71,4 +71,4 @@ add "$(get COMMON inv_ln2)" "[2] 1/ln2"
 add "$(get COMMON ln2_hi)" "[3] ln2, high 40 bits"
 add "$(get COMMON ln2_lo)" "[4] ln2 - ln2_hi"
 i=0; for h in $(get EXPM1_E tab); do add "$h" "[$((5+i))] E[$i] = 1/($i+2)!"; i=$((i+1)); done
-fin
+echo "    c"; echo "}"
