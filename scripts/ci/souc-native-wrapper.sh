@@ -264,7 +264,11 @@ case "${1:-}" in
     tmp="$tmpdir/out.elf"
     trap 'rm -rf "$tmpdir"' EXIT
     set +e
-    souc_compile "$1" "$tmp"
+    if [[ "${SOUNIO_RUN_PROGRAM_STDOUT_ONLY:-0}" == 1 ]]; then
+      souc_compile "$1" "$tmp" >&2
+    else
+      souc_compile "$1" "$tmp"
+    fi
     rc=$?
     set -e
     if [[ $rc -ne 0 ]]; then

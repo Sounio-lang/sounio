@@ -131,6 +131,40 @@ run_job_probe 12 "$TMP/jobs_explicit_high.log" \
     SOUNIO_TEST_MEMORY_BYTES=$((8 * 1024 * 1024 * 1024)) \
     SOUNIO_TEST_JOBS_CAP=2 -- --jobs 12
 
+# Exercise the same raw ELF -> native wrapper route as Full Test Suite.
+# The compiler logs the source path (including 77); the program prints 0.
+if [[ "$(uname -sm)" == "Linux x86_64" ]]; then
+    (
+        export SOUNIO_TEST_SOUC_BIN="$ROOT_DIR/bin/souc-lean-single-x86_64"
+        export SOUNIO_TEST_RESULTS_DIR="$TMP/native-results"
+        for key in expect-stdout expect-stdout-contains; do
+            src="$TMP/${key}_77.sio"
+            cat > "$src" <<SIO
+//@ run-pass
+//@ $key: 77
+fn main() -> i32 with IO {
+    println("0")
+    return 0
+}
+SIO
+            printf '%s\n' "$src" > "$TMP/native.list"
+            expect_rc 1 "$TMP/native.log" run_list "$TMP/native.list"
+            marker="missing stdout: 77"
+            if [[ "$key" == expect-stdout-contains ]]; then marker="missing stdout contains: 77"; fi
+            grep -Fq "$marker" "$TMP/native.log" || fail "$key: expected harness diagnostic '$marker'"
+            grep -Fq "$src" "$SOUNIO_TEST_RESULTS_DIR/result_1.log" || fail "compiler log lost"
+
+            sed -i 's/println("0")/println("177")/' "$src"
+            expect_rc 0 "$TMP/native.log" run_list "$TMP/native.list"
+            grep -Fq "PASS  ${src##*/}" "$TMP/native.log" || fail "$key rejected partial output"
+
+            sed -i 's/return 0/return 9/' "$src"
+            expect_rc 1 "$TMP/native.log" run_list "$TMP/native.list"
+            grep -Fq "run exited 9" "$TMP/native.log" || fail "$key masked a nonzero exit"
+        done
+    )
+fi
+
 # --- 1. Live contains: hello prints "Hello, Sounio!" ---
 cp "$HELLO" "$TMP/hello_contains.sio"
 # Insert the assertion after the existing //@ run-pass line.
