@@ -7,7 +7,7 @@ cd "$ROOT"
 export SOUNIO_STDLIB_PATH="${SOUNIO_STDLIB_PATH:-$ROOT/stdlib}"
 RAW="${MADAROS_RAW_BIN:-${SOUNIO_MADAROS_BIN:-}}"
 [[ -n "$RAW" && -x "$RAW" ]] || { echo "set MADAROS_RAW_BIN to a Madaros ELF" >&2; exit 2; }
-ulimit -s unlimited
+ulimit -s 1048576
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/sounio-d05.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 

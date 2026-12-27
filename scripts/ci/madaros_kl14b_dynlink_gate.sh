@@ -160,6 +160,12 @@ fn main() {}
 SIO
 expect_refusal "$WORKDIR/collision.sio" 'conflicting declared FFI binding sqrt'
 
+# Legacy symbols have a registered provider. Do not silently substitute it.
+for soname in libd04_unknown.so libm.so.6 libzstd.so.1; do
+  sed "s/libkl14b_probe.so/$soname/" "$known_src" >"$WORKDIR/wrong.sio"
+  expect_refusal "$WORKDIR/wrong.sio" 'conflicting declared FFI binding kl14b_add'
+done
+
 # These native entry points separately parse dependencies.
 cat >"$WORKDIR/dep.sio" <<'SIO'
 extern "C" from "path/libd04_invalid.so" {
@@ -173,6 +179,11 @@ fn main() with IO, Mut, Panic, Div { print_int(sum()) }
 SIO
 for mode in --native-compile --native-v2-compile; do
   expect_refusal "$WORKDIR/imported.sio" 'invalid FFI library soname "path/libd04_invalid.so"' "$mode"
+done
+
+sed -i 's@path/libd04_invalid.so@libm.so.6@' "$WORKDIR/dep.sio"
+for mode in --native-compile --native-v2-compile; do
+  expect_refusal "$WORKDIR/imported.sio" 'conflicting declared FFI binding kl14b_add' "$mode"
 done
 
 echo "MADAROS_KL14B_DYNLINK_GATE_OK"
