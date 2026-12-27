@@ -1,0 +1,73 @@
+//@ run-pass
+//@ requires: madaros
+//@ expect-stdout: XOR_LAPLACE_PASS
+
+use nn::epistemic_xor::{XorModel, XorPass, xor_init, xor_forward}
+use nn::xor_laplace::{XorMatrix, XorObjective, XorSamples, xor_fit_map, xor_covariance, xor_objective, xor_hessian, xor_mc, xor_full_u}
+
+fn main() with IO, Mut, Div, Panic, Epistemic {
+    var m = xor_init()
+    let start = xor_objective(&m)
+    // Check the gradient off the optimum against differences of log loss.
+    var k = 0
+    while k < 17 {
+        let old = m.theta[k as usize]
+        m.theta[k as usize] = old + 0.00001
+        let hi = xor_objective(&m)
+        m.theta[k as usize] = old - 0.00001
+        let lo = xor_objective(&m)
+        m.theta[k as usize] = old
+        let err = (hi.loss - lo.loss) / 0.00002 - start.grad[k as usize]
+        assert(err > -1e-7 && err < 1e-7)
+        k = k + 1
+    }
+    let b = xor_fit_map(&!m)
+    let c = xor_covariance(&b)
+    let opt = xor_objective(&m)
+    assert(opt.norm2 < 1e-16 && opt.loss < start.loss)
+    // Recompute H with half the fitting step. Check all 289 entries of H C.
+    let h = xor_hessian(&!m, 0.00005)
+    var max_err = 0.0
+    var i = 0
+    while i < 17 {
+        let u = m.sigma[i as usize]
+        let ratio = u * u / c.a[(18*i) as usize]
+        assert(u > 0.0 && ratio > 0.999999 && ratio < 1.000001)
+        var j = 0
+        while j < 17 {
+            assert(c.a[(17*i+j) as usize] == c.a[(17*j+i) as usize])
+            var v = if i == j { -1.0 } else { 0.0 }
+            var t = 0
+            while t < 17 {
+                v = v + h.a[(17*i+t) as usize] * c.a[(17*t+j) as usize]
+                t = t + 1
+            }
+            assert(v > -0.00001 && v < 0.00001)
+            let mag = if v < 0.0 { 0.0 - v } else { v }
+            if mag > max_err { max_err = mag }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    print("max inverse residual x1e9 "); print_f64(max_err * 1e9); print("\n")
+    let mc = xor_mc(m, &b, 12000, 98765, 1.0)
+    let small = xor_mc(m, &b, 12000, 98765, 0.001)
+    var s = 0
+    while s < 4 {
+        let x = if s >= 2 { 1.0 } else { 0.0 }
+        let y = if s % 2 == 1 { 1.0 } else { 0.0 }
+        let r = xor_forward(&m, x, y)
+        if x == y { assert(r.p < 0.05) } else { assert(r.p > 0.95) }
+        let u = xor_full_u(&r, &c)
+        assert(u > 0.0 && u < r.u)
+        let measured = mc.linear_sd[s as usize] / u
+        assert(measured > 0.96 && measured < 1.04)
+        let local_ratio = small.sd[s as usize] / small.linear_sd[s as usize]
+        print("small nonlinear / linear SD "); print_f64(local_ratio); print("\n")
+        assert(local_ratio > 0.99 && local_ratio < 1.01)
+        assert(mc.sd[s as usize] > 2.0 * u && mc.sd[s as usize] < 0.501)
+        assert(mc.mean[s as usize] > 0.35 && mc.mean[s as usize] < 0.65)
+        s = s + 1
+    }
+    print("XOR_LAPLACE_PASS\n")
+}
