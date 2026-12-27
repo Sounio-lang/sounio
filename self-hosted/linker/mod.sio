@@ -40,7 +40,7 @@ fn link_result_ok(module: IrModule) -> LinkResult {
     }
 }
 
-fn link_result_error(msg: Name) -> LinkResult with Alloc, Panic, Div {
+fn link_result_error(msg: Name) -> LinkResult with Alloc, Mut, Panic, Div {
     LinkResult {
         module: ir_empty_module(),
         ok: false,
@@ -119,97 +119,63 @@ fn linker_symbol_table_lookup(st: LinkerSymbolTable, name: Name) -> (bool, i64) 
 // String Table Merging
 // ============================================================================
 
-fn merge_string_tables(
-    dest: [Name; 4096],
-    dest_count: i64,
-    src: [Name; 4096],
-    src_count: i64
-) -> ([Name; 4096], i64) with Mut, Panic, Div {
-    var d = dest
-    var count = dest_count
+fn linker_intern_string(dest: &! IrModule, value: Name) -> i64 with Mut, Panic, Div {
     var i: i64 = 0
-
-    while i < src_count && count < 4096 {
-        // Check if string already exists in destination
-        var found = false
-        var j: i64 = 0
-        while j < count {
-            if ir_name_eq(d[j as usize], src[i as usize]) {
-                found = true
-                break
-            }
-            j = j + 1
-        }
-
-        // Add if not found
-        if !found {
-            d[count as usize] = src[i as usize]
-            count = count + 1
-        }
-
+    while i < (*dest).string_count {
+        if ir_name_eq((*dest).string_table[i as usize], value) { return i }
         i = i + 1
     }
-
-    (d, count)
+    if i >= 16384 { return -1 }
+    (*dest).string_table[i as usize] = value
+    (*dest).string_count = i + 1
+    i
 }
 
-// ============================================================================
-// Call Instruction Patching
-// ============================================================================
-
-// Patch fn_id in all IrCall instructions within a function
-fn patch_function_calls(
-    func: IrFunction,
-    symbols: LinkerSymbolTable
-) -> IrFunction with Mut, Panic, Div {
-    var f = ir_function_clone(&func)
+// Copy before patching. The caller can reuse its modules in a different order.
+fn linker_append_module(dest: &! IrModule, src: &IrModule, symbols: LinkerSymbolTable) -> bool with Mut, Panic, Div {
+    var remap: [i64; 16384] = [0; 16384]
     var i: i64 = 0
-
-    while i < f.instr_count {
-        if (IR_A_OP[(ir_region_slot_r(f.region, (i))) as usize] as IrOpcode) == IrOpcode::IrCall {
-            let old_instr = ir_arena_load(ir_region_slot_r(f.region, (i)))
-
-            // Look up the function name to get its global index
-            let lookup = linker_symbol_table_lookup(symbols, old_instr.name)
-
-            if lookup.0 {
-                // Found: update fn_id to global index
-                ir_arena_store(ir_region_slot_w(f.region, (i)), IrInstr {
-                    op: old_instr.op,
-                    dst: old_instr.dst,
-                    src1: old_instr.src1,
-                    src2: old_instr.src2,
-                    imm_i64: old_instr.imm_i64,
-                    imm_f64: old_instr.imm_f64,
-                    label_id: old_instr.label_id,
-                    fn_id: lookup.1,  // Updated!
-                    field_idx: old_instr.field_idx,
-                    imm_flags: 0,
-                    bin_op: old_instr.bin_op,
-                    un_op: old_instr.un_op,
-                    name_id: old_instr.name_id, src_site: old_instr.src_site,
-                    call_args: old_instr.call_args,
-                    arg_count: old_instr.arg_count,
-                })
-            }
-            // If not found, leave fn_id as -1 (unresolved reference error)
-        }
+    while i < (*src).string_count {
+        let slot = linker_intern_string(dest, (*src).string_table[i as usize])
+        if slot < 0 { return false }
+        remap[i as usize] = slot
         i = i + 1
     }
-
-    f
+    var f_idx: i64 = 0
+    while f_idx < (*src).fn_count {
+        let original = ir_fn_get(src, f_idx as usize)
+        let f = ir_function_clone(&original)
+        if ir_region_status(&f.region) != IR_ARENA_OK { return false }
+        i = 0
+        while i < f.instr_count {
+            var instr = ir_arena_load(ir_region_slot_r(f.region, i))
+            if instr.op == IrOpcode::IrCall || instr.op == IrOpcode::IrCallSret {
+                let lookup = linker_symbol_table_lookup(symbols, ir_name_at(instr.name_id))
+                if !lookup.0 { return false }
+                instr.fn_id = lookup.1
+                ir_arena_store(ir_region_slot_w(f.region, i), instr)
+            } else if instr.op == IrOpcode::IrLoadString {
+                if instr.imm_i64 < 0 || instr.imm_i64 >= (*src).string_count { return false }
+                instr.imm_i64 = remap[instr.imm_i64 as usize]
+                ir_arena_store(ir_region_slot_w(f.region, i), instr)
+            }
+            i = i + 1
+        }
+        let out_idx = (*dest).fn_count
+        ir_fn_set(dest, out_idx, f)
+        if ir_module_fn_storage_status(dest) != IR_FN_TABLE_OK { return false }
+        (*dest).fn_count = out_idx + 1
+        f_idx = f_idx + 1
+    }
+    true
 }
-
-// ============================================================================
-// Module Linking
-// ============================================================================
 
 fn link_modules(
     modules: [IrModule; 64],
     module_count: i64
 ) -> LinkResult with Alloc, Mut, Panic, Div {
-    if module_count <= 0 {
-        return link_result_error(ir_name_from_bytes(101, 109, 112, 116, 5))  // "empty"
+    if module_count <= 0 || module_count > 64 {
+        return link_result_error(ir_name_from_bytes(115, 105, 122, 101, 4))  // size
     }
 
     // Phase 1: Build symbol table
@@ -219,12 +185,18 @@ fn link_modules(
     var m_idx: i64 = 0
     while m_idx < module_count {
         let module = modules[m_idx as usize]
+        if module.fn_count < 0 || module.fn_count > 64 - global_fn_idx ||
+           module.string_count < 0 || module.string_count > 16384 ||
+           ir_module_fn_storage_status(&module) != IR_FN_TABLE_OK {
+            return link_result_error(ir_name_from_bytes(115, 105, 122, 101, 4))
+        }
         var f_idx: i64 = 0
 
         while f_idx < module.fn_count {
             let func = ir_fn_get(&module, f_idx as usize)
 
-            // Add to symbol table
+            let prior = linker_symbol_table_lookup(symbols, func.name)
+            if prior.0 { return link_result_error(ir_name_from_bytes(100, 117, 112, 0, 3)) }
             symbols = linker_symbol_table_add(
                 symbols,
                 func.name,
@@ -240,59 +212,16 @@ fn link_modules(
         m_idx = m_idx + 1
     }
 
-    // Check for overflow
-    if global_fn_idx > 64 {
-        return link_result_error(ir_name_from_bytes(111, 118, 101, 114, 8))  // "overflow"
-    }
-
-    // Phase 2: Build merged module
     var merged = ir_empty_module()
-    merged.fn_count = global_fn_idx
-
-    // Phase 3: Copy and patch functions
+    if ir_module_fn_storage_status(&merged) != IR_FN_TABLE_OK {
+        return link_result_error(ir_name_from_bytes(109, 101, 109, 0, 3))
+    }
     m_idx = 0
-    var out_idx: i64 = 0
-
     while m_idx < module_count {
-        let module = modules[m_idx as usize]
-        var f_idx: i64 = 0
-
-        while f_idx < module.fn_count {
-            var func = ir_fn_get(&module, f_idx as usize)
-
-            // Patch call instructions to use global indices
-            func = patch_function_calls(func, symbols)
-
-            // Copy to merged module
-            ir_fn_set(&! merged, out_idx as usize, func)
-            out_idx = out_idx + 1
-
-            f_idx = f_idx + 1
+        if !linker_append_module(&! merged, &modules[m_idx as usize], symbols) {
+            return link_result_error(ir_name_from_bytes(108, 105, 110, 107, 4))
         }
-
         m_idx = m_idx + 1
     }
-
-    // Phase 4: Merge string tables
-    var strings = merged.string_table
-    var str_count: i64 = 0
-
-    m_idx = 0
-    while m_idx < module_count {
-        let module = modules[m_idx as usize]
-        let merged_result = merge_string_tables(
-            strings,
-            str_count,
-            module.string_table,
-            module.string_count
-        )
-        strings = merged_result.0
-        str_count = merged_result.1
-        m_idx = m_idx + 1
-    }
-
-    merged.string_table = strings
-    merged.string_count = str_count
-
     link_result_ok(merged)
 }
