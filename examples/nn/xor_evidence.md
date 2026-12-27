@@ -8,8 +8,10 @@ of the repository with the committed Linux Madaros compiler.
 export SOUNIO_STDLIB_PATH="$PWD/stdlib" SOUC_BIN="$PWD/bin/souc"
 export SOUNIO_MADAROS_AVAILABLE=1
 source scripts/lib/resolve_souc.sh
-"$SOUC_BIN" run examples/nn/xor_evidence_demo.sio > /tmp/xor-evidence.log
-grep '^summary,' /tmp/xor-evidence.log
+log=$(mktemp)
+"$SOUC_BIN" run examples/nn/xor_evidence_demo.sio > "$log"
+grep '^summary,' "$log"
+rm -f "$log"
 bash scripts/run_sio_test_suite.sh --filter-exact test_xor_evidence.sio
 ```
 
