@@ -13,7 +13,7 @@ if [[ ${1:-} == --proof ]]; then
         "${LEAN_BIN:-lean}" -DwarningAsError=true -o "$tmp/$f.olean" "$f.lean" | tee -a "$tmp/audit"
     done
     require_nonempty_file "$tmp/audit"
-    [[ $(count_matches "^'(TestMartingales|PredictableEvidence|FiltrationPrefix)\\." "$tmp/audit") == 40 ]]
+    [[ $(count_matches "^'(TestMartingales|PredictableEvidence|FiltrationPrefix)\\." "$tmp/audit") == 47 ]]
     if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/audit"; then exit 1; fi
     printf 'import FiltrationPrefix\n#eval FiltrationPrefix.rows\n' >"$tmp/rows.lean"
     "${LEAN_BIN:-lean}" "$tmp/rows.lean" >"$tmp/rows"
@@ -76,6 +76,44 @@ reject abandon '/let receipt/,$c\    0\n}'
 reject early '/let first/i\    if true { return 0 }'
 reject effect 's/Epistemic, //'
 reject io 's/IO, //'
+# A loop may keep the lexical prefix inherited at its entry. It must
+# finish every acquisition local to that iteration before either edge.
+src=tests/compiler/robust_many/filtration_flow.sio
+flow_paths() (
+    cd "$tmp"
+    for bit in 0 1; do
+        printf '0123456%s' "$bit" >bits.dat
+        timeout 10 "$@" >actual
+        printf '6 4 %s 1\n' "$bit" >want
+        diff -u want actual
+    done
+)
+"$SOUC_BIN" build "$src" -o "$tmp/flow"
+flow_paths ./flow
+if [[ ${ROBUST_ARM64:-0} == 1 ]]; then
+    "$SOUC_BIN" build "$src" --target aarch64-linux -o "$tmp/arm_flow"
+    flow_paths qemu-aarch64 ./arm_flow
+fi
+reject inner_continue '/let local_plan/i\        if i == 1 { continue }'
+reject inner_break '/let local_plan/i\        if i == 1 { break }'
+reject inner_seal '/let local_next/i\        if i == 1 { continue }'
+reject successor '/let inner_receipt/i\        if i == 1 { break }'
+reject outer_return '/if choose/i\        if i == 1 { return 7 }'
+reject closure_return 's/return true/return 3/' 008
+reject closure_break '/var j:/i\        let stop = |v: i64| -> i64 { if v == 1 { break } v }' 044
+reject closure_capture '/let choose/i\    let grab = |v: i64| -> i64 { let old = filtration_last(h) old+v }'
+reject after_closure '/let choose/a\    if choose(1) { return 3 }'
+reject inner_replay '/let inner_receipt/a\        let twice = close_filtration(local_next)'
+# Linux process-backed spawn has its own return target. Its exit cannot
+# discharge the parent's pending reveal.
+sed 's/with Epistemic/with Async, Epistemic/
+    /let choose/i\    let child = spawn { if true { return 7 } 0 }.await\n    if child != 7 { print("wrong worker result") }' "$src" >"$tmp/worker.sio"
+"$SOUC_BIN" build "$tmp/worker.sio" -o "$tmp/worker"
+flow_paths ./worker
+src=$tmp/worker.sio
+reject after_worker '/let choose/i\    if child == 7 { return 1 }'
+reject worker_local 's/spawn { if true { return 7 } 0 }/spawn { let pending = open_filtration(500,50000,123456,"bits.dat") if true { return 7 } let done = close_filtration(pending) 0 }/'
+echo FILTRATION_FLOW_OK controls=12
 "$SOUC_BIN" build tests/compiler/robust_many/filtration_lifetime.sio -o "$tmp/lifetime"
 (
     cd "$tmp"
