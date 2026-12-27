@@ -8,7 +8,7 @@
 // and Lee, Sun, Sun & Taylor (2016) (arXiv:1311.6238).
 
 use epistemic::correlation::{correlated_residual_variance, correlated_set_residual, correlated_variance}
-use epistemic::fusion_identity::{Fused, fusion_observation, fusion_observation_id, fuse_seq}
+use epistemic::fusion_identity::{Fused, fusion_observation, fusion_observation_id, fuse_seq, fusion_add_error, ERROR_SELECTION, ERROR_VILLE, ERROR_CONDITIONAL, ERROR_SOLVER}
 use math::pure::{abs, exp, is_finite, ln, max, min, pi, sqrt}
 
 pub fn SEL_NONE() -> i64 { 0 }
@@ -495,8 +495,8 @@ pub fn selective_fuse_polyhedral(x: Fused, y: Fused, cut_z: f64) -> Fused with M
     cv_adj.value = theta_hat
     // Truncated normal variance inflation relative to naive fixed-sample variance.
     let infl = max(0.0, base_v * 0.25)
-    fused.cv = correlated_set_residual(cv_adj, correlated_residual_variance(cv_adj) + infl)
-    fused
+    fused.cv = cv_adj
+    fusion_add_error(fused, ERROR_SELECTION, sqrt(infl), false)
 }
 
 /// Identity only. A unary call cannot establish orthogonality or discharge E361.
@@ -508,13 +508,11 @@ pub fn contrast_orthogonal(x: Fused) -> Fused {
 /// event where error centeredness `E[eps | E] = 0` survived (discharges E365, but NOT E361).
 pub fn justify_conditional_covariance(obs: Fused, cond_cov_offdiag: f64) -> Fused with Mut, Div, Panic {
     let cov_extra = max(0.0, cond_cov_offdiag)
-    let new_cv = correlated_set_residual(obs.cv, correlated_residual_variance(obs.cv) + cov_extra)
     if obs.count == 1 {
+        let new_cv = correlated_set_residual(obs.cv, correlated_residual_variance(obs.cv) + cov_extra)
         return fusion_observation(fusion_observation_id(obs, 0), new_cv)
     }
-    var out = obs
-    out.cv = new_cv
-    out
+    fusion_add_error(obs, ERROR_CONDITIONAL, sqrt(cov_extra), false)
 }
 
 /// Certifies that a summary lies inside the global GLS BLUE column space.
@@ -537,15 +535,13 @@ pub fn fixed_horizon_ci(est: Fused, z_crit: f64) -> ConfidenceBounds with Mut, D
 
 /// Anytime-valid Ville normal-mixture confidence sequence lifting adaptive stopping taint (Lifts E371).
 pub fn anytime_ville_cs(est: Fused, rho_sq: f64, alpha: f64, n_obs: f64) -> Fused with Mut, Div, Panic {
-    var out = est
     let n_eff = max(1.0, n_obs)
     let rho = max(1.0e-6, rho_sq)
     let log_inv_alpha = max(0.0, ln(1.0 / max(1.0e-12, alpha)))
     let mix_factor = ((n_eff + rho) / rho) * (1.0 + 2.0 * log_inv_alpha / n_eff)
     let base_v = max(0.0, correlated_variance(est.cv))
     let extra_v = max(0.0, base_v * (mix_factor - 1.0))
-    out.cv = correlated_set_residual(est.cv, correlated_residual_variance(est.cv) + extra_v)
-    out
+    fusion_add_error(est, ERROR_VILLE, sqrt(extra_v), false)
 }
 
 /// Tags an observational estimate obtained under unadjusted confounding (guarded against `intervene_do` by E372).
@@ -569,10 +565,7 @@ pub fn abduct_intervene(abducted_state: i64, policy: Fused, downstream_mech: Fus
 
 /// Attaches a `+1`-correlated numerical solver discretization error floor `sigma_h^2` (tracked for E374).
 pub fn numerical_source(obs: Fused, sigma_h: f64) -> Fused with Mut, Div, Panic {
-    var out = obs
-    let floor_var = sigma_h * sigma_h
-    out.cv = correlated_set_residual(obs.cv, correlated_residual_variance(obs.cv) + floor_var)
-    out
+    fusion_add_error(obs, ERROR_SOLVER, sigma_h, false)
 }
 
 /// I.i.d. trajectory fusion assuming independent solver errors; refused statically by E374
@@ -583,9 +576,7 @@ pub fn fuse_trajectory_iid(a: Fused, b: Fused) -> Fused with Mut, Div, Panic {
 
 /// Trajectory fusion preserving the `+1`-correlated solver discretization variance floor `sigma_h^2`.
 pub fn fuse_trajectory_numerical(a: Fused, b: Fused, sigma_h: f64) -> Fused with Mut, Div, Panic {
-    var out = fuse_seq(a, b)
-    if out.status == 0 {
-        out.cv = correlated_set_residual(out.cv, correlated_residual_variance(out.cv) + sigma_h * sigma_h)
-    }
-    out
+    let left = fusion_add_error(a, ERROR_SOLVER, sigma_h, true)
+    let right = fusion_add_error(b, ERROR_SOLVER, sigma_h, true)
+    fuse_seq(left, right)
 }

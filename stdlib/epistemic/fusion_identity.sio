@@ -7,7 +7,7 @@
 // R4 = invalid covariance/domain, R5 = unrepresentable identity or capacity,
 // R6 = unusable numerical solution. Only status 0 carries a fusion result.
 // No reassociation of a sequential subtree is performed here.
-use epistemic::correlation::{CorrelatedValue, correlated_identity_complete, correlated_from_source, correlated_confidence, correlated_independent, correlated_uncertainty, correlated_variance, correlated_residual_variance, correlated_set_residual, get_source_id, get_source_sens, get_source_u, covariance, combine_correlated, try_combine_correlated}
+use epistemic::correlation::{CorrelatedValue, correlated_identity_complete, correlated_fusion_axis, FUSION_ERROR_BASE, FUSION_SOLVER_ID, correlated_confidence, correlated_independent, correlated_uncertainty, correlated_variance, correlated_residual_variance, correlated_set_residual, get_source_id, get_source_sens, get_source_u, covariance, combine_correlated, try_combine_correlated}
 
 // Created reading IDs occupy a high, finite block. The raw external namespace
 // is its complement: every ID below the block (including zero and negatives)
@@ -519,6 +519,55 @@ fn source_present(cv: CorrelatedValue, id: i64) -> bool with Mut {
         i = i + 1
     }
     false
+}
+
+// One block per operation. Under a uniform hash model two distinct sorted
+// ID lists in the same block collide with probability 2^-56 (about 1.39e-17).
+// This is a deterministic label, with no guarantee for adversarial inputs.
+pub let ERROR_VILLE: i64 = 0
+pub let ERROR_SELECTION: i64 = 1
+pub let ERROR_CONDITIONAL: i64 = 2
+pub let ERROR_SYNDROME: i64 = 3
+pub let ERROR_SOLVER: i64 = 4
+
+fn addition_id(x: Fused, tag: i64) -> i64 with Mut, Panic {
+    if tag == ERROR_SOLVER { return FUSION_SOLVER_ID }
+    assert(tag >= 0 && tag < 4)
+    let slots = observation_order(x)
+    var h = x.count
+    var i = 0
+    while i < x.count {
+        let id = fusion_observation_id(x, slots[i])
+        // Mix all 64 bits, including the sign bit, before truncation.
+        h = wrapping_mul(h ^ id, 6364136223846793005)
+        h = wrapping_mul(h ^ ((h >> 31u8) & 8589934591), 3202034522624059733)
+        h = h ^ ((h >> 29u8) & 34359738367)
+        i = i + 1
+    }
+    FUSION_ERROR_BASE + tag * 72057594037927936 + (h & 72057594037927935)
+}
+
+// Preserve the original observations, including their private residuals.
+// A widened summary commits its weights. Reopening its pre-addition axes
+// would erase the new source. A trajectory fills only missing floors.
+pub fn fusion_add_error(x: Fused, tag: i64, sigma: f64, only_missing: bool) -> Fused with Mut, Div, Panic {
+    if x.status != 0 { return x }
+    let id = addition_id(x, tag)
+    if only_missing && source_present(x.cv, id) { return x }
+    let old = source_amplitude(x.cv, id)
+    let size = if old == 0.0 { fusion_abs(sigma) } else { sqrt(old*old + sigma*sigma) }
+    if !(size - size == 0.0) { return refusal(x, 6, x.ob0.id, id) }
+    let target = if old < 0.0 { 0.0 - size } else { size }
+    var out = x
+    out.axes = 0
+    if sigma == 0.0 { return out }
+    var cv = x.cv
+    let axis = correlated_fusion_axis(id, correlated_confidence(x.cv))
+    if !try_combine_correlated(x.cv, axis, 1.0, target - old, x.cv.value, &!cv) {
+        return refusal(x, 5, x.ob0.id, id)
+    }
+    out.cv = cv
+    out
 }
 
 fn source_sensitivity(cv: CorrelatedValue, id: i64) -> f64 with Mut {
@@ -2251,7 +2300,7 @@ pub fn fuse_joint(n: i64, a: Fused, b: Fused, c: Fused, d: Fused) -> Fused with 
             // Canonical unit-one storage keeps the amplitude as the primary
             // quantity.  Dividing by a large original unit and multiplying it
             // back would reintroduce the cancellation this path removed.
-            let source = correlated_from_source(0.0, ids[i], 1.0, confidence)
+            let source = correlated_fusion_axis(ids[i], confidence)
             cv = combine_correlated(cv, source, 1.0, amplitudes[i], mean)
         }
         i = i + 1
