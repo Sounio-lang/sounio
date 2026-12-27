@@ -1628,6 +1628,7 @@ fn native_v2_region_builtin_id(n: Name) -> i64 with Mut, Panic, Div {
 }
 
 fn native_v2_builtin_id_for_name_ref(name: &Name) -> i64 with Mut, Panic, Div {
+    if name_eq_lit(*name,"$prefix_read") { return 117 }
     if name_ref_is_print_int(name) { return 1 }
     if name_ref_is_print_u64(name) { return 83 }
     if name_ref_is_print_char(name) { return 2 }
@@ -1775,6 +1776,7 @@ fn native_v2_builtin_id_for_func_ref(func: &IrFunction) -> i64 with Mut, Panic, 
     if (*func).instr_count > 0 {
         return 0
     }
+    if name_eq_lit((*func).name,"$prefix_read") { return 117 }
     if native_v2_func_name_is_print_int(func) { return 1 }
     if native_v2_func_name_is_print_u64(func) { return 83 }
     if native_v2_func_name_is_print_char(func) { return 2 }
@@ -8805,6 +8807,30 @@ fn emit_builtin_str_char_at_into(nc: &! NativeCompiler) with Mut, Panic, Div {
 // M5: File I/O builtins
 // ============================================================================
 
+// Compiler-private bounded read into the prefix's zero-filled allocation.
+// Return the actual byte count. Short reads and a changed file size are
+// checked in IR. The caller frees the allocation even on failure.
+fn emit_prefix_read_into(nc: &! NativeCompiler) with Mut, Panic, Div {
+    nc_emit_byte(nc,0x56) // push rsi (buffer)
+    nc_emit_mov_reg_imm(nc,6,0)
+    nc_emit_mov_reg_imm(nc,0,2)
+    nc_emit_syscall(nc) // open(path, O_RDONLY)
+    nc_emit_byte(nc,0x5e)
+    nc_emit_test_eax_eax(nc)
+    nc_emit_byte(nc,0x79)
+    nc_emit_byte(nc,1) // jns past ret
+    nc_emit_ret(nc)
+    nc_emit_mov_reg64_reg64(nc,7,0)
+    nc_emit_mov_reg_imm(nc,2,20006)
+    nc_emit_mov_reg_imm(nc,0,0)
+    nc_emit_syscall(nc) // read(fd, buffer, 20006)
+    nc_emit_push_rax(nc)
+    nc_emit_mov_reg_imm(nc,0,3)
+    nc_emit_syscall(nc) // close(fd)
+    nc_emit_pop_rax(nc)
+    nc_emit_ret(nc)
+}
+
 // read_file(path: string) -> string  (1-arg): mmap a 1 MiB buffer, open/read/close,
 // return the buffer POINTER (rax). Byte-for-byte mirror of the bootstrap emitter
 // self-hosted/bootstrap/bootstrap_v0.sio:15028-15087 — the form the running compiler
@@ -11913,6 +11939,7 @@ fn emit_builtin_ffi_system_into(nc: &! NativeCompiler) with Mut, Panic, Div {
 }
 
 pub fn native_v2_builtin_id_for_name(name: Name) -> i64 with Mut, Panic, Div {
+    if name_eq_lit(name,"$prefix_read") { return 117 }
     let math_id = native_v2_libm_id(name)
     if math_id > 0 { return math_id }
     if name_is_print_int(name) { return 1 }
@@ -12026,6 +12053,7 @@ pub fn native_v2_builtin_returns_float(builtin_id: i64) -> bool {
 }
 
 fn native_v2_emit_builtin_by_id_into(nc: &! NativeCompiler, builtin_id: i64) with Mut, Panic, Div {
+    if builtin_id == 117 { emit_prefix_read_into(nc); return }
     if builtin_id >= 101 && builtin_id <= 106 { native_v2_emit_libm_into(nc, builtin_id); return }
     if builtin_id == 39 { emit_builtin_ffi_getpid_into(nc); return }
     if builtin_id == 40 { emit_builtin_ffi_getppid_into(nc); return }
@@ -19964,6 +19992,40 @@ fn a64_preview_emit_builtin_str_concat(c: A64PreviewCompiler) -> A64PreviewCompi
     out
 }
 
+// Linux arm64 UAPI newfstatat(AT_FDCWD, path, &stat, 0).
+// struct stat occupies 128 bytes. The 32-bit mode at +16 shares a
+// word with nlink. Mask out all but S_IFMT before comparing S_IFDIR.
+// Keep negative errno on failure and report directories as -1, matching
+// the x86-64 source and evidence readers. No file descriptor is opened.
+fn a64_preview_emit_builtin_file_size(c: A64PreviewCompiler) -> A64PreviewCompiler with Mut, Panic, Div {
+    var out = c
+    out.code = a64_emit_sub_imm(out.code, A64_SP, A64_SP, 128)
+    out.code = a64_emit_mov(out.code, A64_X1, A64_X0)
+    out.code = a64_emit_mov_imm64(out.code, A64_X0, -100)
+    out.code = a64_emit_add_imm(out.code, A64_X2, A64_SP, 0)
+    out.code = a64_emit_movz(out.code, A64_X3, 0, 0)
+    out.code = a64_emit_movz(out.code, A64_X8, 79, 0)
+    out.code = a64_emit_svc(out.code, 0)
+    out.code = a64_emit_cmp_imm(out.code, A64_X0, 0)
+    let failed = out.code.len
+    out.code = a64_emit_b_cond(out.code, A64_COND_NE, 0)
+    out.code = a64_emit_ldr(out.code, A64_X9, A64_SP, 16)
+    out.code = a64_emit_movz(out.code, A64_X10, 0xf000, 0)
+    out.code = a64_emit_and(out.code, A64_X9, A64_X9, A64_X10)
+    out.code = a64_emit_movz(out.code, A64_X10, 0x4000, 0)
+    out.code = a64_emit_mov_imm64(out.code, A64_X0, -1)
+    out.code = a64_emit_cmp(out.code, A64_X9, A64_X10)
+    let directory = out.code.len
+    out.code = a64_emit_b_cond(out.code, A64_COND_EQ, 0)
+    out.code = a64_emit_ldr(out.code, A64_X0, A64_SP, 48)
+    let done = out.code.len
+    out.code = a64_preview_patch_b_cond_raw(out.code, failed, done, A64_COND_NE)
+    out.code = a64_preview_patch_b_cond_raw(out.code, directory, done, A64_COND_EQ)
+    out.code = a64_emit_add_imm(out.code, A64_SP, A64_SP, 128)
+    out.code = a64_emit_ret(out.code)
+    out
+}
+
 fn a64_preview_emit_builtin_read_file(c: A64PreviewCompiler) -> A64PreviewCompiler with Mut, Panic, Div {
     var out = c
     let _ok = a64_gpu_ensure_rodata_strs()
@@ -21285,6 +21347,37 @@ fn a64_preview_emit_linux_builtin(c: A64PreviewCompiler, name: Name) -> (A64Prev
     }
     if a64l_name_eq(name, "str_concat") {
         return (a64_preview_emit_builtin_str_concat(out), true)
+    }
+    if a64l_name_eq(name,"$prefix_read") {
+        out.code = a64_emit_stp_pre(out.code,A64_X19,A64_X20,A64_SP,-16)
+        out.code = a64_emit_mov(out.code,A64_X19,A64_X1)
+        out.code = a64_emit_mov(out.code,A64_X1,A64_X0)
+        out.code = a64_emit_mov_imm64(out.code,A64_X0,-100)
+        out.code = a64_emit_movz(out.code,A64_X2,0,0)
+        out.code = a64_emit_movz(out.code,A64_X3,0,0)
+        out.code = a64_emit_movz(out.code,A64_X8,56,0) // openat
+        out.code = a64_emit_svc(out.code,0)
+        out.code = a64_emit_cmp_imm(out.code,A64_X0,0)
+        let fail_open = out.code.len
+        out.code = a64_emit_b_cond(out.code,A64_COND_LT,0)
+        out.code = a64_emit_mov(out.code,A64_X20,A64_X0)
+        out.code = a64_emit_mov(out.code,A64_X1,A64_X19)
+        out.code = a64_emit_movz(out.code,A64_X2,20006,0)
+        out.code = a64_emit_movz(out.code,A64_X8,63,0) // read
+        out.code = a64_emit_svc(out.code,0)
+        out.code = a64_emit_mov(out.code,A64_X19,A64_X0)
+        out.code = a64_emit_mov(out.code,A64_X0,A64_X20)
+        out.code = a64_emit_movz(out.code,A64_X8,57,0) // close
+        out.code = a64_emit_svc(out.code,0)
+        out.code = a64_emit_mov(out.code,A64_X0,A64_X19)
+        let finish_read = out.code.len
+        out.code = a64_preview_patch_b_cond_raw(out.code,fail_open,finish_read,A64_COND_LT)
+        out.code = a64_emit_ldp_post(out.code,A64_X19,A64_X20,A64_SP,16)
+        out.code = a64_emit_ret(out.code)
+        return (out,true)
+    }
+    if a64l_name_eq(name, "file_size") {
+        return (a64_preview_emit_builtin_file_size(out), true)
     }
     if a64l_name_eq(name, "read_file") {
         return (a64_preview_emit_builtin_read_file(out), true)
