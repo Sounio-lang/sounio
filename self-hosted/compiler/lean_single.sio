@@ -6957,6 +6957,7 @@ fn tc_effect_call_violation(tok: i64, callee_eff: i64, caller_eff: i64) -> i64 w
     tc_mark_failed()
     print("error[E035]: effect not declared in function signature at line ")
     print_int(TL[tok as usize])
+    if (callee_eff & 256) != 0 && (caller_eff & 256) == 0 { print(" missing: Hypothesis") }
     print("\n")
     return 0
 }
@@ -27350,7 +27351,10 @@ fn compile_primary() with IO, Mut, Panic, Div {
                 EXPR_PARAM_USED = pw_x_param_used | pw_y_param_used
                 return
             }
-            if !local_callable && (ident_fi < 0 || extern_c_math_stub == 1) && (src_match(ns, ne - ns, "sqrt") || src_match(ns, ne - ns, "sin") || src_match(ns, ne - ns, "cos") || src_match(ns, ne - ns, "exp") || src_match(ns, ne - ns, "ln") || src_match(ns, ne - ns, "log") || src_match(ns, ne - ns, "tan") || src_match(ns, ne - ns, "atan") || src_match(ns, ne - ns, "tanh") || src_match(ns, ne - ns, "asin") || src_match(ns, ne - ns, "acos")) {
+            // A receiver-only method (e.g. Epistemic.sqrt) cannot shadow
+            // an unqualified scalar intrinsic. Free functions retain priority.
+            let unary_builtin = ident_fi < 0 || extern_c_math_stub == 1 || FN_IN_IMPL[ident_fi as usize] != 0
+            if !local_callable && unary_builtin && (src_match(ns, ne - ns, "sqrt") || src_match(ns, ne - ns, "sin") || src_match(ns, ne - ns, "cos") || src_match(ns, ne - ns, "exp") || src_match(ns, ne - ns, "ln") || src_match(ns, ne - ns, "log") || src_match(ns, ne - ns, "tan") || src_match(ns, ne - ns, "atan") || src_match(ns, ne - ns, "tanh") || src_match(ns, ne - ns, "asin") || src_match(ns, ne - ns, "acos")) {
                 EP = EP + 1
                 if TK[EP as usize] == 7 {
                     tc_wrong_arity(name_tok, 1, 0)
@@ -37335,6 +37339,60 @@ fn contest_decl(word: string, id: i64) -> i64 with Mut, Panic {
     }
     found
 }
+// Count top-level type arguments only. Nested generics, tuple types
+// and fixed array types can contain their own separators.
+fn explicit_type_arity(open: i64) -> i64 with Mut, Panic {
+    var q = open + 1
+    var depth: i64 = 1
+    var n: i64 = 0
+    var start = q
+    while q < TC {
+        let k = TK[q as usize]
+        if k == 0 || k == 77 { break }
+        if depth == 1 && k == 28 {
+            n = n + 1
+            start = q + 1
+        }
+        if k == 23 || k == 6 || k == 41 || k == 8 { depth = depth + 1 }
+        if k == 24 || k == 7 || k == 42 || k == 9 { depth = depth - 1 }
+        if k == 39 { depth = depth - 2 }
+        if depth <= 0 {
+            if q > start { n = n + 1 }
+            return n
+        }
+        q = q + 1
+    }
+    -1
+}
+
+// Contests are not required to instantiate a family. Check the declarations
+// themselves before erasing type parameters during monomorphization.
+fn validate_model_declarations() with IO, Mut, Panic {
+    var p: i64 = 0
+    while p + 4 < TC {
+        if TK[(p+2) as usize] == 16 {
+            if contest_word(p,"type") && contest_word(p+3,"Model") && TK[(p+4) as usize] == 23 {
+                if explicit_type_arity(p+4) != 2 {
+                    tc_coded_error(p+3,63,"Model expects an input and an output type")
+                }
+            }
+            if contest_word(p,"models") && TK[(p+3) as usize] == 41 {
+                var q = p + 4
+                while q < TC && TK[q as usize] == 3 {
+                    let decl = contest_decl("type",q)
+                    if decl >= 0 && decl+3 < TC && TK[(decl+2) as usize] == 16 && !contest_word(decl+3,"Model") {
+                        tc_coded_error(q,63,"models family member must be a Model alias")
+                    }
+                    q = q + 1
+                    if q >= TC || TK[q as usize] != 28 { break }
+                    q = q + 1
+                }
+            }
+        }
+        p = p + 1
+    }
+}
+
 fn contest_scalar_family(t: i64, model: i64) -> bool with Mut, Panic {
     let fam = contest_decl("models",t+4)
     let pol = contest_decl("policy",t+6)
@@ -42968,6 +43026,10 @@ fn mono_pass() with IO, Mut, Panic, Div {
                 d_gi = 0
                 while d_gi < GEN_FN_COUNT {
                     if span_name_eq(d_cns, d_cne, GEN_FN_NS[d_gi as usize], GEN_FN_NE[d_gi as usize]) {
+                        let declared = explicit_type_arity(GEN_FN_BDY_S[d_gi as usize] + 2)
+                        if explicit_type_arity(p+2) != declared {
+                            tc_coded_error(p,6,"wrong number of arguments in explicit type list")
+                        }
                         d_mi = mono_register_fn(d_gi, d_tys, d_tye, d_ty2s, d_ty2e)
                         d_gi = GEN_FN_COUNT
                     }
@@ -44448,6 +44510,7 @@ fn compile_all() -> i64 with IO, Mut, Panic, Div {
     p = 0
 
     // Pass 0c+0d: monomorphization (in separate function to limit stack usage)
+    validate_model_declarations()
     mono_pass()
     p = 0
     // Pass 0b: register global variables
@@ -44797,8 +44860,13 @@ fn compile_all() -> i64 with IO, Mut, Panic, Div {
             // Find opening { of study block to set study_depth
             var sq: i64 = p + 1
             while sq < TC && TK[sq as usize] != 8 && TK[sq as usize] != 0 { sq = sq + 1 }
-            if sq < TC && TK[sq as usize] == 8 { sig_study_depth = 1 }
-            // Don't skip — let normal loop iteration continue
+            if sq < TC && TK[sq as usize] == 8 {
+                // Count the opening brace exactly once. Otherwise the next
+                // top-level function also inherits Hypothesis.
+                sig_study_depth = 1
+                p = sq + 1
+                continue
+            }
         }
         if sig_study_depth > 0 {
             if TK[p as usize] == 8 { sig_study_depth = sig_study_depth + 1 }
