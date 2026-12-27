@@ -1,0 +1,334 @@
+// Integer oracle for the small, deliberately bounded operands in this fixture.
+// The linear model uses signed units of 2^-157 (1/256 of a subnormal ulp).
+use llm::raw_memory::{ptr_read_i64_le, ptr_read_u16_le, ptr_read_u32_le, ptr_read_u8,
+    ptr_write_i64_le, ptr_write_u16_le, ptr_write_u32_le}
+use llm::hal::{CudaDriverSession, cuda_session_open, cuda_session_close, cuda_session_is_ok,
+    cuda_session_sm_version, cuda_session_driver_version, cuda_module_load_ptx_ptr_ex,
+    cuda_module_get_fn, cuda_module_get_global, cuda_module_unload, cuda_mem_alloc,
+    cuda_mem_free, cuda_memcpy_h2d, cuda_memcpy_d2h, cuda_launch_6param_1d, cuda_launch_8param_1d}
+use llm::ptx_kernels_sm80::{emit_qwen3_cuda_audit_ptx_for_sm}
+
+fn magnitude(x: i64) -> i64 {
+    if x < 0 { 0 - x } else { x }
+}
+
+fn positive_round_even(n: i64, quantum: i64) -> i64 with Div {
+    let quotient = n / quantum
+    let rem = n % quantum
+    if 2 * rem > quantum || (2 * rem == quantum && (quotient & 1) == 1) {
+        (quotient + 1) * quantum
+    } else {
+        quotient * quantum
+    }
+}
+
+fn round_ftz(exact: i64) -> i64 with Div {
+    let mag = magnitude(exact)
+    var quantum: i64 = 256
+    var bound: i64 = 4294967296
+    while mag >= bound {
+        bound = bound * 2
+        quantum = quantum * 2
+    }
+    let rounded = positive_round_even(mag, quantum)
+    if rounded < 2147483648 { return 0 }
+    if exact < 0 { 0 - rounded } else { rounded }
+}
+
+fn to_word(value: i64) -> i64 with Div {
+    if value == 0 { return 0 }
+    var sig = magnitude(value) / 256
+    var exponent: i64 = 1
+    while sig >= 16777216 {
+        sig = sig / 2
+        exponent = exponent + 1
+    }
+    (if value < 0 { 0x80000000 } else { 0 }) | (exponent << 23) | (sig - 8388608)
+}
+
+fn report(name: string, expected: i64, observed: i64, bits_ok: bool, tokens: i64) -> bool with IO {
+    print("FMA_FIXTURE "); print(name)
+    print(" expected="); print_int(expected); print(" observed="); print_int(observed)
+    print(" bits_ok="); print_int(if bits_ok { 1 } else { 0 })
+    print(" tokens="); print_int(tokens); println("")
+    expected == observed && bits_ok
+}
+
+fn reset(s: &CudaDriverSession, counter: i64, host: i64) -> bool with Alloc, Mut {
+    let _z = ptr_write_i64_le(host, 0, 0)
+    cuda_memcpy_h2d(s, counter, host, 8) == 0
+}
+
+fn bf16_product(w: i64, x: i64) -> i64 {
+    let mag = x & 0x7fffffff
+    let weight = w & 0x7fff
+    if mag == 0 || weight == 0 { return 0 }
+    // Magnitudes of the selected weights in units of 1/256, plus 2^-28.
+    let product = if weight == 0x3f01 { 129 * mag }
+        else if weight == 0x3f80 { 256 * mag } else { 8 }
+    if ((w >> 15) ^ (x >> 31)) == 0 { product } else { 0 - product }
+}
+
+fn linear_case(s: &CudaDriverSession, kernel: i64, counter: i64, d: i64, h: i64,
+    gemm: bool, tokens: i64, zero: bool) -> bool with IO, Alloc, Mut, Div {
+    let rows = 9
+    let cols = 133
+    let x = h + 4096
+    let out = h + 12288
+    let want = h + 13312
+    var row: i64 = 0
+    while row < rows {
+        var col: i64 = 0
+        while col < cols {
+            var w: i64 = 0
+            if !zero {
+                if row == 8 {
+                    if col == 132 { w = 0x3f80 }
+                } else if col == 128 {
+                    // After c=0, the same lane/accumulator adds ∓N*2^-28.
+                    w = 0x3180 | (if (row & 1) == 0 { 0x8000 } else { 0 })
+                } else if col < 128 && (col & 3) < 2 {
+                    w = (if (col & 3) == 0 { 0x3f01 } else { 0x3f80 }) | ((row & 1) << 15)
+                }
+            }
+            let _w = ptr_write_u16_le(h, 2 * (row * cols + col), w)
+            col = col + 1
+        }
+        row = row + 1
+    }
+
+    var token: i64 = 0
+    while token < 8 {
+        var col: i64 = 0
+        while col < cols {
+            let bits = if col == 132 { 0x00800001 }
+                else if col == 128 { 0x00800000 }
+                else if (col & 3) == 0 && col / 4 <= token { 0x00fe03f8 }
+                else if (col & 3) == 1 && col / 4 <= 2 * token { 0x00800000 }
+                else if (col & 1) != 0 { 0x80000000 } else { 0 }
+            let _x = ptr_write_u32_le(x, (token * cols + col) * 4, bits)
+            col = col + 1
+        }
+        token = token + 1
+    }
+
+    var expected: i64 = 0
+    token = 0
+    while token < tokens {
+        row = 0
+        while row < rows {
+            // The bulk loop keeps four accumulators per lane, with stride 128.
+            // The tail adds to accumulator zero of the corresponding lane.
+            var lanes: [i64; 32] = [0; 32]
+            var lane: i64 = 0
+            while lane < 32 {
+                var accum: [i64; 4] = [0; 4]
+                var col = lane * 4
+                while col < cols - cols % 4 {
+                    var a: i64 = 0
+                    while a < 4 {
+                        let w = ptr_read_u16_le(h, (row * cols + col + a) * 2)
+                        let xb = ptr_read_u32_le(x, (token * cols + col + a) * 4)
+                        accum[a] = round_ftz(accum[a] + bf16_product(w, xb))
+                        if magnitude(accum[a]) == 2147483648 { expected = expected + 1 }
+                        a = a + 1
+                    }
+                    col = col + 128
+                }
+                col = cols - cols % 4 + lane
+                if col < cols {
+                    let w = ptr_read_u16_le(h, (row * cols + col) * 2)
+                    let xb = ptr_read_u32_le(x, (token * cols + col) * 4)
+                    accum[0] = round_ftz(accum[0] + bf16_product(w, xb))
+                    if magnitude(accum[0]) == 2147483648 { expected = expected + 1 }
+                }
+                lanes[lane] = round_ftz(round_ftz(accum[0] + accum[1]) + round_ftz(accum[2] + accum[3]))
+                lane = lane + 1
+            }
+            // The tree for lane zero has exactly these pairs at each stage.
+            var step: i64 = 16
+            while step != 0 {
+                lane = 0
+                while lane < step {
+                    lanes[lane] = round_ftz(lanes[lane] + lanes[lane + step])
+                    lane = lane + 1
+                }
+                step = step / 2
+            }
+            let _e = ptr_write_u32_le(want, (token * rows + row) * 4, to_word(lanes[0]))
+            row = row + 1
+        }
+        token = token + 1
+    }
+
+    // Preserve inactive-token and absent-row sentinels. The grid has seven
+    // inactive warps in its final block.
+    var i: i64 = 0
+    while i < 72 {
+        let _w = ptr_write_u32_le(out, i * 4, 0x7fc00000)
+        i = i + 1
+    }
+    if kernel == 0 || !reset(s, counter, h + 16000)
+        || cuda_memcpy_h2d(s, d, h, rows * cols * 2) != 0
+        || cuda_memcpy_h2d(s, d + 4096, x, 8 * cols * 4) != 0
+        || cuda_memcpy_h2d(s, d + 12288, out, 72 * 4) != 0 { return false }
+    let rc = if gemm { cuda_launch_8param_1d(s, kernel, 2, 256, d, d + 4096, d + 12288, rows, cols, tokens, 1, 0) }
+        else { cuda_launch_6param_1d(s, kernel, 2, 256, d, d + 4096, d + 12288, rows, cols, 1) }
+    if rc != 0 || cuda_memcpy_d2h(s, h + 16000, counter, 8) != 0
+        || cuda_memcpy_d2h(s, out, d + 12288, 72 * 4) != 0 { return false }
+    var bits_ok = true
+    i = 0
+    while i < 72 {
+        let word = if i < rows * tokens { ptr_read_u32_le(want, i * 4) } else { 0x7fc00000 }
+        if ptr_read_u32_le(out, i * 4) != word { bits_ok = false }
+        i = i + 1
+    }
+    let name = if zero { "gemv_zero" } else if !gemm { "gemv" } else { "gemm" }
+    report(name, expected, ptr_read_i64_le(h + 16000, 0), bits_ok, tokens)
+}
+
+fn rms_case(s: &CudaDriverSession, kernel: i64, counter: i64, d: i64, h: i64) -> bool with IO, Alloc, Mut, Div {
+    let dim = 65
+    let groups = 5
+    var group: i64 = 0
+    var expected: i64 = 0
+    while group < groups {
+        var lane: i64 = 0
+        while lane < 32 {
+            var accum: i64 = 0
+            var col = lane
+            while col < dim {
+                // 2^-63 squares to N. Both zero signs square to +0.
+                let hit = (col + group) % 3 == 0
+                let sign = ((col + group) & 1) << 31
+                let _x = ptr_write_u32_le(h, (group * dim + col) * 4, sign | (if hit { 0x20000000 } else { 0 }))
+                if hit { accum = accum + 1 }
+                if accum == 1 { expected = expected + 1 }
+                col = col + 32
+            }
+            lane = lane + 1
+        }
+        group = group + 1
+    }
+    var i: i64 = 0
+    while i < dim {
+        let _w = ptr_write_u16_le(h + 4096, i * 2, 0x3f80)
+        i = i + 1
+    }
+    // eps=1: all possible x^2 sums are too small to change 1, so the
+    // two output multiplications preserve x, including the zero sign.
+    if kernel == 0 || !reset(s, counter, h + 16000)
+        || cuda_memcpy_h2d(s, d, h, groups * dim * 4) != 0
+        || cuda_memcpy_h2d(s, d + 4096, h + 4096, dim * 2) != 0
+        || cuda_launch_8param_1d(s, kernel, groups + 1, 32, d, d + 4096, d + 8192, groups, dim, 0x3f800000, 1, 0) != 0
+        || cuda_memcpy_d2h(s, h + 16000, counter, 8) != 0
+        || cuda_memcpy_d2h(s, h + 8192, d + 8192, groups * dim * 4) != 0 { return false }
+    var bits_ok = true
+    i = 0
+    while i < groups * dim {
+        if ptr_read_u32_le(h + 8192, i * 4) != ptr_read_u32_le(h, i * 4) { bits_ok = false }
+        i = i + 1
+    }
+    report("rms", expected, ptr_read_i64_le(h + 16000, 0), bits_ok, 0)
+}
+
+fn gqa_case(s: &CudaDriverSession, kernel: i64, counter: i64, d: i64, h: i64, new_max: bool) -> bool with IO, Alloc, Mut, Div {
+    let heads = 4
+    let dim = 32
+    let extent = heads * dim
+    let q = h
+    let k = h + 4096
+    let v = h + 8192
+    let out = h + 12288
+    var expected: i64 = 0
+    var i: i64 = 0
+    while i < extent {
+        let lane = i % dim
+        let sign = (i & 1) << 31
+        // With equal keys, score is unchanged and exp(0)=1. On the
+        // new-max run we give lane 0 a score change of +128 at scale 1.
+        let qbits = if !new_max && lane % 4 == 0 { 0x3f010000 } else { 0x3f800000 }
+        let kbits = if lane % 4 == 0 { 0x00fe03f8 }
+            else if lane % 4 == 1 { sign | 0x00800000 }
+            else if lane % 4 == 2 { sign | 0x00800001 } else { 0x80000000 }
+        let vbits = if lane % 4 < 2 { sign | 0x00800000 }
+            else if lane % 4 == 2 { 0x00800001 } else { 0x80000000 }
+        let _q = ptr_write_u32_le(q, i * 4, qbits)
+        let _k0 = ptr_write_u32_le(k, i * 4, if new_max { 0 } else { kbits })
+        let _k1 = ptr_write_u32_le(k, (extent + i) * 4, if new_max { if lane == 0 { 0x43000000 } else { 0 } } else { kbits })
+        let _v0 = ptr_write_u32_le(v, i * 4, 0)
+        let _v1 = ptr_write_u32_le(v, (extent + i) * 4, vbits)
+        // Two dot FMAs with these inputs in the equal-key case. The
+        // update FMA adds V1 to zero (or multiplies zero by exp(-128)).
+        if !new_max && magnitude(round_ftz(bf16_product(qbits >> 16, kbits))) == 2147483648 {
+            expected = expected + 2
+        }
+        if (vbits & 0x7fffffff) == 0x00800000 { expected = expected + 1 }
+        i = i + 1
+    }
+    if kernel == 0 || !reset(s, counter, h + 16000)
+        || cuda_memcpy_h2d(s, d, q, extent * 4) != 0
+        || cuda_memcpy_h2d(s, d + 4096, k, extent * 8) != 0
+        || cuda_memcpy_h2d(s, d + 8192, v, extent * 8) != 0
+        || cuda_launch_8param_1d(s, kernel, heads + 1, 32, d, d + 4096, d + 8192, d + 12288, heads, heads, dim, (0x3f800000 << 32) | 2) != 0
+        || cuda_memcpy_d2h(s, h + 16000, counter, 8) != 0
+        || cuda_memcpy_d2h(s, out, d + 12288, extent * 4) != 0 { return false }
+    var bits_ok = true
+    i = 0
+    while i < extent {
+        let vbits = ptr_read_u32_le(v, (extent + i) * 4)
+        // Exact zero sums are positive zero. Otherwise division by two
+        // rounds below the normal range and flushes with the input sign.
+        let word = if new_max && vbits != 0x80000000 { vbits }
+            else if vbits == 0x80000000 { 0 } else { vbits & 0x80000000 }
+        if ptr_read_u32_le(out, i * 4) != word { bits_ok = false }
+        i = i + 1
+    }
+    report(if new_max { "gqa_new_max" } else { "gqa_equal" }, expected, ptr_read_i64_le(h + 16000, 0), bits_ok, 0)
+}
+
+fn suite(s: &CudaDriverSession) -> bool with IO, Alloc, Mut, Div {
+    let ptx = emit_qwen3_cuda_audit_ptx_for_sm(cuda_session_sm_version(s), cuda_session_driver_version(s))
+    let h = heap_alloc(16384) as i64
+    if ptx == 0 || h == 0 { return false }
+    let module = cuda_module_load_ptx_ptr_ex(s, ptx, h, 4096)
+    heap_free(ptx as *mut u8)
+    if module == 0 {
+        var i: i64 = 0
+        while i < 4096 && ptr_read_u8(h, i) != 0 { print_char(ptr_read_u8(h, i) as i32); i = i + 1 }
+        heap_free(h as *mut u8)
+        return false
+    }
+    let counter = cuda_module_get_global(s, module, "g_fma_min_norm_hits")
+    let gemv = cuda_module_get_fn(s, module, "cuda_gemv_bf16")
+    let gemm = cuda_module_get_fn(s, module, "cuda_gemm_bf16_simt")
+    let rms = cuda_module_get_fn(s, module, "cuda_rmsnorm")
+    let gqa = cuda_module_get_fn(s, module, "cuda_paged_gqa_warp")
+    let d = cuda_mem_alloc(s, 16384)
+    var ok = d != 0 && counter != 0
+    if ok {
+        ok = linear_case(s, gemv, counter, d, h, false, 1, false) && ok
+        ok = linear_case(s, gemv, counter, d, h, false, 1, true) && ok
+        // Prefix differences check every token accumulator independently.
+        var tokens: i64 = 1
+        while tokens <= 8 {
+            ok = linear_case(s, gemm, counter, d, h, true, tokens, false) && ok
+            tokens = tokens + 1
+        }
+        ok = rms_case(s, rms, counter, d, h) && ok
+        ok = gqa_case(s, gqa, counter, d, h, false) && ok
+        ok = gqa_case(s, gqa, counter, d, h, true) && ok
+    }
+    let _d = cuda_mem_free(s, d)
+    let _mod = cuda_module_unload(s, module)
+    heap_free(h as *mut u8)
+    ok
+}
+
+fn main() -> i64 with IO, Alloc, Mut, Div, Panic {
+    let s = cuda_session_open("", -1)
+    let ok = cuda_session_is_ok(&s) && suite(&s)
+    let _close = cuda_session_close(s)
+    println(if ok { "FMA_FIXTURE_PASS" } else { "FMA_FIXTURE_FAIL" })
+    if ok { 0 } else { 1 }
+}

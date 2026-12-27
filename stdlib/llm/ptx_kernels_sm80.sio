@@ -1727,7 +1727,7 @@ fn ptx_aud_match_at(src: i64, pos: i64, pat: string) -> bool with Mut {
 // Audit-only PTX counts signed minimum-normal FMA and mul outputs independently.
 // On mul hits, the exact f64 product separates round-up from exact normal results.
 // Production `emit_qwen3_cuda_runner_ptx_for_sm` contains ZERO audit instrumentation.
-pub fn emit_qwen3_cuda_audit_ptx_for_sm(sm_ver: i64, driver_ver: i64) -> i64 with Alloc, Mut, Div {
+fn emit_qwen3_cuda_counted_ptx(sm_ver: i64, driver_ver: i64, stride: i64) -> i64 with Alloc, Mut, Div {
     let prod = emit_qwen3_cuda_runner_ptx_for_sm(sm_ver, driver_ver)
     if prod == 0 { return 0 }
     let out = heap_alloc(786432) as i64
@@ -1747,6 +1747,11 @@ pub fn emit_qwen3_cuda_audit_ptx_for_sm(sm_ver: i64, driver_ver: i64) -> i64 wit
 
         if !injected_global && ptx_aud_match_at(prod, i, ".address_size 64\n\n") {
             op = bf16_cstr_append(out, op, ".address_size 64\n\n.visible .global .align 8 .u64 g_fma_min_norm_hits = 0;\n.visible .global .align 8 .u64 g_mul_hits_v2[2];\n\n")
+            if stride != 0 {
+                op = bf16_cstr_append(out, op, ".visible .global .align 128 .b8 g_fma_census[")
+                op = ptx_aud_append_u64(out, op, 206 * stride)
+                op = bf16_cstr_append(out, op, "];\n\n")
+            }
             i = i + 18
             injected_global = true
         } else if ptx_aud_match_at(prod, i, ") {\n") {
@@ -1828,9 +1833,15 @@ pub fn emit_qwen3_cuda_audit_ptx_for_sm(sm_ver: i64, driver_ver: i64) -> i64 wit
                 op = ptx_aud_append_u64(out, op, aud_id)
                 op = bf16_cstr_append(out, op, "; ")
             }
-            op = bf16_cstr_append(out, op, "mov.b32 %r_aud0, ")
-            op = ptx_aud_append_slice(out, op, prod, dstart, dend)
-            op = bf16_cstr_append(out, op, "; and.b32 %r_aud0, %r_aud0, 0x7fffffff; setp.eq.u32 %p_aud0, %r_aud0, 0x00800000; ")
+            if stride != 0 {
+                op = bf16_cstr_append(out, op, "setp.eq.u32 %p_aud0, 0, 0; atom.global.add.u64 %rdu_aud0, [g_fma_census+")
+                op = ptx_aud_append_u64(out, op, aud_id * stride)
+                op = bf16_cstr_append(out, op, "], 1; ")
+            } else {
+                op = bf16_cstr_append(out, op, "mov.b32 %r_aud0, ")
+                op = ptx_aud_append_slice(out, op, prod, dstart, dend)
+                op = bf16_cstr_append(out, op, "; and.b32 %r_aud0, %r_aud0, 0x7fffffff; setp.eq.u32 %p_aud0, %r_aud0, 0x00800000; ")
+            }
             if is_mul {
                 op = bf16_cstr_append(out, op, "@!%p_aud0 bra L_AUD_SKIP_")
                 op = ptx_aud_append_u64(out, op, aud_id)
@@ -1855,5 +1866,18 @@ pub fn emit_qwen3_cuda_audit_ptx_for_sm(sm_ver: i64, driver_ver: i64) -> i64 wit
     }
     let _z = ptr_write_u8(out, op, 0)
     heap_free(prod as *mut u8)
+    if stride != 0 && aud_id != 206 {
+        heap_free(out as *mut u8)
+        return 0
+    }
     out
+}
+
+pub fn emit_qwen3_cuda_audit_ptx_for_sm(sm_ver: i64, driver_ver: i64) -> i64 with Alloc, Mut, Div {
+    emit_qwen3_cuda_counted_ptx(sm_ver, driver_ver, 0)
+}
+
+pub fn emit_qwen3_cuda_census_ptx_for_sm(sm_ver: i64, driver_ver: i64, stride: i64) -> i64 with Alloc, Mut, Div {
+    if stride != 128 && stride != 256 && stride != 384 { return 0 }
+    emit_qwen3_cuda_counted_ptx(sm_ver, driver_ver, stride)
 }
