@@ -1,0 +1,112 @@
+// Synthetic two-marker assay. The TBox is independent of the neural score.
+// Profile -> exists reports.Pattern -> exists mapsTo.Class, with
+// reports o mapsTo <= supports. Only the composition can derive supports.
+// Rule variants: 0 intact, 1 missing chain, 2 swapped class assignments.
+use ontology::elplus::{elplus_role_closure, elplus_seed, elplus_fixpoint, elplus_conflict}
+
+pub const XOR_UNKNOWN: i64 = 0
+pub const XOR_ENTAILED: i64 = 1
+pub const XOR_CONFLICT: i64 = 2
+
+pub struct AssayRules {
+    pub variant: i64,
+    pub verdict: [i64; 8],
+}
+
+// One lookup per (profile, hypothesis) after closure. No patient data.
+pub fn assay_rules(variant: i64) -> AssayRules with Mut, Div, Panic {
+    assert(variant >= 0 && variant <= 2)
+    var kind = [0; 64]
+    var arg1 = [0; 64]
+    var arg2 = [0; 64]
+    var exid: [i64; 512] = [-1; 512]
+    var roles = [false; 64]
+    var s = [false; 4096]
+    var edges = [false; 32768]
+    var disjoint = [false; 4096]
+    var first = [0; 8]
+    var second = [0; 8]
+    var result = [0; 8]
+    // 0 top, 1..4 observed profiles 00..11, 5..6 patterns, 7..8 classes.
+    kind[0] = 1
+    var i = 1
+    while i <= 8 {
+        arg1[i as usize] = i
+        i = i + 1
+    }
+    // 9..10 reports.Pattern, 11..12 mapsTo.Class, 13..14 supports.Class.
+    i = 0
+    while i < 6 {
+        let role = i / 2
+        let filler = if role == 0 { 5 + i } else { 7 + i % 2 }
+        kind[(9+i) as usize] = 3
+        arg1[(9+i) as usize] = role
+        arg2[(9+i) as usize] = filler
+        exid[(64*role+filler) as usize] = 9 + i
+        i = i + 1
+    }
+    elplus_role_closure(&!roles, 3)
+    elplus_seed(&!s, 15, 0)
+    s[1*64+9] = true
+    s[2*64+10] = true
+    s[3*64+10] = true
+    s[4*64+9] = true
+    let swap = if variant == 2 { 1 } else { 0 }
+    s[(5*64+11+swap) as usize] = true
+    s[(6*64+12-swap) as usize] = true
+    second[0] = 1
+    result[0] = 2
+    let chains = if variant == 1 { 0 } else { 1 }
+    let rounds = elplus_fixpoint(&!s, &!edges, &kind, &arg1, &arg2, &exid, &roles, &first, &second, &result, chains, 15, 9, 3)
+    assert(rounds > 0)
+    // Exclusive assay outcomes are a separate, explicit domain constraint.
+    disjoint[13*64+14] = true
+    disjoint[14*64+13] = true
+    var rules = AssayRules { variant: variant, verdict: [0; 8] }
+    i = 0
+    while i < 8 {
+        let profile = 1 + i / 2
+        let query = 13 + i % 2
+        if s[(64*profile+query) as usize] { rules.verdict[i as usize] = XOR_ENTAILED }
+        if elplus_conflict(&s, &disjoint, 15, profile, query) {
+            rules.verdict[i as usize] = XOR_CONFLICT
+        }
+        i = i + 1
+    }
+    rules
+}
+
+// Provenance keys identify the sample, observed profile (-1 missing),
+// ontology variant and policy. Logical status and abstention are orthogonal.
+pub struct XorDecision {
+    pub sample_id: i64,
+    pub profile: i64,
+    pub variant: i64,
+    pub policy: i64,
+    pub predicted: i64,
+    pub p: f64,
+    pub u: f64,
+    pub logic: i64,
+    pub uncertain: bool,
+    pub abstain: bool,
+}
+
+// A=0 MAP, B=1 uncertainty, C=2 conflict veto, D=3 both.
+// A and B do not consult the verdict table. No rule upgrades a score.
+pub fn xor_decide(rules: &AssayRules, sample_id: i64, profile: i64, policy: i64, p: f64, u: f64) -> XorDecision with Mut, Div, Panic, Epistemic {
+    assert(profile >= -1 && profile <= 3 && policy >= 0 && policy <= 3)
+    assert(p >= 0.0 && p <= 1.0 && u >= 0.0 && u < 1e308)
+    let score: Knowledge<f64> = measure(p, uncertainty: u)
+    let spread = uncertainty_of(score.value)
+    let predicted = if score.value >= 0.5 { 1 } else { 0 }
+    let margin = if predicted == 1 { score.value - 0.5 } else { 0.5 - score.value }
+    let uncertain = margin <= spread
+    var logic = XOR_UNKNOWN
+    if policy >= 2 && profile >= 0 {
+        logic = rules.verdict[(profile*2+predicted) as usize]
+    }
+    let reject = logic == XOR_CONFLICT || (policy % 2 == 1 && uncertain)
+    XorDecision { sample_id: sample_id, profile: profile, variant: rules.variant,
+        policy: policy, predicted: predicted, p: score.value, u: spread,
+        logic: logic, uncertain: uncertain, abstain: reject }
+}

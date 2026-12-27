@@ -1,0 +1,119 @@
+// Four policies on the same held-out grid. Synthetic assay, no clinical use.
+use nn::epistemic_xor::{XorModel, XorPass, xor_init, xor_forward}
+use nn::xor_laplace::{XorMatrix, xor_fit_map, xor_covariance, xor_full_u}
+use nn::xor_evidence::{AssayRules, XorDecision, assay_rules, xor_decide, XOR_CONFLICT}
+
+struct Metrics {
+    accepted: i64,
+    errors: i64,
+    conflicts: i64,
+    brier: f64,
+    residual: [f64; 5],
+}
+
+fn record_metrics(stats: &!Metrics, d: &XorDecision, target: i64, reference_conflict: bool) with Mut, Panic {
+    if !d.abstain {
+        stats.accepted = stats.accepted + 1
+        if d.predicted != target { stats.errors = stats.errors + 1 }
+        if reference_conflict { stats.conflicts = stats.conflicts + 1 }
+        let residual = d.p - (target as f64)
+        stats.brier = stats.brier + residual * residual
+        let bin = if d.p >= 1.0 { 4 } else { (d.p * 5.0) as i64 }
+        stats.residual[bin as usize] = stats.residual[bin as usize] + residual
+    }
+}
+
+fn field(n: i64) with IO {
+    print(","); print_int(n)
+}
+
+fn flag(b: bool) with IO {
+    if b { print(",1") } else { print(",0") }
+}
+
+fn number(x: f64) with IO {
+    print(","); print_f64(x)
+}
+
+fn report(stats: &Metrics, noise: f64, variant: i64, policy: i64) with IO, Mut, Div, Panic {
+    print("summary"); number(noise); field(variant); field(policy)
+    field(stats.accepted); field(stats.errors); field(stats.conflicts)
+    let n = stats.accepted as f64
+    number(n / 256.0)
+    if stats.accepted == 0 {
+        print(",NA,NA,NA\n")
+    } else {
+        var gap = 0.0
+        var j = 0
+        while j < 5 {
+            let diff = stats.residual[j as usize]
+            gap = gap + (if diff < 0.0 { 0.0 - diff } else { diff })
+            j = j + 1
+        }
+        number((stats.errors as f64) / n)
+        number(stats.brier / n)
+        number(gap / n)
+        print("\n")
+    }
+}
+
+fn jitter(state: i64, amplitude: f64) -> f64 with Div {
+    amplitude * (2.0 * (state as f64) / 2147483647.0 - 1.0)
+}
+
+// Reset the sequence for every arm. The auxiliary profile is observed
+// through separate noisy channels and never computed from the target.
+fn evaluate(m: &XorModel, c: &XorMatrix, rules: &AssayRules, reference: &AssayRules,
+            noise: f64, policy: i64) with IO, Mut, Div, Panic, Epistemic {
+    var stats = Metrics { accepted: 0, errors: 0, conflicts: 0, brier: 0.0, residual: [0.0; 5] }
+    var state = 424242
+    var i = 0
+    while i < 256 {
+        let x = (((i / 16) as f64) + 0.5) / 16.0
+        let y = (((i % 16) as f64) + 0.5) / 16.0
+        state = (state * 48271) % 2147483647
+        let a = x + jitter(state, noise)
+        state = (state * 48271) % 2147483647
+        let b = y + jitter(state, noise)
+        state = (state * 48271) % 2147483647
+        let left = if x + jitter(state, 0.12) >= 0.5 { 2 } else { 0 }
+        state = (state * 48271) % 2147483647
+        let right = if y + jitter(state, 0.12) >= 0.5 { 1 } else { 0 }
+        let profile = if i % 4 == 0 { -1 } else { left + right }
+        let r = xor_forward(m, a, b)
+        let u = xor_full_u(&r, c)
+        let d = xor_decide(rules, i, profile, policy, r.p, u)
+        // The label and the reference TBox are visible only to the evaluator.
+        let target = if (x >= 0.5) == (y >= 0.5) { 0 } else { 1 }
+        var conflict = false
+        if profile >= 0 {
+            conflict = reference.verdict[(profile*2+d.predicted) as usize] == XOR_CONFLICT
+        }
+        record_metrics(&!stats, &d, target, conflict)
+        print("row"); number(noise); field(d.variant); field(d.policy); field(d.sample_id)
+        field(d.profile); field(target); number(d.p); number(d.u); field(d.predicted)
+        field(d.logic); flag(d.uncertain); flag(d.abstain); flag(conflict); print("\n")
+        i = i + 1
+    }
+    report(&stats, noise, rules.variant, policy)
+}
+
+fn main() with IO, Mut, Div, Panic, Epistemic {
+    var m = xor_init()
+    let factor = xor_fit_map(&!m)
+    let c = xor_covariance(&factor)
+    let reference = assay_rules(0)
+    print("row,noise,variant,policy,id,profile,target,p,u,predicted,logic,uncertain,abstain,reference_conflict\n")
+    print("summary,noise,variant,policy,accepted,errors,conflicts,coverage,risk,brier,ece5\n")
+    var v = 0
+    while v < 3 {
+        let rules = assay_rules(v)
+        var policy = 0
+        while policy < 4 {
+            evaluate(&m, &c, &rules, &reference, 0.0, policy)
+            evaluate(&m, &c, &rules, &reference, 0.25, policy)
+            policy = policy + 1
+        }
+        v = v + 1
+    }
+}
