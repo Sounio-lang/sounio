@@ -3,6 +3,7 @@
 // Multimodule frontend and IR-loading lane split from module_loader.sio.
 // Keeps frontend probes off the native/wasm/optimizer/thin-link backend surface.
 
+use linker::ffi_library::{ffi_reset_declared_libraries, ffi_declared_bindings_present}
 use parser::ast::{AstPath, empty_path, Item, ItemKind, ItemList, Name, ParamList, Program, StringList, make_name, ast_reset_global_var_inits, GLOBAL_VAR_INIT_SUPPRESS_RESET, lower_named_item_terminal_note, ast_path_prefix_name, ast_path_range_name_reset, ast_named_item_terminal_reset}
 use parser::mod::{count_items}
 use parser::parser::{parser_last_error_count, parser_reset_last_errors}
@@ -98,6 +99,7 @@ fn module_frontend_global_init_compile_begin() with IO, Mut, Panic, Div {
     smdc_reset_context()
     OCP_RESEARCH_EXACT_INTEGRAL_CENTER = 0
     ast_reset_global_var_inits()
+    ffi_reset_declared_libraries()
     GLOBAL_VAR_INIT_SUPPRESS_RESET = 1
     // #1645: arm the durable lowering-error channel for THIS compile. It is
     // deliberately not reset per lowering pass -- a compile runs several and an
@@ -3459,6 +3461,7 @@ fn ir_module_restore_user_main_calls(module: &! IrModule, user_main: IrFunction)
     slot.label_count = user_main.label_count
     slot.param_count = user_main.param_count
     slot.compile_strategy = user_main.compile_strategy
+    slot.ffi_binding = user_main.ffi_binding
     slot.returns_float = user_main.returns_float
     slot.return_struct_name = user_main.return_struct_name
     slot.prof_counter_id = user_main.prof_counter_id
@@ -3580,6 +3583,7 @@ pub fn module_frontend_preflight_session_begin() with IO, Mut, Panic, Div {
     module_frontend_apply_name_pool_limit()
     smdc_reset_context()
     ast_reset_global_var_inits()
+    ffi_reset_declared_libraries()
     GLOBAL_VAR_INIT_SUPPRESS_RESET = 1
     MF_PREFLIGHT_SHARED_ACTIVE = 0
     MF_PREFLIGHT_SHARED_COUNT = 0
@@ -6692,6 +6696,7 @@ fn module_frontend_populate_imported_programs(
 ) -> i64 with IO, Mut, Panic, Div, Alloc {
     var file_paths: [string; 256] = [""; 256]
     (*programs)[0] = load_module_file(main_path)
+    if module_frontend_import_parse_failed(main_path) { return 0 }
     module_frontend_store_string_slot(&! file_paths, 0, main_path)
     var loaded: i64 = 1
     var visited_paths: [string; 256] = [""; 256]
@@ -6713,6 +6718,7 @@ fn module_frontend_populate_imported_programs(
                 module_frontend_store_string_slot(&! visited_paths, visited_count, file_path)
                 visited_count = visited_count + 1
                 (*programs)[loaded] = load_module_file(file_path)
+                if module_frontend_import_parse_failed(file_path) { return 0 }
                 module_frontend_store_string_slot(&! file_paths, loaded, file_path)
                 loaded = loaded + 1
                 trace.loaded_modules = loaded
@@ -6730,7 +6736,11 @@ fn module_frontend_populate_imported_programs(
 pub fn module_frontend_check_imported_modules_verdict(main_path: string) -> i64 with IO, Mut, Panic, Div, Alloc {
     var trace = empty_load_multimodule_ir_trace()
     var programs: [Program; 256] = [mf_empty_program(); 256]
+    let previous_suppress = GLOBAL_VAR_INIT_SUPPRESS_RESET
+    if previous_suppress == 0 { ffi_reset_declared_libraries() }
+    GLOBAL_VAR_INIT_SUPPRESS_RESET = 1
     let loaded = module_frontend_populate_imported_programs(main_path, &! programs, &! trace)
+    GLOBAL_VAR_INIT_SUPPRESS_RESET = previous_suppress
     if loaded <= 0 {
         return 0
     }
@@ -8356,6 +8366,14 @@ pub fn module_frontend_compile_imported_to_file_for_target_with_preflight(
     module_frontend_compile_imported_to_file_for_target(main_path, output_path, optimize, requested_target, explicit_target)
 }
 
+fn module_frontend_import_parse_failed(path: string) -> bool with IO, Mut, Panic, Div {
+    if parser_last_error_count() == 0 { return false }
+    print("Parse failed in imported module ")
+    print(path)
+    print("\n")
+    true
+}
+
 fn module_frontend_compile_imported_to_file_target_impl(
     main_path: string,
     output_path: string,
@@ -8468,6 +8486,10 @@ fn module_frontend_compile_imported_to_file_target_impl(
                     visited_count = visited_count + 1
                     if file_exists(file_path) {
                         programs[loaded] = load_module_file(file_path)
+                        if module_frontend_import_parse_failed(file_path) {
+                            module_frontend_global_init_compile_end()
+                            return 1
+                        }
                         module_frontend_store_string_slot(&! file_paths, loaded, file_path)
                         loaded = loaded + 1
                         trace.loaded_modules = loaded
@@ -8499,6 +8521,10 @@ fn module_frontend_compile_imported_to_file_target_impl(
                     visited_count = visited_count + 1
                     if file_exists(soft_path) {
                         programs[loaded] = load_module_file(soft_path)
+                        if module_frontend_import_parse_failed(soft_path) {
+                            module_frontend_global_init_compile_end()
+                            return 1
+                        }
                         module_frontend_store_string_slot(&! file_paths, loaded, soft_path)
                         loaded = loaded + 1
                         trace.loaded_modules = loaded
@@ -8520,6 +8546,10 @@ fn module_frontend_compile_imported_to_file_target_impl(
                     visited_count = visited_count + 1
                     if file_exists(fmt_path) {
                         programs[loaded] = load_module_file(fmt_path)
+                        if module_frontend_import_parse_failed(fmt_path) {
+                            module_frontend_global_init_compile_end()
+                            return 1
+                        }
                         module_frontend_store_string_slot(&! file_paths, loaded, fmt_path)
                         loaded = loaded + 1
                         trace.loaded_modules = loaded
@@ -8546,6 +8576,15 @@ fn module_frontend_compile_imported_to_file_target_impl(
     print("imported_compile: loaded ")
     print_int(loaded)
     print(" modules\n")
+
+    if ffi_declared_bindings_present() {
+        let target = native_resolve_target(requested_target, "auto", explicit_target)
+        if target.arch_id != ARCH_X86_64() || target.os_id != OS_LINUX() {
+            print("error: declared FFI bindings require x86-64 Linux\n")
+            module_frontend_global_init_compile_end()
+            return 1
+        }
+    }
 
     module_frontend_pfi_note_use_targets(&! programs, file_paths, loaded)
     smdc_set_module_paths(&file_paths, loaded)
@@ -10066,6 +10105,10 @@ fn load_multimodule_ir_to_box_traced(main_path: string, trace: &! LoadMultimodul
                 if file_exists(file_path) {
                     if module_frontend_lower_trace_enabled() { print("module_frontend_full: load_dep_begin\n") }
                     programs[loaded] = load_module_file(file_path)
+                    if module_frontend_import_parse_failed(file_path) {
+                    module_frontend_global_init_compile_end()
+                        return module_frontend_lower_direct_box_error("parse_failed")
+                    }
                     if module_frontend_lower_trace_enabled() { print("module_frontend_full: load_dep_done\n") }
                     module_frontend_store_string_slot(&! file_paths, loaded, file_path)
                     loaded = loaded + 1
@@ -10298,6 +10341,9 @@ pub fn load_multimodule_ir_counts_traced(main_path: string, trace: &! LoadMultim
                 visited_count = visited_count + 1
                 if file_exists(file_path) {
                     programs[loaded] = load_module_file(file_path)
+                    if module_frontend_import_parse_failed(file_path) {
+                        return multimodule_ir_counts_error("parse_failed")
+                    }
                     module_frontend_store_string_slot(&! file_paths, loaded, file_path)
                     loaded = loaded + 1
                     trace.loaded_modules = loaded

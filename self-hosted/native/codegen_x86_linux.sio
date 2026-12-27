@@ -7,6 +7,7 @@
 module native::codegen_x86_linux
 
 use parser::ast::{Name}
+use linker::ffi_library::{ffi_library_soname, ffi_binding_library, ffi_binding_name, ffi_binding_abi}
 use lexer::span::{srcmap_line, srcmap_col, srcmap_embed_len, srcmap_embed_byte}
 use ir::ir::{IrModule, IrFunction, IrInstr, IrOpcode, IR_A_SRC_SITE, IR_MAX_FUNCS, IR_MAX_STRINGS, IR_MAX_VREGS, IR_CONST_I64_ARRAY_FLAG, IR_CONST_I64_POOL_CAP, ir_const_i64_pool_at, IR_FLOAT_REG_MARKER_FLAG, IR_GLOBAL_NONREF_STORE_FLAG, IR_BOX_ALLOC_FLAG, IR_ALLOC_SLICE_VIEW, IR_SLICE_VIEW_LENGTH, IR_SLICE_BACKING_BASE, IR_ALLOC_PACKED_I8, IR_ALLOC_PACKED_U8, IR_ALLOC_LIKE_SOURCE, IR_XOR_TWIST_CAYLEY_DICKSON_SIGN, IR_XOR_CANDIDATE_AUTO, ir_reg_count_is_valid, ir_function_regs_are_valid, ir_xor_convolution_s, ir_name_eq, BSS_BASE_LINUX, IR_STRATEGY_BSS_GLOBAL, BSS_INIT_STRING_MAGIC, ir_bss_packed_header_needed, IR_VALIDATE_FAIL_DST, IR_VALIDATE_FAIL_INSTR, IR_VALIDATE_FAIL_OP, IR_VALIDATE_FAIL_SRC1, IR_VALIDATE_FAIL_SRC2}
 use native::encode::*
@@ -1748,11 +1749,20 @@ fn native_v2_emit_libm_into(nc: &! NativeCompiler, id: i64) with Mut, Panic, Div
     if id == 104 { symbol = make_name("asin") }
     if id == 105 { symbol = make_name("acos") }
     if id == 106 { symbol = make_name("atan2") }
+    let float_args = if id == 106 { 2 } else { 1 }
+    native_v2_emit_scalar_ffi_into(nc, symbol, 0, float_args, true)
+}
+
+// At most two homogeneous f64 parameters. All other supported parameters
+// already occupy the SysV integer argument registers in the internal ABI.
+fn native_v2_emit_scalar_ffi_into(nc: &! NativeCompiler, symbol: Name, library: i64, float_args: i64, float_result: bool) with Mut, Panic, Div, Alloc {
     nc_emit_byte(nc, 0x55) // push rbp aligns rsp for the SysV call
-    // movq xmm0, rdi
-    nc_emit_byte(nc, 0x66); nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x0f)
-    nc_emit_byte(nc, 0x6e); nc_emit_byte(nc, 0xc7)
-    if id == 106 {
+    if float_args > 0 {
+        // movq xmm0, rdi
+        nc_emit_byte(nc, 0x66); nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x0f)
+        nc_emit_byte(nc, 0x6e); nc_emit_byte(nc, 0xc7)
+    }
+    if float_args == 2 {
         // movq xmm1, rsi
         nc_emit_byte(nc, 0x66); nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x0f)
         nc_emit_byte(nc, 0x6e); nc_emit_byte(nc, 0xce)
@@ -1760,10 +1770,12 @@ fn native_v2_emit_libm_into(nc: &! NativeCompiler, id: i64) with Mut, Panic, Div
     nc_emit_byte(nc, 0xff); nc_emit_byte(nc, 0x15)
     let disp = (*nc).code.len
     nc_emit_u32_le(nc, 0)
-    add_extern_reloc(&! (*nc).extern_relocs, disp, symbol.buf, symbol.len)
-    // movq rax, xmm0
-    nc_emit_byte(nc, 0x66); nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x0f)
-    nc_emit_byte(nc, 0x7e); nc_emit_byte(nc, 0xc0)
+    add_extern_reloc_in_library(&! (*nc).extern_relocs, disp, symbol.buf, symbol.len, library)
+    if float_result {
+        // movq rax, xmm0
+        nc_emit_byte(nc, 0x66); nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x0f)
+        nc_emit_byte(nc, 0x7e); nc_emit_byte(nc, 0xc0)
+    }
     nc_emit_byte(nc, 0x5d); nc_emit_byte(nc, 0xc3)
 }
 
@@ -1886,7 +1898,7 @@ fn native_v2_builtin_id_for_func_ref(func: &IrFunction) -> i64 with Mut, Panic, 
 fn native_v2_empty_stub_would_fabricate(func: &IrFunction) -> bool with Mut, Panic, Div {
     if (*func).compile_strategy == IR_STRATEGY_BSS_GLOBAL { return false }
     if (*func).instr_count > 0 { return false }
-    if name_is_dynlink_extern((*func).name) { return false }
+    if (*func).ffi_binding > 0 || name_is_dynlink_extern((*func).name) { return false }
     native_v2_builtin_id_for_func_ref(func) == 0
 }
 
@@ -2350,40 +2362,28 @@ fn native_v2_dynlink_lib_id_for_name(sym_buf: [i8; 384], sym_len: i64) -> i64 wi
     0
 }
 
-fn native_v2_dynlink_soname_for_lib_id(lib_id: i64) -> string {
-    // Fase 3 refinada: byte-identity é usada APENAS quando corresponde ao símbolo atual
-    // (não como override global). A tabela hard-coded serve como fallback para símbolos
-    // que não têm associação explícita via `from "library"`.
-    // Esta função retorna o soname; o loop de escrita decide se aplica byte-identity
-    // com base na correspondência entre o símbolo e a biblioteca declarada.
-    // (A preferência global foi removida; a identidade em bytes é aplicada no nível
-    // do loop de escrita, não na resolução individual do lib_id.)
-    if lib_id == 1 { return "libkl14b_probe.so" }
-    if lib_id == 2 { return "libkl14c_probe.so" }
-    if lib_id == 3 { return "libkl14d_a.so" }
-    if lib_id == 4 { return "libkl14d_b.so" }
-    if lib_id == 5 { return "libzstd.so.1" }
-    if lib_id == 6 { return "libdl.so.2" }
-    if lib_id == 8 { return "libm.so.6" }
-    if lib_id == 7 { return "libkl14d_align.so" }
-    "libkl14b_probe.so"
+fn native_v2_dynlink_reloc_library(reloc: &ExternReloc) -> i64 with Mut, Panic, Div {
+    if (*reloc).library_id > 0 { return (*reloc).library_id }
+    native_v2_dynlink_lib_id_for_name((*reloc).sym_buf, (*reloc).sym_len)
 }
 
-// Fase 2 (A+B): byte-identity version — reads library identity from bytes (not FNV hash)
-fn native_v2_dynlink_soname_for_bytes(buf: [i8; 256], len: i64) -> string {
-    // For Phase 2, the byte identity IS the soname (no hash translation needed)
-    // The parser provides lib_identity_buf from `from "library_name"`; this writer
-    // uses it directly, establishing the original syntax-to-codegen connection.
-    var result_bytes: [i8; 256] = [0; 256]
-    var result_len: i64 = len
-    if result_len > 255 { result_len = 255 }
+// ELF's existing global symbol table has one entry per name. Reject an
+// ambiguous binding instead of silently choosing one of the two libraries.
+fn native_v2_dynlink_conflicting_bindings(nc: &NativeCompiler) -> bool with Mut, Panic, Div {
     var i: i64 = 0
-    while i < result_len {
-        result_bytes[i as usize] = buf[i as usize]
+    while i < (*nc).extern_relocs.count {
+        let er = (*nc).extern_relocs.entries[i as usize]
+        let library = native_v2_dynlink_reloc_library(&er)
+        var j: i64 = 0
+        while j < i {
+            let prev = (*nc).extern_relocs.entries[j as usize]
+            if native_v2_name_buf_eq(er.sym_buf, er.sym_len, prev.sym_buf, prev.sym_len)
+               && library != native_v2_dynlink_reloc_library(&prev) { return true }
+            j = j + 1
+        }
         i = i + 1
     }
-    // Return as a simple byte-string (simplified for design consolidation)
-    return str_from_bytes(buf, len)
+    false
 }
 
 // Unique dynlink symbol count from GOT stub relocs (order = first appearance).
@@ -2410,6 +2410,7 @@ fn native_v2_dynlink_unique_count(nc: &NativeCompiler) -> i64 {
 }
 
 // Unique DT_NEEDED lib count (order = first appearance of a lib via symbols).
+// A negative result encodes the first relocation without a library as -(index + 1).
 // Exact, never saturated: before #2533 it stopped at the cap (4), so the cap
 // check in the writer could not fire and a 5-library program silently lost
 // its 5th DT_NEEDED entry (rc=0 build, then "undefined symbol" at load).
@@ -2419,12 +2420,13 @@ fn native_v2_dynlink_unique_lib_count(nc: &NativeCompiler) -> i64 with Mut, Pani
     var i: i64 = 0
     while i < (*nc).extern_relocs.count {
         let er = (*nc).extern_relocs.entries[i as usize]
-        let lid = native_v2_dynlink_lib_id_for_name(er.sym_buf, er.sym_len)
-        if lid > 0 && lid <= native_v2_dynlink_max_lib_id() {
-            if !seen[lid as usize] {
-                seen[lid as usize] = true
-                n = n + 1
-            }
+        let lid = native_v2_dynlink_reloc_library(&er)
+        if lid <= 0 || lid > native_v2_dynlink_max_lib_id() || ffi_library_soname(lid).len == 0 {
+            return 0 - i - 1
+        }
+        if !seen[lid as usize] {
+            seen[lid as usize] = true
+            n = n + 1
         }
         i = i + 1
     }
@@ -2440,11 +2442,11 @@ fn native_v2_dynlink_dynstr_need(nc: &NativeCompiler) -> i64 with Mut, Panic, Di
     var i: i64 = 0
     while i < (*nc).extern_relocs.count {
         let er = (*nc).extern_relocs.entries[i as usize]
-        let lid = native_v2_dynlink_lib_id_for_name(er.sym_buf, er.sym_len)
+        let lid = native_v2_dynlink_reloc_library(&er)
         if lid > 0 && lid <= native_v2_dynlink_max_lib_id() {
             if !seen[lid as usize] {
                 seen[lid as usize] = true
-                need = need + str_len(native_v2_dynlink_soname_for_lib_id(lid)) + 1
+                need = need + ffi_library_soname(lid).len + 1
             }
         }
         var dup = false
@@ -2500,6 +2502,17 @@ fn nc_emit_jmp_mem_rip_disp32_into(nc: &! NativeCompiler, disp: i64) with Mut, P
     nc_emit_byte(nc, 0xff)
     nc_emit_byte(nc, 0x25)
     nc_emit_u32_le(nc, disp)
+}
+
+fn native_v2_emit_declared_binding(nc: &! NativeCompiler, binding: i64) with Mut, Panic, Div, Alloc {
+    let library = ffi_binding_library(binding)
+    if library <= 0 {
+        nc_emit_unimplemented_extern_trap_into(nc)
+        return
+    }
+    let symbol = ffi_binding_name(binding)
+    let abi = ffi_binding_abi(binding)
+    native_v2_emit_scalar_ffi_into(nc, symbol, library, abi / 2, abi % 2 != 0)
 }
 
 // Dynlink extern stub: args already in SysV regs from the caller's `call
@@ -10970,6 +10983,7 @@ pub fn compile_ir_function(nc: NativeCompiler, func: IrFunction, fn_index: i64) 
 
     // Builtin dispatch — empty stubs only. User/stdlib bodies that share a
     // builtin name (exp/cos/sin/log/sqrt/print_f64/…) compile as ordinary IR.
+    if func.instr_count == 0 && func.ffi_binding > 0 { native_v2_emit_declared_binding(&! c, func.ffi_binding); return c }
     if func.instr_count == 0 {
         // M3: print builtins
         if name_is_print_int(func.name) { return emit_builtin_print_int(c) }
@@ -12210,6 +12224,7 @@ pub fn compile_ir_function_v2(nc: NativeCompiler, func: IrFunction, machine_func
     c.symbols = symbol_data_add_name(c.symbols, fn_index, func.name.buf, func.name.len)
 
     // Empty-stub builtins only — see native_v2_builtin_id_for_func_ref.
+    if func.instr_count == 0 && func.ffi_binding > 0 { native_v2_emit_declared_binding(&! c, func.ffi_binding); return c }
     if func.instr_count == 0 {
         if name_is_print_int(func.name) { return emit_builtin_print_int(c) }
         if name_is_print_u64(func.name) { return emit_builtin_print_u64(c) }
@@ -12423,6 +12438,7 @@ pub fn compile_ir_function_v2_into(nc: &! NativeCompiler, func: &IrFunction, mac
     native_compiler_set_fn_offset(nc, fn_index, function_offset)
     native_compiler_add_symbol_func_ref(nc, fn_index, func)
 
+    if (*func).instr_count == 0 && (*func).ffi_binding > 0 { native_v2_emit_declared_binding(nc, (*func).ffi_binding); return true }
     var builtin_id = native_v2_builtin_id_for_func_ref(func)
     if builtin_id != 0 {
         // Streaming compilation must use the same complete builtin emitter as
@@ -15190,6 +15206,13 @@ pub fn compile_ir_function_v2_from_ir_into(nc: &! NativeCompiler, func: &IrFunct
         (*nc).ir_vreg_overflow_limit = IR_MAX_VREGS
         return false
     }
+    if (*func).instr_count == 0 && (*func).ffi_binding > 0 {
+        reset_function_state_mut(nc)
+        native_compiler_set_fn_offset(nc, fn_index, (*nc).code.len)
+        native_compiler_add_symbol_func_ref(nc, fn_index, func)
+        native_v2_emit_declared_binding(nc, (*func).ffi_binding)
+        return true
+    }
     let builtin_id = native_v2_builtin_id_for_func_ref(func)
     if builtin_id != 0 {
         if builtin_id <= 3 {
@@ -15682,6 +15705,7 @@ fn compile_ir_function_v2_mut(nc: &! NativeCompiler, func: IrFunction, machine_f
     (*nc).symbols = symbol_data_add_name((*nc).symbols, fn_index, func.name.buf, func.name.len)
 
     // Empty-stub builtins only — see native_v2_builtin_id_for_func_ref.
+    if func.instr_count == 0 && func.ffi_binding > 0 { native_v2_emit_declared_binding(nc, func.ffi_binding); return }
     if func.instr_count == 0 {
         if name_is_print_int(func.name) { (*nc) = emit_builtin_print_int((*nc)); return }
         if name_is_print_char(func.name) { (*nc) = emit_builtin_print_char((*nc)); return }
@@ -24287,7 +24311,23 @@ fn native_v2_write_min_elf64_to_file(output_path: string, nc: &! NativeCompiler,
     // Putting it at offset 0 overwrote the context and SIGSEGV'd the trampoline.
     let dyn_base: i64 = data_len
     let n_syms = native_v2_dynlink_unique_count(nc)
+    if native_v2_dynlink_conflicting_bindings(nc) {
+        print("Error: native dynlink: conflicting FFI libraries for one symbol\n")
+        return 31
+    }
     let n_libs = native_v2_dynlink_unique_lib_count(nc)
+    if n_libs < 0 {
+        let bad_index = 0 - n_libs - 1
+        let bad = (*nc).extern_relocs.entries[bad_index as usize]
+        print("Error: native dynlink: unknown FFI library for symbol ")
+        var j: i64 = 0
+        while j < bad.sym_len {
+            print_char(bad.sym_buf[j as usize] as i64)
+            j = j + 1
+        }
+        print("\n")
+        return 30
+    }
     // Distinct rcs (25..27): 22/23 are the label/rodata refusals of the caller.
     if needs_dyn && (n_syms <= 0 || n_syms > native_v2_dynlink_max_symbols()) {
         print("Error: native dynlink: ")
@@ -24544,7 +24584,7 @@ fn native_v2_build_elf_image_into(nc: &! NativeCompiler, base_addr: i64, entry_o
         var ri_lib: i64 = 0
         while ri_lib < (*nc).extern_relocs.count {
             let er = (*nc).extern_relocs.entries[ri_lib as usize]
-            let lid = native_v2_dynlink_lib_id_for_name(er.sym_buf, er.sym_len)
+            let lid = native_v2_dynlink_reloc_library(&er)
             if lid > 0 {
                 var seen = false
                 var j: i64 = 0
@@ -24555,13 +24595,18 @@ fn native_v2_build_elf_image_into(nc: &! NativeCompiler, base_addr: i64, entry_o
                 if !seen && n_libs_w < native_v2_dynlink_max_libs() {
                     lib_ids[n_libs_w as usize] = lid
                     lib_str_off[n_libs_w as usize] = str_cursor
-                    let soname = native_v2_dynlink_soname_for_lib_id(lid)
-                    if str_cursor + str_len(soname) + 1 > dynstr_len {
+                    let soname = ffi_library_soname(lid)
+                    if str_cursor + soname.len + 1 > dynstr_len {
                         NC_DYNSTR_OVERFLOW = 1
                     } else {
-                        native_v2_elf_write_cstr(dynstr_off + str_cursor, soname)
+                        var byte_idx: i64 = 0
+                        while byte_idx < soname.len {
+                            NC_BIG_ELF[(dynstr_off + str_cursor + byte_idx) as usize] = soname.buf[byte_idx as usize]
+                            byte_idx = byte_idx + 1
+                        }
+                        NC_BIG_ELF[(dynstr_off + str_cursor + byte_idx) as usize] = 0 as i8
                     }
-                    str_cursor = str_cursor + str_len(soname) + 1
+                    str_cursor = str_cursor + soname.len + 1
                     n_libs_w = n_libs_w + 1
                 } else if !seen {
                     // The writer refused n_libs > cap before calling us; a
