@@ -7,7 +7,7 @@ package sounio where
 lean_lib Sounio where
   roots := #[`ElfLinker, `TypeChecker, `Effects, `LinearTypes, `Epistemic,
              `EquivalenceTheory,
-             `OctonionAlgebra, `FanoLabellingOrbits, `EpistemicGemm,
+             `OctonionAlgebra, `OctonionGraph, `FanoLabellingOrbits, `EpistemicGemm,
              `EffectLinear, `HessianAD, `SecondOrderGUM, `NonAssocHessian,
              `TypeCheckerSoundness, `KnowledgeArithmeticSoundness,
              `ChannelAssignmentSemantics, `GradientTopology,
