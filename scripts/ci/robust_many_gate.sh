@@ -16,7 +16,7 @@ version=$(sed 's/.*:v//' formal/lean-toolchain)
 lean4 --version
 bash scripts/ci/filtration_prefix_gate.sh --proof
 "$SOUC_BIN" --version
-sha256sum self-hosted/check/robust_precision.sio formal/RobustMany.lean tests/compiler/robust_many/*.sio
+sha256sum self-hosted/check/robust_precision.sio formal/RobustMany.lean formal/RobustBox.lean tests/compiler/robust_many/*.sio
 [[ $(lean4 --version) == "Lean (version $version,"* ]]
 lean4 -DwarningAsError=true -o "$tmp/RobustMany.olean" RobustMany.lean | tee "$tmp/audit"
 require_nonempty_file "$tmp/audit"
@@ -26,6 +26,13 @@ printf 'import RobustMany\n#eval RobustMany.table "%s"\n' "$tmp" >"$tmp/Table.le
 lean4 "$tmp/Table.lean"
 require_nonempty_file "$tmp/cases"
 bash scripts/ci/temporal_precision_gate.sh --oracle "$tmp"
+lean4 -DwarningAsError=true -o "$tmp/RobustBox.olean" RobustBox.lean | tee "$tmp/box-audit"
+[[ $(count_matches "^'RobustBox\." "$tmp/box-audit") == 13 ]]
+if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/box-audit"; then exit 1; fi
+mkdir "$tmp/boxes"
+printf 'import RobustBox\n#eval RobustBox.table "%s/boxes"\n' "$tmp" >"$tmp/Box.lean"
+lean4 "$tmp/Box.lean"
+bash scripts/ci/temporal_precision_gate.sh --box --oracle "$tmp/boxes"
 [[ $(wc -l <"$tmp/cases") == 36 ]]
 src=tests/compiler/robust_many
 cp self-hosted/check/robust_precision.sio "$tmp/"
@@ -76,5 +83,6 @@ echo 'ROBUST_MANY_KERNEL_OK plans=36 fields=9 controls=2 dimensions=3,4,17,33'
 if [[ $# == 1 ]]; then
     bash scripts/ci/filtration_prefix_gate.sh
     bash scripts/ci/temporal_precision_gate.sh
+    bash scripts/ci/temporal_precision_gate.sh --box
     echo 'ROBUST_MANY_LANGUAGE_OK histories=144 rejected=E450'
 fi
