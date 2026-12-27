@@ -132,6 +132,16 @@ Each successful fusion reports two absolute rounding numbers in the units of the
 
 Read each `value` together with its `is_bound` flag. When the enclosure checks succeed, the flag marks a bound under the arithmetic assumptions above. The bound has no Lean proof yet. When a certificate is unavailable, the flag is false and the number is a sensitivity estimate with no enclosure guarantee. Neither number changes the reported standard uncertainty. The Sounio instrument and C++ twin in `tests/measure/l5_section8` and `tests/measure/l5_section8_twin` provide reproducible numerical comparisons over sampled inputs.
 
+#### Additions to a computed uncertainty
+
+A subsequent fusion must see the added uncertainty even when it encounters the same reading again. `fusion_add_error` attaches a unit-scale named source to the summary and commits its weights. A later joint fusion uses this summary as one operand. Reopening the earlier axes would discard the addition. Original observations keep their identities and private variances. A fifth surviving source returns R5.
+
+`numerical_source` uses one solver source across trajectories, as required by ADR-039. An explicit second addition combines the magnitudes in quadrature. `fuse_trajectory_numerical` supplies the floor only to operands that lack it. For two independent unit-variance readings with a common floor of 0.25, the variance is 0.5 + 0.25² = 0.5625.
+
+Ville widening, polyhedral inflation, conditional covariance adjustment of a composite, and nonfatal hardware syndrome conditioning each have a distinct operation tag. The tag and sorted observation IDs determine the source ID. Two copies widened by the same operation share their added error. The label cannot distinguish different computations over the same observations. Hash collision is also possible within a tag. `correlated_from_source` raises a panic on an external source ID in the inclusive range 6000000000000000000 through 6288230376151711744.
+
+The next train will address computed-value identity. A hand edit to `cv` can still disagree with the stored readings. A residual comparison alone would also reject legitimate QR reconstruction variance. The single-observation paths in `justify_conditional_covariance` and `project_doob_innovation`, the composite mean in `project_doob_innovation`, and six triad transformations still reuse an existing identity. Those transformations are `group_unit_observation`, `mean_across_groups`, `map_groups_nonlinear_inv`, `nonlinear_reciprocal_exposure`, `jensen_transport` and `stratify_ontology_evsi`.
+
 ## Witnesses
 
 These are the expected outcomes under the decision. Compiler diagnostics and rewrite permissions are prospective.

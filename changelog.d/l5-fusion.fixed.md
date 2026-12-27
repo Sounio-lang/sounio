@@ -1,1 +1,3 @@
 Preserve source identities in fusion and resolve small joint contrasts by QR. Contradictory dependent readings return R6. Fusion now reports separate solver and input rounding diagnostics and supports created and external reading identities.
+
+Repeated and joint fusion now retain uncertainty added by Ville widening, selective inference and hardware conditioning. Trajectory fusion counts the shared solver floor once. The external source constructor `correlated_from_source` and its hardware wrapper `silicon_observation_to_fused` now require `Panic` because external IDs from 6000000000000000000 through 6288230376151711744 are reserved.
