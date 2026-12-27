@@ -66,3 +66,26 @@ rules increased C's risk. The prediction of higher D risk failed, as
 only its coverage fell. These are paired observations on a single
 deterministic grid and seed. Zero observed errors on a small selected
 subset cannot establish safety or calibration.
+
+## Conditional preservation
+
+Run `bash scripts/ci/check_conditional_evidence.sh` from the repository
+root. It rebuilds the EL+ dependencies with the pinned Lean toolchain,
+audits the proof axioms and compares the Lean and Sounio decisions.
+
+In `formal/ConditionalEvidence.lean`, a trace starts at an assumed root
+concept. Each step requires a successful formal EL+ subsumption query.
+Induction and `der_sound` give the implication from root to conclusion
+in every model of the TBox. The sample ID, class-one score and standard
+uncertainty of the premise remain attached unchanged, even without an
+assumption that a model exists. No probability for the consequence is
+inferred. An entailed status cannot remove a numeric veto in policy D.
+
+The executable comparison covers three rule variants, five profiles
+(including missing), four policies and all pairs of score and uncertainty
+from 0 to 1 in steps of 1/8. The independent fixture oracle encodes the
+expected two-marker relation. Each of 540 lines packs nine five-bit
+decisions. Sounio also checks the original values and provenance fields
+directly, plus two regression cases at 1e-200 and 1e180. These finite
+checks do not prove equivalence of the Sounio EL+ implementation, the
+compiler or arbitrary floating-point calculations to the Lean model.
