@@ -364,28 +364,19 @@ silent omission is recorded here as a defect, not endorsed as inference.
 ### 3.4 Mutation and escape
 
 **`EFF-014` — `source-observed`.** In the active in-place assignment checker,
-a recognized write through a binding of type `TyRefMut` generates `Mut` unless
-the ambient set contains `GPU`. `checker_place_excl_ref_root` follows the
-assignment's identifier, dereference, field, or index root, subject to its
-depth bound. `checker_check_assign_stmt_inplace` submits identity 1 through
-the ordinary effect-checking helper, so default failure is E035 and closure
-inference can collect the requirement.
-
-The agreed host cases are `*p = value` for `p: &!T`, field writes rooted in
-`&!S`, and index writes rooted in `&![T; N]`. The root predicate intentionally
-does not include `TySliceMut`. It also does not treat a local `var` assignment
-as a source of `Mut`; unrecognized roots and traversal beyond the bound return
-false. The older by-value assignment checker has no matching leaf-generation
-step. These facts delimit the guarantee rather than enlarge it to all
-mutation or all checker routes.
+a host store to a mutable module binding or through an exclusive reference
+or mutable slice requires `Mut` (ADR-028 D-35). The predicate
+`checker_place_requires_mut` follows dereferences, fields and indices.
+A shadowing local binding takes precedence over the module binding.
+The ambient GPU exemption remains in `checker_check_assign_stmt_inplace`.
+Unknown roots, descent beyond depth 16 and the older by-value checker
+remain outside this guarantee. Missing host permission produces E035.
 
 The positive `tests/run-pass/excl_ref_store_still_allowed_issue_888.sio`
 contains exclusive-reference field, array, and nested-field stores with
 `Mut`. The negative `effect_mut_generated_at_excl_ref_store.sio` isolates a host
-`fn poke(x: &!i64) { *x = 42 }` without a clause. The source's narrower rule
-must not be replaced in this specification by the broader historical wording
-“all mutable-variable reads and writes require Mut.” Local-state purity and
-the treatment of mutable slices remain language decisions.
+`fn poke(x: &!i64) { *x = 42 }` without a clause. The D-35 tests cover scalar and indexed global stores,
+mutable slices and a local shadow with explicit publication under `Mut`.
 
 **`EFF-015` — `source-observed`.** Effect permission does not authorize a
 reference to escape. After its mutation check,
@@ -840,7 +831,7 @@ builds remain unrun in this investigation.
 | Effect propagation | `self-hosted/check/effects.sio`: `effects_subset`, `find_missing_effects`; `self-hosted/check/check.sio`: `checker_check_callee_effects_named_inplace` | `tests/run-pass/effect_superset_ok.sio`; `tests/compile-fail/effect_missing.sio`; `tests/conformance/manifest.v1.tsv` | Bounded positive and missing-annotation claims; not a full soundness proof. |
 | Higher-order compatibility | `self-hosted/check/check.sio`: `lower_fn_type_expr`, `extract_effect_ids`, `checker_fn_sig_effects_compatible` | `tests/selfhost/native_runtime/fn_effect_subset_0.sio`; `tests/compile-fail/closure_effect_escape.sio` | Effect subset check and escape witness; function-type unknown/user names and duplicate capacity remain uncovered. |
 | Inference modes | `self-hosted/check/check.sio`: `checker_check_closure_expr_inplace`, `checker_effect_inference_enabled` | `tests/run-pass/closure_effect_infer_auto.sio`; `tests/known_failures/effect_inference_transitive_chain.sio`; `tests/known_failures/effect_inference_pub_boundary.sio` | Closure publication and experimental named write-back need distinct runs, environment recording, and traces. |
-| Host mutation | `self-hosted/check/check.sio`: `checker_place_excl_ref_root`, `checker_check_assign_stmt_inplace` | `tests/run-pass/excl_ref_store_still_allowed_issue_888.sio`; `tests/compile-fail/effect_mut_generated_at_excl_ref_store.sio`; `tests/compile-fail/gpu_exclusive_ref_write_requires_mut_host.sio` | Default host store refusal and explicitly permitted exclusive writes; not a guarantee for local variables, slices, all aliases, or every assignment route. |
+| Host mutation | `self-hosted/check/check.sio`: `checker_place_requires_mut`, `checker_check_assign_stmt_inplace` | `tests/run-pass/excl_ref_store_still_allowed_issue_888.sio`; `tests/compile-fail/effect_mut_generated_at_excl_ref_store.sio`; `tests/compile-fail/gpu_exclusive_ref_write_requires_mut_host.sio` | Default host store refusal and explicitly permitted exclusive writes; limited to recognized in-place roots. |
 | Kernel boundary | `self-hosted/check/check.sio`: `checker_collect_fn_def_inplace` | `tests/run-pass/kernel_fn_gpu_effect.sio`; `tests/compile-fail/kernel_io_effect.sio`; `tests/compile-fail/kernel_mut_effect.sio` | Annotation restriction/injection; not device execution. |
 | Observation | `self-hosted/check/check.sio`: `checker_unobserved_cast_allowed`, `checker_report_unobserved_print_inplace`; `self-hosted/check/compat.sio`: `types_compatible` | `tests/compile-fail/observe_io_boundary.sio`; `tests/compile-fail/observe_assign_boundary.sio`; `tests/compile-fail/observe_return_boundary.sio`; `tests/run-pass/observe_with_effect.sio` | Linux x86-64 controls exercise f64 comparisons, bindings, arguments and returns under Observe and rejection at boundaries lacking it. |
 | User declarations | `self-hosted/parser/items.sio`: `parse_effect_item`; `self-hosted/check/check.sio`: `checker_collect_item_inplace`, `collect_item_effect`, `collect_effect_op_defs` | `tests/frontend/effect_user_defined_basic.sio`; `tests/run-pass/effect_handler_basic.sio`; `tests/compile-fail/effects_unhandled.sio` | Parsing versus skipped active collection; held names can invalidate the apparent test mechanism. |

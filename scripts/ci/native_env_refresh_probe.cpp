@@ -48,8 +48,6 @@ fn read_env(key: string) -> string with IO, Mut, Div, Panic {
     // The real setter only assigns its module's shadow state. Keep it separate.
     auto setter = function(read(root / "self-hosted/native/lower_ir.sio"), "lower_ir_set_ieee_f64_sabotage");
     setter.replace(setter.find("NC_IEEE_F64_SABOTAGE"), 20, "LOWER_IEEE_STATE");
-    // Seed requires Mut for this assignment; body remains production code.
-    setter.insert(setter.find('{'), "with Mut ");
     out << "var LOWER_IEEE_STATE: i64 = 0\n" << setter;
     for (const auto* name : {"nc_refresh_rgn_sabotage", "nc_refresh_wide_mul_sabotage", "nc_refresh_ieee_f64_sabotage"})
         out << function(backend, name);
