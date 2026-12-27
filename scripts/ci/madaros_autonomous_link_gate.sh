@@ -14,7 +14,7 @@ cp "$root"/tests/multimodule/madaros_str_slice_end_arg_{leaf,main}.sio "$work/"
 cd "$work"
 
 compile() {
-    if ! env -i PATH="$work/empty" ./compiler --native-v2-compile "$1" -o "$2" >build.log 2>&1; then
+    if ! env -i PATH="$work/empty" SOUNIO_MODULE_IR_CACHE_DIR="${3:-}" ./compiler --native-v2-compile "$1" -o "$2" >build.log 2>&1; then
         cat build.log >&2
         exit 1
     fi
@@ -45,6 +45,14 @@ grep -Fq 'Shared library: [libm.so.6]' <<<"$dynamic"
 if grep -Fq libkl14b_probe <<<"$dynamic"; then exit 1; fi
 output=$(./cube)
 [[ "$output" == LIBM_OK ]]
+
+# A second build used to restore a cbrt stub with no provider from SMDC.
+mkdir cache
+for pass in cold warm; do
+    compile root.sio "$pass" "$work/cache"
+    output=$("./$pass")
+    [[ "$output" == LIBM_OK ]]
+done
 
 # Exercise the bootstrap IR linker separately from the native module driver.
 ln -s "$root/self-hosted" self-hosted

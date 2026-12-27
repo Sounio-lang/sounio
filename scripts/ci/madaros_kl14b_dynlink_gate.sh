@@ -5,6 +5,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"
+source scripts/lib/classify_compile.sh
 
 SRC=tests/run-pass/kl14b_dynlink_one_symbol.sio
 PROBE_C=tests/fixtures/kl14b/kl14b_probe.c
@@ -85,12 +86,9 @@ expect_refusal() {
   local out="$src.elf" log="$src.log"
   local -a compiler=("$RAW" "$mode")
   if [[ "$mode" == build ]]; then compiler=("$SOUC" build); fi
-  if MADAROS_RAW_BIN="$RAW" "${compiler[@]}" "$src" -o "$out" >"$log" 2>&1; then
-    echo "madaros_kl14b_dynlink_gate: FAIL $mode accepted $src" >&2
-    cat "$log" >&2
-    exit 1
-  fi
-  if [[ -e "$out" ]] || ! grep -Fq -- "$pattern" "$log"; then
+  local rc=0
+  MADAROS_RAW_BIN="$RAW" "${compiler[@]}" "$src" -o "$out" >"$log" 2>&1 || rc=$?
+  if [[ -e "$out" ]] || ! sounio_expect_refusal "$rc" "$log" "$out" "$pattern"; then
     echo "madaros_kl14b_dynlink_gate: FAIL expected [$pattern] and no ELF" >&2
     cat "$log" >&2
     exit 1
@@ -160,12 +158,8 @@ fn main() -> i32 with IO {
     0
 }
 SIO
-for mode in --ir-dump --ir-roundtrip; do
-  if "$RAW" "$mode" "$WORKDIR/unsupported_soir.sio" >"$WORKDIR/soir.log" 2>&1; then
-    echo "unexpected SOIR success for $mode" >&2
-    exit 1
-  fi
-  grep -Fq 'declared FFI library binding' "$WORKDIR/soir.log" || { cat "$WORKDIR/soir.log" >&2; exit 1; }
+for mode in --ir-dump --ir-roundtrip --emit-obj --emit-so; do
+  expect_refusal "$WORKDIR/unsupported_soir.sio" 'declared FFI library binding' "$mode"
 done
 
 cat >"$WORKDIR/conflicting.sio" <<'SIO'
