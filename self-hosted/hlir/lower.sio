@@ -14,7 +14,7 @@
 //   Source -> Lexer -> Parser -> AST -> Check -> [HIR] -> **HLIR** -> Backend
 
 use hlir::opt_strategy::*
-use hlir::builder::{hlir_builder_add_param, hlir_builder_bind_var, hlir_builder_bind_var_with_slot, hlir_builder_current_block, hlir_builder_emit, hlir_builder_emit_alloca, hlir_builder_emit_binary, hlir_builder_emit_branch, hlir_builder_emit_call_direct, hlir_builder_emit_cast, hlir_builder_emit_cond_branch, hlir_builder_emit_const_bool, hlir_builder_emit_const_float, hlir_builder_emit_const_int, hlir_builder_emit_get_element_ptr, hlir_builder_emit_get_field_ptr, hlir_builder_emit_load, hlir_builder_emit_return, hlir_builder_emit_return_void, hlir_builder_emit_select, hlir_builder_emit_store, hlir_builder_emit_unary, hlir_builder_emit_xor_convolution, hlir_builder_enter_scope, hlir_builder_exit_scope, hlir_builder_finish, hlir_builder_fresh_block, hlir_builder_fresh_value, hlir_builder_lookup_slot, hlir_builder_lookup_var, hlir_builder_new, hlir_builder_set_current_block, hlir_builder_set_terminator, hlir_module_builder_add_function, hlir_module_builder_add_global, hlir_module_builder_add_typedef, hlir_module_builder_finish, hlir_module_builder_fresh_func_id, hlir_module_builder_new}
+use hlir::builder::{hlir_builder_add_param, hlir_builder_bind_var, hlir_builder_bind_var_with_slot, hlir_builder_current_block, hlir_builder_emit, hlir_builder_emit_alloca, hlir_builder_emit_binary, hlir_builder_emit_branch, hlir_builder_emit_call_direct, hlir_builder_emit_cast, hlir_builder_emit_cond_branch, hlir_builder_emit_const_bool, hlir_builder_emit_const_float, hlir_builder_emit_const_int, hlir_builder_emit_get_element_ptr, hlir_builder_emit_get_field_ptr, hlir_builder_emit_load, hlir_builder_emit_return, hlir_builder_emit_return_void, hlir_builder_emit_select, hlir_builder_emit_store, hlir_builder_emit_unary, hlir_builder_emit_xor_convolution, hlir_builder_enter_scope, hlir_builder_exit_scope, hlir_builder_finish, hlir_builder_fresh_block, hlir_builder_fresh_value, hlir_builder_lookup_slot, hlir_builder_lookup_slot_type, hlir_builder_lookup_var, hlir_builder_new, hlir_builder_set_current_block, hlir_builder_set_terminator, hlir_module_builder_add_function, hlir_module_builder_add_global, hlir_module_builder_add_typedef, hlir_module_builder_finish, hlir_module_builder_fresh_func_id, hlir_module_builder_new}
 use hlir::ir::{hlir_cayley_dickson_xor_convolution, hlir_const_null, hlir_const_string, hlir_const_unit, hlir_empty_name, hlir_function_add_effect, hlir_function_lookup_local_type, hlir_function_register_local, hlir_global_new, hlir_instr_const, hlir_instr_copy, hlir_instr_extract_value, hlir_instr_insert_value, hlir_instr_new, hlir_name_eq, hlir_name_from_str, hlir_phi_entry_empty, hlir_term_unreachable, hlir_type_array, hlir_type_bool, hlir_type_contest, hlir_type_f32, hlir_type_f64, hlir_type_i16, hlir_type_i32, hlir_type_i64, hlir_type_i8, hlir_type_knowledge, hlir_type_octonion, hlir_type_ptr, hlir_type_robust, hlir_type_sedenion, hlir_type_u16, hlir_type_u32, hlir_type_u64, hlir_type_u8, hlir_type_validated, hlir_type_void, hlir_typedef_struct}
 
 // ============================================================================
@@ -830,14 +830,14 @@ pub fn hlir_lower_insert_value(state: HlirLowerState, base_val: i64, insert_val:
 pub fn hlir_lower_let(state: HlirLowerState, name: string, ty: HlirType, init_val: i64) -> HlirLowerState with Mut, Panic, Div, Alloc {
     var s = state
     let var_name = hlir_name_from_str(name)
-    s.builder = hlir_builder_bind_var(s.builder, var_name, init_val)
+    s.builder = hlir_builder_bind_var(s.builder, var_name, init_val, ty)
     s
 }
 
 // Lower a `let` binding using an HlirName directly.
 pub fn hlir_lower_let_named(state: HlirLowerState, name: HlirName, ty: HlirType, init_val: i64) -> HlirLowerState with Mut, Alloc {
     var s = state
-    s.builder = hlir_builder_bind_var(s.builder, name, init_val)
+    s.builder = hlir_builder_bind_var(s.builder, name, init_val, ty)
     s
 }
 
@@ -858,7 +858,7 @@ pub fn hlir_lower_var(state: HlirLowerState, name: string, ty: HlirType, init_va
     s.builder = hlir_builder_emit_store(s.builder, slot, init_val)
     // Bind name to the slot (not the value) for later load/store
     let var_name = hlir_name_from_str(name)
-    s.builder = hlir_builder_bind_var_with_slot(s.builder, var_name, init_val, slot)
+    s.builder = hlir_builder_bind_var_with_slot(s.builder, var_name, init_val, slot, ty)
     s
 }
 
@@ -872,7 +872,7 @@ pub fn hlir_lower_var_named(state: HlirLowerState, name: HlirName, ty: HlirType,
     // Store the initial value
     s.builder = hlir_builder_emit_store(s.builder, slot, init_val)
     // Bind name to the slot for later load/store
-    s.builder = hlir_builder_bind_var_with_slot(s.builder, name, init_val, slot)
+    s.builder = hlir_builder_bind_var_with_slot(s.builder, name, init_val, slot, ty)
     s
 }
 
@@ -911,8 +911,17 @@ pub fn hlir_lower_assign_named(state: HlirLowerState, name: HlirName, val: i64) 
 // Statement lowering — variable read
 // ============================================================================
 
+// Type a read out of `name` produces. A `var` slot carries its declared type; anything
+// else is a direct SSA read where the type is unused, so i64 keeps the old behaviour.
+fn hlir_lower_read_var_type(state: HlirLowerState, name: HlirName) -> HlirType {
+    if hlir_builder_lookup_slot(state.builder, name) == HLIR_INVALID_VALUE {
+        return hlir_type_i64()
+    }
+    let ty = hlir_builder_lookup_slot_type(state.builder, name)
+    if ty.kind == HlirTypeKind::HlirTypeVoid { hlir_type_i64() } else { ty }
+}
+
 // Read the current value of a variable. For mutable vars, loads from the alloca slot.
-// For immutable bindings, returns the bound SSA value directly.
 pub fn hlir_lower_read_var(state: HlirLowerState, name: string, ty: HlirType) -> (HlirLowerState, i64) with Mut, Panic, Div {
     var s = state
     let var_name = hlir_name_from_str(name)
@@ -2041,7 +2050,7 @@ pub fn hlir_scope_pop(state: HlirLowerState) -> HlirLowerState with Mut {
 pub fn hlir_scope_insert(state: HlirLowerState, name_hash: i64, value_id: i64) -> HlirLowerState with Mut, Panic, Div, Alloc {
     var s = state
     let pseudo_name = hlir_name_from_str("v_" ++ hlir_i64_to_string(name_hash))
-    s.builder = hlir_builder_bind_var(s.builder, pseudo_name, value_id)
+    s.builder = hlir_builder_bind_var(s.builder, pseudo_name, value_id, hlir_type_void())
     s
 }
 
@@ -2521,7 +2530,13 @@ pub fn hlir_lower_stmt(state: HlirLowerState, stmt: Stmt) -> HlirLowerState with
         let init_pair = hlir_lower_expr_opt(s, stmt.expr)
         s = init_pair.0
         let name = hlir_ast_name_to_string(stmt.name)
-        let ty = hlir_type_from_ast_opt(stmt.ty)
+        var ty = hlir_type_from_ast_opt(stmt.ty)
+        // An omitted annotation takes the initializer's type. Without this the slot kept
+        // a void type, the GPU alloca fell back to the slot's pointer type, and
+        // `var acc = 0.5` stored 0 -- the value was converted to an integer slot.
+        if ty.kind == HlirTypeKind::HlirTypeVoid {
+            ty = hlir_lower_value_type(s, init_pair.1)
+        }
         return hlir_lower_var(s, name, ty, init_pair.1)
     }
     if stmt.kind == StmtKind::StmtAssign {
@@ -2585,7 +2600,10 @@ pub fn hlir_lower_stmt(state: HlirLowerState, stmt: Stmt) -> HlirLowerState with
                 var rhs_val = rhs_pair.1
                 if is_compound && target_expr.kind == ExprKind::ExprIdent {
                     let tname = hlir_ast_name_to_string(target_expr.name)
-                    let cur_pair = hlir_lower_read_var(s, tname, hlir_type_i64())
+                    // The target's declared type, not a blanket i64: the read is a load
+                    // and the load lands in the slot's register class.
+                    let tname_hn = hlir_name_from_str(tname)
+                    let cur_pair = hlir_lower_read_var(s, tname, hlir_lower_read_var_type(s, tname_hn))
                     s = cur_pair.0
                     var cur_ty = hlir_lower_value_type(s, cur_pair.1)
                     if cur_ty.kind == HlirTypeKind::HlirTypeVoid { cur_ty = hlir_type_i64() }
@@ -2680,12 +2698,14 @@ pub fn hlir_lower_expr(state: HlirLowerState, expr: Expr) -> (HlirLowerState, i6
 
     if expr.kind == ExprKind::ExprIdent {
         let name = hlir_name_from_str(hlir_ast_name_to_string(expr.name))
-        return hlir_lower_read_var_named(s, name, hlir_type_i64())
+        // The binding's declared type, not a blanket i64: a read out of a `var` slot
+        // is a load, and the load's type decides the register class it lands in.
+        return hlir_lower_read_var_named(s, name, hlir_lower_read_var_type(s, name))
     }
 
     if expr.kind == ExprKind::ExprPath {
         let path_name = hlir_name_from_str(hlir_ast_path_head_to_string(expr.path))
-        return hlir_lower_read_var_named(s, path_name, hlir_type_i64())
+        return hlir_lower_read_var_named(s, path_name, hlir_lower_read_var_type(s, path_name))
     }
 
     if expr.kind == ExprKind::ExprBinary {

@@ -1703,6 +1703,34 @@ fn hlir_gpu_tag_to_type(tag: i64) -> GpuType {
     else { GpuType::GpuI64 }
 }
 
+// Register file a store must move through. A pointer and a u64 are the same register,
+// so they compare equal; anything else must match exactly or be converted first.
+fn hlir_gpu_store_class(t: GpuType) -> GpuType {
+    if t == GpuType::GpuPtr { GpuType::GpuU64 } else { t }
+}
+
+// Convert `reg` from `from_ty` into `to_ty` through a scratch register and return the
+// register to read instead. An operand of another class (an i32 local feeding an i64
+// add, an i64 literal feeding an f32 multiply) would otherwise be read out of a
+// register of the wrong width that nothing wrote. Returns `reg` unchanged when the
+// classes already agree.
+fn hlir_gpu_coerce_reg(kernel: GpuKernelIr, reg: i64, from_ty: GpuType, to_ty: GpuType) -> (GpuKernelIr, i64) with Mut, Panic {
+    var k = kernel
+    if reg < 0 { return (k, reg) }
+    if hlir_gpu_store_class(from_ty) == hlir_gpu_store_class(to_ty) { return (k, reg) }
+    let tmp = HLIR_GPU_TEMP_REG
+    HLIR_GPU_TEMP_REG = HLIR_GPU_TEMP_REG + 1
+    var cv = gpu_op_new()
+    cv.opcode = GpuOpcode::GpuCvt
+    cv.dst_reg = tmp
+    cv.src_reg = reg
+    cv.dst_ty = to_ty
+    cv.src_ty = from_ty
+    cv.ty = to_ty
+    k = gpu_kernel_append_op(k, cv)
+    (k, tmp)
+}
+
 // Map an HLIR v2 binary op tag (HLIR_BIN_*) to a GpuOpcode.
 fn hlir_bin_op_to_gpu_opcode(bin_op: i64) -> GpuOpcode {
     if bin_op == HLIR_BIN_ADD || bin_op == HLIR_BIN_FADD { GpuOpcode::GpuAdd }
@@ -1930,7 +1958,9 @@ fn hlir_instr_to_gpu_ops(kernel: GpuKernelIr, instr: HlirInstr) -> GpuKernelIr w
             var op = gpu_op_new()
             op.opcode = hlir_bin_op_to_gpu_opcode(instr.bin_op)
             op.dst_reg = instr.result
-            op.lhs_reg = instr.lhs
+            let lc = hlir_gpu_coerce_reg(k, instr.lhs, hlir_type_kind_to_gpu(instr.cast_source.kind), shift_ty)
+            k = lc.0
+            op.lhs_reg = lc.1
             op.rhs_reg = amt_reg
             op.ty = shift_ty
             k = gpu_kernel_append_op(k, op)
@@ -1955,6 +1985,14 @@ fn hlir_instr_to_gpu_ops(kernel: GpuKernelIr, instr: HlirInstr) -> GpuKernelIr w
             } else {
                 op.ty = hlir_type_kind_to_gpu(instr.ty.kind)
             }
+            // Both operands must be read in the class the opcode reads.
+            let want = op.ty
+            let lc = hlir_gpu_coerce_reg(k, instr.lhs, hlir_type_kind_to_gpu(instr.cast_source.kind), want)
+            k = lc.0
+            op.lhs_reg = lc.1
+            let rc = hlir_gpu_coerce_reg(k, instr.rhs, hlir_type_kind_to_gpu(instr.cast_target.kind), want)
+            k = rc.0
+            op.rhs_reg = rc.1
             k = gpu_kernel_append_op(k, op)
         }
     } else if op_kind == HLIR_OP_LOAD {
@@ -1964,11 +2002,12 @@ fn hlir_instr_to_gpu_ops(kernel: GpuKernelIr, instr: HlirInstr) -> GpuKernelIr w
             mv.dst_reg = instr.result
             mv.lhs_reg = instr.src
             mv.rhs_imm = 0
-            if instr.ty.kind != HlirTypeKind::HlirTypeVoid {
-                mv.ty = hlir_type_kind_to_gpu(instr.ty.kind)
-            } else {
-                mv.ty = hlir_gpu_tag_to_type(HLIR_GPU_ALLOCA_SLOTS[instr.src as usize])
-            }
+            // The slot's class is authoritative. The read site's instr.ty is a guess:
+            // hlir_lower_read_var passes hlir_type_i64() for every identifier, so an
+            // f64 `var` was loaded into an integer register while its store wrote a
+            // float one -- the load then read a register nothing ever wrote, and the
+            // f64 consumer read a second dead one.
+            mv.ty = hlir_gpu_tag_to_type(HLIR_GPU_ALLOCA_SLOTS[instr.src as usize])
             k = gpu_kernel_append_op(k, mv)
         } else {
             var op = gpu_op_new()
@@ -1980,19 +2019,35 @@ fn hlir_instr_to_gpu_ops(kernel: GpuKernelIr, instr: HlirInstr) -> GpuKernelIr w
             k = gpu_kernel_append_op(k, op)
         }
     } else if op_kind == HLIR_OP_STORE {
-        let st_ty = if instr.ty.kind == HlirTypeKind::HlirTypeVoid { GpuType::GpuI64 } else { hlir_type_kind_to_gpu(instr.ty.kind) }
         if instr.store_ptr >= 0 && instr.store_ptr < 2048 && HLIR_GPU_ALLOCA_SLOTS[instr.store_ptr as usize] != 0 {
-            if instr.ty.kind != HlirTypeKind::HlirTypeVoid {
-                HLIR_GPU_ALLOCA_SLOTS[instr.store_ptr as usize] = hlir_gpu_type_to_tag(st_ty)
+            // The slot's declared class is the storage. A value of another class (an
+            // f64 literal into an f32 slot, an i64 into an i32 one) is converted into
+            // the slot's class instead of being moved across register files.
+            let slot_ty = hlir_gpu_tag_to_type(HLIR_GPU_ALLOCA_SLOTS[instr.store_ptr as usize])
+            let val_ty = if instr.ty.kind == HlirTypeKind::HlirTypeVoid { slot_ty } else { hlir_type_kind_to_gpu(instr.ty.kind) }
+            var src = instr.store_value
+            if hlir_gpu_store_class(val_ty) != hlir_gpu_store_class(slot_ty) {
+                let tmp = HLIR_GPU_TEMP_REG
+                HLIR_GPU_TEMP_REG = HLIR_GPU_TEMP_REG + 1
+                var cv = gpu_op_new()
+                cv.opcode = GpuOpcode::GpuCvt
+                cv.dst_reg = tmp
+                cv.src_reg = instr.store_value
+                cv.dst_ty = slot_ty
+                cv.src_ty = val_ty
+                cv.ty = slot_ty
+                k = gpu_kernel_append_op(k, cv)
+                src = tmp
             }
             var mv = gpu_op_new()
             mv.opcode = GpuOpcode::GpuAddImm
             mv.dst_reg = instr.store_ptr
-            mv.lhs_reg = instr.store_value
+            mv.lhs_reg = src
             mv.rhs_imm = 0
-            mv.ty = st_ty
+            mv.ty = slot_ty
             k = gpu_kernel_append_op(k, mv)
         } else {
+            let st_ty = if instr.ty.kind == HlirTypeKind::HlirTypeVoid { GpuType::GpuI64 } else { hlir_type_kind_to_gpu(instr.ty.kind) }
             var op = gpu_op_new()
             op.opcode = GpuOpcode::GpuStoreGlobal
             op.addr_reg = instr.store_ptr
@@ -2076,12 +2131,16 @@ fn hlir_instr_to_gpu_ops(kernel: GpuKernelIr, instr: HlirInstr) -> GpuKernelIr w
         op.ty = hlir_type_kind_to_gpu(instr.cast_target.kind)
         k = gpu_kernel_append_op(k, op)
     } else if op_kind == HLIR_OP_ALLOCA {
+        // The slot's register class comes from the ALLOCATED type. instr.ty is the
+        // pointer type of the slot itself (hlir_type_ptr(-1)), so reading it tagged
+        // every slot an integer and an f64 `var` was stored to %fd and loaded from %rd.
         if instr.result >= 0 && instr.result < 2048 {
-            var slot_tag: i64 = 9
-            if instr.ty.kind != HlirTypeKind::HlirTypeVoid {
-                slot_tag = hlir_gpu_type_to_tag(hlir_type_kind_to_gpu(instr.ty.kind))
+            let slot_ty = if instr.alloca_ty.kind != HlirTypeKind::HlirTypeVoid {
+                hlir_type_kind_to_gpu(instr.alloca_ty.kind)
+            } else {
+                hlir_type_kind_to_gpu(instr.ty.kind)
             }
-            HLIR_GPU_ALLOCA_SLOTS[instr.result as usize] = slot_tag
+            HLIR_GPU_ALLOCA_SLOTS[instr.result as usize] = hlir_gpu_type_to_tag(slot_ty)
         } else {
             hlir_gpu_refuse(HLIR_GPU_REFUSE_ALLOCA)
         }
@@ -2862,9 +2921,21 @@ pub(crate) fn hlir_function_to_gpu_kernel(func: HlirFunction) -> GpuKernelIr wit
                 if store_ty.kind != HlirTypeKind::HlirTypeVoid {
                     instr.ty = store_ty
                 }
-            } else if instr.op_kind == HLIR_OP_BINARY && instr.bin_op >= HLIR_BIN_EQ && instr.bin_op <= HLIR_BIN_FOGE {
+            } else if instr.op_kind == HLIR_OP_BINARY {
+                // The operand classes travel in cast_source/cast_target, which a binary
+                // op does not otherwise use: the emitter converts an operand whose class
+                // differs from the operation's instead of reading a register of the
+                // wrong width that nothing wrote.
                 let lhs_ty = hlir_function_lookup_local_type(func, instr.lhs)
                 if lhs_ty.kind != HlirTypeKind::HlirTypeVoid {
+                    instr.cast_source = lhs_ty
+                }
+                let rhs_ty = hlir_function_lookup_local_type(func, instr.rhs)
+                if rhs_ty.kind != HlirTypeKind::HlirTypeVoid {
+                    instr.cast_target = rhs_ty
+                }
+                if instr.bin_op >= HLIR_BIN_EQ && instr.bin_op <= HLIR_BIN_FOGE &&
+                   lhs_ty.kind != HlirTypeKind::HlirTypeVoid {
                     instr.ty = lhs_ty
                 }
             }

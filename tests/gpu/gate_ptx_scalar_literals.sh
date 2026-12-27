@@ -7,6 +7,10 @@
 # read the never-written `%fd2`; `-x` emitted `sub dst, %rd0, src` (register 0 is the
 # first kernel parameter); a bool literal branched on an unwritten predicate.
 #
+# A `var` local is a register slot in the slot's own class. The slot used to be tagged
+# from the pointer type of the slot and the read site passed a blanket i64, so an f64
+# `var` was stored to %fd and loaded from %rd while the kernel still assembled.
+#
 # Each LOWERED case must reproduce its golden PTX byte for byte
 # (tests/golden/gpu_ptx_literals/<case>.ptx) AND carry the exact literal encoding
 # checked below. Each REFUSED case must exit non-zero, write no PTX, and say why.
@@ -122,6 +126,25 @@ refused int_lit_float_ctx 'E004|cannot be combined'
 lowered thread_id_y       'mov\.u32 %r[0-9]+, %tid\.y;' 'tid\.x'
 # Scalar locals stay in registers. Check the updated accumulator is written back.
 lowered var_local          'add\.u64 %rd4, %rd6, 0;' '(ld|st)\.local'
+# A `var` of a non-i64 type keeps the slot's own register class. The slot used to be
+# tagged from the pointer type (hlir_type_ptr), so an f64 `var` was stored to %fd and
+# loaded from %rd: the arithmetic and the global store then read registers nothing
+# ever wrote. The read site's blanket i64 guess is gone too.
+lowered var_local_f64      'st\.global\.f64 \[%rd[0-9]+\], %fd[0-9]+;' 'add\.[su]64 %rd[0-9]+, %fd[0-9]+'
+# An f64 literal initialising an f32 slot is converted, never moved across register files.
+lowered var_local_f32      'st\.global\.f32 \[%rd[0-9]+\], %f[0-9]+;' 'mov\.f32 %f[0-9]+, %fd[0-9]+'
+# ... and an i64 literal into an i32 slot is truncated into the slot's class.
+lowered var_local_i32      'cvt\.s32\.s64 %r[0-9]+, %rd[0-9]+;' 'st\.global\.s64'
+# An operand of another class is converted to the operation's class before the opcode
+# reads it: the i32 local is widened for the i64 add, never read out of the unwritten %rd.
+lowered var_local_compound_i32 'cvt\.s64\.s32 %rd[0-9]+, %r[0-9]+;' 'st\.global\.s64'
+# A compound update on an f64 local stays in %fd end to end.
+lowered var_local_compound_f64 'mul\.rn\.f64 %fd[0-9]+, %fd[0-9]+, %fd[0-9]+;' 'mul\.rn\.f64 %fd[0-9]+, %rd'
+# An omitted annotation takes the initializer's type: 0.5 must not truncate to an
+# integer slot (it used to become cvt.rzi.u64.f64 and store 0).
+lowered var_local_inferred 'st\.global\.f64 \[%rd[0-9]+\], %fd[0-9]+;' 'cvt\.rzi\.u64\.f64'
+# A bool `var` has no predicate slot yet: refused (pre-existing), never silently wrong.
+refused var_local_bool     'GpuAddImm \(float/i32/bool register class\)'
 # A call to a user fn vanished; the store wrote an unwritten register.
 refused unknown_call       'GPU codegen refused: a call .* \(call `scale`\)'
 # Not an intrinsic axis: refused as an unknown call, never read as %tid.x.
