@@ -35,13 +35,13 @@ struct QdNode {
     value: Qd128, axis_count: i64,
     axis0: QdLin, axis1: QdLin, axis2: QdLin, axis3: QdLin,
     axis0_value: Qd128, axis1_value: Qd128, axis2_value: Qd128, axis3_value: Qd128,
-    committed: QdLin,
+    committed: QdLin, undefined: bool,
 }
 struct QdAxes {
     count: i64, l0: QdLin, l1: QdLin, l2: QdLin, l3: QdLin,
     x0: Qd128, x1: Qd128, x2: Qd128, x3: Qd128,
 }
-struct ReferenceResult { mean: Qd128, refused: bool }
+struct ReferenceResult { mean: Qd128, refused: bool, undefined: bool }
 
 fn gen_next(g: &!Gen) -> i64 with Mut {
     (*g).x = (48271 * (*g).x) % 2147483647
@@ -394,7 +394,18 @@ fn node_leaf(value: Qd128, i: i64) -> QdNode {
     let z = qdlin_zero()
     let q = qd_zero()
     QdNode { value: value, axis_count: 1, axis0: l, axis1: z, axis2: z, axis3: z,
-        axis0_value: value, axis1_value: q, axis2_value: q, axis3_value: q, committed: l }
+        axis0_value: value, axis1_value: q, axis2_value: q, axis3_value: q, committed: l, undefined: false }
+}
+
+fn qd_undefined_node() -> QdNode {
+    let z = qdlin_zero()
+    let q = qd_zero()
+    QdNode { value: q, axis_count: 0, axis0: z, axis1: z, axis2: z, axis3: z,
+        axis0_value: q, axis1_value: q, axis2_value: q, axis3_value: q, committed: z, undefined: true }
+}
+
+fn qd_is_nan(x: Qd128) -> bool {
+    x.x0 != x.x0 || x.x1 != x.x1 || x.x2 != x.x2 || x.x3 != x.x3
 }
 
 fn node_axis(n: QdNode, i: i64) -> QdLin {
@@ -446,10 +457,12 @@ fn axes_val(a: QdAxes, i: i64) -> Qd128 {
 }
 
 fn exact_seq(x: QdNode, y: QdNode, cov: QdCov) -> QdNode with Mut, Div, Panic {
+    if x.undefined || y.undefined { return qd_undefined_node() }
     let vx = qdlin_cov(x.committed, x.committed, cov)
     let vy = qdlin_cov(y.committed, y.committed, cov)
     let cxy = qdlin_cov(x.committed, y.committed, cov)
     let den = qd_sub(qd_add(vx, vy), qd_mul_f64(cxy, 2.0))
+    if qd_is_nan(den) || qd_cmp(qd_abs(den),qd_zero()) == 0 { return qd_undefined_node() }
     let w = qd_div(qd_sub(vy, cxy), den)
     let one = qd_from_f64(1.0)
     let wb = qd_sub(one, w)
@@ -457,13 +470,14 @@ fn exact_seq(x: QdNode, y: QdNode, cov: QdCov) -> QdNode with Mut, Div, Panic {
     let l = qdlin_add_scaled(x.committed, y.committed, w, wb)
     let z = qdlin_zero()
     QdNode { value: mean, axis_count: 1, axis0: l, axis1: z, axis2: z, axis3: z,
-        axis0_value: mean, axis1_value: qd_zero(), axis2_value: qd_zero(), axis3_value: qd_zero(), committed: l }
+        axis0_value: mean, axis1_value: qd_zero(), axis2_value: qd_zero(), axis3_value: qd_zero(), committed: l, undefined: false }
 }
 
 fn qd_mat_get(a: [Qd128;16], i: i64, j: i64) -> Qd128 { a[4*i+j] }
 fn qd_mat_set(a: &![Qd128;16], i: i64, j: i64, x: Qd128) with Mut { (*a)[4*i+j] = x }
 
 fn exact_joint(n: i64, a: QdNode, b: QdNode, c: QdNode, d: QdNode, cov: QdCov) -> QdNode with Mut, Div, Panic {
+    if a.undefined || b.undefined || (n >= 3 && c.undefined) || (n >= 4 && d.undefined) { return qd_undefined_node() }
     var axes = axes_empty()
     axes_append(&!axes, a); axes_append(&!axes, b)
     if n >= 3 { axes_append(&!axes, c) }
@@ -497,6 +511,7 @@ fn exact_joint(n: i64, a: QdNode, b: QdNode, c: QdNode, d: QdNode, cov: QdCov) -
             }
             let tv = rhs[k]; rhs[k] = rhs[pivot]; rhs[pivot] = tv
         }
+        if qd_is_nan(qd_mat_get(mat,k,k)) || qd_cmp(qd_abs(qd_mat_get(mat,k,k)),qd_zero()) == 0 { return qd_undefined_node() }
         var row = k + 1
         while row < axes.count {
             let factor = qd_div(qd_mat_get(mat,row,k), qd_mat_get(mat,k,k))
@@ -522,6 +537,7 @@ fn exact_joint(n: i64, a: QdNode, b: QdNode, c: QdNode, d: QdNode, cov: QdCov) -
     var denom = qd_zero()
     i = 0
     while i < axes.count { denom = qd_add(denom,sol[i]); i = i + 1 }
+    if qd_is_nan(denom) || qd_cmp(qd_abs(denom),qd_zero()) == 0 { return qd_undefined_node() }
     i = 0
     while i < axes.count { sol[i] = qd_div(sol[i],denom); i = i + 1 }
     var mean = qd_zero()
@@ -529,28 +545,32 @@ fn exact_joint(n: i64, a: QdNode, b: QdNode, c: QdNode, d: QdNode, cov: QdCov) -
     i = 0
     while i < axes.count {
         mean = qd_add(mean,qd_mul(axes_val(axes,i),sol[i]))
-        committed = qdlin_add_scaled(committed,axes_lin(axes,i),qd_zero(),sol[i])
+        committed = qdlin_add_scaled(committed,axes_lin(axes,i),qd_from_f64(1.0),sol[i])
         i = i + 1
     }
     QdNode { value: mean, axis_count: axes.count, axis0: axes.l0, axis1: axes.l1, axis2: axes.l2, axis3: axes.l3,
-        axis0_value: axes.x0, axis1_value: axes.x1, axis2_value: axes.x2, axis3_value: axes.x3, committed: committed }
+        axis0_value: axes.x0, axis1_value: axes.x1, axis2_value: axes.x2, axis3_value: axes.x3, committed: committed, undefined: false }
+}
+
+fn reference_result(n: QdNode) -> ReferenceResult {
+    ReferenceResult { mean: n.value, refused: false, undefined: n.undefined }
 }
 
 fn exact_case(c: QdCase) -> ReferenceResult with Mut, Div, Panic {
     let cov = qdcov_case(c)
     let a = node_leaf(c.r1.v, 0)
     let b = node_leaf(c.r2.v, 1)
-    if c.family == 0 || c.family == 1 { return ReferenceResult { mean: exact_seq(a,b,cov).value, refused: false } }
+    if c.family == 0 || c.family == 1 { return reference_result(exact_seq(a,b,cov)) }
     let cc = node_leaf(c.r3.v, 2)
     let d = node_leaf(c.r4.v, 3)
     if c.family == 2 {
         let n = exact_joint(c.n,a,b,cc,d,cov)
-        return ReferenceResult { mean: n.value, refused: false }
+        return reference_result(n)
     }
-    if c.n_or_h == 0 { return ReferenceResult { mean: exact_seq(exact_seq(a,b,cov),cc,cov).value, refused: false } }
-    if c.n_or_h == 1 { return ReferenceResult { mean: exact_joint(2,exact_seq(a,b,cov),a,cc,d,cov).value, refused: false } }
-    if c.n_or_h == 2 { return ReferenceResult { mean: exact_seq(exact_joint(2,a,b,cc,d,cov),exact_joint(2,cc,d,a,b,cov),cov).value, refused: false } }
-    ReferenceResult { mean: exact_joint(3,exact_seq(a,b,cov),cc,d,a,cov).value, refused: false }
+    if c.n_or_h == 0 { return reference_result(exact_seq(exact_seq(a,b,cov),cc,cov)) }
+    if c.n_or_h == 1 { return reference_result(exact_joint(2,exact_seq(a,b,cov),a,cc,d,cov)) }
+    if c.n_or_h == 2 { return reference_result(exact_seq(exact_joint(2,a,b,cc,d,cov),exact_joint(2,cc,d,a,b,cov),cov)) }
+    reference_result(exact_joint(3,exact_seq(a,b,cov),cc,d,a,cov))
 }
 
 fn print_i(x: i64) with IO { print_int(x) }
@@ -642,6 +662,30 @@ fn reference_validation_code() -> i64 with Mut, Div, Panic {
         qd_near(reopened.axis0_value,one,tol) && qd_near(reopened.axis1_value,three,tol) &&
         qd_near(reopened.axis2_value,five,tol)
 
+    // The committed coefficient is distinct from reopened axes. For equal
+    // two-axis variances it is (1/2,1/2); for variances 1,4,9 it is
+    // (36/49,9/49,4/49), and each coefficient set sums to one.
+    let half = qd_div(one,qd_from_f64(2.0))
+    let joint_coeff_ok = qd_near(inner.committed.c0,half,tol) &&
+        qd_near(inner.committed.c1,half,tol) &&
+        qd_near(qd_add(inner.committed.c0,inner.committed.c1),one,tol) &&
+        qd_near(j123.committed.c0,qd_div(qd_from_f64(36.0),qd_from_f64(49.0)),tol) &&
+        qd_near(j123.committed.c1,qd_div(qd_from_f64(9.0),qd_from_f64(49.0)),tol) &&
+        qd_near(j123.committed.c2,qd_div(qd_from_f64(4.0),qd_from_f64(49.0)),tol) &&
+        qd_near(qd_add(qd_add(j123.committed.c0,j123.committed.c1),j123.committed.c2),one,tol)
+
+    // Two equal-variance joints over (1,3) and (5,7) commit to 2 and 6;
+    // their sequence is 4 with one quarter of each original coefficient.
+    let left_joint = exact_joint(2,node_leaf(one,0),node_leaf(three,1),node_leaf(five,2),node_leaf(z,3),equal)
+    let right_joint = exact_joint(2,node_leaf(five,2),node_leaf(qd_from_f64(7.0),3),node_leaf(z,0),node_leaf(z,1),equal)
+    let sequence_of_joints = exact_seq(left_joint,right_joint,equal)
+    let quarter = qd_div(one,qd_from_f64(4.0))
+    let sequence_of_joints_ok = qd_near(sequence_of_joints.value,qd_from_f64(4.0),tol) &&
+        qd_near(sequence_of_joints.committed.c0,quarter,tol) &&
+        qd_near(sequence_of_joints.committed.c1,quarter,tol) &&
+        qd_near(sequence_of_joints.committed.c2,quarter,tol) &&
+        qd_near(sequence_of_joints.committed.c3,quarter,tol)
+
     // A half-ulp perturbation of 1.0 changes the equal-weight mean of 1 and 3
     // by exactly 2^-54 in Qd128, rather than rounding back to the input.
     var pg = Gen { x: 912367 }
@@ -658,6 +702,8 @@ fn reference_validation_code() -> i64 with Mut, Div, Panic {
     if !joint3_ok { code = code + 8 }
     if !reopened_ok { code = code + 16 }
     if !perturb_ok { code = code + 32 }
+    if !joint_coeff_ok { code = code + 64 }
+    if !sequence_of_joints_ok { code = code + 128 }
     code
 }
 
@@ -689,6 +735,8 @@ fn main() -> i32 with IO, Mut, Div, Panic {
     var input_fail = 0
     var flag_fail = 0
     var family_a_status4 = 0
+    var reference_undefined = 0
+    var undefined_bound_fail = 0
     var id = 1
     var family = 0
     while family < 4 {
@@ -701,33 +749,57 @@ fn main() -> i32 with IO, Mut, Div, Panic {
             if str_eq(mode,"table") || str_eq(mode,"summary") {
                 let base_ref = exact_case(qd_case_from_case(c))
                 var effect = qd_zero()
+                var effect_undefined = false
                 var p = 0
                 while p < 8 {
                     let pc = qd_perturb_case(c,&!pg)
-                    let pm = exact_case(pc).mean
-                    let delta = qd_abs(qd_sub(pm,base_ref.mean))
-                    if qd_cmp(delta,effect) > 0 { effect = delta }
+                    if !base_ref.undefined {
+                        let pert_ref = exact_case(pc)
+                        if pert_ref.undefined { effect_undefined = true }
+                        else {
+                            let delta = qd_abs(qd_sub(pert_ref.mean,base_ref.mean))
+                            if qd_is_nan(delta) { effect_undefined = true }
+                            else if qd_cmp(delta,effect) > 0 { effect = delta }
+                        }
+                    }
                     p = p + 1
                 }
                 var err = qd_zero()
                 var solver_ok = true
                 var input_ok = true
                 var flag_ok = true
-                if lib.status == 0 {
+                let row_reference_undefined = base_ref.undefined || effect_undefined
+                if row_reference_undefined { reference_undefined = reference_undefined + 1 }
+                if row_reference_undefined && lib.status == 0 && lib.solver.is_bound { undefined_bound_fail = undefined_bound_fail + 1 }
+                if !row_reference_undefined && lib.status == 0 {
                     err = qd_abs(qd_sub(qd_from_f64(lib.cv.value),base_ref.mean))
                     let solver = qd_from_f64(lib.solver.value)
                     let input = qd_from_f64(lib.input.value)
-                    solver_ok = !lib.solver.is_bound || qd_cmp(err,solver) <= 0
-                    input_ok = !lib.input.is_bound || qd_cmp(effect,input) <= 0
                     let u = qd_from_f64(correlated_uncertainty(lib.cv))
-                    flag_ok = qd_cmp(err,qd_mul_f64(u,1.0e-6)) <= 0 || qd_cmp(qd_add(solver,input),qd_mul_f64(u,1.0e-6)) > 0
+                    if qd_is_nan(err) || qd_is_nan(effect) {
+                        solver_ok = false; input_ok = false; flag_ok = false
+                    } else {
+                        solver_ok = !lib.solver.is_bound || qd_cmp(err,solver) <= 0
+                        input_ok = !lib.input.is_bound || qd_cmp(effect,input) <= 0
+                        flag_ok = qd_cmp(err,qd_mul_f64(u,1.0e-6)) <= 0 || qd_cmp(qd_add(solver,input),qd_mul_f64(u,1.0e-6)) > 0
+                    }
+                } else if row_reference_undefined {
+                    let solver = qd_from_f64(lib.solver.value)
+                    let input = qd_from_f64(lib.input.value)
+                    let u = qd_from_f64(correlated_uncertainty(lib.cv))
+                    solver_ok = !lib.solver.is_bound
+                    input_ok = !lib.input.is_bound
+                    flag_ok = qd_cmp(qd_add(solver,input),qd_mul_f64(u,1.0e-6)) > 0
                 }
                 if !solver_ok { solver_fail = solver_fail + 1 }
                 if !input_ok { input_fail = input_fail + 1 }
                 if !flag_ok { flag_fail = flag_fail + 1 }
                 if family == 0 && lib.status == 4 { family_a_status4 = family_a_status4 + 1 }
                 if str_eq(mode,"table") {
-                    print_library_fields(id,c,lib); print(" "); print_f64_sci(qd_to_f64(err),15); print(" "); print_f64_sci(qd_to_f64(effect),15); print(" "); print_bool(solver_ok); print(" "); print_bool(input_ok); print(" "); print_bool(flag_ok); println("")
+                    print_library_fields(id,c,lib); print(" ")
+                    if row_reference_undefined { print("NA"); print(" "); print("NA") }
+                    else { print_f64_sci(qd_to_f64(err),15); print(" "); print_f64_sci(qd_to_f64(effect),15) }
+                    print(" "); print_bool(solver_ok); print(" "); print_bool(input_ok); print(" "); print_bool(flag_ok); println("")
                 }
             }
             total = total + 1; id = id + 1; k = k + 1
@@ -735,7 +807,7 @@ fn main() -> i32 with IO, Mut, Div, Panic {
         family = family + 1
     }
     if str_eq(mode,"summary") {
-        print("cases "); print_i(total); print(" solver_fail "); print_i(solver_fail); print(" input_fail "); print_i(input_fail); print(" flag_fail "); print_i(flag_fail); print(" family_a_status4 "); print_i(family_a_status4); println("")
+        print("cases "); print_i(total); print(" solver_fail "); print_i(solver_fail); print(" input_fail "); print_i(input_fail); print(" flag_fail "); print_i(flag_fail); print(" family_a_status4 "); print_i(family_a_status4); print(" reference_undefined "); print_i(reference_undefined); print(" undefined_bound_fail "); print_i(undefined_bound_fail); println("")
         println("qd_precision Qd128 four f64 components approximately 212 binary bits")
     }
     return 0

@@ -54,6 +54,32 @@ I predict the six checks will now pass and publication will proceed; the
 saved present `inputs.tsv` and `outputs.tsv` remain the byte-identical
 comparison targets.
 
+## Final reference correction before the next run
+
+The preserved table from job 57871 exposes one additional reference issue:
+id 1006 (family A) has a zero contrast, so the exact sequential weights are
+undefined and the old NaN comparison incorrectly set all verdicts to 1. The
+next instrument will detect NaN in every Qd128 component before verdicts,
+represent a zero-contrast reference as `NA`/`NA`, count it under
+`reference_undefined`, and apply the specified unbound-only solver/input rules
+and independent flag rule. I predict exactly one undefined row, id 1006, with
+`undefined_bound_fail 0`.
+
+The committed-joint correction changes only D rows with `h=2`, because those
+are the only cases that pass a joint into a sequence. A, B and C rows, and D
+rows with `h=0`, `h=1` or `h=3`, are predicted byte-identical to the
+corresponding rows of `table-rejected-57871.tsv`, except that the single
+undefined A row is intentionally changed from NaN fields to `NA`. All
+`inputs.tsv` and `outputs.tsv` rows are predicted byte-identical to their
+saved files.
+
+The new validation checks the committed coefficients of equal two-axis and
+1,4,9-variance three-axis joints, their unit sums, and a sequence of two
+equal-variance joints with closed-form mean 4 and quarter coefficients. With
+the old zero first weight, the two-axis committed vector would be `(0,1/2)`
+and the three-axis vector `(0,0,4/49)`; the two-joint sequence would be 5
+instead of 4. I predict those checks now pass with the corrected unit weight.
+
 ## Follow-up after corrected reference run
 
 Job 57840 passed all six self-tests and both byte-identity checks, but its
