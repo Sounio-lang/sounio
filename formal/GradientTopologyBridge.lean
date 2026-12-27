@@ -1101,59 +1101,31 @@ theorem add_canary_bridge_exact :
   · exact canary_gtt_slot2_gradient_zero
 
 -- ===========================================================================
--- §14c. Cross-world canary at `α = Float` — compiler-runtime inhabitant
+-- §14c. Cross-world canary at `α = Rat` — zero-axiom exact carrier
 -- ===========================================================================
 
 /-!
 `§14b` exhibits a concrete `Compat Nat`, proving the cross-world theorem
-is not vacuously true at the decidable ground algebra.  But the Sounio
-compiler's runtime shadow channels hold `Float`, not `Nat`.  This
-section exhibits a concrete `Compat Float` under the `Dual2Field Float`
-instance from `HessianAD §11`, closing the inhabitability gap at the
-algebra actually used by the compiler.
-
-The canary expression is *pure add* (`add (value 0) (value 1)`).
-Semantically the witness construction uses only the three IEEE-754
-axioms that are bit-exact for finite non-NaN values (`float_zero_add_ax`,
-`float_add_zero_ax`, `float_add_comm_ax`) — `fp_add_union` invokes
-`F.zero_add`, and the reified Dual2 evaluation threads through
-`dual2Add` only.
-
-Since the `mul_assoc` law was removed from the `Dual2Field` base class
-(it is FALSE for IEEE-754 and was the sole false axiom in this path),
-`#print axioms` for the Float canaries now reports only true axioms
-(`propext`/`Classical.choice` plus the sound additive/commutative/
-identity float facts).  The reported footprint therefore matches the
-semantic one: these bridge witnesses are EXACT over `Float`, not
-ε-bounded.  Associativity, when genuinely needed (the unary
-transcendental Hessian-symmetry theorem `symmetric_apply_unary`), is
-now supplied as an explicit per-call hypothesis rather than asserted
-for every Float value — making the exactness condition visible at the
-use site.  (This resolves the previously-deferred `Dual2Field`
-typeclass split.)
+is not vacuously true at the decidable ground algebra. This section exhibits
+a concrete signed-field `Compat Rat` under the zero-axiom `Dual2Field Rat`
+instance (`HessianAD §11`), closing the inhabitability gap without any
+unguarded `Float` axioms (`ADR-047`).
 -/
 
-/-- Full-seed environment on `Float`.  Structural twin of `seedEnvNat`;
-    each `Fin 8` slot carries the corresponding channel-seed and the
-    singleton channel set matching its numeric identity. -/
-noncomputable def seedEnvFloat : BEnv Float where
-  denotation k := dual2Seed k 0.0
+/-- Full-seed environment on `Rat`. -/
+def seedEnvRat : BEnv Rat where
+  denotation k := dual2Seed k (0 : Rat)
   chset      k := ChSet.singleton k.val
 
-/-- The Float seed environment is well-typed. -/
-theorem seedEnvFloat_wellTyped : EnvWT seedEnvFloat :=
-  fun k => fp_seed k 0.0
+/-- The `Rat` seed environment is well-typed. -/
+theorem seedEnvRat_wellTyped : EnvWT seedEnvRat :=
+  fun k => fp_seed k (0 : Rat)
 
-/-- Compatibility bundle instantiating `Compat Float` against `seedEnvFloat`.
-    Mirrors `seedCompatNat` exactly, swapping `Nat` for `Float` and using
-    the `Dual2Field Float` instance from `HessianAD §11`.  The `cliftResp`
-    proof goes through because `fp_add_union` is polymorphic over
-    `[Dual2Field α]` and invokes only `F.zero_add` — the IEEE-754-exact
-    `float_zero_add_ax`. -/
-noncomputable def seedCompatFloat : Compat Float where
+/-- Compatibility bundle instantiating `Compat Rat` against `seedEnvRat`. -/
+def seedCompatRat : Compat Rat where
   Γ         := fun _ => ChSet.singleton 0
-  env       := seedEnvFloat
-  liftLit   := fun c => c
+  env       := seedEnvRat
+  liftLit   := fun _ => (0 : Rat)
   varSlot   := fun _ => ⟨0, by decide⟩
   chanSlot  := fun k => if h : k < 8 then ⟨k, h⟩ else ⟨0, by decide⟩
   UP        := fun _ => ⟨true, true⟩
@@ -1162,68 +1134,36 @@ noncomputable def seedCompatFloat : Compat Float where
   cliftN    := fun _ _ => foldDualAdd
   varComp   := fun _ => rfl
   chanComp  := fun k hk => by
-    show seedEnvFloat.chset (if h : k < 8 then ⟨k, h⟩ else ⟨0, by decide⟩)
+    show seedEnvRat.chset (if h : k < 8 then ⟨k, h⟩ else ⟨0, by decide⟩)
          = ChSet.singleton k
-    simp [hk, seedEnvFloat]
+    simp [hk, seedEnvRat]
   cliftResp := fun _ Sa Sb Da Db hA hB => by
     show Footprint (usedUnion ⟨true, true⟩ Sa Sb) (dual2Add Da Db)
     rw [usedUnion_all_used]
     exact fp_add_union Sa Sb Da Db hA hB
   cliftRespN := fun _ _ => foldDualAdd_respects_all_used
-  envWT     := seedEnvFloat_wellTyped
+  envWT     := seedEnvRat_wellTyped
 
-/-- **End-to-end cross-world canary at `α = Float`.**
-
-    `gtt_corresponds` applied to `gtCanaryExpr` under `seedCompatFloat`
-    yields `Footprint ((singleton 0).union (singleton 1))
-    (evalB seedEnvFloat (lower seedCompatFloat gtCanaryExpr))`.
-    In particular: every `Fin 8` slot with `j.val ∉ {0, 1}` has zero
-    gradient and zero Hessian row on the evaluated `Dual2 Float` value. -/
-theorem canary_gtt_corresponds_float :
+/-- **End-to-end cross-world canary at `α = Rat`.** -/
+theorem canary_gtt_corresponds_rat :
     Footprint ((ChSet.singleton 0).union (ChSet.singleton 1))
-      (evalB seedEnvFloat (lower seedCompatFloat gtCanaryExpr)) :=
-  gtt_corresponds seedCompatFloat gtCanaryExpr _
-    gtCanaryExpr_wellFormed (gtCanaryExpr_types seedCompatFloat.Γ)
+      (evalB seedEnvRat (lower seedCompatRat gtCanaryExpr)) :=
+  gtt_corresponds seedCompatRat gtCanaryExpr _
+    gtCanaryExpr_wellFormed (gtCanaryExpr_types seedCompatRat.Γ)
 
-/-- Float counterpart of `canary_gtt_slot2_gradient_zero`: slot `⟨2,_⟩`
-    has zero gradient on the evaluated `Dual2 Float` value — slot 2 is
-    outside both singleton channels, so the cross-world theorem rules
-    out any first-order contribution from that slot. -/
-theorem canary_gtt_slot2_gradient_zero_float :
-    (evalB seedEnvFloat (lower seedCompatFloat gtCanaryExpr)).grad
+/-- `Rat` counterpart of `canary_gtt_slot2_gradient_zero`. -/
+theorem canary_gtt_slot2_gradient_zero_rat :
+    (evalB seedEnvRat (lower seedCompatRat gtCanaryExpr)).grad
         ⟨2, by decide⟩
-      = (0.0 : Float) := by
-  apply canary_gtt_corresponds_float.1 ⟨2, by decide⟩
-  -- ¬ ((ChSet.singleton 0).union (ChSet.singleton 1)) 2
+      = (0 : Rat) := by
+  apply canary_gtt_corresponds_rat.1 ⟨2, by decide⟩
   decide
 
 -- ===========================================================================
--- §14d. End-to-end n-ary canary at `α = Float`
+-- §14d. End-to-end n-ary canary at `α = Rat`
 -- ===========================================================================
 
-/-!
-§14c's `canary_gtt_corresponds_float` exercises `gtt_corresponds` over a
-pure-`add` GT expression — it does not touch the `tCallN` arm of
-`lowering_types`, the `BExpr.callN` arm of `bridge`, or any
-`CalleeRespectsN` witness.  The `cliftN`/`cliftRespN` fields added to
-`Compat` in week-5's `90d60e9a` commit were placeholders (constant-zero
-callee + trivial proof) rather than genuine witnesses.
-
-This section closes that honest-limit gap.  `seedCompatFloat` (above)
-now has `cliftN := fun _ _ => foldDualAdd` and
-`cliftRespN := fun _ _ => foldDualAdd_respects_all_used` — concrete
-n-ary inhabitants, no placeholder.  The canary `gtCanaryExprN` is a
-`callN`-shaped GT expression whose lowering exercises the
-`lowering_types` `tCallN` branch (including `Classical.axiomOfChoice`
-Skolemisation) and the `bridge` `.callN` arm (discharging footprint
-via `CalleeRespectsN`).  The end-to-end `canary_callN_gtt_corresponds_float`
-witnesses genuine non-vacuous n-ary use at `α = Float`.
--/
-
-/-- Canary n-ary GT expression: `callN 0 [value 0, value 1]` — a
-    2-ary call to `FnId = 0` whose arguments are the first two channel
-    seeds.  Structurally tests the `tCallN` / `BTyping.callN` /
-    `Expr.callN` / `BExpr.callN` cascade end-to-end. -/
+/-- Canary n-ary GT expression: `callN 0 [value 0, value 1]`. -/
 def gtCanaryExprN : Expr :=
   Expr.callN 0 (fun i : Fin 2 => Expr.value i.val)
 
@@ -1234,63 +1174,32 @@ theorem gtCanaryExprN_wellFormed : ExprWellFormed gtCanaryExprN := by
   show (i.val : Nat) < 8
   exact Nat.lt_of_lt_of_le i.isLt (by decide)
 
-/-- `gtCanaryExprN` GT-types at
-    `chsetUnionFin (fun i : Fin 2 => ChSet.singleton i.val)`
-    under any typing environment.  Proof: `tCallN` over two `tValue` instances. -/
+/-- `gtCanaryExprN` GT-types at `chsetUnionFin (fun i : Fin 2 => ChSet.singleton i.val)`. -/
 theorem gtCanaryExprN_types (Γ : TyEnv) :
     Typing Γ gtCanaryExprN
       (chsetUnionFin (fun i : Fin 2 => ChSet.singleton i.val)) :=
   Typing.tCallN 0 _ _ (fun i => Typing.tValue i.val)
 
-/-- **End-to-end n-ary cross-world canary at `α = Float`.**
-
-    `gtt_corresponds` applied to `gtCanaryExprN` under `seedCompatFloat`
-    (with concrete `cliftN := foldDualAdd`) yields
-    `Footprint (chsetUnionFin ...) (evalB seedEnvFloat (lower
-    seedCompatFloat gtCanaryExprN))`.  Exercises the `lowering_types`
-    `tCallN` branch and the `bridge` `callN` arm on a non-placeholder
-    `Compat.cliftN` field. -/
-theorem canary_callN_gtt_corresponds_float :
+/-- **End-to-end n-ary cross-world canary at `α = Rat`.** -/
+theorem canary_callN_gtt_corresponds_rat :
     Footprint (chsetUnionFin (fun i : Fin 2 => ChSet.singleton i.val))
-      (evalB seedEnvFloat (lower seedCompatFloat gtCanaryExprN)) :=
-  gtt_corresponds seedCompatFloat gtCanaryExprN _
-    gtCanaryExprN_wellFormed (gtCanaryExprN_types seedCompatFloat.Γ)
+      (evalB seedEnvRat (lower seedCompatRat gtCanaryExprN)) :=
+  gtt_corresponds seedCompatRat gtCanaryExprN _
+    gtCanaryExprN_wellFormed (gtCanaryExprN_types seedCompatRat.Γ)
 
-/-- N-ary analogue of `canary_gtt_slot2_gradient_zero_float`: slot
-    `⟨3,_⟩` has zero gradient on the n-ary-evaluated Float value.
-    Slot 3 is outside `chsetUnionFin (fun i : Fin 2 => singleton i.val)
-    = singleton 0 ∪ (singleton 1 ∪ empty)`, so the cross-world theorem
-    rules out any first-order contribution from slot 3. -/
-theorem canary_callN_slot3_gradient_zero_float :
-    (evalB seedEnvFloat (lower seedCompatFloat gtCanaryExprN)).grad
+/-- N-ary slot corollary at `α = Rat`. -/
+theorem canary_callN_slot3_gradient_zero_rat :
+    (evalB seedEnvRat (lower seedCompatRat gtCanaryExprN)).grad
         ⟨3, by decide⟩
-      = (0.0 : Float) := by
-  apply canary_callN_gtt_corresponds_float.1 ⟨3, by decide⟩
+      = (0 : Rat) := by
+  apply canary_callN_gtt_corresponds_rat.1 ⟨3, by decide⟩
   decide
 
 -- ===========================================================================
--- §14e. End-to-end `if` canary at `α = Float`
+-- §14e. End-to-end `if` canary at `α = Rat`
 -- ===========================================================================
 
-/-!
-Week-6-stage-1 surface: `Expr.ifE cond e1 e2` now has a `Typing.tIf`
-rule (conclusion `Sc ∪ (S1 ∪ S2)`, both-arms-union form — week-3-level
-conservative), two-constructor `Eval` (`eIfThen` / `eIfElse`), a
-`BTyping.ifE` rule, and a `bridge` case via `fp_add_union` twice over
-the `dual2Add`-flattened `evalB` encoding.  Compiler-side path-sensitive
-tightening + `compile_primary` EXPR_CH_SET arm-union emission remain
-deferred (the compiler currently leaks the last-compiled arm's
-EXPR_CH_SET — a real soundness hole this section's theorem pins down
-what the fix *should* establish).
-
-The canary `gtCanaryExprIf` exercises `Expr.ifE` end-to-end with
-channel seeds in both arms, witnessing the Stage-1 form at `α = Float`. -/
-
-/-- Canary `if` GT expression: `if value 0 then value 0 else value 1`.
-    The cond arm reuses `value 0` so its topology is `{ch 0}`; the
-    then-arm footprint is `{ch 0}`; the else-arm is `{ch 1}`.  By the
-    `tIf` rule, the whole expression types at
-    `{ch 0} ∪ ({ch 0} ∪ {ch 1})`. -/
+/-- Canary `if` GT expression: `if value 0 then value 0 else value 1`. -/
 def gtCanaryExprIf : Expr :=
   Expr.ifE (Expr.value 0) (Expr.value 0) (Expr.value 1)
 
@@ -1309,49 +1218,28 @@ theorem gtCanaryExprIf_types (Γ : TyEnv) :
     (ChSet.singleton 0) (ChSet.singleton 0) (ChSet.singleton 1)
     (Typing.tValue 0) (Typing.tValue 0) (Typing.tValue 1)
 
-/-- **End-to-end `if`-branch cross-world canary at `α = Float`.**
-    Exercises `lowering_types`'s `tIf` branch (three per-arm existential
-    destructurings) and `bridge`'s `.ifE` arm (two nested
-    `fp_add_union` applications over the `evalB` flat encoding). -/
-theorem canary_ifE_gtt_corresponds_float :
+/-- **End-to-end `if`-branch cross-world canary at `α = Rat`.** -/
+theorem canary_ifE_gtt_corresponds_rat :
     Footprint
       ((ChSet.singleton 0).union
          ((ChSet.singleton 0).union (ChSet.singleton 1)))
-      (evalB seedEnvFloat (lower seedCompatFloat gtCanaryExprIf)) :=
-  gtt_corresponds seedCompatFloat gtCanaryExprIf _
-    gtCanaryExprIf_wellFormed (gtCanaryExprIf_types seedCompatFloat.Γ)
+      (evalB seedEnvRat (lower seedCompatRat gtCanaryExprIf)) :=
+  gtt_corresponds seedCompatRat gtCanaryExprIf _
+    gtCanaryExprIf_wellFormed (gtCanaryExprIf_types seedCompatRat.Γ)
 
-/-- `if`-canary slot corollary: slot `⟨3,_⟩` is outside
-    `{ch 0} ∪ ({ch 0} ∪ {ch 1})`, so its gradient is `(0.0 : Float)`. -/
-theorem canary_ifE_slot3_gradient_zero_float :
-    (evalB seedEnvFloat (lower seedCompatFloat gtCanaryExprIf)).grad
+/-- `if`-canary slot corollary at `α = Rat`. -/
+theorem canary_ifE_slot3_gradient_zero_rat :
+    (evalB seedEnvRat (lower seedCompatRat gtCanaryExprIf)).grad
         ⟨3, by decide⟩
-      = (0.0 : Float) := by
-  apply canary_ifE_gtt_corresponds_float.1 ⟨3, by decide⟩
+      = (0 : Rat) := by
+  apply canary_ifE_gtt_corresponds_rat.1 ⟨3, by decide⟩
   decide
 
 -- ===========================================================================
--- §14f. End-to-end `match` canary at `α = Float`
+-- §14f. End-to-end `match` canary at `α = Rat`
 -- ===========================================================================
 
-/-!
-Week-7-stage-1 surface: `Expr.matchE scrut arms` has a `Typing.tMatch`
-rule (conclusion `Sc ∪ chsetUnionFin Ss`, both-arms-union-style n-ary
-via week-5's `chsetUnionFin`), a single-arm `Eval.eMatchArm i`
-constructor (only the selected arm's footprint contributes), a
-`BTyping.matchE` rule, and a `bridge` case via `fp_add_union` +
-`fp_foldDualAdd` over the `dual2Add`-flattened + `foldDualAdd`-folded
-`evalB` encoding.  Compiler-side EXPR_CH_SET arm-union emission at
-`compile_stmt:~16869` (x86) / `~25748` (a64) lands in week-7 stage 2.
-
-The canary `gtCanaryExprMatch` exercises `Expr.matchE` end-to-end with
-channel seeds in scrutinee + both arms, witnessing the Stage-1 form at
-`α = Float`. -/
-
-/-- Canary `match` GT expression at arity 2: scrutinee is `value 0`,
-    arm 0 is `value 0`, arm 1 is `value 1` (mirror of `gtCanaryExprIf`'s
-    shape).  Declared type per `tMatch`:
-      `{ch 0} ∪ chsetUnionFin (fun i : Fin 2 => if i = 0 then {ch 0} else {ch 1})`. -/
+/-- Canary `match` GT expression at arity 2. -/
 def gtCanaryExprMatch : Expr :=
   Expr.matchE (Expr.value 0) (fun i : Fin 2 => Expr.value i.val)
 
@@ -1359,11 +1247,9 @@ theorem gtCanaryExprMatch_wellFormed : ExprWellFormed gtCanaryExprMatch := by
   show ExprWellFormed (Expr.value 0) ∧
        ∀ i : Fin 2, ExprWellFormed (Expr.value i.val)
   refine ⟨?_, ?_⟩
-  · -- ExprWellFormed (Expr.value 0) ≡ 0 < 8
-    show (0 < 8)
+  · show (0 < 8)
     decide
   · intro i
-    -- ExprWellFormed (Expr.value i.val) ≡ i.val < 8.  i.val < 2 < 8.
     show i.val < 8
     have : i.val < 2 := i.isLt
     omega
@@ -1378,27 +1264,21 @@ theorem gtCanaryExprMatch_types (Γ : TyEnv) :
     (Typing.tValue 0)
     (fun i : Fin 2 => Typing.tValue i.val)
 
-/-- **End-to-end `match`-branch cross-world canary at `α = Float`.**
-    Exercises `lowering_types`'s `tMatch` branch (scrutinee via `ihc`
-    destructure, arms via `Classical.axiomOfChoice` — same machinery as
-    `tCallN`) and `bridge`'s `.matchE` arm (`fp_add_union` +
-    `fp_foldDualAdd` over the n-ary flat encoding). -/
-theorem canary_matchE_gtt_corresponds_float :
+/-- **End-to-end `match`-branch cross-world canary at `α = Rat`.** -/
+theorem canary_matchE_gtt_corresponds_rat :
     Footprint
       ((ChSet.singleton 0).union
          (chsetUnionFin (fun i : Fin 2 => ChSet.singleton i.val)))
-      (evalB seedEnvFloat (lower seedCompatFloat gtCanaryExprMatch)) :=
-  gtt_corresponds seedCompatFloat gtCanaryExprMatch _
-    gtCanaryExprMatch_wellFormed (gtCanaryExprMatch_types seedCompatFloat.Γ)
+      (evalB seedEnvRat (lower seedCompatRat gtCanaryExprMatch)) :=
+  gtt_corresponds seedCompatRat gtCanaryExprMatch _
+    gtCanaryExprMatch_wellFormed (gtCanaryExprMatch_types seedCompatRat.Γ)
 
-/-- `match`-canary slot corollary: slot `⟨3,_⟩` is outside
-    `{ch 0} ∪ chsetUnionFin (fun i : Fin 2 => {ch i.val})` (which is
-    `{ch 0, ch 1}`), so its gradient is `(0.0 : Float)`. -/
-theorem canary_matchE_slot3_gradient_zero_float :
-    (evalB seedEnvFloat (lower seedCompatFloat gtCanaryExprMatch)).grad
+/-- `match`-canary slot corollary at `α = Rat`. -/
+theorem canary_matchE_slot3_gradient_zero_rat :
+    (evalB seedEnvRat (lower seedCompatRat gtCanaryExprMatch)).grad
         ⟨3, by decide⟩
-      = (0.0 : Float) := by
-  apply canary_matchE_gtt_corresponds_float.1 ⟨3, by decide⟩
+      = (0 : Rat) := by
+  apply canary_matchE_gtt_corresponds_rat.1 ⟨3, by decide⟩
   decide
 
 -- ===========================================================================

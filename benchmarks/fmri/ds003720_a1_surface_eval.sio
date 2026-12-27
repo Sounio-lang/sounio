@@ -1,0 +1,124 @@
+// L11/A1 evaluation driver: one GIfTI functional file and its sidecar.
+// Usage: <bin> <func.gii> <sidecar.json> <first_seconds> <out.f64>
+//        <bin> annot <file.annot> <out.i64>
+// Prints one A1_* record per line; writes the aligned matrix (vertex-major f64, LE).
+
+use collections::numeric_buffer::{NumericBuffer, numeric_buffer_new, numeric_buffer_len, numeric_buffer_at, numeric_buffer_set, numeric_buffer_close}
+use collections::integer_buffer::{IntegerBuffer, integer_buffer_new, integer_buffer_len, integer_buffer_at, integer_buffer_close}
+use crypto::sha256::{SHA256State, sha256_init, sha256_update_byte, sha256_finalize}
+use fmri::tabular_ingest::{sha256_digest_to_hex, parse_f64_exact}
+use fmri::surface_io::{
+    GiftiFuncInfo, SurfaceTiming, SurfaceGridInfo, SurfaceCleanInfo, AnnotInfo,
+    gifti_parse_func, surface_timing_from_sidecar, surface_timing_tr, surface_timing_start,
+    surface_detrend_zscore, surface_align, annot_parse
+}
+
+unit s;
+unit Hz = 1 / s;
+
+fn field(name: string, v: i64) with IO { print(name); println(v) }
+
+fn low_byte(b: i64) -> i8 { let x = b & 255
+    if x > 127 { (x - 256) as i8 } else { x as i8 } }
+
+fn dump_f64(path: string, d: &NumericBuffer) -> i64 with IO, Mut, Panic, Div {
+    var buf: [i8; 65536] = [0; 65536]
+    var n: i64 = 0
+    var first = true
+    let total = numeric_buffer_len(d)
+    var i: i64 = 0
+    while i < total {
+        let b = f64_to_bits(numeric_buffer_at(d, i))
+        var k: i64 = 0
+        while k < 8 { buf[(n + k) as usize] = low_byte(b >> (k * 8)); k = k + 1 }
+        n = n + 8
+        i = i + 1
+        if n == 65536 || i == total {
+            let rc = if first { write_file(path, buf, n) } else { append_file(path, buf, n) }
+            if rc < 0 { return 0 - 1 }
+            first = false
+            n = 0
+        }
+    }
+    0
+}
+
+fn sha_f64(d: &NumericBuffer) -> string with Mut, Panic, Div {
+    var st = sha256_init()
+    let total = numeric_buffer_len(d)
+    var i: i64 = 0
+    while i < total {
+        let b = f64_to_bits(numeric_buffer_at(d, i))
+        var k: i64 = 0
+        while k < 8 { sha256_update_byte(&!st, (b >> (k * 8)) & 255); k = k + 1 }
+        i = i + 1
+    }
+    let dig = sha256_finalize(st)
+    sha256_digest_to_hex(&dig)
+}
+
+fn run_annot(path: string, out_path: string) -> i32 with IO, Alloc, Mut, Panic, Div {
+    let raw = read_file(path)
+    var labels = integer_buffer_new(0, 16777216)
+    let size: i64 = file_size(path)
+    let a = annot_parse(raw, size, &!labels)
+    field("A1_ANNOT_STATUS=", a.status)
+    field("A1_ANNOT_VERTICES=", a.n_vertices)
+    field("A1_ANNOT_ENTRIES=", a.n_entries)
+    field("A1_ANNOT_UNASSIGNED=", a.n_unassigned)
+    field("A1_ANNOT_AMBIGUOUS=", a.n_ambiguous)
+    var rc: i32 = 0
+    if a.status != 0 { rc = 2 } else {
+        var lab = numeric_buffer_new(a.n_vertices, 16777216)
+        var i: i64 = 0
+        while i < a.n_vertices { let _w = numeric_buffer_set(&!lab, i, integer_buffer_at(&labels, i) as f64); i = i + 1 }
+        if dump_f64(out_path, &lab) != 0 { rc = 3 }
+        numeric_buffer_close(lab)
+    }
+    integer_buffer_close(labels)
+    rc
+}
+
+fn run_func(gii: string, side: string, first_s: f64, out_path: string) -> i32 with IO, Alloc, Mut, Panic, Div {
+    var data = numeric_buffer_new(0, 268435456)
+    let g = gifti_parse_func(read_file(gii), &!data)
+    field("A1_GII_STATUS=", g.status)
+    field("A1_GII_VERTICES=", g.n_vertices)
+    field("A1_GII_SAMPLES=", g.n_samples)
+    field("A1_GII_FAILED_ARRAY=", g.failed_array)
+    field("A1_TIMESTEP_COUNT=", g.timestep_count)
+    print("A1_TIMESTEP_RAW="); print_f64(g.timestep_raw); print("\n")
+    let tm = surface_timing_from_sidecar(read_file(side))
+    field("A1_TIMING_STATUS=", tm.status)
+    print("A1_TR="); print_f64(tm.tr_seconds); print("\n")
+    print("A1_START="); print_f64(tm.start_seconds); print("\n")
+    var rc: i32 = 0
+    if g.status != 0 || tm.status != 0 { rc = 2 } else {
+        print("A1_RAW_SHA256="); print(sha_f64(&data)); print("\n")
+        let c = surface_detrend_zscore(&!data, g.n_vertices, g.n_samples)
+        field("A1_CLEAN_STATUS=", c.status)
+        field("A1_CONSTANT=", c.n_constant)
+        var grid = numeric_buffer_new(0, 268435456)
+        let rate: Hz = 1.0
+        let offset: s = 5.0
+        let first: s = first_s
+        let r = surface_align(&data, g.n_vertices, g.n_samples, &!grid,
+            surface_timing_tr(&tm), surface_timing_start(&tm), rate, offset, first)
+        field("A1_GRID_STATUS=", r.status)
+        field("A1_GRID_POINTS=", r.n_out)
+        if c.status != 0 || r.status != 0 { rc = 3 }
+        else if dump_f64(out_path, &grid) != 0 { rc = 4 }
+        numeric_buffer_close(grid)
+    }
+    numeric_buffer_close(data)
+    rc
+}
+
+fn main() -> i32 with IO, Alloc, Mut, Panic, Div {
+    if arg_count() == 3 {
+        if str_eq(get_arg(0), "annot") { return run_annot(get_arg(1), get_arg(2)) }
+    }
+    if arg_count() != 4 { println("usage: <func.gii> <sidecar.json> <first_s> <out.f64> | annot <file> <out>"); return 64 }
+    let f = get_arg(2)
+    run_func(get_arg(0), get_arg(1), parse_f64_exact(f, 0, str_len(f)), get_arg(3))
+}

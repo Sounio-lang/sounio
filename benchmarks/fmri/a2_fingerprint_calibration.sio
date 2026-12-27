@@ -1,0 +1,306 @@
+// L11/A2 calibration of fmri::fingerprint against known truth. Synthetic data only.
+//   <bin> se <replicates>      P3  standard error of Fisher z after E_D
+//   <bin> perm <replicates>    P5  size of the exact label permutation
+//   <bin> ceiling <units>      P6  noise ceiling against its true value
+//   <bin> boot <replicates>    P7  clip bootstrap SE against the sampling SD of I_diff
+
+use math::pure::{sqrt, abs}
+use collections::numeric_buffer::{NumericBuffer, numeric_buffer_new, numeric_buffer_len, numeric_buffer_at, numeric_buffer_set, numeric_buffer_close}
+use collections::integer_buffer::{IntegerBuffer, integer_buffer_new, integer_buffer_set, integer_buffer_close}
+use fmri::tabular_ingest::{parse_f64_exact}
+use fmri::fingerprint::{
+    fp_draw, fc_edge_count, repetition_residual, stack_put, fc_stack_row, fc_standard_error,
+    similarity_matrix, identifiability, identifiability_permutation, noise_ceiling, idiff_clip_bootstrap
+}
+
+fn noise(seed: i64, k: i64) -> f64 with Mut, Div {
+    var s: f64 = 0.0 - 6.0
+    var i: i64 = 0
+    while i < 12 {
+        s = s + (((fp_draw(seed, k * 12 + i) >> 11) & 9007199254740991) as f64) / 9007199254740992.0
+        i = i + 1
+    }
+    s
+}
+
+fn report(name: string, v: f64) with IO { print(name); print("="); print_f64(v); print("\n") }
+
+fn zeros(n: i64) -> NumericBuffer with Alloc, Mut, Panic, Div {
+    var b = numeric_buffer_new(n, n * 8)
+    var i: i64 = 0
+    while i < n {
+        let _w = numeric_buffer_set(&!b, i, 0.0)
+        i = i + 1
+    }
+    b
+}
+
+// Independent AR(1) units, stationary start, unit variance.
+fn ar_run(seed: i64, rho: f64, units: i64, n: i64, out: &!NumericBuffer) with Mut, Panic, Div {
+    let q = sqrt(1.0 - rho * rho)
+    var u: i64 = 0
+    while u < units {
+        var x = noise(seed, u * (n + 1))
+        var t: i64 = 0
+        while t < n {
+            x = rho * x + q * noise(seed, u * (n + 1) + t + 1)
+            let _w = numeric_buffer_set(out, u * n + t, x)
+            t = t + 1
+        }
+        u = u + 1
+    }
+}
+
+fn run_se(reps: i64) -> i32 with IO, Alloc, Mut, Panic, Div {
+    let units: i64 = 20
+    let ne = fc_edge_count(units)
+    let nh: i64 = 1740
+    let cap: i64 = 67108864
+    var rc: i32 = 0
+    var which: i64 = 0
+    while which < 3 {
+        let rho = if which == 0 { 0.0 } else if which == 1 { 0.6 } else { 0.9 }
+        var run = zeros(units * 595)
+        var part = numeric_buffer_new(0, cap)
+        var half = zeros(units * nh)
+        var fc = zeros(ne)
+        var se = numeric_buffer_new(0, cap)
+        var naive = numeric_buffer_new(0, cap)
+        var zz: f64 = 0.0
+        var sse: f64 = 0.0
+        var snaive: f64 = 0.0
+        var cover: f64 = 0.0
+        var r: i64 = 0
+        while r < reps {
+            var j: i64 = 0
+            while j < 3 {
+                ar_run(100000 * (which + 1) + r * 3 + j, rho, units, 595, &!run)
+                if repetition_residual(&run, units, 595, 4, 150, &!part) != 145 { rc = 2 }
+                if stack_put(&!half, 0, units, nh, j * 580, &part, 580) != 0 { rc = 2 }
+                j = j + 1
+            }
+            let i = fc_stack_row(&half, 0, units, nh, &!fc)
+            if i.status != 0 { rc = 2 }
+            if fc_standard_error(&half, units, nh, 145, 30, 4, &!se) != 0 { rc = 2 }
+            if fc_standard_error(&half, units, nh, 145, 30, 1, &!naive) != 0 { rc = 2 }
+            var e: i64 = 0
+            while e < ne {
+                let z = numeric_buffer_at(&fc, e)
+                zz = zz + z * z
+                sse = sse + numeric_buffer_at(&se, e)
+                snaive = snaive + numeric_buffer_at(&naive, e)
+                if abs(z) <= 1.959963984540054 * numeric_buffer_at(&se, e) { cover = cover + 1.0 }
+                e = e + 1
+            }
+            r = r + 1
+        }
+        let n = (reps * ne) as f64
+        let sd = sqrt(zz / n)
+        report("SE_RHO", rho)
+        report("SE_EMPIRICAL_SD", sd)
+        report("SE_STATED_OVER_SD", sse / n / sd)
+        report("SE_WITHOUT_REP_FACTOR_OVER_SD", snaive / n / sd)
+        report("SE_COVERAGE95", cover / n)
+        numeric_buffer_close(run)
+        numeric_buffer_close(part)
+        numeric_buffer_close(half)
+        numeric_buffer_close(fc)
+        numeric_buffer_close(se)
+        numeric_buffer_close(naive)
+        which = which + 1
+    }
+    rc
+}
+
+fn run_perm(reps: i64) -> i32 with IO, Alloc, Mut, Panic, Div {
+    let ne: i64 = 45
+    var fa = zeros(5 * ne)
+    var fb = zeros(5 * ne)
+    var sim = numeric_buffer_new(0, 1024)
+    var hits: i64 = 0
+    var floor_hits: i64 = 0
+    var rc: i32 = 0
+    var r: i64 = 0
+    while r < reps {
+        var k: i64 = 0
+        while k < 5 * ne {
+            // a shared pattern, no subject-specific part: labels are exchangeable
+            let common = noise(5000000 + r, k % ne)
+            let _a = numeric_buffer_set(&!fa, k, common + noise(6000000 + r, k))
+            let _b = numeric_buffer_set(&!fb, k, common + noise(7000000 + r, k))
+            k = k + 1
+        }
+        if similarity_matrix(&fa, &fb, 5, ne, &!sim) != 0 { rc = 2 }
+        let p = identifiability_permutation(&sim, 5)
+        if p.status != 0 || p.n_perm != 120 { rc = 2 }
+        if p.n_ge * 20 <= p.n_perm { hits = hits + 1 }
+        if p.n_ge == 1 { floor_hits = floor_hits + 1 }
+        r = r + 1
+    }
+    report("PERM_SIZE_AT_0.05", (hits as f64) / (reps as f64))
+    report("PERM_RATE_AT_FLOOR", (floor_hits as f64) / (reps as f64))
+    report("PERM_FLOOR", 1.0 / 120.0)
+    numeric_buffer_close(fa)
+    numeric_buffer_close(fb)
+    numeric_buffer_close(sim)
+    rc
+}
+
+fn median(b: &!NumericBuffer) -> f64 with Mut, Panic, Div {
+    let n = numeric_buffer_len(b)
+    // shell sort
+    var gap = n / 2
+    while gap > 0 {
+        var i = gap
+        while i < n {
+            let x = numeric_buffer_at(b, i)
+            var j = i
+            while j >= gap && numeric_buffer_at(b, j - gap) > x {
+                let y = numeric_buffer_at(b, j - gap)
+                let _w = numeric_buffer_set(b, j, y)
+                j = j - gap
+            }
+            let _w = numeric_buffer_set(b, j, x)
+            i = i + 1
+        }
+        gap = gap / 2
+    }
+    let lo = numeric_buffer_at(b, (n - 1) / 2)
+    let hi = numeric_buffer_at(b, n / 2)
+    0.5 * (lo + hi)
+}
+
+fn run_ceiling(units: i64) -> i32 with IO, Alloc, Mut, Panic, Div {
+    var rc: i32 = 0
+    var c: i64 = 0
+    while c < 4 {
+        let sp = if c == 0 { 0.0 } else if c == 1 { 0.1 } else if c == 2 { 0.3 } else { 1.0 }
+        var run = zeros(units * 595)
+        var out = numeric_buffer_new(0, 67108864)
+        ar_run(8000000 + c, 0.5, units, 595, &!run)
+        var u: i64 = 0
+        while u < units {
+            var t: i64 = 0
+            while t < 595 {
+                let y = numeric_buffer_at(&run, u * 595 + t) + sqrt(sp) * noise(9000000 + c, u * 150 + t % 150)
+                let _w = numeric_buffer_set(&!run, u * 595 + t, y)
+                t = t + 1
+            }
+            u = u + 1
+        }
+        let i = noise_ceiling(&run, units, 595, 4, 150, &!out)
+        if i.status != 0 { rc = 2 }
+        let truth = sqrt(sp / (sp + 0.25))
+        report("CEILING_SIGNAL_POWER", sp)
+        report("CEILING_TRUTH", truth)
+        report("CEILING_REFUSED", (i.n_refused as f64) / (units as f64))
+        report("CEILING_MEDIAN", median(&!out))
+        numeric_buffer_close(run)
+        numeric_buffer_close(out)
+        c = c + 1
+    }
+    rc
+}
+
+fn run_boot(reps: i64) -> i32 with IO, Alloc, Mut, Panic, Div {
+    let P: i64 = 12
+    let nh: i64 = 1740
+    let ne = fc_edge_count(P)
+    var rc: i32 = 0
+    var clip = integer_buffer_new(nh, 67108864)
+    var k: i64 = 0
+    while k < nh {
+        let within = k % 145
+        let _w = integer_buffer_set(&!clip, k, (k / 580) * 10 + within / 15)
+        k = k + 1
+    }
+    var which: i64 = 0
+    while which < 2 {
+        let own = if which == 0 { 0.3 } else { 0.8 }   // weight of the subject's own loadings
+        var run = zeros(P * 595)
+        var part = numeric_buffer_new(0, 67108864)
+        var a = zeros(5 * P * nh)
+        var b = zeros(5 * P * nh)
+        var m: f64 = 0.0
+        var m2: f64 = 0.0
+        var sse: f64 = 0.0
+        var sbias: f64 = 0.0
+        var r: i64 = 0
+        while r < reps {
+            var s: i64 = 0
+            while s < 5 {
+                var j: i64 = 0
+                while j < 6 {
+                    let seed = 20000000 + which * 10000000 + r * 30 + s * 6 + j
+                    var latent: [f64; 8] = [0.0; 8]
+                    var ar: [f64; 16] = [0.0; 16]
+                    var t: i64 = 0
+                    while t < 595 {
+                        var f: i64 = 0
+                        while f < 3 {
+                            latent[f as usize] = 0.6 * latent[f as usize] + 0.8 * noise(seed, t * 15 + f)
+                            f = f + 1
+                        }
+                        var u: i64 = 0
+                        while u < P {
+                            ar[u as usize] = 0.6 * ar[u as usize] + 0.8 * noise(seed, t * 15 + 3 + u)
+                            var y = ar[u as usize] + noise(40000000 + r * 6 + j, (t % 150) * P + u)
+                            f = 0
+                            while f < 3 {
+                                y = y + 0.6 * (noise(11, u * 3 + f) + own * noise(21 + s, u * 3 + f)) * latent[f as usize]
+                                f = f + 1
+                            }
+                            let _w = numeric_buffer_set(&!run, u * 595 + t, y)
+                            u = u + 1
+                        }
+                        t = t + 1
+                    }
+                    if repetition_residual(&run, P, 595, 4, 150, &!part) != 145 { rc = 2 }
+                    let st = if j < 3 { stack_put(&!a, s, P, nh, j * 580, &part, 580) } else { stack_put(&!b, s, P, nh, (j - 3) * 580, &part, 580) }
+                    if st != 0 { rc = 2 }
+                    j = j + 1
+                }
+                s = s + 1
+            }
+            let bt = idiff_clip_bootstrap(&a, &clip, &b, &clip, 5, P, 30, 200, 50000000 + r)
+            if bt.status != 0 { rc = 2 }
+            let d = bt.estimate - m
+            m = m + d / ((r + 1) as f64)
+            m2 = m2 + d * (bt.estimate - m)
+            sse = sse + bt.se
+            sbias = sbias + (bt.mean - bt.estimate)
+            r = r + 1
+        }
+        let sd = sqrt(m2 / ((reps - 1) as f64))
+        report("BOOT_OWN_WEIGHT", own)
+        report("BOOT_IDIFF_MEAN", m)
+        report("BOOT_SAMPLING_SD", sd)
+        report("BOOT_SE_OVER_SD", sse / (reps as f64) / sd)
+        report("BOOT_BIAS_OVER_SD", sbias / (reps as f64) / sd)
+        numeric_buffer_close(run)
+        numeric_buffer_close(part)
+        numeric_buffer_close(a)
+        numeric_buffer_close(b)
+        which = which + 1
+    }
+    integer_buffer_close(clip)
+    rc
+}
+
+fn main() -> i32 with IO, Alloc, Mut, Panic, Div {
+    if arg_count() != 2 {
+        println("usage: se|perm|ceiling|boot <n>")
+        return 64
+    }
+    let mode = get_arg(0)
+    let text = get_arg(1)
+    let n = parse_f64_exact(text, 0, str_len(text)) as i64
+    if n < 2 { return 64 }
+    var rc: i32 = 64
+    if str_eq(mode, "se") { rc = run_se(n) }
+    else if str_eq(mode, "perm") { rc = run_perm(n) }
+    else if str_eq(mode, "ceiling") { rc = run_ceiling(n) }
+    else if str_eq(mode, "boot") { rc = run_boot(n) }
+    if rc == 0 { println("A2_CALIBRATION_OK") }
+    rc
+}

@@ -39,8 +39,9 @@ def cd_dim (n : CDLevel) : Nat := 2 ^ n
 -- We define: a level n is a normed division algebra (NDA) iff n < 4.
 def is_nda (n : CDLevel) : Prop := n < 4
 
--- Hurwitz theorem as axiom:
-axiom hurwitz_nda_iff_lt4 : ∀ n : CDLevel, is_nda n ↔ n < 4
+-- Constructive equivalence (Hurwitz boundary definition):
+theorem hurwitz_nda_iff_lt4 : ∀ n : CDLevel, is_nda n ↔ n < 4 :=
+  fun _ => Iff.rfl
 
 -- Immediate consequence: level 4 (sedenions) is NOT an NDA.
 theorem sedenions_not_nda : ¬ is_nda 4 := by

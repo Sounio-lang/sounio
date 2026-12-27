@@ -343,13 +343,13 @@ theorem ex6_prio_tie : prio ex6Conf ex6Id 5 (1 : Fin 6) < prio ex6Conf ex6Id 5 (
 
 /-- The fold keeps m3 and m0 (the tie winner) and m5. -/
 theorem ex6_repair : repair ex6C [] ex6Ms = [5, 0, 3] := by
-  native_decide
+  decide
 
 /-- The tie-broken greedy drops m1 (loses the tie to m0 by higher id),
     m2 (0.30 < 0.50) and m4 (0.80 < 0.95). -/
 theorem ex6_greedyDrop :
     greedyDrop ex6C (prio ex6Conf ex6Id 5) [] ex6Pairs = [4, 2, 1] := by
-  native_decide
+  decide
 
 /-- **Instance of the tie-broken equivalence**, obtained by instantiating the
     general theorem; every hypothesis is discharged by `decide`. Note that
@@ -372,7 +372,7 @@ theorem ex6_repair_iff_greedy_ties :
 theorem ex6_repair_iff_greedy_check :
     ∀ m : Fin 6, m ∈ repair ex6C [] ex6Ms ↔
       (m ∈ ex6Ms ∧ m ∉ greedyDrop ex6C (prio ex6Conf ex6Id 5) [] ex6Pairs) := by
-  native_decide
+  decide
 
 /-- Determinism on the instance: two runs of the tie-broken greedy agree. -/
 theorem ex6_two_runs_agree :

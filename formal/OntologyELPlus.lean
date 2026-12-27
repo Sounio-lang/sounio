@@ -559,29 +559,29 @@ theorem check_project : project snomedTBox =
     [ .sub 4 0, .sub 0 1, .sub 2 3, .disj 1 5, .sub 7 1, .sub 7 5, .sub 6 0 ] := rfl
 
 /-- Boolean closure: Pneumonia ⊑* Disorder is computed. -/
-theorem check_subBP_4_1 : subBP snomedTBox 4 1 = true := by native_decide
+theorem check_subBP_4_1 : subBP snomedTBox 4 1 = true := by decide
 
 /-- Boolean closure: DrugInducedDisorder ⊑* Drug is computed. -/
-theorem check_subBP_7_5 : subBP snomedTBox 7 5 = true := by native_decide
+theorem check_subBP_7_5 : subBP snomedTBox 7 5 = true := by decide
 
 /-- Boolean closure: InflammatoryLesion ⊑* Disorder (two hops). -/
-theorem check_subBP_6_1 : subBP snomedTBox 6 1 = true := by native_decide
+theorem check_subBP_6_1 : subBP snomedTBox 6 1 = true := by decide
 
 /-- Boolean closure: Organ is NOT subsumed by Disorder — the ∃DirectSite
     axiom and the role inclusion contribute nothing to the atomic shadow. -/
-theorem check_subBP_3_1 : subBP snomedTBox 3 1 = false := by native_decide
+theorem check_subBP_3_1 : subBP snomedTBox 3 1 = false := by decide
 
 /-- Boolean oracle: the incoherent drug-induced disorder self-conflicts. -/
-theorem check_conflictBP_7_7 : conflictBP snomedTBox 7 7 = true := by native_decide
+theorem check_conflictBP_7_7 : conflictBP snomedTBox 7 7 = true := by decide
 
 /-- Boolean oracle: pneumonia vs drug conflict is computed. -/
-theorem check_conflictBP_4_5 : conflictBP snomedTBox 4 5 = true := by native_decide
+theorem check_conflictBP_4_5 : conflictBP snomedTBox 4 5 = true := by decide
 
 /-- Boolean oracle: symmetry spot-check. -/
-theorem check_conflictBP_5_4 : conflictBP snomedTBox 5 4 = true := by native_decide
+theorem check_conflictBP_5_4 : conflictBP snomedTBox 5 4 = true := by decide
 
 /-- Boolean oracle: Lung and Drug do not conflict. -/
-theorem check_conflictBP_2_5 : conflictBP snomedTBox 2 5 = false := by native_decide
+theorem check_conflictBP_2_5 : conflictBP snomedTBox 2 5 = false := by decide
 
 /-- The computed Pneumonia ⊑* Disorder, re-derived through `subBP_sound`:
     boolean engine and constructor derivation agree. -/

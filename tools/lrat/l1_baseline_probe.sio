@@ -1,0 +1,187 @@
+//! tools/lrat/l1_baseline_probe.sio
+//!
+//! L1 probe: attempts to load a DIMACS CNF into unmodified stdlib/theorem/lrat.sio
+//! (LRAT_MAX_CLAUSES=128, LRAT_MAX_LITS=1024, LRAT_MAX_VARS=256, max_len=4)
+//! and records the exact capacity failure site.
+
+use theorem::lrat::*
+
+let SYS_READ: i64 = 0
+let SYS_OPEN: i64 = 2
+let SYS_CLOSE: i64 = 3
+
+var IO_BUF: [u8; 65536] = [0; 65536]
+var CUR_CLAUSE: [i64; 16] = [0; 16]
+
+fn is_ws(b: i64) -> i64 {
+    if b == 32 { return 1 }
+    if b == 9 { return 1 }
+    if b == 13 { return 1 }
+    if b == 10 { return 1 }
+    return 0
+}
+
+fn is_digit(b: i64) -> i64 {
+    if b >= 48 {
+        if b <= 57 { return 1 }
+    }
+    return 0
+}
+
+fn main() -> i64 with IO, Mut, Panic {
+    if arg_count() < 1 {
+        print("usage: l1_baseline_probe <cnf>\n")
+        return 2
+    }
+    let path = get_arg(0)
+    let fd = syscall6(SYS_OPEN, path, 0, 0, 0, 0, 0)
+    if fd < 0 {
+        print("ERROR: failed to open CNF\n")
+        return 2
+    }
+
+    lrat_reset()
+
+    var line_start: i64 = 1
+    var in_comment: i64 = 0
+    var in_header: i64 = 0
+    var header_seen: i64 = 0
+    var in_tok: i64 = 0
+    var tok_neg: i64 = 0
+    var tok_mag: i64 = 0
+
+    var clause_id: i64 = 0
+    var cur_len: i64 = 0
+    var total_lits_seen: i64 = 0
+    var max_var_seen: i64 = 0
+
+    var failed: i64 = 0
+    var fail_clause_id: i64 = 0
+    var fail_clause_len: i64 = 0
+    var fail_stored_count: i64 = 0
+    var fail_total_lits: i64 = 0
+    var fail_max_var: i64 = 0
+    var fail_reason: i64 = 0 // 1=len>4, 2=add_clause4_capacity, 3=var>=256
+
+    while true {
+        let n = syscall6(SYS_READ, fd, &!IO_BUF, 65536, 0, 0, 0)
+        if n <= 0 { break }
+        var i: i64 = 0
+        while i < n {
+            let b = (IO_BUF[i as usize] as i64) & 255
+            if in_comment == 1 {
+                if b == 10 { in_comment = 0; line_start = 1 }
+            } else {
+                if in_header == 1 {
+                    if b == 10 { in_header = 0; header_seen = 1; line_start = 1 }
+                } else {
+                    if in_tok == 1 {
+                        if is_digit(b) == 1 {
+                            tok_mag = tok_mag * 10 + (b - 48)
+                        } else {
+                            if is_ws(b) == 1 {
+                                in_tok = 0
+                                let val = if tok_neg == 1 { 0 - tok_mag } else { tok_mag }
+                                if val == 0 {
+                                    clause_id = clause_id + 1
+                                    if failed == 0 {
+                                        if cur_len > 4 {
+                                            failed = 1
+                                            fail_reason = 1
+                                            fail_clause_id = clause_id
+                                            fail_clause_len = cur_len
+                                            fail_stored_count = lrat_clause_count()
+                                            fail_total_lits = total_lits_seen
+                                            fail_max_var = max_var_seen
+                                        } else {
+                                            let ok = lrat_add_clause4(
+                                                clause_id,
+                                                CUR_CLAUSE[0], CUR_CLAUSE[1],
+                                                CUR_CLAUSE[2], CUR_CLAUSE[3],
+                                                cur_len)
+                                            if ok == 0 {
+                                                failed = 1
+                                                fail_reason = 2
+                                                fail_clause_id = clause_id
+                                                fail_clause_len = cur_len
+                                                fail_stored_count = lrat_clause_count()
+                                                fail_total_lits = total_lits_seen
+                                                fail_max_var = max_var_seen
+                                            }
+                                        }
+                                    }
+                                    cur_len = 0
+                                } else {
+                                    if tok_mag > max_var_seen { max_var_seen = tok_mag }
+                                    if tok_mag >= 256 {
+                                        if failed == 0 {
+                                            failed = 1
+                                            fail_reason = 3
+                                            fail_clause_id = clause_id + 1
+                                            fail_clause_len = cur_len + 1
+                                            fail_stored_count = lrat_clause_count()
+                                            fail_total_lits = total_lits_seen
+                                            fail_max_var = max_var_seen
+                                        }
+                                    }
+                                    if cur_len < 16 {
+                                        CUR_CLAUSE[cur_len as usize] = val
+                                    }
+                                    cur_len = cur_len + 1
+                                    total_lits_seen = total_lits_seen + 1
+                                }
+                            }
+                            line_start = if b == 10 { 1 } else { 0 }
+                        }
+                    } else {
+                        if is_ws(b) == 1 {
+                            line_start = if b == 10 { 1 } else { 0 }
+                        } else {
+                            if line_start == 1 {
+                                if b == 99 { in_comment = 1; line_start = 0 }
+                                else {
+                                    if b == 112 { in_header = 1; line_start = 0 }
+                                    else {
+                                        if header_seen == 1 {
+                                            if b == 45 { in_tok = 1; tok_neg = 1; tok_mag = 0 }
+                                            else {
+                                                if is_digit(b) == 1 { in_tok = 1; tok_neg = 0; tok_mag = b - 48 }
+                                            }
+                                        }
+                                        line_start = 0
+                                    }
+                                }
+                            } else {
+                                if header_seen == 1 {
+                                    if b == 45 { in_tok = 1; tok_neg = 1; tok_mag = 0 }
+                                    else {
+                                        if is_digit(b) == 1 { in_tok = 1; tok_neg = 0; tok_mag = b - 48 }
+                                    }
+                                }
+                                line_start = 0
+                            }
+                        }
+                    }
+                }
+            }
+            i = i + 1
+        }
+    }
+    syscall6(SYS_CLOSE, fd, 0, 0, 0, 0, 0)
+
+    if failed == 1 {
+        print("L1_CAPACITY_FAILURE\n")
+        print("reason_code="); print_int(fail_reason); print("\n")
+        print("failed_at_clause_id="); print_int(fail_clause_id); print("\n")
+        print("failed_clause_len="); print_int(fail_clause_len); print("\n")
+        print("stored_clauses_before_fail="); print_int(fail_stored_count); print("\n")
+        print("total_lits_before_fail="); print_int(fail_total_lits); print("\n")
+        print("max_var_seen="); print_int(fail_max_var); print("\n")
+        print("cnf_total_clauses="); print_int(clause_id); print("\n")
+        print("cnf_total_lits="); print_int(total_lits_seen); print("\n")
+        return 1
+    }
+
+    print("L1_UNEXPECTED_FIT\n")
+    return 0
+}

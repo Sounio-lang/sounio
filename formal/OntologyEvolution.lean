@@ -136,16 +136,16 @@ def exEdits : List (Fin 6) := [1, 2, 3, 4, 5]
 
 /-- The incoherent edit (axiom 4) is rejected against the version {3,2,1}. -/
 theorem ex_edit4_rejected : applyEdit exC [3, 2, 1] 4 = [3, 2, 1] := by
-  native_decide
+  decide
 
 /-- The subsequent edit (axiom 5) is accepted. -/
 theorem ex_edit5_accepted : applyEdit exC [3, 2, 1] 5 = [5, 3, 2, 1] := by
-  native_decide
+  decide
 
 /-- The final version contains exactly {1, 2, 3, 5} — axiom 4 was rejected
     along the way. -/
 theorem ex_evolve : evolve exC [] exEdits = [5, 3, 2, 1] := by
-  native_decide
+  decide
 
 /-- Every recorded version of the example chain is consistent (via the
     general invariant, not by enumeration). -/

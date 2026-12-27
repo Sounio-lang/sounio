@@ -6,12 +6,37 @@ category: "compiler"
 topic_id: "website.docs.compiler.effect-system"
 authority: "dual"
 audience: "contributors"
-last_validated: "2026-12-07"
+last_validated: "2026-12-14"
 validated_by: "compiler-sources"
 source_of_truth: "docs/governance/topic-registry.v1.json#website.docs.compiler.effect-system"
 ---
 
+import EffectCheckerAlgebraicAnswer from '../../../../components/docs/EffectCheckerAlgebraicAnswer.astro';
+
 The [effect system overview](/learn/effects/) is the user-facing contract: a named function declares `with`, and a caller that omits a callee's effect is rejected. This page is the contributor map of the checker that enforces that contract, and of what handlers do today.
+
+## Does Sounio have algebraic effects?
+
+<EffectCheckerAlgebraicAnswer />
+
+Declared effects are the checked part: `with` in a signature, and E035 when a caller omits a callee's effect. The handler part is a deliberately small subset of what the research languages below offer. The table lists what each project's own documentation says; the Sounio row cites files in the repository.
+
+| Language | Effects in types | Handlers | Resumption | Source |
+| --- | --- | --- | --- | --- |
+| Koka | Yes. "Koka infers and tracks the effect of every function in its type", with row-polymorphic effect types. | Yes: "effect types and handlers". | A handler can resume more than once (the book has a section "Resuming more than once"). | [readme](https://github.com/koka-lang/koka/blob/master/readme.md), [book](https://koka-lang.github.io/koka/doc/book.html) |
+| OCaml 5 | No static tracking. The manual says "effect handlers in OCaml do not provide effect safety": the compiler does not check that performed effects are handled. | Yes, deep handlers. | One-shot: a continuation "must be resumed ... exactly once". "OCaml does not support multi-shot continuations." | [manual, effects chapter](https://ocaml.org/manual/5.3/effects.html) |
+| Effekt | Yes. A handled body has the type `Unit / {}`, meaning no effect is left. | Yes, `try { ... } with ...` handlers. | `resume` can be called more than once; the exhaustive-search example calls `resume(true)` and `resume(false)`. | [effect handlers](https://effekt-lang.org/docs/concepts/effect-handlers) |
+| Unison | Yes. Abilities appear in function types, for example `{Store a}`. | Yes, ability handlers match on ability constructors. | "A handler can choose to call the continuation or not, or to call it multiple times." | [abilities and ability handlers](https://www.unison-lang.org/docs/language-reference/abilities-and-ability-handlers/) |
+| Eff | Not stated on the cited page. | Yes: "a functional programming language based on algebraic effect handlers". | Not stated on the cited page. | [eff-lang.org](https://www.eff-lang.org/) |
+| Sounio | Yes, on both engines: `with` names the effects, and a missing one is E035. A signature holds at most 8 distinct effects on Madaros; a 9th is E246. User effects are declared with `effect`. | Yes, on Madaros only: `handle<E> { body } with { on op() -> ... return(x) -> x }`, deep handlers, with `perform E.op(args)` in the handled body. The lean_single fallback engine reports E200 on `handle`. | Linear one-shot: `resume` at most once on every path through a clause. Zero uses are allowed and tear the body down. A second use is E294; `resume` outside an `on` clause is E293. No multi-shot. | [S07 effect handlers](https://github.com/Sounio-lang/sounio/blob/main/docs/spec/S07_EFFECT_HANDLERS.md), [S06 effect rows](https://github.com/Sounio-lang/sounio/blob/main/docs/spec/S06_EFFECTS_ROWS.md), tests below |
+
+What Sounio does not have: multi-shot continuations, shallow handlers, and row-polymorphic effects (`TyEffectVar` and `TyEffectRow` exist and nothing calls their constructors, see below). The handler subset fails closed at compile time. Handled values and operation results are scalar integers; `f64` and `string` bodies are E299. A `perform` must sit in the handled body of the same function, and a `perform` inside a called function is refused when the compiler lowers it. A clause does not capture locals. A handle takes at most 5 perform arguments and 12 clauses and nests at most 8 deep (E299). A missing clause for a performed operation is E295, and an unknown effect name is E290. The status note in [S07](https://github.com/Sounio-lang/sounio/blob/main/docs/spec/S07_EFFECT_HANDLERS.md) lists the same limits.
+
+The compiler tests behind the Sounio row, all under `tests/` in the repository:
+
+- Run-pass: [fx1_install](https://github.com/Sounio-lang/sounio/blob/main/tests/run-pass/fx1_install.sio), [fx4_resume](https://github.com/Sounio-lang/sounio/blob/main/tests/run-pass/fx4_resume.sio) (resume once; prints 11), [fx5_zero_resume](https://github.com/Sounio-lang/sounio/blob/main/tests/run-pass/fx5_zero_resume.sio), [fx9_nesting](https://github.com/Sounio-lang/sounio/blob/main/tests/run-pass/fx9_nesting.sio), [handler_discharge](https://github.com/Sounio-lang/sounio/blob/main/tests/run-pass/handler_discharge.sio).
+- Refused at compile time: [fx7_double_resume](https://github.com/Sounio-lang/sounio/blob/main/tests/compile-fail/fx7_double_resume.sio) (E294), [fx8_missing_clause](https://github.com/Sounio-lang/sounio/blob/main/tests/compile-fail/fx8_missing_clause.sio) (E295), [fx8_unknown_effect](https://github.com/Sounio-lang/sounio/blob/main/tests/compile-fail/fx8_unknown_effect.sio) (E290), [fx14_float_body](https://github.com/Sounio-lang/sounio/blob/main/tests/compile-fail/fx14_float_body.sio) and [fx17_depth9](https://github.com/Sounio-lang/sounio/blob/main/tests/compile-fail/fx17_depth9.sio) (E299).
+- Declared effects: [io_effect_not_declared](https://github.com/Sounio-lang/sounio/blob/main/tests/compile-fail/io_effect_not_declared.sio) and [user_effect_missing_in_caller_madaros](https://github.com/Sounio-lang/sounio/blob/main/tests/compile-fail/user_effect_missing_in_caller_madaros.sio) (E035), [user_effect_declared_madaros](https://github.com/Sounio-lang/sounio/blob/main/tests/run-pass/user_effect_declared_madaros.sio) (runs).
 
 ## What the checker runs
 
@@ -21,13 +46,13 @@ Named functions are not inferred by default. A missing `with` is E035. Closure b
 
 lean_single is the other engine. It stores a bitmask in `FN_EFFECTS` (`self-hosted/compiler/lean_single.sio`) and checks calls with `bitset_is_subset`. The eight-slot ceiling is Madaros. lean_single accepts nine. Both engines emit E035 when the callee's effect is not in the caller.
 
-## What is parsed and not implemented
+## Declared effects and handlers in the checker
 
-`effect` items are parsed in `self-hosted/parser/items.sio`. A semicolon after an operation is optional: the item parser skips a semicolon or a newline before the next operation. The collector Madaros runs, `checker_collect_item_inplace`, has no arm for an effect item, so the declaration is not registered. See EFF-021 in `docs/spec/2026-10/03-evidence.tsv`.
+`effect` items are parsed in `self-hosted/parser/items.sio`. A semicolon after an operation is optional: the item parser skips a semicolon or a newline before the next operation. The collector Madaros runs, `checker_collect_item_inplace`, has an arm for an effect item that calls `checker_collect_effect_def_inplace`, so a declared effect is registered. The pair `tests/run-pass/user_effect_declared_madaros.sio` and `tests/compile-fail/user_effect_missing_in_caller_madaros.sio` is the witness. EFF-021 in `docs/spec/2026-10/03-evidence.tsv` records the earlier state, before that arm existed.
 
-`handle` is parsed in `self-hosted/parser/exprs.sio` (`parse_handle_expr`). `self-hosted/ir/lower.sio` treats `ExprHandle` as unsupported control flow. Madaros fails the check with "expression kind was not checked in place". lean_single reports E200. There is no handler backend.
+`handle`, `perform` and `resume` are parsed in `self-hosted/parser/exprs.sio` (`parse_handle_expr`, `parse_perform_expr`, `parse_resume_expr`). Madaros checks them in `check_handle_expr` in `self-hosted/check/check.sio`, which reports exhaustiveness and one-shot linearity (E290 to E299). `lower_handle_expr_ref` in `self-hosted/ir/lower.sio` lowers a handler to calls of the `__sounio_fx_*` builtins, which `self-hosted/native/codegen_x86_linux.sio` implements. The ruling is in `docs/spec/S07_EFFECT_HANDLERS.md`, section 7.4: deep handlers with linear one-shot continuations. Sections 7.1 to 7.3 of that file predate the implementation. lean_single does not implement `handle`; it reports E200.
 
-`TyEffectVar` and `TyEffectRow` exist in `self-hosted/check/types.sio`. Nothing calls `ty_effect_var` or `ty_effect_row`. `self-hosted/check/effects_row.sio` is not imported by the checker that runs. `self-hosted/effects/` has no `use effects::` importer under `self-hosted/`.
+`TyEffectVar` and `TyEffectRow` exist in `self-hosted/check/types.sio`. Nothing calls `ty_effect_var` or `ty_effect_row`. `self-hosted/check/effects_row.sio` is not imported by the checker that runs. `self-hosted/effects/` has no `use effects::` importer under `self-hosted/`, so it is not part of the compiler that runs.
 
 ## Where to read next
 

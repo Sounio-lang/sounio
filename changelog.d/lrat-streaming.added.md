@@ -1,0 +1,1 @@
+`theorem::lrat_streaming` checks an ASCII LRAT proof against a DIMACS CNF as two byte streams, with growable clause storage, RUP and RAT steps, and clause deletion. It answers VERIFIED, REFUTED with the step and reason, or MALFORMED. The fixed-array `theorem::lrat` stops at 128 clauses and is unchanged.

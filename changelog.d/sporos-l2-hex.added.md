@@ -1,0 +1,1 @@
+Bootstrap contributors can now use hexadecimal i64 literals in L2 with 0x or 0X, either case for digits A through F, and underscores between digits. The compiler applies the same signed magnitude limits as for decimal literals.

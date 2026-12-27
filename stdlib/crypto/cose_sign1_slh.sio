@@ -1,0 +1,235 @@
+//! stdlib/crypto/cose_sign1_slh.sio — COSE_Sign1 with SLH-DSA-SHA2-128s, VERIFY-ONLY
+//!
+//! A composition of crypto::cbor (strict deterministic CBOR + Sig_structure
+//! encoder) and crypto::slh_dsa_sha2_128s (FIPS 205 verification), both used
+//! unmodified, plus one fixed profile. No key generation, no signing.
+//!
+//! Algorithm identifier -51 and the pure mode with a zero-length context string:
+//! draft-ietf-cose-sphincs-plus-11, Sections 3 and 5 (RFC 9052 for the envelope).
+//!
+//! PROFILE — accepted exactly, everything else refused:
+//!   COSE_Sign1 = #6.18([protected, {}, payload: bstr, signature: bstr .size 7856])
+//!   protected  = bstr .cbor { 1: -51, 4: kid }       (exactly these two keys)
+//!   kid        = SHA-256(PK.seed || PK.root)[0..16]
+//!   object     <= 69,632 bytes; external_aad <= 69,632 bytes (caller-supplied)
+//!   payload is carried; nil (detached) payload is refused.
+//!
+//! ORDER OF CHECKS: size -> deterministic CBOR -> profile -> kid -> signature.
+//! The SLH-DSA verifier is entered only after the first four have passed; the
+//! report counts the entries.
+
+use crypto::cbor::{
+    CborBytes, CborDoc, CborSigBuf,
+    cbor_bytes_empty, cbor_sig_buf_empty, cbor_doc_empty,
+    cbor_decode, encode_sig_structure,
+    CBOR_OK, CBOR_MAX_INPUT,
+}
+use crypto::slh_dsa_sha2_128s::{slh_verify, SLH_PK_BYTES, SLH_SIG_BYTES}
+use crypto::sha256::{SHA256State, SHA256Digest, sha256_init, sha256_update_byte, sha256_finalize}
+
+// Verdicts. Zero is the only acceptance; the others name the first stage that refused.
+pub let COSE_SLH_OK: i64 = 0
+pub let COSE_SLH_ERR_SIZE: i64 = 1
+pub let COSE_SLH_ERR_CBOR: i64 = 2
+pub let COSE_SLH_ERR_PROFILE: i64 = 3
+pub let COSE_SLH_ERR_KID: i64 = 4
+pub let COSE_SLH_ERR_SIGNATURE: i64 = 5
+
+pub let COSE_SLH_ALG: i64 = -51
+pub let COSE_SLH_KID_BYTES: i64 = 16
+pub let COSE_SLH_PROTECTED_BYTES: i64 = 22
+
+// Caller-owned workspace, allocated once and reused across verifications.
+// After COSE_SLH_OK, `payload` holds the verified payload; after any refusal
+// payload.len is 0.
+pub struct CoseSlhWork {
+    pub doc: CborDoc,
+    pub prot: CborBytes,
+    pub payload: CborBytes,
+    pub tbs: CborSigBuf,    // Sig_structure, then signature, then public key
+}
+
+// verifier_calls counts entries into slh_verify during the last verification.
+// It lives in the caller's frame, not in a module global.
+// cbor_error is the crypto::cbor code when the verdict is COSE_SLH_ERR_CBOR.
+pub struct CoseSlhReport {
+    pub verifier_calls: i64,
+    pub cbor_error: i64,
+}
+
+pub fn cose_slh_work_new() -> CoseSlhWork {
+    CoseSlhWork {
+        doc: cbor_doc_empty(),
+        prot: cbor_bytes_empty(),
+        payload: cbor_bytes_empty(),
+        tbs: cbor_sig_buf_empty(),
+    }
+}
+
+pub fn cose_slh_report_new() -> CoseSlhReport {
+    CoseSlhReport { verifier_calls: 0, cbor_error: 0 }
+}
+
+struct CoseSpan {
+    off: i64,
+    len: i64,
+}
+
+fn cose_byte(obj: &CborBytes, at: i64) -> i64 with Panic {
+    (obj.data[at as usize] as i64) & 255
+}
+
+// Content span of the byte string whose head starts at `at`, or off = -1 if the
+// item there is not a byte string. Only called on input that cbor_decode has
+// accepted, so heads are minimal and contents lie inside the object.
+fn cose_bstr_at(obj: &CborBytes, at: i64) -> CoseSpan with Mut, Panic {
+    let initial = cose_byte(obj, at)
+    if (initial >> 5) != 2 {
+        return CoseSpan { off: -1, len: 0 }
+    }
+    let ai = initial & 31
+    if ai < 24 {
+        return CoseSpan { off: at + 1, len: ai }
+    }
+    var width: i64 = 1
+    if ai == 25 { width = 2 }
+    if ai == 26 { width = 4 }
+    if ai > 26 {
+        return CoseSpan { off: -1, len: 0 }
+    }
+    var n: i64 = 0
+    var i: i64 = 0
+    while i < width {
+        n = (n << 8) | cose_byte(obj, at + 1 + i)
+        i = i + 1
+    }
+    return CoseSpan { off: at + 1 + width, len: n }
+}
+
+fn cose_copy(dst: &!CborBytes, src: &CborBytes, span: CoseSpan) with Mut, Panic {
+    var i: i64 = 0
+    while i < span.len {
+        (*dst).data[i as usize] = src.data[(span.off + i) as usize]
+        i = i + 1
+    }
+    (*dst).len = span.len
+}
+
+// {1: -51, 4: h'<16 bytes>'} has exactly one deterministic encoding:
+//   a2 01 38 32 04 50 <kid>
+// so the protected header is compared byte for byte.
+fn cose_protected_matches(obj: &CborBytes, span: CoseSpan) -> bool with Mut, Panic {
+    if span.len != COSE_SLH_PROTECTED_BYTES { return false }
+    let want: [i64; 6] = [0xA2, 0x01, 0x38, 0x32, 0x04, 0x50]
+    var i: i64 = 0
+    while i < 6 {
+        if cose_byte(obj, span.off + i) != want[i as usize] { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn cose_kid_matches(obj: &CborBytes, kid_off: i64, pk: &[u8]) -> bool with Mut, Panic, Div {
+    var st = sha256_init()
+    var i: i64 = 0
+    while i < SLH_PK_BYTES {
+        sha256_update_byte(&!st, (pk[i as usize] as i64) & 255)
+        i = i + 1
+    }
+    let digest = sha256_finalize(st)
+    var diff: i64 = 0
+    i = 0
+    while i < COSE_SLH_KID_BYTES {
+        diff = diff | (cose_byte(obj, kid_off + i) ^ ((digest.bytes[i as usize] as i64) & 255))
+        i = i + 1
+    }
+    return diff == 0
+}
+
+// Verify one COSE_Sign1 object under the profile above against the 32-byte
+// SLH-DSA-SHA2-128s public key pk[0..pk_len]. Returns COSE_SLH_OK or the
+// refusing stage.
+pub fn cose_sign1_slh_verify(
+    ws: &!CoseSlhWork,
+    obj: &CborBytes,
+    aad: &CborBytes,
+    pk: &[u8],
+    pk_len: i64,
+    rep: &!CoseSlhReport,
+) -> i64 with Mut, Panic, Div {
+    (*rep).verifier_calls = 0
+    (*rep).cbor_error = CBOR_OK
+    (*ws).payload.len = 0
+
+    // 1. size
+    if obj.len < 0 || obj.len > CBOR_MAX_INPUT { return COSE_SLH_ERR_SIZE }
+    if aad.len < 0 || aad.len > CBOR_MAX_INPUT { return COSE_SLH_ERR_SIZE }
+
+    // 2. strict deterministic CBOR, one item, no trailing bytes
+    let rc = cbor_decode(&!(*ws).doc, obj)
+    if rc != CBOR_OK {
+        (*rep).cbor_error = rc
+        return COSE_SLH_ERR_CBOR
+    }
+
+    // 3. profile. d2 = tag 18, 84 = array of 4; both have one deterministic form.
+    if cose_byte(obj, 0) != 0xD2 { return COSE_SLH_ERR_PROFILE }
+    if cose_byte(obj, 1) != 0x84 { return COSE_SLH_ERR_PROFILE }
+
+    let prot = cose_bstr_at(obj, 2)
+    if prot.off < 0 { return COSE_SLH_ERR_PROFILE }
+    if !cose_protected_matches(obj, prot) { return COSE_SLH_ERR_PROFILE }
+
+    let unprot_at = prot.off + prot.len
+    if cose_byte(obj, unprot_at) != 0xA0 { return COSE_SLH_ERR_PROFILE }
+
+    let payload = cose_bstr_at(obj, unprot_at + 1)
+    if payload.off < 0 { return COSE_SLH_ERR_PROFILE }
+
+    let sig = cose_bstr_at(obj, payload.off + payload.len)
+    if sig.off < 0 || sig.len != SLH_SIG_BYTES { return COSE_SLH_ERR_PROFILE }
+
+    // 4. kid binds the object to the caller's key
+    if pk_len != SLH_PK_BYTES || (pk.len() as i64) < SLH_PK_BYTES { return COSE_SLH_ERR_KID }
+    if !cose_kid_matches(obj, prot.off + 6, pk) { return COSE_SLH_ERR_KID }
+
+    // 5. signature over ["Signature1", protected, external_aad, payload]
+    cose_copy(&!(*ws).prot, obj, prot)
+    cose_copy(&!(*ws).payload, obj, payload)
+    let erc = encode_sig_structure(&(*ws).prot, aad, &(*ws).payload, &!(*ws).tbs)
+    if erc != CBOR_OK {
+        (*ws).payload.len = 0
+        (*rep).cbor_error = erc
+        return COSE_SLH_ERR_CBOR
+    }
+
+    // slh_verify reads one buffer: append signature and key after the message.
+    let msg_len = (*ws).tbs.len
+    let sig_at = msg_len
+    let pk_at = sig_at + SLH_SIG_BYTES
+    var i: i64 = 0
+    while i < SLH_SIG_BYTES {
+        (*ws).tbs.data[(sig_at + i) as usize] = obj.data[(sig.off + i) as usize]
+        i = i + 1
+    }
+    i = 0
+    while i < SLH_PK_BYTES {
+        (*ws).tbs.data[(pk_at + i) as usize] = pk[i as usize]
+        i = i + 1
+    }
+
+    (*rep).verifier_calls = (*rep).verifier_calls + 1
+    // Pure SLH-DSA, zero-length context string (ctx_len = 0).
+    let ok = slh_verify(
+        &(*ws).tbs.data,
+        0, msg_len,
+        sig_at, SLH_SIG_BYTES,
+        0, 0,
+        pk_at, SLH_PK_BYTES,
+    )
+    if !ok {
+        (*ws).payload.len = 0
+        return COSE_SLH_ERR_SIGNATURE
+    }
+    return COSE_SLH_OK
+}

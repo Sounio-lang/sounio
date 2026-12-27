@@ -1,0 +1,1 @@
+The Sporos L2 bootstrap compiler supports Linux write_file for string paths and named byte arrays. The runtime checks lengths before opening the destination and reports file errors as negative errno values.

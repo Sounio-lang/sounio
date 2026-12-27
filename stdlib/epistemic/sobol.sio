@@ -1528,6 +1528,139 @@ pub fn saltelli_run(
     return saltelli_analyze(&samples, model)
 }
 
+// Effectful variant for models whose evaluation requires Mut, Div, Panic
+// (e.g., ODE-backed PBPK28 models).
+fn saltelli_eval_row_eff(
+    matrix: &[f64; 5000],
+    row: i32,
+    n_dims: i32,
+    model: fn([f64; 10]) -> f64 with Mut, Div, Panic
+) -> f64 with Mut, Div, Panic {
+    var input: [f64; 10] = [0.0; 10]
+    var d: i32 = 0
+    while d < n_dims {
+        if d < 10 {
+            input[d] = matrix[row * n_dims + d]
+        }
+        d = d + 1
+    }
+    return model(input)
+}
+
+fn saltelli_analyze_eff(
+    samples: &SaltelliSamples,
+    model: fn([f64; 10]) -> f64 with Mut, Div, Panic
+) -> SaltelliResult with Mut, Div, Panic {
+    let n = samples.n_samples
+    let d = samples.n_dims
+
+    var result = SaltelliResult {
+        first_order: [0.0; 10],
+        total_order: [0.0; 10],
+        second_order: [0.0; 45],
+        n_dims: d,
+        n_model_evals: 0,
+    }
+
+    var n_eval = n
+    if n_eval > 1000 {
+        n_eval = 1000
+    }
+
+    var outputs_a: [f64; 1000] = [0.0; 1000]
+    var outputs_b: [f64; 1000] = [0.0; 1000]
+    var eval_count: i32 = 0
+
+    var k: i32 = 0
+    while k < n_eval {
+        outputs_a[k] = saltelli_eval_row_eff(&samples.matrix_a, k, d, model)
+        outputs_b[k] = saltelli_eval_row_eff(&samples.matrix_b, k, d, model)
+        eval_count = eval_count + 2
+        k = k + 1
+    }
+
+    var di: i32 = 0
+    while di < d {
+        if di >= 10 { di = d } else {
+            let ci = saltelli_build_ci(samples, di)
+            var outputs_ci: [f64; 1000] = [0.0; 1000]
+            k = 0
+            while k < n_eval {
+                outputs_ci[k] = saltelli_eval_row_eff(&ci, k, d, model)
+                eval_count = eval_count + 1
+                k = k + 1
+            }
+            result.first_order[di] = saltelli_first_order(
+                samples, &outputs_a, &outputs_b, &outputs_ci
+            )
+            result.total_order[di] = saltelli_total_order(
+                samples, &outputs_a, &outputs_ci
+            )
+            di = di + 1
+        }
+    }
+
+    var pair_idx: i32 = 0
+    var si: i32 = 0
+    while si < d {
+        if si >= 10 { si = d } else {
+            let ci_si = saltelli_build_ci(samples, si)
+            var out_ci_si: [f64; 1000] = [0.0; 1000]
+            k = 0
+            while k < n_eval {
+                out_ci_si[k] = saltelli_eval_row_eff(&ci_si, k, d, model)
+                k = k + 1
+            }
+
+            var sj: i32 = si + 1
+            while sj < d {
+                if sj >= 10 || pair_idx >= 45 { sj = d } else {
+                    let ci_sj = saltelli_build_ci(samples, sj)
+                    var out_ci_sj: [f64; 1000] = [0.0; 1000]
+                    k = 0
+                    while k < n_eval {
+                        out_ci_sj[k] = saltelli_eval_row_eff(&ci_sj, k, d, model)
+                        k = k + 1
+                    }
+
+                    let cij = saltelli_build_cij(samples, si, sj)
+                    var out_cij: [f64; 1000] = [0.0; 1000]
+                    k = 0
+                    while k < n_eval {
+                        out_cij[k] = saltelli_eval_row_eff(&cij, k, d, model)
+                        eval_count = eval_count + 1
+                        k = k + 1
+                    }
+
+                    result.second_order[pair_idx] = saltelli_second_order(
+                        samples,
+                        &outputs_a, &outputs_b,
+                        &out_ci_si, &out_ci_sj, &out_cij,
+                        result.first_order[si], result.first_order[sj]
+                    )
+
+                    pair_idx = pair_idx + 1
+                    sj = sj + 1
+                }
+            }
+            si = si + 1
+        }
+    }
+
+    result.n_model_evals = eval_count
+    return result
+}
+
+pub fn saltelli_run_eff(
+    n_samples: i32,
+    n_dims: i32,
+    seed: i64,
+    model: fn([f64; 10]) -> f64 with Mut, Div, Panic
+) -> SaltelliResult with Mut, Div, Panic {
+    let samples = saltelli_generate(n_samples, n_dims, seed)
+    return saltelli_analyze_eff(&samples, model)
+}
+
 // =============================================================================
 // Variance computation helper (public, reusable)
 // =============================================================================

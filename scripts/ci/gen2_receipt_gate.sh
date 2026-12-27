@@ -65,8 +65,9 @@
 #
 # Usage: gen2_receipt_gate.sh [--selftest | --pending-ok | --strict-if-key-differs BASE_REV]
 set -uo pipefail
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-. "$ROOT_DIR/scripts/lib/gate_assert.sh"
+REPO_SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+ROOT_DIR="${GEN2_RECEIPT_GATE_ROOT:-$REPO_SELF_DIR}"
+. "$REPO_SELF_DIR/scripts/lib/gate_assert.sh"
 gate_name "gen2_receipt_gate"
 
 RECEIPT_DIR_REL="docs/evidence/gen2-fixpoint"
@@ -218,7 +219,7 @@ decide() {
 }
 
 selftest() {
-  local t; t=$(mktemp -d); trap 'rm -rf "$t"' RETURN
+  local t ts; t=$(mktemp -d); ts=$(mktemp -d); trap 'rm -rf "$t" "$ts"' RETURN
   local G=(-c user.name=t -c user.email=t@t)
   git -C "$t" init -q
   mkdir -p "$t/self-hosted" "$t/stdlib" "$t/scripts/ci" "$t/docs" "$t/$RECEIPT_DIR_REL"
@@ -316,7 +317,55 @@ selftest() {
   pend fail strict     GEN2_RECEIPT_MISSING    strict-refuses-missing "$key2"
   pend fail pending-ok GEN2_RECEIPT_WRONG_COMMIT pending-refuses-false-receipt "$key3"
   pend ok   pending-ok "commit_inputs=verified" pending-accepts-valid "$key1"
-  require_min_count "$pass" 23 "selftest controls"
+
+  # CLI --strict-if-key-differs controls for merge_group queue entries.
+  git -C "$ts" init -q -b main
+  mkdir -p "$ts/self-hosted" "$ts/stdlib" "$ts/scripts/ci" "$ts/docs" "$ts/$RECEIPT_DIR_REL"
+  printf 'self-hosted\nstdlib\nscripts/ci/madaros_fixed_point_gate.sh\n%s\nparam expect=fixpoint\n' "$INPUTS_REL" >"$ts/$INPUTS_REL"
+  echo 'fn main() {}' >"$ts/self-hosted/main.sio"
+  echo 'fn lib() {}' >"$ts/stdlib/lib.sio"
+  echo 'echo gate' >"$ts/scripts/ci/madaros_fixed_point_gate.sh"
+  echo 'doc' >"$ts/docs/a.md"
+  git -C "$ts" add -A; git -C "$ts" "${G[@]}" commit -q -m base
+  local mq_base mq_main_docs mq_pr mq_pr_receipt mq_main_stdlib k_pr mq_rc=0
+  mq_base=$(git -C "$ts" rev-parse HEAD)
+
+  # 1) Docs-only queue entry keeps base inputs key -> pass without receipt.
+  git -C "$ts" checkout -q -b mq-docs "$mq_base"
+  echo 'doc 2' >"$ts/docs/a.md"; git -C "$ts" "${G[@]}" commit -q -am mq-docs
+  out="$(GEN2_RECEIPT_GATE_ROOT="$ts" bash "${BASH_SOURCE[0]}" --strict-if-key-differs "$mq_base" 2>&1)"; mq_rc=$?
+  [[ $mq_rc -eq 0 ]] && grep -q "gen2 inputs key unchanged" <<<"$out" || gate_fail "selftest strict-if-key-differs docs-only: rc=$mq_rc out=$out"
+  pass=$((pass + 1))
+
+  # 2) Compiler PR with valid receipt queued on docs-only main advance -> pass.
+  git -C "$ts" checkout -q main
+  echo 'main doc' >"$ts/docs/a.md"; git -C "$ts" "${G[@]}" commit -q -am main-docs
+  mq_main_docs=$(git -C "$ts" rev-parse HEAD)
+  git -C "$ts" checkout -q -b mq-compiler "$mq_base"
+  echo 'fn main() { 1 }' >"$ts/self-hosted/main.sio"; git -C "$ts" "${G[@]}" commit -q -am pr-compiler
+  mq_pr=$(git -C "$ts" rev-parse HEAD)
+  k_pr=$(inputs_key "$ts" "$mq_pr")
+  write "$ts/$RECEIPT_DIR_REL/$k_pr.receipt" "" "inputs_key=$k_pr" "commit=$mq_pr"
+  git -C "$ts" add -A; git -C "$ts" "${G[@]}" commit -q -m pr-receipt
+  mq_pr_receipt=$(git -C "$ts" rev-parse HEAD)
+  git -C "$ts" checkout -q --detach "$mq_main_docs"
+  git -C "$ts" "${G[@]}" merge -q --no-ff -m "Merge queue compiler PR" "$mq_pr_receipt"
+  out="$(GEN2_RECEIPT_GATE_ROOT="$ts" bash "${BASH_SOURCE[0]}" --strict-if-key-differs "$mq_main_docs" 2>&1)"; mq_rc=$?
+  [[ $mq_rc -eq 0 ]] && grep -q "GEN2_RECEIPT_OK" <<<"$out" || gate_fail "selftest strict-if-key-differs compiler-valid: rc=$mq_rc out=$out"
+  pass=$((pass + 1))
+
+  # 3) Compiler PR merged onto main that also changed a gen2 input -> merged key differs -> refuse.
+  git -C "$ts" checkout -q main
+  echo 'fn lib() { 2 }' >"$ts/stdlib/lib.sio"; git -C "$ts" "${G[@]}" commit -q -am main-stdlib
+  mq_main_stdlib=$(git -C "$ts" rev-parse HEAD)
+  git -C "$ts" checkout -q --detach "$mq_main_stdlib"
+  git -C "$ts" "${G[@]}" merge -q --no-ff -m "Merge queue stale compiler PR" "$mq_pr_receipt"
+  mq_rc=0
+  out="$(GEN2_RECEIPT_GATE_ROOT="$ts" bash "${BASH_SOURCE[0]}" --strict-if-key-differs "$mq_main_stdlib" 2>&1)" || mq_rc=$?
+  [[ $mq_rc -ne 0 ]] && grep -q "GEN2_RECEIPT_MISSING" <<<"$out" || gate_fail "selftest strict-if-key-differs merged-key-differs: rc=$mq_rc out=$out"
+  pass=$((pass + 1))
+
+  require_min_count "$pass" 26 "selftest controls"
   echo "GEN2_RECEIPT_GATE_SELFTEST_PASS controls=$pass"
 }
 
@@ -346,6 +395,7 @@ KEY="$(inputs_key "$ROOT_DIR" HEAD || true)"
 require_nonempty "$KEY" "inputs key of HEAD ($INPUTS_REL missing at HEAD?)"
 echo "gen2 inputs key at HEAD: $KEY"
 if [[ -n "$BASE_REV" ]]; then
+  ensure_commit "$ROOT_DIR" "$BASE_REV" >/dev/null 2>&1 || true
   BASE_KEY="$(inputs_key "$ROOT_DIR" "$BASE_REV" || true)"
   require_nonempty "$BASE_KEY" "inputs key of base $BASE_REV ($INPUTS_REL missing?)"
   if [[ "$KEY" == "$BASE_KEY" ]]; then

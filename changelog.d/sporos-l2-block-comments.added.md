@@ -1,0 +1,1 @@
+Bootstrap contributors can now use nested /* ... */ comments between L2 tokens. Newlines in block comments retain their role as statement separators, and unclosed blocks are rejected before ELF emission.

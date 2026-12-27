@@ -1,0 +1,1 @@
+Native ELF emission now refuses external relocation overflow with status 30 before writing an incomplete image. The table holds 512 sites and the x86-64 dynamic linker accepts up to 256 symbols and 32 libraries.

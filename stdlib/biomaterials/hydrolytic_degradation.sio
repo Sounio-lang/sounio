@@ -1,0 +1,422 @@
+// stdlib/biomaterials/hydrolytic_degradation.sio — Autocatalytic Polyester Hydrolysis & Reaction-Diffusion Kinetics
+//
+// Coupled Pitt (1981) / Wang-Pan (2008) autocatalytic ester hydrolysis + Fickian
+// oligomer clearance ODE solver (RK4) for bioresorbable aliphatic polyesters:
+//   - PLLA (Poly(L-lactic acid))
+//   - PLGA 50:50 (50:50 Poly(DL-lactide-co-glycolide))
+//   - PLGA 75:25 (75:25 Poly(L-lactide-co-glycolide))
+//   - PCL (Poly(epsilon-caprolactone))
+//
+// Tracks intact ester bonds C_e(t), solid monomer units C_s(t), intraporous acidic
+// oligomer units C_m(t), cumulative cleared mass units C_cleared(t), molecular
+// weights M_n(t) / M_w(t) / dispersity Đ(t), open porosity p(t), exact mass
+// conservation |M_solid + M_pore + M_cleared - M_0| / M_0, and intraporous pH(t)
+// via weak-acid dissociation (pK_a = 3.86) buffered by interstitial bicarbonate.
+
+use math::pure::{abs, exp, is_finite, ln, max, min, pi, sqrt}
+
+pub enum PolymerKind {
+    PLLA,
+    PLGA_50_50,
+    PLGA_75_25,
+    PCL,
+}
+
+pub fn polymer_kind_id(kind: PolymerKind) -> i64 {
+    if kind == PolymerKind::PLLA { return 0 }
+    if kind == PolymerKind::PLGA_50_50 { return 1 }
+    if kind == PolymerKind::PLGA_75_25 { return 2 }
+    3
+}
+
+pub struct PolymerProperties {
+    pub kind: PolymerKind,
+    pub unit_mass_g_mol: f64,
+    pub density_g_l: f64,
+    pub k1_per_day: f64,
+    pub k2_autocat: f64,
+    pub d_eff0_mm2_day: f64,
+    pub crystallinity0: f64,
+    pub bulk_modulus_mpa: f64,
+    pub mn_crit_kg_mol: f64,
+    pub pka_oligomer: f64,
+}
+
+pub fn polymer_preset(kind: PolymerKind) -> PolymerProperties {
+    if kind == PolymerKind::PLLA {
+        return PolymerProperties {
+            kind: PolymerKind::PLLA,
+            unit_mass_g_mol: 72.064,
+            density_g_l: 1240.0,
+            k1_per_day: 3.5e-5,
+            k2_autocat: 2.2e-4,
+            d_eff0_mm2_day: 0.040,
+            crystallinity0: 0.35,
+            bulk_modulus_mpa: 3200.0,
+            mn_crit_kg_mol: 8.0,
+            pka_oligomer: 3.86,
+        }
+    }
+    if kind == PolymerKind::PLGA_50_50 {
+        return PolymerProperties {
+            kind: PolymerKind::PLGA_50_50,
+            unit_mass_g_mol: 65.050,
+            density_g_l: 1340.0,
+            k1_per_day: 1.4e-3,
+            k2_autocat: 1.4e-2,
+            d_eff0_mm2_day: 0.050,
+            crystallinity0: 0.0,
+            bulk_modulus_mpa: 2100.0,
+            mn_crit_kg_mol: 6.0,
+            pka_oligomer: 3.86,
+        }
+    }
+    if kind == PolymerKind::PLGA_75_25 {
+        return PolymerProperties {
+            kind: PolymerKind::PLGA_75_25,
+            unit_mass_g_mol: 68.557,
+            density_g_l: 1300.0,
+            k1_per_day: 4.0e-4,
+            k2_autocat: 3.6e-3,
+            d_eff0_mm2_day: 0.045,
+            crystallinity0: 0.12,
+            bulk_modulus_mpa: 2600.0,
+            mn_crit_kg_mol: 6.5,
+            pka_oligomer: 3.86,
+        }
+    }
+    PolymerProperties {
+        kind: PolymerKind::PCL,
+        unit_mass_g_mol: 114.14,
+        density_g_l: 1145.0,
+        k1_per_day: 1.2e-5,
+        k2_autocat: 8.0e-5,
+        d_eff0_mm2_day: 0.055,
+        crystallinity0: 0.45,
+        bulk_modulus_mpa: 450.0,
+        mn_crit_kg_mol: 8.0,
+        pka_oligomer: 3.86,
+    }
+}
+
+pub struct ScaffoldSpec {
+    pub polymer: PolymerProperties,
+    pub mn0_kg_mol: f64,
+    pub mw0_kg_mol: f64,
+    pub p0: f64,
+    pub l_char_mm: f64,
+    pub tau_regen_days: f64,
+    pub e_tissue_max_mpa: f64,
+    pub e_load_min_mpa: f64,
+}
+
+pub fn scaffold_spec_new(
+    kind: PolymerKind,
+    mn0_kg_mol: f64,
+    mw0_kg_mol: f64,
+    p0: f64,
+    l_char_mm: f64,
+    tau_regen_days: f64,
+    e_tissue_max_mpa: f64,
+    e_load_min_mpa: f64
+) -> ScaffoldSpec {
+    ScaffoldSpec {
+        polymer: polymer_preset(kind),
+        mn0_kg_mol: mn0_kg_mol,
+        mw0_kg_mol: mw0_kg_mol,
+        p0: p0,
+        l_char_mm: l_char_mm,
+        tau_regen_days: tau_regen_days,
+        e_tissue_max_mpa: e_tissue_max_mpa,
+        e_load_min_mpa: e_load_min_mpa,
+    }
+}
+
+pub fn scaffold_spec_is_valid(spec: &ScaffoldSpec) -> bool {
+    if !is_finite((*spec).mn0_kg_mol) || !is_finite((*spec).mw0_kg_mol) { return false }
+    if !is_finite((*spec).p0) || !is_finite((*spec).l_char_mm) { return false }
+    if !is_finite((*spec).tau_regen_days) || !is_finite((*spec).e_tissue_max_mpa) { return false }
+    if !is_finite((*spec).e_load_min_mpa) { return false }
+    if !is_finite((*spec).polymer.unit_mass_g_mol) || !is_finite((*spec).polymer.density_g_l) { return false }
+    if !is_finite((*spec).polymer.k1_per_day) || !is_finite((*spec).polymer.k2_autocat) { return false }
+    if !is_finite((*spec).polymer.d_eff0_mm2_day) || !is_finite((*spec).polymer.bulk_modulus_mpa) { return false }
+    if !is_finite((*spec).polymer.mn_crit_kg_mol) || !is_finite((*spec).polymer.pka_oligomer) { return false }
+    if (*spec).mn0_kg_mol <= 0.0 || (*spec).mw0_kg_mol < (*spec).mn0_kg_mol { return false }
+    if (*spec).p0 <= 0.0 || (*spec).p0 >= 0.98 { return false }
+    if (*spec).l_char_mm <= 0.0 || (*spec).tau_regen_days <= 0.0 { return false }
+    if (*spec).e_tissue_max_mpa < 0.0 || (*spec).e_load_min_mpa < 0.0 { return false }
+    if (*spec).polymer.unit_mass_g_mol <= 0.0 || (*spec).polymer.density_g_l <= 0.0 { return false }
+    if (*spec).polymer.k1_per_day < 0.0 || (*spec).polymer.k2_autocat < 0.0 { return false }
+    if (*spec).polymer.d_eff0_mm2_day <= 0.0 || (*spec).polymer.bulk_modulus_mpa <= 0.0 { return false }
+    true
+}
+
+// Non-negative real power a^b returning 0.0 when a <= 0.0.
+pub fn safe_pos_pow(a: f64, b: f64) -> f64 with Mut, Div, Panic {
+    if a <= 0.0 { return 0.0 }
+    exp(b * ln(a))
+}
+
+pub fn pow10_f64(x: f64) -> f64 {
+    // ln(10) = 2.30258509299404568402
+    exp(x * 2.30258509299404568402)
+}
+
+// Exact electroneutrality root solver for intraporous aqueous pH:
+// Weak acid oligomer (pKa = pka_oligomer) + physiological bicarbonate buffer
+// (pKb = 6.10, B_tot = 0.0252 mol/L, baseline pH_0 = 7.40).
+pub fn solve_intraporous_ph(ca_mol_l: f64, pka_oligomer: f64) -> f64 with Mut, Div, Panic {
+    if ca_mol_l <= 0.0 {
+        return 7.4
+    }
+    let ka = pow10_f64(0.0 - pka_oligomer)
+    let kb = pow10_f64(-6.10)
+    let kw = 1.0e-14
+    let btot = 0.0252
+    let h0 = pow10_f64(-7.40)
+    let s_cat = btot * kb / (kb + h0) + kw / h0 - h0
+
+    var lo = -8.0
+    var hi = 0.0
+    var iter: i64 = 0
+    while iter < 80 {
+        let mid = 0.5 * (lo + hi)
+        let h = pow10_f64(mid)
+        let f = h + s_cat - kw / h - btot * kb / (kb + h) - ca_mol_l * ka / (ka + h)
+        if f > 0.0 {
+            hi = mid
+        } else {
+            lo = mid
+        }
+        iter = iter + 1
+    }
+    0.0 - 0.5 * (lo + hi)
+}
+
+pub struct HydrolysisRhs {
+    pub d_ce: f64,
+    pub d_cs: f64,
+    pub d_cm: f64,
+    pub d_ccl: f64,
+}
+
+pub fn hydrolysis_rhs(
+    spec: &ScaffoldSpec,
+    ce: f64,
+    cs: f64,
+    cm: f64,
+    ctot0: f64,
+    ce0: f64
+) -> HydrolysisRhs with Mut, Div, Panic {
+    let ce_c = min(max(0.0, ce), ce0)
+    let cs_c = max(0.0, cs)
+    let cm_c = max(0.0, cm)
+    let p0 = (*spec).p0
+    var p = 1.0 - (1.0 - p0) * (cs_c / ctot0)
+    if p < p0 { p = p0 }
+    if p > 0.9999 { p = 0.9999 }
+
+    let pore_denom = if p > 1.0e-4 { p } else { 1.0e-4 }
+    let ca = cm_c / pore_denom
+    let r_sciss = ce_c * ((*spec).polymer.k1_per_day + (*spec).polymer.k2_autocat * sqrt(ca))
+
+    var s = 1.0 - ce_c / ce0
+    if s < 0.0 { s = 0.0 }
+    let f_rel = 2.8 * (safe_pos_pow(s, 1.15) + 0.02) * (cs_c / ctot0)
+    let r_oligo = f_rel * r_sciss
+
+    let ratio_p = p / p0
+    let d_eff = (*spec).polymer.d_eff0_mm2_day * (ratio_p * sqrt(ratio_p))
+    let p_pi = pi()
+    let l_c = (*spec).l_char_mm
+    let k_diff = (p_pi * p_pi) * d_eff / (4.0 * l_c * l_c)
+    let r_clear = k_diff * cm_c
+
+    HydrolysisRhs {
+        d_ce: 0.0 - r_sciss,
+        d_cs: 0.0 - r_oligo,
+        d_cm: r_oligo - r_clear,
+        d_ccl: r_clear,
+    }
+}
+
+pub struct HydrolysisState {
+    pub ce: f64,
+    pub cs: f64,
+    pub cm: f64,
+    pub ccl: f64,
+}
+
+pub fn step_hydrolysis_rk4(
+    spec: &ScaffoldSpec,
+    st: &HydrolysisState,
+    dt: f64,
+    ctot0: f64,
+    ce0: f64
+) -> HydrolysisState with Mut, Div, Panic {
+    let k1 = hydrolysis_rhs(spec, (*st).ce, (*st).cs, (*st).cm, ctot0, ce0)
+    let k2 = hydrolysis_rhs(
+        spec,
+        (*st).ce + 0.5 * dt * k1.d_ce,
+        (*st).cs + 0.5 * dt * k1.d_cs,
+        (*st).cm + 0.5 * dt * k1.d_cm,
+        ctot0,
+        ce0
+    )
+    let k3 = hydrolysis_rhs(
+        spec,
+        (*st).ce + 0.5 * dt * k2.d_ce,
+        (*st).cs + 0.5 * dt * k2.d_cs,
+        (*st).cm + 0.5 * dt * k2.d_cm,
+        ctot0,
+        ce0
+    )
+    let k4 = hydrolysis_rhs(
+        spec,
+        (*st).ce + dt * k3.d_ce,
+        (*st).cs + dt * k3.d_cs,
+        (*st).cm + dt * k3.d_cm,
+        ctot0,
+        ce0
+    )
+    let w = dt / 6.0
+    HydrolysisState {
+        ce:  (*st).ce  + w * (k1.d_ce  + 2.0 * k2.d_ce  + 2.0 * k3.d_ce  + k4.d_ce),
+        cs:  (*st).cs  + w * (k1.d_cs  + 2.0 * k2.d_cs  + 2.0 * k3.d_cs  + k4.d_cs),
+        cm:  (*st).cm  + w * (k1.d_cm  + 2.0 * k2.d_cm  + 2.0 * k3.d_cm  + k4.d_cm),
+        ccl: (*st).ccl + w * (k1.d_ccl + 2.0 * k2.d_ccl + 2.0 * k3.d_ccl + k4.d_ccl),
+    }
+}
+
+pub fn molecular_weight_mn_mw(
+    mn0_kg_mol: f64,
+    mw0_kg_mol: f64,
+    dp0: f64,
+    cs_frac: f64,
+    sciss_frac: f64
+) -> (f64, f64, f64) {
+    let s = if sciss_frac > 0.0 { sciss_frac } else { 0.0 }
+    let mn_t = (mn0_kg_mol * cs_frac) / (1.0 + dp0 * s)
+    let disp0 = mw0_kg_mol / mn0_kg_mol
+    let disp_t = 2.0 + (disp0 - 2.0) * exp(0.0 - 0.5 * dp0 * s)
+    let mw_t = disp_t * mn_t
+    (mn_t, mw_t, disp_t)
+}
+
+pub struct DegradationTrajectorySummary {
+    pub valid: bool,
+    pub t_end_days: f64,
+    pub n_steps: i64,
+    pub mn_end_kg_mol: f64,
+    pub mw_end_kg_mol: f64,
+    pub dispersity_end: f64,
+    pub porosity_end: f64,
+    pub mass_solid_end_g_l: f64,
+    pub mass_pore_end_g_l: f64,
+    pub mass_cleared_end_g_l: f64,
+    pub mass0_g_l: f64,
+    pub max_mass_rel_err: f64,
+    pub ph_end: f64,
+    pub ph_min: f64,
+    pub t_at_ph_min_days: f64,
+    pub ce_end: f64,
+    pub cm_end: f64,
+}
+
+fn empty_degradation_summary() -> DegradationTrajectorySummary {
+    DegradationTrajectorySummary {
+        valid: false,
+        t_end_days: 0.0,
+        n_steps: 0,
+        mn_end_kg_mol: 0.0,
+        mw_end_kg_mol: 0.0,
+        dispersity_end: 0.0,
+        porosity_end: 0.0,
+        mass_solid_end_g_l: 0.0,
+        mass_pore_end_g_l: 0.0,
+        mass_cleared_end_g_l: 0.0,
+        mass0_g_l: 0.0,
+        max_mass_rel_err: 1.0,
+        ph_end: 0.0,
+        ph_min: 0.0,
+        t_at_ph_min_days: 0.0,
+        ce_end: 0.0,
+        cm_end: 0.0,
+    }
+}
+
+pub fn simulate_hydrolytic_degradation(
+    spec: &ScaffoldSpec,
+    t_end_days: f64,
+    n_steps: i64
+) -> DegradationTrajectorySummary with Mut, Div, Panic {
+    if !scaffold_spec_is_valid(spec) || !is_finite(t_end_days) || t_end_days <= 0.0 || n_steps < 1 {
+        return empty_degradation_summary()
+    }
+    let m_unit = (*spec).polymer.unit_mass_g_mol
+    let m0 = (1.0 - (*spec).p0) * (*spec).polymer.density_g_l
+    let ctot0 = m0 / m_unit
+    let dp0 = ((*spec).mn0_kg_mol * 1000.0) / m_unit
+    let ce0 = ctot0 * (1.0 - 1.0 / dp0)
+    let dt = t_end_days / (n_steps as f64)
+
+    var st = HydrolysisState { ce: ce0, cs: ctot0, cm: 0.0, ccl: 0.0 }
+    var ph_min = 7.4
+    var t_at_ph_min = 0.0
+    var max_mass_err = 0.0
+    var mn_end = (*spec).mn0_kg_mol
+    var mw_end = (*spec).mw0_kg_mol
+    var disp_end = (*spec).mw0_kg_mol / (*spec).mn0_kg_mol
+    var p_end = (*spec).p0
+    var ph_end = 7.4
+
+    var step: i64 = 0
+    while step <= n_steps {
+        let t = (step as f64) * dt
+        let cs_frac = st.cs / ctot0
+        let p = 1.0 - (1.0 - (*spec).p0) * cs_frac
+        let s = max(0.0, 1.0 - st.ce / ce0)
+        if step > 0 {
+            let (mn_t, mw_t, d_t) = molecular_weight_mn_mw((*spec).mn0_kg_mol, (*spec).mw0_kg_mol, dp0, cs_frac, s)
+            mn_end = mn_t
+            mw_end = mw_t
+            disp_end = d_t
+        }
+        p_end = p
+        let pore_denom = if p > 1.0e-4 { p } else { 1.0e-4 }
+        let ca = st.cm / pore_denom
+        let ph = solve_intraporous_ph(ca, (*spec).polymer.pka_oligomer)
+        ph_end = ph
+        if ph < ph_min {
+            ph_min = ph
+            t_at_ph_min = t
+        }
+        let m_tot = m_unit * (st.cs + st.cm + st.ccl)
+        let m_err = abs(m_tot - m0) / m0
+        if m_err > max_mass_err { max_mass_err = m_err }
+
+        if step == n_steps { break }
+        st = step_hydrolysis_rk4(spec, &st, dt, ctot0, ce0)
+        step = step + 1
+    }
+
+    DegradationTrajectorySummary {
+        valid: true,
+        t_end_days: t_end_days,
+        n_steps: n_steps,
+        mn_end_kg_mol: mn_end,
+        mw_end_kg_mol: mw_end,
+        dispersity_end: disp_end,
+        porosity_end: p_end,
+        mass_solid_end_g_l: m_unit * st.cs,
+        mass_pore_end_g_l: m_unit * st.cm,
+        mass_cleared_end_g_l: m_unit * st.ccl,
+        mass0_g_l: m0,
+        max_mass_rel_err: max_mass_err,
+        ph_end: ph_end,
+        ph_min: ph_min,
+        t_at_ph_min_days: t_at_ph_min,
+        ce_end: st.ce,
+        cm_end: st.cm,
+    }
+}

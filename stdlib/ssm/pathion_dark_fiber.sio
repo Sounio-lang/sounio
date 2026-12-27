@@ -1,0 +1,461 @@
+//! stdlib/ssm/pathion_dark_fiber.sio
+//!
+//! 32D Reversible Multi-Mode Dark-Fiber SSM over Pathions (T_32, r = 12 modes).
+//!
+//! Architecture inside the certified 12D right-annihilator Ann_R(P_*) for P_* = e_1 + e_{18}:
+//!   1. Division-free elliptic SL(2, Z) rotations across all r/2 = 6 orthogonal
+//!      annihilator pairs (w_{2p}, w_{2p+1}):
+//!        - p % 3 == 0: Order-4  [[0, -1], [1,  0]] (3-shear factorization)
+//!        - p % 3 == 1: Order-6  [[1, -1], [1,  0]] (2-shear factorization)
+//!        - p % 3 == 2: Order-3  [[0, -1], [1, -1]] (2x order-6 factorization)
+//!   2. Upper-triangular Pathion associator cross-shears derived from [P_*, w_j, e_s]
+//!      connecting w_0..w_{11} strictly inside Ann_R(P_*), keeping P_* . (h_{t+1} - h_t) == 0
+//!      identically in all 32 coordinates for arbitrary i64 seeds.
+//!   3. Exact bit-for-bit reverse step over 100,000+ steps (zero activation tape)
+//!      and 8-lag simultaneous delayed-signal regression comparison vs 16D Sedenions (4 modes).
+
+use algebra::pathion_annihilator::{
+    PathionVecI64, pathion_zero, pathion_mul_i64, pathion_associator_i64,
+    pathion_dot_i64, pathion_norm_sq_i64, pathion_canonical_probe,
+    pathion_canonical_basis_indices, pathion_canonical_basis_k
+}
+
+pub struct PathionCapacityResult {
+    pub pathion_mean_r2: f64,
+    pub pathion_mean_mse: f64,
+    pub sedenion_mean_r2: f64,
+    pub sedenion_mean_mse: f64,
+}
+
+fn df_clamp_i64(x: i64, bound: i64) -> i64 {
+    if x > bound { bound }
+    else if x < 0 - bound { 0 - bound }
+    else { x }
+}
+
+/// Returns (src_j, dst_i, basis_s, assoc_sgn) for the 10 upper-triangular
+/// Pathion associator cross-shears verified by [P_*, w_j, e_s].
+pub fn pathion_associator_shear_edge(edge_idx: i64) -> (i64, i64, i64, i64) {
+    if edge_idx == 0 { return (0, 2, 3, 1) }
+    if edge_idx == 1 { return (1, 3, 3, 1) }
+    if edge_idx == 2 { return (2, 4, 15, 1) }
+    if edge_idx == 3 { return (3, 4, 14, 0 - 1) }
+    if edge_idx == 4 { return (4, 6, 3, 1) }
+    if edge_idx == 5 { return (5, 7, 3, 1) }
+    if edge_idx == 6 { return (6, 8, 7, 0 - 1) }
+    if edge_idx == 7 { return (7, 9, 7, 1) }
+    if edge_idx == 8 { return (8, 10, 3, 1) }
+    if edge_idx == 9 { return (9, 11, 3, 1) }
+    (0, 0, 0, 0)
+}
+
+/// Verifies every edge (j, i, s, sgn) directly against the Pathion associator
+/// [P_*, w_j, e_s] projected onto the target support's orthogonal complement v_i.
+pub fn pathion_verify_associator_shear_table() -> bool with Mut, Panic, Div {
+    var p = pathion_zero()
+    pathion_canonical_probe(&!p)
+    var e_idx: i64 = 0
+    while e_idx < 10 {
+        let edge = pathion_associator_shear_edge(e_idx)
+        let j = edge.0
+        let i = edge.1
+        let s = edge.2
+        let sgn = edge.3
+        if j >= i { return false }
+        var wj = pathion_zero()
+        var es = pathion_zero()
+        var assoc = pathion_zero()
+        pathion_canonical_basis_k(j, &!wj)
+        es.c[s as usize] = 1
+        pathion_associator_i64(&p, &wj, &es, &!assoc)
+
+        let tidx = pathion_canonical_basis_indices(i)
+        var vi = pathion_zero()
+        vi.c[tidx.0 as usize] = 1
+        vi.c[tidx.1 as usize] = 0 - tidx.2
+        let proj = pathion_dot_i64(&assoc, &vi)
+        if proj != 4 * sgn { return false }
+        e_idx = e_idx + 1
+    }
+    true
+}
+
+fn df_add_basis_scaled(h: &!PathionVecI64, mode_k: i64, delta: i64) with Mut, Panic {
+    let idx = pathion_canonical_basis_indices(mode_k)
+    (*h).c[idx.0 as usize] = (*h).c[idx.0 as usize] + delta
+    (*h).c[idx.1 as usize] = (*h).c[idx.1 as usize] + idx.2 * delta
+}
+
+fn df_sl2_pair_forward(h: &!PathionVecI64, p: i64) with Mut, Panic, Div {
+    let idx_a = pathion_canonical_basis_indices(2 * p)
+    let idx_b = pathion_canonical_basis_indices(2 * p + 1)
+    let ca = idx_a.0 as usize
+    let da = idx_a.1 as usize
+    let sa = idx_a.2
+    let cb = idx_b.0 as usize
+    let db = idx_b.1 as usize
+    let sb = idx_b.2
+    let kind = p % 3
+    if kind == 0 {
+        // Order-4 elliptic [[0, -1], [1, 0]] via 3 shears
+        let d1 = 0 - (*h).c[cb]
+        (*h).c[ca] = (*h).c[ca] + d1; (*h).c[da] = (*h).c[da] + sa * d1
+        let d2 = (*h).c[ca]
+        (*h).c[cb] = (*h).c[cb] + d2; (*h).c[db] = (*h).c[db] + sb * d2
+        let d3 = 0 - (*h).c[cb]
+        (*h).c[ca] = (*h).c[ca] + d3; (*h).c[da] = (*h).c[da] + sa * d3
+    } else if kind == 1 {
+        // Order-6 elliptic [[1, -1], [1, 0]] via 2 shears
+        let d1 = 0 - (*h).c[cb]
+        (*h).c[ca] = (*h).c[ca] + d1; (*h).c[da] = (*h).c[da] + sa * d1
+        let d2 = (*h).c[ca]
+        (*h).c[cb] = (*h).c[cb] + d2; (*h).c[db] = (*h).c[db] + sb * d2
+    } else {
+        // Order-3 elliptic [[0, -1], [1, -1]] via 2x order-6
+        var rep: i64 = 0
+        while rep < 2 {
+            let d1 = 0 - (*h).c[cb]
+            (*h).c[ca] = (*h).c[ca] + d1; (*h).c[da] = (*h).c[da] + sa * d1
+            let d2 = (*h).c[ca]
+            (*h).c[cb] = (*h).c[cb] + d2; (*h).c[db] = (*h).c[db] + sb * d2
+            rep = rep + 1
+        }
+    }
+}
+
+fn df_sl2_pair_reverse(h: &!PathionVecI64, p: i64) with Mut, Panic, Div {
+    let idx_a = pathion_canonical_basis_indices(2 * p)
+    let idx_b = pathion_canonical_basis_indices(2 * p + 1)
+    let ca = idx_a.0 as usize
+    let da = idx_a.1 as usize
+    let sa = idx_a.2
+    let cb = idx_b.0 as usize
+    let db = idx_b.1 as usize
+    let sb = idx_b.2
+    let kind = p % 3
+    if kind == 0 {
+        let d3 = 0 - (*h).c[cb]
+        (*h).c[ca] = (*h).c[ca] - d3; (*h).c[da] = (*h).c[da] - sa * d3
+        let d2 = (*h).c[ca]
+        (*h).c[cb] = (*h).c[cb] - d2; (*h).c[db] = (*h).c[db] - sb * d2
+        let d1 = 0 - (*h).c[cb]
+        (*h).c[ca] = (*h).c[ca] - d1; (*h).c[da] = (*h).c[da] - sa * d1
+    } else if kind == 1 {
+        let d2 = (*h).c[ca]
+        (*h).c[cb] = (*h).c[cb] - d2; (*h).c[db] = (*h).c[db] - sb * d2
+        let d1 = 0 - (*h).c[cb]
+        (*h).c[ca] = (*h).c[ca] - d1; (*h).c[da] = (*h).c[da] - sa * d1
+    } else {
+        var rep: i64 = 0
+        while rep < 2 {
+            let d2 = (*h).c[ca]
+            (*h).c[cb] = (*h).c[cb] - d2; (*h).c[db] = (*h).c[db] - sb * d2
+            let d1 = 0 - (*h).c[cb]
+            (*h).c[ca] = (*h).c[ca] - d1; (*h).c[da] = (*h).c[da] - sa * d1
+            rep = rep + 1
+        }
+    }
+}
+
+/// Forward exact i64 step strictly inside Ann_R(P_*).
+pub fn pathion_dark_fiber_step_forward(h: &!PathionVecI64, u_val: i64) with Mut, Panic, Div {
+    df_add_basis_scaled(h, 0, u_val)
+    var p: i64 = 0
+    while p < 6 {
+        df_sl2_pair_forward(h, p)
+        p = p + 1
+    }
+    var e_idx: i64 = 0
+    while e_idx < 10 {
+        let edge = pathion_associator_shear_edge(e_idx)
+        let src_idx = pathion_canonical_basis_indices(edge.0)
+        let src = df_clamp_i64((*h).c[src_idx.0 as usize], 65536)
+        df_add_basis_scaled(h, edge.1, edge.3 * src)
+        e_idx = e_idx + 1
+    }
+}
+
+/// Exact bit-for-bit inverse of `pathion_dark_fiber_step_forward` (O(1) memory, zero tape).
+pub fn pathion_dark_fiber_step_reverse(h: &!PathionVecI64, u_val: i64) with Mut, Panic, Div {
+    var e_idx: i64 = 9
+    while e_idx >= 0 {
+        let edge = pathion_associator_shear_edge(e_idx)
+        let src_idx = pathion_canonical_basis_indices(edge.0)
+        let src = df_clamp_i64((*h).c[src_idx.0 as usize], 65536)
+        df_add_basis_scaled(h, edge.1, 0 - edge.3 * src)
+        e_idx = e_idx - 1
+    }
+    var p: i64 = 5
+    while p >= 0 {
+        df_sl2_pair_reverse(h, p)
+        p = p - 1
+    }
+    df_add_basis_scaled(h, 0, 0 - u_val)
+}
+
+/// Computes ||P_* * (h_cur - h_init)||^2 in T_32 (0 iff zero leakage into protected readout).
+pub fn pathion_dark_fiber_protected_diff_norm_sq(
+    h_cur: &PathionVecI64,
+    h_init: &PathionVecI64
+) -> i64 with Mut, Panic, Div {
+    var diff = pathion_zero()
+    var i: i64 = 0
+    while i < 32 {
+        diff.c[i as usize] = h_cur.c[i as usize] - h_init.c[i as usize]
+        i = i + 1
+    }
+    var p = pathion_zero()
+    var prod = pathion_zero()
+    pathion_canonical_probe(&!p)
+    pathion_mul_i64(&p, &diff, &!prod)
+    pathion_norm_sq_i64(&prod)
+}
+
+// ============================================================================
+// 8-LAG SIMULTANEOUS DELAYED-SIGNAL CAPACITY BENCHMARK:
+//   32D Pathion Dark-Fiber (12 modes) vs 16D Sedenion Dark-Fiber (4 modes)
+// ============================================================================
+
+fn sed_basis_indices(k: i64) -> (i64, i64, i64) {
+    if k == 0 { return (4, 13, 1) }
+    if k == 1 { return (5, 12, 0 - 1) }
+    if k == 2 { return (6, 15, 0 - 1) }
+    if k == 3 { return (7, 14, 1) }
+    (0, 0, 0)
+}
+
+fn sed_dark_fiber_step_forward(h: &![i64; 16], u_val: i64) with Mut, Panic, Div {
+    let i0 = sed_basis_indices(0)
+    (*h)[i0.0 as usize] = (*h)[i0.0 as usize] + u_val
+    (*h)[i0.1 as usize] = (*h)[i0.1 as usize] + i0.2 * u_val
+
+    // Pair 0 (kind 0: Order-4) and Pair 1 (kind 1: Order-6)
+    var p: i64 = 0
+    while p < 2 {
+        let ia = sed_basis_indices(2 * p)
+        let ib = sed_basis_indices(2 * p + 1)
+        let ca = ia.0 as usize; let da = ia.1 as usize; let sa = ia.2
+        let cb = ib.0 as usize; let db = ib.1 as usize; let sb = ib.2
+        if p == 0 {
+            let d1 = 0 - (*h)[cb]; (*h)[ca] = (*h)[ca] + d1; (*h)[da] = (*h)[da] + sa * d1
+            let d2 = (*h)[ca];     (*h)[cb] = (*h)[cb] + d2; (*h)[db] = (*h)[db] + sb * d2
+            let d3 = 0 - (*h)[cb]; (*h)[ca] = (*h)[ca] + d3; (*h)[da] = (*h)[da] + sa * d3
+        } else {
+            let d1 = 0 - (*h)[cb]; (*h)[ca] = (*h)[ca] + d1; (*h)[da] = (*h)[da] + sa * d1
+            let d2 = (*h)[ca];     (*h)[cb] = (*h)[cb] + d2; (*h)[db] = (*h)[db] + sb * d2
+        }
+        p = p + 1
+    }
+
+    // Upper-triangular cross-shears: 0 -> 2 (+1), 1 -> 3 (+1)
+    let src0 = df_clamp_i64((*h)[sed_basis_indices(0).0 as usize], 65536)
+    let i2 = sed_basis_indices(2)
+    (*h)[i2.0 as usize] = (*h)[i2.0 as usize] + src0
+    (*h)[i2.1 as usize] = (*h)[i2.1 as usize] + i2.2 * src0
+
+    let src1 = df_clamp_i64((*h)[sed_basis_indices(1).0 as usize], 65536)
+    let i3 = sed_basis_indices(3)
+    (*h)[i3.0 as usize] = (*h)[i3.0 as usize] + src1
+    (*h)[i3.1 as usize] = (*h)[i3.1 as usize] + i3.2 * src1
+}
+
+fn df_abs_f64(x: f64) -> f64 {
+    if x < 0.0 { 0.0 - x } else { x }
+}
+
+// Solves (X^T X + 1e-8 I) W = X^T Y for N=128, D <= 13, L=8 lags. Returns (mean_r2, mean_mse).
+fn solve_ols_8lag(
+    x_mat: &[f64; 1664],
+    y_mat: &[f64; 1024],
+    n_rows: i64,
+    d_cols: i64
+) -> (f64, f64) with Mut, Div, Panic {
+    let n_lags: i64 = 8
+    var a_mat: [f64; 169] = [0.0; 169]
+    var b_mat: [f64; 104] = [0.0; 104]
+
+    var i: i64 = 0
+    while i < d_cols {
+        var j: i64 = 0
+        while j < d_cols {
+            var s: f64 = 0.0
+            var n: i64 = 0
+            while n < n_rows {
+                s = s + (*x_mat)[(n * 13 + i) as usize] * (*x_mat)[(n * 13 + j) as usize]
+                n = n + 1
+            }
+            if i == j { s = s + 1e-8 }
+            a_mat[(i * d_cols + j) as usize] = s
+            j = j + 1
+        }
+        var l: i64 = 0
+        while l < n_lags {
+            var sy: f64 = 0.0
+            var n: i64 = 0
+            while n < n_rows {
+                sy = sy + (*x_mat)[(n * 13 + i) as usize] * (*y_mat)[(n * 8 + l) as usize]
+                n = n + 1
+            }
+            b_mat[(i * n_lags + l) as usize] = sy
+            l = l + 1
+        }
+        i = i + 1
+    }
+
+    var col: i64 = 0
+    while col < d_cols {
+        var piv = col
+        var best = df_abs_f64(a_mat[(col * d_cols + col) as usize])
+        var r = col + 1
+        while r < d_cols {
+            let cand = df_abs_f64(a_mat[(r * d_cols + col) as usize])
+            if cand > best {
+                best = cand
+                piv = r
+            }
+            r = r + 1
+        }
+        if piv != col {
+            var j: i64 = 0
+            while j < d_cols {
+                let tmp = a_mat[(col * d_cols + j) as usize]
+                a_mat[(col * d_cols + j) as usize] = a_mat[(piv * d_cols + j) as usize]
+                a_mat[(piv * d_cols + j) as usize] = tmp
+                j = j + 1
+            }
+            var l: i64 = 0
+            while l < n_lags {
+                let tmp = b_mat[(col * n_lags + l) as usize]
+                b_mat[(col * n_lags + l) as usize] = b_mat[(piv * n_lags + l) as usize]
+                b_mat[(piv * n_lags + l) as usize] = tmp
+                l = l + 1
+            }
+        }
+        let diag = a_mat[(col * d_cols + col) as usize]
+        var j: i64 = 0
+        while j < d_cols {
+            a_mat[(col * d_cols + j) as usize] = a_mat[(col * d_cols + j) as usize] / diag
+            j = j + 1
+        }
+        var l: i64 = 0
+        while l < n_lags {
+            b_mat[(col * n_lags + l) as usize] = b_mat[(col * n_lags + l) as usize] / diag
+            l = l + 1
+        }
+        r = 0
+        while r < d_cols {
+            if r != col {
+                let f = a_mat[(r * d_cols + col) as usize]
+                if f != 0.0 {
+                    j = 0
+                    while j < d_cols {
+                        a_mat[(r * d_cols + j) as usize] = a_mat[(r * d_cols + j) as usize] - f * a_mat[(col * d_cols + j) as usize]
+                        j = j + 1
+                    }
+                    l = 0
+                    while l < n_lags {
+                        b_mat[(r * n_lags + l) as usize] = b_mat[(r * n_lags + l) as usize] - f * b_mat[(col * n_lags + l) as usize]
+                        l = l + 1
+                    }
+                }
+            }
+            r = r + 1
+        }
+        col = col + 1
+    }
+
+    var sum_r2: f64 = 0.0
+    var sum_mse: f64 = 0.0
+    var l: i64 = 0
+    while l < n_lags {
+        var ym: f64 = 0.0
+        var n: i64 = 0
+        while n < n_rows {
+            ym = ym + (*y_mat)[(n * 8 + l) as usize]
+            n = n + 1
+        }
+        ym = ym / (n_rows as f64)
+        var sst: f64 = 0.0
+        var sse: f64 = 0.0
+        n = 0
+        while n < n_rows {
+            var pred: f64 = 0.0
+            i = 0
+            while i < d_cols {
+                pred = pred + (*x_mat)[(n * 13 + i) as usize] * b_mat[(i * n_lags + l) as usize]
+                i = i + 1
+            }
+            let yv = (*y_mat)[(n * 8 + l) as usize]
+            let dy = yv - ym
+            let err = pred - yv
+            sst = sst + dy * dy
+            sse = sse + err * err
+            n = n + 1
+        }
+        sum_r2 = sum_r2 + (1.0 - sse / sst)
+        sum_mse = sum_mse + (sse / (n_rows as f64))
+        l = l + 1
+    }
+    (sum_r2 / (n_lags as f64), sum_mse / (n_lags as f64))
+}
+
+pub fn pathion_vs_sedenion_8lag_capacity_benchmark() -> PathionCapacityResult with Mut, Panic, Div {
+    let n_eps: i64 = 128
+    var xp: [f64; 1664] = [0.0; 1664] // 128 * 13
+    var xs: [f64; 1664] = [0.0; 1664] // 128 * 13 (uses first 5 cols)
+    var y:  [f64; 1024] = [0.0; 1024] // 128 * 8
+
+    var rng: i64 = 987654321
+    var ep: i64 = 0
+    while ep < n_eps {
+        var seq: [i64; 9] = [0; 9]
+        var t: i64 = 0
+        while t < 9 {
+            rng = (rng * 1103515245 + 12345) & 2147483647
+            seq[t as usize] = ((rng >> 16) % 21) - 10
+            t = t + 1
+        }
+        var hp = pathion_zero()
+        var hs: [i64; 16] = [0; 16]
+        t = 0
+        while t < 9 {
+            let u = seq[t as usize]
+            pathion_dark_fiber_step_forward(&!hp, u)
+            sed_dark_fiber_step_forward(&!hs, u)
+            t = t + 1
+        }
+        var k: i64 = 0
+        while k < 12 {
+            let idx = pathion_canonical_basis_indices(k)
+            let proj = (hp.c[idx.0 as usize] + idx.2 * hp.c[idx.1 as usize]) as f64
+            xp[(ep * 13 + k) as usize] = proj * 0.5
+            k = k + 1
+        }
+        xp[(ep * 13 + 12) as usize] = 1.0
+
+        k = 0
+        while k < 4 {
+            let idx = sed_basis_indices(k)
+            let proj = (hs[idx.0 as usize] + idx.2 * hs[idx.1 as usize]) as f64
+            xs[(ep * 13 + k) as usize] = proj * 0.5
+            k = k + 1
+        }
+        xs[(ep * 13 + 4) as usize] = 1.0
+
+        var lag: i64 = 0
+        while lag < 8 {
+            y[(ep * 8 + lag) as usize] = seq[(7 - lag) as usize] as f64
+            lag = lag + 1
+        }
+        ep = ep + 1
+    }
+
+    let rp = solve_ols_8lag(&xp, &y, n_eps, 13)
+    let rs = solve_ols_8lag(&xs, &y, n_eps, 5)
+    PathionCapacityResult {
+        pathion_mean_r2: rp.0,
+        pathion_mean_mse: rp.1,
+        sedenion_mean_r2: rs.0,
+        sedenion_mean_mse: rs.1,
+    }
+}

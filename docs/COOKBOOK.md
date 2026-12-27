@@ -7,17 +7,15 @@ validated_by: none
 source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.cookbook
 -->
 
-> **Status**: mixed | **Last validated**: unvalidated except the hello below | **Source**: `examples/hello.sio`
-
 # Sounio Cookbook
 
-Task-oriented recipes. A block that names a `tests/run-pass/` file was not re-run on 2026-10-15. Do not treat an uncited block as the contract. The current walkthrough is [guide/getting-started.md](guide/getting-started.md).
+Task-oriented recipes at commit `faa353fb53626fba3c6ee585a7a82ea5dd52f205`. Every recipe below is backed by a complete, compilable `.sio` file in [`docs/snippets/guide/`](snippets/guide/). For diagnostic codes, see [Compiler Diagnostics Reference](reference/diagnostics.md).
 
 ---
 
 ## Hello World
 
-Same program as `examples/hello.sio`. `souc run` executes it on Linux x86-64. Measured 2026-10-15.
+Source: [`docs/snippets/guide/hello.sio`](snippets/guide/hello.sio)
 
 ```sio
 fn main() -> i32 with IO {
@@ -28,409 +26,293 @@ fn main() -> i32 with IO {
 
 ---
 
-## Variables
+## Bindings and Exclusive References
+
+Source: [`docs/snippets/guide/variables_and_refs.sio`](snippets/guide/variables_and_refs.sio)
 
 ```sio
-let x = 42
-var y = 10
-y = y + 1
-let pi: f64 = 3.14159
-```
-
----
-
-## Mutable References
-
-```sio
-fn increment(x: &!i32) with Mut { *x = *x + 1 }
-
-var counter: i32 = 0
-increment(&!counter)
-```
-
----
-
-## Error Codes (instead of Result/Option)
-
-```sio
-fn safe_divide(a: f64, b: f64) -> (f64, i32) with Div, Panic {
-    if b == 0.0 { (0.0, 1) }
-    else { (a / b, 0) }
+fn increment(x: &!i32) with Mut {
+    *x = *x + 1
 }
 
-let (result, err) = safe_divide(10.0, 0.0)
-```
-
----
-
-## Fixed-Size Arrays
-
-```sio
-var buffer: [u8; 256] = [0; 256]
-let data: [i64; 4] = [1, 2, 3, 4]
-let first = data[0]
-```
-
----
-
-## Mutable Array References
-
-Source: `tests/run-pass/array_mut_ref.sio`
-
-```sio
-fn fill(arr: &![i64; 8]) with Mut, Panic {
-    (*arr)[0] = 99
-    (*arr)[1] = 42
+fn read_ref(x: &i32) -> i32 {
+    *x
 }
 
-fn main() -> i64 with IO, Mut, Panic {
-    var buf: [i64; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
-    fill(&! buf)
-    if buf[0] == 99 {
+fn main() -> i32 with IO, Mut {
+    let base: i32 = 10
+    var count: i32 = base + 1
+    increment(&!count)
+    println(read_ref(&count))
+    return 0
+}
+```
+
+---
+
+## Fixed Arrays and `for-in` Loops
+
+Source: [`docs/snippets/guide/control_flow_and_arrays.sio`](snippets/guide/control_flow_and_arrays.sio)
+
+```sio
+fn fill(arr: &![i64; 4]) with Mut, Panic {
+    (*arr)[0] = 10
+    (*arr)[1] = 20
+    (*arr)[2] = 30
+    (*arr)[3] = 40
+}
+
+fn main() -> i32 with IO, Mut, Panic {
+    var buf: [i64; 4] = [0; 4]
+    fill(&!buf)
+    var sum: i64 = 0
+    for i in 0..4 {
+        sum = sum + buf[i as usize]
+    }
+    print("sum=")
+    println(sum)
+    return 0
+}
+```
+
+---
+
+## Structs, Methods, and Payload Enums
+
+Source: [`docs/snippets/guide/structs_and_enums.sio`](snippets/guide/structs_and_enums.sio)
+
+```sio
+enum Shape {
+    Rect { w: i64, h: i64 },
+    Empty,
+}
+
+struct Point {
+    x: i64,
+    y: i64,
+}
+
+impl Point {
+    fn sum(self: &Point) -> i64 {
+        self.x + self.y
+    }
+}
+
+fn area(s: Shape) -> i64 {
+    match s {
+        Shape::Rect { w, h } => w * h,
+        Shape::Empty => 0,
+    }
+}
+
+fn main() -> i32 with IO {
+    let p = Point { x: 1, y: 2 }
+    let _ = p.sum()
+    let r = Shape::Rect { w: 3, h: 4 }
+    print("area=")
+    println(area(r))
+    return 0
+}
+```
+
+---
+
+## Pure Functions, Effects, and Tuple Error Codes
+
+Source: [`docs/snippets/guide/effects_basic.sio`](snippets/guide/effects_basic.sio)
+
+```sio
+fn pure_add(a: i64, b: i64) -> i64 {
+    a + b
+}
+
+fn safe_div(a: i64, b: i64) -> (i64, i32) with Div, Panic {
+    if b == 0 {
+        (0, 1)
+    } else {
+        (a / b, 0)
+    }
+}
+
+fn main() -> i32 with IO, Div, Panic {
+    let sum = pure_add(15, 5)
+    let (q, err) = safe_div(sum, 4)
+    if err != 0 {
+        return 1
+    }
+    print("q=")
+    println(q)
+    return 0
+}
+```
+
+---
+
+## Effect Handlers
+
+Source: [`docs/snippets/guide/effect_handlers_basic.sio`](snippets/guide/effect_handlers_basic.sio)
+
+```sio
+effect Ask {
+    fn get(n: i64) -> i64
+}
+
+fn main() -> i64 with IO, Mut, Panic, Div, Alloc {
+    let r = handle<Ask> {
+        let a = perform Ask.get(1)
+        let b = perform Ask.get(2)
+        a + b
+    } with {
+        on get(n) -> resume(n * 10)
+        return(x) -> x
+    }
+    println(r)
+    return 0
+}
+```
+
+---
+
+## Generics and Named Function References
+
+Source: [`docs/snippets/guide/generics_and_fn_refs.sio`](snippets/guide/generics_and_fn_refs.sio)
+
+```sio
+fn first<T, U>(a: T, b: U) -> T {
+    a
+}
+
+fn double(x: i64) -> i64 {
+    x * 2
+}
+
+fn apply(f: fn(i64) -> i64, x: i64) -> i64 {
+    f(x)
+}
+
+fn main() -> i32 with IO {
+    let x = first::<i64, i64>(21, 99)
+    let r = apply(double, x)
+    println(r)
+    return 0
+}
+```
+
+---
+
+## Linear Resources
+
+Source: [`docs/snippets/guide/linear_resource.sio`](snippets/guide/linear_resource.sio)
+
+```sio
+linear struct Token {
+    id: i64,
+}
+
+fn consume(t: Token) -> i64 {
+    t.id
+}
+
+fn main() -> i32 with IO {
+    let t = Token { id: 7 }
+    let id = consume(t)
+    print("token=")
+    println(id)
+    return 0
+}
+```
+
+---
+
+## Knowledge Values: Aleatory (`A`), Knightian (`K`), and Proved-Zero Release
+
+Sources:
+- [`docs/snippets/guide/knowledge_aleatory_and_bounds.sio`](snippets/guide/knowledge_aleatory_and_bounds.sio)
+- [`docs/snippets/guide/knight_identity_quantity_release.sio`](snippets/guide/knight_identity_quantity_release.sio)
+- [`docs/snippets/guide/knight_identity_occurrence_zd.sio`](snippets/guide/knight_identity_occurrence_zd.sio)
+
+```sio
+fn require_precise(v: Knowledge[f64, ε < 0.5]) -> f64 with Epistemic {
+    v.value
+}
+
+fn main() -> i32 with IO, Epistemic {
+    let q1 = knight("lod_A", 0.0, 0.5, identity: quantity)
+    let q2 = knight("lod_A", 0.0, 0.5, identity: quantity)
+
+    // Same-identity cancellation (Zc) releases the E314 precise-requirement refusal.
+    let v1 = require_precise(q1 - q1)
+    let v2 = require_precise(q1 - q2)
+
+    // Exact decimal rational cancellation: 1/10 + 2/10 - 3/10 = 0 (Zc),
+    // so the affine interval width r3.iv.1 - r3.iv.0 is 0.0 even though IEEE binary64
+    // evaluation of 0.1*x + 0.2*x - 0.3*x is non-zero.
+    let r3 = 0.1 * q1 + 0.2 * q1 - 0.3 * q1
+    let _ = require_precise(r3)
+
+    if v1 != 0.0 || v2 != 0.0 || (r3.iv.1 - r3.iv.0) != 0.0 {
+        return 1
+    }
+    println("RELEASE_OK")
+    return 0
+}
+```
+
+---
+
+## Combining Sources with `meet`, `contest`, and `retract`
+
+Source: [`docs/snippets/guide/knowledge_meet_contest.sio`](snippets/guide/knowledge_meet_contest.sio)
+
+```sio
+fn main() -> i32 with IO, Mut, Div, Panic, Epistemic {
+    let k0 = measure(10.0, uncertainty: 0.3)
+    let k1 = measure(10.4, uncertainty: 0.4)
+    let m = meet(k0.value, k1.value)
+    let _ = variance_of(m)
+    let _ = en_of(k0.value, k1.value)
+
+    let c0 = measure(1.0, uncertainty: 0.1)
+    let c1 = measure(1.3, uncertainty: 0.1)
+    let c2 = measure(0.8, uncertainty: 0.1)
+    let x = c0.value
+    let y = c1.value
+    let z = c2.value
+    let c = contest(x, y, z)
+    let c_clean = retract(c, y, because: "reference standard out of calibration")
+    let _ = meet(c_clean)
+    println("MEET_OK")
+    return 0
+}
+```
+
+---
+
+## Stdlib `epistemic::knowledge` and `units::lib`
+
+Sources:
+- [`docs/snippets/guide/stdlib_epistemic_api.sio`](snippets/guide/stdlib_epistemic_api.sio)
+- [`docs/snippets/guide/units_quantity_runtime.sio`](snippets/guide/units_quantity_runtime.sio)
+
+```sio
+use epistemic::knowledge::{
+    Epistemic, ep_measured, ep_add, ep_mul, ep_div, ep_merge, ep_val, ep_std, ep_is_credible
+}
+
+fn main() -> i32 with IO, Mut, Div, Panic {
+    let dose = ep_measured(500.0, 2.5)
+    let volume = ep_measured(50.0, 0.2)
+    let conc = ep_div(&dose, &volume)
+    let sum = ep_add(&dose, &dose)
+    let prod = ep_mul(&dose, &volume)
+    let fused = ep_merge(&dose, &dose)
+    let _ = ep_val(&conc)
+    let _ = ep_std(&sum)
+    let _ = ep_val(&prod)
+    if ep_is_credible(&fused, 800) {
+        println("EP_OK")
         return 0
     }
     return 1
-}
-```
-
----
-
-## Structs and Methods
-
-Source: `tests/run-pass/impl_inherent_method.sio`
-
-```sio
-struct Point { x: f64, y: f64 }
-
-impl Point {
-    fn get_x(self: Point) -> f64 { self.x }
-    fn get_y(self: Point) -> f64 { self.y }
-}
-
-fn main() -> i64 with IO {
-    let p = Point { x: 3.0, y: 4.0 }
-    let px = p.get_x()
-    println(px)
-    0
-}
-```
-
----
-
-## Struct Mutation (var + reassign)
-
-Source: `tests/run-pass/while_struct_mutation_minimal.sio`
-
-```sio
-struct State { x: f64 }
-
-var s = State { x: 0.0 }
-s = State { x: s.x + 1.0 }
-```
-
----
-
-## Enums and Pattern Matching
-
-Source: `tests/run-pass/native_enum_basic.sio`
-
-```sio
-enum Color { Red, Green, Blue }
-
-fn value(c: Color) -> i64 {
-    match c {
-        Color::Red => 10
-        Color::Green => 20
-        _ => 0
-    }
-}
-```
-
----
-
-## For-In Loops
-
-Source: `tests/run-pass/for_in_loops.sio`
-
-```sio
-for i in 0..5 { /* 0, 1, 2, 3, 4 */ }
-for i in 0..=5 { /* 0, 1, 2, 3, 4, 5 */ }
-
-var arr: [i64; 4] = [10, 20, 30, 40]
-for x in arr {
-    println(x)
-}
-```
-
----
-
-## While Loops
-
-```sio
-var i = 0
-while i < 10 {
-    println(i)
-    i = i + 1
-}
-```
-
----
-
-## Higher-Order Functions (map, fold)
-
-Source: `tests/run-pass/closure_higher_order.sio`
-
-```sio
-fn map4(arr: [i64; 4], f: fn(i64) -> i64) -> [i64; 4] with Mut, Panic, Div {
-    var out: [i64; 4] = [0; 4]
-    var i: i64 = 0
-    while i < 4 {
-        out[i] = f(arr[i])
-        i = i + 1
-    }
-    out
-}
-
-fn fold4(arr: [i64; 4], init: i64, f: fn(i64, i64) -> i64) -> i64 with Mut, Panic, Div {
-    var acc = init
-    var i: i64 = 0
-    while i < 4 {
-        acc = f(acc, arr[i])
-        i = i + 1
-    }
-    acc
-}
-
-fn square(x: i64) -> i64 { x * x }
-fn add(a: i64, b: i64) -> i64 { a + b }
-
-let data: [i64; 4] = [1, 2, 3, 4]
-let doubled = map4(data, square)
-let sum = fold4(doubled, 0, add)
-```
-
----
-
-## Named Function References
-
-Source: `tests/run-pass/closure_fn_ref.sio`
-
-```sio
-fn square(x: i64) -> i64 { x * x }
-
-let f = square
-let r = f(7)  // 49
-
-fn apply(f: fn(i64) -> i64, x: i64) -> i64 { f(x) }
-let r2 = apply(square, 5)  // 25
-```
-
----
-
-## Tuple Destructuring
-
-Source: `tests/run-pass/tuple_destructure_let.sio`
-
-```sio
-let (a, b) = (1, 2)
-let (x, (y, z)) = (10, (20, 30))
-let (first, _) = (5, 10)
-```
-
----
-
-## Imports
-
-Source: `tests/run-pass/import_basic_main.sio`
-
-```sio
-use my_module::{imported_add}
-
-fn main() with IO {
-    let result = imported_add(3, 4)
-    println(result)
-}
-```
-
----
-
-## Custom Effects
-
-Source: `tests/run-pass/effect_handler_basic.sio`
-
-```sio
-effect Choice {
-    fn pick() -> bool
-}
-
-fn coin_flip() with Choice {
-    // uses Choice effect
-}
-
-fn main() with Choice {
-    coin_flip()
-}
-```
-
----
-
-## Sort with Comparator
-
-Source: `tests/run-pass/closure_sort_by.sio`
-
-```sio
-fn cmp_asc(a: i64, b: i64) -> i64 {
-    if a < b { 0 - 1 } else if a > b { 1 } else { 0 }
-}
-
-fn bubble_sort(arr: &![i64; 8], n: i64, cmp: fn(i64, i64) -> i64) with Mut, Panic {
-    var swapped = 1
-    while swapped == 1 {
-        swapped = 0
-        var i: i64 = 1
-        while i < n {
-            if cmp(arr[i], arr[i - 1]) < 0 {
-                let tmp = arr[i]
-                (*arr)[i] = arr[i - 1]
-                (*arr)[i - 1] = tmp
-                swapped = 1
-            }
-            i = i + 1
-        }
-    }
-}
-```
-
----
-
-## String Concatenation
-
-Source: `tests/run-pass/wave_d_concat.sio`
-
-```sio
-let greeting = "Hello" ++ ", " ++ "World!"
-```
-
----
-
-## Units of Measure
-
-Source: `tests/run-pass/unit_decl_keyword.sio`
-
-```sio
-unit dosage
-
-fn main() with IO {
-    let x: dosage = 42.0
-    let y: dosage = x * 2.0
-    println(y)
-}
-```
-
----
-
-## GPU Kernel
-
-Source: `tests/run-pass/gpu_vec_add.sio`
-
-```sio
-kernel fn vec_add(a: &[f64], b: &[f64], out: &![f64], n: i32) {
-    let idx = gpu_thread_id_x()
-    if idx < n {
-        out[idx] = a[idx] + b[idx]
-    }
-}
-```
-
----
-
-## Epistemic Values with GUM Propagation
-
-Source: `tests/run-pass/vancomycin_propagation.sio`
-
-```sio
-// Canonical epistemic value type — stdlib/epistemic/knowledge.sio:
-//   Epistemic { val: f64, variance: f64, confidence: i64 }
-fn gum_mul(a: Epistemic, b: Epistemic) -> Epistemic {
-    // GUM uncorrelated delta method; read the std-dev with ep_std(&r).
-    ep_mul(&a, &b)
-}
-```
-
----
-
-## Linear Types
-
-Source: `tests/run-pass/closure_linear.sio`
-
-```sio
-linear struct FileHandle { fd: i32 }
-
-fn open_file(path: &str) -> FileHandle with IO {
-    FileHandle { fd: 0 }
-}
-
-fn close_file(h: FileHandle) with IO {
-    // consumes h — cannot be used again
-}
-```
-
----
-
-## Trait and Impl
-
-Source: `tests/run-pass/trait_basic.sio`
-
-```sio
-trait Shape {
-    fn area(self: Shape) -> f64
-}
-
-struct Circle { radius: f64 }
-
-impl Shape for Circle {
-    fn area(self: Shape) -> f64 {
-        3.14159 * self.radius * self.radius
-    }
-}
-
-let c = Circle { radius: 5.0 }
-let a = c.area()
-```
-
----
-
-## Nested Loops (Matrix Iteration)
-
-```sio
-var matrix: [f64; 9] = [0.0; 9]
-let rows = 3
-let cols = 3
-var i = 0
-while i < rows {
-    var j = 0
-    while j < cols {
-        matrix[i * cols + j] = (i + j) as f64
-        j = j + 1
-    }
-    i = i + 1
-}
-```
-
----
-
-## Effect Combinations
-
-```sio
-fn process(arr: &![i64; 8], n: i64) with IO, Mut, Panic, Div {
-    var i: i64 = 0
-    while i < n {
-        let val = arr[i]
-        if val > 100 {
-            (*arr)[i] = val / 2
-            println(arr[i])
-        }
-        i = i + 1
-    }
 }
 ```

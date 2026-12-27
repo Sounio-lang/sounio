@@ -6,10 +6,10 @@ Install the server in editable mode from the Sounio repository root:
 pip install -e tools/mcp
 ```
 
-Start Claude Code with the local stdio MCP server:
+Register the local stdio MCP server with Claude Code (stdio is the default transport):
 
 ```bash
-claude --mcp-server sounio=python:-m:sounio_mcp.server
+claude mcp add sounio -- python -m sounio_mcp.server
 ```
 
 Then use the tools in the loop:

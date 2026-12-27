@@ -1,0 +1,1 @@
+- Add a third-party interoperability smoke test (`tools/mcp/tests/interop/modern_client_smoke.py` + README) that drives a real `mcp` >= 2.0 client SDK against the dual-era stdio server: modern discovery, tool schemas, valid and invalid calls (recoverable isError=true), unknown-tool protocol error, and the legacy initialize flow, in two separate client/server environments.

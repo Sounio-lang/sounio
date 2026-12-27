@@ -1,0 +1,950 @@
+// experiments/tribe_music_g0/g0_analyze.sio
+// Station G0: Pure Sounio analyzer & parity verifier.
+// Reads Sounio and C++23 simulator TSV outputs, checks <= 1e-9 relative
+// agreement on every I_diff, computes per-cell medians/IQRs, fits the
+// pre-registered E_L correction model via dynamic_cholesky on even-indexed
+// cells, validates on odd-indexed held-out cells (+ P=200), and evaluates
+// G-P1, G-P2, G-P3 and the PASS/FAIL gate.
+use collections::numeric_buffer::{
+    NumericBuffer, NumericMatrix,
+    numeric_buffer_new, numeric_buffer_close, numeric_buffer_set, numeric_buffer_at,
+    numeric_matrix,
+}
+use linalg::dynamic_factorize::{dynamic_cholesky, dynamic_cholesky_solve}
+use io::sci_print::{print_f64_sci}
+fn abs_f64(x: f64) -> f64 { if x < 0.0 { 0.0 - x } else { x } }
+fn arg_eq(p: string, s: string) -> bool with Mut, Div {
+    let np = str_len(p)
+    let ns = str_len(s)
+    if np != ns { return false }
+    var i: i64 = 0
+    while i < ns {
+        if str_char_at(p, i) != str_char_at(s, i) { return false }
+        i = i + 1
+    }
+    true
+}
+// Parse scientific/decimal float from string slice [start, end)
+fn parse_f64_slice(s: string, start: i64, end: i64) -> f64 with Mut, Div, Panic {
+    var i = start
+    while i < end && (str_char_at(s, i) == 32 || str_char_at(s, i) == 13) { i = i + 1 }
+    if i >= end { return 0.0 }
+    var neg: i64 = 0
+    let c0 = str_char_at(s, i)
+    if c0 == 45 { neg = 1
+    i = i + 1 }
+    else if c0 == 43 { i = i + 1 }
+    var mant: f64 = 0.0
+    var frac_div: f64 = 1.0
+    var in_frac: i64 = 0
+    while i < end {
+        let ch = str_char_at(s, i)
+        if ch >= 48 && ch <= 57 {
+            let d = (ch - 48) as f64
+            if in_frac == 0 {
+                mant = mant * 10.0 + d
+            } else {
+                frac_div = frac_div * 10.0
+                mant = mant + d / frac_div
+            }
+            i = i + 1
+        } else if ch == 46 {
+            in_frac = 1
+            i = i + 1
+        } else {
+            break
+        }
+    }
+    var exp_val: i64 = 0
+    var exp_neg: i64 = 0
+    if i < end && (str_char_at(s, i) == 101 || str_char_at(s, i) == 69) {
+        i = i + 1
+        if i < end && str_char_at(s, i) == 45 { exp_neg = 1
+        i = i + 1 }
+        else if i < end && str_char_at(s, i) == 43 { i = i + 1 }
+        while i < end {
+            let ch = str_char_at(s, i)
+            if ch >= 48 && ch <= 57 {
+                exp_val = exp_val * 10 + (ch - 48)
+                i = i + 1
+            } else {
+                break
+            }
+        }
+    }
+    if exp_neg != 0 { exp_val = 0 - exp_val }
+    var scale: f64 = 1.0
+    var e = if exp_val >= 0 { exp_val } else { 0 - exp_val }
+    while e > 0 {
+        scale = scale * 10.0
+        e = e - 1
+    }
+    var val = if exp_val >= 0 { mant * scale } else { mant / scale }
+    if neg != 0 { val = 0.0 - val }
+    val
+}
+fn parse_i64_slice(s: string, start: i64, end: i64) -> i64 with Mut, Div {
+    var i = start
+    while i < end && (str_char_at(s, i) == 32 || str_char_at(s, i) == 13) { i = i + 1 }
+    var neg: i64 = 0
+    if i < end && str_char_at(s, i) == 45 { neg = 1
+    i = i + 1 }
+    var v: i64 = 0
+    while i < end {
+        let ch = str_char_at(s, i)
+        if ch >= 48 && ch <= 57 {
+            v = v * 10 + (ch - 48)
+            i = i + 1
+        } else {
+            break
+        }
+    }
+    if neg != 0 { 0 - v } else { v }
+}
+// Load TSV into dense array `table` of shape (55 * 200 * 74) and `present` (55 * 200).
+// Returns total rows loaded, or -1 on error.
+fn load_tsv(path: string, table: *mut f64, present: *mut f64) -> i64 with IO, Mut, Div, Panic {
+    let n = file_size(path)
+    if n <= 0 { return -1 }
+    let raw = read_file(path)
+    let slen = str_len(raw)
+    var pos: i64 = 0
+    var rows: i64 = 0
+    while pos < slen {
+        var line_end = pos
+        while line_end < slen && str_char_at(raw, line_end) != 10 {
+            line_end = line_end + 1
+        }
+        var eff_end = line_end
+        if eff_end > pos && str_char_at(raw, eff_end - 1) == 13 {
+            eff_end = eff_end - 1
+        }
+        if eff_end > pos {
+            let first_ch = str_char_at(raw, pos)
+            // Skip header or comment lines (non-digit start)
+            if first_ch >= 48 && first_ch <= 57 {
+                var col: i64 = 0
+                var fstart = pos
+                var cell_id: i64 = -1
+                var rep_id: i64 = -1
+                var row_base: i64 = -1
+                var i = pos
+                while i <= eff_end {
+                    let is_sep = (i == eff_end) || (str_char_at(raw, i) == 9)
+                    if is_sep {
+                        if col == 0 {
+                            cell_id = parse_i64_slice(raw, fstart, i)
+                        } else if col == 1 {
+                            rep_id = parse_i64_slice(raw, fstart, i)
+                            if cell_id < 0 || cell_id >= 55 || rep_id < 0 || rep_id >= 200 {
+                                return -2
+                            }
+                            let slot = cell_id * 200 + rep_id
+                            write_f64(present, slot, 1.0)
+                            row_base = slot * 74
+                            write_f64(table, row_base + 0, cell_id as f64)
+                            write_f64(table, row_base + 1, rep_id as f64)
+                        } else if col < 74 && row_base >= 0 {
+                            let v = parse_f64_slice(raw, fstart, i)
+                            write_f64(table, row_base + col, v)
+                        }
+                        col = col + 1
+                        fstart = i + 1
+                    }
+                    i = i + 1
+                }
+                if col != 74 { return -3 }
+                rows = rows + 1
+            }
+        }
+        pos = line_end + 1
+    }
+    rows
+}
+// Insertion sort for small arrays (n <= 200)
+fn sort_f64(arr: *mut f64, n: i64) with Mut, Div {
+    var i: i64 = 1
+    while i < n {
+        let key = read_f64(arr, i)
+        var j = i - 1
+        while j >= 0 && read_f64(arr, j) > key {
+            write_f64(arr, j + 1, read_f64(arr, j))
+            j = j - 1
+        }
+        write_f64(arr, j + 1, key)
+        i = i + 1
+    }
+}
+// R type-7 linear-interpolation quantile on sorted array arr[0..n-1]
+fn quantile_sorted(arr: *mut f64, n: i64, prob: f64) -> f64 with Mut, Div, Panic {
+    if n <= 0 { return 0.0 }
+    if n == 1 { return read_f64(arr, 0) }
+    let pos = prob * ((n - 1) as f64)
+    let lo = pos as i64
+    let hi = if lo + 1 < n { lo + 1 } else { lo }
+    let frac = pos - (lo as f64)
+    read_f64(arr, lo) + frac * (read_f64(arr, hi) - read_f64(arr, lo))
+}
+struct MedIqr {
+    med: f64,
+    iqr: f64,
+}
+fn compute_med_iqr(arr: *mut f64, n: i64) -> MedIqr with Mut, Div, Panic {
+    sort_f64(arr, n)
+    let med = quantile_sorted(arr, n, 0.5)
+    let q25 = quantile_sorted(arr, n, 0.25)
+    let q75 = quantile_sorted(arr, n, 0.75)
+    MedIqr { med: med, iqr: q75 - q25 }
+}
+fn main() -> i64 with Alloc, Mut, Div, Panic, IO {
+    var sio_path: string = ""
+    var cpp_path: string = ""
+    var smoke_mode: i64 = 0
+    let argc = arg_count()
+    var ai: i64 = 0
+    while ai < argc {
+        let key = get_arg(ai)
+        if arg_eq(key, "--smoke") {
+            smoke_mode = 1
+            ai = ai + 1
+        } else if ai + 1 < argc {
+            let val = get_arg(ai + 1)
+            if arg_eq(key, "--sio") { sio_path = val }
+            else if arg_eq(key, "--cpp") { cpp_path = val }
+            else if arg_eq(key, "--mode") {
+                if arg_eq(val, "smoke") { smoke_mode = 1 }
+                else if arg_eq(val, "full") { smoke_mode = 0 }
+                else { println("BAD_MODE")
+                return 1 }
+            } else { println("UNKNOWN_ARG")
+            return 1 }
+            ai = ai + 2
+        } else {
+            println("BAD_ARG")
+            return 1
+        }
+    }
+    if str_len(sio_path) == 0 || str_len(cpp_path) == 0 {
+        println("USAGE: g0_analyze --sio <sio.tsv> --cpp <cpp.tsv> [--mode smoke|full]")
+        return 1
+    }
+    let max_slots: i64 = 55 * 200
+    let sio_tab_raw = heap_alloc(max_slots * 74 * 8)
+    let sio_tab = sio_tab_raw as *mut f64
+    let sio_pres_raw = heap_alloc(max_slots * 8)
+    let sio_pres = sio_pres_raw as *mut f64
+    let cpp_tab_raw = heap_alloc(max_slots * 74 * 8)
+    let cpp_tab = cpp_tab_raw as *mut f64
+    let cpp_pres_raw = heap_alloc(max_slots * 8)
+    let cpp_pres = cpp_pres_raw as *mut f64
+    var i: i64 = 0
+    while i < max_slots {
+        write_f64(sio_pres, i, 0.0)
+        write_f64(cpp_pres, i, 0.0)
+        i = i + 1
+    }
+    let n_sio = load_tsv(sio_path, sio_tab, sio_pres)
+    let n_cpp = load_tsv(cpp_path, cpp_tab, cpp_pres)
+    print("LOADED_ROWS\tsio=")
+    print(n_sio)
+    print("\tcpp=")
+    println(n_cpp)
+    if n_sio <= 0 || n_cpp <= 0 {
+        println("LOAD_ERROR")
+        return 1
+    }
+    // =========================================================================
+    // 1. Sounio vs C++23 Agreement Check
+    // =========================================================================
+    var mismatches_missing: i64 = 0
+    var max_rel_wb: f64 = 0.0
+    var max_abs_wb: f64 = 0.0
+    var worst_wb_c: i64 = -1
+    var worst_wb_r: i64 = -1
+    var worst_wb_col: i64 = -1
+    var max_rel_net: f64 = 0.0
+    var max_abs_net: f64 = 0.0
+    var worst_net_c: i64 = -1
+    var worst_net_r: i64 = -1
+    var worst_net_col: i64 = -1
+    var max_rel_obs: f64 = 0.0
+    var n_compared: i64 = 0
+    var c: i64 = 0
+    while c < 55 {
+        var r: i64 = 0
+        while r < 200 {
+            let slot = c * 200 + r
+            let ps = read_f64(sio_pres, slot)
+            let pc = read_f64(cpp_pres, slot)
+            if ps != pc {
+                mismatches_missing = mismatches_missing + 1
+            } else if ps > 0.5 {
+                n_compared = n_compared + 1
+                let rb = slot * 74
+                // Whole-brain I_diff: cols 7..13
+                var col: i64 = 7
+                while col <= 13 {
+                    let vs = read_f64(sio_tab, rb + col)
+                    let vc = read_f64(cpp_tab, rb + col)
+                    let ad = abs_f64(vs - vc)
+                    let denom = if abs_f64(vc) > 1.0e-12 { abs_f64(vc) } else { 1.0e-12 }
+                    let rd = ad / denom
+                    if rd > max_rel_wb {
+                        max_rel_wb = rd
+                        max_abs_wb = ad
+                        worst_wb_c = c
+                        worst_wb_r = r
+                        worst_wb_col = col
+                    }
+                    col = col + 1
+                }
+                // Observables: cols 14..24
+                col = 14
+                while col <= 24 {
+                    let vs = read_f64(sio_tab, rb + col)
+                    let vc = read_f64(cpp_tab, rb + col)
+                    let ad = abs_f64(vs - vc)
+                    let denom = if abs_f64(vc) > 1.0e-12 { abs_f64(vc) } else { 1.0e-12 }
+                    let rd = ad / denom
+                    if rd > max_rel_obs { max_rel_obs = rd }
+                    col = col + 1
+                }
+                // Per-network I_diff: cols 25..73
+                col = 25
+                while col <= 73 {
+                    let vs = read_f64(sio_tab, rb + col)
+                    let vc = read_f64(cpp_tab, rb + col)
+                    let ad = abs_f64(vs - vc)
+                    let denom = if abs_f64(vc) > 1.0e-12 { abs_f64(vc) } else { 1.0e-12 }
+                    let rd = ad / denom
+                    if rd > max_rel_net {
+                        max_rel_net = rd
+                        max_abs_net = ad
+                        worst_net_c = c
+                        worst_net_r = r
+                        worst_net_col = col
+                    }
+                    col = col + 1
+                }
+            }
+            r = r + 1
+        }
+        c = c + 1
+    }
+    let agr_pass = (mismatches_missing == 0) && (max_rel_wb <= 1.0e-9) && (max_rel_net <= 1.0e-9)
+    print("AGREEMENT\tn_compared=")
+    print(n_compared)
+    print("\tmissing_mismatch=")
+    print(mismatches_missing)
+    print("\tmax_rel_wb=")
+    print_f64_sci(max_rel_wb, 10)
+    print("\tmax_abs_wb=")
+    print_f64_sci(max_abs_wb, 10)
+    print("\tworst_wb=(")
+    print(worst_wb_c)
+    print(",")
+    print(worst_wb_r)
+    print(",")
+    print(worst_wb_col)
+    print(")")
+    print("\tmax_rel_net=")
+    print_f64_sci(max_rel_net, 10)
+    print("\tmax_abs_net=")
+    print_f64_sci(max_abs_net, 10)
+    print("\tworst_net=(")
+    print(worst_net_c)
+    print(",")
+    print(worst_net_r)
+    print(",")
+    print(worst_net_col)
+    print(")")
+    print("\tmax_rel_obs=")
+    print_f64_sci(max_rel_obs, 10)
+    print("\tverdict=")
+    if agr_pass { println("PASS") } else { println("FAIL") }
+    // =========================================================================
+    // 2. Per-Cell Summary Statistics (from Sounio table, verified == C++23)
+    // =========================================================================
+    let tmp_raw = heap_alloc(200 * 8)
+    let tmp = tmp_raw as *mut f64
+    // Per-cell stored medians for downstream G-P1/P2/P3 & E_L correction (55 cells)
+    let c_n_raw = heap_alloc(55 * 8)
+    let c_n = c_n_raw as *mut f64
+    let c_r_raw = heap_alloc(55 * 8)
+    let c_r = c_r_raw as *mut f64
+    let c_ai_raw = heap_alloc(55 * 8)
+    let c_ai = c_ai_raw as *mut f64
+    let c_R_raw = heap_alloc(55 * 8)
+    let c_R = c_R_raw as *mut f64
+    let c_rho_raw = heap_alloc(55 * 8)
+    let c_rho = c_rho_raw as *mut f64
+    let c_P_raw = heap_alloc(55 * 8)
+    let c_P = c_P_raw as *mut f64
+    let c_tintr_raw = heap_alloc(55 * 8)
+    let c_tintr = c_tintr_raw as *mut f64
+    let c_tidio_raw = heap_alloc(55 * 8)
+    let c_tidio = c_tidio_raw as *mut f64
+    let c_e0_raw = heap_alloc(55 * 8)
+    let c_e0 = c_e0_raw as *mut f64
+    let c_et_raw = heap_alloc(55 * 8)
+    let c_et = c_et_raw as *mut f64
+    let c_el_raw = heap_alloc(55 * 8)
+    let c_el = c_el_raw as *mut f64
+    let c_eo_raw = heap_alloc(55 * 8)
+    let c_eo = c_eo_raw as *mut f64
+    let c_null_raw = heap_alloc(55 * 8)
+    let c_null = c_null_raw as *mut f64
+    let c_beo_intr_raw = heap_alloc(55 * 8)
+    let c_beo_intr = c_beo_intr_raw as *mut f64
+    let c_bel_idio_raw = heap_alloc(55 * 8)
+    let c_bel_idio = c_bel_idio_raw as *mut f64
+    // Observable cell medians for E_L correction (7 features: 1, I_EL, O_EL, eta_w, eta_i, q_leak, rho_1)
+    let c_oel_raw = heap_alloc(55 * 8)
+    let c_oel = c_oel_raw as *mut f64
+    let c_etaw_raw = heap_alloc(55 * 8)
+    let c_etaw = c_etaw_raw as *mut f64
+    let c_etai_raw = heap_alloc(55 * 8)
+    let c_etai = c_etai_raw as *mut f64
+    let c_qleak_raw = heap_alloc(55 * 8)
+    let c_qleak = c_qleak_raw as *mut f64
+    let c_rho1_raw = heap_alloc(55 * 8)
+    let c_rho1 = c_rho1_raw as *mut f64
+    println("CELL_TABLE_BEGIN")
+    print("cell_id\tn\tP\tr\ta_i\tR\trho\tmed_tintr\tiqr_tintr\tmed_tidio\tiqr_tidio\t")
+    print("bias_E0_intr_med\tbias_E0_intr_iqr\tbias_E0_idio_med\tbias_E0_idio_iqr\t")
+    print("bias_ET_intr_med\tbias_ET_intr_iqr\tbias_ET_idio_med\tbias_ET_idio_iqr\t")
+    print("bias_EL_intr_med\tbias_EL_intr_iqr\tbias_EL_idio_med\tbias_EL_idio_iqr\t")
+    print("bias_EO_intr_med\tbias_EO_intr_iqr\tbias_EO_idio_med\tbias_EO_idio_iqr\t")
+    println("bias_N_intr_med\tbias_N_intr_iqr\tbias_N_idio_med\tbias_N_idio_iqr\trel_EO_intr\trel_EL_idio\tnet_med_rel_EO_intr\tnet_med_rel_EL_idio")
+    c = 0
+    while c < 55 {
+        // Count present reps in cell c
+        var cnt: i64 = 0
+        var first_rb: i64 = -1
+        var r: i64 = 0
+        while r < 200 {
+            let slot = c * 200 + r
+            if read_f64(sio_pres, slot) > 0.5 {
+                if first_rb < 0 { first_rb = slot * 74 }
+                cnt = cnt + 1
+            }
+            r = r + 1
+        }
+        write_f64(c_n, c, cnt as f64)
+        if cnt == 0 {
+            c = c + 1
+            continue
+        }
+        write_f64(c_P, c, read_f64(sio_tab, first_rb + 2))
+        write_f64(c_r, c, read_f64(sio_tab, first_rb + 3))
+        write_f64(c_ai, c, read_f64(sio_tab, first_rb + 4))
+        write_f64(c_R, c, read_f64(sio_tab, first_rb + 5))
+        write_f64(c_rho, c, read_f64(sio_tab, first_rb + 6))
+        // Helper pattern: gather col into tmp and compute med/iqr
+        // truth_intr (7)
+        var k: i64 = 0
+        r = 0
+        while r < 200 {
+            let slot = c * 200 + r
+            if read_f64(sio_pres, slot) > 0.5 { write_f64(tmp, k, read_f64(sio_tab, slot * 74 + 7))
+            k = k + 1 }
+            r = r + 1
+        }
+        let s_tintr = compute_med_iqr(tmp, cnt)
+        write_f64(c_tintr, c, s_tintr.med)
+        // truth_idio (8)
+        k = 0
+        r = 0
+        while r < 200 {
+            let slot = c * 200 + r
+            if read_f64(sio_pres, slot) > 0.5 { write_f64(tmp, k, read_f64(sio_tab, slot * 74 + 8))
+            k = k + 1 }
+            r = r + 1
+        }
+        let s_tidio = compute_med_iqr(tmp, cnt)
+        write_f64(c_tidio, c, s_tidio.med)
+        // Raw medians for estimators (9..13) and observables (15, 21, 22, 23, 24)
+        var cols_to_med: [i64; 10] = [9, 10, 11, 12, 13, 15, 21, 22, 23, 24]
+        var med_vals: [f64; 10] = [0.0; 10]
+        var ci: i64 = 0
+        while ci < 10 {
+            let col_id = cols_to_med[ci]
+            k = 0
+            r = 0
+            while r < 200 {
+                let slot = c * 200 + r
+                if read_f64(sio_pres, slot) > 0.5 { write_f64(tmp, k, read_f64(sio_tab, slot * 74 + col_id))
+                k = k + 1 }
+                r = r + 1
+            }
+            let st = compute_med_iqr(tmp, cnt)
+            med_vals[ci] = st.med
+            ci = ci + 1
+        }
+        write_f64(c_e0, c, med_vals[0])
+        write_f64(c_et, c, med_vals[1])
+        write_f64(c_el, c, med_vals[2])
+        write_f64(c_eo, c, med_vals[3])
+        write_f64(c_null, c, med_vals[4])
+        write_f64(c_oel, c, med_vals[5])
+        write_f64(c_etaw, c, med_vals[6])
+        write_f64(c_etai, c, med_vals[7])
+        write_f64(c_qleak, c, med_vals[8])
+        write_f64(c_rho1, c, med_vals[9])
+        // Biases vs truth_intr (7) and truth_idio (8) for each of 5 estimators (9..13)
+        var b_intr_med: [f64; 5] = [0.0; 5]
+        var b_intr_iqr: [f64; 5] = [0.0; 5]
+        var b_idio_med: [f64; 5] = [0.0; 5]
+        var b_idio_iqr: [f64; 5] = [0.0; 5]
+        var est: i64 = 0
+        while est < 5 {
+            let ecol = 9 + est
+            k = 0
+            r = 0
+            while r < 200 {
+                let slot = c * 200 + r
+                if read_f64(sio_pres, slot) > 0.5 {
+                    write_f64(tmp, k, read_f64(sio_tab, slot * 74 + ecol) - read_f64(sio_tab, slot * 74 + 7))
+                    k = k + 1
+                }
+                r = r + 1
+            }
+            let bi = compute_med_iqr(tmp, cnt)
+            b_intr_med[est] = bi.med
+            b_intr_iqr[est] = bi.iqr
+            k = 0
+            r = 0
+            while r < 200 {
+                let slot = c * 200 + r
+                if read_f64(sio_pres, slot) > 0.5 {
+                    write_f64(tmp, k, read_f64(sio_tab, slot * 74 + ecol) - read_f64(sio_tab, slot * 74 + 8))
+                    k = k + 1
+                }
+                r = r + 1
+            }
+            let bd = compute_med_iqr(tmp, cnt)
+            b_idio_med[est] = bd.med
+            b_idio_iqr[est] = bd.iqr
+            est = est + 1
+        }
+        write_f64(c_beo_intr, c, b_intr_med[3])
+        write_f64(c_bel_idio, c, b_idio_med[2])
+        // Per-network summary: mean across 7 networks of relative median bias
+        // for EO vs tintr (net_tintr: 25..31, net_EO: 60..66)
+        // and EL vs tidio (net_tidio: 32..38, net_EL: 53..59)
+        var net_eo_sum: f64 = 0.0
+        var net_el_sum: f64 = 0.0
+        var nk: i64 = 0
+        while nk < 7 {
+            k = 0
+            r = 0
+            while r < 200 {
+                let slot = c * 200 + r
+                if read_f64(sio_pres, slot) > 0.5 {
+                    write_f64(tmp, k, read_f64(sio_tab, slot * 74 + 60 + nk) - read_f64(sio_tab, slot * 74 + 25 + nk))
+                    k = k + 1
+                }
+                r = r + 1
+            }
+            let n_beo = compute_med_iqr(tmp, cnt).med
+            k = 0
+            r = 0
+            while r < 200 {
+                let slot = c * 200 + r
+                if read_f64(sio_pres, slot) > 0.5 {
+                    write_f64(tmp, k, read_f64(sio_tab, slot * 74 + 25 + nk))
+                    k = k + 1
+                }
+                r = r + 1
+            }
+            let n_ti = compute_med_iqr(tmp, cnt).med
+            net_eo_sum = net_eo_sum + (if abs_f64(n_ti) > 1.0e-12 { n_beo / n_ti } else { 0.0 })
+            k = 0
+            r = 0
+            while r < 200 {
+                let slot = c * 200 + r
+                if read_f64(sio_pres, slot) > 0.5 {
+                    write_f64(tmp, k, read_f64(sio_tab, slot * 74 + 53 + nk) - read_f64(sio_tab, slot * 74 + 32 + nk))
+                    k = k + 1
+                }
+                r = r + 1
+            }
+            let n_bel = compute_med_iqr(tmp, cnt).med
+            k = 0
+            r = 0
+            while r < 200 {
+                let slot = c * 200 + r
+                if read_f64(sio_pres, slot) > 0.5 {
+                    write_f64(tmp, k, read_f64(sio_tab, slot * 74 + 32 + nk))
+                    k = k + 1
+                }
+                r = r + 1
+            }
+            let n_td = compute_med_iqr(tmp, cnt).med
+            net_el_sum = net_el_sum + (if abs_f64(n_td) > 1.0e-12 { n_bel / n_td } else { 0.0 })
+            nk = nk + 1
+        }
+        let rel_eo = if abs_f64(s_tintr.med) > 1.0e-12 { b_intr_med[3] / s_tintr.med } else { 0.0 }
+        let rel_el = if abs_f64(s_tidio.med) > 1.0e-12 { b_idio_med[2] / s_tidio.med } else { 0.0 }
+        print(c)
+        print("\t")
+        print(cnt)
+        print("\t")
+        print((read_f64(c_P, c)) as i64)
+        print("\t")
+        print_f64_sci(read_f64(c_r, c), 6)
+        print("\t")
+        print_f64_sci(read_f64(c_ai, c), 6)
+        print("\t")
+        print_f64_sci(read_f64(c_R, c), 6)
+        print("\t")
+        print_f64_sci(read_f64(c_rho, c), 6)
+        print("\t")
+        print_f64_sci(s_tintr.med, 10)
+        print("\t")
+        print_f64_sci(s_tintr.iqr, 10)
+        print("\t")
+        print_f64_sci(s_tidio.med, 10)
+        print("\t")
+        print_f64_sci(s_tidio.iqr, 10)
+        est = 0
+        while est < 5 {
+            print("\t")
+            print_f64_sci(b_intr_med[est], 10)
+            print("\t")
+            print_f64_sci(b_intr_iqr[est], 10)
+            print("\t")
+            print_f64_sci(b_idio_med[est], 10)
+            print("\t")
+            print_f64_sci(b_idio_iqr[est], 10)
+            est = est + 1
+        }
+        print("\t")
+        print_f64_sci(rel_eo, 10)
+        print("\t")
+        print_f64_sci(rel_el, 10)
+        print("\t")
+        print_f64_sci(net_eo_sum / 7.0, 10)
+        print("\t")
+        print_f64_sci(net_el_sum / 7.0, 10)
+        println("")
+        c = c + 1
+    }
+    println("CELL_TABLE_END")
+    if smoke_mode == 0 {
+        // =====================================================================
+        // 3. Pre-Registered E_L Correction Model
+        //    Fit OLS on 27 even-indexed P=100 cells, validate on 27 odd cells
+        //    Features (all strictly observable): [1, I_EL, O_EL, eta_w, eta_i, q_leak, rho_1]
+        //    Target: delta_c = med(I_truth_idio) - med(I_EL)
+        // =====================================================================
+        let d: i64 = 7
+        var xtx = numeric_buffer_new(d * d, 1024)
+        var xty = numeric_buffer_new(d, 1024)
+        var fac = numeric_buffer_new(d * d, 1024)
+        var cwork = numeric_buffer_new(d * d, 1024)
+        var swork = numeric_buffer_new(2 * d, 1024)
+        var theta = numeric_buffer_new(d, 1024)
+        let xtx_layout = numeric_matrix(d * d, d, d, d, 1, 0)
+        var a: i64 = 0
+        while a < d * d { let _ = numeric_buffer_set(&!xtx, a, 0.0)
+        a = a + 1 }
+        a = 0
+        while a < d { let _ = numeric_buffer_set(&!xty, a, 0.0)
+        a = a + 1 }
+        var n_even: i64 = 0
+        c = 0
+        while c < 54 {
+            if (c % 2 == 0) && read_f64(c_n, c) > 0.5 {
+                var feat: [f64; 7] = [
+                    1.0,
+                    read_f64(c_el, c),
+                    read_f64(c_oel, c),
+                    read_f64(c_etaw, c),
+                    read_f64(c_etai, c),
+                    read_f64(c_qleak, c),
+                    read_f64(c_rho1, c),
+                ]
+                let y_target = read_f64(c_tidio, c) - read_f64(c_el, c)
+                var j: i64 = 0
+                while j < d {
+                    let old_y = numeric_buffer_at(&xty, j)
+                    let _ = numeric_buffer_set(&!xty, j, old_y + feat[j] * y_target)
+                    var l: i64 = 0
+                    while l < d {
+                        let old_x = numeric_buffer_at(&xtx, j * d + l)
+                        let _ = numeric_buffer_set(&!xtx, j * d + l, old_x + feat[j] * feat[l])
+                        l = l + 1
+                    }
+                    j = j + 1
+                }
+                n_even = n_even + 1
+            }
+            c = c + 1
+        }
+        // Tiny ridge 1e-12 for numerical stability
+        a = 0
+        while a < d {
+            let cur = numeric_buffer_at(&xtx, a * d + a)
+            let _ = numeric_buffer_set(&!xtx, a * d + a, cur + 1.0e-12)
+            a = a + 1
+        }
+        let fit_res = dynamic_cholesky(&xtx, &xtx_layout, &!fac, &!cwork, 1.0e-12, 1.0e-12)
+        assert(fit_res.status == 0)
+        let solve_res = dynamic_cholesky_solve(&fac, &fit_res, &xty, &!theta, &!swork)
+        assert(solve_res.status == 0)
+        print("EL_CORRECTION_THETA\tn_train=")
+        print(n_even)
+        a = 0
+        while a < d {
+            print("\tt")
+            print(a)
+            print("=")
+            print_f64_sci(numeric_buffer_at(&theta, a), 12)
+            a = a + 1
+        }
+        println("")
+        // Evaluate correction across all 55 cells
+        let c_el_corr_raw = heap_alloc(55 * 8)
+        let c_el_corr = c_el_corr_raw as *mut f64
+        var max_train_rel: f64 = 0.0
+        var max_val_rel: f64 = 0.0
+        var worst_val_cell: i64 = -1
+        var n_val: i64 = 0
+        var n_val_pass10: i64 = 0
+        var n_raw_val_pass10: i64 = 0
+        var max_raw_val_rel: f64 = 0.0
+        let val_errs_raw = heap_alloc(55 * 8)
+        let val_errs = val_errs_raw as *mut f64
+        println("EL_VALIDATION_BEGIN")
+        println("cell_id\tsplit\tP\tr\ta_i\tR\trho\tmed_tidio\tmed_EL_raw\tEL_corr\traw_rel_err\tcorr_rel_err")
+        c = 0
+        while c < 55 {
+            if read_f64(c_n, c) < 0.5 { c = c + 1
+            continue }
+            var feat: [f64; 7] = [
+                1.0,
+                read_f64(c_el, c),
+                read_f64(c_oel, c),
+                read_f64(c_etaw, c),
+                read_f64(c_etai, c),
+                read_f64(c_qleak, c),
+                read_f64(c_rho1, c),
+            ]
+            var delta_hat: f64 = 0.0
+            a = 0
+            while a < d {
+                delta_hat = delta_hat + feat[a] * numeric_buffer_at(&theta, a)
+                a = a + 1
+            }
+            let el_corr = read_f64(c_el, c) + delta_hat
+            write_f64(c_el_corr, c, el_corr)
+            let truth = read_f64(c_tidio, c)
+            let raw_rel = (read_f64(c_el, c) - truth) / truth
+            let corr_rel = (el_corr - truth) / truth
+            let ar = abs_f64(raw_rel)
+            let ac = abs_f64(corr_rel)
+            if c < 54 {
+                if c % 2 == 0 {
+                    if ac > max_train_rel { max_train_rel = ac }
+                } else {
+                    write_f64(val_errs, n_val, ac)
+                    n_val = n_val + 1
+                    if ac > max_val_rel { max_val_rel = ac
+                    worst_val_cell = c }
+                    if ar > max_raw_val_rel { max_raw_val_rel = ar }
+                    if ac <= 0.10 { n_val_pass10 = n_val_pass10 + 1 }
+                    if ar <= 0.10 { n_raw_val_pass10 = n_raw_val_pass10 + 1 }
+                }
+            }
+            print(c)
+            print("\t")
+            if c == 54 { print("P200") } else if c % 2 == 0 { print("even_train") } else { print("odd_val") }
+            print("\t")
+            print((read_f64(c_P, c)) as i64)
+            print("\t")
+            print_f64_sci(read_f64(c_r, c), 6)
+            print("\t")
+            print_f64_sci(read_f64(c_ai, c), 6)
+            print("\t")
+            print_f64_sci(read_f64(c_R, c), 6)
+            print("\t")
+            print_f64_sci(read_f64(c_rho, c), 6)
+            print("\t")
+            print_f64_sci(truth, 10)
+            print("\t")
+            print_f64_sci(read_f64(c_el, c), 10)
+            print("\t")
+            print_f64_sci(el_corr, 10)
+            print("\t")
+            print_f64_sci(raw_rel, 10)
+            print("\t")
+            print_f64_sci(corr_rel, 10)
+            println("")
+            c = c + 1
+        }
+        println("EL_VALIDATION_END")
+        let val_med = if n_val > 0 { compute_med_iqr(val_errs, n_val).med } else { 0.0 }
+        print("EL_CORRECTION_SUMMARY\tn_val=")
+        print(n_val)
+        print("\tmax_train_rel=")
+        print_f64_sci(max_train_rel, 10)
+        print("\tmed_val_rel=")
+        print_f64_sci(val_med, 10)
+        print("\tmax_val_rel=")
+        print_f64_sci(max_val_rel, 10)
+        print("\tworst_val_cell=")
+        print(worst_val_cell)
+        print("\tval_pass10=")
+        print(n_val_pass10)
+        print("/")
+        print(n_val)
+        print("\traw_val_max_rel=")
+        print_f64_sci(max_raw_val_rel, 10)
+        print("\traw_val_pass10=")
+        print(n_raw_val_pass10)
+        print("/")
+        println(n_val)
+        // =====================================================================
+        // 4. Prediction Verification: G-P1, G-P2, G-P3, and Gate Verdict
+        // =====================================================================
+        // G-P1: E_O recovers intrinsic I_diff, median bias within +/-10% of truth, every cell
+        var gp1_pass: i64 = 0
+        var gp1_total: i64 = 0
+        var gp1_worst_rel: f64 = 0.0
+        var gp1_worst_cell: i64 = -1
+        c = 0
+        while c < 54 {
+            if read_f64(c_n, c) > 0.5 {
+                gp1_total = gp1_total + 1
+                let rel = read_f64(c_beo_intr, c) / read_f64(c_tintr, c)
+                let arel = abs_f64(rel)
+                if arel <= 0.10 { gp1_pass = gp1_pass + 1 }
+                if arel > abs_f64(gp1_worst_rel) { gp1_worst_rel = rel
+                gp1_worst_cell = c }
+            }
+            c = c + 1
+        }
+        let gp1_holds = (gp1_total == 54) && (gp1_pass == 54)
+        print("PRED_GP1\tpass=")
+        print(gp1_pass)
+        print("/")
+        print(gp1_total)
+        print("\tworst_rel=")
+        print_f64_sci(gp1_worst_rel, 10)
+        print("\tworst_cell=")
+        print(gp1_worst_cell)
+        print("\tholds=")
+        if gp1_holds { println("YES") } else { println("NO") }
+        // G-P2: E_L bias vs truth_idio is negative in every cell AND grows monotonically with R
+        var gp2_neg: i64 = 0
+        var gp2_mono_abs: i64 = 0
+        var gp2_mono_rel: i64 = 0
+        var gp2_slices: i64 = 0
+        c = 0
+        while c < 54 {
+            if read_f64(c_n, c) > 0.5 && read_f64(c_bel_idio, c) < 0.0 { gp2_neg = gp2_neg + 1 }
+            c = c + 1
+        }
+        // Slices: (irho, ir, ia) -> cells base + 0 (R=0.5), base + 1 (R=1.0), base + 2 (R=2.0)
+        var base: i64 = 0
+        while base < 54 {
+            if read_f64(c_n, base) > 0.5 && read_f64(c_n, base + 1) > 0.5 && read_f64(c_n, base + 2) > 0.5 {
+                gp2_slices = gp2_slices + 1
+                let b0 = 0.0 - read_f64(c_bel_idio, base)
+                let b1 = 0.0 - read_f64(c_bel_idio, base + 1)
+                let b2 = 0.0 - read_f64(c_bel_idio, base + 2)
+                if b0 > 0.0 && b1 > b0 && b2 > b1 { gp2_mono_abs = gp2_mono_abs + 1 }
+                let r0 = b0 / read_f64(c_tidio, base)
+                let r1 = b1 / read_f64(c_tidio, base + 1)
+                let r2 = b2 / read_f64(c_tidio, base + 2)
+                if r0 > 0.0 && r1 > r0 && r2 > r1 { gp2_mono_rel = gp2_mono_rel + 1 }
+            }
+            base = base + 3
+        }
+        let gp2_holds = (gp2_neg == 54) && (gp2_mono_abs == 18)
+        print("PRED_GP2\tneg=")
+        print(gp2_neg)
+        print("/54")
+        print("\tmono_abs=")
+        print(gp2_mono_abs)
+        print("/")
+        print(gp2_slices)
+        print("\tmono_rel=")
+        print(gp2_mono_rel)
+        print("/")
+        print(gp2_slices)
+        print("\tholds_abs=")
+        if gp2_holds { println("YES") } else { println("NO") }
+        // G-P3: at r = 0.3, I_diff(E_T) < bias-corrected I_diff(E_L) in every cell with a_i > 0
+        var gp3_pass: i64 = 0
+        var gp3_total: i64 = 0
+        var gp3_min_margin: f64 = 1.0e30
+        var gp3_worst_cell: i64 = -1
+        c = 0
+        while c < 54 {
+            if read_f64(c_n, c) > 0.5 && abs_f64(read_f64(c_r, c) - 0.3) < 1.0e-9 && read_f64(c_ai, c) > 0.0 {
+                gp3_total = gp3_total + 1
+                let margin = read_f64(c_el_corr, c) - read_f64(c_et, c)
+                if margin > 0.0 { gp3_pass = gp3_pass + 1 }
+                if margin < gp3_min_margin { gp3_min_margin = margin
+                gp3_worst_cell = c }
+            }
+            c = c + 1
+        }
+        let gp3_holds = (gp3_total == 12) && (gp3_pass == 12)
+        print("PRED_GP3\tpass=")
+        print(gp3_pass)
+        print("/")
+        print(gp3_total)
+        print("\tmin_margin=")
+        print_f64_sci(gp3_min_margin, 10)
+        print("\tworst_cell=")
+        print(gp3_worst_cell)
+        print("\tholds=")
+        if gp3_holds { println("YES") } else { println("NO") }
+        // Gate verdict: PASS iff G-P1 holds AND (raw E_L < 10% OR corrected E_L < 10% on all held-out cells)
+        let el_ok = (n_raw_val_pass10 == n_val && n_val == 27) || (n_val_pass10 == n_val && n_val == 27)
+        let gate_pass = gp1_holds && el_ok
+        print("GATE_VERDICT\tgp1=")
+        if gp1_holds { print("PASS") } else { print("FAIL") }
+        print("\tel_heldout=")
+        if el_ok { print("PASS") } else { print("FAIL") }
+        print("\toverall=")
+        if gate_pass { println("PASS") } else { println("FAIL") }
+        numeric_buffer_close(xtx)
+        numeric_buffer_close(xty)
+        numeric_buffer_close(fac)
+        numeric_buffer_close(cwork)
+        numeric_buffer_close(swork)
+        numeric_buffer_close(theta)
+        heap_free(c_el_corr_raw)
+        heap_free(val_errs_raw)
+    }
+    heap_free(sio_tab_raw)
+    heap_free(sio_pres_raw)
+    heap_free(cpp_tab_raw)
+    heap_free(cpp_pres_raw)
+    heap_free(tmp_raw)
+    heap_free(c_n_raw)
+    heap_free(c_r_raw)
+    heap_free(c_ai_raw)
+    heap_free(c_R_raw)
+    heap_free(c_rho_raw)
+    heap_free(c_P_raw)
+    heap_free(c_tintr_raw)
+    heap_free(c_tidio_raw)
+    heap_free(c_e0_raw)
+    heap_free(c_et_raw)
+    heap_free(c_el_raw)
+    heap_free(c_eo_raw)
+    heap_free(c_null_raw)
+    heap_free(c_beo_intr_raw)
+    heap_free(c_bel_idio_raw)
+    heap_free(c_oel_raw)
+    heap_free(c_etaw_raw)
+    heap_free(c_etai_raw)
+    heap_free(c_qleak_raw)
+    heap_free(c_rho1_raw)
+    if agr_pass { 0 } else { 2 }
+}

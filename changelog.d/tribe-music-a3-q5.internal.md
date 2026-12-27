@@ -1,0 +1,1 @@
+Two rival explanations of the fMRI music demo result (line 11, station A3, part Q5: loudness and spread) are kept in `experiments/tribe_music_a3/`, in Sounio and in C++23. No compiler, runtime or stdlib change.

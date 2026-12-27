@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Oracle for the E250 engine-split. The theorem is a Madaros judgment.
-# The default suite binary is lean_single and skips the fixture
+# The CI Full Test Suite binary is lean_single and skips the fixture
 # (`requires: madaros`). Two greens that do not touch are not an oracle.
 #
 # This gate scores the DISAGREEMENT, the Lean `unimplemented_disagrees`
@@ -149,10 +149,9 @@ if [[ "$NOT_RUN" -eq 0 ]]; then
   # K — the suite skip is named, not coverage.
   check_grep "fixture_requires_madaros_annotation" \
     '^//@ requires: madaros' "$FIXTURE"
-  check_fixed "suite_skips_requires_madaros" \
-    'write_result skip "requires:madaros"' "$SUITE_SOURCE"
-  check_grep "suite_madaros_skip_branch" \
-    'madaros\) \[\[ -z "\$\{SOUNIO_MADAROS_AVAILABLE:-\}" \]\]' "$SUITE_SOURCE"
+  check_fixed "suite_madaros_skip_branch" 'madaros|lean_single)' "$SUITE_SOURCE"
+  check_fixed "suite_skips_requires_madaros" 'if [[ "$suite_engine" != "$requires" ]]; then' "$SUITE_SOURCE"
+  check_fixed "suite_named_skip" 'write_result skip "requires:$requires"' "$SUITE_SOURCE"
 fi
 
 if [[ "$RUN_SEED_LIVE" -eq 1 && "$NOT_RUN" -eq 0 ]]; then

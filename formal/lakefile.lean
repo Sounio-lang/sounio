@@ -7,11 +7,11 @@ package sounio where
 lean_lib Sounio where
   roots := #[`ElfLinker, `TypeChecker, `Effects, `LinearTypes, `Epistemic,
              `EquivalenceTheory,
-             `OctonionAlgebra, `FanoLabellingOrbits, `EpistemicGemm,
+             `OctonionAlgebra, `OctonionGraph, `FanoLabellingOrbits, `EpistemicGemm,
              `EffectLinear, `HessianAD, `SecondOrderGUM, `NonAssocHessian,
              `TypeCheckerSoundness, `KnowledgeArithmeticSoundness,
              `ChannelAssignmentSemantics, `GradientTopology,
-             `GradientTopologyBridge,
+             `GradientTopologyBridge, `FreeConvolveRTransform,
              `Scheduler.CriticalPathLowerBound,
              `Scheduler.PortMatchingSound,
              `Scheduler.ClarkFoldDeterminism,
@@ -24,6 +24,29 @@ lean_lib Sounio where
              `OntologyEvolutionRepair,
              `ClaimStatusInterval,
              `SCCore,
+             `SCRev,
+             `SCSelective,
+             `SCAnytimeRung3Num,
+             `SCNonCommutativeTriad,
+             `SCCyberneticLoop,
+             `SCReversibleAffineDoob,
+             `SCSpatialReproducibleFpga,
+             `SCPersistentF32, `SCServiceInformation, `SCWordInformation,
+             `SCInformationContract,
+             `SCInformationInverse,
+             `SCInformationAffine,
+             `SCInformationRecovery,
+             `SCInformationPipeline,
+             `SCInformationPacked,
+             `SCInformationForward,
+             `SCInformationFrame,
+             `SCStructureConstantCert,
+             `SCLinearEffectMultiplicity,
+             `SCTriadIntegrity,
+             `SCZeroAxiomDotSyndrome,
+             `SCEpistemicSiliconTriad,
+             `SCPureKernelTCB,
+             `SCSyndromeSelectiveEpistemic,
              `OntologyMinimalRepair,
              `OntologyELReasoner,
              `OntologyELClosureVerified,
@@ -201,3 +224,6 @@ lean_exe «aarch64-phys-check» where
 
 lean_exe «tmr-burst-check» where
   root := `Bootstrap.TMRBurstCheck
+
+lean_exe «sc-core-check» where
+  root := `SCCoreCheck

@@ -7,7 +7,7 @@
 // R4 = invalid covariance/domain, R5 = unrepresentable identity or capacity,
 // R6 = unusable numerical solution. Only status 0 carries a fusion result.
 // No reassociation of a sequential subtree is performed here.
-use epistemic::correlation::{CorrelatedValue, correlated_identity_complete, correlated_from_source, correlated_confidence, correlated_independent, correlated_variance, correlated_residual_variance, correlated_set_residual, get_source_id, get_source_sens, get_source_u, covariance, combine_correlated}
+use epistemic::correlation::{CorrelatedValue, correlated_identity_complete, correlated_from_source, correlated_confidence, correlated_independent, correlated_variance, correlated_residual_variance, correlated_set_residual, get_source_id, get_source_sens, get_source_u, covariance, combine_correlated, try_combine_correlated}
 
 pub struct FusionObservation {
     pub id: i64,
@@ -269,15 +269,19 @@ fn tie_weight(x: Fused, y: Fused, pedigree: Fused) -> f64 with Mut, Div, Panic {
     numerator / denominator
 }
 
-fn linear_cv(x: CorrelatedValue, y: CorrelatedValue, a: f64, b: f64) -> CorrelatedValue with Mut, Div, Panic {
-    combine_correlated(x, y, a, b, a * x.value + b * y.value)
+fn try_linear_cv(x: CorrelatedValue, y: CorrelatedValue, a: f64, b: f64, out: &!CorrelatedValue) -> bool with Mut, Div, Panic {
+    try_combine_correlated(x, y, a, b, a * x.value + b * y.value, out)
 }
 
 fn fused_pair(x: Fused, y: Fused, a: f64, b: f64) -> Fused with Mut, Div, Panic {
     var out = append_pedigree(fusion_empty(), x, a)
     out = append_pedigree(out, y, b)
     if out.status != 0 { return out }
-    set_fused_value(out, linear_cv(x.cv, y.cv, a, b))
+    var cv = x.cv
+    if !try_linear_cv(x.cv, y.cv, a, b, &!cv) {
+        return refusal(out, 5, out.ob0.id, fusion_observation_id(out, out.count - 1))
+    }
+    set_fused_value(out, cv)
 }
 
 fn valid_operand(x: Fused) -> Fused with Mut {
@@ -711,8 +715,12 @@ fn correct_overlap(automatic: bool, node: i64, x: Fused, y: Fused, common: Fused
     if out.status != 0 { return out }
     out = put_record(out, record)
     if out.status != 0 { return out }
-    let ab = linear_cv(x.cv, y.cv, a, b)
-    set_fused_value(out, linear_cv(ab, common.cv, 1.0, c))
+    var ab = x.cv
+    var cv = common.cv
+    if !try_linear_cv(x.cv, y.cv, a, b, &!ab) || !try_linear_cv(ab, common.cv, 1.0, c, &!cv) {
+        return refusal(out, 5, out.ob0.id, fusion_observation_id(out, out.count - 1))
+    }
+    set_fused_value(out, cv)
 }
 
 pub fn fuse_seq_overlap_at(node: i64, x: Fused, y: Fused, common: Fused) -> Fused with Mut, Div, Panic {

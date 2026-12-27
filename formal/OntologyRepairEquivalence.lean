@@ -574,7 +574,7 @@ def exPairs : List (Fin 5 × Fin 5) := [(0, 1), (2, 3)]
 /-- The greedy drops exactly m1 and m3 — the same mappings the fold drops. -/
 theorem ex_greedyDrop :
     greedyDrop exConflicts exConf5 [] exPairs = [3, 1] := by
-  native_decide
+  decide
 
 /-- **Instance of the main equivalence**, obtained by instantiating the
     general theorem; every hypothesis is discharged by `decide`. -/
@@ -594,7 +594,7 @@ theorem ex_repair_iff_greedy :
 theorem ex_repair_iff_greedy_check :
     ∀ m : Fin 5, m ∈ repair exConflicts [] exCandidates ↔
       (m ∈ exCandidates ∧ m ∉ greedyDrop exConflicts exConf5 [] exPairs) := by
-  native_decide
+  decide
 
 -- ---------------------------------------------------------------------------
 -- §7. Necessity of the cluster hypothesis (counterexample)
@@ -618,11 +618,11 @@ def cxPairs : List (Fin 3 × Fin 3) := [(0, 1), (1, 2)]
 /-- The fold keeps {0, 2}: 2 survives, 1 conflicts with 2 and drops,
     0 conflicts with nothing kept. -/
 theorem cx_repair : repair cxC [] cxMs = [0, 2] := by
-  native_decide
+  decide
 
 /-- The greedy keeps only {2}: scanning (0,1) drops 0, scanning (1,2) drops 1. -/
 theorem cx_greedyDrop : greedyDrop cxC cxConf [] cxPairs = [1, 0] := by
-  native_decide
+  decide
 
 /-- **Counterexample**: without the cluster hypothesis the bare "distinct
     confidences" equivalence is false — the greedy can drop a mapping (here 0)
@@ -631,6 +631,6 @@ theorem cx_greedyDrop : greedyDrop cxC cxConf [] cxPairs = [1, 0] := by
 theorem cx_equivalence_fails :
     ¬ (∀ m : Fin 3, m ∈ repair cxC [] cxMs ↔
       (m ∈ cxMs ∧ m ∉ greedyDrop cxC cxConf [] cxPairs)) := by
-  native_decide
+  decide
 
 end Sounio.OntologyAlignmentRepair

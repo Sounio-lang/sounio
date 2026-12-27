@@ -1,0 +1,1 @@
+- Recover the Gen2 merge-lane gate from shallow CI checkouts: deepen the base/head fetch in bounded steps until the triple-dot merge base resolves, and fail closed when histories are truly unrelated; a shallow base boundary previously refused admission with "no merge base" for branches that do not contain the current base.

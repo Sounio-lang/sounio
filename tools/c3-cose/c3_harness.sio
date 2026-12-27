@@ -1,0 +1,1549 @@
+//! tools/c3-cose/c3_harness.sio — corpus generator and differential harness for C3.
+//!   c3_harness gen <dir> <twin> <jobs> <openssl command words...>
+//!   c3_harness run <dir> <cli> <twin> <jobs>
+//! Children are started with syscall6: pipe2 + fork + execve, with stdout and
+//! stderr drained by poll into separate files and reaped by wait4 (stdin is a
+//! file). A timeout or an unexpected exit status aborts: it is never a verdict.
+//! OpenSSL signs the Sig_structure bytes produced by crypto::cbor; this program
+//! never signs. The C++23 twin assembles the COSE_Sign1 envelopes; mutants are
+//! spliced here from the same parts.
+
+use crypto::cbor::{
+    CborBytes, CborSigBuf, cbor_bytes_empty, cbor_sig_buf_empty, encode_sig_structure,
+}
+use crypto::sha256::{SHA256State, SHA256Digest, sha256_init, sha256_update_byte, sha256_finalize}
+
+const SYS_READ: i64 = 0
+const SYS_WRITE: i64 = 1
+const SYS_OPEN: i64 = 2
+const SYS_CLOSE: i64 = 3
+const SYS_POLL: i64 = 7
+const SYS_DUP2: i64 = 33
+const SYS_FORK: i64 = 57
+const SYS_EXECVE: i64 = 59
+const SYS_EXIT: i64 = 60
+const SYS_WAIT4: i64 = 61
+const SYS_KILL: i64 = 62
+const SYS_MKDIR: i64 = 83
+const SYS_CLOCK: i64 = 228
+const SYS_PIPE2: i64 = 293
+const O_WCT: i64 = 577
+const PSLOT: i64 = 1024
+const SIG_LEN: i64 = 7856
+const NKEYS: i64 = 8
+const NVALID: i64 = 216
+const NSIGN: i64 = 267
+const BASE_JOB: i64 = 266
+const NCHUNK: i64 = 48
+const MAXP: i64 = 48
+const FLIP_STEP: i64 = 2000
+const JOB_TIMEOUT_MS: i64 = 2400000
+
+// ------------------------------------------------------------------ globals
+var CMD: [u8; 16384] = [0; 16384]
+var ARG_OFF: [i64; 64] = [0; 64]
+var ARG_N: i64 = 0
+var ENV_RAW: [u8; 65536] = [0; 65536]
+var ENVP: [i64; 512] = [0; 512]
+var PATHS: [u8; 16384] = [0; 16384]
+var PLEN: [i64; 16] = [0; 16]
+var AVBUF: [u8; 16384] = [0; 16384]
+var AVP: [i64; 64] = [0; 64]
+var AVLEN: i64 = 0
+var AVN: i64 = 0
+
+var S_PID: [i64; 48] = [0; 48]
+var S_OFD: [i64; 48] = [0; 48]
+var S_EFD: [i64; 48] = [0; 48]
+var S_OUT: [i64; 48] = [0; 48]
+var S_ERR: [i64; 48] = [0; 48]
+var S_WANT: [i64; 48] = [0; 48]
+var S_TAG: [i64; 48] = [0; 48]
+var S_DEAD: [i64; 48] = [0; 48]
+var POLLW: [i64; 96] = [0; 96]
+var PIPEFD: [i64; 1] = [0; 1]
+var WAITW: [i64; 1] = [0; 1]
+var TS_BUF: [i64; 2] = [0; 2]
+var IOBUF: [u8; 65536] = [0; 65536]
+var POOL_ACTIVE: i64 = 0
+var POOL_MAX: i64 = 4
+var POOL_BAD: i64 = 0
+var POOL_DONE: i64 = 0
+
+var OW: [u8; 1048576] = [0; 1048576]
+var OWLEN: i64 = 0
+var OWFD: i64 = -1
+var FB: [u8; 4000000] = [0; 4000000]
+var FBLEN: i64 = 0
+
+var PKS: [u8; 256] = [0; 256]
+var SIG: [u8; 16384] = [0; 16384]
+var OBJ: [u8; 200000] = [0; 200000]
+var OLEN: i64 = 0
+
+// ------------------------------------------------------------------ basic io
+fn die(msg: string) with IO, Mut, Panic {
+    print("FATAL: ")
+    println(msg)
+    syscall6(SYS_EXIT, 2, 0, 0, 0, 0, 0)
+}
+
+fn now_ms() -> i64 with IO, Mut, Div {
+    syscall6(SYS_CLOCK, 1, &! TS_BUF, 0, 0, 0, 0)
+    TS_BUF[0] * 1000 + (TS_BUF[1] / 1000000)
+}
+
+fn pptr(slot: i64) -> i64 { (PATHS as i64) + slot * PSLOT }
+
+fn p_byte(slot: i64, b: i64) with Mut, Panic {
+    let n = PLEN[slot]
+    if n >= PSLOT - 2 { return }
+    PATHS[slot * PSLOT + n] = (b & 255) as u8
+    PATHS[slot * PSLOT + n + 1] = 0
+    PLEN[slot] = n + 1
+}
+
+fn p_lit(slot: i64, s: string) with Mut, Panic {
+    let n = str_len(s)
+    var i: i64 = 0
+    while i < n { p_byte(slot, str_char_at(s, i)); i = i + 1 }
+}
+
+fn p_int(slot: i64, v: i64) with Mut, Panic, Div {
+    if v >= 10 { p_int(slot, v / 10) }
+    p_byte(slot, 48 + (v % 10))
+}
+
+fn arg_len(i: i64) -> i64 with Panic {
+    var n: i64 = 0
+    while (CMD[ARG_OFF[i] + n] as i64) != 0 { n = n + 1 }
+    n
+}
+
+// Path "<dir argv[2]>/<stem><n><ext>"; n < 0 omits the number.
+fn path_in_dir(slot: i64, stem: string, n: i64, ext: string) with Mut, Panic, Div {
+    PLEN[slot] = 0
+    var k: i64 = 0
+    let dl = arg_len(2)
+    while k < dl { p_byte(slot, CMD[ARG_OFF[2] + k] as i64); k = k + 1 }
+    p_byte(slot, 47)
+    p_lit(slot, stem)
+    if n >= 0 { p_int(slot, n) }
+    p_lit(slot, ext)
+}
+
+fn path_devnull(slot: i64) with Mut, Panic {
+    PLEN[slot] = 0
+    p_lit(slot, "/dev/null")
+}
+
+fn load_proc(path: string) -> i64 with IO, Mut, Panic {
+    PLEN[0] = 0
+    p_lit(0, path)
+    let fd = syscall6(SYS_OPEN, pptr(0), 0, 0, 0, 0, 0)
+    if fd < 0 { die("cannot open proc file") }
+    var n: i64 = 0
+    while n < 60000 {
+        let r = syscall6(SYS_READ, fd, (FB as i64) + n, 60000 - n, 0, 0, 0)
+        if r <= 0 { break }
+        n = n + r
+    }
+    syscall6(SYS_CLOSE, fd, 0, 0, 0, 0, 0)
+    n
+}
+
+fn load_args_env() with IO, Mut, Panic {
+    let cn = load_proc("/proc/self/cmdline")
+    if cn > 16000 { die("command line too long") }
+    var start: i64 = 0
+    var i: i64 = 0
+    while i < cn {
+        CMD[i] = FB[i]
+        if (FB[i] as i64) == 0 {
+            if ARG_N < 63 { ARG_OFF[ARG_N] = start; ARG_N = ARG_N + 1 }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    let en = load_proc("/proc/self/environ")
+    let base = ENV_RAW as i64
+    var ec: i64 = 0
+    start = 0
+    i = 0
+    while i < en && ec < 500 {
+        ENV_RAW[i] = FB[i]
+        if (FB[i] as i64) == 0 {
+            if i > start { ENVP[ec] = base + start; ec = ec + 1 }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    ENVP[ec] = 0
+}
+
+fn arg_int(i: i64) -> i64 with Panic {
+    var r: i64 = 0
+    var k: i64 = 0
+    let n = arg_len(i)
+    while k < n { r = r * 10 + ((CMD[ARG_OFF[i] + k] as i64) - 48); k = k + 1 }
+    r
+}
+
+fn file_read(slot: i64) -> i64 with IO, Mut, Panic {
+    let fd = syscall6(SYS_OPEN, pptr(slot), 0, 0, 0, 0, 0)
+    if fd < 0 { die("cannot open input file") }
+    var n: i64 = 0
+    while true {
+        if n >= 3900000 { die("input file too large") }
+        let r = syscall6(SYS_READ, fd, (FB as i64) + n, 65536, 0, 0, 0)
+        if r == -4 { continue }
+        if r < 0 { die("read failed") }
+        if r == 0 { break }
+        n = n + r
+    }
+    syscall6(SYS_CLOSE, fd, 0, 0, 0, 0, 0)
+    FBLEN = n
+    n
+}
+
+fn write_all(fd: i64, addr: i64, len: i64) with IO, Mut, Panic {
+    var sent: i64 = 0
+    while sent < len {
+        let k = syscall6(SYS_WRITE, fd, addr + sent, len - sent, 0, 0, 0)
+        if k > 0 { sent = sent + k }
+        else if k != -4 { die("write failed") }
+    }
+}
+
+fn open_out(slot: i64) -> i64 with IO, Mut, Panic {
+    let fd = syscall6(SYS_OPEN, pptr(slot), O_WCT, 420, 0, 0, 0)
+    if fd < 0 { die("cannot create file") }
+    fd
+}
+
+fn ow_open(slot: i64) with IO, Mut, Panic { OWFD = open_out(slot); OWLEN = 0 }
+fn ow_flush() with IO, Mut, Panic {
+    if OWLEN > 0 { write_all(OWFD, OW as i64, OWLEN); OWLEN = 0 }
+}
+fn ow_close() with IO, Mut, Panic {
+    ow_flush()
+    syscall6(SYS_CLOSE, OWFD, 0, 0, 0, 0, 0)
+}
+fn ow_byte(b: i64) with IO, Mut, Panic {
+    if OWLEN >= 1048576 { ow_flush() }
+    OW[OWLEN] = (b & 255) as u8
+    OWLEN = OWLEN + 1
+}
+fn ow_lit(s: string) with IO, Mut, Panic {
+    let n = str_len(s)
+    var i: i64 = 0
+    while i < n { ow_byte(str_char_at(s, i)); i = i + 1 }
+}
+fn ow_tab() with IO, Mut, Panic { ow_byte(9) }
+fn ow_nl() with IO, Mut, Panic { ow_byte(10) }
+fn ow_int(v: i64) with IO, Mut, Panic, Div {
+    if v < 0 { ow_byte(45); ow_int(0 - v); return }
+    if v >= 10 { ow_int(v / 10) }
+    ow_byte(48 + (v % 10))
+}
+fn hex_digit(n: i64) -> i64 {
+    let d = n & 15
+    if d < 10 { return 48 + d }
+    87 + d
+}
+fn hex_nib(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    -1
+}
+fn ow_hexbyte(b: i64) with IO, Mut, Panic {
+    ow_byte(hex_digit((b >> 4) & 15))
+    ow_byte(hex_digit(b & 15))
+}
+
+// ------------------------------------------------------------------- pool
+fn av_reset() with Mut { AVLEN = 0; AVN = 0 }
+fn av_byte(b: i64) with Mut, Panic { AVBUF[AVLEN] = (b & 255) as u8; AVLEN = AVLEN + 1 }
+fn av_begin() with Mut, Panic { AVP[AVN] = (AVBUF as i64) + AVLEN; AVN = AVN + 1 }
+fn av_lit(s: string) with Mut, Panic {
+    av_begin()
+    let n = str_len(s)
+    var i: i64 = 0
+    while i < n { av_byte(str_char_at(s, i)); i = i + 1 }
+    av_byte(0)
+}
+fn av_arg(i: i64) with Mut, Panic {
+    av_begin()
+    var k: i64 = 0
+    let n = arg_len(i)
+    while k < n { av_byte(CMD[ARG_OFF[i] + k] as i64); k = k + 1 }
+    av_byte(0)
+}
+fn av_path(slot: i64) with Mut, Panic {
+    av_begin()
+    var k: i64 = 0
+    while k < PLEN[slot] { av_byte(PATHS[slot * PSLOT + k] as i64); k = k + 1 }
+    av_byte(0)
+}
+
+fn pool_init(jobs: i64) with Mut, Panic {
+    var i: i64 = 0
+    while i < MAXP { S_PID[i] = 0; i = i + 1 }
+    POOL_MAX = jobs
+    if POOL_MAX > MAXP { POOL_MAX = MAXP }
+    if POOL_MAX < 1 { POOL_MAX = 1 }
+    POOL_ACTIVE = 0
+    POOL_BAD = 0
+    POOL_DONE = 0
+}
+
+fn drain_fd(fd: i64, out_fd: i64) -> bool with IO, Mut, Panic {
+    let r = syscall6(SYS_READ, fd, IOBUF as i64, 65536, 0, 0, 0)
+    if r > 0 { write_all(out_fd, IOBUF as i64, r); return true }
+    if r == -4 { return true }
+    if r < 0 { die("pipe read failed") }
+    false
+}
+
+fn pool_step() with IO, Mut, Panic, Div {
+    var i: i64 = 0
+    while i < MAXP {
+        var ofd: i64 = 4294967295
+        var efd: i64 = 4294967295
+        if S_PID[i] != 0 {
+            if S_OFD[i] >= 0 { ofd = S_OFD[i] }
+            if S_EFD[i] >= 0 { efd = S_EFD[i] }
+        }
+        // struct pollfd { int fd; short events = POLLIN; short revents; }
+        POLLW[2 * i] = ofd | (1 << 32)
+        POLLW[2 * i + 1] = efd | (1 << 32)
+        i = i + 1
+    }
+    let rc = syscall6(SYS_POLL, &! POLLW, 96, 100, 0, 0, 0)
+    if rc < 0 && rc != -4 { die("poll failed") }
+    let t = now_ms()
+    i = 0
+    while i < MAXP {
+        if S_PID[i] != 0 {
+            if S_OFD[i] >= 0 && rc > 0 && ((POLLW[2 * i] >> 48) & 65535) != 0 {
+                if !drain_fd(S_OFD[i], S_OUT[i]) { syscall6(SYS_CLOSE, S_OFD[i], 0, 0, 0, 0, 0); S_OFD[i] = -1 }
+            }
+            if S_EFD[i] >= 0 && rc > 0 && ((POLLW[2 * i + 1] >> 48) & 65535) != 0 {
+                if !drain_fd(S_EFD[i], S_ERR[i]) { syscall6(SYS_CLOSE, S_EFD[i], 0, 0, 0, 0, 0); S_EFD[i] = -1 }
+            }
+            if S_OFD[i] < 0 && S_EFD[i] < 0 {
+                WAITW[0] = 0
+                let w = syscall6(SYS_WAIT4, S_PID[i], &! WAITW, 0, 0, 0, 0)
+                if w != S_PID[i] { die("wait4 failed") }
+                let st = WAITW[0] & 65535
+                var code = (st >> 8) & 255
+                if (st & 127) != 0 { code = 256 + (st & 127) }
+                if code != S_WANT[i] {
+                    print("BAD job tag="); print_int(S_TAG[i]); print(" exit="); print_int(code); println("")
+                    POOL_BAD = POOL_BAD + 1
+                }
+                syscall6(SYS_CLOSE, S_OUT[i], 0, 0, 0, 0, 0)
+                syscall6(SYS_CLOSE, S_ERR[i], 0, 0, 0, 0, 0)
+                S_PID[i] = 0
+                POOL_ACTIVE = POOL_ACTIVE - 1
+                POOL_DONE = POOL_DONE + 1
+            } else if t > S_DEAD[i] {
+                syscall6(SYS_KILL, S_PID[i], 9, 0, 0, 0, 0)
+                die("child timed out (not a verdict)")
+            }
+        }
+        i = i + 1
+    }
+}
+
+// Start the argv built with av_*; slots hold stdin, stdout and stderr paths.
+fn pool_start(in_slot: i64, out_slot: i64, err_slot: i64, want_exit: i64, tag: i64) with IO, Mut, Panic, Div {
+    while POOL_ACTIVE >= POOL_MAX { pool_step() }
+    var s: i64 = 0
+    while S_PID[s] != 0 { s = s + 1 }
+    AVP[AVN] = 0
+    S_OUT[s] = open_out(out_slot)
+    S_ERR[s] = open_out(err_slot)
+    // O_CLOEXEC = 524288: dup2 clears it on the copies the child keeps.
+    if syscall6(SYS_PIPE2, &! PIPEFD, 524288, 0, 0, 0, 0) != 0 { die("pipe2 failed") }
+    let or_fd = PIPEFD[0] & 4294967295
+    let ow_fd = (PIPEFD[0] >> 32) & 4294967295
+    if syscall6(SYS_PIPE2, &! PIPEFD, 524288, 0, 0, 0, 0) != 0 { die("pipe2 failed") }
+    let er_fd = PIPEFD[0] & 4294967295
+    let ew_fd = (PIPEFD[0] >> 32) & 4294967295
+    let pid = syscall6(SYS_FORK, 0, 0, 0, 0, 0, 0)
+    if pid < 0 { die("fork failed") }
+    if pid == 0 {
+        let fi = syscall6(SYS_OPEN, pptr(in_slot), 0, 0, 0, 0, 0)
+        if fi < 0 { syscall6(SYS_EXIT, 126, 0, 0, 0, 0, 0) }
+        syscall6(SYS_DUP2, fi, 0, 0, 0, 0, 0)
+        syscall6(SYS_DUP2, ow_fd, 1, 0, 0, 0, 0)
+        syscall6(SYS_DUP2, ew_fd, 2, 0, 0, 0, 0)
+        syscall6(SYS_EXECVE, AVP[0], AVP as i64, ENVP as i64, 0, 0, 0)
+        syscall6(SYS_EXIT, 127, 0, 0, 0, 0, 0)
+    }
+    syscall6(SYS_CLOSE, ow_fd, 0, 0, 0, 0, 0)
+    syscall6(SYS_CLOSE, ew_fd, 0, 0, 0, 0, 0)
+    S_PID[s] = pid
+    S_OFD[s] = or_fd
+    S_EFD[s] = er_fd
+    S_WANT[s] = want_exit
+    S_TAG[s] = tag
+    S_DEAD[s] = now_ms() + JOB_TIMEOUT_MS
+    POOL_ACTIVE = POOL_ACTIVE + 1
+}
+
+fn pool_wait_all() with IO, Mut, Panic, Div {
+    while POOL_ACTIVE > 0 { pool_step() }
+    if POOL_BAD != 0 { die("child processes failed") }
+}
+
+// ------------------------------------------------------------ job description
+struct Spec {
+    key: i64,       // key whose pk and kid the object names
+    signer: i64,    // key that signs
+    pv: i64,        // protected-header variant, 0 = the profile
+    paylen: i64,
+    aadlen: i64,
+    mode: i64,      // 0 sign Sig_structure; 1 ctx "x"; 2 ctx 00; 4 sign raw payload; 5 "Signature" label
+    ascii: i64,     // payload restricted to printable ASCII
+}
+
+fn valid_paylen(j: i64) -> i64 {
+    // boundary lengths first, then a deterministic spread up to the maximum
+    if j == 0 { return 32 }
+    if j == 1 { return 1 }
+    if j == 2 { return 300 }
+    if j == 3 { return 0 }
+    if j == 4 { return 22 }
+    if j == 5 { return 23 }
+    if j == 6 { return 24 }
+    if j == 7 { return 25 }
+    if j == 8 { return 255 }
+    if j == 9 { return 256 }
+    if j == 10 { return 257 }
+    if j == 11 { return 4096 }
+    if j == 12 { return 61743 }
+    if j == 13 { return 61744 }   // object of exactly 69,632 bytes (P3d)
+    if j == 14 { return 61744 }
+    if j == 15 { return 61744 }
+    let r = ((j * 7919 + 104729) * 48271) & 1048575
+    let c = j % 10
+    if c < 4 { return r % 257 }
+    if c < 7 { return 256 + (r % 3841) }
+    if c < 9 { return 4096 + (r % 16384) }
+    20000 + (r % 41745)
+}
+
+fn valid_aadlen(j: i64) -> i64 {
+    if j == 0 { return 16 }
+    if j == 1 { return 1 }
+    if j == 2 { return 40 }
+    if j == 3 { return 0 }
+    if j == 4 { return 23 }
+    if j == 5 { return 24 }
+    if j == 6 { return 255 }
+    if j == 7 { return 256 }
+    if j == 8 { return 4096 }
+    if j == 9 { return 65535 }
+    if j == 10 { return 65536 }
+    if j == 11 { return 69632 }
+    if j == 15 { return 69632 }
+    if (j % 5) == 0 { return 0 }
+    (j * 37) % 129
+}
+
+fn spec_of(j: i64) -> Spec {
+    var s = Spec { key: 0, signer: 0, pv: 0, paylen: 32, aadlen: 16, mode: 0, ascii: 0 }
+    if j < NVALID {
+        s.key = j % NKEYS
+        s.signer = s.key
+        s.paylen = valid_paylen(j)
+        s.aadlen = valid_aadlen(j)
+        return s
+    }
+    if j < 257 { s.pv = j - 215; return s }        // 216..256 -> variants 1..41
+    if j == 257 { s.paylen = 61745; return s }     // 69,633-byte object
+    if j == 258 { s.paylen = 61746; return s }
+    if j == 259 { s.paylen = 0; return s }         // sent back as nil
+    if j == 260 { s.ascii = 1; return s }          // sent back as tstr
+    if j == 261 { s.mode = 1; return s }
+    if j == 262 { s.mode = 2; return s }
+    if j == 263 { s.signer = 1; return s }
+    if j == 264 { s.mode = 4; return s }
+    if j == 265 { s.mode = 5; return s }
+    s
+}
+
+// ------------------------------------------------------------ job contents
+fn fill_random(b: &!CborBytes, n: i64, seed: i64, ascii: i64) with Mut, Panic, Div {
+    var x: i64 = (seed * 2654435761 + 12345) & 2147483647
+    var i: i64 = 0
+    while i < n {
+        x = (x * 1103515245 + 12345) & 2147483647
+        var v: i64 = (x >> 16) & 255
+        if ascii != 0 { v = 97 + (v % 26) }
+        (*b).data[i as usize] = v as u8
+        i = i + 1
+    }
+    (*b).len = n
+}
+
+fn sha_bytes(b: &CborBytes) -> SHA256Digest with Mut, Panic, Div {
+    var st = sha256_init()
+    var i: i64 = 0
+    while i < b.len { sha256_update_byte(&!st, (b.data[i as usize] as i64) & 255); i = i + 1 }
+    sha256_finalize(st)
+}
+
+fn sha_key(k: i64, tag: i64) -> SHA256Digest with Mut, Panic, Div {
+    var st = sha256_init()
+    let label = "sounio-c3-corpus-key-"
+    var i: i64 = 0
+    while i < str_len(label) { sha256_update_byte(&!st, str_char_at(label, i)); i = i + 1 }
+    sha256_update_byte(&!st, 48 + k)
+    sha256_update_byte(&!st, tag)
+    sha256_finalize(st)
+}
+
+fn pk_digest(k: i64) -> SHA256Digest with Mut, Panic, Div {
+    var st = sha256_init()
+    var i: i64 = 0
+    while i < 32 { sha256_update_byte(&!st, PKS[k * 32 + i] as i64); i = i + 1 }
+    sha256_finalize(st)
+}
+
+fn pb(p: &!CborBytes, b: i64) with Mut, Panic {
+    (*p).data[(*p).len as usize] = (b & 255) as u8
+    (*p).len = (*p).len + 1
+}
+fn pb_hex(p: &!CborBytes, s: string) with Mut, Panic {
+    var i: i64 = 0
+    while i + 1 < str_len(s) {
+        pb(p, (hex_nib(str_char_at(s, i)) << 4) | hex_nib(str_char_at(s, i + 1)))
+        i = i + 2
+    }
+}
+
+// n bytes of SHA-256(pk) from `from`
+fn pb_digest(p: &!CborBytes, k: i64, from: i64, n: i64) with Mut, Panic, Div {
+    let d = pk_digest(k)
+    var i: i64 = 0
+    while i < n { pb(p, (d.bytes[(from + i) as usize] as i64) & 255); i = i + 1 }
+}
+
+// Protected-header bytes for variant v (0 = the profile).
+fn build_protected(p: &!CborBytes, v: i64, k: i64) with IO, Mut, Panic, Div {
+    (*p).len = 0
+    if v >= 0 && v <= 11 {
+        pb_hex(p, "a201")
+        if v == 0 { pb_hex(p, "3832") }
+        if v == 1 { pb_hex(p, "26") }          // -7
+        if v == 2 { pb_hex(p, "3833") }        // -52
+        if v == 3 { pb_hex(p, "382f") }        // -48
+        if v == 4 { pb_hex(p, "3830") }        // -49
+        if v == 5 { pb_hex(p, "3831") }        // -50
+        if v == 6 { pb_hex(p, "27") }          // -8
+        if v == 7 { pb_hex(p, "1832") }        // +50
+        if v == 8 { pb_hex(p, "1833") }        // +51
+        if v == 9 { pb_hex(p, "71534c482d4453412d534841322d31323873") }
+        if v == 10 { pb_hex(p, "390032") }     // -51, non-minimal
+        if v == 11 { pb_hex(p, "3834") }       // -53
+        pb_hex(p, "0450")
+        pb_digest(p, k, 0, 16)
+        return
+    }
+    if v == 12 { pb_hex(p, "a3013832" ); pb_hex(p, "03000450"); pb_digest(p, k, 0, 16); return }
+    if v == 13 { pb_hex(p, "a30138320450"); pb_digest(p, k, 0, 16); pb_hex(p, "054100"); return }
+    if v == 14 { pb_hex(p, "a301383202810404" ); pb(p, 80); pb_digest(p, k, 0, 16); return }
+    if v == 15 { pb_hex(p, "a301383202810104" ); pb(p, 80); pb_digest(p, k, 0, 16); return }
+    if v == 16 { pb_hex(p, "a1013832"); return }                       // no kid
+    if v == 17 { pb_hex(p, "a10450"); pb_digest(p, k, 0, 16); return } // no alg
+    if v == 18 { pb_hex(p, "a0"); return }
+    if v == 19 { return }                                              // empty bstr
+    if v == 20 { pb_hex(p, "a20138320550"); pb_digest(p, k, 0, 16); return }
+    if v == 21 { pb_hex(p, "a20238320450"); pb_digest(p, k, 0, 16); return }
+    if v == 22 { pb_hex(p, "a2013832044f"); pb_digest(p, k, 0, 15); return }
+    if v == 23 { pb_hex(p, "a20138320451"); pb_digest(p, k, 0, 17); return }
+    if v == 24 { pb_hex(p, "a20138320440"); return }
+    if v == 25 { pb_hex(p, "a2013832045820"); pb_digest(p, k, 0, 32); return }
+    if v == 26 { pb_hex(p, "a2013832047061616161616161616161616161616161"); return }
+    if v == 27 { pb_hex(p, "a20450"); pb_digest(p, k, 0, 16); pb_hex(p, "013832"); return }
+    if v == 28 { pb_hex(p, "a2013832013832"); return }                // duplicate key
+    if v == 29 { pb_hex(p, "bf0138320450"); pb_digest(p, k, 0, 16); pb_hex(p, "ff"); return }
+    if v == 30 { pb_hex(p, "b8020138320450"); pb_digest(p, k, 0, 16); return }
+    if v == 31 { pb_hex(p, "a2180138320450"); pb_digest(p, k, 0, 16); return }
+    if v == 32 { pb_hex(p, "a2013832045810"); pb_digest(p, k, 0, 16); return }
+    if v == 33 { pb_hex(p, "a20138320450"); pb_digest(p, k, 0, 16); pb_hex(p, "00"); return }
+    if v == 34 { pb_hex(p, "82383250"); pb_digest(p, k, 0, 16); return }
+    if v == 35 { pb_hex(p, "d2a20138320450"); pb_digest(p, k, 0, 16); return }
+    if v == 36 { pb_hex(p, "a20138320450"); pb_digest(p, (k + 1) % NKEYS, 0, 16); return }
+    if v == 37 { pb_hex(p, "a20138320450"); pb_digest(p, k, 16, 16); return }
+    if v == 38 {
+        pb_hex(p, "a20138320450")
+        var i: i64 = 0
+        while i < 16 { pb(p, PKS[k * 32 + i] as i64); i = i + 1 }
+        return
+    }
+    if v == 39 { pb_hex(p, "a2013832045000000000000000000000000000000000"); return }
+    if v == 40 { pb_hex(p, "a20138322350"); pb_digest(p, k, 0, 16); return }
+    if v == 41 { pb_hex(p, "a20450"); pb_digest(p, k, 0, 16); pb_hex(p, "63616c673832"); return }
+    die("unknown protected variant")
+}
+
+// Variants 36..39 are well-formed profile headers with the wrong kid.
+fn variant_stage(v: i64) -> i64 {
+    if v >= 36 && v <= 39 { return 4 }
+    3
+}
+
+fn build_job(j: i64, prot: &!CborBytes, aad: &!CborBytes, pay: &!CborBytes) with IO, Mut, Panic, Div {
+    let s = spec_of(j)
+    build_protected(prot, s.pv, s.key)
+    fill_random(aad, s.aadlen, 2 * j + 1, 0)
+    fill_random(pay, s.paylen, 2 * j + 2, s.ascii)
+}
+
+// ------------------------------------------------------------ generation
+fn av_openssl() with Mut, Panic {
+    av_reset()
+    var i: i64 = 5
+    while i < ARG_N { av_arg(i); i = i + 1 }
+}
+
+fn gen_keys() with IO, Mut, Panic, Div {
+    path_devnull(1)
+    var k: i64 = 0
+    while k < NKEYS {
+        let a = sha_key(k, 97)
+        let b = sha_key(k, 98)
+        av_openssl()
+        av_lit("genpkey"); av_lit("-algorithm"); av_lit("SLH-DSA-SHA2-128s"); av_lit("-pkeyopt")
+        av_begin()
+        let pre = "hexseed:"
+        var i: i64 = 0
+        while i < str_len(pre) { av_byte(str_char_at(pre, i)); i = i + 1 }
+        i = 0
+        while i < 48 {
+            var v: i64 = 0
+            if i < 32 { v = (a.bytes[i as usize] as i64) & 255 } else { v = (b.bytes[(i - 32) as usize] as i64) & 255 }
+            av_byte(hex_digit(v >> 4)); av_byte(hex_digit(v & 15))
+            i = i + 1
+        }
+        av_byte(0)
+        av_lit("-out"); path_in_dir(2, "key", k, ".pem"); av_path(2)
+        path_in_dir(3, "log/genpkey", k, ".out"); path_in_dir(4, "log/genpkey", k, ".err")
+        pool_start(1, 3, 4, 0, k)
+        k = k + 1
+    }
+    pool_wait_all()
+    k = 0
+    while k < NKEYS {
+        av_openssl()
+        av_lit("pkey"); av_lit("-in"); path_in_dir(2, "key", k, ".pem"); av_path(2)
+        av_lit("-pubout"); av_lit("-outform"); av_lit("DER"); av_lit("-out")
+        path_in_dir(2, "key", k, ".der"); av_path(2)
+        path_in_dir(3, "log/pubout", k, ".out"); path_in_dir(4, "log/pubout", k, ".err")
+        pool_start(1, 3, 4, 0, k)
+        k = k + 1
+    }
+    pool_wait_all()
+    k = 0
+    while k < NKEYS {
+        path_in_dir(2, "key", k, ".der")
+        let n = file_read(2)
+        if n < 32 { die("short public key") }
+        var i: i64 = 0
+        while i < 32 { PKS[k * 32 + i] = FB[n - 32 + i]; i = i + 1 }
+        k = k + 1
+    }
+}
+
+fn write_bytes_file(slot: i64, p: &CborBytes) with IO, Mut, Panic {
+    ow_open(slot)
+    var i: i64 = 0
+    while i < p.len { ow_byte(p.data[i as usize] as i64); i = i + 1 }
+    ow_close()
+}
+
+// Write the message each job signs. Default: the Sig_structure from crypto::cbor.
+fn write_messages(prot: &!CborBytes, aad: &!CborBytes, pay: &!CborBytes, tbs: &!CborSigBuf) with IO, Mut, Panic, Div {
+    var j: i64 = 0
+    while j < NSIGN {
+        let s = spec_of(j)
+        build_job(j, prot, aad, pay)
+        if encode_sig_structure(prot, aad, pay, tbs) != 0 { die("encode_sig_structure refused") }
+        path_in_dir(2, "tbs/", j, ".bin")
+        ow_open(2)
+        if s.mode == 4 {
+            var i: i64 = 0
+            while i < (*pay).len { ow_byte((*pay).data[i as usize] as i64); i = i + 1 }
+        } else if s.mode == 5 {
+            // same structure with the context string "Signature" instead of "Signature1"
+            ow_byte(0x84)
+            ow_byte(0x69)
+            ow_lit("Signature")
+            var i: i64 = 12
+            while i < (*tbs).len { ow_byte((*tbs).data[i as usize] as i64); i = i + 1 }
+        } else {
+            var i: i64 = 0
+            while i < (*tbs).len { ow_byte((*tbs).data[i as usize] as i64); i = i + 1 }
+        }
+        ow_close()
+        j = j + 1
+    }
+}
+
+fn av_ctx(mode: i64) with Mut, Panic {
+    if mode == 1 { av_lit("-pkeyopt"); av_lit("context-string:x") }
+    if mode == 2 { av_lit("-pkeyopt"); av_lit("hexcontext-string:00") }
+}
+
+// phase 0 signs, phase 1 verifies the same bytes, phase 2 verifies the two
+// non-empty-context signatures WITHOUT a context (must fail).
+fn openssl_pass(phase: i64) -> i64 with IO, Mut, Panic, Div {
+    path_devnull(1)
+    var count: i64 = 0
+    var j: i64 = 0
+    while j < NSIGN {
+        let s = spec_of(j)
+        if phase != 2 || s.mode == 1 || s.mode == 2 {
+            av_openssl()
+            av_lit("pkeyutl")
+            if phase == 0 { av_lit("-sign") } else { av_lit("-verify") }
+            av_lit("-rawin")
+            av_lit("-inkey"); path_in_dir(2, "key", s.signer, ".pem"); av_path(2)
+            if phase == 0 { av_lit("-pkeyopt"); av_lit("deterministic:1") }
+            if phase != 2 { av_ctx(s.mode) }
+            av_lit("-in"); path_in_dir(2, "tbs/", j, ".bin"); av_path(2)
+            if phase == 0 { av_lit("-out") } else { av_lit("-sigfile") }
+            path_in_dir(2, "sig/", j, ".sig"); av_path(2)
+            path_in_dir(3, "log/ossl", j * 3 + phase, ".out")
+            path_in_dir(4, "log/ossl", j * 3 + phase, ".err")
+            var want: i64 = 0
+            if phase == 2 { want = 1 }
+            pool_start(1, 3, 4, want, j)
+            count = count + 1
+        }
+        j = j + 1
+    }
+    pool_wait_all()
+    count
+}
+
+fn load_sig(j: i64) with IO, Mut, Panic, Div {
+    path_in_dir(2, "sig/", j, ".sig")
+    let n = file_read(2)
+    if n != SIG_LEN { die("signature is not 7856 bytes") }
+    var i: i64 = 0
+    while i < n { SIG[i] = FB[i]; i = i + 1 }
+}
+
+fn ow_hex_cbor(p: &CborBytes) with IO, Mut, Panic {
+    var i: i64 = 0
+    while i < p.len { ow_hexbyte(p.data[i as usize] as i64); i = i + 1 }
+}
+fn ow_hex_obj() with IO, Mut, Panic {
+    var i: i64 = 0
+    while i < OLEN { ow_hexbyte(OBJ[i] as i64); i = i + 1 }
+}
+fn ow_hex_pk(k: i64) with IO, Mut, Panic {
+    var i: i64 = 0
+    while i < 32 { ow_hexbyte(PKS[k * 32 + i] as i64); i = i + 1 }
+}
+
+fn assemble_all(prot: &!CborBytes, aad: &!CborBytes, pay: &!CborBytes) with IO, Mut, Panic, Div {
+    var j: i64 = 0
+    while j < NSIGN {
+        build_job(j, prot, aad, pay)
+        load_sig(j)
+        path_in_dir(2, "asm/", j, ".in")
+        ow_open(2)
+        ow_lit("A\t"); ow_int(j); ow_tab()
+        ow_hex_cbor(prot); ow_tab()
+        ow_hex_cbor(aad); ow_tab()
+        ow_hex_cbor(pay); ow_tab()
+        var i: i64 = 0
+        while i < SIG_LEN { ow_hexbyte(SIG[i] as i64); i = i + 1 }
+        ow_nl()
+        ow_close()
+        j = j + 1
+    }
+    j = 0
+    while j < NSIGN {
+        av_reset()
+        av_arg(3)
+        path_in_dir(1, "asm/", j, ".in")
+        path_in_dir(3, "asm/", j, ".out")
+        path_in_dir(4, "asm/", j, ".err")
+        pool_start(1, 3, 4, 0, j)
+        j = j + 1
+    }
+    pool_wait_all()
+}
+
+// Load the twin's envelope for job j into OBJ and require its Sig_structure to
+// equal the crypto::cbor bytes for the same parts.
+fn load_assembled(j: i64, tbs: &CborSigBuf) with IO, Mut, Panic, Div {
+    path_in_dir(2, "asm/", j, ".out")
+    let n = file_read(2)
+    var p: i64 = 0
+    var tabs: i64 = 0
+    while p < n && tabs < 2 { if (FB[p] as i64) == 9 { tabs = tabs + 1 } p = p + 1 }
+    OLEN = 0
+    while p < n && (FB[p] as i64) != 9 {
+        OBJ[OLEN] = ((hex_nib(FB[p] as i64) << 4) | hex_nib(FB[p + 1] as i64)) as u8
+        OLEN = OLEN + 1
+        p = p + 2
+    }
+    p = p + 1
+    var i: i64 = 0
+    while i < tbs.len {
+        if p + 1 >= n { die("twin Sig_structure shorter than crypto::cbor's") }
+        let b = (hex_nib(FB[p] as i64) << 4) | hex_nib(FB[p + 1] as i64)
+        if b != ((tbs.data[i as usize] as i64) & 255) { die("twin Sig_structure differs from crypto::cbor") }
+        p = p + 2
+        i = i + 1
+    }
+    if p >= n || (FB[p] as i64) != 10 { die("twin Sig_structure longer than crypto::cbor's") }
+}
+
+// ------------------------------------------------------------ envelope splicing
+fn o_byte(b: i64) with Mut, Panic { OBJ[OLEN] = (b & 255) as u8; OLEN = OLEN + 1 }
+fn o_hex(s: string) with Mut, Panic {
+    var i: i64 = 0
+    while i + 1 < str_len(s) {
+        o_byte((hex_nib(str_char_at(s, i)) << 4) | hex_nib(str_char_at(s, i + 1)))
+        i = i + 2
+    }
+}
+fn o_head(major: i64, n: i64) with Mut, Panic {
+    let m = major << 5
+    if n < 24 { o_byte(m | n); return }
+    if n < 256 { o_byte(m | 24); o_byte(n); return }
+    if n < 65536 { o_byte(m | 25); o_byte(n >> 8); o_byte(n); return }
+    o_byte(m | 26); o_byte(n >> 24); o_byte(n >> 16); o_byte(n >> 8); o_byte(n)
+}
+fn o_content(p: &CborBytes) with Mut, Panic {
+    var i: i64 = 0
+    while i < p.len { o_byte(p.data[i as usize] as i64); i = i + 1 }
+}
+fn o_bstr(p: &CborBytes) with Mut, Panic { o_head(2, p.len); o_content(p) }
+fn o_sig_bytes(n: i64) with Mut, Panic {
+    var i: i64 = 0
+    while i < n {
+        if i < SIG_LEN { o_byte(SIG[i] as i64) } else { o_byte(0) }
+        i = i + 1
+    }
+}
+fn o_sig_item(n: i64) with Mut, Panic { o_head(2, n); o_sig_bytes(n) }
+
+// ------------------------------------------------------------ cases
+// Envelope mutants of the base job. Returns the expected stage, or -1 past the end.
+fn mutant(m: i64, p: &CborBytes, y: &CborBytes) -> i64 with Mut, Panic, Div {
+    OLEN = 0
+    // tags
+    if m == 1 { o_hex("84"); o_bstr(p); o_hex("a0"); o_bstr(y); o_sig_item(SIG_LEN); return 3 }
+    if m >= 2 && m <= 8 {
+        if m == 2 { o_hex("d1") }          // tag 17
+        if m == 3 { o_hex("d3") }          // tag 19
+        if m == 4 { o_hex("d862") }        // tag 98 COSE_Sign
+        if m == 5 { o_hex("d83d") }        // tag 61 CWT
+        if m == 6 { o_hex("d2d2") }        // nested 18
+        if m == 7 { o_hex("d812") }        // non-minimal 18
+        if m == 8 { o_hex("d90012") }
+        o_hex("84"); o_bstr(p); o_hex("a0"); o_bstr(y); o_sig_item(SIG_LEN)
+        return 2
+    }
+    if m == 9 { o_hex("d284d2"); o_bstr(p); o_hex("a0"); o_bstr(y); o_sig_item(SIG_LEN); return 2 }
+    if m == 10 { o_hex("d284"); o_bstr(p); o_hex("a0d2"); o_bstr(y); o_sig_item(SIG_LEN); return 2 }
+    // array shape
+    if m == 11 { o_hex("d283"); o_bstr(p); o_hex("a0"); o_bstr(y); return 3 }
+    if m == 12 { o_hex("d283"); o_bstr(p); o_bstr(y); o_sig_item(SIG_LEN); return 3 }
+    if m == 13 { o_hex("d285"); o_bstr(p); o_hex("a0"); o_bstr(y); o_sig_item(SIG_LEN); o_hex("00"); return 3 }
+    if m == 14 { o_hex("d283"); o_bstr(p); o_hex("a0"); o_bstr(y); o_sig_item(SIG_LEN); return 2 }
+    if m == 15 { o_hex("d285"); o_bstr(p); o_hex("a0"); o_bstr(y); o_sig_item(SIG_LEN); return 2 }
+    if m == 16 { o_hex("d29804"); o_bstr(p); o_hex("a0"); o_bstr(y); o_sig_item(SIG_LEN); return 2 }
+    if m == 17 { o_hex("d29f"); o_bstr(p); o_hex("a0"); o_bstr(y); o_sig_item(SIG_LEN); o_hex("ff"); return 2 }
+    if m == 18 { o_hex("d280"); return 3 }
+    if m == 19 { o_hex("d2a0"); return 3 }
+    // unprotected
+    if m >= 20 && m <= 29 {
+        o_hex("d284"); o_bstr(p)
+        var st: i64 = 3
+        if m == 20 { o_hex("a10450"); var i: i64 = 6; while i < 22 { o_byte(p.data[i as usize] as i64); i = i + 1 } }
+        if m == 21 { o_hex("a1013832") }
+        if m == 22 { o_hex("a10000") }
+        if m == 23 { o_hex("80") }
+        if m == 24 { o_hex("f6") }
+        if m == 25 { o_hex("40") }
+        if m == 26 { o_hex("b800"); st = 2 }
+        if m == 27 { o_hex("bfff"); st = 2 }
+        if m == 28 { o_hex("a1028104") }
+        if m == 29 { o_hex("a1f700"); st = 2 }
+        o_bstr(y); o_sig_item(SIG_LEN)
+        return st
+    }
+    // payload
+    if m >= 30 && m <= 39 {
+        o_hex("d284"); o_bstr(p); o_hex("a0")
+        var st: i64 = 3
+        if m == 30 { o_hex("f6") }                      // detached
+        if m == 31 { o_hex("f5") }
+        if m == 32 { o_hex("80") }
+        if m == 33 { o_hex("00") }
+        if m == 34 { o_hex("a0") }
+        if m == 35 { o_hex("5f"); o_bstr(y); o_hex("ff"); st = 2 }
+        if m == 36 { o_hex("590020"); o_content(y); st = 2 }
+        if m == 37 { o_hex("5a00000020"); o_content(y); st = 2 }
+        if m == 38 { o_hex("f7"); st = 2 }
+        if m == 39 { o_hex("fa3f800000"); st = 2 }
+        o_sig_item(SIG_LEN)
+        return st
+    }
+    // protected container
+    if m == 40 { o_hex("d284"); o_content(p); o_hex("a0"); o_bstr(y); o_sig_item(SIG_LEN); return 3 }
+    if m == 41 { o_hex("d284f6a0"); o_bstr(y); o_sig_item(SIG_LEN); return 3 }
+    if m == 42 { o_hex("d284590016"); o_content(p); o_hex("a0"); o_bstr(y); o_sig_item(SIG_LEN); return 2 }
+    if m == 43 { o_hex("d284a0a0"); o_bstr(y); o_sig_item(SIG_LEN); return 3 }
+    // signature
+    if m >= 44 && m <= 49 {
+        o_hex("d284"); o_bstr(p); o_hex("a0"); o_bstr(y)
+        if m == 44 { o_sig_item(SIG_LEN - 1) }
+        if m == 45 { o_sig_item(SIG_LEN + 1) }          // valid signature plus 00
+        if m == 46 { o_sig_item(0) }
+        if m == 47 { o_sig_item(64) }
+        if m == 48 { o_head(2, 2 * SIG_LEN); o_sig_bytes(SIG_LEN); o_sig_bytes(SIG_LEN) }
+        if m == 49 { o_hex("f6") }
+        return 3
+    }
+    if m == 50 { o_hex("d284"); o_bstr(p); o_hex("a0"); o_bstr(y); o_hex("5a00001eb0"); o_sig_bytes(SIG_LEN); return 2 }
+    if m == 51 { o_hex("d284"); o_bstr(p); o_hex("a0"); o_bstr(y); o_head(4, 1); o_sig_item(SIG_LEN); return 3 }
+    // trailing and truncated
+    if m >= 52 && m <= 56 {
+        o_hex("d284"); o_bstr(p); o_hex("a0"); o_bstr(y); o_sig_item(SIG_LEN)
+        if m == 52 { o_hex("00") }
+        if m == 53 { o_hex("ff") }
+        if m == 54 {
+            o_hex("d284"); o_bstr(p); o_hex("a0"); o_bstr(y); o_sig_item(SIG_LEN)
+        }
+        if m == 55 { OLEN = OLEN - 1 }
+        if m == 56 { OLEN = 1 }
+        return 2
+    }
+    if m == 57 { return 2 }                              // empty input
+    if m == 58 { o_hex("d2f820"); return 2 }
+    if m == 59 { var i: i64 = 0; while i < 60000 { o_byte(0x81); i = i + 1 } o_byte(0); return 3 }
+    if m == 60 { o_byte(0xd2); var i: i64 = 0; while i < 60000 { o_byte(0x81); i = i + 1 } o_byte(0); return 3 }
+    if m == 61 { var i: i64 = 0; while i < 100000 { o_byte(0); i = i + 1 } return 1 }
+    if m == 62 { o_hex("d28462c328a0"); o_bstr(y); o_sig_item(SIG_LEN); return 2 }  // bad UTF-8
+    -1
+}
+
+const NMUTANT: i64 = 62
+
+// Case list: [0,216) valid; 41 protected variants; 4 whole-job cases;
+// NMUTANT envelope mutants; 7 signature-stage and key/aad cases.
+const C_VARIANT: i64 = 216
+const C_JOBS: i64 = 257
+const C_MUTANT: i64 = 261
+const C_NEG: i64 = 323
+const NCASE: i64 = 337
+
+struct CasePlan {
+    stage: i64,
+    pk_len: i64,
+    pk_key: i64,
+    class: i64,     // 1 valid, 2 profile/kid/size/cbor refusal, 3 signature-stage refusal
+}
+
+// Leaves the object in OBJ and the external_aad in `aad`.
+fn build_case(c: i64, prot: &!CborBytes, aad: &!CborBytes, pay: &!CborBytes, tbs: &!CborSigBuf) -> CasePlan with IO, Mut, Panic, Div {
+    var plan = CasePlan { stage: 0, pk_len: 32, pk_key: 0, class: 2 }
+    var j: i64 = BASE_JOB
+    var m: i64 = 0
+    var neg: i64 = -1
+    if c < C_VARIANT { j = c; plan.class = 1 }
+    else if c < C_JOBS { j = 216 + (c - C_VARIANT); plan.stage = variant_stage(c - C_VARIANT + 1) }
+    else if c < C_MUTANT {
+        j = 257 + (c - C_JOBS)                           // 257, 258, 259, 260
+        plan.stage = 1
+        if j >= 259 { plan.stage = 3 }
+    } else if c < C_NEG { m = c - C_MUTANT + 1 }
+    else { neg = c - C_NEG }
+    if neg >= 0 && neg <= 4 { j = 261 + neg; plan.stage = 5; plan.class = 3 }
+
+    let s = spec_of(j)
+    plan.pk_key = s.key
+    build_job(j, prot, aad, pay)
+    load_sig(j)
+    if encode_sig_structure(prot, aad, pay, tbs) != 0 { die("encode_sig_structure refused") }
+    load_assembled(j, tbs)
+
+    if j == 259 { OLEN = 0; o_hex("d284"); o_bstr(prot); o_hex("a0f6"); o_sig_item(SIG_LEN) }
+    if j == 260 { OLEN = 0; o_hex("d284"); o_bstr(prot); o_hex("a0"); o_head(3, (*pay).len); o_content(pay); o_sig_item(SIG_LEN) }
+    if m > 0 {
+        let st = mutant(m, prot, pay)
+        if st < 0 { die("mutant index out of range") }
+        plan.stage = st
+    }
+    if neg == 5 { plan.stage = 5; plan.class = 3; (*aad).data[(*aad).len as usize] = 0; (*aad).len = (*aad).len + 1 }
+    if neg == 6 {                                        // payload changed after signing
+        plan.stage = 5; plan.class = 3
+        OLEN = 0; o_hex("d284"); o_bstr(prot); o_hex("a0"); o_head(2, (*pay).len)
+        o_content(pay); OBJ[OLEN - 1] = ((OBJ[OLEN - 1] as i64) ^ 0x80) as u8; o_sig_item(SIG_LEN)
+    }
+    if neg == 7 {                                        // all-zero signature
+        plan.stage = 5; plan.class = 3
+        var i: i64 = 0
+        while i < SIG_LEN { OBJ[OLEN - 1 - i] = 0; i = i + 1 }
+    }
+    if neg == 8 { plan.pk_len = 31; plan.stage = 4 }
+    if neg == 9 { plan.pk_len = 33; plan.stage = 4 }
+    if neg == 10 { plan.pk_len = 0; plan.stage = 4 }
+    if neg == 11 { plan.pk_len = 64; plan.stage = 4 }
+    if neg == 12 { plan.pk_key = 1; plan.stage = 4 }     // a different, well-formed key
+    if neg == 13 { fill_random(aad, 69633, 5, 0); plan.stage = 1 }
+    plan
+}
+
+fn ow_case_pk(plan: CasePlan) with IO, Mut, Panic, Div {
+    var i: i64 = 0
+    while i < plan.pk_len {
+        if i < 32 { ow_hexbyte(PKS[plan.pk_key * 32 + i] as i64) } else { ow_hexbyte(0) }
+        i = i + 1
+    }
+}
+
+fn ow_digest(d: &SHA256Digest) with IO, Mut, Panic {
+    var i: i64 = 0
+    while i < 32 { ow_hexbyte((d.bytes[i as usize] as i64) & 255); i = i + 1 }
+}
+
+fn write_cases(prot: &!CborBytes, aad: &!CborBytes, pay: &!CborBytes, tbs: &!CborSigBuf) with IO, Mut, Panic, Div {
+    var chunk: i64 = 0
+    while chunk < NCHUNK {
+        path_in_dir(5, "cases.", chunk, ".tsv")
+        ow_open(5)
+        var c: i64 = chunk
+        while c < NCASE {
+            let plan = build_case(c, prot, aad, pay, tbs)
+            ow_lit("V\t"); ow_int(c); ow_tab()
+            ow_case_pk(plan); ow_tab()
+            ow_hex_cbor(aad); ow_tab()
+            ow_hex_obj(); ow_nl()
+            c = c + NCHUNK
+        }
+        ow_close()
+        chunk = chunk + 1
+    }
+    // expected.tsv: id class stage calls object_len aad_len payload_len payload_sha
+    path_in_dir(5, "expected", -1, ".tsv")
+    ow_open(5)
+    // every case is rebuilt, so each row describes exactly the bytes written above
+    var c: i64 = 0
+    while c < NCASE {
+        let plan = build_case(c, prot, aad, pay, tbs)
+        var calls: i64 = 0
+        if plan.stage == 0 || plan.stage == 5 { calls = 1 }
+        var accept: i64 = 0
+        if plan.stage == 0 { accept = 1 }
+        ow_int(c); ow_tab(); ow_int(plan.class); ow_tab()
+        ow_int(accept); ow_tab(); ow_int(plan.stage); ow_tab(); ow_int(calls); ow_tab()
+        ow_int(OLEN); ow_tab(); ow_int((*aad).len); ow_tab()
+        if plan.stage == 0 {
+            ow_int((*pay).len); ow_tab()
+            let d = sha_bytes(pay)
+            ow_digest(&d)
+        } else {
+            ow_lit("0\t-")
+        }
+        ow_nl()
+        c = c + 1
+    }
+    ow_close()
+}
+
+// One flip line. region: 0 protected, 1 payload, 2 external_aad, 3 signature, 4 heads.
+fn flip_line(id: i64, random: bool, on_aad: bool, lo: i64, hi: i64, seed: i64, count: i64, k: i64, aad: &CborBytes) with IO, Mut, Panic, Div {
+    if random { ow_lit("X\t") } else { ow_lit("F\t") }
+    ow_int(id); ow_tab()
+    if on_aad { ow_byte(65) } else { ow_byte(79) }
+    ow_tab(); ow_int(lo); ow_tab(); ow_int(hi)
+    if random { ow_tab(); ow_int(seed); ow_tab(); ow_int(count) }
+    ow_tab(); ow_hex_pk(k); ow_tab(); ow_hex_cbor(aad); ow_tab(); ow_hex_obj(); ow_nl()
+}
+
+// Flip tasks are numbered globally; task t goes to chunk t % NCHUNK. This walks
+// every task once, writing only the lines of `chunk` (chunk = -1 writes the
+// expectation table instead). Returns the number of tasks.
+fn flip_pass(chunk: i64, prot: &!CborBytes, aad: &!CborBytes, pay: &!CborBytes, tbs: &!CborSigBuf) -> i64 with IO, Mut, Panic, Div {
+    var t: i64 = 0
+    var j: i64 = 0
+    while j < NVALID {
+        let s = spec_of(j)
+        var yh: i64 = 1
+        if s.paylen >= 24 { yh = 2 }
+        if s.paylen >= 256 { yh = 3 }
+        let pay_at = 26 + yh
+        let sig_head = pay_at + s.paylen
+        let sig_at = sig_head + 3
+        var loaded = false
+        var region: i64 = 0
+        while region < 5 {
+            var lo: i64 = 3 * 8
+            var hi: i64 = 25 * 8
+            if region == 1 { lo = pay_at * 8; hi = (pay_at + s.paylen) * 8 }
+            if region == 2 { lo = 0; hi = s.aadlen * 8 }
+            if region == 3 { lo = sig_at * 8; hi = (sig_at + SIG_LEN) * 8 }
+            // heads: tag/array/protected head, unprotected and payload head, signature head
+            var parts: i64 = 1
+            if region == 4 { parts = 3 }
+            var part: i64 = 0
+            while part < parts {
+                if region == 4 {
+                    if part == 0 { lo = 0; hi = 3 * 8 }
+                    if part == 1 { lo = 25 * 8; hi = pay_at * 8 }
+                    if part == 2 { lo = sig_head * 8; hi = sig_at * 8 }
+                }
+                let full = j < 3
+                var wanted = hi > lo
+                if region == 4 && !full { wanted = false }
+                var at: i64 = lo
+                while wanted {
+                    var end = hi
+                    if full && end > at + FLIP_STEP { end = at + FLIP_STEP }
+                    var count = end - at
+                    if !full { count = 8; end = hi; at = lo }
+                    var calls: i64 = count
+                    if region == 0 { calls = 0 }
+                    if region == 4 { calls = -1 }
+                    if chunk < 0 {
+                        // id region job full tested calls
+                        var fl: i64 = 0
+                        if full { fl = 1 }
+                        ow_int(t); ow_tab(); ow_int(region); ow_tab(); ow_int(j); ow_tab()
+                        ow_int(fl); ow_tab(); ow_int(count); ow_tab(); ow_int(calls); ow_nl()
+                    } else if (t % NCHUNK) == chunk {
+                        if !loaded {
+                            build_job(j, prot, aad, pay)
+                            if encode_sig_structure(prot, aad, pay, tbs) != 0 { die("encode refused") }
+                            load_assembled(j, tbs)
+                            if OLEN != sig_at + SIG_LEN { die("unexpected object layout") }
+                            loaded = true
+                        }
+                        flip_line(t, !full, region == 2, at, end, j * 8 + region + 1, count, s.key, aad)
+                    }
+                    t = t + 1
+                    at = end
+                    wanted = full && at < hi
+                }
+                part = part + 1
+            }
+            region = region + 1
+        }
+        j = j + 1
+    }
+    t
+}
+
+fn mkdir_in(sub: string) with IO, Mut, Panic, Div {
+    path_in_dir(2, sub, -1, "")
+    let rc = syscall6(SYS_MKDIR, pptr(2), 493, 0, 0, 0, 0)
+    if rc != 0 && rc != -17 { die("mkdir failed") }
+}
+
+fn cmd_gen() with IO, Mut, Panic, Div {
+    if ARG_N < 6 { die("usage: gen <dir> <twin> <jobs> <openssl...>") }
+    pool_init(arg_int(4))
+    mkdir_in("")
+    mkdir_in("log"); mkdir_in("tbs"); mkdir_in("sig"); mkdir_in("asm")
+    var prot = cbor_bytes_empty()
+    var aad = cbor_bytes_empty()
+    var pay = cbor_bytes_empty()
+    var tbs = cbor_sig_buf_empty()
+    gen_keys()
+    write_messages(&!prot, &!aad, &!pay, &!tbs)
+    let signed = openssl_pass(0)
+    let verified = openssl_pass(1)
+    let ctx_refused = openssl_pass(2)
+    assemble_all(&!prot, &!aad, &!pay)
+    write_cases(&!prot, &!aad, &!pay, &!tbs)
+    var chunk: i64 = 0
+    while chunk < NCHUNK {
+        path_in_dir(5, "flips.", chunk, ".tsv")
+        ow_open(5)
+        flip_pass(chunk, &!prot, &!aad, &!pay, &!tbs)
+        ow_close()
+        chunk = chunk + 1
+    }
+    path_in_dir(5, "flips_expected", -1, ".tsv")
+    ow_open(5)
+    let tasks = flip_pass(-1, &!prot, &!aad, &!pay, &!tbs)
+    ow_close()
+    path_in_dir(5, "gen_summary", -1, ".txt")
+    ow_open(5)
+    ow_lit("signatures_created_in_sounio=0\n")
+    ow_lit("openssl_signatures="); ow_int(signed); ow_nl()
+    ow_lit("openssl_verified_same_bytes="); ow_int(verified); ow_nl()
+    ow_lit("openssl_ctx_signatures_refused_without_ctx="); ow_int(ctx_refused); ow_nl()
+    ow_lit("openssl_verified_valid_case_jobs="); ow_int(NVALID); ow_nl()
+    ow_lit("verification_cases="); ow_int(NCASE); ow_nl()
+    ow_lit("flip_tasks="); ow_int(tasks); ow_nl()
+    ow_close()
+    println("gen: OK")
+}
+
+// ------------------------------------------------------------ run and compare
+var E_CLASS: [i64; 512] = [0; 512]
+var E_ACC: [i64; 512] = [0; 512]
+var E_STAGE: [i64; 512] = [0; 512]
+var E_CALLS: [i64; 512] = [0; 512]
+var E_OLEN: [i64; 512] = [0; 512]
+var E_PLEN: [i64; 512] = [0; 512]
+var E_SHA: [u8; 32768] = [0; 32768]
+// results per implementation i (0 sounio, 1 twin): index i * 512 + case
+var R_SEEN: [i64; 1024] = [0; 1024]
+var R_ACC: [i64; 1024] = [0; 1024]
+var R_STAGE: [i64; 1024] = [0; 1024]
+var R_CALLS: [i64; 1024] = [0; 1024]
+var R_COMPRESS: [i64; 1024] = [0; 1024]
+var R_PLEN: [i64; 1024] = [0; 1024]
+var R_SHA: [u8; 65536] = [0; 65536]
+var F_REGION: [i64; 8192] = [0; 8192]
+var F_JOB: [i64; 8192] = [0; 8192]
+var F_FULL: [i64; 8192] = [0; 8192]
+var F_TESTED: [i64; 8192] = [0; 8192]
+var F_CALLS: [i64; 8192] = [0; 8192]
+// per implementation: index i * 8192 + task
+var G_SEEN: [i64; 16384] = [0; 16384]
+var G_TESTED: [i64; 16384] = [0; 16384]
+var G_ACC: [i64; 16384] = [0; 16384]
+var G_CALLS: [i64; 16384] = [0; 16384]
+var G_SILENT: [i64; 16384] = [0; 16384]
+var CUR: i64 = 0
+
+// Next tab/newline separated field of FB; returns its start, leaves CUR after
+// the separator.
+fn next_field() -> i64 with Mut, Panic {
+    let s = CUR
+    while CUR < FBLEN && (FB[CUR] as i64) != 9 && (FB[CUR] as i64) != 10 { CUR = CUR + 1 }
+    CUR = CUR + 1
+    s
+}
+fn next_int() -> i64 with Mut, Panic {
+    var p = next_field()
+    var neg = false
+    if (FB[p] as i64) == 45 { neg = true; p = p + 1 }
+    var r: i64 = 0
+    while p < CUR - 1 {
+        let c = FB[p] as i64
+        if c < 48 || c > 57 { return -999999 }
+        r = r * 10 + (c - 48)
+        p = p + 1
+    }
+    if neg { return 0 - r }
+    r
+}
+
+fn load_expected() -> i64 with IO, Mut, Panic, Div {
+    path_in_dir(2, "expected", -1, ".tsv")
+    file_read(2)
+    CUR = 0
+    var n: i64 = 0
+    while CUR < FBLEN {
+        let c = next_int()
+        if c != n || c >= 512 { die("bad expected.tsv") }
+        E_CLASS[c] = next_int()
+        E_ACC[c] = next_int()
+        E_STAGE[c] = next_int()
+        E_CALLS[c] = next_int()
+        E_OLEN[c] = next_int()
+        let aadlen = next_int()
+        E_PLEN[c] = next_int()
+        let s = next_field()
+        var i: i64 = 0
+        while i < 64 && s + i < CUR - 1 { E_SHA[c * 64 + i] = FB[s + i]; i = i + 1 }
+        n = n + 1
+    }
+    n
+}
+
+fn load_flip_expected() -> i64 with IO, Mut, Panic, Div {
+    path_in_dir(2, "flips_expected", -1, ".tsv")
+    file_read(2)
+    CUR = 0
+    var n: i64 = 0
+    while CUR < FBLEN {
+        let t = next_int()
+        if t != n || t >= 8192 { die("bad flips_expected.tsv") }
+        F_REGION[t] = next_int()
+        F_JOB[t] = next_int()
+        F_FULL[t] = next_int()
+        F_TESTED[t] = next_int()
+        F_CALLS[t] = next_int()
+        n = n + 1
+    }
+    n
+}
+
+fn parse_results(who: i64, chunk: i64) with IO, Mut, Panic, Div {
+    if who == 0 { path_in_dir(2, "out/sounio.cases.", chunk, ".out") } else { path_in_dir(2, "out/twin.cases.", chunk, ".out") }
+    file_read(2)
+    CUR = 0
+    while CUR < FBLEN {
+        let tag = next_field()
+        if (FB[tag] as i64) != 82 { die("unexpected line in case output") }
+        let c = next_int()
+        if c < 0 || c >= 512 { die("bad case id") }
+        let k = who * 512 + c
+        R_SEEN[k] = R_SEEN[k] + 1
+        R_ACC[k] = next_int()
+        R_STAGE[k] = next_int()
+        R_CALLS[k] = next_int()
+        R_COMPRESS[k] = next_int()
+        R_PLEN[k] = next_int()
+        let s = next_field()
+        var i: i64 = 0
+        while i < 64 && s + i < CUR - 1 { R_SHA[k * 64 + i] = FB[s + i]; i = i + 1 }
+    }
+}
+
+fn parse_flips(who: i64, chunk: i64) with IO, Mut, Panic, Div {
+    if who == 0 { path_in_dir(2, "out/sounio.flips.", chunk, ".out") } else { path_in_dir(2, "out/twin.flips.", chunk, ".out") }
+    file_read(2)
+    CUR = 0
+    while CUR < FBLEN {
+        let tag = next_field()
+        if (FB[tag] as i64) != 70 { die("unexpected line in flip output") }
+        let t = next_int()
+        if t < 0 || t >= 8192 { die("bad flip id") }
+        next_field()      // target
+        next_field()      // lo
+        next_field()      // hi
+        let k = who * 8192 + t
+        G_SEEN[k] = G_SEEN[k] + 1
+        G_TESTED[k] = next_int()
+        G_ACC[k] = next_int()
+        G_CALLS[k] = next_int()
+        G_SILENT[k] = next_int()
+        next_field()      // first accepted
+    }
+}
+
+// Anomaly rule: copy the full input line before anyone decides who is wrong.
+fn log_anomaly(kind: i64, id: i64, anom_fd: i64) with IO, Mut, Panic, Div {
+    path_in_dir(2, "cases.", id % NCHUNK, ".tsv")
+    if kind != 0 { path_in_dir(2, "flips.", id % NCHUNK, ".tsv") }
+    let n = file_read(2)
+    var p: i64 = 0
+    while p < n {
+        var e = p
+        while e < n && (FB[e] as i64) != 10 { e = e + 1 }
+        var q = p + 2
+        var v: i64 = 0
+        while q < e && (FB[q] as i64) != 9 { v = v * 10 + ((FB[q] as i64) - 48); q = q + 1 }
+        if v == id { write_all(anom_fd, (FB as i64) + p, e - p + 1); return }
+        p = e + 1
+    }
+}
+
+fn pass_word(ok: bool) with IO, Mut, Panic { if ok { ow_lit("held") } else { ow_lit("failed") } }
+
+fn cmd_run() with IO, Mut, Panic, Div {
+    if ARG_N < 6 { die("usage: run <dir> <cli> <twin> <jobs>") }
+    pool_init(arg_int(5))
+    mkdir_in("out")
+    let t0 = now_ms()
+    var kind: i64 = 0
+    while kind < 2 {
+        var chunk: i64 = 0
+        while chunk < NCHUNK {
+            var who: i64 = 0
+            while who < 2 {
+                av_reset()
+                av_arg(3 + who)
+                if kind == 0 {
+                    path_in_dir(1, "cases.", chunk, ".tsv")
+                    if who == 0 { path_in_dir(3, "out/sounio.cases.", chunk, ".out"); path_in_dir(4, "out/sounio.cases.", chunk, ".err") }
+                    else { path_in_dir(3, "out/twin.cases.", chunk, ".out"); path_in_dir(4, "out/twin.cases.", chunk, ".err") }
+                } else {
+                    path_in_dir(1, "flips.", chunk, ".tsv")
+                    if who == 0 { path_in_dir(3, "out/sounio.flips.", chunk, ".out"); path_in_dir(4, "out/sounio.flips.", chunk, ".err") }
+                    else { path_in_dir(3, "out/twin.flips.", chunk, ".out"); path_in_dir(4, "out/twin.flips.", chunk, ".err") }
+                }
+                pool_start(1, 3, 4, 0, kind * 1000 + who * 100 + chunk)
+                who = who + 1
+            }
+            chunk = chunk + 1
+        }
+        kind = kind + 1
+    }
+    pool_wait_all()
+    let wall = now_ms() - t0
+
+    let ncase = load_expected()
+    let ntask = load_flip_expected()
+    var chunk: i64 = 0
+    while chunk < NCHUNK {
+        parse_results(0, chunk); parse_results(1, chunk)
+        parse_flips(0, chunk); parse_flips(1, chunk)
+        chunk = chunk + 1
+    }
+
+    path_in_dir(6, "anomalies", -1, ".tsv")
+    let anom = open_out(6)
+    var anomalies: i64 = 0
+
+    // verification cases
+    var valid_n: i64 = 0
+    var valid_ok_s: i64 = 0
+    var valid_ok_t: i64 = 0
+    var ref_n: i64 = 0
+    var ref_ok_s: i64 = 0
+    var ref_ok_t: i64 = 0
+    var ref_calls_s: i64 = 0
+    var ref_calls_t: i64 = 0
+    var ref_hash_s: i64 = 0
+    var neg_n: i64 = 0
+    var neg_ok: i64 = 0
+    var exact_n: i64 = 0
+    var exact_ok: i64 = 0
+    var over_n: i64 = 0
+    var over_ok: i64 = 0
+    var mismatch_expected: i64 = 0
+    var disagree: i64 = 0
+    path_in_dir(5, "results", -1, ".tsv")
+    ow_open(5)
+    ow_lit("case\tclass\tobject_len\texp_accept\texp_stage\texp_calls\ts_accept\ts_stage\ts_calls\ts_compress\tt_accept\tt_stage\tt_calls\n")
+    var c: i64 = 0
+    while c < ncase {
+        let s = c
+        let t = 512 + c
+        if R_SEEN[s] != 1 || R_SEEN[t] != 1 { die("case missing or duplicated in output") }
+        var differ = R_ACC[s] != R_ACC[t] || R_STAGE[s] != R_STAGE[t] || R_CALLS[s] != R_CALLS[t] || R_PLEN[s] != R_PLEN[t]
+        var i: i64 = 0
+        while i < 64 && E_ACC[c] == 1 { if (R_SHA[s * 64 + i] as i64) != (R_SHA[t * 64 + i] as i64) { differ = true } i = i + 1 }
+        var wrong = false
+        var k: i64 = 0
+        while k < 2 {
+            let r = k * 512 + c
+            if R_ACC[r] != E_ACC[c] || R_STAGE[r] != E_STAGE[c] || R_CALLS[r] != E_CALLS[c] || R_PLEN[r] != E_PLEN[c] { wrong = true }
+            if (R_CALLS[r] == 0) != (R_COMPRESS[r] == 0) { wrong = true }
+            i = 0
+            while i < 64 && E_ACC[c] == 1 { if (R_SHA[r * 64 + i] as i64) != (E_SHA[c * 64 + i] as i64) { wrong = true } i = i + 1 }
+            k = k + 1
+        }
+        if differ { disagree = disagree + 1 }
+        if wrong { mismatch_expected = mismatch_expected + 1 }
+        if differ || wrong { anomalies = anomalies + 1; log_anomaly(0, c, anom) }
+        if E_CLASS[c] == 1 {
+            valid_n = valid_n + 1
+            valid_ok_s = valid_ok_s + R_ACC[s]
+            valid_ok_t = valid_ok_t + R_ACC[t]
+            if E_OLEN[c] == 69632 { exact_n = exact_n + 1; if R_ACC[s] == 1 && R_ACC[t] == 1 { exact_ok = exact_ok + 1 } }
+        }
+        if E_CLASS[c] == 2 {
+            ref_n = ref_n + 1
+            if R_ACC[s] == 0 { ref_ok_s = ref_ok_s + 1 }
+            if R_ACC[t] == 0 { ref_ok_t = ref_ok_t + 1 }
+            ref_calls_s = ref_calls_s + R_CALLS[s]
+            ref_calls_t = ref_calls_t + R_CALLS[t]
+            ref_hash_s = ref_hash_s + R_COMPRESS[s]
+            if E_OLEN[c] == 69633 { over_n = over_n + 1; if R_ACC[s] == 0 && R_ACC[t] == 0 && R_STAGE[s] == 1 && R_STAGE[t] == 1 { over_ok = over_ok + 1 } }
+        }
+        if E_CLASS[c] == 3 { neg_n = neg_n + 1; if R_ACC[s] == 0 && R_ACC[t] == 0 { neg_ok = neg_ok + 1 } }
+        ow_int(c); ow_tab(); ow_int(E_CLASS[c]); ow_tab(); ow_int(E_OLEN[c]); ow_tab()
+        ow_int(E_ACC[c]); ow_tab(); ow_int(E_STAGE[c]); ow_tab(); ow_int(E_CALLS[c]); ow_tab()
+        ow_int(R_ACC[s]); ow_tab(); ow_int(R_STAGE[s]); ow_tab(); ow_int(R_CALLS[s]); ow_tab(); ow_int(R_COMPRESS[s]); ow_tab()
+        ow_int(R_ACC[t]); ow_tab(); ow_int(R_STAGE[t]); ow_tab(); ow_int(R_CALLS[t]); ow_nl()
+        c = c + 1
+    }
+    ow_close()
+
+    // flips: [region] totals; full-coverage totals separately
+    var tot: [i64; 5] = [0; 5]
+    var full: [i64; 5] = [0; 5]
+    var rnd: [i64; 5] = [0; 5]
+    var acc_s: [i64; 5] = [0; 5]
+    var acc_t: [i64; 5] = [0; 5]
+    var calls_s: [i64; 5] = [0; 5]
+    var calls_t: [i64; 5] = [0; 5]
+    var silent: i64 = 0
+    var flip_bad: i64 = 0
+    var t: i64 = 0
+    while t < ntask {
+        let s = t
+        let w = 8192 + t
+        if G_SEEN[s] != 1 || G_SEEN[w] != 1 { die("flip task missing or duplicated in output") }
+        let g = F_REGION[t]
+        tot[g] = tot[g] + F_TESTED[t]
+        if F_FULL[t] == 1 { full[g] = full[g] + F_TESTED[t] } else { rnd[g] = rnd[g] + F_TESTED[t] }
+        acc_s[g] = acc_s[g] + G_ACC[s]
+        acc_t[g] = acc_t[g] + G_ACC[w]
+        calls_s[g] = calls_s[g] + G_CALLS[s]
+        calls_t[g] = calls_t[g] + G_CALLS[w]
+        silent = silent + G_SILENT[s] + G_SILENT[w]
+        let differ = G_TESTED[s] != G_TESTED[w] || G_ACC[s] != G_ACC[w] || G_CALLS[s] != G_CALLS[w]
+        var wrong = G_TESTED[s] != F_TESTED[t] || G_TESTED[w] != F_TESTED[t] || G_ACC[s] != 0 || G_ACC[w] != 0
+        if F_CALLS[t] >= 0 && (G_CALLS[s] != F_CALLS[t] || G_CALLS[w] != F_CALLS[t]) { wrong = true }
+        if differ { disagree = disagree + 1 }
+        if wrong { flip_bad = flip_bad + 1 }
+        if differ || wrong { anomalies = anomalies + 1; log_anomaly(1, t, anom) }
+        t = t + 1
+    }
+    syscall6(SYS_CLOSE, anom, 0, 0, 0, 0, 0)
+
+    let p3a = valid_n >= 200 && valid_ok_s == valid_n && valid_ok_t == valid_n
+    let p3b = ref_n > 0 && ref_ok_s == ref_n && ref_ok_t == ref_n && ref_calls_s == 0 && ref_calls_t == 0 && ref_hash_s == 0
+    var p3c = silent == 0 && flip_bad == 0
+    var g: i64 = 0
+    while g < 4 { if acc_s[g] != 0 || acc_t[g] != 0 || full[g] == 0 || rnd[g] == 0 { p3c = false } g = g + 1 }
+    let p3d = exact_n > 0 && exact_ok == exact_n && over_n > 0 && over_ok == over_n
+
+    path_in_dir(5, "summary", -1, ".txt")
+    ow_open(5)
+    ow_lit("implementations_wall_ms="); ow_int(wall); ow_nl()
+    ow_lit("child_processes="); ow_int(POOL_DONE); ow_nl()
+    ow_lit("cases="); ow_int(ncase); ow_nl()
+    ow_lit("valid="); ow_int(valid_n); ow_lit(" accepted_sounio="); ow_int(valid_ok_s); ow_lit(" accepted_twin="); ow_int(valid_ok_t); ow_nl()
+    ow_lit("pre_signature_refusals="); ow_int(ref_n); ow_lit(" refused_sounio="); ow_int(ref_ok_s); ow_lit(" refused_twin="); ow_int(ref_ok_t)
+    ow_lit(" verifier_calls_sounio="); ow_int(ref_calls_s); ow_lit(" verifier_calls_twin="); ow_int(ref_calls_t); ow_lit(" c2_compressions_sounio="); ow_int(ref_hash_s); ow_nl()
+    ow_lit("signature_stage_negatives="); ow_int(neg_n); ow_lit(" refused_by_both="); ow_int(neg_ok); ow_nl()
+    ow_lit("exact_69632="); ow_int(exact_n); ow_lit(" accepted_by_both="); ow_int(exact_ok); ow_nl()
+    ow_lit("size_69633="); ow_int(over_n); ow_lit(" refused_by_both="); ow_int(over_ok); ow_nl()
+    g = 0
+    while g < 5 {
+        ow_lit("flips region=")
+        if g == 0 { ow_lit("protected") }
+        if g == 1 { ow_lit("payload") }
+        if g == 2 { ow_lit("external_aad") }
+        if g == 3 { ow_lit("signature") }
+        if g == 4 { ow_lit("envelope_heads(extra)") }
+        ow_lit(" tested="); ow_int(tot[g]); ow_lit(" all_bits_of_3="); ow_int(full[g]); ow_lit(" random="); ow_int(rnd[g])
+        ow_lit(" accepted_sounio="); ow_int(acc_s[g]); ow_lit(" accepted_twin="); ow_int(acc_t[g])
+        ow_lit(" calls_sounio="); ow_int(calls_s[g]); ow_lit(" calls_twin="); ow_int(calls_t[g]); ow_nl()
+        g = g + 1
+    }
+    ow_lit("silent_instrumentation_mismatches="); ow_int(silent); ow_nl()
+    ow_lit("case_expectation_mismatches="); ow_int(mismatch_expected); ow_nl()
+    ow_lit("flip_expectation_mismatches="); ow_int(flip_bad); ow_nl()
+    ow_lit("sounio_twin_disagreements="); ow_int(disagree); ow_nl()
+    ow_lit("anomalies_logged="); ow_int(anomalies); ow_nl()
+    ow_lit("P3a="); pass_word(p3a); ow_nl()
+    ow_lit("P3b="); pass_word(p3b); ow_nl()
+    ow_lit("P3c="); pass_word(p3c); ow_nl()
+    ow_lit("P3d="); pass_word(p3d); ow_nl()
+    ow_close()
+    println("run: OK")
+}
+
+fn main() -> i64 with IO, Mut, Panic, Div {
+    load_args_env()
+    if ARG_N < 3 { die("usage: c3_harness gen|run <dir> ...") }
+    let c = CMD[ARG_OFF[1]] as i64
+    if c == 103 { cmd_gen(); return 0 }
+    if c == 114 { cmd_run(); return 0 }
+    die("unknown command")
+    return 2
+}

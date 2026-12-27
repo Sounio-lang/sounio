@@ -1,0 +1,1 @@
+The Sporos L2 bootstrap compiler supports Linux read_file for string paths and NUL-terminated byte arrays. It reads through EOF, grows its buffer as needed, and preserves embedded NUL and other binary bytes.

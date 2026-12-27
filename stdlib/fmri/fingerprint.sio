@@ -1,0 +1,858 @@
+// fmri::fingerprint — residual fingerprinting kernels (line 11, station A2)
+//
+// Promoted from the G0 v3 gate (experiments/tribe_music_g0), generalised from its fixed
+// sizes, with refusals in place of silent zeros and with uncertainty:
+// - repetition residual E_D: each repetition minus the mean of the others, slope 1
+// - functional connectivity (Pearson, Fisher z, upper triangle) and its standard error
+// - differential identifiability I_diff = I_self - I_others, exact label permutation
+// - cross-fitted single-regressor residual (E_L, E_T)
+// - encoding r, noise ceiling, clip permutation, clip bootstrap
+//
+// Layouts (NumericBuffer, row-major):
+//   series   [unit][sample]             FC stack  [subject][edge]
+//   run      [unit][rep * phases + t]   stack     [subject][unit][sample]
+// A non-zero status means that the output buffer is undefined.
+
+use math::pure::{sqrt, ln, cos, pi}
+use collections::numeric_buffer::{
+    NumericBuffer, numeric_buffer_new, numeric_buffer_resize, numeric_buffer_len,
+    numeric_buffer_status, numeric_buffer_at, numeric_buffer_set, numeric_buffer_close
+}
+use collections::integer_buffer::{IntegerBuffer, integer_buffer_len, integer_buffer_at}
+
+pub const FP_OK: i64 = 0
+pub const FP_ERR_SHAPE: i64 = 1
+pub const FP_ERR_BUFFER: i64 = 2
+pub const FP_ERR_CONSTANT: i64 = 3      // a unit, regressor or FC pattern has no variance
+pub const FP_ERR_DOF: i64 = 4           // too few effective samples for a Fisher z error
+
+pub struct FcInfo { pub status: i64, pub n_edges: i64, pub n_clipped: i64 }
+pub struct IdiffResult { pub status: i64, pub i_diff: f64, pub i_self: f64, pub i_others: f64 }
+pub struct PermResult { pub status: i64, pub observed: f64, pub n_perm: i64, pub n_ge: i64, pub p: f64 }
+pub struct CeilingInfo { pub status: i64, pub n_refused: i64 }
+pub struct BootResult { pub status: i64, pub estimate: f64, pub mean: f64, pub se: f64, pub n_boot: i64 }
+
+pub fn fc_edge_count(n_units: i64) -> i64 with Div { n_units * (n_units - 1) / 2 }
+
+// ---------------------------------------------------------------------------
+// Deterministic draws (SplitMix64)
+// ---------------------------------------------------------------------------
+
+fn shr_u64(x: i64, n: i64) -> i64 {
+    let one: i64 = 1
+    (x >> n) & wrapping_sub(one << (64 - n), 1)
+}
+
+// The k-th output of the stream `seed`. Counter-based, so draws do not depend on call order.
+pub fn fp_draw(seed: i64, k: i64) -> i64 {
+    let x = wrapping_add(seed, wrapping_mul(k + 1, 0 - 7046029254386353131))
+    let a = wrapping_mul(x ^ shr_u64(x, 30), 0 - 4658895280553007687)
+    let b = wrapping_mul(a ^ shr_u64(a, 27), 0 - 7723592293110705685)
+    b ^ shr_u64(b, 31)
+}
+
+// Integer in [0, n). Uses 31 random bits; the modulo bias is below n / 2^31.
+fn fp_below(seed: i64, k: i64, n: i64) -> i64 with Div { shr_u64(fp_draw(seed, k), 33) % n }
+
+// ---------------------------------------------------------------------------
+// Repetition residual
+// ---------------------------------------------------------------------------
+
+// Phases present in every repetition of a run of n_in samples, or 0.
+pub fn usable_phases(n_in: i64, n_reps: i64, period: i64) -> i64 {
+    if n_reps < 2 || period < 2 || n_in > n_reps * period { return 0 }
+    let k = n_in - (n_reps - 1) * period
+    if k < 2 { 0 } else { k }
+}
+
+// E_D. The run holds n_reps repetitions of the same stimulus sequence, the last one
+// possibly cut short. Only phases present in all repetitions are kept, so that every
+// residual subtracts the same number of repetitions. Returns the phases kept, or -status.
+pub fn repetition_residual(
+    run: &NumericBuffer, n_units: i64, n_in: i64, n_reps: i64, period: i64, out: &!NumericBuffer,
+) -> i64 with Alloc, Mut, Panic, Div {
+    let m = usable_phases(n_in, n_reps, period)
+    if m == 0 || n_units < 1 || numeric_buffer_len(run) != n_units * n_in { return 0 - FP_ERR_SHAPE }
+    if numeric_buffer_resize(out, n_units * n_reps * m) != 0 { return 0 - FP_ERR_BUFFER }
+    let others = (n_reps - 1) as f64
+    var u: i64 = 0
+    while u < n_units {
+        var t: i64 = 0
+        while t < m {
+            var sum: f64 = 0.0
+            var r: i64 = 0
+            while r < n_reps {
+                sum = sum + numeric_buffer_at(run, u * n_in + r * period + t)
+                r = r + 1
+            }
+            r = 0
+            while r < n_reps {
+                let y = numeric_buffer_at(run, u * n_in + r * period + t)
+                let _w = numeric_buffer_set(out, (u * n_reps + r) * m + t, y - (sum - y) / others)
+                r = r + 1
+            }
+            t = t + 1
+        }
+        u = u + 1
+    }
+    m
+}
+
+// Mean over repetitions, phases present in all of them. Returns the phases kept, or -status.
+pub fn repetition_mean(
+    run: &NumericBuffer, n_units: i64, n_in: i64, n_reps: i64, period: i64, out: &!NumericBuffer,
+) -> i64 with Alloc, Mut, Panic, Div {
+    let m = usable_phases(n_in, n_reps, period)
+    if m == 0 || n_units < 1 || numeric_buffer_len(run) != n_units * n_in { return 0 - FP_ERR_SHAPE }
+    if numeric_buffer_resize(out, n_units * m) != 0 { return 0 - FP_ERR_BUFFER }
+    var u: i64 = 0
+    while u < n_units {
+        var t: i64 = 0
+        while t < m {
+            var sum: f64 = 0.0
+            var r: i64 = 0
+            while r < n_reps {
+                sum = sum + numeric_buffer_at(run, u * n_in + r * period + t)
+                r = r + 1
+            }
+            let _w = numeric_buffer_set(out, u * m + t, sum / (n_reps as f64))
+            t = t + 1
+        }
+        u = u + 1
+    }
+    m
+}
+
+// Copies a [unit][n_part] block into samples [at, at + n_part) of block `index` of a
+// [index][unit][n_total] stack.
+pub fn stack_put(
+    stack: &!NumericBuffer, index: i64, n_units: i64, n_total: i64, at: i64,
+    part: &NumericBuffer, n_part: i64,
+) -> i64 with Mut, Panic {
+    if index < 0 || at < 0 || n_part < 1 || at + n_part > n_total || numeric_buffer_len(part) != n_units * n_part { return FP_ERR_SHAPE }
+    if (index + 1) * n_units * n_total > numeric_buffer_len(stack) { return FP_ERR_SHAPE }
+    var u: i64 = 0
+    while u < n_units {
+        var t: i64 = 0
+        while t < n_part {
+            let _w = numeric_buffer_set(stack, (index * n_units + u) * n_total + at + t, numeric_buffer_at(part, u * n_part + t))
+            t = t + 1
+        }
+        u = u + 1
+    }
+    FP_OK
+}
+
+// ---------------------------------------------------------------------------
+// Functional connectivity
+// ---------------------------------------------------------------------------
+
+fn fisher_z(r_in: f64) -> f64 with Mut, Div, Panic {
+    var r = r_in
+    if r > 0.999999999999 { r = 0.999999999999 }
+    if r < 0.0 - 0.999999999999 { r = 0.0 - 0.999999999999 }
+    0.5 * ln((1.0 + r) / (1.0 - r))
+}
+
+// Centres and scales rows [at + i * n, at + (i + 1) * n) to unit norm. False if a row is constant.
+fn unit_rows(x: &NumericBuffer, at: i64, rows: i64, n: i64, out: &!NumericBuffer) -> bool with Mut, Panic, Div {
+    var i: i64 = 0
+    while i < rows {
+        let b = at + i * n
+        var sum: f64 = 0.0
+        var peak: f64 = 0.0
+        var t: i64 = 0
+        while t < n {
+            let v = numeric_buffer_at(x, b + t)
+            sum = sum + v
+            let a = if v < 0.0 { 0.0 - v } else { v }
+            if a > peak { peak = a }
+            t = t + 1
+        }
+        let mean = sum / (n as f64)
+        var ss: f64 = 0.0
+        t = 0
+        while t < n {
+            let d = numeric_buffer_at(x, b + t) - mean
+            ss = ss + d * d
+            t = t + 1
+        }
+        let norm = sqrt(ss)
+        if !(norm > 1.0e-12 * peak) { return false }
+        t = 0
+        while t < n {
+            let _w = numeric_buffer_set(out, i * n + t, (numeric_buffer_at(x, b + t) - mean) / norm)
+            t = t + 1
+        }
+        i = i + 1
+    }
+    true
+}
+
+// Fisher-z connectivity of block `index` of a [index][unit][sample] stack, written to
+// row `index` of a [index][edge] buffer that the caller has sized. A unit without
+// variance is refused: it has no correlation, and a zero would look like one.
+pub fn fc_stack_row(
+    stack: &NumericBuffer, index: i64, n_units: i64, n: i64, fc: &!NumericBuffer,
+) -> FcInfo with Alloc, Mut, Panic, Div {
+    let ne = fc_edge_count(n_units)
+    if index < 0 || n_units < 2 || n < 4 || (index + 1) * n_units * n > numeric_buffer_len(stack) || (index + 1) * ne > numeric_buffer_len(fc) {
+        return FcInfo { status: FP_ERR_SHAPE, n_edges: 0, n_clipped: 0 }
+    }
+    var w = numeric_buffer_new(n_units * n, n_units * n * 8)
+    var status = if numeric_buffer_status(&w) != 0 { FP_ERR_BUFFER } else { FP_OK }
+    var clipped: i64 = 0
+    if status == FP_OK { if !unit_rows(stack, index * n_units * n, n_units, n, &!w) { status = FP_ERR_CONSTANT } }
+    if status == FP_OK {
+        var e = index * ne
+        var i: i64 = 0
+        while i < n_units {
+            var j = i + 1
+            while j < n_units {
+                var dot: f64 = 0.0
+                var t: i64 = 0
+                while t < n {
+                    dot = dot + numeric_buffer_at(&w, i * n + t) * numeric_buffer_at(&w, j * n + t)
+                    t = t + 1
+                }
+                if dot > 0.999999999999 || dot < 0.0 - 0.999999999999 { clipped = clipped + 1 }
+                let _w = numeric_buffer_set(fc, e, fisher_z(dot))
+                e = e + 1
+                j = j + 1
+            }
+            i = i + 1
+        }
+    }
+    numeric_buffer_close(w)
+    FcInfo { status: status, n_edges: ne, n_clipped: clipped }
+}
+
+// Standard error of each Fisher-z edge of one [unit][sample] series, for true correlation
+// zero at all lags. `segment`: contiguous samples (one repetition of one run); no lag
+// product crosses a segment. `n_reps`: repetitions removed by repetition_residual, or 1
+// when the series is not such a residual. The residuals of one phase sum to zero over
+// repetitions, so only (n_reps - 1) / n_reps of the samples are informative.
+pub fn fc_standard_error(
+    x: &NumericBuffer, n_units: i64, n: i64, segment: i64, max_lag: i64, n_reps: i64, out: &!NumericBuffer,
+) -> i64 with Alloc, Mut, Panic, Div {
+    if n_units < 2 || segment < 4 || n < segment || n % segment != 0 || max_lag < 1 || max_lag >= segment || n_reps < 1 || numeric_buffer_len(x) != n_units * n { return FP_ERR_SHAPE }
+    let n_seg = n / segment
+    if numeric_buffer_resize(out, fc_edge_count(n_units)) != 0 { return FP_ERR_BUFFER }
+    var w = numeric_buffer_new(n_units * n, n_units * n * 8)
+    var acf = numeric_buffer_new(n_units * max_lag, n_units * max_lag * 8)
+    var status = FP_OK
+    if numeric_buffer_status(&w) != 0 || numeric_buffer_status(&acf) != 0 { status = FP_ERR_BUFFER }
+    else if !unit_rows(x, 0, n_units, n, &!w) { status = FP_ERR_CONSTANT }
+    if status == FP_OK {
+        var u: i64 = 0
+        while u < n_units {
+            var k: i64 = 1
+            while k <= max_lag {
+                var c: f64 = 0.0
+                var g: i64 = 0
+                while g < n_seg {
+                    let b = u * n + g * segment
+                    var t: i64 = 0
+                    while t < segment - k {
+                        c = c + numeric_buffer_at(&w, b + t) * numeric_buffer_at(&w, b + t + k)
+                        t = t + 1
+                    }
+                    g = g + 1
+                }
+                // rows have unit norm, so c * n / pairs is the lag-k autocorrelation
+                let rho = c * (n as f64) / ((n_seg * (segment - k)) as f64)
+                let _w = numeric_buffer_set(&!acf, u * max_lag + k - 1, rho)
+                k = k + 1
+            }
+            u = u + 1
+        }
+        let informative = (n as f64) * ((n_reps - (if n_reps > 1 { 1 } else { 0 })) as f64) / (n_reps as f64)
+        var e: i64 = 0
+        var i: i64 = 0
+        while i < n_units && status == FP_OK {
+            var j = i + 1
+            while j < n_units {
+                var s: f64 = 1.0
+                var k: i64 = 1
+                while k <= max_lag {
+                    let taper = 0.5 * (1.0 + cos(pi() * (k as f64) / ((max_lag + 1) as f64)))
+                    let pair = (segment - k) as f64 / (segment as f64)
+                    s = s + 2.0 * taper * pair * numeric_buffer_at(&acf, i * max_lag + k - 1) * numeric_buffer_at(&acf, j * max_lag + k - 1)
+                    k = k + 1
+                }
+                if s < 0.25 { s = 0.25 }
+                let neff = informative / s
+                if neff > 4.0 { let _w = numeric_buffer_set(out, e, 1.0 / sqrt(neff - 3.0)) } else { status = FP_ERR_DOF }
+                e = e + 1
+                j = j + 1
+            }
+            i = i + 1
+        }
+    }
+    numeric_buffer_close(w)
+    numeric_buffer_close(acf)
+    status
+}
+
+// Edges whose two units carry label `net`, in upper-triangle order, for every subject.
+// Returns the number of edges kept, or -status.
+pub fn network_edges(
+    fc: &NumericBuffer, n_subj: i64, labels: &IntegerBuffer, net: i64, out: &!NumericBuffer,
+) -> i64 with Alloc, Mut, Panic, Div {
+    let n_units = integer_buffer_len(labels)
+    let ne = fc_edge_count(n_units)
+    if n_subj < 1 || n_units < 2 || numeric_buffer_len(fc) != n_subj * ne { return 0 - FP_ERR_SHAPE }
+    var members: i64 = 0
+    var i: i64 = 0
+    while i < n_units {
+        if integer_buffer_at(labels, i) == net { members = members + 1 }
+        i = i + 1
+    }
+    let kept = fc_edge_count(members)
+    if kept < 1 { return 0 - FP_ERR_SHAPE }
+    if numeric_buffer_resize(out, n_subj * kept) != 0 { return 0 - FP_ERR_BUFFER }
+    var s: i64 = 0
+    while s < n_subj {
+        var e = s * ne
+        var o = s * kept
+        i = 0
+        while i < n_units {
+            var j = i + 1
+            while j < n_units {
+                if integer_buffer_at(labels, i) == net && integer_buffer_at(labels, j) == net {
+                    let _w = numeric_buffer_set(out, o, numeric_buffer_at(fc, e))
+                    o = o + 1
+                }
+                e = e + 1
+                j = j + 1
+            }
+            i = i + 1
+        }
+        s = s + 1
+    }
+    kept
+}
+
+// ---------------------------------------------------------------------------
+// Differential identifiability
+// ---------------------------------------------------------------------------
+
+// sim[a][b] = Pearson correlation of subject a's pattern in fc_a and subject b's in fc_b.
+pub fn similarity_matrix(
+    fc_a: &NumericBuffer, fc_b: &NumericBuffer, n_subj: i64, n_edges: i64, sim: &!NumericBuffer,
+) -> i64 with Alloc, Mut, Panic, Div {
+    if n_subj < 2 || n_edges < 3 || numeric_buffer_len(fc_a) != n_subj * n_edges || numeric_buffer_len(fc_b) != n_subj * n_edges { return FP_ERR_SHAPE }
+    if numeric_buffer_resize(sim, n_subj * n_subj) != 0 { return FP_ERR_BUFFER }
+    var za = numeric_buffer_new(n_subj * n_edges, n_subj * n_edges * 8)
+    var zb = numeric_buffer_new(n_subj * n_edges, n_subj * n_edges * 8)
+    var status = FP_OK
+    if numeric_buffer_status(&za) != 0 || numeric_buffer_status(&zb) != 0 { status = FP_ERR_BUFFER }
+    else if !unit_rows(fc_a, 0, n_subj, n_edges, &!za) || !unit_rows(fc_b, 0, n_subj, n_edges, &!zb) { status = FP_ERR_CONSTANT }
+    if status == FP_OK {
+        var a: i64 = 0
+        while a < n_subj {
+            var b: i64 = 0
+            while b < n_subj {
+                var dot: f64 = 0.0
+                var e: i64 = 0
+                while e < n_edges {
+                    dot = dot + numeric_buffer_at(&za, a * n_edges + e) * numeric_buffer_at(&zb, b * n_edges + e)
+                    e = e + 1
+                }
+                let _w = numeric_buffer_set(sim, a * n_subj + b, dot)
+                b = b + 1
+            }
+            a = a + 1
+        }
+    }
+    numeric_buffer_close(za)
+    numeric_buffer_close(zb)
+    status
+}
+
+pub fn identifiability(sim: &NumericBuffer, n_subj: i64) -> IdiffResult with Mut, Panic, Div {
+    if n_subj < 2 || numeric_buffer_len(sim) != n_subj * n_subj { return IdiffResult { status: FP_ERR_SHAPE, i_diff: 0.0, i_self: 0.0, i_others: 0.0 } }
+    var diag: f64 = 0.0
+    var off: f64 = 0.0
+    var a: i64 = 0
+    while a < n_subj {
+        var b: i64 = 0
+        while b < n_subj {
+            let v = numeric_buffer_at(sim, a * n_subj + b)
+            if a == b { diag = diag + v } else { off = off + v }
+            b = b + 1
+        }
+        a = a + 1
+    }
+    let own = diag / (n_subj as f64)
+    let others = off / ((n_subj * (n_subj - 1)) as f64)
+    IdiffResult { status: FP_OK, i_diff: own - others, i_self: own, i_others: others }
+}
+
+// Exact test over all n! assignments of the second half's labels (2 <= n <= 9). The
+// observed assignment is one of them, so p >= 1 / n!: five subjects cannot go below
+// 1/120. I_diff increases with I_self at a fixed matrix total, so counting on the
+// trace is the same test.
+pub fn identifiability_permutation(sim: &NumericBuffer, n_subj: i64) -> PermResult with Mut, Panic, Div {
+    if n_subj < 2 || n_subj > 9 || numeric_buffer_len(sim) != n_subj * n_subj { return PermResult { status: FP_ERR_SHAPE, observed: 0.0, n_perm: 0, n_ge: 0, p: 1.0 } }
+    let obs = identifiability(sim, n_subj)
+    var trace: f64 = 0.0
+    var i: i64 = 0
+    var perm: [i64; 16] = [0; 16]
+    var c: [i64; 16] = [0; 16]
+    while i < n_subj {
+        perm[i as usize] = i
+        trace = trace + numeric_buffer_at(sim, i * n_subj + i)
+        i = i + 1
+    }
+    var count: i64 = 1
+    var ge: i64 = 1
+    // Heap's algorithm, iterative
+    i = 0
+    while i < n_subj {
+        if c[i as usize] < i {
+            let j = if i % 2 == 0 { 0 } else { c[i as usize] }
+            let tmp = perm[j as usize]
+            perm[j as usize] = perm[i as usize]
+            perm[i as usize] = tmp
+            var tr: f64 = 0.0
+            var a: i64 = 0
+            while a < n_subj {
+                tr = tr + numeric_buffer_at(sim, a * n_subj + perm[a as usize])
+                a = a + 1
+            }
+            count = count + 1
+            if tr >= trace - 1.0e-12 { ge = ge + 1 }
+            c[i as usize] = c[i as usize] + 1
+            i = 0
+        } else {
+            c[i as usize] = 0
+            i = i + 1
+        }
+    }
+    PermResult { status: FP_OK, observed: obs.i_diff, n_perm: count, n_ge: ge, p: (ge as f64) / (count as f64) }
+}
+
+// ---------------------------------------------------------------------------
+// Cross-fitted regression
+// ---------------------------------------------------------------------------
+
+// Slope of y on the z-scored regressor (population variance), per unit.
+fn slopes(y: &NumericBuffer, zx: &NumericBuffer, n_units: i64, n: i64, beta: &!NumericBuffer) with Mut, Panic, Div {
+    var u: i64 = 0
+    while u < n_units {
+        var num: f64 = 0.0
+        var sy: f64 = 0.0
+        var t: i64 = 0
+        while t < n {
+            sy = sy + numeric_buffer_at(y, u * n + t)
+            t = t + 1
+        }
+        let my = sy / (n as f64)
+        t = 0
+        while t < n {
+            num = num + (numeric_buffer_at(y, u * n + t) - my) * numeric_buffer_at(zx, u * n + t)
+            t = t + 1
+        }
+        // zx has unit norm, so the slope on sqrt(n) * zx is num / sqrt(n)
+        let _w = numeric_buffer_set(beta, u, num / sqrt(n as f64))
+        u = u + 1
+    }
+}
+
+fn subtract_fit(y: &NumericBuffer, zx: &NumericBuffer, n_units: i64, n: i64, beta: &NumericBuffer, out: &!NumericBuffer) with Mut, Panic, Div {
+    let root = sqrt(n as f64)
+    var u: i64 = 0
+    while u < n_units {
+        let b = numeric_buffer_at(beta, u) * root
+        var t: i64 = 0
+        while t < n {
+            let _w = numeric_buffer_set(out, u * n + t, numeric_buffer_at(y, u * n + t) - b * numeric_buffer_at(zx, u * n + t))
+            t = t + 1
+        }
+        u = u + 1
+    }
+}
+
+// Each half is residualised with the slope fitted on the other half. The regressor is
+// z-scored within its half. beta_a and beta_b are the slopes fitted on halves A and B.
+pub fn crossfit_residual(
+    ya: &NumericBuffer, xa: &NumericBuffer, na: i64, yb: &NumericBuffer, xb: &NumericBuffer, nb: i64, n_units: i64,
+    ra: &!NumericBuffer, rb: &!NumericBuffer, beta_a: &!NumericBuffer, beta_b: &!NumericBuffer,
+) -> i64 with Alloc, Mut, Panic, Div {
+    if n_units < 1 || na < 3 || nb < 3 { return FP_ERR_SHAPE }
+    if numeric_buffer_len(ya) != n_units * na || numeric_buffer_len(xa) != n_units * na || numeric_buffer_len(yb) != n_units * nb || numeric_buffer_len(xb) != n_units * nb { return FP_ERR_SHAPE }
+    if numeric_buffer_resize(ra, n_units * na) != 0 || numeric_buffer_resize(rb, n_units * nb) != 0 { return FP_ERR_BUFFER }
+    if numeric_buffer_resize(beta_a, n_units) != 0 || numeric_buffer_resize(beta_b, n_units) != 0 { return FP_ERR_BUFFER }
+    var za = numeric_buffer_new(n_units * na, n_units * na * 8)
+    var zb = numeric_buffer_new(n_units * nb, n_units * nb * 8)
+    var status = FP_OK
+    if numeric_buffer_status(&za) != 0 || numeric_buffer_status(&zb) != 0 { status = FP_ERR_BUFFER }
+    else if !unit_rows(xa, 0, n_units, na, &!za) || !unit_rows(xb, 0, n_units, nb, &!zb) { status = FP_ERR_CONSTANT }
+    if status == FP_OK {
+        slopes(ya, &za, n_units, na, beta_a)
+        slopes(yb, &zb, n_units, nb, beta_b)
+        subtract_fit(ya, &za, n_units, na, beta_b, ra)
+        subtract_fit(yb, &zb, n_units, nb, beta_a, rb)
+    }
+    numeric_buffer_close(za)
+    numeric_buffer_close(zb)
+    status
+}
+
+// ---------------------------------------------------------------------------
+// Encoding
+// ---------------------------------------------------------------------------
+
+// Pearson r between prediction and response, per unit.
+pub fn encoding_r(
+    pred: &NumericBuffer, y: &NumericBuffer, n_units: i64, n: i64, out: &!NumericBuffer,
+) -> i64 with Alloc, Mut, Panic, Div {
+    if n_units < 1 || n < 3 || numeric_buffer_len(pred) != n_units * n || numeric_buffer_len(y) != n_units * n { return FP_ERR_SHAPE }
+    if numeric_buffer_resize(out, n_units) != 0 { return FP_ERR_BUFFER }
+    var zp = numeric_buffer_new(n_units * n, n_units * n * 8)
+    var zy = numeric_buffer_new(n_units * n, n_units * n * 8)
+    var status = FP_OK
+    if numeric_buffer_status(&zp) != 0 || numeric_buffer_status(&zy) != 0 { status = FP_ERR_BUFFER }
+    else if !unit_rows(pred, 0, n_units, n, &!zp) || !unit_rows(y, 0, n_units, n, &!zy) { status = FP_ERR_CONSTANT }
+    if status == FP_OK {
+        var u: i64 = 0
+        while u < n_units {
+            var dot: f64 = 0.0
+            var t: i64 = 0
+            while t < n {
+                dot = dot + numeric_buffer_at(&zp, u * n + t) * numeric_buffer_at(&zy, u * n + t)
+                t = t + 1
+            }
+            let _w = numeric_buffer_set(out, u, dot)
+            u = u + 1
+        }
+    }
+    numeric_buffer_close(zp)
+    numeric_buffer_close(zy)
+    status
+}
+
+// Highest correlation that any model can reach with the repetition mean of a run:
+// CCmax = sqrt(SP / var(mean)), SP = (R * var(mean) - mean(var_r)) / (R - 1)
+// (Sahani & Linden 2003; Schoppe et al. 2016). Noise must be independent between
+// repetitions; it may be autocorrelated inside one. A unit with SP <= 0 has no
+// measurable signal: its ceiling is written as 0 and counted in n_refused. It is not
+// clamped to a small number, because dividing by it would fabricate a score.
+pub fn noise_ceiling(
+    run: &NumericBuffer, n_units: i64, n_in: i64, n_reps: i64, period: i64, out: &!NumericBuffer,
+) -> CeilingInfo with Alloc, Mut, Panic, Div {
+    let m = usable_phases(n_in, n_reps, period)
+    if m < 3 || n_units < 1 || numeric_buffer_len(run) != n_units * n_in { return CeilingInfo { status: FP_ERR_SHAPE, n_refused: 0 } }
+    if numeric_buffer_resize(out, n_units) != 0 { return CeilingInfo { status: FP_ERR_BUFFER, n_refused: 0 } }
+    let rf = n_reps as f64
+    let mf = m as f64
+    var refused: i64 = 0
+    var u: i64 = 0
+    while u < n_units {
+        var within: f64 = 0.0
+        var grand: f64 = 0.0
+        var r: i64 = 0
+        while r < n_reps {
+            let b = u * n_in + r * period
+            var sum: f64 = 0.0
+            var t: i64 = 0
+            while t < m {
+                sum = sum + numeric_buffer_at(run, b + t)
+                t = t + 1
+            }
+            let mean = sum / mf
+            t = 0
+            while t < m {
+                let d = numeric_buffer_at(run, b + t) - mean
+                within = within + d * d
+                t = t + 1
+            }
+            grand = grand + mean
+            r = r + 1
+        }
+        grand = grand / rf
+        var between: f64 = 0.0
+        var t: i64 = 0
+        while t < m {
+            var sum: f64 = 0.0
+            r = 0
+            while r < n_reps {
+                sum = sum + numeric_buffer_at(run, u * n_in + r * period + t)
+                r = r + 1
+            }
+            let d = sum / rf - grand
+            between = between + d * d
+            t = t + 1
+        }
+        let sp = (rf * between - within / rf) / (rf - 1.0)
+        if sp > 0.0 && between > 0.0 {
+            let _w = numeric_buffer_set(out, u, sqrt(sp / between))
+        } else {
+            let _w = numeric_buffer_set(out, u, 0.0)
+            refused = refused + 1
+        }
+        u = u + 1
+    }
+    CeilingInfo { status: FP_OK, n_refused: refused }
+}
+
+// One-sided test of the mean encoding r over units. The order of the clips of the
+// prediction is shuffled, the same for all units, so the autocorrelation inside clips
+// and the correlation between units survive. n must be n_clips * clip_len.
+pub fn encoding_clip_permutation(
+    pred: &NumericBuffer, y: &NumericBuffer, n_units: i64, n_clips: i64, clip_len: i64, n_perm: i64, seed: i64,
+) -> PermResult with Alloc, Mut, Panic, Div {
+    let n = n_clips * clip_len
+    let bad = PermResult { status: FP_ERR_SHAPE, observed: 0.0, n_perm: 0, n_ge: 0, p: 1.0 }
+    if n_units < 1 || n_clips < 2 || n_clips > 1024 || clip_len < 1 || n < 3 || n_perm < 1 || numeric_buffer_len(pred) != n_units * n || numeric_buffer_len(y) != n_units * n { return bad }
+    var zp = numeric_buffer_new(n_units * n, n_units * n * 8)
+    var zy = numeric_buffer_new(n_units * n, n_units * n * 8)
+    var cross = numeric_buffer_new(n_clips * n_clips, n_clips * n_clips * 8)
+    var status = FP_OK
+    var observed: f64 = 0.0
+    var ge: i64 = 1
+    if numeric_buffer_status(&zp) != 0 || numeric_buffer_status(&zy) != 0 || numeric_buffer_status(&cross) != 0 { status = FP_ERR_BUFFER }
+    else if !unit_rows(pred, 0, n_units, n, &!zp) || !unit_rows(y, 0, n_units, n, &!zy) { status = FP_ERR_CONSTANT }
+    if status == FP_OK {
+        // cross[c][d]: contribution of prediction clip c placed at response clip d
+        var c: i64 = 0
+        while c < n_clips {
+            var d: i64 = 0
+            while d < n_clips {
+                var sum: f64 = 0.0
+                var u: i64 = 0
+                while u < n_units {
+                    var t: i64 = 0
+                    while t < clip_len {
+                        sum = sum + numeric_buffer_at(&zp, u * n + c * clip_len + t) * numeric_buffer_at(&zy, u * n + d * clip_len + t)
+                        t = t + 1
+                    }
+                    u = u + 1
+                }
+                let _w = numeric_buffer_set(&!cross, c * n_clips + d, sum / (n_units as f64))
+                d = d + 1
+            }
+            c = c + 1
+        }
+        var perm: [i64; 1024] = [0; 1024]
+        c = 0
+        while c < n_clips {
+            observed = observed + numeric_buffer_at(&cross, c * n_clips + c)
+            c = c + 1
+        }
+        var b: i64 = 0
+        while b < n_perm {
+            c = 0
+            while c < n_clips {
+                perm[c as usize] = c
+                c = c + 1
+            }
+            // Fisher-Yates
+            c = n_clips - 1
+            while c > 0 {
+                let j = fp_below(seed, b * n_clips + c, c + 1)
+                let tmp = perm[c as usize]
+                perm[c as usize] = perm[j as usize]
+                perm[j as usize] = tmp
+                c = c - 1
+            }
+            var s: f64 = 0.0
+            c = 0
+            while c < n_clips {
+                s = s + numeric_buffer_at(&cross, perm[c as usize] * n_clips + c)
+                c = c + 1
+            }
+            if s >= observed - 1.0e-12 { ge = ge + 1 }
+            b = b + 1
+        }
+    }
+    numeric_buffer_close(zp)
+    numeric_buffer_close(zy)
+    numeric_buffer_close(cross)
+    if status != FP_OK { return PermResult { status: status, observed: 0.0, n_perm: 0, n_ge: 0, p: 1.0 } }
+    PermResult { status: FP_OK, observed: observed, n_perm: n_perm + 1, n_ge: ge, p: (ge as f64) / ((n_perm + 1) as f64) }
+}
+
+// ---------------------------------------------------------------------------
+// Clip bootstrap of I_diff
+// ---------------------------------------------------------------------------
+
+fn add_at(b: &!NumericBuffer, i: i64, v: f64) with Mut, Panic {
+    let old = numeric_buffer_at(b, i)
+    let _w = numeric_buffer_set(b, i, old + v)
+}
+
+// Per-clip sums for every subject: n, then for each unit sum and sum of squares, then
+// the cross products of every edge. Correlations of any clip sample follow by addition.
+fn clip_moments(
+    stack: &NumericBuffer, n_subj: i64, n_units: i64, n: i64, clip_of: &IntegerBuffer, n_clips: i64, m: &!NumericBuffer,
+) with Mut, Panic, Div {
+    let width = 1 + 2 * n_units + fc_edge_count(n_units)
+    var s: i64 = 0
+    while s < n_subj {
+        var t: i64 = 0
+        while t < n {
+            let b = (s * n_clips + integer_buffer_at(clip_of, t)) * width
+            add_at(m, b, 1.0)
+            var e = b + 1 + 2 * n_units
+            var i: i64 = 0
+            while i < n_units {
+                let x = numeric_buffer_at(stack, (s * n_units + i) * n + t)
+                add_at(m, b + 1 + i, x)
+                add_at(m, b + 1 + n_units + i, x * x)
+                var j = i + 1
+                while j < n_units {
+                    add_at(m, e, x * numeric_buffer_at(stack, (s * n_units + j) * n + t))
+                    e = e + 1
+                    j = j + 1
+                }
+                i = i + 1
+            }
+            t = t + 1
+        }
+        s = s + 1
+    }
+}
+
+// FC stack of the clips counted in weight[0..n_clips). False if a unit loses its variance.
+fn fc_from_moments(
+    m: &NumericBuffer, n_subj: i64, n_units: i64, n_clips: i64, weight: &[f64; 1024], acc: &!NumericBuffer, fc: &!NumericBuffer,
+) -> bool with Mut, Panic, Div {
+    let ne = fc_edge_count(n_units)
+    let width = 1 + 2 * n_units + ne
+    var s: i64 = 0
+    while s < n_subj {
+        var k: i64 = 0
+        while k < width {
+            let _z = numeric_buffer_set(acc, k, 0.0)
+            k = k + 1
+        }
+        var c: i64 = 0
+        while c < n_clips {
+            let w = weight[c as usize]
+            if w > 0.0 {
+                let b = (s * n_clips + c) * width
+                k = 0
+                while k < width {
+                    add_at(acc, k, w * numeric_buffer_at(m, b + k))
+                    k = k + 1
+                }
+            }
+            c = c + 1
+        }
+        let n = numeric_buffer_at(acc, 0)
+        var e: i64 = 0
+        var i: i64 = 0
+        while i < n_units {
+            let si = numeric_buffer_at(acc, 1 + i)
+            let vi = numeric_buffer_at(acc, 1 + n_units + i) - si * si / n
+            if !(vi > 0.0) { return false }
+            var j = i + 1
+            while j < n_units {
+                let sj = numeric_buffer_at(acc, 1 + j)
+                let vj = numeric_buffer_at(acc, 1 + n_units + j) - sj * sj / n
+                if !(vj > 0.0) { return false }
+                let r = (numeric_buffer_at(acc, 1 + 2 * n_units + e) - si * sj / n) / sqrt(vi * vj)
+                let _f = numeric_buffer_set(fc, s * ne + e, fisher_z(r))
+                e = e + 1
+                j = j + 1
+            }
+            i = i + 1
+        }
+        s = s + 1
+    }
+    true
+}
+
+// Resamples clips with replacement, independently in each half and identically for all
+// subjects, who heard the same clips. A clip carries all its repetitions: clip_a[t] is
+// the clip of sample t. The result describes variation over stimuli and noise for these
+// subjects, not over subjects. No interval is returned: repeated clips lower I_self, so
+// `mean` lies below `estimate` and percentiles would be biased.
+pub fn idiff_clip_bootstrap(
+    a: &NumericBuffer, clip_a: &IntegerBuffer, b: &NumericBuffer, clip_b: &IntegerBuffer,
+    n_subj: i64, n_units: i64, n_clips: i64, n_boot: i64, seed: i64,
+) -> BootResult with Alloc, Mut, Panic, Div {
+    let na = integer_buffer_len(clip_a)
+    let nb = integer_buffer_len(clip_b)
+    let bad = BootResult { status: FP_ERR_SHAPE, estimate: 0.0, mean: 0.0, se: 0.0, n_boot: 0 }
+    if n_subj < 2 || n_units < 3 || n_clips < 2 || n_clips > 1024 || n_boot < 2 { return bad }
+    if numeric_buffer_len(a) != n_subj * n_units * na || numeric_buffer_len(b) != n_subj * n_units * nb { return bad }
+    var t: i64 = 0
+    while t < na {
+        if integer_buffer_at(clip_a, t) < 0 || integer_buffer_at(clip_a, t) >= n_clips { return bad }
+        t = t + 1
+    }
+    t = 0
+    while t < nb {
+        if integer_buffer_at(clip_b, t) < 0 || integer_buffer_at(clip_b, t) >= n_clips { return bad }
+        t = t + 1
+    }
+    let ne = fc_edge_count(n_units)
+    let width = 1 + 2 * n_units + ne
+    let mlen = n_subj * n_clips * width
+    var ma = numeric_buffer_new(mlen, mlen * 8)
+    var mb = numeric_buffer_new(mlen, mlen * 8)
+    var acc = numeric_buffer_new(width, width * 8)
+    var fa = numeric_buffer_new(n_subj * ne, n_subj * ne * 8)
+    var fb = numeric_buffer_new(n_subj * ne, n_subj * ne * 8)
+    var sim = numeric_buffer_new(0, n_subj * n_subj * 8)
+    var status = FP_OK
+    if numeric_buffer_status(&ma) != 0 || numeric_buffer_status(&mb) != 0 || numeric_buffer_status(&acc) != 0 || numeric_buffer_status(&fa) != 0 || numeric_buffer_status(&fb) != 0 { status = FP_ERR_BUFFER }
+    var est: f64 = 0.0
+    var mean: f64 = 0.0
+    var m2: f64 = 0.0
+    if status == FP_OK {
+        var k: i64 = 0
+        while k < mlen {
+            let _x = numeric_buffer_set(&!ma, k, 0.0)
+            let _y = numeric_buffer_set(&!mb, k, 0.0)
+            k = k + 1
+        }
+        clip_moments(a, n_subj, n_units, na, clip_a, n_clips, &!ma)
+        clip_moments(b, n_subj, n_units, nb, clip_b, n_clips, &!mb)
+        var wa: [f64; 1024] = [0.0; 1024]
+        var wb: [f64; 1024] = [0.0; 1024]
+        var rep: i64 = 0 - 1
+        while rep < n_boot && status == FP_OK {
+            var c: i64 = 0
+            while c < n_clips {
+                wa[c as usize] = if rep < 0 { 1.0 } else { 0.0 }
+                wb[c as usize] = if rep < 0 { 1.0 } else { 0.0 }
+                c = c + 1
+            }
+            if rep >= 0 {
+                c = 0
+                while c < n_clips {
+                    let ia = fp_below(seed, (2 * rep) * n_clips + c, n_clips)
+                    let ib = fp_below(seed, (2 * rep + 1) * n_clips + c, n_clips)
+                    wa[ia as usize] = wa[ia as usize] + 1.0
+                    wb[ib as usize] = wb[ib as usize] + 1.0
+                    c = c + 1
+                }
+            }
+            if !fc_from_moments(&ma, n_subj, n_units, n_clips, &wa, &!acc, &!fa) || !fc_from_moments(&mb, n_subj, n_units, n_clips, &wb, &!acc, &!fb) { status = FP_ERR_CONSTANT }
+            else {
+                status = similarity_matrix(&fa, &fb, n_subj, ne, &!sim)
+                if status == FP_OK {
+                    let v = identifiability(&sim, n_subj)
+                    if rep < 0 { est = v.i_diff } else {
+                        let d = v.i_diff - mean
+                        mean = mean + d / ((rep + 1) as f64)
+                        m2 = m2 + d * (v.i_diff - mean)
+                    }
+                }
+            }
+            rep = rep + 1
+        }
+    }
+    numeric_buffer_close(ma)
+    numeric_buffer_close(mb)
+    numeric_buffer_close(acc)
+    numeric_buffer_close(fa)
+    numeric_buffer_close(fb)
+    numeric_buffer_close(sim)
+    if status != FP_OK { return BootResult { status: status, estimate: 0.0, mean: 0.0, se: 0.0, n_boot: 0 } }
+    BootResult { status: FP_OK, estimate: est, mean: mean, se: sqrt(m2 / ((n_boot - 1) as f64)), n_boot: n_boot }
+}

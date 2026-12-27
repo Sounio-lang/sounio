@@ -1,0 +1,1 @@
+The Sporos L2 bootstrap compiler supports fixed-length local i8 and i64 arrays with repeated initializers and checked indexing. Local array storage belongs to each call and is released when its scope ends.

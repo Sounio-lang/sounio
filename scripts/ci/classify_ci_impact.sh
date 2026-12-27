@@ -56,14 +56,14 @@ else
     # an empty PR diff for the same reason.
     diff_list="$(mktemp)"
     diff_err="$(mktemp)"
-    if ! git diff --name-only "$BASE_SHA" "$HEAD_SHA" >"$diff_list" 2>"$diff_err"; then
-      echo "error: git diff --name-only $BASE_SHA $HEAD_SHA failed -- cannot classify impact:" >&2
+    if ! git diff --name-only "$BASE_SHA...$HEAD_SHA" >"$diff_list" 2>"$diff_err"; then
+      echo "error: git diff --name-only $BASE_SHA...$HEAD_SHA failed -- cannot classify impact:" >&2
       sed 's/^/  git: /' "$diff_err" >&2
       rm -f "$diff_list" "$diff_err"
       exit 3
     fi
     if [[ ! -s "$diff_list" ]]; then
-      echo "error: git diff --name-only $BASE_SHA $HEAD_SHA is empty -- a $EVENT_NAME with no changed paths would silently skip every job" >&2
+      echo "error: git diff --name-only $BASE_SHA...$HEAD_SHA is empty -- a $EVENT_NAME with no changed paths would silently skip every job" >&2
       rm -f "$diff_list" "$diff_err"
       exit 4
     fi
@@ -128,12 +128,14 @@ else
     case "$path" in stdlib/*) mark stdlib; recognized=true ;; esac
     # The SCO examples and their expected stdout are scientific regression fixtures.
     case "$path" in tests/*|examples/sco_corpus/*|check_sounio.sh|scripts/ci/fusion_multiarm_twin_gate.sh) mark tests; recognized=true ;; esac
+    case "$path" in scripts/ci/filtration_prefix_gate.sh|scripts/ci/temporal_precision_gate.sh) mark lean; mark compiler; recognized=true ;; esac
     # The bootstrap chain (Bootstrap Proofs job) and the rest of formal/ (Lean Proofs job).
     # The package files and the toolchain belong to both, as does the axiom report script.
     case "$path" in
       formal/Bootstrap/*|formal/Sporos/*|formal/Sporos.lean|bootstrap/model/*) mark bootstrap; recognized=true ;;
       formal/lakefile.lean|formal/lean-toolchain|formal/lake-manifest.json|scripts/ci/lean_axiom_report.sh) mark bootstrap; mark lean; recognized=true ;;
       formal/lean4/*|formal/*.lean) mark lean; recognized=true ;;
+      bin/souc|bin/madaros|bin/madaros-linux-x86_64.gz|bin/madaros-linux-x86_64.sha256|scripts/lib/resolve_souc.sh|scripts/lib/resolve_madaros.sh|scripts/lib/materialize_madaros_prebuilt.sh|scripts/lib/gate_assert.sh|self-hosted/check/robust_precision.sio|tests/compiler/robust_many/*|scripts/ci/robust_many_gate.sh) mark lean; recognized=true ;;
       # The Det.Binary32 silicon witness: its driver and gate belong to the Lean Proofs job.
       tests/oracles/binary32_det/*|scripts/ci/binary32_det_silicon_gate.sh) mark lean; recognized=true ;;
       # The gfx1201 and SASS encoder oracles and the kir 0-draft lowering gates run in Native Linux Regressions.

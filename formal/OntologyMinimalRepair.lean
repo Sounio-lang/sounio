@@ -252,22 +252,22 @@ def confR : Fin 7 → Nat := fun x =>
 
 /-- Candidate 4 has exactly TWO partners in {3,2,1}: axioms 3 and 1. -/
 theorem ex7_partners : partners exC7 4 [3, 2, 1] = [3, 1] := by
-  native_decide
+  decide
 
 /-- The version {3,2,1} is consistent (via the addition-only invariant of
     `OntologyEvolution`, not by enumeration). -/
 theorem ex7_v321_consistent : Consistent exC7 [3, 2, 1] :=
   Sounio.OntologyEvolution.mem_versions_consistent (v := []) (edits := [1, 2, 3])
-    (by trivial) (by native_decide)
+    (by trivial) (by decide)
 
 /-- ADMIT branch: `conf 4 = 900` strictly outweighs the summed partner mass
     `400 + 400 = 800`. -/
 theorem ex7_decide_admit : decide exC7 confA 4 [3, 2, 1] = .admit := by
-  native_decide
+  decide
 
 /-- The admitted version removes BOTH partners and adds 4: exactly {4,2}. -/
 theorem ex7_admit_version : applyDecision exC7 4 [3, 2, 1] .admit = [4, 2] := by
-  native_decide
+  decide
 
 /-- The admitted version is consistent — via the general theorem, not by
     enumeration. -/
@@ -276,11 +276,11 @@ theorem ex7_admit_consistent : Consistent exC7 (applyDecision exC7 4 [3, 2, 1] .
 
 /-- REJECT branch: `conf 4 = 300` does not outweigh `800`. -/
 theorem ex7_decide_reject : decide exC7 confR 4 [3, 2, 1] = .reject := by
-  native_decide
+  decide
 
 /-- The rejected version is exactly the original {3,2,1}. -/
 theorem ex7_reject_version : applyDecision exC7 4 [3, 2, 1] .reject = [3, 2, 1] := by
-  native_decide
+  decide
 
 /-- Optimality on the instance, ADMIT branch: the decision retains 900,
     the other option would retain 800. -/
@@ -300,14 +300,14 @@ theorem ex7_optimal_reject (d : Decision) :
     (axiom 3) still leaves partner 1, and the candidate remains blocked. -/
 theorem ex7_remove_one_still_blocked :
     conflictsAny exC7 4 ([3, 2, 1].filter (fun x => x != 3)) = true := by
-  native_decide
+  decide
 
 /-- Necessity on the instance, via the general theorem: in ANY kept set
     that admits candidate 4, neither partner 1 nor partner 3 may survive. -/
 theorem ex7_necessity_pointwise {w : List (Fin 7)}
     (hcf : conflictsAny exC7 4 w = false) : (1 : Fin 7) ∉ w ∧ (3 : Fin 7) ∉ w :=
-  ⟨partner_not_mem_of_admissible hcf (by native_decide),
-   partner_not_mem_of_admissible hcf (by native_decide)⟩
+  ⟨partner_not_mem_of_admissible hcf (by decide),
+   partner_not_mem_of_admissible hcf (by decide)⟩
 
 /-- Maximality on the instance: the partner-free remainder is exactly {2},
     and every admissible kept sublist (e.g. {2} itself) sits inside it. -/
@@ -315,6 +315,6 @@ theorem ex7_maximal_kept :
     ([2] : List (Fin 7)).Sublist ([3, 2, 1].filter (fun x => !exC7 4 x)) :=
   admissible_sublist_partnerfree
     (List.Sublist.cons _ (List.Sublist.cons_cons _ (List.Sublist.cons _ List.Sublist.slnil)))
-    (by native_decide)
+    (by decide)
 
 end Sounio.OntologyMinimalRepair

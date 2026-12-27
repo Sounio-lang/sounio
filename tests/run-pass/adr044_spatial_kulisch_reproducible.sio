@@ -1,0 +1,127 @@
+//@ run-pass
+//@ requires: madaros
+//@ expect-stdout-contains: ADR044_SPATIAL_KULISCH_PASS
+
+// ADR-044 positive witness: verified @pipeline(ii = 1) @exact_rounded 10-limb
+// Kulisch Binary32 superaccumulation across adversarial cancellation, extreme
+// dynamic range, RNE ties, subnormals, signed zero, infinities, NaNs, and
+// 4-lane tree permutation invariance.
+
+use hardware::spatial_reproducible::{
+    kulisch_f32_zero, kulisch_f32_add_bits, kulisch_f32_merge,
+    kulisch_f32_to_bits_rn, kulisch_f32_reduce_seq, kulisch_f32_reduce_lanes4
+}
+
+@pipeline(ii = 1)
+@clock(mhz = 250)
+@memory_ports(ports = 2)
+@exact_rounded
+pub fn verified_kulisch_kernel(xs: [i64; 4096], n: i64) -> i64 with Mut, Panic, Div {
+    var acc = kulisch_f32_zero()
+    for i in 0..n {
+        kulisch_f32_add_bits(&!acc, xs[i as usize])
+    }
+    kulisch_f32_to_bits_rn(&acc)
+}
+
+fn check_case(xs: &[i64; 4096], n: i64, expected: i64, tag: i64) -> i64 with IO, Mut, Panic, Div {
+    let r_seq = kulisch_f32_reduce_seq(xs, n)
+    let r_lanes = kulisch_f32_reduce_lanes4(xs, n)
+    if r_seq != expected || r_lanes != expected {
+        print("FAIL case ")
+        print_int(tag)
+        print(" seq=")
+        print_int(r_seq)
+        print(" lanes=")
+        print_int(r_lanes)
+        print(" exp=")
+        print_int(expected)
+        print("\n")
+        return 1
+    }
+    0
+}
+
+fn main() -> i64 with IO, Mut, Panic, Div {
+    var fail: i64 = 0
+    var xs: [i64; 4096] = [0; 4096]
+
+    // Case 1: +2^126 + 1.0 + 2^-149 - 2^126 - 1.0 == +2^-149 (0x00000001 = 1)
+    xs[0] = 2122317824   // 0x7e800000 (+2^126)
+    xs[1] = 1065353216   // 0x3f800000 (+1.0)
+    xs[2] = 1            // 0x00000001 (+2^-149)
+    xs[3] = 4269801472   // 0xfe800000 (-2^126)
+    xs[4] = 3212836864   // 0xbf800000 (-1.0)
+    fail = fail + check_case(&xs, 5, 1, 1)
+
+    let k1 = verified_kulisch_kernel(xs, 5)
+    if k1 != 1 { fail = fail + 1 }
+
+    // Permuted order must match bit-for-bit
+    xs[0] = 1
+    xs[1] = 4269801472
+    xs[2] = 2122317824
+    xs[3] = 3212836864
+    xs[4] = 1065353216
+    fail = fail + check_case(&xs, 5, 1, 2)
+
+    // Case 3: Escape sequential double rounding: 1.0 + 2^-24 + 2^-24 == 1.0 + 2^-23 (0x3f800001)
+    xs[0] = 1065353216
+    xs[1] = 864026624    // 0x33800000 (2^-24)
+    xs[2] = 864026624
+    fail = fail + check_case(&xs, 3, 1065353217, 3)
+
+    // Case 4: Exact RNE ties-to-even (even lsb keeps 1.0, odd lsb rounds up)
+    xs[0] = 1065353216
+    xs[1] = 864026624
+    fail = fail + check_case(&xs, 2, 1065353216, 4)
+
+    xs[0] = 1065353217   // 1.0 + 2^-23 (lsb=1)
+    xs[1] = 864026624    // + 2^-24
+    fail = fail + check_case(&xs, 2, 1065353218, 5)
+
+    // Case 6: Negated cancellation to -2^-149 (0x80000001 = 2147483649)
+    xs[0] = 4269801472   // -2^126
+    xs[1] = 3212836864   // -1.0
+    xs[2] = 2147483649   // -2^-149
+    xs[3] = 2122317824   // +2^126
+    xs[4] = 1065353216   // +1.0
+    fail = fail + check_case(&xs, 5, 2147483649, 6)
+
+    // Case 7: Signed zero monoid: (-0.0) + (-0.0) == -0.0, (-0.0) + (+0.0) == +0.0
+    xs[0] = 2147483648   // 0x80000000
+    xs[1] = 2147483648
+    fail = fail + check_case(&xs, 2, 2147483648, 7)
+
+    xs[2] = 0
+    fail = fail + check_case(&xs, 3, 0, 8)
+
+    // Case 9: +Inf + -Inf -> qNaN (0x7fc00000 = 2143289344)
+    xs[0] = 2139095040   // +Inf
+    xs[1] = 4286578688   // -Inf
+    xs[2] = 1065353216   // +1.0
+    fail = fail + check_case(&xs, 3, 2143289344, 9)
+
+    // Case 10: Adversarial 4096-element sweep: huge alternating +/-2^126 + tiny odd tail +1.0 + 2^-24 + 2^-24
+    var i: i64 = 0
+    while i < 4092 {
+        if (i % 2) == 0 {
+            xs[i as usize] = 2122317824
+        } else {
+            xs[i as usize] = 4269801472
+        }
+        i = i + 1
+    }
+    xs[4092] = 1065353216
+    xs[4093] = 864026624
+    xs[4094] = 864026624
+    xs[4095] = 0
+    fail = fail + check_case(&xs, 4096, 1065353217, 10)
+
+    if fail != 0 {
+        print("ADR044_SPATIAL_KULISCH_FAIL\n")
+        return 1
+    }
+    print("ADR044_SPATIAL_KULISCH_PASS\n")
+    0
+}

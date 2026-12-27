@@ -1,0 +1,220 @@
+//@ run-pass
+//@ requires: madaros
+//@ timeout: 120
+//@ expect-stdout-contains: ADR053_SYNDROME_SELECTIVE_EPISTEMIC_PASS
+//
+// tests/run-pass/adr053_syndrome_selective_epistemic_pbpk.sio
+//
+// End-to-end ADR-053 positive witness (`alpha + gamma + Silicio`):
+//   1. Parallel SLR Kulisch136Acc TMR shards merged via homomorphic `syndrome_join` /
+//      `kulisch136_merge_with_syndrome`, preserving 600-order exact arithmetic AND
+//      semilattice fault provenance (`status`, `lane_mask`, `syndrome`).
+//   2. 4-state regime-coupled SEU selection bias witness (`unconditional mean = 0`,
+//      `status == 0` post-selection mean = `-1/3`, `condition_on_hardware_syndrome` restores enclosure).
+//   3. Fail-closed `SplitBrain` (`status == 2`) handling via `unwrap_silicon_safe` and
+//      explicit `RefusedHardwareSplitBrain` guard.
+//   4. Coupled Cypher DES / `circ28` Sirolimus PBPK clinical gating (`PLLA` accepted vs `PLGA 50:50`
+//      refused) + `fuse_syndrome_conditioned` + `pbpk_clinical_verdict`.
+
+use math::pure::{abs}
+use hardware::epistemic_kulisch_tmr::{
+    EpistemicSiliconVote, SiliconKnowledgeF64,
+    HardwareClinicalVerdict, HardwareClinicalReport, SiliconExtractResult,
+    hardware_verdict_code, unwrap_silicon_safe,
+    kulisch136_zero, kulisch136_lane_step, kulisch136_tmr_vote_syndrome,
+    kulisch136_merge_with_syndrome, syndrome_join, syndrome_join_votes,
+    silicon_lift_knowledge_f64, silicon_observation_to_fused,
+    condition_on_hardware_syndrome, fuse_syndrome_conditioned, pbpk_clinical_verdict
+}
+use epistemic::correlation::{correlated_from_source, correlated_variance}
+use epistemic::fusion_identity::{Fused, fusion_observation}
+use darwin_pbpk::circ28::{circ28_sys_zero}
+use darwin_pbpk::circ28_nl::{nl28_sys_zero}
+use biomaterials::hydrolytic_degradation::{PolymerKind}
+use biomaterials::circ28_sirolimus_coupling::{
+    JointScaffoldCirc28Verdict, sir_circ28_init_base_pbpk, sir_circ28_coronary_preset,
+    sir_circ28_coronary_cov_default, evaluate_sir_circ28_joint_safety,
+    assert_sir_circ28_safe, joint_verdict_code
+}
+
+fn check_4state_seu_selection_moments() -> bool with Mut, Div, Panic {
+    let errs: [f64; 4] = [-1.0, 1.0, -1.0, 1.0]
+    let statuses: [i64; 4] = [0, 0, 0, 1]
+    var sum_all: f64 = 0.0
+    var sum_clean: f64 = 0.0
+    var n_clean: f64 = 0.0
+    var i: i64 = 0
+    while i < 4 {
+        sum_all = sum_all + errs[i as usize]
+        if statuses[i as usize] == 0 {
+            sum_clean = sum_clean + errs[i as usize]
+            n_clean = n_clean + 1.0
+        }
+        i = i + 1
+    }
+    let uncond_mean = sum_all / 4.0
+    let drop_seu_mean = sum_clean / n_clean
+    if abs(uncond_mean) > 1.0e-12 { return false }
+    if abs(drop_seu_mean - (0.0 - 1.0 / 3.0)) > 1.0e-12 { return false }
+    true
+}
+
+fn verify_slr_votes(v0: EpistemicSiliconVote, v1: EpistemicSiliconVote) -> bool {
+    v0.status == 1 && v0.syndrome != 0 && v1.status == 0
+}
+
+fn verify_merged_vote(v: EpistemicSiliconVote) -> bool {
+    v.voted_bits == 3 && v.status == 1 && v.syndrome != 0 && v.lane_mask == 2
+}
+
+fn extract_bits_checked(sk: SiliconKnowledgeF64) -> i64 {
+    if !sk.accepted || sk.status == 2 {
+        let _r = HardwareClinicalVerdict::RefusedHardwareSplitBrain
+        return 0
+    }
+    sk.raw_bits
+}
+
+pub fn main() -> i64 with IO, Mut, Div, Panic, Epistemic {
+    // 1. 4-state regime-coupled SEU selection theorem check
+    if !check_4state_seu_selection_moments() {
+        println("ADR053_FAIL_MOMENTS")
+        return 1
+    }
+
+    // 2. Parallel SLR0 + SLR1 Kulisch136 TMR accumulation across 600+ orders
+    //    SLR0 computes (2^500 * 2^500 + 3*2^-537 * 2^-537) with single-lane SEU on lane 1.
+    //    SLR1 computes (-2^500 * 2^500) cleanly across all 3 lanes.
+    let p2_500: i64 = 6858982232485265408
+    let m2_500: i64 = -2364389804369510400
+    let p2_m537: i64 = 2188749418902061056
+    let p3_m537: i64 = 2195504818343116800
+
+    var s0_l0 = kulisch136_zero()
+    var s0_l1 = kulisch136_zero()
+    var s0_l2 = kulisch136_zero()
+    kulisch136_lane_step(0, &!s0_l0, p2_500, p2_500, 1, 0 - 1, 0)
+    kulisch136_lane_step(1, &!s0_l1, p2_500, p2_500, 1, 0 - 1, 0)
+    kulisch136_lane_step(2, &!s0_l2, p2_500, p2_500, 1, 0 - 1, 0)
+    kulisch136_lane_step(0, &!s0_l0, p3_m537, p2_m537, 1, 0 - 1, 0)
+    kulisch136_lane_step(1, &!s0_l1, p3_m537, p2_m537, 1, 44, 777777)
+    kulisch136_lane_step(2, &!s0_l2, p3_m537, p2_m537, 1, 0 - 1, 0)
+    let v_slr0: EpistemicSiliconVote = kulisch136_tmr_vote_syndrome(&s0_l0, &s0_l1, &s0_l2)
+
+    var s1_l0 = kulisch136_zero()
+    var s1_l1 = kulisch136_zero()
+    var s1_l2 = kulisch136_zero()
+    kulisch136_lane_step(0, &!s1_l0, m2_500, p2_500, 1, 0 - 1, 0)
+    kulisch136_lane_step(1, &!s1_l1, m2_500, p2_500, 1, 0 - 1, 0)
+    kulisch136_lane_step(2, &!s1_l2, m2_500, p2_500, 1, 0 - 1, 0)
+    let v_slr1: EpistemicSiliconVote = kulisch136_tmr_vote_syndrome(&s1_l0, &s1_l1, &s1_l2)
+
+    if !verify_slr_votes(v_slr0, v_slr1) {
+        println("ADR053_FAIL_SLR_VOTES")
+        return 2
+    }
+
+    // Semilattice laws on syndrome_join
+    let j_ab = syndrome_join(v_slr0, v_slr1)
+    let j_ba = syndrome_join_votes(v_slr1, v_slr0)
+    let j_aa = syndrome_join(v_slr0, v_slr0)
+    if j_ab.status != j_ba.status || j_ab.syndrome != j_ba.syndrome || j_ab.lane_mask != j_ba.lane_mask {
+        println("ADR053_FAIL_JOIN_COMM")
+        return 3
+    }
+    if j_aa.status != v_slr0.status || j_aa.syndrome != v_slr0.syndrome || j_aa.lane_mask != v_slr0.lane_mask {
+        println("ADR053_FAIL_JOIN_IDEM")
+        return 4
+    }
+
+    // Homomorphic Kulisch136 spatial merge across SLR0 and SLR1:
+    // Exact subnormal product 3 * 2^-1074 (bits = 3) survives 600+ orders AND status=1 syndrome is conserved.
+    let v_merged: EpistemicSiliconVote = kulisch136_merge_with_syndrome(&!s0_l0, &s1_l0, v_slr0, v_slr1)
+    if !verify_merged_vote(v_merged) {
+        println("ADR053_FAIL_MERGE_HOM")
+        return 5
+    }
+
+    // 3. Cypher DES / circ28 Sirolimus 28-Organ PBPK + Conditioning + Clinical Verdict
+    var sysn = nl28_sys_zero()
+    var sysc = circ28_sys_zero()
+    let base_pbpk = sir_circ28_init_base_pbpk(&!sysn)
+
+    let sp_plla = sir_circ28_coronary_preset(PolymerKind::PLLA, 120.0, 210.0)
+    let cov_plla = sir_circ28_coronary_cov_default(&sp_plla, base_pbpk.clint)
+    let r_plla = assert_sir_circ28_safe(&sp_plla, base_pbpk, &cov_plla, &!sysc, 90.0)
+    if !r_plla.accepted || r_plla.max_3pool_mass_rel_err >= 1.0e-11 {
+        println("ADR053_FAIL_PLLA_PBPK")
+        return 6
+    }
+
+    let sp_plga50 = sir_circ28_coronary_preset(PolymerKind::PLGA_50_50, 50.0, 88.0)
+    let cov_plga50 = sir_circ28_coronary_cov_default(&sp_plga50, base_pbpk.clint)
+    let r_plga50 = evaluate_sir_circ28_joint_safety(&sp_plga50, base_pbpk, &cov_plga50, &!sysc, 90.0)
+    if r_plga50.accepted || r_plga50.verdict_code != joint_verdict_code(JointScaffoldCirc28Verdict::RefusedJointMultiGateFailure) {
+        println("ADR053_FAIL_PLGA50_REFUSE")
+        return 7
+    }
+
+    // Lift PLLA arterial peak Cmax (ng/mL) through syndrome-audited silicon TMR
+    let cmax_art = r_plla.cmax_nom_ng_ml[0]
+    let sk_seu: SiliconKnowledgeF64 = silicon_lift_knowledge_f64(cmax_art, v_merged)
+    let ext_ok: SiliconExtractResult = unwrap_silicon_safe(sk_seu, cmax_art)
+    if !ext_ok.accepted || ext_ok.refused_split_brain || ext_ok.value_bits != 3 {
+        println("ADR053_FAIL_UNWRAP_SAFE")
+        return 8
+    }
+    if extract_bits_checked(sk_seu) != 3 {
+        println("ADR053_FAIL_CHECKED_EXTRACT")
+        return 9
+    }
+
+    let obs_hw = silicon_observation_to_fused(101, cmax_art, sk_seu, 1, 0.05)
+    let obs_assay = fusion_observation(102, correlated_from_source(cmax_art + 0.02, 2, 1.0, 0.05))
+    let fused_cond: Fused = fuse_syndrome_conditioned(obs_hw, obs_assay, v_merged, v_slr1, 0.05, 0.25)
+    if correlated_variance(fused_cond.cv) <= 0.0 {
+        println("ADR053_FAIL_COND_VAR")
+        return 10
+    }
+
+    // MTC arterial sirolimus threshold (15.0 ng/mL): PLLA passes safely with conditioned variance
+    let rep_safe: HardwareClinicalReport = pbpk_clinical_verdict(fused_cond, sk_seu, 15.0)
+    if rep_safe.verdict_code != hardware_verdict_code(HardwareClinicalVerdict::AcceptedClinicalSafe) || !rep_safe.seu_conditioned {
+        println("ADR053_FAIL_VERDICT_SAFE")
+        return 11
+    }
+
+    // Toxic threshold breach (0.01 ng/mL) -> RefusedClinicalToxicity
+    let rep_tox: HardwareClinicalReport = pbpk_clinical_verdict(fused_cond, sk_seu, 0.01)
+    if rep_tox.verdict_code != hardware_verdict_code(HardwareClinicalVerdict::RefusedClinicalToxicity) {
+        println("ADR053_FAIL_VERDICT_TOX")
+        return 12
+    }
+
+    // 4. SplitBrain (status == 2) fail-closed refusal via unwrap_silicon_safe & pbpk_clinical_verdict
+    let v_sb = EpistemicSiliconVote {
+        voted_bits: 0,
+        syndrome: (2 << 58) | (7 << 55) | 1,
+        status: 2,
+        disagree_limbs: 1,
+        lane_mask: 7,
+    }
+    let sk_sb: SiliconKnowledgeF64 = silicon_lift_knowledge_f64(cmax_art, v_sb)
+    let ext_sb: SiliconExtractResult = unwrap_silicon_safe(sk_sb, cmax_art)
+    if ext_sb.accepted || !ext_sb.refused_split_brain || ext_sb.verdict != HardwareClinicalVerdict::RefusedHardwareSplitBrain {
+        println("ADR053_FAIL_SPLIT_UNWRAP")
+        return 13
+    }
+    let obs_sb = condition_on_hardware_syndrome(
+        silicon_observation_to_fused(103, cmax_art, sk_sb, 3, 0.05),
+        v_sb, 0.05, 0.25
+    )
+    let rep_sb: HardwareClinicalReport = pbpk_clinical_verdict(obs_sb, sk_sb, 15.0)
+    if rep_sb.verdict_code != hardware_verdict_code(HardwareClinicalVerdict::RefusedHardwareSplitBrain) || rep_sb.seu_conditioned {
+        println("ADR053_FAIL_SPLIT_VERDICT")
+        return 14
+    }
+
+    println("ADR053_SYNDROME_SELECTIVE_EPISTEMIC_PASS")
+    0
+}

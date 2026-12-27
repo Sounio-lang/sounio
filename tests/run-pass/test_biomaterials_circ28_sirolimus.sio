@@ -1,0 +1,91 @@
+//@ run-pass
+//@ requires: madaros
+//@ expect-stdout-contains: BIOMATERIALS_CIRC28_SIROLIMUS_PASS
+//@ timeout: 120
+
+// End-to-end verification of stdlib/biomaterials/circ28_sirolimus_coupling.sio:
+//   1. Calibrated epistemic inputs pass compile-time gates.
+//   2. End-to-end 3-pool mass conservation < 1e-11 across PLLA, PLGA 75:25, PLGA 50:50.
+//   3. Organ-level PK and GUM variance share conservation (= 100%) across 6 organs.
+//   4. Joint Mechanical + Acidosis + 28-Organ Systemic Toxicity Safety Gate:
+//      PLLA & PLGA 75:25 ACCEPTED; PLGA 50:50 REFUSED (pH < 4.0, E_L95 < E_crit, spike > MTC).
+
+use math::pure::{abs}
+use darwin_pbpk::circ28::{circ28_sys_zero}
+use darwin_pbpk::circ28_nl::{nl28_sys_zero}
+use biomaterials::hydrolytic_degradation::{PolymerKind}
+use biomaterials::circ28_sirolimus_coupling::{
+    JointScaffoldCirc28Verdict, JointScaffoldCirc28Report,
+    calibrated_sirolimus_scaffold_dose_mg, calibrated_polymer_k_hyd,
+    sir_circ28_init_base_pbpk, sir_circ28_coronary_preset,
+    sir_circ28_coronary_cov_default, sir_circ28_param_cov,
+    evaluate_sir_circ28_joint_safety, assert_sir_circ28_safe,
+    joint_verdict_code
+}
+
+fn check_gum_shares(rep: &JointScaffoldCirc28Report) -> bool {
+    var k: i32 = 0
+    while k < 6 {
+        let sum_a = (*rep).auc_polymer_share_pct[k] + (*rep).auc_cl_hep_share_pct[k]
+        let sum_c = (*rep).cmax_polymer_share_pct[k] + (*rep).cmax_cl_hep_share_pct[k]
+        if abs(sum_a - 100.0) > 1.0e-5 { return false }
+        if abs(sum_c - 100.0) > 1.0e-5 { return false }
+        k = k + 1
+    }
+    true
+}
+
+fn main() -> i32 with IO, Mut, Div, Panic, Epistemic {
+    // 1. Calibrated epistemic inputs
+    let cal_dose: Knowledge[f64, ε=0.92] = Knowledge(0.392, ε=0.92)
+    let cal_k: Knowledge[f64, ε=0.90] = Knowledge(3.6e-3, ε=0.90)
+    let d0 = calibrated_sirolimus_scaffold_dose_mg(cal_dose)
+    let _k0 = calibrated_polymer_k_hyd(cal_k)
+    if abs(d0 - 0.392) > 1.0e-12 { return 1 }
+
+    var sysn = nl28_sys_zero()
+    var sysc = circ28_sys_zero()
+    let base_pbpk = sir_circ28_init_base_pbpk(&!sysn)
+
+    // 2. PLLA (Accepted via assert_sir_circ28_safe)
+    let sp_plla = sir_circ28_coronary_preset(PolymerKind::PLLA, 120.0, 210.0)
+    let cov_plla = sir_circ28_coronary_cov_default(&sp_plla, base_pbpk.clint)
+    let r_plla = assert_sir_circ28_safe(&sp_plla, base_pbpk, &cov_plla, &!sysc, 90.0)
+    if !r_plla.accepted || r_plla.verdict_code != 0 || r_plla.failure_mask != 0 { return 2 }
+    if r_plla.max_3pool_mass_rel_err >= 1.0e-11 || r_plla.max_poly_mass_rel_err >= 1.0e-12 { return 3 }
+    if !check_gum_shares(&r_plla) { return 4 }
+    // Local coronary heart peak must exceed arterial peak
+    if r_plla.cmax_nom_ng_ml[1] <= r_plla.cmax_nom_ng_ml[0] { return 5 }
+    // Early PLLA coronary Cmax variance dominated by polymer release (burst + dose)
+    if r_plla.cmax_polymer_share_pct[1] <= 90.0 { return 6 }
+
+    // 3. PLGA 75:25 (Accepted via assert_sir_circ28_safe)
+    let sp_plga75 = sir_circ28_coronary_preset(PolymerKind::PLGA_75_25, 90.0, 155.0)
+    let cov_plga75 = sir_circ28_coronary_cov_default(&sp_plga75, base_pbpk.clint)
+    let r_plga75 = assert_sir_circ28_safe(&sp_plga75, base_pbpk, &cov_plga75, &!sysc, 90.0)
+    if !r_plga75.accepted || r_plga75.verdict_code != 0 || r_plga75.failure_mask != 0 { return 7 }
+    if r_plga75.max_3pool_mass_rel_err >= 1.0e-11 || r_plga75.max_poly_mass_rel_err >= 1.0e-12 { return 8 }
+    if !check_gum_shares(&r_plga75) { return 9 }
+    if r_plga75.fraction_released_end < 0.99 { return 10 }
+
+    // 4. PLGA 50:50 (Refused jointly: Acidosis pH < 4.0 + Percolation Collapse + Late Systemic/Coronary Spike)
+    let sp_plga50 = sir_circ28_coronary_preset(PolymerKind::PLGA_50_50, 50.0, 88.0)
+    let cov_plga50 = sir_circ28_coronary_cov_default(&sp_plga50, base_pbpk.clint)
+    let r_plga50 = evaluate_sir_circ28_joint_safety(&sp_plga50, base_pbpk, &cov_plga50, &!sysc, 90.0)
+    if r_plga50.accepted { return 11 }
+    if r_plga50.verdict_code != joint_verdict_code(JointScaffoldCirc28Verdict::RefusedJointMultiGateFailure) { return 12 }
+    if !r_plga50.fail_acidosis || !r_plga50.fail_mechanics || !r_plga50.fail_toxicity { return 13 }
+    if r_plga50.failure_mask != 7 { return 14 }
+    if r_plga50.ph_min_nom >= 4.0 { return 15 }
+    if r_plga50.e_min_lower95_mpa >= sp_plga50.scaffold.e_load_min_mpa { return 16 }
+    if r_plga50.max_3pool_mass_rel_err >= 1.0e-11 || r_plga50.max_poly_mass_rel_err >= 1.0e-12 { return 17 }
+    if !check_gum_shares(&r_plga50) { return 18 }
+
+    // 5. Invalid spec / invalid horizon fails closed cleanly
+    let cov_bad = sir_circ28_param_cov(1.0e-4, 0.01, 0.01, 0.01, 1.0)
+    let r_bad = evaluate_sir_circ28_joint_safety(&sp_plla, base_pbpk, &cov_bad, &!sysc, -5.0)
+    if r_bad.accepted || r_bad.verdict_code != joint_verdict_code(JointScaffoldCirc28Verdict::RefusedInvalidSpec) { return 19 }
+
+    println("BIOMATERIALS_CIRC28_SIROLIMUS_PASS")
+    0
+}

@@ -1,0 +1,901 @@
+// stdlib/biomaterials/circ28_sirolimus_coupling.sio — Bioresorbable Scaffold × 28-Organ Closed-Circulation Sirolimus Coupling
+//
+// Couples autocatalytic polyester hydrolysis (PLLA, PLGA 75:25, PLGA 50:50),
+// intraporous bicarbonate-buffered pH, Gibson-Ashby + percolation mechanics, and
+// triphasic drug release (Phase I burst + Phase II Fickian pore diffusion +
+// Phase III bulk-erosion dump as M_n -> M_n,crit) directly into Sounio's
+// 28-compartment closed-circulation human PBPK kernel (darwin_pbpk::circ28 +
+// circ28_drug_sirolimus) via coronary/heart tissue elution (circ28_it(4)).
+//
+// Guarantees:
+//   1. End-to-end 3-pool drug mass conservation:
+//        |M_polymer(t) + M_28organ_circ(t) + M_eliminated(t) - D_0| / D_0 <= 1e-11
+//   2. Organ-level PK (AUC, Cmax, Tmax) and cross-domain GUM 1st-order variance
+//      attribution (polymer hydrolysis/burst/geometry/dose vs hepatic CYP3A4 CL)
+//      across arterial blood, coronary/heart tissue, brain, liver, kidney, adipose.
+//   3. Joint fail-closed Mechanical + Acidosis + 28-Organ Systemic Toxicity Safety Gate.
+//   4. Compile-time epistemic calibration guards against Knightian ignorance (E314).
+
+use math::pure::{abs, exp, is_finite, max, min, sqrt}
+use epistemic::covariance::{
+    CovarianceMatrix, cov_new, cov_set, cov_get, cov_propagate_general, cov_is_valid
+}
+use biomaterials::hydrolytic_degradation::{
+    PolymerKind, PolymerProperties, ScaffoldSpec,
+    scaffold_spec_new, scaffold_spec_is_valid, hydrolysis_rhs,
+    molecular_weight_mn_mw, solve_intraporous_ph
+}
+use biomaterials::scaffold_mechanics::{percolation_scaffold_modulus, neotissue_modulus}
+use darwin_pbpk::circ28::{
+    Circ28Params, Circ28State, Circ28Elim, Circ28Sys,
+    circ28_state_zero, circ28_elim_zero, circ28_prepare, circ28_step_src,
+    circ28_total_mass, circ28_it
+}
+use darwin_pbpk::circ28_drug::{circ28_drug_new, circ28_drug_params}
+use darwin_pbpk::circ28_nl::{Nl28Sys}
+use darwin_pbpk::circ28_drug_sirolimus::{sir_drug_into_adopted}
+
+pub fn sir_circ28_z95() -> f64 { 1.6448536269514722 }
+pub fn sir_circ28_mass_tol() -> f64 { 1.0e-11 }
+pub fn sir_circ28_n_organs() -> i32 { 6 }
+pub fn sir_circ28_n_params() -> i32 { 5 }
+
+// Compile-time epistemic gates rejecting Knightian (epsilon = bot) or under-calibrated inputs.
+pub fn calibrated_sirolimus_scaffold_dose_mg(
+    dose_mg: Knowledge[f64, ε >= 0.85]
+) -> f64 with Epistemic {
+    dose_mg.value
+}
+
+pub fn calibrated_polymer_k_hyd(
+    k_hyd: Knowledge[f64, ε >= 0.85]
+) -> f64 with Epistemic {
+    k_hyd.value
+}
+
+pub fn sir_circ28_organ_state_idx(k: i32) -> i32 {
+    if k == 0 { return 1 }                // arterial blood
+    if k == 1 { return circ28_it(4) }     // coronary / heart tissue (index 9)
+    if k == 2 { return circ28_it(3) }     // brain tissue (index 7)
+    if k == 3 { return circ28_it(1) }     // liver tissue (index 3)
+    if k == 4 { return circ28_it(2) }     // kidney tissue (index 5)
+    circ28_it(7)                          // adipose tissue (index 15)
+}
+
+pub fn sir_circ28_organ_name(k: i32) -> string {
+    if k == 0 { return "arterial_blood" }
+    if k == 1 { return "coronary_heart" }
+    if k == 2 { return "brain" }
+    if k == 3 { return "liver" }
+    if k == 4 { return "kidney" }
+    "adipose"
+}
+
+pub fn sir_circ28_param_name(p: i32) -> string {
+    if p == 0 { return "k_hyd" }
+    if p == 1 { return "f_burst" }
+    if p == 2 { return "l_char" }
+    if p == 3 { return "dose_mg" }
+    "cl_hep"
+}
+
+// Initialize canonical adult human Sirolimus 28-organ PBPK parameters via circ28_drug_sirolimus.
+pub fn sir_circ28_init_base_pbpk(sysn: &!Nl28Sys) -> Circ28Params with Mut, Div, Panic, Epistemic {
+    var d = circ28_drug_new()
+    sir_drug_into_adopted(&!d, sysn)
+    circ28_drug_params(&d)
+}
+
+pub struct SirolimusCirc28Spec {
+    pub scaffold: ScaffoldSpec,
+    pub dose_mg: f64,
+    pub f_burst: f64,
+    pub k_burst_per_day: f64,
+    pub d_drug0_mm2_day: f64,
+    pub k_erode_max_per_day: f64,
+    pub ph_cytotoxic_floor: f64,
+    pub mtc_arterial_ng_ml: f64,
+    pub mtc_heart_ng_ml: f64,
+}
+
+pub fn sir_circ28_spec_new(
+    scaffold: ScaffoldSpec,
+    dose_mg: f64,
+    f_burst: f64,
+    k_burst_per_day: f64,
+    d_drug0_mm2_day: f64,
+    k_erode_max_per_day: f64,
+    ph_cytotoxic_floor: f64,
+    mtc_arterial_ng_ml: f64,
+    mtc_heart_ng_ml: f64
+) -> SirolimusCirc28Spec {
+    SirolimusCirc28Spec {
+        scaffold: scaffold,
+        dose_mg: dose_mg,
+        f_burst: f_burst,
+        k_burst_per_day: k_burst_per_day,
+        d_drug0_mm2_day: d_drug0_mm2_day,
+        k_erode_max_per_day: k_erode_max_per_day,
+        ph_cytotoxic_floor: ph_cytotoxic_floor,
+        mtc_arterial_ng_ml: mtc_arterial_ng_ml,
+        mtc_heart_ng_ml: mtc_heart_ng_ml,
+    }
+}
+
+// Unified Cypher-class coronary bioresorbable scaffold preset (D_0 = 0.392 mg = 392 ug Sirolimus).
+pub fn sir_circ28_coronary_preset(
+    kind: PolymerKind,
+    mn0_kg_mol: f64,
+    mw0_kg_mol: f64
+) -> SirolimusCirc28Spec {
+    let sc = scaffold_spec_new(kind, mn0_kg_mol, mw0_kg_mol, 0.68, 0.75, 28.0, 160.0, 12.0)
+    sir_circ28_spec_new(sc, 0.392, 0.08, 1.5, 0.0012, 0.75, 6.20, 1.25, 1.85)
+}
+
+pub fn sir_circ28_spec_is_valid(sp: &SirolimusCirc28Spec) -> bool {
+    if !scaffold_spec_is_valid(&(*sp).scaffold) { return false }
+    if !is_finite((*sp).dose_mg) || (*sp).dose_mg <= 0.0 { return false }
+    if !is_finite((*sp).f_burst) || (*sp).f_burst < 0.0 || (*sp).f_burst > 1.0 { return false }
+    if !is_finite((*sp).k_burst_per_day) || (*sp).k_burst_per_day < 0.0 { return false }
+    if !is_finite((*sp).d_drug0_mm2_day) || (*sp).d_drug0_mm2_day < 0.0 { return false }
+    if !is_finite((*sp).k_erode_max_per_day) || (*sp).k_erode_max_per_day < 0.0 { return false }
+    if !is_finite((*sp).ph_cytotoxic_floor) || (*sp).ph_cytotoxic_floor <= 0.0 { return false }
+    if !is_finite((*sp).mtc_arterial_ng_ml) || (*sp).mtc_arterial_ng_ml <= 0.0 { return false }
+    if !is_finite((*sp).mtc_heart_ng_ml) || (*sp).mtc_heart_ng_ml <= 0.0 { return false }
+    true
+}
+
+struct PolyDrug6State {
+    ce: f64,
+    cs: f64,
+    cm: f64,
+    ccl: f64,
+    m_surf: f64,
+    m_matrix: f64,
+}
+
+fn poly_drug6_rhs(
+    sp: &SirolimusCirc28Spec,
+    st: &PolyDrug6State,
+    ctot0: f64,
+    ce0: f64,
+    dp0: f64
+) -> PolyDrug6State with Mut, Div, Panic {
+    let pr = hydrolysis_rhs(&(*sp).scaffold, (*st).ce, (*st).cs, (*st).cm, ctot0, ce0)
+    let r_oligo = 0.0 - pr.d_cs
+
+    let ce_c = min(max(0.0, (*st).ce), ce0)
+    let cs_c = max(0.0, (*st).cs)
+    let p0 = (*sp).scaffold.p0
+    var p = 1.0 - (1.0 - p0) * (cs_c / ctot0)
+    if p < p0 { p = p0 }
+    if p > 0.9999 { p = 0.9999 }
+
+    let s = max(0.0, 1.0 - ce_c / ce0)
+    let mn_t = ((*sp).scaffold.mn0_kg_mol * (cs_c / ctot0)) / (1.0 + dp0 * s)
+    let mn_crit = (*sp).scaffold.polymer.mn_crit_kg_mol
+    var arg = (mn_t - 1.35 * mn_crit) / (0.20 * mn_crit)
+    if arg < -60.0 { arg = -60.0 }
+    if arg > 60.0 { arg = 60.0 }
+    let s_erode = 1.0 / (1.0 + exp(arg))
+
+    let ms_c = max(0.0, (*st).m_surf)
+    let mm_c = max(0.0, (*st).m_matrix)
+
+    let r_burst = (*sp).k_burst_per_day * ms_c
+    let rp = p / p0
+    let l_c = (*sp).scaffold.l_char_mm
+    let k_diff_drug = ((*sp).d_drug0_mm2_day * (rp * sqrt(rp))) / (l_c * l_c)
+    let r_diff = k_diff_drug * mm_c
+    let k_erode = (*sp).k_erode_max_per_day * s_erode + 2.0 * (r_oligo / ctot0)
+    let r_erode = k_erode * mm_c
+
+    PolyDrug6State {
+        ce: pr.d_ce,
+        cs: pr.d_cs,
+        cm: pr.d_cm,
+        ccl: pr.d_ccl,
+        m_surf: 0.0 - r_burst,
+        m_matrix: 0.0 - (r_diff + r_erode),
+    }
+}
+
+fn poly_drug6_add(a: &PolyDrug6State, b: &PolyDrug6State, h: f64) -> PolyDrug6State {
+    PolyDrug6State {
+        ce: (*a).ce + h * (*b).ce,
+        cs: (*a).cs + h * (*b).cs,
+        cm: (*a).cm + h * (*b).cm,
+        ccl: (*a).ccl + h * (*b).ccl,
+        m_surf: (*a).m_surf + h * (*b).m_surf,
+        m_matrix: (*a).m_matrix + h * (*b).m_matrix,
+    }
+}
+
+fn step_poly_drug6_rk4(
+    sp: &SirolimusCirc28Spec,
+    st: &!PolyDrug6State,
+    dt_days: f64,
+    ctot0: f64,
+    ce0: f64,
+    dp0: f64
+) with Mut, Div, Panic {
+    let k1 = poly_drug6_rhs(sp, st, ctot0, ce0, dp0)
+    let s2 = poly_drug6_add(st, &k1, 0.5 * dt_days)
+    let k2 = poly_drug6_rhs(sp, &s2, ctot0, ce0, dp0)
+    let s3 = poly_drug6_add(st, &k2, 0.5 * dt_days)
+    let k3 = poly_drug6_rhs(sp, &s3, ctot0, ce0, dp0)
+    let s4 = poly_drug6_add(st, &k3, dt_days)
+    let k4 = poly_drug6_rhs(sp, &s4, ctot0, ce0, dp0)
+    let w = dt_days / 6.0
+    (*st).ce = (*st).ce + w * (k1.ce + 2.0 * k2.ce + 2.0 * k3.ce + k4.ce)
+    (*st).cs = (*st).cs + w * (k1.cs + 2.0 * k2.cs + 2.0 * k3.cs + k4.cs)
+    (*st).cm = (*st).cm + w * (k1.cm + 2.0 * k2.cm + 2.0 * k3.cm + k4.cm)
+    (*st).ccl = (*st).ccl + w * (k1.ccl + 2.0 * k2.ccl + 2.0 * k3.ccl + k4.ccl)
+    (*st).m_surf = (*st).m_surf + w * (k1.m_surf + 2.0 * k2.m_surf + 2.0 * k3.m_surf + k4.m_surf)
+    (*st).m_matrix = (*st).m_matrix + w * (k1.m_matrix + 2.0 * k2.m_matrix + 2.0 * k3.m_matrix + k4.m_matrix)
+}
+
+pub struct CoupledCirc28Trajectory {
+    pub valid: bool,
+    pub t_end_days: f64,
+    pub mn_end_kg_mol: f64,
+    pub porosity_end: f64,
+    pub ph_min: f64,
+    pub t_at_ph_min_days: f64,
+    pub e_min_mpa: f64,
+    pub t_at_e_min_days: f64,
+    pub m_polymer_end_mg: f64,
+    pub m_circ28_end_mg: f64,
+    pub m_eliminated_end_mg: f64,
+    pub fraction_released_end: f64,
+    pub max_3pool_mass_rel_err: f64,
+    pub max_poly_mass_rel_err: f64,
+    pub cmax_ng_ml: [f64; 6],
+    pub tmax_hours: [f64; 6],
+    pub auc_ng_h_ml: [f64; 6],
+    pub c_end_ng_ml: [f64; 6],
+    pub brain_blood_cmax_ratio: f64,
+    pub brain_blood_auc_ratio: f64,
+}
+
+fn empty_coupled_circ28_traj() -> CoupledCirc28Trajectory {
+    CoupledCirc28Trajectory {
+        valid: false,
+        t_end_days: 0.0,
+        mn_end_kg_mol: 0.0,
+        porosity_end: 0.0,
+        ph_min: 0.0,
+        t_at_ph_min_days: 0.0,
+        e_min_mpa: 0.0,
+        t_at_e_min_days: 0.0,
+        m_polymer_end_mg: 0.0,
+        m_circ28_end_mg: 0.0,
+        m_eliminated_end_mg: 0.0,
+        fraction_released_end: 0.0,
+        max_3pool_mass_rel_err: 1.0,
+        max_poly_mass_rel_err: 1.0,
+        cmax_ng_ml: [0.0; 6],
+        tmax_hours: [0.0; 6],
+        auc_ng_h_ml: [0.0; 6],
+        c_end_ng_ml: [0.0; 6],
+        brain_blood_cmax_ratio: 0.0,
+        brain_blood_auc_ratio: 0.0,
+    }
+}
+
+struct CoupledRunAccum {
+    t_h: f64,
+    ph_min: f64,
+    t_at_ph_min_days: f64,
+    e_min_mpa: f64,
+    t_at_e_min_days: f64,
+    mn_end: f64,
+    p_end: f64,
+    max_3pool_err: f64,
+    max_poly_err: f64,
+    cmax_ng_ml: [f64; 6],
+    tmax_hours: [f64; 6],
+    auc_ng_h_ml: [f64; 6],
+    prev_ng_ml: [f64; 6],
+}
+
+fn record_coupled_sample(
+    sp: &SirolimusCirc28Spec,
+    pbpk: Circ28Params,
+    pst: &PolyDrug6State,
+    xc: &Circ28State,
+    el: &Circ28Elim,
+    acc: &!CoupledRunAccum,
+    ctot0: f64,
+    ce0: f64,
+    dp0: f64,
+    m0: f64,
+    dt_h: f64,
+    is_initial: bool
+) with Mut, Div, Panic {
+    let t_d = (*acc).t_h / 24.0
+    let cs_frac = (*pst).cs / ctot0
+    let p = 1.0 - (1.0 - (*sp).scaffold.p0) * cs_frac
+    let s = max(0.0, 1.0 - (*pst).ce / ce0)
+    var mn_t = (*sp).scaffold.mn0_kg_mol
+    if !is_initial {
+        let (m1, _m2, _d1) = molecular_weight_mn_mw((*sp).scaffold.mn0_kg_mol, (*sp).scaffold.mw0_kg_mol, dp0, cs_frac, s)
+        mn_t = m1
+    }
+    (*acc).mn_end = mn_t
+    (*acc).p_end = p
+
+    let e_scaf = percolation_scaffold_modulus((*sp).scaffold.polymer.bulk_modulus_mpa, p, mn_t, (*sp).scaffold.mn0_kg_mol, (*sp).scaffold.polymer.mn_crit_kg_mol)
+    let e_tis = neotissue_modulus(t_d, (*sp).scaffold.tau_regen_days, (*sp).scaffold.e_tissue_max_mpa)
+    let e_comp = e_scaf + e_tis
+    if e_comp < (*acc).e_min_mpa {
+        (*acc).e_min_mpa = e_comp
+        (*acc).t_at_e_min_days = t_d
+    }
+
+    let pore_denom = if p > 1.0e-4 { p } else { 1.0e-4 }
+    let ph = solve_intraporous_ph((*pst).cm / pore_denom, (*sp).scaffold.polymer.pka_oligomer)
+    if ph < (*acc).ph_min {
+        (*acc).ph_min = ph
+        (*acc).t_at_ph_min_days = t_d
+    }
+
+    let m_unit = (*sp).scaffold.polymer.unit_mass_g_mol
+    let p_err = abs(m_unit * ((*pst).cs + (*pst).cm + (*pst).ccl) - m0) / m0
+    if p_err > (*acc).max_poly_err { (*acc).max_poly_err = p_err }
+
+    let m_poly = (*pst).m_surf + (*pst).m_matrix
+    let m_circ = circ28_total_mass(xc, pbpk)
+    let m_elim = (*el).hepatic + (*el).formed + (*el).renal + (*el).plasma + (*el).gut
+    let d_err = abs(m_poly + m_circ + m_elim - (*sp).dose_mg) / (*sp).dose_mg
+    if d_err > (*acc).max_3pool_err { (*acc).max_3pool_err = d_err }
+
+    var k: i32 = 0
+    while k < 6 {
+        let val = (*xc).x[sir_circ28_organ_state_idx(k)] * 1000.0
+        if !is_initial {
+            (*acc).auc_ng_h_ml[k] = (*acc).auc_ng_h_ml[k] + 0.5 * ((*acc).prev_ng_ml[k] + val) * dt_h
+        }
+        (*acc).prev_ng_ml[k] = val
+        if val > (*acc).cmax_ng_ml[k] {
+            (*acc).cmax_ng_ml[k] = val
+            (*acc).tmax_hours[k] = (*acc).t_h
+        }
+        k = k + 1
+    }
+}
+
+fn run_coupling_phase(
+    sp: &SirolimusCirc28Spec,
+    pbpk: Circ28Params,
+    sysc: &!Circ28Sys,
+    pst: &!PolyDrug6State,
+    xc: &!Circ28State,
+    el: &!Circ28Elim,
+    acc: &!CoupledRunAccum,
+    ctot0: f64,
+    ce0: f64,
+    dp0: f64,
+    m0: f64,
+    dt_h: f64,
+    n_steps: i64
+) with Mut, Div, Panic {
+    if n_steps < 1 { return () }
+    circ28_prepare(pbpk, dt_h, sysc)
+    let heart_idx = circ28_it(4)
+    let dt_poly_sub = (dt_h / 24.0) / 4.0
+    var src: [f64; 28] = [0.0; 28]
+
+    var step: i64 = 0
+    while step < n_steps {
+        let m_before = (*pst).m_surf + (*pst).m_matrix
+        var sub: i64 = 0
+        while sub < 4 {
+            step_poly_drug6_rk4(sp, pst, dt_poly_sub, ctot0, ce0, dp0)
+            sub = sub + 1
+        }
+        let m_after = (*pst).m_surf + (*pst).m_matrix
+        let dm_rel = max(0.0, m_before - m_after)
+        src[heart_idx] = dm_rel / dt_h
+
+        circ28_step_src(xc, pbpk, sysc, &src, el)
+        (*acc).t_h = (*acc).t_h + dt_h
+        record_coupled_sample(sp, pbpk, pst, xc, el, acc, ctot0, ce0, dp0, m0, dt_h, false)
+        step = step + 1
+    }
+}
+
+// Simulate triphasic polymer hydrolysis + percolation mechanics + 28-organ closed-circulation Sirolimus PBPK.
+pub fn simulate_sir_circ28_coupled(
+    sp: &SirolimusCirc28Spec,
+    base_pbpk: Circ28Params,
+    sysc: &!Circ28Sys,
+    t_end_days: f64
+) -> CoupledCirc28Trajectory with Mut, Div, Panic {
+    if !sir_circ28_spec_is_valid(sp) || !is_finite(t_end_days) || t_end_days <= 0.0 {
+        return empty_coupled_circ28_traj()
+    }
+    let m_unit = (*sp).scaffold.polymer.unit_mass_g_mol
+    let m0 = (1.0 - (*sp).scaffold.p0) * (*sp).scaffold.polymer.density_g_l
+    let ctot0 = m0 / m_unit
+    let dp0 = ((*sp).scaffold.mn0_kg_mol * 1000.0) / m_unit
+    let ce0 = ctot0 * (1.0 - 1.0 / dp0)
+
+    var pst = PolyDrug6State {
+        ce: ce0,
+        cs: ctot0,
+        cm: 0.0,
+        ccl: 0.0,
+        m_surf: (*sp).f_burst * (*sp).dose_mg,
+        m_matrix: (1.0 - (*sp).f_burst) * (*sp).dose_mg,
+    }
+    var xc = circ28_state_zero()
+    var el = circ28_elim_zero()
+    var acc = CoupledRunAccum {
+        t_h: 0.0,
+        ph_min: 7.4,
+        t_at_ph_min_days: 0.0,
+        e_min_mpa: 1.0e18,
+        t_at_e_min_days: 0.0,
+        mn_end: (*sp).scaffold.mn0_kg_mol,
+        p_end: (*sp).scaffold.p0,
+        max_3pool_err: 0.0,
+        max_poly_err: 0.0,
+        cmax_ng_ml: [0.0; 6],
+        tmax_hours: [0.0; 6],
+        auc_ng_h_ml: [0.0; 6],
+        prev_ng_ml: [0.0; 6],
+    }
+
+    record_coupled_sample(sp, base_pbpk, &pst, &xc, &el, &!acc, ctot0, ce0, dp0, m0, 0.25, true)
+
+    let t_end_h = t_end_days * 24.0
+    let t_phase1_h = min(72.0, t_end_h)
+    let dt1_h = 0.25
+    let n1 = ((t_phase1_h / dt1_h) + 0.5) as i64
+    run_coupling_phase(sp, base_pbpk, sysc, &!pst, &!xc, &!el, &!acc, ctot0, ce0, dp0, m0, dt1_h, n1)
+
+    let rem_h = t_end_h - acc.t_h
+    if rem_h > 0.5 {
+        let dt2_h = 1.0
+        let n2 = ((rem_h / dt2_h) + 0.5) as i64
+        run_coupling_phase(sp, base_pbpk, sysc, &!pst, &!xc, &!el, &!acc, ctot0, ce0, dp0, m0, dt2_h, n2)
+    }
+
+    var c_end: [f64; 6] = [0.0; 6]
+    var k: i32 = 0
+    while k < 6 {
+        c_end[k] = xc.x[sir_circ28_organ_state_idx(k)] * 1000.0
+        k = k + 1
+    }
+    let m_poly_end = pst.m_surf + pst.m_matrix
+    let m_circ_end = circ28_total_mass(&xc, base_pbpk)
+    let m_elim_end = el.hepatic + el.formed + el.renal + el.plasma + el.gut
+    let bb_cmax = if acc.cmax_ng_ml[0] > 1.0e-15 { acc.cmax_ng_ml[2] / acc.cmax_ng_ml[0] } else { 0.0 }
+    let bb_auc = if acc.auc_ng_h_ml[0] > 1.0e-15 { acc.auc_ng_h_ml[2] / acc.auc_ng_h_ml[0] } else { 0.0 }
+
+    CoupledCirc28Trajectory {
+        valid: true,
+        t_end_days: acc.t_h / 24.0,
+        mn_end_kg_mol: acc.mn_end,
+        porosity_end: acc.p_end,
+        ph_min: acc.ph_min,
+        t_at_ph_min_days: acc.t_at_ph_min_days,
+        e_min_mpa: acc.e_min_mpa,
+        t_at_e_min_days: acc.t_at_e_min_days,
+        m_polymer_end_mg: m_poly_end,
+        m_circ28_end_mg: m_circ_end,
+        m_eliminated_end_mg: m_elim_end,
+        fraction_released_end: 1.0 - m_poly_end / (*sp).dose_mg,
+        max_3pool_mass_rel_err: acc.max_3pool_err,
+        max_poly_mass_rel_err: acc.max_poly_err,
+        cmax_ng_ml: acc.cmax_ng_ml,
+        tmax_hours: acc.tmax_hours,
+        auc_ng_h_ml: acc.auc_ng_h_ml,
+        c_end_ng_ml: c_end,
+        brain_blood_cmax_ratio: bb_cmax,
+        brain_blood_auc_ratio: bb_auc,
+    }
+}
+
+pub enum JointScaffoldCirc28Verdict {
+    Accepted,
+    RefusedCytotoxicAcidosis,
+    RefusedMechanicalCollapse,
+    RefusedSystemicToxicitySpike,
+    RefusedJointMultiGateFailure,
+    RefusedMassBalanceDrift,
+    RefusedInvalidSpec,
+}
+
+pub fn joint_verdict_code(v: JointScaffoldCirc28Verdict) -> i64 {
+    if v == JointScaffoldCirc28Verdict::Accepted { return 0 }
+    if v == JointScaffoldCirc28Verdict::RefusedCytotoxicAcidosis { return 1 }
+    if v == JointScaffoldCirc28Verdict::RefusedMechanicalCollapse { return 2 }
+    if v == JointScaffoldCirc28Verdict::RefusedSystemicToxicitySpike { return 3 }
+    if v == JointScaffoldCirc28Verdict::RefusedJointMultiGateFailure { return 4 }
+    if v == JointScaffoldCirc28Verdict::RefusedMassBalanceDrift { return 5 }
+    6
+}
+
+pub fn joint_verdict_name(v: JointScaffoldCirc28Verdict) -> string {
+    if v == JointScaffoldCirc28Verdict::Accepted { return "ACCEPTED" }
+    if v == JointScaffoldCirc28Verdict::RefusedCytotoxicAcidosis { return "REFUSED_CYTOTOXIC_ACIDOSIS" }
+    if v == JointScaffoldCirc28Verdict::RefusedMechanicalCollapse { return "REFUSED_MECHANICAL_COLLAPSE" }
+    if v == JointScaffoldCirc28Verdict::RefusedSystemicToxicitySpike { return "REFUSED_SYSTEMIC_TOXICITY_SPIKE" }
+    if v == JointScaffoldCirc28Verdict::RefusedJointMultiGateFailure { return "REFUSED_JOINT_MULTI_GATE_FAILURE" }
+    if v == JointScaffoldCirc28Verdict::RefusedMassBalanceDrift { return "REFUSED_MASS_BALANCE_DRIFT" }
+    "REFUSED_INVALID_SPEC"
+}
+
+pub fn sir_circ28_param_cov(
+    sigma_k_hyd: f64,
+    sigma_f_burst: f64,
+    sigma_l_char: f64,
+    sigma_dose: f64,
+    sigma_cl_hep: f64
+) -> CovarianceMatrix with Mut, Panic {
+    var cov = cov_new(5)
+    cov_set(&!cov, 0, 0, sigma_k_hyd * sigma_k_hyd)
+    cov_set(&!cov, 1, 1, sigma_f_burst * sigma_f_burst)
+    cov_set(&!cov, 2, 2, sigma_l_char * sigma_l_char)
+    cov_set(&!cov, 3, 3, sigma_dose * sigma_dose)
+    cov_set(&!cov, 4, 4, sigma_cl_hep * sigma_cl_hep)
+    cov
+}
+
+pub fn sir_circ28_coronary_cov_default(
+    sp: &SirolimusCirc28Spec,
+    cl_hep_nominal: f64
+) -> CovarianceMatrix with Mut, Panic {
+    sir_circ28_param_cov(
+        0.30 * (*sp).scaffold.polymer.k2_autocat,
+        0.30 * (*sp).f_burst,
+        0.05 * (*sp).scaffold.l_char_mm,
+        0.10 * (*sp).dose_mg,
+        0.60 * cl_hep_nominal
+    )
+}
+
+fn cov_5x5_valid(cov: &CovarianceMatrix) -> bool {
+    if !cov_is_valid(cov) { return false }
+    var i: i32 = 0
+    while i < 5 {
+        let v = cov_get(cov, i, i)
+        if !is_finite(v) || v < 0.0 { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn param_val_5(sp: &SirolimusCirc28Spec, pbpk: Circ28Params, p: i32) -> f64 {
+    if p == 0 { return (*sp).scaffold.polymer.k2_autocat }
+    if p == 1 { return (*sp).f_burst }
+    if p == 2 { return (*sp).scaffold.l_char_mm }
+    if p == 3 { return (*sp).dose_mg }
+    pbpk.clint
+}
+
+fn perturb_coupling_spec(sp: &SirolimusCirc28Spec, p: i32, delta: f64) -> SirolimusCirc28Spec {
+    var poly = PolymerProperties {
+        kind: (*sp).scaffold.polymer.kind,
+        unit_mass_g_mol: (*sp).scaffold.polymer.unit_mass_g_mol,
+        density_g_l: (*sp).scaffold.polymer.density_g_l,
+        k1_per_day: (*sp).scaffold.polymer.k1_per_day,
+        k2_autocat: (*sp).scaffold.polymer.k2_autocat,
+        d_eff0_mm2_day: (*sp).scaffold.polymer.d_eff0_mm2_day,
+        crystallinity0: (*sp).scaffold.polymer.crystallinity0,
+        bulk_modulus_mpa: (*sp).scaffold.polymer.bulk_modulus_mpa,
+        mn_crit_kg_mol: (*sp).scaffold.polymer.mn_crit_kg_mol,
+        pka_oligomer: (*sp).scaffold.polymer.pka_oligomer,
+    }
+    var l_c = (*sp).scaffold.l_char_mm
+    var fb = (*sp).f_burst
+    var dose = (*sp).dose_mg
+    if p == 0 { poly.k2_autocat = poly.k2_autocat + delta }
+    else if p == 1 { fb = fb + delta }
+    else if p == 2 { l_c = l_c + delta }
+    else if p == 3 { dose = dose + delta }
+
+    let sc = ScaffoldSpec {
+        polymer: poly,
+        mn0_kg_mol: (*sp).scaffold.mn0_kg_mol,
+        mw0_kg_mol: (*sp).scaffold.mw0_kg_mol,
+        p0: (*sp).scaffold.p0,
+        l_char_mm: l_c,
+        tau_regen_days: (*sp).scaffold.tau_regen_days,
+        e_tissue_max_mpa: (*sp).scaffold.e_tissue_max_mpa,
+        e_load_min_mpa: (*sp).scaffold.e_load_min_mpa,
+    }
+    sir_circ28_spec_new(
+        sc, dose, fb, (*sp).k_burst_per_day,
+        (*sp).d_drug0_mm2_day, (*sp).k_erode_max_per_day,
+        (*sp).ph_cytotoxic_floor, (*sp).mtc_arterial_ng_ml, (*sp).mtc_heart_ng_ml
+    )
+}
+
+fn perturb_coupling_pbpk(pbpk: Circ28Params, p: i32, delta: f64) -> Circ28Params {
+    var out = pbpk
+    if p == 4 {
+        out.clint = pbpk.clint + delta
+    }
+    out
+}
+
+pub struct JointScaffoldCirc28Report {
+    pub verdict: JointScaffoldCirc28Verdict,
+    pub verdict_code: i64,
+    pub accepted: bool,
+    pub failure_mask: i64,
+    pub fail_acidosis: bool,
+    pub fail_mechanics: bool,
+    pub fail_toxicity: bool,
+    pub ph_min_nom: f64,
+    pub ph_min_sd: f64,
+    pub ph_min_lower95: f64,
+    pub e_min_nom_mpa: f64,
+    pub e_min_sd_mpa: f64,
+    pub e_min_lower95_mpa: f64,
+    pub e_load_min_mpa: f64,
+    pub m_polymer_end_mg: f64,
+    pub m_circ28_end_mg: f64,
+    pub m_eliminated_end_mg: f64,
+    pub fraction_released_end: f64,
+    pub max_3pool_mass_rel_err: f64,
+    pub max_poly_mass_rel_err: f64,
+    pub auc_nom_ng_h_ml: [f64; 6],
+    pub auc_sd_ng_h_ml: [f64; 6],
+    pub cmax_nom_ng_ml: [f64; 6],
+    pub cmax_sd_ng_ml: [f64; 6],
+    pub cmax_u95_ng_ml: [f64; 6],
+    pub tmax_nom_hours: [f64; 6],
+    pub auc_var_share_pct: [f64; 30],
+    pub cmax_var_share_pct: [f64; 30],
+    pub auc_polymer_share_pct: [f64; 6],
+    pub auc_cl_hep_share_pct: [f64; 6],
+    pub cmax_polymer_share_pct: [f64; 6],
+    pub cmax_cl_hep_share_pct: [f64; 6],
+    pub brain_blood_cmax_ratio: f64,
+    pub brain_blood_auc_ratio: f64,
+}
+
+fn empty_joint_report(e_load_min: f64, v: JointScaffoldCirc28Verdict) -> JointScaffoldCirc28Report {
+    JointScaffoldCirc28Report {
+        verdict: v,
+        verdict_code: joint_verdict_code(v),
+        accepted: false,
+        failure_mask: 0,
+        fail_acidosis: false,
+        fail_mechanics: false,
+        fail_toxicity: false,
+        ph_min_nom: 0.0,
+        ph_min_sd: 0.0,
+        ph_min_lower95: 0.0,
+        e_min_nom_mpa: 0.0,
+        e_min_sd_mpa: 0.0,
+        e_min_lower95_mpa: 0.0,
+        e_load_min_mpa: e_load_min,
+        m_polymer_end_mg: 0.0,
+        m_circ28_end_mg: 0.0,
+        m_eliminated_end_mg: 0.0,
+        fraction_released_end: 0.0,
+        max_3pool_mass_rel_err: 1.0,
+        max_poly_mass_rel_err: 1.0,
+        auc_nom_ng_h_ml: [0.0; 6],
+        auc_sd_ng_h_ml: [0.0; 6],
+        cmax_nom_ng_ml: [0.0; 6],
+        cmax_sd_ng_ml: [0.0; 6],
+        cmax_u95_ng_ml: [0.0; 6],
+        tmax_nom_hours: [0.0; 6],
+        auc_var_share_pct: [0.0; 30],
+        cmax_var_share_pct: [0.0; 30],
+        auc_polymer_share_pct: [0.0; 6],
+        auc_cl_hep_share_pct: [0.0; 6],
+        cmax_polymer_share_pct: [0.0; 6],
+        cmax_cl_hep_share_pct: [0.0; 6],
+        brain_blood_cmax_ratio: 0.0,
+        brain_blood_auc_ratio: 0.0,
+    }
+}
+
+// Evaluate joint Mechanical + Acidosis + 28-Organ Systemic Toxicity Safety Gate + GUM Variance Budget.
+pub fn evaluate_sir_circ28_joint_safety(
+    sp: &SirolimusCirc28Spec,
+    base_pbpk: Circ28Params,
+    cov_params: &CovarianceMatrix,
+    sysc: &!Circ28Sys,
+    t_end_days: f64
+) -> JointScaffoldCirc28Report with Mut, Div, Panic {
+    if !sir_circ28_spec_is_valid(sp) || !cov_5x5_valid(cov_params) || !is_finite(t_end_days) || t_end_days <= 0.0 {
+        return empty_joint_report((*sp).scaffold.e_load_min_mpa, JointScaffoldCirc28Verdict::RefusedInvalidSpec)
+    }
+
+    let nom = simulate_sir_circ28_coupled(sp, base_pbpk, sysc, t_end_days)
+    if !nom.valid {
+        return empty_joint_report((*sp).scaffold.e_load_min_mpa, JointScaffoldCirc28Verdict::RefusedInvalidSpec)
+    }
+
+    var j_ph: [f64; 24] = [0.0; 24]
+    var j_e: [f64; 24] = [0.0; 24]
+    var j_auc: [f64; 30] = [0.0; 30]
+    var j_cmax: [f64; 30] = [0.0; 30]
+
+    var p: i32 = 0
+    while p < 5 {
+        let th = param_val_5(sp, base_pbpk, p)
+        var h = 1.0e-3 * abs(th)
+        if h < 1.0e-7 { h = 1.0e-7 }
+        if p != 0 && th - h <= 0.0 { h = 0.25 * th }
+        if p == 0 && th - h < 0.0 { h = 0.5 * th }
+
+        if h > 0.0 {
+            let sp_p = perturb_coupling_spec(sp, p, h)
+            let sp_m = perturb_coupling_spec(sp, p, 0.0 - h)
+            let pb_p = perturb_coupling_pbpk(base_pbpk, p, h)
+            let pb_m = perturb_coupling_pbpk(base_pbpk, p, 0.0 - h)
+            let rp = simulate_sir_circ28_coupled(&sp_p, pb_p, sysc, t_end_days)
+            let rm = simulate_sir_circ28_coupled(&sp_m, pb_m, sysc, t_end_days)
+            if rp.valid && rm.valid {
+                j_ph[p as usize] = (rp.ph_min - rm.ph_min) / (2.0 * h)
+                j_e[p as usize] = (rp.e_min_mpa - rm.e_min_mpa) / (2.0 * h)
+                var k: i32 = 0
+                while k < 6 {
+                    let flat = (k * 5 + p) as usize
+                    j_auc[flat] = (rp.auc_ng_h_ml[k] - rm.auc_ng_h_ml[k]) / (2.0 * h)
+                    j_cmax[flat] = (rp.cmax_ng_ml[k] - rm.cmax_ng_ml[k]) / (2.0 * h)
+                    k = k + 1
+                }
+            }
+        }
+        p = p + 1
+    }
+
+    let z95 = sir_circ28_z95()
+    let ph_sd = sqrt(max(0.0, cov_propagate_general(5, j_ph, cov_params)))
+    let e_sd = sqrt(max(0.0, cov_propagate_general(5, j_e, cov_params)))
+    let ph_l95 = nom.ph_min - z95 * ph_sd
+    let e_l95 = nom.e_min_mpa - z95 * e_sd
+
+    var auc_sd: [f64; 6] = [0.0; 6]
+    var cmax_sd: [f64; 6] = [0.0; 6]
+    var cmax_u95: [f64; 6] = [0.0; 6]
+    var auc_share: [f64; 30] = [0.0; 30]
+    var cmax_share: [f64; 30] = [0.0; 30]
+    var auc_poly_sh: [f64; 6] = [0.0; 6]
+    var auc_cl_sh: [f64; 6] = [0.0; 6]
+    var cmax_poly_sh: [f64; 6] = [0.0; 6]
+    var cmax_cl_sh: [f64; 6] = [0.0; 6]
+
+    var k: i32 = 0
+    while k < 6 {
+        var j_a_k: [f64; 24] = [0.0; 24]
+        var j_c_k: [f64; 24] = [0.0; 24]
+        p = 0
+        while p < 5 {
+            let flat = (k * 5 + p) as usize
+            j_a_k[p as usize] = j_auc[flat]
+            j_c_k[p as usize] = j_cmax[flat]
+            p = p + 1
+        }
+        let va = max(0.0, cov_propagate_general(5, j_a_k, cov_params))
+        let vc = max(0.0, cov_propagate_general(5, j_c_k, cov_params))
+        auc_sd[k] = sqrt(va)
+        cmax_sd[k] = sqrt(vc)
+        cmax_u95[k] = nom.cmax_ng_ml[k] + z95 * cmax_sd[k]
+
+        var poly_a = 0.0
+        var poly_c = 0.0
+        p = 0
+        while p < 5 {
+            let flat = (k * 5 + p) as usize
+            let v_p = cov_get(cov_params, p, p)
+            let ca = j_auc[flat] * j_auc[flat] * v_p
+            let cc = j_cmax[flat] * j_cmax[flat] * v_p
+            let sa_pct = if va > 1.0e-30 { 100.0 * ca / va } else { 0.0 }
+            let sc_pct = if vc > 1.0e-30 { 100.0 * cc / vc } else { 0.0 }
+            auc_share[flat] = sa_pct
+            cmax_share[flat] = sc_pct
+            if p < 4 {
+                poly_a = poly_a + sa_pct
+                poly_c = poly_c + sc_pct
+            } else {
+                auc_cl_sh[k] = sa_pct
+                cmax_cl_sh[k] = sc_pct
+            }
+            p = p + 1
+        }
+        auc_poly_sh[k] = poly_a
+        cmax_poly_sh[k] = poly_c
+        k = k + 1
+    }
+
+    let fail_mass = nom.max_3pool_mass_rel_err > sir_circ28_mass_tol() || nom.max_poly_mass_rel_err > 1.0e-12
+    let fail_acid = ph_l95 < (*sp).ph_cytotoxic_floor
+    let fail_mech = e_l95 < (*sp).scaffold.e_load_min_mpa
+    let fail_tox = cmax_u95[0] > (*sp).mtc_arterial_ng_ml || cmax_u95[1] > (*sp).mtc_heart_ng_ml
+
+    var mask: i64 = 0
+    if fail_acid { mask = mask + 1 }
+    if fail_mech { mask = mask + 2 }
+    if fail_tox { mask = mask + 4 }
+
+    var verdict = JointScaffoldCirc28Verdict::Accepted
+    if fail_mass {
+        verdict = JointScaffoldCirc28Verdict::RefusedMassBalanceDrift
+    } else if mask == 1 {
+        verdict = JointScaffoldCirc28Verdict::RefusedCytotoxicAcidosis
+    } else if mask == 2 {
+        verdict = JointScaffoldCirc28Verdict::RefusedMechanicalCollapse
+    } else if mask == 4 {
+        verdict = JointScaffoldCirc28Verdict::RefusedSystemicToxicitySpike
+    } else if mask > 0 {
+        verdict = JointScaffoldCirc28Verdict::RefusedJointMultiGateFailure
+    }
+
+    let vcode = joint_verdict_code(verdict)
+    JointScaffoldCirc28Report {
+        verdict: verdict,
+        verdict_code: vcode,
+        accepted: vcode == 0,
+        failure_mask: mask,
+        fail_acidosis: fail_acid,
+        fail_mechanics: fail_mech,
+        fail_toxicity: fail_tox,
+        ph_min_nom: nom.ph_min,
+        ph_min_sd: ph_sd,
+        ph_min_lower95: ph_l95,
+        e_min_nom_mpa: nom.e_min_mpa,
+        e_min_sd_mpa: e_sd,
+        e_min_lower95_mpa: e_l95,
+        e_load_min_mpa: (*sp).scaffold.e_load_min_mpa,
+        m_polymer_end_mg: nom.m_polymer_end_mg,
+        m_circ28_end_mg: nom.m_circ28_end_mg,
+        m_eliminated_end_mg: nom.m_eliminated_end_mg,
+        fraction_released_end: nom.fraction_released_end,
+        max_3pool_mass_rel_err: nom.max_3pool_mass_rel_err,
+        max_poly_mass_rel_err: nom.max_poly_mass_rel_err,
+        auc_nom_ng_h_ml: nom.auc_ng_h_ml,
+        auc_sd_ng_h_ml: auc_sd,
+        cmax_nom_ng_ml: nom.cmax_ng_ml,
+        cmax_sd_ng_ml: cmax_sd,
+        cmax_u95_ng_ml: cmax_u95,
+        tmax_nom_hours: nom.tmax_hours,
+        auc_var_share_pct: auc_share,
+        cmax_var_share_pct: cmax_share,
+        auc_polymer_share_pct: auc_poly_sh,
+        auc_cl_hep_share_pct: auc_cl_sh,
+        cmax_polymer_share_pct: cmax_poly_sh,
+        cmax_cl_hep_share_pct: cmax_cl_sh,
+        brain_blood_cmax_ratio: nom.brain_blood_cmax_ratio,
+        brain_blood_auc_ratio: nom.brain_blood_auc_ratio,
+    }
+}
+
+pub fn assert_sir_circ28_safe(
+    sp: &SirolimusCirc28Spec,
+    base_pbpk: Circ28Params,
+    cov_params: &CovarianceMatrix,
+    sysc: &!Circ28Sys,
+    t_end_days: f64
+) -> JointScaffoldCirc28Report with Mut, Div, Panic {
+    let rep = evaluate_sir_circ28_joint_safety(sp, base_pbpk, cov_params, sysc, t_end_days)
+    if !rep.accepted {
+        if rep.verdict == JointScaffoldCirc28Verdict::RefusedMassBalanceDrift {
+            panic("SIR_CIRC28_REFUSAL_MASS_BALANCE_DRIFT: 3-pool mass balance drift exceeded 1e-11")
+        }
+        if rep.verdict == JointScaffoldCirc28Verdict::RefusedCytotoxicAcidosis {
+            panic("SIR_CIRC28_REFUSAL_ACIDOSIS: 1-sided 95% lower intraporous pH below 6.20")
+        }
+        if rep.verdict == JointScaffoldCirc28Verdict::RefusedMechanicalCollapse {
+            panic("SIR_CIRC28_REFUSAL_COLLAPSE: 1-sided 95% lower percolation modulus below E_crit")
+        }
+        if rep.verdict == JointScaffoldCirc28Verdict::RefusedSystemicToxicitySpike {
+            panic("SIR_CIRC28_REFUSAL_TOXICITY_SPIKE: arterial or coronary 95% upper Cmax exceeds MTC")
+        }
+        if rep.verdict == JointScaffoldCirc28Verdict::RefusedJointMultiGateFailure {
+            panic("SIR_CIRC28_REFUSAL_JOINT_MULTI_GATE_FAILURE: polymer failed acidosis + mechanical collapse + systemic toxicity gates")
+        }
+        panic("SIR_CIRC28_REFUSAL_INVALID_SPEC: invalid scaffold or PBPK coupling specification")
+    }
+    rep
+}

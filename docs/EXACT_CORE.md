@@ -2,16 +2,16 @@
 topic_id: repo.docs.exact-core
 authority: repo_only
 audience: users
-last_validated: 2026-09-22
-validated_by: claude
+last_validated: unvalidated
+validated_by: none
 source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.exact-core
 -->
 
 # EXACT_CORE — the honest contract of the exact algebraic layer
 
-> The combinatorial/primitive layer is proved exactly in Lean and now **executed exactly in the
-> Sounio runtime**. The f64 path remains the analytic layer. **Algebraic exactness precedes any
-> move to float256.**
+> The combinatorial/primitive layer is proved exactly in Lean and executed in the
+> Sounio runtime (`stdlib/algebra/cayley_dickson_exact_i64.sio`). The `f64` path remains the analytic layer.
+> For the Sounio Core (SC) epistemic typed core, `require` vs `requireExact`, and ADR-032 A1.3/A1.4, see [`docs/compiler/SC_GRAMMAR_AND_TYPING.md`](compiler/SC_GRAMMAR_AND_TYPING.md), [`formal/SCCore.lean`](../formal/SCCore.lean), and [`docs/guide/tutorial.md`](guide/tutorial.md#4-knowledge-values-sources-and-epistemic-rules).
 
 ## Why this exists
 
@@ -66,32 +66,19 @@ The "no f256 arithmetic is implemented" claim above holds only for Madaros:
 
 | Engine | `fn add(a: f256, b: f256) -> f256 { a + b }` |
 |---|---|
-| **Madaros** (default `bin/souc`) | Same-format source arithmetic typechecks (V0-E.2). Casts/implicit still refused. V0-E.5 runs IEEE `F128Bits` add/sub (anti-f64). V0-E.5.1–V0-E.5.9 Madaros-run language `f128` `+` `−` `*` `/` unary `-` and comparisons via softfloat limbs, f128 params/returns across user fns (V0-E.5.4), f128 struct fields/assignment (V0-E.5.5), f128 through impl methods — `self`/`&self`/`&!self`, f128 params/returns (V0-E.5.6), `[f128; N]` fixed arrays — elements, stores, `&[f128; N]` params, array copies (V0-E.5.7), exact textual output via stdlib `print_f128` / `f128_to_string` (36 significant digits, round-half-even) and `f128_to_hex_string` (V0-E.5.8, `stdlib/math/softfloat_f128_fmt.sio`, no f64 on the path), and exact literals — any decimal or C99 hex-float text that is a dyadic rational with a ≤113-bit odd part lowers to its binary128 limbs from the source bytes, everything else fails closed (V0-E.5.9), and the surface closure — hex-float exact on the f64 path too (single rounding), literal tails / `return` of `-> f128` fns and `[f128; N]` literal elements accepted as exact limbs, `_` digit separators, and `math::softfloat_f128` pulled into the module graph implicitly whenever a module mentions `f128` (fail-closed refusal, not SIGILL, when the stdlib is unreachable) (V0-E.5.10); f256 and builtin `println(x: f128)` remain deferred / fail-closed. |
-| **lean_single** (bootstrap seed) | **Compiles and executes.** No E249, no diagnostic; the emitted ELF runs to completion (`rc=0`). |
+| **Madaros** (default `bin/souc`) | Same-format source arithmetic typechecks (V0-E.2). Casts/implicit still refused. `f128` `+` `−` `*` `/` unary `-`, comparisons, functions, structs, impl methods, `[f128; N]` arrays, and exact formatting (`print_f128` / `f128_to_string`) work via IEEE `F128Bits` / softfloat limbs; `f256` remains deferred / fail-closed. |
+| **lean_single** (bootstrap seed) | Refuses `f256` fail-closed at compile time (`tc_wide_float_refused`, closed `#2387` on 2026-09-12; `docs/compiler/KNOWN_LIMITATIONS.md:54-61`, `tests/compile-fail/f256_refused_on_lean_single.sio`). |
 
-So `MeasuredF256` is unreachable under the engine this document otherwise treats as authoritative
-(Madaros), but f256 arithmetic is not, in fact, unimplemented in this codebase — it exists,
-unverified and undocumented as a witness shape, under lean_single. Same class of gap as V0-A in
-`docs/architecture/F128_F256_LADDER.md`, which carries the equivalent table for f128. Do not read
-lean_single's acceptance as license to treat f256 as available: it has no `MeasuredF256` witness
-construction, no epistemic surface, and no gate — it simply fails to refuse.
+So `MeasuredF256` is not an active runtime surface on either engine (`lean_single` refuses `f256` fail-closed and Madaros has no executable `f256` lowering; see `docs/architecture/F128_F256_LADDER.md`).
 
-The dual-engine split is **not** limited to the tilde / f128–f256 parser boundary. Two further
-measured cases (2026-08-17), recorded so this document does not leave the reader thinking
-“engine divergence = only E249”:
+Two related historical compiler-gap items recorded in August 2026 have since closed on Madaros:
 
-| Case | Madaros (default) | lean_single | Status |
-|---|---|---|---|
-| Forward ontology `inverse_of` (#1798) | **Accepted** a role whose inverse target was declared later | **E158** reject | **CLOSED** — Madaros aligned to declaration-order; gate `scripts/ci/madaros_ontology_enforcement_gate.sh` |
-| GUM variance on dissertation surfaces (#1792), F2 witness (ep28 confidence bit-pattern) | **CLOSED** by PR #1882 (`d33cf585`, merged 2026-08-18) — now prints `0.671038`, matching lean_single | Non-zero, matching value | **CLOSED** |
-| GUM variance on dissertation surfaces (#1792), F1 general rung (first-order channels crossing user calls) | The `rapamycin_epistemic_adaptive` witness now also reports non-zero variance (re-measured 2026-09-22), but `tests/run-pass/gum_fo_across_call.sio` / `fo_call_boundary_arity3.sio` still carry a live `//@ known-failure` for the general case | Non-zero variance ~1e-5 / ~1e-9 on the same adaptive witness | **OPEN** (KL-11) — fail-closed detect gate `scripts/ci/epistemic_fabrication_detect_gate.sh`; `b2df0727` (2026-09-18) only relaxed that fixture's own pass criterion (`ok_mech` now also accepts `ok_var` without requiring `epist_active > 0`) and touches no `self-hosted/` file, so it cannot explain the witness's variance moving off zero — the compiler-side cause of that recovery is **unidentified** |
+| Case | Status on `main` | Reference |
+|---|---|---|
+| Forward ontology `inverse_of` (`#1798`) | **CLOSED** — Madaros checks declaration order; `scripts/ci/madaros_ontology_enforcement_gate.sh` | `docs/compiler/KNOWN_LIMITATIONS.md` |
+| GUM variance across user calls (`#1792`, KL-11) | **CLOSED** (`2026-11-15`) — first-order tangent clones and 32-channel second-order hyper-dual clones propagate Jacobians and Hessians across helper calls, struct returns, and static higher-order calls | `docs/compiler/KNOWN_LIMITATIONS.md:39,74-238`; `tests/run-pass/gum_fo_tangent_clone_calls.sio`; `tests/run-pass/gum_so_hyperdual_clones.sio` |
 
-#1792's F1 rung is thesis-critical while open: silent zero variance under the default engine, if it
-recurred on a call shape the two known-failure fixtures do not cover, would be fabricated science, not
-a docs nit. See also `CLAUDE.md` §13, `docs/compiler/KNOWN_LIMITATIONS.md` KL-11, and
-`docs/audit/EPISTEMIC_FABRICATION_DETECT_2026-08-17.md`.
-
-## What is proved, executed, and verified (souc v0.80.0)
+## What is proved, executed, and verified (updated from historical `v0.80.0` note; current toolchain `3.0.0`, `CHANGELOG.md:8`)
 
 - **Exact product runs** — `tests/run-pass/sedenion_zd_exact_smoke.sio`: the canonical pair
   `(e₃+e₁₀)·(e₆−e₁₅)` **annihilates exactly** by decidable i64 equality (`ZD PROVED`); `e₁·e₁ = −1`
@@ -104,12 +91,7 @@ a docs nit. See also `CLAUDE.md` §13, `docs/compiler/KNOWN_LIMITATIONS.md` KL-1
   (`scripts/research/verify_zd168_oracle.py`, transcribed directly from `formal/lean4/*.lean`, run on
   a different toolchain) → `CROSS-VERIFIED: 168/168 identical pairs`.
 
-  **Why this matters (contract, not number):** souc v0.80.0 has **confirmed codegen defects that
-  return wrong results** — e.g. a `match` over a data-carrying enum returns the wrong arm's value
-  (issue #639), and a cross-module aggregate call SIGSEGVs (issue #637). Under such a toolchain a bare
-  `PASS` is not itself proof of correct execution — isomorphic to `||ab||<eps` not being `ab==0`. A
-  miscompile or stub can forge a *count*; it cannot forge 168 *specific* pairs that match an
-  independent computation.
+  **Why this matters (contract, not number):** When this work began against an older `v0.80.0` compiler snapshot, codegen defects in data-enum `match` (`#639`) and cross-module aggregates (`#637`) meant a bare `PASS` was not itself proof of correct execution — isomorphic to `||ab||<eps` not being `ab==0`. A miscompile or stub can forge a *count*; it cannot forge 168 *specific* pairs that match an independent computation. (On current `3.0.0` Madaros, non-generic data-enum `match` and `<<` are fixed; see `docs/compiler/KNOWN_LIMITATIONS.md` KL-20.)
   Honest scope: Lean is not runnable in this environment, so the element-wise diff is souc-vs-Python
   (two independent toolchains); Lean's leg is its `native_decide`-proven **counts** (`prim_count_84`,
   `zd_pair_count_336`, `zd_projective_count_168`). A Lean-runtime third leg can be added by installing
@@ -215,27 +197,10 @@ and an inline signed-multi-limb + 16-accumulator engine would exceed the ~24-fun
 codegen capacity wall. So: the general 16-component product over ℚ is executed and cross-verified for
 i64-range coefficients; the unbounded-width integration is a compiler-capacity residual, not a math gap.
 
-## Honest caveats (souc v0.80.0 environment, not defects of this work)
+## Historical caveats (from original `souc v0.80.0` snapshot — resolved on current `3.0.0` Madaros)
 
-- The **f64 layer does not type-check under this build** (`cayley_dickson.sio` → `error[E004]` on
-  `<<`; `sedenion_zero_divisor.sio` → multimodule link failure). So the exact engine **inlines**
-  `cd_sigma` (identical recursion + `as i32` casts) rather than importing it, and Phase-4
-  "run both f64 and exact assertions side by side" cannot execute here — the exact assertions stand
-  alone. When the f64 layer is repaired, the exact assertions should be added *alongside* the existing
-  tolerance gates (never replacing them, never relabeling an eps-gated pass as "exact").
-- **Cross-module aggregate-lowering SIGSEGV (issue #637)**: importing a module with the `[i64;2048]`
-  `CDElementExactI64` engine and delegating across an aggregate-param-arity mismatch crashes the
-  compiler. This — not a generic "multi-module false-green" — is why the 168-census is self-contained
-  (inlines the scalar sign function, no engine import). CORRECTION: an earlier note attributed the
-  self-contained design to a "multi-module compact-stub false-green"; that mode was **not
-  reproducible** in this build (a clean 2-module case compiles and runs correctly), so the real
-  driver is #637. See `docs/handoff/souc_v0800_defects.md` (D1 = honest negative).
-- **Data-enum `match` returns wrong value (issue #639)**: a redundant `is_measurement` returned the
-  wrong arm value while `requires_proof` was fully correct; the flaky redundant helper was dropped and
-  the bug filed. `requires_proof` (the load-bearing boundary) is verified correct across all variants.
-- All four souc v0.80.0 findings (incl. the not-reproduced multi-module one) are documented with
-  minimal repros in `docs/handoff/souc_v0800_defects.md`; issues #637 (segfault), #638 (`<<`→i64),
-  #639 (`match`).
+- In the older `souc v0.80.0` build where these census artifacts were first cross-verified, the `f64` layer hit `<<` (`#638`), cross-module `[i64; 2048]` aggregates hit `#637`, and data-enum `match` hit `#639`, so `sedenion_zd_census_168.sio` kept an inline integer sign kernel.
+- On current `3.0.0` Madaros (`CHANGELOG.md:8`), `<<` on integer operands and non-generic payload-enum `match` (`KL-20`, `docs/compiler/ENUM_PAYLOAD_LAYOUT.md`, `tests/run-pass/enum_payload_scalar.sio`) work directly, while the exact `i64`/`ℚ`/`BigNat` Cayley–Dickson artifacts keep their independent Python oracle cross-checks as an invariant-level contract.
 
 ## The `<F>` migration target — UNBLOCKED for scalar `F`, struct-`F` still walled
 

@@ -1,0 +1,85 @@
+// examples/fpga/adr049_epistemic_kulisch136_tmr_u250.sio
+//
+// ADR-049 Epistemic Silicon Triad FPGA Kernel (Xilinx Alveo U250, target 250 MHz, II=1):
+//   - Unified 136-limb radix-2^32 exact Binary64 Kulisch superaccumulator (`Kulisch136Acc`)
+//   - 4-phase x 8-cyclic-bank LUTRAM + 3 unmerged anti-collapse TMR lane pipelines
+//   - Reversible O(1) counterfactual unaccumulation via `op_signs[i] == -1`
+//   - Bitwise majority voting + hardware syndrome + fail-closed split-brain status output
+
+use hardware::epistemic_kulisch_tmr::Kulisch136Acc
+use hardware::epistemic_kulisch_tmr::EpistemicSiliconVote
+use hardware::epistemic_kulisch_tmr::kulisch136_zero
+use hardware::epistemic_kulisch_tmr::kulisch136_lane_step
+use hardware::epistemic_kulisch_tmr::kulisch136_tmr_vote_syndrome
+
+@pipeline(ii = 1)
+@clock(mhz = 250)
+@memory_ports(ports = 9)
+@epistemic_silicon
+pub fn krnl_epistemic_kulisch136_tmr_u250(xs: [i64; 2048], ys: [i64; 2048], op_signs: [i64; 2048], fl0: [i64; 2048], fx0: [i64; 2048], fl1: [i64; 2048], fx1: [i64; 2048], fl2: [i64; 2048], fx2: [i64; 2048], out_pkt: &![i64; 5], n: i64) with Mut, Panic {
+    var acc0 = kulisch136_zero()
+    var acc1 = kulisch136_zero()
+    var acc2 = kulisch136_zero()
+    for i in 0..n {
+        kulisch136_lane_step(0, &!acc0, xs[i as usize], ys[i as usize], op_signs[i as usize], fl0[i as usize], fx0[i as usize])
+        kulisch136_lane_step(1, &!acc1, xs[i as usize], ys[i as usize], op_signs[i as usize], fl1[i as usize], fx1[i as usize])
+        kulisch136_lane_step(2, &!acc2, xs[i as usize], ys[i as usize], op_signs[i as usize], fl2[i as usize], fx2[i as usize])
+    }
+    let vote = kulisch136_tmr_vote_syndrome(&acc0, &acc1, &acc2)
+    if vote.status == 2 {
+        out_pkt[0] = 0
+    } else {
+        out_pkt[0] = vote.voted_bits
+    }
+    out_pkt[1] = vote.syndrome
+    out_pkt[2] = vote.status
+    out_pkt[3] = vote.disagree_limbs
+    out_pkt[4] = vote.lane_mask
+}
+
+pub fn main() -> i64 with IO, Mut, Panic {
+    var xs: [i64; 2048] = [0; 2048]
+    var ys: [i64; 2048] = [0; 2048]
+    var ops: [i64; 2048] = [1; 2048]
+    var fl0: [i64; 2048] = [-1; 2048]
+    var fx0: [i64; 2048] = [0; 2048]
+    var fl1: [i64; 2048] = [-1; 2048]
+    var fx1: [i64; 2048] = [0; 2048]
+    var fl2: [i64; 2048] = [-1; 2048]
+    var fx2: [i64; 2048] = [0; 2048]
+    var pkt: [i64; 5] = [0; 5]
+
+    let p2_500: i64 = 6858982232485265408
+    let p2_m537: i64 = 2188749418902061056
+    let p3_m537: i64 = 2195504818343116800
+
+    // 1. Clean 624-order forward + reversible counterfactual unadd: (2^1000 + 3*2^-1074) - 2^1000 == 3*2^-1074
+    xs[0] = p2_500; ys[0] = p2_500; ops[0] = 1
+    xs[1] = p3_m537; ys[1] = p2_m537; ops[1] = 1
+    xs[2] = p2_500; ys[2] = p2_500; ops[2] = 0 - 1
+    krnl_epistemic_kulisch136_tmr_u250(xs, ys, ops, fl0, fx0, fl1, fx1, fl2, fx2, &!pkt, 3)
+    if pkt[0] != 3 || pkt[1] != 0 || pkt[2] != 0 {
+        println("ADR049_KRNL_CLEAN_FAIL")
+        return 1
+    }
+
+    // 2. Single-lane SEU on lane 0 during op_signs=-1 step -> still recovers exact 3*2^-1074 + nonzero syndrome
+    fl0[2] = 72; fx0[2] = 1048575
+    krnl_epistemic_kulisch136_tmr_u250(xs, ys, ops, fl0, fx0, fl1, fx1, fl2, fx2, &!pkt, 3)
+    if pkt[0] != 3 || pkt[1] == 0 || pkt[2] != 1 || pkt[4] != 1 {
+        println("ADR049_KRNL_SEU_FAIL")
+        return 2
+    }
+
+    // 3. 3-way Split-Brain -> status == 2 fail-closed refusal (voted_bits zeroed)
+    fl1[2] = 72; fx1[2] = 2047
+    fl2[2] = 72; fx2[2] = 4095
+    krnl_epistemic_kulisch136_tmr_u250(xs, ys, ops, fl0, fx0, fl1, fx1, fl2, fx2, &!pkt, 3)
+    if pkt[0] != 0 || pkt[2] != 2 || pkt[4] != 7 || pkt[1] == 0 {
+        println("ADR049_KRNL_SPLIT_FAIL")
+        return 3
+    }
+
+    println("ADR049_EPISTEMIC_KULISCH136_U250_SELFTEST_PASS")
+    0
+}

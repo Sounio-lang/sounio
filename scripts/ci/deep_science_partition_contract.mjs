@@ -13,6 +13,12 @@ function check(w,s,f){
  const block=w.split('  stdlib-deep-science:\n')[1]?.split('  gate-wave-0:\n')[0];assert(block,'missing science job');
  assert(block.includes('      fail-fast: false\n      matrix:\n        group: [core, integration]\n'),'both partitions must run even if one fails');
  assert(block.includes('          STDLIB_DEEP_GROUP: ${{ matrix.group }}\n'),'partition not passed');
+ const fmri=block.split('\n      - ').filter(step=>step.includes('bash scripts/ci/fmri_'));
+ assert.equal(fmri.length,1,'keep the fMRI gates together');
+ assert(fmri[0].includes("\n        if: matrix.group == 'core'\n"),'run fMRI on core');
+ assert.deepEqual(fmri[0].split('        run: |\n')[1]?.trim().split(/\n */),[
+  'smyrnis_s0_sl1','smyrnis_s1_s3','smyrnis_s4','smyrnis_phase0','a1_surface','a2_fingerprint'
+ ].map(name=>'bash scripts/ci/fmri_'+name+'_gate.sh'),'fMRI gate inventory or order changed');
  assert(block.includes('name: stdlib-deep-science-${{ matrix.group }}-${{ github.sha }}-${{ github.run_attempt }}'),'partition artifact collision');
  assert(s.includes('case "$group" in all|core|integration|reference-controls) ;; *) echo "invalid STDLIB_DEEP_GROUP" >&2; exit 64 ;; esac'),'unknown groups must fail');
  assert(s.includes('if [[ "$group" == all || "$group" == core ]]; then run_core; fi'),'core disconnected');
@@ -36,6 +42,8 @@ function check(w,s,f){
 check(workflow,script,full);
 if(process.argv[3]==='--selftest'){
  const cases=[
+ [workflow.replace("if: matrix.group == 'core'","if: matrix.group == 'integration'"),script,full],
+ [workflow.replace('bash scripts/ci/fmri_a2_fingerprint_gate.sh',':'),script,full],
  [workflow.replace('group: [core, integration]','group: [core]'),script,full],
  [workflow.replace('fail-fast: false\n      matrix:\n        group:', 'fail-fast: true\n      matrix:\n        group:'),script,full],
  [workflow.replace('STDLIB_DEEP_GROUP: ${{ matrix.group }}','STDLIB_DEEP_GROUP: core'),script,full],

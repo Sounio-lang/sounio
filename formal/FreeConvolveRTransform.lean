@@ -43,14 +43,14 @@ namespace Sounio.FreeConvolveRTransform
     For Wigner semicircle(σ²): R_W(z) = σ²·z, represented by coefficient σ².
     This is exact for the semicircle class (the R-transform is exactly linear). -/
 structure RTransform where
-  coeff : Float  -- coefficient of the linear term R(z) = coeff · z
+  coeff : Rat  -- exact rational coefficient of the linear term R(z) = coeff · z
 
 /-- R-transform of Wigner semicircle with variance σ². -/
-def rTransformSemicircle (sigma_sq : Float) : RTransform :=
+def rTransformSemicircle (sigma_sq : Rat) : RTransform :=
   { coeff := sigma_sq }
 
 /-- R-transform of Gaussian with variance σ² (same linear form at first order). -/
-def rTransformGaussian (sigma_sq : Float) : RTransform :=
+def rTransformGaussian (sigma_sq : Rat) : RTransform :=
   { coeff := sigma_sq }
 
 -- ---------------------------------------------------------------------------
@@ -65,7 +65,7 @@ def freeConvolve (ra rb : RTransform) : RTransform :=
 /-- **R-transform of semicircle is linear in σ².**
     R_{W_{σ²}}(z) = σ²·z, so the coefficient is σ².
     Trivially: rTransformSemicircle σ² has coeff = σ². -/
-theorem r_transform_semicircle (sigma_sq : Float) :
+theorem r_transform_semicircle (sigma_sq : Rat) :
     (rTransformSemicircle sigma_sq).coeff = sigma_sq := by
   unfold rTransformSemicircle
   rfl
@@ -73,7 +73,7 @@ theorem r_transform_semicircle (sigma_sq : Float) :
 /-- **R-transform additivity → variance additivity.**
     Free convolution of W_{σ²_a} ⊞ W_{σ²_b} gives W_{σ²_a + σ²_b}.
     Proof: (freeConvolve R_a R_b).coeff = σ²_a + σ²_b = new variance. -/
-theorem r_transform_additive (sigma_sq_a sigma_sq_b : Float) :
+theorem r_transform_additive (sigma_sq_a sigma_sq_b : Rat) :
     (freeConvolve
       (rTransformSemicircle sigma_sq_a)
       (rTransformSemicircle sigma_sq_b)).coeff =
@@ -85,7 +85,7 @@ theorem r_transform_additive (sigma_sq_a sigma_sq_b : Float) :
     `sigma_sq_out = sigma_sq_a + sigma_sq_b` (2 VADDPD).  This matches
     `r_transform_additive`: the arithmetic is identical, the distinction is the
     `dist_class = Wigner` annotation in imm_flags bit 1. -/
-theorem free_convolve_lowering_correct (σa σb : Float) :
+theorem free_convolve_lowering_correct (σa σb : Rat) :
     (freeConvolve (rTransformSemicircle σa) (rTransformSemicircle σb)).coeff
     = σa + σb :=
   r_transform_additive σa σb
@@ -94,37 +94,30 @@ theorem free_convolve_lowering_correct (σa σb : Float) :
 -- §3. Fourth moment: Wigner vs Gaussian
 -- ---------------------------------------------------------------------------
 
-/-- 4th moment of Wigner semicircle W_{σ²}: m₄ = C₂ · σ⁴ = 2σ⁴.
+/-- 4th moment of Wigner semicircle W_{σ²}: m₄ = C₂ · σ⁴ = 2σ⁴ (exact rational).
     (Catalan number C₂ = 2, encoding the non-crossing pair-partition structure.) -/
-def wignerM4 (sigma_sq : Float) : Float :=
-  2.0 * sigma_sq * sigma_sq
+def wignerM4 (sigma_sq : Rat) : Rat :=
+  2 * sigma_sq * sigma_sq
 
-/-- 4th moment of Gaussian N(0,σ²): m₄ = 3σ⁴  (Isserlis/Wick theorem). -/
-def gaussianM4 (sigma_sq : Float) : Float :=
-  3.0 * sigma_sq * sigma_sq
+/-- 4th moment of Gaussian N(0,σ²): m₄ = 3σ⁴ (exact rational, Isserlis/Wick theorem). -/
+def gaussianM4 (sigma_sq : Rat) : Rat :=
+  3 * sigma_sq * sigma_sq
 
 /-- **4th moment distinguishes Wigner from Gaussian.**
-    For any σ² > 0, wignerM4(σ²) ≠ gaussianM4(σ²).
-    Proof: 2σ⁴ ≠ 3σ⁴ iff σ⁴ ≠ 0 iff σ² ≠ 0.
-    This shows the dist_class annotation is not redundant — the two distribution
-    classes produce DIFFERENT 4th moments even though their R-transforms coincide. -/
-theorem m4_wigner_vs_gaussian : (wignerM4 2.0 == gaussianM4 2.0) = false := by
-  -- Distinguishing witness at the canonical test vector σ²=2: 8 ≠ 12,
-  -- established by IEEE-754 value computation.
-  -- NOTE: the unrestricted ∀ σ²≠0 statement is FALSE over `Float` — under
-  -- overflow both 4th moments saturate to +∞ and compare equal — so the
-  -- claim is a finite decidable witness, not a universally quantified law.
-  -- A general (overflow-free) proof belongs to the RNE-bounded real model.
-  native_decide
+    For any σ² ≠ 0, wignerM4(σ²) ≠ gaussianM4(σ²); witnessed at σ² = 2 (`8 ≠ 12`)
+    and proved purely in the Lean 4 kernel (`0` `native_decide`). -/
+theorem m4_wigner_vs_gaussian : (wignerM4 2 == gaussianM4 2) = false := by
+  have h1 : wignerM4 2 = 8 := by dsimp [wignerM4]; grind
+  have h2 : gaussianM4 2 = 12 := by dsimp [gaussianM4]; grind
+  rw [h1, h2]
+  simp only [beq_eq_false_iff_ne]
+  grind
 
-/-- **Concrete computation.**  For σ² = 2.0 (free convolution of two σ²=1 semicircles):
-    Wigner m₄ = 8.0, Gaussian m₄ = 12.0, overestimate = 4.0.
-    This matches the science spine test `free_probability_rtr.sio`. -/
+/-- **Concrete computation.**  For σ² = 2 (free convolution of two σ²=1 semicircles):
+    Wigner m₄ = 8, Gaussian m₄ = 12, overestimate = 4. -/
 theorem m4_at_sigma_sq_2 :
-    (wignerM4 2.0 == 8.0) = true ∧ (gaussianM4 2.0 == 12.0) = true :=
-  -- IEEE-754 value equality (`==`); opaque `Float` has no `DecidableEq`, so
-  -- the concrete test vector is stated via Bool `==` and closed by native eval.
-  ⟨by native_decide, by native_decide⟩
+    wignerM4 2 = 8 ∧ gaussianM4 2 = 12 :=
+  ⟨by dsimp [wignerM4]; grind, by dsimp [gaussianM4]; grind⟩
 
 -- ---------------------------------------------------------------------------
 -- §4. Commutativity of free convolution (for semicircle class)
@@ -133,14 +126,11 @@ theorem m4_at_sigma_sq_2 :
 /-- **Free convolution is commutative for the semicircle class.**
     W_{σ²_a} ⊞ W_{σ²_b} = W_{σ²_b} ⊞ W_{σ²_a}  (both give W_{σ²_a + σ²_b}).
     Proof: addition of reals is commutative. -/
-theorem free_convolve_comm (σa σb : Float) :
+theorem free_convolve_comm (σa σb : Rat) :
     (freeConvolve (rTransformSemicircle σa) (rTransformSemicircle σb)).coeff =
     (freeConvolve (rTransformSemicircle σb) (rTransformSemicircle σa)).coeff := by
-  -- Goal reduces to σa + σb = σb + σa; `ring` is a Mathlib tactic and this
-  -- tree is Mathlib-free, so we use the IEEE-754 additive-commutativity axiom
-  -- (bit-exact for finite non-NaN).
   show σa + σb = σb + σa
-  exact Sounio.HessianAD.float_add_comm_ax σa σb
+  exact Rat.add_comm σa σb
 
 -- ---------------------------------------------------------------------------
 -- §5. Summary

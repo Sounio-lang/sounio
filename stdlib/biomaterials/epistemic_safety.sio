@@ -1,0 +1,265 @@
+// stdlib/biomaterials/epistemic_safety.sio — Epistemic Uncertainty Propagation & Fail-Closed Refusal
+//
+// Propagates 4x4 parameter covariance (Mn0, k_autocat, L_char, tau_regen) via
+// central finite-difference Jacobians and epistemic::covariance::cov_propagate_general
+// to compute one-sided 95% lower confidence bounds:
+//   - pH_min_lower95 = pH_min - z_95 * sd(pH_min)   [cytotoxic acidosis threshold >= 6.20]
+//   - E_min_lower95  = E_min  - z_95 * sd(E_min)    [mechanical collapse threshold >= E_load_min]
+//
+// Enforces fail-closed BiomaterialRefusal verdicts and provides assert_scaffold_safe
+// for strict panic refusal on unsafe scaffold designs.
+
+use math::pure::{abs, is_finite, max, sqrt}
+use epistemic::covariance::{
+    CovarianceMatrix, cov_new, cov_set, cov_get, cov_propagate_general, cov_is_valid
+}
+use biomaterials::hydrolytic_degradation::{
+    PolymerProperties, ScaffoldSpec, scaffold_spec_is_valid
+}
+use biomaterials::scaffold_mechanics::{
+    CoupledScaffoldSummary, simulate_coupled_scaffold_system
+}
+
+pub fn biomaterial_z95_one_sided() -> f64 { 1.6448536269514722 }
+pub fn biomaterial_ph_cytotoxic_floor() -> f64 { 6.20 }
+pub fn biomaterial_mass_balance_tol() -> f64 { 1.0e-12 }
+
+pub enum BiomaterialRefusal {
+    Accepted,
+    RefusedCytotoxicAcidosis,
+    RefusedPrematureMechanicalCollapse,
+    RefusedInvalidPolymerState,
+    RefusedMassBalanceDrift,
+}
+
+pub fn biomaterial_refusal_code(r: BiomaterialRefusal) -> i64 {
+    if r == BiomaterialRefusal::Accepted { return 0 }
+    if r == BiomaterialRefusal::RefusedCytotoxicAcidosis { return 1 }
+    if r == BiomaterialRefusal::RefusedPrematureMechanicalCollapse { return 2 }
+    if r == BiomaterialRefusal::RefusedInvalidPolymerState { return 3 }
+    4
+}
+
+pub fn biomaterial_refusal_name(r: BiomaterialRefusal) -> string {
+    if r == BiomaterialRefusal::Accepted { return "Accepted" }
+    if r == BiomaterialRefusal::RefusedCytotoxicAcidosis { return "RefusedCytotoxicAcidosis" }
+    if r == BiomaterialRefusal::RefusedPrematureMechanicalCollapse { return "RefusedPrematureMechanicalCollapse" }
+    if r == BiomaterialRefusal::RefusedInvalidPolymerState { return "RefusedInvalidPolymerState" }
+    "RefusedMassBalanceDrift"
+}
+
+pub struct EpistemicSafetyReport {
+    pub verdict: BiomaterialRefusal,
+    pub verdict_code: i64,
+    pub accepted: bool,
+    pub ph_min_nom: f64,
+    pub ph_min_sd: f64,
+    pub ph_min_lower95: f64,
+    pub e_min_nom_mpa: f64,
+    pub e_min_sd_mpa: f64,
+    pub e_min_lower95_mpa: f64,
+    pub e_load_min_mpa: f64,
+    pub delta_mass_rel: f64,
+    pub mn_end_kg_mol: f64,
+    pub mw_end_kg_mol: f64,
+    pub dispersity_end: f64,
+    pub porosity_end: f64,
+}
+
+pub fn biomaterial_param_cov(
+    sigma_mn0: f64,
+    sigma_k_autocat: f64,
+    sigma_l_char: f64,
+    sigma_tau_regen: f64
+) -> CovarianceMatrix with Mut, Panic {
+    var cov = cov_new(4)
+    cov_set(&!cov, 0, 0, sigma_mn0 * sigma_mn0)
+    cov_set(&!cov, 1, 1, sigma_k_autocat * sigma_k_autocat)
+    cov_set(&!cov, 2, 2, sigma_l_char * sigma_l_char)
+    cov_set(&!cov, 3, 3, sigma_tau_regen * sigma_tau_regen)
+    cov
+}
+
+fn refused_report(
+    verdict: BiomaterialRefusal,
+    e_load_min_mpa: f64
+) -> EpistemicSafetyReport {
+    EpistemicSafetyReport {
+        verdict: verdict,
+        verdict_code: biomaterial_refusal_code(verdict),
+        accepted: false,
+        ph_min_nom: 0.0,
+        ph_min_sd: 0.0,
+        ph_min_lower95: 0.0,
+        e_min_nom_mpa: 0.0,
+        e_min_sd_mpa: 0.0,
+        e_min_lower95_mpa: 0.0,
+        e_load_min_mpa: e_load_min_mpa,
+        delta_mass_rel: 1.0,
+        mn_end_kg_mol: 0.0,
+        mw_end_kg_mol: 0.0,
+        dispersity_end: 0.0,
+        porosity_end: 0.0,
+    }
+}
+
+fn cov_4x4_diag_nonneg(cov: &CovarianceMatrix) -> bool {
+    if !cov_is_valid(cov) { return false }
+    var i: i32 = 0
+    while i < 4 {
+        let v = cov_get(cov, i, i)
+        if !is_finite(v) || v < 0.0 { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn perturb_spec_param(spec: &ScaffoldSpec, idx: i64, delta: f64) -> ScaffoldSpec {
+    var poly = PolymerProperties {
+        kind: (*spec).polymer.kind,
+        unit_mass_g_mol: (*spec).polymer.unit_mass_g_mol,
+        density_g_l: (*spec).polymer.density_g_l,
+        k1_per_day: (*spec).polymer.k1_per_day,
+        k2_autocat: (*spec).polymer.k2_autocat,
+        d_eff0_mm2_day: (*spec).polymer.d_eff0_mm2_day,
+        crystallinity0: (*spec).polymer.crystallinity0,
+        bulk_modulus_mpa: (*spec).polymer.bulk_modulus_mpa,
+        mn_crit_kg_mol: (*spec).polymer.mn_crit_kg_mol,
+        pka_oligomer: (*spec).polymer.pka_oligomer,
+    }
+    var mn0 = (*spec).mn0_kg_mol
+    var mw0 = (*spec).mw0_kg_mol
+    var l_c = (*spec).l_char_mm
+    var tau = (*spec).tau_regen_days
+
+    if idx == 0 {
+        let mn_new = mn0 + delta
+        mw0 = mw0 * (mn_new / mn0)
+        mn0 = mn_new
+    } else if idx == 1 {
+        poly.k2_autocat = poly.k2_autocat + delta
+    } else if idx == 2 {
+        l_c = l_c + delta
+    } else {
+        tau = tau + delta
+    }
+
+    ScaffoldSpec {
+        polymer: poly,
+        mn0_kg_mol: mn0,
+        mw0_kg_mol: mw0,
+        p0: (*spec).p0,
+        l_char_mm: l_c,
+        tau_regen_days: tau,
+        e_tissue_max_mpa: (*spec).e_tissue_max_mpa,
+        e_load_min_mpa: (*spec).e_load_min_mpa,
+    }
+}
+
+fn param_value(spec: &ScaffoldSpec, idx: i64) -> f64 {
+    if idx == 0 { return (*spec).mn0_kg_mol }
+    if idx == 1 { return (*spec).polymer.k2_autocat }
+    if idx == 2 { return (*spec).l_char_mm }
+    (*spec).tau_regen_days
+}
+
+pub fn evaluate_scaffold_safety(
+    spec: &ScaffoldSpec,
+    cov_params: &CovarianceMatrix,
+    t_end_days: f64,
+    n_steps: i64
+) -> EpistemicSafetyReport with Mut, Div, Panic {
+    if !scaffold_spec_is_valid(spec) || !is_finite(t_end_days) || t_end_days <= 0.0 || n_steps < 1 {
+        return refused_report(BiomaterialRefusal::RefusedInvalidPolymerState, (*spec).e_load_min_mpa)
+    }
+    if !cov_4x4_diag_nonneg(cov_params) {
+        return refused_report(BiomaterialRefusal::RefusedInvalidPolymerState, (*spec).e_load_min_mpa)
+    }
+
+    let nom = simulate_coupled_scaffold_system(spec, t_end_days, n_steps)
+    if !nom.valid {
+        return refused_report(BiomaterialRefusal::RefusedInvalidPolymerState, (*spec).e_load_min_mpa)
+    }
+
+    var j_ph: [f64; 24] = [0.0; 24]
+    var j_e: [f64; 24] = [0.0; 24]
+    var idx: i64 = 0
+    while idx < 4 {
+        let th = param_value(spec, idx)
+        var h = 1.0e-4 * abs(th)
+        if h < 1.0e-7 { h = 1.0e-7 }
+        // Keep perturbed parameter strictly positive (except k2 may be 0)
+        if idx != 1 && th - h <= 0.0 { h = 0.25 * th }
+        if idx == 1 && th - h < 0.0 { h = 0.5 * th }
+
+        if h > 0.0 {
+            let sp_plus = perturb_spec_param(spec, idx, h)
+            let sp_minus = perturb_spec_param(spec, idx, 0.0 - h)
+            let r_plus = simulate_coupled_scaffold_system(&sp_plus, t_end_days, n_steps)
+            let r_minus = simulate_coupled_scaffold_system(&sp_minus, t_end_days, n_steps)
+            if r_plus.valid && r_minus.valid {
+                j_ph[idx as usize] = (r_plus.ph_min - r_minus.ph_min) / (2.0 * h)
+                j_e[idx as usize] = (r_plus.e_min_mpa - r_minus.e_min_mpa) / (2.0 * h)
+            }
+        }
+        idx = idx + 1
+    }
+
+    let var_ph = max(0.0, cov_propagate_general(4, j_ph, cov_params))
+    let var_e = max(0.0, cov_propagate_general(4, j_e, cov_params))
+    let sd_ph = sqrt(var_ph)
+    let sd_e = sqrt(var_e)
+    let z95 = biomaterial_z95_one_sided()
+    let ph_low95 = nom.ph_min - z95 * sd_ph
+    let e_low95 = nom.e_min_mpa - z95 * sd_e
+
+    var verdict = BiomaterialRefusal::Accepted
+    if nom.max_mass_rel_err > biomaterial_mass_balance_tol() {
+        verdict = BiomaterialRefusal::RefusedMassBalanceDrift
+    } else if ph_low95 < biomaterial_ph_cytotoxic_floor() {
+        verdict = BiomaterialRefusal::RefusedCytotoxicAcidosis
+    } else if e_low95 < (*spec).e_load_min_mpa {
+        verdict = BiomaterialRefusal::RefusedPrematureMechanicalCollapse
+    }
+
+    let vcode = biomaterial_refusal_code(verdict)
+    EpistemicSafetyReport {
+        verdict: verdict,
+        verdict_code: vcode,
+        accepted: vcode == 0,
+        ph_min_nom: nom.ph_min,
+        ph_min_sd: sd_ph,
+        ph_min_lower95: ph_low95,
+        e_min_nom_mpa: nom.e_min_mpa,
+        e_min_sd_mpa: sd_e,
+        e_min_lower95_mpa: e_low95,
+        e_load_min_mpa: (*spec).e_load_min_mpa,
+        delta_mass_rel: nom.max_mass_rel_err,
+        mn_end_kg_mol: nom.mn_end_kg_mol,
+        mw_end_kg_mol: nom.mw_end_kg_mol,
+        dispersity_end: nom.dispersity_end,
+        porosity_end: nom.porosity_end,
+    }
+}
+
+pub fn assert_scaffold_safe(
+    spec: &ScaffoldSpec,
+    cov_params: &CovarianceMatrix,
+    t_end_days: f64,
+    n_steps: i64
+) -> EpistemicSafetyReport with Mut, Div, Panic {
+    let rep = evaluate_scaffold_safety(spec, cov_params, t_end_days, n_steps)
+    if !rep.accepted {
+        if rep.verdict == BiomaterialRefusal::RefusedCytotoxicAcidosis {
+            panic("BIOMATERIAL_REFUSAL_CYTOTOXIC_ACIDOSIS: 1-sided 95% lower intraporous pH below 6.20")
+        }
+        if rep.verdict == BiomaterialRefusal::RefusedPrematureMechanicalCollapse {
+            panic("BIOMATERIAL_REFUSAL_MECHANICAL_COLLAPSE: 1-sided 95% lower composite modulus below E_load_min")
+        }
+        if rep.verdict == BiomaterialRefusal::RefusedMassBalanceDrift {
+            panic("BIOMATERIAL_REFUSAL_MASS_BALANCE_DRIFT: relative mass ledger drift exceeded 1e-12")
+        }
+        panic("BIOMATERIAL_REFUSAL_INVALID_POLYMER_STATE: invalid polymer or scaffold design specification")
+    }
+    rep
+}

@@ -1,0 +1,1 @@
+Bootstrap contributors can now print escaped string literals to stdout and negate Boolean literals or helper calls in L2 conditions. An explicit effect clause must include IO when a function prints or calls a helper that requires IO.

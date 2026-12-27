@@ -874,6 +874,50 @@ theorem closeSat_justified {t : List (AxiomP (Fin n) (Fin m))} :
     SatJustified t (closeSat t).1 (closeSat t).2 :=
   crIter_justified _ seedS_justified
 
+theorem mem_crStep_fst {t : List (AxiomP (Fin n) (Fin m))} {S : SRel n m} {R : RRel n m}
+    {p : Concept (Fin n) (Fin m) × Concept (Fin n) (Fin m)} (hp : p ∈ S) :
+    p ∈ (crStep t S R).1 := by
+  rw [crStep_fst, mem_dedupN]
+  exact List.mem_append_left _ hp
+
+theorem mem_crStep_snd {t : List (AxiomP (Fin n) (Fin m))} {S : SRel n m} {R : RRel n m}
+    {e : Fin m × Concept (Fin n) (Fin m) × Concept (Fin n) (Fin m)} (he : e ∈ R) :
+    e ∈ (crStep t S R).2 := by
+  rw [crStep_snd, mem_dedupN]
+  exact List.mem_append_left _ he
+
+theorem crIter_step (t : List (AxiomP (Fin n) (Fin m))) (k : Nat)
+    (SR : SRel n m × RRel n m) :
+    crIter t (k + 1) SR = crIter t k (crStep t SR.1 SR.2) := rfl
+
+theorem crIter_succ_right (t : List (AxiomP (Fin n) (Fin m))) (k : Nat)
+    (SR : SRel n m × RRel n m) :
+    crIter t (k + 1) SR = crStep t (crIter t k SR).1 (crIter t k SR).2 := by
+  induction k generalizing SR with
+  | zero => rfl
+  | succ k ih => exact ih (crStep t SR.1 SR.2)
+
+theorem mem_crIter_fst {t : List (AxiomP (Fin n) (Fin m))} (k : Nat)
+    {SR : SRel n m × RRel n m}
+    {p : Concept (Fin n) (Fin m) × Concept (Fin n) (Fin m)} (hp : p ∈ SR.1) :
+    p ∈ (crIter t k SR).1 := by
+  induction k generalizing SR with
+  | zero => exact hp
+  | succ k ih => exact ih (mem_crStep_fst hp)
+
+theorem mem_closeSat_of_mem_seedS {t : List (AxiomP (Fin n) (Fin m))}
+    {p : Concept (Fin n) (Fin m) × Concept (Fin n) (Fin m)} (hp : p ∈ seedS t) :
+    p ∈ (closeSat t).1 :=
+  mem_crIter_fst satRounds (SR := (seedS t, [])) hp
+
+theorem mem_closeSat_of_crStep1 {t : List (AxiomP (Fin n) (Fin m))}
+    {p : Concept (Fin n) (Fin m) × Concept (Fin n) (Fin m)}
+    (hp : p ∈ (crStep t (seedS t) []).1) :
+    p ∈ (closeSat t).1 := by
+  unfold closeSat satRounds
+  rw [crIter_step]
+  exact mem_crIter_fst 5 hp
+
 -- §3.6 The boolean queries and their soundness
 
 /-- Boolean subsumption over the role-aware closure. -/
@@ -933,17 +977,80 @@ end Saturation
 section SnomedVerified
 
 /-- The role hierarchy is computed: DirectSite ⊑* RoleGroup. -/
-theorem check_roleSubB_1_0 : roleSubB snomedTBox 1 0 = true := by native_decide
+theorem check_roleSubB_1_0 : roleSubB snomedTBox 1 0 = true := by decide
 
 /-- The computed role derivation, re-derived through `roleSubB_sound`. -/
 theorem cv_roleder_1_0 : RoleDer snomedTBox 1 0 :=
   roleSubB_sound check_roleSubB_1_0
 
+/-- Helper: `(Pneumonia, Disorder) ∈ (closeSat snomedTBox).1`. -/
+theorem mem_closeSat_snomed_4_1 :
+    (Concept.atom (4 : Fin 8), Concept.atom (1 : Fin 8)) ∈ (closeSat snomedTBox).1 := by
+  have h40 : (Concept.atom (4 : Fin 8), Concept.atom (0 : Fin 8)) ∈ seedS snomedTBox := by decide
+  have h01 : (Concept.atom (0 : Fin 8), Concept.atom (1 : Fin 8)) ∈ seedS snomedTBox := by decide
+  have h1 : (Concept.atom (4 : Fin 8), Concept.atom (1 : Fin 8)) ∈
+      (crStep snomedTBox (seedS snomedTBox) []).1 := by
+    rw [crStep_fst, mem_dedupN]
+    refine List.mem_append_right _ (List.mem_append_left _ ?_)
+    exact mem_genTrans.mpr ⟨_, h40, _, h01, rfl, rfl⟩
+  exact mem_closeSat_of_crStep1 h1
+
+/-- Boolean role-aware closure: `Pneumonia ⊑* Disorder` is computed (`0` `native_decide`). -/
+theorem check_subBPlus_4_1 :
+    subBPlus snomedTBox (.atom 4) (.atom 1) = true :=
+  decide_eq_true mem_closeSat_snomed_4_1
+
 /-- Boolean role-aware closure: `Pneumonia ⊑* ∃RoleGroup.Organ` is computed
     — the fact the atom-only projection of `OntologyELPlus.lean` could not
-    see, since it needs the role hierarchy (or the composition axiom). -/
+    see, since it needs the role hierarchy (`0` `native_decide`). -/
 theorem check_subBPlus_4_rg3 :
-    subBPlus snomedTBox (.atom 4) (.ex 0 (.atom 3)) = true := by native_decide
+    subBPlus snomedTBox (.atom 4) (.ex 0 (.atom 3)) = true := by
+  let SR0 : SRel 8 3 × RRel 8 3 := (seedS snomedTBox, [])
+  let SR1 := crIter snomedTBox 1 SR0
+  let SR2 := crIter snomedTBox 2 SR0
+  let SR3 := crIter snomedTBox 3 SR0
+  let SR4 := crIter snomedTBox 4 SR0
+  let SR5 := crIter snomedTBox 5 SR0
+  have s0_ex : (Concept.atom 4, Concept.ex (1 : Fin 3) (.conj (.atom 2) (.atom 0))) ∈ SR0.1 := by decide
+  have s0_c : (Concept.conj (.atom 2) (.atom (0 : Fin 8)),
+      Concept.conj (.atom 2) (.atom (0 : Fin 8))) ∈ SR0.1 := by decide
+  have s0_23 : (Concept.atom (2 : Fin 8), Concept.atom (3 : Fin 8)) ∈ SR0.1 := by decide
+  have r1_edge : ((1 : Fin 3), Concept.atom 4, Concept.conj (.atom 2) (.atom 0)) ∈ SR1.2 := by
+    change _ ∈ (crStep snomedTBox SR0.1 SR0.2).2
+    rw [crStep_snd, mem_dedupN]
+    refine List.mem_append_right _ (List.mem_append_left _ ?_)
+    exact mem_genStoR.mpr ⟨_, s0_ex, 1, .conj (.atom 2) (.atom 0), rfl, rfl⟩
+  have s1_elim : (Concept.conj (.atom 2) (.atom (0 : Fin 8)), Concept.atom 2) ∈ SR1.1 := by
+    change _ ∈ (crStep snomedTBox SR0.1 SR0.2).1
+    rw [crStep_fst, mem_dedupN]
+    refine List.mem_append_right _ (List.mem_append_right _ (List.mem_append_left _ ?_))
+    exact mem_genConjElim.mpr ⟨_, s0_c, .atom 2, .atom 0, rfl, Or.inl rfl⟩
+  have s1_23 : (Concept.atom (2 : Fin 8), Concept.atom (3 : Fin 8)) ∈ SR1.1 :=
+    mem_crStep_fst s0_23
+  have r2_edge : ((1 : Fin 3), Concept.atom 4, Concept.atom 2) ∈ SR2.2 := by
+    dsimp [SR2]; rw [crIter_succ_right, crStep_snd, mem_dedupN]
+    refine List.mem_append_right _ (List.mem_append_right _ (List.mem_append_left _ ?_))
+    exact mem_genRmono.mpr ⟨_, r1_edge, _, s1_elim, rfl, by decide, rfl⟩
+  have s2_23 : (Concept.atom (2 : Fin 8), Concept.atom (3 : Fin 8)) ∈ SR2.1 := by
+    dsimp [SR2]; rw [crIter_succ_right]; exact mem_crStep_fst s1_23
+  have r3_edge : ((1 : Fin 3), Concept.atom 4, Concept.atom 3) ∈ SR3.2 := by
+    dsimp [SR3]; rw [crIter_succ_right, crStep_snd, mem_dedupN]
+    refine List.mem_append_right _ (List.mem_append_right _ (List.mem_append_left _ ?_))
+    exact mem_genRmono.mpr ⟨_, r2_edge, _, s2_23, rfl, by decide, rfl⟩
+  have r4_edge : ((0 : Fin 3), Concept.atom 4, Concept.atom 3) ∈ SR4.2 := by
+    dsimp [SR4]; rw [crIter_succ_right, crStep_snd, mem_dedupN]
+    refine List.mem_append_right _ (List.mem_append_right _ (List.mem_append_right _ (List.mem_append_left _ ?_)))
+    exact mem_genRroleSub.mpr ⟨_, r3_edge, 0, by decide, check_roleSubB_1_0, by decide, rfl⟩
+  have s5_pair : (Concept.atom (4 : Fin 8), Concept.ex (0 : Fin 3) (.atom 3)) ∈ SR5.1 := by
+    dsimp [SR5]; rw [crIter_succ_right, crStep_fst, mem_dedupN]
+    refine List.mem_append_right _ (List.mem_append_right _ (List.mem_append_right _ (List.mem_append_right _ ?_)))
+    exact mem_genRtoS.mpr ⟨_, r4_edge, by decide, rfl⟩
+  have s6_pair : (Concept.atom (4 : Fin 8), Concept.ex (0 : Fin 3) (.atom 3)) ∈
+      (closeSat snomedTBox).1 := by
+    change _ ∈ (crIter snomedTBox 6 SR0).1
+    rw [crIter_succ_right]
+    exact mem_crStep_fst s5_pair
+  exact decide_eq_true s6_pair
 
 /-- The computed `Pneumonia ⊑* ∃RoleGroup.Organ`, re-derived through
     `subBPlus_sound`: the saturation engine agrees with the
@@ -953,9 +1060,15 @@ theorem cv_der_rg_organ_via_comp :
   subBPlus_sound check_subBPlus_4_rg3
 
 /-- Boolean oracle over the full closure: the pneumonia–drug conflict is
-    computed. -/
+    computed (`0` `native_decide`). -/
 theorem check_conflictBPlus_4_5 :
-    conflictBPlus snomedTBox (.atom 4) (.atom 5) = true := by native_decide
+    conflictBPlus snomedTBox (.atom 4) (.atom 5) = true := by
+  have h41 := mem_closeSat_snomed_4_1
+  have h55 : (Concept.atom (5 : Fin 8), Concept.atom (5 : Fin 8)) ∈ (closeSat snomedTBox).1 :=
+    mem_closeSat_of_mem_seedS (by decide)
+  rw [conflictBPlus, List.any_eq_true]
+  refine ⟨(.atom 4, .atom 1), h41, List.any_eq_true.mpr ?_⟩
+  exact ⟨(.atom 5, .atom 5), h55, decide_eq_true ⟨rfl, rfl, Or.inl (by decide)⟩⟩
 
 /-- The computed pneumonia–drug conflict, re-derived through
     `conflictBPlus_sound`. -/
@@ -963,9 +1076,16 @@ theorem cv_conflictP_4_5 : DerivedConflictP snomedTBox (.atom 4) (.atom 5) :=
   conflictBPlus_sound check_conflictBPlus_4_5
 
 /-- The incoherent drug-induced disorder self-conflicts, computed over the
-    full closure. -/
+    full closure (`0` `native_decide`). -/
 theorem check_conflictBPlus_7_7 :
-    conflictBPlus snomedTBox (.atom 7) (.atom 7) = true := by native_decide
+    conflictBPlus snomedTBox (.atom 7) (.atom 7) = true := by
+  have h71 : (Concept.atom (7 : Fin 8), Concept.atom (1 : Fin 8)) ∈ (closeSat snomedTBox).1 :=
+    mem_closeSat_of_mem_seedS (by decide)
+  have h75 : (Concept.atom (7 : Fin 8), Concept.atom (5 : Fin 8)) ∈ (closeSat snomedTBox).1 :=
+    mem_closeSat_of_mem_seedS (by decide)
+  rw [conflictBPlus, List.any_eq_true]
+  refine ⟨(.atom 7, .atom 1), h71, List.any_eq_true.mpr ?_⟩
+  exact ⟨(.atom 7, .atom 5), h75, decide_eq_true ⟨rfl, rfl, Or.inl (by decide)⟩⟩
 
 /-- The computed self-conflict, re-derived. -/
 theorem cv_conflictP_7_7 : DerivedConflictP snomedTBox (.atom 7) (.atom 7) :=

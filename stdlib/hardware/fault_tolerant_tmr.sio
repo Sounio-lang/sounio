@@ -1,0 +1,59 @@
+// stdlib/hardware/fault_tolerant_tmr.sio
+//
+// ADR-047 Pillar 3: Anti-Collapse Bitwise Triple Modular Redundancy (TMR)
+// for pure datapaths (`@fault_tolerant(tmr, domain = datapath)`).
+//
+// Each redundant lane passes through `tmr_lane_barrier_i64(lane_id, value)`
+// (`lane_id in {0, 1, 2}`), preventing `ocp_cse` / `ocp_gvn` and Vitis HLS from
+// collapsing replicas, before bitwise majority voting `(a & b) | (a & c) | (b & c)`.
+// Masks 100% of single-lane upsets AND disjoint multi-bit upsets across distinct
+// replicas, while keeping the post-voter boundary explicit (`E407`, `E408`).
+
+module hardware::fault_tolerant_tmr
+
+pub fn tmr_lane_barrier_i64(lane_tag: i64, x: i64) -> i64 {
+    x ^ (lane_tag - lane_tag)
+}
+
+pub fn tmr_vote_i64(a: i64, b: i64, c: i64) -> i64 {
+    (a & b) | (a & c) | (b & c)
+}
+
+// ADR-048 Pillar 3: Pairwise disagreement syndrome & diagnostic status code:
+// `0 = clean`, `1 = single_fault_masked`, `2 = multi_fault_detected`.
+pub fn tmr_syndrome_i64(a: i64, b: i64, c: i64) -> i64 {
+    (a ^ b) | (a ^ c) | (b ^ c)
+}
+
+pub fn tmr_status_i64(a: i64, b: i64, c: i64) -> i64 {
+    if a == b && b == c {
+        0
+    } else if a == b || a == c || b == c {
+        1
+    } else {
+        2
+    }
+}
+
+pub fn tmr_datapath_step_injected(x: i64, fault_a: i64, fault_b: i64, fault_c: i64) -> i64 {
+    let v0 = tmr_lane_barrier_i64(0, x)
+    let v1 = tmr_lane_barrier_i64(1, x)
+    let v2 = tmr_lane_barrier_i64(2, x)
+    let l0 = ((v0 * 7) + 19) ^ fault_a
+    let l1 = ((v1 * 7) + 19) ^ fault_b
+    let l2 = ((v2 * 7) + 19) ^ fault_c
+    tmr_vote_i64(l0, l1, l2)
+}
+
+pub fn tmr_audited_datapath_step(x: i64, fault_a: i64, fault_b: i64, fault_c: i64) -> (i64, i64, i64) {
+    let v0 = tmr_lane_barrier_i64(0, x)
+    let v1 = tmr_lane_barrier_i64(1, x)
+    let v2 = tmr_lane_barrier_i64(2, x)
+    let l0 = ((v0 * 7) + 19) ^ fault_a
+    let l1 = ((v1 * 7) + 19) ^ fault_b
+    let l2 = ((v2 * 7) + 19) ^ fault_c
+    let voted = tmr_vote_i64(l0, l1, l2)
+    let syn = tmr_syndrome_i64(l0, l1, l2)
+    let sts = tmr_status_i64(l0, l1, l2)
+    (voted, syn, sts)
+}

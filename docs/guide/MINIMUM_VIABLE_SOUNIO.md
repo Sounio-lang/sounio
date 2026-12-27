@@ -7,11 +7,10 @@ validated_by: none
 source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.guide.minimum-viable-sounio
 -->
 
-# Minimum Viable Sounio (Current Contract)
+# Minimum Viable Sounio (Historical Snapshot + Current Entrypoints)
 
-This guide is intentionally conservative. It describes what is currently validated by committed artifacts and repository gates, not the full ambition implied by the source tree.
-
-> **Snapshot date: 2026-04-22.** This file was not re-measured on 2026-10-15. For the onboarding path that was, read [`getting-started.md`](getting-started.md), [`../../TOUR.md`](../../TOUR.md), and [`../compiler/KNOWN_LIMITATIONS.md`](../compiler/KNOWN_LIMITATIONS.md). Where this snapshot disagrees with those, they win. Do not copy its gate counts as the current stdlib result.
+> **Current onboarding**: for commit `faa353fb53626fba3c6ee585a7a82ea5dd52f205`, use [`../GETTING_STARTED.md`](../GETTING_STARTED.md), [`tutorial.md`](tutorial.md), [`../COOKBOOK.md`](../COOKBOOK.md), and [`../reference/diagnostics.md`](../reference/diagnostics.md).
+> The sections below preserve the earlier conservative gate snapshot (`v0.80.0` era) and stdlib reliability metrics synced by `scripts/ci/sync_docs_scale.py`. Where they differ from `CHANGELOG.md` (`3.0.0`) or `tutorial.md`, `CHANGELOG.md` and `tutorial.md` win.
 
 ## What is reliable right now
 
@@ -28,30 +27,20 @@ export SOUNIO_STDLIB_PATH="$(pwd)/stdlib"
 "$SOUC_BIN" info
 ```
 
-Current checked-artifact status:
+Current checked-artifact status (`bin/souc:546-550`):
 
-- version `Madaros v0.80.0`
+- version `3.0.0 (madaros <md5>)` (`CHANGELOG.md:8`)
 - checked host lanes:
-  - Linux `x86_64`
-  - macOS `arm64`
-  - macOS `x86_64`
+  - Linux `x86_64` (materialized prebuilt or source-built `artifacts/self-hosted/madaros`)
+  - Linux `aarch64` (`--target aarch64-linux`)
+  - macOS `arm64` (source-built via [`docs/compiler/MADAROS_MACOS_ARM64.md`](../compiler/MADAROS_MACOS_ARM64.md))
 - compatibility commands:
   - `check`
   - `compile`
   - `build`
   - `run`
   - `info`
-- Apple support is via the current self-hosted Mach-O lane, not via native-v2 completion
-- JIT is not part of the Apple support contract for this checkout
-
-There is also a separate checked GPU profile at
-`artifacts/omega/souc-bin/souc-linux-x86_64-gpu`. That profile is real and
-useful, but it is not the conservative default because it describes a different
-backend contract:
-
-- GPU codegen enabled
-- Cranelift JIT disabled
-- public PTX emission via `build --backend gpu`
+- Cranelift JIT and LLVM are not supported on the default Madaros launcher.
 
 ### 2. STDLIB reliability lane
 

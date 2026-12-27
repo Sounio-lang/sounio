@@ -213,40 +213,40 @@ def TAU : Rat := 1
 
 /-- The `f_s` worst corner reproduces the demo's printed 0.999123062. -/
 theorem fs_worst_corner : fsOf TAU L30HI = 999123062 / 1000000000 := by
-  native_decide
+  dsimp [fsOf, TAU, L30HI]; grind
 
 /-- The `f_s` best corner reproduces the demo's printed 0.999847309. -/
 theorem fs_best_corner : fsOf TAU L30LO = 999847309 / 1000000000 := by
-  native_decide
+  dsimp [fsOf, TAU, L30LO]; grind
 
 /-- Composed `CF_eff` at the best corner (demo print: 0.79899798156808). -/
 theorem cfEff_best_corner :
     cfEff (fsOf TAU L30LO) RHI CFHI = 79899798156808 / 100000000000000 := by
-  native_decide
+  dsimp [cfEff, fsOf, TAU, L30LO, RHI, CFHI]; grind
 
 /-- Composed `CF_eff` at the worst corner (demo print: 0.00719868166171). -/
 theorem cfEff_worst_corner :
     cfEff (fsOf TAU L30HI) RLO CFLO = 719868166171 / 100000000000000 := by
-  native_decide
+  dsimp [cfEff, fsOf, TAU, L30HI, RLO, CFLO]; grind
 
 /-- The worst corner is strictly positive: the demo's 1/CF_eff domain is
 valid on the whole composed box (premise 3's side condition). -/
 theorem cfEff_worst_pos : 0 < cfEff (fsOf TAU L30HI) RLO CFLO := by
-  native_decide
+  dsimp [cfEff, fsOf, TAU, L30HI, RLO, CFLO]; grind
 
 /-- Corner sanity: worst `CF_eff` ≤ best `CF_eff` at the demo's endpoints. -/
 theorem cfEff_corners_ordered :
     cfEff (fsOf TAU L30HI) RLO CFLO ≤ cfEff (fsOf TAU L30LO) RHI CFHI := by
-  native_decide
+  dsimp [cfEff, fsOf, TAU, L30HI, RLO, CFLO, L30LO, RHI, CFHI]; grind
 
 /-- Side condition 2 holds with a wide margin: `f_s ≥ 0` at the worst
 loss corner for every τ ≤ 1140 years. -/
 theorem tau_margin_holds : 0 ≤ fsOf 1140 L30HI := by
-  native_decide
+  dsimp [fsOf, L30HI]; grind
 
 /-- …and first fails at τ = 1141 years: the margin is quantified, not
 assumed. The demo's τ = 1 yr sits four orders of magnitude inside. -/
 theorem tau_margin_fails : fsOf 1141 L30HI < 0 := by
-  native_decide
+  dsimp [fsOf, L30HI]; grind
 
 end Sounio.HydrogenValleyPbox

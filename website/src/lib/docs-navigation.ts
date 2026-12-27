@@ -62,7 +62,7 @@ export const docsNavSections: DocsNavSection[] = [
   {
     titleKey: 'docs_sidebar_runtime',
     heroSlug: 'feature-status',
-    slugs: ['feature-status', 'gpu', 'units', 'stdlib', 'tooling', 'tooling/lsp'],
+    slugs: ['feature-status', 'gpu', 'units', 'stdlib', 'stdlib-reference', 'tooling', 'tooling/lsp'],
     icon: 'runtime',
   },
   {

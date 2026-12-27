@@ -1,0 +1,152 @@
+// Emit checked function intervals from the executable segment and the sorted
+// FN_OFF records. Each record holds offset, index and name on separate lines.
+fn byte_at(data: string, pos: i64) -> i64 with Panic {
+    str_char_at(data, pos) as i64
+}
+
+fn nibble(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    -1
+}
+
+fn little(data: string, pos: i64, width: i64) -> i64 with Mut, Panic {
+    var value: i64 = 0
+    var i = width
+    while i > 0 {
+        i = i - 1
+        let high = nibble(byte_at(data, 2 * (pos + i)))
+        let low = nibble(byte_at(data, 2 * (pos + i) + 1))
+        if high < 0 || low < 0 { return -1 }
+        let digit = high * 16 + low
+        if value > (9223372036854775807 - digit) / 256 { return -1 }
+        value = value * 256 + digit
+    }
+    value
+}
+
+fn decimal(data: string, start: i64, end: i64) -> i64 with Mut, Panic, Div {
+    if start == end { return -1 }
+    var i = start
+    var value: i64 = 0
+    while i < end {
+        let digit = byte_at(data, i) - 48
+        if digit < 0 || digit > 9 || value > 214748364 { return -1 }
+        value = value * 10 + digit
+        i = i + 1
+    }
+    value
+}
+
+fn line_end(data: string, size: i64, start: i64) -> i64 with Mut, Panic {
+    var i = start
+    while i < size {
+        if byte_at(data, i) == 10 { return i }
+        i = i + 1
+    }
+    i
+}
+
+fn number(n: i64) with IO, Alloc, Div {
+    if n >= 10 { number(n / 10) }
+    let digit = n % 10
+    print(str_slice("0123456789", digit, digit + 1))
+}
+
+// Two distinct roots followed by reference, gen2..7 and their diagnostic builds.
+fn chain(path: string) -> i64 with IO, Mut, Alloc, Panic {
+    let entries = read_file(path)
+    if str_len(entries) != 15 * 65 { return 1 }
+    var i = 0
+    while i < 15 {
+        let start = i * 65
+        var j = 0
+        while j < 64 {
+            if nibble(byte_at(entries, start + j)) < 0 { return 1 }
+            j = j + 1
+        }
+        if byte_at(entries, start + 64) != 10 { return 1 }
+        let hash = str_slice(entries, start, start + 64)
+        if i == 1 && str_eq(hash, str_slice(entries, 0, 64)) { return 1 }
+        if i > 2 && !str_eq(hash, str_slice(entries, 130, 194)) { return 1 }
+        i = i + 1
+    }
+    0
+}
+
+fn main() -> i64 with IO, Alloc, Mut, Panic, Div {
+    if arg_count() == 1 { return chain(get_arg(0)) }
+    if arg_count() != 3 { return 2 }
+    let elf = read_file(get_arg(2))
+    let rows = read_file(get_arg(1))
+    let size = file_size(get_arg(0))
+    if size < 64 || str_len(elf) < 128 { return 1 }
+    if little(elf, 0, 6) != 1109280966015 || little(elf, 18, 2) != 62 { return 1 }
+    let entry = little(elf, 24, 8)
+    let table = little(elf, 32, 8)
+    let width = little(elf, 54, 2)
+    let count = little(elf, 56, 2)
+    if table < 0 || width < 56 || table > str_len(elf) / 2 - width * count { return 1 }
+    var base: i64 = -1
+    var cut: i64 = -1
+    var suffix: i64 = 0
+    var prefix: i64 = 0
+    var i: i64 = 0
+    while i < count {
+        let p = table + i * width
+        if little(elf, p, 4) == 1 && little(elf, p + 4, 4) == 5 {
+            if base >= 0 { return 1 }
+            let off = little(elf, p + 8, 8)
+            let address = little(elf, p + 16, 8)
+            let extent = little(elf, p + 32, 8)
+            if off < 0 || address < 0 || extent < 4097 || off > size - extent { return 1 }
+            if entry <= address || entry - address >= extent { return 1 }
+            base = off + 4096
+            cut = entry - address - 4096
+            suffix = extent - (entry - address)
+        }
+        i = i + 1
+    }
+    if cut <= 0 { return 1 }
+    let row_bytes = str_len(rows)
+    var pos = line_end(rows, row_bytes, 0)
+    let n = decimal(rows, 0, pos)
+    if n <= 0 || n > 65536 { return 1 }
+    var seen: [i8; 65536] = [0; 65536]
+    pos = pos + 1
+    i = 0
+    while i < n {
+        let end_off = line_end(rows, row_bytes, pos)
+        let start = decimal(rows, pos, end_off)
+        let end_id = line_end(rows, row_bytes, end_off + 1)
+        let id = decimal(rows, end_off + 1, end_id)
+        let end_name = line_end(rows, row_bytes, end_id + 1)
+        if end_name >= row_bytes || id < 0 || id >= n || start < 0 || start >= cut { return 1 }
+        if i == 0 { prefix = start }
+        if seen[id] != 0 { return 1 }
+        seen[id] = 1
+        let name = str_slice(rows, end_id + 1, end_name)
+        pos = end_name + 1
+        var stop = cut
+        if i + 1 < n { stop = decimal(rows, pos, line_end(rows, row_bytes, pos)) }
+        if stop < start || stop > cut { return 1 }
+        number(id)
+        print("\t")
+        print(name)
+        print("\t")
+        number(start)
+        print("\t")
+        number(stop - start)
+        print("\t")
+        number(base + start)
+        print("\n")
+        i = i + 1
+    }
+    if pos != row_bytes { return 1 }
+    print("bounds\t")
+    number(prefix)
+    print("\t")
+    number(suffix)
+    print("\n")
+    0
+}

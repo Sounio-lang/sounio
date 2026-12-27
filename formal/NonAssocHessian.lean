@@ -40,11 +40,10 @@ but not defended against in the current formalisation.  A future phase
 could add runtime verification of the Fano-triple predicate before each
 shadow emission, at measurable cost.
 
-Zero-sorry.  Self-contained — no Mathlib, no dependency on
+Zero-sorry, zero-axiom.  Self-contained — no Mathlib, no dependency on
 `Epistemic.lean` (which has pre-existing version drift with Lean 4.30).
-Two new axioms beyond those in `SecondOrderGUM.lean`; both are
-meta-level (`decidable_fano`, `annotation_asserts_fano`) and documented
-in §6.
+Constructive Fano decidability and the structure-constant verifier
+(`SCStructureConstantCert.lean`) replace the earlier axiom placeholders.
 -/
 
 namespace Sounio.NonAssocHessian
@@ -249,24 +248,44 @@ unchanged.
 -/
 
 -- ---------------------------------------------------------------------------
--- §7. Axioms and documented open questions
+-- §7. Constructive Fano decidability & refutation of sum-parity predicate
 -- ---------------------------------------------------------------------------
 
-/-- Decidability of the Fano predicate on basis triples of an octonion-like
-    algebra.  Proved in `OctonionAlgebra.lean` for the canonical Cayley-Dickson
-    Octonion, but we declare it abstractly here because a generic
-    `NonAssocField α` does not necessarily admit the 8-basis Fano structure. -/
-axiom decidable_fano :
-    ∀ (i j k : Fin 8), Decidable ((i.val + j.val + k.val) % 2 = 1)
+/-- Projective Fano collinearity (octonion basis associativity predicate)
+    on `Fin 8`: holds when any index is `0` (scalar identity), any two
+    indices coincide (alternativity), or `i XOR j XOR k = 0`. -/
+def isFanoCollinear (i j k : Fin 8) : Prop :=
+  i.val = 0 ∨ j.val = 0 ∨ k.val = 0 ∨
+  i = j ∨ j = k ∨ i = k ∨
+  (i.val ^^^ j.val ^^^ k.val) = 0
 
-/-- Meta-level fact: the compiler's `reassociate: fano_selective` annotation
-    asserts (but does not verify) that every basis triple touched by the
-    shadow computation is Fano-lawful.  This is the user trust boundary
-    Kimi 2.6 flagged; a future phase could replace this axiom with a
-    decidable, compile-time-verifiable Fano-annotation check. -/
--- [audit] was `axiom ... : True` (a no-op masquerading as a verified anchor).
--- Now a proved triviality so it no longer appears in `#print axioms`. The
--- substantive Fano-annotation check remains genuinely unverified (see docstring).
+instance instDecidableIsFanoCollinear (i j k : Fin 8) :
+    Decidable (isFanoCollinear i j k) :=
+  inferInstanceAs (Decidable (
+    i.val = 0 ∨ j.val = 0 ∨ k.val = 0 ∨
+    i = j ∨ j = k ∨ i = k ∨
+    (i.val ^^^ j.val ^^^ k.val) = 0))
+
+/-- Constructive decidability of the projective Fano predicate on `Fin 8`
+    (replaces the historical unsound `(i + j + k) % 2 = 1` axiom). -/
+def decidable_fano :
+    ∀ (i j k : Fin 8), Decidable (isFanoCollinear i j k) :=
+  fun i j k => instDecidableIsFanoCollinear i j k
+
+/-- Concrete refutation showing that the legacy sum-parity formula
+    `(i + j + k) % 2 = 1` both rejects the Fano line `(1, 2, 3)`
+    (`1 + 2 + 3 = 6`) and accepts the non-Fano triple `(1, 2, 4)`
+    (`1 + 2 + 4 = 7`), whereas `isFanoCollinear` classifies both rightly. -/
+theorem sum_parity_misclassifies_fano_123_and_nonfano_124 :
+    isFanoCollinear ⟨1, by decide⟩ ⟨2, by decide⟩ ⟨3, by decide⟩ ∧
+    ((1 + 2 + 3) % 2 ≠ 1) ∧
+    ¬ isFanoCollinear ⟨1, by decide⟩ ⟨2, by decide⟩ ⟨4, by decide⟩ ∧
+    ((1 + 2 + 4) % 2 = 1) := by
+  decide
+
+/-- Historical stub retained as `True := trivial`; actual structure-constant
+    certification of `fano_selective` and `certified_selective` lives in
+    `Sounio.SCStructureConstantCert` and compiler gate `E252`/`E395..E397`. -/
 theorem annotation_asserts_fano : True := trivial
 
 -- ---------------------------------------------------------------------------
@@ -289,10 +308,9 @@ theorem annotation_asserts_fano : True := trivial
 
 ## Axioms (new)
 
-| Axiom                         | Justification                                       |
-|-------------------------------|------------------------------------------------------|
-| `decidable_fano`              | Fano predicate is computable on 8-basis algebras     |
-| `annotation_asserts_fano`     | Trust-boundary placeholder (future: runtime verify)  |
+None. Both historical placeholders were retired: `decidable_fano` is now a
+constructive `Decidable (isFanoCollinear i j k)` definition and
+`annotation_asserts_fano` is `True := trivial`.
 
 ## Correspondence with the compiler
 

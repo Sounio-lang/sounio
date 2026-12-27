@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequestGuard, searchResultsForLocale, urlMatchesLocale } from '../src/lib/search-state.mjs';
 import { HREFLANG, htmlLang } from '../src/lib/seo-locales.mjs';
+import { PERSON_ID } from '../src/lib/structured-data.mjs';
 import { htmlVisibleText } from './html-visible-text.mjs';
 
 const website = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -42,7 +43,7 @@ function homepageIssues(html, locale) {
   }
   const software = schemas.find(schema => schema['@type'] === 'SoftwareApplication');
   if (!software || 'softwareVersion' in software) errors.push('unverified release metadata');
-  if (software?.author?.name !== 'Demetrios Chiuratto Agourakis') errors.push('incorrect project authorship');
+  if (software?.author?.['@id'] !== PERSON_ID) errors.push('incorrect project authorship');
   if (!software?.operatingSystem?.includes('macOS arm64 (source-built)')) errors.push('missing native platform boundary');
   return errors;
 }
@@ -176,7 +177,7 @@ if (args.includes('--self-test')) {
     [html => html.replaceAll('hreflang="zh-HK"', 'hreflang="unknown"'), 'language alternate'],
     [html => html.replace('class="language-picker"', 'class="missing-language"'), 'language control'],
     [html => html.replace('</main>', '<p>100% translated</p></main>'), 'unscoped public claim'],
-    [html => html.replace('"programmingLanguage":"Sounio"', '"programmingLanguage":"Sounio","softwareVersion":"2.0.0"'), 'release metadata'],
+    [html => html.replace('"@type":"SoftwareApplication"', '"@type":"SoftwareApplication","softwareVersion":"2.0.0"'), 'release metadata'],
     [html => html.replace(/(<script[^>]*type="application\/ld\+json"[^>]*>)\{/, '$1{broken'), 'invalid structured metadata'],
   ]) {
     assert.ok(homepageIssues(mutate(baseline), 'en').some(error => error.includes(expected)), expected);

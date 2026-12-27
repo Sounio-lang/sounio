@@ -4,11 +4,8 @@
 # Before this gate, tc_mark_failed and note_limit_error returned early for
 # functions from imported modules: the seed printed `error: ...`, exited 0 and
 # wrote the ELF anyway. tests/compiler/lean_single_import_error_fatal/refused
-# is the witness: the seed refuses `saved.2` in tupmod/lib.sio, and the ELF it
-# used to write printed 1547925990675276 instead of 1234. Now it must exit
-# nonzero, print `typecheck: failed` and write no output file. The positive
-# control, clean/, computes the same value through a struct and must still
-# build and print 1234.
+# uses saved.3, one beyond the triple. Also check saved.2 in the same
+# imported module, which must now return 1234 instead of being rejected.
 #
 #   scripts/ci/lean_single_import_error_fatal_gate.sh
 #   SOUNIO_LEAN_SINGLE_BIN=<elf>  test another lean_single compiler
@@ -37,6 +34,16 @@ grep -q '^error: tuple index out of bounds at \./tupmod/lib\.sio:' "$W/refused.l
 grep -Fxq 'typecheck: failed' "$W/refused.log" || fail "refused/: rc $rc without 'typecheck: failed'"
 [[ ! -e "$W/refused.elf" ]] || fail "refused/: rc $rc but an output file was written"
 say "refused: rc $rc, typecheck: failed, no output file"
+
+# Require the last valid projection on the identical heterogeneous tuple.
+cp -R "$FIX/refused" "$W/triple"
+sed 's/saved\.3/saved.2/' "$FIX/refused/tupmod/lib.sio" >"$W/triple/tupmod/lib.sio"
+(cd "$W/triple" && "$SEED" main.sio "$W/triple.elf") >"$W/triple.log" 2>&1 || fail "valid tuple refused"
+! grep -q '^error' "$W/triple.log" || fail "valid tuple emitted diagnostics"
+chmod +x "$W/triple.elf"
+out="$("$W/triple.elf")" || fail "valid tuple execution failed"
+[[ "$out" == "1234" ]] || fail "valid tuple printed '$out', expected 1234"
+say "triple: rc 0, prints $out"
 
 # Positive control: a clean import compiles and runs.
 rc=0

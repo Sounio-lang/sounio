@@ -1,0 +1,1 @@
+CI impact classification, the changelog fragment gate, and the strict gen2 fixed-point receipt gate now evaluate queued `merge_group` diffs and out-of-date pull request branches consistently for GitHub's merge queue on `main`.

@@ -1,0 +1,1 @@
+Bootstrap contributors can now use else if chains in L2 conditional expressions. The first matching arm supplies an i64 value, and a final braced else supplies the fallback when every comparison is false.

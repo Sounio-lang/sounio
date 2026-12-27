@@ -1,0 +1,1 @@
+The lean-single bootstrap compiler now preserves type and hash information for up to 32 parameters per function signature. Wider declarations no longer cause out-of-bounds reads in the signature table during self-compilation.
