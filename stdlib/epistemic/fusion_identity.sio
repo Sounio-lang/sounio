@@ -64,6 +64,7 @@ pub fn fusion_type_b(a: RoundingNumber) -> RoundingNumber with Div, Panic {
 // A joint node retains its operand axes so a surrounding joint node can
 // reobserve the original problem. A sequential node commits its coefficients.
 struct FusionAxis {
+    add_err: [f64; 4], add_move: [f64; 4],
     solver: RoundingNumber, input: RoundingNumber,
     weight_err: [f64; 4], weight_move: [f64; 4],
     cv: CorrelatedValue,
@@ -72,6 +73,7 @@ struct FusionAxis {
 }
 
 pub struct Fused {
+    add_err: [f64; 4], add_move: [f64; 4],
     pub solver: RoundingNumber, pub input: RoundingNumber,
     pub chi_square: f64, pub dof: i64,
     weight_err: [f64; 4], weight_move: [f64; 4],
@@ -96,8 +98,8 @@ pub fn fusion_observation(id: i64, cv: CorrelatedValue) -> Fused {
     let record = empty_correction()
     let zero = RoundingNumber { value: 0.0, is_bound: true }
     let input = RoundingNumber { value: 1.1102230246251565e-16 * fusion_abs(cv.value) + 1.0e-300, is_bound: true }
-    let axis = FusionAxis { solver: zero, input: input, weight_err: [0.0; 4], weight_move: [0.0; 4], cv: cv, membership: 0, w0: 0.0, w1: 0.0, w2: 0.0, w3: 0.0 }
-    Fused { solver: zero, input: input, weight_err: [0.0; 4], weight_move: [0.0; 4], chi_square: 0.0, dof: 0,
+    let axis = FusionAxis { add_err: [0.0; 4], add_move: [0.0; 4], solver: zero, input: input, weight_err: [0.0; 4], weight_move: [0.0; 4], cv: cv, membership: 0, w0: 0.0, w1: 0.0, w2: 0.0, w3: 0.0 }
+    Fused { add_err: [0.0; 4], add_move: [0.0; 4], solver: zero, input: input, weight_err: [0.0; 4], weight_move: [0.0; 4], chi_square: 0.0, dof: 0,
         cv: cv, count: 1, axes: 0, axis0: axis, axis1: axis, axis2: axis, axis3: axis, ob0: ob, ob1: ob, ob2: ob, ob3: ob,
         corrections: 0, first: record, second: record,
         status: 0, offending_a: 0, offending_b: 0 }
@@ -567,6 +569,33 @@ pub fn fusion_add_error(x: Fused, tag: i64, sigma: f64, only_missing: bool) -> F
         return refusal(x, 5, x.ob0.id, id)
     }
     out.cv = cv
+    // Source slots can move when a zero amplitude is removed. Preserve the
+    // earlier certificates by ID, not by their position before the merge.
+    var j = 0
+    while j < cv.source_count {
+        let key = get_source_id(cv,j)
+        var k = 0
+        while k < x.cv.source_count && get_source_id(x.cv,k) != key { k = k + 1 }
+        if k < x.cv.source_count {
+            out.add_err[j] = x.add_err[k]
+            out.add_move[j] = x.add_move[k]
+        }
+        if key == id {
+            // A first supplied binary64 amplitude is exact at nominal input.
+            // For a repeated addition hypot is 1-Lipschitz in each argument.
+            // Allow for the two squares, sum, sqrt and subtract/add storage
+            // round trip, including absolute underflow in the squares.
+            var e = 0.0
+            var m = outward(fusion_abs(sigma)*1.1102230246251565e-16)
+            if old != 0.0 {
+                e = outward(x.add_err[k] + 2.0e-15*size + 1.0e-160)
+                m = outward(m + x.add_move[k])
+            }
+            out.add_err[j] = e
+            out.add_move[j] = m
+        }
+        j = j + 1
+    }
     out
 }
 
@@ -781,6 +810,21 @@ fn checked_source(amps: [Envelope; 4], a: FusionAxis, b: FusionAxis, edge: bool)
     sum
 }
 
+// A named addition belongs to the committed operand, not to every reading
+// in its pedigree. A missing axis contributes exactly zero. The unit is 1.
+fn checked_addition(a: FusionAxis, id: i64) -> Envelope with Mut, Panic {
+    var i = 0
+    while i < a.cv.source_count {
+        if get_source_id(a.cv,i) == id {
+            let amp = source_amplitude(a.cv,id)
+            if a.add_move[i] == 0.0 { return leaf_term(amp) }
+            return Envelope { mid: scalar_term(amp), err: a.add_err[i], move: a.add_move[i] }
+        }
+        i = i + 1
+    }
+    point(0.0)
+}
+
 fn larger_radius(a: f64, b: f64) -> f64 {
     if a >= b { return a }
     if b >= a { return b }
@@ -817,7 +861,7 @@ fn check_rounding(result: Fused, axes: [FusionAxis; 4], n: i64, parent: [i64; 4]
         var j = 0
         while j < cv.source_count {
             let id = get_source_id(cv,j)
-            add_difference_source(&!ids,&!sources,id)
+            if id < FUSION_ERROR_BASE || id > FUSION_SOLVER_ID { add_difference_source(&!ids,&!sources,id) }
             if !source_present(anchor,id) || get_source_sens(cv,j) != source_sensitivity(anchor,id) ||
                 get_source_u(cv,j) != source_uncertainty(anchor,id) { common = false }
             let sens = fusion_abs(get_source_sens(cv,j))
@@ -832,15 +876,26 @@ fn check_rounding(result: Fused, axes: [FusionAxis; 4], n: i64, parent: [i64; 4]
         if length < shortest { shortest = length }
         i = i + 1
     }
+    var added: [i64; 16] = [0; 16]
+    var extra = 0
     var good = resolved && n > 0 && out.corrections == 0
     i = 0
     while i <= n {
         if !axes[i].solver.is_bound || !axes[i].input.is_bound { good = false }
+        let cv = axes[i].cv
+        var j = 0
+        while j < cv.source_count {
+            let id = get_source_id(cv,j)
+            if id >= FUSION_ERROR_BASE && id <= FUSION_SOLVER_ID {
+                add_difference_source(&!added,&!extra,id)
+            }
+            j = j + 1
+        }
         i = i + 1
     }
     var gram: [Envelope; 16] = [point(0.0); 16]
     var row = 0
-    while good && row < sources + out.count {
+    while good && row < sources + extra + out.count {
         var col: [Envelope; 4] = [point(0.0); 4]
         var factor = point(1.0)
         i = 0
@@ -858,8 +913,16 @@ fn check_rounding(result: Fused, axes: [FusionAxis; 4], n: i64, parent: [i64; 4]
                 col[i] = checked_source(amps,axes[child[i]],axes[parent[i]],true)
                 i = i + 1
             }
+        } else if row < sources + extra {
+            let id = added[row-sources]
+            col[n] = checked_addition(axes[0],id)
+            while i < n {
+                col[i] = enclosed_diff(checked_addition(axes[child[i]],id),
+                    checked_addition(axes[parent[i]],id))
+                i = i + 1
+            }
         } else {
-            let q = row-sources
+            let q = row-sources-extra
             factor = leaf_term(correlated_residual_variance((observation_at(out,q)).reading))
             col[n] = checked_weight(axes[0],q)
             while i < n {
@@ -1018,7 +1081,31 @@ fn check_rounding(result: Fused, axes: [FusionAxis; 4], n: i64, parent: [i64; 4]
             (w+weights[i].move)*axes[i].input.value)
         i = i + 1
     }
-    let private_floor = safe_factors && least > 1.0e-250 && norm < 1.0e120
+    // Carry the affine image of each added amplitude into later solves.
+    // Its nominal discrepancy is measured around the actual stored value.
+    // Do not silently forget a cancelled source whose perturbation could
+    // survive, or use a leaf-only variance ceiling after widening.
+    i = 0
+    while good && i < extra {
+        let id = added[i]
+        var j = 0
+        while j < out.cv.source_count && get_source_id(out.cv,j) != id { j = j + 1 }
+        if j == out.cv.source_count { good = false }
+        else {
+            var sum = point(0.0)
+            var k = 0
+            while k <= n {
+                sum = enclosed_sum(sum,enclosed_product(weights[k],checked_addition(axes[k],id)))
+                k = k + 1
+            }
+            let delta = enclosed_diff(sum,point(source_amplitude(out.cv,id)))
+            out.add_err[j] = radius(delta)
+            out.add_move[j] = sum.move
+            if !(out.add_err[j] < 1.0e250 && out.add_move[j] < 1.0e250) { good = false }
+        }
+        i = i + 1
+    }
+    let private_floor = extra == 0 && safe_factors && least > 1.0e-250 && norm < 1.0e120
     if good && !(total < 0.99) {
         // Each exact minimization can select any operand. Inductively
         // even a committed axis has variance <= each of its leaves'.
@@ -1248,7 +1335,7 @@ fn axis_weight(a: FusionAxis, i: i64) -> f64 {
 
 // Map an operand's observations into the joint node's observation slots.
 fn pack_axis(union: Fused, operand: Fused) -> FusionAxis with Mut, Panic {
-    var axis = FusionAxis { solver: operand.solver, input: operand.input,
+    var axis = FusionAxis { add_err: operand.add_err, add_move: operand.add_move, solver: operand.solver, input: operand.input,
         weight_err: [0.0; 4], weight_move: [0.0; 4], cv: operand.cv, membership: 0, w0: 0.0, w1: 0.0, w2: 0.0, w3: 0.0 }
     var i = 0
     var bit = 1
@@ -1274,6 +1361,8 @@ fn unpack_axis(parent: Fused, axis: FusionAxis) -> Fused with Mut, Div, Panic {
     var out = fusion_empty()
     out.cv = axis.cv
     out.solver = axis.solver
+    out.add_err = axis.add_err
+    out.add_move = axis.add_move
     out.input = axis.input
     var i = 0
     var bits = axis.membership
