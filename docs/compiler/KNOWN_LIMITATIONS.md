@@ -659,15 +659,19 @@ it fixes anything. Line numbers are as measured at `3868c1805`.
 ### KL-22 — `--backend gpu` emits only empty kernel bodies
 
 - Engine: Madaros (`lean_single` has no GPU CLI and rejects the invocation).
-  Measured 2026-10-30. `souc build SRC -o OUT.ptx --backend gpu` is an
-  emission skeleton, not a backend: it writes PTX for a `kernel fn` whose
-  body is empty, and refuses fail-closed as soon as the body holds a `var`.
+  Measured 2026-10-30, `var` locals closed 2026-12-27. `souc build SRC -o
+  OUT.ptx --backend gpu` is an emission skeleton, not a backend: it writes PTX
+  for a `kernel fn` whose body is empty, and refuses fail-closed on every shape
+  it cannot lower faithfully.
 - **Empty body — emits.** `kernel fn step(n: i64) with GPU { }` writes 159
   bytes of PTX. Every `kernel fn` in the tree has an empty body, including
   the epistemically named ones in `examples/gpu_epistemic_showcase.sio`
   (`pharmacokinetic_dilution`, `pharmacokinetic_clearance`,
   `sensor_fusion_weighted`), so nothing in `examples/` exercises more.
-- **One `var` local — refused, no output.** Build
+- **`var` locals — CLOSED for `i64`/`f64`/`f32`/`i32` (2026-12-27).** A `var`
+  local is a register slot in the slot's own class; a value of another class is
+  converted into it (`cvt`) instead of being moved across register files. This
+  used to refuse:
 
   ```sounio
   kernel fn step(n: i64, k: f64) with GPU, Div, Panic {
@@ -678,12 +682,19 @@ it fixes anything. Line numbers are as measured at `3868c1805`.
   fn main() -> i32 with IO { 0 }
   ```
 
-  and the compiler prints `GPU codegen refused: a `var` local (stack slot)
-  in a kernel body has no PTX storage: the emitter does not allocate it, so
-  its loads and stores would address an unwritten register; no output
-  written (a wrong kernel is worse than none)`. This is the correct
-  behaviour, and it is also the ceiling: a kernel that computes needs stack
-  slots.
+  The refusal it replaced was not the whole defect. The slot's class was
+  tagged from the *pointer* type of the slot (`hlir_type_ptr(-1)`) rather than
+  the allocated type, and the read site passed a blanket `hlir_type_i64()` for
+  every identifier, so an f64 `var` was stored to `%fd` and loaded from `%rd`:
+  the arithmetic and the global store then read registers nothing ever wrote,
+  and the kernel still assembled. Fixed in `self-hosted/gpu/hlir_to_gpu.sio`
+  (alloca/load/store class) and `self-hosted/hlir/{builder,lower}.sio` (the
+  binding carries its declared type; reads use it). Pins:
+  `tests/gpu/gate_ptx_scalar_literals.sh` — `var_local_f64`, `var_local_f32`
+  and `var_local_i32` goldens, with the `var_local` i64 golden unchanged.
+- **`bool` `var` — refused.** A predicate slot has no storage rule: `GpuAddImm`
+  has no `mov.pred` form for a slot move, so a bool local fails closed rather
+  than landing in an integer register. Pin: `var_local_bool` in the same gate.
 - **Target divergence.** The dispatch line announces `target=cuda-sm80`
   while the emitted PTX carries `.target sm_50`. Relevant on its own to any
   parity claim that compares a GPU artifact against a CPU reference.
@@ -727,7 +738,7 @@ it fixes anything. Line numbers are as measured at `3868c1805`.
   closed with a diagnostic code (`no_extent`, `extent_not_first`,
   `arity_over_cap`, `no_output_slice`, `unsupported_param_type`,
   `multiple_extents`). Gate: `tests/gpu/param_plan/gate_param_plan.sh`. The
-  body limit above (`var` locals) is unchanged, and so is the CPU lowering of
+  `bool` slot above is still open, and so is the CPU lowering of
   `perform GPU.launch`.
 
 ### KL-17 — #2773: same-named items in different modules
