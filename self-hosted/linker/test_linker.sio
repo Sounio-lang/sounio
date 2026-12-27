@@ -12,6 +12,7 @@ fn build_module_add() -> IrModule with Alloc, Mut, Panic, Div {
     module.fn_count = 1
 
     var func = ir_empty_function()
+    ir_function_alloc_region(&! func)
     func.name = ir_name_from_bytes(97, 100, 100, 0, 3)  // "add"
     func.param_count = 2
     func.param_regs[0] = 0  // a is vreg 0
@@ -38,6 +39,7 @@ fn build_module_main() -> IrModule with Mut, Panic, Div, Alloc {
     module.fn_count = 1
 
     var func = ir_empty_function()
+    ir_function_alloc_region(&! func)
     func.name = ir_name_from_bytes(109, 97, 105, 110, 4)  // "main"
     func.param_count = 0
     func.reg_count = 3
@@ -140,6 +142,7 @@ fn test_link_three_modules() -> i64 with Mut, Panic, Div, Alloc {
     var module_a = ir_empty_module()
     module_a.fn_count = 1
     var func_a = ir_empty_function()
+    ir_function_alloc_region(&! func_a)
     func_a.name = ir_name_from_bytes(100, 111, 117, 98, 6)  // "double"
     func_a.param_count = 1
     func_a.param_regs[0] = 0
@@ -153,6 +156,7 @@ fn test_link_three_modules() -> i64 with Mut, Panic, Div, Alloc {
     var module_b = ir_empty_module()
     module_b.fn_count = 1
     var func_b = ir_empty_function()
+    ir_function_alloc_region(&! func_b)
     func_b.name = ir_name_from_bytes(113, 117, 97, 100, 4)  // "quad"
     func_b.param_count = 1
     func_b.param_regs[0] = 0
@@ -185,6 +189,7 @@ fn test_link_three_modules() -> i64 with Mut, Panic, Div, Alloc {
     var module_c = ir_empty_module()
     module_c.fn_count = 1
     var func_c = ir_empty_function()
+    ir_function_alloc_region(&! func_c)
     func_c.name = ir_name_from_bytes(109, 97, 105, 110, 4)  // "main"
     func_c.param_count = 0
     func_c.reg_count = 2
@@ -232,6 +237,47 @@ fn test_link_three_modules() -> i64 with Mut, Panic, Div, Alloc {
 // Main Test Runner
 // ============================================================================
 
+fn test_link_refusals() -> i64 with Mut, Panic, Div, Alloc {
+    var modules: [IrModule; 64] = [ir_empty_module(); 64]
+    modules[0] = build_module_main()
+    if link_modules(modules, 1).ok { return 1 }
+    modules[0] = build_module_add()
+    modules[1] = build_module_add()
+    if link_modules(modules, 2).ok { return 2 }
+    if link_modules(modules, 65).ok { return 3 }
+    0
+}
+
+fn test_link_strings() -> i64 with Mut, Panic, Div, Alloc {
+    var modules: [IrModule; 64] = [ir_empty_module(); 64]
+    var a = build_module_add()
+    var b = build_module_main()
+    a.string_count = 1
+    a.string_table[0] = ir_name_from_bytes(97, 0, 0, 0, 1)
+    b.string_count = 2
+    b.string_table[0] = ir_name_from_bytes(98, 0, 0, 0, 1)
+    b.string_table[1] = a.string_table[0]
+    let original = ir_fn_get(&b, 0)
+    ir_arena_store(ir_region_slot_w(original.region, 0), ir_load_string(0, 0, b.string_table[0]))
+    ir_arena_store(ir_region_slot_w(original.region, 1), ir_load_string(1, 1, b.string_table[1]))
+    let callee = ir_fn_get(&a, 0)
+    ir_arena_store(ir_region_slot_w(original.region, 2), ir_call_sret(2, -1, callee.name, 0, 1, 1))
+    modules[0] = a
+    modules[1] = b
+    let result = link_modules(modules, 2)
+    if !result.ok || result.module.string_count != 2 { return 1 }
+    let f = ir_fn_get(&result.module, 1)
+    if ir_arena_load(ir_region_slot_r(f.region, 0)).imm_i64 != 1 { return 2 }
+    if ir_arena_load(ir_region_slot_r(f.region, 1)).imm_i64 != 0 { return 3 }
+    if ir_arena_load(ir_region_slot_r(original.region, 0)).imm_i64 != 0 { return 4 }
+    if ir_arena_load(ir_region_slot_r(original.region, 2)).fn_id != -1 { return 5 }
+    let call = ir_arena_load(ir_region_slot_r(f.region, 2))
+    if call.op != IrOpcode::IrCallSret || call.fn_id != 0 || call.field_idx != 1 { return 6 }
+    ir_arena_store(ir_region_slot_w(original.region, 0), ir_load_string(0, 2, b.string_table[0]))
+    if link_modules(modules, 2).ok { return 7 }
+    0
+}
+
 fn test_linker_main() -> i64 with Mut, Panic, Div, Alloc {
     var failed: i64 = 0
 
@@ -240,5 +286,7 @@ fn test_linker_main() -> i64 with Mut, Panic, Div, Alloc {
     if test_link_empty() != 0 { failed = failed + 1 }
     if test_link_three_modules() != 0 { failed = failed + 1 }
 
+    if test_link_refusals() != 0 { failed = failed + 1 }
+    if test_link_strings() != 0 { failed = failed + 1 }
     if failed == 0 { 0 } else { 1 }
 }
