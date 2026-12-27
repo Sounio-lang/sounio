@@ -7,7 +7,7 @@
 // R4 = invalid covariance/domain, R5 = unrepresentable identity or capacity,
 // R6 = unusable numerical solution. Only status 0 carries a fusion result.
 // No reassociation of a sequential subtree is performed here.
-use epistemic::correlation::{CorrelatedValue, correlated_identity_complete, correlated_from_source, correlated_confidence, correlated_independent, correlated_variance, correlated_residual_variance, correlated_set_residual, get_source_id, get_source_sens, get_source_u, covariance, combine_correlated, try_combine_correlated}
+use epistemic::correlation::{CorrelatedValue, correlated_identity_complete, correlated_from_source, correlated_confidence, correlated_independent, correlated_uncertainty, correlated_variance, correlated_residual_variance, correlated_set_residual, get_source_id, get_source_sens, get_source_u, covariance, combine_correlated, try_combine_correlated}
 
 pub struct FusionObservation {
     pub id: i64,
@@ -205,33 +205,92 @@ fn append_pedigree(x: Fused, y: Fused, scale: f64) -> Fused with Mut, Panic {
     out
 }
 
+// Numerical sums use sorted IDs without changing caller-visible provenance.
+fn observation_order(union: Fused) -> [i64; 4] with Mut, Panic {
+    var slots: [i64; 4] = [0, 1, 2, 3]
+    var i = 0
+    while i < union.count {
+        var j = i + 1
+        while j < union.count {
+            if fusion_observation_id(union, slots[j]) < fusion_observation_id(union, slots[i]) {
+                let tmp = slots[i]
+                slots[i] = slots[j]
+                slots[j] = tmp
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    slots
+}
+
+fn before_set(x: Fused, y: Fused) -> bool with Mut, Panic {
+    let a = observation_order(x)
+    let b = observation_order(y)
+    var i = 0
+    while i < x.count && i < y.count {
+        let left = fusion_observation_id(x, a[i])
+        let right = fusion_observation_id(y, b[i])
+        if left != right { return left < right }
+        i = i + 1
+    }
+    if x.count != y.count { return x.count < y.count }
+    i = 0
+    while i < x.count {
+        let left = (observation_at(x, a[i])).weight
+        let right = (observation_at(y, b[i])).weight
+        if left != right { return left < right }
+        i = i + 1
+    }
+    x.cv.value < y.cv.value
+}
+
 fn fusion_cov(x: Fused, y: Fused) -> f64 with Mut, Div, Panic {
+    let slots = observation_order(x)
     var c = covariance(x.cv, y.cv)
     var i = 0
     while i < x.count {
-        let ob = observation_at(x, i)
+        let ob = observation_at(x, slots[i])
         c = c + ob.weight * fusion_weight(y, ob.id) * correlated_residual_variance(ob.reading)
         i = i + 1
     }
     c
 }
 
-fn set_fused_value(x: Fused, cv: CorrelatedValue) -> Fused with Mut, Div, Panic {
+// Test underflow only after all terms have contributed. A tiny square
+// beside a normal term is harmless.
+fn normal_sum(sum: f64, nonzero: bool) -> bool {
+    (sum == 0.0 && !nonzero) || (sum >= 2.2250738585072014e-308 && sum - sum == 0.0)
+}
+
+fn add_square(sum: f64, x: f64) -> f64 {
+    let square = x * x
+    let total = sum + square
+    if sum < 0.0 || !(total - total == 0.0) { return -1.0 }
+    total
+}
+
+fn set_fused_value(x: Fused, cv: CorrelatedValue, repeated: bool) -> Fused with Mut, Div, Panic {
     if !correlated_identity_complete(cv) { return refusal(x, 5, x.ob0.id, fusion_observation_id(x, x.count - 1)) }
     var out = x
-    var residual = 0.0
-    var i = 0
-    while i < x.count {
-        let ob = observation_at(x, i)
-        residual = residual + ob.weight * ob.weight * correlated_residual_variance(ob.reading)
-        i = i + 1
+    out.cv = cv
+    // Only a repeated observation needs its residual recomputed from the
+    // combined pedigree. Otherwise keep the directly accumulated noise.
+    if repeated {
+        let slots = observation_order(x)
+        var residual = 0.0
+        var i = 0
+        while i < x.count {
+            let ob = observation_at(x, slots[i])
+            residual = residual + ob.weight * ob.weight * correlated_residual_variance(ob.reading)
+            i = i + 1
+        }
+        if !(residual >= 0.0 && residual - residual == 0.0) { return refusal(x, 6, x.ob0.id, x.ob0.id) }
+        out.cv = correlated_set_residual(cv, residual)
     }
-    if !(residual - residual == 0.0 && cv.value - cv.value == 0.0) {
+    if !normal_sum(correlated_variance(out.cv), correlated_uncertainty(out.cv) != 0.0) || !(cv.value - cv.value == 0.0) {
         return refusal(x, 6, x.ob0.id, fusion_observation_id(x, x.count - 1))
     }
-    out.cv = correlated_set_residual(cv, residual)
-    let v = correlated_variance(out.cv)
-    if !(v - v == 0.0) { return refusal(x, 6, x.ob0.id, fusion_observation_id(x, x.count - 1)) }
     out
 }
 
@@ -257,8 +316,9 @@ fn tie_weight(x: Fused, y: Fused, pedigree: Fused) -> f64 with Mut, Div, Panic {
     var numerator = 0.0
     var denominator = 0.0
     var i = 0
+    let slots = observation_order(pedigree)
     while i < pedigree.count {
-        let id = fusion_observation_id(pedigree, i)
+        let id = fusion_observation_id(pedigree, slots[i])
         let b = fusion_weight(y, id)
         let delta = fusion_weight(x, id) - b
         numerator = numerator - b * delta
@@ -273,15 +333,78 @@ fn try_linear_cv(x: CorrelatedValue, y: CorrelatedValue, a: f64, b: f64, out: &!
     try_combine_correlated(x, y, a, b, a * x.value + b * y.value, out)
 }
 
-fn fused_pair(x: Fused, y: Fused, a: f64, b: f64) -> Fused with Mut, Div, Panic {
-    var out = append_pedigree(fusion_empty(), x, a)
-    out = append_pedigree(out, y, b)
+// Low part of a binary64 product by Dekker splitting. If the splitter
+// would overflow, keep the original rounded product.
+fn product_error(x: f64, y: f64) -> f64 {
+    let a = 134217729.0 * x
+    let b = 134217729.0 * y
+    if !(a - a == 0.0 && b - b == 0.0) { return 0.0 }
+    let hx = a - (a - x)
+    let hy = b - (b - y)
+    let lx = x - hx
+    let ly = y - hy
+    ((hx * hy - x * y) + lx * hy + hx * ly) + lx * ly
+}
+
+// Keep the low term through a dot product or affine mean, rounding once.
+struct Expansion { hi: f64, lo: f64 }
+
+fn scalar_term(x: f64) -> Expansion { Expansion { hi: x, lo: 0.0 } }
+
+fn plus_term(x: Expansion, y: Expansion) -> Expansion {
+    let s = x.hi + y.hi
+    let t = s - x.hi
+    let e = ((x.hi - (s - t)) + (y.hi - t)) + (x.lo + y.lo)
+    let h = s + e
+    Expansion { hi: h, lo: (s - h) + e }
+}
+
+fn times_term(x: Expansion, y: Expansion) -> Expansion {
+    let p = x.hi * y.hi
+    let e = product_error(x.hi, y.hi) + (x.hi * y.lo + x.lo * y.hi)
+    let h = p + e
+    Expansion { hi: h, lo: (p - h) + e }
+}
+
+fn minus_term(x: Expansion, y: Expansion) -> Expansion {
+    plus_term(x, Expansion { hi: 0.0 - y.hi, lo: 0.0 - y.lo })
+}
+
+fn fused_pair(x: Fused, y: Fused, a: f64, b: f64, low: f64, swapped: bool) -> Fused with Mut, Div, Panic {
+    var out = fusion_empty()
+    if swapped {
+        out = append_pedigree(out, y, b)
+        out = append_pedigree(out, x, a)
+    } else {
+        out = append_pedigree(out, x, a)
+        out = append_pedigree(out, y, b)
+    }
     if out.status != 0 { return out }
     var cv = x.cv
-    if !try_linear_cv(x.cv, y.cv, a, b, &!cv) {
+    // fuse_seq orders the pair with the precise operand second, so a is
+    // computed directly even when subtracting b from one would lose it.
+    var mean = a * x.cv.value + b * y.cv.value
+    if a + b == 1.0 {
+        let delta = minus_term(scalar_term(x.cv.value), scalar_term(y.cv.value))
+        mean = (plus_term(scalar_term(y.cv.value), times_term(Expansion { hi: a, lo: low }, delta))).hi
+    }
+    if !(mean - mean == 0.0) { return refusal(out, 6, if swapped { y.ob0.id } else { x.ob0.id }, if swapped { x.ob0.id } else { y.ob0.id }) }
+    if !try_combine_correlated(x.cv, y.cv, a, b, mean, &!cv) {
         return refusal(out, 5, out.ob0.id, fusion_observation_id(out, out.count - 1))
     }
-    set_fused_value(out, cv)
+    // A shared constant must survive a change of units and a later repeat.
+    var same = x.cv.source_count == y.cv.source_count && x.cv.source_count > 0
+    var k = 0
+    while same && k < x.cv.source_count {
+        if source_contrast_amplitude(x.cv, y.cv, get_source_id(x.cv, k)) != 0.0 { same = false }
+        k = k + 1
+    }
+    if same && correlated_residual_variance(cv) - correlated_residual_variance(cv) == 0.0 {
+        let original = if correlated_confidence(x.cv) < correlated_confidence(y.cv) { x.cv } else { y.cv }
+        cv = correlated_set_residual(original, correlated_residual_variance(cv))
+        cv.value = mean
+    }
+    set_fused_value(out, cv, out.count < x.count + y.count)
 }
 
 fn valid_operand(x: Fused) -> Fused with Mut {
@@ -290,18 +413,90 @@ fn valid_operand(x: Fused) -> Fused with Mut {
         return refusal(x, 5, x.ob0.id, x.ob0.id)
     }
     if !correlated_identity_complete(x.cv) { return refusal(x, 1, x.ob0.id, x.ob0.id) }
-    let v = correlated_variance(x.cv)
-    if !(v - v == 0.0 && v >= 0.0 && x.cv.value - x.cv.value == 0.0) { return refusal(x, 4, x.ob0.id, x.ob0.id) }
+    let uncertainty = correlated_uncertainty(x.cv)
+    let residual = correlated_residual_variance(x.cv)
+    if !(uncertainty - uncertainty == 0.0 && uncertainty >= 0.0 && residual - residual == 0.0 && residual >= 0.0) {
+        return refusal(x, 4, x.ob0.id, x.ob0.id)
+    }
+    var nonzero = residual > 0.0 || uncertainty > 0.0
+    var i = 0
+    while i < x.cv.source_count {
+        let unit = get_source_u(x.cv, i)
+        let sens = get_source_sens(x.cv, i)
+        if !(unit - unit == 0.0 && unit >= 0.0 && sens - sens == 0.0) {
+            return refusal(x, 4, x.ob0.id, x.ob0.id)
+        }
+        if unit != 0.0 && sens != 0.0 { nonzero = true }
+        i = i + 1
+    }
+    let v = add_square(0.0, uncertainty)
+    if !(normal_sum(v, nonzero) && x.cv.value - x.cv.value == 0.0) {
+        return refusal(x, 6, x.ob0.id, x.ob0.id)
+    }
     x
 }
 
 fn source_amplitude(cv: CorrelatedValue, id: i64) -> f64 with Mut {
+    if id == 0 { return 0.0 }
     var i = 0
     while i < cv.source_count {
         if get_source_id(cv, i) == id { return get_source_sens(cv, i) * get_source_u(cv, i) }
         i = i + 1
     }
     0.0
+}
+
+fn source_sensitivity(cv: CorrelatedValue, id: i64) -> f64 with Mut {
+    if id == 0 { return 0.0 }
+    var i = 0
+    while i < cv.source_count {
+        if get_source_id(cv, i) == id { return get_source_sens(cv, i) }
+        i = i + 1
+    }
+    0.0
+}
+
+fn source_uncertainty(cv: CorrelatedValue, id: i64) -> f64 with Mut {
+    if id == 0 { return 0.0 }
+    var i = 0
+    while i < cv.source_count {
+        if get_source_id(cv, i) == id { return get_source_u(cv, i) }
+        i = i + 1
+    }
+    0.0
+}
+
+fn amplitude_term(cv: CorrelatedValue, id: i64) -> Expansion with Mut {
+    times_term(scalar_term(source_sensitivity(cv, id)), scalar_term(source_uncertainty(cv, id)))
+}
+
+// Preserve a small primary contrast when two readings carry the same source
+// uncertainty.  Forming sens*u in both readings and subtracting loses that
+// contrast when the sensitivities are almost equal.  If the primary u differs,
+// the two products are the available representation and are subtracted
+// with their low parts retained.
+fn source_contrast_amplitude(child: CorrelatedValue, parent: CorrelatedValue, id: i64) -> f64 with Mut {
+    let child_u = source_uncertainty(child, id)
+    let parent_u = source_uncertainty(parent, id)
+    let child_sens = source_sensitivity(child, id)
+    let parent_sens = source_sensitivity(parent, id)
+    if child_u == parent_u { (child_sens - parent_sens) * child_u }
+    else {
+        let delta = child_sens * child_u - parent_sens * parent_u
+        delta + (product_error(child_sens, child_u) - product_error(parent_sens, parent_u))
+    }
+}
+
+// A reconstructed amplitude has one initial term and at most four
+// edge-term multiply/add pairs.  The standard forward bound gamma_m uses
+// m*u/(1-m*u), with two rounded operations per edge term.  A residual within
+// that bound is not a representable surviving source component; treating it
+// as zero preserves exact source cancellation without a data-tuned threshold.
+fn reconstruction_roundoff_bound(sum_abs: f64, edge_terms: i64) -> f64 {
+    let unit_roundoff = 2.220446049250313e-16
+    let operations = 2.0 * (edge_terms as f64)
+    let denominator = 1.0 - operations * unit_roundoff
+    if denominator <= 0.0 { sum_abs } else { operations * unit_roundoff / denominator * sum_abs }
 }
 
 // Evaluate D = ||b-a||² and Var(y)-Cov(x,y) = b·(b-a) without subtracting
@@ -312,28 +507,32 @@ fn difference_weight(x: Fused, y: Fused, union: Fused, sd: f64) -> f64 with Mut,
     var i = 0
     while i < x.cv.source_count {
         let id = get_source_id(x.cv, i)
-        let a = source_amplitude(x.cv, id)
-        let b = source_amplitude(y.cv, id)
-        let delta = (b - a) / sd
-        d = d + delta * delta
-        numerator = numerator + (b / sd) * delta
+        if id != 0 {
+            let b = source_amplitude(y.cv, id)
+            let delta = source_contrast_amplitude(y.cv, x.cv, id) / sd
+            d = d + delta * delta
+            numerator = numerator + (b / sd) * delta
+        }
         i = i + 1
     }
     i = 0
     while i < y.cv.source_count {
         let id = get_source_id(y.cv, i)
-        var j = 0
-        while j < x.cv.source_count && get_source_id(x.cv, j) != id { j = j + 1 }
-        if j == x.cv.source_count {
-            let b = source_amplitude(y.cv, id) / sd
-            d = d + b * b
-            numerator = numerator + b * b
+        if id != 0 {
+            var j = 0
+            while j < x.cv.source_count && get_source_id(x.cv, j) != id { j = j + 1 }
+            if j == x.cv.source_count {
+                let b = source_amplitude(y.cv, id) / sd
+                d = d + b * b
+                numerator = numerator + b * b
+            }
         }
         i = i + 1
     }
+    let slots = observation_order(union)
     i = 0
     while i < union.count {
-        let ob = observation_at(union, i)
+        let ob = observation_at(union, slots[i])
         let u = sqrt(correlated_residual_variance(ob.reading)) / sd
         let b = fusion_weight(y, ob.id)
         let delta = (b - fusion_weight(x, ob.id)) * u
@@ -350,7 +549,14 @@ pub fn fuse_seq(x: Fused, y: Fused) -> Fused with Mut, Div, Panic {
     let right = valid_operand(y)
     if left.status != 0 { return left }
     if right.status != 0 { return right }
-    let common = partial_common(x, y)
+    let ux = correlated_uncertainty(x.cv)
+    let uy = correlated_uncertainty(y.cv)
+    if ux < uy || (ux == uy && before_set(x, y)) { return ordered_seq(y, x, true) }
+    ordered_seq(x, y, false)
+}
+
+fn ordered_seq(x: Fused, y: Fused, swapped: bool) -> Fused with Mut, Div, Panic {
+    let common = if swapped { partial_common(y, x) } else { partial_common(x, y) }
     if common.count > 0 && common.count < x.count && common.count < y.count {
         return refusal(x, 2, common.id0, if common.count == 2 { common.id1 } else { common.id0 })
     }
@@ -358,22 +564,27 @@ pub fn fuse_seq(x: Fused, y: Fused) -> Fused with Mut, Div, Panic {
     let vy = correlated_variance(y.cv)
     let c = fusion_cov(x, y)
     let scale = if vx > vy { vx } else { vy }
-    if scale == 0.0 { return refusal(x, 4, x.ob0.id, y.ob0.id) }
+    let first_id = if swapped { y.ob0.id } else { x.ob0.id }
+    let last_id = if swapped { x.ob0.id } else { y.ob0.id }
+    if scale == 0.0 { return refusal(x, 4, first_id, last_id) }
     let u = vx / scale
     let v = vy / scale
     let s = c / scale
-    if !(s * s <= u * v * 1.000000000000004) { return refusal(x, 4, x.ob0.id, y.ob0.id) }
+    if !(s * s <= u * v * 1.000000000000004) { return refusal(x, 4, first_id, last_id) }
     let d = u + v - 2.0 * s
     var w = 0.0
-    if d <= 1.0e-7 {
-        let union = append_pedigree(x, y, 0.0)
+    var low = 0.0
+    if c != 0.0 {
+        let union = if swapped { append_pedigree(y, x, 0.0) } else { append_pedigree(x, y, 0.0) }
         if union.status != 0 { return union }
-        w = difference_weight(x, y, union, sqrt(scale))
-    } else if vx == c {
-        // D = (vy - c) + (vx - c) equals the numerator at this endpoint.
-        w = 1.0
-    } else { w = (v - s) / d }
-    fused_pair(x, y, w, 1.0 - w)
+        let den = difference_dot(y, x, y, x, union)
+        let num = difference_dot(y, x, y, fusion_empty(), union)
+        if den.hi >= 2.2250738585072014e-308 && den.hi - den.hi == 0.0 && num.hi - num.hi == 0.0 {
+            w = num.hi / den.hi
+            low = (minus_term(num, times_term(den, scalar_term(w)))).hi / den.hi
+        } else { w = difference_weight(x, y, union, sqrt(scale)) }
+    } else { w = v / d }
+    fused_pair(x, y, w, 1.0 - w, low, swapped)
 }
 
 // Name both readings if they share a source. Testing aggregate covariance misses
@@ -448,6 +659,42 @@ fn joint_axis_at(x: Fused, i: i64) -> FusionAxis {
     x.axis3
 }
 
+fn set_joint_axis(x: Fused, i: i64, axis: FusionAxis) -> Fused with Mut {
+    var out = x
+    if i == 0 { out.axis0 = axis }
+    if i == 1 { out.axis1 = axis }
+    if i == 2 { out.axis2 = axis }
+    if i == 3 { out.axis3 = axis }
+    out
+}
+
+fn axis_before(parent: Fused, a: FusionAxis, b: FusionAxis) -> bool with Mut, Div, Panic {
+    let au = correlated_uncertainty(a.cv)
+    let bu = correlated_uncertainty(b.cv)
+    if au < bu { return true }
+    if au > bu { return false }
+    before_set(unpack_axis(parent, a), unpack_axis(parent, b))
+}
+
+fn canonical_axes(x: Fused) -> Fused with Mut, Div, Panic {
+    var out = x
+    var i = 0
+    while i < out.axes {
+        var j = i + 1
+        while j < out.axes {
+            let left = joint_axis_at(out, i)
+            let right = joint_axis_at(out, j)
+            if axis_before(out, right, left) {
+                out = set_joint_axis(out, i, right)
+                out = set_joint_axis(out, j, left)
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    out
+}
+
 fn axis_weight(a: FusionAxis, i: i64) -> f64 {
     if i == 0 { return a.w0 }
     if i == 1 { return a.w1 }
@@ -493,7 +740,19 @@ fn unpack_axis(parent: Fused, axis: FusionAxis) -> Fused with Mut, Div, Panic {
     out
 }
 
-fn store_axis(x: Fused, axis: FusionAxis, id: i64) -> Fused with Mut {
+fn store_axis(x: Fused, axis: FusionAxis, id: i64) -> Fused with Mut, Div, Panic {
+    // Both masks and weight slots are already in the union's coordinates.
+    var i = 0
+    while i < x.axes {
+        let old = joint_axis_at(x, i)
+        if old.membership == axis.membership &&
+            f64_to_bits(old.w0) == f64_to_bits(axis.w0) && f64_to_bits(old.w1) == f64_to_bits(axis.w1) &&
+            f64_to_bits(old.w2) == f64_to_bits(axis.w2) && f64_to_bits(old.w3) == f64_to_bits(axis.w3) {
+            if axis_before(x, axis, old) { return set_joint_axis(x, i, axis) }
+            return x
+        }
+        i = i + 1
+    }
     if x.axes == 4 { return refusal(x, 5, id, x.ob0.id) }
     var out = x
     if x.axes == 0 { out.axis0 = axis }
@@ -506,24 +765,31 @@ fn store_axis(x: Fused, axis: FusionAxis, id: i64) -> Fused with Mut {
 
 fn fusion_abs(x: f64) -> f64 { if x < 0.0 { return 0.0 - x } x }
 
-// Diagonalize the equilibrated, real symmetric covariance with plane
-// rotations. If an unbiased null direction exists, projecting the constraint
-// onto the nullspace attains zero variance. Otherwise apply the inverse on
-// the positive eigenspace. For positive definite Sigma this is exactly
-// Sigma^-1 1 / (1^T Sigma^-1 1), without forming an inverse.
 struct JointSolution {
-    weights: [f64; 4], status: i64, offending: i64, other: i64,
+    status: i64, offending: i64, other: i64,
 }
 
-fn solve_joint(sigma: [f64; 16], n: i64, validate_only: bool) -> JointSolution with Mut, Div, Panic {
-    var out = JointSolution { weights: [0.0; 4], status: 4, offending: 0, other: 1 }
+fn covariance_validation_bound(n: i64) -> f64 {
+    let unit_roundoff = 2.220446049250313e-16
+    // Equilibration, symmetric storage, and at most n Jacobi updates each
+    // contribute a bounded multiply/add.  gamma_k is the standard
+    // k-operation floating-point backward-error bound.
+    let operations = (n*n + 6*n + 8) as f64
+    operations * unit_roundoff / (1.0 - operations * unit_roundoff)
+}
+
+// Validate an equilibrated, real symmetric covariance with plane rotations.
+// The production weight solve is the explicit contrast QR path below.
+fn solve_joint(sigma: [f64; 16], n: i64) -> JointSolution with Mut, Div, Panic {
+    var out = JointSolution { status: 4, offending: 0, other: 1 }
     var scale: [f64; 4] = [1.0; 4]
     var smallest = 0.0
     var zero = 0 - 1
     var i = 0
     while i < n {
         let v = sigma[4*i+i]
-        if !(v >= 0.0 && v - v == 0.0) { out.offending = i; out.other = i; return out }
+        if !(v - v == 0.0) { out.status = 6; out.offending = i; out.other = i; return out }
+        if v < 0.0 { out.offending = i; out.other = i; return out }
         if v == 0.0 {
             if zero >= 0 { out.offending = zero; out.other = i; return out }
             zero = i
@@ -535,13 +801,12 @@ fn solve_joint(sigma: [f64; 16], n: i64, validate_only: bool) -> JointSolution w
     }
     if zero >= 0 { scale[zero] = smallest }
     var m: [f64; 16] = [0.0; 16]
-    var q: [f64; 16] = [0.0; 16]
     i = 0
     while i < n {
-        q[4*i+i] = 1.0
         var j = 0
         while j < n {
             let h = sigma[4*i+j] / scale[i] / scale[j]
+            if !(h - h == 0.0) { out.status = 6; out.offending = i; out.other = j; return out }
             if !(fusion_abs(h) <= 1.000000000000004) || ((i == zero || j == zero) && h != 0.0) {
                 out.offending = i; out.other = j; return out
             }
@@ -589,49 +854,380 @@ fn solve_joint(sigma: [f64; 16], n: i64, validate_only: bool) -> JointSolution w
                 m[4*i+r] = sin_t*ip + cos_t*ir
                 m[4*r+i] = m[4*i+r]
             }
-            let qp = q[4*i+p]
-            let qr = q[4*i+r]
-            q[4*i+p] = cos_t*qp - sin_t*qr
-            q[4*i+r] = sin_t*qp + cos_t*qr
             i = i + 1
         }
         rotations = rotations + 1
     }
-    var projection: [f64; 4] = [0.0; 4]
-    var null_norm = 0.0
+    let eigen_bound = covariance_validation_bound(n)
     i = 0
     while i < n {
         let eigen = m[4*i+i]
-        if eigen < 0.0 - 4.0e-15 { out.offending = i; return out }
-        var j = 0
-        while j < n {
-            projection[i] = projection[i] + q[4*j+i] * (smallest / scale[j])
-            j = j + 1
-        }
-        if eigen <= 0.0 { null_norm = null_norm + projection[i] * projection[i] }
+        if eigen < 0.0 - eigen_bound { out.offending = i; return out }
         i = i + 1
     }
-    if validate_only { out.status = 0; return out }
-    let use_null = null_norm > 1.0e-28
-    var total = 0.0
-    i = 0
-    while i < n {
-        let eigen = m[4*i+i]
-        var coeff = 0.0
-        if use_null && eigen <= 0.0 { coeff = projection[i] }
-        if !use_null && eigen > 0.0 { coeff = projection[i] / eigen }
-        var j = 0
-        while j < n {
-            out.weights[j] = out.weights[j] + coeff * q[4*j+i] * (smallest / scale[j])
-            j = j + 1
-        }
-        total = total + coeff * projection[i]
-        i = i + 1
-    }
-    if !(total > 0.0 && total - total == 0.0) { out.status = 6; return out }
-    i = 0
-    while i < n { out.weights[i] = out.weights[i] / total; i = i + 1 }
     out.status = 0
+    out
+}
+
+// The explicit source and observation-residual components below form the rows
+// of the contrast system; no subtraction of nearly equal total variances is
+// performed.
+struct DifferenceSolution {
+    projected: [f64; 20], triangular: [f64; 16], pivot: [i64; 4], can_refine: bool,
+    weights: [f64; 4], residual_variance: f64, status: i64, offending: i64, other: i64,
+}
+
+fn add_difference_source(ids: &![i64; 16], count: &!i64, id: i64) with Mut {
+    if id == 0 { return }
+    var i = 0
+    while i < *count {
+        if (*ids)[i] == id { return }
+        i = i + 1
+    }
+    (*ids)[*count] = id
+    *count = *count + 1
+}
+
+fn difference_dot(left_child: Fused, left_parent: Fused, right_child: Fused, right_parent: Fused, union: Fused) -> Expansion with Mut, Div, Panic {
+    var ids: [i64; 16] = [0; 16]
+    var count = 0
+    var i = 0
+    while i < left_child.cv.source_count {
+        add_difference_source(&!ids, &!count, get_source_id(left_child.cv, i))
+        i = i + 1
+    }
+    i = 0
+    while i < left_parent.cv.source_count {
+        add_difference_source(&!ids, &!count, get_source_id(left_parent.cv, i))
+        i = i + 1
+    }
+    i = 0
+    while i < right_child.cv.source_count {
+        add_difference_source(&!ids, &!count, get_source_id(right_child.cv, i))
+        i = i + 1
+    }
+    i = 0
+    while i < right_parent.cv.source_count {
+        add_difference_source(&!ids, &!count, get_source_id(right_parent.cv, i))
+        i = i + 1
+    }
+    var out = scalar_term(0.0)
+    i = 0
+    while i < count {
+        let left = minus_term(amplitude_term(left_child.cv, ids[i]), amplitude_term(left_parent.cv, ids[i]))
+        let right = minus_term(amplitude_term(right_child.cv, ids[i]), amplitude_term(right_parent.cv, ids[i]))
+        out = plus_term(out, times_term(left, right))
+        i = i + 1
+    }
+    let slots = observation_order(union)
+    i = 0
+    while i < union.count {
+        let ob = observation_at(union, slots[i])
+        let id = ob.id
+        let left = fusion_weight(left_child, id) - fusion_weight(left_parent, id)
+        let right = fusion_weight(right_child, id) - fusion_weight(right_parent, id)
+        let product = times_term(scalar_term(left), scalar_term(right))
+        out = plus_term(out, times_term(product, scalar_term(correlated_residual_variance(ob.reading))))
+        i = i + 1
+    }
+    out
+}
+
+// QR form of the difference solve.  The rows are explicit source-amplitude
+// and observation-residual components, so no D'D Gram matrix is formed.
+fn solve_differences_qr(rows: [f64; 80], rhs: [f64; 20], deltas: [f64; 4], value_error: [f64; 4], amplitude_error: [f64; 4], row_count: i64, n: i64) -> DifferenceSolution with Mut, Div, Panic {
+    var out = DifferenceSolution { triangular: [0.0; 16], pivot: [0; 4], can_refine: false, projected: [0.0; 20], weights: [0.0; 4], residual_variance: 0.0, status: 6, offending: 0, other: 1 }
+    var a = rows
+    var b = rhs
+    var row_id: [i64; 20] = [0; 20]
+    var diagonal: [f64; 4] = [0.0; 4]
+    var squares: [f64; 4] = [0.0; 4]
+    var permutation: [i64; 4] = [0, 1, 2, 3]
+    var i = 0
+    while i < row_count { row_id[i] = i; i = i + 1 }
+    i = 0
+    // Decreasing row norm is a deterministic scaling improvement for the
+    // Householder updates.  The right-hand side is included in the ordering
+    // norm so a source-free residual row is not moved after a large source row.
+    while i < row_count {
+        var best = i
+        var best_norm = 0.0
+        var r = i
+        while r < row_count {
+            var norm = 0.0
+            var c = 0
+            while c < n { norm = add_square(norm, a[4*r+c]); c = c + 1 }
+            // A constant source belongs entirely in the tail. Mixing it
+            // into a reflector can bury much smaller private differences.
+            if norm > 0.0 { norm = add_square(norm, b[r]) }
+            if norm < 0.0 { return out }
+            if norm > best_norm { best_norm = norm; best = r }
+            r = r + 1
+        }
+        if best != i {
+            var c = 0
+            while c < 4 {
+                let tmp = a[4*i+c]
+                a[4*i+c] = a[4*best+c]
+                a[4*best+c] = tmp
+                c = c + 1
+            }
+            let tmp_row = row_id[i]
+            row_id[i] = row_id[best]
+            row_id[best] = tmp_row
+            let tmp_rhs = b[i]
+            b[i] = b[best]
+            b[best] = tmp_rhs
+        }
+        i = i + 1
+    }
+    var column_scale: [f64; 4] = [1.0; 4]
+    var c = 0
+    while c < n {
+        var norm = 0.0
+        i = 0
+        while i < row_count { norm = add_square(norm, a[4*i+c]); i = i + 1 }
+        if norm < 0.0 { return out }
+        norm = sqrt(norm)
+        if norm > 0.0 { column_scale[c] = norm }
+        c = c + 1
+    }
+    c = 0
+    while c < n {
+        i = 0
+        while i < row_count { a[4*i+c] = a[4*i+c] / column_scale[c]; i = i + 1 }
+        c = c + 1
+    }
+    if !(a[0] - a[0] == 0.0) { return out }
+    let unit_roundoff = 2.220446049250313e-16
+    let operation_count = (row_count + n + 2) as f64
+    let gamma = operation_count * unit_roundoff / (1.0 - operation_count * unit_roundoff)
+    // Columns are equilibrated to unit norm.  pivot_norm below is already
+    // sqrt(sum of squares), so this compares the singular-value estimate with
+    // the derived Householder backward-error bound exactly once.
+    let rank_bound = gamma
+    var rank = 0
+    while rank < n {
+        var pivot = rank
+        var pivot_norm = 0.0
+        c = rank
+        while c < n {
+            var norm = 0.0
+            i = rank
+            while i < row_count { norm = add_square(norm, a[4*i+c]); i = i + 1 }
+            if norm < 0.0 { return out }
+            // Before the first reflector every nonzero column has unit
+            // norm. Break that tie by alignment with the leading row to
+            // minimize the part mixed into the remaining rows.
+            if rank == 0 && norm > 0.0 {
+                if pivot_norm == 0.0 || fusion_abs(a[c]) > fusion_abs(a[pivot]) { pivot_norm = norm; pivot = c }
+            } else if norm > pivot_norm { pivot_norm = norm; pivot = c }
+            c = c + 1
+        }
+        pivot_norm = sqrt(pivot_norm)
+        if !(pivot_norm - pivot_norm == 0.0) { out.offending = rank; out.other = rank; return out }
+        if pivot_norm <= rank_bound { break }
+        if pivot != rank {
+            i = 0
+            while i < row_count {
+                let tmp = a[4*i+rank]
+                a[4*i+rank] = a[4*i+pivot]
+                a[4*i+pivot] = tmp
+                i = i + 1
+            }
+            let tmp_perm = permutation[rank]
+            permutation[rank] = permutation[pivot]
+            permutation[pivot] = tmp_perm
+        }
+        let sign = if a[4*rank+rank] < 0.0 { 0.0 - 1.0 } else { 1.0 }
+        let alpha = sign * pivot_norm
+        a[4*rank+rank] = a[4*rank+rank] + alpha
+        var vtv = 0.0
+        i = rank
+        while i < row_count { vtv = add_square(vtv, a[4*i+rank]); i = i + 1 }
+        if !(vtv > 0.0) { out.offending = rank; out.other = rank; return out }
+        c = rank + 1
+        while c < n {
+            var dot = 0.0
+            i = rank
+            while i < row_count { dot = dot + a[4*i+rank] * a[4*i+c]; i = i + 1 }
+            let factor = 2.0 * dot / vtv
+            i = rank
+            while i < row_count { a[4*i+c] = a[4*i+c] - factor * a[4*i+rank]; i = i + 1 }
+            c = c + 1
+        }
+        var dot_rhs = 0.0
+        i = rank
+        while i < row_count { dot_rhs = dot_rhs + a[4*i+rank] * b[i]; i = i + 1 }
+        let rhs_factor = 2.0 * dot_rhs / vtv
+        i = rank
+        while i < row_count { b[i] = b[i] - rhs_factor * a[4*i+rank]; i = i + 1 }
+        // Keep reflector tails below R for the reverse projection.
+        diagonal[rank] = a[4*rank+rank]
+        squares[rank] = vtv
+        a[4*rank+rank] = 0.0 - alpha
+        rank = rank + 1
+    }
+    // A mean is unique iff the scaled value differences lie in the row
+    // space of R. Solve R11' y = delta1, then test every remaining column
+    // against R12' y. Exact zero edges get equal weights below instead.
+    if rank < n {
+        var y: [f64; 4] = [0.0; 4]
+        c = 0
+        while c < n {
+            let edge = permutation[c]
+            var mismatch = deltas[edge] / column_scale[edge]
+            var magnitude = fusion_abs(mismatch)
+            i = 0
+            while i < rank && i < c {
+                let term = a[4*i+c] * y[i]
+                mismatch = mismatch - term
+                magnitude = magnitude + fusion_abs(term)
+                i = i + 1
+            }
+            if c < rank {
+                y[c] = mismatch / a[4*c+c]
+            } else {
+                // Difference, scaling, triangular solve and dot product
+                // add at most 4*rank+2 roundings to the QR error budget.
+                // Express the dependent column in the leading basis. The
+                // same coefficients propagate input error. Orthogonality
+                // bounds the amplitude contribution by ||y|| times ||dA||.
+                var coeff: [f64; 4] = [0.0; 4]
+                var slope = 0.0
+                i = rank - 1
+                while i >= 0 {
+                    slope = slope + fusion_abs(y[i])
+                    var t = a[4*i+c]
+                    var j = i + 1
+                    while j < rank { t = t - a[4*i+j] * coeff[j]; j = j + 1 }
+                    coeff[i] = t / a[4*i+i]
+                    i = i - 1
+                }
+                var budget = (value_error[edge] + slope * amplitude_error[edge]) / column_scale[edge]
+                i = 0
+                while i < rank {
+                    let p = permutation[i]
+                    budget = budget + fusion_abs(coeff[i]) * ((value_error[p] + slope * amplitude_error[p]) / column_scale[p])
+                    i = i + 1
+                }
+                let bound = budget + (gamma + (4.0 * (rank as f64) + 2.0) * unit_roundoff) * magnitude
+                if !(fusion_abs(mismatch) <= bound) { out.offending = edge; out.other = permutation[0]; return out }
+            }
+            c = c + 1
+        }
+    }
+    var z: [f64; 4] = [0.0; 4]
+    i = rank - 1
+    while i >= 0 {
+        var value = b[i]
+        c = i + 1
+        while c < rank { value = value - a[4*i+c] * z[c]; c = c + 1 }
+        if a[4*i+i] == 0.0 { out.offending = i; out.other = i; return out }
+        z[i] = value / a[4*i+i]
+        i = i - 1
+    }
+    i = 0
+    while i < rank {
+        let original = permutation[i]
+        out.weights[original] = z[i] / column_scale[original]
+        i = i + 1
+    }
+    var residual = 0.0
+    i = rank
+    var nonzero = false
+    while i < row_count {
+        if b[i] != 0.0 { nonzero = true }
+        residual = add_square(residual, b[i])
+        i = i + 1
+    }
+    if !normal_sum(residual, nonzero) { return out }
+    out.can_refine = rank == n
+    out.pivot = permutation
+    i = 0
+    while i < rank {
+        // Refinement uses R twice. A unit-column pivot below sqrt(eps)
+        // can amplify a rounded stationarity error by 1/eps or more.
+        if fusion_abs(a[4*i+i]) <= sqrt(unit_roundoff) { out.can_refine = false }
+        c = i
+        while c < rank {
+            out.triangular[4*i+c] = a[4*i+c] * column_scale[permutation[c]]
+            c = c + 1
+        }
+        i = i + 1
+    }
+    // Q [0; tail] gives the fitted residual in original coordinates.
+    // rhs is the negative reference, hence the sign on unpacking. This
+    // avoids squaring reconstruction noise after near-total cancellation.
+    c = rank - 1
+    while c >= 0 {
+        a[4*c+c] = diagonal[c]
+        b[c] = 0.0
+        var dot = 0.0
+        i = c + 1
+        while i < row_count { dot = dot + a[4*i+c] * b[i]; i = i + 1 }
+        let factor = 2.0 * dot / squares[c]
+        i = c
+        while i < row_count { b[i] = b[i] - factor * a[4*i+c]; i = i + 1 }
+        c = c - 1
+    }
+    i = 0
+    while i < row_count { out.projected[row_id[i]] = 0.0 - b[i]; i = i + 1 }
+    out.residual_variance = residual
+    out.status = 0
+    out
+}
+
+// One step of iterative refinement for the mean. Evaluate stationarity
+// in extended precision and reuse R for the two triangular solves. Never
+// invert an unresolved direction or replace the QR uncertainty estimate.
+fn refine_mean(sol: DifferenceSolution, union: Fused, parents: [i64; 4], children: [i64; 4], n: i64) -> [f64; 4] with Mut, Div, Panic {
+    var step: [f64; 4] = [0.0; 4]
+    var zero: [f64; 4] = [0.0; 4]
+    var i = 0
+    let reference = unpack_axis(union, joint_axis_at(union, 0))
+    while i < n {
+        let p = sol.pivot[i]
+        let x = unpack_axis(union, joint_axis_at(union, children[p]))
+        let y = unpack_axis(union, joint_axis_at(union, parents[p]))
+        var g = difference_dot(x, y, fusion_empty(), reference, union)
+        var j = 0
+        while j < n {
+            let u = unpack_axis(union, joint_axis_at(union, children[j]))
+            let v = unpack_axis(union, joint_axis_at(union, parents[j]))
+            g = minus_term(g, times_term(scalar_term(sol.weights[j]), difference_dot(x, y, u, v, union)))
+            j = j + 1
+        }
+        var t = g.hi
+        j = 0
+        while j < i { t = t - sol.triangular[4*j+i] * step[sol.pivot[j]]; j = j + 1 }
+        step[p] = t / sol.triangular[4*i+i]
+        i = i + 1
+    }
+    i = n - 1
+    while i >= 0 {
+        let p = sol.pivot[i]
+        var t = step[p]
+        var j = i + 1
+        while j < n { t = t - sol.triangular[4*i+j] * step[sol.pivot[j]]; j = j + 1 }
+        step[p] = t / sol.triangular[4*i+i]
+        // Reject a step outside the square-root epsilon neighborhood.
+        if !(fusion_abs(step[p]) <= 1.4901161193847656e-8 * (1.0 + fusion_abs(sol.weights[p]))) { return zero }
+        i = i - 1
+    }
+    step
+}
+
+fn set_observation_weight(x: Fused, id: i64, weight: f64) -> Fused with Mut {
+    let slot = observation_slot(x, id)
+    if slot < 0 { return refusal(x, 5, id, x.ob0.id) }
+    let old = observation_at(x, slot)
+    let entry = FusionObservation { id: old.id, weight: weight, reading: old.reading }
+    var out = x
+    if slot == 0 { out.ob0 = entry }
+    if slot == 1 { out.ob1 = entry }
+    if slot == 2 { out.ob2 = entry }
+    if slot == 3 { out.ob3 = entry }
     out
 }
 
@@ -676,6 +1272,9 @@ fn correct_overlap(automatic: bool, node: i64, x: Fused, y: Fused, common: Fused
     let vx = correlated_variance(x.cv)
     let vy = correlated_variance(y.cv)
     let vc = correlated_variance(common.cv)
+    // Keep the covariance solve as a validation-only guard.  Its diagonal is
+    // intentionally not used for the weights: the numerical solve below uses
+    // primary source amplitudes and observation residual identities directly.
     var sigma: [f64; 16] = [0.0; 16]
     sigma[0] = vx
     sigma[5] = vy
@@ -686,7 +1285,7 @@ fn correct_overlap(automatic: bool, node: i64, x: Fused, y: Fused, common: Fused
     sigma[8] = sigma[2]
     sigma[6] = fusion_cov(y, common)
     sigma[9] = sigma[6]
-    let check = solve_joint(sigma, 3, true)
+    let check = solve_joint(sigma, 3)
     if check.status != 0 {
         let first = operand_at(x, y, common, common, check.offending)
         let second = operand_at(x, y, common, common, check.other)
@@ -720,7 +1319,7 @@ fn correct_overlap(automatic: bool, node: i64, x: Fused, y: Fused, common: Fused
     if !try_linear_cv(x.cv, y.cv, a, b, &!ab) || !try_linear_cv(ab, common.cv, 1.0, c, &!cv) {
         return refusal(out, 5, out.ob0.id, fusion_observation_id(out, out.count - 1))
     }
-    set_fused_value(out, cv)
+    set_fused_value(out, cv, true)
 }
 
 pub fn fuse_seq_overlap_at(node: i64, x: Fused, y: Fused, common: Fused) -> Fused with Mut, Div, Panic {
@@ -729,6 +1328,20 @@ pub fn fuse_seq_overlap_at(node: i64, x: Fused, y: Fused, common: Fused) -> Fuse
 
 pub fn fuse_seq_overlap(x: Fused, y: Fused, common: Fused) -> Fused with Mut, Div, Panic {
     correct_overlap(true, 0, x, y, common)
+}
+
+// Name each axis by its smallest reading ID. On collision the second
+// takes its next ID unless it is a singleton, then the first moves instead.
+fn axis_refusal(union: Fused, x: Fused, y: Fused) -> Fused with Mut, Panic {
+    let a = observation_order(x)
+    let b = observation_order(y)
+    var left = fusion_observation_id(x, a[0])
+    var right = fusion_observation_id(y, b[0])
+    if left == right {
+        if y.count > 1 { right = fusion_observation_id(y, b[1]) }
+        else if x.count > 1 { left = fusion_observation_id(x, a[1]) }
+    }
+    refusal(union, 6, left, right)
 }
 
 // Fixed-arity entry point; only the first n operands participate. The
@@ -762,6 +1375,7 @@ pub fn fuse_joint(n: i64, a: Fused, b: Fused, c: Fused, d: Fused) -> Fused with 
         if union.status != 0 { return union }
         i = i + 1
     }
+    union = canonical_axes(union)
     var sigma: [f64; 16] = [0.0; 16]
     i = 0
     while i < union.axes {
@@ -777,57 +1391,353 @@ pub fn fuse_joint(n: i64, a: Fused, b: Fused, c: Fused, d: Fused) -> Fused with 
         }
         i = i + 1
     }
-    let sol = solve_joint(sigma, union.axes, false)
+    let validation = solve_joint(sigma, union.axes)
+    if validation.status != 0 {
+        let x = unpack_axis(union, joint_axis_at(union, validation.offending))
+        let y = unpack_axis(union, joint_axis_at(union, validation.other))
+        if validation.status == 6 { return axis_refusal(union, x, y) }
+        return refusal(union, validation.status, x.ob0.id, y.ob0.id)
+    }
+
+    // Choose a deterministic root and a minimum-spanning tree in the explicit
+    // difference norm. This is a derived pivot rule: close readings remain a
+    // direct edge even when both are far from the root.
+    let root_index = 0
+    let reference = unpack_axis(union, joint_axis_at(union, root_index))
+    let differences = union.axes - 1
+    var selected: [i64; 4] = [0; 4]
+    selected[root_index] = 1
+    var parents: [i64; 4] = [0; 4]
+    var children: [i64; 4] = [0; 4]
+    var edges = 0
+    while edges < differences {
+        var found = false
+        var best_parent = 0
+        var best_child = 0
+        var best_distance = 0.0
+        var parent_index = 0
+        while parent_index < union.axes {
+            if selected[parent_index] == 1 {
+                var child_index = 0
+                while child_index < union.axes {
+                    if selected[child_index] == 0 {
+                        let parent_axis = unpack_axis(union, joint_axis_at(union, parent_index))
+                        let child_axis = unpack_axis(union, joint_axis_at(union, child_index))
+                        let distance = (difference_dot(child_axis, parent_axis, child_axis, parent_axis, union)).hi
+                        if !(distance - distance == 0.0) { return axis_refusal(union, child_axis, parent_axis) }
+                        // Axis indices already include the complete observation label.
+                        if !found || distance < best_distance || (distance == best_distance &&
+                            (child_index < best_child || (child_index == best_child && parent_index < best_parent))) {
+                            found = true
+                            best_parent = parent_index
+                            best_child = child_index
+                            best_distance = distance
+                        }
+                    }
+                    child_index = child_index + 1
+                }
+            }
+            parent_index = parent_index + 1
+        }
+        if !found { return refusal(union, 6, union.ob0.id, union.ob0.id) }
+        parents[edges] = best_parent
+        children[edges] = best_child
+        selected[best_child] = 1
+        edges = edges + 1
+    }
+    var ids: [i64; 16] = [0; 16]
+    var sources = 0
+    i = 0
+    while i < union.axes {
+        let axis = unpack_axis(union, joint_axis_at(union, i))
+        var j = 0
+        while j < axis.cv.source_count {
+            let id = get_source_id(axis.cv, j)
+            var k = 0
+            while k < sources && ids[k] != id { k = k + 1 }
+            if id != 0 && k == sources {
+                ids[sources] = id
+                sources = sources + 1
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    var rows: [f64; 80] = [0.0; 80]
+    var row_rhs: [f64; 20] = [0.0; 20]
+    var row_count = 0
+    i = 0
+    while i < sources {
+        var edge = 0
+        while edge < edges {
+            let child = unpack_axis(union, joint_axis_at(union, children[edge]))
+            let parent = unpack_axis(union, joint_axis_at(union, parents[edge]))
+            rows[4*row_count+edge] = source_contrast_amplitude(child.cv, parent.cv, ids[i])
+            edge = edge + 1
+        }
+        row_rhs[row_count] = 0.0 - source_amplitude(reference.cv, ids[i])
+        row_count = row_count + 1
+        i = i + 1
+    }
+    // Residual rows also need a canonical order when norms tie.
+    let slots = observation_order(union)
+    i = 0
+    while i < union.count {
+        let ob = observation_at(union, slots[i])
+        let sd = sqrt(correlated_residual_variance(ob.reading))
+        var edge = 0
+        while edge < edges {
+            let child = unpack_axis(union, joint_axis_at(union, children[edge]))
+            let parent = unpack_axis(union, joint_axis_at(union, parents[edge]))
+            rows[4*row_count+edge] = (fusion_weight(child, ob.id) - fusion_weight(parent, ob.id)) * sd
+            edge = edge + 1
+        }
+        row_rhs[row_count] = 0.0 - fusion_weight(reference, ob.id) * sd
+        row_count = row_count + 1
+        i = i + 1
+    }
+    var edge_norms: [f64; 4] = [0.0; 4]
+    var value_error: [f64; 4] = [0.0; 4]
+    var amplitude_error: [f64; 4] = [0.0; 4]
+    var deltas: [f64; 4] = [0.0; 4]
+    i = 0
+    while i < edges {
+        var norm = 0.0
+        var row = 0
+        var nonzero = false
+        while row < row_count {
+            if rows[4*row+i] != 0.0 { nonzero = true }
+            norm = add_square(norm, rows[4*row+i])
+            row = row + 1
+        }
+        let x = unpack_axis(union, joint_axis_at(union, children[i]))
+        let y = unpack_axis(union, joint_axis_at(union, parents[i]))
+        if !normal_sum(norm, nonzero) { return axis_refusal(union, x, y) }
+        edge_norms[i] = norm
+        if norm > 0.0 {
+            let child = x.cv
+            let parent = y.cv
+            deltas[i] = child.value - parent.value
+            // Half an ulp per input and subtraction. Each amplitude also
+            // rounds its two factors and their product.
+            let eps = 1.1102230246251565e-16
+            value_error[i] = eps * fusion_abs(child.value) + eps * fusion_abs(parent.value) + eps * fusion_abs(deltas[i])
+            amplitude_error[i] = (3.0 * eps) * correlated_uncertainty(child) + (3.0 * eps) * correlated_uncertainty(parent)
+            // A composite coordinate rounds sensitivity, unit and product,
+            // or weight, residual square root and product. The componentwise
+            // gamma_3 bound carries to the 2-norm. Leaves have no storage error.
+            let gamma3 = 3.0 * eps / (1.0 - 3.0 * eps)
+            let ux = if x.count > 1 { correlated_uncertainty(child) } else { 0.0 }
+            let uy = if y.count > 1 { correlated_uncertainty(parent) } else { 0.0 }
+            if sqrt(norm) <= gamma3 * (ux + uy) {
+                // Keep the value difference for the dependent-column test.
+                row = 0
+                while row < row_count { rows[4*row+i] = 0.0; row = row + 1 }
+                edge_norms[i] = 0.0
+            }
+        }
+        i = i + 1
+    }
+    let sol = solve_differences_qr(rows, row_rhs, deltas, value_error, amplitude_error, row_count, edges)
     if sol.status != 0 {
-        let x = unpack_axis(union, joint_axis_at(union, sol.offending))
-        let y = unpack_axis(union, joint_axis_at(union, sol.other))
-        return refusal(union, sol.status, x.ob0.id, y.ob0.id)
+        let x = unpack_axis(union, joint_axis_at(union, children[sol.offending]))
+        let other = if sol.other == sol.offending || sol.other >= edges { parents[sol.offending] } else { children[sol.other] }
+        let y = unpack_axis(union, joint_axis_at(union, other))
+        return axis_refusal(union, x, y)
+    }
+    var axis_weights: [f64; 4] = [0.0; 4]
+    axis_weights[root_index] = 1.0
+    i = 0
+    while i < edges {
+        let coefficient = sol.weights[i]
+        axis_weights[parents[i]] = axis_weights[parents[i]] - coefficient
+        axis_weights[children[i]] = axis_weights[children[i]] + coefficient
+        i = i + 1
+    }
+    // A zero edge means identical uncertainty vectors. Its coefficient is not
+    // unique, so share the component's total weight equally and recompute the
+    // tree coefficients. This preserves the exact-tie symmetry for any order.
+    var component: [i64; 4] = [0; 4]
+    i = 0
+    while i < union.axes { component[i] = i; i = i + 1 }
+    i = 0
+    while i < edges {
+        if edge_norms[i] == 0.0 {
+            let left = component[parents[i]]
+            let right = component[children[i]]
+            var k = 0
+            while k < union.axes {
+                if component[k] == right { component[k] = left }
+                k = k + 1
+            }
+        }
+        i = i + 1
+    }
+    var component_sum: [f64; 4] = [0.0; 4]
+    var component_count: [i64; 4] = [0; 4]
+    i = 0
+    while i < union.axes {
+        component_sum[component[i]] = component_sum[component[i]] + axis_weights[i]
+        component_count[component[i]] = component_count[component[i]] + 1
+        i = i + 1
+    }
+    i = 0
+    while i < union.axes {
+        axis_weights[i] = component_sum[component[i]] / (component_count[component[i]] as f64)
+        i = i + 1
+    }
+    // A validated covariance with one zero diagonal has a unique exact
+    // observation.  Its GLS weight is one; retaining the minimum-norm
+    // difference-coordinate result here would otherwise smear that exact
+    // axis across a rounded rank-deficient null direction.
+    var exact_variance_axis = 0 - 1
+    i = 0
+    while i < union.axes {
+        let operand = unpack_axis(union, joint_axis_at(union, i))
+        if correlated_variance(operand.cv) == 0.0 { exact_variance_axis = i }
+        i = i + 1
+    }
+    if exact_variance_axis >= 0 {
+        i = 0
+        while i < union.axes {
+            axis_weights[i] = 0.0
+            i = i + 1
+        }
+        axis_weights[exact_variance_axis] = 1.0
+    }
+    var edge_coeff = sol.weights
+    var remap_edges = exact_variance_axis >= 0
+    i = 0
+    while i < edges {
+        if edge_norms[i] == 0.0 { remap_edges = true }
+        i = i + 1
+    }
+    if remap_edges {
+        var subtree = axis_weights
+        i = edges - 1
+        while i >= 0 {
+            edge_coeff[i] = subtree[children[i]]
+            subtree[parents[i]] = subtree[parents[i]] + subtree[children[i]]
+            i = i - 1
+        }
     }
     var out = union
     // Each axis has at most four source IDs. Accumulate all signed amplitudes
     // before enforcing the four surviving slots of the observed joint value.
-    var ids: [i64; 16] = [0; 16]
     var amplitudes: [f64; 16] = [0.0; 16]
-    var units: [f64; 16] = [0.0; 16]
-    var sources = 0
-    var mean = 0.0
-    var confidence = correlated_confidence(union.axis0.cv)
+    var mean = reference.cv.value
+    var confidence = correlated_confidence(reference.cv)
+    var exact_axis = 0 - 1
+    i = 0
+    while i < union.axes {
+        if axis_weights[i] == 1.0 {
+            var other_weight = 0.0
+            var j = 0
+            while j < union.axes {
+                if j != i { other_weight = other_weight + fusion_abs(axis_weights[j]) }
+                j = j + 1
+            }
+            if other_weight == 0.0 { exact_axis = i }
+        }
+        i = i + 1
+    }
+    if exact_axis >= 0 { mean = (unpack_axis(union, joint_axis_at(union, exact_axis))).cv.value }
     i = 0
     while i < union.axes {
         let operand = unpack_axis(union, joint_axis_at(union, i))
-        out = append_pedigree(out, operand, sol.weights[i])
-        if out.status != 0 { return out }
-        mean = mean + sol.weights[i] * operand.cv.value
         let conf = correlated_confidence(operand.cv)
         if conf < confidence { confidence = conf }
-        var j = 0
-        while j < operand.cv.source_count {
-            let id = get_source_id(operand.cv, j)
-            var k = 0
-            while k < sources && ids[k] != id { k = k + 1 }
-            if k == sources {
-                if sources == 16 { return refusal(out, 5, id, operand.ob0.id) }
-                ids[k] = id
-                sources = sources + 1
-            }
-            let u = get_source_u(operand.cv, j)
-            if fusion_abs(u) > units[k] { units[k] = fusion_abs(u) }
-            amplitudes[k] = amplitudes[k] + sol.weights[i] * (get_source_sens(operand.cv, j) * u)
-            j = j + 1
-        }
         i = i + 1
+    }
+    if exact_axis < 0 {
+        // Round the large anchor only once, after summing the small changes.
+        var correction: [f64; 4] = [0.0; 4]
+        if sol.can_refine && !remap_edges { correction = refine_mean(sol, union, parents, children, edges) }
+        var change = scalar_term(0.0)
+        i = 0
+        while i < edges {
+            let child = unpack_axis(union, joint_axis_at(union, children[i]))
+            let parent = unpack_axis(union, joint_axis_at(union, parents[i]))
+            let delta = child.cv.value - parent.cv.value
+            if !(delta - delta == 0.0) { return axis_refusal(out, child, parent) }
+            let diff = minus_term(scalar_term(child.cv.value), scalar_term(parent.cv.value))
+            let coeff = Expansion { hi: edge_coeff[i], lo: correction[i] }
+            change = plus_term(change, times_term(coeff, diff))
+            i = i + 1
+        }
+        mean = (plus_term(scalar_term(mean), change)).hi
+    }
+
+    // Reconstruct observation residual coefficients in difference form too.
+    // This prevents a large shared residual coefficient from erasing a small
+    // private coefficient during the sequential accumulation in append_pedigree.
+    i = 0
+    while i < union.count {
+        let id = fusion_observation_id(union, i)
+        var weight = fusion_weight(reference, id)
+        var edge_index = 0
+        while edge_index < edges {
+            let child = unpack_axis(union, joint_axis_at(union, children[edge_index]))
+            let parent = unpack_axis(union, joint_axis_at(union, parents[edge_index]))
+            weight = weight + edge_coeff[edge_index] * (fusion_weight(child, id) - fusion_weight(parent, id))
+            edge_index = edge_index + 1
+        }
+        out = set_observation_weight(out, id, weight)
+        if out.status != 0 { return out }
+        i = i + 1
+    }
+
+    // Combine repeated weights before squaring each private contribution.
+    var residual_variance = 0.0
+    i = 0
+    while i < out.count {
+        let ob = observation_at(out, slots[i])
+        residual_variance = residual_variance + ob.weight * correlated_residual_variance(ob.reading) * ob.weight
+        i = i + 1
+    }
+    // Use the reverse projection when the contrast sum loses all digits.
+    var k = 0
+    while k < sources {
+        amplitudes[k] = source_amplitude(reference.cv, ids[k])
+        var sum_abs = fusion_abs(amplitudes[k])
+        var edge_terms = 0
+        i = 0
+        while i < edges {
+            let child = unpack_axis(union, joint_axis_at(union, children[i]))
+            let parent = unpack_axis(union, joint_axis_at(union, parents[i]))
+            let term = edge_coeff[i] * source_contrast_amplitude(child.cv, parent.cv, ids[k])
+            amplitudes[k] = amplitudes[k] + term
+            sum_abs = sum_abs + fusion_abs(term)
+            edge_terms = edge_terms + 1
+            i = i + 1
+        }
+        if fusion_abs(amplitudes[k]) <= reconstruction_roundoff_bound(sum_abs, edge_terms) {
+            residual_variance = add_square(residual_variance, sol.projected[k])
+            amplitudes[k] = 0.0
+        }
+        k = k + 1
     }
     var cv = correlated_independent(mean, 0.0, confidence)
     i = 0
     while i < sources {
         if amplitudes[i] != 0.0 {
             if cv.source_count == 4 { return refusal(out, 5, ids[i], out.ob0.id) }
-            let source = correlated_from_source(0.0, ids[i], units[i], confidence)
-            cv = combine_correlated(cv, source, 1.0, amplitudes[i] / units[i], mean)
+            // Canonical unit-one storage keeps the amplitude as the primary
+            // quantity.  Dividing by a large original unit and multiplying it
+            // back would reintroduce the cancellation this path removed.
+            let source = correlated_from_source(0.0, ids[i], 1.0, confidence)
+            cv = combine_correlated(cv, source, 1.0, amplitudes[i], mean)
         }
         i = i + 1
     }
-    set_fused_value(out, cv)
+    // Orthogonal QR preserves the norm of these same components. Subtracting
+    // their rounded totals would erase private noise below one shared ulp.
+    if !(residual_variance >= 0.0 && residual_variance - residual_variance == 0.0) { return refusal(out, 6, out.ob0.id, out.ob0.id) }
+    cv = correlated_set_residual(cv, residual_variance)
+    if correlated_uncertainty(cv) == 0.0 && sol.residual_variance > 0.0 {
+        cv = correlated_set_residual(cv, sol.residual_variance)
+    }
+    set_fused_value(out, cv, false)
 }
 
 pub fn fuse_joint2(a: Fused, b: Fused) -> Fused with Mut, Div, Panic { fuse_joint(2, a, b, b, b) }
