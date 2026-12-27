@@ -2,7 +2,7 @@
 topic_id: repo.docs.evidence.engine-parity.absolute
 authority: repo_only
 audience: users
-last_validated: 2026-12-26
+last_validated: 2026-12-27
 validated_by: slurm-57822
 source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.evidence.engine-parity.absolute
 -->
@@ -160,6 +160,24 @@ witnesses and robust_many kernel passed again with the rebuilt compiler.
 The [path results](paired-run.tsv) use the worker verdict and source path
 as tab-separated columns. The [summary](paired-run.json) binds the matrix
 digest to the tested revision and both compiler digests.
+
+## Temporal precision composition, 2026-12-27
+
+The validation branch combines `3243f56fb2`, main through `ee2de284f4`
+and temporal precision `a942f1c0f0`. This is a separate measurement on
+`dbb2a8846c3066ed7845ce955069baa183e0111d`. The [fixed point](../gen2-fixpoint/582cef1c0490df6762d2dd72a816e55ac16170ac494c5dfb20f5b3d72cbfd51b.md)
+applies only to its compiler input key. It does not replace the receipt
+for the standalone parity changes.
+
+Slurm 57933 matched the [published matrix](paired-run.tsv) byte for byte.
+The [composition digests](temporal-composition.json) identify both binaries.
+The [hosted run](https://github.com/Sounio-lang/sounio/actions/runs/52048018311)
+agreed on all totals, including 539 historical execution agreements,
+12 executable partners and 12 original contracts. Slurm 57932 passed
+the four shards, ontology and observe fixtures with unchanged suite totals.
+The temporal precision gate checked 36 plans, 144 histories and 11 controls.
+The language gate verified E450, and filtration prefix, correlated readings,
+noise traces, OP2 producer, 497 kernel trials and path replay all passed.
 
 ## Original experimental results, 2026-12-26
 
