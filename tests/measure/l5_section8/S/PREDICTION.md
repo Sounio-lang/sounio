@@ -24,3 +24,21 @@ fields. Before this rerun I predict the same 8,000 cases, qd128 validation,
 summary counters, and verdict bits, with numeric 15-significant-digit `err`
 and `eff` fields and no `SCI_PRINT_ERROR_BAD_SIG` tokens. This is an output
 format correction only; the library and reference arithmetic are unchanged.
+
+## Rerun prediction after reference audit
+
+The reference has been corrected to keep every exact generated input and every
+half-ulp perturbation in Qd128, to form every covariance product with Qd128
+multiplication, and to carry each joint axis value when a joint is reopened.
+Before publication the executable will validate: independent unequal-variance
+weights, shared-source covariance with private variances, a proportional pair,
+a three-reading independent joint, a reopened joint, and a known nonzero
+half-ulp effect. A validation failure will abort before any table is emitted.
+
+I predict all six reference checks will pass; `inputs.tsv` and `outputs.tsv`
+will be byte-identical to the present artifacts (hashes
+`70f10c32cbe9c8614069b2f908c674839595ede3f9aa4a5419723d9ca0ecaa3c` and
+`32f2fd34945d9f5e424ba7023dbea5be3f9349a55e77d4c743861811767f03c4`). I
+also predict the corrected reference will remove the earlier instrument-only
+verdict failures, so the corrected summary will report zero solver, input and
+flag failures. Any failed prediction will be reported with its published bits.
