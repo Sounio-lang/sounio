@@ -58,6 +58,267 @@ struct RobustPlan {
     chosen: i64, nominal: i64, gradient: i64, active: i64,
     point: i64, suffix: i64, prefix: i64, start: i64,
     curve: i64, absolute: i64, variance: i64,
+    rho_lo: i64, rho_hi: i64, min_rho: i64,
+}
+
+// Signed base-65536 minors. Word zero is the sign and the remaining
+// words are little-endian magnitude. A PSD matrix with diagonal 1000
+// has every order-k minor bounded by 1000^k (Gram determinant bound).
+// Reuse the same workspace across all orthants.
+fn rho_digit_init(a: i64, x: i64) with Mut, Panic {
+    rp_set_word(a,0,if x < 0 { 0-1 } else if x > 0 { 1 } else { 0 })
+    rp_set_word(a,1,rp_abs(x))
+    var k: i64 = 2
+    while k < rp_width(a) {
+        rp_set_word(a,k as usize,0)
+        k = k+1
+    }
+}
+
+fn rho_product(out: i64, a: i64, b: i64, sign: i64) with Mut, Panic {
+    let scale = sign*rp_word(a,0)*rp_word(b,0)
+    if scale == 0 { return }
+    var i: i64 = 1
+    while i < rp_width(a) {
+        let x = scale*rp_word(a,i as usize)
+        if x != 0 {
+            var j: i64 = 1
+            while j < rp_width(b) {
+                let k = (i+j-2) as usize
+                rp_set_word(out,k,rp_word(out,k)+x*rp_word(b,j as usize))
+                j = j+1
+            }
+        }
+        i = i+1
+    }
+}
+
+// Take one binary long-division step. The shifted remainder is less
+// than twice the positive divisor, so at most one subtraction is needed.
+fn rho_take_bit(rem: i64, divisor: i64, bit: i64) -> i64 with Mut, Panic, Div {
+    var carry = bit
+    var k: i64 = 1
+    while k < rp_width(divisor) {
+        let i = k as usize
+        let x = 2*rp_word(rem,i)+carry
+        rp_set_word(rem,i,x%65536)
+        carry = x/65536
+        k = k+1
+    }
+    var subtract = true
+    if carry == 0 {
+        k = rp_width(divisor)-1
+        while k > 0 {
+            let i = k as usize
+            if rp_word(rem,i) != rp_word(divisor,i) {
+                subtract = rp_word(rem,i) > rp_word(divisor,i)
+                break
+            }
+            k = k-1
+        }
+    }
+    if !subtract { return 0 }
+    var borrow: i64 = 0
+    k = 1
+    while k < rp_width(divisor) {
+        let i = k as usize
+        let x = rp_word(rem,i)-rp_word(divisor,i)-borrow
+        borrow = if x < 0 { 1 } else { 0 }
+        rp_set_word(rem,i,x+borrow*65536)
+        k = k+1
+    }
+    1
+}
+
+// Bareiss update in place. Accumulate signed products in wide columns
+// (at most 2*(n+1)*65535^2 per column), then divide exactly.
+fn rho_minor(dst: i64, pivot: i64, left: i64, right: i64, prev: i64, num: i64, rem: i64) -> bool with Mut, Panic, Div {
+    var k = rp_width(num)
+    while k > 0 {
+        k = k-1
+        rp_set_word(num,k as usize,0)
+    }
+    rho_product(num,pivot,dst,1)
+    rho_product(num,left,right,0-1)
+    var carry: i64 = 0
+    while k < rp_width(num) {
+        let v = rp_word(num,k as usize)+carry
+        let digit = (v%65536+65536)%65536
+        rp_set_word(num,k as usize,digit)
+        carry = (v-digit)/65536
+        k = k+1
+    }
+    let negative = carry < 0
+    if negative {
+        // Convert sign-extended negative digits to absolute magnitude.
+        if carry != 0-1 { return false }
+        carry = 1
+        k = 0
+        while k < rp_width(num) {
+            let v = 65535-rp_word(num,k as usize)+carry
+            rp_set_word(num,k as usize,v%65536)
+            carry = v/65536
+            k = k+1
+        }
+    }
+    if carry != 0 { return false }
+    rho_digit_init(rem,0)
+    rho_digit_init(dst,0)
+    while k > 0 && rp_word(num,(k-1) as usize) == 0 { k = k-1 }
+    while k > 0 {
+        k = k-1
+        let digit = rp_word(num,k as usize)
+        var scale: i64 = 32768
+        var q: i64 = 0
+        while scale > 0 {
+            q = 2*q+rho_take_bit(rem,prev,(digit/scale)%2)
+            scale = scale/2
+        }
+        if q != 0 {
+            if k+1 >= rp_width(dst) { return false }
+            rp_set_word(dst,(k+1) as usize,q)
+            rp_set_word(dst,0,if negative { 0-1 } else { 1 })
+        }
+    }
+    k = 1
+    while k < rp_width(prev) {
+        if rp_word(rem,k as usize) != 0 { return false }
+        k = k+1
+    }
+    true
+}
+
+// Only the upper triangle is live. A zero pivot requires a zero row.
+// Skipping that row preserves the last nonzero principal minor.
+fn rho_psd(n: i64, matrix: i64, one: i64, num: i64, rem: i64) -> bool with Mut, Panic, Div {
+    var prev = one
+    var k: i64 = 0
+    while k < n {
+        let pivot = rp_word(matrix,(k*n+k) as usize)
+        let sign = rp_word(pivot,0)
+        if sign < 0 { return false }
+        var i = k+1
+        while i < n {
+            let left = rp_word(matrix,(k*n+i) as usize)
+            if sign == 0 {
+                if rp_word(left,0) != 0 { return false }
+            } else {
+                var j = i
+                while j < n {
+                    let right = rp_word(matrix,(k*n+j) as usize)
+                    let dst = rp_word(matrix,(i*n+j) as usize)
+                    if !rho_minor(dst,pivot,left,right,prev,num,rem) { return false }
+                    j = j+1
+                }
+            }
+            i = i+1
+        }
+        if sign != 0 { prev = pivot }
+        k = k+1
+    }
+    true
+}
+
+// In each orthant the smallest quadratic form takes low for equal
+// signs and high for opposite signs. Flipping all signs is redundant.
+fn rho_box_valid(n: i64, lo: i64, hi: i64) -> bool with Mut, Panic, Div, Alloc {
+    let signs = rp_vector(n)
+    var dominant = true
+    var i: i64 = 0
+    while i < n {
+        var sum: i64 = 0
+        var varies = false
+        var j: i64 = 0
+        while j < n {
+            if i != j {
+                let k = (if i < j { i*n+j } else { j*n+i }) as usize
+                let a = rp_abs(rp_word(lo,k))
+                let b = rp_abs(rp_word(hi,k))
+                sum = sum+(if a > b { a } else { b })
+                if rp_word(lo,k) != rp_word(hi,k) { varies = true }
+            }
+            j = j+1
+        }
+        if sum > 1000 { dominant = false }
+        rp_set_word(signs,i as usize,if varies { 0 } else { 2 })
+        i = i+1
+    }
+    if dominant { heap_free(signs as *mut u8) return true }
+    let matrix = rp_vector(n*n)
+    let one = rp_vector(n+1)
+    rho_digit_init(one,1)
+    let num = rp_vector(2*n+1)
+    let rem = rp_vector(n+1)
+    i = 0
+    while i < n {
+        var j = i
+        while j < n {
+            rp_set_word(matrix,(i*n+j) as usize,rp_vector(n+1))
+            j = j+1
+        }
+        i = i+1
+    }
+    var valid = true
+    while true {
+        i = 0
+        while i < n {
+            var j = i
+            while j < n {
+                let k = (i*n+j) as usize
+                let same = rp_word(signs,i as usize) == rp_word(signs,j as usize)
+                let v = if i == j { 1000 } else if same { rp_word(lo,k) } else { rp_word(hi,k) }
+                rho_digit_init(rp_word(matrix,k),v)
+                j = j+1
+            }
+            i = i+1
+        }
+        if !rho_psd(n,matrix,one,num,rem) { valid = false break }
+        i = 1
+        while i < n {
+            let k = i as usize
+            let bit = rp_word(signs,k)
+            if bit == 0 { rp_set_word(signs,k,1) break }
+            if bit == 1 { rp_set_word(signs,k,0) }
+            i = i+1
+        }
+        if i == n { break }
+    }
+    i = 0
+    while i < n {
+        var j = i
+        while j < n {
+            heap_free(rp_word(matrix,(i*n+j) as usize) as *mut u8)
+            j = j+1
+        }
+        i = i+1
+    }
+    heap_free(matrix as *mut u8)
+    heap_free(one as *mut u8)
+    heap_free(num as *mut u8)
+    heap_free(rem as *mut u8)
+    heap_free(signs as *mut u8)
+    valid
+}
+
+// Choose each endpoint independently after fixing the signed gradient
+// and deviations. The absolute sum is bounded by 1000*(sum |a|)^2.
+fn rho_box_variance(plan: *mut RobustPlan, active: i64) -> i64 with Mut, Panic {
+    let n = rp_width(active)
+    var result: i64 = 0
+    var i: i64 = 0
+    while i < n {
+        let a = rp_word(active,i as usize)
+        result = result+1000*a*a
+        var j = i+1
+        while j < n {
+            let b = a*rp_word(active,j as usize)
+            let bounds = if b < 0 { (*plan).rho_lo } else { (*plan).rho_hi }
+            result = result+2*b*rp_word(bounds,(i*n+j) as usize)
+            j = j+1
+        }
+        i = i+1
+    }
+    result
 }
 
 // Advance a Cartesian product without a machine-word bit mask.
@@ -143,9 +404,9 @@ fn robust_extreme(plan: *mut RobustPlan, t: *mut RobustInput, point: i64) -> boo
         }
         let cross = total*total-squares
         let rho = if cross < 0 { (*t).low } else { (*t).high }
-        let variance = 1000*squares+rho*cross
+        let variance = if (*plan).rho_lo == 0 { 1000*squares+rho*cross } else { rho_box_variance(plan,active) }
         if variance > (*plan).variance { (*plan).variance = variance }
-        if (*t).low >= 0 && (!pos || !neg) { break }
+        if (*plan).min_rho >= 0 && (!pos || !neg) { break }
         i = 0
         while i < n {
             let k = i as usize
@@ -216,7 +477,10 @@ fn robust_enclosure(plan: *mut RobustPlan, t: *mut RobustInput, upper: bool) -> 
             var w = rp_word(x,u)*rp_word(y,v)
             if i != j { w = w+rp_word(x,v)*rp_word(y,u) }
             let a = sign*w*rp_word(point,u)*rp_word(point,v)
-            let rho = if i == j { 1000 } else if a < 0 { (*t).low } else { (*t).high }
+            let rho = if i == j { 1000 } else if (*plan).rho_lo != 0 {
+                let bounds = if a < 0 { (*plan).rho_lo } else { (*plan).rho_hi }
+                rp_word(bounds,(i*n+j) as usize)
+            } else if a < 0 { (*t).low } else { (*t).high }
             if (a > 0 && rho > 0) || (a < 0 && rho < 0) {
                 let mag = rp_abs(a)
                 out = out+(mag/1000)*rp_abs(rho)+((mag%1000)*rp_abs(rho)+999)/1000
@@ -300,14 +564,42 @@ fn robust_search(t: *mut RobustInput, plan: *mut RobustPlan) -> i64 with Mut, Pa
 // precision contract (451). The caps bound all arithmetic before
 // search, so overflow cannot silently discard a cheaper point.
 pub fn robust_solve(t: *mut RobustInput, output: i64) -> i64 with Mut, Panic, Div, Alloc {
+    robust_solve_box(t,output,0,0)
+}
+
+// A pair of null handles selects the original common interval. Otherwise
+// the caller owns two n by n vectors. Only their strict upper triangles
+// are read. Derive sign shortcuts from the actual entries.
+pub fn robust_solve_box(t: *mut RobustInput, output: i64, lo: i64, hi: i64) -> i64 with Mut, Panic, Div, Alloc {
     let n = rp_width((*t).caps)
     if n < 2 || n*n > 268435454 || rp_width(output) != n+6 { return 450 }
     if rp_width((*t).h) != n*n || rp_width((*t).limits)%(n+1) != 0 { return 450 }
     if rp_width((*t).floors) != n || rp_width((*t).prices) != n { return 450 }
     if rp_width((*t).lower) != n || rp_width((*t).upper) != n { return 450 }
     if rp_width((*t).first) != n || rp_width((*t).second) != n { return 450 }
-    if (*t).low < 0-1000 || (*t).high > 1000 || (*t).low > (*t).high { return 450 }
-    if 1000+(n-1)*(*t).low < 0 || (*t).absolute < 0 || (*t).rms < 0 || (*t).rms > 80000000 { return 450 }
+    var min_rho = (*t).low
+    if lo == 0 && hi == 0 {
+        if min_rho < 0-1000 || (*t).high > 1000 || min_rho > (*t).high { return 450 }
+        if 1000+(n-1)*min_rho < 0 { return 450 }
+    } else {
+        if rp_width(lo) != n*n || rp_width(hi) != n*n { return 450 }
+        min_rho = 1000
+        var row: i64 = 0
+        while row < n {
+            var col = row+1
+            while col < n {
+                let at = (row*n+col) as usize
+                let lower = rp_word(lo,at)
+                let upper = rp_word(hi,at)
+                if lower < 0-1000 || upper > 1000 || lower > upper { return 450 }
+                if lower < min_rho { min_rho = lower }
+                col = col+1
+            }
+            row = row+1
+        }
+        if !rho_box_valid(n,lo,hi) { return 450 }
+    }
+    if (*t).absolute < 0 || (*t).rms < 0 || (*t).rms > 80000000 { return 450 }
     var k = n
     while k < rp_width((*t).limits) {
         let ceiling = rp_word((*t).limits,k as usize)
@@ -318,7 +610,7 @@ pub fn robust_solve(t: *mut RobustInput, output: i64) -> i64 with Mut, Panic, Di
     var room = (9223372036854775807-999)/4096/4096
     var first_room = 3037000499
     var second_room = 3037000499
-    var monotone = (*t).low >= 0
+    var monotone = min_rho >= 0
     k = 0
     while k < n {
         let i = k as usize
@@ -349,10 +641,13 @@ pub fn robust_solve(t: *mut RobustInput, output: i64) -> i64 with Mut, Panic, Di
     // Five n-vectors and two (n+1)-vectors, each with one length word.
     // Nothing in the private workspace escapes, including on 450/451.
     let stride = 8*(n+1)
-    // RobustPlan holds eleven i64 words before the vector headers.
-    let plan = heap_alloc(88+7*stride+16) as *mut RobustPlan
+    // RobustPlan holds fourteen i64 words before the vector headers.
+    let plan = heap_alloc(112+7*stride+16) as *mut RobustPlan
     if (plan as i64) == 0 { panic("robust plan allocation failed") }
-    let base = (plan as i64)+88
+    let base = (plan as i64)+112
+    (*plan).rho_lo = lo
+    (*plan).rho_hi = hi
+    (*plan).min_rho = min_rho
     (*plan).chosen = rp_slice(base,n)
     (*plan).nominal = rp_slice(base+stride,n)
     (*plan).gradient = rp_slice(base+2*stride,n)

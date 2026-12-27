@@ -10802,7 +10802,9 @@ fn history_available(c: *mut Checker, e: &Expr, dst: *mut PrefixBinding, k: i64)
                     }
                     if raw_read && (*dst).derived { return false }
                 } else if index == 2 && k == 265 {
-                    if x.kind != ExprKind::ExprIntLit || x.int_val < 0 || x.int_val > 80000000 { return false }
+                    // Only intermediate charges need room for a one-past-ceiling sentinel.
+                    // Source caps and squared RMS limits are checked separately by the solver.
+                    if x.kind != ExprKind::ExprIntLit || x.int_val < 0 || x.int_val == 9223372036854775807 { return false }
                     (*dst).rate = x.int_val
                 } else { return false }
                 index = index+1
@@ -10931,7 +10933,7 @@ fn history_rows(dst: *mut PrefixBinding, n: i64) -> i64 with Mut, Panic, Div {
     width
 }
 
-fn history_plan(e: &Expr, dst: *mut PrefixBinding, n: i64, t: *mut RobustInput, roots: i64, result: i64) -> i64 with Mut, Alloc, Panic, Div {
+fn history_plan(e: &Expr, dst: *mut PrefixBinding, n: i64, t: *mut RobustInput, roots: i64, result: i64, lo: i64, hi: i64) -> i64 with Mut, Alloc, Panic, Div {
     var args = (*e).args
     var i: i64 = 0
     var field: i64 = 0
@@ -11005,7 +11007,7 @@ fn history_plan(e: &Expr, dst: *mut PrefixBinding, n: i64, t: *mut RobustInput, 
         rp_set_word((*t).second,i as usize,rp_word((*t).limits,(second+i) as usize))
         i = i+1
     }
-    let rc = robust_solve(t,result)
+    let rc = robust_solve_box(t,result,lo,hi)
     if rc == 0 { (*dst).rate = rp_word(result,field as usize) }
     rc
 }
@@ -11024,24 +11026,47 @@ fn history_query(e: &Expr, dst: *mut PrefixBinding, f: *mut Expr) -> i64 with Mu
     if n*n > 268435454 { return 450 }
     var types = (*e).type_args
     match types { None => { types = (*f).type_args } Some(_) => {} }
-    var low: i64 = 0
-    var high: i64 = 0
-    match types {
-        Some(a) => {
-            low = history_rho(&(*a).head)
-            match (*a).tail {
-                Some(b) => {
-                    high = history_rho(&(*b).head)
-                    match (*b).tail { Some(_) => return 450, None => {} }
-                }
-                None => return 450
-            }
+    var cursor = types
+    var arity: i64 = 0
+    while true {
+        match cursor {
+            Some(a) => { arity = arity+1 cursor = (*a).tail }
+            None => break
         }
-        None => return 450
     }
-    if low < 0-1000 || low > high || high > 1000 { return 450 }
+    if arity != 2 && arity != n*(n-1) { return 450 }
     let width = history_rows(dst,n)
     if width > 268435454 { return 450 }
+    var lo: i64 = 0
+    var hi: i64 = 0
+    if arity > 2 { lo = rp_vector(n*n) hi = rp_vector(n*n) }
+    var low: i64 = 0
+    var high: i64 = 0
+    var row: i64 = 0
+    var col: i64 = 1
+    cursor = types
+    while true {
+        match cursor {
+            Some(a) => {
+                low = history_rho(&(*a).head)
+                match (*a).tail {
+                    Some(b) => {
+                        high = history_rho(&(*b).head)
+                        cursor = (*b).tail
+                    }
+                    None => break
+                }
+                if arity > 2 {
+                    let at = (row*n+col) as usize
+                    rp_set_word(lo,at,low)
+                    rp_set_word(hi,at,high)
+                    col = col+1
+                    if col == n { row = row+1 col = row+1 }
+                }
+            }
+            None => break
+        }
+    }
     var query = RobustInput {
         low: low, high: high, rms: 0, absolute: 0, limits: rp_vector(width),
         floors: rp_vector(n), caps: rp_vector(n), prices: rp_vector(n),
@@ -11050,7 +11075,8 @@ fn history_query(e: &Expr, dst: *mut PrefixBinding, f: *mut Expr) -> i64 with Mu
     }
     let roots = rp_vector(n)
     let result = rp_vector(n+6)
-    let rc = history_plan(e,dst,n,&!query as *mut RobustInput,roots,result)
+    let rc = history_plan(e,dst,n,&!query as *mut RobustInput,roots,result,lo,hi)
+    if lo != 0 { heap_free(lo as *mut u8) heap_free(hi as *mut u8) }
     heap_free(roots as *mut u8)
     heap_free(result as *mut u8)
     heap_free(query.limits as *mut u8)
