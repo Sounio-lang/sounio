@@ -146,7 +146,8 @@ A return must discharge every acquisition in the current callable.
 A closure or spawn body starts its own obligation scope. Its return
 cannot discharge the enclosing function's obligations. A closure cannot
 break out of its caller's loop. An annotated closure checks its explicit
-returns against its own result type.
+returns against its own result type. In an unannotated closure the first
+explicit return constrains later returns and the tail. See filtration_nested.sio.
 
 See [filtration_flow.sio](filtration_flow.sio). On entry to a while,
 loop or for body, the checker saves the outstanding count. A break or
@@ -163,7 +164,7 @@ iterations or capturing its ownership in a closure remains unsupported.
 
 Run `bash scripts/ci/filtration_prefix_gate.sh` with the rebuilt compiler.
 The flow test covers both bit values on Linux x86-64 and optionally QEMU
-AArch64. The spawn variant runs on Linux x86-64. The twelve rejection
+AArch64. The spawn variant runs on Linux x86-64. The fourteen rejection
 controls require an appropriate diagnostic and no output executable.
 
 The file starts with seven ASCII decimal study digits followed by at most

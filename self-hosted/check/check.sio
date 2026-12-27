@@ -11787,6 +11787,11 @@ fn checker_check_return_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with
     epi40_note_return(c, e.left)
     let unconsumed = borrow_count_unconsumed_from(&(*c).borrows, (*c).borrows.return_start)
     checker_report_unconsumed_count_inplace(c, unconsumed)
+    // An unannotated closure constrains its result at the first
+    // explicit return. Later returns and the tail must agree.
+    if (*c).in_closure_body && (*c).current_return_type.kind == TypeKind::TyUnknown && val_ty.kind != TypeKind::TyNever {
+        (*c).current_return_type = val_ty
+    }
     match e.left {
         Some(val_expr) => {
             // `return expr` must get the same four-axis epistemic enforcement as the
@@ -16863,7 +16868,7 @@ fn checker_check_closure_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry wit
     let params = params_pair.0
     let param_count = params_pair.1
 
-    let ret_ty = checker_lower_opt_closure_return_inplace(c, e.closure_return)
+    let declared_return = checker_lower_opt_closure_return_inplace(c, e.closure_return)
 
     let saved_effects = (*c).current_effects
     let saved_effect_count = (*c).current_effect_count
@@ -16898,13 +16903,14 @@ fn checker_check_closure_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry wit
     (*c).open_prefixes = 0
     (*c).prefix_loop_base = 0
     let saved_return = (*c).current_return_type
-    if ret_ty.kind != TypeKind::TyUnknown { (*c).current_return_type = ret_ty }
+    (*c).current_return_type = declared_return
     let saved_loop = (*c).loop_depth
     (*c).loop_depth = 0
     let body_ty = checker_check_opt_expr_inplace(c, e.closure_body)
     (*c).open_prefixes = saved_open
     (*c).prefix_loop_base = saved_base
     (*c).loop_depth = saved_loop
+    let ret_ty = (*c).current_return_type
     (*c).current_return_type = saved_return
     (*c).borrows.return_start = prior_return_start
     (*c).in_closure_body = saved_in_closure
@@ -50634,6 +50640,11 @@ impl Checker {
         // types_compatible_structural without ever inspecting validity or provenance,
         // so gating the subsumption call on `!ret_ok` meant it never ran for the
         // (common) equal-inner-type case.
+        // An unannotated closure constrains its result at the first
+        // explicit return. Later returns and the tail must agree.
+        if c.in_closure_body && c.current_return_type.kind == TypeKind::TyUnknown && val_ty.kind != TypeKind::TyNever {
+            c.current_return_type = val_ty
+        }
         match e.left {
             Some(val_expr) => {
                 var ret_ok = checker_contextual_expr_compatible(*val_expr, val_ty, c.current_return_type) || checker_observation_boundary(val_ty, c.current_return_type, has_effect_id(c.current_effects, c.current_effect_count, 13))
@@ -51142,7 +51153,7 @@ impl Checker {
         // Lower return type annotation (if present) or use unknown
         let ret_pair = c.lower_opt_closure_return(e.closure_return)
         c = ret_pair.0
-        let ret_ty = ret_pair.1
+        let declared_return = ret_pair.1
 
         // Save current effects, clear for inference
         let saved_effects = c.current_effects
@@ -51169,12 +51180,14 @@ impl Checker {
         // Explicit returns discharge only the closure body.
         let prior_return_start = c.borrows.return_start
         c.borrows.return_start = outer_borrow_count
+        let saved_in_closure = c.in_closure_body
+        c.in_closure_body = true
         let saved_open = c.open_prefixes
         let saved_base = c.prefix_loop_base
         c.open_prefixes = 0
         c.prefix_loop_base = 0
         let saved_return = c.current_return_type
-        if ret_ty.kind != TypeKind::TyUnknown { c.current_return_type = ret_ty }
+        c.current_return_type = declared_return
         let saved_loop = c.loop_depth
         c.loop_depth = 0
         let body_pair = c.check_opt_expr(e.closure_body)
@@ -51182,8 +51195,10 @@ impl Checker {
         c.open_prefixes = saved_open
         c.prefix_loop_base = saved_base
         c.loop_depth = saved_loop
+        let ret_ty = c.current_return_type
         c.current_return_type = saved_return
         c.borrows.return_start = prior_return_start
+        c.in_closure_body = saved_in_closure
         let body_ty = body_pair.1
 
         // Infer return type from body if not annotated

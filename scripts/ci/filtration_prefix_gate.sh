@@ -113,7 +113,16 @@ flow_paths ./worker
 src=$tmp/worker.sio
 reject after_worker '/let choose/i\    if child == 7 { return 1 }'
 reject worker_local 's/spawn { if true { return 7 } 0 }/spawn { let pending = open_filtration(500,50000,123456,"bits.dat") if true { return 7 } let done = close_filtration(pending) 0 }/'
-echo FILTRATION_FLOW_OK controls=12
+src=tests/compiler/robust_many/filtration_nested.sio
+"$SOUC_BIN" build "$src" -o "$tmp/nested"
+[[ $(timeout 10 "$tmp/nested") == 'nested ok' ]]
+if [[ ${ROBUST_ARM64:-0} == 1 ]]; then
+    "$SOUC_BIN" build "$src" --target aarch64-linux -o "$tmp/arm_nested"
+    [[ $(timeout 10 qemu-aarch64 "$tmp/arm_nested") == 'nested ok' ]]
+fi
+reject inferred_tail 's/return 7/return true/' 008
+reject inferred_second 's/return 7 } 0/return 7 } if y == 2 { return false } 0/' 008
+echo FILTRATION_FLOW_OK controls=14
 "$SOUC_BIN" build tests/compiler/robust_many/filtration_lifetime.sio -o "$tmp/lifetime"
 (
     cd "$tmp"
