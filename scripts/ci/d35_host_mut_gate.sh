@@ -21,14 +21,44 @@ fn caller() { bump() }
 fn main() {}
 SIO
 
+# Madaros pre-widens Knowledge before checking a loop. The new type entry
+# must keep the original storage scope, including for a real local shadow.
+cat > "$tmp/global_loop.sio" <<'SIO'
+var reading: Knowledge<f64> = measure(1.0, uncertainty: 0.1)
+fn change() {
+    var n = 0
+    while n < 1 {
+        reading = measure(2.0, uncertainty: 0.1)
+        n = n + 1
+    }
+}
+fn main() {}
+SIO
+sed 's/change() {/change() with Mut {/' "$tmp/global_loop.sio" > "$tmp/allowed_loop.sio"
+sed '/fn change() {/a\
+    var reading: Knowledge<f64> = measure(3.0, uncertainty: 0.1)
+' "$tmp/global_loop.sio" > "$tmp/shadow_loop.sio"
+cat > "$tmp/muon.sio" <<'SIO'
+use particle_physics::three_body::{muon_lifetime_ep}
+fn main() with Mut, Div, Panic { let x = muon_lifetime_ep() }
+SIO
+cat > "$tmp/higgs.sio" <<'SIO'
+use particle_physics::higgs_production::{gg_higgs_hadronic_cross_section_ep}
+fn main() with Mut, Div, Panic { let x = gg_higgs_hadronic_cross_section_ep(125.0, 13000.0) }
+SIO
+
 failed=0
 for engine in madaros lean_single; do
     export SOUNIO_SOUC_ENGINE="$engine"
-    for src in tests/run-pass/d35_local_reassignment_is_pure.sio \
+    cases=(tests/run-pass/d35_local_reassignment_is_pure.sio \
                tests/compile-fail/d35_{exclusive_slice,global_projection,global_scalar}_requires_mut.sio \
                tests/compile-fail/global_write_still_requires_mut_issue_2834.sio \
                tests/compile-fail/excl_ref_write_still_requires_mut_issue_2834.sio \
-               "$tmp"/{imported_store,permitted_store,caller}.sio; do
+               "$tmp"/{imported_store,permitted_store,caller}.sio)
+    if [[ $engine == madaros ]]; then
+        cases+=("$tmp"/{global_loop,allowed_loop,shadow_loop,muon,higgs}.sio)
+    fi
+    for src in "${cases[@]}"; do
         file=$src
         if [[ $engine == lean_single && $src == tests/*/d35_* ]]; then
             # E260 would mask the actual store on the seed.
@@ -40,7 +70,8 @@ for engine in madaros lean_single; do
             if "$SOUC_BIN" run "$file" >"$tmp/log" 2>&1 && grep -Fxq D35_LOCAL_REASSIGNMENT_OK "$tmp/log"; then
                 result=PASS
             fi
-        elif [[ $src == "$tmp/permitted_store.sio" ]]; then
+        elif [[ $src == "$tmp/permitted_store.sio" || $src == "$tmp/allowed_loop.sio" ||
+                $src == "$tmp/shadow_loop.sio" || $src == "$tmp/muon.sio" || $src == "$tmp/higgs.sio" ]]; then
             if "$SOUC_BIN" check "$file" >"$tmp/log" 2>&1; then result=PASS; fi
         else
             rc=0
