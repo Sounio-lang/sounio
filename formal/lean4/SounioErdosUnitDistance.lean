@@ -257,6 +257,20 @@ def linEdgeP (v : PrimSed) (pi pj : Nat → Int) : Bool :=
 def weightParity (p : Nat → Int) : Int :=
   ((List.range 16).foldl (fun a k => a + (if p k == 0 then 0 else 1)) 0) % 2
 
+-- Stage the two signed indices per coordinate once per primitive. Folding the
+-- mapped range is definitionally the same fold over the fixed 16 coordinates.
+private def checkParity (sigma : Nat → Nat → Int) (v : PrimSed) : Bool :=
+  let rows := (List.range 16).map fun k =>
+    let a := k ^^^ v.lo
+    let b := k ^^^ v.hi
+    ((a, sigma a v.lo), (b, sigma b v.hi))
+  let s := primSign v
+  bigProbe.all fun pi => bigProbe.all fun pj =>
+    let norm := rows.foldl (fun acc ((a, sa), (b, sb)) =>
+      let c := (pi a - pj a) * sa + s * ((pi b - pj b) * sb)
+      acc + c * c) 0
+    (!(norm == 2)) || (weightParity pi != weightParity pj)
+
 /-- THEOREM (slice 3): for every one of the 84 primitives, total Hamming-weight
     parity is a PROPER 2-coloring of the linear twisted graph on the complete
     weight-≤2 binary probe — every twisted edge joins opposite parities. Hence
@@ -266,6 +280,7 @@ theorem linear_surgery_total_parity_2colors :
     validPrims.all (fun v =>
       bigProbe.all (fun pi => bigProbe.all (fun pj =>
         (! linEdgeP v pi pj) || (weightParity pi != weightParity pj)))) = true := by
+  change validPrims.all (checkParity sedSigma) = true
   native_decide
 
 /-- Component `k` of LEFT-multiplication `v · x` (slice 4). Differs from
@@ -289,6 +304,7 @@ theorem left_surgery_total_parity_2colors :
     validPrims.all (fun v =>
       bigProbe.all (fun pi => bigProbe.all (fun pj =>
         (! leftEdgeP v pi pj) || (weightParity pi != weightParity pj)))) = true := by
+  change validPrims.all (checkParity (fun a b => sedSigma b a)) = true
   native_decide
 
 -- ===========================================================================

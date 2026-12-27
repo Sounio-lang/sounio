@@ -104,6 +104,67 @@ def countUnitSq (pts : List (Int × Int)) (nsq : Nat) : Nat :=
       if dx*dx + dy*dy == (Int.ofNat nsq) then some (1 : Nat) else none
     else none))).length
 
+-- Traverse only each remaining suffix, preserving the positional semantics even for duplicates.
+private abbrev Point := Int × Int
+
+private def hits (p : Point) (n : Int) : List Point → Nat → Nat
+  | [], acc => acc
+  | q :: qs, acc =>
+    let dx := p.1 - q.1
+    let dy := p.2 - q.2
+    hits p n qs (if dx*dx + dy*dy == n then acc + 1 else acc)
+
+private def pairs (n : Int) : List Point → Nat → Nat
+  | [], acc => acc
+  | p :: ps, acc => pairs n ps (hits p n ps acc)
+
+private def row (n : Int) (a b : Point × Nat) : Option Nat :=
+  if a.2 < b.2 then
+    let dx := a.1.1 - b.1.1
+    let dy := a.1.2 - b.1.2
+    if dx*dx + dy*dy == n then some 1 else none
+  else none
+
+private theorem hits_eq (p : Point) (n : Int) (ps : List Point) (i j acc : Nat)
+    (h : i < j) :
+    hits p n ps acc = acc + ((ps.zipIdx j).filterMap (row n (p,i))).length := by
+  induction ps generalizing j acc with
+  | nil => simp [hits]
+  | cons q qs ih =>
+    rw [hits, ih (j+1) _ (Nat.lt_succ_of_lt h), List.zipIdx_cons, List.filterMap_cons]
+    simp only [row, if_pos h]
+    split <;> simp [Nat.add_assoc, Nat.add_comm]
+
+private theorem skip_first (n : Int) (p : Point) (i : Nat)
+    (xs ys : List (Point × Nat)) (h : ∀ a ∈ xs, i ≤ a.2) :
+    xs.flatMap (fun a => ((p,i) :: ys).filterMap (row n a)) =
+    xs.flatMap (fun a => ys.filterMap (row n a)) := by
+  induction xs with
+  | nil => rfl
+  | cons a as ih =>
+    rw [List.flatMap_cons, List.flatMap_cons, ih (fun b hb => h b (List.mem_cons_of_mem _ hb)), List.filterMap_cons]
+    simp [row, Nat.not_lt.mpr (h a (by simp))]
+
+private theorem pairs_eq (n : Int) (ps : List Point) (i acc : Nat) :
+    pairs n ps acc = acc +
+      ((ps.zipIdx i).flatMap (fun a => (ps.zipIdx i).filterMap (row n a))).length := by
+  induction ps generalizing i acc with
+  | nil => simp [pairs]
+  | cons p ps ih =>
+    rw [pairs, ih (i+1), hits_eq p n ps i (i+1) acc (Nat.lt_succ_self i),
+        List.zipIdx_cons, List.flatMap_cons, skip_first, List.length_append,
+        List.filterMap_cons]
+    · simp [row, Nat.add_assoc]
+    · intro a ha
+      exact Nat.le_trans (Nat.le_succ i) (List.le_snd_of_mem_zipIdx ha)
+
+private def countFast (pts : List Point) (nsq : Nat) := pairs (Int.ofNat nsq) pts 0
+
+@[csimp] private theorem countUnitSq_eq : countUnitSq = countFast := by
+  funext pts nsq
+  rw [countFast, pairs_eq _ _ 0, Nat.zero_add]
+  rfl
+
 /-- **New lower bound:** among the 15705 integer points with x²+y² ≤ 5000 there are
     at least 176768 pairs at squared distance 1105, so u(15705) ≥ 176768. -/
 theorem erdos90_compact_disk_u15705 :

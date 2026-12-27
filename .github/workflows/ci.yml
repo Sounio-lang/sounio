@@ -153,6 +153,8 @@ jobs:
         with:
           fetch-depth: 0
           filter: blob:none
+      - name: Conformance checker positive and negative controls
+        run: bash scripts/ci/serious_language_conformance_selftest.sh
       - name: Source marker index ownership and invalidation contract
         run: node scripts/ci/source_marker_index_contract.mjs "$GITHUB_WORKSPACE" --selftest
       - name: Function lookup index contract
@@ -2799,6 +2801,16 @@ jobs:
         run: |
           ulimit -s 1048576 2>/dev/null || true
           bash scripts/ci/build_modular_madaros.sh /tmp/madaros-ci.elf
+      - name: Execute filtration protocol and rejection controls with the fresh compiler
+        env:
+          MADAROS_RAW_BIN: /tmp/madaros-ci.elf
+          SOUNIO_MADAROS_BIN: /tmp/madaros-ci.elf
+          SOUNIO_MADAROS_AVAILABLE: "1"
+        run: |
+          ulimit -s 524288
+          bash scripts/ci/filtration_prefix_gate.sh
+          bash scripts/ci/temporal_precision_gate.sh
+          bash scripts/ci/temporal_precision_gate.sh --box
       - name: Bind fresh compiler to this checkout
         run: |
           bash scripts/ci/stdlib_deep_compiler_receipt.sh prepare \
@@ -3559,12 +3571,18 @@ jobs:
       - name: Verify egc_graded_soundness is axiom-free
         run: |
           cd formal/lean4
-          cat > /tmp/axiom_check.lean <<'EOF'
+          lake env lean --stdin <<'EOF'
+          import Lean
           import SounioGradedModal
           #print axioms SounioGradedModal.egc_graded_soundness
+          open Lean in
+          run_cmd do
+            let name := `SounioGradedModal.egc_graded_soundness
+            let .thmInfo _ ← getConstInfo name | throwError "expected theorem {name}"
+            for ax in ← collectAxioms name do
+              unless [`propext, `Classical.choice, `Quot.sound].contains ax do
+                throwError "{name} depends on unexpected axiom {ax}"
           EOF
-          lake env lean /tmp/axiom_check.lean 2>&1 | grep -v "propext\|Classical\|Quot" \
-            | grep "axioms" && echo "unexpected axioms" && exit 1 || echo "✓ No unexpected axioms"
       # The real `#print axioms` list for the headline theorems that
       # formal/AXIOM_INVENTORY.md refers to (the inventory generator does not
       # run Lean). Builds the formal/ package modules too: before this step no

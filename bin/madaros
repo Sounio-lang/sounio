@@ -29,7 +29,7 @@
 #                            Set 0 for unlimited. See MADAROS_HARDENING_PLAN_2026-08-12.md.
 #                            If the hard limit forbids it, compile commands refuse
 #                            with rc 75 (#2813); a smaller value is the opt-in to try.
-#   MADAROS_VMEM_LIMIT_KB  — virtual-memory guard (default 32 GiB)
+#   MADAROS_VMEM_LIMIT_KB  — virtual-memory guard (Linux 64 GiB, otherwise 32 GiB)
 #   MADAROS_NATIVE_COMPILE_TIMEOUT_SECONDS — native compile deadline, 1..600
 #                            seconds (default 300); does not change GPU/check deadlines.
 #
@@ -151,7 +151,6 @@ if [[ "${SOUNIO_REQUIRE_COMMITTED_MADAROS:-0}" == "1" ]]; then
   fi
 fi
 
-MADAROS_VMEM_LIMIT_KB="${MADAROS_VMEM_LIMIT_KB:-33554432}"
 SCIENCE_BOUNDARY_TOOL="$ROOT_DIR/tools/science_boundary/attestor.mjs"
 SCIENCE_PACKAGE_RELEASE_TOOL="$ROOT_DIR/tools/science_boundary/package_release.py"
 SCIENCE_BOUNDARY_MODE="auto"
@@ -183,6 +182,21 @@ export MADAROS_STACK_KB
 # address-space limit on Linux when invoked directly (bin/madaros and the
 # suite wrapper already reserve it via ulimit; the ELF covers the gap).
 export SOUNIO_HOST_OS="$(uname -s)"
+# Linux Gen2 uses 2^28 handles. The runtime can reserve 48 GiB before
+# touching any pages. With a 32 GiB cap its halving loop can skip past the
+# minimum mapping and exit 184 before parsing argv. Keep room for the ELF too.
+if [[ "$SOUNIO_HOST_OS" == Linux ]]; then
+  MADAROS_VMEM_LIMIT_KB="${MADAROS_VMEM_LIMIT_KB:-67108864}"
+  # Asking for more than the inherited hard limit leaves a potentially
+  # much smaller soft limit in place. Use the available headroom instead.
+  _hard_vmem=$(ulimit -H -v)
+  if [[ $_hard_vmem =~ ^[0-9]+$ && $MADAROS_VMEM_LIMIT_KB =~ ^[0-9]+$ ]] &&
+     (( 10#$MADAROS_VMEM_LIMIT_KB > 10#$_hard_vmem )); then
+    MADAROS_VMEM_LIMIT_KB=$_hard_vmem
+  fi
+else
+  MADAROS_VMEM_LIMIT_KB="${MADAROS_VMEM_LIMIT_KB:-33554432}"
+fi
 if [[ "$(uname -s)" == Darwin ]]; then
   export SOUNIO_METAL_RUNTIME="${SOUNIO_METAL_RUNTIME:-$ROOT_DIR/artifacts/self-hosted/libsounio_metal.dylib}"
 fi
@@ -856,7 +870,11 @@ _run_source() {
   local tmp_dir out
   tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/madaros-run.XXXXXX")"
   out="$tmp_dir/main.elf"
-  _build_source "$src" -o "$out"
+  if [[ "${SOUNIO_RUN_PROGRAM_STDOUT_ONLY:-0}" == 1 ]]; then
+    _build_source "$src" -o "$out" >&2
+  else
+    _build_source "$src" -o "$out"
+  fi
   if [[ "$(uname -s)" == Darwin ]] && file "$out" | grep -q 'Mach-O'; then
     codesign -s - -f "$out"
   fi

@@ -13816,6 +13816,42 @@ fn worker_pipe(lo: &! Lowerer, zero: i64) -> (i64, i64) with Mut, Panic, Div, Al
     (rd, wr)
 }
 
+struct PrefixStream {
+    values: [i64; 7],
+}
+
+fn ev_update(lo: &! Lowerer, wealth: i64, stake: i64, delta: i64, scale: i64, cap: i64) with Mut, Panic, Div, IO {
+    let gain = worker_binary(lo,stake,BinaryOp::OpMul,delta)
+    let factor = worker_binary(lo,scale,BinaryOp::OpAdd,gain)
+    let product = worker_binary(lo,wealth,BinaryOp::OpMul,factor)
+    let down = worker_binary(lo,product,BinaryOp::OpDiv,scale)
+    lowerer_emit_mut(lo,ir_copy(wealth,down))
+    let bounded = worker_binary(lo,down,BinaryOp::OpLe,cap)
+    let keep = lowerer_fresh_label_mut(lo)
+    lowerer_emit_mut(lo,ir_branch_true(bounded,keep))
+    lowerer_emit_mut(lo,ir_copy(wealth,cap))
+    lowerer_emit_mut(lo,ir_label(keep))
+}
+
+fn ev_get(lo: &! Lowerer, data: i64, index: i64) -> i64 with Mut, Panic, Div, IO {
+    let off = lowerer_emit_i64_const_mut(lo,index)
+    let dst = lowerer_fresh_reg_mut(lo)
+    lowerer_emit_mut(lo,ir_index_get(dst,data,off))
+    dst
+}
+
+fn ev_set(lo: &! Lowerer, data: i64, index: i64, value: i64) with Mut, Panic, Div, IO {
+    let off = lowerer_emit_i64_const_mut(lo,index)
+    lowerer_emit_mut(lo,ir_index_set(data,off,value))
+}
+
+fn loop_check(lo: &! Lowerer, actual: i64, expected: i64, code: i64, result: i64, done: i64) with Mut, Panic, Div, IO {
+    let error = lowerer_emit_i64_const_mut(lo,0-code)
+    let mismatch = worker_binary(lo,actual,BinaryOp::OpNe,expected)
+    lowerer_emit_mut(lo,ir_copy(result,error))
+    lowerer_emit_mut(lo,ir_branch_true(mismatch,done))
+}
+
 fn lower_worker_spawn(lo: &! Lowerer, expr: &Expr) -> i64 with Mut, Panic, Div, Alloc, IO {
     if !LOWER_LINUX_WORKERS {
         print("error: process workers require the native x86-64 Linux target\n")
@@ -28520,7 +28556,8 @@ impl Lowerer {
             if dname.len == 0 {
                 return (lo.fo_clear_expr_sens(), -1)
             }
-            let exp_affine = ir_name_eq_lit(dname, "exp") && lo.fo_hess_is_clear()
+            // An untracked Hessian cannot certify an affine exponent.
+            let exp_affine = lo.so_enabled && ir_name_eq_lit(dname, "exp") && lo.fo_hess_is_clear()
             // SIO-146: same re-lowering hazard as kind 8 (exp(BinOp) evaluated
             // its argument twice). Bail when arg0 is not relower-safe.
             if !lower_expr_list_relower_safe(args) {
@@ -32554,6 +32591,13 @@ impl Lowerer {
     }
 
     fn lower_expr_variance_ref(self, e: &Expr) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
+        if e.kind == ExprKind::ExprCall || e.kind == ExprKind::ExprMethodCall {
+            return self.lower_math_alias_ref(e, true)
+        }
+        self.lower_expr_variance_core_ref(e)
+    }
+
+    fn lower_expr_variance_core_ref(self, e: &Expr) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
         // ADR-032 decision 22 (spec 2): a function in which no expression can carry
         // a source (us_fn_may_source, decided from the AST before lowering) has
         // variance zero everywhere. No shadow is emitted for it.
@@ -41952,6 +41996,10 @@ impl Lowerer {
                     // `let s = a.add(&b)`: bind s to the method's return struct so
                     // `s.get()` mangles to Type_get (Root 2 chain residual).
                     let recv_type = lo.lower_method_recv_type(&(*expr_box).left)
+                    if ir_name_eq_lit(recv_type, "Seq") && ir_name_eq_lit((*expr_box).name, "len") {
+                        lo = lo.bind_local_struct_type(s.name, make_name("Knowledge"), false)
+                        lowerer_bind_kn_value_float_mut(&! lo, s.name, 0)
+                    }
                     let call_name = if recv_type.len > 0 {
                         ir_mangle_method_name(recv_type, (*expr_box).name)
                     } else {
@@ -42643,10 +42691,12 @@ impl Lowerer {
                         lo = pair_idx.0
                         let idx_reg = pair_idx.1
                         if target_base_is_seq {
+                            let data = lo.seq_storage(base_reg)
+                            lo = data.0
                             let call_name_seq_set = make_name("__sounio_seq_set")
                             let fn_id_seq_set = lowerer_find_or_add_fn_id_mut(&! lo, call_name_seq_set)
                             let call_args_seq_set: Option<Box<IrRegList>> = Some(Box::new(ir_reg_list_cons(
-                                base_reg,
+                                data.1,
                                 Some(Box::new(ir_reg_list_cons(
                                     idx_reg,
                                     Some(Box::new(ir_reg_list_single(rhs))),
@@ -47970,6 +48020,7 @@ impl Lowerer {
             || name_eq_lit(callee_name, "print_char")
             || name_eq_lit(callee_name, "println")
             || name_eq_lit(callee_name, "syscall6")
+            || name_eq_lit(callee_name, "seq_push_uncertain")
             || name_eq_lit(callee_name, "seq_push")
             || name_eq_lit(callee_name, "seq_get")
             || name_eq_lit(callee_name, "seq_set")
@@ -48148,7 +48199,9 @@ impl Lowerer {
             //   anything else          → print        (strlen+write, safe fallback for strings)
             // print_str treats its argument as a char*; routing a numeric value to it
             // causes a SIGSEGV. The scalar_kind table tracks annotated i64/f64 locals.
-            let pl_print_name = self.println_dispatch_name(&e.args)
+            // The common println epilogue already writes a newline.
+            let payload = self.println_dispatch_name(&e.args)
+            let pl_print_name = if ir_name_eq_lit(payload, "println_f128") { make_name("print_f128") } else { payload }
             var lo_pl = self
             let fn_id_print = lowerer_find_or_add_fn_id_mut(&! lo_pl, pl_print_name)
             let pair_args_pl: LowerExprArgsResult = lo_pl.lower_expr_args_ref(&e.args)
@@ -48210,6 +48263,22 @@ impl Lowerer {
             let lo_call_sys = lo_dst_sys.emit(ir_call(dst_sys, fn_id_sys, callee_name, args_sys, argc_sys))
             return (lo_call_sys, dst_sys)
         }
+        if name_eq_lit(callee_name, "seq_push_uncertain") {
+            let measured = match e.args {
+                Some(a) => self.seq_stores_knowledge(&(*a).head),
+                None => false,
+            }
+            let params = self.lower_expr_args_raw_ref(&e.args)
+            if params.count == 4 {
+                match params.regs.tail {
+                    Some(tail) => return params.lowerer.lower_uncertain_push(params.regs.head, *tail, measured),
+                    None => {}
+                }
+            }
+            var invalid = params.lowerer
+            lowerer_mark_hard_error(&! invalid)
+            return (invalid, IR_INVALID_REG)
+        }
         if name_eq_lit(callee_name, "seq_push")
             || name_eq_lit(callee_name, "seq_get")
             || name_eq_lit(callee_name, "seq_set") {
@@ -48229,8 +48298,9 @@ impl Lowerer {
             var lo_seq_call = self
             let fn_id_seq_call = lowerer_find_or_add_fn_id_mut(&! lo_seq_call, builtin_seq_name)
             let pair_args_seq_call: LowerExprArgsResult = lo_seq_call.lower_expr_args_raw_ref(&e.args)
-            let lo_args_seq_call = pair_args_seq_call.lowerer
-            let args_seq_call: Option<Box<IrRegList>> = Some(Box::new(pair_args_seq_call.regs))
+            let data = pair_args_seq_call.lowerer.seq_storage(pair_args_seq_call.regs.head)
+            let lo_args_seq_call = data.0
+            let args_seq_call: Option<Box<IrRegList>> = Some(Box::new(ir_reg_list_cons(data.1, pair_args_seq_call.regs.tail)))
             let pair_dst_seq_call = lo_args_seq_call.fresh_reg()
             let lo_dst_seq_call = pair_dst_seq_call.0
             let dst_seq_call = pair_dst_seq_call.1
@@ -48252,10 +48322,11 @@ impl Lowerer {
                 return (lo_bad_seq_count, IR_INVALID_REG)
             }
             let pair_seq_count_base = self.lower_expr_args_first(&e.args)
-            let pair_seq_count_dst = pair_seq_count_base.0.fresh_reg()
+            let data = pair_seq_count_base.0.seq_storage(pair_seq_count_base.1)
+            let pair_seq_count_dst = data.0.fresh_reg()
             let lo_seq_count = pair_seq_count_dst.0
             let dst_seq_count = pair_seq_count_dst.1
-            return (lo_seq_count.emit(ir_array_len(dst_seq_count, pair_seq_count_base.1)), dst_seq_count)
+            return (lo_seq_count.emit(ir_array_len(dst_seq_count, data.1)), dst_seq_count)
         }
         if name_eq_lit(callee_name, "seq_len") {
             if count_expr_list_ref(&e.args) != 1 {
@@ -48276,7 +48347,14 @@ impl Lowerer {
                     // A zero-sized tag is classified as an unboxed small value
                     // by native-v2, which cannot preserve Seq identity on grow.
                     lo_seq = lo_seq.emit(ir_alloc_array(dst_seq, lo_seq.aggregate_storage_bytes(4), 0))
-                    return (lo_seq, dst_seq)
+                    let wrapper = lowerer_fresh_reg_mut(&! lo_seq)
+                    lo_seq = lo_seq.emit(ir_alloc(wrapper, 0))
+                    lo_seq = lo_seq.emit(ir_field_set(wrapper, 0, dst_seq, make_name("storage")))
+                    let zero = lo_seq.emit_f64_const(0.0)
+                    let one = zero.0.emit_f64_const(1.0)
+                    lo_seq = one.0.emit(ir_field_set(wrapper, 1, zero.1, make_name("variance")))
+                    lo_seq = lo_seq.emit(ir_field_set(wrapper, 2, one.1, make_name("confidence")))
+                    return (lo_seq, wrapper)
                 }
                 Some(_) => {
                     var lo_bad_seq = self
@@ -50216,8 +50294,202 @@ impl Lowerer {
         lo
     }
 
+    fn lower_study_stream(self, path_reg: i64, expected: i64, status: i64, invalid: i64, stream: &! PrefixStream) -> Lowerer with Mut, Panic, Div, Alloc, IO {
+        var lo = self
+        let zero = lowerer_emit_i64_const_mut(&!lo,0)
+        let seven = lowerer_emit_i64_const_mut(&!lo,7)
+        let size = lo.emit_runtime_call1(make_name("file_size"),path_reg)
+        lo = size.0
+        let empty = worker_binary(&!lo,size.1,BinaryOp::OpLe,zero)
+        loop_check(&!lo,empty,zero,2,status,invalid)
+        let maxlen = lowerer_emit_i64_const_mut(&!lo,20005)
+        let big = worker_binary(&!lo,size.1,BinaryOp::OpGt,maxlen)
+        loop_check(&!lo,big,zero,3,status,invalid)
+        let short = worker_binary(&!lo,size.1,BinaryOp::OpLt,seven)
+        loop_check(&!lo,short,zero,3,status,invalid)
+        // Read at most one byte past the largest valid input. The buffer
+        // belongs to the prefix, including on malformed input or early EOF.
+        let file = (*stream).values[1]
+        let read = lo.emit_runtime_call2(make_name("$prefix_read"),path_reg,file)
+        lo = read.0
+        loop_check(&!lo,read.1,size.1,3,status,invalid)
+        let length = lo.emit_runtime_call1(make_name("str_len"),file)
+        lo = length.0
+        loop_check(&!lo,length.1,size.1,3,status,invalid)
+        let ascii = lowerer_emit_i64_const_mut(&!lo,48)
+        let ten = lowerer_emit_i64_const_mut(&!lo,10)
+        var stream_id = zero
+        var i: usize = 0
+        while i < 7 {
+            let offset = lowerer_emit_i64_const_mut(&!lo,i as i64)
+            let byte = lo.emit_runtime_call2(make_name("str_char_at"),file,offset)
+            lo = byte.0
+            let digit = worker_binary(&!lo,byte.1,BinaryOp::OpSub,ascii)
+            let low = worker_binary(&!lo,digit,BinaryOp::OpLt,zero)
+            let high = worker_binary(&!lo,digit,BinaryOp::OpGe,ten)
+            loop_check(&!lo,low,zero,3,status,invalid)
+            loop_check(&!lo,high,zero,3,status,invalid)
+            let tens = worker_binary(&!lo,stream_id,BinaryOp::OpMul,ten)
+            stream_id = worker_binary(&!lo,tens,BinaryOp::OpAdd,digit)
+            i = i+1
+        }
+        loop_check(&!lo,stream_id,expected,4,status,invalid)
+        (*stream).values[0] = size.1
+        lo
+    }
+
+    // LXIX. A filtration is an immutable receipt prefix plus the private
+    // stream, its size, the null and the last observed bit. A reveal seals
+    // the stake and computes a hidden successor, exposed only by advance.
+    fn lower_filtration(self, e: &Expr, kind: i64) -> (Lowerer,i64) with Mut, Panic, Div, Alloc, IO {
+        var lo = self
+        var args: [i64; 4] = [0; 4]
+        let arity = if kind == 250 || kind == 239 { 4 } else if kind == 251 || kind == 254 { 2 } else if kind == 255 { 3 } else { 1 }
+        var i: i64 = 0
+        while i < arity {
+            let a = lo.fo_lower_nth_arg_value(&e.args,i)
+            lo = a.0
+            args[i as usize] = a.1
+            i = i+1
+        }
+        if kind == 239 {
+            let plan = lowerer_fresh_reg_mut(&!lo)
+            lowerer_emit_mut(&!lo,ir_alloc_array(plan,32,4))
+            i = 0
+            while i < 4 {
+                ev_set(&!lo,plan,i,args[i as usize])
+                i = i+1
+            }
+            return (lo,plan)
+        }
+        let h = args[0]
+        if kind >= 244 && kind <= 246 {
+            let field = ev_get(&!lo,h,kind-244)
+            return (lo,field)
+        }
+        if kind == 263 {
+            let bit = ev_get(&!lo,h,8)
+            return (lo,bit)
+        }
+        if kind == 255 { return (lo,args[2]) }
+        if kind == 257 {
+            let storage = ev_get(&!lo,h,6)
+            let drop_buf = lo.emit_runtime_call1(make_name("heap_free"),storage)
+            lo = drop_buf.0
+            return (lo,h)
+        }
+        if kind == 258 { return (lo,h) }
+        if kind >= 259 {
+            let proj = ev_get(&!lo,h,if kind == 261 { 0 } else { kind-258 })
+            return (lo,proj)
+        }
+        let zero = lowerer_emit_i64_const_mut(&!lo,0)
+        let one = lowerer_emit_i64_const_mut(&!lo,1)
+        let unit = lowerer_emit_i64_const_mut(&!lo,1000)
+        let scale = lowerer_emit_i64_const_mut(&!lo,1000000)
+        let finish = lowerer_fresh_label_mut(&!lo)
+        let invalid = lowerer_fresh_label_mut(&!lo)
+        if kind == 250 {
+            let data = lowerer_fresh_reg_mut(&!lo)
+            lowerer_emit_mut(&!lo,ir_alloc_array(data,72,9))
+            i = 0
+            while i < 9 {
+                ev_set(&!lo,data,i,zero)
+                i = i+1
+            }
+            let status = lowerer_fresh_reg_mut(&!lo)
+            var buf = PrefixStream { values: [0; 7] }
+            let capacity = lowerer_emit_i64_const_mut(&!lo,20007)
+            let storage = lo.emit_runtime_call1(make_name("heap_alloc"),capacity)
+            lo = storage.0
+            buf.values[1] = storage.1
+            ev_set(&!lo,data,6,storage.1)
+            let missing = worker_binary(&!lo,storage.1,BinaryOp::OpEq,zero)
+            loop_check(&!lo,missing,zero,2,status,invalid)
+            lo = lo.lower_study_stream(args[3],args[2],status,invalid,&!buf)
+            ev_set(&!lo,data,3,args[1])
+            ev_set(&!lo,data,4,scale)
+            ev_set(&!lo,data,5,buf.values[0])
+            ev_set(&!lo,data,7,h)
+            lowerer_emit_mut(&!lo,ir_jump(finish))
+            lowerer_emit_mut(&!lo,ir_label(invalid))
+            ev_set(&!lo,data,0,status)
+            lowerer_emit_mut(&!lo,ir_label(finish))
+            return (lo,data)
+        }
+        let used = ev_get(&!lo,h,1)
+        let hits = ev_get(&!lo,h,2)
+        if kind == 251 {
+            let prev = ev_get(&!lo,h,8)
+            let three = lowerer_emit_i64_const_mut(&!lo,3)
+            let idx = worker_binary(&!lo,three,BinaryOp::OpSub,prev)
+            lowerer_emit_mut(&!lo,ir_branch_true(used,finish))
+            lowerer_emit_mut(&!lo,ir_copy(idx,one))
+            lowerer_emit_mut(&!lo,ir_label(finish))
+            let bet = lowerer_fresh_reg_mut(&!lo)
+            lowerer_emit_mut(&!lo,ir_index_get(bet,args[1],idx))
+            return (lo,bet)
+        }
+        let data = lowerer_fresh_reg_mut(&!lo)
+        lowerer_emit_mut(&!lo,ir_alloc_array(data,72,9))
+        var cfg: [i64; 9] = [0; 9]
+        i = 0
+        while i < 9 {
+            cfg[i as usize] = ev_get(&!lo,h,i)
+            ev_set(&!lo,data,i,cfg[i as usize])
+            i = i+1
+        }
+        lowerer_emit_mut(&!lo,ir_branch_true(cfg[0],finish))
+        let seven = lowerer_emit_i64_const_mut(&!lo,7)
+        let pos = worker_binary(&!lo,used,BinaryOp::OpAdd,seven)
+        let eof = worker_binary(&!lo,pos,BinaryOp::OpGe,cfg[5])
+        lowerer_emit_mut(&!lo,ir_branch_true(eof,finish))
+        let ch = lo.emit_runtime_call2(make_name("str_char_at"),cfg[6],pos)
+        lo = ch.0
+        let ascii = lowerer_emit_i64_const_mut(&!lo,48)
+        let bit = worker_binary(&!lo,ch.1,BinaryOp::OpSub,ascii)
+        let low = worker_binary(&!lo,bit,BinaryOp::OpLt,zero)
+        let high = worker_binary(&!lo,bit,BinaryOp::OpGt,one)
+        lowerer_emit_mut(&!lo,ir_branch_true(low,invalid))
+        lowerer_emit_mut(&!lo,ir_branch_true(high,invalid))
+        let count = worker_binary(&!lo,used,BinaryOp::OpAdd,one)
+        let successes = worker_binary(&!lo,hits,BinaryOp::OpAdd,bit)
+        let outcome = worker_binary(&!lo,bit,BinaryOp::OpMul,unit)
+        let delta = worker_binary(&!lo,outcome,BinaryOp::OpSub,cfg[7])
+        let cap = lowerer_emit_i64_const_mut(&!lo,1000000000000)
+        ev_update(&!lo,cfg[4],args[1],delta,scale,cap)
+        let test = worker_binary(&!lo,cfg[4],BinaryOp::OpMul,cfg[3])
+        let crossed = worker_binary(&!lo,test,BinaryOp::OpGe,cap)
+        ev_set(&!lo,data,0,crossed)
+        ev_set(&!lo,data,1,count)
+        ev_set(&!lo,data,2,successes)
+        ev_set(&!lo,data,4,cfg[4])
+        ev_set(&!lo,data,8,bit)
+        lowerer_emit_mut(&!lo,ir_jump(finish))
+        lowerer_emit_mut(&!lo,ir_label(invalid))
+        let bad = lowerer_emit_i64_const_mut(&!lo,0-3)
+        ev_set(&!lo,data,0,bad)
+        i = 1
+        while i < 9 {
+            if i != 6 { ev_set(&!lo,data,i,zero) }
+            i = i+1
+        }
+        lowerer_emit_mut(&!lo,ir_label(finish))
+        (lo,data)
+    }
+
     fn lower_call_expr_ref(self, e: &Expr) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
         var lo = self
+        match (*e).left {
+            Some(pf) => {
+                if ir_name_eq_lit((*pf).op_name,"$checked_precision") { return lo.emit_i64_const((*pf).int_val) }
+                if ir_name_eq_lit((*pf).op_name,"$checked_prefix") {
+                    if (*pf).int_val == 265 || (*pf).int_val == 266 { return lo.fo_lower_nth_arg_value(&e.args,1) }
+                    return lo.lower_filtration(e,(*pf).int_val)
+                }
+            }
+            None => {}
+        }
         let d22_mark = lo.d22_callee_mark(e)
         if d22_mark > 0 {
             match (*e).args {
@@ -51586,11 +51858,12 @@ impl Lowerer {
         let lo2 = pair_i.0
         let idx = pair_i.1
         if base_is_seq {
-            var lo_seq_get = lo2
+            let data = lo2.seq_storage(base)
+            var lo_seq_get = data.0
             let call_name_seq_get = make_name("__sounio_seq_get")
             let fn_id_seq_get = lowerer_find_or_add_fn_id_mut(&! lo_seq_get, call_name_seq_get)
             let call_args_seq_get: Option<Box<IrRegList>> = Some(Box::new(ir_reg_list_cons(
-                base,
+                data.1,
                 Some(Box::new(ir_reg_list_single(idx))),
             )))
             let pair_d_seq_get = lo_seq_get.fresh_reg()
@@ -52535,11 +52808,64 @@ impl Lowerer {
         }
     }
 
+    // Keep length metadata beside the backing array handle. Capacity growth
+    // retargets the handle, so aliases and references see every update.
+    fn seq_storage(self, seq: i64) -> (Lowerer, i64) with Mut, Panic, Div, IO {
+        let data = self.fresh_reg()
+        (data.0.emit(ir_field_get(data.1, seq, 0, make_name("storage"))), data.1)
+    }
+
+    // Only Knowledge elements own per-item uncertainty. Other elements
+    // retain their ordinary push representation, including struct pointers.
+    fn seq_stores_knowledge(self, receiver: &Expr) -> bool with Mut, Panic, Div, Alloc {
+        if (*receiver).kind == ExprKind::ExprFieldAccess {
+            return ir_name_eq_lit(self.field_array_elem_type_name_for_base_ref(&(*receiver).left, (*receiver).name), "Knowledge")
+        }
+        ir_name_eq_lit(self.lookup_local_index_elem_struct_type((*receiver).name), "Knowledge")
+    }
+
+    fn lower_uncertain_push(self, seq: i64, args: IrRegList, measured: bool) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
+        var lo = self
+        let value = args.head
+        let confidence = match args.tail { Some(a) => (*a).head, None => IR_INVALID_REG }
+        let variance = match args.tail {
+            Some(a) => match (*a).tail { Some(b) => (*b).head, None => IR_INVALID_REG },
+            None => IR_INVALID_REG,
+        }
+        if confidence < 0 || variance < 0 {
+            lowerer_mark_hard_error(&! lo)
+            return (lo, IR_INVALID_REG)
+        }
+        var item = value
+        if measured {
+            item = lowerer_fresh_reg_mut(&! lo)
+            lo = lo.emit(ir_alloc(item, 0))
+            lo = lo.emit(ir_field_set(item, 0, value, make_name("value")))
+            lo = lo.emit(ir_field_set(item, 1, variance, make_name("variance")))
+            lo = lo.emit(ir_field_set(item, 2, confidence, make_name("confidence")))
+        }
+        let data = lo.seq_storage(seq)
+        let pushed = data.0.emit_runtime_call2(make_name("__sounio_seq_push"), data.1, item)
+        let v = pushed.0.kn_fget(seq, 1, make_name("variance"))
+        let sum = v.0.kn_fop(v.1, BinaryOp::OpAdd, variance)
+        lo = sum.0.emit(ir_field_set(seq, 1, sum.1, make_name("variance")))
+        let old = lo.kn_fget(seq, 2, make_name("confidence"))
+        lo = old.0
+        let lower = lowerer_fresh_reg_mut(&! lo)
+        let done = lowerer_fresh_label_mut(&! lo)
+        lo = lo.emit(ir_binop_typed(lower, confidence, BinaryOp::OpLt, old.1, true, true))
+        lo = lo.emit(ir_branch_false(lower, done))
+        lo = lo.emit(ir_field_set(seq, 2, confidence, make_name("confidence")))
+        lo = lo.emit(ir_label(done))
+        (lo, pushed.1)
+    }
+
     fn lower_seq_len_knowledge_from_base(self, base_reg: i64) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
-        let pair_len = self.fresh_reg()
+        let storage = self.seq_storage(base_reg)
+        let pair_len = storage.0.fresh_reg()
         var lo = pair_len.0
         let len_reg = pair_len.1
-        lo = lo.emit(ir_array_len(len_reg, base_reg))
+        lo = lo.emit(ir_array_len(len_reg, storage.1))
 
         let pair_dst = lo.fresh_reg()
         lo = pair_dst.0
@@ -52550,13 +52876,13 @@ impl Lowerer {
         let pair_variance = lo.fresh_reg()
         lo = pair_variance.0
         let variance_reg = pair_variance.1
-        lo = lo.emit(ir_load_float(variance_reg, 0.0))
+        lo = lo.emit(ir_field_get(variance_reg, base_reg, 1, make_name("variance")))
         lo = lo.emit(ir_field_set(dst, 1, variance_reg, make_name("variance")))
 
         let pair_confidence = lo.fresh_reg()
         lo = pair_confidence.0
         let confidence_reg = pair_confidence.1
-        lo = lo.emit(ir_load_float(confidence_reg, 1.0))
+        lo = lo.emit(ir_field_get(confidence_reg, base_reg, 2, make_name("confidence")))
         lo = lo.emit(ir_field_set(dst, 2, confidence_reg, make_name("confidence")))
         lo = lo.bind_variance_for_base_reg(dst, variance_reg)
         (lo, dst)
@@ -53024,10 +53350,11 @@ impl Lowerer {
                         if ir_name_eq_lit(e.name, "len") {
                             return lo_seq.lower_seq_len_knowledge_from_base(base_reg_seq)
                         }
-                        let pair_d_seq = lo_seq.fresh_reg()
+                        let data = lo_seq.seq_storage(base_reg_seq)
+                        let pair_d_seq = data.0.fresh_reg()
                         lo_seq = pair_d_seq.0
                         let dst_seq = pair_d_seq.1
-                        return (lo_seq.emit(ir_array_len(dst_seq, base_reg_seq)), dst_seq)
+                        return (lo_seq.emit(ir_array_len(dst_seq, data.1)), dst_seq)
                     }
                     Some(_) => {
                         var lo_bad_seq_m = self
@@ -53036,10 +53363,23 @@ impl Lowerer {
                     }
                 }
             }
+            if ir_name_eq_lit(e.name, "push_uncertain") {
+                let measured = match e.left {
+                    Some(r) => self.seq_stores_knowledge(&(*r)),
+                    None => false,
+                }
+                let base = self.lower_seq_recv_base_ref(&e.left)
+                let params = base.0.lower_expr_args_raw_ref(&e.args)
+                if params.count == 3 { return params.lowerer.lower_uncertain_push(base.1, params.regs, measured) }
+                var invalid = params.lowerer
+                lowerer_mark_hard_error(&! invalid)
+                return (invalid, IR_INVALID_REG)
+            }
             if ir_name_eq_lit(e.name, "push") {
                 let pair_b_seq_push = self.lower_seq_recv_base_ref(&e.left)
-                var lo_seq_push = pair_b_seq_push.0
-                let base_reg_seq_push = pair_b_seq_push.1
+                let data = pair_b_seq_push.0.seq_storage(pair_b_seq_push.1)
+                var lo_seq_push = data.0
+                let base_reg_seq_push = data.1
                 let pair_args_seq_push: LowerExprArgsResult = lo_seq_push.lower_expr_args_raw_ref(&e.args)
                 lo_seq_push = pair_args_seq_push.lowerer
                 if pair_args_seq_push.count != 1 {
@@ -53059,8 +53399,9 @@ impl Lowerer {
             }
             if ir_name_eq_lit(e.name, "get") || ir_name_eq_lit(e.name, "set") {
                 let pair_b_seq_access = self.lower_seq_recv_base_ref(&e.left)
-                var lo_seq_access = pair_b_seq_access.0
-                let base_reg_seq_access = pair_b_seq_access.1
+                let data = pair_b_seq_access.0.seq_storage(pair_b_seq_access.1)
+                var lo_seq_access = data.0
+                let base_reg_seq_access = data.1
                 let pair_args_seq_access: LowerExprArgsResult = lo_seq_access.lower_expr_args_raw_ref(&e.args)
                 lo_seq_access = pair_args_seq_access.lowerer
                 let is_seq_get = ir_name_eq_lit(e.name, "get")
@@ -54731,6 +55072,58 @@ impl Lowerer {
         (lo.emit(ir_load_imm(reg, e.int_val)), reg)
     }
 
+    // Resolve aliases before the variance pass so methods and free calls
+    // share both the value and sensitivity lowering, with a single evaluation.
+    fn normalize_math_receiver_ref(self, e: &Expr, depth: i64) -> Expr with Mut, Panic, Div, Alloc, IO {
+        if (*e).kind == ExprKind::ExprMethodCall && count_expr_list_ref(&e.args) == 0
+            && (ir_name_eq_lit(e.name, "ln") || lower_name_is_pure_math_builtin(e.name))
+            && !ir_name_eq_lit(e.name, "atan2") && !ir_name_eq_lit(e.name, "pow")
+            && self.lower_method_call_fn_id_ref(e) < 0 {
+            match e.left {
+                Some(receiver) => {
+                    let nm = if ir_name_eq_lit(e.name, "ln") { make_name("log") } else { e.name }
+                    var call = lower_ident_expr_for_name(nm, e.span)
+                    call.kind = ExprKind::ExprCall
+                    call.left = Some(Box::new(lower_ident_expr_for_name(nm, e.span)))
+                    var arg = *receiver
+                    if arg.kind == ExprKind::ExprMethodCall && depth < 128 {
+                        arg = self.normalize_math_receiver_ref(&(*receiver), depth + 1)
+                    }
+                    call.args = Some(Box::new(ExprList { label: empty_name(), head: arg, tail: None }))
+                    return call
+                }
+                None => {}
+            }
+        }
+        *e
+    }
+
+    fn lower_math_alias_ref(self, e: &Expr, variance: bool) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
+        if (*e).kind == ExprKind::ExprMethodCall {
+            let call = self.normalize_math_receiver_ref(e, 0)
+            if call.kind == ExprKind::ExprCall {
+                if variance { return self.lower_call_expr_variance_ref(&call) }
+                return self.lower_expr_inner_ref(&call)
+            }
+        }
+        if (*e).kind == ExprKind::ExprCall {
+            match e.left {
+                Some(fn_expr) => {
+                    if (*fn_expr).kind == ExprKind::ExprIdent && ir_name_eq_lit((*fn_expr).name, "ln")
+                        && self.lookup_local((*fn_expr).name) < 0 && lowerer_lookup_fn_id_by_name_ref(&self, (*fn_expr).name) < 0 {
+                        var ln_call = *e
+                        ln_call.left = Some(Box::new(lower_ident_expr_for_name(make_name("log"), e.span)))
+                        if variance { return self.lower_call_expr_variance_ref(&ln_call) }
+                        return self.lower_expr_inner_ref(&ln_call)
+                    }
+                }
+                None => {}
+            }
+        }
+        if variance { return self.lower_expr_variance_core_ref(e) }
+        self.lower_expr_inner_ref(e)
+    }
+
     fn lower_expr_ref(self, e: &Expr) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
         // SIO-573: depth guard, see LOWER_EXPR_DEPTH. Every nested expression
         // passes through here exactly once per level, so this single choke
@@ -54751,7 +55144,7 @@ impl Lowerer {
             lowerer_mark_hard_error(&! lo_deep)
             return (lo_deep, 0)
         }
-        let pair = self.lower_expr_inner_ref(e)
+        let pair = if e.kind == ExprKind::ExprCall || e.kind == ExprKind::ExprMethodCall { self.lower_math_alias_ref(e, false) } else { self.lower_expr_inner_ref(e) }
         LOWER_EXPR_DEPTH = LOWER_EXPR_DEPTH - 1
         pair
     }

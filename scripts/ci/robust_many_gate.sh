@@ -14,8 +14,9 @@ export SOUNIO_STDLIB_PATH="$PWD/stdlib" LC_ALL=C LEAN_PATH="$tmp"
 lean4() { (cd formal && "${LEAN_BIN:-lean}" "$@"); }
 version=$(sed 's/.*:v//' formal/lean-toolchain)
 lean4 --version
+bash scripts/ci/filtration_prefix_gate.sh --proof
 "$SOUC_BIN" --version
-sha256sum self-hosted/check/robust_precision.sio formal/RobustMany.lean tests/compiler/robust_many/*.sio
+sha256sum self-hosted/check/robust_precision.sio formal/RobustMany.lean formal/RobustBox.lean tests/compiler/robust_many/*.sio
 [[ $(lean4 --version) == "Lean (version $version,"* ]]
 lean4 -DwarningAsError=true -o "$tmp/RobustMany.olean" RobustMany.lean | tee "$tmp/audit"
 require_nonempty_file "$tmp/audit"
@@ -24,6 +25,14 @@ if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/audit"; then exit 1; fi
 printf 'import RobustMany\n#eval RobustMany.table "%s"\n' "$tmp" >"$tmp/Table.lean"
 lean4 "$tmp/Table.lean"
 require_nonempty_file "$tmp/cases"
+bash scripts/ci/temporal_precision_gate.sh --oracle "$tmp"
+lean4 -DwarningAsError=true -o "$tmp/RobustBox.olean" RobustBox.lean | tee "$tmp/box-audit"
+[[ $(count_matches "^'RobustBox\." "$tmp/box-audit") == 13 ]]
+if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/box-audit"; then exit 1; fi
+mkdir "$tmp/boxes"
+printf 'import RobustBox\n#eval RobustBox.table "%s/boxes"\n' "$tmp" >"$tmp/Box.lean"
+lean4 "$tmp/Box.lean"
+bash scripts/ci/temporal_precision_gate.sh --box --oracle "$tmp/boxes"
 [[ $(wc -l <"$tmp/cases") == 36 ]]
 src=tests/compiler/robust_many
 cp self-hosted/check/robust_precision.sio "$tmp/"
@@ -72,19 +81,8 @@ if [[ ${ROBUST_ARM64:-0} == 1 ]]; then
 fi
 echo 'ROBUST_MANY_KERNEL_OK plans=36 fields=9 controls=2 dimensions=3,4,17,33'
 if [[ $# == 1 ]]; then
-    "$SOUC_BIN" build "$src/temporal_robust_many.sio" -o "$tmp/native"
-    (cd "$tmp"
-     while read -r path; do
-         printf '%s' "$path" >bits.dat
-         timeout 20 ./native </dev/null
-     done <paths >observed
-     [[ $(wc -l <observed) == 4 ]]
-     diff -u case0.expected observed)
-    cp "$src/temporal_lineage_ops.sio" "$tmp/"
-    sed 's/RhoP250/RhoN501/g' "$src/temporal_robust_many.sio" >"$tmp/invalid.sio"
-    rc=0
-    "$SOUC_BIN" build "$tmp/invalid.sio" -o "$tmp/bad" >"$tmp/negative" 2>&1 || rc=$?
-    [[ $rc == 1 && ! -e "$tmp/bad" ]]
-    grep -Fq 'error[E450]' "$tmp/negative"
-    echo 'ROBUST_MANY_LANGUAGE_OK histories=4 rejected=E450'
+    bash scripts/ci/filtration_prefix_gate.sh
+    bash scripts/ci/temporal_precision_gate.sh
+    bash scripts/ci/temporal_precision_gate.sh --box
+    echo 'ROBUST_MANY_LANGUAGE_OK histories=144 rejected=E450'
 fi

@@ -32,13 +32,50 @@ if ! command -v python3 >/dev/null 2>&1; then
   exit 2
 fi
 
-expected_header=$'id\tmode\tsource\texpected_exit\tstdout_contains\tstderr_contains\tclaim_id'
-actual_header="$(head -n 1 "$MANIFEST")"
-actual_header="${actual_header%$'\r'}"
-if [[ "$actual_header" != "$expected_header" ]]; then
-  echo "Conformance manifest header mismatch." >&2
-  echo "expected: $expected_header" >&2
-  echo "actual:   $actual_header" >&2
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+if ! python3 - "$MANIFEST" "$work" >"$work/cases.tsv" <<'PY'
+import json
+from pathlib import Path
+import re
+import sys
+
+manifest, work = map(Path, sys.argv[1:])
+required = json.loads(Path("tests/conformance/required.v1.json").read_text())
+header = "id mode source expected_exit stdout_contains stderr_contains claim_id".split()
+seen = set()
+with manifest.open(encoding="utf-8") as rows:
+    if rows.readline().rstrip("\n").split("\t") != header:
+        sys.exit("Conformance manifest header mismatch")
+    for line in rows:
+        if not line.strip() or line.startswith("#"):
+            continue
+        fields = line.rstrip("\n").split("\t")
+        if len(fields) != len(header) or not all(fields) or "\0" in line:
+            sys.exit(f"Malformed conformance row: {line!r}")
+        case, mode, source, expected, out, err, claim = fields
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", case) or case == "id":
+            sys.exit(f"Invalid case id: {case}")
+        if case in seen:
+            sys.exit(f"Duplicate case id: {case}")
+        seen.add(case)
+        rule = required.get(case, {})
+        if mode != rule.get("mode", mode):
+            sys.exit(f"Wrong mode for {case}")
+        diagnostic = rule.get("diagnostic", "-")
+        if diagnostic != "-" and (expected not in ("nonzero", "1") or out == "-"):
+            sys.exit(f"Invalid diagnostic expectation for {case}")
+        if case in required and diagnostic == "-" and expected not in ("zero", "0"):
+            sys.exit(f"Expected success for {case}")
+        if "stdout" in rule:
+            (work / f"{case}.expected").write_bytes(rule["stdout"].encode())
+        print(*fields, diagnostic, sep="\t")
+if not seen:
+    sys.exit("Empty conformance manifest")
+if missing := required.keys() - seen:
+    sys.exit("Missing required cases: " + ", ".join(sorted(missing)))
+PY
+then
   exit 2
 fi
 
@@ -103,6 +140,7 @@ run_case() {
   local stdout_contains="$5"
   local stderr_contains="$6"
   local claim_id="$7"
+  local diagnostic="$8"
 
   local source_path="$ROOT_DIR/$source"
   local stdout_log="$LOG_DIR/$id.stdout"
@@ -114,13 +152,6 @@ run_case() {
   local status="pass"
   local reason="ok"
   local -a command
-
-  if [[ ! "$id" =~ ^[A-Za-z0-9._-]+$ ]]; then
-    status="fail"
-    reason="invalid case id"
-    append_summary_row "$id" "$mode" "$source" "$expected_exit" "$actual_exit" "$status" "$reason" "$claim_id" "$stdout_rel" "$stderr_rel"
-    return
-  fi
 
   if [[ "$source" = /* || "$source" == *".."* || ! -f "$source_path" ]]; then
     status="fail"
@@ -151,7 +182,7 @@ run_case() {
   printf '\n' >>"$command_log"
 
   set +e
-  "${command[@]}" >"$stdout_log" 2>"$stderr_log"
+  SOUNIO_RUN_PROGRAM_STDOUT_ONLY=1 "${command[@]}" >"$stdout_log" 2>"$stderr_log"
   actual_exit=$?
   set -e
 
@@ -170,12 +201,30 @@ run_case() {
       ;;
   esac
 
-  if [[ "$exit_ok" -ne 1 ]]; then
+  if [[ "$exit_ok" -ne 1 || ( "$diagnostic" != "-" && "$actual_exit" != 1 ) ]]; then
     status="fail"
     reason="exit mismatch"
   fi
 
-  if [[ "$stdout_contains" != "-" && "$stdout_contains" != "" ]]; then
+  if [[ -f "$work/$id.expected" ]] && ! cmp -s "$work/$id.expected" "$stdout_log"; then
+    status="fail"
+    reason="exact stdout mismatch"
+  fi
+
+  if [[ "$diagnostic" != "-" ]]; then
+    # Match the message within the primary diagnostic, not a later error.
+    if ! EXPECTED="$stdout_contains" awk -v code="$diagnostic" '
+      /^error\[/ {
+        if (primary || index($0, "error[" code "] ") != 1) exit
+        primary = 1
+      }
+      primary && index($0, ENVIRON["EXPECTED"]) { found = 1 }
+      END { exit !found }
+    ' "$stdout_log"; then
+      status="fail"
+      reason="expected diagnostic $diagnostic missing or incorrect"
+    fi
+  elif [[ "$stdout_contains" != "-" && "$stdout_contains" != "" ]]; then
     if ! grep -Fq -- "$stdout_contains" "$stdout_log"; then
       status="fail"
       if [[ "$reason" == "ok" ]]; then
@@ -200,13 +249,10 @@ run_case() {
   append_summary_row "$id" "$mode" "$source" "$expected_exit" "$actual_exit" "$status" "$reason" "$claim_id" "$stdout_rel" "$stderr_rel"
 }
 
-while IFS=$'\t' read -r id mode source expected_exit stdout_contains stderr_contains claim_id || [[ -n "${id:-}" ]]; do
-  [[ -z "${id:-}" || "$id" =~ ^# ]] && continue
-  [[ "$id" == "id" ]] && continue
-
+while IFS=$'\t' read -r id mode source expected_exit stdout_contains stderr_contains claim_id diagnostic; do
   total=$((total + 1))
   before_failures="$failed"
-  run_case "$id" "$mode" "$source" "$expected_exit" "$stdout_contains" "$stderr_contains" "$claim_id"
+  run_case "$id" "$mode" "$source" "$expected_exit" "$stdout_contains" "$stderr_contains" "$claim_id" "$diagnostic"
   if tail -n 1 "$SUMMARY_TSV" | awk -F '\t' '{exit ($6 == "pass") ? 0 : 1}'; then
     passed=$((passed + 1))
   else
@@ -217,7 +263,7 @@ while IFS=$'\t' read -r id mode source expected_exit stdout_contains stderr_cont
   else
     echo "[conformance] PASS $id"
   fi
-done <"$MANIFEST"
+done <"$work/cases.tsv"
 
 cat >>"$RESULTS" <<EOF
 
