@@ -9,6 +9,33 @@
 // No reassociation of a sequential subtree is performed here.
 use epistemic::correlation::{CorrelatedValue, correlated_identity_complete, correlated_from_source, correlated_confidence, correlated_independent, correlated_uncertainty, correlated_variance, correlated_residual_variance, correlated_set_residual, get_source_id, get_source_sens, get_source_u, covariance, combine_correlated, try_combine_correlated}
 
+// Created reading IDs occupy a high, finite block. The raw external namespace
+// is its complement: every ID below the block (including zero and negatives)
+// and every ID at or above its exclusive limit is accepted verbatim. The base
+// is 2^62 + 1,000,000,000. Because 2^62 mod 2147483647 = 1, the base residue
+// is 1,000,000,001; the 2^30 created residues therefore end at 2,073,741,824,
+// still below 2,147,483,647 and far from ordinary external IDs 1, 10, and
+// 5172. This raw namespace
+// separation is independent of correction labels. ID 0 remains the
+// independent-source sentinel and is a valid external observation ID; legacy
+// fusion_observation still accepts every i64 exactly as before.
+pub let READING_CREATED_ID_BASE: i64 = 4611686019427387904
+pub let READING_CREATED_ID_COUNT: i64 = 1073741824
+pub let READING_CREATED_ID_LIMIT: i64 = 4611686020501129728
+var READING_NEXT_ID: i64 = READING_CREATED_ID_BASE
+
+pub struct ReadingIdAllocation { pub accepted: bool, pub id: i64, pub next: i64 }
+
+// Public pure allocation rule. It changes no module state. At exhaustion it
+// returns the same counter and never increments, wraps, or reuses an earlier
+// identity; it is not a counter setter.
+pub fn allocate_reading_id(counter: i64) -> ReadingIdAllocation {
+    if counter < READING_CREATED_ID_BASE || counter >= READING_CREATED_ID_LIMIT {
+        return ReadingIdAllocation { accepted: false, id: counter, next: counter }
+    }
+    ReadingIdAllocation { accepted: true, id: counter, next: counter + 1 }
+}
+
 pub struct FusionObservation {
     pub id: i64,
     pub weight: f64,
@@ -88,6 +115,27 @@ fn refusal(x: Fused, status: i64, a: i64, b: i64) -> Fused with Mut {
     out.offending_a = a
     out.offending_b = b
     out
+}
+
+// Allocate one identity for this dynamic evaluation. Copies of the returned
+// Fused carry the same observation ID. Exhaustion is sticky at the boundary:
+// do not increment, wrap, or reuse an earlier ID.
+pub fn reading(cv: CorrelatedValue) -> Fused with Mut {
+    let allocation = allocate_reading_id(READING_NEXT_ID)
+    if !allocation.accepted {
+        return refusal(fusion_observation(allocation.id, cv), 5, allocation.id, allocation.id)
+    }
+    READING_NEXT_ID = allocation.next
+    fusion_observation(allocation.id, cv)
+}
+
+// External IDs are preserved verbatim. An ID in the high created block is
+// refused explicitly rather than remapped; all other i64 values are accepted.
+pub fn fusion_observation_external(id: i64, cv: CorrelatedValue) -> Fused with Mut {
+    if id >= READING_CREATED_ID_BASE && id < READING_CREATED_ID_LIMIT {
+        return refusal(fusion_observation(id, cv), 5, id, id)
+    }
+    fusion_observation(id, cv)
 }
 
 fn observation_at(x: Fused, slot: i64) -> FusionObservation {
