@@ -1,0 +1,1 @@
+The new XOR examples train a small neural network in Sounio, compare linear uncertainty propagation with Monte Carlo sampling, and combine predictions with synthetic EL+ evidence. A Lean model and a cross-language check cover uncertainty preservation and abstention.
