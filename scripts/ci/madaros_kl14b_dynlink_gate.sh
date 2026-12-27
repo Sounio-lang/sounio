@@ -147,6 +147,27 @@ fn main() {}
 SIO
 expect_refusal "$WORKDIR/unsupported.sio" 'unsupported ABI in declared FFI binding unsupported'
 
+for args in 'x: i64, y: f64' 'x: f64, y: f64, z: f64' \
+    'a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64'; do
+  printf 'extern "C" from "libd04_custom.so" { fn bad(%s) -> i64 }\nfn main() {}\n' "$args" >"$WORKDIR/bad.sio"
+  expect_refusal "$WORKDIR/bad.sio" 'unsupported ABI in declared FFI binding bad'
+done
+
+cat >"$WORKDIR/unsupported_soir.sio" <<'SIO'
+extern "C" from "libm.so.6" { fn cbrt(x: f64) -> f64 }
+fn main() -> i32 with IO {
+    if cbrt(8.0) < 1.99 { return 1 }
+    0
+}
+SIO
+for mode in --ir-dump --ir-roundtrip; do
+  if "$RAW" "$mode" "$WORKDIR/unsupported_soir.sio" >"$WORKDIR/soir.log" 2>&1; then
+    echo "unexpected SOIR success for $mode" >&2
+    exit 1
+  fi
+  grep -Fq 'declared FFI library binding' "$WORKDIR/soir.log" || { cat "$WORKDIR/soir.log" >&2; exit 1; }
+done
+
 cat >"$WORKDIR/conflicting.sio" <<'SIO'
 extern "C" from "libd04_a.so" { fn d04_inc(x: i64) -> i64 }
 extern "C" from "libd04_b.so" { fn d04_inc(x: i64) -> i64 }
