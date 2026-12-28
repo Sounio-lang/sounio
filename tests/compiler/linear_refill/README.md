@@ -919,7 +919,7 @@ is verified by these theorems.
 Run the same two `const_history_gate.sh` commands for this extension.
 The first 77 cases now also probe the extracted production arithmetic
 helpers at signed overflow, division and remainder boundaries. There are
-49 further programs for named mutable references and assignments.
+64 further programs for named mutable references and assignments.
 
 ```sio
 fn set_three(dst:&!i64) with Mut { *dst = 3 }
@@ -951,10 +951,21 @@ multiplication, division, remainder and bitwise xor. It checks overflow
 and zero divisors before evaluating the host operation.
 
 The matrix in `formal/MutableFacts.lean` supplies 14 cases for both direct
-and indirect updates. Its seven theorems concern stores, distinct
+and indirect updates. Its 13 theorems concern stores, distinct
 declarations, shadowing, invalidation, recovery, signed range and zero
-divisors. The xor examples have nonnegative inputs. The model assumes
+divisors, reference chains, redirection and lexical lifetime. The xor examples have nonnegative inputs. The model assumes
 that a resolved reference identifies the right live declaration.
 There is no general points-to analysis for mutable references returned
-by opaque callees, dynamically retargeted references, aggregate fields
+by opaque callees, unresolved dynamic targets, aggregate fields
 or indexed storage. Unknown values can still require a runtime check.
+
+A named chain such as `**rr` follows one declaration link per dereference.
+Reassigning `r = &!second` or copying a named reference records the new
+destination. A sequential block can retain a target outside the block.
+A join keeps a definitive link only when the continuing paths agree.
+If the paths disagree, the checker loses that precise destination.
+For a named reference with a known destination, E091 rejects a change
+that would let the reference survive the destination's scope. This also
+covers a reference copied from a local that points into that scope.
+A temporary reference to a longer-lived local may still be copied out.
+The scope proof assumes that every active scope contributes its mark.

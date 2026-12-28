@@ -85,3 +85,74 @@ end MutableFacts
 #print axioms MutableFacts.recover
 #print axioms MutableFacts.fits
 #print axioms MutableFacts.zeroDivisor
+
+namespace MutableFacts
+abbrev Links := Nat → Option Nat
+
+def follow (edges : Links) (root : Nat) : Nat → Option Nat
+  | 0 => some root
+  | n+1 => (edges root).bind fun next => follow edges next n
+
+def redirect (edges : Links) (root to : Nat) : Links :=
+  fun i => if i = root then some to else edges i
+
+theorem redirected (edges : Links) (root to : Nat) :
+    follow (redirect edges root to) root 1 = some to := by
+  simp [follow, redirect]
+
+theorem double (edges : Links) (root mid dst : Nat)
+    (first : edges root = some mid) (second : edges mid = some dst) :
+    follow edges root 2 = some dst := by
+  simp [follow, first, second]
+
+theorem missing (edges : Links) (root n : Nat) (h : edges root = none) :
+    follow edges root (n+1) = none := by simp [follow, h]
+
+def exitLink (start : Nat) (a b : Option Nat) : Option Nat :=
+  if a = b then (match a with | some d => if d < start then some d else none | none => none) else none
+
+theorem retained (start dest : Nat) (a b : Option Nat)
+    (ok : exitLink start a b = some dest) :
+    a = some dest ∧ b = some dest ∧ dest < start := by
+  unfold exitLink at ok
+  split at ok
+  · subst b
+    cases a with
+    | none => contradiction
+    | some p =>
+      by_cases h : p < start
+      · simp [h] at ok
+        subst dest
+        exact ⟨rfl, rfl, h⟩
+      · simp [h] at ok
+  · contradiction
+end MutableFacts
+#print axioms MutableFacts.redirected
+#print axioms MutableFacts.double
+#print axioms MutableFacts.missing
+#print axioms MutableFacts.retained
+
+namespace MutableFacts
+
+def escapes (marks : List Nat) (origin target : Nat) : Bool :=
+  marks.any fun start => decide (origin < start ∧ start ≤ target)
+
+theorem rejectedIff (marks : List Nat) (origin target : Nat) :
+    escapes marks origin target = true ↔
+      ∃ start ∈ marks, origin < start ∧ start ≤ target := by
+  simp [escapes]
+
+theorem survives (marks : List Nat) (origin target : Nat)
+    (accepted : escapes marks origin target = false) :
+    ∀ start ∈ marks, origin < start → target < start := by
+  intro start member outer
+  apply Nat.lt_of_not_le
+  intro h
+  have bad := (rejectedIff marks origin target).mpr
+    ⟨start, member, outer, h⟩
+  rw [accepted] at bad
+  contradiction
+
+end MutableFacts
+#print axioms MutableFacts.rejectedIff
+#print axioms MutableFacts.survives

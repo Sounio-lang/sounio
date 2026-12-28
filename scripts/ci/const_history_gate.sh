@@ -120,7 +120,7 @@ done <"$tmp/matrix"
     sed -n '/^pub enum AssignOp {/,/^}/p; /^pub enum BinaryOp {/,/^}/p' self-hosted/parser/ast.sio
     sed -n '/^pub struct ScopeMark {/,/^}/p' self-hosted/check/borrow.sio
     sed -n '/^pub struct ConstIntBinding {/,/^}/p; /^pub struct ConstIntTable {/,/^}/p; /^pub fn const_int_table_alloc(/,/^}/p' self-hosted/check/defs.sio
-    for fn in checker_{push_const_mark,pop_const_mark,const_link,const_origin,const_at,const_fact,const_target,const_write,const_int_op_fits,const_update,const_append,const_record,const_assign,const_finish_block,const_resolve,const_snapshot,const_rewind,const_merge_changes,const_merge_if};do
+    for fn in checker_{push_const_mark,pop_const_mark,const_link,const_origin,const_at,const_fact,const_edge,const_escapes,const_target,const_write,const_int_op_fits,const_update,const_append,const_record,const_assign,const_finish_block,const_resolve,const_snapshot,const_rewind,const_merge_changes,const_merge_if};do
         sed -n -E "/^(pub )?fn $fn\\(/,/^}/p" self-hosted/check/check.sio
     done
     cat <<'SIO'
@@ -189,6 +189,15 @@ fn main() -> i64 with IO, Alloc, Mut, Panic, Div {
     checker_const_write(t,dest,1,7)
     checker_const_update(t,dest,AssignOp::AssignAdd,false,1,3)
     if checker_const_fact(t,dest).0 { return 17 }
+    checker_push_const_mark(t)
+    checker_const_record(t,name,1,8)
+    let inner = checker_const_origin(t,name)
+    checker_push_const_mark(t)
+    if !checker_const_escapes(t,dest,inner) { return 18 }
+    if checker_const_escapes(t,inner,dest) { return 19 }
+    if checker_const_escapes(t,inner,inner) { return 20 }
+    checker_pop_const_mark(t)
+    checker_pop_const_mark(t)
     print_int(42)
     0
 }
@@ -196,7 +205,7 @@ SIO
 } >"$src"
 check 42
 lean4 -o "$tmp/MutableFacts.olean" formal/MutableFacts.lean | tee "$tmp/axioms"
-[[ $(grep -c "^'MutableFacts\." "$tmp/axioms") == 7 ]]
+[[ $(grep -c "^'MutableFacts\." "$tmp/axioms") == 13 ]]
 if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/axioms";then exit 1;fi
 printf 'import MutableFacts\n#eval MutableFacts.rows\n' >"$tmp/update.lean"
 lean4 "$tmp/update.lean" >"$tmp/updates"
@@ -260,5 +269,40 @@ mutation 3 'let r = &!den
     if den == 3 { *r = 6 } else { *r = 0 }' 2
 mutation 3 'let r = &!den
     *r = 0 put(r)' 4 '12 / *r'
+mutation 5 'var r = &!den let rr = &!r
+    **rr = 0' E056
+mutation 5 'var r = &!den let rr = &!r
+    **rr -= 5' E056 '12 / **rr'
+mutation 5 'var r = &!den var rr = &!r let rrr = &!rr
+    ***rrr = 3' 4 '12 / ***rrr'
+mutation 5 'var other:i64 = 6 var r = &!den
+    r = &!other
+    *r = 0' E056 '12 / other'
+mutation 5 'var other:i64 = 6 var r = &!den
+    r = &!other
+    *r = 0' 2
+mutation 5 'var other:i64 = 6 var r = &!den
+    let z = { r = &!other 1 }
+    *r = 0' E056 '12 / other'
+mutation 5 'var other:i64 = 6 var r = &!den let rr = &!r
+    *rr = &!other' E091 'other'
+mutation 5 'var other:i64 = 6 var r = &!den
+    let q = &!other
+    if den == 5 { r = q } else { r = q }
+    *r = 0' E056 '12 / other'
+mutation 5 'var other:i64 = 6 var r = &!den
+    if den == 5 { r = &!other }
+    *r = 0' 2
+mutation 5 'var other:i64 = 6 var r = &!den
+    if den == 5 { r = &!other }
+    *r = 3' 4 '12 / other'
+mutation 5 'var r = &!den let z = { var other:i64 = 0 r = &!other 1 }' E091 'z'
+mutation 5 'var r = &!den let z = { var other:i64 = 0 let q = &!other r = q 1 }' E091 'z'
+mutation 5 'var r = &!den let z = { var other:i64 = 0 let inner = { r = &!other 1 } inner }' E091 'z'
+mutation 5 'var other:i64 = 6 var r = &!den let z = { let q = &!other r = q 1 }
+    *r = 3' 4 '12 / other'
+mutation 5 'var other:i64 = 6 var r = &!den
+    if den == 5 { r = &!other } else { r = &!other }' E038 'other'
+echo MUTABLE_CHAINS_OK
 echo MUTABLE_FACTS_OK
 echo CONST_HISTORY_OK
