@@ -11,8 +11,13 @@ case ${1:-} in
 --kernel)
     (cd formal
      "${LEAN_BIN:-lean}" -DwarningAsError=true -o "$tmp/LinearRefill.olean" LinearRefill.lean | tee "$tmp/audit"
-     [[ $(grep -c "^'LinearRefill\." "$tmp/audit") == 53 ]]
+     [[ $(grep -c "^'LinearRefill\." "$tmp/audit") == 55 ]]
      if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/audit"; then exit 1; fi
+     echo 'import LinearRefill' >"$tmp/option.lean"
+     echo '#eval (List.range 65).forM fun i => IO.println (LinearRefill.optionRow i)' >>"$tmp/option.lean"
+     "${LEAN_BIN:-lean}" "$tmp/option.lean" >"$tmp/option"
+     [[ $(wc -l <"$tmp/option") == 65 ]]
+     diff -u "../$dir/optionrows.expected" "$tmp/option"
      echo 'import LinearRefill' >"$tmp/table.lean"
      echo '#eval (List.range 256).forM fun i => IO.println (LinearRefill.row i)' >>"$tmp/table.lean"
      echo '#eval (List.range 512).forM fun i => IO.println (LinearRefill.exitRow i)' >>"$tmp/table.lean"
@@ -274,6 +279,7 @@ case ${1:-} in
     reject "$dir/replisolated.sio" E002
     accept "$dir/readoptzero.sio" 42099
     accept "$dir/readoptinline.sio" 42994299
+    accept "$dir/optionrows.sio" "$(cat "$dir/optionrows.expected")"
     accept "$dir/methodmutborrow.sio" 4242
     for kind in retobs retobsenv retobsexp; do
         reject "$dir/$kind.sio" E008
@@ -297,7 +303,7 @@ case ${1:-} in
         reject "$dir/$kind.sio" E039
     done
     echo "linear refill cases=$cases failures=$failures target=$arch positive=$positives negative=$negatives"
-    [[ $cases == 162 && $positives == 71 && $negatives == 91 && $failures == 0 ]]
+    [[ $cases == 163 && $positives == 72 && $negatives == 91 && $failures == 0 ]]
     echo LINEAR_REFILL_LANGUAGE_OK
     ;;
 *) exit 2 ;;

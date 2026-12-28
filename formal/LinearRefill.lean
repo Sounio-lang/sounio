@@ -656,7 +656,40 @@ def birthRow (i : Nat) : Nat :=
   if !readCovers left right then 1 else
     if replayed (min left.created right.created) cut 5 1 back then 2 else 0
 
+-- One word per slot. A nonzero word addresses the payload cell.
+def readOption (mem : Nat → Nat) (word : Nat) : Option Nat :=
+  if word = 0 then none else some (mem word)
+
+def represents (mem : Nat → Nat) (slot : Nat) : Option Nat → Prop
+  | none => mem slot = 0
+  | some v => mem slot ≠ 0 ∧ mem (mem slot) = v
+
+theorem borrowed_option_exact (mem : Nat → Nat) (slot : Nat) (v : Option Nat) :
+    readOption mem (mem slot) = v ↔ represents mem slot v := by
+  cases v <;> unfold readOption represents <;> split <;> simp_all
+
+theorem borrowed_option_frame (mem next : Nat → Nat) (slot : Nat) (v : Option Nat)
+    (valid : represents mem slot v) (word : next slot = mem slot)
+    (cell : mem slot ≠ 0 → next (mem slot) = mem (mem slot)) :
+    readOption next (next slot) = v := by
+  apply (borrowed_option_exact ..).mpr
+  cases v with
+  | none => exact word.trans valid
+  | some x =>
+    obtain ⟨nz, val⟩ := valid
+    exact ⟨by rwa [word], by rw [word, cell nz, val]⟩
+
+-- Use addresses distinct from all test payloads. Index zero is None.
+def optionRow (i : Nat) : String :=
+  let mem := fun addr => if addr = 100 then (if i = 0 then 0 else 101)
+                         else if addr = 101 then i - 1 else 0
+  let n := (readOption mem (mem 100)).getD 99
+  s!"{n} {n} {n} {n}"
+
 end LinearRefill
+
+#print axioms LinearRefill.borrowed_option_exact
+#print axioms LinearRefill.borrowed_option_frame
 
 #print axioms LinearRefill.generation_bound
 #print axioms LinearRefill.replay_exact
