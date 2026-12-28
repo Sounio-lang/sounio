@@ -11455,7 +11455,7 @@ fn lowerer_emit_deferred_global_inits_mut(lo: &! Lowerer) with Mut, Panic, Div, 
     }
 }
 
-// Condition registers of the if-expressions lowered on the VALUE path of the
+// Condition and scrutinee registers of if and match on the VALUE path of the
 // function being lowered, keyed by its boxed condition's identity. The
 // variance walk (lower_if_variance_runtime_ref_rows) re-lowers an if-expression
 // to follow the arm taken at run time; it used to lower the condition a second
@@ -11470,6 +11470,14 @@ fn lowerer_emit_deferred_global_inits_mut(lo: &! Lowerer) with Mut, Panic, Div, 
 var IFC_KEY: [i64; 4096] = [0; 4096]
 var IFC_REG: [i64; 4096] = [0; 4096]
 var IFC_EPOCH_OF: [i64; 4096] = [0; 4096]
+// Keep the common case allocation-free. Losing a recorded decision on
+// overflow would emit a second call to an effectful condition.
+struct DecisionSpill {
+    key: i64,
+    reg: i64,
+    tail: Option<Box<DecisionSpill>>,
+}
+var IFC_SPILL: Option<Box<DecisionSpill>> = None
 var IFC_N: i64 = 0
 var IFC_EPOCH: i64 = 0
 
@@ -11484,17 +11492,30 @@ fn ifc_expr_key(e: &Expr) -> i64 with Mut, Panic, Div {
     }
 }
 
-fn ifc_note(key: i64, reg: i64) with Mut {
+fn ifc_note(key: i64, reg: i64) with Mut, Panic, Div, Alloc {
     if key == 0 { return }
-    if IFC_N >= 4096 { return }
+    if IFC_N >= 4096 {
+        IFC_SPILL = Some(Box::new(DecisionSpill { key: key, reg: reg, tail: IFC_SPILL }))
+        return
+    }
     IFC_KEY[IFC_N as usize] = key
     IFC_REG[IFC_N as usize] = reg
     IFC_EPOCH_OF[IFC_N as usize] = IFC_EPOCH
     IFC_N = IFC_N + 1
 }
 
-fn ifc_find(key: i64) -> i64 with Mut {
+fn ifc_find(key: i64) -> i64 with Mut, Panic, Div {
     if key == 0 { return 0 - 1 }
+    var spill = IFC_SPILL
+    while true {
+        match spill {
+            Some(node) => {
+                if (*node).key == key { return (*node).reg }
+                spill = (*node).tail
+            }
+            None => break
+        }
+    }
     var i = IFC_N - 1
     while i >= 0 {
         if IFC_KEY[i as usize] == key && IFC_EPOCH_OF[i as usize] == IFC_EPOCH { return IFC_REG[i as usize] }
@@ -11681,6 +11702,7 @@ fn lowerer_lower_fn_item_mut(
 ) with Mut, Panic, Div, Alloc, IO {
     ir_instr_overflow_begin_fn()
     IFC_N = 0
+    IFC_SPILL = None
     IFC_EPOCH = IFC_EPOCH + 1
     // Correlations are per-function. FO_COV_RHO is a module global while the
     // channel ids that index it are Lowerer fields reset per function, so a
@@ -32764,6 +32786,12 @@ impl Lowerer {
     fn lower_match_variance_ref(self, e: &Expr) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
         if !fo_match_arms_variance_ok(&(*e).arms) {
             return (self.fo_clear_expr_sens().so_clear_expr_hess(), 0 - 1)
+        }
+        // The variance walk follows the selected arm, including when
+        // evaluating the scrutinee has an observable effect.
+        if FO_INLINE_DEPTH == 0 {
+            let seen = ifc_find(ifc_expr_key(e))
+            if seen >= 0 { return self.lower_match_chain_variance(seen,&(*e).arms) }
         }
         let scrut_pair = self.lower_opt_expr_ref(&(*e).left)
         scrut_pair.0.lower_match_chain_variance(scrut_pair.1, &(*e).arms)
@@ -54953,6 +54981,9 @@ impl Lowerer {
                 }
                 None => {}
             }
+        }
+        if FO_INLINE_DEPTH == 0 && fo_match_arms_variance_ok(&(*e).arms) {
+            ifc_note(ifc_expr_key(e),scrut)
         }
         let saved_scrut_is_ref = LOWER_MATCH_SCRUT_IS_REF
         let pair_res = lo.fresh_reg()
