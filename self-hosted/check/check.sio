@@ -212,7 +212,6 @@ const MAX_EXPR_DEPTH: i64 = 256
 const MAX_LOOP_DEPTH: i64 = 1024
 const MAX_TYPE_COMPLEXITY: i64 = 1000
 const MAX_REFINEMENT_ENTRIES: i64 = 16
-const MAX_CONST_INT_BINDINGS: i64 = 128
 const ROBUST_LEVEL_FRAGILE: i64 = 0
 const ROBUST_LEVEL_CONDITIONAL: i64 = 1
 const ROBUST_LEVEL_STABLE: i64 = 2
@@ -3231,10 +3230,7 @@ fn checker_store_from_value(dst: *mut Checker, src: Checker) with Mut, Panic, Di
     (*dst).projection_depth = src.projection_depth
     (*dst).reborrow_depth = src.reborrow_depth
     (*dst).complexity_budget = src.complexity_budget
-    (*(*dst).const_ints).name_bufs = (*src.const_ints).name_bufs
-    (*(*dst).const_ints).name_lens = (*src.const_ints).name_lens
-    (*(*dst).const_ints).values = (*src.const_ints).values
-    (*(*dst).const_ints).known = (*src.const_ints).known
+    (*(*dst).const_ints).head = (*src.const_ints).head
     (*(*dst).const_ints).count = (*src.const_ints).count
     (*(*dst).const_ints).scope_top = (*src.const_ints).scope_top
     (*(*dst).const_ints).scope_depth = (*src.const_ints).scope_depth
@@ -6128,7 +6124,15 @@ fn checker_pop_const_mark(t: *mut ConstIntTable) with Mut, Div, Panic {
         Some(mark) => {
             (*t).scope_top = (*mark).parent
             (*t).scope_depth = (*t).scope_depth - 1
-            if (*mark).start <= (*t).count { (*t).count = (*mark).start }
+            while (*t).count > (*mark).start {
+                match (*t).head {
+                    Some(entry) => {
+                        (*t).head = (*entry).previous
+                        (*t).count = (*t).count - 1
+                    }
+                    None => { break }
+                }
+            }
         }
     }
 }
@@ -6141,60 +6145,16 @@ fn checker_pop_const_scope_inplace(c: *mut Checker) with Mut, Div, Panic {
     checker_pop_const_mark((*c).const_ints)
 }
 
-fn checker_const_int_bind_raw_inplace(c: *mut Checker, name: Name, known: i64, value: i64) with Mut, Div, Panic {
-    var idx = (*(*c).const_ints).count
-    if idx >= MAX_CONST_INT_BINDINGS {
-        idx = MAX_CONST_INT_BINDINGS - 1
-    } else {
-        (*(*c).const_ints).count = (*(*c).const_ints).count + 1
-    }
-    // Write the inline payload directly. Copying `[i8; 16384]` out to a local
-    // and passing `&!` loaded word 0 (zero on a fresh heap_alloc) and the
-    // ref-array store resolved handle 0 — SIGSEGV at address 0x20.
-    checker_const_name_write_raw(c, idx, name)
-    (*(*c).const_ints).known[idx as usize] = known
-    (*(*c).const_ints).values[idx as usize] = value
+pub fn checker_const_record(t: *mut ConstIntTable, name: Name, known: i64, value: i64) with Mut, Div, Panic, Alloc {
+    let entry = Box::new(ConstIntBinding {
+        name: name, known: known, value: value, previous: (*t).head
+    })
+    (*t).head = Some(entry)
+    (*t).count = (*t).count + 1
 }
 
-fn checker_const_name_write_raw(c: *mut Checker, idx: i64, name: Name) with Mut, Panic, Div {
-    if idx < 0 || idx >= 128 {
-        return
-    }
-    let clamped_len = if name.len > 128 { 128 } else { name.len }
-    (*(*c).const_ints).name_lens[idx as usize] = clamped_len
-    let base = idx * 128
-    var j: i64 = 0
-    while j < 128 {
-        if j < clamped_len {
-            (*(*c).const_ints).name_bufs[(base + j) as usize] = name.buf[j as usize]
-        } else {
-            (*(*c).const_ints).name_bufs[(base + j) as usize] = 0 as i8
-        }
-        j = j + 1
-    }
-}
-
-fn checker_const_name_eq_raw(c: *mut Checker, idx: i64, name: Name) -> bool with Mut, Panic, Div {
-    if idx < 0 || idx >= 128 {
-        return false
-    }
-    let clamped_len = if name.len > 128 { 128 } else { name.len }
-    if (*(*c).const_ints).name_lens[idx as usize] != clamped_len {
-        return false
-    }
-    let base = idx * 128
-    var j: i64 = 0
-    while j < clamped_len {
-        if (*(*c).const_ints).name_bufs[(base + j) as usize] != name.buf[j as usize] {
-            return false
-        }
-        j = j + 1
-    }
-    true
-}
-
-fn checker_const_int_bind_unknown_inplace(c: *mut Checker, name: Name) with Mut, Div, Panic {
-    checker_const_int_bind_raw_inplace(c, name, 0, 0)
+fn checker_const_int_bind_unknown_inplace(c: *mut Checker, name: Name) with Mut, Div, Panic, Alloc {
+    checker_const_record((*c).const_ints, name, 0, 0)
 }
 
 // The optional owner index hides generic field parameters during the
@@ -32847,8 +32807,8 @@ fn checker_bind_struct_pat_fields_inplace(c: *mut Checker, opt: Option<Box<PatFi
 // ============================================================
 
 // *mut const-int bind helper (mirrors const_int_bind_value @6389 = raw with known=1).
-fn checker_const_int_bind_value_inplace(c: *mut Checker, name: Name, value: i64) with Mut, Div, Panic {
-    checker_const_int_bind_raw_inplace(c, name, 1, value)
+fn checker_const_int_bind_value_inplace(c: *mut Checker, name: Name, value: i64) with Mut, Div, Panic, Alloc {
+    checker_const_record((*c).const_ints, name, 1, value)
 }
 
 // #1495: a top-level `const NAME: i64 = <int>` is recorded by the parser in the
@@ -32864,20 +32824,25 @@ fn checker_global_const_int(name: Name) -> (bool, i64) with Div {
     (true, ast_gvi_nth_in(name, m, 0))
 }
 
-// *mut transcription of const_int_lookup (6390) — reads the const-int table
-// through (*c) instead of copying the whole Checker by value.
-fn checker_const_int_lookup_mut(c: *mut Checker, name: Name) -> (bool, i64) with Mut, Panic, Div {
-    var i = (*(*c).const_ints).count - 1
-    while i >= 0 {
-        if checker_const_name_eq_raw(c, i, name) {
-            if (*(*c).const_ints).known[i as usize] == 1 {
-                return (true, (*(*c).const_ints).values[i as usize])
+fn checker_const_resolve(t: *mut ConstIntTable, name: Name) -> (bool, i64) with Mut, Panic, Div {
+    var cur = (*t).head
+    while true {
+        match cur {
+            None => { break }
+            Some(entry) => {
+                if name_eq((*entry).name, name) {
+                    // An unknown local still shadows a file-level constant.
+                    return ((*entry).known == 1, (*entry).value)
+                }
+                cur = (*entry).previous
             }
-            return checker_global_const_int(name)
         }
-        i = i - 1
     }
     checker_global_const_int(name)
+}
+
+fn checker_const_int_lookup_mut(c: *mut Checker, name: Name) -> (bool, i64) with Mut, Panic, Div {
+    checker_const_resolve((*c).const_ints, name)
 }
 
 // ADR-031 R1: does `lv op rv` stay inside i64? Written so that the test
@@ -34262,53 +34227,6 @@ fn checker_print_refine_summary_mut(c: *mut Checker) with Mut, Panic, Div, Alloc
 // --------------------------------------------------------
 // Summary API (driver-facing scalar surface only)
 // --------------------------------------------------------
-
-fn checker_const_name_write(
-    bufs: &! [i8; 16384],
-    lens: &! [i64; 128],
-    idx: i64,
-    name: Name
-) with Mut, Panic, Div {
-    if idx < 0 || idx >= 128 {
-        return
-    }
-    let clamped_len = if name.len > 128 { 128 } else { name.len }
-    lens[idx as usize] = clamped_len
-    let base = idx * 128
-    var j: i64 = 0
-    while j < 128 {
-        if j < clamped_len {
-            bufs[(base + j) as usize] = name.buf[j as usize]
-        } else {
-            bufs[(base + j) as usize] = 0
-        }
-        j = j + 1
-    }
-}
-
-fn checker_const_name_eq(
-    bufs: &[i8; 16384],
-    lens: &[i64; 128],
-    idx: i64,
-    name: Name
-) -> bool with Mut, Panic, Div {
-    if idx < 0 || idx >= 128 {
-        return false
-    }
-    let clamped_len = if name.len > 128 { 128 } else { name.len }
-    if lens[idx as usize] != clamped_len {
-        return false
-    }
-    let base = idx * 128
-    var j: i64 = 0
-    while j < clamped_len {
-        if bufs[(base + j) as usize] != name.buf[j as usize] {
-            return false
-        }
-        j = j + 1
-    }
-    true
-}
 
 fn check_policy_requirements_to_ir_export(
     opt: Option<Box<PolicyRequirementInfoList> >,
@@ -38251,45 +38169,21 @@ impl Checker {
         self
     }
 
-    fn const_int_bind_raw(self, name: Name, known: i64, value: i64) -> Checker with Mut, Div, Panic {
-        var c = self
-        var idx = (*c.const_ints).count
-        if idx >= MAX_CONST_INT_BINDINGS {
-            idx = MAX_CONST_INT_BINDINGS - 1
-        } else {
-            (*c.const_ints).count = (*c.const_ints).count + 1
-        }
-        var bufs = (*c.const_ints).name_bufs
-        var lens = (*c.const_ints).name_lens
-        checker_const_name_write(&! bufs, &! lens, idx, name)
-        (*c.const_ints).name_bufs = bufs
-        (*c.const_ints).name_lens = lens
-        (*c.const_ints).known[idx as usize] = known
-        (*c.const_ints).values[idx as usize] = value
-        c
+    fn const_int_bind_raw(self, name: Name, known: i64, value: i64) -> Checker with Mut, Div, Panic, Alloc {
+        checker_const_record(self.const_ints, name, known, value)
+        self
     }
 
-    fn const_int_bind_unknown(self, name: Name) -> Checker with Mut, Div, Panic {
+    fn const_int_bind_unknown(self, name: Name) -> Checker with Mut, Div, Panic, Alloc {
         self.const_int_bind_raw(name, 0, 0)
     }
 
-    fn const_int_bind_value(self, name: Name, value: i64) -> Checker with Mut, Div, Panic {
+    fn const_int_bind_value(self, name: Name, value: i64) -> Checker with Mut, Div, Panic, Alloc {
         self.const_int_bind_raw(name, 1, value)
     }
 
     fn const_int_lookup(self, name: Name) -> (bool, i64) with Mut, Panic, Div {
-        var t = self.const_ints
-        var i = (*t).count - 1
-        while i >= 0 {
-            if checker_const_name_eq(&(*t).name_bufs, &(*t).name_lens, i, name) {
-                if (*t).known[i as usize] == 1 {
-                    return (true, (*t).values[i as usize])
-                }
-                return checker_global_const_int(name)
-            }
-            i = i - 1
-        }
-        checker_global_const_int(name)
+        checker_const_resolve(self.const_ints, name)
     }
 }
 
