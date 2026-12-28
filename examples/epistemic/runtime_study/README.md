@@ -441,3 +441,50 @@ and successful delivery, and proves invariance under reordering. These
 proofs assume parsed fields and a supplied model evaluation. Native
 tests exercise parsing, code generation and IO. The operation does not
 verify instrument identity, calibration or freshness.
+
+### Replay a sample against an ordered external clock
+
+Build `window.sio` and `clock.sio` for Linux x86-64 or AArch64.
+In a fresh working directory containing the supplied `start.dat` and
+`now.dat`, run window first to create `sample.evd`, then clock.
+The two status/tick pairs are `0 100` and `0 103`. The sample captured
+at 100 passes the ten-tick window and prints `study 42 contrast -7`.
+
+`evidence_clock(path)` requires IO and Epistemic. It returns an opaque
+`EvidenceClock` that can cross function boundaries. Pass it directly as
+the time reference of `replay_sample_at`, `consume_sample_at` or
+`consume_acquisition_at`. Each checks that the stream still has that
+successful tick before accepting the sample. Equal ticks are valid.
+A later tick or a failed stream rejects the older reference with
+study failure 1 before receipt creation. The Epistemic projections
+`clock_status(t)` and `clock_tick(t)` describe the snapshot. Extracting
+an integer and using the legacy integer overload loses the live check.
+A failed projection reports tick zero, which is also a valid time.
+
+Each stable regular file holds exactly one ASCII line ending in LF,
+`00 00 0000 N 6 HHH LLL`. N starts at 1 and increments in execution
+order, without leading zeros. HHH and LLL encode tick 1000 × HHH + LLL
+in a caller-chosen epoch and unit. The first error persists across
+calls, including calls from loops and helpers.
+
+| Status | Meaning |
+|---|---|
+| 0 | Accepted |
+| 2 | Missing or empty |
+| 3 | Invalid length, digit or delimiter |
+| 4 | Nonzero reserved field |
+| 5 | Unexpected ordinal of the expected width |
+| 6 | Wrong tag |
+| 22 | Tick decreased |
+
+The stream is sequential and local to one process image. Restarting
+resets it. Supply trusted files and a common time scale. There is no
+authentication, wall-clock synchronization, protection against file
+replacement during reads, or coordination across processes or threads.
+
+Run `bash scripts/ci/evidence_clock_gate.sh` with the pinned Lean toolchain,
+the rebuilt compiler and qemu-aarch64. The [Lean model](../../../formal/EvidenceClock.lean)
+proves transition and sample eligibility properties given decoded inputs.
+The gate compares 103 transitions on both architectures and separately
+tests the decoder, type errors, loops and receipt creation. The proofs
+do not cover the file parser, allocator or machine code.
