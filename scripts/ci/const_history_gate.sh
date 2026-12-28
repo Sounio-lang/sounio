@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+source scripts/lib/gate_assert.sh
+gate_name const_history
 source scripts/lib/resolve_souc.sh
 sounio_require_souc
 tmp=$(mktemp -d)
@@ -14,7 +16,9 @@ case ${1:---native} in
 esac
 lean4() { "${LEAN_BIN:-lean}" -DwarningAsError=true "$@"; }
 lean4 -o "$tmp/ConstHistory.olean" formal/ConstHistory.lean | tee "$tmp/axioms"
-[[ $(grep -c "^'ConstHistory\." "$tmp/axioms") == 12 ]]
+require_nonempty_file "$tmp/axioms" "empty Lean report for ConstHistory"
+reports=$(count_matches "^'ConstHistory\." "$tmp/axioms")
+[[ $reports -eq 12 ]] || gate_fail "expected 12 ConstHistory axiom reports, got $reports"
 if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/axioms";then exit 1;fi
 printf 'import ConstHistory\n#eval ConstHistory.rows\n' >"$tmp/rows.lean"
 lean4 "$tmp/rows.lean" >"$tmp/rows"
@@ -205,7 +209,9 @@ SIO
 } >"$src"
 check 42
 lean4 -o "$tmp/MutableFacts.olean" formal/MutableFacts.lean | tee "$tmp/axioms"
-[[ $(grep -c "^'MutableFacts\." "$tmp/axioms") == 13 ]]
+require_nonempty_file "$tmp/axioms" "empty Lean report for MutableFacts"
+reports=$(count_matches "^'MutableFacts\." "$tmp/axioms")
+[[ $reports -eq 13 ]] || gate_fail "expected 13 MutableFacts axiom reports, got $reports"
 if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/axioms";then exit 1;fi
 printf 'import MutableFacts\n#eval MutableFacts.rows\n' >"$tmp/update.lean"
 lean4 "$tmp/update.lean" >"$tmp/updates"
