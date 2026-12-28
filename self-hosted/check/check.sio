@@ -3230,6 +3230,9 @@ fn checker_store_from_value(dst: *mut Checker, src: Checker) with Mut, Panic, Di
     (*dst).projection_depth = src.projection_depth
     (*dst).reborrow_depth = src.reborrow_depth
     (*dst).complexity_budget = src.complexity_budget
+    if (*src.const_ints).next_witness > (*(*dst).const_ints).next_witness {
+        (*(*dst).const_ints).next_witness = (*src.const_ints).next_witness
+    }
     (*(*dst).const_ints).local_view = (*src.const_ints).local_view
     (*(*dst).const_ints).head = (*src.const_ints).head
     (*(*dst).const_ints).count = (*src.const_ints).count
@@ -34260,7 +34263,14 @@ fn checker_check_assign_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with
     }
     if owned_slot >= 0 { (*c).suppress_linear_consume_depth = (*c).suppress_linear_consume_depth + 1 }
     let before_target = (*c).borrows.callable_reads
+    // Replacing a local reference does not expose its old referent.
+    let facts = (*c).const_ints
+    let saved_view = (*facts).local_view
+    let lhs = checker_direct_receiver(s.target)
+    let replacing = s.assign_op == AssignOp::AssignEq && lhs.len > 0 && checker_const_origin(facts, lhs) >= 0
+    (*facts).local_view = replacing
     let target_ty = checker_check_opt_expr_inplace(c, s.target)
+    (*facts).local_view = saved_view
     if s.assign_op == AssignOp::AssignEq && target_ty.kind == TypeKind::TyFn && checker_direct_receiver(s.target).len > 0 {
         (*c).borrows.callable_reads = before_target
     }
@@ -34271,7 +34281,9 @@ fn checker_check_assign_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with
     } else {
         0 - 1
     }
+    (*facts).local_view = replacing && target_ty.kind == TypeKind::TyRefMut && checker_const_local_view(s.expr)
     let val_ty = checker_check_opt_expr_inplace(c, s.expr)
+    (*facts).local_view = saved_view
     CHECK_EXPECTED_MONO_ENUM_IDX = saved_assign_ctx
     if owned_slot >= 0 {
         let refill_code = borrow_refill(&!(*c).borrows, owned_slot)
@@ -48325,14 +48337,23 @@ impl Checker {
         }
         if owned_slot >= 0 { c.suppress_linear_consume_depth = c.suppress_linear_consume_depth + 1 }
         let before_target = c.borrows.callable_reads
+        // Replacing a local reference does not expose its old referent.
+        let facts = c.const_ints
+        let saved_view = (*facts).local_view
+        let lhs = checker_direct_receiver(s.target)
+        let replacing = s.assign_op == AssignOp::AssignEq && lhs.len > 0 && checker_const_origin(facts, lhs) >= 0
+        (*facts).local_view = replacing
         let target_pair = c.check_opt_expr(s.target)
+        (*facts).local_view = saved_view
         c = target_pair.0
         if owned_slot >= 0 { c.suppress_linear_consume_depth = c.suppress_linear_consume_depth - 1 }
         let target_ty = target_pair.1
         if s.assign_op == AssignOp::AssignEq && target_ty.kind == TypeKind::TyFn && checker_direct_receiver(s.target).len > 0 {
             c.borrows.callable_reads = before_target
         }
+        (*facts).local_view = replacing && target_ty.kind == TypeKind::TyRefMut && checker_const_local_view(s.expr)
         let val_pair = c.check_opt_expr(s.expr)
+        (*facts).local_view = saved_view
         c = val_pair.0
         let val_ty = val_pair.1
         if owned_slot >= 0 {
