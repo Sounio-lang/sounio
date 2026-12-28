@@ -14599,6 +14599,18 @@ fn lower_opt_payload_struct_base() -> i64 { 1024 }
 
 // Payload kind of `Option<T>` including user structs, given the layout table.
 fn lower_type_expr_option_payload_kind_in(ty: &TypeExpr, layouts: &StructLayoutTable) -> i64 with Mut, Panic, Div {
+    // A reference to an Option points to its cell handle. The payload
+    // metadata belongs to the pointee, just as for an owned Option.
+    if (*ty).kind == TypeExprKind::TypeReference || (*ty).kind == TypeExprKind::TypeRefMut {
+        match (*ty).inner {
+            Some(inner) => {
+                if (*inner).kind == TypeExprKind::TypeNamed && ir_name_eq_lit(ir_path_first_name((*inner).path), "Option") {
+                    return lower_type_expr_option_payload_kind_in(&(*inner), layouts)
+                }
+            }
+            None => {}
+        }
+    }
     let rk = lower_result_payload_kinds(ty)
     if rk != 0 { return rk }
     let k = lower_type_expr_option_payload_kind(ty)
@@ -52584,6 +52596,11 @@ impl Lowerer {
                 if (*recv).kind == ExprKind::ExprFieldAccess {
                     return self.expr_receiver_struct_type_ref(&(*recv))
                 }
+                // Resolve the method against the referent. Argument lowering
+                // still passes the original borrow and avoids a second OpRef.
+                if (*recv).kind == ExprKind::ExprUnary && ((*recv).un_op == UnaryOp::OpRef || (*recv).un_op == UnaryOp::OpRefMut) {
+                    return self.lower_method_recv_type(&(*recv).left)
+                }
                 // `(*p).method()`. There was no ExprUnary case at all, so a deref
                 // receiver came back empty and the call went to the BARE method
                 // name -- which invents a body-less function, exactly as the
@@ -53705,7 +53722,23 @@ impl Lowerer {
         }
         let pair_scrut = self.lower_opt_expr_ref(&e.left)
         var lo = pair_scrut.0
-        let scrut = pair_scrut.1
+        var scrut = pair_scrut.1
+        // An Option reference addresses a slot holding either zero or a
+        // cell handle. Test that word, never the address of the slot.
+        // A payload can itself be zero. Extract it only in the Some arm.
+        if scrut_is_ref {
+            match e.left {
+                Some(se) => {
+                    if ir_name_eq_lit(lo.lookup_local_struct_type((*se).name), "Option") {
+                        let loaded = lo.fresh_reg()
+                        lo = loaded.0
+                        lo = lo.emit(ir_unaryop(loaded.1, UnaryOp::OpDeref, scrut))
+                        scrut = loaded.1
+                    }
+                }
+                None => {}
+            }
+        }
         let saved_scrut_is_ref = LOWER_MATCH_SCRUT_IS_REF
         let pair_res = lo.fresh_reg()
         lo = pair_res.0

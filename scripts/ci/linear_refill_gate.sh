@@ -269,7 +269,11 @@ case ${1:-} in
     for kind in replbad replif replmatch; do
         reject "$dir/$kind.sio" E039
     done
-    reject "$dir/repllinear.sio" E002
+    # Rejection keeps the old callback, whose owner is then consumed.
+    reject "$dir/repllinear.sio" E002 'E002|E039' 'error[E039]'
+    reject "$dir/replisolated.sio" E002
+    accept "$dir/readoptzero.sio" 42099
+    accept "$dir/methodmutborrow.sio" 4242
     for kind in retobs retobsenv retobsexp; do
         reject "$dir/$kind.sio" E008
     done
@@ -292,7 +296,7 @@ case ${1:-} in
         reject "$dir/$kind.sio" E039
     done
     echo "linear refill cases=$cases failures=$failures target=$arch positive=$positives negative=$negatives"
-    [[ $cases == 158 && $positives == 68 && $negatives == 90 && $failures == 0 ]]
+    [[ $cases == 161 && $positives == 70 && $negatives == 91 && $failures == 0 ]]
     echo LINEAR_REFILL_LANGUAGE_OK
     ;;
 *) exit 2 ;;
