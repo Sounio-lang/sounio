@@ -2,6 +2,8 @@
 # ADR-009. Independent replay for open linear studies.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+source scripts/lib/gate_assert.sh
+gate_name open_study
 source scripts/lib/resolve_souc.sh
 sounio_require_souc
 tmp=$(mktemp -d)
@@ -14,7 +16,9 @@ for mod in EvidenceTransport OperationalPayload BuiltinRecord OpenStudy;do
     lean4 -o "$tmp/$mod.olean" "formal/$mod.lean" >"$tmp/$mod.log" || { cat "$tmp/$mod.log";exit 1; }
     if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/$mod.log";then exit 1;fi
 done
-[[ $(grep -c "^'OpenStudy\." "$tmp/OpenStudy.log") == 8 ]]
+require_nonempty_file "$tmp/OpenStudy.log" "empty Lean report for OpenStudy"
+reports=$(count_matches "^'OpenStudy\." "$tmp/OpenStudy.log")
+[[ $reports -eq 8 ]] || gate_fail "expected 8 OpenStudy axiom reports, got $reports"
 printf 'import BuiltinRecord\nimport OpenStudy\n#eval BuiltinRecord.generate "%s" (some 9223372036854775807)\n#eval OpenStudy.rows\n' "$tmp" >"$tmp/Models.lean"
 lean4 "$tmp/Models.lean" >"$tmp/rows" || { head "$tmp/rows";exit 1; }
 [[ $(wc -l <"$tmp/builtin.expected") == 54 && $(wc -l <"$tmp/rows") == 10004 ]]
