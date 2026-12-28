@@ -550,3 +550,34 @@ cp tests/compiler/linear_refill/forwardmixed.sio "$client"
 test_client true 12879
 [[ $passed == 6 && $rejected == 20 ]]
 echo "CALLBACK_DISPATCH_OK executed=$passed rejected=$rejected"
+
+lean4 -o "$tmp/CallbackLocals.olean" formal/CallbackLocals.lean | tee "$tmp/local-audit"
+[[ $(grep -c "^'CallbackLocals\." "$tmp/local-audit") == 4 ]]
+if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/local-audit";then exit 1;fi
+printf 'import CallbackLocals\n#eval CallbackLocals.rows\n' >"$tmp/locals.lean"
+lean4 "$tmp/locals.lean" >"$tmp/locals"
+[[ $(wc -l <"$tmp/locals") == 16 ]]
+passed=0
+rejected=0
+src=tests/compiler/linear_refill/forwardlocals.sio
+names=(x y z w)
+while read -r a b valid value;do
+    sed "s/f(z,w)/f(${names[a]},${names[b]})/" "$src" >"$client"
+    if [[ $valid == true ]];then test_client true "$value";else test_client false;fi
+done <"$tmp/locals"
+local_body() {
+    sed "s/let z = y+1 let w = x\*2 f(z,w)/$1/" "$src" >"$client"
+    test_client "${@:2}"
+}
+local_body 'let g = f let z = y+1 let w = x*2 let a = g(z,w) return a+1' true 129
+local_body 'let z:i64 = y+1 let w:i64 = x*2 f(z,w)' true 128
+local_body 'let t = x+y let u = t+1 f(u,2)' true 154
+local_body 'if x > 0 { let t = y+1 f(t,2) } else { let t = y*2 f(1,t) }' true 124
+local_body 'let g = f let h = g let r = h(x,y) let s = r*2 s+1' true 159
+local_body 'let g = f let h = g let r = h(x,y) f(r,2)' false
+local_body 'let g = f let h = g let r = h(x,y) r+r' false
+local_body 'let g = f let r = g(x,y) let unused = r+1 r' false
+local_body 'let z = x+y if z > 0 { f(1,2) } else { z }' false
+local_body 'let z = y+1 if x > 0 { f(z,2) } else { f(1,2) }' false
+[[ $passed == 7 && $rejected == 19 ]]
+echo "CALLBACK_LOCALS_OK executed=$passed rejected=$rejected"

@@ -261,14 +261,14 @@ predicate fails, so the ordinary call executes the arithmetic.
 an identity forwarder at runtime. Its two calls print 128 and 79.
 
 The checker counts each live name separately. It also counts all
-identifier leaves to exclude free names and stale aliases. Only a
-direct invocation may mention the callback. Sequential subexpressions
+identifier leaves to exclude free names and stale aliases. A callback may appear as
+the direct callee or move to a fresh immutable alias. Sequential subexpressions
 add their counts. An `if` requires equal counts in both branches and
 includes the guard once, as in [forwardbranch.sio](forwardbranch.sio).
 The right operand of a short circuit may be skipped, so its count must
 be zero. The supported expressions include numeric and Boolean literals,
-strict binary operators, negation, single-expression blocks, an explicit
-outer return and immutable renamings. Labelled calls, arbitrary callees,
+strict binary operators, negation, blocks with immutable locals, an
+explicit outer return and immutable renamings. Labelled calls, arbitrary callees,
 loops in the wrapper and escaping callbacks have no such proof.
 
 [CallbackPaths.lean](../../../formal/CallbackPaths.lean) proves agreement
@@ -279,6 +279,44 @@ safety or execution of the emitted machine code. The alias gate tests
 18 combinations of branch counts and Boolean inputs plus eight controls.
 The kernel gate separately verifies that a computed result qualifies
 for a one-call contract and fails both transparency checks.
+
+### Computed local bindings
+
+[forwardlocals.sio](forwardlocals.sio) produces the same 128 as the inline
+expression. Each intermediate can have a type annotation.
+
+```sio
+fn invoke(f: fn(i64,i64) -> i64, x:i64, y:i64) -> i64 {
+    let z = y + 1
+    let w = x * 2
+    f(z,w)
+}
+```
+
+The checker reads each initializer in the preceding scope and counts
+the new binding in the remaining statements. Each local must occur
+exactly once on every normal path through its scope. A local declared
+inside an arm is checked there. A callback result can itself be bound
+and transformed before returning. Only an unannotated direct move
+transfers the right to invoke the callback to another name.
+
+For the total count, each verified local accounts for one internal
+read. Subtracting those reads leaves the number of external reads.
+The checker compares it with the distinct parameter count and verifies
+each parameter individually. In [forwardlocalsunused.sio](forwardlocalsunused.sio),
+`f(z,x)` ignores `w` and reads `x` twice across the function, so passing
+a linear closure receives E009. Mutable bindings, name collisions and
+destructuring prefixes remain outside the inference rule.
+
+[CallbackLocals.lean](../../../formal/CallbackLocals.lean) models a path
+as initializer reads followed by the remaining reads. Four theorems
+establish preservation of outer counts, removal of exactly one internal
+read, separation of an outer use between initializer and suffix, and
+exclusion of extra names under the total and per-name checks. They
+assume fresh, resolved identifiers. The alias gate compiles 16 argument
+choices and ten further controls per target. The suffix checks reuse
+the AST without substitution and can take quadratic time in a flat
+sequence of bindings.
 
 An indirect callee cannot borrow the
 forwarding proof of a previous function held in a mutable variable.

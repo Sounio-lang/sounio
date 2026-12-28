@@ -270,6 +270,8 @@ case ${1:-} in
     accept "$dir/forwardchain.sio" 79
     accept "$dir/forwardorder.sio" 115
     accept "$dir/forwardtransform.sio" 128
+    accept "$dir/forwardlocals.sio" 128
+    reject "$dir/forwardlocalsunused.sio" E009 E009 "a closure with linear captures"
     accept "$dir/forwardbranch.sio" 113
     accept "$dir/calleealias.sio" 79
     accept "$dir/calleechoice.sio" 4920
@@ -364,7 +366,7 @@ case ${1:-} in
     sed -e "/let obj = Choice/r $tmp/aliases" -e 's/let saved = obj/let saved = obj255/' "$dir/forwardstored.sio" >"$tmp/long_chain.sio"
     accept "$tmp/long_chain.sio" 4920
     echo "linear refill cases=$cases failures=$failures target=$arch positive=$positives negative=$negatives"
-    [[ $cases == 190 && $positives == 88 && $negatives == 102 && $failures == 0 ]]
+    [[ $cases == 192 && $positives == 89 && $negatives == 103 && $failures == 0 ]]
     echo LINEAR_REFILL_LANGUAGE_OK
     ;;
 *) exit 2 ;;
