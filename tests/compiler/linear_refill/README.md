@@ -305,8 +305,8 @@ read. Subtracting those reads leaves the number of external reads.
 The checker compares it with the distinct parameter count and verifies
 each parameter individually. In [forwardlocalsunused.sio](forwardlocalsunused.sio),
 `f(z,x)` ignores `w` and reads `x` twice across the function, so passing
-a linear closure receives E009. Mutable bindings, name collisions and
-named record patterns remain outside this inference rule.
+a linear closure receives E009. Mutable bindings and name collisions remain outside
+this inference rule.
 
 [CallbackLocals.lean](../../../formal/CallbackLocals.lean) models a path
 as initializer reads followed by the remaining reads. Four theorems
@@ -349,6 +349,40 @@ pattern. The kernel gate exercises parser emission and a duplicate-zero
 trace with two reads. The alias gate checks all 27 choices of three
 arguments for both flat and nested splits plus eight controls on each
 target. Run the same linear refill and forward alias gates as above.
+
+### Named record patterns in a one-shot wrapper
+
+[forwardrecord.sio](forwardrecord.sio) prints 128. The captured evidence
+contributes 42. For inputs 3 and 7, the callback receives 8 and 6.
+
+```sio
+struct Pair { left:i64, right:i64 }
+fn invoke(f: fn(i64,i64) -> i64, x:i64, y:i64) -> i64 {
+    let Pair { right:w, left:z } = Pair { left:y+1, right:x*2 }
+    f(z,w)
+}
+```
+
+The checker scans the full item list for a unique structure with the
+pattern name, including later declarations. Missing or ambiguous names
+cannot establish this contract. A field selector must occur exactly once
+for its owner. Renaming, reordering and nested patterns are allowed.
+The suffix must read the temporary exactly as often as the declaration
+has fields. Every user binding still needs one use on each normal path.
+A record initializer contributes the reads of all field expressions.
+[forwardrecordskip.sio](forwardrecordskip.sio) omits the right field and
+receives E009 at the call with a linear capture. Ordinary field access
+through a user binding cannot justify a split. The wrapper executes its
+body, including the arithmetic.
+
+[CallbackRecords.lean](../../../formal/CallbackRecords.lean) proves that
+for distinct declared names the counts and length characterize exactly
+the permutations. It also proves uniqueness, coverage and isolation of
+other owners. These results assume faithful projection traces and resolved
+names. They do not verify parsing, module resolution or machine code.
+The forward alias gate compares all 27 ordered triples of selectors with
+Lean and checks seven additional clients, including a later declaration,
+a stored value and nested patterns with overlapping names.
 
 An indirect callee cannot borrow the
 forwarding proof of a previous function held in a mutable variable.

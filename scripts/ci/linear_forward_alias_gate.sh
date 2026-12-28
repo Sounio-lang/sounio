@@ -627,3 +627,47 @@ tuple_body 'let (a,b) = (x,x) f(a,b)' false
 tuple_body 'let (a,b) = (x,y) f(a,b)+f(a,b)' false
 [[ $passed == 15 && $rejected == 47 ]]
 echo "CALLBACK_TUPLES_OK executed=$passed rejected=$rejected"
+
+lean4 -o "$tmp/CallbackRecords.olean" formal/CallbackRecords.lean | tee "$tmp/record-audit"
+[[ $(grep -c "^'CallbackRecords\." "$tmp/record-audit") == 4 ]]
+if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/record-audit";then exit 1;fi
+printf 'import CallbackRecords\n#eval CallbackRecords.rows\n' >"$tmp/records.lean"
+lean4 "$tmp/records.lean" >"$tmp/records"
+[[ $(wc -l <"$tmp/records") == 27 ]]
+passed=0
+rejected=0
+selectors=(first second third)
+while read -r a b c valid value;do
+    cat >"$client" <<SIO
+struct Triple { first:i64, second:i64, third:i64 }
+linear struct Evidence { serial:i64 }
+fn consume(e:Evidence) -> i64 { e.serial }
+fn apply(f:fn(i64,i64,i64) -> i64, x:i64, y:i64, z:i64) -> i64 {
+    let Triple { ${selectors[a]}:p, ${selectors[b]}:q, ${selectors[c]}:r } = Triple { first:x, second:y, third:z }
+    f(p,q,r)
+}
+fn main() -> i64 with IO, Mut {
+    let e = Evidence { serial:42 }
+    let cb = |x:i64,y:i64,z:i64| -> i64 { consume(e) + x*100 + y*10 + z }
+    print_int(apply(cb,1,2,3))
+    0
+}
+SIO
+    if [[ $valid == true ]];then test_client true "$value";else test_client false;fi
+done <"$tmp/records"
+src=tests/compiler/linear_refill/forwardrecord.sio
+record_body() {
+    { echo 'struct Packet { left:Pair, right:i64 }';sed "s/let Pair .* f(z,w)/$1/" "$src"; } >"$client"
+    shift
+    test_client "$@"
+}
+record_body 'let pair = Pair { left:y+1, right:x*2 } let Pair { left:a,right:b } = pair f(a,b)' true 128
+record_body 'let Packet {left:Pair {right:b,left:a},right:c} = Packet {left:Pair {left:y,right:x},right:1} f(a+c,b)' true 125
+record_body 'let Packet {left:Pair {left:a},right:c} = Packet {left:Pair {left:y,right:x},right:1} f(a,c)' false
+record_body 'let Pair {right:b,left:a} = Pair {left:y,right:x} f(a,a)' false
+record_body 'let Pair {right:b,left:a} = Pair {left:y,right:x} f(a,b)+f(b,a)' false
+record_body 'let pair = Pair {left:y,right:x} f(pair.left,1)' false
+sed '1h;1d;$G' "$src" >"$client"
+test_client true 128
+[[ $passed == 9 && $rejected == 25 ]]
+echo "CALLBACK_RECORDS_OK executed=$passed rejected=$rejected"

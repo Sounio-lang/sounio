@@ -1,0 +1,1 @@
+The checker now accepts linear captures passed through a one-call wrapper that destructures every field of a uniquely declared record once, including nested, reordered and renamed fields. Repeated and omitted fields fail the contract.
