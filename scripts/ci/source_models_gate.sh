@@ -2,6 +2,8 @@
 # ADR-009. Compare user-defined, linked rules with independent Lean counts.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+source scripts/lib/gate_assert.sh
+gate_name source_models
 source scripts/lib/resolve_souc.sh
 sounio_require_souc
 export SOUNIO_STDLIB_PATH=$PWD/stdlib
@@ -12,13 +14,17 @@ lean4() { "${LEAN_BIN:-lean}" -DwarningAsError=true "$@"; }
 version=$(sed 's/.*:v//' formal/lean-toolchain)
 [[ $(lean4 --version) == "Lean (version $version,"* ]]
 lean4 -o "$tmp/SourceModels.olean" formal/SourceModels.lean | tee "$tmp/audit"
-[[ $(grep -c "^'SourceModels\." "$tmp/audit") == 9 ]]
+require_nonempty_file "$tmp/audit" "empty Lean report for SourceModels"
+reports=$(count_matches "^'SourceModels\." "$tmp/audit")
+[[ $reports -eq 9 ]] || gate_fail "expected 9 SourceModels axiom reports, got $reports"
 if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/audit"; then exit 1; fi
 for mod in EvidenceTransport OperationalPayload BuiltinRecord SourceRecord;do
     lean4 -o "$tmp/$mod.olean" "formal/$mod.lean" >"$tmp/$mod.log" || { cat "$tmp/$mod.log";exit 1; }
     if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/$mod.log";then exit 1;fi
 done
-[[ $(grep -c "^'SourceRecord\." "$tmp/SourceRecord.log") == 3 ]]
+require_nonempty_file "$tmp/SourceRecord.log" "empty Lean report for SourceRecord"
+reports=$(count_matches "^'SourceRecord\." "$tmp/SourceRecord.log")
+[[ $reports -eq 3 ]] || gate_fail "expected 3 SourceRecord axiom reports, got $reports"
 printf 'import SourceRecord\n#eval IO.FS.writeFile "reference.evd" SourceRecord.fixture\n' >"$tmp/Reference.lean"
 (cd "$tmp" && lean4 Reference.lean)
 printf 'import SourceModels\n#eval SourceModels.generate\n' >"$tmp/Generate.lean"
