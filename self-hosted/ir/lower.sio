@@ -33775,16 +33775,44 @@ impl Lowerer {
                     match *current {
                         Some(list) => {
                             let stmt_ref = &(*list).head
-                            // Only a let that is safe to evaluate twice: the value
-                            // path has already run this arm once.
-                            if stmt_ref.kind == StmtKind::StmtLet && !skip_later_expr {
+                            // Reconstruct safe declarations in order, including a
+                            // mutable source of a later immutable snapshot.
+                            let mutable_slot = stmt_ref.kind == StmtKind::StmtVar
+                            if (stmt_ref.kind == StmtKind::StmtLet || mutable_slot) && !skip_later_expr {
                                 if lower_opt_expr_relower_safe(&stmt_ref.expr) {
-                                    let lp = lo.lower_let_stmt_ref(stmt_ref, false)
+                                    let lp = lo.lower_let_stmt_ref(stmt_ref, mutable_slot)
                                     lo = lp.0
                                 } else {
                                     // Later aliases may name this unbound local.
                                     // Keep the whole remaining replay unknown;
                                     // do not lower those initializers either.
+                                    skip_later_expr = true
+                                }
+                            }
+                            // Only replay direct writes to the private copy of
+                            // a block local. Never repeat an outer write or a
+                            // store through a reference during variance analysis.
+                            if stmt_ref.kind == StmtKind::StmtAssign && !skip_later_expr {
+                                var local_write = false
+                                match stmt_ref.target {
+                                    Some(lhs) => {
+                                        if (*lhs).kind == ExprKind::ExprIdent {
+                                            var i = (*lo.locals).count
+                                            while i > saved_tail_locals {
+                                                i = i - 1
+                                                if ir_name_eq((*(*lo.locals).names).values[i as usize], (*lhs).name) {
+                                                    local_write = true
+                                                    break
+                                                }
+                                            }
+                                        }
+                                    }
+                                    None => {}
+                                }
+                                if local_write && stmt_ref.assign_op == AssignOp::AssignEq && lower_opt_expr_relower_safe(&stmt_ref.expr) {
+                                    let ap = lo.lower_assign_stmt_ref(stmt_ref)
+                                    lo = ap.0
+                                } else {
                                     skip_later_expr = true
                                 }
                             }
