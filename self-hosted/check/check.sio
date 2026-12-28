@@ -31738,7 +31738,7 @@ fn checker_move_inside(structs: *mut StructTable, enums: *mut EnumTable, sigs: *
 
 // Loans reserve a path without moving it. A sibling can still move.
 // Use the same dotted name as the existing call-site release logic.
-fn checker_projection_loan(borrows: &!BorrowEnv, slot:i64, steps: Option<Box<OwnerStep>>, loan:i64) -> i64 with Mut, Panic, Div, Alloc {
+fn checker_projection_loan(borrows: &!BorrowEnv, slot:i64, steps: Option<Box<OwnerStep>>, loan:i64, observed:i64) -> i64 with Mut, Panic, Div, Alloc {
     let root = borrows.entries[slot].name
     var place = root
     var rest = steps
@@ -31772,11 +31772,9 @@ fn checker_projection_loan(borrows: &!BorrowEnv, slot:i64, steps: Option<Box<Own
         let tracked = borrow_track_mut(borrows,place,false)
         if tracked != 0 { return tracked }
     }
-    if loan == 2 {
-        borrows.entries[slot].mutations = borrows.entries[slot].mutations+1
-        return borrow_try_exclusive_borrow_mut(borrows,place)
-    }
-    borrows.entries[slot].observations = borrows.entries[slot].observations+1
+    let target = Some(Box::new(ObservedPlace { name: place, path: observed }))
+    borrow_observe_field(borrows,slot,loan == 2,target)
+    if loan == 2 { return borrow_try_exclusive_borrow_mut(borrows,place) }
     borrow_try_shared_borrow_mut(borrows,place)
 }
 
@@ -31803,7 +31801,13 @@ fn checker_project_local(structs: *mut StructTable, enums: *mut EnumTable, sigs:
                     let path = Some(Box::new(OwnerStep { field: key, rest: steps }))
                     let result = checker_move_inside(structs,enums,sigs,ty,path,entry.moved)
                     if result.1 != 0 { if entry.is_affine { return 268 } return result.1 }
-                    let conflict = checker_projection_loan(borrows,slot,path,loan)
+                    var observed = result.0
+                    if loan != 0 && entry.moved != 0 {
+                        let fresh = checker_move_inside(structs,enums,sigs,ty,path,0)
+                        if fresh.1 != 0 { return fresh.1 }
+                        observed = fresh.0
+                    }
+                    let conflict = checker_projection_loan(borrows,slot,path,loan,observed)
                     if conflict != 0 || loan != 0 { return conflict }
                     if result.0 < 0 {
                         borrows.entries[slot].consumed = true

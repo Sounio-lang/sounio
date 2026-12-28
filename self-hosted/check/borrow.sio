@@ -31,7 +31,13 @@ pub struct BorrowUse {
     pub tail: Option<Box<BorrowUse>>,
 }
 
+pub struct ObservedPlace {
+    pub name: Name,
+    pub path: i64,
+}
+
 pub struct BorrowObservation {
+    pub projection: Option<Box<ObservedPlace>>,
     pub created: i64,
     pub slot: i64,
     pub generation: i64,
@@ -134,6 +140,7 @@ fn empty_borrow_entry() -> BorrowEntry {
 // ============================================================
 
 pub struct BorrowEnv {
+    pub field_reads: Option<Box<BorrowObservation>>,
     pub callable_reads: Option<Box<CallableRead>>,
     pub watch_clock: i64,
     pub uses: Option<Box<BorrowUse>>,
@@ -198,7 +205,7 @@ pub fn borrow_paths_overlap(a: Name, b: Name) -> bool with Mut, Panic, Div {
 
 pub fn borrow_env_new() -> BorrowEnv {
     BorrowEnv {
-        watch_clock: 0, uses: None, callable_reads: None,
+        watch_clock: 0, uses: None, field_reads: None, callable_reads: None,
         entries: [empty_borrow_entry(); 128],
         count: 0,
         scope_starts: [0; 64],
@@ -918,6 +925,39 @@ pub fn borrow_read_snapshot(env: &!BorrowEnv) -> BorrowReadSnapshot with Mut, Pa
     snap
 }
 
+// Each projected read records a single declaration path starting from
+// the intact root. A moved ancestor or descendant invalidates that read.
+pub fn moved_overlaps_path(tree: i64, path: i64) -> bool with Mut, Panic, Div {
+    if tree == 0 { return false }
+    if tree < 0 || path <= 0 { return true }
+    let step = path as *mut MovedField
+    moved_overlaps_path(moved_child(tree,(*step).index),(*step).child)
+}
+
+pub fn borrow_same_place(a: &BorrowObservation, b: &BorrowObservation) -> bool with Mut, Panic, Div {
+    match a.projection {
+        Some(x) => {
+            match b.projection {
+                Some(y) => return name_eq((*x).name,(*y).name) && moved_equal((*x).path,(*y).path),
+                None => return false
+            }
+        }
+        None => {
+            match b.projection {
+                Some(y) => return false,
+                None => return true
+            }
+        }
+    }
+    false
+}
+
+pub fn borrow_observe_field(env: &!BorrowEnv, slot: i64, exclusive: bool, place: Option<Box<ObservedPlace>>) with Mut, Panic, Div, Alloc {
+    env.watch_clock = env.watch_clock + 1
+    env.field_reads = Some(Box::new(BorrowObservation { projection: place, created: env.watch_clock,
+        slot: slot, generation: env.entries[slot].generation, exclusive: exclusive, tail: env.field_reads }))
+}
+
 pub fn borrow_read_dependencies(env: &BorrowEnv, snap: &BorrowReadSnapshot) -> Option<Box<BorrowObservation>> with Mut, Panic, Div, Alloc {
     var result: Option<Box<BorrowObservation>> = None
     var i = snap.count
@@ -926,7 +966,24 @@ pub fn borrow_read_dependencies(env: &BorrowEnv, snap: &BorrowReadSnapshot) -> O
         let entry = env.entries[i]
         let exclusive = entry.mutations != snap.writes[i]
         if entry.is_linear && !entry.consumed && (exclusive || entry.observations != snap.reads[i]) {
-            result = Some(Box::new(BorrowObservation { created: snap.created, slot: i, generation: snap.generation[i], exclusive: exclusive, tail: result }))
+            result = Some(Box::new(BorrowObservation { projection: None, created: snap.created, slot: i, generation: snap.generation[i], exclusive: exclusive, tail: result }))
+        }
+    }
+    var events = env.field_reads
+    while true {
+        match events {
+            None => break,
+            Some(event) => {
+                if (*event).created <= snap.created { break }
+                let slot = (*event).slot
+                if slot < snap.count && slot < env.count && snap.generation[slot] == (*event).generation &&
+                   env.entries[slot].generation == (*event).generation && !env.entries[slot].consumed {
+                    let dep = BorrowObservation { projection: (*event).projection, created: snap.created, slot: slot,
+                        generation: (*event).generation, exclusive: (*event).exclusive, tail: result }
+                    if !borrow_has_read(result,&dep) { result = Some(Box::new(dep)) }
+                }
+                events = (*event).tail
+            }
         }
     }
     result
@@ -940,7 +997,7 @@ pub fn borrow_has_read(reads: Option<Box<BorrowObservation>>, item: &BorrowObser
         match scan {
             None => break,
             Some(old) => {
-                if (*old).slot == item.slot && (*old).generation == item.generation &&
+                if (*old).slot == item.slot && (*old).generation == item.generation && borrow_same_place(&(*old),item) &&
                    (*old).created == item.created && (*old).exclusive == item.exclusive { return true }
                 scan = (*old).tail
             }
@@ -957,7 +1014,7 @@ pub fn borrow_union_reads(left: Option<Box<BorrowObservation>>, right: Option<Bo
             None => break,
             Some(item) => {
                 if !borrow_has_read(result, &(*item)) {
-                    result = Some(Box::new(BorrowObservation { created: (*item).created, slot: (*item).slot,
+                    result = Some(Box::new(BorrowObservation { projection: (*item).projection, created: (*item).created, slot: (*item).slot,
                         generation: (*item).generation, exclusive: (*item).exclusive, tail: result }))
                 }
                 rest = (*item).tail
@@ -976,7 +1033,7 @@ pub fn borrow_cover_clock(reads: Option<Box<BorrowObservation>>, item: &BorrowOb
         match scan {
             None => break,
             Some(old) => {
-                if (*old).slot == item.slot && (*old).generation == item.generation &&
+                if (*old).slot == item.slot && (*old).generation == item.generation && borrow_same_place(&(*old),item) &&
                    ((*old).exclusive || !item.exclusive) {
                     if earliest < 0 || (*old).created < earliest { earliest = (*old).created }
                 }
@@ -1014,10 +1071,31 @@ pub fn borrow_validate_reads(env: &!BorrowEnv, deps: Option<Box<BorrowObservatio
                 if i < 0 || i >= env.count { return 39 }
                 let entry = env.entries[i]
                 let same = entry.generation == (*node).generation
-                let code = borrow_read_verdict(entry.is_linear, same, entry.consumed || entry.moved != 0, entry.is_affine, entry.state, (*node).exclusive)
+                var stale = entry.moved != 0
+                var place = entry.name
+                var projected = false
+                match (*node).projection {
+                    Some(field) => {
+                        projected = true
+                        place = (*field).name
+                        stale = moved_overlaps_path(entry.moved,(*field).path)
+                    }
+                    None => {}
+                }
+                var state = entry.state
+                var j: i64 = 0
+                while j < env.count {
+                    if env.entries[j].state > state && borrow_paths_overlap(place,env.entries[j].name) {
+                        state = env.entries[j].state
+                    }
+                    j = j+1
+                }
+                let code = borrow_read_verdict(entry.is_linear, same, entry.consumed || stale, entry.is_affine, state, (*node).exclusive)
                 if code != 0 { return code }
                 borrow_record_observation_use(env, &(*node))
-                if (*node).exclusive {
+                if projected {
+                    borrow_observe_field(env,i,(*node).exclusive,(*node).projection)
+                } else if (*node).exclusive {
                     env.entries[i].mutations = entry.mutations + 1
                 } else {
                     env.entries[i].observations = entry.observations + 1
