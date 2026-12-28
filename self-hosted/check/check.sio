@@ -33996,7 +33996,7 @@ fn checker_scalar_pattern_mismatch(kind: PatternKind, ty: TypeEntry) -> bool wit
     if kind == PatternKind::PatBoolTrue || kind == PatternKind::PatBoolFalse { return !boolean }
     if kind == PatternKind::PatIntLit { return !integer }
     if kind == PatternKind::PatStringLit { return !string_subject }
-    kind == PatternKind::PatTuple || kind == PatternKind::PatStruct || kind == PatternKind::PatEnum
+    kind == PatternKind::PatTuple || kind == PatternKind::PatStruct
 }
 
 // Constructor spelling alone does not identify a variant. Check the
@@ -34005,6 +34005,23 @@ fn checker_scalar_pattern_mismatch(kind: PatternKind, ty: TypeEntry) -> bool wit
 fn checker_variant_pattern_mismatch(enums: *mut EnumTable, receiver: TypeEntry, pat: &Pattern, ty: TypeEntry) -> bool with Mut, Panic, Div, Alloc {
     if pat.kind != PatternKind::PatEnum && pat.kind != PatternKind::PatStruct { return false }
     let subject = call_ref_inner_or_self(ty)
+    // Integer discriminants may be compared against a declared unit
+    // variant. They cannot carry a payload or bind any fields.
+    if is_integer_type(subject) {
+        if pat.path.seg_count < 2 { return true }
+        match pat.sub_patterns { Some(_) => return true, None => {} }
+        let declared = checker_copy_string_list_penultimate_to_name(pat.path.segments)
+        let id = enum_table_find(enums,declared)
+        if id < 0 { return true }
+        let entry = enum_table_get(enums,id)
+        let unit = checker_copy_string_list_tail_to_name(pat.path.segments)
+        if !variant_info_list_has(entry.variants,unit) { return true }
+        match variant_info_list_find_fields(entry.variants,unit) {
+            Some(_) => return true,
+            None => return false
+        }
+    }
+    if is_bool_type(subject) || is_float_type(subject) || subject.kind == TypeKind::TyString { return true }
     if subject.kind != TypeKind::TyNamed { return false }
     let idx = enum_table_find(enums,subject.name)
     let option = name_eq_lit(subject.name,"Option")
@@ -34013,7 +34030,13 @@ fn checker_variant_pattern_mismatch(enums: *mut EnumTable, receiver: TypeEntry, 
     if pat.path.seg_count > 1 {
         var owner = checker_copy_string_list_penultimate_to_name(pat.path.segments)
         if name_eq_lit(owner,"Self") { owner = receiver.name }
-        if !name_eq(owner,subject.name) { return true }
+        if !name_eq(owner,subject.name) {
+            // A monomorph's registered template is its source-level owner.
+            let origin = s3b_origin_find(subject.name)
+            if origin == 0 { return true }
+            let entry = origin as *mut S3bOrigin
+            if !name_eq(owner,(*entry).tmpl_name) { return true }
+        }
     }
     let tag = checker_copy_string_list_tail_to_name(pat.path.segments)
     if idx >= 0 {
