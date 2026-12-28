@@ -8,6 +8,7 @@
 use parser::ast::{BinaryOp, CompareOp, Expr, ExprKind, Name, StudyHypothesis, StudyOutcome, TypeParamDefList, UnaryOp, Visibility, ast_name_hash, ast_type_reaches, empty_name, empty_path, empty_study_hypothesis, empty_study_outcome, name_eq, visibility_private, visibility_pub}
 use lexer::span::{Span}
 use check::types::*
+use check::borrow::{BorrowObservation, ScopeMark}
 
 // ============================================================
 // Field info (for struct fields)
@@ -320,6 +321,8 @@ fn variant_info_list_append(list: VariantInfoList, node: VariantInfoList) -> Var
 // ============================================================
 
 pub struct EnumInfo {
+    // Upper bound over owned fields of all variants, after collection.
+    pub owned_mode: i64,
     pub name: Name,
     pub variants: Option<Box<VariantInfoList>>,
     pub variant_count: i64,
@@ -335,6 +338,7 @@ pub struct EnumInfo {
 
 fn empty_enum_info() -> EnumInfo {
     EnumInfo {
+        owned_mode: 0,
         name: Name { buf: [0; 384], len: 0 },
         variants: None,
         variant_count: 0,
@@ -1365,6 +1369,9 @@ pub struct FnSig {
     pub is_method: bool,
     pub self_type_name: Name,
     pub self_type_entry: TypeEntry,   // Semantic receiver type (replaces string heuristic)
+    pub receiver_mode: i64,   // absent 0, owned 1, shared 2, exclusive 3
+    pub forwards_once: bool,
+    pub observed_owners: Option<Box<BorrowObservation>>,
     pub effects: [i64; 8],        // Effect IDs (encoded as integers for now)
     pub effect_count: i64,
     pub is_kernel: bool,
@@ -1401,6 +1408,9 @@ fn empty_fn_sig() -> FnSig {
         is_method: false,
         self_type_name: Name { buf: [0; 384], len: 0 },
         self_type_entry: ty_unit(),
+        receiver_mode: 0,
+        forwards_once: false,
+        observed_owners: None,
         effects: [0; 8],
         effect_count: 0,
         is_kernel: false,
@@ -3933,13 +3943,14 @@ pub struct ConstIntTable {
     pub values: [i64; 128],
     pub known: [i64; 128],
     pub count: i64,
-    pub scope_marks: [i64; 64],
+    pub scope_top: Option<Box<ScopeMark>>,
     pub scope_depth: i64,
 }
 
 pub fn const_int_table_alloc() -> *mut ConstIntTable with Alloc {
     let raw = heap_alloc(32768) as *mut ConstIntTable
     (*raw).count = 0
+    (*raw).scope_top = None
     (*raw).scope_depth = 0
     raw
 }

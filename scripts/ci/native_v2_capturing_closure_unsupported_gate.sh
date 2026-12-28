@@ -129,6 +129,43 @@ expect_compile_fail() {
   fi
 }
 
+# Keep the original refusal contract available for pre-descriptor compilers.
+# Native builds must now execute all twelve programs with exact results.
+case ${1:---environments} in
+  --environments)
+    failures=0
+    expect_exit() {
+      local src=$1 expected=$2 name out rc=0
+      name=$(basename "$src" .sio)
+      out="$ARTIFACT_DIR/$name.elf"
+      if ! run_log "$name" "$SOUC_BIN" build "$src" -o "$out" || [[ ! -x $out ]]; then
+        echo "FAIL $name did not build" >&2
+        failures=$((failures+1))
+        return
+      fi
+      timeout 10 "$out" >"$LOG_DIR/$name.stdout" 2>"$LOG_DIR/$name.stderr" || rc=$?
+      if [[ $rc != "$expected" ]]; then
+        echo "FAIL $name expected exit $expected, got $rc" >&2
+        failures=$((failures+1))
+      else
+        echo "PASS $name exit $rc"
+      fi
+    }
+    for src in "$ZERO_CAPTURE" "$DIRECT_CAPTURE" "$HOF_CAPTURE" "$BOUND_HOF_CAPTURE" \
+               "$ALIAS_FAIL" "$RETURN_FAIL" "$IGNORE_FAIL" "$ALIAS_GENERIC_FAIL" "$RETURN_GENERIC_FAIL"; do
+      expect_exit "$src" 42
+    done
+    for src in "$NONTRANSPARENT_HOF_FAIL" "$INLINE_NONTRANSPARENT_HOF_FAIL" "$NONTRANSPARENT_HOF_GENERIC_FAIL"; do
+      expect_exit "$src" 43
+    done
+    [[ $failures == 0 ]]
+    echo NATIVE_CLOSURE_ENVIRONMENTS_OK
+    exit 0
+    ;;
+  --legacy) ;;
+  *) exit 2 ;;
+esac
+
 run_log zero_capture_compile "$SOUC_BIN" compile "$ZERO_CAPTURE" -o "$ZERO_ELF"
 run_log direct_capture_compile "$SOUC_BIN" compile "$DIRECT_CAPTURE" -o "$DIRECT_ELF"
 run_log hof_capture_compile "$SOUC_BIN" compile "$HOF_CAPTURE" -o "$HOF_ELF"
