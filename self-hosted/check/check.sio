@@ -33796,7 +33796,26 @@ fn checker_bind_user_variant_struct_pattern_inplace(c: *mut Checker, pat: Patter
     }
 }
 
+// A syntactically complete pair of Boolean tests is exhaustive only
+// for a Boolean subject. Reject incompatible scalar patterns before a
+// match can use their coverage as a forwarding or ownership proof.
+fn checker_scalar_pattern_mismatch(kind: PatternKind, ty: TypeEntry) -> bool with Mut, Panic, Div, Alloc {
+    let subject = call_ref_inner_or_self(ty)
+    let boolean = is_bool_type(subject)
+    let integer = is_integer_type(subject)
+    let string_subject = subject.kind == TypeKind::TyString
+    if !boolean && !integer && !string_subject && !is_float_type(subject) { return false }
+    if kind == PatternKind::PatBoolTrue || kind == PatternKind::PatBoolFalse { return !boolean }
+    if kind == PatternKind::PatIntLit { return !integer }
+    if kind == PatternKind::PatStringLit { return !string_subject }
+    kind == PatternKind::PatTuple || kind == PatternKind::PatStruct
+}
+
 fn checker_bind_pattern_inplace(c: *mut Checker, pat: Pattern, scrut_ty: TypeEntry) with Mut, Panic, Div, Alloc, IO {
+    if checker_scalar_pattern_mismatch(pat.kind,scrut_ty) {
+        checker_report_error_at_inplace(c,pat.span,478,0,0,0)
+        return
+    }
     // The representation of an attempt or its failure is opaque.
     // Binding it transfers the obligation. Testing its bits cannot do so.
     let subject = call_ref_inner_or_self(scrut_ty)
@@ -53726,6 +53745,9 @@ impl Checker {
     }
 
     fn bind_pattern(self, pat: Pattern, scrut_ty: TypeEntry) -> Checker with Mut, Panic, Div, Alloc, IO {
+        if checker_scalar_pattern_mismatch(pat.kind,scrut_ty) {
+            return self.report_error_at(pat.span,478,0,0,0)
+        }
         match pat.kind {
             PatternKind::PatWildcard => {
                 var c = self
