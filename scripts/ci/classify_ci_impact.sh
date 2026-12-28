@@ -150,6 +150,7 @@ else
     case "$path" in scripts/ci/open_study_gate.sh|formal/OpenStudy.lean|examples/epistemic/open_study/*) mark compiler; recognized=true ;; esac
     case "$path" in scripts/ci/study_fold_gate.sh|formal/StudyFold.lean) mark compiler; recognized=true ;; esac
     case "$path" in scripts/ci/study_bootstrap_gate.sh) mark compiler; recognized=true ;; esac
+    case "$path" in scripts/ci/dependent_normalization_gate.sh|formal/DependentNormalization.lean) mark compiler; recognized=true ;; esac
     case "$path" in scripts/ci/filtration_prefix_gate.sh|scripts/ci/temporal_precision_gate.sh) mark lean; mark compiler; recognized=true ;; esac
     # The bootstrap chain (Bootstrap Proofs job) and the rest of formal/ (Lean Proofs job).
     # The package files and the toolchain belong to both, as does the axiom report script.
