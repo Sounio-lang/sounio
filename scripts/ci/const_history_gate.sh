@@ -120,7 +120,7 @@ done <"$tmp/matrix"
     sed -n '/^pub enum AssignOp {/,/^}/p; /^pub enum BinaryOp {/,/^}/p' self-hosted/parser/ast.sio
     sed -n '/^pub struct ScopeMark {/,/^}/p' self-hosted/check/borrow.sio
     sed -n '/^pub struct ConstTarget {/,/^}/p; /^pub struct ConstIntBinding {/,/^}/p; /^pub struct ConstIntTable {/,/^}/p; /^pub fn const_int_table_alloc(/,/^}/p' self-hosted/check/defs.sio
-    for fn in checker_{push_const_mark,pop_const_mark,const_link,const_origin,const_at,const_fact,const_add,const_union,const_live,const_join_targets,const_edges,const_escapes,const_target,const_write,const_int_op_fits,const_result,const_version,const_agreement,const_weak,const_step,const_forget_chain,const_update,const_append,const_record,const_assign,const_finish_block,const_resolve,const_snapshot,const_rewind,const_merge_changes,const_merge_if};do
+    for fn in checker_{push_const_mark,pop_const_mark,const_publish,const_link,const_origin,const_at,const_fact,const_add,const_union,const_live,const_join_targets,const_edges,const_escapes,const_target,const_write,const_int_op_fits,const_result,const_agreement,const_weak,const_step,const_forget_chain,const_update,const_append,const_record,const_assign,const_finish_block,const_resolve,const_snapshot,const_rewind,const_merge_changes,const_merge_if};do
         sed -n -E "/^(pub )?fn $fn\\(/,/^}/p" self-hosted/check/check.sio
     done
     cat <<'SIO'
@@ -213,6 +213,22 @@ fn main() -> i64 with IO, Alloc, Mut, Panic, Div {
     if checker_const_agreement(t,a,78).0 != 0 { return 26 }
     checker_const_write(t,dest,1,5)
     if checker_const_agreement(t,a,77).1 != 5 { return 27 }
+    let saved = checker_const_snapshot(t)
+    let fresh = (*t).next_witness
+    checker_push_const_mark(t)
+    checker_const_link(t,name,0,0,(*t).count,both)
+    checker_const_weak(t,dest,fresh,AssignOp::AssignEq,true,1,7)
+    checker_const_finish_block(t,true)
+    let restored = checker_const_agreement(t,a,fresh)
+    if restored.0 != 1 || restored.1 != 7 { return 28 }
+    if (*t).next_witness <= fresh { return 29 }
+    checker_const_rewind(t,saved)
+    if (*t).next_witness <= fresh { return 30 }
+    checker_const_link(t,name,0,0,(*t).count,both)
+    match checker_const_at(t,checker_const_origin(t,name)) {
+        Some(bound) => { if (*bound).witness <= fresh { return 31 } }
+        None => { return 32 }
+    }
     print_int(42)
     0
 }
@@ -321,7 +337,7 @@ mutation 5 'var other:i64 = 6 var r = &!den
 echo MUTABLE_CHAINS_OK
 echo MUTABLE_FACTS_OK
 lean4 -o "$tmp/PossibleTargets.olean" formal/PossibleTargets.lean | tee "$tmp/axioms"
-[[ $(grep -c "^'PossibleTargets\." "$tmp/axioms") == 6 ]]
+[[ $(grep -c "^'PossibleTargets\." "$tmp/axioms") == 10 ]]
 if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/axioms";then exit 1;fi
 printf 'import PossibleTargets\n#eval PossibleTargets.rows\n' >"$tmp/alternatives.lean"
 lean4 "$tmp/alternatives.lean" >"$tmp/alternatives"
@@ -335,6 +351,7 @@ fn choose(flag:bool) -> i64 with IO, Mut, Div, Panic {
     var y:i64 = $y
     var r = &!x
     let q = &!y
+    ${3:-}
     if flag { r = q }
     $1
 }
@@ -349,6 +366,18 @@ while read -r flag x y v a b result;do
     alternative "*r = $v
     x * 10 + y" "$((a*10+b))"
     alternative "*r = $v
+    12 / *r" "$result"
+    alternative "let a = r
+    *r = $v
+    12 / *a" "$result"
+    alternative "*r = $v
+    let a = r
+    12 / *a" "$result"
+    alternative "let rr = &!r
+    **rr = $v
+    12 / **rr" "$result"
+    alternative "let z = { *r = $v
+        1 }
     12 / *r" "$result"
 done <"$tmp/alternatives"
 flag=true
@@ -419,5 +448,27 @@ alternative 'let inner = { let y:i64 = 0
         *r = 3
         y }
     12 / y' 4
+alternative 'let a = r
+    *a = 0
+    var z:i64 = 3
+    r = &!z
+    12 / *a' E056
+alternative 'let a = r
+    *r = 0
+    put(a)
+    12 / *r' 4
+alternative 'let a = r
+    *r = 0
+    *a = 3
+    12 / *r' 4
+alternative 'var a = q
+    if flag { a = p }
+    *r = 0
+    12 / *a' 4 "let p = r"
+alternative 'let a = r
+    let z = { *a = 0
+        1 }
+    *r += 3
+    12 / *a' 4
 echo POSSIBLE_TARGETS_OK
 echo CONST_HISTORY_OK

@@ -994,25 +994,45 @@ preventing an unjustified single-target update. Every level of a named
 dereference follows the union of its possible destinations. For one
 definite destination, an assignment replaces the old fact. For several
 destinations, each scalar retains only information shared by its old
-and possibly written values. A read through the same named reference
-can also use the conditional value attached to its current binding
-version. Overwriting the scalar or replacing the reference prevents a
+and possibly written values. A read through the same reference value
+can also use the conditional value attached to that identity. Overwriting the scalar or replacing the reference prevents a
 stale conditional value from being used. Passing a reference to opaque
 code invalidates facts reachable through the possible targets. An
 assignment that may retain a shorter-lived local receives E091.
 
-The two commands in the integer refinement section now run 189 cases
-per target. The 48 new cases include 16 rows from
+The two commands in the integer refinement section run 258 cases
+per target. The initial 48 possible-target cases include 16 rows from
 `formal/PossibleTargets.lean`, each checked with two programs, plus 16
 controls for calls, alias copies, arithmetic, lifetime, nested references,
-three-way choices and shadowing. The six theorems cover weak updates,
+three-way choices and shadowing. The first six theorems cover weak updates,
 reads through the selected reference, separation, membership and unknown
 alternatives. They assume a correct set of live declaration positions.
 Production helper probes check the selected-value stamp and invalidation.
 
-The checker may lose conditional precision after scope replay or copying
-a reference. Multiple dereferences can use agreement across scalar facts,
-while conditional values are specific to a directly named reference.
+### Reference identity across scopes
+
+A fresh reference receives a witness from a counter independent of
+the declaration stack. A copy retains the witness. Sequential replay
+preserves both the witness and any selected value. Popping a block or
+rewinding a branch never rewinds the counter. For example, after the
+conditional choice above, `let a = r` followed by `*r = 0` makes
+`12 / *a` an E056 error. Two independent choices can have the same
+possible targets and still select opposite variables.
+
+An indirect read such as `**rr` uses a conditional fact only when every
+possible intermediate owner carries the same witness. Otherwise it
+requires agreement of the scalar facts. Conditional replay and merging
+different paths may discard identity information.
+
+The gate adds four programs per Lean row and five controls covering
+retargeting, calls, overwrite, independent choices and compound updates.
+The extracted checker probe tests freshness across pop and rewind.
+Four more Lean theorems prove selected reads under identity agreement,
+indirect reads under unanimous agreement, preservation under extension
+and freshness under a monotone supply. They assume witnesses denote
+their actual targets and model the counter as unbounded. They do not
+prove the whole checker or its machine arithmetic.
+
 The linked sets have no fixed target count. Union uses linear membership
 tests and can take quadratic time. The analysis does not compute a full
 loop fixed point or resolve arbitrary fields, indices or opaque return values.

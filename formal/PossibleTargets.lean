@@ -69,6 +69,34 @@ def rows : IO Unit := do
           let after := assign init dst v
           IO.println s!"{flag} {x} {y} {v} {after 0} {after 1} {if after dst == 0 then "E056" else toString (12 / after dst)}"
 
+-- Witnesses denote reference values. Slots can be reused after a pop,
+-- so freshness applies to the supply, independently of local positions.
+structure Ref where
+  stamp : Nat
+  dest : Nat
+
+def Represents (env : Nat → Nat) (r : Ref) : Prop := env r.stamp = r.dest
+
+theorem sameWitnessRead (env : Nat → Nat) (r a : Ref)
+    (hr : Represents env r) (ha : Represents env a) (same : a.stamp = r.stamp)
+    (s : State) (v : Int) : assign s r.dest v a.dest = v := by
+  have eq : a.dest = r.dest := ha.symm.trans ((congrArg env same).trans hr)
+  rw [eq, readSelected]
+
+theorem indirectRead (env : Nat → Nat) (r a : Ref) (alts : List Ref)
+    (hr : Represents env r) (ha : Represents env a) (mem : a ∈ alts)
+    (agree : ∀ b ∈ alts, b.stamp = r.stamp) (s : State) (v : Int) :
+    assign s r.dest v a.dest = v :=
+  sameWitnessRead env r a hr ha (agree a mem) s v
+
+theorem extendPreserves (env : Nat → Nat) (r : Ref) (next dst : Nat)
+    (hr : Represents env r) (older : r.stamp < next) :
+    Represents (fun k => if k = next then dst else env k) r := by
+  simp [Represents, Nat.ne_of_lt older, show env r.stamp = r.dest from hr]
+
+theorem noReuse (old next issued : Nat) (past : old < next) :
+    old ≠ next + issued := Nat.ne_of_lt (Nat.lt_of_lt_of_le past (Nat.le_add_right _ _))
+
 end PossibleTargets
 #print axioms PossibleTargets.weakSound
 #print axioms PossibleTargets.readSelected
@@ -76,3 +104,7 @@ end PossibleTargets
 #print axioms PossibleTargets.memberAdd
 #print axioms PossibleTargets.memberUnion
 #print axioms PossibleTargets.unknownNotSingleton
+#print axioms PossibleTargets.sameWitnessRead
+#print axioms PossibleTargets.indirectRead
+#print axioms PossibleTargets.extendPreserves
+#print axioms PossibleTargets.noReuse
