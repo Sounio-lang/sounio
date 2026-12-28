@@ -51,8 +51,57 @@ def row (n : Nat) : Nat :=
   edge [digit n false, digit (n / 4) (n / 16 % 2 == 1)]
     [digit (n / 32) (n / 32 % 2 == 1)] (n ≥ 128)
 
+-- Each slot is projected onto the list of paths reaching the same join.
+-- True means consumed. The first strict observation fixes the requirement.
+def consistent (affine : Bool) (xs : List Bool) : Prop :=
+  affine = true ∨ ∀ x ∈ xs, ∀ y ∈ xs, x = y
+
+theorem strict_exit_agreement (x : Bool) (xs : List Bool) :
+    consistent false (x :: xs) ↔ ∀ y ∈ xs, y = x := by
+  constructor
+  · intro h y hy
+    rcases h with h | h
+    · contradiction
+    · exact h y (by simp [hy]) x (by simp)
+  · intro h
+    right
+    have all : ∀ y ∈ x :: xs, y = x := by simpa using h
+    exact fun a ha b hb => (all a ha).trans (all b hb).symm
+
+-- The compiler keeps its first strict bit unchanged and accumulates conflict.
+def mismatch (first : Bool) (prior : Bool) (xs : List Bool) : Bool :=
+  xs.foldl (fun bad x => bad || (x != first)) prior
+
+theorem strict_fold_exact (first prior : Bool) (xs : List Bool) :
+    mismatch first prior xs = false ↔ prior = false ∧ consistent false (first :: xs) := by
+  rw [strict_exit_agreement]
+  unfold mismatch
+  induction xs generalizing prior with
+  | nil => simp
+  | cons x xs ih => simp [ih, and_assoc]
+
+theorem affine_exit_available (xs : List Bool) :
+    xs.foldl (· || ·) false = false ↔ ∀ x ∈ xs, x = false := by
+  have aux (ys : List Bool) (init : Bool) :
+      ys.foldl (· || ·) init = false ↔ init = false ∧ ∀ y ∈ ys, y = false := by
+    induction ys generalizing init with
+    | nil => simp
+    | cons y ys ih => simp [ih, and_assoc]
+  simp [aux]
+
+def exitRow (n : Nat) : Nat :=
+  let steps := (List.range 3).filter (fun i => n / 2^i % 2 == 1)
+  let strict := steps.map (fun i => n / 2^(i+3) % 2 == 1)
+  let affine := steps.map (fun i => n / 2^(i+6) % 2 == 1)
+  if steps.isEmpty then 8
+  else if strict.contains true && strict.contains false then 40
+  else (if strict.contains true then 1 else 0) + (if affine.contains true then 2 else 0)
+
 end LinearRefill
 
 #print axioms LinearRefill.slot_exact
 #print axioms LinearRefill.scan_exact
 #print axioms LinearRefill.edge_exact
+#print axioms LinearRefill.strict_exit_agreement
+#print axioms LinearRefill.affine_exit_available
+#print axioms LinearRefill.strict_fold_exact

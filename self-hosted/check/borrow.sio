@@ -14,9 +14,8 @@
 // State values: 0 = Owned (unborrowed), 1 = SharedBorrow, 2 = ExclusiveBorrow
 // shared_count tracks number of active shared borrows
 
-// Two snapshot slots per nested `if` level; 16 levels of nesting are tracked.
-// Beyond that the merge degrades to the old sequential behaviour rather than
-// misreporting.
+// Retain the historical snapshot storage layout through bootstrap parity.
+// The checker now stores the two branch states in each conditional frame.
 use parser::ast::{name_eq}
 pub const MAX_BRANCH_LEVELS: i64 = 16
 pub const MAX_BRANCH_SNAP: i64 = 32
@@ -56,7 +55,7 @@ pub struct BorrowEnv {
     pub scope_starts: [i64; 64],
     pub scope_depth: i64,
     pub return_start: i64,   // first borrow entry owned by the current callable
-    pub branch_depth: i64,   // nesting level of `if` currently being checked
+    pub branch_depth: i64,   // reserved legacy layout
     // Snapshots of `consumed`, laid out FLAT as entry-major
     // [entry * MAX_BRANCH_SNAP + 2*level (+1)], so the write is a single-level
     // indexed store rather than the known-fragile `entries[i].snap[j]` shape.
@@ -607,12 +606,50 @@ pub fn borrow_release_exclusive_borrows_mut(env: &!BorrowEnv) with Mut, Panic, D
 // Index by lexical slot, including consumed slots. A refill must preserve
 // availability on every back edge and every exit with a zero-trip peer.
 pub struct LoopLinearEntry {
+    pub seen_exit: bool,
+    pub conflict: bool,
+    pub exit_consumed: [bool; 128],
     pub available: [bool; 128],
     pub count: i64,
 }
 
+pub fn borrow_empty_loop() -> LoopLinearEntry {
+    LoopLinearEntry {
+        available: [false; 128], count: 0,
+        exit_consumed: [false; 128], seen_exit: false, conflict: false,
+    }
+}
+
+// A strict slot must agree across every reachable exit, including when
+// initially empty. Affine slots remain usable only if no exit consumed them.
+// Only the lexical prefix survives. Inner locals were checked at the jump.
+pub fn borrow_record_exit(env: &BorrowEnv, previous: LoopLinearEntry) -> LoopLinearEntry with Mut, Panic, Div {
+    var state = previous
+    if env.count < state.count {
+        state.conflict = true
+        return state
+    }
+    var i: i64 = 0
+    while i < state.count {
+        let e = env.entries[i]
+        if e.is_linear {
+            if !state.seen_exit {
+                state.exit_consumed[i] = e.consumed
+            } else if e.is_affine {
+                state.exit_consumed[i] = state.exit_consumed[i] || e.consumed
+            } else if state.exit_consumed[i] != e.consumed {
+                state.conflict = true
+            }
+        }
+        i = i + 1
+    }
+    state.seen_exit = true
+    state
+}
+
 pub fn borrow_loop_entry(env: &BorrowEnv) -> LoopLinearEntry with Mut, Panic, Div {
-    var state = LoopLinearEntry { available: [false; 128], count: env.count }
+    var state = borrow_empty_loop()
+    state.count = env.count
     var i: i64 = 0
     while i < state.count {
         let entry = env.entries[i]

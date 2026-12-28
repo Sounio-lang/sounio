@@ -462,8 +462,7 @@ pub struct Checker {
     // itself. ns_branch_depth tracks "are we currently inside some if/match
     // branch's body" (incremented by checker_ns_branch_enter_inplace,
     // decremented by checker_merge_ns_reassigned_inplace, independent of the
-    // borrow system's own branch_depth since match arms don't participate in
-    // that one). ns_reassigned_names/_count is the flat, non-nesting-scoped
+    // linear branch snapshots). ns_reassigned_names/_count is the flat, non-nesting-scoped
     // list of outer-scope Knowledge var names reassigned since the
     // OUTERMOST branch context began; only cleared when ns_branch_depth
     // returns to 0, so a nested if/match's merge can force a name to top in
@@ -2928,7 +2927,7 @@ pub fn checker_new() -> Checker with Mut, Panic, Div, Alloc {
         loop_takes_value: 0,
         loop_break_seen: false,
         loop_break_ty: ty_unit(),
-        loop_entry: LoopLinearEntry { available: [false; 128], count: 0 },
+        loop_entry: borrow_empty_loop(),
         suppress_linear_consume_depth: 0,
         type_depth: 0,
         expr_depth: 0,
@@ -3080,7 +3079,7 @@ pub fn checker_init_in_place(raw: *mut Checker) with Mut, Panic, Div, Alloc {
     (*raw).loop_takes_value = 0
     (*raw).loop_break_seen = false
     (*raw).loop_break_ty = ty_unit()
-    (*raw).loop_entry = LoopLinearEntry { available: [false; 128], count: 0 }
+    (*raw).loop_entry = borrow_empty_loop()
     (*raw).suppress_linear_consume_depth = 0
     (*raw).type_depth = 0
     (*raw).expr_depth = 0
@@ -11506,17 +11505,27 @@ fn checker_check_if_fields(c: *mut Checker, span: Span, cond: Option<Box<Expr> >
     if !is_error_or_unknown(cond_ty) && !is_bool_type(cond_ty) {
         checker_report_mismatch_inplace(c, span, 6, ty_bool(), cond_ty)
     }
+    let before = borrow_loop_entry(&(*c).borrows)
+    let rewind = borrow_record_exit(&(*c).borrows, before)
     let then_ty = checker_check_opt_block_inplace(c, then_block)
+    var paths = before
+    if then_ty.kind != TypeKind::TyNever { paths = borrow_record_exit(&(*c).borrows, paths) }
+    checker_apply_linear_exits_inplace(c, rewind)
     let res_ty = match else_expr {
-        None => ty_unit()
+        None => {
+            paths = borrow_record_exit(&(*c).borrows, paths)
+            ty_unit()
+        }
         Some(_) => {
             let else_ty = checker_check_opt_expr_inplace(c, else_expr)
+            if else_ty.kind != TypeKind::TyNever { paths = borrow_record_exit(&(*c).borrows, paths) }
             if !checker_types_compatible_inplace(c, then_ty, else_ty) {
                 checker_report_mismatch_inplace(c, span, 7, then_ty, else_ty)
             }
-            then_ty
+            if then_ty.kind == TypeKind::TyNever { else_ty } else { then_ty }
         }
     }
+    checker_apply_linear_exits_inplace(c, paths)
     checker_check_if_ensure_inplace(c, span)
     res_ty
 }
@@ -12778,6 +12787,9 @@ fn checker_check_break_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
     if (*c).loop_depth > 0 {
         let entry = (*c).loop_entry
         checker_check_loop_edge(c, &entry, e.span, (*c).loop_takes_value == 1)
+        if (*c).loop_takes_value == 1 {
+            (*c).loop_entry = borrow_record_exit(&(*c).borrows, entry)
+        }
     }
     ty_never()
 }
@@ -14411,107 +14423,26 @@ fn checker_check_opt_block_inplace(c: *mut Checker, opt: Option<Box<Block> >) ->
 // and dodges the by-value check_path_expr SRET crash. The non-recursive work (bool check,
 // condition narrowing, branch-type compat) is faithful to the by-value original.
 // ============================================================
-// Branch-aware merge of linear consumption
-//
-// A linear value must be consumed on EVERY path, so the two arms of an `if` are
-// alternatives, not a sequence. Threading them sequentially -- what happens
-// without these three calls -- is wrong in both directions:
-//
-//   if c { use(t) } else { use(t) }   E039, though sound (the else-arm
-//                                     inherited the then-arm's consumption)
-//   if c { use(t) }                   accepted, though `t` survives unconsumed
-//                                     on the implicit else path
-//
-// These mutate (*c).borrows fields in place rather than going through BorrowEnv
-// methods. Two other shapes were built and measured and neither is usable:
-// by-value `self -> BorrowEnv` methods (three aggregate round-trips per `if`),
-// and `&!BorrowEnv` methods (mutations never land; reaching one through a
-// pointer segfaults).
-// ============================================================
-
-// Record the on-entry `consumed` state for this branch level.
-fn checker_branch_enter_inplace(c: *mut Checker) with Mut, Panic, Div, Alloc, IO {
-    let d = (*c).borrows.branch_depth
-    (*c).borrows.branch_depth = d + 1
-    // Beyond the tracked nesting depth the counter stays balanced but nothing is
-    // stored; the merge then leaves state alone, degrading to the old sequential
-    // behaviour rather than merging against a stale snapshot.
-    if d < MAX_BRANCH_LEVELS {
-        var i: i64 = 0
-        while i < (*c).borrows.count {
-            (*c).borrows.branch_snap[i * MAX_BRANCH_SNAP + 2 * d] = (*c).borrows.entries[i].consumed
-            i = i + 1
-        }
-    }
-}
-
-// Stash the end-of-then-arm state and rewind to the on-entry state, so the
-// else-arm is checked from the same starting point the then-arm had.
-fn checker_branch_then_done_inplace(c: *mut Checker) with Mut, Panic, Div, Alloc, IO {
-    let d = (*c).borrows.branch_depth - 1
-    if d >= 0 && d < MAX_BRANCH_LEVELS {
-        var i: i64 = 0
-        while i < (*c).borrows.count {
-            (*c).borrows.branch_snap[i * MAX_BRANCH_SNAP + 2 * d + 1] = (*c).borrows.entries[i].consumed
-            // Whole-element read-modify-write. Assigning THROUGH a nested place --
-            // `(*c).borrows.entries[i].consumed = ...`, i.e. deref -> field -> index ->
-            // field -- is not resolved by the lean_single front end, which is the seed
-            // that builds Madaros. It reports `unknown identifier consumed` and the
-            // emitted store lands somewhere else in the Checker (issue #1471). The rest
-            // of this file already uses this idiom for the same reason; see the
-            // TypeEnv.bindings update in checker_env_mark_mutable_inplace.
-            var be_rewind = (*c).borrows.entries[i as usize]
-            be_rewind.consumed = (*c).borrows.branch_snap[i * MAX_BRANCH_SNAP + 2 * d]
-            (*c).borrows.entries[i as usize] = be_rewind
-            i = i + 1
-        }
-    }
-}
-
-// Combine the two arms. A linear binding is consumed after the `if` only if
-// BOTH arms consumed it; if exactly one did, linearity forbids it (E040).
-// An affine binding is at most once, so the arms may disagree, but the flag
-// that survives is the OR of the two arms. `checker_branch_then_done_inplace`
-// rewinds to the incoming state before the else arm, so skipping the affine
-// row left `if c { spend(p) } else {}` with `p` unconsumed and a later
-// `spend(p)` accepted on the path that already spent it.
-fn checker_merge_if_branches_inplace(c: *mut Checker) with Mut, Panic, Div, Alloc, IO {
-    let d = (*c).borrows.branch_depth - 1
-    if d < 0 {
-        return
-    }
-    (*c).borrows.branch_depth = d
-    if d >= MAX_BRANCH_LEVELS {
-        return
-    }
-    var mismatch: i64 = 0
-    var i: i64 = 0
-    while i < (*c).borrows.count {
-        if (*c).borrows.entries[i].is_linear && !(*c).borrows.branch_snap[i * MAX_BRANCH_SNAP + 2 * d] {
-            let then_consumed = (*c).borrows.branch_snap[i * MAX_BRANCH_SNAP + 2 * d + 1]
-            let else_consumed = (*c).borrows.entries[i].consumed
-            var be_merge = (*c).borrows.entries[i as usize]
-            if be_merge.is_affine {
-                be_merge.consumed = then_consumed || else_consumed
-            } else if then_consumed != else_consumed {
-                mismatch = mismatch + 1
-                be_merge.consumed = true
-            } else {
-                be_merge.consumed = then_consumed
-            }
-            (*c).borrows.entries[i as usize] = be_merge
-        }
-        i = i + 1
-    }
-    if mismatch > 0 {
+// Each conditional owns its snapshots on the checker call stack. Only
+// fallthrough arms enter this join. Jumps went to the enclosing loop or
+// callable already. Store whole entries through the raw checker, since
+// mutating nested fields via &!BorrowEnv does not survive bootstrapping.
+fn checker_apply_linear_exits_inplace(c: *mut Checker, exits: LoopLinearEntry) with Mut, Panic, Div, IO {
+    if exits.conflict {
         (*c).had_error = true
         (*c).error_count = (*c).error_count + 1
         (*c).diag_emitted = true
-        print("error[E040]: linear value not consumed on every path (")
-        print_int(mismatch)
-        print(" value(s) consumed in one branch only)\n")
-        print("   = help: a linear value must be consumed on both branches of an `if`, or on neither\n")
-        print("   = note: linear types enforce single-use semantics for resources\n")
+        print("error[E040]: linear value not consumed on every path (inconsistent availability)\n")
+    } else if exits.seen_exit {
+        var i: i64 = 0
+        while i < exits.count {
+            var slot = (*c).borrows.entries[i]
+            if slot.is_linear {
+                slot.consumed = exits.exit_consumed[i]
+                (*c).borrows.entries[i] = slot
+            }
+            i = i + 1
+        }
     }
 }
 
@@ -14521,9 +14452,9 @@ fn checker_merge_if_branches_inplace(c: *mut Checker) with Mut, Panic, Div, Allo
 //
 // grok-4.6's round-3 finding: a Knowledge var REASSIGNED inside an if/match
 // branch is not ns-union'd (or forced to top) across the merge --
-// checker_merge_if_branches_inplace above only merges LINEAR-CONSUME flags,
+// checker_apply_linear_exits_inplace above only merges LINEAR-CONSUME flags,
 // never a binding's noise_set_id, and there was no TypeEnv snapshot/merge
-// machinery at all (unlike (*c).borrows' branch_snap array). Worse: the
+// machinery at all. Worse: the
 // reassignment inside the branch does not even SURVIVE past the branch's own
 // block scope -- checker_check_block_inplace push_scope()s on entry and
 // pop_scope()s on exit around every block, including if/else arms and match
@@ -14539,8 +14470,8 @@ fn checker_merge_if_branches_inplace(c: *mut Checker) with Mut, Panic, Div, Allo
 // implements the codex-sanctioned sound fallback -- any TyKnowledge binding
 // reassigned anywhere inside a branch is forced to top (-1) once merge sees
 // it again in the surviving outer scope. Mechanism: ns_branch_depth (>0
-// means "inside some if/match branch body", independent of the borrow
-// system's own branch_depth since match arms never touch that one) gates
+// means "inside some if/match branch body", independent of the linear
+// branch snapshots) gates
 // checker_check_assign_stmt_inplace into recording the reassigned NAME
 // (ns_reassigned_names/_count) instead of writing a rebind that would just
 // be discarded; checker_merge_ns_reassigned_inplace, called at every if/
@@ -14667,13 +14598,16 @@ fn checker_check_if_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut
     if cond_guard.0 != 0 {
         (*c).refine_cond_env = refine_static_env_push((*c).refine_cond_env, cond_guard.1)
     }
-    checker_branch_enter_inplace(c)
+    let before = borrow_loop_entry(&(*c).borrows)
+    let rewind = borrow_record_exit(&(*c).borrows, before)
     checker_ns_branch_enter_inplace(c)
     epi40_sel_enter(c, e.left, e.block, e.else_expr)
     CHECK_EXPECTED_MONO_ENUM_IDX = saved_if_ctx
     let then_ty = checker_check_opt_block_inplace(c, e.block)
     CHECK_EXPECTED_MONO_ENUM_IDX = 0 - 1
-    checker_branch_then_done_inplace(c)
+    var paths = before
+    if then_ty.kind != TypeKind::TyNever { paths = borrow_record_exit(&(*c).borrows, paths) }
+    checker_apply_linear_exits_inplace(c, rewind)
     (*c).refine_cond_env = saved_cond_env
     // The `match` stays the TAIL expression and the merge is called from inside
     // each arm: hoisting it into `let result = match { ... }` with trailing
@@ -14717,7 +14651,8 @@ fn checker_check_if_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut
             if !branches_ok {
                 checker_report_mismatch_inplace(c, e.span, 7, then_ty, else_ty)
             }
-            checker_merge_if_branches_inplace(c)
+            if else_ty.kind != TypeKind::TyNever { paths = borrow_record_exit(&(*c).borrows, paths) }
+            checker_apply_linear_exits_inplace(c, paths)
             // N2 CFG join (codex ruling 2026-08-23, closes the missing-join
             // gap grok-4.6 flagged): `if c {measure(1)} else {measure(2)}`
             // must not silently keep only the then-branch's noise_set_id.
@@ -14727,6 +14662,7 @@ fn checker_check_if_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut
             // SOUNIO_NS_SABOTAGE_JOIN=1 skips the union, reproducing the
             // pre-fix "one branch" bug as the per-rule negative control.
             var joined = then_join_ty
+            if then_ty.kind == TypeKind::TyNever { joined = else_join_ty }
             if then_ty.kind == TypeKind::TyKnowledge && else_ty.kind == TypeKind::TyKnowledge {
                 if !checker_ns_sabotage_join() {
                     joined.noise_set_id = ns_union((*c).ns_table, then_ty.noise_set_id, else_ty.noise_set_id)
@@ -14755,11 +14691,10 @@ fn checker_check_if_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut
             joined
         }
         None => {
-            // No else-arm: nothing is consumed on that path, which is what
-            // branch_then_done rewound to, so the merge flags a value the
-            // then-arm consumed.
+            // The implicit else falls through with the entry state.
             (*c).refine_cond_env = saved_cond_env
-            checker_merge_if_branches_inplace(c)
+            paths = borrow_record_exit(&(*c).borrows, paths)
+            checker_apply_linear_exits_inplace(c, paths)
             // env-φ (round 3): a bare `if c { x = measure(2) }` -- codex's
             // OWN literal example -- has no else-arm to union against, but
             // still needs x forced to top: the implicit else path never
@@ -14958,6 +14893,10 @@ fn checker_check_loop_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with M
     if _body_ty.kind != TypeKind::TyNever {
         checker_check_loop_edge(c, &linear_entry, e.span, false)
     }
+    // The last body state is a back edge or a terminated path. Only breaks
+    // supply the environment that reaches the expression after this loop.
+    let exits = (*c).loop_entry
+    checker_apply_linear_exits_inplace(c, exits)
     let loop_ty = checker_loop_value_leave_inplace(c, lv_saved)
     (*c).loop_depth = (*c).loop_depth - 1
     loop_ty
@@ -15173,7 +15112,7 @@ fn checker_check_array_lit_inplace(c: *mut Checker, e: Expr) -> TypeEntry with M
 // unary_operand_name (ident, index -> root).
 // #1581: field-path borrows, done in place on (*c).borrows (by-value BorrowEnv
 // method round-trips of a 4096-slot struct are a known crash shape here; see
-// the comment above checker_branch_enter_inplace). A borrow of `s.y` is
+// the comment above checker_apply_linear_exits_inplace). A borrow of `s.y` is
 // tracked under the path name "s.y". Two names overlap when one is a prefix
 // of the other at a `.` boundary (`s`/`s.y`, `s.y`/`s.y.z`) or they are equal;
 // disjoint fields (`s.x`/`s.y`) do not. Returns 0, 37 (shared vs exclusive)
@@ -50166,10 +50105,15 @@ impl Checker {
         if cond_guard.0 != 0 {
             c.refine_cond_env = refine_static_env_push(c.refine_cond_env, cond_guard.1)
         }
+        let before = borrow_loop_entry(&c.borrows)
+        let rewind = borrow_record_exit(&c.borrows, before)
         // Check then block (with narrowed env)
         let then_pair = c.check_opt_block(e.block)
         c = then_pair.0
         let then_ty = then_pair.1
+        var paths = before
+        if then_ty.kind != TypeKind::TyNever { paths = borrow_record_exit(&c.borrows, paths) }
+        c = c.apply_linear_exits(rewind)
         // Restore env before else branch (negation narrowing is not yet implemented
         // — the safe choice is no narrowing in the else branch).
         c.refine_cond_env = saved_cond_env
@@ -50179,6 +50123,8 @@ impl Checker {
                 let else_pair = c.check_expr(*else_e)
                 c = else_pair.0
                 let else_ty = else_pair.1
+                if else_ty.kind != TypeKind::TyNever { paths = borrow_record_exit(&c.borrows, paths) }
+                c = c.apply_linear_exits(paths)
                 // Restore after else branch
                 c.refine_cond_env = saved_cond_env
                 // Join-site metadata symmetry -- mirrors checker_check_if_expr_inplace:
@@ -50208,9 +50154,12 @@ impl Checker {
                         c = c.report_mismatch(ens_bv1.ensure_expr.span, 6, ty_bool(), ens_p1.1)
                     }
                 }
+                if then_ty.kind == TypeKind::TyNever { return (c, else_join_ty) }
                 (c, then_join_ty)
             }
             None => {
+                paths = borrow_record_exit(&c.borrows, paths)
+                c = c.apply_linear_exits(paths)
                 c.refine_cond_env = saved_cond_env
                 let ens_bv2 = ast_if_ensure_find(e.span)
                 if ens_bv2.found {
@@ -50428,6 +50377,27 @@ impl Checker {
     // While, Loop, Block, Return
     // --------------------------------------------------------
 
+    fn apply_linear_exits(self, exits: LoopLinearEntry) -> Checker with Mut, Panic, Div, IO {
+        var c = self
+        if exits.conflict {
+            c.had_error = true
+            c.error_count = c.error_count + 1
+            c.diag_emitted = true
+            print("error[E040]: linear availability differs between exits\n")
+        } else if exits.seen_exit {
+            var i: i64 = 0
+            while i < exits.count {
+                var slot = c.borrows.entries[i]
+                if slot.is_linear {
+                    slot.consumed = exits.exit_consumed[i]
+                    c.borrows.entries[i] = slot
+                }
+                i = i + 1
+            }
+        }
+        c
+    }
+
     fn require_loop_edge(self, span: Span, value_exit: bool) -> Checker with Mut, Panic, Div, Alloc, IO {
         var c = self
         let code = borrow_loop_edge(&c.borrows, &c.loop_entry, value_exit)
@@ -50477,6 +50447,9 @@ impl Checker {
         }
         if c.loop_depth > 0 {
             c = c.require_loop_edge(e.span, c.loop_takes_value == 1)
+            if c.loop_takes_value == 1 {
+                c.loop_entry = borrow_record_exit(&c.borrows, c.loop_entry)
+            }
         }
         (c, ty_never())
     }
@@ -50596,6 +50569,7 @@ impl Checker {
         if pair.1.kind != TypeKind::TyNever {
             c = c.require_loop_edge(e.span, false)
         }
+        c = c.apply_linear_exits(c.loop_entry)
         c.loop_entry = saved_entry
         c.loop_depth = c.loop_depth - 1
         (c, loop_ty)
