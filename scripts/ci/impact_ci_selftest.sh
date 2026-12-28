@@ -61,6 +61,8 @@ expect "$(classify_pr formal/HistoryPolynomial.lean)" compiler true
 expect "$(classify_pr scripts/ci/evidence_records_gate.sh)" compiler true
 expect "$(classify_pr formal/AtomicRecord.lean)" compiler true
 expect "$(classify_pr formal/BuiltinRecord.lean)" compiler true
+expect "$(classify_pr scripts/ci/runtime_study_gate.sh)" compiler true
+expect "$(classify_pr formal/RuntimeStudy.lean)" compiler true
 expect "$(classify_pr scripts/ci/filtration_prefix_gate.sh)" compiler true
 expect "$(classify_pr scripts/ci/filtration_prefix_gate.sh)" lean true
 expect "$(classify_pr scripts/ci/temporal_precision_gate.sh)" compiler true
