@@ -2,6 +2,8 @@
 # ADR-009. Compare composed source models with independent checked evaluations.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+source scripts/lib/gate_assert.sh
+gate_name model_composition
 source scripts/lib/resolve_souc.sh
 sounio_require_souc
 export SOUNIO_STDLIB_PATH=$PWD/stdlib
@@ -12,7 +14,9 @@ lean4() { "${LEAN_BIN:-lean}" -DwarningAsError=true "$@"; }
 version=$(sed 's/.*:v//' formal/lean-toolchain)
 [[ $(lean4 --version) == "Lean (version $version,"* ]]
 lean4 -o "$tmp/SourceModels.olean" formal/SourceModels.lean | tee "$tmp/audit"
-[[ $(grep -c "^'SourceModels\." "$tmp/audit") == 9 ]]
+require_nonempty_file "$tmp/audit" "empty Lean report for SourceModels"
+reports=$(count_matches "^'SourceModels\." "$tmp/audit")
+[[ $reports -eq 9 ]] || gate_fail "expected 9 SourceModels axiom reports, got $reports"
 if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/audit"; then exit 1; fi
 src=examples/epistemic/source_models
 cp "$src/models.sio" "$tmp/"
@@ -46,10 +50,14 @@ fn main() -> i64 with IO, Epistemic {
 }
 SIO
 lean4 formal/Arm64LabelFixups.lean | tee "$tmp/labels.audit"
-[[ $(grep -c "^'Arm64LabelFixups\." "$tmp/labels.audit") == 15 ]]
+require_nonempty_file "$tmp/labels.audit" "empty Lean report for Arm64LabelFixups"
+reports=$(count_matches "^'Arm64LabelFixups\." "$tmp/labels.audit")
+[[ $reports -eq 15 ]] || gate_fail "expected 15 Arm64LabelFixups axiom reports, got $reports"
 if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/labels.audit";then exit 1;fi
 lean4 -o "$tmp/ModelComposition.olean" formal/ModelComposition.lean | tee "$tmp/composition.audit"
-[[ $(grep -c "^'ModelComposition\." "$tmp/composition.audit") == 16 ]]
+require_nonempty_file "$tmp/composition.audit" "empty Lean report for ModelComposition"
+reports=$(count_matches "^'ModelComposition\." "$tmp/composition.audit")
+[[ $reports -eq 16 ]] || gate_fail "expected 16 ModelComposition axiom reports, got $reports"
 if grep -Eq 'sorryAx|Lean.ofReduceBool|warning:' "$tmp/composition.audit";then exit 1;fi
 printf 'import ModelComposition\n#eval ModelComposition.generate\n' >"$tmp/ComposedGrid.lean"
 (cd "$tmp" && lean4 ComposedGrid.lean)
