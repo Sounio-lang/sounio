@@ -16003,10 +16003,26 @@ fn checker_check_index_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, 
 // for compatibility (error code 18 on the remaining arm's span) — is faithful to the
 // by-value originals: same error code, same span, same TypeEntry returns. Empty arm list
 // returns ty_unit() exactly as check_match_arms' None branch.
+// An unguarded scalar projection cannot store the temporary reference.
+// Keep the loan for calls, blocks, guards or reference-valued results.
+fn checker_match_projection(ex: Expr) -> bool with Mut, Panic, Div, Alloc {
+    if ex.kind == ExprKind::ExprFieldAccess {
+        let base = expr_opt_get(ex.left)
+        if base == 0 as *mut Expr { return false }
+        return checker_match_projection(*base)
+    }
+    ex.kind == ExprKind::ExprIdent || ex.kind == ExprKind::ExprIntLit ||
+        ex.kind == ExprKind::ExprFloatLit || ex.kind == ExprKind::ExprBoolTrue ||
+        ex.kind == ExprKind::ExprBoolFalse
+}
+
 fn checker_check_match_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
     // Scrutinee via the *mut spine (faithful to check_match_expr's self.check_opt_expr(e.left)).
     let saved_match_ctx = CHECK_EXPECTED_MONO_ENUM_IDX
     CHECK_EXPECTED_MONO_ENUM_IDX = 0 - 1
+    let prior_errors = (*c).error_count
+    let subject_loan = checker_explicit_loan_name(e.left)
+    var projection_only = subject_loan.len > 0
     let scrut_ty = checker_project_base_inplace(c, e.left)
     // Iterate the arm list. The FIRST arm's body type is the match result type
     // (check_match_arms' first_ty); each REMAINING arm's body type is compared against it
@@ -16031,6 +16047,11 @@ fn checker_check_match_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
         match cursor {
             Some(list) => {
                 let arm = (*list).head
+                if projection_only {
+                    if expr_opt_get(arm.guard) != 0 as *mut Expr || !checker_match_projection(arm.body) {
+                        projection_only = false
+                    }
+                }
                 CHECK_EXPECTED_MONO_ENUM_IDX = saved_match_ctx
                 checker_apply_linear_exits_inplace(c, rewind)
                 let arm_ty_raw = checker_check_match_arm_inplace(c, arm, scrut_ty)
@@ -16120,6 +16141,9 @@ fn checker_check_match_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
     checker_apply_linear_exits_inplace(c, paths)
     checker_merge_ns_reassigned_inplace(c)
     checker_check_enum_match_exhaustive_inplace(c, e, scrut_ty)
+    if projection_only && prior_errors == (*c).error_count && (is_numeric_type(result_ty) || result_ty.kind == TypeKind::TyBool) {
+        borrow_release_borrow_mut(&!(*c).borrows, subject_loan)
+    }
     CHECK_EXPECTED_MONO_ENUM_IDX = saved_match_ctx
     if paths.seen_exit && result_ty.kind == TypeKind::TyNever { return ty_unit() }
     result_ty
@@ -17667,6 +17691,10 @@ fn checker_direct_receiver(opt: Option<Box<Expr> >) -> Name with Mut, Panic, Div
 
 fn checker_receiver_loan_name(name: Name, action: i64, opt: Option<Box<Expr> >) -> Name with Mut, Panic, Div, Alloc {
     if action != 4 { return name }
+    checker_explicit_loan_name(opt)
+}
+
+fn checker_explicit_loan_name(opt: Option<Box<Expr> >) -> Name with Mut, Panic, Div, Alloc {
     let place = expr_opt_get(opt)
     if place != 0 as *mut Expr {
         if (*place).kind == ExprKind::ExprUnary && ((*place).un_op == UnaryOp::OpRef || (*place).un_op == UnaryOp::OpRefMut) {

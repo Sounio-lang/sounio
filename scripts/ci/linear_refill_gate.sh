@@ -280,6 +280,9 @@ case ${1:-} in
     accept "$dir/readoptzero.sio" 42099
     accept "$dir/readoptinline.sio" 42994299
     accept "$dir/optionrows.sio" "$(cat "$dir/optionrows.expected")"
+    accept "$dir/matchloan.sio" 4242
+    reject "$dir/matchalias.sio" E038
+    reject "$dir/matchescape.sio" E038
     accept "$dir/methodmutborrow.sio" 4242
     for kind in retobs retobsenv retobsexp; do
         reject "$dir/$kind.sio" E008
@@ -303,7 +306,7 @@ case ${1:-} in
         reject "$dir/$kind.sio" E039
     done
     echo "linear refill cases=$cases failures=$failures target=$arch positive=$positives negative=$negatives"
-    [[ $cases == 163 && $positives == 72 && $negatives == 91 && $failures == 0 ]]
+    [[ $cases == 166 && $positives == 73 && $negatives == 93 && $failures == 0 ]]
     echo LINEAR_REFILL_LANGUAGE_OK
     ;;
 *) exit 2 ;;
