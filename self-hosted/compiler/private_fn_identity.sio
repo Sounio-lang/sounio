@@ -1233,8 +1233,9 @@ pub fn pfi_use_map_reset() with Mut {
     }
 }
 
-pub fn pfi_use_map_module_begin(mod_idx: i64) with Mut, Panic {
+pub fn pfi_use_map_module_begin(mod_idx: i64, root: string, path: string) with Mut, Panic, Div {
     if mod_idx < 0 || mod_idx >= 256 { return }
+    pfi_enum_path_note(mod_idx, root, path)
     PFI_UM_START[mod_idx as usize] = PFI_UM_COUNT
     PFI_UM_LEN[mod_idx as usize] = 0
 }
@@ -3750,18 +3751,81 @@ var PFI_ENUM_ITEMS: i64 = 0
 var PFI_ENUM_ERROR: i64 = 0
 var PFI_ENUM_COLLISION: i64 = 0
 
+// A loaded module's index is a traversal detail. Keep the resolved path
+// relative to the entry directory on component boundaries, or the whole
+// resolved path for dependencies outside it. Escape every non-alphanumeric
+// byte including the escape itself so a/b and a_2Fb never alias.
+var PFI_ENUM_PATH: [i8; 98304]
+var PFI_ENUM_PATH_LEN: [i64; 256] = [0; 256]
+
+fn pfi_enum_hex(x: i64) -> i8 {
+    if x < 10 { return (48 + x) as i8 }
+    (55 + x) as i8
+}
+
+fn pfi_enum_path_note(m: i64, root: string, path: string) with Mut, Panic, Div {
+    let n = str_len(path)
+    let r = str_len(root)
+    var i: i64 = 0
+    if n > r && str_char_at(path, r) == 47 {
+        var j: i64 = 0
+        while j < r && str_char_at(path, j) == str_char_at(root, j) {
+            j = j + 1
+        }
+        if j == r { i = r + 1 }
+    }
+    var used: i64 = 0
+    let base = m * 384
+    PFI_ENUM_PATH_LEN[m as usize] = 0
+    while i < n {
+        let ch = (str_char_at(path, i) as i64) & 255
+        if (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) {
+            if used >= 384 { return }
+            PFI_ENUM_PATH[(base + used) as usize] = ch as i8
+            used = used + 1
+        } else {
+            if used > 381 { return }
+            PFI_ENUM_PATH[(base + used) as usize] = 95
+            PFI_ENUM_PATH[(base + used + 1) as usize] = pfi_enum_hex(ch / 16)
+            PFI_ENUM_PATH[(base + used + 2) as usize] = pfi_enum_hex(ch % 16)
+            used = used + 3
+        }
+        i = i + 1
+    }
+    PFI_ENUM_PATH_LEN[m as usize] = used
+}
+
+fn pfi_enum_same_path(a: i64, b: i64) -> bool with Mut, Panic, Div {
+    let n = PFI_ENUM_PATH_LEN[a as usize]
+    if n != PFI_ENUM_PATH_LEN[b as usize] { return false }
+    var i: i64 = 0
+    while i < n {
+        if PFI_ENUM_PATH[(a * 384 + i) as usize] != PFI_ENUM_PATH[(b * 384 + i) as usize] { return false }
+        i = i + 1
+    }
+    true
+}
+
 fn pfi_enum_symbol(k: i64) -> Name with Mut, Panic, Div, Alloc {
     let node = PFI_ENUM_NODE[k as usize] as *mut ItemList
     let n = (*node).head.name
     if PFI_ENUM_DUP[k as usize] == 0 { return n }
-    if n.len > 376 {
+    let m = PFI_ENUM_MOD[k as usize]
+    let size = PFI_ENUM_PATH_LEN[m as usize]
+    if size <= 0 || n.len + 2 + size > 384 {
         PFI_ENUM_ERROR = 1
         return empty_name()
     }
-    var buf: [i8; 384] = n.buf
-    let base = str_concat(str_from_bytes(buf, n.len), "")
-    let suffix = str_concat("$e", io_trace_i64_string(PFI_ENUM_MOD[k as usize]))
-    make_name(str_concat(base, suffix))
+    var symbol = n
+    symbol.buf[n.len as usize] = 36
+    symbol.buf[(n.len + 1) as usize] = 101
+    var i: i64 = 0
+    while i < size {
+        symbol.buf[(n.len + 2 + i) as usize] = PFI_ENUM_PATH[(m * 384 + i) as usize]
+        i = i + 1
+    }
+    symbol.len = n.len + 2 + size
+    symbol
 }
 
 fn pfi_enum_find(n: Name, from: i64, imported: bool) -> i64 with Mut, Panic, Div, Alloc {
@@ -4153,6 +4217,7 @@ fn pfi_enum_apply(programs: &! [Program; 256], count: i64) -> bool with Mut, Pan
                     if PFI_ENUM_HASH[j as usize] == h {
                         let other = PFI_ENUM_NODE[j as usize] as *mut ItemList
                         if name_eq(n, (*other).head.name) && PFI_ENUM_MOD[j as usize] != m {
+                            if pfi_enum_same_path(PFI_ENUM_MOD[j as usize], m) { return false }
                             PFI_ENUM_DUP[j as usize] = 1
                             PFI_ENUM_DUP[k as usize] = 1
                             PFI_ENUM_COLLISION = 1
