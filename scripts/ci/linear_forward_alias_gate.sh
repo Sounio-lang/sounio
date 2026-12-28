@@ -2,6 +2,8 @@
 # Differential check of ordered renamings with a linear captured resource.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+source scripts/lib/gate_assert.sh
+gate_name linear_forward_alias
 source scripts/lib/resolve_souc.sh
 sounio_require_souc
 tmp=$(mktemp -d)
@@ -20,7 +22,9 @@ lean4() { "${LEAN_BIN:-lean}" -DwarningAsError=true "$@"; }
 version=$(sed 's/.*:v//' formal/lean-toolchain)
 [[ $(lean4 --version) == "Lean (version $version,"* ]]
 lean4 -o "$tmp/LinearForwardAlias.olean" formal/LinearForwardAlias.lean | tee "$tmp/audit"
-[[ $(grep -c "^'LinearForwardAlias\." "$tmp/audit") == 6 ]]
+require_nonempty_file "$tmp/audit" "empty Lean report for LinearForwardAlias"
+reports=$(count_matches "^'LinearForwardAlias\." "$tmp/audit")
+[[ $reports -eq 6 ]] || gate_fail "expected 6 LinearForwardAlias axiom reports, got $reports"
 if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/audit";then exit 1;fi
 cat >"$tmp/rows.lean" <<'LEAN'
 import LinearForwardAlias
@@ -79,7 +83,9 @@ echo "FORWARD_ALIAS_OK executed=$passed rejected=$rejected"
 # Now vary the binding of the forwarder at the caller, independently of
 # the renamings in its body. Keep the two declarations type-compatible.
 lean4 -o "$tmp/LinearCalleeAlias.olean" formal/LinearCalleeAlias.lean | tee "$tmp/callee-audit"
-[[ $(grep -c "^'LinearCalleeAlias\." "$tmp/callee-audit") == 6 ]]
+require_nonempty_file "$tmp/callee-audit" "empty Lean report for LinearCalleeAlias"
+reports=$(count_matches "^'LinearCalleeAlias\." "$tmp/callee-audit")
+[[ $reports -eq 6 ]] || gate_fail "expected 6 LinearCalleeAlias axiom reports, got $reports"
 if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/callee-audit";then exit 1;fi
 printf 'import LinearCalleeAlias\n#eval LinearCalleeAlias.rows\n' >"$tmp/callee.lean"
 lean4 "$tmp/callee.lean" >"$tmp/callee-rows"
@@ -151,7 +157,9 @@ echo "CALLEE_ALIAS_OK executed=$passed rejected=$rejected"
 
 # A choice may retain a common contract even when its targets differ.
 lean4 -o "$tmp/LinearCalleeChoice.olean" formal/LinearCalleeChoice.lean | tee "$tmp/choice-audit"
-[[ $(grep -c "^'LinearCalleeAlias\." "$tmp/choice-audit") == 5 ]]
+require_nonempty_file "$tmp/choice-audit" "empty Lean report for LinearCalleeAlias"
+reports=$(count_matches "^'LinearCalleeAlias\." "$tmp/choice-audit")
+[[ $reports -eq 5 ]] || gate_fail "expected 5 LinearCalleeAlias axiom reports, got $reports"
 if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/choice-audit";then exit 1;fi
 printf 'import LinearCalleeChoice\n#eval LinearCalleeAlias.choiceRows\n' >"$tmp/choice.lean"
 lean4 "$tmp/choice.lean" >"$tmp/choice-rows"
