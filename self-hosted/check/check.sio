@@ -16143,6 +16143,25 @@ fn checker_match_projection(ex: Expr) -> bool with Mut, Panic, Div, Alloc {
         ex.kind == ExprKind::ExprBoolFalse
 }
 
+// A failed test leaves the whole scrutinee available. A guarded arm
+// cannot discharge the obligation on the fall-through edge.
+fn checker_product_fallback(p: &Pattern) -> bool with Mut, Panic, Div, Alloc, IO {
+    if (*p).kind == PatternKind::PatWildcard { return true }
+    if (*p).kind == PatternKind::PatBinding { return !ast_is_global_const_name((*p).name) }
+    if (*p).kind != PatternKind::PatStruct { return false }
+    var rest = (*p).pat_fields
+    while true {
+        match rest {
+            Some(f) => {
+                if !checker_product_fallback(&(*f).head.pattern) { return false }
+                rest = (*f).tail
+            }
+            None => break
+        }
+    }
+    true
+}
+
 fn checker_check_match_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
     // Scrutinee via the *mut spine (faithful to check_match_expr's self.check_opt_expr(e.left)).
     let saved_match_ctx = CHECK_EXPECTED_MONO_ENUM_IDX
@@ -16162,6 +16181,7 @@ fn checker_check_match_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
     var cursor = e.arms
     var result_ty = ty_unit()
     var seen_first = false
+    var product_covered = false
     // #830: every arm so far is an unsuffixed float literal, and each fits f32.
     var result_all_lit = true
     var lits_fit_f32 = true
@@ -16174,6 +16194,9 @@ fn checker_check_match_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
         match cursor {
             Some(list) => {
                 let arm = (*list).head
+                if expr_opt_get(arm.guard) == 0 as *mut Expr && checker_product_fallback(&arm.pattern) {
+                    product_covered = true
+                }
                 if projection_only {
                     if expr_opt_get(arm.guard) != 0 as *mut Expr || !checker_match_projection(arm.body) {
                         projection_only = false
@@ -16267,6 +16290,9 @@ fn checker_check_match_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
     // result-value-join role as the if/else site.
     checker_apply_linear_exits_inplace(c, paths)
     checker_merge_ns_reassigned_inplace(c)
+    if !product_covered && scrut_ty.kind == TypeKind::TyNamed && struct_table_find((*c).structs,scrut_ty.name) >= 0 && checker_is_strict_linear_type_inplace(c,scrut_ty) {
+        checker_report_error_at_inplace(c,e.span,477,0,0,0)
+    }
     checker_check_enum_match_exhaustive_inplace(c, e, scrut_ty)
     if projection_only && prior_errors == (*c).error_count && (is_numeric_type(result_ty) || result_ty.kind == TypeKind::TyBool) {
         borrow_release_borrow_mut(&!(*c).borrows, subject_loan)
@@ -32251,6 +32277,10 @@ fn checker_bind_pattern_inplace(c: *mut Checker, pat: Pattern, scrut_ty: TypeEnt
         if scrut_enum_idx_s >= 0 {
             checker_bind_user_variant_struct_pattern_inplace(c, pat, scrut_enum_idx_s, scrut_ty)
         } else {
+            let struct_owner = call_ref_inner_or_self(scrut_ty)
+            if struct_owner.kind == TypeKind::TyNamed && struct_table_find((*c).structs, struct_owner.name) >= 0 && !name_eq(struct_owner.name, checker_unit_path_first_name(pat.path)) {
+                checker_report_error_at_inplace(c,pat.span,478,0,0,0)
+            }
             let code = checker_product_transfer((*c).structs, (*c).enums, (*c).fn_sigs, scrut_ty, empty_name(), None, pat.pat_fields, empty_name())
             checker_report_transfer(c, pat.span, code)
             checker_bind_struct_pat_fields_inplace(c, pat.pat_fields, scrut_ty)
@@ -32334,7 +32364,19 @@ fn checker_bind_struct_pat_fields_inplace(c: *mut Checker, opt: Option<Box<PatFi
                     let struct_idx = struct_table_find((*c).structs, owner.name)
                     if struct_idx >= 0 {
                         let si = struct_table_get((*c).structs, struct_idx)
-                        field_ty = field_info_list_find(si.fields, (*list).head.name)
+                        let key = (*list).head.name
+                        let sub = (*list).head.pattern
+                        field_ty = field_info_list_find(si.fields, key)
+                        if !field_info_list_has(si.fields,key) {
+                            checker_report_no_field_inplace(c, sub.span, key, owner)
+                        } else if (*c).enforce_visibility && !checker_field_visible_inplace(c, struct_idx, key) {
+                            checker_report_error_at_inplace(c, sub.span, 259, 0, 0, 0)
+                        } else if (sub.kind == PatternKind::PatIntLit && !is_integer_type(field_ty)) ||
+                            ((sub.kind == PatternKind::PatBoolTrue || sub.kind == PatternKind::PatBoolFalse) && !is_bool_type(field_ty)) ||
+                            (sub.kind == PatternKind::PatStruct && (field_ty.kind != TypeKind::TyNamed || !name_eq(field_ty.name,checker_unit_path_first_name(sub.path)))) ||
+                            (checker_split_count(key,-1,empty_name(),None,(*list).tail,empty_name()) > 0 && !checker_is_linear_type_inplace(c,field_ty)) {
+                            checker_report_error_at_inplace(c, sub.span, 478, 0, 0, 0)
+                        }
                     } else {
                         let enum_idx = enum_table_find((*c).enums, owner.name)
                         if enum_idx >= 0 {
@@ -32676,6 +32718,19 @@ fn checker_check_let_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with Mu
     (*c).last_literal_kind = 0  // reset before checking init expr
     let ann_ty = checker_lower_opt_type_inplace(c, s.ty)
     let init_ty = checker_check_binding_init_expr_inplace(c, s.expr, ann_ty)
+    if checker_name_is_destructure_temp(s.name) {
+        match s.target {
+            Some(marker) => {
+                if (*marker).kind == ExprKind::ExprIdent {
+                    let actual = call_ref_inner_or_self(init_ty)
+                    if actual.kind != TypeKind::TyNamed || !name_eq(actual.name, (*marker).name) {
+                        checker_report_error_at_inplace(c,s.span,478,0,0,0)
+                    }
+                }
+            }
+            None => {}
+        }
+    }
     if init_ty.kind == TypeKind::TyTuple {
         match s.target {
             Some(arity) => {
@@ -38286,6 +38341,8 @@ fn print_error_message(code: i64) with IO, Mut, Panic, Div {
     if code == 466 { print("invalid evidence family, study, metric or projection") return }
     if code == 467 { print("checked evidence requires Panic") return }
     if code == 468 { print("invalid checked evidence shape or input type") return }
+    if code == 477 { print("linear struct match needs an unguarded fallback that transfers every owner") return }
+    if code == 478 { print("invalid struct pattern field, name or literal type") return }
     if code == 476 { print("invalid filtration transition, escaped handle or unconsumed prefix") return }
     if code == 475 { print("invalid test martingale: require Epistemic, null in 1..999 and three stakes in 0..1000") return }
     if code == 422 { print("@persistent requires &![i64; N] with literal N in 1..16"); return }

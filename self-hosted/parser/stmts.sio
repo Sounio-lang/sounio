@@ -139,15 +139,30 @@ fn tplet_emit_elems(opt: Option<Box<PatternList>>, temp: Name, span: Span, idx: 
     }
 }
 
-// Emit `let <binder> = $tup.<field>` for each direct binding in a struct let.
+// The checker needs the constructor even after desugaring to projections.
+fn tplet_struct_type(pat: Pattern, span: Span) -> Expr {
+    var marker = mk_expr(ExprKind::ExprIdent, span)
+    marker.name = Name { buf: pat.path.segments.head_buf, len: pat.path.segments.head_len }
+    marker
+}
+
+// Emit `let <binder> = $tup.<field>` for each binding in a struct let.
 // This mirrors tuple-let lowering while reusing the field-access path that the
 // checker and HLIR lowering already understand.
-fn tplet_emit_struct_fields(opt: Option<Box<PatFieldList>>, temp: Name, span: Span) with Mut, Panic, Div, Alloc {
+fn tplet_emit_struct_fields(opt: Option<Box<PatFieldList>>, temp: Name, span: Span) -> bool with Mut, Panic, Div, Alloc {
     match opt {
         Some(list) => {
             let field_pat = (*list).head
-            tplet_emit_struct_fields((*list).tail, temp, span)
-            if field_pat.pattern.kind == PatternKind::PatBinding {
+            if !tplet_emit_struct_fields((*list).tail, temp, span) { return false }
+            if field_pat.pattern.kind == PatternKind::PatBinding || field_pat.pattern.kind == PatternKind::PatStruct {
+                var binder = field_pat.pattern.name
+                var expected: Option<Box<Expr>> = None
+                if field_pat.pattern.kind == PatternKind::PatStruct {
+                    binder = tplet_temp_name(TPLET_COUNTER)
+                    TPLET_COUNTER = TPLET_COUNTER + 1
+                    if !tplet_emit_struct_fields(field_pat.pattern.pat_fields, binder, span) { return false }
+                    expected = Some(Box::new(tplet_struct_type(field_pat.pattern,span)))
+                }
                 var ident = mk_expr(ExprKind::ExprIdent, span)
                 ident.name = temp
                 var field = mk_expr(ExprKind::ExprFieldAccess, span)
@@ -156,16 +171,17 @@ fn tplet_emit_struct_fields(opt: Option<Box<PatFieldList>>, temp: Name, span: Sp
                 let elem = Stmt {
                     kind: StmtKind::StmtLet,
                     span: span,
-                    name: field_pat.pattern.name,
+                    name: binder,
                     ty: None,
                     expr: Some(Box::new(field)),
-                    target: None,
+                    target: expected,
                     assign_op: AssignOp::AssignEq,
                 }
                 tplet_push(elem)
-            }
+            } else if field_pat.pattern.kind != PatternKind::PatWildcard { return false }
+            true
         },
-        None => {},
+        None => true,
     }
 }
 
@@ -356,14 +372,18 @@ impl Parser {
             let ctr = TPLET_COUNTER
             TPLET_COUNTER = TPLET_COUNTER + 1
             let temp = tplet_temp_name(ctr)
-            tplet_emit_struct_fields(pat.pat_fields, temp, span)
+            if !tplet_emit_struct_fields(pat.pat_fields, temp, span) {
+                p.had_error = true
+                p.error_count = p.error_count + 1
+                print("error[E478]: use match for refutable struct fields\n")
+            }
             return (p, Stmt {
                 kind: StmtKind::StmtLet,
                 span: span,
                 name: temp,
                 ty: ty_opt,
                 expr: Some(init_box),
-                target: None,
+                target: Some(Box::new(tplet_struct_type(pat,span))),
                 assign_op: AssignOp::AssignEq,
             })
         }
