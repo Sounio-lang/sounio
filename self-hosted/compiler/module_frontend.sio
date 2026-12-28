@@ -7830,11 +7830,12 @@ fn module_frontend_pfi_note_use_targets(
     loaded: i64
 ) with IO, Mut, Panic, Div, Alloc {
     pfi_use_map_reset()
+    let root_dir = module_frontend_path_directory_slice(module_frontend_load_string_slot(&file_paths, 0))
     var x: i64 = 0
     while x < loaded && x < 256 {
         var prog: Program = (*programs)[x as usize]
         let cur_dir = module_frontend_path_directory_slice(module_frontend_load_string_slot(&file_paths, x))
-        pfi_use_map_module_begin(x)
+        pfi_use_map_module_begin(x, root_dir, module_frontend_load_string_slot(&file_paths, x))
         var cur = prog.items
         var going = true
         while going {
@@ -7880,9 +7881,10 @@ fn module_frontend_pfi_note_use_targets_from_source(
     loaded: i64
 ) with IO, Mut, Panic, Div, Alloc {
     pfi_use_map_reset()
+    let root_dir = module_frontend_path_directory_slice(module_frontend_load_string_slot(&file_paths, 0))
     var x: i64 = 0
     while x < loaded && x < 256 {
-        pfi_use_map_module_begin(x)
+        pfi_use_map_module_begin(x, root_dir, module_frontend_load_string_slot(&file_paths, x))
         let imports = module_frontend_import_files_from_source(module_frontend_load_string_slot(&file_paths, x))
         var i: i64 = 0
         while i < imports.count {
@@ -8340,9 +8342,9 @@ pub fn module_frontend_compile_imported_to_file_for_target(
     explicit_target: bool,
 ) -> i32 with IO, Mut, Div, Panic, Alloc {
     let target = native_resolve_target(requested_target, "auto", explicit_target)
-    let previous_math = checker_swap_native_libm((target.arch_id == ARCH_AARCH64() && target.os_id == OS_MACOS()) || (target.arch_id == ARCH_X86_64() && target.os_id == OS_LINUX()))
-    let previous_workers = lower_swap_linux_workers(target.arch_id == ARCH_X86_64() && target.os_id == OS_LINUX())
-    let previous_closures = lower_swap_native_closure_envs((target.arch_id == ARCH_AARCH64() && target.os_id == OS_MACOS()) || (target.arch_id == ARCH_X86_64() && target.os_id == OS_LINUX()))
+    let previous_math = checker_swap_native_libm(module_scalar_libm(target.arch_id, target.os_id))
+    let previous_workers = lower_swap_linux_workers(module_worker_abi(target.arch_id,target.os_id))
+    let previous_closures = lower_swap_native_closure_envs((target.arch_id == ARCH_AARCH64() && (target.os_id == OS_MACOS() || target.os_id == OS_LINUX())) || (target.arch_id == ARCH_X86_64() && target.os_id == OS_LINUX()))
     native_metal_begin(target.arch_id == ARCH_AARCH64() && target.os_id == OS_MACOS())
     ir_const_i64_begin(target.arch_id == ARCH_X86_64() && target.os_id == OS_LINUX())
     let result = module_frontend_compile_imported_to_file_target_impl(main_path, output_path, optimize, requested_target, explicit_target)
@@ -8979,9 +8981,9 @@ pub fn module_frontend_try_fast_warm_compile_to_file(
         print("\n")
     }
 
-    let previous_math = checker_swap_native_libm((target.arch_id == ARCH_AARCH64() && target.os_id == OS_MACOS()) || (target.arch_id == ARCH_X86_64() && target.os_id == OS_LINUX()))
-    let previous_workers = lower_swap_linux_workers(target.arch_id == ARCH_X86_64() && target.os_id == OS_LINUX())
-    let previous_closures = lower_swap_native_closure_envs((target.arch_id == ARCH_AARCH64() && target.os_id == OS_MACOS()) || (target.arch_id == ARCH_X86_64() && target.os_id == OS_LINUX()))
+    let previous_math = checker_swap_native_libm(module_scalar_libm(target.arch_id, target.os_id))
+    let previous_workers = lower_swap_linux_workers(module_worker_abi(target.arch_id,target.os_id))
+    let previous_closures = lower_swap_native_closure_envs((target.arch_id == ARCH_AARCH64() && (target.os_id == OS_MACOS() || target.os_id == OS_LINUX())) || (target.arch_id == ARCH_X86_64() && target.os_id == OS_LINUX()))
     native_metal_begin(false)
     lower_merge_state_reset()
     module_frontend_global_init_compile_begin()
@@ -10714,4 +10716,17 @@ pub fn load_multimodule_epistemic_into(main_path: string, out: &! IrEpistemicSec
 
     (*out) = merged_epistemic
     multimodule_frontend_ok()
+}
+
+// Keep preflight and lowering on the same scalar math capability.
+pub fn module_scalar_libm(arch: i64, os: i64) -> bool {
+    (arch == ARCH_AARCH64() && (os == OS_MACOS() || os == OS_LINUX())) ||
+        (arch == ARCH_X86_64() && os == OS_LINUX())
+}
+
+fn module_worker_abi(arch: i64, os: i64) -> i64 {
+    if os != OS_LINUX() { return 0 }
+    if arch == ARCH_X86_64() { return 1 }
+    if arch == ARCH_AARCH64() { return 2 }
+    0
 }

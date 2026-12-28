@@ -1,0 +1,1 @@
+One-call callback contracts now check covered match arms, including guard fallthrough and nested product bindings. The source-tracking bootstrap reserves 24 MiB for merged source and reports truncated extern names.
