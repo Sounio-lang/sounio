@@ -85,3 +85,14 @@ product is below N. It remains data-dependent and is bounded by total muls.
 The companion C++23 program computes the shape-fixed coefficients and bounds
 from the dimensions and launch schedule. The runtime comparison checks the
 fixed cells, all listed relations, and the two aggregate sums.
+
+## Outcome
+
+The census in Slurm job 59717 measured 12,939,264 attention-score
+multiplications at site 34 (`cuda_paged_gqa_warp`, local site 1), against
+51,757,056 predicted. The instruction executes once per thread and key
+after the dot loop. All other 205 sites matched their predictions.
+
+The observed totals were 185,892,568,897 FMAs and 109,809,394 muls,
+with B = 463,872, E = 23,482,233, and O = 3,833,856. The corrected
+multiplication total is 59,011,072 + O + 2E.

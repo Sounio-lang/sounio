@@ -8,6 +8,7 @@ using Count = std::uint64_t;
 int main() {
     constexpr Count hidden = 4096, inter = 12288, vocab = 151936;
     constexpr Count layers = 36, q_heads = 32, kv_heads = 8, head = 128;
+    constexpr Count warp_threads = 32;
     constexpr Count prompt = 19, output = 8, decode = output - 1;
     constexpr Count positions = prompt + decode;
     constexpr std::array widths{8, 8, 3};
@@ -29,9 +30,11 @@ int main() {
     const Count scores = layers * q_heads * (positions * (positions + 1) / 2);
     const Count updates = scores - layers * q_heads * positions;
     const Count dot = scores * head;
-    const Count exp_calls = swiglu + updates * 32;
+    // Site 34 scales the score once per thread and key after the dot loop.
+    const Count score_mul = scores * warp_threads;
+    const Count exp_calls = swiglu + updates * warp_threads;
     const Count fixed_fma = gemv + gemm + rms + add_rms + qk + dot + updates * head;
-    const Count fixed_mul = 2 * (rms + add_rms) + 4 * qk + swiglu + dot;
+    const Count fixed_mul = 2 * (rms + add_rms) + 4 * qk + swiglu + score_mul;
 
     const auto print = [](std::string_view name, Count count) {
         std::cout << name << '\t' << count << '\n';
@@ -53,9 +56,10 @@ int main() {
     print("qk_norm_fma", qk);
     print("qk_norm_per_mul_site", qk / 2);
     print("swiglu_mul", swiglu);
-    print("gqa_dot_fma_and_score_mul_each", dot);
+    print("gqa_dot_fma", dot);
+    print("gqa_score_mul", score_mul);
     print("gqa_update_fma_combined", updates * head);
-    print("gqa_postfirst_thread_keys", updates * 32);
+    print("gqa_postfirst_thread_keys", updates * warp_threads);
     print("gqa_output_mul_max", positions * layers * q_heads * head);
     print("exp_calls_max_active_per_site", exp_calls);
     print("fma_fixed_contribution", fixed_fma);
