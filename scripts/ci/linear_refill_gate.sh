@@ -276,7 +276,8 @@ case ${1:-} in
     accept "$dir/forwardrecord.sio" 128
     accept "$dir/forwardmatch.sio" 128
     accept "$dir/forwardsum.sio" 115
-    reject "$dir/forwardsumowner.sio" E009 E009 "a closure with linear captures"
+    reject "$dir/forwardsumowner.sio" E009 "E009|E478" "a closure with linear captures"
+    grep -Fq "error[E478]" "$tmp/log"
     reject "$dir/forwardmatchskip.sio" E009 E009 "a closure with linear captures"
     reject "$dir/forwardrecordskip.sio" E009 E009 "a closure with linear captures"
     reject "$dir/forwardtupleduplicate.sio" E009 E009 "a closure with linear captures"

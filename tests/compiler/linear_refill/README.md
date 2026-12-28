@@ -74,6 +74,29 @@ For a payload variant the pattern must account for the actual positional
 or named fields of that variant. [enum.sio](enum.sio) consumes a single
 reading. [enumreuse.sio](enumreuse.sio) attempts the transfer twice.
 
+Before transferring a payload the checker validates the pattern's enum
+and tag, including for borrowed subjects and named fields. An unrelated
+owner or missing tag receives E478 even with a wildcard fallback. This
+applies to ordinary functions as well as wrappers. An invalid pattern
+recovers the local names for diagnostics without granting ownership
+of the declared payload. [forwardsumowner.sio](forwardsumowner.sio)
+therefore reports E478 on the pattern and E009 at the linear closure
+call without a spurious unbound-variable diagnostic.
+
+A specialized enum can name its registered template, as exercised by
+[enum_generic_payload_basic.sio](../../run-pass/enum_generic_payload_basic.sio).
+An integer discriminant can match a qualified declared unit variant
+without bindings, as in [native_enum_basic.sio](../../run-pass/native_enum_basic.sio).
+An integer cannot supply variant payloads. For a qualified constructor
+the checker reads the segment immediately before the tag. This comparison
+does not distinguish unrelated modules with identically named enums.
+
+[VariantOwners.lean](../../../formal/VariantOwners.lean) models qualifier
+resolution, tag membership, the registered template and the restriction
+on integer discriminants. It assumes faithful declaration and origin
+tables. The linear pattern gate checks the two-owner, three-tag grid
+from Lean plus borrowed, named, generic, built-in and integer controls.
+
 The built-in constructors Some, Ok and Err consume their argument and retain
 its type. Option and Result with owned contents require full tag coverage.
 Guarded arms do not by themselves cover a tag. [opalias.sio](opalias.sio)

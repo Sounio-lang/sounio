@@ -220,3 +220,59 @@ check '13 29'
 sed -i 's/pub id/id/' "$tmp/items.sio"
 reject E259
 echo "LINEAR_PATTERN_OK accepted=$yes rejected=$no module_visibility=passed"
+
+# The same constructor names belong to two distinct enums. A wildcard
+# ensures simple non-exhaustiveness cannot explain any rejection.
+lean4 -o "$tmp/VariantOwners.olean" formal/VariantOwners.lean | tee "$tmp/owners-audit"
+[[ $(grep -c "^'VariantOwners\." "$tmp/owners-audit") == 8 ]]
+if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/owners-audit";then exit 1;fi
+printf 'import VariantOwners\n#eval VariantOwners.rows\n' >"$tmp/owners.lean"
+lean4 "$tmp/owners.lean" >"$tmp/owners"
+[[ $(wc -l <"$tmp/owners") == 12 ]]
+owners=(Packet Other)
+patterns=('Sample(n)' Empty Absent)
+values=('Sample(3)' Empty)
+decl='enum Packet { Sample(i64), Empty }
+enum Other { Sample(i64), Empty }'
+executed=0
+rejected=0
+while read -r subject owner tag valid;do
+    cat >"$file" <<SIO
+$decl
+fn inspect(x:${owners[subject]}) -> i64 {
+    match x { ${owners[owner]}::${patterns[tag]} => 7, _ => 0 }
+}
+fn main() -> i64 with IO {
+    print_int(inspect(${owners[subject]}::${values[tag]:-Empty})) print("\n")
+    0
+}
+SIO
+    if [[ $valid == true ]];then
+        check 7
+        executed=$((executed+1))
+    else
+        reject E478
+        rejected=$((rejected+1))
+    fi
+done <"$tmp/owners"
+bad_owner() {
+    cat >"$file" <<SIO
+$1
+fn inspect(x:$2) -> i64 { match x { $3 => 7, _ => 0 } }
+fn main() -> i64 { 0 }
+SIO
+    reject E478
+    rejected=$((rejected+1))
+}
+bad_owner "$decl" '&Packet' 'Other::Sample(n)'
+bad_owner 'enum Packet { Sample { n:i64 }, Empty }
+enum Other { Sample { n:i64 }, Empty }' Packet 'Other::Sample { n }'
+bad_owner '' 'Option<i64>' 'Result::Some(n)'
+bad_owner '' 'Result<i64,i64>' 'Option::Ok(n)'
+bad_owner '' i64 'Some(n)'
+bad_owner "$decl" i64 'Packet::Sample(n)'
+bad_owner "$decl" i64 'Packet::Absent'
+bad_owner 'enum Packet<T> { Sample(T), Empty }
+enum Other<T> { Sample(T), Empty }' 'Packet<i64>' 'Other::Sample(n)'
+[[ $executed == 4 && $rejected == 16 ]]
+echo "VARIANT_OWNERS_OK executed=$executed rejected=$rejected"
