@@ -49,8 +49,10 @@ expected = {
     249: (218, "f128/f256 is reserved for compiler-owned format identity"),
     250: (219, "call to an `extern \\\"C\\\"` function the native backend does not implement"),
 }
-emit_counts = {247: 3, 248: 2, 249: 0, 250: 3}
+emit_counts = {247: 3, 248: 2, 249: 0, 250: 5}
 failures = []
+if checker.count("if checker_ffi_binding_collision(") != 2:
+    failures.append("expected both E250 declared FFI collision checks")
 
 for new, (old, message) in expected.items():
     arm_prefix = f'else if code == {new} {{ print("{message}'

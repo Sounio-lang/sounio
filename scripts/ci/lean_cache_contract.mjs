@@ -12,7 +12,7 @@ const w=fs.readFileSync(path.join(root,'.github/workflows/ci.yml'),'utf8');
 const JOBS=[
  {id:'lean-proofs',next:'\n  bootstrap-proofs:',prefix:'lean-build-v1-',trees:'            formal/.lake\n            formal/lean4/.lake\n',
   inputs:['formal/**','!formal/**/.lake/**','scripts/ci/*lean*.sh','scripts/ci/epistemic_measure_correspondence_gate.sh','.github/workflows/ci.yml'],
-  hash:'14499d397714c6e828e16c9a57fa4774de09e578c6720a0132e6c97af6fb85dc'},
+  hash:'9c0464c6da025edc7bbcace6871006371eb8516e69580cfeb9af95d41f37ac77'},
  {id:'bootstrap-proofs',next:'\n  website:',prefix:'bootstrap-build-v1-',trees:'            formal/.lake\n',
   inputs:['formal/**','!formal/**/.lake/**','bootstrap/**','scripts/ci/*lean*.sh','.github/workflows/ci.yml'],
   hash:'cc91e3a18bd4474b541cfc998ee9dd44fdf44d81dd58888fcc58e2020c2fd1ed'},
@@ -58,6 +58,7 @@ if(process.argv.includes('--selftest')) {
   s=>s.replace('      - name: Build all default-target proof modules\n','      - name: Build all default-target proof modules\n        if: false\n'),
   s=>s.replace('run: bash scripts/ci/antigarbling_fusion_lean_gate.sh','run: echo skipped'),
   s=>s.replace('run: bash scripts/ci/binary32_det_silicon_gate.sh','run: echo skipped'),
+  s=>s.replace('run: bash scripts/ci/check_conditional_evidence.sh','run: echo skipped'),
   s=>s.replace('run: bash scripts/ci/robust_many_gate.sh','run: echo skipped'),
   s=>s.replace('          lake build\n','          true\n'),
   s=>s.replace('          lake build Bootstrap x86run\n','          true\n'),

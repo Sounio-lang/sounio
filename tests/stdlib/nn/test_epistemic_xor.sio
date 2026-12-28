@@ -1,0 +1,103 @@
+//@ run-pass
+//@ requires: madaros
+//@ expect-stdout: EPISTEMIC_XOR_PASS
+
+use nn::epistemic_xor::{XorModel, XorPass, xor_init, xor_forward, xor_epoch}
+
+// 34 equally weighted points at +/- sqrt(17) sigma_i on each axis
+// reproduce the stipulated covariance exactly. Evaluate the nonlinear
+// forward map there as a scale check, not a Gaussian coverage claim.
+fn check_spread(m: &!XorModel, x: f64, y: f64, r: XorPass) with IO, Mut, Div, Panic, Epistemic {
+    var sum = 0.0
+    var squares = 0.0
+    var i = 0
+    while i < 17 {
+        let old = m.theta[i as usize]
+        let offset = 4.123105625617661 * m.sigma[i as usize]
+        m.theta[i as usize] = old + offset
+        let hi = xor_forward(m, x, y)
+        m.theta[i as usize] = old - offset
+        let lo = xor_forward(m, x, y)
+        m.theta[i as usize] = old
+        let a = hi.p - r.p
+        let b = lo.p - r.p
+        sum = sum + a + b
+        squares = squares + a * a + b * b
+        i = i + 1
+    }
+    let mean = sum / 34.0
+    let ratio = (squares / 34.0 - mean * mean) / (r.u * r.u)
+    print("finite / linear variance = "); print_f64(ratio); print("\n")
+    assert(ratio > 0.95 && ratio < 1.05)
+}
+
+fn check_outputs(m: &!XorModel, trained: bool) with IO, Mut, Div, Panic, Epistemic {
+    var s = 0
+    while s < 4 {
+        let x = if s >= 2 { 1.0 } else { 0.0 }
+        let y = if s % 2 == 1 { 1.0 } else { 0.0 }
+        let r = xor_forward(m, x, y)
+        assert(r.u > 0.0)
+        if trained {
+            check_spread(m, x, y, r)
+            if x == y { assert(r.p < 0.02) } else { assert(r.p > 0.98) }
+        }
+        // Central differences use only nominal outputs. Reconstruct the
+        // independent-source variance without using the GUM intrinsics.
+        let step = 0.00001
+        var v = 0.0
+        var i = 0
+        while i < 17 {
+            let old = m.theta[i as usize]
+            m.theta[i as usize] = old + step
+            let hi = xor_forward(m, x, y)
+            m.theta[i as usize] = old - step
+            let lo = xor_forward(m, x, y)
+            m.theta[i as usize] = old
+            let fd = (hi.p - lo.p) / (2.0 * step)
+            let delta = fd - r.jac[i as usize]
+            assert(delta > -1e-8 && delta < 1e-8)
+            let term = fd * m.sigma[i as usize]
+            v = v + term * term
+            i = i + 1
+        }
+        let ratio = r.u * r.u / v
+        assert(ratio > 0.999999 && ratio < 1.000001)
+        s = s + 1
+    }
+}
+
+fn main() with IO, Mut, Div, Panic, Epistemic {
+    var m = xor_init()
+    check_outputs(&!m, false)
+    let initial = xor_epoch(&!m, 0.0)
+    assert(initial > 0.28 && initial < 0.29)
+    var epoch = 0
+    while epoch < 10000 {
+        let loss = xor_epoch(&!m, 4.0)
+        assert(loss >= 0.0 && loss <= 1.0)
+        epoch = epoch + 1
+    }
+    let final_loss = xor_epoch(&!m, 0.0)
+    assert(final_loss < 0.0001)
+    check_outputs(&!m, true)
+
+    let base = xor_forward(&m, 1.0, 1.0)
+    var i = 0
+    while i < 17 {
+        assert(m.sigma[i as usize] == 0.01 + 0.001 * (i as f64))
+        m.sigma[i as usize] = 2.0 * m.sigma[i as usize]
+        i = i + 1
+    }
+    let twice = xor_forward(&m, 1.0, 1.0)
+    assert(twice.p == base.p)
+    assert(twice.u / base.u > 1.999999 && twice.u / base.u < 2.000001)
+    i = 0
+    while i < 17 {
+        m.sigma[i as usize] = 0.0
+        i = i + 1
+    }
+    let exact = xor_forward(&m, 1.0, 1.0)
+    assert(exact.p == base.p && exact.u == 0.0)
+    print("EPISTEMIC_XOR_PASS\n")
+}
