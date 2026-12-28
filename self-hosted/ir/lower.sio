@@ -5024,6 +5024,7 @@ struct Lowerer {
     allow_direct_capturing_closure_literal: bool,
     // Consumed at entry to a block whose value initializes a binding.
     capture_block_tail: bool,
+    hidden_rows: Option<Box<LowerHiddenRow>>,
     pending_variance_reg: i64,
     // β-Madaros multi-channel FO GUM (lean_single β¹⁰/β¹¹ parity target).
     // Var(y) = Σ_k (∂y/∂x_k)² · σ²_k with up to FO_MAX_CH (64) channels per function.
@@ -5591,7 +5592,7 @@ fn lowerer_new() -> Lowerer with Alloc, Mut, Panic, Div {
         fx_frame_fn: -1,
         fx_clause_frame_reg: -1,
         allow_direct_capturing_closure_literal: false,
-        capture_block_tail: false, pending_variance_reg: -1,
+        capture_block_tail: false, hidden_rows: None, pending_variance_reg: -1,
         fo_nchan: 0,
         fo_sigma2: [-1; 64],
         fo_expr_sens: [-1; 64],
@@ -6219,7 +6220,7 @@ fn lowerer_new_from_program_summary(summary: &IrProgramSummary, epistemic: &IrEp
         fx_frame_fn: -1,
         fx_clause_frame_reg: -1,
         allow_direct_capturing_closure_literal: false,
-        capture_block_tail: false, pending_variance_reg: -1,
+        capture_block_tail: false, hidden_rows: None, pending_variance_reg: -1,
         fo_nchan: 0,
         fo_sigma2: [-1; 64],
         fo_expr_sens: [-1; 64],
@@ -6285,7 +6286,7 @@ fn lowerer_new_from_program_summary_owned(summary: IrProgramSummary, epistemic: 
         fx_frame_fn: -1,
         fx_clause_frame_reg: -1,
         allow_direct_capturing_closure_literal: false,
-        capture_block_tail: false, pending_variance_reg: -1,
+        capture_block_tail: false, hidden_rows: None, pending_variance_reg: -1,
         fo_nchan: 0,
         fo_sigma2: [-1; 64],
         fo_expr_sens: [-1; 64],
@@ -6350,7 +6351,7 @@ fn lowerer_from_acc_module(module: Box<IrModule>) -> Lowerer with Alloc, Mut, Pa
         fx_frame_fn: -1,
         fx_clause_frame_reg: -1,
         allow_direct_capturing_closure_literal: false,
-        capture_block_tail: false, pending_variance_reg: -1,
+        capture_block_tail: false, hidden_rows: None, pending_variance_reg: -1,
         fo_nchan: 0,
         fo_sigma2: [-1; 64],
         fo_expr_sens: [-1; 64],
@@ -33825,7 +33826,8 @@ impl Lowerer {
             Some(blk) => {
                 var current = &(*blk).stmts
                 var lo = self
-                var hidden: Option<Box<LowerHiddenRow>> = None
+                let outer_rows = lo.hidden_rows
+                lo.hidden_rows = None
                 var last_v: i64 = -1
                 var found = false
                 // #1706: an arm's own `let`s must be bound before its tail is
@@ -33847,7 +33849,6 @@ impl Lowerer {
                             let mutable_slot = stmt_ref.kind == StmtKind::StmtVar
                             if (stmt_ref.kind == StmtKind::StmtLet || mutable_slot) && !skip_later_expr {
                                 if lower_opt_expr_relower_safe(&stmt_ref.expr) {
-                                    hidden = lo.fo_save_hidden(stmt_ref.name,hidden)
                                     let lp = lo.lower_let_stmt_ref(stmt_ref, mutable_slot)
                                     lo = lp.0
                                 } else {
@@ -33906,7 +33907,8 @@ impl Lowerer {
                     }
                 }
                 lo.scope_depth = lo.scope_depth - 1
-                lo = lo.fo_restore_hidden(hidden)
+                lo = lo.fo_restore_hidden(lo.hidden_rows)
+                lo.hidden_rows = outer_rows
                 (*lo.locals).count = saved_tail_locals
                 if found {
                     (lo, last_v)
@@ -39550,6 +39552,18 @@ impl Lowerer {
         }
     }
 
+    fn fo_capture_variance(self, e: &Expr) -> Lowerer with Mut, Panic, Div, Alloc, IO {
+        let variance = self.lower_expr_variance_ref(e)
+        var lo = variance.0
+        lo.pending_variance_reg = variance.1
+        var channel: i64 = 0
+        while channel < FO_MAX_CH {
+            lo.fo_pending_sens[channel as usize] = lo.fo_expr_sens[channel as usize]
+            channel = channel + 1
+        }
+        lo
+    }
+
     fn fo_visible_row(self, name: Name) -> i64 with Mut, Panic, Div {
         var i: i64 = 0
         while i < self.fo_bind_count {
@@ -39560,7 +39574,6 @@ impl Lowerer {
     }
 
     fn fo_save_hidden(self, name: Name, parent: Option<Box<LowerHiddenRow>>) -> Option<Box<LowerHiddenRow>> with Mut, Panic, Div, Alloc {
-        if self.local_decl_scope(name) < 0 { return parent }
         let row = self.fo_visible_row(name)
         var saved = Box::new(LowerHiddenRow {
             name: name, row: row, depth: 0, residual: -1, written: 0,
@@ -39628,7 +39641,8 @@ impl Lowerer {
 
     fn lower_block_ref(self, blk: &Block) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
         var lo = self
-        var hidden: Option<Box<LowerHiddenRow>> = None
+        let outer_rows = lo.hidden_rows
+        lo.hidden_rows = None
         let capture_tail = lo.capture_block_tail
         lo.capture_block_tail = false
         if lower_live_diag_enabled() { print("lower_live: block_begin\n") }
@@ -39660,9 +39674,6 @@ impl Lowerer {
                     match (*list).tail {
                         Some(rest) => { is_tail_stmt = false }
                         _ => { is_tail_stmt = true }
-                    }
-                    if stmt_ref.kind == StmtKind::StmtLet || stmt_ref.kind == StmtKind::StmtVar {
-                        hidden = lo.fo_save_hidden(stmt_ref.name, hidden)
                     }
                     let value_tail = capture_tail && is_tail_stmt && stmt_ref.kind == StmtKind::StmtExpr
                     if value_tail {
@@ -39734,14 +39745,7 @@ impl Lowerer {
                     if value_tail && lo.pending_variance_reg < 0 && !lower_plain_block(&stmt_ref.expr) {
                         match stmt_ref.expr {
                             Some(tail) => {
-                                let variance = lo.lower_expr_variance_ref(&(*tail))
-                                lo = variance.0
-                                lo.pending_variance_reg = variance.1
-                                var channel: i64 = 0
-                                while channel < FO_MAX_CH {
-                                    lo.fo_pending_sens[channel as usize] = lo.fo_expr_sens[channel as usize]
-                                    channel = channel + 1
-                                }
+                                lo = lo.fo_capture_variance(&(*tail))
                             }
                             None => {}
                         }
@@ -39768,7 +39772,8 @@ impl Lowerer {
         if lo.scope_depth > 0 {
             lo.scope_depth = lo.scope_depth - 1
         }
-        lo = lo.fo_restore_hidden(hidden)
+        lo = lo.fo_restore_hidden(lo.hidden_rows)
+        lo.hidden_rows = outer_rows
         (*lo.locals).count = saved_local_count
         if lower_live_diag_enabled() {
             print("lower_live: block_end reg=")
@@ -41106,6 +41111,39 @@ impl Lowerer {
                 None => {}
             }
         }
+        // Finish evaluating a shadowing RHS against the previous binding.
+        // Only then save the row, so writes in the initializer survive.
+        if lo.local_decl_scope(s.name) >= 0 && US_FN_UNSOURCED == 0 {
+            if lo.pending_variance_reg < 0 && !lower_plain_block(&s.expr) {
+                match s.expr {
+                    Some(rhs) => {
+                        if lo.expr_result_is_float_ref(&(*rhs)) {
+                            let saved_drop = TG_DROP
+                            TG_DROP = 0
+                            lo = lo.fo_capture_variance(&(*rhs))
+                            if TG_DROP == 1 { tg_taint(s.name) }
+                            TG_DROP = saved_drop
+                        }
+                    }
+                    None => {}
+                }
+            }
+            lo.hidden_rows = lo.fo_save_hidden(s.name,lo.hidden_rows)
+            let old = lo.fo_visible_row(s.name)
+            if old >= 0 {
+                var table = lo.fo_bind
+                (*table).resid[old as usize] = -1
+                (*table).depth[old as usize] = lo.loop_depth
+                FO_RESID_NZ[old as usize] = 0
+                var channel: i64 = 0
+                while channel < FO_MAX_CH {
+                    (*table).sens[(old * FO_MAX_CH + channel) as usize] = -1
+                    channel = channel + 1
+                }
+                lo.fo_bind = table
+                lo = lo.so_clear_hess_row(old)
+            }
+        }
         let slot_before = (*lo.locals).count
         lo = lo.bind_local(s.name, bind_reg, is_mut)
         if alias && (*lo.locals).count > slot_before {
@@ -41821,7 +41859,7 @@ impl Lowerer {
             lo.pending_variance_reg = -1
             // Pending FO sens from Knowledge.value extraction (or measure).
             lo = lo.fo_bind_pending_to_local(s.name)
-            if lower_plain_block(&s.expr) { lo = lo.so_bind_local_hess(s.name) }
+            if lower_plain_block(&s.expr) || lo.fo_visible_row(s.name) >= 0 && lo.so_enabled { lo = lo.so_bind_local_hess(s.name) }
         } else if !lower_plain_block(&s.expr) {
             // β-Madaros: bind FO variance for a float RHS (k.value, a*b, 4.0*x, …)
             // so variance_of(local) works after `let x = <expr>`. Integer/bool/
