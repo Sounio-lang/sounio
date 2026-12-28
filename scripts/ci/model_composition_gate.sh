@@ -46,7 +46,7 @@ fn main() -> i64 with IO, Epistemic {
 }
 SIO
 lean4 formal/Arm64LabelFixups.lean | tee "$tmp/labels.audit"
-[[ $(grep -c "^'Arm64LabelFixups\." "$tmp/labels.audit") == 7 ]]
+[[ $(grep -c "^'Arm64LabelFixups\." "$tmp/labels.audit") == 15 ]]
 if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/labels.audit";then exit 1;fi
 lean4 -o "$tmp/ModelComposition.olean" formal/ModelComposition.lean | tee "$tmp/composition.audit"
 [[ $(grep -c "^'ModelComposition\." "$tmp/composition.audit") == 16 ]]
