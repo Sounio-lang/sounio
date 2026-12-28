@@ -132,7 +132,7 @@ else
     case "$path" in scripts/ci/evidence_rules_gate.sh|scripts/ci/evidence_workers_gate.sh|examples/epistemic/parallel_evidence/*|examples/epistemic/runtime_evidence/*|formal/EvidenceArithmetic.lean|formal/EvidenceReach.lean|formal/EvidenceTransport.lean|formal/LiveCancellation.lean|formal/OperationalPayload.lean|formal/ParallelEvidence.lean|formal/WorkerGroup.lean|tests/compiler/finite_evidence.txt|tests/compiler/evidence_families.txt) mark compiler; recognized=true ;; esac
     case "$path" in scripts/ci/history_polynomial_gate.sh|formal/HistoryPolynomial.lean|tests/compiler/history_polynomial/*) mark compiler; recognized=true ;; esac
     case "$path" in scripts/ci/evidence_records_gate.sh|formal/AtomicRecord.lean|formal/BuiltinRecord.lean|examples/epistemic/evidence_records/*) mark compiler; recognized=true ;; esac
-    case "$path" in scripts/ci/runtime_study_gate.sh|formal/SampleWindow.lean|formal/BoundObservations.lean|formal/RuntimeStudy.lean|examples/epistemic/runtime_study/*) mark compiler; recognized=true ;; esac
+    case "$path" in scripts/ci/runtime_study_gate.sh|formal/SampleConsumption.lean|formal/SampleWindow.lean|formal/BoundObservations.lean|formal/RuntimeStudy.lean|examples/epistemic/runtime_study/*) mark compiler; recognized=true ;; esac
     case "$path" in scripts/ci/study_route_gate.sh|formal/StudyRoute.lean) mark compiler; recognized=true ;; esac
     case "$path" in scripts/ci/source_models_gate.sh|formal/SourceModels.lean|formal/SourceRecord.lean|examples/epistemic/source_models/*) mark compiler; recognized=true ;; esac
     case "$path" in scripts/ci/model_composition_gate.sh|formal/Arm64LabelFixups.lean|formal/ModelComposition.lean) mark compiler; recognized=true ;; esac

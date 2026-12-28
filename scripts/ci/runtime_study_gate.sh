@@ -106,6 +106,11 @@ require_nonempty_file "$tmp/window.audit" "empty Lean report for SampleWindow"
 reports=$(count_matches "^'SampleWindow\." "$tmp/window.audit")
 [[ $reports -eq 6 ]] || gate_fail "expected 6 SampleWindow axiom reports, got $reports"
 if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/window.audit";then exit 1;fi
+lean4 formal/SampleConsumption.lean >"$tmp/consume.audit" || { cat "$tmp/consume.audit";exit 1; }
+require_nonempty_file "$tmp/consume.audit" "empty Lean report for SampleConsumption"
+reports=$(count_matches "^'SampleConsumption\." "$tmp/consume.audit")
+[[ $reports -eq 6 ]] || gate_fail "expected 6 SampleConsumption axiom reports, got $reports"
+if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/consume.audit";then exit 1;fi
 printf 'import SampleWindow\n#eval SampleWindow.rows\n' >"$tmp/window.lean"
 lean4 "$tmp/window.lean" >"$tmp/windows"
 [[ $(wc -l <"$tmp/windows") == 160 ]]
@@ -130,6 +135,19 @@ fn main() -> i64 with IO, Epistemic {
     print_int(save("s9223372036854775806",9223372036854775806)) print("\n")
     print_int(save("s9223372036854775807",9223372036854775807)) print("\n")
     print_int(save("invalid",0-1)) print("\n")
+    0
+}
+SIO
+sed '/^fn save/,$d' "$tmp/stamp.sio" >"$tmp/consume_source.sio"
+cat >>"$tmp/consume_source.sio" <<'SIO'
+fn take_loss(now:i64) -> i64 with IO, Epistemic {
+    let a = consume_sample_at(9223372036854775807,loss,"s100",17,23,100,now,10,"loss.used",3,20)
+    resolve_evidence(a,ok,bad)
+}
+fn main() -> i64 with IO, Epistemic {
+    print_int(take_loss(111)) print(" ")
+    print_int(take_loss(110)) print(" ")
+    print_int(take_loss(110)) print("\n")
     0
 }
 SIO
@@ -176,7 +194,7 @@ for arch in host arm;do
     mkdir "$dir"
     opts=() run=()
     if [[ $arch == arm ]];then opts=(--target aarch64-linux);run=(qemu-aarch64);fi
-    for name in sample_writer sample_reader stale_reader window stamp stamp_checks window_matrix pinned mismatch acquire verify bound writer reader contrast_writer contrast_reader builtin_writer builtin_reader pair local order promote matrix builtin_discover discover policy;do
+    for name in consume_source consume consume_reader sample_writer sample_reader stale_reader window stamp stamp_checks window_matrix pinned mismatch acquire verify bound writer reader contrast_writer contrast_reader builtin_writer builtin_reader pair local order promote matrix builtin_discover discover policy;do
         "$SOUC_BIN" build "$tmp/$name.sio" "${opts[@]}" -o "$dir/$name" >"$tmp/log" 2>&1 ||
             { echo "$arch failed to compile $name";tail -18 "$tmp/log";exit 1; }
     done
@@ -191,6 +209,11 @@ for arch in host arm;do
             timeout 20 "${run[@]}" "./$bin" >out
             diff -u ../builtin.expected out
         done
+        timeout 30 "${run[@]}" ./consume_reader >out
+        diff -u ../builtin.expected out
+        for file in *.sample;do cmp "$file" "${file%.sample}.used";done
+        timeout 30 "${run[@]}" ./consume_reader >out
+        [[ $(wc -l <out) == 54 && $(grep -cx -- '-1' out) == 54 ]]
         cmp 43.sample ../sample.reference
         timeout 20 "${run[@]}" ./stale_reader >out
         [[ $(wc -l <out) == 54 && $(grep -cx -- '-1' out) == 54 ]]
@@ -285,6 +308,8 @@ for arch in host arm;do
         expect promote '9999999 -7 9999999 67'
         expect stamp $'150\n150\n150\n150\n-1'
         [[ ! -e invalid ]]
+        expect consume_source '-1 150 -1'
+        cmp s100 loss.used
         timeout 30 "${run[@]}" ./window_matrix >window.got
         diff -u ../window.expected window.got
         expect window $'study 42 contrast -7\nstudy 42 contrast -7\nstudy 42 failure 1\nstudy 42 failure 1'
@@ -302,6 +327,17 @@ for arch in host arm;do
             expect stamp_checks "${expected_stamp/contrast -7/failure 1}"
         done
         mv pristine sample.evd
+        mkdir race
+        cp sample.evd race/
+        # A false claim must leave the receipt available for a corrected retry.
+        cp sample.evd pristine
+        printf '8' | dd of=sample.evd bs=1 seek=$(($(wc -c <sample.evd)-1)) conv=notrunc status=none
+        expect consume 'study 42 failure 1'
+        [[ ! -e 17-23.used ]]
+        mv pristine sample.evd
+        expect consume 'study 42 contrast -7'
+        cmp sample.evd 17-23.used
+        expect consume 'study 42 failure 1'
         rm sample.evd
         echo "$arch verified 160 temporal cases, identity, order, version and invalid publication"
         expect pair '12 -1 42'
@@ -321,6 +357,23 @@ done
 cmp "$tmp/host/reading.evd" "$tmp/arm/reading.evd"
 [[ $(cd "$tmp/arm" && timeout 10 ../host/verify) == 150 ]]
 [[ $(cd "$tmp/host" && timeout 10 qemu-aarch64 ../arm/verify) == 150 ]]
+# Every process competes for the same leaf, including across Linux ABIs.
+for arch in host arm;do
+    (
+        cd "$tmp/$arch/race"
+        pids=()
+        for i in {1..8};do
+            timeout 20 ../../host/consume >"x$i" & pids+=($!)
+            timeout 20 qemu-aarch64 ../../arm/consume >"a$i" & pids+=($!)
+        done
+        for pid in "${pids[@]}";do wait "$pid";done
+        cat x[1-8] a[1-8] >all
+        [[ $(wc -l <all) == 16 && $(grep -cx 'study 42 contrast -7' all) == 1 ]]
+        [[ $(grep -cx 'study 42 failure 1' all) == 15 ]]
+        cmp sample.evd 17-23.used
+    )
+done
+echo 'Exclusive consumption passed on 54 records per ABI and two mixed 16-process races'
 echo 'Full-width study IDs replayed and discovered across architectures'
 reject() {
     local name=$1 code=$2 body=$3 rc=0
@@ -361,6 +414,10 @@ reject discover_id E468 'let a = report(discover_study(42,"FCausalEffect","file.
 reject discover_path E468 'let a = report(discover_study("FCausalEffect",42))'
 reject discover_missing E040 'let t = discover_study("FCausalEffect","file.evd")'
 reject discover_family E009 'let a = report(discover_study("FAcquisitionPolicy","file.evd"))'
+reject consume_path E468 'let t = report(consume_sample_at(42,"FCausalEffect","x",1,2,3,4,5,0,12,5))'
+reject consume_missing E468 'let t = report(consume_sample_at(42,"FCausalEffect","x",1,2,3,4,5,12,5))'
+reject consume_drop E040 'let t = consume_sample_at(42,"FCausalEffect","x",1,2,3,4,5,"y",12,5)'
+reject consume_twice E039 'let t = consume_sample_at(42,"FCausalEffect","x",1,2,3,4,5,"y",12,5) let x = report(t) let y = report(t)'
 reject stamp_arity E468 'let t = report(try_record_sample(42,"FCausalEffect","x",1,2,3,12))'
 reject stamp_device E468 'let t = report(try_record_sample(42,"FCausalEffect","x",true,2,3,12,5))'
 reject stamp_age E468 'let t = report(replay_sample_at(42,"FCausalEffect","x",1,2,3,4,true,12,5))'
@@ -374,15 +431,15 @@ reject bound_path E468 'let a = report(replay_study_inputs(42,"FCausalEffect",1,
 reject bound_drop E040 'let a = replay_study_inputs(42,"FCausalEffect","x",12,5)'
 reject bound_twice E039 'let a = replay_study_inputs(42,"FCausalEffect","x",12,5) let x = report(a) let y = report(a)'
 sed 's/replay_study(id,"FCausalEffect","contrast.evd")/replay_study_inputs(id,"FCausalEffect","contrast.evd",12,5)/' "$src/reader.sio" >"$tmp/bound_reader.sio"
-for name in reader writer discover bound_reader;do
-    sed -e '/use handlers/d' -e 's/with Epistemic, IO.*{/with Epistemic {/' \
+for name in reader writer discover bound_reader consume;do
+    sed -e '/use handlers/d' -E -e 's/with (Epistemic, IO|IO, Epistemic).*\{/with Epistemic {/' \
         -e 's/let id = .*/let id = 42/' -e '/print_int/d' "$tmp/$name.sio" >"$tmp/no_io.sio"
     if "$SOUC_BIN" build "$tmp/no_io.sio" -o "$tmp/no_io" >"$tmp/log" 2>&1 ||
         [[ -e "$tmp/no_io" ]] || ! grep -Fq 'error[E035]' "$tmp/log";then
         echo "expected IO requirement for $name";tail -12 "$tmp/log";exit 1
     fi
 done
-echo '36 negative ownership, identity, projection, signature and effect controls passed'
+echo '41 negative ownership, identity, projection, signature and effect controls passed'
 
 # A late error leaves a complete but unconfirmed record. The handler must
 # receive the requested ID even when publication fails after linking.
@@ -392,6 +449,24 @@ if [[ ${SOUNIO_TRACE_RECORDS:-0} == 1 ]];then
         mkdir faults
         cd faults
         printf '%42s' '' >study.dat
+        for point in fsync:1 linkat:1 fsync:2;do
+            (
+                mkdir "$point"
+                cd "$point"
+                cp ../../race/sample.evd .
+                call=${point%:*}
+                got=$(timeout 10 strace -o trace -e inject="$call:error=EIO:when=${point#*:}" ../../consume)
+                grep -q "^$call(.*EIO.*INJECTED" trace
+                [[ $got == 'study 42 failure 1' ]]
+                if [[ $point == fsync:2 ]];then
+                    cmp sample.evd 17-23.used
+                    [[ $(timeout 8 ../../consume) == 'study 42 failure 1' ]]
+                else
+                    [[ ! -e 17-23.used ]]
+                    [[ $(timeout 8 ../../consume) == 'study 42 contrast -7' ]]
+                fi
+            )
+        done
         for point in fsync:1 linkat:1 fsync:2;do
             call=${point%:*}
             got=$(timeout 10 strace -o trace -e inject="$call:error=EIO:when=${point#*:}" ../writer)

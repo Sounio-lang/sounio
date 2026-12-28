@@ -117,6 +117,7 @@ def generate (dir : String) (study : Option Nat := none) : IO Unit := do
   let mut mismatch := pinned
   let mut sampleWriter := pinned
   let mut sampleReader := pinned
+  let mut consumeReader := pinned
   let mut staleReader := pinned
   let mut reader := "fn main() -> i64 with IO, Epistemic {\n"
   let mut expected := ""
@@ -145,6 +146,7 @@ def generate (dir : String) (study : Option Nat := none) : IO Unit := do
         s!"    let t{n} = {callText}\n    print_int(resolve_evidence(t{n},ok{k},bad{k})) print(\"\\n\")\n"
       sampleWriter := sampleWriter ++ emit s!"try_record_sample({sample},{args}{bound})"
       sampleReader := sampleReader ++ emit s!"replay_sample_at({sample},110,10,{args}{bound})"
+      consumeReader := consumeReader ++ emit s!"consume_sample_at({sample},110,10,\"{path}.used\",{args}{bound})"
       staleReader := staleReader ++ emit s!"replay_sample_at({sample},111,10,{args}{bound})"
       let changed := if a == "0" then "1" else "0"
       let wrong := String.intercalate "," ([changed,b,c,d].take (modelArity id))
@@ -160,7 +162,7 @@ def generate (dir : String) (study : Option Nat := none) : IO Unit := do
   IO.FS.writeFile (dir ++ "/builtin_writer.sio") (defs ++ writer ++ "    0\n}\n")
   IO.FS.writeFile (dir ++ "/builtin_reader.sio") (defs ++ reader ++ "    0\n}\n")
   if study.isSome then
-    for (name,code) in [("sample_writer",sampleWriter),("sample_reader",sampleReader),("stale_reader",staleReader)] do
+    for (name,code) in [("sample_writer",sampleWriter),("sample_reader",sampleReader),("stale_reader",staleReader),("consume_reader",consumeReader)] do
       IO.FS.writeFile (dir ++ s!"/{name}.sio") (defs ++ code ++ "    0\n}\n")
     IO.FS.writeFile (dir ++ "/pinned.sio") (defs ++ pinned ++ "    0\n}\n")
     IO.FS.writeFile (dir ++ "/mismatch.sio") (defs ++ mismatch ++ "    0\n}\n")
