@@ -520,20 +520,18 @@ state machine contains richer states; these are not all active language states.
 
 ### OWN-003 — Consumption must agree across tracked branches (source-observed)
 
-`checker_branch_enter_inplace`, `checker_branch_then_done_inplace`, and
-`checker_merge_if_branches_inplace` snapshot consumption, rewind before checking
-the alternative, and merge. A previously available linear binding is consumed
-after the join only when both paths consume it. Exactly one consuming path
-reports E040. A missing `else` is an unconsuming path, so “consume only if true”
-does not satisfy the requirement even when the condition is written as a
-constant in a fixture.
+`checker_check_if_expr_inplace` saves the incoming ownership state, checks
+the first arm, and restores the entry state before checking the alternative.
+`checker_record_exit` combines the paths that reach the join.
+`checker_apply_linear_exits_inplace` reports E040 for a conflict in linear
+availability. A missing `else` contributes the unchanged state. For example,
+consuming a token in the sole arm of `if 1 > 0` still leaves an inconsistent
+exit in the corresponding compile-fail fixture.
 
-This is implemented bounded branch tracking, not a complete control-flow
-resource proof. The snapshot array covers 16 nested levels; its documented
-fallback is sequential behavior beyond that level. Loops, early returns,
-matches, shadowing, and nested destructuring each need their own discriminating
-fixtures. The present chapter does not infer that a while body executes exactly
-once, or that zero-iteration loops discharge a resource obligation.
+The checker omits a terminating arm from the fallthrough join. Each such
+arm must satisfy its own exit obligations. The two branch witnesses in
+the evidence table cover balanced consumption and a missing alternative.
+They do not establish general loop or pattern coverage.
 
 ### OWN-004 — Parameters and linear closures (source-observed)
 
@@ -803,7 +801,7 @@ fixture's intended role, never a result obtained in this research pass.
 | Function value type/effect boundary | `self-hosted/check/check.sio::checker_fn_sig_effects_compatible`, `checker_fn_types_structurally_compatible_table` | `tests/run-pass/madaros_generic_hof_scalar_inference.sio`; `tests/run-pass/closure_generic_hof.sio` | `tests/compile-fail/madaros_generic_hof_inference_mismatch.sio`; `tests/compile-fail/closure_effect_escape.sio` |
 | Generics and instance identity | `self-hosted/check/specializer.sio::spec_fn_instance_find`, `spec_ensure_instance`, `spec_infer_call_type_args`, `specialize_generics_multi` | `tests/run-pass/specializer_scalar_multi_instance.sio`; `tests/run-pass/specializer_nested_targ_distinct.sio`; `tests/run-pass/kl3_specializer_four_type_params.sio` | `tests/compile-fail/kl3_specializer_five_type_params.sio`; `tests/compile-fail/turbofish_concrete_type_mismatch.sio` |
 | Traits and visibility | `self-hosted/check/defs.sio::fn_sig_table_find_method_semantic`; `self-hosted/check/check.sio::checker_collect_impl_def_inplace`; `self-hosted/check/mod.sio::check_items_verdict_boot4_with_module_map` | `tests/run-pass/trait_bounded_dispatch_multi_call_i64.sio`; `scripts/ci/madaros_trait_i64_cd_exact_gate.sh` | `tests/ui/type/generic_constraint.sio`; `tests/multimodule/visibility_fn_private_specialized_generic_main.sio` |
-| Linear consumption and branches | `self-hosted/check/check.sio::checker_check_ident_expr_inplace`, `checker_merge_if_branches_inplace`, `checker_require_current_linear_scope_consumed_inplace` | `tests/run-pass/linear_consume_once.sio`; `tests/run-pass/linear_balanced_branches.sio`; `tests/run-pass/linear_struct_destructure_let.sio` | `tests/compile-fail/linear_double_use.sio`; `tests/compile-fail/linear_consumed_in_one_branch_only.sio`; `tests/compile-fail/linear_multiple_field_access.sio`; `tests/compile-fail/linear_loop_consume.sio` |
+| Linear consumption and branches | `self-hosted/check/check.sio::checker_check_ident_expr_inplace`, `checker_apply_linear_exits_inplace`, `checker_require_current_linear_scope_consumed_inplace` | `tests/run-pass/linear_consume_once.sio`; `tests/run-pass/linear_balanced_branches.sio`; `tests/run-pass/linear_struct_destructure_let.sio` | `tests/compile-fail/linear_double_use.sio`; `tests/compile-fail/linear_consumed_in_one_branch_only.sio`; `tests/compile-fail/linear_multiple_field_access.sio`; `tests/compile-fail/linear_loop_consume.sio` |
 | Parameter and closure resources | `self-hosted/check/check.sio::checker_check_closure_expr_inplace`, `checker_bind_fn_params_inplace` | `tests/run-pass/linear_closure_parameter_consumed.sio`; `tests/run-pass/closure_unrelated_linear_not_captured.sio`; `tests/selfhost/native_runtime/native_v2_closure_capture_direct_42.sio` | `tests/compile-fail/linear_method_parameter_unused.sio`; `tests/compile-fail/closure_linear_double_call.sio`; `tests/compile-fail/madaros_closure_capture_capacity_refuses.sio`; ignored `tests/run-pass/closure_linear.sio` |
 | Place and call loans | `self-hosted/check/borrow.sio::borrow_paths_overlap`; `self-hosted/check/check.sio::checker_take_borrow_inplace`, `checker_release_call_arg_borrows_inplace` | `tests/run-pass/borrow_disjoint_fields_issue_1581.sio`; `tests/run-pass/borrow_call_explicit_release.sio` | `tests/compile-fail/borrow_whole_and_field_alias_issue_1581.sio`; `tests/compile-fail/nested_shared_borrow_in_exclusive_call_2958.sio`; `tests/ui/ownership/call_boundary_failed_explicit_release_guard.sio`; mirror/implicit guard files in the same directory |
 | Refinement representation and obligations | `self-hosted/check/refinement.sio::RefinementPred`, `pred_implies`, `refine_static_check_var`; `self-hosted/check/check.sio::checker_check_call_arg_refinement_boundary_inplace` | `tests/run-pass/refinement_inline.sio`; `tests/frontend/refinement_interval_entailment.sio`; `tests/run-pass/refinement_guard_and.sio`; `tests/run-pass/refinement_f64_return_valid.sio` | `tests/compile-fail/refinement_inline_param_violation.sio`; `tests/compile-fail/refinement_call_arg_var.sio`; `tests/compile-fail/refinement_guard_and_escape.sio`; `tests/compile-fail/refinement_holds_at_method_tail.sio` |
