@@ -9880,7 +9880,43 @@ pub fn checker_collect_item_only_mut(c: *mut Checker, item: Item) with Mut, Pani
     checker_collect_item_inplace(c, item)
 }
 
+// Supported generic sums have a single unconstrained payload parameter.
+// Collect the template before lowering any client signature, even if the
+// declaring module follows its importer. Never collect a constructor twice.
+pub fn checker_is_enum_template(item: Item) -> bool with Mut, Panic, Div {
+    if item.kind != ItemKind::ItemEnum { return false }
+    match item.enum_def {
+        None => false
+        Some(ed) => {
+            match (*ed).type_params {
+                None => false
+                Some(_) => true
+            }
+        }
+    }
+}
+
+pub fn checker_collect_enum_templates(c: *mut Checker, items: Option<Box<ItemList> >) with Mut, Panic, Div, Alloc, IO {
+    var cursor = items
+    while true {
+        match cursor {
+            Some(list) => {
+                if checker_is_enum_template((*list).head) {
+                    checker_collect_item_inplace(c, (*list).head)
+                }
+                cursor = (*list).tail
+            }
+            None => break
+        }
+    }
+}
+
 pub fn checker_collect_items_inplace(c: *mut Checker, items: Option<Box<ItemList> >) with Mut, Panic, Div, Alloc, IO {
+    checker_collect_enum_templates(c, items)
+    checker_collect_after_templates(c, items)
+}
+
+pub fn checker_collect_after_templates(c: *mut Checker, items: Option<Box<ItemList> >) with Mut, Panic, Div, Alloc, IO {
     // Stash the program items so the deep call-arg compat path can resolve
     // ontology subclass relations by name (E009 subsumption). Single shallow
     // pointer write — persists where deep ontology_kernel mutation does not.
@@ -9896,7 +9932,9 @@ pub fn checker_collect_items_inplace(c: *mut Checker, items: Option<Box<ItemList
     while true {
         match cursor {
             Some(list) => {
-                checker_collect_item_inplace(c, (*list).head)
+                if !checker_is_enum_template((*list).head) {
+                    checker_collect_item_inplace(c, (*list).head)
+                }
                 cursor = (*list).tail
             }
             None => break
