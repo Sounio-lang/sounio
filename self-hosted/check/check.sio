@@ -6244,6 +6244,27 @@ fn checker_payload_view(structs: *mut StructTable, enums: *mut EnumTable, sigs: 
     payload
 }
 
+// Walk exactly the selected prefix. Invalid selectors never default to slot 0.
+// The base determines ownership even when the slot itself is a nested product.
+// The flag distinguishes a missing index from an existing erroneous element.
+fn checker_tuple_projection(structs: *mut StructTable, enums: *mut EnumTable, sigs: *mut FnSigTable, base: TypeEntry, field: Name) -> (TypeEntry, bool) with Mut, Panic, Div, Alloc {
+    var index = ast_tuple_index(field)
+    if index < 0 { return (ty_error(), false) }
+    let owner = call_ref_inner_or_self(base)
+    var slots = owner.tuple_elems
+    while true {
+        match slots {
+            Some(slot) => {
+                if index == 0 { return (checker_payload_view(structs, enums, sigs, base, (*slot).head), true) }
+                slots = (*slot).tail
+                index = index - 1
+            }
+            None => break
+        }
+    }
+    (ty_error(), false)
+}
+
 // Scope the exception to the immediate child expression. A call nested
 // inside a field base must still check all its arguments as ordinary moves.
 fn checker_project_base_inplace(c: *mut Checker, expr: Option<Box<Expr> >) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
@@ -11599,6 +11620,11 @@ fn checker_check_field_fields(c: *mut Checker, span: Span, base: Option<Box<Expr
     if base_ty.kind == TypeKind::TyRef || base_ty.kind == TypeKind::TyRefMut {
         lookup = call_ref_inner_or_self(base_ty)
     }
+    if lookup.kind == TypeKind::TyTuple {
+        let elem = checker_tuple_projection((*c).structs, (*c).enums, (*c).fn_sigs, base_ty, name)
+        if !elem.1 { checker_report_error_at_inplace(c, span, 47, 0, 0, 0) }
+        return elem.0
+    }
     if lookup.kind == TypeKind::TyNamed {
         let struct_idx = struct_table_find((*c).structs, lookup.name)
         if struct_idx >= 0 {
@@ -15792,25 +15818,10 @@ fn checker_check_field_access_inplace(c: *mut Checker, e: Expr) -> TypeEntry wit
             // For now accept any short field name and return inner type
             inner_ty
         }
-    } else if base_ty.kind == TypeKind::TyTuple {
-        // Tuple field access by index (e.g. t.0, t.1, t.10)
-        // The field name contains the index as ascii digits
-        var idx: i64 = 0
-        var di: i64 = 0
-        while di < e.name.len && di < 8 {
-            let ch = (e.name.buf[di as usize] as i64) - 48
-            if ch < 0 || ch > 9 { break }
-            idx = idx * 10 + ch
-            di = di + 1
-        }
-        let tuple_count = type_entry_list_count(base_ty.tuple_elems)
-        if idx >= tuple_count {
-            checker_report_error_at_inplace(c, e.span, 47, 0, 0, 0)
-            ty_error()
-        } else {
-            let elem = type_entry_list_get(base_ty.tuple_elems, idx)
-            elem
-        }
+    } else if call_ref_inner_or_self(base_ty).kind == TypeKind::TyTuple {
+        let elem = checker_tuple_projection((*c).structs, (*c).enums, (*c).fn_sigs, base_ty, e.name)
+        if !elem.1 { checker_report_error_at_inplace(c, e.span, 47, 0, 0, 0) }
+        elem.0
     } else if base_ty.kind == TypeKind::TyRef || base_ty.kind == TypeKind::TyRefMut {
         // name.buf[0] (TypeEntry byte 8 — within the *mut SRET window) holds the struct_idx
         // encoded by ty_ref_with_idx / ty_ref_mut_with_idx at signature-lowering time.
@@ -30450,16 +30461,7 @@ fn checker_name_is_destructure_temp(n: Name) -> bool {
 // to the enclosing product, even when the field names coincide.
 fn checker_product_field_matches(field: Name, index: i64, selected: Name) -> bool with Mut, Panic, Div {
     if index < 0 { return name_eq(field, selected) }
-    if selected.len == 0 || selected.len > 8 { return false }
-    var i: i64 = 0
-    var n: i64 = 0
-    while i < selected.len {
-        let d = (selected.buf[i as usize] as i64) - 48
-        if d < 0 || d > 9 { return false }
-        n = n * 10 + d
-        i = i + 1
-    }
-    n == index
+    ast_tuple_index(selected) == index
 }
 
 fn checker_split_count(field: Name, index: i64, temp: Name, stmts: Option<Box<StmtList> >, pats: Option<Box<PatFieldList> >, selector: Name) -> i64 with Mut, Panic, Div, Alloc {
@@ -47126,25 +47128,10 @@ impl Checker {
                 // For now accept any short field name and return inner type
                 (c, inner_ty)
             }
-        } else if base_ty.kind == TypeKind::TyTuple {
-            // Tuple field access by index (e.g. t.0, t.1, t.15). Read every
-            // digit: one character made `t.15` resolve as index 1.
-            var idx: i64 = 0
-            var di: i64 = 0
-            while di < e.name.len && di < 8 {
-                let ch = (e.name.buf[di as usize] as i64) - 48
-                if ch < 0 || ch > 9 { break }
-                idx = idx * 10 + ch
-                di = di + 1
-            }
-            let tuple_count = type_entry_list_count(base_ty.tuple_elems)
-            if idx >= tuple_count {
-                c = c.report_error_at(e.span, 47, 0, 0, 0)
-                (c, ty_error())
-            } else {
-                let elem = type_entry_list_get(base_ty.tuple_elems, idx)
-                (c, elem)
-            }
+        } else if call_ref_inner_or_self(base_ty).kind == TypeKind::TyTuple {
+            let elem = checker_tuple_projection(c.structs, c.enums, c.fn_sigs, base_ty, e.name)
+            if !elem.1 { c = c.report_error_at(e.span, 47, 0, 0, 0) }
+            (c, elem.0)
         } else if base_ty.kind == TypeKind::TyRef || base_ty.kind == TypeKind::TyRefMut {
             let inner = call_ref_inner_or_self(base_ty)
             if inner.kind == TypeKind::TyNamed {

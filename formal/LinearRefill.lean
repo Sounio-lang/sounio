@@ -237,7 +237,34 @@ theorem nested_move_denied (m d offset : Nat) (hm : m ≠ 0) (h : 0 < offset) :
 def viewRow (i : Nat) : Nat :=
   derefAction (decide (i ≥ 60)) (i / 20 % 3) (i / 5 % 4) ((i % 5 : Nat) - (1 : Int))
 
+-- The implementation checks the quotient before forming the product.
+-- The oracle below forms the unbounded integer first.
+theorem decimal_step_exact (n digit : Nat) (hd : digit < 10) :
+    n ≤ (9223372036854775807 - digit) / 10 ↔
+      n * 10 + digit ≤ 9223372036854775807 := by
+  omega
+
+def tupleRow (i : Nat) : Int :=
+  let n : Int := 922337203685477578 + ↑(i / 12)
+  let digit : Int := ↑(i % 12) - 1
+  let value := n * 10 + digit
+  if 0 ≤ digit ∧ digit < 10 ∧ value ≤ 9223372036854775807 then value else -1
+
+def projectSlot {α : Type} (view : α → α) : List α → Nat → Option α
+  | [], _ => none
+  | a :: _, 0 => some (view a)
+  | _ :: rest, i+1 => projectSlot view rest i
+
+theorem projection_exact {α : Type} (view : α → α) (xs : List α) (i : Nat) :
+    projectSlot view xs i = xs[i]?.map view := by
+  induction xs generalizing i with
+  | nil => simp [projectSlot]
+  | cons a xs ih => cases i <;> simp [projectSlot, ih]
+
 end LinearRefill
+
+#print axioms LinearRefill.decimal_step_exact
+#print axioms LinearRefill.projection_exact
 
 #print axioms LinearRefill.view_exact
 #print axioms LinearRefill.nested_move_denied

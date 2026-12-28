@@ -105,6 +105,16 @@ with [refenum.sio](refenum.sio). Coverage of borrowed Option and Result
 uses the underlying sum type. These checks do not model reference lifetimes
 or establish the absence of aliasing through raw pointers.
 
+The same rule applies to tuple slots. For `p: &(Evidence, i64)`,
+[readtuple.sio](readtuple.sio) observes `p.0.serial` and
+[readtag.sio](readtag.sio) copies `p.1`. The original tuple can subsequently
+transfer its first slot. In [reftuple.sio](reftuple.sio), passing `p.0`
+directly to an owner parameter must fail. A missing slot or a nondecimal
+selector reports E047. The checker, split validator and IR lowerer use
+`ast_tuple_index` on the whole selector. It checks storage length and signed
+overflow before arithmetic. A syntactically valid index still has to denote
+a slot in the type. The decoder does not enlarge backend tuple layouts.
+
 ## Reproduction
 
 Run from the repository root with the compiler selected through the standard
@@ -113,6 +123,7 @@ resolver. Set LEAN_BIN to the Lean executable pinned by formal if needed.
 ```sh
 ROBUST_ARM64=1 bash scripts/ci/linear_refill_gate.sh --kernel
 bash scripts/ci/linear_refill_gate.sh --language
+bash scripts/ci/linear_refill_gate.sh --language-arm64
 ```
 
 The first command compiles the borrow module with its AST dependencies and
@@ -131,9 +142,15 @@ compiler identifies every reachable path or constructs every slot correctly.
 
 The fourth table adds 108 combinations of three component modes and zero
 through three destinations. Another 169 rows test Result descriptor pairs
-near encoding boundaries. The final 120 rows vary reference status, ownership
+near encoding boundaries. The next 120 rows vary reference status, ownership
 mode, expression depth and projection depth including the unset sentinel.
-There are 2,189 rows per architecture. Lean characterizes the view decision
+The final 60 rows compare decimal selectors around the signed 64-bit
+boundary with an unbounded Lean calculation. These include invalid bytes
+immediately before and after the decimal digits. Lean proves that the
+pre-multiplication check accepts precisely the representable steps for
+natural prefixes and decimal digits. It also proves that the recursive
+projection model applies the view only to the indexed element, returning
+none outside the list. There are 2,249 rows per architecture. Lean characterizes the view decision
 and proves that any positive extra depth denies a borrowed move. Lean proves
 the sum mode is the least upper bound, descriptor round trips for all pairs
 of 20-bit natural numbers and the signed 64-bit size bound. The latter
@@ -143,19 +160,23 @@ lowerer, machine code or memory representation.
 The gate also checks 120 temporary names and decimal projection indices.
 It compiles [projections.sio](projections.sio) with the actual AST declarations,
 parser split emitters, type tables, interner, layout lookup and transfer checks
-extracted from the source. Its 46 checks use constructed ASTs and tables.
+extracted from the source. Its 57 checks use constructed ASTs and tables.
+An existing slot with a prior type error must not create a spurious E047.
 The two structure names are interned in the reverse of layout order to make
 a mistaken index substitution observable.
 
-The second command requires a rebuilt compiler. It executes 28 valid programs
-and requires the expected diagnostic (E009, E038, E039, E040, E268 or E280) and no
-executable for 41 negative programs. The consuming guard requires E039 and
+Both language commands require a rebuilt compiler to validate the revision.
+Each executes 30 valid programs (native or AArch64 under QEMU)
+and requires the expected diagnostic (E009, E038, E039, E040, E047, E268 or E280) and no
+executable for 44 negative programs. The consuming guard requires E039 and
 may also leave a strict slot unconsumed (E040). The gate reports all cases.
 
-At eb7058dde5 the stock compiler passed 18 cases. It rejected 11 valid
-programs and accepted 37 invalid programs. Three rejections had unexpected
+At eb7058dde5 the stock compiler passed the same 20 cases on both targets. It rejected 11 valid
+programs and accepted 39 invalid programs. Four rejections had unexpected
 diagnostics. The optionreuse and refmiss cases had E040 instead of E039 and
-E280 respectively. The refoption case had E009 plus E040. The [break](break.sio) and
+E280 respectively. The refoption case had E009 plus E040. The badtuplename
+case reached IR lowering without E047. The invalid index in badtupleidx
+printed 042 and reftuple printed 4242. The [break](break.sio) and
 [continue](continue.sio) cases printed serial 10 twice. Both the enum reuse
 and Option alias programs printed 4242. This is a baseline measurement.
-Acceptance of the revision requires all 69 cases on the rebuilt compiler.
+Acceptance of the revision requires all 74 cases per target on the rebuilt compiler.
