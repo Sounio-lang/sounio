@@ -137,7 +137,7 @@ else
     case "$path" in scripts/ci/source_models_gate.sh|formal/SourceModels.lean|formal/SourceRecord.lean|examples/epistemic/source_models/*) mark compiler; recognized=true ;; esac
     case "$path" in scripts/ci/model_composition_gate.sh|formal/Arm64LabelFixups.lean|formal/ModelComposition.lean) mark compiler; recognized=true ;; esac
     case "$path" in scripts/ci/arm64_relocations_gate.sh) mark compiler; recognized=true ;; esac
-    case "$path" in scripts/ci/linear_pattern_gate.sh|formal/VariantOwners.lean|formal/LinearEvidencePattern.lean) mark compiler; recognized=true ;; esac
+    case "$path" in scripts/ci/linear_pattern_gate.sh|formal/ModuleEnumOwners.lean|formal/VariantOwners.lean|formal/LinearEvidencePattern.lean) mark compiler; recognized=true ;; esac
     case "$path" in scripts/ci/linear_projection_gate.sh|formal/LinearReborrow.lean|formal/LinearEvidenceProjection.lean) mark compiler; recognized=true ;; esac
     case "$path" in scripts/ci/linear_forward_alias_gate.sh|formal/CallbackSums.lean|formal/CallbackMatch.lean|formal/CallbackRecords.lean|formal/CallbackTuples.lean|formal/CallbackLocals.lean|formal/CallbackPaths.lean|formal/LinearForwardOrigin.lean|formal/LinearForwardUpdate.lean|formal/LinearForwardScope.lean|formal/LinearCalleeChoice.lean|formal/LinearCalleeAlias.lean|formal/LinearForwardAlias.lean) mark compiler; recognized=true ;; esac
     case "$path" in scripts/ci/lexical_scopes_gate.sh|formal/LexicalScopes.lean) mark compiler; recognized=true ;; esac
