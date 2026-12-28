@@ -14,7 +14,7 @@ for mod in EvidenceTransport OperationalPayload BuiltinRecord RuntimeStudy;do
     lean4 -o "$tmp/$mod.olean" "formal/$mod.lean" >"$tmp/$mod.log" || { cat "$tmp/$mod.log";exit 1; }
     if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/$mod.log";then exit 1;fi
 done
-[[ $(grep -c "^'RuntimeStudy\." "$tmp/RuntimeStudy.log") == 6 ]]
+[[ $(grep -c "^'RuntimeStudy\." "$tmp/RuntimeStudy.log") == 8 ]]
 printf 'import RuntimeStudy\n#eval RuntimeStudy.fixtures "%s"\n' "$tmp" >"$tmp/Generate.lean"
 printf '#eval RuntimeStudy.matrix "%s"\n' "$tmp" >>"$tmp/Generate.lean"
 lean4 "$tmp/Generate.lean"
@@ -67,12 +67,22 @@ cat >>"$tmp/matrix.sio" <<'SIO'
 }
 SIO
 echo '9223372036854775807 -2' >>"$tmp/matrix.expected"
+sed 's/replay_study(9223372036854775807,/discover_study(/g' "$tmp/builtin_reader.sio" >"$tmp/builtin_discover.sio"
+[[ $(grep -c 'discover_study(' "$tmp/builtin_discover.sio") == 54 ]]
+sed '/^fn main/,$d' "$tmp/matrix.sio" >"$tmp/policy.sio"
+cat >>"$tmp/policy.sio" <<'SIO'
+fn main() -> i64 with Epistemic, IO {
+    let t = discover_study("FAcquisitionPolicy","policy.evd")
+    print_int(resolve_study(t,ok,bad)) print("\n")
+    0
+}
+SIO
 for arch in host arm;do
     dir=$tmp/$arch
     mkdir "$dir"
     opts=() run=()
     if [[ $arch == arm ]];then opts=(--target aarch64-linux);run=(qemu-aarch64);fi
-    for name in writer reader contrast_writer contrast_reader builtin_writer builtin_reader pair local order promote matrix;do
+    for name in writer reader contrast_writer contrast_reader builtin_writer builtin_reader pair local order promote matrix builtin_discover discover policy;do
         "$SOUC_BIN" build "$tmp/$name.sio" "${opts[@]}" -o "$dir/$name" >"$tmp/log" 2>&1 ||
             { echo "$arch failed to compile $name";tail -18 "$tmp/log";exit 1; }
     done
@@ -83,7 +93,7 @@ for arch in host arm;do
             got=$(timeout 15 "${run[@]}" "./$1")
             [[ $got == "$2" ]] || { echo "$arch $1 expected '$2' got '$got'";exit 1; }
         }
-        for bin in builtin_writer builtin_reader;do
+        for bin in builtin_writer builtin_reader builtin_discover;do
             timeout 20 "${run[@]}" "./$bin" >out
             diff -u ../builtin.expected out
         done
@@ -92,6 +102,40 @@ for arch in host arm;do
             diff -u matrix.expected matrix.got && [[ ! -e invalid.evd ]])
         echo "$arch matched 36 ID comparisons and a rejected publication"
         [[ $(find . -name '*.evd' | wc -l) == 54 ]]
+        expect discover 'study 0 failure 1'
+        # A different family, zero ID, too-large ID, mismatched ceiling,
+        # changed program, bad claim and false premise all withhold the ID.
+        cp 43.evd contrast.evd
+        expect discover 'study 0 failure 1'
+        rm contrast.evd
+        for file in ../id*.evd;do
+            cp "$file" policy.evd
+            id=${file#../id}
+            expect policy "${id%.evd} 4"
+        done
+        corrupt() {
+            local offset=$1 digits=$2
+            cp ../maximum.reference policy.evd
+            printf '%019s' "$digits" | tr ' ' 0 | dd of=policy.evd bs=1 seek=$((19*offset)) conv=notrunc status=none
+            expect policy "0 -$3"
+        }
+        words=$(( $(wc -c <../maximum.reference) / 19 ))
+        corrupt 2 0 1
+        corrupt 2 9223372036854775808 1
+        # The final four words are inputs, sign and magnitude. Each earlier
+        # word except study must agree with the locally compiled contract.
+        ref=$(cat ../maximum.reference)
+        for ((idx=0; idx<words-4; idx++));do
+            if ((idx == 2));then continue;fi
+            digit=0
+            if [[ ${ref:idx*19:19} == 0000000000000000000 ]];then digit=1;fi
+            corrupt "$idx" "$digit" 1
+        done
+        corrupt $((words-2)) 1 1
+        corrupt $((words-1)) 5 1
+        corrupt $((words-3)) 0 2
+        rm policy.evd
+        echo "$arch discovered 54 records and six IDs, withheld identity on $((words+2)) failures"
         : >study.dat
         expect writer 'study 0 failure 1'
         [[ ! -e contrast.evd ]]
@@ -103,6 +147,7 @@ for arch in host arm;do
         expect reader 'study 42 contrast -7'
         printf x >>study.dat
         expect reader 'study 43 failure 1'
+        expect discover 'study 42 contrast -7'
         mv contrast.evd dynamic.evd
         expect contrast_writer '-7'
         cmp dynamic.evd contrast.evd
@@ -118,7 +163,9 @@ for arch in host arm;do
 done
 (cd "$tmp/host" && timeout 20 qemu-aarch64 ../arm/builtin_reader >cross && diff -u ../builtin.expected cross)
 (cd "$tmp/arm" && timeout 20 ../host/builtin_reader >cross && diff -u ../builtin.expected cross)
-echo 'Full-width study IDs replayed across architectures'
+(cd "$tmp/host" && timeout 20 qemu-aarch64 ../arm/builtin_discover >cross && diff -u ../builtin.expected cross)
+(cd "$tmp/arm" && timeout 20 ../host/builtin_discover >cross && diff -u ../builtin.expected cross)
+echo 'Full-width study IDs replayed and discovered across architectures'
 reject() {
     local name=$1 code=$2 body=$3 rc=0
     cat >"$tmp/$name.sio" <<SIO
@@ -154,15 +201,19 @@ reject wrong_projection E466 "$fixed let a = seal_id(runtime_payload(freeze_payl
 reject wrong_family E466 "$fixed let a = seal_family(runtime_payload(freeze_payload(w)))"
 reject scalar_cast E466 'let a = 42 as EvidenceAttempt<FCausalEffect,RuntimeStudy>'
 reject illegal_id E468 'let a = replay_study(false,"FCausalEffect","file.evd")'
-for name in reader writer;do
-    sed -e '/use handlers/d' -e 's/with Epistemic, IO, Mut, Alloc, Div, Panic/with Epistemic/' \
+reject discover_id E468 'let a = report(discover_study(42,"FCausalEffect","file.evd"))'
+reject discover_path E468 'let a = report(discover_study("FCausalEffect",42))'
+reject discover_missing E040 'let t = discover_study("FCausalEffect","file.evd")'
+reject discover_family E009 'let a = report(discover_study("FAcquisitionPolicy","file.evd"))'
+for name in reader writer discover;do
+    sed -e '/use handlers/d' -e 's/with Epistemic, IO.*{/with Epistemic {/' \
         -e 's/let id = .*/let id = 42/' -e '/print_int/d' "$src/$name.sio" >"$tmp/no_io.sio"
     if "$SOUC_BIN" build "$tmp/no_io.sio" -o "$tmp/no_io" >"$tmp/log" 2>&1 ||
         [[ -e "$tmp/no_io" ]] || ! grep -Fq 'error[E035]' "$tmp/log";then
         echo "expected IO requirement for $name";tail -12 "$tmp/log";exit 1
     fi
 done
-echo '18 negative ownership, identity, projection, signature and effect controls passed'
+echo '23 negative ownership, identity, projection, signature and effect controls passed'
 
 # A late error leaves a complete but unconfirmed record. The handler must
 # receive the requested ID even when publication fails after linking.
