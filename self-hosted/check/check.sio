@@ -16162,6 +16162,71 @@ fn checker_product_fallback(p: &Pattern) -> bool with Mut, Panic, Div, Alloc, IO
     true
 }
 
+// Two unguarded arms cover a Boolean split when each has exactly one
+// test and they disagree at the same field path, regardless of order.
+fn checker_opposite_tests(p: &Pattern, q: &Pattern) -> bool with Mut, Panic, Div, Alloc, IO {
+    if (*p).kind == PatternKind::PatBoolTrue { return (*q).kind == PatternKind::PatBoolFalse }
+    if (*p).kind == PatternKind::PatBoolFalse { return (*q).kind == PatternKind::PatBoolTrue }
+    if (*p).kind != PatternKind::PatStruct || (*q).kind != PatternKind::PatStruct { return false }
+    var left = (*p).pat_fields
+    var right = (*q).pat_fields
+    var key = empty_name()
+    var found = false
+    while true {
+        match left {
+            Some(a) => {
+                if !checker_product_fallback(&(*a).head.pattern) {
+                    if key.len != 0 { return false }
+                    key = (*a).head.name
+                    while true {
+                        match right {
+                            Some(b) => {
+                                if !checker_product_fallback(&(*b).head.pattern) {
+                                    if found || !name_eq((*b).head.name,key) { return false }
+                                    if !checker_opposite_tests(&(*a).head.pattern,&(*b).head.pattern) { return false }
+                                    found = true
+                                }
+                                right = (*b).tail
+                            }
+                            None => break
+                        }
+                    }
+                }
+                left = (*a).tail
+            }
+            None => break
+        }
+    }
+    found
+}
+
+fn checker_product_covered(arms: Option<Box<MatchArmList> >) -> bool with Mut, Panic, Div, Alloc, IO {
+    var left = arms
+    while true {
+        match left {
+            Some(a) => {
+                if expr_opt_get((*a).head.guard) == 0 as *mut Expr {
+                    if checker_product_fallback(&(*a).head.pattern) { return true }
+                    var right = (*a).tail
+                    while true {
+                        match right {
+                            Some(b) => {
+                                if expr_opt_get((*b).head.guard) == 0 as *mut Expr &&
+                                    checker_opposite_tests(&(*a).head.pattern,&(*b).head.pattern) { return true }
+                                right = (*b).tail
+                            }
+                            None => break
+                        }
+                    }
+                }
+                left = (*a).tail
+            }
+            None => break
+        }
+    }
+    false
+}
+
 fn checker_check_match_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
     // Scrutinee via the *mut spine (faithful to check_match_expr's self.check_opt_expr(e.left)).
     let saved_match_ctx = CHECK_EXPECTED_MONO_ENUM_IDX
@@ -16177,11 +16242,18 @@ fn checker_check_match_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
     let before = borrow_loop_entry(&(*c).borrows)
     let rewind = checker_record_exit((*c).fn_sigs, &(*c).borrows, before)
     var paths = before
+    let owner = call_ref_inner_or_self(scrut_ty)
+    if owner.kind == TypeKind::TyNamed && struct_table_find((*c).structs, owner.name) >= 0 && !checker_product_covered(e.arms) {
+        // The implicit miss edge preserves every live outer obligation.
+        paths = rewind
+        if checker_is_strict_linear_type_inplace(c,scrut_ty) {
+            checker_report_error_at_inplace(c,e.span,477,0,0,0)
+        }
+    }
     if checker_scalar_match_may_miss(e.arms, scrut_ty) { paths = rewind }
     var cursor = e.arms
     var result_ty = ty_unit()
     var seen_first = false
-    var product_covered = false
     // #830: every arm so far is an unsuffixed float literal, and each fits f32.
     var result_all_lit = true
     var lits_fit_f32 = true
@@ -16194,9 +16266,6 @@ fn checker_check_match_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
         match cursor {
             Some(list) => {
                 let arm = (*list).head
-                if expr_opt_get(arm.guard) == 0 as *mut Expr && checker_product_fallback(&arm.pattern) {
-                    product_covered = true
-                }
                 if projection_only {
                     if expr_opt_get(arm.guard) != 0 as *mut Expr || !checker_match_projection(arm.body) {
                         projection_only = false
@@ -16290,9 +16359,6 @@ fn checker_check_match_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
     // result-value-join role as the if/else site.
     checker_apply_linear_exits_inplace(c, paths)
     checker_merge_ns_reassigned_inplace(c)
-    if !product_covered && scrut_ty.kind == TypeKind::TyNamed && struct_table_find((*c).structs,scrut_ty.name) >= 0 && checker_is_strict_linear_type_inplace(c,scrut_ty) {
-        checker_report_error_at_inplace(c,e.span,477,0,0,0)
-    }
     checker_check_enum_match_exhaustive_inplace(c, e, scrut_ty)
     if projection_only && prior_errors == (*c).error_count && (is_numeric_type(result_ty) || result_ty.kind == TypeKind::TyBool) {
         borrow_release_borrow_mut(&!(*c).borrows, subject_loan)
@@ -31977,7 +32043,10 @@ fn checker_check_match_arm_inplace(c: *mut Checker, arm: MatchArm, scrut_ty: Typ
             // A failed guard resumes matching. It cannot spend a capability
             // that the next arm still owns, including a pattern binding.
             let guard_entry = borrow_loop_entry(&(*c).borrows)
-            let _guard_ty = checker_check_expr_inplace(c, *g)
+            let guard_ty = checker_check_expr_inplace(c, *g)
+            if !is_error_or_unknown(guard_ty) && !is_bool_type(guard_ty) {
+                checker_report_mismatch_inplace(c, arm.span, 6, ty_bool(), guard_ty)
+            }
             let code = borrow_loop_edge(&(*c).borrows, &guard_entry, false)
             if code == 39 {
                 checker_report_error_at_inplace(c, arm.span, 39, 0, 0, 0)
@@ -38341,7 +38410,7 @@ fn print_error_message(code: i64) with IO, Mut, Panic, Div {
     if code == 466 { print("invalid evidence family, study, metric or projection") return }
     if code == 467 { print("checked evidence requires Panic") return }
     if code == 468 { print("invalid checked evidence shape or input type") return }
-    if code == 477 { print("linear struct match needs an unguarded fallback that transfers every owner") return }
+    if code == 477 { print("linear struct match needs complete coverage of its owners, add an unguarded fallback") return }
     if code == 478 { print("invalid struct pattern field, name or literal type") return }
     if code == 476 { print("invalid filtration transition, escaped handle or unconsumed prefix") return }
     if code == 475 { print("invalid test martingale: require Epistemic, null in 1..999 and three stakes in 0..1000") return }
