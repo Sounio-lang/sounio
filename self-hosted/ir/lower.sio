@@ -5009,6 +5009,8 @@ struct Lowerer {
     fx_frame_fn: i64,
     fx_clause_frame_reg: i64,
     allow_direct_capturing_closure_literal: bool,
+    // Consumed at entry to a block whose value initializes a binding.
+    capture_block_tail: bool,
     pending_variance_reg: i64,
     // β-Madaros multi-channel FO GUM (lean_single β¹⁰/β¹¹ parity target).
     // Var(y) = Σ_k (∂y/∂x_k)² · σ²_k with up to FO_MAX_CH (64) channels per function.
@@ -5576,7 +5578,7 @@ fn lowerer_new() -> Lowerer with Alloc, Mut, Panic, Div {
         fx_frame_fn: -1,
         fx_clause_frame_reg: -1,
         allow_direct_capturing_closure_literal: false,
-        pending_variance_reg: -1,
+        capture_block_tail: false, pending_variance_reg: -1,
         fo_nchan: 0,
         fo_sigma2: [-1; 64],
         fo_expr_sens: [-1; 64],
@@ -6204,7 +6206,7 @@ fn lowerer_new_from_program_summary(summary: &IrProgramSummary, epistemic: &IrEp
         fx_frame_fn: -1,
         fx_clause_frame_reg: -1,
         allow_direct_capturing_closure_literal: false,
-        pending_variance_reg: -1,
+        capture_block_tail: false, pending_variance_reg: -1,
         fo_nchan: 0,
         fo_sigma2: [-1; 64],
         fo_expr_sens: [-1; 64],
@@ -6270,7 +6272,7 @@ fn lowerer_new_from_program_summary_owned(summary: IrProgramSummary, epistemic: 
         fx_frame_fn: -1,
         fx_clause_frame_reg: -1,
         allow_direct_capturing_closure_literal: false,
-        pending_variance_reg: -1,
+        capture_block_tail: false, pending_variance_reg: -1,
         fo_nchan: 0,
         fo_sigma2: [-1; 64],
         fo_expr_sens: [-1; 64],
@@ -6335,7 +6337,7 @@ fn lowerer_from_acc_module(module: Box<IrModule>) -> Lowerer with Alloc, Mut, Pa
         fx_frame_fn: -1,
         fx_clause_frame_reg: -1,
         allow_direct_capturing_closure_literal: false,
-        pending_variance_reg: -1,
+        capture_block_tail: false, pending_variance_reg: -1,
         fo_nchan: 0,
         fo_sigma2: [-1; 64],
         fo_expr_sens: [-1; 64],
@@ -16138,6 +16140,14 @@ fn lower_name_is_pure_math_builtin(n: Name) -> bool with Mut, Panic, Div, Alloc 
     if ir_name_eq_lit(n, "asin") { return true }
     if ir_name_eq_lit(n, "acos") { return true }
     ir_name_eq_lit(n, "atan2") || ir_name_eq_lit(n, "pow")
+}
+
+// Named blocks (including spawn) have their own lowering protocol.
+fn lower_plain_block(opt: &Option<Box<Expr>>) -> bool with Mut, Panic, Div {
+    match *opt {
+        Some(rhs) => (*rhs).kind == ExprKind::ExprBlock && (*rhs).name.len == 0
+        None => false
+    }
 }
 
 fn lower_opt_expr_relower_safe(opt: &Option<Box<Expr>>) -> bool with Mut, Panic, Div, Alloc {
@@ -39526,6 +39536,8 @@ impl Lowerer {
 
     fn lower_block_ref(self, blk: &Block) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
         var lo = self
+        let capture_tail = lo.capture_block_tail
+        lo.capture_block_tail = false
         if lower_live_diag_enabled() { print("lower_live: block_begin\n") }
         // V0-E.5.10 / KL-8: the fn body block owns the pending flag; nested blocks
         // inherit LOWER_F128_TAIL_EXPR when lowering an if/else fn tail.
@@ -39555,6 +39567,12 @@ impl Lowerer {
                     match (*list).tail {
                         Some(rest) => { is_tail_stmt = false }
                         _ => { is_tail_stmt = true }
+                    }
+                    let value_tail = capture_tail && is_tail_stmt && stmt_ref.kind == StmtKind::StmtExpr
+                    if value_tail {
+                        lo.pending_variance_reg = -1
+                        lo = lo.fo_clear_pending_sens()
+                        lo.capture_block_tail = lower_plain_block(&stmt_ref.expr)
                     }
                     let pair = if stmt_ref.kind == StmtKind::StmtLet {
                         lo.lower_let_stmt_ref(stmt_ref, false)
@@ -39614,6 +39632,28 @@ impl Lowerer {
                     stmt_idx = stmt_idx + 1
                     lo = pair.0
                     reg = pair.1
+                    // Resolve the tail before restoring the outer lexical prefix.
+                    // Replaying the declarations here doubles work per nested let
+                    // and can bind the tail to a different shadowed variable.
+                    if value_tail && lo.pending_variance_reg < 0 && !lower_plain_block(&stmt_ref.expr) {
+                        match stmt_ref.expr {
+                            Some(tail) => {
+                                let variance = lo.lower_expr_variance_ref(&(*tail))
+                                lo = variance.0
+                                lo.pending_variance_reg = variance.1
+                                var channel: i64 = 0
+                                while channel < FO_MAX_CH {
+                                    lo.fo_pending_sens[channel as usize] = lo.fo_expr_sens[channel as usize]
+                                    channel = channel + 1
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                    if capture_tail && is_tail_stmt && !value_tail {
+                        lo.pending_variance_reg = -1
+                        lo = lo.fo_clear_pending_sens()
+                    }
                     // #3547: the first channel may have just appeared in the block a
                     // `var` was declared in; give that var its slots before anything
                     // assigns it.
@@ -40520,6 +40560,7 @@ impl Lowerer {
             }
             None => {}
         }
+        lhs_lo.capture_block_tail = lower_plain_block(&s.expr)
         let pair = if IR_CONST_I64_ENABLED && !is_mut && LOWER_PACK_BYTE_HINT == 0 {
             lhs_lo.lower_immutable_array_ref(s)
         } else {
@@ -41683,7 +41724,8 @@ impl Lowerer {
             lo.pending_variance_reg = -1
             // Pending FO sens from Knowledge.value extraction (or measure).
             lo = lo.fo_bind_pending_to_local(s.name)
-        } else {
+            if lower_plain_block(&s.expr) { lo = lo.so_bind_local_hess(s.name) }
+        } else if !lower_plain_block(&s.expr) {
             // β-Madaros: bind FO variance for a float RHS (k.value, a*b, 4.0*x, …)
             // so variance_of(local) works after `let x = <expr>`. Integer/bool/
             // struct lets must not take this walk: ocp_const_fold_scan has ~1370
@@ -42128,7 +42170,7 @@ impl Lowerer {
                     if lo.expr_result_is_float_ref(&(*expr_box_var)) {
                         lo = lo.bind_local_scalar_kind(s.name, 2)
                     }
-                } else {
+                } else if !lower_plain_block(&s.expr) {
                     let tgd_var = TG_DROP
                     TG_DROP = 0
                     let var_pair = lo.lower_expr_variance_ref(&(*expr_box_var))
