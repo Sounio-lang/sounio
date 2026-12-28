@@ -497,3 +497,39 @@ proves transition and sample eligibility properties given decoded inputs.
 The gate compares 103 transitions on both architectures and separately
 tests the decoder, type errors, loops and receipt creation. The proofs
 do not cover the file parser, allocator or machine code.
+
+### Capture and check the origin without extracting integers
+
+Run `capture.sio` in a fresh directory containing the same two clock
+files. The first call to `capture` writes `sample.evd` at tick 100.
+At tick 103, `verify` can still read it under a ten-tick limit.
+Trying to create `late.evd` with the earlier snapshot fails. Expected
+output follows.
+
+```text
+study 42 contrast -7
+study 42 contrast -7
+study 42 failure 1
+```
+
+The capture argument of `try_record_sample` accepts an `EvidenceClock`.
+Its successful tick must match the current stream after evaluation of
+all arguments, even if a later argument performs IO. For replay and both
+consumption operations, a typed capture requires a typed time reference.
+The capture must match the stored tick. Only the reference has to be live.
+Using the current tick in both positions cannot refresh an older sample.
+
+The V6 bytes still store the capture tick alone. Equal ticks remain
+interchangeable. There is no stored clock ordinal or origin authentication.
+The typed guard constrains the time of publication, while the caller remains
+responsible for associating the measurement with that tick. Integer-based
+producers and readers continue to use their own time policy.
+
+The same clock gate checks 18 origin/reference pairs against Lean,
+compares typed and integer records byte for byte, and attempts to advance
+time during argument evaluation. Each architecture also consumes a typed
+sample from the other architecture with both receipt forms. The origin
+theorem derives equality of device, sequence, inputs and tick from
+successful delivery of the decoded V6 record under a common study and
+model. It assumes the writer passed the publication guard and the reader
+passed the live reference and nonnegative capture checks.
