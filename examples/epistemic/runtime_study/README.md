@@ -485,6 +485,7 @@ calls, including calls from loops and helpers.
 | 5 | Unexpected ordinal of the expected width |
 | 6 | Wrong tag |
 | 22 | Tick decreased |
+| 23 | Clock history allocation or growth failed |
 
 The stream is sequential and local to one process image. Restarting
 resets it. Supply trusted files and a common time scale. There is no
@@ -556,8 +557,9 @@ is a positive i64 supplied by the local protocol. A typed capture is
 mandatory and readers also need a typed reference. The writer checks
 the expected ordinal against the live stream after argument evaluation.
 The reader requires the expected ordinal to match the file and rejects
-future events. At the live ordinal the stored tick must also equal the
-live tick. Earlier ordinals remain subject to the ordinary age window.
+future events. For every ordinal, the capture tick must equal the tick
+observed locally at that position, even if the age window would allow
+another tick. This check also applies before either receipt is created.
 
 The V7 prefix uses version 7 and inserts one 19-digit ordinal after the
 capture tick. Omitting the label retains V6. A reader expects exactly
@@ -569,8 +571,8 @@ The ordinal identifies publication within a shared sequential protocol.
 It does not identify the snapshot object. Earlier snapshots at the same
 tick can still supply that tick to a new publication with the correct live
 ordinal. Independent processes must agree on the stream and epoch out of
-band. There is no retained local history of every earlier tick, instrument
-authentication, or protection against a rewritten stream and matching file.
+band. There is no instrument authentication or protection against a
+rewritten stream and matching file.
 
 Run `bash scripts/ci/publication_event_gate.sh` with the same tools as
 the clock gate. [PublicationEvent.lean](../../../formal/PublicationEvent.lean)
@@ -581,3 +583,28 @@ The gate also generates 54 cases for the 49 built-in models from
 `BuiltinRecord.generate`, preserving model-specific inputs, ceilings
 and result handlers. Both readers verify both writers' records against
 Lean's expected values at the maximum signed study ID.
+
+### Replay against the local clock history
+
+Suppose the writer observed ticks 100 and 100, then published event 2.
+A reader observing 100, 103 and 105 rejects that record even with a
+ten-tick tolerance. It observed 103 at event 2. Event 1 with tick 100
+remains eligible. Each reader must process the clock prefix in order.
+
+Every successful clock read appends its tick, including reads before the
+first use of a V7 record. Linux allocates a private 4096-byte mapping on
+the first successful read. Capacity starts at 512 ticks and doubles with
+`mremap` when full. The address stays internal to the compiler-generated
+code. The log lives until process exit. It is neither persistent nor
+shared across independent processes. A mapping failure latches status 23,
+leaves the last successful ordinal unchanged and prevents further typed
+publication or replay. The legacy integer-only V6 policy stays independent.
+
+Run `SOUNIO_TRACE_RECORDS=1 bash scripts/ci/clock_history_gate.sh` with
+strace, QEMU and the same tools as the clock gate. It exercises conflicting
+writer/reader histories, receipt handling, and 1025 frames across two
+expansions. The host test injects ENOMEM during growth.
+[ClockHistory.lean](../../../formal/ClockHistory.lean) models appends and
+lookup in a list, proves preservation and index bounds, and bounds the
+doubling arithmetic. System calls and generated instructions are tested
+by execution and are outside the Lean model.
