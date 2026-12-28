@@ -305,7 +305,31 @@ def receiverRow (i : Nat) : Nat :=
   | .evaluated => 0 | .move => 1 | .share => 2 | .reserve => 3
   | .temporary => 4 | .conflict => 38 | .drop => 40
 
+-- A transparent body passes precisely the ordered parameter list to the
+-- first parameter. An explicit return does not change that list.
+def forwards {α : Type} [DecidableEq α] (typed target single : Bool)
+    (params args : List α) : Bool :=
+  typed && target && single && decide (params = args)
+
+theorem forward_exact {α : Type} [DecidableEq α] (t c s : Bool) (p a : List α) :
+    forwards t c s p a = true ↔ t = true ∧ c = true ∧ s = true ∧ p = a := by
+  simp [forwards, and_assoc]
+
+theorem forward_arity {α : Type} [DecidableEq α] (t c s : Bool) (p a : List α)
+    (h : forwards t c s p a = true) : p.length = a.length :=
+  congrArg List.length ((forward_exact t c s p a).mp h).2.2.2
+
+def forwardRow (i : Nat) : Nat :=
+  let flags := i / 9
+  let p := List.range (i % 3)
+  let a := (List.range (i / 3 % 3)).map fun j => if flags / 4 % 2 = 1 then 1 - j else j
+  if forwards (decide (flags % 2 = 0)) (decide (flags / 2 % 2 = 0))
+      (decide (flags / 16 % 2 = 0)) p a then 1 else 0
+
 end LinearRefill
+
+#print axioms LinearRefill.forward_exact
+#print axioms LinearRefill.forward_arity
 
 #print axioms LinearRefill.move_exact
 #print axioms LinearRefill.no_upgrade

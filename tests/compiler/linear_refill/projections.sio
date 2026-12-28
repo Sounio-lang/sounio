@@ -1,3 +1,43 @@
+// Build nullary, unary and binary forwards. Vary the target, callback type,
+// argument names, explicit return and an additional statement independently.
+fn forward_fixture(i: i64, span: Span) -> FnDef with Mut, Panic, Div, Alloc {
+    let expected = i % 3
+    let supplied = (i / 3) % 3
+    let flags = i / 9
+    var parameters: Option<Box<ParamList>> = None
+    var j = expected
+    while j > 0 {
+        let label = if j == 1 { make_name("x") } else { make_name("y") }
+        let arg = Param { name: label, ty: dummy_type_expr(), is_self: false, is_self_mut: false, span: span }
+        parameters = Some(Box::new(ParamList { head: arg, tail: parameters }))
+        j = j - 1
+    }
+    var callback = Param { name: make_name("f"), ty: dummy_type_expr(), is_self: false, is_self_mut: false, span: span }
+    if flags % 2 == 0 { callback.ty.kind = TypeExprKind::TypeFn }
+    parameters = Some(Box::new(ParamList { head: callback, tail: parameters }))
+    var callee = mk_expr(ExprKind::ExprIdent, span)
+    callee.name = if flags / 2 % 2 == 0 { callback.name } else { make_name("g") }
+    var invoke = mk_expr(ExprKind::ExprCall, span)
+    invoke.left = Some(Box::new(callee))
+    j = supplied
+    while j > 0 {
+        var arg_expr = mk_expr(ExprKind::ExprIdent, span)
+        let swap = flags / 4 % 2 == 1
+        arg_expr.name = if (j == 1) != swap { make_name("x") } else { make_name("y") }
+        invoke.args = Some(Box::new(ExprList { label: empty_name(), head: arg_expr, tail: invoke.args }))
+        j = j - 1
+    }
+    var result = invoke
+    if flags / 8 % 2 == 1 {
+        result = mk_expr(ExprKind::ExprReturn, span)
+        result.left = Some(Box::new(invoke))
+    }
+    let stmt = Stmt { kind: StmtKind::StmtExpr, span: span, name: empty_name(), ty: None, expr: Some(Box::new(result)), target: None, assign_op: AssignOp::AssignEq }
+    var stmts = Some(Box::new(StmtList { head: stmt, tail: None }))
+    if flags / 16 % 2 == 1 { stmts = Some(Box::new(StmtList { head: stmt, tail: stmts })) }
+    FnDef { record_storage: None, persistent_mhz: 0, name: make_name("invoke"), params: parameters, return_type: None, effects: None, body: Block { stmts: stmts, span: span }, span: span, is_kernel: false, is_extern: false, ffi_binding: 0, type_params: None }
+}
+
 // Execute the parser's split emission and the checker's actual projection walk.
 fn main() -> i64 with Mut, Panic, Div, Alloc, IO {
     let span = Span { file_id: 0, start: 1, end: 8 }
@@ -262,6 +302,32 @@ fn main() -> i64 with Mut, Panic, Div, Alloc, IO {
     if checker_receiver_action(structs, enums, signatures, strict, make_name("511"), true) != 2 { return 86 }
     if checker_receiver_action(structs, enums, signatures, strict, make_name("512"), true) != 3 { return 87 }
     if checker_receiver_action(structs, enums, signatures, strict, make_name("finish"), true) != 1 { return 88 }
+    var captured_sig = empty_fn_sig()
+    captured_sig.is_linear_closure = true
+    let captured_id = fn_sig_table_add(signatures, captured_sig)
+    let captured_ty = ty_fn(captured_id)
+    if checker_callback_loses_owner(signatures, ty_fn(0), 0, false) { return 89 }
+    if !checker_callback_loses_owner(signatures, captured_ty, 1, true) { return 90 }
+    var trial = 0
+    while trial < 288 {
+        let fd = forward_fixture(trial, span)
+        let certified = ast_forwards_callback_once(fd.params, fd.body.stmts)
+        if lower_fn_def_is_transparent_hof_ast(&fd) != certified { return 91 }
+        if captured_fn_is_transparent_hof(&fd) != certified { return 92 }
+        if checker_callback_loses_owner(signatures, captured_ty, 0, certified) == certified { return 93 }
+        print_int(if certified { 1 } else { 0 })
+        print("\n")
+        trial = trial + 1
+    }
+    let direct = forward_fixture(0, span)
+    let opaque = forward_fixture(144, span)
+    let target = make_name("az")
+    let other = make_name("bY")
+    if fo_name_hash(target) != fo_name_hash(other) { return 94 }
+    lower_hof_transparent_note(target, &direct)
+    lower_hof_transparent_note(other, &opaque)
+    if !lower_hof_transparent_known(target) { return 95 }
+    if lower_hof_transparent_known(other) { return 96 }
     print("projections ok\n")
     0
 }

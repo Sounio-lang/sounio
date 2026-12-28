@@ -143,6 +143,31 @@ This covers resolved named receivers. Abstract trait bounds without a
 resolved receiver signature, arbitrary references nested in return values
 and subsequent lifetime inference remain outside this check.
 
+## Function arguments and captured owners
+
+[fnarg.sio](fnarg.sio) transfers the argument to a function pointer.
+[fnargreuse.sio](fnargreuse.sio) attempts a second transfer and requires
+E039. A separate obligation arises when the *function itself* owns evidence.
+The signature stores a fact inferred from the declaration body. A first
+parameter of function type is a direct forward when its sole expression
+is a call to that parameter with all remaining parameters in order. An
+explicit return is allowed. This includes [once.sio](once.sio) with no
+additional arguments and [forward.sio](forward.sio) with one argument.
+
+The checker uses this fact before passing a closure with linear captures
+to a reusable function parameter. Failure to establish the forward reports
+E009. A successful transfer consumes the closure binding, as exercised
+by [forwardreuse.sio](forwardreuse.sio). [freecb.sio](freecb.sio) calls
+a capture-free callback twice. Both lowering scans use the same AST rule.
+Preregistration compares the full interned name on hash hits. The older
+IR fallback for already lowered multi-parameter functions remains available.
+
+This rule is conservative. It does not infer a once-only contract for
+transformed, labelled or reordered arguments, conditional calls, or arbitrary
+escaping closure environments. It also does not track the lifetime of an
+owner merely observed by a closure. These are separate obligations. The
+name comparison alone does not establish cross-module declaration identity.
+
 ## Reproduction
 
 Run from the repository root with the compiler selected through the standard
@@ -193,28 +218,38 @@ lowerer, machine code or memory representation.
 The gate also checks 120 temporary names and decimal projection indices.
 It compiles [projections.sio](projections.sio) with the actual AST declarations,
 parser split emitters, type tables, interner, layout lookup and transfer checks
-extracted from the source. Its 88 checks use constructed ASTs and tables.
+extracted from the source. Its 96 numbered checks use constructed ASTs and tables.
 An existing slot with a prior type error must not create a spurious E047.
 The checks exercise the actual signature table across a 512-entry chunk
 boundary, lookup by template origin, successful and conflicting loans, and
 the consumed state of strict and affine receivers.
 The two structure names are interned in the reverse of layout order to make
-a mistaken index substitution observable.
+a mistaken index substitution observable. A regression uses two different
+names with equal hashes to test the registration lookup. A further 288
+comparisons vary callback type, callee, arities, argument order, explicit
+return and a repeated statement. The two Lean lemmas characterize ordered
+forwarding and arity for arbitrary lists. The finite comparisons check the
+AST recognizer, both IR scans and the decision for a captured owner.
 
 Both language commands require a rebuilt compiler to validate the revision.
-Each executes 37 valid programs (native or AArch64 under QEMU)
+Each executes 44 valid programs (native or AArch64 under QEMU)
 and requires the expected diagnostic (E003, E009, E038, E039, E040, E047, E268 or E280) and no
-executable for 54 negative programs. The consuming guard requires E039 and
+executable for 61 negative programs. The consuming guard requires E039 and
 may also leave a strict slot unconsumed (E040). The gate reports all cases.
 
-At eb7058dde5 the stock compiler passed the same 25 cases on both targets. It rejected 14 valid
-programs and accepted 48 invalid programs. Four rejections had unexpected
-diagnostics. The optionreuse and refmiss cases had E040 instead of E039 and
-E280 respectively. The refoption case had E009 plus E040. The badtuplename
-case reached IR lowering without E047. The invalid index in badtupleidx
-printed 042 and reftuple printed 4242. The [break](break.sio) and
-[continue](continue.sio) cases printed serial 10 twice. Both the enum reuse
-and Option alias programs printed 4242. This is a baseline measurement.
-The same baseline rejected a single consuming method call with E040 but
-accepted a second use of its owner. The alias case printed 84.
-Acceptance requires all 91 cases per target on the rebuilt compiler.
+At eb7058dde5 the stock compiler produced the following baseline.
+
+| Target | Passed | Valid rejected | Invalid accepted | Wrong rejection |
+| --- | ---: | ---: | ---: | ---: |
+| x86-64 | 32 | 16 | 49 | 8 |
+| AArch64 via QEMU | 31 | 17 | 48 | 9 |
+
+The two differing outcomes are inline closures. Native execution of
+[forwardlit.sio](forwardlit.sio) printed 42. Native execution of
+[forwardlittwice.sio](forwardlittwice.sio) incorrectly printed 84. ARM64
+lowering rejected both without the expected ownership decision. Both
+targets rejected [once.sio](once.sio) and [forwardreturn.sio](forwardreturn.sio)
+at lowering. Both accepted the second consumption through a method and
+printed 042 for the invalid tuple index. The loop break and continue cases
+both printed serial 10 twice. Acceptance requires all 105 cases per target
+on the rebuilt compiler.

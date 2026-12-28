@@ -1444,6 +1444,7 @@ fn setup_intrinsics(tbl: *mut FnSigTable) with Mut, Panic, Div, Alloc {
         self_type_name: Name { buf: [0; 384], len: 0 },
         self_type_entry: ty_unit(),
         receiver_mode: 0,
+        forwards_once: false,
         effects: [0; 8],
         effect_count: 0,
         is_kernel: false,
@@ -1517,6 +1518,7 @@ fn setup_intrinsics(tbl: *mut FnSigTable) with Mut, Panic, Div, Alloc {
         self_type_name: Name { buf: [0; 384], len: 0 },
         self_type_entry: ty_unit(),
         receiver_mode: 0,
+        forwards_once: false,
         effects: [0; 8],
         effect_count: 0,
         is_kernel: false,
@@ -1561,6 +1563,7 @@ fn setup_intrinsics(tbl: *mut FnSigTable) with Mut, Panic, Div, Alloc {
         self_type_name: Name { buf: [0; 384], len: 0 },
         self_type_entry: ty_unit(),
         receiver_mode: 0,
+        forwards_once: false,
         effects: [0; 8],
         effect_count: 0,
         is_kernel: false,
@@ -1614,6 +1617,7 @@ fn setup_intrinsics(tbl: *mut FnSigTable) with Mut, Panic, Div, Alloc {
         self_type_name: Name { buf: [0; 384], len: 0 },
         self_type_entry: ty_unit(),
         receiver_mode: 0,
+        forwards_once: false,
         effects: [0; 8],
         effect_count: 0,
         is_kernel: false,
@@ -1655,6 +1659,7 @@ fn setup_intrinsics(tbl: *mut FnSigTable) with Mut, Panic, Div, Alloc {
         self_type_name: Name { buf: [0; 384], len: 0 },
         self_type_entry: ty_unit(),
         receiver_mode: 0,
+        forwards_once: false,
         effects: [0; 8],
         effect_count: 0,
         is_kernel: false,
@@ -1702,6 +1707,7 @@ fn setup_intrinsics(tbl: *mut FnSigTable) with Mut, Panic, Div, Alloc {
         self_type_name: Name { buf: [0; 384], len: 0 },
         self_type_entry: ty_unit(),
         receiver_mode: 0,
+        forwards_once: false,
         effects: [0; 8],
         effect_count: 0,
         is_kernel: false,
@@ -1737,6 +1743,7 @@ fn setup_intrinsics(tbl: *mut FnSigTable) with Mut, Panic, Div, Alloc {
         self_type_name: Name { buf: [0; 384], len: 0 },
         self_type_entry: ty_unit(),
         receiver_mode: 0,
+        forwards_once: false,
         effects: [0; 8],
         effect_count: 0,
         is_kernel: false,
@@ -4260,6 +4267,7 @@ fn checker_lower_fn_type_expr_mut(c: *mut Checker, te: TypeExpr) -> TypeEntry wi
         self_type_name: Name { buf: [0; 384], len: 0 },
         self_type_entry: ty_unit(),
         receiver_mode: 0,
+        forwards_once: false,
         effects: eff_pair.effects,
         effect_count: eff_pair.count,
         is_kernel: false,
@@ -6706,6 +6714,7 @@ fn checker_collect_fn_def_inplace(c: *mut Checker, opt: Option<Box<FnDef> >, vis
                 self_type_name: Name { buf: [0; 384], len: 0 },
                 self_type_entry: ty_unit(),
                 receiver_mode: 0,
+                forwards_once: ast_forwards_callback_once((*fd).params, (*fd).body.stmts),
                 effects: kernel_effects,
                 effect_count: kernel_effect_count,
                 is_kernel: is_kernel_fn,
@@ -9908,6 +9917,7 @@ fn checker_collect_impl_method_inplace(c: *mut Checker, item: Item, type_name: N
                 self_type_name: type_name,
                 self_type_entry: (*c).current_impl_type,
                 receiver_mode: checker_declared_receiver((*fd).params),
+                forwards_once: false,
                 effects: fn_effects,
                 effect_count: fn_effect_count,
                 is_kernel: false,
@@ -17173,6 +17183,7 @@ fn checker_check_closure_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry wit
         self_type_name: Name { buf: [0; 384], len: 0 },
         self_type_entry: ty_unit(),
         receiver_mode: 0,
+        forwards_once: false,
         effects: inferred_effects,
         effect_count: inferred_effect_count,
         is_kernel: false,
@@ -17743,11 +17754,11 @@ fn checker_check_one_call_arg_inplace(c: *mut Checker, arg_expr: Expr, param_inf
     let implicit_borrow =
         arg_expr.kind == ExprKind::ExprIdent &&
         (param_info.ty.kind == TypeKind::TyRef || param_info.ty.kind == TypeKind::TyRefMut)
-    if implicit_borrow {
+    if arg_expr.kind == ExprKind::ExprIdent {
         (*c).suppress_linear_consume_depth = (*c).suppress_linear_consume_depth + 1
     }
     let arg_ty = checker_check_expr_inplace(c, arg_expr)
-    if implicit_borrow && (*c).suppress_linear_consume_depth > 0 {
+    if arg_expr.kind == ExprKind::ExprIdent && (*c).suppress_linear_consume_depth > 0 {
         (*c).suppress_linear_consume_depth = (*c).suppress_linear_consume_depth - 1
     }
     if arg_ty.kind == param_info.ty.kind {
@@ -17796,6 +17807,14 @@ fn checker_check_one_call_arg_inplace(c: *mut Checker, arg_expr: Expr, param_inf
     }
 }
 
+// A captured obligation cannot be erased into a freely reusable function
+// parameter. A proven direct forward transfers it into exactly one call.
+fn checker_callback_loses_owner(sigs: *mut FnSigTable, actual: TypeEntry, index: i64, forwards_once: bool) -> bool with Mut, Panic, Div {
+    if actual.kind != TypeKind::TyFn || actual.fn_sig_id < 0 { return false }
+    if index == 0 && forwards_once { return false }
+    fn_sig_table_get(sigs, actual.fn_sig_id).is_linear_closure
+}
+
 // *mut transcription of check_call_args_inner (16907): the arg is checked via the spine;
 // the boundary contracts inspect the already-computed arg_ty (no re-check) and are bridged.
 // ns_watch_idx: codex ruling 2026-08-23 (fail-closed call-projection fix).
@@ -17807,6 +17826,10 @@ fn checker_check_one_call_arg_inplace(c: *mut Checker, arg_expr: Expr, param_inf
 // arg wins" (grok-4.6 found that fail-open: add_noise(x){x+measure(0)} and
 // first(a,b){a} both narrowed to a real handle instead of top).
 fn checker_check_call_args_inplace(c: *mut Checker, args: ExprListHandle, params: FnParamListHandle, expected_count: i64, call_span: Span, ns_watch_idx: i64) with Mut, Panic, Div, Alloc, IO {
+    checker_check_args_contract_inplace(c, args, params, expected_count, call_span, ns_watch_idx, false)
+}
+
+fn checker_check_args_contract_inplace(c: *mut Checker, args: ExprListHandle, params: FnParamListHandle, expected_count: i64, call_span: Span, ns_watch_idx: i64, forwards_once: bool) with Mut, Panic, Div, Alloc, IO {
     var current = args
     var idx: i64 = 0
     while current.ptr != 0 as *mut ExprList {
@@ -17906,6 +17929,10 @@ fn checker_check_call_args_inplace(c: *mut Checker, args: ExprListHandle, params
         // KL-13: primitive kind match still enforces unit brands on f64/i64.
         if has_param_info && primitive_exact && (arg_ty.kind == TypeKind::TyF64 || arg_ty.kind == TypeKind::TyI64) {
             checker_check_call_arg_unit_boundary_inplace(c, arg_expr, arg_ty, param_info.ty, call_span)
+        }
+        if has_param_info && checker_callback_loses_owner((*c).fn_sigs, arg_ty, idx, forwards_once) {
+            checker_report_mismatch_inplace(c, call_span, 9, param_info.ty, arg_ty)
+            print("   = note: a closure that owns a linear capture requires a single direct forward of its arguments\n")
         }
         checker_check_call_arg_post_inplace(c, call_span, arg_expr, arg_ty, param_info.ty, has_param_info, primitive_exact, implicit_borrow)
         current = expr_list_handle_next(current)
@@ -20888,13 +20915,14 @@ fn checker_check_call_direct_sig_inplace(c: *mut Checker, e: Expr, direct_sig_id
     let ns_proj_d = ns_proj_table_get((*c).ns_proj, direct_sig_id)
     let ns_watch_d = if ns_proj_d.0 { ns_proj_d.1 } else { 0 - 1 }
     ns_call_args_push()
-    checker_check_call_args_inplace(
+    checker_check_args_contract_inplace(
         c,
         expr_list_handle(e.args),
         fn_param_list_handle(effective_params),
         direct_sig.param_count,
         e.span,
         ns_watch_d,
+        direct_sig.forwards_once,
     )
     checker_check_callee_effects_named_inplace(c, e.span, direct_sig.effects, direct_sig.effect_count, direct_sig.name)
     checker_check_confidence_gate_inplace(c, e, direct_sig.epistemic_min_confidence)
@@ -21092,7 +21120,7 @@ fn checker_check_call_indirect_with_ctx_inplace(c: *mut Checker, e: Expr, callee
         // the real callee). Only the DIRECT named-call path (direct_sig_id above)
         // may project; here we watch nothing so the result defaults to top.
         let ns_watch = 0 - 1
-        checker_check_call_args_inplace(c, expr_list_handle(e.args), fn_param_list_handle(effective_params), sig.param_count, e.span, ns_watch)
+        checker_check_args_contract_inplace(c, expr_list_handle(e.args), fn_param_list_handle(effective_params), sig.param_count, e.span, ns_watch, sig.forwards_once)
         checker_check_callee_effects_named_inplace(c, e.span, sig.effects, sig.effect_count, sig.name)
         checker_release_call_arg_borrows_inplace(c, e.args, effective_params)
         if refused_unimplemented {
@@ -42206,6 +42234,7 @@ impl Checker {
             self_type_name: Name { buf: [0; 384], len: 0 },
             self_type_entry: ty_unit(),
             receiver_mode: 0,
+            forwards_once: false,
             effects: effects,
             effect_count: effect_count,
             is_kernel: false,
@@ -44405,6 +44434,7 @@ impl Checker {
                     self_type_name: Name { buf: [0; 384], len: 0 },
                     self_type_entry: ty_unit(),
                     receiver_mode: 0,
+                    forwards_once: ast_forwards_callback_once((*fd).params, (*fd).body.stmts),
                     effects: kernel_effects,
                     effect_count: kernel_effect_count,
                     is_kernel: is_kernel_fn,
@@ -45491,6 +45521,7 @@ impl Checker {
                     self_type_name: type_name,
                     self_type_entry: c.current_impl_type,
                     receiver_mode: checker_declared_receiver((*fd).params),
+                    forwards_once: false,
                     effects: fn_effects,
                     effect_count: fn_effect_count,
                     is_kernel: false,
@@ -48024,7 +48055,7 @@ impl Checker {
                 None => {}
             }
             ns_call_args_push()
-            c = c.check_call_args(e.args, effective_params, sig.param_count, e.span)
+            c = c.check_call_args_inner(e.args, effective_params, 0, sig.param_count, e.span, sig.forwards_once)
             // E230 call-site obligations are discharged by the canonical
             // in-place checker above. The compatibility by-value spine must
             // not cast its managed Checker value to *mut Checker: that raw
@@ -50183,7 +50214,7 @@ impl Checker {
 
     fn check_call_args(self, args: Option<Box<ExprList> >, params: Option<Box<FnParamList> >, expected_count: i64, call_span: Span) -> Checker with Mut, Panic, Div, Alloc, IO {
         var c = self
-        c = c.check_call_args_inner(args, params, 0, expected_count, call_span)
+        c = c.check_call_args_inner(args, params, 0, expected_count, call_span, false)
         c
     }
 
@@ -50544,7 +50575,7 @@ impl Checker {
         false
     }
 
-    fn check_call_args_inner(self, args: Option<Box<ExprList> >, params: Option<Box<FnParamList> >, idx: i64, expected_count: i64, call_span: Span) -> Checker with Mut, Panic, Div, Alloc, IO {
+    fn check_call_args_inner(self, args: Option<Box<ExprList> >, params: Option<Box<FnParamList> >, idx: i64, expected_count: i64, call_span: Span, forwards_once: bool) -> Checker with Mut, Panic, Div, Alloc, IO {
         match args {
             Some(arg_list) => {
                 let arg_expr = (*arg_list).head
@@ -50554,13 +50585,13 @@ impl Checker {
                     (param_info.ty.kind == TypeKind::TyRef || param_info.ty.kind == TypeKind::TyRefMut)
 
                 var checker_for_arg = self
-                if implicit_borrow {
+                if arg_expr.kind == ExprKind::ExprIdent {
                     checker_for_arg.suppress_linear_consume_depth = checker_for_arg.suppress_linear_consume_depth + 1
                 }
 
                 let pair = checker_for_arg.check_expr(arg_expr)
                 var c = pair.0
-                if implicit_borrow && c.suppress_linear_consume_depth > 0 {
+                if arg_expr.kind == ExprKind::ExprIdent && c.suppress_linear_consume_depth > 0 {
                     c.suppress_linear_consume_depth = c.suppress_linear_consume_depth - 1
                 }
                 let arg_ty = pair.1
@@ -50568,6 +50599,10 @@ impl Checker {
 
                 // Check against parameter type and boundary contracts
                 let has_param_info = !name_is_empty(param_info.name) || param_info.ty.kind != TypeKind::TyError
+                if has_param_info && checker_callback_loses_owner(c.fn_sigs, arg_ty, idx, forwards_once) {
+                    c = c.report_error_at(call_span, 9, 0, 0, 0)
+                    print("   = note: a closure that owns a linear capture requires a single direct forward of its arguments\n")
+                }
                 // SIO-428: a decimal band literal to a signed parameter is the
                 // silent wrap; refuse with the targeted diagnostic (mirrors the
                 // *mut spine's checker_check_call_arg_post_inplace). An
@@ -50600,11 +50635,11 @@ impl Checker {
                         let consume_result = c.borrows.consume_linear(arg_expr.name)
                         c.borrows = consume_result.0
                         if consume_result.1 != 0 {
-                            c = c.report_error_at(call_span, 39, 0, 0, 0)
+                            c = c.report_error_at(call_span, consume_result.1, 0, 0, 0)
                         }
                     }
                 }
-                c.check_call_args_inner((*arg_list).tail, params, idx + 1, expected_count, call_span)
+                c.check_call_args_inner((*arg_list).tail, params, idx + 1, expected_count, call_span, forwards_once)
             }
             None => {
                 // Check arity: idx should equal expected_count
@@ -51909,6 +51944,7 @@ impl Checker {
             self_type_name: Name { buf: [0; 384], len: 0 },
             self_type_entry: ty_unit(),
             receiver_mode: 0,
+            forwards_once: false,
             effects: inferred_effects,
             effect_count: inferred_effect_count,
             is_kernel: false,
