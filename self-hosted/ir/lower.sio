@@ -10348,7 +10348,51 @@ fn record_header(lo: &! Lowerer, shape: &EvidenceShape, name: Name, sample: bool
 
 // Encode nonnegative i64s as fixed-width decimal. No host byte order,
 // separators, NUL bytes or machine-specific pointers in the representation.
-fn record_write(lo: &! Lowerer, path: i64, words: i64, count: i64, failed: i64) with Mut, Panic, Div, IO, Alloc {
+// One shared working directory is one acquisition namespace. Use the
+// validated V6 decimal fields directly, independent of source path, study,
+// model and observation values. A packed path is required by both Linux ABIs.
+fn acquisition_path(lo: &! Lowerer, buf: i64, device_word: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
+    let path = lowerer_fresh_reg_mut(lo)
+    lowerer_emit_mut(lo,ir_alloc_array(path,48,6))
+    // acq-<19 digits>-<19 digits>.used followed by NUL
+    var k: i64 = 0
+    while k < 11 {
+        let pos = if k < 4 { k } else if k == 4 { 23 } else { k+38 }
+        let byte = if k == 10 { 0 } else { str_char_at("acq--.used",k) as i64 }
+        let index = lowerer_emit_i64_const_mut(lo,pos)
+        let value = lowerer_emit_i64_const_mut(lo,byte)
+        var put = ir_index_set(path,index,value)
+        put.label_id = 3
+        lowerer_emit_mut(lo,put)
+        k = k+1
+    }
+    let one = lowerer_emit_i64_const_mut(lo,1)
+    let digit = lowerer_fresh_reg_mut(lo)
+    let offset = lowerer_fresh_reg_mut(lo)
+    var field: i64 = 0
+    while field < 2 {
+        let start = lowerer_emit_i64_const_mut(lo,(device_word+field)*19)
+        let dest = lowerer_emit_i64_const_mut(lo,4+field*20)
+        let width = lowerer_emit_i64_const_mut(lo,19)
+        let again = lowerer_fresh_label_mut(lo)
+        let zero = lowerer_emit_i64_const_mut(lo,0)
+        lowerer_emit_mut(lo,ir_copy(offset,zero))
+        lowerer_emit_mut(lo,ir_label(again))
+        let input = worker_binary(lo,start,BinaryOp::OpAdd,offset)
+        let output = worker_binary(lo,dest,BinaryOp::OpAdd,offset)
+        lowerer_emit_mut(lo,ir_index_get(digit,buf,input))
+        var store = ir_index_set(path,output,digit)
+        store.label_id = 3
+        lowerer_emit_mut(lo,store)
+        lowerer_emit_mut(lo,ir_binop(offset,offset,BinaryOp::OpAdd,one))
+        let more_digits = worker_binary(lo,offset,BinaryOp::OpLt,width)
+        lowerer_emit_mut(lo,ir_branch_true(more_digits,again))
+        field = field+1
+    }
+    path
+}
+
+fn record_write(lo: &! Lowerer, path: i64, words: i64, count: i64, failed: i64, device_word: i64) with Mut, Panic, Div, IO, Alloc {
     let buf = lowerer_fresh_reg_mut(lo)
     lowerer_emit_mut(lo,ir_alloc_array(buf,count*19*8,count*19))
     let size = lowerer_emit_i64_const_mut(lo,count*19)
@@ -10383,7 +10427,8 @@ fn record_write(lo: &! Lowerer, path: i64, words: i64, count: i64, failed: i64) 
     let name = make_name("__sounio.record.write")
     let id = lowerer_find_or_add_fn_id_mut(lo,name)
     let tail = ir_reg_list_cons(buf,Some(Box::new(ir_reg_list_single(size))))
-    let args = ir_reg_list_cons(path,Some(Box::new(tail)))
+    let target = if device_word > 0 { acquisition_path(lo,buf,device_word) } else { path }
+    let args = ir_reg_list_cons(target,Some(Box::new(tail)))
     lowerer_emit_mut(lo,ir_call(dst,id,name,Some(Box::new(args)),3))
     record_require(lo,dst,BinaryOp::OpEq,size,failed)
 }
@@ -52021,7 +52066,10 @@ impl Lowerer {
                 record_require(&!lo,value,BinaryOp::OpEq,claimed,outside)
                 // Only a fully verified sample may compete for the receipt.
                 // Exclusive linkat decides the winner. Never precheck or unlink it.
-                if op == 349 { record_write(&!lo,receipt_path,words,claim+2,outside) }
+                if op == 349 || op == 350 {
+                    let device_word = if op == 350 { prefix-3 } else { 0 }
+                    record_write(&!lo,receipt_path,words,claim+2,outside,device_word)
+                }
                 // No rejected record supplies an identity to a handler.
                 if discover { lowerer_emit_mut(&!lo,ir_copy(study,candidate)) }
             }
@@ -52031,7 +52079,7 @@ impl Lowerer {
                 let magnitude = model_magnitude(&!lo,value,sign,zero)
                 ev_set(&!lo,words,claim,sign)
                 ev_set(&!lo,words,claim+1,magnitude)
-                record_write(&!lo,path,words,claim+2,outside)
+                record_write(&!lo,path,words,claim+2,outside,0)
             }
             if recover {
                 // Preserve the witness ABI at offsets 0 and 1. Never read an
