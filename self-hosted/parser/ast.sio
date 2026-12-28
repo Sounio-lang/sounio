@@ -1628,40 +1628,46 @@ pub fn ast_forward_targets(e: &Expr, rest: Option<Box<ForwardTarget>>) -> Option
 // elides this body for capturing arguments, so every prefix statement must
 // be accounted for and there must be no computation or conversion to skip.
 pub fn ast_forwards_callback_once(params: Option<Box<ParamList>>, stmts: Option<Box<StmtList>>) -> bool with Mut, Panic, Div {
+    ast_callback_index(0, params, stmts) >= 0
+}
+
+// Zero requests the certified arity. Positive queries return the one-based
+// source parameter of that callback argument. Negative results reject.
+pub fn ast_callback_index(wanted: i64, params: Option<Box<ParamList>>, stmts: Option<Box<StmtList>>) -> i64 with Mut, Panic, Div {
     match params {
-        Some(head) => { if (*head).head.ty.kind != TypeExprKind::TypeFn { return false } }
-        None => return false
+        Some(head) => { if (*head).head.ty.kind != TypeExprKind::TypeFn { return -1 } }
+        None => return -1
     }
     var cursor = stmts
     var count: i64 = 0
     while true {
         match cursor {
-            None => return false,
+            None => return -1,
             Some(sl) => {
                 match (*sl).tail {
                     Some(next) => {
-                        if (*sl).head.kind != StmtKind::StmtLet { return false }
-                        match (*sl).head.ty { Some(_) => return false, None => {} }
-                        match (*sl).head.target { Some(_) => return false, None => {} }
+                        if (*sl).head.kind != StmtKind::StmtLet { return -1 }
+                        match (*sl).head.ty { Some(_) => return -1, None => {} }
+                        match (*sl).head.target { Some(_) => return -1, None => {} }
                         match (*sl).head.expr {
-                            None => return false,
-                            Some(rhs) => { if (*rhs).kind != ExprKind::ExprIdent { return false } }
+                            None => return -1,
+                            Some(rhs) => { if (*rhs).kind != ExprKind::ExprIdent { return -1 } }
                         }
                         count = count + 1
                         cursor = (*sl).tail
                     }
                     None => {
-                        if (*sl).head.kind != StmtKind::StmtExpr { return false }
+                        if (*sl).head.kind != StmtKind::StmtExpr { return -1 }
                         match (*sl).head.expr {
-                            None => return false,
+                            None => return -1,
                             Some(body) => {
                                 if (*body).kind == ExprKind::ExprReturn {
                                     match (*body).left {
-                                        Some(inner) => return ast_callback_arguments(params, stmts, count, &(*inner)),
-                                        None => return false
+                                        Some(inner) => return ast_callback_arguments(wanted, params, stmts, count, &(*inner)),
+                                        None => return -1
                                     }
                                 }
-                                return ast_callback_arguments(params, stmts, count, &(*body))
+                                return ast_callback_arguments(wanted, params, stmts, count, &(*body))
                             }
                         }
                     }
@@ -1669,16 +1675,18 @@ pub fn ast_forwards_callback_once(params: Option<Box<ParamList>>, stmts: Option<
             }
         }
     }
-    false
+    -1
 }
 
 // Follow each parameter separately, without an arity or alias-depth cap.
 // A rename cannot overwrite any live path. Requiring exactly count hits
 // excludes unrelated reads and forks from an already forwarded name.
-pub fn ast_callback_arguments(params: Option<Box<ParamList>>, stmts: Option<Box<StmtList>>, count: i64, call_ptr: &Expr) -> bool with Mut, Panic, Div {
-    if (*call_ptr).kind != ExprKind::ExprCall { return false }
+pub fn ast_callback_arguments(wanted: i64, params: Option<Box<ParamList>>, stmts: Option<Box<StmtList>>, count: i64, call_ptr: &Expr) -> i64 with Mut, Panic, Div {
+    if (*call_ptr).kind != ExprKind::ExprCall { return -1 }
     var pcur = params
-    var acur = (*call_ptr).args
+    var remaining = (*call_ptr).args
+    var arity: i64 = 0
+    var result: i64 = -1
     var first = true
     var hits: i64 = 0
     while true {
@@ -1690,7 +1698,7 @@ pub fn ast_callback_arguments(params: Option<Box<ParamList>>, stmts: Option<Box<
                     match rest {
                         None => break,
                         Some(other) => {
-                            if name_eq(current,(*other).head.name) { return false }
+                            if name_eq(current,(*other).head.name) { return -1 }
                             rest = (*other).tail
                         }
                     }
@@ -1699,11 +1707,11 @@ pub fn ast_callback_arguments(params: Option<Box<ParamList>>, stmts: Option<Box<
                 var i: i64 = 0
                 while i < count {
                     match scan {
-                        None => return false,
+                        None => return -1,
                         Some(step) => {
-                            if name_eq((*step).head.name, current) { return false }
+                            if name_eq((*step).head.name, current) { return -1 }
                             match (*step).head.expr {
-                                None => return false,
+                                None => return -1,
                                 Some(rhs) => {
                                     if name_eq((*rhs).name, current) {
                                         current = (*step).head.name
@@ -1717,31 +1725,51 @@ pub fn ast_callback_arguments(params: Option<Box<ParamList>>, stmts: Option<Box<
                     i = i+1
                 }
                 if first {
-                    if (*pn).head.ty.kind != TypeExprKind::TypeFn { return false }
+                    if (*pn).head.ty.kind != TypeExprKind::TypeFn { return -1 }
                     match (*call_ptr).left {
                         Some(callee) => {
-                            if (*callee).kind != ExprKind::ExprIdent || !name_eq((*callee).name,current) { return false }
+                            if (*callee).kind != ExprKind::ExprIdent || !name_eq((*callee).name,current) { return -1 }
                         }
-                        None => return false
+                        None => return -1
                     }
                     first = false
                 } else {
-                    match acur {
-                        Some(an) => {
-                            if (*an).label.len != 0 || (*an).head.kind != ExprKind::ExprIdent { return false }
-                            if !name_eq((*an).head.name,current) { return false }
-                            acur = (*an).tail
-                        }
-                        None => return false
+                    // Every live parameter must occur exactly once. The
+                    // independent cursor also checks total argument count.
+                    match remaining {
+                        None => return -1,
+                        Some(next) => { remaining = (*next).tail }
                     }
+                    arity = arity + 1
+                    var pos: i64 = 0
+                    var found = false
+                    var acur = (*call_ptr).args
+                    while true {
+                        match acur {
+                            None => break,
+                            Some(an) => {
+                                if (*an).label.len != 0 || (*an).head.kind != ExprKind::ExprIdent { return -1 }
+                                pos = pos + 1
+                                if name_eq((*an).head.name,current) {
+                                    if found { return -1 }
+                                    found = true
+                                    if pos == wanted { result = arity }
+                                }
+                                acur = (*an).tail
+                            }
+                        }
+                    }
+                    if !found { return -1 }
                 }
                 pcur = (*pn).tail
             }
             None => break
         }
     }
-    match acur { Some(_) => return false, None => {} }
-    !first && hits == count
+    match remaining { Some(_) => return -1, None => {} }
+    if first || hits != count { return -1 }
+    if wanted == 0 { return arity }
+    result
 }
 
 // Transient handoff. The checker owns the declaration until the verified

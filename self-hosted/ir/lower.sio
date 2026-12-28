@@ -4218,6 +4218,7 @@ var LOWER_FN_TUPLE_ARR_SLOT: [i64; 32768] = [-1; 32768]
 // compilation.
 var LOWER_HOF_TRANSPARENT_HASH: [i64; 4096] = [0; 4096]
 var LOWER_HOF_TRANSPARENT_NAME_ID: [i64; 4096] = [0; 4096]
+var LOWER_HOF_ORDER: [i64; 4096] = [0; 4096]
 var LOWER_HOF_TRANSPARENT_COUNT: i64 = 0
 
 // Integer/bool slots of a function's declared tuple return type, indexed by the
@@ -12336,7 +12337,7 @@ fn lowerer_lower_impl_methods_mut(
 // callers first — one pass leaves them without FO; re-register until nested
 // expands see leaf helpers. Does not lift the >2-param skip.
 // #1542: functions whose body is exactly `f(p1, .., pn)` where f is the first
-// parameter and p1..pn the remaining parameters in order. A capturing closure
+// parameter and p1..pn a permutation of the remaining parameters. A capturing closure
 // passed to such a function is called directly with its captures prepended
 // (lower_hof_captured_closure_*_call). Decided from the AST during
 // preregistration, before any body is lowered: the IR-side check
@@ -12371,26 +12372,90 @@ fn lower_match_arm_returns_some_binding(arms: &Option<Box<MatchArmList>>) -> boo
 }
 
 fn lower_hof_transparent_known(n: Name) -> bool with Mut, Panic, Div {
+    lower_hof_plan(n) > 0
+}
+
+// Positive identifiers address preregistered functions. Each order is a
+// reversed list of one-based source positions, so we can prepend registers.
+fn lower_hof_plan(n: Name) -> i64 with Mut, Panic, Div {
     let h = fo_name_hash(n)
     var i: i64 = 0
     while i < LOWER_HOF_TRANSPARENT_COUNT {
-        if LOWER_HOF_TRANSPARENT_HASH[i as usize] == h && ir_name_eq(ir_name_at(LOWER_HOF_TRANSPARENT_NAME_ID[i as usize]), n) { return true }
+        if LOWER_HOF_TRANSPARENT_HASH[i as usize] == h && ir_name_eq(ir_name_at(LOWER_HOF_TRANSPARENT_NAME_ID[i as usize]), n) { return i + 1 }
         i = i + 1
     }
+    0
+}
+
+fn lower_hof_same_order(a: i64, b: i64) -> bool with Mut, Panic, Div {
+    if a == b { return true }
+    if a <= 0 || b <= 0 || a > LOWER_HOF_TRANSPARENT_COUNT || b > LOWER_HOF_TRANSPARENT_COUNT { return false }
+    var x = LOWER_HOF_ORDER[(a-1) as usize] as *mut IrRegList
+    var y = LOWER_HOF_ORDER[(b-1) as usize] as *mut IrRegList
+    while true {
+        if (*x).head != (*y).head { return false }
+        match (*x).tail {
+            None => { match (*y).tail { None => return true, Some(_) => return false } }
+            Some(nx) => { x = nx as *mut IrRegList }
+        }
+        match (*y).tail {
+            None => return false,
+            Some(ny) => { y = ny as *mut IrRegList }
+        }
+    }
     false
+}
+
+fn lower_hof_ordered_regs(plan: i64, args: Option<Box<IrRegList>>) -> Option<Box<IrRegList>> with Mut, Panic, Div, Alloc {
+    if plan <= 0 || plan > LOWER_HOF_TRANSPARENT_COUNT { return args }
+    let header = LOWER_HOF_ORDER[(plan-1) as usize] as *mut IrRegList
+    var order = (*header).tail
+    var out: Option<Box<IrRegList>> = None
+    while true {
+        match order {
+            None => break,
+            Some(item) => {
+                var n = (*item).head
+                var cur = args
+                while n > 0 {
+                    match cur {
+                        None => return None,
+                        Some(reg) => {
+                            if n == 1 { out = ir_reg_list_prepend((*reg).head, out) }
+                            cur = (*reg).tail
+                        }
+                    }
+                    n = n - 1
+                }
+                order = (*item).tail
+            }
+        }
+    }
+    out
 }
 
 fn lower_fn_def_is_transparent_hof_ast(fd: &FnDef) -> bool with Mut, Panic, Div {
     ast_forwards_callback_once((*fd).params, (*fd).body.stmts)
 }
 
-fn lower_hof_transparent_note(name: Name, fd: &FnDef) with Mut, Panic, Div {
+fn lower_hof_transparent_note(name: Name, fd: &FnDef) with Mut, Panic, Div, Alloc {
     if lower_hof_transparent_known(name) { return }
-    if !lower_fn_def_is_transparent_hof_ast(fd) { return }
+    let arity = ast_callback_index(0, (*fd).params, (*fd).body.stmts)
+    if arity < 0 { return }
     if LOWER_HOF_TRANSPARENT_COUNT >= 4096 { return }
     // A hash hit alone must never authorize skipping another function body.
     let id = ir_intern_name(name)
     if id <= 0 { return }
+    var order: Option<Box<IrRegList>> = None
+    var pos: i64 = 1
+    while pos <= arity {
+        let source = ast_callback_index(pos, (*fd).params, (*fd).body.stmts)
+        if source < 1 || source > arity { return }
+        order = ir_reg_list_prepend(source, order)
+        pos = pos + 1
+    }
+    let header = Box::new(IrRegList { head: arity, tail: order })
+    LOWER_HOF_ORDER[LOWER_HOF_TRANSPARENT_COUNT as usize] = (header as *mut IrRegList) as i64
     LOWER_HOF_TRANSPARENT_HASH[LOWER_HOF_TRANSPARENT_COUNT as usize] = fo_name_hash(name)
     LOWER_HOF_TRANSPARENT_NAME_ID[LOWER_HOF_TRANSPARENT_COUNT as usize] = id
     LOWER_HOF_TRANSPARENT_COUNT = LOWER_HOF_TRANSPARENT_COUNT + 1
@@ -24630,26 +24695,34 @@ impl Lowerer {
         lo
     }
 
-    fn proven_forward_target(self, name: Name) -> bool with Mut, Panic, Div {
+    fn forward_plan(self, name: Name) -> i64 with Mut, Panic, Div {
         let prior = self.local_forward_alias(name)
-        prior == 1 || (prior < 0 && lower_hof_transparent_known(name))
+        if prior >= 0 { return prior }
+        lower_hof_plan(name)
     }
 
     fn proven_forward_choice(self, e: &Expr) -> bool with Mut, Panic, Div, Alloc {
-        if e.kind == ExprKind::ExprIdent { return self.proven_forward_target(e.name) }
+        self.forward_choice_plan(e) > 0
+    }
+
+    fn forward_choice_plan(self, e: &Expr) -> i64 with Mut, Panic, Div, Alloc {
+        if e.kind == ExprKind::ExprIdent { return self.forward_plan(e.name) }
         var targets = ast_forward_targets(e,None)
-        var seen = false
+        var plan: i64 = 0
         while true {
             match targets {
                 Some(node) => {
-                    if !self.proven_forward_target((*node).name) { return false }
+                    let next = self.forward_plan((*node).name)
+                    if next <= 0 { return 0 }
+                    if plan == 0 { plan = next }
+                    // Never choose a permutation by branch traversal order.
+                    if !lower_hof_same_order(plan, next) { plan = LOWER_HOF_TRANSPARENT_COUNT + 1 }
                     targets = (*node).next
-                    seen = true
                 }
                 None => break
             }
         }
-        seen
+        plan
     }
 
     // -1 means no local binding. A zero shadows any global forwarder.
@@ -41102,11 +41175,11 @@ impl Lowerer {
             }
             _ => {}
         }
-        var alias = false
+        var alias: i64 = 0
         if !is_mut && s.kind == StmtKind::StmtLet {
             match (*s).expr {
                 Some(rhs) => {
-                    alias = lo.proven_forward_choice(&(*rhs))
+                    alias = lo.forward_choice_plan(&(*rhs))
                 }
                 None => {}
             }
@@ -41146,8 +41219,8 @@ impl Lowerer {
         }
         let slot_before = (*lo.locals).count
         lo = lo.bind_local(s.name, bind_reg, is_mut)
-        if alias && (*lo.locals).count > slot_before {
-            (*(*lo.locals).forward_alias).values[slot_before as usize] = 1
+        if alias > 0 && (*lo.locals).count > slot_before {
+            (*(*lo.locals).forward_alias).values[slot_before as usize] = alias
         }
         if has_option_payload {
             lo = lo.bind_local_box_inner_layout(s.name, option_payload_layout)
@@ -44250,6 +44323,16 @@ impl Lowerer {
                 let pair_tail: LowerExprArgsResult = lo.lower_expr_args_ref(&(*list).tail)
                 lo = pair_tail.lowerer
                 var arglist: Option<Box<IrRegList>> = if pair_tail.count <= 0 { None } else { Some(Box::new(pair_tail.regs)) }
+                let plan = self.forward_plan(callee_name)
+                if plan > LOWER_HOF_TRANSPARENT_COUNT {
+                    print("error: captured callback alternatives disagree on argument order\n")
+                    return lo.report_error_at(12402).emit_unit()
+                }
+                if plan > 0 {
+                    let header = LOWER_HOF_ORDER[(plan-1) as usize] as *mut IrRegList
+                    if (*header).head != pair_tail.count { return lo.report_error_at(12402).emit_unit() }
+                    arglist = lower_hof_ordered_regs(plan, arglist)
+                }
                 var total = pair_tail.count
                 let cidx = lo.find_closure_cap_idx(closure_fn_id)
                 if cidx >= 0 && (*lo.closure_caps).entries[cidx as usize].def_fn != lo.current_fn {
@@ -44307,6 +44390,16 @@ impl Lowerer {
                 let pair_tail: LowerExprArgsResult = lo.lower_expr_args_ref(&(*list).tail)
                 lo = pair_tail.lowerer
                 var arglist: Option<Box<IrRegList>> = if pair_tail.count <= 0 { None } else { Some(Box::new(pair_tail.regs)) }
+                let plan = self.forward_plan(callee_name)
+                if plan > LOWER_HOF_TRANSPARENT_COUNT {
+                    print("error: captured callback alternatives disagree on argument order\n")
+                    return lo.report_error_at(12402).emit_unit()
+                }
+                if plan > 0 {
+                    let header = LOWER_HOF_ORDER[(plan-1) as usize] as *mut IrRegList
+                    if (*header).head != pair_tail.count { return lo.report_error_at(12402).emit_unit() }
+                    arglist = lower_hof_ordered_regs(plan, arglist)
+                }
                 var total = pair_tail.count
                 let cidx = lo.find_closure_cap_idx(closure_fn_id)
                 if cidx >= 0 && (*lo.closure_caps).entries[cidx as usize].def_fn != lo.current_fn {
@@ -49445,7 +49538,7 @@ impl Lowerer {
         if callee_local_reg >= 0 {
             // Only a proven local alias may eliminate the wrapper and
             // supply the closure environment at this call site.
-            if self.local_forward_alias(callee_name) == 1 {
+            if self.local_forward_alias(callee_name) > 0 {
                 if self.first_arg_is_capturing_closure_literal_ref(&e.args) {
                     return self.lower_hof_captured_closure_literal_call(callee_name, &e.args)
                 }
