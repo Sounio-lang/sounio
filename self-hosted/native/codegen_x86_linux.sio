@@ -19331,13 +19331,16 @@ let A64L_PACKED_I8_DESC: i64 = 1001
 let A64L_PACKED_U8_DESC: i64 = 1002
 
 var A64L_RODATA_LEN: i64 = 0
-var A64L_EXTERN_RELOC_OFFS: [i64; 512] = [0; 512]
-var A64L_EXTERN_RELOC_SYMS: [i64; 512] = [0; 512]
+var A64L_RELOC_HEAD: i64 = 0
+var A64L_RELOC_PAGE: i64 = 0
+var A64L_RELOC_USED: i64 = 256
+var A64L_RELOC_FAILED: bool = false
 var A64L_EXTERN_RELOC_COUNT: i64 = 0
 var A64L_DYN_SYM_NAMES: [i8; 4096] = [0; 4096]
 var A64L_DYN_SYM_OFFS: [i64; 64] = [0; 64]
 var A64L_DYN_SYM_LENS: [i64; 64] = [0; 64]
 var A64L_DYN_SYM_COUNT: i64 = 0
+var A64L_NEEDS_LIBM: bool = false
 var A64L_DYN_SYM_STR_LEN: i64 = 0
 var A64L_GPU_SYM_RODATA_OFFS: [i64; 16] = [0; 16]
 var A64L_GPU_STRS_READY: i64 = 0
@@ -19346,15 +19349,6 @@ var A64L_GPU_PTX_RODATA_OFF: [i64; 64] = [0; 64]
 var A64L_GPU_ENTRY_RODATA_OFF: [i64; 64] = [0; 64]
 
 var A64L_FN_OFFSETS: [i64; 16384] = [0; 16384]
-var A64L_CALL_PATCH_OFFSETS: [i64; 16384] = [0; 16384]
-var A64L_CALL_PATCH_TARGETS: [i64; 16384] = [0; 16384]
-var A64L_DATA_PATCH_OFFSETS: [i64; 8192] = [0; 8192]
-var A64L_DATA_PATCH_RODATA: [i64; 8192] = [0; 8192]
-var A64L_FNREF_PATCH_OFFSETS: [i64; 4096] = [0; 4096]
-var A64L_FNREF_PATCH_TARGETS: [i64; 4096] = [0; 4096]
-var A64L_CALL_SITE_TARGETS: [i64; 2048] = [0; 2048]
-var A64L_CALL_SITE_ARGC: [i64; 2048] = [0; 2048]
-var A64L_CALL_SITE_ARGS: [i64; 16384] = [0; 16384]
 
 struct A64PreviewCompiler {
     code: CodeBuffer,
@@ -19366,11 +19360,10 @@ struct A64PreviewCompiler {
     label_capacity: i64,
     label_size: i64,
     label_count: i64,
-    call_patch_count: i64,
+    call_sites: i64,
+    call_capacity: i64,
     entry_offset: i64,
     rodata: StringTable,
-    data_patch_count: i64,
-    fnref_patch_count: i64,
 }
 
 fn a64_preview_compiler_new() -> A64PreviewCompiler with Mut {
@@ -19392,8 +19385,13 @@ fn a64_preview_compiler_new() -> A64PreviewCompiler with Mut {
     }
     A64L_GPU_INIT_FN_OFF = -1
     A64L_RODATA_LEN = 0
+    A64L_RELOC_HEAD = 0
+    A64L_RELOC_PAGE = 0
+    A64L_RELOC_USED = 256
+    A64L_RELOC_FAILED = false
     A64L_EXTERN_RELOC_COUNT = 0
     A64L_DYN_SYM_COUNT = 0
+    A64L_NEEDS_LIBM = false
     A64L_DYN_SYM_STR_LEN = 0
     A64L_GPU_STRS_READY = 0
     A64PreviewCompiler {
@@ -19402,12 +19400,14 @@ fn a64_preview_compiler_new() -> A64PreviewCompiler with Mut {
         call_site_count: 0,
         call_emit_index: 0,
         label_patch_count: 0,
-        labels: 0, label_capacity: 0, label_size: 0, label_count: 0,
-        call_patch_count: 0,
+        labels: 0,
+        label_capacity: 0,
+        label_size: 0,
+        label_count: 0,
+        call_sites: 0,
+        call_capacity: 0,
         entry_offset: 0,
         rodata: string_table_new(),
-        data_patch_count: 0,
-        fnref_patch_count: 0,
     }
 }
 
@@ -19675,40 +19675,51 @@ fn a64_preview_record_return_patch(c: A64PreviewCompiler, patch_offset: i64) -> 
     a64_preview_record_label_patch(c,0,patch_offset,A64_PREVIEW_PATCH_RETURN,MIR_CC_NONE)
 }
 
-fn a64_preview_record_call_patch(c: A64PreviewCompiler, patch_offset: i64, target_fn: i64) -> (A64PreviewCompiler, string) with Mut, Panic, Div {
-    var out = c
-    if out.call_patch_count >= 16384 {
-        return (out, "aarch64_call_patches_exhausted")
-    }
-    let idx = out.call_patch_count
-    A64L_CALL_PATCH_OFFSETS[idx as usize] = patch_offset
-    A64L_CALL_PATCH_TARGETS[idx as usize] = target_fn
-    out.call_patch_count = idx + 1
-    (out, "")
+// The four relocation kinds share the lifetime of the current module,
+// just like NC_BIG_RODATA. Allocate 256 records per page. The count is
+// a cursor within the newest page, never a limit on the module.
+let A64L_CALL: i64 = 1
+let A64L_DATA: i64 = 2
+let A64L_FNREF: i64 = 3
+let A64L_GOT: i64 = 4
+
+struct A64Reloc {
+    kind: i64,
+    site: i64,
+    target: i64,
+    next: i64,
 }
 
-fn a64_preview_record_data_patch(c: A64PreviewCompiler, adrp_offset: i64, rodata_offset: i64) -> (A64PreviewCompiler, string) with Mut, Panic, Div {
-    var out = c
-    if out.data_patch_count >= 8192 {
-        return (out, "aarch64_rodata_patches_exhausted")
+fn a64l_record(kind: i64, site: i64, target: i64) -> bool with Mut, Panic, Div, Alloc {
+    if site < 0 || site%4 != 0 || target < 0 { A64L_RELOC_FAILED = true return false }
+    if A64L_RELOC_USED == 256 {
+        A64L_RELOC_PAGE = heap_alloc(8192) as i64
+        if A64L_RELOC_PAGE == 0 { A64L_RELOC_FAILED = true return false }
+        A64L_RELOC_USED = 0
     }
-    let idx = out.data_patch_count
-    A64L_DATA_PATCH_OFFSETS[idx as usize] = adrp_offset
-    A64L_DATA_PATCH_RODATA[idx as usize] = rodata_offset
-    out.data_patch_count = idx + 1
-    (out, "")
+    let rec = (A64L_RELOC_PAGE+32*A64L_RELOC_USED) as *mut A64Reloc
+    (*rec).kind = kind
+    (*rec).site = site
+    (*rec).target = target
+    (*rec).next = A64L_RELOC_HEAD
+    A64L_RELOC_HEAD = rec as i64
+    A64L_RELOC_USED = A64L_RELOC_USED+1
+    true
 }
 
-fn a64_preview_record_fnref_patch(c: A64PreviewCompiler, adrp_offset: i64, target_fn: i64) -> (A64PreviewCompiler, string) with Mut, Panic, Div {
-    var out = c
-    if out.fnref_patch_count >= 4096 {
-        return (out, "aarch64_fnref_patches_exhausted")
-    }
-    let idx = out.fnref_patch_count
-    A64L_FNREF_PATCH_OFFSETS[idx as usize] = adrp_offset
-    A64L_FNREF_PATCH_TARGETS[idx as usize] = target_fn
-    out.fnref_patch_count = idx + 1
-    (out, "")
+fn a64_preview_record_call_patch(c: A64PreviewCompiler, patch_offset: i64, target_fn: i64) -> (A64PreviewCompiler, string) with Mut, Panic, Div, Alloc {
+    if !a64l_record(A64L_CALL,patch_offset,target_fn) { return (c,"aarch64_call_patch_invalid") }
+    (c,"")
+}
+
+fn a64_preview_record_data_patch(c: A64PreviewCompiler, adrp_offset: i64, rodata_offset: i64) -> (A64PreviewCompiler, string) with Mut, Panic, Div, Alloc {
+    if !a64l_record(A64L_DATA,adrp_offset,rodata_offset) { return (c,"aarch64_rodata_patch_invalid") }
+    (c,"")
+}
+
+fn a64_preview_record_fnref_patch(c: A64PreviewCompiler, adrp_offset: i64, target_fn: i64) -> (A64PreviewCompiler, string) with Mut, Panic, Div, Alloc {
+    if !a64l_record(A64L_FNREF,adrp_offset,target_fn) { return (c,"aarch64_fnref_patch_invalid") }
+    (c,"")
 }
 
 // Reject missing and unencodable targets before the ELF is published.
@@ -19749,20 +19760,50 @@ fn a64_preview_patch_label_forwards(c: A64PreviewCompiler, epilogue: i64) -> (A6
     (out,"")
 }
 
-fn a64_preview_patch_calls(c: A64PreviewCompiler) -> A64PreviewCompiler with Mut, Panic, Div {
+// Resolve only after layout. Both ELF writers use this path. The
+// Mach-O preview retains its separate section layout and BL handling.
+fn a64_resolve_relocs(c: A64PreviewCompiler, text: i64, rodata: i64, got: i64, calls_only: bool) -> (A64PreviewCompiler,string) with Mut, Panic, Div {
     var out = c
-    var i: i64 = 0
-    while i < out.call_patch_count {
-        let target_fn = A64L_CALL_PATCH_TARGETS[i as usize]
-        if target_fn >= 0 && target_fn < out.fn_count {
-            let target = A64L_FN_OFFSETS[target_fn as usize]
-            if target >= 0 {
-                out.code = a64_preview_patch_bl(out.code, A64L_CALL_PATCH_OFFSETS[i as usize], target)
+    if A64L_RELOC_FAILED { return (out,"aarch64_relocation_failed") }
+    var raw = A64L_RELOC_HEAD
+    while raw != 0 {
+        let rec = raw as *mut A64Reloc
+        let kind = (*rec).kind
+        let at = (*rec).site
+        let id = (*rec).target
+        raw = (*rec).next
+        if calls_only && kind != A64L_CALL { continue }
+        let width = if kind == A64L_CALL { 4 } else { 8 }
+        if at < 0 || at%4 != 0 || at > out.code.len-width || id < 0 { return (out,"aarch64_invalid_relocation_site") }
+        var target: i64 = 0
+        if kind == A64L_CALL || kind == A64L_FNREF {
+            if id >= out.fn_count || id >= IR_MAX_FUNCS { return (out,"aarch64_unknown_function") }
+            let offset = A64L_FN_OFFSETS[id as usize]
+            if offset < 0 || offset >= out.code.len || offset%4 != 0 { return (out,"aarch64_unresolved_function") }
+            if kind == A64L_CALL {
+                let delta = offset-at
+                if delta < 0-134217728 || delta >= 134217728 { return (out,"aarch64_call_out_of_range") }
+                out.code = a64_preview_patch_bl(out.code,at,offset)
+                continue
             }
+            target = text+offset
+        } else if kind == A64L_DATA {
+            if id >= A64L_RODATA_LEN { return (out,"aarch64_invalid_rodata_offset") }
+            target = rodata+id
+        } else if kind == A64L_GOT {
+            if got <= 0 || got%8 != 0 || id >= A64L_DYN_SYM_COUNT { return (out,"aarch64_invalid_got_slot") }
+            target = got+id*8
+        } else { return (out,"aarch64_invalid_relocation_kind") }
+        let pc = text+at
+        let pages = (target >> 12)-(pc >> 12)
+        if pages < 0-1048576 || pages >= 1048576 { return (out,"aarch64_adrp_out_of_range") }
+        if kind == A64L_GOT {
+            out.code = a64_preview_patch_adrp_ldr(out.code,at,pc,target,A64_X16)
+        } else {
+            out.code = a64_preview_patch_adrp_add(out.code,at,pc,target,A64_X9)
         }
-        i = i + 1
     }
-    out
+    (out,"")
 }
 
 fn a64_preview_patch_adrp_add(buf: CodeBuffer, at: i64, pc_va: i64, target_va: i64, rd: i64) -> CodeBuffer with Mut, Panic, Div {
@@ -19841,6 +19882,7 @@ fn a64l_intern_dyn_sym_name(sym_buf: [i8; 384], sym_len: i64) -> i64 with Mut, P
         s = s + 1
     }
     if A64L_DYN_SYM_COUNT >= 64 || A64L_DYN_SYM_STR_LEN + sym_len + 1 > 4096 {
+        A64L_RELOC_FAILED = true
         return -1
     }
     let idx = A64L_DYN_SYM_COUNT
@@ -19870,16 +19912,13 @@ fn a64l_intern_dyn_sym_str(s: string) -> i64 with Mut, Panic {
     a64l_intern_dyn_sym_name(buf, len)
 }
 
-fn a64l_record_extern_reloc(adrp_at: i64, sym_id: i64) -> bool with Mut, Panic {
-    if sym_id < 0 || A64L_EXTERN_RELOC_COUNT >= 512 { return false }
-    let idx = A64L_EXTERN_RELOC_COUNT
-    A64L_EXTERN_RELOC_OFFS[idx as usize] = adrp_at
-    A64L_EXTERN_RELOC_SYMS[idx as usize] = sym_id
-    A64L_EXTERN_RELOC_COUNT = idx + 1
+fn a64l_record_extern_reloc(adrp_at: i64, sym_id: i64) -> bool with Mut, Panic, Div, Alloc {
+    if !a64l_record(A64L_GOT,adrp_at,sym_id) { return false }
+    A64L_EXTERN_RELOC_COUNT = A64L_EXTERN_RELOC_COUNT+1
     true
 }
 
-fn a64_preview_emit_load_rodata_x9(c: A64PreviewCompiler, rodata_off: i64) -> A64PreviewCompiler with Mut, Panic, Div {
+fn a64_preview_emit_load_rodata_x9(c: A64PreviewCompiler, rodata_off: i64) -> A64PreviewCompiler with Mut, Panic, Div, Alloc {
     var out = c
     out.code = a64_emit_adrp(out.code, A64_X9, 0)
     let adrp_at = out.code.len - 4
@@ -19888,7 +19927,7 @@ fn a64_preview_emit_load_rodata_x9(c: A64PreviewCompiler, rodata_off: i64) -> A6
     rec.0
 }
 
-fn a64_preview_emit_got_call(buf: CodeBuffer, sym_name: string, is_tail: bool) -> CodeBuffer with Mut, Panic, Div {
+fn a64_preview_emit_got_call(buf: CodeBuffer, sym_name: string, is_tail: bool) -> CodeBuffer with Mut, Panic, Div, Alloc {
     var out = buf
     let sym_id = a64l_intern_dyn_sym_str(sym_name)
     out = a64_emit_adrp(out, A64_X16, 0)
@@ -20264,7 +20303,7 @@ fn a64_preview_emit_builtin_print_f64(c: A64PreviewCompiler) -> A64PreviewCompil
     out
 }
 
-fn a64_preview_emit_builtin_get_arg(c: A64PreviewCompiler) -> A64PreviewCompiler with Mut, Panic, Div {
+fn a64_preview_emit_builtin_get_arg(c: A64PreviewCompiler) -> A64PreviewCompiler with Mut, Panic, Div, Alloc {
     var out = c
     let _ok = a64_gpu_ensure_rodata_strs()
     let empty_off = A64L_GPU_SYM_RODATA_OFFS[13]
@@ -20294,7 +20333,7 @@ fn a64_preview_emit_builtin_get_arg(c: A64PreviewCompiler) -> A64PreviewCompiler
     out
 }
 
-fn a64_preview_emit_builtin_str_concat(c: A64PreviewCompiler) -> A64PreviewCompiler with Mut, Panic, Div {
+fn a64_preview_emit_builtin_str_concat(c: A64PreviewCompiler) -> A64PreviewCompiler with Mut, Panic, Div, Alloc {
     var out = c
     let _ok = a64_gpu_ensure_rodata_strs()
     let empty_off = A64L_GPU_SYM_RODATA_OFFS[13]
@@ -20606,7 +20645,7 @@ fn a64_emit_record_write(c: A64PreviewCompiler) -> A64PreviewCompiler with Mut, 
     out
 }
 
-fn a64_preview_emit_builtin_read_file(c: A64PreviewCompiler) -> A64PreviewCompiler with Mut, Panic, Div {
+fn a64_preview_emit_builtin_read_file(c: A64PreviewCompiler) -> A64PreviewCompiler with Mut, Panic, Div, Alloc {
     var out = c
     let _ok = a64_gpu_ensure_rodata_strs()
     let empty_off = A64L_GPU_SYM_RODATA_OFFS[13]
@@ -20835,7 +20874,7 @@ fn a64_emit_gpu_resolve_host_ptr_x0(buf: CodeBuffer) -> CodeBuffer with Mut, Pan
     out
 }
 
-fn a64_preview_emit_builtin_gpu_init(c: A64PreviewCompiler) -> A64PreviewCompiler with Mut, Panic, Div {
+fn a64_preview_emit_builtin_gpu_init(c: A64PreviewCompiler) -> A64PreviewCompiler with Mut, Panic, Div, Alloc {
     var out = c
     let _ok = a64_gpu_ensure_rodata_strs()
     out.code = a64_emit_stp_pre(out.code, A64_FP, A64_LR, A64_SP, -16)
@@ -21796,7 +21835,7 @@ fn a64_preview_emit_gpu_device_launch_call_into(
     (out, done_jmp)
 }
 
-fn a64_preview_emit_linux_builtin(c: A64PreviewCompiler, name: Name) -> (A64PreviewCompiler, bool) with Mut, Panic, Div {
+fn a64_preview_emit_linux_builtin(c: A64PreviewCompiler, name: Name) -> (A64PreviewCompiler, bool) with Mut, Panic, Div, Alloc {
     var out = c
     if a64l_name_eq(name, "print") {
         return (a64_preview_emit_builtin_print_str(out), true)
@@ -22128,6 +22167,31 @@ fn a64_preview_emit_linux_builtin(c: A64PreviewCompiler, name: Name) -> (A64Prev
         return (out, true)
     }
     let dyn_lid = native_v2_dynlink_lib_id_for_name(name.buf, name.len)
+    // Internal calls pass f64 bits in x registers. AAPCS64 uses d0/d1.
+    // Explicit C bindings and first-order propagation can emit the
+    // internal ffi names. The ELF imports the actual libm symbols.
+    let pow_alias = name_is_ffi_pow(name)
+    let gamma_alias = name_is_ffi_tgamma(name)
+    let binary_math = pow_alias || a64l_name_eq(name, "pow") || a64l_name_eq(name, "atan2")
+    if dyn_lid == 8 || binary_math || gamma_alias || a64l_name_eq(name, "sin") || a64l_name_eq(name, "cos") || a64l_name_eq(name, "log") {
+        let symbol = if pow_alias { a64l_intern_dyn_sym_str("pow") }
+            else if gamma_alias { a64l_intern_dyn_sym_str("tgamma") }
+            else { a64l_intern_dyn_sym_name(name.buf, name.len) }
+        if symbol < 0 { return (out, false) }
+        A64L_NEEDS_LIBM = true
+        out.code = a64_emit_stp_pre(out.code, A64_FP, A64_LR, A64_SP, -16)
+        out.code = a64_emit_fmov_x_to_d(out.code, A64_D0, A64_X0)
+        if binary_math { out.code = a64_emit_fmov_x_to_d(out.code, A64_D1, A64_X1) }
+        let at = out.code.len
+        out.code = a64_emit_adrp(out.code, A64_X16, 0)
+        out.code = a64_emit_ldr(out.code, A64_X16, A64_X16, 0)
+        if !a64l_record_extern_reloc(at, symbol) { return (out,false) }
+        out.code = a64_emit_blr(out.code, A64_X16)
+        out.code = a64_emit_fmov_d_to_x(out.code, A64_X0, A64_D0)
+        out.code = a64_emit_ldp_post(out.code, A64_FP, A64_LR, A64_SP, 16)
+        out.code = a64_emit_ret(out.code)
+        return (out, true)
+    }
     if dyn_lid == 6 {
         let sym_id = a64l_intern_dyn_sym_name(name.buf, name.len)
         if sym_id >= 0 {
@@ -22204,19 +22268,27 @@ fn a64_preview_emit_resolve_ref_base(buf: CodeBuffer, reg: i64, tmp1: i64, tmp2:
     out
 }
 
-fn a64_preview_collect_call_args(c: A64PreviewCompiler, func: IrFunction) -> (A64PreviewCompiler, string) with Mut, Panic, Div {
+fn a64_preview_collect_call_args(c: A64PreviewCompiler, func: IrFunction) -> (A64PreviewCompiler, string) with Mut, Panic, Div, Alloc {
     var out = c
     out.call_site_count = 0
     out.call_emit_index = 0
+    // The IR region stays live throughout emission. Keep slot indices
+    // rather than duplicating the argument arrays in fixed globals.
+    if func.instr_count < 0 || func.instr_count > 144115188075855872 { return (out,"aarch64_invalid_ir_count") }
+    if func.instr_count > out.call_capacity {
+        var cap: i64 = 16
+        while cap < func.instr_count { cap = cap*2 }
+        out.call_capacity = cap
+        out.call_sites = heap_alloc(cap*8) as i64
+        if out.call_sites == 0 { return (out,"aarch64_call_sites_allocation_failed") }
+    }
     var i: i64 = 0
     while i < func.instr_count {
         let at = ir_region_slot_r(func.region, (i))
         if (IR_A_OP[at as usize] as IrOpcode) == IrOpcode::IrCall {
-            if out.call_site_count >= 2048 {
-                return (out, "aarch64_call_table_exhausted")
-            }
             let ci = out.call_site_count
-            A64L_CALL_SITE_TARGETS[ci as usize] = IR_A_FN_ID[at as usize]
+            let site = (out.call_sites+8*ci) as *mut i64
+            (*site) = at
             let argc = IR_A_ARG_COUNT[at as usize]
             if argc > 8 {
                 return (out, "aarch64_call_arity_gt_8")
@@ -22224,14 +22296,12 @@ fn a64_preview_collect_call_args(c: A64PreviewCompiler, func: IrFunction) -> (A6
             if argc < 0 {
                 return (out, "aarch64_call_arity_negative")
             }
-            A64L_CALL_SITE_ARGC[ci as usize] = argc
             var a: i64 = 0
             while a < argc {
                 let arg = ir_arena_arg_at(at, a)
                 if arg < 0 {
                     return (out, "aarch64_missing_call_arg")
                 }
-                A64L_CALL_SITE_ARGS[(ci * 8 + a) as usize] = arg
                 a = a + 1
             }
             out.call_site_count = ci + 1
@@ -22241,7 +22311,7 @@ fn a64_preview_collect_call_args(c: A64PreviewCompiler, func: IrFunction) -> (A6
     (out, "")
 }
 
-fn a64_preview_emit_machine_instr(c: A64PreviewCompiler, instr: MachineInstr) -> (A64PreviewCompiler, string) with Mut, Panic, Div {
+fn a64_preview_emit_machine_instr(c: A64PreviewCompiler, instr: MachineInstr) -> (A64PreviewCompiler, string) with Mut, Panic, Div, Alloc {
     var out = c
 
     if instr.opcode == MIR_OP_MOV_IMM {
@@ -22488,12 +22558,14 @@ fn a64_preview_emit_machine_instr(c: A64PreviewCompiler, instr: MachineInstr) ->
         if ci < 0 || ci >= out.call_site_count {
             return (out, "aarch64_call_site_missing")
         }
-        if A64L_CALL_SITE_TARGETS[ci as usize] != instr.src1.value {
+        let site = (out.call_sites+8*ci) as *mut i64
+        let at = *site
+        if IR_A_FN_ID[at as usize] != instr.src1.value {
             return (out, "aarch64_call_target_mismatch")
         }
         var a: i64 = 0
-        while a < A64L_CALL_SITE_ARGC[ci as usize] {
-            out.code = a64_preview_emit_load_slot(out.code, a, A64L_CALL_SITE_ARGS[(ci * 8 + a) as usize])
+        while a < IR_A_ARG_COUNT[at as usize] {
+            out.code = a64_preview_emit_load_slot(out.code, a, ir_arena_arg_at(at,a))
             a = a + 1
         }
         out.call_emit_index = ci + 1
@@ -23224,7 +23296,7 @@ fn a64_preview_compile_ir_function(c: A64PreviewCompiler, func: IrFunction, fn_i
     a64_preview_patch_label_forwards(out,epilogue_offset)
 }
 
-fn a64_preview_emit_entry_trampoline_macos(c: A64PreviewCompiler, main_fn_index: i64) -> A64PreviewCompiler with Mut, Panic, Div {
+fn a64_preview_emit_entry_trampoline_macos(c: A64PreviewCompiler, main_fn_index: i64) -> A64PreviewCompiler with Mut, Panic, Div, Alloc {
     var out = c
     out.entry_offset = out.code.len
     let patch_offset = out.code.len
@@ -23236,7 +23308,7 @@ fn a64_preview_emit_entry_trampoline_macos(c: A64PreviewCompiler, main_fn_index:
     out
 }
 
-fn a64_preview_emit_entry_trampoline_linux(c: A64PreviewCompiler, module: &IrModule, main_fn_index: i64) -> (A64PreviewCompiler, string) with Mut, Panic, Div {
+fn a64_preview_emit_entry_trampoline_linux(c: A64PreviewCompiler, module: &IrModule, main_fn_index: i64) -> (A64PreviewCompiler, string) with Mut, Panic, Div, Alloc {
     var out = c
     out.entry_offset = out.code.len
     // Capture Linux _start stack before anything modifies SP: [SP]=argc, [SP+8]=argv[0], [SP+16]=argv[1]
@@ -26018,6 +26090,7 @@ fn a64_linux_write_custom_elf_into_nc_big_elf(c: A64PreviewCompiler, bss_total_s
 
     var dynstr_rel: i64 = 0
     var dynstr_len: i64 = 0
+    var libm_off: i64 = 0
     var libdl_off: i64 = 0
     var libc_off: i64 = 0
     var sym_dynstr_offs: [i64; 64] = [0; 64]
@@ -26038,6 +26111,7 @@ fn a64_linux_write_custom_elf_into_nc_big_elf(c: A64PreviewCompiler, bss_total_s
     if needs_dyn {
         dynstr_rel = 0
         var str_cur: i64 = 1
+        if A64L_NEEDS_LIBM { libm_off = str_cur; str_cur = str_cur + 10 }
         libdl_off = str_cur
         str_cur = str_cur + 11
         libc_off = str_cur
@@ -26059,6 +26133,7 @@ fn a64_linux_write_custom_elf_into_nc_big_elf(c: A64PreviewCompiler, bss_total_s
         got_size = A64L_DYN_SYM_COUNT * 8
         dynamic_rel = a64l_align8(got_rel + got_size)
         dynamic_size = 11 * 16
+        if A64L_NEEDS_LIBM { dynamic_size = dynamic_size + 16 }
         data_payload = dynamic_rel + dynamic_size
         let after_ro = if rodata_len > 0 { rodata_offset + rodata_len } else { text_offset + code_len }
         data_offset = align_page(after_ro)
@@ -26070,33 +26145,9 @@ fn a64_linux_write_custom_elf_into_nc_big_elf(c: A64PreviewCompiler, bss_total_s
         return ("native_v2_aarch64_elf_overlaps_bss", 0)
     }
 
-    var di: i64 = 0
-    while di < out_c.data_patch_count {
-        let at = A64L_DATA_PATCH_OFFSETS[di as usize]
-        let target_vaddr = rodata_vaddr + A64L_DATA_PATCH_RODATA[di as usize]
-        out_c.code = a64_preview_patch_adrp_add(out_c.code, at, text_vaddr + at, target_vaddr, A64_X9)
-        di = di + 1
-    }
-    var fni: i64 = 0
-    while fni < out_c.fnref_patch_count {
-        let at = A64L_FNREF_PATCH_OFFSETS[fni as usize]
-        let tfn = A64L_FNREF_PATCH_TARGETS[fni as usize]
-        if tfn >= 0 && tfn < out_c.fn_count && A64L_FN_OFFSETS[tfn as usize] >= 0 {
-            let target_vaddr = text_vaddr + A64L_FN_OFFSETS[tfn as usize]
-            out_c.code = a64_preview_patch_adrp_add(out_c.code, at, text_vaddr + at, target_vaddr, A64_X9)
-        }
-        fni = fni + 1
-    }
-    if needs_dyn {
-        var ri: i64 = 0
-        while ri < A64L_EXTERN_RELOC_COUNT {
-            let at = A64L_EXTERN_RELOC_OFFS[ri as usize]
-            let sym_id = A64L_EXTERN_RELOC_SYMS[ri as usize]
-            let got_slot_vaddr = data_vaddr + got_rel + sym_id * 8
-            out_c.code = a64_preview_patch_adrp_ldr(out_c.code, at, text_vaddr + at, got_slot_vaddr, A64_X16)
-            ri = ri + 1
-        }
-    }
+    let resolved = a64_resolve_relocs(out_c,text_vaddr,rodata_vaddr,data_vaddr+got_rel,false)
+    if str_len(resolved.1) > 0 { return (resolved.1,0) }
+    out_c = resolved.0
 
     var phnum: i64 = 3
     if rodata_len > 0 { phnum = phnum + 1 }
@@ -26226,6 +26277,7 @@ fn a64_linux_write_custom_elf_into_nc_big_elf(c: A64PreviewCompiler, bss_total_s
     if needs_dyn {
         let _ip = a64l_elf_put_cstr(interp_off, "/lib/ld-linux-aarch64.so.1")
         let dynstr_off = data_offset + dynstr_rel
+        if A64L_NEEDS_LIBM { let _math = a64l_elf_put_cstr(dynstr_off + libm_off, "libm.so.6") }
         let _dl = a64l_elf_put_cstr(dynstr_off + libdl_off, "libdl.so.2")
         let _lc = a64l_elf_put_cstr(dynstr_off + libc_off, "libc.so.6")
         var si: i64 = 0
@@ -26293,8 +26345,12 @@ fn a64_linux_write_custom_elf_into_nc_big_elf(c: A64PreviewCompiler, bss_total_s
         native_v2_file_put_u64(dyn_off + 136, rela_count * 24)
         native_v2_file_put_u64(dyn_off + 144, 9)
         native_v2_file_put_u64(dyn_off + 152, 24)
-        native_v2_file_put_u64(dyn_off + 160, 0)
-        native_v2_file_put_u64(dyn_off + 168, 0)
+        if A64L_NEEDS_LIBM {
+            native_v2_file_put_u64(dyn_off + 160, 1)
+            native_v2_file_put_u64(dyn_off + 168, libm_off)
+        }
+        native_v2_file_put_u64(dyn_off + dynamic_size - 16, 0)
+        native_v2_file_put_u64(dyn_off + dynamic_size - 8, 0)
     }
 
     var sh_cur: i64 = 0
@@ -26339,6 +26395,7 @@ fn compile_aarch64_linux_elf_into_nc_big_elf(module: &IrModule) -> (string, i64)
     nc_gpu_launch_bind_module_fns(module)
     var c = a64_preview_compiler_new()
     c.fn_count = (*module).fn_count
+    if c.fn_count < 0 || c.fn_count > IR_MAX_FUNCS { return ("aarch64_invalid_function_count",0) }
     var symbols = symbol_data_new()
     if NC_GPU_LAUNCH_MAP_N > 0 {
         A64L_GPU_INIT_FN_OFF = c.code.len
@@ -26366,7 +26423,6 @@ fn compile_aarch64_linux_elf_into_nc_big_elf(module: &IrModule) -> (string, i64)
     if str_len(tr.1) > 0 {
         return ("native_v2_unsupported_opcode:" + tr.1, 0)
     }
-    c = a64_preview_patch_calls(c)
 
     if A64L_EXTERN_RELOC_COUNT > 0 || A64L_RODATA_LEN > 8192 ||
        !elf_inline_fits(c.code.len, A64L_RODATA_LEN, 0, symbols.strtab_len, c.fn_count) {
@@ -26384,23 +26440,9 @@ fn compile_aarch64_linux_elf_into_nc_big_elf(module: &IrModule) -> (string, i64)
 
     let text_vaddr = nc_a64_preview_elf_base_addr() + 4096
     let rodata_vaddr = nc_a64_preview_elf_base_addr() + align_page(4096 + c.code.len)
-    var di: i64 = 0
-    while di < c.data_patch_count {
-        let at = A64L_DATA_PATCH_OFFSETS[di as usize]
-        let target_vaddr = rodata_vaddr + A64L_DATA_PATCH_RODATA[di as usize]
-        c.code = a64_preview_patch_adrp_add(c.code, at, text_vaddr + at, target_vaddr, A64_X9)
-        di = di + 1
-    }
-    var fni: i64 = 0
-    while fni < c.fnref_patch_count {
-        let at = A64L_FNREF_PATCH_OFFSETS[fni as usize]
-        let tfn = A64L_FNREF_PATCH_TARGETS[fni as usize]
-        if tfn >= 0 && tfn < c.fn_count && A64L_FN_OFFSETS[tfn as usize] >= 0 {
-            let target_vaddr = text_vaddr + A64L_FN_OFFSETS[tfn as usize]
-            c.code = a64_preview_patch_adrp_add(c.code, at, text_vaddr + at, target_vaddr, A64_X9)
-        }
-        fni = fni + 1
-    }
+    let resolved = a64_resolve_relocs(c,text_vaddr,rodata_vaddr,0,false)
+    if str_len(resolved.1) > 0 { return (resolved.1,0) }
+    c = resolved.0
     if ELF_STRTAB_OVERFLOW != 0 {
         return ("native_v2_aarch64_rodata_overflow", 0)
     }
@@ -26486,6 +26528,7 @@ fn compile_to_macho_arm64_preview(module: &IrModule, target_spec: NativeTargetSp
 
     var c = a64_preview_compiler_new()
     c.fn_count = module.fn_count
+    if c.fn_count < 0 || c.fn_count > IR_MAX_FUNCS { return native_compile_result_error(ERR_INVALID_TARGET(),"aarch64_invalid_function_count") }
 
     var fi: i64 = 0
     while fi < module.fn_count {
@@ -26502,7 +26545,9 @@ fn compile_to_macho_arm64_preview(module: &IrModule, target_spec: NativeTargetSp
         return native_compile_result_error(ERR_INVALID_TARGET(), "native_v2_aarch64_missing_main")
     }
     c = a64_preview_emit_entry_trampoline_macos(c, main_idx)
-    c = a64_preview_patch_calls(c)
+    let resolved = a64_resolve_relocs(c,0,0,0,true)
+    if str_len(resolved.1) > 0 { return native_compile_result_error(ERR_INVALID_TARGET(),resolved.1) }
+    c = resolved.0
 
     let text_offset = macho_page_size_for_cpu(MACHO_CPU_ARM64)
     let text_vmaddr: i64 = 4294967296 + text_offset
