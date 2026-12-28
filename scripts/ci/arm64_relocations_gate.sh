@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+# Export runnable Linux AArch64 relocation regressions from a Linux x86-64 host.
+set -euo pipefail
+dest=$(mktemp -d)
+trap 'rm -rf "$dest"' EXIT
+cd "$(dirname "$0")/../.."
+source scripts/lib/resolve_souc.sh
+sounio_require_souc
+export SOUNIO_STDLIB_PATH=$PWD/stdlib
+
+# 65 x 64 blocks give 4,160 function references, 8,320 string
+# references or 16,640 calls, plus entry and reporting instructions.
+generate() {
+awk -v mode="$1" -v blocks=65 -v size=64 'BEGIN {
+ print "fn inc(x:i64) -> i64 { x+1 }"
+ print "fn dec(x:i64) -> i64 { x-1 }"
+ print "fn apply(f: fn(i64) -> i64, x:i64) -> i64 { f(x) }"
+ for(i=0;i<blocks;i++){
+   print "fn block"i"(base:i64) -> i64 with IO, Mut { var v = base"
+   for(j=0;j<size;j++){
+     if(mode=="mixed" || mode=="refs") print "v = apply("(j%4==3?"dec":"inc")",v)"
+     if(mode=="mixed" || mode=="data") print "print(\"a\") print(\"b\")"
+     if(mode=="mixed" || mode=="calls") print "v = inc(v)"
+     if(mode=="calls") print "v = inc(v) v = inc(v) v = inc(v)"
+   }
+   print "v }"
+ }
+ print "fn main() -> i64 with IO, Mut { var v:i64 = 0"
+ for(i=0;i<blocks;i++) print "v = block"i"(v)"
+ print "print_int(v) print(\"\\n\") 0 }"
+}'
+}
+
+for mode in mixed calls data refs;do
+    generate "$mode" >"$dest/$mode.sio"
+    case "$mode" in
+        calls) echo 16640 ;;
+        refs) echo 2080 ;;
+        mixed|data)
+            for ((i=0;i<4160;i++));do printf ab;done
+            if [[ $mode == mixed ]];then echo 6240;else echo 0;fi ;;
+    esac >"$dest/$mode.expected"
+done
+cat >"$dest/power.sio" <<'SIO'
+fn power(a:f64,b:f64) -> f64 { pow(a,b) }
+fn main() -> i64 with IO {
+    let x = power(3.0,4.0)
+    print_int(x as i64)
+    print("\n")
+    0
+}
+SIO
+cat >"$dest/declared.sio" <<'SIO'
+extern "C" {
+    fn pow(x: f64, y: f64) -> f64;
+    fn tgamma(x: f64) -> f64;
+}
+fn values(a:f64,b:f64) -> i64 {
+    let p = pow(a,b)
+    let g = tgamma(a+b)
+    (p + g + 0.5) as i64
+}
+fn main() -> i64 with IO {
+    print_int(values(3.0,4.0)) print("\n")
+    0
+}
+SIO
+echo 81 >"$dest/power.expected"
+echo 801 >"$dest/declared.expected"
+cat >"$dest/angles.sio" <<'SIO'
+fn scaled(x:f64) -> i64 { (x * 1000.0 + 0.5) as i64 }
+pub fn angles(x:f64,y:f64,z:f64) with IO {
+    print_int(scaled(tan(x))) print(" ")
+    print_int(scaled(atan(x))) print(" ")
+    print_int(scaled(asin(x))) print(" ")
+    print_int(scaled(acos(x))) print(" ")
+    print_int(scaled(tanh(x))) print(" ")
+    print_int(scaled(atan2(y,z))) print("\n")
+}
+SIO
+cat >"$dest/angle_main.sio" <<'SIO'
+fn main() -> i64 with IO {
+    angles(0.5,3.0,4.0)
+    0
+}
+SIO
+cat "$dest/angles.sio" "$dest/angle_main.sio" > "$dest/direct.sio"
+{ echo 'use angles::angles'; cat "$dest/angle_main.sio"; } > "$dest/imported.sio"
+for name in direct imported;do
+    echo '546 464 524 1047 462 644' >"$dest/$name.expected"
+done
+for mode in mixed calls data refs power declared direct imported;do
+    "$SOUC_BIN" build "$dest/$mode.sio" --target aarch64-linux -o "$dest/$mode"
+done
+
+# Confirm the C aliases were resolved to actual libm imports.
+readelf -dW "$dest/declared" | grep -F '[libm.so.6]'
+for name in pow tgamma;do
+    readelf -rW "$dest/declared" | grep -E "R_AARCH64_GLOB_DAT.* $name "
+done
+for name in tan atan asin acos tanh atan2;do
+    readelf -rW "$dest/imported" | grep -E "R_AARCH64_GLOB_DAT.* $name "
+done
+runner=()
+if [[ $(uname -sm) != 'Linux aarch64' ]];then
+    : "${QEMU_LD_PREFIX:?provide an AArch64 Linux sysroot including libm}"
+    runner=(qemu-aarch64)
+fi
+for name in calls refs data mixed power declared direct imported;do
+    timeout 30 "${runner[@]}" "$dest/$name" | cmp "$dest/$name.expected" -
+    echo "$name matched"
+done
+reject() {
+    echo "fn main() -> i64 { $1 as i64 }" > "$dest/bad.sio"
+    if "$SOUC_BIN" build "$dest/bad.sio" --target aarch64-linux -o "$dest/bad" >"$dest/bad.log" 2>&1; then
+        echo "unexpectedly accepted $1" >&2
+        exit 1
+    fi
+    grep -F "error[$2]" "$dest/bad.log"
+}
+reject 'atan2(0.5)' E010
+reject 'tan(3)' E009
+echo 'ARM64_RELOCATIONS_OK programs=8 rejected=2'
