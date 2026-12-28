@@ -2,6 +2,8 @@
 # ADR-009. Verify retained ticks, relocation and failure of the local clock log.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+source scripts/lib/gate_assert.sh
+gate_name clock_history
 source scripts/lib/resolve_souc.sh
 sounio_require_souc
 tmp=$(mktemp -d)
@@ -14,7 +16,9 @@ for mod in EvidenceTransport OperationalPayload BuiltinRecord SampleWindow Evide
     lean4 -o "$tmp/$mod.olean" "formal/$mod.lean" >"$tmp/$mod.log" || { cat "$tmp/$mod.log";exit 1; }
     if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/$mod.log";then exit 1;fi
 done
-[[ $(grep -c "^'ClockHistory\." "$tmp/ClockHistory.log") == 5 ]]
+require_nonempty_file "$tmp/ClockHistory.log" "empty Lean report for ClockHistory"
+reports=$(count_matches "^'ClockHistory\." "$tmp/ClockHistory.log")
+[[ $reports -eq 5 ]] || gate_fail "expected 5 ClockHistory axiom reports, got $reports"
 cp examples/epistemic/runtime_study/{history.sio,handlers.sio,start.dat,now.dat,equal.dat} "$tmp"
 printf '00 00 0000 3 6 000 105\n' >"$tmp/third.dat"
 cat >"$tmp/write.sio" <<'SIO'
