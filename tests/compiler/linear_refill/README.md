@@ -468,10 +468,23 @@ with QEMU. The module tests exchange import order, combine payloads 3
 and 9 into 39 and exercise glob, named and braced imports. The four
 theorems in `formal/ModuleEnumOwners.lean` cover lookup under distinct
 resolved keys. The loader, encoding and emitted code are tested separately.
-These tests exercise ordinary enum parameters. A generic parameter in
-a client can still be collected before the imported template is known,
-causing E009 for a concrete return value.
+### Forward references to generic enum templates
 
+A client signature can now mention `Packet<i64>` when the template
+`enum Packet<T> { Sample(T), Empty }` is declared later or imported.
+The checker collects generic enum templates first. Ordinary collection
+skips those same declarations, so constructors are registered once.
+Merged function specializations retain each declaration's module stamp
+in both passes. Payload shape restrictions still apply, including E264
+for unsupported generic enum definitions.
+
+The template cases in `linear_pattern_gate.sh` exercise both import
+orders, a single provider, a specialized function call and a local
+forward declaration. Cross-module values and wrong type arguments
+receive E009. A pattern naming the wrong enum receives E478.
+`formal/EnumTemplateOrder.lean` proves that scheduling preserves the
+multiset of stamped declarations and places each template before each
+ordinary item. It assumes correct classification and stamping.
 
 ### Exhaustive sum parameters
 

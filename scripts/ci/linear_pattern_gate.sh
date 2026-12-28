@@ -333,3 +333,53 @@ sed -i '1,2cuse alpha::*\nuse beta::*' "$file"
 sed -i 's/beta::Packet::Sample/Packet::Sample/' "$file"
 reject module_enum_identity
 echo 'MODULE_ENUM_OK executed=5 rejected=4'
+
+lean4 formal/EnumTemplateOrder.lean | tee "$tmp/templates-audit"
+[[ $(grep -c "^'EnumTemplateOrder\." "$tmp/templates-audit") == 2 ]]
+if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/templates-audit";then exit 1;fi
+# Reuse both module layouts with one payload parameter each. The client is
+# collected before either provider in the ordinary multi-module driver.
+for module in alpha beta;do
+    sed -i 's/enum Packet/enum Packet<T>/;s/Sample(i64)/Sample(T)/;s/ -> Packet/ -> Packet<i64>/' "$tmp/$module.sio"
+done
+for order in 'alpha beta' 'beta alpha';do
+    for module in $order;do echo "use $module::*";done >"$file"
+    sed 's/::Packet)/::Packet<i64>)/g' "$tmp/both" >>"$file"
+    check 39
+    sed -i 's/read_a(first())/read_a(second())/' "$file"
+    reject E009
+    sed -i 's/read_a(second())/read_a(first())/;s/alpha::Packet::Sample/beta::Packet::Sample/' "$file"
+    reject E478
+done
+cat >"$file" <<'SIO'
+use alpha::*
+fn inspect(x:Packet<i64>) -> i64 {
+    match x { Packet::Sample(n) => n, _ => 0 }
+}
+fn main() -> i64 with IO {
+    print_int(inspect(first()))
+    print("\n")
+    0
+}
+SIO
+check 3
+# Force specialization of a function as well, exercising merged collection.
+sed -i '1a fn keep<T>(x:T) -> T { x }' "$file"
+sed -i 's/inspect(first())/keep::<i64>(inspect(first()))/' "$file"
+check 3
+sed -i 's/Packet<i64>/Packet<bool>/;s/=> n,/=> 7,/' "$file"
+reject E009
+cat >"$file" <<'SIO'
+fn inspect(x:Later<i64>) -> i64 {
+    match x { Later::Sample(n) => n, _ => 0 }
+}
+enum Later<T> { Sample(T), Empty }
+fn produce() -> Later<i64> { Later::Sample(7) }
+fn main() -> i64 with IO {
+    print_int(inspect(produce()))
+    print("\n")
+    0
+}
+SIO
+check 7
+echo 'ENUM_TEMPLATE_ORDER_OK executed=5 rejected=5'
