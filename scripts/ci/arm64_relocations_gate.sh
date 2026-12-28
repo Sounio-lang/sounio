@@ -67,7 +67,29 @@ fn main() -> i64 with IO {
 SIO
 echo 81 >"$dest/power.expected"
 echo 801 >"$dest/declared.expected"
-for mode in mixed calls data refs power declared;do
+cat >"$dest/angles.sio" <<'SIO'
+fn scaled(x:f64) -> i64 { (x * 1000.0 + 0.5) as i64 }
+pub fn angles(x:f64,y:f64,z:f64) with IO {
+    print_int(scaled(tan(x))) print(" ")
+    print_int(scaled(atan(x))) print(" ")
+    print_int(scaled(asin(x))) print(" ")
+    print_int(scaled(acos(x))) print(" ")
+    print_int(scaled(tanh(x))) print(" ")
+    print_int(scaled(atan2(y,z))) print("\n")
+}
+SIO
+cat >"$dest/angle_main.sio" <<'SIO'
+fn main() -> i64 with IO {
+    angles(0.5,3.0,4.0)
+    0
+}
+SIO
+cat "$dest/angles.sio" "$dest/angle_main.sio" > "$dest/direct.sio"
+{ echo 'use angles::angles'; cat "$dest/angle_main.sio"; } > "$dest/imported.sio"
+for name in direct imported;do
+    echo '546 464 524 1047 462 644' >"$dest/$name.expected"
+done
+for mode in mixed calls data refs power declared direct imported;do
     "$SOUC_BIN" build "$dest/$mode.sio" --target aarch64-linux -o "$dest/$mode"
 done
 
@@ -76,13 +98,26 @@ readelf -dW "$dest/declared" | grep -F '[libm.so.6]'
 for name in pow tgamma;do
     readelf -rW "$dest/declared" | grep -E "R_AARCH64_GLOB_DAT.* $name "
 done
+for name in tan atan asin acos tanh atan2;do
+    readelf -rW "$dest/imported" | grep -E "R_AARCH64_GLOB_DAT.* $name "
+done
 runner=()
 if [[ $(uname -sm) != 'Linux aarch64' ]];then
     : "${QEMU_LD_PREFIX:?provide an AArch64 Linux sysroot including libm}"
     runner=(qemu-aarch64)
 fi
-for name in calls refs data mixed power declared;do
+for name in calls refs data mixed power declared direct imported;do
     timeout 30 "${runner[@]}" "$dest/$name" | cmp "$dest/$name.expected" -
     echo "$name matched"
 done
-echo 'ARM64_RELOCATIONS_OK programs=6'
+reject() {
+    echo "fn main() -> i64 { $1 as i64 }" > "$dest/bad.sio"
+    if "$SOUC_BIN" build "$dest/bad.sio" --target aarch64-linux -o "$dest/bad" >"$dest/bad.log" 2>&1; then
+        echo "unexpectedly accepted $1" >&2
+        exit 1
+    fi
+    grep -F "error[$2]" "$dest/bad.log"
+}
+reject 'atan2(0.5)' E010
+reject 'tan(3)' E009
+echo 'ARM64_RELOCATIONS_OK programs=8 rejected=2'

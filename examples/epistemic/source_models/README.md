@@ -179,6 +179,12 @@ On Linux AArch64 omit the prefix. The gate compares output for 16,640
 calls, 8,320 string references, 4,160 function references and a mixed
 case. It also checks dynamic imports with readelf and executes both a
 direct power calculation and explicit C declarations of pow and tgamma.
+Direct and imported calls to the builtins `tan`, `atan`, `asin`, `acos`,
+`tanh` and `atan2` use the same Linux AArch64 target capability.
+Use the builtins directly. Declaring these six as C externs is outside
+this interface. They require f64 arguments and the two arguments to
+`atan2` must have matching units. The gate checks arity and type errors.
+
 The floating-point bridge moves the argument bits from integer registers
 to d0 and, for binary operations, d1. It moves the result back from d0.
 
