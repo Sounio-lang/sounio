@@ -6208,13 +6208,22 @@ fn checker_const_live(xs: Option<Box<ConstTarget>>, start: i64) -> Option<Box<Co
     out
 }
 
-fn checker_const_link(t: *mut ConstIntTable, name: Name, known: i64, value: i64, origin: i64, targets: Option<Box<ConstTarget>>) with Mut, Div, Panic, Alloc {
+fn checker_const_publish(t: *mut ConstIntTable, name: Name, known: i64, value: i64, origin: i64, targets: Option<Box<ConstTarget>>, witness: i64, via: i64, selected: i64) with Mut, Div, Panic, Alloc {
+    var id = witness
+    if id < 0 {
+        id = (*t).next_witness
+        (*t).next_witness = id + 1
+    }
     let entry = Box::new(ConstIntBinding {
         name: name, known: known, value: value, origin: origin, targets: targets,
-        via: -1, selected: 0, previous: (*t).head
+        witness: id, via: via, selected: selected, previous: (*t).head
     })
     (*t).head = Some(entry)
     (*t).count = (*t).count + 1
+}
+
+fn checker_const_link(t: *mut ConstIntTable, name: Name, known: i64, value: i64, origin: i64, targets: Option<Box<ConstTarget>>) with Mut, Div, Panic, Alloc {
+    checker_const_publish(t, name, known, value, origin, targets, -1, -1, 0)
 }
 
 fn checker_const_append(t: *mut ConstIntTable, name: Name, known: i64, value: i64, origin: i64) with Mut, Div, Panic, Alloc {
@@ -6283,22 +6292,6 @@ fn checker_const_target(t: *mut ConstIntTable, name: Name) -> Option<Box<ConstTa
     checker_const_edges(t, checker_const_origin(t, name))
 }
 
-fn checker_const_version(t: *mut ConstIntTable, origin: i64) -> i64 with Mut, Panic, Div {
-    var cur = (*t).head
-    var pos = (*t).count
-    while origin >= 0 && pos > origin {
-        pos = pos - 1
-        match cur {
-            None => { break }
-            Some(entry) => {
-                if (*entry).origin == origin { return pos }
-                cur = (*entry).previous
-            }
-        }
-    }
-    -1
-}
-
 fn checker_const_step(t: *mut ConstIntTable, xs: Option<Box<ConstTarget>>) -> Option<Box<ConstTarget>> with Mut, Panic, Div, Alloc {
     var cur = xs
     var out: Option<Box<ConstTarget>> = None
@@ -6338,9 +6331,28 @@ fn checker_const_place(t: *mut ConstIntTable, operand: Option<Box<Expr>>, extra:
 }
 
 fn checker_const_via(t: *mut ConstIntTable, operand: Option<Box<Expr>>) -> i64 with Mut, Panic, Div, Alloc {
-    let name = checker_direct_receiver(operand)
-    if name.len == 0 { return -1 }
-    checker_const_version(t, checker_const_origin(t, name))
+    // An indirect reference is usable only if every possible owner
+    // holds the same reference value. Equal target sets alone do not suffice.
+    var slots = checker_const_place(t, operand, 0)
+    var id: i64 = -1
+    while true {
+        match slots {
+            None => { break }
+            Some(item) => {
+                if (*item).slot < 0 { return -1 }
+                match checker_const_at(t, (*item).slot) {
+                    None => { return -1 }
+                    Some(entry) => {
+                        if (*entry).witness < 0 { return -1 }
+                        if id >= 0 && id != (*entry).witness { return -1 }
+                        id = (*entry).witness
+                    }
+                }
+                slots = (*item).rest
+            }
+        }
+    }
+    id
 }
 
 fn checker_const_agreement(t: *mut ConstIntTable, xs: Option<Box<ConstTarget>>, via: i64) -> (i64, i64) with Mut, Panic, Div {
@@ -6398,7 +6410,8 @@ fn checker_const_destination(t: *mut ConstIntTable, expr: Option<Box<Expr>>) -> 
 
 fn checker_const_reference(t: *mut ConstIntTable, name: Name, expr: Option<Box<Expr>>) with Mut, Panic, Div, Alloc {
     let target = checker_const_destination(t, expr)
-    checker_const_link(t, name, 0, 0, (*t).count, target)
+    let id = checker_const_via(t, expr)
+    checker_const_publish(t, name, 0, 0, (*t).count, target, id, -1, 0)
 }
 
 // A live reference cannot carry a position past a scope boundary that
@@ -6433,7 +6446,8 @@ fn checker_const_retarget(t: *mut ConstIntTable, origin: i64, expr: Option<Box<E
                 }
             }
             if weak { target = checker_const_join_targets(target, (*entry).targets) }
-            checker_const_link(t, (*entry).name, 0, 0, origin, target)
+            let id = if weak { -1 } else { checker_const_via(t, expr) }
+            checker_const_publish(t, (*entry).name, 0, 0, origin, target, id, -1, 0)
         }
         None => {}
     }
@@ -6523,7 +6537,7 @@ fn checker_const_weak(t: *mut ConstIntTable, dest: i64, via: i64, op: AssignOp, 
             if (*entry).known == 1 && update.0 == 1 && (*entry).value == update.1 { exact = 1 }
             let stamp = if update.0 == 1 { via } else { -1 }
             let row = Box::new(ConstIntBinding {
-                targets: None, origin: dest, name: (*entry).name, known: exact,
+                witness: -1, targets: None, origin: dest, name: (*entry).name, known: exact,
                 value: (*entry).value, via: stamp, selected: update.1, previous: (*t).head
             })
             (*t).head = Some(row)
@@ -6582,7 +6596,8 @@ fn checker_const_finish_block(t: *mut ConstIntTable, sequential: bool) with Mut,
             Some(entry) => {
                 if (*entry).origin < start {
                     writes = Some(Box::new(ConstIntBinding {
-                        targets: (*entry).targets, via: -1, selected: 0, origin: (*entry).origin, name: (*entry).name, known: (*entry).known,
+                        witness: (*entry).witness, targets: (*entry).targets,
+                        via: (*entry).via, selected: (*entry).selected, origin: (*entry).origin, name: (*entry).name, known: (*entry).known,
                         value: (*entry).value, previous: writes
                     }))
                 }
@@ -6608,7 +6623,12 @@ fn checker_const_finish_block(t: *mut ConstIntTable, sequential: bool) with Mut,
                 if !sequential {
                     target = checker_const_join_targets(checker_const_edges(t, (*entry).origin), target)
                 }
-                checker_const_link(t, (*entry).name, known, value, (*entry).origin, target)
+                if sequential {
+                    checker_const_publish(t, (*entry).name, known, value, (*entry).origin, target,
+                        (*entry).witness, (*entry).via, (*entry).selected)
+                } else {
+                    checker_const_link(t, (*entry).name, known, value, (*entry).origin, target)
+                }
                 writes = (*entry).previous
             }
         }
