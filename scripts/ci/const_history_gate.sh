@@ -83,7 +83,7 @@ fn divide(flag:bool) -> i64 with Mut, Div, Panic {
     12 / d
 }
 fn main() -> i64 with IO, Mut, Div, Panic {
-    print_int(divide(true))
+    print_int(divide(${4:-true}))
     0
 }
 SIO
@@ -102,6 +102,17 @@ denominator 'if flag { d = 0 } else { return 7 }' E056 3
 denominator 'if flag { return 7 } else { d = 0 }' E056 3
 denominator 'if flag { d = 3 } else { d = d - 3 }' 4 6
 denominator 'if flag { d = 0 } else { d = d - 3 }' E056 3
+printf 'import ConstHistory\n#eval ConstHistory.matrix\n' >"$tmp/matrix.lean"
+lean4 "$tmp/matrix.lean" >"$tmp/matrix"
+[[ $(wc -l <"$tmp/matrix") == 32 ]]
+while read -r initial a b flag expected;do
+    left=''
+    right=''
+    if [[ $a != keep ]];then left="d = $a";fi
+    if [[ $b != keep ]];then right="d = $b";fi
+    echo "initial=$initial then=$a else=$b flag=$flag"
+    denominator "if flag { $left } else { $right }" "$expected" "$initial" "$flag"
+done <"$tmp/matrix"
 # Exercise the checker implementation itself with a controlled global
 # lookup. Unknown and absent must remain distinguishable.
 {

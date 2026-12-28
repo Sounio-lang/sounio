@@ -131,3 +131,21 @@ theorem agreed (l r : Bool) (value : Option Int) :
 end ConstHistory
 #print axioms ConstHistory.allReachable
 #print axioms ConstHistory.agreed
+
+namespace ConstHistory
+-- none in the instruction list means preserve the input. At the join
+-- none instead means no common integer was proved.
+def matrix : IO Unit := do
+  let choices : List (Option Int) := [none, some 0, some 3, some 6]
+  let instruction := fun (v : Option Int) => (v.map toString).getD "keep"
+  for d in [0, 3] do
+    for left in choices do
+      for right in choices do
+        let a := left.getD d
+        let b := right.getD d
+        let result := merge true true (some a) (some b)
+        let flag := a != 0
+        let expected := if result == some 0 then "E056"
+          else toString (12 / (if flag then a else b))
+        IO.println s!"{d} {instruction left} {instruction right} {flag} {expected}"
+end ConstHistory

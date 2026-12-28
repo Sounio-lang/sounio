@@ -903,9 +903,10 @@ bash scripts/ci/const_history_gate.sh --arm64
 ```
 
 The gate compares 22 Lean-generated results through 513 intervening
-declarations, checks two long names, seven sequential mutations and
-thirteen control-flow examples, and compiles the actual table helpers
-with a controlled global lookup. Positive cases execute. A refused
+declarations and 32 branch combinations. It also checks two long names,
+seven sequential mutations and thirteen control-flow examples. The last
+case compiles the production table helpers with a controlled global
+lookup. These 77 cases execute every accepted program. A refused
 program must emit exactly the expected E042 or E056 with no executable.
 The model in `formal/ConstHistory.lean` proves lookup, restoration, replay
 order and agreement on reachable arms. It assumes correct declaration
