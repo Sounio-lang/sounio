@@ -14,7 +14,13 @@
  *     ` | ` and each part is checked, because TutorialLayout concatenates
  *     the lesson title with the series name;
  *   - a trailing English ` Tutorial` suffix fails on locales whose own
- *     word is not "tutorial" (pt and es may keep that word).
+ *     word is not "tutorial" (pt and es may keep that word);
+ *   - a localized docs page fails when the visible lede under the H1 is
+ *     still an English source description, even if searchCopyFor rewrote
+ *     the <head>;
+ *   - localized content frontmatter title and description are checked
+ *     against the English source strings, again even when the built
+ *     <title> or meta description was overridden.
  * Noindex stubs are not alternates and are not checked.
  *
  * Allowlist: ALLOW_IDENTICAL, keyed by `${locale}:${barePath}`, value
@@ -116,6 +122,15 @@ function h1Of(html) {
   return decode(match[1].replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim());
 }
 
+/** DocsLayout prints the frontmatter description, or an explicit lede, under the H1. */
+function ledeOf(html) {
+  const h1 = html.search(/<h1\b/i);
+  if (h1 < 0) return '';
+  const match = html.slice(h1).match(/<\/h1>\s*<p\b[^>]*>([\s\S]*?)<\/p>/i);
+  if (!match) return '';
+  return decode(match[1].replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim());
+}
+
 function titleStem(title) {
   return title.replace(/\s+—\s+Sounio$/, '').trim();
 }
@@ -187,6 +202,35 @@ async function englishSourceStrings() {
   return { titles, descriptions };
 }
 
+async function localizedFrontmatterRows() {
+  const rows = [];
+  const collections = [
+    { dir: path.join(contentRoot, 'docs'), englishRoot: true },
+    { dir: path.join(contentRoot, 'tutorials'), englishRoot: false },
+    { dir: path.join(contentRoot, 'blog'), englishRoot: false },
+    { dir: path.join(contentRoot, 'showcases'), englishRoot: false },
+  ];
+  for (const collection of collections) {
+    try {
+      await stat(collection.dir);
+    } catch {
+      continue;
+    }
+    for await (const file of walkFiles(collection.dir, (name) => /\.mdx?$/.test(name))) {
+      const rel = path.relative(collection.dir, file).split(path.sep);
+      if (!LOCALES.has(rel[0])) continue;
+      const frontmatter = splitFrontmatter(await readFile(file, 'utf8'));
+      rows.push({
+        file: path.relative(website, file),
+        locale: rel[0],
+        title: yamlString(frontmatter, 'title'),
+        description: yamlString(frontmatter, 'description'),
+      });
+    }
+  }
+  return rows;
+}
+
 async function* walk(dir) {
   const entries = await readdir(dir, { withFileTypes: true });
   for (const entry of entries) {
@@ -229,7 +273,7 @@ function leftoverEnglishTitle(title, locale, englishTitles) {
   return titleParts(title).some((part) => leftoverEnglish(part, englishTitles));
 }
 
-function runSelfTest(englishTitles) {
+function runSelfTest(englishTitles, englishDescriptions) {
   const failures = [];
   const oldLesson = 'What is Epistemic Computing? | Dosagem de medicamentos com consciência da incerteza — Sounio';
   const oldSeries = 'はじめに Tutorial — Sounio';
@@ -248,6 +292,12 @@ function runSelfTest(englishTitles) {
   if (englishTutorialSuffix('Tutorial de dosagem com incerteza — Sounio', 'pt')) {
     failures.push('self-test: Portuguese titles may start with Tutorial');
   }
+  if (!leftoverEnglish('Exhaustive pattern matching with match expressions, guards, and nested patterns.', englishDescriptions)) {
+    failures.push('self-test: expected the English pattern-matching description to count as leftover English');
+  }
+  if (leftoverEnglish('Pattern matching exhaustivo con expresiones match, guards y patrones anidados.', englishDescriptions)) {
+    failures.push('self-test: Spanish pattern-matching description was flagged');
+  }
   if (failures.length > 0) {
     for (const failure of failures) console.error(`i18n-meta: ${failure}`);
     process.exit(1);
@@ -265,7 +315,7 @@ try {
 }
 
 const englishSource = await englishSourceStrings();
-runSelfTest(englishSource.titles);
+runSelfTest(englishSource.titles, englishSource.descriptions);
 
 for await (const file of walk(distDir)) {
   const pathname = webPath(file);
@@ -325,6 +375,21 @@ for await (const file of walk(distDir)) {
   }
   if (h1 && leftoverEnglish(h1, englishSource.titles) && !allowed(locale, bare, 'h1')) {
     errors.push(`${pathname}: H1 is still the English string: ${JSON.stringify(h1)}`);
+  }
+  if (bare.startsWith('/learn/')) {
+    const lede = ledeOf(localizedHtml);
+    if (lede && leftoverEnglish(lede, englishSource.descriptions) && !allowed(locale, bare, 'description')) {
+      errors.push(`${pathname}: visible lede is still the English string: ${JSON.stringify(lede)}`);
+    }
+  }
+}
+
+for (const row of await localizedFrontmatterRows()) {
+  if (row.title && leftoverEnglish(row.title, englishSource.titles)) {
+    errors.push(`${row.file}: frontmatter title is still the English string: ${JSON.stringify(row.title)}`);
+  }
+  if (row.description && leftoverEnglish(row.description, englishSource.descriptions)) {
+    errors.push(`${row.file}: frontmatter description is still the English string: ${JSON.stringify(row.description)}`);
   }
 }
 
