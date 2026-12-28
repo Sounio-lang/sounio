@@ -1826,6 +1826,7 @@ fn native_v2_builtin_id_for_func_ref(func: &IrFunction) -> i64 with Mut, Panic, 
     if name_eq_lit((*func).name, "read_line") { return 100 }
     if name_eq_lit((*func).name, "sample_uniform") { return 107 }
     if name_is_read_file((*func).name) { return 11 }
+    if name_eq_lit((*func).name, "__sounio.record.write") { return 93 }
     if name_is_write_file((*func).name) { return 12 }
     if name_is_append_file((*func).name) { return 92 }
     if name_is_file_size((*func).name) { return 13 }
@@ -9027,6 +9028,155 @@ fn emit_builtin_read_file(nc: NativeCompiler) -> NativeCompiler with Mut, Panic,
 // write_file(path, buf, n) — handle by value, NOT &buf. We resolve the handle,
 // unpack low bytes into a packed contiguous buffer, then open/write/close.
 // Uses sys_open (O_WRONLY|O_CREAT|O_TRUNC=577), sys_write, sys_close.
+// Linux records use an unnamed inode in the destination directory. Only
+// linkat can make the file visible, and it cannot replace an existing name.
+// On failure there is deliberately no fallback to writing the final path.
+fn emit_record_publish_x86(nc: NativeCompiler) -> NativeCompiler with Mut, Panic, Div {
+    var c = nc
+    // Copy the parent through its last slash, keeping the original path
+    // and a pointer to its NUL terminator for linkat(AT_EMPTY_PATH).
+    c.code = emit_sub_rsp_imm32(c.code,4096)
+    c.code = emit_load_rbp_disp32_rax(c.code,-8)
+    c.code = emit_mov_rdi_rax(c.code)
+    c.code = emit_mov_rsi_rsp(c.code)
+    c.code = emit_mov_reg_imm(c.code,1,4096)
+    c.code = emit_mov_reg_imm(c.code,2,0)
+    let scan = c.code.len
+    c.code = emit_movzx_rax_byte_rdi(c.code)
+    c.code = emit_test_al_al(c.code)
+    let end_path = c.code.len
+    c.code = emit_jz_rel32(c.code)
+    c.code = emit_byte(c.code,0x88) // mov [rsi],al
+    c.code = emit_byte(c.code,0x06)
+    c.code = emit_inc_rdi(c.code)
+    c.code = emit_inc_rsi(c.code)
+    c.code = emit_byte(c.code,0x3c) // cmp al,'/'
+    c.code = emit_byte(c.code,47)
+    let no_slash = c.code.len
+    c.code = emit_jnz_rel32(c.code)
+    c.code = emit_mov_reg_reg(c.code,2,6)
+    c.code = emit_store_reg_rbp_disp32(c.code,-8,7) // leaf after last slash
+    c.code = patch_u32_le(c.code,no_slash+2,c.code.len-no_slash-6)
+    c.code = emit_byte(c.code,0x48) // dec rcx
+    c.code = emit_byte(c.code,0xff)
+    c.code = emit_byte(c.code,0xc9)
+    c.code = emit_jnz_rel8(c.code,scan-c.code.len-2)
+    c.code = emit_mov_rax_imm(c.code,0-36)
+    let too_long = c.code.len
+    c.code = emit_jmp_rel32(c.code)
+    c.code = patch_u32_le(c.code,end_path+2,c.code.len-end_path-6)
+    c.code = emit_store_reg_rbp_disp32(c.code,-64,7)
+    c.code = emit_mov_rax_rdx(c.code)
+    c.code = emit_test_rax_rax(c.code)
+    let slash = c.code.len
+    c.code = emit_jnz_rel32(c.code)
+    c.code = emit_mov_rsi_rsp(c.code)
+    c.code = emit_mov_byte_mem_rsi_imm8(c.code,46)
+    c.code = emit_inc_rsi(c.code)
+    c.code = emit_mov_reg_reg(c.code,2,6)
+    c.code = patch_u32_le(c.code,slash+2,c.code.len-slash-6)
+    c.code = emit_mov_reg_reg(c.code,6,2)
+    c.code = emit_mov_byte_mem_rsi_imm8(c.code,0)
+    c.code = emit_mov_reg_reg(c.code,7,4)
+    // Pin the parent once for creation, publication and directory sync.
+    c = emit_open_syscall_for_target(c,c.target_os_id,0x90000,0)
+    c.code = emit_test_rax_rax(c.code)
+    let open_failed = c.code.len
+    c.code = emit_byte(c.code,0x0f) // js rel32
+    c.code = emit_byte(c.code,0x88)
+    c.code = emit_u32_le(c.code,0)
+    c.code = emit_store_rax_rbp_disp32(c.code,-56)
+    c.code = emit_mov_rdi_rax(c.code)
+    c.code = emit_mov_rsi_rsp(c.code)
+    c.code = emit_mov_byte_mem_rsi_imm8(c.code,46)
+    c.code = emit_inc_rsi(c.code)
+    c.code = emit_mov_byte_mem_rsi_imm8(c.code,0)
+    c.code = emit_mov_rsi_rsp(c.code)
+    c.code = emit_mov_reg_imm(c.code,2,0x490001)
+    c.code = emit_mov_reg_imm(c.code,10,384)
+    c.code = emit_mov_rax_imm(c.code,257) // openat(parent,".",O_TMPFILE | O_CLOEXEC | O_WRONLY,0600)
+    c.code = emit_syscall(c.code)
+    c.code = emit_test_rax_rax(c.code)
+    let tmp_failed = c.code.len
+    c.code = emit_byte(c.code,0x0f)
+    c.code = emit_byte(c.code,0x88)
+    c.code = emit_u32_le(c.code,0)
+    c.code = emit_store_rax_rbp_disp32(c.code,-48)
+    c.code = emit_mov_rdi_rax(c.code)
+    c.code = emit_load_rbp_disp32_rax(c.code,-40)
+    c.code = emit_mov_rsi_rax(c.code)
+    c.code = emit_load_rbp_disp32_rax(c.code,-24)
+    c.code = emit_mov_rdx_rax(c.code)
+    c = emit_write_syscall_for_target(c,c.target_os_id)
+    c.code = emit_byte(c.code,0x48) // cmp rax,rdx (complete write)
+    c.code = emit_byte(c.code,0x39)
+    c.code = emit_byte(c.code,0xd0)
+    let short_write = c.code.len
+    c.code = emit_jnz_rel32(c.code)
+    c.code = emit_mov_rax_imm(c.code,74) // fsync(fd)
+    c.code = emit_syscall(c.code)
+    c.code = emit_test_rax_rax(c.code)
+    let sync_failed = c.code.len
+    c.code = emit_jnz_rel32(c.code)
+    // linkat(fd,"",parent,leaf,AT_EMPTY_PATH)
+    c.code = emit_load_rbp_disp32_rax(c.code,-64)
+    c.code = emit_mov_rsi_rax(c.code)
+    c.code = emit_load_rbp_disp32_rax(c.code,-56)
+    c.code = emit_mov_rdx_rax(c.code)
+    c.code = emit_load_rbp_disp32_rax(c.code,-8)
+    c.code = emit_byte(c.code,0x49) // mov r10,rax
+    c.code = emit_byte(c.code,0x89)
+    c.code = emit_byte(c.code,0xc2)
+    c.code = emit_mov_r8_imm32(c.code,4096)
+    c.code = emit_mov_rax_imm(c.code,265)
+    c.code = emit_syscall(c.code)
+    c.code = emit_test_rax_rax(c.code)
+    let link_failed = c.code.len
+    c.code = emit_jnz_rel32(c.code)
+    c.code = emit_load_rbp_disp32_rax(c.code,-56)
+    c.code = emit_mov_rdi_rax(c.code)
+    c.code = emit_mov_rax_imm(c.code,74) // fsync(parent)
+    c.code = emit_syscall(c.code)
+    c.code = emit_test_rax_rax(c.code)
+    let synced = c.code.len
+    c.code = emit_jz_rel32(c.code)
+    c.code = patch_u32_le(c.code,link_failed+2,c.code.len-link_failed-6)
+    c.code = patch_u32_le(c.code,short_write+2,c.code.len-short_write-6)
+    c.code = patch_u32_le(c.code,sync_failed+2,c.code.len-sync_failed-6)
+    c.code = emit_mov_rax_imm(c.code,0-1)
+    c.code = emit_store_rax_rbp_disp32(c.code,-24)
+    c.code = patch_u32_le(c.code,synced+2,c.code.len-synced-6)
+    c.code = emit_load_rbp_disp32_rax(c.code,-48)
+    c.code = emit_mov_rdi_rax(c.code)
+    c = emit_close_syscall_for_target(c,c.target_os_id)
+    c.code = emit_test_rax_rax(c.code)
+    let file_closed = c.code.len
+    c.code = emit_jz_rel32(c.code)
+    c.code = patch_u32_le(c.code,tmp_failed+2,c.code.len-tmp_failed-6)
+    c.code = emit_store_rax_rbp_disp32(c.code,-24)
+    c.code = patch_u32_le(c.code,file_closed+2,c.code.len-file_closed-6)
+    c.code = emit_load_rbp_disp32_rax(c.code,-56)
+    c.code = emit_mov_rdi_rax(c.code)
+    c = emit_close_syscall_for_target(c,c.target_os_id)
+    c.code = emit_test_rax_rax(c.code)
+    let close_failed = c.code.len
+    c.code = emit_jnz_rel32(c.code)
+    c.code = emit_load_rbp_disp32_rax(c.code,-24)
+    c.code = patch_u32_le(c.code,close_failed+2,c.code.len-close_failed-6)
+    c.code = patch_u32_le(c.code,open_failed+2,c.code.len-open_failed-6)
+    c.code = patch_u32_le(c.code,too_long+1,c.code.len-too_long-5)
+    c.code = emit_mov_rsp_rbp(c.code)
+    c.code = emit_pop_rbp(c.code)
+    c.code = emit_ret(c.code)
+    c
+}
+
+// write_file(path: *u8, buf_handle, len: i64) -> i64 (bytes written)
+// Native-v2 arrays are GC handles with 8-byte boxed element slots after a 32-byte
+// object header (same ABI as emit_builtin_str_from_bytes). The call shape is
+// write_file(path, buf, n) — handle by value, NOT &buf. We resolve the handle,
+// unpack low bytes into a packed contiguous buffer, then open/write/close.
+// Uses sys_open (O_WRONLY|O_CREAT|O_TRUNC=577), sys_write, sys_close.
 fn emit_builtin_write_file_flags(nc: NativeCompiler, open_flags:i64) -> NativeCompiler with Mut, Panic, Div {
     var c = nc
     c.code = emit_push_rbp(c.code)
@@ -9074,6 +9224,7 @@ fn emit_builtin_write_file_flags(nc: NativeCompiler, open_flags:i64) -> NativeCo
     c = emit_array_bytes_copy_loop(c)                    // word or packed layout
     // done_copy:
 
+    if open_flags == 193 { return emit_record_publish_x86(c) }
     // O_WRONLY|O_CREAT, plus O_TRUNC for write_file or O_APPEND for append_file.
     c.code = emit_load_rbp_disp32_rax(c.code, -8)        // rax = path
     c.code = emit_mov_reg_reg(c.code, 7, 0)             // rdi = path
@@ -9111,6 +9262,17 @@ fn emit_builtin_write_file_flags(nc: NativeCompiler, open_flags:i64) -> NativeCo
 fn emit_builtin_write_file(nc: NativeCompiler) -> NativeCompiler with Mut, Panic, Div {
     emit_builtin_write_file_flags(nc,577)
 }
+// Only the compiler-generated record path uses exclusive creation.
+fn emit_builtin_record_write(nc: NativeCompiler) -> NativeCompiler with Mut, Panic, Div {
+    if nc.target_os_id == 3 {
+        var c = nc
+        c.code = emit_mov_rax_imm(c.code,0-38)
+        c.code = emit_ret(c.code)
+        return c
+    }
+    emit_builtin_write_file_flags(nc,193)
+}
+
 fn emit_builtin_append_file(nc: NativeCompiler) -> NativeCompiler with Mut, Panic, Div {
     // Append is qualified for the Linux x86-64 native backend. Never truncate
     // a Windows file through CreateFileA while pretending to append.
@@ -11112,6 +11274,7 @@ pub fn compile_ir_function(nc: NativeCompiler, func: IrFunction, fn_index: i64) 
         if name_is_str_from_bytes(func.name) { return emit_builtin_str_from_bytes(c) }
         // M5: file I/O builtins
         if name_is_read_file(func.name) { return emit_builtin_read_file(c) }
+        if name_eq_lit(func.name, "__sounio.record.write") { return emit_builtin_record_write(c) }
         if name_is_write_file(func.name) { return emit_builtin_write_file(c) }
         if name_is_append_file(func.name) { return emit_builtin_append_file(c) }
         if name_is_file_size(func.name) { return emit_builtin_file_size(c) }
@@ -12079,6 +12242,7 @@ pub fn native_v2_builtin_id_for_name(name: Name) -> i64 with Mut, Panic, Div {
     if name_is_str_concat(name) { return 10 }
     if name_is_array_concat(name) { return 72 }
     if name_is_read_file(name) { return 11 }
+    if name_eq_lit(name, "__sounio.record.write") { return 93 }
     if name_is_write_file(name) { return 12 }
     if name_is_append_file(name) { return 92 }
     if name_is_file_size(name) { return 13 }
@@ -12227,6 +12391,7 @@ fn native_v2_emit_builtin_by_id_into(nc: &! NativeCompiler, builtin_id: i64) wit
     // array_concat: same persist route as str_concat (large-aggregate miscompile).
     if builtin_id == 72 { native_v2_persist_builtin_emit_into(nc, emit_builtin_array_concat((*nc))); return }
     if builtin_id == 11 { native_v2_persist_builtin_emit_into(nc, emit_builtin_read_file((*nc))); return }
+    if builtin_id == 93 { native_v2_persist_builtin_emit_into(nc, emit_builtin_record_write((*nc))); return }
     if builtin_id == 12 { native_v2_persist_builtin_emit_into(nc, emit_builtin_write_file((*nc))); return }
     if builtin_id == 92 { native_v2_persist_builtin_emit_into(nc, emit_builtin_append_file((*nc))); return }
     if builtin_id == 13 { native_v2_persist_builtin_emit_into(nc, emit_builtin_file_size((*nc))); return }
@@ -12349,6 +12514,7 @@ pub fn compile_ir_function_v2(nc: NativeCompiler, func: IrFunction, machine_func
         if name_is_str_concat(func.name) { return emit_builtin_str_concat(c) }
         if name_is_array_concat(func.name) { return emit_builtin_array_concat(c) }
         if name_is_read_file(func.name) { return emit_builtin_read_file(c) }
+        if name_eq_lit(func.name, "__sounio.record.write") { return emit_builtin_record_write(c) }
         if name_is_write_file(func.name) { return emit_builtin_write_file(c) }
         if name_is_append_file(func.name) { return emit_builtin_append_file(c) }
         if name_is_file_size(func.name) { return emit_builtin_file_size(c) }
@@ -15828,6 +15994,7 @@ fn compile_ir_function_v2_mut(nc: &! NativeCompiler, func: IrFunction, machine_f
         if name_is_str_concat(func.name) { (*nc) = emit_builtin_str_concat((*nc)); return }
         if name_is_array_concat(func.name) { (*nc) = emit_builtin_array_concat((*nc)); return }
         if name_is_read_file(func.name) { (*nc) = emit_builtin_read_file((*nc)); return }
+        if name_eq_lit(func.name, "__sounio.record.write") { (*nc) = emit_builtin_record_write((*nc)); return }
         if name_is_write_file(func.name) { (*nc) = emit_builtin_write_file((*nc)); return }
         if name_is_append_file(func.name) { (*nc) = emit_builtin_append_file((*nc)); return }
         if name_is_file_size(func.name) { (*nc) = emit_builtin_file_size((*nc)); return }
@@ -20210,6 +20377,184 @@ fn a64_preview_emit_builtin_file_size(c: A64PreviewCompiler) -> A64PreviewCompil
     out
 }
 
+fn a64_array_byte_source(c: A64PreviewCompiler, base: i64) -> A64PreviewCompiler with Mut, Panic, Div {
+    var out = c
+    out.code = a64_emit_ldr(out.code, A64_X9, base, 0)
+    out.code = a64_emit_movz(out.code, A64_X15, 1, 0)
+    out.code = a64_emit_cmp_imm(out.code, A64_X9, A64L_PACKED_I8_DESC)
+    out.code = a64_emit_b_cond(out.code, A64_COND_EQ, 16)
+    out.code = a64_emit_cmp_imm(out.code, A64_X9, A64L_PACKED_U8_DESC)
+    out.code = a64_emit_b_cond(out.code, A64_COND_EQ, 8)
+    out.code = a64_emit_movz(out.code, A64_X15, 8, 0)
+    out.code = a64_emit_add_imm(out.code, A64_X9, base, 32)
+    out
+}
+
+fn a64_record_open(c: A64PreviewCompiler) -> A64PreviewCompiler with Mut, Panic, Div {
+    var out = c
+    out.code = a64_emit_mov(out.code,A64_X16,A64_X0)
+    out.code = a64_emit_mov(out.code,A64_X5,A64_X0)
+    out.code = a64_emit_sub_imm(out.code,A64_SP,A64_SP,2048)
+    out.code = a64_emit_sub_imm(out.code,A64_SP,A64_SP,2048)
+    out.code = a64_emit_add_imm(out.code,A64_X1,A64_SP,0)
+    out.code = a64_emit_movz(out.code,A64_X6,0,0)
+    out.code = a64_emit_movz(out.code,A64_X7,4096,0)
+    let scan = out.code.len
+    out.code = a64_emit_ldrb(out.code,A64_X3,A64_X5,0)
+    out.code = a64_emit_cmp_imm(out.code,A64_X3,0)
+    let end_path = out.code.len
+    out.code = a64_emit_b_cond(out.code,A64_COND_EQ,0)
+    out.code = a64_emit_strb(out.code,A64_X3,A64_X1,0)
+    out.code = a64_emit_add_imm(out.code,A64_X1,A64_X1,1)
+    out.code = a64_emit_add_imm(out.code,A64_X5,A64_X5,1)
+    out.code = a64_emit_cmp_imm(out.code,A64_X3,47)
+    out.code = a64_emit_b_cond(out.code,A64_COND_NE,12)
+    out.code = a64_emit_mov(out.code,A64_X16,A64_X5)
+    out.code = a64_emit_mov(out.code,A64_X6,A64_X1)
+    out.code = a64_emit_sub_imm(out.code,A64_X7,A64_X7,1)
+    out.code = a64_emit_cbnz(out.code,A64_X7,scan-out.code.len)
+    out.code = a64_emit_mov_imm64(out.code,A64_X0,-36)
+    let too_long = out.code.len
+    out.code = a64_emit_b(out.code,0)
+    out.code = a64_preview_patch_b_cond_raw(out.code,end_path,out.code.len,A64_COND_EQ)
+    out.code = a64_emit_add_imm(out.code,A64_X1,A64_SP,0)
+    out.code = a64_emit_cbnz(out.code,A64_X6,16)
+    out.code = a64_emit_movz(out.code,A64_X3,46,0)
+    out.code = a64_emit_strb(out.code,A64_X3,A64_X1,0)
+    out.code = a64_emit_add_imm(out.code,A64_X6,A64_X1,1)
+    out.code = a64_emit_strb(out.code,A64_XZR,A64_X6,0)
+    // AArch64 O_DIRECTORY uses 0x4000 in O_TMPFILE.
+    out.code = a64_emit_mov_imm64(out.code,A64_X0,-100)
+    out.code = a64_emit_mov_imm64(out.code,A64_X2,0x84000) // O_DIRECTORY | O_CLOEXEC
+    out.code = a64_emit_movz(out.code,A64_X8,56,0)
+    out.code = a64_emit_svc(out.code,0)
+    out.code = a64_emit_cmp_imm(out.code,A64_X0,0)
+    let parent_failed = out.code.len
+    out.code = a64_emit_b_cond(out.code,A64_COND_LT,0)
+    out.code = a64_emit_mov(out.code,A64_X6,A64_X0)
+    out.code = a64_emit_movz(out.code,A64_X3,46,0)
+    out.code = a64_emit_strb(out.code,A64_X3,A64_X1,0)
+    out.code = a64_emit_strb(out.code,A64_XZR,A64_X1,1)
+    out.code = a64_emit_mov_imm64(out.code,A64_X2,0x484001)
+    out.code = a64_emit_movz(out.code,A64_X3,384,0)
+    out.code = a64_emit_movz(out.code,A64_X8,56,0)
+    out.code = a64_emit_svc(out.code,0)
+    out.code = a64_emit_cmp_imm(out.code,A64_X0,0)
+    let opened = out.code.len
+    out.code = a64_emit_b_cond(out.code,A64_COND_GE,0)
+    out.code = a64_emit_mov(out.code,A64_X7,A64_X0)
+    out.code = a64_emit_mov(out.code,A64_X0,A64_X6)
+    out.code = a64_emit_movz(out.code,A64_X8,57,0)
+    out.code = a64_emit_svc(out.code,0)
+    out.code = a64_emit_mov(out.code,A64_X0,A64_X7)
+    out.code = a64_preview_patch_b_cond_raw(out.code,opened,out.code.len,A64_COND_GE)
+    out.code = a64_preview_patch_b_cond_raw(out.code,parent_failed,out.code.len,A64_COND_LT)
+    out.code = a64_preview_patch_b(out.code,too_long,out.code.len)
+    out.code = a64_emit_add_imm(out.code,A64_SP,A64_SP,2048)
+    out.code = a64_emit_add_imm(out.code,A64_SP,A64_SP,2048)
+    out
+}
+
+// A short chunk sets x12 to -1. Leave the descriptor for the shared
+// close path, returning a byte count only after a successful link.
+fn a64_record_publish(c: A64PreviewCompiler) -> A64PreviewCompiler with Mut, Panic, Div {
+    var out = c
+    out.code = a64_emit_cmp_imm(out.code,A64_X12,0)
+    let short_write = out.code.len
+    out.code = a64_emit_b_cond(out.code,A64_COND_LT,0)
+    out.code = a64_emit_mov(out.code,A64_X0,A64_X11)
+    out.code = a64_emit_movz(out.code,A64_X8,82,0) // fsync
+    out.code = a64_emit_svc(out.code,0)
+    out.code = a64_emit_cmp_imm(out.code,A64_X0,0)
+    let sync_failed = out.code.len
+    out.code = a64_emit_b_cond(out.code,A64_COND_NE,0)
+    out.code = a64_emit_mov(out.code,A64_X0,A64_X11)
+    out.code = a64_emit_mov(out.code,A64_X1,A64_X5)
+    out.code = a64_emit_mov(out.code,A64_X2,A64_X6)
+    out.code = a64_emit_mov(out.code,A64_X3,A64_X16)
+    out.code = a64_emit_movz(out.code,A64_X4,4096,0)
+    out.code = a64_emit_movz(out.code,A64_X8,37,0) // linkat
+    out.code = a64_emit_svc(out.code,0)
+    out.code = a64_emit_cmp_imm(out.code,A64_X0,0)
+    let link_failed = out.code.len
+    out.code = a64_emit_b_cond(out.code,A64_COND_NE,0)
+    out.code = a64_emit_mov(out.code,A64_X0,A64_X6)
+    out.code = a64_emit_movz(out.code,A64_X8,82,0) // fsync(parent)
+    out.code = a64_emit_svc(out.code,0)
+    out.code = a64_emit_cmp_imm(out.code,A64_X0,0)
+    let published = out.code.len
+    out.code = a64_emit_b_cond(out.code,A64_COND_EQ,0)
+    out.code = a64_preview_patch_b_cond_raw(out.code,link_failed,out.code.len,A64_COND_NE)
+    out.code = a64_preview_patch_b_cond_raw(out.code,sync_failed,out.code.len,A64_COND_NE)
+    out.code = a64_emit_mov_imm64(out.code,A64_X12,-1)
+    out.code = a64_preview_patch_b_cond_raw(out.code,short_write,out.code.len,A64_COND_LT)
+    out.code = a64_preview_patch_b_cond_raw(out.code,published,out.code.len,A64_COND_EQ)
+    out.code = a64_emit_mov(out.code,A64_X0,A64_X6)
+    out.code = a64_emit_movz(out.code,A64_X8,57,0)
+    out.code = a64_emit_svc(out.code,0)
+    out.code = a64_emit_cbz(out.code,A64_X0,8)
+    out.code = a64_emit_mov(out.code,A64_X12,A64_X0)
+    out
+}
+
+fn a64_emit_record_write(c: A64PreviewCompiler) -> A64PreviewCompiler with Mut, Panic, Div {
+    var out = c
+    out.code = a64_emit_ldr(out.code, A64_X9, A64_X1, 16)
+    out.code = a64_emit_cmp(out.code, A64_X2, A64_X9)
+    let valid = out.code.len
+    out.code = a64_emit_b_cond(out.code, A64_COND_LS, 0)
+    out.code = a64_emit_mov_imm64(out.code, A64_X0, -1)
+    out.code = a64_emit_ret(out.code)
+    out.code = a64_preview_patch_b_cond_raw(out.code, valid, out.code.len, A64_COND_LS)
+    out = a64_array_byte_source(out, A64_X1)
+    out.code = a64_emit_mov(out.code, A64_X10, A64_X2)
+    out.code = a64_emit_mov(out.code, A64_X12, A64_X2)
+    out = a64_record_open(out)
+    out.code = a64_emit_cmp_imm(out.code, A64_X0, 0)
+    out.code = a64_emit_b_cond(out.code, A64_COND_GE, 8)
+    out.code = a64_emit_ret(out.code)
+    out.code = a64_emit_mov(out.code, A64_X11, A64_X0)
+    out.code = a64_emit_sub_imm(out.code, A64_SP, A64_SP, 256)
+    let chunk = out.code.len
+    out.code = a64_emit_add_imm(out.code, A64_X13, A64_SP, 0)
+    out.code = a64_emit_movz(out.code, A64_X2, 0, 0)
+    let empty = out.code.len
+    out.code = a64_emit_cbz(out.code, A64_X10, 0)
+    let pack = out.code.len
+    out.code = a64_emit_ldrb(out.code, A64_X14, A64_X9, 0)
+    out.code = a64_emit_strb(out.code, A64_X14, A64_X13, 0)
+    out.code = a64_emit_add(out.code, A64_X9, A64_X9, A64_X15)
+    out.code = a64_emit_add_imm(out.code, A64_X13, A64_X13, 1)
+    out.code = a64_emit_add_imm(out.code, A64_X2, A64_X2, 1)
+    out.code = a64_emit_sub_imm(out.code, A64_X10, A64_X10, 1)
+    out.code = a64_emit_cbz(out.code, A64_X10, 12)
+    out.code = a64_emit_cmp_imm(out.code, A64_X2, 256)
+    out.code = a64_emit_b_cond(out.code, A64_COND_LT, pack-out.code.len)
+    out.code = a64_emit_mov(out.code, A64_X0, A64_X11)
+    out.code = a64_emit_add_imm(out.code, A64_X1, A64_SP, 0)
+    out.code = a64_emit_movz(out.code, A64_X8, 64, 0)
+    out.code = a64_emit_svc(out.code, 0)
+    out.code = a64_emit_cmp(out.code, A64_X0, A64_X2)
+    let failed = out.code.len
+    out.code = a64_emit_b_cond(out.code, A64_COND_NE, 0)
+    out.code = a64_emit_cbnz(out.code, A64_X10, chunk-out.code.len)
+    let finished = out.code.len
+    out.code = a64_emit_b(out.code, 0)
+    out.code = a64_preview_patch_b_cond_raw(out.code, failed, out.code.len, A64_COND_NE)
+    out.code = a64_emit_mov_imm64(out.code, A64_X12, -1)
+    out.code = a64_preview_patch_b(out.code, finished, out.code.len)
+    out.code = patch_u32_le(out.code, empty, 0xB4000000 | (((out.code.len - empty) / 4) << 5) | A64_X10)
+    out = a64_record_publish(out)
+    out.code = a64_emit_add_imm(out.code, A64_SP, A64_SP, 256)
+    out.code = a64_emit_mov(out.code, A64_X0, A64_X11)
+    out.code = a64_emit_movz(out.code, A64_X8, 57, 0)
+    out.code = a64_emit_svc(out.code, 0)
+    out.code = a64_emit_cbnz(out.code, A64_X0, 8)
+    out.code = a64_emit_mov(out.code, A64_X0, A64_X12)
+    out.code = a64_emit_ret(out.code)
+    out
+}
+
 fn a64_preview_emit_builtin_read_file(c: A64PreviewCompiler) -> A64PreviewCompiler with Mut, Panic, Div {
     var out = c
     let _ok = a64_gpu_ensure_rodata_strs()
@@ -21559,6 +21904,9 @@ fn a64_preview_emit_linux_builtin(c: A64PreviewCompiler, name: Name) -> (A64Prev
         out.code = a64_emit_ldp_post(out.code,A64_X19,A64_X20,A64_SP,16)
         out.code = a64_emit_ret(out.code)
         return (out,true)
+    }
+    if a64l_name_eq(name, "__sounio.record.write") {
+        return (a64_emit_record_write(out), true)
     }
     if a64l_name_eq(name, "file_size") {
         return (a64_preview_emit_builtin_file_size(out), true)
