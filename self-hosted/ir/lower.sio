@@ -51112,12 +51112,17 @@ impl Lowerer {
         let actual = lo.emit_runtime_call1(make_name("file_size"),path)
         lo = actual.0
         let size = actual.1
-        let width = lowerer_emit_i64_const_mut(&!lo,19)
         record_require(&!lo,size,BinaryOp::OpEq,capacity,invalid)
         let file = lo.emit_runtime_call1(make_name("read_file"),path)
         let len = file.0.emit_runtime_call1(make_name("str_len"),file.1)
         lo = len.0
         record_require(&!lo,len.1,BinaryOp::OpEq,size,invalid)
+        lo.lower_record_decode(file.1,size,words,prefix,invalid,discover)
+    }
+
+    fn lower_record_decode(self, buffer: i64, size: i64, words: i64, prefix: i64, invalid: i64, discover: bool) -> Lowerer with Mut, Panic, Div, IO, Alloc {
+        var lo = self
+        let width = lowerer_emit_i64_const_mut(&!lo,19)
         let zero = lowerer_emit_i64_const_mut(&!lo,0)
         let one = lowerer_emit_i64_const_mut(&!lo,1)
         let ascii = lowerer_emit_i64_const_mut(&!lo,48)
@@ -51136,7 +51141,7 @@ impl Lowerer {
         let stop = worker_binary(&!lo,pos,BinaryOp::OpAdd,width)
         lowerer_emit_mut(&!lo,ir_copy(val,zero))
         lowerer_emit_mut(&!lo,ir_label(inner))
-        let ch = lo.emit_runtime_call2(make_name("str_char_at"),file.1,pos)
+        let ch = lo.emit_runtime_call2(make_name("str_char_at"),buffer,pos)
         lo = ch.0
         let d = worker_binary(&!lo,ch.1,BinaryOp::OpSub,ascii)
         record_require(&!lo,d,BinaryOp::OpGe,zero,invalid)
@@ -51169,6 +51174,92 @@ impl Lowerer {
         lo
     }
 
+    fn lower_study_route(self, e: &Expr) -> (Lowerer,i64) with Mut, Panic, Div, Alloc, IO {
+        let bounds = evidence_route_bounds(e)
+        let source = self.fo_lower_nth_arg_value(&(*e).args,0)
+        var lo = source.0
+        if bounds.1 <= 0 { lowerer_mark_hard_error(&!lo) return (lo,0-1) }
+        let outside = lowerer_fresh_label_mut(&!lo)
+        let premise = lowerer_fresh_label_mut(&!lo)
+        let reject = lowerer_fresh_label_mut(&!lo)
+        let done = lowerer_fresh_label_mut(&!lo)
+        let result = lowerer_fresh_reg_mut(&!lo)
+        let reason = lowerer_fresh_reg_mut(&!lo)
+        let actual = lo.emit_runtime_call1(make_name("file_size"),source.1)
+        lo = actual.0
+        let size = actual.1
+        let zero = lowerer_emit_i64_const_mut(&!lo,0)
+        let cap = lowerer_emit_i64_const_mut(&!lo,bounds.1)
+        record_require(&!lo,size,BinaryOp::OpGt,zero,outside)
+        record_require(&!lo,size,BinaryOp::OpLe,cap,outside)
+        let file = lo.emit_runtime_call1(make_name("read_file"),source.1)
+        let len = file.0.emit_runtime_call1(make_name("str_len"),file.1)
+        lo = len.0
+        record_require(&!lo,len.1,BinaryOp::OpEq,size,outside)
+        var fallback = ir_empty_name()
+        var cur = (*e).args
+        var i: i64 = 0
+        while true {
+            match cur {
+                Some(a) => {
+                    let family = (*a).label
+                    if i == 1 { fallback = (*a).head.name }
+                    if i >= 2 {
+                        if name_eq_lit(family,"ceiling") { break }
+                        let k = spec_seal_family(family)
+                        var rule = empty_evidence_rule()
+                        let dest = evidence_program(&!rule,k)
+                        var shape = EvidenceShape { signed_record: false, minimum: 0, tag: k, width: rule.arity, limit: bounds.0, rule: rule, result: dest }
+                        let next_arm = lowerer_fresh_label_mut(&!lo)
+                        let header = record_header(&!lo,&shape,family)
+                        let prefix = header.1
+                        let words = header.0
+                        let count = lowerer_emit_i64_const_mut(&!lo,19*(prefix+shape.width+2))
+                        record_require(&!lo,size,BinaryOp::OpEq,count,next_arm)
+                        lo = lo.lower_record_decode(file.1,size,words,prefix,next_arm,true)
+                        // From this point the family and local program match.
+                        // A rejected calculation must not fall through to another arm.
+                        let id = ev_get(&!lo,words,2)
+                        record_require(&!lo,id,BinaryOp::OpGt,zero,outside)
+                        var j: i64 = 0
+                        while j < shape.width {
+                            shape.rule.base[j as usize] = ev_get(&!lo,words,prefix+j)
+                            j = j+1
+                        }
+                        let value = model_result_reg(&!lo,shape,premise,outside)
+                        let claimed = record_signed_input(&!lo,words,prefix+shape.width,outside)
+                        record_require(&!lo,value,BinaryOp::OpEq,claimed,outside)
+                        let packet = lowerer_fresh_reg_mut(&!lo)
+                        lowerer_emit_mut(&!lo,ir_alloc_array(packet,16,2))
+                        ev_set(&!lo,packet,0,id)
+                        ev_set(&!lo,packet,1,value)
+                        let call = lo.emit_runtime_call2((*a).head.name,id,packet)
+                        lo = call.0
+                        lowerer_emit_mut(&!lo,ir_copy(result,call.1))
+                        lowerer_emit_mut(&!lo,ir_jump(done))
+                        lowerer_emit_mut(&!lo,ir_label(next_arm))
+                    }
+                    i = i+1
+                    cur = (*a).tail
+                }
+                None => break
+            }
+        }
+        lowerer_emit_mut(&!lo,ir_label(outside))
+        let one = lowerer_emit_i64_const_mut(&!lo,1)
+        lowerer_emit_mut(&!lo,ir_copy(reason,one))
+        lowerer_emit_mut(&!lo,ir_jump(reject))
+        lowerer_emit_mut(&!lo,ir_label(premise))
+        let two = lowerer_emit_i64_const_mut(&!lo,2)
+        lowerer_emit_mut(&!lo,ir_copy(reason,two))
+        lowerer_emit_mut(&!lo,ir_label(reject))
+        let bad = lo.emit_runtime_call1(fallback,reason)
+        lo = bad.0
+        lowerer_emit_mut(&!lo,ir_copy(result,bad.1))
+        lowerer_emit_mut(&!lo,ir_label(done))
+        (lo,result)
+    }
+
     fn lower_model_call(self, e: &Expr, op: i64) -> (Lowerer,i64) with Mut, Panic, Div, Alloc, IO {
         var lo = self
         if op >= 313 && op <= 316 { return lo.lower_parallel_evidence(e,op != 314,op) }
@@ -51176,11 +51267,12 @@ impl Lowerer {
         let dynamic = evidence_runtime_study(op)
         let record = evidence_writes_record(op)
         let replay = evidence_reads_record(op)
-        if (record || replay) && !LOWER_X86_LINUX && !LOWER_ARM64_LINUX {
+        if (record || replay || op == 345) && !LOWER_X86_LINUX && !LOWER_ARM64_LINUX {
             print("error: evidence records require Linux on x86-64 or AArch64\n")
             lowerer_mark_hard_error(&!lo)
             return (lo,0-1)
         }
+        if op == 345 { return lo.lower_study_route(e) }
         if op != 298 && op != 307 && op != 308 && !record && !replay && !dynamic {
             let packet = lo.fo_lower_nth_arg_value(&(*e).args,0)
             lo = packet.0
