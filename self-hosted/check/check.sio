@@ -3544,7 +3544,7 @@ fn checker_lower_named_type_with_args_mut(c: *mut Checker, path: AstPath, type_a
     }
     if name_eq_lit(name,"FiniteEvidence") || name_eq_lit(name,"EvidencePayload") ||
        name_eq_lit(name,"DomainFailure") || name_eq_lit(name,"PremiseFailure") ||
-       name_eq_lit(name,"EvidenceAttempt") || name_eq_lit(name,"EvidenceFailure") {
+       name_eq_lit(name,"EvidenceChoice") || name_eq_lit(name,"EvidenceAttempt") || name_eq_lit(name,"EvidenceFailure") {
         return checker_evidence_annotation(c,name,type_args,span)
     }
     // Mirror the owned type-lowering spine: preserve the observation wrapper
@@ -6709,7 +6709,7 @@ fn checker_const_int_bind_unknown_inplace(c: *mut Checker, name: Name) with Mut,
 // Nonnegative indices are structure owners. -1 means no owner. Enum
 // indices are encoded as -2-index to keep the two tables disjoint.
 fn checker_owned_mode(structs: *mut StructTable, enums: *mut EnumTable, sigs: *mut FnSigTable, ty: TypeEntry, owner_idx: i64) -> i64 with Mut, Panic, Div {
-    if ty.kind == TypeKind::TyEvidenceAttempt || ty.kind == TypeKind::TyEvidenceFailure { return 2 }
+    if ty.kind == TypeKind::TyEvidenceChoice || ty.kind == TypeKind::TyEvidenceAttempt || ty.kind == TypeKind::TyEvidenceFailure { return 2 }
     if ty.kind == TypeKind::TyNamed {
         if owner_idx >= 0 {
             let owner = (*structs).entries[owner_idx as usize]
@@ -12168,7 +12168,7 @@ fn checker_check_stmts_inplace(c: *mut Checker, opt: Option<Box<StmtList> >) -> 
                     checker_report_transfer(c, (*list).head.span, code)
                 }
                 if !is_tail_expr && (*list).head.kind == StmtKind::StmtExpr {
-                    if last_ty.kind == TypeKind::TyEvidenceAttempt || last_ty.kind == TypeKind::TyEvidenceFailure {
+                    if last_ty.kind == TypeKind::TyEvidenceChoice || last_ty.kind == TypeKind::TyEvidenceAttempt || last_ty.kind == TypeKind::TyEvidenceFailure {
                         checker_report_error_at_inplace(c,(*list).head.span,470,0,0,0)
                     }
                     epi42_check_discarded_stmt_expr_inplace(c, (*list).head)
@@ -17109,7 +17109,7 @@ fn checker_check_match_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
     var paths = before
     let owner = call_ref_inner_or_self(scrut_ty)
     let record = owner.kind == TypeKind::TyNamed && struct_table_find((*c).structs, owner.name) >= 0
-    let opaque_evidence = owner.kind == TypeKind::TyEvidenceAttempt || owner.kind == TypeKind::TyEvidenceFailure
+    let opaque_evidence = owner.kind == TypeKind::TyEvidenceChoice || owner.kind == TypeKind::TyEvidenceAttempt || owner.kind == TypeKind::TyEvidenceFailure
     if (record || opaque_evidence) && !checker_product_covered(e.arms) {
         // The implicit miss edge preserves every live outer obligation.
         paths = rewind
@@ -31058,6 +31058,10 @@ fn checker_evidence_annotation(c: *mut Checker, base: Name, args: Option<Box<Typ
                 if arg.kind != TypeExprKind::TypeNamed || arg.path.seg_count != 1 { break }
                 match arg.type_args { Some(_) => break, None => {} }
                 let name = checker_copy_string_list_to_name(arg.path.segments)
+                if name_eq_lit(base,"EvidenceChoice") {
+                    if !name_eq_lit(name,"RuntimeStudy") { break }
+                    match (*a).tail { Some(_) => break, None => return ty_evidence_packet(TypeKind::TyEvidenceChoice,1) }
+                }
                 if pos == 0 {
                     k = evidence_named_family(name)
                     if spec_metric_name(k).len == 0 { break }
@@ -31096,6 +31100,91 @@ fn checker_evidence_annotation(c: *mut Checker, base: Name, args: Option<Box<Typ
         }
     }
     checker_report_error_at_inplace(c,span,466,0,0,0)
+    ty_error()
+}
+
+fn open_study_seen(seen: Option<Box<TypeEntryList>>, tag: i64) -> bool with Mut, Panic, Div {
+    var cur = seen
+    while true {
+        match cur {
+            Some(a) => {
+                if (*a).head.array_size == tag { return true }
+                cur = (*a).tail
+            }
+            None => break
+        }
+    }
+    false
+}
+
+fn checker_dispatch_study(c: *mut Checker, e: &Expr) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
+    match (*e).type_args { Some(_) => return ty_error(), None => {} }
+    var cur = (*e).args
+    var remaining = expr_list_handle_count(expr_list_handle(cur))
+    if remaining < 2 || remaining%2 != 0 { return ty_error() }
+    match cur {
+        Some(a) => {
+            if (*a).label.len != 0 { return ty_error() }
+            let cap = checker_check_expr_inplace(c,(*a).head)
+            if cap.kind != TypeKind::TyEvidenceChoice || cap.array_size != 1 { return ty_error() }
+        }
+        None => return ty_error()
+    }
+    var seen: Option<Box<TypeEntryList> > = None
+    while remaining >= 2 {
+        var tag:i64 = 0
+        if remaining > 2 {
+            let family = open_study_family(cur)
+            tag = runtime_study_tag(family)
+            if tag == 0 || spec_metric_name(family).len == 0 || open_study_seen(seen,tag) { return ty_error() }
+            match cur { Some(prev) => { cur = (*prev).tail }, None => return ty_error() }
+            if family > 96 {
+                match cur {
+                    Some(sel) => { if evidence_receiver(c,(*sel).head.name) < 0 { return ty_error() } }
+                    None => return ty_error()
+                }
+            }
+        }
+        match cur { Some(prev) => { cur = (*prev).tail }, None => return ty_error() }
+        match cur {
+            Some(a) => {
+                if (*a).label.len != 0 || (*a).head.kind != ExprKind::ExprIdent { return ty_error() }
+                match (*a).head.type_args { Some(_) => return ty_error(), None => {} }
+                let n = (*a).head.name
+                let idx = evidence_receiver(c,n)
+                if idx < 0 { return ty_error() }
+                let sig = fn_sig_table_get((*c).fn_sigs,idx)
+                if sig.return_type.kind != TypeKind::TyI64 { return ty_error() }
+                if tag == 0 {
+                    if sig.param_count != 3 { return ty_error() }
+                    var params = sig.params
+                    while true {
+                        match params {
+                            Some(p) => {
+                                if (*p).head.ty.kind != TypeKind::TyI64 { return ty_error() }
+                                params = (*p).tail
+                            }
+                            None => break
+                        }
+                    }
+                } else {
+                    if sig.param_count != 1 { return ty_error() }
+                    match sig.params {
+                        Some(p) => {
+                            let arg = (*p).head.ty
+                            if arg.kind != TypeKind::TyEvidenceAttempt || arg.array_size != tag { return ty_error() }
+                            seen = Some(Box::new(TypeEntryList { head: arg, tail: seen }))
+                        }
+                        None => return ty_error()
+                    }
+                }
+                checker_check_callee_effects_named_inplace(c,(*e).span,sig.effects,sig.effect_count,n)
+                if tag == 0 { return sig.return_type }
+            }
+            None => return ty_error()
+        }
+        remaining = remaining-2
+    }
     ty_error()
 }
 
@@ -31213,6 +31302,11 @@ fn checker_evidence_call(c: *mut Checker, e: &Expr, op: i64) -> TypeEntry with M
         checker_report_error_at_inplace(c,(*e).span,468,0,0,0)
         return ty_error()
     }
+    if op == 358 {
+        let result = checker_dispatch_study(c,e)
+        if result.kind == TypeKind::TyError { checker_report_error_at_inplace(c,(*e).span,471,0,0,0) }
+        return result
+    }
     if op == 345 { return checker_study_route(c,e) }
     if op == 298 || op == 307 || op == 308 || evidence_runtime_study(op) || evidence_reads_record(op) || evidence_writes_record(op) {
         let family = evidence_record_family(e,op == 344)
@@ -31279,6 +31373,7 @@ fn checker_evidence_call(c: *mut Checker, e: &Expr, op: i64) -> TypeEntry with M
             }
         }
         if shape.tag > 0 && i == arity {
+            if op == 357 { return ty_evidence_packet(TypeKind::TyEvidenceChoice,1) }
             let kind = if op == 308 || op == 319 || dynamic { TypeKind::TyEvidenceAttempt } else { TypeKind::TyFiniteWitness }
             return ty_evidence_packet(kind,shape.tag)
         }
@@ -33705,7 +33800,7 @@ fn checker_evidence_cast_side(structs: *mut StructTable, enums: *mut EnumTable, 
 
 fn checker_evidence_leaf(k: TypeKind) -> bool {
     k == TypeKind::TyEvidenceClock || k == TypeKind::TyFiniteWitness || k == TypeKind::TyEvidencePayload ||
-    k == TypeKind::TyEvidenceAttempt || k == TypeKind::TyEvidenceFailure ||
+    k == TypeKind::TyEvidenceChoice || k == TypeKind::TyEvidenceAttempt || k == TypeKind::TyEvidenceFailure ||
     k == TypeKind::TyDomainFailure || k == TypeKind::TyPremiseFailure
 }
 
@@ -34192,7 +34287,7 @@ fn checker_bind_pattern_inplace(c: *mut Checker, pat: Pattern, scrut_ty: TypeEnt
     // Binding it transfers the obligation. Testing its bits cannot do so.
     let subject = call_ref_inner_or_self(scrut_ty)
     if pat.kind != PatternKind::PatBinding && pat.kind != PatternKind::PatWildcard {
-        let opaque_evidence = subject.kind == TypeKind::TyEvidenceAttempt || subject.kind == TypeKind::TyEvidenceFailure
+        let opaque_evidence = subject.kind == TypeKind::TyEvidenceChoice || subject.kind == TypeKind::TyEvidenceAttempt || subject.kind == TypeKind::TyEvidenceFailure
         let product = subject.kind == TypeKind::TyNamed && struct_table_find((*c).structs,subject.name) >= 0
         if opaque_evidence || (product && checker_is_linear_type_inplace(c,subject) && pat.kind != PatternKind::PatStruct) {
             checker_report_error_at_inplace(c,pat.span,478,0,0,0)
@@ -37404,6 +37499,7 @@ fn print_type_name(ty: TypeEntry) with IO, Mut, Panic, Div, Alloc {
         TypeKind::TyDomainFailure => print("DomainFailure")
         TypeKind::TyPremiseFailure => print("PremiseFailure")
         TypeKind::TyEvidenceClock => print("EvidenceClock")
+        TypeKind::TyEvidenceChoice => print("EvidenceChoice<RuntimeStudy>")
         TypeKind::TyEvidenceAttempt => print("EvidenceAttempt")
         TypeKind::TyEvidenceFailure => print("EvidenceFailure")
         TypeKind::TyFiniteWitness => print("FiniteEvidence")
