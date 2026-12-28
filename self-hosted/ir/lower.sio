@@ -14085,6 +14085,8 @@ fn worker_arm64_number(op: i64) -> i64 {
     if op == 0 { return 63 }    // read
     if op == 1 { return 64 }    // write
     if op == 3 { return 57 }    // close
+    if op == 11 { return 215 } // munmap
+    if op == 257 { return 56 } // openat
     if op == 7 { return 73 }    // ppoll, timespec supplied by worker_poll
     if op == 35 { return 101 }  // nanosleep
     if op == 57 { return 220 }  // clone
@@ -51993,6 +51995,176 @@ impl Lowerer {
     // External clock frames use the darwin-map SS UU BBBB N Q VVV EEE
     // grammar. The ordinal is checked digit by digit against the next
     // expected ordinal, never accumulated from untrusted decimal input.
+    // SC1 is a single little-endian stream of 64-bit words:
+    // magic, stream ID, ordinal, then one tick per successful observation.
+    // Restore into a private staging map. Never install a partial prefix.
+    fn lower_clock_checkpoint(self, e: &Expr, op: i64) -> (Lowerer,i64) with Mut, Panic, Div, Alloc, IO {
+        let first = self.fo_lower_nth_arg_value(&(*e).args,0)
+        var lo = first.0
+        var stream = first.1
+        var count = first.1
+        if op != 356 {
+            let id = lo.fo_lower_nth_arg_value(&(*e).args,1)
+            let n = id.0.fo_lower_nth_arg_value(&(*e).args,2)
+            lo = n.0
+            stream = id.1
+            count = n.1
+        }
+        let result = lowerer_fresh_reg_mut(&!lo)
+        let done = lowerer_fresh_label_mut(&!lo)
+        let zero = lowerer_emit_i64_const_mut(&!lo,0)
+        let one = lowerer_emit_i64_const_mut(&!lo,1)
+        let eight = lowerer_emit_i64_const_mut(&!lo,8)
+        let tick_name = make_name("__sounio.clock.tick")
+        let order_name = make_name("__sounio.clock.order")
+        let history_name = make_name("__sounio.clock.history")
+        let tick_slot = evidence_clock_slot(&!lo,tick_name)
+        let order_slot = evidence_clock_slot(&!lo,order_name)
+        let history_slot = evidence_clock_slot(&!lo,history_name)
+        let tick = lowerer_fresh_reg_mut(&!lo)
+        let prior = lowerer_fresh_reg_mut(&!lo)
+        let old = lowerer_fresh_reg_mut(&!lo)
+        lowerer_emit_mut(&!lo,ir_load_global(tick,tick_slot,tick_name))
+        lowerer_emit_mut(&!lo,ir_load_global(prior,order_slot,order_name))
+        lowerer_emit_mut(&!lo,ir_load_global(old,history_slot,history_name))
+        lowerer_emit_mut(&!lo,ir_copy(result,tick))
+        record_require(&!lo,tick,BinaryOp::OpGe,zero,done)
+        let invalid = lowerer_emit_i64_const_mut(&!lo,0-24)
+        lowerer_emit_mut(&!lo,ir_copy(result,invalid))
+        record_require(&!lo,count,BinaryOp::OpGt,zero,done)
+        if op == 356 {
+            record_require(&!lo,count,BinaryOp::OpLe,prior,done)
+            let index = worker_binary(&!lo,count,BinaryOp::OpSub,one)
+            let disp = worker_binary(&!lo,index,BinaryOp::OpMul,eight)
+            let addr = worker_binary(&!lo,old,BinaryOp::OpAdd,disp)
+            lowerer_emit_mut(&!lo,ir_unaryop(result,UnaryOp::OpDeref,addr))
+            lowerer_emit_mut(&!lo,ir_label(done))
+            return (lo,result)
+        }
+        let restore = op == 355
+        let stream_name = make_name("__sounio.clock.stream")
+        let stream_slot = evidence_clock_slot(&!lo,stream_name)
+        let pinned = lowerer_fresh_reg_mut(&!lo)
+        lowerer_emit_mut(&!lo,ir_load_global(pinned,stream_slot,stream_name))
+        record_require(&!lo,stream,BinaryOp::OpGt,zero,done)
+        let unbound = worker_binary(&!lo,pinned,BinaryOp::OpEq,zero)
+        let compatible = lowerer_fresh_label_mut(&!lo)
+        lowerer_emit_mut(&!lo,ir_branch_true(unbound,compatible))
+        record_require(&!lo,pinned,BinaryOp::OpEq,stream,done)
+        lowerer_emit_mut(&!lo,ir_label(compatible))
+        let relation = if restore { BinaryOp::OpGe } else { BinaryOp::OpEq }
+        record_require(&!lo,count,relation,prior,done)
+        let limit = lowerer_emit_i64_const_mut(&!lo,1152921504606846971)
+        record_require(&!lo,count,BinaryOp::OpLe,limit,done)
+        let header = lowerer_emit_i64_const_mut(&!lo,24)
+        let payload = worker_binary(&!lo,count,BinaryOp::OpMul,eight)
+        let size = worker_binary(&!lo,payload,BinaryOp::OpAdd,header)
+        let capacity = worker_binary(&!lo,size,BinaryOp::OpAdd,eight)
+        if restore {
+            let actual = lo.emit_runtime_call1(make_name("file_size"),first.1)
+            lo = actual.0
+            record_require(&!lo,actual.1,BinaryOp::OpEq,size,done)
+        }
+        let alloc_error = lowerer_emit_i64_const_mut(&!lo,0-23)
+        lowerer_emit_mut(&!lo,ir_copy(result,alloc_error))
+        let buf = clock_mapping(&!lo,false,zero,zero,capacity,zero)
+        record_require(&!lo,buf,BinaryOp::OpGt,zero,done)
+        let release = lowerer_fresh_label_mut(&!lo)
+        let io_error = lowerer_emit_i64_const_mut(&!lo,0-25)
+        lowerer_emit_mut(&!lo,ir_copy(result,io_error))
+        let cwd = lowerer_emit_i64_const_mut(&!lo,0-100)
+        if restore {
+            let flags = lowerer_emit_i64_const_mut(&!lo,0xA0800)
+            let fd = worker_syscall(&!lo,257,cwd,first.1,flags,zero)
+            record_require(&!lo,fd,BinaryOp::OpGe,zero,release)
+            let got = worker_syscall(&!lo,0,fd,buf,capacity,zero)
+            let closed = worker_syscall(&!lo,3,fd,zero,zero,zero)
+            record_require(&!lo,closed,BinaryOp::OpEq,zero,release)
+            record_require(&!lo,got,BinaryOp::OpEq,size,release)
+            lowerer_emit_mut(&!lo,ir_copy(result,invalid))
+        }
+        let magic = lowerer_emit_i64_const_mut(&!lo,0x314353)
+        var field: i64 = 0
+        while field < 3 {
+            let want = if field == 0 { magic } else if field == 1 { stream } else { count }
+            let offset = lowerer_emit_i64_const_mut(&!lo,field*8)
+            let addr = worker_binary(&!lo,buf,BinaryOp::OpAdd,offset)
+            if restore {
+                let actual = lowerer_fresh_reg_mut(&!lo)
+                lowerer_emit_mut(&!lo,ir_unaryop(actual,UnaryOp::OpDeref,addr))
+                record_require(&!lo,actual,BinaryOp::OpEq,want,release)
+            } else {
+                lowerer_emit_mut(&!lo,ir_store_ptr(addr,want))
+            }
+            field = field+1
+        }
+        let index = lowerer_fresh_reg_mut(&!lo)
+        let last = lowerer_fresh_reg_mut(&!lo)
+        let max_tick = lowerer_emit_i64_const_mut(&!lo,999999)
+        let loop_head = lowerer_fresh_label_mut(&!lo)
+        lowerer_emit_mut(&!lo,ir_copy(index,zero))
+        lowerer_emit_mut(&!lo,ir_copy(last,zero))
+        lowerer_emit_mut(&!lo,ir_label(loop_head))
+        let disp = worker_binary(&!lo,index,BinaryOp::OpMul,eight)
+        let original = worker_binary(&!lo,old,BinaryOp::OpAdd,disp)
+        let dst = worker_binary(&!lo,buf,BinaryOp::OpAdd,disp)
+        let wire = worker_binary(&!lo,dst,BinaryOp::OpAdd,header)
+        if restore {
+            let value = lowerer_fresh_reg_mut(&!lo)
+            lowerer_emit_mut(&!lo,ir_unaryop(value,UnaryOp::OpDeref,wire))
+            record_require(&!lo,value,BinaryOp::OpGe,last,release)
+            record_require(&!lo,value,BinaryOp::OpLe,max_tick,release)
+            let fresh = worker_binary(&!lo,index,BinaryOp::OpGe,prior)
+            let accepted = lowerer_fresh_label_mut(&!lo)
+            lowerer_emit_mut(&!lo,ir_branch_true(fresh,accepted))
+            let observed = lowerer_fresh_reg_mut(&!lo)
+            lowerer_emit_mut(&!lo,ir_unaryop(observed,UnaryOp::OpDeref,original))
+            record_require(&!lo,observed,BinaryOp::OpEq,value,release)
+            lowerer_emit_mut(&!lo,ir_label(accepted))
+            lowerer_emit_mut(&!lo,ir_store_ptr(dst,value))
+            lowerer_emit_mut(&!lo,ir_copy(last,value))
+        } else {
+            lowerer_emit_mut(&!lo,ir_unaryop(last,UnaryOp::OpDeref,original))
+            lowerer_emit_mut(&!lo,ir_store_ptr(wire,last))
+        }
+        lowerer_emit_mut(&!lo,ir_binop(index,index,BinaryOp::OpAdd,one))
+        let more = worker_binary(&!lo,index,BinaryOp::OpLt,count)
+        lowerer_emit_mut(&!lo,ir_branch_true(more,loop_head))
+        if restore {
+            let cap_name = make_name("__sounio.clock.capacity")
+            let cap_slot = evidence_clock_slot(&!lo,cap_name)
+            let empty = worker_binary(&!lo,prior,BinaryOp::OpEq,zero)
+            let install = lowerer_fresh_label_mut(&!lo)
+            lowerer_emit_mut(&!lo,ir_branch_true(empty,install))
+            let old_cap = lowerer_fresh_reg_mut(&!lo)
+            lowerer_emit_mut(&!lo,ir_load_global(old_cap,cap_slot,cap_name))
+            let old_size = worker_binary(&!lo,old_cap,BinaryOp::OpMul,eight)
+            let dropped = worker_syscall(&!lo,11,old,old_size,zero,zero)
+            record_require(&!lo,dropped,BinaryOp::OpEq,zero,release)
+            lowerer_emit_mut(&!lo,ir_label(install))
+            let new_cap = worker_binary(&!lo,capacity,BinaryOp::OpDiv,eight)
+            lowerer_emit_mut(&!lo,ir_store_global_nonref_scalar(buf,history_slot,history_name))
+            lowerer_emit_mut(&!lo,ir_store_global_nonref_scalar(new_cap,cap_slot,cap_name))
+            lowerer_emit_mut(&!lo,ir_store_global_nonref_scalar(count,order_slot,order_name))
+            lowerer_emit_mut(&!lo,ir_store_global_nonref_scalar(last,tick_slot,tick_name))
+        } else {
+            let name = make_name("__sounio.clock.write")
+            let id = lowerer_find_or_add_fn_id_mut(&!lo,name)
+            let sizes = ir_reg_list_cons(size,Some(Box::new(ir_reg_list_single(cwd))))
+            let args = ir_reg_list_cons(first.1,Some(Box::new(ir_reg_list_cons(buf,Some(Box::new(sizes))))))
+            let wrote = lowerer_fresh_reg_mut(&!lo)
+            lowerer_emit_mut(&!lo,ir_call(wrote,id,name,Some(Box::new(args)),4))
+            record_require(&!lo,wrote,BinaryOp::OpEq,size,release)
+        }
+        lowerer_emit_mut(&!lo,ir_store_global_nonref_scalar(stream,stream_slot,stream_name))
+        lowerer_emit_mut(&!lo,ir_copy(result,last))
+        if restore { lowerer_emit_mut(&!lo,ir_jump(done)) }
+        lowerer_emit_mut(&!lo,ir_label(release))
+        let freed = worker_syscall(&!lo,11,buf,capacity,zero,zero)
+        lowerer_emit_mut(&!lo,ir_label(done))
+        (lo,result)
+    }
+
     fn lower_clock_call(self, e: &Expr, op: i64) -> (Lowerer,i64) with Mut, Panic, Div, Alloc, IO {
         let arg = self.fo_lower_nth_arg_value(&(*e).args,0)
         var lo = arg.0
@@ -52122,11 +52294,12 @@ impl Lowerer {
         let dynamic = evidence_runtime_study(op)
         let record = evidence_writes_record(op)
         let replay = evidence_reads_record(op)
-        if (record || replay || op == 345 || op == 351) && !LOWER_X86_LINUX && !LOWER_ARM64_LINUX {
+        if (record || replay || op == 345 || op == 351 || (op >= 354 && op <= 356)) && !LOWER_X86_LINUX && !LOWER_ARM64_LINUX {
             print("error: evidence records require Linux on x86-64 or AArch64\n")
             lowerer_mark_hard_error(&!lo)
             return (lo,0-1)
         }
+        if op >= 354 && op <= 356 { return lo.lower_clock_checkpoint(e,op) }
         if op >= 351 && op <= 353 { return lo.lower_clock_call(e,op) }
         if op == 345 { return lo.lower_study_route(e) }
         if op != 298 && op != 307 && op != 308 && !record && !replay && !dynamic {
