@@ -215,6 +215,43 @@ escaping closure environments. An indirect callee cannot borrow the
 forwarding proof of a previous function held in a mutable variable.
 The name comparison alone does not establish cross-module declaration identity.
 
+## Calling a forwarder through a local name
+
+[calleealias.sio](calleealias.sio) passes a callback that consumes a
+captured resource to a local alias of the forwarding declaration.
+
+```sio
+let relay = invoke
+print_int(relay(callback, 3, 7))
+```
+
+The result is 79. The checker resolves the initializer before binding
+the new name. A bare reference to a verified declaration or another
+immutable alias carries the forwarding guarantee. An explicit compatible
+function type annotation is permitted. A function parameter, variable
+or computed choice of callees cannot supply the guarantee. The checker
+uses the nearest lexical binding and verifies captured observations after
+checking the remaining arguments. Reusing a transferred callback or
+moving the field it observes fails with E039.
+
+IR lowering records the property in each local slot and clears it when
+the slot is reused. A call through a proven alias uses the same captured
+environment as a call through the original forwarder. For other targets,
+ordinary callbacks use the actual function value. This distinction is
+exercised by a parameter named like a global forwarder whose actual
+target calls the callback twice.
+
+[LinearCalleeAlias.lean](../../../formal/LinearCalleeAlias.lean) models
+a binding with a runtime target and an optional witness of its identity.
+Under a sound initial environment, arbitrary sequences of immutable
+copies and mutable writes preserve the validity of every retained
+witness. This result assumes the original forwarding declarations are
+correct. The compiler stores a forwarding flag and resolves the function
+through its lexical binding. The Lean model does not verify the parser,
+the actual scope stack or generated machine code. The alias gate above
+compares 24 generated programs with Lean and checks 13 additional cases
+including typed aliases, shadowing, reassignment and field transfers.
+
 ## Observations captured by a closure
 
 A temporary loan inside a closure body can end before the closure is called.
@@ -501,7 +538,7 @@ forwarding and arity for arbitrary lists. The finite comparisons check the
 AST recognizer, both IR scans and the decision for a captured owner.
 
 Both language commands require a rebuilt compiler to validate the revision.
-Each executes 75 valid programs (native or AArch64 under QEMU)
+Each executes 76 valid programs (native or AArch64 under QEMU)
 and requires the expected diagnostic (E002, E003, E008, E009, E038, E039, E040, E047, E268 or E280) and no
 executable for 94 negative programs. The consuming guard requires E039 and
 may also leave a strict slot unconsumed (E040). The gate reports all cases.
