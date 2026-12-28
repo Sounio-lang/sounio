@@ -1669,10 +1669,51 @@ pub fn ast_invokes_callback_once(params: Option<Box<ParamList>>, stmts: Option<B
     ast_once_scope(stmts, callback, empty_name(), true) == arity
 }
 
+pub fn ast_once_temp(n: Name) -> bool {
+    n.len > 4 && n.buf[0] == 36 as i8 && n.buf[1] == 116 as i8
+        && n.buf[2] == 117 as i8 && n.buf[3] == 112 as i8
+}
+
+// The parser lowers a tuple pattern into one temporary followed by one
+// projection per binding. Nested splits interleave their own projections.
+// Check selectors in parser order for this owner alone. Checking only
+// the number of uses would admit a repeated field and a missing sibling.
+pub fn ast_once_split(temp: Name, width: i64, tail: Option<Box<StmtList>>) -> bool with Mut, Panic, Div {
+    if width <= 0 || !ast_once_temp(temp) { return false }
+    var next: i64 = 0
+    var cur = tail
+    while true {
+        match cur {
+            None => break,
+            Some(node) => {
+                if (*node).head.kind != StmtKind::StmtLet { break }
+                match (*node).head.expr {
+                    None => break,
+                    Some(field) => {
+                        if (*field).kind != ExprKind::ExprFieldAccess { break }
+                        match (*field).left {
+                            None => return false,
+                            Some(owner) => {
+                                if (*owner).kind != ExprKind::ExprIdent || !ast_once_temp((*owner).name) { break }
+                                if name_eq((*owner).name, temp) {
+                                    if next >= width || ast_tuple_index((*field).name) != next { return false }
+                                    next = next + 1
+                                }
+                            }
+                        }
+                    }
+                }
+                cur = (*node).tail
+            }
+        }
+    }
+    next == width
+}
+
 // An initializer sees only the preceding names. A local must occur once
 // in its suffix on every path. Only the total query starts suffix checks,
 // so long chains do not recursively enumerate substitutions. Subtract the
-// one internal use per local to recover the number of external reads.
+// internal uses of each local (one per component for split temporaries).
 pub fn ast_once_scope(stmts: Option<Box<StmtList>>, first: Name, query: Name, outer: bool) -> i64 with Mut, Panic, Div {
     var callback = first
     var cur = stmts
@@ -1699,8 +1740,16 @@ pub fn ast_once_scope(stmts: Option<Box<StmtList>>, first: Name, query: Name, ou
                     }
                     Some(_) => {
                         if (*stmt).kind != StmtKind::StmtLet { return -1 }
-                        match (*stmt).target { Some(_) => return -1, None => {} }
                         let local = (*stmt).name
+                        var required: i64 = 1
+                        match (*stmt).target {
+                            None => { if ast_once_temp(local) { return -1 } }
+                            Some(marker) => {
+                                if (*marker).kind != ExprKind::ExprIntLit { return -1 }
+                                required = (*marker).int_val
+                                if query.len == 0 && !ast_once_split(local, required, (*node).tail) { return -1 }
+                            }
+                        }
                         if local.len == 0 || name_eq(local, query) || name_eq(local, callback) { return -1 }
                         match (*stmt).expr {
                             None => return -1,
@@ -1719,8 +1768,8 @@ pub fn ast_once_scope(stmts: Option<Box<StmtList>>, first: Name, query: Name, ou
                         }
                         cur = (*node).tail
                         if query.len == 0 {
-                            if ast_once_scope(cur, callback, local, outer) != 1 { return -1 }
-                            internal = internal + 1
+                            if ast_once_scope(cur, callback, local, outer) != required { return -1 }
+                            internal = internal + required
                         }
                     }
                 }
@@ -1752,15 +1801,27 @@ pub fn ast_once_uses(e: &Expr, callback: Name, query: Name) -> i64 with Mut, Pan
         return 0
     }
     if (*e).kind == ExprKind::ExprIntLit || (*e).kind == ExprKind::ExprFloatLit || (*e).kind == ExprKind::ExprBoolTrue || (*e).kind == ExprKind::ExprBoolFalse { return 0 }
-    if (*e).kind == ExprKind::ExprCall {
+    if (*e).kind == ExprKind::ExprFieldAccess {
         match (*e).left {
             None => return -1,
-            Some(f) => {
-                if (*f).kind != ExprKind::ExprIdent || !name_eq((*f).name, callback) { return -1 }
+            Some(owner) => {
+                if (*owner).kind != ExprKind::ExprIdent || !ast_once_temp((*owner).name) { return -1 }
+                if ast_tuple_index((*e).name) < 0 { return -1 }
+                return ast_once_uses(&(*owner), callback, query)
             }
         }
+    }
+    if (*e).kind == ExprKind::ExprCall || (*e).kind == ExprKind::ExprTupleLit {
         var uses: i64 = 0
-        if query.len == 0 || name_eq(callback, query) { uses = 1 }
+        if (*e).kind == ExprKind::ExprCall {
+            match (*e).left {
+                None => return -1,
+                Some(f) => {
+                    if (*f).kind != ExprKind::ExprIdent || !name_eq((*f).name, callback) { return -1 }
+                }
+            }
+            if query.len == 0 || name_eq(callback, query) { uses = 1 }
+        }
         var args = (*e).args
         while true {
             match args {
