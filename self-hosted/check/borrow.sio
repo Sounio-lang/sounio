@@ -603,3 +603,41 @@ pub fn borrow_release_exclusive_borrows_mut(env: &!BorrowEnv) with Mut, Panic, D
         i = i + 1
     }
 }
+
+// Index by lexical slot, including consumed slots. A refill must preserve
+// availability on every back edge and every exit with a zero-trip peer.
+pub struct LoopLinearEntry {
+    pub available: [bool; 128],
+    pub count: i64,
+}
+
+pub fn borrow_loop_entry(env: &BorrowEnv) -> LoopLinearEntry with Mut, Panic, Div {
+    var state = LoopLinearEntry { available: [false; 128], count: env.count }
+    var i: i64 = 0
+    while i < state.count {
+        let entry = env.entries[i]
+        state.available[i] = entry.is_linear && !entry.consumed
+        i = i + 1
+    }
+    state
+}
+
+// A value-producing loop has no zero-trip exit. Its break payload may
+// consume an outer value. Locals still have to be discharged after the
+// payload is checked, before the jump discards their scopes.
+pub fn borrow_loop_edge(env: &BorrowEnv, state: &LoopLinearEntry, value_exit: bool) -> i64 with Mut, Panic, Div {
+    if env.count < state.count { return 39 }
+    if !value_exit {
+        var i: i64 = 0
+        while i < state.count {
+            let entry = env.entries[i]
+            if entry.is_linear && state.available[i] == entry.consumed {
+                if entry.consumed { return 39 }
+                if !entry.is_affine { return 40 }
+            }
+            i = i + 1
+        }
+    }
+    if borrow_count_unconsumed_from(env, state.count) > 0 { return 40 }
+    0
+}

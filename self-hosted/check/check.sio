@@ -396,6 +396,7 @@ pub struct Checker {
     pub loop_takes_value: i64,
     pub loop_break_seen: bool,
     pub loop_break_ty: TypeEntry,
+    pub loop_entry: LoopLinearEntry,
     pub suppress_linear_consume_depth: i64,
     pub type_depth: i64,
     pub expr_depth: i64,
@@ -2927,6 +2928,7 @@ pub fn checker_new() -> Checker with Mut, Panic, Div, Alloc {
         loop_takes_value: 0,
         loop_break_seen: false,
         loop_break_ty: ty_unit(),
+        loop_entry: LoopLinearEntry { available: [false; 128], count: 0 },
         suppress_linear_consume_depth: 0,
         type_depth: 0,
         expr_depth: 0,
@@ -3078,6 +3080,7 @@ pub fn checker_init_in_place(raw: *mut Checker) with Mut, Panic, Div, Alloc {
     (*raw).loop_takes_value = 0
     (*raw).loop_break_seen = false
     (*raw).loop_break_ty = ty_unit()
+    (*raw).loop_entry = LoopLinearEntry { available: [false; 128], count: 0 }
     (*raw).suppress_linear_consume_depth = 0
     (*raw).type_depth = 0
     (*raw).expr_depth = 0
@@ -3188,6 +3191,7 @@ fn checker_store_from_value(dst: *mut Checker, src: Checker) with Mut, Panic, Di
     (*dst).loop_takes_value = src.loop_takes_value
     (*dst).loop_break_seen = src.loop_break_seen
     (*dst).loop_break_ty = src.loop_break_ty
+    (*dst).loop_entry = src.loop_entry
     (*dst).suppress_linear_consume_depth = src.suppress_linear_consume_depth
     (*dst).type_depth = src.type_depth
     (*dst).expr_depth = src.expr_depth
@@ -11517,38 +11521,24 @@ fn checker_check_if_fields(c: *mut Checker, span: Span, cond: Option<Box<Expr> >
     res_ty
 }
 
-// Only caller-owned entries are live on the loop's zero-iteration path.
-struct LoopLinearEntry {
-    available: [bool; 128],
-    count: i64,
-}
-
-fn checker_loop_linear_entry(c: *mut Checker) -> LoopLinearEntry with Mut, Panic, Div {
-    var state = LoopLinearEntry { available: [false; 128], count: (*c).borrows.count }
-    var i: i64 = 0
-    while i < state.count {
-        let entry = (*c).borrows.entries[i as usize]
-        state.available[i as usize] = entry.is_linear && !entry.consumed
-        i = i + 1
-    }
-    state
-}
-
-fn checker_check_loop_consumption(c: *mut Checker, state: &LoopLinearEntry, span: Span) with Mut, IO, Panic, Div, Alloc {
-    var i: i64 = 0
-    while i < (*state).count {
-        if (*state).available[i as usize] && (*c).borrows.entries[i as usize].consumed {
-            checker_report_error_at_inplace(c, span, 39, 0, 0, 0)
-            print("   = note: a value owned outside the loop may be consumed more than once\n")
-            return
-        }
-        i = i + 1
+fn checker_check_loop_edge(c: *mut Checker, state: &LoopLinearEntry, span: Span, value_exit: bool) with Mut, IO, Panic, Div, Alloc {
+    let code = borrow_loop_edge(&(*c).borrows, state, value_exit)
+    if code == 39 {
+        checker_report_error_at_inplace(c, span, 39, 0, 0, 0)
+        print("   = note: a value owned outside the loop may be consumed more than once\n")
+    } else if code == 40 {
+        (*c).had_error = true
+        (*c).error_count = (*c).error_count + 1
+        (*c).diag_emitted = true
+        print("error[E040]: linear value not consumed on loop edge\n")
     }
 }
 
 fn checker_check_while_fields(c: *mut Checker, span: Span, cond: Option<Box<Expr> >, body: Option<Box<Block> >) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
-    let linear_entry = checker_loop_linear_entry(c)
+    let linear_entry = borrow_loop_entry(&(*c).borrows)
     let cond_ty = checker_check_opt_expr_inplace(c, cond)
+    // The final false test also exits without running the refill.
+    checker_check_loop_edge(c, &linear_entry, span, false)
     if !is_error_or_unknown(cond_ty) && !is_bool_type(cond_ty) {
         checker_report_mismatch_inplace(c, span, 6, ty_bool(), cond_ty)
     }
@@ -11557,10 +11547,10 @@ fn checker_check_while_fields(c: *mut Checker, span: Span, cond: Option<Box<Expr
         return ty_error()
     }
     (*c).loop_depth = (*c).loop_depth + 1
-    let lv_saved = checker_loop_value_enter_inplace(c, 0)
+    let lv_saved = checker_loop_value_enter_inplace(c, 0, linear_entry)
     let _body_ty = checker_check_opt_block_inplace(c, body)
     let _lv_ty = checker_loop_value_leave_inplace(c, lv_saved)
-    checker_check_loop_consumption(c, &linear_entry, span)
+    checker_check_loop_edge(c, &linear_entry, span, false)
     (*c).loop_depth = (*c).loop_depth - 1
     ty_unit()
 }
@@ -12785,6 +12775,10 @@ fn checker_check_break_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
             }
         }
     }
+    if (*c).loop_depth > 0 {
+        let entry = (*c).loop_entry
+        checker_check_loop_edge(c, &entry, e.span, (*c).loop_takes_value == 1)
+    }
     ty_never()
 }
 
@@ -12808,6 +12802,7 @@ fn checker_loop_break_join_inplace(c: *mut Checker, span: Span, v: Expr, vt: Typ
 // builds Madaros sizes a by-value tuple holding a struct wrongly, refuses
 // `saved.2` ("tuple index out of bounds") and emits a wrong load for it.
 pub struct LoopValueSaved {
+    pub entry: LoopLinearEntry,
     pub takes_value: i64,
     pub break_seen: bool,
     pub break_ty: TypeEntry,
@@ -12815,13 +12810,15 @@ pub struct LoopValueSaved {
 
 // Enter a loop body: takes_value is 1 for `loop`, 0 for `while`/`for`. Returns
 // the enclosing loop's state, which checker_loop_value_leave_inplace restores.
-fn checker_loop_value_enter_inplace(c: *mut Checker, takes_value: i64) -> LoopValueSaved with Mut {
+fn checker_loop_value_enter_inplace(c: *mut Checker, takes_value: i64, entry: LoopLinearEntry) -> LoopValueSaved with Mut {
     let saved = LoopValueSaved {
+        entry: (*c).loop_entry,
         takes_value: (*c).loop_takes_value,
         break_seen: (*c).loop_break_seen,
         break_ty: (*c).loop_break_ty,
     }
     (*c).loop_takes_value = takes_value
+    (*c).loop_entry = entry
     (*c).loop_break_seen = false
     (*c).loop_break_ty = ty_unit()
     saved
@@ -12835,12 +12832,17 @@ fn checker_loop_value_leave_inplace(c: *mut Checker, saved: LoopValueSaved) -> T
     (*c).loop_takes_value = saved.takes_value
     (*c).loop_break_seen = saved.break_seen
     (*c).loop_break_ty = saved.break_ty
+    (*c).loop_entry = saved.entry
     result
 }
 
 fn checker_check_continue_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
     if (*c).loop_depth == 0 {
         checker_report_error_at_inplace(c, e.span, 45, 0, 0, 0)
+    }
+    if (*c).loop_depth > 0 {
+        let entry = (*c).loop_entry
+        checker_check_loop_edge(c, &entry, e.span, false)
     }
     ty_never()
 }
@@ -14896,8 +14898,10 @@ fn checker_check_while_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
     // The condition is re-evaluated each iteration, so it is widened too.
     checker_loop_prewiden_block(c, &e.block)
     // Condition (via the *mut spine). Must be bool.
-    let linear_entry = checker_loop_linear_entry(c)
+    let linear_entry = borrow_loop_entry(&(*c).borrows)
     let cond_ty = checker_check_opt_expr_inplace(c, e.left)
+    // The final false test also exits without running the refill.
+    checker_check_loop_edge(c, &linear_entry, e.span, false)
     if !is_error_or_unknown(cond_ty) && !is_bool_type(cond_ty) {
         checker_report_mismatch_inplace(c, e.span, 6, ty_bool(), cond_ty)
     }
@@ -14925,12 +14929,12 @@ fn checker_check_while_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
     epi40_stop_enter(c, e.left)
     // Loop body block (via the *mut spine; its type is discarded, exactly as the
     // by-value original discards body_pair.1).
-    let lv_saved = checker_loop_value_enter_inplace(c, 0)
+    let lv_saved = checker_loop_value_enter_inplace(c, 0, linear_entry)
     let _body_ty = checker_check_opt_block_inplace(c, e.block)
     let _lv_ty = checker_loop_value_leave_inplace(c, lv_saved)
     epi40_stop_leave()
     checker_merge_ns_reassigned_inplace(c)
-    checker_check_loop_consumption(c, &linear_entry, e.span)
+    checker_check_loop_edge(c, &linear_entry, e.span, false)
     (*c).loop_depth = (*c).loop_depth - 1
     ty_unit()
 }
@@ -14948,8 +14952,12 @@ fn checker_check_loop_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with M
     }
     (*c).loop_depth = (*c).loop_depth + 1
     borrow_release_exclusive_borrows_mut(&!(*c).borrows)
-    let lv_saved = checker_loop_value_enter_inplace(c, 1)
+    let linear_entry = borrow_loop_entry(&(*c).borrows)
+    let lv_saved = checker_loop_value_enter_inplace(c, 1, linear_entry)
     let _body_ty = checker_check_opt_block_inplace(c, e.block)
+    if _body_ty.kind != TypeKind::TyNever {
+        checker_check_loop_edge(c, &linear_entry, e.span, false)
+    }
     let loop_ty = checker_loop_value_leave_inplace(c, lv_saved)
     (*c).loop_depth = (*c).loop_depth - 1
     loop_ty
@@ -14981,7 +14989,7 @@ fn checker_iteration_element(structs: *mut StructTable, iterable: TypeEntry) -> 
 
 fn checker_check_for_in_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
     let iter_ty = checker_check_opt_expr_inplace(c, e.left)
-    let linear_entry = checker_loop_linear_entry(c)
+    let linear_entry = borrow_loop_entry(&(*c).borrows)
     checker_loop_prewiden_block(c, &e.block)
     type_env_push_scope_mut(&!(*c).env)
     borrow_push_scope_mut(&!(*c).borrows)
@@ -15006,10 +15014,10 @@ fn checker_check_for_in_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with
     // stale pre-loop handle -- the merge's own write was thrown away before
     // it could be read back.
     checker_ns_branch_enter_inplace(c)
-    let lv_saved = checker_loop_value_enter_inplace(c, 0)
+    let lv_saved = checker_loop_value_enter_inplace(c, 0, linear_entry)
     let _body_ty = checker_check_opt_block_inplace(c, e.block)
     let _lv_ty = checker_loop_value_leave_inplace(c, lv_saved)
-    checker_check_loop_consumption(c, &linear_entry, e.span)
+    checker_check_loop_edge(c, &linear_entry, e.span, false)
     (*c).loop_depth = (*c).loop_depth - 1
     checker_pop_const_scope_inplace(c)
     borrow_pop_scope_mut(&!(*c).borrows)
@@ -50420,6 +50428,20 @@ impl Checker {
     // While, Loop, Block, Return
     // --------------------------------------------------------
 
+    fn require_loop_edge(self, span: Span, value_exit: bool) -> Checker with Mut, Panic, Div, Alloc, IO {
+        var c = self
+        let code = borrow_loop_edge(&c.borrows, &c.loop_entry, value_exit)
+        if code == 39 {
+            c = c.report_error_at(span, 39, 0, 0, 0)
+        } else if code == 40 {
+            c.had_error = true
+            c.error_count = c.error_count + 1
+            c.diag_emitted = true
+            print("error[E040]: linear value not consumed on loop edge\n")
+        }
+        c
+    }
+
     fn check_break_expr(self, e: Expr) -> (Checker, TypeEntry) with Mut, Panic, Div, Alloc, IO {
         var c = self
         if c.loop_depth == 0 {
@@ -50453,6 +50475,9 @@ impl Checker {
                 }
             }
         }
+        if c.loop_depth > 0 {
+            c = c.require_loop_edge(e.span, c.loop_takes_value == 1)
+        }
         (c, ty_never())
     }
 
@@ -50460,6 +50485,9 @@ impl Checker {
         var c = self
         if c.loop_depth == 0 {
             c = c.report_error_at(e.span, 45, 0, 0, 0)
+        }
+        if c.loop_depth > 0 {
+            c = c.require_loop_edge(e.span, false)
         }
         (c, ty_never())
     }
@@ -50475,6 +50503,9 @@ impl Checker {
         type_env_bind_mut(&!c.env, e.name, checker_iteration_element(c.structs, iter_pair.1), false)
         c.loop_depth = c.loop_depth + 1
         c.borrows = c.borrows.release_exclusive_borrows()
+        let linear_entry = borrow_loop_entry(&c.borrows)
+        let saved_entry = c.loop_entry
+        c.loop_entry = linear_entry
         let lv_saved_takes = c.loop_takes_value
         let lv_saved_seen = c.loop_break_seen
         let lv_saved_ty = c.loop_break_ty
@@ -50482,6 +50513,8 @@ impl Checker {
         c.loop_break_seen = false
         let body_pair = c.check_opt_block(e.block)
         c = body_pair.0
+        c = c.require_loop_edge(e.span, false)
+        c.loop_entry = saved_entry
         c.loop_takes_value = lv_saved_takes
         c.loop_break_seen = lv_saved_seen
         c.loop_break_ty = lv_saved_ty
@@ -50493,8 +50526,13 @@ impl Checker {
     }
 
     fn check_while_expr(self, e: Expr) -> (Checker, TypeEntry) with Mut, Panic, Div, Alloc, IO {
+        let linear_entry = borrow_loop_entry(&self.borrows)
         let cond_pair = self.check_opt_expr(e.left)
         var c = cond_pair.0
+        let guard_saved = c.loop_entry
+        c.loop_entry = linear_entry
+        c = c.require_loop_edge(e.span, false)
+        c.loop_entry = guard_saved
         let cond_ty = cond_pair.1
         if !is_error_or_unknown(cond_ty) && !is_bool_type(cond_ty) {
             c = c.report_mismatch(e.span, 6, ty_bool(), cond_ty)
@@ -50511,6 +50549,8 @@ impl Checker {
         // Without this, the second iteration would fail because the first
         // iteration's exclusive borrows are still active.
         c.borrows = c.borrows.release_exclusive_borrows()
+        let saved_entry = c.loop_entry
+        c.loop_entry = linear_entry
         let lv_saved_takes = c.loop_takes_value
         let lv_saved_seen = c.loop_break_seen
         let lv_saved_ty = c.loop_break_ty
@@ -50518,6 +50558,8 @@ impl Checker {
         c.loop_break_seen = false
         let body_pair = c.check_opt_block(e.block)
         c = body_pair.0
+        c = c.require_loop_edge(e.span, false)
+        c.loop_entry = saved_entry
         c.loop_takes_value = lv_saved_takes
         c.loop_break_seen = lv_saved_seen
         c.loop_break_ty = lv_saved_ty
@@ -50536,6 +50578,9 @@ impl Checker {
         c.loop_depth = c.loop_depth + 1
         // Release exclusive borrows before checking loop body (same as while loops)
         c.borrows = c.borrows.release_exclusive_borrows()
+        let linear_entry = borrow_loop_entry(&c.borrows)
+        let saved_entry = c.loop_entry
+        c.loop_entry = linear_entry
         let lv_saved_takes = c.loop_takes_value
         let lv_saved_seen = c.loop_break_seen
         let lv_saved_ty = c.loop_break_ty
@@ -50545,6 +50590,10 @@ impl Checker {
         c = pair.0
         var loop_ty = ty_unit()
         if c.loop_break_seen { loop_ty = c.loop_break_ty }
+        if pair.1.kind != TypeKind::TyNever {
+            c = c.require_loop_edge(e.span, false)
+        }
+        c.loop_entry = saved_entry
         c.loop_takes_value = lv_saved_takes
         c.loop_break_seen = lv_saved_seen
         c.loop_break_ty = lv_saved_ty
