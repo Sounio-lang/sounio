@@ -312,10 +312,42 @@ backwards to their initializers. Resolve all uses of the same local
 together. A later shadowing declaration cannot change an earlier alias.
 An unrelated declaration does not affect the target set. The ordinary
 compiler still checks and executes the statements in source order.
-A name bound by the arm pattern has no forwarding proof. The walk checks nested tuples, enum payloads, record fields and
-or-patterns for such names. It conservatively treats a binding-shaped
-constant pattern as a possible binder. A new immutable declaration in
-the body can shadow the pattern and establish its own proof.
+When the result depends on a pattern binding, resolve its origin in the
+subject's environment. A binding can use a directly selected function,
+a tuple element, a named record field, or an argument of a matching
+`Some`, `Ok` or `Err` constructor. This applies recursively to supported
+nested patterns. Name collisions between the pattern and outer functions
+do not change which source each sibling sees. For example, in
+[forwardorigin.sio](forwardorigin.sio) the binding spelled `twice` holds
+the function from `run`, and the binding spelled `via` holds the unsafe
+function from `bad`. Returning the latter triggers E009 for a linear
+capture. Returning both as alternatives also triggers E009.
+
+Product projections require visible construction syntax. Unknown
+producers, unmatched constructors, mutable binders, ambiguous paths and
+or-patterns supply no proof for their bound names. A local declaration
+can shadow the pattern and establish its own proof. Nested callback
+signatures in function fields are compared structurally, including
+effect compatibility. A plain field cannot discharge a linear closure's
+obligation. Those initializers receive E016.
+
+[LinearForwardOrigin.lean](../../../formal/LinearForwardOrigin.lean)
+relates simultaneous substitution of source lists to a forward pattern
+environment. It proves safety for a choice from any nonempty selected
+origin given valid outer targets. This assumes correct projection by
+position or field name. The alias gate checks 54 generated tuple and
+record cases against Lean, 14 further origin cases, three field refusals,
+an ordinary closure environment and the actual destinations of six
+[noncapturing calls](../../run-pass/forward_pattern_values.sio).
+
+[Passing a callable Result](../../run-pass/forward_result_values.sio)
+checks the active function signature when a direct constructor supplies
+the value. Once stored, both arms must meet the receiver's contract,
+including the arm not used by the initializer. The gate checks both
+directions, incompatible parameter types and incompatible effects.
+The Lean theorem `active_signature` characterizes the obligation given
+the payload compatibility relation. The type alone does not establish
+single-use forwarding for an unknown function supplied by a caller.
 
 [LinearForwardScope.lean](../../../formal/LinearForwardScope.lean)
 relates backwards substitution to extending an abstract environment in

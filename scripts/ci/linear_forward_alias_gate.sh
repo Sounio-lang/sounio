@@ -308,3 +308,101 @@ echo 'FORWARD_SLOT_SNAPSHOT_OK'
 cp tests/run-pass/variance_slot_snapshot.sio "$client"
 test_client true $'0.090000 0.360000 0.090000 0.360000 0.000000 0.810000\n'
 echo 'VARIANCE_SLOT_SNAPSHOT_OK'
+
+lean4 -o "$tmp/LinearForwardOrigin.olean" formal/LinearForwardOrigin.lean | tee "$tmp/origin-audit"
+[[ $(grep -c "^'LinearForwardOrigin\." "$tmp/origin-audit") == 5 ]]
+if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/origin-audit";then exit 1;fi
+printf 'import LinearForwardOrigin\n#eval LinearForwardOrigin.rows\n' >"$tmp/origin.lean"
+lean4 "$tmp/origin.lean" >"$tmp/origin-rows"
+passed=0
+rejected=0
+names=(forward other twice)
+bodies=('twice' 'other' 'if flag { twice } else { other }')
+record_type='struct Choice { run: fn(fn(i64) -> i64,i64) -> i64, bad: fn(fn(i64) -> i64,i64) -> i64 }'
+# Bindings deliberately collide with source functions. Each RHS must
+# resolve in the outer context. Record field order is reversed as well.
+while read -r i j body expected;do
+    choice "match (${names[i]},${names[j]}) { (twice,other) => ${bodies[body]} }"
+    choice_check "$expected"
+    choice "match (Choice { bad: ${names[j]}, run: ${names[i]} }) { Choice { run: twice, bad: other } => ${bodies[body]} }"
+    sed -i "1i $record_type" "$client"
+    choice_check "$expected"
+done <"$tmp/origin-rows"
+[[ $passed == 32 && $rejected == 22 ]]
+echo "FORWARD_ORIGIN_ROWS_OK executed=$passed rejected=$rejected"
+for srcname in via twice;do
+    expected=false
+    if [[ $srcname == via ]];then expected=true;fi
+    choice "match $srcname { f => f }"
+    choice_check "$expected"
+    choice "match (($srcname,other),forward) { ((f,g),h) => f }"
+    choice_check "$expected"
+    for ctor in Some Ok Err;do
+        case $ctor in Some) alt=None ;; Ok) alt='Err(_)' ;; Err) alt='Ok(_)' ;; esac
+        choice "match $ctor($srcname) { $ctor(f) => f, $alt => forward }"
+        choice_check "$expected"
+    done
+done
+cp tests/compiler/linear_refill/forwardorigin.sio "$client"
+choice_check true
+choice 'match (via,twice) { (f,g) => { let saved = g\n let g = f\n saved } }'
+choice_check false
+choice 'match (via,twice) { (f,g) => { let saved = f\n let f = g\n saved } }'
+choice_check true
+choice 'match flexible { f => f }'
+choice_check false
+[[ $passed == 39 && $rejected == 29 ]]
+echo "FORWARD_ORIGIN_OK executed=$passed rejected=$rejected"
+sed 's/run: via/run: consume/' tests/compiler/linear_refill/forwardorigin.sio >"$client"
+test_client false E016
+sed '/^fn other/s/ -> i64 {$/ -> i64 with IO {/; /let call = f/i\    print_int(9)' tests/compiler/linear_refill/forwardorigin.sio >"$client"
+test_client false E016
+cat >"$client" <<'SIO'
+linear struct Evidence { serial:i64 }
+struct Holder { run: fn(i64) -> i64 }
+fn consume(e:Evidence)->i64 { e.serial }
+fn stash(e:Evidence) -> Holder {
+    let cb = |i:i64| -> i64 { consume(e) + i }
+    Holder { run: cb }
+}
+fn main() -> i64 with IO, Mut { 0 }
+SIO
+test_client false E016
+echo 'FORWARD_FIELD_REFUSALS_OK'
+cp tests/run-pass/forward_pattern_values.sio "$client"
+test_client true 810781078107
+echo 'FORWARD_PATTERN_VALUES_OK'
+cat >"$client" <<'SIO'
+struct Holder { run: fn(i64) -> i64 }
+fn test(value:i64)->i64 {
+    let cb = |i:i64| -> i64 { value + i }
+    let relay = match (Holder { run: cb }) { Holder { run: f } => f }
+    relay(7)
+}
+fn main() -> i64 with IO, Mut { print_int(test(42)) 0 }
+SIO
+test_client true 49
+echo 'FORWARD_FIELD_ENVIRONMENT_OK'
+result_src=tests/run-pass/forward_result_values.sio
+cp "$result_src" "$client"
+test_client true 81078107
+# The inactive arm of a stored Result remains part of its contract.
+sed '/let left:/s/, fn(i64)/, fn(bool)/' "$result_src" >"$client"
+test_client false E009
+sed '/let right:/s/Result<fn(i64)/Result<fn(bool)/' "$result_src" >"$client"
+test_client false E009
+sed -e '/^fn small/i fn wrong(x:bool) -> i64 { 1 }' \
+    -e 's/apply(Ok(small))/apply(Ok(wrong))/' "$result_src" >"$client"
+test_client false E009
+sed -e '/^fn small/i fn noisy(x:i64) -> i64 with IO { print_int(x) x }' \
+    -e 's/apply(Err(big))/apply(Err(noisy))/' "$result_src" >"$client"
+test_client false E009
+echo 'FORWARD_RESULT_OK executed=1 rejected=4'
+# A transport signature says nothing about how often an opaque callback
+# argument will run. The caller can supply a repeat consumer.
+sed -e 's/fn choose(flag:bool, e:Evidence)/fn choose(flag:bool, e:Evidence, supplied:fn(fn(i64) -> i64,i64) -> i64)/' \
+    -e 's/if flag { forward } else { via }/match Some(supplied) { Some(forward) => forward, None => other }/' \
+    -e 's/serial: 42 })/serial: 42 },forward)/' \
+    -e 's/serial: 13 })/serial: 13 },other)/' tests/compiler/linear_refill/calleechoice.sio >"$client"
+test_client false
+echo 'FORWARD_OPAQUE_ARGUMENT_REFUSED'
