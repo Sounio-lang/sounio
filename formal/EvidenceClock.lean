@@ -88,3 +88,64 @@ def trace : IO Unit := do
 #eval trace
 
 end EvidenceClock
+
+namespace EvidenceClock
+
+-- Time guard only. A successful guard still requires a valid device,
+-- sequence, model, and a successful exclusive publication.
+def publishable (current origin : State) : Prop :=
+  0 ≤ word origin ∧ word origin = word current
+
+instance (c o : State) : Decidable (publishable c o) := by
+  unfold publishable
+  infer_instance
+
+theorem publication (c o : State) :
+    publishable c o ↔ c.status = 0 ∧ o.status = 0 ∧ c.tick = o.tick := by
+  unfold publishable word
+  split <;> split <;> omega
+
+theorem noBackdating (c o : State) (later : o.tick < c.tick) : ¬ publishable c o := by
+  rw [publication]
+  omega
+
+-- The reader supplies a possibly different device, sequence and list of
+-- inputs. Successful V6 delivery establishes equality with the written fields.
+theorem originBound (writer origin reader now snapshot : State)
+    (id d e i j : Nat) (model xs ys : List Nat) (age : Int)
+    (computed : Option Int) (sign magnitude : Nat) (value : Int)
+    (sent : publishable writer origin)
+    (nonnegative : 0 ≤ word reader)
+    (live : word snapshot = word now)
+    (delivered : SampleWindow.readAt id model e j reader.tick ys
+      (SampleWindow.samplePrefix id model d i origin.tick xs)
+      (word snapshot) age computed sign magnitude = some value) :
+    d = e ∧ i = j ∧ xs = ys ∧ reader.status = 0 ∧ now.status = 0 ∧
+    writer.tick = reader.tick ∧ (writer.tick : Int) ≤ now.tick ∧
+    (now.tick : Int) - writer.tick ≤ age := by
+  have claim := (SampleWindow.delivery _ _ _ _ _ _ _ _ _ _ _ _ _).mp delivered
+  have eq := (SampleWindow.stamp _ _ _ _ _ _ _ _ _ _).mp claim.2.1
+  have h := (publication writer origin).mp sent
+  have use := usable now snapshot reader.tick age ⟨live,claim.1.2.2.2⟩
+  refine ⟨eq.1,eq.2.1,eq.2.2.2,?_,use.1,?_⟩
+  · unfold word at nonnegative
+    split at nonnegative <;> omega
+  · have := eq.2.2.1
+    omega
+
+#print axioms publication
+#print axioms noBackdating
+#print axioms originBound
+
+-- Unoccupied paths, fixed valid device, sequence and counts.
+def originCases : IO Unit := do
+  for first in [0, 100, 999999] do
+    for second in [0, 100, 103, 110, 111, 999999] do
+      let birth := advance initial 0 1 first
+      let now := advance birth 0 2 second
+      let replay := if SampleWindow.valid (word birth) (word now) 10 then 1 else 0
+      IO.println s!"origin {first} {second} {replay} {if publishable now birth then 1 else 0}"
+
+#eval originCases
+
+end EvidenceClock
