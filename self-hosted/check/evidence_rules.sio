@@ -1408,6 +1408,8 @@ pub fn evidence_op(n: Name) -> i64 with Mut, Panic, Div {
     if name_eq_lit(n,"try_record_study") { return 341 }
     if name_eq_lit(n,"route_study") { return 345 }
     if name_eq_lit(n,"discover_study") { return 344 }
+    if name_eq_lit(n,"try_record_sample") { return 347 }
+    if name_eq_lit(n,"replay_sample_at") { return 348 }
     if name_eq_lit(n,"replay_study_inputs") { return 346 }
     if name_eq_lit(n,"replay_study") { return 342 }
     if name_eq_lit(n,"record_evidence") { return 318 }
@@ -1427,11 +1429,25 @@ pub fn evidence_op(n: Name) -> i64 with Mut, Panic, Div {
 
 // A type-level RuntimeStudy has the family in the low byte and zero
 // study bits. At runtime its first packet word holds the full positive ID.
-pub fn evidence_runtime_study(op: i64) -> bool { (op >= 340 && op <= 342) || op == 344 || op == 346 }
-// A bound replay takes the writer's observation vector but never publishes.
-pub fn evidence_expects_inputs(op: i64) -> bool { op == 346 }
-pub fn evidence_writes_record(op: i64) -> bool { op == 318 || op == 341 }
-pub fn evidence_reads_record(op: i64) -> bool { op == 319 || op == 342 || op == 344 || op == 346 }
+pub fn evidence_sample(op: i64) -> bool { op == 347 || op == 348 }
+pub fn evidence_runtime_study(op: i64) -> bool { (op >= 340 && op <= 342) || op == 344 || op == 346 || evidence_sample(op) }
+pub fn evidence_expects_inputs(op: i64) -> bool { op == 346 || op == 348 }
+pub fn evidence_writes_record(op: i64) -> bool { op == 318 || op == 341 || op == 347 }
+pub fn evidence_reads_record(op: i64) -> bool { op == 319 || op == 342 || op == 344 || evidence_expects_inputs(op) }
+
+// The sample stamp follows the path. A reader also supplies its own
+// reference tick and maximum age. Neither is controlled by the file.
+pub fn evidence_input_offset(op: i64) -> i64 {
+    if op == 347 { return 6 }
+    if op == 348 { return 8 }
+    if evidence_reads_record(op) || evidence_writes_record(op) { return 3 }
+    2
+}
+
+pub fn evidence_record_arity(op: i64, width: i64) -> i64 {
+    if evidence_reads_record(op) && !evidence_expects_inputs(op) { return 3 }
+    evidence_input_offset(op)+width
+}
 
 // A route is a closed set of locally declared contracts. Compute the
 // largest legal V4 file before reading, independently of external bytes.
@@ -1531,7 +1547,7 @@ pub fn evidence_call_shape(e: &Expr, op: i64) -> EvidenceShape with Mut, Panic, 
     var rule = empty_evidence_rule()
     let result = evidence_program(&!rule,k)
     if record {
-        if result < 0 || pos != (if evidence_writes_record(op) || evidence_expects_inputs(op) { rule.arity+3 } else { 3 }) { return bad }
+        if result < 0 || pos != evidence_record_arity(op,rule.arity) { return bad }
         return EvidenceShape { signed_record: false, minimum: 0, tag: tag, width: rule.arity, limit: limit, rule: rule, result: result }
     }
     let width = pos-2

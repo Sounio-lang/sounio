@@ -10305,14 +10305,14 @@ fn record_signed_input(lo: &! Lowerer, words: i64, offset: i64, invalid: i64) ->
     model_magnitude(lo,magnitude,sign,zero)
 }
 
-fn record_header(lo: &! Lowerer, shape: &EvidenceShape, name: Name) -> (i64,i64) with Mut, Panic, Div, IO, Alloc {
+fn record_header(lo: &! Lowerer, shape: &EvidenceShape, name: Name, sample: bool) -> (i64,i64) with Mut, Panic, Div, IO, Alloc {
     let steps = (*shape).rule.count-(if (*shape).tag >= 4294967296 { (*shape).width } else { 0 })
     let prefix = 8+name.len+4*steps
-    let count = prefix+(*shape).width+2
+    let count = prefix+(*shape).width+2+(if sample { 3 } else { 0 })
     let words = lowerer_fresh_reg_mut(lo)
     lowerer_emit_mut(lo,ir_alloc_array(words,count*8,count))
     record_constant(lo,words,0,83697879)
-    record_constant(lo,words,1,4)
+    record_constant(lo,words,1,if sample { 5 } else { 4 })
     record_constant(lo,words,2,evidence_tag_study((*shape).tag))
     record_constant(lo,words,3,(*shape).limit)
     record_constant(lo,words,4,(*shape).width)
@@ -51792,7 +51792,7 @@ impl Lowerer {
                         let dest = evidence_program(&!rule,k)
                         var shape = EvidenceShape { signed_record: false, minimum: 0, tag: runtime_study_tag(k), width: rule.arity, limit: bounds.0, rule: rule, result: dest }
                         let next_arm = lowerer_fresh_label_mut(&!lo)
-                        let header = record_header(&!lo,&shape,family)
+                        let header = record_header(&!lo,&shape,family,false)
                         let prefix = header.1
                         let words = header.0
                         let count = lowerer_emit_i64_const_mut(&!lo,19*(prefix+shape.width+2))
@@ -51919,15 +51919,38 @@ impl Lowerer {
             var path: i64 = 0
             var words: i64 = 0
             var prefix: i64 = 0
+            var reference_tick: i64 = 0
+            var max_age: i64 = 0
+            let sample = evidence_sample(op)
+            let offset = evidence_input_offset(op)
             if record || replay {
                 let p = lo.fo_lower_nth_arg_value(&(*e).args,if discover { 1 } else { 2 })
                 lo = p.0
                 path = p.1
-                let header = record_header(&!lo,&shape,evidence_record_family(e,discover))
+                let header = record_header(&!lo,&shape,evidence_record_family(e,discover),sample)
                 words = header.0
                 prefix = header.1
                 if dynamic { ev_set(&!lo,words,2,study) }
-                // V4 observations immediately follow the checked program.
+                // V5 extends the checked prefix with device, acquisition
+                // sequence and capture tick. Keep policy arguments local.
+                if sample {
+                    var slot: i64 = 0
+                    while slot < 3 {
+                        let stamp = lo.fo_lower_nth_arg_value(&(*e).args,slot+3)
+                        lo = stamp.0
+                        ev_set(&!lo,words,prefix+slot,stamp.1)
+                        slot = slot+1
+                    }
+                    prefix = prefix+3
+                    if replay {
+                        let tick = lo.fo_lower_nth_arg_value(&(*e).args,6)
+                        lo = tick.0
+                        reference_tick = tick.1
+                        let age = lo.fo_lower_nth_arg_value(&(*e).args,7)
+                        lo = age.0
+                        max_age = age.1
+                    }
+                }
                 // Extend only the comparison boundary, leaving the wire
                 // layout and claim offsets intact. Evaluate each requested
                 // word once before any ID, size or file rejection.
@@ -51935,7 +51958,7 @@ impl Lowerer {
                 if evidence_expects_inputs(op) {
                     var expected_index: i64 = 0
                     while expected_index < shape.width {
-                        let expected = lo.fo_lower_nth_arg_value(&(*e).args,expected_index+3)
+                        let expected = lo.fo_lower_nth_arg_value(&(*e).args,expected_index+offset)
                         lo = expected.0
                         ev_set(&!lo,words,prefix+expected_index,expected.1)
                         expected_index = expected_index+1
@@ -51958,13 +51981,28 @@ impl Lowerer {
                 if replay {
                     evidence_bind_input(&!shape,i,ev_get(&!lo,words,prefix+i))
                 } else {
-                    let offset = if record { 3 } else { 2 }
                     let input = lo.fo_lower_nth_arg_value(&(*e).args,i+offset)
                     lo = input.0
                     evidence_bind_input(&!shape,i,input.1)
                     if record { ev_set(&!lo,words,prefix+i,input.1) }
                 }
                 i = i+1
+            }
+            if sample {
+                let zero_tick = lowerer_emit_i64_const_mut(&!lo,0)
+                let device = ev_get(&!lo,words,prefix-3)
+                let sequence = ev_get(&!lo,words,prefix-2)
+                let captured = ev_get(&!lo,words,prefix-1)
+                record_require(&!lo,device,BinaryOp::OpGt,zero_tick,outside)
+                record_require(&!lo,sequence,BinaryOp::OpGt,zero_tick,outside)
+                record_require(&!lo,captured,BinaryOp::OpGe,zero_tick,outside)
+                if replay {
+                    // 0 <= captured <= reference_tick makes subtraction exact
+                    // even at INT64_MAX. Never form captured + max_age.
+                    record_require(&!lo,reference_tick,BinaryOp::OpGe,captured,outside)
+                    let elapsed = worker_binary(&!lo,reference_tick,BinaryOp::OpSub,captured)
+                    record_require(&!lo,max_age,BinaryOp::OpGe,elapsed,outside)
+                }
             }
             if dynamic && !replay {
                 let zero_id = lowerer_emit_i64_const_mut(&!lo,0)
