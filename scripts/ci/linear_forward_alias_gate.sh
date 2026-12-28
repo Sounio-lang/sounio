@@ -1,0 +1,285 @@
+#!/usr/bin/env bash
+# Differential check of ordered renamings with a linear captured resource.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+source scripts/lib/gate_assert.sh
+gate_name linear_forward_alias
+source scripts/lib/resolve_souc.sh
+sounio_require_souc
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+export SOUNIO_STDLIB_PATH="$PWD/stdlib" LEAN_PATH="$tmp"
+target=()
+runner=()
+case ${1:---native} in
+    --native) ;;
+    --arm64)
+        target=(--target aarch64-linux)
+        if [[ $(uname -m) != aarch64 ]];then runner=(qemu-aarch64);fi ;;
+    *) exit 2 ;;
+esac
+lean4() { "${LEAN_BIN:-lean}" -DwarningAsError=true "$@"; }
+version=$(sed 's/.*:v//' formal/lean-toolchain)
+[[ $(lean4 --version) == "Lean (version $version,"* ]]
+lean4 -o "$tmp/LinearForwardAlias.olean" formal/LinearForwardAlias.lean | tee "$tmp/audit"
+require_nonempty_file "$tmp/audit" "empty Lean report for LinearForwardAlias"
+reports=$(count_matches "^'LinearForwardAlias\." "$tmp/audit")
+[[ $reports -eq 6 ]] || gate_fail "expected 6 LinearForwardAlias axiom reports, got $reports"
+if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/audit";then exit 1;fi
+cat >"$tmp/rows.lean" <<'LEAN'
+import LinearForwardAlias
+#eval show IO Unit from do
+  for src in [0,1,2,3] do
+    let callees := if src == 0 || src == 3 then [0,3,4] else [0,3]
+    let inputs := if src == 0 || src == 3 then [1,2] else [1,2,4]
+    for f in callees do
+      for x in inputs do
+        for y in inputs do
+          let valid := LinearForwardAlias.row src 4 [f,x,y]
+          IO.println s!"{src} {f} {x} {y} {valid}"
+LEAN
+lean4 "$tmp/rows.lean" >"$tmp/rows"
+src=tests/compiler/linear_refill/forwardchain.sio
+client=$tmp/client.sio
+passed=0
+rejected=0
+fail() { cat "$client" "$tmp/log" >&2;exit 1; }
+test_client() {
+    rm -f "$tmp/run"
+    if "$SOUC_BIN" build "$client" "${target[@]}" -o "$tmp/run" >"$tmp/log" 2>&1;then
+        [[ $1 == true ]] || fail
+        timeout 10 "${runner[@]}" "$tmp/run" >"$tmp/out"
+        printf %s "${2:-79}" | cmp - "$tmp/out" || fail
+        passed=$((passed+1))
+    else
+        [[ $1 == false && ! -e "$tmp/run" ]] || fail
+        grep -Fq "error[${2:-E009}]" "$tmp/log" || fail
+        if [[ $# == 1 ]];then grep -Fq 'a closure with linear captures' "$tmp/log" || fail;fi
+        rejected=$((rejected+1))
+    fi
+}
+names=(f x y g h)
+while read -r from fn left right expected;do
+    sed -e "s/let h = g/let h = ${names[from]}/" \
+        -e "s/h(x,y)/${names[fn]}(${names[left]},${names[right]})/" "$src" >"$client"
+    test_client "$expected"
+done <"$tmp/rows"
+[[ $passed == 3 && $rejected == 57 ]]
+echo "FORWARD_ALIAS_ROWS_OK executed=$passed rejected=$rejected"
+sed 's/    h(x,y)/    return h(x,y)/' "$src" >"$client"
+test_client true
+sed 's/    h(x,y)/    h(x,y) + h(x,y)/' "$src" >"$client"
+test_client false
+sed 's/let h = g/var h = g/' "$src" >"$client"
+test_client false
+sed '/let h = g/i\    let extra = x + 1' "$src" >"$client"
+test_client false
+sed '/print_int(invoke/a\    print_int(callback(3,7))' "$src" >"$client"
+test_client false E039
+sed -e "s/let h = g/var h = g/" -e "/^    h(x,y)/i\    h = f" "$src" >"$client"
+test_client false
+echo "FORWARD_ALIAS_OK executed=$passed rejected=$rejected"
+
+# Now vary the binding of the forwarder at the caller, independently of
+# the renamings in its body. Keep the two declarations type-compatible.
+lean4 -o "$tmp/LinearCalleeAlias.olean" formal/LinearCalleeAlias.lean | tee "$tmp/callee-audit"
+require_nonempty_file "$tmp/callee-audit" "empty Lean report for LinearCalleeAlias"
+reports=$(count_matches "^'LinearCalleeAlias\." "$tmp/callee-audit")
+[[ $reports -eq 6 ]] || gate_fail "expected 6 LinearCalleeAlias axiom reports, got $reports"
+if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/callee-audit";then exit 1;fi
+printf 'import LinearCalleeAlias\n#eval LinearCalleeAlias.rows\n' >"$tmp/callee.lean"
+lean4 "$tmp/callee.lean" >"$tmp/callee-rows"
+src=tests/compiler/linear_refill/calleealias.sio
+passed=0
+rejected=0
+targets=(invoke duplicate)
+while read -r choice mode depth expected;do
+    {
+        sed '/^fn main/,$d' "$src"
+        echo 'fn duplicate(f: fn(i64,i64) -> i64,x:i64,y:i64) -> i64 { f(x,y)+f(x,y) }'
+        sed -n '/^fn main/,/let callback/p' "$src"
+        keyword=let
+        if ((mode > 0));then keyword=var;fi
+        echo "    $keyword via0 = ${targets[choice]}"
+        if ((mode == 2));then echo "    via0 = ${targets[1-choice]}";fi
+        for ((i=0;i<depth;i++));do
+            echo "    let via$((i+1)) = via$i"
+        done
+        sed -n '/print_int/,$p' "$src" | sed "s/relay(/via$depth(/"
+    } >"$client"
+    test_client "$expected"
+done <"$tmp/callee-rows"
+[[ $passed == 4 && $rejected == 20 ]]
+echo "CALLEE_ALIAS_ROWS_OK executed=$passed rejected=$rejected"
+cp "$src" "$client"
+test_client true
+sed 's/let relay =/let relay: fn(fn(i64,i64) -> i64,i64,i64) -> i64 =/' "$src" >"$client"
+test_client true
+sed -e '/let callback/d' -e 's/relay(callback,/relay(|a:i64,b:i64| -> i64 { consume(e) + a * 10 + b },/' "$src" >"$client"
+test_client true
+sed 's/let relay = invoke/let invoke = invoke\n    let relay = invoke/' "$src" >"$client"
+test_client true
+sed -e '/fn main/i fn dup(f: fn(i64,i64) -> i64,x:i64,y:i64) -> i64 { f(x,y)+f(x,y) }' \
+    -e 's/let relay = invoke/let invoke = dup\n    let relay = invoke/' "$src" >"$client"
+test_client false
+sed '/print_int(relay/a\    print_int(callback(1,2))' "$src" >"$client"
+test_client false E039
+sed 's/relay(f,b.control)/let aliasFn = relay\n    aliasFn(f,b.control)/' tests/compiler/linear_refill/forwardfield.sio >"$client"
+test_client true $'77\n'
+sed -i 's/aliasFn(f,b.control) + take_pair(b.group)/aliasFn(f,b.group.left) + take(b.control) + take(b.group.right)/' "$client"
+test_client false E039
+sed '/fn main/i fn dup(f: fn(i64,i64) -> i64,x:i64,y:i64) -> i64 { f(x,y)+f(x,y) }' "$src" >"$tmp/shadow.sio"
+sed '/let relay = invoke/a\    let invoke = dup' "$tmp/shadow.sio" >"$client"
+test_client true
+sed '/let relay = invoke/a\    if true { let relay = dup }' "$tmp/shadow.sio" >"$client"
+test_client true
+sed 's/let relay = invoke/let flag = false\n    let relay = if flag { invoke } else { dup }/' "$tmp/shadow.sio" >"$client"
+test_client false
+# A parameter with the same spelling as a declaration has no proven
+# target. A non-linear callback must still run with the actual callee.
+sed -e 's/fn main() ->/fn caller(invoke:fn(fn(i64,i64) -> i64,i64,i64) -> i64) ->/' \
+    -e '$a fn main() -> i64 with IO, Mut { caller(invoke) }' "$src" >"$client"
+test_client false
+cat >"$client" <<'SIO'
+fn invoke(f:fn(i64) -> i64, x:i64) -> i64 { f(x) }
+fn twice(f:fn(i64) -> i64, x:i64) -> i64 { f(x)+f(x) }
+fn caller(invoke:fn(fn(i64) -> i64,i64) -> i64) -> i64 {
+    let n = 3
+    let cb = |i:i64| -> i64 { n+i }
+    let via = invoke
+    via(cb,2)
+}
+fn main() -> i64 with IO { print_int(caller(twice)) 0 }
+SIO
+test_client true 10
+[[ $passed == 12 && $rejected == 25 ]]
+echo "CALLEE_ALIAS_OK executed=$passed rejected=$rejected"
+
+# A choice may retain a common contract even when its targets differ.
+lean4 -o "$tmp/LinearCalleeChoice.olean" formal/LinearCalleeChoice.lean | tee "$tmp/choice-audit"
+require_nonempty_file "$tmp/choice-audit" "empty Lean report for LinearCalleeAlias"
+reports=$(count_matches "^'LinearCalleeAlias\." "$tmp/choice-audit")
+[[ $reports -eq 5 ]] || gate_fail "expected 5 LinearCalleeAlias axiom reports, got $reports"
+if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/choice-audit";then exit 1;fi
+printf 'import LinearCalleeChoice\n#eval LinearCalleeAlias.choiceRows\n' >"$tmp/choice.lean"
+lean4 "$tmp/choice.lean" >"$tmp/choice-rows"
+src=tests/compiler/linear_refill/calleechoice.sio
+passed=0
+rejected=0
+targets=(forward other via twice flexible)
+choice() {
+    sed -e '/^fn choose/i fn twice(f: fn(i64) -> i64, x:i64) -> i64 { f(x)+f(x) }' \
+        -e '/let via/a\    var flexible = forward' \
+        -e "s/if flag { forward } else { via }/$1/" "$src" >"$client"
+}
+choice_check() {
+    if [[ $1 == true ]];then test_client true 4920;else test_client false;fi
+}
+while read -r i j expected;do
+    choice "if flag { ${targets[i]} } else { ${targets[j]} }"
+    choice_check "$expected"
+    choice "match flag { true => ${targets[i]}, false => ${targets[j]} }"
+    choice_check "$expected"
+done <"$tmp/choice-rows"
+[[ $passed == 18 && $rejected == 32 ]]
+echo "CALLEE_CHOICE_ROWS_OK executed=$passed rejected=$rejected"
+choice 'if flag { match flag { true => via, false => other } } else { forward }'
+choice_check true
+choice 'if flag { match flag { true => via, false => twice } } else { forward }'
+choice_check false
+choice 'if flag { let forward = twice \n forward } else { other }'
+choice_check false
+choice 'if flag { other } else { forward }'
+sed -i '/let cb/a\    let result = relay(cb, 7)
+s/^    relay(cb, 7)$/    result + cb(1)/' "$client"
+test_client false E039
+choice 'match flag { hidden => forward }'
+choice_check true
+choice 'match twice { forward => forward }'
+choice_check false
+for expr in 'if trace_flag(flag) { forward } else { via }' \
+            'match trace_flag(flag) { true => forward, false => via }';do
+    choice "$expr"
+    sed -i -e '/^fn choose/i fn trace_flag(flag:bool) -> bool with IO { print_int(8) flag }' \
+        -e 's/choose(flag:bool, e:Evidence) -> i64 {/choose(flag:bool, e:Evidence) -> i64 with IO {/' "$client"
+    test_client true 849820
+done
+[[ $passed == 22 && $rejected == 36 ]]
+echo "CALLEE_CHOICE_OK executed=$passed rejected=$rejected"
+
+# Exercise the real decision-register table past the inline storage limit.
+# A newer record for the same key must beat a hit in the inline array.
+{
+    sed -n '/^var IFC_KEY:/,/^fn ifc_expr_key(/{ /^fn ifc_expr_key(/!p; }
+            /^fn ifc_note(/,/^}/p
+            /^fn ifc_find(/,/^}/p' self-hosted/ir/lower.sio
+    cat <<'SIO'
+fn main() -> i64 with IO, Mut, Panic, Div, Alloc {
+    var i: i64 = 1
+    while i <= 4200 {
+        ifc_note(i,i+10)
+        i = i+1
+    }
+    if ifc_find(1) != 11 || ifc_find(4096) != 4106 { return 1 }
+    if ifc_find(4097) != 4107 || ifc_find(4200) != 4210 { return 2 }
+    ifc_note(1,99)
+    if ifc_find(1) != 99 || ifc_find(0) != -1 { return 3 }
+    IFC_N = 0
+    IFC_SPILL = None
+    IFC_EPOCH = IFC_EPOCH + 1
+    if ifc_find(1) != -1 || ifc_find(4097) != -1 { return 4 }
+    print_int(4200)
+    0
+}
+SIO
+} >"$client"
+test_client true 4200
+echo 'DECISION_REGISTERS_OK entries=4200'
+
+# The checker substitutes aliases from the result backwards. Compute the
+# reference independently by introducing each binding in source order.
+lean4 -o "$tmp/LinearForwardScope.olean" formal/LinearForwardScope.lean | tee "$tmp/scope-audit"
+require_nonempty_file "$tmp/scope-audit" "empty Lean report for LinearForwardScope"
+reports=$(count_matches "^'LinearForwardScope\." "$tmp/scope-audit")
+[[ $reports -eq 7 ]] || gate_fail "expected 7 LinearForwardScope axiom reports, got $reports"
+if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/scope-audit";then exit 1;fi
+printf 'import LinearForwardScope\n#eval LinearForwardScope.rows\n' >"$tmp/scope.lean"
+lean4 "$tmp/scope.lean" >"$tmp/scope-rows"
+passed=0
+rejected=0
+names=(forward other twice hidden)
+while read -r binder original replacement second expected;do
+    choice "match twice { ${names[binder]} => { let saved = ${names[original]}\\n let forward = ${names[replacement]}\\n if flag { saved } else { ${names[second]} } } }"
+    choice_check "$expected"
+done <"$tmp/scope-rows"
+[[ $passed == 9 && $rejected == 27 ]]
+echo "FORWARD_SCOPE_ROWS_OK executed=$passed rejected=$rejected"
+choice 'match flag { decision => if decision { via } else { other } }'
+choice_check true
+choice 'match Some(flag) { Some(via) if via => other, _ => via }'
+choice_check true
+choice 'match (flag,true) { (decision,x) => if decision { via } else { forward } }'
+choice_check true
+choice 'match (twice,flag) { (forward,x) => forward }'
+choice_check false
+choice 'match Some(twice) { Some(forward) => { let saved = forward\n let forward = other\n saved }, None => other }'
+choice_check false
+choice 'if flag { let via = via\n via } else { forward }'
+choice_check true
+choice 'if flag { var slot = forward\n let saved = slot\n saved } else { other }'
+choice_check false
+choice 'match twice { forward => { let forward = other\n forward } }'
+choice_check true
+for field in 'decision' 'decision: flagAlias';do
+    name=${field##* }
+    choice "match packet { Selection { $field } => if $name { forward } else { other } }"
+    sed -i '1i struct Selection { decision:bool }
+        /let via = other/a\    let packet = Selection { decision:flag }' "$client"
+    choice_check true
+done
+cp tests/compiler/linear_refill/guardforward.sio "$client"
+choice_check true
+cp tests/run-pass/match_guard_restores_shadow.sio "$client"
+test_client true 4984
+[[ $passed == 18 && $rejected == 30 ]]
+echo "FORWARD_SCOPE_OK executed=$passed rejected=$rejected"
