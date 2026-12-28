@@ -1136,7 +1136,7 @@ fn dep_int_op_fits(op: i64, lv: i64, rv: i64) -> bool with Div {
 
 // Perform a single reduction step on a term. Returns the reduced term ID,
 // or the original term if no reduction is possible.
-fn dep_normalize_step(ctx: &! DepContext, term: i64) -> i64 with Mut, Div, Panic {
+fn dep_reduce_head(ctx: &! DepContext, term: i64) -> i64 with Mut, Div, Panic {
     if term < 0 { return term }
     if term >= ctx.term_count { return term }
 
@@ -1167,6 +1167,7 @@ fn dep_normalize_step(ctx: &! DepContext, term: i64) -> i64 with Mut, Div, Panic
         let inner = ctx.terms[term as usize].left
         if dep_term_kind_is_int_lit(dep_get_kind(ctx, inner)) {
             let v = dep_get_val(ctx, inner)
+            if !dep_int_op_fits(1,0,v) { return term }
             return dep_term_int(ctx, 0 - v)
         }
         return term
@@ -1236,6 +1237,7 @@ fn dep_normalize_step(ctx: &! DepContext, term: i64) -> i64 with Mut, Div, Panic
                 let rv = dep_get_val(ctx, ctx.terms[term as usize].right)
                 if rv == 0 { return term }  // Division by zero: stuck
                 let lv = dep_get_val(ctx, ctx.terms[term as usize].left)
+                if rv == (0 - 1) && lv == (0 - 9223372036854775807) - 1 { return term }
                 return dep_term_int(ctx, lv / rv)
             }
         }
@@ -1250,6 +1252,7 @@ fn dep_normalize_step(ctx: &! DepContext, term: i64) -> i64 with Mut, Div, Panic
                 let rv = dep_get_val(ctx, ctx.terms[term as usize].right)
                 if rv == 0 { return term }
                 let lv = dep_get_val(ctx, ctx.terms[term as usize].left)
+                if rv == (0 - 1) && lv == (0 - 9223372036854775807) - 1 { return term }
                 return dep_term_int(ctx, lv % rv)
             }
         }
@@ -1439,41 +1442,73 @@ fn dep_normalize_step(ctx: &! DepContext, term: i64) -> i64 with Mut, Div, Panic
 // Section 17: Full Normalization (with fuel)
 // ============================================================
 
-// Normalize a term to its normal form. Uses fuel to bound evaluation
-// of potentially divergent terms. Returns the fully-reduced term ID.
-fn dep_normalize(ctx: &! DepContext, term: i64) -> i64 with Mut, Div, Panic {
+// Descend only through demanded operands. A frame stores twice the parent
+// index plus the selected side. Path copying preserves shared term nodes.
+// Each successful head reduction spends one unit across the whole path.
+fn dep_normalize_with_fuel(ctx: &! DepContext, term: i64, max_fuel: i64) -> i64 with Mut, Div, Panic {
+    if max_fuel <= 0 { return term }
+    var frames: [i64; 4096] = [0; 4096]
+    var depth: i64 = 0
     var current = term
-    var fuel = ctx.norm_fuel
-
-    while fuel > 0 {
-        let next = dep_normalize_step(ctx, current)
-        if next == current {
-            // No reduction happened; we are at normal form
-            return current
+    var fuel = max_fuel
+    var stuck = false
+    while true {
+        if !stuck && fuel > 0 && current >= 0 && current < ctx.term_count {
+            let next = dep_reduce_head(ctx,current)
+            if next == DEP_INVALID { return DEP_INVALID }
+            if next != current {
+                current = next
+                fuel = fuel-1
+                continue
+            }
+            let k = ctx.terms[current as usize].kind
+            let binary = dep_term_kind_is_binop(k)
+            if binary || dep_term_kind_is_unop(k) || dep_term_kind_is_app(k) ||
+                dep_term_kind_is_if(k) || dep_term_kind_is_fst(k) || dep_term_kind_is_snd(k) {
+                let left = ctx.terms[current as usize].left
+                let lk = dep_get_kind(ctx,left)
+                var child = left
+                var side: i64 = 0
+                if binary && (dep_term_kind_is_int_lit(lk) || dep_term_kind_is_bool_lit(lk)) {
+                    child = ctx.terms[current as usize].right
+                    side = 1
+                }
+                let ck = dep_get_kind(ctx,child)
+                if !dep_term_kind_is_int_lit(ck) && !dep_term_kind_is_bool_lit(ck) {
+                    if depth >= DEP_MAX_TERMS || child < 0 || child >= ctx.term_count { return DEP_INVALID }
+                    frames[depth as usize] = 2*current+side
+                    depth = depth+1
+                    current = child
+                    continue
+                }
+            }
         }
-        current = next
-        fuel = fuel - 1
+        if depth == 0 { break }
+        depth = depth-1
+        let key = frames[depth as usize]
+        let parent = key/2
+        let node = ctx.terms[parent as usize]
+        var l = node.left
+        var r = node.right
+        if key%2 == 0 { l = current } else { r = current }
+        if l == node.left && r == node.right {
+            current = parent
+            stuck = true
+        } else {
+            current = dep_alloc_term_full(ctx,node.kind,node.val,l,r,node.var_id,node.body)
+            if current == DEP_INVALID { return DEP_INVALID }
+        }
     }
-
-    // Ran out of fuel; return whatever we have
     current
 }
 
-// Normalize with explicit fuel limit (does not use context's norm_fuel).
-fn dep_normalize_with_fuel(ctx: &! DepContext, term: i64, max_fuel: i64) -> i64 with Mut, Div, Panic {
-    var current = term
-    var fuel = max_fuel
+fn dep_normalize_step(ctx: &! DepContext, term: i64) -> i64 with Mut, Div, Panic {
+    dep_normalize_with_fuel(ctx,term,1)
+}
 
-    while fuel > 0 {
-        let next = dep_normalize_step(ctx, current)
-        if next == current {
-            return current
-        }
-        current = next
-        fuel = fuel - 1
-    }
-
-    current
+fn dep_normalize(ctx: &! DepContext, term: i64) -> i64 with Mut, Div, Panic {
+    let fuel = ctx.norm_fuel
+    dep_normalize_with_fuel(ctx,term,fuel)
 }
 
 // ============================================================
