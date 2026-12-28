@@ -144,6 +144,7 @@ def evaluate(
     expected: int | set[int] = 0,
     env: dict[str, str] | None = None,
     raw_report: bool = True,
+    fixture_report: Path | None = None,
 ) -> tuple[dict[str, Any], subprocess.CompletedProcess[str]]:
     command = [
         sys.executable,
@@ -162,7 +163,9 @@ def evaluate(
         "--engine-identity",
         "Madaros gate fixture",
     ]
-    if raw_report and mode != "off":
+    if fixture_report is not None:
+        command.extend(("--closure-report", str(fixture_report)))
+    elif raw_report and mode != "off":
         report = receipt.with_suffix(".closure.tsv")
         write_gate_closure_report(src, manifest.parent, report, env=env)
         command.extend(("--closure-report", str(report)))
@@ -304,6 +307,36 @@ def assert_unknowns(root: Path) -> None:
     src = source(root, "core/main.sio", "missing::module")
     receipt, _ = evaluate(src, unclassified_manifest, root / "unresolved.json", expected=21)
     check(receipt["graph"]["unresolved_imports"], "unresolved import missing from graph")
+
+    # The compiler may return an otherwise well-formed header while
+    # declaring an incomplete import graph. Never promote that to OK.
+    dependency(root, "core/indirect.sio", "missing::nested")
+    src = source(root, "core/main.sio", "core::indirect")
+    receipt, _ = evaluate(src, unclassified_manifest, root / "indirect.json", expected=21)
+    check(receipt["graph"]["unresolved_imports"], "missing transitive use vanished")
+    src = source(root, "core/main.sio", "core::dep")
+    for label, metadata, code in (
+        ("legacy", "", 0),
+        ("bounded", "edge_capacity\t1\n", 0),
+        ("invalid", "edge_capacity\t-1\n", 21),
+        ("zero", "edge_capacity\t0\n", 21),
+        ("repeat", "edge_capacity\t2\nedge_capacity\t1\n", 21),
+        ("overflow", "edge_capacity\t1\nedge\tcore/main.sio\tcore/dep.sio\n", 21),
+        ("failed", "failed_path\tcore/dep.sio\n", 21),
+        ("unexpected", "unknown_record\t42\n", 21),
+    ):
+        fixture = write(
+            root / f"{label}.tsv",
+            "SOUNIO_BOUNDARY_CLOSURE_V1\nstatus\tcomplete\ncapacity\t256\n"
+            "saturated\tfalse\nparse_failed\tfalse\n"
+            "node\tcore/main.sio\nnode\tcore/dep.sio\n"
+            "edge\tcore/main.sio\tcore/dep.sio\n" + metadata,
+        )
+        receipt, _ = evaluate(
+            src, unclassified_manifest, root / f"{label}.json",
+            fixture_report=fixture, expected=code,
+        )
+        check(receipt["verdict"] == ("OK" if code == 0 else "UNKNOWN"), label)
 
     saturated_root = root / "saturated-raw"
     for index in range(257):
