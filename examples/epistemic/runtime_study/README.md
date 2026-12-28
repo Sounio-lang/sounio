@@ -97,3 +97,61 @@ Set `SOUNIO_TRACE_RECORDS=1` to inject file sync, link and directory sync
 errors via strace. In all three cases the example reports failure 1 for
 study 42. Only the last case leaves a visible record. The gate compares
 its bytes and replays it before accepting the recovery behavior.
+
+## Read a file whose family is unknown
+
+A program can handle several kinds of evidence on the same input path.
+The [reader](route.sio) below accepts a contrast or an acquisition policy.
+
+```sio
+let value = route_study("incoming.evd", rejected,
+    FCausalEffect: accepted, FAcquisitionPolicy: policy)
+```
+
+Declare each supported built-in family once. The optional final
+`ceiling: 10000` sets one common observation ceiling. The path expression
+runs once. The reader checks file size, then uses one buffer to compare
+the complete V4 contract for each candidate of matching size. Family
+labels select locally compiled relations. The file cannot add an arm.
+A new call can observe a different file.
+
+Each named receiver takes an i64 study ID and a
+`FiniteEvidence<Family,RuntimeStudy>` for its label. Only the selected
+receiver runs, after the ID, computation and signed claim pass validation.
+If nothing qualifies, the fallback takes one i64 reason. Code 1 covers
+unreadable input, unknown contracts, invalid domains and inconsistent
+claims. Code 2 reports a failed premise of a matched model. Neither
+failure supplies a witness or study ID.
+
+The call requires IO, Epistemic and the effects of all receivers.
+All functions must return i64 or the same exact evidence payload type.
+The [payload example](route_payload.sio) uses a separately validated
+reserve from study 42. It returns that reserve on failure even if the
+rejected file names another study. This is an application recovery choice.
+
+```sh
+for name in route route_payload; do
+    "$SOUC_BIN" build "$src/$name.sio" -o "$work/$name"
+done
+(
+    cd "$work"
+    cp contrast.evd incoming.evd
+    ./route
+    ./route_payload
+)
+# study 42 contrast -7
+# 42 5
+```
+
+Run `SOUNIO_TRACE_RECORDS=1 bash scripts/ci/study_route_gate.sh` with
+the same prerequisites plus strace. One generated reader covers all 49
+built-in models. The gate compares the handler, ID and value for all four
+writer/reader architecture combinations. It traces a last-arm match on
+x86-64 and checks rejected signatures, effects and duplicate labels.
+
+[StudyRoute.lean](../../../formal/StudyRoute.lean) proves that the encoded
+V4 body uniquely determines a local contract, characterizes selection
+and successful delivery, and proves invariance under reordering. These
+proofs assume parsed fields and a supplied model evaluation. Native
+tests exercise parsing, code generation and IO. The operation does not
+verify instrument identity, calibration or freshness.
