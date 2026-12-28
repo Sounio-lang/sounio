@@ -1,0 +1,1 @@
+Variant patterns now reject unrelated enum owners and undeclared tags with E478, including borrowed subjects and named payloads. Generic instances recognize their registered template. Integer discriminants retain support for declared unit tags.

@@ -1,0 +1,300 @@
+<!-- docs:meta
+topic_id: repo.examples.epistemic.runtime-study.readme
+authority: repo_only
+audience: users
+last_validated: unvalidated
+validated_by: none
+source_of_truth: docs/governance/topic-registry.v1.json#repo.examples.epistemic.runtime-study.readme
+-->
+
+# Studies identified at acquisition time
+
+The [writer](writer.sio) and [reader](reader.sio) use the byte length of
+`study.dat` as a synthetic external study number. The two programs are
+compiled independently. Run from the repository root with a source build
+that includes runtime studies.
+
+```sh
+source scripts/lib/resolve_souc.sh
+sounio_require_souc
+work=$(mktemp -d)
+src=examples/epistemic/runtime_study
+for name in writer reader discover pair; do
+    "$SOUC_BIN" build "$src/$name.sio" -o "$work/$name"
+done
+(
+    cd "$work"
+    printf '%42s' '' >study.dat
+    ./writer
+    ./reader
+    printf x >>study.dat
+    ./reader
+    ./discover
+    ./pair
+)
+# study 42 contrast -7
+# study 42 contrast -7
+# study 43 failure 1
+# study 42 contrast -7
+# 12 -1 42
+```
+
+## What the type guarantees
+
+`EvidenceAttempt<FCausalEffect,RuntimeStudy>` carries a fixed family
+and one study ID selected during execution. The checker distinguishes
+this type from every statically indexed attempt, including S42. Two
+values of the runtime type can have different IDs. When a calculation
+requires the same study, compare their IDs as in [pair.sio](pair.sio).
+
+* `try_study(id,"FCausalEffect",12,5)` checks the relation without file IO.
+  Positive i64 IDs through 9223372036854775807 are accepted. Invalid IDs
+  become domain failures.
+* `try_record_study(id,"FCausalEffect",path,12,5)` and
+  `replay_study(id,"FCausalEffect",path)` require Epistemic and IO.
+  Each returns a linear attempt. The writer reports unconfirmed publication
+  as failure 1, including when the name already exists. The reader checks
+  the full requested ID and the local relation before delivering a witness.
+  They use the same [V4 file format](../evidence_records/README.md) as
+  the statically indexed operations.
+* [`discover_study("FCausalEffect",path)`](discover.sio) requires Epistemic
+  and IO. Use it when the family is known but the study ID is stored only
+  in the record. The optional named `ceiling` follows the same rules as
+  replay. The compiler reads the ID from the same buffer as the observations,
+  requires a positive i64, matches the rest of the contract and recomputes
+  the result. The attempt exposes the ID only on success. Both malformed
+  records (failure 1) and false premises (failure 2) report ID zero.
+  A different positive ID on an otherwise valid record is accepted as a
+  different study. Use `replay_study` to enforce a known ID. Neither operation
+  authenticates the issuer.
+* `resolve_study(t,accepted,failed)` consumes the attempt once. The two
+  [handlers](handlers.sio) take the i64 ID followed by a witness
+  or a linear failure for the declared family. For operations with a requested
+  ID, that ID is returned even when invalid. Discovery has no requested ID.
+  `resolve_evidence` remains available for handlers that only need the packet.
+* `study_id` projects the ID from a runtime witness or a frozen runtime
+  payload. Static payloads use `seal_id` and `seal_family`.
+  `runtime_payload` packs a static payload into a new runtime payload with
+  the same family, metric, scalar and ID. It accepts no replacement ID.
+  The original static value remains usable.
+
+The pair example uses two equal charges. The join sums them only when both
+IDs equal the expected maximum. It reports −1 for an adjacent ID. On an
+invalid request the worker supplies a separately validated charge from
+study 42. The join reports 42 so that this recovery is observable. This
+is a policy chosen by the example. Applications must decide whether a
+reserve is appropriate.
+
+## Require independently supplied observations
+
+Use `replay_study_inputs` when an independent manifest identifies the
+acquisition that a file must describe. For example, observations 12 and
+5 give the same signed contrast as 13 and 6. The following call can
+accept the first pair only.
+
+```sio
+let attempt = replay_study_inputs(42,"FCausalEffect","contrast.evd",12,5)
+print_int(report(attempt))
+```
+
+The arguments follow `try_record_study` including the optional final
+`ceiling:` literal. Supply the full natural arity, in order, as i64
+expressions. The checker requires IO and Epistemic and returns a linear
+`EvidenceAttempt<Family,RuntimeStudy>`. The study, path and observations
+are evaluated once in that order, even on a missing file or invalid ID.
+The decoder compares the observations immediately after the V4 header
+and local program. A mismatch returns failure 1 with the requested ID.
+Only matching observations reach the normal computation, premise and
+signed claim checks. The operation never publishes a file. Existing
+`replay_study` continues to take observations from the record.
+
+### Instrument and sample example
+
+[acquire.sio](acquire.sio) and [verify.sio](verify.sio) compile separately.
+They use [instrument.sio](instrument.sio) to read exactly 20 ASCII
+digits from stable regular files. Each of five fields has four digits.
+In order they give the study, device, sample, missed readings and
+scheduled readings. IDs and the schedule must be positive. A successful
+result is the missed count per thousand rounded down. The example
+prints the negative failure code on rejection.
+
+```bash
+source scripts/lib/resolve_souc.sh
+sounio_require_souc
+export SOUNIO_STDLIB_PATH="$PWD/stdlib"
+work=$(mktemp -d)
+for name in acquire verify;do
+    "$SOUC_BIN" build "examples/epistemic/runtime_study/$name.sio" -o "$work/$name"
+done
+(
+    cd "$work"
+    printf 00420017002300030020 >observed.dat
+    ./acquire
+    printf 00420017002300030020 >expected.dat
+    ./verify
+    printf 00420017002300060040 >expected.dat
+    ./verify
+)
+# 150
+# 150
+# -1
+```
+
+Both rates equal 150. The second manifest asks for different counts.
+Changing just the device or sample also rejects the record. The
+manifest must come from a trusted independent channel. Supplying both
+files from the same untrusted source cannot establish origin. The device
+and sample are explicit model inputs. The resulting witness retains
+the family and study, without separate device or sample type indices.
+This example provides neither physical device authentication nor
+freshness. Keep files stable during size checks and reads.
+
+Run `bash scripts/ci/runtime_study_gate.sh` with a rebuilt compiler.
+The Lean model in `formal/BoundObservations.lean` proves exact vector
+agreement given equal contract lengths, using the existing signed
+delivery theorem. File IO, generated machine code and the provenance
+of expected values are outside this proof.
+
+## Check sample age and provenance at replay
+
+Use the V6 operations when a record must match a particular acquisition
+and the caller has a trusted reference tick. [window.sio](window.sio)
+uses study 42, device 17, acquisition sequence 23 and capture tick 100.
+
+```sio
+let attempt = replay_sample_at(42,"FCausalEffect","sample.evd",
+    17,23,100,110,10,12,5)
+print_int(report(attempt))
+```
+
+* `try_record_sample(id,family,path,device,sequence,captured,inputs...)`
+  publishes a V6 record. The ID, device and sequence are positive i64
+  values. The capture tick is a nonnegative i64. Invalid stamps fail
+  before publication.
+* `replay_sample_at(id,family,path,device,sequence,captured,now,max_age,inputs...)`
+  requires the exact same stamp, study, model contract and ordered
+  observations. The caller sets the reference tick and age budget.
+  Neither policy value comes from the file.
+* Both calls require Epistemic and IO and return a linear
+  `EvidenceAttempt<Family,RuntimeStudy>`. Built-in and source models
+  accept their natural input count and an optional final `ceiling:`
+  literal. The ceiling applies to observations only. Invalid time,
+  mismatched identity or file errors use failure 1. A failed model
+  premise uses failure 2 after the record and time checks.
+* The validity interval includes both endpoints. The reader requires
+  `0 <= captured <= now` and `now - captured <= max_age`. Zero age
+  therefore permits only the capture tick. Negative age always fails.
+  The compiler checks order before subtraction and never adds the budget
+  to the capture tick.
+
+V6 keeps the V4 decimal encoding. Word 1 (zero based) is 6. After the
+last local instruction and before the first observation come three
+additional words in order, device, sequence and capture tick. The signed
+claim remains last. V4 readers cannot consume V6. The V6 reader rejects
+other versions, including the V5 calibration format.
+
+```bash
+source scripts/lib/resolve_souc.sh
+sounio_require_souc
+work=$(mktemp -d)
+"$SOUC_BIN" build examples/epistemic/runtime_study/window.sio -o "$work/window"
+(cd "$work" && ./window)
+# study 42 contrast -7
+# study 42 contrast -7
+# study 42 failure 1
+# study 42 failure 1
+```
+
+The application must obtain the stamp independently, use a common
+epoch and tick unit, and supply a trustworthy reference time. This is
+an age check at the supplied instant. The witness retains the existing
+runtime study type. It does not expire automatically after delivery.
+The file format does not authenticate the instrument, guarantee
+monotonic clocks, or prevent repeated reads inside the validity window.
+
+`formal/SampleWindow.lean` proves the arithmetic and delivery conditions
+for decoded words. `scripts/ci/runtime_study_gate.sh` compares native
+and AArch64 output with 160 Lean rows including the i64 boundary and
+cross-reads files from the other target. The proof assumes decoded
+words and excludes device authenticity, IO and machine-code correctness.
+
+## Reproduction and proof boundary
+
+Run `bash scripts/ci/runtime_study_gate.sh` on x86-64 Linux with
+qemu-aarch64 and Lean matching formal/lean-toolchain. The gate builds each
+producer and consumer, compares static and runtime files, runs two worker
+join modes, and exercises invalid contracts. [RuntimeStudy.lean](../../../formal/RuntimeStudy.lean)
+proves the exact delivery criterion for a supplied relation result, rejection
+of different IDs, round trips, disjoint type tags and preservation of the
+study during packing. The discovery theorems characterize the pair
+of ID and value and prove that the released ID is nonzero exactly when
+replay at the recorded ID succeeds, given the computed relation result.
+The gate changes every fixed word of a policy contract separately, checks
+the two ID boundaries outside the domain and exercises both failure codes.
+Tests exercise the IR, process transport and native
+code. These IDs do not authenticate a physical instrument or establish
+freshness, calibration or chain of custody.
+
+Set `SOUNIO_TRACE_RECORDS=1` to inject file sync, link and directory sync
+errors via strace. In all three cases the example reports failure 1 for
+study 42. Only the last case leaves a visible record. The gate compares
+its bytes and replays it before accepting the recovery behavior.
+
+## Read a file whose family is unknown
+
+A program can handle several kinds of evidence on the same input path.
+The [reader](route.sio) below accepts a contrast or an acquisition policy.
+
+```sio
+let value = route_study("incoming.evd", rejected,
+    FCausalEffect: accepted, FAcquisitionPolicy: policy)
+```
+
+Declare each supported family once. Labels can also refer to visible
+[source models](../source_models/README.md). The optional final
+`ceiling: 10000` sets one common observation ceiling. The path expression
+runs once. The reader checks file size, then uses one buffer to compare
+the complete V4 contract for each candidate of matching size. Family
+labels select locally compiled relations. The file cannot add an arm.
+A new call can observe a different file.
+
+Each named receiver takes an i64 study ID and a
+`FiniteEvidence<Family,RuntimeStudy>` for its label. Only the selected
+receiver runs, after the ID, computation and signed claim pass validation.
+If nothing qualifies, the fallback takes one i64 reason. Code 1 covers
+unreadable input, unknown contracts, invalid domains and inconsistent
+claims. Code 2 reports a failed premise of a matched model. Neither
+failure supplies a witness or study ID.
+
+The call requires IO, Epistemic and the effects of all receivers.
+All functions must return i64 or the same exact evidence payload type.
+The [payload example](route_payload.sio) uses a separately validated
+reserve from study 42. It returns that reserve on failure even if the
+rejected file names another study. This is an application recovery choice.
+
+```sh
+for name in route route_payload; do
+    "$SOUC_BIN" build "$src/$name.sio" -o "$work/$name"
+done
+(
+    cd "$work"
+    cp contrast.evd incoming.evd
+    ./route
+    ./route_payload
+)
+# study 42 contrast -7
+# 42 5
+```
+
+Run `SOUNIO_TRACE_RECORDS=1 bash scripts/ci/study_route_gate.sh` with
+the same prerequisites plus strace. One generated reader covers all 49
+built-in models. The gate compares the handler, ID and value for all four
+writer/reader architecture combinations. It traces a last-arm match on
+x86-64 and checks rejected signatures, effects and duplicate labels.
+
+[StudyRoute.lean](../../../formal/StudyRoute.lean) proves that the encoded
+V4 body uniquely determines a local contract, characterizes selection
+and successful delivery, and proves invariance under reordering. These
+proofs assume parsed fields and a supplied model evaluation. Native
+tests exercise parsing, code generation and IO. The operation does not
+verify instrument identity, calibration or freshness.
