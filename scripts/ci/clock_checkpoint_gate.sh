@@ -2,6 +2,8 @@
 # ADR-009. Verify process restart, prefix agreement and SC1 bytes.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+source scripts/lib/gate_assert.sh
+gate_name clock_checkpoint
 source scripts/lib/resolve_souc.sh
 sounio_require_souc
 tmp=$(mktemp -d)
@@ -14,7 +16,9 @@ for mod in EvidenceTransport OperationalPayload BuiltinRecord SampleWindow Evide
     lean4 -o "$tmp/$mod.olean" "formal/$mod.lean" >"$tmp/$mod.log" || { cat "$tmp/$mod.log";exit 1; }
     if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/$mod.log";then exit 1;fi
 done
-[[ $(grep -c "^'ClockCheckpoint\." "$tmp/ClockCheckpoint.log") == 6 ]]
+require_nonempty_file "$tmp/ClockCheckpoint.log" "empty Lean report for ClockCheckpoint"
+reports=$(count_matches "^'ClockCheckpoint\." "$tmp/ClockCheckpoint.log")
+[[ $reports -eq 6 ]] || gate_fail "expected 6 ClockCheckpoint axiom reports, got $reports"
 grep '^83 67 49 ' "$tmp/ClockCheckpoint.log" >"$tmp/wire"
 cp examples/epistemic/runtime_study/{checkpoint.sio,resume.sio,handlers.sio,start.dat,now.dat} "$tmp"
 cat >"$tmp/verify.sio" <<'SIO'
