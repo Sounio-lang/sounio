@@ -3230,6 +3230,7 @@ fn checker_store_from_value(dst: *mut Checker, src: Checker) with Mut, Panic, Di
     (*dst).projection_depth = src.projection_depth
     (*dst).reborrow_depth = src.reborrow_depth
     (*dst).complexity_budget = src.complexity_budget
+    (*(*dst).const_ints).local_view = (*src.const_ints).local_view
     (*(*dst).const_ints).head = (*src.const_ints).head
     (*(*dst).const_ints).count = (*src.const_ints).count
     (*(*dst).const_ints).scope_top = (*src.const_ints).scope_top
@@ -6238,6 +6239,62 @@ fn checker_const_reference(t: *mut ConstIntTable, name: Name, expr: Option<Box<E
         }
     }
     checker_const_link(t, name, 0, 0, (*t).count, target)
+}
+
+// Direct local reference bindings and reads of *r do not hand the
+// reference to an opaque consumer. Never suppress nested calls or indices.
+fn checker_const_local_view(expr: Option<Box<Expr>>) -> bool with Mut, Panic, Div, Alloc {
+    let rhs = expr_opt_get(expr)
+    if rhs == 0 as *mut Expr { return false }
+    if (*rhs).kind == ExprKind::ExprIdent { return true }
+    if (*rhs).kind != ExprKind::ExprUnary || (*rhs).un_op != UnaryOp::OpRefMut { return false }
+    checker_direct_receiver((*rhs).left).len > 0
+}
+
+fn checker_const_expose(t: *mut ConstIntTable, name: Name) with Mut, Panic, Div, Alloc {
+    if (*t).local_view { return }
+    let target = checker_const_target(t, name)
+    if target >= 0 { checker_const_write(t, target, 0, 0) }
+    else { checker_const_write(t, checker_const_origin(t, name), 0, 0) }
+}
+
+// A compound assignment stores the result of the operation. Reuse the
+// constant evaluator's overflow checks before doing any host arithmetic.
+fn checker_const_update(t: *mut ConstIntTable, dest: i64, op: AssignOp, wide: bool, known: i64, rhs: i64) with Mut, Panic, Div, Alloc {
+    if dest < 0 { return }
+    if op == AssignOp::AssignEq {
+        checker_const_write(t, dest, known, rhs)
+        return
+    }
+    let old = checker_const_fact(t, dest)
+    if wide && known == 1 && old.0 {
+        let lv = old.1
+        if op == AssignOp::AssignAdd && checker_const_int_op_fits(BinaryOp::OpAdd,lv,rhs) {
+            checker_const_write(t,dest,1,lv + rhs)
+            return
+        }
+        if op == AssignOp::AssignSub && checker_const_int_op_fits(BinaryOp::OpSub,lv,rhs) {
+            checker_const_write(t,dest,1,lv - rhs)
+            return
+        }
+        if op == AssignOp::AssignMul && checker_const_int_op_fits(BinaryOp::OpMul,lv,rhs) {
+            checker_const_write(t,dest,1,lv * rhs)
+            return
+        }
+        if op == AssignOp::AssignDiv && checker_const_int_op_fits(BinaryOp::OpDiv,lv,rhs) {
+            checker_const_write(t,dest,1,lv / rhs)
+            return
+        }
+        if op == AssignOp::AssignRem && checker_const_int_op_fits(BinaryOp::OpRem,lv,rhs) {
+            checker_const_write(t,dest,1,lv % rhs)
+            return
+        }
+        if op == AssignOp::AssignBitXor {
+            checker_const_write(t,dest,1,lv ^ rhs)
+            return
+        }
+    }
+    checker_const_write(t,dest,0,0)
 }
 
 // Only an unconditionally evaluated block expression exports exact writes.
@@ -11886,7 +11943,7 @@ fn checker_check_ident_named(c: *mut Checker, name: Name, span: Span) -> TypeEnt
         return ty_error()
     }
     let ident_ty = checker_read_callable(&!(*c).borrows, name, (*c).env.lookup(name))
-    if ident_ty.kind == TypeKind::TyRefMut { checker_const_write((*c).const_ints, checker_const_target((*c).const_ints, name), 0, 0) }
+    if ident_ty.kind == TypeKind::TyRefMut && !(*(*c).const_ints).local_view { checker_const_write((*c).const_ints, checker_const_target((*c).const_ints, name), 0, 0) }
     if checker_is_linear_type_inplace(c, ident_ty) && (*c).suppress_linear_consume_depth == 0 {
         if borrow_is_borrowed(&(*c).borrows, name) {
             checker_report_error_at_inplace(c, span, 38, 3, 0, 0)
@@ -11921,7 +11978,11 @@ fn checker_check_binary_fields(c: *mut Checker, span: Span, left: Option<Box<Exp
 fn checker_check_unary_fields(c: *mut Checker, span: Span, op: UnaryOp, operand: Option<Box<Expr> >) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
     let outer_reborrow = (*c).reborrow_depth
     (*c).reborrow_depth = checker_reborrow_depth(op, (*c).expr_depth)
+    let view_table = (*c).const_ints
+    let prior_view = (*view_table).local_view
+    (*view_table).local_view = prior_view || (op == UnaryOp::OpDeref && checker_direct_receiver(operand).len > 0)
     let operand_ty = checker_check_opt_expr_inplace(c, operand)
+    (*view_table).local_view = prior_view
     (*c).reborrow_depth = outer_reborrow
     let result = unary_result_type(op, operand_ty)
     if op == UnaryOp::OpDeref {
@@ -15739,7 +15800,7 @@ fn checker_take_borrow_inplace(c: *mut Checker, name: Name, want_excl: bool) -> 
         }
         if want_excl {
             let code = borrow_try_exclusive_borrow_mut(&!(*c).borrows, name)
-            if code == 0 { checker_const_write((*c).const_ints, checker_const_origin((*c).const_ints, name), 0, 0) }
+            if code == 0 { checker_const_expose((*c).const_ints, name) }
             return code
         }
         return borrow_try_shared_borrow_mut(&!(*c).borrows, name)
@@ -15864,7 +15925,11 @@ fn checker_check_unary_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
     if named_borrow { (*c).suppress_linear_consume_depth = (*c).suppress_linear_consume_depth + 1 }
     let outer_reborrow = (*c).reborrow_depth
     (*c).reborrow_depth = checker_reborrow_depth(e.un_op, (*c).expr_depth)
+    let view_table = (*c).const_ints
+    let prior_view = (*view_table).local_view
+    (*view_table).local_view = prior_view || (e.un_op == UnaryOp::OpDeref && checker_direct_receiver(e.left).len > 0)
     let operand_ty = checker_check_opt_expr_inplace(c, e.left)
+    (*view_table).local_view = prior_view
     (*c).reborrow_depth = outer_reborrow
     if named_borrow { (*c).suppress_linear_consume_depth = (*c).suppress_linear_consume_depth - 1 }
     if e.un_op == UnaryOp::OpRefMut {
@@ -32200,7 +32265,7 @@ fn checker_check_ident_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
         return ty_error()
     }
     let ident_ty = checker_read_callable(&!(*c).borrows, e.name, type_env_lookup(&(*c).env, e.name))
-    if ident_ty.kind == TypeKind::TyRefMut { checker_const_write((*c).const_ints, checker_const_target((*c).const_ints, e.name), 0, 0) }
+    if ident_ty.kind == TypeKind::TyRefMut && !(*(*c).const_ints).local_view { checker_const_write((*c).const_ints, checker_const_target((*c).const_ints, e.name), 0, 0) }
     if ident_ty.kind == TypeKind::TyNamed && name_eq_lit(ident_ty.name,"$EvidencePrefix") {
         checker_report_error_at_inplace(c,e.span,476,0,0,0)
         return ty_error()
@@ -33327,7 +33392,11 @@ fn checker_check_binding_init_expr_inplace(c: *mut Checker, opt: Option<Box<Expr
 fn checker_check_let_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
     (*c).last_literal_kind = 0  // reset before checking init expr
     let ann_ty = checker_lower_opt_type_inplace(c, s.ty)
+    let view_table = (*c).const_ints
+    let prior_view = (*view_table).local_view
+    (*view_table).local_view = checker_const_local_view(s.expr)
     let init_ty = checker_check_binding_init_expr_inplace(c, s.expr, ann_ty)
+    (*view_table).local_view = prior_view
     if checker_name_is_destructure_temp(s.name) {
         match s.target {
             Some(marker) => {
@@ -33536,7 +33605,11 @@ fn checker_check_let_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with Mu
 fn checker_check_var_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
     (*c).last_literal_kind = 0
     let ann_ty = checker_lower_opt_type_inplace(c, s.ty)
+    let view_table = (*c).const_ints
+    let prior_view = (*view_table).local_view
+    (*view_table).local_view = checker_const_local_view(s.expr)
     let init_ty = checker_check_binding_init_expr_inplace(c, s.expr, ann_ty)
+    (*view_table).local_view = prior_view
     var bind_ty = init_ty
     if ann_ty.kind != TypeKind::TyUnknown {
         let int_lit_narrow = (*c).last_literal_kind == 1
@@ -34010,13 +34083,13 @@ fn checker_check_assign_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with
                     let dest = checker_const_target((*c).const_ints, ref_name)
                     if dest >= 0 {
                         let fact = checker_eval_const_int_opt_expr_mut(c, s.expr)
-                        checker_const_write((*c).const_ints, dest, fact.0, fact.1)
+                        checker_const_update((*c).const_ints, dest, s.assign_op, target_ty.kind == TypeKind::TyI64, fact.0, fact.1)
                     }
                 }
             }
             if (*target).kind == ExprKind::ExprIdent {
                 let rhs_pair = checker_eval_const_int_opt_expr_mut(c, s.expr)
-                checker_const_assign((*c).const_ints, (*target).name, rhs_pair.0, rhs_pair.1)
+                checker_const_update((*c).const_ints, checker_const_origin((*c).const_ints, (*target).name), s.assign_op, target_ty.kind == TypeKind::TyI64, rhs_pair.0, rhs_pair.1)
                 // N2 reassignment join (codex ruling 2026-08-23; env-φ
                 // refinement round 3). `var x = measure(1); x = measure(2)`
                 // must not leave x's env binding pinned to measure(1)'s
@@ -47690,7 +47763,11 @@ impl Checker {
         let ann_pair = c.lower_opt_type(s.ty)
         c = ann_pair.0
         let ann_ty = ann_pair.1
+        let view_table = c.const_ints
+        let prior_view = (*view_table).local_view
+        (*view_table).local_view = checker_const_local_view(s.expr)
         let init_pair = c.check_binding_init_expr(s.expr, ann_ty)
+        (*view_table).local_view = prior_view
         c = init_pair.0
         let init_ty = init_pair.1
         // Determine binding type: annotation if present, else init type
@@ -47786,7 +47863,11 @@ impl Checker {
         let ann_pair = c.lower_opt_type(s.ty)
         c = ann_pair.0
         let ann_ty = ann_pair.1
+        let view_table = c.const_ints
+        let prior_view = (*view_table).local_view
+        (*view_table).local_view = checker_const_local_view(s.expr)
         let init_pair = c.check_binding_init_expr(s.expr, ann_ty)
+        (*view_table).local_view = prior_view
         c = init_pair.0
         var init_ty = init_pair.1
         if ann_ty.kind == TypeKind::TyRawPtr {
@@ -48005,13 +48086,13 @@ impl Checker {
                         let dest = checker_const_target(c.const_ints, ref_name)
                         if dest >= 0 {
                             let fact = eval_const_int_opt_expr(c, s.expr)
-                            checker_const_write(c.const_ints, dest, fact.0, fact.1)
+                            checker_const_update(c.const_ints, dest, s.assign_op, target_ty.kind == TypeKind::TyI64, fact.0, fact.1)
                         }
                     }
                 }
                 if (*target).kind == ExprKind::ExprIdent {
                     let rhs_pair = eval_const_int_opt_expr(c, s.expr)
-                    checker_const_assign(c.const_ints, (*target).name, rhs_pair.0, rhs_pair.1)
+                    checker_const_update(c.const_ints, checker_const_origin(c.const_ints, (*target).name), s.assign_op, target_ty.kind == TypeKind::TyI64, rhs_pair.0, rhs_pair.1)
                 }
             }
             None => {}
@@ -48143,7 +48224,7 @@ impl Checker {
                     return (c_err, ty_error())
                 }
                 let ident_ty = checker_read_callable(&!c.borrows, e.name, type_env_lookup(&c.env, e.name))
-                if ident_ty.kind == TypeKind::TyRefMut { checker_const_write(c.const_ints, checker_const_target(c.const_ints, e.name), 0, 0) }
+                if ident_ty.kind == TypeKind::TyRefMut && !(*c.const_ints).local_view { checker_const_write(c.const_ints, checker_const_target(c.const_ints, e.name), 0, 0) }
                 // If this is a linear type variable, mark it as consumed
                 var c2 = c
                 if c2.is_linear_type(ident_ty) && c2.suppress_linear_consume_depth == 0 {
@@ -48750,7 +48831,7 @@ impl Checker {
                     if want_mut {
                         let borrow_result = c.borrows.try_exclusive_borrow(borrow_name)
                         c.borrows = borrow_result.0
-                        if borrow_result.1 == 0 { checker_const_write(c.const_ints, checker_const_origin(c.const_ints, borrow_name), 0, 0) }
+                        if borrow_result.1 == 0 { checker_const_expose(c.const_ints, borrow_name) }
                         if borrow_result.1 != 0 {
                             c = c.report_error_at(e.span, borrow_result.1, 0, 0, 0)
                         }
@@ -48788,7 +48869,11 @@ impl Checker {
         }
         if named_borrow { for_operand.suppress_linear_consume_depth = for_operand.suppress_linear_consume_depth + 1 }
         for_operand.reborrow_depth = checker_reborrow_depth(e.un_op, self.expr_depth)
+        let view_table = for_operand.const_ints
+        let prior_view = (*view_table).local_view
+        (*view_table).local_view = prior_view || (e.un_op == UnaryOp::OpDeref && checker_direct_receiver(e.left).len > 0)
         let pair = for_operand.check_opt_expr(e.left)
+        (*view_table).local_view = prior_view
         var c = pair.0
         c.reborrow_depth = self.reborrow_depth
         if named_borrow { c.suppress_linear_consume_depth = c.suppress_linear_consume_depth - 1 }
@@ -48820,7 +48905,7 @@ impl Checker {
                 } else {
                     let borrow_result = c.borrows.try_exclusive_borrow(borrow_name)
                     c.borrows = borrow_result.0
-                    if borrow_result.1 == 0 { checker_const_write(c.const_ints, checker_const_origin(c.const_ints, borrow_name), 0, 0) }
+                    if borrow_result.1 == 0 { checker_const_expose(c.const_ints, borrow_name) }
                     if borrow_result.1 != 0 {
                         c = c.report_error_at(e.span, borrow_result.1, 0, 0, 0)
                     }
@@ -52009,7 +52094,7 @@ impl Checker {
         } else if param_ty.kind == TypeKind::TyRefMut {
             let borrow_result = c.borrows.try_exclusive_borrow(arg_expr.name)
             c.borrows = borrow_result.0
-            if borrow_result.1 == 0 { checker_const_write(c.const_ints, checker_const_origin(c.const_ints, arg_expr.name), 0, 0) }
+            if borrow_result.1 == 0 { checker_const_expose(c.const_ints, arg_expr.name) }
             if borrow_result.1 != 0 {
                 c = c.report_error_at(call_span, borrow_result.1, 0, 0, 0)
             }
