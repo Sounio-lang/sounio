@@ -127,7 +127,19 @@ while read -r device seq key;do
     printf '    check_pair(%s,%s,"%s.src")\n' "$device" "$seq" "$key" >>"$tmp/key_matrix.sio"
     printf 'study 42 contrast -7\nstudy 42 failure 1\nstudy 42 contrast -7\nstudy 42 failure 1\n' >>"$tmp/key.expected"
 done <"$tmp/keys"
-printf '    0\n}\n' >>"$tmp/key_matrix.sio"
+# Study, tick and observations can all change without allocating another
+# slot for the same device/sequence. Ordinary validation still succeeds.
+cat >>"$tmp/key_matrix.sio" <<'SIO'
+    let a = try_record_sample(43,"FCausalEffect","another.src",17,23,101,14,6)
+    print_int(report(a)) print("\n")
+    let b = replay_sample_at(43,"FCausalEffect","another.src",17,23,101,110,10,14,6)
+    print_int(report(b)) print("\n")
+    let c = consume_acquisition_at(43,"FCausalEffect","another.src",17,23,101,110,10,14,6)
+    print_int(report(c)) print("\n")
+    0
+}
+SIO
+printf 'study 43 contrast -8\nstudy 43 contrast -8\nstudy 43 failure 1\n' >>"$tmp/key.expected"
 printf 'import SampleWindow\n#eval SampleWindow.rows\n' >"$tmp/window.lean"
 lean4 "$tmp/window.lean" >"$tmp/windows"
 [[ $(wc -l <"$tmp/windows") == 160 ]]
