@@ -440,6 +440,39 @@ compiler checks coverage separately. The forward alias gate compares
 zero, one and two calls in each arm for both subject choices and exercises
 additional guards, tuples, Boolean coverage and a callback in the subject.
 
+### Module ownership of enum variants
+
+Two modules can export `Packet` with different variant orders. Qualify
+both the parameter and the pattern when importing both with globs.
+
+```sio
+use alpha::*
+use beta::*
+fn read_a(x:alpha::Packet) -> i64 {
+    match x { alpha::Packet::Sample(n) => n, _ => 0 }
+}
+```
+
+The module identity pass indexes enum declarations before merging the
+programs. For colliding names it appends an internal module suffix to
+declarations, imports, types, constructor paths and patterns. The suffix
+is local to a compilation. It is unsuitable for persistent identity.
+Unqualified references prefer the defining module, then a unique visible
+import. Unresolved qualified owners and ambiguous imports produce
+`module_enum_identity`. A pattern resolved to the other enum produces
+E478. The index holds 4096 declarations and reserves eight bytes of the
+name buffer for a collision suffix.
+
+Run `bash scripts/ci/linear_pattern_gate.sh --native` or use `--arm64`
+with QEMU. The module tests exchange import order, combine payloads 3
+and 9 into 39 and exercise glob, named and braced imports. The four
+theorems in `formal/ModuleEnumOwners.lean` cover lookup under distinct
+resolved keys. The loader, encoding and emitted code are tested separately.
+These tests exercise ordinary enum parameters. A generic parameter in
+a client can still be collected before the imported template is known,
+causing E009 for a concrete return value.
+
+
 ### Exhaustive sum parameters
 
 [forwardsum.sio](forwardsum.sio) calls a closure that consumes evidence

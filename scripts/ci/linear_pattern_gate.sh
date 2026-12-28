@@ -276,3 +276,60 @@ bad_owner 'enum Packet<T> { Sample(T), Empty }
 enum Other<T> { Sample(T), Empty }' 'Packet<i64>' 'Other::Sample(n)'
 [[ $executed == 4 && $rejected == 16 ]]
 echo "VARIANT_OWNERS_OK executed=$executed rejected=$rejected"
+
+lean4 formal/ModuleEnumOwners.lean | tee "$tmp/modules-audit"
+[[ $(grep -c "^'ModuleEnumOwners\." "$tmp/modules-audit") == 4 ]]
+if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/modules-audit";then exit 1;fi
+
+# Identical source names, opposite discriminants, same payload shape.
+cat >"$tmp/alpha.sio" <<'SIO'
+pub enum Packet { Sample(i64), Empty }
+pub fn first() -> Packet { Packet::Sample(3) }
+SIO
+cat >"$tmp/beta.sio" <<'SIO'
+pub enum Packet { Empty, Sample(i64) }
+pub fn second() -> Packet { Packet::Sample(9) }
+SIO
+cat >"$tmp/both" <<'SIO'
+fn read_a(x:alpha::Packet) -> i64 {
+    match x { alpha::Packet::Sample(n) => n, _ => 0 }
+}
+fn read_b(x:beta::Packet) -> i64 {
+    match x { beta::Packet::Sample(n) => n, _ => 0 }
+}
+fn main() -> i64 with IO {
+    print_int(read_a(first()) * 10 + read_b(second()))
+    print("\n")
+    0
+}
+SIO
+for order in 'alpha beta' 'beta alpha';do
+    for module in $order;do echo "use $module::*";done >"$file"
+    cat "$tmp/both" >>"$file"
+    check 39
+    sed -i 's/alpha::Packet::Sample/beta::Packet::Sample/' "$file"
+    reject E478
+done
+cat >"$file" <<'SIO'
+use alpha::*
+use beta::second
+fn inspect(x:Packet) -> i64 {
+    match x { Packet::Sample(n) => n, _ => 0 }
+}
+fn main() -> i64 with IO {
+    print_int(inspect(first()))
+    print("\n")
+    0
+}
+SIO
+check 3
+sed -i 's/use alpha::\*/use alpha::{Packet, first}/' "$file"
+check 3
+sed -i 's/use alpha::{Packet, first}/use alpha::Packet\nuse alpha::first/' "$file"
+check 3
+sed -i '/use beta/d;s/Packet::Sample/beta::Packet::Sample/' "$file"
+reject module_enum_identity
+sed -i '1,2cuse alpha::*\nuse beta::*' "$file"
+sed -i 's/beta::Packet::Sample/Packet::Sample/' "$file"
+reject module_enum_identity
+echo 'MODULE_ENUM_OK executed=5 rejected=4'
