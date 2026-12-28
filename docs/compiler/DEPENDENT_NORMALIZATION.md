@@ -1,3 +1,12 @@
+<!-- docs:meta
+topic_id: repo.docs.compiler.dependent-normalization
+authority: repo_only
+audience: contributors
+last_validated: unvalidated
+validated_by: none
+source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.compiler.dependent-normalization
+-->
+
 # Demand-driven normalization in the dependent checker
 
 The compiler imports `self-hosted/check/dependent.sio`. The tests here
