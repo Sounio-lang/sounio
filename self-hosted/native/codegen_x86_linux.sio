@@ -1826,6 +1826,7 @@ fn native_v2_builtin_id_for_func_ref(func: &IrFunction) -> i64 with Mut, Panic, 
     if name_eq_lit((*func).name, "read_line") { return 100 }
     if name_eq_lit((*func).name, "sample_uniform") { return 107 }
     if name_is_read_file((*func).name) { return 11 }
+    if name_eq_lit((*func).name, "__sounio.clock.write") { return 94 }
     if name_eq_lit((*func).name, "__sounio.record.write") { return 93 }
     if name_is_write_file((*func).name) { return 12 }
     if name_is_append_file((*func).name) { return 92 }
@@ -9182,7 +9183,7 @@ fn emit_record_publish_x86(nc: NativeCompiler) -> NativeCompiler with Mut, Panic
 // write_file(path, buf, n) — handle by value, NOT &buf. We resolve the handle,
 // unpack low bytes into a packed contiguous buffer, then open/write/close.
 // Uses sys_open (O_WRONLY|O_CREAT|O_TRUNC=577), sys_write, sys_close.
-fn emit_builtin_write_file_flags(nc: NativeCompiler, open_flags:i64) -> NativeCompiler with Mut, Panic, Div {
+fn emit_builtin_write_file_flags(nc: NativeCompiler, open_flags:i64, raw_clock:bool) -> NativeCompiler with Mut, Panic, Div {
     var c = nc
     c.code = emit_push_rbp(c.code)
     c.code = emit_mov_rbp_rsp(c.code)
@@ -9204,6 +9205,11 @@ fn emit_builtin_write_file_flags(nc: NativeCompiler, open_flags:i64) -> NativeCo
     // Only the internal record writer has a fourth argument. Reuse
     // the temporary file slot until the private parent has been opened.
     if open_flags == 193 { c.code = emit_store_reg_rbp_disp32(c.code,-48,1) }
+    // Clock checkpoints supply packed, compiler-owned mapping bytes.
+    if raw_clock {
+        c.code = emit_store_reg_rbp_disp32(c.code,-40,6)
+        return emit_record_publish_x86(c)
+    }
     // Resolve buf_handle (rsi) -> object base pointer, save at [rbp-32]
     c.code = emit_mov_reg_reg(c.code, 0, 6)             // rax = rsi (handle)
     c = native_v2_resolve_handle_to_object_base_rax(c)   // rax = object base
@@ -9268,7 +9274,7 @@ fn emit_builtin_write_file_flags(nc: NativeCompiler, open_flags:i64) -> NativeCo
 
 // Both buffer modes share the native-v2 handle unpacking ABI.
 fn emit_builtin_write_file(nc: NativeCompiler) -> NativeCompiler with Mut, Panic, Div {
-    emit_builtin_write_file_flags(nc,577)
+    emit_builtin_write_file_flags(nc,577,false)
 }
 // Only the compiler-generated record path uses exclusive creation.
 fn emit_builtin_record_write(nc: NativeCompiler) -> NativeCompiler with Mut, Panic, Div {
@@ -9278,7 +9284,7 @@ fn emit_builtin_record_write(nc: NativeCompiler) -> NativeCompiler with Mut, Pan
         c.code = emit_ret(c.code)
         return c
     }
-    emit_builtin_write_file_flags(nc,193)
+    emit_builtin_write_file_flags(nc,193,false)
 }
 
 fn emit_builtin_append_file(nc: NativeCompiler) -> NativeCompiler with Mut, Panic, Div {
@@ -9290,7 +9296,7 @@ fn emit_builtin_append_file(nc: NativeCompiler) -> NativeCompiler with Mut, Pani
         c.code=emit_ret(c.code)
         return c
     }
-    emit_builtin_write_file_flags(nc,1089)
+    emit_builtin_write_file_flags(nc,1089,false)
 }
 
 // file_size(path: *u8) -> i64
@@ -11282,6 +11288,7 @@ pub fn compile_ir_function(nc: NativeCompiler, func: IrFunction, fn_index: i64) 
         if name_is_str_from_bytes(func.name) { return emit_builtin_str_from_bytes(c) }
         // M5: file I/O builtins
         if name_is_read_file(func.name) { return emit_builtin_read_file(c) }
+        if name_eq_lit(func.name, "__sounio.clock.write") { return emit_builtin_write_file_flags(c,193,true) }
         if name_eq_lit(func.name, "__sounio.record.write") { return emit_builtin_record_write(c) }
         if name_is_write_file(func.name) { return emit_builtin_write_file(c) }
         if name_is_append_file(func.name) { return emit_builtin_append_file(c) }
@@ -12250,6 +12257,7 @@ pub fn native_v2_builtin_id_for_name(name: Name) -> i64 with Mut, Panic, Div {
     if name_is_str_concat(name) { return 10 }
     if name_is_array_concat(name) { return 72 }
     if name_is_read_file(name) { return 11 }
+    if name_eq_lit(name, "__sounio.clock.write") { return 94 }
     if name_eq_lit(name, "__sounio.record.write") { return 93 }
     if name_is_write_file(name) { return 12 }
     if name_is_append_file(name) { return 92 }
@@ -12399,6 +12407,7 @@ fn native_v2_emit_builtin_by_id_into(nc: &! NativeCompiler, builtin_id: i64) wit
     // array_concat: same persist route as str_concat (large-aggregate miscompile).
     if builtin_id == 72 { native_v2_persist_builtin_emit_into(nc, emit_builtin_array_concat((*nc))); return }
     if builtin_id == 11 { native_v2_persist_builtin_emit_into(nc, emit_builtin_read_file((*nc))); return }
+    if builtin_id == 94 { native_v2_persist_builtin_emit_into(nc, emit_builtin_write_file_flags((*nc),193,true)); return }
     if builtin_id == 93 { native_v2_persist_builtin_emit_into(nc, emit_builtin_record_write((*nc))); return }
     if builtin_id == 12 { native_v2_persist_builtin_emit_into(nc, emit_builtin_write_file((*nc))); return }
     if builtin_id == 92 { native_v2_persist_builtin_emit_into(nc, emit_builtin_append_file((*nc))); return }
@@ -12522,6 +12531,7 @@ pub fn compile_ir_function_v2(nc: NativeCompiler, func: IrFunction, machine_func
         if name_is_str_concat(func.name) { return emit_builtin_str_concat(c) }
         if name_is_array_concat(func.name) { return emit_builtin_array_concat(c) }
         if name_is_read_file(func.name) { return emit_builtin_read_file(c) }
+        if name_eq_lit(func.name, "__sounio.clock.write") { return emit_builtin_write_file_flags(c,193,true) }
         if name_eq_lit(func.name, "__sounio.record.write") { return emit_builtin_record_write(c) }
         if name_is_write_file(func.name) { return emit_builtin_write_file(c) }
         if name_is_append_file(func.name) { return emit_builtin_append_file(c) }
@@ -16002,6 +16012,7 @@ fn compile_ir_function_v2_mut(nc: &! NativeCompiler, func: IrFunction, machine_f
         if name_is_str_concat(func.name) { (*nc) = emit_builtin_str_concat((*nc)); return }
         if name_is_array_concat(func.name) { (*nc) = emit_builtin_array_concat((*nc)); return }
         if name_is_read_file(func.name) { (*nc) = emit_builtin_read_file((*nc)); return }
+        if name_eq_lit(func.name, "__sounio.clock.write") { (*nc) = emit_builtin_write_file_flags((*nc),193,true); return }
         if name_eq_lit(func.name, "__sounio.record.write") { (*nc) = emit_builtin_record_write((*nc)); return }
         if name_is_write_file(func.name) { (*nc) = emit_builtin_write_file((*nc)); return }
         if name_is_append_file(func.name) { (*nc) = emit_builtin_append_file((*nc)); return }
@@ -20643,16 +20654,21 @@ fn a64_record_publish(c: A64PreviewCompiler) -> A64PreviewCompiler with Mut, Pan
     out
 }
 
-fn a64_emit_record_write(c: A64PreviewCompiler) -> A64PreviewCompiler with Mut, Panic, Div {
+fn a64_emit_record_write(c: A64PreviewCompiler, raw_clock: bool) -> A64PreviewCompiler with Mut, Panic, Div {
     var out = c
-    out.code = a64_emit_ldr(out.code, A64_X9, A64_X1, 16)
-    out.code = a64_emit_cmp(out.code, A64_X2, A64_X9)
-    let valid = out.code.len
-    out.code = a64_emit_b_cond(out.code, A64_COND_LS, 0)
-    out.code = a64_emit_mov_imm64(out.code, A64_X0, -1)
-    out.code = a64_emit_ret(out.code)
-    out.code = a64_preview_patch_b_cond_raw(out.code, valid, out.code.len, A64_COND_LS)
-    out = a64_array_byte_source(out, A64_X1)
+    if raw_clock {
+        out.code = a64_emit_mov(out.code,A64_X9,A64_X1)
+        out.code = a64_emit_movz(out.code,A64_X15,1,0)
+    } else {
+        out.code = a64_emit_ldr(out.code, A64_X9, A64_X1, 16)
+        out.code = a64_emit_cmp(out.code, A64_X2, A64_X9)
+        let valid = out.code.len
+        out.code = a64_emit_b_cond(out.code, A64_COND_LS, 0)
+        out.code = a64_emit_mov_imm64(out.code, A64_X0, -1)
+        out.code = a64_emit_ret(out.code)
+        out.code = a64_preview_patch_b_cond_raw(out.code, valid, out.code.len, A64_COND_LS)
+        out = a64_array_byte_source(out, A64_X1)
+    }
     out.code = a64_emit_mov(out.code, A64_X10, A64_X2)
     out.code = a64_emit_mov(out.code, A64_X12, A64_X2)
     out = a64_record_open(out)
@@ -22059,8 +22075,9 @@ fn a64_preview_emit_linux_builtin(c: A64PreviewCompiler, name: Name) -> (A64Prev
         out.code = a64_emit_ret(out.code)
         return (out,true)
     }
+    if a64l_name_eq(name, "__sounio.clock.write") { return (a64_emit_record_write(out,true),true) }
     if a64l_name_eq(name, "__sounio.record.write") {
-        return (a64_emit_record_write(out), true)
+        return (a64_emit_record_write(out,false), true)
     }
     if a64l_name_eq(name, "file_size") {
         return (a64_preview_emit_builtin_file_size(out), true)
