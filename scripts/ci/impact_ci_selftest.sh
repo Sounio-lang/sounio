@@ -97,6 +97,7 @@ expect "$(classify_pr formal/CallbackLocals.lean)" compiler true
 expect "$(classify_pr formal/CallbackTuples.lean)" compiler true
 expect "$(classify_pr formal/CallbackRecords.lean)" compiler true
 expect "$(classify_pr formal/CallbackMatch.lean)" compiler true
+expect "$(classify_pr formal/CallbackSums.lean)" compiler true
 expect "$(classify_pr scripts/ci/filtration_prefix_gate.sh)" compiler true
 expect "$(classify_pr scripts/ci/filtration_prefix_gate.sh)" lean true
 expect "$(classify_pr scripts/ci/temporal_precision_gate.sh)" compiler true
