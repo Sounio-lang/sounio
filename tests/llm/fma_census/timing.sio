@@ -1,0 +1,159 @@
+use llm::hal::{CudaDriverSession, cuda_session_open, cuda_session_is_ok, cuda_session_close,
+    cuda_session_sm_version, cuda_session_driver_version, cuda_ctx_sync,
+    cuda_module_get_fn, cuda_module_get_global, cuda_module_load_ptx_ptr_ex, cuda_module_unload,
+    cuda_mem_alloc, cuda_mem_free, cuda_memcpy_h2d, cuda_memcpy_d2h,
+    cuda_launch_6_async, cuda_launch_6param_1d}
+use llm::raw_memory::{ptr_read_i64_le, ptr_read_u32_le, ptr_read_u8, ptr_write_i64_le, ptr_write_u8}
+use llm::ptx_kernels_sm80::{emit_qwen3_cuda_census_ptx_for_sm, emit_qwen3_cuda_runner_ptx_for_sm}
+extern "C" {
+    fn dlopen(filename: *mut u8, flags: i32) -> *mut u8
+    fn dlsym(handle: *mut u8, symbol: *mut u8) -> *mut u8
+    fn dlclose(handle: *mut u8) -> i32
+}
+
+fn cstr_from_str(s: string) -> i64 with Alloc, Mut {
+    let n = str_len(s)
+    let buf = heap_alloc(n + 8) as i64
+    var i: i64 = 0
+    while i < n {
+        let _w = ptr_write_u8(buf, i, str_char_at(s, i) & 255)
+        i = i + 1
+    }
+    let _z = ptr_write_u8(buf, n, 0)
+    buf
+}
+fn monotonic_ns(clock: i64, scratch: i64) -> i64 {
+    let read_clock = clock as fn(i32, i64) -> i32
+    if read_clock(1, scratch) != 0 { return -1 }
+    ptr_read_i64_le(scratch, 0) * 1000000000 + ptr_read_i64_le(scratch, 8)
+}
+
+fn time_layout(s: &CudaDriverSession, d: i64, h: i64, clock: i64, stride: i64) -> bool with IO, Alloc, Mut, Div {
+    let sm = cuda_session_sm_version(s)
+    let driver = cuda_session_driver_version(s)
+    let ptx = if stride == 0 { emit_qwen3_cuda_runner_ptx_for_sm(sm, driver) }
+        else { emit_qwen3_cuda_census_ptx_for_sm(sm, driver, stride) }
+    if ptx == 0 { return false }
+    let handle = cuda_module_load_ptx_ptr_ex(s, ptx, h, 4096)
+    heap_free(ptx as *mut u8)
+    if handle == 0 {
+        var j: i64 = 0
+        while j < 4096 && ptr_read_u8(h, j) != 0 { print_char(ptr_read_u8(h, j) as i32); j = j + 1 }
+        return false
+    }
+    let fn_gemv = cuda_module_get_fn(s, handle, "cuda_gemv_bf16")
+    let vec = cuda_module_get_fn(s, handle, "cuda_vec_add_f32")
+    let cells = cuda_module_get_global(s, handle, "g_fma_census")
+    let fma = cuda_module_get_global(s, handle, "g_fma_min_norm_hits")
+    let mul = cuda_module_get_global(s, handle, "g_mul_hits_v2")
+    let bytes = 4096 * 4096 * 2
+    let x = d + bytes
+    let y = x + 4096 * 4
+    let repetitions = 5
+    var ok = fn_gemv != 0 && (stride == 0 || (cells != 0 && fma != 0 && mul != 0 && vec != 0))
+    if ok {
+        ok = cuda_launch_6param_1d(s, fn_gemv, 512, 256, d, x, y, 4096, 4096, 1) == 0
+    }
+    let clear_bytes = stride * 206
+    if ok && stride != 0 {
+        var j: i64 = 0
+        while j < clear_bytes {
+            let _z = ptr_write_i64_le(h, j, 0)
+            j = j + 8
+        }
+        ok = cuda_memcpy_h2d(s, cells, h, clear_bytes) == 0
+            && cuda_memcpy_h2d(s, fma, h, 8) == 0
+            && cuda_memcpy_h2d(s, mul, h, 16) == 0
+    }
+
+    let start = monotonic_ns(clock, h)
+    var iter: i64 = 0
+    while ok && iter < repetitions {
+        ok = cuda_launch_6_async(s, fn_gemv, 512, 256, d, x, y, 4096, 4096, 1) == 0
+        iter = iter + 1
+    }
+    ok = ok && cuda_ctx_sync(s) == 0
+    let finish = monotonic_ns(clock, h)
+    ok = ok && start >= 0 && finish > start
+    if ok && stride != 0 {
+        // Scale zero skips the predicated site. Nonzero scale executes
+        // local mul site zero exactly once per element.
+        ok = cuda_launch_6param_1d(s, vec, 16, 256, y, x, 4096, 0, 0, 0) == 0
+            && cuda_launch_6param_1d(s, vec, 16, 256, y, x, 4096, 0x3f800000, 0, 0) == 0
+            && cuda_memcpy_d2h(s, h, cells, clear_bytes) == 0
+        var id: i64 = 0
+        while ok && id < 206 {
+            let expected = if id >= 39 && id < 43 { repetitions * 4096 * 1024 }
+                else if id == 12 { 4096 } else { 0 }
+            let observed = ptr_read_i64_le(h, id * stride)
+            if observed != expected {
+                print("TIMING_CELL_MISMATCH "); print_int(id); print(" ")
+                print_int(observed); print(" "); print_int(expected); println("")
+                ok = false
+            }
+            id = id + 1
+        }
+        ok = ok && cuda_memcpy_d2h(s, h, fma, 8) == 0
+            && ptr_read_i64_le(h, 0) == repetitions * 4096 * 4096
+            && cuda_memcpy_d2h(s, h, mul, 16) == 0
+            && ptr_read_i64_le(h, 0) == 4096 && ptr_read_i64_le(h, 8) == 0
+    }
+    if ok {
+        ok = cuda_memcpy_d2h(s, h, y, 4096 * 4) == 0
+        var i: i64 = 0
+        let word = if stride == 0 { 0x45800000 } else { 0x45801000 }
+        while ok && i < 4096 {
+            ok = ptr_read_u32_le(h, 4 * i) == word
+            if !ok {
+                print("TIMING_OUTPUT_MISMATCH "); print_int(i); print(" ")
+                print_int(ptr_read_u32_le(h, 4 * i)); println("")
+            }
+            i = i + 1
+        }
+    }
+    print("TIMING "); print_int(stride); print(" "); print_int((finish - start) / repetitions)
+    print(" "); print_int(if ok { 1 } else { 0 }); println("")
+    let _u = cuda_module_unload(s, handle)
+    ok
+}
+
+fn suite(s: &CudaDriverSession) -> bool with IO, Alloc, Mut, Div {
+    let h = heap_alloc(4096 * 4096 * 2 + 16384) as i64
+    let d = cuda_mem_alloc(s, 4096 * 4096 * 2 + 32768)
+    let lib = dlopen(0 as *mut u8, 1)
+    let sym = cstr_from_str("clock_gettime")
+    let clock = dlsym(lib, sym as *mut u8) as i64
+    heap_free(sym as *mut u8)
+    var ok = h != 0 && d != 0 && clock != 0
+    if ok {
+        let bytes = 4096 * 4096 * 2
+        var i: i64 = 0
+        while i < bytes {
+            let _w = ptr_write_i64_le(h, i, 0x3f803f803f803f80)
+            i = i + 8
+        }
+        while i < bytes + 16384 {
+            let _w = ptr_write_i64_le(h, i, 0x3f8000003f800000)
+            i = i + 8
+        }
+        ok = cuda_memcpy_h2d(s, d, h, bytes + 16384) == 0
+        if ok {
+            ok = time_layout(s, d, h, clock, 0) && ok
+            ok = time_layout(s, d, h, clock, 128) && ok
+            ok = time_layout(s, d, h, clock, 256) && ok
+            ok = time_layout(s, d, h, clock, 384) && ok
+        }
+    }
+    let _d = cuda_mem_free(s, d)
+    heap_free(h as *mut u8)
+    let _lib = dlclose(lib)
+    ok
+}
+
+fn main() -> i64 with IO, Alloc, Mut, Div, Panic {
+    let s = cuda_session_open("", -1)
+    let ok = cuda_session_is_ok(&s) && suite(&s)
+    let _close = cuda_session_close(s)
+    println(if ok { "CENSUS_TIMING_PASS" } else { "CENSUS_TIMING_FAIL" })
+    if ok { 0 } else { 1 }
+}

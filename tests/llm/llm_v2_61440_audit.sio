@@ -26,6 +26,7 @@ use llm::mmap::{
     mapped_shard_read_u8,
 }
 use llm::hal::{
+    cuda_module_get_global, cuda_memcpy_h2d, cuda_memcpy_d2h,
     MetalSession,
     hal_getenv_ptr,
     hal_self_binary_sha256_hex,
@@ -63,6 +64,7 @@ use llm::qwen3::{
     qwen3_metal_runner_free,
     qwen3_metal_runner_is_ok,
     qwen3_cuda_runner_init_audit,
+    qwen3_cuda_runner_init_census,
     qwen3_cuda_runner_free,
     qwen3_cuda_runner_is_ok,
     qwen3_cuda_print_info,
@@ -565,6 +567,68 @@ fn run_61440_metal(
     ok
 }
 
+// Borrow the linear runner for each transfer. The two u64s are ordered as
+// all minimum-normal products, then the exact-tiny subset.
+fn transfer_mul_counts(rt: &Qwen3CudaRunner, host: i64, reset: bool) -> bool with Alloc, Mut {
+    let device = cuda_module_get_global(&rt.sess, rt.hmod, "g_mul_hits_v2")
+    if device == 0 { return false }
+    if reset {
+        let _z0 = ptr_write_i64_le(host, 0, 0)
+        let _z1 = ptr_write_i64_le(host, 8, 0)
+        return cuda_memcpy_h2d(&rt.sess, device, host, 16) == 0
+    }
+    cuda_memcpy_d2h(&rt.sess, host, device, 16) == 0
+}
+
+// Global cell order is the audit emitter's PTX scan order.
+fn print_census_site(id: i64) with IO {
+    if id >= 126 { print("cuda_gemm_bf16_simt "); print_int(id - 126); return }
+    if id >= 91 { print("cuda_gemv_q4_soa "); print_int(id - 91); return }
+    if id >= 67 { print("cuda_quantize_q4_soa "); print_int(id - 67); return }
+    if id >= 62 { print("cuda_certify_pruned_conformal "); print_int(id - 62); return }
+    if id >= 60 { print("cuda_gemv_q4_fast "); print_int(id - 60); return }
+    if id >= 59 { print("cuda_compute_row_scale "); print_int(id - 59); return }
+    if id >= 53 { print("cuda_quantize_q4_eisa "); print_int(id - 53); return }
+    if id >= 39 { print("cuda_gemv_bf16 "); print_int(id - 39); return }
+    if id >= 33 { print("cuda_paged_gqa_warp "); print_int(id - 33); return }
+    if id >= 24 { print("cuda_qk_norm_rope_kv_scatter "); print_int(id - 24); return }
+    if id >= 18 { print("cuda_add_accum_rmsnorm "); print_int(id - 18); return }
+    if id >= 15 { print("cuda_rmsnorm "); print_int(id - 15); return }
+    if id >= 14 { print("cuda_swiglu_f32 "); print_int(id - 14); return }
+    if id >= 12 { print("cuda_vec_add_f32 "); print_int(id - 12); return }
+    if id >= 11 { print("cuda_embed_lookup "); print_int(id - 11); return }
+    print("sounio_exp_f32 "); print_int(id)
+}
+
+fn transfer_census_counts(rt: &Qwen3CudaRunner, stride: i64, reset: bool) -> bool with IO, Alloc, Mut {
+    let device = cuda_module_get_global(&rt.sess, rt.hmod, "g_fma_census")
+    if device == 0 { return false }
+    let bytes = 206 * stride
+    let host = heap_alloc(bytes) as i64
+    if host == 0 { return false }
+    var ok = true
+    if reset {
+        var offset: i64 = 0
+        while offset < bytes {
+            let _z = ptr_write_i64_le(host, offset, 0)
+            offset = offset + 8
+        }
+        ok = cuda_memcpy_h2d(&rt.sess, device, host, bytes) == 0
+    } else {
+        ok = cuda_memcpy_d2h(&rt.sess, host, device, bytes) == 0
+        var id: i64 = 0
+        while ok && id < 206 {
+            let count = ptr_read_i64_le(host, id * stride)
+            if count < 0 { ok = false; break }
+            print("CENSUS_SITE "); print_int(id); print(" ")
+            print_census_site(id); print(" "); print_int(count); println("")
+            id = id + 1
+        }
+    }
+    heap_free(host as *mut u8)
+    ok
+}
+
 fn run_61440_cuda(
     m: &Qwen3Model,
     tok: &Qwen3Tokenizer,
@@ -574,9 +638,14 @@ fn run_61440_cuda(
     resume_skip: i64,
     max_tokens: i64,
     max_seq: i64,
-    max_prompts: i64
+    max_prompts: i64,
+    census_stride: i64
 ) -> bool with IO, Alloc, Mut, Div, Panic {
-    let rt = qwen3_cuda_runner_init_audit(m, max_seq, "", -1)
+    let rt = if census_stride != 0 {
+        qwen3_cuda_runner_init_census(m, max_seq, census_stride)
+    } else {
+        qwen3_cuda_runner_init_audit(m, max_seq, "", -1)
+    }
     let prompt_cap: i64 = 65536
     let tokens_cap: i64 = 8192
     let out_cap: i64 = 262144
@@ -615,8 +684,12 @@ fn run_61440_cuda(
             if chat_len <= 0 { ok = false; break }
             let n_prompt = qwen3_encode_bytes(tok, chat_ptr, chat_len, tok_ptr, tokens_cap)
             if n_prompt <= 0 || n_prompt + max_tokens > max_seq { ok = false; break }
+            if census_stride != 0 && n_prompt != 19 { ok = false; break }
 
+            let mul_counts = pos_ptr + 8
+            if !transfer_mul_counts(&rt, mul_counts, true) { ok = false; break }
             if !qwen3_cuda_audit_reset_fma_hits(&rt) { ok = false; break }
+            if census_stride != 0 && !transfer_census_counts(&rt, census_stride, true) { ok = false; break }
             if !qwen3_forward_batch_bf16_cuda_mode(m, &rt, tok_ptr, 0, n_prompt, false, true, 0, false) {
                 ok = false
                 break
@@ -639,6 +712,11 @@ fn run_61440_cuda(
             let fma_delta = qwen3_cuda_audit_read_fma_hits(&rt)
             if fma_delta < 0 { ok = false; break }
             total_fma_hits = total_fma_hits + fma_delta
+            if !transfer_mul_counts(&rt, mul_counts, false) { ok = false; break }
+            let mul_hits = ptr_read_i64_le(mul_counts, 0)
+            let separating = ptr_read_i64_le(mul_counts, 8)
+            if separating < 0 || mul_hits < separating { ok = false; break }
+            if census_stride != 0 && !transfer_census_counts(&rt, census_stride, false) { ok = false; break }
 
             begin_prompt_line(out_ptr, pos_ptr, pidx, n_prompt, max_tokens, fma_delta)
             var hp = ptr_read_i64_le(pos_ptr, 0)
@@ -650,6 +728,13 @@ fn run_61440_cuda(
             }
             let _wp = ptr_write_i64_le(pos_ptr, 0, hp + ent_len)
             if !finalize_prompt_line(of, out_ptr, pos_ptr, out_cap) { ok = false; break }
+            print("MUL_AUDIT_V2 prompt=")
+            print_int(pidx)
+            print(" mul_min_norm_hits=")
+            print_int(mul_hits)
+            print(" mul_separating_hits=")
+            print_int(separating)
+            println("")
 
             done_prompts = done_prompts + 1
             pidx = pidx + 1
@@ -799,6 +884,7 @@ pub fn main() -> i64 with IO, Alloc, Mut, Div, Panic {
     var max_tokens = env_i64_or("SOUNIO_MAX_TOKENS", 128)
     let max_seq = env_i64_or("SOUNIO_MAX_SEQ", 512)
     var max_prompts = env_i64_or("SOUNIO_MAX_PROMPTS", 0)
+    var census_stride: i64 = 0
     var granite = false
     let ref_buf = heap_alloc(4096) as i64
     let _rl = cstr_env_or_default(ref_buf, "SOUNIO_GRANITE_PROMPT_IDS", "")
@@ -818,6 +904,10 @@ pub fn main() -> i64 with IO, Alloc, Mut, Div, Panic {
         else if arg_eq(key, "--out") { if copy_arg(out_buf, val) < 0 { return 1 } }
         else if arg_eq(key, "--prompts") { max_prompts = decimal_arg(val) }
         else if arg_eq(key, "--tokens") { max_tokens = decimal_arg(val) }
+        else if arg_eq(key, "--census-stride") {
+            census_stride = decimal_arg(val)
+            if census_stride != 128 && census_stride != 256 && census_stride != 384 { return 1 }
+        }
         else if arg_eq(key, "--dtype") { if !arg_eq(val, "bf16") { return 1 } }
         else { println("AUDIT_UNKNOWN_ARG"); return 1 }
         ai = ai + 2
@@ -825,12 +915,17 @@ pub fn main() -> i64 with IO, Alloc, Mut, Div, Panic {
     if dlen < 0 || max_prompts < 0 { return 1 }
     if granite && max_prompts == 0 { max_prompts = 480 }
     if granite && (max_prompts != 480 || max_tokens != 128) { println("GRANITE_REGISTERED_SHAPE_REQUIRED"); return 1 }
+    if census_stride != 0 && (!force_cuda || granite || max_prompts != 1 || max_tokens != 8) {
+        println("CENSUS_REQUIRES_CUDA_QWEN3_ONE_PROMPT_EIGHT_TOKENS")
+        return 1
+    }
     join_tok_json(tok_buf, model_buf, dlen)
     let has_hdr_box = heap_alloc(8) as i64
     let _zh0 = ptr_write_i64_le(has_hdr_box, 0, 0)
     let resume_skip = count_existing_lines(out_buf, has_hdr_box)
     let has_header = ptr_read_i64_le(has_hdr_box, 0)
     heap_free(has_hdr_box as *mut u8)
+    if census_stride != 0 && (resume_skip != 0 || has_header != 0) { return 1 }
 
     let m = qwen3_model_open((model_buf as *mut u8) as string)
     if granite { print("AUDIT_INIT_MODEL_SHARDS="); print_int(qwen3_model_n_shards(&m)); println("") }
@@ -870,7 +965,7 @@ pub fn main() -> i64 with IO, Alloc, Mut, Div, Panic {
 
     if ok {
         if has_header == 0 {
-            let hdr_ok = write_run_header(&of, if use_metal { "metal" } else { "cuda_audit" })
+            let hdr_ok = write_run_header(&of, if use_metal { "metal" } else if census_stride != 0 { "cuda_census" } else { "cuda_audit" })
             if !hdr_ok {
                 println("AUDIT_61440_HEADER_WRITE_FAIL")
                 ok = false
@@ -891,7 +986,7 @@ pub fn main() -> i64 with IO, Alloc, Mut, Div, Panic {
         ok = if use_metal {
             run_61440_metal(&m, &tok, &shard, slen, &of, resume_skip, max_tokens, max_seq, max_prompts)
         } else {
-            run_61440_cuda(&m, &tok, &shard, slen, &of, resume_skip, max_tokens, max_seq, max_prompts)
+            run_61440_cuda(&m, &tok, &shard, slen, &of, resume_skip, max_tokens, max_seq, max_prompts, census_stride)
         }
     } else {
         println("AUDIT_61440_INIT_FAIL")
