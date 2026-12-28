@@ -9077,9 +9077,14 @@ fn emit_record_publish_x86(nc: NativeCompiler) -> NativeCompiler with Mut, Panic
     c.code = patch_u32_le(c.code,slash+2,c.code.len-slash-6)
     c.code = emit_mov_reg_reg(c.code,6,2)
     c.code = emit_mov_byte_mem_rsi_imm8(c.code,0)
-    c.code = emit_mov_reg_reg(c.code,7,4)
-    // Pin the parent once for creation, publication and directory sync.
-    c = emit_open_syscall_for_target(c,c.target_os_id,0x90000,0)
+    // Open a private reference to the parent. The caller retains its
+    // descriptor, which is AT_FDCWD for ordinary record paths.
+    c.code = emit_load_rbp_disp32_rax(c.code,-48)
+    c.code = emit_mov_rdi_rax(c.code)
+    c.code = emit_mov_rsi_rsp(c.code)
+    c.code = emit_mov_reg_imm(c.code,2,0x90000)
+    c.code = emit_mov_rax_imm(c.code,257) // openat(dirfd,parent,O_DIRECTORY | O_CLOEXEC)
+    c.code = emit_syscall(c.code)
     c.code = emit_test_rax_rax(c.code)
     let open_failed = c.code.len
     c.code = emit_byte(c.code,0x0f) // js rel32
@@ -9196,6 +9201,9 @@ fn emit_builtin_write_file_flags(nc: NativeCompiler, open_flags:i64) -> NativeCo
     c.code = emit_store_reg_rbp_disp32(c.code, -16, 6)   // [rbp-16] = rsi (buf_handle)
     c.code = emit_store_reg_rbp_disp32(c.code, -24, 2)   // [rbp-24] = rdx (len)
 
+    // Only the internal record writer has a fourth argument. Reuse
+    // the temporary file slot until the private parent has been opened.
+    if open_flags == 193 { c.code = emit_store_reg_rbp_disp32(c.code,-48,1) }
     // Resolve buf_handle (rsi) -> object base pointer, save at [rbp-32]
     c.code = emit_mov_reg_reg(c.code, 0, 6)             // rax = rsi (handle)
     c = native_v2_resolve_handle_to_object_base_rax(c)   // rax = object base
@@ -20482,6 +20490,8 @@ fn a64_array_byte_source(c: A64PreviewCompiler, base: i64) -> A64PreviewCompiler
 
 fn a64_record_open(c: A64PreviewCompiler) -> A64PreviewCompiler with Mut, Panic, Div {
     var out = c
+    // Preserve the fourth argument through the parent/leaf scan.
+    out.code = a64_emit_mov(out.code,A64_X11,A64_X3)
     out.code = a64_emit_mov(out.code,A64_X16,A64_X0)
     out.code = a64_emit_mov(out.code,A64_X5,A64_X0)
     out.code = a64_emit_sub_imm(out.code,A64_SP,A64_SP,2048)
@@ -20513,8 +20523,8 @@ fn a64_record_open(c: A64PreviewCompiler) -> A64PreviewCompiler with Mut, Panic,
     out.code = a64_emit_strb(out.code,A64_X3,A64_X1,0)
     out.code = a64_emit_add_imm(out.code,A64_X6,A64_X1,1)
     out.code = a64_emit_strb(out.code,A64_XZR,A64_X6,0)
-    // AArch64 O_DIRECTORY uses 0x4000 in O_TMPFILE.
-    out.code = a64_emit_mov_imm64(out.code,A64_X0,-100)
+    // Borrow the directory just for openat and close only our own descriptors.
+    out.code = a64_emit_mov(out.code,A64_X0,A64_X11)
     out.code = a64_emit_mov_imm64(out.code,A64_X2,0x84000) // O_DIRECTORY | O_CLOEXEC
     out.code = a64_emit_movz(out.code,A64_X8,56,0)
     out.code = a64_emit_svc(out.code,0)

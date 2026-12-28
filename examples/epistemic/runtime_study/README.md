@@ -293,7 +293,7 @@ fresh work directory for each independent experiment.
 # study 42 failure 1
 ```
 
-Make the trusted working directory common to all consumers. Preserve
+By default, use a common trusted working directory for all consumers. Preserve
 receipts and reserve the `acq-*.used` names. Assign stable device IDs
 and never reset a sequence within that namespace. Reused pairs will
 be refused. A new directory is a separate namespace. Deletion, rollback,
@@ -305,6 +305,70 @@ proves round-trip decoding, unique keys, the 48-byte name plus terminator
 and the per-key trace property under the same publication assumptions.
 The runtime gate checks names against Lean, races copies across ABIs,
 and exercises competing built-in and source-defined models.
+
+### Sharing receipts across working directories
+
+A launcher can open one trusted directory and pass it to all consumers.
+Use the optional named `directory_fd` argument immediately after the age
+budget, before the first observation. The sample path is still local to
+the reader. Only the destination of the derived receipt changes.
+
+```sio
+let attempt = consume_acquisition_at(42,"FCausalEffect","sample.evd",
+    17,23,100,110,10,directory_fd: 9,12,5)
+print_int(report(attempt))
+```
+
+Here two processes have separate copies and working directories. The
+directory is renamed after opening. Both processes retain the original
+directory object.
+
+```bash
+source scripts/lib/resolve_souc.sh
+sounio_require_souc
+work=$(mktemp -d)
+for program in window consume_shared;do
+    "$SOUC_BIN" build "examples/epistemic/runtime_study/$program.sio" -o "$work/$program"
+done
+(
+    cd "$work"
+    mkdir first second receipts
+    (cd first && ../window >/dev/null)
+    cp first/sample.evd second/
+    exec 9<receipts
+    mv receipts pinned
+    mkdir receipts
+    (cd first && ../consume_shared)
+    (cd second && ../consume_shared)
+    cmp first/sample.evd pinned/acq-0000000000000000017-0000000000000000023.used
+    test ! -e receipts/acq-0000000000000000017-0000000000000000023.used
+)
+# study 42 contrast -7
+# study 42 failure 1
+```
+
+On Linux x86-64 and AArch64 the descriptor is borrowed. The compiler
+accepts an i64, checks the range 0 through 2147483647 before the syscall
+and opens a private directory reference with `openat(fd, ".")`. A closed
+descriptor, non-directory, out-of-range value or parent open error yields
+failure 1 for an otherwise valid sample. Passing −100 explicitly is
+rejected. Omitting the argument retains working-directory semantics.
+The descriptor is local policy and never enters the V6 file. A final
+`ceiling:` still applies only to observations.
+
+Use the same open directory object for every consumer. Descriptor numbers
+can differ across processes. Keep the descriptor open and do not reassign
+it while the call is running. The number alone does not establish directory
+identity. Opening a replacement directory starts a separate namespace.
+The no-replace publication, retention and failure assumptions above apply.
+
+[AcquisitionDirectory.lean](../../../formal/AcquisitionDirectory.lean)
+models descriptor resolution and proves rejection without fallback,
+equivalence of aliases, isolation and at most one delivery per directory
+and acquisition. The model assumes a stable descriptor table during
+resolution and the same publication semantics as SampleConsumption.
+The runtime tests exercise real file descriptors, a renamed directory,
+mixed architectures and independent working directories.
 
 ## Reproduction and proof boundary
 
