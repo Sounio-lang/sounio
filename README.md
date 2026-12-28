@@ -86,16 +86,28 @@ The compiler lives in this repository alongside the language. Follow the impleme
 
 The default `bin/souc` route selects Madaros; its committed prebuilt compiler is Linux x86-64. Apple Silicon also has a separate current-source native ARM64 build and real Metal execution route integrated in [#2978](https://github.com/Sounio-lang/sounio/pull/2978); see the [macOS ARM64 guide](docs/compiler/MADAROS_MACOS_ARM64.md) for its setup and limits. A clean checkout still needs the documented native artifact before the launcher can use that route. Inspect the selected artifact before running examples.
 
-```sh
-git clone https://github.com/Sounio-lang/sounio.git
-cd sounio
-export SOUNIO_STDLIB_PATH="$PWD/stdlib"
-./bin/souc --version
-./bin/souc info
-./bin/souc check examples/hello.sio
+On **Linux x86-64**, start in a writable directory with Git, HTTPS CA certificates, Bash, gzip and GNU coreutils. Install Node.js for the launcher’s advisory checks. Stay in the repository root after `cd sounio`. Stop if a command fails.
+
+```bash
+git clone --depth 1 https://github.com/Sounio-lang/sounio.git &&
+cd sounio &&
+./bin/souc info &&
+./bin/souc --version &&
+cat > hello.sio <<'EOF' &&
+fn main() -> i32 with IO {
+    println("Hello, Sounio")
+    return 0
+}
+EOF
+./bin/souc check hello.sio &&
+./bin/souc compile hello.sio -o hello.elf &&
+./hello.elf &&
+./bin/souc run hello.sio
 ```
 
-For setup and route details, read [INSTALL.md](INSTALL.md), [Madaros status](docs/MADAROS_STATUS.md) and the [launcher](bin/souc). Historical setup notes can describe different artifacts; the selected compiler, host and source revision determine the route.
+Look for `check: OK`. `compile` writes the executable without running it. `./hello.elf` prints `Hello, Sounio` and exits with status 0. `run` builds a temporary executable and prints the same greeting after the compiler logs.
+
+See [installation notes](INSTALL.md#linux-x86-64) for the checksum and advisory warnings. For compiler selection, see [Madaros status](docs/MADAROS_STATUS.md) and the [launcher](bin/souc).
 
 ## Reversible FPGA kernels
 
