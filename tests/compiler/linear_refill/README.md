@@ -407,8 +407,7 @@ binding in the guard. An unguarded fallback must still cover the other
 values. The checker also recognizes opposite unguarded Boolean tests
 at the same field path. Incompatible literal or product patterns on
 known scalar subjects receive E478. This contract conservatively excludes mutable,
-repeated and shadowing binders, or-patterns and matches whose coverage
-requires enumerating all variants of a sum. Bindings that might designate
+repeated and shadowing binders and or-patterns. Bindings that might designate
 a global constant cannot witness a fresh local.
 
 [CallbackMatch.lean](../../../formal/CallbackMatch.lean) models a selected
@@ -417,6 +416,49 @@ checker has established the per-arm counts and a body is reached. The
 compiler checks coverage separately. The forward alias gate compares
 zero, one and two calls in each arm for both subject choices and exercises
 additional guards, tuples, Boolean coverage and a callback in the subject.
+
+### Exhaustive sum parameters
+
+[forwardsum.sio](forwardsum.sio) calls a closure that consumes evidence
+with serial 42. For `Packet::Sample(3)` and `y = 7` it prints 115.
+
+```sio
+enum Packet { Sample(i64), Empty }
+fn invoke(f: fn(i64,i64) -> i64, x:Packet, y:i64) -> i64 {
+    match x {
+        Packet::Sample(n) => f(y,n),
+        Packet::Empty => f(y,0)
+    }
+}
+```
+
+When a wrapper matches a sum parameter directly, the checker uses its
+declared type to look up the variants in the full list of items. A single
+unqualified enum type name must identify a unique declaration. The
+built-in alternatives are `Some` and `None` for `Option`, and `Ok` and
+`Err` for `Result`. A qualified pattern such as `Other::Sample(n)` cannot
+provide the contract for `Packet`, even if both enums use the same
+variant names. [forwardsumowner.sio](forwardsumowner.sio) receives E009
+when the caller passes its linear closure.
+
+Each variant needs an unguarded arm covering the entire payload or an
+unconditional fallback. A literal test or a guard can precede such an
+arm. Positional payloads require the declared arity. Named variants
+require each field once. Every arm, including a guarded one, must preserve
+the same outer counts. Local aliases of the scrutinee, module-qualified
+parameter types and proofs by combining several partial payload tests
+are outside this declaration-based rule.
+
+[CallbackSums.lean](../../../formal/CallbackSums.lean) treats a tag as
+the pair of owner and constructor. Given the declared tags, faithful
+pattern classification and the use counts from CallbackMatch, coverage
+ensures that the first matching arm exists and the subject and body
+together invoke the callback exactly once. The guard and partial payload
+outcomes may vary. This proof does not establish compiler extraction or
+code generation. The alias gate compares all nine combinations of full,
+guarded and literal arms for both Result constructors against Lean. It
+also checks Option, three-way enums, named and positional payloads,
+a declaration after the wrapper and mismatched owners.
 
 An indirect callee cannot borrow the
 forwarding proof of a previous function held in a mutable variable.

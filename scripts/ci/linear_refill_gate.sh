@@ -101,7 +101,7 @@ case ${1:-} in
         sed -n -E '/^pub var GLOBAL_CONST_NAME_(HASHES|COUNT):/p; /^pub fn (ast_name_hash|ast_is_global_const_name)\(/,/^}/p' self-hosted/parser/ast.sio
         sed -n -E '/^fn (checker_standard_sum_missing|checker_copy_string_list_to_name|checker_copy_string_list_tail_to_name)\(/,/^}/p' self-hosted/check/check.sio
         sed -n '/^pub fn ast_forwards_callback_once(/,/^}/p; /^pub fn ast_once_/,/^}/p; /^pub fn ast_callback_index(/,/^}/p; /^pub fn ast_callback_arguments(/,/^}/p' self-hosted/parser/ast.sio
-        sed -n '/^fn checker_invokes_callback_once(/,/^}/p; /^fn checker_once_/,/^}/p' self-hosted/check/check.sio
+        sed -n '/^struct CallbackScope {/,/^}/p; /^fn pattern_list_count(/,/^}/p; /^fn checker_invokes_callback_once(/,/^}/p; /^fn checker_once_/,/^}/p' self-hosted/check/check.sio
         sed -n '/^pub struct IrRegList {/,/^}/p' self-hosted/ir/ir.sio
         sed -n -E '/^var LOWER_HOF_TRANSPARENT_/p; /^var LOWER_HOF_ORDER:/p; /^fn (fo_name_hash|ir_reg_list_prepend|lower_hof_plan|lower_hof_same_order|lower_hof_ordered_regs|lower_hof_transparent_known|lower_hof_transparent_note|lower_fn_def_is_transparent_hof_ast|captured_fn_is_transparent_hof)\(/,/^}/p' self-hosted/ir/lower.sio
         sed -n -E '/^(pub )?fn (compat_invariant_name_prefix|compat_invariant_rank|compat_invariant_same_frame|int_width_family|int_widths_compatible|compat_epsilon_subsumes|types_compatible|types_compatible_inner|tuple_types_compatible|is_error_or_unknown)\(/,/^}/p' self-hosted/check/compat.sio
@@ -275,6 +275,8 @@ case ${1:-} in
     accept "$dir/forwardtuple.sio" 128
     accept "$dir/forwardrecord.sio" 128
     accept "$dir/forwardmatch.sio" 128
+    accept "$dir/forwardsum.sio" 115
+    reject "$dir/forwardsumowner.sio" E009 E009 "a closure with linear captures"
     reject "$dir/forwardmatchskip.sio" E009 E009 "a closure with linear captures"
     reject "$dir/forwardrecordskip.sio" E009 E009 "a closure with linear captures"
     reject "$dir/forwardtupleduplicate.sio" E009 E009 "a closure with linear captures"
@@ -373,7 +375,7 @@ case ${1:-} in
     sed -e "/let obj = Choice/r $tmp/aliases" -e 's/let saved = obj/let saved = obj255/' "$dir/forwardstored.sio" >"$tmp/long_chain.sio"
     accept "$tmp/long_chain.sio" 4920
     echo "linear refill cases=$cases failures=$failures target=$arch positive=$positives negative=$negatives"
-    [[ $cases == 198 && $positives == 92 && $negatives == 106 && $failures == 0 ]]
+    [[ $cases == 200 && $positives == 93 && $negatives == 107 && $failures == 0 ]]
     echo LINEAR_REFILL_LANGUAGE_OK
     ;;
 *) exit 2 ;;

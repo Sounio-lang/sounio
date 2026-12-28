@@ -712,3 +712,55 @@ match_body 'match x { "a" => f(y,1), _ => f(1,y) }' 3 false E478
 match_body 'match (x,y) { (n,n) => f(n,1) }' 3 false
 [[ $passed == 7 && $rejected == 29 ]]
 echo "CALLBACK_MATCH_OK executed=$passed rejected=$rejected"
+
+lean4 -o "$tmp/CallbackSums.olean" formal/CallbackSums.lean | tee "$tmp/sum-audit"
+[[ $(grep -c "^'CallbackSums\." "$tmp/sum-audit") == 6 ]]
+if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/sum-audit";then exit 1;fi
+printf 'import CallbackSums\n#eval CallbackSums.rows\n' >"$tmp/sums.lean"
+lean4 "$tmp/sums.lean" >"$tmp/sums"
+[[ $(wc -l <"$tmp/sums") == 9 ]]
+src=tests/compiler/linear_refill/forwardsum.sio
+passed=0
+rejected=0
+sum_body() {
+    { echo "$1";sed -e '1d' -e "s/x:Packet/x:$2/" -e "s/match x .* } }/match x { $3 } }/" -e "/print_int/s/Packet::Sample(3)/$4/" "$src"; } >"$client"
+    shift 4
+    test_client "$@"
+}
+oks=('Ok(n) => f(y,n)' 'Ok(n) if n > 0 => f(y,3)' 'Ok(3) => f(y,3)')
+errs=('Err(m) => f(m,y)' 'Err(m) if m > 0 => f(3,y)' 'Err(3) => f(3,y)')
+while read -r a b valid;do
+    for tag in Ok Err;do
+        value=115
+        if [[ $tag == Err ]];then value=79;fi
+        if [[ $valid == true ]];then
+            sum_body '' 'Result<i64,i64>' "${oks[a]}, ${errs[b]}" "$tag(3)" true "$value"
+        else
+            sum_body '' 'Result<i64,i64>' "${oks[a]}, ${errs[b]}" "$tag(3)" false
+        fi
+    done
+done <"$tmp/sums"
+opt='Some(n) => f(y,n), None => f(y,0)'
+sum_body '' 'Option<i64>' "$opt" 'Some(3)' true 115
+sum_body '' 'Option<i64>' "$opt" None true 112
+sum_body '' 'Option<i64>' 'Some(n) => f(y,n)' 'Some(3)' false
+sum_body '' 'Option<i64>' 'Some(n) if n > 0 => f(y,1), None => f(y,0)' None false
+sum_body '' 'Option<i64>' 'Some(n) => f(y,n), None => y' 'Some(3)' false
+sum_body '' i64 "$opt" 3 false
+packet='enum Packet { Sample(i64), Empty }'
+sum_body "$packet" Packet 'Packet::Sample(3) => f(y,3), Packet::Sample(n) => f(n,y), Packet::Empty => f(y,0)' 'Packet::Sample(4)' true 89
+sum_body "$packet" Packet 'Packet::Sample(n) if n > 0 => f(y,1), _ => f(y,0)' 'Packet::Sample(0)' true 112
+sum_body "$packet" Packet 'Packet::Sample(n) => f(y,n), Packet::Empty => f(y,0)+f(1,1)' 'Packet::Empty' false
+sum_body 'enum Packet { Sample { value:i64 }, Empty }' Packet 'Packet::Sample {value:n} => f(y,n), Packet::Empty => f(y,0)' 'Packet::Empty' true 112
+sed '1h;1d;$G' "$src" >"$client"
+test_client true 115
+cp tests/compiler/linear_refill/forwardsumowner.sio "$client"
+test_client false
+sum_body 'enum Packet { Sample { value:i64 }, Empty }' Packet 'Packet::Sample {value:n} => f(y,n), Packet::Empty => f(y,0)' 'Packet::Sample { value:3 }' true 115
+sum_body 'enum Packet { Sample(i64,i64), Empty }' Packet 'Packet::Sample(a,b) => f(y+a,b), Packet::Empty => f(y,0)' 'Packet::Sample(3,5)' true 147
+sum_body 'enum Packet { Sample(i64), Empty, Other(i64) }' Packet 'Packet::Sample(n) => f(y,n), Packet::Empty => f(y,0), Packet::Other(m) => f(m,y)' 'Packet::Other(2)' true 69
+sum_body 'enum Packet { Sample(i64), Empty, Other(i64) }' Packet 'Packet::Sample(n) => f(y,n), Packet::Empty => f(y,0)' 'Packet::Empty' false
+sum_body 'enum Packet { Sample(i64), Empty }' Packet 'Packet::Sample => f(y,1), Packet::Empty => f(y,0)' 'Packet::Empty' false
+sum_body 'enum Packet { Sample { value:i64, other:i64 }, Empty }' Packet 'Packet::Sample {value:n} => f(y,n), Packet::Empty => f(y,0)' 'Packet::Empty' false
+[[ $passed == 11 && $rejected == 25 ]]
+echo "CALLBACK_SUMS_OK executed=$passed rejected=$rejected"
