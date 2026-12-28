@@ -1,3 +1,12 @@
+<!-- docs:meta
+topic_id: repo.docs.audit.venlafaxine-xr-portal-v2
+authority: repo_only
+audience: users
+last_validated: 2026-12-28
+validated_by: tests/run-pass/darwin_venlafaxine_xr_odv_ratio_literature.sio
+source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.audit.venlafaxine-xr-portal-v2
+-->
+
 # Venlafaxine XR v2 literature comparison
 
 The original dissertation API still uses systemic input and its original
