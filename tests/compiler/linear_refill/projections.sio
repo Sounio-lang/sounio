@@ -1,0 +1,731 @@
+// Build nullary, unary and binary forwards. Vary the target, callback type,
+// argument names, explicit return and an additional statement independently.
+fn forward_fixture(i: i64, span: Span) -> FnDef with Mut, Panic, Div, Alloc {
+    let expected = i % 3
+    let supplied = (i / 3) % 3
+    let flags = i / 9
+    var parameters: Option<Box<ParamList>> = None
+    var j = expected
+    while j > 0 {
+        let label = if j == 1 { make_name("x") } else { make_name("y") }
+        let arg = Param { name: label, ty: dummy_type_expr(), is_self: false, is_self_mut: false, span: span }
+        parameters = Some(Box::new(ParamList { head: arg, tail: parameters }))
+        j = j - 1
+    }
+    var callback = Param { name: make_name("f"), ty: dummy_type_expr(), is_self: false, is_self_mut: false, span: span }
+    if flags % 2 == 0 { callback.ty.kind = TypeExprKind::TypeFn }
+    parameters = Some(Box::new(ParamList { head: callback, tail: parameters }))
+    var callee = mk_expr(ExprKind::ExprIdent, span)
+    callee.name = if flags / 2 % 2 == 0 { callback.name } else { make_name("g") }
+    var invoke = mk_expr(ExprKind::ExprCall, span)
+    invoke.left = Some(Box::new(callee))
+    j = supplied
+    while j > 0 {
+        var arg_expr = mk_expr(ExprKind::ExprIdent, span)
+        let swap = flags / 4 % 2 == 1
+        arg_expr.name = if (j == 1) != swap { make_name("x") } else { make_name("y") }
+        invoke.args = Some(Box::new(ExprList { label: empty_name(), head: arg_expr, tail: invoke.args }))
+        j = j - 1
+    }
+    var result = invoke
+    if flags / 8 % 2 == 1 {
+        result = mk_expr(ExprKind::ExprReturn, span)
+        result.left = Some(Box::new(invoke))
+    }
+    let stmt = Stmt { kind: StmtKind::StmtExpr, span: span, name: empty_name(), ty: None, expr: Some(Box::new(result)), target: None, assign_op: AssignOp::AssignEq }
+    var stmts = Some(Box::new(StmtList { head: stmt, tail: None }))
+    if flags / 16 % 2 == 1 { stmts = Some(Box::new(StmtList { head: stmt, tail: stmts })) }
+    FnDef { record_storage: None, persistent_mhz: 0, name: make_name("invoke"), params: parameters, return_type: None, effects: None, body: Block { stmts: stmts, span: span }, span: span, is_kernel: false, is_extern: false, ffi_binding: 0, type_params: None }
+}
+
+// Execute the parser's split emission and the checker's actual projection walk.
+fn main() -> i64 with Mut, Panic, Div, Alloc, IO {
+    let span = Span { file_id: 0, start: 1, end: 8 }
+    var first = empty_pattern(span)
+    first.kind = PatternKind::PatBinding
+    first.name = make_name("item")
+    let wildcard = empty_pattern(span)
+    let tail = PatternList { head: wildcard, tail: None }
+    let pair = PatternList { head: first, tail: Some(Box::new(tail)) }
+    var inner = empty_pattern(span)
+    inner.kind = PatternKind::PatTuple
+    inner.sub_patterns = Some(Box::new(pair))
+    let outer = PatternList { head: inner, tail: Some(Box::new(tail)) }
+    let temp = tplet_temp_name(99)
+    TPLET_COUNTER = 100
+    let arity = tplet_emit_elems(Some(Box::new(outer)), temp, span, 0)
+    if arity != 2 { return 1 }
+    let generated = TPLET_PENDING
+    if checker_split_count(empty_name(), 0, temp, generated, None, empty_name()) != 1 { return 2 }
+    if checker_split_count(empty_name(), 1, temp, generated, None, empty_name()) != 0 { return 3 }
+    let nested = tplet_temp_name(100)
+    if checker_split_count(empty_name(), 0, nested, generated, None, empty_name()) != 1 { return 4 }
+    if checker_split_count(empty_name(), 1, nested, generated, None, empty_name()) != 0 { return 5 }
+    TPLET_PENDING = None
+    let field = PatField { name: make_name("payload"), pattern: first }
+    let fields = PatFieldList { head: field, tail: None }
+    let twice = PatFieldList { head: field, tail: Some(Box::new(fields)) }
+    tplet_emit_struct_fields(Some(Box::new(twice)), temp, span)
+    if checker_split_count(field.name, -1, temp, TPLET_PENDING, None, empty_name()) != 2 { return 6 }
+    if checker_split_count(field.name, -1, temp, None, Some(Box::new(twice)), empty_name()) != 2 { return 7 }
+    if checker_split_count(make_name("missing"), -1, temp, TPLET_PENDING, None, empty_name()) != 0 { return 8 }
+    let structs = struct_table_alloc()
+    let enums = enum_table_alloc()
+    let sigs = 0 as *mut FnSigTable
+    var outer_owner = empty_struct_info()
+    outer_owner.name = make_name("Outer")
+    outer_owner.fields = Some(Box::new(FieldInfoList {
+        head: FieldInfo { name: field.name, ty: ty_named(make_name("Inner")), is_pub: false },
+        tail: None
+    }))
+    outer_owner.field_count = 1
+    struct_table_add(structs, outer_owner)
+    let strict = ty_named(make_name("Strict"))
+    let affine = ty_named(make_name("Affine"))
+    let end = TypeEntryList { head: ty_i64(), tail: None }
+    let owned = ty_tuple(TypeEntryList { head: strict, tail: Some(Box::new(end)) })
+    let mixed = ty_tuple(TypeEntryList { head: affine, tail: Some(Box::new(TypeEntryList { head: owned, tail: None })) })
+    var inner_owner = empty_struct_info()
+    inner_owner.name = make_name("Inner")
+    inner_owner.fields = Some(Box::new(FieldInfoList {
+        head: FieldInfo { name: field.name, ty: mixed, is_pub: false },
+        tail: None
+    }))
+    inner_owner.field_count = 1
+    struct_table_add(structs, inner_owner)
+    var resource = empty_struct_info()
+    resource.name = strict.name
+    resource.is_linear = true
+    struct_table_add(structs, resource)
+    var optional = empty_struct_info()
+    optional.name = affine.name
+    optional.is_affine = true
+    struct_table_add(structs, optional)
+    checker_propagate_product_modes(structs, enums, sigs)
+    let packet = ty_named(outer_owner.name)
+    if checker_owned_mode(structs, enums, sigs, packet, -1) != 2 { return 9 }
+    let only_affine = ty_tuple(TypeEntryList { head: affine, tail: Some(Box::new(end)) })
+    if checker_owned_mode(structs, enums, sigs, only_affine, -1) != 1 { return 10 }
+    if checker_product_transfer(structs, enums, sigs, owned, nested, generated, None, empty_name()) != 0 { return 11 }
+    if checker_product_transfer(structs, enums, sigs, mixed, nested, generated, None, empty_name()) != 40 { return 12 }
+    if checker_product_transfer(structs, enums, sigs, packet, temp, TPLET_PENDING, None, empty_name()) != 39 { return 13 }
+    if checker_product_transfer(structs, enums, sigs, packet, temp, None, Some(Box::new(fields)), empty_name()) != 0 { return 14 }
+    if checker_product_transfer(structs, enums, sigs, packet, temp, None, None, make_name("tag")) != 40 { return 15 }
+    if checker_product_transfer(structs, enums, sigs, owned, temp, None, None, make_name("0")) != 0 { return 16 }
+    if checker_product_transfer(structs, enums, sigs, owned, temp, None, None, make_name("1")) != 40 { return 17 }
+    // Order the declarations so a struct must wait for a sum which in
+    // turn waits for a second sum. A fieldless sibling does not erase it.
+    var delivery = empty_enum_info()
+    delivery.name = make_name("Delivery")
+    let payload = FieldInfo { name: field.name, ty: ty_named(make_name("Reading")), is_pub: false }
+    let payload_fields = Some(Box::new(FieldInfoList { head: payload, tail: None }))
+    let sample = VariantInfo { name: make_name("Sample"), fields: payload_fields }
+    let absent = VariantInfo { name: make_name("Missing"), fields: None }
+    let alt = VariantInfoList { head: absent, tail: None }
+    delivery.variants = Some(Box::new(VariantInfoList { head: sample, tail: Some(Box::new(alt)) }))
+    delivery.variant_count = 2
+    enum_table_add(enums, delivery)
+    var reading = empty_enum_info()
+    reading.name = make_name("Reading")
+    let rfield = FieldInfo { name: field.name, ty: packet, is_pub: false }
+    let rval = VariantInfo { name: make_name("Value"), fields: Some(Box::new(FieldInfoList { head: rfield, tail: None })) }
+    reading.variants = Some(Box::new(VariantInfoList { head: rval, tail: None }))
+    reading.variant_count = 1
+    enum_table_add(enums, reading)
+    var cover = empty_struct_info()
+    cover.name = make_name("Cover")
+    let wrapped = FieldInfo { name: field.name, ty: ty_named(delivery.name), is_pub: false }
+    cover.fields = Some(Box::new(FieldInfoList { head: wrapped, tail: None }))
+    cover.field_count = 1
+    struct_table_add(structs, cover)
+    checker_propagate_product_modes(structs, enums, sigs)
+    if checker_owned_mode(structs, enums, sigs, ty_named(cover.name), -1) != 2 { return 18 }
+    if checker_owned_mode(structs, enums, sigs, ty_named(delivery.name), -1) != 2 { return 19 }
+    var pattern = empty_pattern(span)
+    pattern.kind = PatternKind::PatEnum
+    if checker_variant_transfer(structs, enums, sigs, payload_fields, pattern) != 40 { return 20 }
+    pattern.sub_patterns = Some(Box::new(PatternList { head: first, tail: None }))
+    if checker_variant_transfer(structs, enums, sigs, payload_fields, pattern) != 0 { return 21 }
+    pattern.kind = PatternKind::PatStruct
+    pattern.pat_fields = Some(Box::new(twice))
+    if checker_variant_transfer(structs, enums, sigs, payload_fields, pattern) != 39 { return 22 }
+    pattern.pat_fields = Some(Box::new(fields))
+    if checker_variant_transfer(structs, enums, sigs, payload_fields, pattern) != 0 { return 23 }
+    let opt = checker_standard_sum_type(true, false, strict)
+    let ok = checker_standard_sum_type(false, true, opt)
+    let err = checker_standard_sum_type(false, false, affine)
+    if checker_owned_mode(structs, enums, sigs, opt, -1) != 2 { return 24 }
+    if checker_owned_mode(structs, enums, sigs, ok, -1) != 2 { return 25 }
+    if checker_owned_mode(structs, enums, sigs, err, -1) != 1 { return 26 }
+    let plain = checker_standard_sum_type(true, false, ty_i64())
+    if checker_owned_mode(structs, enums, sigs, plain, -1) != 0 { return 27 }
+    // Intern in the opposite order from registration to catch accidental
+    // use of a name id as an index in the layout table.
+    let err_id = ir_intern_name(make_name("Failure"))
+    let ok_id = ir_intern_name(make_name("Reading"))
+    let descriptors = lower_pack_result_kinds(1024 + ok_id, 1024 + err_id)
+    var layouts = empty_struct_layout_table()
+    var ok_entry = empty_struct_layout_entry()
+    ok_entry.type_name = make_name("Reading")
+    var err_entry = empty_struct_layout_entry()
+    err_entry.type_name = make_name("Failure")
+    layouts.entries[0] = ok_entry
+    layouts.entries[1] = err_entry
+    layouts.count = 2
+    if lower_resolve_result_kind(descriptors, true, &layouts) != 1024 { return 28 }
+    if lower_resolve_result_kind(descriptors, false, &layouts) != 1025 { return 29 }
+    let absent_id = ir_intern_name(make_name("Unregistered"))
+    let partial = lower_pack_result_kinds(2, 1024 + absent_id)
+    if lower_resolve_result_kind(partial, false, &layouts) != 0 { return 30 }
+    if lower_resolve_result_kind(partial, true, &layouts) != 2 { return 31 }
+    let tag_some = make_name("Some")
+    var some_pat = empty_pattern(span)
+    some_pat.kind = PatternKind::PatEnum
+    some_pat.path = AstPath { segments: StringList { head_buf: tag_some.buf, head_len: tag_some.len, tail: None }, seg_count: 1 }
+    some_pat.sub_patterns = Some(Box::new(PatternList { head: first, tail: None }))
+    let tag_none = make_name("None")
+    var none_pat = empty_pattern(span)
+    none_pat.kind = PatternKind::PatEnum
+    none_pat.path = AstPath { segments: StringList { head_buf: tag_none.buf, head_len: tag_none.len, tail: None }, seg_count: 1 }
+    let body = mk_expr(ExprKind::ExprIntLit, span)
+    let missing = MatchArm { pattern: none_pat, guard: None, body: body, span: span }
+    let fallback = Some(Box::new(MatchArmList { head: missing, tail: None }))
+    var present = MatchArm { pattern: some_pat, guard: None, body: body, span: span }
+    let complete = Some(Box::new(MatchArmList { head: present, tail: fallback }))
+    if checker_standard_sum_missing(fallback, opt) != 1 { return 32 }
+    if checker_standard_sum_missing(complete, opt) != 0 { return 33 }
+    present.guard = Some(Box::new(body))
+    let conditional = Some(Box::new(MatchArmList { head: present, tail: fallback }))
+    if checker_standard_sum_missing(conditional, opt) != 1 { return 34 }
+    let shared = ty_ref(packet)
+    let view = checker_payload_view(structs, enums, sigs, shared, strict)
+    if view.kind != TypeKind::TyRef { return 35 }
+    if checker_owned_mode(structs, enums, sigs, call_ref_inner_or_self(view), -1) != 2 { return 36 }
+    let exclusive = ty_ref_mut(packet)
+    if checker_payload_view(structs, enums, sigs, exclusive, affine).kind != TypeKind::TyRef { return 37 }
+    if checker_payload_view(structs, enums, sigs, shared, ty_i64()).kind != ty_i64().kind { return 38 }
+    if checker_payload_view(structs, enums, sigs, packet, strict).kind != TypeKind::TyNamed { return 39 }
+    if checker_payload_view(structs, enums, sigs, view, mixed).kind != TypeKind::TyRef { return 40 }
+    if checker_deref_action(structs, enums, sigs, shared, packet, 2, 2) != 1 { return 41 }
+    if checker_deref_action(structs, enums, sigs, shared, packet, 3, 2) != 38 { return 42 }
+    if checker_deref_action(structs, enums, sigs, exclusive, packet, 1, -1) != 38 { return 43 }
+    if checker_deref_action(structs, enums, sigs, ty_ref(affine), affine, 1, -1) != 38 { return 44 }
+    if checker_deref_action(structs, enums, sigs, ty_ref(ty_i64()), ty_i64(), 1, -1) != 0 { return 45 }
+    if checker_deref_action(structs, enums, sigs, ty_ref(opt), opt, 1, -1) != 38 { return 46 }
+    let pair_ref = ty_ref(owned)
+    let slot_view = checker_tuple_projection(structs, enums, sigs, pair_ref, make_name("0"))
+    if slot_view.0.kind != TypeKind::TyRef { return 47 }
+    if checker_owned_mode(structs, enums, sigs, call_ref_inner_or_self(slot_view.0), -1) != 2 { return 48 }
+    if checker_tuple_projection(structs, enums, sigs, pair_ref, make_name("1")).0.kind != ty_i64().kind { return 49 }
+    if checker_tuple_projection(structs, enums, sigs, pair_ref, make_name("2")).1 { return 50 }
+    if checker_tuple_projection(structs, enums, sigs, pair_ref, make_name("0x")).1 { return 51 }
+    if checker_tuple_projection(structs, enums, sigs, pair_ref, make_name("000000001")).0.kind != ty_i64().kind { return 52 }
+    let nested_view = checker_tuple_projection(structs, enums, sigs, ty_ref_mut(mixed), make_name("1"))
+    if nested_view.0.kind != TypeKind::TyRef { return 53 }
+    if checker_tuple_projection(structs, enums, sigs, nested_view.0, make_name("0")).0.kind != TypeKind::TyRef { return 54 }
+    if checker_tuple_projection(structs, enums, sigs, owned, make_name("0")).0.kind != TypeKind::TyNamed { return 55 }
+    if checker_tuple_projection(structs, enums, sigs, ty_ref_mut(mixed), make_name("0")).0.kind != TypeKind::TyRef { return 56 }
+    let poisoned = ty_tuple(TypeEntryList { head: ty_error(), tail: None })
+    let selected = checker_tuple_projection(structs, enums, sigs, poisoned, make_name("0"))
+    if !selected.1 || selected.0.kind != TypeKind::TyError { return 57 }
+    let signatures = fn_sig_table_alloc()
+    var param = Param { name: make_name("self"), ty: dummy_type_expr(), is_self: true, is_self_mut: false, span: span }
+    var method_sig = empty_fn_sig()
+    method_sig.is_method = true
+    method_sig.self_type_entry = strict
+    method_sig.self_type_name = strict.name
+    method_sig.name = make_name("finish")
+    method_sig.receiver_mode = checker_declared_receiver(Some(Box::new(ParamList { head: param, tail: None })))
+    if fn_sig_table_add(signatures, method_sig) != 0 { return 58 }
+    param.ty.kind = TypeExprKind::TypeReference
+    method_sig.receiver_mode = checker_declared_receiver(Some(Box::new(ParamList { head: param, tail: None })))
+    method_sig.name = make_name("inspect")
+    if fn_sig_table_add(signatures, method_sig) != 1 { return 59 }
+    param.ty.kind = TypeExprKind::TypeRefMut
+    method_sig.receiver_mode = checker_declared_receiver(Some(Box::new(ParamList { head: param, tail: None })))
+    method_sig.name = make_name("update")
+    if fn_sig_table_add(signatures, method_sig) != 2 { return 60 }
+    let consume_action = checker_receiver_action(structs, enums, signatures, strict, make_name("finish"), true)
+    let observe_action = checker_receiver_action(structs, enums, signatures, strict, make_name("inspect"), true)
+    let update_action = checker_receiver_action(structs, enums, signatures, strict, make_name("update"), true)
+    if consume_action != 1 || observe_action != 2 || update_action != 3 { return 61 }
+    if checker_receiver_action(structs, enums, signatures, ty_ref(strict), make_name("finish"), true) != 38 { return 62 }
+    if checker_receiver_action(structs, enums, signatures, ty_ref(strict), make_name("update"), true) != 38 { return 63 }
+    if checker_receiver_action(structs, enums, signatures, ty_ref_mut(strict), make_name("update"), true) != 0 { return 64 }
+    if checker_receiver_action(structs, enums, signatures, strict, make_name("inspect"), false) != 40 { return 65 }
+    if checker_receiver_action(structs, enums, signatures, strict, make_name("finish"), false) != 0 { return 66 }
+    var env = borrow_env_new()
+    let resource = make_name("resource")
+    if borrow_track_mut(&!env, resource, true) != 0 { return 67 }
+    if borrow_begin_receiver(&!env, resource, observe_action) != 0 { return 68 }
+    if borrow_begin_receiver(&!env, resource, consume_action) != 38 { return 69 }
+    if borrow_begin_receiver(&!env, resource, update_action) != 38 { return 70 }
+    checker_release_receiver(&!env, resource, observe_action, 0, ty_i64())
+    if borrow_begin_receiver(&!env, resource, update_action) != 0 { return 71 }
+    if borrow_begin_receiver(&!env, resource, observe_action) != 37 { return 72 }
+    checker_release_receiver(&!env, resource, update_action, 0, ty_i64())
+    if borrow_begin_receiver(&!env, resource, consume_action) != 0 { return 73 }
+    if borrow_begin_receiver(&!env, resource, observe_action) != 39 { return 74 }
+    if borrow_begin_receiver(&!env, resource, consume_action) != 39 { return 75 }
+    borrow_mark_affine_mut(&!env, resource)
+    if borrow_begin_receiver(&!env, resource, consume_action) != 268 { return 76 }
+    let generic = make_name("Generic")
+    s3b_origin_record(strict.name, generic, end)
+    s3b_origin_record(affine.name, generic, end)
+    if checker_receiver_action(structs, enums, signatures, affine, make_name("finish"), true) != 1 { return 77 }
+    let temp_action = checker_receiver_action(structs, enums, signatures, ty_ref(strict), make_name("inspect"), false)
+    if temp_action != 4 { return 78 }
+    var place_expr = mk_expr(ExprKind::ExprIdent, span)
+    place_expr.name = resource
+    var loan_expr = mk_expr(ExprKind::ExprUnary, span)
+    loan_expr.un_op = UnaryOp::OpRef
+    loan_expr.left = Some(Box::new(place_expr))
+    let loan_name = checker_receiver_loan_name(empty_name(), temp_action, Some(Box::new(loan_expr)))
+    if !name_eq(resource, loan_name) { return 79 }
+    var active = borrow_env_new()
+    if borrow_track_mut(&!active, resource, true) != 0 { return 80 }
+    if borrow_try_shared_borrow_mut(&!active, resource) != 0 { return 81 }
+    if borrow_begin_receiver(&!active, empty_name(), temp_action) != 0 { return 82 }
+    checker_release_receiver(&!active, loan_name, temp_action, 0, ty_ref(strict))
+    if !borrow_is_borrowed(&active, resource) { return 83 }
+    checker_release_receiver(&!active, loan_name, temp_action, 0, ty_i64())
+    if borrow_is_borrowed(&active, resource) { return 84 }
+    // FnSig is stored inline. Exercise the tail of one chunk and the first
+    // slot of the next after adding the receiver field to every signature.
+    var ordinal: i64 = 3
+    while ordinal <= 512 {
+        method_sig.name = tplet_index_name(ordinal)
+        method_sig.receiver_mode = 1 + ordinal % 3
+        if fn_sig_table_add(signatures, method_sig) != ordinal { return 85 }
+        ordinal = ordinal + 1
+    }
+    if checker_receiver_action(structs, enums, signatures, strict, make_name("511"), true) != 2 { return 86 }
+    if checker_receiver_action(structs, enums, signatures, strict, make_name("512"), true) != 3 { return 87 }
+    if checker_receiver_action(structs, enums, signatures, strict, make_name("finish"), true) != 1 { return 88 }
+    var captured_sig = empty_fn_sig()
+    captured_sig.is_linear_closure = true
+    let captured_id = fn_sig_table_add(signatures, captured_sig)
+    let captured_ty = ty_fn(captured_id)
+    if checker_callback_loses_owner(signatures, ty_fn(0), 0, false) { return 89 }
+    if !checker_callback_loses_owner(signatures, captured_ty, 1, true) { return 90 }
+    var trial = 0
+    while trial < 288 {
+        let fd = forward_fixture(trial, span)
+        let certified = ast_forwards_callback_once(fd.params, fd.body.stmts)
+        if lower_fn_def_is_transparent_hof_ast(&fd) != certified { return 91 }
+        if captured_fn_is_transparent_hof(&fd) != certified { return 92 }
+        if checker_callback_loses_owner(signatures, captured_ty, 0, certified) == certified { return 93 }
+        print_int(if certified { 1 } else { 0 })
+        print("\n")
+        trial = trial + 1
+    }
+    let direct = forward_fixture(0, span)
+    let opaque = forward_fixture(144, span)
+    let target = make_name("az")
+    let other = make_name("bY")
+    if fo_name_hash(target) != fo_name_hash(other) { return 94 }
+    lower_hof_transparent_note(target, &direct)
+    lower_hof_transparent_note(other, &opaque)
+    if !lower_hof_transparent_known(target) { return 95 }
+    if lower_hof_transparent_known(other) { return 96 }
+    var reads = borrow_env_new()
+    let owner_a = make_name("owner_a")
+    let owner_b = make_name("owner_b")
+    if borrow_track_mut(&!reads, owner_a, true) != 0 { return 97 }
+    if borrow_track_mut(&!reads, owner_b, true) != 0 { return 98 }
+    let before_read = borrow_read_snapshot(&!reads)
+    if borrow_try_shared_borrow_mut(&!reads, owner_a) != 0 { return 99 }
+    borrow_release_borrow_mut(&!reads, owner_a)
+    let watching = borrow_read_dependencies(&reads, &before_read)
+    var watcher = empty_fn_sig()
+    watcher.observed_owners = watching
+    let watcher_id = fn_sig_table_add(signatures, watcher)
+    if !checker_callback_loses_owner(signatures, ty_fn(watcher_id), 0, false) { return 100 }
+    if checker_callback_loses_owner(signatures, ty_fn(watcher_id), 0, true) { return 101 }
+    let retained = fn_sig_table_get(signatures, watcher_id)
+    let start_b = borrow_read_snapshot(&!reads)
+    if borrow_try_shared_borrow_mut(&!reads, owner_b) != 0 { return 153 }
+    borrow_release_borrow_mut(&!reads, owner_b)
+    var watch_b = empty_fn_sig()
+    watch_b.observed_owners = borrow_read_dependencies(&reads, &start_b)
+    watch_b.effects[0] = 7
+    watch_b.effect_count = 1
+    let id_b = fn_sig_table_add(signatures, watch_b)
+    let choice = checker_join_callable(signatures, ty_fn(watcher_id), ty_fn(id_b))
+    let reverse = checker_join_callable(signatures, ty_fn(id_b), ty_fn(watcher_id))
+    let both = fn_sig_table_get(signatures, choice.fn_sig_id)
+    let rev = fn_sig_table_get(signatures, reverse.fn_sig_id)
+    if !checker_fn_sig_has_effect(both, 7) || !checker_fn_sig_has_effect(rev, 7) { return 161 }
+    let original = fn_sig_table_get(signatures, watcher_id)
+    if original.effect_count != 0 || original.is_linear_closure { return 162 }
+    if borrow_validate_reads(&!reads, both.observed_owners) != 0 { return 154 }
+    let again = checker_join_callable(signatures, choice, reverse)
+    let same = fn_sig_table_get(signatures, again.fn_sig_id)
+    let clock_before = reads.watch_clock
+    if borrow_validate_reads(&!reads, same.observed_owners) != 0 { return 155 }
+    if reads.watch_clock != clock_before + 2 { return 156 }
+    let linear_choice = checker_join_callable(signatures, choice, captured_ty)
+    let linear_sig = fn_sig_table_get(signatures, linear_choice.fn_sig_id)
+    if !linear_sig.is_linear_closure || linear_sig.forwards_once { return 157 }
+    if borrow_consume_linear_mut(&!reads, owner_b) != 0 { return 102 }
+    if borrow_validate_reads(&!reads, both.observed_owners) != 39 { return 158 }
+    if borrow_validate_reads(&!reads, rev.observed_owners) != 39 { return 159 }
+    if borrow_validate_reads(&!reads, linear_sig.observed_owners) != 39 { return 160 }
+    let enclosing = borrow_read_snapshot(&!reads)
+    if borrow_validate_reads(&!reads, retained.observed_owners) != 0 { return 103 }
+    if borrow_validate_reads(&!reads, watching) != 0 { return 104 }
+    let nested_reads = borrow_read_dependencies(&reads, &enclosing)
+    if borrow_try_exclusive_borrow_mut(&!reads, owner_a) != 0 { return 105 }
+    if borrow_validate_reads(&!reads, watching) != 37 { return 106 }
+    if borrow_refill(&!reads, 0) != 38 { return 107 }
+    borrow_release_borrow_mut(&!reads, owner_a)
+    if borrow_refill(&!reads, 0) != 40 { return 108 }
+    if borrow_validate_reads(&!reads, watching) != 0 { return 109 }
+    if borrow_consume_linear_mut(&!reads, owner_a) != 0 { return 110 }
+    if borrow_validate_reads(&!reads, watching) != 39 { return 111 }
+    if borrow_validate_reads(&!reads, nested_reads) != 39 { return 112 }
+    if borrow_refill(&!reads, 0) != 0 { return 113 }
+    if borrow_validate_reads(&!reads, watching) != 39 { return 114 }
+    let fresh_start = borrow_read_snapshot(&!reads)
+    if borrow_try_exclusive_borrow_mut(&!reads, owner_a) != 0 { return 115 }
+    borrow_release_borrow_mut(&!reads, owner_a)
+    let fresh = borrow_read_dependencies(&reads, &fresh_start)
+    if borrow_validate_reads(&!reads, fresh) != 0 { return 116 }
+    if borrow_try_shared_borrow_mut(&!reads, owner_a) != 0 { return 117 }
+    if borrow_validate_reads(&!reads, fresh) != 38 { return 118 }
+    borrow_release_borrow_mut(&!reads, owner_a)
+    borrow_push_scope_mut(&!reads)
+    if borrow_track_mut(&!reads, owner_a, true) != 0 { return 119 }
+    let inner_start = borrow_read_snapshot(&!reads)
+    if borrow_try_shared_borrow_mut(&!reads, owner_a) != 0 { return 120 }
+    borrow_release_borrow_mut(&!reads, owner_a)
+    let inner_deps = borrow_read_dependencies(&reads, &inner_start)
+    borrow_pop_scope_mut(&!reads)
+    if borrow_validate_reads(&!reads, inner_deps) != 39 { return 121 }
+    if borrow_track_mut(&!reads, owner_a, true) != 0 { return 122 }
+    if borrow_validate_reads(&!reads, inner_deps) != 39 { return 123 }
+    if borrow_validate_reads(&!reads, fresh) != 0 { return 124 }
+    let multi_start = borrow_read_snapshot(&!reads)
+    if borrow_refill(&!reads, 1) != 0 { return 125 }
+    let pair_start = borrow_read_snapshot(&!reads)
+    if borrow_try_shared_borrow_mut(&!reads, owner_a) != 0 { return 126 }
+    borrow_release_borrow_mut(&!reads, owner_a)
+    if borrow_try_shared_borrow_mut(&!reads, owner_b) != 0 { return 127 }
+    borrow_release_borrow_mut(&!reads, owner_b)
+    let several = borrow_read_dependencies(&reads, &pair_start)
+    if borrow_validate_reads(&!reads, several) != 0 { return 128 }
+    let prior_deps = borrow_read_dependencies(&reads, &multi_start)
+    if borrow_validate_reads(&!reads, prior_deps) != 39 { return 129 }
+    borrow_mark_affine_mut(&!reads, owner_a)
+    if borrow_consume_linear_mut(&!reads, owner_a) != 0 { return 130 }
+    if borrow_validate_reads(&!reads, several) != 268 { return 131 }
+    var flow = borrow_env_new()
+    if borrow_track_mut(&!flow, resource, true) != 0 { return 132 }
+    let definition = borrow_read_snapshot(&!flow)
+    if borrow_try_shared_borrow_mut(&!flow, resource) != 0 { return 133 }
+    borrow_release_borrow_mut(&!flow, resource)
+    let outside = borrow_read_dependencies(&flow, &definition)
+    if borrow_validate_reads(&!flow, outside) != 0 { return 134 }
+    let before_if = borrow_loop_entry(&flow)
+    let rewind_if = borrow_record_exit(&flow, before_if)
+    if borrow_consume_linear_mut(&!flow, resource) != 0 { return 135 }
+    if borrow_refill(&!flow, 0) != 0 { return 136 }
+    let changed = borrow_record_exit(&flow, before_if)
+    flow.entries[0] = borrow_exit_slot(flow.entries[0], &rewind_if, 0)
+    if borrow_validate_reads(&!flow, outside) != 0 { return 137 }
+    let joined = borrow_record_exit(&flow, changed)
+    flow.entries[0] = borrow_exit_slot(flow.entries[0], &joined, 0)
+    if borrow_validate_reads(&!flow, outside) != 39 { return 138 }
+    flow.entries[0] = borrow_exit_slot(flow.entries[0], &rewind_if, 0)
+    let start = borrow_loop_entry(&flow)
+    if borrow_validate_reads(&!flow, outside) != 0 { return 139 }
+    let stable_loop = borrow_record_back_edge(&flow, start)
+    if borrow_finish_generations(&!flow, &stable_loop) != 0 { return 140 }
+    if borrow_consume_linear_mut(&!flow, resource) != 0 { return 141 }
+    if borrow_refill(&!flow, 0) != 0 { return 142 }
+    let breaking = borrow_record_exit(&flow, start)
+    flow.entries[0] = borrow_exit_slot(flow.entries[0], &rewind_if, 0)
+    if borrow_finish_generations(&!flow, &breaking) != 0 { return 143 }
+    if borrow_validate_reads(&!flow, outside) != 39 { return 144 }
+    let repeating = borrow_record_back_edge(&flow, start)
+    if borrow_finish_generations(&!flow, &repeating) != 39 { return 145 }
+    let local_loop = borrow_loop_entry(&flow)
+    let local_def = borrow_read_snapshot(&!flow)
+    if borrow_try_shared_borrow_mut(&!flow, resource) != 0 { return 146 }
+    borrow_release_borrow_mut(&!flow, resource)
+    let each_trip = borrow_read_dependencies(&flow, &local_def)
+    if borrow_validate_reads(&!flow, each_trip) != 0 { return 147 }
+    let nested_loop = borrow_loop_entry(&flow)
+    if borrow_validate_reads(&!flow, each_trip) != 0 { return 148 }
+    if borrow_consume_linear_mut(&!flow, resource) != 0 { return 149 }
+    if borrow_refill(&!flow, 0) != 0 { return 150 }
+    let outer_back = borrow_record_back_edge(&flow, local_loop)
+    let inner_back = borrow_record_back_edge(&flow, nested_loop)
+    if borrow_finish_generations(&!flow, &outer_back) != 0 { return 151 }
+    if borrow_finish_generations(&!flow, &inner_back) != 39 { return 152 }
+    // Mutable callback selection. A strong update must drop a, but a
+    // conditional update must still require both a and b after the join.
+    var cells = borrow_env_new()
+    let cell = make_name("callback")
+    if borrow_track_mut(&!cells, owner_a, true) != 0 { return 163 }
+    if borrow_track_mut(&!cells, owner_b, true) != 0 { return 164 }
+    if borrow_track_mut(&!cells, cell, false) != 0 { return 165 }
+    cells.entries[2].callable = watcher_id
+    let declared = ty_fn(watcher_id)
+    let b_ty = ty_fn(id_b)
+    let split = borrow_loop_entry(&cells)
+    let initial = checker_record_exit(signatures, &cells, split)
+    var target_cell = mk_expr(ExprKind::ExprIdent, span)
+    target_cell.name = cell
+    let dest_cell = Some(Box::new(target_cell))
+    if checker_store_callable(signatures, &!cells, dest_cell, declared, b_ty, false) { return 180 }
+    var pure_b = empty_fn_sig()
+    pure_b.observed_owners = watch_b.observed_owners
+    let compatible_b = ty_fn(fn_sig_table_add(signatures, pure_b))
+    if !checker_store_callable(signatures, &!cells, dest_cell, declared, compatible_b, false) { return 181 }
+    if !checker_store_callable(signatures, &!cells, dest_cell, compatible_b, declared, false) { return 182 }
+    if checker_store_callable(signatures, &!cells, None, declared, compatible_b, true) { return 183 }
+    // A read after a store does not depend on the incoming signature.
+    var lane = borrow_env_new()
+    if borrow_track_mut(&!lane, owner_a, true) != 0 { return 184 }
+    if borrow_track_mut(&!lane, owner_b, true) != 0 { return 185 }
+    if borrow_track_mut(&!lane, cell, false) != 0 { return 186 }
+    lane.entries[2].callable = watcher_id
+    let head = borrow_loop_entry(&lane)
+    let reset = checker_record_exit(signatures, &lane, head)
+    if !checker_store_callable(signatures, &!lane, dest_cell, declared, compatible_b, false) { return 187 }
+    let chosen = checker_read_callable(&!lane, cell, declared)
+    if chosen.fn_sig_id != compatible_b.fn_sig_id { return 188 }
+    let repeat = checker_record_back(signatures, &lane, reset)
+    if checker_finish_loop(signatures, &!lane, &repeat) != 0 { return 189 }
+    let zero_or_more = lane.entries[2].callable
+    if !checker_replay_covered(signatures, zero_or_more, watcher_id) { return 190 }
+    if !checker_replay_covered(signatures, zero_or_more, compatible_b.fn_sig_id) { return 191 }
+    if lane.entries[2].callable_write != 0 { return 192 }
+
+    // Break after a definite store excludes both the incoming and carried values.
+    lane.entries[2] = borrow_exit_slot(lane.entries[2], &reset, 2)
+    let exit_head = borrow_loop_entry(&lane)
+    let continue_a = checker_record_back(signatures, &lane, exit_head)
+    if !checker_store_callable(signatures, &!lane, dest_cell, declared, compatible_b, false) { return 193 }
+    let only_b = checker_record_exit(signatures, &lane, continue_a)
+    if checker_finish_loop(signatures, &!lane, &only_b) != 0 { return 194 }
+    if lane.entries[2].callable != compatible_b.fn_sig_id || lane.entries[2].callable_write <= exit_head.watch_clock { return 195 }
+
+    // An early break may see a preceding continue's store.
+    let early_head = borrow_loop_entry(&lane)
+    let early = checker_record_exit(signatures, &lane, early_head)
+    if !checker_store_callable(signatures, &!lane, dest_cell, compatible_b, declared, false) { return 196 }
+    let carried = checker_record_back(signatures, &lane, early)
+    if checker_finish_loop(signatures, &!lane, &carried) != 0 { return 197 }
+    if !checker_replay_covered(signatures, lane.entries[2].callable, watcher_id) { return 198 }
+    if !checker_replay_covered(signatures, lane.entries[2].callable, compatible_b.fn_sig_id) { return 199 }
+
+    // A read before a store sees the back edge on the next trip.
+    lane.entries[2] = borrow_exit_slot(lane.entries[2], &reset, 2)
+    let replay_head = borrow_loop_entry(&lane)
+    let earlier = checker_read_callable(&!lane, cell, declared)
+    if !checker_store_callable(signatures, &!lane, dest_cell, earlier, compatible_b, false) { return 200 }
+    let replay = checker_record_back(signatures, &lane, replay_head)
+    if checker_finish_loop(signatures, &!lane, &replay) != 39 { return 201 }
+
+    // One arm alone cannot establish a definite store. Read events from a
+    // preceding loop must not affect this new clock cut.
+    lane.entries[2] = borrow_exit_slot(lane.entries[2], &reset, 2)
+    let partial_head = borrow_loop_entry(&lane)
+    if !checker_store_callable(signatures, &!lane, dest_cell, declared, compatible_b, false) { return 202 }
+    let first_arm = checker_record_exit(signatures, &lane, partial_head)
+    lane.entries[2] = borrow_exit_slot(lane.entries[2], &reset, 2)
+    let either_arm = checker_record_exit(signatures, &lane, first_arm)
+    lane.entries[2] = borrow_exit_slot(lane.entries[2], &either_arm, 2)
+    if lane.entries[2].callable_write != 0 { return 203 }
+    let conditional = checker_read_callable(&!lane, cell, declared)
+    if !checker_replay_covered(signatures, conditional.fn_sig_id, watcher_id) { return 204 }
+    let partial_back = checker_record_back(signatures, &lane, partial_head)
+    // Both alternatives have already been checked at this read.
+    if checker_finish_loop(signatures, &!lane, &partial_back) != 0 { return 205 }
+    // Even a covered alternative cannot survive replacement of the owner.
+    if borrow_consume_linear_mut(&!lane, owner_b) != 0 { return 206 }
+    if borrow_refill(&!lane, 1) != 0 { return 207 }
+    let stale_back = checker_record_back(signatures, &lane, partial_head)
+    if checker_finish_loop(signatures, &!lane, &stale_back) != 39 { return 208 }
+    // Compare the full loop join against Lean. Encode a successful exit by
+    // its two live dependencies and an invalid replay by the diagnostic.
+    var variants: [i64; 4] = [0; 4]
+    variants[0] = fn_sig_table_add(signatures, empty_fn_sig())
+    variants[1] = watcher_id
+    variants[2] = compatible_b.fn_sig_id
+    variants[3] = zero_or_more
+    var probe = borrow_env_new()
+    if borrow_track_mut(&!probe, owner_a, true) != 0 { return 209 }
+    if borrow_track_mut(&!probe, owner_b, true) != 0 { return 210 }
+    if borrow_track_mut(&!probe, cell, false) != 0 { return 211 }
+    var row: i64 = 0
+    while row < 256 {
+        let before_id = variants[(row % 4) as usize]
+        let after_id = variants[(row / 4 % 4) as usize]
+        probe.entries[0].generation = 1
+        probe.entries[1].generation = 1
+        probe.entries[2].callable = before_id
+        probe.entries[2].callable_write = 0
+        let start_row = borrow_loop_entry(&probe)
+        if row / 64 % 2 == 1 {
+            if !checker_replace_callable(signatures, &!probe, cell, ty_fn(before_id), ty_fn(before_id)) { return 212 }
+        }
+        if row / 128 % 2 == 1 {
+            let used = checker_read_callable(&!probe, cell, declared)
+            if used.fn_sig_id != before_id { return 213 }
+        }
+        let exit_row = checker_record_exit(signatures, &probe, start_row)
+        probe.entries[0].generation = 1 + row / 16 % 2
+        probe.entries[1].generation = 1 + row / 32 % 2
+        probe.entries[2].callable = after_id
+        let edges = checker_record_back(signatures, &probe, exit_row)
+        let verdict = checker_finish_loop(signatures, &!probe, &edges)
+        var encoded = verdict
+        if verdict == 0 {
+            let result_id = probe.entries[2].callable
+            if checker_replay_covered(signatures, result_id, watcher_id) { encoded = encoded + 1 }
+            if checker_replay_covered(signatures, result_id, compatible_b.fn_sig_id) { encoded = encoded + 2 }
+        }
+        print_int(encoded)
+        print("\n")
+        row = row + 1
+    }
+    if checker_replace_callable(signatures, &!cells, cell, declared, captured_ty) { return 166 }
+    if checker_replay_covered(signatures, watcher_id, id_b) { return 167 }
+    cells.return_start = 3
+    if checker_replace_callable(signatures, &!cells, cell, declared, b_ty) { return 168 }
+    cells.return_start = 0
+    cells.entries[1].scope_depth = 1
+    if checker_replace_callable(signatures, &!cells, cell, declared, b_ty) { return 169 }
+    cells.entries[1].scope_depth = 0
+    if !checker_replace_callable(signatures, &!cells, cell, declared, b_ty) { return 170 }
+    let now = checker_current_callable(&cells, cell, declared)
+    if now.fn_sig_id != id_b { return 171 }
+    let updated = checker_record_exit(signatures, &cells, split)
+    cells.entries[2] = borrow_exit_slot(cells.entries[2], &initial, 2)
+    let restored = checker_current_callable(&cells, cell, declared)
+    if restored.fn_sig_id != watcher_id { return 172 }
+    let merged = checker_record_exit(signatures, &cells, updated)
+    if merged.conflict { return 173 }
+    cells.entries[2] = borrow_exit_slot(cells.entries[2], &merged, 2)
+    let after = checker_current_callable(&cells, cell, declared)
+    let after_sig = fn_sig_table_get(signatures, after.fn_sig_id)
+    let now_sig = fn_sig_table_get(signatures, now.fn_sig_id)
+    if borrow_validate_reads(&!cells, after_sig.observed_owners) != 0 { return 174 }
+    if borrow_consume_linear_mut(&!cells, owner_a) != 0 { return 175 }
+    if borrow_validate_reads(&!cells, now_sig.observed_owners) != 0 { return 176 }
+    if borrow_validate_reads(&!cells, after_sig.observed_owners) != 39 { return 177 }
+    if borrow_consume_linear_mut(&!cells, owner_b) != 0 { return 178 }
+    if borrow_validate_reads(&!cells, now_sig.observed_owners) != 39 { return 179 }
+    // Two reads with distinct clocks must survive a join as distinct keys.
+    // Replay compares their requirements and propagates the older use.
+    var epochs = borrow_env_new()
+    if borrow_track_mut(&!epochs, owner_a, true) != 0 { return 214 }
+    let early_snap = borrow_read_snapshot(&!epochs)
+    if borrow_try_shared_borrow_mut(&!epochs, owner_a) != 0 { return 215 }
+    borrow_release_borrow_mut(&!epochs, owner_a)
+    var early_sig = empty_fn_sig()
+    early_sig.observed_owners = borrow_read_dependencies(&epochs, &early_snap)
+    let early_id = fn_sig_table_add(signatures, early_sig)
+    let outer_epoch = borrow_loop_entry(&epochs)
+    let late_snap = borrow_read_snapshot(&!epochs)
+    if borrow_try_shared_borrow_mut(&!epochs, owner_a) != 0 { return 216 }
+    borrow_release_borrow_mut(&!epochs, owner_a)
+    var late_sig = empty_fn_sig()
+    late_sig.observed_owners = borrow_read_dependencies(&epochs, &late_snap)
+    let late_id = fn_sig_table_add(signatures, late_sig)
+    if !checker_replay_covered(signatures, early_id, late_id) { return 217 }
+    if !checker_replay_covered(signatures, late_id, early_id) { return 218 }
+    let epoch_join = checker_join_callable(signatures, ty_fn(early_id), ty_fn(late_id))
+    let epoch_sig = fn_sig_table_get(signatures, epoch_join.fn_sig_id)
+    let request_shared = BorrowObservation { projection: None, slot: 0, generation: 1, created: late_snap.created, exclusive: false, tail: None }
+    let request_exclusive = BorrowObservation { projection: None, slot: 0, generation: 1, created: late_snap.created, exclusive: true, tail: None }
+    if borrow_cover_clock(epoch_sig.observed_owners, &request_shared) != early_snap.created { return 234 }
+    if borrow_cover_clock(epoch_sig.observed_owners, &request_exclusive) != -1 { return 235 }
+    let mixed_access = Some(Box::new(BorrowObservation { projection: None, slot: 0, generation: 1, created: late_snap.created, exclusive: true, tail: early_sig.observed_owners }))
+    if borrow_cover_clock(mixed_access, &request_shared) != early_snap.created { return 236 }
+    if borrow_cover_clock(mixed_access, &request_exclusive) != late_snap.created { return 237 }
+    var both_epochs = borrow_env_new()
+    if borrow_track_mut(&!both_epochs, owner_a, true) != 0 { return 219 }
+    if borrow_validate_reads(&!both_epochs, epoch_sig.observed_owners) != 0 || both_epochs.watch_clock != 2 { return 220 }
+    if borrow_track_mut(&!epochs, cell, false) != 0 { return 221 }
+    epochs.entries[1].callable = late_id
+    let inner_epoch = borrow_loop_entry(&epochs)
+    let inner_first = checker_read_callable(&!epochs, cell, ty_fn(late_id))
+    if borrow_validate_reads(&!epochs, late_sig.observed_owners) != 0 { return 222 }
+    if !checker_store_callable(signatures, &!epochs, dest_cell, inner_first, ty_fn(early_id), false) { return 223 }
+    let inner_next = checker_record_back(signatures, &epochs, inner_epoch)
+    if checker_finish_loop(signatures, &!epochs, &inner_next) != 0 { return 224 }
+    if borrow_consume_linear_mut(&!epochs, owner_a) != 0 { return 225 }
+    if borrow_refill(&!epochs, 0) != 0 { return 226 }
+    let outer_next = checker_record_back(signatures, &epochs, outer_epoch)
+    if checker_finish_loop(signatures, &!epochs, &outer_next) != 39 { return 227 }
+    // Compare nested replay with Lean, including both creation orders.
+    // The first clock cut is 1..3 and the second cut is 4. The checked
+    // read and any use propagated by the inner loop follow both cuts.
+    var births = borrow_env_new()
+    if borrow_track_mut(&!births, owner_a, true) != 0 { return 228 }
+    if borrow_track_mut(&!births, owner_b, true) != 0 { return 229 }
+    if borrow_track_mut(&!births, cell, false) != 0 { return 230 }
+    // Reuse the six current and 24 carried signatures across their
+    // Cartesian product. Keep distinct IDs for the two roles even when
+    // both observations happen to agree.
+    var current_ids: [i64; 6] = [-1; 6]
+    var carried_ids: [i64; 24] = [-1; 24]
+    // The lexical prefix and availability are identical for every row.
+    var outer_cut = borrow_loop_entry(&births)
+    births.watch_clock = 4
+    let inner_cut = borrow_loop_entry(&births)
+    var step_birth: i64 = 0
+    while step_birth < 864 {
+        let lhs = step_birth % 3 + 3 * (step_birth / 9 % 2)
+        let rhs = step_birth / 3 % 3 + 3 * (step_birth / 18 % 8)
+        if current_ids[lhs as usize] < 0 {
+            var lhs_sig = empty_fn_sig()
+            lhs_sig.observed_owners = Some(Box::new(BorrowObservation { projection: None,
+                created: step_birth % 3 + 1, slot: 0, generation: 1,
+                exclusive: step_birth / 9 % 2 == 1, tail: None }))
+            current_ids[lhs as usize] = fn_sig_table_add(signatures, lhs_sig)
+        }
+        if carried_ids[rhs as usize] < 0 {
+            var rhs_sig = empty_fn_sig()
+            rhs_sig.observed_owners = Some(Box::new(BorrowObservation { projection: None,
+                created: step_birth / 3 % 3 + 1, slot: step_birth / 36 % 2,
+                generation: step_birth / 72 % 2 + 1,
+                exclusive: step_birth / 18 % 2 == 1, tail: None }))
+            carried_ids[rhs as usize] = fn_sig_table_add(signatures, rhs_sig)
+        }
+        let current_id = current_ids[lhs as usize]
+        births.entries[0].generation = 1
+        births.entries[2].callable = current_id
+        births.entries[2].callable_write = 0
+        births.uses = None
+        births.callable_reads = None
+        outer_cut.watch_clock = step_birth / 144 % 3 + 1
+        births.watch_clock = 4
+        let chosen_birth = checker_read_callable(&!births, cell, ty_fn(current_id))
+        let read_sig = fn_sig_table_get(signatures, chosen_birth.fn_sig_id)
+        if borrow_validate_reads(&!births, read_sig.observed_owners) != 0 { return 231 }
+        births.entries[2].callable = carried_ids[rhs as usize]
+        let inner_edge = checker_record_back(signatures, &births, inner_cut)
+        let inner_code = checker_finish_loop(signatures, &!births, &inner_edge)
+        var answer: i64 = 0
+        if inner_code == 39 {
+            answer = 1
+        } else {
+            if inner_code != 0 { return 232 }
+            births.entries[0].generation = step_birth / 432 % 2 + 1
+            let outer_edge = borrow_record_back_edge(&births, outer_cut)
+            let outer_code = borrow_finish_generations(&!births, &outer_edge)
+            if outer_code == 39 { answer = 2 }
+            else if outer_code != 0 { return 233 }
+        }
+        print_int(answer)
+        print("\n")
+        step_birth = step_birth + 1
+    }
+    print("projections ok\n")
+    0
+}
