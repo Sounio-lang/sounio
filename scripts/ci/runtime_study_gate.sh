@@ -10,11 +10,28 @@ export SOUNIO_STDLIB_PATH="$PWD/stdlib" LEAN_PATH="$tmp"
 lean4() { "${LEAN_BIN:-lean}" -DwarningAsError=true "$@"; }
 version=$(sed 's/.*:v//' formal/lean-toolchain)
 [[ $(lean4 --version) == "Lean (version $version,"* ]]
-for mod in EvidenceTransport OperationalPayload BuiltinRecord RuntimeStudy;do
+for mod in EvidenceTransport OperationalPayload BuiltinRecord RuntimeStudy BoundObservations;do
     lean4 -o "$tmp/$mod.olean" "formal/$mod.lean" >"$tmp/$mod.log" || { cat "$tmp/$mod.log";exit 1; }
     if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/$mod.log";then exit 1;fi
 done
 [[ $(grep -c "^'RuntimeStudy\." "$tmp/RuntimeStudy.log") == 8 ]]
+[[ $(grep -c "^'BoundObservations\." "$tmp/BoundObservations.log") == 3 ]]
+cat >"$tmp/bound.sio" <<'SIO'
+use handlers::report
+fn mark(v:i64) -> i64 with IO { print_int(v) print(" ") v }
+fn path() -> string with IO { print("path ") "contrast.evd" }
+fn main() -> i64 with IO, Epistemic {
+    let a = replay_study_inputs(mark(42),"FCausalEffect",path(),mark(12),mark(5))
+    print_int(report(a)) print("\n")
+    let b = replay_study_inputs(mark(42),"FCausalEffect",path(),mark(13),mark(6))
+    print_int(report(b)) print("\n")
+    let c = replay_study_inputs(mark(0),"FCausalEffect",path(),mark(12),mark(5))
+    print_int(report(c)) print("\n")
+    let d = replay_study_inputs(mark(42),"FCausalEffect","missing.evd",mark(12),mark(5))
+    print_int(report(d)) print("\n")
+    0
+}
+SIO
 printf 'import RuntimeStudy\n#eval RuntimeStudy.fixtures "%s"\n' "$tmp" >"$tmp/Generate.lean"
 printf '#eval RuntimeStudy.matrix "%s"\n' "$tmp" >>"$tmp/Generate.lean"
 lean4 "$tmp/Generate.lean"
@@ -82,7 +99,7 @@ for arch in host arm;do
     mkdir "$dir"
     opts=() run=()
     if [[ $arch == arm ]];then opts=(--target aarch64-linux);run=(qemu-aarch64);fi
-    for name in writer reader contrast_writer contrast_reader builtin_writer builtin_reader pair local order promote matrix builtin_discover discover policy;do
+    for name in pinned mismatch acquire verify bound writer reader contrast_writer contrast_reader builtin_writer builtin_reader pair local order promote matrix builtin_discover discover policy;do
         "$SOUC_BIN" build "$tmp/$name.sio" "${opts[@]}" -o "$dir/$name" >"$tmp/log" 2>&1 ||
             { echo "$arch failed to compile $name";tail -18 "$tmp/log";exit 1; }
     done
@@ -93,10 +110,13 @@ for arch in host arm;do
             got=$(timeout 15 "${run[@]}" "./$1")
             [[ $got == "$2" ]] || { echo "$arch $1 expected '$2' got '$got'";exit 1; }
         }
-        for bin in builtin_writer builtin_reader builtin_discover;do
+        for bin in builtin_writer builtin_reader builtin_discover pinned;do
             timeout 20 "${run[@]}" "./$bin" >out
             diff -u ../builtin.expected out
         done
+        timeout 20 "${run[@]}" ./mismatch >out
+        [[ $(wc -l <out) == 54 && $(grep -cx -- '-1' out) == 54 ]]
+        echo "$arch validated 54 pinned records and refused 54 first-word substitutions"
         cmp 43.evd ../maximum.reference
         (cd .. && timeout 15 "${run[@]}" "./$arch/matrix" >matrix.got &&
             diff -u matrix.expected matrix.got && [[ ! -e invalid.evd ]])
@@ -155,6 +175,32 @@ for arch in host arm;do
         printf '%42s' '' >study.dat
         expect reader 'study 42 contrast -7'
         expect order $'10000000 path 12 5 study 10000000 contrast -7\n10000000 path study 10000000 contrast -7\nstudy -1 failure 1'
+        expect bound $'42 path 12 5 study 42 contrast -7\n42 path 13 6 study 42 failure 1\n0 path 12 5 study 0 failure 1\n42 12 5 study 42 failure 1'
+        # Same model and same result. Require the actual instrument,
+        # acquisition and raw counts, even when the rate remains 150.
+        printf 00420017002300030020 >observed.dat
+        expect acquire 150
+        expect verify -1
+        for frame in 00430017002300030020 00420018002300030020 00420017002400030020 \
+                     00420017002300060040 00420017002300030021 00420017002300040020 \
+                     0042001700230003002 004200170023000300200 00420017002x00030020;do
+            printf %s "$frame" >expected.dat
+            expect verify -1
+        done
+        cp observed.dat expected.dat
+        printf '\0x' >>expected.dat
+        expect verify -1
+        cp observed.dat expected.dat
+        expect verify 150
+        cp reading.evd original
+        printf 00420017002300060040 >observed.dat
+        mv reading.evd first.evd
+        expect acquire 150
+        expect verify -1
+        mv first.evd reading.evd
+        expect verify 150
+        cmp original reading.evd
+        echo "$arch bound instrument, sample and counts across equal-result records"
         expect promote '9999999 -7 9999999 67'
         expect pair '12 -1 42'
         expect local '12 -1 42'
@@ -165,6 +211,9 @@ done
 (cd "$tmp/arm" && timeout 20 ../host/builtin_reader >cross && diff -u ../builtin.expected cross)
 (cd "$tmp/host" && timeout 20 qemu-aarch64 ../arm/builtin_discover >cross && diff -u ../builtin.expected cross)
 (cd "$tmp/arm" && timeout 20 ../host/builtin_discover >cross && diff -u ../builtin.expected cross)
+cmp "$tmp/host/reading.evd" "$tmp/arm/reading.evd"
+[[ $(cd "$tmp/arm" && timeout 10 ../host/verify) == 150 ]]
+[[ $(cd "$tmp/host" && timeout 10 qemu-aarch64 ../arm/verify) == 150 ]]
 echo 'Full-width study IDs replayed and discovered across architectures'
 reject() {
     local name=$1 code=$2 body=$3 rc=0
@@ -205,15 +254,22 @@ reject discover_id E468 'let a = report(discover_study(42,"FCausalEffect","file.
 reject discover_path E468 'let a = report(discover_study("FCausalEffect",42))'
 reject discover_missing E040 'let t = discover_study("FCausalEffect","file.evd")'
 reject discover_family E009 'let a = report(discover_study("FAcquisitionPolicy","file.evd"))'
-for name in reader writer discover;do
+reject bound_missing E468 'let a = report(replay_study_inputs(42,"FCausalEffect","x",12))'
+reject bound_extra E468 'let a = report(replay_study_inputs(42,"FCausalEffect","x",12,5,0))'
+reject bound_type E468 'let a = report(replay_study_inputs(42,"FCausalEffect","x",12,true))'
+reject bound_path E468 'let a = report(replay_study_inputs(42,"FCausalEffect",1,12,5))'
+reject bound_drop E040 'let a = replay_study_inputs(42,"FCausalEffect","x",12,5)'
+reject bound_twice E039 'let a = replay_study_inputs(42,"FCausalEffect","x",12,5) let x = report(a) let y = report(a)'
+sed 's/replay_study(id,"FCausalEffect","contrast.evd")/replay_study_inputs(id,"FCausalEffect","contrast.evd",12,5)/' "$src/reader.sio" >"$tmp/bound_reader.sio"
+for name in reader writer discover bound_reader;do
     sed -e '/use handlers/d' -e 's/with Epistemic, IO.*{/with Epistemic {/' \
-        -e 's/let id = .*/let id = 42/' -e '/print_int/d' "$src/$name.sio" >"$tmp/no_io.sio"
+        -e 's/let id = .*/let id = 42/' -e '/print_int/d' "$tmp/$name.sio" >"$tmp/no_io.sio"
     if "$SOUC_BIN" build "$tmp/no_io.sio" -o "$tmp/no_io" >"$tmp/log" 2>&1 ||
         [[ -e "$tmp/no_io" ]] || ! grep -Fq 'error[E035]' "$tmp/log";then
         echo "expected IO requirement for $name";tail -12 "$tmp/log";exit 1
     fi
 done
-echo '23 negative ownership, identity, projection, signature and effect controls passed'
+echo '30 negative ownership, identity, projection, signature and effect controls passed'
 
 # A late error leaves a complete but unconfirmed record. The handler must
 # receive the requested ID even when publication fails after linking.

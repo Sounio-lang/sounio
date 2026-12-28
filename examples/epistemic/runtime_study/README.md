@@ -76,6 +76,76 @@ study 42. The join reports 42 so that this recovery is observable. This
 is a policy chosen by the example. Applications must decide whether a
 reserve is appropriate.
 
+## Require independently supplied observations
+
+Use `replay_study_inputs` when an independent manifest identifies the
+acquisition that a file must describe. For example, observations 12 and
+5 give the same signed contrast as 13 and 6. The following call can
+accept the first pair only.
+
+```sio
+let attempt = replay_study_inputs(42,"FCausalEffect","contrast.evd",12,5)
+print_int(report(attempt))
+```
+
+The arguments follow `try_record_study` including the optional final
+`ceiling:` literal. Supply the full natural arity, in order, as i64
+expressions. The checker requires IO and Epistemic and returns a linear
+`EvidenceAttempt<Family,RuntimeStudy>`. The study, path and observations
+are evaluated once in that order, even on a missing file or invalid ID.
+The decoder compares the observations immediately after the V4 header
+and local program. A mismatch returns failure 1 with the requested ID.
+Only matching observations reach the normal computation, premise and
+signed claim checks. The operation never publishes a file. Existing
+`replay_study` continues to take observations from the record.
+
+### Instrument and sample example
+
+[acquire.sio](acquire.sio) and [verify.sio](verify.sio) compile separately.
+They use [instrument.sio](instrument.sio) to read exactly 20 ASCII
+digits from stable regular files. Each of five fields has four digits.
+In order they give the study, device, sample, missed readings and
+scheduled readings. IDs and the schedule must be positive. A successful
+result is the missed count per thousand rounded down. The example
+prints the negative failure code on rejection.
+
+```bash
+source scripts/lib/resolve_souc.sh
+sounio_require_souc
+export SOUNIO_STDLIB_PATH="$PWD/stdlib"
+work=$(mktemp -d)
+for name in acquire verify;do
+    "$SOUC_BIN" build "examples/epistemic/runtime_study/$name.sio" -o "$work/$name"
+done
+(
+    cd "$work"
+    printf 00420017002300030020 >observed.dat
+    ./acquire
+    printf 00420017002300030020 >expected.dat
+    ./verify
+    printf 00420017002300060040 >expected.dat
+    ./verify
+)
+# 150
+# 150
+# -1
+```
+
+Both rates equal 150. The second manifest asks for different counts.
+Changing just the device or sample also rejects the record. The
+manifest must come from a trusted independent channel. Supplying both
+files from the same untrusted source cannot establish origin. The device
+and sample are explicit model inputs. The resulting witness retains
+the family and study, without separate device or sample type indices.
+This example provides neither physical device authentication nor
+freshness. Keep files stable during size checks and reads.
+
+Run `bash scripts/ci/runtime_study_gate.sh` with a rebuilt compiler.
+The Lean model in `formal/BoundObservations.lean` proves exact vector
+agreement given equal contract lengths, using the existing signed
+delivery theorem. File IO, generated machine code and the provenance
+of expected values are outside this proof.
+
 ## Reproduction and proof boundary
 
 Run `bash scripts/ci/runtime_study_gate.sh` on x86-64 Linux with

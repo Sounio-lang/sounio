@@ -113,6 +113,8 @@ def generate (dir : String) (study : Option Nat := none) : IO Unit := do
   let rows ← readRows "finite_evidence"
   let mut defs := ""
   let mut writer := "fn main() -> i64 with IO, Epistemic, Panic {\n"
+  let mut pinned := "fn main() -> i64 with IO, Epistemic {\n"
+  let mut mismatch := pinned
   let mut reader := "fn main() -> i64 with IO, Epistemic {\n"
   let mut expected := ""
   let mut ids := []
@@ -135,6 +137,10 @@ def generate (dir : String) (study : Option Nat := none) : IO Unit := do
         "{ let p = freeze_payload(w) " ++ get ++ " }\n" ++
         s!"fn bad{k}(e:EvidenceFailure<{name},{indexType}>) -> i64 with Epistemic " ++ "{ 0-failure_code(e) }\n"
     if study.isSome then
+      let changed := if a == "0" then "1" else "0"
+      let wrong := String.intercalate "," ([changed,b,c,d].take (modelArity id))
+      pinned := pinned ++ s!"    let t{n} = replay_study_inputs({call},{args}{bound})\n    print_int(resolve_evidence(t{n},ok{k},bad{k})) print(\"\\n\")\n"
+      mismatch := mismatch ++ s!"    let t{n} = replay_study_inputs({call},{wrong}{bound})\n    print_int(resolve_evidence(t{n},ok{k},bad{k})) print(\"\\n\")\n"
       writer := writer ++ s!"    let w{n} = try_record_study({call},{args}{bound})\n    print_int(resolve_evidence(w{n},ok{k},bad{k})) print(\"\\n\")\n"
     else
       writer := writer ++ s!"    let w{n} = record_evidence({call},{args}{bound})\n    print_int(ok{k}(w{n})) print(\"\\n\")\n"
@@ -144,6 +150,9 @@ def generate (dir : String) (study : Option Nat := none) : IO Unit := do
   unless rows.length == 49 && ids.length == 49 do throw (IO.userError "missing family")
   IO.FS.writeFile (dir ++ "/builtin_writer.sio") (defs ++ writer ++ "    0\n}\n")
   IO.FS.writeFile (dir ++ "/builtin_reader.sio") (defs ++ reader ++ "    0\n}\n")
+  if study.isSome then
+    IO.FS.writeFile (dir ++ "/pinned.sio") (defs ++ pinned ++ "    0\n}\n")
+    IO.FS.writeFile (dir ++ "/mismatch.sio") (defs ++ mismatch ++ "    0\n}\n")
   IO.FS.writeFile (dir ++ "/builtin.expected") expected
 end BuiltinRecord
 
