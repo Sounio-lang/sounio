@@ -80,6 +80,7 @@ expect "$(classify_pr scripts/ci/linear_forward_alias_gate.sh)" compiler true
 expect "$(classify_pr formal/LinearForwardAlias.lean)" compiler true
 expect "$(classify_pr formal/LinearCalleeAlias.lean)" compiler true
 expect "$(classify_pr formal/LinearCalleeChoice.lean)" compiler true
+expect "$(classify_pr formal/LinearForwardScope.lean)" compiler true
 expect "$(classify_pr scripts/ci/filtration_prefix_gate.sh)" compiler true
 expect "$(classify_pr scripts/ci/filtration_prefix_gate.sh)" lean true
 expect "$(classify_pr scripts/ci/temporal_precision_gate.sh)" compiler true
