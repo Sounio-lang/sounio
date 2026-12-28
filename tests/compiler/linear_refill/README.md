@@ -64,6 +64,30 @@ checker. The calculation does not infer an arbitrary generic parameter's
 ownership before substitution or provide partial moves across separate
 statements. Enum payloads and borrowed projections have separate rules.
 
+## Ownership through sums
+
+An enum value has the strongest ownership mode of its possible payloads.
+The checker iterates the enum and structure tables together, so a forward
+reference can carry an obligation through several alternating products and
+sums. A tag with no payload introduces no local obligation when matched.
+For a payload variant the pattern must account for the actual positional
+or named fields of that variant. [enum.sio](enum.sio) consumes a single
+reading. [enumreuse.sio](enumreuse.sio) attempts the transfer twice.
+
+The built-in constructors Some, Ok and Err consume their argument and retain
+its type. Option and Result with owned contents require full tag coverage.
+Guarded arms do not by themselves cover a tag. [opalias.sio](opalias.sio)
+exercises the original binding after the move. [optiondrop.sio](optiondrop.sio)
+constructs the payload inline so an unrelated unconsumed source variable
+cannot make the test pass.
+
+The lowerer keeps the scalar Result encoding when both descriptors fit three
+bits. For a named structure it stores an interned name until layout lookup,
+using two 20-bit fields and a marker at bit 40 in compiler metadata. The
+runtime tag and data words are unchanged. Unresolvable layouts are refused.
+This does not provide generic layout inference for arbitrary nested sums.
+The existing limitations on tuple and wide numeric enum payloads still apply.
+
 ## Reproduction
 
 Run from the repository root with the compiler selected through the standard
@@ -89,24 +113,28 @@ Sounio accumulator and diagnostic priority. It does not establish that the
 compiler identifies every reachable path or constructs every slot correctly.
 
 The fourth table adds 108 combinations of three component modes and zero
-through three destinations, for 1,900 rows per architecture. The gate also
-checks 120 temporary names and decimal projection indices. It compiles
-[projections.sio](projections.sio) with the real AST declarations, parser
-split emitters, type tables and product checks extracted from the source.
-Its 17 checks exercise constructed ASTs. They cover the fixed point and
-transfer logic independently of the full compiler dispatch.
+through three destinations. The last 169 rows test Result descriptor pairs
+near encoding boundaries, giving 2,069 rows per architecture. Lean proves
+the sum mode is the least upper bound, descriptor round trips for all pairs
+of 20-bit natural numbers and the signed 64-bit size bound. The latter
+proofs concern the mathematical encoding. They do not verify the full
+lowerer, machine code or memory representation.
 
-The second command needs a compiler rebuilt with this checker. It executes
-sixteen valid programs, including a generated conditional nested 19 levels deep,
-and requires the expected diagnostic (E039, E040 or E268) and no executable
-for twenty-four negative programs. The consuming guard requires E039 and may also
-leave a strict slot unconsumed (E040). It runs all cases before reporting
-failures.
+The gate also checks 120 temporary names and decimal projection indices.
+It compiles [projections.sio](projections.sio) with the actual AST declarations,
+parser split emitters, type tables, interner, layout lookup and transfer checks
+extracted from the source. Its 34 checks use constructed ASTs and tables.
+The two structure names are interned in the reverse of layout order to make
+a mistaken index substitution observable.
 
-At eb7058dde5 the stock compiler passed eleven cases. It rejected the valid
-two-exit program, the deep conditional and four valid matches. It accepted
-twenty-three invalid programs including [a missed integer arm](match_miss.sio)
-and [a guard that consumes its input](match_guard.sio).
-The [break](break.sio) and [continue](continue.sio) cases printed serial 10
-twice. This is a baseline measurement. Acceptance of the revision requires
-all 40 cases on the rebuilt compiler.
+The second command requires a rebuilt compiler. It executes 23 valid programs
+and requires the expected diagnostic (E039, E040, E268 or E280) and no
+executable for 34 negative programs. The consuming guard requires E039 and
+may also leave a strict slot unconsumed (E040). The gate reports all cases.
+
+At eb7058dde5 the stock compiler passed 14 cases. It rejected ten valid
+programs, accepted 32 invalid programs and rejected [optionreuse.sio](optionreuse.sio)
+for the wrong reason (E040 instead of E039). The [break](break.sio) and
+[continue](continue.sio) cases printed serial 10 twice. Both the enum reuse
+and Option alias programs printed 4242. This is a baseline measurement.
+Acceptance of the revision requires all 57 cases on the rebuilt compiler.

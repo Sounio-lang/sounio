@@ -165,6 +165,61 @@ theorem transfer_exact (m copies : Nat) (hm : m ≤ 2) :
 def productRow (n : Nat) : Nat :=
   projection (productMode [n % 3, n / 3 % 3, n / 9 % 3]) (n / 27)
 
+-- A concrete variant must never have a stronger usage requirement
+-- than the opaque sum. The maximum is the least such upper bound.
+def sumMode (variants : List (List Nat)) : Nat :=
+  productMode (variants.map productMode)
+
+theorem bounded_components (xs : List Nat) (limit : Nat) :
+    productMode xs ≤ limit ↔ ∀ x ∈ xs, x ≤ limit := by
+  induction xs with
+  | nil => simp [productMode]
+  | cons x xs ih =>
+    change max x (productMode xs) ≤ limit ↔ _
+    simp
+    rw [← ih]
+    omega
+
+theorem sum_least_bound (variants : List (List Nat)) (limit : Nat) :
+    sumMode variants ≤ limit ↔ ∀ fields ∈ variants, ∀ x ∈ fields, x ≤ limit := by
+  simp [sumMode, bounded_components]
+
+def encodeResult (ok err : Nat) : Nat :=
+  if ok ≥ 1048576 ∨ err ≥ 1048576 then 0
+  else if ok < 8 ∧ err < 8 then 65536 + ok + 8 * err
+  else 1099511627776 + ok + 1048576 * err
+
+def decodeResult (n : Nat) : Nat × Nat :=
+  if n ≥ 1099511627776 ∧ n < 2199023255552 then
+    ((n - 1099511627776) % 1048576, (n - 1099511627776) / 1048576)
+  else if n ≥ 65536 ∧ n < 65600 then
+    ((n - 65536) % 8, (n - 65536) / 8)
+  else (0, 0)
+
+theorem result_roundtrip (ok err : Nat) (h : ok < 1048576) (k : err < 1048576) :
+    decodeResult (encodeResult ok err) = (ok, err) := by
+  unfold encodeResult
+  split <;> try omega
+  split <;> unfold decodeResult
+  all_goals split <;> try omega
+  all_goals try split
+  all_goals simp only [Prod.mk.injEq] <;> omega
+
+theorem result_fits_i64 (ok err : Nat) : encodeResult ok err < 2^63 := by
+  unfold encodeResult
+  split <;> try omega
+  split <;> omega
+
+def descriptor (i : Nat) : Nat :=
+  ([0, 1, 2, 3, 7, 8, 1024, 1025, 65535, 65536, 263168, 1048575, 1048576] : List Nat)[i]!
+
+def resultRows : IO Unit := do
+  for i in List.range 13 do
+    for j in List.range 13 do
+      let packed := encodeResult (descriptor i) (descriptor j)
+      let pair := decodeResult packed
+      IO.println s!"{packed} {pair.1} {pair.2}"
+
 end LinearRefill
 
 #print axioms LinearRefill.slot_exact
@@ -178,3 +233,7 @@ end LinearRefill
 #print axioms LinearRefill.strict_component
 #print axioms LinearRefill.product_order
 #print axioms LinearRefill.transfer_exact
+#print axioms LinearRefill.bounded_components
+#print axioms LinearRefill.sum_least_bound
+#print axioms LinearRefill.result_roundtrip
+#print axioms LinearRefill.result_fits_i64

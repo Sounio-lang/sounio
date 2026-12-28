@@ -30,6 +30,7 @@ fn main() -> i64 with Mut, Panic, Div, Alloc, IO {
     if checker_split_count(field.name, -1, temp, None, Some(Box::new(twice)), empty_name()) != 2 { return 7 }
     if checker_split_count(make_name("missing"), -1, temp, TPLET_PENDING, None, empty_name()) != 0 { return 8 }
     let structs = struct_table_alloc()
+    let enums = enum_table_alloc()
     let sigs = 0 as *mut FnSigTable
     var outer_owner = empty_struct_info()
     outer_owner.name = make_name("Outer")
@@ -60,18 +61,102 @@ fn main() -> i64 with Mut, Panic, Div, Alloc, IO {
     optional.name = affine.name
     optional.is_affine = true
     struct_table_add(structs, optional)
-    checker_propagate_product_modes(structs, sigs)
+    checker_propagate_product_modes(structs, enums, sigs)
     let packet = ty_named(outer_owner.name)
-    if checker_owned_mode(structs, sigs, packet, -1) != 2 { return 9 }
+    if checker_owned_mode(structs, enums, sigs, packet, -1) != 2 { return 9 }
     let only_affine = ty_tuple(TypeEntryList { head: affine, tail: Some(Box::new(end)) })
-    if checker_owned_mode(structs, sigs, only_affine, -1) != 1 { return 10 }
-    if checker_product_transfer(structs, sigs, owned, nested, generated, None, empty_name()) != 0 { return 11 }
-    if checker_product_transfer(structs, sigs, mixed, nested, generated, None, empty_name()) != 40 { return 12 }
-    if checker_product_transfer(structs, sigs, packet, temp, TPLET_PENDING, None, empty_name()) != 39 { return 13 }
-    if checker_product_transfer(structs, sigs, packet, temp, None, Some(Box::new(fields)), empty_name()) != 0 { return 14 }
-    if checker_product_transfer(structs, sigs, packet, temp, None, None, make_name("tag")) != 40 { return 15 }
-    if checker_product_transfer(structs, sigs, owned, temp, None, None, make_name("0")) != 0 { return 16 }
-    if checker_product_transfer(structs, sigs, owned, temp, None, None, make_name("1")) != 40 { return 17 }
+    if checker_owned_mode(structs, enums, sigs, only_affine, -1) != 1 { return 10 }
+    if checker_product_transfer(structs, enums, sigs, owned, nested, generated, None, empty_name()) != 0 { return 11 }
+    if checker_product_transfer(structs, enums, sigs, mixed, nested, generated, None, empty_name()) != 40 { return 12 }
+    if checker_product_transfer(structs, enums, sigs, packet, temp, TPLET_PENDING, None, empty_name()) != 39 { return 13 }
+    if checker_product_transfer(structs, enums, sigs, packet, temp, None, Some(Box::new(fields)), empty_name()) != 0 { return 14 }
+    if checker_product_transfer(structs, enums, sigs, packet, temp, None, None, make_name("tag")) != 40 { return 15 }
+    if checker_product_transfer(structs, enums, sigs, owned, temp, None, None, make_name("0")) != 0 { return 16 }
+    if checker_product_transfer(structs, enums, sigs, owned, temp, None, None, make_name("1")) != 40 { return 17 }
+    // Order the declarations so a struct must wait for a sum which in
+    // turn waits for a second sum. A fieldless sibling does not erase it.
+    var delivery = empty_enum_info()
+    delivery.name = make_name("Delivery")
+    let payload = FieldInfo { name: field.name, ty: ty_named(make_name("Reading")), is_pub: false }
+    let payload_fields = Some(Box::new(FieldInfoList { head: payload, tail: None }))
+    let sample = VariantInfo { name: make_name("Sample"), fields: payload_fields }
+    let absent = VariantInfo { name: make_name("Missing"), fields: None }
+    let alt = VariantInfoList { head: absent, tail: None }
+    delivery.variants = Some(Box::new(VariantInfoList { head: sample, tail: Some(Box::new(alt)) }))
+    delivery.variant_count = 2
+    enum_table_add(enums, delivery)
+    var reading = empty_enum_info()
+    reading.name = make_name("Reading")
+    let rfield = FieldInfo { name: field.name, ty: packet, is_pub: false }
+    let rval = VariantInfo { name: make_name("Value"), fields: Some(Box::new(FieldInfoList { head: rfield, tail: None })) }
+    reading.variants = Some(Box::new(VariantInfoList { head: rval, tail: None }))
+    reading.variant_count = 1
+    enum_table_add(enums, reading)
+    var cover = empty_struct_info()
+    cover.name = make_name("Cover")
+    let wrapped = FieldInfo { name: field.name, ty: ty_named(delivery.name), is_pub: false }
+    cover.fields = Some(Box::new(FieldInfoList { head: wrapped, tail: None }))
+    cover.field_count = 1
+    struct_table_add(structs, cover)
+    checker_propagate_product_modes(structs, enums, sigs)
+    if checker_owned_mode(structs, enums, sigs, ty_named(cover.name), -1) != 2 { return 18 }
+    if checker_owned_mode(structs, enums, sigs, ty_named(delivery.name), -1) != 2 { return 19 }
+    var pattern = empty_pattern(span)
+    pattern.kind = PatternKind::PatEnum
+    if checker_variant_transfer(structs, enums, sigs, payload_fields, pattern) != 40 { return 20 }
+    pattern.sub_patterns = Some(Box::new(PatternList { head: first, tail: None }))
+    if checker_variant_transfer(structs, enums, sigs, payload_fields, pattern) != 0 { return 21 }
+    pattern.kind = PatternKind::PatStruct
+    pattern.pat_fields = Some(Box::new(twice))
+    if checker_variant_transfer(structs, enums, sigs, payload_fields, pattern) != 39 { return 22 }
+    pattern.pat_fields = Some(Box::new(fields))
+    if checker_variant_transfer(structs, enums, sigs, payload_fields, pattern) != 0 { return 23 }
+    let opt = checker_standard_sum_type(true, false, strict)
+    let ok = checker_standard_sum_type(false, true, opt)
+    let err = checker_standard_sum_type(false, false, affine)
+    if checker_owned_mode(structs, enums, sigs, opt, -1) != 2 { return 24 }
+    if checker_owned_mode(structs, enums, sigs, ok, -1) != 2 { return 25 }
+    if checker_owned_mode(structs, enums, sigs, err, -1) != 1 { return 26 }
+    let plain = checker_standard_sum_type(true, false, ty_i64())
+    if checker_owned_mode(structs, enums, sigs, plain, -1) != 0 { return 27 }
+    // Intern in the opposite order from registration to catch accidental
+    // use of a name id as an index in the layout table.
+    let err_id = ir_intern_name(make_name("Failure"))
+    let ok_id = ir_intern_name(make_name("Reading"))
+    let descriptors = lower_pack_result_kinds(1024 + ok_id, 1024 + err_id)
+    var layouts = empty_struct_layout_table()
+    var ok_entry = empty_struct_layout_entry()
+    ok_entry.type_name = make_name("Reading")
+    var err_entry = empty_struct_layout_entry()
+    err_entry.type_name = make_name("Failure")
+    layouts.entries[0] = ok_entry
+    layouts.entries[1] = err_entry
+    layouts.count = 2
+    if lower_resolve_result_kind(descriptors, true, &layouts) != 1024 { return 28 }
+    if lower_resolve_result_kind(descriptors, false, &layouts) != 1025 { return 29 }
+    let absent_id = ir_intern_name(make_name("Unregistered"))
+    let partial = lower_pack_result_kinds(2, 1024 + absent_id)
+    if lower_resolve_result_kind(partial, false, &layouts) != 0 { return 30 }
+    if lower_resolve_result_kind(partial, true, &layouts) != 2 { return 31 }
+    let tag_some = make_name("Some")
+    var some_pat = empty_pattern(span)
+    some_pat.kind = PatternKind::PatEnum
+    some_pat.path = AstPath { segments: StringList { head_buf: tag_some.buf, head_len: tag_some.len, tail: None }, seg_count: 1 }
+    some_pat.sub_patterns = Some(Box::new(PatternList { head: first, tail: None }))
+    let tag_none = make_name("None")
+    var none_pat = empty_pattern(span)
+    none_pat.kind = PatternKind::PatEnum
+    none_pat.path = AstPath { segments: StringList { head_buf: tag_none.buf, head_len: tag_none.len, tail: None }, seg_count: 1 }
+    let body = mk_expr(ExprKind::ExprIntLit, span)
+    let missing = MatchArm { pattern: none_pat, guard: None, body: body, span: span }
+    let fallback = Some(Box::new(MatchArmList { head: missing, tail: None }))
+    var present = MatchArm { pattern: some_pat, guard: None, body: body, span: span }
+    let complete = Some(Box::new(MatchArmList { head: present, tail: fallback }))
+    if checker_standard_sum_missing(fallback, opt) != 1 { return 32 }
+    if checker_standard_sum_missing(complete, opt) != 0 { return 33 }
+    present.guard = Some(Box::new(body))
+    let conditional = Some(Box::new(MatchArmList { head: present, tail: fallback }))
+    if checker_standard_sum_missing(conditional, opt) != 1 { return 34 }
     print("projections ok\n")
     0
 }

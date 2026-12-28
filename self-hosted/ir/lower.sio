@@ -14584,12 +14584,53 @@ fn lower_result_scalar_kind(ty: &TypeExpr) -> i64 with Mut, Panic, Div {
     0
 }
 
+// Scalar pairs retain the original two three-bit fields. A structure
+// name may be interned before layouts exist. Reserve twenty bits per arm
+// (IR_NAME_POOL_MAX is 262144), with bit 40 marking this wider form.
+// These descriptors live only in the lowerer's i64 metadata, never in
+// the runtime Result cell.
+fn lower_pack_result_kinds(ok: i64, err: i64) -> i64 {
+    if ok < 0 || err < 0 || ok >= 1048576 || err >= 1048576 { return 0 }
+    if ok < 8 && err < 8 { return 65536 + ok + 8 * err }
+    1099511627776 + ok + 1048576 * err
+}
+
+fn lower_unpack_result_kind(packed: i64, ok: bool) -> i64 with Div {
+    if packed >= 1099511627776 && packed < 2199023255552 {
+        let bits = packed - 1099511627776
+        if ok { return bits % 1048576 }
+        return bits / 1048576
+    }
+    if packed < 65536 || packed >= 65600 { return 0 }
+    let bits = packed - 65536
+    if ok { bits & 7 } else { (bits >> 3) & 7 }
+}
+
+fn lower_result_arm_descriptor(ty: &TypeExpr) -> i64 with Mut, Panic, Div {
+    let scalar = lower_result_scalar_kind(ty)
+    if scalar != 0 { return scalar }
+    if (*ty).kind != TypeExprKind::TypeNamed { return 0 }
+    let id = ir_intern_name(tg_path_last_name(&(*ty).path))
+    if id <= 0 { return 0 }
+    lower_opt_payload_struct_base() + id
+}
+
+fn lower_resolve_result_kind(packed: i64, ok: bool, layouts: &StructLayoutTable) -> i64 with Mut, Panic, Div {
+    let kind = lower_unpack_result_kind(packed, ok)
+    if kind == 1 || kind == 2 || kind == 3 { return kind }
+    if kind <= lower_opt_payload_struct_base() { return 0 }
+    let name = ir_name_at(kind - lower_opt_payload_struct_base())
+    let li = lower_struct_layout_index_of(layouts, name)
+    if li < 0 { return 0 }
+    lower_opt_payload_struct_base() + li
+}
+
 fn lower_result_payload_kinds(ty: &TypeExpr) -> i64 with Mut, Panic, Div {
     if (*ty).kind != TypeExprKind::TypeNamed || !ir_name_eq_lit(ir_path_first_name((*ty).path), "Result") { return 0 }
     match (*ty).type_args {
         Some(ok) => {
             match (*ok).tail {
-                Some(err) => { return 65536 + lower_result_scalar_kind(&(*ok).head) + 8 * lower_result_scalar_kind(&(*err).head) }
+                Some(err) => { return lower_pack_result_kinds(lower_result_arm_descriptor(&(*ok).head), lower_result_arm_descriptor(&(*err).head)) }
                 None => {}
             }
         }
@@ -24642,7 +24683,7 @@ impl Lowerer {
                     let fid = self.expr_method_fn_id(&(*e))
                     if fid >= 0 && fid < (*self.module).fn_count {
                         let nid = ir_intern_name(ir_fn_get(&(*self.module), fid as usize).name)
-                        if nid > 0 && nid <= 65536 {
+                        if nid > 0 && nid <= 262144 {
                             let sk = LOWER_OPTION_RETURN_SCALAR_KIND[nid as usize]
                             if sk > 0 { return sk }
                             let pn = LOWER_OPTION_RETURN_PAYLOAD_NAME[nid as usize]
@@ -44189,10 +44230,9 @@ impl Lowerer {
                 lowerer_emit_mut(&!lo, ir_field_get(tag, scrut, 1, ir_empty_name()))
                 if ok_result { lowerer_emit_mut(&!lo, ir_branch_true(tag, skip)) }
                 else { lowerer_emit_mut(&!lo, ir_branch_false(tag, skip)) }
-                let bits = opk - 65536
-                let kind = if opk < 65536 { 0 } else if ok_result { bits & 7 } else { (bits >> 3) & 7 }
+                let kind = lower_resolve_result_kind(opk, ok_result, &(*lo.struct_layouts))
                 if kind == 0 {
-                    return lo.lower_pe_refused("a Result pattern without a known scalar payload type")
+                    return lo.lower_pe_refused("a Result pattern without a known scalar or structure layout")
                 }
                 lo = lo.lower_option_payload_pattern(scrut, &pat.sub_patterns, skip, kind, -1)
                 lo = lo.lower_arm_guard(&arm.guard, skip)
@@ -47853,6 +47893,9 @@ impl Lowerer {
                     lo = lo.bind_local((*inner).name, payload, (*inner).is_mut)
                     if opk >= lower_opt_payload_struct_base() {
                         let li = opk - lower_opt_payload_struct_base()
+                        if li >= (*lo.struct_layouts).count {
+                            return lo.lower_option_pattern_refused("unresolved payload layout")
+                        }
                         let sname = (*lo.struct_layouts).entries[li as usize].type_name
                         lo = lo.bind_local_struct_type((*inner).name, sname, false)
                     } else if opk > 0 {

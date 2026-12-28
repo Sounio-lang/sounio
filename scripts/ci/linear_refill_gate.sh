@@ -11,21 +11,23 @@ case ${1:-} in
 --kernel)
     (cd formal
      "${LEAN_BIN:-lean}" -DwarningAsError=true -o "$tmp/LinearRefill.olean" LinearRefill.lean | tee "$tmp/audit"
-     [[ $(grep -c "^'LinearRefill\." "$tmp/audit") == 11 ]]
+     [[ $(grep -c "^'LinearRefill\." "$tmp/audit") == 15 ]]
      if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/audit"; then exit 1; fi
      echo 'import LinearRefill' >"$tmp/table.lean"
      echo '#eval (List.range 256).forM fun i => IO.println (LinearRefill.row i)' >>"$tmp/table.lean"
      echo '#eval (List.range 512).forM fun i => IO.println (LinearRefill.exitRow i)' >>"$tmp/table.lean"
      echo '#eval (List.range 1024).forM fun i => IO.println (LinearRefill.matchRow i)' >>"$tmp/table.lean"
      echo '#eval (List.range 108).forM fun i => IO.println (LinearRefill.productRow i)' >>"$tmp/table.lean"
+     echo '#eval LinearRefill.resultRows' >>"$tmp/table.lean"
      "${LEAN_BIN:-lean}" "$tmp/table.lean" >"$tmp/table")
-    [[ $(wc -l <"$tmp/table") == 1900 ]]
+    [[ $(wc -l <"$tmp/table") == 2069 ]]
     # Compile the borrow module and the parser/checker name helpers verbatim.
     {
-        sed -n '/^pub struct Name {/,/^}/p; /^pub fn name_eq(/,/^}/p; /^pub fn empty_name(/,/^}/p; /^pub fn make_name(/,/^}/p' self-hosted/parser/ast.sio
+        sed -n '/^pub struct Name {/,/^}/p; /^pub fn name_eq_lit(/,/^}/p; /^pub fn name_eq(/,/^}/p; /^pub fn empty_name(/,/^}/p; /^pub fn make_name(/,/^}/p' self-hosted/parser/ast.sio
         sed -n '/^fn tplet_index_name(/,/^}/p; /^fn tplet_temp_name(/,/^}/p' self-hosted/parser/stmts.sio
         sed -n '/^fn checker_name_is_destructure_temp(/,/^}/p; /^fn checker_product_field_matches(/,/^}/p' self-hosted/check/check.sio
         sed '/^use parser::ast/d' self-hosted/check/borrow.sio
+        sed -n -E '/^fn (lower_pack_result_kinds|lower_unpack_result_kind)\(/,/^}/p' self-hosted/ir/lower.sio
         cat "$dir/kernel.sio"
     } >"$tmp/check.sio"
     "$SOUC_BIN" build "$tmp/check.sio" -o "$tmp/check"
@@ -41,16 +43,20 @@ case ${1:-} in
     {
         sed -n '/^pub struct Span {/,/^}/p' self-hosted/lexer/span.sio
         awk '/^pub (struct|enum) / { printing=1 } printing { print } /^}|^pub struct NodeId / { printing=0 }' self-hosted/parser/ast.sio
-        sed -n '/^pub fn empty_path(/,/^}/p; /^pub fn name_eq(/,/^}/p; /^pub fn empty_name(/,/^}/p; /^pub fn make_name(/,/^}/p' self-hosted/parser/ast.sio
+        sed -n '/^pub fn empty_path(/,/^}/p; /^pub fn name_eq_lit(/,/^}/p; /^pub fn name_eq(/,/^}/p; /^pub fn empty_name(/,/^}/p; /^pub fn make_name(/,/^}/p' self-hosted/parser/ast.sio
         sed -n '/^pub fn mk_expr(/,/^}/p' self-hosted/parser/parser.sio
         sed -n '/^fn empty_pattern(/,/^}/p' self-hosted/parser/patterns.sio
         sed -n '/^var TPLET_PENDING:/,/^impl Parser {/ { /^impl Parser {/!p; }' self-hosted/parser/stmts.sio
         sed -n '/^fn checker_name_is_destructure_temp(/,/^}/p; /^fn checker_product_field_matches(/,/^}/p; /^fn checker_split_count(/,/^}/p' self-hosted/check/check.sio
         sed -n '/^let VISIBILITY_PRIVATE:/p; /^pub fn visibility_private(/,/^}/p' self-hosted/parser/ast.sio
-        sed -n -E '/^pub (enum TypeKind|struct TypeEntry|struct TypeEntryList) \{/,/^}/p; /^pub fn (empty_type_entry|ty_i64|ty_unit|ty_named|ty_tuple)\(/,/^}/p' self-hosted/check/types.sio
-        sed -n -E '/^pub struct (FieldInfo|FieldInfoList|StructInfo|StructTable|FnParamInfo|FnParamList|FnSig|FnSigTable|FnSigChunk) \{/,/^}/p; /^(pub )?fn (struct_table_alloc|struct_table_add|struct_table_find|empty_struct_info|fn_sig_table_get|empty_fn_sig)\(/,/^}/p' self-hosted/check/defs.sio
+        sed -n -E '/^pub (enum TypeKind|struct TypeEntry|struct TypeEntryList) \{/,/^}/p; /^pub fn (empty_type_entry|ty_unknown|ty_i64|ty_unit|ty_named|ty_tuple)\(/,/^}/p' self-hosted/check/types.sio
+        sed -n -E '/^pub struct (EnumTable|EnumInfo|VariantInfo|VariantInfoList|FieldInfo|FieldInfoList|StructInfo|StructTable|FnParamInfo|FnParamList|FnSig|FnSigTable|FnSigChunk) \{/,/^}/p; /^(pub )?fn (enum_table_alloc|enum_table_find|enum_table_get|enum_table_add|empty_enum_info|struct_table_alloc|struct_table_add|struct_table_find|empty_struct_info|fn_sig_table_get|empty_fn_sig)\(/,/^}/p' self-hosted/check/defs.sio
         sed -n -E '/^pub fn (borrow_product_join|borrow_projection_error)\(/,/^}/p' self-hosted/check/borrow.sio
-        sed -n -E '/^fn (checker_owned_mode|checker_product_transfer|checker_propagate_product_modes)\(/,/^}/p' self-hosted/check/check.sio
+        sed -n -E '/^fn (checker_variant_transfer|checker_standard_sum_type|checker_variant_mode|checker_owned_mode|checker_product_transfer|checker_propagate_product_modes)\(/,/^}/p' self-hosted/check/check.sio
+        sed -n -E '/^pub struct (StructLayoutEntry|StructLayoutTable|StructFieldEntry) \{/,/^}/p; /^pub fn (ir_empty_name|ir_name_eq|empty_struct_field_entry|empty_struct_layout_entry|empty_struct_layout_table)\(/,/^}/p; /^pub let IR_NAME_POOL_MAX:/,/^pub fn ir_name_id_eq\(/ { /^pub fn ir_name_id_eq\(/!p; }' self-hosted/ir/ir.sio
+        sed -n -E '/^fn (lower_opt_payload_struct_base|lower_resolve_result_kind|lower_struct_layout_index_of|lower_pack_result_kinds|lower_unpack_result_kind)\(/ { p; /}$/! { :next; n; p; /^}/!b next; } }' self-hosted/ir/lower.sio
+        sed -n -E '/^pub var GLOBAL_CONST_NAME_(HASHES|COUNT):/p; /^pub fn (ast_name_hash|ast_is_global_const_name)\(/,/^}/p' self-hosted/parser/ast.sio
+        sed -n -E '/^fn (checker_standard_sum_missing|checker_copy_string_list_to_name|checker_copy_string_list_tail_to_name)\(/,/^}/p' self-hosted/check/check.sio
         cat "$dir/projections.sio"
     } >"$tmp/projections.sio"
     "$SOUC_BIN" build "$tmp/projections.sio" -o "$tmp/projections"
@@ -145,8 +151,23 @@ case ${1:-} in
     accept "$tmp/affine_drop.sio" 0
     sed 's/^linear struct/affine struct/' "$dir/tuplereuse.sio" >"$tmp/affine_reuse.sio"
     reject "$tmp/affine_reuse.sio" E268
+    accept "$dir/enum.sio" 42
+    accept "$dir/enumnamed.sio" 49
+    accept "$dir/option.sio" 42
+    accept "$dir/result.sio" 42
+    accept "$dir/result_err.sio" 42
+    accept "$dir/result_both.sio" '42 19'
+    accept "$dir/result_scalar.sio" '42 19'
+    for kind in enumreuse opalias optionreuse; do
+        reject "$dir/$kind.sio" E039
+    done
+    for kind in enumdrop enumomit enumtag enumwild optiondrop; do
+        reject "$dir/$kind.sio" E040
+    done
+    reject "$dir/enumaff.sio" E268
+    reject "$dir/optionmiss.sio" E280
     echo "linear refill cases=$cases failures=$failures"
-    [[ $cases == 40 && $failures == 0 ]]
+    [[ $cases == 57 && $failures == 0 ]]
     echo LINEAR_REFILL_LANGUAGE_OK
     ;;
 *) exit 2 ;;

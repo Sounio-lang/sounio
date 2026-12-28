@@ -6149,10 +6149,20 @@ fn checker_const_int_bind_unknown_inplace(c: *mut Checker, name: Name) with Mut,
 // The optional owner index hides generic field parameters during the
 // structure fixed point. Only value tuples recurse. Named types read the
 // current table approximation, so recursive declarations cannot loop here.
-fn checker_owned_mode(structs: *mut StructTable, sigs: *mut FnSigTable, ty: TypeEntry, owner_idx: i64) -> i64 with Mut, Panic, Div {
+// Nonnegative indices are structure owners. -1 means no owner. Enum
+// indices are encoded as -2-index to keep the two tables disjoint.
+fn checker_owned_mode(structs: *mut StructTable, enums: *mut EnumTable, sigs: *mut FnSigTable, ty: TypeEntry, owner_idx: i64) -> i64 with Mut, Panic, Div {
     if ty.kind == TypeKind::TyNamed {
         if owner_idx >= 0 {
             let owner = (*structs).entries[owner_idx as usize]
+            var param: i64 = 0
+            while param < owner.type_param_count {
+                if name_eq(ty.name, owner.type_param_names[param as usize]) { return 0 }
+                param = param + 1
+            }
+        }
+        if owner_idx <= -2 {
+            let owner = (*enums).entries[(0 - 2 - owner_idx) as usize]
             var param: i64 = 0
             while param < owner.type_param_count {
                 if name_eq(ty.name, owner.type_param_names[param as usize]) { return 0 }
@@ -6163,6 +6173,30 @@ fn checker_owned_mode(structs: *mut StructTable, sigs: *mut FnSigTable, ty: Type
         if idx >= 0 {
             if (*structs).entries[idx].is_linear { return 2 }
             if (*structs).entries[idx].is_affine { return 1 }
+            return 0
+        }
+        let sum_idx = enum_table_find(enums, ty.name)
+        if sum_idx >= 0 { return (*enums).entries[sum_idx as usize].owned_mode }
+        if name_eq_lit(ty.name, "Option") || name_eq_lit(ty.name, "Box") {
+            match ty.inner {
+                Some(inner) => return checker_owned_mode(structs, enums, sigs, *inner, owner_idx)
+                None => {}
+            }
+        }
+        if name_eq_lit(ty.name, "Result") {
+            var payloads = ty.type_args
+            var joined: i64 = 0
+            while joined < 2 {
+                match payloads {
+                    Some(arg) => {
+                        let mode = checker_owned_mode(structs, enums, sigs, (*arg).head, owner_idx)
+                        joined = borrow_product_join(joined, mode)
+                        payloads = (*arg).tail
+                    }
+                    None => break
+                }
+            }
+            return joined
         }
     } else if ty.kind == TypeKind::TyFn && ty.fn_sig_id >= 0 {
         if fn_sig_table_get(sigs, ty.fn_sig_id).is_linear_closure { return 2 }
@@ -6172,7 +6206,7 @@ fn checker_owned_mode(structs: *mut StructTable, sigs: *mut FnSigTable, ty: Type
         while mode < 2 {
             match cur {
                 Some(node) => {
-                    let child = checker_owned_mode(structs, sigs, (*node).head, owner_idx)
+                    let child = checker_owned_mode(structs, enums, sigs, (*node).head, owner_idx)
                     mode = borrow_product_join(mode, child)
                     cur = (*node).tail
                 }
@@ -6185,15 +6219,15 @@ fn checker_owned_mode(structs: *mut StructTable, sigs: *mut FnSigTable, ty: Type
 }
 
 fn checker_is_affine_type_inplace(c: *mut Checker, ty: TypeEntry) -> bool with Mut, Panic, Div {
-    checker_owned_mode((*c).structs, (*c).fn_sigs, ty, -1) == 1
+    checker_owned_mode((*c).structs, (*c).enums, (*c).fn_sigs, ty, -1) == 1
 }
 
 fn checker_is_linear_type_inplace(c: *mut Checker, ty: TypeEntry) -> bool with Mut, Panic, Div {
-    checker_owned_mode((*c).structs, (*c).fn_sigs, ty, -1) != 0
+    checker_owned_mode((*c).structs, (*c).enums, (*c).fn_sigs, ty, -1) != 0
 }
 
 fn checker_is_strict_linear_type_inplace(c: *mut Checker, ty: TypeEntry) -> bool with Mut, Panic, Div {
-    checker_owned_mode((*c).structs, (*c).fn_sigs, ty, -1) == 2
+    checker_owned_mode((*c).structs, (*c).enums, (*c).fn_sigs, ty, -1) == 2
 }
 
 // ---- collect phase, true *mut (the crash is HERE, in collect, not check) ----
@@ -7735,6 +7769,7 @@ fn checker_collect_enum_def_inplace(c: *mut Checker, name: Name, opt: Option<Box
             let vr = checker_collect_variants_mut(c, (*ed).variants)
             (*c).current_type_params = saved_tp
             let info = EnumInfo {
+                owned_mode: 0,
                 name: name,
                 variants: vr.variants,
                 variant_count: vr.count,
@@ -9248,14 +9283,53 @@ pub fn checker_collect_items_inplace(c: *mut Checker, items: Option<Box<ItemList
 // the enclosing struct. Compute the least fixed point after collection so
 // nested forward declarations have the same meaning as earlier declarations.
 fn checker_propagate_linear_fields(c: *mut Checker) with Mut, Panic, Div {
-    checker_propagate_product_modes((*c).structs, (*c).fn_sigs)
+    checker_propagate_product_modes((*c).structs, (*c).enums, (*c).fn_sigs)
 }
 
-fn checker_propagate_product_modes(structs: *mut StructTable, sigs: *mut FnSigTable) with Mut, Panic, Div {
+// A value may contain any one of the variants. The obligation on the
+// opaque value must cover the strongest payload until a pattern opens it.
+fn checker_variant_mode(structs: *mut StructTable, enums: *mut EnumTable, sigs: *mut FnSigTable, index: i64) -> i64 with Mut, Panic, Div {
+    let info = enum_table_get(enums, index)
+    var mode = info.owned_mode
+    var variants = info.variants
+    while mode < 2 {
+        match variants {
+            Some(variant) => {
+                var fields = (*variant).head.fields
+                while mode < 2 {
+                    match fields {
+                        Some(field) => {
+                            let child = checker_owned_mode(structs, enums, sigs, (*field).head.ty, 0 - 2 - index)
+                            mode = borrow_product_join(mode, child)
+                            fields = (*field).tail
+                        }
+                        None => break
+                    }
+                }
+                variants = (*variant).tail
+            }
+            None => break
+        }
+    }
+    mode
+}
+
+fn checker_propagate_product_modes(structs: *mut StructTable, enums: *mut EnumTable, sigs: *mut FnSigTable) with Mut, Panic, Div {
     var i: i64 = 0
     var changed = true
     while changed {
         changed = false
+        i = 0
+        while i < (*enums).count {
+            let mode = checker_variant_mode(structs, enums, sigs, i)
+            if mode > (*enums).entries[i as usize].owned_mode {
+                var updated_sum = enum_table_get(enums, i)
+                updated_sum.owned_mode = mode
+                (*enums).entries[i as usize] = updated_sum
+                changed = true
+            }
+            i = i + 1
+        }
         i = 0
         while i < (*structs).count {
             let owner = (*structs).entries[i as usize]
@@ -9265,7 +9339,7 @@ fn checker_propagate_product_modes(structs: *mut StructTable, sigs: *mut FnSigTa
                     match fields {
                         Some(node) => {
                             let ty = (*node).head.ty
-                            let child = checker_owned_mode(structs, sigs, ty, i)
+                            let child = checker_owned_mode(structs, enums, sigs, ty, i)
                             if child == 2 || (child == 1 && !owner.is_affine) {
                                 var updated = owner
                                 updated.is_linear = child == 2
@@ -11309,7 +11383,7 @@ fn checker_check_stmts_inplace(c: *mut Checker, opt: Option<Box<StmtList> >) -> 
                 if (*list).head.kind == StmtKind::StmtLet && checker_name_is_destructure_temp((*list).head.name) {
                     let temp = (*list).head.name
                     let product = type_env_lookup(&(*c).env, temp)
-                    let code = checker_product_transfer((*c).structs, (*c).fn_sigs, product, temp, (*list).tail, None, empty_name())
+                    let code = checker_product_transfer((*c).structs, (*c).enums, (*c).fn_sigs, product, temp, (*list).tail, None, empty_name())
                     checker_report_transfer(c, (*list).head.span, code)
                 }
                 if !is_tail_expr && (*list).head.kind == StmtKind::StmtExpr {
@@ -11471,7 +11545,7 @@ fn checker_check_unary_fields(c: *mut Checker, span: Span, op: UnaryOp, operand:
 fn checker_check_field_fields(c: *mut Checker, span: Span, base: Option<Box<Expr> >, name: Name) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
     let base_ty = checker_check_opt_expr_inplace(c, base)
     if (*c).suppress_linear_consume_depth == 0 && !checker_is_split_base(base) {
-        let projection_code = checker_product_transfer((*c).structs, (*c).fn_sigs, base_ty, empty_name(), None, None, name)
+        let projection_code = checker_product_transfer((*c).structs, (*c).enums, (*c).fn_sigs, base_ty, empty_name(), None, None, name)
         checker_report_transfer(c, span, projection_code)
     }
     if is_error_or_unknown(base_ty) {
@@ -15475,7 +15549,7 @@ fn checker_check_field_access_inplace(c: *mut Checker, e: Expr) -> TypeEntry wit
     }
     let base_ty = checker_check_opt_expr_inplace(c, e.left)
     if (*c).suppress_linear_consume_depth == 0 && !checker_is_split_base(e.left) {
-        let projection_code = checker_product_transfer((*c).structs, (*c).fn_sigs, base_ty, empty_name(), None, None, e.name)
+        let projection_code = checker_product_transfer((*c).structs, (*c).enums, (*c).fn_sigs, base_ty, empty_name(), None, None, e.name)
         checker_report_transfer(c, e.span, projection_code)
     }
     if base_ty.kind == TypeKind::TyNamed && name_eq_lit(base_ty.name, "$LinuxSleep") && name_eq_lit(e.name, "await") {
@@ -15997,10 +16071,61 @@ fn checker_pattern_covers_variant_inplace(c: *mut Checker, pat: Pattern, vname: 
     false
 }
 
+// The built-in sums have no EnumInfo entry. An owned scrutinee still
+// requires coverage on every tag. A guarded arm may fail, and a refutable
+// payload cannot stand in for the full variant.
+fn checker_standard_sum_missing(arms: Option<Box<MatchArmList> >, ty: TypeEntry) -> i64 with Mut, Panic, Div, Alloc {
+    if ty.kind != TypeKind::TyNamed { return 0 }
+    let option = name_eq_lit(ty.name, "Option")
+    if !option && !name_eq_lit(ty.name, "Result") { return 0 }
+    let left = if option { make_name("Some") } else { make_name("Ok") }
+    let right = if option { make_name("None") } else { make_name("Err") }
+    var seen_left = false
+    var seen_right = false
+    var cur = arms
+    while true {
+        match cur {
+            Some(node) => {
+                let pat = (*node).head.pattern
+                match (*node).head.guard {
+                    Some(_) => {}
+                    None => {
+                        if pat.kind == PatternKind::PatWildcard { return 0 }
+                        if pat.kind == PatternKind::PatBinding && !ast_is_global_const_name(pat.name) { return 0 }
+                        if pat.kind == PatternKind::PatEnum {
+                            let tag = checker_copy_string_list_tail_to_name(pat.path.segments)
+                            var total = false
+                            match pat.sub_patterns {
+                                None => { total = option && name_eq(tag, right) }
+                                Some(part) => {
+                                    let p = (*part).head
+                                    total = p.kind == PatternKind::PatWildcard || p.kind == PatternKind::PatBinding
+                                }
+                            }
+                            if total && name_eq(tag, left) { seen_left = true }
+                            if total && name_eq(tag, right) { seen_right = true }
+                        }
+                    }
+                }
+                cur = (*node).tail
+            }
+            None => break
+        }
+    }
+    var missing: i64 = 0
+    if !seen_left { missing = missing + 1 }
+    if !seen_right { missing = missing + 1 }
+    missing
+}
+
 // Every user enum variant needs an exhaustive arm or an unconditional catch-all.
 fn checker_check_enum_match_exhaustive_inplace(c: *mut Checker, e: Expr, scrut_ty: TypeEntry) with Mut, Panic, Div, Alloc, IO {
     let enum_idx = checker_scrut_user_enum_idx_inplace(c, scrut_ty)
     if enum_idx < 0 {
+        if checker_is_linear_type_inplace(c, scrut_ty) {
+            let missing_builtin = checker_standard_sum_missing(e.arms, scrut_ty)
+            if missing_builtin > 0 { checker_report_error_at_inplace(c, e.span, 280, missing_builtin, 0, 0) }
+        }
         return
     }
     let ei = enum_table_get((*c).enums, enum_idx)
@@ -20662,6 +20787,20 @@ fn checker_check_call_direct_sig_inplace(c: *mut Checker, e: Expr, direct_sig_id
 }
 
 
+// The prelude binds these constructors as unknown functions. Once
+// ordinary signatures have been resolved, their one argument is a move.
+fn checker_standard_sum_type(some_ctor: bool, ok_ctor: bool, payload: TypeEntry) -> TypeEntry with Mut, Panic, Div, Alloc {
+    if some_ctor {
+        var opt = ty_named(make_name("Option"))
+        opt.inner = Some(Box::new(payload))
+        return opt
+    }
+    var result = ty_named(make_name("Result"))
+    let err = TypeEntryList { head: if ok_ctor { ty_unknown() } else { payload }, tail: None }
+    result.type_args = Some(Box::new(TypeEntryList { head: if ok_ctor { payload } else { ty_unknown() }, tail: Some(Box::new(err)) }))
+    result
+}
+
 fn checker_check_call_indirect_inplace(c: *mut Checker, e: Expr, callee_is_local_fn: bool) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
     checker_check_call_indirect_with_ctx_inplace(c, e, callee_is_local_fn, 0 - 1)
 }
@@ -20830,7 +20969,8 @@ fn checker_check_call_indirect_with_ctx_inplace(c: *mut Checker, e: Expr, callee
     } else if is_error_or_unknown(callee_ty) {
         let ok_ctor = checker_callee_is_bare_ident(e.left, make_name("Ok"))
         let err_ctor = checker_callee_is_bare_ident(e.left, make_name("Err"))
-        if callee_ty.kind == TypeKind::TyUnknown && (ok_ctor || err_ctor) {
+        let some_ctor = checker_callee_is_bare_ident(e.left, make_name("Some"))
+        if callee_ty.kind == TypeKind::TyUnknown && (some_ctor || ok_ctor || err_ctor) {
             let argc = expr_list_handle_count(expr_list_handle(e.args))
             if argc != 1 {
                 checker_report_error_at_inplace(c, e.span, 10, 1, argc, 0)
@@ -20838,12 +20978,12 @@ fn checker_check_call_indirect_with_ctx_inplace(c: *mut Checker, e: Expr, callee
             }
             match e.args {
                 Some(args) => {
+                    let saved_depth = (*c).suppress_linear_consume_depth
+                    (*c).suppress_linear_consume_depth = 0
                     let payload = checker_check_expr_inplace(c, (*args).head)
+                    (*c).suppress_linear_consume_depth = saved_depth
                     checker_release_call_arg_borrows_inplace(c, e.args, None)
-                    var result = ty_named(make_name("Result"))
-                    let err = TypeEntryList { head: if err_ctor { payload } else { ty_unknown() }, tail: None }
-                    result.type_args = Some(Box::new(TypeEntryList { head: if ok_ctor { payload } else { ty_unknown() }, tail: Some(Box::new(err)) }))
-                    return result
+                    return checker_standard_sum_type(some_ctor, ok_ctor, payload)
                 }
                 None => return ty_error(),
             }
@@ -30313,14 +30453,14 @@ fn checker_split_count(field: Name, index: i64, temp: Name, stmts: Option<Box<St
     hits
 }
 
-fn checker_product_transfer(structs: *mut StructTable, sigs: *mut FnSigTable, ty: TypeEntry, temp: Name, stmts: Option<Box<StmtList> >, pats: Option<Box<PatFieldList> >, selector: Name) -> i64 with Mut, Panic, Div, Alloc {
+fn checker_product_transfer(structs: *mut StructTable, enums: *mut EnumTable, sigs: *mut FnSigTable, ty: TypeEntry, temp: Name, stmts: Option<Box<StmtList> >, pats: Option<Box<PatFieldList> >, selector: Name) -> i64 with Mut, Panic, Div, Alloc {
     if ty.kind == TypeKind::TyTuple {
         var cur = ty.tuple_elems
         var i: i64 = 0
         while true {
             match cur {
                 Some(node) => {
-                    let mode = checker_owned_mode(structs, sigs, (*node).head, -1)
+                    let mode = checker_owned_mode(structs, enums, sigs, (*node).head, -1)
                     if mode != 0 {
                         let hits = checker_split_count(empty_name(), i, temp, stmts, pats, selector)
                         let code = borrow_projection_error(mode, hits)
@@ -30340,7 +30480,7 @@ fn checker_product_transfer(structs: *mut StructTable, sigs: *mut FnSigTable, ty
         while true {
             match fields {
                 Some(node) => {
-                    let mode = checker_owned_mode(structs, sigs, (*node).head.ty, idx)
+                    let mode = checker_owned_mode(structs, enums, sigs, (*node).head.ty, idx)
                     if mode != 0 {
                         let hits = checker_split_count((*node).head.name, -1, temp, stmts, pats, selector)
                         let code = borrow_projection_error(mode, hits)
@@ -30712,7 +30852,10 @@ fn checker_check_user_variant_ctor_args_inplace(c: *mut Checker, e: Expr, varian
     while true {
         match acur {
             Some(al) => {
+                let saved_depth = (*c).suppress_linear_consume_depth
+                (*c).suppress_linear_consume_depth = 0
                 let arg_ty = checker_check_expr_inplace(c, (*al).head)
+                (*c).suppress_linear_consume_depth = saved_depth
                 match fcur {
                     Some(fl) => {
                         let fty = (*fl).head.ty
@@ -30800,6 +30943,37 @@ fn checker_scrut_user_enum_idx_inplace(c: *mut Checker, scrut_ty: TypeEntry) -> 
 // variant). A count that differs from the declaration is E278; `E::V` with no
 // sub-patterns tests the tag only. A path that names no variant of the
 // scrutinee's enum binds its sub-patterns to the error type.
+// A pattern with just a tag has no destinations. Positional bindings
+// are paired with fields in declaration order. Named payloads instead
+// follow the field list of this variant alone.
+fn checker_variant_transfer(structs: *mut StructTable, enums: *mut EnumTable, sigs: *mut FnSigTable, fields: Option<Box<FieldInfoList> >, pat: Pattern) -> i64 with Mut, Panic, Div, Alloc {
+    var rest = fields
+    var positional = pat.sub_patterns
+    while true {
+        match rest {
+            Some(item) => {
+                let mode = checker_owned_mode(structs, enums, sigs, (*item).head.ty, -1)
+                var count: i64 = 0
+                if pat.kind == PatternKind::PatStruct {
+                    if mode > 0 {
+                        count = checker_split_count((*item).head.name, -1, empty_name(), None, pat.pat_fields, empty_name())
+                    }
+                } else {
+                    match positional {
+                        Some(sub) => { count = 1; positional = (*sub).tail }
+                        None => {}
+                    }
+                }
+                let code = borrow_projection_error(mode, count)
+                if code != 0 { return code }
+                rest = (*item).tail
+            }
+            None => break
+        }
+    }
+    0
+}
+
 fn checker_bind_user_variant_pattern_inplace(c: *mut Checker, pat: Pattern, enum_idx: i64) with Mut, Panic, Div, Alloc, IO {
     let ei = enum_table_get((*c).enums, enum_idx)
     let vname = checker_copy_string_list_tail_to_name(pat.path.segments)
@@ -30808,6 +30982,8 @@ fn checker_bind_user_variant_pattern_inplace(c: *mut Checker, pat: Pattern, enum
         return
     }
     let vfields = variant_info_list_find_fields(ei.variants, vname)
+    let code = checker_variant_transfer((*c).structs, (*c).enums, (*c).fn_sigs, vfields, pat)
+    checker_report_transfer(c, pat.span, code)
     let np = pattern_list_count(pat.sub_patterns)
     let nf = field_info_list_count(vfields)
     if np > 0 && np != nf {
@@ -30842,6 +31018,8 @@ fn checker_bind_user_variant_struct_pattern_inplace(c: *mut Checker, pat: Patter
     let vname = checker_copy_string_list_tail_to_name(pat.path.segments)
     let known_variant = variant_info_list_has(ei.variants, vname)
     let vfields = variant_info_list_find_fields(ei.variants, vname)
+    let code = checker_variant_transfer((*c).structs, (*c).enums, (*c).fn_sigs, vfields, pat)
+    checker_report_transfer(c, pat.span, code)
     var cur = pat.pat_fields
     while true {
         match cur {
@@ -30908,7 +31086,7 @@ fn checker_bind_pattern_inplace(c: *mut Checker, pat: Pattern, scrut_ty: TypeEnt
         if scrut_enum_idx_s >= 0 {
             checker_bind_user_variant_struct_pattern_inplace(c, pat, scrut_enum_idx_s)
         } else {
-            let code = checker_product_transfer((*c).structs, (*c).fn_sigs, scrut_ty, empty_name(), None, pat.pat_fields, empty_name())
+            let code = checker_product_transfer((*c).structs, (*c).enums, (*c).fn_sigs, scrut_ty, empty_name(), None, pat.pat_fields, empty_name())
             checker_report_transfer(c, pat.span, code)
             checker_bind_struct_pat_fields_inplace(c, pat.pat_fields, scrut_ty)
         }
@@ -44269,6 +44447,7 @@ impl Checker {
                 let variants = pair.variants
                 let variant_count = pair.count
                 let info = EnumInfo {
+                    owned_mode: 0,
                     name: name,
                     variants: variants,
                     variant_count: variant_count,
@@ -45260,6 +45439,7 @@ impl Checker {
         let cap0 = c.type_env_capacity_ok()
         c = cap0.0
         if !cap0.1 { return c }
+        checker_propagate_product_modes(c.structs, c.enums, c.fn_sigs)
         var cursor = items
         while true {
             match cursor {
@@ -45430,7 +45610,7 @@ impl Checker {
             let self_linear = c.is_linear_type(c.current_impl_type)
             let tracked_self = c.borrows.track(p.name, self_linear)
             c.borrows = tracked_self.0
-            if self_linear && tracked_self.1 == 0 && checker_owned_mode(c.structs, c.fn_sigs, c.current_impl_type, -1) == 1 {
+            if self_linear && tracked_self.1 == 0 && checker_owned_mode(c.structs, c.enums, c.fn_sigs, c.current_impl_type, -1) == 1 {
                 c.borrows = c.borrows.mark_affine(p.name)
             }
             if tracked_self.1 != 0 { c = c.report_error_at(p.span, tracked_self.1, 0, 0, 0) }
@@ -45453,7 +45633,7 @@ impl Checker {
             let lin = c.is_linear_type(bound_ty)
             let tracked_param = c.borrows.track(p.name, lin)
             c.borrows = tracked_param.0
-            if lin && tracked_param.1 == 0 && checker_owned_mode(c.structs, c.fn_sigs, bound_ty, -1) == 1 {
+            if lin && tracked_param.1 == 0 && checker_owned_mode(c.structs, c.enums, c.fn_sigs, bound_ty, -1) == 1 {
                 c.borrows = c.borrows.mark_affine(p.name)
             }
             if tracked_param.1 != 0 { c = c.report_error_at(p.span, tracked_param.1, 0, 0, 0) }
@@ -45617,7 +45797,7 @@ impl Checker {
                 if (*list).head.kind == StmtKind::StmtLet && checker_name_is_destructure_temp((*list).head.name) {
                     let temp = (*list).head.name
                     let product = type_env_lookup(&c.env, temp)
-                    let code = checker_product_transfer(c.structs, c.fn_sigs, product, temp, (*list).tail, None, empty_name())
+                    let code = checker_product_transfer(c.structs, c.enums, c.fn_sigs, product, temp, (*list).tail, None, empty_name())
                     c = c.report_transfer((*list).head.span, code)
                 }
                 match (*list).tail {
@@ -45725,7 +45905,7 @@ impl Checker {
         let lin = c.is_linear_type(bind_ty) && !checker_name_is_destructure_temp(s.name)
         let tracked_let = c.borrows.track(s.name, lin)
         c.borrows = tracked_let.0
-        if lin && tracked_let.1 == 0 && checker_owned_mode(c.structs, c.fn_sigs, bind_ty, -1) == 1 {
+        if lin && tracked_let.1 == 0 && checker_owned_mode(c.structs, c.enums, c.fn_sigs, bind_ty, -1) == 1 {
             c.borrows = c.borrows.mark_affine(s.name)
         }
         if tracked_let.1 != 0 { c = c.report_error_at(s.span, tracked_let.1, 0, 0, 0) }
@@ -45824,7 +46004,7 @@ impl Checker {
         let lin = c.is_linear_type(bind_ty) && !checker_name_is_destructure_temp(s.name)
         let tracked_var = c.borrows.track(s.name, lin)
         c.borrows = tracked_var.0
-        if lin && tracked_var.1 == 0 && checker_owned_mode(c.structs, c.fn_sigs, bind_ty, -1) == 1 {
+        if lin && tracked_var.1 == 0 && checker_owned_mode(c.structs, c.enums, c.fn_sigs, bind_ty, -1) == 1 {
             c.borrows = c.borrows.mark_affine(s.name)
         }
         if tracked_var.1 != 0 { c = c.report_error_at(s.span, tracked_var.1, 0, 0, 0) }
@@ -45862,7 +46042,7 @@ impl Checker {
     }
 
     fn is_linear_type(self, ty: TypeEntry) -> bool with Mut, Panic, Div {
-        checker_owned_mode(self.structs, self.fn_sigs, ty, -1) != 0
+        checker_owned_mode(self.structs, self.enums, self.fn_sigs, ty, -1) != 0
     }
 
     fn check_expr_stmt(self, s: Stmt) -> (Checker, TypeEntry) with Mut, Panic, Div, Alloc, IO {
@@ -46731,7 +46911,7 @@ impl Checker {
         var c = pair.0
         let base_ty = pair.1
         if c.suppress_linear_consume_depth == 0 && !checker_is_split_base(e.left) {
-            let projection_code = checker_product_transfer(c.structs, c.fn_sigs, base_ty, empty_name(), None, None, e.name)
+            let projection_code = checker_product_transfer(c.structs, c.enums, c.fn_sigs, base_ty, empty_name(), None, None, e.name)
             c = c.report_transfer(e.span, projection_code)
         }
         if base_ty.kind == TypeKind::TyNamed && name_eq_lit(base_ty.name, "$LinuxSleep") && name_eq_lit(e.name, "await") {
@@ -47707,6 +47887,29 @@ impl Checker {
                 (c, effective_return_type)
             }
         } else if is_error_or_unknown(callee_ty) {
+            let some_ctor = checker_callee_is_bare_ident(e.left, make_name("Some"))
+            let ok_ctor = checker_callee_is_bare_ident(e.left, make_name("Ok"))
+            let err_ctor = checker_callee_is_bare_ident(e.left, make_name("Err"))
+            if callee_ty.kind == TypeKind::TyUnknown && (some_ctor || ok_ctor || err_ctor) {
+                let argc = expr_list_count_opt(e.args)
+                if argc != 1 {
+                    c = c.report_error_at(e.span, 10, 1, argc, 0)
+                    return (c, ty_error())
+                }
+                match e.args {
+                    Some(args) => {
+                        let before = c.borrows
+                        let saved_depth = c.suppress_linear_consume_depth
+                        c.suppress_linear_consume_depth = 0
+                        let arg = c.check_expr((*args).head)
+                        c = arg.0
+                        c.suppress_linear_consume_depth = saved_depth
+                        c = c.release_call_arg_borrows(e.args, None, before)
+                        return (c, checker_standard_sum_type(some_ctor, ok_ctor, arg.1))
+                    }
+                    None => return (c, ty_error())
+                }
+            }
             let call_start_borrows = c.borrows
             c = c.check_expr_list_no_type_no_linear_consume(e.args)
             c = c.release_call_arg_borrows(e.args, None, call_start_borrows)
@@ -50396,6 +50599,10 @@ impl Checker {
         let scrut_pair = self.check_opt_expr(e.left)
         var c = scrut_pair.0
         let scrut_ty = scrut_pair.1
+        if c.is_linear_type(scrut_ty) && enum_table_find(c.enums, scrut_ty.name) < 0 {
+            let missing = checker_standard_sum_missing(e.arms, scrut_ty)
+            if missing > 0 { c = c.report_error_at(e.span, 280, missing, 0, 0) }
+        }
         c.check_match_arms(e.arms, scrut_ty)
     }
 
@@ -50520,7 +50727,7 @@ impl Checker {
         match pat.kind {
             PatternKind::PatWildcard => {
                 var c = self
-                if checker_owned_mode(c.structs, c.fn_sigs, scrut_ty, -1) == 2 {
+                if checker_owned_mode(c.structs, c.enums, c.fn_sigs, scrut_ty, -1) == 2 {
                     c.had_error = true
                     c.error_count = c.error_count + 1
                     c.diag_emitted = true
@@ -50533,7 +50740,7 @@ impl Checker {
                 type_env_bind_mut(&!c.env, pat.name, scrut_ty, pat.is_mut)
                 c = c.const_int_bind_unknown(pat.name)
                 // Track pattern binding for borrow checking (linear if type is linear)
-                let mode = checker_owned_mode(c.structs, c.fn_sigs, scrut_ty, -1)
+                let mode = checker_owned_mode(c.structs, c.enums, c.fn_sigs, scrut_ty, -1)
                 let tracked_pat = c.borrows.track(pat.name, mode != 0)
                 c.borrows = tracked_pat.0
                 if mode == 1 && tracked_pat.1 == 0 { c.borrows = c.borrows.mark_affine(pat.name) }
@@ -50545,19 +50752,72 @@ impl Checker {
             PatternKind::PatBoolFalse => self
             PatternKind::PatStringLit => self
             PatternKind::PatEnum => {
-                // Enum variant pattern — bind sub-patterns with scrut_ty
-                // (variant field types not tracked yet, use scrut_ty as fallback)
-                self.bind_pattern_list(pat.sub_patterns, scrut_ty)
+                let idx = enum_table_find(self.enums, scrut_ty.name)
+                if scrut_ty.kind == TypeKind::TyNamed && idx >= 0 {
+                    return self.bind_variant_fields(pat, idx)
+                }
+                if name_eq_lit(scrut_ty.name, "Result") && type_entry_list_count(scrut_ty.type_args) == 2 {
+                    let tag = checker_copy_string_list_tail_to_name(pat.path.segments)
+                    let pos = if name_eq_lit(tag, "Ok") { 0 } else { 1 }
+                    return self.bind_pattern_list(pat.sub_patterns, type_entry_list_get(scrut_ty.type_args, pos))
+                }
+                match scrut_ty.inner {
+                    Some(inner) => self.bind_pattern_list(pat.sub_patterns, *inner)
+                    None => self.bind_pattern_list(pat.sub_patterns, scrut_ty)
+                }
             }
             PatternKind::PatStruct => {
+                let idx = enum_table_find(self.enums, scrut_ty.name)
+                if scrut_ty.kind == TypeKind::TyNamed && idx >= 0 {
+                    return self.bind_variant_fields(pat, idx)
+                }
                 // Struct destructuring — bind field patterns with their field types
-                let code = checker_product_transfer(self.structs, self.fn_sigs, scrut_ty, empty_name(), None, pat.pat_fields, empty_name())
+                let code = checker_product_transfer(self.structs, self.enums, self.fn_sigs, scrut_ty, empty_name(), None, pat.pat_fields, empty_name())
                 let checked = self.report_transfer(pat.span, code)
                 checked.bind_struct_pat_fields(pat.pat_fields, scrut_ty)
             }
             PatternKind::PatTuple => self.bind_tuple_pattern_list(pat.sub_patterns, scrut_ty)
             PatternKind::PatOr => self.bind_pattern_list(pat.sub_patterns, scrut_ty)
         }
+    }
+
+    fn bind_variant_fields(self, pat: Pattern, idx: i64) -> Checker with Mut, Panic, Div, Alloc, IO {
+        let info = enum_table_get(self.enums, idx)
+        let tag = checker_copy_string_list_tail_to_name(pat.path.segments)
+        let fields = variant_info_list_find_fields(info.variants, tag)
+        let code = checker_variant_transfer(self.structs, self.enums, self.fn_sigs, fields, pat)
+        var c = self.report_transfer(pat.span, code)
+        if pat.kind == PatternKind::PatStruct {
+            var named = pat.pat_fields
+            while true {
+                match named {
+                    Some(field) => {
+                        let ty = field_info_list_find(fields, (*field).head.name)
+                        c = c.bind_pattern((*field).head.pattern, ty)
+                        named = (*field).tail
+                    }
+                    None => break
+                }
+            }
+        } else {
+            var parts = pat.sub_patterns
+            var rest = fields
+            while true {
+                match parts {
+                    Some(part) => {
+                        var ty = ty_error()
+                        match rest {
+                            Some(field) => { ty = (*field).head.ty; rest = (*field).tail }
+                            None => {}
+                        }
+                        c = c.bind_pattern((*part).head, ty)
+                        parts = (*part).tail
+                    }
+                    None => break
+                }
+            }
+        }
+        c
     }
 
     fn bind_pattern_list(self, opt: Option<Box<PatternList> >, scrut_ty: TypeEntry) -> Checker with Mut, Panic, Div, Alloc, IO {
@@ -51551,7 +51811,7 @@ impl Checker {
         let lin = c.is_linear_type(param_ty)
         let tracked_cl = c.borrows.track(p.name, lin)
         c.borrows = tracked_cl.0
-        if lin && tracked_cl.1 == 0 && checker_owned_mode(c.structs, c.fn_sigs, param_ty, -1) == 1 {
+        if lin && tracked_cl.1 == 0 && checker_owned_mode(c.structs, c.enums, c.fn_sigs, param_ty, -1) == 1 {
             c.borrows = c.borrows.mark_affine(p.name)
         }
         if tracked_cl.1 != 0 { c = c.report_error_at(p.span, tracked_cl.1, 0, 0, 0) }
@@ -52037,6 +52297,7 @@ fn checker_mono_enum_inplace(c: *mut Checker, tmpl_idx: i64, lowered_args: TypeE
     }
     let mono_variants = monomorphize_variants_inplace((*c).structs, tmpl_variants, tmpl_tp_buf, type_entry_list_clone(&lowered_args))
     let mono_info = EnumInfo {
+        owned_mode: 0,
         name: mangled,
         variants: mono_variants,
         variant_count: tmpl_variant_count,
@@ -52050,6 +52311,7 @@ fn checker_mono_enum_inplace(c: *mut Checker, tmpl_idx: i64, lowered_args: TypeE
         defining_module: tmpl_mod,
     }
     enum_table_add((*c).enums, mono_info)
+    checker_propagate_linear_fields(c)
     ty_named(mangled)
 }
 
