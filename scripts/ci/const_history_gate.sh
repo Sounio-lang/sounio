@@ -599,5 +599,26 @@ for links in 1 4 9;do
         ${shifts}i += 1
     }" 4
 done
+loop_case 'var r = &!d
+    let rr = &!r
+    while i < 2 {
+        if i > 0 { print_int(12 / d) }
+        put(*rr)
+        i += 1
+    }' 4
+loop_case 'var r = &!d
+    var rr = &!r
+    let rrr = &!rr
+    while i < 2 {
+        if i > 0 { print_int(12 / d) }
+        put(**rrr)
+        i += 1
+    }' 4
+loop_case 'let r = &!d
+    while i < 2 {
+        print_int(*r)
+        print_int(12 / *r)
+        i += 1
+    }' E056
 echo LOOP_FACTS_OK
 echo CONST_HISTORY_OK

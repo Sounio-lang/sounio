@@ -1000,7 +1000,7 @@ stale conditional value from being used. Passing a reference to opaque
 code invalidates facts reachable through the possible targets. An
 assignment that may retain a shorter-lived local receives E091.
 
-The two commands in the integer refinement section run 346 cases
+The two commands in the integer refinement section run 349 cases
 per target. The initial 48 possible-target cases include 16 rows from
 `formal/PossibleTargets.lean`, each checked with two programs, plus 16
 controls for calls, alias copies, arithmetic, lifetime, nested references,
@@ -1062,7 +1062,7 @@ linear obligation and diagnostic machinery to the ordinary checker.
 
 A conflicting integer write drops the incoming fact. A matching literal
 assignment can retain it. Reference assignment adds possible destinations
-and retires the previous identity. Passing a named mutable reference to
+and retires the previous identity. Passing a named or dereferenced mutable reference to
 a call can invalidate reachable facts. A new edge may expose an earlier
 store on a subsequent iteration, so the scan repeats until no outer row
 is added. For this abstraction, destinations only grow within a finite
@@ -1081,7 +1081,7 @@ not prove alias coverage for arbitrary aggregate projections or calls.
 iteration invariants, conditional literal writes and transitive closure
 of copy edges. The last theorem assumes closure of the computed relation.
 These results do not prove that the AST walk finds every effect. The
-gate runs 36 Lean rows with direct and indirect writes, eight dedicated
+gate runs 36 Lean rows with direct and indirect writes, eleven dedicated
 controls and three generated chains of 1, 4 and 9 copies. The chain
 writes before copying, forcing information to travel across iterations.
 Run `bash scripts/ci/const_history_gate.sh --native` and
