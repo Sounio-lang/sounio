@@ -211,7 +211,6 @@ const MAX_TYPE_DEPTH: i64 = 64
 const MAX_EXPR_DEPTH: i64 = 256
 const MAX_LOOP_DEPTH: i64 = 1024
 const MAX_TYPE_COMPLEXITY: i64 = 1000
-const MAX_BORROW_ENTRIES: i64 = 128
 const MAX_SCOPE_DEPTH: i64 = 64
 const MAX_REFINEMENT_ENTRIES: i64 = 16
 const MAX_CONST_INT_BINDINGS: i64 = 128
@@ -12416,7 +12415,7 @@ fn fx_has_live_linear(c: *mut Checker) -> bool with Mut, Panic, Div {
             var consumed = false
             var j: i64 = 0
             while j < (*c).borrows.count {
-                let be = (*c).borrows.entries[j as usize]
+                let be = borrow_entry(&(*c).borrows,j)
                 if be.is_linear && be.consumed && name_eq(be.name, env_b.name) { consumed = true }
                 j = j + 1
             }
@@ -12435,7 +12434,7 @@ fn fx_has_live_strict_linear(c: *mut Checker) -> bool with Mut, Panic, Div {
             var consumed = false
             var j: i64 = 0
             while j < (*c).borrows.count {
-                let be = (*c).borrows.entries[j as usize]
+                let be = borrow_entry(&(*c).borrows,j)
                 if be.is_linear && be.consumed && name_eq(be.name, env_b.name) { consumed = true }
                 j = j + 1
             }
@@ -14819,7 +14818,7 @@ fn checker_check_opt_block_inplace(c: *mut Checker, opt: Option<Box<Block> >) ->
 // fallthrough arms enter this join. Jumps went to the enclosing loop or
 // callable already. Store whole entries through the raw checker, since
 // mutating nested fields via &!BorrowEnv does not survive bootstrapping.
-fn checker_apply_linear_exits_inplace(c: *mut Checker, exits: LoopLinearEntry) with Mut, Panic, Div, IO {
+fn checker_apply_linear_exits_inplace(c: *mut Checker, exits: LoopLinearEntry) with Mut, Panic, Div, IO, Alloc {
     if exits.conflict {
         (*c).had_error = true
         (*c).error_count = (*c).error_count + 1
@@ -14828,7 +14827,7 @@ fn checker_apply_linear_exits_inplace(c: *mut Checker, exits: LoopLinearEntry) w
     } else if exits.seen_exit {
         var i: i64 = 0
         while i < exits.count {
-            (*c).borrows.entries[i] = borrow_exit_slot((*c).borrows.entries[i], &exits, i)
+            borrow_store(&!(*c).borrows,i,borrow_exit_slot(borrow_entry(&(*c).borrows,i), &exits, i))
             i = i + 1
         }
     }
@@ -15543,9 +15542,9 @@ fn checker_check_array_lit_inplace(c: *mut Checker, e: Expr) -> TypeEntry with M
 fn checker_place_borrow_conflict_inplace(c: *mut Checker, name: Name, want_excl: bool, self_idx: i64) -> bool with Mut, Panic, Div, Alloc, IO {
     var i: i64 = 0
     while i < (*c).borrows.count {
-        if i != self_idx && (*c).borrows.entries[i].state != 0 {
-            if borrow_paths_overlap((*c).borrows.entries[i].name, name) {
-                if want_excl || (*c).borrows.entries[i].state == 2 { return true }
+        if i != self_idx && borrow_entry(&(*c).borrows,i).state != 0 {
+            if borrow_paths_overlap(borrow_entry(&(*c).borrows,i).name, name) {
+                if want_excl || borrow_entry(&(*c).borrows,i).state == 2 { return true }
             }
         }
         i = i + 1
@@ -15577,18 +15576,17 @@ fn checker_take_borrow_inplace(c: *mut Checker, name: Name, want_excl: bool) -> 
         return 37
     }
     if idx < 0 {
-        if (*c).borrows.count >= 128 { return 0 }
         let _tracked_path = borrow_track_mut(&!(*c).borrows, name, false)
         idx = (*c).borrows.count - 1
     }
-    var e = (*c).borrows.entries[idx as usize]
+    var e = borrow_entry(&(*c).borrows,idx)
     if want_excl {
         e.state = 2
     } else {
         e.state = 1
         e.shared_count = e.shared_count + 1
     }
-    (*c).borrows.entries[idx as usize] = e
+    borrow_store(&!(*c).borrows,idx,e)
     0
 }
 
@@ -15661,7 +15659,7 @@ fn checker_report_borrow_error(c: *mut Checker, span: Span, code: i64, name: Nam
     var detail: i64 = 0
     if code == 38 {
         let idx = borrow_find_idx(&(*c).borrows, name)
-        if idx >= 0 { detail = (*c).borrows.entries[idx as usize].state }
+        if idx >= 0 { detail = borrow_entry(&(*c).borrows,idx).state }
     }
     checker_report_error_at_inplace(c, span, code, detail, 0, 0)
 }
@@ -17445,15 +17443,6 @@ fn checker_check_closure_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry wit
     checker_push_const_scope_inplace(c)
 
     checker_bind_closure_params_inplace(c, resolved_params)
-    var capture_moved: [i64; 128] = [0; 128]
-    var capture_candidates: [bool; 128] = [false; 128]
-    var capture_seed_i: i64 = 0
-    while capture_seed_i < outer_borrow_count {
-        let entry = (*c).borrows.entries[capture_seed_i as usize]
-        capture_moved[capture_seed_i as usize] = entry.moved
-        capture_candidates[capture_seed_i as usize] = entry.is_linear && !entry.consumed
-        capture_seed_i = capture_seed_i + 1
-    }
 
     // THE FIX: body checked in place (was the by-value c.check_opt_expr recursion).
     // Effects inside a closure BODY are inferred (§7.2.1): raise the flag so
@@ -17509,8 +17498,8 @@ fn checker_check_closure_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry wit
     var capture_linear_count: i64 = 0
     var capture_i: i64 = 0
     while capture_i < outer_borrow_count {
-        let after = (*c).borrows.entries[capture_i as usize]
-        if capture_candidates[capture_i as usize] && (after.consumed || !moved_equal(capture_moved[capture_i as usize],after.moved)) {
+        let after = borrow_entry(&(*c).borrows,capture_i)
+        if borrow_captured(&read_start,capture_i,after) {
             capture_linear = true
             capture_linear_count = capture_linear_count + 1
         }
@@ -18315,7 +18304,7 @@ fn checker_current_callable(env: &BorrowEnv, name: Name, declared: TypeEntry) ->
     if declared.kind != TypeKind::TyFn { return declared }
     let index = borrow_find_idx(env, name)
     if index < 0 { return declared }
-    let id = env.entries[index].callable
+    let id = borrow_entry(env,index).callable
     if id < 0 { return declared }
     ty_fn(id)
 }
@@ -18326,9 +18315,9 @@ fn checker_read_callable(env: &!BorrowEnv, name: Name, declared: TypeEntry) -> T
     let current = checker_current_callable(env, name, declared)
     if current.kind == TypeKind::TyFn {
         let slot = borrow_find_idx(env, name)
-        if slot >= 0 && env.entries[slot].callable >= 0 {
+        if slot >= 0 && borrow_entry(env,slot).callable >= 0 {
             env.watch_clock = env.watch_clock + 1
-            let event = CallableRead { signature: current.fn_sig_id, slot: slot, written: env.entries[slot].callable_write, read_at: env.watch_clock, tail: env.callable_reads }
+            let event = CallableRead { signature: current.fn_sig_id, slot: slot, written: borrow_entry(env,slot).callable_write, read_at: env.watch_clock, tail: env.callable_reads }
             env.callable_reads = Some(Box::new(event))
         }
     }
@@ -18347,9 +18336,11 @@ fn checker_record_back(sigs: *mut FnSigTable, env: &BorrowEnv, previous: LoopLin
     var state = borrow_record_back_edge(env, previous)
     var i: i64 = 0
     while i < state.count && i < env.count {
-        let id = env.entries[i].callable
+        let id = borrow_entry(env,i).callable
         if id >= 0 {
-            state.back_callable[i] = checker_merge_callable_ids(sigs, state.back_callable[i], id)
+            var cell = borrow_loop_slot(&state,i)
+            cell.back_callable = checker_merge_callable_ids(sigs, cell.back_callable, id)
+            borrow_loop_store(&!state,i,cell)
         }
         i = i + 1
     }
@@ -18388,7 +18379,7 @@ fn checker_finish_loop(sigs: *mut FnSigTable, env: &!BorrowEnv, state: &LoopLine
                 if (*event).read_at <= state.watch_clock { break }
                 let slot = (*event).slot
                 if slot >= 0 && slot < state.count && (*event).written <= state.watch_clock {
-                    let back = state.back_callable[slot]
+                    let back = borrow_loop_slot(state,slot).back_callable
                     if !checker_replay_covered(sigs, (*event).signature, back) { return 39 }
                     if back >= 0 {
                         let checked = fn_sig_table_get(sigs, (*event).signature)
@@ -18400,8 +18391,8 @@ fn checker_finish_loop(sigs: *mut FnSigTable, env: &!BorrowEnv, state: &LoopLine
                                 Some(dep) => {
                                     let owner = (*dep).slot
                                     if owner < 0 || owner >= state.count { return 39 }
-                                    if (*dep).generation < state.back_generation[owner] {
-                                        if env.entries[owner].is_affine { return 268 }
+                                    if (*dep).generation < borrow_loop_slot(state,owner).back_generation {
+                                        if borrow_entry(env,owner).is_affine { return 268 }
                                         return 39
                                     }
                                     // The original call recorded the checked clocks.
@@ -18423,16 +18414,18 @@ fn checker_finish_loop(sigs: *mut FnSigTable, env: &!BorrowEnv, state: &LoopLine
     }
     var i: i64 = 0
     while i < state.count && i < env.count {
-        if state.seen_exit && state.exit_callable[i] >= 0 {
-            var id = state.exit_callable[i]
-            let written = state.exit_write[i]
+        if state.seen_exit && borrow_loop_slot(state,i).exit_callable >= 0 {
+            var id = borrow_loop_slot(state,i).exit_callable
+            let written = borrow_loop_slot(state,i).exit_write
             // An early break can see a previous trip's last store. If every
             // exit overwrites the slot, no back-edge value can escape.
             if written <= state.watch_clock {
-                id = checker_merge_callable_ids(sigs, id, state.back_callable[i])
+                id = checker_merge_callable_ids(sigs, id, borrow_loop_slot(state,i).back_callable)
             }
-            env.entries[i].callable = id
-            env.entries[i].callable_write = written
+            var changed = borrow_entry(env,i)
+            changed.callable = id
+            changed.callable_write = written
+            borrow_store(env,i,changed)
         }
         i = i + 1
     }
@@ -18442,13 +18435,13 @@ fn checker_finish_loop(sigs: *mut FnSigTable, env: &!BorrowEnv, state: &LoopLine
 // A store replaces the dependency set on this path. Distinct alternatives
 // are joined only where control flow converges. Never turn a reusable slot
 // into a once-only slot (or silently drop the old linear requirement).
-fn checker_replace_callable(sigs: *mut FnSigTable, env: &!BorrowEnv, name: Name, expected: TypeEntry, actual: TypeEntry) -> bool with Mut, Panic, Div {
+fn checker_replace_callable(sigs: *mut FnSigTable, env: &!BorrowEnv, name: Name, expected: TypeEntry, actual: TypeEntry) -> bool with Mut, Panic, Div, Alloc {
     if expected.kind != TypeKind::TyFn || actual.kind != TypeKind::TyFn { return false }
     let index = borrow_find_idx(env, name)
     if index < env.return_start || index < 0 || actual.fn_sig_id < 0 { return false }
-    if env.entries[index].callable != expected.fn_sig_id || expected.fn_sig_id < 0 { return false }
+    if borrow_entry(env,index).callable != expected.fn_sig_id || expected.fn_sig_id < 0 { return false }
     let src = fn_sig_table_get(sigs, actual.fn_sig_id)
-    if src.is_linear_closure != env.entries[index].is_linear { return false }
+    if src.is_linear_closure != borrow_entry(env,index).is_linear { return false }
     var cur = src.observed_owners
     while true {
         match cur {
@@ -18456,14 +18449,16 @@ fn checker_replace_callable(sigs: *mut FnSigTable, env: &!BorrowEnv, name: Name,
             Some(read) => {
                 let owner = (*read).slot
                 if owner < 0 || owner >= env.count { return false }
-                if env.entries[owner].scope_depth > env.entries[index].scope_depth { return false }
+                if borrow_entry(env,owner).scope_depth > borrow_entry(env,index).scope_depth { return false }
                 cur = (*read).tail
             }
         }
     }
     env.watch_clock = env.watch_clock + 1
-    env.entries[index].callable_write = env.watch_clock
-    env.entries[index].callable = actual.fn_sig_id
+    var changed = borrow_entry(env,index)
+    changed.callable_write = env.watch_clock
+    changed.callable = actual.fn_sig_id
+    borrow_store(env,index,changed)
     true
 }
 
@@ -18472,7 +18467,7 @@ fn checker_store_callable(sigs: *mut FnSigTable, env: &!BorrowEnv, target: Optio
         Some(dst) => {
             if (*dst).kind == ExprKind::ExprIdent {
                 let index = borrow_find_idx(env, (*dst).name)
-                if index >= 0 && env.entries[index].callable >= 0 {
+                if index >= 0 && borrow_entry(env,index).callable >= 0 {
                     if !checker_fn_types_structurally_compatible_table(sigs, actual, expected) ||
                        !checker_fn_types_structurally_compatible_table(sigs, expected, actual) { return false }
                     return checker_replace_callable(sigs, env, (*dst).name, expected, actual)
@@ -18491,18 +18486,21 @@ fn checker_record_exit(sigs: *mut FnSigTable, env: &BorrowEnv, previous: LoopLin
     if state.conflict { return state }
     var i: i64 = 0
     while i < state.count {
-        let id = env.entries[i].callable
-        let prior = previous.exit_callable[i]
-        let written = env.entries[i].callable_write
-        if !previous.seen_exit || written < previous.exit_write[i] { state.exit_write[i] = written }
+        var cell = borrow_loop_slot(&state,i)
+        let entry = borrow_entry(env,i)
+        let id = entry.callable
+        let prior = cell.exit_callable
+        let written = entry.callable_write
+        if !previous.seen_exit || written < cell.exit_write { cell.exit_write = written }
         if !previous.seen_exit || id == prior {
-            state.exit_callable[i] = id
+            cell.exit_callable = id
         } else if id >= 0 && prior >= 0 {
             let joined = checker_join_callable(sigs, ty_fn(prior), ty_fn(id))
-            state.exit_callable[i] = joined.fn_sig_id
+            cell.exit_callable = joined.fn_sig_id
         } else {
             state.conflict = true
         }
+        if id >= 0 || prior >= 0 { borrow_loop_store(&!state,i,cell) }
         i = i + 1
     }
     state
@@ -31895,7 +31893,7 @@ fn checker_move_inside(structs: *mut StructTable, enums: *mut EnumTable, sigs: *
 // Loans reserve a path without moving it. A sibling can still move.
 // Use the same dotted name as the existing call-site release logic.
 fn checker_projection_loan(borrows: &!BorrowEnv, slot:i64, steps: Option<Box<OwnerStep>>, loan:i64, observed:i64) -> i64 with Mut, Panic, Div, Alloc {
-    let root = borrows.entries[slot].name
+    let root = borrow_entry(borrows,slot).name
     var place = root
     var rest = steps
     while true {
@@ -31916,15 +31914,14 @@ fn checker_projection_loan(borrows: &!BorrowEnv, slot:i64, steps: Option<Box<Own
     }
     var i: i64 = 0
     while i < borrows.count {
-        if borrows.entries[i].state != 0 && borrow_paths_overlap(place,borrows.entries[i].name) {
+        if borrow_entry(borrows,i).state != 0 && borrow_paths_overlap(place,borrow_entry(borrows,i).name) {
             if loan != 1 { return 38 }
-            if borrows.entries[i].state == 2 { return 37 }
+            if borrow_entry(borrows,i).state == 2 { return 37 }
         }
         i = i+1
     }
     if loan == 0 { return 0 }
     if borrow_find_idx(borrows,place) < 0 {
-        if borrows.count >= 128 { return 275 }
         let tracked = borrow_track_mut(borrows,place,false)
         if tracked != 0 { return tracked }
     }
@@ -31948,11 +31945,11 @@ fn checker_project_local(structs: *mut StructTable, enums: *mut EnumTable, sigs:
                     let name = (*e).name
                     if checker_name_is_destructure_temp(name) { return -1 }
                     let slot = borrow_find_idx(borrows,name)
-                    if slot < 0 || !borrows.entries[slot].is_linear { return -1 }
+                    if slot < 0 || !borrow_entry(borrows,slot).is_linear { return -1 }
                     let ty = type_env_lookup(env,name)
                     if ty.kind != TypeKind::TyNamed && ty.kind != TypeKind::TyTuple { return -1 }
                     if ty.kind == TypeKind::TyNamed && struct_table_find(structs,ty.name) < 0 { return -1 }
-                    let entry = borrows.entries[slot]
+                    let entry = borrow_entry(borrows,slot)
                     if entry.consumed { if entry.is_affine { return 268 } return 39 }
                     let path = Some(Box::new(OwnerStep { field: key, rest: steps }))
                     let result = checker_move_inside(structs,enums,sigs,ty,path,entry.moved)
@@ -31966,10 +31963,14 @@ fn checker_project_local(structs: *mut StructTable, enums: *mut EnumTable, sigs:
                     let conflict = checker_projection_loan(borrows,slot,path,loan,observed)
                     if conflict != 0 || loan != 0 { return conflict }
                     if result.0 < 0 {
-                        borrows.entries[slot].consumed = true
-                        borrows.entries[slot].moved = 0
+                        var changed = borrow_entry(borrows,slot)
+                        changed.consumed = true
+                        changed.moved = 0
+                        borrow_store(borrows,slot,changed)
                     } else {
-                        borrows.entries[slot].moved = result.0
+                        var changed = borrow_entry(borrows,slot)
+                        changed.moved = result.0
+                        borrow_store(borrows,slot,changed)
                     }
                     return 0
                 }
@@ -33499,7 +33500,9 @@ fn checker_check_var_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with Mu
     let track_code = checker_track_binding_inplace(c, s.name, lin, s.span)
     if bind_ty.kind == TypeKind::TyFn {
         if (*c).borrows.count > binding_slot {
-            (*c).borrows.entries[binding_slot].callable = bind_ty.fn_sig_id
+            var changed = borrow_entry(&(*c).borrows,binding_slot)
+            changed.callable = bind_ty.fn_sig_id
+            borrow_store(&!(*c).borrows,binding_slot,changed)
         } else if !lin {
             checker_report_error_at_inplace(c, s.span, 275, 0, 0, 0)
         }
@@ -33706,7 +33709,7 @@ fn checker_check_assign_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with
             Some(target) => {
                 if (*target).kind == ExprKind::ExprIdent {
                     let slot = borrow_find_idx(&(*c).borrows, (*target).name)
-                    if slot >= 0 && (*c).borrows.entries[slot as usize].is_linear { owned_slot = slot }
+                    if slot >= 0 && borrow_entry(&(*c).borrows,slot).is_linear { owned_slot = slot }
                 }
             }
             None => {}
@@ -39459,7 +39462,7 @@ fn print_error_help(code: i64) with IO, Mut, Panic, Div {
         print("   |\n   = help: an affine value may be used at most once (it need not be used at all); pass it on instead of reusing it\n")
     }
     else if code == 275 {
-        print("   |\n   = help: the borrow checker keeps 128 live bindings and will not grow that table; split the function so fewer linear or affine values are in scope at once\n")
+        print("   |\n   = help: check that the projected path fits the compiler name representation\n")
     }
     else if code == 263 {
         print("   |\n   = help: rename the struct/enum, the method, or the module import so the qualifier is no longer ambiguous\n")
@@ -47772,7 +47775,9 @@ impl Checker {
         c.borrows = tracked_var.0
         if bind_ty.kind == TypeKind::TyFn {
             if c.borrows.count > binding_slot {
-                c.borrows.entries[binding_slot].callable = bind_ty.fn_sig_id
+                var changed = borrow_entry(&c.borrows,binding_slot)
+                changed.callable = bind_ty.fn_sig_id
+                borrow_store(&!c.borrows,binding_slot,changed)
             } else if !lin {
                 c = c.report_error_at(s.span, 275, 0, 0, 0)
             }
@@ -47829,7 +47834,7 @@ impl Checker {
             let target_name = checker_direct_receiver(s.target)
             if target_name.len > 0 {
                 let slot = borrow_find_idx(&c.borrows, target_name)
-                if slot >= 0 && c.borrows.entries[slot as usize].is_linear { owned_slot = slot }
+                if slot >= 0 && borrow_entry(&c.borrows,slot).is_linear { owned_slot = slot }
             }
         }
         if owned_slot >= 0 { c.suppress_linear_consume_depth = c.suppress_linear_consume_depth + 1 }
@@ -51813,7 +51818,7 @@ impl Checker {
     fn borrow_state_and_shared_count(self, name: Name) -> (i64, i64) with Mut, Panic, Div, Alloc, IO {
         let idx = self.borrows.find(name)
         if idx >= 0 {
-            let entry = self.borrows.entries[idx]
+            let entry = borrow_entry(&self.borrows,idx)
             (entry.state, entry.shared_count)
         } else {
             (0, 0)
@@ -52753,7 +52758,7 @@ impl Checker {
     // While, Loop, Block, Return
     // --------------------------------------------------------
 
-    fn apply_linear_exits(self, exits: LoopLinearEntry) -> Checker with Mut, Panic, Div, IO {
+    fn apply_linear_exits(self, exits: LoopLinearEntry) -> Checker with Mut, Panic, Div, IO, Alloc {
         var c = self
         if exits.conflict {
             c.had_error = true
@@ -52763,7 +52768,7 @@ impl Checker {
         } else if exits.seen_exit {
             var i: i64 = 0
             while i < exits.count {
-                c.borrows.entries[i] = borrow_exit_slot(c.borrows.entries[i], &exits, i)
+                borrow_store(&!c.borrows,i,borrow_exit_slot(borrow_entry(&c.borrows,i), &exits, i))
                 i = i + 1
             }
         }
@@ -53542,15 +53547,6 @@ impl Checker {
 
         // Bind closure params in environment
         c = c.bind_closure_params(resolved_params)
-        var capture_moved: [i64; 128] = [0; 128]
-        var capture_candidates: [bool; 128] = [false; 128]
-        var capture_seed_i: i64 = 0
-        while capture_seed_i < outer_borrow_count {
-            let entry = c.borrows.entries[capture_seed_i as usize]
-            capture_moved[capture_seed_i as usize] = entry.moved
-            capture_candidates[capture_seed_i as usize] = entry.is_linear && !entry.consumed
-            capture_seed_i = capture_seed_i + 1
-        }
 
         // Explicit returns discharge only the closure body.
         let prior_return_start = c.borrows.return_start
@@ -53607,8 +53603,8 @@ impl Checker {
         var capture_linear_count: i64 = 0
         var capture_i: i64 = 0
         while capture_i < outer_borrow_count {
-            let after = c.borrows.entries[capture_i as usize]
-            if capture_candidates[capture_i as usize] && (after.consumed || !moved_equal(capture_moved[capture_i as usize],after.moved)) {
+            let after = borrow_entry(&c.borrows,capture_i)
+            if borrow_captured(&read_start,capture_i,after) {
                 capture_linear = true
                 capture_linear_count = capture_linear_count + 1
             }
