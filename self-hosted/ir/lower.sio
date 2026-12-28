@@ -10285,14 +10285,14 @@ fn record_signed_input(lo: &! Lowerer, words: i64, offset: i64, invalid: i64) ->
 }
 
 fn record_header(lo: &! Lowerer, shape: &EvidenceShape, name: Name) -> (i64,i64) with Mut, Panic, Div, IO, Alloc {
-    let steps = (*shape).rule.count
+    let steps = (*shape).rule.count-(if (*shape).tag >= 4294967296 { (*shape).width } else { 0 })
     let prefix = 8+name.len+4*steps
     let count = prefix+(*shape).width+2
     let words = lowerer_fresh_reg_mut(lo)
     lowerer_emit_mut(lo,ir_alloc_array(words,count*8,count))
     record_constant(lo,words,0,83697879)
     record_constant(lo,words,1,4)
-    record_constant(lo,words,2,(*shape).tag/256)
+    record_constant(lo,words,2,evidence_tag_study((*shape).tag))
     record_constant(lo,words,3,(*shape).limit)
     record_constant(lo,words,4,(*shape).width)
     record_constant(lo,words,5,(*shape).result)
@@ -51206,10 +51206,10 @@ impl Lowerer {
                     if i == 1 { fallback = (*a).head.name }
                     if i >= 2 {
                         if name_eq_lit(family,"ceiling") { break }
-                        let k = spec_seal_family(family)
+                        let k = evidence_named_family(family)
                         var rule = empty_evidence_rule()
                         let dest = evidence_program(&!rule,k)
-                        var shape = EvidenceShape { signed_record: false, minimum: 0, tag: k, width: rule.arity, limit: bounds.0, rule: rule, result: dest }
+                        var shape = EvidenceShape { signed_record: false, minimum: 0, tag: runtime_study_tag(k), width: rule.arity, limit: bounds.0, rule: rule, result: dest }
                         let next_arm = lowerer_fresh_label_mut(&!lo)
                         let header = record_header(&!lo,&shape,family)
                         let prefix = header.1
@@ -51223,7 +51223,7 @@ impl Lowerer {
                         record_require(&!lo,id,BinaryOp::OpGt,zero,outside)
                         var j: i64 = 0
                         while j < shape.width {
-                            shape.rule.base[j as usize] = ev_get(&!lo,words,prefix+j)
+                            evidence_bind_input(&!shape,j,ev_get(&!lo,words,prefix+j))
                             j = j+1
                         }
                         let value = model_result_reg(&!lo,shape,premise,outside)
@@ -51284,7 +51284,16 @@ impl Lowerer {
             if op == 295 || op == 296 || op == 343 {
                 let wire = ev_get(&!lo,packet.1,0)
                 let radix = lowerer_emit_i64_const_mut(&!lo,256)
-                let id = worker_binary(&!lo,wire,if op == 296 { BinaryOp::OpRem } else { BinaryOp::OpDiv },radix)
+                let builtin = worker_binary(&!lo,wire,if op == 296 { BinaryOp::OpRem } else { BinaryOp::OpDiv },radix)
+                if op == 296 { return (lo,builtin) }
+                let id = lowerer_fresh_reg_mut(&!lo)
+                lowerer_emit_mut(&!lo,ir_copy(id,builtin))
+                let done_id = lowerer_fresh_label_mut(&!lo)
+                let base = lowerer_emit_i64_const_mut(&!lo,4294967296)
+                let local = worker_binary(&!lo,wire,BinaryOp::OpGe,base)
+                lowerer_emit_mut(&!lo,ir_branch_false(local,done_id))
+                lowerer_emit_mut(&!lo,ir_binop(id,wire,BinaryOp::OpRem,base))
+                lowerer_emit_mut(&!lo,ir_label(done_id))
                 if op == 343 {
                     // Preserve the original static packet for subsequent reads.
                     let data = ev_get(&!lo,packet.1,1)
@@ -51351,12 +51360,12 @@ impl Lowerer {
             var i: i64 = 0
             while i < shape.width {
                 if replay {
-                    shape.rule.base[i as usize] = ev_get(&!lo,words,prefix+i)
+                    evidence_bind_input(&!shape,i,ev_get(&!lo,words,prefix+i))
                 } else {
                     let offset = if record { 3 } else { 2 }
                     let input = lo.fo_lower_nth_arg_value(&(*e).args,i+offset)
                     lo = input.0
-                    shape.rule.base[i as usize] = input.1
+                    evidence_bind_input(&!shape,i,input.1)
                     if record { ev_set(&!lo,words,prefix+i,input.1) }
                 }
                 i = i+1
