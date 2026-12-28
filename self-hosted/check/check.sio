@@ -3534,6 +3534,15 @@ fn invariant_framed_named_type(rank: i64, frame: Name, inner_ty: TypeEntry) -> T
 
 fn checker_lower_named_type_with_args_mut(c: *mut Checker, path: AstPath, type_args: Option<Box<TypeExprList> >, span: Span) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
     let name = checker_copy_string_list_to_name(path.segments)
+    if name_eq_lit(name,"EvidenceClock") {
+        match type_args {
+            None => return ty_evidence_packet(TypeKind::TyEvidenceClock,1)
+            Some(_) => {
+                checker_report_error_at_inplace(c,span,466,0,0,0)
+                return ty_error()
+            }
+        }
+    }
     if name_eq_lit(name,"FiniteEvidence") || name_eq_lit(name,"EvidencePayload") ||
        name_eq_lit(name,"DomainFailure") || name_eq_lit(name,"PremiseFailure") ||
        name_eq_lit(name,"EvidenceAttempt") || name_eq_lit(name,"EvidenceFailure") {
@@ -31142,6 +31151,29 @@ fn checker_study_route(c: *mut Checker, e: &Expr) -> TypeEntry with Mut, Panic, 
 
 fn checker_evidence_call(c: *mut Checker, e: &Expr, op: i64) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
     checker_require_effect_mut(c,(*e).span,8,465)
+    if op >= 351 && op <= 353 {
+        if op == 351 {
+            let required: [i64; 8] = [0; 8]
+            checker_check_callee_effects_named_inplace(c,(*e).span,required,1,make_name("evidence_clock"))
+        }
+        match (*e).args {
+            Some(a) => {
+                match (*a).tail {
+                    None => {
+                        if (*a).label.len == 0 {
+                            let t = checker_check_expr_inplace(c,(*a).head)
+                            if op == 351 && t.kind == TypeKind::TyString { return ty_evidence_packet(TypeKind::TyEvidenceClock,1) }
+                            if op != 351 && t.kind == TypeKind::TyEvidenceClock { return ty_i64() }
+                        }
+                    }
+                    Some(_) => {}
+                }
+            }
+            None => {}
+        }
+        checker_report_error_at_inplace(c,(*e).span,468,0,0,0)
+        return ty_error()
+    }
     if op == 345 { return checker_study_route(c,e) }
     if op == 298 || op == 307 || op == 308 || evidence_runtime_study(op) || evidence_reads_record(op) || evidence_writes_record(op) {
         let family = evidence_record_family(e,op == 344)
@@ -31182,6 +31214,14 @@ fn checker_evidence_call(c: *mut Checker, e: &Expr, op: i64) -> TypeEntry with M
                         let input = checker_check_expr_inplace(c,(*a).head)
                         if (record && i == 2) || (op == 349 && i == 8) {
                             if input.kind != TypeKind::TyString { break }
+                        } else if i == 6 && evidence_sample(op) && evidence_reads_record(op) && input.kind == TypeKind::TyEvidenceClock {
+                            match (*e).left {
+                                Some(f) => {
+                                    let marker = f as *mut Expr
+                                    (*marker).op_name = make_name("$clock_reference")
+                                }
+                                None => break
+                            }
                         } else if input.kind != TypeKind::TyI64 { break }
                     }
                     cur = (*a).tail
@@ -33616,7 +33656,7 @@ fn checker_evidence_cast_side(structs: *mut StructTable, enums: *mut EnumTable, 
 }
 
 fn checker_evidence_leaf(k: TypeKind) -> bool {
-    k == TypeKind::TyFiniteWitness || k == TypeKind::TyEvidencePayload ||
+    k == TypeKind::TyEvidenceClock || k == TypeKind::TyFiniteWitness || k == TypeKind::TyEvidencePayload ||
     k == TypeKind::TyEvidenceAttempt || k == TypeKind::TyEvidenceFailure ||
     k == TypeKind::TyDomainFailure || k == TypeKind::TyPremiseFailure
 }
@@ -37315,6 +37355,7 @@ fn print_type_name(ty: TypeEntry) with IO, Mut, Panic, Div, Alloc {
         }
         TypeKind::TyDomainFailure => print("DomainFailure")
         TypeKind::TyPremiseFailure => print("PremiseFailure")
+        TypeKind::TyEvidenceClock => print("EvidenceClock")
         TypeKind::TyEvidenceAttempt => print("EvidenceAttempt")
         TypeKind::TyEvidenceFailure => print("EvidenceFailure")
         TypeKind::TyFiniteWitness => print("FiniteEvidence")
@@ -45028,6 +45069,7 @@ impl Checker {
 
     fn lower_named_type(self, path: AstPath) -> (Checker, TypeEntry) with Mut, Panic, Div, Alloc, IO {
         let name = checker_copy_string_list_to_name(path.segments)
+        if name_eq_lit(name,"EvidenceClock") { return (self,ty_evidence_packet(TypeKind::TyEvidenceClock,1)) }
         if name_is_i8(name) {
             (self, ty_i8())
         } else if name_is_i32(name) {
