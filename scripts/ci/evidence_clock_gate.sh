@@ -2,6 +2,8 @@
 # ADR-009. Replay external clock sequences against the Lean transition model.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+source scripts/lib/gate_assert.sh
+gate_name evidence_clock
 source scripts/lib/resolve_souc.sh
 sounio_require_souc
 tmp=$(mktemp -d)
@@ -14,7 +16,9 @@ for mod in EvidenceTransport OperationalPayload BuiltinRecord SampleWindow Evide
     lean4 -o "$tmp/$mod.olean" "formal/$mod.lean" >"$tmp/$mod.log" || { cat "$tmp/$mod.log";exit 1; }
     if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/$mod.log";then exit 1;fi
 done
-[[ $(grep -c "^'EvidenceClock\." "$tmp/EvidenceClock.log") == 7 ]]
+require_nonempty_file "$tmp/EvidenceClock.log" "empty Lean report for EvidenceClock"
+reports=$(count_matches "^'EvidenceClock\." "$tmp/EvidenceClock.log")
+[[ $reports -eq 7 ]] || gate_fail "expected 7 EvidenceClock axiom reports, got $reports"
 grep -E '^[0-9]+ [0-9]+$' "$tmp/EvidenceClock.log" >"$tmp/expected"
 [[ $(wc -l <"$tmp/expected") == 103 ]]
 cp examples/epistemic/runtime_study/{handlers.sio,window.sio,clock.sio,start.dat,now.dat} "$tmp/"

@@ -2,6 +2,8 @@
 # Differential check of renamings and argument permutations with a linear captured resource.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+source scripts/lib/gate_assert.sh
+gate_name linear_forward_alias
 source scripts/lib/resolve_souc.sh
 sounio_require_souc
 tmp=$(mktemp -d)
@@ -20,7 +22,9 @@ lean4() { "${LEAN_BIN:-lean}" -DwarningAsError=true "$@"; }
 version=$(sed 's/.*:v//' formal/lean-toolchain)
 [[ $(lean4 --version) == "Lean (version $version,"* ]]
 lean4 -o "$tmp/LinearForwardAlias.olean" formal/LinearForwardAlias.lean | tee "$tmp/audit"
-[[ $(grep -c "^'LinearForwardAlias\." "$tmp/audit") == 10 ]]
+require_nonempty_file "$tmp/audit" "empty Lean report for LinearForwardAlias"
+reports=$(count_matches "^'LinearForwardAlias\." "$tmp/audit")
+[[ $reports -eq 10 ]] || gate_fail "expected 10 LinearForwardAlias axiom reports, got $reports"
 if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/audit";then exit 1;fi
 cat >"$tmp/rows.lean" <<'LEAN'
 import LinearForwardAlias
@@ -81,7 +85,9 @@ echo "FORWARD_ALIAS_OK executed=$passed rejected=$rejected"
 # Now vary the binding of the forwarder at the caller, independently of
 # the renamings in its body. Keep the two declarations type-compatible.
 lean4 -o "$tmp/LinearCalleeAlias.olean" formal/LinearCalleeAlias.lean | tee "$tmp/callee-audit"
-[[ $(grep -c "^'LinearCalleeAlias\." "$tmp/callee-audit") == 6 ]]
+require_nonempty_file "$tmp/callee-audit" "empty Lean report for LinearCalleeAlias"
+reports=$(count_matches "^'LinearCalleeAlias\." "$tmp/callee-audit")
+[[ $reports -eq 6 ]] || gate_fail "expected 6 LinearCalleeAlias axiom reports, got $reports"
 if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/callee-audit";then exit 1;fi
 printf 'import LinearCalleeAlias\n#eval LinearCalleeAlias.rows\n' >"$tmp/callee.lean"
 lean4 "$tmp/callee.lean" >"$tmp/callee-rows"
@@ -153,7 +159,9 @@ echo "CALLEE_ALIAS_OK executed=$passed rejected=$rejected"
 
 # A choice may retain a common contract even when its targets differ.
 lean4 -o "$tmp/LinearCalleeChoice.olean" formal/LinearCalleeChoice.lean | tee "$tmp/choice-audit"
-[[ $(grep -c "^'LinearCalleeAlias\." "$tmp/choice-audit") == 5 ]]
+require_nonempty_file "$tmp/choice-audit" "empty Lean report for LinearCalleeAlias"
+reports=$(count_matches "^'LinearCalleeAlias\." "$tmp/choice-audit")
+[[ $reports -eq 5 ]] || gate_fail "expected 5 LinearCalleeAlias axiom reports, got $reports"
 if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/choice-audit";then exit 1;fi
 printf 'import LinearCalleeChoice\n#eval LinearCalleeAlias.choiceRows\n' >"$tmp/choice.lean"
 lean4 "$tmp/choice.lean" >"$tmp/choice-rows"
@@ -233,7 +241,9 @@ echo 'DECISION_REGISTERS_OK entries=4200'
 # The checker substitutes aliases from the result backwards. Compute the
 # reference independently by introducing each binding in source order.
 lean4 -o "$tmp/LinearForwardScope.olean" formal/LinearForwardScope.lean | tee "$tmp/scope-audit"
-[[ $(grep -c "^'LinearForwardScope\." "$tmp/scope-audit") == 7 ]]
+require_nonempty_file "$tmp/scope-audit" "empty Lean report for LinearForwardScope"
+reports=$(count_matches "^'LinearForwardScope\." "$tmp/scope-audit")
+[[ $reports -eq 7 ]] || gate_fail "expected 7 LinearForwardScope axiom reports, got $reports"
 if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/scope-audit";then exit 1;fi
 printf 'import LinearForwardScope\n#eval LinearForwardScope.rows\n' >"$tmp/scope.lean"
 lean4 "$tmp/scope.lean" >"$tmp/scope-rows"
@@ -277,7 +287,9 @@ test_client true 4984
 echo "FORWARD_SCOPE_OK executed=$passed rejected=$rejected"
 
 lean4 -o "$tmp/LinearForwardUpdate.olean" formal/LinearForwardUpdate.lean | tee "$tmp/update-audit"
-[[ $(grep -c "^'LinearForwardUpdate\." "$tmp/update-audit") == 3 ]]
+require_nonempty_file "$tmp/update-audit" "empty Lean report for LinearForwardUpdate"
+reports=$(count_matches "^'LinearForwardUpdate\." "$tmp/update-audit")
+[[ $reports -eq 3 ]] || gate_fail "expected 3 LinearForwardUpdate axiom reports, got $reports"
 if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/update-audit";then exit 1;fi
 printf 'import LinearForwardUpdate\n#eval LinearForwardUpdate.rows\n' >"$tmp/updates.lean"
 lean4 "$tmp/updates.lean" >"$tmp/update-rows"
@@ -312,7 +324,9 @@ test_client true $'0.090000 0.360000 0.090000 0.360000 0.000000 0.810000\n'
 echo 'VARIANCE_SLOT_SNAPSHOT_OK'
 
 lean4 -o "$tmp/LinearForwardOrigin.olean" formal/LinearForwardOrigin.lean | tee "$tmp/origin-audit"
-[[ $(grep -c "^'LinearForwardOrigin\." "$tmp/origin-audit") == 8 ]]
+require_nonempty_file "$tmp/origin-audit" "empty Lean report for LinearForwardOrigin"
+reports=$(count_matches "^'LinearForwardOrigin\." "$tmp/origin-audit")
+[[ $reports -eq 8 ]] || gate_fail "expected 8 LinearForwardOrigin axiom reports, got $reports"
 if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/origin-audit";then exit 1;fi
 printf 'import LinearForwardOrigin\n#eval LinearForwardOrigin.rows\n' >"$tmp/origin.lean"
 lean4 "$tmp/origin.lean" >"$tmp/origin-rows"
@@ -489,7 +503,9 @@ echo "FORWARD_ORDER_OK executed=$passed rejected=$rejected"
 
 # Calling exactly once does not imply the body can be skipped.
 lean4 -o "$tmp/CallbackPaths.olean" formal/CallbackPaths.lean | tee "$tmp/path-audit"
-[[ $(grep -c "^'CallbackPaths\." "$tmp/path-audit") == 3 ]]
+require_nonempty_file "$tmp/path-audit" "empty Lean report for CallbackPaths"
+reports=$(count_matches "^'CallbackPaths\." "$tmp/path-audit")
+[[ $reports -eq 3 ]] || gate_fail "expected 3 CallbackPaths axiom reports, got $reports"
 if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/path-audit";then exit 1;fi
 printf 'import CallbackPaths\n#eval CallbackPaths.rows\n' >"$tmp/paths.lean"
 lean4 "$tmp/paths.lean" >"$tmp/paths"
@@ -552,7 +568,9 @@ test_client true 12879
 echo "CALLBACK_DISPATCH_OK executed=$passed rejected=$rejected"
 
 lean4 -o "$tmp/CallbackLocals.olean" formal/CallbackLocals.lean | tee "$tmp/local-audit"
-[[ $(grep -c "^'CallbackLocals\." "$tmp/local-audit") == 4 ]]
+require_nonempty_file "$tmp/local-audit" "empty Lean report for CallbackLocals"
+reports=$(count_matches "^'CallbackLocals\." "$tmp/local-audit")
+[[ $reports -eq 4 ]] || gate_fail "expected 4 CallbackLocals axiom reports, got $reports"
 if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/local-audit";then exit 1;fi
 printf 'import CallbackLocals\n#eval CallbackLocals.rows\n' >"$tmp/locals.lean"
 lean4 "$tmp/locals.lean" >"$tmp/locals"
@@ -583,7 +601,9 @@ local_body 'let z = y+1 if x > 0 { f(z,2) } else { f(1,2) }' false
 echo "CALLBACK_LOCALS_OK executed=$passed rejected=$rejected"
 
 lean4 -o "$tmp/CallbackTuples.olean" formal/CallbackTuples.lean | tee "$tmp/tuple-audit"
-[[ $(grep -c "^'CallbackTuples\." "$tmp/tuple-audit") == 5 ]]
+require_nonempty_file "$tmp/tuple-audit" "empty Lean report for CallbackTuples"
+reports=$(count_matches "^'CallbackTuples\." "$tmp/tuple-audit")
+[[ $reports -eq 5 ]] || gate_fail "expected 5 CallbackTuples axiom reports, got $reports"
 if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/tuple-audit";then exit 1;fi
 printf 'import CallbackTuples\n#eval CallbackTuples.rows\n' >"$tmp/tuples.lean"
 lean4 "$tmp/tuples.lean" >"$tmp/tuples"
@@ -629,7 +649,9 @@ tuple_body 'let (a,b) = (x,y) f(a,b)+f(a,b)' false
 echo "CALLBACK_TUPLES_OK executed=$passed rejected=$rejected"
 
 lean4 -o "$tmp/CallbackRecords.olean" formal/CallbackRecords.lean | tee "$tmp/record-audit"
-[[ $(grep -c "^'CallbackRecords\." "$tmp/record-audit") == 4 ]]
+require_nonempty_file "$tmp/record-audit" "empty Lean report for CallbackRecords"
+reports=$(count_matches "^'CallbackRecords\." "$tmp/record-audit")
+[[ $reports -eq 4 ]] || gate_fail "expected 4 CallbackRecords axiom reports, got $reports"
 if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/record-audit";then exit 1;fi
 printf 'import CallbackRecords\n#eval CallbackRecords.rows\n' >"$tmp/records.lean"
 lean4 "$tmp/records.lean" >"$tmp/records"
@@ -673,7 +695,9 @@ test_client true 128
 echo "CALLBACK_RECORDS_OK executed=$passed rejected=$rejected"
 
 lean4 -o "$tmp/CallbackMatch.olean" formal/CallbackMatch.lean | tee "$tmp/match-audit"
-[[ $(grep -c "^'CallbackMatch\." "$tmp/match-audit") == 7 ]]
+require_nonempty_file "$tmp/match-audit" "empty Lean report for CallbackMatch"
+reports=$(count_matches "^'CallbackMatch\." "$tmp/match-audit")
+[[ $reports -eq 7 ]] || gate_fail "expected 7 CallbackMatch axiom reports, got $reports"
 if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/match-audit";then exit 1;fi
 printf 'import CallbackMatch\n#eval CallbackMatch.rows\n' >"$tmp/match.lean"
 lean4 "$tmp/match.lean" >"$tmp/matches"
@@ -714,7 +738,9 @@ match_body 'match (x,y) { (n,n) => f(n,1) }' 3 false
 echo "CALLBACK_MATCH_OK executed=$passed rejected=$rejected"
 
 lean4 -o "$tmp/CallbackSums.olean" formal/CallbackSums.lean | tee "$tmp/sum-audit"
-[[ $(grep -c "^'CallbackSums\." "$tmp/sum-audit") == 6 ]]
+require_nonempty_file "$tmp/sum-audit" "empty Lean report for CallbackSums"
+reports=$(count_matches "^'CallbackSums\." "$tmp/sum-audit")
+[[ $reports -eq 6 ]] || gate_fail "expected 6 CallbackSums axiom reports, got $reports"
 if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/sum-audit";then exit 1;fi
 printf 'import CallbackSums\n#eval CallbackSums.rows\n' >"$tmp/sums.lean"
 lean4 "$tmp/sums.lean" >"$tmp/sums"
