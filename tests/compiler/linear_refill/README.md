@@ -228,8 +228,8 @@ print_int(relay(callback, 3, 7))
 The result is 79. The checker resolves the initializer before binding
 the new name. A bare reference to a verified declaration or another
 immutable alias carries the forwarding guarantee. An explicit compatible
-function type annotation is permitted. A function parameter, variable
-or computed choice of callees cannot supply the guarantee. The checker
+function type annotation is permitted. A function parameter or mutable variable cannot supply the guarantee.
+Conditional initializers follow the rule below. The checker
 uses the nearest lexical binding and verifies captured observations after
 checking the remaining arguments. Reusing a transferred callback or
 moving the field it observes fails with E039.
@@ -251,6 +251,48 @@ through its lexical binding. The Lean model does not verify the parser,
 the actual scope stack or generated machine code. The alias gate above
 compares 24 generated programs with Lean and checks 13 additional cases
 including typed aliases, shadowing, reassignment and field transfers.
+
+## Choosing between forwarders
+
+[calleechoice.sio](calleechoice.sio) selects a function before giving
+it a closure that consumes evidence.
+
+```sio
+let via = other
+let relay = if flag { forward } else { via }
+let cb = |i:i64| -> i64 { consume(e) + i }
+relay(cb, 7)
+```
+
+The two destinations can have different identities. Each must satisfy
+the single-call contract. The AST walk collects all identifier results of
+nested `if`, `match` and single-expression blocks. The checker resolves
+every name before binding the destination. IR lowering checks each
+target in its own lexical context. A branch that calls the callback twice
+invalidates the choice even if the program supplies a constant condition.
+For a callback with a linear capture, a missing guarantee gives E009.
+
+Match patterns are limited here to literal and wildcard patterns, because
+a pattern binding can hide an outer name. A block with declarations of
+its own also needs separate scope analysis. This rule concerns immutable
+initializers. It does not certify arbitrary function-valued expressions.
+
+[LinearCalleeChoice.lean](../../../formal/LinearCalleeChoice.lean)
+proves that every selected target of a certified nonempty list satisfies
+the contract, including after a sequence of copies and writes in the
+abstract environment. Correct target collection and name resolution are
+assumptions. The alias gate compares all 25 ordered pairs of five sources
+in both forms, then checks nesting, shadowing, callback reuse and effects.
+
+[matchticket.sio](matchticket.sio) consumes one linear selector and a
+separate captured ticket. Its trace is `842` (selector 8, sample 42).
+The variance walk reuses the value walk's saved decision for supported
+matches in the same function. The first 4096 registers occupy the inline
+table and later entries go to a linked list. The gate tests 4200 entries
+and slot reuse. Inline variance expansion without a recorded value
+decision retains its existing fallback. The
+[numerical regression](../../run-pass/match_expr_subject_evaluated_once.sio)
+checks the call count, selected values and both variances.
 
 ## Observations captured by a closure
 
@@ -538,9 +580,9 @@ forwarding and arity for arbitrary lists. The finite comparisons check the
 AST recognizer, both IR scans and the decision for a captured owner.
 
 Both language commands require a rebuilt compiler to validate the revision.
-Each executes 76 valid programs (native or AArch64 under QEMU)
+Each executes 78 valid programs (native or AArch64 under QEMU)
 and requires the expected diagnostic (E002, E003, E008, E009, E038, E039, E040, E047, E268 or E280) and no
-executable for 94 negative programs. The consuming guard requires E039 and
+executable for 95 negative programs. The consuming guard requires E039 and
 may also leave a strict slot unconsumed (E040). The gate reports all cases.
 
 [replisolated.sio](replisolated.sio) requires only E002 for assigning a

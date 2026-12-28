@@ -148,3 +148,80 @@ SIO
 test_client true 10
 [[ $passed == 12 && $rejected == 25 ]]
 echo "CALLEE_ALIAS_OK executed=$passed rejected=$rejected"
+
+# A choice may retain a common contract even when its targets differ.
+lean4 -o "$tmp/LinearCalleeChoice.olean" formal/LinearCalleeChoice.lean | tee "$tmp/choice-audit"
+[[ $(grep -c "^'LinearCalleeAlias\." "$tmp/choice-audit") == 5 ]]
+if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/choice-audit";then exit 1;fi
+printf 'import LinearCalleeChoice\n#eval LinearCalleeAlias.choiceRows\n' >"$tmp/choice.lean"
+lean4 "$tmp/choice.lean" >"$tmp/choice-rows"
+src=tests/compiler/linear_refill/calleechoice.sio
+passed=0
+rejected=0
+targets=(forward other via twice flexible)
+choice() {
+    sed -e '/^fn choose/i fn twice(f: fn(i64) -> i64, x:i64) -> i64 { f(x)+f(x) }' \
+        -e '/let via/a\    var flexible = forward' \
+        -e "s/if flag { forward } else { via }/$1/" "$src" >"$client"
+}
+choice_check() {
+    if [[ $1 == true ]];then test_client true 4920;else test_client false;fi
+}
+while read -r i j expected;do
+    choice "if flag { ${targets[i]} } else { ${targets[j]} }"
+    choice_check "$expected"
+    choice "match flag { true => ${targets[i]}, false => ${targets[j]} }"
+    choice_check "$expected"
+done <"$tmp/choice-rows"
+[[ $passed == 18 && $rejected == 32 ]]
+echo "CALLEE_CHOICE_ROWS_OK executed=$passed rejected=$rejected"
+choice 'if flag { match flag { true => via, false => other } } else { forward }'
+choice_check true
+choice 'if flag { match flag { true => via, false => twice } } else { forward }'
+choice_check false
+choice 'if flag { let forward = twice \n forward } else { other }'
+choice_check false
+choice 'if flag { other } else { forward }'
+sed -i '/let cb/a\    let result = relay(cb, 7)
+s/^    relay(cb, 7)$/    result + cb(1)/' "$client"
+test_client false E039
+choice 'match flag { hidden => forward }'
+choice_check false
+for expr in 'if trace_flag(flag) { forward } else { via }' \
+            'match trace_flag(flag) { true => forward, false => via }';do
+    choice "$expr"
+    sed -i -e '/^fn choose/i fn trace_flag(flag:bool) -> bool with IO { print_int(8) flag }' \
+        -e 's/choose(flag:bool, e:Evidence) -> i64 {/choose(flag:bool, e:Evidence) -> i64 with IO {/' "$client"
+    test_client true 849820
+done
+[[ $passed == 21 && $rejected == 36 ]]
+echo "CALLEE_CHOICE_OK executed=$passed rejected=$rejected"
+
+# Exercise the real decision-register table past the inline storage limit.
+# A newer record for the same key must beat a hit in the inline array.
+{
+    sed -n '/^var IFC_KEY:/,/^fn ifc_expr_key(/{ /^fn ifc_expr_key(/!p; }
+            /^fn ifc_note(/,/^}/p
+            /^fn ifc_find(/,/^}/p' self-hosted/ir/lower.sio
+    cat <<'SIO'
+fn main() -> i64 with IO, Mut, Panic, Div, Alloc {
+    var i: i64 = 1
+    while i <= 4200 {
+        ifc_note(i,i+10)
+        i = i+1
+    }
+    if ifc_find(1) != 11 || ifc_find(4096) != 4106 { return 1 }
+    if ifc_find(4097) != 4107 || ifc_find(4200) != 4210 { return 2 }
+    ifc_note(1,99)
+    if ifc_find(1) != 99 || ifc_find(0) != -1 { return 3 }
+    IFC_N = 0
+    IFC_SPILL = None
+    IFC_EPOCH = IFC_EPOCH + 1
+    if ifc_find(1) != -1 || ifc_find(4097) != -1 { return 4 }
+    print_int(4200)
+    0
+}
+SIO
+} >"$client"
+test_client true 4200
+echo 'DECISION_REGISTERS_OK entries=4200'

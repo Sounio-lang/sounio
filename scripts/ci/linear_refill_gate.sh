@@ -247,6 +247,10 @@ case ${1:-} in
     accept "$dir/forward.sio" 49
     accept "$dir/forwardchain.sio" 79
     accept "$dir/calleealias.sio" 79
+    accept "$dir/calleechoice.sio" 4920
+    accept "$dir/matchticket.sio" 842
+    sed '/print_int(via/a\    print_int(read(selector))' "$dir/matchticket.sio" >"$tmp/replayticket.sio"
+    reject "$tmp/replayticket.sio" E039
     accept "$dir/forwardfield.sio" 77
     sed "s/relay(f,b.control) + take_pair(b.group)/relay(f,b.group.left) + take(b.control) + take(b.group.right)/" "$dir/forwardfield.sio" >"$tmp/stalefield.sio"
     reject "$tmp/stalefield.sio" E039
@@ -311,7 +315,7 @@ case ${1:-} in
         reject "$dir/$kind.sio" E039
     done
     echo "linear refill cases=$cases failures=$failures target=$arch positive=$positives negative=$negatives"
-    [[ $cases == 170 && $positives == 76 && $negatives == 94 && $failures == 0 ]]
+    [[ $cases == 173 && $positives == 78 && $negatives == 95 && $failures == 0 ]]
     echo LINEAR_REFILL_LANGUAGE_OK
     ;;
 *) exit 2 ;;
