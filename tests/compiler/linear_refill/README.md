@@ -102,8 +102,23 @@ A borrowed structure field or pattern binding with an affine or strict
 payload is a shared view. Passing that view to a consuming function reports
 E009. The owner retains the obligation. Compare [readenum.sio](readenum.sio)
 with [refenum.sio](refenum.sio). Coverage of borrowed Option and Result
-uses the underlying sum type. These checks do not model reference lifetimes
+uses the underlying sum type.
+
+An Option slot holds zero for None or a handle to a payload cell for Some.
+When matching a reference parameter, the compiler reads the slot before
+testing the tag. [readoptzero.sio](readoptzero.sio) distinguishes Some(42),
+Some(0) and None by printing 42099. [readoption.sio](readoption.sio) checks
+that the observed structure and the subsequently consumed owner both have
+serial 42. These checks do not model reference lifetimes
 or establish the absence of aliasing through raw pointers.
+
+For a direct borrow in an unguarded match whose arms only project scalar
+values or return literals, the temporary loan ends after a successful
+match. [matchloan.sio](matchloan.sio) takes an exclusive loan after a
+shared one. [matchalias.sio](matchalias.sio) keeps a separate loan active
+and [matchescape.sio](matchescape.sio) returns a reference. Both require
+E038. Guards, calls, blocks and aggregate results retain conservative
+loan tracking.
 
 The same rule applies to tuple slots. For `p: &(Evidence, i64)`,
 [readtuple.sio](readtuple.sio) observes `p.0.serial` and
@@ -132,7 +147,9 @@ against the origin of its template.
 
 A reference returned from the call retains the receiver loan. A direct
 explicit borrow such as `(&e).inspect()` releases its temporary loan after
-a scalar observation. Calling an observing method on a strict temporary
+a scalar observation. Method lookup uses the underlying structure name
+for both [shared](methodborrow.sio) and [exclusive](methodmutborrow.sio)
+explicit borrows. Both programs print 4242. Calling an observing method on a strict temporary
 would discard it. [methodtemp.sio](methodtemp.sio) requires E040, while
 [methodchain.sio](methodchain.sio) transfers that temporary to a consuming
 method. [methodalias.sio](methodalias.sio) requires E038 because the receiver
@@ -454,12 +471,26 @@ forwarding and arity for arbitrary lists. The finite comparisons check the
 AST recognizer, both IR scans and the decision for a captured owner.
 
 Both language commands require a rebuilt compiler to validate the revision.
-Each executes 68 valid programs (native or AArch64 under QEMU)
+Each executes 73 valid programs (native or AArch64 under QEMU)
 and requires the expected diagnostic (E002, E003, E008, E009, E038, E039, E040, E047, E268 or E280) and no
-executable for 90 negative programs. The consuming guard requires E039 and
+executable for 93 negative programs. The consuming guard requires E039 and
 may also leave a strict slot unconsumed (E040). The gate reports all cases.
 
-At eb7058dde5 the stock compiler produced the following baseline.
+[replisolated.sio](replisolated.sio) requires only E002 for assigning a
+consuming closure to a reusable callback. [repllinear.sio](repllinear.sio)
+requires both E002 and E039. The rejected assignment leaves the original
+callback in place and the program consumes its owner before calling it.
+
+The Lean theorem `borrowed_option_exact` characterizes a read through a
+slot for arbitrary memory and payloads. `borrowed_option_frame` permits
+updates to memory that preserve the slot and its live cell. The kernel
+regenerates [65 oracle rows](optionrows.expected) for None and Some(0)
+through Some(63). [optionrows.sio](optionrows.sio) compares four ways of
+reading those values, using shared and exclusive parameters and explicit
+borrows. This models valid cell contents. It assumes the slot is readable
+and does not prove allocation safety or lifetime inference.
+
+The original 158 cases produced this baseline at eb7058dde5.
 
 | Target | Passed | Valid rejected | Wrong output | Invalid accepted | Wrong rejection |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -482,5 +513,26 @@ both printed serial 10 twice. Both accepted all twelve invalid observation cases
 [cbargs.sio](cbargs.sio) and [cbforward.sio](cbforward.sio) printed 84
 on x86-64. The published compiler printed 424344 for both cbloop and
 cblocal. Only the second program creates a fresh closure per iteration.
-Acceptance requires all 158 cases per target
-on the rebuilt compiler.
+
+## Rebuilt compiler results
+
+At 802fa0978d both targets passed 155 of the original 158 cases.
+The borrowed Option printed 042, the explicit receiver reached a missing
+method body and the assignment control reported the additional E039.
+At ecf534e079 both targets passed the expanded set of 161 cases.
+A separate check then exposed a problem with an explicit borrow directly
+in the match subject. [readoptinline.sio](readoptinline.sio) exercises both
+shared and exclusive borrows and expects 42994299.
+
+At fdba2f2daf the [artifact-only build](https://github.com/Sounio-lang/sounio/actions/runs/52217428665)
+produced a stage 1 Madaros executable with SHA-256
+`d21e3a42ada7e588c951deb07472f0adf5bc9c81cd98d959ca4c17a7937edad9`.
+The resolver used this ELF for all 166 cases on each target. All 73
+valid programs produced their expected output and all 93 invalid
+programs failed with the required diagnostics and no executable on
+each target. The kernel gate checked 55 Lean axiom reports and compared
+the four reads on the same mutable slot in every oracle row. The
+closure environment gate passed all twelve native fixtures.
+
+The stage 1 results do not establish the Gen2 fixed point. The merge
+gate requires a separate Slurm receipt for the exact compiler inputs.
