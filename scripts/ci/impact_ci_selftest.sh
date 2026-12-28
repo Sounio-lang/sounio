@@ -84,6 +84,7 @@ expect "$(classify_pr formal/LinearForwardScope.lean)" compiler true
 expect "$(classify_pr formal/LinearForwardUpdate.lean)" compiler true
 expect "$(classify_pr formal/LinearReborrow.lean)" compiler true
 expect "$(classify_pr formal/LinearForwardOrigin.lean)" compiler true
+expect "$(classify_pr formal/BorrowSlots.lean)" compiler true
 expect "$(classify_pr scripts/ci/filtration_prefix_gate.sh)" compiler true
 expect "$(classify_pr scripts/ci/filtration_prefix_gate.sh)" lean true
 expect "$(classify_pr scripts/ci/temporal_precision_gate.sh)" compiler true
