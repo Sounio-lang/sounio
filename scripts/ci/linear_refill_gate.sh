@@ -40,7 +40,7 @@ case ${1:-} in
     [[ $(wc -l <"$tmp/table") == 2660 ]]
     # Compile the borrow module and the parser/checker name helpers verbatim.
     {
-        sed -n '/^pub struct Name {/,/^}/p; /^pub fn name_eq_lit(/,/^}/p; /^pub fn name_eq(/,/^}/p; /^pub fn empty_name(/,/^}/p; /^pub fn make_name(/,/^}/p; /^pub fn ast_tuple_index(/,/^}/p' self-hosted/parser/ast.sio
+        sed -n '/^pub struct Name {/,/^}/p; /^pub fn name_eq_lit(/,/^}/p; /^pub fn name_eq(/,/^}/p; /^pub fn empty_name(/,/^}/p; /^pub fn make_name(/,/^}/p; /^pub fn ast_tuple_index(/,/^}/p' self-hosted/parser/ast.sio self-hosted/parser/projections.sio
         sed -n '/^fn tplet_index_name(/,/^}/p; /^fn tplet_temp_name(/,/^}/p' self-hosted/parser/stmts.sio
         sed -n '/^fn checker_name_is_destructure_temp(/,/^}/p; /^fn checker_product_field_matches(/,/^}/p' self-hosted/check/check.sio
         sed '/^use parser::ast/d' self-hosted/check/borrow.sio
@@ -60,7 +60,7 @@ case ${1:-} in
     {
         sed -n '/^pub struct Span {/,/^}/p' self-hosted/lexer/span.sio
         awk '/^pub (struct|enum) / { printing=1 } printing { print } /^}|^pub struct NodeId / { printing=0 }' self-hosted/parser/ast.sio
-        sed -n '/^pub fn empty_path(/,/^}/p; /^pub fn name_eq_lit(/,/^}/p; /^pub fn name_eq(/,/^}/p; /^pub fn empty_name(/,/^}/p; /^pub fn make_name(/,/^}/p; /^pub fn ast_tuple_index(/,/^}/p' self-hosted/parser/ast.sio
+        sed -n '/^pub fn empty_path(/,/^}/p; /^pub fn name_eq_lit(/,/^}/p; /^pub fn name_eq(/,/^}/p; /^pub fn empty_name(/,/^}/p; /^pub fn make_name(/,/^}/p; /^pub fn ast_tuple_index(/,/^}/p' self-hosted/parser/ast.sio self-hosted/parser/projections.sio
         sed -n '/^pub fn mk_expr(/,/^}/p' self-hosted/parser/parser.sio
         sed -n '/^fn empty_pattern(/,/^}/p' self-hosted/parser/patterns.sio
         sed -n '/^var TPLET_PENDING:/,/^impl Parser {/ { /^impl Parser {/!p; }' self-hosted/parser/stmts.sio
@@ -79,7 +79,7 @@ case ${1:-} in
         sed -n -E '/^fn (lower_opt_payload_struct_base|lower_resolve_result_kind|lower_struct_layout_index_of|lower_pack_result_kinds|lower_unpack_result_kind)\(/ { p; /}$/! { :next; n; p; /^}/!b next; } }' self-hosted/ir/lower.sio
         sed -n -E '/^pub var GLOBAL_CONST_NAME_(HASHES|COUNT):/p; /^pub fn (ast_name_hash|ast_is_global_const_name)\(/,/^}/p' self-hosted/parser/ast.sio
         sed -n -E '/^fn (checker_standard_sum_missing|checker_copy_string_list_to_name|checker_copy_string_list_tail_to_name)\(/,/^}/p' self-hosted/check/check.sio
-        sed -n '/^pub fn ast_forwards_callback_once(/,/^}/p; /^pub fn ast_callback_arguments(/,/^}/p' self-hosted/parser/ast.sio
+        sed -n '/^pub fn ast_forwards_callback_once(/,/^}/p; /^pub fn ast_callback_arguments(/,/^}/p' self-hosted/parser/projections.sio
         sed -n -E '/^var LOWER_HOF_TRANSPARENT_/p; /^fn (fo_name_hash|lower_hof_transparent_known|lower_hof_transparent_note|lower_fn_def_is_transparent_hof_ast|captured_fn_is_transparent_hof)\(/,/^}/p' self-hosted/ir/lower.sio
         sed -n -E '/^(pub )?fn (compat_invariant_name_prefix|compat_invariant_rank|compat_invariant_same_frame|int_width_family|int_widths_compatible|compat_epsilon_subsumes|types_compatible|types_compatible_inner|tuple_types_compatible|is_error_or_unknown)\(/,/^}/p' self-hosted/check/compat.sio
         sed -n -E '/^pub fn (is_seq_type|wide_float_format_identity_compatible)\(/,/^}/p' self-hosted/check/types.sio
