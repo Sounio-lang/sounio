@@ -486,3 +486,67 @@ for perm in 123 132 213 231 312 321;do
 done
 [[ $passed == 10 && $rejected == 3 ]]
 echo "FORWARD_ORDER_OK executed=$passed rejected=$rejected"
+
+# Calling exactly once does not imply the body can be skipped.
+lean4 -o "$tmp/CallbackPaths.olean" formal/CallbackPaths.lean | tee "$tmp/path-audit"
+[[ $(grep -c "^'CallbackPaths\." "$tmp/path-audit") == 3 ]]
+if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/path-audit";then exit 1;fi
+printf 'import CallbackPaths\n#eval CallbackPaths.rows\n' >"$tmp/paths.lean"
+lean4 "$tmp/paths.lean" >"$tmp/paths"
+[[ $(wc -l <"$tmp/paths") == 18 ]]
+passed=0
+rejected=0
+yes=('x' 'f(x+1)+2' 'f(f(x))')
+no=('x' 'f(x*2)-1' 'f(f(x))')
+while read -r a b flag expected;do
+    cat >"$client" <<SIO
+linear struct Evidence { serial: i64 }
+fn consume(e:Evidence) -> i64 { e.serial }
+fn apply(f:fn(i64) -> i64, flag:bool, x:i64) -> i64 {
+    if flag { ${yes[a]} } else { ${no[b]} }
+}
+fn main() -> i64 with IO, Mut {
+    let e = Evidence { serial: 42 }
+    let cb = |x:i64| -> i64 { consume(e) + x }
+    print_int(apply(cb,$flag,7))
+    0
+}
+SIO
+    if [[ $expected == false ]];then test_client false
+    elif [[ $flag == true ]];then test_client true 52
+    else test_client true 55
+    fi
+done <"$tmp/paths"
+src=tests/compiler/linear_refill/forwardtransform.sio
+sed '/print_int(invoke/a\    print_int(f(3,7))' "$src" >"$client"
+test_client false E039
+sed 's/f(y+1,x\*2)/f(y+1,y*2)/' "$src" >"$client"
+test_client false
+sed 's/f(y+1,x\*2)/let g = f let z = x return g(y+1,z*2) + 1/' "$src" >"$client"
+test_client true 129
+sed 's/print_int(invoke/let relay = invoke\n    print_int(relay/' "$src" >"$client"
+test_client true 128
+sed '/    let f =/d;s/invoke(f, 3/invoke(|a:i64, b:i64| -> i64 { consume(e) + a * 10 + b }, 3/' "$src" >"$client"
+test_client true 128
+[[ $passed == 5 && $rejected == 18 ]]
+echo "CALLBACK_PATHS_OK executed=$passed rejected=$rejected"
+for op in '&&' '||';do
+    cat >"$client" <<SIO
+linear struct Evidence { serial:i64 }
+fn consume(e:Evidence) -> bool { e.serial > 0 }
+fn invoke(f:fn() -> bool, flag:bool) -> bool { flag $op f() }
+fn main() -> i64 with IO, Mut {
+    let e = Evidence { serial:42 }
+    let cb = || -> bool { consume(e) }
+    if invoke(cb,true) { print_int(1) }
+    0
+}
+SIO
+    test_client false
+done
+[[ $rejected == 20 ]]
+echo "CALLBACK_SHORT_CIRCUIT_OK rejected=2"
+cp tests/compiler/linear_refill/forwardmixed.sio "$client"
+test_client true 12879
+[[ $passed == 6 && $rejected == 20 ]]
+echo "CALLBACK_DISPATCH_OK executed=$passed rejected=$rejected"

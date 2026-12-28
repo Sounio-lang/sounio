@@ -182,9 +182,9 @@ and subsequent lifetime inference remain outside this check.
 [fnarg.sio](fnarg.sio) transfers the argument to a function pointer.
 [fnargreuse.sio](fnargreuse.sio) attempts a second transfer and requires
 E039. A separate obligation arises when the *function itself* owns evidence.
-The signature stores a fact inferred from the declaration body. A first
-parameter of function type is forwarded once when the final expression
-calls that parameter with each remaining parameter exactly once. The prefix
+The signature stores a fact inferred from the declaration body. The
+first parameter must be a callback. Every normal path must invoke it
+once and use each remaining parameter exactly once. The prefix
 may rename the callback or its arguments through unannotated immutable
 bindings of bare identifiers. An
 explicit return is allowed. This includes [once.sio](once.sio) with no
@@ -245,9 +245,42 @@ gate extracts the production order registry and register placement
 helpers and checks both orders including explicit return. The correspondence
 between AST names and Lean identifiers is tested on these examples.
 
-This rule is conservative. It does not infer a once-only contract for
-transformed or labelled arguments, conditional calls, or arbitrary
-escaping closure environments. An indirect callee cannot borrow the
+### One invocation with a computed argument or result
+
+```sio
+fn invoke(f: fn(i64,i64) -> i64, x:i64, y:i64) -> i64 {
+    f(y + 1, x * 2)
+}
+```
+
+With the same capture and inputs, [forwardtransform.sio](forwardtransform.sio)
+prints 128. The checker proves one invocation using
+`ast_invokes_callback_once`. The stricter `ast_forwards_callback_once`
+predicate fails, so the ordinary call executes the arithmetic.
+[forwardmixed.sio](forwardmixed.sio) chooses between this wrapper and
+an identity forwarder at runtime. Its two calls print 128 and 79.
+
+The checker counts each live name separately. It also counts all
+identifier leaves to exclude free names and stale aliases. Only a
+direct invocation may mention the callback. Sequential subexpressions
+add their counts. An `if` requires equal counts in both branches and
+includes the guard once, as in [forwardbranch.sio](forwardbranch.sio).
+The right operand of a short circuit may be skipped, so its count must
+be zero. The supported expressions include numeric and Boolean literals,
+strict binary operators, negation, single-expression blocks, an explicit
+outer return and immutable renamings. Labelled calls, arbitrary callees,
+loops in the wrapper and escaping callbacks have no such proof.
+
+[CallbackPaths.lean](../../../formal/CallbackPaths.lean) proves agreement
+between the abstract count and each normal path, exact use for count
+one, and refusal when two paths disagree. These theorems assume correct
+leaf counts. They do not prove AST extraction, termination, exception
+safety or execution of the emitted machine code. The alias gate tests
+18 combinations of branch counts and Boolean inputs plus eight controls.
+The kernel gate separately verifies that a computed result qualifies
+for a one-call contract and fails both transparency checks.
+
+An indirect callee cannot borrow the
 forwarding proof of a previous function held in a mutable variable.
 The name comparison alone does not establish cross-module declaration identity.
 
