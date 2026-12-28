@@ -255,7 +255,7 @@ fn invoke(f: fn(i64,i64) -> i64, x:i64, y:i64) -> i64 {
 
 With the same capture and inputs, [forwardtransform.sio](forwardtransform.sio)
 prints 128. The checker proves one invocation using
-`ast_invokes_callback_once`. The stricter `ast_forwards_callback_once`
+`checker_invokes_callback_once`. The stricter `ast_forwards_callback_once`
 predicate fails, so the ordinary call executes the arithmetic.
 [forwardmixed.sio](forwardmixed.sio) chooses between this wrapper and
 an identity forwarder at runtime. Its two calls print 128 and 79.
