@@ -107,6 +107,8 @@ expect "$(classify_pr formal/SampleWindow.lean)" compiler true
 expect "$(classify_pr formal/SampleConsumption.lean)" compiler true
 expect "$(classify_pr formal/AcquisitionIdentity.lean)" compiler true
 expect "$(classify_pr formal/AcquisitionDirectory.lean)" compiler true
+expect "$(classify_pr scripts/ci/evidence_clock_gate.sh)" compiler true
+expect "$(classify_pr formal/EvidenceClock.lean)" compiler true
 expect "$(classify_pr scripts/ci/filtration_prefix_gate.sh)" compiler true
 expect "$(classify_pr scripts/ci/filtration_prefix_gate.sh)" lean true
 expect "$(classify_pr scripts/ci/temporal_precision_gate.sh)" compiler true
