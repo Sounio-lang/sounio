@@ -14379,6 +14379,72 @@ fn evidence_clock_slot(lo: &! Lowerer, name: Name) -> i64 with Mut, Panic, Div, 
     slot.param_count
 }
 
+// Keep the ordered ticks in one private Linux mapping. No pointer into
+// the mapping escapes. A moving mremap is safe between sequential reads.
+fn clock_mapping(lo: &! Lowerer, grow: bool, base: i64, old_bytes: i64, size: i64, zero: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
+    let number = if grow { if LOWER_ARM64_LINUX { 216 } else { 25 } }
+        else { if LOWER_ARM64_LINUX { 222 } else { 9 } }
+    let nr = lowerer_emit_i64_const_mut(lo,number)
+    let third = if grow { size } else { lowerer_emit_i64_const_mut(lo,3) } // PROT_READ | PROT_WRITE
+    let flags = lowerer_emit_i64_const_mut(lo,if grow { 1 } else { 34 }) // MAYMOVE or PRIVATE | ANONYMOUS
+    let fd = if grow { zero } else { lowerer_emit_i64_const_mut(lo,0-1) }
+    var args: Option<Box<IrRegList>> = None
+    args = ir_reg_list_prepend(zero,args)
+    args = ir_reg_list_prepend(fd,args)
+    args = ir_reg_list_prepend(flags,args)
+    args = ir_reg_list_prepend(third,args)
+    args = ir_reg_list_prepend(if grow { old_bytes } else { size },args)
+    args = ir_reg_list_prepend(if grow { base } else { zero },args)
+    args = ir_reg_list_prepend(nr,args)
+    let id = lowerer_find_or_add_fn_id_mut(lo,make_name("syscall6"))
+    let dst = lowerer_fresh_reg_mut(lo)
+    lowerer_emit_mut(lo,ir_call(dst,id,make_name("syscall6"),args,7))
+    dst
+}
+
+// prior is the zero-based insertion index. Advance the stream only
+// after the write. A failed mapping leaves the old prefix untouched.
+fn clock_append(lo: &! Lowerer, prior: i64, tick: i64, result: i64, done: i64, zero: i64) with Mut, Panic, Div, Alloc, IO {
+    let history = make_name("__sounio.clock.history")
+    let capacity = make_name("__sounio.clock.capacity")
+    let addr_slot = evidence_clock_slot(lo,history)
+    let cap_slot = evidence_clock_slot(lo,capacity)
+    let ptr = lowerer_fresh_reg_mut(lo)
+    let cap = lowerer_fresh_reg_mut(lo)
+    lowerer_emit_mut(lo,ir_load_global(ptr,addr_slot,history))
+    lowerer_emit_mut(lo,ir_load_global(cap,cap_slot,capacity))
+    let room = worker_binary(lo,prior,BinaryOp::OpLt,cap)
+    let write = lowerer_fresh_label_mut(lo)
+    lowerer_emit_mut(lo,ir_branch_true(room,write))
+    let exhausted = lowerer_emit_i64_const_mut(lo,0-23)
+    lowerer_emit_mut(lo,ir_copy(result,exhausted))
+    let max_old = lowerer_emit_i64_const_mut(lo,576460752303423487)
+    record_require(lo,cap,BinaryOp::OpLe,max_old,done)
+    let initial = lowerer_fresh_label_mut(lo)
+    let mapped = lowerer_fresh_label_mut(lo)
+    let empty = worker_binary(lo,cap,BinaryOp::OpEq,zero)
+    lowerer_emit_mut(lo,ir_branch_true(empty,initial))
+    let eight = lowerer_emit_i64_const_mut(lo,8)
+    let old_bytes = worker_binary(lo,cap,BinaryOp::OpMul,eight)
+    let size = worker_binary(lo,old_bytes,BinaryOp::OpAdd,old_bytes)
+    let grown = clock_mapping(lo,true,ptr,old_bytes,size,zero)
+    lowerer_emit_mut(lo,ir_copy(ptr,grown))
+    lowerer_emit_mut(lo,ir_binop(cap,cap,BinaryOp::OpAdd,cap))
+    lowerer_emit_mut(lo,ir_jump(mapped))
+    lowerer_emit_mut(lo,ir_label(initial))
+    let bytes = lowerer_emit_i64_const_mut(lo,4096)
+    let fresh = clock_mapping(lo,false,zero,zero,bytes,zero)
+    let entries = lowerer_emit_i64_const_mut(lo,512)
+    lowerer_emit_mut(lo,ir_copy(ptr,fresh))
+    lowerer_emit_mut(lo,ir_copy(cap,entries))
+    lowerer_emit_mut(lo,ir_label(mapped))
+    record_require(lo,ptr,BinaryOp::OpGt,zero,done)
+    lowerer_emit_mut(lo,ir_store_global_nonref_scalar(ptr,addr_slot,history))
+    lowerer_emit_mut(lo,ir_store_global_nonref_scalar(cap,cap_slot,capacity))
+    lowerer_emit_mut(lo,ir_label(write))
+    lowerer_emit_mut(lo,ir_index_set(ptr,prior,tick))
+}
+
 fn loop_check(lo: &! Lowerer, actual: i64, expected: i64, code: i64, result: i64, done: i64) with Mut, Panic, Div, IO {
     let error = lowerer_emit_i64_const_mut(lo,0-code)
     let mismatch = worker_binary(lo,actual,BinaryOp::OpNe,expected)
@@ -52037,6 +52103,7 @@ impl Lowerer {
         let rollback = lowerer_emit_i64_const_mut(&!lo,0-22)
         lowerer_emit_mut(&!lo,ir_copy(result,rollback))
         record_require(&!lo,tick,BinaryOp::OpGe,now,done)
+        clock_append(&!lo,prior,tick,result,done,zero)
         lowerer_emit_mut(&!lo,ir_copy(result,tick))
         lowerer_emit_mut(&!lo,ir_store_global_nonref_scalar(ordinal,order_off,order_name))
         lowerer_emit_mut(&!lo,ir_label(done))
@@ -52228,13 +52295,17 @@ impl Lowerer {
                     let relation = if replay { BinaryOp::OpLe } else { BinaryOp::OpEq }
                     record_require(&!lo,issued,relation,live_order,outside)
                     if replay {
-                        // A reference at the publication ordinal must reproduce
-                        // its tick. Earlier publications use the age window below.
-                        let historical = lowerer_fresh_label_mut(&!lo)
-                        let earlier = worker_binary(&!lo,issued,BinaryOp::OpLt,live_order)
-                        lowerer_emit_mut(&!lo,ir_branch_true(earlier,historical))
-                        record_require(&!lo,captured,BinaryOp::OpEq,reference_tick,outside)
-                        lowerer_emit_mut(&!lo,ir_label(historical))
+                        // 1 <= issued <= live_order before indexing. Check
+                        // against the local stream, including historical events.
+                        let history = make_name("__sounio.clock.history")
+                        let addr_slot = evidence_clock_slot(&!lo,history)
+                        let addr = lowerer_fresh_reg_mut(&!lo)
+                        lowerer_emit_mut(&!lo,ir_load_global(addr,addr_slot,history))
+                        let one_event = lowerer_emit_i64_const_mut(&!lo,1)
+                        let index = worker_binary(&!lo,issued,BinaryOp::OpSub,one_event)
+                        let observed = lowerer_fresh_reg_mut(&!lo)
+                        lowerer_emit_mut(&!lo,ir_index_get(observed,addr,index))
+                        record_require(&!lo,captured,BinaryOp::OpEq,observed,outside)
                     }
                 }
                 // Check the live tick after all argument effects and before
