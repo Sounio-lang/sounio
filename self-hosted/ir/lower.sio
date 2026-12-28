@@ -7,6 +7,7 @@ use ir::ir::*
 use ir::knight_ir::{KnightRuntimeIds, ir_ensure_knight_runtime}
 use check::noise_sets::{knight_release_has}
 use ir::numeric_payload::{ir_wide_compile_pool_reset, ir_wide_compile_pool_intern_low}
+use check::evidence_rules::*
 use check::specializer::{spec_dce_filter_with_global_marks, spec_dce_global_marks_ready, spec_item_module_lookup, spec_item_module_populated, spec_item_module_overflowed}
 use io::trace::*
 use io::env::{read_env}
@@ -10199,6 +10200,96 @@ fn lowerer_emit_mut(lo: &! Lowerer, instr: IrInstr) with Mut, Panic, Div, IO {
         (*lo).had_error = true
         lower_note_error(9093, (*current_func_box).name)
     }
+}
+
+// Emit only the selected model. Bounds precede arithmetic and every
+// denominator is checked before division. No witness escapes a failed guard.
+fn model_guard(lo: &! Lowerer, condition: i64, failed: i64) with Mut, Panic, Div, IO {
+    lowerer_emit_mut(lo,ir_branch_false(condition,failed))
+}
+
+fn model_magnitude(lo: &! Lowerer, x: i64, neg: i64, zero: i64) -> i64 with Mut, Panic, Div, IO {
+    let out = lowerer_fresh_reg_mut(lo)
+    let done = lowerer_fresh_label_mut(lo)
+    lowerer_emit_mut(lo,ir_copy(out,x))
+    lowerer_emit_mut(lo,ir_branch_false(neg,done))
+    let magnitude = worker_binary(lo,zero,BinaryOp::OpSub,x)
+    lowerer_emit_mut(lo,ir_copy(out,magnitude))
+    lowerer_emit_mut(lo,ir_label(done))
+    out
+}
+
+// Inputs pass domain checks. Each guarded operation preserves [-MAX,MAX],
+// so negation and division by a positive magnitude are always defined.
+fn model_check_step(lo: &! Lowerer, op: BinaryOp, x: i64, y: i64, zero: i64, outside: i64) with Mut, Panic, Div, IO {
+    if op != BinaryOp::OpMul && op != BinaryOp::OpAdd && op != BinaryOp::OpSub { return }
+    let done = lowerer_fresh_label_mut(lo)
+    let nx = worker_binary(lo,x,BinaryOp::OpLt,zero)
+    let ny = worker_binary(lo,y,BinaryOp::OpLt,zero)
+    if op == BinaryOp::OpMul {
+        let nonzero = worker_binary(lo,y,BinaryOp::OpNe,zero)
+        lowerer_emit_mut(lo,ir_branch_false(nonzero,done))
+    } else {
+        let grows = if op == BinaryOp::OpAdd { BinaryOp::OpEq } else { BinaryOp::OpNe }
+        let check = worker_binary(lo,nx,grows,ny)
+        lowerer_emit_mut(lo,ir_branch_false(check,done))
+    }
+    let ax = model_magnitude(lo,x,nx,zero)
+    let ay = model_magnitude(lo,y,ny,zero)
+    let top = lowerer_emit_i64_const_mut(lo,9223372036854775807)
+    let bound_op = if op == BinaryOp::OpMul { BinaryOp::OpDiv } else { BinaryOp::OpSub }
+    let bound = worker_binary(lo,top,bound_op,ay)
+    let within_bound = worker_binary(lo,ax,BinaryOp::OpLe,bound)
+    model_guard(lo,within_bound,outside)
+    lowerer_emit_mut(lo,ir_label(done))
+}
+fn model_result_reg(lo: &! Lowerer, shape: EvidenceShape, failed: i64, outside: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
+    var rule = shape.rule
+    let zero = lowerer_emit_i64_const_mut(lo,0)
+    var pad = shape.width
+    while pad < 4 {
+        rule.base[pad as usize] = zero
+        pad = pad+1
+    }
+    rule.base[4] = zero
+    rule.base[5] = lowerer_emit_i64_const_mut(lo,1)
+    rule.base[6] = lowerer_emit_i64_const_mut(lo,2)
+    rule.base[7] = lowerer_emit_i64_const_mut(lo,4)
+    rule.base[8] = lowerer_emit_i64_const_mut(lo,1000)
+    rule.base[9] = lowerer_emit_i64_const_mut(lo,shape.limit)
+    var cursor = rule.steps
+    while true {
+        match cursor {
+            Some(node) => {
+                let step = *node
+                cursor = step.next
+                if step.literal >= 0 {
+                    let literal = lowerer_emit_i64_const_mut(lo,step.literal)
+                    evidence_write(&!rule,step.dest,literal)
+                    continue
+                }
+                let x = evidence_word(&rule,step.left)
+                let y = evidence_word(&rule,step.right)
+                model_check_step(lo,step.op,x,y,zero,outside)
+                if step.op == BinaryOp::OpDiv || step.op == BinaryOp::OpRem {
+                    let nonzero = worker_binary(lo,y,BinaryOp::OpNe,zero)
+                    model_guard(lo,nonzero,failed)
+                }
+                let z = worker_binary(lo,x,step.op,y)
+                if step.op == BinaryOp::OpBitAnd || step.op == BinaryOp::OpBitXor {
+                    // AND and XOR can synthesize INT64_MIN. OR could
+                    // only do so if an operand were already INT64_MIN.
+                    let bottom = lowerer_emit_i64_const_mut(lo,0-9223372036854775807)
+                    let fits = worker_binary(lo,z,BinaryOp::OpGe,bottom)
+                    model_guard(lo,fits,outside)
+                }
+                if step.premise { model_guard(lo,z,if step.domain { outside } else { failed }) }
+                evidence_write(&!rule,step.dest,z)
+            }
+            None => break
+        }
+    }
+    evidence_word(&rule,shape.result)
 }
 
 // SIO-3020: const/unit emission for callers that already hold &!Lowerer.
@@ -50384,7 +50475,68 @@ impl Lowerer {
         (lo,data)
     }
 
+    fn lower_model_call(self, e: &Expr, op: i64) -> (Lowerer,i64) with Mut, Panic, Div, Alloc, IO {
+        var lo = self
+        if op != 298 && op != 307 {
+            let packet = lo.fo_lower_nth_arg_value(&(*e).args,0)
+            lo = packet.0
+            if op == 299 { return (lo,packet.1) }
+            if op == 295 {
+                let wire = ev_get(&!lo,packet.1,0)
+                let radix = lowerer_emit_i64_const_mut(&!lo,256)
+                let id = worker_binary(&!lo,wire,BinaryOp::OpDiv,radix)
+                return (lo,id)
+            }
+            let word = ev_get(&!lo,packet.1,1)
+            return (lo,word)
+        }
+        var tag: i64 = 0
+        var value: i64 = 0-1
+        if op == 298 {
+            let pair = spec_finite_evidence(e)
+            tag = pair.0
+            value = lowerer_emit_i64_const_mut(&!lo,pair.1)
+        } else {
+            var shape = evidence_shape(e)
+            tag = shape.tag
+            if tag == 0 { lo.error_count = lo.error_count+1 return (lo,0-1) }
+            var i: i64 = 0
+            while i < shape.width {
+                let input = lo.fo_lower_nth_arg_value(&(*e).args,i+2)
+                lo = input.0
+                shape.rule.base[i as usize] = input.1
+                i = i+1
+            }
+            let failed = lowerer_fresh_label_mut(&!lo)
+            let done = lowerer_fresh_label_mut(&!lo)
+            value = model_result_reg(&!lo,shape,failed,failed)
+            lowerer_emit_mut(&!lo,ir_jump(done))
+            lowerer_emit_mut(&!lo,ir_label(failed))
+            let zero = lowerer_emit_i64_const_mut(&!lo,0)
+            let stop = lo.emit_runtime_call1(make_name("assert"),zero)
+            lo = stop.0
+            lowerer_emit_mut(&!lo,ir_jump(failed))
+            lowerer_emit_mut(&!lo,ir_label(done))
+        }
+        if tag == 0 { lo.error_count = lo.error_count+1 return (lo,0-1) }
+        let wire = lowerer_emit_i64_const_mut(&!lo,tag)
+        let out = lowerer_fresh_reg_mut(&!lo)
+        lowerer_emit_mut(&!lo,ir_alloc_array(out,16,2))
+        ev_set(&!lo,out,0,wire)
+        ev_set(&!lo,out,1,value)
+        (lo,out)
+    }
+
     fn lower_call_expr_ref(self, e: &Expr) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
+        match (*e).left {
+            Some(f) => {
+                if (*f).kind == ExprKind::ExprIdent {
+                    let op = evidence_op((*f).name)
+                    if op != 0 { return self.lower_model_call(e,op) }
+                }
+            }
+            None => {}
+        }
         var lo = self
         match (*e).left {
             Some(pf) => {

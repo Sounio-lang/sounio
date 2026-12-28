@@ -15,6 +15,7 @@ use linker::ffi_library::{ffi_implicit_library, ffi_binding_find}
 use check::refinement::*
 use check::gradient_topology::{GTT_QUERY_SEEN}
 use check::types::*
+use check::evidence_rules::*
 use check::robust_precision::*
 use check::defs::*
 use check::owl_el::{el_ingest_ontology, el_decide_admissible, el_print_derivation, el_explain_enabled, el_derivation_lines, el_derivation_line, el_theory_count, el_theory_line}
@@ -3529,6 +3530,9 @@ fn invariant_framed_named_type(rank: i64, frame: Name, inner_ty: TypeEntry) -> T
 
 fn checker_lower_named_type_with_args_mut(c: *mut Checker, path: AstPath, type_args: Option<Box<TypeExprList> >, span: Span) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
     let name = checker_copy_string_list_to_name(path.segments)
+    if name_eq_lit(name,"FiniteEvidence") || name_eq_lit(name,"EvidencePayload") {
+        return checker_evidence_annotation(c,name_eq_lit(name,"EvidencePayload"),type_args,span)
+    }
     // Mirror the owned type-lowering spine: preserve the observation wrapper
     // and exactly one inner type, rather than falling through to bare TyNamed.
     if name_matches_str10(name, 85, 110, 111, 98, 115, 101, 114, 118, 101, 100) {
@@ -29632,7 +29636,116 @@ fn checker_check_decide_call_inplace(c: *mut Checker, e: Expr) -> bool with Mut,
     true
 }
 
+fn checker_evidence_annotation(c: *mut Checker, payload: bool, args: Option<Box<TypeExprList>>, span: Span) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
+    var cur = args
+    var k: i64 = 0
+    var pos: i64 = 0
+    let last = if payload { 3 } else { 1 }
+    while true {
+        match cur {
+            Some(a) => {
+                let arg = (*a).head
+                if arg.kind != TypeExprKind::TypeNamed || arg.path.seg_count != 1 { break }
+                match arg.type_args { Some(_) => break, None => {} }
+                let name = checker_copy_string_list_to_name(arg.path.segments)
+                if pos == 0 {
+                    k = spec_seal_family(name)
+                    if spec_metric_name(k).len == 0 { break }
+                } else if pos == last {
+                    match (*a).tail { Some(_) => break, None => {} }
+                    if name.len < 2 || name.len > 8 || name.buf[0] != 83 || name.buf[1] == 48 { break }
+                    var study: i64 = 0
+                    var i: i64 = 1
+                    while i < name.len {
+                        let digit = (name.buf[i as usize] as i64)-48
+                        if digit < 0 || digit > 9 { break }
+                        study = study*10+digit
+                        i = i+1
+                    }
+                    if i != name.len || study == 0 { break }
+                    let kind = if payload { TypeKind::TyEvidencePayload } else { TypeKind::TyFiniteWitness }
+                    return ty_evidence_packet(kind,evidence_tag(study,k))
+                } else if pos == 1 {
+                    if !name_eq(name,spec_metric_name(k)) { break }
+                } else if evidence_flag(k) {
+                    if !name_eq_lit(name,"bool") { break }
+                } else if !name_eq_lit(name,"i64") { break }
+                pos = pos+1
+                cur = (*a).tail
+            }
+            None => break
+        }
+    }
+    checker_report_error_at_inplace(c,span,466,0,0,0)
+    ty_error()
+}
+
+fn checker_evidence_call(c: *mut Checker, e: &Expr, op: i64) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
+    checker_require_effect_mut(c,(*e).span,8,465)
+    if op == 298 {
+        let pair = spec_finite_evidence(e)
+        if pair.0 > 0 { return ty_evidence_packet(TypeKind::TyFiniteWitness,pair.0) }
+        checker_report_error_at_inplace(c,(*e).span,464,0,0,0)
+        return ty_error()
+    }
+    if op == 307 {
+        checker_require_effect_mut(c,(*e).span,3,467)
+        let shape = evidence_shape(e)
+        var cur = (*e).args
+        var i: i64 = 0
+        while shape.tag > 0 && i < shape.width+2 {
+            match cur {
+                Some(a) => {
+                    if i >= 2 {
+                        let input = checker_check_expr_inplace(c,(*a).head)
+                        if input.kind != TypeKind::TyI64 { break }
+                    }
+                    cur = (*a).tail
+                    i = i+1
+                }
+                None => break
+            }
+        }
+        if shape.tag > 0 && i == shape.width+2 { return ty_evidence_packet(TypeKind::TyFiniteWitness,shape.tag) }
+        checker_report_error_at_inplace(c,(*e).span,468,0,0,0)
+        return ty_error()
+    }
+    match (*e).args {
+        Some(a) => {
+            match (*a).tail {
+                None => {
+                    if (*a).label.len == 0 {
+                        let t = checker_check_expr_inplace(c,(*a).head)
+                        if op == 299 && t.kind == TypeKind::TyFiniteWitness {
+                            return ty_evidence_packet(TypeKind::TyEvidencePayload,t.array_size)
+                        }
+                        if t.kind == TypeKind::TyEvidencePayload {
+                            if op == 295 { return ty_i64() }
+                            let flag = evidence_flag(t.array_size%256)
+                            if op == 300 && !flag { return ty_i64() }
+                            if op == 301 && flag { return ty_bool() }
+                        }
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+        None => {}
+    }
+    checker_report_error_at_inplace(c,(*e).span,466,0,0,0)
+    ty_error()
+}
+
 fn checker_check_call_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
+    match e.left {
+        Some(f) => {
+            if (*f).kind == ExprKind::ExprIdent {
+                let op = evidence_op((*f).name)
+                if op != 0 { return checker_evidence_call(c,&e,op) }
+            }
+        }
+        None => {}
+    }
     match e.left {
         Some(callee) => {
             let k = (*callee).kind
@@ -37613,6 +37726,11 @@ fn print_error_note_epi40(code: i64) with IO, Mut, Panic, Div {
 fn print_error_message(code: i64) with IO, Mut, Panic, Div {
     if code == 451 { print("no feasible robust precision plan") return }
     if code == 450 { print("invalid robust precision contract, lineage or correlation domain") return }
+    if code == 464 { print("invalid finite evidence inputs, domain or premise") return }
+    if code == 465 { print("evidence operations require Epistemic") return }
+    if code == 466 { print("invalid evidence family, study, metric or projection") return }
+    if code == 467 { print("checked evidence requires Panic") return }
+    if code == 468 { print("invalid checked evidence shape or input type") return }
     if code == 476 { print("invalid filtration transition, escaped handle or unconsumed prefix") return }
     if code == 475 { print("invalid test martingale: require Epistemic, null in 1..999 and three stakes in 0..1000") return }
     if code == 422 { print("@persistent requires &![i64; N] with literal N in 1..16"); return }
