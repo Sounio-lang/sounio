@@ -9,7 +9,12 @@
  *     English counterpart, except shared proper nouns;
  *   - those fields must not still be the English source string (frontmatter
  *     or a known English UI label), even when the English HTML title was
- *     rewritten for search.
+ *     rewritten for search;
+ *   - a lesson <title> of the form `${lesson} | ${series}` is split on
+ *     ` | ` and each part is checked, because TutorialLayout concatenates
+ *     the lesson title with the series name;
+ *   - a trailing English ` Tutorial` suffix fails on locales whose own
+ *     word is not "tutorial" (pt and es may keep that word).
  * Noindex stubs are not alternates and are not checked.
  *
  * Allowlist: ALLOW_IDENTICAL, keyed by `${locale}:${barePath}`, value
@@ -207,6 +212,48 @@ function leftoverEnglish(text, englishSet) {
   return englishSet.has(folded) || englishSet.has(stem);
 }
 
+function titleParts(title) {
+  return titleStem(title).split(/\s+\|\s+/).map((part) => part.trim()).filter(Boolean);
+}
+
+/** pt and es use "tutorial" as their own word; other locales do not. */
+function englishTutorialSuffix(title, locale) {
+  if (locale === 'pt' || locale === 'es' || locale === 'en') return false;
+  return /(?:^|\s)Tutorial$/i.test(titleStem(title));
+}
+
+function leftoverEnglishTitle(title, locale, englishTitles) {
+  if (!title) return false;
+  if (englishTutorialSuffix(title, locale)) return true;
+  if (leftoverEnglish(title, englishTitles)) return true;
+  return titleParts(title).some((part) => leftoverEnglish(part, englishTitles));
+}
+
+function runSelfTest(englishTitles) {
+  const failures = [];
+  const oldLesson = 'What is Epistemic Computing? | Dosagem de medicamentos com consciência da incerteza — Sounio';
+  const oldSeries = 'はじめに Tutorial — Sounio';
+  if (!leftoverEnglishTitle(oldLesson, 'pt', englishTitles)) {
+    failures.push(`self-test: expected leftover English in ${JSON.stringify(oldLesson)}`);
+  }
+  if (!leftoverEnglishTitle(oldSeries, 'ja', englishTitles)) {
+    failures.push(`self-test: expected leftover English Tutorial suffix in ${JSON.stringify(oldSeries)}`);
+  }
+  if (leftoverEnglishTitle('O que é computação epistêmica? | Dosagem de medicamentos com consciência da incerteza — Sounio', 'pt', englishTitles)) {
+    failures.push('self-test: translated Portuguese lesson title was flagged');
+  }
+  if (leftoverEnglishTitle('Primeiros passos: tutorial Sounio — Sounio', 'pt', englishTitles)) {
+    failures.push('self-test: Portuguese "tutorial" was treated as an English suffix');
+  }
+  if (englishTutorialSuffix('Tutorial de dosagem com incerteza — Sounio', 'pt')) {
+    failures.push('self-test: Portuguese titles may start with Tutorial');
+  }
+  if (failures.length > 0) {
+    for (const failure of failures) console.error(`i18n-meta: ${failure}`);
+    process.exit(1);
+  }
+}
+
 const errors = [];
 let checked = 0;
 
@@ -218,6 +265,7 @@ try {
 }
 
 const englishSource = await englishSourceStrings();
+runSelfTest(englishSource.titles);
 
 for await (const file of walk(distDir)) {
   const pathname = webPath(file);
@@ -269,7 +317,7 @@ for await (const file of walk(distDir)) {
   ) {
     errors.push(`${pathname}: H1 is byte-identical to English: ${JSON.stringify(h1)}`);
   }
-  if (leftoverEnglish(title, englishSource.titles) && !allowed(locale, bare, 'title')) {
+  if (leftoverEnglishTitle(title, locale, englishSource.titles) && !allowed(locale, bare, 'title')) {
     errors.push(`${pathname}: <title> is still the English string: ${JSON.stringify(title)}`);
   }
   if (description && leftoverEnglish(description, englishSource.descriptions) && !allowed(locale, bare, 'description')) {
