@@ -20377,6 +20377,52 @@ fn a64_preview_emit_builtin_str_concat(c: A64PreviewCompiler) -> A64PreviewCompi
     out.code = patch_u32_le(out.code, b_null_br, 0xB4000000 | ((((b_done_lbl - b_null_br) / 4) & 524287) << 5) | (A64_X20 & 31))
     out.code = patch_u32_le(out.code, lb_done_br, 0xB4000000 | ((((b_done_lbl - lb_done_br) / 4) & 524287) << 5) | (A64_X10 & 31))
 
+    a64_preview_emit_string_copy(out,empty_off)
+}
+
+// The two-argument spelling returns a suffix pointer. The range form
+// bounds its scan by both end and NUL, then copies just the selected bytes.
+fn a64_preview_emit_builtin_str_slice(c: A64PreviewCompiler) -> A64PreviewCompiler with Mut, Panic, Div, Alloc {
+    var out = c
+    let _ok = a64_gpu_ensure_rodata_strs()
+    let empty_off = A64L_GPU_SYM_RODATA_OFFS[13]
+    out.code = a64_emit_stp_pre(out.code,A64_X19,A64_X20,A64_SP,-16)
+    out.code = a64_emit_stp_pre(out.code,A64_X21,A64_X22,A64_SP,-16)
+    out.code = a64_emit_mov(out.code,A64_X19,A64_X0)
+    out.code = a64_emit_movz(out.code,A64_X20,0,0)
+    out.code = a64_emit_movz(out.code,A64_X21,0,0)
+    out.code = a64_emit_movz(out.code,A64_X22,0,0)
+    let scan = out.code.len
+    out.code = a64_emit_cmp(out.code,A64_X21,A64_X2)
+    let end_br = out.code.len
+    out.code = a64_emit_b_cond(out.code,A64_COND_GE,0)
+    out.code = a64_emit_add(out.code,A64_X9,A64_X19,A64_X21)
+    out.code = a64_emit_ldrb(out.code,A64_X10,A64_X9,0)
+    out.code = a64_emit_cmp_imm(out.code,A64_X10,0)
+    let nul_br = out.code.len
+    out.code = a64_emit_b_cond(out.code,A64_COND_EQ,0)
+    out.code = a64_emit_add_imm(out.code,A64_X21,A64_X21,1)
+    out.code = a64_emit_b(out.code,scan-out.code.len)
+    let scanned = out.code.len
+    out.code = a64_preview_patch_b_cond_raw(out.code,end_br,scanned,A64_COND_GE)
+    out.code = a64_preview_patch_b_cond_raw(out.code,nul_br,scanned,A64_COND_EQ)
+    // Clamp reversed or negative starts to an empty range (unsigned compare).
+    out.code = a64_emit_cmp(out.code,A64_X1,A64_X21)
+    let empty_br = out.code.len
+    out.code = a64_emit_b_cond(out.code,A64_COND_CS,0)
+    out.code = a64_emit_add(out.code,A64_X19,A64_X19,A64_X1)
+    out.code = a64_emit_sub(out.code,A64_X21,A64_X21,A64_X1)
+    out.code = a64_emit_b(out.code,8)
+    let empty_lbl = out.code.len
+    out.code = a64_preview_patch_b_cond_raw(out.code,empty_br,empty_lbl,A64_COND_CS)
+    out.code = a64_emit_movz(out.code,A64_X21,0,0)
+    a64_preview_emit_string_copy(out,empty_off)
+}
+
+// X19/X20 hold sources, X21/X22 byte counts. Both saved pairs are
+// restored on success and on the existing mmap failure path.
+fn a64_preview_emit_string_copy(c: A64PreviewCompiler, empty_off: i64) -> A64PreviewCompiler with Mut, Panic, Div, Alloc {
+    var out = c
     out.code = a64_emit_add(out.code, A64_X1, A64_X21, A64_X22)
     out.code = a64_emit_add_imm(out.code, A64_X1, A64_X1, 1)
     out.code = a64_emit_mov_imm64(out.code, A64_X9, 4095)
@@ -21973,6 +22019,14 @@ fn a64_preview_emit_linux_builtin(c: A64PreviewCompiler, name: Name) -> (A64Prev
     }
     if a64l_name_eq(name, "get_arg") {
         return (a64_preview_emit_builtin_get_arg(out), true)
+    }
+    if name_is_str_slice(name) {
+        out.code = a64_emit_add(out.code,A64_X0,A64_X0,A64_X1)
+        out.code = a64_emit_ret(out.code)
+        return (out,true)
+    }
+    if name_is_str_slice3(name) {
+        return (a64_preview_emit_builtin_str_slice(out),true)
     }
     if a64l_name_eq(name, "str_concat") {
         return (a64_preview_emit_builtin_str_concat(out), true)
