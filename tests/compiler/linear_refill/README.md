@@ -750,7 +750,7 @@ reuse. It checks captures and branch decisions after 256 ordinary locals
 and executes a long chain of stored aliases. E275 still protects a loan
 whose complete projected path exceeds the 384-byte name representation.
 A shorter path using the same program must compile. The type environment,
-scope nesting and machine resources still have independent limits.
+constant table and machine resources still have independent limits.
 
 Both language commands require a rebuilt compiler to validate the revision.
 Each executes 85 valid programs (native or AArch64 under QEMU)
@@ -825,3 +825,42 @@ self-parse and source-to-ELF checks before the artifact-only job ended.
 The [job log](https://github.com/Sounio-lang/sounio/actions/runs/52217428665/job/161475207137)
 records the final source-to-ELF pass. The kernel extraction list includes
 the shared helper `checker_explicit_loan_name` used by the receiver checks.
+
+## Deep lexical scopes and numerical bindings
+
+Type, loan and integer-constant environments now link each scope to its
+own saved prefix. Previously entry beyond the 64-element stack could
+lose the outer binding on exit. The capacity probe binds the same name
+in 257 nested scopes and checks each restored type, including the root.
+This changes nesting, leaving the limits on live type entries and 128
+constant slots in place. Parsing and lowering still need machine stack.
+
+For a plain block initializing a local, lowering captures the variance
+and sensitivities of the tail while its locals are visible. Replaying the
+initializer to recover them used to visit 257 blocks at depth eight in
+the generated example. There are now ten visits, including the two
+function bodies. When a declaration shadows a numerical local, its
+initializer can still read the old binding. Block exit restores the
+hidden sensitivity, Hessian and residual metadata and retains writes to
+other outer variables. The 64 source channels remain finite.
+
+Run from the root with a rebuilt Madaros and Lean 4 (set LEAN_BIN as needed).
+
+```sh
+bash scripts/ci/lexical_scopes_gate.sh --native
+bash scripts/ci/lexical_scopes_gate.sh --arm64
+```
+
+The second command runs AArch64 Linux code under qemu-aarch64 on x86.
+Each command checks ten visit counts up to depth 96, shadowing, a side
+effect executed once, E039, E040, E042 and its positive control, plus five
+numerical examples. With input variances 4 and 9, doubling the outer x
+in a new x initializer yields 16, the original x retains 4, and subtracting
+the same doubled source cancels its variance. The curvature test also
+checks the second-order contribution.
+
+`formal/LexicalScopes.lean` proves restoration for a list of prefix
+marks, the visit recurrence and the semantics of restoring a hidden row
+while exporting the inner result. The gate compares Lean-generated
+counts with the compiler trace. These are model proofs with executable
+checks, not a proof of the IR implementation or floating-point arithmetic.
