@@ -6178,10 +6178,6 @@ fn checker_const_assign(t: *mut ConstIntTable, name: Name, known: i64, value: i6
 // An outer write followed by a local shadow still belongs to the outer
 // declaration. Replay in source order so that the last write wins.
 fn checker_const_finish_block(t: *mut ConstIntTable, sequential: bool) with Mut, Div, Panic, Alloc {
-    if !sequential {
-        checker_pop_const_mark(t)
-        return
-    }
     var start = (*t).count
     match (*t).scope_top {
         Some(mark) => { start = (*mark).start }
@@ -6210,7 +6206,15 @@ fn checker_const_finish_block(t: *mut ConstIntTable, sequential: bool) with Mut,
         match writes {
             None => { break }
             Some(entry) => {
-                checker_const_append(t, (*entry).name, (*entry).known, (*entry).value, (*entry).origin)
+                // Conditional execution includes a path without the write.
+                // Preserve a fact only when both possibilities prove it.
+                var known = (*entry).known
+                if !sequential {
+                    let old = checker_const_resolve(t, (*entry).name)
+                    if !old.0 || old.1 != (*entry).value { known = 0 }
+                }
+                let value = if known == 1 { (*entry).value } else { 0 }
+                checker_const_append(t, (*entry).name, known, value, (*entry).origin)
                 writes = (*entry).previous
             }
         }
@@ -15409,7 +15413,7 @@ fn checker_check_for_in_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with
     let _lv_ty = checker_loop_value_leave_inplace(c, lv_saved)
     checker_check_loop_edge(c, &linear_entry, e.span, false)
     (*c).loop_depth = (*c).loop_depth - 1
-    checker_pop_const_scope_inplace(c)
+    checker_const_finish_block((*c).const_ints, false)
     borrow_pop_scope_mut(&!(*c).borrows)
     type_env_pop_scope_mut(&!(*c).env)
     checker_merge_ns_reassigned_inplace(c)
@@ -32456,7 +32460,7 @@ fn checker_check_match_arm_inplace(c: *mut Checker, arm: MatchArm, scrut_ty: Typ
     let body_ty = checker_check_expr_inplace(c, arm.body)
     CHECK_EXPECTED_MONO_ENUM_IDX = saved_arm_ctx
     checker_require_current_linear_scope_consumed_inplace(c)
-    checker_pop_const_scope_inplace(c)
+    checker_const_finish_block((*c).const_ints, false)
     borrow_pop_scope_mut(&!(*c).borrows)
     type_env_pop_scope_mut(&!(*c).env)
     body_ty
@@ -52490,7 +52494,7 @@ impl Checker {
         c = pair.0
         let body_ty = pair.1
         c = c.require_current_linear_scope_consumed()
-        c = c.pop_const_scope()
+        checker_const_finish_block(c.const_ints, false)
         c.borrows = c.borrows.pop_scope()
         type_env_pop_scope_mut(&!c.env)
         (c, body_ty)
@@ -52830,7 +52834,7 @@ impl Checker {
         c = c.report_transfer(e.span, generation_code)
         c.loop_entry = saved_entry
         c.loop_depth = c.loop_depth - 1
-        c = c.pop_const_scope()
+        checker_const_finish_block(c.const_ints, false)
         c.borrows = c.borrows.pop_scope()
         type_env_pop_scope_mut(&!c.env)
         (c, ty_unit())
