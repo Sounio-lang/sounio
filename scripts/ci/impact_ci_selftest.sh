@@ -121,6 +121,7 @@ expect "$(classify_pr scripts/ci/open_study_gate.sh)" compiler true
 expect "$(classify_pr formal/OpenStudy.lean)" compiler true
 expect "$(classify_pr scripts/ci/study_fold_gate.sh)" compiler true
 expect "$(classify_pr formal/StudyFold.lean)" compiler true
+expect "$(classify_pr scripts/ci/study_bootstrap_gate.sh)" compiler true
 expect "$(classify_pr scripts/ci/filtration_prefix_gate.sh)" compiler true
 expect "$(classify_pr scripts/ci/filtration_prefix_gate.sh)" lean true
 expect "$(classify_pr scripts/ci/temporal_precision_gate.sh)" compiler true
