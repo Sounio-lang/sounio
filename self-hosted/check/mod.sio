@@ -14,6 +14,7 @@ use ir::module_cache::{SmdcHash128, smdc_hash_init, smdc_items_supported_for_tc_
 use io::env::{read_env}
 use parser::ast::*
 use check::check::*
+use check::evidence_rules::{evidence_collect_sources}
 use check::gradient_topology::{GTT_QUERY_SEEN, gtt_check_items}
 use check::defs::*
 use check::specializer::{spec_item_module_lookup, spec_item_module_populated, spec_item_module_overflowed, spec_take_dropped_templates, spec_dropped_templates_source}
@@ -683,25 +684,38 @@ pub fn check_items_verdict_boot4_with_module_map(items: Option<Box<ItemList>>, m
     // checker_collect_item_only_mut's own comment in check.sio for why the
     // old per-item checker_collect_items_mut call was O(items^2).
     checker_collect_runtime_builtins_once_mut(checker_ptr)
-    var cur = items
+    evidence_collect_sources(items,false)
+    // Make forward record declarations visible during signature collection.
+    (*checker_ptr).ontology_items = items
+    // Merged specializations still need the defining module of each template.
+    var templates = true
     while true {
-        match cur {
-            Some(list) => {
-                let it = (*list).head
-                let owner = check_mod_item_module_owner(it)
-                (*checker_ptr).current_module_id = owner
-                if owner >= 0 && owner < program_count {
-                    (*checker_ptr).current_module = (*programs)[owner as usize].module_path
-                    e035_note_module((*programs)[owner as usize].module_path)
-                } else {
-                    (*checker_ptr).current_module = module_path
-                    e035_note_module(module_path)
+        var cur = items
+        while true {
+            match cur {
+                Some(list) => {
+                    let it = (*list).head
+                    if checker_is_enum_template(it) != templates {
+                        cur = (*list).tail
+                        continue
+                    }
+                    let owner = check_mod_item_module_owner(it)
+                    (*checker_ptr).current_module_id = owner
+                    if owner >= 0 && owner < program_count {
+                        (*checker_ptr).current_module = (*programs)[owner as usize].module_path
+                        e035_note_module((*programs)[owner as usize].module_path)
+                    } else {
+                        (*checker_ptr).current_module = module_path
+                        e035_note_module(module_path)
+                    }
+                    checker_collect_item_only_mut(checker_ptr, it)
+                    cur = (*list).tail
                 }
-                checker_collect_item_only_mut(checker_ptr, it)
-                cur = (*list).tail
+                None => break
             }
-            None => break
         }
+        if !templates { break }
+        templates = false
     }
     // Copilot review (PR #2515): checker_collect_items_mut ->
     // checker_collect_items_inplace assigns its whole `items` argument
@@ -790,6 +804,9 @@ fn check_dropped_generic_templates_with_module_map(items: Option<Box<ItemList>>,
     checker_collect_runtime_builtins_once_mut(checker_ptr)
     // The unspecialized merged list, which already holds the parked templates;
     // see check_dropped_generic_templates.
+    evidence_collect_sources(source,false)
+    // Make forward record declarations visible during signature collection.
+    (*checker_ptr).ontology_items = source
     var cur = source
     while true {
         match cur {
@@ -885,7 +902,11 @@ pub fn check_modules_verdict_boot4_with_visibility(programs: &! [Program; 256], 
     var e: i64 = 0
     while e < count && e < 256 {
         (*checker_ptr).current_module = (*programs)[e as usize].module_path
+        evidence_collect_sources((*programs)[e as usize].items,false)
         checker_collect_effect_items_inplace(checker_ptr, (*programs)[e as usize].items)
+        (*checker_ptr).current_module_id = e
+        e035_note_module((*programs)[e as usize].module_path)
+        checker_collect_enum_templates(checker_ptr, (*programs)[e as usize].items)
         e = e + 1
     }
 
@@ -897,7 +918,7 @@ pub fn check_modules_verdict_boot4_with_visibility(programs: &! [Program; 256], 
         (*checker_ptr).current_module = (*programs)[i as usize].module_path
         e035_note_module((*programs)[i as usize].module_path)
         (*checker_ptr).current_module_id = i
-        checker_collect_items_inplace(checker_ptr, (*programs)[i as usize].items)
+        checker_collect_after_templates(checker_ptr, (*programs)[i as usize].items)
         i = i + 1
     }
 

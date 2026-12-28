@@ -1,0 +1,1 @@
+A wrapper matching an Option, Result or user enum parameter can now accept a callback with linear captures when every variant is covered and the callback is used exactly once on each path. A different enum with the same variant names cannot supply the contract.
