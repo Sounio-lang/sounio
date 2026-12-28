@@ -1,0 +1,82 @@
+# Studies identified at acquisition time
+
+The [writer](writer.sio) and [reader](reader.sio) use the byte length of
+`study.dat` as a synthetic external study number. The two programs are
+compiled independently. Run from the repository root with a source build
+that includes runtime studies.
+
+```sh
+source scripts/lib/resolve_souc.sh
+sounio_require_souc
+work=$(mktemp -d)
+src=examples/epistemic/runtime_study
+for name in writer reader pair; do
+    "$SOUC_BIN" build "$src/$name.sio" -o "$work/$name"
+done
+(
+    cd "$work"
+    printf '%42s' '' >study.dat
+    ./writer
+    ./reader
+    printf x >>study.dat
+    ./reader
+    ./pair
+)
+# study 42 contrast -7
+# study 42 contrast -7
+# study 43 failure 1
+# 12 -1 42
+```
+
+## What the type guarantees
+
+`EvidenceAttempt<FCausalEffect,RuntimeStudy>` carries a fixed family
+and one study ID selected during execution. The checker distinguishes
+this type from every statically indexed attempt, including S42. Two
+values of the runtime type can have different IDs. When a calculation
+requires the same study, compare their IDs as in [pair.sio](pair.sio).
+
+* `try_study(id,"FCausalEffect",12,5)` checks the relation without file IO.
+  Positive i64 IDs through 9223372036854775807 are accepted. Invalid IDs
+  become domain failures.
+* `try_record_study(id,"FCausalEffect",path,12,5)` and
+  `replay_study(id,"FCausalEffect",path)` require Epistemic and IO.
+  Each returns a linear attempt. The writer reports unconfirmed publication
+  as failure 1, including when the name already exists. The reader checks
+  the full requested ID and the local relation before delivering a witness.
+  They use the same [V4 file format](../evidence_records/README.md) as
+  the statically indexed operations.
+* `resolve_study(t,accepted,failed)` consumes the attempt once. The two
+  [handlers](handlers.sio) take the requested i64 ID followed by a witness
+  or a linear failure for the declared family. On failure that ID describes
+  the request, even when invalid. It does not establish who produced a file.
+  `resolve_evidence` remains available for handlers that only need the packet.
+* `study_id` projects the ID from a runtime witness or a frozen runtime
+  payload. Static payloads use `seal_id` and `seal_family`.
+  `runtime_payload` packs a static payload into a new runtime payload with
+  the same family, metric, scalar and ID. It accepts no replacement ID.
+  The original static value remains usable.
+
+The pair example uses two equal charges. The join sums them only when both
+IDs equal the expected maximum. It reports −1 for an adjacent ID. On an
+invalid request the worker supplies a separately validated charge from
+study 42. The join reports 42 so that this recovery is observable. This
+is a policy chosen by the example. Applications must decide whether a
+reserve is appropriate.
+
+## Reproduction and proof boundary
+
+Run `bash scripts/ci/runtime_study_gate.sh` on x86-64 Linux with
+qemu-aarch64 and Lean matching formal/lean-toolchain. The gate builds each
+producer and consumer, compares static and runtime files, runs two worker
+join modes, and exercises invalid contracts. [RuntimeStudy.lean](../../../formal/RuntimeStudy.lean)
+proves the exact delivery criterion for a supplied relation result, rejection
+of different IDs, round trips, disjoint type tags and preservation of the
+study during packing. Tests exercise the IR, process transport and native
+code. These IDs do not authenticate a physical instrument or establish
+freshness, calibration or chain of custody.
+
+Set `SOUNIO_TRACE_RECORDS=1` to inject file sync, link and directory sync
+errors via strace. In all three cases the example reports failure 1 for
+study 42. Only the last case leaves a visible record. The gate compares
+its bytes and replays it before accepting the recovery behavior.
