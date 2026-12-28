@@ -376,6 +376,19 @@ try {
       2
     );
   });
+  test('current raw report bounds edges before deduplication', () => {
+    const edge = 'edge\tmain.sio\tdep.sio';
+    const rows = [...complete, 'edge_capacity\t1', 'node\tdep.sio', edge];
+    assert.deepEqual(report(rows).parse_failures, []);
+    failures(report([...rows, edge]), 'exceeds declared edge capacity');
+    failures(report([...rows, 'edge_capacity\t2']), 'duplicate raw AST edge capacity');
+    for (const n of ['0', '-1', 'x', '1.5', '9'.repeat(20)])
+      failures(report([...complete, 'edge_capacity\t' + n]), 'invalid edge capacity');
+    failures(report([...complete, 'failed_path\tdep.sio']), 'failed module');
+    const incomplete = report([...complete, 'unresolved\tmain.sio\tmissing\tmissing.sio']);
+    assert.deepEqual(incomplete.unresolved, [[main, 'missing']]);
+    failures(incomplete, 'claims complete');
+  });
   test('raw duplicate nodes and edges follow legacy set semantics', () => {
     const closure = report([
       ...complete,

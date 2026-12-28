@@ -90,6 +90,19 @@ back: the host syntax audit is recorded as non-authoritative and yields
 `UNKNOWN`. Rebuild with `make build-madaros` or point `MADAROS_RAW_BIN` at a
 current-source ELF before using strict mode.
 
+For reports, the collector walks parsed use declarations, retaining missing
+dependencies after the named-item lookup. Missing direct and transitive
+imports leave the report incomplete. The compiler's shared lowering path
+keeps its existing import scanner. Run `python3 scripts/ci/science_boundary_gate.py`
+with `MADAROS_RAW_BIN` set to a rebuilt compiler to exercise both cases.
+
+The V1 report advertises `edge_capacity` separately from the module count.
+Readers accept older reports without this field. When present, the bound
+must be a single positive decimal value and is checked against the raw
+edge count before duplicate removal. A `failed_path` always indicates a
+parse failure. An unresolved import can include a candidate file path
+after the import field. This path never authorizes a dependency.
+
 ## R2.5 Package Release Bundle
 
 `souc pkg build <project> --science-boundary strict --claim-contract <path>`
