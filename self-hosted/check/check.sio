@@ -11649,21 +11649,51 @@ fn checker_check_struct_fields_reboxed(c: *mut Checker, opt: Option<Box<StructFi
     }
 }
 
+// Scalar matches can fall through without selecting an arm. Include that
+// path in ownership joins unless unguarded patterns cover the domain.
+// User enum coverage is checked separately by the variant checker.
+fn checker_scalar_match_may_miss(arms: Option<Box<MatchArmList> >, ty: TypeEntry) -> bool with Mut, Panic, Div, Alloc, IO {
+    if !is_integer_type(ty) && !is_bool_type(ty) && ty.kind != TypeKind::TyString { return false }
+    var cursor = arms
+    var coverage = borrow_empty_coverage()
+    while true {
+        match cursor {
+            Some(list) => {
+                let pat = (*list).head.pattern
+                var guarded = false
+                match (*list).head.guard {
+                    Some(_) => { guarded = true }
+                    None => {}
+                }
+                let all_values = pat.kind == PatternKind::PatWildcard
+                    || (pat.kind == PatternKind::PatBinding && !ast_is_global_const_name(pat.name))
+                coverage = borrow_cover_arm(coverage, guarded, all_values,
+                    pat.kind == PatternKind::PatBoolTrue, pat.kind == PatternKind::PatBoolFalse)
+                cursor = (*list).tail
+            }
+            None => break
+        }
+    }
+    borrow_match_may_miss(coverage, is_bool_type(ty))
+}
+
 fn checker_check_match_arms_reboxed(c: *mut Checker, opt: Option<Box<MatchArmList> >, scrut_ty: TypeEntry) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
     var cur = opt
     var result_ty = ty_unit()
     var seen_first = false
+    let before = borrow_loop_entry(&(*c).borrows)
+    let rewind = borrow_record_exit(&(*c).borrows, before)
+    var paths = before
+    if checker_scalar_match_may_miss(opt, scrut_ty) { paths = rewind }
     while true {
         match cur {
             Some(list) => {
-                type_env_push_scope_mut(&!(*c).env)
-                let pat = (*list).head.pattern
-                checker_bind_pattern_inplace(c, pat, scrut_ty)
-                let _guard_ty = checker_check_opt_expr_inplace(c, (*list).head.guard)
-                let body = (*list).head.body
-                let arm_ty = checker_check_opt_expr_inplace(c, Some(Box::new(body)))
-                type_env_pop_scope_mut(&!(*c).env)
-                if !seen_first {
+                checker_apply_linear_exits_inplace(c, rewind)
+                let arm_ty = checker_check_match_arm_inplace(c, (*list).head, scrut_ty)
+                if arm_ty.kind != TypeKind::TyNever {
+                    paths = borrow_record_exit(&(*c).borrows, paths)
+                }
+                if !seen_first || result_ty.kind == TypeKind::TyNever {
                     result_ty = arm_ty
                     seen_first = true
                 } else if !checker_types_compatible_inplace(c, arm_ty, result_ty) {
@@ -11674,6 +11704,8 @@ fn checker_check_match_arms_reboxed(c: *mut Checker, opt: Option<Box<MatchArmLis
             None => break
         }
     }
+    checker_apply_linear_exits_inplace(c, paths)
+    if paths.seen_exit && result_ty.kind == TypeKind::TyNever { return ty_unit() }
     result_ty
 }
 
@@ -15754,6 +15786,11 @@ fn checker_check_match_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
     // Iterate the arm list. The FIRST arm's body type is the match result type
     // (check_match_arms' first_ty); each REMAINING arm's body type is compared against it
     // (check_remaining_arms). No arms => ty_unit() (check_match_arms' None branch).
+    // The scrutinee is evaluated once. Each arm sees the state after it.
+    let before = borrow_loop_entry(&(*c).borrows)
+    let rewind = borrow_record_exit(&(*c).borrows, before)
+    var paths = before
+    if checker_scalar_match_may_miss(e.arms, scrut_ty) { paths = rewind }
     var cursor = e.arms
     var result_ty = ty_unit()
     var seen_first = false
@@ -15770,7 +15807,11 @@ fn checker_check_match_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
             Some(list) => {
                 let arm = (*list).head
                 CHECK_EXPECTED_MONO_ENUM_IDX = saved_match_ctx
+                checker_apply_linear_exits_inplace(c, rewind)
                 let arm_ty_raw = checker_check_match_arm_inplace(c, arm, scrut_ty)
+                if arm_ty_raw.kind != TypeKind::TyNever {
+                    paths = borrow_record_exit(&(*c).borrows, paths)
+                }
                 CHECK_EXPECTED_MONO_ENUM_IDX = 0 - 1
                 // #830: an arm whose value is an unsuffixed float literal adopts a
                 // narrower float type from its sibling arms, as at the if/else join.
@@ -15800,7 +15841,7 @@ fn checker_check_match_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
                 if !arm_is_lit {
                     result_all_lit = false
                 }
-                if !seen_first {
+                if !seen_first || result_ty.kind == TypeKind::TyNever {
                     // First arm: its body type becomes the expected/result type.
                     result_ty = arm_ty
                     seen_first = true
@@ -15850,9 +15891,11 @@ fn checker_check_match_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
     // env-φ (round 3): force top on any Knowledge var reassigned inside any
     // arm, in the now-restored outer scope -- same counterpart-to-the-
     // result-value-join role as the if/else site.
+    checker_apply_linear_exits_inplace(c, paths)
     checker_merge_ns_reassigned_inplace(c)
     checker_check_enum_match_exhaustive_inplace(c, e, scrut_ty)
     CHECK_EXPECTED_MONO_ENUM_IDX = saved_match_ctx
+    if paths.seen_exit && result_ty.kind == TypeKind::TyNever { return ty_unit() }
     result_ty
 }
 
@@ -30479,7 +30522,16 @@ fn checker_check_match_arm_inplace(c: *mut Checker, arm: MatchArm, scrut_ty: Typ
     CHECK_EXPECTED_MONO_ENUM_IDX = 0 - 1
     match arm.guard {
         Some(g) => {
+            // A failed guard resumes matching. It cannot spend a capability
+            // that the next arm still owns, including a pattern binding.
+            let guard_entry = borrow_loop_entry(&(*c).borrows)
             let _guard_ty = checker_check_expr_inplace(c, *g)
+            let code = borrow_loop_edge(&(*c).borrows, &guard_entry, false)
+            if code == 39 {
+                checker_report_error_at_inplace(c, arm.span, 39, 0, 0, 0)
+            } else if code == 40 {
+                checker_report_unconsumed_count_inplace(c, 1)
+            }
         }
         _ => {}
     }
@@ -30685,7 +30737,9 @@ fn checker_bind_user_variant_struct_pattern_inplace(c: *mut Checker, pat: Patter
 }
 
 fn checker_bind_pattern_inplace(c: *mut Checker, pat: Pattern, scrut_ty: TypeEntry) with Mut, Panic, Div, Alloc, IO {
-    if pat.kind == PatternKind::PatBinding {
+    if pat.kind == PatternKind::PatWildcard && checker_is_strict_linear_type_inplace(c, scrut_ty) {
+        checker_report_unconsumed_count_inplace(c, 1)
+    } else if pat.kind == PatternKind::PatBinding {
         var scrut_bound = scrut_ty
         if pat.is_mut { scrut_bound.knight_form_id = 0 }
         type_env_bind_mut(&!(*c).env, pat.name, scrut_bound, pat.is_mut)
@@ -50195,15 +50249,20 @@ impl Checker {
         match opt {
             Some(list) => {
                 let first_arm = (*list).head
+                let before = borrow_loop_entry(&self.borrows)
+                let rewind = borrow_record_exit(&self.borrows, before)
+                var paths = before
+                if checker_scalar_match_may_miss(opt, scrut_ty) { paths = rewind }
                 let pair = self.check_match_arm(first_arm, scrut_ty)
                 var c = pair.0
                 let first_ty = pair.1
+                if first_ty.kind != TypeKind::TyNever { paths = borrow_record_exit(&c.borrows, paths) }
                 // #830: carry literal-fit state and the final joined type through
                 // the by-value route, including a literal before a typed f32 arm.
                 let first_lit_mag = checker_arm_body_float_literal_magnitude(first_arm.body)
                 let first_is_lit = first_lit_mag >= 0.0
                 let first_fits_f32 = !first_is_lit || first_lit_mag <= 3.4028235e38
-                c.check_remaining_arms((*list).tail, scrut_ty, first_ty, first_is_lit, first_fits_f32)
+                c.check_remaining_arms((*list).tail, scrut_ty, first_ty, first_is_lit, first_fits_f32, rewind, paths)
             }
             None => (self, ty_unit())
         }
@@ -50231,6 +50290,18 @@ impl Checker {
         if !arm_is_const_value {
             c = c.bind_pattern(arm.pattern, scrut_ty)
         }
+        match arm.guard {
+            Some(g) => {
+                let guard_entry = borrow_loop_entry(&c.borrows)
+                let guard_pair = c.check_expr(*g)
+                c = guard_pair.0
+                let saved_entry = c.loop_entry
+                c.loop_entry = guard_entry
+                c = c.require_loop_edge(arm.span, false)
+                c.loop_entry = saved_entry
+            }
+            None => {}
+        }
         let pair = c.check_expr(arm.body)
         c = pair.0
         let body_ty = pair.1
@@ -50241,13 +50312,16 @@ impl Checker {
         (c, body_ty)
     }
 
-    fn check_remaining_arms(self, opt: Option<Box<MatchArmList> >, scrut_ty: TypeEntry, expected_ty: TypeEntry, prior_all_lit: bool, prior_fit_f32: bool) -> (Checker, TypeEntry) with Mut, Panic, Div, Alloc, IO {
+    fn check_remaining_arms(self, opt: Option<Box<MatchArmList> >, scrut_ty: TypeEntry, expected_ty: TypeEntry, prior_all_lit: bool, prior_fit_f32: bool, rewind: LoopLinearEntry, incoming: LoopLinearEntry) -> (Checker, TypeEntry) with Mut, Panic, Div, Alloc, IO {
         match opt {
             Some(list) => {
                 let arm = (*list).head
-                let pair = self.check_match_arm(arm, scrut_ty)
+                let restored = self.apply_linear_exits(rewind)
+                let pair = restored.check_match_arm(arm, scrut_ty)
                 var c = pair.0
                 let arm_ty_raw = pair.1
+                var paths = incoming
+                if arm_ty_raw.kind != TypeKind::TyNever { paths = borrow_record_exit(&c.borrows, paths) }
                 let arm_lit_mag = checker_arm_body_float_literal_magnitude(arm.body)
                 let arm_is_lit = arm_lit_mag >= 0.0
                 var fits_f32 = prior_fit_f32
@@ -50255,6 +50329,7 @@ impl Checker {
                     fits_f32 = false
                 }
                 var result_ty = expected_ty
+                if expected_ty.kind == TypeKind::TyNever { result_ty = arm_ty_raw }
                 var arm_ty = arm_ty_raw
                 // Mirror the in-place match normalizer; computed f64 values
                 // never narrow, and every earlier literal must fit f32.
@@ -50277,23 +50352,42 @@ impl Checker {
                 if !arm_ok {
                     c = c.report_mismatch(arm.span, 18, result_ty, arm_ty)
                 }
-                c.check_remaining_arms((*list).tail, scrut_ty, result_ty, all_lit, fits_f32)
+                c.check_remaining_arms((*list).tail, scrut_ty, result_ty, all_lit, fits_f32, rewind, paths)
             }
-            None => (self, expected_ty)
+            None => {
+                let joined = self.apply_linear_exits(incoming)
+                if incoming.seen_exit && expected_ty.kind == TypeKind::TyNever { return (joined, ty_unit()) }
+                (joined, expected_ty)
+            }
         }
     }
 
     fn bind_pattern(self, pat: Pattern, scrut_ty: TypeEntry) -> Checker with Mut, Panic, Div, Alloc, IO {
         match pat.kind {
-            PatternKind::PatWildcard => self
+            PatternKind::PatWildcard => {
+                var c = self
+                if c.is_linear_type(scrut_ty) {
+                    c.had_error = true
+                    c.error_count = c.error_count + 1
+                    c.diag_emitted = true
+                    print("error[E040]: linear value not consumed by wildcard\n")
+                }
+                c
+            }
             PatternKind::PatBinding => {
                 var c = self
                 type_env_bind_mut(&!c.env, pat.name, scrut_ty, pat.is_mut)
                 c = c.const_int_bind_unknown(pat.name)
                 // Track pattern binding for borrow checking (linear if type is linear)
                 let lin = c.is_linear_type(scrut_ty)
-                let tracked_pat = c.borrows.track(pat.name, lin)
+                var affine = false
+                if scrut_ty.kind == TypeKind::TyNamed {
+                    let idx = struct_table_find(c.structs, scrut_ty.name)
+                    if idx >= 0 { affine = (*c.structs).entries[idx].is_affine }
+                }
+                let tracked_pat = c.borrows.track(pat.name, lin || affine)
                 c.borrows = tracked_pat.0
+                if affine && tracked_pat.1 == 0 { c.borrows = c.borrows.mark_affine(pat.name) }
                 if tracked_pat.1 != 0 { c = c.report_error_at(pat.span, tracked_pat.1, 0, 0, 0) }
                 c
             }

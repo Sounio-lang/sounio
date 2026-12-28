@@ -25,6 +25,22 @@ one-shot for iterator. Nested loops save and restore the enclosing snapshot.
   the inconsistent refill in [lost.sio](lost.sio). The old 16-level snapshot
   storage remains reserved for layout compatibility during bootstrap.
 
+## Pattern matching
+
+The scrutinee runs once. Each arm starts with the resulting ownership state,
+checks its pattern bindings in a local scope and contributes only if it can
+reach the next statement. Arms ending in break contribute to the enclosing
+loop instead. A guard must preserve availability because it may fail and
+resume matching. A wildcard may drop an affine value. It cannot silently
+discard a strict linear value.
+
+Integer, Boolean and string matches include the unchanged input state when
+coverage is unproven. An unguarded wildcard or binding covers all values.
+Two unguarded Boolean literals also cover a Boolean. This check is conservative
+for combined patterns, shadowed global constants and finite integer domains.
+The separate user-enum exhaustiveness check remains in place. These rules
+do not establish coverage for every possible nested payload pattern.
+
 ## Reproduction
 
 Run from the repository root with the compiler selected through the standard
@@ -42,18 +58,24 @@ of the second, presence and affinity of a live local, and the exit kind.
 The proofs characterize acceptance for arbitrary lists under stable slot indices and a complete suffix of locals.
 A second table compares 512 combinations of three candidate exits. It varies
 reachability and the consumption flags of one strict slot and one affine slot
-independently. The Lean statements characterize strict agreement and affine
+independently. The third table has 1,024 cases that vary three pattern
+classes per arm plus a catch-all, their guards, and the scalar domain.
+The Lean statements characterize strict agreement and affine
 availability over arbitrarily many exits. The comparison checks the actual
 Sounio accumulator and diagnostic priority. It does not establish that the
 compiler identifies every reachable path or constructs every slot correctly.
 
 The second command needs a compiler rebuilt with this checker. It executes
-five valid programs, including a generated conditional nested 19 levels deep,
-and requires the expected diagnostic (E039 or E040) and no executable for ten
-negative programs. It runs all cases before reporting failures.
+ten valid programs, including a generated conditional nested 19 levels deep,
+and requires the expected diagnostic (E039 or E040) and no executable for
+fourteen negative programs. The consuming guard requires E039 and may also
+leave a strict slot unconsumed (E040). It runs all cases before reporting
+failures.
 
-At eb7058dde5 the stock compiler passed four cases. It rejected the valid
-two-exit program and the deep conditional, and accepted nine invalid programs.
+At eb7058dde5 the stock compiler passed five cases. It rejected the valid
+two-exit program, the deep conditional and four valid matches. It accepted
+thirteen invalid programs including [a missed integer arm](match_miss.sio)
+and [a guard that consumes its input](match_guard.sio).
 The [break](break.sio) and [continue](continue.sio) cases printed serial 10
 twice. This is a baseline measurement. Acceptance of the revision requires
-all 15 cases on the rebuilt compiler.
+all 24 cases on the rebuilt compiler.

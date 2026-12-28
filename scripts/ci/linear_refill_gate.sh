@@ -11,13 +11,14 @@ case ${1:-} in
 --kernel)
     (cd formal
      "${LEAN_BIN:-lean}" -DwarningAsError=true -o "$tmp/LinearRefill.olean" LinearRefill.lean | tee "$tmp/audit"
-     [[ $(grep -c "^'LinearRefill\." "$tmp/audit") == 6 ]]
+     [[ $(grep -c "^'LinearRefill\." "$tmp/audit") == 8 ]]
      if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/audit"; then exit 1; fi
      echo 'import LinearRefill' >"$tmp/table.lean"
      echo '#eval (List.range 256).forM fun i => IO.println (LinearRefill.row i)' >>"$tmp/table.lean"
      echo '#eval (List.range 512).forM fun i => IO.println (LinearRefill.exitRow i)' >>"$tmp/table.lean"
+     echo '#eval (List.range 1024).forM fun i => IO.println (LinearRefill.matchRow i)' >>"$tmp/table.lean"
      "${LEAN_BIN:-lean}" "$tmp/table.lean" >"$tmp/table")
-    [[ $(wc -l <"$tmp/table") == 768 ]]
+    [[ $(wc -l <"$tmp/table") == 1792 ]]
     # Use the actual borrow module, providing its two AST dependencies.
     {
         sed -n '/^pub struct Name {/,/^}/p; /^pub fn name_eq(/,/^}/p' self-hosted/parser/ast.sio
@@ -50,12 +51,12 @@ case ${1:-} in
         fi
     }
     reject() {
-        local src=$1 code=$2 rc=0
+        local src=$1 code=$2 allowed=${3:-$2} rc=0
         cases=$((cases+1))
         "$SOUC_BIN" build "$src" -o "$tmp/out$cases" >"$tmp/log" 2>&1 || rc=$?
         if (( rc > 0 && rc < 126 )) && [[ ! -e "$tmp/out$cases" ]] &&
            grep -Fq "error[$code]" "$tmp/log" &&
-           ! grep -E 'error\[E[0-9]+\]' "$tmp/log" | grep -Fv "error[$code]" >/dev/null; then
+           ! grep -E 'error\[E[0-9]+\]' "$tmp/log" | grep -Ev "error\[($allowed)\]" >/dev/null; then
             echo "PASS $src $code"
         else
             echo "FAIL $src expected $code and no executable, compiler status $rc" >&2
@@ -90,8 +91,19 @@ case ${1:-} in
         sed "s/{ continue }/{ $kind }/" "$dir/local.sio" >"$tmp/local-$kind.sio"
         reject "$tmp/local-$kind.sio" E040
     done
+    accept "$dir/match.sio" '42 43 44'
+    accept "$dir/match_bool.sio" "42 43 43"
+    accept "$dir/match_read.sio" '42 43 44'
+    accept "$dir/match_break.sio" '42 43 44'
+    accept "$dir/match_affine.sio" 7
+    reject "$dir/match_drop.sio" E040
+    reject "$dir/match_wild.sio" E040
+    reject "$dir/match_miss.sio" E040
+    # The guard must be rejected even if its failed path also reports
+    # a surviving strict binding at function exit.
+    reject "$dir/match_guard.sio" E039 'E039|E040'
     echo "linear refill cases=$cases failures=$failures"
-    [[ $cases == 15 && $failures == 0 ]]
+    [[ $cases == 24 && $failures == 0 ]]
     echo LINEAR_REFILL_LANGUAGE_OK
     ;;
 *) exit 2 ;;

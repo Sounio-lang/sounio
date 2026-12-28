@@ -97,6 +97,38 @@ def exitRow (n : Nat) : Nat :=
   else if strict.contains true && strict.contains false then 40
   else (if strict.contains true then 1 else 0) + (if affine.contains true then 2 else 0)
 
+-- Only an unconditional arm covers a scalar regardless of guards. A pair
+-- of Boolean patterns also covers the two-element domain.
+structure Arm where
+  guarded : Bool
+  anyValue : Bool
+  yes : Bool
+  no : Bool
+
+def covers (a : Arm) (b : Bool) : Bool :=
+  !a.guarded && (a.anyValue || (if b then a.yes else a.no))
+
+def complete (arms : List Arm) (boolean : Bool) : Bool :=
+  arms.any (fun a => !a.guarded && a.anyValue) ||
+  (boolean && arms.any (fun a => !a.guarded && a.yes) &&
+              arms.any (fun a => !a.guarded && a.no))
+
+theorem boolean_covered (arms : List Arm) :
+    complete arms true = true ↔ ∀ b : Bool, ∃ a ∈ arms, covers a b = true := by
+  simp [complete, covers, Bool.forall_bool, and_or_left, exists_or]
+  <;> grind
+
+theorem open_covered (arms : List Arm) :
+    complete arms false = true ↔ ∃ a ∈ arms, a.guarded = false ∧ a.anyValue = true := by
+  simp [complete]
+
+def armDigit (n : Nat) : Arm :=
+  ⟨n % 8 ≥ 4, n % 4 == 1, n % 4 == 2, n % 4 == 3⟩
+
+def matchRow (n : Nat) : Nat :=
+  let arms := [armDigit n, armDigit (n / 8), armDigit (n / 64)]
+  if complete arms (n ≥ 512) then 0 else 1
+
 end LinearRefill
 
 #print axioms LinearRefill.slot_exact
@@ -105,3 +137,5 @@ end LinearRefill
 #print axioms LinearRefill.strict_exit_agreement
 #print axioms LinearRefill.affine_exit_available
 #print axioms LinearRefill.strict_fold_exact
+#print axioms LinearRefill.boolean_covered
+#print axioms LinearRefill.open_covered
