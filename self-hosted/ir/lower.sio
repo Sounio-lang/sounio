@@ -236,6 +236,19 @@ struct LowerSoHessRow {
     h: [i64; 2080],
 }
 
+// Sensitivity and Hessian rows are keyed by spelling. Save only a row
+// hidden by a declaration. Assignments to other outer locals must survive.
+struct LowerHiddenRow {
+    name: Name,
+    row: i64,
+    depth: i64,
+    residual: i64,
+    written: i64,
+    sens: [i64; 64],
+    hess: [i64; 2080],
+    parent: Option<Box<LowerHiddenRow>>,
+}
+
 struct LowerFoBindTable {
     names: [Name; 128],
     sens: [i64; 8192],
@@ -33812,6 +33825,7 @@ impl Lowerer {
             Some(blk) => {
                 var current = &(*blk).stmts
                 var lo = self
+                var hidden: Option<Box<LowerHiddenRow>> = None
                 var last_v: i64 = -1
                 var found = false
                 // #1706: an arm's own `let`s must be bound before its tail is
@@ -33833,6 +33847,7 @@ impl Lowerer {
                             let mutable_slot = stmt_ref.kind == StmtKind::StmtVar
                             if (stmt_ref.kind == StmtKind::StmtLet || mutable_slot) && !skip_later_expr {
                                 if lower_opt_expr_relower_safe(&stmt_ref.expr) {
+                                    hidden = lo.fo_save_hidden(stmt_ref.name,hidden)
                                     let lp = lo.lower_let_stmt_ref(stmt_ref, mutable_slot)
                                     lo = lp.0
                                 } else {
@@ -33891,6 +33906,7 @@ impl Lowerer {
                     }
                 }
                 lo.scope_depth = lo.scope_depth - 1
+                lo = lo.fo_restore_hidden(hidden)
                 (*lo.locals).count = saved_tail_locals
                 if found {
                     (lo, last_v)
@@ -39534,8 +39550,85 @@ impl Lowerer {
         }
     }
 
+    fn fo_visible_row(self, name: Name) -> i64 with Mut, Panic, Div {
+        var i: i64 = 0
+        while i < self.fo_bind_count {
+            if ir_name_eq((*self.fo_bind).names[i as usize], name) { return i }
+            i = i + 1
+        }
+        -1
+    }
+
+    fn fo_save_hidden(self, name: Name, parent: Option<Box<LowerHiddenRow>>) -> Option<Box<LowerHiddenRow>> with Mut, Panic, Div, Alloc {
+        if self.local_decl_scope(name) < 0 { return parent }
+        let row = self.fo_visible_row(name)
+        var saved = Box::new(LowerHiddenRow {
+            name: name, row: row, depth: 0, residual: -1, written: 0,
+            sens: [-1; 64], hess: [-1; 2080], parent: parent
+        })
+        if row >= 0 {
+            (*saved).depth = (*self.fo_bind).depth[row as usize]
+            (*saved).residual = (*self.fo_bind).resid[row as usize]
+            (*saved).written = FO_RESID_NZ[row as usize]
+            var k: i64 = 0
+            while k < FO_MAX_CH {
+                (*saved).sens[k as usize] = (*self.fo_bind).sens[(row * FO_MAX_CH + k) as usize]
+                k = k + 1
+            }
+            if self.so_enabled {
+                var h: i64 = 0
+                while h < 2080 {
+                    (*saved).hess[h as usize] = (*self.big).so_bind_hess[(row * 2080 + h) as usize]
+                    h = h + 1
+                }
+            }
+        }
+        Some(saved)
+    }
+
+    fn fo_restore_hidden(self, saved: Option<Box<LowerHiddenRow>>) -> Lowerer with Mut, Panic, Div {
+        var lo = self
+        var cur = saved
+        while true {
+            match cur {
+                None => break
+                Some(mark) => {
+                    let row = lo.fo_visible_row((*mark).name)
+                    if row >= 0 {
+                        var table = lo.fo_bind
+                        (*table).depth[row as usize] = (*mark).depth
+                        (*table).resid[row as usize] = (*mark).residual
+                        FO_RESID_NZ[row as usize] = (*mark).written
+                        var k: i64 = 0
+                        while k < FO_MAX_CH {
+                            (*table).sens[(row * FO_MAX_CH + k) as usize] = (*mark).sens[k as usize]
+                            k = k + 1
+                        }
+                        if lo.so_enabled {
+                            var bg = lo.big
+                            var h: i64 = 0
+                            while h < 2080 {
+                                (*bg).so_bind_hess[(row * 2080 + h) as usize] = (*mark).hess[h as usize]
+                                h = h + 1
+                            }
+                            lo.big = bg
+                        }
+                        if (*mark).row < 0 {
+                            (*table).names[row as usize] = ir_empty_name()
+                            if row + 1 == lo.fo_bind_count { lo.fo_bind_count = row }
+                        }
+                        lo.fo_bind = table
+                    }
+                    cur = (*mark).parent
+                }
+            }
+        }
+        lo
+    }
+
     fn lower_block_ref(self, blk: &Block) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
         var lo = self
+        var hidden: Option<Box<LowerHiddenRow>> = None
         let capture_tail = lo.capture_block_tail
         lo.capture_block_tail = false
         if lower_live_diag_enabled() { print("lower_live: block_begin\n") }
@@ -39567,6 +39660,9 @@ impl Lowerer {
                     match (*list).tail {
                         Some(rest) => { is_tail_stmt = false }
                         _ => { is_tail_stmt = true }
+                    }
+                    if stmt_ref.kind == StmtKind::StmtLet || stmt_ref.kind == StmtKind::StmtVar {
+                        hidden = lo.fo_save_hidden(stmt_ref.name, hidden)
                     }
                     let value_tail = capture_tail && is_tail_stmt && stmt_ref.kind == StmtKind::StmtExpr
                     if value_tail {
@@ -39672,6 +39768,7 @@ impl Lowerer {
         if lo.scope_depth > 0 {
             lo.scope_depth = lo.scope_depth - 1
         }
+        lo = lo.fo_restore_hidden(hidden)
         (*lo.locals).count = saved_local_count
         if lower_live_diag_enabled() {
             print("lower_live: block_end reg=")
