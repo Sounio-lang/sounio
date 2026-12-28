@@ -14,15 +14,103 @@
 // State values: 0 = Owned (unborrowed), 1 = SharedBorrow, 2 = ExclusiveBorrow
 // shared_count tracks number of active shared borrows
 
-// Two snapshot slots per nested `if` level; 16 levels of nesting are tracked.
-// Beyond that the merge degrades to the old sequential behaviour rather than
-// misreporting.
+// Retain the historical snapshot storage layout through bootstrap parity.
+// The checker now stores the two branch states in each conditional frame.
 use parser::ast::{name_eq}
 pub const MAX_BRANCH_LEVELS: i64 = 16
 pub const MAX_BRANCH_SNAP: i64 = 32
 const BRANCH_SNAP_PLANE: i64 = 4096   // 128 entries * MAX_BRANCH_SNAP
 
+// A closure may inspect an owner without consuming it. Retain the lexical
+// slot and its incarnation, independent of temporary loan release and names.
+pub struct BorrowUse {
+    pub slot: i64,
+    pub generation: i64,
+    pub created: i64,
+    pub called: i64,
+    pub tail: Option<Box<BorrowUse>>,
+}
+
+pub struct ObservedPlace {
+    pub name: Name,
+    pub path: i64,
+}
+
+pub struct BorrowObservation {
+    pub projection: Option<Box<ObservedPlace>>,
+    pub created: i64,
+    pub slot: i64,
+    pub generation: i64,
+    pub exclusive: bool,
+    pub tail: Option<Box<BorrowObservation>>,
+}
+
+pub struct CallableRead {
+    pub signature: i64,
+    pub slot: i64,
+    pub written: i64,
+    pub read_at: i64,
+    pub tail: Option<Box<CallableRead>>,
+}
+
+// Persistent tree sorted by declaration index. Zero denotes an intact
+// field, -1 a complete move, and a positive handle a partially moved child.
+pub struct MovedField {
+    pub index: i64,
+    pub child: i64,
+    pub next: i64,
+}
+
+pub fn moved_child(head: i64, index: i64) -> i64 with Mut, Panic, Div {
+    var cur = head
+    while cur > 0 {
+        let node = cur as *mut MovedField
+        if (*node).index == index { return (*node).child }
+        if (*node).index > index { break }
+        cur = (*node).next
+    }
+    0
+}
+
+pub fn moved_update(head: i64, index: i64, child: i64) -> i64 with Mut, Panic, Div, Alloc {
+    var key = index
+    var value = child
+    var tail = head
+    if head > 0 {
+        let node = head as *mut MovedField
+        if (*node).index == index {
+            tail = (*node).next
+        } else if (*node).index < index {
+            key = (*node).index
+            value = (*node).child
+            tail = moved_update((*node).next, index, child)
+        }
+    }
+    let fresh = Box::new(MovedField { index: key, child: value, next: tail })
+    (fresh as *mut MovedField) as i64
+}
+
+pub fn moved_equal(xs: i64, ys: i64) -> bool with Mut, Panic, Div {
+    var a = xs
+    var b = ys
+    while a != b {
+        if a <= 0 || b <= 0 { return false }
+        let x = a as *mut MovedField
+        let y = b as *mut MovedField
+        if (*x).index != (*y).index || !moved_equal((*x).child, (*y).child) { return false }
+        a = (*x).next
+        b = (*y).next
+    }
+    true
+}
+
 pub struct BorrowEntry {
+    pub moved: i64,
+    pub callable_write: i64,
+    pub callable: i64,  // current mutable function signature, -1 for other slots
+    pub generation: i64,
+    pub observations: i64,
+    pub mutations: i64,
     pub name: Name,
     pub state: i64,          // 0=Owned, 1=SharedBorrow, 2=ExclusiveBorrow
     pub shared_count: i64,   // Number of active shared borrows
@@ -35,11 +123,12 @@ pub struct BorrowEntry {
 
 fn empty_borrow_entry() -> BorrowEntry {
     BorrowEntry {
+        generation: 0, observations: 0, mutations: 0, callable: -1, callable_write: 0,
         name: Name { buf: [0; 384], len: 0 },
         state: 0,
         shared_count: 0,
         is_linear: false,
-        consumed: false,
+        moved: 0, consumed: false,
         is_affine: false,
         scope_depth: 0,
         provenance: 0,
@@ -51,12 +140,17 @@ fn empty_borrow_entry() -> BorrowEntry {
 // ============================================================
 
 pub struct BorrowEnv {
+    pub field_reads: Option<Box<BorrowObservation>>,
+    pub callable_reads: Option<Box<CallableRead>>,
+    pub watch_clock: i64,
+    pub uses: Option<Box<BorrowUse>>,
     pub entries: [BorrowEntry; 128],
+    pub extra: i64,
     pub count: i64,
     pub scope_starts: [i64; 64],
     pub scope_depth: i64,
     pub return_start: i64,   // first borrow entry owned by the current callable
-    pub branch_depth: i64,   // nesting level of `if` currently being checked
+    pub branch_depth: i64,   // reserved legacy layout
     // Snapshots of `consumed`, laid out FLAT as entry-major
     // [entry * MAX_BRANCH_SNAP + 2*level (+1)], so the write is a single-level
     // indexed store rather than the known-fragile `entries[i].snap[j]` shape.
@@ -110,9 +204,70 @@ pub fn borrow_paths_overlap(a: Name, b: Name) -> bool with Mut, Panic, Div {
     long.buf[short.len as usize] == 46 as i8
 }
 
+// Positive binary keys encode a path ending at 1, low bit first.
+// Rebuild only that path. Previously saved environments and loop exits
+// keep their old roots and can never see writes on a sibling branch.
+struct BorrowNode {
+    even: i64,
+    odd: i64,
+    value: i64,
+}
+
+fn borrow_tree_get(root: i64, key: i64) -> i64 with Mut, Panic, Div {
+    var cursor = root
+    var k = key
+    while cursor != 0 {
+        let node = cursor as *mut BorrowNode
+        if k == 1 { return (*node).value }
+        if k % 2 == 0 { cursor = (*node).even } else { cursor = (*node).odd }
+        k = k / 2
+    }
+    0
+}
+
+fn borrow_tree_put(root: i64, key: i64, value: i64) -> i64 with Mut, Panic, Div, Alloc {
+    var node = BorrowNode { even: 0, odd: 0, value: 0 }
+    if root != 0 {
+        let address = root as *mut BorrowNode
+        node = *address
+    }
+    if key == 1 {
+        node.value = value
+    } else if key % 2 == 0 {
+        node.even = borrow_tree_put(node.even,key / 2,value)
+    } else {
+        node.odd = borrow_tree_put(node.odd,key / 2,value)
+    }
+    let fresh = Box::new(node)
+    (fresh as *mut BorrowNode) as i64
+}
+
+fn borrow_extra_entry(root: i64, index: i64) -> BorrowEntry with Mut, Panic, Div {
+    let raw = borrow_tree_get(root,index - 127)
+    if raw == 0 { return empty_borrow_entry() }
+    let address = raw as *mut BorrowEntry
+    let copy = *address
+    copy
+}
+
+pub fn borrow_entry(env: &BorrowEnv, index: i64) -> BorrowEntry with Mut, Panic, Div {
+    if index < 128 { return env.entries[index] }
+    borrow_extra_entry(env.extra,index)
+}
+
+pub fn borrow_store(env: &!BorrowEnv, index: i64, entry: BorrowEntry) with Mut, Panic, Div, Alloc {
+    if index < 128 {
+        env.entries[index] = entry
+    } else {
+        let fresh = Box::new(entry)
+        env.extra = borrow_tree_put(env.extra,index - 127,(fresh as *mut BorrowEntry) as i64)
+    }
+}
+
 pub fn borrow_env_new() -> BorrowEnv {
     BorrowEnv {
-        entries: [empty_borrow_entry(); 128],
+        watch_clock: 0, uses: None, field_reads: None, callable_reads: None,
+        entries: [empty_borrow_entry(); 128], extra: 0,
         count: 0,
         scope_starts: [0; 64],
         scope_depth: 0,
@@ -138,7 +293,7 @@ impl BorrowEnv {
         env
     }
 
-    fn pop_scope(self) -> BorrowEnv with Mut, Panic, Div {
+    fn pop_scope(self) -> BorrowEnv with Mut, Panic, Div, Alloc {
         var env = self
         if env.scope_depth > 0 {
             env.scope_depth = env.scope_depth - 1
@@ -146,8 +301,10 @@ impl BorrowEnv {
             let scope_start = env.scope_starts[env.scope_depth]
             var i = scope_start
             while i < env.count {
-                env.entries[i].state = 0
-                env.entries[i].shared_count = 0
+                var changed = borrow_entry(&env,i)
+                changed.state = 0
+                changed.shared_count = 0
+                borrow_store(&!env,i,changed)
                 i = i + 1
             }
             env.count = scope_start
@@ -156,46 +313,22 @@ impl BorrowEnv {
     }
 
     // Register a variable for borrow tracking.
-    // Returns (env, 0) when the binding is recorded, or when a non-linear name
-    // is dropped because the table is full (pre-existing borrow-precision limit).
-    // A linear or affine binding that does not fit returns E275: the 128-entry
-    // table is not enlarged (it sits on the checker frame), and silently
-    // dropping the name lets a later use skip E268 / E039.
-    fn track(self, name: Name, is_linear: bool) -> (BorrowEnv, i64) with Mut, Panic, Div {
+    // Keep ordinary bindings too. A later loan or shadow can depend on them.
+    // Slots past the inline prefix share the same persistent store as track_mut.
+    fn track(self, name: Name, is_linear: bool) -> (BorrowEnv, i64) with Mut, Panic, Div, Alloc {
         var env = self
-        if env.count < 128 {
-            env.entries[env.count] = BorrowEntry {
-                name: name,
-                state: 0,
-                shared_count: 0,
-                is_linear: is_linear,
-                consumed: false,
-                is_affine: false,
-                scope_depth: env.scope_depth,
-                provenance: 0,
-            }
-            env.count = env.count + 1
-            return (env, 0)
-        }
-        if is_linear {
-            return (env, 275)
-        }
-        (env, 0)
+        let code = borrow_track_mut(&!env,name,is_linear)
+        (env, code)
     }
 
-    // #1263: mark the most recent binding of `name` as affine. Affine values are
-    // tracked like linear ones for the second-use check (E268 if affine, E039
-    // if linear) but are exempt from the must-consume check (E040). The if-join ORs
-    // their consumed flag (see checker_merge_if_branches_inplace): disagreement
-    // between arms is legal, a later use on the arm that spent the value is not.
-    // Callers must not call this when track returned E275 — find would otherwise
-    // stamp an outer binding of the same name.
-    fn mark_affine(self, name: Name) -> BorrowEnv with Mut, Panic, Div {
+    fn mark_affine(self, name: Name) -> BorrowEnv with Mut, Panic, Div, Alloc {
         var env = self
         let idx = env.find(name)
         if idx >= 0 {
-            env.entries[idx].is_linear = true
-            env.entries[idx].is_affine = true
+            var changed = borrow_entry(&env,idx)
+            changed.is_linear = true
+            changed.is_affine = true
+            borrow_store(&!env,idx,changed)
         }
         env
     }
@@ -204,7 +337,7 @@ impl BorrowEnv {
     fn find(self, name: Name) -> i64 with Mut, Panic, Div {
         var i = self.count - 1
         while i >= 0 {
-            if name_eq(self.entries[i].name, name) {
+            if name_eq(borrow_entry(&self,i).name, name) {
                 return i
             }
             i = i - 1
@@ -218,85 +351,96 @@ impl BorrowEnv {
     fn scope_depth_of(self, name: Name) -> i64 with Mut, Panic, Div {
         let idx = self.find(name)
         if idx < 0 { return -1 }
-        self.entries[idx].scope_depth
+        borrow_entry(&self,idx).scope_depth
     }
 
     // Escape provenance of a binding (0=first-class, 1=local); 0 if not tracked.
     fn provenance_of(self, name: Name) -> i64 with Mut, Panic, Div {
         let idx = self.find(name)
         if idx < 0 { return 0 }
-        self.entries[idx].provenance
+        borrow_entry(&self,idx).provenance
     }
 
     // Record the escape provenance of a binding (set after track at let/var sites).
-    fn set_provenance(self, name: Name, prov: i64) -> BorrowEnv with Mut, Panic, Div {
+    fn set_provenance(self, name: Name, prov: i64) -> BorrowEnv with Mut, Panic, Div, Alloc {
         var env = self
         let idx = env.find(name)
         if idx >= 0 {
-            env.entries[idx].provenance = prov
+            var changed = borrow_entry(&env,idx)
+            changed.provenance = prov
+            borrow_store(&!env,idx,changed)
         }
         env
     }
 
     // Try to take a shared borrow (&x)
     // Returns (updated env, error_code) where error_code 0 = ok, 37 = conflict
-    fn try_shared_borrow(self, name: Name) -> (BorrowEnv, i64) with Mut, Panic, Div {
+    fn try_shared_borrow(self, name: Name) -> (BorrowEnv, i64) with Mut, Panic, Div, Alloc {
         var env = self
         let idx = env.find(name)
         if idx < 0 {
             // Variable not tracked — allow (may be a global or external)
             return (env, 0)
         }
-        let entry = env.entries[idx]
+        let entry = borrow_entry(&env,idx)
         // Borrowing a moved linear owner must remain a use-after-move error.
-        if entry.is_linear && entry.consumed { return (env, 39) }
+        if entry.is_linear && (entry.consumed || entry.moved != 0) { return (env, 39) }
         if entry.state == 2 {
             // Cannot take shared borrow while exclusive borrow is active
             return (env, 37)
         }
         // Increment shared borrow count
-        env.entries[idx].state = 1
-        env.entries[idx].shared_count = entry.shared_count + 1
+        var changed = borrow_entry(&env,idx)
+        changed.state = 1
+        if entry.is_linear { changed.observations = entry.observations + 1 }
+        changed.shared_count = entry.shared_count + 1
+        borrow_store(&!env,idx,changed)
         (env, 0)
     }
 
     // Try to take an exclusive borrow (&!x)
     // Returns (updated env, error_code) where error_code 0 = ok, 38 = conflict
-    fn try_exclusive_borrow(self, name: Name) -> (BorrowEnv, i64) with Mut, Panic, Div {
+    fn try_exclusive_borrow(self, name: Name) -> (BorrowEnv, i64) with Mut, Panic, Div, Alloc {
         var env = self
         let idx = env.find(name)
         if idx < 0 {
             return (env, 0)
         }
-        let entry = env.entries[idx]
+        let entry = borrow_entry(&env,idx)
         // Borrowing a moved linear owner must remain a use-after-move error.
-        if entry.is_linear && entry.consumed { return (env, 39) }
+        if entry.is_linear && (entry.consumed || entry.moved != 0) { return (env, 39) }
         if entry.state != 0 {
             // Cannot take exclusive borrow while any borrow is active
             return (env, 38)
         }
-        env.entries[idx].state = 2
+        var changed = borrow_entry(&env,idx)
+        changed.state = 2
+        if entry.is_linear { changed.mutations = entry.mutations + 1 }
+        borrow_store(&!env,idx,changed)
         (env, 0)
     }
 
     // Mark a linear variable as consumed (moved)
     // Returns (updated env, error_code) where 0 = ok, 39 = already consumed
-    fn consume_linear(self, name: Name) -> (BorrowEnv, i64) with Mut, Panic, Div {
+    fn consume_linear(self, name: Name) -> (BorrowEnv, i64) with Mut, Panic, Div, Alloc {
         var env = self
         let idx = env.find(name)
         if idx < 0 {
             return (env, 0)
         }
-        let entry = env.entries[idx]
+        let entry = borrow_entry(&env,idx)
         if !entry.is_linear {
             return (env, 0)
         }
-        if entry.consumed {
+        if entry.consumed || entry.moved != 0 {
             // Double consumption: E039 for linear, E268 for affine (#1263)
             if entry.is_affine { return (env, 268) }
             return (env, 39)
         }
-        env.entries[idx].consumed = true
+        if borrow_has_live_child(&env,name) { return (env,38) }
+        var changed = borrow_entry(&env,idx)
+        changed.consumed = true
+        borrow_store(&!env,idx,changed)
         (env, 0)
     }
 
@@ -312,7 +456,7 @@ impl BorrowEnv {
         }
         var i = scope_start
         while i < env.count {
-            if env.entries[i].is_linear && !env.entries[i].is_affine && !env.entries[i].consumed {
+            if borrow_entry(&env,i).is_linear && !borrow_entry(&env,i).is_affine && !borrow_entry(&env,i).consumed {
                 unconsumed = unconsumed + 1
             }
             i = i + 1
@@ -327,25 +471,31 @@ impl BorrowEnv {
         if idx < 0 {
             return false
         }
-        let entry = self.entries[idx]
+        let entry = borrow_entry(&self,idx)
         entry.state != 0  // 0 = Owned, 1 = SharedBorrow, 2 = ExclusiveBorrow
     }
 
     // Release a borrow on a named variable, restoring it to Owned state.
     // Called after a function call returns to release borrows taken for parameters.
-    fn release_borrow(self, name: Name) -> BorrowEnv with Mut, Panic, Div {
+    fn release_borrow(self, name: Name) -> BorrowEnv with Mut, Panic, Div, Alloc {
         var env = self
         let idx = env.find(name)
         if idx >= 0 {
-            if env.entries[idx].state == 2 {
+            if borrow_entry(&env,idx).state == 2 {
                 // Exclusive borrow -> Owned
-                env.entries[idx].state = 0
-            } else if env.entries[idx].state == 1 {
+                var changed = borrow_entry(&env,idx)
+                changed.state = 0
+                borrow_store(&!env,idx,changed)
+            } else if borrow_entry(&env,idx).state == 1 {
                 // Decrement shared borrow count
-                env.entries[idx].shared_count = env.entries[idx].shared_count - 1
-                if env.entries[idx].shared_count <= 0 {
-                    env.entries[idx].state = 0
-                    env.entries[idx].shared_count = 0
+                var changed = borrow_entry(&env,idx)
+                changed.shared_count = changed.shared_count - 1
+                borrow_store(&!env,idx,changed)
+                if borrow_entry(&env,idx).shared_count <= 0 {
+                    var changed = borrow_entry(&env,idx)
+                    changed.state = 0
+                    changed.shared_count = 0
+                    borrow_store(&!env,idx,changed)
                 }
             }
         }
@@ -354,12 +504,14 @@ impl BorrowEnv {
 
     // Release all exclusive borrows in the current scope.
     // Used at loop iteration boundaries to allow re-borrowing in the next iteration.
-    fn release_exclusive_borrows(self) -> BorrowEnv with Mut, Panic, Div {
+    fn release_exclusive_borrows(self) -> BorrowEnv with Mut, Panic, Div, Alloc {
         var env = self
         var i: i64 = 0
         while i < env.count {
-            if env.entries[i].state == 2 {
-                env.entries[i].state = 0
+            if borrow_entry(&env,i).state == 2 {
+                var changed = borrow_entry(&env,i)
+                changed.state = 0
+                borrow_store(&!env,i,changed)
             }
             i = i + 1
         }
@@ -382,14 +534,16 @@ pub fn borrow_push_scope_mut(env: &!BorrowEnv) with Mut, Panic, Div {
     }
 }
 
-pub fn borrow_pop_scope_mut(env: &!BorrowEnv) with Mut, Panic, Div {
+pub fn borrow_pop_scope_mut(env: &!BorrowEnv) with Mut, Panic, Div, Alloc {
     if env.scope_depth > 0 {
         env.scope_depth = env.scope_depth - 1
         let scope_start = env.scope_starts[env.scope_depth]
         var i = scope_start
         while i < env.count {
-            env.entries[i].state = 0
-            env.entries[i].shared_count = 0
+            var changed = borrow_entry(env,i)
+            changed.state = 0
+            changed.shared_count = 0
+            borrow_store(env,i,changed)
             i = i + 1
         }
         env.count = scope_start
@@ -399,7 +553,7 @@ pub fn borrow_pop_scope_mut(env: &!BorrowEnv) with Mut, Panic, Div {
 pub fn borrow_find_idx(env: &BorrowEnv, name: Name) -> i64 with Mut, Panic, Div {
     var i = env.count - 1
     while i >= 0 {
-        if name_eq(env.entries[i].name, name) {
+        if name_eq(borrow_entry(env,i).name, name) {
             return i
         }
         i = i - 1
@@ -407,75 +561,71 @@ pub fn borrow_find_idx(env: &BorrowEnv, name: Name) -> i64 with Mut, Panic, Div 
     -1
 }
 
-pub fn borrow_track_mut(env: &!BorrowEnv, name: Name, is_linear: bool) -> i64 with Mut, Panic, Div {
-    if env.count < 128 {
-        env.entries[env.count] = BorrowEntry {
-            name: name,
-            state: 0,
-            shared_count: 0,
-            is_linear: is_linear,
-            consumed: false,
-            is_affine: false,
-            scope_depth: env.scope_depth,
-            provenance: 0,
-        }
-        env.count = env.count + 1
-        return 0
+pub fn borrow_track_mut(env: &!BorrowEnv, name: Name, is_linear: bool) -> i64 with Mut, Panic, Div, Alloc {
+    let generation = borrow_entry(env,env.count).generation + 1
+    let entry = BorrowEntry {
+        generation: generation, observations: 0, mutations: 0, callable: -1, callable_write: 0,
+        name: name, state: 0, shared_count: 0, is_linear: is_linear,
+        moved: 0, consumed: false, is_affine: false,
+        scope_depth: env.scope_depth, provenance: 0,
     }
-    if is_linear {
-        return 275
-    }
+    borrow_store(env,env.count,entry)
+    env.count = env.count + 1
     0
 }
 
-pub fn borrow_mark_affine_mut(env: &!BorrowEnv, name: Name) with Mut, Panic, Div {
+pub fn borrow_mark_affine_mut(env: &!BorrowEnv, name: Name) with Mut, Panic, Div, Alloc {
     var i = env.count - 1
     var idx: i64 = -1
     while i >= 0 {
-        if name_eq(env.entries[i].name, name) {
+        if name_eq(borrow_entry(env,i).name, name) {
             idx = i
             i = -1
         }
         i = i - 1
     }
     if idx >= 0 {
-        env.entries[idx].is_linear = true
-        env.entries[idx].is_affine = true
+        var changed = borrow_entry(env,idx)
+        changed.is_linear = true
+        changed.is_affine = true
+        borrow_store(env,idx,changed)
     }
 }
 
 pub fn borrow_scope_depth_of(env: &BorrowEnv, name: Name) -> i64 with Mut, Panic, Div {
     let idx = borrow_find_idx(env, name)
     if idx < 0 { return -1 }
-    env.entries[idx].scope_depth
+    borrow_entry(env,idx).scope_depth
 }
 
 pub fn borrow_provenance_of(env: &BorrowEnv, name: Name) -> i64 with Mut, Panic, Div {
     let idx = borrow_find_idx(env, name)
     if idx < 0 { return 0 }
-    env.entries[idx].provenance
+    borrow_entry(env,idx).provenance
 }
 
-pub fn borrow_set_provenance_mut(env: &!BorrowEnv, name: Name, prov: i64) with Mut, Panic, Div {
+pub fn borrow_set_provenance_mut(env: &!BorrowEnv, name: Name, prov: i64) with Mut, Panic, Div, Alloc {
     var i = env.count - 1
     var idx: i64 = -1
     while i >= 0 {
-        if name_eq(env.entries[i].name, name) {
+        if name_eq(borrow_entry(env,i).name, name) {
             idx = i
             i = -1
         }
         i = i - 1
     }
     if idx >= 0 {
-        env.entries[idx].provenance = prov
+        var changed = borrow_entry(env,idx)
+        changed.provenance = prov
+        borrow_store(env,idx,changed)
     }
 }
 
-pub fn borrow_try_shared_borrow_mut(env: &!BorrowEnv, name: Name) -> i64 with Mut, Panic, Div {
+pub fn borrow_try_shared_borrow_mut(env: &!BorrowEnv, name: Name) -> i64 with Mut, Panic, Div, Alloc {
     var i = env.count - 1
     var idx: i64 = -1
     while i >= 0 {
-        if name_eq(env.entries[i].name, name) {
+        if name_eq(borrow_entry(env,i).name, name) {
             idx = i
             i = -1
         }
@@ -484,21 +634,24 @@ pub fn borrow_try_shared_borrow_mut(env: &!BorrowEnv, name: Name) -> i64 with Mu
     if idx < 0 {
         return 0
     }
-    let entry = env.entries[idx]
-    if entry.is_linear && entry.consumed { return 39 }
+    let entry = borrow_entry(env,idx)
+    if entry.is_linear && (entry.consumed || entry.moved != 0) { return 39 }
     if entry.state == 2 {
         return 37
     }
-    env.entries[idx].state = 1
-    env.entries[idx].shared_count = entry.shared_count + 1
+    var changed = borrow_entry(env,idx)
+    changed.state = 1
+    if entry.is_linear { changed.observations = entry.observations + 1 }
+    changed.shared_count = entry.shared_count + 1
+    borrow_store(env,idx,changed)
     0
 }
 
-pub fn borrow_try_exclusive_borrow_mut(env: &!BorrowEnv, name: Name) -> i64 with Mut, Panic, Div {
+pub fn borrow_try_exclusive_borrow_mut(env: &!BorrowEnv, name: Name) -> i64 with Mut, Panic, Div, Alloc {
     var i = env.count - 1
     var idx: i64 = -1
     while i >= 0 {
-        if name_eq(env.entries[i].name, name) {
+        if name_eq(borrow_entry(env,i).name, name) {
             idx = i
             i = -1
         }
@@ -507,20 +660,33 @@ pub fn borrow_try_exclusive_borrow_mut(env: &!BorrowEnv, name: Name) -> i64 with
     if idx < 0 {
         return 0
     }
-    let entry = env.entries[idx]
-    if entry.is_linear && entry.consumed { return 39 }
+    let entry = borrow_entry(env,idx)
+    if entry.is_linear && (entry.consumed || entry.moved != 0) { return 39 }
     if entry.state != 0 {
         return 38
     }
-    env.entries[idx].state = 2
+    var changed = borrow_entry(env,idx)
+    changed.state = 2
+    if entry.is_linear { changed.mutations = entry.mutations + 1 }
+    borrow_store(env,idx,changed)
     0
 }
 
-pub fn borrow_consume_linear_mut(env: &!BorrowEnv, name: Name) -> i64 with Mut, Panic, Div {
+fn borrow_has_live_child(env: &BorrowEnv, name: Name) -> bool with Mut, Panic, Div {
+    var i: i64 = 0
+    while i < env.count {
+        if borrow_entry(env,i).state != 0 && borrow_name_is_path(borrow_entry(env,i).name) &&
+           borrow_paths_overlap(borrow_entry(env,i).name,name) { return true }
+        i = i+1
+    }
+    false
+}
+
+pub fn borrow_consume_linear_mut(env: &!BorrowEnv, name: Name) -> i64 with Mut, Panic, Div, Alloc {
     var i = env.count - 1
     var idx: i64 = -1
     while i >= 0 {
-        if name_eq(env.entries[i].name, name) {
+        if name_eq(borrow_entry(env,i).name, name) {
             idx = i
             i = -1
         }
@@ -529,15 +695,18 @@ pub fn borrow_consume_linear_mut(env: &!BorrowEnv, name: Name) -> i64 with Mut, 
     if idx < 0 {
         return 0
     }
-    let entry = env.entries[idx]
+    let entry = borrow_entry(env,idx)
     if !entry.is_linear {
         return 0
     }
-    if entry.consumed {
+    if entry.consumed || entry.moved != 0 {
         if entry.is_affine { return 268 }
         return 39
     }
-    env.entries[idx].consumed = true
+    if borrow_has_live_child(env,name) { return 38 }
+    var changed = borrow_entry(env,idx)
+    changed.consumed = true
+    borrow_store(env,idx,changed)
     0
 }
 
@@ -554,7 +723,7 @@ pub fn borrow_count_unconsumed_from(env: &BorrowEnv, start: i64) -> i64 with Mut
     var unconsumed: i64 = 0
     var i = start
     while i < env.count {
-        if env.entries[i].is_linear && !env.entries[i].is_affine && !env.entries[i].consumed {
+        if borrow_entry(env,i).is_linear && !borrow_entry(env,i).is_affine && !borrow_entry(env,i).consumed {
             unconsumed = unconsumed + 1
         }
         i = i + 1
@@ -567,39 +736,585 @@ pub fn borrow_is_borrowed(env: &BorrowEnv, name: Name) -> bool with Mut, Panic, 
     if idx < 0 {
         return false
     }
-    let entry = env.entries[idx]
+    let entry = borrow_entry(env,idx)
     entry.state != 0
 }
 
-pub fn borrow_release_borrow_mut(env: &!BorrowEnv, name: Name) with Mut, Panic, Div {
+pub fn borrow_release_borrow_mut(env: &!BorrowEnv, name: Name) with Mut, Panic, Div, Alloc {
     var i = env.count - 1
     var idx: i64 = -1
     while i >= 0 {
-        if name_eq(env.entries[i].name, name) {
+        if name_eq(borrow_entry(env,i).name, name) {
             idx = i
             i = -1
         }
         i = i - 1
     }
     if idx >= 0 {
-        if env.entries[idx].state == 2 {
-            env.entries[idx].state = 0
-        } else if env.entries[idx].state == 1 {
-            env.entries[idx].shared_count = env.entries[idx].shared_count - 1
-            if env.entries[idx].shared_count <= 0 {
-                env.entries[idx].state = 0
-                env.entries[idx].shared_count = 0
+        if borrow_entry(env,idx).state == 2 {
+            var changed = borrow_entry(env,idx)
+            changed.state = 0
+            borrow_store(env,idx,changed)
+        } else if borrow_entry(env,idx).state == 1 {
+            var changed = borrow_entry(env,idx)
+            changed.shared_count = changed.shared_count - 1
+            borrow_store(env,idx,changed)
+            if borrow_entry(env,idx).shared_count <= 0 {
+                var changed = borrow_entry(env,idx)
+                changed.state = 0
+                changed.shared_count = 0
+                borrow_store(env,idx,changed)
             }
         }
     }
 }
 
-pub fn borrow_release_exclusive_borrows_mut(env: &!BorrowEnv) with Mut, Panic, Div {
+pub fn borrow_release_exclusive_borrows_mut(env: &!BorrowEnv) with Mut, Panic, Div, Alloc {
     var i: i64 = 0
     while i < env.count {
-        if env.entries[i].state == 2 {
-            env.entries[i].state = 0
+        if borrow_entry(env,i).state == 2 {
+            var changed = borrow_entry(env,i)
+            changed.state = 0
+            borrow_store(env,i,changed)
         }
         i = i + 1
     }
+}
+
+// Index by lexical slot, including consumed slots. A refill must preserve
+// availability on every back edge and every exit with a zero-trip peer.
+pub struct LoopSlot {
+    pub back_callable: i64,
+    pub exit_write: i64,
+    pub exit_callable: i64,
+    pub exit_generation: i64,
+    pub back_generation: i64,
+    pub before_moved: i64,
+    pub exit_moved: i64,
+    pub exit_consumed: bool,
+    pub available: bool,
+}
+
+fn borrow_empty_loop_slot() -> LoopSlot {
+    LoopSlot {
+        back_callable: -1, exit_write: 0, exit_callable: -1,
+        exit_generation: 0, back_generation: 0, before_moved: 0,
+        exit_moved: 0, exit_consumed: false, available: false,
+    }
+}
+
+pub struct LoopLinearEntry {
+    pub extra: i64,
+    pub watch_clock: i64,
+    pub seen_exit: bool,
+    pub conflict: bool,
+    pub count: i64,
+}
+
+pub fn borrow_empty_loop() -> LoopLinearEntry {
+    LoopLinearEntry {
+        extra: 0,
+        watch_clock: 0, count: 0, seen_exit: false, conflict: false,
+    }
+}
+
+pub fn borrow_loop_slot(state: &LoopLinearEntry, index: i64) -> LoopSlot with Mut, Panic, Div {
+    let raw = borrow_tree_get(state.extra,index + 1)
+    if raw == 0 { return borrow_empty_loop_slot() }
+    let address = raw as *mut LoopSlot
+    let copy = *address
+    copy
+}
+
+pub fn borrow_loop_store(state: &!LoopLinearEntry, index: i64, slot: LoopSlot) with Mut, Panic, Div, Alloc {
+    let fresh = Box::new(slot)
+    state.extra = borrow_tree_put(state.extra,index + 1,(fresh as *mut LoopSlot) as i64)
+}
+
+// A strict slot must agree across every reachable exit, including when
+// initially empty. Affine slots remain usable only if no exit consumed them.
+// Only the lexical prefix survives. Inner locals were checked at the jump.
+pub fn borrow_record_exit(env: &BorrowEnv, previous: LoopLinearEntry) -> LoopLinearEntry with Mut, Panic, Div, Alloc {
+    var state = previous
+    if env.count < state.count {
+        state.conflict = true
+        return state
+    }
+    var i: i64 = 0
+    while i < state.count {
+        var cell = borrow_loop_slot(&state,i)
+        let e = borrow_entry(env,i)
+        if e.is_linear {
+            if !state.seen_exit || cell.exit_generation < e.generation {
+                cell.exit_generation = e.generation
+            }
+            if !state.seen_exit {
+                cell.exit_moved = e.moved
+                cell.exit_consumed = e.consumed
+            } else if e.is_affine {
+                if e.consumed || !moved_equal(cell.exit_moved,e.moved) {
+                    cell.exit_consumed = true
+                    cell.exit_moved = 0
+                }
+            } else if cell.exit_consumed != e.consumed || !moved_equal(cell.exit_moved,e.moved) {
+                state.conflict = true
+            }
+            borrow_loop_store(&!state,i,cell)
+        }
+        i = i + 1
+    }
+    state.seen_exit = true
+    state
+}
+
+pub fn borrow_loop_entry(env: &BorrowEnv) -> LoopLinearEntry with Mut, Panic, Div, Alloc {
+    var state = borrow_empty_loop()
+    state.count = env.count
+    state.watch_clock = env.watch_clock
+    var i: i64 = 0
+    while i < state.count {
+        let entry = borrow_entry(env,i)
+        if entry.is_linear {
+            var cell = borrow_empty_loop_slot()
+            cell.before_moved = entry.moved
+            cell.available = !entry.consumed
+            borrow_loop_store(&!state,i,cell)
+        }
+        i = i + 1
+    }
+    state
+}
+
+// A value-producing loop has no zero-trip exit. Its break payload may
+// consume an outer value. Locals still have to be discharged after the
+// payload is checked, before the jump discards their scopes.
+pub fn borrow_loop_edge(env: &BorrowEnv, state: &LoopLinearEntry, value_exit: bool) -> i64 with Mut, Panic, Div {
+    if env.count < state.count { return 39 }
+    if !value_exit {
+        var i: i64 = 0
+        while i < state.count {
+            let entry = borrow_entry(env,i)
+            if entry.is_linear && !moved_equal(borrow_loop_slot(state,i).before_moved,entry.moved) { return 39 }
+            if entry.is_linear && borrow_loop_slot(state,i).available == entry.consumed {
+                if entry.consumed { return 39 }
+                if !entry.is_affine { return 40 }
+            }
+            i = i + 1
+        }
+    }
+    if borrow_count_unconsumed_from(env, state.count) > 0 { return 40 }
+    0
+}
+
+// Guarded arms may all fail. Only unguarded arms establish total coverage.
+// For an open scalar domain, both Boolean literals still do not suffice.
+pub struct ScalarCoverage {
+    pub any_value: bool,
+    pub yes: bool,
+    pub no: bool,
+}
+
+pub fn borrow_empty_coverage() -> ScalarCoverage {
+    ScalarCoverage { any_value: false, yes: false, no: false }
+}
+
+pub fn borrow_cover_arm(previous: ScalarCoverage, guarded: bool, any_value: bool, yes: bool, no: bool) -> ScalarCoverage {
+    if guarded { return previous }
+    ScalarCoverage {
+        any_value: previous.any_value || any_value,
+        yes: previous.yes || yes,
+        no: previous.no || no,
+    }
+}
+
+pub fn borrow_match_may_miss(coverage: ScalarCoverage, boolean: bool) -> bool {
+    !coverage.any_value && !(boolean && coverage.yes && coverage.no)
+}
+
+// Product ownership. Unrestricted < affine < strict linear. References
+// contribute no owned slots. A strict component makes the whole product strict.
+pub fn borrow_product_join(left: i64, right: i64) -> i64 {
+    if left > right { left } else { right }
+}
+
+// One destructuring move can transfer each owned component at most once.
+// Only a strict component additionally requires at least one destination.
+pub fn borrow_projection_error(mode: i64, destinations: i64) -> i64 {
+    if mode == 2 && destinations == 0 { return 40 }
+    if mode == 2 && destinations > 1 { return 39 }
+    if mode == 1 && destinations > 1 { return 268 }
+    0
+}
+
+// 0 copies an unrestricted value, 1 keeps a borrowed view, 38 denies a move.
+// A projection authorizes only its immediate base, never a nested argument.
+pub fn borrow_deref_action(borrowed: bool, mode: i64, depth: i64, projection: i64) -> i64 {
+    if !borrowed || mode == 0 { return 0 }
+    if projection >= 0 && depth == projection { return 1 }
+    38
+}
+
+// 0 means the expression has already evaluated the receiver. For a direct
+// identifier defer the move (1) or call-scoped loan (2/3) until resolution.
+// A borrowed temporary still needs an owner to discharge a strict obligation.
+pub fn borrow_receiver_action(mode: i64, receiver: i64, reference: i64, named: bool) -> i64 {
+    if mode == 0 || receiver == 0 { return 0 }
+    if reference != 0 {
+        if receiver == 1 || (receiver == 3 && reference == 2) { return 38 }
+        // A temporary reference may already hold a loan from unary evaluation.
+        if !named { return 4 }
+        return 0
+    }
+    if named { return receiver }
+    if receiver != 1 && mode == 2 { return 40 }
+    0
+}
+
+pub fn borrow_begin_receiver(env: &!BorrowEnv, name: Name, action: i64) -> i64 with Mut, Panic, Div, Alloc {
+    if action == 4 { return 0 }
+    if action == 0 || action >= 38 { return action }
+    let idx = borrow_find_idx(env, name)
+    if idx < 0 { return 0 }
+    if borrow_entry(env,idx).consumed || borrow_entry(env,idx).moved != 0 {
+        if borrow_entry(env,idx).is_affine { return 268 }
+        return 39
+    }
+    var i: i64 = 0
+    while i < env.count {
+        if borrow_entry(env,i).state != 0 && (i == idx || borrow_paths_overlap(borrow_entry(env,i).name, name)) {
+            if action != 2 { return 38 }
+            if borrow_entry(env,i).state == 2 { return 37 }
+        }
+        i = i + 1
+    }
+    if action == 1 { return borrow_consume_linear_mut(env, name) }
+    if action == 2 { return borrow_try_shared_borrow_mut(env, name) }
+    borrow_try_exclusive_borrow_mut(env, name)
+}
+
+// Snapshot only the counters. Ownership is still determined by the normal
+// move checker. A moved capture is owned by the closure, not a live loan.
+pub struct BorrowReadSnapshot {
+    pub extra: i64,
+    pub moved: [i64; 128],
+    pub available: [bool; 128],
+    pub created: i64,
+    pub count: i64,
+    pub reads: [i64; 128],
+    pub writes: [i64; 128],
+    pub generation: [i64; 128],
+}
+
+pub fn borrow_read_snapshot(env: &!BorrowEnv) -> BorrowReadSnapshot with Mut, Panic, Div {
+    env.watch_clock = env.watch_clock + 1
+    var snap = BorrowReadSnapshot { extra: env.extra, moved: [0; 128], available: [false; 128], created: env.watch_clock, count: env.count, reads: [0; 128], writes: [0; 128], generation: [0; 128] }
+    var i: i64 = 0
+    while i < env.count && i < 128 {
+        let entry = borrow_entry(env,i)
+        snap.moved[i] = entry.moved
+        snap.available[i] = entry.is_linear && !entry.consumed
+        snap.reads[i] = entry.observations
+        snap.writes[i] = entry.mutations
+        snap.generation[i] = entry.generation
+        i = i + 1
+    }
+    snap
+}
+
+pub fn borrow_captured(snap: &BorrowReadSnapshot, index: i64, after: BorrowEntry) -> bool with Mut, Panic, Div {
+    if index < 128 {
+        return snap.available[index] && (after.consumed || !moved_equal(snap.moved[index],after.moved))
+    }
+    let before = borrow_extra_entry(snap.extra,index)
+    before.is_linear && !before.consumed && (after.consumed || !moved_equal(before.moved,after.moved))
+}
+
+fn borrow_snapshot_generation(snap: &BorrowReadSnapshot, index: i64) -> i64 with Mut, Panic, Div {
+    if index < 128 { return snap.generation[index] }
+    borrow_extra_entry(snap.extra,index).generation
+}
+
+// Each projected read records a single declaration path starting from
+// the intact root. A moved ancestor or descendant invalidates that read.
+pub fn moved_overlaps_path(tree: i64, path: i64) -> bool with Mut, Panic, Div {
+    if tree == 0 { return false }
+    if tree < 0 || path <= 0 { return true }
+    let step = path as *mut MovedField
+    moved_overlaps_path(moved_child(tree,(*step).index),(*step).child)
+}
+
+pub fn borrow_same_place(a: &BorrowObservation, b: &BorrowObservation) -> bool with Mut, Panic, Div {
+    match a.projection {
+        Some(x) => {
+            match b.projection {
+                Some(y) => return name_eq((*x).name,(*y).name) && moved_equal((*x).path,(*y).path),
+                None => return false
+            }
+        }
+        None => {
+            match b.projection {
+                Some(y) => return false,
+                None => return true
+            }
+        }
+    }
+    false
+}
+
+pub fn borrow_observe_field(env: &!BorrowEnv, slot: i64, exclusive: bool, place: Option<Box<ObservedPlace>>) with Mut, Panic, Div, Alloc {
+    env.watch_clock = env.watch_clock + 1
+    env.field_reads = Some(Box::new(BorrowObservation { projection: place, created: env.watch_clock,
+        slot: slot, generation: borrow_entry(env,slot).generation, exclusive: exclusive, tail: env.field_reads }))
+}
+
+pub fn borrow_read_dependencies(env: &BorrowEnv, snap: &BorrowReadSnapshot) -> Option<Box<BorrowObservation>> with Mut, Panic, Div, Alloc {
+    var result: Option<Box<BorrowObservation>> = None
+    var i = snap.count
+    while i > 0 {
+        i = i - 1
+        let entry = borrow_entry(env,i)
+        var reads: i64 = 0
+        var writes: i64 = 0
+        if i < 128 {
+            reads = snap.reads[i]
+            writes = snap.writes[i]
+        } else {
+            let before = borrow_extra_entry(snap.extra,i)
+            reads = before.observations
+            writes = before.mutations
+        }
+        let exclusive = entry.mutations != writes
+        if entry.is_linear && !entry.consumed && (exclusive || entry.observations != reads) {
+            result = Some(Box::new(BorrowObservation { projection: None, created: snap.created, slot: i, generation: borrow_snapshot_generation(snap,i), exclusive: exclusive, tail: result }))
+        }
+    }
+    var events = env.field_reads
+    while true {
+        match events {
+            None => break,
+            Some(event) => {
+                if (*event).created <= snap.created { break }
+                let slot = (*event).slot
+                if slot < snap.count && slot < env.count && borrow_snapshot_generation(snap,slot) == (*event).generation &&
+                   borrow_entry(env,slot).generation == (*event).generation && !borrow_entry(env,slot).consumed {
+                    let dep = BorrowObservation { projection: (*event).projection, created: snap.created, slot: slot,
+                        generation: (*event).generation, exclusive: (*event).exclusive, tail: result }
+                    if !borrow_has_read(result,&dep) { result = Some(Box::new(dep)) }
+                }
+                events = (*event).tail
+            }
+        }
+    }
+    result
+}
+
+// Keep the original creation clock as well as the slot and incarnation.
+// Two reads of the same owner may straddle a loop boundary.
+pub fn borrow_has_read(reads: Option<Box<BorrowObservation>>, item: &BorrowObservation) -> bool with Mut, Panic, Div {
+    var scan = reads
+    while true {
+        match scan {
+            None => break,
+            Some(old) => {
+                if (*old).slot == item.slot && (*old).generation == item.generation && borrow_same_place(&(*old),item) &&
+                   (*old).created == item.created && (*old).exclusive == item.exclusive { return true }
+                scan = (*old).tail
+            }
+        }
+    }
+    false
+}
+
+pub fn borrow_union_reads(left: Option<Box<BorrowObservation>>, right: Option<Box<BorrowObservation>>) -> Option<Box<BorrowObservation>> with Mut, Panic, Div, Alloc {
+    var result = left
+    var rest = right
+    while true {
+        match rest {
+            None => break,
+            Some(item) => {
+                if !borrow_has_read(result, &(*item)) {
+                    result = Some(Box::new(BorrowObservation { projection: (*item).projection, created: (*item).created, slot: (*item).slot,
+                        generation: (*item).generation, exclusive: (*item).exclusive, tail: result }))
+                }
+                rest = (*item).tail
+            }
+        }
+    }
+    result
+}
+
+// Replay needs the same incarnation and sufficient access. Keep exact
+// identity for the join above, since creation times affect outer loops.
+pub fn borrow_cover_clock(reads: Option<Box<BorrowObservation>>, item: &BorrowObservation) -> i64 with Mut, Panic, Div {
+    var scan = reads
+    var earliest: i64 = -1
+    while true {
+        match scan {
+            None => break,
+            Some(old) => {
+                if (*old).slot == item.slot && (*old).generation == item.generation && borrow_same_place(&(*old),item) &&
+                   ((*old).exclusive || !item.exclusive) {
+                    if earliest < 0 || (*old).created < earliest { earliest = (*old).created }
+                }
+                scan = (*old).tail
+            }
+        }
+    }
+    earliest
+}
+
+pub fn borrow_record_observation_use(env: &!BorrowEnv, dep: &BorrowObservation) with Mut, Panic, Div, Alloc {
+    env.watch_clock = env.watch_clock + 1
+    let event = BorrowUse { slot: dep.slot, generation: dep.generation, created: dep.created, called: env.watch_clock, tail: env.uses }
+    env.uses = Some(Box::new(event))
+}
+
+pub fn borrow_read_verdict(present: bool, same: bool, consumed: bool, affine: bool, state: i64, exclusive: bool) -> i64 {
+    if !present || !same || consumed {
+        if affine { return 268 }
+        return 39
+    }
+    if exclusive && state != 0 { return 38 }
+    if state == 2 { return 37 }
+    0
+}
+
+// Check after argument evaluation, since another argument may move an
+// observed owner. Propagate successful observations into an enclosing body.
+pub fn borrow_validate_reads(env: &!BorrowEnv, deps: Option<Box<BorrowObservation>>) -> i64 with Mut, Panic, Div, Alloc {
+    var cur = deps
+    while true {
+        match cur {
+            Some(node) => {
+                let i = (*node).slot
+                if i < 0 || i >= env.count { return 39 }
+                let entry = borrow_entry(env,i)
+                let same = entry.generation == (*node).generation
+                var stale = entry.moved != 0
+                var place = entry.name
+                var projected = false
+                match (*node).projection {
+                    Some(field) => {
+                        projected = true
+                        place = (*field).name
+                        stale = moved_overlaps_path(entry.moved,(*field).path)
+                    }
+                    None => {}
+                }
+                var state = entry.state
+                var j: i64 = 0
+                while j < env.count {
+                    if borrow_entry(env,j).state > state && borrow_paths_overlap(place,borrow_entry(env,j).name) {
+                        state = borrow_entry(env,j).state
+                    }
+                    j = j+1
+                }
+                let code = borrow_read_verdict(entry.is_linear, same, entry.consumed || stale, entry.is_affine, state, (*node).exclusive)
+                if code != 0 { return code }
+                borrow_record_observation_use(env, &(*node))
+                if projected {
+                    borrow_observe_field(env,i,(*node).exclusive,(*node).projection)
+                } else if (*node).exclusive {
+                    var changed = borrow_entry(env,i)
+                    changed.mutations = entry.mutations + 1
+                    borrow_store(env,i,changed)
+                } else {
+                    var changed = borrow_entry(env,i)
+                    changed.observations = entry.observations + 1
+                    borrow_store(env,i,changed)
+                }
+                cur = (*node).tail
+            }
+            None => break
+        }
+    }
+    0
+}
+
+// Replace a slot only when it has no live loan or strict obligation.
+// Incarnations survive scope pop so reusing the slot cannot revive a view.
+pub fn borrow_refill(env: &!BorrowEnv, slot: i64) -> i64 with Mut, Panic, Div, Alloc {
+    let previous = borrow_entry(env,slot)
+    if previous.state != 0 { return 38 }
+    var i: i64 = 0
+    while i < env.count {
+        if i != slot && borrow_entry(env,i).state != 0 && borrow_paths_overlap(borrow_entry(env,i).name, previous.name) { return 38 }
+        i = i + 1
+    }
+    if !previous.consumed && !previous.is_affine { return 40 }
+    var changed = borrow_entry(env,slot)
+    changed.generation = previous.generation + 1
+    changed.moved = 0
+    changed.consumed = false
+    borrow_store(env,slot,changed)
+    0
+}
+
+// Keep back edges separate from breaks. A use before a break is not by
+// itself a repeated use. Inner loops have their own clock cut and prefix.
+pub fn borrow_record_back_edge(env: &BorrowEnv, previous: LoopLinearEntry) -> LoopLinearEntry with Mut, Panic, Div, Alloc {
+    var state = previous
+    var i: i64 = 0
+    while i < state.count && i < env.count {
+        let entry = borrow_entry(env,i)
+        if entry.is_linear {
+            var cell = borrow_loop_slot(&state,i)
+            if entry.generation > cell.back_generation {
+                cell.back_generation = entry.generation
+                borrow_loop_store(&!state,i,cell)
+            }
+        }
+        i = i + 1
+    }
+    state
+}
+
+pub fn borrow_replayed_use(created: i64, entered: i64, called: i64, captured: i64, back: i64) -> bool {
+    created <= entered && entered < called && captured < back
+}
+
+// An outer closure used in this body can run again after any back edge.
+// A closure created inside the body obtains fresh observations each trip.
+pub fn borrow_finish_generations(env: &!BorrowEnv, state: &LoopLinearEntry) -> i64 with Mut, Panic, Div, Alloc {
+    var i: i64 = 0
+    while i < state.count && i < env.count {
+        var slot = borrow_entry(env,i)
+        if slot.is_linear {
+            if slot.generation < borrow_loop_slot(state,i).exit_generation { slot.generation = borrow_loop_slot(state,i).exit_generation }
+            if slot.generation < borrow_loop_slot(state,i).back_generation { slot.generation = borrow_loop_slot(state,i).back_generation }
+            borrow_store(env,i,slot)
+        }
+        i = i + 1
+    }
+    var cur = env.uses
+    while true {
+        match cur {
+            Some(event) => {
+                if (*event).called <= state.watch_clock { return 0 }
+                let index = (*event).slot
+                if index >= 0 && index < state.count {
+                    if borrow_replayed_use((*event).created, state.watch_clock, (*event).called, (*event).generation, borrow_loop_slot(state,index).back_generation) {
+                        if index < env.count && borrow_entry(env,index).is_affine { return 268 }
+                        return 39
+                    }
+                }
+                cur = (*event).tail
+            }
+            None => break
+        }
+    }
+    0
+}
+
+// Restore the same slot for a sibling arm or apply a joined set of exits.
+pub fn borrow_exit_slot(original: BorrowEntry, exits: &LoopLinearEntry, index: i64) -> BorrowEntry with Mut, Panic, Div {
+    var slot = original
+    slot.callable = borrow_loop_slot(exits,index).exit_callable
+    slot.callable_write = borrow_loop_slot(exits,index).exit_write
+    if slot.is_linear {
+        slot.moved = borrow_loop_slot(exits,index).exit_moved
+        slot.consumed = borrow_loop_slot(exits,index).exit_consumed
+        slot.generation = borrow_loop_slot(exits,index).exit_generation
+    }
+    slot
 }
