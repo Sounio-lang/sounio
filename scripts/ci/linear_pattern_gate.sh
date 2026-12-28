@@ -2,6 +2,8 @@
 # ADR-009. Test metadata before transferring a live acquisition.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+source scripts/lib/gate_assert.sh
+gate_name linear_pattern
 source scripts/lib/resolve_souc.sh
 sounio_require_souc
 export SOUNIO_STDLIB_PATH="$PWD/stdlib"
@@ -12,7 +14,9 @@ lean4() { "${LEAN_BIN:-lean}" -DwarningAsError=true "$@"; }
 version=$(sed 's/.*:v//' formal/lean-toolchain)
 [[ $(lean4 --version) == "Lean (version $version,"* ]]
 lean4 -o "$tmp/LinearEvidencePattern.olean" formal/LinearEvidencePattern.lean | tee "$tmp/audit"
-[[ $(grep -c "^'LinearEvidencePattern\." "$tmp/audit") == 17 ]]
+require_nonempty_file "$tmp/audit" "empty Lean report for LinearEvidencePattern"
+reports=$(count_matches "^'LinearEvidencePattern\." "$tmp/audit")
+[[ $reports -eq 17 ]] || gate_fail "expected 17 LinearEvidencePattern axiom reports, got $reports"
 if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/audit";then exit 1;fi
 printf 'import LinearEvidencePattern\n#eval LinearEvidencePattern.rows\n' >"$tmp/rows.lean"
 lean4 "$tmp/rows.lean" >"$tmp/reference"
@@ -224,7 +228,9 @@ echo "LINEAR_PATTERN_OK accepted=$yes rejected=$no module_visibility=passed"
 # The same constructor names belong to two distinct enums. A wildcard
 # ensures simple non-exhaustiveness cannot explain any rejection.
 lean4 -o "$tmp/VariantOwners.olean" formal/VariantOwners.lean | tee "$tmp/owners-audit"
-[[ $(grep -c "^'VariantOwners\." "$tmp/owners-audit") == 8 ]]
+require_nonempty_file "$tmp/owners-audit" "empty Lean report for VariantOwners"
+reports=$(count_matches "^'VariantOwners\." "$tmp/owners-audit")
+[[ $reports -eq 8 ]] || gate_fail "expected 8 VariantOwners axiom reports, got $reports"
 if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/owners-audit";then exit 1;fi
 printf 'import VariantOwners\n#eval VariantOwners.rows\n' >"$tmp/owners.lean"
 lean4 "$tmp/owners.lean" >"$tmp/owners"
@@ -278,7 +284,9 @@ enum Other<T> { Sample(T), Empty }' 'Packet<i64>' 'Other::Sample(n)'
 echo "VARIANT_OWNERS_OK executed=$executed rejected=$rejected"
 
 lean4 formal/ModuleEnumOwners.lean | tee "$tmp/modules-audit"
-[[ $(grep -c "^'ModuleEnumOwners\." "$tmp/modules-audit") == 4 ]]
+require_nonempty_file "$tmp/modules-audit" "empty Lean report for ModuleEnumOwners"
+reports=$(count_matches "^'ModuleEnumOwners\." "$tmp/modules-audit")
+[[ $reports -eq 4 ]] || gate_fail "expected 4 ModuleEnumOwners axiom reports, got $reports"
 if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/modules-audit";then exit 1;fi
 
 # Identical source names, opposite discriminants, same payload shape.
@@ -335,7 +343,9 @@ reject module_enum_identity
 echo 'MODULE_ENUM_OK executed=5 rejected=4'
 
 lean4 formal/EnumTemplateOrder.lean | tee "$tmp/templates-audit"
-[[ $(grep -c "^'EnumTemplateOrder\." "$tmp/templates-audit") == 2 ]]
+require_nonempty_file "$tmp/templates-audit" "empty Lean report for EnumTemplateOrder"
+reports=$(count_matches "^'EnumTemplateOrder\." "$tmp/templates-audit")
+[[ $reports -eq 2 ]] || gate_fail "expected 2 EnumTemplateOrder axiom reports, got $reports"
 if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/templates-audit";then exit 1;fi
 # Reuse both module layouts with one payload parameter each. The client is
 # collected before either provider in the ordinary multi-module driver.
