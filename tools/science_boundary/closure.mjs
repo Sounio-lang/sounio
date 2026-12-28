@@ -297,6 +297,7 @@ export function load_raw_ast_closure_report(file, source, root) {
   }
   lines = lines.slice(header_index);
   let status = '';
+  let edge_capacity = null;
   const declared_nodes = [],
     declared_edges = [];
   // The real V1 emitter writes all four controls exactly once. Incomplete or
@@ -325,6 +326,18 @@ export function load_raw_ast_closure_report(file, source, root) {
       } catch {
         closure.parse_failures.push([source, 'invalid capacity on report line ' + line_number]);
       }
+    } else if (kind === 'edge_capacity' && fields.length === 2) {
+      // Optional for older V1 emitters. Count raw edges before deduplication.
+      if (edge_capacity !== null)
+        closure.parse_failures.push([source, 'duplicate raw AST edge capacity']);
+      else if (!/^[0-9]{1,19}$/.test(fields[1]) || BigInt(fields[1]) === 0n)
+        closure.parse_failures.push([source, 'invalid edge capacity on report line ' + line_number]);
+      else edge_capacity = BigInt(fields[1]);
+    } else if (kind === 'failed_path' && fields.length === 2) {
+      const failed = closure_report_path(fields[1], root);
+      if (failed === null || !fields[1])
+        closure.parse_failures.push([source, 'invalid raw AST failed path']);
+      else closure.parse_failures.push([failed, 'raw AST parser reported a failed module']);
     } else if (kind === 'saturated' && fields.length === 2) {
       if (!['true', 'false'].includes(fields[1]))
         closure.parse_failures.push([
@@ -354,7 +367,7 @@ export function load_raw_ast_closure_report(file, source, root) {
           'raw AST edge escapes root on report line ' + line_number,
         ]);
       else declared_edges.push([caller, dependency]);
-    } else if (kind === 'unresolved' && fields.length === 3) {
+    } else if (kind === 'unresolved' && [3, 4].includes(fields.length)) {
       const caller = closure_report_path(fields[1], root);
       if (caller === null)
         closure.parse_failures.push([
@@ -365,6 +378,8 @@ export function load_raw_ast_closure_report(file, source, root) {
     } else if (line)
       closure.parse_failures.push([source, 'invalid raw AST record on report line ' + line_number]);
   }
+  if (edge_capacity !== null && BigInt(declared_edges.length) > edge_capacity)
+    closure.parse_failures.push([source, 'raw AST closure exceeds declared edge capacity']);
   for (const kind of required_controls) {
     if (!seen_controls.has(kind))
       closure.parse_failures.push([source, 'missing raw AST control record: ' + kind]);
