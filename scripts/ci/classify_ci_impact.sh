@@ -128,6 +128,8 @@ else
     case "$path" in stdlib/*) mark stdlib; recognized=true ;; esac
     # The SCO examples and their expected stdout are scientific regression fixtures.
     case "$path" in tests/*|examples/sco_corpus/*|check_sounio.sh|scripts/ci/fusion_multiarm_twin_gate.sh) mark tests; recognized=true ;; esac
+    case "$path" in scripts/ci/arm64_indirect_gate.sh|scripts/ci/linear_refill_gate.sh|formal/LinearRefill.lean|tests/compiler/linear_refill/*) mark compiler; recognized=true ;; esac
+    case "$path" in scripts/ci/evidence_rules_gate.sh|scripts/ci/evidence_workers_gate.sh|examples/epistemic/parallel_evidence/*|examples/epistemic/runtime_evidence/*|formal/EvidenceArithmetic.lean|formal/EvidenceReach.lean|formal/EvidenceTransport.lean|formal/LiveCancellation.lean|formal/OperationalPayload.lean|formal/ParallelEvidence.lean|formal/WorkerGroup.lean|tests/compiler/finite_evidence.txt|tests/compiler/evidence_families.txt) mark compiler; recognized=true ;; esac
     case "$path" in scripts/ci/filtration_prefix_gate.sh|scripts/ci/temporal_precision_gate.sh) mark lean; mark compiler; recognized=true ;; esac
     # The bootstrap chain (Bootstrap Proofs job) and the rest of formal/ (Lean Proofs job).
     # The package files and the toolchain belong to both, as does the axiom report script.
