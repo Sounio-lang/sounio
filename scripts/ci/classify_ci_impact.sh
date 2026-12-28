@@ -146,7 +146,7 @@ else
     case "$path" in scripts/ci/publication_event_gate.sh|formal/PublicationEvent.lean) mark compiler; recognized=true ;; esac
     case "$path" in scripts/ci/clock_history_gate.sh|formal/ClockHistory.lean) mark compiler; recognized=true ;; esac
     case "$path" in scripts/ci/arm64_str_slice_gate.sh) mark compiler; recognized=true ;; esac
-    case "$path" in scripts/ci/clock_checkpoint_gate.sh|formal/ClockCheckpoint.lean) mark compiler; recognized=true ;; esac
+    case "$path" in scripts/ci/clock_checkpoint_gate.sh|formal/ClockReference.lean|formal/ClockCheckpoint.lean) mark compiler; recognized=true ;; esac
     case "$path" in scripts/ci/filtration_prefix_gate.sh|scripts/ci/temporal_precision_gate.sh) mark lean; mark compiler; recognized=true ;; esac
     # The bootstrap chain (Bootstrap Proofs job) and the rest of formal/ (Lean Proofs job).
     # The package files and the toolchain belong to both, as does the axiom report script.
