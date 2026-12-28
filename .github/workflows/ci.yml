@@ -2752,6 +2752,127 @@ jobs:
           path: test-results.xml
           retention-days: 30
 
+  epistemic-current-source:
+    name: Epistemic compiler controls (${{ matrix.suite }})
+    needs: [impact, fast-checks, current-source-madaros]
+    if: needs.impact.outputs.compiler == 'true' || needs.impact.outputs.runtime == 'true' || needs.impact.outputs.stdlib == 'true' || needs.impact.outputs.tests == 'true' || needs.impact.outputs.full == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [ownership, workers, polynomials, records, studies, routing, models, composition, relocations, patterns]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/current-source-madaros
+      - name: Install Linux cross-target tools and pinned Lean
+        run: |
+          bash scripts/ci/apt_ensure.sh clang lld qemu-user elan strace
+          elan toolchain install "$(cat formal/lean-toolchain)"
+          echo "ELAN_TOOLCHAIN=$(cat formal/lean-toolchain)" >> "$GITHUB_ENV"
+      - name: Check ownership, callback ABI and Lean correspondence
+        if: matrix.suite == 'ownership'
+        env:
+          MADAROS_RAW_BIN: ${{ runner.temp }}/stdlib-deep-compiler/madaros.elf
+          SOUNIO_MADAROS_BIN: ${{ runner.temp }}/stdlib-deep-compiler/madaros.elf
+          SOUNIO_MADAROS_AVAILABLE: "1"
+          ROBUST_ARM64: "1"
+        run: |
+          ulimit -s 524288
+          bash scripts/ci/arm64_indirect_gate.sh
+          bash scripts/ci/linear_refill_gate.sh --kernel
+          bash scripts/ci/linear_refill_gate.sh --language
+          bash scripts/ci/linear_refill_gate.sh --language-arm64
+      - name: Check evidence rules, worker recovery and live cancellation
+        if: matrix.suite == 'workers'
+        env:
+          MADAROS_RAW_BIN: ${{ runner.temp }}/stdlib-deep-compiler/madaros.elf
+          SOUNIO_MADAROS_BIN: ${{ runner.temp }}/stdlib-deep-compiler/madaros.elf
+          SOUNIO_MADAROS_AVAILABLE: "1"
+        run: |
+          ulimit -s 524288
+          SOUNIO_ARITHMETIC_ARM64=0 bash scripts/ci/evidence_rules_gate.sh
+          SOUNIO_ARITHMETIC_ARM64=1 bash scripts/ci/evidence_rules_gate.sh
+          SOUNIO_TRACE_PARALLEL_EVIDENCE=1 bash scripts/ci/evidence_workers_gate.sh --native
+          bash scripts/ci/evidence_workers_gate.sh --arm64
+      - name: Compare temporal polynomials against Lean across Linux targets
+        if: matrix.suite == 'polynomials'
+        env:
+          MADAROS_RAW_BIN: ${{ runner.temp }}/stdlib-deep-compiler/madaros.elf
+          SOUNIO_MADAROS_BIN: ${{ runner.temp }}/stdlib-deep-compiler/madaros.elf
+          SOUNIO_MADAROS_AVAILABLE: "1"
+        run: |
+          ulimit -s 524288
+          bash scripts/ci/history_polynomial_gate.sh --native
+          bash scripts/ci/history_polynomial_gate.sh --arm64
+      - name: Verify V4 records and atomic publication across Linux targets
+        if: matrix.suite == 'records'
+        env:
+          MADAROS_RAW_BIN: ${{ runner.temp }}/stdlib-deep-compiler/madaros.elf
+          SOUNIO_MADAROS_BIN: ${{ runner.temp }}/stdlib-deep-compiler/madaros.elf
+          SOUNIO_MADAROS_AVAILABLE: "1"
+        run: |
+          ulimit -s 524288
+          SOUNIO_TRACE_RECORDS=1 bash scripts/ci/evidence_records_gate.sh
+      - name: Verify runtime study identities and recovery with V4 records
+        if: matrix.suite == 'studies'
+        env:
+          MADAROS_RAW_BIN: ${{ runner.temp }}/stdlib-deep-compiler/madaros.elf
+          SOUNIO_MADAROS_BIN: ${{ runner.temp }}/stdlib-deep-compiler/madaros.elf
+          SOUNIO_MADAROS_AVAILABLE: "1"
+        run: |
+          ulimit -s 524288
+          SOUNIO_TRACE_RECORDS=1 bash scripts/ci/runtime_study_gate.sh
+      - name: Check typed record routing and single-buffer dispatch
+        if: matrix.suite == 'routing'
+        env:
+          MADAROS_RAW_BIN: ${{ runner.temp }}/stdlib-deep-compiler/madaros.elf
+          SOUNIO_MADAROS_BIN: ${{ runner.temp }}/stdlib-deep-compiler/madaros.elf
+          SOUNIO_MADAROS_AVAILABLE: "1"
+        run: |
+          ulimit -s 524288
+          SOUNIO_TRACE_RECORDS=1 bash scripts/ci/study_route_gate.sh
+      - name: Compare declared source relations and cross-target replay with Lean
+        if: matrix.suite == 'models'
+        env:
+          MADAROS_RAW_BIN: ${{ runner.temp }}/stdlib-deep-compiler/madaros.elf
+          SOUNIO_MADAROS_BIN: ${{ runner.temp }}/stdlib-deep-compiler/madaros.elf
+          SOUNIO_MADAROS_AVAILABLE: "1"
+        run: |
+          ulimit -s 524288
+          bash scripts/ci/source_models_gate.sh
+          bash scripts/ci/source_models_gate.sh --arm64
+      - name: Check helper composition and AArch64 label fixups against Lean
+        if: matrix.suite == 'composition'
+        env:
+          MADAROS_RAW_BIN: ${{ runner.temp }}/stdlib-deep-compiler/madaros.elf
+          SOUNIO_MADAROS_BIN: ${{ runner.temp }}/stdlib-deep-compiler/madaros.elf
+          SOUNIO_MADAROS_AVAILABLE: "1"
+        run: |
+          ulimit -s 524288
+          bash scripts/ci/model_composition_gate.sh
+          bash scripts/ci/model_composition_gate.sh --arm64
+      - name: Check AArch64 relocations and dynamic libm calls under QEMU
+        if: matrix.suite == 'relocations'
+        env:
+          MADAROS_RAW_BIN: ${{ runner.temp }}/stdlib-deep-compiler/madaros.elf
+          SOUNIO_MADAROS_BIN: ${{ runner.temp }}/stdlib-deep-compiler/madaros.elf
+          SOUNIO_MADAROS_AVAILABLE: "1"
+        run: |
+          ulimit -s 524288
+          bash scripts/ci/apt_ensure.sh libc6-arm64-cross
+          QEMU_LD_PREFIX=/usr/aarch64-linux-gnu bash scripts/ci/arm64_relocations_gate.sh
+      - name: Check evidence moves and loans in nested patterns
+        if: matrix.suite == 'patterns'
+        env:
+          MADAROS_RAW_BIN: ${{ runner.temp }}/stdlib-deep-compiler/madaros.elf
+          SOUNIO_MADAROS_BIN: ${{ runner.temp }}/stdlib-deep-compiler/madaros.elf
+          SOUNIO_MADAROS_AVAILABLE: "1"
+        run: |
+          ulimit -s 524288
+          bash scripts/ci/linear_pattern_gate.sh --native
+          bash scripts/ci/linear_pattern_gate.sh --arm64
+
   scientific-reference-controls:
     name: Independent Scientific Reference Controls
     needs: [impact, fast-checks]
@@ -3858,6 +3979,7 @@ jobs:
       - native-linux-regressions
       - source-bootstrap-selfhost-linux-x86_64
       - source-bootstrap-regressions
+      - epistemic-current-source
       - current-source-madaros
       - sco-current-source
       - madaros-current-source-deref-f64
