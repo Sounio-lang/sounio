@@ -671,3 +671,44 @@ sed '1h;1d;$G' "$src" >"$client"
 test_client true 128
 [[ $passed == 9 && $rejected == 25 ]]
 echo "CALLBACK_RECORDS_OK executed=$passed rejected=$rejected"
+
+lean4 -o "$tmp/CallbackMatch.olean" formal/CallbackMatch.lean | tee "$tmp/match-audit"
+[[ $(grep -c "^'CallbackMatch\." "$tmp/match-audit") == 7 ]]
+if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/match-audit";then exit 1;fi
+printf 'import CallbackMatch\n#eval CallbackMatch.rows\n' >"$tmp/match.lean"
+lean4 "$tmp/match.lean" >"$tmp/matches"
+[[ $(wc -l <"$tmp/matches") == 18 ]]
+src=tests/compiler/linear_refill/forwardtransform.sio
+passed=0
+rejected=0
+match_body() {
+    sed -e "s/f(y+1,x\\*2)/$1/" -e "s/invoke(f, 3,/invoke(f, $2,/" "$src" >"$client"
+    shift 2
+    test_client "$@"
+}
+left=('y+1' 'f(y+1,6)' 'f(y+1,6)+f(0,1)')
+right=('y+n' 'f(y,n)' 'f(y,n)+f(0,1)')
+while read -r a b x valid value;do
+    body="match x { 3 => ${left[a]}, n => ${right[b]} }"
+    if [[ $valid == true ]];then match_body "$body" "$x" true "$value";else match_body "$body" "$x" false;fi
+done <"$tmp/matches"
+match_body 'match (x,y) { (n,m) => f(m+1,n*2) }' 3 true 128
+match_body 'match x { n if n > 0 => f(y,6), m => f(m,y) }' 3 true 118
+match_body 'match x { n if n > 0 => f(y,6), m => f(m,y) }' 0 true 49
+match_body 'match x > 0 { true => f(y,1), false => f(1,y) }' 0 true 59
+match_body 'match f(x,y) { 79 => 2, m => m+1 }' 3 true 2
+match_body 'match x { 3 => f(y+1,6) }' 3 false
+match_body 'match x { n if n > 0 => f(y,6) }' 3 false
+match_body 'match x { n if f(n,1) > 0 => y, m => f(m,y) }' 3 false
+match_body 'match x { n if y > 0 => f(n,1), m => f(m,y) }' 3 false
+match_body 'match x { n => f(y,1) }' 3 false
+match_body 'match x { n => f(y,n+n) }' 3 false
+match_body 'match x { y => f(y,1) }' 3 false
+match_body 'match x { 3 => f(y,1), n => f(n,1) }' 3 false
+match_body 'match x { true => f(y,1), false => f(1,y) }' 3 false E478
+match_body 'match x > 0 { 1 => f(y,1), _ => f(1,y) }' 3 false E478
+match_body 'match x { (a,b) => f(y,1) }' 3 false E478
+match_body 'match x { "a" => f(y,1), _ => f(1,y) }' 3 false E478
+match_body 'match (x,y) { (n,n) => f(n,1) }' 3 false
+[[ $passed == 7 && $rejected == 29 ]]
+echo "CALLBACK_MATCH_OK executed=$passed rejected=$rejected"

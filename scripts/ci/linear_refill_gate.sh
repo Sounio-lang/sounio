@@ -95,7 +95,7 @@ case ${1:-} in
         echo '}'
         sed -n '/^pub fn dummy_type_expr(/,/^}/p' self-hosted/parser/parser.sio
         sed -n '/^struct S3bOrigin {/,/^}/p; /^var S3B_ORIGIN_HEAD:/p' self-hosted/check/check.sio
-        sed -n -E '/^fn (checker_read_callable|checker_merge_callable_ids|checker_record_back|checker_replay_covered|checker_finish_loop|checker_current_callable|checker_replace_callable|checker_record_exit|checker_fn_sig_has_effect|checker_fn_sig_effects_compatible|checker_join_callable|checker_callback_loses_owner|s3b_origin_record|s3b_origin_find|s3b_find_template_method|checker_template_receiver_id|expr_opt_get|checker_direct_receiver|checker_receiver_loan_name|checker_explicit_loan_name|checker_release_receiver|checker_declared_receiver|checker_receiver_action|checker_tuple_projection|checker_deref_action|checker_borrowed_container|checker_payload_view|call_ref_inner_or_self|checker_variant_transfer|checker_standard_sum_type|checker_variant_mode|checker_owned_mode|checker_product_transfer|checker_propagate_product_modes)\(/,/^}/p' self-hosted/check/check.sio
+        sed -n -E '/^fn (checker_product_fallback|checker_product_covered|checker_opposite_tests|checker_read_callable|checker_merge_callable_ids|checker_record_back|checker_replay_covered|checker_finish_loop|checker_current_callable|checker_replace_callable|checker_record_exit|checker_fn_sig_has_effect|checker_fn_sig_effects_compatible|checker_join_callable|checker_callback_loses_owner|s3b_origin_record|s3b_origin_find|s3b_find_template_method|checker_template_receiver_id|expr_opt_get|checker_direct_receiver|checker_receiver_loan_name|checker_explicit_loan_name|checker_release_receiver|checker_declared_receiver|checker_receiver_action|checker_tuple_projection|checker_deref_action|checker_borrowed_container|checker_payload_view|call_ref_inner_or_self|checker_variant_transfer|checker_standard_sum_type|checker_variant_mode|checker_owned_mode|checker_product_transfer|checker_propagate_product_modes)\(/,/^}/p' self-hosted/check/check.sio
         sed -n -E '/^pub struct (StructLayoutEntry|StructLayoutTable|StructFieldEntry) \{/,/^}/p; /^pub fn (ir_empty_name|ir_name_eq|empty_struct_field_entry|empty_struct_layout_entry|empty_struct_layout_table)\(/,/^}/p; /^pub let IR_NAME_POOL_MAX:/,/^pub fn ir_name_id_eq\(/ { /^pub fn ir_name_id_eq\(/!p; }' self-hosted/ir/ir.sio
         sed -n -E '/^fn (lower_opt_payload_struct_base|lower_resolve_result_kind|lower_struct_layout_index_of|lower_pack_result_kinds|lower_unpack_result_kind)\(/ { p; /}$/! { :next; n; p; /^}/!b next; } }' self-hosted/ir/lower.sio
         sed -n -E '/^pub var GLOBAL_CONST_NAME_(HASHES|COUNT):/p; /^pub fn (ast_name_hash|ast_is_global_const_name)\(/,/^}/p' self-hosted/parser/ast.sio
@@ -274,6 +274,8 @@ case ${1:-} in
     accept "$dir/forwardlocals.sio" 128
     accept "$dir/forwardtuple.sio" 128
     accept "$dir/forwardrecord.sio" 128
+    accept "$dir/forwardmatch.sio" 128
+    reject "$dir/forwardmatchskip.sio" E009 E009 "a closure with linear captures"
     reject "$dir/forwardrecordskip.sio" E009 E009 "a closure with linear captures"
     reject "$dir/forwardtupleduplicate.sio" E009 E009 "a closure with linear captures"
     reject "$dir/forwardlocalsunused.sio" E009 E009 "a closure with linear captures"
@@ -371,7 +373,7 @@ case ${1:-} in
     sed -e "/let obj = Choice/r $tmp/aliases" -e 's/let saved = obj/let saved = obj255/' "$dir/forwardstored.sio" >"$tmp/long_chain.sio"
     accept "$tmp/long_chain.sio" 4920
     echo "linear refill cases=$cases failures=$failures target=$arch positive=$positives negative=$negatives"
-    [[ $cases == 196 && $positives == 91 && $negatives == 105 && $failures == 0 ]]
+    [[ $cases == 198 && $positives == 92 && $negatives == 106 && $failures == 0 ]]
     echo LINEAR_REFILL_LANGUAGE_OK
     ;;
 *) exit 2 ;;

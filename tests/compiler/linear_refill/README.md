@@ -384,6 +384,40 @@ The forward alias gate compares all 27 ordered triples of selectors with
 Lean and checks seven additional clients, including a later declaration,
 a stored value and nested patterns with overlapping names.
 
+### Match inside a wrapper with a linear callback
+
+[forwardmatch.sio](forwardmatch.sio) executes a callback that consumes
+captured evidence. The subject is evaluated once. Each selected arm
+must account for the same number of uses of each outer name.
+
+```sio
+fn invoke(f: fn(i64,i64) -> i64, x:i64, y:i64) -> i64 {
+    match x { 3 => f(y+1,6), n => f(y,n) }
+}
+```
+
+The first arm contributes one use each of `f` and `y`. The second has
+one extra read, discharged by the fresh binder `n`. The subject consumes
+`x`. The compiler rejects [forwardmatchskip.sio](forwardmatchskip.sio)
+with E009 even when a particular input selects the valid arm.
+
+A guard can read fresh pattern bindings. Its failure must preserve every
+outer use for later arms. For example, `n if n > 0 => f(y,6)` uses the
+binding in the guard. An unguarded fallback must still cover the other
+values. The checker also recognizes opposite unguarded Boolean tests
+at the same field path. Incompatible literal or product patterns on
+known scalar subjects receive E478. This contract conservatively excludes mutable,
+repeated and shadowing binders, or-patterns and matches whose coverage
+requires enumerating all variants of a sum. Bindings that might designate
+a global constant cannot witness a fresh local.
+
+[CallbackMatch.lean](../../../formal/CallbackMatch.lean) models a selected
+arm, a pattern miss and a failed guard. The path theorem assumes the
+checker has established the per-arm counts and a body is reached. The
+compiler checks coverage separately. The forward alias gate compares
+zero, one and two calls in each arm for both subject choices and exercises
+additional guards, tuples, Boolean coverage and a callback in the subject.
+
 An indirect callee cannot borrow the
 forwarding proof of a previous function held in a mutable variable.
 The name comparison alone does not establish cross-module declaration identity.
@@ -1242,3 +1276,18 @@ controls and three generated chains of 1, 4 and 9 copies. The chain
 writes before copying, forcing information to travel across iterations.
 Run `bash scripts/ci/const_history_gate.sh --native` and
 `bash scripts/ci/const_history_gate.sh --arm64` with the rebuilt compiler.
+
+### Bootstrap source capacity for the integrated checker
+
+The source-tracking compiler in `self-hosted/compiler/lean_single.sio`
+holds the main file, imports, prelude and appended renaming tokens in one
+24 MiB source buffer. Its file-marker index has one entry per complete
+256-byte block plus the starting boundary. Appending an extern stub name
+must leave one byte free and set the overflow flag on an incomplete copy.
+This limit is independent of the modular lexer's per-file byte limit.
+The production helper test runs the marker oracle and checks the exact
+fit, full buffer and partial copy cases with the bootstrap seed.
+
+```sh
+node scripts/ci/source_marker_index_contract.mjs . --selftest --compiler bin/souc-lean-single-x86_64
+```
