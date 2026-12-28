@@ -16,6 +16,8 @@ for mod in EvidenceTransport OperationalPayload EvidenceArithmetic;do
     lean4 -o "$tmp/$mod.olean" "formal/$mod.lean" >"$tmp/$mod.log" || { cat "$tmp/$mod.log"; exit 1; }
     if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/$mod.log";then exit 1;fi
 done
+[[ $(grep -c "^'EvidenceTransport\." "$tmp/EvidenceTransport.log") == 13 ]]
+[[ $(grep -c "^'OperationalPayload\." "$tmp/OperationalPayload.log") == 10 ]]
 cat "$tmp/EvidenceArithmetic.log"
 [[ $(grep -c "^'EvidenceArithmetic\." "$tmp/EvidenceArithmetic.log") == 7 ]]
 cat >"$tmp/Replay.lean" <<'LEAN'
@@ -210,3 +212,39 @@ build || { head -20 "$tmp/log"; exit 1; }
 timeout 15 "${runner[@]}" "$tmp/exe" >"$tmp/native-grid"
 diff -u "$tmp/grid" "$tmp/native-grid"
 echo 'Lean matched 4420 native input combinations across 49 model relations'
+
+# Never manufacture, relabel or reveal the packet representation.
+deny() {
+    local code=$1 body=$2
+    printf 'fn main() -> i64 with Epistemic, IO, Mut, Panic { %s 0 }\n' "$body" >"$tmp/main.sio"
+    if build || [[ -e "$tmp/exe" ]] || ! grep -Fq "error[$code]" "$tmp/log";then
+        echo "expected $code for $body";tail -18 "$tmp/log";exit 1
+    fi
+}
+deny E466 'let a = 42 as FiniteEvidence<FAcquisitionPlan,S301>'
+deny E466 'let a = 42 as EvidenceAttempt<FAcquisitionPlan,S301>'
+deny E466 'let a = 42 as EvidenceFailure<FAcquisitionPlan,S301>'
+deny E466 'let a = 42 as EvidencePayload<FAcquisitionPlan,AcquisitionCost,i64,S301>'
+deny E466 'let a = 42 as &FiniteEvidence<FAcquisitionPlan,S301>'
+deny E466 'let a = 42 as (i64,FiniteEvidence<FAcquisitionPlan,S301>)'
+witness='let a = finite_evidence(301,"FAcquisitionPlan",10,2,1,0)'
+deny E466 "$witness let b = a as i64"
+deny E466 "$witness let b = a as FiniteEvidence<FAcquisitionPlan,S302>"
+deny E466 "$witness let b = payload_bool(freeze_payload(a))"
+deny E466 "$witness let freeze_payload = 1 let b = freeze_payload(a)"
+deny E001 "$witness let b: EvidencePayload<FAcquisitionPlan,AcquisitionCost,i64,S302> = freeze_payload(a)"
+echo 'Eleven checks rejected casts, wrong projections, shadowing and relabeling'
+
+# The imported function checks a martingale premise using input bytes.
+"$SOUC_BIN" build examples/epistemic/runtime_evidence/main.sio "${target[@]}" -o "$tmp/fair" >"$tmp/log" 2>&1 ||
+    { tail -18 "$tmp/log";exit 1; }
+(
+    cd "$tmp"
+    printf 537 >step.dat
+    [[ $(timeout 8 "${runner[@]}" ./fair) == '107 5' ]]
+    printf 536 >step.dat
+    rc=0
+    timeout 8 "${runner[@]}" ./fair >out || rc=$?
+    [[ $rc == 1 && ! -s out ]]
+)
+echo 'Imported payload kept its study and refused a false premise'
