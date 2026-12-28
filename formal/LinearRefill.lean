@@ -467,6 +467,35 @@ theorem spill_in_frame (d : Bool) (i argc offset : Nat) (h : i < argc)
 theorem aligned_frame (d : Bool) (argc : Nat) : outgoingBytes d argc % 16 = 0 := by
   simp [outgoingBytes]
 
+-- A mutable callback has a separate obligation set at each lexical slot.
+-- A store replaces that set. Only reachable alternatives are joined.
+abbrev CallbackState := Nat → List CaptureKey
+
+def install (s : CallbackState) (dst : Nat) (rhs : List CaptureKey) : CallbackState :=
+  fun k => if k = dst then rhs else s k
+
+def mergeCallbacks (a b : CallbackState) : CallbackState :=
+  fun k => joinReads (a k) (b k)
+
+theorem store_replaces (s : CallbackState) (dst : Nat) (rhs : List CaptureKey) :
+    install s dst rhs dst = rhs := by simp [install]
+
+theorem store_preserves_alias (s : CallbackState) (dst other : Nat)
+    (h : other ≠ dst) (rhs : List CaptureKey) :
+    install s dst rhs other = s other := by simp [install, h]
+
+theorem conditional_store (observe : CaptureKey → Observation) (s : CallbackState)
+    (dst : Nat) (rhs : List CaptureKey) :
+    validateReads ((mergeCallbacks s (install s dst rhs) dst).map observe) = 0 ↔
+      validateReads ((s dst).map observe) = 0 ∧ validateReads (rhs.map observe) = 0 := by
+  simp only [mergeCallbacks, store_replaces, joint_validation]
+
+theorem both_store (observe : CaptureKey → Observation) (s : CallbackState)
+    (dst : Nat) (lhs rhs : List CaptureKey) :
+    validateReads ((mergeCallbacks (install s dst lhs) (install s dst rhs) dst).map observe) = 0 ↔
+      validateReads (lhs.map observe) = 0 ∧ validateReads (rhs.map observe) = 0 := by
+  simp only [mergeCallbacks, store_replaces, joint_validation]
+
 end LinearRefill
 
 #print axioms LinearRefill.generation_bound
@@ -477,6 +506,10 @@ end LinearRefill
 #print axioms LinearRefill.reads_exact
 #print axioms LinearRefill.join_members
 #print axioms LinearRefill.joint_validation
+#print axioms LinearRefill.store_replaces
+#print axioms LinearRefill.store_preserves_alias
+#print axioms LinearRefill.conditional_store
+#print axioms LinearRefill.both_store
 #print axioms LinearRefill.independent_arguments
 #print axioms LinearRefill.reserved_environment
 #print axioms LinearRefill.spill_in_frame

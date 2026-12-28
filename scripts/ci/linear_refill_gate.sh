@@ -11,7 +11,7 @@ case ${1:-} in
 --kernel)
     (cd formal
      "${LEAN_BIN:-lean}" -DwarningAsError=true -o "$tmp/LinearRefill.olean" LinearRefill.lean | tee "$tmp/audit"
-     [[ $(grep -c "^'LinearRefill\." "$tmp/audit") == 36 ]]
+     [[ $(grep -c "^'LinearRefill\." "$tmp/audit") == 40 ]]
      if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/audit"; then exit 1; fi
      echo 'import LinearRefill' >"$tmp/table.lean"
      echo '#eval (List.range 256).forM fun i => IO.println (LinearRefill.row i)' >>"$tmp/table.lean"
@@ -67,13 +67,19 @@ case ${1:-} in
         echo '}'
         sed -n '/^pub fn dummy_type_expr(/,/^}/p' self-hosted/parser/parser.sio
         sed -n '/^struct S3bOrigin {/,/^}/p; /^var S3B_ORIGIN_HEAD:/p' self-hosted/check/check.sio
-        sed -n -E '/^fn (checker_fn_sig_has_effect|checker_fn_sig_effects_compatible|checker_join_callable|checker_callback_loses_owner|s3b_origin_record|s3b_origin_find|s3b_find_template_method|checker_template_receiver_id|expr_opt_get|checker_direct_receiver|checker_receiver_loan_name|checker_release_receiver|checker_declared_receiver|checker_receiver_action|checker_tuple_projection|checker_deref_action|checker_borrowed_container|checker_payload_view|call_ref_inner_or_self|checker_variant_transfer|checker_standard_sum_type|checker_variant_mode|checker_owned_mode|checker_product_transfer|checker_propagate_product_modes)\(/,/^}/p' self-hosted/check/check.sio
+        sed -n -E '/^fn (checker_current_callable|checker_replace_callable|checker_record_exit|checker_fn_sig_has_effect|checker_fn_sig_effects_compatible|checker_join_callable|checker_callback_loses_owner|s3b_origin_record|s3b_origin_find|s3b_find_template_method|checker_template_receiver_id|expr_opt_get|checker_direct_receiver|checker_receiver_loan_name|checker_release_receiver|checker_declared_receiver|checker_receiver_action|checker_tuple_projection|checker_deref_action|checker_borrowed_container|checker_payload_view|call_ref_inner_or_self|checker_variant_transfer|checker_standard_sum_type|checker_variant_mode|checker_owned_mode|checker_product_transfer|checker_propagate_product_modes)\(/,/^}/p' self-hosted/check/check.sio
         sed -n -E '/^pub struct (StructLayoutEntry|StructLayoutTable|StructFieldEntry) \{/,/^}/p; /^pub fn (ir_empty_name|ir_name_eq|empty_struct_field_entry|empty_struct_layout_entry|empty_struct_layout_table)\(/,/^}/p; /^pub let IR_NAME_POOL_MAX:/,/^pub fn ir_name_id_eq\(/ { /^pub fn ir_name_id_eq\(/!p; }' self-hosted/ir/ir.sio
         sed -n -E '/^fn (lower_opt_payload_struct_base|lower_resolve_result_kind|lower_struct_layout_index_of|lower_pack_result_kinds|lower_unpack_result_kind)\(/ { p; /}$/! { :next; n; p; /^}/!b next; } }' self-hosted/ir/lower.sio
         sed -n -E '/^pub var GLOBAL_CONST_NAME_(HASHES|COUNT):/p; /^pub fn (ast_name_hash|ast_is_global_const_name)\(/,/^}/p' self-hosted/parser/ast.sio
         sed -n -E '/^fn (checker_standard_sum_missing|checker_copy_string_list_to_name|checker_copy_string_list_tail_to_name)\(/,/^}/p' self-hosted/check/check.sio
         sed -n '/^pub fn ast_forwards_callback_once(/,/^}/p; /^pub fn ast_callback_arguments(/,/^}/p' self-hosted/parser/ast.sio
         sed -n -E '/^var LOWER_HOF_TRANSPARENT_/p; /^fn (fo_name_hash|lower_hof_transparent_known|lower_hof_transparent_note|lower_fn_def_is_transparent_hof_ast|captured_fn_is_transparent_hof)\(/,/^}/p' self-hosted/ir/lower.sio
+        sed -n -E '/^(pub )?fn (compat_invariant_name_prefix|compat_invariant_rank|compat_invariant_same_frame|int_width_family|int_widths_compatible|compat_epsilon_subsumes|types_compatible|types_compatible_inner|tuple_types_compatible|is_error_or_unknown)\(/,/^}/p' self-hosted/check/compat.sio
+        sed -n -E '/^pub fn (is_seq_type|wide_float_format_identity_compatible)\(/,/^}/p' self-hosted/check/types.sio
+        sed -n -E '/^var KF_(SET|COUNT|ZERO):/p; /^pub fn (kf_released|knight_ks_effective)\(/,/^}/p' self-hosted/check/noise_sets.sio
+        sed -n -E '/^const (PROVENANCE_KIND_|VALIDITY_KIND_)/p; /^pub struct (Provenance|Validity|KnowledgeMeta) \{/,/^}/p; /^pub fn (knowledge_meta_from_ty|knowledge_meta_default|knowledge_meta_validity|knowledge_meta_provenance|provenance_subsumes|provenance_is_trusted|provenance_new|validity_subsumes|validity_from_type_entry|validity_always|validity_unsatisfiable|validity_duration|validity_until|validity_while_pred)\(/,/^}/p' self-hosted/check/epistemic.sio
+        sed -n -E '/^pub struct FnParamListHandle \{/,/^}/p; /^fn (fn_param_list_handle|fn_param_list_handle_get|checker_types_compatible_table_deep|checker_fn_sig_params_compatible_table_deep|checker_fn_types_structurally_compatible_table|checker_store_callable)\(/,/^}/p' self-hosted/check/check.sio
+        sed -n '/^pub fn empty_fn_param_info(/,/^}/p' self-hosted/check/defs.sio
         cat "$dir/projections.sio"
     } >"$tmp/projections.sio"
     "$SOUC_BIN" build "$tmp/projections.sio" -o "$tmp/projections"
@@ -242,6 +248,16 @@ case ${1:-} in
     accept "$dir/matchlive.sio" 171742421742
     accept "$dir/stackcall.sio" 4542
     accept "$dir/retplain.sio" 4243
+    accept "$dir/repl.sio" 421717
+    accept "$dir/replboth.sio" 421717
+    accept "$dir/replann.sio" 421717
+    accept "$dir/replalias.sio" 42421717
+    reject "$dir/replaliasbad.sio" E039
+    reject "$dir/retobsann.sio" E008
+    for kind in replbad replif replmatch; do
+        reject "$dir/$kind.sio" E039
+    done
+    reject "$dir/repllinear.sio" E002
     for kind in retobs retobsenv retobsexp; do
         reject "$dir/$kind.sio" E008
     done
@@ -264,7 +280,7 @@ case ${1:-} in
         reject "$dir/$kind.sio" E039
     done
     echo "linear refill cases=$cases failures=$failures target=$arch positive=$positives negative=$negatives"
-    [[ $cases == 136 && $positives == 58 && $negatives == 78 && $failures == 0 ]]
+    [[ $cases == 146 && $positives == 62 && $negatives == 84 && $failures == 0 ]]
     echo LINEAR_REFILL_LANGUAGE_OK
     ;;
 *) exit 2 ;;

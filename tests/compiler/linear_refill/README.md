@@ -246,6 +246,43 @@ a block wrapping the closure literal. retplain returns an unrestricted
 scalar capture and calls it twice. This rule covers resolved function
 values. It does not establish escape safety through arbitrary containers.
 
+### Reassigning a callback
+
+A mutable local function has a current signature index in its lexical
+borrow slot. Type annotations check the initial signature structurally and
+retain the initializer's capture information. A subsequent store requires
+mutual signature compatibility, including the effect rows, and preserves
+the distinction between reusable and once-only bindings. A successful
+store replaces the current index. A previously bound alias still sees
+the old index.
+
+* [repl.sio](repl.sio) replaces a reader of a with a reader of b. Moving
+  a before calling f is now valid. [replbad.sio](replbad.sio) moves b
+  instead and requires E039.
+* [replalias.sio](replalias.sio) keeps the old reader alive. The alias
+  still depends on a. Calling it after moving a requires E039.
+* [replif.sio](replif.sio) and [replmatch.sio](replmatch.sio) require
+  the union of dependencies at a join. [replboth.sio](replboth.sio)
+  overwrites the old reader on both arms, so a is free to move.
+* [replann.sio](replann.sio) and [retobsann.sio](retobsann.sio) exercise
+  explicit function types. The latter requires E008 at the return.
+  [repllinear.sio](repllinear.sio) requires E002 for a consuming closure
+  stored in a reusable slot.
+
+The checker rejects captured stores to untracked projections and stores
+from a nested callable into an outer slot. An observed owner must outlive
+the destination scope. Inside a loop, an existing outer slot cannot switch
+between distinct signatures carrying obligations. This is a conservative
+restriction even for assignments that would dominate every subsequent call.
+Fresh local bindings inside the loop can still select a reader.
+
+Lean models replacement at one slot, preservation of other slots and
+validation after one or both arms assign. The executable kernel uses the
+actual signature compatibility, store and exit routines on constructed
+slots. It tests scope and effect failures, restoration, joining, and both
+sides of a move. The proof does not specify the implementation of signature
+tables or the correspondence between lexical names and borrow slots.
+
 ### Linux AArch64 indirect calls
 
 A plain callable is an aligned code address. An odd callable is a tagged
@@ -328,7 +365,7 @@ lowerer, machine code or memory representation.
 The gate also checks 120 temporary names and decimal projection indices.
 It compiles [projections.sio](projections.sio) with the actual AST declarations,
 parser split emitters, type tables, interner, layout lookup and transfer checks
-extracted from the source. Its 162 numbered checks use constructed ASTs and tables.
+extracted from the source. Its 183 numbered checks use constructed ASTs and tables.
 An existing slot with a prior type error must not create a spurious E047.
 The checks exercise the actual signature table across a 512-entry chunk
 boundary, lookup by template origin, successful and conflicting loans, and
@@ -342,17 +379,17 @@ forwarding and arity for arbitrary lists. The finite comparisons check the
 AST recognizer, both IR scans and the decision for a captured owner.
 
 Both language commands require a rebuilt compiler to validate the revision.
-Each executes 58 valid programs (native or AArch64 under QEMU)
-and requires the expected diagnostic (E003, E008, E009, E038, E039, E040, E047, E268 or E280) and no
-executable for 78 negative programs. The consuming guard requires E039 and
+Each executes 62 valid programs (native or AArch64 under QEMU)
+and requires the expected diagnostic (E002, E003, E008, E009, E038, E039, E040, E047, E268 or E280) and no
+executable for 84 negative programs. The consuming guard requires E039 and
 may also leave a strict slot unconsumed (E040). The gate reports all cases.
 
 At eb7058dde5 the stock compiler produced the following baseline.
 
 | Target | Passed | Valid rejected | Wrong output | Invalid accepted | Wrong rejection |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| x86-64 | 44 | 19 | 0 | 62 | 11 |
-| AArch64 via QEMU | 42 | 20 | 1 | 60 | 13 |
+| x86-64 | 45 | 23 | 0 | 62 | 16 |
+| AArch64 via QEMU | 43 | 24 | 1 | 60 | 18 |
 
 In [stackcall.sio](stackcall.sio) AArch64 printed 3642 instead of 4542.
 The plain call dropped the ninth argument. The native x86-64 compiler
@@ -370,5 +407,5 @@ both printed serial 10 twice. Both accepted all twelve invalid observation cases
 [cbargs.sio](cbargs.sio) and [cbforward.sio](cbforward.sio) printed 84
 on x86-64. The published compiler printed 424344 for both cbloop and
 cblocal. Only the second program creates a fresh closure per iteration.
-Acceptance requires all 136 cases per target
+Acceptance requires all 146 cases per target
 on the rebuilt compiler.
