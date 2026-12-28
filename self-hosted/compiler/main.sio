@@ -11,7 +11,7 @@
 // Restore the broader modular baseline imports first; we can narrow these again
 // once the uncapped main.sio lane is type-stable.
 use lexer::mod::*
-use linker::ffi_library::{ffi_declared_bindings_present, ffi_reset_declared_libraries}
+use linker::ffi_library::{ffi_reset_declared_libraries, ffi_use_musl}
 use parser::ast::*
 use ir::ir::*
 use ir::module_cache::{smdc_init_running_elf}
@@ -2252,11 +2252,11 @@ fn run_emit_obj_mode(args: ArgList, flag_index: i64) with IO, Mut, Panic, Div, A
     if !ir_result.ok {
         panic("emit-obj: frontend failed")
     }
-    if ffi_declared_bindings_present() {
-        println("error: emit-obj: declared FFI library bindings require executable output")
+    let obj = compile_to_obj(&(*ir_result.module))
+    if obj.len <= 0 {
+        println("error: emit-obj: invalid IR or unrepresentable ELF relocations")
         panic("emit-obj failed")
     }
-    let obj = compile_to_obj(&(*ir_result.module))
     let ok = io_write_elf_to_file(output_path, obj)
     if ok {
         println("emit-obj: " + output_path + " (" + int_to_string(obj.len) + " bytes)")
@@ -2270,11 +2270,11 @@ fn run_emit_so_mode(args: ArgList, flag_index: i64) with IO, Mut, Panic, Div, Al
     let output_path = compiler_mode_output_path(args, "output.so")
     let ir_result = load_multimodule_ir(source_path)
     if !ir_result.ok { panic("emit-so: frontend failed") }
-    if ffi_declared_bindings_present() {
-        println("error: emit-so: declared FFI library bindings require executable output")
+    let so = compile_to_shared(&(*ir_result.module))
+    if so.len <= 0 {
+        println("error: emit-so: invalid IR or unrepresentable shared-library layout")
         panic("emit-so failed")
     }
-    let so = compile_to_shared(&(*ir_result.module))
     let ok = io_write_elf_to_file(output_path, so)
     if ok { println("emit-so: " + output_path + " (" + int_to_string(so.len) + " bytes)"); return }
     panic("emit-so: write failed")
@@ -31224,16 +31224,25 @@ fn compiler_self_elevate_stack() with IO, Mut, Panic, Div, Alloc {
 
 fn main() with IO, Mut, Panic, Div, Alloc {
     compiler_self_elevate_stack()
+    let linux_libc = read_env("SOUNIO_LINUX_LIBC")
+    if str_eq(linux_libc, "musl") {
+        ffi_use_musl()
+    } else if str_len(linux_libc) > 0 && !str_eq(linux_libc, "glibc") {
+        println("error: SOUNIO_LINUX_LIBC must be glibc or musl")
+        panic("unsupported libc")
+    }
     if str_len(read_env("SOUNIO_MODULE_IR_CACHE_DIR")) > 0 {
         let cache_host = native_resolve_target("native", "auto", false)
         if cache_host.arch_id == ARCH_X86_64() && cache_host.os_id == OS_LINUX() {
             smdc_init_running_elf()
         }
     }
-    // Madaros compiles through native/codegen_x86_linux.sio, the only backend
-    // that implements the region-reclamation runtime (ir/lower.sio).
-    lower_rgn_backend_opt_in()
     let args = get_args()
+    // Region bookkeeping assumes the executable startup runtime owns the
+    // process. A host linking a .o or loading a .so supplies its own entry.
+    if !compiler_mode_has_flag(args, "--emit-obj") && !compiler_mode_has_flag(args, "--emit-so") {
+        lower_rgn_backend_opt_in()
+    }
 
     // Check for --serve BEFORE printing banner (stdout is binary protocol)
     if compiler_mode_has_flag(args, "--serve") {
