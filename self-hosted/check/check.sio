@@ -16950,9 +16950,22 @@ fn checker_match_projection(ex: Expr) -> bool with Mut, Panic, Div, Alloc {
 
 // A failed test leaves the whole scrutinee available. A guarded arm
 // cannot discharge the obligation on the fall-through edge.
-fn checker_product_fallback(p: &Pattern) -> bool with Mut, Panic, Div, Alloc, IO {
+fn checker_product_fallback(p: &Pattern) -> bool with Mut, Panic, Div, Alloc {
     if (*p).kind == PatternKind::PatWildcard { return true }
     if (*p).kind == PatternKind::PatBinding { return !ast_is_global_const_name((*p).name) }
+    if (*p).kind == PatternKind::PatTuple {
+        var parts = (*p).sub_patterns
+        while true {
+            match parts {
+                None => break,
+                Some(part) => {
+                    if !checker_product_fallback(&(*part).head) { return false }
+                    parts = (*part).tail
+                }
+            }
+        }
+        return true
+    }
     if (*p).kind != PatternKind::PatStruct { return false }
     var rest = (*p).pat_fields
     while true {
@@ -16969,7 +16982,7 @@ fn checker_product_fallback(p: &Pattern) -> bool with Mut, Panic, Div, Alloc, IO
 
 // Two unguarded arms cover a Boolean split when each has exactly one
 // test and they disagree at the same field path, regardless of order.
-fn checker_opposite_tests(p: &Pattern, q: &Pattern) -> bool with Mut, Panic, Div, Alloc, IO {
+fn checker_opposite_tests(p: &Pattern, q: &Pattern) -> bool with Mut, Panic, Div, Alloc {
     if (*p).kind == PatternKind::PatBoolTrue { return (*q).kind == PatternKind::PatBoolFalse }
     if (*p).kind == PatternKind::PatBoolFalse { return (*q).kind == PatternKind::PatBoolTrue }
     if (*p).kind != PatternKind::PatStruct || (*q).kind != PatternKind::PatStruct { return false }
@@ -17005,7 +17018,7 @@ fn checker_opposite_tests(p: &Pattern, q: &Pattern) -> bool with Mut, Panic, Div
     found
 }
 
-fn checker_product_covered(arms: Option<Box<MatchArmList> >) -> bool with Mut, Panic, Div, Alloc, IO {
+fn checker_product_covered(arms: Option<Box<MatchArmList> >) -> bool with Mut, Panic, Div, Alloc {
     var left = arms
     while true {
         match left {
@@ -32637,7 +32650,124 @@ fn checker_once_child(items: Option<Box<ItemList>>, child: Option<Box<Expr>>, ca
     }
 }
 
+// A successful guard selects a body. A failed guard must leave every
+// outer use available to subsequent arms. Only fresh pattern bindings
+// may therefore contribute reads to guards in a one-call contract.
+fn checker_once_binding_count(p: &Pattern, key: Name) -> i64 with Mut, Panic, Div {
+    if p.kind == PatternKind::PatBinding && name_eq(p.name,key) { return 1 }
+    var n: i64 = 0
+    var parts = p.sub_patterns
+    while true {
+        match parts {
+            None => break,
+            Some(part) => {
+                n = n + checker_once_binding_count(&(*part).head,key)
+                parts = (*part).tail
+            }
+        }
+    }
+    var fields = p.pat_fields
+    while true {
+        match fields {
+            None => break,
+            Some(field) => {
+                n = n + checker_once_binding_count(&(*field).head.pattern,key)
+                fields = (*field).tail
+            }
+        }
+    }
+    n
+}
+
+fn checker_once_arm_uses(items: Option<Box<ItemList>>, arm: &MatchArm, callback: Name, query: Name) -> i64 with Mut, Panic, Div, Alloc {
+    var guard: i64 = 0
+    match arm.guard {
+        None => {}
+        Some(g) => {
+            guard = checker_once_uses(items,&(*g),callback,query)
+            if guard < 0 { return -1 }
+        }
+    }
+    let body = checker_once_uses(items,&arm.body,callback,query)
+    if body < 0 { return -1 }
+    guard + body
+}
+
+// On the total query subtract exactly one internal use per distinct
+// binder. Queries for outer names reject shadowing instead of borrowing
+// a same-named local's proof.
+fn checker_once_pattern_width(items: Option<Box<ItemList>>, arm: &MatchArm, p: &Pattern, callback: Name) -> i64 with Mut, Panic, Div, Alloc {
+    if p.kind == PatternKind::PatOr { return -1 }
+    if p.kind == PatternKind::PatBinding {
+        if p.is_mut || p.name.len == 0 || ast_is_global_const_name(p.name) || name_eq(p.name,callback) { return -1 }
+        if checker_once_binding_count(&arm.pattern,p.name) != 1 { return -1 }
+        if checker_once_arm_uses(items,arm,callback,p.name) != 1 { return -1 }
+        return 1
+    }
+    var width: i64 = 0
+    var parts = p.sub_patterns
+    while true {
+        match parts {
+            None => break,
+            Some(part) => {
+                let n = checker_once_pattern_width(items,arm,&(*part).head,callback)
+                if n < 0 { return -1 }
+                width = width + n
+                parts = (*part).tail
+            }
+        }
+    }
+    var fields = p.pat_fields
+    while true {
+        match fields {
+            None => break,
+            Some(field) => {
+                let n = checker_once_pattern_width(items,arm,&(*field).head.pattern,callback)
+                if n < 0 { return -1 }
+                width = width + n
+                fields = (*field).tail
+            }
+        }
+    }
+    width
+}
+
+fn checker_once_match(items: Option<Box<ItemList>>, e: &Expr, callback: Name, query: Name) -> i64 with Mut, Panic, Div, Alloc {
+    let subject = checker_once_child(items,e.left,callback,query)
+    if subject < 0 { return -1 }
+    var arms = e.arms
+    var common: i64 = -1
+    if !checker_product_covered(arms) { return -1 }
+    while true {
+        match arms {
+            None => break,
+            Some(node) => {
+                let arm = &(*node).head
+                match (*arm).guard {
+                    None => {}
+                    Some(g) => {
+                        if query.len > 0 && checker_once_uses(items,&(*g),callback,query) != 0 { return -1 }
+                    }
+                }
+                var width: i64 = 0
+                if query.len == 0 {
+                    width = checker_once_pattern_width(items,arm,&(*arm).pattern,callback)
+                    if width < 0 { return -1 }
+                } else if checker_once_binding_count(&(*arm).pattern,query) != 0 { return -1 }
+                let count = checker_once_arm_uses(items,arm,callback,query)
+                if count < width { return -1 }
+                if common >= 0 && common != count - width { return -1 }
+                common = count - width
+                arms = (*node).tail
+            }
+        }
+    }
+    if common < 0 { return -1 }
+    subject + common
+}
+
 fn checker_once_uses(items: Option<Box<ItemList>>, e: &Expr, callback: Name, query: Name) -> i64 with Mut, Panic, Div, Alloc {
+    if (*e).kind == ExprKind::ExprMatch { return checker_once_match(items,e,callback,query) }
     if (*e).kind == ExprKind::ExprIdent {
         // A callback in value position could escape or be called again.
         if name_eq((*e).name, callback) { return -1 }
