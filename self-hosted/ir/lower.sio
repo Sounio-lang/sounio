@@ -51908,6 +51908,66 @@ impl Lowerer {
         lo
     }
 
+    fn lower_batch(self, e: &Expr, op: i64) -> (Lowerer,i64) with Mut, Panic, Div, Alloc, IO {
+        var lo = self
+        let zero = lowerer_emit_i64_const_mut(&!lo,0)
+        if op == 326 {
+            let header = lowerer_fresh_reg_mut(&!lo)
+            lowerer_emit_mut(&!lo,ir_alloc_array(header,16,2))
+            ev_set(&!lo,header,0,zero)
+            ev_set(&!lo,header,1,zero)
+            return (lo,header)
+        }
+        let src = lo.fo_lower_nth_arg_value(&e.args,0)
+        lo = src.0
+        let batch = src.1
+        let input = lo.fo_lower_nth_arg_value(&e.args,1)
+        lo = input.0
+        let value = input.1
+        let done = lowerer_fresh_label_mut(&!lo)
+        if op == 327 {
+            let node = lowerer_fresh_reg_mut(&!lo)
+            lowerer_emit_mut(&!lo,ir_alloc_array(node,16,2))
+            ev_set(&!lo,node,0,value)
+            ev_set(&!lo,node,1,zero)
+            let last = ev_get(&!lo,batch,1)
+            let empty = lowerer_fresh_label_mut(&!lo)
+            let nonempty = worker_binary(&!lo,last,BinaryOp::OpNe,zero)
+            lowerer_emit_mut(&!lo,ir_branch_false(nonempty,empty))
+            ev_set(&!lo,last,1,node)
+            lowerer_emit_mut(&!lo,ir_jump(done))
+            lowerer_emit_mut(&!lo,ir_label(empty))
+            ev_set(&!lo,batch,0,node)
+            lowerer_emit_mut(&!lo,ir_label(done))
+            ev_set(&!lo,batch,1,node)
+            return (lo,batch)
+        }
+        var step = empty_name()
+        var cur = (*e).args
+        while true {
+            match cur {
+                Some(a) => { step = (*a).head.name cur = (*a).tail }
+                None => break
+            }
+        }
+        let scan = lowerer_fresh_label_mut(&!lo)
+        let acc = lowerer_fresh_reg_mut(&!lo)
+        lowerer_emit_mut(&!lo,ir_copy(acc,value))
+        let cursor = ev_get(&!lo,batch,0)
+        lowerer_emit_mut(&!lo,ir_label(scan))
+        let more = worker_binary(&!lo,cursor,BinaryOp::OpNe,zero)
+        lowerer_emit_mut(&!lo,ir_branch_false(more,done))
+        let packet = ev_get(&!lo,cursor,0)
+        let next = ev_get(&!lo,cursor,1)
+        let call = lo.emit_runtime_call2(step,acc,packet)
+        lo = call.0
+        lowerer_emit_mut(&!lo,ir_copy(acc,call.1))
+        lowerer_emit_mut(&!lo,ir_copy(cursor,next))
+        lowerer_emit_mut(&!lo,ir_jump(scan))
+        lowerer_emit_mut(&!lo,ir_label(done))
+        (lo,acc)
+    }
+
     fn lower_dispatch_study(self, e: &Expr) -> (Lowerer,i64) with Mut, Panic, Div, Alloc, IO {
         let source = self.fo_lower_nth_arg_value(&e.args,0)
         var lo = source.0
@@ -52440,6 +52500,7 @@ impl Lowerer {
         }
         if op >= 354 && op <= 356 { return lo.lower_clock_checkpoint(e,op) }
         if op >= 351 && op <= 353 { return lo.lower_clock_call(e,op) }
+        if op >= 326 && op <= 328 { return lo.lower_batch(e,op) }
         if op == 358 { return lo.lower_dispatch_study(e) }
         if op == 345 { return lo.lower_study_route(e) }
         if op != 298 && op != 307 && op != 308 && !record && !replay && !dynamic {
