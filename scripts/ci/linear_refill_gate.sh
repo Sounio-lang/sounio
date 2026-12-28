@@ -9,6 +9,27 @@ source scripts/lib/resolve_souc.sh
 sounio_require_souc
 case ${1:-} in
 --kernel)
+    "${LEAN_BIN:-lean}" -DwarningAsError=true -o "$tmp/BorrowSlots.olean" formal/BorrowSlots.lean | tee "$tmp/slots-audit"
+    [[ $(grep -c "^'BorrowSlots\." "$tmp/slots-audit") == 4 ]]
+    if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/slots-audit"; then exit 1; fi
+    {
+        sed -n '/^pub struct Name {/,/^}/p; /^pub fn name_eq(/,/^}/p; /^pub fn empty_name(/,/^}/p' self-hosted/parser/ast.sio
+        sed '/^use parser::ast/d' self-hosted/check/borrow.sio
+        cat "$dir/slot_storage.sio"
+    } >"$tmp/slots.sio"
+    "$SOUC_BIN" build "$tmp/slots.sio" -o "$tmp/slots"
+    printf 'import BorrowSlots\n#eval BorrowSlots.rows\n' >"$tmp/slots-ref.lean"
+    "${LEAN_BIN:-lean}" "$tmp/slots-ref.lean" >"$tmp/slots.expected"
+    [[ $(wc -l <"$tmp/slots.expected") == 300 ]]
+    echo BORROW_SLOTS_OK >>"$tmp/slots.expected"
+    timeout 10 "$tmp/slots" >"$tmp/slots.out"
+    diff -u "$tmp/slots.expected" "$tmp/slots.out"
+    if [[ ${ROBUST_ARM64:-0} == 1 ]]; then
+        "$SOUC_BIN" build "$tmp/slots.sio" --target aarch64-linux -o "$tmp/slots.arm"
+        timeout 10 qemu-aarch64 "$tmp/slots.arm" >"$tmp/slots.arm.out"
+        diff -u "$tmp/slots.expected" "$tmp/slots.arm.out"
+    fi
+    echo BORROW_SLOTS_OK
     (cd formal
      "${LEAN_BIN:-lean}" -DwarningAsError=true -o "$tmp/LinearRefill.olean" LinearRefill.lean | tee "$tmp/audit"
      [[ $(grep -c "^'LinearRefill\." "$tmp/audit") == 55 ]]
@@ -315,8 +336,31 @@ case ${1:-} in
     for kind in cbjoin cbloop cbcontinue cbbreakafter cbwhile; do
         reject "$dir/$kind.sio" E039
     done
+    # Move existing controls past the old inline boundary without changing
+    # their obligations. The original short programs still run above.
+    awk 'BEGIN { for (i=0;i<256;i++) print "    let padding" i " = " i }' >"$tmp/padding"
+    for test in cbflow cbwhile cbaffine cbjoin cbstable cbfresh methodalias matchalias; do
+        sed "/^fn main()/r $tmp/padding" "$dir/$test.sio" >"$tmp/wide_$test.sio"
+    done
+    accept "$tmp/wide_cbflow.sio" 42174242
+    accept "$tmp/wide_cbstable.sio" 424242
+    accept "$tmp/wide_cbfresh.sio" 421717
+    reject "$tmp/wide_cbwhile.sio" E039
+    reject "$tmp/wide_cbjoin.sio" E039
+    reject "$tmp/wide_cbaffine.sio" E268
+    reject "$tmp/wide_methodalias.sio" E038 'E038|E040'
+    reject "$tmp/wide_matchalias.sio" E038
+    accept tests/run-pass/affine_track_capacity.sio ''
+    sed '/if spend(a128)/i\    let first = spend(a128)' tests/run-pass/affine_track_capacity.sio >"$tmp/double.sio"
+    reject "$tmp/double.sio" E268
+    reject tests/compile-fail/projected_path_capacity.sio E275
+    sed -E 's/a{190}/a/g;s/b{190}/b/g' tests/compile-fail/projected_path_capacity.sio >"$tmp/short_path.sio"
+    accept "$tmp/short_path.sio" ''
+    awk 'BEGIN { for (i=0;i<256;i++) print "    let obj" i " = " (i==0 ? "obj" : "obj" (i-1)) }' >"$tmp/aliases"
+    sed -e "/let obj = Choice/r $tmp/aliases" -e 's/let saved = obj/let saved = obj255/' "$dir/forwardstored.sio" >"$tmp/long_chain.sio"
+    accept "$tmp/long_chain.sio" 4920
     echo "linear refill cases=$cases failures=$failures target=$arch positive=$positives negative=$negatives"
-    [[ $cases == 174 && $positives == 79 && $negatives == 95 && $failures == 0 ]]
+    [[ $cases == 187 && $positives == 85 && $negatives == 102 && $failures == 0 ]]
     echo LINEAR_REFILL_LANGUAGE_OK
     ;;
 *) exit 2 ;;

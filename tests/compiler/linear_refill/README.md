@@ -341,9 +341,7 @@ nested matches. The stored subset expects 37 executions printing `4920`
 and 28 E009 refusals with no executable. In LinearForwardOrigin the
 theorems `stored`, `stored_selected` and `nested` relate lexical prefixes
 and composed projections to the forward semantics. They assume faithful
-extraction of source lists and environment slots. The existing borrow
-table still has 128 entries. Exceeding its capacity when registering a
-linear capture can independently produce E275.
+extraction of source lists and environment slots.
 
 Product projections require a recoverable constructor. Unknown
 producers, unmatched constructors, mutable binders, ambiguous paths and
@@ -728,10 +726,36 @@ return and a repeated statement. The two Lean lemmas characterize ordered
 forwarding and arity for arbitrary lists. The finite comparisons check the
 AST recognizer, both IR scans and the decision for a captured owner.
 
+### Growing borrow storage
+
+Both checker entry points use the same lexical indices. The first 128
+borrow entries live inline. Later entries live in a persistent binary
+tree keyed by the slot index minus 127. Branch and loop summaries use
+a separate tree keyed by the index plus one. Each write replaces the
+path from the root to one key. A snapshot keeps the previous root.
+Closure reads retain the original generation, observation counts and
+move state. Reusing a slot after scope exit increments its generation.
+
+[BorrowSlots.lean](../../../formal/BorrowSlots.lean) proves that decoding
+recovers every positive key and that a write affects just the selected
+key, including both index translations. The proof assumes faithful storage
+of nodes, positive representable keys and successful allocation. The
+kernel gate compares 300 reads of 25 versions with Lean on each requested
+architecture. [slot_storage.sio](slot_storage.sio) also checks 513 live
+bindings, branch restoration, loop replay, conflicting loans, stale
+captures and slot reuse using the compiler's borrow module.
+
+The language gate executes the 129th affine binding and requires E268 on
+reuse. It checks captures and branch decisions after 256 ordinary locals
+and executes a long chain of stored aliases. E275 still protects a loan
+whose complete projected path exceeds the 384-byte name representation.
+A shorter path using the same program must compile. The type environment,
+scope nesting and machine resources still have independent limits.
+
 Both language commands require a rebuilt compiler to validate the revision.
-Each executes 79 valid programs (native or AArch64 under QEMU)
-and requires the expected diagnostic (E002, E003, E008, E009, E038, E039, E040, E047, E268 or E280) and no
-executable for 95 negative programs. The consuming guard requires E039 and
+Each executes 85 valid programs (native or AArch64 under QEMU)
+and requires the expected diagnostic (E002, E003, E008, E009, E038, E039, E040, E047, E268, E275 or E280) and no
+executable for 102 negative programs. The consuming guard requires E039 and
 may also leave a strict slot unconsumed (E040). The gate reports all cases.
 
 [replisolated.sio](replisolated.sio) requires only E002 for assigning a

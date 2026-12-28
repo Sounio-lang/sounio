@@ -250,7 +250,7 @@ It is derived directly from the repository sources:
 | `E272` | lexer (Madaros) | unterminated block comment | [`tests/ui/lexer/unterminated_block_comment.sio`](../../tests/ui/lexer/unterminated_block_comment.sio) |
 | `E273` | lexer (Madaros) | unterminated string literal | [`tests/compile-fail/unterminated_string_lean_single.sio`](../../tests/compile-fail/unterminated_string_lean_single.sio) |
 | `E274` | lexer (Madaros) | invalid escape sequence `\\ | [`tests/ui/lexer/invalid_char_escape.sio`](../../tests/ui/lexer/invalid_char_escape.sio) |
-| `E275` | type-checker/ownership | borrow checker capacity exceeded: a linear or affine binding was not registered | [`tests/compile-fail/affine_track_capacity.sio`](../../tests/compile-fail/affine_track_capacity.sio) |
+| `E275` | type-checker/ownership | borrow checker capacity exceeded: cannot represent the complete binding or projected path | [`tests/compile-fail/projected_path_capacity.sio`](../../tests/compile-fail/projected_path_capacity.sio) |
 | `E276` | lexer (Madaros) | integer literal does not fit any 64-bit integer type | [`tests/compile-fail/radix_octal_too_wide_madaros.sio`](../../tests/compile-fail/radix_octal_too_wide_madaros.sio) |
 | `E277` | type-checker/enums | enum variant constructor has the wrong number of payload values for its declaration | [`tests/compile-fail/enum_payload_ctor_arity.sio`](../../tests/compile-fail/enum_payload_ctor_arity.sio) |
 | `E278` | type-checker/enums | enum variant pattern has the wrong number of payload sub-patterns for its declaration | [`tests/compile-fail/enum_payload_pattern_arity.sio`](../../tests/compile-fail/enum_payload_pattern_arity.sio) |
