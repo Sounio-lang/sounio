@@ -913,3 +913,48 @@ order and agreement on reachable arms. It assumes correct declaration
 positions and reachability classification. The table uses heap space
 per record and linear lookup. Neither allocation nor compiler extraction
 is verified by these theorems.
+
+### Integer facts through mutable references
+
+Run the same two `const_history_gate.sh` commands for this extension.
+The first 77 cases now also probe the extracted production arithmetic
+helpers at signed overflow, division and remainder boundaries. There are
+49 further programs for named mutable references and assignments.
+
+```sio
+fn set_three(dst:&!i64) with Mut { *dst = 3 }
+fn main() -> i64 with Mut, IO, Panic, Div {
+    var value:i64 = 0
+    let r = &!value
+    set_three(r)
+    print_int(12 / value)
+    0
+}
+```
+
+This prints 4. A call that receives a mutable reference can invalidate
+the previously known zero. No callee summary is required to discard
+that fact. A subsequent direct store through the named reference can
+establish a new fact. Replacing the call with `*r = 0` makes the division
+a static E056 error, including when the denominator is written as `*r`.
+
+The checker records the declaration position of a directly named
+mutable referent. A binding copied from that reference retains the
+position. Looking up a name finds its nearest declaration and then the
+latest write to that declaration. This keeps a write through an existing
+reference distinct from a younger local with the same name. The block
+replay and if merge use those positions too. Mutable exposure invalidates
+an affected integer, while loading through a named dereference leaves
+the fact available. Narrow or unknown compound operands lose the exact
+result. For signed i64 the checker folds addition, subtraction,
+multiplication, division, remainder and bitwise xor. It checks overflow
+and zero divisors before evaluating the host operation.
+
+The matrix in `formal/MutableFacts.lean` supplies 14 cases for both direct
+and indirect updates. Its seven theorems concern stores, distinct
+declarations, shadowing, invalidation, recovery, signed range and zero
+divisors. The xor examples have nonnegative inputs. The model assumes
+that a resolved reference identifies the right live declaration.
+There is no general points-to analysis for mutable references returned
+by opaque callees, dynamically retargeted references, aggregate fields
+or indexed storage. Unknown values can still require a runtime check.

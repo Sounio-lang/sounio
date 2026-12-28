@@ -117,9 +117,10 @@ done <"$tmp/matrix"
 # lookup. Unknown and absent must remain distinguishable.
 {
     sed -n '/^pub struct Name {/,/^}/p; /^pub fn name_eq(/,/^}/p' self-hosted/parser/ast.sio
+    sed -n '/^pub enum AssignOp {/,/^}/p; /^pub enum BinaryOp {/,/^}/p' self-hosted/parser/ast.sio
     sed -n '/^pub struct ScopeMark {/,/^}/p' self-hosted/check/borrow.sio
     sed -n '/^pub struct ConstIntBinding {/,/^}/p; /^pub struct ConstIntTable {/,/^}/p; /^pub fn const_int_table_alloc(/,/^}/p' self-hosted/check/defs.sio
-    for fn in checker_{push_const_mark,pop_const_mark,const_append,const_record,const_assign,const_finish_block,const_resolve,const_snapshot,const_rewind,const_merge_changes,const_merge_if};do
+    for fn in checker_{push_const_mark,pop_const_mark,const_link,const_origin,const_at,const_fact,const_target,const_write,const_int_op_fits,const_update,const_append,const_record,const_assign,const_finish_block,const_resolve,const_snapshot,const_rewind,const_merge_changes,const_merge_if};do
         sed -n -E "/^(pub )?fn $fn\\(/,/^}/p" self-hosted/check/check.sio
     done
     cat <<'SIO'
@@ -167,10 +168,97 @@ fn main() -> i64 with IO, Alloc, Mut, Panic, Div {
     if checker_const_resolve(t,name).1 != 6 { return 10 }
     checker_const_rewind(t,base)
     if checker_const_resolve(t,name).1 != 91 { return 11 }
+    let top:i64 = 9223372036854775807
+    let bottom:i64 = (0 - top) - 1
+    checker_const_record(t,name,1,top)
+    let dest = checker_const_origin(t,name)
+    checker_const_update(t,dest,AssignOp::AssignAdd,true,1,1)
+    if checker_const_fact(t,dest).0 { return 12 }
+    checker_const_write(t,dest,1,bottom)
+    checker_const_update(t,dest,AssignOp::AssignDiv,true,1,0-1)
+    if checker_const_fact(t,dest).0 { return 13 }
+    checker_const_write(t,dest,1,3)
+    checker_const_update(t,dest,AssignOp::AssignRem,true,1,0)
+    if checker_const_fact(t,dest).0 { return 14 }
+    checker_const_write(t,dest,1,top)
+    checker_const_update(t,dest,AssignOp::AssignMul,true,1,2)
+    if checker_const_fact(t,dest).0 { return 15 }
+    checker_const_write(t,dest,1,bottom)
+    checker_const_update(t,dest,AssignOp::AssignSub,true,1,1)
+    if checker_const_fact(t,dest).0 { return 16 }
+    checker_const_write(t,dest,1,7)
+    checker_const_update(t,dest,AssignOp::AssignAdd,false,1,3)
+    if checker_const_fact(t,dest).0 { return 17 }
     print_int(42)
     0
 }
 SIO
 } >"$src"
 check 42
+lean4 -o "$tmp/MutableFacts.olean" formal/MutableFacts.lean | tee "$tmp/axioms"
+[[ $(grep -c "^'MutableFacts\." "$tmp/axioms") == 7 ]]
+if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/axioms";then exit 1;fi
+printf 'import MutableFacts\n#eval MutableFacts.rows\n' >"$tmp/update.lean"
+lean4 "$tmp/update.lean" >"$tmp/updates"
+[[ $(wc -l <"$tmp/updates") == 14 ]]
+mutation() {
+    echo "initial=$1 body=$2 expected=$3"
+    cat >"$src" <<SIO
+fn put(dst:&!i64) with Mut { *dst = 3 }
+fn positive(x:{ n:i64 | n > 0 }) -> i64 { x }
+fn main() -> i64 with IO, Mut, Panic, Div {
+    var den:i64 = $1
+    $2
+    print_int(${4:-12 / den})
+    0
+}
+SIO
+    check "$3"
+}
+while read -r op rhs expected;do
+    mutation 3 "den $op $rhs" "$expected"
+    mutation 3 "let r = &!den
+    *r $op $rhs" "$expected"
+done <"$tmp/updates"
+mutation 0 'put(&!den)' 4
+mutation 0 'let r = &!den put(r)' 4
+mutation 5 'let r = &!den
+    *r = 0' E042 'positive(den)'
+mutation 5 'let r = &!den
+    *r = 0 put(r)' 4
+mutation 5 'let r = &!den
+    *r = 0 put(r)
+    *r = 0' E056
+mutation 5 'let r = &!den
+    *r = 0 let n = *r' E056
+mutation 5 'let r = &!den let q = r
+    *q = 0' E056
+mutation 5 'let r = &!den
+    *r = 2
+    *r = den - 2' E056
+mutation 5 'let r = &!den let z = { let den:i64 = 3
+    *r = 0 positive(den) }' E042 'positive(den)'
+mutation 5 'let r = &!den let z = { let den:i64 = 0
+    *r = 3 positive(den) }' E042 'positive(den)'
+mutation 5 'let r = &!den let z = { let den:i64 = 0
+    *r = 3 den }' 3 'positive(den)'
+mutation 0 'let r = &den let n = *r' E056
+mutation 0 'var other:i64 = 1 put(&!other)' E056
+mutation 3 'let r = &!den
+    *r = *r - 3' E056
+mutation 3 'let r = &!den
+    *r = 0' E056 '12 / *r'
+mutation 3 'let r = &!den
+    *r = 6' 2 '12 / *r'
+mutation 3 'let r = &!den let q = r
+    *q = *r - 3' E056
+mutation 3 'let r = &!den let z = { let den:i64 = 8
+    *r = *r - 3 den }' E056
+mutation 3 'let r = &!den
+    if den == 3 { *r = 0 } else { *r = 0 }' E056
+mutation 3 'let r = &!den
+    if den == 3 { *r = 6 } else { *r = 0 }' 2
+mutation 3 'let r = &!den
+    *r = 0 put(r)' 4 '12 / *r'
+echo MUTABLE_FACTS_OK
 echo CONST_HISTORY_OK
