@@ -6145,12 +6145,76 @@ fn checker_pop_const_scope_inplace(c: *mut Checker) with Mut, Div, Panic {
     checker_pop_const_mark((*c).const_ints)
 }
 
-pub fn checker_const_record(t: *mut ConstIntTable, name: Name, known: i64, value: i64) with Mut, Div, Panic, Alloc {
+fn checker_const_append(t: *mut ConstIntTable, name: Name, known: i64, value: i64, origin: i64) with Mut, Div, Panic, Alloc {
     let entry = Box::new(ConstIntBinding {
-        name: name, known: known, value: value, previous: (*t).head
+        name: name, known: known, value: value, origin: origin, previous: (*t).head
     })
     (*t).head = Some(entry)
     (*t).count = (*t).count + 1
+}
+
+pub fn checker_const_record(t: *mut ConstIntTable, name: Name, known: i64, value: i64) with Mut, Div, Panic, Alloc {
+    checker_const_append(t, name, known, value, (*t).count)
+}
+
+fn checker_const_assign(t: *mut ConstIntTable, name: Name, known: i64, value: i64) with Mut, Div, Panic, Alloc {
+    var cur = (*t).head
+    while true {
+        match cur {
+            None => { break }
+            Some(entry) => {
+                if name_eq((*entry).name, name) {
+                    checker_const_append(t, name, known, value, (*entry).origin)
+                    return
+                }
+                cur = (*entry).previous
+            }
+        }
+    }
+    checker_const_record(t, name, known, value)
+}
+
+// Only an unconditionally evaluated block expression exports exact writes.
+// An outer write followed by a local shadow still belongs to the outer
+// declaration. Replay in source order so that the last write wins.
+fn checker_const_finish_block(t: *mut ConstIntTable, sequential: bool) with Mut, Div, Panic, Alloc {
+    if !sequential {
+        checker_pop_const_mark(t)
+        return
+    }
+    var start = (*t).count
+    match (*t).scope_top {
+        Some(mark) => { start = (*mark).start }
+        None => { return }
+    }
+    var writes: Option<Box<ConstIntBinding>> = None
+    var cur = (*t).head
+    var i = (*t).count
+    while i > start {
+        match cur {
+            None => { break }
+            Some(entry) => {
+                if (*entry).origin < start {
+                    writes = Some(Box::new(ConstIntBinding {
+                        origin: (*entry).origin, name: (*entry).name, known: (*entry).known,
+                        value: (*entry).value, previous: writes
+                    }))
+                }
+                cur = (*entry).previous
+                i = i - 1
+            }
+        }
+    }
+    checker_pop_const_mark(t)
+    while true {
+        match writes {
+            None => { break }
+            Some(entry) => {
+                checker_const_append(t, (*entry).name, (*entry).known, (*entry).value, (*entry).origin)
+                writes = (*entry).previous
+            }
+        }
+    }
 }
 
 fn checker_const_int_bind_unknown_inplace(c: *mut Checker, name: Name) with Mut, Div, Panic, Alloc {
@@ -10464,12 +10528,16 @@ fn checker_check_fn_item_inplace(c: *mut Checker, opt: Option<Box<FnDef> >) with
 }
 
 fn checker_check_block_inplace(c: *mut Checker, blk: Block) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
+    checker_check_scoped_block(c, blk, false)
+}
+
+fn checker_check_scoped_block(c: *mut Checker, blk: Block, sequential: bool) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
     type_env_push_scope_mut(&!(*c).env)
     borrow_push_scope_mut(&!(*c).borrows)
     checker_push_const_scope_inplace(c)
     let result_ty = checker_check_stmts_inplace(c, blk.stmts)
     checker_require_current_linear_scope_consumed_inplace(c)
-    checker_pop_const_scope_inplace(c)
+    checker_const_finish_block((*c).const_ints, sequential)
     borrow_pop_scope_mut(&!(*c).borrows)
     type_env_pop_scope_mut(&!(*c).env)
     ns_field_pop_scope((*c).env.scope_depth)
@@ -15385,7 +15453,10 @@ fn checker_check_block_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
         }
         return checker_worker_handle(result)
     }
-    checker_check_opt_block_inplace(c, e.block)
+    match e.block {
+        Some(blk) => checker_check_scoped_block(c, *blk, true)
+        None => ty_unit()
+    }
 }
 
 // *mut ExprArrayLit handler — FULL transcription of check_array_lit (16637) and its
@@ -33804,11 +33875,7 @@ fn checker_check_assign_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with
         Some(target) => {
             if (*target).kind == ExprKind::ExprIdent {
                 let rhs_pair = checker_eval_const_int_opt_expr_mut(c, s.expr)
-                if rhs_pair.0 != 0 {
-                    checker_const_int_bind_value_inplace(c, (*target).name, rhs_pair.1)
-                } else {
-                    checker_const_int_bind_unknown_inplace(c, (*target).name)
-                }
+                checker_const_assign((*c).const_ints, (*target).name, rhs_pair.0, rhs_pair.1)
                 // N2 reassignment join (codex ruling 2026-08-23; env-φ
                 // refinement round 3). `var x = measure(1); x = measure(2)`
                 // must not leave x's env binding pinned to measure(1)'s
@@ -47414,6 +47481,10 @@ impl Checker {
     }
 
     fn check_block(self, blk: Block) -> (Checker, TypeEntry) with Mut, Panic, Div, Alloc, IO {
+        self.check_scoped_block(blk, false)
+    }
+
+    fn check_scoped_block(self, blk: Block, sequential: bool) -> (Checker, TypeEntry) with Mut, Panic, Div, Alloc, IO {
         var c = self
         type_env_push_scope_mut(&!c.env)
         c.borrows = c.borrows.push_scope()
@@ -47423,7 +47494,7 @@ impl Checker {
         let result_ty = pair.1
         // Check that all linear variables in this scope have been consumed
         c = c.require_current_linear_scope_consumed()
-        c = c.pop_const_scope()
+        checker_const_finish_block(c.const_ints, sequential)
         c.borrows = c.borrows.pop_scope()
         type_env_pop_scope_mut(&!c.env)
         (c, result_ty)
@@ -47787,11 +47858,7 @@ impl Checker {
             Some(target) => {
                 if (*target).kind == ExprKind::ExprIdent {
                     let rhs_pair = eval_const_int_opt_expr(c, s.expr)
-                    if rhs_pair.0 != 0 {
-                        c = c.const_int_bind_value((*target).name, rhs_pair.1)
-                    } else {
-                        c = c.const_int_bind_unknown((*target).name)
-                    }
+                    checker_const_assign(c.const_ints, (*target).name, rhs_pair.0, rhs_pair.1)
                 }
             }
             None => {}
@@ -52885,7 +52952,10 @@ impl Checker {
             }
             return (c, checker_worker_handle(body.1))
         }
-        self.check_opt_block(e.block)
+        match e.block {
+            Some(blk) => self.check_scoped_block(*blk, true)
+            None => (self, ty_unit())
+        }
     }
 
     fn check_return_expr(self, e: Expr) -> (Checker, TypeEntry) with Mut, Panic, Div, Alloc, IO {
