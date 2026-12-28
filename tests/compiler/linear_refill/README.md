@@ -93,7 +93,7 @@ The existing limitations on tuple and wide numeric enum payloads still apply.
 Reading a scalar through a shared or exclusive reference leaves the owner
 available. [refexplicit.sio](refexplicit.sio) reads `(*e).serial` and then
 consumes the original. Moving `*e` out of a reference reports E038. A field
-base or match scrutinee may inspect a dereference at the immediate child
+base, method receiver or match scrutinee may inspect a dereference at the immediate child
 depth. The previous projection depth is restored after checking the child.
 In [refnested.sio](refnested.sio), the argument to `relay` is deeper and
 still requires ownership.
@@ -114,6 +114,34 @@ selector reports E047. The checker, split validator and IR lowerer use
 `ast_tuple_index` on the whole selector. It checks storage length and signed
 overflow before arithmetic. A syntactically valid index still has to denote
 a slot in the type. The decoder does not enlarge backend tuple layouts.
+
+## Method receivers
+
+The signature table keeps the declared mode of `self` separately from the
+ordinary parameter list. This preserves argument numbering. Both checker
+paths defer ownership of a direct identifier until method resolution.
+Calls nested in the receiver are evaluated with the ordinary move rules.
+The same lookup handles an instantiated receiver whose method is recorded
+against the origin of its template.
+
+| Declaration | Rule for a named linear or affine receiver |
+| --- | --- |
+| `self: Evidence` | Move before checking arguments. A reference cannot supply an owner. |
+| `self: &Evidence` | Hold a shared loan while checking the arguments. |
+| `self: &!Evidence` | Require a mutable binding or exclusive reference. Refuse a shared reference. |
+
+A reference returned from the call retains the receiver loan. A direct
+explicit borrow such as `(&e).inspect()` releases its temporary loan after
+a scalar observation. Calling an observing method on a strict temporary
+would discard it. [methodtemp.sio](methodtemp.sio) requires E040, while
+[methodchain.sio](methodchain.sio) transfers that temporary to a consuming
+method. [methodalias.sio](methodalias.sio) requires E038 because the receiver
+is still borrowed when an argument tries to move it. E040 can accompany
+that refusal when the original owner reaches the scope exit.
+
+This covers resolved named receivers. Abstract trait bounds without a
+resolved receiver signature, arbitrary references nested in return values
+and subsequent lifetime inference remain outside this check.
 
 ## Reproduction
 
@@ -144,13 +172,18 @@ The fourth table adds 108 combinations of three component modes and zero
 through three destinations. Another 169 rows test Result descriptor pairs
 near encoding boundaries. The next 120 rows vary reference status, ownership
 mode, expression depth and projection depth including the unset sentinel.
-The final 60 rows compare decimal selectors around the signed 64-bit
+Another 60 rows compare decimal selectors around the signed 64-bit
 boundary with an unbounded Lean calculation. These include invalid bytes
 immediately before and after the decimal digits. Lean proves that the
 pre-multiplication check accepts precisely the representable steps for
 natural prefixes and decimal digits. It also proves that the recursive
 projection model applies the view only to the indexed element, returning
-none outside the list. There are 2,249 rows per architecture. Lean characterizes the view decision
+none outside the list. The last 72 rows cover all combinations of three
+ownership modes, four declarations, three reference states and two receiver
+shapes. The Lean model characterizes exactly when dispatch moves a named
+owner, rejects a shared-to-exclusive upgrade and rejects discarding a
+strict temporary through a borrowing method. There are 2,321 rows per
+architecture. Lean characterizes the view decision
 and proves that any positive extra depth denies a borrowed move. Lean proves
 the sum mode is the least upper bound, descriptor round trips for all pairs
 of 20-bit natural numbers and the signed 64-bit size bound. The latter
@@ -160,23 +193,28 @@ lowerer, machine code or memory representation.
 The gate also checks 120 temporary names and decimal projection indices.
 It compiles [projections.sio](projections.sio) with the actual AST declarations,
 parser split emitters, type tables, interner, layout lookup and transfer checks
-extracted from the source. Its 57 checks use constructed ASTs and tables.
+extracted from the source. Its 88 checks use constructed ASTs and tables.
 An existing slot with a prior type error must not create a spurious E047.
+The checks exercise the actual signature table across a 512-entry chunk
+boundary, lookup by template origin, successful and conflicting loans, and
+the consumed state of strict and affine receivers.
 The two structure names are interned in the reverse of layout order to make
 a mistaken index substitution observable.
 
 Both language commands require a rebuilt compiler to validate the revision.
-Each executes 30 valid programs (native or AArch64 under QEMU)
-and requires the expected diagnostic (E009, E038, E039, E040, E047, E268 or E280) and no
-executable for 44 negative programs. The consuming guard requires E039 and
+Each executes 37 valid programs (native or AArch64 under QEMU)
+and requires the expected diagnostic (E003, E009, E038, E039, E040, E047, E268 or E280) and no
+executable for 54 negative programs. The consuming guard requires E039 and
 may also leave a strict slot unconsumed (E040). The gate reports all cases.
 
-At eb7058dde5 the stock compiler passed the same 20 cases on both targets. It rejected 11 valid
-programs and accepted 39 invalid programs. Four rejections had unexpected
+At eb7058dde5 the stock compiler passed the same 25 cases on both targets. It rejected 14 valid
+programs and accepted 48 invalid programs. Four rejections had unexpected
 diagnostics. The optionreuse and refmiss cases had E040 instead of E039 and
 E280 respectively. The refoption case had E009 plus E040. The badtuplename
 case reached IR lowering without E047. The invalid index in badtupleidx
 printed 042 and reftuple printed 4242. The [break](break.sio) and
 [continue](continue.sio) cases printed serial 10 twice. Both the enum reuse
 and Option alias programs printed 4242. This is a baseline measurement.
-Acceptance of the revision requires all 74 cases per target on the rebuilt compiler.
+The same baseline rejected a single consuming method call with E040 but
+accepted a second use of its owner. The alias case printed 84.
+Acceptance requires all 91 cases per target on the rebuilt compiler.

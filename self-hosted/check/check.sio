@@ -400,7 +400,7 @@ pub struct Checker {
     pub suppress_linear_consume_depth: i64,
     pub type_depth: i64,
     pub expr_depth: i64,
-    // Only a direct field base or match scrutinee may inspect *owner.
+    // Only a field base, method receiver or match scrutinee may inspect *owner.
     pub projection_depth: i64,
     pub complexity_budget: i64,
     // SIO-417/d80: scoped const-int table. Heap side table (see defs.sio);
@@ -1443,6 +1443,7 @@ fn setup_intrinsics(tbl: *mut FnSigTable) with Mut, Panic, Div, Alloc {
         is_method: false,
         self_type_name: Name { buf: [0; 384], len: 0 },
         self_type_entry: ty_unit(),
+        receiver_mode: 0,
         effects: [0; 8],
         effect_count: 0,
         is_kernel: false,
@@ -1515,6 +1516,7 @@ fn setup_intrinsics(tbl: *mut FnSigTable) with Mut, Panic, Div, Alloc {
         is_method: false,
         self_type_name: Name { buf: [0; 384], len: 0 },
         self_type_entry: ty_unit(),
+        receiver_mode: 0,
         effects: [0; 8],
         effect_count: 0,
         is_kernel: false,
@@ -1558,6 +1560,7 @@ fn setup_intrinsics(tbl: *mut FnSigTable) with Mut, Panic, Div, Alloc {
         is_method: false,
         self_type_name: Name { buf: [0; 384], len: 0 },
         self_type_entry: ty_unit(),
+        receiver_mode: 0,
         effects: [0; 8],
         effect_count: 0,
         is_kernel: false,
@@ -1610,6 +1613,7 @@ fn setup_intrinsics(tbl: *mut FnSigTable) with Mut, Panic, Div, Alloc {
         is_method: false,
         self_type_name: Name { buf: [0; 384], len: 0 },
         self_type_entry: ty_unit(),
+        receiver_mode: 0,
         effects: [0; 8],
         effect_count: 0,
         is_kernel: false,
@@ -1650,6 +1654,7 @@ fn setup_intrinsics(tbl: *mut FnSigTable) with Mut, Panic, Div, Alloc {
         is_method: false,
         self_type_name: Name { buf: [0; 384], len: 0 },
         self_type_entry: ty_unit(),
+        receiver_mode: 0,
         effects: [0; 8],
         effect_count: 0,
         is_kernel: false,
@@ -1696,6 +1701,7 @@ fn setup_intrinsics(tbl: *mut FnSigTable) with Mut, Panic, Div, Alloc {
         is_method: false,
         self_type_name: Name { buf: [0; 384], len: 0 },
         self_type_entry: ty_unit(),
+        receiver_mode: 0,
         effects: [0; 8],
         effect_count: 0,
         is_kernel: false,
@@ -1730,6 +1736,7 @@ fn setup_intrinsics(tbl: *mut FnSigTable) with Mut, Panic, Div, Alloc {
         is_method: false,
         self_type_name: Name { buf: [0; 384], len: 0 },
         self_type_entry: ty_unit(),
+        receiver_mode: 0,
         effects: [0; 8],
         effect_count: 0,
         is_kernel: false,
@@ -4252,6 +4259,7 @@ fn checker_lower_fn_type_expr_mut(c: *mut Checker, te: TypeExpr) -> TypeEntry wi
         is_method: false,
         self_type_name: Name { buf: [0; 384], len: 0 },
         self_type_entry: ty_unit(),
+        receiver_mode: 0,
         effects: eff_pair.effects,
         effect_count: eff_pair.count,
         is_kernel: false,
@@ -6697,6 +6705,7 @@ fn checker_collect_fn_def_inplace(c: *mut Checker, opt: Option<Box<FnDef> >, vis
                 is_method: false,
                 self_type_name: Name { buf: [0; 384], len: 0 },
                 self_type_entry: ty_unit(),
+                receiver_mode: 0,
                 effects: kernel_effects,
                 effect_count: kernel_effect_count,
                 is_kernel: is_kernel_fn,
@@ -9898,6 +9907,7 @@ fn checker_collect_impl_method_inplace(c: *mut Checker, item: Item, type_name: N
                 is_method: true,
                 self_type_name: type_name,
                 self_type_entry: (*c).current_impl_type,
+                receiver_mode: checker_declared_receiver((*fd).params),
                 effects: fn_effects,
                 effect_count: fn_effect_count,
                 is_kernel: false,
@@ -17162,6 +17172,7 @@ fn checker_check_closure_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry wit
         is_method: false,
         self_type_name: Name { buf: [0; 384], len: 0 },
         self_type_entry: ty_unit(),
+        receiver_mode: 0,
         effects: inferred_effects,
         effect_count: inferred_effect_count,
         is_kernel: false,
@@ -17534,17 +17545,79 @@ fn checker_check_method_call_with_base_ty_inplace(c: *mut Checker, e: Expr, base
     }
 }
 
+// Ordinary arguments omit self. Preserve its contract separately so argument
+// numbering and generic substitution retain the existing calling convention.
+fn checker_declared_receiver(params: Option<Box<ParamList> >) -> i64 with Mut, Panic, Div, Alloc {
+    match params {
+        None => 0
+        Some(pl) => {
+            if !(*pl).head.is_self { return 0 }
+            if (*pl).head.ty.kind == TypeExprKind::TypeReference { return 2 }
+            if (*pl).head.ty.kind == TypeExprKind::TypeRefMut { return 3 }
+            1
+        }
+    }
+}
+
+fn checker_receiver_action(structs: *mut StructTable, enums: *mut EnumTable, sigs: *mut FnSigTable, base: TypeEntry, method: Name, named: bool) -> i64 with Mut, Panic, Div, Alloc {
+    let owner = call_ref_inner_or_self(base)
+    if owner.kind != TypeKind::TyNamed { return 0 }
+    let mode = checker_owned_mode(structs, enums, sigs, owner, -1)
+    if mode == 0 { return 0 }
+    var id = fn_sig_table_find_method_semantic(sigs, owner, method)
+    if id < 0 { id = checker_template_receiver_id(sigs, owner, method) }
+    if id < 0 { return 0 }
+    let sig = fn_sig_table_get(sigs, id)
+    var reference: i64 = 0
+    if base.kind == TypeKind::TyRef { reference = 2 }
+    if base.kind == TypeKind::TyRefMut { reference = 3 }
+    borrow_receiver_action(mode, sig.receiver_mode, reference, named)
+}
+
+fn checker_direct_receiver(opt: Option<Box<Expr> >) -> Name with Mut, Panic, Div, Alloc {
+    let place = expr_opt_get(opt)
+    if place != 0 as *mut Expr {
+        if (*place).kind == ExprKind::ExprIdent { return (*place).name }
+    }
+    empty_name()
+}
+
+fn checker_receiver_loan_name(name: Name, action: i64, opt: Option<Box<Expr> >) -> Name with Mut, Panic, Div, Alloc {
+    if action != 4 { return name }
+    let place = expr_opt_get(opt)
+    if place != 0 as *mut Expr {
+        if (*place).kind == ExprKind::ExprUnary && ((*place).un_op == UnaryOp::OpRef || (*place).un_op == UnaryOp::OpRefMut) {
+            return checker_direct_receiver((*place).left)
+        }
+    }
+    empty_name()
+}
+
+fn checker_release_receiver(env: &!BorrowEnv, name: Name, action: i64, code: i64, result: TypeEntry) with Mut, Panic, Div, Alloc {
+    if code != 0 || name.len == 0 || action < 2 || action > 4 { return }
+    // A returned view can extend the loan past the call expression.
+    if checker_borrowed_container(result) { return }
+    borrow_release_borrow_mut(env, name)
+}
+
 fn checker_check_method_call_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
     if checker_expr_is_gpu_launch_descriptor_call(e) || checker_expr_is_gpu_sync_call(e) {
         checker_check_expr_list_no_type_no_linear_consume_inplace(c, e.args)
         return ty_unit()
     }
-    (*c).suppress_linear_consume_depth = (*c).suppress_linear_consume_depth + 1
-    let base_ty = checker_check_opt_expr_inplace(c, e.left)
-    if (*c).suppress_linear_consume_depth > 0 {
-        (*c).suppress_linear_consume_depth = (*c).suppress_linear_consume_depth - 1
-    }
-    checker_check_method_call_with_base_ty_inplace(c, e, base_ty)
+    let name = checker_direct_receiver(e.left)
+    let named = name.len > 0
+    if named { (*c).suppress_linear_consume_depth = (*c).suppress_linear_consume_depth + 1 }
+    let base_ty = checker_project_base_inplace(c, e.left)
+    if named { (*c).suppress_linear_consume_depth = (*c).suppress_linear_consume_depth - 1 }
+    let action = checker_receiver_action((*c).structs, (*c).enums, (*c).fn_sigs, base_ty, e.name, named)
+    if action == 3 { checker_check_assign_mutability_inplace(c, e.left, e.span) }
+    let code = borrow_begin_receiver(&!(*c).borrows, name, action)
+    if code == 38 { checker_report_error_at_inplace(c, e.span, 38, 3, 0, 0) }
+    else { checker_report_transfer(c, e.span, code) }
+    let result = checker_check_method_call_with_base_ty_inplace(c, e, base_ty)
+    checker_release_receiver(&!(*c).borrows, checker_receiver_loan_name(name, action, e.left), action, code, result)
+    result
 }
 
 
@@ -42132,6 +42205,7 @@ impl Checker {
             is_method: false,
             self_type_name: Name { buf: [0; 384], len: 0 },
             self_type_entry: ty_unit(),
+            receiver_mode: 0,
             effects: effects,
             effect_count: effect_count,
             is_kernel: false,
@@ -44330,6 +44404,7 @@ impl Checker {
                     is_method: false,
                     self_type_name: Name { buf: [0; 384], len: 0 },
                     self_type_entry: ty_unit(),
+                    receiver_mode: 0,
                     effects: kernel_effects,
                     effect_count: kernel_effect_count,
                     is_kernel: is_kernel_fn,
@@ -45415,6 +45490,7 @@ impl Checker {
                     is_method: true,
                     self_type_name: type_name,
                     self_type_entry: c.current_impl_type,
+                    receiver_mode: checker_declared_receiver((*fd).params),
                     effects: fn_effects,
                     effect_count: fn_effect_count,
                     is_kernel: false,
@@ -47211,16 +47287,35 @@ impl Checker {
             let c_gpu = self.check_expr_list_no_type_no_linear_consume(e.args)
             return (c_gpu, ty_unit())
         }
-        // Method receiver evaluation should not eagerly consume linear values,
-        // because receiver passing mode is method-signature dependent.
-        var checker_for_base = self
-        checker_for_base.suppress_linear_consume_depth = checker_for_base.suppress_linear_consume_depth + 1
-        let base_pair = checker_for_base.check_opt_expr(e.left)
-        var c = base_pair.0
-        if c.suppress_linear_consume_depth > 0 {
-            c.suppress_linear_consume_depth = c.suppress_linear_consume_depth - 1
+        let name = checker_direct_receiver(e.left)
+        let named = name.len > 0
+        var root = self
+        if named { root.suppress_linear_consume_depth = root.suppress_linear_consume_depth + 1 }
+        let saved_depth = root.projection_depth
+        root.projection_depth = root.expr_depth + 1
+        let pair = root.check_opt_expr(e.left)
+        var c = pair.0
+        c.projection_depth = saved_depth
+        if named { c.suppress_linear_consume_depth = c.suppress_linear_consume_depth - 1 }
+        let base = pair.1
+        let action = checker_receiver_action(c.structs, c.enums, c.fn_sigs, base, e.name, named)
+        if action == 3 { c = c.check_assign_mutability(e.left, e.span) }
+        let code = borrow_begin_receiver(&!c.borrows, name, action)
+        if code == 38 { c = c.report_error_at(e.span, 38, 3, 0, 0) }
+        else { c = c.report_transfer(e.span, code) }
+        var receiver = base
+        if checker_borrowed_container(base) {
+            let owner = call_ref_inner_or_self(base)
+            if owner.kind == TypeKind::TyNamed { receiver = owner }
         }
-        let base_ty = base_pair.1
+        let checked = c.check_method_after_receiver(e, receiver)
+        var done = checked.0
+        checker_release_receiver(&!done.borrows, checker_receiver_loan_name(name, action, e.left), action, code, checked.1)
+        (done, checked.1)
+    }
+
+    fn check_method_after_receiver(self, e: Expr, base_ty: TypeEntry) -> (Checker, TypeEntry) with Mut, Panic, Div, Alloc, IO {
+        var c = self
         if name_matches_str3(e.name, 108, 101, 110) && len_method_supported(base_ty) {
             let call_start_borrows = c.borrows
             c = c.check_expr_list_no_type_no_linear_consume(e.args)
@@ -51813,6 +51908,7 @@ impl Checker {
             is_method: false,
             self_type_name: Name { buf: [0; 384], len: 0 },
             self_type_entry: ty_unit(),
+            receiver_mode: 0,
             effects: inferred_effects,
             effect_count: inferred_effect_count,
             is_kernel: false,
@@ -52685,12 +52781,16 @@ fn s3b_impl_type_params(sig: FnSig, current: TypeParamBuf) -> TypeParamBuf with 
 // exist (unspecialized program): the method of `impl S<T>` (registered on S__T)
 // with T := A taken from the receiver's recorded arguments.
 fn s3b_instance_method_sig_id(c: *mut Checker, base_ty: TypeEntry, name: Name) -> i64 with Mut, Panic, Div {
+    checker_template_receiver_id((*c).fn_sigs, base_ty, name)
+}
+
+fn checker_template_receiver_id(sigs: *mut FnSigTable, base_ty: TypeEntry, name: Name) -> i64 with Mut, Panic, Div {
     let op = s3b_origin_find(base_ty.name)
     if op == 0 {
         return 0 - 1
     }
     let o = op as *mut S3bOrigin
-    s3b_find_template_method((*c).fn_sigs, (*o).tmpl_name, name)
+    s3b_find_template_method(sigs, (*o).tmpl_name, name)
 }
 
 // S3b: `first` followed by the names of `second` that `first` does not

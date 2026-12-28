@@ -11,7 +11,7 @@ case ${1:-} in
 --kernel)
     (cd formal
      "${LEAN_BIN:-lean}" -DwarningAsError=true -o "$tmp/LinearRefill.olean" LinearRefill.lean | tee "$tmp/audit"
-     [[ $(grep -c "^'LinearRefill\." "$tmp/audit") == 19 ]]
+     [[ $(grep -c "^'LinearRefill\." "$tmp/audit") == 22 ]]
      if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/audit"; then exit 1; fi
      echo 'import LinearRefill' >"$tmp/table.lean"
      echo '#eval (List.range 256).forM fun i => IO.println (LinearRefill.row i)' >>"$tmp/table.lean"
@@ -21,8 +21,9 @@ case ${1:-} in
      echo '#eval LinearRefill.resultRows' >>"$tmp/table.lean"
      echo '#eval (List.range 120).forM fun i => IO.println (LinearRefill.viewRow i)' >>"$tmp/table.lean"
      echo '#eval (List.range 60).forM fun i => IO.println (LinearRefill.tupleRow i)' >>"$tmp/table.lean"
+     echo '#eval (List.range 72).forM fun i => IO.println (LinearRefill.receiverRow i)' >>"$tmp/table.lean"
      "${LEAN_BIN:-lean}" "$tmp/table.lean" >"$tmp/table")
-    [[ $(wc -l <"$tmp/table") == 2249 ]]
+    [[ $(wc -l <"$tmp/table") == 2321 ]]
     # Compile the borrow module and the parser/checker name helpers verbatim.
     {
         sed -n '/^pub struct Name {/,/^}/p; /^pub fn name_eq_lit(/,/^}/p; /^pub fn name_eq(/,/^}/p; /^pub fn empty_name(/,/^}/p; /^pub fn make_name(/,/^}/p; /^pub fn ast_tuple_index(/,/^}/p' self-hosted/parser/ast.sio
@@ -52,9 +53,14 @@ case ${1:-} in
         sed -n '/^fn checker_name_is_destructure_temp(/,/^}/p; /^fn checker_product_field_matches(/,/^}/p; /^fn checker_split_count(/,/^}/p' self-hosted/check/check.sio
         sed -n '/^let VISIBILITY_PRIVATE:/p; /^pub fn visibility_private(/,/^}/p' self-hosted/parser/ast.sio
         sed -n -E '/^pub (enum TypeKind|struct TypeEntry|struct TypeEntryList) \{/,/^}/p; /^pub fn (ty_ref|ty_ref_with_idx|ty_ref_mut|ty_ref_mut_with_idx|ty_error|empty_type_entry|ty_unknown|ty_i64|ty_unit|ty_named|ty_tuple)\(/,/^}/p' self-hosted/check/types.sio
-        sed -n -E '/^pub struct (EnumTable|EnumInfo|VariantInfo|VariantInfoList|FieldInfo|FieldInfoList|StructInfo|StructTable|FnParamInfo|FnParamList|FnSig|FnSigTable|FnSigChunk) \{/,/^}/p; /^(pub )?fn (enum_table_alloc|enum_table_find|enum_table_get|enum_table_add|empty_enum_info|struct_table_alloc|struct_table_add|struct_table_find|empty_struct_info|fn_sig_table_get|empty_fn_sig)\(/,/^}/p' self-hosted/check/defs.sio
-        sed -n -E '/^pub fn (borrow_deref_action|borrow_product_join|borrow_projection_error)\(/,/^}/p' self-hosted/check/borrow.sio
-        sed -n -E '/^fn (checker_tuple_projection|checker_deref_action|checker_borrowed_container|checker_payload_view|call_ref_inner_or_self|checker_variant_transfer|checker_standard_sum_type|checker_variant_mode|checker_owned_mode|checker_product_transfer|checker_propagate_product_modes)\(/,/^}/p' self-hosted/check/check.sio
+        sed -n -E '/^pub struct (EnumTable|EnumInfo|VariantInfo|VariantInfoList|FieldInfo|FieldInfoList|StructInfo|StructTable|FnParamInfo|FnParamList|FnSig|FnSigTable|FnSigChunk) \{/,/^}/p; /^(pub )?fn (fn_sig_table_alloc|fn_sig_chunk_alloc|fn_sig_table_chunk_for|fn_sig_table_add|fn_sig_table_find_method|fn_sig_table_find_method_semantic|enum_table_alloc|enum_table_find|enum_table_get|enum_table_add|empty_enum_info|struct_table_alloc|struct_table_add|struct_table_find|empty_struct_info|fn_sig_table_get|empty_fn_sig)\(/,/^}/p' self-hosted/check/defs.sio
+        sed '/^use parser::ast/d' self-hosted/check/borrow.sio
+        echo 'impl Span {'
+        sed -n '/^    pub fn dummy(/,/^    }/p' self-hosted/lexer/span.sio
+        echo '}'
+        sed -n '/^pub fn dummy_type_expr(/,/^}/p' self-hosted/parser/parser.sio
+        sed -n '/^struct S3bOrigin {/,/^}/p; /^var S3B_ORIGIN_HEAD:/p' self-hosted/check/check.sio
+        sed -n -E '/^fn (s3b_origin_record|s3b_origin_find|s3b_find_template_method|checker_template_receiver_id|expr_opt_get|checker_direct_receiver|checker_receiver_loan_name|checker_release_receiver|checker_declared_receiver|checker_receiver_action|checker_tuple_projection|checker_deref_action|checker_borrowed_container|checker_payload_view|call_ref_inner_or_self|checker_variant_transfer|checker_standard_sum_type|checker_variant_mode|checker_owned_mode|checker_product_transfer|checker_propagate_product_modes)\(/,/^}/p' self-hosted/check/check.sio
         sed -n -E '/^pub struct (StructLayoutEntry|StructLayoutTable|StructFieldEntry) \{/,/^}/p; /^pub fn (ir_empty_name|ir_name_eq|empty_struct_field_entry|empty_struct_layout_entry|empty_struct_layout_table)\(/,/^}/p; /^pub let IR_NAME_POOL_MAX:/,/^pub fn ir_name_id_eq\(/ { /^pub fn ir_name_id_eq\(/!p; }' self-hosted/ir/ir.sio
         sed -n -E '/^fn (lower_opt_payload_struct_base|lower_resolve_result_kind|lower_struct_layout_index_of|lower_pack_result_kinds|lower_unpack_result_kind)\(/ { p; /}$/! { :next; n; p; /^}/!b next; } }' self-hosted/ir/lower.sio
         sed -n -E '/^pub var GLOBAL_CONST_NAME_(HASHES|COUNT):/p; /^pub fn (ast_name_hash|ast_is_global_const_name)\(/,/^}/p' self-hosted/parser/ast.sio
@@ -193,8 +199,24 @@ case ${1:-} in
     accept "$dir/readtag.sio" 742
     reject "$dir/badtupleidx.sio" E047
     reject "$dir/badtuplename.sio" E047
+    for kind in method methodchain; do
+        accept "$dir/$kind.sio" 42
+    done
+    for kind in methodread methodborrow methodmut methodvia methodderef; do
+        accept "$dir/$kind.sio" 4242
+    done
+    for kind in methodreuse methodafter methodnestedreuse; do
+        reject "$dir/$kind.sio" E039
+    done
+    for kind in methodref methodupgrade methoddereftake; do
+        reject "$dir/$kind.sio" E038
+    done
+    reject "$dir/methodalias.sio" E038 'E038|E040'
+    reject "$dir/methodtemp.sio" E040
+    reject "$dir/methodaffine.sio" E268
+    reject "$dir/methodimmutable.sio" E003
     echo "linear refill cases=$cases failures=$failures target=$arch positive=$positives negative=$negatives"
-    [[ $cases == 74 && $positives == 30 && $negatives == 44 && $failures == 0 ]]
+    [[ $cases == 91 && $positives == 37 && $negatives == 54 && $failures == 0 ]]
     echo LINEAR_REFILL_LANGUAGE_OK
     ;;
 *) exit 2 ;;

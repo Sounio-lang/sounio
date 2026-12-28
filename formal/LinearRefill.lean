@@ -261,7 +261,55 @@ theorem projection_exact {α : Type} (view : α → α) (xs : List α) (i : Nat)
   | nil => simp [projectSlot]
   | cons a xs ih => cases i <;> simp [projectSlot, ih]
 
+-- Method dispatch is classified after evaluating a non-identifier receiver.
+inductive Passing where
+  | absent | take | read | write
+
+inductive Source where
+  | owner | shared | exclusive
+
+inductive Action where
+  | evaluated | move | share | reserve | temporary | conflict | drop
+  deriving DecidableEq
+
+def dispatch (mode : Nat) (self : Passing) (src : Source) (named : Bool) : Action :=
+  if mode = 0 then .evaluated else
+  match self, src with
+  | .absent, _ => .evaluated
+  | .take, .owner => if named then .move else .evaluated
+  | .take, _ => .conflict
+  | .write, .shared => .conflict
+  | .read, .owner => if named then .share else if mode = 2 then .drop else .evaluated
+  | .write, .owner => if named then .reserve else if mode = 2 then .drop else .evaluated
+  | _, _ => if named then .evaluated else .temporary
+
+theorem move_exact (mode : Nat) (self : Passing) (src : Source) (named : Bool) :
+    dispatch mode self src named = .move ↔
+    mode ≠ 0 ∧ self = .take ∧ src = .owner ∧ named = true := by
+  cases self <;> cases src <;> cases named <;> simp [dispatch] <;> grind
+
+theorem no_upgrade (mode : Nat) (h : mode ≠ 0) (named : Bool) :
+    dispatch mode .write .shared named = .conflict := by
+  simp [dispatch, h]
+
+theorem strict_temporary (self : Passing) (h : self = .read ∨ self = .write) :
+    dispatch 2 self .owner false = .drop := by
+  rcases h with rfl | rfl <;> rfl
+
+def receiverRow (i : Nat) : Nat :=
+  let self : Passing := match i / 3 % 4 with
+    | 0 => .absent | 1 => .take | 2 => .read | _ => .write
+  let source : Source := match i / 12 % 3 with
+    | 0 => .owner | 1 => .shared | _ => .exclusive
+  match dispatch (i % 3) self source (decide (i ≥ 36)) with
+  | .evaluated => 0 | .move => 1 | .share => 2 | .reserve => 3
+  | .temporary => 4 | .conflict => 38 | .drop => 40
+
 end LinearRefill
+
+#print axioms LinearRefill.move_exact
+#print axioms LinearRefill.no_upgrade
+#print axioms LinearRefill.strict_temporary
 
 #print axioms LinearRefill.decimal_step_exact
 #print axioms LinearRefill.projection_exact
