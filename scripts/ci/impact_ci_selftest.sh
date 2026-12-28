@@ -105,6 +105,7 @@ expect "$(classify_pr formal/EnumModuleKey.lean)" compiler true
 expect "$(classify_pr formal/BoundObservations.lean)" compiler true
 expect "$(classify_pr formal/SampleWindow.lean)" compiler true
 expect "$(classify_pr formal/SampleConsumption.lean)" compiler true
+expect "$(classify_pr formal/AcquisitionIdentity.lean)" compiler true
 expect "$(classify_pr scripts/ci/filtration_prefix_gate.sh)" compiler true
 expect "$(classify_pr scripts/ci/filtration_prefix_gate.sh)" lean true
 expect "$(classify_pr scripts/ci/temporal_precision_gate.sh)" compiler true

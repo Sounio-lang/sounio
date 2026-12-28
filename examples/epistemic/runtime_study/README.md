@@ -259,6 +259,53 @@ It assumes the filesystem semantics above. The runtime gate exercises
 competing Linux x86-64 and AArch64 processes, stale and corrupted records,
 source models, all 49 built-in models and injected publication failures.
 
+### One receipt per acquisition across studies and models
+
+Use `consume_acquisition_at(id,family,path,device,sequence,captured,now,max_age,inputs...)`
+when the policy is one delivery per acquisition across readers sharing a
+working directory. This has the same signature and checks as
+`replay_sample_at`, including the optional ceiling, IO and Epistemic
+effects and the obligation to resolve the returned attempt. After
+verification, the compiler derives the receipt name from the two
+validated positive i64 fields and publishes the checked V6 bytes there.
+
+```sio
+let attempt = consume_acquisition_at(42,"FCausalEffect","sample.evd",
+    17,23,100,110,10,12,5)
+print_int(report(attempt))
+```
+
+The receipt for this example is
+`acq-0000000000000000017-0000000000000000023.used`. Both fields have 19
+decimal digits. For example, device 1 sequence 23 and device 12 sequence
+3 occupy distinct names. A copy or rename, a different study, another
+model, changed values or another capture tick cannot create a second
+slot for the same pair. A conflicting valid record loses to the first
+publisher. The operation does not decide which external account is true.
+
+Run the following in the same shell after the window example. Use a
+fresh work directory for each independent experiment.
+
+```bash
+"$SOUC_BIN" build examples/epistemic/runtime_study/consume_acquisition.sio -o "$work/claim"
+(cd "$work" && ./claim && ./claim && cmp sample.evd acq-0000000000000000017-0000000000000000023.used)
+# study 42 contrast -7
+# study 42 failure 1
+```
+
+Make the trusted working directory common to all consumers. Preserve
+receipts and reserve the `acq-*.used` names. Assign stable device IDs
+and never reset a sequence within that namespace. Reused pairs will
+be refused. A new directory is a separate namespace. Deletion, rollback,
+untrusted device metadata and consumers using other APIs remain outside
+this guarantee. The pre-link and post-link failure rules above apply.
+
+[AcquisitionIdentity.lean](../../../formal/AcquisitionIdentity.lean)
+proves round-trip decoding, unique keys, the 48-byte name plus terminator
+and the per-key trace property under the same publication assumptions.
+The runtime gate checks names against Lean, races copies across ABIs,
+and exercises competing built-in and source-defined models.
+
 ## Reproduction and proof boundary
 
 Run `bash scripts/ci/runtime_study_gate.sh` on x86-64 Linux with
