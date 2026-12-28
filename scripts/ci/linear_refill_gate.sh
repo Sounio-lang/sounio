@@ -245,6 +245,10 @@ case ${1:-} in
         accept "$dir/$kind.sio" 42
     done
     accept "$dir/forward.sio" 49
+    accept "$dir/forwardchain.sio" 79
+    accept "$dir/forwardfield.sio" 77
+    sed "s/relay(f,b.control) + take_pair(b.group)/relay(f,b.group.left) + take(b.control) + take(b.group.right)/" "$dir/forwardfield.sio" >"$tmp/stalefield.sio"
+    reject "$tmp/stalefield.sio" E039
     for kind in twice lostcb forwardtwice forwardlittwice forwardreplace; do
         reject "$dir/$kind.sio" E009 E009 "a closure with linear captures"
     done
@@ -306,7 +310,7 @@ case ${1:-} in
         reject "$dir/$kind.sio" E039
     done
     echo "linear refill cases=$cases failures=$failures target=$arch positive=$positives negative=$negatives"
-    [[ $cases == 166 && $positives == 73 && $negatives == 93 && $failures == 0 ]]
+    [[ $cases == 169 && $positives == 75 && $negatives == 94 && $failures == 0 ]]
     echo LINEAR_REFILL_LANGUAGE_OK
     ;;
 *) exit 2 ;;
