@@ -1426,19 +1426,129 @@ fn ast_forward_hidden(pat: &Pattern, key: Name) -> bool with Mut, Panic, Div {
     false
 }
 
-fn ast_forward_arm(arm: &MatchArm, rest: Option<Box<ForwardTarget>>) -> Option<Box<ForwardTarget>> with Mut, Panic, Div, Alloc {
-    let names = ast_forward_targets(&arm.body,None)
-    var cur = names
+// Project a name through the syntax that produced the matched value.
+// Unknown producers have no contract. Resolve names in the subject's
+// environment: sibling binders do not scope over one another's sources.
+fn ast_forward_project(pat: &Pattern, value: &Expr, key: Name, rest: Option<Box<ForwardTarget>>) -> Option<Box<ForwardTarget>> with Mut, Panic, Div, Alloc {
+    if pat.kind == PatternKind::PatBinding {
+        if pat.is_mut || !name_eq(pat.name,key) { return None }
+        return ast_forward_targets(value,rest)
+    }
+    var result = rest
+    var seen = false
+    if pat.kind == PatternKind::PatStruct && value.kind == ExprKind::ExprStructLit {
+        var fields = pat.pat_fields
+        while true {
+            match fields {
+                Some(field) => {
+                    let sub = &(*field).head.pattern
+                    if ast_forward_hidden(sub,key) {
+                        if seen { return None }
+                        var args = value.fields
+                        while true {
+                            match args {
+                                Some(arg) => {
+                                    if name_eq((*arg).head.name,(*field).head.name) {
+                                        if seen { return None }
+                                        seen = true
+                                        result = ast_forward_project(sub,&(*arg).head.value,key,rest)
+                                    }
+                                    args = (*arg).tail
+                                }
+                                None => break
+                            }
+                        }
+                        if !seen { return None }
+                    }
+                    fields = (*field).tail
+                }
+                None => break
+            }
+        }
+        if seen { return result }
+        return None
+    }
+    if pat.kind == PatternKind::PatEnum && value.kind == ExprKind::ExprCall {
+        if pat.path.seg_count != 1 { return None }
+        let variant = ast_path_prefix_name(pat.path,0)
+        if !name_eq_lit(variant,"Some") && !name_eq_lit(variant,"Ok") && !name_eq_lit(variant,"Err") { return None }
+        match value.left {
+            Some(callee) => {
+                if (*callee).kind != ExprKind::ExprIdent || !name_eq((*callee).name,variant) { return None }
+            }
+            None => return None
+        }
+    } else if pat.kind != PatternKind::PatTuple || value.kind != ExprKind::ExprTupleLit {
+        return None
+    }
+    var parts = pat.sub_patterns
+    var values = value.args
+    while true {
+        match parts {
+            Some(part) => {
+                match values {
+                    Some(arg) => {
+                        if ast_forward_hidden(&(*part).head,key) {
+                            if seen { return None }
+                            seen = true
+                            result = ast_forward_project(&(*part).head,&(*arg).head,key,rest)
+                        }
+                        values = (*arg).tail
+                    }
+                    None => return None
+                }
+                parts = (*part).tail
+            }
+            None => break
+        }
+    }
+    match values { Some(_) => return None, None => {} }
+    if seen { return result }
+    None
+}
+
+fn ast_forward_contains(names: Option<Box<ForwardTarget>>, key: Name) -> bool with Mut, Panic, Div {
+    var cursor = names
+    while true {
+        match cursor {
+            Some(item) => {
+                if name_eq((*item).name,key) { return true }
+                cursor = (*item).next
+            }
+            None => break
+        }
+    }
+    false
+}
+
+fn ast_forward_arm(arm: &MatchArm, subject: Option<Box<Expr>>, rest: Option<Box<ForwardTarget>>) -> Option<Box<ForwardTarget>> with Mut, Panic, Div, Alloc {
+    var cur = ast_forward_targets(&arm.body,None)
+    match cur { None => return None, Some(_) => {} }
+    var result = rest
     while true {
         match cur {
             None => break,
             Some(item) => {
-                if ast_forward_hidden(&arm.pattern,(*item).name) { return None }
+                let key = (*item).name
+                // Expand a repeated dependency once, even in nested choices.
+                if ast_forward_contains((*item).next,key) {
+                    cur = (*item).next
+                    continue
+                }
+                if ast_forward_hidden(&arm.pattern,key) {
+                    match subject {
+                        Some(src) => { result = ast_forward_project(&arm.pattern,&(*src),key,result) }
+                        None => return None
+                    }
+                    match result { None => return None, Some(_) => {} }
+                } else {
+                    result = Some(Box::new(ForwardTarget { name: key, next: result }))
+                }
                 cur = (*item).next
             }
         }
     }
-    ast_forward_merge(names,rest)
+    result
 }
 
 pub fn ast_forward_targets(e: &Expr, rest: Option<Box<ForwardTarget>>) -> Option<Box<ForwardTarget>> with Mut, Panic, Div, Alloc {
@@ -1463,7 +1573,7 @@ pub fn ast_forward_targets(e: &Expr, rest: Option<Box<ForwardTarget>>) -> Option
     while true {
         match cursor {
             Some(arm) => {
-                result = ast_forward_arm(&(*arm).head,result)
+                result = ast_forward_arm(&(*arm).head,e.left,result)
                 match result { None => return None, Some(_) => {} }
                 cursor = (*arm).tail
                 seen = true
