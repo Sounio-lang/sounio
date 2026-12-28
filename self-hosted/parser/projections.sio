@@ -1,0 +1,92 @@
+// Shared syntactic analysis for the checker and IR lowering. The bootstrap
+// compiler only consumes the AST data model and ontology operations.
+use parser::ast::*
+
+// A single direct call of the first parameter, with every remaining
+// parameter forwarded in order. Empty tails represent a nullary callback.
+// The checker and both lowering scans must agree on this syntactic proof.
+pub fn ast_forwards_callback_once(params: Option<Box<ParamList>>, stmts: Option<Box<StmtList>>) -> bool with Mut, Panic, Div {
+    var stmt_expr: Option<Box<Expr>> = None
+    match stmts {
+        Some(sl) => {
+            match (*sl).tail {
+                Some(_) => { return false }
+                None => {}
+            }
+            if (*sl).head.kind != StmtKind::StmtExpr { return false }
+            stmt_expr = (*sl).head.expr
+        }
+        None => { return false }
+    }
+    match params {
+        Some(first) => {
+            match stmt_expr {
+                Some(body) => {
+                    if (*body).kind == ExprKind::ExprReturn {
+                        match (*body).left {
+                            Some(inner) => return ast_callback_arguments(&(*first), &(*inner))
+                            None => return false
+                        }
+                    }
+                    return ast_callback_arguments(&(*first), &(*body))
+                }
+                None => return false
+            }
+        }
+        None => return false
+    }
+    false
+}
+
+pub fn ast_callback_arguments(first: &ParamList, call_ptr: &Expr) -> bool with Mut, Panic, Div {
+    if (*call_ptr).kind != ExprKind::ExprCall { return false }
+    if (*first).head.ty.kind != TypeExprKind::TypeFn { return false }
+    match (*call_ptr).left {
+        Some(callee) => {
+            if (*callee).kind != ExprKind::ExprIdent { return false }
+            if !name_eq((*callee).name, (*first).head.name) { return false }
+        }
+        None => { return false }
+    }
+    var pcur = (*first).tail
+    var acur = (*call_ptr).args
+    while true {
+        match pcur {
+            Some(pn) => {
+                match acur {
+                    Some(an) => {
+                        if (*an).label.len != 0 || (*an).head.kind != ExprKind::ExprIdent { return false }
+                        if !name_eq((*an).head.name, (*pn).head.name) { return false }
+                        acur = (*an).tail
+                    }
+                    None => { return false }
+                }
+                pcur = (*pn).tail
+            }
+            None => {
+                match acur {
+                    Some(_) => { return false }
+                    None => {}
+                }
+                break
+            }
+        }
+    }
+    true
+}
+
+// Parse the entire decimal selector within Name storage and signed i64.
+// Never interpret an invalid suffix as a shorter, valid projection.
+pub fn ast_tuple_index(n: Name) -> i64 with Mut, Panic, Div {
+    if n.len <= 0 || n.len > 384 { return -1 }
+    var index: i64 = 0
+    var i: i64 = 0
+    while i < n.len {
+        let digit = (n.buf[i as usize] as i64) - 48
+        if digit < 0 || digit > 9 { return -1 }
+        if index > (9223372036854775807 - digit) / 10 { return -1 }
+        index = index * 10 + digit
+        i = i + 1
+    }
+    index
+}
