@@ -1217,7 +1217,16 @@ pub struct FnDef {
 // No target may be discarded. None rejects the whole expression, even
 // when a different arm contributed names. Keep evaluation of conditions,
 // scrutinees and guards in the ordinary expression pipeline.
+// Pending pattern selections, innermost subject first. Keep distinct
+// selections from one subject separate until its constructor is visible.
+pub struct ForwardProjection {
+    pub pattern: Pattern,
+    pub binder: Name,
+    pub more: Option<Box<ForwardProjection>>,
+}
+
 pub struct ForwardTarget {
+    pub projection: Option<Box<ForwardProjection>>,
     pub name: Name,
     pub next: Option<Box<ForwardTarget>>,
 }
@@ -1242,15 +1251,26 @@ fn ast_forward_exit(names: Option<Box<ForwardTarget>>, key: Name, initializer: O
             None => break,
             Some(item) => {
                 if name_eq((*item).name,key) {
-                    used = true
+                    match (*item).projection {
+                        None => { used = true }
+                        Some(step) => {
+                            match initializer {
+                                None => return None
+                                Some(rhs) => {
+                                    others = ast_forward_select(&(*rhs),(*item).projection,others)
+                                    match others { None => return None, Some(_) => {} }
+                                }
+                            }
+                        }
+                    }
                 } else {
-                    others = Some(Box::new(ForwardTarget { name: (*item).name, next: others }))
+                    others = Some(Box::new(ForwardTarget { projection: (*item).projection, name: (*item).name, next: others }))
                 }
                 cur = (*item).next
             }
         }
     }
-    if !used { return names }
+    if !used { return others }
     match initializer {
         Some(rhs) => return ast_forward_targets(&(*rhs),others),
         None => return None
@@ -1267,7 +1287,7 @@ fn ast_forward_merge(names: Option<Box<ForwardTarget>>, rest: Option<Box<Forward
         match cur {
             None => break,
             Some(item) => {
-                result = Some(Box::new(ForwardTarget { name: (*item).name, next: result }))
+                result = Some(Box::new(ForwardTarget { projection: (*item).projection, name: (*item).name, next: result }))
                 cur = (*item).next
             }
         }
@@ -1429,10 +1449,21 @@ fn ast_forward_hidden(pat: &Pattern, key: Name) -> bool with Mut, Panic, Div {
 // Project a name through the syntax that produced the matched value.
 // Unknown producers have no contract. Resolve names in the subject's
 // environment: sibling binders do not scope over one another's sources.
-fn ast_forward_project(pat: &Pattern, value: &Expr, key: Name, rest: Option<Box<ForwardTarget>>) -> Option<Box<ForwardTarget>> with Mut, Panic, Div, Alloc {
+pub fn ast_forward_select(value: &Expr, path: Option<Box<ForwardProjection>>, rest: Option<Box<ForwardTarget>>) -> Option<Box<ForwardTarget>> with Mut, Panic, Div, Alloc {
+    match path {
+        None => return ast_forward_targets(value,rest)
+        Some(step) => return ast_forward_project(&(*step).pattern,value,(*step).binder,(*step).more,rest)
+    }
+}
+
+fn ast_forward_project(pat: &Pattern, value: &Expr, key: Name, more: Option<Box<ForwardProjection>>, rest: Option<Box<ForwardTarget>>) -> Option<Box<ForwardTarget>> with Mut, Panic, Div, Alloc {
     if pat.kind == PatternKind::PatBinding {
         if pat.is_mut || !name_eq(pat.name,key) { return None }
-        return ast_forward_targets(value,rest)
+        return ast_forward_select(value,more,rest)
+    }
+    if value.kind == ExprKind::ExprIdent {
+        let path = Some(Box::new(ForwardProjection { pattern: *pat, binder: key, more: more }))
+        return Some(Box::new(ForwardTarget { projection: path, name: value.name, next: rest }))
     }
     var result = rest
     var seen = false
@@ -1451,7 +1482,7 @@ fn ast_forward_project(pat: &Pattern, value: &Expr, key: Name, rest: Option<Box<
                                     if name_eq((*arg).head.name,(*field).head.name) {
                                         if seen { return None }
                                         seen = true
-                                        result = ast_forward_project(sub,&(*arg).head.value,key,rest)
+                                        result = ast_forward_project(sub,&(*arg).head.value,key,more,rest)
                                     }
                                     args = (*arg).tail
                                 }
@@ -1491,7 +1522,7 @@ fn ast_forward_project(pat: &Pattern, value: &Expr, key: Name, rest: Option<Box<
                         if ast_forward_hidden(&(*part).head,key) {
                             if seen { return None }
                             seen = true
-                            result = ast_forward_project(&(*part).head,&(*arg).head,key,rest)
+                            result = ast_forward_project(&(*part).head,&(*arg).head,key,more,rest)
                         }
                         values = (*arg).tail
                     }
@@ -1512,7 +1543,10 @@ fn ast_forward_contains(names: Option<Box<ForwardTarget>>, key: Name) -> bool wi
     while true {
         match cursor {
             Some(item) => {
-                if name_eq((*item).name,key) { return true }
+                match (*item).projection {
+                    None => { if name_eq((*item).name,key) { return true } }
+                    Some(_) => {}
+                }
                 cursor = (*item).next
             }
             None => break
@@ -1531,18 +1565,23 @@ fn ast_forward_arm(arm: &MatchArm, subject: Option<Box<Expr>>, rest: Option<Box<
             Some(item) => {
                 let key = (*item).name
                 // Expand a repeated dependency once, even in nested choices.
-                if ast_forward_contains((*item).next,key) {
-                    cur = (*item).next
-                    continue
+                match (*item).projection {
+                    None => {
+                        if ast_forward_contains((*item).next,key) {
+                            cur = (*item).next
+                            continue
+                        }
+                    }
+                    Some(_) => {}
                 }
                 if ast_forward_hidden(&arm.pattern,key) {
                     match subject {
-                        Some(src) => { result = ast_forward_project(&arm.pattern,&(*src),key,result) }
+                        Some(src) => { result = ast_forward_project(&arm.pattern,&(*src),key,(*item).projection,result) }
                         None => return None
                     }
                     match result { None => return None, Some(_) => {} }
                 } else {
-                    result = Some(Box::new(ForwardTarget { name: key, next: result }))
+                    result = Some(Box::new(ForwardTarget { projection: (*item).projection, name: key, next: result }))
                 }
                 cur = (*item).next
             }
@@ -1553,7 +1592,7 @@ fn ast_forward_arm(arm: &MatchArm, subject: Option<Box<Expr>>, rest: Option<Box<
 
 pub fn ast_forward_targets(e: &Expr, rest: Option<Box<ForwardTarget>>) -> Option<Box<ForwardTarget>> with Mut, Panic, Div, Alloc {
     if e.kind == ExprKind::ExprIdent {
-        return Some(Box::new(ForwardTarget { name: e.name, next: rest }))
+        return Some(Box::new(ForwardTarget { projection: None, name: e.name, next: rest }))
     }
     if e.kind == ExprKind::ExprBlock { return ast_forward_block(e.block,rest) }
     if e.kind == ExprKind::ExprIf {

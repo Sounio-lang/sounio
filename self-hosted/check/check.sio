@@ -6859,6 +6859,7 @@ fn checker_collect_global_item_inplace(
     type_env_reset_conf_at(benv_idx)
     if benv_idx < TYPE_ENV_CAPACITY {
         type_env_set_binding_mut(&!(*c).env, benv_idx, TypeBinding {
+            forward_source: None,
             forwards_once: false,
             name: name,
             ty: global_ty,
@@ -6904,6 +6905,7 @@ fn checker_bind_import_unknown_with_mutability_inplace(c: *mut Checker, name: Na
     type_env_reset_conf_at(benv_idx)
     if benv_idx < TYPE_ENV_CAPACITY {
         type_env_set_binding_mut(&!(*c).env, benv_idx, TypeBinding {
+            forward_source: None,
             forwards_once: false,
             name: name,
             ty: ty_unknown(),
@@ -17990,11 +17992,47 @@ fn checker_forward_choice(env: &TypeEnv, sigs: *mut FnSigTable, module_id: i64, 
         Some(e) => { targets = ast_forward_targets(&(*e),None) }
         None => return false
     }
+    checker_forward_origins(env,sigs,module_id,targets)
+}
+
+// Re-enter the lexical prefix preceding each immutable initializer.
+// A later declaration cannot supply a proof for an earlier stored value.
+// Every recursive edge strictly decreases the number of visible bindings.
+fn checker_forward_origins(env: &TypeEnv, sigs: *mut FnSigTable, module_id: i64, names: Option<Box<ForwardTarget>>) -> bool with Mut, Panic, Div, Alloc {
+    var targets = names
     var seen = false
     while true {
         match targets {
             Some(node) => {
                 let source = (*node).name
+                match (*node).projection {
+                    Some(path) => {
+                        var index = env.count
+                        var found = false
+                        while index > 0 {
+                            index = index - 1
+                            let origin = type_env_get_binding(env,index)
+                            if !name_eq(origin.name,source) { continue }
+                            if origin.is_mutable || origin.scope_depth <= 0 { return false }
+                            match origin.forward_source {
+                                None => return false
+                                Some(init) => {
+                                    let projected = ast_forward_select(&(*init),(*node).projection,None)
+                                    var prefix = *env
+                                    prefix.count = index
+                                    if !checker_forward_origins(&prefix,sigs,module_id,projected) { return false }
+                                }
+                            }
+                            found = true
+                            break
+                        }
+                        if !found { return false }
+                        seen = true
+                        targets = (*node).next
+                        continue
+                    }
+                    None => {}
+                }
                 if type_env_lookup_scope(env,source) > 0 {
                     let local = type_env_lookup(env,source)
                     if local.kind != TypeKind::TyFn || !checker_local_forward(env,source,local.fn_sig_id) { return false }
@@ -18037,9 +18075,10 @@ fn checker_bind_immutable(env: &!TypeEnv, sigs: *mut FnSigTable, module_id: i64,
         }
     }
     type_env_bind_mut(env,name,ty,false)
-    if proven && env.count > slot {
+    if env.count > slot {
         var binding = type_env_get_binding(env,slot)
-        binding.forwards_once = true
+        binding.forward_source = rhs
+        binding.forwards_once = proven
         type_env_set_binding_mut(env,slot,binding)
     }
 }
