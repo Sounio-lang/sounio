@@ -36815,7 +36815,7 @@ impl Lowerer {
             while true {
                 match *current {
                     Some(list) => {
-                        if self.expr_result_is_float_ref(&(*list).head.body) {
+                        if self.match_arm_is_float_ref(e, &(*list).head) {
                             return true
                         }
                         current = &(*list).tail
@@ -36829,6 +36829,75 @@ impl Lowerer {
             return self.opt_block_tail_is_float_ref(&(*e).block)
         }
         false
+    }
+
+    // The metadata walk precedes IR emission. Give it the same lexical
+    // binders as the arm, without allocating registers or evaluating guards.
+    fn match_arm_is_float_ref(self, e: &Expr, arm: &MatchArm) -> bool with Mut, Panic, Div, Alloc {
+        let saved = (*self.locals).count
+        let pat = &arm.pattern
+        var lo = self
+        if pat.kind == PatternKind::PatBinding {
+            if !self.pattern_names_global_const_ref(pat.name) {
+                let scalar = self.opt_expr_result_is_float_ref(&(*e).left)
+                lo = lo.bind_pattern_class_ref(pat, scalar, 0)
+            }
+        } else if pat.kind == PatternKind::PatTuple {
+            let mask = match (*e).left {
+                Some(subject) => self.expr_result_tuple_float_mask_ref(&(*subject)),
+                None => 0,
+            }
+            lo = lo.bind_pattern_class_ref(pat, false, mask)
+        } else if pat.kind == PatternKind::PatStruct {
+            lo = lo.bind_pattern_class_ref(pat, false, 0)
+        } else if pat.kind == PatternKind::PatEnum {
+            let variant = ir_path_last_name(pat.path)
+            let ok = ir_name_eq_lit(variant, "Ok")
+            var kind = self.opt_expr_option_payload_kind_ref(&(*e).left)
+            if ok || ir_name_eq_lit(variant, "Err") {
+                kind = lower_resolve_result_kind(kind, ok, &(*self.struct_layouts))
+            }
+            lo = lo.bind_pattern_class_ref(pat, false, if kind == 2 { 1 } else { 0 })
+        }
+        let result = lo.expr_result_is_float_ref(&arm.body)
+        (*lo.locals).count = saved
+        result
+    }
+
+    fn bind_pattern_class_ref(self, pat: &Pattern, scalar: bool, mask: i64) -> Lowerer with Mut, Panic, Div, Alloc {
+        var lo = self
+        if (*pat).kind == PatternKind::PatBinding {
+            lowerer_bind_local_mut(&!lo, (*pat).name, IR_INVALID_REG, false)
+            lo = lo.bind_local_scalar_kind((*pat).name, if scalar { 2 } else { 0 })
+        } else if (*pat).kind == PatternKind::PatStruct {
+            let st = ir_path_first_name((*pat).path)
+            var fields = &(*pat).pat_fields
+            while true {
+                match *fields {
+                    Some(field) => {
+                        let fp = lo.field_is_float_for_struct(st, (*field).head.name)
+                        lo = lo.bind_pattern_class_ref(&(*field).head.pattern, fp, 0)
+                        fields = &(*field).tail
+                    }
+                    None => break,
+                }
+            }
+        } else if (*pat).kind == PatternKind::PatTuple || (*pat).kind == PatternKind::PatEnum {
+            var parts = &(*pat).sub_patterns
+            var idx: i64 = 0
+            while true {
+                match *parts {
+                    Some(part) => {
+                        let fp = idx < 63 && ((mask >> idx) & 1) == 1
+                        lo = lo.bind_pattern_class_ref(&(*part).head, fp, 0)
+                        idx = idx + 1
+                        parts = &(*part).tail
+                    }
+                    None => break,
+                }
+            }
+        }
+        lo
     }
 
     // True iff the block's value (its trailing expression statement) yields a
@@ -44579,13 +44648,13 @@ impl Lowerer {
     // Lower match arms as a linear if/else chain
     // `opk` is the scrutinee's Option payload kind (opt_expr_option_payload_kind_ref),
     // 0 when unknown or when the scrutinee is not an Option.
-    fn lower_match_arms_ref(self, scrut: i64, res: i64, l_end: i64, arms: &Option<Box<MatchArmList>>, payload_layout: i64, opk: i64) -> Lowerer with Mut, Panic, Div, Alloc, IO {
+    fn lower_match_arms_ref(self, scrut: i64, res: i64, l_end: i64, arms: &Option<Box<MatchArmList>>, payload_layout: i64, opk: i64, scalar_float: bool) -> Lowerer with Mut, Panic, Div, Alloc, IO {
         var lo = self
         var current = arms
         while true {
             match *current {
                 Some(list) => {
-                    lo = lo.lower_match_arm_ref(scrut, res, l_end, &(*list).head, payload_layout, opk)
+                    lo = lo.lower_match_arm_ref(scrut, res, l_end, &(*list).head, payload_layout, opk, scalar_float)
                     current = &(*list).tail
                 }
                 _ => break
@@ -44595,7 +44664,7 @@ impl Lowerer {
     }
 
     fn lower_match_arms(self, scrut: i64, res: i64, l_end: i64, arms: Option<Box<MatchArmList>>) -> Lowerer with Mut, Panic, Div, Alloc, IO {
-        self.lower_match_arms_ref(scrut, res, l_end, &arms, 0 - 1, 0)
+        self.lower_match_arms_ref(scrut, res, l_end, &arms, 0 - 1, 0, false)
     }
 
     // Lower a single match arm: test pattern, conditionally execute body
@@ -44612,7 +44681,7 @@ impl Lowerer {
         }
     }
 
-    fn lower_match_arm_ref(self, scrut: i64, res: i64, l_end: i64, arm: &MatchArm, payload_layout: i64, opk: i64) -> Lowerer with Mut, Panic, Div, Alloc, IO {
+    fn lower_match_arm_ref(self, scrut: i64, res: i64, l_end: i64, arm: &MatchArm, payload_layout: i64, opk: i64, scalar_float: bool) -> Lowerer with Mut, Panic, Div, Alloc, IO {
         // The pattern binds names for this guard and body only. Restore
         // the lexical prefix even when the arm returns early during
         // lowering. Keep generated registers and writes to outer slots.
@@ -44622,7 +44691,7 @@ impl Lowerer {
         lo
     }
 
-    fn lower_scoped_arm_body(self, scrut: i64, res: i64, l_end: i64, arm: &MatchArm, payload_layout: i64, opk: i64) -> Lowerer with Mut, Panic, Div, Alloc, IO {
+    fn lower_scoped_arm_body(self, scrut: i64, res: i64, l_end: i64, arm: &MatchArm, payload_layout: i64, opk: i64, scalar_float: bool) -> Lowerer with Mut, Panic, Div, Alloc, IO {
         let pat = &arm.pattern
         if pat.kind == PatternKind::PatWildcard {
             // Wildcard matches the pattern unconditionally; an `if` guard can still reject it,
@@ -44666,6 +44735,7 @@ impl Lowerer {
         } else if pat.kind == PatternKind::PatBinding {
             // Binding matches the pattern; bind the scrutinee, then a guard may reject it.
             var lo = self.bind_local(pat.name, scrut, pat.is_mut)
+            if scalar_float { lo = lo.bind_local_scalar_kind(pat.name, 2) }
             let pair_l = lo.fresh_label()
             lo = pair_l.0
             let l_skip = pair_l.1
@@ -45129,7 +45199,7 @@ impl Lowerer {
     }
 
     fn lower_match_arm(self, scrut: i64, res: i64, l_end: i64, arm: MatchArm) -> Lowerer with Mut, Panic, Div, Alloc, IO {
-        self.lower_match_arm_ref(scrut, res, l_end, &arm, 0 - 1, 0)
+        self.lower_match_arm_ref(scrut, res, l_end, &arm, 0 - 1, 0, false)
     }
 
     // Evaluate the first call argument (no longer used for Some(x); see lower_option_some_cell)
@@ -55010,7 +55080,7 @@ impl Lowerer {
         LOWER_MATCH_SCRUT_IS_REF = scrut_is_ref
         LOWER_MATCH_SCRUT_TUPLE_FLOAT_MASK = scrut_tuple_float_mask
         LOWER_MATCH_SCRUT_PE_OPK = scrut_opk
-        lo = lo.lower_match_arms_ref(scrut, res, l_end, &e.arms, payload_layout, scrut_opk)
+        lo = lo.lower_match_arms_ref(scrut, res, l_end, &e.arms, payload_layout, scrut_opk, lo.opt_expr_result_is_float_ref(subject))
         LOWER_MATCH_SCRUT_IS_REF = saved_scrut_is_ref
         LOWER_MATCH_SCRUT_TUPLE_FLOAT_MASK = saved_tuple_float_mask
         LOWER_MATCH_SCRUT_PE_OPK = saved_scrut_pe_opk
