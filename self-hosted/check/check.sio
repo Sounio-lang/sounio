@@ -33996,11 +33996,37 @@ fn checker_scalar_pattern_mismatch(kind: PatternKind, ty: TypeEntry) -> bool wit
     if kind == PatternKind::PatBoolTrue || kind == PatternKind::PatBoolFalse { return !boolean }
     if kind == PatternKind::PatIntLit { return !integer }
     if kind == PatternKind::PatStringLit { return !string_subject }
-    kind == PatternKind::PatTuple || kind == PatternKind::PatStruct
+    kind == PatternKind::PatTuple || kind == PatternKind::PatStruct || kind == PatternKind::PatEnum
+}
+
+// Constructor spelling alone does not identify a variant. Check the
+// scrutinee before binding positional or named fields, even for a unit
+// tag or an otherwise exhaustive match with a wildcard.
+fn checker_variant_pattern_mismatch(enums: *mut EnumTable, receiver: TypeEntry, pat: &Pattern, ty: TypeEntry) -> bool with Mut, Panic, Div, Alloc {
+    if pat.kind != PatternKind::PatEnum && pat.kind != PatternKind::PatStruct { return false }
+    let subject = call_ref_inner_or_self(ty)
+    if subject.kind != TypeKind::TyNamed { return false }
+    let idx = enum_table_find(enums,subject.name)
+    let option = name_eq_lit(subject.name,"Option")
+    let result = name_eq_lit(subject.name,"Result")
+    if idx < 0 && !option && !result { return false }
+    if pat.path.seg_count > 1 {
+        var owner = checker_copy_string_list_penultimate_to_name(pat.path.segments)
+        if name_eq_lit(owner,"Self") { owner = receiver.name }
+        if !name_eq(owner,subject.name) { return true }
+    }
+    let tag = checker_copy_string_list_tail_to_name(pat.path.segments)
+    if idx >= 0 {
+        let info = enum_table_get(enums,idx)
+        return !variant_info_list_has(info.variants,tag)
+    }
+    if pat.kind != PatternKind::PatEnum { return true }
+    if option { return !name_eq_lit(tag,"Some") && !name_eq_lit(tag,"None") }
+    !name_eq_lit(tag,"Ok") && !name_eq_lit(tag,"Err")
 }
 
 fn checker_bind_pattern_inplace(c: *mut Checker, pat: Pattern, scrut_ty: TypeEntry) with Mut, Panic, Div, Alloc, IO {
-    if checker_scalar_pattern_mismatch(pat.kind,scrut_ty) {
+    if checker_scalar_pattern_mismatch(pat.kind,scrut_ty) || checker_variant_pattern_mismatch((*c).enums,(*c).current_impl_type,&pat,scrut_ty) {
         checker_report_error_at_inplace(c,pat.span,478,0,0,0)
         return
     }
@@ -53933,7 +53959,7 @@ impl Checker {
     }
 
     fn bind_pattern(self, pat: Pattern, scrut_ty: TypeEntry) -> Checker with Mut, Panic, Div, Alloc, IO {
-        if checker_scalar_pattern_mismatch(pat.kind,scrut_ty) {
+        if checker_scalar_pattern_mismatch(pat.kind,scrut_ty) || checker_variant_pattern_mismatch(self.enums,self.current_impl_type,&pat,scrut_ty) {
             return self.report_error_at(pat.span,478,0,0,0)
         }
         match pat.kind {
