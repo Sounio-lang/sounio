@@ -1228,6 +1228,7 @@ pub struct ForwardTarget {
 // such as "if p { f } else { f }" must not expand exponentially.
 struct ForwardBinding {
     name: Name,
+    is_slot: bool,
     initializer: Option<Box<Expr>>,
     older: Option<Box<ForwardBinding>>,
 }
@@ -1274,6 +1275,57 @@ fn ast_forward_merge(names: Option<Box<ForwardTarget>>, rest: Option<Box<Forward
     result
 }
 
+// A slot may be substituted like a fresh definition only while every
+// read and write is visible here. In particular a call, borrow, closure
+// or hidden assignment can invalidate the entire mutable history.
+fn ast_forward_read_block(block: Option<Box<Block>>) -> bool with Mut, Panic, Div {
+    match block {
+        Some(b) => {
+            match (*b).stmts {
+                Some(one) => {
+                    if (*one).head.kind != StmtKind::StmtExpr { return false }
+                    match (*one).tail { Some(_) => return false, None => {} }
+                    return ast_forward_read((*one).head.expr)
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    false
+}
+
+fn ast_forward_read(value: Option<Box<Expr>>) -> bool with Mut, Panic, Div {
+    match value {
+        Some(e) => {
+            if (*e).kind == ExprKind::ExprIdent { return true }
+            if (*e).kind == ExprKind::ExprBlock { return ast_forward_read_block((*e).block) }
+            if (*e).kind != ExprKind::ExprIf { return false }
+            match (*e).left {
+                Some(cond) => { if (*cond).kind != ExprKind::ExprIdent { return false } }
+                None => return false
+            }
+            return ast_forward_read_block((*e).block) && ast_forward_read((*e).else_expr)
+        }
+        None => return false
+    }
+    false
+}
+
+fn ast_forward_slot(locals: Option<Box<ForwardBinding>>, key: Name) -> bool with Mut, Panic, Div {
+    var cursor = locals
+    while true {
+        match cursor {
+            Some(node) => {
+                if name_eq((*node).name,key) { return (*node).is_slot }
+                cursor = (*node).older
+            }
+            None => break
+        }
+    }
+    false
+}
+
 fn ast_forward_block(block: Option<Box<Block>>, rest: Option<Box<ForwardTarget>>) -> Option<Box<ForwardTarget>> with Mut, Panic, Div, Alloc {
     var cursor: Option<Box<StmtList>> = None
     match block {
@@ -1281,6 +1333,8 @@ fn ast_forward_block(block: Option<Box<Block>>, rest: Option<Box<ForwardTarget>>
         None => return None
     }
     var locals: Option<Box<ForwardBinding>> = None
+    var has_slot = false
+    var tracked = true
     var targets: Option<Box<ForwardTarget>> = None
     while true {
         match cursor {
@@ -1289,15 +1343,32 @@ fn ast_forward_block(block: Option<Box<Block>>, rest: Option<Box<ForwardTarget>>
                 match (*list).tail {
                     Some(_) => {
                         let kind = (*list).head.kind
+                        let rhs = (*list).head.expr
+                        if kind == StmtKind::StmtVar { has_slot = true }
+                        if has_slot && tracked && !ast_forward_read(rhs) { tracked = false }
                         if kind == StmtKind::StmtLet || kind == StmtKind::StmtVar {
-                            var initializer: Option<Box<Expr>> = None
-                            if kind == StmtKind::StmtLet { initializer = (*list).head.expr }
-                            locals = Some(Box::new(ForwardBinding { name: (*list).head.name, initializer: initializer, older: locals }))
+                            locals = Some(Box::new(ForwardBinding { name: (*list).head.name,
+                                is_slot: kind == StmtKind::StmtVar, initializer: rhs, older: locals }))
+                        } else if has_slot && tracked {
+                            tracked = false
+                            if kind == StmtKind::StmtAssign && (*list).head.assign_op == AssignOp::AssignEq {
+                                match (*list).head.target {
+                                    Some(lhs) => {
+                                        if (*lhs).kind == ExprKind::ExprIdent && ast_forward_slot(locals,(*lhs).name) {
+                                            locals = Some(Box::new(ForwardBinding { name: (*lhs).name,
+                                                is_slot: true, initializer: rhs, older: locals }))
+                                            tracked = true
+                                        }
+                                    }
+                                    None => {}
+                                }
+                            }
                         }
                         cursor = (*list).tail
                     }
                     None => {
                         if (*list).head.kind != StmtKind::StmtExpr { return None }
+                        if has_slot && tracked && !ast_forward_read((*list).head.expr) { tracked = false }
                         match (*list).head.expr {
                             Some(value) => {
                                 match locals {
@@ -1318,7 +1389,9 @@ fn ast_forward_block(block: Option<Box<Block>>, rest: Option<Box<ForwardTarget>>
             None => break,
             Some(binding) => {
                 match targets { None => return None, Some(_) => {} }
-                targets = ast_forward_exit(targets,(*binding).name,(*binding).initializer)
+                var rhs = (*binding).initializer
+                if (*binding).is_slot && !tracked { rhs = None }
+                targets = ast_forward_exit(targets,(*binding).name,rhs)
                 locals = (*binding).older
             }
         }
