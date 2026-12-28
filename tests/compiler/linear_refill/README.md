@@ -749,8 +749,8 @@ The language gate executes the 129th affine binding and requires E268 on
 reuse. It checks captures and branch decisions after 256 ordinary locals
 and executes a long chain of stored aliases. E275 still protects a loan
 whose complete projected path exceeds the 384-byte name representation.
-A shorter path using the same program must compile. The type environment,
-constant table and machine resources still have independent limits.
+A shorter path using the same program must compile. The type environment
+and machine resources still have independent limits.
 
 Both language commands require a rebuilt compiler to validate the revision.
 Each executes 85 valid programs (native or AArch64 under QEMU)
@@ -832,8 +832,8 @@ Type, loan and integer-constant environments now link each scope to its
 own saved prefix. Previously entry beyond the 64-element stack could
 lose the outer binding on exit. The capacity probe binds the same name
 in 257 nested scopes and checks each restored type, including the root.
-This changes nesting, leaving the limits on live type entries and 128
-constant slots in place. Parsing and lowering still need machine stack.
+Live type entries remain bounded. Parsing and lowering still need
+machine stack.
 
 For a plain block initializing a local, lowering captures the variance
 and sensitivities of the tail while its locals are visible. Replaying the
@@ -864,3 +864,51 @@ marks, the visit recurrence and the semantics of restoring a hidden row
 while exporting the inner result. The gate compares Lean-generated
 counts with the compiler trace. These are model proofs with executable
 checks, not a proof of the IR implementation or floating-point arithmetic.
+
+## Integer refinements and assignment histories
+
+Both checker paths store immutable entries with a full Sounio Name and
+the position of the original declaration. The previous table reused slot
+127 on overflow and compared only 128 bytes per name. An unrelated binding
+could erase the inner zero and expose a positive outer constant again.
+An unknown local also masks a file constant. Only absence permits fallback.
+
+```sio
+fn positive(x:{ n:i64 | n > 0 }) -> i64 { x }
+fn main() -> i64 with IO, Mut {
+    var limit:i64 = 5
+    let z = { limit = 0 var limit:i64 = 3 limit = 7 1 }
+    print_int(positive(limit))
+    0
+}
+```
+
+The call must receive E042. The first assignment reaches the outer
+declaration. The inner declaration and the write of 7 leave scope
+together. Sequential blocks replay outer writes in source order.
+For an if expression, both arms start with the same binding prefix.
+An arm typed as never contributes no continuation. Two continuing arms
+retain a known integer only when both agree. A missing else uses the
+entry state. A loop body or match arm can invalidate a prior constant
+when its writes disagree with the incoming fact. Such a disagreement
+produces an unknown integer. This is conservative, with no fixed-point
+reasoning about iteration counts, aliases or values on every match path.
+An unknown fact is insufficient to claim a statically proven violation.
+
+Run both gates with the same compiler and Lean setup as above.
+
+```sh
+bash scripts/ci/const_history_gate.sh --native
+bash scripts/ci/const_history_gate.sh --arm64
+```
+
+The gate compares 22 Lean-generated results through 513 intervening
+declarations, checks two long names, seven sequential mutations and
+thirteen control-flow examples, and compiles the actual table helpers
+with a controlled global lookup. Positive cases execute. A refused
+program must emit exactly the expected E042 or E056 with no executable.
+The model in `formal/ConstHistory.lean` proves lookup, restoration, replay
+order and agreement on reachable arms. It assumes correct declaration
+positions and reachability classification. The table uses heap space
+per record and linear lookup. Neither allocation nor compiler extraction
+is verified by these theorems.

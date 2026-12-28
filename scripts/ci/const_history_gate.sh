@@ -1,0 +1,165 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+source scripts/lib/resolve_souc.sh
+sounio_require_souc
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+export LEAN_PATH="$tmp" SOUNIO_STDLIB_PATH="$PWD/stdlib"
+case ${1:---native} in
+    --native) target=(); runner=() ;;
+    --arm64) target=(--target aarch64-linux); runner=(qemu-aarch64)
+        if [[ $(uname -m) == aarch64 ]]; then runner=(); fi ;;
+    *) exit 2 ;;
+esac
+lean4() { "${LEAN_BIN:-lean}" -DwarningAsError=true "$@"; }
+lean4 -o "$tmp/ConstHistory.olean" formal/ConstHistory.lean | tee "$tmp/axioms"
+[[ $(grep -c "^'ConstHistory\." "$tmp/axioms") == 12 ]]
+if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/axioms";then exit 1;fi
+printf 'import ConstHistory\n#eval ConstHistory.rows\n' >"$tmp/rows.lean"
+lean4 "$tmp/rows.lean" >"$tmp/rows"
+[[ $(wc -l <"$tmp/rows") == 22 ]]
+src=$tmp/history.sio
+prelude() {
+    echo 'fn positive(x:{ n:i64 | n > 0 }) -> i64 { x }
+fn main() -> i64 with IO, Mut {'
+}
+check() {
+    local expected=$1 status=0
+    rm -f "$tmp/out"
+    timeout 30 "$SOUC_BIN" build "$src" "${target[@]}" -o "$tmp/out" >"$tmp/log" 2>&1 || status=$?
+    if [[ $expected == E* ]];then
+        if ((status>0 && status<124)) && [[ ! -e $tmp/out ]] &&
+           [[ $(grep -oE 'error\[E[0-9]+\]' "$tmp/log") == "error[$expected]" ]];then return;fi
+    elif ((status==0));then
+        timeout 10 "${runner[@]}" "$tmp/out" >"$tmp/actual"
+        printf '%s' "$expected" | cmp - "$tmp/actual"
+        return
+    fi
+    tail -20 "$tmp/log" >&2
+    exit 1
+}
+while read -r n value expected;do
+    echo "bindings=$n inner=$value expected=$expected"
+    {
+        prelude
+        echo 'let limit:i64 = 5'
+        for ((i=0;i<n;i++));do echo "let q$i = 1";done
+        echo "let v = { let limit:i64 = $value let more = 3 positive(limit) }"
+        echo 'print_int(v + positive(limit)) 0 }'
+    } >"$src"
+    check "$expected"
+done <"$tmp/rows"
+common=$(printf 'q%0130d' 1)
+for value in 0 7;do
+    {
+        prelude
+        echo "let ${common}a:i64 = $value let ${common}b:i64 = 5"
+        echo "print_int(positive(${common}a)) 0 }"
+    } >"$src"
+    if ((value==0));then check E042;else check 7;fi
+done
+assignment() {
+    echo "body=$1 expected=$2"
+    {
+        prelude
+        echo "var limit:i64 = 5 let z = { $1 1 } print_int(positive(limit)) 0 }"
+    } >"$src"
+    check "$2"
+}
+assignment 'limit = 0' E042
+assignment 'limit = 0 limit = 7' 7
+assignment 'limit = 7 limit = 0' E042
+assignment 'var limit:i64 = 3 limit = 0' 5
+assignment 'limit = 0 var limit:i64 = 3 limit = 7' E042
+assignment 'let inner = { limit = 0 1 }' E042
+assignment 'let inner = { var limit:i64 = 3 limit = 0 1 }' 5
+denominator() {
+    echo "control=$1 expected=$2"
+    cat >"$src" <<SIO
+fn divide(flag:bool) -> i64 with Mut, Div, Panic {
+    var d:i64 = ${3:-0}
+    $1
+    12 / d
+}
+fn main() -> i64 with IO, Mut, Div, Panic {
+    print_int(divide(true))
+    0
+}
+SIO
+    check "$2"
+}
+denominator 'if flag { d = 3 }' 4
+denominator 'if flag { d = 0 }' E056
+denominator 'while d == 0 { if flag { d = 4 } }' 3
+denominator 'if flag { var d:i64 = 1 d = 3 }' E056
+denominator 'for i in 0..2 { d = 6 }' 2
+denominator 'let k = match flag { true => { d = 2 1 }, false => 0 }' 6
+denominator 'if flag { d = 3 } else { d = 0 }' 4 3
+denominator 'if flag { d = 7 d = 0 } else { d = 0 }' E056 3
+denominator 'if flag { d = 3 } else { d = 6 }' 4
+denominator 'if flag { d = 0 } else { return 7 }' E056 3
+denominator 'if flag { return 7 } else { d = 0 }' E056 3
+denominator 'if flag { d = 3 } else { d = d - 3 }' 4 6
+denominator 'if flag { d = 0 } else { d = d - 3 }' E056 3
+# Exercise the checker implementation itself with a controlled global
+# lookup. Unknown and absent must remain distinguishable.
+{
+    sed -n '/^pub struct Name {/,/^}/p; /^pub fn name_eq(/,/^}/p' self-hosted/parser/ast.sio
+    sed -n '/^pub struct ScopeMark {/,/^}/p' self-hosted/check/borrow.sio
+    sed -n '/^pub struct ConstIntBinding {/,/^}/p; /^pub struct ConstIntTable {/,/^}/p; /^pub fn const_int_table_alloc(/,/^}/p' self-hosted/check/defs.sio
+    for fn in checker_{push_const_mark,pop_const_mark,const_append,const_record,const_assign,const_finish_block,const_resolve,const_snapshot,const_rewind,const_merge_changes,const_merge_if};do
+        sed -n -E "/^(pub )?fn $fn\\(/,/^}/p" self-hosted/check/check.sio
+    done
+    cat <<'SIO'
+fn checker_global_const_int(name: Name) -> (bool, i64) with Div { (true, 91) }
+fn main() -> i64 with IO, Alloc, Mut, Panic, Div {
+    let t = const_int_table_alloc()
+    var name = Name { buf: [0; 384], len: 1 }
+    name.buf[0] = 97 as i8
+    if checker_const_resolve(t,name).1 != 91 { return 1 }
+    checker_push_const_mark(t)
+    checker_const_record(t,name,0,0)
+    if checker_const_resolve(t,name).0 { return 2 }
+    let sibling = checker_const_snapshot(t)
+    checker_const_assign(sibling,name,1,8)
+    if checker_const_resolve(t,name).0 { return 3 }
+    checker_push_const_mark(t)
+    checker_const_assign(t,name,1,6)
+    checker_const_record(t,name,1,7)
+    checker_const_assign(t,name,1,9)
+    checker_const_finish_block(t,true)
+    if checker_const_resolve(t,name).1 != 6 { return 4 }
+    checker_pop_const_mark(t)
+    if checker_const_resolve(t,name).1 != 91 { return 5 }
+    if checker_const_resolve(sibling,name).1 != 8 { return 6 }
+    checker_push_const_mark(sibling)
+    checker_const_assign(sibling,name,1,8)
+    checker_const_finish_block(sibling,false)
+    if !checker_const_resolve(sibling,name).0 { return 7 }
+    checker_push_const_mark(sibling)
+    checker_const_assign(sibling,name,1,0)
+    checker_const_finish_block(sibling,false)
+    if checker_const_resolve(sibling,name).0 { return 8 }
+    let base = checker_const_snapshot(t)
+    checker_const_record(t,name,1,3)
+    let incoming = checker_const_snapshot(t)
+    checker_const_assign(t,name,1,6)
+    let left = checker_const_snapshot(t)
+    checker_const_rewind(t,incoming)
+    checker_const_assign(t,name,1,0)
+    checker_const_merge_if(t,incoming,left,true,true)
+    if checker_const_resolve(t,name).0 { return 9 }
+    checker_const_rewind(t,incoming)
+    checker_const_assign(t,name,1,6)
+    checker_const_merge_if(t,incoming,left,true,true)
+    if checker_const_resolve(t,name).1 != 6 { return 10 }
+    checker_const_rewind(t,base)
+    if checker_const_resolve(t,name).1 != 91 { return 11 }
+    print_int(42)
+    0
+}
+SIO
+} >"$src"
+check 42
+echo CONST_HISTORY_OK
