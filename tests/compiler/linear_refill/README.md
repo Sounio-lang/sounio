@@ -1000,7 +1000,7 @@ stale conditional value from being used. Passing a reference to opaque
 code invalidates facts reachable through the possible targets. An
 assignment that may retain a shorter-lived local receives E091.
 
-The two commands in the integer refinement section run 258 cases
+The two commands in the integer refinement section run 263 cases
 per target. The initial 48 possible-target cases include 16 rows from
 `formal/PossibleTargets.lean`, each checked with two programs, plus 16
 controls for calls, alias copies, arithmetic, lifetime, nested references,
@@ -1024,8 +1024,8 @@ possible intermediate owner carries the same witness. Otherwise it
 requires agreement of the scalar facts. Conditional replay and merging
 different paths may discard identity information.
 
-The gate adds four programs per Lean row and five controls covering
-retargeting, calls, overwrite, independent choices and compound updates.
+The gate adds four programs per Lean row and ten controls covering
+retargeting, calls, overwrite, independent choices, replacement, triple indirection and compound updates.
 The extracted checker probe tests freshness across pop and rewind.
 Four more Lean theorems prove selected reads under identity agreement,
 indirect reads under unanimous agreement, preservation under extension

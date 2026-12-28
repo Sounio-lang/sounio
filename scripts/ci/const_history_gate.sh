@@ -470,5 +470,24 @@ alternative 'let a = r
         1 }
     *r += 3
     12 / *a' 4
+alternative 'var a = q
+    *r = 0
+    a = r
+    12 / *a' E056
+alternative 'let a = r
+    *r = 0
+    r = q
+    12 / *a' E056
+alternative 'let a = r
+    var rr = &!r
+    **rr = 0
+    12 / *a' E056
+alternative 'var rr = &!r
+    *r = 0
+    12 / **rr' E056
+alternative 'var rr = &!r
+    let rrr = &!rr
+    ***rrr = 0
+    12 / ***rrr' E056
 echo POSSIBLE_TARGETS_OK
 echo CONST_HISTORY_OK
