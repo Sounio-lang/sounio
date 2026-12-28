@@ -142,8 +142,43 @@ reveal or close. Old prefixes remain readable through projections.
 close_filtration produces a receipt with status, count and successes.
 E476 reports protocol violations, including discarded live prefixes,
 escaped handles and explicit early exits with an outstanding obligation.
-This implementation conservatively rejects break and continue while
-any prefix is live. It does not transport handles between blocks or functions.
+A return must discharge every acquisition in the current callable.
+A closure or spawn body starts its own obligation scope. Its return
+cannot discharge the enclosing function's obligations. A closure cannot
+break out of its caller's loop. An annotated closure checks its explicit
+returns against its own result type. In an unannotated closure the first
+explicit return constrains later returns and the tail. See filtration_nested.sio.
+
+See [filtration_flow.sio](filtration_flow.sio). On entry to a while,
+loop or for body, the checker saves the outstanding count. A break or
+continue must have exactly that count. Each body can only resolve local
+protocol bindings, so inherited identities cannot be silently replaced.
+The enclosing count is restored after nested loops. Opening adds one,
+revealing and advancing preserve it, and closing removes one. In the
+example a pending outer seal survives several iterations and an inner
+acquisition survives an inner loop. Returning early or skipping the
+inner close fails with E476. The model in FiltrationPrefix.lean proves
+that a balanced trace of local actions leaves the inherited list intact.
+This relies on lexical isolation. Transferring a mutable prefix across
+iterations or capturing its ownership in a closure remains unsupported.
+
+Run `bash scripts/ci/filtration_prefix_gate.sh` with the rebuilt compiler.
+The flow test covers both bit values on Linux x86-64 and optionally QEMU
+AArch64. The spawn variant runs on Linux x86-64. The fourteen rejection
+controls require an appropriate diagnostic and no output executable.
+
+Run `bash scripts/ci/filtration_prefix_gate.sh --edges` for the exit
+matrix alone. The proof gate regenerates filtration_edges.expected from
+an identity-based Lean specification. For each exit, zero to two outer
+and zero to two local acquisitions give nine configurations. The gate
+instantiates each in while, loop and for bodies, yielding 81 programs.
+Fallthrough closes all handles. The intended edge either returns a
+marker, breaks on iteration one or continues through iteration two.
+Twenty-one accepted programs execute. The remaining sixty must report
+E476 without another error code or executable. The correspondence
+theorem relates the count test to the identity specification for any
+local trace in the model. The 81 programs check the implementation
+on finite cases.
 
 The file starts with seven ASCII decimal study digits followed by at most
 19,998 binary digits. Alpha is in millionths (1..999999), study ID in
