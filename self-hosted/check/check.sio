@@ -11741,6 +11741,9 @@ fn checker_check_while_fields(c: *mut Checker, span: Span, cond: Option<Box<Expr
     (*c).loop_depth = (*c).loop_depth + 1
     let lv_saved = checker_loop_value_enter_inplace(c, 0, linear_entry)
     let _body_ty = checker_check_opt_block_inplace(c, body)
+    if _body_ty.kind != TypeKind::TyNever { (*c).loop_entry = borrow_record_back_edge(&(*c).borrows, (*c).loop_entry) }
+    let generation_code = borrow_finish_generations(&!(*c).borrows, &(*c).loop_entry)
+    checker_report_transfer(c, span, generation_code)
     let _lv_ty = checker_loop_value_leave_inplace(c, lv_saved)
     checker_check_loop_edge(c, &linear_entry, span, false)
     (*c).loop_depth = (*c).loop_depth - 1
@@ -13002,9 +13005,7 @@ fn checker_check_break_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
     if (*c).loop_depth > 0 {
         let entry = (*c).loop_entry
         checker_check_loop_edge(c, &entry, e.span, (*c).loop_takes_value == 1)
-        if (*c).loop_takes_value == 1 {
-            (*c).loop_entry = borrow_record_exit(&(*c).borrows, entry)
-        }
+        (*c).loop_entry = borrow_record_exit(&(*c).borrows, entry)
     }
     ty_never()
 }
@@ -13070,6 +13071,7 @@ fn checker_check_continue_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry wi
     if (*c).loop_depth > 0 {
         let entry = (*c).loop_entry
         checker_check_loop_edge(c, &entry, e.span, false)
+        (*c).loop_entry = borrow_record_back_edge(&(*c).borrows, entry)
     }
     ty_never()
 }
@@ -14651,11 +14653,7 @@ fn checker_apply_linear_exits_inplace(c: *mut Checker, exits: LoopLinearEntry) w
     } else if exits.seen_exit {
         var i: i64 = 0
         while i < exits.count {
-            var slot = (*c).borrows.entries[i]
-            if slot.is_linear {
-                slot.consumed = exits.exit_consumed[i]
-                (*c).borrows.entries[i] = slot
-            }
+            (*c).borrows.entries[i] = borrow_exit_slot((*c).borrows.entries[i], &exits, i)
             i = i + 1
         }
     }
@@ -15081,6 +15079,9 @@ fn checker_check_while_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
     // by-value original discards body_pair.1).
     let lv_saved = checker_loop_value_enter_inplace(c, 0, linear_entry)
     let _body_ty = checker_check_opt_block_inplace(c, e.block)
+    if _body_ty.kind != TypeKind::TyNever { (*c).loop_entry = borrow_record_back_edge(&(*c).borrows, (*c).loop_entry) }
+    let generation_code = borrow_finish_generations(&!(*c).borrows, &(*c).loop_entry)
+    checker_report_transfer(c, e.span, generation_code)
     let _lv_ty = checker_loop_value_leave_inplace(c, lv_saved)
     epi40_stop_leave()
     checker_merge_ns_reassigned_inplace(c)
@@ -15110,8 +15111,11 @@ fn checker_check_loop_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with M
     }
     // The last body state is a back edge or a terminated path. Only breaks
     // supply the environment that reaches the expression after this loop.
+    if _body_ty.kind != TypeKind::TyNever { (*c).loop_entry = borrow_record_back_edge(&(*c).borrows, (*c).loop_entry) }
     let exits = (*c).loop_entry
     checker_apply_linear_exits_inplace(c, exits)
+    let generation_code = borrow_finish_generations(&!(*c).borrows, &exits)
+    checker_report_transfer(c, e.span, generation_code)
     let loop_ty = checker_loop_value_leave_inplace(c, lv_saved)
     (*c).loop_depth = (*c).loop_depth - 1
     loop_ty
@@ -15170,6 +15174,9 @@ fn checker_check_for_in_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with
     checker_ns_branch_enter_inplace(c)
     let lv_saved = checker_loop_value_enter_inplace(c, 0, linear_entry)
     let _body_ty = checker_check_opt_block_inplace(c, e.block)
+    if _body_ty.kind != TypeKind::TyNever { (*c).loop_entry = borrow_record_back_edge(&(*c).borrows, (*c).loop_entry) }
+    let generation_code = borrow_finish_generations(&!(*c).borrows, &(*c).loop_entry)
+    checker_report_transfer(c, e.span, generation_code)
     let _lv_ty = checker_loop_value_leave_inplace(c, lv_saved)
     checker_check_loop_edge(c, &linear_entry, e.span, false)
     (*c).loop_depth = (*c).loop_depth - 1
@@ -17083,7 +17090,7 @@ fn checker_check_closure_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry wit
     (*c).current_effects = [0; 8]
     (*c).current_effect_count = 0
 
-    let read_start = borrow_read_snapshot(&(*c).borrows)
+    let read_start = borrow_read_snapshot(&!(*c).borrows)
     let outer_borrow_count = (*c).borrows.count
     type_env_push_scope_mut(&!(*c).env)
     borrow_push_scope_mut(&!(*c).borrows)
@@ -51151,11 +51158,7 @@ impl Checker {
         } else if exits.seen_exit {
             var i: i64 = 0
             while i < exits.count {
-                var slot = c.borrows.entries[i]
-                if slot.is_linear {
-                    slot.consumed = exits.exit_consumed[i]
-                    c.borrows.entries[i] = slot
-                }
+                c.borrows.entries[i] = borrow_exit_slot(c.borrows.entries[i], &exits, i)
                 i = i + 1
             }
         }
@@ -51211,9 +51214,7 @@ impl Checker {
         }
         if c.loop_depth > 0 {
             c = c.require_loop_edge(e.span, c.loop_takes_value == 1)
-            if c.loop_takes_value == 1 {
-                c.loop_entry = borrow_record_exit(&c.borrows, c.loop_entry)
-            }
+            c.loop_entry = borrow_record_exit(&c.borrows, c.loop_entry)
         }
         (c, ty_never())
     }
@@ -51225,6 +51226,7 @@ impl Checker {
         }
         if c.loop_depth > 0 {
             c = c.require_loop_edge(e.span, false)
+            c.loop_entry = borrow_record_back_edge(&c.borrows, c.loop_entry)
         }
         (c, ty_never())
     }
@@ -51254,6 +51256,9 @@ impl Checker {
         c.loop_break_seen = lv_saved_seen
         c.loop_break_ty = lv_saved_ty
         c = c.require_loop_edge(e.span, false)
+        if body_pair.1.kind != TypeKind::TyNever { c.loop_entry = borrow_record_back_edge(&c.borrows, c.loop_entry) }
+        let generation_code = borrow_finish_generations(&!c.borrows, &c.loop_entry)
+        c = c.report_transfer(e.span, generation_code)
         c.loop_entry = saved_entry
         c.loop_depth = c.loop_depth - 1
         c = c.pop_const_scope()
@@ -51299,6 +51304,9 @@ impl Checker {
         c.loop_break_seen = lv_saved_seen
         c.loop_break_ty = lv_saved_ty
         c = c.require_loop_edge(e.span, false)
+        if body_pair.1.kind != TypeKind::TyNever { c.loop_entry = borrow_record_back_edge(&c.borrows, c.loop_entry) }
+        let generation_code = borrow_finish_generations(&!c.borrows, &c.loop_entry)
+        c = c.report_transfer(e.span, generation_code)
         c.loop_entry = saved_entry
         c.loop_depth = c.loop_depth - 1
         (c, ty_unit())
@@ -51333,7 +51341,10 @@ impl Checker {
         if pair.1.kind != TypeKind::TyNever {
             c = c.require_loop_edge(e.span, false)
         }
+        if pair.1.kind != TypeKind::TyNever { c.loop_entry = borrow_record_back_edge(&c.borrows, c.loop_entry) }
         c = c.apply_linear_exits(c.loop_entry)
+        let generation_code = borrow_finish_generations(&!c.borrows, &c.loop_entry)
+        c = c.report_transfer(e.span, generation_code)
         c.loop_entry = saved_entry
         c.loop_depth = c.loop_depth - 1
         (c, loop_ty)
@@ -51890,7 +51901,7 @@ impl Checker {
         c.current_effect_count = 0
 
         // Push scope for parameters
-        let read_start = borrow_read_snapshot(&c.borrows)
+        let read_start = borrow_read_snapshot(&!c.borrows)
         let outer_borrow_count = c.borrows.count
         type_env_push_scope_mut(&!c.env)
         c.borrows = c.borrows.push_scope()

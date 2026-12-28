@@ -372,7 +372,42 @@ def readRow (i : Nat) : Nat :=
   readCode ⟨decide (i % 2 = 1), decide (i / 2 % 2 = 1), decide (i / 4 % 2 = 1),
     decide (i / 8 % 2 = 1), i / 16 % 3, decide (i ≥ 48)⟩
 
+-- The generation at a join is the maximum across its reachable exits.
+def latestGeneration : List Nat → Nat
+  | [] => 0
+  | g :: gs => max g (latestGeneration gs)
+
+theorem generation_bound (xs : List Nat) (g : Nat) :
+    latestGeneration xs ≤ g ↔ ∀ x ∈ xs, x ≤ g := by
+  induction xs with
+  | nil => simp [latestGeneration]
+  | cons h t ih =>
+    simp [latestGeneration, ← ih]
+    omega
+
+def replayed (created entered called captured back : Nat) : Bool :=
+  decide (created ≤ entered ∧ entered < called ∧ captured < back)
+
+theorem replay_exact (born loopStart callAt g : Nat) (edges : List Nat) :
+    replayed born loopStart callAt g (latestGeneration edges) = true ↔
+      born ≤ loopStart ∧ loopStart < callAt ∧ ∃ x ∈ edges, g < x := by
+  have h : g < latestGeneration edges ↔ ∃ x ∈ edges, g < x := by
+    rw [← Nat.not_le, generation_bound]
+    simp
+  simp [replayed, h]
+
+theorem fresh_per_iteration (born start called g last : Nat) (h : start < born) :
+    replayed born start called g last = false := by
+  simp [replayed, Nat.not_le.mpr h]
+
+def replayRow (i : Nat) : Nat :=
+  if replayed (i % 3) (i / 3 % 3) (i / 9 % 3) (i / 27 % 3) (i / 81 % 3) then 1 else 0
+
 end LinearRefill
+
+#print axioms LinearRefill.generation_bound
+#print axioms LinearRefill.replay_exact
+#print axioms LinearRefill.fresh_per_iteration
 
 #print axioms LinearRefill.read_exact
 #print axioms LinearRefill.reads_exact

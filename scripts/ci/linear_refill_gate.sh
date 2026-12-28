@@ -11,7 +11,7 @@ case ${1:-} in
 --kernel)
     (cd formal
      "${LEAN_BIN:-lean}" -DwarningAsError=true -o "$tmp/LinearRefill.olean" LinearRefill.lean | tee "$tmp/audit"
-     [[ $(grep -c "^'LinearRefill\." "$tmp/audit") == 27 ]]
+     [[ $(grep -c "^'LinearRefill\." "$tmp/audit") == 30 ]]
      if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/audit"; then exit 1; fi
      echo 'import LinearRefill' >"$tmp/table.lean"
      echo '#eval (List.range 256).forM fun i => IO.println (LinearRefill.row i)' >>"$tmp/table.lean"
@@ -23,13 +23,14 @@ case ${1:-} in
      echo '#eval (List.range 60).forM fun i => IO.println (LinearRefill.tupleRow i)' >>"$tmp/table.lean"
      echo '#eval (List.range 72).forM fun i => IO.println (LinearRefill.receiverRow i)' >>"$tmp/table.lean"
      echo '#eval (List.range 96).forM fun i => IO.println (LinearRefill.readRow i)' >>"$tmp/table.lean"
+     echo '#eval (List.range 243).forM fun i => IO.println (LinearRefill.replayRow i)' >>"$tmp/table.lean"
      "${LEAN_BIN:-lean}" "$tmp/table.lean" >"$tmp/table"
      echo 'import LinearRefill' >"$tmp/forwards.lean"
      echo '#eval (List.range 288).forM fun i => IO.println (LinearRefill.forwardRow i)' >>"$tmp/forwards.lean"
      "${LEAN_BIN:-lean}" "$tmp/forwards.lean" >"$tmp/expected"
      [[ $(wc -l <"$tmp/expected") == 288 ]]
      echo 'projections ok' >>"$tmp/expected")
-    [[ $(wc -l <"$tmp/table") == 2417 ]]
+    [[ $(wc -l <"$tmp/table") == 2660 ]]
     # Compile the borrow module and the parser/checker name helpers verbatim.
     {
         sed -n '/^pub struct Name {/,/^}/p; /^pub fn name_eq_lit(/,/^}/p; /^pub fn name_eq(/,/^}/p; /^pub fn empty_name(/,/^}/p; /^pub fn make_name(/,/^}/p; /^pub fn ast_tuple_index(/,/^}/p' self-hosted/parser/ast.sio
@@ -243,8 +244,15 @@ case ${1:-} in
         reject "$dir/$kind.sio" E039
     done
     reject "$dir/cbaffine.sio" E268
+    accept "$dir/cbflow.sio" 42174242
+    accept "$dir/cblocal.sio" 424344
+    accept "$dir/cbbreak.sio" 4243
+    accept "$dir/cbstable.sio" 424242
+    for kind in cbjoin cbloop cbcontinue cbbreakafter cbwhile; do
+        reject "$dir/$kind.sio" E039
+    done
     echo "linear refill cases=$cases failures=$failures target=$arch positive=$positives negative=$negatives"
-    [[ $cases == 116 && $positives == 48 && $negatives == 68 && $failures == 0 ]]
+    [[ $cases == 125 && $positives == 52 && $negatives == 73 && $failures == 0 ]]
     echo LINEAR_REFILL_LANGUAGE_OK
     ;;
 *) exit 2 ;;

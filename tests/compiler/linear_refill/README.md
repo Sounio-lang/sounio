@@ -187,9 +187,29 @@ cannot read the replacement. Compare [cbrefill.sio](cbrefill.sio) and
 [cbfresh.sio](cbfresh.sio). Repeated reads are legal before transfer, as
 [cbrepeat.sio](cbrepeat.sio) demonstrates.
 
-The metadata applies to resolved closure signatures and tracked lexical
-slots. It is not a general analysis of escaped references, control-flow
-joins of different functions, or captures carried across loop iterations.
+### Branches and repeated observations
+
+Sibling arms start with the same owner generation. The join retains the
+maximum generation of the reachable exits. A previous capture becomes stale
+if any reaching arm replaces its owner. Compare [cbflow.sio](cbflow.sio)
+and [cbjoin.sio](cbjoin.sio).
+
+Each loop records the logical clock at entry. A validation records the
+creation and use of the observation. A closure created outside the loop and
+called inside it may run again after a back edge. Fallthrough and continue
+therefore record the latest generation carried into another iteration. A
+larger generation at any such edge invalidates that use. Break contributes
+to the generation after the loop without creating a back edge. See
+[cbcontinue.sio](cbcontinue.sio), [cbbreak.sio](cbbreak.sio) and
+[cbbreakafter.sio](cbbreakafter.sio). Each nested loop has its own entry
+clock. A new closure created on each trip [can read the current
+owner](cblocal.sio).
+
+The analysis is conservative about which combinations of paths and loop
+iterations are possible. It does not prove trip counts or correlations
+between guards. It applies to resolved closure signatures and tracked
+lexical slots. Escaped references and joins of different function identities
+remain outside this model.
 
 ## Reproduction
 
@@ -230,11 +250,15 @@ none outside the list. Another 72 rows cover all combinations of three
 ownership modes, four declarations, three reference states and two receiver
 shapes. The Lean model characterizes exactly when dispatch moves a named
 owner, rejects a shared-to-exclusive upgrade and rejects discarding a
-strict temporary through a borrowing method. The final 96 rows compare observation checks across
+strict temporary through a borrowing method. Another 96 rows compare observation checks across
 presence, generation agreement, consumption, affinity, active loan and
 requested access. Lean proves acceptance exactly when all observations
 are valid, and invalidation after any positive number of replacements
-in the natural-number model. There are 2,417 rows per architecture. Lean characterizes the view decision
+in the natural-number model. The last 243 rows vary the three logical times
+and the captured and repeated generations. The proofs characterize the
+maximum over arbitrary lists of generations, the existence of an invalidating
+back edge and the exemption for a new closure created within the loop.
+There are 2,660 rows per architecture. Lean characterizes the view decision
 and proves that any positive extra depth denies a borrowed move. Lean proves
 the sum mode is the least upper bound, descriptor round trips for all pairs
 of 20-bit natural numbers and the signed 64-bit size bound. The latter
@@ -244,7 +268,7 @@ lowerer, machine code or memory representation.
 The gate also checks 120 temporary names and decimal projection indices.
 It compiles [projections.sio](projections.sio) with the actual AST declarations,
 parser split emitters, type tables, interner, layout lookup and transfer checks
-extracted from the source. Its 131 numbered checks use constructed ASTs and tables.
+extracted from the source. Its 152 numbered checks use constructed ASTs and tables.
 An existing slot with a prior type error must not create a spurious E047.
 The checks exercise the actual signature table across a 512-entry chunk
 boundary, lookup by template origin, successful and conflicting loans, and
@@ -258,17 +282,17 @@ forwarding and arity for arbitrary lists. The finite comparisons check the
 AST recognizer, both IR scans and the decision for a captured owner.
 
 Both language commands require a rebuilt compiler to validate the revision.
-Each executes 48 valid programs (native or AArch64 under QEMU)
+Each executes 52 valid programs (native or AArch64 under QEMU)
 and requires the expected diagnostic (E003, E009, E038, E039, E040, E047, E268 or E280) and no
-executable for 68 negative programs. The consuming guard requires E039 and
+executable for 73 negative programs. The consuming guard requires E039 and
 may also leave a strict slot unconsumed (E040). The gate reports all cases.
 
 At eb7058dde5 the stock compiler produced the following baseline.
 
 | Target | Passed | Valid rejected | Invalid accepted | Wrong rejection |
 | --- | ---: | ---: | ---: | ---: |
-| x86-64 | 36 | 16 | 56 | 8 |
-| AArch64 via QEMU | 35 | 17 | 55 | 9 |
+| x86-64 | 40 | 16 | 61 | 8 |
+| AArch64 via QEMU | 39 | 17 | 60 | 9 |
 
 The two differing outcomes are inline closures. Native execution of
 [forwardlit.sio](forwardlit.sio) printed 42. Native execution of
@@ -277,7 +301,9 @@ lowering rejected both without the expected ownership decision. Both
 targets rejected [once.sio](once.sio) and [forwardreturn.sio](forwardreturn.sio)
 at lowering. Both accepted the second consumption through a method and
 printed 042 for the invalid tuple index. The loop break and continue cases
-both printed serial 10 twice. Both accepted all seven invalid observation cases.
+both printed serial 10 twice. Both accepted all twelve invalid observation cases.
 [cbargs.sio](cbargs.sio) and [cbforward.sio](cbforward.sio) printed 84
-on x86-64. Acceptance requires all 116 cases per target
+on x86-64. The published compiler printed 424344 for both cbloop and
+cblocal. Only the second program creates a fresh closure per iteration.
+Acceptance requires all 125 cases per target
 on the rebuilt compiler.
