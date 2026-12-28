@@ -581,3 +581,49 @@ local_body 'let z = x+y if z > 0 { f(1,2) } else { z }' false
 local_body 'let z = y+1 if x > 0 { f(z,2) } else { f(1,2) }' false
 [[ $passed == 7 && $rejected == 19 ]]
 echo "CALLBACK_LOCALS_OK executed=$passed rejected=$rejected"
+
+lean4 -o "$tmp/CallbackTuples.olean" formal/CallbackTuples.lean | tee "$tmp/tuple-audit"
+[[ $(grep -c "^'CallbackTuples\." "$tmp/tuple-audit") == 5 ]]
+if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/tuple-audit";then exit 1;fi
+printf 'import CallbackTuples\n#eval CallbackTuples.rows\n' >"$tmp/tuples.lean"
+lean4 "$tmp/tuples.lean" >"$tmp/tuples"
+[[ $(wc -l <"$tmp/tuples") == 27 ]]
+passed=0
+rejected=0
+names=(p q r)
+while read -r a b c valid value;do
+    for shape in flat nested;do
+        if [[ $shape == flat ]];then split='let (p,q,r) = (x,y,z)'
+        else split='let ((p,q),r) = ((x,y),z)';fi
+        cat >"$client" <<SIO
+linear struct Evidence { serial:i64 }
+fn consume(e:Evidence) -> i64 { e.serial }
+fn apply(f:fn(i64,i64,i64) -> i64, x:i64, y:i64, z:i64) -> i64 {
+    $split
+    f(${names[a]},${names[b]},${names[c]})
+}
+fn main() -> i64 with IO, Mut {
+    let e = Evidence { serial:42 }
+    let cb = |x:i64,y:i64,z:i64| -> i64 { consume(e) + x*100 + y*10 + z }
+    print_int(apply(cb,1,2,3))
+    0
+}
+SIO
+        if [[ $valid == true ]];then test_client true "$value";else test_client false;fi
+    done
+done <"$tmp/tuples"
+src=tests/compiler/linear_refill/forwardtuple.sio
+tuple_body() {
+    sed "s/let (z,w) = (y+1,x\*2) f(z,w)/$1/" "$src" >"$client"
+    test_client "${@:2}"
+}
+tuple_body 'let pair = (y+1,x*2) let (a,b) = pair f(a,b)' true 128
+tuple_body 'let g = f let (a,b) = (y,x) g(b,a)' true 79
+tuple_body 'let (a,b) = (x,y) let (c,d) = (b,a) f(c,d)' true 115
+tuple_body 'let (a,_) = (x,y) f(a,1)' false
+tuple_body 'let (_,b) = (x,y) f(1,b)' false
+tuple_body 'let ((a,_),b) = ((x,1),y) f(a,b)' false
+tuple_body 'let (a,b) = (x,x) f(a,b)' false
+tuple_body 'let (a,b) = (x,y) f(a,b)+f(a,b)' false
+[[ $passed == 15 && $rejected == 47 ]]
+echo "CALLBACK_TUPLES_OK executed=$passed rejected=$rejected"

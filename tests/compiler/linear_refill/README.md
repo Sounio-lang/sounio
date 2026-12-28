@@ -306,7 +306,7 @@ The checker compares it with the distinct parameter count and verifies
 each parameter individually. In [forwardlocalsunused.sio](forwardlocalsunused.sio),
 `f(z,x)` ignores `w` and reads `x` twice across the function, so passing
 a linear closure receives E009. Mutable bindings, name collisions and
-destructuring prefixes remain outside the inference rule.
+named record patterns remain outside this inference rule.
 
 [CallbackLocals.lean](../../../formal/CallbackLocals.lean) models a path
 as initializer reads followed by the remaining reads. Four theorems
@@ -317,6 +317,38 @@ assume fresh, resolved identifiers. The alias gate compiles 16 argument
 choices and ten further controls per target. The suffix checks reuse
 the AST without substitution and can take quadratic time in a flat
 sequence of bindings.
+
+### Tuple patterns in a one-shot wrapper
+
+[forwardtuple.sio](forwardtuple.sio) prints 128 with the same captured
+evidence and inputs as the local binding example.
+
+```sio
+fn invoke(f: fn(i64,i64) -> i64, x:i64, y:i64) -> i64 {
+    let (z,w) = (y+1,x*2)
+    f(z,w)
+}
+```
+
+The parser evaluates the initializer once and introduces a temporary
+with a width marker. For each temporary, the contract checker requires
+the projections in parser order from index zero through width minus one.
+A nested split has its own owner. Interleaved reads of that owner do
+not count toward the parent. The checker also verifies the number of
+reads in the suffix and subtracts the width from the total internal
+reads. Each user binding must still be consumed once. Omitting an index
+with a wildcard or repeating a binder in the call fails certification.
+This rule does not authorize eliding the computations or arbitrary
+partial field reads.
+
+[CallbackTuples.lean](../../../formal/CallbackTuples.lean) models an
+ordered trace of owner and index pairs. Its five results cover isolation
+of nested projections, unique coverage, bounds, internal read accounting
+and missing components. They assume the trace describes the parsed
+pattern. The kernel gate exercises parser emission and a duplicate-zero
+trace with two reads. The alias gate checks all 27 choices of three
+arguments for both flat and nested splits plus eight controls on each
+target. Run the same linear refill and forward alias gates as above.
 
 An indirect callee cannot borrow the
 forwarding proof of a previous function held in a mutable variable.

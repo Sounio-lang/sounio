@@ -61,7 +61,7 @@ case ${1:-} in
     [[ $(wc -l <"$tmp/table") == 2660 ]]
     # Compile the borrow module and the parser/checker name helpers verbatim.
     {
-        sed -n '/^pub struct Name {/,/^}/p; /^pub fn name_eq_lit(/,/^}/p; /^pub fn name_eq(/,/^}/p; /^pub fn empty_name(/,/^}/p; /^pub fn make_name(/,/^}/p; /^pub fn ast_tuple_index(/,/^}/p' self-hosted/parser/ast.sio
+        sed -n '/^pub fn ast_once_temp(/,/^}/p; /^pub struct Name {/,/^}/p; /^pub fn name_eq_lit(/,/^}/p; /^pub fn name_eq(/,/^}/p; /^pub fn empty_name(/,/^}/p; /^pub fn make_name(/,/^}/p; /^pub fn ast_tuple_index(/,/^}/p' self-hosted/parser/ast.sio
         sed -n '/^fn tplet_index_name(/,/^}/p; /^fn tplet_temp_name(/,/^}/p' self-hosted/parser/stmts.sio
         sed -n '/^fn checker_name_is_destructure_temp(/,/^}/p; /^fn checker_product_field_matches(/,/^}/p' self-hosted/check/check.sio
         sed '/^use parser::ast/d' self-hosted/check/borrow.sio
@@ -271,6 +271,8 @@ case ${1:-} in
     accept "$dir/forwardorder.sio" 115
     accept "$dir/forwardtransform.sio" 128
     accept "$dir/forwardlocals.sio" 128
+    accept "$dir/forwardtuple.sio" 128
+    reject "$dir/forwardtupleduplicate.sio" E009 E009 "a closure with linear captures"
     reject "$dir/forwardlocalsunused.sio" E009 E009 "a closure with linear captures"
     accept "$dir/forwardbranch.sio" 113
     accept "$dir/calleealias.sio" 79
@@ -366,7 +368,7 @@ case ${1:-} in
     sed -e "/let obj = Choice/r $tmp/aliases" -e 's/let saved = obj/let saved = obj255/' "$dir/forwardstored.sio" >"$tmp/long_chain.sio"
     accept "$tmp/long_chain.sio" 4920
     echo "linear refill cases=$cases failures=$failures target=$arch positive=$positives negative=$negatives"
-    [[ $cases == 192 && $positives == 89 && $negatives == 103 && $failures == 0 ]]
+    [[ $cases == 194 && $positives == 90 && $negatives == 104 && $failures == 0 ]]
     echo LINEAR_REFILL_LANGUAGE_OK
     ;;
 *) exit 2 ;;
