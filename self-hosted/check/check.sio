@@ -405,6 +405,7 @@ pub struct Checker {
     pub expr_depth: i64,
     // Only a field base, method receiver or match scrutinee may inspect *owner.
     pub projection_depth: i64,
+    pub reborrow_depth: i64,
     pub complexity_budget: i64,
     // SIO-417/d80: scoped const-int table. Heap side table (see defs.sio);
     // only the pointer rides by-value copies (was ~19.5KB inline).
@@ -2959,6 +2960,7 @@ pub fn checker_new() -> Checker with Mut, Panic, Div, Alloc {
         type_depth: 0,
         expr_depth: 0,
         projection_depth: -1,
+        reborrow_depth: 0,
         complexity_budget: 0,
         const_ints: const_int_table_alloc(),
         effects: effect_table_new(),
@@ -3114,6 +3116,7 @@ pub fn checker_init_in_place(raw: *mut Checker) with Mut, Panic, Div, Alloc {
     (*raw).type_depth = 0
     (*raw).expr_depth = 0
     (*raw).projection_depth = -1
+    (*raw).reborrow_depth = 0
     (*raw).complexity_budget = 0
     (*raw).const_ints = const_int_table_alloc()
     (*raw).effects = effect_table_new()
@@ -3228,6 +3231,7 @@ fn checker_store_from_value(dst: *mut Checker, src: Checker) with Mut, Panic, Di
     (*dst).type_depth = src.type_depth
     (*dst).expr_depth = src.expr_depth
     (*dst).projection_depth = src.projection_depth
+    (*dst).reborrow_depth = src.reborrow_depth
     (*dst).complexity_budget = src.complexity_budget
     (*(*dst).const_ints).name_bufs = (*src.const_ints).name_bufs
     (*(*dst).const_ints).name_lens = (*src.const_ints).name_lens
@@ -6280,6 +6284,23 @@ fn checker_payload_view(structs: *mut StructTable, enums: *mut EnumTable, sigs: 
         return ty_ref(payload)
     }
     payload
+}
+
+// An explicit & or &! already supplies the view for its immediate
+// operand. Keep automatic views on inner projections, pattern payloads
+// and standalone reads. A shared parent never grants an exclusive view.
+// Zero is inactive; positive depth is shared and negative is exclusive.
+fn checker_reborrow_depth(op: UnaryOp, depth: i64) -> i64 {
+    if op == UnaryOp::OpRef { return depth + 1 }
+    if op == UnaryOp::OpRefMut { return 0 - (depth + 1) }
+    0
+}
+
+fn checker_projection_container(base: TypeEntry, depth: i64, reborrow: i64) -> TypeEntry with Mut, Panic, Div, Alloc {
+    if reborrow != 0 && (reborrow == depth || (reborrow == 0 - depth && base.kind == TypeKind::TyRefMut)) {
+        return call_ref_inner_or_self(base)
+    }
+    base
 }
 
 // Walk exactly the selected prefix. Invalid selectors never default to slot 0.
@@ -11742,7 +11763,10 @@ fn checker_check_binary_fields(c: *mut Checker, span: Span, left: Option<Box<Exp
 }
 
 fn checker_check_unary_fields(c: *mut Checker, span: Span, op: UnaryOp, operand: Option<Box<Expr> >) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
+    let outer_reborrow = (*c).reborrow_depth
+    (*c).reborrow_depth = checker_reborrow_depth(op, (*c).expr_depth)
     let operand_ty = checker_check_opt_expr_inplace(c, operand)
+    (*c).reborrow_depth = outer_reborrow
     let result = unary_result_type(op, operand_ty)
     if op == UnaryOp::OpDeref {
         let action = checker_deref_action((*c).structs, (*c).enums, (*c).fn_sigs, operand_ty, result, (*c).expr_depth, (*c).projection_depth)
@@ -11780,7 +11804,7 @@ fn checker_check_field_fields(c: *mut Checker, span: Span, base: Option<Box<Expr
         lookup = call_ref_inner_or_self(base_ty)
     }
     if lookup.kind == TypeKind::TyTuple {
-        let elem = checker_tuple_projection((*c).structs, (*c).enums, (*c).fn_sigs, base_ty, name)
+        let elem = checker_tuple_projection((*c).structs, (*c).enums, (*c).fn_sigs, checker_projection_container(base_ty, (*c).expr_depth, (*c).reborrow_depth), name)
         if !elem.1 { checker_report_error_at_inplace(c, span, 47, 0, 0, 0) }
         return elem.0
     }
@@ -11792,7 +11816,7 @@ fn checker_check_field_fields(c: *mut Checker, span: Span, base: Option<Box<Expr
             if field_ty.kind == TypeKind::TyError && !field_info_list_has(si.fields, name) {
                 checker_report_no_field_inplace(c, span, name, base_ty)
             }
-            return checker_payload_view((*c).structs, (*c).enums, (*c).fn_sigs, base_ty, field_ty)
+            return checker_payload_view((*c).structs, (*c).enums, (*c).fn_sigs, checker_projection_container(base_ty, (*c).expr_depth, (*c).reborrow_depth), field_ty)
         }
     }
     checker_report_no_field_inplace(c, span, name, base_ty)
@@ -15661,7 +15685,10 @@ fn checker_check_unary_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
         }
     }
     if named_borrow { (*c).suppress_linear_consume_depth = (*c).suppress_linear_consume_depth + 1 }
+    let outer_reborrow = (*c).reborrow_depth
+    (*c).reborrow_depth = checker_reborrow_depth(e.un_op, (*c).expr_depth)
     let operand_ty = checker_check_opt_expr_inplace(c, e.left)
+    (*c).reborrow_depth = outer_reborrow
     if named_borrow { (*c).suppress_linear_consume_depth = (*c).suppress_linear_consume_depth - 1 }
     if e.un_op == UnaryOp::OpRefMut {
         checker_check_assign_mutability_inplace(c, e.left, e.span)
@@ -16047,7 +16074,7 @@ fn checker_check_field_access_inplace(c: *mut Checker, e: Expr) -> TypeEntry wit
             inner_ty
         }
     } else if call_ref_inner_or_self(base_ty).kind == TypeKind::TyTuple {
-        let elem = checker_tuple_projection((*c).structs, (*c).enums, (*c).fn_sigs, base_ty, e.name)
+        let elem = checker_tuple_projection((*c).structs, (*c).enums, (*c).fn_sigs, checker_projection_container(base_ty, (*c).expr_depth, (*c).reborrow_depth), e.name)
         if !elem.1 { checker_report_error_at_inplace(c, e.span, 47, 0, 0, 0) }
         elem.0
     } else if base_ty.kind == TypeKind::TyRef || base_ty.kind == TypeKind::TyRefMut {
@@ -16083,7 +16110,7 @@ fn checker_check_field_access_inplace(c: *mut Checker, e: Expr) -> TypeEntry wit
             } else if field_exists && (*c).enforce_visibility && !checker_field_visible_inplace(c, struct_idx, e.name) {
                 checker_report_error_at_inplace(c, e.span, 259, 0, 0, 0)
             }
-            checker_payload_view((*c).structs, (*c).enums, (*c).fn_sigs, base_ty, field_ty)
+            checker_payload_view((*c).structs, (*c).enums, (*c).fn_sigs, checker_projection_container(base_ty, (*c).expr_depth, (*c).reborrow_depth), field_ty)
         } else {
             ty_error()
         }
@@ -48544,8 +48571,10 @@ impl Checker {
             }
         }
         if named_borrow { for_operand.suppress_linear_consume_depth = for_operand.suppress_linear_consume_depth + 1 }
+        for_operand.reborrow_depth = checker_reborrow_depth(e.un_op, self.expr_depth)
         let pair = for_operand.check_opt_expr(e.left)
         var c = pair.0
+        c.reborrow_depth = self.reborrow_depth
         if named_borrow { c.suppress_linear_consume_depth = c.suppress_linear_consume_depth - 1 }
         let operand_ty = pair.1
         let result = unary_result_type(e.un_op, operand_ty)
@@ -48751,7 +48780,7 @@ impl Checker {
                 (c, inner_ty)
             }
         } else if call_ref_inner_or_self(base_ty).kind == TypeKind::TyTuple {
-            let elem = checker_tuple_projection(c.structs, c.enums, c.fn_sigs, base_ty, e.name)
+            let elem = checker_tuple_projection(c.structs, c.enums, c.fn_sigs, checker_projection_container(base_ty, c.expr_depth, c.reborrow_depth), e.name)
             if !elem.1 { c = c.report_error_at(e.span, 47, 0, 0, 0) }
             (c, elem.0)
         } else if base_ty.kind == TypeKind::TyRef || base_ty.kind == TypeKind::TyRefMut {
@@ -48772,7 +48801,7 @@ impl Checker {
                             c = c.report_error_at(e.span, 259, 0, 0, 0)
                         }
                     }
-                    (c, checker_payload_view(c.structs, c.enums, c.fn_sigs, base_ty, field_ty))
+                    (c, checker_payload_view(c.structs, c.enums, c.fn_sigs, checker_projection_container(base_ty, c.expr_depth, c.reborrow_depth), field_ty))
                 } else {
                     (c, ty_error())
                 }
