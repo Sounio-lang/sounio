@@ -51106,7 +51106,7 @@ impl Lowerer {
         (lo,result)
     }
 
-    fn lower_record_read(self, path: i64, words: i64, prefix: i64, count: i64, invalid: i64) -> Lowerer with Mut, Panic, Div, IO, Alloc {
+    fn lower_record_read(self, path: i64, words: i64, prefix: i64, count: i64, invalid: i64, discover: bool) -> Lowerer with Mut, Panic, Div, IO, Alloc {
         var lo = self
         let capacity = lowerer_emit_i64_const_mut(&!lo,count*19)
         let actual = lo.emit_runtime_call1(make_name("file_size"),path)
@@ -51151,6 +51151,13 @@ impl Lowerer {
         lowerer_emit_mut(&!lo,ir_branch_true(more,inner))
         let payload = worker_binary(&!lo,index,BinaryOp::OpGe,head)
         lowerer_emit_mut(&!lo,ir_branch_true(payload,save))
+        if discover {
+            // Only the study word is existential. All other header words
+            // and the entire instruction stream must match local constants.
+            let slot = lowerer_emit_i64_const_mut(&!lo,2)
+            let is_study = worker_binary(&!lo,index,BinaryOp::OpEq,slot)
+            lowerer_emit_mut(&!lo,ir_branch_true(is_study,save))
+        }
         let local = lowerer_fresh_reg_mut(&!lo)
         lowerer_emit_mut(&!lo,ir_index_get(local,words,index))
         record_require(&!lo,val,BinaryOp::OpEq,local,invalid)
@@ -51211,8 +51218,14 @@ impl Lowerer {
             tag = shape.tag
             if tag == 0 { lo.error_count = lo.error_count+1 return (lo,0-1) }
             // The full requested ID also reaches the failure handler.
+            let discover = op == 344
             var study: i64 = 0
-            if dynamic {
+            var candidate: i64 = 0
+            if discover {
+                study = lowerer_fresh_reg_mut(&!lo)
+                let unknown = lowerer_emit_i64_const_mut(&!lo,0)
+                lowerer_emit_mut(&!lo,ir_copy(study,unknown))
+            } else if dynamic {
                 let id = lo.fo_lower_nth_arg_value(&(*e).args,0)
                 lo = id.0
                 study = id.1
@@ -51225,18 +51238,23 @@ impl Lowerer {
             var words: i64 = 0
             var prefix: i64 = 0
             if record || replay {
-                let p = lo.fo_lower_nth_arg_value(&(*e).args,2)
+                let p = lo.fo_lower_nth_arg_value(&(*e).args,if discover { 1 } else { 2 })
                 lo = p.0
                 path = p.1
-                let header = record_header(&!lo,&shape,evidence_record_family(e))
+                let header = record_header(&!lo,&shape,evidence_record_family(e,discover))
                 words = header.0
                 prefix = header.1
                 if dynamic { ev_set(&!lo,words,2,study) }
-                if dynamic && replay {
+                if dynamic && replay && !discover {
                     let zero_id = lowerer_emit_i64_const_mut(&!lo,0)
                     record_require(&!lo,study,BinaryOp::OpGt,zero_id,outside)
                 }
-                if replay { lo = lo.lower_record_read(path,words,prefix,prefix+shape.width+2,outside) }
+                if replay { lo = lo.lower_record_read(path,words,prefix,prefix+shape.width+2,outside,discover) }
+                if discover {
+                    candidate = ev_get(&!lo,words,2)
+                    let zero_id = lowerer_emit_i64_const_mut(&!lo,0)
+                    record_require(&!lo,candidate,BinaryOp::OpGt,zero_id,outside)
+                }
             }
             var i: i64 = 0
             while i < shape.width {
@@ -51260,6 +51278,8 @@ impl Lowerer {
             if replay {
                 let claimed = record_signed_input(&!lo,words,claim,outside)
                 record_require(&!lo,value,BinaryOp::OpEq,claimed,outside)
+                // No rejected record supplies an identity to a handler.
+                if discover { lowerer_emit_mut(&!lo,ir_copy(study,candidate)) }
             }
             if record {
                 let zero = lowerer_emit_i64_const_mut(&!lo,0)
