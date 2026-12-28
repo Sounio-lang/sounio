@@ -501,6 +501,20 @@ pub fn elf_builder_patch_header_ref(bin: &! Elf64Binary, shoff: i64, shnum: i64,
 //   0=NULL, 1=.text, 2=.rodata, 3=.symtab, 4=.strtab, 5=.note.gnu.property, 6=.shstrtab
 // Section table order (without rodata):
 //   0=NULL, 1=.text, 2=.symtab, 3=.strtab, 4=.note.gnu.property, 5=.shstrtab
+// The inline writer stops advancing at elf_binary_cap(). Check the
+// complete layout before emitting padding. Allow up to eight section
+// headers, a 32-byte property note, 128 bytes of section names, and
+// four alignments to eight bytes. Symbol zero is mandatory.
+pub fn elf_inline_fits(text: i64, rodata: i64, data: i64, names: i64, functions: i64) -> bool with Mut, Panic, Div {
+    let cap = elf_binary_cap()
+    if text < 0 || text > cap || rodata < 0 || rodata > cap || data < 0 || data > cap { return false }
+    if names < 0 || names > cap || functions < 0 || functions > 16384 { return false }
+    let after_rodata = align_page(4096+text)+rodata
+    let payload = if data > 0 { align_page(after_rodata)+data } else { after_rodata }
+    let tail = names+24*(functions+1)+8*64+32+128+4*7
+    payload+tail <= elf_binary_cap()
+}
+
 pub fn finalize_elf64_for_machine(
     code: CodeBuffer,
     rodata: StringTable,
@@ -516,6 +530,7 @@ pub fn finalize_elf64_for_machine(
 ) -> Elf64Binary with Mut, Panic, Div {
     var bin = elf_binary_new()
 
+    if !elf_inline_fits(code.len,rodata.len,data.len,symbols.strtab_len,fn_count) { return bin }
     let text_offset = 4096
     let rodata_offset = align_page(text_offset + code.len)
     let data_offset = if data.len > 0 { align_page(rodata_offset + rodata.len) } else { 0 }
