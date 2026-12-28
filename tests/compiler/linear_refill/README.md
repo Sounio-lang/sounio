@@ -530,9 +530,16 @@ produced a stage 1 Madaros executable with SHA-256
 The resolver used this ELF for all 166 cases on each target. All 73
 valid programs produced their expected output and all 93 invalid
 programs failed with the required diagnostics and no executable on
-each target. The kernel gate checked 55 Lean axiom reports and compared
+each target. The kernel gate checked 55 Lean axiom reports and regenerated the oracle.
+Both language gates compared
 the four reads on the same mutable slot in every oracle row. The
 closure environment gate passed all twelve native fixtures.
 
 The stage 1 results do not establish the Gen2 fixed point. The merge
 gate requires a separate Slurm receipt for the exact compiler inputs.
+
+The same hosted workflow ran the full, enum, loop, multimodule,
+self-parse and source-to-ELF checks before the artifact-only job ended.
+The [job log](https://github.com/Sounio-lang/sounio/actions/runs/52217428665/job/161475207137)
+records the final source-to-ELF pass. The kernel extraction list includes
+the shared helper `checker_explicit_loan_name` used by the receiver checks.
