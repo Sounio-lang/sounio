@@ -11759,7 +11759,7 @@ fn checker_check_unary_fields(c: *mut Checker, span: Span, op: UnaryOp, operand:
 fn checker_check_field_fields(c: *mut Checker, span: Span, base: Option<Box<Expr> >, name: Name) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
     var partial_code: i64 = -1
     if (*c).suppress_linear_consume_depth == 0 {
-        partial_code = checker_project_local((*c).structs,(*c).enums,(*c).fn_sigs,&(*c).env,&!(*c).borrows,base,name)
+        partial_code = checker_project_local((*c).structs,(*c).enums,(*c).fn_sigs,&(*c).env,&!(*c).borrows,base,name,0)
     }
     if partial_code >= 0 { (*c).suppress_linear_consume_depth = (*c).suppress_linear_consume_depth + 1 }
     let base_ty = checker_project_base_inplace(c, base)
@@ -15583,7 +15583,7 @@ fn checker_borrow_place_name(c: *mut Checker, opt: Option<Box<Expr> >) -> Name w
     // 3 KB [Name; 8] local is a known stack hazard on this spine).
     var depth: i64 = 0
     var cur = place
-    while cur.kind == ExprKind::ExprFieldAccess && depth < 8 {
+    while cur.kind == ExprKind::ExprFieldAccess {
         depth = depth + 1
         let b = expr_opt_get(cur.left)
         if b == 0 as *mut Expr { return empty_type_name() }
@@ -15644,12 +15644,18 @@ fn checker_check_unary_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
         return checker_check_slice_borrow_expr_inplace(c, e)
     }
     // A direct named borrow observes the owner; typing its place must not move it.
-    // Restrict suppression to an identifier, never arbitrary expressions with calls.
+    // Suppress only a verified local place, never a call or index expression.
     let place = expr_opt_get(e.left)
+    var field_loan: i64 = -1
     var named_borrow = false
     if place != 0 as *mut Expr {
         if e.un_op == UnaryOp::OpRef || e.un_op == UnaryOp::OpRefMut {
             named_borrow = (*place).kind == ExprKind::ExprIdent
+            if (*place).kind == ExprKind::ExprFieldAccess {
+                let mode = if e.un_op == UnaryOp::OpRef { 1 } else { 2 }
+                field_loan = checker_project_local((*c).structs,(*c).enums,(*c).fn_sigs,&(*c).env,&!(*c).borrows,(*place).left,(*place).name,mode)
+                named_borrow = field_loan >= 0
+            }
         }
     }
     if named_borrow { (*c).suppress_linear_consume_depth = (*c).suppress_linear_consume_depth + 1 }
@@ -15672,7 +15678,9 @@ fn checker_check_unary_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
         checker_report_error_at_inplace(c, e.span, 5, 0, 0, 0)
     }
     // Borrow checking for &x / &!x on a named variable.
-    if e.un_op == UnaryOp::OpRef || e.un_op == UnaryOp::OpRefMut {
+    if field_loan > 0 {
+        checker_report_error_at_inplace(c,e.span,field_loan,0,0,0)
+    } else if field_loan < 0 && (e.un_op == UnaryOp::OpRef || e.un_op == UnaryOp::OpRefMut) {
         let borrow_name = checker_borrow_place_name(c, e.left)
         if borrow_name.len > 0 {
             if e.un_op == UnaryOp::OpRefMut {
@@ -15837,7 +15845,7 @@ fn checker_check_field_access_inplace(c: *mut Checker, e: Expr) -> TypeEntry wit
     }
     var partial_code: i64 = -1
     if (*c).suppress_linear_consume_depth == 0 {
-        partial_code = checker_project_local((*c).structs,(*c).enums,(*c).fn_sigs,&(*c).env,&!(*c).borrows,e.left,e.name)
+        partial_code = checker_project_local((*c).structs,(*c).enums,(*c).fn_sigs,&(*c).env,&!(*c).borrows,e.left,e.name,0)
     }
     if partial_code >= 0 { (*c).suppress_linear_consume_depth = (*c).suppress_linear_consume_depth + 1 }
     let base_ty = checker_project_base_inplace(c, e.left)
@@ -31728,10 +31736,54 @@ fn checker_move_inside(structs: *mut StructTable, enums: *mut EnumTable, sigs: *
     (result,0)
 }
 
+// Loans reserve a path without moving it. A sibling can still move.
+// Use the same dotted name as the existing call-site release logic.
+fn checker_projection_loan(borrows: &!BorrowEnv, slot:i64, steps: Option<Box<OwnerStep>>, loan:i64) -> i64 with Mut, Panic, Div, Alloc {
+    let root = borrows.entries[slot].name
+    var place = root
+    var rest = steps
+    while true {
+        match rest {
+            Some(step) => {
+                let next = borrow_name_append_field(place,(*step).field)
+                if next.len == place.len {
+                    // Never record a truncated path. On a move the ancestor
+                    // is a conservative overlap test for existing loans.
+                    if loan != 0 { return 275 }
+                    break
+                }
+                place = next
+                rest = (*step).rest
+            }
+            None => break
+        }
+    }
+    var i: i64 = 0
+    while i < borrows.count {
+        if borrows.entries[i].state != 0 && borrow_paths_overlap(place,borrows.entries[i].name) {
+            if loan != 1 { return 38 }
+            if borrows.entries[i].state == 2 { return 37 }
+        }
+        i = i+1
+    }
+    if loan == 0 { return 0 }
+    if borrow_find_idx(borrows,place) < 0 {
+        if borrows.count >= 128 { return 275 }
+        let tracked = borrow_track_mut(borrows,place,false)
+        if tracked != 0 { return tracked }
+    }
+    if loan == 2 {
+        borrows.entries[slot].mutations = borrows.entries[slot].mutations+1
+        return borrow_try_exclusive_borrow_mut(borrows,place)
+    }
+    borrows.entries[slot].observations = borrows.entries[slot].observations+1
+    borrow_try_shared_borrow_mut(borrows,place)
+}
+
 // -1 delegates nonlocal expressions and desugared splits to the usual
 // product transfer. A nonnegative result owns the complete field walk.
 fn checker_project_local(structs: *mut StructTable, enums: *mut EnumTable, sigs: *mut FnSigTable,
-    env: &TypeEnv, borrows: &!BorrowEnv, base: Option<Box<Expr>>, field: Name) -> i64 with Mut, Panic, Div, Alloc {
+    env: &TypeEnv, borrows: &!BorrowEnv, base: Option<Box<Expr>>, field: Name, loan: i64) -> i64 with Mut, Panic, Div, Alloc {
     var cursor = base
     var steps: Option<Box<OwnerStep>> = None
     var key = field
@@ -31748,10 +31800,11 @@ fn checker_project_local(structs: *mut StructTable, enums: *mut EnumTable, sigs:
                     if ty.kind == TypeKind::TyNamed && struct_table_find(structs,ty.name) < 0 { return -1 }
                     let entry = borrows.entries[slot]
                     if entry.consumed { if entry.is_affine { return 268 } return 39 }
-                    if borrow_is_borrowed(borrows,name) { return 38 }
                     let path = Some(Box::new(OwnerStep { field: key, rest: steps }))
                     let result = checker_move_inside(structs,enums,sigs,ty,path,entry.moved)
                     if result.1 != 0 { if entry.is_affine { return 268 } return result.1 }
+                    let conflict = checker_projection_loan(borrows,slot,path,loan)
+                    if conflict != 0 || loan != 0 { return conflict }
                     if result.0 < 0 {
                         borrows.entries[slot].consumed = true
                         borrows.entries[slot].moved = 0
@@ -48392,13 +48445,19 @@ impl Checker {
             return self.check_slice_borrow_expr(e)
         }
         let place = expr_opt_get(e.left)
+        var for_operand = self
+        var field_loan: i64 = -1
         var named_borrow = false
         if place != 0 as *mut Expr {
             if e.un_op == UnaryOp::OpRef || e.un_op == UnaryOp::OpRefMut {
                 named_borrow = (*place).kind == ExprKind::ExprIdent
+                if (*place).kind == ExprKind::ExprFieldAccess {
+                    let mode = if e.un_op == UnaryOp::OpRef { 1 } else { 2 }
+                    field_loan = checker_project_local(for_operand.structs,for_operand.enums,for_operand.fn_sigs,&for_operand.env,&!for_operand.borrows,(*place).left,(*place).name,mode)
+                    named_borrow = field_loan >= 0
+                }
             }
         }
-        var for_operand = self
         if named_borrow { for_operand.suppress_linear_consume_depth = for_operand.suppress_linear_consume_depth + 1 }
         let pair = for_operand.check_opt_expr(e.left)
         var c = pair.0
@@ -48417,7 +48476,9 @@ impl Checker {
             c = c.report_error_at(e.span, 5, 0, 0, 0)
         }
         // Borrow checking: if this is &x or &!x on a named variable
-        if e.un_op == UnaryOp::OpRef || e.un_op == UnaryOp::OpRefMut {
+        if field_loan > 0 {
+            c = c.report_error_at(e.span,field_loan,0,0,0)
+        } else if field_loan < 0 && (e.un_op == UnaryOp::OpRef || e.un_op == UnaryOp::OpRefMut) {
             let borrow_name = unary_operand_name(e.left)
             if borrow_name.len > 0 {
                 if e.un_op == UnaryOp::OpRef {
@@ -48449,7 +48510,7 @@ impl Checker {
         var root = self
         var partial_code: i64 = -1
         if root.suppress_linear_consume_depth == 0 {
-            partial_code = checker_project_local(root.structs,root.enums,root.fn_sigs,&root.env,&!root.borrows,e.left,e.name)
+            partial_code = checker_project_local(root.structs,root.enums,root.fn_sigs,&root.env,&!root.borrows,e.left,e.name,0)
         }
         if partial_code >= 0 { root.suppress_linear_consume_depth = root.suppress_linear_consume_depth + 1 }
         let saved_depth = root.projection_depth
