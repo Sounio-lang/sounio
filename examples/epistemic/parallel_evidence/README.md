@@ -1,3 +1,12 @@
+<!-- docs:meta
+topic_id: repo.examples.epistemic.parallel-evidence.readme
+authority: repo_only
+audience: users
+last_validated: unvalidated
+validated_by: none
+source_of_truth: docs/governance/topic-registry.v1.json#repo.examples.epistemic.parallel-evidence.readme
+-->
+
 # Checking a measurement and joining evidence in Sounio
 
 The acquisition example in [main.sio](main.sio) uses the byte count in

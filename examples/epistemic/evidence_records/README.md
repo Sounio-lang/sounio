@@ -1,3 +1,12 @@
+<!-- docs:meta
+topic_id: repo.examples.epistemic.evidence-records.readme
+authority: repo_only
+audience: users
+last_validated: unvalidated
+validated_by: none
+source_of_truth: docs/governance/topic-registry.v1.json#repo.examples.epistemic.evidence-records.readme
+-->
+
 # Replaying built-in evidence across independent compilations
 
 [The writer](contrast_writer.sio) observes 12 and 5 for study 42.
