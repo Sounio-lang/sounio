@@ -91,6 +91,7 @@ expect "$(classify_pr scripts/ci/const_history_gate.sh)" compiler true
 expect "$(classify_pr formal/ConstHistory.lean)" compiler true
 expect "$(classify_pr formal/MutableFacts.lean)" compiler true
 expect "$(classify_pr formal/PossibleTargets.lean)" compiler true
+expect "$(classify_pr formal/LoopFacts.lean)" compiler true
 expect "$(classify_pr scripts/ci/filtration_prefix_gate.sh)" compiler true
 expect "$(classify_pr scripts/ci/filtration_prefix_gate.sh)" lean true
 expect "$(classify_pr scripts/ci/temporal_precision_gate.sh)" compiler true
