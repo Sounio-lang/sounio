@@ -16243,7 +16243,9 @@ fn checker_check_match_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
     let rewind = checker_record_exit((*c).fn_sigs, &(*c).borrows, before)
     var paths = before
     let owner = call_ref_inner_or_self(scrut_ty)
-    if owner.kind == TypeKind::TyNamed && struct_table_find((*c).structs, owner.name) >= 0 && !checker_product_covered(e.arms) {
+    let record = owner.kind == TypeKind::TyNamed && struct_table_find((*c).structs, owner.name) >= 0
+    let opaque_evidence = owner.kind == TypeKind::TyEvidenceAttempt || owner.kind == TypeKind::TyEvidenceFailure
+    if (record || opaque_evidence) && !checker_product_covered(e.arms) {
         // The implicit miss edge preserves every live outer obligation.
         paths = rewind
         if checker_is_strict_linear_type_inplace(c,scrut_ty) {
@@ -32032,6 +32034,9 @@ fn checker_check_match_arm_inplace(c: *mut Checker, arm: MatchArm, scrut_ty: Typ
     checker_push_const_scope_inplace(c)
     if arm.pattern.kind == PatternKind::PatBinding && checker_pattern_names_global_const_inplace(c, arm.pattern.name) {
         // #2377: value pattern -- binds nothing; the arm compares against the constant.
+        if checker_is_linear_type_inplace(c,scrut_ty) {
+            checker_report_error_at_inplace(c,arm.span,478,0,0,0)
+        }
     } else {
         checker_bind_pattern_inplace(c, arm.pattern, scrut_ty)
     }
@@ -32300,6 +32305,17 @@ fn checker_bind_user_variant_struct_pattern_inplace(c: *mut Checker, pat: Patter
 }
 
 fn checker_bind_pattern_inplace(c: *mut Checker, pat: Pattern, scrut_ty: TypeEntry) with Mut, Panic, Div, Alloc, IO {
+    // The representation of an attempt or its failure is opaque.
+    // Binding it transfers the obligation. Testing its bits cannot do so.
+    let subject = call_ref_inner_or_self(scrut_ty)
+    if pat.kind != PatternKind::PatBinding && pat.kind != PatternKind::PatWildcard {
+        let opaque_evidence = subject.kind == TypeKind::TyEvidenceAttempt || subject.kind == TypeKind::TyEvidenceFailure
+        let product = subject.kind == TypeKind::TyNamed && struct_table_find((*c).structs,subject.name) >= 0
+        if opaque_evidence || (product && checker_is_linear_type_inplace(c,subject) && pat.kind != PatternKind::PatStruct) {
+            checker_report_error_at_inplace(c,pat.span,478,0,0,0)
+            return
+        }
+    }
     if pat.kind == PatternKind::PatWildcard && checker_is_strict_linear_type_inplace(c, scrut_ty) {
         checker_report_unconsumed_count_inplace(c, 1)
     } else if pat.kind == PatternKind::PatBinding {
@@ -32790,6 +32806,9 @@ fn checker_check_let_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with Mu
     if checker_name_is_destructure_temp(s.name) {
         match s.target {
             Some(marker) => {
+                if (*marker).kind == ExprKind::ExprIntLit && init_ty.kind != TypeKind::TyTuple && checker_is_linear_type_inplace(c,init_ty) {
+                    checker_report_error_at_inplace(c,s.span,478,0,0,0)
+                }
                 if (*marker).kind == ExprKind::ExprIdent {
                     let actual = call_ref_inner_or_self(init_ty)
                     if actual.kind != TypeKind::TyNamed || !name_eq(actual.name, (*marker).name) {
@@ -38410,8 +38429,8 @@ fn print_error_message(code: i64) with IO, Mut, Panic, Div {
     if code == 466 { print("invalid evidence family, study, metric or projection") return }
     if code == 467 { print("checked evidence requires Panic") return }
     if code == 468 { print("invalid checked evidence shape or input type") return }
-    if code == 477 { print("linear struct match needs complete coverage of its owners, add an unguarded fallback") return }
-    if code == 478 { print("invalid struct pattern field, name or literal type") return }
+    if code == 477 { print("linear match needs complete coverage of its owners, add an unguarded fallback") return }
+    if code == 478 { print("invalid pattern for this owner, field or literal type") return }
     if code == 476 { print("invalid filtration transition, escaped handle or unconsumed prefix") return }
     if code == 475 { print("invalid test martingale: require Epistemic, null in 1..999 and three stakes in 0..1000") return }
     if code == 422 { print("@persistent requires &![i64; N] with literal N in 1..16"); return }
