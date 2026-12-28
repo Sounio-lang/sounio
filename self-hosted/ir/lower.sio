@@ -53670,6 +53670,26 @@ impl Lowerer {
         (lo, res)
     }
 
+    // Scalar and inferred Option locals can lack a named structure layout.
+    // Use the same bare constructor rule as lower_match_arm_ref. Qualified
+    // variants may belong to a user enum and retain their own representation.
+    fn match_has_option_tag(self, arms: &Option<Box<MatchArmList>>) -> bool with Mut, Panic, Div, Alloc, IO {
+        var current = arms
+        while true {
+            match *current {
+                Some(list) => {
+                    if (*list).head.pattern.kind == PatternKind::PatEnum && (*list).head.pattern.path.seg_count == 1 {
+                        let tag = ir_path_last_name((*list).head.pattern.path)
+                        if ir_name_is_some(tag) || ir_name_is_none(tag) { return true }
+                    }
+                    current = &(*list).tail
+                }
+                None => return false,
+            }
+        }
+        false
+    }
+
     fn lower_match_expr_ref(self, e: &Expr) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
         // An explicit borrow of a local Option introduces a temporary
         // address. Read the original slot directly for this match. Keep
@@ -53679,7 +53699,7 @@ impl Lowerer {
                 if (*se).kind == ExprKind::ExprUnary && ((*se).un_op == UnaryOp::OpRef || (*se).un_op == UnaryOp::OpRefMut) {
                     match (*se).left {
                         Some(slot_expr) => {
-                            if (*slot_expr).kind == ExprKind::ExprIdent && ir_name_eq_lit(self.lookup_local_struct_type((*slot_expr).name), "Option") {
+                            if (*slot_expr).kind == ExprKind::ExprIdent && (ir_name_eq_lit(self.lookup_local_struct_type((*slot_expr).name), "Option") || self.match_has_option_tag(&(*e).arms)) {
                                 return self.lower_match_subject_ref(e, &(*se).left)
                             }
                         }
@@ -53751,7 +53771,7 @@ impl Lowerer {
         if scrut_is_ref {
             match *subject {
                 Some(se) => {
-                    if ir_name_eq_lit(lo.lookup_local_struct_type((*se).name), "Option") {
+                    if ir_name_eq_lit(lo.lookup_local_struct_type((*se).name), "Option") || lo.match_has_option_tag(&(*e).arms) {
                         let loaded = lo.fresh_reg()
                         lo = loaded.0
                         lo = lo.emit(ir_unaryop(loaded.1, UnaryOp::OpDeref, scrut))
