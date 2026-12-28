@@ -10353,8 +10353,12 @@ fn record_header(lo: &! Lowerer, shape: &EvidenceShape, name: Name, sample: bool
 // model and observation values. A packed path is required by both Linux ABIs.
 fn acquisition_path(lo: &! Lowerer, buf: i64, device_word: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
     let path = lowerer_fresh_reg_mut(lo)
-    lowerer_emit_mut(lo,ir_alloc_array(path,56,7))
-    // acq-<19 digits>-<19 digits>.used followed by NUL (49 bytes, rounded to 7 words)
+    // AArch64 arrays are addresses. On x86 the array is a managed
+    // handle, so materialize the C string through str_from_bytes below.
+    let packed_path = LOWER_ARM64_LINUX
+    if packed_path { lowerer_emit_mut(lo,ir_alloc_array(path,56,7)) }
+    else { lowerer_emit_mut(lo,ir_alloc_array(path,49*8,49)) }
+    // acq-<19 digits>-<19 digits>.used followed by NUL (49 bytes).
     var k: i64 = 0
     while k < 11 {
         let pos = if k < 4 { k } else if k == 4 { 23 } else { k+38 }
@@ -10362,7 +10366,7 @@ fn acquisition_path(lo: &! Lowerer, buf: i64, device_word: i64) -> i64 with Mut,
         let index = lowerer_emit_i64_const_mut(lo,pos)
         let value = lowerer_emit_i64_const_mut(lo,byte)
         var put = ir_index_set(path,index,value)
-        put.label_id = 3
+        if packed_path { put.label_id = 3 }
         lowerer_emit_mut(lo,put)
         k = k+1
     }
@@ -10382,14 +10386,21 @@ fn acquisition_path(lo: &! Lowerer, buf: i64, device_word: i64) -> i64 with Mut,
         let output = worker_binary(lo,dest,BinaryOp::OpAdd,offset)
         lowerer_emit_mut(lo,ir_index_get(digit,buf,input))
         var store = ir_index_set(path,output,digit)
-        store.label_id = 3
+        if packed_path { store.label_id = 3 }
         lowerer_emit_mut(lo,store)
         lowerer_emit_mut(lo,ir_binop(offset,offset,BinaryOp::OpAdd,one))
         let more_digits = worker_binary(lo,offset,BinaryOp::OpLt,width)
         lowerer_emit_mut(lo,ir_branch_true(more_digits,again))
         field = field+1
     }
-    path
+    if packed_path { return path }
+    let len = lowerer_emit_i64_const_mut(lo,48)
+    let args = ir_reg_list_cons(path,Some(Box::new(ir_reg_list_single(len))))
+    let name = make_name("str_from_bytes")
+    let id = lowerer_find_or_add_fn_id_mut(lo,name)
+    let dst = lowerer_fresh_reg_mut(lo)
+    lowerer_emit_mut(lo,ir_call(dst,id,name,Some(Box::new(args)),2))
+    dst
 }
 
 fn record_write(lo: &! Lowerer, path: i64, words: i64, count: i64, failed: i64, device_word: i64) with Mut, Panic, Div, IO, Alloc {
