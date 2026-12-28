@@ -29910,6 +29910,7 @@ fn checker_model_recovery(c: *mut Checker, e: &Expr, op: i64) -> TypeEntry with 
                         result = ty_i64()
                     } else if cap.kind != TypeKind::TyEvidenceAttempt { break }
                     tag = cap.array_size
+                    if op == 333 && tag >= 256 { break }
                 } else {
                     if (*a).head.kind != ExprKind::ExprIdent { break }
                     let n = (*a).head.name
@@ -29919,12 +29920,22 @@ fn checker_model_recovery(c: *mut Checker, e: &Expr, op: i64) -> TypeEntry with 
                     if i == 1 { result = sig.return_type }
                     if !types_compatible(result,sig.return_type) { break }
                     match sig.type_params { Some(_) => break, None => {} }
-                    match sig.params {
+                    var params = sig.params
+                    if op == 333 {
+                        match params {
+                            Some(first) => {
+                                if (*first).head.ty.kind != TypeKind::TyI64 { break }
+                                params = (*first).tail
+                            }
+                            None => break
+                        }
+                    }
+                    match params {
                         Some(p) => {
                             match (*p).tail { Some(_) => break, None => {} }
                             var expected = TypeKind::TyFiniteWitness
                             if op == 311 { expected = TypeKind::TyEvidenceAttempt }
-                            if op == 309 && i == 2 { expected = TypeKind::TyEvidenceFailure }
+                            if (op == 309 || op == 333) && i == 2 { expected = TypeKind::TyEvidenceFailure }
                             if op == 312 && i == 2 { expected = TypeKind::TyDomainFailure }
                             if op == 312 && i == 3 { expected = TypeKind::TyPremiseFailure }
                             if (*p).head.ty.kind != expected || (*p).head.ty.array_size != tag { break }
@@ -29964,23 +29975,27 @@ fn checker_evidence_annotation(c: *mut Checker, base: Name, args: Option<Box<Typ
                     if spec_metric_name(k).len == 0 { break }
                 } else if pos == last {
                     match (*a).tail { Some(_) => break, None => {} }
-                    if name.len < 2 || name.len > 8 || name.buf[0] != 83 || name.buf[1] == 48 { break }
-                    var study_id: i64 = 0
-                    var i: i64 = 1
-                    while i < name.len {
-                        let digit = (name.buf[i as usize] as i64)-48
-                        if digit < 0 || digit > 9 { break }
-                        study_id = study_id*10+digit
-                        i = i+1
+                    var tag = k
+                    if !name_eq_lit(name,"RuntimeStudy") {
+                        var study_id: i64 = 0
+                        if name.len < 2 || name.len > 8 || name.buf[0] != 83 || name.buf[1] == 48 { break }
+                        var i: i64 = 1
+                        while i < name.len {
+                            let digit = (name.buf[i as usize] as i64)-48
+                            if digit < 0 || digit > 9 { break }
+                            study_id = study_id*10+digit
+                            i = i+1
+                        }
+                        if i != name.len || study_id == 0 { break }
+                        tag = evidence_tag(study_id,k)
                     }
-                    if i != name.len || study_id == 0 { break }
                     var kind = TypeKind::TyFiniteWitness
                     if name_eq_lit(base,"DomainFailure") { kind = TypeKind::TyDomainFailure }
                     if name_eq_lit(base,"PremiseFailure") { kind = TypeKind::TyPremiseFailure }
                     if name_eq_lit(base,"EvidenceAttempt") { kind = TypeKind::TyEvidenceAttempt }
                     if name_eq_lit(base,"EvidenceFailure") { kind = TypeKind::TyEvidenceFailure }
                     if payload { kind = TypeKind::TyEvidencePayload }
-                    return ty_evidence_packet(kind,evidence_tag(study_id,k))
+                    return ty_evidence_packet(kind,tag)
                 } else if pos == 1 {
                     if !name_eq(name,spec_metric_name(k)) { break }
                 } else if evidence_flag(k) {
@@ -30005,23 +30020,24 @@ fn checker_evidence_call(c: *mut Checker, e: &Expr, op: i64) -> TypeEntry with M
         return ty_error()
     }
     if op >= 313 && op <= 316 { return checker_parallel_evidence(c,e,op != 314,op) }
-    if op >= 309 && op <= 312 { return checker_model_recovery(c,e,op) }
-    let record = op == 318 || op == 319
-    if op == 307 || op == 308 || record {
+    if (op >= 309 && op <= 312) || op == 333 { return checker_model_recovery(c,e,op) }
+    let dynamic = evidence_runtime_study(op)
+    let record = evidence_writes_record(op) || evidence_reads_record(op)
+    if op == 307 || op == 308 || record || dynamic {
         if op == 307 || op == 318 { checker_require_effect_mut(c,(*e).span,3,467) }
         if record {
             let required: [i64; 8] = [0; 8]
-            let name = if op == 318 { make_name("record_evidence") } else { make_name("replay_evidence") }
+            let name = if op == 341 { make_name("try_record_study") } else if op == 342 { make_name("replay_study") } else if op == 318 { make_name("record_evidence") } else { make_name("replay_evidence") }
             checker_check_callee_effects_named_inplace(c,(*e).span,required,1,name)
         }
         let shape = evidence_call_shape(e,op)
-        let arity = if op == 319 { 3 } else if record { shape.width+3 } else { shape.width+2 }
+        let arity = if evidence_reads_record(op) { 3 } else if record { shape.width+3 } else { shape.width+2 }
         var cur = (*e).args
         var i: i64 = 0
         while shape.tag > 0 && i < arity {
             match cur {
                 Some(a) => {
-                    if i >= 2 {
+                    if i >= 2 || (dynamic && i == 0) {
                         let input = checker_check_expr_inplace(c,(*a).head)
                         if record && i == 2 {
                             if input.kind != TypeKind::TyString { break }
@@ -30034,7 +30050,7 @@ fn checker_evidence_call(c: *mut Checker, e: &Expr, op: i64) -> TypeEntry with M
             }
         }
         if shape.tag > 0 && i == arity {
-            let kind = if op == 308 || op == 319 { TypeKind::TyEvidenceAttempt } else { TypeKind::TyFiniteWitness }
+            let kind = if op == 308 || op == 319 || dynamic { TypeKind::TyEvidenceAttempt } else { TypeKind::TyFiniteWitness }
             return ty_evidence_packet(kind,shape.tag)
         }
         checker_report_error_at_inplace(c,(*e).span,468,0,0,0)
@@ -30049,8 +30065,12 @@ fn checker_evidence_call(c: *mut Checker, e: &Expr, op: i64) -> TypeEntry with M
                         if op == 299 && t.kind == TypeKind::TyFiniteWitness {
                             return ty_evidence_packet(TypeKind::TyEvidencePayload,t.array_size)
                         }
+                        if op == 332 && t.array_size > 0 && t.array_size < 256 &&
+                           (t.kind == TypeKind::TyFiniteWitness || t.kind == TypeKind::TyEvidencePayload) {
+                            return ty_i64()
+                        }
                         if t.kind == TypeKind::TyEvidencePayload {
-                            if op == 295 || op == 296 { return ty_i64() }
+                            if (op == 295 || op == 296) && t.array_size >= 256 { return ty_i64() }
                             let flag = evidence_flag(t.array_size%256)
                             if op == 300 && !flag { return ty_i64() }
                             if op == 301 && flag { return ty_bool() }
