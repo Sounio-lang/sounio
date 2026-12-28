@@ -119,8 +119,8 @@ done <"$tmp/matrix"
     sed -n '/^pub struct Name {/,/^}/p; /^pub fn name_eq(/,/^}/p' self-hosted/parser/ast.sio
     sed -n '/^pub enum AssignOp {/,/^}/p; /^pub enum BinaryOp {/,/^}/p' self-hosted/parser/ast.sio
     sed -n '/^pub struct ScopeMark {/,/^}/p' self-hosted/check/borrow.sio
-    sed -n '/^pub struct ConstIntBinding {/,/^}/p; /^pub struct ConstIntTable {/,/^}/p; /^pub fn const_int_table_alloc(/,/^}/p' self-hosted/check/defs.sio
-    for fn in checker_{push_const_mark,pop_const_mark,const_link,const_origin,const_at,const_fact,const_edge,const_escapes,const_target,const_write,const_int_op_fits,const_update,const_append,const_record,const_assign,const_finish_block,const_resolve,const_snapshot,const_rewind,const_merge_changes,const_merge_if};do
+    sed -n '/^pub struct ConstTarget {/,/^}/p; /^pub struct ConstIntBinding {/,/^}/p; /^pub struct ConstIntTable {/,/^}/p; /^pub fn const_int_table_alloc(/,/^}/p' self-hosted/check/defs.sio
+    for fn in checker_{push_const_mark,pop_const_mark,const_link,const_origin,const_at,const_fact,const_add,const_union,const_live,const_join_targets,const_edges,const_escapes,const_target,const_write,const_int_op_fits,const_result,const_version,const_agreement,const_weak,const_step,const_forget_chain,const_update,const_append,const_record,const_assign,const_finish_block,const_resolve,const_snapshot,const_rewind,const_merge_changes,const_merge_if};do
         sed -n -E "/^(pub )?fn $fn\\(/,/^}/p" self-hosted/check/check.sio
     done
     cat <<'SIO'
@@ -198,6 +198,21 @@ fn main() -> i64 with IO, Alloc, Mut, Panic, Div {
     if checker_const_escapes(t,inner,inner) { return 20 }
     checker_pop_const_mark(t)
     checker_pop_const_mark(t)
+    let a = checker_const_add(None, dest)
+    checker_const_record(t,name,1,4)
+    let b = checker_const_add(None, checker_const_origin(t,name))
+    let both = checker_const_join_targets(a,b)
+    let partial = checker_const_join_targets(a,None)
+    checker_const_write(t,dest,1,4)
+    if checker_const_agreement(t,partial,-1).0 != 0 { return 21 }
+    if checker_const_agreement(t,checker_const_union(a,a),-1).1 != 4 { return 22 }
+    if checker_const_agreement(t,checker_const_live(both,dest+1),-1).0 != 0 { return 23 }
+    checker_const_weak(t,dest,77,AssignOp::AssignEq,true,1,0)
+    if checker_const_fact(t,dest).0 { return 24 }
+    if checker_const_agreement(t,a,77).0 != 1 { return 25 }
+    if checker_const_agreement(t,a,78).0 != 0 { return 26 }
+    checker_const_write(t,dest,1,5)
+    if checker_const_agreement(t,a,77).1 != 5 { return 27 }
     print_int(42)
     0
 }
@@ -305,4 +320,104 @@ mutation 5 'var other:i64 = 6 var r = &!den
     if den == 5 { r = &!other } else { r = &!other }' E038 'other'
 echo MUTABLE_CHAINS_OK
 echo MUTABLE_FACTS_OK
+lean4 -o "$tmp/PossibleTargets.olean" formal/PossibleTargets.lean | tee "$tmp/axioms"
+[[ $(grep -c "^'PossibleTargets\." "$tmp/axioms") == 6 ]]
+if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/axioms";then exit 1;fi
+printf 'import PossibleTargets\n#eval PossibleTargets.rows\n' >"$tmp/alternatives.lean"
+lean4 "$tmp/alternatives.lean" >"$tmp/alternatives"
+[[ $(wc -l <"$tmp/alternatives") == 16 ]]
+alternative() {
+    echo "flag=$flag x=$x y=$y value=$v body=$1 result=$2"
+    cat >"$src" <<SIO
+fn put(dst:&!i64) with Mut { *dst = 3 }
+fn choose(flag:bool) -> i64 with IO, Mut, Div, Panic {
+    var x:i64 = $x
+    var y:i64 = $y
+    var r = &!x
+    let q = &!y
+    if flag { r = q }
+    $1
+}
+fn main() -> i64 with IO, Mut, Div, Panic {
+    print_int(choose($flag))
+    0
+}
+SIO
+    check "$2"
+}
+while read -r flag x y v a b result;do
+    alternative "*r = $v
+    x * 10 + y" "$((a*10+b))"
+    alternative "*r = $v
+    12 / *r" "$result"
+done <"$tmp/alternatives"
+flag=true
+x=0
+y=0
+v=3
+alternative 'x = 0 y = 0
+    *r = 3
+    12 / y' 4
+alternative 'x = 0 y = 0
+    put(r)
+    12 / y' 4
+alternative 'let alias = r
+    *alias = 0
+    12 / *alias' E056
+alternative '*r = 3
+    *r -= 3
+    12 / *r' E056
+alternative '*r = 0
+    y = 3
+    12 / *r' 4
+alternative '*r = 0
+    put(r)
+    12 / *r' 4
+alternative 'var z:i64 = 0
+    *r = 3
+    12 / z' E056
+flag=true
+x=3
+y=6
+v=0
+alternative 'var z:i64 = 9
+    if x == 3 { r = &!z }
+    *r = 0
+    12 / *r' E056
+alternative 'var z:i64 = 9
+    if x == 3 { r = &!z }
+    z = 0
+    *r = 3
+    12 / z' 4
+alternative 'let rr = &!r
+    y = 0
+    **rr = 3
+    12 / y' 4
+alternative 'let rr = &!r
+    x = 0
+    y = 0
+    **rr = 0
+    12 / **rr' E056
+alternative 'x = 0
+    y = 0
+    12 / *r' E056
+alternative 'var z:i64 = 3
+    *r = 0
+    r = &!z
+    12 / *r' 4
+alternative 'var z:i64 = 9
+    let inner = { var t:i64 = 0 var s = &!t
+        if flag { s = &!z }
+        r = s
+        1 }
+    inner' E091
+alternative 'let inner = { let x:i64 = 0
+        *r = 3
+        12 / x }
+    inner' E056
+alternative 'let inner = { let y:i64 = 0
+        *r = 3
+        y }
+    12 / y' 4
+echo POSSIBLE_TARGETS_OK
 echo CONST_HISTORY_OK

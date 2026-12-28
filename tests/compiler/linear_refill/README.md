@@ -963,9 +963,56 @@ A named chain such as `**rr` follows one declaration link per dereference.
 Reassigning `r = &!second` or copying a named reference records the new
 destination. A sequential block can retain a target outside the block.
 A join keeps a definitive link only when the continuing paths agree.
-If the paths disagree, the checker loses that precise destination.
+If the paths disagree, the checker keeps the union of possible targets.
 For a named reference with a known destination, E091 rejects a change
 that would let the reference survive the destination's scope. This also
 covers a reference copied from a local that points into that scope.
 A temporary reference to a longer-lived local may still be copied out.
 The scope proof assumes that every active scope contributes its mark.
+
+### References with several possible targets
+
+```sio
+fn divide(flag:bool) -> i64 with Mut, Div, Panic {
+    var x:i64 = 3
+    var y:i64 = 6
+    var r = &!x
+    let q = &!y
+    if flag { r = q }
+    *r = 0
+    12 / *r
+}
+```
+
+The final division receives E056. Only one variable is written at runtime.
+The checker can prove that the next read through the same reference
+returns zero. It cannot conclude that both x and y are zero.
+
+The checker unions the possible declaration positions of continuing
+branches. A missing target on one path adds an unresolved alternative,
+preventing an unjustified single-target update. Every level of a named
+dereference follows the union of its possible destinations. For one
+definite destination, an assignment replaces the old fact. For several
+destinations, each scalar retains only information shared by its old
+and possibly written values. A read through the same named reference
+can also use the conditional value attached to its current binding
+version. Overwriting the scalar or replacing the reference prevents a
+stale conditional value from being used. Passing a reference to opaque
+code invalidates facts reachable through the possible targets. An
+assignment that may retain a shorter-lived local receives E091.
+
+The two commands in the integer refinement section now run 189 cases
+per target. The 48 new cases include 16 rows from
+`formal/PossibleTargets.lean`, each checked with two programs, plus 16
+controls for calls, alias copies, arithmetic, lifetime, nested references,
+three-way choices and shadowing. The six theorems cover weak updates,
+reads through the selected reference, separation, membership and unknown
+alternatives. They assume a correct set of live declaration positions.
+Production helper probes check the selected-value stamp and invalidation.
+
+The checker may lose conditional precision after scope replay or copying
+a reference. Multiple dereferences can use agreement across scalar facts,
+while conditional values are specific to a directly named reference.
+The linked sets have no fixed target count. Union uses linear membership
+tests and can take quadratic time. The analysis does not compute a full
+loop fixed point or resolve arbitrary fields, indices or opaque return values.
