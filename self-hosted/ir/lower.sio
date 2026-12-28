@@ -15018,6 +15018,8 @@ fn lower_unpack_result_kind(packed: i64, ok: bool) -> i64 with Div {
 }
 
 fn lower_result_arm_descriptor(ty: &TypeExpr) -> i64 with Mut, Panic, Div {
+    // Function values occupy one word in the payload cell.
+    if (*ty).kind == TypeExprKind::TypeFn { return 1 }
     let scalar = lower_result_scalar_kind(ty)
     if scalar != 0 { return scalar }
     if (*ty).kind != TypeExprKind::TypeNamed { return 0 }
@@ -25069,6 +25071,37 @@ impl Lowerer {
 
     // #2787: Option payload kind of a match scrutinee, when the lowerer can name it:
     // a local or parameter declared `Option<T>` (or copied from one). 0 otherwise.
+    // Direct constructors have no annotated Result local to consult.
+    // Describe only the arm constructed here. The opposite arm stays
+    // unknown even if its pattern is syntactically unreachable.
+    fn direct_result_callable_kind(self, subject: &Option<Box<Expr>>) -> i64 with Mut, Panic, Div, Alloc {
+        match *subject {
+            Some(e) => {
+                if (*e).kind != ExprKind::ExprCall { return 0 }
+                match (*e).left {
+                    Some(callee) => {
+                        if (*callee).kind != ExprKind::ExprIdent { return 0 }
+                        let ok = ir_name_eq_lit((*callee).name,"Ok")
+                        if !ok && !ir_name_eq_lit((*callee).name,"Err") { return 0 }
+                        match (*e).args {
+                            Some(arg) => {
+                                let value = &(*arg).head
+                                if self.proven_forward_choice(value) || self.callable_shape_ref(value).calls > 0 {
+                                    if ok { return lower_pack_result_kinds(1,0) }
+                                    return lower_pack_result_kinds(0,1)
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+        0
+    }
+
     fn opt_expr_option_payload_kind_ref(self, e_opt: &Option<Box<Expr>>) -> i64 with Mut, Panic, Div, Alloc {
         match *e_opt {
             Some(e) => {
@@ -44808,7 +44841,13 @@ impl Lowerer {
                 if ok_result { lowerer_emit_mut(&!lo, ir_branch_true(tag, skip)) }
                 else { lowerer_emit_mut(&!lo, ir_branch_false(tag, skip)) }
                 let kind = lower_resolve_result_kind(opk, ok_result, &(*lo.struct_layouts))
-                if kind == 0 {
+                // A wildcard reads only the tag. Keep the layout requirement
+                // for every pattern that actually projects the payload.
+                let ignored = match pat.sub_patterns {
+                    Some(one) => (*one).head.kind == PatternKind::PatWildcard,
+                    None => false,
+                }
+                if kind == 0 && !ignored {
                     return lo.lower_pe_refused("a Result pattern without a known scalar or structure layout")
                 }
                 lo = lo.lower_option_payload_pattern(scrut, &pat.sub_patterns, skip, kind, -1)
@@ -55112,7 +55151,8 @@ impl Lowerer {
         let pair_end = lo.fresh_label()
         lo = pair_end.0
         let l_end = pair_end.1
-        let scrut_opk = lo.opt_expr_option_payload_kind_ref(subject)
+        var scrut_opk = lo.opt_expr_option_payload_kind_ref(subject)
+        if scrut_opk == 0 { scrut_opk = lo.direct_result_callable_kind(subject) }
         let scrut_tuple_float_mask = match *subject {
             Some(se) => lo.expr_result_tuple_float_mask_ref(&(*se)),
             None => 0,
