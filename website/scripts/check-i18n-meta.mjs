@@ -33,6 +33,7 @@ import { readdir, readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { chdir } from 'node:process';
 import { fileURLToPath } from 'node:url';
+import { parse } from 'parse5';
 
 const website = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 chdir(website);
@@ -116,19 +117,43 @@ function descriptionOf(html) {
   return quoted ? decode(quoted[1]) : '';
 }
 
+function findFirst(node, name) {
+  if (!node || typeof node !== 'object') return null;
+  if (node.nodeName === name) return node;
+  for (const child of node.childNodes || []) {
+    const found = findFirst(child, name);
+    if (found) return found;
+  }
+  if (node.content) return findFirst(node.content, name);
+  return null;
+}
+
+function textOf(node) {
+  if (!node || typeof node !== 'object') return '';
+  if (node.nodeName === '#text') return node.value;
+  if (node.nodeName === 'script' || node.nodeName === 'style') return '';
+  return (node.childNodes || []).map(textOf).join('');
+}
+
 function h1Of(html) {
-  const match = html.match(/<h1\b[^>]*>([\s\S]*?)<\/h1>/i);
-  if (!match) return '';
-  return decode(match[1].replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim());
+  const h1 = findFirst(parse(html), 'h1');
+  return h1 ? textOf(h1).replace(/\s+/g, ' ').trim() : '';
 }
 
 /** DocsLayout prints the frontmatter description, or an explicit lede, under the H1. */
 function ledeOf(html) {
-  const h1 = html.search(/<h1\b/i);
-  if (h1 < 0) return '';
-  const match = html.slice(h1).match(/<\/h1>\s*<p\b[^>]*>([\s\S]*?)<\/p>/i);
-  if (!match) return '';
-  return decode(match[1].replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim());
+  const h1 = findFirst(parse(html), 'h1');
+  if (!h1?.parentNode?.childNodes) return '';
+  const siblings = h1.parentNode.childNodes;
+  const index = siblings.indexOf(h1);
+  for (let i = index + 1; i < siblings.length; i += 1) {
+    const node = siblings[i];
+    if (node.nodeName === '#comment') continue;
+    if (node.nodeName === '#text' && !node.value.trim()) continue;
+    if (node.nodeName === 'p') return textOf(node).replace(/\s+/g, ' ').trim();
+    return '';
+  }
+  return '';
 }
 
 function titleStem(title) {
