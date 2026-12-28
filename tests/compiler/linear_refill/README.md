@@ -891,8 +891,8 @@ An arm typed as never contributes no continuation. Two continuing arms
 retain a known integer only when both agree. A missing else uses the
 entry state. A loop body or match arm can invalidate a prior constant
 when its writes disagree with the incoming fact. Such a disagreement
-produces an unknown integer. This is conservative, with no fixed-point
-reasoning about iteration counts, aliases or values on every match path.
+produces an unknown integer. The loop analysis below also accounts for writes from earlier iterations.
+It does not infer iteration counts or values on every match path.
 An unknown fact is insufficient to claim a statically proven violation.
 
 Run both gates with the same compiler and Lean setup as above.
@@ -1000,7 +1000,7 @@ stale conditional value from being used. Passing a reference to opaque
 code invalidates facts reachable through the possible targets. An
 assignment that may retain a shorter-lived local receives E091.
 
-The two commands in the integer refinement section run 263 cases
+The two commands in the integer refinement section run 346 cases
 per target. The initial 48 possible-target cases include 16 rows from
 `formal/PossibleTargets.lean`, each checked with two programs, plus 16
 controls for calls, alias copies, arithmetic, lifetime, nested references,
@@ -1034,5 +1034,55 @@ their actual targets and model the counter as unbounded. They do not
 prove the whole checker or its machine arithmetic.
 
 The linked sets have no fixed target count. Union uses linear membership
-tests and can take quadratic time. The analysis does not compute a full
-loop fixed point or resolve arbitrary fields, indices or opaque return values.
+tests and can take quadratic time. The analysis does not resolve arbitrary
+fields, indices or opaque return values.
+
+### Integer facts at loop entry
+
+```sio
+var d:i64 = 0
+let r = &!d
+var i:i64 = 0
+while i < 2 {
+    if i > 0 { print_int(12 / *r) }
+    *r = 3
+    i += 1
+}
+```
+
+This prints 4. The initial zero cannot justify E056 in the second
+iteration. Replacing the assignment with `*r = 0` keeps zero invariant.
+
+Before checking a `while`, `loop` or `for` body, the checker scans the
+body for writes, including the repeated guard for `while`. The iterator
+expression is checked once. The iteration variable shadows any outer
+constant with the same name. A temporary scope models local bindings and
+replays changes to outer declarations. The scan leaves the type, borrow,
+linear obligation and diagnostic machinery to the ordinary checker.
+
+A conflicting integer write drops the incoming fact. A matching literal
+assignment can retain it. Reference assignment adds possible destinations
+and retires the previous identity. Passing a named mutable reference to
+a call can invalidate reachable facts. A new edge may expose an earlier
+store on a subsequent iteration, so the scan repeats until no outer row
+is added. For this abstraction, destinations only grow within a finite
+set of outer declarations plus the unresolved marker, known facts can
+only disappear, and each old identity is retired at most once. Local
+declaration rows are popped before the convergence test.
+
+This is a fixed point over possible writes, without path conditions or
+trip counts. It can lose precision even when a branch is unreachable,
+a borrow is read-only in practice, or a compound update preserves the
+value. Unknown denominators retain the runtime check. The analysis is
+limited to the named places and dereferences described above. It does
+not prove alias coverage for arbitrary aggregate projections or calls.
+
+`formal/LoopFacts.lean` proves six results about entry, stores, stability,
+iteration invariants, conditional literal writes and transitive closure
+of copy edges. The last theorem assumes closure of the computed relation.
+These results do not prove that the AST walk finds every effect. The
+gate runs 36 Lean rows with direct and indirect writes, eight dedicated
+controls and three generated chains of 1, 4 and 9 copies. The chain
+writes before copying, forcing information to travel across iterations.
+Run `bash scripts/ci/const_history_gate.sh --native` and
+`bash scripts/ci/const_history_gate.sh --arm64` with the rebuilt compiler.

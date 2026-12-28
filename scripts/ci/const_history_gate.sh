@@ -490,4 +490,114 @@ alternative 'var rr = &!r
     ***rrr = 0
     12 / ***rrr' E056
 echo POSSIBLE_TARGETS_OK
+lean4 -o "$tmp/LoopFacts.olean" formal/LoopFacts.lean | tee "$tmp/axioms"
+[[ $(grep -c "^'LoopFacts\." "$tmp/axioms") == 6 ]]
+if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/axioms";then exit 1;fi
+printf 'import LoopFacts\n#eval LoopFacts.rows\n' >"$tmp/loop.lean"
+lean4 "$tmp/loop.lean" >"$tmp/loop"
+[[ $(wc -l <"$tmp/loop") == 36 ]]
+loop_case() {
+    echo "loop initial=$initial body=$1 result=$2"
+    cat >"$src" <<SIO
+fn put(dst:&!i64) with Mut { *dst = 3 }
+fn main() -> i64 with IO, Mut, Div, Panic {
+    var d:i64 = $initial
+    var i:i64 = 0
+    $1
+    0
+}
+SIO
+    check "$2"
+}
+while read -r initial value trips last verdict; do
+    for place in d '*r';do
+        setup=''
+        if [[ $place == '*r' ]];then setup='let r = &!d';fi
+        probe=''
+        expected=$last
+        if [[ $verdict == E056 ]];then
+            probe="print_int(12 / $place)"
+            expected=E056
+        elif ((value>0));then
+            probe="if i > 0 { print_int(12 / $place) }"
+            for ((i=1;i<trips;i++));do expected="$((12/value))$expected";done
+        fi
+        loop_case "$setup
+    while i < $trips {
+        $probe
+        $place = $value
+        i += 1
+    }
+    print_int($place)" "$expected"
+    done
+done <"$tmp/loop"
+initial=0
+loop_case 'for j in 0..2 {
+        if j > 0 { print_int(12 / d) }
+        d = 3
+    }' 4
+loop_case 'loop {
+        if i > 0 { print_int(12 / d) break }
+        d = 3
+        i += 1
+    }' 4
+loop_case 'while i < 2 {
+        if i > 0 { print_int(12 / d) }
+        put(&!d)
+        i += 1
+    }' 4
+loop_case 'while i < 2 {
+        var d:i64 = 4
+        d = 3
+        i += 1
+    }
+    print_int(12 / d)' E056
+loop_case 'while i < 2 {
+        print_int(12 / d)
+        i += 1
+    }' E056
+loop_case 'while i < 2 {
+        d = 0
+        print_int(12 / d)
+        d = 3
+        i += 1
+    }' E056
+loop_case 'while i < 2 {
+        if i > 0 { print_int(12 / d) }
+        let r = &!d
+        *r = 3
+        i += 1
+    }' 4
+loop_case 'var x:i64 = 6
+    var y:i64 = 6
+    var a = &!x
+    var b = &!y
+    let c = &!d
+    while i < 4 {
+        if i == 3 { print_int(12 / d) }
+        *a = 3
+        a = b
+        b = c
+        i += 1
+    }' 4
+# The stores precede the copies. The final destination reaches the first
+# pointer by crossing one back edge per copy.
+for links in 1 4 9;do
+    chain=''
+    shifts=''
+    for ((j=0;j<links;j++));do
+        chain+="var x$j:i64 = 6
+    var a$j = &!x$j
+    "
+        shifts+="a$j = a$((j+1))
+        "
+    done
+    loop_case "${chain}let a$links = &!d
+    while i < $((links+2)) {
+        if i == $((links+1)) { print_int(12 / d) }
+        *a0 = 3
+        ${shifts}i += 1
+    }" 4
+done
+echo LOOP_FACTS_OK
 echo CONST_HISTORY_OK
