@@ -132,7 +132,8 @@ echo 'Effects, arity, ownership, study identity and unsupported target controls 
 if [[ ${SOUNIO_TRACE_RECORDS:-0} == 1 ]];then
     (
         cd "$tmp/host"
-        for point in open:1 openat:1 write:1 fsync:1 linkat:1 fsync:2 close:1 close:2;do
+        # openat first pins the parent and then creates the unnamed file.
+        for point in openat:1 openat:2 write:1 fsync:1 linkat:1 fsync:2 close:1 close:2;do
             mkdir "$point"
             (
                 cd "$point"

@@ -107,6 +107,12 @@ if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/key.audit";then exit 1;fi
 printf 'import AcquisitionIdentity\n#eval AcquisitionIdentity.rows\n' >"$tmp/keys.lean"
 lean4 "$tmp/keys.lean" >"$tmp/keys"
 [[ $(wc -l <"$tmp/keys") == 10 && $(cut -d' ' -f3 "$tmp/keys" | sort -u | wc -l) == 10 ]]
+lean4 -o "$tmp/AcquisitionDirectory.olean" formal/AcquisitionDirectory.lean >"$tmp/dir.audit" || { cat "$tmp/dir.audit";exit 1; }
+[[ $(grep -c "^'AcquisitionDirectory\." "$tmp/dir.audit") == 6 ]]
+if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/dir.audit";then exit 1;fi
+printf 'import AcquisitionDirectory\n#eval AcquisitionDirectory.rows\n' >"$tmp/dirs.lean"
+lean4 "$tmp/dirs.lean" >"$tmp/dirs"
+[[ $(wc -l <"$tmp/dirs") == 10 ]]
 sed 's/sample.evd/other.evd/' "$tmp/consume_acquisition.sio" >"$tmp/key_alias.sio"
 cat >"$tmp/key_matrix.sio" <<'SIO'
 use handlers::report
@@ -180,6 +186,30 @@ fn main() -> i64 with IO, Epistemic {
     0
 }
 SIO
+echo 'use handlers::report' >"$tmp/dir_matrix.sio"
+sed '/^fn save/,$d' "$tmp/stamp.sio" >>"$tmp/dir_matrix.sio"
+cat >>"$tmp/dir_matrix.sio" <<'SIO'
+fn claim(fd:i64, tick:i64, path:string) -> i64 with IO, Epistemic {
+    let a = consume_acquisition_at(9223372036854775807,loss,path,17,23,tick,tick,0,directory_fd: fd,3,20)
+    resolve_evidence(a,ok,bad)
+}
+fn main() -> i64 with IO, Epistemic {
+SIO
+while read -r fd expected;do
+    printf '    print_int(claim(%s,100,"s100")) print("\\n")\n' "${fd/#-/0-}" >>"$tmp/dir_matrix.sio"
+    echo "$expected" >>"$tmp/dir.expected"
+done <"$tmp/dirs"
+# A successful publication must leave the caller's descriptor usable.
+cat >>"$tmp/dir_matrix.sio" <<'SIO'
+    let b = try_record_sample(42,"FCausalEffect","next.evd",17,24,100,12,5)
+    print_int(report(b)) print("\n")
+    let c = consume_acquisition_at(42,"FCausalEffect","next.evd",17,24,100,110,10,directory_fd: 9,12,5)
+    print_int(report(c)) print("\n")
+    0
+}
+SIO
+printf 'study 42 contrast -7\nstudy 42 contrast -7\n' >>"$tmp/dir.expected"
+sed 's/directory_fd: 9/directory_fd: 8/' "$tmp/consume_shared.sio" >"$tmp/shared_alias.sio"
 sed 's/consume_sample_at/consume_acquisition_at/;s/"loss.used",//' "$tmp/consume_source.sio" >"$tmp/keyed_source.sio"
 sed '/^fn save/,$d' "$tmp/stamp.sio" >"$tmp/window_matrix.sio"
 cat >>"$tmp/window_matrix.sio" <<'SIO'
@@ -224,7 +254,7 @@ for arch in host arm;do
     mkdir "$dir"
     opts=() run=()
     if [[ $arch == arm ]];then opts=(--target aarch64-linux);run=(qemu-aarch64);fi
-    for name in keyed_source consume_acquisition key_alias key_matrix keyed_reader consume_source consume consume_reader sample_writer sample_reader stale_reader window stamp stamp_checks window_matrix pinned mismatch acquire verify bound writer reader contrast_writer contrast_reader builtin_writer builtin_reader pair local order promote matrix builtin_discover discover policy;do
+    for name in consume_shared shared_alias dir_matrix keyed_source consume_acquisition key_alias key_matrix keyed_reader consume_source consume consume_reader sample_writer sample_reader stale_reader window stamp stamp_checks window_matrix pinned mismatch acquire verify bound writer reader contrast_writer contrast_reader builtin_writer builtin_reader pair local order promote matrix builtin_discover discover policy;do
         "$SOUC_BIN" build "$tmp/$name.sio" "${opts[@]}" -o "$dir/$name" >"$tmp/log" 2>&1 ||
             { echo "$arch failed to compile $name";tail -18 "$tmp/log";exit 1; }
     done
@@ -353,6 +383,19 @@ for arch in host arm;do
         [[ ! -e invalid ]]
         expect consume_source '-1 150 -1'
         cmp s100 loss.used
+        # Run invalid descriptors before the valid one. Neither a prior
+        # receipt nor a local fallback may mask narrowing to fd 9.
+        (
+            mkdir dir_test
+            cd dir_test
+            mkdir registry
+            cp ../s100 .
+            timeout 20 "${run[@]}" ../dir_matrix </dev/null 8<s100 9<registry 10<&- >dir.got
+            diff -u ../../dir.expected dir.got
+            cmp s100 registry/acq-0000000000000000017-0000000000000000023.used
+            cmp next.evd registry/acq-0000000000000000017-0000000000000000024.used
+            [[ $(find . -maxdepth 1 -name 'acq-*.used' | wc -l) == 0 ]]
+        )
         # The built-in reader already claimed (17,23). A source-defined
         # contract cannot claim that acquisition again in the same directory.
         expect keyed_source '-1 -1 -1'
@@ -439,6 +482,35 @@ for arch in host arm;do
     # Different paths and binaries, same device and sequence.
     race_receipt "$tmp/$arch/keyrace" consume_acquisition key_alias acq-0000000000000000017-0000000000000000023.used
 done
+# Same open directory, two descriptor numbers, different working directories.
+# Replacing the old pathname must not redirect either consumer.
+(
+    cd "$tmp"
+    mkdir left right ledger
+    cp host/race/sample.evd left/
+    cp arm/race/sample.evd right/
+    exec 9<ledger 8<&9
+    mv ledger original
+    mkdir ledger
+    key=acq-0000000000000000017-0000000000000000023.used
+    pids=()
+    for i in {1..8};do
+        (cd left && timeout 20 ../host/consume_shared) >"left/x$i" & pids+=($!)
+        (cd right && timeout 20 qemu-aarch64 ../arm/shared_alias) >"right/a$i" & pids+=($!)
+    done
+    for pid in "${pids[@]}";do wait "$pid";done
+    cat left/x? right/a? >results
+    [[ $(wc -l <results) == 16 && $(grep -cx 'study 42 contrast -7' results) == 1 ]]
+    [[ $(grep -cx 'study 42 failure 1' results) == 15 ]]
+    cmp left/sample.evd "original/$key"
+    [[ ! -e ledger/$key && ! -e left/$key && ! -e right/$key ]]
+    [[ $(cd right && timeout 20 qemu-aarch64 ../arm/consume_shared 9<../ledger) == 'study 42 contrast -7' ]]
+    [[ $(cd left && timeout 20 ../host/shared_alias 8<../ledger) == 'study 42 failure 1' ]]
+    cmp right/sample.evd "ledger/$key"
+    [[ $(cd left && timeout 20 ../host/consume_shared 9<&-) == 'study 42 failure 1' ]]
+    [[ ! -e left/$key ]]
+)
+echo 'Directory identity passed 10 Lean cases per ABI and 16 cross-directory consumers'
 echo 'Verified 10 Lean acquisition names per ABI, 54 competing records and two alias races'
 echo 'Exclusive consumption passed on 54 records per ABI and two mixed 16-process races'
 echo 'Full-width study IDs replayed and discovered across architectures'
@@ -481,6 +553,11 @@ reject discover_id E468 'let a = report(discover_study(42,"FCausalEffect","file.
 reject discover_path E468 'let a = report(discover_study("FCausalEffect",42))'
 reject discover_missing E040 'let t = discover_study("FCausalEffect","file.evd")'
 reject discover_family E009 'let a = report(discover_study("FAcquisitionPolicy","file.evd"))'
+reject dir_type E468 'let t = report(consume_acquisition_at(42,"FCausalEffect","x",1,2,3,4,5,directory_fd: true,12,5))'
+reject dir_duplicate E468 'let t = report(consume_acquisition_at(42,"FCausalEffect","x",1,2,3,4,5,directory_fd: 8,directory_fd: 9,12,5))'
+reject dir_replay E468 'let t = report(replay_sample_at(42,"FCausalEffect","x",1,2,3,4,5,directory_fd: 9,12,5))'
+reject dir_late E468 'let t = report(consume_acquisition_at(42,"FCausalEffect","x",1,2,3,4,5,12,5,directory_fd: 9))'
+reject dir_unlabelled E468 'let t = report(consume_acquisition_at(42,"FCausalEffect","x",1,2,3,4,5,9,12,5))'
 reject key_path E468 'let t = report(consume_acquisition_at(42,"FCausalEffect","x",1,2,3,4,5,"y",12,5))'
 reject key_drop E040 'let t = consume_acquisition_at(42,"FCausalEffect","x",1,2,3,4,5,12,5)'
 reject key_twice E039 'let t = consume_acquisition_at(42,"FCausalEffect","x",1,2,3,4,5,12,5) let x = report(t) let y = report(t)'
@@ -501,7 +578,7 @@ reject bound_path E468 'let a = report(replay_study_inputs(42,"FCausalEffect",1,
 reject bound_drop E040 'let a = replay_study_inputs(42,"FCausalEffect","x",12,5)'
 reject bound_twice E039 'let a = replay_study_inputs(42,"FCausalEffect","x",12,5) let x = report(a) let y = report(a)'
 sed 's/replay_study(id,"FCausalEffect","contrast.evd")/replay_study_inputs(id,"FCausalEffect","contrast.evd",12,5)/' "$src/reader.sio" >"$tmp/bound_reader.sio"
-for name in reader writer discover bound_reader consume consume_acquisition;do
+for name in reader writer discover bound_reader consume consume_acquisition consume_shared;do
     sed -e '/use handlers/d' -E -e 's/with (Epistemic, IO|IO, Epistemic).*\{/with Epistemic {/' \
         -e 's/let id = .*/let id = 42/' -e '/print_int/d' "$tmp/$name.sio" >"$tmp/no_io.sio"
     if "$SOUC_BIN" build "$tmp/no_io.sio" -o "$tmp/no_io" >"$tmp/log" 2>&1 ||
@@ -521,7 +598,7 @@ if "$SOUC_BIN" build "$tmp/no_epistemic.sio" -o "$tmp/no_epistemic" >"$tmp/log" 
 fi
 sed 's/with IO/with IO, Epistemic/' "$tmp/no_epistemic.sio" >"$tmp/with_epistemic.sio"
 "$SOUC_BIN" build "$tmp/with_epistemic.sio" -o "$tmp/with_epistemic" >"$tmp/log" 2>&1
-echo '46 negative ownership, identity, projection, signature and effect controls passed'
+echo '52 negative ownership, identity, projection, signature and effect controls passed'
 
 # A late error leaves a complete but unconfirmed record. The handler must
 # receive the requested ID even when publication fails after linking.
