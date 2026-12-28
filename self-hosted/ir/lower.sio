@@ -53671,9 +53671,31 @@ impl Lowerer {
     }
 
     fn lower_match_expr_ref(self, e: &Expr) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
+        // An explicit borrow of a local Option introduces a temporary
+        // address. Read the original slot directly for this match. Keep
+        // layout inference and value lowering on the same expression.
+        match (*e).left {
+            Some(se) => {
+                if (*se).kind == ExprKind::ExprUnary && ((*se).un_op == UnaryOp::OpRef || (*se).un_op == UnaryOp::OpRefMut) {
+                    match (*se).left {
+                        Some(slot_expr) => {
+                            if (*slot_expr).kind == ExprKind::ExprIdent && ir_name_eq_lit(self.lookup_local_struct_type((*slot_expr).name), "Option") {
+                                return self.lower_match_subject_ref(e, &(*se).left)
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
+            None => {}
+        }
+        self.lower_match_subject_ref(e, &(*e).left)
+    }
+
+    fn lower_match_subject_ref(self, e: &Expr, subject: &Option<Box<Expr>>) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
         let res_is_float = self.expr_result_is_float_ref(e)
         var payload_layout: i64 = 0 - 1
-        match (*e).left {
+        match *subject {
             Some(scrut_expr) => { if (*scrut_expr).kind == ExprKind::ExprIdent {
                     payload_layout = lower_option_payload_for_local(self.locals, self.scope_depth, (*scrut_expr).name)
                     // A local copied from an Option<Box<T>> global (`var cur =
@@ -53716,18 +53738,18 @@ impl Lowerer {
                 } }
             None => {}
         }
-        let scrut_is_ref = match e.left {
+        let scrut_is_ref = match *subject {
             Some(se) => (*se).kind == ExprKind::ExprIdent && self.lookup_local_is_ref((*se).name),
             None => false,
         }
-        let pair_scrut = self.lower_opt_expr_ref(&e.left)
+        let pair_scrut = self.lower_opt_expr_ref(subject)
         var lo = pair_scrut.0
         var scrut = pair_scrut.1
         // An Option reference addresses a slot holding either zero or a
         // cell handle. Test that word, never the address of the slot.
         // A payload can itself be zero. Extract it only in the Some arm.
         if scrut_is_ref {
-            match e.left {
+            match *subject {
                 Some(se) => {
                     if ir_name_eq_lit(lo.lookup_local_struct_type((*se).name), "Option") {
                         let loaded = lo.fresh_reg()
@@ -53746,8 +53768,8 @@ impl Lowerer {
         let pair_end = lo.fresh_label()
         lo = pair_end.0
         let l_end = pair_end.1
-        let scrut_opk = lo.opt_expr_option_payload_kind_ref(&e.left)
-        let scrut_tuple_float_mask = match e.left {
+        let scrut_opk = lo.opt_expr_option_payload_kind_ref(subject)
+        let scrut_tuple_float_mask = match *subject {
             Some(se) => lo.expr_result_tuple_float_mask_ref(&(*se)),
             None => 0,
         }

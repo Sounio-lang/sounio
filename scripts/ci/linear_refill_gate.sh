@@ -273,6 +273,7 @@ case ${1:-} in
     reject "$dir/repllinear.sio" E002 'E002|E039' 'error[E039]'
     reject "$dir/replisolated.sio" E002
     accept "$dir/readoptzero.sio" 42099
+    accept "$dir/readoptinline.sio" 42994299
     accept "$dir/methodmutborrow.sio" 4242
     for kind in retobs retobsenv retobsexp; do
         reject "$dir/$kind.sio" E008
@@ -296,7 +297,7 @@ case ${1:-} in
         reject "$dir/$kind.sio" E039
     done
     echo "linear refill cases=$cases failures=$failures target=$arch positive=$positives negative=$negatives"
-    [[ $cases == 161 && $positives == 70 && $negatives == 91 && $failures == 0 ]]
+    [[ $cases == 162 && $positives == 71 && $negatives == 91 && $failures == 0 ]]
     echo LINEAR_REFILL_LANGUAGE_OK
     ;;
 *) exit 2 ;;
