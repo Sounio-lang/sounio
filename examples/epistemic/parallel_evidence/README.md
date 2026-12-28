@@ -160,3 +160,47 @@ types. It verifies the permutation criterion and the guard and coverage
 rules. The gate compares all 27 three-use sequences with the compiler.
 Tests exercise the parser and emitted branches. The model assumes a
 faithful assignment of positions to fields.
+
+## Consume individual fields across statements
+
+[projection.sio](projection.sio) acquires two independent pairs of
+instrument attempts. Each pair has the same static type. A field's
+position within its local binding distinguishes the owners.
+
+```sio
+let left = if split {
+    let backup = instrument_b(r.a.backup)
+    instrument_a(r.a.primary)*10 + backup
+} else { pair(r.a) }
+let right = pair(r.b)
+```
+
+Both branches discharge the same pair. The checker stores moved paths
+by field index in the lexical slot and collapses a finished subtree.
+A transfer of a parent conflicts with any previous transfer below it.
+Independent siblings can still move. At a strict branch join the set of
+remaining obligations must agree. A loop back edge must preserve the
+entering partial state. A whole-slot refill starts a new generation.
+A closure that moves a descendant is itself subject to linear use.
+
+Borrowing an intact field for a call does not discharge it. While the
+loan is live, a move of the same field, a parent or a descendant fails.
+The ordinary borrow table still limits concurrent tracked slots. Loans
+use the existing dotted place names and fail if a full path cannot be
+represented. For a closure that calls `inspect(&b.group.left)`, moving
+`b.control` still permits the call. Moving `b.group.left` or `b.group`
+invalidates it (E039), including through an enclosing closure. A read
+of the entire owner requires the entire owner to remain intact. Dynamic indices and indirect pointer
+dereferences do not identify independent fields.
+
+Run `bash scripts/ci/linear_projection_gate.sh --native` and
+`bash scripts/ci/linear_projection_gate.sh --arm64`. The
+[Lean model](../../../formal/LinearEvidenceProjection.lean) treats paths
+as lists of declaration indices. The gate covers all 36 ordered pairs
+of first and second moves over four leaves and two parents. Valid
+prefixes are completed with the unspent leaves and checked by execution.
+Lean also proves that the reads of nested calls compose by conjunction
+and that a move preserves a valid read set exactly when all reads are
+disjoint from it. These lemmas concern path lists. The correspondence
+of checker slots and program bindings is tested
+by examples, including two identically typed pairs.
