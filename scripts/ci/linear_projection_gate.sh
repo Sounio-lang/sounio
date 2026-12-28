@@ -2,6 +2,8 @@
 # ADR-009. Compare field paths with an independent Lean prefix model.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+source scripts/lib/gate_assert.sh
+gate_name linear_projection
 source scripts/lib/resolve_souc.sh
 sounio_require_souc
 export SOUNIO_STDLIB_PATH="$PWD/stdlib"
@@ -12,7 +14,9 @@ lean4() { "${LEAN_BIN:-lean}" -DwarningAsError=true "$@"; }
 version=$(sed 's/.*:v//' formal/lean-toolchain)
 [[ $(lean4 --version) == "Lean (version $version,"* ]]
 lean4 -o "$tmp/LinearEvidenceProjection.olean" formal/LinearEvidenceProjection.lean | tee "$tmp/audit"
-[[ $(grep -c "^'LinearEvidenceProjection\." "$tmp/audit") == 14 ]]
+require_nonempty_file "$tmp/audit" "empty Lean report for LinearEvidenceProjection"
+reports=$(count_matches "^'LinearEvidenceProjection\." "$tmp/audit")
+[[ $reports -eq 14 ]] || gate_fail "expected 14 LinearEvidenceProjection axiom reports, got $reports"
 if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/audit";then exit 1;fi
 printf 'import LinearEvidenceProjection\n#eval LinearEvidenceProjection.rows\n' >"$tmp/rows.lean"
 lean4 "$tmp/rows.lean" >"$tmp/reference"
@@ -179,7 +183,9 @@ echo 'PROJECTION_READS_OK'
 
 # The reference model classifies access independently of product shape.
 lean4 -o "$tmp/LinearReborrow.olean" formal/LinearReborrow.lean | tee "$tmp/reborrow-audit"
-[[ $(grep -c "^'LinearReborrow\." "$tmp/reborrow-audit") == 4 ]]
+require_nonempty_file "$tmp/reborrow-audit" "empty Lean report for LinearReborrow"
+reports=$(count_matches "^'LinearReborrow\." "$tmp/reborrow-audit")
+[[ $reports -eq 4 ]] || gate_fail "expected 4 LinearReborrow axiom reports, got $reports"
 if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/reborrow-audit";then exit 1;fi
 printf 'import LinearReborrow\n#eval LinearReborrow.rows\n' >"$tmp/reborrow.lean"
 lean4 "$tmp/reborrow.lean" >"$tmp/reborrow-rows"
