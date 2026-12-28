@@ -1,3 +1,12 @@
+<!-- docs:meta
+topic_id: repo.examples.epistemic.runtime-study.readme
+authority: repo_only
+audience: users
+last_validated: unvalidated
+validated_by: none
+source_of_truth: docs/governance/topic-registry.v1.json#repo.examples.epistemic.runtime-study.readme
+-->
+
 # Studies identified at acquisition time
 
 The [writer](writer.sio) and [reader](reader.sio) use the byte length of
