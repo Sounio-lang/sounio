@@ -524,3 +524,51 @@ theorem derives equality of device, sequence, inputs and tick from
 successful delivery of the decoded V6 record under a common study and
 model. It assumes the writer passed the publication guard and the reader
 passed the live reference and nonnegative capture checks.
+
+### Pin a publication event when successive readings share a tick
+
+Run `event.sio` in a fresh directory containing `start.dat` and
+`equal.dat`. Both clock frames report tick 100. Their ordinals are
+1 and 2. Writing at ordinal 1 succeeds. Reusing ordinal 1 to create
+another file at ordinal 2 fails. The original file cannot be read as
+event 2. Reading it as event 1 succeeds.
+
+```text
+study 42 contrast -7
+study 42 failure 1
+study 42 failure 1
+study 42 contrast -7
+```
+
+Use the named argument `event: n` immediately before the observations
+to select V7. Supply it after the receipt path for `consume_sample_at`
+or after any `directory_fd` for `consume_acquisition_at`. The number
+is a positive i64 supplied by the local protocol. A typed capture is
+mandatory and readers also need a typed reference. The writer checks
+the expected ordinal against the live stream after argument evaluation.
+The reader requires the expected ordinal to match the file and rejects
+future events. At the live ordinal the stored tick must also equal the
+live tick. Earlier ordinals remain subject to the ordinary age window.
+
+The V7 prefix uses version 7 and inserts one 19-digit ordinal after the
+capture tick. Omitting the label retains V6. A reader expects exactly
+one version. The automatic receipt key remains (device, sequence) across
+versions, so a change of tick, ordinal or version cannot create a second
+automatic receipt in the same registry.
+
+The ordinal identifies publication within a shared sequential protocol.
+It does not identify the snapshot object. Earlier snapshots at the same
+tick can still supply that tick to a new publication with the correct live
+ordinal. Independent processes must agree on the stream and epoch out of
+band. There is no retained local history of every earlier tick, instrument
+authentication, or protection against a rewritten stream and matching file.
+
+Run `bash scripts/ci/publication_event_gate.sh` with the same tools as
+the clock gate. [PublicationEvent.lean](../../../formal/PublicationEvent.lean)
+models the decoded prefix and time policy. The native checks independently
+construct the expected bytes from a V6 fixture, compare the decision grid
+with Lean, and consume records between x86-64 and AArch64.
+The gate also generates 54 cases for the 49 built-in models from
+`BuiltinRecord.generate`, preserving model-specific inputs, ceilings
+and result handlers. Both readers verify both writers' records against
+Lean's expected values at the maximum signed study ID.
