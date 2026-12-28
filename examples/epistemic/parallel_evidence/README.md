@@ -1,0 +1,100 @@
+# Checking a measurement and joining evidence in Sounio
+
+The acquisition example in [main.sio](main.sio) uses the byte count in
+`samples.dat` as an input. It skips one round, stops early, and keeps a
+separate reference alive through the loop. With three bytes the first pair
+costs 8 + 9. The next three exceed the first instrument's budget. The last
+number is the charge on the reference. Run from the repository root with a
+source build containing the evidence checker and native lowering.
+
+```sh
+source scripts/lib/resolve_souc.sh
+sounio_require_souc
+dir=$(mktemp -d)
+"$SOUC_BIN" build examples/epistemic/parallel_evidence/main.sio -o "$dir/pair"
+"$SOUC_BIN" build examples/epistemic/runtime_evidence/wide.sio -o "$dir/wide"
+(cd "$dir" && printf aaa >samples.dat && ./pair && ./wide)
+# 17 -1 -1 -1 2
+# 6000000000 -2 -1
+```
+
+## Choose the failure contract
+
+The checker and native lowering consume the same instruction stream in
+[self-hosted/check/evidence_rules.sio](../../../self-hosted/check/evidence_rules.sio).
+The [wire table](../../../tests/compiler/evidence_families.txt) has 96 names.
+The [finite fixtures](../../../tests/compiler/finite_evidence.txt) cover the
+49 executable relations in this subset. The study is a literal from 1 through
+9999999 and the family is a literal name. The tag is 256 times the study plus
+the family number. Use the relation's own arity or pad to four operands with
+zeros. Inputs range from zero through the literal ceiling (default 10000).
+Arithmetic guards use the symmetric signed range through 9223372036854775807.
+
+* Use `finite_evidence` for literal proofs. A rejected premise prevents compilation.
+* Use `checked_evidence` with Epistemic and Panic when failure should stop
+  execution. [model.sio](../runtime_evidence/model.sio) demonstrates an
+  imported boolean certificate. Three bytes `537` in `step.dat` produce
+  `107 5` in [the caller](../runtime_evidence/main.sio). Input `536` stops
+  before publication.
+* Use `try_evidence` for recovery. [wide.sio](../runtime_evidence/wide.sio)
+  uses a custom ceiling and a runtime count. The second quote exceeds the
+  budget. The third overflows before it can establish a price.
+
+Consume each EvidenceAttempt exactly once. `forward_evidence` and
+`forward_evidence_pair` transfer ownership to named functions.
+`resolve_evidence` calls the success handler with FiniteEvidence or the
+failure handler with a linear EvidenceFailure. Consume the latter with
+`failure_code` (1 for domain or overflow, 2 for premise failure).
+`recover_evidence` splits the failure cases into DomainFailure and
+PremiseFailure. [receipt.sio](receipt.sio) constructs a fresh valid proof
+on each recovery path. These split reasons and FiniteEvidence do not impose
+the attempt's consumption obligation.
+
+`freeze_payload` preserves family, metric, scalar type and study in
+`EvidencePayload<FAcquisitionPlan,AcquisitionCost,i64,S202>` for the
+receipt. Inspect the identity with `seal_id` and `seal_family`. Extract
+the value with the matching `payload_i64` or `payload_bool`. The checker
+rejects direct casts across evidence representations (E466), repeated
+consumption (E039), live obligations at exit (E040) and discarded attempts
+(E470). The study index is a program declaration. Authenticating a physical
+sample requires an external chain of custody.
+
+## Order, deadlines and cancellation
+
+[Group](group.sio) passes four distinct attempt bindings, four corresponding
+named workers and one ordered join to `parallel_evidence`. Even attempts
+with the same study occupy separate slots. Use at least two slots and
+concrete function signatures. Workers can return i64 or typed payloads.
+The last worker runs locally and the others run in child processes.
+
+[Deadline](deadline.sio) uses `parallel_evidence_until` with a shared
+millisecond deadline, an initial stop flag and three zero-argument handlers.
+It prints `1009 -1 -2 -3`. The program chooses these return values for
+success, timeout, cancellation and unavailability. Timed groups run all
+workers in children. [Watch](watch.sio) uses `parallel_evidence_poll`
+with a caller-owned descriptor in place of the flag. Readiness or hangup
+cancels the group without consuming the request. An invalid descriptor
+selects unavailability. Both forms require Async and Epistemic. Polling
+also requires IO. Native worker support targets Linux x86-64 and AArch64.
+The AArch64 gate uses QEMU user mode.
+
+## Repeat the ADR-009 checks
+
+Set LEAN_BIN to the Lean executable matching formal/lean-toolchain. For a
+rebuilt Madaros ELF, set MADAROS_RAW_BIN and SOUNIO_MADAROS_BIN to its
+absolute path and export SOUNIO_MADAROS_AVAILABLE=1 before running the
+commands. The bootstrap binary remains unchanged.
+
+```sh
+bash scripts/ci/evidence_rules_gate.sh
+SOUNIO_ARITHMETIC_ARM64=1 bash scripts/ci/evidence_rules_gate.sh
+SOUNIO_TRACE_PARALLEL_EVIDENCE=1 bash scripts/ci/evidence_workers_gate.sh --native
+bash scripts/ci/evidence_workers_gate.sh --arm64
+```
+
+The host trace needs strace fault injection. Live cancellation uses Linux
+procfs to observe both children. Lean checks arithmetic guards, independent
+finite relations, ownership states, group ordering and cancellation models.
+The scripts compare generated programs with those models on bounded inputs.
+This leaves the full compiler, arbitrary user-defined relations, transitive
+casts through user-defined aggregates and kernel scheduling outside the proof.
