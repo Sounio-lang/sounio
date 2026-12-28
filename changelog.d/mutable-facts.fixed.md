@@ -1,0 +1,1 @@
+Track integer refinements through named mutable references. Forget stale constants on mutable exposure and use the operation result for checked i64 compound assignments, including writes to a shadowed declaration.
