@@ -2,6 +2,8 @@
 # ADR-009. V4 keeps the full requested ID across static and dynamic callers.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+source scripts/lib/gate_assert.sh
+gate_name runtime_study
 source scripts/lib/resolve_souc.sh
 sounio_require_souc
 tmp=$(mktemp -d)
@@ -14,7 +16,9 @@ for mod in EvidenceTransport OperationalPayload BuiltinRecord RuntimeStudy;do
     lean4 -o "$tmp/$mod.olean" "formal/$mod.lean" >"$tmp/$mod.log" || { cat "$tmp/$mod.log";exit 1; }
     if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/$mod.log";then exit 1;fi
 done
-[[ $(grep -c "^'RuntimeStudy\." "$tmp/RuntimeStudy.log") == 8 ]]
+require_nonempty_file "$tmp/RuntimeStudy.log" "empty Lean report for RuntimeStudy"
+reports=$(count_matches "^'RuntimeStudy\." "$tmp/RuntimeStudy.log")
+[[ $reports -eq 8 ]] || gate_fail "expected 8 RuntimeStudy axiom reports, got $reports"
 printf 'import RuntimeStudy\n#eval RuntimeStudy.fixtures "%s"\n' "$tmp" >"$tmp/Generate.lean"
 printf '#eval RuntimeStudy.matrix "%s"\n' "$tmp" >>"$tmp/Generate.lean"
 lean4 "$tmp/Generate.lean"
