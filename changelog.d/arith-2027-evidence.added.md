@@ -1,0 +1,1 @@
+Qwen3 CUDA audits can count minimum-normal multiplication results and collect per-site FMA and multiplication counts when the census is enabled. The accompanying fixtures check the counts and output words at the rounding boundary.
