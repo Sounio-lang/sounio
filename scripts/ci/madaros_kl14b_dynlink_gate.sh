@@ -151,15 +151,19 @@ for args in 'x: i64, y: f64' 'x: f64, y: f64, z: f64' \
   expect_refusal "$WORKDIR/bad.sio" 'unsupported ABI in declared FFI binding bad'
 done
 
-cat >"$WORKDIR/unsupported_soir.sio" <<'SIO'
+cat >"$WORKDIR/declared_ffi.sio" <<'SIO'
 extern "C" from "libm.so.6" { fn cbrt(x: f64) -> f64 }
 fn main() -> i32 with IO {
     if cbrt(8.0) < 1.99 { return 1 }
     0
 }
 SIO
-for mode in --ir-dump --ir-roundtrip --emit-obj --emit-so; do
-  expect_refusal "$WORKDIR/unsupported_soir.sio" 'declared FFI library binding' "$mode"
+for mode in --ir-dump --ir-roundtrip; do
+  "$RAW" "$mode" "$WORKDIR/declared_ffi.sio" >"$WORKDIR/soir.log" 2>&1 || { cat "$WORKDIR/soir.log" >&2; exit 1; }
+  grep -Eq "^${mode#--}: (OK )?bytes=[1-9]" "$WORKDIR/soir.log"
+done
+for mode in --emit-obj --emit-so; do
+  expect_refusal "$WORKDIR/declared_ffi.sio" 'declared FFI library binding' "$mode"
 done
 
 cat >"$WORKDIR/conflicting.sio" <<'SIO'
