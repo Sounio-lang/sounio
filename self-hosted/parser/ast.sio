@@ -1222,24 +1222,150 @@ pub struct ForwardTarget {
     pub next: Option<Box<ForwardTarget>>,
 }
 
-fn ast_forward_block(block: Option<Box<Block>>, rest: Option<Box<ForwardTarget>>) -> Option<Box<ForwardTarget>> with Mut, Panic, Div, Alloc {
-    match block {
-        Some(b) => {
-            match (*b).stmts {
-                Some(list) => {
-                    if (*list).head.kind != StmtKind::StmtExpr { return None }
-                    match (*list).tail { Some(_) => return None, None => {} }
-                    match (*list).head.expr {
-                        Some(value) => return ast_forward_targets(&(*value),rest),
-                        None => return None
-                    }
+// Resolve only the bindings on which the result depends. Walking out
+// from the tail expression keeps each initializer in its original scope.
+// All uses of one binding are replaced together: chains of local choices
+// such as "if p { f } else { f }" must not expand exponentially.
+struct ForwardBinding {
+    name: Name,
+    initializer: Option<Box<Expr>>,
+    older: Option<Box<ForwardBinding>>,
+}
+
+fn ast_forward_exit(names: Option<Box<ForwardTarget>>, key: Name, initializer: Option<Box<Expr>>) -> Option<Box<ForwardTarget>> with Mut, Panic, Div, Alloc {
+    var cur = names
+    var used = false
+    var others: Option<Box<ForwardTarget>> = None
+    while true {
+        match cur {
+            None => break,
+            Some(item) => {
+                if name_eq((*item).name,key) {
+                    used = true
+                } else {
+                    others = Some(Box::new(ForwardTarget { name: (*item).name, next: others }))
                 }
-                None => return None
+                cur = (*item).next
             }
         }
+    }
+    if !used { return names }
+    match initializer {
+        Some(rhs) => return ast_forward_targets(&(*rhs),others),
         None => return None
     }
     None
+}
+
+fn ast_forward_merge(names: Option<Box<ForwardTarget>>, rest: Option<Box<ForwardTarget>>) -> Option<Box<ForwardTarget>> with Mut, Panic, Div, Alloc {
+    match names { None => return None, Some(_) => {} }
+    match rest { None => return names, Some(_) => {} }
+    var result = rest
+    var cur = names
+    while true {
+        match cur {
+            None => break,
+            Some(item) => {
+                result = Some(Box::new(ForwardTarget { name: (*item).name, next: result }))
+                cur = (*item).next
+            }
+        }
+    }
+    result
+}
+
+fn ast_forward_block(block: Option<Box<Block>>, rest: Option<Box<ForwardTarget>>) -> Option<Box<ForwardTarget>> with Mut, Panic, Div, Alloc {
+    var cursor: Option<Box<StmtList>> = None
+    match block {
+        Some(b) => { cursor = (*b).stmts }
+        None => return None
+    }
+    var locals: Option<Box<ForwardBinding>> = None
+    var targets: Option<Box<ForwardTarget>> = None
+    while true {
+        match cursor {
+            None => return None,
+            Some(list) => {
+                match (*list).tail {
+                    Some(_) => {
+                        let kind = (*list).head.kind
+                        if kind == StmtKind::StmtLet || kind == StmtKind::StmtVar {
+                            var initializer: Option<Box<Expr>> = None
+                            if kind == StmtKind::StmtLet { initializer = (*list).head.expr }
+                            locals = Some(Box::new(ForwardBinding { name: (*list).head.name, initializer: initializer, older: locals }))
+                        }
+                        cursor = (*list).tail
+                    }
+                    None => {
+                        if (*list).head.kind != StmtKind::StmtExpr { return None }
+                        match (*list).head.expr {
+                            Some(value) => {
+                                match locals {
+                                    None => return ast_forward_targets(&(*value),rest),
+                                    Some(_) => { targets = ast_forward_targets(&(*value),None) }
+                                }
+                            }
+                            None => return None
+                        }
+                        break
+                    }
+                }
+            }
+        }
+    }
+    while true {
+        match locals {
+            None => break,
+            Some(binding) => {
+                match targets { None => return None, Some(_) => {} }
+                targets = ast_forward_exit(targets,(*binding).name,(*binding).initializer)
+                locals = (*binding).older
+            }
+        }
+    }
+    ast_forward_merge(targets,rest)
+}
+
+// Pattern-bound values do not inherit a same-named outer declaration's
+// contract. Include shorthand record fields and every or-pattern branch.
+fn ast_forward_hidden(pat: &Pattern, key: Name) -> bool with Mut, Panic, Div {
+    if pat.kind == PatternKind::PatBinding && name_eq(pat.name,key) { return true }
+    var parts = pat.sub_patterns
+    while true {
+        match parts {
+            None => break,
+            Some(part) => {
+                if ast_forward_hidden(&(*part).head,key) { return true }
+                parts = (*part).tail
+            }
+        }
+    }
+    var fields = pat.pat_fields
+    while true {
+        match fields {
+            None => break,
+            Some(field) => {
+                if ast_forward_hidden(&(*field).head.pattern,key) { return true }
+                fields = (*field).tail
+            }
+        }
+    }
+    false
+}
+
+fn ast_forward_arm(arm: &MatchArm, rest: Option<Box<ForwardTarget>>) -> Option<Box<ForwardTarget>> with Mut, Panic, Div, Alloc {
+    let names = ast_forward_targets(&arm.body,None)
+    var cur = names
+    while true {
+        match cur {
+            None => break,
+            Some(item) => {
+                if ast_forward_hidden(&arm.pattern,(*item).name) { return None }
+                cur = (*item).next
+            }
+        }
+    }
+    ast_forward_merge(names,rest)
 }
 
 pub fn ast_forward_targets(e: &Expr, rest: Option<Box<ForwardTarget>>) -> Option<Box<ForwardTarget>> with Mut, Panic, Div, Alloc {
@@ -1264,13 +1390,7 @@ pub fn ast_forward_targets(e: &Expr, rest: Option<Box<ForwardTarget>>) -> Option
     while true {
         match cursor {
             Some(arm) => {
-                // A binding pattern could hide a declaration of the same
-                // name. Only accept patterns that introduce no names.
-                let k = (*arm).head.pattern.kind
-                if k != PatternKind::PatWildcard && k != PatternKind::PatBoolTrue &&
-                   k != PatternKind::PatBoolFalse && k != PatternKind::PatIntLit &&
-                   k != PatternKind::PatStringLit { return None }
-                result = ast_forward_targets(&(*arm).head.body,result)
+                result = ast_forward_arm(&(*arm).head,result)
                 match result { None => return None, Some(_) => {} }
                 cursor = (*arm).tail
                 seen = true
