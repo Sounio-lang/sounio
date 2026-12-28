@@ -12401,6 +12401,7 @@ fn checker_check_loop_edge(c: *mut Checker, state: &LoopLinearEntry, span: Span,
 }
 
 fn checker_check_while_fields(c: *mut Checker, span: Span, cond: Option<Box<Expr> >, body: Option<Box<Block> >) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
+    checker_loop_head((*c).const_ints, cond, body)
     let linear_entry = borrow_loop_entry(&(*c).borrows)
     let cond_ty = checker_check_opt_expr_inplace(c, cond)
     // The final false test also exits without running the refill.
@@ -15625,6 +15626,209 @@ fn checker_check_if_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut
     }
 }
 
+// The loop head includes the zero-trip state. Grow possible edges and
+// discard conflicting scalar facts until another scan adds no outer rows.
+// Scope-local rows disappear on replay. No checker effects are replayed.
+fn checker_loop_contains(xs: Option<Box<ConstTarget>>, slot: i64) -> bool with Mut, Panic, Div {
+    var cur = xs
+    while true {
+        match cur {
+            None => { break }
+            Some(item) => {
+                if (*item).slot == slot { return true }
+                cur = (*item).rest
+            }
+        }
+    }
+    false
+}
+
+fn checker_loop_grow(t: *mut ConstIntTable, slot: i64, extra: Option<Box<ConstTarget>>, first: i64) with Mut, Panic, Div, Alloc {
+    match checker_const_at(t, slot) {
+        None => {}
+        Some(row) => {
+            let old = (*row).targets
+            let joined = checker_const_join_targets(old, extra)
+            var changed = (*row).witness < first
+            var cur = joined
+            while true {
+                match cur {
+                    None => { break }
+                    Some(item) => {
+                        if !checker_loop_contains(old, (*item).slot) { changed = true }
+                        cur = (*item).rest
+                    }
+                }
+            }
+            if changed { checker_const_link(t, (*row).name, 0, 0, slot, joined) }
+        }
+    }
+}
+
+// Passing a reference to an opaque consumer can change every reachable
+// scalar and can redirect intermediate references. Keep the original edges
+// as alternatives, with an unresolved edge for the unknown replacement.
+fn checker_loop_escape(t: *mut ConstIntTable, xs: Option<Box<ConstTarget>>, first: i64) with Mut, Panic, Div, Alloc {
+    var seen: Option<Box<ConstTarget>> = None
+    var todo = xs
+    while true {
+        match todo {
+            None => { break }
+            Some(item) => {
+                let slot = (*item).slot
+                todo = (*item).rest
+                if slot >= 0 && !checker_loop_contains(seen, slot) {
+                    seen = checker_const_add(seen, slot)
+                    let edges = checker_const_edges(t, slot)
+                    match edges {
+                        None => { checker_const_write(t, slot, 0, 0) }
+                        Some(_) => {
+                            todo = checker_const_union(todo, edges)
+                            checker_loop_grow(t, slot, None, first)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn checker_loop_store(t: *mut ConstIntTable, s: &Stmt, base: i64, first: i64) with Mut, Panic, Div, Alloc {
+    var dest = checker_const_place(t, (*s).target, 0)
+    let rhs = expr_opt_get((*s).expr)
+    while true {
+        match dest {
+            None => { break }
+            Some(item) => {
+                let slot = (*item).slot
+                match checker_const_at(t, slot) {
+                    None => {}
+                    Some(row) => {
+                        match (*row).targets {
+                            Some(_) => {
+                                var edges = checker_const_destination(t, (*s).expr)
+                                if slot < base { edges = checker_const_live(edges, base) }
+                                checker_loop_grow(t, slot, edges, first)
+                            }
+                            None => {
+                                let same = (*s).assign_op == AssignOp::AssignEq && rhs != 0 as *mut Expr && (*rhs).kind == ExprKind::ExprIntLit && (*row).known == 1 && (*row).value == (*rhs).int_val
+                                if !same || (*row).via >= 0 { checker_const_write(t, slot, 0, 0) }
+                            }
+                        }
+                    }
+                }
+                dest = (*item).rest
+            }
+        }
+    }
+}
+
+fn checker_loop_scan_expr(t: *mut ConstIntTable, e: &Expr, base: i64, first: i64, exposed: bool) with Mut, Panic, Div, Alloc {
+    if exposed && (*e).kind == ExprKind::ExprIdent {
+        checker_loop_escape(t, checker_const_target(t, (*e).name), first)
+    }
+    if (*e).kind == ExprKind::ExprUnary && (*e).un_op == UnaryOp::OpRefMut {
+        checker_loop_escape(t, checker_const_place(t, (*e).left, 0), first)
+    }
+    let method = (*e).kind == ExprKind::ExprMethodCall
+    match (*e).left {
+        Some(x) => { checker_loop_scan_expr(t, &(*x), base, first, method || (exposed && (*e).kind != ExprKind::ExprUnary)) }
+        None => {}
+    }
+    match (*e).right {
+        Some(x) => { checker_loop_scan_expr(t, &(*x), base, first, exposed) }
+        None => {}
+    }
+    match (*e).else_expr {
+        Some(x) => { checker_loop_scan_expr(t, &(*x), base, first, exposed) }
+        None => {}
+    }
+    checker_loop_scan_block(t, (*e).block, base, first)
+    checker_loop_scan_block(t, (*e).handler_block, base, first)
+    match (*e).closure_body {
+        Some(x) => { checker_loop_scan_expr(t, &(*x), base, first, true) }
+        None => {}
+    }
+    var args = (*e).args
+    while true {
+        match args {
+            None => { break }
+            Some(a) => {
+                checker_loop_scan_expr(t, &(*a).head, base, first, true)
+                args = (*a).tail
+            }
+        }
+    }
+    var fields = (*e).fields
+    while true {
+        match fields {
+            None => { break }
+            Some(f) => {
+                checker_loop_scan_expr(t, &(*f).head.value, base, first, true)
+                fields = (*f).tail
+            }
+        }
+    }
+    var arms = (*e).arms
+    while true {
+        match arms {
+            None => { break }
+            Some(a) => {
+                match (*a).head.guard {
+                    Some(g) => { checker_loop_scan_expr(t, &(*g), base, first, false) }
+                    None => {}
+                }
+                checker_loop_scan_expr(t, &(*a).head.body, base, first, exposed)
+                arms = (*a).tail
+            }
+        }
+    }
+}
+
+fn checker_loop_scan_block(t: *mut ConstIntTable, body: Option<Box<Block>>, base: i64, first: i64) with Mut, Panic, Div, Alloc {
+    match body {
+        None => {}
+        Some(b) => {
+            checker_push_const_mark(t)
+            var cur = (*b).stmts
+            while true {
+                match cur {
+                    None => { break }
+                    Some(node) => {
+                        let s = &(*node).head
+                        match (*s).expr {
+                            Some(x) => { checker_loop_scan_expr(t, &(*x), base, first, false) }
+                            None => {}
+                        }
+                        if (*s).kind == StmtKind::StmtAssign {
+                            checker_loop_store(t, s, base, first)
+                        } else if (*s).kind == StmtKind::StmtLet || (*s).kind == StmtKind::StmtVar {
+                            checker_const_reference(t, (*s).name, (*s).expr)
+                        }
+                        cur = (*node).tail
+                    }
+                }
+            }
+            checker_const_finish_block(t, true)
+        }
+    }
+}
+
+fn checker_loop_head(t: *mut ConstIntTable, guard: Option<Box<Expr>>, body: Option<Box<Block>>) with Mut, Panic, Div, Alloc {
+    let base = (*t).count
+    if base == 0 { return }
+    let first = (*t).next_witness
+    while true {
+        let before = (*t).count
+        match guard {
+            Some(g) => { checker_loop_scan_expr(t, &(*g), base, first, false) }
+            None => {}
+        }
+        checker_loop_scan_block(t, body, base, first)
+        if before == (*t).count { break }
+    }
+}
+
 // Loop pre-widen. A loop body is checked once, but it runs 0+ times. A use of a
 // binding inside the body may therefore see the value the PREVIOUS iteration
 // assigned, not the pre-loop value. checker_merge_ns_reassigned_inplace widens
@@ -15746,6 +15950,7 @@ fn checker_loop_prewiden_block(c: *mut Checker, blk: &Option<Box<Block> >) with 
 // release_exclusive_borrows before the body — is faithful to the by-value original.
 // While is SIMPLER than if: it has NO refine_cond_env narrowing, so none is added here.
 fn checker_check_while_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
+    checker_loop_head((*c).const_ints, e.left, e.block)
     // The condition is re-evaluated each iteration, so it is widened too.
     checker_loop_prewiden_block(c, &e.block)
     // Condition (via the *mut spine). Must be bool.
@@ -15809,6 +16014,7 @@ fn checker_check_while_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
 // Keep the original depth guard, borrow release, body check and unit result.
 // Unlike the existing inplace while handler, this does not add NS widening.
 fn checker_check_loop_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
+    checker_loop_head((*c).const_ints, None, e.block)
     checker_loop_prewiden_block(c, &e.block)
     if (*c).loop_depth >= MAX_LOOP_DEPTH {
         checker_report_error_at_inplace(c, e.span, 62, (*c).loop_depth, MAX_LOOP_DEPTH, 0)
@@ -15865,6 +16071,8 @@ fn checker_check_for_in_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with
     type_env_push_scope_mut(&!(*c).env)
     borrow_push_scope_mut(&!(*c).borrows)
     checker_push_const_scope_inplace(c)
+    checker_const_record((*c).const_ints, e.name, 0, 0)
+    checker_loop_head((*c).const_ints, None, e.block)
     type_env_bind_mut(&!(*c).env, e.name, checker_iteration_element((*c).structs, iter_ty), false)
     (*c).loop_depth = (*c).loop_depth + 1
     borrow_release_exclusive_borrows_mut(&!(*c).borrows)
@@ -53383,6 +53591,8 @@ impl Checker {
         type_env_push_scope_mut(&!c.env)
         c.borrows = c.borrows.push_scope()
         c = c.push_const_scope()
+        checker_const_record(c.const_ints, e.name, 0, 0)
+        checker_loop_head(c.const_ints, None, e.block)
         type_env_bind_mut(&!c.env, e.name, checker_iteration_element(c.structs, iter_pair.1), false)
         c.loop_depth = c.loop_depth + 1
         c.borrows = c.borrows.release_exclusive_borrows()
@@ -53415,6 +53625,7 @@ impl Checker {
     }
 
     fn check_while_expr(self, e: Expr) -> (Checker, TypeEntry) with Mut, Panic, Div, Alloc, IO {
+        checker_loop_head(self.const_ints, e.left, e.block)
         let linear_entry = borrow_loop_entry(&self.borrows)
         let cond_pair = self.check_opt_expr(e.left)
         var c = cond_pair.0
@@ -53463,6 +53674,7 @@ impl Checker {
     }
 
     fn check_loop_expr(self, e: Expr) -> (Checker, TypeEntry) with Mut, Panic, Div, Alloc, IO {
+        checker_loop_head(self.const_ints, None, e.block)
         var c = self
         // Check loop depth limit before incrementing
         let depth_pair = c.check_loop_depth(e.span)
