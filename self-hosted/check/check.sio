@@ -7259,7 +7259,7 @@ fn checker_collect_fn_def_inplace(c: *mut Checker, opt: Option<Box<FnDef> >, vis
                 self_type_name: Name { buf: [0; 384], len: 0 },
                 self_type_entry: ty_unit(),
                 receiver_mode: 0,
-                forwards_once: checker_invokes_callback_once((*c).structs, (*fd).params, (*fd).body.stmts),
+                forwards_once: checker_invokes_callback_once((*c).ontology_items, (*fd).params, (*fd).body.stmts),
                 observed_owners: None,
                 effects: kernel_effects,
                 effect_count: kernel_effect_count,
@@ -32465,11 +32465,37 @@ fn checker_ontology_boundary_check_call_arg_contract_inplace(c: *mut Checker, ar
 
 // Named projections can be reordered or renamed. Count selectors for this
 // owner against its declaration. The suffix check also excludes extra uses.
-fn checker_once_record_width(structs: *mut StructTable, name: Name, temp: Name, tail: Option<Box<StmtList>>) -> i64 with Mut, Panic, Div, Alloc {
+fn checker_once_record_width(items: Option<Box<ItemList>>, name: Name, temp: Name, tail: Option<Box<StmtList>>) -> i64 with Mut, Panic, Div, Alloc {
+    // Signature collection may precede the declaration. A merged program
+    // with ambiguous names cannot certify the split by spelling alone.
+    var cur = items
+    var width: i64 = -1
+    while true {
+        match cur {
+            None => break,
+            Some(node) => {
+                if (*node).head.kind == ItemKind::ItemStruct {
+                    match (*node).head.struct_def {
+                        None => {}
+                        Some(sd) => {
+                            if name_eq((*sd).name, name) {
+                                if width >= 0 { return -1 }
+                                width = checker_once_fields((*sd).fields, temp, tail)
+                                if width <= 0 { return -1 }
+                            }
+                        }
+                    }
+                }
+                cur = (*node).tail
+            }
+        }
+    }
+    width
+}
+
+fn checker_once_fields(declared: Option<Box<FieldDefList>>, temp: Name, tail: Option<Box<StmtList>>) -> i64 with Mut, Panic, Div, Alloc {
     if !ast_once_temp(temp) { return -1 }
-    let idx = struct_table_find(structs, name)
-    if idx < 0 { return -1 }
-    var fields = (*structs).entries[idx].fields
+    var fields = declared
     var width: i64 = 0
     while true {
         match fields {
@@ -32486,7 +32512,7 @@ fn checker_once_record_width(structs: *mut StructTable, name: Name, temp: Name, 
 
 // A one-call contract permits ordinary closure dispatch. Only the stricter
 // permutation certificate above authorizes eliding the body in lowering.
-fn checker_invokes_callback_once(structs: *mut StructTable, params: Option<Box<ParamList>>, stmts: Option<Box<StmtList>>) -> bool with Mut, Panic, Div, Alloc {
+fn checker_invokes_callback_once(items: Option<Box<ItemList>>, params: Option<Box<ParamList>>, stmts: Option<Box<StmtList>>) -> bool with Mut, Panic, Div, Alloc {
     var callback = empty_name()
     match params {
         None => return false,
@@ -32513,20 +32539,20 @@ fn checker_invokes_callback_once(structs: *mut StructTable, params: Option<Box<P
                         }
                     }
                 }
-                if checker_once_scope(structs, stmts, callback, name, true) != 1 { return false }
+                if checker_once_scope(items, stmts, callback, name, true) != 1 { return false }
                 arity = arity + 1
                 cur = (*p).tail
             }
         }
     }
-    checker_once_scope(structs, stmts, callback, empty_name(), true) == arity
+    checker_once_scope(items, stmts, callback, empty_name(), true) == arity
 }
 
 // An initializer sees only the preceding names. A local must occur once
 // in its suffix on every path. Only the total query starts suffix checks,
 // so long chains do not recursively enumerate substitutions. Subtract the
 // internal uses of each local (one per component for split temporaries).
-fn checker_once_scope(structs: *mut StructTable, stmts: Option<Box<StmtList>>, first: Name, query: Name, outer: bool) -> i64 with Mut, Panic, Div, Alloc {
+fn checker_once_scope(items: Option<Box<ItemList>>, stmts: Option<Box<StmtList>>, first: Name, query: Name, outer: bool) -> i64 with Mut, Panic, Div, Alloc {
     var callback = first
     var cur = stmts
     var uses: i64 = 0
@@ -32546,7 +32572,7 @@ fn checker_once_scope(structs: *mut StructTable, stmts: Option<Box<StmtList>>, f
                             }
                             None => return -1
                         }
-                        let n = checker_once_child(structs, tail, callback, query)
+                        let n = checker_once_child(items, tail, callback, query)
                         if n < 0 { return -1 }
                         return uses + n - internal
                     }
@@ -32562,7 +32588,7 @@ fn checker_once_scope(structs: *mut StructTable, stmts: Option<Box<StmtList>>, f
                                     if query.len == 0 && !ast_once_split(local, required, (*node).tail) { return -1 }
                                 } else if (*marker).kind == ExprKind::ExprIdent {
                                     if query.len == 0 {
-                                        required = checker_once_record_width(structs, (*marker).name, local, (*node).tail)
+                                        required = checker_once_record_width(items, (*marker).name, local, (*node).tail)
                                         if required <= 0 { return -1 }
                                     }
                                 } else { return -1 }
@@ -32578,7 +32604,7 @@ fn checker_once_scope(structs: *mut StructTable, stmts: Option<Box<StmtList>>, f
                                     if query.len == 0 || name_eq(query, callback) { uses = uses + 1 }
                                     callback = local
                                 } else {
-                                    let n = checker_once_uses(structs, &(*rhs), callback, query)
+                                    let n = checker_once_uses(items, &(*rhs), callback, query)
                                     if n < 0 { return -1 }
                                     uses = uses + n
                                 }
@@ -32586,7 +32612,7 @@ fn checker_once_scope(structs: *mut StructTable, stmts: Option<Box<StmtList>>, f
                         }
                         cur = (*node).tail
                         if query.len == 0 {
-                            if checker_once_scope(structs, cur, callback, local, outer) != required { return -1 }
+                            if checker_once_scope(items, cur, callback, local, outer) != required { return -1 }
                             internal = internal + required
                         }
                     }
@@ -32597,21 +32623,21 @@ fn checker_once_scope(structs: *mut StructTable, stmts: Option<Box<StmtList>>, f
     -1
 }
 
-fn checker_once_block(structs: *mut StructTable, block: Option<Box<Block>>, callback: Name, query: Name) -> i64 with Mut, Panic, Div, Alloc {
+fn checker_once_block(items: Option<Box<ItemList>>, block: Option<Box<Block>>, callback: Name, query: Name) -> i64 with Mut, Panic, Div, Alloc {
     match block {
         None => -1,
-        Some(b) => checker_once_scope(structs, (*b).stmts, callback, query, false)
+        Some(b) => checker_once_scope(items, (*b).stmts, callback, query, false)
     }
 }
 
-fn checker_once_child(structs: *mut StructTable, child: Option<Box<Expr>>, callback: Name, query: Name) -> i64 with Mut, Panic, Div, Alloc {
+fn checker_once_child(items: Option<Box<ItemList>>, child: Option<Box<Expr>>, callback: Name, query: Name) -> i64 with Mut, Panic, Div, Alloc {
     match child {
         None => -1,
-        Some(x) => checker_once_uses(structs, &(*x), callback, query)
+        Some(x) => checker_once_uses(items, &(*x), callback, query)
     }
 }
 
-fn checker_once_uses(structs: *mut StructTable, e: &Expr, callback: Name, query: Name) -> i64 with Mut, Panic, Div, Alloc {
+fn checker_once_uses(items: Option<Box<ItemList>>, e: &Expr, callback: Name, query: Name) -> i64 with Mut, Panic, Div, Alloc {
     if (*e).kind == ExprKind::ExprIdent {
         // A callback in value position could escape or be called again.
         if name_eq((*e).name, callback) { return -1 }
@@ -32625,7 +32651,7 @@ fn checker_once_uses(structs: *mut StructTable, e: &Expr, callback: Name, query:
             Some(owner) => {
                 if (*owner).kind != ExprKind::ExprIdent || !ast_once_temp((*owner).name) { return -1 }
                 if (*e).name.len == 0 { return -1 }
-                return checker_once_uses(structs, &(*owner), callback, query)
+                return checker_once_uses(items, &(*owner), callback, query)
             }
         }
     }
@@ -32636,7 +32662,7 @@ fn checker_once_uses(structs: *mut StructTable, e: &Expr, callback: Name, query:
             match fields {
                 None => break,
                 Some(field) => {
-                    let n = checker_once_uses(structs, &(*field).head.value, callback, query)
+                    let n = checker_once_uses(items, &(*field).head.value, callback, query)
                     if n < 0 { return -1 }
                     total = total + n
                     fields = (*field).tail
@@ -32662,7 +32688,7 @@ fn checker_once_uses(structs: *mut StructTable, e: &Expr, callback: Name, query:
                 None => break,
                 Some(a) => {
                     if (*a).label.len != 0 { return -1 }
-                    let n = checker_once_uses(structs, &(*a).head, callback, query)
+                    let n = checker_once_uses(items, &(*a).head, callback, query)
                     if n < 0 { return -1 }
                     uses = uses + n
                     args = (*a).tail
@@ -32673,19 +32699,19 @@ fn checker_once_uses(structs: *mut StructTable, e: &Expr, callback: Name, query:
     }
     if (*e).kind == ExprKind::ExprUnary {
         if (*e).un_op != UnaryOp::OpNeg && (*e).un_op != UnaryOp::OpNot && (*e).un_op != UnaryOp::OpBitNot { return -1 }
-        return checker_once_child(structs, (*e).left, callback, query)
+        return checker_once_child(items, (*e).left, callback, query)
     }
-    if (*e).kind == ExprKind::ExprBlock { return checker_once_block(structs, (*e).block, callback, query) }
+    if (*e).kind == ExprKind::ExprBlock { return checker_once_block(items, (*e).block, callback, query) }
     if (*e).kind == ExprKind::ExprIf {
-        let guard = checker_once_child(structs, (*e).left, callback, query)
-        let yes = checker_once_block(structs, (*e).block, callback, query)
-        let no = checker_once_child(structs, (*e).else_expr, callback, query)
+        let guard = checker_once_child(items, (*e).left, callback, query)
+        let yes = checker_once_block(items, (*e).block, callback, query)
+        let no = checker_once_child(items, (*e).else_expr, callback, query)
         if guard < 0 || yes < 0 || yes != no { return -1 }
         return guard + yes
     }
     if (*e).kind == ExprKind::ExprBinary {
-        let left = checker_once_child(structs, (*e).left, callback, query)
-        let right = checker_once_child(structs, (*e).right, callback, query)
+        let left = checker_once_child(items, (*e).left, callback, query)
+        let right = checker_once_child(items, (*e).right, callback, query)
         if left < 0 || right < 0 { return -1 }
         // The right operand of a short circuit can be skipped.
         if ((*e).bin_op == BinaryOp::OpAnd || (*e).bin_op == BinaryOp::OpOr) && right != 0 { return -1 }
@@ -46954,7 +46980,7 @@ impl Checker {
                     self_type_name: Name { buf: [0; 384], len: 0 },
                     self_type_entry: ty_unit(),
                     receiver_mode: 0,
-                    forwards_once: checker_invokes_callback_once(c.structs, (*fd).params, (*fd).body.stmts),
+                    forwards_once: checker_invokes_callback_once(c.ontology_items, (*fd).params, (*fd).body.stmts),
                     observed_owners: None,
                     effects: kernel_effects,
                     effect_count: kernel_effect_count,
