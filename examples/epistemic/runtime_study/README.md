@@ -209,6 +209,47 @@ and AArch64 output with 160 Lean rows including the i64 boundary and
 cross-reads files from the other target. The proof assumes decoded
 words and excludes device authenticity, IO and machine-code correctness.
 
+### At most one delivery per receipt
+
+Use `consume_sample_at(id,family,path,device,sequence,captured,now,max_age,receipt,inputs...)`
+when multiple workers can compete to use an observation. It has the same
+effects, result and validation rules as `replay_sample_at`. After checking
+the stamp, time, observations, model premises and signed claim, the runtime
+publishes a byte-identical V6 copy at the caller's receipt path. Linux
+`linkat` publishes without replacement. Only a successful publisher with
+confirmed directory sync receives the witness. An existing name or IO error
+returns failure 1. Invalid records never compete for the name.
+
+Run this after the `window` example in the same shell.
+
+```bash
+"$SOUC_BIN" build examples/epistemic/runtime_study/consume.sio -o "$work/consume"
+(cd "$work" && ./consume && ./consume && cmp sample.evd 17-23.used)
+# study 42 contrast -7
+# study 42 failure 1
+```
+
+All consumers must use a stable shared receipt name per acquisition in a
+trusted directory with atomic no-replace publication. Keep that name in
+place. The example uses the device and sequence within one study. A
+different name, deletion, filesystem rollback, or use of the read-only
+replay API bypasses this policy. A receipt contains the observations and
+needs the same access controls as the source. The check uses the supplied
+time, even if publication takes longer.
+
+A pre-link failure allows a retry. If directory sync fails after linking,
+the caller sees failure 1 and the visible receipt prevents another
+delivery while it remains present. A crash can also leave zero deliveries.
+The receipt alone does not establish that a handler ran or committed a
+downstream effect.
+
+[SampleConsumption.lean](../../../formal/SampleConsumption.lean) connects
+the V6 validation predicate to delivery and proves at most one delivery
+over any list of attempts ordered by exclusive publication for one name.
+It assumes the filesystem semantics above. The runtime gate exercises
+competing Linux x86-64 and AArch64 processes, stale and corrupted records,
+source models, all 49 built-in models and injected publication failures.
+
 ## Reproduction and proof boundary
 
 Run `bash scripts/ci/runtime_study_gate.sh` on x86-64 Linux with
