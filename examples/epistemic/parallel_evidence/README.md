@@ -115,3 +115,48 @@ finite relations, ownership states, group ordering and cancellation models.
 The scripts compare generated programs with those models on bounded inputs.
 This leaves the full compiler, arbitrary user-defined relations, the mapping
 from compiler tables to graph edges and kernel scheduling outside the proof.
+
+## Route a live attempt by metadata
+
+[pattern.sio](pattern.sio) puts an actual `EvidenceAttempt<rate,S42>`
+inside a sample inside a packet. Each invocation acquires once. Calling
+`resolve_evidence` on the selected arm consumes that attempt, including
+when the denominator is zero. The example prints `108 308 208 302`.
+
+```sio
+match p {
+    Packet { sample:Sample { attempt:a, seq:2 }, ready:true } if allow =>
+        100 + resolve_evidence(a,good,bad),
+    Packet { ready:false, sample:Sample { seq:2, attempt:b } } =>
+        200 + resolve_evidence(b,good,bad),
+    Packet { sample:Sample { attempt:c, .. }, .. } =>
+        300 + resolve_evidence(c,good,bad),
+}
+```
+
+An attempt or failure can move to a new binding as a whole. Its internal
+representation cannot be matched as a scalar, tuple or record. Resolve
+the attempt first and use `failure_code` in the failure handler.
+
+A field test that fails skips the guard. A false guard resumes matching
+with every linear owner intact. A guard must be Boolean and cannot
+consume an attempt. Field bindings belong to their arm. Omitting a
+linear field, discarding it via a wildcard or using it twice is an
+error. A missed arm also leaves resources from the enclosing scope live.
+
+For a strict linear record the checker accepts an unguarded fallback
+or two unguarded arms whose only tests are opposite Booleans on the
+same field path. For more elaborate partitions include a fallback
+(E477). Nested struct patterns support integer and Boolean literal
+tests. Use `let Packet { sample:Sample { attempt:t, .. }, .. } = p`
+for an unconditional transfer. A refutable record let is rejected
+(E478). Use match when the field value affects the decision.
+
+Run `bash scripts/ci/linear_pattern_gate.sh --native` and
+`bash scripts/ci/linear_pattern_gate.sh --arm64` with the pinned Lean
+toolchain and QEMU on x86-64. The [Lean model](../../../formal/LinearEvidencePattern.lean)
+uses distinct positions for owners, even with identical family and study
+types. It verifies the permutation criterion and the guard and coverage
+rules. The gate compares all 27 three-use sequences with the compiler.
+Tests exercise the parser and emitted branches. The model assumes a
+faithful assignment of positions to fields.

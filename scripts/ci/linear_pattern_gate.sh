@@ -1,0 +1,222 @@
+#!/usr/bin/env bash
+# ADR-009. Test metadata before transferring a live acquisition.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+source scripts/lib/resolve_souc.sh
+sounio_require_souc
+export SOUNIO_STDLIB_PATH="$PWD/stdlib"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+export LEAN_PATH="$tmp"
+lean4() { "${LEAN_BIN:-lean}" -DwarningAsError=true "$@"; }
+version=$(sed 's/.*:v//' formal/lean-toolchain)
+[[ $(lean4 --version) == "Lean (version $version,"* ]]
+lean4 -o "$tmp/LinearEvidencePattern.olean" formal/LinearEvidencePattern.lean | tee "$tmp/audit"
+[[ $(grep -c "^'LinearEvidencePattern\." "$tmp/audit") == 17 ]]
+if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/audit";then exit 1;fi
+printf 'import LinearEvidencePattern\n#eval LinearEvidencePattern.rows\n' >"$tmp/rows.lean"
+lean4 "$tmp/rows.lean" >"$tmp/reference"
+target=()
+runner=()
+case ${1:---native} in
+    --native) ;;
+    --arm64) target=(--target aarch64-linux)
+        if [[ $(uname -m) != aarch64 ]];then runner=(qemu-aarch64);fi ;;
+    *) exit 2 ;;
+esac
+src=examples/epistemic/parallel_evidence/pattern.sio
+file=$tmp/client.sio
+build() {
+    rm -f "$tmp/main"
+    "$SOUC_BIN" build "$file" "${target[@]}" -o "$tmp/main" >"$tmp/log" 2>&1
+}
+reject() {
+    if build || [[ -e "$tmp/main" ]] || ! grep -Fq "error[$1]" "$tmp/log"; then
+        cat "$file" "$tmp/log"
+        echo "expected $1" >&2
+        exit 1
+    fi
+}
+check() {
+    build || { cat "$file" "$tmp/log";exit 1; }
+    timeout 12 "${runner[@]}" "$tmp/main" >"$tmp/got"
+    printf '%s\n' "$1" | cmp - "$tmp/got"
+}
+cp "$src" "$file"
+check '108 308 208 302'
+# A primitive owner can move to a binder but has no visible fields.
+sed '/^fn route/,$d' "$src" >"$tmp/opaque"
+cat >>"$tmp/opaque" <<'SIO'
+fn run(i:i64) -> i64 with Epistemic {
+    let a = try_evidence(42,rate,16,i)
+    match a { v => resolve_evidence(v,good,bad) }
+}
+fn main() -> i64 with Epistemic, IO {
+    print_int(run(2)) print(" ") print_int(run(0)) print("\n")
+    0
+}
+SIO
+cp "$tmp/opaque" "$file"
+check '8 2'
+for pat in '0' 'true' '(x,y)' 'Packet { ready:r, .. }';do
+    sed "s/v => resolve_evidence(v,good,bad)/$pat => 42/" "$tmp/opaque" >"$file"
+    reject E478
+    sed "s/{ failure_code(e) }/{ match e { $pat => 42 } }/" "$tmp/opaque" >"$file"
+    reject E478
+done
+sed 's/v => resolve_evidence/v if false => resolve_evidence/' "$tmp/opaque" >"$file"
+reject E477
+sed 's/match a { v => resolve_evidence(v,good,bad) }/let (x,y) = a\n    42/' "$tmp/opaque" >"$file"
+reject E478
+echo 'Opaque acquisitions and failures transferred only through whole-value bindings'
+sed '/^fn route/,/^}/c\fn route(p:Packet, allow:bool) -> i64 with Epistemic {\n    let Packet { sample:Sample { attempt:t, seq:i }, ready:r } = p\n    resolve_evidence(t,good,bad) + i\n}' "$src" >"$tmp/let"
+cp "$tmp/let" "$file"
+check '10 10 10 2'
+sed 's/seq:i }/seq:2 }/' "$tmp/let" >"$file"
+reject E478
+sed 's/sample:Sample {/sample:Packet {/' "$tmp/let" >"$file"
+reject E478
+sed '/attempt:c/d' "$src" >"$file"
+reject E477
+sed 's/ready:true } if/ready:1 } if/' "$src" >"$file"
+reject E478
+sed 's/attempt:a, seq:2/attempt:a, seq:true/' "$src" >"$file"
+reject E478
+sed 's/attempt:a, seq:2/attempt:a, seq:2, seq:2/' "$src" >"$file"
+reject E478
+# A guard may not consume an owner, even when the arm body does not use it.
+sed 's/if allow => 100 + resolve_evidence(a,good,bad)/if resolve_evidence(a,good,bad) > 0 => 100/' "$src" >"$file"
+reject E039
+echo 'Nested match, failed guard, recovery and destructuring passed'
+sed 's/if allow =>/if 7 =>/' "$src" >"$file"
+reject E006
+sed 's/attempt:a, seq:2/attempt:a, unknown:2/' "$src" >"$file"
+reject E012
+sed 's/attempt:a, seq:2/attempt:a, attempt:d, seq:2/' "$src" >"$file"
+reject E039
+sed 's/attempt:a, seq:2/attempt:_, seq:2/;s/100 + resolve_evidence(a,good,bad)/100/' "$src" >"$file"
+reject E040
+
+# A missed arm leaves a different outer state from a consuming arm.
+cat >"$file" <<'SIO'
+linear struct Resource { n:i64 }
+struct Tag { ok:bool }
+fn take(r:Resource) -> i64 { r.n }
+fn run(t:Tag) -> i64 {
+    let r = Resource { n:42 }
+    match t { Tag { ok:true } => take(r) }
+}
+fn main() -> i64 with IO { print_int(run(Tag { ok:false })) 0 }
+SIO
+reject E040
+# Complementary Boolean tests must be unguarded, on the same nested
+# field, and free of further constraints.
+cat >"$tmp/bools" <<'SIO'
+linear struct Resource { n:i64 }
+linear struct Inner { flag:bool, r:Resource }
+linear struct Outer { flag:bool, inner:Inner }
+fn take(r:Resource) -> i64 { r.n }
+fn route(o:Outer) -> i64 {
+    match o {
+        Outer { inner:Inner { r:x, flag:true }, .. } => 10 + take(x),
+        Outer { inner:Inner { flag:false, r:y }, .. } => 20 + take(y),
+    }
+}
+fn run(b:bool) -> i64 {
+    let r = Resource { n:3 }
+    let inner = Inner { flag:b, r:r }
+    route(Outer { flag:false, inner:inner })
+}
+fn main() -> i64 with IO {
+    print_int(run(true)) print(" ") print_int(run(false)) print("\n")
+    0
+}
+SIO
+cp "$tmp/bools" "$file"
+check '13 23'
+sed 's/flag:false, r:y }, ../r:y, .. }, flag:false/' "$tmp/bools" >"$file"
+reject E477
+sed 's/flag:false, r:y }, ../flag:false, r:y }, flag:false/' "$tmp/bools" >"$file"
+reject E477
+sed 's/=> 20/if true => 20/' "$tmp/bools" >"$file"
+reject E477
+# A failed field test skips a side-effecting guard. A failed guard
+# leaves an outer scalar of the same name visible to the next arm.
+sed 's/fn route(p:Packet, allow:bool) -> i64 with Epistemic {/fn seen(b:bool) -> bool with IO { print("g") b }\nfn route(p:Packet, allow:bool) -> i64 with Epistemic, IO {\n    let a = 300/;s/if allow =>/if seen(allow) =>/;s/300 + resolve/a + resolve/;s/allow:bool) -> i64 with Epistemic {/allow:bool) -> i64 with Epistemic, IO {/' "$src" >"$file"
+check 'g108 g308 208 302'
+sed -n '1p;4,5p' "$src" >"$tmp/base"
+cat >>"$tmp/base" <<'SIO'
+linear struct Pair { x: EvidenceAttempt<rate,S42>, y: EvidenceAttempt<rate,S42> }
+linear struct Batch { p: Pair, z: EvidenceAttempt<rate,S42>, id: i64 }
+fn take(t:EvidenceAttempt<rate,S42>) -> i64 with Epistemic { resolve_evidence(t,good,bad) }
+fn score(b:Batch) -> i64 with Epistemic {
+    match b {
+SIO
+cat >"$tmp/end" <<'SIO'
+        Batch { p:Pair { x:a, y:b }, z:c, .. } => take(c)*100 + take(b)*10 + take(a),
+    }
+}
+fn run(i:i64) -> i64 with Epistemic {
+    let x = try_evidence(42,rate,2,1)
+    let y = try_evidence(42,rate,4,1)
+    let z = try_evidence(42,rate,6,1)
+    score(Batch { p:Pair { x:x, y:y }, z:z, id:i })
+}
+fn main() -> i64 with IO, Epistemic {
+    print_int(run(1)) print(" ") print_int(run(0)) print("\n")
+    0
+}
+SIO
+names=(a b c)
+{
+    sed '/^    match b/,$d' "$tmp/base"
+    echo '    let Batch { p:Pair { x:a, y:t }, z:c, id:i } = b'
+    echo '    take(a)*100 + take(t)*10 + take(c) + i'
+    sed -n '/^}/,$p' "$tmp/end"
+} >"$tmp/split"
+cp "$tmp/split" "$file"
+check '247 246'
+sed 's/y:t/../;s/take(t)/0/' "$tmp/split" >"$file"
+reject E040
+yes=0
+no=0
+while read -r i j k expected;do
+    {
+        cat "$tmp/base"
+        echo "        Batch { p:Pair { x:a, y:b }, z:c, id:1 } => take(${names[i]})*100 + take(${names[j]})*10 + take(${names[k]}),"
+        cat "$tmp/end"
+    } >"$file"
+    if ((expected));then
+        check "$expected 642"
+        yes=$((yes+1))
+    else
+        reject E039
+        no=$((no+1))
+    fi
+done <"$tmp/reference"
+[[ $yes == 6 && $no == 21 ]]
+# Nested patterns respect module visibility at each field.
+cat >"$tmp/items.sio" <<'SIO'
+pub linear struct Item { pub id:i64 }
+pub linear struct Case { pub ticket:Item, pub flag:bool }
+pub fn issue(i:i64) -> Case {
+    Case { ticket: Item { id:i }, flag:i == 3 }
+}
+SIO
+cat >"$file" <<'SIO'
+use items::*
+fn run(r:Case) -> i64 {
+    match r {
+        Case { flag:true, ticket:Item { id:i } } => i+10,
+        Case { ticket:Item { id:j }, flag:false } => j+20,
+    }
+}
+fn main() -> i64 with IO {
+    print_int(run(issue(3))) print(" ") print_int(run(issue(9))) print("\n")
+    0
+}
+SIO
+check '13 29'
+sed -i 's/pub id/id/' "$tmp/items.sio"
+reject E259
+echo "LINEAR_PATTERN_OK accepted=$yes rejected=$no module_visibility=passed"
