@@ -51909,6 +51909,56 @@ impl Lowerer {
         lo
     }
 
+    fn lower_dispatch_study(self, e: &Expr) -> (Lowerer,i64) with Mut, Panic, Div, Alloc, IO {
+        let source = self.fo_lower_nth_arg_value(&e.args,0)
+        var lo = source.0
+        let actual = ev_get(&!lo,source.1,3)
+        let result = lowerer_fresh_reg_mut(&!lo)
+        let done = lowerer_fresh_label_mut(&!lo)
+        var cur = (*e).args
+        var remaining = lo.expr_list_len_ref(&cur)
+        while remaining > 2 {
+            let family = open_study_family(cur)
+            if family == 0 { break }
+            match cur { Some(prev) => { cur = (*prev).tail }, None => break }
+            match cur { Some(selector) => { cur = (*selector).tail }, None => break }
+            match cur {
+                Some(a) => {
+                    let next = lowerer_fresh_label_mut(&!lo)
+                    let expected = lowerer_emit_i64_const_mut(&!lo,family)
+                    let hit = worker_binary(&!lo,actual,BinaryOp::OpEq,expected)
+                    lowerer_emit_mut(&!lo,ir_branch_false(hit,next))
+                    let call = lo.emit_runtime_call1((*a).head.name,source.1)
+                    lo = call.0
+                    lowerer_emit_mut(&!lo,ir_copy(result,call.1))
+                    lowerer_emit_mut(&!lo,ir_jump(done))
+                    lowerer_emit_mut(&!lo,ir_label(next))
+                }
+                None => break
+            }
+            remaining = remaining-2
+        }
+        if remaining == 2 {
+            match cur { Some(prev) => { cur = (*prev).tail }, None => {} }
+            match cur {
+                Some(last) => {
+                    let name = (*last).head.name
+                    let fn_id = lowerer_find_or_add_fn_id_mut(&!lo,name)
+                    let id = ev_get(&!lo,source.1,0)
+                    let reason = ev_get(&!lo,source.1,2)
+                    let tail = ir_reg_list_cons(actual,Some(Box::new(ir_reg_list_single(reason))))
+                    let args = Some(Box::new(ir_reg_list_cons(id,Some(Box::new(tail)))))
+                    lowerer_emit_mut(&!lo,ir_call(result,fn_id,name,args,3))
+                    lowerer_emit_mut(&!lo,ir_label(done))
+                    return (lo,result)
+                }
+                None => {}
+            }
+        }
+        lowerer_mark_hard_error(&!lo)
+        (lo,0-1)
+    }
+
     fn lower_study_route(self, e: &Expr) -> (Lowerer,i64) with Mut, Panic, Div, Alloc, IO {
         let bounds = evidence_route_bounds(e)
         let source = self.fo_lower_nth_arg_value(&(*e).args,0)
@@ -52391,6 +52441,7 @@ impl Lowerer {
         }
         if op >= 354 && op <= 356 { return lo.lower_clock_checkpoint(e,op) }
         if op >= 351 && op <= 353 { return lo.lower_clock_call(e,op) }
+        if op == 358 { return lo.lower_dispatch_study(e) }
         if op == 345 { return lo.lower_study_route(e) }
         if op != 298 && op != 307 && op != 308 && !record && !replay && !dynamic {
             let packet = lo.fo_lower_nth_arg_value(&(*e).args,0)
@@ -52655,7 +52706,11 @@ impl Lowerer {
                 lowerer_emit_mut(&!lo,ir_copy(data,reason))
                 lowerer_emit_mut(&!lo,ir_label(done))
                 let packet = lowerer_fresh_reg_mut(&!lo)
-                lowerer_emit_mut(&!lo,ir_alloc_array(packet,24,3))
+                if op == 357 {
+                    lowerer_emit_mut(&!lo,ir_alloc_array(packet,32,4))
+                    let family_word = lowerer_emit_i64_const_mut(&!lo,evidence_tag_family(tag))
+                    ev_set(&!lo,packet,3,family_word)
+                } else { lowerer_emit_mut(&!lo,ir_alloc_array(packet,24,3)) }
                 let identity = if dynamic { study } else { lowerer_emit_i64_const_mut(&!lo,tag) }
                 ev_set(&!lo,packet,0,identity)
                 ev_set(&!lo,packet,1,data)

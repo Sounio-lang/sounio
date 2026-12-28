@@ -115,6 +115,9 @@ def generate (dir : String) (study : Option Nat := none) : IO Unit := do
   let mut writer := "fn main() -> i64 with IO, Epistemic, Panic {\n"
   let mut pinned := "fn main() -> i64 with IO, Epistemic {\n"
   let mut mismatch := pinned
+  let mut openCases := pinned
+  let mut receivers := "fn abstain(id:i64,family:i64,reason:i64) -> i64 { 0-999 }\n"
+  let mut arms := ""
   let mut sampleWriter := pinned
   let mut sampleReader := pinned
   let mut keyedReader := pinned
@@ -141,7 +144,12 @@ def generate (dir : String) (study : Option Nat := none) : IO Unit := do
       defs := defs ++ s!"fn ok{k}(w:FiniteEvidence<{name},{indexType}>) -> i64 with Epistemic " ++
         "{ let p = freeze_payload(w) " ++ get ++ " }\n" ++
         s!"fn bad{k}(e:EvidenceFailure<{name},{indexType}>) -> i64 with Epistemic " ++ "{ 0-failure_code(e) }\n"
+      if study.isSome then
+        receivers := receivers ++ s!"fn take{k}(t:EvidenceAttempt<{name},RuntimeStudy>) -> i64 with Epistemic " ++
+          "{ resolve_evidence(t," ++ s!"ok{k},bad{k}" ++ ") }\n"
+        arms := arms ++ s!",\"{name}\",take{k}"
     if study.isSome then
+      openCases := openCases ++ s!"    let t{n} = try_open_study({idArg},\"{name}\",{args}{bound})\n    print_int(route(t{n})) print(\"\\n\")\n"
       let sample := s!"{idArg},\"{name}\",\"{path}.sample\",17,23,100"
       let emit := fun (callText : String) =>
         s!"    let t{n} = {callText}\n    print_int(resolve_evidence(t{n},ok{k},bad{k})) print(\"\\n\")\n"
@@ -164,6 +172,8 @@ def generate (dir : String) (study : Option Nat := none) : IO Unit := do
   IO.FS.writeFile (dir ++ "/builtin_writer.sio") (defs ++ writer ++ "    0\n}\n")
   IO.FS.writeFile (dir ++ "/builtin_reader.sio") (defs ++ reader ++ "    0\n}\n")
   if study.isSome then
+    let route := "fn route(t:EvidenceChoice<RuntimeStudy>) -> i64 with Epistemic { dispatch_study(t" ++ arms ++ ",abstain) }\n"
+    IO.FS.writeFile (dir ++ "/open_cases.sio") (defs ++ receivers ++ route ++ openCases ++ "    0\n}\n")
     for (name,code) in [("sample_writer",sampleWriter),("sample_reader",sampleReader),("stale_reader",staleReader),("consume_reader",consumeReader),("keyed_reader",keyedReader)] do
       IO.FS.writeFile (dir ++ s!"/{name}.sio") (defs ++ code ++ "    0\n}\n")
     IO.FS.writeFile (dir ++ "/pinned.sio") (defs ++ pinned ++ "    0\n}\n")
