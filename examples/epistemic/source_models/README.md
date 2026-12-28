@@ -26,10 +26,13 @@ Use an unambiguous, visible top-level function with one or more i64
 parameters, i64 return type, no type parameters and no declared effects.
 The certified fragment supports integer literals, parameters, immutable
 local bindings, addition, subtraction, multiplication, division and
-remainder. An optional final guard uses comparisons and left-to-right
-short-circuit conjunction. The false branch must be `-1`. Guards may
-nest in the success block. Names cannot shadow an earlier binding.
-Calls to helpers, mutable state, loops and recursion are outside this
+remainder. You can also use unary minus, bitwise AND, OR and XOR,
+nested conditional expressions and direct calls to pure integer helpers.
+Comparisons support short-circuit conjunction and disjunction. A terminal
+guard with an explicit `-1` alternative preserves the original instruction
+encoding. Other alternatives compute ordinary integers. Names cannot
+shadow an earlier binding. Mutable state, loops, recursion, indirect
+calls, generic helpers and labeled helper arguments are outside this
 fragment. The compiler rejects unsupported bodies.
 
 Supply the exact declared number of observations. [grid.sio](grid.sio)
@@ -42,6 +45,45 @@ comparison, division or remainder by zero, or negative final result is a
 premise failure (2). A rejected literal fails compilation. A rejected
 `checked_evidence` stops execution. Use `try_evidence` or `try_study` for
 a linear attempt that requires recovery.
+
+## Compose a model from functions
+
+[The rules](rules.sio) calculate a batch rate when division is exact
+and use a fallback for incomplete batches. A negative helper result
+is an ordinary intermediate that a caller can recover from.
+
+```sio
+pub fn per_batch(x:i64,y:i64) -> i64 {
+    if y > 0 && x % y == 0 { x / y } else { -1 }
+}
+
+pub fn recover(x:i64,y:i64) -> i64 {
+    let q = per_batch(x,y)
+    if q < 0 { x + y } else { q }
+}
+```
+
+[The client](composed.sio) imports `adapt`, which calls both helpers
+through nested branches. With inputs 7 and 0 the result is 7. The
+inactive remainder and division cannot fail. Arguments of a selected
+call run in source order even when a helper ignores a parameter. A zero
+divisor in such an argument still rejects the model. Only the root
+receives the input range checks and final nonnegative result obligation.
+
+The compiler translates the selected declaration and its transitive
+helper bodies into one checked instruction stream. At replay a change
+to the instructions of an inactive branch also invalidates the record.
+Helper names alone are not part of the serialized identity.
+
+[Repeated calls](diamond.sio) and [overlapping arguments](split.sio)
+can expand exponentially. The compiler first tries ordinary expansion.
+If repeated work exhausts its allowance it retries with completed call
+reuse, then with instruction reuse. It checks the target, branch and
+ordered argument slots before sharing a completed call. Distinct
+instructions sharing a hash are compared by their full keys. The
+expression traversal limit is 256 levels. Repeated work has a separate
+allowance starting at 256, credited for first visits and, in the compact
+pass, distinct callees. Excess expansion fails during checking.
 
 ## Independent programs
 
@@ -99,3 +141,18 @@ run from 1 through 9999999. The zero study field marks a runtime type.
 A runtime packet carries the full positive i64 ID. Use `seal_id` on a
 static payload or `study_id` on a runtime payload. The stable built-in
 `seal_family` projection is unavailable for local indices.
+
+For composition run `bash scripts/ci/model_composition_gate.sh` and
+`bash scripts/ci/model_composition_gate.sh --arm64`. The latter uses
+GNU od, readelf and QEMU. It checks the executable segment of a
+44-level model for expanded conditional jumps beyond the signed 19-bit
+range and compares its output with Lean. The AArch64 emitter uses the
+IR register capacity (65,536 slots) and selects the large ELF writer
+when the estimated layout exceeds 1 MiB. A floating-point regression
+exercises register kinds above the old 16,384-slot ceiling. The checker and the two Linux emitters are tested using native
+programs. [ModelComposition.lean](../../../formal/ModelComposition.lean)
+models branch selection, argument failure, value reuse, lookup and
+expansion accounting. [Arm64LabelFixups.lean](../../../formal/Arm64LabelFixups.lean)
+covers scratch layout, aligned displacement arithmetic and the bound on
+ELF metadata after the page-aligned payload. The theorems
+do not establish full compiler correctness.

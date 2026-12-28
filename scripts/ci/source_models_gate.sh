@@ -94,8 +94,8 @@ reject '' 468
 cp "$src/models.sio" "$tmp/"
 for declaration in \
     'fn bad(a:i64,b:i64) -> i64 with IO { print_int(a) b }' \
-    'fn bad(a:i64,b:i64) -> i64 { if a > b { a } else { 0 } }' \
-    'fn bad(a:i64,b:i64) -> i64 { batches(a,b) }' \
+    'fn bad(a:i64,b:i64) -> i64 { if a > b { bad(a-1,b) } else { 0 } }' \
+    'fn bad(a:i64,b:i64) -> i64 { again(a,b) } fn again(a:i64,b:i64) -> i64 { bad(b,a) }' \
     'fn bad(a:i64,b:i64) -> i64 with Mut { var x = a x = b x }';do
     reject "1i$declaration
 s/42,batches,120,12/42,bad,120,12/" 468
