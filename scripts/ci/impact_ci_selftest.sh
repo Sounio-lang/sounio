@@ -113,6 +113,7 @@ expect "$(classify_pr scripts/ci/publication_event_gate.sh)" compiler true
 expect "$(classify_pr formal/PublicationEvent.lean)" compiler true
 expect "$(classify_pr scripts/ci/clock_history_gate.sh)" compiler true
 expect "$(classify_pr formal/ClockHistory.lean)" compiler true
+expect "$(classify_pr scripts/ci/arm64_str_slice_gate.sh)" compiler true
 expect "$(classify_pr scripts/ci/filtration_prefix_gate.sh)" compiler true
 expect "$(classify_pr scripts/ci/filtration_prefix_gate.sh)" lean true
 expect "$(classify_pr scripts/ci/temporal_precision_gate.sh)" compiler true

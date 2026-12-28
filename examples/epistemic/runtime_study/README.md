@@ -608,3 +608,22 @@ expansions. The host test injects ENOMEM during growth.
 lookup in a list, proves preservation and index bounds, and bounds the
 doubling arithmetic. System calls and generated instructions are tested
 by execution and are outside the Lean model.
+
+The same gate compares two complete runs. The first uses literal paths.
+[history.sio](history.sio) constructs paths from decimal digits inside a
+loop using `str_slice` and `str_concat`. To run the example independently,
+build it from this directory using the rebuilt compiler, then prepare an
+empty working directory with the following Bash loop.
+
+```bash
+for i in {1..1025}; do
+    printf '00 00 0000 %d 6 %03d %03d\n' "$i" "$((i/1000))" "$((i%1000))" >"$i.dat"
+done
+```
+
+Run the executable there. It writes `first`, `boundary` and `grown`,
+reports `0 1025` between two groups of three successful contrasts, and
+leaves those files in place. Use a fresh directory for each run.
+The files are alternate snapshots of one device and sequence, not
+independent acquisitions. Run `bash scripts/ci/arm64_str_slice_gate.sh`
+to check the suffix and range operations separately on both targets.

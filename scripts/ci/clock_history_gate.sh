@@ -19,7 +19,7 @@ done
 require_nonempty_file "$tmp/ClockHistory.log" "empty Lean report for ClockHistory"
 reports=$(count_matches "^'ClockHistory\." "$tmp/ClockHistory.log")
 [[ $reports -eq 5 ]] || gate_fail "expected 5 ClockHistory axiom reports, got $reports"
-cp examples/epistemic/runtime_study/{handlers.sio,start.dat,now.dat,equal.dat} "$tmp"
+cp examples/epistemic/runtime_study/{history.sio,handlers.sio,start.dat,now.dat,equal.dat} "$tmp"
 printf '00 00 0000 3 6 000 105\n' >"$tmp/third.dat"
 cat >"$tmp/write.sio" <<'SIO'
 use handlers::report
@@ -99,7 +99,7 @@ fail='study 42 failure 1'
 for arch in host arm;do
     opts=() run=()
     if [[ $arch == arm ]];then opts=(--target aarch64-linux);run=(qemu-aarch64);fi
-    for p in write read pages;do
+    for p in write read pages history;do
         "$SOUC_BIN" build "$tmp/$p.sio" "${opts[@]}" -o "$tmp/$p" >"$tmp/build.log" 2>&1 || { tail -16 "$tmp/build.log";exit 1; }
     done
     (
@@ -113,6 +113,9 @@ for arch in host arm;do
         rm first.evd second.evd "$key"
         timeout 30 "${run[@]}" ./pages >out
         diff -u <(printf '%s\n' "$ok" "$ok" "$ok" '0 1025' "$ok" "$ok" "$ok") out
+        rm first boundary grown
+        timeout 30 "${run[@]}" ./history >dynamic
+        diff -u out dynamic
         rm first boundary grown
         echo "$arch rejected a divergent second tick, preserved the receipt and replayed across two expansions"
         if [[ $arch == host && ${SOUNIO_TRACE_RECORDS:-0} == 1 ]];then
