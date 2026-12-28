@@ -184,7 +184,7 @@ and subsequent lifetime inference remain outside this check.
 E039. A separate obligation arises when the *function itself* owns evidence.
 The signature stores a fact inferred from the declaration body. A first
 parameter of function type is forwarded once when the final expression
-calls that parameter with all remaining parameters in order. The prefix
+calls that parameter with each remaining parameter exactly once. The prefix
 may rename the callback or its arguments through unannotated immutable
 bindings of bare identifiers. An
 explicit return is allowed. This includes [once.sio](once.sio) with no
@@ -209,6 +209,21 @@ fn invoke(f: fn(i64,i64) -> i64, x:i64, y:i64) -> i64 {
 }
 ```
 
+[forwardorder.sio](forwardorder.sio) uses `f(y,x)` instead. Its result
+is 115 because the closure computes `42 + 7 * 10 + 3`. The call site
+evaluates its arguments once in source order. For direct closure
+specialization the lowerer records one-based source positions in reverse
+callback order during preregistration. It prepends the corresponding
+evaluated registers, then prepends the captures. The gate checks all
+six permutations of three arguments, a literal closure, a local alias
+and a runtime choice between two different orders. An observable
+argument probe prints 3 then 7 before the callback prints 115.
+
+When static specialization needs a common order, alternatives must
+agree or lowering reports an error. Ordinary dynamic dispatch can
+execute different bodies with different orders. The existing registry
+capacity and module name resolution rules still apply.
+
 Each parameter has one current name. The checker follows these names
 individually, rejects overwriting a live name and counts how many bindings
 it traversed. Distinct initial names and fresh destinations ensure a
@@ -223,11 +238,15 @@ Run `bash scripts/ci/linear_forward_alias_gate.sh --native` or use
 updates the ordered list of names one statement at a time and proves
 preservation of distinctness, length and position across arbitrary valid
 sequences. The gate compares 60 generated programs with this reference
-and checks additional rejection and execution cases. The correspondence
+and accepts six of them, three for each order. Four more theorems
+cover reverse traversal, preservation of the values as a permutation,
+single use of distinct positions and the capture prefix. The kernel
+gate extracts the production order registry and register placement
+helpers and checks both orders including explicit return. The correspondence
 between AST names and Lean identifiers is tested on these examples.
 
 This rule is conservative. It does not infer a once-only contract for
-transformed, labelled or reordered arguments, conditional calls, or arbitrary
+transformed or labelled arguments, conditional calls, or arbitrary
 escaping closure environments. An indirect callee cannot borrow the
 forwarding proof of a previous function held in a mutable variable.
 The name comparison alone does not establish cross-module declaration identity.
@@ -722,7 +741,7 @@ The two structure names are interned in the reverse of layout order to make
 a mistaken index substitution observable. A regression uses two different
 names with equal hashes to test the registration lookup. A further 288
 comparisons vary callback type, callee, arities, argument order, explicit
-return and a repeated statement. The two Lean lemmas characterize ordered
+return and a repeated statement. The two Lean lemmas characterize permutation
 forwarding and arity for arbitrary lists. The finite comparisons check the
 AST recognizer, both IR scans and the decision for a captured owner.
 

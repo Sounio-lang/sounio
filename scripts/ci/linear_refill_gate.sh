@@ -100,8 +100,9 @@ case ${1:-} in
         sed -n -E '/^fn (lower_opt_payload_struct_base|lower_resolve_result_kind|lower_struct_layout_index_of|lower_pack_result_kinds|lower_unpack_result_kind)\(/ { p; /}$/! { :next; n; p; /^}/!b next; } }' self-hosted/ir/lower.sio
         sed -n -E '/^pub var GLOBAL_CONST_NAME_(HASHES|COUNT):/p; /^pub fn (ast_name_hash|ast_is_global_const_name)\(/,/^}/p' self-hosted/parser/ast.sio
         sed -n -E '/^fn (checker_standard_sum_missing|checker_copy_string_list_to_name|checker_copy_string_list_tail_to_name)\(/,/^}/p' self-hosted/check/check.sio
-        sed -n '/^pub fn ast_forwards_callback_once(/,/^}/p; /^pub fn ast_callback_arguments(/,/^}/p' self-hosted/parser/ast.sio
-        sed -n -E '/^var LOWER_HOF_TRANSPARENT_/p; /^fn (fo_name_hash|lower_hof_transparent_known|lower_hof_transparent_note|lower_fn_def_is_transparent_hof_ast|captured_fn_is_transparent_hof)\(/,/^}/p' self-hosted/ir/lower.sio
+        sed -n '/^pub fn ast_forwards_callback_once(/,/^}/p; /^pub fn ast_callback_index(/,/^}/p; /^pub fn ast_callback_arguments(/,/^}/p' self-hosted/parser/ast.sio
+        sed -n '/^pub struct IrRegList {/,/^}/p' self-hosted/ir/ir.sio
+        sed -n -E '/^var LOWER_HOF_TRANSPARENT_/p; /^var LOWER_HOF_ORDER:/p; /^fn (fo_name_hash|ir_reg_list_prepend|lower_hof_plan|lower_hof_same_order|lower_hof_ordered_regs|lower_hof_transparent_known|lower_hof_transparent_note|lower_fn_def_is_transparent_hof_ast|captured_fn_is_transparent_hof)\(/,/^}/p' self-hosted/ir/lower.sio
         sed -n -E '/^(pub )?fn (compat_invariant_name_prefix|compat_invariant_rank|compat_invariant_same_frame|int_width_family|int_widths_compatible|compat_epsilon_subsumes|types_compatible|types_compatible_inner|tuple_types_compatible|is_error_or_unknown)\(/,/^}/p' self-hosted/check/compat.sio
         sed -n -E '/^pub fn (is_seq_type|wide_float_format_identity_compatible)\(/,/^}/p' self-hosted/check/types.sio
         sed -n -E '/^var KF_(SET|COUNT|ZERO):/p; /^pub fn (kf_released|knight_ks_effective)\(/,/^}/p' self-hosted/check/noise_sets.sio
@@ -267,6 +268,7 @@ case ${1:-} in
     done
     accept "$dir/forward.sio" 49
     accept "$dir/forwardchain.sio" 79
+    accept "$dir/forwardorder.sio" 115
     accept "$dir/calleealias.sio" 79
     accept "$dir/calleechoice.sio" 4920
     accept "$dir/guardforward.sio" 4920
@@ -360,7 +362,7 @@ case ${1:-} in
     sed -e "/let obj = Choice/r $tmp/aliases" -e 's/let saved = obj/let saved = obj255/' "$dir/forwardstored.sio" >"$tmp/long_chain.sio"
     accept "$tmp/long_chain.sio" 4920
     echo "linear refill cases=$cases failures=$failures target=$arch positive=$positives negative=$negatives"
-    [[ $cases == 187 && $positives == 85 && $negatives == 102 && $failures == 0 ]]
+    [[ $cases == 188 && $positives == 86 && $negatives == 102 && $failures == 0 ]]
     echo LINEAR_REFILL_LANGUAGE_OK
     ;;
 *) exit 2 ;;

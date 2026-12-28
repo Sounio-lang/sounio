@@ -66,6 +66,32 @@ theorem position (ss : List Step) (live result : List Nat) (ok : run live ss = s
 def row (source target : Nat) (order : List Nat) : Bool :=
   run [0,1,2] [(0,3),(source,target)] == some order
 
+-- The lowering path prepends registers by traversing a reversed order.
+def place {α : Type} (values : Nat → α) (order : List Nat) :=
+  order.reverse.foldl (fun out i => values i :: out) []
+
+theorem place_exact {α : Type} (values : Nat → α) (order : List Nat) :
+    place values order = order.map values := by
+  unfold place
+  rw [List.foldl_reverse]
+  induction order with
+  | nil => rfl
+  | cons x xs ih => simp [ih]
+
+theorem no_loss {α : Type} (values : Nat → α) (params args : List Nat)
+    (cert : List.Perm params args) :
+    List.Perm (params.map values) (place values args) := by
+  rw [place_exact]
+  exact cert.map values
+
+theorem single_use (params args : List Nat) (cert : List.Perm params args)
+    (distinct : params.Nodup) : args.Nodup := cert.nodup_iff.mp distinct
+
+theorem retain_captures {α : Type} (captures : List α) (values : Nat → α)
+    (order : List Nat) :
+    captures ++ place values order = captures ++ order.map values := by
+  rw [place_exact]
+
 end LinearForwardAlias
 #print axioms LinearForwardAlias.collision
 #print axioms LinearForwardAlias.stale
@@ -73,3 +99,7 @@ end LinearForwardAlias
 #print axioms LinearForwardAlias.renamed_distinct
 #print axioms LinearForwardAlias.preserve
 #print axioms LinearForwardAlias.position
+#print axioms LinearForwardAlias.place_exact
+#print axioms LinearForwardAlias.no_loss
+#print axioms LinearForwardAlias.single_use
+#print axioms LinearForwardAlias.retain_captures

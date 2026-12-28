@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Differential check of ordered renamings with a linear captured resource.
+# Differential check of renamings and argument permutations with a linear captured resource.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 source scripts/lib/resolve_souc.sh
@@ -20,7 +20,7 @@ lean4() { "${LEAN_BIN:-lean}" -DwarningAsError=true "$@"; }
 version=$(sed 's/.*:v//' formal/lean-toolchain)
 [[ $(lean4 --version) == "Lean (version $version,"* ]]
 lean4 -o "$tmp/LinearForwardAlias.olean" formal/LinearForwardAlias.lean | tee "$tmp/audit"
-[[ $(grep -c "^'LinearForwardAlias\." "$tmp/audit") == 6 ]]
+[[ $(grep -c "^'LinearForwardAlias\." "$tmp/audit") == 10 ]]
 if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/audit";then exit 1;fi
 cat >"$tmp/rows.lean" <<'LEAN'
 import LinearForwardAlias
@@ -32,7 +32,9 @@ import LinearForwardAlias
       for x in inputs do
         for y in inputs do
           let valid := LinearForwardAlias.row src 4 [f,x,y]
-          IO.println s!"{src} {f} {x} {y} {valid}"
+          let flipped := LinearForwardAlias.row src 4 [f,y,x]
+          let expected := if flipped then 115 else 79
+          IO.println s!"{src} {f} {x} {y} {valid || flipped} {expected}"
 LEAN
 lean4 "$tmp/rows.lean" >"$tmp/rows"
 src=tests/compiler/linear_refill/forwardchain.sio
@@ -55,12 +57,12 @@ test_client() {
     fi
 }
 names=(f x y g h)
-while read -r from fn left right expected;do
+while read -r from fn left right expected value;do
     sed -e "s/let h = g/let h = ${names[from]}/" \
         -e "s/h(x,y)/${names[fn]}(${names[left]},${names[right]})/" "$src" >"$client"
-    test_client "$expected"
+    if [[ $expected == true ]];then test_client true "$value";else test_client false;fi
 done <"$tmp/rows"
-[[ $passed == 3 && $rejected == 57 ]]
+[[ $passed == 6 && $rejected == 54 ]]
 echo "FORWARD_ALIAS_ROWS_OK executed=$passed rejected=$rejected"
 sed 's/    h(x,y)/    return h(x,y)/' "$src" >"$client"
 test_client true
@@ -453,3 +455,34 @@ for name in via twice;do
 done
 [[ $passed == 37 && $rejected == 28 ]]
 echo "FORWARD_NESTED_STORED_OK executed=$passed rejected=$rejected"
+src=tests/compiler/linear_refill/forwardorder.sio
+passed=0
+rejected=0
+sed '/^fn main/i fn mark(x:i64) -> i64 with IO { print_int(x) x }
+s/invoke(f, 3, 7)/invoke(f, mark(3), mark(7))/' "$src" >"$client"
+test_client true 37115
+sed '/    let f =/d;s/invoke(f, 3/invoke(|a:i64, b:i64| -> i64 { consume(e) + a * 10 + b }, 3/' "$src" >"$client"
+test_client true 115
+sed 's/h(x,y)/h(y,x)/' tests/compiler/linear_refill/calleealias.sio >"$client"
+test_client true 115
+sed '/^fn main/i fn flip(f:fn(i64,i64) -> i64, x:i64, y:i64) -> i64 { f(y,x) }
+s/^fn main()/fn apply(flag:bool)/
+s/let relay = invoke/let relay = if flag { flip } else { invoke }/
+$a fn main() -> i64 with IO, Mut { apply(true) apply(false) 0 }' tests/compiler/linear_refill/calleealias.sio >"$client"
+test_client true 11579
+sed '/print_int(invoke/a\    print_int(f(3,7))' "$src" >"$client"
+test_client false E039
+sed 's/f(y,x)/f(y,y)/' "$src" >"$client"
+test_client false
+sed 's/f(y,x)/f(y,x) + f(y,x)/' "$src" >"$client"
+test_client false
+for perm in 123 132 213 231 312 321;do
+    names=(_ x y z)
+    a=${perm:0:1}; b=${perm:1:1}; c=${perm:2:1}
+    sed -e 's/fn(i64,i64)/fn(i64,i64,i64)/;s/x:i64, y:i64/x:i64, y:i64, z:i64/' \
+        -e "s/f(y,x)/f(${names[a]},${names[b]},${names[c]})/" \
+        -e 's/|a:i64, b:i64|/|a:i64, b:i64, c:i64|/;s/a \* 10 + b/a * 100 + b * 10 + c/;s/invoke(f, 3, 7)/invoke(f, 1, 2, 3)/' "$src" >"$client"
+    test_client true "$((42+perm))"
+done
+[[ $passed == 10 && $rejected == 3 ]]
+echo "FORWARD_ORDER_OK executed=$passed rejected=$rejected"

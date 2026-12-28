@@ -305,19 +305,19 @@ def receiverRow (i : Nat) : Nat :=
   | .evaluated => 0 | .move => 1 | .share => 2 | .reserve => 3
   | .temporary => 4 | .conflict => 38 | .drop => 40
 
--- A transparent body passes precisely the ordered parameter list to the
+-- A transparent body passes a permutation of the parameter list to the
 -- first parameter. An explicit return does not change that list.
 def forwards {α : Type} [DecidableEq α] (typed target single : Bool)
     (params args : List α) : Bool :=
-  typed && target && single && decide (params = args)
+  typed && target && single && decide (List.Perm params args)
 
 theorem forward_exact {α : Type} [DecidableEq α] (t c s : Bool) (p a : List α) :
-    forwards t c s p a = true ↔ t = true ∧ c = true ∧ s = true ∧ p = a := by
+    forwards t c s p a = true ↔ t = true ∧ c = true ∧ s = true ∧ List.Perm p a := by
   simp [forwards, and_assoc]
 
 theorem forward_arity {α : Type} [DecidableEq α] (t c s : Bool) (p a : List α)
     (h : forwards t c s p a = true) : p.length = a.length :=
-  congrArg List.length ((forward_exact t c s p a).mp h).2.2.2
+  ((forward_exact t c s p a).mp h).2.2.2.length_eq
 
 def forwardRow (i : Nat) : Nat :=
   let flags := i / 9
