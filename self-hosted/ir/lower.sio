@@ -18964,8 +18964,20 @@ fn captured_scan_has_transparent_hof(scan: CapturedClosureValueScan, name: Name)
     false
 }
 
-fn captured_scan_add_local(scan: CapturedClosureValueScan, name: Name) -> CapturedClosureValueScan with Mut, Panic, Div {
+fn captured_scan_add_local(scan: CapturedClosureValueScan, name: Name, alias: bool) -> CapturedClosureValueScan with Mut, Panic, Div {
     var out = scan
+    // A parameter or a shadowing let must hide an earlier declaration
+    // of this name. Resolve the RHS before introducing the new binding.
+    var i: i64 = 0
+    while i < out.transparent_hof_count {
+        if ir_name_eq(out.transparent_hofs[i as usize],name) {
+            out.transparent_hof_count = out.transparent_hof_count-1
+            out.transparent_hofs[i as usize] = out.transparent_hofs[out.transparent_hof_count as usize]
+            break
+        }
+        i = i+1
+    }
+    if alias { out = captured_scan_add_transparent_hof(out,name) }
     if captured_scan_has_local(out, name) { return out }
     if out.local_count < 256 {
         out.locals[out.local_count as usize] = name
@@ -19326,18 +19338,7 @@ fn captured_block_misuses_value(block: &Block, scan: CapturedClosureValueScan) -
                         }
                         _ => {}
                     }
-                    // A fresh lexical binding hides any prior proof of this name.
-                    var j: i64 = 0
-                    while j < state.transparent_hof_count {
-                        if ir_name_eq(state.transparent_hofs[j as usize],stmt.name) {
-                            state.transparent_hof_count = state.transparent_hof_count-1
-                            state.transparent_hofs[j as usize] = state.transparent_hofs[state.transparent_hof_count as usize]
-                            break
-                        }
-                        j = j+1
-                    }
-                    if alias { state = captured_scan_add_transparent_hof(state,stmt.name) }
-                    state = captured_scan_add_local(state, (*stmt).name)
+                    state = captured_scan_add_local(state, (*stmt).name, alias)
                 } else {
                     match (*stmt).expr {
                         Some(e2) => {
@@ -19389,7 +19390,7 @@ fn captured_fn_has_value_misuse(fd: &FnDef, scan: CapturedClosureValueScan) -> b
     while true {
         match *params {
             Some(node) => {
-                state = captured_scan_add_local(state, (*node).head.name)
+                state = captured_scan_add_local(state, (*node).head.name, false)
                 params = &(*node).tail
             }
             _ => break,
@@ -24569,7 +24570,7 @@ impl Lowerer {
         var i = (*self.locals).count
         while i > 0 {
             i = i-1
-            if ir_name_eq((*(*self.locals).names).values[i as usize],name) {
+            if (*(*self.locals).depths).values[i as usize] <= self.scope_depth && ir_name_eq((*(*self.locals).names).values[i as usize],name) {
                 return (*(*self.locals).forward_alias).values[i as usize]
             }
         }
@@ -24579,7 +24580,7 @@ impl Lowerer {
     fn lookup_local_closure_fn_id(self, name: Name) -> i64 with Mut, Panic, Div, Alloc {
         var i = (*self.locals).count - 1
         while i >= 0 {
-            if ir_name_eq((*(*self.locals).names).values[i as usize], name) {
+            if (*(*self.locals).depths).values[i as usize] <= self.scope_depth && ir_name_eq((*(*self.locals).names).values[i as usize], name) {
                 return (*(*self.locals).closure_fn_id).values[i as usize]
             }
             i = i - 1
