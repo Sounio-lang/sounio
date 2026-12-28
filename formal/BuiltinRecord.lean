@@ -115,6 +115,9 @@ def generate (dir : String) (study : Option Nat := none) : IO Unit := do
   let mut writer := "fn main() -> i64 with IO, Epistemic, Panic {\n"
   let mut pinned := "fn main() -> i64 with IO, Epistemic {\n"
   let mut mismatch := pinned
+  let mut sampleWriter := pinned
+  let mut sampleReader := pinned
+  let mut staleReader := pinned
   let mut reader := "fn main() -> i64 with IO, Epistemic {\n"
   let mut expected := ""
   let mut ids := []
@@ -137,6 +140,12 @@ def generate (dir : String) (study : Option Nat := none) : IO Unit := do
         "{ let p = freeze_payload(w) " ++ get ++ " }\n" ++
         s!"fn bad{k}(e:EvidenceFailure<{name},{indexType}>) -> i64 with Epistemic " ++ "{ 0-failure_code(e) }\n"
     if study.isSome then
+      let sample := s!"{idArg},\"{name}\",\"{path}.sample\",17,23,100"
+      let emit := fun (callText : String) =>
+        s!"    let t{n} = {callText}\n    print_int(resolve_evidence(t{n},ok{k},bad{k})) print(\"\\n\")\n"
+      sampleWriter := sampleWriter ++ emit s!"try_record_sample({sample},{args}{bound})"
+      sampleReader := sampleReader ++ emit s!"replay_sample_at({sample},110,10,{args}{bound})"
+      staleReader := staleReader ++ emit s!"replay_sample_at({sample},111,10,{args}{bound})"
       let changed := if a == "0" then "1" else "0"
       let wrong := String.intercalate "," ([changed,b,c,d].take (modelArity id))
       pinned := pinned ++ s!"    let t{n} = replay_study_inputs({call},{args}{bound})\n    print_int(resolve_evidence(t{n},ok{k},bad{k})) print(\"\\n\")\n"
@@ -151,6 +160,8 @@ def generate (dir : String) (study : Option Nat := none) : IO Unit := do
   IO.FS.writeFile (dir ++ "/builtin_writer.sio") (defs ++ writer ++ "    0\n}\n")
   IO.FS.writeFile (dir ++ "/builtin_reader.sio") (defs ++ reader ++ "    0\n}\n")
   if study.isSome then
+    for (name,code) in [("sample_writer",sampleWriter),("sample_reader",sampleReader),("stale_reader",staleReader)] do
+      IO.FS.writeFile (dir ++ s!"/{name}.sio") (defs ++ code ++ "    0\n}\n")
     IO.FS.writeFile (dir ++ "/pinned.sio") (defs ++ pinned ++ "    0\n}\n")
     IO.FS.writeFile (dir ++ "/mismatch.sio") (defs ++ mismatch ++ "    0\n}\n")
   IO.FS.writeFile (dir ++ "/builtin.expected") expected

@@ -94,12 +94,81 @@ fn main() -> i64 with Epistemic, IO {
     0
 }
 SIO
+# ADR-009. Use the full V6 writer and an independently compiled reader.
+lean4 -o "$tmp/SampleWindow.olean" formal/SampleWindow.lean >"$tmp/window.audit"
+[[ $(grep -c "^'SampleWindow\." "$tmp/window.audit") == 6 ]]
+if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/window.audit";then exit 1;fi
+printf 'import SampleWindow\n#eval SampleWindow.rows\n' >"$tmp/window.lean"
+lean4 "$tmp/window.lean" >"$tmp/windows"
+[[ $(wc -l <"$tmp/windows") == 160 ]]
+printf 'import SampleWindow\n#eval IO.FS.writeFile "%s/sample.reference" SampleWindow.policyBytes\n' "$tmp" >"$tmp/oracle.lean"
+lean4 "$tmp/oracle.lean"
+cp examples/epistemic/source_models/models.sio "$tmp/"
+cat >"$tmp/stamp.sio" <<'SIO'
+use models::loss
+fn ok(w:FiniteEvidence<loss,RuntimeStudy>) -> i64 with Epistemic {
+    payload_i64(freeze_payload(w))
+}
+fn bad(e:EvidenceFailure<loss,RuntimeStudy>) -> i64 with Epistemic {
+    0-failure_code(e)
+}
+fn save(path:string,tick:i64) -> i64 with IO, Epistemic {
+    let a = try_record_sample(9223372036854775807,loss,path,17,23,tick,3,20)
+    resolve_evidence(a,ok,bad)
+}
+fn main() -> i64 with IO, Epistemic {
+    print_int(save("s0",0)) print("\n")
+    print_int(save("s100",100)) print("\n")
+    print_int(save("s9223372036854775806",9223372036854775806)) print("\n")
+    print_int(save("s9223372036854775807",9223372036854775807)) print("\n")
+    print_int(save("invalid",0-1)) print("\n")
+    0
+}
+SIO
+sed '/^fn save/,$d' "$tmp/stamp.sio" >"$tmp/window_matrix.sio"
+cat >>"$tmp/window_matrix.sio" <<'SIO'
+fn read_timed_loss(path:string,tick:i64,now:i64,age:i64) -> i64 with IO, Epistemic {
+    let a = replay_sample_at(9223372036854775807,loss,path,17,23,tick,now,age,3,20)
+    resolve_evidence(a,ok,bad)
+}
+fn main() -> i64 with IO, Epistemic {
+SIO
+while read -r tick now age expected;do
+    printf '    print_int(read_timed_loss("s%s",%s,%s,%s)) print("\\n")\n' "$tick" "$tick" "${now/-1/0-1}" "${age/-1/0-1}" >>"$tmp/window_matrix.sio"
+    echo "$expected" >>"$tmp/window.expected"
+done <"$tmp/windows"
+printf '    0\n}\n' >>"$tmp/window_matrix.sio"
+cat >"$tmp/stamp_checks.sio" <<'SIO'
+use handlers::report
+fn mark(x:i64) -> i64 with IO { print_int(x) print(" ") x }
+fn path() -> string with IO { print("path ") "sample.evd" }
+fn check(id:i64,d:i64,s:i64,t:i64,x:i64,y:i64) -> i64 with Epistemic, IO {
+    let a = replay_sample_at(id,"FCausalEffect","sample.evd",d,s,t,110,20,x,y)
+    report(a)
+}
+fn main() -> i64 with Epistemic, IO {
+    let a = replay_sample_at(mark(42),"FCausalEffect",path(),mark(17),mark(23),mark(100),mark(110),mark(10),mark(12),mark(5))
+    print_int(report(a)) print("\n")
+    print_int(check(42,18,23,100,12,5)) print("\n")
+    print_int(check(42,17,24,100,12,5)) print("\n")
+    print_int(check(42,17,23,101,12,5)) print("\n")
+    print_int(check(42,17,23,100,13,6)) print("\n")
+    print_int(check(43,17,23,100,12,5)) print("\n")
+    let old = replay_study(42,"FCausalEffect","sample.evd")
+    print_int(report(old)) print("\n")
+    let b = try_record_sample(42,"FCausalEffect","bad_device",0,23,100,12,5)
+    print_int(report(b)) print("\n")
+    let c = try_record_sample(42,"FCausalEffect","bad_seq",17,0,100,12,5)
+    print_int(report(c)) print("\n")
+    0
+}
+SIO
 for arch in host arm;do
     dir=$tmp/$arch
     mkdir "$dir"
     opts=() run=()
     if [[ $arch == arm ]];then opts=(--target aarch64-linux);run=(qemu-aarch64);fi
-    for name in pinned mismatch acquire verify bound writer reader contrast_writer contrast_reader builtin_writer builtin_reader pair local order promote matrix builtin_discover discover policy;do
+    for name in sample_writer sample_reader stale_reader window stamp stamp_checks window_matrix pinned mismatch acquire verify bound writer reader contrast_writer contrast_reader builtin_writer builtin_reader pair local order promote matrix builtin_discover discover policy;do
         "$SOUC_BIN" build "$tmp/$name.sio" "${opts[@]}" -o "$dir/$name" >"$tmp/log" 2>&1 ||
             { echo "$arch failed to compile $name";tail -18 "$tmp/log";exit 1; }
     done
@@ -110,10 +179,14 @@ for arch in host arm;do
             got=$(timeout 15 "${run[@]}" "./$1")
             [[ $got == "$2" ]] || { echo "$arch $1 expected '$2' got '$got'";exit 1; }
         }
-        for bin in builtin_writer builtin_reader builtin_discover pinned;do
+        for bin in builtin_writer builtin_reader builtin_discover pinned sample_writer sample_reader;do
             timeout 20 "${run[@]}" "./$bin" >out
             diff -u ../builtin.expected out
         done
+        cmp 43.sample ../sample.reference
+        timeout 20 "${run[@]}" ./stale_reader >out
+        [[ $(wc -l <out) == 54 && $(grep -cx -- '-1' out) == 54 ]]
+        echo "$arch delivered 54 V6 records at the deadline and refused all one tick later"
         timeout 20 "${run[@]}" ./mismatch >out
         [[ $(wc -l <out) == 54 && $(grep -cx -- '-1' out) == 54 ]]
         echo "$arch validated 54 pinned records and refused 54 first-word substitutions"
@@ -202,6 +275,27 @@ for arch in host arm;do
         cmp original reading.evd
         echo "$arch bound instrument, sample and counts across equal-result records"
         expect promote '9999999 -7 9999999 67'
+        expect stamp $'150\n150\n150\n150\n-1'
+        [[ ! -e invalid ]]
+        timeout 30 "${run[@]}" ./window_matrix >window.got
+        diff -u ../window.expected window.got
+        expect window $'study 42 contrast -7\nstudy 42 contrast -7\nstudy 42 failure 1\nstudy 42 failure 1'
+        expected_stamp=$'17 23 100 110 10 12 5 study 42 contrast -7'
+        expected_stamp="42 path $expected_stamp"
+        for id in 42 42 42 42 43 42 42 42;do
+            expected_stamp+=$'\n'"study $id failure 1"
+        done
+        expect stamp_checks "$expected_stamp"
+        [[ ! -e bad_device && ! -e bad_seq ]]
+        [[ $(dd if=sample.evd bs=19 skip=1 count=1 status=none) == 0000000000000000006 ]]
+        cp sample.evd pristine
+        for version in 4 5;do
+            printf '%019d' "$version" | dd of=sample.evd bs=19 seek=1 conv=notrunc status=none
+            expect stamp_checks "${expected_stamp/contrast -7/failure 1}"
+        done
+        mv pristine sample.evd
+        rm sample.evd
+        echo "$arch verified 160 temporal cases, identity, order, version and invalid publication"
         expect pair '12 -1 42'
         expect local '12 -1 42'
         echo "$arch passed 54 maximum-ID records, static interchange, order, recovery and both worker joins"
@@ -211,6 +305,11 @@ done
 (cd "$tmp/arm" && timeout 20 ../host/builtin_reader >cross && diff -u ../builtin.expected cross)
 (cd "$tmp/host" && timeout 20 qemu-aarch64 ../arm/builtin_discover >cross && diff -u ../builtin.expected cross)
 (cd "$tmp/arm" && timeout 20 ../host/builtin_discover >cross && diff -u ../builtin.expected cross)
+for tick in 0 100 9223372036854775806 9223372036854775807;do
+    cmp "$tmp/host/s$tick" "$tmp/arm/s$tick"
+done
+(cd "$tmp/host" && timeout 30 qemu-aarch64 ../arm/window_matrix >cross && diff -u ../window.expected cross)
+(cd "$tmp/arm" && timeout 30 ../host/window_matrix >cross && diff -u ../window.expected cross)
 cmp "$tmp/host/reading.evd" "$tmp/arm/reading.evd"
 [[ $(cd "$tmp/arm" && timeout 10 ../host/verify) == 150 ]]
 [[ $(cd "$tmp/host" && timeout 10 qemu-aarch64 ../arm/verify) == 150 ]]
@@ -254,6 +353,12 @@ reject discover_id E468 'let a = report(discover_study(42,"FCausalEffect","file.
 reject discover_path E468 'let a = report(discover_study("FCausalEffect",42))'
 reject discover_missing E040 'let t = discover_study("FCausalEffect","file.evd")'
 reject discover_family E009 'let a = report(discover_study("FAcquisitionPolicy","file.evd"))'
+reject stamp_arity E468 'let t = report(try_record_sample(42,"FCausalEffect","x",1,2,3,12))'
+reject stamp_device E468 'let t = report(try_record_sample(42,"FCausalEffect","x",true,2,3,12,5))'
+reject stamp_age E468 'let t = report(replay_sample_at(42,"FCausalEffect","x",1,2,3,4,true,12,5))'
+reject stamp_short E468 'let t = report(replay_sample_at(42,"FCausalEffect","x",1,2,3,4,5,12))'
+reject stamp_drop E040 'let t = replay_sample_at(42,"FCausalEffect","x",1,2,3,4,5,12,5)'
+reject stamp_twice E039 'let t = replay_sample_at(42,"FCausalEffect","x",1,2,3,4,5,12,5) let x = report(t) let y = report(t)'
 reject bound_missing E468 'let a = report(replay_study_inputs(42,"FCausalEffect","x",12))'
 reject bound_extra E468 'let a = report(replay_study_inputs(42,"FCausalEffect","x",12,5,0))'
 reject bound_type E468 'let a = report(replay_study_inputs(42,"FCausalEffect","x",12,true))'
@@ -269,7 +374,7 @@ for name in reader writer discover bound_reader;do
         echo "expected IO requirement for $name";tail -12 "$tmp/log";exit 1
     fi
 done
-echo '30 negative ownership, identity, projection, signature and effect controls passed'
+echo '36 negative ownership, identity, projection, signature and effect controls passed'
 
 # A late error leaves a complete but unconfirmed record. The handler must
 # receive the requested ID even when publication fails after linking.

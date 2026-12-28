@@ -146,6 +146,69 @@ agreement given equal contract lengths, using the existing signed
 delivery theorem. File IO, generated machine code and the provenance
 of expected values are outside this proof.
 
+## Check sample age and provenance at replay
+
+Use the V6 operations when a record must match a particular acquisition
+and the caller has a trusted reference tick. [window.sio](window.sio)
+uses study 42, device 17, acquisition sequence 23 and capture tick 100.
+
+```sio
+let attempt = replay_sample_at(42,"FCausalEffect","sample.evd",
+    17,23,100,110,10,12,5)
+print_int(report(attempt))
+```
+
+* `try_record_sample(id,family,path,device,sequence,captured,inputs...)`
+  publishes a V6 record. The ID, device and sequence are positive i64
+  values. The capture tick is a nonnegative i64. Invalid stamps fail
+  before publication.
+* `replay_sample_at(id,family,path,device,sequence,captured,now,max_age,inputs...)`
+  requires the exact same stamp, study, model contract and ordered
+  observations. The caller sets the reference tick and age budget.
+  Neither policy value comes from the file.
+* Both calls require Epistemic and IO and return a linear
+  `EvidenceAttempt<Family,RuntimeStudy>`. Built-in and source models
+  accept their natural input count and an optional final `ceiling:`
+  literal. The ceiling applies to observations only. Invalid time,
+  mismatched identity or file errors use failure 1. A failed model
+  premise uses failure 2 after the record and time checks.
+* The validity interval includes both endpoints. The reader requires
+  `0 <= captured <= now` and `now - captured <= max_age`. Zero age
+  therefore permits only the capture tick. Negative age always fails.
+  The compiler checks order before subtraction and never adds the budget
+  to the capture tick.
+
+V6 keeps the V4 decimal encoding. Word 1 (zero based) is 6. After the
+last local instruction and before the first observation come three
+additional words in order, device, sequence and capture tick. The signed
+claim remains last. V4 readers cannot consume V6. The V6 reader rejects
+other versions, including the V5 calibration format.
+
+```bash
+source scripts/lib/resolve_souc.sh
+sounio_require_souc
+work=$(mktemp -d)
+"$SOUC_BIN" build examples/epistemic/runtime_study/window.sio -o "$work/window"
+(cd "$work" && ./window)
+# study 42 contrast -7
+# study 42 contrast -7
+# study 42 failure 1
+# study 42 failure 1
+```
+
+The application must obtain the stamp independently, use a common
+epoch and tick unit, and supply a trustworthy reference time. This is
+an age check at the supplied instant. The witness retains the existing
+runtime study type. It does not expire automatically after delivery.
+The file format does not authenticate the instrument, guarantee
+monotonic clocks, or prevent repeated reads inside the validity window.
+
+`formal/SampleWindow.lean` proves the arithmetic and delivery conditions
+for decoded words. `scripts/ci/runtime_study_gate.sh` compares native
+and AArch64 output with 160 Lean rows including the i64 boundary and
+cross-reads files from the other target. The proof assumes decoded
+words and excludes device authenticity, IO and machine-code correctness.
+
 ## Reproduction and proof boundary
 
 Run `bash scripts/ci/runtime_study_gate.sh` on x86-64 Linux with
