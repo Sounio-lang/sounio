@@ -155,9 +155,12 @@ def main():
     # `[i8; 65536]` in native_compile_result_ok_narrow), so for that literal only
     # relocation-table lines are flagged.
     old_code = re.compile(r"[<>]=?\s*2097152\b")
+    retired_flat = re.compile(r"(?:[<>]=?\s*2621440\b|\b2621440\s*[<>])")
     old_reloc = re.compile(r"[<>]=?\s*65536\b")
     for name, subject, _lit in pairs:
         for line in subject.splitlines():
+            if retired_flat.search(line) and "flat_reloc" in line.lower():
+                fail("stale_literal_bound_%s_2621440" % name)
             if old_code.search(line):
                 fail("stale_literal_bound_%s_2097152" % name)
             if old_reloc.search(line) and "flat_reloc" in line.lower():
