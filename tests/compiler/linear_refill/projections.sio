@@ -1,0 +1,77 @@
+// Execute the parser's split emission and the checker's actual projection walk.
+fn main() -> i64 with Mut, Panic, Div, Alloc, IO {
+    let span = Span { file_id: 0, start: 1, end: 8 }
+    var first = empty_pattern(span)
+    first.kind = PatternKind::PatBinding
+    first.name = make_name("item")
+    let wildcard = empty_pattern(span)
+    let tail = PatternList { head: wildcard, tail: None }
+    let pair = PatternList { head: first, tail: Some(Box::new(tail)) }
+    var inner = empty_pattern(span)
+    inner.kind = PatternKind::PatTuple
+    inner.sub_patterns = Some(Box::new(pair))
+    let outer = PatternList { head: inner, tail: Some(Box::new(tail)) }
+    let temp = tplet_temp_name(99)
+    TPLET_COUNTER = 100
+    let arity = tplet_emit_elems(Some(Box::new(outer)), temp, span, 0)
+    if arity != 2 { return 1 }
+    let generated = TPLET_PENDING
+    if checker_split_count(empty_name(), 0, temp, generated, None, empty_name()) != 1 { return 2 }
+    if checker_split_count(empty_name(), 1, temp, generated, None, empty_name()) != 0 { return 3 }
+    let nested = tplet_temp_name(100)
+    if checker_split_count(empty_name(), 0, nested, generated, None, empty_name()) != 1 { return 4 }
+    if checker_split_count(empty_name(), 1, nested, generated, None, empty_name()) != 0 { return 5 }
+    TPLET_PENDING = None
+    let field = PatField { name: make_name("payload"), pattern: first }
+    let fields = PatFieldList { head: field, tail: None }
+    let twice = PatFieldList { head: field, tail: Some(Box::new(fields)) }
+    tplet_emit_struct_fields(Some(Box::new(twice)), temp, span)
+    if checker_split_count(field.name, -1, temp, TPLET_PENDING, None, empty_name()) != 2 { return 6 }
+    if checker_split_count(field.name, -1, temp, None, Some(Box::new(twice)), empty_name()) != 2 { return 7 }
+    if checker_split_count(make_name("missing"), -1, temp, TPLET_PENDING, None, empty_name()) != 0 { return 8 }
+    let structs = struct_table_alloc()
+    let sigs = 0 as *mut FnSigTable
+    var outer_owner = empty_struct_info()
+    outer_owner.name = make_name("Outer")
+    outer_owner.fields = Some(Box::new(FieldInfoList {
+        head: FieldInfo { name: field.name, ty: ty_named(make_name("Inner")), is_pub: false },
+        tail: None
+    }))
+    outer_owner.field_count = 1
+    struct_table_add(structs, outer_owner)
+    let strict = ty_named(make_name("Strict"))
+    let affine = ty_named(make_name("Affine"))
+    let end = TypeEntryList { head: ty_i64(), tail: None }
+    let owned = ty_tuple(TypeEntryList { head: strict, tail: Some(Box::new(end)) })
+    let mixed = ty_tuple(TypeEntryList { head: affine, tail: Some(Box::new(TypeEntryList { head: owned, tail: None })) })
+    var inner_owner = empty_struct_info()
+    inner_owner.name = make_name("Inner")
+    inner_owner.fields = Some(Box::new(FieldInfoList {
+        head: FieldInfo { name: field.name, ty: mixed, is_pub: false },
+        tail: None
+    }))
+    inner_owner.field_count = 1
+    struct_table_add(structs, inner_owner)
+    var resource = empty_struct_info()
+    resource.name = strict.name
+    resource.is_linear = true
+    struct_table_add(structs, resource)
+    var optional = empty_struct_info()
+    optional.name = affine.name
+    optional.is_affine = true
+    struct_table_add(structs, optional)
+    checker_propagate_product_modes(structs, sigs)
+    let packet = ty_named(outer_owner.name)
+    if checker_owned_mode(structs, sigs, packet, -1) != 2 { return 9 }
+    let only_affine = ty_tuple(TypeEntryList { head: affine, tail: Some(Box::new(end)) })
+    if checker_owned_mode(structs, sigs, only_affine, -1) != 1 { return 10 }
+    if checker_product_transfer(structs, sigs, owned, nested, generated, None, empty_name()) != 0 { return 11 }
+    if checker_product_transfer(structs, sigs, mixed, nested, generated, None, empty_name()) != 40 { return 12 }
+    if checker_product_transfer(structs, sigs, packet, temp, TPLET_PENDING, None, empty_name()) != 39 { return 13 }
+    if checker_product_transfer(structs, sigs, packet, temp, None, Some(Box::new(fields)), empty_name()) != 0 { return 14 }
+    if checker_product_transfer(structs, sigs, packet, temp, None, None, make_name("tag")) != 40 { return 15 }
+    if checker_product_transfer(structs, sigs, owned, temp, None, None, make_name("0")) != 0 { return 16 }
+    if checker_product_transfer(structs, sigs, owned, temp, None, None, make_name("1")) != 40 { return 17 }
+    print("projections ok\n")
+    0
+}

@@ -11,17 +11,20 @@ case ${1:-} in
 --kernel)
     (cd formal
      "${LEAN_BIN:-lean}" -DwarningAsError=true -o "$tmp/LinearRefill.olean" LinearRefill.lean | tee "$tmp/audit"
-     [[ $(grep -c "^'LinearRefill\." "$tmp/audit") == 8 ]]
+     [[ $(grep -c "^'LinearRefill\." "$tmp/audit") == 11 ]]
      if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/audit"; then exit 1; fi
      echo 'import LinearRefill' >"$tmp/table.lean"
      echo '#eval (List.range 256).forM fun i => IO.println (LinearRefill.row i)' >>"$tmp/table.lean"
      echo '#eval (List.range 512).forM fun i => IO.println (LinearRefill.exitRow i)' >>"$tmp/table.lean"
      echo '#eval (List.range 1024).forM fun i => IO.println (LinearRefill.matchRow i)' >>"$tmp/table.lean"
+     echo '#eval (List.range 108).forM fun i => IO.println (LinearRefill.productRow i)' >>"$tmp/table.lean"
      "${LEAN_BIN:-lean}" "$tmp/table.lean" >"$tmp/table")
-    [[ $(wc -l <"$tmp/table") == 1792 ]]
-    # Use the actual borrow module, providing its two AST dependencies.
+    [[ $(wc -l <"$tmp/table") == 1900 ]]
+    # Compile the borrow module and the parser/checker name helpers verbatim.
     {
-        sed -n '/^pub struct Name {/,/^}/p; /^pub fn name_eq(/,/^}/p' self-hosted/parser/ast.sio
+        sed -n '/^pub struct Name {/,/^}/p; /^pub fn name_eq(/,/^}/p; /^pub fn empty_name(/,/^}/p; /^pub fn make_name(/,/^}/p' self-hosted/parser/ast.sio
+        sed -n '/^fn tplet_index_name(/,/^}/p; /^fn tplet_temp_name(/,/^}/p' self-hosted/parser/stmts.sio
+        sed -n '/^fn checker_name_is_destructure_temp(/,/^}/p; /^fn checker_product_field_matches(/,/^}/p' self-hosted/check/check.sio
         sed '/^use parser::ast/d' self-hosted/check/borrow.sio
         cat "$dir/kernel.sio"
     } >"$tmp/check.sio"
@@ -32,6 +35,29 @@ case ${1:-} in
         "$SOUC_BIN" build "$tmp/check.sio" --target aarch64-linux -o "$tmp/arm"
         timeout 10 qemu-aarch64 "$tmp/arm" >"$tmp/qemu"
         diff -u "$tmp/table" "$tmp/qemu"
+    fi
+    # Exercise the actual split emitter, type tables, fixed point and
+    # projection checker on constructed ASTs, independently of bootstrap.
+    {
+        sed -n '/^pub struct Span {/,/^}/p' self-hosted/lexer/span.sio
+        awk '/^pub (struct|enum) / { printing=1 } printing { print } /^}|^pub struct NodeId / { printing=0 }' self-hosted/parser/ast.sio
+        sed -n '/^pub fn empty_path(/,/^}/p; /^pub fn name_eq(/,/^}/p; /^pub fn empty_name(/,/^}/p; /^pub fn make_name(/,/^}/p' self-hosted/parser/ast.sio
+        sed -n '/^pub fn mk_expr(/,/^}/p' self-hosted/parser/parser.sio
+        sed -n '/^fn empty_pattern(/,/^}/p' self-hosted/parser/patterns.sio
+        sed -n '/^var TPLET_PENDING:/,/^impl Parser {/ { /^impl Parser {/!p; }' self-hosted/parser/stmts.sio
+        sed -n '/^fn checker_name_is_destructure_temp(/,/^}/p; /^fn checker_product_field_matches(/,/^}/p; /^fn checker_split_count(/,/^}/p' self-hosted/check/check.sio
+        sed -n '/^let VISIBILITY_PRIVATE:/p; /^pub fn visibility_private(/,/^}/p' self-hosted/parser/ast.sio
+        sed -n -E '/^pub (enum TypeKind|struct TypeEntry|struct TypeEntryList) \{/,/^}/p; /^pub fn (empty_type_entry|ty_i64|ty_unit|ty_named|ty_tuple)\(/,/^}/p' self-hosted/check/types.sio
+        sed -n -E '/^pub struct (FieldInfo|FieldInfoList|StructInfo|StructTable|FnParamInfo|FnParamList|FnSig|FnSigTable|FnSigChunk) \{/,/^}/p; /^(pub )?fn (struct_table_alloc|struct_table_add|struct_table_find|empty_struct_info|fn_sig_table_get|empty_fn_sig)\(/,/^}/p' self-hosted/check/defs.sio
+        sed -n -E '/^pub fn (borrow_product_join|borrow_projection_error)\(/,/^}/p' self-hosted/check/borrow.sio
+        sed -n -E '/^fn (checker_owned_mode|checker_product_transfer|checker_propagate_product_modes)\(/,/^}/p' self-hosted/check/check.sio
+        cat "$dir/projections.sio"
+    } >"$tmp/projections.sio"
+    "$SOUC_BIN" build "$tmp/projections.sio" -o "$tmp/projections"
+    [[ $(timeout 10 "$tmp/projections") == 'projections ok' ]]
+    if [[ ${ROBUST_ARM64:-0} == 1 ]]; then
+        "$SOUC_BIN" build "$tmp/projections.sio" --target aarch64-linux -o "$tmp/projections.arm"
+        [[ $(timeout 10 qemu-aarch64 "$tmp/projections.arm") == 'projections ok' ]]
     fi
     echo LINEAR_REFILL_KERNEL_OK
     ;;
@@ -102,8 +128,25 @@ case ${1:-} in
     # The guard must be rejected even if its failed path also reports
     # a surviving strict binding at function exit.
     reject "$dir/match_guard.sio" E039 'E039|E040'
+    for kind in tuple record split recordsplit; do
+        accept "$dir/$kind.sio" 49
+    done
+    accept "$dir/nested_product.sio" 52
+    reject "$dir/temp.sio" E039
+    reject "$dir/tuplereuse.sio" E039
+    for kind in recordomit skip recordskip packetdrop projection; do
+        reject "$dir/$kind.sio" E040
+    done
+    sed 's/let x = match.*/let x = 0/' "$dir/tuple.sio" >"$tmp/drop.sio"
+    reject "$tmp/drop.sio" E040
+    sed 's/let x = match.*/let x = match packet { _ => 0 }/' "$dir/tuple.sio" >"$tmp/wild.sio"
+    reject "$tmp/wild.sio" E040
+    sed 's/^linear struct/affine struct/' "$tmp/drop.sio" >"$tmp/affine_drop.sio"
+    accept "$tmp/affine_drop.sio" 0
+    sed 's/^linear struct/affine struct/' "$dir/tuplereuse.sio" >"$tmp/affine_reuse.sio"
+    reject "$tmp/affine_reuse.sio" E268
     echo "linear refill cases=$cases failures=$failures"
-    [[ $cases == 24 && $failures == 0 ]]
+    [[ $cases == 40 && $failures == 0 ]]
     echo LINEAR_REFILL_LANGUAGE_OK
     ;;
 *) exit 2 ;;

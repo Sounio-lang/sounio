@@ -129,6 +129,42 @@ def matchRow (n : Nat) : Nat :=
   let arms := [armDigit n, armDigit (n / 8), armDigit (n / 64)]
   if complete arms (n ≥ 512) then 0 else 1
 
+-- Product modes 0, 1 and 2 mean unrestricted, affine and strict.
+def productMode (xs : List Nat) : Nat := xs.foldr max 0
+
+theorem strict_component (xs : List Nat) :
+    2 ≤ productMode xs ↔ ∃ x ∈ xs, 2 ≤ x := by
+  induction xs with
+  | nil => simp [productMode]
+  | cons x xs ih =>
+    change 2 ≤ max x (productMode xs) ↔ _
+    simp
+    rw [← ih]
+    omega
+
+theorem product_order (xs ys : List Nat) (h : xs.Perm ys) :
+    productMode xs = productMode ys := by
+  induction h with
+  | nil => rfl
+  | cons x h ih => exact congrArg (max x) ih
+  | swap x y xs =>
+    change max y (max x (productMode xs)) = max x (max y (productMode xs))
+    omega
+  | trans _ _ ih jh => exact ih.trans jh
+
+def projection (m copies : Nat) : Nat :=
+  if m = 2 then (if copies = 0 then 40 else if copies = 1 then 0 else 39)
+  else if m = 1 ∧ 1 < copies then 268 else 0
+
+theorem transfer_exact (m copies : Nat) (hm : m ≤ 2) :
+    projection m copies = 0 ↔ (m = 2 → copies = 1) ∧ (m = 1 → copies ≤ 1) := by
+  unfold projection
+  split <;> split <;> try split
+  all_goals omega
+
+def productRow (n : Nat) : Nat :=
+  projection (productMode [n % 3, n / 3 % 3, n / 9 % 3]) (n / 27)
+
 end LinearRefill
 
 #print axioms LinearRefill.slot_exact
@@ -139,3 +175,6 @@ end LinearRefill
 #print axioms LinearRefill.strict_fold_exact
 #print axioms LinearRefill.boolean_covered
 #print axioms LinearRefill.open_covered
+#print axioms LinearRefill.strict_component
+#print axioms LinearRefill.product_order
+#print axioms LinearRefill.transfer_exact
