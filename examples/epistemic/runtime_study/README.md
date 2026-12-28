@@ -479,7 +479,7 @@ calls, including calls from loops and helpers.
 | 23 | Clock history allocation or growth failed |
 
 The stream is sequential and local to one process image. Restarting
-resets it. Supply trusted files and a common time scale. There is no
+resets it unless the program explicitly restores a checkpoint. Supply trusted files and a common time scale. There is no
 authentication, wall-clock synchronization, protection against file
 replacement during reads, or coordination across processes or threads.
 
@@ -586,7 +586,7 @@ Every successful clock read appends its tick, including reads before the
 first use of a V7 record. Linux allocates a private 4096-byte mapping on
 the first successful read. Capacity starts at 512 ticks and doubles with
 `mremap` when full. The address stays internal to the compiler-generated
-code. The log lives until process exit. It is neither persistent nor
+code. The in-memory log lives until process exit. It is never
 shared across independent processes. A mapping failure latches status 23,
 leaves the last successful ordinal unchanged and prevents further typed
 publication or replay. The legacy integer-only V6 policy stays independent.
@@ -618,3 +618,53 @@ leaves those files in place. Use a fresh directory for each run.
 The files are alternate snapshots of one device and sequence, not
 independent acquisitions. Run `bash scripts/ci/arm64_str_slice_gate.sh`
 to check the suffix and range operations separately on both targets.
+
+### Save and resume a clock across processes
+
+Build [checkpoint.sio](checkpoint.sio) and [resume.sio](resume.sio) with
+the same compiler. Run the first executable with `start.dat` and `now.dat`
+in a fresh directory. It prints `0 103` and publishes `study.clock`. Copy
+just that file to the second process's working directory. The second
+executable prints `0 103` and `0 100`. Its next external frame must have
+ordinal 3 and a tick at least 103.
+
+| Expression | Successful result |
+|---|---|
+| `checkpoint_clock("study.clock",42,2)` | Publishes the two observed ticks under stream ID 42 and returns the current snapshot. The destination must be new. |
+| `resume_clock("study.clock",42,2)` | Validates the entire image, installs it and returns the restored snapshot. |
+| `clock_at(1)` | Returns the first local observation as an EvidenceClock, including after a restart. |
+
+All three return `EvidenceClock` and require Epistemic. The first two
+also require IO. Check `clock_status` before using a result. Both ID and
+count are positive i64s supplied independently by the caller. The first
+successful save or restore pins the stream ID for this process. The ID
+is local to the clock protocol and does not replace a V7 device ID.
+A save requires exactly the current count. A restore can extend a local
+history or confirm it unchanged. It checks every overlapping tick, the
+exact size, header, order and tick range before replacing the live map.
+A clock with a latched error retains that error.
+
+For these operations, status 24 covers invalid requests, failed size
+checks (including missing files), malformed images, prefix conflicts and
+out-of-range lookups. Status 23 reports a staging allocation failure.
+Status 25 covers publication failure or failed open, read or close after
+the size check. A rejected operation leaves the previous clock available
+for retry. As with study receipts, an error after linking can leave a
+complete destination visible. Inspect it before retrying.
+
+SC1 contains little-endian signed 64-bit words. The header is
+`[0x314353, stream_id, count]`, followed by exactly `count` ticks in
+0 through 999999. The file uses the existing exclusive publication path.
+The implementation stages a full copy and requires a complete single
+read or write. Short transfers fail. Use stable regular files on a
+filesystem supporting the same publication operations as V7. There is
+no automatic persistence, shared live state or instrument authentication.
+After a cold restart, a trusted external source must supply the intended
+stream ID and count. A different valid history with the same ID and
+count cannot be detected without independent evidence of those ticks.
+
+Run `SOUNIO_TRACE_RECORDS=1 bash scripts/ci/clock_checkpoint_gate.sh`.
+[ClockCheckpoint.lean](../../../formal/ClockCheckpoint.lean) proves
+properties of the decoded, nonnegative word model and supplies reference
+bytes. The gate separately tests decoding, cross-process V7 replay,
+overlapping prefixes, mapping growth, and host cleanup after read failure.
