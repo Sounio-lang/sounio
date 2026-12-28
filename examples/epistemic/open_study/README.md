@@ -42,3 +42,41 @@ proves selection, metadata independence, consumption and deterministic
 refill traces in an abstract packet model. The assembly comparison is
 experimental. The proofs assume well-formed packets and unique arms and do
 not establish compiler refinement, physical provenance or external freshness.
+
+## Pending attempts in arrival order
+
+Use `EvidenceBatch<T>` to move a queue of attempts through a function. The
+element is either an exact `EvidenceAttempt<F,S>` (including RuntimeStudy)
+or `EvidenceChoice<RuntimeStudy>`. The checker compares the entire element
+type. Opening a family requires choosing the open producer at acquisition.
+
+```sio
+let q = empty_evidence_batch::<EvidenceChoice<RuntimeStudy>>()
+let pending = append_evidence(q,acquire(44,3,0))
+let result = fold_evidence(pending,7,combine)
+```
+
+The constructor takes exactly one explicit type argument and no values.
+Each append consumes the queue and the attempt and returns the updated
+owner. Each fold consumes that owner. A visible monomorphic function
+`(i64,T) -> i64` receives the running accumulator and the next attempt.
+The step must discharge its item. The caller needs Epistemic and the step's
+effects even for an empty queue, which returns its seed without calling
+the step. At runtime the queue stores head and tail pointers. Each append
+allocates one packet link and updates the tail in constant time. The fold
+walks the links iteratively in insertion order. Storage grows with the
+number of appends. The fold makes no guarantee of memory reclamation.
+
+* [open_batch.sio](open_batch.sio) mixes built-in and source families,
+  including invalid IDs and a fallback.
+* [queue.sio](queue.sio) transfers an empty queue and then 4,097 attempts
+  across a function boundary, printing each outcome to reveal order changes.
+* [fixed_batch.sio](fixed_batch.sio) binds every attempt to study S44.
+
+Run `bash scripts/ci/study_fold_gate.sh` for both Linux targets and 24
+negative controls. StudyFold.lean proves that inserting a fresh node
+preserves the chain, and that a walk with enough fuel agrees with the
+ordered reduction. Unique delivery assumes distinct packet references.
+These models assume valid storage and a step that returns. The gate checks
+native outputs separately. Indexed extraction and concurrent mutation
+are outside this interface.
