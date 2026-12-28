@@ -6221,6 +6221,56 @@ fn checker_const_finish_block(t: *mut ConstIntTable, sequential: bool) with Mut,
     }
 }
 
+// Conditional arms start at the same immutable binding prefix. Only the
+// head and count are rewound. Lexical marks stay with the active checker.
+fn checker_const_snapshot(t: *mut ConstIntTable) -> *mut ConstIntTable with Mut, Panic, Div, Alloc {
+    let snapshot = const_int_table_alloc()
+    (*snapshot).head = (*t).head
+    (*snapshot).count = (*t).count
+    snapshot
+}
+
+fn checker_const_rewind(t: *mut ConstIntTable, base: *mut ConstIntTable) with Mut, Panic, Div {
+    (*t).head = (*base).head
+    (*t).count = (*base).count
+}
+
+fn checker_const_merge_changes(t: *mut ConstIntTable, start: i64, arm: *mut ConstIntTable, other: *mut ConstIntTable) with Mut, Panic, Div, Alloc {
+    var cur = (*arm).head
+    var i = (*arm).count
+    while i > start {
+        match cur {
+            None => { break }
+            Some(entry) => {
+                // Resolve both final values, including when the same
+                // declaration was written several times inside either arm.
+                let a = checker_const_resolve(arm, (*entry).name)
+                let b = checker_const_resolve(other, (*entry).name)
+                if a.0 && b.0 && a.1 == b.1 {
+                    checker_const_append(t, (*entry).name, 1, a.1, (*entry).origin)
+                } else {
+                    checker_const_append(t, (*entry).name, 0, 0, (*entry).origin)
+                }
+                cur = (*entry).previous
+                i = i - 1
+            }
+        }
+    }
+}
+
+fn checker_const_merge_if(t: *mut ConstIntTable, base: *mut ConstIntTable, left: *mut ConstIntTable, left_live: bool, right_live: bool) with Mut, Panic, Div, Alloc {
+    if !left_live { return }
+    if !right_live {
+        checker_const_rewind(t, left)
+        return
+    }
+    if (*left).count == (*base).count && (*t).count == (*base).count { return }
+    let right = checker_const_snapshot(t)
+    checker_const_rewind(t, base)
+    checker_const_merge_changes(t, (*base).count, left, right)
+    checker_const_merge_changes(t, (*base).count, right, left)
+}
+
 fn checker_const_int_bind_unknown_inplace(c: *mut Checker, name: Name) with Mut, Div, Panic, Alloc {
     checker_const_record((*c).const_ints, name, 0, 0)
 }
@@ -11882,17 +11932,25 @@ fn checker_check_if_fields(c: *mut Checker, span: Span, cond: Option<Box<Expr> >
     }
     let before = borrow_loop_entry(&(*c).borrows)
     let rewind = checker_record_exit((*c).fn_sigs, &(*c).borrows, before)
-    let then_ty = checker_check_opt_block_inplace(c, then_block)
+    let const_base = checker_const_snapshot((*c).const_ints)
+    let then_ty = match then_block {
+        Some(blk) => checker_check_scoped_block(c, *blk, true)
+        None => ty_unit()
+    }
+    let const_left = checker_const_snapshot((*c).const_ints)
+    checker_const_rewind((*c).const_ints, const_base)
     var paths = before
     if then_ty.kind != TypeKind::TyNever { paths = checker_record_exit((*c).fn_sigs, &(*c).borrows, paths) }
     checker_apply_linear_exits_inplace(c, rewind)
     let res_ty = match else_expr {
         None => {
+            checker_const_merge_if((*c).const_ints, const_base, const_left, then_ty.kind != TypeKind::TyNever, true)
             paths = checker_record_exit((*c).fn_sigs, &(*c).borrows, paths)
             ty_unit()
         }
         Some(_) => {
             let else_ty = checker_check_opt_expr_inplace(c, else_expr)
+            checker_const_merge_if((*c).const_ints, const_base, const_left, then_ty.kind != TypeKind::TyNever, else_ty.kind != TypeKind::TyNever)
             if else_ty.kind != TypeKind::TyNever { paths = checker_record_exit((*c).fn_sigs, &(*c).borrows, paths) }
             if !checker_types_compatible_inplace(c, then_ty, else_ty) {
                 checker_report_mismatch_inplace(c, span, 7, then_ty, else_ty)
@@ -15029,7 +15087,13 @@ fn checker_check_if_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut
     checker_ns_branch_enter_inplace(c)
     epi40_sel_enter(c, e.left, e.block, e.else_expr)
     CHECK_EXPECTED_MONO_ENUM_IDX = saved_if_ctx
-    let then_ty = checker_check_opt_block_inplace(c, e.block)
+    let const_base = checker_const_snapshot((*c).const_ints)
+    let then_ty = match e.block {
+        Some(blk) => checker_check_scoped_block(c, *blk, true)
+        None => ty_unit()
+    }
+    let const_left = checker_const_snapshot((*c).const_ints)
+    checker_const_rewind((*c).const_ints, const_base)
     CHECK_EXPECTED_MONO_ENUM_IDX = 0 - 1
     var paths = before
     if then_ty.kind != TypeKind::TyNever { paths = checker_record_exit((*c).fn_sigs, &(*c).borrows, paths) }
@@ -15049,6 +15113,7 @@ fn checker_check_if_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut
             // one decrement and leave ns_branch_depth permanently elevated.
             CHECK_EXPECTED_MONO_ENUM_IDX = saved_if_ctx
             let else_ty = checker_check_expr_inplace(c, *else_e)
+            checker_const_merge_if((*c).const_ints, const_base, const_left, then_ty.kind != TypeKind::TyNever, else_ty.kind != TypeKind::TyNever)
             CHECK_EXPECTED_MONO_ENUM_IDX = 0 - 1
             (*c).refine_cond_env = saved_cond_env
             // #830: an unsuffixed float literal arm adopts a narrower float type
@@ -15117,6 +15182,7 @@ fn checker_check_if_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut
             joined
         }
         None => {
+            checker_const_merge_if((*c).const_ints, const_base, const_left, then_ty.kind != TypeKind::TyNever, true)
             // The implicit else falls through with the entry state.
             (*c).refine_cond_env = saved_cond_env
             paths = checker_record_exit((*c).fn_sigs, &(*c).borrows, paths)
@@ -52340,8 +52406,14 @@ impl Checker {
         let before = borrow_loop_entry(&c.borrows)
         let rewind = checker_record_exit(c.fn_sigs, &c.borrows, before)
         // Check then block (with narrowed env)
-        let then_pair = c.check_opt_block(e.block)
+        let const_base = checker_const_snapshot(c.const_ints)
+        let then_pair = match e.block {
+            Some(blk) => c.check_scoped_block(*blk, true)
+            None => (c, ty_unit())
+        }
         c = then_pair.0
+        let const_left = checker_const_snapshot(c.const_ints)
+        checker_const_rewind(c.const_ints, const_base)
         let then_ty = then_pair.1
         var paths = before
         if then_ty.kind != TypeKind::TyNever { paths = checker_record_exit(c.fn_sigs, &c.borrows, paths) }
@@ -52355,6 +52427,7 @@ impl Checker {
                 let else_pair = c.check_expr(*else_e)
                 c = else_pair.0
                 let else_ty = else_pair.1
+                checker_const_merge_if(c.const_ints, const_base, const_left, then_ty.kind != TypeKind::TyNever, else_ty.kind != TypeKind::TyNever)
                 if else_ty.kind != TypeKind::TyNever { paths = checker_record_exit(c.fn_sigs, &c.borrows, paths) }
                 c = c.apply_linear_exits(paths)
                 // Restore after else branch
@@ -52391,6 +52464,7 @@ impl Checker {
                 (c, joined)
             }
             None => {
+                checker_const_merge_if(c.const_ints, const_base, const_left, then_ty.kind != TypeKind::TyNever, true)
                 paths = checker_record_exit(c.fn_sigs, &c.borrows, paths)
                 c = c.apply_linear_exits(paths)
                 c.refine_cond_env = saved_cond_env
