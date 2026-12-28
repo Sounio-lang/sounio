@@ -26591,7 +26591,6 @@ fn finalize_elf64_relocatable(
     data: StringTable,
     rela: RelaSection,
     symbols: SymbolData,
-    fn_offsets: [i64; 16384],
     fn_count: i64,
     import_count: i64
 ) -> Elf64Binary with Mut, Panic, Div {
@@ -26658,7 +26657,10 @@ fn finalize_elf64_relocatable(
     var fi = 0
     while fi < fn_count {
         let fn_name_off = NC_SYM_NAME_OFFSETS[fi as usize]
-        let fn_off = fn_offsets[fi as usize]
+        // Read the streaming table in place. Passing this 128 KiB array
+        // by value shifts symbol addresses in a Madaros-built compiler.
+        let fn_off = NC_FN_OFFSETS[fi as usize]
+        if fn_off < 0 || fn_off >= code.len { return elf_binary_new() }
         emit_symtab_entry_ref(&! bin, fn_name_off, 2, 1, sec_text, fn_off, 0)
         fi = fi + 1
     }
@@ -26849,7 +26851,7 @@ pub(crate) fn compile_to_obj(module: &IrModule) -> Elf64Binary with IO, Mut, Pan
         }
         ri = ri + 1
     }
-    finalize_elf64_relocatable(nc.code, nc.rodata, nc.data, rela, nc.symbols, NC_FN_OFFSETS, nc.fn_count, imported)
+    finalize_elf64_relocatable(nc.code, nc.rodata, nc.data, rela, nc.symbols, nc.fn_count, imported)
 }
 
 // Sprint 110: ET_DYN shared object (.so) emission
@@ -26922,7 +26924,12 @@ fn finalize_elf64_shared(nc: &! NativeCompiler, module: &IrModule) -> Elf64Binar
     // Bound dynamic entries, section names and headers before emitting bytes.
     let str_max = native_v2_dynlink_dynstr_need(&(*nc)) + exports * 385
     if got + imports * 32 + nsyms * 28 + str_max + libs * 16 + 2048 > 1048576 { return bin }
-    (*nc).code = apply_relocations((*nc).relocs, (*nc).code, NC_FN_OFFSETS, (*nc).fn_count, ro, data)
+    // Keep the same flat relocation path as native executables. The pool
+    // appended by compile_module_for_obj starts after any inline constants.
+    if (*nc).relocs.count != (*nc).flat_reloc_count { return bin }
+    let pool_offset = ro + (*nc).rodata.len - (*nc).flat_rodata_len
+    apply_relocations_into(nc, pool_offset, data)
+    if (*nc).reloc_unpatched_count != 0 { return bin }
     var i: i64 = 0
     while i < (*nc).extern_relocs.count {
         let er = (*nc).extern_relocs.entries[i as usize]
