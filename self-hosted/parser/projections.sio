@@ -1,0 +1,677 @@
+// Shared syntactic analysis for the checker and IR lowering. The bootstrap
+// compiler only consumes the AST data model and ontology operations.
+use parser::ast::*
+
+// Possible identifier results of a choice in the *outer* lexical scope.
+// No target may be discarded. None rejects the whole expression, even
+// when a different arm contributed names. Keep evaluation of conditions,
+// scrutinees and guards in the ordinary expression pipeline.
+// Pending pattern selections, innermost subject first. Keep distinct
+// selections from one subject separate until its constructor is visible.
+pub struct ForwardProjection {
+    pub pattern: Pattern,
+    pub binder: Name,
+    pub more: Option<Box<ForwardProjection>>,
+}
+
+pub struct ForwardTarget {
+    pub projection: Option<Box<ForwardProjection>>,
+    pub name: Name,
+    pub next: Option<Box<ForwardTarget>>,
+}
+
+// Resolve only the bindings on which the result depends. Walking out
+// from the tail expression keeps each initializer in its original scope.
+// All uses of one binding are replaced together: chains of local choices
+// such as "if p { f } else { f }" must not expand exponentially.
+struct ForwardBinding {
+    name: Name,
+    is_slot: bool,
+    initializer: Option<Box<Expr>>,
+    older: Option<Box<ForwardBinding>>,
+}
+
+fn ast_forward_exit(names: Option<Box<ForwardTarget>>, key: Name, initializer: Option<Box<Expr>>) -> Option<Box<ForwardTarget>> with Mut, Panic, Div, Alloc {
+    var cur = names
+    var used = false
+    var others: Option<Box<ForwardTarget>> = None
+    while true {
+        match cur {
+            None => break,
+            Some(item) => {
+                if name_eq((*item).name,key) {
+                    match (*item).projection {
+                        None => { used = true }
+                        Some(step) => {
+                            match initializer {
+                                None => return None
+                                Some(rhs) => {
+                                    others = ast_forward_select(&(*rhs),(*item).projection,others)
+                                    match others { None => return None, Some(_) => {} }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    others = Some(Box::new(ForwardTarget { projection: (*item).projection, name: (*item).name, next: others }))
+                }
+                cur = (*item).next
+            }
+        }
+    }
+    if !used { return others }
+    match initializer {
+        Some(rhs) => return ast_forward_targets(&(*rhs),others),
+        None => return None
+    }
+    None
+}
+
+fn ast_forward_merge(names: Option<Box<ForwardTarget>>, rest: Option<Box<ForwardTarget>>) -> Option<Box<ForwardTarget>> with Mut, Panic, Div, Alloc {
+    match names { None => return None, Some(_) => {} }
+    match rest { None => return names, Some(_) => {} }
+    var result = rest
+    var cur = names
+    while true {
+        match cur {
+            None => break,
+            Some(item) => {
+                result = Some(Box::new(ForwardTarget { projection: (*item).projection, name: (*item).name, next: result }))
+                cur = (*item).next
+            }
+        }
+    }
+    result
+}
+
+// A slot may be substituted like a fresh definition only while every
+// read and write is visible here. In particular a call, borrow, closure
+// or hidden assignment can invalidate the entire mutable history.
+fn ast_forward_read_block(block: Option<Box<Block>>) -> bool with Mut, Panic, Div {
+    match block {
+        Some(b) => {
+            match (*b).stmts {
+                Some(one) => {
+                    if (*one).head.kind != StmtKind::StmtExpr { return false }
+                    match (*one).tail { Some(_) => return false, None => {} }
+                    return ast_forward_read((*one).head.expr)
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    false
+}
+
+fn ast_forward_read(value: Option<Box<Expr>>) -> bool with Mut, Panic, Div {
+    match value {
+        Some(e) => {
+            if (*e).kind == ExprKind::ExprIdent { return true }
+            if (*e).kind == ExprKind::ExprBlock { return ast_forward_read_block((*e).block) }
+            if (*e).kind != ExprKind::ExprIf { return false }
+            match (*e).left {
+                Some(cond) => { if (*cond).kind != ExprKind::ExprIdent { return false } }
+                None => return false
+            }
+            return ast_forward_read_block((*e).block) && ast_forward_read((*e).else_expr)
+        }
+        None => return false
+    }
+    false
+}
+
+fn ast_forward_slot(locals: Option<Box<ForwardBinding>>, key: Name) -> bool with Mut, Panic, Div {
+    var cursor = locals
+    while true {
+        match cursor {
+            Some(node) => {
+                if name_eq((*node).name,key) { return (*node).is_slot }
+                cursor = (*node).older
+            }
+            None => break
+        }
+    }
+    false
+}
+
+fn ast_forward_block(block: Option<Box<Block>>, rest: Option<Box<ForwardTarget>>) -> Option<Box<ForwardTarget>> with Mut, Panic, Div, Alloc {
+    var cursor: Option<Box<StmtList>> = None
+    match block {
+        Some(b) => { cursor = (*b).stmts }
+        None => return None
+    }
+    var locals: Option<Box<ForwardBinding>> = None
+    var has_slot = false
+    var tracked = true
+    var targets: Option<Box<ForwardTarget>> = None
+    while true {
+        match cursor {
+            None => return None,
+            Some(list) => {
+                match (*list).tail {
+                    Some(_) => {
+                        let kind = (*list).head.kind
+                        let rhs = (*list).head.expr
+                        if kind == StmtKind::StmtVar { has_slot = true }
+                        if has_slot && tracked && !ast_forward_read(rhs) { tracked = false }
+                        if kind == StmtKind::StmtLet || kind == StmtKind::StmtVar {
+                            locals = Some(Box::new(ForwardBinding { name: (*list).head.name,
+                                is_slot: kind == StmtKind::StmtVar, initializer: rhs, older: locals }))
+                        } else if has_slot && tracked {
+                            tracked = false
+                            if kind == StmtKind::StmtAssign && (*list).head.assign_op == AssignOp::AssignEq {
+                                match (*list).head.target {
+                                    Some(lhs) => {
+                                        if (*lhs).kind == ExprKind::ExprIdent && ast_forward_slot(locals,(*lhs).name) {
+                                            locals = Some(Box::new(ForwardBinding { name: (*lhs).name,
+                                                is_slot: true, initializer: rhs, older: locals }))
+                                            tracked = true
+                                        }
+                                    }
+                                    None => {}
+                                }
+                            }
+                        }
+                        cursor = (*list).tail
+                    }
+                    None => {
+                        if (*list).head.kind != StmtKind::StmtExpr { return None }
+                        if has_slot && tracked && !ast_forward_read((*list).head.expr) { tracked = false }
+                        match (*list).head.expr {
+                            Some(value) => {
+                                match locals {
+                                    None => return ast_forward_targets(&(*value),rest),
+                                    Some(_) => { targets = ast_forward_targets(&(*value),None) }
+                                }
+                            }
+                            None => return None
+                        }
+                        break
+                    }
+                }
+            }
+        }
+    }
+    while true {
+        match locals {
+            None => break,
+            Some(binding) => {
+                match targets { None => return None, Some(_) => {} }
+                var rhs = (*binding).initializer
+                if (*binding).is_slot && !tracked { rhs = None }
+                targets = ast_forward_exit(targets,(*binding).name,rhs)
+                locals = (*binding).older
+            }
+        }
+    }
+    ast_forward_merge(targets,rest)
+}
+
+// Pattern-bound values do not inherit a same-named outer declaration's
+// contract. Include shorthand record fields and every or-pattern branch.
+fn ast_forward_hidden(pat: &Pattern, key: Name) -> bool with Mut, Panic, Div {
+    if pat.kind == PatternKind::PatBinding && name_eq(pat.name,key) { return true }
+    var parts = pat.sub_patterns
+    while true {
+        match parts {
+            None => break,
+            Some(part) => {
+                if ast_forward_hidden(&(*part).head,key) { return true }
+                parts = (*part).tail
+            }
+        }
+    }
+    var fields = pat.pat_fields
+    while true {
+        match fields {
+            None => break,
+            Some(field) => {
+                if ast_forward_hidden(&(*field).head.pattern,key) { return true }
+                fields = (*field).tail
+            }
+        }
+    }
+    false
+}
+
+// Project a name through the syntax that produced the matched value.
+// Unknown producers have no contract. Resolve names in the subject's
+// environment: sibling binders do not scope over one another's sources.
+pub fn ast_forward_select(value: &Expr, path: Option<Box<ForwardProjection>>, rest: Option<Box<ForwardTarget>>) -> Option<Box<ForwardTarget>> with Mut, Panic, Div, Alloc {
+    match path {
+        None => return ast_forward_targets(value,rest)
+        Some(step) => return ast_forward_project(&(*step).pattern,value,(*step).binder,(*step).more,rest)
+    }
+}
+
+fn ast_forward_project(pat: &Pattern, value: &Expr, key: Name, more: Option<Box<ForwardProjection>>, rest: Option<Box<ForwardTarget>>) -> Option<Box<ForwardTarget>> with Mut, Panic, Div, Alloc {
+    if pat.kind == PatternKind::PatBinding {
+        if pat.is_mut || !name_eq(pat.name,key) { return None }
+        return ast_forward_select(value,more,rest)
+    }
+    if value.kind == ExprKind::ExprIdent {
+        let path = Some(Box::new(ForwardProjection { pattern: *pat, binder: key, more: more }))
+        return Some(Box::new(ForwardTarget { projection: path, name: value.name, next: rest }))
+    }
+    var result = rest
+    var seen = false
+    if pat.kind == PatternKind::PatStruct && value.kind == ExprKind::ExprStructLit {
+        var fields = pat.pat_fields
+        while true {
+            match fields {
+                Some(field) => {
+                    let sub = &(*field).head.pattern
+                    if ast_forward_hidden(sub,key) {
+                        if seen { return None }
+                        var args = value.fields
+                        while true {
+                            match args {
+                                Some(arg) => {
+                                    if name_eq((*arg).head.name,(*field).head.name) {
+                                        if seen { return None }
+                                        seen = true
+                                        result = ast_forward_project(sub,&(*arg).head.value,key,more,rest)
+                                    }
+                                    args = (*arg).tail
+                                }
+                                None => break
+                            }
+                        }
+                        if !seen { return None }
+                    }
+                    fields = (*field).tail
+                }
+                None => break
+            }
+        }
+        if seen { return result }
+        return None
+    }
+    if pat.kind == PatternKind::PatEnum && value.kind == ExprKind::ExprCall {
+        if pat.path.seg_count != 1 { return None }
+        let variant = ast_path_prefix_name(pat.path,0)
+        if !name_eq_lit(variant,"Some") && !name_eq_lit(variant,"Ok") && !name_eq_lit(variant,"Err") { return None }
+        match value.left {
+            Some(callee) => {
+                if (*callee).kind != ExprKind::ExprIdent || !name_eq((*callee).name,variant) { return None }
+            }
+            None => return None
+        }
+    } else if pat.kind != PatternKind::PatTuple || value.kind != ExprKind::ExprTupleLit {
+        return None
+    }
+    var parts = pat.sub_patterns
+    var values = value.args
+    while true {
+        match parts {
+            Some(part) => {
+                match values {
+                    Some(arg) => {
+                        if ast_forward_hidden(&(*part).head,key) {
+                            if seen { return None }
+                            seen = true
+                            result = ast_forward_project(&(*part).head,&(*arg).head,key,more,rest)
+                        }
+                        values = (*arg).tail
+                    }
+                    None => return None
+                }
+                parts = (*part).tail
+            }
+            None => break
+        }
+    }
+    match values { Some(_) => return None, None => {} }
+    if seen { return result }
+    None
+}
+
+fn ast_forward_contains(names: Option<Box<ForwardTarget>>, key: Name) -> bool with Mut, Panic, Div {
+    var cursor = names
+    while true {
+        match cursor {
+            Some(item) => {
+                match (*item).projection {
+                    None => { if name_eq((*item).name,key) { return true } }
+                    Some(_) => {}
+                }
+                cursor = (*item).next
+            }
+            None => break
+        }
+    }
+    false
+}
+
+fn ast_forward_arm(arm: &MatchArm, subject: Option<Box<Expr>>, rest: Option<Box<ForwardTarget>>) -> Option<Box<ForwardTarget>> with Mut, Panic, Div, Alloc {
+    var cur = ast_forward_targets(&arm.body,None)
+    match cur { None => return None, Some(_) => {} }
+    var result = rest
+    while true {
+        match cur {
+            None => break,
+            Some(item) => {
+                let key = (*item).name
+                // Expand a repeated dependency once, even in nested choices.
+                match (*item).projection {
+                    None => {
+                        if ast_forward_contains((*item).next,key) {
+                            cur = (*item).next
+                            continue
+                        }
+                    }
+                    Some(_) => {}
+                }
+                if ast_forward_hidden(&arm.pattern,key) {
+                    match subject {
+                        Some(src) => { result = ast_forward_project(&arm.pattern,&(*src),key,(*item).projection,result) }
+                        None => return None
+                    }
+                    match result { None => return None, Some(_) => {} }
+                } else {
+                    result = Some(Box::new(ForwardTarget { projection: (*item).projection, name: key, next: result }))
+                }
+                cur = (*item).next
+            }
+        }
+    }
+    result
+}
+
+pub fn ast_forward_targets(e: &Expr, rest: Option<Box<ForwardTarget>>) -> Option<Box<ForwardTarget>> with Mut, Panic, Div, Alloc {
+    if e.kind == ExprKind::ExprIdent {
+        return Some(Box::new(ForwardTarget { projection: None, name: e.name, next: rest }))
+    }
+    if e.kind == ExprKind::ExprBlock { return ast_forward_block(e.block,rest) }
+    if e.kind == ExprKind::ExprIf {
+        match e.else_expr {
+            Some(other) => {
+                let tail = ast_forward_targets(&(*other),rest)
+                match tail { None => return None, Some(_) => {} }
+                return ast_forward_block(e.block,tail)
+            }
+            None => return None
+        }
+    }
+    if e.kind != ExprKind::ExprMatch { return None }
+    var cursor = e.arms
+    var result = rest
+    var seen = false
+    while true {
+        match cursor {
+            Some(arm) => {
+                result = ast_forward_arm(&(*arm).head,e.left,result)
+                match result { None => return None, Some(_) => {} }
+                cursor = (*arm).tail
+                seen = true
+            }
+            None => break
+        }
+    }
+    if !seen { return None }
+    result
+}
+
+// One call of parameter zero, modulo immutable local renamings. Lowering
+// elides this body for capturing arguments, so every prefix statement must
+// be accounted for and there must be no computation or conversion to skip.
+pub fn ast_forwards_callback_once(params: Option<Box<ParamList>>, stmts: Option<Box<StmtList>>) -> bool with Mut, Panic, Div {
+    ast_callback_index(0, params, stmts) >= 0
+}
+
+// A one-call contract permits ordinary closure dispatch. Only the stricter
+// permutation certificate above authorizes eliding the body in lowering.
+pub fn ast_invokes_callback_once(params: Option<Box<ParamList>>, stmts: Option<Box<StmtList>>) -> bool with Mut, Panic, Div {
+    ast_callback_index(-1, params, stmts) >= 0
+}
+
+// Count the uses of one live parameter on each normal path. The empty
+// query counts all identifier leaves, including the direct callee, so
+// stale aliases and free names cannot hide among the certified names.
+pub fn ast_once_block(block: Option<Box<Block>>, callback: Name, query: Name) -> i64 with Mut, Panic, Div {
+    match block {
+        None => return -1,
+        Some(b) => {
+            match (*b).stmts {
+                None => return -1,
+                Some(node) => {
+                    match (*node).tail { Some(_) => return -1, None => {} }
+                    if (*node).head.kind != StmtKind::StmtExpr { return -1 }
+                    return ast_once_child((*node).head.expr, callback, query)
+                }
+            }
+        }
+    }
+    -1
+}
+
+pub fn ast_once_child(child: Option<Box<Expr>>, callback: Name, query: Name) -> i64 with Mut, Panic, Div {
+    match child {
+        None => -1,
+        Some(x) => ast_once_uses(&(*x), callback, query)
+    }
+}
+
+pub fn ast_once_uses(e: &Expr, callback: Name, query: Name) -> i64 with Mut, Panic, Div {
+    if (*e).kind == ExprKind::ExprIdent {
+        // A callback in value position could escape or be called again.
+        if name_eq((*e).name, callback) { return -1 }
+        if query.len == 0 || name_eq((*e).name, query) { return 1 }
+        return 0
+    }
+    if (*e).kind == ExprKind::ExprIntLit || (*e).kind == ExprKind::ExprFloatLit || (*e).kind == ExprKind::ExprBoolTrue || (*e).kind == ExprKind::ExprBoolFalse { return 0 }
+    if (*e).kind == ExprKind::ExprCall {
+        match (*e).left {
+            None => return -1,
+            Some(f) => {
+                if (*f).kind != ExprKind::ExprIdent || !name_eq((*f).name, callback) { return -1 }
+            }
+        }
+        var uses: i64 = 0
+        if query.len == 0 || name_eq(callback, query) { uses = 1 }
+        var args = (*e).args
+        while true {
+            match args {
+                None => break,
+                Some(a) => {
+                    if (*a).label.len != 0 { return -1 }
+                    let n = ast_once_uses(&(*a).head, callback, query)
+                    if n < 0 { return -1 }
+                    uses = uses + n
+                    args = (*a).tail
+                }
+            }
+        }
+        return uses
+    }
+    if (*e).kind == ExprKind::ExprUnary {
+        if (*e).un_op != UnaryOp::OpNeg && (*e).un_op != UnaryOp::OpNot && (*e).un_op != UnaryOp::OpBitNot { return -1 }
+        return ast_once_child((*e).left, callback, query)
+    }
+    if (*e).kind == ExprKind::ExprBlock { return ast_once_block((*e).block, callback, query) }
+    if (*e).kind == ExprKind::ExprIf {
+        let guard = ast_once_child((*e).left, callback, query)
+        let yes = ast_once_block((*e).block, callback, query)
+        let no = ast_once_child((*e).else_expr, callback, query)
+        if guard < 0 || yes < 0 || yes != no { return -1 }
+        return guard + yes
+    }
+    if (*e).kind == ExprKind::ExprBinary {
+        let left = ast_once_child((*e).left, callback, query)
+        let right = ast_once_child((*e).right, callback, query)
+        if left < 0 || right < 0 { return -1 }
+        // The right operand of a short circuit can be skipped.
+        if ((*e).bin_op == BinaryOp::OpAnd || (*e).bin_op == BinaryOp::OpOr) && right != 0 { return -1 }
+        return left + right
+    }
+    -1
+}
+
+// A query of -1 checks invocation only and never produces a register order.
+// Zero requests the certified arity. Positive queries return the one-based
+// source parameter of that callback argument. Negative results reject.
+pub fn ast_callback_index(wanted: i64, params: Option<Box<ParamList>>, stmts: Option<Box<StmtList>>) -> i64 with Mut, Panic, Div {
+    match params {
+        Some(head) => { if (*head).head.ty.kind != TypeExprKind::TypeFn { return -1 } }
+        None => return -1
+    }
+    var cursor = stmts
+    var count: i64 = 0
+    while true {
+        match cursor {
+            None => return -1,
+            Some(sl) => {
+                match (*sl).tail {
+                    Some(next) => {
+                        if (*sl).head.kind != StmtKind::StmtLet { return -1 }
+                        match (*sl).head.ty { Some(_) => return -1, None => {} }
+                        match (*sl).head.target { Some(_) => return -1, None => {} }
+                        match (*sl).head.expr {
+                            None => return -1,
+                            Some(rhs) => { if (*rhs).kind != ExprKind::ExprIdent { return -1 } }
+                        }
+                        count = count + 1
+                        cursor = (*sl).tail
+                    }
+                    None => {
+                        if (*sl).head.kind != StmtKind::StmtExpr { return -1 }
+                        match (*sl).head.expr {
+                            None => return -1,
+                            Some(body) => {
+                                if (*body).kind == ExprKind::ExprReturn {
+                                    match (*body).left {
+                                        Some(inner) => return ast_callback_arguments(wanted, params, stmts, count, &(*inner)),
+                                        None => return -1
+                                    }
+                                }
+                                return ast_callback_arguments(wanted, params, stmts, count, &(*body))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    -1
+}
+
+// Follow each parameter separately, without an arity or alias-depth cap.
+// A rename cannot overwrite any live path. Requiring exactly count hits
+// excludes unrelated reads and forks from an already forwarded name.
+pub fn ast_callback_arguments(wanted: i64, params: Option<Box<ParamList>>, stmts: Option<Box<StmtList>>, count: i64, call_ptr: &Expr) -> i64 with Mut, Panic, Div {
+    var callback = empty_name()
+    if wanted >= 0 && (*call_ptr).kind != ExprKind::ExprCall { return -1 }
+    var pcur = params
+    var remaining = (*call_ptr).args
+    var arity: i64 = 0
+    var result: i64 = -1
+    var first = true
+    var hits: i64 = 0
+    while true {
+        match pcur {
+            Some(pn) => {
+                var current = (*pn).head.name
+                var rest = (*pn).tail
+                while true {
+                    match rest {
+                        None => break,
+                        Some(other) => {
+                            if name_eq(current,(*other).head.name) { return -1 }
+                            rest = (*other).tail
+                        }
+                    }
+                }
+                var scan = stmts
+                var i: i64 = 0
+                while i < count {
+                    match scan {
+                        None => return -1,
+                        Some(step) => {
+                            if name_eq((*step).head.name, current) { return -1 }
+                            match (*step).head.expr {
+                                None => return -1,
+                                Some(rhs) => {
+                                    if name_eq((*rhs).name, current) {
+                                        current = (*step).head.name
+                                        hits = hits + 1
+                                    }
+                                }
+                            }
+                            scan = (*step).tail
+                        }
+                    }
+                    i = i+1
+                }
+                if wanted < 0 {
+                    if first { callback = current }
+                    if current.len == 0 || ast_once_uses(call_ptr, callback, current) != 1 { return -1 }
+                    first = false
+                    arity = arity + 1
+                } else if first {
+                    if (*pn).head.ty.kind != TypeExprKind::TypeFn { return -1 }
+                    match (*call_ptr).left {
+                        Some(callee) => {
+                            if (*callee).kind != ExprKind::ExprIdent || !name_eq((*callee).name,current) { return -1 }
+                        }
+                        None => return -1
+                    }
+                    first = false
+                } else {
+                    // Every live parameter must occur exactly once. The
+                    // independent cursor also checks total argument count.
+                    match remaining {
+                        None => return -1,
+                        Some(next) => { remaining = (*next).tail }
+                    }
+                    arity = arity + 1
+                    var pos: i64 = 0
+                    var found = false
+                    var acur = (*call_ptr).args
+                    while true {
+                        match acur {
+                            None => break,
+                            Some(an) => {
+                                if (*an).label.len != 0 || (*an).head.kind != ExprKind::ExprIdent { return -1 }
+                                pos = pos + 1
+                                if name_eq((*an).head.name,current) {
+                                    if found { return -1 }
+                                    found = true
+                                    if pos == wanted { result = arity }
+                                }
+                                acur = (*an).tail
+                            }
+                        }
+                    }
+                    if !found { return -1 }
+                }
+                pcur = (*pn).tail
+            }
+            None => break
+        }
+    }
+    if first || hits != count { return -1 }
+    if wanted < 0 {
+        if ast_once_uses(call_ptr, callback, empty_name()) != arity { return -1 }
+        return arity - 1
+    }
+    match remaining { Some(_) => return -1, None => {} }
+    if wanted == 0 { return arity }
+    result
+}
+
+// Parse the entire decimal selector within Name storage and signed i64.
+// Never interpret an invalid suffix as a shorter, valid projection.
+pub fn ast_tuple_index(n: Name) -> i64 with Mut, Panic, Div {
+    if n.len <= 0 || n.len > 384 { return -1 }
+    var index: i64 = 0
+    var i: i64 = 0
+    while i < n.len {
+        let digit = (n.buf[i as usize] as i64) - 48
+        if digit < 0 || digit > 9 { return -1 }
+        if index > (9223372036854775807 - digit) / 10 { return -1 }
+        index = index * 10 + digit
+        i = i + 1
+    }
+    index
+}
