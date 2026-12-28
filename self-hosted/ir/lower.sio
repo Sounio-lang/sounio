@@ -50475,9 +50475,48 @@ impl Lowerer {
         (lo,data)
     }
 
+    fn lower_recovery(self, e: &Expr, op: i64) -> (Lowerer,i64) with Mut, Panic, Div, Alloc, IO {
+        let source = self.fo_lower_nth_arg_value(&e.args,0)
+        var lo = source.0
+        if op == 310 { return (lo,source.1) }
+        var cur = (*e).args
+        var i: i64 = 0
+        var good = make_name("")
+        var bad = make_name("")
+        let arity = if op == 311 { 2 } else { 3 }
+        while i < arity {
+            match cur {
+                Some(a) => {
+                    if i == 1 { good = (*a).head.name }
+                    if i == 2 { bad = (*a).head.name }
+                    cur = (*a).tail
+                    i = i+1
+                }
+                None => { lo.error_count = lo.error_count+1 return (lo,0-1) }
+            }
+        }
+        if op == 311 { return lo.emit_runtime_call1(good,source.1) }
+        let reason = ev_get(&!lo,source.1,2)
+        let failed = lowerer_fresh_label_mut(&!lo)
+        let done = lowerer_fresh_label_mut(&!lo)
+        let result = lowerer_fresh_reg_mut(&!lo)
+        lowerer_emit_mut(&!lo,ir_branch_true(reason,failed))
+        let ok = lo.emit_runtime_call1(good,source.1)
+        lo = ok.0
+        lowerer_emit_mut(&!lo,ir_copy(result,ok.1))
+        lowerer_emit_mut(&!lo,ir_jump(done))
+        lowerer_emit_mut(&!lo,ir_label(failed))
+        let err = lo.emit_runtime_call1(bad,reason)
+        lo = err.0
+        lowerer_emit_mut(&!lo,ir_copy(result,err.1))
+        lowerer_emit_mut(&!lo,ir_label(done))
+        (lo,result)
+    }
+
     fn lower_model_call(self, e: &Expr, op: i64) -> (Lowerer,i64) with Mut, Panic, Div, Alloc, IO {
         var lo = self
-        if op != 298 && op != 307 {
+        if op >= 309 && op <= 311 { return lo.lower_recovery(e,op) }
+        if op != 298 && op != 307 && op != 308 {
             let packet = lo.fo_lower_nth_arg_value(&(*e).args,0)
             lo = packet.0
             if op == 299 { return (lo,packet.1) }
@@ -50509,7 +50548,35 @@ impl Lowerer {
             }
             let failed = lowerer_fresh_label_mut(&!lo)
             let done = lowerer_fresh_label_mut(&!lo)
-            value = model_result_reg(&!lo,shape,failed,failed)
+            let outside = if op == 308 { lowerer_fresh_label_mut(&!lo) } else { failed }
+            value = model_result_reg(&!lo,shape,failed,outside)
+            if op == 308 {
+                // Preserve the witness ABI at offsets 0 and 1. Never read an
+                // uninitialized model register on either rejection path.
+                let reason = lowerer_fresh_reg_mut(&!lo)
+                let data = lowerer_fresh_reg_mut(&!lo)
+                lowerer_emit_mut(&!lo,ir_copy(data,value))
+                let code0 = lowerer_emit_i64_const_mut(&!lo,0)
+                lowerer_emit_mut(&!lo,ir_copy(reason,code0))
+                lowerer_emit_mut(&!lo,ir_jump(done))
+                lowerer_emit_mut(&!lo,ir_label(outside))
+                let code1 = lowerer_emit_i64_const_mut(&!lo,1)
+                lowerer_emit_mut(&!lo,ir_copy(reason,code1))
+                lowerer_emit_mut(&!lo,ir_copy(data,reason))
+                lowerer_emit_mut(&!lo,ir_jump(done))
+                lowerer_emit_mut(&!lo,ir_label(failed))
+                let code2 = lowerer_emit_i64_const_mut(&!lo,2)
+                lowerer_emit_mut(&!lo,ir_copy(reason,code2))
+                lowerer_emit_mut(&!lo,ir_copy(data,reason))
+                lowerer_emit_mut(&!lo,ir_label(done))
+                let packet = lowerer_fresh_reg_mut(&!lo)
+                lowerer_emit_mut(&!lo,ir_alloc_array(packet,24,3))
+                let identity = lowerer_emit_i64_const_mut(&!lo,tag)
+                ev_set(&!lo,packet,0,identity)
+                ev_set(&!lo,packet,1,data)
+                ev_set(&!lo,packet,2,reason)
+                return (lo,packet)
+            }
             lowerer_emit_mut(&!lo,ir_jump(done))
             lowerer_emit_mut(&!lo,ir_label(failed))
             let zero = lowerer_emit_i64_const_mut(&!lo,0)
