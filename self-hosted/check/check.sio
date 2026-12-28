@@ -31539,12 +31539,31 @@ fn raw_report_site(code: i64, span: Span) with IO, Mut, Panic, Div, Alloc {
 // the *mut type-lowering, epistemic + unit-dimension checks in place.
 // The native representation is private. Even a cast to a container
 // must not turn an integer into a packet or expose a packet address.
-fn checker_evidence_members(xs: Option<Box<TypeEntryList>>) -> bool with Mut, Panic, Div, Alloc {
-    var cur = xs
+// Resolve nominal fields at cast time, including specializations installed
+// after collection. Each declaration enters the queue once, even for
+// mutually recursive types. Slots follow StructTable then EnumTable.
+struct EvidenceReach {
+    structs: *mut StructTable,
+    enums: *mut EnumTable,
+    seen: [i8; 4352],
+    queue: [i64; 4352],
+    count: i64,
+}
+
+fn checker_evidence_enqueue(q: &! EvidenceReach, slot: i64) with Mut, Panic, Div {
+    if (*q).seen[slot as usize] != 0 { return }
+    (*q).seen[slot as usize] = 1 as i8
+    let pos = (*q).count
+    (*q).queue[pos as usize] = slot
+    (*q).count = pos + 1
+}
+
+fn checker_evidence_fields(q: &! EvidenceReach, fields: Option<Box<FieldInfoList>>) -> bool with Mut, Panic, Div, Alloc {
+    var cur = fields
     while true {
         match cur {
             Some(item) => {
-                if checker_evidence_representation(&(*item).head) { return true }
+                if checker_evidence_representation(q, &(*item).head.ty) { return true }
                 cur = (*item).tail
             }
             None => break
@@ -31553,16 +31572,82 @@ fn checker_evidence_members(xs: Option<Box<TypeEntryList>>) -> bool with Mut, Pa
     false
 }
 
-fn checker_evidence_representation(t: &TypeEntry) -> bool with Mut, Panic, Div, Alloc {
+fn checker_evidence_cast_side(structs: *mut StructTable, enums: *mut EnumTable, t: &TypeEntry) -> bool with Mut, Panic, Div, Alloc {
     let k = (*t).kind
-    if k == TypeKind::TyFiniteWitness || k == TypeKind::TyEvidencePayload ||
-       k == TypeKind::TyEvidenceAttempt || k == TypeKind::TyEvidenceFailure ||
-       k == TypeKind::TyDomainFailure || k == TypeKind::TyPremiseFailure { return true }
+    if k != TypeKind::TyNamed {
+        match (*t).inner {
+            None => {
+                match (*t).tuple_elems {
+                    None => {
+                        match (*t).type_args {
+                            None => return checker_evidence_leaf(k)
+                            Some(_) => {}
+                        }
+                    }
+                    Some(_) => {}
+                }
+            }
+            Some(_) => {}
+        }
+    }
+    var q = EvidenceReach { structs: structs, enums: enums, seen: [0; 4352], queue: [0; 4352], count: 0 }
+    if checker_evidence_representation(&!q, t) { return true }
+    var pos: i64 = 0
+    while pos < q.count {
+        let slot = q.queue[pos as usize]
+        if slot < 4096 {
+            if checker_evidence_fields(&!q, (*structs).entries[slot as usize].fields) { return true }
+        } else {
+            var vs = (*enums).entries[(slot - 4096) as usize].variants
+            while true {
+                match vs {
+                    Some(v) => {
+                        if checker_evidence_fields(&!q, (*v).head.fields) { return true }
+                        vs = (*v).tail
+                    }
+                    None => break
+                }
+            }
+        }
+        pos = pos + 1
+    }
+    false
+}
+
+fn checker_evidence_leaf(k: TypeKind) -> bool {
+    k == TypeKind::TyFiniteWitness || k == TypeKind::TyEvidencePayload ||
+    k == TypeKind::TyEvidenceAttempt || k == TypeKind::TyEvidenceFailure ||
+    k == TypeKind::TyDomainFailure || k == TypeKind::TyPremiseFailure
+}
+
+fn checker_evidence_members(q: &! EvidenceReach, xs: Option<Box<TypeEntryList>>) -> bool with Mut, Panic, Div, Alloc {
+    var cur = xs
+    while true {
+        match cur {
+            Some(item) => {
+                if checker_evidence_representation(q, &(*item).head) { return true }
+                cur = (*item).tail
+            }
+            None => break
+        }
+    }
+    false
+}
+
+fn checker_evidence_representation(q: &! EvidenceReach, t: &TypeEntry) -> bool with Mut, Panic, Div, Alloc {
+    let k = (*t).kind
+    if checker_evidence_leaf(k) { return true }
+    if k == TypeKind::TyNamed {
+        let i = struct_table_find((*q).structs, (*t).name)
+        if i >= 0 { checker_evidence_enqueue(q, i) }
+        let j = enum_table_find((*q).enums, (*t).name)
+        if j >= 0 { checker_evidence_enqueue(q, 4096 + j) }
+    }
     match (*t).inner {
-        Some(inner) => { if checker_evidence_representation(&(*inner)) { return true } }
+        Some(inner) => { if checker_evidence_representation(q, &(*inner)) { return true } }
         None => {}
     }
-    checker_evidence_members((*t).tuple_elems) || checker_evidence_members((*t).type_args)
+    checker_evidence_members(q, (*t).tuple_elems) || checker_evidence_members(q, (*t).type_args)
 }
 
 fn checker_check_cast_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
@@ -31570,7 +31655,7 @@ fn checker_check_cast_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with M
     match e.cast_type {
         Some(ty) => {
             let target_ty = checker_lower_type_expr_mut(c, *ty)
-            if checker_evidence_representation(&src_ty) || checker_evidence_representation(&target_ty) {
+            if checker_evidence_cast_side((*c).structs, (*c).enums, &src_ty) || checker_evidence_cast_side((*c).structs, (*c).enums, &target_ty) {
                 checker_report_error_at_inplace(c,e.span,466,0,0,0)
                 return ty_error()
             }
@@ -52566,7 +52651,7 @@ impl Checker {
                 let ty_pair = c.lower_type_expr(*ty)
                 c = ty_pair.0
                 let target_ty = ty_pair.1
-                if checker_evidence_representation(&src_ty) || checker_evidence_representation(&target_ty) {
+                if checker_evidence_cast_side(c.structs, c.enums, &src_ty) || checker_evidence_cast_side(c.structs, c.enums, &target_ty) {
                     c = c.report_error_at(e.span,466,0,0,0)
                     return (c,ty_error())
                 }
