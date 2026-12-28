@@ -724,6 +724,9 @@ def load_raw_ast_closure_report(path: Path, source: Path, root: Path) -> tuple[C
     lines = lines[header_index:]
 
     status = ""
+    # Older V1 producers omit the separate edge bound. If advertised,
+    # validate it against the raw records before deduplication.
+    edge_capacity: int | None = None
     declared_nodes: list[Path] = []
     declared_edges: list[tuple[Path, Path]] = []
     for line_number, line in enumerate(lines[1:], start=2):
@@ -736,6 +739,21 @@ def load_raw_ast_closure_report(path: Path, source: Path, root: Path) -> tuple[C
                 closure.capacity = max(1, min(int(fields[1]), 4096))
             except ValueError:
                 closure.parse_failures.append((source, f"invalid capacity on report line {line_number}"))
+        elif kind == "edge_capacity" and len(fields) == 2:
+            value = fields[1]
+            if edge_capacity is not None:
+                closure.parse_failures.append((source, "duplicate raw AST edge capacity"))
+            elif not (value.isascii() and value.isdecimal() and len(value) <= 19 and int(value) > 0):
+                closure.parse_failures.append((source, f"invalid edge capacity on report line {line_number}"))
+            else:
+                edge_capacity = int(value)
+        elif kind == "failed_path" and len(fields) == 2:
+            # Diagnostic metadata cannot make an incomplete parse acceptable.
+            failed = closure_report_path(fields[1], root)
+            if failed is None or not fields[1]:
+                closure.parse_failures.append((source, "invalid raw AST failed path"))
+            else:
+                closure.parse_failures.append((failed, "raw AST parser reported a failed module"))
         elif kind == "saturated" and len(fields) == 2:
             closure.saturated = fields[1] == "true"
         elif kind == "parse_failed" and len(fields) == 2:
@@ -754,7 +772,9 @@ def load_raw_ast_closure_report(path: Path, source: Path, root: Path) -> tuple[C
                 closure.parse_failures.append((source, f"raw AST edge escapes root on report line {line_number}"))
             else:
                 declared_edges.append((caller, dependency))
-        elif kind == "unresolved" and len(fields) == 3:
+        elif kind == "unresolved" and len(fields) in (3, 4):
+            # V1 now also carries a candidate path. It is not a resolved
+            # module and must never contribute a trusted node.
             caller = closure_report_path(fields[1], root)
             if caller is None:
                 closure.parse_failures.append((source, f"raw AST unresolved caller escapes root on report line {line_number}"))
@@ -763,6 +783,8 @@ def load_raw_ast_closure_report(path: Path, source: Path, root: Path) -> tuple[C
         elif line:
             closure.parse_failures.append((source, f"invalid raw AST record on report line {line_number}"))
 
+    if edge_capacity is not None and len(declared_edges) > edge_capacity:
+        closure.parse_failures.append((source, "raw AST closure exceeds declared edge capacity"))
     node_set = set(declared_nodes)
     if source.resolve() not in node_set:
         closure.parse_failures.append((source, "raw AST closure does not contain the root source"))
