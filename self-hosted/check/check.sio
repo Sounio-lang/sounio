@@ -17939,7 +17939,7 @@ fn checker_replay_covered(sigs: *mut FnSigTable, first: i64, back: i64) -> bool 
         match cur {
             None => break,
             Some(item) => {
-                if !borrow_has_read(known.observed_owners, &(*item)) { return false }
+                if borrow_cover_clock(known.observed_owners, &(*item)) < 0 { return false }
                 cur = (*item).tail
             }
         }
@@ -17961,6 +17961,7 @@ fn checker_finish_loop(sigs: *mut FnSigTable, env: &!BorrowEnv, state: &LoopLine
                     let back = state.back_callable[slot]
                     if !checker_replay_covered(sigs, (*event).signature, back) { return 39 }
                     if back >= 0 {
+                        let checked = fn_sig_table_get(sigs, (*event).signature)
                         let carried = fn_sig_table_get(sigs, back)
                         var reads = carried.observed_owners
                         while true {
@@ -17972,6 +17973,13 @@ fn checker_finish_loop(sigs: *mut FnSigTable, env: &!BorrowEnv, state: &LoopLine
                                     if (*dep).generation < state.back_generation[owner] {
                                         if env.entries[owner].is_affine { return 268 }
                                         return 39
+                                    }
+                                    // The original call recorded the checked clocks.
+                                    // A carried capture can predate an enclosing
+                                    // loop even when the checked one was local.
+                                    // Preserve that older use for every outer cut.
+                                    if (*dep).created < borrow_cover_clock(checked.observed_owners, &(*dep)) {
+                                        borrow_record_observation_use(env, &(*dep))
                                     }
                                     reads = (*dep).tail
                                 }

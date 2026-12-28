@@ -555,6 +555,107 @@ def callbackRow (i : Nat) : Nat :=
     (if result.contains (probeKey 0) then 1 else 0) +
     (if result.contains (probeKey 1) then 2 else 0)
 
+-- Exact keys remain distinct at a join. For replay, an exclusive check
+-- includes the shared requirement on the very same owner incarnation.
+def readCovers (known wanted : CaptureKey) : Bool :=
+  known.slot == wanted.slot && known.generation == wanted.generation &&
+    (known.exclusive || !wanted.exclusive)
+
+def coverClock (wanted : CaptureKey) : List CaptureKey → Option Nat
+  | [] => none
+  | h :: t =>
+    let rest := coverClock wanted t
+    if readCovers h wanted then
+      some (min h.created (rest.getD h.created))
+    else rest
+
+theorem clock_witness (wanted : CaptureKey) (xs : List CaptureKey) (cut : Nat) :
+    (∃ n, coverClock wanted xs = some n ∧ n ≤ cut) ↔
+      ∃ k ∈ xs, readCovers k wanted = true ∧ k.created ≤ cut := by
+  induction xs with
+  | nil => simp [coverClock]
+  | cons h t ih =>
+    cases e : coverClock wanted t <;> cases hcov : readCovers h wanted <;>
+      simp [coverClock, e, hcov] at * <;> grind
+
+def readsCovered (checked carried : List CaptureKey) : Prop :=
+  ∀ k ∈ carried, ∃ h ∈ checked, readCovers h k = true
+
+-- Availability and borrowing state belong to a slot and generation.
+-- Only the requested access mode comes from the particular closure.
+def viewAt (env : Nat → Nat → Observation) (k : CaptureKey) : Observation :=
+  { env k.slot k.generation with exclusive := k.exclusive }
+
+theorem access_subsumption (env : Nat → Nat → Observation) (a b : CaptureKey)
+    (h : readCovers a b = true) (ok : validRead (viewAt env a)) :
+    validRead (viewAt env b) := by
+  simp [readCovers, viewAt, validRead] at *
+  grind
+
+theorem replay_validation (env : Nat → Nat → Observation) (checked carried : List CaptureKey)
+    (cover : readsCovered checked carried)
+    (ok : validateReads (checked.map (viewAt env)) = 0) :
+    validateReads (carried.map (viewAt env)) = 0 := by
+  simp only [reads_exact, List.forall_mem_map] at ok ⊢
+  intro k hk
+  obtain ⟨h, hh, covers⟩ := cover k hk
+  exact access_subsumption env h k covers (ok h hh)
+
+-- All reads in the inner loop are after the enclosing cut. A carried
+-- clock need only be added when it precedes the checked witness.
+theorem outer_replay_exact (known wanted cut callAt gen back : Nat) :
+    (replayed known cut callAt gen back ||
+      (decide (wanted < known) && replayed wanted cut callAt gen back)) =
+      replayed (min known wanted) cut callAt gen back := by
+  apply Bool.eq_iff_iff.mpr
+  simp [replayed]
+  omega
+
+-- The exact-key coversBack rule is sufficient, but a later callback can
+-- also rely on a stronger check from a different creation clock.
+def replayEligible (checked carried : List CaptureKey) (latest : Nat → Nat) : Prop :=
+  ∀ k ∈ carried, (coverClock k checked).isSome = true ∧ latest k.slot ≤ k.generation
+
+theorem clock_exists (k : CaptureKey) (xs : List CaptureKey) :
+    (coverClock k xs).isSome = true ↔ ∃ h ∈ xs, readCovers h k = true := by
+  constructor
+  · intro ok
+    obtain ⟨n, hn⟩ := Option.isSome_iff_exists.mp ok
+    obtain ⟨h, hh, hc, _⟩ := (clock_witness k xs n).mp ⟨n, hn, Nat.le_refl _⟩
+    exact ⟨h, hh, hc⟩
+  · rintro ⟨h, hh, hc⟩
+    obtain ⟨n, hn, _⟩ := (clock_witness k xs h.created).mpr ⟨h, hh, hc, Nat.le_refl _⟩
+    exact Option.isSome_iff_exists.mpr ⟨n, hn⟩
+
+theorem eligible_preserves (env : Nat → Nat → Observation) (checked carried : List CaptureKey)
+    (latest : Nat → Nat) (safe : replayEligible checked carried latest)
+    (ok : validateReads (checked.map (viewAt env)) = 0) :
+    validateReads (carried.map (viewAt env)) = 0 ∧
+      ∀ k ∈ carried, latest k.slot ≤ k.generation := by
+  exact ⟨replay_validation env checked carried
+    (fun k h => (clock_exists k checked).mp (safe k h).1) ok,
+    fun k h => (safe k h).2⟩
+
+theorem eligible_union (checked a b : List CaptureKey) (latest : Nat → Nat) :
+    replayEligible checked (joinReads a b) latest ↔
+      replayEligible checked a latest ∧ replayEligible checked b latest := by
+  simp only [replayEligible, join_members]
+  grind
+
+theorem exact_implies_eligible (checked carried : List CaptureKey) (latest : Nat → Nat)
+    (strong : coversBack checked carried latest) : replayEligible checked carried latest := by
+  intro k hk
+  exact ⟨(clock_exists k checked).mpr ⟨k, (strong k hk).1, by simp [readCovers]⟩,
+    (strong k hk).2⟩
+
+def birthRow (i : Nat) : Nat :=
+  let left : CaptureKey := ⟨i % 3 + 1, 0, 1, decide (i / 9 % 2 = 1)⟩
+  let right : CaptureKey := ⟨i / 3 % 3 + 1, i / 36 % 2, i / 72 % 2 + 1, decide (i / 18 % 2 = 1)⟩
+  let cut := i / 144 % 3 + 1
+  let back := i / 432 % 2 + 1
+  if !readCovers left right then 1 else
+    if replayed (min left.created right.created) cut 5 1 back then 2 else 0
+
 end LinearRefill
 
 #print axioms LinearRefill.generation_bound
@@ -574,6 +675,14 @@ end LinearRefill
 #print axioms LinearRefill.stale_replay_refused
 #print axioms LinearRefill.all_back_edges
 #print axioms LinearRefill.loop_exit_validation
+#print axioms LinearRefill.clock_witness
+#print axioms LinearRefill.access_subsumption
+#print axioms LinearRefill.replay_validation
+#print axioms LinearRefill.outer_replay_exact
+#print axioms LinearRefill.clock_exists
+#print axioms LinearRefill.eligible_preserves
+#print axioms LinearRefill.eligible_union
+#print axioms LinearRefill.exact_implies_eligible
 #print axioms LinearRefill.independent_arguments
 #print axioms LinearRefill.reserved_environment
 #print axioms LinearRefill.spill_in_frame

@@ -619,6 +619,107 @@ fn main() -> i64 with Mut, Panic, Div, Alloc, IO {
     if borrow_validate_reads(&!cells, after_sig.observed_owners) != 39 { return 177 }
     if borrow_consume_linear_mut(&!cells, owner_b) != 0 { return 178 }
     if borrow_validate_reads(&!cells, now_sig.observed_owners) != 39 { return 179 }
+    // Two reads with distinct clocks must survive a join as distinct keys.
+    // Replay compares their requirements and propagates the older use.
+    var epochs = borrow_env_new()
+    if borrow_track_mut(&!epochs, owner_a, true) != 0 { return 214 }
+    let early_snap = borrow_read_snapshot(&!epochs)
+    if borrow_try_shared_borrow_mut(&!epochs, owner_a) != 0 { return 215 }
+    borrow_release_borrow_mut(&!epochs, owner_a)
+    var early_sig = empty_fn_sig()
+    early_sig.observed_owners = borrow_read_dependencies(&epochs, &early_snap)
+    let early_id = fn_sig_table_add(signatures, early_sig)
+    let outer_epoch = borrow_loop_entry(&epochs)
+    let late_snap = borrow_read_snapshot(&!epochs)
+    if borrow_try_shared_borrow_mut(&!epochs, owner_a) != 0 { return 216 }
+    borrow_release_borrow_mut(&!epochs, owner_a)
+    var late_sig = empty_fn_sig()
+    late_sig.observed_owners = borrow_read_dependencies(&epochs, &late_snap)
+    let late_id = fn_sig_table_add(signatures, late_sig)
+    if !checker_replay_covered(signatures, early_id, late_id) { return 217 }
+    if !checker_replay_covered(signatures, late_id, early_id) { return 218 }
+    let epoch_join = checker_join_callable(signatures, ty_fn(early_id), ty_fn(late_id))
+    let epoch_sig = fn_sig_table_get(signatures, epoch_join.fn_sig_id)
+    let request_shared = BorrowObservation { slot: 0, generation: 1, created: late_snap.created, exclusive: false, tail: None }
+    let request_exclusive = BorrowObservation { slot: 0, generation: 1, created: late_snap.created, exclusive: true, tail: None }
+    if borrow_cover_clock(epoch_sig.observed_owners, &request_shared) != early_snap.created { return 234 }
+    if borrow_cover_clock(epoch_sig.observed_owners, &request_exclusive) != -1 { return 235 }
+    let mixed_access = Some(Box::new(BorrowObservation { slot: 0, generation: 1, created: late_snap.created, exclusive: true, tail: early_sig.observed_owners }))
+    if borrow_cover_clock(mixed_access, &request_shared) != early_snap.created { return 236 }
+    if borrow_cover_clock(mixed_access, &request_exclusive) != late_snap.created { return 237 }
+    var both_epochs = borrow_env_new()
+    if borrow_track_mut(&!both_epochs, owner_a, true) != 0 { return 219 }
+    if borrow_validate_reads(&!both_epochs, epoch_sig.observed_owners) != 0 || both_epochs.watch_clock != 2 { return 220 }
+    if borrow_track_mut(&!epochs, cell, false) != 0 { return 221 }
+    epochs.entries[1].callable = late_id
+    let inner_epoch = borrow_loop_entry(&epochs)
+    let inner_first = checker_read_callable(&!epochs, cell, ty_fn(late_id))
+    if borrow_validate_reads(&!epochs, late_sig.observed_owners) != 0 { return 222 }
+    if !checker_store_callable(signatures, &!epochs, dest_cell, inner_first, ty_fn(early_id), false) { return 223 }
+    let inner_next = checker_record_back(signatures, &epochs, inner_epoch)
+    if checker_finish_loop(signatures, &!epochs, &inner_next) != 0 { return 224 }
+    if borrow_consume_linear_mut(&!epochs, owner_a) != 0 { return 225 }
+    if borrow_refill(&!epochs, 0) != 0 { return 226 }
+    let outer_next = checker_record_back(signatures, &epochs, outer_epoch)
+    if checker_finish_loop(signatures, &!epochs, &outer_next) != 39 { return 227 }
+    // Compare nested replay with Lean, including both creation orders.
+    // The first clock cut is 1..3 and the second cut is 4. The checked
+    // read and any use propagated by the inner loop follow both cuts.
+    var births = borrow_env_new()
+    if borrow_track_mut(&!births, owner_a, true) != 0 { return 228 }
+    if borrow_track_mut(&!births, owner_b, true) != 0 { return 229 }
+    if borrow_track_mut(&!births, cell, false) != 0 { return 230 }
+    var current_ids: [i64; 144] = [0; 144]
+    var carried_ids: [i64; 144] = [0; 144]
+    // The lexical prefix and availability are identical for every row.
+    var outer_cut = borrow_loop_entry(&births)
+    births.watch_clock = 4
+    let inner_cut = borrow_loop_entry(&births)
+    var step_birth: i64 = 0
+    while step_birth < 864 {
+        let pair_idx = step_birth % 144
+        if step_birth < 144 {
+            var lhs_sig = empty_fn_sig()
+            lhs_sig.observed_owners = Some(Box::new(BorrowObservation {
+                created: step_birth % 3 + 1, slot: 0, generation: 1,
+                exclusive: step_birth / 9 % 2 == 1, tail: None }))
+            var rhs_sig = empty_fn_sig()
+            rhs_sig.observed_owners = Some(Box::new(BorrowObservation {
+                created: step_birth / 3 % 3 + 1, slot: step_birth / 36 % 2,
+                generation: step_birth / 72 % 2 + 1,
+                exclusive: step_birth / 18 % 2 == 1, tail: None }))
+            current_ids[pair_idx as usize] = fn_sig_table_add(signatures, lhs_sig)
+            carried_ids[pair_idx as usize] = fn_sig_table_add(signatures, rhs_sig)
+        }
+        let current_id = current_ids[pair_idx as usize]
+        births.entries[0].generation = 1
+        births.entries[2].callable = current_id
+        births.entries[2].callable_write = 0
+        births.uses = None
+        births.callable_reads = None
+        outer_cut.watch_clock = step_birth / 144 % 3 + 1
+        births.watch_clock = 4
+        let chosen_birth = checker_read_callable(&!births, cell, ty_fn(current_id))
+        let read_sig = fn_sig_table_get(signatures, chosen_birth.fn_sig_id)
+        if borrow_validate_reads(&!births, read_sig.observed_owners) != 0 { return 231 }
+        births.entries[2].callable = carried_ids[pair_idx as usize]
+        let inner_edge = checker_record_back(signatures, &births, inner_cut)
+        let inner_code = checker_finish_loop(signatures, &!births, &inner_edge)
+        var answer: i64 = 0
+        if inner_code == 39 {
+            answer = 1
+        } else {
+            if inner_code != 0 { return 232 }
+            births.entries[0].generation = step_birth / 432 % 2 + 1
+            let outer_edge = borrow_record_back_edge(&births, outer_cut)
+            let outer_code = borrow_finish_generations(&!births, &outer_edge)
+            if outer_code == 39 { answer = 2 }
+            else if outer_code != 0 { return 233 }
+        }
+        print_int(answer)
+        print("\n")
+        step_birth = step_birth + 1
+    }
     print("projections ok\n")
     0
 }

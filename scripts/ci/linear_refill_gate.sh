@@ -11,7 +11,7 @@ case ${1:-} in
 --kernel)
     (cd formal
      "${LEAN_BIN:-lean}" -DwarningAsError=true -o "$tmp/LinearRefill.olean" LinearRefill.lean | tee "$tmp/audit"
-     [[ $(grep -c "^'LinearRefill\." "$tmp/audit") == 45 ]]
+     [[ $(grep -c "^'LinearRefill\." "$tmp/audit") == 53 ]]
      if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/audit"; then exit 1; fi
      echo 'import LinearRefill' >"$tmp/table.lean"
      echo '#eval (List.range 256).forM fun i => IO.println (LinearRefill.row i)' >>"$tmp/table.lean"
@@ -28,8 +28,9 @@ case ${1:-} in
      echo 'import LinearRefill' >"$tmp/forwards.lean"
      echo '#eval (List.range 288).forM fun i => IO.println (LinearRefill.forwardRow i)' >>"$tmp/forwards.lean"
      echo '#eval (List.range 256).forM fun i => IO.println (LinearRefill.callbackRow i)' >>"$tmp/forwards.lean"
+     echo '#eval (List.range 864).forM fun i => IO.println (LinearRefill.birthRow i)' >>"$tmp/forwards.lean"
      "${LEAN_BIN:-lean}" "$tmp/forwards.lean" >"$tmp/expected"
-     [[ $(wc -l <"$tmp/expected") == 544 ]]
+     [[ $(wc -l <"$tmp/expected") == 1408 ]]
      echo 'projections ok' >>"$tmp/expected")
     [[ $(wc -l <"$tmp/table") == 2660 ]]
     # Compile the borrow module and the parser/checker name helpers verbatim.
@@ -252,6 +253,10 @@ case ${1:-} in
     accept "$dir/repl.sio" 421717
     accept "$dir/replboth.sio" 421717
     accept "$dir/cbdom.sio" 42171717
+    accept "$dir/cblater.sio" 424342
+    accept "$dir/cbearlier.sio" 424342
+    accept "$dir/cbnestedfresh.sio" 4342444344
+    reject "$dir/cbnestedstale.sio" E039
     accept "$dir/cbdomarms.sio" 42171717
     accept "$dir/cbexitwrite.sio" 421717
     for kind in cbbackread cbpartial cbzero cbbackexit cbcarrybreak; do
@@ -287,7 +292,7 @@ case ${1:-} in
         reject "$dir/$kind.sio" E039
     done
     echo "linear refill cases=$cases failures=$failures target=$arch positive=$positives negative=$negatives"
-    [[ $cases == 154 && $positives == 65 && $negatives == 89 && $failures == 0 ]]
+    [[ $cases == 158 && $positives == 68 && $negatives == 90 && $failures == 0 ]]
     echo LINEAR_REFILL_LANGUAGE_OK
     ;;
 *) exit 2 ;;

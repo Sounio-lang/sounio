@@ -894,6 +894,32 @@ pub fn borrow_union_reads(left: Option<Box<BorrowObservation>>, right: Option<Bo
     result
 }
 
+// Replay needs the same incarnation and sufficient access. Keep exact
+// identity for the join above, since creation times affect outer loops.
+pub fn borrow_cover_clock(reads: Option<Box<BorrowObservation>>, item: &BorrowObservation) -> i64 with Mut, Panic, Div {
+    var scan = reads
+    var earliest: i64 = -1
+    while true {
+        match scan {
+            None => break,
+            Some(old) => {
+                if (*old).slot == item.slot && (*old).generation == item.generation &&
+                   ((*old).exclusive || !item.exclusive) {
+                    if earliest < 0 || (*old).created < earliest { earliest = (*old).created }
+                }
+                scan = (*old).tail
+            }
+        }
+    }
+    earliest
+}
+
+pub fn borrow_record_observation_use(env: &!BorrowEnv, dep: &BorrowObservation) with Mut, Panic, Div, Alloc {
+    env.watch_clock = env.watch_clock + 1
+    let event = BorrowUse { slot: dep.slot, generation: dep.generation, created: dep.created, called: env.watch_clock, tail: env.uses }
+    env.uses = Some(Box::new(event))
+}
+
 pub fn borrow_read_verdict(present: bool, same: bool, consumed: bool, affine: bool, state: i64, exclusive: bool) -> i64 {
     if !present || !same || consumed {
         if affine { return 268 }
@@ -917,9 +943,7 @@ pub fn borrow_validate_reads(env: &!BorrowEnv, deps: Option<Box<BorrowObservatio
                 let same = entry.generation == (*node).generation
                 let code = borrow_read_verdict(entry.is_linear, same, entry.consumed, entry.is_affine, entry.state, (*node).exclusive)
                 if code != 0 { return code }
-                env.watch_clock = env.watch_clock + 1
-                let event = BorrowUse { slot: i, generation: entry.generation, created: (*node).created, called: env.watch_clock, tail: env.uses }
-                env.uses = Some(Box::new(event))
+                borrow_record_observation_use(env, &(*node))
                 if (*node).exclusive {
                     env.entries[i].mutations = entry.mutations + 1
                 } else {
