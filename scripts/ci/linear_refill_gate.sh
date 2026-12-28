@@ -109,6 +109,15 @@ case ${1:-} in
         build_flags=(--target "$arch")
         runner=(qemu-aarch64)
     fi
+    # An explicit borrow of a projected linear field must not acquire
+    # another reference layer through the automatic read view.
+    for name in status transport;do
+        src="tests/run-pass/phonon_factor_$name.sio"
+        "$SOUC_BIN" build "$src" "${build_flags[@]}" -o "$tmp/$name" >"$tmp/log" 2>&1 ||
+            { cat "$tmp/log" >&2; exit 1; }
+        timeout 60 "${runner[@]}" "$tmp/$name" >"$tmp/$name.stdout"
+        grep -Fx "PHONON_FACTOR_${name^^}_PASS" "$tmp/$name.stdout"
+    done
     positives=0
     negatives=0
     failures=0
