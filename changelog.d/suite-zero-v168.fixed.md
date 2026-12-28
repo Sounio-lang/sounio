@@ -1,0 +1,1 @@
+Local integer compound assignments no longer spuriously require the global mutation effect in `lean_single`. Scalar math calls resolve correctly when a method shares their name. Theorem checks now distinguish partial assignments from completed objectives, and GPU launch metadata honors explicit confidence budgets.
