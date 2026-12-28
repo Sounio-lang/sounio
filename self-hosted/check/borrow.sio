@@ -139,6 +139,13 @@ fn empty_borrow_entry() -> BorrowEntry {
 // Borrow environment
 // ============================================================
 
+// Every lexical push records the current prefix, even in an empty
+// block. Copies of a checker may share a tail but never mutate it.
+pub struct ScopeMark {
+    pub start: i64,
+    pub parent: Option<Box<ScopeMark>>,
+}
+
 pub struct BorrowEnv {
     pub field_reads: Option<Box<BorrowObservation>>,
     pub callable_reads: Option<Box<CallableRead>>,
@@ -147,7 +154,7 @@ pub struct BorrowEnv {
     pub entries: [BorrowEntry; 128],
     pub extra: i64,
     pub count: i64,
-    pub scope_starts: [i64; 64],
+    pub scope_top: Option<Box<ScopeMark>>,
     pub scope_depth: i64,
     pub return_start: i64,   // first borrow entry owned by the current callable
     pub branch_depth: i64,   // reserved legacy layout
@@ -269,7 +276,7 @@ pub fn borrow_env_new() -> BorrowEnv {
         watch_clock: 0, uses: None, field_reads: None, callable_reads: None,
         entries: [empty_borrow_entry(); 128], extra: 0,
         count: 0,
-        scope_starts: [0; 64],
+        scope_top: None,
         scope_depth: 0,
         branch_depth: 0,
         return_start: 0,
@@ -284,31 +291,15 @@ pub fn borrow_env_new() -> BorrowEnv {
 }
 
 impl BorrowEnv {
-    fn push_scope(self) -> BorrowEnv with Mut, Panic, Div {
+    fn push_scope(self) -> BorrowEnv with Mut, Panic, Div, Alloc {
         var env = self
-        if env.scope_depth < 64 {
-            env.scope_starts[env.scope_depth] = env.count
-            env.scope_depth = env.scope_depth + 1
-        }
+        borrow_push_scope_mut(&!env)
         env
     }
 
     fn pop_scope(self) -> BorrowEnv with Mut, Panic, Div, Alloc {
         var env = self
-        if env.scope_depth > 0 {
-            env.scope_depth = env.scope_depth - 1
-            // Release borrows created in this scope by resetting state
-            let scope_start = env.scope_starts[env.scope_depth]
-            var i = scope_start
-            while i < env.count {
-                var changed = borrow_entry(&env,i)
-                changed.state = 0
-                changed.shared_count = 0
-                borrow_store(&!env,i,changed)
-                i = i + 1
-            }
-            env.count = scope_start
-        }
+        borrow_pop_scope_mut(&!env)
         env
     }
 
@@ -447,21 +438,10 @@ impl BorrowEnv {
     // Check that all linear variables in the current scope have been consumed
     // Returns (env, unconsumed_count)
     fn check_linear_consumed(self) -> (BorrowEnv, i64) with Mut, Panic, Div {
-        let env = self
-        var unconsumed: i64 = 0
-        let scope_start = if env.scope_depth > 0 {
-            env.scope_starts[env.scope_depth - 1]
-        } else {
-            0
-        }
-        var i = scope_start
-        while i < env.count {
-            if borrow_entry(&env,i).is_linear && !borrow_entry(&env,i).is_affine && !borrow_entry(&env,i).consumed {
-                unconsumed = unconsumed + 1
-            }
-            i = i + 1
-        }
-        (env, unconsumed)
+        let unconsumed = borrow_check_linear_consumed(&self)
+        (self, unconsumed)
+    }
+
     }
 
     // Check if a variable is currently borrowed (state != 0)
@@ -527,26 +507,28 @@ impl BorrowEnv {
 // stay for the by-value (method) checker tree, whose copies are already paid.
 // ============================================================
 
-pub fn borrow_push_scope_mut(env: &!BorrowEnv) with Mut, Panic, Div {
-    if env.scope_depth < 64 {
-        env.scope_starts[env.scope_depth] = env.count
-        env.scope_depth = env.scope_depth + 1
-    }
+pub fn borrow_push_scope_mut(env: &!BorrowEnv) with Mut, Panic, Div, Alloc {
+    env.scope_top = Some(Box::new(ScopeMark { start: env.count, parent: env.scope_top }))
+    env.scope_depth = env.scope_depth + 1
 }
 
 pub fn borrow_pop_scope_mut(env: &!BorrowEnv) with Mut, Panic, Div, Alloc {
-    if env.scope_depth > 0 {
-        env.scope_depth = env.scope_depth - 1
-        let scope_start = env.scope_starts[env.scope_depth]
-        var i = scope_start
-        while i < env.count {
-            var changed = borrow_entry(env,i)
-            changed.state = 0
-            changed.shared_count = 0
-            borrow_store(env,i,changed)
-            i = i + 1
+    match env.scope_top {
+        None => {}
+        Some(mark) => {
+            let scope_start = (*mark).start
+            env.scope_top = (*mark).parent
+            env.scope_depth = env.scope_depth - 1
+            var i = scope_start
+            while i < env.count {
+                var changed = borrow_entry(env,i)
+                changed.state = 0
+                changed.shared_count = 0
+                borrow_store(env,i,changed)
+                i = i + 1
+            }
+            env.count = scope_start
         }
-        env.count = scope_start
     }
 }
 
@@ -711,10 +693,9 @@ pub fn borrow_consume_linear_mut(env: &!BorrowEnv, name: Name) -> i64 with Mut, 
 }
 
 pub fn borrow_check_linear_consumed(env: &BorrowEnv) -> i64 with Mut, Panic, Div {
-    let scope_start = if env.scope_depth > 0 {
-        env.scope_starts[env.scope_depth - 1]
-    } else {
-        0
+    let scope_start = match env.scope_top {
+        Some(mark) => (*mark).start
+        None => 0
     }
     borrow_count_unconsumed_from(env, scope_start)
 }

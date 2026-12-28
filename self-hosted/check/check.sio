@@ -211,7 +211,6 @@ const MAX_TYPE_DEPTH: i64 = 64
 const MAX_EXPR_DEPTH: i64 = 256
 const MAX_LOOP_DEPTH: i64 = 1024
 const MAX_TYPE_COMPLEXITY: i64 = 1000
-const MAX_SCOPE_DEPTH: i64 = 64
 const MAX_REFINEMENT_ENTRIES: i64 = 16
 const MAX_CONST_INT_BINDINGS: i64 = 128
 const ROBUST_LEVEL_FRAGILE: i64 = 0
@@ -3237,7 +3236,7 @@ fn checker_store_from_value(dst: *mut Checker, src: Checker) with Mut, Panic, Di
     (*(*dst).const_ints).values = (*src.const_ints).values
     (*(*dst).const_ints).known = (*src.const_ints).known
     (*(*dst).const_ints).count = (*src.const_ints).count
-    (*(*dst).const_ints).scope_marks = (*src.const_ints).scope_marks
+    (*(*dst).const_ints).scope_top = (*src.const_ints).scope_top
     (*(*dst).const_ints).scope_depth = (*src.const_ints).scope_depth
     (*dst).effects = src.effects
     (*dst).effect_ops = src.effect_ops
@@ -6118,21 +6117,28 @@ fn checker_type_is_unobserved_like(ty: TypeEntry) -> bool with Panic, Div {
     ty.kind == TypeKind::TyNamed && name_matches_str10(ty.name, 85, 110, 111, 98, 115, 101, 114, 118, 101, 100)
 }
 
-fn checker_push_const_scope_inplace(c: *mut Checker) with Mut, Div, Panic {
-    if (*(*c).const_ints).scope_depth < MAX_SCOPE_DEPTH {
-        (*(*c).const_ints).scope_marks[(*(*c).const_ints).scope_depth as usize] = (*(*c).const_ints).count
-        (*(*c).const_ints).scope_depth = (*(*c).const_ints).scope_depth + 1
+fn checker_push_const_mark(t: *mut ConstIntTable) with Mut, Div, Panic, Alloc {
+    (*t).scope_top = Some(Box::new(ScopeMark { start: (*t).count, parent: (*t).scope_top }))
+    (*t).scope_depth = (*t).scope_depth + 1
+}
+
+fn checker_pop_const_mark(t: *mut ConstIntTable) with Mut, Div, Panic {
+    match (*t).scope_top {
+        None => {}
+        Some(mark) => {
+            (*t).scope_top = (*mark).parent
+            (*t).scope_depth = (*t).scope_depth - 1
+            if (*mark).start <= (*t).count { (*t).count = (*mark).start }
+        }
     }
 }
 
+fn checker_push_const_scope_inplace(c: *mut Checker) with Mut, Div, Panic, Alloc {
+    checker_push_const_mark((*c).const_ints)
+}
+
 fn checker_pop_const_scope_inplace(c: *mut Checker) with Mut, Div, Panic {
-    if (*(*c).const_ints).scope_depth > 0 {
-        (*(*c).const_ints).scope_depth = (*(*c).const_ints).scope_depth - 1
-        let mark = (*(*c).const_ints).scope_marks[(*(*c).const_ints).scope_depth as usize]
-        if mark >= 0 && mark <= (*(*c).const_ints).count {
-            (*(*c).const_ints).count = mark
-        }
-    }
+    checker_pop_const_mark((*c).const_ints)
 }
 
 fn checker_const_int_bind_raw_inplace(c: *mut Checker, name: Name, known: i64, value: i64) with Mut, Div, Panic {
@@ -38235,27 +38241,14 @@ impl Checker {
         (c, true)
     }
 
-    fn push_const_scope(self) -> Checker with Mut, Div, Panic {
-        var c = self
-        var t = c.const_ints
-        if (*t).scope_depth < MAX_SCOPE_DEPTH {
-            (*t).scope_marks[(*t).scope_depth as usize] = (*t).count
-            (*t).scope_depth = (*t).scope_depth + 1
-        }
-        c
+    fn push_const_scope(self) -> Checker with Mut, Div, Panic, Alloc {
+        checker_push_const_mark(self.const_ints)
+        self
     }
 
     fn pop_const_scope(self) -> Checker with Mut, Div, Panic {
-        var c = self
-        var t = c.const_ints
-        if (*t).scope_depth > 0 {
-            (*t).scope_depth = (*t).scope_depth - 1
-            let mark = (*t).scope_marks[(*t).scope_depth as usize]
-            if mark >= 0 && mark <= (*t).count {
-                (*t).count = mark
-            }
-        }
-        c
+        checker_pop_const_mark(self.const_ints)
+        self
     }
 
     fn const_int_bind_raw(self, name: Name, known: i64, value: i64) -> Checker with Mut, Div, Panic {
