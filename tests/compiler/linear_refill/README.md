@@ -455,19 +455,35 @@ fn read_a(x:alpha::Packet) -> i64 {
 
 The module identity pass indexes enum declarations before merging the
 programs. For colliding names it appends an internal module suffix to
-declarations, imports, types, constructor paths and patterns. The suffix
-is local to a compilation. It is unsuitable for persistent identity.
+declarations, imports, types, constructor paths and patterns.
+
+A colliding symbol uses the enum name followed by `$e` and the resolved
+file path. For a file under the entry directory, the path is relative to
+that directory. Other files retain the loader's resolved spelling.
+ASCII letters and digits pass through. Each other byte becomes an
+underscore and two uppercase hex digits. For example, `sensor/raw.sio`
+and `sensor_2Fraw.sio` yield distinct keys ending in `sensor_2Fraw_2Esio`
+and `sensor_5F2Fraw_2Esio`. This stabilizes keys across import order and
+relocation of the entire entry directory with its local dependencies.
+Changing the entry root or the set of colliding names can still change
+an internal symbol. It carries no claim about external evidence identity.
+
 Unqualified references prefer the defining module, then a unique visible
 import. Unresolved qualified owners and ambiguous imports produce
 `module_enum_identity`. A pattern resolved to the other enum produces
-E478. The index holds 4096 declarations and reserves eight bytes of the
-name buffer for a collision suffix.
+E478. The index holds 4096 declarations. The full internal name must
+fit the 384-byte name buffer. Overflow produces `module_enum_identity`.
 
 Run `bash scripts/ci/linear_pattern_gate.sh --native` or use `--arm64`
 with QEMU. The module tests exchange import order, combine payloads 3
 and 9 into 39 and exercise glob, named and braced imports. The four
 theorems in `formal/ModuleEnumOwners.lean` cover lookup under distinct
-resolved keys. The loader, encoding and emitted code are tested separately.
+resolved keys. The four in `formal/EnumModuleKey.lean` prove the digit
+inverse, path round trip, injectivity and distinctness for a common enum
+name. The tests compare the concrete owner keys emitted by `check` and
+`build` in each import order. Loader resolution, root selection and the
+compiled implementation remain outside those proofs.
+
 ### Forward references to generic enum templates
 
 A client signature can now mention `Packet<i64>` when the template

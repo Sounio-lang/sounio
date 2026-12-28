@@ -383,3 +383,44 @@ fn main() -> i64 with IO {
 SIO
 check 7
 echo 'ENUM_TEMPLATE_ORDER_OK executed=5 rejected=5'
+
+lean4 formal/EnumModuleKey.lean | tee "$tmp/key-audit"
+[[ $(grep -c "^'EnumModuleKey\." "$tmp/key-audit") == 4 ]]
+if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/key-audit";then exit 1;fi
+# Exercise both the independent checker and the shared build preflight.
+# Use diagnostics to observe the concrete owner keys on an invalid call.
+for order in 'alpha beta' 'beta alpha';do
+    for module in $order;do echo "use $module::*";done >"$file"
+    sed 's/::Packet)/::Packet<i64>)/g;s/read_a(first())/read_a(second())/' "$tmp/both" >>"$file"
+    for mode in check build;do
+        if [[ $mode == build ]];then
+            reject E009
+        else
+            if "$SOUC_BIN" check "$file" >"$tmp/log" 2>&1 || ! grep -Fq 'error[E009]' "$tmp/log";then
+                cat "$tmp/log";exit 1
+            fi
+        fi
+        grep -Fq 'Packet$ealpha_2Esio' "$tmp/log"
+        grep -Fq 'Packet$ebeta_2Esio' "$tmp/log"
+        grep -E ' = (expected|found) ' "$tmp/log" >"$tmp/keys"
+        if [[ -f $tmp/original ]];then cmp "$tmp/original" "$tmp/keys";else cp "$tmp/keys" "$tmp/original";fi
+    done
+done
+echo 'ENUM_MODULE_KEYS_OK compared=4'
+# Literal "_2F" in a filename is distinct from an encoded separator.
+mkdir "$tmp/sensor"
+cp "$tmp/alpha.sio" "$tmp/sensor/raw.sio"
+cp "$tmp/beta.sio" "$tmp/sensor_2Fraw.sio"
+cp "$file" "$tmp/order"
+sed 's/alpha/sensor::raw/g;s/beta/sensor_2Fraw/g' "$tmp/order" >"$file"
+reject E009
+grep -Fq 'Packet$esensor_2Fraw_2Esio' "$tmp/log"
+grep -Fq 'Packet$esensor_5F2Fraw_2Esio' "$tmp/log"
+sed -i 's/read_a(second())/read_a(first())/' "$file"
+check 39
+# An escaped path too long for Name must never be silently truncated.
+longpath="s$(printf '%0130d' 0 | tr 0 _)"
+cp "$tmp/alpha.sio" "$tmp/$longpath.sio"
+sed "s/alpha/$longpath/g;s/read_a(second())/read_a(first())/" "$tmp/order" >"$file"
+reject module_enum_identity
+echo 'ENUM_KEY_BOUNDARIES_OK executed=1 rejected=2'
