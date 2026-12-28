@@ -176,3 +176,60 @@ body 'let f = || -> i64 { inspect(&b.group.left) }
     x + g() + take(b.group.right) + take(b.control)'
 reject E039
 echo 'PROJECTION_READS_OK'
+
+# The reference model classifies access independently of product shape.
+lean4 -o "$tmp/LinearReborrow.olean" formal/LinearReborrow.lean | tee "$tmp/reborrow-audit"
+[[ $(grep -c "^'LinearReborrow\." "$tmp/reborrow-audit") == 4 ]]
+if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/reborrow-audit";then exit 1;fi
+printf 'import LinearReborrow\n#eval LinearReborrow.rows\n' >"$tmp/reborrow.lean"
+lean4 "$tmp/reborrow.lean" >"$tmp/reborrow-rows"
+accepted=0
+rejected=0
+for shape in record tuple;do
+    case $shape in
+        record) ty=Packet; key=item; value='Packet { item: Evidence { serial: 42 }, tag: 0 }' ;;
+        tuple) ty='(Evidence,i64)'; key=0; value='(Evidence { serial: 42 }, 0)' ;;
+    esac
+    while read -r exclusive action outcome;do
+        ref='&'
+        if [[ $exclusive == true ]];then ref='&!';fi
+        case ${action##*.} in
+            implicitRead) op="read(p.$key)" ;;
+            read) op="read(&p.$key)" ;;
+            write) op="edit(&!p.$key)" ;;
+            take) op="consume(p.$key)" ;;
+            *) exit 1 ;;
+        esac
+        cat >"$file" <<SIO
+linear struct Evidence { serial: i64 }
+struct Packet { item: Evidence, tag: i64 }
+fn consume(e: Evidence) -> i64 { e.serial }
+fn read(e: &Evidence) -> i64 { e.serial }
+fn edit(e: &!Evidence) -> i64 with Mut { e.serial = 27
+    e.serial }
+fn inspect(p: $ref$ty) -> i64 with Mut { $op }
+fn main() -> i64 with IO, Mut {
+    var packet = $value
+    print_int(inspect(${ref}packet))
+    print_int(consume(packet.$key))
+    println("")
+    0
+}
+SIO
+        if [[ $outcome == E* ]];then
+            reject "$outcome"
+            rejected=$((rejected+1))
+        else
+            check "$outcome"
+            accepted=$((accepted+1))
+        fi
+    done <"$tmp/reborrow-rows"
+done
+[[ $accepted == 10 && $rejected == 6 ]]
+echo "REBORROW_OK executed=$accepted rejected=$rejected"
+for name in status transport;do
+    cp "tests/run-pass/phonon_factor_$name.sio" "$file"
+    build || { cat "$tmp/log";exit 1; }
+    timeout 60 "${runner[@]}" "$tmp/main" >"$tmp/phonon"
+    grep -Fx "PHONON_FACTOR_${name^^}_PASS" "$tmp/phonon"
+done

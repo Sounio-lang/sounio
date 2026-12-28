@@ -104,6 +104,23 @@ E009. The owner retains the obligation. Compare [readenum.sio](readenum.sio)
 with [refenum.sio](refenum.sio). Coverage of borrowed Option and Result
 uses the underlying sum type.
 
+When a borrowed product contains an owned linear component, an explicit
+borrow supplies the reference at the immediate projection. For example,
+`read(&p.item)` receives one shared reference. With `p: &!Packet`,
+`edit(&!p.item)` can update the original field. With `p: &Packet`, that
+write is rejected with E267. Ordinary `p.item` still denotes a shared
+view, including through an exclusive parent. It cannot satisfy a consuming
+argument. The same rules apply to `p.0`. A field declared as a reference
+retains its declared type before the explicit operator is applied.
+
+[LinearReborrow.lean](../../../formal/LinearReborrow.lean) models these
+access transitions for arbitrary sequences of projections. An exclusive
+result requires an exclusive starting point and exclusive steps throughout.
+The proof assumes that the checker supplies the actual parent permission
+and projection depth. The [projection gate](../../../scripts/ci/linear_projection_gate.sh)
+checks 16 record and tuple combinations against Lean, verifies the owner
+after each successful call, and runs both phonon factor regressions.
+
 An Option slot holds zero for None or a handle to a payload cell for Some.
 When matching a reference parameter, the compiler reads the slot before
 testing the tag. [readoptzero.sio](readoptzero.sio) distinguishes Some(42),
