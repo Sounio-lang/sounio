@@ -4,6 +4,8 @@ cd "$(dirname "$0")/../.."
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 export SOUNIO_STDLIB_PATH="$PWD/stdlib" LEAN_PATH="$tmp"
+source scripts/lib/gate_assert.sh
+gate_name arm64_indirect
 source scripts/lib/resolve_souc.sh
 sounio_require_souc
 {
@@ -18,7 +20,15 @@ sounio_require_souc
 timeout 15 "$tmp/emit" >"$tmp/calls"
 # Give the emitted instructions an independent AAPCS64 caller and callee.
 # Slot 80 holds either a plain code address or an odd descriptor pointer.
-[[ $(cut -d' ' -f1 "$tmp/calls" | paste -sd, -) == 0,1,7,8,9,16,40 ]]
+require_nonempty_file "$tmp/calls"
+# The shell loop below consumes newline-terminated records. An arity alone
+# cannot prove that the emitter produced an instruction.
+[[ $(wc -l <"$tmp/calls") -eq 7 ]] || gate_fail "expected seven complete call records"
+awk '
+    BEGIN { split("0 1 7 8 9 16 40", arities) }
+    NR > 7 || ("n" $1) != ("n" arities[NR]) || NF < 5 || (NF - 1) % 4 { exit 1 }
+    { for (i = 2; i <= NF; i++) if ($i !~ /^[0-9]+$/ || $i > 255) exit 1 }
+' "$tmp/calls" || gate_fail "invalid arity or incomplete AArch64 instruction bytes"
 {
     echo '.text
 .global _start

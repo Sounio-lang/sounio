@@ -2,6 +2,8 @@
 # Differential check of ordered renamings with a linear captured resource.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+source scripts/lib/gate_assert.sh
+gate_name linear_forward_alias
 source scripts/lib/resolve_souc.sh
 sounio_require_souc
 tmp=$(mktemp -d)
@@ -20,7 +22,9 @@ lean4() { "${LEAN_BIN:-lean}" -DwarningAsError=true "$@"; }
 version=$(sed 's/.*:v//' formal/lean-toolchain)
 [[ $(lean4 --version) == "Lean (version $version,"* ]]
 lean4 -o "$tmp/LinearForwardAlias.olean" formal/LinearForwardAlias.lean | tee "$tmp/audit"
-[[ $(grep -c "^'LinearForwardAlias\." "$tmp/audit") == 6 ]]
+require_nonempty_file "$tmp/audit" "empty Lean report for LinearForwardAlias"
+reports=$(count_matches "^'LinearForwardAlias\." "$tmp/audit")
+[[ $reports -eq 6 ]] || gate_fail "expected 6 LinearForwardAlias axiom reports, got $reports"
 if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/audit";then exit 1;fi
 cat >"$tmp/rows.lean" <<'LEAN'
 import LinearForwardAlias
