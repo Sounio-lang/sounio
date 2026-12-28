@@ -203,3 +203,23 @@ if [[ ${SOUNIO_TRACE_RECORDS:-0} == 1 ]];then
         echo "Read failure closed the descriptor, released the staging map and left no history"
     )
 fi
+
+# Both ABIs compete for a single immutable destination. A loser must
+# report publication failure and leave the winner's exact bytes intact.
+(
+    cd "$tmp"
+    pids=()
+    for i in {1..16};do
+        if ((i % 2));then
+            timeout 15 ./host/checkpoint >"attempt$i" &
+        else
+            timeout 15 qemu-aarch64 ./arm/checkpoint >"attempt$i" &
+        fi
+        pids+=("$!")
+    done
+    for pid in "${pids[@]}";do wait "$pid";done
+    [[ $(grep -lFx '0 103' attempt* | wc -l) == 1 ]]
+    [[ $(grep -lFx '25 0' attempt* | wc -l) == 15 ]]
+    cmp study.clock host/study.clock
+    echo "One of 16 mixed writers published the exact SC1 image"
+)
