@@ -6146,16 +6146,79 @@ fn checker_pop_const_scope_inplace(c: *mut Checker) with Mut, Div, Panic {
     checker_pop_const_mark((*c).const_ints)
 }
 
-fn checker_const_link(t: *mut ConstIntTable, name: Name, known: i64, value: i64, origin: i64, target: i64) with Mut, Div, Panic, Alloc {
+fn checker_const_add(xs: Option<Box<ConstTarget>>, slot: i64) -> Option<Box<ConstTarget>> with Mut, Div, Panic, Alloc {
+    var cur = xs
+    while true {
+        match cur {
+            None => { break }
+            Some(item) => {
+                if (*item).slot == slot { return xs }
+                cur = (*item).rest
+            }
+        }
+    }
+    Some(Box::new(ConstTarget { slot: slot, rest: xs }))
+}
+
+fn checker_const_union(a: Option<Box<ConstTarget>>, b: Option<Box<ConstTarget>>) -> Option<Box<ConstTarget>> with Mut, Div, Panic, Alloc {
+    var out = a
+    var cur = b
+    while true {
+        match cur {
+            None => { break }
+            Some(item) => {
+                out = checker_const_add(out, (*item).slot)
+                cur = (*item).rest
+            }
+        }
+    }
+    out
+}
+
+// An unresolved arm is not evidence of a unique target on the other arm.
+fn checker_const_join_targets(a: Option<Box<ConstTarget>>, b: Option<Box<ConstTarget>>) -> Option<Box<ConstTarget>> with Mut, Div, Panic, Alloc {
+    match a {
+        None => {
+            match b {
+                None => { return None }
+                Some(_) => { return checker_const_add(b, -1) }
+            }
+        }
+        Some(_) => {}
+    }
+    match b {
+        None => checker_const_add(a, -1)
+        Some(_) => checker_const_union(a, b)
+    }
+}
+
+fn checker_const_live(xs: Option<Box<ConstTarget>>, start: i64) -> Option<Box<ConstTarget>> with Mut, Div, Panic, Alloc {
+    var cur = xs
+    var out: Option<Box<ConstTarget>> = None
+    while true {
+        match cur {
+            None => { break }
+            Some(item) => {
+                let slot = if (*item).slot < start { (*item).slot } else { -1 }
+                out = checker_const_add(out, slot)
+                cur = (*item).rest
+            }
+        }
+    }
+    out
+}
+
+fn checker_const_link(t: *mut ConstIntTable, name: Name, known: i64, value: i64, origin: i64, targets: Option<Box<ConstTarget>>) with Mut, Div, Panic, Alloc {
     let entry = Box::new(ConstIntBinding {
-        name: name, known: known, value: value, origin: origin, target: target, previous: (*t).head
+        name: name, known: known, value: value, origin: origin, targets: targets,
+        via: -1, selected: 0, previous: (*t).head
     })
     (*t).head = Some(entry)
     (*t).count = (*t).count + 1
 }
 
 fn checker_const_append(t: *mut ConstIntTable, name: Name, known: i64, value: i64, origin: i64) with Mut, Div, Panic, Alloc {
-    checker_const_link(t, name, known, value, origin, -1)
+    checker_const_link(t, name, known, value, origin, None)
 }
 
 pub fn checker_const_record(t: *mut ConstIntTable, name: Name, known: i64, value: i64) with Mut, Div, Panic, Alloc {
@@ -6209,48 +6272,113 @@ fn checker_const_assign(t: *mut ConstIntTable, name: Name, known: i64, value: i6
     else { checker_const_append(t, name, known, value, origin) }
 }
 
-fn checker_const_edge(t: *mut ConstIntTable, origin: i64) -> i64 with Mut, Panic, Div {
+fn checker_const_edges(t: *mut ConstIntTable, origin: i64) -> Option<Box<ConstTarget>> with Mut, Panic, Div {
     match checker_const_at(t, origin) {
-        Some(entry) => (*entry).target
-        None => -1
+        Some(entry) => (*entry).targets
+        None => None
     }
 }
 
-fn checker_const_target(t: *mut ConstIntTable, name: Name) -> i64 with Mut, Panic, Div {
-    checker_const_edge(t, checker_const_origin(t, name))
+fn checker_const_target(t: *mut ConstIntTable, name: Name) -> Option<Box<ConstTarget>> with Mut, Panic, Div {
+    checker_const_edges(t, checker_const_origin(t, name))
 }
 
-// Follow exactly the dereferences in the source. Roots other than a
-// local identifier have no statically identified declaration here.
-fn checker_const_place(t: *mut ConstIntTable, operand: Option<Box<Expr>>, extra: i64) -> i64 with Mut, Panic, Div, Alloc {
-    var depth = extra
-    var p = expr_opt_get(operand)
-    while p != 0 as *mut Expr {
-        if (*p).kind == ExprKind::ExprIdent {
-            var slot = checker_const_origin(t, (*p).name)
-            while slot >= 0 && depth > 0 {
-                slot = checker_const_edge(t, slot)
-                depth = depth - 1
+fn checker_const_version(t: *mut ConstIntTable, origin: i64) -> i64 with Mut, Panic, Div {
+    var cur = (*t).head
+    var pos = (*t).count
+    while origin >= 0 && pos > origin {
+        pos = pos - 1
+        match cur {
+            None => { break }
+            Some(entry) => {
+                if (*entry).origin == origin { return pos }
+                cur = (*entry).previous
             }
-            return slot
         }
-        if (*p).kind != ExprKind::ExprUnary || (*p).un_op != UnaryOp::OpDeref { return -1 }
-        depth = depth + 1
-        p = expr_opt_get((*p).left)
     }
     -1
 }
 
+fn checker_const_step(t: *mut ConstIntTable, xs: Option<Box<ConstTarget>>) -> Option<Box<ConstTarget>> with Mut, Panic, Div, Alloc {
+    var cur = xs
+    var out: Option<Box<ConstTarget>> = None
+    while true {
+        match cur {
+            None => { break }
+            Some(item) => {
+                let next = checker_const_edges(t, (*item).slot)
+                match next {
+                    None => { out = checker_const_add(out, -1) }
+                    Some(_) => { out = checker_const_union(out, next) }
+                }
+                cur = (*item).rest
+            }
+        }
+    }
+    out
+}
+
+fn checker_const_place(t: *mut ConstIntTable, operand: Option<Box<Expr>>, extra: i64) -> Option<Box<ConstTarget>> with Mut, Panic, Div, Alloc {
+    var depth = extra
+    var p = expr_opt_get(operand)
+    while p != 0 as *mut Expr {
+        if (*p).kind == ExprKind::ExprIdent {
+            var slots = checker_const_add(None, checker_const_origin(t, (*p).name))
+            while depth > 0 {
+                slots = checker_const_step(t, slots)
+                depth = depth - 1
+            }
+            return slots
+        }
+        if (*p).kind != ExprKind::ExprUnary || (*p).un_op != UnaryOp::OpDeref { return None }
+        depth = depth + 1
+        p = expr_opt_get((*p).left)
+    }
+    None
+}
+
+fn checker_const_via(t: *mut ConstIntTable, operand: Option<Box<Expr>>) -> i64 with Mut, Panic, Div, Alloc {
+    let name = checker_direct_receiver(operand)
+    if name.len == 0 { return -1 }
+    checker_const_version(t, checker_const_origin(t, name))
+}
+
+fn checker_const_agreement(t: *mut ConstIntTable, xs: Option<Box<ConstTarget>>, via: i64) -> (i64, i64) with Mut, Panic, Div {
+    var cur = xs
+    var known: i64 = 0
+    var result: i64 = 0
+    while true {
+        match cur {
+            None => { break }
+            Some(item) => {
+                match checker_const_at(t, (*item).slot) {
+                    None => { return (0, 0) }
+                    Some(entry) => {
+                        var value = (*entry).value
+                        if via >= 0 && (*entry).via == via { value = (*entry).selected }
+                        else if (*entry).known == 0 { return (0, 0) }
+                        if known == 1 && value != result { return (0, 0) }
+                        result = value
+                        known = 1
+                    }
+                }
+                cur = (*item).rest
+            }
+        }
+    }
+    (known, result)
+}
+
 fn checker_const_deref(t: *mut ConstIntTable, operand: Option<Box<Expr>>) -> (i64, i64) with Mut, Panic, Div, Alloc {
-    let fact = checker_const_fact(t, checker_const_place(t, operand, 1))
-    if fact.0 { return (1, fact.1) }
-    (0, 0)
+    checker_const_agreement(t, checker_const_place(t, operand, 1), checker_const_via(t, operand))
 }
 
 fn checker_const_write(t: *mut ConstIntTable, origin: i64, known: i64, value: i64) with Mut, Div, Panic, Alloc {
     match checker_const_at(t, origin) {
         Some(entry) => {
-            if known != 0 || (*entry).known != 0 || (*entry).target >= 0 {
+            var linked = false
+            match (*entry).targets { Some(_) => { linked = true } None => {} }
+            if known != 0 || (*entry).known != 0 || (*entry).via >= 0 || linked {
                 checker_const_append(t, (*entry).name, known, value, origin)
             }
         }
@@ -6258,7 +6386,7 @@ fn checker_const_write(t: *mut ConstIntTable, origin: i64, known: i64, value: i6
     }
 }
 
-fn checker_const_destination(t: *mut ConstIntTable, expr: Option<Box<Expr>>) -> i64 with Mut, Panic, Div, Alloc {
+fn checker_const_destination(t: *mut ConstIntTable, expr: Option<Box<Expr>>) -> Option<Box<ConstTarget>> with Mut, Panic, Div, Alloc {
     let rhs = expr_opt_get(expr)
     if rhs != 0 as *mut Expr {
         if (*rhs).kind == ExprKind::ExprUnary && (*rhs).un_op == UnaryOp::OpRefMut {
@@ -6290,11 +6418,21 @@ fn checker_const_escapes(t: *mut ConstIntTable, origin: i64, target: i64) -> boo
     false
 }
 
-fn checker_const_retarget(t: *mut ConstIntTable, origin: i64, expr: Option<Box<Expr>>) -> bool with Mut, Panic, Div, Alloc {
+fn checker_const_retarget(t: *mut ConstIntTable, origin: i64, expr: Option<Box<Expr>>, weak: bool) -> bool with Mut, Panic, Div, Alloc {
     match checker_const_at(t, origin) {
         Some(entry) => {
-            let target = checker_const_destination(t, expr)
-            if checker_const_escapes(t, origin, target) { return false }
+            var target = checker_const_destination(t, expr)
+            var cur = target
+            while true {
+                match cur {
+                    None => { break }
+                    Some(item) => {
+                        if checker_const_escapes(t, origin, (*item).slot) { return false }
+                        cur = (*item).rest
+                    }
+                }
+            }
+            if weak { target = checker_const_join_targets(target, (*entry).targets) }
             checker_const_link(t, (*entry).name, 0, 0, origin, target)
         }
         None => {}
@@ -6302,14 +6440,19 @@ fn checker_const_retarget(t: *mut ConstIntTable, origin: i64, expr: Option<Box<E
     true
 }
 
-// An opaque call may also change the intermediate references. Read the
-// next edge before clearing it. Each visited edge is removed, even on cycles.
-fn checker_const_forget_chain(t: *mut ConstIntTable, origin: i64) with Mut, Panic, Div, Alloc {
-    var cur = origin
-    while cur >= 0 {
-        let next = checker_const_edge(t, cur)
-        checker_const_write(t, cur, 0, 0)
-        cur = next
+// Collect the next frontier before clearing edges. Every visited link
+// is deleted so cycles terminate without an arbitrary depth bound.
+fn checker_const_forget_chain(t: *mut ConstIntTable, xs: Option<Box<ConstTarget>>) with Mut, Panic, Div, Alloc {
+    var cur = xs
+    while true {
+        match cur {
+            None => { break }
+            Some(item) => {
+                let slot = (*item).slot
+                cur = checker_const_union((*item).rest, checker_const_edges(t, slot))
+                checker_const_write(t, slot, 0, 0)
+            }
+        }
     }
 }
 
@@ -6326,47 +6469,99 @@ fn checker_const_local_view(expr: Option<Box<Expr>>) -> bool with Mut, Panic, Di
 fn checker_const_expose(t: *mut ConstIntTable, name: Name) with Mut, Panic, Div, Alloc {
     if (*t).local_view { return }
     let target = checker_const_target(t, name)
-    if target >= 0 { checker_const_forget_chain(t, target) }
-    else { checker_const_write(t, checker_const_origin(t, name), 0, 0) }
+    match target {
+        Some(_) => { checker_const_forget_chain(t, target) }
+        None => { checker_const_write(t, checker_const_origin(t, name), 0, 0) }
+    }
 }
 
 // A compound assignment stores the result of the operation. Reuse the
 // constant evaluator's overflow checks before doing any host arithmetic.
-fn checker_const_update(t: *mut ConstIntTable, dest: i64, op: AssignOp, wide: bool, known: i64, rhs: i64) with Mut, Panic, Div, Alloc {
-    if dest < 0 { return }
-    if op == AssignOp::AssignEq {
-        checker_const_write(t, dest, known, rhs)
-        return
-    }
-    let old = checker_const_fact(t, dest)
+fn checker_const_result(old: (bool, i64), op: AssignOp, wide: bool, known: i64, rhs: i64) -> (i64, i64) with Mut, Panic, Div, Alloc {
+    if op == AssignOp::AssignEq { return (known, rhs) }
     if wide && known == 1 && old.0 {
         let lv = old.1
         if op == AssignOp::AssignAdd && checker_const_int_op_fits(BinaryOp::OpAdd,lv,rhs) {
-            checker_const_write(t,dest,1,lv + rhs)
-            return
+            return (1, lv + rhs)
         }
         if op == AssignOp::AssignSub && checker_const_int_op_fits(BinaryOp::OpSub,lv,rhs) {
-            checker_const_write(t,dest,1,lv - rhs)
-            return
+            return (1, lv - rhs)
         }
         if op == AssignOp::AssignMul && checker_const_int_op_fits(BinaryOp::OpMul,lv,rhs) {
-            checker_const_write(t,dest,1,lv * rhs)
-            return
+            return (1, lv * rhs)
         }
         if op == AssignOp::AssignDiv && checker_const_int_op_fits(BinaryOp::OpDiv,lv,rhs) {
-            checker_const_write(t,dest,1,lv / rhs)
-            return
+            return (1, lv / rhs)
         }
         if op == AssignOp::AssignRem && checker_const_int_op_fits(BinaryOp::OpRem,lv,rhs) {
-            checker_const_write(t,dest,1,lv % rhs)
-            return
+            return (1, lv % rhs)
         }
         if op == AssignOp::AssignBitXor {
-            checker_const_write(t,dest,1,lv ^ rhs)
-            return
+            return (1, lv ^ rhs)
         }
     }
-    checker_const_write(t,dest,0,0)
+    (0, 0)
+}
+
+fn checker_const_update(t: *mut ConstIntTable, dest: i64, op: AssignOp, wide: bool, known: i64, rhs: i64) with Mut, Panic, Div, Alloc {
+    if dest < 0 { return }
+    let update = checker_const_result(checker_const_fact(t, dest), op, wide, known, rhs)
+    checker_const_write(t, dest, update.0, update.1)
+}
+
+// In an alternative target, the scalar may still have its old value.
+// A read through the very same reference version sees the stored value.
+// A later write to the scalar replaces this conditional information.
+fn checker_const_weak(t: *mut ConstIntTable, dest: i64, via: i64, op: AssignOp, wide: bool, known: i64, rhs: i64) with Mut, Panic, Div, Alloc {
+    match checker_const_at(t, dest) {
+        None => {}
+        Some(entry) => {
+            var old = checker_const_fact(t, dest)
+            if via >= 0 && (*entry).via == via { old = (true, (*entry).selected) }
+            let update = checker_const_result(old, op, wide, known, rhs)
+            var exact: i64 = 0
+            if (*entry).known == 1 && update.0 == 1 && (*entry).value == update.1 { exact = 1 }
+            let stamp = if update.0 == 1 { via } else { -1 }
+            let row = Box::new(ConstIntBinding {
+                targets: None, origin: dest, name: (*entry).name, known: exact,
+                value: (*entry).value, via: stamp, selected: update.1, previous: (*t).head
+            })
+            (*t).head = Some(row)
+            (*t).count = (*t).count + 1
+        }
+    }
+}
+
+fn checker_const_store_places(t: *mut ConstIntTable, operand: Option<Box<Expr>>, s: Stmt, ty: TypeEntry, known: i64, rhs: i64) -> bool with Mut, Panic, Div, Alloc {
+    let slots = checker_const_place(t, operand, 1)
+    let via = checker_const_via(t, operand)
+    var weak = false
+    match slots {
+        None => { return true }
+        Some(first) => {
+            match (*first).rest { Some(_) => { weak = true } None => {} }
+        }
+    }
+    var cur = slots
+    while true {
+        match cur {
+            None => { break }
+            Some(item) => {
+                let dest = (*item).slot
+                if dest >= 0 {
+                    if ty.kind == TypeKind::TyRefMut && s.assign_op == AssignOp::AssignEq {
+                        if !checker_const_retarget(t, dest, s.expr, weak) { return false }
+                    } else if weak {
+                        checker_const_weak(t, dest, via, s.assign_op, ty.kind == TypeKind::TyI64, known, rhs)
+                    } else {
+                        checker_const_update(t, dest, s.assign_op, ty.kind == TypeKind::TyI64, known, rhs)
+                    }
+                }
+                cur = (*item).rest
+            }
+        }
+    }
+    true
 }
 
 // Only an unconditionally evaluated block expression exports exact writes.
@@ -6387,7 +6582,7 @@ fn checker_const_finish_block(t: *mut ConstIntTable, sequential: bool) with Mut,
             Some(entry) => {
                 if (*entry).origin < start {
                     writes = Some(Box::new(ConstIntBinding {
-                        target: (*entry).target, origin: (*entry).origin, name: (*entry).name, known: (*entry).known,
+                        targets: (*entry).targets, via: -1, selected: 0, origin: (*entry).origin, name: (*entry).name, known: (*entry).known,
                         value: (*entry).value, previous: writes
                     }))
                 }
@@ -6409,9 +6604,10 @@ fn checker_const_finish_block(t: *mut ConstIntTable, sequential: bool) with Mut,
                     if !old.0 || old.1 != (*entry).value { known = 0 }
                 }
                 let value = if known == 1 { (*entry).value } else { 0 }
-                var target = (*entry).target
-                if target >= start { target = -1 }
-                if !sequential && checker_const_edge(t, (*entry).origin) != target { target = -1 }
+                var target = checker_const_live((*entry).targets, start)
+                if !sequential {
+                    target = checker_const_join_targets(checker_const_edges(t, (*entry).origin), target)
+                }
                 checker_const_link(t, (*entry).name, known, value, (*entry).origin, target)
                 writes = (*entry).previous
             }
@@ -6447,8 +6643,8 @@ fn checker_const_merge_changes(t: *mut ConstIntTable, start: i64, arm: *mut Cons
                 if a.0 && b.0 && a.1 == b.1 {
                     checker_const_append(t, (*entry).name, 1, a.1, (*entry).origin)
                 } else {
-                    var target = checker_const_edge(arm, (*entry).origin)
-                    if target >= start || target != checker_const_edge(other, (*entry).origin) { target = -1 }
+                    let merged = checker_const_join_targets(checker_const_edges(arm, (*entry).origin), checker_const_edges(other, (*entry).origin))
+                    let target = checker_const_live(merged, start)
                     checker_const_link(t, (*entry).name, 0, 0, (*entry).origin, target)
                 }
                 cur = (*entry).previous
@@ -34158,22 +34354,15 @@ fn checker_check_assign_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with
     match s.target {
         Some(target) => {
             if (*target).kind == ExprKind::ExprUnary && (*target).un_op == UnaryOp::OpDeref {
-                let dest = checker_const_place((*c).const_ints, (*target).left, 1)
-                if dest >= 0 {
-                    if target_ty.kind == TypeKind::TyRefMut && s.assign_op == AssignOp::AssignEq {
-                        if !checker_const_retarget((*c).const_ints, dest, s.expr) {
-                            checker_report_error_at_inplace(c, s.span, 91, 0, 0, 0)
-                        }
-                    } else {
-                        let fact = checker_eval_const_int_opt_expr_mut(c, s.expr)
-                        checker_const_update((*c).const_ints, dest, s.assign_op, target_ty.kind == TypeKind::TyI64, fact.0, fact.1)
-                    }
+                let fact = checker_eval_const_int_opt_expr_mut(c, s.expr)
+                if !checker_const_store_places((*c).const_ints, (*target).left, s, target_ty, fact.0, fact.1) {
+                    checker_report_error_at_inplace(c, s.span, 91, 0, 0, 0)
                 }
             }
             if (*target).kind == ExprKind::ExprIdent {
                 let rhs_pair = checker_eval_const_int_opt_expr_mut(c, s.expr)
                 if target_ty.kind == TypeKind::TyRefMut && s.assign_op == AssignOp::AssignEq {
-                    if !checker_const_retarget((*c).const_ints, checker_const_origin((*c).const_ints, (*target).name), s.expr) {
+                    if !checker_const_retarget((*c).const_ints, checker_const_origin((*c).const_ints, (*target).name), s.expr, false) {
                         checker_report_error_at_inplace(c, s.span, 91, 0, 0, 0)
                     }
                 } else if s.assign_op == AssignOp::AssignEq {
@@ -48175,22 +48364,15 @@ impl Checker {
         match s.target {
             Some(target) => {
                 if (*target).kind == ExprKind::ExprUnary && (*target).un_op == UnaryOp::OpDeref {
-                    let dest = checker_const_place(c.const_ints, (*target).left, 1)
-                    if dest >= 0 {
-                        if target_ty.kind == TypeKind::TyRefMut && s.assign_op == AssignOp::AssignEq {
-                            if !checker_const_retarget(c.const_ints, dest, s.expr) {
-                                c = c.report_error_at(s.span, 91, 0, 0, 0)
-                            }
-                        } else {
-                            let fact = eval_const_int_opt_expr(c, s.expr)
-                            checker_const_update(c.const_ints, dest, s.assign_op, target_ty.kind == TypeKind::TyI64, fact.0, fact.1)
-                        }
+                    let fact = eval_const_int_opt_expr(c, s.expr)
+                    if !checker_const_store_places(c.const_ints, (*target).left, s, target_ty, fact.0, fact.1) {
+                        c = c.report_error_at(s.span, 91, 0, 0, 0)
                     }
                 }
                 if (*target).kind == ExprKind::ExprIdent {
                     let rhs_pair = eval_const_int_opt_expr(c, s.expr)
                     if target_ty.kind == TypeKind::TyRefMut && s.assign_op == AssignOp::AssignEq {
-                        if !checker_const_retarget(c.const_ints, checker_const_origin(c.const_ints, (*target).name), s.expr) {
+                        if !checker_const_retarget(c.const_ints, checker_const_origin(c.const_ints, (*target).name), s.expr, false) {
                             c = c.report_error_at(s.span, 91, 0, 0, 0)
                         }
                     } else if s.assign_op == AssignOp::AssignEq {
