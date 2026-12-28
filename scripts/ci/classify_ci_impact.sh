@@ -139,7 +139,7 @@ else
     case "$path" in scripts/ci/arm64_relocations_gate.sh) mark compiler; recognized=true ;; esac
     case "$path" in scripts/ci/linear_pattern_gate.sh|formal/LinearEvidencePattern.lean) mark compiler; recognized=true ;; esac
     case "$path" in scripts/ci/linear_projection_gate.sh|formal/LinearReborrow.lean|formal/LinearEvidenceProjection.lean) mark compiler; recognized=true ;; esac
-    case "$path" in scripts/ci/linear_forward_alias_gate.sh|formal/LinearForwardOrigin.lean|formal/LinearForwardUpdate.lean|formal/LinearForwardScope.lean|formal/LinearCalleeChoice.lean|formal/LinearCalleeAlias.lean|formal/LinearForwardAlias.lean) mark compiler; recognized=true ;; esac
+    case "$path" in scripts/ci/linear_forward_alias_gate.sh|formal/CallbackPaths.lean|formal/LinearForwardOrigin.lean|formal/LinearForwardUpdate.lean|formal/LinearForwardScope.lean|formal/LinearCalleeChoice.lean|formal/LinearCalleeAlias.lean|formal/LinearForwardAlias.lean) mark compiler; recognized=true ;; esac
     case "$path" in scripts/ci/lexical_scopes_gate.sh|formal/LexicalScopes.lean) mark compiler; recognized=true ;; esac
     case "$path" in scripts/ci/const_history_gate.sh|formal/LoopFacts.lean|formal/PossibleTargets.lean|formal/MutableFacts.lean|formal/ConstHistory.lean) mark compiler; recognized=true ;; esac
     case "$path" in scripts/ci/filtration_prefix_gate.sh|scripts/ci/temporal_precision_gate.sh) mark lean; mark compiler; recognized=true ;; esac
