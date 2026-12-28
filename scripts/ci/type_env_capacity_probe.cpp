@@ -24,6 +24,7 @@ int main(int argc, char** argv) try {
     auto ast = read(root / "self-hosted/parser/ast.sio");
     auto types = read(root / "self-hosted/check/types.sio");
     auto env = read(root / "self-hosted/check/env.sio");
+    auto borrow = read(root / "self-hosted/check/borrow.sio");
     auto constant = [](const std::string& text, const std::string& name) {
         std::smatch match;
         if (!std::regex_search(text, match, std::regex("pub let " + name + ": i64 = ([0-9]+)")))
@@ -33,6 +34,7 @@ int main(int argc, char** argv) try {
     const auto capacity = constant(env, "TYPE_ENV_CAPACITY");
     const auto globals = constant(read(root / "self-hosted/ir/ir.sio"), "BSS_MAX_GLOBALS");
     std::ofstream p(out / "probe.sio");
+    p << definition(borrow, "pub struct ScopeMark {");
     p << definition(ast, "pub struct Name {") << definition(ast, "pub fn name_eq(")
       << definition(types, "pub enum TypeKind {") << definition(types, "pub struct TypeEntry {")
       << definition(types, "pub struct TypeEntryList {") << definition(types, "pub fn empty_type_entry(")
@@ -73,6 +75,20 @@ fn main() -> i64 with IO, Mut, Panic, Div, Alloc {
     // Exercise bind(), the path actually used by checker locals. The private
     // type_env_bind_mut helper currently has no production call sites.
     var t = empty_type_entry()
+    var depth: i64 = 0
+    while depth < 257 {
+        e = e.push_scope()
+        t.fn_sig_id = depth + 20
+        e = e.bind(probe_name(0), t, false)
+        depth = depth + 1
+    }
+    while depth > 0 {
+        if e.lookup(probe_name(0)).fn_sig_id != depth + 19 { return 11 }
+        e = e.pop_scope()
+        depth = depth - 1
+        if e.scope_depth != depth || e.count != depth + 1 { return 12 }
+    }
+    if e.lookup(probe_name(0)).fn_sig_id != 11 { return 13 }
     var i: i64 = 1
     while i < TYPE_ENV_CAPACITY {
         t.fn_sig_id = i
