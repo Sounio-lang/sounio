@@ -3766,6 +3766,40 @@ pub fn module_frontend_collect_ast_closure_programs_into(
     main_path: string,
     out: &!ModuleClosure
 ) -> bool with IO, Mut, Panic, Div, Alloc {
+    module_frontend_walk_closure(main_path, out, false)
+}
+
+// The report-only consumer has no subsequent lowering pass. Read its
+// parsed use items directly so missing files survive to the unresolved
+// branch. The source scanner used by shared preflight filters them out.
+fn module_frontend_report_imports(path: string, index: i64) -> ImportPathList with IO, Mut, Panic, Div, Alloc {
+    var imports = import_path_list_empty()
+    let directory = module_frontend_path_directory_slice(path)
+    let prog = mf_preflight_get_program(index)
+    var cur = prog.items
+    while true {
+        match cur {
+            None => { break }
+            Some(list) => {
+                if (*list).head.kind == ItemKind::ItemUse {
+                    let dep = resolve_import_file_path((*list).head.use_path, directory)
+                    if !import_path_list_contains(imports, dep) {
+                        if imports.count >= 256 {
+                            imports.overflowed = true
+                            break
+                        }
+                        imports.paths[imports.count] = dep
+                        imports.count = imports.count + 1
+                    }
+                }
+                cur = (*list).tail
+            }
+        }
+    }
+    imports
+}
+
+fn module_frontend_walk_closure(main_path: string, out: &!ModuleClosure, report: bool) -> bool with IO, Mut, Panic, Div, Alloc {
     module_frontend_preflight_session_begin()
     closure_trace("enter")
     closure_trace(main_path)
@@ -3809,7 +3843,11 @@ pub fn module_frontend_collect_ast_closure_programs_into(
             // parser. The already-loaded AST remains untouched for identity and
             // checking; the old by-value AST extractor could consume its ItemList
             // before the lowering consumer received it.
-            let imports = module_frontend_import_files_from_source(caller_path)
+            let imports = if report {
+                module_frontend_report_imports(caller_path, work_front)
+            } else {
+                module_frontend_import_files_from_source(caller_path)
+            }
             if imports.overflowed {
                 // More `use` statements than ImportList can hold. Reported through the same channel as
                 // the walker's own caps so the closure is never silently incomplete.
@@ -3942,7 +3980,7 @@ pub fn module_frontend_collect_ast_closure_into(
     main_path: string,
     out: &!ModuleClosure
 ) -> bool with IO, Mut, Panic, Div, Alloc {
-    let ok = module_frontend_collect_ast_closure_programs_into(main_path, out)
+    let ok = module_frontend_walk_closure(main_path, out, true)
     module_frontend_preflight_session_end()
     ok
 }
