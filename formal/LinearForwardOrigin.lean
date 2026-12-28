@@ -77,3 +77,38 @@ theorem active_signature (compatible : Bool → Prop) (known : Option Bool) :
   | some tag => simp [accepts]
 end LinearForwardOrigin
 #print axioms LinearForwardOrigin.active_signature
+
+namespace LinearForwardOrigin
+open LinearForwardScope
+
+-- The count attached to the initializer cuts off later shadowing.
+-- The source mapping is a premise about the selected constructor fields.
+def atSlot (ctx : Context) (history : List Binding) (slot : Nat)
+    (src : Origin) (keys : List Nat) : Prop :=
+  valid ctx (exitAll (keys.flatMap src) (history.take slot))
+
+theorem stored (ctx : Context) (before after : List Binding)
+    (src : Origin) (keys : List Nat) :
+    atSlot ctx (before ++ after) before.length src keys ↔
+      valid (under (enterAll ctx before) src) keys := by
+  unfold atSlot
+  rw [List.take_left, resolve_block, project]
+
+theorem stored_selected (ctx : Context) (before after : List Binding)
+    (src : Origin) (keys : List Nat)
+    (ok : atSlot ctx (before ++ after) before.length src keys)
+    (k v : Nat) (hk : k ∈ keys) (hv : v ∈ src k) :
+    enterAll ctx before v = true := by
+  rw [stored, ← project] at ok
+  exact ok v (List.mem_flatMap.mpr ⟨k,hk,hv⟩)
+
+-- A second projection may select several fields of the same aggregate.
+theorem nested (ctx : Context) (outer inner : Origin) (keys : List Nat) :
+    valid ctx ((keys.flatMap inner).flatMap outer) ↔
+      valid (under (under ctx outer) inner) keys := by
+  rw [project, project]
+
+end LinearForwardOrigin
+#print axioms LinearForwardOrigin.stored
+#print axioms LinearForwardOrigin.stored_selected
+#print axioms LinearForwardOrigin.nested

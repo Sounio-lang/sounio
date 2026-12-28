@@ -323,7 +323,29 @@ the function from `run`, and the binding spelled `via` holds the unsafe
 function from `bad`. Returning the latter triggers E009 for a linear
 capture. Returning both as alternatives also triggers E009.
 
-Product projections require visible construction syntax. Unknown
+A visible constructor may be stored in an immutable local, including
+through a chain of aliases. [forwardstored.sio](forwardstored.sio) saves
+a record and then shadows the function that initialized its safe field.
+The checker keeps each pending pattern selection attached to its subject
+until it finds the constructor. Every initializer is interpreted with the
+environment cut off just before that declaration. A later shadow cannot
+either invalidate a safe initializer or authorize an unsafe one. When two
+paths select different fields of one record, each selection must pass.
+Nested matches compose their selections in subject order.
+
+Run `bash scripts/ci/linear_forward_alias_gate.sh --native` and repeat
+with `--arm64`. The stored cases replay all 54 direct tuple and record
+comparisons after two bindings, then exercise shadowing in both directions,
+mutable storage, Option payloads, nested tuples, block-local aliases and
+nested matches. The stored subset expects 37 executions printing `4920`
+and 28 E009 refusals with no executable. In LinearForwardOrigin the
+theorems `stored`, `stored_selected` and `nested` relate lexical prefixes
+and composed projections to the forward semantics. They assume faithful
+extraction of source lists and environment slots. The existing borrow
+table still has 128 entries. Exceeding its capacity when registering a
+linear capture can independently produce E275.
+
+Product projections require a recoverable constructor. Unknown
 producers, unmatched constructors, mutable binders, ambiguous paths and
 or-patterns supply no proof for their bound names. A local declaration
 can shadow the pattern and establish its own proof. Nested callback

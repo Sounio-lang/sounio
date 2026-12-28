@@ -310,7 +310,7 @@ test_client true $'0.090000 0.360000 0.090000 0.360000 0.000000 0.810000\n'
 echo 'VARIANCE_SLOT_SNAPSHOT_OK'
 
 lean4 -o "$tmp/LinearForwardOrigin.olean" formal/LinearForwardOrigin.lean | tee "$tmp/origin-audit"
-[[ $(grep -c "^'LinearForwardOrigin\." "$tmp/origin-audit") == 5 ]]
+[[ $(grep -c "^'LinearForwardOrigin\." "$tmp/origin-audit") == 8 ]]
 if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/origin-audit";then exit 1;fi
 printf 'import LinearForwardOrigin\n#eval LinearForwardOrigin.rows\n' >"$tmp/origin.lean"
 lean4 "$tmp/origin.lean" >"$tmp/origin-rows"
@@ -406,3 +406,50 @@ sed -e 's/fn choose(flag:bool, e:Evidence)/fn choose(flag:bool, e:Evidence, supp
     -e 's/serial: 13 })/serial: 13 },other)/' tests/compiler/linear_refill/calleechoice.sio >"$client"
 test_client false
 echo 'FORWARD_OPAQUE_ARGUMENT_REFUSED'
+
+# Replay the same oracle through stored aggregates and an immutable alias.
+passed=0
+rejected=0
+names=(forward other twice)
+src=tests/compiler/linear_refill/calleechoice.sio
+while read -r i j body expected;do
+    choice "match saved { (twice,other) => ${bodies[body]} }"
+    sed -i "/let relay/i\    let obj = (${names[i]},${names[j]})\n    let saved = obj" "$client"
+    choice_check "$expected"
+    choice "match saved { Choice { run: twice, bad: other } => ${bodies[body]} }"
+    sed -i "1i $record_type
+/let relay/i\    let obj = Choice { bad: ${names[j]}, run: ${names[i]} }\n    let saved = obj" "$client"
+    choice_check "$expected"
+done <"$tmp/origin-rows"
+[[ $passed == 32 && $rejected == 22 ]]
+echo "FORWARD_STORED_ROWS_OK executed=$passed rejected=$rejected"
+stored=tests/compiler/linear_refill/forwardstored.sio
+cp "$stored" "$client"
+choice_check true
+sed -e 's/let via = other/let via = twice/' -e '/let saved/,$s/let via = twice/let via = other/' "$stored" >"$client"
+choice_check false
+sed 's/let obj/var obj/' "$stored" >"$client"
+choice_check false
+for name in via twice;do
+    expected=false
+    if [[ $name == via ]];then expected=true;fi
+    choice "match stored { Some(f) => f, None => forward }"
+    sed -i "/let relay/i\    let stored = Some($name)" "$client"
+    choice_check "$expected"
+    choice "match stored { ((f,g),h) => f }"
+    sed -i "/let relay/i\    let pair = ($name,other)\n    let stored = (pair,forward)" "$client"
+    choice_check "$expected"
+    choice "{ let pair = ($name,other)\n let saved = pair\n match saved { (f,g) => f } }"
+    choice_check "$expected"
+done
+echo "FORWARD_STORED_OK executed=$passed rejected=$rejected"
+# Nested matches compose two selections before the outer subject resolves.
+for name in via twice;do
+    sed -e "s/let obj = .*/let obj = ($name, other)/" \
+        -e 's/let saved = obj/let saved = Some(obj)/' \
+        -e 's/Choice { run: twice, bad: via } => twice/Some(pair) => match pair { (a, b) => a }, None => forward/' \
+        "$stored" >"$client"
+    if [[ $name == via ]];then choice_check true;else choice_check false;fi
+done
+[[ $passed == 37 && $rejected == 28 ]]
+echo "FORWARD_NESTED_STORED_OK executed=$passed rejected=$rejected"
