@@ -128,6 +128,20 @@ else
     case "$path" in stdlib/*) mark stdlib; recognized=true ;; esac
     # The SCO examples and their expected stdout are scientific regression fixtures.
     case "$path" in tests/*|examples/sco_corpus/*|check_sounio.sh|scripts/ci/fusion_multiarm_twin_gate.sh) mark tests; recognized=true ;; esac
+    case "$path" in scripts/ci/arm64_indirect_gate.sh|scripts/ci/linear_refill_gate.sh|formal/BorrowSlots.lean|formal/LinearRefill.lean|tests/compiler/linear_refill/*) mark compiler; recognized=true ;; esac
+    case "$path" in scripts/ci/evidence_rules_gate.sh|scripts/ci/evidence_workers_gate.sh|examples/epistemic/parallel_evidence/*|examples/epistemic/runtime_evidence/*|formal/EvidenceArithmetic.lean|formal/EvidenceReach.lean|formal/EvidenceTransport.lean|formal/LiveCancellation.lean|formal/OperationalPayload.lean|formal/ParallelEvidence.lean|formal/WorkerGroup.lean|tests/compiler/finite_evidence.txt|tests/compiler/evidence_families.txt) mark compiler; recognized=true ;; esac
+    case "$path" in scripts/ci/history_polynomial_gate.sh|formal/HistoryPolynomial.lean|tests/compiler/history_polynomial/*) mark compiler; recognized=true ;; esac
+    case "$path" in scripts/ci/evidence_records_gate.sh|formal/AtomicRecord.lean|formal/BuiltinRecord.lean|examples/epistemic/evidence_records/*) mark compiler; recognized=true ;; esac
+    case "$path" in scripts/ci/runtime_study_gate.sh|formal/AcquisitionIdentity.lean|formal/SampleConsumption.lean|formal/SampleWindow.lean|formal/BoundObservations.lean|formal/RuntimeStudy.lean|examples/epistemic/runtime_study/*) mark compiler; recognized=true ;; esac
+    case "$path" in scripts/ci/study_route_gate.sh|formal/StudyRoute.lean) mark compiler; recognized=true ;; esac
+    case "$path" in scripts/ci/source_models_gate.sh|formal/SourceModels.lean|formal/SourceRecord.lean|examples/epistemic/source_models/*) mark compiler; recognized=true ;; esac
+    case "$path" in scripts/ci/model_composition_gate.sh|formal/Arm64LabelFixups.lean|formal/ModelComposition.lean) mark compiler; recognized=true ;; esac
+    case "$path" in scripts/ci/arm64_relocations_gate.sh) mark compiler; recognized=true ;; esac
+    case "$path" in scripts/ci/linear_pattern_gate.sh|formal/EnumModuleKey.lean|formal/EnumTemplateOrder.lean|formal/ModuleEnumOwners.lean|formal/VariantOwners.lean|formal/LinearEvidencePattern.lean) mark compiler; recognized=true ;; esac
+    case "$path" in scripts/ci/linear_projection_gate.sh|formal/LinearReborrow.lean|formal/LinearEvidenceProjection.lean) mark compiler; recognized=true ;; esac
+    case "$path" in scripts/ci/linear_forward_alias_gate.sh|formal/CallbackSums.lean|formal/CallbackMatch.lean|formal/CallbackRecords.lean|formal/CallbackTuples.lean|formal/CallbackLocals.lean|formal/CallbackPaths.lean|formal/LinearForwardOrigin.lean|formal/LinearForwardUpdate.lean|formal/LinearForwardScope.lean|formal/LinearCalleeChoice.lean|formal/LinearCalleeAlias.lean|formal/LinearForwardAlias.lean) mark compiler; recognized=true ;; esac
+    case "$path" in scripts/ci/lexical_scopes_gate.sh|formal/LexicalScopes.lean) mark compiler; recognized=true ;; esac
+    case "$path" in scripts/ci/const_history_gate.sh|formal/LoopFacts.lean|formal/PossibleTargets.lean|formal/MutableFacts.lean|formal/ConstHistory.lean) mark compiler; recognized=true ;; esac
     case "$path" in scripts/ci/filtration_prefix_gate.sh|scripts/ci/temporal_precision_gate.sh) mark lean; mark compiler; recognized=true ;; esac
     # The bootstrap chain (Bootstrap Proofs job) and the rest of formal/ (Lean Proofs job).
     # The package files and the toolchain belong to both, as does the axiom report script.

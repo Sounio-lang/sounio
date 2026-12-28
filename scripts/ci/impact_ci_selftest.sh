@@ -42,6 +42,70 @@ for robust_input in bin/souc bin/madaros bin/madaros-linux-x86_64.gz bin/madaros
     expect "$(classify_pr "$robust_input")" lean true
 done
 expect "$(classify_pr self-hosted/check/robust_precision.sio)" compiler true
+for source in scripts/ci/{arm64_indirect,linear_refill}_gate.sh formal/LinearRefill.lean tests/compiler/linear_refill/nested.sio; do
+  expect "$(classify_pr "$source")" compiler true
+done
+expect "$(classify_pr scripts/ci/evidence_rules_gate.sh)" compiler true
+expect "$(classify_pr scripts/ci/evidence_workers_gate.sh)" compiler true
+expect "$(classify_pr formal/EvidenceArithmetic.lean)" compiler true
+expect "$(classify_pr formal/EvidenceReach.lean)" compiler true
+expect "$(classify_pr formal/EvidenceTransport.lean)" compiler true
+expect "$(classify_pr formal/LiveCancellation.lean)" compiler true
+expect "$(classify_pr formal/OperationalPayload.lean)" compiler true
+expect "$(classify_pr formal/ParallelEvidence.lean)" compiler true
+expect "$(classify_pr formal/WorkerGroup.lean)" compiler true
+expect "$(classify_pr tests/compiler/finite_evidence.txt)" compiler true
+expect "$(classify_pr tests/compiler/evidence_families.txt)" compiler true
+expect "$(classify_pr scripts/ci/history_polynomial_gate.sh)" compiler true
+expect "$(classify_pr formal/HistoryPolynomial.lean)" compiler true
+expect "$(classify_pr scripts/ci/evidence_records_gate.sh)" compiler true
+expect "$(classify_pr formal/AtomicRecord.lean)" compiler true
+expect "$(classify_pr formal/BuiltinRecord.lean)" compiler true
+expect "$(classify_pr scripts/ci/runtime_study_gate.sh)" compiler true
+expect "$(classify_pr formal/RuntimeStudy.lean)" compiler true
+expect "$(classify_pr scripts/ci/study_route_gate.sh)" compiler true
+expect "$(classify_pr formal/StudyRoute.lean)" compiler true
+expect "$(classify_pr scripts/ci/source_models_gate.sh)" compiler true
+expect "$(classify_pr formal/SourceModels.lean)" compiler true
+expect "$(classify_pr formal/SourceRecord.lean)" compiler true
+expect "$(classify_pr scripts/ci/model_composition_gate.sh)" compiler true
+expect "$(classify_pr formal/Arm64LabelFixups.lean)" compiler true
+expect "$(classify_pr formal/ModelComposition.lean)" compiler true
+expect "$(classify_pr scripts/ci/arm64_relocations_gate.sh)" compiler true
+expect "$(classify_pr scripts/ci/linear_pattern_gate.sh)" compiler true
+expect "$(classify_pr formal/LinearEvidencePattern.lean)" compiler true
+expect "$(classify_pr scripts/ci/linear_projection_gate.sh)" compiler true
+expect "$(classify_pr formal/LinearEvidenceProjection.lean)" compiler true
+expect "$(classify_pr scripts/ci/linear_forward_alias_gate.sh)" compiler true
+expect "$(classify_pr formal/LinearForwardAlias.lean)" compiler true
+expect "$(classify_pr formal/LinearCalleeAlias.lean)" compiler true
+expect "$(classify_pr formal/LinearCalleeChoice.lean)" compiler true
+expect "$(classify_pr formal/LinearForwardScope.lean)" compiler true
+expect "$(classify_pr formal/LinearForwardUpdate.lean)" compiler true
+expect "$(classify_pr formal/LinearReborrow.lean)" compiler true
+expect "$(classify_pr formal/LinearForwardOrigin.lean)" compiler true
+expect "$(classify_pr formal/BorrowSlots.lean)" compiler true
+expect "$(classify_pr scripts/ci/lexical_scopes_gate.sh)" compiler true
+expect "$(classify_pr formal/LexicalScopes.lean)" compiler true
+expect "$(classify_pr scripts/ci/const_history_gate.sh)" compiler true
+expect "$(classify_pr formal/ConstHistory.lean)" compiler true
+expect "$(classify_pr formal/MutableFacts.lean)" compiler true
+expect "$(classify_pr formal/PossibleTargets.lean)" compiler true
+expect "$(classify_pr formal/LoopFacts.lean)" compiler true
+expect "$(classify_pr formal/CallbackPaths.lean)" compiler true
+expect "$(classify_pr formal/CallbackLocals.lean)" compiler true
+expect "$(classify_pr formal/CallbackTuples.lean)" compiler true
+expect "$(classify_pr formal/CallbackRecords.lean)" compiler true
+expect "$(classify_pr formal/CallbackMatch.lean)" compiler true
+expect "$(classify_pr formal/CallbackSums.lean)" compiler true
+expect "$(classify_pr formal/VariantOwners.lean)" compiler true
+expect "$(classify_pr formal/ModuleEnumOwners.lean)" compiler true
+expect "$(classify_pr formal/EnumTemplateOrder.lean)" compiler true
+expect "$(classify_pr formal/EnumModuleKey.lean)" compiler true
+expect "$(classify_pr formal/BoundObservations.lean)" compiler true
+expect "$(classify_pr formal/SampleWindow.lean)" compiler true
+expect "$(classify_pr formal/SampleConsumption.lean)" compiler true
+expect "$(classify_pr formal/AcquisitionIdentity.lean)" compiler true
 expect "$(classify_pr scripts/ci/filtration_prefix_gate.sh)" compiler true
 expect "$(classify_pr scripts/ci/filtration_prefix_gate.sh)" lean true
 expect "$(classify_pr scripts/ci/temporal_precision_gate.sh)" compiler true
@@ -257,7 +321,7 @@ json_sub() {
   printf '%s' "$out"
 }
 
-good_needs='{"impact":{"outputs":{"compiler":"false","runtime":"false","stdlib":"false","tests":"false","sio":"false","lean":"false","website":"false","full":"false"}},"information-recovery":{"result":"success"},"contracts":{"result":"success"},"fast-checks":{"result":"success"},"gen2-merge-lane-gate":{"result":"success"},"native-selfhost-linux-x86_64":{"result":"skipped"},"native-linux-regressions":{"result":"skipped"},"source-bootstrap-selfhost-linux-x86_64":{"result":"skipped"},"source-bootstrap-regressions":{"result":"skipped"},"scientific-reference-controls":{"result":"skipped"},"current-source-madaros":{"result":"skipped"},"sco-current-source":{"result":"skipped"},"madaros-current-source-deref-f64":{"result":"skipped"},"native-selfhost-macos-arm64":{"result":"skipped"},"full-test-suite":{"result":"skipped"},"madaros-witness-gate":{"result":"skipped"},"madaros-corpus-regression":{"result":"skipped"},"gate-wave-0":{"result":"skipped"},"sounio-lint":{"result":"skipped"},"lean-proofs":{"result":"skipped"},"bootstrap-proofs":{"result":"skipped"},"website":{"result":"skipped"},"r6-corpus-sweep":{"result":"skipped"},"slow-lane":{"result":"skipped"}}'
+good_needs='{"impact":{"outputs":{"compiler":"false","runtime":"false","stdlib":"false","tests":"false","sio":"false","lean":"false","website":"false","full":"false"}},"information-recovery":{"result":"success"},"contracts":{"result":"success"},"fast-checks":{"result":"success"},"gen2-merge-lane-gate":{"result":"success"},"native-selfhost-linux-x86_64":{"result":"skipped"},"native-linux-regressions":{"result":"skipped"},"source-bootstrap-selfhost-linux-x86_64":{"result":"skipped"},"source-bootstrap-regressions":{"result":"skipped"},"scientific-reference-controls":{"result":"skipped"},"epistemic-current-source":{"result":"skipped"},"current-source-madaros":{"result":"skipped"},"sco-current-source":{"result":"skipped"},"madaros-current-source-deref-f64":{"result":"skipped"},"native-selfhost-macos-arm64":{"result":"skipped"},"full-test-suite":{"result":"skipped"},"madaros-witness-gate":{"result":"skipped"},"madaros-corpus-regression":{"result":"skipped"},"gate-wave-0":{"result":"skipped"},"sounio-lint":{"result":"skipped"},"lean-proofs":{"result":"skipped"},"bootstrap-proofs":{"result":"skipped"},"website":{"result":"skipped"},"r6-corpus-sweep":{"result":"skipped"},"slow-lane":{"result":"skipped"}}'
 # Both nightly signals pinned, like every other check below: a skipped
 # r6-corpus-sweep is only correct off the nightly cadence, and
 # is_nightly() (evaluate_ci_decision.py) treats GITHUB_EVENT_NAME=schedule and
@@ -302,7 +366,7 @@ if NEEDS_JSON="$boot_sel" GITHUB_EVENT_NAME=push NIGHTLY_INPUT=false python3 "$D
   exit 1
 fi
 
-compiler_needs='{"impact":{"outputs":{"compiler":"true","runtime":"false","stdlib":"false","tests":"false","sio":"true","lean":"false","website":"false","full":"false"}},"information-recovery":{"result":"success"},"contracts":{"result":"success"},"fast-checks":{"result":"success"},"gen2-merge-lane-gate":{"result":"success"},"native-selfhost-linux-x86_64":{"result":"success"},"native-linux-regressions":{"result":"success"},"source-bootstrap-selfhost-linux-x86_64":{"result":"success"},"source-bootstrap-regressions":{"result":"success"},"scientific-reference-controls":{"result":"success"},"current-source-madaros":{"result":"success"},"sco-current-source":{"result":"success"},"madaros-current-source-deref-f64":{"result":"failure"},"native-selfhost-macos-arm64":{"result":"success"},"full-test-suite":{"result":"success"},"madaros-witness-gate":{"result":"success"},"madaros-corpus-regression":{"result":"success"},"gate-wave-0":{"result":"success"},"sounio-lint":{"result":"success"},"lean-proofs":{"result":"skipped"},"bootstrap-proofs":{"result":"skipped"},"website":{"result":"skipped"},"r6-corpus-sweep":{"result":"skipped"},"slow-lane":{"result":"skipped"}}'
+compiler_needs='{"impact":{"outputs":{"compiler":"true","runtime":"false","stdlib":"false","tests":"false","sio":"true","lean":"false","website":"false","full":"false"}},"information-recovery":{"result":"success"},"contracts":{"result":"success"},"fast-checks":{"result":"success"},"gen2-merge-lane-gate":{"result":"success"},"native-selfhost-linux-x86_64":{"result":"success"},"native-linux-regressions":{"result":"success"},"source-bootstrap-selfhost-linux-x86_64":{"result":"success"},"source-bootstrap-regressions":{"result":"success"},"scientific-reference-controls":{"result":"success"},"epistemic-current-source":{"result":"success"},"current-source-madaros":{"result":"success"},"sco-current-source":{"result":"success"},"madaros-current-source-deref-f64":{"result":"failure"},"native-selfhost-macos-arm64":{"result":"success"},"full-test-suite":{"result":"success"},"madaros-witness-gate":{"result":"success"},"madaros-corpus-regression":{"result":"success"},"gate-wave-0":{"result":"success"},"sounio-lint":{"result":"success"},"lean-proofs":{"result":"skipped"},"bootstrap-proofs":{"result":"skipped"},"website":{"result":"skipped"},"r6-corpus-sweep":{"result":"skipped"},"slow-lane":{"result":"skipped"}}'
 if NEEDS_JSON="$compiler_needs" python3 "$DECISION" >/dev/null 2>&1; then
   echo "impact-ci-selftest: decision accepted failed current-source Madaros gate" >&2
   exit 1
@@ -416,7 +480,7 @@ NEEDS_JSON="$slow_skipped" GITHUB_EVENT_NAME=workflow_dispatch NIGHTLY_INPUT=fal
 
 node "$ROOT_DIR/scripts/ci/ci_decision_contract.mjs" "$ROOT_DIR" --selftest
 
-stdlib_needs='{"impact":{"outputs":{"compiler":"false","runtime":"false","stdlib":"true","tests":"false","sio":"true","lean":"false","website":"false","full":"false"}},"information-recovery":{"result":"success"},"contracts":{"result":"success"},"fast-checks":{"result":"success"},"gen2-merge-lane-gate":{"result":"success"},"native-selfhost-linux-x86_64":{"result":"skipped"},"native-linux-regressions":{"result":"skipped"},"source-bootstrap-selfhost-linux-x86_64":{"result":"skipped"},"source-bootstrap-regressions":{"result":"skipped"},"scientific-reference-controls":{"result":"skipped"},"current-source-madaros":{"result":"skipped"},"sco-current-source":{"result":"skipped"},"madaros-current-source-deref-f64":{"result":"skipped"},"native-selfhost-macos-arm64":{"result":"skipped"},"full-test-suite":{"result":"skipped"},"madaros-witness-gate":{"result":"success"},"madaros-corpus-regression":{"result":"success"},"sounio-lint":{"result":"success"},"lean-proofs":{"result":"skipped"},"bootstrap-proofs":{"result":"skipped"},"website":{"result":"skipped"},"r6-corpus-sweep":{"result":"skipped"},"slow-lane":{"result":"skipped"}}'
+stdlib_needs='{"impact":{"outputs":{"compiler":"false","runtime":"false","stdlib":"true","tests":"false","sio":"true","lean":"false","website":"false","full":"false"}},"information-recovery":{"result":"success"},"contracts":{"result":"success"},"fast-checks":{"result":"success"},"gen2-merge-lane-gate":{"result":"success"},"native-selfhost-linux-x86_64":{"result":"skipped"},"native-linux-regressions":{"result":"skipped"},"source-bootstrap-selfhost-linux-x86_64":{"result":"skipped"},"source-bootstrap-regressions":{"result":"skipped"},"scientific-reference-controls":{"result":"skipped"},"epistemic-current-source":{"result":"skipped"},"current-source-madaros":{"result":"skipped"},"sco-current-source":{"result":"skipped"},"madaros-current-source-deref-f64":{"result":"skipped"},"native-selfhost-macos-arm64":{"result":"skipped"},"full-test-suite":{"result":"skipped"},"madaros-witness-gate":{"result":"success"},"madaros-corpus-regression":{"result":"success"},"sounio-lint":{"result":"success"},"lean-proofs":{"result":"skipped"},"bootstrap-proofs":{"result":"skipped"},"website":{"result":"skipped"},"r6-corpus-sweep":{"result":"skipped"},"slow-lane":{"result":"skipped"}}'
 if NEEDS_JSON="$stdlib_needs" python3 "$DECISION" >/dev/null 2>&1; then
   echo "impact-ci-selftest: decision accepted stdlib suite without native compiler/full suite" >&2
   exit 1
@@ -425,7 +489,7 @@ fi
 echo 'IMPACT_CI_SELFTEST_PASS'
 
 # Newly selected producer and SCO controls must fail closed independently.
-for new_job in current-source-madaros sco-current-source scientific-reference-controls native-linux-regressions source-bootstrap-regressions; do
+for new_job in epistemic-current-source current-source-madaros sco-current-source scientific-reference-controls native-linux-regressions source-bootstrap-regressions; do
   for state in failure cancelled skipped missing; do
     bad=$(jq --arg job "$new_job" --arg state "$state" '.[$job].result=$state' <<< "$compiler_needs")
     # Clear the original f64 negative so only the new job can cause rejection.
@@ -455,7 +519,7 @@ fi
 # Positive stdlib-only control prevents unrelated missing jobs masking a failure.
 stdlib_green=$(jq '.impact.outputs.compiler="false"|.impact.outputs.stdlib="true"' <<< "$compiler_green_needs")
 NEEDS_JSON="$stdlib_green" GITHUB_EVENT_NAME=push NIGHTLY_INPUT=false python3 "$DECISION" | grep -Fq CI_DECISION_PASS
-for job in current-source-madaros sco-current-source madaros-current-source-deref-f64; do
+for job in epistemic-current-source current-source-madaros sco-current-source madaros-current-source-deref-f64; do
   bad=$(jq --arg job "$job" '.[$job].result="skipped"' <<< "$stdlib_green")
   if NEEDS_JSON="$bad" GITHUB_EVENT_NAME=push NIGHTLY_INPUT=false python3 "$DECISION" >/dev/null 2>&1; then
     echo "decision accepted skipped stdlib-selected $job" >&2; exit 1
