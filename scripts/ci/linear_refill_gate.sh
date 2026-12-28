@@ -11,7 +11,7 @@ case ${1:-} in
 --kernel)
     (cd formal
      "${LEAN_BIN:-lean}" -DwarningAsError=true -o "$tmp/LinearRefill.olean" LinearRefill.lean | tee "$tmp/audit"
-     [[ $(grep -c "^'LinearRefill\." "$tmp/audit") == 32 ]]
+     [[ $(grep -c "^'LinearRefill\." "$tmp/audit") == 36 ]]
      if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/audit"; then exit 1; fi
      echo 'import LinearRefill' >"$tmp/table.lean"
      echo '#eval (List.range 256).forM fun i => IO.println (LinearRefill.row i)' >>"$tmp/table.lean"
@@ -83,6 +83,7 @@ case ${1:-} in
         "$SOUC_BIN" build "$tmp/projections.sio" --target aarch64-linux -o "$tmp/projections.arm"
         timeout 10 qemu-aarch64 "$tmp/projections.arm" >"$tmp/arm-ast"
         diff -u "$tmp/expected" "$tmp/arm-ast"
+        bash scripts/ci/arm64_indirect_gate.sh
     fi
     echo LINEAR_REFILL_KERNEL_OK
     ;;
@@ -237,6 +238,13 @@ case ${1:-} in
     reject "$dir/fnargreuse.sio" E039
     reject "$dir/forwardreuse.sio" E039
     accept "$dir/selectfn.sio" 42
+    accept "$dir/selectlive.sio" 171742421742
+    accept "$dir/matchlive.sio" 171742421742
+    accept "$dir/stackcall.sio" 4542
+    accept "$dir/retplain.sio" 4243
+    for kind in retobs retobsenv retobsexp; do
+        reject "$dir/$kind.sio" E008
+    done
     accept "$dir/matchfn.sio" 42
     reject "$dir/selectread.sio" E039
     reject "$dir/matchread.sio" E039
@@ -256,7 +264,7 @@ case ${1:-} in
         reject "$dir/$kind.sio" E039
     done
     echo "linear refill cases=$cases failures=$failures target=$arch positive=$positives negative=$negatives"
-    [[ $cases == 129 && $positives == 54 && $negatives == 75 && $failures == 0 ]]
+    [[ $cases == 136 && $positives == 58 && $negatives == 78 && $failures == 0 ]]
     echo LINEAR_REFILL_LANGUAGE_OK
     ;;
 *) exit 2 ;;

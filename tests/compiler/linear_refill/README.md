@@ -231,9 +231,39 @@ The named alternatives in selectfn and matchfn are executable. In selectread
 and matchread the second alternative observes b. Moving b before calling
 the selected function must produce E039. The published compiler instead
 rejects these programs during lowering because the closures escape.
-A branch selecting a captured environment for later execution still needs
-lowering support. This check does not generalize to arbitrary reassignment
-or infer a relationship between the branch predicate and a subsequent move.
+On native environment targets a closure bound by let or var now uses the
+same representation as a closure literal in value position. Direct
+consumers with explicit capture injection retain their existing path.
+selectlive and matchlive exercise both choices with the owners still live.
+Calling the result after a move must instead fail in the checker. Neither
+the branch model nor the tests infer arbitrary correlations between
+assignments and predicates.
+
+Returning a closure through an ordinary function signature cannot preserve
+a dependency on the callee's lexical slots. Both checker paths reject that
+conversion for explicit and implicit returns (E008). retobsenv exercises
+a block wrapping the closure literal. retplain returns an unrestricted
+scalar capture and calls it twice. This rule covers resolved function
+values. It does not establish escape safety through arbitrary containers.
+
+### Linux AArch64 indirect calls
+
+A plain callable is an aligned code address. An odd callable is a tagged
+descriptor. Removing bit zero gives the object passed in x0. Its code
+pointer is at byte offset 32, followed by the captured words. Each explicit
+argument moves up one position when x0 carries the environment. Positions
+0 through 7 use integer registers. Remaining words start at SP and the
+outgoing area is rounded up to 16 bytes. x86-64 Linux retains the sign-bit
+tag for managed handles.
+
+The ARM gate builds the actual Sounio emitter with a one-instruction arena,
+then embeds its bytes in a separate assembly caller and callee using Clang
+and LLD. QEMU checks both tag forms for 0, 1, 7, 8, 9, 16 and 40 arguments.
+It checks every argument, the hidden pointer and capture, the result,
+alignment and restoration of SP. Lean proves distinct locations, reservation
+of x0, bounds on spilled words and frame alignment for the integer model.
+The proof does not cover instruction encoding, memory management, floating
+point or aggregate ABI rules. The gate does not run the full lowerer.
 
 ## Reproduction
 
@@ -244,7 +274,13 @@ resolver. Set LEAN_BIN to the Lean executable pinned by formal if needed.
 ROBUST_ARM64=1 bash scripts/ci/linear_refill_gate.sh --kernel
 bash scripts/ci/linear_refill_gate.sh --language
 bash scripts/ci/linear_refill_gate.sh --language-arm64
+bash scripts/ci/native_v2_capturing_closure_unsupported_gate.sh --environments
 ```
+
+The last command requires all twelve native x86-64 closure fixtures to build
+and exit with 42 or 43 as specified. The historical refusal checks remain
+available under --legacy. The published binary passed five of twelve with
+the environment contract. Seven bound closures failed to build.
 
 The first command compiles the borrow module with its AST dependencies and
 [kernel.sio](kernel.sio). It compares 256 rows with [LinearRefill.lean](../../../formal/LinearRefill.lean)
@@ -306,19 +342,24 @@ forwarding and arity for arbitrary lists. The finite comparisons check the
 AST recognizer, both IR scans and the decision for a captured owner.
 
 Both language commands require a rebuilt compiler to validate the revision.
-Each executes 54 valid programs (native or AArch64 under QEMU)
-and requires the expected diagnostic (E003, E009, E038, E039, E040, E047, E268 or E280) and no
-executable for 75 negative programs. The consuming guard requires E039 and
+Each executes 58 valid programs (native or AArch64 under QEMU)
+and requires the expected diagnostic (E003, E008, E009, E038, E039, E040, E047, E268 or E280) and no
+executable for 78 negative programs. The consuming guard requires E039 and
 may also leave a strict slot unconsumed (E040). The gate reports all cases.
 
 At eb7058dde5 the stock compiler produced the following baseline.
 
-| Target | Passed | Valid rejected | Invalid accepted | Wrong rejection |
-| --- | ---: | ---: | ---: | ---: |
-| x86-64 | 42 | 16 | 61 | 10 |
-| AArch64 via QEMU | 41 | 17 | 60 | 11 |
+| Target | Passed | Valid rejected | Wrong output | Invalid accepted | Wrong rejection |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| x86-64 | 44 | 19 | 0 | 62 | 11 |
+| AArch64 via QEMU | 42 | 20 | 1 | 60 | 13 |
 
-The two differing outcomes are inline closures. Native execution of
+In [stackcall.sio](stackcall.sio) AArch64 printed 3642 instead of 4542.
+The plain call dropped the ninth argument. The native x86-64 compiler
+also printed 42 for [retobsenv.sio](retobsenv.sio) after consuming the
+observed owner. AArch64 rejected the environment at lowering.
+
+Two other differences involve inline closures. Native execution of
 [forwardlit.sio](forwardlit.sio) printed 42. Native execution of
 [forwardlittwice.sio](forwardlittwice.sio) incorrectly printed 84. ARM64
 lowering rejected both without the expected ownership decision. Both
@@ -329,5 +370,5 @@ both printed serial 10 twice. Both accepted all twelve invalid observation cases
 [cbargs.sio](cbargs.sio) and [cbforward.sio](cbforward.sio) printed 84
 on x86-64. The published compiler printed 424344 for both cbloop and
 cblocal. Only the second program creates a fresh closure per iteration.
-Acceptance requires all 129 cases per target
+Acceptance requires all 136 cases per target
 on the rebuilt compiler.

@@ -431,6 +431,42 @@ theorem joint_validation (observe : CaptureKey → Observation) (xs ys : List Ca
   simp only [reads_exact, List.forall_mem_map, join_members]
   grind
 
+-- Integer calling convention used for Linux AArch64 closure descriptors.
+-- The environment consumes x0 and shifts each argument by one position.
+inductive WordLocation where
+  | reg (index : Nat)
+  | stack (byteOffset : Nat)
+  deriving DecidableEq
+
+def argumentAt (descriptor : Bool) (i : Nat) : WordLocation :=
+  let pos := i + descriptor.toNat
+  if pos < 8 then .reg pos else .stack ((pos - 8) * 8)
+
+def outgoingBytes (descriptor : Bool) (argc : Nat) : Nat :=
+  ((argc + descriptor.toNat - 8 + 1) / 2) * 16
+
+theorem independent_arguments (d : Bool) (i j : Nat) :
+    argumentAt d i = argumentAt d j ↔ i = j := by
+  unfold argumentAt
+  dsimp
+  split <;> split <;> simp <;> omega
+
+theorem reserved_environment (i : Nat) : argumentAt true i ≠ .reg 0 := by
+  simp [argumentAt, Bool.toNat]
+  split <;> simp
+
+theorem spill_in_frame (d : Bool) (i argc offset : Nat) (h : i < argc)
+    (loc : argumentAt d i = .stack offset) : offset + 8 ≤ outgoingBytes d argc := by
+  simp only [argumentAt] at loc
+  split at loc
+  · contradiction
+  · simp only [WordLocation.stack.injEq] at loc
+    unfold outgoingBytes
+    omega
+
+theorem aligned_frame (d : Bool) (argc : Nat) : outgoingBytes d argc % 16 = 0 := by
+  simp [outgoingBytes]
+
 end LinearRefill
 
 #print axioms LinearRefill.generation_bound
@@ -441,6 +477,10 @@ end LinearRefill
 #print axioms LinearRefill.reads_exact
 #print axioms LinearRefill.join_members
 #print axioms LinearRefill.joint_validation
+#print axioms LinearRefill.independent_arguments
+#print axioms LinearRefill.reserved_environment
+#print axioms LinearRefill.spill_in_frame
+#print axioms LinearRefill.aligned_frame
 #print axioms LinearRefill.refill_invalidates
 
 #print axioms LinearRefill.forward_exact

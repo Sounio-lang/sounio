@@ -19366,6 +19366,58 @@ fn a64_preview_patch_b_cond_raw(buf: CodeBuffer, patch_offset: i64, target_offse
     patch_u32_le(buf, patch_offset, word)
 }
 
+// Linux AArch64 code addresses are four-byte aligned. Closure descriptors
+// are aligned bump allocations tagged with bit zero. Their first payload
+// word (after the 32-byte object header) is the synthetic function address.
+fn a64_preview_emit_callable_path(buf: CodeBuffer, slot: i64, argc: i64, shift: i64) -> CodeBuffer with Mut, Panic, Div {
+    var out = buf
+    if shift == 1 {
+        out = a64_emit_sub_imm(out, A64_X0, A64_X14, 1)
+        out = a64_emit_ldr(out, A64_X14, A64_X0, 32)
+    }
+    let bytes = if argc + shift > 8 { align16((argc + shift - 8) * 8) } else { 0 }
+    var remaining = bytes
+    while remaining > 0 {
+        let chunk = if remaining > 4080 { 4080 } else { remaining }
+        out = a64_emit_sub_imm(out, A64_SP, A64_SP, chunk)
+        remaining = remaining - chunk
+    }
+    var i: i64 = 0
+    while i < argc {
+        let source = ir_arena_arg_at(slot, i)
+        let dest = i + shift
+        if dest < 8 {
+            out = a64_preview_emit_load_slot(out, dest, source)
+        } else {
+            out = a64_preview_emit_load_slot(out, A64_X9, source)
+            out = a64_preview_emit_str_offset(out, A64_X9, A64_SP, (dest - 8) * 8)
+        }
+        i = i + 1
+    }
+    out = a64_emit_blr(out, A64_X14)
+    remaining = bytes
+    while remaining > 0 {
+        let chunk = if remaining > 4080 { 4080 } else { remaining }
+        out = a64_emit_add_imm(out, A64_SP, A64_SP, chunk)
+        remaining = remaining - chunk
+    }
+    out
+}
+
+fn a64_preview_emit_indirect(buf: CodeBuffer, slot: i64, argc: i64, callee: i64) -> CodeBuffer with Mut, Panic, Div {
+    var out = a64_preview_emit_load_slot(buf, A64_X14, callee)
+    out = a64_emit_movz(out, A64_X9, 1, 0)
+    out = a64_emit_tst(out, A64_X14, A64_X9)
+    let plain = out.len
+    out = a64_emit_b_cond(out, A64_COND_EQ, 0)
+    out = a64_preview_emit_callable_path(out, slot, argc, 1)
+    let done = out.len
+    out = a64_emit_b(out, 0)
+    out = a64_preview_patch_b_cond_raw(out, plain, out.len, A64_COND_EQ)
+    out = a64_preview_emit_callable_path(out, slot, argc, 0)
+    a64_preview_patch_b(out, done, out.len)
+}
+
 fn a64_preview_patch_b_cond(buf: CodeBuffer, patch_offset: i64, target_offset: i64, cond: i64) -> CodeBuffer with Mut, Panic, Div {
     a64_preview_patch_b_cond_raw(buf, patch_offset, target_offset, a64_preview_cond_code(cond))
 }
@@ -22737,14 +22789,7 @@ fn a64_preview_compile_ir_function(c: A64PreviewCompiler, func: IrFunction, fn_i
             }
         } else if instr.op == IrOpcode::IrCallIndirect {
             let argc = IR_A_ARG_COUNT[slot as usize]
-            var a: i64 = 0
-            while a < argc && a < 8 {
-                let arg_reg = ir_arena_arg_at(slot, a)
-                out.code = a64_preview_emit_load_slot(out.code, a, arg_reg)
-                a = a + 1
-            }
-            out.code = a64_preview_emit_load_slot(out.code, A64_X14, instr.src1)
-            out.code = a64_emit_instr(out.code, 0xD63F01C0)
+            out.code = a64_preview_emit_indirect(out.code, slot, argc, instr.src1)
             if instr.dst >= 0 {
                 out.code = a64_preview_emit_store_slot(out.code, A64_X0, instr.dst)
                 if instr.dst < 16384 {

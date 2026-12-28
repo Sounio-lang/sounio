@@ -39788,7 +39788,10 @@ impl Lowerer {
         match s.expr {
             Some(expr_box_closure) => {
                 if (*expr_box_closure).kind == ExprKind::ExprClosure {
-                    lhs_lo.allow_direct_capturing_closure_literal = true
+                    // A binding can be selected, aliased or returned. Native
+                    // indirect calls carry a descriptor for the whole lifetime
+                    // of the value, including its first use in this scope.
+                    lhs_lo.allow_direct_capturing_closure_literal = !LOWER_NATIVE_CLOSURE_ENVS
                 }
             }
             _ => {}
@@ -56098,22 +56101,9 @@ impl Lowerer {
         let saved_loaded = lo.current_func_loaded
         let saved_allow_direct_capture = lo.allow_direct_capturing_closure_literal
 
-        // 2b. Scan the closure body for captured free variables (idents bound in the
-        // enclosing scope, not lambda params) BEFORE wiping locals. Captures become LEADING
-        // params on the synthetic fn and are injected at the (direct) call site.
-        // Only look for captures when the CONSUMER will inject them. A capturing
-        // closure has no environment: its captures become leading params of the
-        // synthetic fn and are prepended by the caller, which only happens where
-        // allow_direct_capturing_closure_literal is set (`let f = <literal>` and
-        // the HOF path).
-        //
-        // Elsewhere the closure escapes as a bare fn-ref. Detecting captures there
-        // would make the synthetic fn expect parameters nobody passes -- measured
-        // rc=139 on `fn mk(a) -> fn(i64)->i64 { |x| x * a }`, where main today
-        // returns a wrong 0 instead. A crash is worse than the wrong answer that
-        // is already recorded, so the unsupported case keeps its existing shape
-        // rather than acquiring a new failure mode. Escaping captures need a real
-        // environment -- the "captures are TBD (Phase 2)" case (#1542).
+        // Scan free variables before wiping the enclosing locals. Immediate
+        // direct consumers inject leading parameters. Native function values
+        // take an environment instead. Reject unsupported escaping captures.
         var captures = empty_capture_list()
         var heap_environment = false
         if saved_allow_direct_capture {
