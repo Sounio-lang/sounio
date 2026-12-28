@@ -2,6 +2,8 @@
 # ADR-009. V4 keeps the full requested ID across static and dynamic callers.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+source scripts/lib/gate_assert.sh
+gate_name runtime_study
 source scripts/lib/resolve_souc.sh
 sounio_require_souc
 tmp=$(mktemp -d)
@@ -14,8 +16,12 @@ for mod in EvidenceTransport OperationalPayload BuiltinRecord RuntimeStudy Bound
     lean4 -o "$tmp/$mod.olean" "formal/$mod.lean" >"$tmp/$mod.log" || { cat "$tmp/$mod.log";exit 1; }
     if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/$mod.log";then exit 1;fi
 done
-[[ $(grep -c "^'RuntimeStudy\." "$tmp/RuntimeStudy.log") == 8 ]]
-[[ $(grep -c "^'BoundObservations\." "$tmp/BoundObservations.log") == 3 ]]
+require_nonempty_file "$tmp/RuntimeStudy.log" "empty Lean report for RuntimeStudy"
+reports=$(count_matches "^'RuntimeStudy\." "$tmp/RuntimeStudy.log")
+[[ $reports -eq 8 ]] || gate_fail "expected 8 RuntimeStudy axiom reports, got $reports"
+require_nonempty_file "$tmp/BoundObservations.log" "empty Lean report for BoundObservations"
+reports=$(count_matches "^'BoundObservations\." "$tmp/BoundObservations.log")
+[[ $reports -eq 3 ]] || gate_fail "expected 3 BoundObservations axiom reports, got $reports"
 cat >"$tmp/bound.sio" <<'SIO'
 use handlers::report
 fn mark(v:i64) -> i64 with IO { print_int(v) print(" ") v }
@@ -96,19 +102,27 @@ fn main() -> i64 with Epistemic, IO {
 SIO
 # ADR-009. Use the full V6 writer and an independently compiled reader.
 lean4 -o "$tmp/SampleWindow.olean" formal/SampleWindow.lean >"$tmp/window.audit"
-[[ $(grep -c "^'SampleWindow\." "$tmp/window.audit") == 6 ]]
+require_nonempty_file "$tmp/window.audit" "empty Lean report for SampleWindow"
+reports=$(count_matches "^'SampleWindow\." "$tmp/window.audit")
+[[ $reports -eq 6 ]] || gate_fail "expected 6 SampleWindow axiom reports, got $reports"
 if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/window.audit";then exit 1;fi
 lean4 -o "$tmp/SampleConsumption.olean" formal/SampleConsumption.lean >"$tmp/consume.audit" || { cat "$tmp/consume.audit";exit 1; }
-[[ $(grep -c "^'SampleConsumption\." "$tmp/consume.audit") == 6 ]]
+require_nonempty_file "$tmp/consume.audit" "empty Lean report for SampleConsumption"
+reports=$(count_matches "^'SampleConsumption\." "$tmp/consume.audit")
+[[ $reports -eq 6 ]] || gate_fail "expected 6 SampleConsumption axiom reports, got $reports"
 if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/consume.audit";then exit 1;fi
 lean4 -o "$tmp/AcquisitionIdentity.olean" formal/AcquisitionIdentity.lean >"$tmp/key.audit" || { cat "$tmp/key.audit";exit 1; }
-[[ $(grep -c "^'AcquisitionIdentity\." "$tmp/key.audit") == 10 ]]
+require_nonempty_file "$tmp/key.audit" "empty Lean report for AcquisitionIdentity"
+reports=$(count_matches "^'AcquisitionIdentity\." "$tmp/key.audit")
+[[ $reports -eq 10 ]] || gate_fail "expected 10 AcquisitionIdentity axiom reports, got $reports"
 if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/key.audit";then exit 1;fi
 printf 'import AcquisitionIdentity\n#eval AcquisitionIdentity.rows\n' >"$tmp/keys.lean"
 lean4 "$tmp/keys.lean" >"$tmp/keys"
 [[ $(wc -l <"$tmp/keys") == 10 && $(cut -d' ' -f3 "$tmp/keys" | sort -u | wc -l) == 10 ]]
 lean4 -o "$tmp/AcquisitionDirectory.olean" formal/AcquisitionDirectory.lean >"$tmp/dir.audit" || { cat "$tmp/dir.audit";exit 1; }
-[[ $(grep -c "^'AcquisitionDirectory\." "$tmp/dir.audit") == 6 ]]
+require_nonempty_file "$tmp/dir.audit" "empty Lean report for AcquisitionDirectory"
+reports=$(count_matches "^'AcquisitionDirectory\." "$tmp/dir.audit")
+[[ $reports -eq 6 ]] || gate_fail "expected 6 AcquisitionDirectory axiom reports, got $reports"
 if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/dir.audit";then exit 1;fi
 printf 'import AcquisitionDirectory\n#eval AcquisitionDirectory.rows\n' >"$tmp/dirs.lean"
 lean4 "$tmp/dirs.lean" >"$tmp/dirs"

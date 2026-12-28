@@ -2,6 +2,8 @@
 # ADR-009. Check V7 publication ordinals against Lean on both Linux targets.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+source scripts/lib/gate_assert.sh
+gate_name publication_event
 source scripts/lib/resolve_souc.sh
 sounio_require_souc
 tmp=$(mktemp -d)
@@ -14,7 +16,9 @@ for mod in EvidenceTransport OperationalPayload BuiltinRecord SampleWindow Evide
     lean4 -o "$tmp/$mod.olean" "formal/$mod.lean" >"$tmp/$mod.log" || { cat "$tmp/$mod.log";exit 1; }
     if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/$mod.log";then exit 1;fi
 done
-[[ $(grep -c "^'PublicationEvent\." "$tmp/PublicationEvent.log") == 5 ]]
+require_nonempty_file "$tmp/PublicationEvent.log" "empty Lean report for PublicationEvent"
+reports=$(count_matches "^'PublicationEvent\." "$tmp/PublicationEvent.log")
+[[ $reports -eq 5 ]] || gate_fail "expected 5 PublicationEvent axiom reports, got $reports"
 grep -E '^[123] [0-9]+ (true|false) (true|false)$' "$tmp/PublicationEvent.log" >"$tmp/rows"
 [[ $(wc -l <"$tmp/rows") == 18 ]]
 cp examples/epistemic/runtime_study/{event.sio,handlers.sio,start.dat,equal.dat,now.dat,window.sio} "$tmp"
