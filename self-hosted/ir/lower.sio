@@ -132,6 +132,7 @@ struct LowerLocalStack {
     // -1 = not a capturing closure; otherwise the synthetic closure fn_id whose captures
     // must be injected when this local is called (closures step 2).
     closure_fn_id: Box<LowerLocalI64Slots>,
+    forward_alias: Box<LowerLocalI64Slots>,
     // Layout-table index of the T in a Box<T> param/local; -1 otherwise. struct_types keeps
     // holding the literal "Box" because twelve sites read it and two test it with ir_name_is_box.
     box_inner_layout: Box<LowerLocalI64Slots>,
@@ -1771,6 +1772,7 @@ fn empty_lower_local_stack() -> LowerLocalStack with Alloc, Mut {
         tuple_box_kind: lowerer_box_local_i64_slots(-1),
         variance_regs: lowerer_box_local_i64_slots(-1),
         closure_fn_id: lowerer_box_local_i64_slots(-1),
+        forward_alias: lowerer_box_local_i64_slots(0),
         box_inner_layout: lowerer_box_local_i64_slots(-1),
         fn_array_calls: lowerer_box_local_i64_slots(0),
         fn_ptr_ret_float: lowerer_box_local_i64_slots(0),
@@ -9584,6 +9586,8 @@ fn lowerer_bind_local_mut(
     if (*locals_box).count < 4096 {
         let idx = (*locals_box).count
         (*(*locals_box).names).values[idx as usize] = name
+        (*(*locals_box).forward_alias).values[idx as usize] = 0
+        (*(*locals_box).closure_fn_id).values[idx as usize] = -1
         (*(*locals_box).regs).values[idx as usize] = reg
         (*(*locals_box).depths).values[idx as usize] = (*lo).scope_depth
         (*(*locals_box).struct_types).values[idx as usize] = ir_empty_name()
@@ -19303,6 +19307,15 @@ fn captured_block_misuses_value(block: &Block, scan: CapturedClosureValueScan) -
             Some(node) => {
                 let stmt = &(*node).head
                 if stmt.kind == StmtKind::StmtLet || stmt.kind == StmtKind::StmtVar {
+                    var alias = false
+                    if stmt.kind == StmtKind::StmtLet {
+                        match (*stmt).expr {
+                            Some(rhs) => {
+                                alias = (*rhs).kind == ExprKind::ExprIdent && captured_scan_has_transparent_hof(state, (*rhs).name)
+                            }
+                            None => {}
+                        }
+                    }
                     match (*stmt).expr {
                         Some(e) => {
                             if captured_expr_is_capturing_closure_literal(&(*e), state) {
@@ -19313,6 +19326,17 @@ fn captured_block_misuses_value(block: &Block, scan: CapturedClosureValueScan) -
                         }
                         _ => {}
                     }
+                    // A fresh lexical binding hides any prior proof of this name.
+                    var j: i64 = 0
+                    while j < state.transparent_hof_count {
+                        if ir_name_eq(state.transparent_hofs[j as usize],stmt.name) {
+                            state.transparent_hof_count = state.transparent_hof_count-1
+                            state.transparent_hofs[j as usize] = state.transparent_hofs[state.transparent_hof_count as usize]
+                            break
+                        }
+                        j = j+1
+                    }
+                    if alias { state = captured_scan_add_transparent_hof(state,stmt.name) }
                     state = captured_scan_add_local(state, (*stmt).name)
                 } else {
                     match (*stmt).expr {
@@ -24027,6 +24051,8 @@ impl Lowerer {
             if (*stk).count < 4096 {
                 let idx = (*stk).count
                 (*(*stk).names).values[idx as usize] = name
+                (*(*stk).forward_alias).values[idx as usize] = 0
+                (*(*stk).closure_fn_id).values[idx as usize] = -1
                 (*(*stk).regs).values[idx as usize] = reg
                 (*(*stk).depths).values[idx as usize] = lo.scope_depth
                 (*(*stk).struct_types).values[idx as usize] = ir_empty_name()
@@ -24536,6 +24562,18 @@ impl Lowerer {
             i = i - 1
         }
         lo
+    }
+
+    // -1 means no local binding. A zero shadows any global forwarder.
+    fn local_forward_alias(self, name: Name) -> i64 with Mut, Panic, Div {
+        var i = (*self.locals).count
+        while i > 0 {
+            i = i-1
+            if ir_name_eq((*(*self.locals).names).values[i as usize],name) {
+                return (*(*self.locals).forward_alias).values[i as usize]
+            }
+        }
+        -1
     }
 
     fn lookup_local_closure_fn_id(self, name: Name) -> i64 with Mut, Panic, Div, Alloc {
@@ -40713,7 +40751,23 @@ impl Lowerer {
             }
             _ => {}
         }
+        var alias = false
+        if !is_mut && s.kind == StmtKind::StmtLet {
+            match (*s).expr {
+                Some(rhs) => {
+                    if (*rhs).kind == ExprKind::ExprIdent {
+                        let prior = lo.local_forward_alias((*rhs).name)
+                        alias = prior == 1 || (prior < 0 && lower_hof_transparent_known((*rhs).name))
+                    }
+                }
+                None => {}
+            }
+        }
+        let slot_before = (*lo.locals).count
         lo = lo.bind_local(s.name, bind_reg, is_mut)
+        if alias && (*lo.locals).count > slot_before {
+            (*(*lo.locals).forward_alias).values[slot_before as usize] = 1
+        }
         if has_option_payload {
             lo = lo.bind_local_box_inner_layout(s.name, option_payload_layout)
         }
@@ -48978,6 +49032,17 @@ impl Lowerer {
         }
         let callee_local_reg = self.lookup_local(callee_name)
         if callee_local_reg >= 0 {
+            // Only a proven local alias may eliminate the wrapper and
+            // supply the closure environment at this call site.
+            if self.local_forward_alias(callee_name) == 1 {
+                if self.first_arg_is_capturing_closure_literal_ref(&e.args) {
+                    return self.lower_hof_captured_closure_literal_call(callee_name, &e.args)
+                }
+                let captured = self.first_arg_capturing_closure_local_fn_id_ref(&e.args)
+                if captured >= 0 {
+                    return self.lower_hof_captured_closure_local_call(captured,callee_name,&e.args)
+                }
+            }
             // A function-typed parameter of a specialised tangent clone is bound
             // to a known function: the call is a direct call to it, which in turn
             // goes through its own clone.

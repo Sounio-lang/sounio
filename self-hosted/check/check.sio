@@ -6838,6 +6838,7 @@ fn checker_collect_global_item_inplace(
     type_env_reset_conf_at(benv_idx)
     if benv_idx < TYPE_ENV_CAPACITY {
         type_env_set_binding_mut(&!(*c).env, benv_idx, TypeBinding {
+            forwards_once: false,
             name: name,
             ty: global_ty,
             is_mutable: global_mutable,
@@ -6882,6 +6883,7 @@ fn checker_bind_import_unknown_with_mutability_inplace(c: *mut Checker, name: Na
     type_env_reset_conf_at(benv_idx)
     if benv_idx < TYPE_ENV_CAPACITY {
         type_env_set_binding_mut(&!(*c).env, benv_idx, TypeBinding {
+            forwards_once: false,
             name: name,
             ty: ty_unknown(),
             is_mutable: is_mutable,
@@ -17928,6 +17930,46 @@ fn checker_receiver_action(structs: *mut StructTable, enums: *mut EnumTable, sig
     borrow_receiver_action(mode, sig.receiver_mode, reference, named)
 }
 
+// A function type alone cannot establish the target of an indirect
+// call. Stop at the nearest binding, including shadowing parameters.
+fn checker_local_forward(env: &TypeEnv, name: Name, signature: i64) -> bool with Mut, Panic, Div {
+    if signature < 0 || name.len == 0 { return false }
+    var i = env.count
+    while i > 0 {
+        i = i-1
+        let binding = type_env_get_binding(env,i)
+        if name_eq(binding.name,name) {
+            return binding.forwards_once && !binding.is_mutable &&
+                binding.ty.kind == TypeKind::TyFn && binding.ty.fn_sig_id == signature
+        }
+    }
+    false
+}
+
+fn checker_bind_immutable(env: &!TypeEnv, sigs: *mut FnSigTable, name: Name, ty: TypeEntry,
+    rhs: Option<Box<Expr>>, initial: TypeEntry) with Mut, Panic, Div, Alloc {
+    let slot = env.count
+    var proven = false
+    if ty.kind == TypeKind::TyFn && initial.kind == TypeKind::TyFn && initial.fn_sig_id >= 0 {
+        let source = checker_direct_receiver(rhs)
+        if source.len > 0 {
+            // Resolve the RHS before the new binding can shadow its source.
+            if type_env_lookup_scope(env, source) > 0 {
+                proven = checker_local_forward(env,source,initial.fn_sig_id)
+            } else {
+                let sig = fn_sig_table_get(sigs,initial.fn_sig_id)
+                proven = sig.forwards_once && name_eq(source,sig.name) && !type_env_lookup_is_mutable(env,source)
+            }
+        }
+    }
+    type_env_bind_mut(env,name,ty,false)
+    if proven && env.count > slot {
+        var binding = type_env_get_binding(env,slot)
+        binding.forwards_once = true
+        type_env_set_binding_mut(env,slot,binding)
+    }
+}
+
 fn checker_direct_receiver(opt: Option<Box<Expr> >) -> Name with Mut, Panic, Div, Alloc {
     let place = expr_opt_get(opt)
     if place != 0 as *mut Expr {
@@ -21710,7 +21752,8 @@ fn checker_check_call_indirect_with_ctx_inplace(c: *mut Checker, e: Expr, callee
         // the real callee). Only the DIRECT named-call path (direct_sig_id above)
         // may project; here we watch nothing so the result defaults to top.
         let ns_watch = 0 - 1
-        checker_check_args_contract_inplace(c, expr_list_handle(e.args), fn_param_list_handle(effective_params), sig.param_count, e.span, ns_watch, false)
+        checker_check_args_contract_inplace(c, expr_list_handle(e.args), fn_param_list_handle(effective_params), sig.param_count, e.span, ns_watch,
+            checker_local_forward(&(*c).env,checker_direct_receiver(e.left),callee_ty.fn_sig_id))
         let read_code = borrow_validate_reads(&!(*c).borrows, sig.observed_owners)
         checker_report_transfer(c, e.span, read_code)
         checker_check_callee_effects_named_inplace(c, e.span, sig.effects, sig.effect_count, sig.name)
@@ -33164,7 +33207,7 @@ fn checker_check_let_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with Mu
         }
         None => {}
     }
-    type_env_bind_mut(&!(*c).env, s.name, bind_ty, false)
+    checker_bind_immutable(&!(*c).env, (*c).fn_sigs, s.name, bind_ty, s.expr, init_ty)
     type_env_set_last_conf(&(*c).env, let_conf)
     ns_field_clear_var_at_scope(s.name, (*c).env.scope_depth)
     if bind_ty.kind == TypeKind::TyNamed {
@@ -47450,7 +47493,7 @@ impl Checker {
         // Validate refinement predicate on literal initializers
         c = c.check_refinement_literal(s.span, bind_ty)
         let const_pair = eval_const_int_opt_expr(c, s.expr)
-        type_env_bind_mut(&!c.env, s.name, bind_ty, false)
+        checker_bind_immutable(&!c.env, c.fn_sigs, s.name, bind_ty, s.expr, init_ty)
         if const_pair.0 != 0 {
             c = c.const_int_bind_value(s.name, const_pair.1)
         } else {
@@ -49490,14 +49533,14 @@ impl Checker {
             }
             ns_call_args_push()
             let callee_name = checker_direct_receiver(e.left)
-            var direct_forward = false
+            var direct_forward = checker_local_forward(&c.env,callee_name,callee_ty.fn_sig_id)
             if sig.forwards_once && name_eq(callee_name, sig.name) {
                 direct_forward = true
                 var scan = c.env.count - 1
                 while scan >= 0 {
                     let binding = type_env_get_binding(&c.env, scan)
                     if name_eq(binding.name, callee_name) {
-                        if binding.scope_depth > 0 { direct_forward = false }
+                        if binding.scope_depth > 0 { direct_forward = binding.forwards_once && !binding.is_mutable && binding.ty.fn_sig_id == callee_ty.fn_sig_id }
                         break
                     }
                     scan = scan - 1
