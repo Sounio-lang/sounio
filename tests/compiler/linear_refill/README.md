@@ -88,6 +88,23 @@ runtime tag and data words are unchanged. Unresolvable layouts are refused.
 This does not provide generic layout inference for arbitrary nested sums.
 The existing limitations on tuple and wide numeric enum payloads still apply.
 
+## Borrowed observations
+
+Reading a scalar through a shared or exclusive reference leaves the owner
+available. [refexplicit.sio](refexplicit.sio) reads `(*e).serial` and then
+consumes the original. Moving `*e` out of a reference reports E038. A field
+base or match scrutinee may inspect a dereference at the immediate child
+depth. The previous projection depth is restored after checking the child.
+In [refnested.sio](refnested.sio), the argument to `relay` is deeper and
+still requires ownership.
+
+A borrowed structure field or pattern binding with an affine or strict
+payload is a shared view. Passing that view to a consuming function reports
+E009. The owner retains the obligation. Compare [readenum.sio](readenum.sio)
+with [refenum.sio](refenum.sio). Coverage of borrowed Option and Result
+uses the underlying sum type. These checks do not model reference lifetimes
+or establish the absence of aliasing through raw pointers.
+
 ## Reproduction
 
 Run from the repository root with the compiler selected through the standard
@@ -113,8 +130,11 @@ Sounio accumulator and diagnostic priority. It does not establish that the
 compiler identifies every reachable path or constructs every slot correctly.
 
 The fourth table adds 108 combinations of three component modes and zero
-through three destinations. The last 169 rows test Result descriptor pairs
-near encoding boundaries, giving 2,069 rows per architecture. Lean proves
+through three destinations. Another 169 rows test Result descriptor pairs
+near encoding boundaries. The final 120 rows vary reference status, ownership
+mode, expression depth and projection depth including the unset sentinel.
+There are 2,189 rows per architecture. Lean characterizes the view decision
+and proves that any positive extra depth denies a borrowed move. Lean proves
 the sum mode is the least upper bound, descriptor round trips for all pairs
 of 20-bit natural numbers and the signed 64-bit size bound. The latter
 proofs concern the mathematical encoding. They do not verify the full
@@ -123,18 +143,19 @@ lowerer, machine code or memory representation.
 The gate also checks 120 temporary names and decimal projection indices.
 It compiles [projections.sio](projections.sio) with the actual AST declarations,
 parser split emitters, type tables, interner, layout lookup and transfer checks
-extracted from the source. Its 34 checks use constructed ASTs and tables.
+extracted from the source. Its 46 checks use constructed ASTs and tables.
 The two structure names are interned in the reverse of layout order to make
 a mistaken index substitution observable.
 
-The second command requires a rebuilt compiler. It executes 23 valid programs
-and requires the expected diagnostic (E039, E040, E268 or E280) and no
-executable for 34 negative programs. The consuming guard requires E039 and
+The second command requires a rebuilt compiler. It executes 28 valid programs
+and requires the expected diagnostic (E009, E038, E039, E040, E268 or E280) and no
+executable for 41 negative programs. The consuming guard requires E039 and
 may also leave a strict slot unconsumed (E040). The gate reports all cases.
 
-At eb7058dde5 the stock compiler passed 14 cases. It rejected ten valid
-programs, accepted 32 invalid programs and rejected [optionreuse.sio](optionreuse.sio)
-for the wrong reason (E040 instead of E039). The [break](break.sio) and
+At eb7058dde5 the stock compiler passed 18 cases. It rejected 11 valid
+programs and accepted 37 invalid programs. Three rejections had unexpected
+diagnostics. The optionreuse and refmiss cases had E040 instead of E039 and
+E280 respectively. The refoption case had E009 plus E040. The [break](break.sio) and
 [continue](continue.sio) cases printed serial 10 twice. Both the enum reuse
 and Option alias programs printed 4242. This is a baseline measurement.
-Acceptance of the revision requires all 57 cases on the rebuilt compiler.
+Acceptance of the revision requires all 69 cases on the rebuilt compiler.

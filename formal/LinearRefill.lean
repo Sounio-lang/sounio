@@ -220,7 +220,27 @@ def resultRows : IO Unit := do
       let pair := decodeResult packed
       IO.println s!"{packed} {pair.1} {pair.2}"
 
+def derefAction (borrowed : Bool) (mode depth : Nat) (projection : Int) : Nat :=
+  if borrowed && mode != 0 then (if projection = depth then 1 else 38) else 0
+
+theorem view_exact (b : Bool) (m d : Nat) (p : Int) :
+    derefAction b m d p = 1 ↔ b = true ∧ m ≠ 0 ∧ p = d := by
+  unfold derefAction
+  split <;> simp_all
+  all_goals grind
+
+theorem nested_move_denied (m d offset : Nat) (hm : m ≠ 0) (h : 0 < offset) :
+    derefAction true m (d + offset) d = 38 := by
+  simp [derefAction, hm]
+  omega
+
+def viewRow (i : Nat) : Nat :=
+  derefAction (decide (i ≥ 60)) (i / 20 % 3) (i / 5 % 4) ((i % 5 : Nat) - (1 : Int))
+
 end LinearRefill
+
+#print axioms LinearRefill.view_exact
+#print axioms LinearRefill.nested_move_denied
 
 #print axioms LinearRefill.slot_exact
 #print axioms LinearRefill.scan_exact
