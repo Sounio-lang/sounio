@@ -266,16 +266,48 @@ relay(cb, 7)
 
 The two destinations can have different identities. Each must satisfy
 the single-call contract. The AST walk collects all identifier results of
-nested `if`, `match` and single-expression blocks. The checker resolves
+nested `if`, `match` and blocks with local declarations. The checker resolves
 every name before binding the destination. IR lowering checks each
 target in its own lexical context. A branch that calls the callback twice
 invalidates the choice even if the program supplies a constant condition.
 For a callback with a linear capture, a missing guarantee gives E009.
 
-Match patterns are limited here to literal and wildcard patterns, because
-a pattern binding can hide an outer name. A block with declarations of
-its own also needs separate scope analysis. This rule concerns immutable
-initializers. It does not certify arbitrary function-valued expressions.
+[guardforward.sio](guardforward.sio) selects the destination using
+a pattern binding that shadows an outer function name.
+
+```sio
+let via = other
+let relay = match flag { via if via => other, _ => via }
+```
+
+The guard sees the boolean. In the second arm, `via` denotes the outer
+function again. IR lowering restores the local table at each arm boundary,
+so a failed guard cannot leave a stale register for the next arm. The
+[scalar regression](../../run-pass/match_guard_restores_shadow.sio)
+also checks the binding visible after the match.
+The [numeric audit](../../run-pass/f64_expression_class_audit.sio) checks
+integer and floating-point division when a binding, optional payload,
+record field or tuple element shadows a name of the opposite scalar class.
+The result classifier uses temporary locals for each arm before emitting IR.
+
+Within each arm, start at the result expression and follow local names
+backwards to their initializers. Resolve all uses of the same local
+together. A later shadowing declaration cannot change an earlier alias.
+An unrelated declaration does not affect the target set. The ordinary
+compiler still checks and executes the statements in source order.
+A mutable local or a name bound by the arm pattern has no forwarding
+proof. The walk checks nested tuples, enum payloads, record fields and
+or-patterns for such names. It conservatively treats a binding-shaped
+constant pattern as a possible binder. A new immutable declaration in
+the body can shadow the pattern and establish its own proof.
+
+[LinearForwardScope.lean](../../../formal/LinearForwardScope.lean)
+relates backwards substitution to extending an abstract environment in
+source order for arbitrary lists of immutable bindings. The alias gate
+checks 36 generated programs against that forward model and 12 further
+controls. The proof assumes the compiler extracted the right pattern
+names and result dependencies. It does not cover runtime register
+allocation or arbitrary function-valued payloads.
 
 [LinearCalleeChoice.lean](../../../formal/LinearCalleeChoice.lean)
 proves that every selected target of a certified nonempty list satisfies
@@ -580,7 +612,7 @@ forwarding and arity for arbitrary lists. The finite comparisons check the
 AST recognizer, both IR scans and the decision for a captured owner.
 
 Both language commands require a rebuilt compiler to validate the revision.
-Each executes 78 valid programs (native or AArch64 under QEMU)
+Each executes 79 valid programs (native or AArch64 under QEMU)
 and requires the expected diagnostic (E002, E003, E008, E009, E038, E039, E040, E047, E268 or E280) and no
 executable for 95 negative programs. The consuming guard requires E039 and
 may also leave a strict slot unconsumed (E040). The gate reports all cases.

@@ -186,6 +186,8 @@ sed -i '/let cb/a\    let result = relay(cb, 7)
 s/^    relay(cb, 7)$/    result + cb(1)/' "$client"
 test_client false E039
 choice 'match flag { hidden => forward }'
+choice_check true
+choice 'match twice { forward => forward }'
 choice_check false
 for expr in 'if trace_flag(flag) { forward } else { via }' \
             'match trace_flag(flag) { true => forward, false => via }';do
@@ -194,7 +196,7 @@ for expr in 'if trace_flag(flag) { forward } else { via }' \
         -e 's/choose(flag:bool, e:Evidence) -> i64 {/choose(flag:bool, e:Evidence) -> i64 with IO {/' "$client"
     test_client true 849820
 done
-[[ $passed == 21 && $rejected == 36 ]]
+[[ $passed == 22 && $rejected == 36 ]]
 echo "CALLEE_CHOICE_OK executed=$passed rejected=$rejected"
 
 # Exercise the real decision-register table past the inline storage limit.
@@ -225,3 +227,49 @@ SIO
 } >"$client"
 test_client true 4200
 echo 'DECISION_REGISTERS_OK entries=4200'
+
+# The checker substitutes aliases from the result backwards. Compute the
+# reference independently by introducing each binding in source order.
+lean4 -o "$tmp/LinearForwardScope.olean" formal/LinearForwardScope.lean | tee "$tmp/scope-audit"
+[[ $(grep -c "^'LinearForwardScope\." "$tmp/scope-audit") == 7 ]]
+if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/scope-audit";then exit 1;fi
+printf 'import LinearForwardScope\n#eval LinearForwardScope.rows\n' >"$tmp/scope.lean"
+lean4 "$tmp/scope.lean" >"$tmp/scope-rows"
+passed=0
+rejected=0
+names=(forward other twice hidden)
+while read -r binder original replacement second expected;do
+    choice "match twice { ${names[binder]} => { let saved = ${names[original]}\\n let forward = ${names[replacement]}\\n if flag { saved } else { ${names[second]} } } }"
+    choice_check "$expected"
+done <"$tmp/scope-rows"
+[[ $passed == 9 && $rejected == 27 ]]
+echo "FORWARD_SCOPE_ROWS_OK executed=$passed rejected=$rejected"
+choice 'match flag { decision => if decision { via } else { other } }'
+choice_check true
+choice 'match Some(flag) { Some(via) if via => other, _ => via }'
+choice_check true
+choice 'match (flag,true) { (decision,x) => if decision { via } else { forward } }'
+choice_check true
+choice 'match (twice,flag) { (forward,x) => forward }'
+choice_check false
+choice 'match Some(twice) { Some(forward) => { let saved = forward\n let forward = other\n saved }, None => other }'
+choice_check false
+choice 'if flag { let via = via\n via } else { forward }'
+choice_check true
+choice 'if flag { var slot = forward\n let saved = slot\n saved } else { other }'
+choice_check false
+choice 'match twice { forward => { let forward = other\n forward } }'
+choice_check true
+for field in 'decision' 'decision: flagAlias';do
+    name=${field##* }
+    choice "match packet { Selection { $field } => if $name { forward } else { other } }"
+    sed -i '1i struct Selection { decision:bool }
+        /let via = other/a\    let packet = Selection { decision:flag }' "$client"
+    choice_check true
+done
+cp tests/compiler/linear_refill/guardforward.sio "$client"
+choice_check true
+cp tests/run-pass/match_guard_restores_shadow.sio "$client"
+test_client true 4984
+[[ $passed == 18 && $rejected == 30 ]]
+echo "FORWARD_SCOPE_OK executed=$passed rejected=$rejected"
