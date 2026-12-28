@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+source scripts/lib/gate_assert.sh
+gate_name const_history
 source scripts/lib/resolve_souc.sh
 sounio_require_souc
 tmp=$(mktemp -d)
@@ -14,7 +16,9 @@ case ${1:---native} in
 esac
 lean4() { "${LEAN_BIN:-lean}" -DwarningAsError=true "$@"; }
 lean4 -o "$tmp/ConstHistory.olean" formal/ConstHistory.lean | tee "$tmp/axioms"
-[[ $(grep -c "^'ConstHistory\." "$tmp/axioms") == 12 ]]
+require_nonempty_file "$tmp/axioms" "empty Lean report for ConstHistory"
+reports=$(count_matches "^'ConstHistory\." "$tmp/axioms")
+[[ $reports -eq 12 ]] || gate_fail "expected 12 ConstHistory axiom reports, got $reports"
 if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/axioms";then exit 1;fi
 printf 'import ConstHistory\n#eval ConstHistory.rows\n' >"$tmp/rows.lean"
 lean4 "$tmp/rows.lean" >"$tmp/rows"
@@ -236,7 +240,9 @@ SIO
 } >"$src"
 check 42
 lean4 -o "$tmp/MutableFacts.olean" formal/MutableFacts.lean | tee "$tmp/axioms"
-[[ $(grep -c "^'MutableFacts\." "$tmp/axioms") == 13 ]]
+require_nonempty_file "$tmp/axioms" "empty Lean report for MutableFacts"
+reports=$(count_matches "^'MutableFacts\." "$tmp/axioms")
+[[ $reports -eq 13 ]] || gate_fail "expected 13 MutableFacts axiom reports, got $reports"
 if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/axioms";then exit 1;fi
 printf 'import MutableFacts\n#eval MutableFacts.rows\n' >"$tmp/update.lean"
 lean4 "$tmp/update.lean" >"$tmp/updates"
@@ -337,7 +343,9 @@ mutation 5 'var other:i64 = 6 var r = &!den
 echo MUTABLE_CHAINS_OK
 echo MUTABLE_FACTS_OK
 lean4 -o "$tmp/PossibleTargets.olean" formal/PossibleTargets.lean | tee "$tmp/axioms"
-[[ $(grep -c "^'PossibleTargets\." "$tmp/axioms") == 10 ]]
+require_nonempty_file "$tmp/axioms" "empty Lean report for PossibleTargets"
+reports=$(count_matches "^'PossibleTargets\." "$tmp/axioms")
+[[ $reports -eq 10 ]] || gate_fail "expected 10 PossibleTargets axiom reports, got $reports"
 if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/axioms";then exit 1;fi
 printf 'import PossibleTargets\n#eval PossibleTargets.rows\n' >"$tmp/alternatives.lean"
 lean4 "$tmp/alternatives.lean" >"$tmp/alternatives"
@@ -491,7 +499,9 @@ alternative 'var rr = &!r
     12 / ***rrr' E056
 echo POSSIBLE_TARGETS_OK
 lean4 -o "$tmp/LoopFacts.olean" formal/LoopFacts.lean | tee "$tmp/axioms"
-[[ $(grep -c "^'LoopFacts\." "$tmp/axioms") == 6 ]]
+require_nonempty_file "$tmp/axioms" "empty Lean report for LoopFacts"
+reports=$(count_matches "^'LoopFacts\." "$tmp/axioms")
+[[ $reports -eq 6 ]] || gate_fail "expected 6 LoopFacts axiom reports, got $reports"
 if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/axioms";then exit 1;fi
 printf 'import LoopFacts\n#eval LoopFacts.rows\n' >"$tmp/loop.lean"
 lean4 "$tmp/loop.lean" >"$tmp/loop"
