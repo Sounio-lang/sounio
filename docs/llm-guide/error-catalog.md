@@ -221,6 +221,33 @@ library struct field does not automatically acquire the builtin `Knowledge`
 gate because its field has the same name. Absence of a diagnostic also does
 not prove that epistemic meaning survived lowering.
 
+### E361: fusion after selection (Madaros)
+
+In the [refusal example](../../tests/compile-fail/adr040_e361_post_selection_unconditioned_fusion.sio),
+`fx` and `fy` share an error source. Choosing `fx` only above a threshold
+can shift the mean error as well as the covariance. Leaving the branch
+does not make `fuse_seq(chosen, fy)` unconditional again.
+The [checker](../../self-hosted/check/check.sio) tracks selection on the
+operands in `epi40_check_fusion_operand_inplace`.
+
+From the repository root with bundled Linux x86-64 Madaros, expect the
+first command to **fail** with `error[E361]` (post-selection unconditioned
+fusion, exit 1). Run the second separately; it should print
+`ADR040_NATIVE_EPISTEMIC_PASS` and exit 0.
+
+```bash
+./bin/souc check tests/compile-fail/adr040_e361_post_selection_unconditioned_fusion.sio
+```
+
+```bash
+./bin/souc run tests/run-pass/adr040_native_selective_anytime_rung3.sio
+```
+
+The [passing controls](../../tests/run-pass/adr040_native_selective_anytime_rung3.sio)
+use independent follow-up measurements or, for a supported threshold model,
+`selective_fuse_polyhedral`. Source labels alone cannot make real measurements
+independent. See the [migration guidance](../RELEASE_POLICY.md#epistemic-refusals).
+
 ## Precision, algebra, unsupported operations, and resources
 
 A refusal can protect against silent corruption. Treat these as operation-specific
