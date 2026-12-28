@@ -29971,7 +29971,22 @@ fn checker_check_call_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with M
         Some(f) => {
             if (*f).kind == ExprKind::ExprIdent {
                 let op = evidence_op((*f).name)
-                if op != 0 { return checker_evidence_call(c,&e,op) }
+                if op != 0 {
+                    // Bare evidence calls must resolve to the intrinsic on both
+                    // sides of lowering. A local or a declaration is ambiguous.
+                    if type_env_has_binding(&(*c).env,(*f).name) || checker_fn_sigs_find_inplace(c,(*f).name) >= 0 {
+                        checker_report_error_at_inplace(c,e.span,466,0,0,0)
+                        return ty_error()
+                    }
+                    match call_expr_type_args(e) {
+                        Some(_) => {
+                            checker_report_error_at_inplace(c,e.span,466,0,0,0)
+                            return ty_error()
+                        }
+                        None => {}
+                    }
+                    return checker_evidence_call(c,&e,op)
+                }
             }
         }
         None => {}
@@ -31522,11 +31537,43 @@ fn raw_report_site(code: i64, span: Span) with IO, Mut, Panic, Div, Alloc {
 
 // *mut ExprCast — transcription of check_cast_expr: operand via the spine, target type via
 // the *mut type-lowering, epistemic + unit-dimension checks in place.
+// The native representation is private. Even a cast to a container
+// must not turn an integer into a packet or expose a packet address.
+fn checker_evidence_members(xs: Option<Box<TypeEntryList>>) -> bool with Mut, Panic, Div, Alloc {
+    var cur = xs
+    while true {
+        match cur {
+            Some(item) => {
+                if checker_evidence_representation(&(*item).head) { return true }
+                cur = (*item).tail
+            }
+            None => break
+        }
+    }
+    false
+}
+
+fn checker_evidence_representation(t: &TypeEntry) -> bool with Mut, Panic, Div, Alloc {
+    let k = (*t).kind
+    if k == TypeKind::TyFiniteWitness || k == TypeKind::TyEvidencePayload ||
+       k == TypeKind::TyEvidenceAttempt || k == TypeKind::TyEvidenceFailure ||
+       k == TypeKind::TyDomainFailure || k == TypeKind::TyPremiseFailure { return true }
+    match (*t).inner {
+        Some(inner) => { if checker_evidence_representation(&(*inner)) { return true } }
+        None => {}
+    }
+    checker_evidence_members((*t).tuple_elems) || checker_evidence_members((*t).type_args)
+}
+
 fn checker_check_cast_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
     let src_ty = checker_check_opt_expr_inplace(c, e.left)
     match e.cast_type {
         Some(ty) => {
             let target_ty = checker_lower_type_expr_mut(c, *ty)
+            if checker_evidence_representation(&src_ty) || checker_evidence_representation(&target_ty) {
+                checker_report_error_at_inplace(c,e.span,466,0,0,0)
+                return ty_error()
+            }
             if raw_report_enabled() {
                 let raw_form = raw_cast_form(src_ty, target_ty, raw_cast_operand_is_zero(e))
                 if raw_form > 0 && !has_effect_id((*c).current_effects, (*c).current_effect_count, 31) {
@@ -52519,6 +52566,10 @@ impl Checker {
                 let ty_pair = c.lower_type_expr(*ty)
                 c = ty_pair.0
                 let target_ty = ty_pair.1
+                if checker_evidence_representation(&src_ty) || checker_evidence_representation(&target_ty) {
+                    c = c.report_error_at(e.span,466,0,0,0)
+                    return (c,ty_error())
+                }
                 if raw_report_enabled() {
                     let raw_form = raw_cast_form(src_ty, target_ty, raw_cast_operand_is_zero(e))
                     if raw_form > 0 && !has_effect_id(c.current_effects, c.current_effect_count, 31) {
