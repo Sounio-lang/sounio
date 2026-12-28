@@ -326,7 +326,57 @@ def forwardRow (i : Nat) : Nat :=
   if forwards (decide (flags % 2 = 0)) (decide (flags / 2 % 2 = 0))
       (decide (flags / 16 % 2 = 0)) p a then 1 else 0
 
+structure Observation where
+  present : Bool
+  same : Bool
+  consumed : Bool
+  affine : Bool
+  state : Nat
+  exclusive : Bool
+
+def validRead (o : Observation) : Prop :=
+  o.present = true ∧ o.same = true ∧ o.consumed = false ∧
+  o.state ≠ 2 ∧ (o.exclusive = true → o.state = 0)
+
+def readCode (o : Observation) : Nat :=
+  if !o.present || !o.same || o.consumed then (if o.affine then 268 else 39)
+  else if o.exclusive && o.state != 0 then 38
+  else if o.state = 2 then 37
+  else 0
+
+theorem read_exact (o : Observation) : readCode o = 0 ↔ validRead o := by
+  unfold readCode validRead
+  grind
+
+def validateReads : List Observation → Nat
+  | [] => 0
+  | h :: t => if readCode h = 0 then validateReads t else readCode h
+
+theorem reads_exact (xs : List Observation) :
+    validateReads xs = 0 ↔ ∀ x ∈ xs, validRead x := by
+  induction xs with
+  | nil => simp [validateReads]
+  | cons h t ih =>
+    by_cases ok : readCode h = 0
+    · simp [validateReads, ok, ih, (read_exact h).mp ok]
+    · simp [validateReads, ok, mt (read_exact h).mpr ok]
+
+theorem refill_invalidates (o : Observation) (epoch replacements : Nat) (pos : 0 < replacements) :
+    readCode { o with present := true, consumed := false, same := decide (epoch = epoch + replacements) } ≠ 0 := by
+  intro h
+  have eq := ((read_exact _).mp h).2.1
+  simp at eq
+  omega
+
+def readRow (i : Nat) : Nat :=
+  readCode ⟨decide (i % 2 = 1), decide (i / 2 % 2 = 1), decide (i / 4 % 2 = 1),
+    decide (i / 8 % 2 = 1), i / 16 % 3, decide (i ≥ 48)⟩
+
 end LinearRefill
+
+#print axioms LinearRefill.read_exact
+#print axioms LinearRefill.reads_exact
+#print axioms LinearRefill.refill_invalidates
 
 #print axioms LinearRefill.forward_exact
 #print axioms LinearRefill.forward_arity

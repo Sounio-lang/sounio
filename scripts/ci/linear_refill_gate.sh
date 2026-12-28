@@ -11,7 +11,7 @@ case ${1:-} in
 --kernel)
     (cd formal
      "${LEAN_BIN:-lean}" -DwarningAsError=true -o "$tmp/LinearRefill.olean" LinearRefill.lean | tee "$tmp/audit"
-     [[ $(grep -c "^'LinearRefill\." "$tmp/audit") == 24 ]]
+     [[ $(grep -c "^'LinearRefill\." "$tmp/audit") == 27 ]]
      if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/audit"; then exit 1; fi
      echo 'import LinearRefill' >"$tmp/table.lean"
      echo '#eval (List.range 256).forM fun i => IO.println (LinearRefill.row i)' >>"$tmp/table.lean"
@@ -22,13 +22,14 @@ case ${1:-} in
      echo '#eval (List.range 120).forM fun i => IO.println (LinearRefill.viewRow i)' >>"$tmp/table.lean"
      echo '#eval (List.range 60).forM fun i => IO.println (LinearRefill.tupleRow i)' >>"$tmp/table.lean"
      echo '#eval (List.range 72).forM fun i => IO.println (LinearRefill.receiverRow i)' >>"$tmp/table.lean"
+     echo '#eval (List.range 96).forM fun i => IO.println (LinearRefill.readRow i)' >>"$tmp/table.lean"
      "${LEAN_BIN:-lean}" "$tmp/table.lean" >"$tmp/table"
      echo 'import LinearRefill' >"$tmp/forwards.lean"
      echo '#eval (List.range 288).forM fun i => IO.println (LinearRefill.forwardRow i)' >>"$tmp/forwards.lean"
      "${LEAN_BIN:-lean}" "$tmp/forwards.lean" >"$tmp/expected"
      [[ $(wc -l <"$tmp/expected") == 288 ]]
      echo 'projections ok' >>"$tmp/expected")
-    [[ $(wc -l <"$tmp/table") == 2321 ]]
+    [[ $(wc -l <"$tmp/table") == 2417 ]]
     # Compile the borrow module and the parser/checker name helpers verbatim.
     {
         sed -n '/^pub struct Name {/,/^}/p; /^pub fn name_eq_lit(/,/^}/p; /^pub fn name_eq(/,/^}/p; /^pub fn empty_name(/,/^}/p; /^pub fn make_name(/,/^}/p; /^pub fn ast_tuple_index(/,/^}/p' self-hosted/parser/ast.sio
@@ -230,12 +231,20 @@ case ${1:-} in
     done
     accept "$dir/forward.sio" 49
     for kind in twice lostcb forwardtwice forwardlittwice forwardreplace; do
-        reject "$dir/$kind.sio" E009 E009 "a closure that owns a linear capture"
+        reject "$dir/$kind.sio" E009 E009 "a closure with linear captures"
     done
     reject "$dir/fnargreuse.sio" E039
     reject "$dir/forwardreuse.sio" E039
+    accept "$dir/cbread.sio" 4242
+    accept "$dir/cbrepeat.sio" 424242
+    accept "$dir/cbfresh.sio" 421717
+    accept "$dir/cbunrelated.sio" 174242
+    for kind in cbafter cbrefill cbargs cbmethod cbpair cbforward; do
+        reject "$dir/$kind.sio" E039
+    done
+    reject "$dir/cbaffine.sio" E268
     echo "linear refill cases=$cases failures=$failures target=$arch positive=$positives negative=$negatives"
-    [[ $cases == 105 && $positives == 44 && $negatives == 61 && $failures == 0 ]]
+    [[ $cases == 116 && $positives == 48 && $negatives == 68 && $failures == 0 ]]
     echo LINEAR_REFILL_LANGUAGE_OK
     ;;
 *) exit 2 ;;

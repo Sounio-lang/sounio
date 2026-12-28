@@ -164,9 +164,32 @@ IR fallback for already lowered multi-parameter functions remains available.
 
 This rule is conservative. It does not infer a once-only contract for
 transformed, labelled or reordered arguments, conditional calls, or arbitrary
-escaping closure environments. It also does not track the lifetime of an
-owner merely observed by a closure. These are separate obligations. The
-name comparison alone does not establish cross-module declaration identity.
+escaping closure environments. An indirect callee cannot borrow the
+forwarding proof of a previous function held in a mutable variable.
+The name comparison alone does not establish cross-module declaration identity.
+
+## Observations captured by a closure
+
+A temporary loan inside a closure body can end before the closure is called.
+For linear and affine bindings, successful shared and exclusive loans advance
+separate counters. The difference across the body identifies which outer
+bindings it observed. Consumed captures remain governed by the move rule.
+Each observed binding contributes a slot, its generation and the required
+access mode to the closure signature.
+
+Calling the closure checks all these dependencies after evaluating arguments.
+A successful call also records observations for an enclosing closure. The
+same validation runs after the last argument to a proven direct forward.
+An incompatible active loan reports E037 or E038. A moved owner reports
+E039 (E268 for affine ownership). Replacement advances the generation, as
+does reusing a slot after scope exit. A closure defined before replacement
+cannot read the replacement. Compare [cbrefill.sio](cbrefill.sio) and
+[cbfresh.sio](cbfresh.sio). Repeated reads are legal before transfer, as
+[cbrepeat.sio](cbrepeat.sio) demonstrates.
+
+The metadata applies to resolved closure signatures and tracked lexical
+slots. It is not a general analysis of escaped references, control-flow
+joins of different functions, or captures carried across loop iterations.
 
 ## Reproduction
 
@@ -203,12 +226,15 @@ immediately before and after the decimal digits. Lean proves that the
 pre-multiplication check accepts precisely the representable steps for
 natural prefixes and decimal digits. It also proves that the recursive
 projection model applies the view only to the indexed element, returning
-none outside the list. The last 72 rows cover all combinations of three
+none outside the list. Another 72 rows cover all combinations of three
 ownership modes, four declarations, three reference states and two receiver
 shapes. The Lean model characterizes exactly when dispatch moves a named
 owner, rejects a shared-to-exclusive upgrade and rejects discarding a
-strict temporary through a borrowing method. There are 2,321 rows per
-architecture. Lean characterizes the view decision
+strict temporary through a borrowing method. The final 96 rows compare observation checks across
+presence, generation agreement, consumption, affinity, active loan and
+requested access. Lean proves acceptance exactly when all observations
+are valid, and invalidation after any positive number of replacements
+in the natural-number model. There are 2,417 rows per architecture. Lean characterizes the view decision
 and proves that any positive extra depth denies a borrowed move. Lean proves
 the sum mode is the least upper bound, descriptor round trips for all pairs
 of 20-bit natural numbers and the signed 64-bit size bound. The latter
@@ -218,7 +244,7 @@ lowerer, machine code or memory representation.
 The gate also checks 120 temporary names and decimal projection indices.
 It compiles [projections.sio](projections.sio) with the actual AST declarations,
 parser split emitters, type tables, interner, layout lookup and transfer checks
-extracted from the source. Its 96 numbered checks use constructed ASTs and tables.
+extracted from the source. Its 131 numbered checks use constructed ASTs and tables.
 An existing slot with a prior type error must not create a spurious E047.
 The checks exercise the actual signature table across a 512-entry chunk
 boundary, lookup by template origin, successful and conflicting loans, and
@@ -232,17 +258,17 @@ forwarding and arity for arbitrary lists. The finite comparisons check the
 AST recognizer, both IR scans and the decision for a captured owner.
 
 Both language commands require a rebuilt compiler to validate the revision.
-Each executes 44 valid programs (native or AArch64 under QEMU)
+Each executes 48 valid programs (native or AArch64 under QEMU)
 and requires the expected diagnostic (E003, E009, E038, E039, E040, E047, E268 or E280) and no
-executable for 61 negative programs. The consuming guard requires E039 and
+executable for 68 negative programs. The consuming guard requires E039 and
 may also leave a strict slot unconsumed (E040). The gate reports all cases.
 
 At eb7058dde5 the stock compiler produced the following baseline.
 
 | Target | Passed | Valid rejected | Invalid accepted | Wrong rejection |
 | --- | ---: | ---: | ---: | ---: |
-| x86-64 | 32 | 16 | 49 | 8 |
-| AArch64 via QEMU | 31 | 17 | 48 | 9 |
+| x86-64 | 36 | 16 | 56 | 8 |
+| AArch64 via QEMU | 35 | 17 | 55 | 9 |
 
 The two differing outcomes are inline closures. Native execution of
 [forwardlit.sio](forwardlit.sio) printed 42. Native execution of
@@ -251,5 +277,7 @@ lowering rejected both without the expected ownership decision. Both
 targets rejected [once.sio](once.sio) and [forwardreturn.sio](forwardreturn.sio)
 at lowering. Both accepted the second consumption through a method and
 printed 042 for the invalid tuple index. The loop break and continue cases
-both printed serial 10 twice. Acceptance requires all 105 cases per target
+both printed serial 10 twice. Both accepted all seven invalid observation cases.
+[cbargs.sio](cbargs.sio) and [cbforward.sio](cbforward.sio) printed 84
+on x86-64. Acceptance requires all 116 cases per target
 on the rebuilt compiler.

@@ -1445,6 +1445,7 @@ fn setup_intrinsics(tbl: *mut FnSigTable) with Mut, Panic, Div, Alloc {
         self_type_entry: ty_unit(),
         receiver_mode: 0,
         forwards_once: false,
+        observed_owners: None,
         effects: [0; 8],
         effect_count: 0,
         is_kernel: false,
@@ -1519,6 +1520,7 @@ fn setup_intrinsics(tbl: *mut FnSigTable) with Mut, Panic, Div, Alloc {
         self_type_entry: ty_unit(),
         receiver_mode: 0,
         forwards_once: false,
+        observed_owners: None,
         effects: [0; 8],
         effect_count: 0,
         is_kernel: false,
@@ -1564,6 +1566,7 @@ fn setup_intrinsics(tbl: *mut FnSigTable) with Mut, Panic, Div, Alloc {
         self_type_entry: ty_unit(),
         receiver_mode: 0,
         forwards_once: false,
+        observed_owners: None,
         effects: [0; 8],
         effect_count: 0,
         is_kernel: false,
@@ -1618,6 +1621,7 @@ fn setup_intrinsics(tbl: *mut FnSigTable) with Mut, Panic, Div, Alloc {
         self_type_entry: ty_unit(),
         receiver_mode: 0,
         forwards_once: false,
+        observed_owners: None,
         effects: [0; 8],
         effect_count: 0,
         is_kernel: false,
@@ -1660,6 +1664,7 @@ fn setup_intrinsics(tbl: *mut FnSigTable) with Mut, Panic, Div, Alloc {
         self_type_entry: ty_unit(),
         receiver_mode: 0,
         forwards_once: false,
+        observed_owners: None,
         effects: [0; 8],
         effect_count: 0,
         is_kernel: false,
@@ -1708,6 +1713,7 @@ fn setup_intrinsics(tbl: *mut FnSigTable) with Mut, Panic, Div, Alloc {
         self_type_entry: ty_unit(),
         receiver_mode: 0,
         forwards_once: false,
+        observed_owners: None,
         effects: [0; 8],
         effect_count: 0,
         is_kernel: false,
@@ -1744,6 +1750,7 @@ fn setup_intrinsics(tbl: *mut FnSigTable) with Mut, Panic, Div, Alloc {
         self_type_entry: ty_unit(),
         receiver_mode: 0,
         forwards_once: false,
+        observed_owners: None,
         effects: [0; 8],
         effect_count: 0,
         is_kernel: false,
@@ -4268,6 +4275,7 @@ fn checker_lower_fn_type_expr_mut(c: *mut Checker, te: TypeExpr) -> TypeEntry wi
         self_type_entry: ty_unit(),
         receiver_mode: 0,
         forwards_once: false,
+        observed_owners: None,
         effects: eff_pair.effects,
         effect_count: eff_pair.count,
         is_kernel: false,
@@ -6715,6 +6723,7 @@ fn checker_collect_fn_def_inplace(c: *mut Checker, opt: Option<Box<FnDef> >, vis
                 self_type_entry: ty_unit(),
                 receiver_mode: 0,
                 forwards_once: ast_forwards_callback_once((*fd).params, (*fd).body.stmts),
+                observed_owners: None,
                 effects: kernel_effects,
                 effect_count: kernel_effect_count,
                 is_kernel: is_kernel_fn,
@@ -9918,6 +9927,7 @@ fn checker_collect_impl_method_inplace(c: *mut Checker, item: Item, type_name: N
                 self_type_entry: (*c).current_impl_type,
                 receiver_mode: checker_declared_receiver((*fd).params),
                 forwards_once: false,
+                observed_owners: None,
                 effects: fn_effects,
                 effect_count: fn_effect_count,
                 is_kernel: false,
@@ -17073,6 +17083,7 @@ fn checker_check_closure_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry wit
     (*c).current_effects = [0; 8]
     (*c).current_effect_count = 0
 
+    let read_start = borrow_read_snapshot(&(*c).borrows)
     let outer_borrow_count = (*c).borrows.count
     type_env_push_scope_mut(&!(*c).env)
     borrow_push_scope_mut(&!(*c).borrows)
@@ -17123,6 +17134,7 @@ fn checker_check_closure_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry wit
 
     // An outer linear binding is captured exactly when checking the closure body
     // transfers it from owned to consumed. Closure parameters start after this range.
+    let observed_owners = borrow_read_dependencies(&(*c).borrows, &read_start)
     var capture_linear = false
     var capture_linear_count: i64 = 0
     var capture_i: i64 = 0
@@ -17184,6 +17196,7 @@ fn checker_check_closure_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry wit
         self_type_entry: ty_unit(),
         receiver_mode: 0,
         forwards_once: false,
+        observed_owners: observed_owners,
         effects: inferred_effects,
         effect_count: inferred_effect_count,
         is_kernel: false,
@@ -17812,7 +17825,9 @@ fn checker_check_one_call_arg_inplace(c: *mut Checker, arg_expr: Expr, param_inf
 fn checker_callback_loses_owner(sigs: *mut FnSigTable, actual: TypeEntry, index: i64, forwards_once: bool) -> bool with Mut, Panic, Div {
     if actual.kind != TypeKind::TyFn || actual.fn_sig_id < 0 { return false }
     if index == 0 && forwards_once { return false }
-    fn_sig_table_get(sigs, actual.fn_sig_id).is_linear_closure
+    let sig = fn_sig_table_get(sigs, actual.fn_sig_id)
+    if sig.is_linear_closure { return true }
+    match sig.observed_owners { Some(_) => true, None => false }
 }
 
 // *mut transcription of check_call_args_inner (16907): the arg is checked via the spine;
@@ -17831,6 +17846,7 @@ fn checker_check_call_args_inplace(c: *mut Checker, args: ExprListHandle, params
 
 fn checker_check_args_contract_inplace(c: *mut Checker, args: ExprListHandle, params: FnParamListHandle, expected_count: i64, call_span: Span, ns_watch_idx: i64, forwards_once: bool) with Mut, Panic, Div, Alloc, IO {
     var current = args
+    var forwarded_id: i64 = -1
     var idx: i64 = 0
     while current.ptr != 0 as *mut ExprList {
         let param_info = fn_param_list_handle_get(params, idx)
@@ -17930,13 +17946,19 @@ fn checker_check_args_contract_inplace(c: *mut Checker, args: ExprListHandle, pa
         if has_param_info && primitive_exact && (arg_ty.kind == TypeKind::TyF64 || arg_ty.kind == TypeKind::TyI64) {
             checker_check_call_arg_unit_boundary_inplace(c, arg_expr, arg_ty, param_info.ty, call_span)
         }
+        if forwards_once && idx == 0 && arg_ty.kind == TypeKind::TyFn { forwarded_id = arg_ty.fn_sig_id }
         if has_param_info && checker_callback_loses_owner((*c).fn_sigs, arg_ty, idx, forwards_once) {
             checker_report_mismatch_inplace(c, call_span, 9, param_info.ty, arg_ty)
-            print("   = note: a closure that owns a linear capture requires a single direct forward of its arguments\n")
+            print("   = note: a closure with linear captures requires a single direct forward of its arguments\n")
         }
         checker_check_call_arg_post_inplace(c, call_span, arg_expr, arg_ty, param_info.ty, has_param_info, primitive_exact, implicit_borrow)
         current = expr_list_handle_next(current)
         idx = idx + 1
+    }
+    if forwarded_id >= 0 {
+        let callback = fn_sig_table_get((*c).fn_sigs, forwarded_id)
+        let code = borrow_validate_reads(&!(*c).borrows, callback.observed_owners)
+        checker_report_transfer(c, call_span, code)
     }
     if expected_count >= 0 && idx != expected_count {
         checker_report_error_at_inplace(c, call_span, 10, 0, 0, 0)
@@ -21120,7 +21142,9 @@ fn checker_check_call_indirect_with_ctx_inplace(c: *mut Checker, e: Expr, callee
         // the real callee). Only the DIRECT named-call path (direct_sig_id above)
         // may project; here we watch nothing so the result defaults to top.
         let ns_watch = 0 - 1
-        checker_check_args_contract_inplace(c, expr_list_handle(e.args), fn_param_list_handle(effective_params), sig.param_count, e.span, ns_watch, sig.forwards_once)
+        checker_check_args_contract_inplace(c, expr_list_handle(e.args), fn_param_list_handle(effective_params), sig.param_count, e.span, ns_watch, false)
+        let read_code = borrow_validate_reads(&!(*c).borrows, sig.observed_owners)
+        checker_report_transfer(c, e.span, read_code)
         checker_check_callee_effects_named_inplace(c, e.span, sig.effects, sig.effect_count, sig.name)
         checker_release_call_arg_borrows_inplace(c, e.args, effective_params)
         if refused_unimplemented {
@@ -32209,14 +32233,8 @@ fn checker_check_assign_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with
     let val_ty = checker_check_opt_expr_inplace(c, s.expr)
     CHECK_EXPECTED_MONO_ENUM_IDX = saved_assign_ctx
     if owned_slot >= 0 {
-        var previous = (*c).borrows.entries[owned_slot as usize]
-        if previous.state != 0 || checker_place_borrow_conflict_inplace(c, previous.name, true, owned_slot) {
-            checker_report_error_at_inplace(c, s.span, 38, 0, 0, 0)
-        } else if !previous.consumed && !previous.is_affine {
-            checker_report_unconsumed_count_inplace(c, 1)
-        }
-        previous.consumed = false
-        (*c).borrows.entries[owned_slot as usize] = previous
+        let refill_code = borrow_refill(&!(*c).borrows, owned_slot)
+        checker_report_transfer(c, s.span, refill_code)
     }
     if s.assign_op != AssignOp::AssignEq {
         if !is_error_or_unknown(target_ty) && !is_error_or_unknown(val_ty) {
@@ -42235,6 +42253,7 @@ impl Checker {
             self_type_entry: ty_unit(),
             receiver_mode: 0,
             forwards_once: false,
+            observed_owners: None,
             effects: effects,
             effect_count: effect_count,
             is_kernel: false,
@@ -44435,6 +44454,7 @@ impl Checker {
                     self_type_entry: ty_unit(),
                     receiver_mode: 0,
                     forwards_once: ast_forwards_callback_once((*fd).params, (*fd).body.stmts),
+                    observed_owners: None,
                     effects: kernel_effects,
                     effect_count: kernel_effect_count,
                     is_kernel: is_kernel_fn,
@@ -45522,6 +45542,7 @@ impl Checker {
                     self_type_entry: c.current_impl_type,
                     receiver_mode: checker_declared_receiver((*fd).params),
                     forwards_once: false,
+                    observed_owners: None,
                     effects: fn_effects,
                     effect_count: fn_effect_count,
                     is_kernel: false,
@@ -46221,12 +46242,26 @@ impl Checker {
 
     fn check_assign_stmt(self, s: Stmt) -> (Checker, TypeEntry) with Mut, Panic, Div, Alloc, IO {
         var c = self
+        var owned_slot: i64 = -1
+        if s.assign_op == AssignOp::AssignEq {
+            let target_name = checker_direct_receiver(s.target)
+            if target_name.len > 0 {
+                let slot = borrow_find_idx(&c.borrows, target_name)
+                if slot >= 0 && c.borrows.entries[slot as usize].is_linear { owned_slot = slot }
+            }
+        }
+        if owned_slot >= 0 { c.suppress_linear_consume_depth = c.suppress_linear_consume_depth + 1 }
         let target_pair = c.check_opt_expr(s.target)
         c = target_pair.0
+        if owned_slot >= 0 { c.suppress_linear_consume_depth = c.suppress_linear_consume_depth - 1 }
         let target_ty = target_pair.1
         let val_pair = c.check_opt_expr(s.expr)
         c = val_pair.0
         let val_ty = val_pair.1
+        if owned_slot >= 0 {
+            let refill_code = borrow_refill(&!c.borrows, owned_slot)
+            c = c.report_transfer(s.span, refill_code)
+        }
         // Compound assignments (PlusEq MinusEq etc.) require numeric operands
         if s.assign_op != AssignOp::AssignEq {
             if !is_error_or_unknown(target_ty) && !is_error_or_unknown(val_ty) {
@@ -48055,7 +48090,23 @@ impl Checker {
                 None => {}
             }
             ns_call_args_push()
-            c = c.check_call_args_inner(e.args, effective_params, 0, sig.param_count, e.span, sig.forwards_once)
+            let callee_name = checker_direct_receiver(e.left)
+            var direct_forward = false
+            if sig.forwards_once && name_eq(callee_name, sig.name) {
+                direct_forward = true
+                var scan = c.env.count - 1
+                while scan >= 0 {
+                    let binding = type_env_get_binding(&c.env, scan)
+                    if name_eq(binding.name, callee_name) {
+                        if binding.scope_depth > 0 { direct_forward = false }
+                        break
+                    }
+                    scan = scan - 1
+                }
+            }
+            c = c.check_call_args_inner(e.args, effective_params, 0, sig.param_count, e.span, direct_forward)
+            let read_code = borrow_validate_reads(&!c.borrows, sig.observed_owners)
+            c = c.report_transfer(e.span, read_code)
             // E230 call-site obligations are discharged by the canonical
             // in-place checker above. The compatibility by-value spine must
             // not cast its managed Checker value to *mut Checker: that raw
@@ -50601,7 +50652,7 @@ impl Checker {
                 let has_param_info = !name_is_empty(param_info.name) || param_info.ty.kind != TypeKind::TyError
                 if has_param_info && checker_callback_loses_owner(c.fn_sigs, arg_ty, idx, forwards_once) {
                     c = c.report_error_at(call_span, 9, 0, 0, 0)
-                    print("   = note: a closure that owns a linear capture requires a single direct forward of its arguments\n")
+                    print("   = note: a closure with linear captures requires a single direct forward of its arguments\n")
                 }
                 // SIO-428: a decimal band literal to a signed parameter is the
                 // silent wrap; refuse with the targeted diagnostic (mirrors the
@@ -50639,7 +50690,13 @@ impl Checker {
                         }
                     }
                 }
-                c.check_call_args_inner((*arg_list).tail, params, idx + 1, expected_count, call_span, forwards_once)
+                var checked = c.check_call_args_inner((*arg_list).tail, params, idx + 1, expected_count, call_span, forwards_once)
+                if forwards_once && idx == 0 && arg_ty.kind == TypeKind::TyFn && arg_ty.fn_sig_id >= 0 {
+                    let callback = fn_sig_table_get(checked.fn_sigs, arg_ty.fn_sig_id)
+                    let code = borrow_validate_reads(&!checked.borrows, callback.observed_owners)
+                    checked = checked.report_transfer(call_span, code)
+                }
+                checked
             }
             None => {
                 // Check arity: idx should equal expected_count
@@ -51833,6 +51890,7 @@ impl Checker {
         c.current_effect_count = 0
 
         // Push scope for parameters
+        let read_start = borrow_read_snapshot(&c.borrows)
         let outer_borrow_count = c.borrows.count
         type_env_push_scope_mut(&!c.env)
         c.borrows = c.borrows.push_scope()
@@ -51879,6 +51937,7 @@ impl Checker {
 
         // An outer linear binding is captured exactly when checking the closure body
         // transfers it from owned to consumed. Closure parameters start after this range.
+        let observed_owners = borrow_read_dependencies(&c.borrows, &read_start)
         var capture_linear = false
         var capture_linear_count: i64 = 0
         var capture_i: i64 = 0
@@ -51945,6 +52004,7 @@ impl Checker {
             self_type_entry: ty_unit(),
             receiver_mode: 0,
             forwards_once: false,
+            observed_owners: observed_owners,
             effects: inferred_effects,
             effect_count: inferred_effect_count,
             is_kernel: false,

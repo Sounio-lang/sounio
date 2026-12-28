@@ -21,7 +21,19 @@ pub const MAX_BRANCH_LEVELS: i64 = 16
 pub const MAX_BRANCH_SNAP: i64 = 32
 const BRANCH_SNAP_PLANE: i64 = 4096   // 128 entries * MAX_BRANCH_SNAP
 
+// A closure may inspect an owner without consuming it. Retain the lexical
+// slot and its incarnation, independent of temporary loan release and names.
+pub struct BorrowObservation {
+    pub slot: i64,
+    pub generation: i64,
+    pub exclusive: bool,
+    pub tail: Option<Box<BorrowObservation>>,
+}
+
 pub struct BorrowEntry {
+    pub generation: i64,
+    pub observations: i64,
+    pub mutations: i64,
     pub name: Name,
     pub state: i64,          // 0=Owned, 1=SharedBorrow, 2=ExclusiveBorrow
     pub shared_count: i64,   // Number of active shared borrows
@@ -34,6 +46,7 @@ pub struct BorrowEntry {
 
 fn empty_borrow_entry() -> BorrowEntry {
     BorrowEntry {
+        generation: 0, observations: 0, mutations: 0,
         name: Name { buf: [0; 384], len: 0 },
         state: 0,
         shared_count: 0,
@@ -163,7 +176,9 @@ impl BorrowEnv {
     fn track(self, name: Name, is_linear: bool) -> (BorrowEnv, i64) with Mut, Panic, Div {
         var env = self
         if env.count < 128 {
+            let generation = env.entries[env.count].generation + 1
             env.entries[env.count] = BorrowEntry {
+                generation: generation, observations: 0, mutations: 0,
                 name: name,
                 state: 0,
                 shared_count: 0,
@@ -255,6 +270,7 @@ impl BorrowEnv {
         }
         // Increment shared borrow count
         env.entries[idx].state = 1
+        if entry.is_linear { env.entries[idx].observations = entry.observations + 1 }
         env.entries[idx].shared_count = entry.shared_count + 1
         (env, 0)
     }
@@ -275,6 +291,7 @@ impl BorrowEnv {
             return (env, 38)
         }
         env.entries[idx].state = 2
+        if entry.is_linear { env.entries[idx].mutations = entry.mutations + 1 }
         (env, 0)
     }
 
@@ -408,7 +425,9 @@ pub fn borrow_find_idx(env: &BorrowEnv, name: Name) -> i64 with Mut, Panic, Div 
 
 pub fn borrow_track_mut(env: &!BorrowEnv, name: Name, is_linear: bool) -> i64 with Mut, Panic, Div {
     if env.count < 128 {
+        let generation = env.entries[env.count].generation + 1
         env.entries[env.count] = BorrowEntry {
+            generation: generation, observations: 0, mutations: 0,
             name: name,
             state: 0,
             shared_count: 0,
@@ -489,6 +508,7 @@ pub fn borrow_try_shared_borrow_mut(env: &!BorrowEnv, name: Name) -> i64 with Mu
         return 37
     }
     env.entries[idx].state = 1
+    if entry.is_linear { env.entries[idx].observations = entry.observations + 1 }
     env.entries[idx].shared_count = entry.shared_count + 1
     0
 }
@@ -512,6 +532,7 @@ pub fn borrow_try_exclusive_borrow_mut(env: &!BorrowEnv, name: Name) -> i64 with
         return 38
     }
     env.entries[idx].state = 2
+    if entry.is_linear { env.entries[idx].mutations = entry.mutations + 1 }
     0
 }
 
@@ -763,4 +784,92 @@ pub fn borrow_begin_receiver(env: &!BorrowEnv, name: Name, action: i64) -> i64 w
     if action == 1 { return borrow_consume_linear_mut(env, name) }
     if action == 2 { return borrow_try_shared_borrow_mut(env, name) }
     borrow_try_exclusive_borrow_mut(env, name)
+}
+
+// Snapshot only the counters. Ownership is still determined by the normal
+// move checker. A moved capture is owned by the closure, not a live loan.
+pub struct BorrowReadSnapshot {
+    pub count: i64,
+    pub reads: [i64; 128],
+    pub writes: [i64; 128],
+    pub generation: [i64; 128],
+}
+
+pub fn borrow_read_snapshot(env: &BorrowEnv) -> BorrowReadSnapshot with Mut, Panic, Div {
+    var snap = BorrowReadSnapshot { count: env.count, reads: [0; 128], writes: [0; 128], generation: [0; 128] }
+    var i: i64 = 0
+    while i < env.count {
+        let entry = env.entries[i]
+        snap.reads[i] = entry.observations
+        snap.writes[i] = entry.mutations
+        snap.generation[i] = entry.generation
+        i = i + 1
+    }
+    snap
+}
+
+pub fn borrow_read_dependencies(env: &BorrowEnv, snap: &BorrowReadSnapshot) -> Option<Box<BorrowObservation>> with Mut, Panic, Div, Alloc {
+    var result: Option<Box<BorrowObservation>> = None
+    var i = snap.count
+    while i > 0 {
+        i = i - 1
+        let entry = env.entries[i]
+        let exclusive = entry.mutations != snap.writes[i]
+        if entry.is_linear && !entry.consumed && (exclusive || entry.observations != snap.reads[i]) {
+            result = Some(Box::new(BorrowObservation { slot: i, generation: snap.generation[i], exclusive: exclusive, tail: result }))
+        }
+    }
+    result
+}
+
+pub fn borrow_read_verdict(present: bool, same: bool, consumed: bool, affine: bool, state: i64, exclusive: bool) -> i64 {
+    if !present || !same || consumed {
+        if affine { return 268 }
+        return 39
+    }
+    if exclusive && state != 0 { return 38 }
+    if state == 2 { return 37 }
+    0
+}
+
+// Check after argument evaluation, since another argument may move an
+// observed owner. Propagate successful observations into an enclosing body.
+pub fn borrow_validate_reads(env: &!BorrowEnv, deps: Option<Box<BorrowObservation>>) -> i64 with Mut, Panic, Div, Alloc {
+    var cur = deps
+    while true {
+        match cur {
+            Some(node) => {
+                let i = (*node).slot
+                if i < 0 || i >= env.count { return 39 }
+                let entry = env.entries[i]
+                let same = entry.generation == (*node).generation
+                let code = borrow_read_verdict(entry.is_linear, same, entry.consumed, entry.is_affine, entry.state, (*node).exclusive)
+                if code != 0 { return code }
+                if (*node).exclusive {
+                    env.entries[i].mutations = entry.mutations + 1
+                } else {
+                    env.entries[i].observations = entry.observations + 1
+                }
+                cur = (*node).tail
+            }
+            None => break
+        }
+    }
+    0
+}
+
+// Replace a slot only when it has no live loan or strict obligation.
+// Incarnations survive scope pop so reusing the slot cannot revive a view.
+pub fn borrow_refill(env: &!BorrowEnv, slot: i64) -> i64 with Mut, Panic, Div {
+    let previous = env.entries[slot as usize]
+    if previous.state != 0 { return 38 }
+    var i: i64 = 0
+    while i < env.count {
+        if i != slot && env.entries[i].state != 0 && borrow_paths_overlap(env.entries[i].name, previous.name) { return 38 }
+        i = i + 1
+    }
+    if !previous.consumed && !previous.is_affine { return 40 }
+    env.entries[slot as usize].generation = previous.generation + 1
+    env.entries[slot as usize].consumed = false
+    0
 }
