@@ -2,6 +2,8 @@
 # ADR-009. V4 route selection and typed handler delivery.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+source scripts/lib/gate_assert.sh
+gate_name study_route
 source scripts/lib/resolve_souc.sh
 sounio_require_souc
 tmp=$(mktemp -d)
@@ -14,7 +16,9 @@ for mod in EvidenceTransport OperationalPayload BuiltinRecord RuntimeStudy Study
     lean4 -o "$tmp/$mod.olean" "formal/$mod.lean" >"$tmp/$mod.log" || { cat "$tmp/$mod.log";exit 1; }
     if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/$mod.log";then exit 1;fi
 done
-[[ $(grep -c "^'StudyRoute\." "$tmp/StudyRoute.log") == 4 ]]
+require_nonempty_file "$tmp/StudyRoute.log" "empty Lean report for StudyRoute"
+reports=$(count_matches "^'StudyRoute\." "$tmp/StudyRoute.log")
+[[ $reports -eq 4 ]] || gate_fail "expected 4 StudyRoute axiom reports, got $reports"
 printf 'import StudyRoute\n#eval StudyRoute.reader "%s"\n#eval RuntimeStudy.fixtures "%s"\n' "$tmp" "$tmp" >"$tmp/Generate.lean"
 lean4 "$tmp/Generate.lean"
 [[ $(wc -l <"$tmp/routes.expected") == 49 ]]
