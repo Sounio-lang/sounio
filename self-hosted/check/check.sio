@@ -17946,13 +17946,51 @@ fn checker_local_forward(env: &TypeEnv, name: Name, signature: i64) -> bool with
     false
 }
 
-fn checker_bind_immutable(env: &!TypeEnv, sigs: *mut FnSigTable, name: Name, ty: TypeEntry,
+// A joined TyFn may retain the signature of just one branch. Resolve
+// each identifier in its own right before certifying the entire choice.
+fn checker_forward_choice(env: &TypeEnv, sigs: *mut FnSigTable, module_id: i64, rhs: Option<Box<Expr>>) -> bool with Mut, Panic, Div, Alloc {
+    var targets: Option<Box<ForwardTarget>> = None
+    match rhs {
+        Some(e) => { targets = ast_forward_targets(&(*e),None) }
+        None => return false
+    }
+    var seen = false
+    while true {
+        match targets {
+            Some(node) => {
+                let source = (*node).name
+                if type_env_lookup_scope(env,source) > 0 {
+                    let local = type_env_lookup(env,source)
+                    if local.kind != TypeKind::TyFn || !checker_local_forward(env,source,local.fn_sig_id) { return false }
+                } else {
+                    if type_env_lookup_is_mutable(env,source) { return false }
+                    let id = if checker_string_search_name(source) {
+                        fn_sig_table_find_prelude_or_import(sigs,source,module_id)
+                    } else {
+                        fn_sig_table_find_prefer_module(sigs,source,module_id)
+                    }
+                    if id < 0 { return false }
+                    let sig = fn_sig_table_get(sigs,id)
+                    if !sig.forwards_once || !name_eq(sig.name,source) { return false }
+                }
+                seen = true
+                targets = (*node).next
+            }
+            None => break
+        }
+    }
+    seen
+}
+
+fn checker_bind_immutable(env: &!TypeEnv, sigs: *mut FnSigTable, module_id: i64, name: Name, ty: TypeEntry,
     rhs: Option<Box<Expr>>, initial: TypeEntry) with Mut, Panic, Div, Alloc {
     let slot = env.count
     var proven = false
     if ty.kind == TypeKind::TyFn && initial.kind == TypeKind::TyFn && initial.fn_sig_id >= 0 {
         let source = checker_direct_receiver(rhs)
-        if source.len > 0 {
+        if source.len == 0 {
+            proven = checker_forward_choice(env,sigs,module_id,rhs)
+        } else {
             // Resolve the RHS before the new binding can shadow its source.
             if type_env_lookup_scope(env, source) > 0 {
                 proven = checker_local_forward(env,source,initial.fn_sig_id)
@@ -33207,7 +33245,7 @@ fn checker_check_let_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with Mu
         }
         None => {}
     }
-    checker_bind_immutable(&!(*c).env, (*c).fn_sigs, s.name, bind_ty, s.expr, init_ty)
+    checker_bind_immutable(&!(*c).env, (*c).fn_sigs, (*c).current_module_id, s.name, bind_ty, s.expr, init_ty)
     type_env_set_last_conf(&(*c).env, let_conf)
     ns_field_clear_var_at_scope(s.name, (*c).env.scope_depth)
     if bind_ty.kind == TypeKind::TyNamed {
@@ -47493,7 +47531,7 @@ impl Checker {
         // Validate refinement predicate on literal initializers
         c = c.check_refinement_literal(s.span, bind_ty)
         let const_pair = eval_const_int_opt_expr(c, s.expr)
-        checker_bind_immutable(&!c.env, c.fn_sigs, s.name, bind_ty, s.expr, init_ty)
+        checker_bind_immutable(&!c.env, c.fn_sigs, c.current_module_id, s.name, bind_ty, s.expr, init_ty)
         if const_pair.0 != 0 {
             c = c.const_int_bind_value(s.name, const_pair.1)
         } else {

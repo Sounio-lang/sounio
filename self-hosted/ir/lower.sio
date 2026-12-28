@@ -19311,6 +19311,23 @@ fn so_block_uses_hessian(block: &Block) -> bool with Mut, Panic, Div, Alloc {
     false
 }
 
+fn captured_forward_choice(scan: &CapturedClosureValueScan, e: &Expr) -> bool with Mut, Panic, Div, Alloc {
+    if e.kind == ExprKind::ExprIdent { return captured_scan_has_transparent_hof(*scan,e.name) }
+    var targets = ast_forward_targets(e,None)
+    var seen = false
+    while true {
+        match targets {
+            Some(node) => {
+                if !captured_scan_has_transparent_hof(*scan,(*node).name) { return false }
+                targets = (*node).next
+                seen = true
+            }
+            None => break
+        }
+    }
+    seen
+}
+
 fn captured_block_misuses_value(block: &Block, scan: CapturedClosureValueScan) -> bool with Mut, Panic, Div, Alloc {
     var state = scan
     var cur = &(*block).stmts
@@ -19323,7 +19340,7 @@ fn captured_block_misuses_value(block: &Block, scan: CapturedClosureValueScan) -
                     if stmt.kind == StmtKind::StmtLet {
                         match (*stmt).expr {
                             Some(rhs) => {
-                                alias = (*rhs).kind == ExprKind::ExprIdent && captured_scan_has_transparent_hof(state, (*rhs).name)
+                                alias = captured_forward_choice(&state,&(*rhs))
                             }
                             None => {}
                         }
@@ -24563,6 +24580,28 @@ impl Lowerer {
             i = i - 1
         }
         lo
+    }
+
+    fn proven_forward_target(self, name: Name) -> bool with Mut, Panic, Div {
+        let prior = self.local_forward_alias(name)
+        prior == 1 || (prior < 0 && lower_hof_transparent_known(name))
+    }
+
+    fn proven_forward_choice(self, e: &Expr) -> bool with Mut, Panic, Div, Alloc {
+        if e.kind == ExprKind::ExprIdent { return self.proven_forward_target(e.name) }
+        var targets = ast_forward_targets(e,None)
+        var seen = false
+        while true {
+            match targets {
+                Some(node) => {
+                    if !self.proven_forward_target((*node).name) { return false }
+                    targets = (*node).next
+                    seen = true
+                }
+                None => break
+            }
+        }
+        seen
     }
 
     // -1 means no local binding. A zero shadows any global forwarder.
@@ -40756,10 +40795,7 @@ impl Lowerer {
         if !is_mut && s.kind == StmtKind::StmtLet {
             match (*s).expr {
                 Some(rhs) => {
-                    if (*rhs).kind == ExprKind::ExprIdent {
-                        let prior = lo.local_forward_alias((*rhs).name)
-                        alias = prior == 1 || (prior < 0 && lower_hof_transparent_known((*rhs).name))
-                    }
+                    alias = lo.proven_forward_choice(&(*rhs))
                 }
                 None => {}
             }

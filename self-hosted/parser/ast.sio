@@ -1213,6 +1213,75 @@ pub struct FnDef {
     pub type_params: Option<Box<TypeParamDefList> >,
 }
 
+// Possible identifier results of a choice in the *outer* lexical scope.
+// No target may be discarded. None rejects the whole expression, even
+// when a different arm contributed names. Keep evaluation of conditions,
+// scrutinees and guards in the ordinary expression pipeline.
+pub struct ForwardTarget {
+    pub name: Name,
+    pub next: Option<Box<ForwardTarget>>,
+}
+
+fn ast_forward_block(block: Option<Box<Block>>, rest: Option<Box<ForwardTarget>>) -> Option<Box<ForwardTarget>> with Mut, Panic, Div, Alloc {
+    match block {
+        Some(b) => {
+            match (*b).stmts {
+                Some(list) => {
+                    if (*list).head.kind != StmtKind::StmtExpr { return None }
+                    match (*list).tail { Some(_) => return None, None => {} }
+                    match (*list).head.expr {
+                        Some(value) => return ast_forward_targets(&(*value),rest),
+                        None => return None
+                    }
+                }
+                None => return None
+            }
+        }
+        None => return None
+    }
+    None
+}
+
+pub fn ast_forward_targets(e: &Expr, rest: Option<Box<ForwardTarget>>) -> Option<Box<ForwardTarget>> with Mut, Panic, Div, Alloc {
+    if e.kind == ExprKind::ExprIdent {
+        return Some(Box::new(ForwardTarget { name: e.name, next: rest }))
+    }
+    if e.kind == ExprKind::ExprBlock { return ast_forward_block(e.block,rest) }
+    if e.kind == ExprKind::ExprIf {
+        match e.else_expr {
+            Some(other) => {
+                let tail = ast_forward_targets(&(*other),rest)
+                match tail { None => return None, Some(_) => {} }
+                return ast_forward_block(e.block,tail)
+            }
+            None => return None
+        }
+    }
+    if e.kind != ExprKind::ExprMatch { return None }
+    var cursor = e.arms
+    var result = rest
+    var seen = false
+    while true {
+        match cursor {
+            Some(arm) => {
+                // A binding pattern could hide a declaration of the same
+                // name. Only accept patterns that introduce no names.
+                let k = (*arm).head.pattern.kind
+                if k != PatternKind::PatWildcard && k != PatternKind::PatBoolTrue &&
+                   k != PatternKind::PatBoolFalse && k != PatternKind::PatIntLit &&
+                   k != PatternKind::PatStringLit { return None }
+                result = ast_forward_targets(&(*arm).head.body,result)
+                match result { None => return None, Some(_) => {} }
+                cursor = (*arm).tail
+                seen = true
+            }
+            None => break
+        }
+    }
+    if !seen { return None }
+    result
+}
+
 // One call of parameter zero, modulo immutable local renamings. Lowering
 // elides this body for capturing arguments, so every prefix statement must
 // be accounted for and there must be no computation or conversion to skip.
