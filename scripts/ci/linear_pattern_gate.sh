@@ -2,6 +2,8 @@
 # ADR-009. Test metadata before transferring a live acquisition.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+source scripts/lib/gate_assert.sh
+gate_name linear_pattern
 source scripts/lib/resolve_souc.sh
 sounio_require_souc
 export SOUNIO_STDLIB_PATH="$PWD/stdlib"
@@ -12,7 +14,9 @@ lean4() { "${LEAN_BIN:-lean}" -DwarningAsError=true "$@"; }
 version=$(sed 's/.*:v//' formal/lean-toolchain)
 [[ $(lean4 --version) == "Lean (version $version,"* ]]
 lean4 -o "$tmp/LinearEvidencePattern.olean" formal/LinearEvidencePattern.lean | tee "$tmp/audit"
-[[ $(grep -c "^'LinearEvidencePattern\." "$tmp/audit") == 17 ]]
+require_nonempty_file "$tmp/audit" "empty Lean report for LinearEvidencePattern"
+reports=$(count_matches "^'LinearEvidencePattern\." "$tmp/audit")
+[[ $reports -eq 17 ]] || gate_fail "expected 17 LinearEvidencePattern axiom reports, got $reports"
 if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/audit";then exit 1;fi
 printf 'import LinearEvidencePattern\n#eval LinearEvidencePattern.rows\n' >"$tmp/rows.lean"
 lean4 "$tmp/rows.lean" >"$tmp/reference"
