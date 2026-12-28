@@ -271,10 +271,7 @@ the old index.
 
 The checker rejects captured stores to untracked projections and stores
 from a nested callable into an outer slot. An observed owner must outlive
-the destination scope. Inside a loop, an existing outer slot cannot switch
-between distinct signatures carrying obligations. This is a conservative
-restriction even for assignments that would dominate every subsequent call.
-Fresh local bindings inside the loop can still select a reader.
+the destination scope.
 
 Lean models replacement at one slot, preservation of other slots and
 validation after one or both arms assign. The executable kernel uses the
@@ -282,6 +279,47 @@ actual signature compatibility, store and exit routines on constructed
 slots. It tests scope and effect failures, restoration, joining, and both
 sides of a move. The proof does not specify the implementation of signature
 tables or the correspondence between lexical names and borrow slots.
+
+### Mutable callbacks across iterations
+
+An outer callback can change its captured dependencies in a loop. Every store
+records its clock time. At an arm join the earliest last write represents
+what all reaching arms guarantee. A read after a definite store in this
+iteration uses the new signature. Reading the previous value on the right
+of an assignment still counts. The destination itself is a place.
+
+Fallthrough and continue accumulate candidate signatures for re-entry.
+For a read without a definite store, the checker compares those candidates
+with the signature at the read. Every carried observation must already be
+covered, including the creation time, slot, generation and access mode.
+A newer generation on any back edge also invalidates a carried observation.
+Checking a read includes saving an alias, even if that alias is never
+called. Different creation times are conservatively distinct.
+
+An empty iterator or false guard contributes an exit before the body.
+The guard's own assignments are included. A value loop exits only via
+break. If every exit definitely wrote the slot, only those writes reach
+the following statement. Otherwise, the join also includes values carried
+by preceding iterations. A nested loop takes its own clock cut.
+
+* [cbdom.sio](cbdom.sio) and [cbdomarms.sio](cbdomarms.sio) move the old
+  owner first. Each trip replaces the reader before calling it.
+* [cbexitwrite.sio](cbexitwrite.sio) overwrites before break.
+  [cbcarrybreak.sio](cbcarrybreak.sio) breaks before a possible overwrite.
+* [cbbackread.sio](cbbackread.sio) reads before continue brings a reader
+  of a consumed owner into the next iteration. [cbbackexit.sio](cbbackexit.sio)
+  tests the corresponding read after the loop.
+* [cbpartial.sio](cbpartial.sio) and [cbzero.sio](cbzero.sio) keep an old
+  dependency on a path without a store.
+
+Lean proves the minimum-clock criterion, coverage under a union of back
+edges, preservation of validation for covered observations, refusal of stale
+generations and the exit validation rule. A further 256 rows per architecture
+compare the checker with Lean for all subsets of two observations at the
+read and back edge, all combinations of generation advances, a definite
+write or no write, and a read or no read. These finite comparisons use
+constructed states and do not prove that the AST traversal records every
+edge or that a particular loop executes.
 
 ### Linux AArch64 indirect calls
 
@@ -365,7 +403,7 @@ lowerer, machine code or memory representation.
 The gate also checks 120 temporary names and decimal projection indices.
 It compiles [projections.sio](projections.sio) with the actual AST declarations,
 parser split emitters, type tables, interner, layout lookup and transfer checks
-extracted from the source. Its 183 numbered checks use constructed ASTs and tables.
+extracted from the source. Its 213 numbered checks use constructed ASTs and tables.
 An existing slot with a prior type error must not create a spurious E047.
 The checks exercise the actual signature table across a 512-entry chunk
 boundary, lookup by template origin, successful and conflicting loans, and
@@ -379,17 +417,17 @@ forwarding and arity for arbitrary lists. The finite comparisons check the
 AST recognizer, both IR scans and the decision for a captured owner.
 
 Both language commands require a rebuilt compiler to validate the revision.
-Each executes 62 valid programs (native or AArch64 under QEMU)
+Each executes 65 valid programs (native or AArch64 under QEMU)
 and requires the expected diagnostic (E002, E003, E008, E009, E038, E039, E040, E047, E268 or E280) and no
-executable for 84 negative programs. The consuming guard requires E039 and
+executable for 89 negative programs. The consuming guard requires E039 and
 may also leave a strict slot unconsumed (E040). The gate reports all cases.
 
 At eb7058dde5 the stock compiler produced the following baseline.
 
 | Target | Passed | Valid rejected | Wrong output | Invalid accepted | Wrong rejection |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| x86-64 | 45 | 23 | 0 | 62 | 16 |
-| AArch64 via QEMU | 43 | 24 | 1 | 60 | 18 |
+| x86-64 | 45 | 26 | 0 | 62 | 21 |
+| AArch64 via QEMU | 43 | 27 | 1 | 60 | 23 |
 
 In [stackcall.sio](stackcall.sio) AArch64 printed 3642 instead of 4542.
 The plain call dropped the ninth argument. The native x86-64 compiler
@@ -407,5 +445,5 @@ both printed serial 10 twice. Both accepted all twelve invalid observation cases
 [cbargs.sio](cbargs.sio) and [cbforward.sio](cbforward.sio) printed 84
 on x86-64. The published compiler printed 424344 for both cbloop and
 cblocal. Only the second program creates a fresh closure per iteration.
-Acceptance requires all 146 cases per target
+Acceptance requires all 154 cases per target
 on the rebuilt compiler.

@@ -11604,7 +11604,7 @@ fn checker_check_ident_named(c: *mut Checker, name: Name, span: Span) -> TypeEnt
         checker_report_undeclared_inplace(c, span, name)
         return ty_error()
     }
-    let ident_ty = checker_current_callable(&(*c).borrows, name, (*c).env.lookup(name))
+    let ident_ty = checker_read_callable(&!(*c).borrows, name, (*c).env.lookup(name))
     if checker_is_linear_type_inplace(c, ident_ty) && (*c).suppress_linear_consume_depth == 0 {
         if borrow_is_borrowed(&(*c).borrows, name) {
             checker_report_error_at_inplace(c, span, 38, 3, 0, 0)
@@ -11755,10 +11755,12 @@ fn checker_check_while_fields(c: *mut Checker, span: Span, cond: Option<Box<Expr
         return ty_error()
     }
     (*c).loop_depth = (*c).loop_depth + 1
-    let lv_saved = checker_loop_value_enter_inplace(c, 0, linear_entry)
+    // A false guard or empty iterator exits with the post-guard state.
+    let initial_exit = checker_record_exit((*c).fn_sigs, &(*c).borrows, linear_entry)
+    let lv_saved = checker_loop_value_enter_inplace(c, 0, initial_exit)
     let _body_ty = checker_check_opt_block_inplace(c, body)
-    if _body_ty.kind != TypeKind::TyNever { (*c).loop_entry = borrow_record_back_edge(&(*c).borrows, (*c).loop_entry) }
-    let generation_code = borrow_finish_generations(&!(*c).borrows, &(*c).loop_entry)
+    if _body_ty.kind != TypeKind::TyNever { (*c).loop_entry = checker_record_back((*c).fn_sigs, &(*c).borrows, (*c).loop_entry) }
+    let generation_code = checker_finish_loop((*c).fn_sigs, &!(*c).borrows, &(*c).loop_entry)
     checker_report_transfer(c, span, generation_code)
     let _lv_ty = checker_loop_value_leave_inplace(c, lv_saved)
     checker_check_loop_edge(c, &linear_entry, span, false)
@@ -13097,7 +13099,7 @@ fn checker_check_continue_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry wi
     if (*c).loop_depth > 0 {
         let entry = (*c).loop_entry
         checker_check_loop_edge(c, &entry, e.span, false)
-        (*c).loop_entry = borrow_record_back_edge(&(*c).borrows, entry)
+        (*c).loop_entry = checker_record_back((*c).fn_sigs, &(*c).borrows, entry)
     }
     ty_never()
 }
@@ -15103,10 +15105,12 @@ fn checker_check_while_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
     epi40_stop_enter(c, e.left)
     // Loop body block (via the *mut spine; its type is discarded, exactly as the
     // by-value original discards body_pair.1).
-    let lv_saved = checker_loop_value_enter_inplace(c, 0, linear_entry)
+    // A false guard or empty iterator exits with the post-guard state.
+    let initial_exit = checker_record_exit((*c).fn_sigs, &(*c).borrows, linear_entry)
+    let lv_saved = checker_loop_value_enter_inplace(c, 0, initial_exit)
     let _body_ty = checker_check_opt_block_inplace(c, e.block)
-    if _body_ty.kind != TypeKind::TyNever { (*c).loop_entry = borrow_record_back_edge(&(*c).borrows, (*c).loop_entry) }
-    let generation_code = borrow_finish_generations(&!(*c).borrows, &(*c).loop_entry)
+    if _body_ty.kind != TypeKind::TyNever { (*c).loop_entry = checker_record_back((*c).fn_sigs, &(*c).borrows, (*c).loop_entry) }
+    let generation_code = checker_finish_loop((*c).fn_sigs, &!(*c).borrows, &(*c).loop_entry)
     checker_report_transfer(c, e.span, generation_code)
     let _lv_ty = checker_loop_value_leave_inplace(c, lv_saved)
     epi40_stop_leave()
@@ -15137,10 +15141,10 @@ fn checker_check_loop_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with M
     }
     // The last body state is a back edge or a terminated path. Only breaks
     // supply the environment that reaches the expression after this loop.
-    if _body_ty.kind != TypeKind::TyNever { (*c).loop_entry = borrow_record_back_edge(&(*c).borrows, (*c).loop_entry) }
+    if _body_ty.kind != TypeKind::TyNever { (*c).loop_entry = checker_record_back((*c).fn_sigs, &(*c).borrows, (*c).loop_entry) }
     let exits = (*c).loop_entry
     checker_apply_linear_exits_inplace(c, exits)
-    let generation_code = borrow_finish_generations(&!(*c).borrows, &exits)
+    let generation_code = checker_finish_loop((*c).fn_sigs, &!(*c).borrows, &exits)
     checker_report_transfer(c, e.span, generation_code)
     let loop_ty = checker_loop_value_leave_inplace(c, lv_saved)
     (*c).loop_depth = (*c).loop_depth - 1
@@ -15198,10 +15202,12 @@ fn checker_check_for_in_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with
     // stale pre-loop handle -- the merge's own write was thrown away before
     // it could be read back.
     checker_ns_branch_enter_inplace(c)
-    let lv_saved = checker_loop_value_enter_inplace(c, 0, linear_entry)
+    // A false guard or empty iterator exits with the post-guard state.
+    let initial_exit = checker_record_exit((*c).fn_sigs, &(*c).borrows, linear_entry)
+    let lv_saved = checker_loop_value_enter_inplace(c, 0, initial_exit)
     let _body_ty = checker_check_opt_block_inplace(c, e.block)
-    if _body_ty.kind != TypeKind::TyNever { (*c).loop_entry = borrow_record_back_edge(&(*c).borrows, (*c).loop_entry) }
-    let generation_code = borrow_finish_generations(&!(*c).borrows, &(*c).loop_entry)
+    if _body_ty.kind != TypeKind::TyNever { (*c).loop_entry = checker_record_back((*c).fn_sigs, &(*c).borrows, (*c).loop_entry) }
+    let generation_code = checker_finish_loop((*c).fn_sigs, &!(*c).borrows, &(*c).loop_entry)
     checker_report_transfer(c, e.span, generation_code)
     let _lv_ty = checker_loop_value_leave_inplace(c, lv_saved)
     checker_check_loop_edge(c, &linear_entry, e.span, false)
@@ -17884,20 +17890,127 @@ fn checker_current_callable(env: &BorrowEnv, name: Name, declared: TypeEntry) ->
     ty_fn(id)
 }
 
+// Record reads, including alias formation and forwarding. A destination of
+// plain assignment is a place and is removed from this log before the RHS.
+fn checker_read_callable(env: &!BorrowEnv, name: Name, declared: TypeEntry) -> TypeEntry with Mut, Panic, Div, Alloc {
+    let current = checker_current_callable(env, name, declared)
+    if current.kind == TypeKind::TyFn {
+        let slot = borrow_find_idx(env, name)
+        if slot >= 0 && env.entries[slot].callable >= 0 {
+            env.watch_clock = env.watch_clock + 1
+            let event = CallableRead { signature: current.fn_sig_id, slot: slot, written: env.entries[slot].callable_write, read_at: env.watch_clock, tail: env.callable_reads }
+            env.callable_reads = Some(Box::new(event))
+        }
+    }
+    current
+}
+
+fn checker_merge_callable_ids(sigs: *mut FnSigTable, a: i64, b: i64) -> i64 with Mut, Panic, Div, Alloc {
+    if a < 0 { return b }
+    if b < 0 || a == b { return a }
+    let joined = checker_join_callable(sigs, ty_fn(a), ty_fn(b))
+    joined.fn_sig_id
+}
+
+// Fallthrough and continue can re-enter the header. Break never does.
+fn checker_record_back(sigs: *mut FnSigTable, env: &BorrowEnv, previous: LoopLinearEntry) -> LoopLinearEntry with Mut, Panic, Div, Alloc {
+    var state = borrow_record_back_edge(env, previous)
+    var i: i64 = 0
+    while i < state.count && i < env.count {
+        let id = env.entries[i].callable
+        if id >= 0 {
+            state.back_callable[i] = checker_merge_callable_ids(sigs, state.back_callable[i], id)
+        }
+        i = i + 1
+    }
+    state
+}
+
+// A replay that reaches a read before a definite store must not introduce
+// obligations absent from the signature already checked on the first trip.
+fn checker_replay_covered(sigs: *mut FnSigTable, first: i64, back: i64) -> bool with Mut, Panic, Div {
+    if back < 0 || first == back { return true }
+    if first < 0 { return false }
+    let known = fn_sig_table_get(sigs, first)
+    let next = fn_sig_table_get(sigs, back)
+    if known.is_linear_closure != next.is_linear_closure { return false }
+    var cur = next.observed_owners
+    while true {
+        match cur {
+            None => break,
+            Some(item) => {
+                if !borrow_has_read(known.observed_owners, &(*item)) { return false }
+                cur = (*item).tail
+            }
+        }
+    }
+    true
+}
+
+fn checker_finish_loop(sigs: *mut FnSigTable, env: &!BorrowEnv, state: &LoopLinearEntry) -> i64 with Mut, Panic, Div, Alloc {
+    let code = borrow_finish_generations(env, state)
+    if code != 0 { return code }
+    var cur = env.callable_reads
+    while true {
+        match cur {
+            None => break,
+            Some(event) => {
+                if (*event).read_at <= state.watch_clock { break }
+                let slot = (*event).slot
+                if slot >= 0 && slot < state.count && (*event).written <= state.watch_clock {
+                    let back = state.back_callable[slot]
+                    if !checker_replay_covered(sigs, (*event).signature, back) { return 39 }
+                    if back >= 0 {
+                        let carried = fn_sig_table_get(sigs, back)
+                        var reads = carried.observed_owners
+                        while true {
+                            match reads {
+                                None => break,
+                                Some(dep) => {
+                                    let owner = (*dep).slot
+                                    if owner < 0 || owner >= state.count { return 39 }
+                                    if (*dep).generation < state.back_generation[owner] {
+                                        if env.entries[owner].is_affine { return 268 }
+                                        return 39
+                                    }
+                                    reads = (*dep).tail
+                                }
+                            }
+                        }
+                    }
+                }
+                cur = (*event).tail
+            }
+        }
+    }
+    var i: i64 = 0
+    while i < state.count && i < env.count {
+        if state.seen_exit && state.exit_callable[i] >= 0 {
+            var id = state.exit_callable[i]
+            let written = state.exit_write[i]
+            // An early break can see a previous trip's last store. If every
+            // exit overwrites the slot, no back-edge value can escape.
+            if written <= state.watch_clock {
+                id = checker_merge_callable_ids(sigs, id, state.back_callable[i])
+            }
+            env.entries[i].callable = id
+            env.entries[i].callable_write = written
+        }
+        i = i + 1
+    }
+    0
+}
+
 // A store replaces the dependency set on this path. Distinct alternatives
 // are joined only where control flow converges. Never turn a reusable slot
 // into a once-only slot (or silently drop the old linear requirement).
-fn checker_replace_callable(sigs: *mut FnSigTable, env: &!BorrowEnv, name: Name, expected: TypeEntry, actual: TypeEntry, loop_prefix: i64) -> bool with Mut, Panic, Div {
+fn checker_replace_callable(sigs: *mut FnSigTable, env: &!BorrowEnv, name: Name, expected: TypeEntry, actual: TypeEntry) -> bool with Mut, Panic, Div {
     if expected.kind != TypeKind::TyFn || actual.kind != TypeKind::TyFn { return false }
     let index = borrow_find_idx(env, name)
     if index < env.return_start || index < 0 || actual.fn_sig_id < 0 { return false }
     if env.entries[index].callable != expected.fn_sig_id || expected.fn_sig_id < 0 { return false }
     let src = fn_sig_table_get(sigs, actual.fn_sig_id)
     if src.is_linear_closure != env.entries[index].is_linear { return false }
-    // A loop may execute again before a subsequent assignment. A changed
-    // observed dependency across iterations needs a loop invariant.
-    if index < loop_prefix && expected.fn_sig_id != actual.fn_sig_id &&
-       (checker_callback_loses_owner(sigs, expected, 0, false) || checker_callback_loses_owner(sigs, actual, 0, false)) { return false }
     var cur = src.observed_owners
     while true {
         match cur {
@@ -17910,11 +18023,13 @@ fn checker_replace_callable(sigs: *mut FnSigTable, env: &!BorrowEnv, name: Name,
             }
         }
     }
+    env.watch_clock = env.watch_clock + 1
+    env.entries[index].callable_write = env.watch_clock
     env.entries[index].callable = actual.fn_sig_id
     true
 }
 
-fn checker_store_callable(sigs: *mut FnSigTable, env: &!BorrowEnv, target: Option<Box<Expr>>, expected: TypeEntry, actual: TypeEntry, prefix: i64, ordinary: bool) -> bool with Mut, Panic, Div, Alloc {
+fn checker_store_callable(sigs: *mut FnSigTable, env: &!BorrowEnv, target: Option<Box<Expr>>, expected: TypeEntry, actual: TypeEntry, ordinary: bool) -> bool with Mut, Panic, Div, Alloc {
     match target {
         Some(dst) => {
             if (*dst).kind == ExprKind::ExprIdent {
@@ -17922,7 +18037,7 @@ fn checker_store_callable(sigs: *mut FnSigTable, env: &!BorrowEnv, target: Optio
                 if index >= 0 && env.entries[index].callable >= 0 {
                     if !checker_fn_types_structurally_compatible_table(sigs, actual, expected) ||
                        !checker_fn_types_structurally_compatible_table(sigs, expected, actual) { return false }
-                    return checker_replace_callable(sigs, env, (*dst).name, expected, actual, prefix)
+                    return checker_replace_callable(sigs, env, (*dst).name, expected, actual)
                 }
             }
         }
@@ -17940,6 +18055,8 @@ fn checker_record_exit(sigs: *mut FnSigTable, env: &BorrowEnv, previous: LoopLin
     while i < state.count {
         let id = env.entries[i].callable
         let prior = previous.exit_callable[i]
+        let written = env.entries[i].callable_write
+        if !previous.seen_exit || written < previous.exit_write[i] { state.exit_write[i] = written }
         if !previous.seen_exit || id == prior {
             state.exit_callable[i] = id
         } else if id >= 0 && prior >= 0 {
@@ -30880,7 +30997,7 @@ fn checker_check_ident_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
         checker_report_undeclared_inplace(c, e.span, e.name)
         return ty_error()
     }
-    let ident_ty = checker_current_callable(&(*c).borrows, e.name, type_env_lookup(&(*c).env, e.name))
+    let ident_ty = checker_read_callable(&!(*c).borrows, e.name, type_env_lookup(&(*c).env, e.name))
     if ident_ty.kind == TypeKind::TyNamed && name_eq_lit(ident_ty.name,"$EvidencePrefix") {
         checker_report_error_at_inplace(c,e.span,476,0,0,0)
         return ty_error()
@@ -32406,7 +32523,11 @@ fn checker_check_assign_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with
         }
     }
     if owned_slot >= 0 { (*c).suppress_linear_consume_depth = (*c).suppress_linear_consume_depth + 1 }
+    let before_target = (*c).borrows.callable_reads
     let target_ty = checker_check_opt_expr_inplace(c, s.target)
+    if s.assign_op == AssignOp::AssignEq && target_ty.kind == TypeKind::TyFn && checker_direct_receiver(s.target).len > 0 {
+        (*c).borrows.callable_reads = before_target
+    }
     if owned_slot >= 0 { (*c).suppress_linear_consume_depth = (*c).suppress_linear_consume_depth - 1 }
     let saved_assign_ctx = CHECK_EXPECTED_MONO_ENUM_IDX
     CHECK_EXPECTED_MONO_ENUM_IDX = if s.assign_op == AssignOp::AssignEq {
@@ -32451,8 +32572,7 @@ fn checker_check_assign_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with
                 } else {
                     var assign_ok = checker_contextual_expr_compatible(*val_expr, val_ty, target_ty)
                     if target_ty.kind == TypeKind::TyFn && val_ty.kind == TypeKind::TyFn {
-                        let prefix = if (*c).loop_depth > 0 { (*c).loop_entry.count } else { 0 }
-                        assign_ok = checker_store_callable((*c).fn_sigs, &!(*c).borrows, s.target, target_ty, val_ty, prefix, assign_ok)
+                        assign_ok = checker_store_callable((*c).fn_sigs, &!(*c).borrows, s.target, target_ty, val_ty, assign_ok)
                     }
                     if is_epistemic_type(target_ty) && is_epistemic_type(val_ty) {
                         assign_ok = checker_knowledge_subsumes(c, val_ty, target_ty)
@@ -46454,10 +46574,14 @@ impl Checker {
             }
         }
         if owned_slot >= 0 { c.suppress_linear_consume_depth = c.suppress_linear_consume_depth + 1 }
+        let before_target = c.borrows.callable_reads
         let target_pair = c.check_opt_expr(s.target)
         c = target_pair.0
         if owned_slot >= 0 { c.suppress_linear_consume_depth = c.suppress_linear_consume_depth - 1 }
         let target_ty = target_pair.1
+        if s.assign_op == AssignOp::AssignEq && target_ty.kind == TypeKind::TyFn && checker_direct_receiver(s.target).len > 0 {
+            c.borrows.callable_reads = before_target
+        }
         let val_pair = c.check_opt_expr(s.expr)
         c = val_pair.0
         let val_ty = val_pair.1
@@ -46485,8 +46609,7 @@ impl Checker {
                 Some(val_expr) => {
                     var assign_ok = checker_contextual_expr_compatible(*val_expr, val_ty, target_ty)
                     if target_ty.kind == TypeKind::TyFn && val_ty.kind == TypeKind::TyFn {
-                        let prefix = if c.loop_depth > 0 { c.loop_entry.count } else { 0 }
-                        assign_ok = checker_store_callable(c.fn_sigs, &!c.borrows, s.target, target_ty, val_ty, prefix, assign_ok)
+                        assign_ok = checker_store_callable(c.fn_sigs, &!c.borrows, s.target, target_ty, val_ty, assign_ok)
                     }
                     if is_epistemic_type(target_ty) && is_epistemic_type(val_ty) {
                         assign_ok = check_return_expr_knowledge_subsumes(c.ontology_items, val_ty, target_ty)
@@ -46647,7 +46770,7 @@ impl Checker {
                     let c_err = c.report_undeclared(e.span, e.name)
                     return (c_err, ty_error())
                 }
-                let ident_ty = checker_current_callable(&c.borrows, e.name, type_env_lookup(&c.env, e.name))
+                let ident_ty = checker_read_callable(&!c.borrows, e.name, type_env_lookup(&c.env, e.name))
                 // If this is a linear type variable, mark it as consumed
                 var c2 = c
                 if c2.is_linear_type(ident_ty) && c2.suppress_linear_consume_depth == 0 {
@@ -51431,7 +51554,7 @@ impl Checker {
         }
         if c.loop_depth > 0 {
             c = c.require_loop_edge(e.span, false)
-            c.loop_entry = borrow_record_back_edge(&c.borrows, c.loop_entry)
+            c.loop_entry = checker_record_back(c.fn_sigs, &c.borrows, c.loop_entry)
         }
         (c, ty_never())
     }
@@ -51454,7 +51577,7 @@ impl Checker {
         let lv_saved_ty = c.loop_break_ty
         let linear_entry = borrow_loop_entry(&c.borrows)
         let saved_entry = c.loop_entry
-        c.loop_entry = linear_entry
+        c.loop_entry = checker_record_exit(c.fn_sigs, &c.borrows, linear_entry)
         c.loop_takes_value = 0
         c.loop_break_seen = false
         let body_pair = c.check_opt_block(e.block)
@@ -51464,8 +51587,8 @@ impl Checker {
         c.loop_break_seen = lv_saved_seen
         c.loop_break_ty = lv_saved_ty
         c = c.require_loop_edge(e.span, false)
-        if body_pair.1.kind != TypeKind::TyNever { c.loop_entry = borrow_record_back_edge(&c.borrows, c.loop_entry) }
-        let generation_code = borrow_finish_generations(&!c.borrows, &c.loop_entry)
+        if body_pair.1.kind != TypeKind::TyNever { c.loop_entry = checker_record_back(c.fn_sigs, &c.borrows, c.loop_entry) }
+        let generation_code = checker_finish_loop(c.fn_sigs, &!c.borrows, &c.loop_entry)
         c = c.report_transfer(e.span, generation_code)
         c.loop_entry = saved_entry
         c.loop_depth = c.loop_depth - 1
@@ -51505,7 +51628,7 @@ impl Checker {
         let lv_saved_seen = c.loop_break_seen
         let lv_saved_ty = c.loop_break_ty
         let saved_entry = c.loop_entry
-        c.loop_entry = linear_entry
+        c.loop_entry = checker_record_exit(c.fn_sigs, &c.borrows, linear_entry)
         c.loop_takes_value = 0
         c.loop_break_seen = false
         let body_pair = c.check_opt_block(e.block)
@@ -51515,8 +51638,8 @@ impl Checker {
         c.loop_break_seen = lv_saved_seen
         c.loop_break_ty = lv_saved_ty
         c = c.require_loop_edge(e.span, false)
-        if body_pair.1.kind != TypeKind::TyNever { c.loop_entry = borrow_record_back_edge(&c.borrows, c.loop_entry) }
-        let generation_code = borrow_finish_generations(&!c.borrows, &c.loop_entry)
+        if body_pair.1.kind != TypeKind::TyNever { c.loop_entry = checker_record_back(c.fn_sigs, &c.borrows, c.loop_entry) }
+        let generation_code = checker_finish_loop(c.fn_sigs, &!c.borrows, &c.loop_entry)
         c = c.report_transfer(e.span, generation_code)
         c.loop_entry = saved_entry
         c.loop_depth = c.loop_depth - 1
@@ -51555,9 +51678,9 @@ impl Checker {
         if pair.1.kind != TypeKind::TyNever {
             c = c.require_loop_edge(e.span, false)
         }
-        if pair.1.kind != TypeKind::TyNever { c.loop_entry = borrow_record_back_edge(&c.borrows, c.loop_entry) }
+        if pair.1.kind != TypeKind::TyNever { c.loop_entry = checker_record_back(c.fn_sigs, &c.borrows, c.loop_entry) }
         c = c.apply_linear_exits(c.loop_entry)
-        let generation_code = borrow_finish_generations(&!c.borrows, &c.loop_entry)
+        let generation_code = checker_finish_loop(c.fn_sigs, &!c.borrows, &c.loop_entry)
         c = c.report_transfer(e.span, generation_code)
         c.loop_entry = saved_entry
         c.loop_depth = c.loop_depth - 1

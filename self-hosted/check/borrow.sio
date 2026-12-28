@@ -39,7 +39,16 @@ pub struct BorrowObservation {
     pub tail: Option<Box<BorrowObservation>>,
 }
 
+pub struct CallableRead {
+    pub signature: i64,
+    pub slot: i64,
+    pub written: i64,
+    pub read_at: i64,
+    pub tail: Option<Box<CallableRead>>,
+}
+
 pub struct BorrowEntry {
+    pub callable_write: i64,
     pub callable: i64,  // current mutable function signature, -1 for other slots
     pub generation: i64,
     pub observations: i64,
@@ -56,7 +65,7 @@ pub struct BorrowEntry {
 
 fn empty_borrow_entry() -> BorrowEntry {
     BorrowEntry {
-        generation: 0, observations: 0, mutations: 0, callable: -1,
+        generation: 0, observations: 0, mutations: 0, callable: -1, callable_write: 0,
         name: Name { buf: [0; 384], len: 0 },
         state: 0,
         shared_count: 0,
@@ -73,6 +82,7 @@ fn empty_borrow_entry() -> BorrowEntry {
 // ============================================================
 
 pub struct BorrowEnv {
+    pub callable_reads: Option<Box<CallableRead>>,
     pub watch_clock: i64,
     pub uses: Option<Box<BorrowUse>>,
     pub entries: [BorrowEntry; 128],
@@ -136,7 +146,7 @@ pub fn borrow_paths_overlap(a: Name, b: Name) -> bool with Mut, Panic, Div {
 
 pub fn borrow_env_new() -> BorrowEnv {
     BorrowEnv {
-        watch_clock: 0, uses: None,
+        watch_clock: 0, uses: None, callable_reads: None,
         entries: [empty_borrow_entry(); 128],
         count: 0,
         scope_starts: [0; 64],
@@ -191,7 +201,7 @@ impl BorrowEnv {
         if env.count < 128 {
             let generation = env.entries[env.count].generation + 1
             env.entries[env.count] = BorrowEntry {
-                generation: generation, observations: 0, mutations: 0, callable: -1,
+                generation: generation, observations: 0, mutations: 0, callable: -1, callable_write: 0,
                 name: name,
                 state: 0,
                 shared_count: 0,
@@ -440,7 +450,7 @@ pub fn borrow_track_mut(env: &!BorrowEnv, name: Name, is_linear: bool) -> i64 wi
     if env.count < 128 {
         let generation = env.entries[env.count].generation + 1
         env.entries[env.count] = BorrowEntry {
-            generation: generation, observations: 0, mutations: 0, callable: -1,
+            generation: generation, observations: 0, mutations: 0, callable: -1, callable_write: 0,
             name: name,
             state: 0,
             shared_count: 0,
@@ -640,6 +650,8 @@ pub fn borrow_release_exclusive_borrows_mut(env: &!BorrowEnv) with Mut, Panic, D
 // Index by lexical slot, including consumed slots. A refill must preserve
 // availability on every back edge and every exit with a zero-trip peer.
 pub struct LoopLinearEntry {
+    pub back_callable: [i64; 128],
+    pub exit_write: [i64; 128],
     pub exit_callable: [i64; 128],
     pub watch_clock: i64,
     pub exit_generation: [i64; 128],
@@ -653,6 +665,7 @@ pub struct LoopLinearEntry {
 
 pub fn borrow_empty_loop() -> LoopLinearEntry {
     LoopLinearEntry {
+        back_callable: [-1; 128], exit_write: [0; 128],
         exit_callable: [-1; 128], watch_clock: 0, exit_generation: [0; 128], back_generation: [0; 128],
         available: [false; 128], count: 0,
         exit_consumed: [false; 128], seen_exit: false, conflict: false,
@@ -848,6 +861,21 @@ pub fn borrow_read_dependencies(env: &BorrowEnv, snap: &BorrowReadSnapshot) -> O
 
 // Keep the original creation clock as well as the slot and incarnation.
 // Two reads of the same owner may straddle a loop boundary.
+pub fn borrow_has_read(reads: Option<Box<BorrowObservation>>, item: &BorrowObservation) -> bool with Mut, Panic, Div {
+    var scan = reads
+    while true {
+        match scan {
+            None => break,
+            Some(old) => {
+                if (*old).slot == item.slot && (*old).generation == item.generation &&
+                   (*old).created == item.created && (*old).exclusive == item.exclusive { return true }
+                scan = (*old).tail
+            }
+        }
+    }
+    false
+}
+
 pub fn borrow_union_reads(left: Option<Box<BorrowObservation>>, right: Option<Box<BorrowObservation>>) -> Option<Box<BorrowObservation>> with Mut, Panic, Div, Alloc {
     var result = left
     var rest = right
@@ -855,22 +883,7 @@ pub fn borrow_union_reads(left: Option<Box<BorrowObservation>>, right: Option<Bo
         match rest {
             None => break,
             Some(item) => {
-                var scan = result
-                var found = false
-                while true {
-                    match scan {
-                        None => break,
-                        Some(old) => {
-                            if (*old).slot == (*item).slot && (*old).generation == (*item).generation &&
-                                (*old).created == (*item).created && (*old).exclusive == (*item).exclusive {
-                                found = true
-                                break
-                            }
-                            scan = (*old).tail
-                        }
-                    }
-                }
-                if !found {
+                if !borrow_has_read(result, &(*item)) {
                     result = Some(Box::new(BorrowObservation { created: (*item).created, slot: (*item).slot,
                         generation: (*item).generation, exclusive: (*item).exclusive, tail: result }))
                 }
@@ -990,6 +1003,7 @@ pub fn borrow_finish_generations(env: &!BorrowEnv, state: &LoopLinearEntry) -> i
 pub fn borrow_exit_slot(original: BorrowEntry, exits: &LoopLinearEntry, index: i64) -> BorrowEntry with Mut, Panic, Div {
     var slot = original
     slot.callable = exits.exit_callable[index]
+    slot.callable_write = exits.exit_write[index]
     if slot.is_linear {
         slot.consumed = exits.exit_consumed[index]
         slot.generation = exits.exit_generation[index]

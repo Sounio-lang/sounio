@@ -11,7 +11,7 @@ case ${1:-} in
 --kernel)
     (cd formal
      "${LEAN_BIN:-lean}" -DwarningAsError=true -o "$tmp/LinearRefill.olean" LinearRefill.lean | tee "$tmp/audit"
-     [[ $(grep -c "^'LinearRefill\." "$tmp/audit") == 40 ]]
+     [[ $(grep -c "^'LinearRefill\." "$tmp/audit") == 45 ]]
      if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/audit"; then exit 1; fi
      echo 'import LinearRefill' >"$tmp/table.lean"
      echo '#eval (List.range 256).forM fun i => IO.println (LinearRefill.row i)' >>"$tmp/table.lean"
@@ -27,8 +27,9 @@ case ${1:-} in
      "${LEAN_BIN:-lean}" "$tmp/table.lean" >"$tmp/table"
      echo 'import LinearRefill' >"$tmp/forwards.lean"
      echo '#eval (List.range 288).forM fun i => IO.println (LinearRefill.forwardRow i)' >>"$tmp/forwards.lean"
+     echo '#eval (List.range 256).forM fun i => IO.println (LinearRefill.callbackRow i)' >>"$tmp/forwards.lean"
      "${LEAN_BIN:-lean}" "$tmp/forwards.lean" >"$tmp/expected"
-     [[ $(wc -l <"$tmp/expected") == 288 ]]
+     [[ $(wc -l <"$tmp/expected") == 544 ]]
      echo 'projections ok' >>"$tmp/expected")
     [[ $(wc -l <"$tmp/table") == 2660 ]]
     # Compile the borrow module and the parser/checker name helpers verbatim.
@@ -67,7 +68,7 @@ case ${1:-} in
         echo '}'
         sed -n '/^pub fn dummy_type_expr(/,/^}/p' self-hosted/parser/parser.sio
         sed -n '/^struct S3bOrigin {/,/^}/p; /^var S3B_ORIGIN_HEAD:/p' self-hosted/check/check.sio
-        sed -n -E '/^fn (checker_current_callable|checker_replace_callable|checker_record_exit|checker_fn_sig_has_effect|checker_fn_sig_effects_compatible|checker_join_callable|checker_callback_loses_owner|s3b_origin_record|s3b_origin_find|s3b_find_template_method|checker_template_receiver_id|expr_opt_get|checker_direct_receiver|checker_receiver_loan_name|checker_release_receiver|checker_declared_receiver|checker_receiver_action|checker_tuple_projection|checker_deref_action|checker_borrowed_container|checker_payload_view|call_ref_inner_or_self|checker_variant_transfer|checker_standard_sum_type|checker_variant_mode|checker_owned_mode|checker_product_transfer|checker_propagate_product_modes)\(/,/^}/p' self-hosted/check/check.sio
+        sed -n -E '/^fn (checker_read_callable|checker_merge_callable_ids|checker_record_back|checker_replay_covered|checker_finish_loop|checker_current_callable|checker_replace_callable|checker_record_exit|checker_fn_sig_has_effect|checker_fn_sig_effects_compatible|checker_join_callable|checker_callback_loses_owner|s3b_origin_record|s3b_origin_find|s3b_find_template_method|checker_template_receiver_id|expr_opt_get|checker_direct_receiver|checker_receiver_loan_name|checker_release_receiver|checker_declared_receiver|checker_receiver_action|checker_tuple_projection|checker_deref_action|checker_borrowed_container|checker_payload_view|call_ref_inner_or_self|checker_variant_transfer|checker_standard_sum_type|checker_variant_mode|checker_owned_mode|checker_product_transfer|checker_propagate_product_modes)\(/,/^}/p' self-hosted/check/check.sio
         sed -n -E '/^pub struct (StructLayoutEntry|StructLayoutTable|StructFieldEntry) \{/,/^}/p; /^pub fn (ir_empty_name|ir_name_eq|empty_struct_field_entry|empty_struct_layout_entry|empty_struct_layout_table)\(/,/^}/p; /^pub let IR_NAME_POOL_MAX:/,/^pub fn ir_name_id_eq\(/ { /^pub fn ir_name_id_eq\(/!p; }' self-hosted/ir/ir.sio
         sed -n -E '/^fn (lower_opt_payload_struct_base|lower_resolve_result_kind|lower_struct_layout_index_of|lower_pack_result_kinds|lower_unpack_result_kind)\(/ { p; /}$/! { :next; n; p; /^}/!b next; } }' self-hosted/ir/lower.sio
         sed -n -E '/^pub var GLOBAL_CONST_NAME_(HASHES|COUNT):/p; /^pub fn (ast_name_hash|ast_is_global_const_name)\(/,/^}/p' self-hosted/parser/ast.sio
@@ -250,6 +251,12 @@ case ${1:-} in
     accept "$dir/retplain.sio" 4243
     accept "$dir/repl.sio" 421717
     accept "$dir/replboth.sio" 421717
+    accept "$dir/cbdom.sio" 42171717
+    accept "$dir/cbdomarms.sio" 42171717
+    accept "$dir/cbexitwrite.sio" 421717
+    for kind in cbbackread cbpartial cbzero cbbackexit cbcarrybreak; do
+        reject "$dir/$kind.sio" E039
+    done
     accept "$dir/replann.sio" 421717
     accept "$dir/replalias.sio" 42421717
     reject "$dir/replaliasbad.sio" E039
@@ -280,7 +287,7 @@ case ${1:-} in
         reject "$dir/$kind.sio" E039
     done
     echo "linear refill cases=$cases failures=$failures target=$arch positive=$positives negative=$negatives"
-    [[ $cases == 146 && $positives == 62 && $negatives == 84 && $failures == 0 ]]
+    [[ $cases == 154 && $positives == 65 && $negatives == 89 && $failures == 0 ]]
     echo LINEAR_REFILL_LANGUAGE_OK
     ;;
 *) exit 2 ;;

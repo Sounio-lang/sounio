@@ -478,22 +478,129 @@ fn main() -> i64 with Mut, Panic, Div, Alloc, IO {
     var target_cell = mk_expr(ExprKind::ExprIdent, span)
     target_cell.name = cell
     let dest_cell = Some(Box::new(target_cell))
-    if checker_store_callable(signatures, &!cells, dest_cell, declared, b_ty, 0, false) { return 180 }
+    if checker_store_callable(signatures, &!cells, dest_cell, declared, b_ty, false) { return 180 }
     var pure_b = empty_fn_sig()
     pure_b.observed_owners = watch_b.observed_owners
     let compatible_b = ty_fn(fn_sig_table_add(signatures, pure_b))
-    if !checker_store_callable(signatures, &!cells, dest_cell, declared, compatible_b, 0, false) { return 181 }
-    if !checker_store_callable(signatures, &!cells, dest_cell, compatible_b, declared, 0, false) { return 182 }
-    if checker_store_callable(signatures, &!cells, None, declared, compatible_b, 0, true) { return 183 }
-    if checker_replace_callable(signatures, &!cells, cell, declared, captured_ty, 0) { return 166 }
-    if checker_replace_callable(signatures, &!cells, cell, declared, b_ty, 3) { return 167 }
+    if !checker_store_callable(signatures, &!cells, dest_cell, declared, compatible_b, false) { return 181 }
+    if !checker_store_callable(signatures, &!cells, dest_cell, compatible_b, declared, false) { return 182 }
+    if checker_store_callable(signatures, &!cells, None, declared, compatible_b, true) { return 183 }
+    // A read after a store does not depend on the incoming signature.
+    var lane = borrow_env_new()
+    if borrow_track_mut(&!lane, owner_a, true) != 0 { return 184 }
+    if borrow_track_mut(&!lane, owner_b, true) != 0 { return 185 }
+    if borrow_track_mut(&!lane, cell, false) != 0 { return 186 }
+    lane.entries[2].callable = watcher_id
+    let head = borrow_loop_entry(&lane)
+    let reset = checker_record_exit(signatures, &lane, head)
+    if !checker_store_callable(signatures, &!lane, dest_cell, declared, compatible_b, false) { return 187 }
+    let chosen = checker_read_callable(&!lane, cell, declared)
+    if chosen.fn_sig_id != compatible_b.fn_sig_id { return 188 }
+    let repeat = checker_record_back(signatures, &lane, reset)
+    if checker_finish_loop(signatures, &!lane, &repeat) != 0 { return 189 }
+    let zero_or_more = lane.entries[2].callable
+    if !checker_replay_covered(signatures, zero_or_more, watcher_id) { return 190 }
+    if !checker_replay_covered(signatures, zero_or_more, compatible_b.fn_sig_id) { return 191 }
+    if lane.entries[2].callable_write != 0 { return 192 }
+
+    // Break after a definite store excludes both the incoming and carried values.
+    lane.entries[2] = borrow_exit_slot(lane.entries[2], &reset, 2)
+    let exit_head = borrow_loop_entry(&lane)
+    let continue_a = checker_record_back(signatures, &lane, exit_head)
+    if !checker_store_callable(signatures, &!lane, dest_cell, declared, compatible_b, false) { return 193 }
+    let only_b = checker_record_exit(signatures, &lane, continue_a)
+    if checker_finish_loop(signatures, &!lane, &only_b) != 0 { return 194 }
+    if lane.entries[2].callable != compatible_b.fn_sig_id || lane.entries[2].callable_write <= exit_head.watch_clock { return 195 }
+
+    // An early break may see a preceding continue's store.
+    let early_head = borrow_loop_entry(&lane)
+    let early = checker_record_exit(signatures, &lane, early_head)
+    if !checker_store_callable(signatures, &!lane, dest_cell, compatible_b, declared, false) { return 196 }
+    let carried = checker_record_back(signatures, &lane, early)
+    if checker_finish_loop(signatures, &!lane, &carried) != 0 { return 197 }
+    if !checker_replay_covered(signatures, lane.entries[2].callable, watcher_id) { return 198 }
+    if !checker_replay_covered(signatures, lane.entries[2].callable, compatible_b.fn_sig_id) { return 199 }
+
+    // A read before a store sees the back edge on the next trip.
+    lane.entries[2] = borrow_exit_slot(lane.entries[2], &reset, 2)
+    let replay_head = borrow_loop_entry(&lane)
+    let earlier = checker_read_callable(&!lane, cell, declared)
+    if !checker_store_callable(signatures, &!lane, dest_cell, earlier, compatible_b, false) { return 200 }
+    let replay = checker_record_back(signatures, &lane, replay_head)
+    if checker_finish_loop(signatures, &!lane, &replay) != 39 { return 201 }
+
+    // One arm alone cannot establish a definite store. Read events from a
+    // preceding loop must not affect this new clock cut.
+    lane.entries[2] = borrow_exit_slot(lane.entries[2], &reset, 2)
+    let partial_head = borrow_loop_entry(&lane)
+    if !checker_store_callable(signatures, &!lane, dest_cell, declared, compatible_b, false) { return 202 }
+    let first_arm = checker_record_exit(signatures, &lane, partial_head)
+    lane.entries[2] = borrow_exit_slot(lane.entries[2], &reset, 2)
+    let either_arm = checker_record_exit(signatures, &lane, first_arm)
+    lane.entries[2] = borrow_exit_slot(lane.entries[2], &either_arm, 2)
+    if lane.entries[2].callable_write != 0 { return 203 }
+    let conditional = checker_read_callable(&!lane, cell, declared)
+    if !checker_replay_covered(signatures, conditional.fn_sig_id, watcher_id) { return 204 }
+    let partial_back = checker_record_back(signatures, &lane, partial_head)
+    // Both alternatives have already been checked at this read.
+    if checker_finish_loop(signatures, &!lane, &partial_back) != 0 { return 205 }
+    // Even a covered alternative cannot survive replacement of the owner.
+    if borrow_consume_linear_mut(&!lane, owner_b) != 0 { return 206 }
+    if borrow_refill(&!lane, 1) != 0 { return 207 }
+    let stale_back = checker_record_back(signatures, &lane, partial_head)
+    if checker_finish_loop(signatures, &!lane, &stale_back) != 39 { return 208 }
+    // Compare the full loop join against Lean. Encode a successful exit by
+    // its two live dependencies and an invalid replay by the diagnostic.
+    var variants: [i64; 4] = [0; 4]
+    variants[0] = fn_sig_table_add(signatures, empty_fn_sig())
+    variants[1] = watcher_id
+    variants[2] = compatible_b.fn_sig_id
+    variants[3] = zero_or_more
+    var probe = borrow_env_new()
+    if borrow_track_mut(&!probe, owner_a, true) != 0 { return 209 }
+    if borrow_track_mut(&!probe, owner_b, true) != 0 { return 210 }
+    if borrow_track_mut(&!probe, cell, false) != 0 { return 211 }
+    var row: i64 = 0
+    while row < 256 {
+        let before_id = variants[(row % 4) as usize]
+        let after_id = variants[(row / 4 % 4) as usize]
+        probe.entries[0].generation = 1
+        probe.entries[1].generation = 1
+        probe.entries[2].callable = before_id
+        probe.entries[2].callable_write = 0
+        let start_row = borrow_loop_entry(&probe)
+        if row / 64 % 2 == 1 {
+            if !checker_replace_callable(signatures, &!probe, cell, ty_fn(before_id), ty_fn(before_id)) { return 212 }
+        }
+        if row / 128 % 2 == 1 {
+            let used = checker_read_callable(&!probe, cell, declared)
+            if used.fn_sig_id != before_id { return 213 }
+        }
+        let exit_row = checker_record_exit(signatures, &probe, start_row)
+        probe.entries[0].generation = 1 + row / 16 % 2
+        probe.entries[1].generation = 1 + row / 32 % 2
+        probe.entries[2].callable = after_id
+        let edges = checker_record_back(signatures, &probe, exit_row)
+        let verdict = checker_finish_loop(signatures, &!probe, &edges)
+        var encoded = verdict
+        if verdict == 0 {
+            let result_id = probe.entries[2].callable
+            if checker_replay_covered(signatures, result_id, watcher_id) { encoded = encoded + 1 }
+            if checker_replay_covered(signatures, result_id, compatible_b.fn_sig_id) { encoded = encoded + 2 }
+        }
+        print_int(encoded)
+        print("\n")
+        row = row + 1
+    }
+    if checker_replace_callable(signatures, &!cells, cell, declared, captured_ty) { return 166 }
+    if checker_replay_covered(signatures, watcher_id, id_b) { return 167 }
     cells.return_start = 3
-    if checker_replace_callable(signatures, &!cells, cell, declared, b_ty, 0) { return 168 }
+    if checker_replace_callable(signatures, &!cells, cell, declared, b_ty) { return 168 }
     cells.return_start = 0
     cells.entries[1].scope_depth = 1
-    if checker_replace_callable(signatures, &!cells, cell, declared, b_ty, 0) { return 169 }
+    if checker_replace_callable(signatures, &!cells, cell, declared, b_ty) { return 169 }
     cells.entries[1].scope_depth = 0
-    if !checker_replace_callable(signatures, &!cells, cell, declared, b_ty, 0) { return 170 }
+    if !checker_replace_callable(signatures, &!cells, cell, declared, b_ty) { return 170 }
     let now = checker_current_callable(&cells, cell, declared)
     if now.fn_sig_id != id_b { return 171 }
     let updated = checker_record_exit(signatures, &cells, split)

@@ -496,6 +496,65 @@ theorem both_store (observe : CaptureKey → Observation) (s : CallbackState)
       validateReads (lhs.map observe) = 0 ∧ validateReads (rhs.map observe) = 0 := by
   simp only [mergeCallbacks, store_replaces, joint_validation]
 
+-- The oldest last-write time among the reachable arms is the point
+-- guaranteed by all arms. The clock cut is taken before the loop guard.
+theorem definite_store (cut a b : Nat) :
+    cut < min a b ↔ cut < a ∧ cut < b := by omega
+
+def coversBack (checked carried : List CaptureKey) (latest : Nat → Nat) : Prop :=
+  ∀ k ∈ carried, k ∈ checked ∧ latest k.slot ≤ k.generation
+
+theorem covered_replay (observe : CaptureKey → Observation)
+    (checked carried : List CaptureKey) (latest : Nat → Nat)
+    (cover : coversBack checked carried latest)
+    (ok : validateReads (checked.map observe) = 0) :
+    validateReads (carried.map observe) = 0 := by
+  simp only [reads_exact, List.forall_mem_map] at ok ⊢
+  intro k hk
+  exact ok k (cover k hk).1
+
+theorem stale_replay_refused (checked carried : List CaptureKey)
+    (latest : Nat → Nat) (k : CaptureKey) (hk : k ∈ carried)
+    (stale : k.generation < latest k.slot) : ¬ coversBack checked carried latest := by
+  intro cover
+  exact Nat.not_le.mpr stale (cover k hk).2
+
+theorem all_back_edges (checked a b : List CaptureKey) (latest : Nat → Nat) :
+    coversBack checked (joinReads a b) latest ↔
+      coversBack checked a latest ∧ coversBack checked b latest := by
+  simp only [coversBack, join_members]
+  grind
+
+def atLoopExit (cut written : Nat) (exits carried : List CaptureKey) : List CaptureKey :=
+  if written ≤ cut then joinReads exits carried else exits
+
+theorem loop_exit_validation (observe : CaptureKey → Observation)
+    (cut written : Nat) (exits carried : List CaptureKey) :
+    validateReads ((atLoopExit cut written exits carried).map observe) = 0 ↔
+    validateReads (exits.map observe) = 0 ∧
+      (written ≤ cut → validateReads (carried.map observe) = 0) := by
+  by_cases h : written ≤ cut <;> simp [atLoopExit, h, joint_validation]
+
+-- Exhaust all subsets of two observed slots, on the read path and the
+-- carried path, independently varying generation changes and dominance.
+def probeKey (i : Nat) : CaptureKey := ⟨1, i, 1, false⟩
+
+def probeSet (mask : Nat) : List CaptureKey :=
+  (if mask % 2 = 1 then [probeKey 0] else []) ++
+  (if mask / 2 % 2 = 1 then [probeKey 1] else [])
+
+def callbackRow (i : Nat) : Nat :=
+  let checked := probeSet (i % 4)
+  let carried := probeSet (i / 4 % 4)
+  let moved := probeSet (i / 16 % 4)
+  let written := i / 64 % 2
+  let read := i / 128 % 2
+  let covered := carried.all fun k => checked.contains k && !(moved.contains k)
+  let result := atLoopExit 0 written checked carried
+  if read == 1 && written == 0 && !covered then 39 else
+    (if result.contains (probeKey 0) then 1 else 0) +
+    (if result.contains (probeKey 1) then 2 else 0)
+
 end LinearRefill
 
 #print axioms LinearRefill.generation_bound
@@ -510,6 +569,11 @@ end LinearRefill
 #print axioms LinearRefill.store_preserves_alias
 #print axioms LinearRefill.conditional_store
 #print axioms LinearRefill.both_store
+#print axioms LinearRefill.definite_store
+#print axioms LinearRefill.covered_replay
+#print axioms LinearRefill.stale_replay_refused
+#print axioms LinearRefill.all_back_edges
+#print axioms LinearRefill.loop_exit_validation
 #print axioms LinearRefill.independent_arguments
 #print axioms LinearRefill.reserved_environment
 #print axioms LinearRefill.spill_in_frame
