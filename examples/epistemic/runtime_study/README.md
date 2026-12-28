@@ -108,7 +108,8 @@ let value = route_study("incoming.evd", rejected,
     FCausalEffect: accepted, FAcquisitionPolicy: policy)
 ```
 
-Declare each supported built-in family once. The optional final
+Declare each supported family once. Labels can also refer to visible
+[source models](../source_models/README.md). The optional final
 `ceiling: 10000` sets one common observation ceiling. The path expression
 runs once. The reader checks file size, then uses one buffer to compare
 the complete V4 contract for each candidate of matching size. Family
