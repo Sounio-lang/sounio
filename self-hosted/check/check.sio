@@ -6216,6 +6216,14 @@ fn checker_const_target(t: *mut ConstIntTable, name: Name) -> i64 with Mut, Pani
     }
 }
 
+fn checker_const_deref(t: *mut ConstIntTable, operand: Option<Box<Expr>>) -> (i64, i64) with Mut, Panic, Div, Alloc {
+    let name = checker_direct_receiver(operand)
+    if name.len == 0 { return (0, 0) }
+    let fact = checker_const_fact(t, checker_const_target(t, name))
+    if fact.0 { return (1, fact.1) }
+    (0, 0)
+}
+
 fn checker_const_write(t: *mut ConstIntTable, origin: i64, known: i64, value: i64) with Mut, Div, Panic, Alloc {
     match checker_const_at(t, origin) {
         Some(entry) => {
@@ -33162,6 +33170,9 @@ fn checker_eval_const_int_opt_expr_mut(c: *mut Checker, opt: Option<Box<Expr> >)
                 }
                 return (0, 0)
             }
+            if e.kind == ExprKind::ExprUnary && e.un_op == UnaryOp::OpDeref {
+                return checker_const_deref((*c).const_ints, e.left)
+            }
             if e.kind == ExprKind::ExprUnary && e.un_op == UnaryOp::OpNeg {
                 let inner_pair = checker_eval_const_int_opt_expr_mut(c, e.left)
                 if inner_pair.0 != 0 && inner_pair.1 != (0 - 9223372036854775807) - 1 {
@@ -34089,7 +34100,11 @@ fn checker_check_assign_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with
             }
             if (*target).kind == ExprKind::ExprIdent {
                 let rhs_pair = checker_eval_const_int_opt_expr_mut(c, s.expr)
-                checker_const_update((*c).const_ints, checker_const_origin((*c).const_ints, (*target).name), s.assign_op, target_ty.kind == TypeKind::TyI64, rhs_pair.0, rhs_pair.1)
+                if s.assign_op == AssignOp::AssignEq {
+                    checker_const_assign((*c).const_ints, (*target).name, rhs_pair.0, rhs_pair.1)
+                } else {
+                    checker_const_update((*c).const_ints, checker_const_origin((*c).const_ints, (*target).name), s.assign_op, target_ty.kind == TypeKind::TyI64, rhs_pair.0, rhs_pair.1)
+                }
                 // N2 reassignment join (codex ruling 2026-08-23; env-φ
                 // refinement round 3). `var x = measure(1); x = measure(2)`
                 // must not leave x's env binding pinned to measure(1)'s
@@ -42807,6 +42822,9 @@ fn eval_const_int_opt_expr(c: Checker, opt: Option<Box<Expr> >) -> (i64, i64) wi
                 }
                 return (0, 0)
             }
+            if e.kind == ExprKind::ExprUnary && e.un_op == UnaryOp::OpDeref {
+                return checker_const_deref(c.const_ints, e.left)
+            }
             if e.kind == ExprKind::ExprUnary && e.un_op == UnaryOp::OpNeg {
                 let inner_pair = eval_const_int_opt_expr(c, e.left)
                 if inner_pair.0 != 0 && inner_pair.1 != (0 - 9223372036854775807) - 1 {
@@ -48092,7 +48110,11 @@ impl Checker {
                 }
                 if (*target).kind == ExprKind::ExprIdent {
                     let rhs_pair = eval_const_int_opt_expr(c, s.expr)
-                    checker_const_update(c.const_ints, checker_const_origin(c.const_ints, (*target).name), s.assign_op, target_ty.kind == TypeKind::TyI64, rhs_pair.0, rhs_pair.1)
+                    if s.assign_op == AssignOp::AssignEq {
+                        checker_const_assign(c.const_ints, (*target).name, rhs_pair.0, rhs_pair.1)
+                    } else {
+                        checker_const_update(c.const_ints, checker_const_origin(c.const_ints, (*target).name), s.assign_op, target_ty.kind == TypeKind::TyI64, rhs_pair.0, rhs_pair.1)
+                    }
                 }
             }
             None => {}
