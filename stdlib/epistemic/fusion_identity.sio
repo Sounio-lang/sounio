@@ -464,7 +464,10 @@ fn fused_pair(x: Fused, y: Fused, a: f64, b: f64, low: f64, swapped: bool) -> Fu
     var same = x.cv.source_count == y.cv.source_count && x.cv.source_count > 0
     var k = 0
     while same && k < x.cv.source_count {
-        if source_contrast_amplitude(x.cv, y.cv, get_source_id(x.cv, k)) != 0.0 { same = false }
+        // An absent ID and a present zero both have zero amplitude.
+        // Equal cardinalities imply equal supports only after matching IDs.
+        let id = get_source_id(x.cv, k)
+        if !source_present(y.cv, id) || source_contrast_amplitude(x.cv, y.cv, id) != 0.0 { same = false }
         k = k + 1
     }
     if same && correlated_residual_variance(cv) - correlated_residual_variance(cv) == 0.0 {
@@ -553,7 +556,7 @@ fn addition_id(x: Fused, tag: i64) -> i64 with Mut, Panic {
 // A widened summary commits its weights. Reopening its pre-addition axes
 // would erase the new source. A trajectory fills only missing floors.
 pub fn fusion_add_error(x: Fused, tag: i64, sigma: f64, only_missing: bool) -> Fused with Mut, Div, Panic {
-    if x.status != 0 { return x }
+    if x.status != 0 || sigma == 0.0 { return x }
     let id = addition_id(x, tag)
     if only_missing && source_present(x.cv, id) { return x }
     let old = source_amplitude(x.cv, id)
@@ -562,7 +565,6 @@ pub fn fusion_add_error(x: Fused, tag: i64, sigma: f64, only_missing: bool) -> F
     let target = if old < 0.0 { 0.0 - size } else { size }
     var out = x
     out.axes = 0
-    if sigma == 0.0 { return out }
     var cv = x.cv
     let axis = correlated_fusion_axis(id, correlated_confidence(x.cv))
     if !try_combine_correlated(x.cv, axis, 1.0, target - old, x.cv.value, &!cv) {
@@ -1386,7 +1388,8 @@ fn store_axis(x: Fused, axis: FusionAxis, id: i64) -> Fused with Mut, Div, Panic
     var i = 0
     while i < x.axes {
         let old = joint_axis_at(x, i)
-        if old.membership == axis.membership &&
+        // A committed summary may carry additions absent from its pedigree.
+        if old.membership == axis.membership && same_reading(old.cv, axis.cv) &&
             f64_to_bits(old.w0) == f64_to_bits(axis.w0) && f64_to_bits(old.w1) == f64_to_bits(axis.w1) &&
             f64_to_bits(old.w2) == f64_to_bits(axis.w2) && f64_to_bits(old.w3) == f64_to_bits(axis.w3) {
             var kept = if axis_before(x, axis, old) { axis } else { old }
@@ -1918,6 +1921,11 @@ fn correct_overlap(automatic: bool, node: i64, x: Fused, y: Fused, common: Fused
     }
     let checked = independent_pedigree(union)
     if checked.status != 0 { return checked }
+    // The global solver floor lives on summaries, outside the leaf records.
+    // Its presence on both sides cannot certify independent private parts.
+    if source_amplitude(x.cv,FUSION_SOLVER_ID) != 0.0 && source_amplitude(y.cv,FUSION_SOLVER_ID) != 0.0 {
+        return refusal(union, 3, x.ob0.id, y.ob0.id)
+    }
     let vx = correlated_variance(x.cv)
     let vy = correlated_variance(y.cv)
     let vc = correlated_variance(common.cv)
