@@ -1,0 +1,1 @@
+- Madaros on x86-64 Linux preserves declared C library bindings in IR round trips, objects and shared libraries. For an object file, keep the provider at the final link (for example, `-Wl,--no-as-needed -lprovider -ldl`). Shared libraries record their own dependencies. Set `SOUNIO_LINUX_LIBC=musl` to target musl. The default remains glibc.
