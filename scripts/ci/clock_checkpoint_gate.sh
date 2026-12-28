@@ -10,11 +10,12 @@ export SOUNIO_STDLIB_PATH="$PWD/stdlib" LEAN_PATH="$tmp"
 lean4() { "${LEAN_BIN:-lean}" -DwarningAsError=true "$@"; }
 version=$(sed 's/.*:v//' formal/lean-toolchain)
 [[ $(lean4 --version) == "Lean (version $version,"* ]]
-for mod in EvidenceTransport OperationalPayload BuiltinRecord SampleWindow EvidenceClock PublicationEvent ClockHistory ClockCheckpoint;do
+for mod in EvidenceTransport OperationalPayload BuiltinRecord SampleWindow EvidenceClock PublicationEvent ClockHistory ClockCheckpoint ClockReference;do
     lean4 -o "$tmp/$mod.olean" "formal/$mod.lean" >"$tmp/$mod.log" || { cat "$tmp/$mod.log";exit 1; }
     if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/$mod.log";then exit 1;fi
 done
 [[ $(grep -c "^'ClockCheckpoint\." "$tmp/ClockCheckpoint.log") == 6 ]]
+[[ $(grep -c "^'ClockReference\." "$tmp/ClockReference.log") == 7 ]]
 grep '^83 67 49 ' "$tmp/ClockCheckpoint.log" >"$tmp/wire"
 cp examples/epistemic/runtime_study/{checkpoint.sio,resume.sio,handlers.sio,start.dat,now.dat} "$tmp"
 cat >"$tmp/verify.sio" <<'SIO'
@@ -170,10 +171,11 @@ SIO
 for i in {1..1031};do
     printf '00 00 0000 %d 6 %03d %03d\n' "$i" "$((i/1000))" "$((i%1000))" >"$tmp/$i.dat"
 done
+sed 's/9223372036854775807,1025)/9223372036854775807,1025,reference_fd: 9)/' "$tmp/extend.sio" >"$tmp/extend_checked.sio"
 for arch in host arm;do
     opts=()
     if [[ $arch == arm ]];then opts=(--target aarch64-linux);fi
-    for p in large extend;do
+    for p in large extend extend_checked;do
         "$SOUC_BIN" build "$tmp/$p.sio" "${opts[@]}" -o "$tmp/$arch/$p" >"$tmp/build.log" 2>&1 || { tail -16 "$tmp/build.log";exit 1; }
     done
 done
@@ -187,6 +189,10 @@ done
     timeout 30 qemu-aarch64 ./arm/large >out
     grep -Fxq '1025 1025' out
     cmp native.sc large.sc
+    timeout 30 qemu-aarch64 ./arm/extend_checked 9<native.sc >out
+    grep -Fxq '512 1025 1031' out
+    timeout 30 ./host/extend_checked 9<native.sc >out
+    grep -Fxq '512 1025 1031' out
     timeout 30 ./host/extend >out
     grep -Fxq '512 1025 1031' out
 )
@@ -223,3 +229,111 @@ fi
     cmp study.clock host/study.clock
     echo "One of 16 mixed writers published the exact SC1 image"
 )
+
+# Independently generated anchors for a cold restart. Endpoints, count
+# and ID agree even when the middle observation differs.
+cp examples/epistemic/runtime_study/reference.sio "$tmp/"
+cat >"$tmp/anchor.sio" <<'SIO'
+fn main() -> i64 with IO, Epistemic {
+    let a = evidence_clock("start.dat")
+    let b = evidence_clock("now.dat")
+    let c = evidence_clock("third.dat")
+    let saved = checkpoint_clock("anchor.sc",42,3)
+    clock_status(saved)
+}
+SIO
+cat >"$tmp/retry.sio" <<'SIO'
+fn show(t:EvidenceClock) -> i64 with IO, Epistemic {
+    print_int(clock_status(t)) print(" ") print_int(clock_tick(t)) print("\n")
+    0
+}
+fn recover(path:string, fd:i64) -> i64 with IO, Epistemic {
+    show(resume_clock(path,42,3,reference_fd: fd))
+}
+fn main() -> i64 with IO, Epistemic {
+    recover("changed.sc",9)
+    show(clock_at(2))
+    recover("anchor.sc",4294967305)
+    recover("anchor.sc",0-1)
+    recover("anchor.sc",9)
+    show(clock_at(2))
+    show(resume_clock("anchor.sc",42,3))
+    recover("changed.sc",9)
+    show(clock_at(2))
+    recover("anchor.sc",9)
+    0
+}
+SIO
+reject E035 Epistemic 'resume_clock("x",42,3,reference_fd: 9)'
+reject E465 IO 'resume_clock("x",42,3,reference_fd: 9)'
+reject E468 IO,Epistemic 'resume_clock("x",42,3,9)'
+reject E468 IO,Epistemic 'resume_clock("x",42,3,reference_fd: true)'
+reject E468 IO,Epistemic 'resume_clock("x",42,3,reference_fd: 9,reference_fd: 9)'
+reject E468 IO,Epistemic 'checkpoint_clock("x",42,3,reference_fd: 9)'
+for arch in host arm;do
+    opts=() run=()
+    if [[ $arch == arm ]];then opts=(--target aarch64-linux);run=(qemu-aarch64);fi
+    for p in anchor reference retry;do
+        "$SOUC_BIN" build "$tmp/$p.sio" "${opts[@]}" -o "$tmp/$arch/$p" >"$tmp/build.log" 2>&1 || { tail -16 "$tmp/build.log";exit 1; }
+    done
+    (
+        cd "$tmp/$arch"
+        timeout 10 "${run[@]}" ./anchor
+        cp anchor.sc changed.sc
+        printf '\146' | dd of=changed.sc bs=1 seek=32 conv=notrunc status=none
+    )
+done
+for arch in host arm;do
+    (
+        cd "$tmp/$arch"
+        peer=arm run=()
+        if [[ $arch == arm ]];then peer=host;run=(qemu-aarch64);fi
+        anchor="../$peer/anchor.sc"
+        cmp anchor.sc "$anchor"
+        cp changed.sc candidate.sc
+        timeout 10 "${run[@]}" ./reference 9<"$anchor" >out
+        diff -u <(printf '24 0\n24 0\n') out
+        cp anchor.sc candidate.sc
+        ln candidate.sc alias.sc
+        timeout 10 "${run[@]}" ./reference 9<alias.sc >out
+        diff -u <(printf '24 0\n24 0\n') out
+        timeout 10 "${run[@]}" ./reference 9<&- >out
+        diff -u <(printf '25 0\n24 0\n') out
+        for kind in short long invalid;do
+            cp anchor.sc scratch.sc
+            case $kind in
+                short) truncate -s47 scratch.sc ;;
+                long) printf x >>scratch.sc ;;
+                invalid) printf X | dd of=scratch.sc bs=1 seek=0 conv=notrunc status=none
+                         cp scratch.sc candidate.sc ;;
+            esac
+            timeout 10 "${run[@]}" ./reference 9<scratch.sc >out
+            want=25
+            if [[ $kind == invalid ]];then want=24;fi
+            diff -u <(printf '%s 0\n24 0\n' "$want") out
+        done
+        cp anchor.sc candidate.sc
+        exec 9<"$anchor"
+        [[ $(dd bs=1 count=1 status=none <&9) == S ]]
+        timeout 10 "${run[@]}" ./reference >out
+        diff -u <(printf '0 105\n0 103\n') out
+        timeout 10 "${run[@]}" ./retry >out
+        diff -u <(printf '24 0\n24 0\n24 0\n24 0\n0 105\n0 103\n24 0\n24 0\n0 103\n0 105\n') out
+        [[ $(dd bs=1 count=1 status=none <&9) == C ]]
+        exec 9<&-
+        echo "$arch verified foreign reference, rejected conflicting ticks and aliases, retained policy and descriptor offset"
+    )
+done
+
+if [[ ${SOUNIO_TRACE_RECORDS:-0} == 1 ]];then
+    (
+        cd "$tmp/host"
+        timeout 10 strace -qq -e trace=pread64,close,munmap -e inject=pread64:error=EIO:when=1 -o trace ./reference 9<../arm/anchor.sc >out
+        grep -q 'pread64(9,.*EIO.*INJECTED' trace
+        if grep -q 'close(9)' trace;then exit 1;fi
+        grep -Eq 'munmap\(.*, 312\).* = 0' trace
+        grep -Eq 'munmap\(.*, 56\).* = 0' trace
+        diff -u <(printf '25 0\n24 0\n') out
+        echo "Failed reference read released both mappings without closing the borrowed descriptor"
+    )
+fi

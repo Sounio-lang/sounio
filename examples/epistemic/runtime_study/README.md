@@ -668,3 +668,48 @@ Run `SOUNIO_TRACE_RECORDS=1 bash scripts/ci/clock_checkpoint_gate.sh`.
 properties of the decoded, nonnegative word model and supplies reference
 bytes. The gate separately tests decoding, cross-process V7 replay,
 overlapping prefixes, mapping growth, and host cleanup after read failure.
+
+### Require an external reference on cold restart
+
+When two valid SC1 images have the same ID, count and final tick,
+their intermediate ticks may still differ. To check every word against
+a separately supplied reference, use the named fourth argument.
+
+```sounio
+let now = resume_clock("candidate.sc",42,3,reference_fd: 9)
+```
+
+Build [reference.sio](reference.sio) and supply a candidate and an
+independently provisioned SC1 file for stream 42 with ticks 100, 103
+and 105. In Bash, run `./reference 9<trusted.sc`. Expect `0 105`
+then `0 103`. Changing just the middle tick of the candidate to 102
+on a fresh process gives `24 0` twice. Always check the returned status.
+A rejected operation leaves any previously installed history available.
+
+The caller supplies a readable seekable descriptor in the range
+0 through 2147483647. The compiler emits a positional read starting at
+byte zero. It neither advances the caller's offset nor closes the
+reference. A descriptor referring to the same device and inode as the
+candidate, including a hard link, is rejected with status 24. A mismatch
+at any word also returns 24. Descriptor IO errors and short or oversized
+reference reads return 25. Matching images still undergo the original
+SC1 checks, including prefix agreement and tick order. The checked path
+stages both images in private memory.
+
+After a successful checked resume the process requires a reference on
+every further resume, including through a different function. The ordinary
+three-argument form then returns 24. This requirement lasts until process
+exit. It does not pin a particular descriptor or establish a trust source
+for the next process. Pass a trusted reference from the first call
+whenever external agreement is required.
+
+Different files can contain the same incorrect data. The caller is
+responsible for provenance, independence, immutability during the read,
+and selection of the intended ID and count. The reference check provides
+agreement with external bytes. It cannot authenticate a physical device.
+
+[ClockReference.lean](../../../formal/ClockReference.lean) proves the
+session rules for decoded images and a supplied file identity decision.
+The checkpoint gate exercises both Linux targets, descriptor offsets,
+conflicting middle ticks, alias rejection, checked multi-page recovery
+and an injected reference read failure on the host.
