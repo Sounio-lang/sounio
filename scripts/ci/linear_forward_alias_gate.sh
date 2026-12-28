@@ -257,7 +257,7 @@ choice_check false
 choice 'if flag { let via = via\n via } else { forward }'
 choice_check true
 choice 'if flag { var slot = forward\n let saved = slot\n saved } else { other }'
-choice_check false
+choice_check true
 choice 'match twice { forward => { let forward = other\n forward } }'
 choice_check true
 for field in 'decision' 'decision: flagAlias';do
@@ -271,5 +271,40 @@ cp tests/compiler/linear_refill/guardforward.sio "$client"
 choice_check true
 cp tests/run-pass/match_guard_restores_shadow.sio "$client"
 test_client true 4984
-[[ $passed == 18 && $rejected == 30 ]]
+[[ $passed == 19 && $rejected == 29 ]]
 echo "FORWARD_SCOPE_OK executed=$passed rejected=$rejected"
+
+lean4 -o "$tmp/LinearForwardUpdate.olean" formal/LinearForwardUpdate.lean | tee "$tmp/update-audit"
+[[ $(grep -c "^'LinearForwardUpdate\." "$tmp/update-audit") == 3 ]]
+if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/update-audit";then exit 1;fi
+printf 'import LinearForwardUpdate\n#eval LinearForwardUpdate.rows\n' >"$tmp/updates.lean"
+lean4 "$tmp/updates.lean" >"$tmp/update-rows"
+passed=0
+rejected=0
+names=(forward other twice slot saved)
+while read -r initial next last result expected;do
+    choice "if flag { var slot = ${names[initial]}\\n let saved = slot\\n slot = ${names[next]}\\n slot = ${names[last]}\\n ${names[result]} } else { other }"
+    choice_check "$expected"
+done <"$tmp/update-rows"
+[[ $passed == 100 && $rejected == 50 ]]
+echo "FORWARD_UPDATE_ROWS_OK executed=$passed rejected=$rejected"
+choice 'if flag { var slot = twice\n slot = if flag { forward } else { other }\n slot } else { forward }'
+choice_check true
+choice 'if flag { var slot = forward\n slot = if flag { other } else { twice }\n slot } else { other }'
+choice_check false
+choice 'if flag { var slot = forward\n if flag { slot = twice }\n slot } else { other }'
+choice_check false
+choice 'if flag { var slot = forward\n let saved = slot\n slot = twice\n if flag { saved } else { slot } } else { other }'
+choice_check false
+choice 'if flag { var slot = twice\n var second = slot\n slot = other\n second = slot\n second } else { other }'
+choice_check true
+choice 'if flag { var slot = forward\n slot = flexible\n slot } else { other }'
+choice_check false
+[[ $passed == 102 && $rejected == 54 ]]
+echo "FORWARD_UPDATE_OK executed=$passed rejected=$rejected"
+cp tests/run-pass/forward_slot_snapshot.sio "$client"
+test_client true 8161
+echo 'FORWARD_SLOT_SNAPSHOT_OK'
+cp tests/run-pass/variance_slot_snapshot.sio "$client"
+test_client true $'0.090000 0.360000 0.090000 0.360000 0.000000 0.810000\n'
+echo 'VARIANCE_SLOT_SNAPSHOT_OK'

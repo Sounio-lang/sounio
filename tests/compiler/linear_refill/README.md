@@ -228,7 +228,7 @@ print_int(relay(callback, 3, 7))
 The result is 79. The checker resolves the initializer before binding
 the new name. A bare reference to a verified declaration or another
 immutable alias carries the forwarding guarantee. An explicit compatible
-function type annotation is permitted. A function parameter or mutable variable cannot supply the guarantee.
+function type annotation is permitted. A bare function parameter or an enclosing mutable variable cannot supply the guarantee.
 Conditional initializers follow the rule below. The checker
 uses the nearest lexical binding and verifies captured observations after
 checking the remaining arguments. Reusing a transferred callback or
@@ -295,8 +295,7 @@ backwards to their initializers. Resolve all uses of the same local
 together. A later shadowing declaration cannot change an earlier alias.
 An unrelated declaration does not affect the target set. The ordinary
 compiler still checks and executes the statements in source order.
-A mutable local or a name bound by the arm pattern has no forwarding
-proof. The walk checks nested tuples, enum payloads, record fields and
+A name bound by the arm pattern has no forwarding proof. The walk checks nested tuples, enum payloads, record fields and
 or-patterns for such names. It conservatively treats a binding-shaped
 constant pattern as a possible binder. A new immutable declaration in
 the body can shadow the pattern and establish its own proof.
@@ -308,6 +307,53 @@ checks 36 generated programs against that forward model and 12 further
 controls. The proof assumes the compiler extracted the right pattern
 names and result dependencies. It does not cover runtime register
 allocation or arbitrary function-valued payloads.
+
+### Local assignments and snapshots
+
+A choice can now use the current value of a local function variable.
+
+```sio
+let relay = if flag {
+    var slot = twice
+    slot = forward
+    let saved = slot
+    slot = twice
+    saved
+} else { other }
+```
+
+Here `forward` and `other` each call the callback once. Returning `slot`
+instead of `saved` makes the first arm unsafe for a linear capture.
+Each direct assignment to a block-local slot introduces a new definition.
+Its right side reads the previous definitions. Substitution follows only
+definitions that reach the result, including all alternatives of a choice.
+
+From the first `var` through the tail, tracked reads are identifiers,
+single-expression blocks and conditional choices with an identifier
+condition. Calls, borrows, hidden writes, compound assignments and writes
+outside these slots disable mutable substitution for that block. Immutable
+dependencies still use the ordinary lexical rules. Direct calls through
+an enclosing mutable binding remain outside this contract.
+
+[LinearForwardUpdate.lean](../../../formal/LinearForwardUpdate.lean)
+proves preservation for arbitrary sequences of reads and writes given a
+sound initial environment and a source selected from each recorded set.
+The alias gate compares 150 programs with a separate forward execution
+and checks six additional choices. [The ordinary callback test](../../run-pass/forward_slot_snapshot.sio)
+distinguishes the function saved before a write from the current value
+and checks that a stateful initializer runs once. Variance replay can
+rebuild safe local declarations and direct local assignments. When a
+write cannot be replayed safely it stops inferring the remaining tail.
+
+[The variance regression](../../run-pass/variance_slot_snapshot.sio)
+uses one measured source X with variance 0.09. After saving S = X and
+writing C = 2X, S must retain variance 0.09, C must have variance 0.36,
+and the shared source implies Var(S - X) = 0 and Var(S + C) = 0.81.
+The Lean identity for one source uses exact signed integer coefficients
+and a scaled nonnegative variance. It does not prove floating-point
+rounding or the correspondence of IR registers to physical sources.
+The [curvature test](../../run-pass/hessian_slot_snapshot.sio) also checks
+that saving X² before assigning 3X² keeps the two Hessians at 2 and 6.
 
 [LinearCalleeChoice.lean](../../../formal/LinearCalleeChoice.lean)
 proves that every selected target of a certified nonempty list satisfies
