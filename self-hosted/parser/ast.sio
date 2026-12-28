@@ -1631,6 +1631,95 @@ pub fn ast_forwards_callback_once(params: Option<Box<ParamList>>, stmts: Option<
     ast_callback_index(0, params, stmts) >= 0
 }
 
+// A one-call contract permits ordinary closure dispatch. Only the stricter
+// permutation certificate above authorizes eliding the body in lowering.
+pub fn ast_invokes_callback_once(params: Option<Box<ParamList>>, stmts: Option<Box<StmtList>>) -> bool with Mut, Panic, Div {
+    ast_callback_index(-1, params, stmts) >= 0
+}
+
+// Count the uses of one live parameter on each normal path. The empty
+// query counts all identifier leaves, including the direct callee, so
+// stale aliases and free names cannot hide among the certified names.
+pub fn ast_once_block(block: Option<Box<Block>>, callback: Name, query: Name) -> i64 with Mut, Panic, Div {
+    match block {
+        None => return -1,
+        Some(b) => {
+            match (*b).stmts {
+                None => return -1,
+                Some(node) => {
+                    match (*node).tail { Some(_) => return -1, None => {} }
+                    if (*node).head.kind != StmtKind::StmtExpr { return -1 }
+                    return ast_once_child((*node).head.expr, callback, query)
+                }
+            }
+        }
+    }
+    -1
+}
+
+pub fn ast_once_child(child: Option<Box<Expr>>, callback: Name, query: Name) -> i64 with Mut, Panic, Div {
+    match child {
+        None => -1,
+        Some(x) => ast_once_uses(&(*x), callback, query)
+    }
+}
+
+pub fn ast_once_uses(e: &Expr, callback: Name, query: Name) -> i64 with Mut, Panic, Div {
+    if (*e).kind == ExprKind::ExprIdent {
+        // A callback in value position could escape or be called again.
+        if name_eq((*e).name, callback) { return -1 }
+        if query.len == 0 || name_eq((*e).name, query) { return 1 }
+        return 0
+    }
+    if (*e).kind == ExprKind::ExprIntLit || (*e).kind == ExprKind::ExprFloatLit || (*e).kind == ExprKind::ExprBoolTrue || (*e).kind == ExprKind::ExprBoolFalse { return 0 }
+    if (*e).kind == ExprKind::ExprCall {
+        match (*e).left {
+            None => return -1,
+            Some(f) => {
+                if (*f).kind != ExprKind::ExprIdent || !name_eq((*f).name, callback) { return -1 }
+            }
+        }
+        var uses: i64 = 0
+        if query.len == 0 || name_eq(callback, query) { uses = 1 }
+        var args = (*e).args
+        while true {
+            match args {
+                None => break,
+                Some(a) => {
+                    if (*a).label.len != 0 { return -1 }
+                    let n = ast_once_uses(&(*a).head, callback, query)
+                    if n < 0 { return -1 }
+                    uses = uses + n
+                    args = (*a).tail
+                }
+            }
+        }
+        return uses
+    }
+    if (*e).kind == ExprKind::ExprUnary {
+        if (*e).un_op != UnaryOp::OpNeg && (*e).un_op != UnaryOp::OpNot && (*e).un_op != UnaryOp::OpBitNot { return -1 }
+        return ast_once_child((*e).left, callback, query)
+    }
+    if (*e).kind == ExprKind::ExprBlock { return ast_once_block((*e).block, callback, query) }
+    if (*e).kind == ExprKind::ExprIf {
+        let guard = ast_once_child((*e).left, callback, query)
+        let yes = ast_once_block((*e).block, callback, query)
+        let no = ast_once_child((*e).else_expr, callback, query)
+        if guard < 0 || yes < 0 || yes != no { return -1 }
+        return guard + yes
+    }
+    if (*e).kind == ExprKind::ExprBinary {
+        let left = ast_once_child((*e).left, callback, query)
+        let right = ast_once_child((*e).right, callback, query)
+        if left < 0 || right < 0 { return -1 }
+        // The right operand of a short circuit can be skipped.
+        if ((*e).bin_op == BinaryOp::OpAnd || (*e).bin_op == BinaryOp::OpOr) && right != 0 { return -1 }
+        return left + right
+    }
+    -1
+}
+
+// A query of -1 checks invocation only and never produces a register order.
 // Zero requests the certified arity. Positive queries return the one-based
 // source parameter of that callback argument. Negative results reject.
 pub fn ast_callback_index(wanted: i64, params: Option<Box<ParamList>>, stmts: Option<Box<StmtList>>) -> i64 with Mut, Panic, Div {
@@ -1682,7 +1771,8 @@ pub fn ast_callback_index(wanted: i64, params: Option<Box<ParamList>>, stmts: Op
 // A rename cannot overwrite any live path. Requiring exactly count hits
 // excludes unrelated reads and forks from an already forwarded name.
 pub fn ast_callback_arguments(wanted: i64, params: Option<Box<ParamList>>, stmts: Option<Box<StmtList>>, count: i64, call_ptr: &Expr) -> i64 with Mut, Panic, Div {
-    if (*call_ptr).kind != ExprKind::ExprCall { return -1 }
+    var callback = empty_name()
+    if wanted >= 0 && (*call_ptr).kind != ExprKind::ExprCall { return -1 }
     var pcur = params
     var remaining = (*call_ptr).args
     var arity: i64 = 0
@@ -1724,7 +1814,12 @@ pub fn ast_callback_arguments(wanted: i64, params: Option<Box<ParamList>>, stmts
                     }
                     i = i+1
                 }
-                if first {
+                if wanted < 0 {
+                    if first { callback = current }
+                    if current.len == 0 || ast_once_uses(call_ptr, callback, current) != 1 { return -1 }
+                    first = false
+                    arity = arity + 1
+                } else if first {
                     if (*pn).head.ty.kind != TypeExprKind::TypeFn { return -1 }
                     match (*call_ptr).left {
                         Some(callee) => {
@@ -1766,8 +1861,12 @@ pub fn ast_callback_arguments(wanted: i64, params: Option<Box<ParamList>>, stmts
             None => break
         }
     }
-    match remaining { Some(_) => return -1, None => {} }
     if first || hits != count { return -1 }
+    if wanted < 0 {
+        if ast_once_uses(call_ptr, callback, empty_name()) != arity { return -1 }
+        return arity - 1
+    }
+    match remaining { Some(_) => return -1, None => {} }
     if wanted == 0 { return arity }
     result
 }
