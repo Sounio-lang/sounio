@@ -1,0 +1,1 @@
+Track possible destinations of mutable references at control-flow joins. Check integer writes against every possible destination and retain the value read through the same reference without assigning it to every scalar.
