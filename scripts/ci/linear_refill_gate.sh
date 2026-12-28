@@ -11,7 +11,7 @@ case ${1:-} in
 --kernel)
     (cd formal
      "${LEAN_BIN:-lean}" -DwarningAsError=true -o "$tmp/LinearRefill.olean" LinearRefill.lean | tee "$tmp/audit"
-     [[ $(grep -c "^'LinearRefill\." "$tmp/audit") == 30 ]]
+     [[ $(grep -c "^'LinearRefill\." "$tmp/audit") == 32 ]]
      if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/audit"; then exit 1; fi
      echo 'import LinearRefill' >"$tmp/table.lean"
      echo '#eval (List.range 256).forM fun i => IO.println (LinearRefill.row i)' >>"$tmp/table.lean"
@@ -67,7 +67,7 @@ case ${1:-} in
         echo '}'
         sed -n '/^pub fn dummy_type_expr(/,/^}/p' self-hosted/parser/parser.sio
         sed -n '/^struct S3bOrigin {/,/^}/p; /^var S3B_ORIGIN_HEAD:/p' self-hosted/check/check.sio
-        sed -n -E '/^fn (checker_callback_loses_owner|s3b_origin_record|s3b_origin_find|s3b_find_template_method|checker_template_receiver_id|expr_opt_get|checker_direct_receiver|checker_receiver_loan_name|checker_release_receiver|checker_declared_receiver|checker_receiver_action|checker_tuple_projection|checker_deref_action|checker_borrowed_container|checker_payload_view|call_ref_inner_or_self|checker_variant_transfer|checker_standard_sum_type|checker_variant_mode|checker_owned_mode|checker_product_transfer|checker_propagate_product_modes)\(/,/^}/p' self-hosted/check/check.sio
+        sed -n -E '/^fn (checker_fn_sig_has_effect|checker_fn_sig_effects_compatible|checker_join_callable|checker_callback_loses_owner|s3b_origin_record|s3b_origin_find|s3b_find_template_method|checker_template_receiver_id|expr_opt_get|checker_direct_receiver|checker_receiver_loan_name|checker_release_receiver|checker_declared_receiver|checker_receiver_action|checker_tuple_projection|checker_deref_action|checker_borrowed_container|checker_payload_view|call_ref_inner_or_self|checker_variant_transfer|checker_standard_sum_type|checker_variant_mode|checker_owned_mode|checker_product_transfer|checker_propagate_product_modes)\(/,/^}/p' self-hosted/check/check.sio
         sed -n -E '/^pub struct (StructLayoutEntry|StructLayoutTable|StructFieldEntry) \{/,/^}/p; /^pub fn (ir_empty_name|ir_name_eq|empty_struct_field_entry|empty_struct_layout_entry|empty_struct_layout_table)\(/,/^}/p; /^pub let IR_NAME_POOL_MAX:/,/^pub fn ir_name_id_eq\(/ { /^pub fn ir_name_id_eq\(/!p; }' self-hosted/ir/ir.sio
         sed -n -E '/^fn (lower_opt_payload_struct_base|lower_resolve_result_kind|lower_struct_layout_index_of|lower_pack_result_kinds|lower_unpack_result_kind)\(/ { p; /}$/! { :next; n; p; /^}/!b next; } }' self-hosted/ir/lower.sio
         sed -n -E '/^pub var GLOBAL_CONST_NAME_(HASHES|COUNT):/p; /^pub fn (ast_name_hash|ast_is_global_const_name)\(/,/^}/p' self-hosted/parser/ast.sio
@@ -236,6 +236,10 @@ case ${1:-} in
     done
     reject "$dir/fnargreuse.sio" E039
     reject "$dir/forwardreuse.sio" E039
+    accept "$dir/selectfn.sio" 42
+    accept "$dir/matchfn.sio" 42
+    reject "$dir/selectread.sio" E039
+    reject "$dir/matchread.sio" E039
     accept "$dir/cbread.sio" 4242
     accept "$dir/cbrepeat.sio" 424242
     accept "$dir/cbfresh.sio" 421717
@@ -252,7 +256,7 @@ case ${1:-} in
         reject "$dir/$kind.sio" E039
     done
     echo "linear refill cases=$cases failures=$failures target=$arch positive=$positives negative=$negatives"
-    [[ $cases == 125 && $positives == 52 && $negatives == 73 && $failures == 0 ]]
+    [[ $cases == 129 && $positives == 54 && $negatives == 75 && $failures == 0 ]]
     echo LINEAR_REFILL_LANGUAGE_OK
     ;;
 *) exit 2 ;;

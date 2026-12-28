@@ -403,6 +403,34 @@ theorem fresh_per_iteration (born start called g last : Nat) (h : start < born) 
 def replayRow (i : Nat) : Nat :=
   if replayed (i % 3) (i / 3 % 3) (i / 9 % 3) (i / 27 % 3) (i / 81 % 3) then 1 else 0
 
+structure CaptureKey where
+  created : Nat
+  slot : Nat
+  generation : Nat
+  exclusive : Bool
+  deriving DecidableEq
+
+def joinReads (acc : List CaptureKey) : List CaptureKey → List CaptureKey
+  | [] => acc
+  | k :: ks => joinReads (if k ∈ acc then acc else k :: acc) ks
+
+theorem join_members (k : CaptureKey) (xs ys : List CaptureKey) :
+    k ∈ joinReads xs ys ↔ k ∈ xs ∨ k ∈ ys := by
+  induction ys generalizing xs with
+  | nil => simp [joinReads]
+  | cons h t ih =>
+    rw [joinReads, ih]
+    by_cases has : h ∈ xs
+    · simp [has]
+      grind
+    · simp [has, or_assoc, or_left_comm]
+
+theorem joint_validation (observe : CaptureKey → Observation) (xs ys : List CaptureKey) :
+    validateReads ((joinReads xs ys).map observe) = 0 ↔
+    validateReads (xs.map observe) = 0 ∧ validateReads (ys.map observe) = 0 := by
+  simp only [reads_exact, List.forall_mem_map, join_members]
+  grind
+
 end LinearRefill
 
 #print axioms LinearRefill.generation_bound
@@ -411,6 +439,8 @@ end LinearRefill
 
 #print axioms LinearRefill.read_exact
 #print axioms LinearRefill.reads_exact
+#print axioms LinearRefill.join_members
+#print axioms LinearRefill.joint_validation
 #print axioms LinearRefill.refill_invalidates
 
 #print axioms LinearRefill.forward_exact

@@ -844,6 +844,41 @@ pub fn borrow_read_dependencies(env: &BorrowEnv, snap: &BorrowReadSnapshot) -> O
     result
 }
 
+// Keep the original creation clock as well as the slot and incarnation.
+// Two reads of the same owner may straddle a loop boundary.
+pub fn borrow_union_reads(left: Option<Box<BorrowObservation>>, right: Option<Box<BorrowObservation>>) -> Option<Box<BorrowObservation>> with Mut, Panic, Div, Alloc {
+    var result = left
+    var rest = right
+    while true {
+        match rest {
+            None => break,
+            Some(item) => {
+                var scan = result
+                var found = false
+                while true {
+                    match scan {
+                        None => break,
+                        Some(old) => {
+                            if (*old).slot == (*item).slot && (*old).generation == (*item).generation &&
+                                (*old).created == (*item).created && (*old).exclusive == (*item).exclusive {
+                                found = true
+                                break
+                            }
+                            scan = (*old).tail
+                        }
+                    }
+                }
+                if !found {
+                    result = Some(Box::new(BorrowObservation { created: (*item).created, slot: (*item).slot,
+                        generation: (*item).generation, exclusive: (*item).exclusive, tail: result }))
+                }
+                rest = (*item).tail
+            }
+        }
+    }
+    result
+}
+
 pub fn borrow_read_verdict(present: bool, same: bool, consumed: bool, affine: bool, state: i64, exclusive: bool) -> i64 {
     if !present || !same || consumed {
         if affine { return 268 }

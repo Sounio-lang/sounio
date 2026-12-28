@@ -14874,7 +14874,7 @@ fn checker_check_if_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut
             // the incoming known IDs; top if either incoming is top".
             // SOUNIO_NS_SABOTAGE_JOIN=1 skips the union, reproducing the
             // pre-fix "one branch" bug as the per-rule negative control.
-            var joined = then_join_ty
+            var joined = checker_join_callable((*c).fn_sigs, then_join_ty, else_join_ty)
             if then_ty.kind == TypeKind::TyNever { joined = else_join_ty }
             if then_ty.kind == TypeKind::TyKnowledge && else_ty.kind == TypeKind::TyKnowledge {
                 if !checker_ns_sabotage_join() {
@@ -16043,6 +16043,7 @@ fn checker_check_match_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
                         arm_ok = checker_knowledge_subsumes(c, arm_ty, result_ty)
                             && checker_knowledge_subsumes(c, result_ty, arm_ty)
                     }
+                    if arm_ok { result_ty = checker_join_callable((*c).fn_sigs, result_ty, arm_ty) }
                     if !arm_ok {
                         checker_report_mismatch_inplace(c, arm.span, 18, result_ty, arm_ty)
                     }
@@ -17825,6 +17826,41 @@ fn checker_check_one_call_arg_inplace(c: *mut Checker, arg_expr: Expr, param_inf
             }
         }
     }
+}
+
+// A branch chooses one callable at runtime. Keep the obligations of both
+// alternatives without changing either original declaration or its name.
+fn checker_join_callable(sigs: *mut FnSigTable, left: TypeEntry, right: TypeEntry) -> TypeEntry with Mut, Panic, Div, Alloc {
+    if left.kind != TypeKind::TyFn || right.kind != TypeKind::TyFn || left.fn_sig_id == right.fn_sig_id { return left }
+    if right.fn_sig_id < 0 { return left }
+    if left.fn_sig_id < 0 { return right }
+    let base = fn_sig_table_get(sigs, left.fn_sig_id)
+    let other = fn_sig_table_get(sigs, right.fn_sig_id)
+    // Compatibility is directional (subset). Keep the larger accepted row.
+    let wider = !checker_fn_sig_effects_compatible(other, base) && checker_fn_sig_effects_compatible(base, other)
+    if !checker_callback_loses_owner(sigs, left, 0, false) && !checker_callback_loses_owner(sigs, right, 0, false) {
+        if wider { return right }
+        return left
+    }
+    let row = if wider { other } else { base }
+    var count = base.linear_capture_count
+    if other.linear_capture_count > count { count = other.linear_capture_count }
+    let owners = borrow_union_reads(base.observed_owners, other.observed_owners)
+    let joined = FnSig {
+        name: empty_name(), params: base.params, param_count: base.param_count,
+        return_type: base.return_type, is_method: false, self_type_name: empty_name(),
+        self_type_entry: ty_unit(), receiver_mode: 0, forwards_once: false,
+        observed_owners: owners, effects: row.effects, effect_count: row.effect_count,
+        is_kernel: false, is_epistemic_kernel: false, is_extern: false, ffi_binding: 0,
+        type_params: None, is_linear_closure: base.is_linear_closure || other.is_linear_closure,
+        linear_capture_count: count, epistemic_epsilon: base.epistemic_epsilon,
+        epistemic_min_confidence: base.epistemic_min_confidence,
+        visibility_kind: base.visibility_kind, defining_module_seg_count: base.defining_module_seg_count,
+        defining_module_id: base.defining_module_id, visibility: base.visibility, defining_module: base.defining_module,
+    }
+    let id = fn_sig_table_add(sigs, joined)
+    if id < 0 { panic("callable join signature table exhausted") }
+    ty_fn(id)
 }
 
 // A captured obligation cannot be erased into a freely reusable function
@@ -50820,7 +50856,8 @@ impl Checker {
                     }
                 }
                 if then_ty.kind == TypeKind::TyNever { return (c, else_join_ty) }
-                (c, then_join_ty)
+                let joined = checker_join_callable(c.fn_sigs, then_join_ty, else_join_ty)
+                (c, joined)
             }
             None => {
                 paths = borrow_record_exit(&c.borrows, paths)
@@ -50969,6 +51006,7 @@ impl Checker {
                     arm_ok = check_return_expr_knowledge_subsumes(c.ontology_items, arm_ty_raw, expected_ty)
                         && check_return_expr_knowledge_subsumes(c.ontology_items, expected_ty, arm_ty_raw)
                 }
+                if arm_ok { result_ty = checker_join_callable(c.fn_sigs, result_ty, arm_ty) }
                 if !arm_ok {
                     c = c.report_mismatch(arm.span, 18, result_ty, arm_ty)
                 }

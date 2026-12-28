@@ -208,8 +208,32 @@ owner](cblocal.sio).
 The analysis is conservative about which combinations of paths and loop
 iterations are possible. It does not prove trip counts or correlations
 between guards. It applies to resolved closure signatures and tracked
-lexical slots. Escaped references and joins of different function identities
-remain outside this model.
+lexical slots. Escaped references remain outside this model.
+
+### Selecting a callable
+
+Both checker paths join the observations of compatible function values
+at if and match expressions. Each observation keeps its creation clock,
+slot, generation and access mode. Only identical entries coalesce, so a
+second selection cannot erase an earlier dependency. Either branch can
+require a single call. The capture count is the larger branch count.
+A synthesized signature has no declaration name or direct forwarding proof.
+It keeps the larger of two comparable effect rows. Construction must leave
+both input signatures intact, including the observation lists.
+
+The Lean model proves membership in the union and equivalence between
+validation of the union and validation of both lists for any observation
+function. It does not model signature storage or closure environments.
+The projection test exercises actual table insertion, reversal, repeated
+joins, a moved second owner, effects and preservation of the original.
+
+The named alternatives in selectfn and matchfn are executable. In selectread
+and matchread the second alternative observes b. Moving b before calling
+the selected function must produce E039. The published compiler instead
+rejects these programs during lowering because the closures escape.
+A branch selecting a captured environment for later execution still needs
+lowering support. This check does not generalize to arbitrary reassignment
+or infer a relationship between the branch predicate and a subsequent move.
 
 ## Reproduction
 
@@ -268,7 +292,7 @@ lowerer, machine code or memory representation.
 The gate also checks 120 temporary names and decimal projection indices.
 It compiles [projections.sio](projections.sio) with the actual AST declarations,
 parser split emitters, type tables, interner, layout lookup and transfer checks
-extracted from the source. Its 152 numbered checks use constructed ASTs and tables.
+extracted from the source. Its 162 numbered checks use constructed ASTs and tables.
 An existing slot with a prior type error must not create a spurious E047.
 The checks exercise the actual signature table across a 512-entry chunk
 boundary, lookup by template origin, successful and conflicting loans, and
@@ -282,17 +306,17 @@ forwarding and arity for arbitrary lists. The finite comparisons check the
 AST recognizer, both IR scans and the decision for a captured owner.
 
 Both language commands require a rebuilt compiler to validate the revision.
-Each executes 52 valid programs (native or AArch64 under QEMU)
+Each executes 54 valid programs (native or AArch64 under QEMU)
 and requires the expected diagnostic (E003, E009, E038, E039, E040, E047, E268 or E280) and no
-executable for 73 negative programs. The consuming guard requires E039 and
+executable for 75 negative programs. The consuming guard requires E039 and
 may also leave a strict slot unconsumed (E040). The gate reports all cases.
 
 At eb7058dde5 the stock compiler produced the following baseline.
 
 | Target | Passed | Valid rejected | Invalid accepted | Wrong rejection |
 | --- | ---: | ---: | ---: | ---: |
-| x86-64 | 40 | 16 | 61 | 8 |
-| AArch64 via QEMU | 39 | 17 | 60 | 9 |
+| x86-64 | 42 | 16 | 61 | 10 |
+| AArch64 via QEMU | 41 | 17 | 60 | 11 |
 
 The two differing outcomes are inline closures. Native execution of
 [forwardlit.sio](forwardlit.sio) printed 42. Native execution of
@@ -305,5 +329,5 @@ both printed serial 10 twice. Both accepted all twelve invalid observation cases
 [cbargs.sio](cbargs.sio) and [cbforward.sio](cbforward.sio) printed 84
 on x86-64. The published compiler printed 424344 for both cbloop and
 cblocal. Only the second program creates a fresh closure per iteration.
-Acceptance requires all 125 cases per target
+Acceptance requires all 129 cases per target
 on the rebuilt compiler.
