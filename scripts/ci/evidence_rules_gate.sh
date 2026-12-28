@@ -12,12 +12,14 @@ export LEAN_PATH="$tmp"
 lean4() { "${LEAN_BIN:-lean}" -DwarningAsError=true "$@"; }
 version=$(sed "s@.*:v@@" formal/lean-toolchain)
 [[ $(lean4 --version) == "Lean (version $version,"* ]]
-for mod in EvidenceTransport OperationalPayload EvidenceArithmetic;do
+for mod in EvidenceTransport OperationalPayload EvidenceArithmetic EvidenceReach;do
     lean4 -o "$tmp/$mod.olean" "formal/$mod.lean" >"$tmp/$mod.log" || { cat "$tmp/$mod.log"; exit 1; }
     if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/$mod.log";then exit 1;fi
 done
 [[ $(grep -c "^'EvidenceTransport\." "$tmp/EvidenceTransport.log") == 13 ]]
 [[ $(grep -c "^'OperationalPayload\." "$tmp/OperationalPayload.log") == 10 ]]
+[[ $(grep -c "^'EvidenceReach\..*does not depend on any axioms" "$tmp/EvidenceReach.log") == 3 ]]
+grep -q "^'EvidenceReach\.diamond_iff'" "$tmp/EvidenceReach.log"
 cat "$tmp/EvidenceArithmetic.log"
 [[ $(grep -c "^'EvidenceArithmetic\." "$tmp/EvidenceArithmetic.log") == 7 ]]
 cat >"$tmp/Replay.lean" <<'LEAN'
@@ -234,6 +236,97 @@ deny E466 "$witness let b = payload_bool(freeze_payload(a))"
 deny E466 "$witness let freeze_payload = 1 let b = freeze_payload(a)"
 deny E001 "$witness let b: EvidencePayload<FAcquisitionPlan,AcquisitionCost,i64,S302> = freeze_payload(a)"
 echo 'Eleven checks rejected casts, wrong projections, shadowing and relabeling'
+
+# Exercise forward declarations, recursive declarations, specialization and
+# both sides of the cast. Every negative must stop before emission.
+nominal() {
+    local label=$1 verdict=$2 body=$3
+    cat >"$tmp/main.sio" <<SIO
+struct Outer { item: Leaf }
+type Alias = Leaf
+struct Bundle { entries: [Leaf; 2] }
+struct Bag { entries: Option<Leaf> }
+struct View { entry: &Leaf }
+enum Branch { Left(*mut Branch), Right(Leaf) }
+enum Ticket { Empty, Paid(Outer) }
+struct Leaf { proof: FiniteEvidence<FAcquisitionPlan,S301> }
+struct Parcel<T> { inner: T }
+struct Link { next: *mut Link, proof: Leaf }
+struct Cycle { next: *mut Cycle, n: i64 }
+struct Plain { count: i64 }
+fn main() -> i64 with Epistemic, IO, Panic {
+    $body
+    0
+}
+SIO
+    if build;then
+        [[ $verdict == allow ]] && return 0
+    elif [[ $verdict == deny && ! -e "$tmp/exe" ]] && grep -Fq 'error[E466]' "$tmp/log";then
+        return 0
+    fi
+    echo "unexpected nominal cast result for $label";tail -12 "$tmp/log";return 1
+}
+for name in Leaf Outer Ticket Link Alias Bundle Bag View Branch 'Box<Leaf>' 'Result<Leaf,i64>' 'Parcel<Leaf>' '&Outer';do
+    nominal "$name" deny "let x = 42 as $name" || exit 1
+done
+nominal expose deny 'let a = Leaf { proof: finite_evidence(301,"FAcquisitionPlan",10,2,1) } let x = a as i64' || exit 1
+nominal ordinary allow 'let x = 42 as Plain' || exit 1
+nominal recursive allow 'let x = 42 as Cycle' || exit 1
+nominal generic allow 'let x = 42 as Parcel<Plain>' || exit 1
+echo 'Transitive evidence casts and evidence-free recursive controls passed'
+
+# Compare the checker with the proved diamond formula. The optional links
+# use plain i64 fields when absent. Every branch has a back edge to Base.
+printf 'import EvidenceReach\n#eval EvidenceReach.matrix\n' >"$tmp/Diamond.lean"
+lean4 "$tmp/Diamond.lean" >"$tmp/graphs"
+[[ $(wc -l <"$tmp/graphs") == 16 && $(grep -c ' deny$' "$tmp/graphs") == 7 ]]
+while read -r mask verdict;do
+    a=i64 b=i64 c=i64 d=i64
+    if ((mask & 1));then a='*mut West';fi
+    if ((mask & 2));then b='*mut East';fi
+    if ((mask & 4));then c='*mut Tip';fi
+    if ((mask & 8));then d='*mut Tip';fi
+    cat >"$tmp/main.sio" <<SIO
+struct Base { west: $a, east: $b }
+struct West { back: *mut Base, next: $c }
+struct East { back: *mut Base, next: $d }
+struct Tip { back: *mut Base, proof: FiniteEvidence<FAcquisitionPlan,S301> }
+fn main() -> i64 with Epistemic { let sample = 42 as Base 0 }
+SIO
+    if build;then
+        [[ $verdict == allow ]] && continue
+    elif [[ $verdict == deny && ! -e "$tmp/exe" ]] && grep -Fq 'error[E466]' "$tmp/log";then
+        continue
+    fi
+    echo "graph $mask expected $verdict";tail -12 "$tmp/log";exit 1
+done <"$tmp/graphs"
+echo 'Lean and compiler agree on 16 recursive graphs (7 rejected, 9 accepted)'
+
+# A private field in another module still participates in reachability.
+cat >"$tmp/packet.sio" <<'SIO'
+pub struct Receipt { proof: FiniteEvidence<FAcquisitionPlan,S301> }
+pub fn price(r: Receipt) -> i64 with Epistemic {
+    payload_i64(freeze_payload(r.proof))
+}
+pub fn receipt() -> Receipt with Epistemic {
+    Receipt { proof: finite_evidence(301,"FAcquisitionPlan",10,2,3) }
+}
+SIO
+cat >"$tmp/main.sio" <<'SIO'
+use packet::*
+fn main() -> i64 with Epistemic,IO {
+    let r = receipt()
+    print_int(price(r))
+    0
+}
+SIO
+build || { tail -12 "$tmp/log";exit 1; }
+[[ $(timeout 8 "${runner[@]}" "$tmp/exe") == 6 ]]
+sed -i 's/let r = receipt()/let r = 42 as Receipt/' "$tmp/main.sio"
+if build || [[ -e "$tmp/exe" ]] || ! grep -Fq 'error[E466]' "$tmp/log";then
+    echo 'expected E466 for an imported private receipt';tail -12 "$tmp/log";exit 1
+fi
+echo 'Imported private receipt allowed construction and rejected representation cast'
 
 # The imported function checks a martingale premise using input bytes.
 "$SOUC_BIN" build examples/epistemic/runtime_evidence/main.sio "${target[@]}" -o "$tmp/fair" >"$tmp/log" 2>&1 ||

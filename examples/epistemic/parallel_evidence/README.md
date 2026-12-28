@@ -54,10 +54,27 @@ the attempt's consumption obligation.
 `EvidencePayload<FAcquisitionPlan,AcquisitionCost,i64,S202>` for the
 receipt. Inspect the identity with `seal_id` and `seal_family`. Extract
 the value with the matching `payload_i64` or `payload_bool`. The checker
-rejects direct casts across evidence representations (E466), repeated
+rejects casts across evidence representations (E466), repeated
 consumption (E039), live obligations at exit (E040) and discarded attempts
 (E470). The study index is a program declaration. Authenticating a physical
 sample requires an external chain of custody.
+
+### Casts through declared types
+
+The cast checker follows the source and destination types through structural
+members, named fields and variant payloads, including private fields imported
+from another module. A queue visits each reachable declaration once. This
+permits cycles with no evidence and rejects a cycle that leads to a witness.
+The checker uses the resolved type tables at the cast site, including
+specializations already installed there.
+
+[EvidenceReach.lean](../../../formal/EvidenceReach.lean) proves reachability
+for discovered vertices and completeness when the set contains the root
+and is closed under edges. It also proves a formula for a four-vertex graph
+with back edges. The gate compiles all 16 choices of its four optional edges
+and compares the results with that formula. A separate test imports a receipt
+with a private field. Its constructor and accessor return a cost of 6 while
+an integer cast to the same receipt fails with E466.
 
 ## Order, deadlines and cancellation
 
@@ -96,5 +113,5 @@ The host trace needs strace fault injection. Live cancellation uses Linux
 procfs to observe both children. Lean checks arithmetic guards, independent
 finite relations, ownership states, group ordering and cancellation models.
 The scripts compare generated programs with those models on bounded inputs.
-This leaves the full compiler, arbitrary user-defined relations, transitive
-casts through user-defined aggregates and kernel scheduling outside the proof.
+This leaves the full compiler, arbitrary user-defined relations, the mapping
+from compiler tables to graph edges and kernel scheduling outside the proof.
