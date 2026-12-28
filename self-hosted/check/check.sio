@@ -29638,6 +29638,142 @@ fn checker_check_decide_call_inplace(c: *mut Checker, e: Expr) -> bool with Mut,
     true
 }
 
+fn evidence_receiver(c: *mut Checker, name: Name) -> i64 with Mut, Panic, Div, Alloc, IO {
+    let idx = checker_fn_sigs_find_inplace(c,name)
+    if idx < 0 || borrow_find_idx(&(*c).borrows,name) >= 0 { return 0-1 }
+    if (*c).enforce_visibility && !checker_fn_sig_visible_inplace(c,idx) { return 0-1 }
+    let sig = fn_sig_table_get((*c).fn_sigs,idx)
+    if sig.is_extern || sig.is_kernel || sig.is_linear_closure || sig.is_method || sig.epistemic_min_confidence > 0 { return 0-1 }
+    if sig.return_type.kind != TypeKind::TyI64 && sig.return_type.kind != TypeKind::TyEvidencePayload { return 0-1 }
+    match sig.type_params { Some(_) => return 0-1, None => return idx }
+}
+
+fn checker_parallel_evidence(c: *mut Checker, e: &Expr, parallel: bool, op: i64) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
+    if parallel {
+        var required: [i64; 8] = [0; 8]
+        required[0] = 6
+        if op == 316 {
+            required[1] = 0
+            checker_check_callee_effects_named_inplace(c,(*e).span,required,2,make_name("parallel_evidence_poll"))
+        } else {
+            checker_check_callee_effects_named_inplace(c,(*e).span,required,1,make_name("parallel_evidence"))
+        }
+    }
+    let result = evidence_group_signature(c,e,parallel,op)
+    if result.kind == TypeKind::TyError { checker_report_error_at_inplace(c,(*e).span,473,0,0,0) }
+    result
+}
+
+// Zip the input list with the workers and the join parameters. Every
+// worker's output must match the corresponding parameter in all indices.
+fn evidence_group_signature(c: *mut Checker, e: &Expr, parallel: bool, op: i64) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
+    let monitored = op == 316
+    let timed = monitored || op == 315
+    let arity = expr_list_handle_count(expr_list_handle((*e).args)) - (if timed { 5 } else { 0 })
+    let width = if parallel { arity/2 } else { 2 }
+    if parallel && (width < 2 || arity != 2*width+1) { return ty_error() }
+    if !parallel && arity != 3 { return ty_error() }
+    var inputs = (*e).args
+    var workers = inputs
+    var cursor = inputs
+    var i: i64 = 0
+    var join = empty_name()
+    while i < arity {
+        match cursor {
+            Some(a) => {
+                if (*a).label.len != 0 || (i >= width && (*a).head.kind != ExprKind::ExprIdent) { return ty_error() }
+                if i == width { workers = cursor }
+                join = (*a).head.name
+                cursor = (*a).tail
+                i = i+1
+            }
+            None => break
+        }
+    }
+    let idx = evidence_receiver(c,join)
+    if idx < 0 { return ty_error() }
+    let sig = fn_sig_table_get((*c).fn_sigs,idx)
+    if sig.param_count != width { return ty_error() }
+    // The optional tail is a time budget, cancellation decision and
+    // three nullary handlers with exactly the join result type.
+    if timed {
+        var field: i64 = 0
+        while field < 5 {
+            match cursor {
+                Some(a) => {
+                    if (*a).label.len != 0 { return ty_error() }
+                    let x = (*a).head
+                    if field < 2 {
+                        if x.kind != ExprKind::ExprIdent && x.kind != ExprKind::ExprIntLit && x.kind != ExprKind::ExprBoolTrue && x.kind != ExprKind::ExprBoolFalse { return ty_error() }
+                        let actual = checker_check_expr_inplace(c,x)
+                        if field == 0 && actual.kind != TypeKind::TyI64 { return ty_error() }
+                        if field == 1 {
+                            if monitored && actual.kind != TypeKind::TyI64 { return ty_error() }
+                            if !monitored && actual.kind != TypeKind::TyBool { return ty_error() }
+                        }
+                    } else {
+                        if x.kind != ExprKind::ExprIdent { return ty_error() }
+                        let handler_id = evidence_receiver(c,x.name)
+                        if handler_id < 0 { return ty_error() }
+                        let handler = fn_sig_table_get((*c).fn_sigs,handler_id)
+                        if handler.param_count != 0 || !types_compatible(handler.return_type,sig.return_type) { return ty_error() }
+                        checker_check_callee_effects_named_inplace(c,x.span,handler.effects,handler.effect_count,x.name)
+                    }
+                    cursor = (*a).tail
+                }
+                None => return ty_error()
+            }
+            field = field+1
+        }
+    }
+    var params = sig.params
+    i = 0
+    while i < width {
+        var cap = ty_error()
+        match inputs {
+            Some(a) => {
+                // Acquisitions are completed before fan-out. No worker may
+                // observe another worker being created as an argument effect.
+                if (*a).head.kind != ExprKind::ExprIdent { return ty_error() }
+                cap = checker_check_expr_inplace(c,(*a).head)
+                inputs = (*a).tail
+            }
+            None => return ty_error()
+        }
+        if cap.kind != TypeKind::TyEvidenceAttempt { return ty_error() }
+        var output = cap
+        if parallel {
+            var worker = 0-1
+            match workers {
+                Some(w) => {
+                    worker = evidence_receiver(c,(*w).head.name)
+                    workers = (*w).tail
+                }
+                None => return ty_error()
+            }
+            if worker < 0 { return ty_error() }
+            let receiver = fn_sig_table_get((*c).fn_sigs,worker)
+            if receiver.param_count != 1 || receiver.effect_count != 1 || receiver.effects[0] != 8 { return ty_error() }
+            match receiver.params {
+                Some(arg) => { if !types_compatible(cap,(*arg).head.ty) { return ty_error() } }
+                None => return ty_error()
+            }
+            output = receiver.return_type
+        }
+        match params {
+            Some(param) => {
+                if (*param).head.ty.kind != output.kind || !types_compatible(output,(*param).head.ty) { return ty_error() }
+                params = (*param).tail
+            }
+            None => return ty_error()
+        }
+        i = i+1
+    }
+    checker_check_callee_effects_named_inplace(c,(*e).span,sig.effects,sig.effect_count,join)
+    sig.return_type
+
+}
+
 fn checker_model_recovery(c: *mut Checker, e: &Expr, op: i64) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
     let arity = if op == 310 { 1 } else if op == 311 { 2 } else { 3 }
     var cur = (*e).args
@@ -29658,12 +29794,9 @@ fn checker_model_recovery(c: *mut Checker, e: &Expr, op: i64) -> TypeEntry with 
                 } else {
                     if (*a).head.kind != ExprKind::ExprIdent { break }
                     let n = (*a).head.name
-                    let idx = checker_fn_sigs_find_inplace(c,n)
-                    if idx < 0 || borrow_find_idx(&(*c).borrows,n) >= 0 { break }
-                    if (*c).enforce_visibility && !checker_fn_sig_visible_inplace(c,idx) { break }
+                    let idx = evidence_receiver(c,n)
+                    if idx < 0 { break }
                     let sig = fn_sig_table_get((*c).fn_sigs,idx)
-                    if sig.is_extern || sig.is_kernel || sig.is_linear_closure || sig.epistemic_min_confidence > 0 { break }
-                    if sig.is_method || (sig.return_type.kind != TypeKind::TyI64 && sig.return_type.kind != TypeKind::TyEvidencePayload) { break }
                     if i == 1 { result = sig.return_type }
                     if !types_compatible(result,sig.return_type) { break }
                     match sig.type_params { Some(_) => break, None => {} }
@@ -29743,6 +29876,7 @@ fn checker_evidence_call(c: *mut Checker, e: &Expr, op: i64) -> TypeEntry with M
         checker_report_error_at_inplace(c,(*e).span,464,0,0,0)
         return ty_error()
     }
+    if op >= 313 && op <= 316 { return checker_parallel_evidence(c,e,op != 314,op) }
     if op >= 309 && op <= 311 { return checker_model_recovery(c,e,op) }
     if op == 307 || op == 308 {
         if op == 307 { checker_require_effect_mut(c,(*e).span,3,467) }
@@ -37789,6 +37923,7 @@ fn print_error_note_epi40(code: i64) with IO, Mut, Panic, Div {
 fn print_error_message(code: i64) with IO, Mut, Panic, Div {
     if code == 451 { print("no feasible robust precision plan") return }
     if code == 450 { print("invalid robust precision contract, lineage or correlation domain") return }
+    if code == 473 { print("invalid worker input, result, join or recovery signature") return }
     if code == 471 { print("invalid evidence transition or handler signature") return }
     if code == 464 { print("invalid finite evidence inputs, domain or premise") return }
     if code == 465 { print("evidence operations require Epistemic") return }
