@@ -2,6 +2,8 @@
 # Run the private dependent-checker suite and compare evaluation with Lean.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+source scripts/lib/gate_assert.sh
+gate_name dependent_normalization
 source scripts/lib/resolve_souc.sh
 sounio_require_souc
 tmp=$(mktemp -d)
@@ -11,7 +13,9 @@ lean4() { "${LEAN_BIN:-lean}" -DwarningAsError=true "$@"; }
 version=$(sed 's/.*:v//' formal/lean-toolchain)
 [[ $(lean4 --version) == "Lean (version $version,"* ]]
 lean4 -o "$tmp/DependentNormalization.olean" formal/DependentNormalization.lean >"$tmp/proofs" || { cat "$tmp/proofs";exit 1; }
-[[ $(grep -c "^'DependentNormalization\." "$tmp/proofs") == 4 ]]
+require_nonempty_file "$tmp/proofs" "empty Lean report for DependentNormalization"
+reports=$(count_matches "^'DependentNormalization\." "$tmp/proofs")
+[[ $reports -eq 4 ]] || gate_fail "expected 4 DependentNormalization axiom reports, got $reports"
 if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/proofs";then exit 1;fi
 printf 'import DependentNormalization\n#eval DependentNormalization.rows\n' >"$tmp/Rows.lean"
 echo 70 >"$tmp/expected"

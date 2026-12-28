@@ -2,6 +2,8 @@
 # ADR-009. Ordered reduction of attempt batches.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+source scripts/lib/gate_assert.sh
+gate_name study_fold
 source scripts/lib/resolve_souc.sh
 sounio_require_souc
 tmp=$(mktemp -d)
@@ -14,7 +16,9 @@ for mod in OpenStudy StudyFold;do
     lean4 -o "$tmp/$mod.olean" "formal/$mod.lean" >"$tmp/$mod.log" || { cat "$tmp/$mod.log";exit 1; }
     if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/$mod.log";then exit 1;fi
 done
-[[ $(grep -c "^'StudyFold\." "$tmp/StudyFold.log") == 6 ]]
+require_nonempty_file "$tmp/StudyFold.log" "empty Lean report for StudyFold"
+reports=$(count_matches "^'StudyFold\." "$tmp/StudyFold.log")
+[[ $reports -eq 6 ]] || gate_fail "expected 6 StudyFold axiom reports, got $reports"
 for p in open_batch queue fixed_batch;do
   fn=$p; if [[ $p == open_batch ]];then fn=mixed;fi
   printf 'import StudyFold\n#eval StudyFold.%s\n' "$fn" >"$tmp/Expected.lean"
