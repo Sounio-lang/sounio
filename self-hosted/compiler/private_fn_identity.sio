@@ -3023,6 +3023,11 @@ pub fn private_fn_identity_apply(programs: &! [Program; 256], count: i64) -> i64
     }
     if PFI_UM_VALID == 1 && PFI_UM_OVERFLOW == 0 {
         pfi_note_type_reach(programs, count)
+        if !pfi_enum_apply(programs, count) {
+            print("error[module_enum_identity]: unresolved or ambiguous enum owner\n")
+            PFI_UM_VALID = 0
+            return 0 - 2
+        }
     } else {
         ast_type_reach_reset()
     }
@@ -3731,4 +3736,470 @@ pub fn builtin_shadow_apply_items(items: Option<Box<ItemList> >) -> i64 with IO,
     PFI_MANGLE_USER = 0
     PFI_T_COUNT = 0
     PFI_RENAMED_TOTAL - before
+}
+
+// Resolve enum owners before the checker, specializer and lowering flatten the
+// module graph. Keep source spellings for unique declarations. The pointers
+// borrow the loaded programs only for the duration of pfi_enum_apply.
+var PFI_ENUM_NODE: [i64; 4096] = [0; 4096]
+var PFI_ENUM_MOD: [i64; 4096] = [0; 4096]
+var PFI_ENUM_HASH: [i64; 4096] = [0; 4096]
+var PFI_ENUM_DUP: [i64; 4096] = [0; 4096]
+var PFI_ENUM_COUNT: i64 = 0
+var PFI_ENUM_ITEMS: i64 = 0
+var PFI_ENUM_ERROR: i64 = 0
+var PFI_ENUM_COLLISION: i64 = 0
+
+fn pfi_enum_symbol(k: i64) -> Name with Mut, Panic, Div, Alloc {
+    let node = PFI_ENUM_NODE[k as usize] as *mut ItemList
+    let n = (*node).head.name
+    if PFI_ENUM_DUP[k as usize] == 0 { return n }
+    if n.len > 376 {
+        PFI_ENUM_ERROR = 1
+        return empty_name()
+    }
+    var buf: [i8; 384] = n.buf
+    let base = str_concat(str_from_bytes(buf, n.len), "")
+    let suffix = str_concat("$e", io_trace_i64_string(PFI_ENUM_MOD[k as usize]))
+    make_name(str_concat(base, suffix))
+}
+
+fn pfi_enum_find(n: Name, from: i64, imported: bool) -> i64 with Mut, Panic, Div, Alloc {
+    let h = ast_name_hash(n)
+    var found: i64 = 0 - 1
+    var i: i64 = 0
+    while i < PFI_ENUM_COUNT {
+        if PFI_ENUM_HASH[i as usize] == h {
+            let node = PFI_ENUM_NODE[i as usize] as *mut ItemList
+            if name_eq(n, (*node).head.name) {
+                let owner = PFI_ENUM_MOD[i as usize]
+                if owner == from { return i }
+                if visibility_to_bool((*node).head.visibility) && ast_type_reaches(from, owner, h, imported, 0) {
+                    if found == 0 - 1 { found = i } else { found = 0 - 2 }
+                }
+            }
+        }
+        i = i + 1
+    }
+    found
+}
+
+fn pfi_enum_qualified(q: Name, n: Name) -> i64 with Mut, Panic, Div, Alloc {
+    var cur = PFI_ENUM_ITEMS as *mut ItemList
+    var ord: i64 = 0
+    var result: i64 = 0 - 1
+    while cur != 0 as *mut ItemList {
+        if (*cur).head.kind == ItemKind::ItemUse {
+            let path = (*cur).head.use_path
+            var last = path.seg_count - 1
+            if pfi_use_named(PFI_CUR_MOD, ord) { last = last - 1 }
+            let tgt = pfi_use_target(PFI_CUR_MOD, ord)
+            if tgt >= 0 && last >= 0 {
+                if name_eq(q, ast_path_range_name(path, 0, last)) || name_eq(q, ast_path_range_name(path, last, last)) {
+                    let k = pfi_enum_find(n, tgt, true)
+                    if k >= 0 {
+                        let node = PFI_ENUM_NODE[k as usize] as *mut ItemList
+                        if !visibility_to_bool((*node).head.visibility) { return 0 - 2 }
+                        if result >= 0 && result != k { return 0 - 2 }
+                        result = k
+                    }
+                }
+            }
+            ord = ord + 1
+        }
+        cur = pfi_itemlist_next(cur)
+    }
+    result
+}
+
+fn pfi_enum_path(path: AstPath, trailing: i64) -> AstPath with Mut, Panic, Div, Alloc {
+    let idx = path.seg_count - trailing - 1
+    if idx < 0 || (idx == 0 && PFI_ENUM_COLLISION == 0) { return path }
+    let n = ast_path_range_name(path, idx, idx)
+    let h = ast_name_hash(n)
+    var known = false
+    var i: i64 = 0
+    while i < PFI_ENUM_COUNT && !known {
+        if PFI_ENUM_HASH[i as usize] == h && (idx > 0 || PFI_ENUM_DUP[i as usize] != 0) {
+            let node = PFI_ENUM_NODE[i as usize] as *mut ItemList
+            known = name_eq(n, (*node).head.name)
+        }
+        i = i + 1
+    }
+    if !known { return path }
+    var k: i64 = 0 - 1
+    if idx > 0 {
+        k = pfi_enum_qualified(ast_path_range_name(path, 0, idx - 1), n)
+    } else {
+        k = pfi_enum_find(n, PFI_CUR_MOD, false)
+    }
+    if k < 0 {
+        PFI_ENUM_ERROR = 1
+        return path
+    }
+    let symbol = pfi_enum_symbol(k)
+    var parts = StringList { head_buf: symbol.buf, head_len: symbol.len, tail: None }
+    if trailing == 1 {
+        let v = ir_path_last_name(path)
+        parts.tail = Some(Box::new(StringList { head_buf: v.buf, head_len: v.len, tail: None }))
+    }
+    AstPath { seg_count: trailing + 1, segments: parts }
+}
+
+fn pfi_enum_type(x: Option<Box<TypeExpr> >) with Mut, Panic, Div, Alloc {
+    match x {
+        None => {}
+        Some(b) => {
+            (*b).path = pfi_enum_path((*b).path, 0)
+            pfi_enum_type_children((*b))
+        }
+    }
+}
+
+fn pfi_enum_type_children(x: TypeExpr) with Mut, Panic, Div, Alloc {
+    pfi_enum_type(x.inner)
+    pfi_enum_types(x.type_args)
+}
+
+fn pfi_enum_types(x: Option<Box<TypeExprList> >) with Mut, Panic, Div, Alloc {
+    var cur = x
+    var more = true
+    while more {
+        match cur {
+            None => { more = false }
+            Some(l) => {
+                (*l).head.path = pfi_enum_path((*l).head.path, 0)
+                pfi_enum_type_children((*l).head)
+                cur = (*l).tail
+            }
+        }
+    }
+}
+
+fn pfi_enum_params(x: Option<Box<ParamList> >) with Mut, Panic, Div, Alloc {
+    var cur = x
+    var more = true
+    while more {
+        match cur {
+            None => { more = false }
+            Some(l) => {
+                (*l).head.ty.path = pfi_enum_path((*l).head.ty.path, 0)
+                pfi_enum_type_children((*l).head.ty)
+                cur = (*l).tail
+            }
+        }
+    }
+}
+
+fn pfi_enum_closures(x: Option<Box<ClosureParamList> >) with Mut, Panic, Div, Alloc {
+    var cur = x
+    var more = true
+    while more {
+        match cur {
+            None => { more = false }
+            Some(l) => {
+                (*l).head.ty.path = pfi_enum_path((*l).head.ty.path, 0)
+                pfi_enum_type_children((*l).head.ty)
+                cur = (*l).tail
+            }
+        }
+    }
+}
+
+fn pfi_enum_fields(x: Option<Box<FieldDefList> >) with Mut, Panic, Div, Alloc {
+    var cur = x
+    var more = true
+    while more {
+        match cur {
+            None => { more = false }
+            Some(l) => {
+                (*l).head.ty.path = pfi_enum_path((*l).head.ty.path, 0)
+                pfi_enum_type_children((*l).head.ty)
+                cur = (*l).tail
+            }
+        }
+    }
+}
+
+fn pfi_enum_variants(x: Option<Box<VariantDefList> >) with Mut, Panic, Div, Alloc {
+    var cur = x
+    var more = true
+    while more {
+        match cur {
+            None => { more = false }
+            Some(l) => {
+                pfi_enum_fields((*l).head.fields)
+                cur = (*l).tail
+            }
+        }
+    }
+}
+
+fn pfi_enum_patterns(x: Option<Box<PatternList> >) with Mut, Panic, Div, Alloc {
+    var cur = x
+    var more = true
+    while more {
+        match cur {
+            None => { more = false }
+            Some(l) => {
+                (*l).head.path = pfi_enum_path((*l).head.path, 1)
+                pfi_enum_patterns((*l).head.sub_patterns)
+                pfi_enum_pat_fields((*l).head.pat_fields)
+                cur = (*l).tail
+            }
+        }
+    }
+}
+
+fn pfi_enum_pat_fields(x: Option<Box<PatFieldList> >) with Mut, Panic, Div, Alloc {
+    var cur = x
+    var more = true
+    while more {
+        match cur {
+            None => { more = false }
+            Some(l) => {
+                (*l).head.pattern.path = pfi_enum_path((*l).head.pattern.path, 1)
+                pfi_enum_patterns((*l).head.pattern.sub_patterns)
+                pfi_enum_pat_fields((*l).head.pattern.pat_fields)
+                cur = (*l).tail
+            }
+        }
+    }
+}
+
+fn pfi_enum_arms(x: Option<Box<MatchArmList> >) with Mut, Panic, Div, Alloc {
+    var cur = x
+    var more = true
+    while more {
+        match cur {
+            None => { more = false }
+            Some(l) => {
+                (*l).head.pattern.path = pfi_enum_path((*l).head.pattern.path, 1)
+                pfi_enum_patterns((*l).head.pattern.sub_patterns)
+                pfi_enum_pat_fields((*l).head.pattern.pat_fields)
+                pfi_enum_expr((*l).head.guard)
+                (*l).head.body.path = pfi_enum_path((*l).head.body.path, 1)
+                pfi_enum_expr_children((*l).head.body)
+                cur = (*l).tail
+            }
+        }
+    }
+}
+
+fn pfi_enum_args(x: Option<Box<ExprList> >) with Mut, Panic, Div, Alloc {
+    var cur = x
+    var more = true
+    while more {
+        match cur {
+            None => { more = false }
+            Some(l) => {
+                (*l).head.path = pfi_enum_path((*l).head.path, 1)
+                pfi_enum_expr_children((*l).head)
+                cur = (*l).tail
+            }
+        }
+    }
+}
+
+fn pfi_enum_values(x: Option<Box<StructFieldList> >) with Mut, Panic, Div, Alloc {
+    var cur = x
+    var more = true
+    while more {
+        match cur {
+            None => { more = false }
+            Some(l) => {
+                (*l).head.value.path = pfi_enum_path((*l).head.value.path, 1)
+                pfi_enum_expr_children((*l).head.value)
+                cur = (*l).tail
+            }
+        }
+    }
+}
+
+fn pfi_enum_stmts(x: Option<Box<StmtList> >) with Mut, Panic, Div, Alloc {
+    var cur = x
+    var more = true
+    while more {
+        match cur {
+            None => { more = false }
+            Some(l) => {
+                pfi_enum_type((*l).head.ty)
+                pfi_enum_expr((*l).head.expr)
+                pfi_enum_expr((*l).head.target)
+                cur = (*l).tail
+            }
+        }
+    }
+}
+
+fn pfi_enum_expr(x: Option<Box<Expr> >) with Mut, Panic, Div, Alloc {
+    match x {
+        None => {}
+        Some(b) => {
+            (*b).path = pfi_enum_path((*b).path, 1)
+            pfi_enum_expr_children((*b))
+        }
+    }
+}
+
+fn pfi_enum_block(x: Option<Box<Block> >) with Mut, Panic, Div, Alloc {
+    match x {
+        None => {}
+        Some(b) => {
+            pfi_enum_stmts((*b).stmts)
+        }
+    }
+}
+
+fn pfi_enum_expr_children(x: Expr) with Mut, Panic, Div, Alloc {
+    pfi_enum_expr(x.left)
+    pfi_enum_expr(x.right)
+    pfi_enum_expr(x.else_expr)
+    pfi_enum_expr(x.closure_body)
+    pfi_enum_block(x.block)
+    pfi_enum_block(x.handler_block)
+    pfi_enum_args(x.args)
+    pfi_enum_arms(x.arms)
+    pfi_enum_values(x.fields)
+    pfi_enum_type(x.cast_type)
+    pfi_enum_types(x.type_args)
+    pfi_enum_type(x.closure_return)
+    pfi_enum_closures(x.closure_params)
+}
+
+fn pfi_enum_items(x: Option<Box<ItemList> >) with Mut, Panic, Div, Alloc {
+    var node = pfi_itemlist_ptr(x)
+    while node != 0 as *mut ItemList {
+        pfi_enum_type((*node).head.type_alias_ty)
+        match (*node).head.fn_def {
+            None => {}
+            Some(b) => {
+                pfi_enum_params((*b).params)
+                pfi_enum_type((*b).return_type)
+                pfi_enum_stmts((*b).body.stmts)
+            }
+        }
+        match (*node).head.struct_def {
+            None => {}
+            Some(b) => {
+                pfi_enum_fields((*b).fields)
+            }
+        }
+        match (*node).head.enum_def {
+            None => {}
+            Some(b) => {
+                pfi_enum_variants((*b).variants)
+            }
+        }
+        match (*node).head.impl_def {
+            None => {}
+            Some(b) => {
+                (*b).target_type.path = pfi_enum_path((*b).target_type.path, 0)
+                pfi_enum_type_children((*b).target_type)
+                pfi_enum_items((*b).methods)
+            }
+        }
+        node = pfi_itemlist_next(node)
+    }
+}
+
+fn pfi_enum_imports(items: Option<Box<ItemList> >) with Mut, Panic, Div, Alloc {
+    var node = pfi_itemlist_ptr(items)
+    var ord: i64 = 0
+    while node != 0 as *mut ItemList {
+        if (*node).head.kind == ItemKind::ItemUse {
+            let tgt = pfi_use_target(PFI_CUR_MOD, ord)
+            if tgt >= 0 && !(*node).head.use_glob {
+                var ip = pfi_importlist_ptr((*node).head.use_items)
+                while ip != 0 as *mut ImportItemList {
+                    let k = pfi_enum_find((*ip).head, tgt, true)
+                    if k >= 0 { (*ip).head = pfi_enum_symbol(k) }
+                    ip = pfi_importlist_next(ip)
+                }
+                if pfi_use_named(PFI_CUR_MOD, ord) && (*node).head.use_path.seg_count >= 2 {
+                    let n = ir_path_last_name((*node).head.use_path)
+                    let j = pfi_enum_find(n, tgt, true)
+                    if j >= 0 {
+                        pfi_sl_set_last_box((*node).head.use_path.segments.tail, pfi_enum_symbol(j))
+                    }
+                }
+            }
+            ord = ord + 1
+        }
+        node = pfi_itemlist_next(node)
+    }
+}
+
+fn pfi_enum_apply(programs: &! [Program; 256], count: i64) -> bool with Mut, Panic, Div, Alloc {
+    PFI_ENUM_COUNT = 0
+    PFI_ENUM_COLLISION = 0
+    PFI_ENUM_ERROR = 0
+    var m: i64 = 0
+    while m < count {
+        var prog: Program = (*programs)[m as usize]
+        var node = pfi_itemlist_ptr(prog.items)
+        while node != 0 as *mut ItemList {
+            if (*node).head.kind == ItemKind::ItemEnum {
+                let k = PFI_ENUM_COUNT
+                if k >= 4096 { return false }
+                let n = (*node).head.name
+                let h = ast_name_hash(n)
+                PFI_ENUM_NODE[k as usize] = node as i64
+                PFI_ENUM_MOD[k as usize] = m
+                PFI_ENUM_HASH[k as usize] = h
+                PFI_ENUM_DUP[k as usize] = 0
+                var j: i64 = 0
+                while j < k {
+                    if PFI_ENUM_HASH[j as usize] == h {
+                        let other = PFI_ENUM_NODE[j as usize] as *mut ItemList
+                        if name_eq(n, (*other).head.name) && PFI_ENUM_MOD[j as usize] != m {
+                            PFI_ENUM_DUP[j as usize] = 1
+                            PFI_ENUM_DUP[k as usize] = 1
+                            PFI_ENUM_COLLISION = 1
+                        }
+                    }
+                    j = j + 1
+                }
+                PFI_ENUM_COUNT = k + 1
+            }
+            node = pfi_itemlist_next(node)
+        }
+        m = m + 1
+    }
+    if PFI_ENUM_COUNT == 0 { return true }
+    // Delay edits to declarations and use paths until every lookup is done.
+    m = 0
+    while m < count {
+        var unit: Program = (*programs)[m as usize]
+        PFI_CUR_MOD = m
+        PFI_ENUM_ITEMS = pfi_itemlist_ptr(unit.items) as i64
+        pfi_enum_items(unit.items)
+        m = m + 1
+    }
+    if PFI_ENUM_COLLISION != 0 {
+        m = 0
+        while m < count {
+            var src: Program = (*programs)[m as usize]
+            PFI_CUR_MOD = m
+            pfi_enum_imports(src.items)
+            m = m + 1
+        }
+        var i: i64 = 0
+        while i < PFI_ENUM_COUNT {
+            if PFI_ENUM_DUP[i as usize] != 0 {
+                let decl = PFI_ENUM_NODE[i as usize] as *mut ItemList
+                let symbol = pfi_enum_symbol(i)
+                (*decl).head.name = symbol
+                match (*decl).head.enum_def {
+                    None => { return false }
+                    Some(en) => { (*en).name = symbol }
+                }
+            }
+            i = i + 1
+        }
+        pfi_note_type_reach(programs, count)
+    }
+    PFI_ENUM_ITEMS = 0
+    PFI_CUR_MOD = 0
+    PFI_ENUM_ERROR == 0
 }
