@@ -1439,7 +1439,23 @@ pub fn evidence_reads_record(op: i64) -> bool { op == 319 || op == 342 || op == 
 
 // The sample stamp follows the path. A reader also supplies its own
 // reference tick and maximum age. Neither is controlled by the file.
-pub fn evidence_input_offset(op: i64) -> i64 {
+// directory_fd is a local policy argument before the observations.
+// It is never serialized and cannot be supplied by the sample.
+pub fn evidence_input_offset(e: &Expr, op: i64) -> i64 with Mut, Panic, Div, Alloc {
+    if op == 350 {
+        var cur = (*e).args
+        var i: i64 = 0
+        while i <= 8 {
+            match cur {
+                Some(a) => {
+                    if i == 8 && name_eq_lit((*a).label,"directory_fd") { return 9 }
+                    cur = (*a).tail
+                }
+                None => break
+            }
+            i = i+1
+        }
+    }
     if op == 347 { return 6 }
     if op == 348 || op == 350 { return 8 }
     if op == 349 { return 9 } // exclusive receipt path follows the time policy
@@ -1447,9 +1463,9 @@ pub fn evidence_input_offset(op: i64) -> i64 {
     2
 }
 
-pub fn evidence_record_arity(op: i64, width: i64) -> i64 {
+pub fn evidence_record_arity(e: &Expr, op: i64, width: i64) -> i64 with Mut, Panic, Div, Alloc {
     if evidence_reads_record(op) && !evidence_expects_inputs(op) { return 3 }
-    evidence_input_offset(op)+width
+    evidence_input_offset(e,op)+width
 }
 
 // A route is a closed set of locally declared contracts. Compute the
@@ -1517,7 +1533,8 @@ pub fn evidence_call_shape(e: &Expr, op: i64) -> EvidenceShape with Mut, Panic, 
     while true {
         match cur {
             Some(a) => {
-                if (*a).label.len > 0 || (!record && pos == 6 && k <= 96) {
+                let directory = op == 350 && pos == 8 && name_eq_lit((*a).label,"directory_fd")
+                if ((*a).label.len > 0 && !directory) || (!record && pos == 6 && k <= 96) {
                     if pos < 3 || ((*a).label.len > 0 && !name_eq_lit((*a).label,"ceiling")) { return bad }
                     match (*a).tail { Some(_) => return bad, None => {} }
                     let number = evidence_literal_input(&(*a).head)
@@ -1550,7 +1567,7 @@ pub fn evidence_call_shape(e: &Expr, op: i64) -> EvidenceShape with Mut, Panic, 
     var rule = empty_evidence_rule()
     let result = evidence_program(&!rule,k)
     if record {
-        if result < 0 || pos != evidence_record_arity(op,rule.arity) { return bad }
+        if result < 0 || pos != evidence_record_arity(e,op,rule.arity) { return bad }
         return EvidenceShape { signed_record: false, minimum: 0, tag: tag, width: rule.arity, limit: limit, rule: rule, result: result }
     }
     let width = pos-2

@@ -10403,7 +10403,7 @@ fn acquisition_path(lo: &! Lowerer, buf: i64, device_word: i64) -> i64 with Mut,
 
 // Encode nonnegative i64s as fixed-width decimal. No host byte order,
 // separators, NUL bytes or machine-specific pointers in the representation.
-fn record_write(lo: &! Lowerer, path: i64, words: i64, count: i64, failed: i64, device_word: i64) with Mut, Panic, Div, IO, Alloc {
+fn record_write(lo: &! Lowerer, path: i64, words: i64, count: i64, failed: i64, device_word: i64, directory_fd: i64) with Mut, Panic, Div, IO, Alloc {
     let buf = lowerer_fresh_reg_mut(lo)
     lowerer_emit_mut(lo,ir_alloc_array(buf,count*19*8,count*19))
     let size = lowerer_emit_i64_const_mut(lo,count*19)
@@ -10437,10 +10437,14 @@ fn record_write(lo: &! Lowerer, path: i64, words: i64, count: i64, failed: i64, 
     let dst = lowerer_fresh_reg_mut(lo)
     let name = make_name("__sounio.record.write")
     let id = lowerer_find_or_add_fn_id_mut(lo,name)
-    let tail = ir_reg_list_cons(buf,Some(Box::new(ir_reg_list_single(size))))
+    // Negative IR register means the ordinary path API. The public
+    // directory_fd argument is checked before reaching this call.
+    let parent = if directory_fd < 0 { lowerer_emit_i64_const_mut(lo,0-100) } else { directory_fd }
+    let sizes = ir_reg_list_cons(size,Some(Box::new(ir_reg_list_single(parent))))
+    let tail = ir_reg_list_cons(buf,Some(Box::new(sizes)))
     let target = if device_word > 0 { acquisition_path(lo,buf,device_word) } else { path }
     let args = ir_reg_list_cons(target,Some(Box::new(tail)))
-    lowerer_emit_mut(lo,ir_call(dst,id,name,Some(Box::new(args)),3))
+    lowerer_emit_mut(lo,ir_call(dst,id,name,Some(Box::new(args)),4))
     record_require(lo,dst,BinaryOp::OpEq,size,failed)
 }
 
@@ -51979,7 +51983,8 @@ impl Lowerer {
             var max_age: i64 = 0
             var receipt_path: i64 = 0
             let sample = evidence_sample(op)
-            let offset = evidence_input_offset(op)
+            var directory_fd: i64 = 0-1
+            let offset = evidence_input_offset(e,op)
             if record || replay {
                 let p = lo.fo_lower_nth_arg_value(&(*e).args,if discover { 1 } else { 2 })
                 lo = p.0
@@ -52010,6 +52015,10 @@ impl Lowerer {
                             let receipt = lo.fo_lower_nth_arg_value(&(*e).args,8)
                             lo = receipt.0
                             receipt_path = receipt.1
+                        } else if op == 350 && offset == 9 {
+                            let parent = lo.fo_lower_nth_arg_value(&(*e).args,8)
+                            lo = parent.0
+                            directory_fd = parent.1
                         }
                     }
                 }
@@ -52079,7 +52088,15 @@ impl Lowerer {
                 // Exclusive linkat decides the winner. Never precheck or unlink it.
                 if op == 349 || op == 350 {
                     let device_word = if op == 350 { prefix-3 } else { 0 }
-                    record_write(&!lo,receipt_path,words,claim+2,outside,device_word)
+                    if op == 350 && offset == 9 {
+                        // Linux interprets dirfd as int. Reject truncation
+                        // and AT_FDCWD before attempting any publication.
+                        let low = lowerer_emit_i64_const_mut(&!lo,0)
+                        let high = lowerer_emit_i64_const_mut(&!lo,2147483647)
+                        record_require(&!lo,directory_fd,BinaryOp::OpGe,low,outside)
+                        record_require(&!lo,directory_fd,BinaryOp::OpLe,high,outside)
+                    }
+                    record_write(&!lo,receipt_path,words,claim+2,outside,device_word,directory_fd)
                 }
                 // No rejected record supplies an identity to a handler.
                 if discover { lowerer_emit_mut(&!lo,ir_copy(study,candidate)) }
@@ -52090,7 +52107,7 @@ impl Lowerer {
                 let magnitude = model_magnitude(&!lo,value,sign,zero)
                 ev_set(&!lo,words,claim,sign)
                 ev_set(&!lo,words,claim+1,magnitude)
-                record_write(&!lo,path,words,claim+2,outside,0)
+                record_write(&!lo,path,words,claim+2,outside,0,0-1)
             }
             if recover {
                 // Preserve the witness ABI at offsets 0 and 1. Never read an
