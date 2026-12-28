@@ -14109,12 +14109,17 @@ fn lower_worker_spawn(lo: &! Lowerer, expr: &Expr) -> i64 with Mut, Panic, Div, 
     if fid < 0 {
         lowerer_emit_mut(lo, ir_call_indirect(value, lifted.1, None, 0))
     } else {
-        let entry = (*lo).direct_closure_entry(fid)
-        if entry.fn_id < 0 || entry.def_fn != (*lo).current_fn {
-            lowerer_mark_hard_error(lo)
-            return value
+        let idx = (*lo).find_closure_cap_idx(fid)
+        if idx < 0 { lowerer_mark_hard_error(lo) return value }
+        let caps = (*lo).closure_caps
+        let count = (*caps).entries[idx as usize].cap_count
+        var args: Option<Box<IrRegList>> = None
+        var i = count
+        while i > 0 {
+            i = i - 1
+            args = ir_reg_list_prepend((*caps).entries[idx as usize].caps[i as usize], args)
         }
-        lowerer_emit_mut(lo, ir_call(value, fid, ir_empty_name(), closure_direct_args(entry,None), entry.cap_count))
+        lowerer_emit_mut(lo, ir_call(value, fid, ir_empty_name(), args, count))
     }
     worker_publish(lo, value, pid, rd, wr, parent, zero)
 }
@@ -50932,12 +50937,14 @@ impl Lowerer {
         var i: i64 = 0
         var good = make_name("")
         var bad = make_name("")
-        let arity = if op == 311 { 2 } else { 3 }
+        var premise = ir_empty_name()
+        let arity = if op == 311 { 2 } else if op == 312 { 4 } else { 3 }
         while i < arity {
             match cur {
                 Some(a) => {
                     if i == 1 { good = (*a).head.name }
                     if i == 2 { bad = (*a).head.name }
+                    if i == 3 { premise = (*a).head.name }
                     cur = (*a).tail
                     i = i+1
                 }
@@ -50955,6 +50962,17 @@ impl Lowerer {
         lowerer_emit_mut(&!lo,ir_copy(result,ok.1))
         lowerer_emit_mut(&!lo,ir_jump(done))
         lowerer_emit_mut(&!lo,ir_label(failed))
+        if op == 312 {
+            let domain = lowerer_fresh_label_mut(&!lo)
+            let one = lowerer_emit_i64_const_mut(&!lo,1)
+            let outside = worker_binary(&!lo,reason,BinaryOp::OpEq,one)
+            lowerer_emit_mut(&!lo,ir_branch_true(outside,domain))
+            let retry = lo.emit_runtime_call1(premise,reason)
+            lo = retry.0
+            lowerer_emit_mut(&!lo,ir_copy(result,retry.1))
+            lowerer_emit_mut(&!lo,ir_jump(done))
+            lowerer_emit_mut(&!lo,ir_label(domain))
+        }
         let err = lo.emit_runtime_call1(bad,reason)
         lo = err.0
         lowerer_emit_mut(&!lo,ir_copy(result,err.1))
@@ -50965,15 +50983,15 @@ impl Lowerer {
     fn lower_model_call(self, e: &Expr, op: i64) -> (Lowerer,i64) with Mut, Panic, Div, Alloc, IO {
         var lo = self
         if op >= 313 && op <= 316 { return lo.lower_parallel_evidence(e,op != 314,op) }
-        if op >= 309 && op <= 311 { return lo.lower_recovery(e,op) }
+        if op >= 309 && op <= 312 { return lo.lower_recovery(e,op) }
         if op != 298 && op != 307 && op != 308 {
             let packet = lo.fo_lower_nth_arg_value(&(*e).args,0)
             lo = packet.0
             if op == 299 { return (lo,packet.1) }
-            if op == 295 {
+            if op == 295 || op == 296 {
                 let wire = ev_get(&!lo,packet.1,0)
                 let radix = lowerer_emit_i64_const_mut(&!lo,256)
-                let id = worker_binary(&!lo,wire,BinaryOp::OpDiv,radix)
+                let id = worker_binary(&!lo,wire,if op == 295 { BinaryOp::OpDiv } else { BinaryOp::OpRem },radix)
                 return (lo,id)
             }
             let word = ev_get(&!lo,packet.1,1)

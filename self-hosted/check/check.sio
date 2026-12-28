@@ -3531,6 +3531,7 @@ fn invariant_framed_named_type(rank: i64, frame: Name, inner_ty: TypeEntry) -> T
 fn checker_lower_named_type_with_args_mut(c: *mut Checker, path: AstPath, type_args: Option<Box<TypeExprList> >, span: Span) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
     let name = checker_copy_string_list_to_name(path.segments)
     if name_eq_lit(name,"FiniteEvidence") || name_eq_lit(name,"EvidencePayload") ||
+       name_eq_lit(name,"DomainFailure") || name_eq_lit(name,"PremiseFailure") ||
        name_eq_lit(name,"EvidenceAttempt") || name_eq_lit(name,"EvidenceFailure") {
         return checker_evidence_annotation(c,name,type_args,span)
     }
@@ -11496,6 +11497,9 @@ fn checker_check_stmts_inplace(c: *mut Checker, opt: Option<Box<StmtList> >) -> 
                     checker_report_transfer(c, (*list).head.span, code)
                 }
                 if !is_tail_expr && (*list).head.kind == StmtKind::StmtExpr {
+                    if last_ty.kind == TypeKind::TyEvidenceAttempt || last_ty.kind == TypeKind::TyEvidenceFailure {
+                        checker_report_error_at_inplace(c,(*list).head.span,470,0,0,0)
+                    }
                     epi42_check_discarded_stmt_expr_inplace(c, (*list).head)
                 }
                 CHECK_EXPECTED_MONO_ENUM_IDX = 0 - 1
@@ -29775,7 +29779,7 @@ fn evidence_group_signature(c: *mut Checker, e: &Expr, parallel: bool, op: i64) 
 }
 
 fn checker_model_recovery(c: *mut Checker, e: &Expr, op: i64) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
-    let arity = if op == 310 { 1 } else if op == 311 { 2 } else { 3 }
+    let arity = if op == 310 { 1 } else if op == 311 { 2 } else if op == 312 { 4 } else { 3 }
     var cur = (*e).args
     var result = ty_error()
     var tag: i64 = 0
@@ -29787,7 +29791,7 @@ fn checker_model_recovery(c: *mut Checker, e: &Expr, op: i64) -> TypeEntry with 
                 if i == 0 {
                     let cap = checker_check_expr_inplace(c,(*a).head)
                     if op == 310 {
-                        if cap.kind != TypeKind::TyEvidenceFailure { break }
+                        if cap.kind != TypeKind::TyEvidenceFailure && cap.kind != TypeKind::TyDomainFailure && cap.kind != TypeKind::TyPremiseFailure { break }
                         result = ty_i64()
                     } else if cap.kind != TypeKind::TyEvidenceAttempt { break }
                     tag = cap.array_size
@@ -29803,7 +29807,11 @@ fn checker_model_recovery(c: *mut Checker, e: &Expr, op: i64) -> TypeEntry with 
                     match sig.params {
                         Some(p) => {
                             match (*p).tail { Some(_) => break, None => {} }
-                            let expected = if op == 311 { TypeKind::TyEvidenceAttempt } else if i == 2 { TypeKind::TyEvidenceFailure } else { TypeKind::TyFiniteWitness }
+                            var expected = TypeKind::TyFiniteWitness
+                            if op == 311 { expected = TypeKind::TyEvidenceAttempt }
+                            if op == 309 && i == 2 { expected = TypeKind::TyEvidenceFailure }
+                            if op == 312 && i == 2 { expected = TypeKind::TyDomainFailure }
+                            if op == 312 && i == 3 { expected = TypeKind::TyPremiseFailure }
                             if (*p).head.ty.kind != expected || (*p).head.ty.array_size != tag { break }
                         }
                         None => break
@@ -29851,7 +29859,12 @@ fn checker_evidence_annotation(c: *mut Checker, base: Name, args: Option<Box<Typ
                         i = i+1
                     }
                     if i != name.len || study_id == 0 { break }
-                    let kind = if name_eq_lit(base,"EvidenceAttempt") { TypeKind::TyEvidenceAttempt } else if name_eq_lit(base,"EvidenceFailure") { TypeKind::TyEvidenceFailure } else if payload { TypeKind::TyEvidencePayload } else { TypeKind::TyFiniteWitness }
+                    var kind = TypeKind::TyFiniteWitness
+                    if name_eq_lit(base,"DomainFailure") { kind = TypeKind::TyDomainFailure }
+                    if name_eq_lit(base,"PremiseFailure") { kind = TypeKind::TyPremiseFailure }
+                    if name_eq_lit(base,"EvidenceAttempt") { kind = TypeKind::TyEvidenceAttempt }
+                    if name_eq_lit(base,"EvidenceFailure") { kind = TypeKind::TyEvidenceFailure }
+                    if payload { kind = TypeKind::TyEvidencePayload }
                     return ty_evidence_packet(kind,evidence_tag(study_id,k))
                 } else if pos == 1 {
                     if !name_eq(name,spec_metric_name(k)) { break }
@@ -29877,7 +29890,7 @@ fn checker_evidence_call(c: *mut Checker, e: &Expr, op: i64) -> TypeEntry with M
         return ty_error()
     }
     if op >= 313 && op <= 316 { return checker_parallel_evidence(c,e,op != 314,op) }
-    if op >= 309 && op <= 311 { return checker_model_recovery(c,e,op) }
+    if op >= 309 && op <= 312 { return checker_model_recovery(c,e,op) }
     if op == 307 || op == 308 {
         if op == 307 { checker_require_effect_mut(c,(*e).span,3,467) }
         let shape = evidence_shape(e)
@@ -29913,7 +29926,7 @@ fn checker_evidence_call(c: *mut Checker, e: &Expr, op: i64) -> TypeEntry with M
                             return ty_evidence_packet(TypeKind::TyEvidencePayload,t.array_size)
                         }
                         if t.kind == TypeKind::TyEvidencePayload {
-                            if op == 295 { return ty_i64() }
+                            if op == 295 || op == 296 { return ty_i64() }
                             let flag = evidence_flag(t.array_size%256)
                             if op == 300 && !flag { return ty_i64() }
                             if op == 301 && flag { return ty_bool() }
@@ -35041,6 +35054,8 @@ fn print_type_name(ty: TypeEntry) with IO, Mut, Panic, Div, Alloc {
             }
             print(">")
         }
+        TypeKind::TyDomainFailure => print("DomainFailure")
+        TypeKind::TyPremiseFailure => print("PremiseFailure")
         TypeKind::TyEvidenceAttempt => print("EvidenceAttempt")
         TypeKind::TyEvidenceFailure => print("EvidenceFailure")
         TypeKind::TyFiniteWitness => print("FiniteEvidence")
@@ -37924,6 +37939,7 @@ fn print_error_message(code: i64) with IO, Mut, Panic, Div {
     if code == 451 { print("no feasible robust precision plan") return }
     if code == 450 { print("invalid robust precision contract, lineage or correlation domain") return }
     if code == 473 { print("invalid worker input, result, join or recovery signature") return }
+    if code == 470 { print("an evidence attempt must be consumed exactly once") return }
     if code == 471 { print("invalid evidence transition or handler signature") return }
     if code == 464 { print("invalid finite evidence inputs, domain or premise") return }
     if code == 465 { print("evidence operations require Epistemic") return }
