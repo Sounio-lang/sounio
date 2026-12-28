@@ -168,3 +168,59 @@ end FiltrationPrefix
 #print axioms FiltrationPrefix.callable_return
 #print axioms FiltrationPrefix.trace_accounting
 #print axioms FiltrationPrefix.balanced_trace
+
+namespace FiltrationPrefix
+
+-- The specification compares identities. The implementation sees only
+-- the live count and the count inherited from the nearest loop.
+inductive Exit where
+  | leaveLoop
+  | nextIteration
+  | leaveFunction
+
+def expectedExit (edge : Exit) (inner outer : List Phase) : Bool :=
+  match edge with
+  | .leaveFunction => decide (inner ++ outer = [])
+  | .leaveLoop | .nextIteration => decide (inner ++ outer = outer)
+
+def countExit (edge : Exit) (live inherited : Nat) : Bool :=
+  match edge with
+  | .leaveFunction => live == 0
+  | .leaveLoop | .nextIteration => live == inherited
+
+theorem exit_correspondence (edge : Exit) (inner outer : List Phase) :
+    countExit edge (inner ++ outer).length outer.length =
+      expectedExit edge inner outer := by
+  cases edge <;> apply Bool.eq_iff_iff.mpr <;>
+    simp only [countExit, expectedExit, beq_iff_eq, decide_eq_true_eq]
+  · exact frame_exact inner outer
+  · exact frame_exact inner outer
+  · exact List.length_eq_zero_iff
+
+theorem exit_after_trace {inner : List Phase} {d : Int}
+    (edge : Exit) (outer : List Phase) (h : Trace [] d inner) :
+    countExit edge (outer.length + d.toNat) outer.length =
+      expectedExit edge inner outer := by
+  have eq := trace_accounting h
+  simp only [List.length_nil] at eq
+  have size : outer.length + d.toNat = (inner ++ outer).length := by
+    rw [List.length_append]
+    omega
+  rw [size, exit_correspondence]
+
+-- The fixture opens disjoint groups of outer and local handles. The
+-- source generator emits closes after the tested edge to isolate the
+-- early-exit diagnostic from the ordinary end-of-block check.
+def exitRows : IO Unit := do
+  for (name,edge) in [("break", Exit.leaveLoop), ("continue", Exit.nextIteration),
+                       ("return", Exit.leaveFunction)] do
+    for inherited in [:3] do
+      for live in [:3] do
+        let outer := (List.range inherited).map Phase.ready
+        let inner := (List.range live).map fun i => Phase.ready (inherited+i)
+        IO.println s!"{name} {inherited} {live} {expectedExit edge inner outer}"
+
+end FiltrationPrefix
+
+#print axioms FiltrationPrefix.exit_correspondence
+#print axioms FiltrationPrefix.exit_after_trace

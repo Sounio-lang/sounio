@@ -13,17 +13,98 @@ if [[ ${1:-} == --proof ]]; then
         "${LEAN_BIN:-lean}" -DwarningAsError=true -o "$tmp/$f.olean" "$f.lean" | tee -a "$tmp/audit"
     done
     require_nonempty_file "$tmp/audit"
-    [[ $(count_matches "^'(TestMartingales|PredictableEvidence|FiltrationPrefix)\\." "$tmp/audit") == 47 ]]
+    [[ $(count_matches "^'(TestMartingales|PredictableEvidence|FiltrationPrefix)\\." "$tmp/audit") == 49 ]]
     if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/audit"; then exit 1; fi
     printf 'import FiltrationPrefix\n#eval FiltrationPrefix.rows\n' >"$tmp/rows.lean"
     "${LEAN_BIN:-lean}" "$tmp/rows.lean" >"$tmp/rows"
     diff -u ../tests/compiler/robust_many/filtration.expected "$tmp/rows"
+    printf 'import FiltrationPrefix\n#eval FiltrationPrefix.exitRows\n' >"$tmp/edges.lean"
+    "${LEAN_BIN:-lean}" "$tmp/edges.lean" >"$tmp/edges"
+    diff -u ../tests/compiler/robust_many/filtration_edges.expected "$tmp/edges"
     echo FILTRATION_PROOFS_OK
     exit 0
 fi
-[[ $# == 0 ]]
 source scripts/lib/resolve_souc.sh
 sounio_require_souc
+# Materialize the same lexical configurations for each loop dispatcher.
+# Only the program under test takes the edge. The fallthrough path always
+# closes every handle, so a rejection must come from the early exit.
+edge_program() {
+    local shape=$1 edge=$2 inherited=$3 live=$4 k
+    echo 'fn main() -> i64 with Epistemic, IO, Mut, Panic, Div {'
+    for ((k=0; k<inherited; k++)); do
+        echo "    let outer$k = open_filtration(500,50000,123456,\"bits.dat\")"
+    done
+    echo '    var i: i64 = 0'
+    case "$shape" in
+        while) echo '    while i < 2 {' ;;
+        loop)  echo '    loop { if i == 2 { break }' ;;
+        for)   echo '    for index in 0..2 {' ;;
+    esac
+    echo '        i = i+1'
+    for ((k=0; k<live; k++)); do
+        echo "        let local$k = open_filtration(500,50000,123456,\"bits.dat\")"
+    done
+    if [[ $edge == return ]]; then
+        echo '        if i == 1 { print("return\n") return 0 }'
+    else
+        echo "        if i > 0 { $edge }"
+    fi
+    echo '        print("missed edge\n")'
+    for ((k=0; k<live; k++)); do
+        echo "        let localDone$k = close_filtration(local$k)"
+    done
+    echo '    }'
+    for ((k=0; k<inherited; k++)); do
+        echo "    let outerDone$k = close_filtration(outer$k)"
+    done
+    echo '    print_int(i) print("\n")'
+    echo '    0'
+    echo '}'
+}
+
+check_edges() {
+    local shape edge inherited live ok name rc expected accepted=0 rejected=0
+    printf '01234561' >"$tmp/bits.dat"
+    while read -r edge inherited live ok; do
+        for shape in while loop for; do
+            name="edge_${shape}_${edge}_${inherited}_${live}"
+            edge_program "$shape" "$edge" "$inherited" "$live" >"$tmp/$name.sio"
+            rc=0
+            "$SOUC_BIN" build "$tmp/$name.sio" -o "$tmp/$name" >"$tmp/log" 2>&1 || rc=$?
+            if [[ $ok == true ]]; then
+                [[ $rc == 0 && -x "$tmp/$name" ]] || { cat "$tmp/log"; exit 1; }
+                expected=1
+                if [[ $edge == continue ]]; then expected=2; fi
+                if [[ $edge == return ]]; then expected=return; fi
+                (cd "$tmp"; timeout 10 "./$name" >actual)
+                printf '%s\n' "$expected" | diff -u - "$tmp/actual"
+                if [[ ${ROBUST_ARM64:-0} == 1 ]]; then
+                    "$SOUC_BIN" build "$tmp/$name.sio" --target aarch64-linux -o "$tmp/$name.arm" >"$tmp/log" 2>&1 || { cat "$tmp/log"; exit 1; }
+                    (cd "$tmp"; timeout 10 qemu-aarch64 "./$name.arm" >actual)
+                    printf '%s\n' "$expected" | diff -u - "$tmp/actual"
+                fi
+                accepted=$((accepted+1))
+            else
+                if [[ $ok != false || $rc != 1 || -e "$tmp/$name" ]] || ! grep -Fq 'error[E476]' "$tmp/log" ||
+                   grep -F 'error[E' "$tmp/log" | grep -Fv 'error[E476]' >/dev/null; then
+                    echo "Expected E476 for $name"
+                    cat "$tmp/log"
+                    exit 1
+                fi
+                rejected=$((rejected+1))
+            fi
+        done
+    done <tests/compiler/robust_many/filtration_edges.expected
+    [[ $accepted == 21 && $rejected == 60 ]]
+    echo "FILTRATION_EDGES_OK accepted=$accepted rejected=$rejected"
+}
+if [[ ${1:-} == --edges ]]; then
+    check_edges
+    exit 0
+fi
+[[ $# == 0 ]]
+check_edges
 identity=tests/compiler/robust_many/prefix_identity.sio
 "$SOUC_BIN" build "$identity" -o "$tmp/identity"
 [[ $(timeout 10 "$tmp/identity") == 37 ]]

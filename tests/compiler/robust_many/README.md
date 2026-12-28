@@ -167,6 +167,19 @@ The flow test covers both bit values on Linux x86-64 and optionally QEMU
 AArch64. The spawn variant runs on Linux x86-64. The fourteen rejection
 controls require an appropriate diagnostic and no output executable.
 
+Run `bash scripts/ci/filtration_prefix_gate.sh --edges` for the exit
+matrix alone. The proof gate regenerates filtration_edges.expected from
+an identity-based Lean specification. For each exit, zero to two outer
+and zero to two local acquisitions give nine configurations. The gate
+instantiates each in while, loop and for bodies, yielding 81 programs.
+Fallthrough closes all handles. The intended edge either returns a
+marker, breaks on iteration one or continues through iteration two.
+Twenty-one accepted programs execute. The remaining sixty must report
+E476 without another error code or executable. The correspondence
+theorem relates the count test to the identity specification for any
+local trace in the model. The 81 programs check the implementation
+on finite cases.
+
 The file starts with seven ASCII decimal study digits followed by at most
 19,998 binary digits. Alpha is in millionths (1..999999), study ID in
 1..1000000. An exhausted stream retains its last prefix. Status 1 indicates
