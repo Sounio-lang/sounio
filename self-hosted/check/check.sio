@@ -381,6 +381,8 @@ pub struct Checker {
     pub in_closure_body: bool,
     pub history_defs: Option<Box<HistoryDef> >,
     pub open_prefixes: i64,
+    // Live obligations inherited by the nearest loop body.
+    pub prefix_loop_base: i64,
     pub multitest_count: i64,
     pub multitest_corrected: bool,
     pub last_literal_int: i64,
@@ -2917,6 +2919,7 @@ pub fn checker_new() -> Checker with Mut, Panic, Div, Alloc {
         in_closure_body: false,
         history_defs: None,
         open_prefixes: 0,
+        prefix_loop_base: 0,
         multitest_count: 0,
         multitest_corrected: false,
         last_literal_int: 0,
@@ -3067,6 +3070,7 @@ pub fn checker_init_in_place(raw: *mut Checker) with Mut, Panic, Div, Alloc {
     (*raw).current_sig_name = empty_name()
     (*raw).in_closure_body = false
     (*raw).open_prefixes = 0
+    (*raw).prefix_loop_base = 0
     (*raw).history_defs = None
     (*raw).multitest_count = 0
     (*raw).multitest_corrected = false
@@ -3184,6 +3188,8 @@ fn checker_store_from_value(dst: *mut Checker, src: Checker) with Mut, Panic, Di
     (*dst).last_literal_int = src.last_literal_int
     (*dst).last_literal_float = src.last_literal_float
     (*dst).last_literal_kind = src.last_literal_kind
+    (*dst).open_prefixes = src.open_prefixes
+    (*dst).prefix_loop_base = src.prefix_loop_base
     (*dst).loop_depth = src.loop_depth
     (*dst).loop_takes_value = src.loop_takes_value
     (*dst).loop_break_seen = src.loop_break_seen
@@ -11261,6 +11267,16 @@ fn prefix_mark(c: *mut Checker, s: &Stmt, xs: Option<Box<PrefixBinding> >) -> Op
     xs
 }
 
+// prefix_mark only resolves bindings from its own statement list.
+// Thus a body can neither consume nor replace a pre-existing obligation.
+// Equality with the entry count means the entire local suffix is empty.
+// A reveal and its successor preserve one obligation until close.
+fn prefix_exit_loses_obligation(kind: ExprKind, live: i64, inherited: i64) -> bool {
+    if kind == ExprKind::ExprReturn { return live != 0 }
+    if kind == ExprKind::ExprBreak || kind == ExprKind::ExprContinue { return live != inherited }
+    false
+}
+
 fn prefix_finish(c: *mut Checker, xs: Option<Box<PrefixBinding> >) with Mut, Panic, Div, Alloc, IO {
     var cur = xs
     while true {
@@ -11788,6 +11804,11 @@ fn checker_check_return_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with
     epi40_note_return(c, e.left)
     let unconsumed = borrow_count_unconsumed_from(&(*c).borrows, (*c).borrows.return_start)
     checker_report_unconsumed_count_inplace(c, unconsumed)
+    // An unannotated closure constrains its result at the first
+    // explicit return. Later returns and the tail must agree.
+    if (*c).in_closure_body && (*c).current_return_type.kind == TypeKind::TyUnknown && val_ty.kind != TypeKind::TyNever {
+        (*c).current_return_type = val_ty
+    }
     match e.left {
         Some(val_expr) => {
             // `return expr` must get the same four-axis epistemic enforcement as the
@@ -11937,7 +11958,7 @@ fn checker_check_expr_group_b_inplace(c: *mut Checker, e: Expr) -> (bool, TypeEn
     } else { return (false, ty_error()) }
 }
 fn checker_check_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
-    if (*c).open_prefixes > 0 && (e.kind == ExprKind::ExprReturn || e.kind == ExprKind::ExprBreak || e.kind == ExprKind::ExprContinue) {
+    if prefix_exit_loses_obligation(e.kind,(*c).open_prefixes,(*c).prefix_loop_base) {
         checker_report_error_at_inplace(c,e.span,476,0,0,0)
     }
     if checker_expr_depth_exceeded((*c).expr_depth) {
@@ -12808,6 +12829,7 @@ fn checker_loop_break_join_inplace(c: *mut Checker, span: Span, v: Expr, vt: Typ
 // builds Madaros sizes a by-value tuple holding a struct wrongly, refuses
 // `saved.2` ("tuple index out of bounds") and emits a wrong load for it.
 pub struct LoopValueSaved {
+    pub prefix_base: i64,
     pub takes_value: i64,
     pub break_seen: bool,
     pub break_ty: TypeEntry,
@@ -12817,10 +12839,12 @@ pub struct LoopValueSaved {
 // the enclosing loop's state, which checker_loop_value_leave_inplace restores.
 fn checker_loop_value_enter_inplace(c: *mut Checker, takes_value: i64) -> LoopValueSaved with Mut {
     let saved = LoopValueSaved {
+        prefix_base: (*c).prefix_loop_base,
         takes_value: (*c).loop_takes_value,
         break_seen: (*c).loop_break_seen,
         break_ty: (*c).loop_break_ty,
     }
+    (*c).prefix_loop_base = (*c).open_prefixes
     (*c).loop_takes_value = takes_value
     (*c).loop_break_seen = false
     (*c).loop_break_ty = ty_unit()
@@ -12832,6 +12856,7 @@ fn checker_loop_value_enter_inplace(c: *mut Checker, takes_value: i64) -> LoopVa
 fn checker_loop_value_leave_inplace(c: *mut Checker, saved: LoopValueSaved) -> TypeEntry with Mut {
     var result = ty_unit()
     if (*c).loop_break_seen { result = (*c).loop_break_ty }
+    (*c).prefix_loop_base = saved.prefix_base
     (*c).loop_takes_value = saved.takes_value
     (*c).loop_break_seen = saved.break_seen
     (*c).loop_break_ty = saved.break_ty
@@ -15035,12 +15060,18 @@ fn checker_check_block_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
         required[0] = 6
         checker_check_callee_effects_named_inplace(c, e.span, required, 1, make_name("spawn"))
         let outer_return = (*c).current_return_type
+        let saved_open = (*c).open_prefixes
+        let saved_base = (*c).prefix_loop_base
+        (*c).open_prefixes = 0
+        (*c).prefix_loop_base = 0
         let outer_loop = (*c).loop_depth
         let outer_start = (*c).borrows.return_start
         (*c).current_return_type = ty_i64()
         (*c).borrows.return_start = (*c).borrows.count
         (*c).loop_depth = 0
         let result = checker_check_opt_block_inplace(c, e.block)
+        (*c).open_prefixes = saved_open
+        (*c).prefix_loop_base = saved_base
         (*c).loop_depth = outer_loop
         (*c).borrows.return_start = outer_start
         (*c).current_return_type = outer_return
@@ -16854,7 +16885,7 @@ fn checker_check_closure_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry wit
     let params = params_pair.0
     let param_count = params_pair.1
 
-    let ret_ty = checker_lower_opt_closure_return_inplace(c, e.closure_return)
+    let declared_return = checker_lower_opt_closure_return_inplace(c, e.closure_return)
 
     let saved_effects = (*c).current_effects
     let saved_effect_count = (*c).current_effect_count
@@ -16884,7 +16915,20 @@ fn checker_check_closure_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry wit
     (*c).in_closure_body = true
     let prior_return_start = (*c).borrows.return_start
     (*c).borrows.return_start = outer_borrow_count
+    let saved_open = (*c).open_prefixes
+    let saved_base = (*c).prefix_loop_base
+    (*c).open_prefixes = 0
+    (*c).prefix_loop_base = 0
+    let saved_return = (*c).current_return_type
+    (*c).current_return_type = declared_return
+    let saved_loop = (*c).loop_depth
+    (*c).loop_depth = 0
     let body_ty = checker_check_opt_expr_inplace(c, e.closure_body)
+    (*c).open_prefixes = saved_open
+    (*c).prefix_loop_base = saved_base
+    (*c).loop_depth = saved_loop
+    let ret_ty = (*c).current_return_type
+    (*c).current_return_type = saved_return
     (*c).borrows.return_start = prior_return_start
     (*c).in_closure_body = saved_in_closure
 
@@ -45866,6 +45910,9 @@ impl Checker {
         // Check expression depth limit
         let depth_pair = self.check_expr_depth(e.span)
         var c = depth_pair.0
+        if prefix_exit_loses_obligation(e.kind,c.open_prefixes,c.prefix_loop_base) {
+            c = c.report_error_at(e.span,476,0,0,0)
+        }
         if !depth_pair.1 {
             return (c, ty_error())
         }
@@ -50475,6 +50522,8 @@ impl Checker {
         type_env_bind_mut(&!c.env, e.name, checker_iteration_element(c.structs, iter_pair.1), false)
         c.loop_depth = c.loop_depth + 1
         c.borrows = c.borrows.release_exclusive_borrows()
+        let lv_prefix_base = c.prefix_loop_base
+        c.prefix_loop_base = c.open_prefixes
         let lv_saved_takes = c.loop_takes_value
         let lv_saved_seen = c.loop_break_seen
         let lv_saved_ty = c.loop_break_ty
@@ -50482,6 +50531,7 @@ impl Checker {
         c.loop_break_seen = false
         let body_pair = c.check_opt_block(e.block)
         c = body_pair.0
+        c.prefix_loop_base = lv_prefix_base
         c.loop_takes_value = lv_saved_takes
         c.loop_break_seen = lv_saved_seen
         c.loop_break_ty = lv_saved_ty
@@ -50511,6 +50561,8 @@ impl Checker {
         // Without this, the second iteration would fail because the first
         // iteration's exclusive borrows are still active.
         c.borrows = c.borrows.release_exclusive_borrows()
+        let lv_prefix_base = c.prefix_loop_base
+        c.prefix_loop_base = c.open_prefixes
         let lv_saved_takes = c.loop_takes_value
         let lv_saved_seen = c.loop_break_seen
         let lv_saved_ty = c.loop_break_ty
@@ -50518,6 +50570,7 @@ impl Checker {
         c.loop_break_seen = false
         let body_pair = c.check_opt_block(e.block)
         c = body_pair.0
+        c.prefix_loop_base = lv_prefix_base
         c.loop_takes_value = lv_saved_takes
         c.loop_break_seen = lv_saved_seen
         c.loop_break_ty = lv_saved_ty
@@ -50536,6 +50589,8 @@ impl Checker {
         c.loop_depth = c.loop_depth + 1
         // Release exclusive borrows before checking loop body (same as while loops)
         c.borrows = c.borrows.release_exclusive_borrows()
+        let lv_prefix_base = c.prefix_loop_base
+        c.prefix_loop_base = c.open_prefixes
         let lv_saved_takes = c.loop_takes_value
         let lv_saved_seen = c.loop_break_seen
         let lv_saved_ty = c.loop_break_ty
@@ -50545,6 +50600,7 @@ impl Checker {
         c = pair.0
         var loop_ty = ty_unit()
         if c.loop_break_seen { loop_ty = c.loop_break_ty }
+        c.prefix_loop_base = lv_prefix_base
         c.loop_takes_value = lv_saved_takes
         c.loop_break_seen = lv_saved_seen
         c.loop_break_ty = lv_saved_ty
@@ -50558,6 +50614,10 @@ impl Checker {
             required[0] = 6
             var c = self.check_callee_effects(e.span, required, 1)
             let outer_return = c.current_return_type
+            let saved_open = c.open_prefixes
+            let saved_base = c.prefix_loop_base
+            c.open_prefixes = 0
+            c.prefix_loop_base = 0
             let outer_loop = c.loop_depth
             let outer_start = c.borrows.return_start
             c.current_return_type = ty_i64()
@@ -50566,6 +50626,8 @@ impl Checker {
             let body = c.check_opt_block(e.block)
             c = body.0
             c.current_return_type = outer_return
+            c.open_prefixes = saved_open
+            c.prefix_loop_base = saved_base
             c.loop_depth = outer_loop
             c.borrows.return_start = outer_start
             if !checker_worker_word(body.1) {
@@ -50586,6 +50648,11 @@ impl Checker {
         // types_compatible_structural without ever inspecting validity or provenance,
         // so gating the subsumption call on `!ret_ok` meant it never ran for the
         // (common) equal-inner-type case.
+        // An unannotated closure constrains its result at the first
+        // explicit return. Later returns and the tail must agree.
+        if c.in_closure_body && c.current_return_type.kind == TypeKind::TyUnknown && val_ty.kind != TypeKind::TyNever {
+            c.current_return_type = val_ty
+        }
         match e.left {
             Some(val_expr) => {
                 var ret_ok = checker_contextual_expr_compatible(*val_expr, val_ty, c.current_return_type) || checker_observation_boundary(val_ty, c.current_return_type, has_effect_id(c.current_effects, c.current_effect_count, 13))
@@ -51094,7 +51161,7 @@ impl Checker {
         // Lower return type annotation (if present) or use unknown
         let ret_pair = c.lower_opt_closure_return(e.closure_return)
         c = ret_pair.0
-        let ret_ty = ret_pair.1
+        let declared_return = ret_pair.1
 
         // Save current effects, clear for inference
         let saved_effects = c.current_effects
@@ -51118,9 +51185,28 @@ impl Checker {
             capture_seed_i = capture_seed_i + 1
         }
 
-        // Check body expression
+        // Explicit returns discharge only the closure body.
+        let prior_return_start = c.borrows.return_start
+        c.borrows.return_start = outer_borrow_count
+        let saved_in_closure = c.in_closure_body
+        c.in_closure_body = true
+        let saved_open = c.open_prefixes
+        let saved_base = c.prefix_loop_base
+        c.open_prefixes = 0
+        c.prefix_loop_base = 0
+        let saved_return = c.current_return_type
+        c.current_return_type = declared_return
+        let saved_loop = c.loop_depth
+        c.loop_depth = 0
         let body_pair = c.check_opt_expr(e.closure_body)
         c = body_pair.0
+        c.open_prefixes = saved_open
+        c.prefix_loop_base = saved_base
+        c.loop_depth = saved_loop
+        let ret_ty = c.current_return_type
+        c.current_return_type = saved_return
+        c.borrows.return_start = prior_return_start
+        c.in_closure_body = saved_in_closure
         let body_ty = body_pair.1
 
         // Infer return type from body if not annotated

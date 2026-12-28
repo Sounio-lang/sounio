@@ -1,0 +1,1 @@
+Allow loop exits that preserve inherited evidence obligations. Check local returns inside workers and annotated closures independently of the enclosing function, and reject jumps from closures into enclosing loops.
