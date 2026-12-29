@@ -17,7 +17,7 @@ use hlir::opt_strategy::*
 use lexer::span::{Span}
 use parser::parser::{mk_expr}
 use hlir::builder::{hlir_builder_add_param, hlir_builder_bind_var, hlir_builder_bind_var_with_slot, hlir_builder_current_block, hlir_builder_emit, hlir_builder_emit_alloca, hlir_builder_emit_binary, hlir_builder_emit_branch, hlir_builder_emit_call_direct, hlir_builder_emit_cast, hlir_builder_emit_cond_branch, hlir_builder_emit_const_bool, hlir_builder_emit_const_float, hlir_builder_emit_const_int, hlir_builder_emit_get_element_ptr, hlir_builder_emit_get_field_ptr, hlir_builder_emit_load, hlir_builder_emit_return, hlir_builder_emit_return_void, hlir_builder_emit_select, hlir_builder_emit_store, hlir_builder_emit_unary, hlir_builder_emit_xor_convolution, hlir_builder_enter_scope, hlir_builder_exit_scope, hlir_builder_finish, hlir_builder_fresh_block, hlir_builder_fresh_value, hlir_builder_lookup_slot, hlir_builder_lookup_slot_type, hlir_builder_lookup_var, hlir_builder_new, hlir_builder_set_current_block, hlir_builder_set_terminator, hlir_module_builder_add_function, hlir_module_builder_add_global, hlir_module_builder_add_typedef, hlir_module_builder_finish, hlir_module_builder_fresh_func_id, hlir_module_builder_new}
-use hlir::ir::{hlir_cayley_dickson_xor_convolution, hlir_const_null, hlir_const_string, hlir_const_unit, hlir_empty_name, hlir_function_add_effect, hlir_function_lookup_local_type, hlir_function_register_local, hlir_global_new, hlir_instr_const, hlir_instr_copy, hlir_instr_extract_value, hlir_instr_insert_value, hlir_instr_new, hlir_name_eq, hlir_name_from_str, hlir_phi_entry_empty, hlir_switch_case_empty, hlir_term_switch, hlir_term_unreachable, HlirSwitchCase, hlir_type_array, hlir_type_bool, hlir_type_contest, hlir_type_f32, hlir_type_f64, hlir_type_i16, hlir_type_i32, hlir_type_i64, hlir_type_i8, hlir_type_knowledge, hlir_type_octonion, hlir_type_ptr, hlir_type_robust, hlir_type_sedenion, hlir_type_u16, hlir_type_u32, hlir_type_u64, hlir_type_u8, hlir_type_validated, hlir_type_void, hlir_typedef_struct}
+use hlir::ir::{hlir_cayley_dickson_xor_convolution, hlir_const_null, hlir_const_string, hlir_const_unit, hlir_empty_name, hlir_function_add_effect, hlir_function_lookup_local_type, hlir_function_register_local, hlir_global_new, hlir_instr_const, hlir_instr_copy, hlir_instr_extract_value, hlir_instr_insert_value, hlir_instr_new, hlir_name_eq, hlir_name_from_str, hlir_phi_entry_empty, hlir_struct_field_empty, hlir_switch_case_empty, hlir_term_switch, hlir_term_unreachable, HlirSwitchCase, hlir_type_array, hlir_type_bool, hlir_type_contest, hlir_type_f32, hlir_type_f64, hlir_type_i16, hlir_type_i32, hlir_type_i64, hlir_type_i8, hlir_type_knowledge, hlir_type_octonion, hlir_type_ptr, hlir_type_robust, hlir_type_sedenion, hlir_type_u16, hlir_type_u32, hlir_type_u64, hlir_type_u8, hlir_type_validated, hlir_type_void, hlir_typedef_struct}
 
 // ============================================================================
 // Constants
@@ -2387,9 +2387,68 @@ pub fn hlir_lower_expr_list(
     }
 }
 
-pub fn hlir_lower_field_access(state: HlirLowerState, base: i64, field: i64) -> (HlirLowerState, i64) with Mut, Panic {
+// HlirName and Name are structurally identical; the hash helper takes the AST form.
+fn hlir_ast_name_from_hlir(n: HlirName) -> Name {
+    Name { buf: n.buf, len: n.len }
+}
+
+// Type of the field at `field_idx` of the struct value `base`, from the literal that
+// produced it. Void when the base is not a struct literal, and the caller falls back.
+fn hlir_lower_struct_field_ty(state: HlirLowerState, base: i64, field_idx: i64) -> HlirType with Mut, Panic, Div {
+    // A `var` struct is read through its slot, so follow the store into the slot to the
+    // literal that produced the value.
+    var src = base
+    var hop: i64 = 0
+    while hop < 4 {
+        var moved = false
+        var bi: i64 = 0
+        while bi < state.builder.func.block_count {
+            let blk = state.builder.func.blocks[bi as usize]
+            var ii: i64 = 0
+            while ii < blk.instr_count {
+                let x = blk.instrs[ii as usize]
+                if x.op_kind == HLIR_OP_LOAD && x.result == src && x.src != src {
+                    src = x.src
+                    moved = true
+                } else if x.op_kind == HLIR_OP_STORE && x.store_ptr == src && x.store_value != src {
+                    src = x.store_value
+                    moved = true
+                }
+                ii = ii + 1
+            }
+            bi = bi + 1
+        }
+        if !moved { hop = 4 }
+        hop = hop + 1
+    }
+    var bi: i64 = 0
+    while bi < state.builder.func.block_count {
+        let blk = state.builder.func.blocks[bi as usize]
+        var ii: i64 = 0
+        while ii < blk.instr_count {
+            let x = blk.instrs[ii as usize]
+            if x.op_kind == HLIR_OP_STRUCT && x.result == src {
+                var fi: i64 = 0
+                while fi < x.struct_field_count {
+                    let f = x.struct_fields[fi as usize]
+                    if hlir_ast_name_hash(hlir_ast_name_from_hlir(f.name)) % 16 == field_idx {
+                        return f.ty
+                    }
+                    fi = fi + 1
+                }
+            }
+            ii = ii + 1
+        }
+        bi = bi + 1
+    }
+    hlir_type_void()
+}
+
+pub fn hlir_lower_field_access(state: HlirLowerState, base: i64, field: i64) -> (HlirLowerState, i64) with Mut, Panic, Div {
     let ptr_pair = hlir_lower_get_field_ptr(state, base, field, hlir_type_ptr(-1))
-    hlir_lower_load(ptr_pair.0, ptr_pair.1, hlir_type_i64())
+    var fty = hlir_lower_struct_field_ty(ptr_pair.0, base, field)
+    if fty.kind == HlirTypeKind::HlirTypeVoid { fty = hlir_type_i64() }
+    hlir_lower_load(ptr_pair.0, ptr_pair.1, fty)
 }
 
 fn hlir_lower_value_type(state: HlirLowerState, value_id: i64) -> HlirType {
@@ -2847,6 +2906,34 @@ pub fn hlir_lower_block_from_ast(state: HlirLowerState, block: Block) -> HlirLow
     s
 }
 
+struct HlirStructFieldsResult {
+    state: HlirLowerState,
+    fields: [HlirStructFieldEntry; 128],
+    count: i64,
+}
+
+// Lower a struct literal's field values and keep them paired with their names.
+fn hlir_lower_struct_fields(state: HlirLowerState, list: Option<Box<StructFieldList>>, acc: [HlirStructFieldEntry; 128], count: i64) -> HlirStructFieldsResult with Mut, Panic, Div, Alloc {
+    match list {
+        Some(node) => {
+            var s = state
+            var out = acc
+            let next_count = if count < 128 { count + 1 } else { count }
+            let value_pair = hlir_lower_expr(s, (*node).head.value)
+            s = value_pair.0
+            if count < 128 {
+                out[count as usize] = HlirStructFieldEntry {
+                    name: hlir_name_from_str(hlir_ast_name_to_string((*node).head.name)),
+                    value_id: value_pair.1,
+                    ty: hlir_lower_value_type(s, value_pair.1),
+                }
+            }
+            hlir_lower_struct_fields(s, (*node).tail, out, next_count)
+        }
+        None => HlirStructFieldsResult { state: state, fields: acc, count: count },
+    }
+}
+
 pub fn hlir_lower_struct_field_values(state: HlirLowerState, fields: Option<Box<StructFieldList>>) -> HlirLowerState with Mut, Panic, Div, Alloc {
     match fields {
         Some(list) => {
@@ -3263,9 +3350,13 @@ pub fn hlir_lower_expr(state: HlirLowerState, expr: Expr) -> (HlirLowerState, i6
     }
 
     if expr.kind == ExprKind::ExprStructLit {
-        s = hlir_lower_struct_field_values(s, expr.fields)
-        s = hlir_lower_report_error(s)
-        return hlir_lower_unit(s)
+        let sf = hlir_lower_struct_fields(s, expr.fields, [hlir_struct_field_empty(); 128], 0)
+        s = sf.state
+        if sf.count == 0 {
+            s = hlir_lower_report_error(s)
+            return hlir_lower_unit(s)
+        }
+        return hlir_lower_struct_lit(s, "", sf.fields, sf.count, hlir_type_void())
     }
 
     if expr.kind == ExprKind::ExprArrayLit || expr.kind == ExprKind::ExprTupleLit {

@@ -682,8 +682,8 @@ it fixes anything. Line numbers are as measured at `3868c1805`.
   and global load/store through a slice parameter. Every one of those is pinned
   by a golden in `tests/gpu/gate_ptx_scalar_literals.sh` or
   `tests/gpu/gate_ptx_codegen.sh`.
-- **What still refuses.** Struct and tuple literals, `select`, and
-  algebraic-effect operations. Codegen refusals name the construct; the
+- **What still refuses.** Tuple literals, `select`, and algebraic-effect
+  operations. Codegen refusals name the construct; the
   aggregate and `select` shapes are refused earlier, at HLIR lowering, as
   `HLIR_LOWERING_REFUSED`. Either way no PTX is written.
 - **Array literals — CLOSED (2026-12-29).** An array literal lives in a
@@ -694,6 +694,15 @@ it fixes anything. Line numbers are as measured at `3868c1805`.
   constant-size literals of at most 64 elements, one frame per kernel, and the
   frame is per thread (it is not shared memory). Pins: `array_local` and
   `array_local_f64` in `tests/gpu/gate_ptx_scalar_literals.sh`.
+- **Struct literals — CLOSED (2026-12-29).** A struct literal is 16 eight-byte
+  slots in the same per-thread local frame, and a field lives at
+  `(name hash % 16) * 8` — the same index the field-access lowering already
+  used. A field read is typed by the field, so an `f64` field loads as `f64`
+  rather than through a blanket `i64`, and a `var` struct keeps the local space
+  through its slot. Bounds: the 16-slot hash layout means two field names that
+  collide share a slot, and a field read through anything but a literal or a
+  `var` slot falls back to `i64`. Pins: `struct_local` and
+  `struct_local_assign` in `tests/gpu/gate_ptx_scalar_literals.sh`.
 - **Calls to a user function — CLOSED by inlining (2026-12-29).** A call used
   to vanish from the kernel. The callee's blocks are now appended to the
   caller's op stream under a register and block-id offset, its arguments are

@@ -19,7 +19,7 @@ use gpu::metal::*
 use gpu::cuda_tile::*
 use gpu::epistemic_spirv::*
 use hlir::ir::*
-use hlir::lower::{hlir_type_from_code}
+use hlir::lower::{hlir_ast_name_hash, hlir_type_from_code}
 use io::trace::{io_write_bytes_to_file}
 use gpu::spirv::*
 use gpu::kaxi_backend::*
@@ -1970,7 +1970,7 @@ fn hlir_gpu_shift_instr(instr: HlirInstr, base: i64, bofs: i64) -> HlirInstr {
 // register and block-id offset, the arguments are copied into its parameter
 // registers, and each return copies into the call's result. Registers are global in
 // this emitter, so the offset is all the renaming needed -- no PTX call ABI.
-fn hlir_gpu_inline_call(kernel: GpuKernelIr, instr: HlirInstr, ci: i64) -> GpuKernelIr with Mut, Panic {
+fn hlir_gpu_inline_call(kernel: GpuKernelIr, instr: HlirInstr, ci: i64) -> GpuKernelIr with Mut, Panic, Div {
     var k = kernel
     let callee = HLIR_GPU_CALLEES[ci as usize]
     if callee.param_count != instr.call_arg_count || callee.block_count == 0 || HLIR_GPU_INLINE_DEPTH >= 8 {
@@ -2206,7 +2206,7 @@ fn hlir_gpu_intrinsic_axis(n: HlirName, prefix_len: i64) -> i64 {
     0 - 1
 }
 
-fn hlir_instr_to_gpu_ops(kernel: GpuKernelIr, instr: HlirInstr) -> GpuKernelIr with Mut, Panic {
+fn hlir_instr_to_gpu_ops(kernel: GpuKernelIr, instr: HlirInstr) -> GpuKernelIr with Mut, Panic, Div {
     var k = kernel
     let op_kind = instr.op_kind
 
@@ -2309,6 +2309,10 @@ fn hlir_instr_to_gpu_ops(kernel: GpuKernelIr, instr: HlirInstr) -> GpuKernelIr w
             // f64 consumer read a second dead one.
             mv.ty = hlir_gpu_tag_to_type(HLIR_GPU_ALLOCA_SLOTS[instr.src as usize])
             k = gpu_kernel_append_op(k, mv)
+            // A slot holding a frame address yields one on read.
+            if HLIR_GPU_LOCAL_ADDR[instr.src as usize] && instr.result >= 0 && instr.result < 2048 {
+                HLIR_GPU_LOCAL_ADDR[instr.result as usize] = true
+            }
         } else {
             var op = gpu_op_new()
             op.opcode = GpuOpcode::GpuLoadGlobal
@@ -2335,6 +2339,10 @@ fn hlir_instr_to_gpu_ops(kernel: GpuKernelIr, instr: HlirInstr) -> GpuKernelIr w
             mv.rhs_imm = 0
             mv.ty = slot_ty
             k = gpu_kernel_append_op(k, mv)
+            // A slot holding a frame address keeps addressing the local space.
+            if src >= 0 && src < 2048 && HLIR_GPU_LOCAL_ADDR[src] && instr.store_ptr >= 0 && instr.store_ptr < 2048 {
+                HLIR_GPU_LOCAL_ADDR[instr.store_ptr as usize] = true
+            }
         } else {
             var st_ty = if instr.ty.kind == HlirTypeKind::HlirTypeVoid { GpuType::GpuI64 } else { hlir_type_kind_to_gpu(instr.ty.kind) }
             var gsrc = instr.store_value
@@ -2531,6 +2539,70 @@ fn hlir_instr_to_gpu_ops(kernel: GpuKernelIr, instr: HlirInstr) -> GpuKernelIr w
                 k = gpu_kernel_append_op(k, st)
                 ei = ei + 1
             }
+        }
+    } else if op_kind == HLIR_OP_STRUCT {
+        // A struct literal is 16 eight-byte slots in the per-thread local frame; a field
+        // lives at (name hash % 16) * 8, the same index the field-access lowering uses.
+        let off = (k.local_bytes + 7) / 8 * 8
+        k.local_bytes = off + 128
+        var fr = gpu_op_new()
+        fr.opcode = GpuOpcode::GpuLocalFrame
+        fr.dst_reg = instr.result
+        fr.ty = GpuType::GpuU64
+        k = gpu_kernel_append_op(k, fr)
+        var ad = gpu_op_new()
+        ad.opcode = GpuOpcode::GpuAddImm
+        ad.dst_reg = instr.result
+        ad.lhs_reg = instr.result
+        ad.rhs_imm = off
+        ad.ty = GpuType::GpuU64
+        k = gpu_kernel_append_op(k, ad)
+        if instr.result >= 0 && instr.result < 2048 {
+            HLIR_GPU_LOCAL_ADDR[instr.result as usize] = true
+        }
+        var fi: i64 = 0
+        while fi < instr.struct_field_count {
+            let fent = instr.struct_fields[fi as usize]
+            let fidx = hlir_ast_name_hash(hlir_name_to_name(fent.name)) % 16
+            let fa = HLIR_GPU_TEMP_REG
+            HLIR_GPU_TEMP_REG = HLIR_GPU_TEMP_REG + 1
+            var fo = gpu_op_new()
+            fo.opcode = GpuOpcode::GpuAddImm
+            fo.dst_reg = fa
+            fo.lhs_reg = instr.result
+            fo.rhs_imm = fidx * 8
+            fo.ty = GpuType::GpuU64
+            k = gpu_kernel_append_op(k, fo)
+            var st = gpu_op_new()
+            st.opcode = GpuOpcode::GpuStoreGlobal
+            st.addr_reg = fa
+            st.src_reg = fent.value_id
+            st.ty = if fent.ty.kind == HlirTypeKind::HlirTypeVoid { GpuType::GpuU64 } else { hlir_type_kind_to_gpu(fent.ty.kind) }
+            st.memory_space = GpuMemorySpace::GpuMemLocal
+            k = gpu_kernel_append_op(k, st)
+            fi = fi + 1
+        }
+    } else if op_kind == HLIR_OP_GET_FIELD_PTR {
+        // base + field_index * 8, in the base's space.
+        let scale = HLIR_GPU_TEMP_REG
+        HLIR_GPU_TEMP_REG = HLIR_GPU_TEMP_REG + 1
+        var sc = gpu_op_new()
+        sc.opcode = GpuOpcode::GpuAddImm
+        sc.dst_reg = scale
+        sc.lhs_reg = 0 - 1
+        sc.rhs_imm = instr.field_index * 8
+        sc.ty = GpuType::GpuU64
+        k = gpu_kernel_append_op(k, sc)
+        var ad2 = gpu_op_new()
+        ad2.opcode = GpuOpcode::GpuAdd
+        ad2.dst_reg = instr.result
+        ad2.lhs_reg = instr.base
+        ad2.rhs_reg = scale
+        ad2.ty = GpuType::GpuU64
+        ad2.dst_ty = GpuType::GpuU64
+        k = gpu_kernel_append_op(k, ad2)
+        if instr.base >= 0 && instr.base < 2048 && HLIR_GPU_LOCAL_ADDR[instr.base as usize] && instr.result >= 0 && instr.result < 2048 {
+            HLIR_GPU_LOCAL_ADDR[instr.result as usize] = true
         }
     } else if op_kind == HLIR_OP_UNARY {
         // P0.8.1: this used to emit `sub dst, %<reg 0>, src` for every unary op. Register 0

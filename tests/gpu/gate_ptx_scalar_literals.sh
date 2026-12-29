@@ -149,6 +149,12 @@ lowered var_local_inferred 'st\.global\.f64 \[%rd[0-9]+\], %fd[0-9]+;' 'cvt\.rzi
 lowered array_local        'st\.local\.s64 \[%rd[0-9]+\], %rd[0-9]+;' 'st\.global\.s64 \[%rd[0-9]+\], %rd[0-9]+;\n.*\[%rd[0-9]+\], %rd'
 # ... and the element class follows the literal, with a variable index.
 lowered array_local_f64    'ld\.local\.f64 %fd[0-9]+, \[%rd[0-9]+\];' 'ld\.global\.f64'
+# A struct literal is 16 eight-byte slots in the same local frame; a field read is
+# typed by the field, not by a blanket i64.
+lowered struct_local       'ld\.local\.f64 %fd[0-9]+, \[%rd[0-9]+\];' 'ld\.global\.f64'
+# A `var` struct is read through its slot: the slot keeps the local space and the
+# field assign writes back into it.
+lowered struct_local_assign 'st\.local\.f64 \[%rd[0-9]+\], %fd[0-9]+;' 'ld\.global\.f64'
 # A bool `var` is a predicate slot: literal, load, store and branch all stay in %p.
 lowered var_local_bool     'mov\.pred %p[0-9]+, 1;' 'mov\.pred %p[0-9]+, %rd'
 # `cvt` has no predicate form, so a bool cast goes through selp between 1 and 0.
