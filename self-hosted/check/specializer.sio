@@ -1468,6 +1468,7 @@ fn spec_ta_type_list_eq(a: Option<Box<TypeExprList>>, b: Option<Box<TypeExprList
 
 fn spec_ta_note(name: Name, ty: TypeExpr) with Mut, Panic, Div, Alloc {
     if spec_name_is_empty(name) { return }
+    if spec_ta_is_builtin(name) { return }
     if ty.kind == TypeExprKind::TypeRefinement { return }
     let idx = spec_ta_find(name)
     if idx >= 0 {
@@ -1512,7 +1513,19 @@ fn spec_collect_type_aliases(items: Option<Box<ItemList>>) with Mut, Panic, Div,
     }
 }
 
+fn spec_ta_is_builtin(name: Name) -> bool {
+    name_eq_lit(name, "i8") || name_eq_lit(name, "i16") || name_eq_lit(name, "i32")
+        || name_eq_lit(name, "i64") || name_eq_lit(name, "i128") || name_eq_lit(name, "isize")
+        || name_eq_lit(name, "u8") || name_eq_lit(name, "u16") || name_eq_lit(name, "u32")
+        || name_eq_lit(name, "u64") || name_eq_lit(name, "u128") || name_eq_lit(name, "usize")
+        || name_eq_lit(name, "f32") || name_eq_lit(name, "f64") || name_eq_lit(name, "f128")
+        || name_eq_lit(name, "f256") || name_eq_lit(name, "bool") || name_eq_lit(name, "char")
+        || name_eq_lit(name, "str") || name_eq_lit(name, "string") || name_eq_lit(name, "unit")
+        || name_eq_lit(name, "never") || name_eq_lit(name, "DsepProof")
+}
+
 fn spec_ta_can_expand(name: Name) -> i64 with Mut, Panic, Div {
+    if spec_ta_is_builtin(name) { return 0 - 1 }
     let idx = spec_ta_find(name)
     if idx < 0 { return 0 - 1 }
     if SPEC_TA_AMBIGUOUS[idx as usize] { return 0 - 1 }
@@ -1610,8 +1623,7 @@ fn spec_expand_type_alias_list(opt: Option<Box<TypeExprList>>, depth: i64) -> Op
     spec_expand_type_alias_list_inner(opt, depth)
 }
 
-fn spec_render_type_string(te: TypeExpr) -> string with Mut, Panic, Div, Alloc {
-    let ety = spec_expand_type_alias(te, 0)
+fn spec_render_type_string_canon(ety: TypeExpr) -> string with Mut, Panic, Div, Alloc {
     if ety.kind == TypeExprKind::TypeUnit {
         return "_Mu"
     }
@@ -1619,7 +1631,7 @@ fn spec_render_type_string(te: TypeExpr) -> string with Mut, Panic, Div, Alloc {
         match ety.inner {
             None => { return "" }
             Some(b) => {
-                let s = spec_mg_lp(spec_render_type_string(*b))
+                let s = spec_mg_lp(spec_render_type_string_canon(*b))
                 if str_len(s) == 0 { return "" }
                 let tag = if ety.kind == TypeExprKind::TypeReference { "_Mr" } else { "_Mw" }
                 let out = str_concat(tag, s)
@@ -1642,11 +1654,15 @@ fn spec_render_type_string(te: TypeExpr) -> string with Mut, Panic, Div, Alloc {
             return s
         }
         Some(_args) => {
-            let m = spec_mangle_name(base, ety.type_args)
+            let m = spec_mangle_name_canon(base, ety.type_args)
             if spec_name_is_empty(m) { return "" }
             return spec_name_to_string(m)
         }
     }
+}
+
+fn spec_render_type_string(te: TypeExpr) -> string with Mut, Panic, Div, Alloc {
+    spec_render_type_string_canon(spec_expand_type_alias(te, 0))
 }
 
 // Source spelling of a type for diagnostics (`()`, `&T`, `&!T`, `B<a, b>`);
@@ -1698,7 +1714,7 @@ fn spec_render_type_name(te: TypeExpr) -> Name with Mut, Panic, Div, Alloc {
 // cannot be named (an unrenderable argument, or past 380 bytes; Name.buf is
 // 384 and make_name would otherwise produce a Name whose `len` runs past its
 // buffer). Callers must check.
-fn spec_mangle_name(base: Name, targs: Option<Box<TypeExprList>>) -> Name with Mut, Panic, Div, Alloc {
+fn spec_mangle_name_canon(base: Name, targs: Option<Box<TypeExprList>>) -> Name with Mut, Panic, Div, Alloc {
     let b = spec_name_to_string(base)
     if str_len(b) == 0 { return empty_name() }
     match targs {
@@ -1714,7 +1730,7 @@ fn spec_mangle_name(base: Name, targs: Option<Box<TypeExprList>>) -> Name with M
         match cur {
             None => { going = false }
             Some(list) => {
-                let arg = spec_mg_lp(spec_render_type_string((*list).head))
+                let arg = spec_mg_lp(spec_render_type_string_canon((*list).head))
                 if str_len(arg) == 0 { return empty_name() }
                 s = str_concat(s, arg)
                 if str_len(s) > 380 { return empty_name() }
@@ -1723,6 +1739,10 @@ fn spec_mangle_name(base: Name, targs: Option<Box<TypeExprList>>) -> Name with M
         }
     }
     make_name(s)
+}
+
+fn spec_mangle_name(base: Name, targs: Option<Box<TypeExprList>>) -> Name with Mut, Panic, Div, Alloc {
+    spec_mangle_name_canon(base, spec_expand_type_alias_list(targs, 0))
 }
 
 // Length-prefix every source name; tag every constructor and delimit every
@@ -1746,17 +1766,67 @@ fn spec_key_name(n: Name) -> string with Mut, Panic, Div {
     str_concat(length, spelling)
 }
 
-fn spec_fn_type_key(te: TypeExpr) -> string with Mut, Panic, Div, Alloc {
-    let ety = spec_expand_type_alias(te, 0)
+fn spec_key_uint(n: i64) -> string with Mut, Panic, Div {
+    var b: [i8; 384] = [0; 384]
+    var tmp: [i8; 32] = [0; 32]
+    var v = n
+    if v < 0 { return "" }
+    var ti: i64 = 0
+    if v == 0 {
+        tmp[0] = 48 as i8
+        ti = 1
+    } else {
+        while v > 0 && ti < 32 {
+            tmp[ti as usize] = (48 + (v % 10)) as i8
+            v = v / 10
+            ti = ti + 1
+        }
+    }
+    var bi: i64 = 0
+    while ti > 0 {
+        ti = ti - 1
+        b[bi as usize] = tmp[ti as usize]
+        bi = bi + 1
+    }
+    let view = str_from_bytes(b, bi)
+    str_concat(view, "")
+}
+
+// Canonical key encoders: never restart alias expansion inside recursion so
+// cyclic aliases (`type Loop = &Loop`) terminate deterministically.
+fn spec_fn_type_key_canon(ety: TypeExpr) -> string with Mut, Panic, Div, Alloc {
     if ety.kind == TypeExprKind::TypeUnit { return "U" }
     if ety.kind == TypeExprKind::TypeReference || ety.kind == TypeExprKind::TypeRefMut {
         match ety.inner {
             None => { return "" }
             Some(t) => {
-                let inner = spec_fn_type_key(*t)
+                let inner = spec_fn_type_key_canon(*t)
                 if str_len(inner) == 0 { return "" }
                 if ety.kind == TypeExprKind::TypeRefMut { return str_concat("M", inner) }
                 return str_concat("R", inner)
+            }
+        }
+    }
+    if ety.kind == TypeExprKind::TypeTuple {
+        let elems = spec_fn_args_key_canon(ety.type_args)
+        if str_len(elems) == 0 { return "" }
+        return str_concat("T", elems)
+    }
+    if ety.kind == TypeExprKind::TypeArray {
+        match ety.inner {
+            None => { return "" }
+            Some(elem_b) => {
+                let elem_k = spec_fn_type_key_canon(*elem_b)
+                if str_len(elem_k) == 0 { return "" }
+                match ety.array_size {
+                    None => { return "" }
+                    Some(sz_b) => {
+                        if (*sz_b).kind != ExprKind::ExprIntLit { return "" }
+                        let len_s = spec_key_uint((*sz_b).int_val)
+                        if str_len(len_s) == 0 { return "" }
+                        return str_concat(str_concat("Y", len_s), str_concat("_", elem_k))
+                    }
+                }
             }
         }
     }
@@ -1765,31 +1835,43 @@ fn spec_fn_type_key(te: TypeExpr) -> string with Mut, Panic, Div, Alloc {
     if name.len <= 0 || name.len > 384 { return "" }
     let spelling = spec_key_name(name)
     let prefix = str_concat("N", spelling)
-    let args = spec_fn_args_key(ety.type_args)
+    let args = spec_fn_args_key_canon(ety.type_args)
     if str_len(args) == 0 { return "" }
     str_concat(prefix, args)
 }
 
-fn spec_fn_args_key(args: Option<Box<TypeExprList>>) -> string with Mut, Panic, Div, Alloc {
+fn spec_fn_args_key_canon(args: Option<Box<TypeExprList>>) -> string with Mut, Panic, Div, Alloc {
     match args {
         None => "E"
         Some(list) => {
-            let head = spec_fn_type_key((*list).head)
-            let tail = spec_fn_args_key((*list).tail)
+            let head = spec_fn_type_key_canon((*list).head)
+            let tail = spec_fn_args_key_canon((*list).tail)
             if str_len(head) == 0 || str_len(tail) == 0 { return "" }
             str_concat(str_concat("A", head), tail)
         }
     }
 }
 
-fn spec_fn_key(base: Name, args: Option<Box<TypeExprList>>) -> Name with Mut, Panic, Div, Alloc {
+fn spec_fn_type_key(te: TypeExpr) -> string with Mut, Panic, Div, Alloc {
+    spec_fn_type_key_canon(spec_expand_type_alias(te, 0))
+}
+
+fn spec_fn_args_key(args: Option<Box<TypeExprList>>) -> string with Mut, Panic, Div, Alloc {
+    spec_fn_args_key_canon(spec_expand_type_alias_list(args, 0))
+}
+
+fn spec_fn_key_canon(base: Name, args: Option<Box<TypeExprList>>) -> Name with Mut, Panic, Div, Alloc {
     let template = spec_key_name(base)
-    let types = spec_fn_args_key(args)
+    let types = spec_fn_args_key_canon(args)
     if str_len(types) == 0 { return empty_name() }
     let key = str_concat(template, types)
     // Keep both key and emitted name inside the conservative backend limit.
     if str_len(key) > 110 { return empty_name() }
     make_name(key)
+}
+
+fn spec_fn_key(base: Name, args: Option<Box<TypeExprList>>) -> Name with Mut, Panic, Div, Alloc {
+    spec_fn_key_canon(base, spec_expand_type_alias_list(args, 0))
 }
 
 fn spec_fn_instance_find(slot: i64, key: Name) -> i64 with Mut, Panic, Div {
@@ -2423,7 +2505,7 @@ fn spec_ensure_instance(base_name: Name, targs: Option<Box<TypeExprList>>) with 
     if gt_idx < 0 { return }
     let exp_targs = spec_expand_type_alias_list(targs, 0)
     if spec_type_args_count(exp_targs) != spec_generic_table_tp_count(gt_idx) { return }
-    let key = spec_fn_key(base_name, exp_targs)
+    let key = spec_fn_key_canon(base_name, exp_targs)
     if spec_name_is_empty(key) {
         SPEC_GF_POISONED[gt_idx as usize] = true
         SPEC_UNSOUND_POISON = true
