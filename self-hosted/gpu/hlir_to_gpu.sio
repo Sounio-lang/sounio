@@ -3100,8 +3100,57 @@ pub(crate) fn hlir_function_to_gpu_kernel(func: HlirFunction) -> GpuKernelIr wit
             bra_else.pred_reg = 0 - 1
             kernel = gpu_kernel_append_op(kernel, bra_else)
         } else if term.kind == HLIR_TERM_SWITCH {
-            // Was skipped: control fell through to the next block in layout order.
-            hlir_gpu_refuse(HLIR_GPU_REFUSE_SWITCH)
+            // A switch terminator becomes a comparison chain: one `setp.eq` plus a
+            // predicated branch per case, then an unconditional branch to the default.
+            // It used to be skipped, so control fell through to whatever block came
+            // next in layout order.
+            let sval0 = term.switch_value
+            let sty = hlir_function_lookup_local_type(func, sval0)
+            var cty = if sty.kind == HlirTypeKind::HlirTypeVoid { GpuType::GpuI64 } else { hlir_type_kind_to_gpu(sty.kind) }
+            var sval = sval0
+            if cty == GpuType::GpuBool {
+                // `setp.eq` has no predicate form: widen the scrutinee to a word and
+                // compare the case bits as words.
+                let bc = hlir_gpu_coerce_reg(kernel, sval0, GpuType::GpuBool, GpuType::GpuU32)
+                kernel = bc.0
+                sval = bc.1
+                cty = GpuType::GpuU32
+            }
+            var ci: i64 = 0
+            while ci < term.switch_case_count {
+                let cs = term.switch_cases[ci as usize]
+                let lit = HLIR_GPU_TEMP_REG
+                HLIR_GPU_TEMP_REG = HLIR_GPU_TEMP_REG + 1
+                var lop = gpu_op_new()
+                lop.opcode = GpuOpcode::GpuAddImm
+                lop.dst_reg = lit
+                lop.lhs_reg = 0 - 1
+                lop.rhs_imm = cs.value
+                lop.ty = cty
+                kernel = gpu_kernel_append_op(kernel, lop)
+                let pr = HLIR_GPU_TEMP_REG
+                HLIR_GPU_TEMP_REG = HLIR_GPU_TEMP_REG + 1
+                var cmp = gpu_op_new()
+                cmp.opcode = GpuOpcode::GpuSetpEq
+                cmp.dst_reg = pr
+                cmp.lhs_reg = sval
+                cmp.rhs_reg = lit
+                cmp.ty = cty
+                kernel = gpu_kernel_append_op(kernel, cmp)
+                var brc = gpu_op_new()
+                brc.opcode = GpuOpcode::GpuBra
+                brc.src_reg = 0
+                brc.rhs_imm = cs.target
+                brc.pred_reg = pr
+                kernel = gpu_kernel_append_op(kernel, brc)
+                ci = ci + 1
+            }
+            var brd = gpu_op_new()
+            brd.opcode = GpuOpcode::GpuBra
+            brd.src_reg = 0
+            brd.rhs_imm = term.switch_default
+            brd.pred_reg = 0 - 1
+            kernel = gpu_kernel_append_op(kernel, brd)
         }
         // UNREACHABLE: no successor to emit.
 

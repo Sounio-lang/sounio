@@ -17,6 +17,10 @@ Three more shapes in the same family are fixed with it:
 - An omitted annotation takes the initializer's type: `var acc = 0.5` used to
   reach the slot as `void`, fall back to the slot's pointer type, and store 0.
 
+`match` on literal patterns now lowers too — it used to run only its first arm,
+unconditionally, for every thread. It is a comparison chain with a predicated
+branch per case; guards, bindings and compound patterns still refuse.
+
 An `if`-expression value now lowers too: it is a phi, eliminated by writing the
 merged register at the end of each predecessor before its branch. The HLIR side
 had been dropping the then-branch's tail value and typing the merge `void`, so

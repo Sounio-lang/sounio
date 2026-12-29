@@ -160,8 +160,13 @@ lowered if_value           'mov\.f64 %fd[0-9]+, %fd[0-9]+;' 'cvt\.[a-z0-9]+\.pre
 lowered if_value_nested    'st\.global\.f64 \[%rd[0-9]+\], %fd[0-9]+;' 'cvt\.[a-z0-9]+\.pred'
 # A block expression's value is its tail; it used to be unit, so `y` stored 0.
 lowered block_value        'st\.global\.f64 \[%rd[0-9]+\], %fd[0-9]+;' 'st\.global\.s64'
-# `match` lowered only its first arm, unconditionally, for every thread.
-refused match_stmt         'GPU codegen refused: `match` in a kernel body'
+# `match` used to lower only its first arm, unconditionally, for every thread. It is
+# now a comparison chain with a predicated branch per case and a branch to the
+# wildcard; a value match merges through a phi. The goldens pin the chain.
+lowered match_stmt         'setp\.eq\.s64 %p[0-9]+, %rd[0-9]+, %rd[0-9]+;' 'HLIR_LOWERING_REFUSED'
+lowered match_value        'setp\.eq\.s64 %p[0-9]+, %rd[0-9]+, %rd[0-9]+;' 'HLIR_LOWERING_REFUSED'
+# A predicate scrutinee is widened with selp first: `setp.eq` has no predicate form.
+lowered match_bool         'selp\.b32 %r[0-9]+, %r[0-9]+, %r[0-9]+, %p[0-9]+;' 'setp\.eq\.u32 %p[0-9]+, %r[0-9]+, %r[0-9]+;\n.*%rd'
 
 echo ""
 echo "Summary: pass=$PASS fail=$FAIL"

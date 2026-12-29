@@ -682,11 +682,18 @@ it fixes anything. Line numbers are as measured at `3868c1805`.
   and global load/store through a slice parameter. Every one of those is pinned
   by a golden in `tests/gpu/gate_ptx_scalar_literals.sh` or
   `tests/gpu/gate_ptx_codegen.sh`.
-- **What still refuses.** A call to a user function, `match`/`switch`,
-  aggregate literals (array, struct, tuple), `select`, and algebraic-effect
-  operations. Codegen refusals name the construct; the aggregate and `select`
-  shapes are refused earlier, at HLIR lowering, as `HLIR_LOWERING_REFUSED`.
-  Either way no PTX is written.
+- **What still refuses.** A call to a user function, aggregate literals (array,
+  struct, tuple), `select`, and algebraic-effect operations. Codegen refusals
+  name the construct; the aggregate and `select` shapes are refused earlier, at
+  HLIR lowering, as `HLIR_LOWERING_REFUSED`. Either way no PTX is written.
+- **`match` — CLOSED for literal patterns (2026-12-29).** `match` used to lower
+  only its first arm, unconditionally, for every thread. It is now a comparison
+  chain: one `setp.eq` plus a predicated branch per case, then a branch to the
+  wildcard, and a value match merges through a phi. A predicate scrutinee is
+  widened with `selp` first, because `setp.eq` has no predicate form. Guards,
+  bindings and compound patterns (enum, struct, tuple, or, string) still
+  refuse. Pins: `match_stmt`, `match_value`, `match_bool` in
+  `tests/gpu/gate_ptx_scalar_literals.sh`; all three refused before.
 - **`if`-expression values — CLOSED (2026-12-29).** A value merged at a
   control-flow join is a phi, and a phi is eliminated by copy insertion: the
   merged register is written at the end of each predecessor, before its branch,

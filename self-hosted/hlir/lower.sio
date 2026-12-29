@@ -14,8 +14,10 @@
 //   Source -> Lexer -> Parser -> AST -> Check -> [HIR] -> **HLIR** -> Backend
 
 use hlir::opt_strategy::*
+use lexer::span::{Span}
+use parser::parser::{mk_expr}
 use hlir::builder::{hlir_builder_add_param, hlir_builder_bind_var, hlir_builder_bind_var_with_slot, hlir_builder_current_block, hlir_builder_emit, hlir_builder_emit_alloca, hlir_builder_emit_binary, hlir_builder_emit_branch, hlir_builder_emit_call_direct, hlir_builder_emit_cast, hlir_builder_emit_cond_branch, hlir_builder_emit_const_bool, hlir_builder_emit_const_float, hlir_builder_emit_const_int, hlir_builder_emit_get_element_ptr, hlir_builder_emit_get_field_ptr, hlir_builder_emit_load, hlir_builder_emit_return, hlir_builder_emit_return_void, hlir_builder_emit_select, hlir_builder_emit_store, hlir_builder_emit_unary, hlir_builder_emit_xor_convolution, hlir_builder_enter_scope, hlir_builder_exit_scope, hlir_builder_finish, hlir_builder_fresh_block, hlir_builder_fresh_value, hlir_builder_lookup_slot, hlir_builder_lookup_slot_type, hlir_builder_lookup_var, hlir_builder_new, hlir_builder_set_current_block, hlir_builder_set_terminator, hlir_module_builder_add_function, hlir_module_builder_add_global, hlir_module_builder_add_typedef, hlir_module_builder_finish, hlir_module_builder_fresh_func_id, hlir_module_builder_new}
-use hlir::ir::{hlir_cayley_dickson_xor_convolution, hlir_const_null, hlir_const_string, hlir_const_unit, hlir_empty_name, hlir_function_add_effect, hlir_function_lookup_local_type, hlir_function_register_local, hlir_global_new, hlir_instr_const, hlir_instr_copy, hlir_instr_extract_value, hlir_instr_insert_value, hlir_instr_new, hlir_name_eq, hlir_name_from_str, hlir_phi_entry_empty, hlir_term_unreachable, hlir_type_array, hlir_type_bool, hlir_type_contest, hlir_type_f32, hlir_type_f64, hlir_type_i16, hlir_type_i32, hlir_type_i64, hlir_type_i8, hlir_type_knowledge, hlir_type_octonion, hlir_type_ptr, hlir_type_robust, hlir_type_sedenion, hlir_type_u16, hlir_type_u32, hlir_type_u64, hlir_type_u8, hlir_type_validated, hlir_type_void, hlir_typedef_struct}
+use hlir::ir::{hlir_cayley_dickson_xor_convolution, hlir_const_null, hlir_const_string, hlir_const_unit, hlir_empty_name, hlir_function_add_effect, hlir_function_lookup_local_type, hlir_function_register_local, hlir_global_new, hlir_instr_const, hlir_instr_copy, hlir_instr_extract_value, hlir_instr_insert_value, hlir_instr_new, hlir_name_eq, hlir_name_from_str, hlir_phi_entry_empty, hlir_switch_case_empty, hlir_term_switch, hlir_term_unreachable, HlirSwitchCase, hlir_type_array, hlir_type_bool, hlir_type_contest, hlir_type_f32, hlir_type_f64, hlir_type_i16, hlir_type_i32, hlir_type_i64, hlir_type_i8, hlir_type_knowledge, hlir_type_octonion, hlir_type_ptr, hlir_type_robust, hlir_type_sedenion, hlir_type_u16, hlir_type_u32, hlir_type_u64, hlir_type_u8, hlir_type_validated, hlir_type_void, hlir_typedef_struct}
 
 // ============================================================================
 // Constants
@@ -2466,13 +2468,166 @@ fn hlir_gpu_axis_flat_name(e: Expr) -> string with Mut, Panic, Div, Alloc {
     ""
 }
 
+// Classification of a match's arms, collected before any block is created because the
+// switch terminator needs every target up front.
+struct HlirMatchPlan {
+    kinds: [i64; 64],   // 1 = wildcard, 2 = literal
+    vals: [i64; 64],    // literal value for kind 2
+    count: i64,
+    wildcard: i64,      // arm index of the wildcard, or -1
+    bad: bool,          // an arm shape this lowering does not handle
+}
+
+fn hlir_match_plan_new() -> HlirMatchPlan {
+    HlirMatchPlan { kinds: [0; 64], vals: [0; 64], count: 0, wildcard: 0 - 1, bad: false }
+}
+
+fn hlir_match_plan_walk(plan: &!HlirMatchPlan, arms: Option<Box<MatchArmList>>) with Mut {
+    match arms {
+        Some(l) => {
+            let a = (*l).head
+            match a.guard {
+                Some(_) => { plan.bad = true }
+                None => {}
+            }
+            if plan.count >= 64 {
+                plan.bad = true
+            } else {
+                let i = plan.count
+                if a.pattern.kind == PatternKind::PatWildcard {
+                    plan.kinds[i as usize] = 1
+                    plan.wildcard = i
+                } else if a.pattern.kind == PatternKind::PatIntLit {
+                    plan.kinds[i as usize] = 2
+                    plan.vals[i as usize] = a.pattern.int_val
+                } else if a.pattern.kind == PatternKind::PatBoolTrue {
+                    plan.kinds[i as usize] = 2
+                    plan.vals[i as usize] = 1
+                } else if a.pattern.kind == PatternKind::PatBoolFalse {
+                    plan.kinds[i as usize] = 2
+                    plan.vals[i as usize] = 0
+                } else {
+                    // Binding, enum, struct, tuple, or, string.
+                    plan.bad = true
+                }
+            }
+            plan.count = plan.count + 1
+            hlir_match_plan_walk(plan, (*l).tail)
+        }
+        None => {}
+    }
+}
+
+// Lower a `match` on literal patterns (int / bool) with an optional wildcard arm.
+// Each arm gets a block, dispatch is a switch terminator, and the arm values merge
+// through a phi. Guards, bindings and compound patterns refuse (fail closed).
 pub fn hlir_lower_match(state: HlirLowerState, scrutinee: i64, arms: Option<Box<MatchArmList>>) -> (HlirLowerState, i64) with Mut, Panic, Div, Alloc {
-    // This used to lower the FIRST arm's body unconditionally ("minimal bridge"):
-    // no comparison, no other arm, so every thread ran arm 0. Pattern dispatch is
-    // not wired (match_begin/match_merge are unused), so a match is a lowering
-    // error until it is.
-    let _unused_arms = arms
-    (hlir_lower_refuse_named(state, 1), HLIR_INVALID_VALUE)
+    var s = state
+    var plan = hlir_match_plan_new()
+    hlir_match_plan_walk(&!plan, arms)
+    if plan.bad || plan.count == 0 {
+        return (hlir_lower_refuse_named(s, 1), HLIR_INVALID_VALUE)
+    }
+
+    // One block per arm, then the merge block.
+    var arm_blocks: [i64; 64] = [0 - 1; 64]
+    var i: i64 = 0
+    while i < plan.count {
+        let bp = hlir_lower_new_block(s, "match.arm")
+        s = bp.0
+        arm_blocks[i as usize] = bp.1
+        i = i + 1
+    }
+    let mp = hlir_lower_new_block(s, "match.merge")
+    s = mp.0
+    let merge_block = mp.1
+
+    // Dispatch. A missing wildcard falls through to the merge block.
+    var cases: [HlirSwitchCase; 256] = [hlir_switch_case_empty(); 256]
+    var case_count: i64 = 0
+    i = 0
+    while i < plan.count {
+        if plan.kinds[i as usize] == 2 {
+            cases[case_count as usize] = HlirSwitchCase {
+                value: plan.vals[i as usize],
+                target: arm_blocks[i as usize],
+            }
+            case_count = case_count + 1
+        }
+        i = i + 1
+    }
+    let default_block = if plan.wildcard >= 0 { arm_blocks[plan.wildcard as usize] } else { merge_block }
+    s.builder = hlir_builder_set_terminator(s.builder, hlir_term_switch(scrutinee, default_block, cases, case_count))
+
+    // Arm bodies.
+    var arm_vals: [i64; 64] = [HLIR_INVALID_VALUE; 64]
+    var arm_exits: [i64; 64] = [0 - 1; 64]
+    i = 0
+    while i < plan.count {
+        s = hlir_lower_switch_to_block(s, arm_blocks[i as usize])
+        arm_exits[i as usize] = hlir_lower_current_block(s)
+        let body_pair = hlir_lower_expr(s, hlir_match_arm_body(arms, i))
+        s = body_pair.0
+        arm_vals[i as usize] = body_pair.1
+        s = hlir_lower_branch(s, merge_block)
+        i = i + 1
+    }
+
+    // Merge. A value match gets a phi over the arm values.
+    s = hlir_lower_switch_to_block(s, merge_block)
+    var ty = hlir_type_void()
+    i = 0
+    while i < plan.count {
+        if ty.kind == HlirTypeKind::HlirTypeVoid {
+            ty = hlir_lower_value_type(s, arm_vals[i as usize])
+        }
+        i = i + 1
+    }
+    if ty.kind == HlirTypeKind::HlirTypeVoid {
+        return (s, HLIR_INVALID_VALUE)
+    }
+    let val_pair = hlir_builder_fresh_value(s.builder)
+    s.builder = val_pair.0
+    let phi_result = val_pair.1
+    s.builder.func = hlir_function_register_local(s.builder.func, phi_result, ty)
+    var phi_instr = hlir_instr_new(HLIR_OP_PHI)
+    phi_instr.result = phi_result
+    phi_instr.ty = ty
+    var pc: i64 = 0
+    i = 0
+    while i < plan.count {
+        if arm_vals[i as usize] != HLIR_INVALID_VALUE {
+            phi_instr.phi_incoming[pc as usize] = HlirPhiEntry {
+                block_id: arm_exits[i as usize],
+                value_id: arm_vals[i as usize],
+            }
+            pc = pc + 1
+        }
+        i = i + 1
+    }
+    phi_instr.phi_count = pc
+    s.builder = hlir_builder_emit(s.builder, phi_instr)
+    (s, phi_result)
+}
+
+// Body expression of the n-th arm. The plan walk already validated the list shape, so
+// the None branches are unreachable; they return an error expression rather than
+// inventing a value.
+fn hlir_match_arm_body(arms: Option<Box<MatchArmList>>, n: i64) -> Expr {
+    let zero = Span { file_id: 0, start: 0, end: 0 }
+    var i: i64 = 0
+    var walk = arms
+    while i < n {
+        match walk {
+            Some(l) => { walk = (*l).tail }
+            None => { return mk_expr(ExprKind::ExprError, zero) }
+        }
+        i = i + 1
+    }
+    match walk {
+        Some(l) => (*l).head.body
+        None => mk_expr(ExprKind::ExprError, zero)
+    }
 }
 
 pub fn hlir_lower_assign_target(state: HlirLowerState, target: Expr, value_id: i64) -> HlirLowerState with Mut, Panic, Div, Alloc {
