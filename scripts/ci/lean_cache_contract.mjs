@@ -15,7 +15,7 @@ const JOBS=[
   hash:'9c0464c6da025edc7bbcace6871006371eb8516e69580cfeb9af95d41f37ac77'},
  {id:'bootstrap-proofs',next:'\n  website:',prefix:'bootstrap-build-v1-',trees:'            formal/.lake\n',
   inputs:['formal/**','!formal/**/.lake/**','bootstrap/**','scripts/ci/*lean*.sh','.github/workflows/ci.yml'],
-  hash:'cc91e3a18bd4474b541cfc998ee9dd44fdf44d81dd58888fcc58e2020c2fd1ed'},
+  hash:'b14b93212a2feb8691580bbe19dac2860f3712c3391f7b373692dbee9b14d932'},
 ];
 function checkJob(w,j) {
  const start=w.indexOf('  '+j.id+':\n'),end=w.indexOf(j.next,start);
@@ -81,6 +81,7 @@ if(process.argv.includes('--selftest')) {
   s=>s.replace('bash bootstrap/model/l2_ddc.sh verify','true # omit DDC'),
   s=>s.replace('run: bash bootstrap/model/root_c_seed_gate.sh','run: echo skipped'),
   s=>s.replace('run: bash bootstrap/model/tmr_burst_straddle_gate.sh 3400 20000 1','run: echo skipped'),
+  s=>s.replace('run: SKIP_DOCS_REGISTRY=1 bash scripts/ci/sounio_year1_anniversary_gate.sh','run: echo skipped'),
  ];
  for(const mutate of mutations) { const bad=mutate(w);assert.notEqual(bad,w,'mutation missed target');assert.throws(()=>check(bad),'unsafe mutation accepted'); }
  console.log('PASS: negative controls reject stale keys, omitted builds/audits and conditional proof skips');

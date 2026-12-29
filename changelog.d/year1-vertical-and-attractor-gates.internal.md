@@ -1,0 +1,1 @@
+Added the Year-1 silicon-to-clinic vertical closure gate (`scripts/ci/sounio_year1_anniversary_gate.sh`, Vancomycin PK -> `SCG` -> Root-A / `Sporos` / `ptrace` / `TMR`) and the ADR-030 Layer 2 cross-compiler attractor probe (`scripts/ci/cross_compiler_attractor_probe.sh`), wired into `.github/workflows/ci.yml`.

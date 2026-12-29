@@ -1,0 +1,497 @@
+// demos/anniversary_year1/vancomycin_vertical_closure.sio
+//
+// Option I Layer 1: Clinical Pharmacokinetics & Epistemic Decision Vertical
+// Vancomycin AUC0-24 therapeutic drug monitoring ([400, 600] mg*h/L).
+//
+// Locked PK chain (matches papers/vancomycin-epistemic-tdm/paper.md:87,
+// examples/vancomycin_auc_epistemic.sio:52-57, examples/vancomycin_auc_affine.sio):
+//   CrCl = ((140 - age_yr) * weight) / (72 * SCr)           [mL/min, male]
+//   CL   = 0.695 * (CrCl * 0.06) + 0.05 = (417 * CrCl + 500) / 10000  [L/h]
+//   AUC  = Dose24 / CL                                      [mg*h/L]
+//
+// Four channels kept strictly separate (never conflated):
+//   val  - point estimate (f64, reporting only)
+//   err  - outward-rounded SoundEnclosure (Rump-Zimmermann-Boldo-Melquiond 2009)
+//   u    - 1-sigma first-order GUM standard uncertainty (al_95 = 1.96 * u_AUC)
+//   K    - explicit Knightian half-width (ep_k, unmodeled bias / inter-lab bound)
+//
+// Emits deterministic KEY=VALUE telemetry (15-decimal fixed + exact f64_to_bits)
+// and writes 15-integer micro-unit (10^6) certificate packets consumed verbatim
+// by Layer 3 (Sporos):
+//   age_yr weight_u scr_lo_u scr_hi_u dose24_u crcl_lo_u crcl_hi_u
+//   cl_lo_u cl_hi_u auc_lo_u auc_hi_u ep_k_u al_95_u win_lo_u win_hi_u
+
+use epistemic::sound_enclosure::*
+use epistemic::correlation::{correlated_from_source, correlated_independent, add_correlated, correlated_variance, covariance}
+use epistemic::fusion_identity::{fusion_observation, fuse_seq, fuse_seq_overlap, fuse_joint3, fusion_weight, fusion_correction, fusion_subtracted}
+
+const MICRO_SCALE: i64 = 1000000
+const WIN_LO_F64: f64 = 400.0
+const WIN_HI_F64: f64 = 600.0
+const WIN_LO_U: i64 = 400000000
+const WIN_HI_U: i64 = 600000000
+const Z_95: f64 = 1.96
+
+fn abs_f64(x: f64) -> f64 {
+    if x < 0.0 { return 0.0 - x }
+    return x
+}
+
+fn close_1e12(a: f64, b: f64) -> bool {
+    return abs_f64(a - b) < 1.0e-12
+}
+
+// Floor/ceil for non-negative values strictly below 2^52 (exact in binary64).
+fn floor_nonneg_i64(x: f64) -> i64 with Mut, Panic {
+    assert(x >= 0.0 && x < 4.5e15)
+    var n = x as i64
+    if (n as f64) > x { n = n - 1 }
+    return n
+}
+
+fn ceil_nonneg_i64(x: f64) -> i64 with Mut, Panic {
+    assert(x >= 0.0 && x < 4.5e15)
+    var n = x as i64
+    if (n as f64) < x { n = n + 1 }
+    return n
+}
+
+fn ceil_div_pos(num: i64, den: i64) -> i64 with Div, Panic {
+    assert(num >= 0 && den > 0)
+    return (num + den - 1) / den
+}
+
+fn min_i64(a: i64, b: i64) -> i64 {
+    if a < b { return a }
+    return b
+}
+
+fn max_i64(a: i64, b: i64) -> i64 {
+    if a > b { return a }
+    return b
+}
+
+// Print x rounded half-away-from-zero to 15 decimal places (valid for |x| < 9000).
+fn print_fixed15(x: f64) with IO, Mut, Div, Panic {
+    var ax = x
+    if ax < 0.0 {
+        print("-")
+        ax = 0.0 - ax
+    }
+    let scale_i: i64 = 1000000000000000
+    let scale_f: f64 = 1000000000000000.0
+    let int_part = floor_nonneg_i64(ax)
+    let rem = ax - (int_part as f64)
+    var frac = floor_nonneg_i64(rem * scale_f + 0.5)
+    var whole = int_part
+    if frac >= scale_i {
+        frac = frac - scale_i
+        whole = whole + 1
+    }
+    print_int(whole)
+    print(".")
+    var div = scale_i / 10
+    while div >= 1 {
+        let d = (frac / div) % 10
+        print_int(d)
+        div = div / 10
+    }
+}
+
+fn print_kv_f64(key: string, x: f64) with IO, Mut, Div, Panic {
+    print(key)
+    print("=")
+    print_fixed15(x)
+    print("\n")
+    print(key)
+    print("_BITS=")
+    print_int(f64_to_bits(x))
+    print("\n")
+}
+
+fn print_kv_i64(key: string, v: i64) with IO {
+    print(key)
+    print("=")
+    print_int(v)
+    print("\n")
+}
+
+fn buf_push_byte(buf: &![i8; 512], pos: i64, b: i64) -> i64 with Mut, Panic {
+    assert(pos >= 0 && pos < 512)
+    (*buf)[pos] = b as i8
+    return pos + 1
+}
+
+fn buf_push_uint(buf: &![i8; 512], pos: i64, val: i64) -> i64 with Mut, Div, Panic {
+    assert(val >= 0)
+    if val == 0 {
+        return buf_push_byte(buf, pos, 48)
+    }
+    var digits: [i64; 24] = [0; 24]
+    var n = val
+    var count = 0
+    while n > 0 {
+        digits[count] = n % 10
+        n = n / 10
+        count = count + 1
+    }
+    var p = pos
+    var i = count - 1
+    while i >= 0 {
+        p = buf_push_byte(buf, p, 48 + digits[i])
+        i = i - 1
+    }
+    return p
+}
+
+struct ClinicalPacket {
+    age_yr: i64,
+    weight_u: i64,
+    scr_lo_u: i64,
+    scr_hi_u: i64,
+    dose24_u: i64,
+    crcl_lo_u: i64,
+    crcl_hi_u: i64,
+    cl_lo_u: i64,
+    cl_hi_u: i64,
+    auc_lo_u: i64,
+    auc_hi_u: i64,
+    ep_k_u: i64,
+    al_95_u: i64,
+    win_lo_u: i64,
+    win_hi_u: i64,
+}
+
+fn format_and_write_cert(path: string, pkt: ClinicalPacket) with Mut, Div, Panic, IO {
+    var buf: [i8; 512] = [0; 512]
+    var p = 0
+    p = buf_push_uint(&!buf, p, pkt.age_yr)
+    p = buf_push_byte(&!buf, p, 32)
+    p = buf_push_uint(&!buf, p, pkt.weight_u)
+    p = buf_push_byte(&!buf, p, 32)
+    p = buf_push_uint(&!buf, p, pkt.scr_lo_u)
+    p = buf_push_byte(&!buf, p, 32)
+    p = buf_push_uint(&!buf, p, pkt.scr_hi_u)
+    p = buf_push_byte(&!buf, p, 32)
+    p = buf_push_uint(&!buf, p, pkt.dose24_u)
+    p = buf_push_byte(&!buf, p, 32)
+    p = buf_push_uint(&!buf, p, pkt.crcl_lo_u)
+    p = buf_push_byte(&!buf, p, 32)
+    p = buf_push_uint(&!buf, p, pkt.crcl_hi_u)
+    p = buf_push_byte(&!buf, p, 32)
+    p = buf_push_uint(&!buf, p, pkt.cl_lo_u)
+    p = buf_push_byte(&!buf, p, 32)
+    p = buf_push_uint(&!buf, p, pkt.cl_hi_u)
+    p = buf_push_byte(&!buf, p, 32)
+    p = buf_push_uint(&!buf, p, pkt.auc_lo_u)
+    p = buf_push_byte(&!buf, p, 32)
+    p = buf_push_uint(&!buf, p, pkt.auc_hi_u)
+    p = buf_push_byte(&!buf, p, 32)
+    p = buf_push_uint(&!buf, p, pkt.ep_k_u)
+    p = buf_push_byte(&!buf, p, 32)
+    p = buf_push_uint(&!buf, p, pkt.al_95_u)
+    p = buf_push_byte(&!buf, p, 32)
+    p = buf_push_uint(&!buf, p, pkt.win_lo_u)
+    p = buf_push_byte(&!buf, p, 32)
+    p = buf_push_uint(&!buf, p, pkt.win_hi_u)
+    p = buf_push_byte(&!buf, p, 10)
+    let written = write_file(path, buf, p)
+    assert(written == p)
+}
+
+fn buf_push_str(buf: &![i8; 512], pos: i64, s: string) -> i64 with Mut, Panic {
+    let bytes = s.as_bytes()
+    var p = pos
+    var i = 0
+    while i < bytes.len() {
+        p = buf_push_byte(buf, p, bytes[i] as i64)
+        i = i + 1
+    }
+    return p
+}
+
+fn format_and_write_scg(path: string, w_u_sd: i64, scr_u_sd: i64, ep_k_u: i64, paired_cancel: bool) with Mut, Div, Panic, IO {
+    var buf: [i8; 512] = [0; 512]
+    var p = 0
+    p = buf_push_str(&!buf, p, "# G1\n")
+    p = buf_push_str(&!buf, p, "bound Mul { m : (Self,Self) -> tracked; contract PreservesNoK }\n")
+    p = buf_push_str(&!buf, p, "impl Mul for Knowledge { m = mul(1,fst(x),snd(x)) }\n")
+    p = buf_push_str(&!buf, p, "fn authorize_auc<T:Mul + Precise>(x:(T,T)) = require(Mul.m[T](x))\n")
+    p = buf_push_str(&!buf, p, "run let w = gauss(1,")
+    p = buf_push_uint(&!buf, p, w_u_sd)
+    p = buf_push_str(&!buf, p, ") in let scr = gauss(2,")
+    p = buf_push_uint(&!buf, p, scr_u_sd)
+    p = buf_push_str(&!buf, p, ") in let k = knight(3,-")
+    p = buf_push_uint(&!buf, p, ep_k_u)
+    p = buf_push_str(&!buf, p, ",")
+    p = buf_push_uint(&!buf, p, ep_k_u)
+    p = buf_push_str(&!buf, p, ",quantity) in require((authorize_auc@1[K[{q1,q2};{};[]]](((w + scr),(w + scr))) + ")
+    if paired_cancel {
+        p = buf_push_str(&!buf, p, "(k - k)))\n")
+    } else {
+        p = buf_push_str(&!buf, p, "k))\n")
+    }
+    let written = write_file(path, buf, p)
+    assert(written == p)
+}
+
+struct PatientResult {
+    // Channel 1: point estimate (val)
+    crcl_val: f64,
+    cl_val: f64,
+    auc_val: f64,
+    // Channel 2: outward-rounded SoundEnclosure (err)
+    crcl_enc: SoundEnclosure,
+    cl_enc: SoundEnclosure,
+    auc_enc: SoundEnclosure,
+    // Channel 3: 1-sigma first-order GUM uncertainty (u) and 95% half-width
+    crcl_u: f64,
+    cl_u: f64,
+    auc_u: f64,
+    al_95: f64,
+    // Channel 4: explicit Knightian half-width (K)
+    ep_k: f64,
+    // Decision outputs
+    decision_lo: i64,
+    fits_window: bool,
+    cert: ClinicalPacket,
+}
+
+fn evaluate_patient(
+    age_yr: i64,
+    weight: f64,
+    weight_u_kg: f64,
+    scr: f64,
+    scr_u_mgdl: f64,
+    dose24: f64,
+    ep_k: f64,
+    weight_u_scaled: i64,
+    scr_u_scaled: i64,
+    dose24_u_scaled: i64
+) -> PatientResult with Mut, Div, Panic {
+    // Channel 1: point estimate chain (locked Option 1: CL = (417 * CrCl + 500) / 10000)
+    let age_factor = (140 - age_yr) as f64
+    let crcl_val = (age_factor * weight) / (72.0 * scr)
+    let cl_val = (417.0 * crcl_val + 500.0) / 10000.0
+    let auc_val = dose24 / cl_val
+
+    // Channel 2: outward-rounded SoundEnclosure (never plain float ops for bounds)
+    let crcl_num = se_mul(se_sub(se_point(140.0), se_point(age_yr as f64)), se_point(weight))
+    let crcl_den = se_mul(se_point(72.0), se_point(scr))
+    let crcl_enc = se_div(crcl_num, crcl_den)
+    let cl_enc = se_div(se_add(se_mul(se_point(417.0), crcl_enc), se_point(500.0)), se_point(10000.0))
+    let auc_enc = se_div(se_point(dose24), cl_enc)
+
+    // Channel 3: exact first-order ISO GUM sensitivities
+    let dcrcl_dw = age_factor / (72.0 * scr)
+    let dcrcl_dscr = (0.0 - crcl_val) / scr
+    let crcl_u = sqrt((dcrcl_dw * weight_u_kg) * (dcrcl_dw * weight_u_kg) + (dcrcl_dscr * scr_u_mgdl) * (dcrcl_dscr * scr_u_mgdl))
+    let dcl_dcrcl = 417.0 / 10000.0
+    let cl_u = dcl_dcrcl * crcl_u
+    let dauc_dcl = (0.0 - auc_val) / cl_val
+    let auc_u = abs_f64(dauc_dcl) * cl_u
+    let al_95 = Z_95 * auc_u
+
+    // Decision against [400, 600] using SoundEnclosure widened by ep_k + al_95
+    let decision_lo = se_decide(auc_enc, ep_k, al_95, WIN_LO_F64)
+    let fits = se_fits_window(auc_enc, ep_k, al_95, WIN_LO_F64, WIN_HI_F64)
+
+    // Micro-unit outward integer certificate packet:
+    // preserves SoundEnclosure containment AND exact Sporos cross-multiplication.
+    let scale_f = MICRO_SCALE as f64
+    let scr_lo_u = scr_u_scaled
+    let scr_hi_u = scr_u_scaled
+
+    let crcl_num_u = (140 - age_yr) * weight_u_scaled * MICRO_SCALE
+    let crcl_lo_u = min_i64(floor_nonneg_i64(se_lo(crcl_enc) * scale_f), crcl_num_u / (72 * scr_hi_u))
+    let crcl_hi_u = max_i64(ceil_nonneg_i64(se_hi(crcl_enc) * scale_f), ceil_div_pos(crcl_num_u, 72 * scr_lo_u))
+
+    let cl_lo_num = 417 * crcl_lo_u + 500000000
+    let cl_hi_num = 417 * crcl_hi_u + 500000000
+    let cl_lo_u = min_i64(floor_nonneg_i64(se_lo(cl_enc) * scale_f), cl_lo_num / 10000)
+    let cl_hi_u = max_i64(ceil_nonneg_i64(se_hi(cl_enc) * scale_f), ceil_div_pos(cl_hi_num, 10000))
+
+    let auc_num_u = dose24_u_scaled * MICRO_SCALE
+    let auc_lo_u = min_i64(floor_nonneg_i64(se_lo(auc_enc) * scale_f), auc_num_u / cl_hi_u)
+    let auc_hi_u = max_i64(ceil_nonneg_i64(se_hi(auc_enc) * scale_f), ceil_div_pos(auc_num_u, cl_lo_u))
+
+    let ep_k_u = ceil_nonneg_i64(ep_k * scale_f)
+    let al_95_u = ceil_nonneg_i64(al_95 * scale_f)
+
+    // Verify exact Sporos integer cross-multiplication invariants in-process.
+    assert(crcl_lo_u * (72 * scr_hi_u) <= crcl_num_u)
+    assert(crcl_num_u <= crcl_hi_u * (72 * scr_lo_u))
+    assert(cl_lo_u * 10000 <= cl_lo_num)
+    assert(cl_hi_num <= cl_hi_u * 10000)
+    assert(auc_lo_u * cl_hi_u <= auc_num_u)
+    assert(auc_num_u <= auc_hi_u * cl_lo_u)
+
+    let pkt = ClinicalPacket {
+        age_yr: age_yr,
+        weight_u: weight_u_scaled,
+        scr_lo_u: scr_lo_u,
+        scr_hi_u: scr_hi_u,
+        dose24_u: dose24_u_scaled,
+        crcl_lo_u: crcl_lo_u,
+        crcl_hi_u: crcl_hi_u,
+        cl_lo_u: cl_lo_u,
+        cl_hi_u: cl_hi_u,
+        auc_lo_u: auc_lo_u,
+        auc_hi_u: auc_hi_u,
+        ep_k_u: ep_k_u,
+        al_95_u: al_95_u,
+        win_lo_u: WIN_LO_U,
+        win_hi_u: WIN_HI_U,
+    }
+
+    return PatientResult {
+        crcl_val: crcl_val,
+        cl_val: cl_val,
+        auc_val: auc_val,
+        crcl_enc: crcl_enc,
+        cl_enc: cl_enc,
+        auc_enc: auc_enc,
+        crcl_u: crcl_u,
+        cl_u: cl_u,
+        auc_u: auc_u,
+        al_95: al_95,
+        ep_k: ep_k,
+        decision_lo: decision_lo,
+        fits_window: fits,
+        cert: pkt,
+    }
+}
+
+fn print_patient_telemetry(prefix: string, r: PatientResult) with IO, Mut, Div, Panic {
+    print_kv_f64(prefix, r.auc_val)
+    print(prefix)
+    println("_CHANNELS_BEGIN=1")
+    print_kv_f64("CRCL_VAL", r.crcl_val)
+    print_kv_f64("CRCL_LO", se_lo(r.crcl_enc))
+    print_kv_f64("CRCL_HI", se_hi(r.crcl_enc))
+    print_kv_f64("CRCL_U", r.crcl_u)
+    print_kv_f64("CL_VAL", r.cl_val)
+    print_kv_f64("CL_LO", se_lo(r.cl_enc))
+    print_kv_f64("CL_HI", se_hi(r.cl_enc))
+    print_kv_f64("CL_U", r.cl_u)
+    print_kv_f64("AUC_VAL", r.auc_val)
+    print_kv_f64("AUC_LO", se_lo(r.auc_enc))
+    print_kv_f64("AUC_HI", se_hi(r.auc_enc))
+    print_kv_f64("AUC_U", r.auc_u)
+    print_kv_f64("AL_95", r.al_95)
+    print_kv_f64("EP_K", r.ep_k)
+    print_kv_i64("DECISION_LO", r.decision_lo)
+    print_kv_i64("FITS_WINDOW", if r.fits_window { 1 } else { 0 })
+    print(prefix)
+    println("_CHANNELS_END=1")
+}
+
+fn main() -> i32 with IO, Mut, Div, Panic {
+    // ------------------------------------------------------------------
+    // Station 1: ADR-034 SCr Partial-Overlap & Shared-Calibrator Fusion
+    // ------------------------------------------------------------------
+    let scr_x = fusion_observation(101, correlated_from_source(1.40, 1001, 0.10, 1.0))
+    let scr_y = fusion_observation(102, correlated_from_source(1.42, 1002, 0.12, 1.0))
+    let scr_z = fusion_observation(103, correlated_from_source(1.38, 1003, 0.08, 1.0))
+
+    let zx = fuse_seq(scr_z, scr_x)
+    let yz = fuse_seq(scr_y, scr_z)
+    assert(zx.status == 0 && yz.status == 0)
+
+    // Naive partially overlapping sequential fusion must refuse with R2 (status 2).
+    let naive = fuse_seq(zx, yz)
+    assert(naive.status == 2 && naive.offending_a == 103)
+
+    // Explicit Chong-Mori correction & joint 3-way GLS must both succeed and agree.
+    let cm = fuse_seq_overlap(zx, yz, scr_z)
+    assert(cm.status == 0 && cm.count == 3 && cm.corrections == 1)
+    let rec = fusion_correction(cm, 0)
+    assert(rec.count == 1 && fusion_subtracted(rec, 0) == 103)
+
+    let jt = fuse_joint3(scr_x, scr_y, scr_z)
+    assert(jt.status == 0 && jt.count == 3)
+
+    let cm_var = correlated_variance(cm.cv)
+    let jt_var = correlated_variance(jt.cv)
+    assert(close_1e12(cm.cv.value, jt.cv.value))
+    assert(close_1e12(cm_var, jt_var))
+    assert(close_1e12(fusion_weight(cm, 101), fusion_weight(jt, 101)))
+    assert(close_1e12(fusion_weight(cm, 102), fusion_weight(jt, 102)))
+    assert(close_1e12(fusion_weight(cm, 103), fusion_weight(jt, 103)))
+
+    // Shared-calibrator sensitivity witness: common calibrator source 2001 (u=0.05)
+    // plus independent assay noise 0.06 (panel A) and 0.08 (panel B).
+    let cal_shared = correlated_from_source(0.0, 2001, 0.05, 1.0)
+    let panel_a_ind = correlated_from_source(1.40, 2011, 0.06, 1.0)
+    let panel_b_ind = correlated_from_source(1.42, 2012, 0.08, 1.0)
+    let cal_a = add_correlated(panel_a_ind, cal_shared)
+    let cal_b = add_correlated(panel_b_ind, cal_shared)
+    let cal_cov = covariance(cal_a, cal_b)
+    let cal_fused = fuse_seq(fusion_observation(201, cal_a), fusion_observation(202, cal_b))
+    assert(cal_fused.status == 0)
+    assert(close_1e12(cal_cov, 0.0025))
+
+    // Shared-source dependence at Chong-Mori correction must refuse R3 (status 3).
+    let shared_poc = correlated_from_source(1.40, 1003, 0.08, 1.0)
+    let extra_a = correlated_from_source(0.0, 1004, 0.06, 1.0)
+    let x_dep = fusion_observation(101, add_correlated(shared_poc, extra_a))
+    let zx_dep = fuse_seq(scr_z, x_dep)
+    let dep_refusal = fuse_seq_overlap(zx_dep, yz, scr_z)
+    assert(dep_refusal.status == 3)
+
+    // ------------------------------------------------------------------
+    // Station 2: Patient A (Mirage) vs Patient B (Certified Safe)
+    // ------------------------------------------------------------------
+    let pat_a = evaluate_patient(65, 70.0, 1.0, 1.40, 0.14, 1000.0, 15.0, 70000000, 1400000, 1000000000)
+    assert(!pat_a.fits_window)
+    assert(pat_a.decision_lo == SE_ABSTAIN_BAND)
+
+    // Heuristic contrast (cannot return SE_DECIDED_* or SafeAuthorization).
+    let he_a = he_new(pat_a.auc_val, pat_a.al_95)
+    let he_a_dec = he_decide(he_a, pat_a.ep_k, 0.0, WIN_LO_F64)
+    assert(he_a_dec == HE_HEURISTIC_ONLY)
+
+    let pat_b = evaluate_patient(65, 70.0, 0.25, 1.32, 0.025, 1200.0, 5.0, 70000000, 1320000, 1200000000)
+    assert(pat_b.fits_window)
+    assert(pat_b.decision_lo == SE_DECIDED_ABOVE)
+    let auth_b = se_authorize_window(pat_b.auc_enc, pat_b.ep_k, pat_b.al_95, WIN_LO_F64, WIN_HI_F64)
+    assert(sa_window_lo(auth_b) == WIN_LO_F64 && sa_window_hi(auth_b) == WIN_HI_F64)
+
+    // ------------------------------------------------------------------
+    // Station 3: Emit deterministic telemetry and micro-unit .cert files
+    // ------------------------------------------------------------------
+    print_kv_i64("S1_NAIVE_STATUS", naive.status)
+    print_kv_i64("S1_NAIVE_OFFENDING_A", naive.offending_a)
+    print_kv_i64("S1_CM_STATUS", cm.status)
+    print_kv_i64("S1_CM_SUBTRACTED", fusion_subtracted(rec, 0))
+    print_kv_f64("S1_CM_MEAN", cm.cv.value)
+    print_kv_f64("S1_CM_VAR", cm_var)
+    print_kv_f64("S1_CM_WX", fusion_weight(cm, 101))
+    print_kv_f64("S1_CM_WY", fusion_weight(cm, 102))
+    print_kv_f64("S1_CM_WZ", fusion_weight(cm, 103))
+    print_kv_i64("S1_JOINT_STATUS", jt.status)
+    print_kv_f64("S1_JOINT_MEAN", jt.cv.value)
+    print_kv_f64("S1_JOINT_VAR", jt_var)
+    print_kv_f64("S1_JOINT_WX", fusion_weight(jt, 101))
+    print_kv_f64("S1_JOINT_WY", fusion_weight(jt, 102))
+    print_kv_f64("S1_JOINT_WZ", fusion_weight(jt, 103))
+    print_kv_f64("S1_CAL_COV", cal_cov)
+    print_kv_f64("S1_CAL_MEAN", cal_fused.cv.value)
+    print_kv_f64("S1_CAL_VAR", correlated_variance(cal_fused.cv))
+    print_kv_f64("S1_CAL_WA", fusion_weight(cal_fused, 201))
+    print_kv_i64("S1_DEP_REFUSAL_STATUS", dep_refusal.status)
+
+    print_patient_telemetry("PA", pat_a)
+    print_kv_i64("PA_HEURISTIC_DEC", he_a_dec)
+    print_patient_telemetry("PB", pat_b)
+    print_kv_i64("PB_AUTH_STATUS", 1)
+    print_kv_f64("PB_AUTH_WIN_LO", sa_window_lo(auth_b))
+    print_kv_f64("PB_AUTH_WIN_HI", sa_window_hi(auth_b))
+
+    format_and_write_cert("demos/anniversary_year1/certificates/patient_a_unsafe.cert", pat_a.cert)
+    format_and_write_cert("demos/anniversary_year1/certificates/patient_b_safe.cert", pat_b.cert)
+    format_and_write_scg("demos/anniversary_year1/certificates/patient_a_live.scg", 1000000, 140000, pat_a.cert.ep_k_u, false)
+    format_and_write_scg("demos/anniversary_year1/certificates/patient_b_live.scg", 250000, 25000, pat_b.cert.ep_k_u, true)
+    println("VANCOMYCIN_VERTICAL_CLOSURE_PASS")
+    return 0
+}
