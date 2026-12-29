@@ -116,6 +116,16 @@ check_errors 1 $T/s3b_assoc_main.sio none
 compile_run 1 $T/s3b_pair_main.sio S3B_PAIR_ORDER_OK
 check_errors 1 $T/s3b_pair_main.sio none
 
+# E13 surface negative witnesses (ADR-033, N1..N4 explicit turbofish).
+refused 1 $T/s3b_method_capture_bound_broken.sio '^error\[E315\].*s3b_method_capture_bound_broken::user '
+check_errors 1 $T/s3b_method_capture_bound_broken.sio '^error\[E315\].*s3b_method_capture_bound_broken::user '
+refused 1 $T/s3b_borrowed_bound_broken.sio '^error\[E315\].*s3b_borrowed_bound_broken::user '
+check_errors 1 $T/s3b_borrowed_bound_broken.sio '^error\[E315\].*s3b_borrowed_bound_broken::user '
+refused 1 $T/s3b_qual_bound_main.sio '^error\[E315\].*s3b_qual_bound_mid::g '
+check_errors 1 $T/s3b_qual_bound_main.sio '^error\[E315\].*s3b_qual_bound_mid::g '
+refused 1 $T/s3b_phantom_turbofish_bound_broken.sio '^error\[E315\].*s3b_phantom_turbofish_bound_broken::user '
+check_errors 1 $T/s3b_phantom_turbofish_bound_broken.sio '^error\[E315\].*s3b_phantom_turbofish_bound_broken::user '
+
 # Default: with the variable unset the check runs.
 unset SOUNIO_CHECK_GENERIC_BODIES
 rc=0
