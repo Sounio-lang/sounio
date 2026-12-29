@@ -2602,6 +2602,8 @@ pub fn lower_hard_error_report() with IO, Mut, Panic, Div {
         print("  cause: GUM_UNTRACKED_CONTAINER in function `")
         ir_print_flat_name(&IR_LOWER_HARD_ERROR_FN_BUF, IR_LOWER_HARD_ERROR_FN_LEN)
         print("`: container operation cannot preserve Knowledge uncertainty (#3546)\n")
+    } else if IR_LOWER_HARD_ERROR_REASON == 12 {
+        print("  cause: correlate requires a positive semidefinite joint correlation matrix.\n")
     } else if IR_LOWER_HARD_ERROR_REASON == 11 {
         print("  cause: ")
         print_int(IR_LOWER_FIELD_REFUSAL_COUNT)
@@ -2828,11 +2830,7 @@ var FO_CTOR_FIELD0: [i64; 256] = [0; 256]
 
 // Pairwise correlation between measurement channels, set by correlate(a,b,rho).
 //
-// 8x8 to match so_hess_idx's domain: the off-diagonal Hessian is the second
-// consumer of this, and a covariance the Hessian cannot index is a covariance
-// nothing can use. Variance walks FO_MAX_CH (64) channels, so a pair above 7 must refuse
-// compilation rather than silently becoming uncorrelated or wrapping into
-// another pair's slot (#3545).
+// The pair table covers all FO_MAX_CH (64) first-order channels (#3545).
 // sigma per channel, as a register index -- not sigma squared, and not a
 // struct field.
 //
@@ -2856,6 +2854,81 @@ var FO_COV_RHO_REG: [i64; 4096] = [-1; 4096]
 // 1 only after correlate stored a register. A zero register is a real reg,
 // so absence cannot be encoded as 0 or every variance emits the cross term.
 var FO_COV_RHO_HAS: [i64; 4096] = [0; 4096]
+
+// Correlation is declared one pair at a time. Validate the completed table at
+// a query, not at each write: a valid rank-one triple can have an indefinite
+// prefix. Missing pairs are zero; isolated channels form an identity block.
+// A register-valued pair must be checked in the generated program, including
+// on subsequent loop iterations. Never cache a runtime verdict across branches.
+var FO_COV_LIMIT: i64 = 0
+let FO_PSD_EPS: f64 = 1.0e-14
+
+// Diagonal-pivoted symmetric elimination. The eliminated pivot row and column
+// are zeroed, leaving the Schur complement at its original indices. When no
+// positive pivot remains the ENTIRE residual must be zero, not just its
+// diagonal. The absolute roundoff budget is on the unit-diagonal correlation
+// scale, never on the (possibly dimensional) propagated variance.
+fn fo_psd_literal(ch: &[i64; 64], n: i64) -> bool with Mut, Panic, Div {
+    var a: [f64; 4096] = [0.0; 4096]
+    var i: i64 = 0
+    while i < n {
+        a[(i*n+i) as usize] = 1.0
+        var j = i + 1
+        while j < n {
+            let rho = fo_cov_rho_get((*ch)[i as usize], (*ch)[j as usize])
+            a[(i*n+j) as usize] = rho
+            a[(j*n+i) as usize] = rho
+            j = j + 1
+        }
+        i = i + 1
+    }
+    var step: i64 = 0
+    while step < n {
+        var p: i64 = 0
+        var d = FO_PSD_EPS
+        i = 0
+        while i < n {
+            let diag = a[(i*n+i) as usize]
+            if diag > d {
+                d = diag
+                p = i
+            }
+            i = i + 1
+        }
+        if d <= FO_PSD_EPS { break }
+        i = 0
+        while i < n {
+            if i != p {
+                let v = a[(p*n+i) as usize]
+                var j = i
+                while j < n {
+                    if j != p {
+                        let w = a[(p*n+j) as usize]
+                        let r = a[(i*n+j) as usize] - v*w/d
+                        a[(i*n+j) as usize] = r
+                        a[(j*n+i) as usize] = r
+                    }
+                    j = j + 1
+                }
+            }
+            i = i + 1
+        }
+        i = 0
+        while i < n {
+            a[(p*n+i) as usize] = 0.0
+            a[(i*n+p) as usize] = 0.0
+            i = i + 1
+        }
+        step = step + 1
+    }
+    i = 0
+    while i < n*n {
+        let v = a[i as usize]
+        if !(v >= 0.0 - FO_PSD_EPS && v <= FO_PSD_EPS) { return false }
+        i = i + 1
+    }
+    true
+}
 
 fn fo_cov_rho_idx(i: i64, j: i64) -> i64 with Div {
     var a = i
@@ -2911,6 +2984,8 @@ fn fo_cov_rho_set(i: i64, j: i64, rho: f64) with Mut, Panic, Div, IO {
     if sab_correlate_rho() {
         return
     }
+    if i >= FO_COV_LIMIT { FO_COV_LIMIT = i + 1 }
+    if j >= FO_COV_LIMIT { FO_COV_LIMIT = j + 1 }
     FO_COV_RHO[fo_cov_rho_idx(i, j) as usize] = rho
 }
 
@@ -2944,6 +3019,8 @@ fn fo_cov_rho_reg_set(i: i64, j: i64, reg: i64) with Mut, Panic, Div, IO {
         FO_COV_RHO_HAS[idx as usize] = 0
         return
     }
+    if i >= FO_COV_LIMIT { FO_COV_LIMIT = i + 1 }
+    if j >= FO_COV_LIMIT { FO_COV_LIMIT = j + 1 }
     FO_COV_RHO_REG[idx as usize] = reg
     FO_COV_RHO_HAS[idx as usize] = 1
 }
@@ -5062,6 +5139,9 @@ struct Lowerer {
     // 64 channels (was 32; #3545): headroom for multi-seed polys after other live seeds in main.
     fo_nchan: i64,
     fo_sigma2: [i64; 64],
+    // Insertion point before the outermost conditional and first arm-local reg.
+    fo_pair_entry: i64,
+    fo_pair_first: i64,
     fo_expr_sens: [i64; 64],
     fo_pending_sens: [i64; 64],
     fo_bind_count: i64,
@@ -5625,6 +5705,8 @@ fn lowerer_new() -> Lowerer with Alloc, Mut, Panic, Div {
         pending_variance_reg: -1,
         fo_nchan: 0,
         fo_sigma2: [-1; 64],
+        fo_pair_entry: -1,
+        fo_pair_first: -1,
         fo_expr_sens: [-1; 64],
         fo_pending_sens: [-1; 64],
         fo_bind_count: 0,
@@ -6253,6 +6335,8 @@ fn lowerer_new_from_program_summary(summary: &IrProgramSummary, epistemic: &IrEp
         pending_variance_reg: -1,
         fo_nchan: 0,
         fo_sigma2: [-1; 64],
+        fo_pair_entry: -1,
+        fo_pair_first: -1,
         fo_expr_sens: [-1; 64],
         fo_pending_sens: [-1; 64],
         fo_bind_count: 0,
@@ -6319,6 +6403,8 @@ fn lowerer_new_from_program_summary_owned(summary: IrProgramSummary, epistemic: 
         pending_variance_reg: -1,
         fo_nchan: 0,
         fo_sigma2: [-1; 64],
+        fo_pair_entry: -1,
+        fo_pair_first: -1,
         fo_expr_sens: [-1; 64],
         fo_pending_sens: [-1; 64],
         fo_bind_count: 0,
@@ -6384,6 +6470,8 @@ fn lowerer_from_acc_module(module: Box<IrModule>) -> Lowerer with Alloc, Mut, Pa
         pending_variance_reg: -1,
         fo_nchan: 0,
         fo_sigma2: [-1; 64],
+        fo_pair_entry: -1,
+        fo_pair_first: -1,
         fo_expr_sens: [-1; 64],
         fo_pending_sens: [-1; 64],
         fo_bind_count: 0,
@@ -10150,6 +10238,132 @@ fn fo_emit_float_op_mut(lo: &! Lowerer, a: i64, op: BinaryOp, b: i64) -> i64 wit
     dst
 }
 
+// Emit bounded loops for fitted rho. Unrolling the cubic work for 64 channels
+// would exhaust the IR register budget even for a single variance query.
+fn psd_int(lo: &! Lowerer, a: i64, op: BinaryOp, b: i64) -> i64 with Mut, Panic, Div, IO {
+    let r = lowerer_fresh_reg_mut(lo)
+    lowerer_emit_mut(lo, ir_binop(r, a, op, b))
+    r
+}
+
+fn psd_float(lo: &! Lowerer, v: f64) -> i64 with Mut, Panic, Div, IO {
+    let r = lowerer_fresh_reg_mut(lo)
+    lowerer_emit_mut(lo, ir_load_float(r, v))
+    lowerer_emit_mut(lo, ir_mark_float_reg(r))
+    r
+}
+
+fn psd_load(lo: &! Lowerer, a: i64, idx: i64) -> i64 with Mut, Panic, Div, IO {
+    let r = lowerer_fresh_reg_mut(lo)
+    var ld = ir_index_get(r, a, idx)
+    ld.imm_flags = IR_FLOAT_REG_MARKER_FLAG
+    lowerer_emit_mut(lo, ld)
+    lowerer_emit_mut(lo, ir_mark_float_reg(r))
+    r
+}
+
+fn psd_next(lo: &! Lowerer, i: i64, one: i64, end: i64, top: i64) with Mut, Panic, Div, IO {
+    let inc = psd_int(lo, i, BinaryOp::OpAdd, one)
+    lowerer_emit_mut(lo, ir_copy(i, inc))
+    let more = psd_int(lo, i, BinaryOp::OpLt, end)
+    lowerer_emit_mut(lo, ir_branch_true(more, top))
+}
+
+fn fo_psd_runtime(lo: &! Lowerer, a: i64, size: i64, fail: i64) with Mut, Panic, Div, IO {
+    let n = lowerer_emit_i64_const_mut(lo, size)
+    let count = lowerer_emit_i64_const_mut(lo, size * size)
+    let one = lowerer_emit_i64_const_mut(lo, 1)
+    let zero = psd_float(lo, 0.0)
+    let eps = psd_float(lo, FO_PSD_EPS)
+    let neg = psd_float(lo, 0.0 - FO_PSD_EPS)
+    let again = lowerer_fresh_label_mut(lo)
+    let residual = lowerer_fresh_label_mut(lo)
+    let i = lowerer_fresh_reg_mut(lo)
+    let j = lowerer_fresh_reg_mut(lo)
+    let p = lowerer_fresh_reg_mut(lo)
+    let d = lowerer_fresh_reg_mut(lo)
+    let step = lowerer_fresh_reg_mut(lo)
+    lowerer_emit_mut(lo, ir_load_imm(step, 0))
+    lowerer_emit_mut(lo, ir_label(again))
+    lowerer_emit_mut(lo, ir_copy(d, eps))
+    lowerer_emit_mut(lo, ir_mark_float_reg(d))
+    lowerer_emit_mut(lo, ir_load_imm(p, 0))
+    lowerer_emit_mut(lo, ir_load_imm(i, 0))
+    let scan = lowerer_fresh_label_mut(lo)
+    let keep = lowerer_fresh_label_mut(lo)
+    lowerer_emit_mut(lo, ir_label(scan))
+    let row = psd_int(lo, i, BinaryOp::OpMul, n)
+    let ii = psd_int(lo, row, BinaryOp::OpAdd, i)
+    let diag = psd_load(lo, a, ii)
+    let larger = lowerer_fresh_reg_mut(lo)
+    lowerer_emit_mut(lo, ir_binop_typed(larger, diag, BinaryOp::OpGt, d, true, true))
+    lowerer_emit_mut(lo, ir_branch_false(larger, keep))
+    lowerer_emit_mut(lo, ir_copy(p, i))
+    lowerer_emit_mut(lo, ir_copy(d, diag))
+    lowerer_emit_mut(lo, ir_label(keep))
+    psd_next(lo, i, one, n, scan)
+    let positive = lowerer_fresh_reg_mut(lo)
+    lowerer_emit_mut(lo, ir_binop_typed(positive, d, BinaryOp::OpGt, eps, true, true))
+    lowerer_emit_mut(lo, ir_branch_false(positive, residual))
+
+    // Keep row p intact throughout the rank-one update.
+    let base = psd_int(lo, p, BinaryOp::OpMul, n)
+    let rows = lowerer_fresh_label_mut(lo)
+    let cols = lowerer_fresh_label_mut(lo)
+    let skip = lowerer_fresh_label_mut(lo)
+    let skip_col = lowerer_fresh_label_mut(lo)
+    lowerer_emit_mut(lo, ir_load_imm(i, 0))
+    lowerer_emit_mut(lo, ir_label(rows))
+    let pivot_row = psd_int(lo, i, BinaryOp::OpEq, p)
+    lowerer_emit_mut(lo, ir_branch_true(pivot_row, skip))
+    let pi = psd_int(lo, base, BinaryOp::OpAdd, i)
+    let v = psd_load(lo, a, pi)
+    let ib = psd_int(lo, i, BinaryOp::OpMul, n)
+    lowerer_emit_mut(lo, ir_copy(j, i))
+    lowerer_emit_mut(lo, ir_label(cols))
+    let pivot_col = psd_int(lo, j, BinaryOp::OpEq, p)
+    lowerer_emit_mut(lo, ir_branch_true(pivot_col, skip_col))
+    let pj = psd_int(lo, base, BinaryOp::OpAdd, j)
+    let w = psd_load(lo, a, pj)
+    let ij = psd_int(lo, ib, BinaryOp::OpAdd, j)
+    let old = psd_load(lo, a, ij)
+    let prod = fo_emit_float_op_mut(lo, v, BinaryOp::OpMul, w)
+    let delta = fo_emit_float_op_mut(lo, prod, BinaryOp::OpDiv, d)
+    let r = fo_emit_float_op_mut(lo, old, BinaryOp::OpSub, delta)
+    lowerer_emit_mut(lo, ir_index_set(a, ij, r))
+    let jb = psd_int(lo, j, BinaryOp::OpMul, n)
+    let ji = psd_int(lo, jb, BinaryOp::OpAdd, i)
+    lowerer_emit_mut(lo, ir_index_set(a, ji, r))
+    lowerer_emit_mut(lo, ir_label(skip_col))
+    psd_next(lo, j, one, n, cols)
+    lowerer_emit_mut(lo, ir_label(skip))
+    psd_next(lo, i, one, n, rows)
+
+    let clear = lowerer_fresh_label_mut(lo)
+    lowerer_emit_mut(lo, ir_load_imm(i, 0))
+    lowerer_emit_mut(lo, ir_label(clear))
+    let pr = psd_int(lo, base, BinaryOp::OpAdd, i)
+    let rb = psd_int(lo, i, BinaryOp::OpMul, n)
+    let pc = psd_int(lo, rb, BinaryOp::OpAdd, p)
+    lowerer_emit_mut(lo, ir_index_set(a, pr, zero))
+    lowerer_emit_mut(lo, ir_index_set(a, pc, zero))
+    psd_next(lo, i, one, n, clear)
+    psd_next(lo, step, one, n, again)
+
+    lowerer_emit_mut(lo, ir_label(residual))
+    lowerer_emit_mut(lo, ir_load_imm(i, 0))
+    let check_row = lowerer_fresh_label_mut(lo)
+    lowerer_emit_mut(lo, ir_label(check_row))
+    let rem = psd_load(lo, a, i)
+    let ge = lowerer_fresh_reg_mut(lo)
+    let le = lowerer_fresh_reg_mut(lo)
+    lowerer_emit_mut(lo, ir_binop_typed(ge, rem, BinaryOp::OpGe, neg, true, true))
+    lowerer_emit_mut(lo, ir_branch_false(ge, fail))
+    lowerer_emit_mut(lo, ir_binop_typed(le, rem, BinaryOp::OpLe, eps, true, true))
+    lowerer_emit_mut(lo, ir_branch_false(le, fail))
+    psd_next(lo, i, one, count, check_row)
+}
+
 // atan2(a,b), with the derivatives ordered as a, b, aa, bb, ab. Normalize
 // by max(|a|,|b|) before squaring, so even finite inputs near 1e200 or
 // 1e-200 retain their representable derivatives.
@@ -11614,6 +11828,7 @@ fn lowerer_lower_fn_item_mut(
     // callers, so none of it ran. #2145 moved the correlation reset onto this live
     // path (the miscompile it measured is above); #2143 moved the channel table
     // (fo_nchan / fo_sigma2 / fo_bind_count) here too and removed the dead function.
+    FO_COV_LIMIT = 0
     var fo_cri: i64 = 0
     while fo_cri < 4096 {
         FO_COV_RHO[fo_cri as usize] = 0.0
@@ -20586,6 +20801,7 @@ impl Lowerer {
 
     fn tg_store_row(self, sens: [i64; 64], row: i64) -> Lowerer with Mut, Panic, Div, Alloc, IO {
         var lo = self
+        lo = lo.fo_check_correlation()
         // The body's own Hessian row, for the hyper-dual clone below.
         let hess = (*lo.so_hess).h
         let base = row * tg_row_stride(TG_NPCH, TG_ACTIVE_ORD)
@@ -21014,6 +21230,81 @@ impl Lowerer {
         }
     }
 
+    // Validate on observation, after any tangent clone has exported its rhos.
+    fn fo_check_correlation(self) -> Lowerer with Mut, Panic, Div, Alloc, IO {
+        if FO_COV_LIMIT < 3 || self.probe_mode { return self }
+        var ch: [i64; 64] = [0; 64]
+        var n: i64 = 0
+        var fitted = false
+        var i: i64 = 0
+        while i < FO_COV_LIMIT {
+            var used = false
+            var j: i64 = 0
+            while j < FO_COV_LIMIT {
+                if i != j && fo_cov_rho_live(i, j) {
+                    used = true
+                    if fo_cov_rho_reg_get(i, j) >= 0 { fitted = true }
+                }
+                j = j + 1
+            }
+            if used {
+                ch[n as usize] = i
+                n = n + 1
+            }
+            i = i + 1
+        }
+        // A single pair is covered by the existing rho domain check.
+        if n < 3 { return self }
+        if !fitted {
+            if !fo_psd_literal(&ch, n) {
+                print("error: correlate: joint correlation matrix is not positive semidefinite\n")
+                IR_LOWER_HARD_ERROR = 1
+                if IR_LOWER_COMPILE_ERROR_SCOPE_ACTIVE { IR_LOWER_COMPILE_ERROR_LATCH = true }
+                if IR_LOWER_HARD_ERROR_REASON == 0 { IR_LOWER_HARD_ERROR_REASON = 12 }
+                return self.report_error_at(20943)
+            }
+            return self
+        }
+        var lo = self
+        let arr = lowerer_fresh_reg_mut(&! lo)
+        let bytes = lo.aggregate_storage_bytes(n*n)
+        lowerer_emit_mut(&! lo, ir_alloc_array(arr, bytes, n*n))
+        lo = lo.bind_reg_array_elem_float(arr)
+        let one = psd_float(&! lo, 1.0)
+        let zero = psd_float(&! lo, 0.0)
+        i = 0
+        while i < n {
+            var j = i
+            while j < n {
+                var v = one
+                if i != j {
+                    let ci = ch[i as usize]
+                    let cj = ch[j as usize]
+                    v = fo_cov_rho_reg_get(ci, cj)
+                    if v < 0 {
+                        let rho = fo_cov_rho_get(ci, cj)
+                        v = zero
+                        if rho != 0.0 { v = psd_float(&! lo, rho) }
+                    }
+                    let ji = lowerer_emit_i64_const_mut(&! lo, j*n+i)
+                    lowerer_emit_mut(&! lo, ir_index_set(arr, ji, v))
+                }
+                let ij = lowerer_emit_i64_const_mut(&! lo, i*n+j)
+                lowerer_emit_mut(&! lo, ir_index_set(arr, ij, v))
+                j = j + 1
+            }
+            i = i + 1
+        }
+        let fail = lowerer_fresh_label_mut(&! lo)
+        let ok = lowerer_fresh_label_mut(&! lo)
+        fo_psd_runtime(&! lo, arr, n, fail)
+        lowerer_emit_mut(&! lo, ir_jump(ok))
+        lowerer_emit_mut(&! lo, ir_label(fail))
+        lo = lo.fo_merge_print_name(make_name("correlate: joint correlation matrix is not positive semidefinite\n"))
+        lo = lo.fo_merge_panic(make_name("correlate: joint correlation matrix is not positive semidefinite"))
+        lo.emit(ir_label(ok))
+    }
+
     fn tg_dispatch_query(self, kind: i64, e: &Expr) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
         // The argument of a query may be a call whose value was never lowered;
         // tg_call_variance then evaluates it through its clone (tg_query_emit).
@@ -21073,6 +21364,7 @@ impl Lowerer {
             }
             lo = lo.report_error_at(10840)
         }
+        if kind == 0 || kind == 1 || kind == 2 || kind == 5 { lo = lo.fo_check_correlation() }
         TG_DROP = saved
         (lo, r.1)
     }
@@ -46928,6 +47220,7 @@ impl Lowerer {
             so_hs_pop(mark)
             return lo.emit_zero_variance()
         }
+        lo = lo.fo_check_correlation()
         if n == 1 {
             // A contest reduced to one source by retract: meet returns it.
             if !want_var {
@@ -47474,6 +47767,36 @@ impl Lowerer {
     // Built on this tree's own second-order machinery rather than imported: the
     // FO/SO walk in lower_expr_variance_ref populates so_expr_hess, so_hess_idx
     // addresses it, and fo_sigma2 holds each channel's variance (64 channels).
+    // Put the incoming rho (zero for a missing pair) in a mutable register
+    // before the split. Only the executed arm writes it. Nested arms share
+    // that slot, so an untouched path preserves the previous coefficient.
+    // Allocate lazily to keep unrelated conditionals free of additional IR.
+    fn fo_pair_arm_write(self, ci: i64, cj: i64, value: i64) -> Lowerer with Mut, Panic, Div, Alloc, IO {
+        var lo = self
+        var slot = fo_cov_rho_reg_get(ci, cj)
+        if slot < lo.fo_pair_first {
+            let incoming = slot
+            slot = lowerer_fresh_reg_mut(&! lo)
+            let init = if incoming >= 0 { ir_copy(slot, incoming) }
+                else { ir_load_float(slot, fo_cov_rho_get(ci, cj)) }
+            let at = lo.fo_pair_entry
+            var end = (*lo.current_func).instr_count
+            // Reserve one instruction through the normal capacity guard.
+            lowerer_emit_mut(&! lo, init)
+            if (*lo.current_func).instr_count <= end { return lo }
+            let region = (*lo.current_func).region
+            while end > at {
+                ir_arena_copy_slot(ir_region_slot_w(region, end), ir_region_slot_r(region, end - 1))
+                end = end - 1
+            }
+            ir_arena_store(ir_region_slot_w(region, at), init)
+            fo_cov_rho_set(ci, cj, 0.0)
+            fo_cov_rho_reg_set(ci, cj, slot)
+        }
+        lo = lo.emit(ir_copy(slot, value))
+        lo.emit(ir_mark_float_reg(slot))
+    }
+
     // correlate(a, b, rho): record Cov between the channels a and b carry, and
     // evaluate to rho so the call is usable as an expression.
     //
@@ -47550,6 +47873,12 @@ impl Lowerer {
                                     }
                                 }
                                 if lit {
+                                    if lo.fo_pair_entry >= 0 && rho >= 0.0 - 1.0 && rho <= 1.0 {
+                                        let rv = lo.emit_f64_const(rho)
+                                        lo = rv.0
+                                        lo = lo.fo_pair_arm_write(ci, cj, rv.1)
+                                        return (lo, rv.1)
+                                    }
                                     fo_cov_rho_set(ci, cj, rho)
                                     fo_cov_rho_reg_set(ci, cj, 0 - 1)
                                     return lo.emit_f64_const(rho)
@@ -47578,8 +47907,12 @@ impl Lowerer {
                                 lo = lo.emit(ir_label(lbl_fail))
                                 lo = lo.fo_merge_panic(make_name("correlate: rho must be in [-1.0, 1.0]"))
                                 lo = lo.emit(ir_label(lbl_ok))
-                                fo_cov_rho_set(ci, cj, 0.0)
-                                fo_cov_rho_reg_set(ci, cj, pr.1)
+                                if lo.fo_pair_entry >= 0 {
+                                    lo = lo.fo_pair_arm_write(ci, cj, pr.1)
+                                } else {
+                                    fo_cov_rho_set(ci, cj, 0.0)
+                                    fo_cov_rho_reg_set(ci, cj, pr.1)
+                                }
                                 return (lo, pr.1)
                             }
                             _ => {}
@@ -54599,6 +54932,7 @@ impl Lowerer {
         var lo = pair_res.0
         let res = pair_res.1
 
+        let outer_pair_entry = lo.fo_pair_entry
         var cur_if = e
         while true {
             let pair_cond = lo.lower_opt_expr_ref(&(*cur_if).left)
@@ -54613,6 +54947,10 @@ impl Lowerer {
             lo = pair_l_else.0
             let l_else = pair_l_else.1
 
+            if lo.fo_pair_entry < 0 {
+                lo.fo_pair_entry = (*lo.current_func).instr_count
+                lo.fo_pair_first = (*lo.current_func).reg_count
+            }
             lo = lo.emit(ir_branch_false(cond, l_else))
 
             let pair_then = match (*cur_if).block {
@@ -54659,6 +54997,7 @@ impl Lowerer {
                 break
             }
         }
+        lo.fo_pair_entry = outer_pair_entry
         lo = lo.emit(ir_label(l_end))
         if res_is_float {
             lo = lo.emit(ir_mark_float_reg(res))
@@ -54796,7 +55135,13 @@ impl Lowerer {
         LOWER_MATCH_SCRUT_IS_REF = scrut_is_ref
         LOWER_MATCH_SCRUT_TUPLE_FLOAT_MASK = scrut_tuple_float_mask
         LOWER_MATCH_SCRUT_PE_OPK = scrut_opk
+        let outer_pair_entry = lo.fo_pair_entry
+        if outer_pair_entry < 0 {
+            lo.fo_pair_entry = (*lo.current_func).instr_count
+            lo.fo_pair_first = (*lo.current_func).reg_count
+        }
         lo = lo.lower_match_arms_ref(scrut, whole, res, l_end, &e.arms, payload_layout, scrut_opk)
+        lo.fo_pair_entry = outer_pair_entry
         LOWER_MATCH_SCRUT_IS_REF = saved_scrut_is_ref
         LOWER_MATCH_SCRUT_TUPLE_FLOAT_MASK = saved_tuple_float_mask
         LOWER_MATCH_SCRUT_PE_OPK = saved_scrut_pe_opk
@@ -55863,6 +56208,7 @@ impl Lowerer {
                         let fv = self.lower_expr_variance_ref(&(*list).head.value)
                         var lo = fv.0
                         if fv.1 >= 0 {
+                            lo = lo.fo_check_correlation()
                             lo = lo.emit(ir_mark_float_reg(fv.1))
                             lo = lo.emit(ir_field_set(dst, 1, fv.1, make_name("variance")))
                             lo = lo.bind_variance_for_base_reg(dst, fv.1)
