@@ -1,0 +1,176 @@
+// L11/B2 driver: slice-timing correction against the C++23 twin
+// (tests/stdlib/fmri/twins/b2_slice_timing_twin.cpp).
+//
+// usage:
+//   slice_timing_b2_eval series <series.f64> <z> <shift> <method> <out.f64>
+//   slice_timing_b2_eval volume <series.f64> <sidecar.json> <t_ref> <method> <out.f64>
+//
+// series.f64 layout: nz, nt, then nz series of nt samples (slice-major).
+// The volume mode builds a 1x1xnzxnt NiftiVolume with TR = 1.0 s (the
+// fixture TR) and dumps the corrected series slice-major.
+
+use collections::numeric_buffer::{
+    NumericBuffer, numeric_buffer_new, numeric_buffer_resize, numeric_buffer_len,
+    numeric_buffer_status, numeric_buffer_at, numeric_buffer_set, numeric_buffer_close
+}
+use fmri::tabular_ingest::{parse_f64_exact}
+use fmri::nifti::{
+    nifti_volume_new, nifti_volume_set_spacing, nifti_volume_status,
+    nifti_volume_at, nifti_volume_set, nifti_volume_close
+}
+use fmri::slice_timing::{
+    slice_timing_from_sidecar, slice_timing_shift_series, slice_timing_correct_volume, STC_OK
+}
+
+fn raw_byte(src: string, idx: i64) -> i64 {
+    if idx < 0 { return 0 }
+    let v = src[idx as usize] as i64
+    if v < 0 { v + 256 } else { v }
+}
+
+// Returns the number of doubles read, or a negative code.
+fn read_doubles(path: string, out: &!NumericBuffer) -> i64 with IO, Alloc, Mut, Panic, Div {
+    let size = file_size(path)
+    if size <= 0 || size % 8 != 0 { return 0 - 1 }
+    let raw = read_file(path)
+    let n = size / 8
+    if numeric_buffer_resize(out, n) != 0 { return 0 - 2 }
+    var i: i64 = 0
+    while i < n {
+        var bits: i64 = 0
+        var b: i64 = 0
+        while b < 8 {
+            bits = bits | (raw_byte(raw, i * 8 + b) << (b * 8))
+            b = b + 1
+        }
+        if numeric_buffer_set(out, i, bits_to_f64(bits)) != 0 { return 0 - 2 }
+        i = i + 1
+    }
+    n
+}
+
+fn write_doubles(path: string, data: &NumericBuffer) -> i64 with IO, Mut, Panic {
+    let n = numeric_buffer_len(data)
+    if n * 8 > 1048576 { return 0 - 3 }
+    var buf: [i8; 1048576] = [0; 1048576]
+    var i: i64 = 0
+    while i < n {
+        let bits = f64_to_bits(numeric_buffer_at(data, i))
+        var b: i64 = 0
+        while b < 8 {
+            buf[i * 8 + b] = ((bits >> (b * 8)) & 255) as i8
+            b = b + 1
+        }
+        i = i + 1
+    }
+    if write_file(path, buf, n * 8) < 0 { return 0 - 4 }
+    0
+}
+
+fn parse_i64_arg(text: string) -> i64 with Mut, Div, Panic {
+    parse_f64_exact(text, 0, str_len(text)) as i64
+}
+
+fn run_series() -> i32 with IO, Alloc, Mut, Panic, Div {
+    var all = numeric_buffer_new(0, 67108864)
+    var ser = numeric_buffer_new(0, 67108864)
+    var out = numeric_buffer_new(0, 67108864)
+    var rc: i64 = 0
+    let n_all = read_doubles(get_arg(1), &!all)
+    if n_all < 2 {
+        rc = 2
+    } else {
+        let nz = numeric_buffer_at(&all, 0) as i64
+        let nt = numeric_buffer_at(&all, 1) as i64
+        let z = parse_i64_arg(get_arg(2))
+        if nz <= 0 || nt <= 0 || n_all != 2 + nz * nt || z < 0 || z >= nz {
+            rc = 3
+        } else {
+            if numeric_buffer_resize(&!ser, nt) != 0 || numeric_buffer_resize(&!out, nt) != 0 {
+                rc = 4
+            } else {
+                var k: i64 = 0
+                while k < nt {
+                    let _unused = numeric_buffer_set(&!ser, k, numeric_buffer_at(&all, 2 + z * nt + k))
+                    k = k + 1
+                }
+                let shift = parse_f64_exact(get_arg(3), 0, str_len(get_arg(3)))
+                let method = parse_i64_arg(get_arg(4))
+                rc = slice_timing_shift_series(&ser, &!out, shift, method)
+                if rc == STC_OK {
+                    if write_doubles(get_arg(5), &out) != 0 { rc = 5 }
+                }
+            }
+        }
+    }
+    numeric_buffer_close(all)
+    numeric_buffer_close(ser)
+    numeric_buffer_close(out)
+    rc as i32
+}
+
+fn run_volume() -> i32 with IO, Alloc, Mut, Panic, Div {
+    var all = numeric_buffer_new(0, 67108864)
+    var times = numeric_buffer_new(0, 67108864)
+    var dump = numeric_buffer_new(0, 67108864)
+    var rc: i64 = 0
+    let n_all = read_doubles(get_arg(1), &!all)
+    if n_all < 2 {
+        rc = 2
+    } else {
+        let nz = numeric_buffer_at(&all, 0) as i64
+        let nt = numeric_buffer_at(&all, 1) as i64
+        if nz <= 0 || nt <= 0 || n_all != 2 + nz * nt {
+            rc = 3
+        } else {
+            let json = read_file(get_arg(2))
+            let info = slice_timing_from_sidecar(json, nz, &!times)
+            if info.status != STC_OK {
+                rc = 10 + info.status
+            } else {
+                var vol = nifti_volume_new(1, 1, nz, nt, 67108864)
+                if nifti_volume_status(&vol) != 0 {
+                    rc = 4
+                } else {
+                    nifti_volume_set_spacing(&!vol, 2.0, 2.0, 2.0, 1.0)
+                    var idx: i64 = 0
+                    while idx < nz * nt {
+                        let z = idx / nt
+                        let t = idx - z * nt
+                        let _u = nifti_volume_set(&!vol, z + nz * t, numeric_buffer_at(&all, 2 + idx))
+                        idx = idx + 1
+                    }
+                    let t_ref = parse_f64_exact(get_arg(3), 0, str_len(get_arg(3)))
+                    let method = parse_i64_arg(get_arg(4))
+                    rc = slice_timing_correct_volume(&!vol, &times, t_ref, method, 67108864)
+                    if rc == STC_OK {
+                        if numeric_buffer_resize(&!dump, nz * nt) != 0 {
+                            rc = 5
+                        } else {
+                            var j: i64 = 0
+                            while j < nz * nt {
+                                let zz = j / nt
+                                let tt = j - zz * nt
+                                let _u2 = numeric_buffer_set(&!dump, j, nifti_volume_at(&vol, zz + nz * tt))
+                                j = j + 1
+                            }
+                            if write_doubles(get_arg(5), &dump) != 0 { rc = 6 }
+                        }
+                    }
+                }
+                nifti_volume_close(vol)
+            }
+        }
+    }
+    numeric_buffer_close(all)
+    numeric_buffer_close(times)
+    numeric_buffer_close(dump)
+    rc as i32
+}
+
+fn main() -> i32 with IO, Alloc, Mut, Panic, Div {
+    if arg_count() == 6 && str_eq(get_arg(0), "series") { return run_series() }
+    if arg_count() == 6 && str_eq(get_arg(0), "volume") { return run_volume() }
+    println("usage: slice_timing_b2_eval series <series.f64> <z> <shift> <method> <out.f64> | volume <series.f64> <sidecar.json> <t_ref> <method> <out.f64>")
+    64
+}
