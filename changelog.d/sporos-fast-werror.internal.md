@@ -1,0 +1,1 @@
+Fixed a `-Werror=misleading-indentation` warning in `bootstrap/model/sporos_fast.cpp` on the `ld8..ld64` and `st8..st64` dispatch arms so the fast Sporos interpreter builds cleanly under `-std=c++23 -O2 -Wall -Wextra -Werror`.

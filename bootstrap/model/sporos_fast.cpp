@@ -353,12 +353,16 @@ StepRes step(Machine& m) {
         case Prim::les: res = {mk(sgn(a1.w) <= sgn(a0.w))}; break;
         case Prim::ld8: case Prim::ld16: case Prim::ld32: case Prim::ld64: {
           int k = in.p == Prim::ld8 ? 1 : in.p == Prim::ld16 ? 2 : in.p == Prim::ld32 ? 4 : 8;
-          Val v; if (!ld(a0.w, k, v)) return fail(Err::bounds); res = {v}; break;
+          Val v;
+          if (!ld(a0.w, k, v)) return fail(Err::bounds);
+          res = {v};
+          break;
         }
         case Prim::st8: case Prim::st16: case Prim::st32: case Prim::st64: {
           // ( v a -- ): a is the top
           int k = in.p == Prim::st8 ? 1 : in.p == Prim::st16 ? 2 : in.p == Prim::st32 ? 4 : 8;
-          if (!st(a0.w, k, a1.w)) return fail(Err::bounds); break;
+          if (!st(a0.w, k, a1.w)) return fail(Err::bounds);
+          break;
         }
         case Prim::copy: {  // ( src dst n -- ), memmove
           u64 nn = a0.w, dst = a1.w, src = a2.w;
