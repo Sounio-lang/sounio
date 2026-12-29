@@ -5137,6 +5137,9 @@ struct Lowerer {
     // 64 channels (was 32; #3545): headroom for multi-seed polys after other live seeds in main.
     fo_nchan: i64,
     fo_sigma2: [i64; 64],
+    // Insertion point before the outermost conditional and first arm-local reg.
+    fo_pair_entry: i64,
+    fo_pair_first: i64,
     fo_expr_sens: [i64; 64],
     fo_pending_sens: [i64; 64],
     fo_bind_count: i64,
@@ -5700,6 +5703,8 @@ fn lowerer_new() -> Lowerer with Alloc, Mut, Panic, Div {
         pending_variance_reg: -1,
         fo_nchan: 0,
         fo_sigma2: [-1; 64],
+        fo_pair_entry: -1,
+        fo_pair_first: -1,
         fo_expr_sens: [-1; 64],
         fo_pending_sens: [-1; 64],
         fo_bind_count: 0,
@@ -6328,6 +6333,8 @@ fn lowerer_new_from_program_summary(summary: &IrProgramSummary, epistemic: &IrEp
         pending_variance_reg: -1,
         fo_nchan: 0,
         fo_sigma2: [-1; 64],
+        fo_pair_entry: -1,
+        fo_pair_first: -1,
         fo_expr_sens: [-1; 64],
         fo_pending_sens: [-1; 64],
         fo_bind_count: 0,
@@ -6394,6 +6401,8 @@ fn lowerer_new_from_program_summary_owned(summary: IrProgramSummary, epistemic: 
         pending_variance_reg: -1,
         fo_nchan: 0,
         fo_sigma2: [-1; 64],
+        fo_pair_entry: -1,
+        fo_pair_first: -1,
         fo_expr_sens: [-1; 64],
         fo_pending_sens: [-1; 64],
         fo_bind_count: 0,
@@ -6459,6 +6468,8 @@ fn lowerer_from_acc_module(module: Box<IrModule>) -> Lowerer with Alloc, Mut, Pa
         pending_variance_reg: -1,
         fo_nchan: 0,
         fo_sigma2: [-1; 64],
+        fo_pair_entry: -1,
+        fo_pair_first: -1,
         fo_expr_sens: [-1; 64],
         fo_pending_sens: [-1; 64],
         fo_bind_count: 0,
@@ -47502,6 +47513,36 @@ impl Lowerer {
     // Built on this tree's own second-order machinery rather than imported: the
     // FO/SO walk in lower_expr_variance_ref populates so_expr_hess, so_hess_idx
     // addresses it, and fo_sigma2 holds each channel's variance (64 channels).
+    // Put the incoming rho (zero for a missing pair) in a mutable register
+    // before the split. Only the executed arm writes it. Nested arms share
+    // that slot, so an untouched path preserves the previous coefficient.
+    // Allocate lazily to keep unrelated conditionals free of additional IR.
+    fn fo_pair_arm_write(self, ci: i64, cj: i64, value: i64) -> Lowerer with Mut, Panic, Div, Alloc, IO {
+        var lo = self
+        var slot = fo_cov_rho_reg_get(ci, cj)
+        if slot < lo.fo_pair_first {
+            let incoming = slot
+            slot = lowerer_fresh_reg_mut(&! lo)
+            let init = if incoming >= 0 { ir_copy(slot, incoming) }
+                else { ir_load_float(slot, fo_cov_rho_get(ci, cj)) }
+            let at = lo.fo_pair_entry
+            var end = (*lo.current_func).instr_count
+            // Reserve one instruction through the normal capacity guard.
+            lowerer_emit_mut(&! lo, init)
+            if (*lo.current_func).instr_count <= end { return lo }
+            let region = (*lo.current_func).region
+            while end > at {
+                ir_arena_copy_slot(ir_region_slot_w(region, end), ir_region_slot_r(region, end - 1))
+                end = end - 1
+            }
+            ir_arena_store(ir_region_slot_w(region, at), init)
+            fo_cov_rho_set(ci, cj, 0.0)
+            fo_cov_rho_reg_set(ci, cj, slot)
+        }
+        lo = lo.emit(ir_copy(slot, value))
+        lo.emit(ir_mark_float_reg(slot))
+    }
+
     // correlate(a, b, rho): record Cov between the channels a and b carry, and
     // evaluate to rho so the call is usable as an expression.
     //
@@ -47578,6 +47619,12 @@ impl Lowerer {
                                     }
                                 }
                                 if lit {
+                                    if lo.fo_pair_entry >= 0 && rho >= 0.0 - 1.0 && rho <= 1.0 {
+                                        let rv = lo.emit_f64_const(rho)
+                                        lo = rv.0
+                                        lo = lo.fo_pair_arm_write(ci, cj, rv.1)
+                                        return (lo, rv.1)
+                                    }
                                     fo_cov_rho_set(ci, cj, rho)
                                     fo_cov_rho_reg_set(ci, cj, 0 - 1)
                                     return lo.emit_f64_const(rho)
@@ -47606,8 +47653,12 @@ impl Lowerer {
                                 lo = lo.emit(ir_label(lbl_fail))
                                 lo = lo.fo_merge_panic(make_name("correlate: rho must be in [-1.0, 1.0]"))
                                 lo = lo.emit(ir_label(lbl_ok))
-                                fo_cov_rho_set(ci, cj, 0.0)
-                                fo_cov_rho_reg_set(ci, cj, pr.1)
+                                if lo.fo_pair_entry >= 0 {
+                                    lo = lo.fo_pair_arm_write(ci, cj, pr.1)
+                                } else {
+                                    fo_cov_rho_set(ci, cj, 0.0)
+                                    fo_cov_rho_reg_set(ci, cj, pr.1)
+                                }
                                 return (lo, pr.1)
                             }
                             _ => {}
@@ -54256,6 +54307,7 @@ impl Lowerer {
         var lo = pair_res.0
         let res = pair_res.1
 
+        let outer_pair_entry = lo.fo_pair_entry
         var cur_if = e
         while true {
             let pair_cond = lo.lower_opt_expr_ref(&(*cur_if).left)
@@ -54270,6 +54322,10 @@ impl Lowerer {
             lo = pair_l_else.0
             let l_else = pair_l_else.1
 
+            if lo.fo_pair_entry < 0 {
+                lo.fo_pair_entry = (*lo.current_func).instr_count
+                lo.fo_pair_first = (*lo.current_func).reg_count
+            }
             lo = lo.emit(ir_branch_false(cond, l_else))
 
             let pair_then = match (*cur_if).block {
@@ -54316,6 +54372,7 @@ impl Lowerer {
                 break
             }
         }
+        lo.fo_pair_entry = outer_pair_entry
         lo = lo.emit(ir_label(l_end))
         if res_is_float {
             lo = lo.emit(ir_mark_float_reg(res))
@@ -54393,7 +54450,13 @@ impl Lowerer {
         LOWER_MATCH_SCRUT_IS_REF = scrut_is_ref
         LOWER_MATCH_SCRUT_TUPLE_FLOAT_MASK = scrut_tuple_float_mask
         LOWER_MATCH_SCRUT_PE_OPK = scrut_opk
+        let outer_pair_entry = lo.fo_pair_entry
+        if outer_pair_entry < 0 {
+            lo.fo_pair_entry = (*lo.current_func).instr_count
+            lo.fo_pair_first = (*lo.current_func).reg_count
+        }
         lo = lo.lower_match_arms_ref(scrut, res, l_end, &e.arms, payload_layout, scrut_opk)
+        lo.fo_pair_entry = outer_pair_entry
         LOWER_MATCH_SCRUT_IS_REF = saved_scrut_is_ref
         LOWER_MATCH_SCRUT_TUPLE_FLOAT_MASK = saved_tuple_float_mask
         LOWER_MATCH_SCRUT_PE_OPK = saved_scrut_pe_opk
@@ -55460,6 +55523,7 @@ impl Lowerer {
                         let fv = self.lower_expr_variance_ref(&(*list).head.value)
                         var lo = fv.0
                         if fv.1 >= 0 {
+                            lo = lo.fo_check_correlation()
                             lo = lo.emit(ir_mark_float_reg(fv.1))
                             lo = lo.emit(ir_field_set(dst, 1, fv.1, make_name("variance")))
                             lo = lo.bind_variance_for_base_reg(dst, fv.1)
