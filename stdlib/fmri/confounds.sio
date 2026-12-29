@@ -1,0 +1,511 @@
+// fmri::confounds — nuisance regression: motion expansions, aCompCor,
+// DCT high-pass basis, least-squares residualization (line 11, station B4).
+//
+// Confound matrices are NumericBuffers in column-major order: column c
+// occupies [c*nt, (c+1)*nt). The DCT columns are the orthonormal SPM12
+// basis of connectivity::dct_highpass_filter (same K rule), emitted as
+// regressors so filtering and confound removal happen in ONE projection
+// instead of sequentially — sequential filtering after regression
+// reintroduces nuisance frequencies (Lindquist et al. 2019), the SPM GLM
+// never had that problem because the DCT set lives in its design matrix.
+//
+// aCompCor here is the plain Behzadi form as fMRIPrep computes it at this
+// scope: per-voxel demeaning inside each tissue mask (voxels with mask
+// value > 0.5), temporal covariance, top principal components by Jacobi
+// eigendecomposition. No variance normalization and no high-variance voxel
+// pre-selection — stated plainly so B7 knows exactly what to compare.
+// Component sign convention: the largest-|element| entry is positive.
+//
+// Residualization demeans confound columns and each voxel series, solves
+// the normal equations by Cholesky (shared across voxels), and adds the
+// voxel mean back. On a non-zero status, output content is undefined.
+
+use math::pure::{cos, sqrt, abs, is_finite}
+use collections::numeric_buffer::{
+    NumericBuffer, numeric_buffer_new, numeric_buffer_resize, numeric_buffer_len,
+    numeric_buffer_status, numeric_buffer_at, numeric_buffer_set, numeric_buffer_close
+}
+use fmri::connectivity::{dct_highpass_k}
+use fmri::nifti::{
+    NiftiVolume, nifti_volume_status, nifti_volume_at, nifti_volume_set
+}
+
+pub const CONF_OK: i64 = 0
+pub const CONF_ERR_SHAPE: i64 = 1    // lengths, counts, empty series
+pub const CONF_ERR_BUFFER: i64 = 2   // caller buffer budget or allocation
+pub const CONF_ERR_NUMERIC: i64 = 3  // singular system, non-finite values
+pub const CONF_ERR_MASK: i64 = 4     // mask selects no voxel
+
+// ============================================================================
+// MOTION REGRESSORS (Friston expansion)
+// ============================================================================
+
+// Columns: the 6 parameters, then (optionally) their backward-difference
+// derivatives (first row 0), then (optionally) the squares of all preceding
+// columns — 6, 12 or 24 columns (squares imply derivatives).
+pub fn confounds_motion_regressors(params: &NumericBuffer, nt: i64, derivatives: bool, squares: bool, out: &!NumericBuffer) -> i64 with Alloc, Mut, Panic, Div {
+    if nt <= 0 || numeric_buffer_len(params) != 6 * nt { return CONF_ERR_SHAPE }
+    var p: i64 = 6
+    if derivatives || squares { p = 12 }
+    if squares { p = 24 }
+    if numeric_buffer_resize(out, p * nt) != 0 { return CONF_ERR_BUFFER }
+    var t: i64 = 0
+    while t < nt {
+        var j: i64 = 0
+        while j < 6 {
+            let v = numeric_buffer_at(params, t * 6 + j)
+            if numeric_buffer_set(out, j * nt + t, v) != 0 { return CONF_ERR_BUFFER }
+            if p >= 12 {
+                let d = if t == 0 { 0.0 } else { v - numeric_buffer_at(params, (t - 1) * 6 + j) }
+                if numeric_buffer_set(out, (6 + j) * nt + t, d) != 0 { return CONF_ERR_BUFFER }
+            }
+            j = j + 1
+        }
+        t = t + 1
+    }
+    if squares {
+        var c: i64 = 0
+        while c < 12 {
+            var t2: i64 = 0
+            while t2 < nt {
+                let v = numeric_buffer_at(out, c * nt + t2)
+                if numeric_buffer_set(out, (12 + c) * nt + t2, v * v) != 0 { return CONF_ERR_BUFFER }
+                t2 = t2 + 1
+            }
+            c = c + 1
+        }
+    }
+    CONF_OK
+}
+
+// ============================================================================
+// DCT HIGH-PASS BASIS (SPM12 orthonormal set, same rule as connectivity)
+// ============================================================================
+
+// Emits K = dct_highpass_k(nt, tr, cutoff) orthonormal columns including DC.
+// Regressing these out equals connectivity::dct_highpass_filter's
+// projection. Returns CONF_OK and writes K through out's length (K*nt).
+pub fn confounds_dct_basis(nt: i64, tr_s: f64, cutoff_s: f64, out: &!NumericBuffer) -> i64 with Alloc, Mut, Panic, Div {
+    if nt <= 0 || !is_finite(tr_s) || !is_finite(cutoff_s) { return CONF_ERR_SHAPE }
+    let k_max = dct_highpass_k(nt, tr_s, cutoff_s)
+    if k_max <= 0 { return CONF_ERR_SHAPE }
+    if numeric_buffer_resize(out, k_max * nt) != 0 { return CONF_ERR_BUFFER }
+    let pi = 3.141592653589793
+    let nf = nt as f64
+    let c0 = sqrt(1.0 / nf)
+    let ck = sqrt(2.0 / nf)
+    var t: i64 = 0
+    while t < nt {
+        if numeric_buffer_set(out, t, c0) != 0 { return CONF_ERR_BUFFER }
+        t = t + 1
+    }
+    var k: i64 = 1
+    while k < k_max {
+        let kf = k as f64
+        var t2: i64 = 0
+        while t2 < nt {
+            let arg = pi * kf * (2.0 * (t2 as f64) + 1.0) / (2.0 * nf)
+            if numeric_buffer_set(out, k * nt + t2, ck * cos(arg)) != 0 { return CONF_ERR_BUFFER }
+            t2 = t2 + 1
+        }
+        k = k + 1
+    }
+    CONF_OK
+}
+
+// ============================================================================
+// SYMMETRIC EIGENDECOMPOSITION (cyclic Jacobi)
+// ============================================================================
+
+// Eigendecomposition of the symmetric n x n matrix in `a` (row-major,
+// overwritten toward diagonal). Eigenvectors accumulate in `v` (row-major,
+// column j is eigenvector j); eigenvalues land on a's diagonal, unsorted.
+// Deterministic: cyclic-by-row sweeps in fixed order.
+fn conf_jacobi_eigen(a: &!NumericBuffer, v: &!NumericBuffer, n: i64) -> i64 with Mut, Panic, Div {
+    var i: i64 = 0
+    while i < n * n {
+        if numeric_buffer_set(v, i, 0.0) != 0 { return CONF_ERR_BUFFER }
+        i = i + 1
+    }
+    i = 0
+    while i < n {
+        if numeric_buffer_set(v, i * n + i, 1.0) != 0 { return CONF_ERR_BUFFER }
+        i = i + 1
+    }
+    var sweep: i64 = 0
+    while sweep < 100 {
+        var off = 0.0
+        var p: i64 = 0
+        while p < n {
+            var q: i64 = p + 1
+            while q < n {
+                let apq0 = abs(numeric_buffer_at(a, p * n + q))
+                if apq0 > off { off = apq0 }
+                q = q + 1
+            }
+            p = p + 1
+        }
+        var scale = 0.0
+        i = 0
+        while i < n {
+            let d = abs(numeric_buffer_at(a, i * n + i))
+            if d > scale { scale = d }
+            i = i + 1
+        }
+        if off <= 0.000000000001 * (scale + 0.000000000001) {
+            return CONF_OK
+        }
+        p = 0
+        while p < n - 1 {
+            var q: i64 = p + 1
+            while q < n {
+                let apq = numeric_buffer_at(a, p * n + q)
+                if apq != 0.0 {
+                    let app = numeric_buffer_at(a, p * n + p)
+                    let aqq = numeric_buffer_at(a, q * n + q)
+                    let theta = (aqq - app) / (2.0 * apq)
+                    var tt = 1.0 / (abs(theta) + sqrt(theta * theta + 1.0))
+                    if theta < 0.0 { tt = 0.0 - tt }
+                    let cs = 1.0 / sqrt(tt * tt + 1.0)
+                    let sn = tt * cs
+                    var r: i64 = 0
+                    while r < n {
+                        let arp = numeric_buffer_at(a, r * n + p)
+                        let arq = numeric_buffer_at(a, r * n + q)
+                        if numeric_buffer_set(a, r * n + p, cs * arp - sn * arq) != 0 { return CONF_ERR_BUFFER }
+                        if numeric_buffer_set(a, r * n + q, sn * arp + cs * arq) != 0 { return CONF_ERR_BUFFER }
+                        r = r + 1
+                    }
+                    r = 0
+                    while r < n {
+                        let apr = numeric_buffer_at(a, p * n + r)
+                        let aqr = numeric_buffer_at(a, q * n + r)
+                        if numeric_buffer_set(a, p * n + r, cs * apr - sn * aqr) != 0 { return CONF_ERR_BUFFER }
+                        if numeric_buffer_set(a, q * n + r, sn * apr + cs * aqr) != 0 { return CONF_ERR_BUFFER }
+                        r = r + 1
+                    }
+                    r = 0
+                    while r < n {
+                        let vrp = numeric_buffer_at(v, r * n + p)
+                        let vrq = numeric_buffer_at(v, r * n + q)
+                        if numeric_buffer_set(v, r * n + p, cs * vrp - sn * vrq) != 0 { return CONF_ERR_BUFFER }
+                        if numeric_buffer_set(v, r * n + q, sn * vrp + cs * vrq) != 0 { return CONF_ERR_BUFFER }
+                        r = r + 1
+                    }
+                }
+                q = q + 1
+            }
+            p = p + 1
+        }
+        sweep = sweep + 1
+    }
+    CONF_ERR_NUMERIC
+}
+
+// ============================================================================
+// ACOMPCOR
+// ============================================================================
+
+// Top-n principal components of one mask's voxel series into out columns
+// [col0, col0+n). Returns CONF_ERR_MASK when nothing is selected.
+fn conf_acompcor_one(vol: &NiftiVolume, mask: &NumericBuffer, n_comp: i64, out: &!NumericBuffer, col0: i64, max_bytes: i64) -> i64 with Alloc, Mut, Panic, Div {
+    let nt = vol.nt
+    let vol_vox = vol.nx * vol.ny * vol.nz
+    var n_sel: i64 = 0
+    var i: i64 = 0
+    while i < vol_vox {
+        if numeric_buffer_at(mask, i) > 0.5 { n_sel = n_sel + 1 }
+        i = i + 1
+    }
+    if n_sel == 0 { return CONF_ERR_MASK }
+    var cov = numeric_buffer_new(nt * nt, max_bytes)
+    var vec = numeric_buffer_new(nt * nt, max_bytes)
+    var series = numeric_buffer_new(nt, max_bytes)
+    var code = CONF_OK
+    if numeric_buffer_status(&cov) != 0 || numeric_buffer_status(&vec) != 0 || numeric_buffer_status(&series) != 0 {
+        code = CONF_ERR_BUFFER
+    }
+    // Accumulate the temporal covariance over demeaned selected voxels.
+    i = 0
+    while i < vol_vox && code == CONF_OK {
+        if numeric_buffer_at(mask, i) > 0.5 {
+            var mean = 0.0
+            var t: i64 = 0
+            while t < nt {
+                mean = mean + nifti_volume_at(vol, vol_vox * t + i)
+                t = t + 1
+            }
+            mean = mean / (nt as f64)
+            t = 0
+            while t < nt {
+                if numeric_buffer_set(&!series, t, nifti_volume_at(vol, vol_vox * t + i) - mean) != 0 { code = CONF_ERR_BUFFER }
+                t = t + 1
+            }
+            var r: i64 = 0
+            while r < nt && code == CONF_OK {
+                let sr = numeric_buffer_at(&series, r)
+                var cc: i64 = r
+                while cc < nt {
+                    let idx = r * nt + cc
+                    let cur = numeric_buffer_at(&cov, idx)
+                    if numeric_buffer_set(&!cov, idx, cur + sr * numeric_buffer_at(&series, cc)) != 0 {
+                        code = CONF_ERR_BUFFER
+                    }
+                    cc = cc + 1
+                }
+                r = r + 1
+            }
+        }
+        i = i + 1
+    }
+    if code == CONF_OK {
+        var r: i64 = 0
+        while r < nt {
+            var cc: i64 = r + 1
+            while cc < nt {
+                let up = numeric_buffer_at(&cov, r * nt + cc)
+                if numeric_buffer_set(&!cov, cc * nt + r, up) != 0 { code = CONF_ERR_BUFFER }
+                cc = cc + 1
+            }
+            r = r + 1
+        }
+    }
+    if code == CONF_OK {
+        code = conf_jacobi_eigen(&!cov, &!vec, nt)
+    }
+    if code == CONF_OK {
+        // Order components by descending eigenvalue (selection, stable).
+        var order: [i64; 1024] = [0; 1024]
+        var oi: i64 = 0
+        while oi < nt {
+            order[oi as usize] = oi
+            oi = oi + 1
+        }
+        var a1: i64 = 0
+        while a1 < n_comp {
+            var best = a1
+            var b1: i64 = a1 + 1
+            while b1 < nt {
+                if numeric_buffer_at(&cov, order[b1 as usize] * nt + order[b1 as usize]) > numeric_buffer_at(&cov, order[best as usize] * nt + order[best as usize]) {
+                    best = b1
+                }
+                b1 = b1 + 1
+            }
+            let tmp = order[a1 as usize]
+            order[a1 as usize] = order[best as usize]
+            order[best as usize] = tmp
+            a1 = a1 + 1
+        }
+        var comp: i64 = 0
+        while comp < n_comp && code == CONF_OK {
+            let src = order[comp as usize]
+            // Sign convention: largest-|element| entry positive.
+            var peak_abs = 0.0
+            var peak_val = 0.0
+            var t: i64 = 0
+            while t < nt {
+                let v = numeric_buffer_at(&vec, t * nt + src)
+                if abs(v) > peak_abs { peak_abs = abs(v); peak_val = v }
+                t = t + 1
+            }
+            let sgn = if peak_val < 0.0 { -1.0 } else { 1.0 }
+            t = 0
+            while t < nt {
+                if numeric_buffer_set(out, (col0 + comp) * nt + t, sgn * numeric_buffer_at(&vec, t * nt + src)) != 0 {
+                    code = CONF_ERR_BUFFER
+                }
+                t = t + 1
+            }
+            comp = comp + 1
+        }
+    }
+    numeric_buffer_close(cov)
+    numeric_buffer_close(vec)
+    numeric_buffer_close(series)
+    code
+}
+
+// aCompCor columns: white-matter components first, then CSF, n_each each.
+// out is resized to 2*n_each*nt. Masks are per-voxel buffers (vol_vox
+// entries, selected when > 0.5).
+pub fn confounds_acompcor(vol: &NiftiVolume, wm_mask: &NumericBuffer, csf_mask: &NumericBuffer, n_each: i64, out: &!NumericBuffer, max_bytes: i64) -> i64 with Alloc, Mut, Panic, Div {
+    if nifti_volume_status(vol) != 0 || vol.nt < 2 { return CONF_ERR_SHAPE }
+    let vol_vox = vol.nx * vol.ny * vol.nz
+    if numeric_buffer_len(wm_mask) != vol_vox || numeric_buffer_len(csf_mask) != vol_vox { return CONF_ERR_SHAPE }
+    if n_each < 1 || n_each > vol.nt || vol.nt > 1024 { return CONF_ERR_SHAPE }
+    if numeric_buffer_resize(out, 2 * n_each * vol.nt) != 0 { return CONF_ERR_BUFFER }
+    let wm_rc = conf_acompcor_one(vol, wm_mask, n_each, out, 0, max_bytes)
+    if wm_rc != CONF_OK { return wm_rc }
+    conf_acompcor_one(vol, csf_mask, n_each, out, n_each, max_bytes)
+}
+
+// ============================================================================
+// RESIDUALIZATION (least squares against a confound matrix)
+// ============================================================================
+
+// Cholesky factor of the symmetric p x p matrix in `a` (row-major),
+// in place (lower triangle). False on a non-positive pivot.
+fn conf_cholesky(a: &!NumericBuffer, p: i64) -> bool with Mut, Panic, Div {
+    var i: i64 = 0
+    while i < p {
+        var j: i64 = 0
+        while j <= i {
+            var s = numeric_buffer_at(a, i * p + j)
+            var k: i64 = 0
+            while k < j {
+                s = s - numeric_buffer_at(a, i * p + k) * numeric_buffer_at(a, j * p + k)
+                k = k + 1
+            }
+            if i == j {
+                if !(s > 0.0) || !is_finite(s) { return false }
+                if numeric_buffer_set(a, i * p + i, sqrt(s)) != 0 { return false }
+            } else {
+                let dj = numeric_buffer_at(a, j * p + j)
+                if numeric_buffer_set(a, i * p + j, s / dj) != 0 { return false }
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    true
+}
+
+// Solve A x = b from the Cholesky factor in `l`; x overwrites b.
+fn conf_cholesky_solve(l: &NumericBuffer, b: &!NumericBuffer, p: i64) -> i64 with Mut, Panic, Div {
+    var i: i64 = 0
+    while i < p {
+        var s = numeric_buffer_at(b, i)
+        var k: i64 = 0
+        while k < i {
+            s = s - numeric_buffer_at(l, i * p + k) * numeric_buffer_at(b, k)
+            k = k + 1
+        }
+        if numeric_buffer_set(b, i, s / numeric_buffer_at(l, i * p + i)) != 0 { return CONF_ERR_BUFFER }
+        i = i + 1
+    }
+    i = p - 1
+    while i >= 0 {
+        var s = numeric_buffer_at(b, i)
+        var k: i64 = i + 1
+        while k < p {
+            s = s - numeric_buffer_at(l, k * p + i) * numeric_buffer_at(b, k)
+            k = k + 1
+        }
+        if numeric_buffer_set(b, i, s / numeric_buffer_at(l, i * p + i)) != 0 { return CONF_ERR_BUFFER }
+        i = i - 1
+    }
+    CONF_OK
+}
+
+// Residualize every voxel series against the confound matrix (p columns,
+// column-major as everywhere here), in place. Confound columns and voxel
+// series are demeaned; the voxel mean is restored afterwards. A constant
+// confound column (the DCT basis's DC, say) is refused as singular: the
+// demeaning already removes the intercept, so drop such columns when
+// assembling the design.
+pub fn confounds_regress_volume(vol: &!NiftiVolume, conf: &NumericBuffer, p: i64, max_bytes: i64) -> i64 with Alloc, Mut, Panic, Div {
+    if nifti_volume_status(vol) != 0 { return CONF_ERR_SHAPE }
+    let nt = vol.nt
+    if nt < 2 || p < 1 || p >= nt { return CONF_ERR_SHAPE }
+    if numeric_buffer_len(conf) != p * nt { return CONF_ERR_SHAPE }
+    let vol_vox = vol.nx * vol.ny * vol.nz
+
+    var xtx = numeric_buffer_new(p * p, max_bytes)
+    var xdm = numeric_buffer_new(p * nt, max_bytes)
+    var beta = numeric_buffer_new(p, max_bytes)
+    var code = CONF_OK
+    if numeric_buffer_status(&xtx) != 0 || numeric_buffer_status(&xdm) != 0 || numeric_buffer_status(&beta) != 0 {
+        code = CONF_ERR_BUFFER
+    }
+    // Demeaned confounds into xdm. A column that is constant up to float
+    // noise (a DCT DC regressor, an all-zero column) demeans to ~0 and
+    // would leave Cholesky dividing by numerical noise instead of the
+    // documented refusal, so reject it as singular here: demeaning is
+    // the intercept handling, constant columns carry nothing else.
+    var c: i64 = 0
+    while c < p && code == CONF_OK {
+        var mean = 0.0
+        var raw_ss = 0.0
+        var t: i64 = 0
+        while t < nt {
+            let x = numeric_buffer_at(conf, c * nt + t)
+            mean = mean + x
+            raw_ss = raw_ss + x * x
+            t = t + 1
+        }
+        mean = mean / (nt as f64)
+        var dm_ss = 0.0
+        t = 0
+        while t < nt {
+            let v = numeric_buffer_at(conf, c * nt + t) - mean
+            if !is_finite(v) { code = CONF_ERR_NUMERIC }
+            dm_ss = dm_ss + v * v
+            if numeric_buffer_set(&!xdm, c * nt + t, v) != 0 { code = CONF_ERR_BUFFER }
+            t = t + 1
+        }
+        if dm_ss <= 0.000000000000000000000001 * raw_ss { code = CONF_ERR_NUMERIC }
+        c = c + 1
+    }
+    // XtX (upper triangle then mirror).
+    var r: i64 = 0
+    while r < p && code == CONF_OK {
+        var c2: i64 = r
+        while c2 < p {
+            var s = 0.0
+            var t: i64 = 0
+            while t < nt {
+                s = s + numeric_buffer_at(&xdm, r * nt + t) * numeric_buffer_at(&xdm, c2 * nt + t)
+                t = t + 1
+            }
+            if numeric_buffer_set(&!xtx, r * p + c2, s) != 0 { code = CONF_ERR_BUFFER }
+            if numeric_buffer_set(&!xtx, c2 * p + r, s) != 0 { code = CONF_ERR_BUFFER }
+            c2 = c2 + 1
+        }
+        r = r + 1
+    }
+    if code == CONF_OK && !conf_cholesky(&!xtx, p) {
+        code = CONF_ERR_NUMERIC
+    }
+    var vox: i64 = 0
+    while vox < vol_vox && code == CONF_OK {
+        var mean = 0.0
+        var t: i64 = 0
+        while t < nt {
+            mean = mean + nifti_volume_at(vol, vol_vox * t + vox)
+            t = t + 1
+        }
+        mean = mean / (nt as f64)
+        var c3: i64 = 0
+        while c3 < p {
+            var s = 0.0
+            var t2: i64 = 0
+            while t2 < nt {
+                s = s + numeric_buffer_at(&xdm, c3 * nt + t2) * (nifti_volume_at(vol, vol_vox * t2 + vox) - mean)
+                t2 = t2 + 1
+            }
+            if numeric_buffer_set(&!beta, c3, s) != 0 { code = CONF_ERR_BUFFER }
+            c3 = c3 + 1
+        }
+        if code == CONF_OK {
+            code = conf_cholesky_solve(&xtx, &!beta, p)
+        }
+        var t3: i64 = 0
+        while t3 < nt && code == CONF_OK {
+            var fit = 0.0
+            var c4: i64 = 0
+            while c4 < p {
+                fit = fit + numeric_buffer_at(&xdm, c4 * nt + t3) * numeric_buffer_at(&beta, c4)
+                c4 = c4 + 1
+            }
+            let resid = (nifti_volume_at(vol, vol_vox * t3 + vox) - mean) - fit + mean
+            if nifti_volume_set(vol, vol_vox * t3 + vox, resid) != 0 { code = CONF_ERR_BUFFER }
+            t3 = t3 + 1
+        }
+        vox = vox + 1
+    }
+    numeric_buffer_close(xtx)
+    numeric_buffer_close(xdm)
+    numeric_buffer_close(beta)
+    code
+}
+

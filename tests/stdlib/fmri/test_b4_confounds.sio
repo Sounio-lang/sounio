@@ -1,0 +1,268 @@
+//@ run-pass
+//@ requires: madaros
+//@ expect-stdout: B4_CONFOUNDS_OK
+// L11/B4: nuisance regression — motion expansions, aCompCor, DCT basis,
+// least-squares residualization. All checks are closed-form: expansion
+// entries by hand, DCT orthonormality, rank-1 aCompCor recovery, exact
+// residualization of in-span signals, and the two singular refusals
+// (duplicated column; full DCT basis including DC, which the regressor's
+// demeaning makes exactly rank-deficient — callers drop column 0).
+
+use math::pure::{sin, cos, sqrt, abs}
+use collections::numeric_buffer::{
+    NumericBuffer, numeric_buffer_new, numeric_buffer_resize, numeric_buffer_len,
+    numeric_buffer_status, numeric_buffer_at, numeric_buffer_set, numeric_buffer_close
+}
+use fmri::nifti::{
+    nifti_volume_new, nifti_volume_status, nifti_volume_at, nifti_volume_set, nifti_volume_close
+}
+use fmri::confounds::{
+    confounds_motion_regressors, confounds_dct_basis, confounds_acompcor, confounds_regress_volume,
+    CONF_OK, CONF_ERR_SHAPE, CONF_ERR_NUMERIC, CONF_ERR_MASK
+}
+
+fn expect(ok: bool, id: i64) -> i64 with IO {
+    if ok { return 0 }
+    print("B4_FAIL check=")
+    println(id)
+    1
+}
+
+fn near(a: f64, b: f64, tol: f64) -> bool {
+    abs(a - b) <= tol
+}
+
+fn check_motion_expansion() -> i64 with IO, Alloc, Mut, Panic, Div {
+    var bad = 0
+    let nt: i64 = 8
+    var params = numeric_buffer_new(48, 1048576)
+    var out = numeric_buffer_new(0, 1048576)
+    // v(t, j) = t*(j+1) + 1; derivative is (j+1), squares are v^2.
+    var t: i64 = 0
+    while t < nt {
+        var j: i64 = 0
+        while j < 6 {
+            let _s = numeric_buffer_set(&!params, t * 6 + j, (t as f64) * ((j + 1) as f64) + 1.0)
+            j = j + 1
+        }
+        t = t + 1
+    }
+    // 6 columns.
+    bad = bad + expect(confounds_motion_regressors(&params, nt, false, false, &!out) == CONF_OK, 1)
+    bad = bad + expect(numeric_buffer_len(&out) == 6 * nt, 2)
+    // 12 columns.
+    bad = bad + expect(confounds_motion_regressors(&params, nt, true, false, &!out) == CONF_OK, 3)
+    bad = bad + expect(numeric_buffer_len(&out) == 12 * nt, 4)
+    bad = bad + expect(numeric_buffer_at(&out, 6 * nt + 0) == 0.0, 5)
+    bad = bad + expect(numeric_buffer_at(&out, 6 * nt + 3) == 1.0, 6)
+    bad = bad + expect(numeric_buffer_at(&out, 11 * nt + 5) == 6.0, 7)
+    // 24 columns (also when squares are asked without derivatives).
+    bad = bad + expect(confounds_motion_regressors(&params, nt, false, true, &!out) == CONF_OK, 8)
+    bad = bad + expect(numeric_buffer_len(&out) == 24 * nt, 9)
+    // v(2, 3) = 2*4+1 = 9 at column 3; its square at column 12+3.
+    bad = bad + expect(numeric_buffer_at(&out, 3 * nt + 2) == 9.0, 10)
+    bad = bad + expect(numeric_buffer_at(&out, 15 * nt + 2) == 81.0, 11)
+    // Derivative of column 3 is 4; its square 16 at column 12+9, t >= 1.
+    bad = bad + expect(numeric_buffer_at(&out, 21 * nt + 4) == 16.0, 12)
+    // Shape refusal: params not 6*nt.
+    bad = bad + expect(confounds_motion_regressors(&params, nt - 1, false, false, &!out) == CONF_ERR_SHAPE, 13)
+    numeric_buffer_close(params)
+    numeric_buffer_close(out)
+    bad
+}
+
+fn check_dct_basis() -> i64 with IO, Alloc, Mut, Panic, Div {
+    var bad = 0
+    let nt: i64 = 16
+    var basis = numeric_buffer_new(0, 1048576)
+    bad = bad + expect(confounds_dct_basis(nt, 2.0, 16.0, &!basis) == CONF_OK, 20)
+    // K = floor(2*16*2/16) + 1 = 5.
+    bad = bad + expect(numeric_buffer_len(&basis) == 5 * nt, 21)
+    bad = bad + expect(near(numeric_buffer_at(&basis, 0), 0.25, 1.0e-15), 22)
+    var ortho_ok = true
+    var a: i64 = 0
+    while a < 5 {
+        var b: i64 = 0
+        while b < 5 {
+            var s = 0.0
+            var t: i64 = 0
+            while t < nt {
+                s = s + numeric_buffer_at(&basis, a * nt + t) * numeric_buffer_at(&basis, b * nt + t)
+                t = t + 1
+            }
+            let want = if a == b { 1.0 } else { 0.0 }
+            if !near(s, want, 1.0e-12) { ortho_ok = false }
+            b = b + 1
+        }
+        a = a + 1
+    }
+    bad = bad + expect(ortho_ok, 23)
+    // cutoff <= 0 makes dct_highpass_k return 0 -> shape refusal.
+    bad = bad + expect(confounds_dct_basis(nt, 2.0, 0.0, &!basis) == CONF_ERR_SHAPE, 24)
+    numeric_buffer_close(basis)
+    bad
+}
+
+fn sig_wm(t: i64) -> f64 with Mut, Panic, Div {
+    let pi = 3.141592653589793
+    sin(2.0 * pi * (t as f64) / 12.0) + 0.5 * cos(4.0 * pi * (t as f64) / 12.0)
+}
+
+// The third harmonic breaks the peak tie: a plain cos-based signal has
+// two exactly equal |max| elements of opposite sign, which makes the
+// largest-|element| sign convention a coin flip under float noise
+// (measured margin 0.0%; this mix has 12%).
+fn sig_csf(t: i64) -> f64 with Mut, Panic, Div {
+    let pi = 3.141592653589793
+    cos(2.0 * pi * (t as f64) / 12.0) - 0.25 * sin(6.0 * pi * (t as f64) / 12.0) + 0.3 * cos(4.0 * pi * (t as f64) / 12.0 + 0.7)
+}
+
+// Compare one emitted component against the unit-norm demeaned source
+// signal under the documented sign convention.
+fn pc_matches(out: &NumericBuffer, col: i64, nt: i64, which: i64) -> bool with Mut, Panic, Div {
+    var mean = 0.0
+    var t: i64 = 0
+    while t < nt {
+        mean = mean + if which == 0 { sig_wm(t) } else { sig_csf(t) }
+        t = t + 1
+    }
+    mean = mean / (nt as f64)
+    var norm = 0.0
+    t = 0
+    while t < nt {
+        let d = (if which == 0 { sig_wm(t) } else { sig_csf(t) }) - mean
+        norm = norm + d * d
+        t = t + 1
+    }
+    norm = sqrt(norm)
+    // Sign rule: largest-|element| positive.
+    var peak_abs = 0.0
+    var peak_val = 0.0
+    t = 0
+    while t < nt {
+        let u = ((if which == 0 { sig_wm(t) } else { sig_csf(t) }) - mean) / norm
+        if abs(u) > peak_abs { peak_abs = abs(u); peak_val = u }
+        t = t + 1
+    }
+    let sgn = if peak_val < 0.0 { -1.0 } else { 1.0 }
+    var ok = true
+    t = 0
+    while t < nt {
+        let want = sgn * ((if which == 0 { sig_wm(t) } else { sig_csf(t) }) - mean) / norm
+        if !near(numeric_buffer_at(out, col * nt + t), want, 1.0e-12) { ok = false }
+        t = t + 1
+    }
+    ok
+}
+
+fn check_acompcor() -> i64 with IO, Alloc, Mut, Panic, Div {
+    var bad = 0
+    let nt: i64 = 12
+    // 2x2x1 volume: voxels 0,1 are WM; 2,3 are CSF. Each tissue is rank-1:
+    // voxel series = baseline + gain * tissue signal.
+    var vol = nifti_volume_new(2, 2, 1, nt, 1048576)
+    bad = bad + expect(nifti_volume_status(&vol) == 0, 30)
+    var t: i64 = 0
+    while t < nt {
+        let base = 4 * t
+        let _a = nifti_volume_set(&!vol, base + 0, 100.0 + 2.0 * sig_wm(t))
+        let _b = nifti_volume_set(&!vol, base + 1, 100.0 + 3.0 * sig_wm(t))
+        let _c = nifti_volume_set(&!vol, base + 2, 90.0 + 1.5 * sig_csf(t))
+        let _d = nifti_volume_set(&!vol, base + 3, 90.0 + 2.5 * sig_csf(t))
+        t = t + 1
+    }
+    var wm = numeric_buffer_new(4, 1048576)
+    var csf = numeric_buffer_new(4, 1048576)
+    var out = numeric_buffer_new(0, 1048576)
+    let _e = numeric_buffer_set(&!wm, 0, 1.0)
+    let _f = numeric_buffer_set(&!wm, 1, 1.0)
+    let _g = numeric_buffer_set(&!csf, 2, 1.0)
+    let _h = numeric_buffer_set(&!csf, 3, 1.0)
+    bad = bad + expect(confounds_acompcor(&vol, &wm, &csf, 1, &!out, 1048576) == CONF_OK, 31)
+    bad = bad + expect(numeric_buffer_len(&out) == 2 * nt, 32)
+    bad = bad + expect(pc_matches(&out, 0, nt, 0), 33)
+    bad = bad + expect(pc_matches(&out, 1, nt, 1), 34)
+    // Empty mask refuses.
+    var empty = numeric_buffer_new(4, 1048576)
+    bad = bad + expect(confounds_acompcor(&vol, &empty, &csf, 1, &!out, 1048576) == CONF_ERR_MASK, 35)
+    // More components than timepoints refuses.
+    bad = bad + expect(confounds_acompcor(&vol, &wm, &csf, nt + 1, &!out, 1048576) == CONF_ERR_SHAPE, 36)
+    numeric_buffer_close(wm)
+    numeric_buffer_close(csf)
+    numeric_buffer_close(empty)
+    numeric_buffer_close(out)
+    nifti_volume_close(vol)
+    bad
+}
+
+fn check_regress() -> i64 with IO, Alloc, Mut, Panic, Div {
+    var bad = 0
+    let nt: i64 = 32
+    var basis = numeric_buffer_new(0, 1048576)
+    // K = floor(2*32*1/9) + 1 = 8 columns (indices 0..7).
+    bad = bad + expect(confounds_dct_basis(nt, 1.0, 9.0, &!basis) == CONF_OK, 40)
+    bad = bad + expect(numeric_buffer_len(&basis) == 8 * nt, 41)
+    // 2x1x1 volume. Voxel 0: 100 + 3*dct1 - 2*dct2 + 1.5*dct7 (dct7 stays).
+    // Voxel 1: 100 + 1*dct1 + 4*dct2 (fully in span -> pure mean back).
+    var vol = nifti_volume_new(2, 1, 1, nt, 1048576)
+    var t: i64 = 0
+    while t < nt {
+        let d1 = numeric_buffer_at(&basis, 1 * nt + t)
+        let d2 = numeric_buffer_at(&basis, 2 * nt + t)
+        let d7 = numeric_buffer_at(&basis, 7 * nt + t)
+        let _a = nifti_volume_set(&!vol, 2 * t + 0, 100.0 + 3.0 * d1 - 2.0 * d2 + 1.5 * d7)
+        let _b = nifti_volume_set(&!vol, 2 * t + 1, 100.0 + d1 + 4.0 * d2)
+        t = t + 1
+    }
+    // Confounds = DCT columns 1 and 2 only.
+    var conf = numeric_buffer_new(2 * nt, 1048576)
+    t = 0
+    while t < nt {
+        let _c = numeric_buffer_set(&!conf, t, numeric_buffer_at(&basis, 1 * nt + t))
+        let _d = numeric_buffer_set(&!conf, nt + t, numeric_buffer_at(&basis, 2 * nt + t))
+        t = t + 1
+    }
+    bad = bad + expect(confounds_regress_volume(&!vol, &conf, 2, 1048576) == CONF_OK, 42)
+    var resid_ok = true
+    t = 0
+    while t < nt {
+        let want0 = 100.0 + 1.5 * numeric_buffer_at(&basis, 7 * nt + t)
+        if !near(nifti_volume_at(&vol, 2 * t + 0), want0, 1.0e-9) { resid_ok = false }
+        if !near(nifti_volume_at(&vol, 2 * t + 1), 100.0, 1.0e-9) { resid_ok = false }
+        t = t + 1
+    }
+    bad = bad + expect(resid_ok, 43)
+    // Duplicated column is singular.
+    var dup = numeric_buffer_new(2 * nt, 1048576)
+    t = 0
+    while t < nt {
+        let _e = numeric_buffer_set(&!dup, t, numeric_buffer_at(&basis, 1 * nt + t))
+        let _f = numeric_buffer_set(&!dup, nt + t, numeric_buffer_at(&basis, 1 * nt + t))
+        t = t + 1
+    }
+    bad = bad + expect(confounds_regress_volume(&!vol, &dup, 2, 1048576) == CONF_ERR_NUMERIC, 44)
+    // The full DCT basis including DC is singular after demeaning.
+    bad = bad + expect(confounds_regress_volume(&!vol, &basis, 8, 1048576) == CONF_ERR_NUMERIC, 45)
+    // p >= nt refuses on shape.
+    bad = bad + expect(confounds_regress_volume(&!vol, &dup, nt, 1048576) == CONF_ERR_SHAPE, 46)
+    numeric_buffer_close(basis)
+    numeric_buffer_close(conf)
+    numeric_buffer_close(dup)
+    nifti_volume_close(vol)
+    bad
+}
+
+fn main() -> i32 with IO, Alloc, Mut, Panic, Div {
+    var bad = 0
+    bad = bad + check_motion_expansion()
+    bad = bad + check_dct_basis()
+    bad = bad + check_acompcor()
+    bad = bad + check_regress()
+    if bad != 0 {
+        print("B4_FAIL total=")
+        println(bad)
+        return 1
+    }
+    print("B4_CONFOUNDS_OK\n")
+    0
+}

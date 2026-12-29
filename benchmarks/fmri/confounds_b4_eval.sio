@@ -1,0 +1,176 @@
+// L11/B4 driver: assemble the full confound matrix (motion 24 + DCT
+// minus DC + aCompCor 2+2), residualize, dump both for the C++23 twin
+// (tests/stdlib/fmri/twins/b4_confounds_twin.cpp). The DCT DC column is
+// omitted on purpose: confounds_regress_volume demeans every column, so
+// a constant column would make the design exactly rank-deficient — the
+// demeaning itself is the DC removal.
+//
+// usage: confounds_b4_eval <fixture.f64> <conf_out.f64> <resid_out.f64>
+//
+// Fixture layout: nx ny nz nt dx dy dz, WM mask, CSF mask, motion params
+// (6*nt, time-major), then volumes. DCT cutoff 20 s at TR 1 s, matching
+// the twin. Confound dump is column-major in driver order.
+
+use collections::numeric_buffer::{
+    NumericBuffer, numeric_buffer_new, numeric_buffer_resize, numeric_buffer_len,
+    numeric_buffer_status, numeric_buffer_at, numeric_buffer_set, numeric_buffer_close
+}
+use fmri::nifti::{
+    nifti_volume_new, nifti_volume_status, nifti_volume_at, nifti_volume_set, nifti_volume_close
+}
+use fmri::confounds::{
+    confounds_motion_regressors, confounds_dct_basis, confounds_acompcor, confounds_regress_volume, CONF_OK
+}
+
+fn raw_byte(src: string, idx: i64) -> i64 {
+    if idx < 0 { return 0 }
+    let v = src[idx as usize] as i64
+    if v < 0 { v + 256 } else { v }
+}
+
+fn read_doubles(path: string, out: &!NumericBuffer) -> i64 with IO, Alloc, Mut, Panic, Div {
+    let size = file_size(path)
+    if size <= 0 || size % 8 != 0 { return 0 - 1 }
+    let raw = read_file(path)
+    let n = size / 8
+    if numeric_buffer_resize(out, n) != 0 { return 0 - 2 }
+    var i: i64 = 0
+    while i < n {
+        var bits: i64 = 0
+        var b: i64 = 0
+        while b < 8 {
+            bits = bits | (raw_byte(raw, i * 8 + b) << (b * 8))
+            b = b + 1
+        }
+        if numeric_buffer_set(out, i, bits_to_f64(bits)) != 0 { return 0 - 2 }
+        i = i + 1
+    }
+    n
+}
+
+fn write_doubles(path: string, data: &NumericBuffer, cap_ok: bool) -> i64 with IO, Mut, Panic {
+    let n = numeric_buffer_len(data)
+    if n * 8 > 8388608 { return 0 - 3 }
+    if !cap_ok { return 0 - 3 }
+    var buf: [i8; 8388608] = [0; 8388608]
+    var i: i64 = 0
+    while i < n {
+        let bits = f64_to_bits(numeric_buffer_at(data, i))
+        var b: i64 = 0
+        while b < 8 {
+            buf[i * 8 + b] = ((bits >> (b * 8)) & 255) as i8
+            b = b + 1
+        }
+        i = i + 1
+    }
+    if write_file(path, buf, n * 8) < 0 { return 0 - 4 }
+    0
+}
+
+fn main() -> i32 with IO, Alloc, Mut, Panic, Div {
+    if arg_count() != 3 {
+        println("usage: confounds_b4_eval <fixture.f64> <conf_out.f64> <resid_out.f64>")
+        return 64
+    }
+    var all = numeric_buffer_new(0, 268435456)
+    var wm = numeric_buffer_new(0, 268435456)
+    var csf = numeric_buffer_new(0, 268435456)
+    var params = numeric_buffer_new(0, 268435456)
+    var mot24 = numeric_buffer_new(0, 268435456)
+    var dct = numeric_buffer_new(0, 268435456)
+    var acomp = numeric_buffer_new(0, 268435456)
+    var conf = numeric_buffer_new(0, 268435456)
+    var resid = numeric_buffer_new(0, 268435456)
+    var rc: i64 = 0
+    let n_all = read_doubles(get_arg(0), &!all)
+    if n_all < 7 {
+        rc = 2
+    } else {
+        let nx = numeric_buffer_at(&all, 0) as i64
+        let ny = numeric_buffer_at(&all, 1) as i64
+        let nz = numeric_buffer_at(&all, 2) as i64
+        let nt = numeric_buffer_at(&all, 3) as i64
+        let vox = nx * ny * nz
+        let head = 7 + 2 * vox + 6 * nt
+        if nx <= 0 || ny <= 0 || nz <= 0 || nt <= 0 || n_all != head + vox * nt {
+            rc = 3
+        } else {
+            var vol = nifti_volume_new(nx, ny, nz, nt, 268435456)
+            if nifti_volume_status(&vol) != 0 || numeric_buffer_resize(&!wm, vox) != 0 || numeric_buffer_resize(&!csf, vox) != 0 || numeric_buffer_resize(&!params, 6 * nt) != 0 {
+                rc = 4
+            } else {
+                var i: i64 = 0
+                while i < vox {
+                    let _a = numeric_buffer_set(&!wm, i, numeric_buffer_at(&all, 7 + i))
+                    let _b = numeric_buffer_set(&!csf, i, numeric_buffer_at(&all, 7 + vox + i))
+                    i = i + 1
+                }
+                i = 0
+                while i < 6 * nt {
+                    let _c = numeric_buffer_set(&!params, i, numeric_buffer_at(&all, 7 + 2 * vox + i))
+                    i = i + 1
+                }
+                i = 0
+                while i < vox * nt {
+                    let _d = nifti_volume_set(&!vol, i, numeric_buffer_at(&all, head + i))
+                    i = i + 1
+                }
+                if confounds_motion_regressors(&params, nt, true, true, &!mot24) != CONF_OK {
+                    rc = 5
+                } else if confounds_dct_basis(nt, 1.0, 20.0, &!dct) != CONF_OK {
+                    rc = 6
+                } else if confounds_acompcor(&vol, &wm, &csf, 2, &!acomp, 268435456) != CONF_OK {
+                    rc = 7
+                } else {
+                    let k = numeric_buffer_len(&dct) / nt
+                    let kd = k - 1
+                    let total_cols = 24 + kd + 4
+                    if numeric_buffer_resize(&!conf, total_cols * nt) != 0 || numeric_buffer_resize(&!resid, vox * nt) != 0 {
+                        rc = 8
+                    } else {
+                        var c: i64 = 0
+                        while c < total_cols {
+                            var t: i64 = 0
+                            while t < nt {
+                                var v = 0.0
+                                if c < 24 {
+                                    v = numeric_buffer_at(&mot24, c * nt + t)
+                                } else if c < 24 + kd {
+                                    v = numeric_buffer_at(&dct, (c - 24 + 1) * nt + t)
+                                } else {
+                                    v = numeric_buffer_at(&acomp, (c - 24 - kd) * nt + t)
+                                }
+                                let _e = numeric_buffer_set(&!conf, c * nt + t, v)
+                                t = t + 1
+                            }
+                            c = c + 1
+                        }
+                        if write_doubles(get_arg(1), &conf, true) != 0 {
+                            rc = 9
+                        } else if confounds_regress_volume(&!vol, &conf, total_cols, 268435456) != CONF_OK {
+                            rc = 10
+                        } else {
+                            var j: i64 = 0
+                            while j < vox * nt {
+                                let _f = numeric_buffer_set(&!resid, j, nifti_volume_at(&vol, j))
+                                j = j + 1
+                            }
+                            if write_doubles(get_arg(2), &resid, true) != 0 { rc = 11 }
+                        }
+                    }
+                }
+            }
+            nifti_volume_close(vol)
+        }
+    }
+    numeric_buffer_close(all)
+    numeric_buffer_close(wm)
+    numeric_buffer_close(csf)
+    numeric_buffer_close(params)
+    numeric_buffer_close(mot24)
+    numeric_buffer_close(dct)
+    numeric_buffer_close(acomp)
+    numeric_buffer_close(conf)
+    numeric_buffer_close(resid)
+    rc as i32
+}
