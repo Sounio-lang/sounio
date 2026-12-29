@@ -44300,13 +44300,13 @@ impl Lowerer {
     // Lower match arms as a linear if/else chain
     // `opk` is the scrutinee's Option payload kind (opt_expr_option_payload_kind_ref),
     // 0 when unknown or when the scrutinee is not an Option.
-    fn lower_match_arms_ref(self, scrut: i64, res: i64, l_end: i64, arms: &Option<Box<MatchArmList>>, payload_layout: i64, opk: i64) -> Lowerer with Mut, Panic, Div, Alloc, IO {
+    fn lower_match_arms_ref(self, scrut: i64, whole: i64, res: i64, l_end: i64, arms: &Option<Box<MatchArmList>>, payload_layout: i64, opk: i64) -> Lowerer with Mut, Panic, Div, Alloc, IO {
         var lo = self
         var current = arms
         while true {
             match *current {
                 Some(list) => {
-                    lo = lo.lower_match_arm_ref(scrut, res, l_end, &(*list).head, payload_layout, opk)
+                    lo = lo.lower_match_arm_ref(scrut, whole, res, l_end, &(*list).head, payload_layout, opk)
                     current = &(*list).tail
                 }
                 _ => break
@@ -44316,7 +44316,7 @@ impl Lowerer {
     }
 
     fn lower_match_arms(self, scrut: i64, res: i64, l_end: i64, arms: Option<Box<MatchArmList>>) -> Lowerer with Mut, Panic, Div, Alloc, IO {
-        self.lower_match_arms_ref(scrut, res, l_end, &arms, 0 - 1, 0)
+        self.lower_match_arms_ref(scrut, scrut, res, l_end, &arms, 0 - 1, 0)
     }
 
     // Lower a single match arm: test pattern, conditionally execute body
@@ -44333,7 +44333,7 @@ impl Lowerer {
         }
     }
 
-    fn lower_match_arm_ref(self, scrut: i64, res: i64, l_end: i64, arm: &MatchArm, payload_layout: i64, opk: i64) -> Lowerer with Mut, Panic, Div, Alloc, IO {
+    fn lower_match_arm_ref(self, scrut: i64, whole: i64, res: i64, l_end: i64, arm: &MatchArm, payload_layout: i64, opk: i64) -> Lowerer with Mut, Panic, Div, Alloc, IO {
         let pat = &arm.pattern
         if pat.kind == PatternKind::PatWildcard {
             // Wildcard matches the pattern unconditionally; an `if` guard can still reject it,
@@ -44376,7 +44376,8 @@ impl Lowerer {
             lo
         } else if pat.kind == PatternKind::PatBinding {
             // Binding matches the pattern; bind the scrutinee, then a guard may reject it.
-            var lo = self.bind_local(pat.name, scrut, pat.is_mut)
+            var lo = self.bind_local(pat.name, whole, pat.is_mut)
+            if whole != scrut { lo = lo.bind_local_ref(pat.name) }
             let pair_l = lo.fresh_label()
             lo = pair_l.0
             let l_skip = pair_l.1
@@ -44830,7 +44831,7 @@ impl Lowerer {
     }
 
     fn lower_match_arm(self, scrut: i64, res: i64, l_end: i64, arm: MatchArm) -> Lowerer with Mut, Panic, Div, Alloc, IO {
-        self.lower_match_arm_ref(scrut, res, l_end, &arm, 0 - 1, 0)
+        self.lower_match_arm_ref(scrut, scrut, res, l_end, &arm, 0 - 1, 0)
     }
 
     // Evaluate the first call argument (no longer used for Some(x); see lower_option_some_cell)
@@ -53989,16 +53990,15 @@ impl Lowerer {
     }
 
     fn lower_match_expr_ref(self, e: &Expr) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
-        // An explicit borrow of a local Option introduces a temporary
-        // address. Read the original slot directly for this match. Keep
-        // layout inference and value lowering on the same expression.
+        // Infer the payload layout from the local underneath an explicit
+        // borrow. Its address remains available to whole-subject bindings.
         match (*e).left {
             Some(se) => {
                 if (*se).kind == ExprKind::ExprUnary && ((*se).un_op == UnaryOp::OpRef || (*se).un_op == UnaryOp::OpRefMut) {
                     match (*se).left {
                         Some(slot_expr) => {
                             if (*slot_expr).kind == ExprKind::ExprIdent && (ir_name_eq_lit(self.lookup_local_struct_type((*slot_expr).name), "Option") || self.match_has_option_tag(&(*e).arms)) {
-                                return self.lower_match_subject_ref(e, &(*se).left)
+                                return self.lower_match_subject_ref(e, &(*se).left, true)
                             }
                         }
                         None => {}
@@ -54007,10 +54007,10 @@ impl Lowerer {
             }
             None => {}
         }
-        self.lower_match_subject_ref(e, &(*e).left)
+        self.lower_match_subject_ref(e, &(*e).left, false)
     }
 
-    fn lower_match_subject_ref(self, e: &Expr, subject: &Option<Box<Expr>>) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
+    fn lower_match_subject_ref(self, e: &Expr, subject: &Option<Box<Expr>>, explicit_option_ref: bool) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
         let res_is_float = self.expr_result_is_float_ref(e)
         var payload_layout: i64 = 0 - 1
         match *subject {
@@ -54060,13 +54060,16 @@ impl Lowerer {
             Some(se) => (*se).kind == ExprKind::ExprIdent && self.lookup_local_is_ref((*se).name),
             None => false,
         }
-        let pair_scrut = self.lower_opt_expr_ref(subject)
+        // Evaluate the original expression exactly once. A whole-subject
+        // binding needs this address even when tags inspect the cell word.
+        let pair_scrut = self.lower_opt_expr_ref(&(*e).left)
         var lo = pair_scrut.0
-        var scrut = pair_scrut.1
+        let whole = pair_scrut.1
+        var scrut = whole
         // An Option reference addresses a slot holding either zero or a
         // cell handle. Test that word, never the address of the slot.
         // A payload can itself be zero. Extract it only in the Some arm.
-        if scrut_is_ref {
+        if scrut_is_ref || explicit_option_ref {
             match *subject {
                 Some(se) => {
                     if ir_name_eq_lit(lo.lookup_local_struct_type((*se).name), "Option") || lo.match_has_option_tag(&(*e).arms) {
@@ -54096,7 +54099,7 @@ impl Lowerer {
         LOWER_MATCH_SCRUT_IS_REF = scrut_is_ref
         LOWER_MATCH_SCRUT_TUPLE_FLOAT_MASK = scrut_tuple_float_mask
         LOWER_MATCH_SCRUT_PE_OPK = scrut_opk
-        lo = lo.lower_match_arms_ref(scrut, res, l_end, &e.arms, payload_layout, scrut_opk)
+        lo = lo.lower_match_arms_ref(scrut, whole, res, l_end, &e.arms, payload_layout, scrut_opk)
         LOWER_MATCH_SCRUT_IS_REF = saved_scrut_is_ref
         LOWER_MATCH_SCRUT_TUPLE_FLOAT_MASK = saved_tuple_float_mask
         LOWER_MATCH_SCRUT_PE_OPK = saved_scrut_pe_opk
