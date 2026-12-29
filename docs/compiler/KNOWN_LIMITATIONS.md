@@ -669,15 +669,27 @@ it fixes anything. Line numbers are as measured at `3868c1805`.
   founder-run step. Until then: do not use `Hyper<…>` values under
   `SOUNIO_SOUC_ENGINE=lean_single`.
 
-### KL-22 — `--backend gpu` emits only empty kernel bodies
+### KL-22 — `--backend gpu` lowers scalars, slots and branches, not calls or aggregates
 
 - Engine: Madaros (`lean_single` has no GPU CLI and rejects the invocation).
-  Measured 2026-10-30, `var` locals closed 2026-12-27. `souc build SRC -o
-  OUT.ptx --backend gpu` is an emission skeleton, not a backend: it writes PTX
-  for a `kernel fn` whose body is empty, and refuses fail-closed on every shape
-  it cannot lower faithfully.
+  Measured 2026-10-30; `var` locals closed 2026-12-27; `bool` closed 2026-12-29.
+  `souc build SRC -o OUT.ptx --backend gpu` is an emission skeleton, not a
+  backend. It writes PTX for a `kernel fn` whose body is empty and refuses
+  fail-closed on every shape it cannot lower faithfully.
+- **What lowers today.** Scalar parameters and locals of `i64`/`f64`/`f32`/
+  `i32`/`bool`, arithmetic and comparisons over them, `if`/`while` and their
+  branches, `gpu_thread_id_*`/`gpu_block_id_*`/`gpu_block_dim_*`/`gpu_grid_dim_*`,
+  and global load/store through a slice parameter. Every one of those is pinned
+  by a golden in `tests/gpu/gate_ptx_scalar_literals.sh` or
+  `tests/gpu/gate_ptx_codegen.sh`.
+- **What still refuses.** A call to a user function, a value merged at a
+  control-flow join (phi, e.g. an `if` *expression* value), `match`/`switch`,
+  aggregate literals (array, struct, tuple), `select`, and algebraic-effect
+  operations. Codegen refusals name the construct; the aggregate and `select`
+  shapes are refused earlier, at HLIR lowering, as `HLIR_LOWERING_REFUSED`.
+  Either way no PTX is written.
 - **Empty body — emits.** `kernel fn step(n: i64) with GPU { }` writes 159
-  bytes of PTX. Every `kernel fn` in the tree has an empty body, including
+  bytes of PTX. Every `kernel fn` in `examples/` has an empty body, including
   the epistemically named ones in `examples/gpu_epistemic_showcase.sio`
   (`pharmacokinetic_dilution`, `pharmacokinetic_clearance`,
   `sensor_fusion_weighted`), so nothing in `examples/` exercises more.
