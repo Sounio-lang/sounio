@@ -20,6 +20,10 @@ It is derived directly from the repository sources:
 
 > **Engine note:** Madaros (`./bin/souc`) and the legacy bootstrap seed (`SOUNIO_SOUC_ENGINE=lean_single`) share several low-numbered codes with different or dual meanings (for example `E006`–`E008`, `E035`–`E036`, `E040`–`E043`, `E070`, `E072`, `E200`, `E221`). Where Madaros parser and checker emit different diagnostics under one code (such as `E040` and `E043`), or where `lean_single` differs from Madaros, both meanings are shown.
 
+> **Looking for E361?** This code is not in the snapshot below. See
+> [E361: fusion after selection](../llm-guide/error-catalog.md#e361-fusion-after-selection-madaros)
+> for a Madaros example that triggers the diagnostic and a passing alternative.
+
 ## Diagnostic Index
 
 | Code | Source / Component | One-line meaning | Triggering fixture or emitter |
