@@ -682,10 +682,18 @@ it fixes anything. Line numbers are as measured at `3868c1805`.
   and global load/store through a slice parameter. Every one of those is pinned
   by a golden in `tests/gpu/gate_ptx_scalar_literals.sh` or
   `tests/gpu/gate_ptx_codegen.sh`.
-- **What still refuses.** Aggregate literals (array, struct, tuple), `select`,
-  and algebraic-effect operations. Codegen refusals name the construct; the
+- **What still refuses.** Struct and tuple literals, `select`, and
+  algebraic-effect operations. Codegen refusals name the construct; the
   aggregate and `select` shapes are refused earlier, at HLIR lowering, as
   `HLIR_LOWERING_REFUSED`. Either way no PTX is written.
+- **Array literals — CLOSED (2026-12-29).** An array literal lives in a
+  per-thread `.local` frame: the frame is declared once per kernel, the elements
+  are stored into it, and an index reads back through the same space. The
+  address space is tracked per value, so a GEP keeps it and a load or store
+  through it emits `ld.local`/`st.local` instead of the global forms. Bounds:
+  constant-size literals of at most 64 elements, one frame per kernel, and the
+  frame is per thread (it is not shared memory). Pins: `array_local` and
+  `array_local_f64` in `tests/gpu/gate_ptx_scalar_literals.sh`.
 - **Calls to a user function — CLOSED by inlining (2026-12-29).** A call used
   to vanish from the kernel. The callee's blocks are now appended to the
   caller's op stream under a register and block-id offset, its arguments are

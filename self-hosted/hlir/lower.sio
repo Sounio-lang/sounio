@@ -2113,7 +2113,7 @@ fn hlir_type_code_from_type(ty: HlirType) -> i64 {
     HLIR_TYPE_CODE_NONE
 }
 
-fn hlir_type_from_code(code: i64) -> HlirType {
+pub fn hlir_type_from_code(code: i64) -> HlirType {
     if code == HLIR_TYPE_CODE_BOOL { return hlir_type_bool() }
     if code == HLIR_TYPE_CODE_I8 { return hlir_type_i8() }
     if code == HLIR_TYPE_CODE_I16 { return hlir_type_i16() }
@@ -3271,8 +3271,29 @@ pub fn hlir_lower_expr(state: HlirLowerState, expr: Expr) -> (HlirLowerState, i6
     if expr.kind == ExprKind::ExprArrayLit || expr.kind == ExprKind::ExprTupleLit {
         let elems_pair = hlir_lower_expr_list(s, expr.args, [HLIR_INVALID_VALUE; 64], 0)
         s = elems_pair.state
-        s = hlir_lower_report_error(s)
-        return hlir_lower_unit(s)
+        if elems_pair.count == 0 {
+            s = hlir_lower_report_error(s)
+            return hlir_lower_unit(s)
+        }
+        // An array value is the address of its storage; the element type comes from the
+        // first element so a later index knows the stride.
+        let elem_ty = hlir_lower_value_type(s, elems_pair.values[0])
+        let arr_ty = hlir_type_with_element(hlir_type_array(-1, elems_pair.count), elem_ty)
+        let pair = hlir_builder_fresh_value(s.builder)
+        s.builder = pair.0
+        let result = pair.1
+        s.builder.func = hlir_function_register_local(s.builder.func, result, arr_ty)
+        var instr = hlir_instr_new(HLIR_OP_ARRAY)
+        instr.result = result
+        instr.ty = arr_ty
+        var ei: i64 = 0
+        while ei < elems_pair.count {
+            instr.elems[ei as usize] = elems_pair.values[ei as usize]
+            ei = ei + 1
+        }
+        instr.elem_count = elems_pair.count
+        s.builder = hlir_builder_emit(s.builder, instr)
+        return (s, result)
     }
 
     if expr.kind == ExprKind::ExprRange {

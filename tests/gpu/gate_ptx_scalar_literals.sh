@@ -144,6 +144,11 @@ lowered var_local_compound_f64 'mul\.rn\.f64 %fd[0-9]+, %fd[0-9]+, %fd[0-9]+;' '
 # An omitted annotation takes the initializer's type: 0.5 must not truncate to an
 # integer slot (it used to become cvt.rzi.u64.f64 and store 0).
 lowered var_local_inferred 'st\.global\.f64 \[%rd[0-9]+\], %fd[0-9]+;' 'cvt\.rzi\.u64\.f64'
+# An array literal lives in the per-thread local frame: the frame is declared, the
+# elements are stored into it, and an index reads back through the same space.
+lowered array_local        'st\.local\.s64 \[%rd[0-9]+\], %rd[0-9]+;' 'st\.global\.s64 \[%rd[0-9]+\], %rd[0-9]+;\n.*\[%rd[0-9]+\], %rd'
+# ... and the element class follows the literal, with a variable index.
+lowered array_local_f64    'ld\.local\.f64 %fd[0-9]+, \[%rd[0-9]+\];' 'ld\.global\.f64'
 # A bool `var` is a predicate slot: literal, load, store and branch all stay in %p.
 lowered var_local_bool     'mov\.pred %p[0-9]+, 1;' 'mov\.pred %p[0-9]+, %rd'
 # `cvt` has no predicate form, so a bool cast goes through selp between 1 and 0.
