@@ -14198,6 +14198,7 @@ fn worker_arm64_number(op: i64) -> i64 {
     if op == 61 { return 260 }  // wait4
     if op == 62 { return 129 }  // kill
     if op == 228 { return 113 } // clock_gettime
+    if op == 257 { return 56 }  // openat
     if op == 293 { return 59 }  // pipe2
     0-1
 }
@@ -51745,18 +51746,40 @@ impl Lowerer {
 
     fn lower_record_read(self, path: i64, words: i64, prefix: i64, count: i64, invalid: i64) -> Lowerer with Mut, Panic, Div, IO, Alloc {
         var lo = self
-        let capacity = lowerer_emit_i64_const_mut(&!lo,count*19)
-        let actual = lo.emit_runtime_call1(make_name("file_size"),path)
-        lo = actual.0
-        let size = actual.1
+        // Read exactly one fixed-width record from one open descriptor.
+        // A spare byte detects trailing data. Never allocate from a file size.
+        let size = lowerer_emit_i64_const_mut(&!lo,count*19)
+        let capacity = lowerer_emit_i64_const_mut(&!lo,count*19+1)
         let width = lowerer_emit_i64_const_mut(&!lo,19)
-        record_require(&!lo,size,BinaryOp::OpEq,capacity,invalid)
-        let file = lo.emit_runtime_call1(make_name("read_file"),path)
-        let len = file.0.emit_runtime_call1(make_name("str_len"),file.1)
-        lo = len.0
-        record_require(&!lo,len.1,BinaryOp::OpEq,size,invalid)
         let zero = lowerer_emit_i64_const_mut(&!lo,0)
         let one = lowerer_emit_i64_const_mut(&!lo,1)
+        let cwd = lowerer_emit_i64_const_mut(&!lo,0-100)
+        let flags = lowerer_emit_i64_const_mut(&!lo,524288)
+        let storage = lo.emit_runtime_call1(make_name("heap_alloc"),capacity)
+        lo = storage.0
+        let file = storage.1
+        lowerer_emit_mut(&!lo,ir_branch_false(file,invalid))
+        let discard = lowerer_fresh_label_mut(&!lo)
+        let finish = lowerer_fresh_label_mut(&!lo)
+        let fd = worker_syscall(&!lo,257,cwd,path,flags,zero)
+        record_require(&!lo,fd,BinaryOp::OpGe,zero,discard)
+        let used = lowerer_emit_i64_const_mut(&!lo,0)
+        let read_more = lowerer_fresh_label_mut(&!lo)
+        let close = lowerer_fresh_label_mut(&!lo)
+        lowerer_emit_mut(&!lo,ir_label(read_more))
+        let dest = worker_binary(&!lo,file,BinaryOp::OpAdd,used)
+        let left = worker_binary(&!lo,capacity,BinaryOp::OpSub,used)
+        let received = worker_syscall(&!lo,0,fd,dest,left,zero)
+        let eof = worker_binary(&!lo,received,BinaryOp::OpLe,zero)
+        lowerer_emit_mut(&!lo,ir_branch_true(eof,close))
+        lowerer_emit_mut(&!lo,ir_binop(used,used,BinaryOp::OpAdd,received))
+        let room_left = worker_binary(&!lo,used,BinaryOp::OpLt,capacity)
+        lowerer_emit_mut(&!lo,ir_branch_true(room_left,read_more))
+        lowerer_emit_mut(&!lo,ir_label(close))
+        let closed = worker_syscall(&!lo,3,fd,zero,zero,zero)
+        record_require(&!lo,closed,BinaryOp::OpEq,zero,discard)
+        record_require(&!lo,received,BinaryOp::OpEq,zero,discard)
+        record_require(&!lo,used,BinaryOp::OpEq,size,discard)
         let ascii = lowerer_emit_i64_const_mut(&!lo,48)
         let ten = lowerer_emit_i64_const_mut(&!lo,10)
         let head = lowerer_emit_i64_const_mut(&!lo,prefix)
@@ -51773,14 +51796,14 @@ impl Lowerer {
         let stop = worker_binary(&!lo,pos,BinaryOp::OpAdd,width)
         lowerer_emit_mut(&!lo,ir_copy(val,zero))
         lowerer_emit_mut(&!lo,ir_label(inner))
-        let ch = lo.emit_runtime_call2(make_name("str_char_at"),file.1,pos)
+        let ch = lo.emit_runtime_call2(make_name("str_char_at"),file,pos)
         lo = ch.0
         let d = worker_binary(&!lo,ch.1,BinaryOp::OpSub,ascii)
-        record_require(&!lo,d,BinaryOp::OpGe,zero,invalid)
-        record_require(&!lo,d,BinaryOp::OpLt,ten,invalid)
+        record_require(&!lo,d,BinaryOp::OpGe,zero,discard)
+        record_require(&!lo,d,BinaryOp::OpLt,ten,discard)
         let room = worker_binary(&!lo,max,BinaryOp::OpSub,d)
         let bound = worker_binary(&!lo,room,BinaryOp::OpDiv,ten)
-        record_require(&!lo,val,BinaryOp::OpLe,bound,invalid)
+        record_require(&!lo,val,BinaryOp::OpLe,bound,discard)
         let tens = worker_binary(&!lo,val,BinaryOp::OpMul,ten)
         lowerer_emit_mut(&!lo,ir_binop(val,tens,BinaryOp::OpAdd,d))
         lowerer_emit_mut(&!lo,ir_binop(pos,pos,BinaryOp::OpAdd,one))
@@ -51790,12 +51813,20 @@ impl Lowerer {
         lowerer_emit_mut(&!lo,ir_branch_true(payload,save))
         let local = lowerer_fresh_reg_mut(&!lo)
         lowerer_emit_mut(&!lo,ir_index_get(local,words,index))
-        record_require(&!lo,val,BinaryOp::OpEq,local,invalid)
+        record_require(&!lo,val,BinaryOp::OpEq,local,discard)
         lowerer_emit_mut(&!lo,ir_label(save))
         lowerer_emit_mut(&!lo,ir_index_set(words,index,val))
         lowerer_emit_mut(&!lo,ir_binop(index,index,BinaryOp::OpAdd,one))
         let again = worker_binary(&!lo,pos,BinaryOp::OpLt,size)
         lowerer_emit_mut(&!lo,ir_branch_true(again,outer))
+        let released = lo.emit_runtime_call1(make_name("heap_free"),file)
+        lo = released.0
+        lowerer_emit_mut(&!lo,ir_jump(finish))
+        lowerer_emit_mut(&!lo,ir_label(discard))
+        let rejected = lo.emit_runtime_call1(make_name("heap_free"),file)
+        lo = rejected.0
+        lowerer_emit_mut(&!lo,ir_jump(invalid))
+        lowerer_emit_mut(&!lo,ir_label(finish))
         lo
     }
 
@@ -51867,12 +51898,12 @@ impl Lowerer {
                 }
                 i = i+1
             }
-            value = model_result_reg(&!lo,shape,failed,outside)
             let claim = prefix+shape.width
-            if replay {
-                let claimed = record_signed_input(&!lo,words,claim,outside)
-                record_require(&!lo,value,BinaryOp::OpEq,claimed,outside)
-            }
+            var claimed: i64 = 0-1
+            // Malformed wire data is a domain failure even if a premise fails.
+            if replay { claimed = record_signed_input(&!lo,words,claim,outside) }
+            value = model_result_reg(&!lo,shape,failed,outside)
+            if replay { record_require(&!lo,value,BinaryOp::OpEq,claimed,outside) }
             if record {
                 let zero = lowerer_emit_i64_const_mut(&!lo,0)
                 let sign = worker_binary(&!lo,value,BinaryOp::OpLt,zero)
