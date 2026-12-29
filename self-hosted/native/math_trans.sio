@@ -29,7 +29,7 @@
 
 use native::encode::*
 use native::elf::{data_section_add_f64}
-use native::reloc::{patch_u32_le}
+use native::reloc::{patch_u32_le, add_rip_reloc}
 use native::codegen_x86_linux::{NativeCompiler}
 use native::math_ffi::{mf_ld0, mf_ld1, mf_st0, mf_ld0c, mf_ld1c, mf_mov_slot, mf_two_diff, mf_two_prod, mf_fabs_slot, mf_fneg_slot, mf_fneg_slot_if, mf_abs_bits_rbx, mf_sign_bit_rax, mf_pow2_slot}
 use native::math_trans_consts::{mt_reg_atan_consts, mt_reg_tan_consts, mt_reg_tanh_consts}
@@ -370,17 +370,21 @@ fn mt_atan_core(nc: NativeCompiler, out: i64, a: i64, k: i64, tb: i64) -> Native
 // ---- prologue / epilogue ----------------------------------------------------
 fn mt_prologue(nc: NativeCompiler, nslots: i64) -> NativeCompiler with Mut, Panic, Div {
     var c = nc
+    let frame = 8 * nslots + 64
     c.code = emit_push_rbp(c.code)
     c.code = emit_mov_rbp_rsp(c.code)
-    c.code = emit_sub_rsp_imm32(c.code, 8 * nslots + 64)
+    c.code = emit_sub_rsp_imm32(c.code, frame)
+    c.code = emit_store_reg_rbp_disp32(c.code, 0 - frame, 3)    // preserve SysV callee-saved rbx
     c
 }
 
 fn mt_epilogue(nc: NativeCompiler, out: i64, nslots: i64) -> NativeCompiler with Mut, Panic, Div {
     var c = nc
+    let frame = 8 * nslots + 64
     c = mf_ld0(c, out)
     c.code = emit_movq_rax_xmm0(c.code)
-    c.code = emit_add_rsp_imm32(c.code, 8 * nslots + 64)
+    c.code = emit_load_rbp_disp32_rbx(c.code, 0 - frame)       // restore SysV callee-saved rbx
+    c.code = emit_add_rsp_imm32(c.code, frame)
     c.code = emit_pop_rbp(c.code)
     c.code = emit_ret(c.code)
     c
@@ -678,10 +682,54 @@ fn mt_tan_acc(nc: NativeCompiler, term: i64, k: i64) -> NativeCompiler with Mut,
     c
 }
 
+// 21 x 64-bit table T[0..20] for 1280-bit Payne-Hanek range reduction of tan(x).
+// T[0] = 0 (integer part of 2/pi, bits 2^63..2^0).
+// T[1..20] = floor(2^1280 * 2/pi), big-endian 64-bit words (bits 2^-1..2^-1280).
+// Computed via 600-digit Chudnovsky pi (guard bit 1281 = 1); verified against
+// exact 1344-bit integer arithmetic across 50,980 huge doubles incl. Kahan's
+// 6381956970095103 * 2^797 and DBL_MAX.
+pub fn mt_reg_tan_ph_consts(nc: NativeCompiler) -> NativeCompiler with Mut, Panic, Div {
+    var c = nc
+    c.rodata = data_section_add_f64(c.rodata, 0x0000000000000000)   // [0]  integer word
+    c.rodata = data_section_add_f64(c.rodata, 0xA2F9836E4E441529)   // [1]  W[0]
+    c.rodata = data_section_add_f64(c.rodata, 0xFC2757D1F534DDC0)   // [2]  W[1]
+    c.rodata = data_section_add_f64(c.rodata, 0xDB6295993C439041)   // [3]  W[2]
+    c.rodata = data_section_add_f64(c.rodata, 0xFE5163ABDEBBC561)   // [4]  W[3]
+    c.rodata = data_section_add_f64(c.rodata, 0xB7246E3A424DD2E0)   // [5]  W[4]
+    c.rodata = data_section_add_f64(c.rodata, 0x06492EEA09D1921C)   // [6]  W[5]
+    c.rodata = data_section_add_f64(c.rodata, 0xFE1DEB1CB129A73E)   // [7]  W[6]
+    c.rodata = data_section_add_f64(c.rodata, 0xE88235F52EBB4484)   // [8]  W[7]
+    c.rodata = data_section_add_f64(c.rodata, 0xE99C7026B45F7E41)   // [9]  W[8]
+    c.rodata = data_section_add_f64(c.rodata, 0x3991D639835339F4)   // [10] W[9]
+    c.rodata = data_section_add_f64(c.rodata, 0x9C845F8BBDF9283B)   // [11] W[10]
+    c.rodata = data_section_add_f64(c.rodata, 0x1FF897FFDE05980F)   // [12] W[11]
+    c.rodata = data_section_add_f64(c.rodata, 0xEF2F118B5A0A6D1F)   // [13] W[12]
+    c.rodata = data_section_add_f64(c.rodata, 0x6D367ECF27CB09B7)   // [14] W[13]
+    c.rodata = data_section_add_f64(c.rodata, 0x4F463F669E5FEA2D)   // [15] W[14]
+    c.rodata = data_section_add_f64(c.rodata, 0x7527BAC7EBE5F17B)   // [16] W[15]
+    c.rodata = data_section_add_f64(c.rodata, 0x3D0739F78A5292EA)   // [17] W[16]
+    c.rodata = data_section_add_f64(c.rodata, 0x6BFB5FB11F8D5D08)   // [18] W[17]
+    c.rodata = data_section_add_f64(c.rodata, 0x56033046FC7B6BAB)   // [19] W[18]
+    c.rodata = data_section_add_f64(c.rodata, 0xF0CFBC209AF4361D)   // [20] W[19]
+    c
+}
+
+// mov rax, [rax + disp8] (disp8 in 0..127)
+fn mt_load_rax_mem_rax_disp8(buf: CodeBuffer, disp: i64) -> CodeBuffer with Mut, Panic, Div {
+    var b = buf
+    b = emit_byte(b, 0x48)
+    b = emit_byte(b, 0x8B)
+    b = emit_byte(b, 0x40)
+    b = emit_byte(b, disp)
+    b
+}
+
 pub fn emit_builtin_mt_tan(nc: NativeCompiler) -> NativeCompiler with Mut, Panic, Div {
     var c = nc
     c = mt_reg_tan_consts(c)
     let k = c.rodata.last_offset - 8 * 27
+    c = mt_reg_tan_ph_consts(c)
+    let ph_tbl = c.rodata.last_offset - 8 * 20
     let inv_pio2 = k
     let split = k + 40
     let one = k + 48
@@ -748,6 +796,8 @@ pub fn emit_builtin_mt_tan(nc: NativeCompiler) -> NativeCompiler with Mut, Panic
     c = mt_f(c, 1, sc, rh, sS)
     c = mt_f(c, 1, rl, sC, sc)
 
+    // Shared sin/cos evaluation tail (entered by both Cody-Waite and Payne-Hanek).
+    let tan_eval_pos = c.code.len
     // u = rh^2
     c = mt_f(c, 2, u, rh, rh)
     // cos: (1 - u/2) + u^2 * Q(u)
@@ -798,11 +848,287 @@ pub fn emit_builtin_mt_tan(nc: NativeCompiler) -> NativeCompiler with Mut, Panic
     c = mt_jmp(c)
     let e2 = mt_jmp_pos(c)
 
-    // |x| >= 2^50: refused as NaN (no Payne-Hanek)
+    // |x| >= 2^50 (KL-22): exact 1280-bit Payne-Hanek 2/pi range reduction.
+    // Produces sg = sign(x), ni = round(|x| * 2/pi) & 1, and double-double (rh, rl)
+    // with |rh + rl| <= pi/4 accurate to >= 105 bits even under Kahan's 61-bit
+    // cancellation (6381956970095103 * 2^797), then jumps to tan_eval_pos.
     c = mt_patch6(c, p_huge)
-    c = mt_cc(c, 3, out, zero, zero)
+    let ph_m = mt_s(8)
+    let ph_tptr = mt_s(9)
+    let ph_s = mt_s(18)
+    let ph_carry = mt_s(19)
+    let ph_fh = mt_s(28)
+    let ph_fl = mt_s(29)
+    let ph_signf = mt_s(30)
+    let ph_kshift = mt_s(31)
+
+    c = mt_sign_to(c, sg, x)
+    // k_bit = biased_exp - 1075 in [-2, 971]; i0 = (k_bit + 63) >> 6 in [0, 16];
+    // s = k_bit + 64 - (i0 << 6) in [1, 64].
+    c = mf_abs_bits_rbx(c, x)
+    c.code = emit_mov_reg_reg(c.code, 0, 3)                    // rax = |bits(x)|
+    c.code = emit_mov_reg_imm(c.code, 1, 52)
+    c.code = emit_shr_rax_cl(c.code)
+    c.code = emit_mov_reg_imm(c.code, 3, 0x7FF)
+    c.code = emit_and_rax_rbx(c.code)
+    c.code = emit_mov_reg_imm(c.code, 3, 1075)
+    c.code = emit_sub_rax_rbx(c.code)                          // rax = k_bit
+    c.code = emit_store_rax_rbp_disp32(c.code, sc2)            // sc2 = k_bit
+    c.code = emit_mov_reg_imm(c.code, 3, 63)
+    c.code = emit_add_rax_rbx(c.code)
+    c.code = emit_mov_reg_imm(c.code, 1, 6)
+    c.code = emit_shr_rax_cl(c.code)                           // rax = i0
+    c.code = emit_store_rax_rbp_disp32(c.code, sc)             // sc = i0
+    c.code = emit_mov_reg_imm(c.code, 1, 6)
+    c.code = emit_shl_rax_cl(c.code)                           // rax = i0 << 6
+    c.code = emit_mov_reg_reg(c.code, 3, 0)                    // rbx = i0 << 6
+    c.code = emit_load_rbp_disp32_rax(c.code, sc2)             // rax = k_bit
+    c.code = emit_sub_rax_rbx(c.code)
+    c.code = emit_mov_reg_imm(c.code, 3, 64)
+    c.code = emit_add_rax_rbx(c.code)                          // rax = s in [1, 64]
+    c.code = emit_store_rax_rbp_disp32(c.code, ph_s)
+
+    // ph_tptr = &T[i0]
+    c.code = emit_load_rbp_disp32_rax(c.code, sc)              // rax = i0
+    c.code = emit_mov_reg_imm(c.code, 1, 3)
+    c.code = emit_shl_rax_cl(c.code)                           // rax = i0 * 8
+    c.code = emit_mov_reg_reg(c.code, 3, 0)                    // rbx = i0 * 8
+    let p_phtbl = c.code.len
+    c.code = emit_lea_rax_rip_disp32(c.code, 0)
+    c.relocs = add_rip_reloc(c.relocs, p_phtbl + 3, ph_tbl)
+    c.code = emit_add_rax_rbx(c.code)
+    c.code = emit_store_rax_rbp_disp32(c.code, ph_tptr)
+
+    // M = (|bits(x)| & 0x000FFFFFFFFFFFFF) | 0x0010000000000000 (53-bit integer)
+    c.code = emit_load_rbp_disp32_rax(c.code, x)
+    c.code = emit_mov_reg_imm(c.code, 3, 0x000FFFFFFFFFFFFF)
+    c.code = emit_and_rax_rbx(c.code)
+    c.code = emit_mov_reg_imm(c.code, 3, 0x0010000000000000)
+    c.code = emit_or_rax_rbx(c.code)
+    c.code = emit_store_rax_rbp_disp32(c.code, ph_m)
+
+    // 5-limb unsigned multiply: P[0..5] = U * M where u[j] = T[i0 + 4 - j].
+    c = mt_seti(c, ph_carry, 0)
+    var phj = 0
+    while phj < 5 {
+        c.code = emit_load_rbp_disp32_rax(c.code, ph_tptr)
+        c.code = mt_load_rax_mem_rax_disp8(c.code, 8 * (4 - phj))
+        c.code = emit_load_rbp_disp32_rbx(c.code, ph_m)
+        c.code = emit_mul_reg(c.code, 3)                       // rdx:rax = u[j] * M
+        c.code = emit_load_rbp_disp32_rbx(c.code, ph_carry)
+        c.code = emit_add_reg_reg(c.code, 0, 3)                // rax += carry (sets CF)
+        c.code = emit_mov_reg_imm(c.code, 1, 0)                // rcx = 0 (preserves CF)
+        c.code = emit_adc_reg_reg(c.code, 2, 1)                // rdx += CF
+        c.code = emit_store_rax_rbp_disp32(c.code, mt_s(12 + phj))
+        c.code = emit_mov_reg_reg(c.code, 0, 2)
+        c.code = emit_store_rax_rbp_disp32(c.code, ph_carry)
+        phj = phj + 1
+    }
+    c.code = emit_load_rbp_disp32_rax(c.code, ph_carry)
+    c.code = emit_store_rax_rbp_disp32(c.code, mt_s(17))       // P[5]
+
+    // Shift P[5..0] left by s in [1, 64] in place into P[5..1] = Q5..Q1.
+    c.code = emit_load_rbp_disp32_rax(c.code, ph_s)
+    c.code = emit_mov_reg_imm(c.code, 3, 64)
+    c.code = emit_cmp_rbx_rax(c.code)
+    c.code = emit_sete_al(c.code)
+    c.code = emit_test_al_al(c.code)
+    c.code = emit_jnz_rel32(c.code)
+    let p_ph_s64 = mt_jcc_pos(c)
+
+    var shj = 5
+    while shj >= 1 {
+        c.code = emit_load_rbp_disp32_rax(c.code, mt_s(12 + shj))
+        c.code = emit_load_rbp_disp32_rcx(c.code, ph_s)
+        c.code = emit_shl_rax_cl(c.code)
+        c.code = emit_store_rax_rbp_disp32(c.code, ph_carry)
+        c.code = emit_load_rbp_disp32_rax(c.code, mt_s(12 + shj - 1))
+        c.code = emit_mov_reg_imm(c.code, 1, 64)
+        c.code = emit_load_rbp_disp32_rbx(c.code, ph_s)
+        c.code = emit_sub_reg_reg(c.code, 1, 3)                // rcx = 64 - s
+        c.code = emit_shr_rax_cl(c.code)
+        c.code = emit_load_rbp_disp32_rbx(c.code, ph_carry)
+        c.code = emit_or_rax_rbx(c.code)
+        c.code = emit_store_rax_rbp_disp32(c.code, mt_s(12 + shj))
+        shj = shj - 1
+    }
     c = mt_jmp(c)
-    let e3 = mt_jmp_pos(c)
+    let j_ph_s_done = mt_jmp_pos(c)
+
+    c = mt_patch6(c, p_ph_s64)
+    var s64j = 5
+    while s64j >= 1 {
+        c.code = emit_load_rbp_disp32_rax(c.code, mt_s(12 + s64j - 1))
+        c.code = emit_store_rax_rbp_disp32(c.code, mt_s(12 + s64j))
+        s64j = s64j - 1
+    }
+    c = mt_patch5(c, j_ph_s_done)
+
+    // Round to nearest integer: if bit 63 of Q4 (P[4]) is 1, ni = (Q5+1)&1 and
+    // negate 256-bit (Q4:Q3:Q2:Q1) so (F4:F3:F2) = 1 - frac in (0, 0.5].
+    c.code = emit_load_rbp_disp32_rax(c.code, mt_s(16))        // Q4
+    c.code = emit_mov_reg_imm(c.code, 1, 63)
+    c.code = emit_shr_rax_cl(c.code)
+    c.code = emit_test_rax_rax(c.code)
+    c.code = emit_jz_rel32(c.code)
+    let p_ph_pos = mt_jcc_pos(c)
+
+    c.code = emit_load_rbp_disp32_rax(c.code, mt_s(17))        // Q5
+    c.code = emit_mov_reg_imm(c.code, 3, 1)
+    c.code = emit_add_rax_rbx(c.code)
+    c.code = emit_and_rax_rbx(c.code)
+    c.code = emit_store_rax_rbp_disp32(c.code, ni)
+    c = mt_seti(c, ph_signf, 1)
+    // 256-bit negate: 0 - (Q4:Q3:Q2:Q1); mov imm32 / mov rbp / store preserve CF.
+    c.code = emit_load_rbp_disp32_rbx(c.code, mt_s(13))        // Q1
+    c.code = emit_mov_reg_imm(c.code, 0, 0)
+    c.code = emit_sub_reg_reg(c.code, 0, 3)                    // CF = (Q1 != 0)
+    c.code = emit_load_rbp_disp32_rbx(c.code, mt_s(14))        // Q2
+    c.code = emit_mov_reg_imm(c.code, 0, 0)
+    c.code = emit_sbb_reg_reg(c.code, 0, 3)
+    c.code = emit_store_rax_rbp_disp32(c.code, mt_s(14))       // F2
+    c.code = emit_load_rbp_disp32_rbx(c.code, mt_s(15))        // Q3
+    c.code = emit_mov_reg_imm(c.code, 0, 0)
+    c.code = emit_sbb_reg_reg(c.code, 0, 3)
+    c.code = emit_store_rax_rbp_disp32(c.code, mt_s(15))       // F3
+    c.code = emit_load_rbp_disp32_rbx(c.code, mt_s(16))        // Q4
+    c.code = emit_mov_reg_imm(c.code, 0, 0)
+    c.code = emit_sbb_reg_reg(c.code, 0, 3)
+    c.code = emit_store_rax_rbp_disp32(c.code, mt_s(16))       // F4
+    c = mt_jmp(c)
+    let j_ph_rdone = mt_jmp_pos(c)
+
+    c = mt_patch6(c, p_ph_pos)
+    c.code = emit_load_rbp_disp32_rax(c.code, mt_s(17))        // Q5
+    c.code = emit_mov_reg_imm(c.code, 3, 1)
+    c.code = emit_and_rax_rbx(c.code)
+    c.code = emit_store_rax_rbp_disp32(c.code, ni)
+    c = mt_seti(c, ph_signf, 0)
+    c = mt_patch5(c, j_ph_rdone)
+
+    // Guard against exact zero remainder (F4|F3|F2 == 0).
+    c.code = emit_load_rbp_disp32_rax(c.code, mt_s(16))
+    c.code = emit_load_rbp_disp32_rbx(c.code, mt_s(15))
+    c.code = emit_or_rax_rbx(c.code)
+    c.code = emit_load_rbp_disp32_rbx(c.code, mt_s(14))
+    c.code = emit_or_rax_rbx(c.code)
+    c.code = emit_test_rax_rax(c.code)
+    c.code = emit_jz_rel32(c.code)
+    let p_ph_zero = mt_jcc_pos(c)
+
+    // Normalize (F4:F3:F2) left until bit 63 of F4 is 1; K = total bits shifted.
+    c = mt_seti(c, ph_kshift, 0)
+    let ph_wnorm_top = c.code.len
+    c.code = emit_load_rbp_disp32_rax(c.code, mt_s(16))
+    c.code = emit_test_rax_rax(c.code)
+    c.code = emit_jnz_rel32(c.code)
+    let p_ph_wnorm_done = mt_jcc_pos(c)
+    c.code = emit_load_rbp_disp32_rax(c.code, mt_s(15))
+    c.code = emit_store_rax_rbp_disp32(c.code, mt_s(16))
+    c.code = emit_load_rbp_disp32_rax(c.code, mt_s(14))
+    c.code = emit_store_rax_rbp_disp32(c.code, mt_s(15))
+    c = mt_seti(c, mt_s(14), 0)
+    c.code = emit_load_rbp_disp32_rax(c.code, ph_kshift)
+    c.code = emit_mov_reg_imm(c.code, 3, 64)
+    c.code = emit_add_rax_rbx(c.code)
+    c.code = emit_store_rax_rbp_disp32(c.code, ph_kshift)
+    c = mt_jmp(c)
+    let j_ph_wnorm_back = mt_jmp_pos(c)
+    c.code = patch_u32_le(c.code, j_ph_wnorm_back + 1, ph_wnorm_top - (j_ph_wnorm_back + 5))
+    c = mt_patch6(c, p_ph_wnorm_done)
+
+    // lz = 63 - bsr(F4) (bsr rax, rbx = 48 0F BD C3; F4 != 0).
+    c.code = emit_load_rbp_disp32_rbx(c.code, mt_s(16))
+    c.code = emit_byte(c.code, 0x48)
+    c.code = emit_byte(c.code, 0x0F)
+    c.code = emit_byte(c.code, 0xBD)
+    c.code = emit_byte(c.code, 0xC3)
+    c.code = emit_mov_reg_imm(c.code, 1, 63)
+    c.code = emit_sub_reg_reg(c.code, 1, 0)                    // rcx = lz
+    c.code = emit_mov_reg_reg(c.code, 0, 1)
+    c.code = emit_store_rax_rbp_disp32(c.code, ph_s)
+    c.code = emit_load_rbp_disp32_rbx(c.code, ph_kshift)
+    c.code = emit_add_rax_rbx(c.code)
+    c.code = emit_store_rax_rbp_disp32(c.code, ph_kshift)
+    c.code = emit_load_rbp_disp32_rax(c.code, ph_s)
+    c.code = emit_test_rax_rax(c.code)
+    c.code = emit_jz_rel32(c.code)
+    let p_ph_lz_zero = mt_jcc_pos(c)
+
+    var nzj = 4
+    while nzj >= 3 {
+        c.code = emit_load_rbp_disp32_rax(c.code, mt_s(12 + nzj))
+        c.code = emit_load_rbp_disp32_rcx(c.code, ph_s)
+        c.code = emit_shl_rax_cl(c.code)
+        c.code = emit_store_rax_rbp_disp32(c.code, ph_carry)
+        c.code = emit_load_rbp_disp32_rax(c.code, mt_s(12 + nzj - 1))
+        c.code = emit_mov_reg_imm(c.code, 1, 64)
+        c.code = emit_load_rbp_disp32_rbx(c.code, ph_s)
+        c.code = emit_sub_reg_reg(c.code, 1, 3)                // rcx = 64 - lz
+        c.code = emit_shr_rax_cl(c.code)
+        c.code = emit_load_rbp_disp32_rbx(c.code, ph_carry)
+        c.code = emit_or_rax_rbx(c.code)
+        c.code = emit_store_rax_rbp_disp32(c.code, mt_s(12 + nzj))
+        nzj = nzj - 1
+    }
+    c = mt_patch6(c, p_ph_lz_zero)
+
+    // Convert top 106 bits of normalized (F4:F3) to exact double-double (fh, fl).
+    // f_hi_int = F4 >> 11 (53 bits, positive); f_lo_int = ((F4 & 0x7FF) << 42) | (F3 >> 22).
+    c.code = emit_load_rbp_disp32_rax(c.code, mt_s(16))        // F4
+    c.code = emit_mov_reg_imm(c.code, 1, 11)
+    c.code = emit_shr_rax_cl(c.code)
+    c.code = emit_cvtsi2sd_xmm0_rax(c.code)
+    c = mf_st0(c, ph_fh)
+
+    c.code = emit_load_rbp_disp32_rax(c.code, mt_s(16))        // F4
+    c.code = emit_mov_reg_imm(c.code, 3, 0x7FF)
+    c.code = emit_and_rax_rbx(c.code)
+    c.code = emit_mov_reg_imm(c.code, 1, 42)
+    c.code = emit_shl_rax_cl(c.code)
+    c.code = emit_store_rax_rbp_disp32(c.code, ph_carry)
+    c.code = emit_load_rbp_disp32_rax(c.code, mt_s(15))        // F3
+    c.code = emit_mov_reg_imm(c.code, 1, 22)
+    c.code = emit_shr_rax_cl(c.code)
+    c.code = emit_load_rbp_disp32_rbx(c.code, ph_carry)
+    c.code = emit_or_rax_rbx(c.code)
+    c.code = emit_cvtsi2sd_xmm0_rax(c.code)
+    c = mf_st0(c, ph_fl)
+
+    // Scale by 2^(-53 - K) and 2^(-106 - K); exact normal powers of 2 (K in [0, 191]).
+    c.code = emit_mov_reg_imm(c.code, 0, 0)
+    c.code = emit_load_rbp_disp32_rbx(c.code, ph_kshift)
+    c.code = emit_sub_rax_rbx(c.code)                          // rax = -K
+    c.code = emit_store_rax_rbp_disp32(c.code, sc2)
+    c = mf_pow2_slot(c, sc, sc2, 0 - 53)
+    c = mt_f(c, 2, ph_fh, ph_fh, sc)
+    c = mf_pow2_slot(c, sc, sc2, 0 - 106)
+    c = mt_f(c, 2, ph_fl, ph_fl, sc)
+    c = mf_fneg_slot_if(c, ph_fh, ph_signf)
+    c = mf_fneg_slot_if(c, ph_fl, ph_signf)
+
+    // (rh, rl) = (ph_fh, ph_fl) * (pio2_hi, pio2_lo)
+    c = mf_ld0c(c, k + 8)
+    c = mf_st0(c, sc)
+    c = mf_two_prod(c, sp, se, ph_fh, sc, split, mt_s(12), mt_s(13), mt_s(14), mt_s(15), mt_s(16), mt_s(17), mt_s(18))
+    c = mt_fc(c, 2, sc2, ph_fh, k + 16)
+    c = mt_fc(c, 2, sc, ph_fl, k + 8)
+    c = mt_f(c, 0, sc2, sc2, sc)
+    c = mt_f(c, 0, sC, se, sc2)
+    c = mt_f(c, 0, rh, sp, sC)
+    c = mt_f(c, 1, sc, rh, sp)
+    c = mt_f(c, 1, rl, sC, sc)
+    c = mt_jmp(c)
+    let j_ph_to_eval1 = mt_jmp_pos(c)
+    c.code = patch_u32_le(c.code, j_ph_to_eval1 + 1, tan_eval_pos - (j_ph_to_eval1 + 5))
+
+    // Exact zero remainder path.
+    c = mt_patch6(c, p_ph_zero)
+    c = mt_lc(c, rh, zero)
+    c = mt_lc(c, rl, zero)
+    c = mt_jmp(c)
+    let j_ph_to_eval2 = mt_jmp_pos(c)
+    c.code = patch_u32_le(c.code, j_ph_to_eval2 + 1, tan_eval_pos - (j_ph_to_eval2 + 5))
 
     // tiny
     c = mt_patch6(c, p_tiny)
@@ -810,7 +1136,6 @@ pub fn emit_builtin_mt_tan(nc: NativeCompiler) -> NativeCompiler with Mut, Panic
 
     c = mt_patch5(c, e1)
     c = mt_patch5(c, e2)
-    c = mt_patch5(c, e3)
     c = mt_epilogue(c, out, 32)
     c
 }

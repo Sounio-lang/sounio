@@ -1,0 +1,99 @@
+//@ run-pass
+//@ expect-stdout: KL22_TAN_PAYNE_HANEK_OK
+//@ requires: madaros
+// KL-22 regression test: 1280-bit Payne-Hanek 2/pi range reduction for tan(x)
+// on |x| >= 2^50 up to DBL_MAX, plus wrappers for all native math builtins so
+// scripts/ci/kl22_payne_hanek_and_math_rbx_oracle.cpp can verify both
+// 50,000+ huge tan(x) vectors against libquadmath tanq and System V AMD64
+// callee-saved rbx/r12..r15 preservation across every native math kernel.
+
+extern "C" {
+    fn pow(x: f64, y: f64) -> f64;
+    fn tgamma(x: f64) -> f64;
+    fn floor(x: f64) -> f64;
+    fn ceil(x: f64) -> f64;
+}
+
+pub fn probe_tan(x: f64) -> f64 { tan(x) }
+pub fn probe_atan(x: f64) -> f64 { atan(x) }
+pub fn probe_atan2(y: f64, x: f64) -> f64 { atan2(y, x) }
+pub fn probe_asin(x: f64) -> f64 { asin(x) }
+pub fn probe_acos(x: f64) -> f64 { acos(x) }
+pub fn probe_tanh(x: f64) -> f64 { tanh(x) }
+pub fn probe_pow(x: f64, y: f64) -> f64 { pow(x, y) }
+pub fn probe_tgamma(x: f64) -> f64 { tgamma(x) }
+pub fn probe_sin(x: f64) -> f64 { sin(x) }
+pub fn probe_cos(x: f64) -> f64 { cos(x) }
+pub fn probe_exp(x: f64) -> f64 { exp(x) }
+pub fn probe_log(x: f64) -> f64 { log(x) }
+pub fn probe_sqrt(x: f64) -> f64 { sqrt(x) }
+pub fn probe_floor(x: f64) -> f64 { floor(x) }
+pub fn probe_ceil(x: f64) -> f64 { ceil(x) }
+
+fn is_nan_bits(b: i64) -> bool {
+    let a = b & 0x7FFFFFFFFFFFFFFF
+    a > 0x7FF0000000000000
+}
+
+fn chk(id: i64, got: f64, want_bits: i64, tol: i64) -> bool with IO, Mut, Panic, Div {
+    let gb = f64_to_bits(got)
+    var good = false
+    if is_nan_bits(want_bits) { good = is_nan_bits(gb) }
+    else if is_nan_bits(gb) { good = false }
+    else if gb == want_bits { good = true }
+    else if tol == 0 { good = false }
+    else if (gb ^ want_bits) < 0 { good = false }
+    else {
+        var d = gb - want_bits
+        if d < 0 { d = 0 - d }
+        good = d <= tol
+    }
+    if !good {
+        print("MISMATCH id=")
+        print_int(id)
+        print(" got=")
+        print_int(gb)
+        print(" want=")
+        print_int(want_bits)
+        print("\n")
+    }
+    good
+}
+
+fn main() -> i64 with IO, Mut, Panic, Div {
+    var ok = true
+    // Kahan worst-case near-multiple of pi/2: 6381956970095103 * 2^797
+    ok = chk(1, probe_tan(bits_to_f64(0x7506ac5b262ca1ff)), -4342143312751798730, 3) && ok
+    ok = chk(2, probe_tan(bits_to_f64(-790755177074482689)), 4881228724102977078, 3) && ok
+    // +DBL_MAX / -DBL_MAX
+    ok = chk(3, probe_tan(bits_to_f64(0x7fefffffffffffff)), -4651001199893244796, 3) && ok
+    ok = chk(4, probe_tan(bits_to_f64(-4503599627370497)), 4572370836961531012, 3) && ok
+    // 2^50 exact transition and predecessor
+    ok = chk(5, probe_tan(bits_to_f64(0x4310000000000000)), 4603325736092862638, 3) && ok
+    ok = chk(6, probe_tan(bits_to_f64(0x430fffffffffffff)), 4601170256306385068, 3) && ok
+    // Powers of 2 spanning [2^51, 2^1023]
+    ok = chk(7, probe_tan(bits_to_f64(0x4320000000000000)), 4610331669621535829, 3) && ok
+    ok = chk(8, probe_tan(bits_to_f64(0x43f0000000000000)), -4640911113340441911, 3) && ok
+    ok = chk(9, probe_tan(bits_to_f64(0x4630000000000000)), -4612663501535777597, 3) && ok
+    ok = chk(10, probe_tan(bits_to_f64(0x5ff0000000000000)), 4619830111013366445, 3) && ok
+    ok = chk(11, probe_tan(bits_to_f64(0x7fe0000000000000)), -4619058882565832029, 3) && ok
+    // Specials
+    ok = chk(12, probe_tan(bits_to_f64(0)), 0, 0) && ok
+    ok = chk(13, probe_tan(bits_to_f64(-9223372036854775808)), -9223372036854775808, 0) && ok
+    ok = chk(14, probe_tan(bits_to_f64(0x7ff0000000000000)), -2251799813685248, 0) && ok
+    ok = chk(15, probe_tan(bits_to_f64(-4503599627370496)), -2251799813685248, 0) && ok
+    ok = chk(16, probe_tan(bits_to_f64(0x7ff8000000000000)), 0x7ff8000000000000, 0) && ok
+
+    // Touch all remaining math probes so every symbol is linked and emitted.
+    let s1 = probe_atan(0.5) + probe_atan2(1.0, 2.0) + probe_asin(0.5) + probe_acos(0.5)
+    let s2 = probe_tanh(0.5) + probe_pow(2.0, 3.0) + probe_tgamma(5.0)
+    let s3 = probe_sin(0.5) + probe_cos(0.5) + probe_exp(0.5) + probe_log(2.0)
+    let s4 = probe_sqrt(4.0) + probe_floor(1.5) + probe_ceil(1.5)
+    if s1 + s2 + s3 + s4 == -999999.0 { return 2 }
+
+    if ok {
+        println("KL22_TAN_PAYNE_HANEK_OK")
+        return 0
+    }
+    1
+}
