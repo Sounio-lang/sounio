@@ -21,6 +21,20 @@ namespace AArch64Min
 
 def pow2 (w : Nat) : Nat := 2 ^ w
 
+@[simp] theorem pow2_pos (w : Nat) : 0 < pow2 w := Nat.pow_pos (by decide)
+
+/-- Use a shared constant for the 64-bit modulus and a natural-number
+    shift at all other widths. Keep the kernel specification unchanged. -/
+private def pow2Fast (w : Nat) : Nat :=
+  if w = 64 then 18446744073709551616 else 1 <<< w
+
+@[csimp] private theorem pow2_eq_fast : pow2 = pow2Fast := by
+  funext w
+  unfold pow2 pow2Fast
+  split
+  · subst w; rfl
+  · rw [Nat.shiftLeft_eq, Nat.one_mul]
+
 /-- Most significant bit of `v` at width `w`. -/
 def msb (w v : Nat) : Bool := v / pow2 (w - 1) % 2 == 1
 
@@ -209,8 +223,16 @@ def Tree.build {α : Type} (f : Nat → α) : Nat → Nat → Tree α
 
 def Tree.get {α : Type} (dflt : α) : Nat → Tree α → Nat → α
   | 0, .leaf v, _ => v
-  | d + 1, .node l r, i => if i < 2 ^ d then get dflt d l i else get dflt d r (i - 2 ^ d)
+  | d + 1, .node l r, i =>
+    let half := pow2 d
+    if i < half then get dflt d l i else get dflt d r (i - half)
   | _, _, _ => dflt
+
+/-- The original branch rule holds even for noncanonical trees and indices. -/
+theorem Tree.get_node {α : Type} (dflt : α) (d : Nat) (l r : Tree α) (i : Nat) :
+    get dflt (d + 1) (.node l r) i =
+      if i < 2 ^ d then get dflt d l i else get dflt d r (i - 2 ^ d) := by
+  rw [Tree.get, pow2]
 
 theorem Tree.get_build {α : Type} (dflt : α) (f : Nat → α) :
     ∀ (d b i : Nat), i < 2 ^ d → Tree.get dflt d (Tree.build f d b) i = f (b + i) := by
@@ -219,7 +241,7 @@ theorem Tree.get_build {α : Type} (dflt : α) (f : Nat → α) :
   | zero => intro b i h; simp at h; subst h; rfl
   | succ d ih =>
     intro b i h
-    simp only [Tree.build, Tree.get]
+    simp only [Tree.build, Tree.get_node]
     split
     · exact ih b i ‹_›
     · rw [ih (b + 2 ^ d) (i - 2 ^ d) (by rw [Nat.pow_succ] at h; omega)]
