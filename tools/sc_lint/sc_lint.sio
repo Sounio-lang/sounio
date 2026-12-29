@@ -1,0 +1,3089 @@
+// Independent Native Sounio implementation of Generic Sounio Core (SCG) Lint.
+// Specification: docs/compiler/SC_GRAMMAR_AND_TYPING.md §1–§7.
+// Architecture: flat parallel arena arrays with integer handles,
+// signed BigInt in base 10^9 limbs, and explicit error-status flags.
+
+// ---------- Error status (0=ok, 1=refused E<code>, 2=fatal exit 2) ----------
+var ERR_KIND: i64 = 0
+var ERR_CODE: i64 = 0
+
+fn refuse(code: i64) -> i64 with Mut {
+    if ERR_KIND == 0 {
+        ERR_KIND = 1
+        ERR_CODE = code
+    }
+    return 0
+}
+
+fn fatal() -> i64 with Mut {
+    ERR_KIND = 2
+    return 0
+}
+
+// ---------- String byte pool ----------
+var STR_BYTES: [i64; 16384] = [0; 16384]
+var STR_BYTES_USED: i64 = 0
+var STR_OFF: [i64; 2048] = [0; 2048]
+var STR_LEN: [i64; 2048] = [0; 2048]
+var STR_USED: i64 = 0
+
+fn str_intern_from(src: string, start: i64, n: i64) -> i64 with Mut, Panic {
+    if STR_USED >= 2048 || STR_BYTES_USED + n > 16384 {
+        fatal()
+        return 0
+    }
+    let id = STR_USED
+    let off = STR_BYTES_USED
+    var i: i64 = 0
+    while i < n {
+        STR_BYTES[(off + i) as usize] = str_char_at(src, start + i)
+        i = i + 1
+    }
+    STR_OFF[id as usize] = off
+    STR_LEN[id as usize] = n
+    STR_BYTES_USED = off + n
+    STR_USED = id + 1
+    return id
+}
+
+fn str_intern_lit(lit: string) -> i64 with Mut, Panic {
+    return str_intern_from(lit, 0, str_len(lit))
+}
+
+fn str_eq(a: i64, b: i64) -> bool with Panic {
+    let la = STR_LEN[a as usize]
+    let lb = STR_LEN[b as usize]
+    if la != lb { return false }
+    let oa = STR_OFF[a as usize]
+    let ob = STR_OFF[b as usize]
+    var i: i64 = 0
+    while i < la {
+        if STR_BYTES[(oa + i) as usize] != STR_BYTES[(ob + i) as usize] {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn str_eq_lit(id: i64, lit: string) -> bool with Panic {
+    let l = STR_LEN[id as usize]
+    if l != str_len(lit) { return false }
+    let o = STR_OFF[id as usize]
+    var i: i64 = 0
+    while i < l {
+        if STR_BYTES[(o + i) as usize] != str_char_at(lit, i) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn src_slice_eq_lit(src: string, start: i64, n: i64, lit: string) -> bool with Panic {
+    if n != str_len(lit) { return false }
+    var i: i64 = 0
+    while i < n {
+        if str_char_at(src, start + i) != str_char_at(lit, i) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn str_print(id: i64) with IO, Mut, Panic {
+    let o = STR_OFF[id as usize]
+    let l = STR_LEN[id as usize]
+    var i: i64 = 0
+    while i < l {
+        print_char(STR_BYTES[(o + i) as usize])
+        i = i + 1
+    }
+}
+
+// ---------- Signed BigInt arena (base 10^9, little-endian limbs) ----------
+let BIG_BASE: i64 = 1000000000
+
+var BIG_LIMBS: [i64; 32768] = [0; 32768]
+var BIG_LIMBS_USED: i64 = 0
+var BIG_SIGN: [i64; 4096] = [0; 4096] // 0 = non-neg, 1 = neg (never 1 when len == 0)
+var BIG_OFF: [i64; 4096] = [0; 4096]
+var BIG_LEN: [i64; 4096] = [0; 4096]
+var BIG_USED: i64 = 0
+
+// Scratch buffer for BigInt arithmetic
+var BIG_SCR: [i64; 1024] = [0; 1024]
+
+fn big_alloc(sign: i64, off: i64, len_in: i64) -> i64 with Mut, Panic {
+    var l = len_in
+    while l > 0 && BIG_LIMBS[(off + l - 1) as usize] == 0 {
+        l = l - 1
+    }
+    if BIG_USED >= 4096 {
+        fatal()
+        return 0
+    }
+    let id = BIG_USED
+    if l == 0 {
+        BIG_SIGN[id as usize] = 0
+    } else {
+        BIG_SIGN[id as usize] = sign
+    }
+    BIG_OFF[id as usize] = off
+    BIG_LEN[id as usize] = l
+    BIG_USED = id + 1
+    return id
+}
+
+fn big_zero() -> i64 with Mut, Panic {
+    return big_alloc(0, BIG_LIMBS_USED, 0)
+}
+
+fn big_from_small(v: i64) -> i64 with Mut, Panic {
+    if v == 0 { return big_zero() }
+    if BIG_LIMBS_USED + 2 > 32768 {
+        fatal()
+        return 0
+    }
+    let off = BIG_LIMBS_USED
+    var sign: i64 = 0
+    var mag = v
+    if v < 0 {
+        sign = 1
+        mag = 0 - v
+    }
+    BIG_LIMBS[off as usize] = mag
+    BIG_LIMBS_USED = off + 1
+    return big_alloc(sign, off, 1)
+}
+
+fn big_is_zero(id: i64) -> bool with Panic {
+    return BIG_LEN[id as usize] == 0
+}
+
+fn big_from_dec_slice(src: string, start: i64, n: i64, is_neg: i64) -> i64 with Mut, Panic, Div {
+    if n <= 0 {
+        fatal()
+        return 0
+    }
+    // Trim check already done by lexer (no leading zeros)
+    var num_limbs = (n + 8) / 9
+    if num_limbs > 1024 || BIG_LIMBS_USED + num_limbs > 32768 {
+        fatal()
+        return 0
+    }
+    let off = BIG_LIMBS_USED
+    var li: i64 = 0
+    var end_pos = start + n
+    while end_pos > start {
+        var chunk_start = end_pos - 9
+        if chunk_start < start { chunk_start = start }
+        var val: i64 = 0
+        var p = chunk_start
+        while p < end_pos {
+            let ch = str_char_at(src, p)
+            if ch < 48 || ch > 57 {
+                fatal()
+                return 0
+            }
+            val = val * 10 + (ch - 48)
+            p = p + 1
+        }
+        BIG_LIMBS[(off + li) as usize] = val
+        li = li + 1
+        end_pos = chunk_start
+    }
+    BIG_LIMBS_USED = off + li
+    return big_alloc(is_neg, off, li)
+}
+
+fn big_cmp_mag(a: i64, b: i64) -> i64 with Mut, Panic {
+    let la = BIG_LEN[a as usize]
+    let lb = BIG_LEN[b as usize]
+    if la < lb { return -1 }
+    if la > lb { return 1 }
+    let oa = BIG_OFF[a as usize]
+    let ob = BIG_OFF[b as usize]
+    var i = la - 1
+    while i >= 0 {
+        let va = BIG_LIMBS[(oa + i) as usize]
+        let vb = BIG_LIMBS[(ob + i) as usize]
+        if va < vb { return -1 }
+        if va > vb { return 1 }
+        i = i - 1
+    }
+    return 0
+}
+
+fn big_cmp(a: i64, b: i64) -> i64 with Mut, Panic {
+    let sa = BIG_SIGN[a as usize]
+    let sb = BIG_SIGN[b as usize]
+    if sa != sb {
+        if sa == 1 { return -1 }
+        return 1
+    }
+    let m = big_cmp_mag(a, b)
+    if sa == 1 { return 0 - m }
+    return m
+}
+
+fn big_eq(a: i64, b: i64) -> bool with Mut, Panic {
+    return big_cmp(a, b) == 0
+}
+
+fn big_add_mag(a: i64, b: i64, sign: i64) -> i64 with Mut, Panic {
+    let la = BIG_LEN[a as usize]
+    let lb = BIG_LEN[b as usize]
+    let oa = BIG_OFF[a as usize]
+    let ob = BIG_OFF[b as usize]
+    var max_l = la
+    if lb > max_l { max_l = lb }
+    if BIG_LIMBS_USED + max_l + 1 > 32768 {
+        fatal()
+        return 0
+    }
+    let off = BIG_LIMBS_USED
+    var carry: i64 = 0
+    var i: i64 = 0
+    while i < max_l || carry > 0 {
+        var sum = carry
+        if i < la { sum = sum + BIG_LIMBS[(oa + i) as usize] }
+        if i < lb { sum = sum + BIG_LIMBS[(ob + i) as usize] }
+        if sum >= BIG_BASE {
+            BIG_LIMBS[(off + i) as usize] = sum - BIG_BASE
+            carry = 1
+        } else {
+            BIG_LIMBS[(off + i) as usize] = sum
+            carry = 0
+        }
+        i = i + 1
+    }
+    BIG_LIMBS_USED = off + i
+    return big_alloc(sign, off, i)
+}
+
+fn big_sub_mag(a: i64, b: i64, sign: i64) -> i64 with Mut, Panic {
+    // Assumes |a| >= |b|
+    let la = BIG_LEN[a as usize]
+    let lb = BIG_LEN[b as usize]
+    let oa = BIG_OFF[a as usize]
+    let ob = BIG_OFF[b as usize]
+    if BIG_LIMBS_USED + la > 32768 {
+        fatal()
+        return 0
+    }
+    let off = BIG_LIMBS_USED
+    var borrow: i64 = 0
+    var i: i64 = 0
+    while i < la {
+        var cur = BIG_LIMBS[(oa + i) as usize] - borrow
+        if i < lb { cur = cur - BIG_LIMBS[(ob + i) as usize] }
+        if cur < 0 {
+            cur = cur + BIG_BASE
+            borrow = 1
+        } else {
+            borrow = 0
+        }
+        BIG_LIMBS[(off + i) as usize] = cur
+        i = i + 1
+    }
+    BIG_LIMBS_USED = off + la
+    return big_alloc(sign, off, la)
+}
+
+fn big_add(a: i64, b: i64) -> i64 with Mut, Panic {
+    if big_is_zero(a) { return b }
+    if big_is_zero(b) { return a }
+    let sa = BIG_SIGN[a as usize]
+    let sb = BIG_SIGN[b as usize]
+    if sa == sb {
+        return big_add_mag(a, b, sa)
+    }
+    let cm = big_cmp_mag(a, b)
+    if cm == 0 { return big_zero() }
+    if cm > 0 { return big_sub_mag(a, b, sa) }
+    return big_sub_mag(b, a, sb)
+}
+
+fn big_mul(a: i64, b: i64) -> i64 with Mut, Panic, Div {
+    if big_is_zero(a) || big_is_zero(b) { return big_zero() }
+    let la = BIG_LEN[a as usize]
+    let lb = BIG_LEN[b as usize]
+    let oa = BIG_OFF[a as usize]
+    let ob = BIG_OFF[b as usize]
+    let total = la + lb
+    if total > 1024 || BIG_LIMBS_USED + total > 32768 {
+        fatal()
+        return 0
+    }
+    var k: i64 = 0
+    while k < total {
+        BIG_SCR[k as usize] = 0
+        k = k + 1
+    }
+    var i: i64 = 0
+    while i < la {
+        let av = BIG_LIMBS[(oa + i) as usize]
+        var carry: i64 = 0
+        var j: i64 = 0
+        while j < lb || carry > 0 {
+            var cur = BIG_SCR[(i + j) as usize] + carry
+            if j < lb {
+                cur = cur + av * BIG_LIMBS[(ob + j) as usize]
+            }
+            BIG_SCR[(i + j) as usize] = cur % BIG_BASE
+            carry = cur / BIG_BASE
+            j = j + 1
+        }
+        i = i + 1
+    }
+    let off = BIG_LIMBS_USED
+    k = 0
+    while k < total {
+        BIG_LIMBS[(off + k) as usize] = BIG_SCR[k as usize]
+        k = k + 1
+    }
+    BIG_LIMBS_USED = off + total
+    var sign: i64 = 0
+    if BIG_SIGN[a as usize] != BIG_SIGN[b as usize] { sign = 1 }
+    return big_alloc(sign, off, total)
+}
+
+fn big_print(id: i64) with IO, Mut, Panic, Div {
+    let l = BIG_LEN[id as usize]
+    if l == 0 {
+        print("0")
+        return
+    }
+    if BIG_SIGN[id as usize] == 1 {
+        print_char(45)
+    }
+    let o = BIG_OFF[id as usize]
+    print_int(BIG_LIMBS[(o + l - 1) as usize])
+    var i = l - 2
+    while i >= 0 {
+        let v = BIG_LIMBS[(o + i) as usize]
+        var thresh: i64 = 100000000
+        while thresh >= 10 {
+            if v < thresh { print_char(48) }
+            thresh = thresh / 10
+        }
+        print_int(v)
+        i = i - 1
+    }
+}
+
+// ---------- Path pool (for fresh residue sources) ----------
+var PATH_DATA: [i64; 8192] = [0; 8192]
+var PATH_USED: i64 = 0
+
+fn path_push_copy(old_off: i64, old_len: i64, tail_off: i64, tail_len: i64) -> i64 with Mut, Panic {
+    if PATH_USED + old_len + tail_len > 8192 {
+        fatal()
+        return 0
+    }
+    let off = PATH_USED
+    var i: i64 = 0
+    while i < old_len {
+        PATH_DATA[(off + i) as usize] = PATH_DATA[(old_off + i) as usize]
+        i = i + 1
+    }
+    i = 0
+    while i < tail_len {
+        PATH_DATA[(off + old_len + i) as usize] = PATH_DATA[(tail_off + i) as usize]
+        i = i + 1
+    }
+    PATH_USED = off + old_len + tail_len
+    return off
+}
+
+fn path_prepend_site(site_big: i64, old_off: i64, old_len: i64) -> i64 with Mut, Panic {
+    if PATH_USED + 1 + old_len > 8192 {
+        fatal()
+        return 0
+    }
+    let off = PATH_USED
+    PATH_DATA[off as usize] = site_big
+    var i: i64 = 0
+    while i < old_len {
+        PATH_DATA[(off + 1 + i) as usize] = PATH_DATA[(old_off + i) as usize]
+        i = i + 1
+    }
+    PATH_USED = off + 1 + old_len
+    return off
+}
+
+// ---------- Source arena ----------
+// tag: 0=quantity, 1=io, 2=author, 3=fresh
+var SRC_TAG: [i64; 4096] = [0; 4096]
+var SRC_N: [i64; 4096] = [0; 4096]
+var SRC_A: [i64; 4096] = [0; 4096]
+var SRC_B: [i64; 4096] = [0; 4096]
+var SRC_POFF: [i64; 4096] = [0; 4096]
+var SRC_PLEN: [i64; 4096] = [0; 4096]
+var SRC_PSYM: [i64; 4096] = [0; 4096]
+var SRC_USED: i64 = 0
+
+fn src_new(tag: i64, n_big: i64, a_big: i64, b_big: i64, poff: i64, plen: i64, psym: i64) -> i64 with Mut, Panic {
+    if SRC_USED >= 4096 {
+        fatal()
+        return 0
+    }
+    let id = SRC_USED
+    SRC_TAG[id as usize] = tag
+    SRC_N[id as usize] = n_big
+    SRC_A[id as usize] = a_big
+    SRC_B[id as usize] = b_big
+    SRC_POFF[id as usize] = poff
+    SRC_PLEN[id as usize] = plen
+    SRC_PSYM[id as usize] = psym
+    SRC_USED = id + 1
+    return id
+}
+
+fn src_is_releasing(id: i64) -> bool with Panic {
+    let t = SRC_TAG[id as usize]
+    return t == 0 || t == 1
+}
+
+fn src_cmp(x: i64, y: i64) -> i64 with Mut, Panic {
+    let tx = SRC_TAG[x as usize]
+    let ty = SRC_TAG[y as usize]
+    if tx < ty { return -1 }
+    if tx > ty { return 1 }
+    let cn = big_cmp(SRC_N[x as usize], SRC_N[y as usize])
+    if cn != 0 { return cn }
+    if tx == 0 { return 0 }
+    if tx == 1 {
+        let ca = big_cmp(SRC_A[x as usize], SRC_A[y as usize])
+        if ca != 0 { return ca }
+        return big_cmp(SRC_B[x as usize], SRC_B[y as usize])
+    }
+    if tx == 2 {
+        return big_cmp(SRC_A[x as usize], SRC_A[y as usize])
+    }
+    // fresh: compare path elements left to right; shorter prefix first
+    let lx = SRC_PLEN[x as usize]
+    let ly = SRC_PLEN[y as usize]
+    let ox = SRC_POFF[x as usize]
+    let oy = SRC_POFF[y as usize]
+    var m = lx
+    if ly < m { m = ly }
+    var i: i64 = 0
+    while i < m {
+        let cp = big_cmp(PATH_DATA[(ox + i) as usize], PATH_DATA[(oy + i) as usize])
+        if cp != 0 { return cp }
+        i = i + 1
+    }
+    if lx < ly { return -1 }
+    if lx > ly { return 1 }
+    let sx = SRC_PSYM[x as usize]
+    let sy = SRC_PSYM[y as usize]
+    if sx < sy { return -1 }
+    if sx > sy { return 1 }
+    return 0
+}
+
+fn src_inst_path(id: i64, tail_off: i64, tail_len: i64, tail_sym: i64) -> i64 with Mut, Panic {
+    if SRC_TAG[id as usize] != 3 || SRC_PSYM[id as usize] == 0 {
+        return id
+    }
+    let old_off = SRC_POFF[id as usize]
+    let old_len = SRC_PLEN[id as usize]
+    let new_off = path_push_copy(old_off, old_len, tail_off, tail_len)
+    return src_new(3, SRC_N[id as usize], 0, 0, new_off, old_len + tail_len, tail_sym)
+}
+
+fn src_print(id: i64) with IO, Mut, Panic, Div {
+    let t = SRC_TAG[id as usize]
+    if t == 0 {
+        print_char(113)
+        big_print(SRC_N[id as usize])
+        return
+    }
+    if t == 1 {
+        print_char(105)
+        big_print(SRC_N[id as usize])
+        print_char(46)
+        big_print(SRC_A[id as usize])
+        print_char(46)
+        big_print(SRC_B[id as usize])
+        return
+    }
+    if t == 2 {
+        print_char(97)
+        big_print(SRC_N[id as usize])
+        print_char(46)
+        big_print(SRC_A[id as usize])
+        return
+    }
+    print_char(114)
+    big_print(SRC_N[id as usize])
+    print_char(91)
+    let o = SRC_POFF[id as usize]
+    let l = SRC_PLEN[id as usize]
+    var i: i64 = 0
+    while i < l {
+        if i > 0 { print_char(44) }
+        big_print(PATH_DATA[(o + i) as usize])
+        i = i + 1
+    }
+    print_char(93)
+}
+
+// ---------- Canonical sorted deduplicated Source Set arena ----------
+var SET_ELEMS: [i64; 8192] = [0; 8192]
+var SET_ELEMS_USED: i64 = 0
+var SET_UNK: [i64; 4096] = [0; 4096]
+var SET_OFF: [i64; 4096] = [0; 4096]
+var SET_LEN: [i64; 4096] = [0; 4096]
+var SET_USED: i64 = 0
+var SET_SCR: [i64; 1024] = [0; 1024]
+
+fn set_new_unknown() -> i64 with Mut, Panic {
+    if SET_USED >= 4096 {
+        fatal()
+        return 0
+    }
+    let id = SET_USED
+    SET_UNK[id as usize] = 1
+    SET_OFF[id as usize] = 0
+    SET_LEN[id as usize] = 0
+    SET_USED = id + 1
+    return id
+}
+
+fn set_new_empty() -> i64 with Mut, Panic {
+    if SET_USED >= 4096 {
+        fatal()
+        return 0
+    }
+    let id = SET_USED
+    SET_UNK[id as usize] = 0
+    SET_OFF[id as usize] = 0
+    SET_LEN[id as usize] = 0
+    SET_USED = id + 1
+    return id
+}
+
+fn set_new_singleton(s: i64) -> i64 with Mut, Panic {
+    if SET_USED >= 4096 || SET_ELEMS_USED >= 8192 {
+        fatal()
+        return 0
+    }
+    let off = SET_ELEMS_USED
+    SET_ELEMS[off as usize] = s
+    SET_ELEMS_USED = off + 1
+    let id = SET_USED
+    SET_UNK[id as usize] = 0
+    SET_OFF[id as usize] = off
+    SET_LEN[id as usize] = 1
+    SET_USED = id + 1
+    return id
+}
+
+fn set_from_scratch(count: i64) -> i64 with Mut, Panic {
+    // Insertion sort + dedup SET_SCR[0..count]
+    var i: i64 = 1
+    while i < count {
+        let key = SET_SCR[i as usize]
+        var j = i - 1
+        while j >= 0 && src_cmp(SET_SCR[j as usize], key) > 0 {
+            SET_SCR[(j + 1) as usize] = SET_SCR[j as usize]
+            j = j - 1
+        }
+        SET_SCR[(j + 1) as usize] = key
+        i = i + 1
+    }
+    var out_n: i64 = 0
+    i = 0
+    while i < count {
+        if out_n == 0 || src_cmp(SET_SCR[(out_n - 1) as usize], SET_SCR[i as usize]) != 0 {
+            SET_SCR[out_n as usize] = SET_SCR[i as usize]
+            out_n = out_n + 1
+        }
+        i = i + 1
+    }
+    if SET_USED >= 4096 || SET_ELEMS_USED + out_n > 8192 {
+        fatal()
+        return 0
+    }
+    let off = SET_ELEMS_USED
+    i = 0
+    while i < out_n {
+        SET_ELEMS[(off + i) as usize] = SET_SCR[i as usize]
+        i = i + 1
+    }
+    SET_ELEMS_USED = off + out_n
+    let id = SET_USED
+    SET_UNK[id as usize] = 0
+    SET_OFF[id as usize] = off
+    SET_LEN[id as usize] = out_n
+    SET_USED = id + 1
+    return id
+}
+
+fn set_is_empty(id: i64) -> bool with Panic {
+    return SET_UNK[id as usize] == 0 && SET_LEN[id as usize] == 0
+}
+
+fn set_is_known_nonempty(id: i64) -> bool with Panic {
+    return SET_UNK[id as usize] == 0 && SET_LEN[id as usize] > 0
+}
+
+fn set_contains(id: i64, s: i64) -> bool with Mut, Panic {
+    if SET_UNK[id as usize] == 1 { return true }
+    let o = SET_OFF[id as usize]
+    let l = SET_LEN[id as usize]
+    var i: i64 = 0
+    while i < l {
+        if src_cmp(SET_ELEMS[(o + i) as usize], s) == 0 { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn set_eq(a: i64, b: i64) -> bool with Mut, Panic {
+    if SET_UNK[a as usize] != SET_UNK[b as usize] { return false }
+    if SET_UNK[a as usize] == 1 { return true }
+    let la = SET_LEN[a as usize]
+    let lb = SET_LEN[b as usize]
+    if la != lb { return false }
+    let oa = SET_OFF[a as usize]
+    let ob = SET_OFF[b as usize]
+    var i: i64 = 0
+    while i < la {
+        if src_cmp(SET_ELEMS[(oa + i) as usize], SET_ELEMS[(ob + i) as usize]) != 0 {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn set_join(a: i64, b: i64) -> i64 with Mut, Panic {
+    if SET_UNK[a as usize] == 1 || SET_UNK[b as usize] == 1 {
+        return set_new_unknown()
+    }
+    let la = SET_LEN[a as usize]
+    let lb = SET_LEN[b as usize]
+    if la + lb > 1024 {
+        fatal()
+        return 0
+    }
+    let oa = SET_OFF[a as usize]
+    let ob = SET_OFF[b as usize]
+    var n: i64 = 0
+    var i: i64 = 0
+    while i < la {
+        SET_SCR[n as usize] = SET_ELEMS[(oa + i) as usize]
+        n = n + 1
+        i = i + 1
+    }
+    i = 0
+    while i < lb {
+        SET_SCR[n as usize] = SET_ELEMS[(ob + i) as usize]
+        n = n + 1
+        i = i + 1
+    }
+    return set_from_scratch(n)
+}
+
+fn set_with_src(a: i64, s: i64) -> i64 with Mut, Panic {
+    if SET_UNK[a as usize] == 1 { return set_new_unknown() }
+    let la = SET_LEN[a as usize]
+    if la + 1 > 1024 {
+        fatal()
+        return 0
+    }
+    let oa = SET_OFF[a as usize]
+    var i: i64 = 0
+    while i < la {
+        SET_SCR[i as usize] = SET_ELEMS[(oa + i) as usize]
+        i = i + 1
+    }
+    SET_SCR[la as usize] = s
+    return set_from_scratch(la + 1)
+}
+
+fn set_disjoint(a: i64, b: i64) -> bool with Mut, Panic {
+    if SET_UNK[a as usize] == 1 || SET_UNK[b as usize] == 1 { return false }
+    let la = SET_LEN[a as usize]
+    let lb = SET_LEN[b as usize]
+    let oa = SET_OFF[a as usize]
+    let ob = SET_OFF[b as usize]
+    var i: i64 = 0
+    var j: i64 = 0
+    while i < la && j < lb {
+        let c = src_cmp(SET_ELEMS[(oa + i) as usize], SET_ELEMS[(ob + j) as usize])
+        if c == 0 { return false }
+        if c < 0 { i = i + 1 } else { j = j + 1 }
+    }
+    return true
+}
+
+fn set_inst_path(id: i64, tail_off: i64, tail_len: i64, tail_sym: i64) -> i64 with Mut, Panic {
+    if SET_UNK[id as usize] == 1 { return set_new_unknown() }
+    let l = SET_LEN[id as usize]
+    if l > 1024 {
+        fatal()
+        return 0
+    }
+    let o = SET_OFF[id as usize]
+    var i: i64 = 0
+    while i < l {
+        SET_SCR[i as usize] = src_inst_path(SET_ELEMS[(o + i) as usize], tail_off, tail_len, tail_sym)
+        if ERR_KIND != 0 { return 0 }
+        i = i + 1
+    }
+    return set_from_scratch(l)
+}
+
+fn set_print(id: i64) with IO, Mut, Panic, Div {
+    if SET_UNK[id as usize] == 1 {
+        print_char(63)
+        return
+    }
+    print_char(123)
+    let o = SET_OFF[id as usize]
+    let l = SET_LEN[id as usize]
+    var i: i64 = 0
+    while i < l {
+        if i > 0 { print_char(44) }
+        src_print(SET_ELEMS[(o + i) as usize])
+        i = i + 1
+    }
+    print_char(125)
+}
+
+// ---------- Raw Knightian Form arena ----------
+var FRM_SRC: [i64; 8192] = [0; 8192]
+var FRM_COEFF: [i64; 8192] = [0; 8192]
+var FRM_USED_ELEMS: i64 = 0
+var FRM_KNOWN: [i64; 4096] = [0; 4096]
+var FRM_OFF: [i64; 4096] = [0; 4096]
+var FRM_LEN: [i64; 4096] = [0; 4096]
+var FRM_USED: i64 = 0
+
+var LIVE_SRC: [i64; 1024] = [0; 1024]
+var LIVE_SUM: [i64; 1024] = [0; 1024]
+
+fn frm_new_none() -> i64 with Mut, Panic {
+    if FRM_USED >= 4096 {
+        fatal()
+        return 0
+    }
+    let id = FRM_USED
+    FRM_KNOWN[id as usize] = 0
+    FRM_OFF[id as usize] = 0
+    FRM_LEN[id as usize] = 0
+    FRM_USED = id + 1
+    return id
+}
+
+fn frm_new_empty() -> i64 with Mut, Panic {
+    if FRM_USED >= 4096 {
+        fatal()
+        return 0
+    }
+    let id = FRM_USED
+    FRM_KNOWN[id as usize] = 1
+    FRM_OFF[id as usize] = 0
+    FRM_LEN[id as usize] = 0
+    FRM_USED = id + 1
+    return id
+}
+
+fn frm_new_slice(off: i64, len_in: i64) -> i64 with Mut, Panic {
+    if FRM_USED >= 4096 {
+        fatal()
+        return 0
+    }
+    let id = FRM_USED
+    FRM_KNOWN[id as usize] = 1
+    FRM_OFF[id as usize] = off
+    FRM_LEN[id as usize] = len_in
+    FRM_USED = id + 1
+    return id
+}
+
+fn frm_new_singleton(s: i64, c_big: i64) -> i64 with Mut, Panic {
+    if FRM_USED_ELEMS >= 8192 {
+        fatal()
+        return 0
+    }
+    let off = FRM_USED_ELEMS
+    FRM_SRC[off as usize] = s
+    FRM_COEFF[off as usize] = c_big
+    FRM_USED_ELEMS = off + 1
+    return frm_new_slice(off, 1)
+}
+
+fn frm_is_known_empty(id: i64) -> bool with Panic {
+    return FRM_KNOWN[id as usize] == 1 && FRM_LEN[id as usize] == 0
+}
+
+fn frm_eq(a: i64, b: i64) -> bool with Mut, Panic {
+    if FRM_KNOWN[a as usize] != FRM_KNOWN[b as usize] { return false }
+    if FRM_KNOWN[a as usize] == 0 { return true }
+    let la = FRM_LEN[a as usize]
+    let lb = FRM_LEN[b as usize]
+    if la != lb { return false }
+    let oa = FRM_OFF[a as usize]
+    let ob = FRM_OFF[b as usize]
+    var i: i64 = 0
+    while i < la {
+        if src_cmp(FRM_SRC[(oa + i) as usize], FRM_SRC[(ob + i) as usize]) != 0 {
+            return false
+        }
+        if !big_eq(FRM_COEFF[(oa + i) as usize], FRM_COEFF[(ob + i) as usize]) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn frm_scale(c_big: i64, id: i64) -> i64 with Mut, Panic, Div {
+    if FRM_KNOWN[id as usize] == 0 { return frm_new_none() }
+    let l = FRM_LEN[id as usize]
+    if FRM_USED_ELEMS + l > 8192 {
+        fatal()
+        return 0
+    }
+    let o = FRM_OFF[id as usize]
+    let new_off = FRM_USED_ELEMS
+    var i: i64 = 0
+    while i < l {
+        FRM_SRC[(new_off + i) as usize] = FRM_SRC[(o + i) as usize]
+        FRM_COEFF[(new_off + i) as usize] = big_mul(c_big, FRM_COEFF[(o + i) as usize])
+        if ERR_KIND != 0 { return 0 }
+        i = i + 1
+    }
+    FRM_USED_ELEMS = new_off + l
+    return frm_new_slice(new_off, l)
+}
+
+fn frm_concat(a: i64, b: i64) -> i64 with Mut, Panic {
+    if FRM_KNOWN[a as usize] == 0 || FRM_KNOWN[b as usize] == 0 {
+        return frm_new_none()
+    }
+    let la = FRM_LEN[a as usize]
+    let lb = FRM_LEN[b as usize]
+    if FRM_USED_ELEMS + la + lb > 8192 {
+        fatal()
+        return 0
+    }
+    let oa = FRM_OFF[a as usize]
+    let ob = FRM_OFF[b as usize]
+    let new_off = FRM_USED_ELEMS
+    var i: i64 = 0
+    while i < la {
+        FRM_SRC[(new_off + i) as usize] = FRM_SRC[(oa + i) as usize]
+        FRM_COEFF[(new_off + i) as usize] = FRM_COEFF[(oa + i) as usize]
+        i = i + 1
+    }
+    i = 0
+    while i < lb {
+        FRM_SRC[(new_off + la + i) as usize] = FRM_SRC[(ob + i) as usize]
+        FRM_COEFF[(new_off + la + i) as usize] = FRM_COEFF[(ob + i) as usize]
+        i = i + 1
+    }
+    FRM_USED_ELEMS = new_off + la + lb
+    return frm_new_slice(new_off, la + lb)
+}
+
+fn frm_inst_path(id: i64, tail_off: i64, tail_len: i64, tail_sym: i64) -> i64 with Mut, Panic {
+    if FRM_KNOWN[id as usize] == 0 { return frm_new_none() }
+    let l = FRM_LEN[id as usize]
+    if FRM_USED_ELEMS + l > 8192 {
+        fatal()
+        return 0
+    }
+    let o = FRM_OFF[id as usize]
+    let new_off = FRM_USED_ELEMS
+    var i: i64 = 0
+    while i < l {
+        FRM_SRC[(new_off + i) as usize] = src_inst_path(FRM_SRC[(o + i) as usize], tail_off, tail_len, tail_sym)
+        FRM_COEFF[(new_off + i) as usize] = FRM_COEFF[(o + i) as usize]
+        if ERR_KIND != 0 { return 0 }
+        i = i + 1
+    }
+    FRM_USED_ELEMS = new_off + l
+    return frm_new_slice(new_off, l)
+}
+
+fn frm_is_live(id: i64) -> bool with Mut, Panic {
+    let o = FRM_OFF[id as usize]
+    let l = FRM_LEN[id as usize]
+    var rel_n: i64 = 0
+    var i: i64 = 0
+    while i < l {
+        let s = FRM_SRC[(o + i) as usize]
+        let c = FRM_COEFF[(o + i) as usize]
+        if src_is_releasing(s) {
+            var found: i64 = -1
+            var j: i64 = 0
+            while j < rel_n {
+                if src_cmp(LIVE_SRC[j as usize], s) == 0 { found = j }
+                j = j + 1
+            }
+            if found >= 0 {
+                LIVE_SUM[found as usize] = big_add(LIVE_SUM[found as usize], c)
+                if ERR_KIND != 0 { return false }
+            } else {
+                if rel_n >= 1024 {
+                    fatal()
+                    return false
+                }
+                LIVE_SRC[rel_n as usize] = s
+                LIVE_SUM[rel_n as usize] = c
+                rel_n = rel_n + 1
+            }
+        } else {
+            if !big_is_zero(c) { return true }
+        }
+        i = i + 1
+    }
+    var j: i64 = 0
+    while j < rel_n {
+        if !big_is_zero(LIVE_SUM[j as usize]) { return true }
+        j = j + 1
+    }
+    return false
+}
+
+fn frm_print(id: i64) with IO, Mut, Panic, Div {
+    if FRM_KNOWN[id as usize] == 0 {
+        print_char(63)
+        return
+    }
+    print_char(91)
+    let o = FRM_OFF[id as usize]
+    let l = FRM_LEN[id as usize]
+    var i: i64 = 0
+    while i < l {
+        if i > 0 { print_char(44) }
+        src_print(FRM_SRC[(o + i) as usize])
+        print_char(58)
+        big_print(FRM_COEFF[(o + i) as usize])
+        i = i + 1
+    }
+    print_char(93)
+}
+
+// ---------- Type arena ----------
+// kind: 0=Num, 1=Discard(a=str_id), 2=Knowledge(a=set_A, b=set_K, c=frm),
+//       3=Pair(a=left, b=right), 4=TVar(a=idx), 5=Seal(a=inner), 6=Self
+var TY_KIND: [i64; 8192] = [0; 8192]
+var TY_A: [i64; 8192] = [0; 8192]
+var TY_B: [i64; 8192] = [0; 8192]
+var TY_C: [i64; 8192] = [0; 8192]
+var TY_USED: i64 = 0
+
+fn ty_new(kind: i64, a: i64, b: i64, c: i64) -> i64 with Mut, Panic {
+    if TY_USED >= 8192 {
+        fatal()
+        return 0
+    }
+    let id = TY_USED
+    TY_KIND[id as usize] = kind
+    TY_A[id as usize] = a
+    TY_B[id as usize] = b
+    TY_C[id as usize] = c
+    TY_USED = id + 1
+    return id
+}
+
+fn ty_num() -> i64 with Mut, Panic { return ty_new(0, 0, 0, 0) }
+fn ty_self() -> i64 with Mut, Panic { return ty_new(6, 0, 0, 0) }
+fn ty_discard(sid: i64) -> i64 with Mut, Panic { return ty_new(1, sid, 0, 0) }
+fn ty_know(sa: i64, sk: i64, f: i64) -> i64 with Mut, Panic { return ty_new(2, sa, sk, f) }
+fn ty_pair(l: i64, r: i64) -> i64 with Mut, Panic { return ty_new(3, l, r, 0) }
+fn ty_var(idx: i64) -> i64 with Mut, Panic { return ty_new(4, idx, 0, 0) }
+
+fn ty_top_know() -> i64 with Mut, Panic {
+    return ty_know(set_new_unknown(), set_new_unknown(), frm_new_none())
+}
+
+fn ty_nok_know() -> i64 with Mut, Panic {
+    return ty_know(set_new_unknown(), set_new_empty(), frm_new_empty())
+}
+
+fn ty_exact_know() -> i64 with Mut, Panic {
+    return ty_know(set_new_empty(), set_new_empty(), frm_new_empty())
+}
+
+fn ty_eq(a: i64, b: i64) -> bool with Mut, Panic {
+    let ka = TY_KIND[a as usize]
+    let kb = TY_KIND[b as usize]
+    if ka != kb { return false }
+    if ka == 0 || ka == 6 { return true }
+    if ka == 1 { return str_eq(TY_A[a as usize], TY_A[b as usize]) }
+    if ka == 2 {
+        return set_eq(TY_A[a as usize], TY_A[b as usize]) &&
+               set_eq(TY_B[a as usize], TY_B[b as usize]) &&
+               frm_eq(TY_C[a as usize], TY_C[b as usize])
+    }
+    if ka == 3 {
+        return ty_eq(TY_A[a as usize], TY_A[b as usize]) &&
+               ty_eq(TY_B[a as usize], TY_B[b as usize])
+    }
+    if ka == 4 { return TY_A[a as usize] == TY_A[b as usize] }
+    if ka == 5 { return ty_eq(TY_A[a as usize], TY_A[b as usize]) }
+    return false
+}
+
+fn ty_seal(t: i64) -> i64 with Mut, Panic {
+    let k = TY_KIND[t as usize]
+    if k == 0 || k == 1 { return t }
+    if k == 2 { return ty_top_know() }
+    if k == 3 {
+        let l = ty_seal(TY_A[t as usize])
+        let r = ty_seal(TY_B[t as usize])
+        return ty_pair(l, r)
+    }
+    if k == 4 { return ty_new(5, t, 0, 0) }
+    if k == 5 { return ty_seal(TY_A[t as usize]) }
+    fatal()
+    return 0
+}
+
+fn ty_subst_self(t: i64, rep: i64) -> i64 with Mut, Panic {
+    let k = TY_KIND[t as usize]
+    if k == 6 { return rep }
+    if k == 3 {
+        let l = ty_subst_self(TY_A[t as usize], rep)
+        let r = ty_subst_self(TY_B[t as usize], rep)
+        return ty_pair(l, r)
+    }
+    return t
+}
+
+// Type-arg list pool (shared by parser for Apply targs)
+var TARGS_DATA: [i64; 4096] = [0; 4096]
+var TARGS_USED: i64 = 0
+
+fn ty_subst_and_path(t: i64, targs_off: i64, has_path: i64, poff: i64, plen: i64, psym: i64) -> i64 with Mut, Panic {
+    let k = TY_KIND[t as usize]
+    if k == 0 || k == 1 { return t }
+    if k == 2 {
+        if has_path == 0 { return t }
+        let na = set_inst_path(TY_A[t as usize], poff, plen, psym)
+        let nk = set_inst_path(TY_B[t as usize], poff, plen, psym)
+        let nf = frm_inst_path(TY_C[t as usize], poff, plen, psym)
+        if ERR_KIND != 0 { return 0 }
+        return ty_know(na, nk, nf)
+    }
+    if k == 3 {
+        let l = ty_subst_and_path(TY_A[t as usize], targs_off, has_path, poff, plen, psym)
+        let r = ty_subst_and_path(TY_B[t as usize], targs_off, has_path, poff, plen, psym)
+        if ERR_KIND != 0 { return 0 }
+        return ty_pair(l, r)
+    }
+    if k == 4 {
+        let idx = TY_A[t as usize]
+        return TARGS_DATA[(targs_off + idx) as usize]
+    }
+    if k == 5 {
+        let inner = ty_subst_and_path(TY_A[t as usize], targs_off, has_path, poff, plen, psym)
+        if ERR_KIND != 0 { return 0 }
+        return ty_seal(inner)
+    }
+    fatal()
+    return 0
+}
+
+fn ty_print(t: i64) with IO, Mut, Panic, Div {
+    let k = TY_KIND[t as usize]
+    if k == 0 {
+        print("num")
+        return
+    }
+    if k == 1 {
+        print("D(\"")
+        str_print(TY_A[t as usize])
+        print("\")")
+        return
+    }
+    if k == 2 {
+        print("K[")
+        set_print(TY_A[t as usize])
+        print_char(59)
+        set_print(TY_B[t as usize])
+        print_char(59)
+        frm_print(TY_C[t as usize])
+        print_char(93)
+        return
+    }
+    if k == 3 {
+        print_char(40)
+        ty_print(TY_A[t as usize])
+        print_char(44)
+        ty_print(TY_B[t as usize])
+        print_char(41)
+        return
+    }
+    fatal()
+}
+
+// ---------- Head arena ----------
+// kind: 0=Num, 1=Discard(a=str_id), 2=Knowledge, 3=Pair(a=l, b=r), 4=BadClosedK
+var HEAD_KIND: [i64; 2048] = [0; 2048]
+var HEAD_A: [i64; 2048] = [0; 2048]
+var HEAD_B: [i64; 2048] = [0; 2048]
+var HEAD_USED: i64 = 0
+
+fn head_new(kind: i64, a: i64, b: i64) -> i64 with Mut, Panic {
+    if HEAD_USED >= 2048 {
+        fatal()
+        return 0
+    }
+    let id = HEAD_USED
+    HEAD_KIND[id as usize] = kind
+    HEAD_A[id as usize] = a
+    HEAD_B[id as usize] = b
+    HEAD_USED = id + 1
+    return id
+}
+
+fn head_has_bad_k(h: i64) -> bool with Panic {
+    let k = HEAD_KIND[h as usize]
+    if k == 4 { return true }
+    if k == 3 {
+        return head_has_bad_k(HEAD_A[h as usize]) || head_has_bad_k(HEAD_B[h as usize])
+    }
+    return false
+}
+
+fn head_has_knowledge(h: i64) -> bool with Panic {
+    let k = HEAD_KIND[h as usize]
+    if k == 2 { return true }
+    if k == 3 {
+        return head_has_knowledge(HEAD_A[h as usize]) || head_has_knowledge(HEAD_B[h as usize])
+    }
+    return false
+}
+
+fn head_eq(a: i64, b: i64) -> bool with Panic {
+    let ka = HEAD_KIND[a as usize]
+    let kb = HEAD_KIND[b as usize]
+    if ka != kb { return false }
+    if ka == 0 || ka == 2 { return true }
+    if ka == 1 { return str_eq(HEAD_A[a as usize], HEAD_A[b as usize]) }
+    if ka == 3 {
+        return head_eq(HEAD_A[a as usize], HEAD_A[b as usize]) &&
+               head_eq(HEAD_B[a as usize], HEAD_B[b as usize])
+    }
+    return false
+}
+
+fn head_matches_ty(h: i64, t: i64) -> bool with Panic {
+    let hk = HEAD_KIND[h as usize]
+    let tk = TY_KIND[t as usize]
+    if hk == 0 { return tk == 0 }
+    if hk == 1 { return tk == 1 && str_eq(HEAD_A[h as usize], TY_A[t as usize]) }
+    if hk == 2 { return tk == 2 }
+    if hk == 3 {
+        return tk == 3 &&
+               head_matches_ty(HEAD_A[h as usize], TY_A[t as usize]) &&
+               head_matches_ty(HEAD_B[h as usize], TY_B[t as usize])
+    }
+    return false
+}
+
+fn head_to_rep(h: i64, k_unknown: i64) -> i64 with Mut, Panic {
+    let hk = HEAD_KIND[h as usize]
+    if hk == 0 { return ty_num() }
+    if hk == 1 { return ty_discard(HEAD_A[h as usize]) }
+    if hk == 2 {
+        var sk: i64 = 0
+        if k_unknown == 1 { sk = set_new_unknown() } else { sk = set_new_empty() }
+        return ty_know(set_new_unknown(), sk, frm_new_none())
+    }
+    if hk == 3 {
+        let l = head_to_rep(HEAD_A[h as usize], k_unknown)
+        let r = head_to_rep(HEAD_B[h as usize], k_unknown)
+        return ty_pair(l, r)
+    }
+    fatal()
+    return 0
+}
+
+// ---------- Expression arena ----------
+// kind:
+//   0 = Lit(a=big_val)
+//   1 = Var(a=str_id)
+//   2 = Knight(a=name_big, b=lo_big, c=hi_big, d=id_kind[0=qty,1=io,2=auth], e=key_a_big, f=key_b_big)
+//   3 = Gauss(a=name_big, b=sd_big)
+//   4 = Let(a=name_str, b=init, c=body)
+//   5 = Bin(a=op[0='+',1='-',2=','], b=lhs, c=rhs)
+//   6 = Scale(a=c_big, b=operand)
+//   7 = Mul(a=node_big, b=lhs, c=rhs)
+//   8 = Unary(a=op[0=fst,1=snd,2=require,3=requireExact,4=opaque], b=operand)
+//   9 = Apply(a=fn_str, b=site_big, c=targs_off, d=targs_len, e=arg_expr)
+//  10 = Method(a=bound_str, b=meth_str, c=disp_know, d=disp_ty, e=arg_expr)
+//  11 = Drop(a=operand, b=has_reason, c=reason_str)
+//  12 = Trunc(a=operand, b=has_meth, c=meth_str)
+//  13 = IndAdd(a=lhs, b=rhs)
+//  14 = RuntimeMix(a=lhs, b=rhs)
+var EXPR_KIND: [i64; 8192] = [0; 8192]
+var EXPR_A: [i64; 8192] = [0; 8192]
+var EXPR_B: [i64; 8192] = [0; 8192]
+var EXPR_C: [i64; 8192] = [0; 8192]
+var EXPR_D: [i64; 8192] = [0; 8192]
+var EXPR_E: [i64; 8192] = [0; 8192]
+var EXPR_F: [i64; 8192] = [0; 8192]
+var EXPR_USED: i64 = 0
+
+fn expr_new(k: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 with Mut, Panic {
+    if EXPR_USED >= 8192 {
+        fatal()
+        return 0
+    }
+    let id = EXPR_USED
+    EXPR_KIND[id as usize] = k
+    EXPR_A[id as usize] = a
+    EXPR_B[id as usize] = b
+    EXPR_C[id as usize] = c
+    EXPR_D[id as usize] = d
+    EXPR_E[id as usize] = e
+    EXPR_F[id as usize] = f
+    EXPR_USED = id + 1
+    return id
+}
+
+// ---------- Knight declaration table ----------
+var KNIGHT_NAME: [i64; 1024] = [0; 1024]
+var KNIGHT_LO: [i64; 1024] = [0; 1024]
+var KNIGHT_HI: [i64; 1024] = [0; 1024]
+var KNIGHT_USED: i64 = 0
+
+fn record_knight(nm: i64, lo: i64, hi: i64) with Mut, Panic {
+    if KNIGHT_USED >= 1024 {
+        fatal()
+        return
+    }
+    let id = KNIGHT_USED
+    KNIGHT_NAME[id as usize] = nm
+    KNIGHT_LO[id as usize] = lo
+    KNIGHT_HI[id as usize] = hi
+    KNIGHT_USED = id + 1
+}
+
+fn check_knight_consistency() with Mut, Panic {
+    var i: i64 = 0
+    while i < KNIGHT_USED {
+        var j = i + 1
+        while j < KNIGHT_USED {
+            if big_eq(KNIGHT_NAME[i as usize], KNIGHT_NAME[j as usize]) {
+                if !big_eq(KNIGHT_LO[i as usize], KNIGHT_LO[j as usize]) ||
+                   !big_eq(KNIGHT_HI[i as usize], KNIGHT_HI[j as usize]) {
+                    refuse(314)
+                    return
+                }
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+}
+
+// ---------- Declaration tables ----------
+// Bounds
+var BOUND_NAME: [i64; 256] = [0; 256]
+var BOUND_MOFF: [i64; 256] = [0; 256]
+var BOUND_MLEN: [i64; 256] = [0; 256]
+var BOUND_USED: i64 = 0
+
+var METH_NAME: [i64; 512] = [0; 512]
+var METH_IN: [i64; 512] = [0; 512]
+var METH_TRACKED: [i64; 512] = [0; 512]
+var METH_OUT: [i64; 512] = [0; 512]
+var METH_CONTRACT: [i64; 512] = [0; 512] // 0=omitted, 1=NoK, 2=Exact, 3=PreservesNoK
+var METH_USED: i64 = 0
+
+// Impls (registered after check)
+var IMPL_BOUND: [i64; 512] = [0; 512]
+var IMPL_HEAD: [i64; 512] = [0; 512]
+var IMPL_USED: i64 = 0
+
+// Impl methods (parsed)
+var IMETH_NAME: [i64; 1024] = [0; 1024]
+var IMETH_BODY: [i64; 1024] = [0; 1024]
+var IMETH_USED: i64 = 0
+
+// Type parameters (parsed & stored per fn)
+var TPARAM_NAME: [i64; 512] = [0; 512]
+var TPARAM_BOFF: [i64; 512] = [0; 512]
+var TPARAM_BLEN: [i64; 512] = [0; 512]
+var TPARAM_USED: i64 = 0
+
+var TPBOUND_STR: [i64; 1024] = [0; 1024]
+var TPBOUND_USED: i64 = 0
+
+// Functions (checked & registered)
+var FN_NAME: [i64; 256] = [0; 256]
+var FN_TPOFF: [i64; 256] = [0; 256]
+var FN_TPLEN: [i64; 256] = [0; 256]
+var FN_PARAM: [i64; 256] = [0; 256]
+var FN_PARAM_TY: [i64; 256] = [0; 256]
+var FN_RET_TY: [i64; 256] = [0; 256]
+var FN_USED: i64 = 0
+
+// Items list (in file order)
+// kind: 0=bound, 1=impl, 2=fn
+var ITEM_KIND: [i64; 512] = [0; 512]
+var ITEM_A: [i64; 512] = [0; 512]
+var ITEM_B: [i64; 512] = [0; 512]
+var ITEM_C: [i64; 512] = [0; 512]
+var ITEM_D: [i64; 512] = [0; 512]
+var ITEM_E: [i64; 512] = [0; 512]
+var ITEM_F: [i64; 512] = [0; 512]
+var ITEM_USED: i64 = 0
+
+// ---------- Lexer ----------
+// token kinds:
+//  0=Ident, 1=Nat, 2=Str, 3=Arrow,
+//  4=<, 5=>, 6=(, 7=), 8=[, 9=], 10={, 11=},
+//  12=,, 13=;, 14=:, 15=., 16==, 17=+, 18=-, 19=@, 20=?, 21=EOF
+var TOK_KIND: [i64; 8192] = [0; 8192]
+var TOK_START: [i64; 8192] = [0; 8192]
+var TOK_LEN: [i64; 8192] = [0; 8192]
+var TOK_ADJ: [i64; 8192] = [0; 8192]
+var TOK_COUNT: i64 = 0
+var TOK_POS: i64 = 0
+
+var SRC_TEXT: string = ""
+var SRC_TEXT_LEN: i64 = 0
+
+fn is_ws(c: i64) -> bool {
+    return c == 32 || c == 9 || c == 10 || c == 13
+}
+
+fn is_alpha(c: i64) -> bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+}
+
+fn is_digit(c: i64) -> bool {
+    return c >= 48 && c <= 57
+}
+
+fn push_tok(k: i64, start: i64, n: i64, adj: i64) with Mut, Panic {
+    if TOK_COUNT >= 8192 {
+        fatal()
+        return
+    }
+    let idx = TOK_COUNT
+    TOK_KIND[idx as usize] = k
+    TOK_START[idx as usize] = start
+    TOK_LEN[idx as usize] = n
+    TOK_ADJ[idx as usize] = adj
+    TOK_COUNT = idx + 1
+}
+
+fn punct_kind(c: i64) -> i64 {
+    if c == 60 { return 4 }
+    if c == 62 { return 5 }
+    if c == 40 { return 6 }
+    if c == 41 { return 7 }
+    if c == 91 { return 8 }
+    if c == 93 { return 9 }
+    if c == 123 { return 10 }
+    if c == 125 { return 11 }
+    if c == 44 { return 12 }
+    if c == 59 { return 13 }
+    if c == 58 { return 14 }
+    if c == 46 { return 15 }
+    if c == 61 { return 16 }
+    if c == 43 { return 17 }
+    if c == 45 { return 18 }
+    if c == 64 { return 19 }
+    if c == 63 { return 20 }
+    return -1
+}
+
+fn tokenize_all() with Mut, Panic {
+    let n = SRC_TEXT_LEN
+    // Header: "# G0" or "# G1" followed by LF (or CRLF)
+    if n < 5 {
+        fatal()
+        return
+    }
+    if str_char_at(SRC_TEXT, 0) != 35 ||
+       str_char_at(SRC_TEXT, 1) != 32 ||
+       str_char_at(SRC_TEXT, 2) != 71 {
+        fatal()
+        return
+    }
+    let ver = str_char_at(SRC_TEXT, 3)
+    if ver != 48 && ver != 49 {
+        fatal()
+        return
+    }
+    var p: i64 = 4
+    if p < n && str_char_at(SRC_TEXT, p) == 13 { p = p + 1 }
+    if p >= n || str_char_at(SRC_TEXT, p) != 10 {
+        fatal()
+        return
+    }
+    p = p + 1
+
+    while p < n {
+        let ws_start = p
+        while p < n && is_ws(str_char_at(SRC_TEXT, p)) { p = p + 1 }
+        if p >= n { break }
+        var adj: i64 = 0
+        if p == ws_start && TOK_COUNT > 0 { adj = 1 }
+        let c = str_char_at(SRC_TEXT, p)
+        if is_alpha(c) {
+            let start = p
+            p = p + 1
+            while p < n && (is_alpha(str_char_at(SRC_TEXT, p)) || is_digit(str_char_at(SRC_TEXT, p))) {
+                p = p + 1
+            }
+            push_tok(0, start, p - start, adj)
+        } else {
+            if is_digit(c) {
+                let start = p
+                p = p + 1
+                while p < n && is_digit(str_char_at(SRC_TEXT, p)) { p = p + 1 }
+                if p - start > 1 && c == 48 {
+                    fatal()
+                    return
+                }
+                push_tok(1, start, p - start, adj)
+            } else {
+                if c == 34 {
+                    p = p + 1
+                    let start = p
+                    while p < n && str_char_at(SRC_TEXT, p) != 34 {
+                        let sc = str_char_at(SRC_TEXT, p)
+                        if sc < 32 || sc > 126 || sc == 92 {
+                            fatal()
+                            return
+                        }
+                        p = p + 1
+                    }
+                    if p >= n {
+                        fatal()
+                        return
+                    }
+                    push_tok(2, start, p - start, adj)
+                    p = p + 1
+                } else {
+                    if c == 45 && p + 1 < n && str_char_at(SRC_TEXT, p + 1) == 62 {
+                        push_tok(3, p, 2, adj)
+                        p = p + 2
+                    } else {
+                        let pk = punct_kind(c)
+                        if pk < 0 {
+                            fatal()
+                            return
+                        }
+                        push_tok(pk, p, 1, adj)
+                        p = p + 1
+                    }
+                }
+            }
+        }
+        if ERR_KIND != 0 { return }
+    }
+    push_tok(21, n, 0, 0)
+}
+
+fn is_reserved_slice(start: i64, n: i64) -> bool with Panic {
+    if src_slice_eq_lit(SRC_TEXT, start, n, "run") { return true }
+    if src_slice_eq_lit(SRC_TEXT, start, n, "fn") { return true }
+    if src_slice_eq_lit(SRC_TEXT, start, n, "bound") { return true }
+    if src_slice_eq_lit(SRC_TEXT, start, n, "impl") { return true }
+    if src_slice_eq_lit(SRC_TEXT, start, n, "for") { return true }
+    if src_slice_eq_lit(SRC_TEXT, start, n, "contract") { return true }
+    if src_slice_eq_lit(SRC_TEXT, start, n, "tracked") { return true }
+    if src_slice_eq_lit(SRC_TEXT, start, n, "NoK") { return true }
+    if src_slice_eq_lit(SRC_TEXT, start, n, "Exact") { return true }
+    if src_slice_eq_lit(SRC_TEXT, start, n, "PreservesNoK") { return true }
+    if src_slice_eq_lit(SRC_TEXT, start, n, "num") { return true }
+    if src_slice_eq_lit(SRC_TEXT, start, n, "D") { return true }
+    if src_slice_eq_lit(SRC_TEXT, start, n, "Knowledge") { return true }
+    if src_slice_eq_lit(SRC_TEXT, start, n, "Self") { return true }
+    if src_slice_eq_lit(SRC_TEXT, start, n, "K") { return true }
+    if src_slice_eq_lit(SRC_TEXT, start, n, "let") { return true }
+    if src_slice_eq_lit(SRC_TEXT, start, n, "in") { return true }
+    if src_slice_eq_lit(SRC_TEXT, start, n, "scale") { return true }
+    if src_slice_eq_lit(SRC_TEXT, start, n, "mul") { return true }
+    if src_slice_eq_lit(SRC_TEXT, start, n, "fst") { return true }
+    if src_slice_eq_lit(SRC_TEXT, start, n, "snd") { return true }
+    if src_slice_eq_lit(SRC_TEXT, start, n, "require") { return true }
+    if src_slice_eq_lit(SRC_TEXT, start, n, "requireExact") { return true }
+    if src_slice_eq_lit(SRC_TEXT, start, n, "opaque") { return true }
+    if src_slice_eq_lit(SRC_TEXT, start, n, "drop") { return true }
+    if src_slice_eq_lit(SRC_TEXT, start, n, "trunc") { return true }
+    if src_slice_eq_lit(SRC_TEXT, start, n, "independentAdd") { return true }
+    if src_slice_eq_lit(SRC_TEXT, start, n, "runtimeMix") { return true }
+    if src_slice_eq_lit(SRC_TEXT, start, n, "knight") { return true }
+    if src_slice_eq_lit(SRC_TEXT, start, n, "gauss") { return true }
+    if src_slice_eq_lit(SRC_TEXT, start, n, "quantity") { return true }
+    if src_slice_eq_lit(SRC_TEXT, start, n, "io") { return true }
+    if src_slice_eq_lit(SRC_TEXT, start, n, "author") { return true }
+    return false
+}
+
+// ---------- Parser helpers ----------
+var PARSE_TPOFF: i64 = 0
+var PARSE_TPLEN: i64 = 0
+var PARSE_ALLOW_SELF: i64 = 0
+
+fn peek_kind(off: i64) -> i64 with Panic {
+    let idx = TOK_POS + off
+    if idx >= TOK_COUNT { return 21 }
+    return TOK_KIND[idx as usize]
+}
+
+fn peek_is_kw(off: i64, kw: string) -> bool with Panic {
+    let idx = TOK_POS + off
+    if idx >= TOK_COUNT { return false }
+    if TOK_KIND[idx as usize] != 0 { return false }
+    return src_slice_eq_lit(SRC_TEXT, TOK_START[idx as usize], TOK_LEN[idx as usize], kw)
+}
+
+fn match_kind(k: i64) -> bool with Mut, Panic {
+    if peek_kind(0) == k {
+        TOK_POS = TOK_POS + 1
+        return true
+    }
+    return false
+}
+
+fn match_kw(kw: string) -> bool with Mut, Panic {
+    if peek_is_kw(0, kw) {
+        TOK_POS = TOK_POS + 1
+        return true
+    }
+    return false
+}
+
+fn expect_kind(k: i64) with Mut, Panic {
+    if peek_kind(0) != k {
+        fatal()
+        return
+    }
+    TOK_POS = TOK_POS + 1
+}
+
+fn expect_kw(kw: string) with Mut, Panic {
+    if !peek_is_kw(0, kw) {
+        fatal()
+        return
+    }
+    TOK_POS = TOK_POS + 1
+}
+
+fn parse_name() -> i64 with Mut, Panic {
+    if peek_kind(0) != 0 {
+        fatal()
+        return 0
+    }
+    let s = TOK_START[TOK_POS as usize]
+    let n = TOK_LEN[TOK_POS as usize]
+    if is_reserved_slice(s, n) {
+        fatal()
+        return 0
+    }
+    TOK_POS = TOK_POS + 1
+    return str_intern_from(SRC_TEXT, s, n)
+}
+
+fn parse_nat() -> i64 with Mut, Panic, Div {
+    if peek_kind(0) != 1 {
+        fatal()
+        return 0
+    }
+    let s = TOK_START[TOK_POS as usize]
+    let n = TOK_LEN[TOK_POS as usize]
+    TOK_POS = TOK_POS + 1
+    return big_from_dec_slice(SRC_TEXT, s, n, 0)
+}
+
+fn parse_int() -> i64 with Mut, Panic, Div {
+    if peek_kind(0) == 18 {
+        TOK_POS = TOK_POS + 1
+        if peek_kind(0) != 1 || TOK_ADJ[TOK_POS as usize] != 1 {
+            fatal()
+            return 0
+        }
+        let s = TOK_START[TOK_POS as usize]
+        let n = TOK_LEN[TOK_POS as usize]
+        TOK_POS = TOK_POS + 1
+        return big_from_dec_slice(SRC_TEXT, s, n, 1)
+    }
+    return parse_nat()
+}
+
+fn parse_str() -> i64 with Mut, Panic {
+    if peek_kind(0) != 2 {
+        fatal()
+        return 0
+    }
+    let s = TOK_START[TOK_POS as usize]
+    let n = TOK_LEN[TOK_POS as usize]
+    TOK_POS = TOK_POS + 1
+    return str_intern_from(SRC_TEXT, s, n)
+}
+
+fn parse_src() -> i64 with Mut, Panic, Div {
+    if peek_kind(0) != 0 {
+        fatal()
+        return 0
+    }
+    let s = TOK_START[TOK_POS as usize]
+    let n = TOK_LEN[TOK_POS as usize]
+    if n < 2 {
+        fatal()
+        return 0
+    }
+    let tag = str_char_at(SRC_TEXT, s)
+    let dstart = s + 1
+    let dlen = n - 1
+    if dlen > 1 && str_char_at(SRC_TEXT, dstart) == 48 {
+        fatal()
+        return 0
+    }
+    let n_big = big_from_dec_slice(SRC_TEXT, dstart, dlen, 0)
+    if ERR_KIND != 0 { return 0 }
+    TOK_POS = TOK_POS + 1
+    if tag == 113 {
+        return src_new(0, n_big, 0, 0, 0, 0, 0)
+    }
+    if tag == 105 {
+        expect_kind(15)
+        let d_big = parse_nat()
+        expect_kind(15)
+        let r_big = parse_nat()
+        if ERR_KIND != 0 { return 0 }
+        return src_new(1, n_big, d_big, r_big, 0, 0, 0)
+    }
+    if tag == 97 {
+        expect_kind(15)
+        let l_big = parse_nat()
+        if ERR_KIND != 0 { return 0 }
+        return src_new(2, n_big, l_big, 0, 0, 0, 0)
+    }
+    if tag == 114 {
+        expect_kind(8)
+        var tmp_p: [i64; 128] = [0; 128]
+        var plen: i64 = 0
+        if peek_kind(0) != 9 {
+            while true {
+                if plen >= 128 {
+                    fatal()
+                    return 0
+                }
+                tmp_p[plen as usize] = parse_nat()
+                if ERR_KIND != 0 { return 0 }
+                plen = plen + 1
+                if !match_kind(12) { break }
+            }
+        }
+        expect_kind(9)
+        if ERR_KIND != 0 { return 0 }
+        if PATH_USED + plen > 8192 {
+            fatal()
+            return 0
+        }
+        let poff = PATH_USED
+        var i: i64 = 0
+        while i < plen {
+            PATH_DATA[(poff + i) as usize] = tmp_p[i as usize]
+            i = i + 1
+        }
+        PATH_USED = poff + plen
+        return src_new(3, n_big, 0, 0, poff, plen, 0)
+    }
+    fatal()
+    return 0
+}
+
+fn parse_set() -> i64 with Mut, Panic, Div {
+    if match_kind(20) { return set_new_unknown() }
+    expect_kind(10)
+    var tmp: [i64; 256] = [0; 256]
+    var cnt: i64 = 0
+    if peek_kind(0) != 11 {
+        while true {
+            if cnt >= 256 {
+                fatal()
+                return 0
+            }
+            tmp[cnt as usize] = parse_src()
+            if ERR_KIND != 0 { return 0 }
+            cnt = cnt + 1
+            if !match_kind(12) { break }
+        }
+    }
+    expect_kind(11)
+    if ERR_KIND != 0 { return 0 }
+    var i: i64 = 0
+    while i < cnt {
+        SET_SCR[i as usize] = tmp[i as usize]
+        i = i + 1
+    }
+    return set_from_scratch(cnt)
+}
+
+fn parse_form() -> i64 with Mut, Panic, Div {
+    if match_kind(20) { return frm_new_none() }
+    expect_kind(8)
+    var tmp_s: [i64; 256] = [0; 256]
+    var tmp_c: [i64; 256] = [0; 256]
+    var cnt: i64 = 0
+    if peek_kind(0) != 9 {
+        while true {
+            if cnt >= 256 {
+                fatal()
+                return 0
+            }
+            tmp_s[cnt as usize] = parse_src()
+            expect_kind(14)
+            tmp_c[cnt as usize] = parse_int()
+            if ERR_KIND != 0 { return 0 }
+            cnt = cnt + 1
+            if !match_kind(12) { break }
+        }
+    }
+    expect_kind(9)
+    if ERR_KIND != 0 { return 0 }
+    if FRM_USED_ELEMS + cnt > 8192 {
+        fatal()
+        return 0
+    }
+    let off = FRM_USED_ELEMS
+    var i: i64 = 0
+    while i < cnt {
+        FRM_SRC[(off + i) as usize] = tmp_s[i as usize]
+        FRM_COEFF[(off + i) as usize] = tmp_c[i as usize]
+        i = i + 1
+    }
+    FRM_USED_ELEMS = off + cnt
+    return frm_new_slice(off, cnt)
+}
+
+fn parse_tracked_ty() -> i64 with Mut, Panic, Div {
+    expect_kw("K")
+    expect_kind(8)
+    let sa = parse_set()
+    expect_kind(13)
+    let sk = parse_set()
+    expect_kind(13)
+    let f = parse_form()
+    expect_kind(9)
+    if ERR_KIND != 0 { return 0 }
+    if FRM_KNOWN[f as usize] == 1 && SET_UNK[sk as usize] == 0 {
+        let fo = FRM_OFF[f as usize]
+        let fl = FRM_LEN[f as usize]
+        var i: i64 = 0
+        while i < fl {
+            if !set_contains(sk, FRM_SRC[(fo + i) as usize]) {
+                fatal()
+                return 0
+            }
+            i = i + 1
+        }
+    }
+    return ty_know(sa, sk, f)
+}
+
+fn parse_ty() -> i64 with Mut, Panic, Div {
+    if ERR_KIND != 0 { return 0 }
+    if match_kw("num") { return ty_num() }
+    if PARSE_ALLOW_SELF == 1 && match_kw("Self") { return ty_self() }
+    if match_kw("D") {
+        expect_kind(6)
+        let r = parse_str()
+        if ERR_KIND != 0 { return 0 }
+        if STR_LEN[r as usize] == 0 {
+            fatal()
+            return 0
+        }
+        expect_kind(7)
+        return ty_discard(r)
+    }
+    if peek_is_kw(0, "K") {
+        return parse_tracked_ty()
+    }
+    if match_kind(6) {
+        let l = parse_ty()
+        expect_kind(12)
+        let r = parse_ty()
+        expect_kind(7)
+        if ERR_KIND != 0 { return 0 }
+        return ty_pair(l, r)
+    }
+    let nm = parse_name()
+    if ERR_KIND != 0 { return 0 }
+    var k: i64 = 0
+    while k < PARSE_TPLEN {
+        if str_eq(TPARAM_NAME[(PARSE_TPOFF + k) as usize], nm) {
+            return ty_var(k)
+        }
+        k = k + 1
+    }
+    fatal()
+    return 0
+}
+
+fn parse_head() -> i64 with Mut, Panic, Div {
+    if ERR_KIND != 0 { return 0 }
+    if match_kw("num") { return head_new(0, 0, 0) }
+    if match_kw("Knowledge") { return head_new(2, 0, 0) }
+    if match_kw("D") {
+        expect_kind(6)
+        let r = parse_str()
+        if ERR_KIND != 0 { return 0 }
+        if STR_LEN[r as usize] == 0 {
+            fatal()
+            return 0
+        }
+        expect_kind(7)
+        return head_new(1, r, 0)
+    }
+    if peek_is_kw(0, "K") {
+        parse_tracked_ty()
+        if ERR_KIND != 0 { return 0 }
+        return head_new(4, 0, 0)
+    }
+    if match_kind(6) {
+        let l = parse_head()
+        expect_kind(12)
+        let r = parse_head()
+        expect_kind(7)
+        if ERR_KIND != 0 { return 0 }
+        return head_new(3, l, r)
+    }
+    fatal()
+    return 0
+}
+
+fn parse_expr() -> i64 with Mut, Panic, Div {
+    if ERR_KIND != 0 { return 0 }
+    let pk = peek_kind(0)
+    if pk == 1 || pk == 18 {
+        let v = parse_int()
+        return expr_new(0, v, 0, 0, 0, 0, 0)
+    }
+    if match_kind(6) {
+        let e1 = parse_expr()
+        if ERR_KIND != 0 { return 0 }
+        var op: i64 = -1
+        if match_kind(17) { op = 0 }
+        else {
+            if match_kind(18) { op = 1 }
+            else {
+                if match_kind(12) { op = 2 }
+                else {
+                    fatal()
+                    return 0
+                }
+            }
+        }
+        let e2 = parse_expr()
+        expect_kind(7)
+        if ERR_KIND != 0 { return 0 }
+        return expr_new(5, op, e1, e2, 0, 0, 0)
+    }
+    if pk != 0 {
+        fatal()
+        return 0
+    }
+    if match_kw("knight") {
+        expect_kind(6)
+        let nm = parse_nat()
+        expect_kind(12)
+        let lo = parse_int()
+        expect_kind(12)
+        let hi = parse_int()
+        expect_kind(12)
+        var idk: i64 = 0
+        var ka: i64 = 0
+        var kb: i64 = 0
+        if match_kw("quantity") {
+            idk = 0
+        } else {
+            if match_kw("io") {
+                idk = 1
+                expect_kind(6)
+                ka = parse_nat()
+                expect_kind(12)
+                kb = parse_nat()
+                expect_kind(7)
+            } else {
+                if match_kw("author") {
+                    idk = 2
+                    expect_kind(6)
+                    ka = parse_nat()
+                    expect_kind(7)
+                } else {
+                    fatal()
+                    return 0
+                }
+            }
+        }
+        expect_kind(7)
+        if ERR_KIND != 0 { return 0 }
+        record_knight(nm, lo, hi)
+        return expr_new(2, nm, lo, hi, idk, ka, kb)
+    }
+    if match_kw("gauss") {
+        expect_kind(6)
+        let nm = parse_nat()
+        expect_kind(12)
+        let sd = parse_int()
+        expect_kind(7)
+        if ERR_KIND != 0 { return 0 }
+        return expr_new(3, nm, sd, 0, 0, 0, 0)
+    }
+    if match_kw("let") {
+        let nm = parse_name()
+        expect_kind(16)
+        let init_e = parse_expr()
+        expect_kw("in")
+        let body_e = parse_expr()
+        if ERR_KIND != 0 { return 0 }
+        return expr_new(4, nm, init_e, body_e, 0, 0, 0)
+    }
+    if match_kw("scale") {
+        expect_kind(6)
+        let c = parse_int()
+        expect_kind(12)
+        let e = parse_expr()
+        expect_kind(7)
+        if ERR_KIND != 0 { return 0 }
+        return expr_new(6, c, e, 0, 0, 0, 0)
+    }
+    if match_kw("mul") {
+        expect_kind(6)
+        let node = parse_nat()
+        expect_kind(12)
+        let e1 = parse_expr()
+        expect_kind(12)
+        let e2 = parse_expr()
+        expect_kind(7)
+        if ERR_KIND != 0 { return 0 }
+        return expr_new(7, node, e1, e2, 0, 0, 0)
+    }
+    if match_kw("fst") {
+        expect_kind(6)
+        let e = parse_expr()
+        expect_kind(7)
+        return expr_new(8, 0, e, 0, 0, 0, 0)
+    }
+    if match_kw("snd") {
+        expect_kind(6)
+        let e = parse_expr()
+        expect_kind(7)
+        return expr_new(8, 1, e, 0, 0, 0, 0)
+    }
+    if match_kw("require") {
+        expect_kind(6)
+        let e = parse_expr()
+        expect_kind(7)
+        return expr_new(8, 2, e, 0, 0, 0, 0)
+    }
+    if match_kw("requireExact") {
+        expect_kind(6)
+        let e = parse_expr()
+        expect_kind(7)
+        return expr_new(8, 3, e, 0, 0, 0, 0)
+    }
+    if match_kw("opaque") {
+        expect_kind(6)
+        let e = parse_expr()
+        expect_kind(7)
+        return expr_new(8, 4, e, 0, 0, 0, 0)
+    }
+    if match_kw("drop") {
+        expect_kind(6)
+        let e = parse_expr()
+        var has_r: i64 = 0
+        var r_str: i64 = 0
+        if match_kind(12) {
+            has_r = 1
+            r_str = parse_str()
+        }
+        expect_kind(7)
+        return expr_new(11, e, has_r, r_str, 0, 0, 0)
+    }
+    if match_kw("trunc") {
+        expect_kind(6)
+        let e = parse_expr()
+        var has_m: i64 = 0
+        var m_str: i64 = 0
+        if match_kind(12) {
+            if peek_kind(0) != 0 {
+                fatal()
+                return 0
+            }
+            let ms = TOK_START[TOK_POS as usize]
+            let mn = TOK_LEN[TOK_POS as usize]
+            if !src_slice_eq_lit(SRC_TEXT, ms, mn, "declared") && is_reserved_slice(ms, mn) {
+                fatal()
+                return 0
+            }
+            TOK_POS = TOK_POS + 1
+            has_m = 1
+            m_str = str_intern_from(SRC_TEXT, ms, mn)
+        }
+        expect_kind(7)
+        return expr_new(12, e, has_m, m_str, 0, 0, 0)
+    }
+    if match_kw("independentAdd") {
+        expect_kind(6)
+        let e1 = parse_expr()
+        expect_kind(12)
+        let e2 = parse_expr()
+        expect_kind(7)
+        return expr_new(13, e1, e2, 0, 0, 0, 0)
+    }
+    if match_kw("runtimeMix") {
+        expect_kind(6)
+        let e1 = parse_expr()
+        expect_kind(12)
+        let e2 = parse_expr()
+        expect_kind(7)
+        return expr_new(14, e1, e2, 0, 0, 0, 0)
+    }
+    let nm = parse_name()
+    if ERR_KIND != 0 { return 0 }
+    if match_kind(19) {
+        let site = parse_nat()
+        expect_kind(8)
+        var tmp_t: [i64; 64] = [0; 64]
+        var tlen: i64 = 0
+        while true {
+            if tlen >= 64 {
+                fatal()
+                return 0
+            }
+            tmp_t[tlen as usize] = parse_ty()
+            if ERR_KIND != 0 { return 0 }
+            tlen = tlen + 1
+            if !match_kind(12) { break }
+        }
+        expect_kind(9)
+        expect_kind(6)
+        let arg = parse_expr()
+        expect_kind(7)
+        if ERR_KIND != 0 { return 0 }
+        if TARGS_USED + tlen > 4096 {
+            fatal()
+            return 0
+        }
+        let toff = TARGS_USED
+        var i: i64 = 0
+        while i < tlen {
+            TARGS_DATA[(toff + i) as usize] = tmp_t[i as usize]
+            i = i + 1
+        }
+        TARGS_USED = toff + tlen
+        return expr_new(9, nm, site, toff, tlen, arg, 0)
+    }
+    if match_kind(15) {
+        let meth = parse_name()
+        expect_kind(8)
+        var disp_k: i64 = 0
+        var disp_t: i64 = 0
+        if match_kw("Knowledge") {
+            disp_k = 1
+        } else {
+            disp_t = parse_ty()
+        }
+        expect_kind(9)
+        expect_kind(6)
+        let arg = parse_expr()
+        expect_kind(7)
+        if ERR_KIND != 0 { return 0 }
+        return expr_new(10, nm, meth, disp_k, disp_t, arg, 0)
+    }
+    return expr_new(1, nm, 0, 0, 0, 0, 0)
+}
+
+fn item_push(k: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) with Mut, Panic {
+    if ITEM_USED >= 512 {
+        fatal()
+        return
+    }
+    let idx = ITEM_USED
+    ITEM_KIND[idx as usize] = k
+    ITEM_A[idx as usize] = a
+    ITEM_B[idx as usize] = b
+    ITEM_C[idx as usize] = c
+    ITEM_D[idx as usize] = d
+    ITEM_E[idx as usize] = e
+    ITEM_F[idx as usize] = f
+    ITEM_USED = idx + 1
+}
+
+fn parse_item_bound() with Mut, Panic, Div {
+    let nm = parse_name()
+    expect_kind(10)
+    PARSE_TPOFF = 0
+    PARSE_TPLEN = 0
+    PARSE_ALLOW_SELF = 1
+    let moff = METH_USED
+    var mlen: i64 = 0
+    if peek_kind(0) != 11 {
+        while true {
+            if METH_USED >= 512 {
+                fatal()
+                return
+            }
+            let mn = parse_name()
+            expect_kind(14)
+            let in_ty = parse_ty()
+            expect_kind(3)
+            var is_tr: i64 = 0
+            var out_ty: i64 = 0
+            if match_kw("tracked") {
+                is_tr = 1
+            } else {
+                out_ty = parse_ty()
+            }
+            var contract: i64 = 0
+            if peek_kind(0) == 13 && peek_is_kw(1, "contract") {
+                TOK_POS = TOK_POS + 2
+                if is_tr == 0 {
+                    fatal()
+                    return
+                }
+                if match_kw("NoK") { contract = 1 }
+                else {
+                    if match_kw("Exact") { contract = 2 }
+                    else {
+                        if match_kw("PreservesNoK") { contract = 3 }
+                        else {
+                            fatal()
+                            return
+                        }
+                    }
+                }
+            }
+            if ERR_KIND != 0 { return }
+            let mid = METH_USED
+            METH_NAME[mid as usize] = mn
+            METH_IN[mid as usize] = in_ty
+            METH_TRACKED[mid as usize] = is_tr
+            METH_OUT[mid as usize] = out_ty
+            METH_CONTRACT[mid as usize] = contract
+            METH_USED = mid + 1
+            mlen = mlen + 1
+            if !match_kind(13) { break }
+        }
+    }
+    PARSE_ALLOW_SELF = 0
+    expect_kind(11)
+    if ERR_KIND != 0 { return }
+    item_push(0, nm, moff, mlen, 0, 0, 0)
+}
+
+fn parse_item_impl() with Mut, Panic, Div {
+    let bname = parse_name()
+    expect_kw("for")
+    let head = parse_head()
+    expect_kind(10)
+    PARSE_TPOFF = 0
+    PARSE_TPLEN = 0
+    PARSE_ALLOW_SELF = 0
+    let imoff = IMETH_USED
+    var imlen: i64 = 0
+    if peek_kind(0) != 11 {
+        while true {
+            if IMETH_USED >= 1024 {
+                fatal()
+                return
+            }
+            let mn = parse_name()
+            expect_kind(16)
+            let body = parse_expr()
+            if ERR_KIND != 0 { return }
+            let iid = IMETH_USED
+            IMETH_NAME[iid as usize] = mn
+            IMETH_BODY[iid as usize] = body
+            IMETH_USED = iid + 1
+            imlen = imlen + 1
+            if !match_kind(13) { break }
+        }
+    }
+    expect_kind(11)
+    if ERR_KIND != 0 { return }
+    item_push(1, bname, head, imoff, imlen, 0, 0)
+}
+
+fn parse_item_fn() with Mut, Panic, Div {
+    let nm = parse_name()
+    expect_kind(4)
+    let tpoff = TPARAM_USED
+    var tplen: i64 = 0
+    while true {
+        if TPARAM_USED >= 512 {
+            fatal()
+            return
+        }
+        let tpn = parse_name()
+        let boff = TPBOUND_USED
+        var blen: i64 = 0
+        if match_kind(14) {
+            while true {
+                if TPBOUND_USED >= 1024 {
+                    fatal()
+                    return
+                }
+                let bn = parse_name()
+                if ERR_KIND != 0 { return }
+                TPBOUND_STR[TPBOUND_USED as usize] = bn
+                TPBOUND_USED = TPBOUND_USED + 1
+                blen = blen + 1
+                if !match_kind(17) { break }
+            }
+        }
+        let tid = TPARAM_USED
+        TPARAM_NAME[tid as usize] = tpn
+        TPARAM_BOFF[tid as usize] = boff
+        TPARAM_BLEN[tid as usize] = blen
+        TPARAM_USED = tid + 1
+        tplen = tplen + 1
+        if !match_kind(12) { break }
+    }
+    expect_kind(5)
+    expect_kind(6)
+    let pname = parse_name()
+    expect_kind(14)
+    PARSE_TPOFF = tpoff
+    PARSE_TPLEN = tplen
+    PARSE_ALLOW_SELF = 0
+    let pty = parse_ty()
+    expect_kind(7)
+    expect_kind(16)
+    let body = parse_expr()
+    PARSE_TPOFF = 0
+    PARSE_TPLEN = 0
+    if ERR_KIND != 0 { return }
+    item_push(2, nm, tpoff, tplen, pname, pty, body)
+}
+
+fn parse_file() -> i64 with Mut, Panic, Div {
+    while peek_kind(0) == 0 && !peek_is_kw(0, "run") {
+        if match_kw("bound") { parse_item_bound() }
+        else {
+            if match_kw("impl") { parse_item_impl() }
+            else {
+                if match_kw("fn") { parse_item_fn() }
+                else {
+                    fatal()
+                    return 0
+                }
+            }
+        }
+        if ERR_KIND != 0 { return 0 }
+    }
+    expect_kw("run")
+    PARSE_TPOFF = 0
+    PARSE_TPLEN = 0
+    PARSE_ALLOW_SELF = 0
+    let run_e = parse_expr()
+    if ERR_KIND != 0 { return 0 }
+    if peek_kind(0) != 21 {
+        fatal()
+        return 0
+    }
+    return run_e
+}
+
+// ---------- Type Checker ----------
+var ACTIVE_TPOFF: i64 = 0
+var ACTIVE_TPLEN: i64 = 0
+var ENV_NAME: [i64; 2048] = [0; 2048]
+var ENV_TY: [i64; 2048] = [0; 2048]
+var ENV_LEN: i64 = 0
+
+var PRECISE_STR: i64 = 0
+var X_STR: i64 = 0
+
+fn find_bound(nm: i64) -> i64 with Panic {
+    var i: i64 = 0
+    while i < BOUND_USED {
+        if str_eq(BOUND_NAME[i as usize], nm) { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+fn find_fn(nm: i64) -> i64 with Panic {
+    var i: i64 = 0
+    while i < FN_USED {
+        if str_eq(FN_NAME[i as usize], nm) { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+fn find_bound_method(bid: i64, mname: i64) -> i64 with Panic {
+    let off = BOUND_MOFF[bid as usize]
+    let len_m = BOUND_MLEN[bid as usize]
+    var i: i64 = 0
+    while i < len_m {
+        if str_eq(METH_NAME[(off + i) as usize], mname) { return off + i }
+        i = i + 1
+    }
+    return -1
+}
+
+fn tparam_has_bound(idx: i64, bname: i64) -> bool with Panic {
+    if idx < 0 || idx >= ACTIVE_TPLEN { return false }
+    let tid = ACTIVE_TPOFF + idx
+    let boff = TPARAM_BOFF[tid as usize]
+    let blen = TPARAM_BLEN[tid as usize]
+    var i: i64 = 0
+    while i < blen {
+        if str_eq(TPBOUND_STR[(boff + i) as usize], bname) { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn has_impl_matching(bname: i64, ty: i64) -> bool with Panic {
+    var i: i64 = 0
+    while i < IMPL_USED {
+        if str_eq(IMPL_BOUND[i as usize], bname) && head_matches_ty(IMPL_HEAD[i as usize], ty) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn has_exact_knowledge_impl(bname: i64) -> bool with Panic {
+    var i: i64 = 0
+    while i < IMPL_USED {
+        if str_eq(IMPL_BOUND[i as usize], bname) && HEAD_KIND[IMPL_HEAD[i as usize] as usize] == 2 {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn satisfies_precise(ty: i64) -> bool with Panic {
+    let k = TY_KIND[ty as usize]
+    if k == 4 { return tparam_has_bound(TY_A[ty as usize], PRECISE_STR) }
+    if k == 0 || k == 1 { return true }
+    if k == 2 { return set_is_empty(TY_B[ty as usize]) }
+    return false
+}
+
+fn check_evidence(bname: i64, ty: i64) -> bool with Panic {
+    if str_eq(bname, PRECISE_STR) { return satisfies_precise(ty) }
+    let k = TY_KIND[ty as usize]
+    if k == 4 { return tparam_has_bound(TY_A[ty as usize], bname) }
+    if k == 5 { return false }
+    return has_impl_matching(bname, ty)
+}
+
+fn preserves_nok_ok(ty: i64) -> bool with Panic {
+    let k = TY_KIND[ty as usize]
+    if k == 0 || k == 1 { return true }
+    if k == 2 { return set_is_empty(TY_B[ty as usize]) }
+    if k == 4 { return tparam_has_bound(TY_A[ty as usize], PRECISE_STR) }
+    if k == 3 {
+        return preserves_nok_ok(TY_A[ty as usize]) && preserves_nok_ok(TY_B[ty as usize])
+    }
+    return false
+}
+
+fn contract_result(c: i64, actual_in: i64) -> i64 with Mut, Panic {
+    if c == 1 { return ty_nok_know() }
+    if c == 2 { return ty_exact_know() }
+    if c == 3 {
+        if preserves_nok_ok(actual_in) { return ty_nok_know() }
+        return ty_top_know()
+    }
+    return ty_top_know()
+}
+
+fn match_knowledge_input(sig_in: i64, actual: i64) -> bool with Mut, Panic {
+    let sk = TY_KIND[sig_in as usize]
+    if sk == 6 { return TY_KIND[actual as usize] == 2 }
+    if sk == 3 {
+        if TY_KIND[actual as usize] != 3 { return false }
+        return match_knowledge_input(TY_A[sig_in as usize], TY_A[actual as usize]) &&
+               match_knowledge_input(TY_B[sig_in as usize], TY_B[actual as usize])
+    }
+    return ty_eq(sig_in, actual)
+}
+
+fn check_self_refined(h: i64, res: i64) -> bool with Panic {
+    let hk = HEAD_KIND[h as usize]
+    let rk = TY_KIND[res as usize]
+    if hk == 0 { return rk == 0 }
+    if hk == 1 { return rk == 1 && str_eq(HEAD_A[h as usize], TY_A[res as usize]) }
+    if hk == 2 { return rk == 2 }
+    if hk == 3 {
+        if rk != 3 { return false }
+        return check_self_refined(HEAD_A[h as usize], TY_A[res as usize]) &&
+               check_self_refined(HEAD_B[h as usize], TY_B[res as usize])
+    }
+    return false
+}
+
+fn check_ordinary_refined(decl_t: i64, res: i64, h: i64) -> bool with Mut, Panic {
+    let dk = TY_KIND[decl_t as usize]
+    if dk == 6 { return check_self_refined(h, res) }
+    if dk == 3 {
+        if TY_KIND[res as usize] != 3 { return false }
+        return check_ordinary_refined(TY_A[decl_t as usize], TY_A[res as usize], h) &&
+               check_ordinary_refined(TY_B[decl_t as usize], TY_B[res as usize], h)
+    }
+    return ty_eq(decl_t, res)
+}
+
+fn add_types(t1: i64, t2: i64) -> i64 with Mut, Panic {
+    let k1 = TY_KIND[t1 as usize]
+    let k2 = TY_KIND[t2 as usize]
+    if k1 == 0 && k2 == 0 { return ty_num() }
+    if k1 == 0 && k2 == 2 { return t2 }
+    if k1 == 2 && k2 == 0 { return t1 }
+    if k1 == 2 && k2 == 2 {
+        let na = set_join(TY_A[t1 as usize], TY_A[t2 as usize])
+        let nk = set_join(TY_B[t1 as usize], TY_B[t2 as usize])
+        let nf = frm_concat(TY_C[t1 as usize], TY_C[t2 as usize])
+        if ERR_KIND != 0 { return 0 }
+        return ty_know(na, nk, nf)
+    }
+    refuse(315)
+    return 0
+}
+
+fn env_push(nm: i64, ty: i64) with Mut, Panic {
+    if ENV_LEN >= 2048 {
+        fatal()
+        return
+    }
+    ENV_NAME[ENV_LEN as usize] = nm
+    ENV_TY[ENV_LEN as usize] = ty
+    ENV_LEN = ENV_LEN + 1
+}
+
+fn env_lookup(nm: i64) -> i64 with Mut, Panic {
+    var i = ENV_LEN - 1
+    while i >= 0 {
+        if str_eq(ENV_NAME[i as usize], nm) { return ENV_TY[i as usize] }
+        i = i - 1
+    }
+    refuse(315)
+    return 0
+}
+
+fn check_mul_types(node_big: i64, t1: i64, t2: i64, poff: i64, plen: i64, psym: i64) -> i64 with Mut, Panic {
+    let k1 = TY_KIND[t1 as usize]
+    let k2 = TY_KIND[t2 as usize]
+    if k1 == 0 && k2 == 0 { return ty_num() }
+    if k1 == 0 && k2 == 2 {
+        var f = frm_new_none()
+        if frm_is_known_empty(TY_C[t2 as usize]) { f = frm_new_empty() }
+        return ty_know(TY_A[t2 as usize], TY_B[t2 as usize], f)
+    }
+    if k1 == 2 && k2 == 0 {
+        var f = frm_new_none()
+        if frm_is_known_empty(TY_C[t1 as usize]) { f = frm_new_empty() }
+        return ty_know(TY_A[t1 as usize], TY_B[t1 as usize], f)
+    }
+    if k1 == 2 && k2 == 2 {
+        let a1 = TY_A[t1 as usize]
+        let kk1 = TY_B[t1 as usize]
+        let f1 = TY_C[t1 as usize]
+        let a2 = TY_A[t2 as usize]
+        let kk2 = TY_B[t2 as usize]
+        let f2 = TY_C[t2 as usize]
+        if set_is_empty(a1) && set_is_empty(kk1) && set_is_empty(a2) && set_is_empty(kk2) {
+            return ty_exact_know()
+        }
+        let cp = path_push_copy(poff, plen, 0, 0)
+        let fr = src_new(3, node_big, 0, 0, cp, plen, psym)
+        let na = set_with_src(set_join(a1, a2), fr)
+        var nk: i64 = 0
+        if set_is_empty(kk1) && set_is_empty(kk2) {
+            nk = set_new_empty()
+        } else {
+            nk = set_with_src(set_join(kk1, kk2), fr)
+        }
+        var nf: i64 = 0
+        if frm_is_known_empty(f1) && frm_is_known_empty(f2) {
+            nf = frm_new_empty()
+        } else {
+            nf = frm_new_none()
+        }
+        if ERR_KIND != 0 { return 0 }
+        return ty_know(na, nk, nf)
+    }
+    refuse(315)
+    return 0
+}
+
+fn check_require(t: i64) -> i64 with Mut, Panic {
+    let k = TY_KIND[t as usize]
+    if k == 0 || k == 1 { return ty_num() }
+    if k == 4 {
+        if tparam_has_bound(TY_A[t as usize], PRECISE_STR) { return ty_num() }
+        refuse(314)
+        return 0
+    }
+    if k == 5 {
+        refuse(314)
+        return 0
+    }
+    if k == 2 {
+        if set_is_empty(TY_B[t as usize]) { return ty_num() }
+        let f = TY_C[t as usize]
+        if FRM_KNOWN[f as usize] == 1 && !frm_is_live(f) {
+            if ERR_KIND != 0 { return 0 }
+            return ty_num()
+        }
+        if ERR_KIND != 0 { return 0 }
+        refuse(314)
+        return 0
+    }
+    refuse(315)
+    return 0
+}
+
+fn check_require_exact(t: i64) -> i64 with Mut, Panic {
+    let k = TY_KIND[t as usize]
+    if k == 0 { return ty_num() }
+    if k == 1 {
+        refuse(352)
+        return 0
+    }
+    if k == 4 || k == 5 {
+        refuse(230)
+        return 0
+    }
+    if k == 2 {
+        if set_is_empty(TY_A[t as usize]) && set_is_empty(TY_B[t as usize]) {
+            return ty_num()
+        }
+        refuse(230)
+        return 0
+    }
+    refuse(315)
+    return 0
+}
+
+fn check_expr(eid: i64, poff: i64, plen: i64, psym: i64) -> i64 with Mut, Panic, Div {
+    if ERR_KIND != 0 { return 0 }
+    let ek = EXPR_KIND[eid as usize]
+    let ea = EXPR_A[eid as usize]
+    let eb = EXPR_B[eid as usize]
+    let ec = EXPR_C[eid as usize]
+    let ed = EXPR_D[eid as usize]
+    let ee = EXPR_E[eid as usize]
+    let ef = EXPR_F[eid as usize]
+    if ek == 0 { return ty_num() }
+    if ek == 1 { return env_lookup(ea) }
+    if ek == 2 {
+        if big_cmp(eb, ec) > 0 {
+            refuse(314)
+            return 0
+        }
+        var s: i64 = 0
+        if ed == 0 { s = src_new(0, ea, 0, 0, 0, 0, 0) }
+        if ed == 1 { s = src_new(1, ea, ee, ef, 0, 0, 0) }
+        if ed == 2 { s = src_new(2, ea, ee, 0, 0, 0, 0) }
+        let f = frm_new_singleton(s, big_from_small(1))
+        return ty_know(set_new_empty(), set_new_singleton(s), f)
+    }
+    if ek == 3 {
+        let s = src_new(0, ea, 0, 0, 0, 0, 0)
+        return ty_know(set_new_singleton(s), set_new_empty(), frm_new_empty())
+    }
+    if ek == 4 {
+        let it = check_expr(eb, poff, plen, psym)
+        if ERR_KIND != 0 { return 0 }
+        env_push(ea, it)
+        let bt = check_expr(ec, poff, plen, psym)
+        if ENV_LEN > 0 { ENV_LEN = ENV_LEN - 1 }
+        return bt
+    }
+    if ek == 5 {
+        let t1 = check_expr(eb, poff, plen, psym)
+        let t2 = check_expr(ec, poff, plen, psym)
+        if ERR_KIND != 0 { return 0 }
+        if ea == 2 { return ty_pair(t1, t2) }
+        if ea == 0 { return add_types(t1, t2) }
+        var rhs = t2
+        if TY_KIND[t2 as usize] == 2 {
+            let nf = frm_scale(big_from_small(-1), TY_C[t2 as usize])
+            if ERR_KIND != 0 { return 0 }
+            rhs = ty_know(TY_A[t2 as usize], TY_B[t2 as usize], nf)
+        } else {
+            if TY_KIND[t2 as usize] != 0 {
+                refuse(315)
+                return 0
+            }
+        }
+        return add_types(t1, rhs)
+    }
+    if ek == 6 {
+        let t = check_expr(eb, poff, plen, psym)
+        if ERR_KIND != 0 { return 0 }
+        if TY_KIND[t as usize] == 0 { return t }
+        if TY_KIND[t as usize] == 2 {
+            let nf = frm_scale(ea, TY_C[t as usize])
+            if ERR_KIND != 0 { return 0 }
+            return ty_know(TY_A[t as usize], TY_B[t as usize], nf)
+        }
+        refuse(315)
+        return 0
+    }
+    if ek == 7 {
+        let t1 = check_expr(eb, poff, plen, psym)
+        let t2 = check_expr(ec, poff, plen, psym)
+        if ERR_KIND != 0 { return 0 }
+        return check_mul_types(ea, t1, t2, poff, plen, psym)
+    }
+    if ek == 8 {
+        let t = check_expr(eb, poff, plen, psym)
+        if ERR_KIND != 0 { return 0 }
+        if ea == 0 {
+            if TY_KIND[t as usize] != 3 {
+                refuse(315)
+                return 0
+            }
+            return TY_A[t as usize]
+        }
+        if ea == 1 {
+            if TY_KIND[t as usize] != 3 {
+                refuse(315)
+                return 0
+            }
+            return TY_B[t as usize]
+        }
+        if ea == 2 { return check_require(t) }
+        if ea == 3 { return check_require_exact(t) }
+        return ty_top_know()
+    }
+    if ek == 9 {
+        let fid = find_fn(ea)
+        if fid < 0 {
+            refuse(315)
+            return 0
+        }
+        let tplen = FN_TPLEN[fid as usize]
+        if ed != tplen {
+            refuse(315)
+            return 0
+        }
+        let tpoff = FN_TPOFF[fid as usize]
+        var i: i64 = 0
+        while i < tplen {
+            let tid = tpoff + i
+            let boff = TPARAM_BOFF[tid as usize]
+            let blen = TPARAM_BLEN[tid as usize]
+            let targ = TARGS_DATA[(ec + i) as usize]
+            var j: i64 = 0
+            while j < blen {
+                if !check_evidence(TPBOUND_STR[(boff + j) as usize], targ) {
+                    refuse(315)
+                    return 0
+                }
+                j = j + 1
+            }
+            i = i + 1
+        }
+        let arg_ty = check_expr(ee, poff, plen, psym)
+        if ERR_KIND != 0 { return 0 }
+        let exp_param = ty_subst_and_path(FN_PARAM_TY[fid as usize], ec, 0, 0, 0, 0)
+        if ERR_KIND != 0 { return 0 }
+        if !ty_eq(arg_ty, exp_param) {
+            refuse(315)
+            return 0
+        }
+        let cpoff = path_prepend_site(eb, poff, plen)
+        if ERR_KIND != 0 { return 0 }
+        return ty_subst_and_path(FN_RET_TY[fid as usize], ec, 1, cpoff, plen + 1, psym)
+    }
+    if ek == 10 {
+        let bid = find_bound(ea)
+        if bid < 0 {
+            refuse(315)
+            return 0
+        }
+        let mid = find_bound_method(bid, eb)
+        if mid < 0 {
+            refuse(315)
+            return 0
+        }
+        if ec == 1 {
+            if !has_exact_knowledge_impl(ea) {
+                refuse(315)
+                return 0
+            }
+            let arg_ty = check_expr(ee, poff, plen, psym)
+            if ERR_KIND != 0 { return 0 }
+            if !match_knowledge_input(METH_IN[mid as usize], arg_ty) {
+                refuse(315)
+                return 0
+            }
+            if METH_TRACKED[mid as usize] == 1 {
+                return contract_result(METH_CONTRACT[mid as usize], arg_ty)
+            }
+            return ty_seal(ty_subst_self(METH_OUT[mid as usize], ty_top_know()))
+        }
+        if !check_evidence(ea, ed) {
+            refuse(315)
+            return 0
+        }
+        let arg_ty = check_expr(ee, poff, plen, psym)
+        if ERR_KIND != 0 { return 0 }
+        let exp_in = ty_subst_self(METH_IN[mid as usize], ed)
+        if !ty_eq(arg_ty, exp_in) {
+            refuse(315)
+            return 0
+        }
+        if METH_TRACKED[mid as usize] == 1 {
+            return contract_result(METH_CONTRACT[mid as usize], arg_ty)
+        }
+        return ty_seal(ty_subst_self(METH_OUT[mid as usize], ed))
+    }
+    if ek == 11 {
+        let t = check_expr(ea, poff, plen, psym)
+        if ERR_KIND != 0 { return 0 }
+        let tk = TY_KIND[t as usize]
+        if tk != 0 && tk != 1 && tk != 2 {
+            refuse(315)
+            return 0
+        }
+        if eb == 0 || STR_LEN[ec as usize] == 0 {
+            refuse(351)
+            return 0
+        }
+        return ty_discard(ec)
+    }
+    if ek == 12 {
+        let t = check_expr(ea, poff, plen, psym)
+        if ERR_KIND != 0 { return 0 }
+        let tk = TY_KIND[t as usize]
+        if tk != 0 && tk != 1 && tk != 2 {
+            refuse(315)
+            return 0
+        }
+        if eb == 1 {
+            if str_eq_lit(ec, "declared") { return t }
+            refuse(353)
+            return 0
+        }
+        if tk == 2 {
+            if set_is_known_nonempty(TY_A[t as usize]) || set_is_known_nonempty(TY_B[t as usize]) {
+                refuse(350)
+                return 0
+            }
+        }
+        return t
+    }
+    if ek == 13 {
+        let t1 = check_expr(ea, poff, plen, psym)
+        let t2 = check_expr(eb, poff, plen, psym)
+        if ERR_KIND != 0 { return 0 }
+        if TY_KIND[t1 as usize] != 2 || TY_KIND[t2 as usize] != 2 {
+            refuse(230)
+            return 0
+        }
+        if !set_disjoint(TY_A[t1 as usize], TY_A[t2 as usize]) {
+            refuse(230)
+            return 0
+        }
+        return add_types(t1, t2)
+    }
+    if ek == 14 {
+        let t1 = check_expr(ea, poff, plen, psym)
+        let t2 = check_expr(eb, poff, plen, psym)
+        if ERR_KIND != 0 { return 0 }
+        if TY_KIND[t1 as usize] == 2 && TY_KIND[t2 as usize] == 0 {
+            refuse(313)
+            return 0
+        }
+        refuse(315)
+        return 0
+    }
+    refuse(315)
+    return 0
+}
+
+fn check_item_bound(idx: i64) with Mut, Panic {
+    let nm = ITEM_A[idx as usize]
+    let moff = ITEM_B[idx as usize]
+    let mlen = ITEM_C[idx as usize]
+    if str_eq(nm, PRECISE_STR) || find_bound(nm) >= 0 || mlen == 0 {
+        refuse(315)
+        return
+    }
+    var i: i64 = 0
+    while i < mlen {
+        var j = i + 1
+        while j < mlen {
+            if str_eq(METH_NAME[(moff + i) as usize], METH_NAME[(moff + j) as usize]) {
+                refuse(315)
+                return
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    if BOUND_USED >= 256 {
+        fatal()
+        return
+    }
+    let bid = BOUND_USED
+    BOUND_NAME[bid as usize] = nm
+    BOUND_MOFF[bid as usize] = moff
+    BOUND_MLEN[bid as usize] = mlen
+    BOUND_USED = bid + 1
+}
+
+fn check_item_impl(idx: i64) with Mut, Panic, Div {
+    let bname = ITEM_A[idx as usize]
+    let head = ITEM_B[idx as usize]
+    let imoff = ITEM_C[idx as usize]
+    let imlen = ITEM_D[idx as usize]
+    if str_eq(bname, PRECISE_STR) {
+        refuse(315)
+        return
+    }
+    let bid = find_bound(bname)
+    if bid < 0 {
+        refuse(315)
+        return
+    }
+    if head_has_bad_k(head) {
+        refuse(315)
+        return
+    }
+    var p: i64 = 0
+    while p < IMPL_USED {
+        if str_eq(IMPL_BOUND[p as usize], bname) && head_eq(IMPL_HEAD[p as usize], head) {
+            refuse(315)
+            return
+        }
+        p = p + 1
+    }
+    let mlen = BOUND_MLEN[bid as usize]
+    if imlen != mlen {
+        refuse(315)
+        return
+    }
+    var i: i64 = 0
+    while i < imlen {
+        let mn = IMETH_NAME[(imoff + i) as usize]
+        if find_bound_method(bid, mn) < 0 {
+            refuse(315)
+            return
+        }
+        var j = i + 1
+        while j < imlen {
+            if str_eq(mn, IMETH_NAME[(imoff + j) as usize]) {
+                refuse(315)
+                return
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    let has_k = head_has_knowledge(head)
+    let rep_top = head_to_rep(head, 1)
+    var rep_nok: i64 = 0
+    if has_k { rep_nok = head_to_rep(head, 0) }
+    ACTIVE_TPOFF = 0
+    ACTIVE_TPLEN = 0
+    i = 0
+    while i < imlen {
+        let mid = find_bound_method(bid, IMETH_NAME[(imoff + i) as usize])
+        let body = IMETH_BODY[(imoff + i) as usize]
+        let in_top = ty_subst_self(METH_IN[mid as usize], rep_top)
+        ENV_LEN = 0
+        env_push(X_STR, in_top)
+        let res_top = check_expr(body, 0, 0, 1)
+        if ERR_KIND != 0 { return }
+        if METH_TRACKED[mid as usize] == 1 {
+            if TY_KIND[res_top as usize] != 2 {
+                refuse(315)
+                return
+            }
+            let ct = METH_CONTRACT[mid as usize]
+            if ct == 1 && !set_is_empty(TY_B[res_top as usize]) {
+                refuse(315)
+                return
+            }
+            if ct == 2 && (!set_is_empty(TY_A[res_top as usize]) || !set_is_empty(TY_B[res_top as usize])) {
+                refuse(315)
+                return
+            }
+            if ct == 3 {
+                if !has_k {
+                    if preserves_nok_ok(in_top) && !set_is_empty(TY_B[res_top as usize]) {
+                        refuse(315)
+                        return
+                    }
+                } else {
+                    let in_nok = ty_subst_self(METH_IN[mid as usize], rep_nok)
+                    ENV_LEN = 0
+                    env_push(X_STR, in_nok)
+                    let res_nok = check_expr(body, 0, 0, 1)
+                    if ERR_KIND == 2 { return }
+                    if ERR_KIND == 1 {
+                        ERR_CODE = 315
+                        return
+                    }
+                    if TY_KIND[res_nok as usize] != 2 {
+                        refuse(315)
+                        return
+                    }
+                    if preserves_nok_ok(in_nok) && !set_is_empty(TY_B[res_nok as usize]) {
+                        refuse(315)
+                        return
+                    }
+                }
+            }
+        } else {
+            if !has_k {
+                let exp_out = ty_subst_self(METH_OUT[mid as usize], rep_top)
+                if !ty_eq(res_top, exp_out) {
+                    refuse(315)
+                    return
+                }
+            } else {
+                if !check_ordinary_refined(METH_OUT[mid as usize], res_top, head) {
+                    refuse(315)
+                    return
+                }
+            }
+        }
+        i = i + 1
+    }
+    if IMPL_USED >= 512 {
+        fatal()
+        return
+    }
+    IMPL_BOUND[IMPL_USED as usize] = bname
+    IMPL_HEAD[IMPL_USED as usize] = head
+    IMPL_USED = IMPL_USED + 1
+}
+
+fn check_item_fn(idx: i64) with Mut, Panic, Div {
+    let nm = ITEM_A[idx as usize]
+    let tpoff = ITEM_B[idx as usize]
+    let tplen = ITEM_C[idx as usize]
+    let pname = ITEM_D[idx as usize]
+    let pty = ITEM_E[idx as usize]
+    let body = ITEM_F[idx as usize]
+    if find_fn(nm) >= 0 {
+        refuse(315)
+        return
+    }
+    var i: i64 = 0
+    while i < tplen {
+        let tid = tpoff + i
+        let tpn = TPARAM_NAME[tid as usize]
+        var k = i + 1
+        while k < tplen {
+            if str_eq(tpn, TPARAM_NAME[(tpoff + k) as usize]) {
+                refuse(315)
+                return
+            }
+            k = k + 1
+        }
+        let boff = TPARAM_BOFF[tid as usize]
+        let blen = TPARAM_BLEN[tid as usize]
+        var j: i64 = 0
+        while j < blen {
+            if find_bound(TPBOUND_STR[(boff + j) as usize]) < 0 {
+                refuse(315)
+                return
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    ACTIVE_TPOFF = tpoff
+    ACTIVE_TPLEN = tplen
+    ENV_LEN = 0
+    env_push(pname, pty)
+    let ret = check_expr(body, 0, 0, 1)
+    if ERR_KIND != 0 { return }
+    if FN_USED >= 256 {
+        fatal()
+        return
+    }
+    let fid = FN_USED
+    FN_NAME[fid as usize] = nm
+    FN_TPOFF[fid as usize] = tpoff
+    FN_TPLEN[fid as usize] = tplen
+    FN_PARAM[fid as usize] = pname
+    FN_PARAM_TY[fid as usize] = pty
+    FN_RET_TY[fid as usize] = ret
+    FN_USED = fid + 1
+}
+
+fn main() -> i32 with IO, Mut, Panic, Div {
+    if arg_count() != 1 { return 2 }
+    let path = get_arg(0)
+    let sz = file_size(path)
+    if sz <= 0 || sz > 1048576 { return 2 }
+    SRC_TEXT = read_file(path)
+    SRC_TEXT_LEN = str_len(SRC_TEXT)
+    if SRC_TEXT_LEN != sz { return 2 }
+
+    tokenize_all()
+    if ERR_KIND != 0 { return 2 }
+
+    let run_e = parse_file()
+    if ERR_KIND != 0 { return 2 }
+
+    PRECISE_STR = str_intern_lit("Precise")
+    X_STR = str_intern_lit("x")
+    // Predeclare built-in structural bound Precise (id 0, 0 methods)
+    BOUND_NAME[0] = PRECISE_STR
+    BOUND_MOFF[0] = 0
+    BOUND_MLEN[0] = 0
+    BOUND_USED = 1
+
+    check_knight_consistency()
+    if ERR_KIND == 2 { return 2 }
+    if ERR_KIND == 0 {
+        var i: i64 = 0
+        while i < ITEM_USED {
+            let ik = ITEM_KIND[i as usize]
+            if ik == 0 { check_item_bound(i) }
+            if ik == 1 { check_item_impl(i) }
+            if ik == 2 { check_item_fn(i) }
+            if ERR_KIND != 0 { break }
+            i = i + 1
+        }
+    }
+    var res_ty: i64 = 0
+    if ERR_KIND == 0 {
+        ACTIVE_TPOFF = 0
+        ACTIVE_TPLEN = 0
+        ENV_LEN = 0
+        res_ty = check_expr(run_e, 0, 0, 0)
+    }
+    if ERR_KIND == 2 { return 2 }
+    if ERR_KIND == 1 {
+        print("refused E")
+        print_int(ERR_CODE)
+        print("\n")
+        return 0
+    }
+    print("typed ")
+    ty_print(res_ty)
+    print("\n")
+    return 0
+}
