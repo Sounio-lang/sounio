@@ -25273,6 +25273,9 @@ impl Lowerer {
                                             None => {
                                                 if (*list).head.kind == StmtKind::StmtExpr {
                                                     tail_k = self.opt_expr_option_payload_kind_ref(&(*list).head.expr)
+                                                    if tail_k == 0 {
+                                                        tail_k = self.block_tail_result_payload_from_lets(&(*blk), &(*list).head.expr)
+                                                    }
                                                 }
                                                 break
                                             }
@@ -25285,6 +25288,21 @@ impl Lowerer {
                         }
                         None => {}
                     }
+                }
+                if (*e).kind == ExprKind::ExprMatch {
+                    var acc_mk: i64 = 0
+                    var arms_cur = &(*e).arms
+                    while true {
+                        match *arms_cur {
+                            Some(al) => {
+                                let ak = self.opt_expr_option_payload_kind_ref(&(*al).head.body)
+                                acc_mk = lower_combine_result_payload_kinds(acc_mk, ak)
+                                arms_cur = &(*al).tail
+                            }
+                            None => break,
+                        }
+                    }
+                    if acc_mk > 0 { return acc_mk }
                 }
                 if (*e).kind == ExprKind::ExprIf {
                     var then_k: i64 = 0
@@ -25299,6 +25317,9 @@ impl Lowerer {
                                             None => {
                                                 if (*list).head.kind == StmtKind::StmtExpr {
                                                     then_k = self.opt_expr_option_payload_kind_ref(&(*list).head.expr)
+                                                    if then_k == 0 {
+                                                        then_k = self.block_tail_result_payload_from_lets(&(*blk), &(*list).head.expr)
+                                                    }
                                                 }
                                                 break
                                             }
@@ -25328,6 +25349,7 @@ impl Lowerer {
                             if res_ctor_k > 0 {
                                 let is_user_shadow = if (*callee_pe).kind == ExprKind::ExprPath {
                                     lower_pe_slot_for_path((*callee_pe).path) >= 0
+                                        || lowerer_lookup_fn_id_by_name_ref(&self, self.expr_to_callee_name_ref(&(*callee_pe))) >= 0
                                 } else {
                                     lowerer_lookup_fn_id_by_name_ref(&self, (*callee_pe).name) >= 0
                                 }
@@ -51989,6 +52011,7 @@ impl Lowerer {
             Some(c) => {
                 if (*c).kind == ExprKind::ExprPath {
                     lower_pe_slot_for_path((*c).path) >= 0
+                        || lowerer_lookup_fn_id_by_name_ref(&lo, lo.expr_to_callee_name_ref(&(*c))) >= 0
                 } else {
                     lowerer_lookup_fn_id_by_name_ref(&lo, callee_short) >= 0
                 }
@@ -52021,22 +52044,15 @@ impl Lowerer {
                 }
                 None => {}
             }
-            // Refuse known non-1-word payload expressions.
+            // Refuse known non-1-word payload expressions (tuples, arrays, wide floats).
+            // Preserve 1-word struct handles used by linear Result<Struct, E> cells.
             match e.args {
                 Some(args0) => {
                     let a0 = &(*args0).head
                     let is_bad_kind = (*a0).kind == ExprKind::ExprTupleLit
-                        || (*a0).kind == ExprKind::ExprStructLit
                         || (*a0).kind == ExprKind::ExprArrayLit
                         || lo.expr_result_is_wide_float_ref(a0)
-                    let local_st = if (*a0).kind == ExprKind::ExprIdent {
-                        lo.lookup_local_struct_type((*a0).name)
-                    } else {
-                        ir_empty_name()
-                    }
-                    let is_struct_local = local_st.len > 0
-                        && lower_struct_layout_index_of(&(*lo.struct_layouts), local_st) >= 0
-                    if is_bad_kind || is_struct_local {
+                    if is_bad_kind {
                         return (lo.lower_pe_refused("Result payload must be a 1-word scalar (int/bool/f64/string)"), IR_INVALID_REG)
                     }
                 }
@@ -55221,6 +55237,72 @@ impl Lowerer {
         false
     }
 
+    fn match_has_result_tag(self, arms: &Option<Box<MatchArmList>>) -> bool with Mut, Panic, Div {
+        var current = arms
+        while true {
+            match *current {
+                Some(list) => {
+                    if (*list).head.pattern.kind == PatternKind::PatEnum && (
+                        (*list).head.pattern.path.seg_count == 1
+                        || ((*list).head.pattern.path.seg_count == 2 && ir_name_eq_lit(ir_path_first_name((*list).head.pattern.path), "Result"))
+                    ) {
+                        let tag = ir_path_last_name((*list).head.pattern.path)
+                        if ir_name_eq_lit(tag, "Ok") || ir_name_eq_lit(tag, "Err") { return true }
+                    }
+                    current = &(*list).tail
+                }
+                None => return false,
+            }
+        }
+        false
+    }
+
+    fn block_tail_result_payload_from_lets(self, blk: &Block, tail_opt: &Option<Box<Expr>>) -> i64 with Mut, Panic, Div, Alloc {
+        match *tail_opt {
+            Some(te) => {
+                if (*te).kind != ExprKind::ExprCall { return 0 }
+                let ck = match (*te).left {
+                    Some(cp) => lower_result_ctor_kind_from_callee(&(*cp)),
+                    None => 0,
+                }
+                if ck <= 0 { return 0 }
+                match (*te).args {
+                    Some(args) => {
+                        if (*args).head.kind != ExprKind::ExprIdent { return 0 }
+                        let want = (*args).head.name
+                        var sk: i64 = 0
+                        var sl = (*blk).stmts
+                        while true {
+                            match sl {
+                                Some(node) => {
+                                    if (*node).head.kind == StmtKind::StmtLet && ir_name_eq((*node).head.name, want) {
+                                        match (*node).head.expr {
+                                            Some(init_e) => {
+                                                let k = self.expr_result_scalar_kind_ref(&(*init_e))
+                                                if k > 0 { sk = k }
+                                                else if (*init_e).kind == ExprKind::ExprBoolTrue || (*init_e).kind == ExprKind::ExprBoolFalse { sk = 1 }
+                                            }
+                                            None => {}
+                                        }
+                                    }
+                                    sl = (*node).tail
+                                }
+                                None => break,
+                            }
+                        }
+                        if sk > 0 {
+                            if ck == 1 { return 65536 + sk }
+                            return 65536 + 8 * sk
+                        }
+                        0
+                    }
+                    None => 0,
+                }
+            }
+            None => 0,
+        }
+    }
+
     fn lower_match_expr_ref(self, e: &Expr) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
         // Infer the payload layout from the local underneath an explicit
         // borrow. Its address remains available to whole-subject bindings.
@@ -55229,7 +55311,12 @@ impl Lowerer {
                 if (*se).kind == ExprKind::ExprUnary && ((*se).un_op == UnaryOp::OpRef || (*se).un_op == UnaryOp::OpRefMut) {
                     match (*se).left {
                         Some(slot_expr) => {
-                            if (*slot_expr).kind == ExprKind::ExprIdent && (ir_name_eq_lit(self.lookup_local_struct_type((*slot_expr).name), "Option") || self.match_has_option_tag(&(*e).arms)) {
+                            if (*slot_expr).kind == ExprKind::ExprIdent && (
+                                ir_name_eq_lit(self.lookup_local_struct_type((*slot_expr).name), "Option")
+                                || self.match_has_option_tag(&(*e).arms)
+                                || ir_name_eq_lit(self.lookup_local_struct_type((*slot_expr).name), "Result")
+                                || self.match_has_result_tag(&(*e).arms)
+                            ) {
                                 return self.lower_match_subject_ref(e, &(*se).left, true)
                             }
                         }
