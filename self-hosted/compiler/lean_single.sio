@@ -2606,6 +2606,19 @@ fn type_hash_unit_dim(h: i64) -> i64 with Panic, Mut, Div {
     return unit_lookup_dim(h)
 }
 
+fn apply_float_literal_unit(flit_uh: i64) with Mut, Panic, Div {
+    if flit_uh != 0 { EXPR_UNIT = flit_uh; EXPR_UNIT_DIM = unit_lookup_dim(flit_uh) }
+    else if TK[EP as usize] == 23 && TE[(EP - 1) as usize] == TS[EP as usize]
+        && TK[(EP + 1) as usize] == 3 && TK[(EP + 2) as usize] == 24 {
+        let u = gl_name_hash(TS[(EP + 1) as usize], TE[(EP + 1) as usize])
+        if unit_is_registered_h(u) {
+            EXPR_UNIT = u
+            EXPR_UNIT_DIM = unit_lookup_dim(u)
+            EP = EP + 3
+        }
+    }
+}
+
 fn unit_call_arg_mismatch(param_hash: i64, expr_unit: i64, expr_dim: i64) -> bool with Panic, Mut, Div {
     let param_dim = type_hash_unit_dim(param_hash)
     // KL-13: a bare / dimensionless parameter must refuse a dimensionful
@@ -12466,6 +12479,31 @@ fn var_find_ty_hash(ns: i64, ne: i64) -> i64 with Panic, Mut {
 }
 
 // Release call-site borrows recorded during a call's argument list
+fn emit_implicit_shared_arg(arg_begin: i64, a64: bool) with IO, Mut, Panic, Div {
+    // An implicit shared loan of a scalar needs its stack address.
+    // Never enqueue a failed acquisition for release.
+    if SCAN_TY == 10 && ref_hash_mut(SCAN_TY_HASH) == 0 && (EXPR_TY == 1 || EXPR_TY == 4)
+        && ref_hash_inner_ty(SCAN_TY_HASH) == EXPR_TY && ref_hash_inner_hash(SCAN_TY_HASH) == EXPR_TY_HASH
+        && EP == arg_begin + 1 && TK[arg_begin as usize] == 3 {
+        let vs = TS[arg_begin as usize]
+        let ve = TE[arg_begin as usize]
+        let vi = var_find_idx(vs, ve)
+        if vi >= 0 && VAR_MOVED[vi as usize] == 0 {
+            if VAR_BORROW_EXCL[vi as usize] > 0 || pb_var_conflict(vi, 0) {
+                tc_linear_violation(arg_begin, "cannot borrow as shared because it is also borrowed as mutable")
+            } else if CALL_ARG_BORROW_N < 4096 {
+                VAR_BORROW_COUNT[vi as usize] = VAR_BORROW_COUNT[vi as usize] + 1
+                CALL_ARG_BORROW_VI[CALL_ARG_BORROW_N as usize] = vi
+                CALL_ARG_BORROW_EXCL[CALL_ARG_BORROW_N as usize] = 0
+                CALL_ARG_BORROW_N = CALL_ARG_BORROW_N + 1
+                let slot = var_find(vs, ve)
+                if a64 { emit_lea_var_a64(slot) } else { emit_lea_var(slot) }
+            } else { tc_error_hard(arg_begin, "too many call argument borrows") }
+            EXPR_TY = 10; EXPR_TY_HASH = SCAN_TY_HASH
+        }
+    }
+}
+
 // Release borrows recorded from index `from_n` to current CALL_ARG_BORROW_N,
 // then restore CALL_ARG_BORROW_N to from_n.  Supports nested calls correctly:
 // each call saves its own base and only releases the borrows it added.
@@ -23186,16 +23224,7 @@ fn compile_primary() with IO, Mut, Panic, Div {
         LAST_LITERAL_F64_FRAC = fl_frac
         LAST_LITERAL_F64_DENOM = fl_denom
         if LAST_LITERAL_F64_DENOM == 0 { LAST_LITERAL_F64_DENOM = 1 }
-        if flit_uh != 0 { EXPR_UNIT = flit_uh; EXPR_UNIT_DIM = unit_lookup_dim(flit_uh) }
-        else if TK[EP as usize] == 23 && TE[(EP - 1) as usize] == TS[EP as usize]
-            && TK[(EP + 1) as usize] == 3 && TK[(EP + 2) as usize] == 24 {
-            let u = gl_name_hash(TS[(EP + 1) as usize], TE[(EP + 1) as usize])
-            if unit_is_registered_h(u) {
-                EXPR_UNIT = u
-                EXPR_UNIT_DIM = unit_lookup_dim(u)
-                EP = EP + 3
-            }
-        }
+        apply_float_literal_unit(flit_uh)
         return
     }
     if k == 48 {
@@ -28129,27 +28158,7 @@ fn compile_primary() with IO, Mut, Panic, Div {
                     SCAN_TY = 0
                     SCAN_TY_HASH = 0
                 }
-                // An implicit shared loan of a scalar needs its stack address.
-                // Never enqueue a failed acquisition for release.
-                if SCAN_TY == 10 && ref_hash_mut(SCAN_TY_HASH) == 0 && (EXPR_TY == 1 || EXPR_TY == 4)
-                    && ref_hash_inner_ty(SCAN_TY_HASH) == EXPR_TY && ref_hash_inner_hash(SCAN_TY_HASH) == EXPR_TY_HASH
-                    && EP == arg_begin + 1 && TK[arg_begin as usize] == 3 {
-                    let vs = TS[arg_begin as usize]
-                    let ve = TE[arg_begin as usize]
-                    let vi = var_find_idx(vs, ve)
-                    if vi >= 0 && VAR_MOVED[vi as usize] == 0 {
-                        if VAR_BORROW_EXCL[vi as usize] > 0 || pb_var_conflict(vi, 0) {
-                            tc_linear_violation(arg_begin, "cannot borrow as shared because it is also borrowed as mutable")
-                        } else if CALL_ARG_BORROW_N < 4096 {
-                            VAR_BORROW_COUNT[vi as usize] = VAR_BORROW_COUNT[vi as usize] + 1
-                            CALL_ARG_BORROW_VI[CALL_ARG_BORROW_N as usize] = vi
-                            CALL_ARG_BORROW_EXCL[CALL_ARG_BORROW_N as usize] = 0
-                            CALL_ARG_BORROW_N = CALL_ARG_BORROW_N + 1
-                            em(0x48); em(0x8d); em(0x85); em32(0 - var_find(vs, ve) * 8)
-                        } else { tc_error_hard(arg_begin, "too many call argument borrows") }
-                        EXPR_TY = 10; EXPR_TY_HASH = SCAN_TY_HASH
-                    }
-                }
+                emit_implicit_shared_arg(arg_begin, false)
                 // A named struct is already an address. Use the same exclusive
                 // loan lifetime as an explicit &! argument.
                 if SCAN_TY == 10 && ref_hash_mut(SCAN_TY_HASH) == 1 && EXPR_TY == 6 && ref_hash_inner_ty(SCAN_TY_HASH) == 6 && ref_hash_inner_hash(SCAN_TY_HASH) == EXPR_TY_HASH && EP == arg_begin + 1 && TK[arg_begin as usize] == 3 {
@@ -30389,7 +30398,12 @@ fn compile_postfix_chain(allow_cast: bool) with IO, Mut, Panic, Div {
                         var m_ci: i64 = 0
                         while m_ci < 70 { CALL_SH[(m_csb + m_ci) as usize] = -1; m_ci = m_ci + 1 }
                     }
+                    let method_outer = IN_CALL_ARGS
+                    let method_loans = CALL_ARG_BORROW_N
+                    let method_paths = PB_N
+                    IN_CALL_ARGS = 1
                     while TK[EP as usize] != 7 && TK[EP as usize] != 0 {
+                        let method_arg = EP
                         compile_or()
                         if m_csok && margc < 16 { call_sh_capture(m_csb + margc * 70) }
                         if margc < 16 {
@@ -30408,6 +30422,7 @@ fn compile_postfix_chain(allow_cast: bool) with IO, Mut, Panic, Div {
                         let recv = FN_NAME_TOK[mfi as usize]+2
                         let implicit_self = token_is_ident_text(recv, "self") && TK[(recv+1) as usize] != 43
                         scan_fn_param_type(mfi, if implicit_self { margc-1 } else { margc })
+                        emit_implicit_shared_arg(method_arg, false)
                         if SCAN_TY == 13 && F128_MEMBERS {
                             words = words + emit_push_f128_call_arg_x86(method_tok)
                         } else {
@@ -30420,6 +30435,9 @@ fn compile_postfix_chain(allow_cast: bool) with IO, Mut, Panic, Div {
                         if TK[EP as usize] == 28 { EP = EP + 1 }
                     }
                     if TK[EP as usize] == 7 { EP = EP + 1 }
+                    IN_CALL_ARGS = method_outer
+                    release_call_arg_borrows(method_loans)
+                    PB_N = method_paths
                     if FN_ARITY[mfi as usize] != margc { tc_wrong_arity(method_tok, FN_ARITY[mfi as usize], margc) }
                     // #2776: argument shadows into the callee's BSS blocks, indexed
                     // by parameter position (the receiver is position 0). Every
@@ -34000,6 +34018,14 @@ fn tuple_skip_value_a64() with IO, Mut, Panic, Div {
         return
     }
     compile_or_a64()
+}
+
+fn check_match_tuple_arity(match_scrut_hash: i64, tpat_count: i64, tok: i64) with IO, Mut, Panic {
+    // Slots describe storage, not pattern arity (a field can span many slots).
+    let pattern_row = tup_cache_lookup(match_scrut_hash)
+    if pattern_row >= 0 && TUP_CACHE_TCOUNT[pattern_row as usize] != tpat_count {
+        tc_coded_error(tok, 213, "tuple destructure arity mismatch")
+    }
 }
 
 // Destructure a tuple-returning expression into pattern variables (x86 path).
@@ -40513,11 +40539,7 @@ fn compile_stmt() with IO, Mut, Panic, Div {
             // the single-pattern path at the tagged emission below loads [scrut]→tag). Emit a
             // tag test per tagged element, ALL jumping to the shared skip; bind payloads; body.
             if is_tuple_pattern == 1 {
-                // Slots describe storage, not pattern arity (a field can span many slots).
-                let pattern_row = tup_cache_lookup(match_scrut_hash)
-                if pattern_row >= 0 && TUP_CACHE_TCOUNT[pattern_row as usize] != tpat_count {
-                    tc_coded_error(EP - 1, 213, "tuple destructure arity mismatch")
-                }
+                check_match_tuple_arity(match_scrut_hash, tpat_count, EP - 1)
                 var tup_first_slots: i64 = (match_scrut_hash % 1000000) / 1000
                 if tup_first_slots < 1 { tup_first_slots = 1 }
                 let elem1_off = tup_first_slots * 8
@@ -48860,7 +48882,7 @@ fn compile_primary_a64() with IO, Mut, Panic, Div {
         LAST_LITERAL_F64_FRAC = fl_frac
         LAST_LITERAL_F64_DENOM = fl_denom
         EXPR_TY_HASH = 0
-        if flit_uh != 0 { EXPR_UNIT = flit_uh; EXPR_UNIT_DIM = unit_lookup_dim(flit_uh) }
+        apply_float_literal_unit(flit_uh)
         return
     }
     if k == 48 {
@@ -51700,6 +51722,7 @@ fn compile_primary_a64() with IO, Mut, Panic, Div {
             B5_ARG_VCOUNT = 0
             B9_ARG_CH_COUNT = 0
             while TK[EP as usize] != 7 && TK[EP as usize] != 0 {
+                let arg_begin = EP
                 compile_or_a64()
                 // β⁵: capture variance shadow for this argument
                 if argc < 16 { B5_VSHADOW[argc as usize] = EXPR_VSHADOW }
@@ -51733,6 +51756,7 @@ fn compile_primary_a64() with IO, Mut, Panic, Div {
                     SCAN_TY = 0
                     SCAN_TY_HASH = 0
                 }
+                emit_implicit_shared_arg(arg_begin, true)
                 if (SCAN_TY == 0 || SCAN_TY == 2) && unit_call_arg_mismatch(SCAN_TY_HASH, EXPR_UNIT, EXPR_UNIT_DIM) {
                     tc_linear_violation(call_tok, "unit mismatch in call argument")
                 }
@@ -52994,14 +53018,26 @@ fn compile_postfix_tail_a64() with IO, Mut, Panic, Div {
                     }
                     emit_push_a64()
                     var margc: i64 = 1
+                    let method_outer = IN_CALL_ARGS
+                    let method_loans = CALL_ARG_BORROW_N
+                    let method_paths = PB_N
+                    IN_CALL_ARGS = 1
                     while TK[EP as usize] != 7 && TK[EP as usize] != 0 {
+                        let method_arg = EP
                         compile_or_a64()
+                        let recv = FN_NAME_TOK[mfi as usize]+2
+                        let implicit_self = token_is_ident_text(recv, "self") && TK[(recv+1) as usize] != 43
+                        scan_fn_param_type(mfi, if implicit_self { margc-1 } else { margc })
+                        emit_implicit_shared_arg(method_arg, true)
                         materialize_aggregate_expr_a64()
                         emit_push_a64()
                         margc = margc + 1
                         if TK[EP as usize] == 28 { EP = EP + 1 }
                     }
                     if TK[EP as usize] == 7 { EP = EP + 1 }
+                    IN_CALL_ARGS = method_outer
+                    release_call_arg_borrows(method_loans)
+                    PB_N = method_paths
                     if FN_ARITY[mfi as usize] != margc { tc_wrong_arity(method_tok, FN_ARITY[mfi as usize], margc) }
                     let a64_margs_drop = emit_setup_call_args_a64(margc)
                     PATCH_OFF[PATCH_COUNT as usize] = CL
@@ -56750,7 +56786,27 @@ fn compile_stmt_a64_body() with IO, Mut, Panic, Div {
                 disc = EP
             }
             if arm_tk == 4 { disc = TV[EP as usize]; EP = EP + 1 }
-            if arm_tk != 57 && arm_tk != 58 && arm_tk != 59 && arm_tk != 60 && arm_tk != 3 && arm_tk != 4 { EP = EP + 1 }
+            var tuple_start: i64 = -1
+            if arm_tk == 6 {
+                // Reuse the pointer destructurer for flat identifier / wildcard arms.
+                tuple_start = EP
+                EP = EP + 1
+                var count: i64 = 0
+                while TK[EP as usize] == 3 {
+                    count = count + 1
+                    EP = EP + 1
+                    if TK[EP as usize] != 28 { break }
+                    EP = EP + 1
+                }
+                if TK[EP as usize] != 7 || count == 0 || tup_cache_lookup(match_scrut_hash_a) < 0 {
+                    tc_error_hard(tuple_start, "expected a flat tuple binding pattern and tuple scrutinee")
+                    return
+                }
+                check_match_tuple_arity(match_scrut_hash_a, count, EP)
+                EP = EP + 1
+                is_var_bind = 1
+            }
+            if arm_tk != 57 && arm_tk != 58 && arm_tk != 59 && arm_tk != 60 && arm_tk != 3 && arm_tk != 4 && arm_tk != 6 { EP = EP + 1 }
             // Phase 1.4: Or-pattern detection (A | B | C => body) — ARM64
             var is_or_pattern_a64: i64 = 0
             if is_var_bind == 1 && TK[EP as usize] == 45 {
@@ -56884,7 +56940,9 @@ fn compile_stmt_a64_body() with IO, Mut, Panic, Div {
             }
             // Variable binding pattern (with optional guard) — ARM64
             if is_or_pattern_a64 == 0 && is_var_bind == 1 {
-                if spat_si >= 0 {
+                if tuple_start >= 0 {
+                    tuple_destructure_from_ptr_a64(tuple_start, match_scrut_hash_a, match_slot)
+                } else if spat_si >= 0 {
                     struct_destructure_a64(spat_start, spat_si, match_slot)
                 } else {
                     emit_load_var_a64(match_slot)
