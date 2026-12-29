@@ -155,6 +155,9 @@ lowered struct_local       'ld\.local\.f64 %fd[0-9]+, \[%rd[0-9]+\];' 'ld\.globa
 # A `var` struct is read through its slot: the slot keeps the local space and the
 # field assign writes back into it.
 lowered struct_local_assign 'st\.local\.f64 \[%rd[0-9]+\], %fd[0-9]+;' 'ld\.global\.f64'
+# A tuple is a struct whose field names are the indices: `t.0` and `t.1` hash to the
+# slots the literal wrote, and both read back as f64.
+lowered tuple_local        'ld\.local\.f64 %fd[0-9]+, \[%rd[0-9]+\];' 'ld\.global\.f64'
 # A bool `var` is a predicate slot: literal, load, store and branch all stay in %p.
 lowered var_local_bool     'mov\.pred %p[0-9]+, 1;' 'mov\.pred %p[0-9]+, %rd'
 # `cvt` has no predicate form, so a bool cast goes through selp between 1 and 0.

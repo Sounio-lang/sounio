@@ -682,8 +682,7 @@ it fixes anything. Line numbers are as measured at `3868c1805`.
   and global load/store through a slice parameter. Every one of those is pinned
   by a golden in `tests/gpu/gate_ptx_scalar_literals.sh` or
   `tests/gpu/gate_ptx_codegen.sh`.
-- **What still refuses.** Tuple literals, `select`, and algebraic-effect
-  operations. Codegen refusals name the construct; the
+- **What still refuses.** `select` and algebraic-effect operations. Codegen refusals name the construct; the
   aggregate and `select` shapes are refused earlier, at HLIR lowering, as
   `HLIR_LOWERING_REFUSED`. Either way no PTX is written.
 - **Array literals — CLOSED (2026-12-29).** An array literal lives in a
@@ -703,6 +702,12 @@ it fixes anything. Line numbers are as measured at `3868c1805`.
   collide share a slot, and a field read through anything but a literal or a
   `var` slot falls back to `i64`. Pins: `struct_local` and
   `struct_local_assign` in `tests/gpu/gate_ptx_scalar_literals.sh`.
+- **Tuple literals — CLOSED (2026-12-29).** A tuple is lowered as a struct whose
+  field names are the element indices, so `t.0` hashes to the slot the literal
+  wrote and the struct path carries it. It inherits that path's bounds: the
+  16-slot hash layout, and a read through anything but a literal or a `var` slot
+  falls back to `i64`. Pin: `tuple_local` in
+  `tests/gpu/gate_ptx_scalar_literals.sh`.
 - **Calls to a user function — CLOSED by inlining (2026-12-29).** A call used
   to vanish from the kernel. The callee's blocks are now appended to the
   caller's op stream under a register and block-id offset, its arguments are
