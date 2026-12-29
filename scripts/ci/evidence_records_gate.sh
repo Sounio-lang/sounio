@@ -35,6 +35,10 @@ fn main() -> i64 with Epistemic, IO {
 }
 SIO
 sed 's/,"contrast.evd",12,5/,"contrast.evd",5,12/' "$tmp/contrast_writer.sio" >"$tmp/opposite.sio"
+# The x86-64 scalar math table already assigns 93 to tan. Exercise both
+# return conventions in the same build of the compiler.
+"$SOUC_BIN" build tests/run-pass/native_libm_scalar_values.sio -o "$tmp/scalars" >"$tmp/log" 2>&1 || { tail -18 "$tmp/log";exit 1; }
+timeout 8 "$tmp/scalars"
 for arch in host arm;do
     dir=$tmp/$arch
     mkdir "$dir"
