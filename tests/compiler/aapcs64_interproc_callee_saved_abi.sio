@@ -1,0 +1,124 @@
+// Regression test for AAPCS64 interprocedural ABI preservation in Madaros
+// `aarch64-linux` preview backend (ADR-132).
+//
+// Exercises:
+//   1. 3-level call graph: outer_gate -> mid_combiner -> leaf_v10_dose
+//   2. 9-arg and 10-arg stack passing ([fp+16], [fp+24])
+//   3. Indirect function-pointer call (IrCallIndirect) with 9 args
+//   4. f64 locals and conversions across call boundaries (no heap allocation,
+//      so x27/x28 remain untouched for the pure AAPCS64 canary)
+
+fn leaf_v10_dose(
+    d95_lo: i64,
+    d95_hi: i64,
+    oar_lo: i64,
+    oar_hi: i64,
+    v10_lo: i64,
+    v10_hi: i64,
+    total_voxels: i64,
+    tmr: i64,
+    custody_ok: i64
+) -> i64 {
+    if tmr < 0 { return 3 }
+    if tmr > 1 { return 3 }
+    if custody_ok != 1 { return 3 }
+    if total_voxels < 1 { return 3 }
+    if total_voxels > 65535 { return 3 }
+    if d95_lo < -1000000000 { return 3 }
+    if d95_lo > 1000000000 { return 3 }
+    if d95_hi < -1000000000 { return 3 }
+    if d95_hi > 1000000000 { return 3 }
+    if oar_lo < -1000000000 { return 3 }
+    if oar_lo > 1000000000 { return 3 }
+    if oar_hi < -1000000000 { return 3 }
+    if oar_hi > 1000000000 { return 3 }
+    if d95_lo > d95_hi { return 3 }
+    if oar_lo > oar_hi { return 3 }
+    if v10_lo < 0 { return 3 }
+    if v10_lo > v10_hi { return 3 }
+    if v10_hi > total_voxels { return 3 }
+
+    // Exercise f64 locals alongside integer gate logic.
+    let v10_frac: f64 = (v10_lo as f64) / (total_voxels as f64)
+    let _scaled_chk: i64 = (v10_frac * 1000.0) as i64
+
+    if d95_hi < 18000 { return 1 }
+    if oar_lo > 12000 { return 1 }
+    let v10_lo_scaled: i64 = v10_lo * 100
+    let max_v10_scaled: i64 = total_voxels * 15
+    if v10_lo_scaled > max_v10_scaled { return 1 }
+
+    if d95_lo < 18000 { return 2 }
+    if oar_hi > 12000 { return 2 }
+    let v10_hi_scaled: i64 = v10_hi * 100
+    if v10_hi_scaled > max_v10_scaled { return 2 }
+    if tmr == 0 { return 2 }
+
+    return 0
+}
+
+fn indirect_dispatch_9(
+    d95_lo: i64,
+    d95_hi: i64,
+    oar_lo: i64,
+    oar_hi: i64,
+    v10_lo: i64,
+    v10_hi: i64,
+    total_voxels: i64,
+    tmr: i64,
+    custody_ok: i64
+) -> i64 {
+    let f = leaf_v10_dose
+    return f(d95_lo, d95_hi, oar_lo, oar_hi, v10_lo, v10_hi, total_voxels, tmr, custody_ok)
+}
+
+fn mid_combiner(
+    d95_lo: i64,
+    d95_hi: i64,
+    oar_lo: i64,
+    oar_hi: i64,
+    v10_lo: i64,
+    v10_hi: i64,
+    total_voxels: i64,
+    tmr: i64,
+    custody_ok: i64,
+    bias: i64
+) -> i64 {
+    let local_f: f64 = (bias as f64) + 0.5
+    let bias_round: i64 = local_f as i64
+    let direct_r = leaf_v10_dose(d95_lo, d95_hi, oar_lo, oar_hi, v10_lo, v10_hi, total_voxels, tmr, custody_ok)
+    let indir_r = indirect_dispatch_9(d95_lo, d95_hi, oar_lo, oar_hi, v10_lo, v10_hi, total_voxels, tmr, custody_ok)
+    if direct_r != indir_r {
+        return 99
+    }
+    return direct_r * 10 + bias_round
+}
+
+fn outer_gate(
+    d95_lo: i64,
+    d95_hi: i64,
+    oar_lo: i64,
+    oar_hi: i64,
+    v10_lo: i64,
+    v10_hi: i64,
+    total_voxels: i64,
+    tmr: i64,
+    custody_ok: i64,
+    bias: i64
+) -> i64 {
+    let m = mid_combiner(d95_lo, d95_hi, oar_lo, oar_hi, v10_lo, v10_hi, total_voxels, tmr, custody_ok, bias)
+    return m + 7
+}
+
+fn main() -> i32 {
+    let r0 = outer_gate(18500, 19000, 11000, 12000, 79, 79, 533, 1, 1, 3)
+    let r1 = outer_gate(18500, 19000, 11000, 12000, 80, 80, 533, 1, 1, 4)
+    let r2 = outer_gate(17900, 18200, 11000, 12000, 79, 79, 533, 1, 1, 5)
+    let r3 = outer_gate(18500, 19000, 11000, 12000, 79, 79, 533, -1, 1, 6)
+    let i0 = indirect_dispatch_9(18500, 19000, 11000, 12000, 79, 79, 533, 1, 1)
+    let i1 = indirect_dispatch_9(18500, 19000, 11000, 12000, 79, 79, 533, 1, 0)
+    if r0 == 10 && r1 == 21 && r2 == 32 && r3 == 43 && i0 == 0 && i1 == 3 {
+        return 0
+    }
+    return 1
+}

@@ -3816,19 +3816,22 @@ fn checker_lower_named_type_with_args_mut(c: *mut Checker, path: AstPath, type_a
             }
         }
     }
-    if name_eq_lit(name, "Result") && enum_table_find((*c).enums, name) < 0 {
+    if name_eq_lit(name, "Result") && enum_table_find((*c).enums, name) < 0 && struct_table_find((*c).structs, name) < 0 {
         match type_args {
             Some(args) => {
                 let payloads = checker_lower_type_expr_list_mut(c, *args)
                 var result = ty_named(name)
                 result.type_args = Some(Box::new(payloads))
                 if type_entry_list_count(result.type_args) != 2 {
-                    checker_report_error_at_inplace(c, span, 72, 0, 0, 0)
+                    checker_report_error_at_inplace(c, span, 318, 0, 0, 0)
                     return ty_error()
                 }
                 return result
             }
-            None => {}
+            None => {
+                checker_report_error_at_inplace(c, span, 318, 0, 0, 0)
+                return ty_error()
+            }
         }
     }
     // Carry the single type argument in .inner for Box<T> and Option<T>. Box was
@@ -14738,12 +14741,14 @@ fn checker_finish_binary_scalar_tail_inplace(c: *mut Checker, span: Span, op: Bi
             result = ty_bool()
         }
     }
-    // KL-20: a payload-carrying enum value is a pointer to its tagged cell, so `==`
-    // would compare cell addresses (two equal `Shape::Circle(1.0)` differ) and the
-    // enum-vs-integer form above would compare an address with a discriminant.
+    // KL-20: a payload-carrying enum or builtin Result value is a pointer to its
+    // tagged cell, so `==` would compare cell addresses (two equal `Ok(42)` differ)
+    // and the enum-vs-integer form above would compare an address with a discriminant.
     // Refused (E279); compare with `match`.
     if (op == BinaryOp::OpEq || op == BinaryOp::OpNe)
-        && (enum_type_has_payload((*c).enums, left_ty) || enum_type_has_payload((*c).enums, right_ty)) {
+        && (enum_type_has_payload((*c).enums, left_ty) || enum_type_has_payload((*c).enums, right_ty)
+            || checker_unwrap_result_scrut_ty_inplace(c, left_ty).0
+            || checker_unwrap_result_scrut_ty_inplace(c, right_ty).0) {
         checker_report_error_at_inplace(c, span, 279, 0, 0, 0)
         return ty_bool()
     }
@@ -15068,6 +15073,7 @@ fn checker_check_if_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut
             // pre-fix "one branch" bug as the per-rule negative control.
             var joined = checker_join_callable((*c).fn_sigs, then_join_ty, else_join_ty)
             if then_ty.kind == TypeKind::TyNever { joined = else_join_ty }
+            joined = merge_result_types(joined, else_join_ty)
             if then_ty.kind == TypeKind::TyKnowledge && else_ty.kind == TypeKind::TyKnowledge {
                 if !checker_ns_sabotage_join() {
                     joined.noise_set_id = ns_union((*c).ns_table, then_ty.noise_set_id, else_ty.noise_set_id)
@@ -16317,6 +16323,7 @@ fn checker_check_match_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
                     // kept only the FIRST arm's set forever. SOUNIO_NS_SABOTAGE_
                     // JOIN=1 skips the union, reproducing that pre-fix bug as
                     // the per-rule negative control.
+                    result_ty = merge_result_types(result_ty, arm_ty)
                     if result_ty.kind == TypeKind::TyKnowledge && arm_ty.kind == TypeKind::TyKnowledge {
                         if !checker_ns_sabotage_join() {
                             result_ty.noise_set_id = ns_union((*c).ns_table, result_ty.noise_set_id, arm_ty.noise_set_id)
@@ -16484,7 +16491,7 @@ fn checker_standard_sum_missing(arms: Option<Box<MatchArmList> >, ty: TypeEntry)
     missing
 }
 
-// Every user enum variant needs an exhaustive arm or an unconditional catch-all.
+// Every user enum variant or builtin Result variant needs an exhaustive arm or an unconditional catch-all.
 fn checker_check_enum_match_exhaustive_inplace(c: *mut Checker, e: Expr, scrut_ty: TypeEntry) with Mut, Panic, Div, Alloc, IO {
     let enum_idx = checker_scrut_user_enum_idx_inplace(c, scrut_ty)
     if enum_idx < 0 {
@@ -16492,6 +16499,37 @@ fn checker_check_enum_match_exhaustive_inplace(c: *mut Checker, e: Expr, scrut_t
         if checker_is_linear_type_inplace(c, owner) {
             let missing_builtin = checker_standard_sum_missing(e.arms, owner)
             if missing_builtin > 0 { checker_report_error_at_inplace(c, e.span, 280, missing_builtin, 0, 0) }
+        } else if checker_unwrap_result_scrut_ty_inplace(c, scrut_ty).0 {
+            var res_missing: i64 = 0
+            var vi: i64 = 0
+            while vi < 2 {
+                let vname = if vi == 0 { make_name("Ok") } else { make_name("Err") }
+                var covered = false
+                var acur = e.arms
+                while !covered {
+                    match acur {
+                        Some(al) => {
+                            var guarded = false
+                            match (*al).head.guard {
+                                Some(_) => { guarded = true }
+                                None => {}
+                            }
+                            if !guarded && checker_pattern_covers_variant_inplace(c, (*al).head.pattern, vname) {
+                                covered = true
+                            }
+                            acur = (*al).tail
+                        }
+                        None => break
+                    }
+                }
+                if !covered {
+                    res_missing = res_missing + 1
+                }
+                vi = vi + 1
+            }
+            if res_missing > 0 {
+                checker_report_error_at_inplace(c, e.span, 280, res_missing, 0, 0)
+            }
         }
         return
     }
@@ -21569,6 +21607,10 @@ fn checker_check_call_indirect_with_ctx_inplace(c: *mut Checker, e: Expr, callee
             checker_check_user_variant_ctor_args_inplace(c, e, pre_ei.variants, pre_vname)
             return ty_named(pre_ei.name)
         }
+        let pre_res_k = checker_callee_qualified_result_ctor_kind_inplace(c, e.left)
+        if pre_res_k > 0 {
+            return checker_check_builtin_result_ctor_inplace(c, e, pre_res_k == 1)
+        }
     }
     // Callee via the *mut spine, matched locally so the call path does not pass
     // Option<Box<Expr>> through another *mut helper boundary.
@@ -21685,7 +21727,14 @@ fn checker_check_call_indirect_with_ctx_inplace(c: *mut Checker, e: Expr, callee
         let ok_ctor = checker_callee_is_bare_ident(e.left, make_name("Ok"))
         let err_ctor = checker_callee_is_bare_ident(e.left, make_name("Err"))
         let some_ctor = checker_callee_is_bare_ident(e.left, make_name("Some"))
-        if callee_ty.kind == TypeKind::TyUnknown && (some_ctor || ok_ctor || err_ctor) {
+        if callee_ty.kind == TypeKind::TyUnknown && (ok_ctor || err_ctor)
+            && checker_is_builtin_result_name_available_inplace(c) {
+            let saved_depth = (*c).suppress_linear_consume_depth
+            (*c).suppress_linear_consume_depth = 0
+            let res = checker_check_builtin_result_ctor_inplace(c, e, ok_ctor)
+            (*c).suppress_linear_consume_depth = saved_depth
+            return res
+        } else if callee_ty.kind == TypeKind::TyUnknown && some_ctor {
             let argc = expr_list_handle_count(expr_list_handle(e.args))
             if argc != 1 {
                 checker_report_error_at_inplace(c, e.span, 10, 1, argc, 0)
@@ -29092,6 +29141,14 @@ fn checker_check_call_native_forms_inplace(c: *mut Checker, e: Expr) -> (bool, T
 }
 
 fn checker_validate_call_qualifier_inplace(c: *mut Checker, callee: Expr, span: Span, path_type_name: Name, path_method_name: Name, path_type_name_is_used_module: bool) -> i64 with Mut, Panic, Div, Alloc, IO {
+    // KL-20: builtin Result::Ok / Result::Err / Result::<T, E>::Ok / Err resolve
+    // in checker_check_call_indirect_with_ctx_inplace (not as module-qualified fns).
+    if !path_type_name_is_used_module && callee.path.seg_count == 2
+        && name_eq_lit(path_type_name, "Result")
+        && (name_eq_lit(path_method_name, "Ok") || name_eq_lit(path_method_name, "Err"))
+        && checker_is_builtin_result_name_available_inplace(c) {
+        return -1
+    }
     // path_type_name_is_used_module short-circuits these two
     // lookups: when the qualifier is a module the CALLER
     // actually `use`d, treat this as a module-qualified
@@ -31845,9 +31902,10 @@ fn checker_check_cast_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with M
                 checker_report_error_at_inplace(c, e.span, 248, 0, 0, 0)
                 return ty_error()
             }
-            // KL-20 (E279): `v as i64` on a payload enum would yield its cell address,
-            // not a discriminant.
-            if enum_type_has_payload((*c).enums, src_ty) && (is_numeric_type(target_ty) || target_ty.kind == TypeKind::TyBool) {
+            // KL-20 (E279): `v as i64` on a payload enum or builtin Result would yield
+            // its cell address, not a discriminant.
+            if (enum_type_has_payload((*c).enums, src_ty) || checker_unwrap_result_scrut_ty_inplace(c, src_ty).0)
+                && (is_numeric_type(target_ty) || target_ty.kind == TypeKind::TyBool) {
                 checker_report_error_at_inplace(c, e.span, 279, 0, 0, 0)
                 return ty_error()
             }
@@ -32064,6 +32122,138 @@ fn checker_scrut_is_user_enum_or_ref_inplace(c: *mut Checker, scrut_ty: TypeEntr
     }
 }
 
+// KL-20: builtin Result<T, E> helpers (bare Ok/Err and Result::<T, E>::Ok/Err).
+fn checker_is_builtin_result_name_available_in_tables(enums: *mut EnumTable, structs: *mut StructTable) -> bool with Mut, Panic, Div {
+    let rname = make_name("Result")
+    enum_table_find(enums, rname) < 0 && struct_table_find(structs, rname) < 0
+}
+
+fn checker_is_builtin_result_name_available_inplace(c: *mut Checker) -> bool with Mut, Panic, Div {
+    checker_is_builtin_result_name_available_in_tables((*c).enums, (*c).structs)
+}
+
+fn checker_is_builtin_result_ty_in_tables(enums: *mut EnumTable, structs: *mut StructTable, ty: TypeEntry) -> bool with Mut, Panic, Div {
+    ty.kind == TypeKind::TyNamed && name_eq_lit(ty.name, "Result")
+        && enum_table_find(enums, ty.name) < 0 && struct_table_find(structs, ty.name) < 0
+}
+
+fn checker_unwrap_result_scrut_ty_in_tables(enums: *mut EnumTable, structs: *mut StructTable, scrut_ty: TypeEntry) -> (bool, TypeEntry) with Mut, Panic, Div {
+    if checker_is_builtin_result_ty_in_tables(enums, structs, scrut_ty) {
+        return (true, scrut_ty)
+    }
+    if scrut_ty.kind != TypeKind::TyRef && scrut_ty.kind != TypeKind::TyRefMut {
+        return (false, ty_error())
+    }
+    match scrut_ty.inner {
+        Some(inner_box) => {
+            let inner = *inner_box
+            if checker_is_builtin_result_ty_in_tables(enums, structs, inner) {
+                return (true, inner)
+            }
+            (false, ty_error())
+        }
+        None => (false, ty_error()),
+    }
+}
+
+fn checker_unwrap_result_scrut_ty_inplace(c: *mut Checker, scrut_ty: TypeEntry) -> (bool, TypeEntry) with Mut, Panic, Div {
+    checker_unwrap_result_scrut_ty_in_tables((*c).enums, (*c).structs, scrut_ty)
+}
+
+fn checker_callee_qualified_result_ctor_kind(callee: Option<Box<Expr> >) -> i64 with Mut, Panic, Div, Alloc {
+    match callee {
+        Some(expr) => {
+            if (*expr).kind != ExprKind::ExprPath || (*expr).path.seg_count != 2 {
+                return 0
+            }
+            let head_name = checker_copy_string_list_to_name((*expr).path.segments)
+            if !name_eq_lit(head_name, "Result") {
+                return 0
+            }
+            let vname = checker_copy_string_list_tail_to_name((*expr).path.segments)
+            if name_eq_lit(vname, "Ok") { return 1 }
+            if name_eq_lit(vname, "Err") { return 2 }
+            0
+        }
+        None => 0,
+    }
+}
+
+fn checker_callee_qualified_result_ctor_kind_inplace(c: *mut Checker, callee: Option<Box<Expr> >) -> i64 with Mut, Panic, Div, Alloc {
+    if !checker_is_builtin_result_name_available_inplace(c) {
+        return 0
+    }
+    checker_callee_qualified_result_ctor_kind(callee)
+}
+
+fn checker_callee_result_ctor_kind(callee: Option<Box<Expr> >) -> i64 with Mut, Panic, Div, Alloc {
+    if checker_callee_is_bare_ident(callee, make_name("Ok")) { return 1 }
+    if checker_callee_is_bare_ident(callee, make_name("Err")) { return 2 }
+    checker_callee_qualified_result_ctor_kind(callee)
+}
+
+fn merge_result_types(a: TypeEntry, b: TypeEntry) -> TypeEntry with Mut, Panic, Div, Alloc {
+    if a.kind == TypeKind::TyNamed && b.kind == TypeKind::TyNamed
+        && name_eq_lit(a.name, "Result") && name_eq_lit(b.name, "Result")
+        && type_entry_list_count(a.type_args) == 2 && type_entry_list_count(b.type_args) == 2 {
+        let ok_a = type_entry_list_get(a.type_args, 0)
+        let err_a = type_entry_list_get(a.type_args, 1)
+        let ok_b = type_entry_list_get(b.type_args, 0)
+        let err_b = type_entry_list_get(b.type_args, 1)
+        let ok_ty = if ok_a.kind == TypeKind::TyUnknown { ok_b } else { ok_a }
+        let err_ty = if err_a.kind == TypeKind::TyUnknown { err_b } else { err_a }
+        var merged = ty_named(make_name("Result"))
+        let err_node = TypeEntryList { head: err_ty, tail: None }
+        merged.type_args = Some(Box::new(TypeEntryList { head: ok_ty, tail: Some(Box::new(err_node)) }))
+        return merged
+    }
+    a
+}
+
+fn checker_check_builtin_result_ctor_inplace(c: *mut Checker, e: Expr, is_ok: bool) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
+    let argc = expr_list_handle_count(expr_list_handle(e.args))
+    if argc != 1 {
+        checker_report_error_at_inplace(c, e.span, 10, 1, argc, 0)
+        checker_check_expr_list_no_type_no_linear_consume_inplace(c, e.args)
+        checker_release_call_arg_borrows_inplace(c, e.args, None)
+        return ty_error()
+    }
+    match e.args {
+        Some(args) => {
+            let payload = checker_check_expr_inplace(c, (*args).head)
+            checker_release_call_arg_borrows_inplace(c, e.args, None)
+            match call_expr_type_args(e) {
+                Some(targs_box) => {
+                    let lowered = checker_lower_type_expr_list_mut(c, *targs_box)
+                    let t_opt = Some(Box::new(lowered))
+                    if type_entry_list_count(t_opt) != 2 {
+                        checker_report_error_at_inplace(c, e.span, 318, 0, 0, 0)
+                        return ty_error()
+                    }
+                    let ok_ty = type_entry_list_get(t_opt, 0)
+                    let err_ty = type_entry_list_get(t_opt, 1)
+                    let expected_payload = if is_ok { ok_ty } else { err_ty }
+                    if !is_error_or_unknown(payload) && !is_error_or_unknown(expected_payload)
+                        && !checker_contextual_expr_compatible((*args).head, payload, expected_payload) {
+                        checker_report_mismatch_inplace(c, e.span, 9, expected_payload, payload)
+                        return ty_error()
+                    }
+                    var result = ty_named(make_name("Result"))
+                    result.type_args = t_opt
+                    return result
+                }
+                None => {
+                    var result = ty_named(make_name("Result"))
+                    let err = TypeEntryList { head: if !is_ok { payload } else { ty_unknown() }, tail: None }
+                    result.type_args = Some(Box::new(TypeEntryList { head: if is_ok { payload } else { ty_unknown() }, tail: Some(Box::new(err)) }))
+                    return result
+                }
+            }
+        }
+        None => return ty_error(),
+    }
+}
+
 // KL-20: index of the user enum the scrutinee names, directly or through `&` /
 // `&!`; -1 otherwise.
 fn checker_scrut_user_enum_idx_inplace(c: *mut Checker, scrut_ty: TypeEntry) -> i64 with Mut, Panic, Div, Alloc, IO {
@@ -32210,14 +32400,23 @@ fn checker_bind_pattern_inplace(c: *mut Checker, pat: Pattern, scrut_ty: TypeEnt
         // may reach the enum through `&` / `&!` (a `p: &Proposition` parameter).
         let owner = call_ref_inner_or_self(scrut_ty)
         let scrut_enum_idx = checker_scrut_user_enum_idx_inplace(c, scrut_ty)
+        let res_scrut = checker_unwrap_result_scrut_ty_inplace(c, scrut_ty)
         if scrut_enum_idx >= 0 {
             checker_bind_user_variant_pattern_inplace(c, pat, scrut_enum_idx, scrut_ty)
-        } else if owner.kind == TypeKind::TyNamed && name_eq_lit(owner.name, "Result")
-            && type_entry_list_count(owner.type_args) == 2 {
+        } else if res_scrut.0 {
+            let eff_res = res_scrut.1
             let variant = checker_copy_string_list_tail_to_name(pat.path.segments)
             let idx = if name_eq_lit(variant, "Ok") { 0 } else if name_eq_lit(variant, "Err") { 1 } else { 0 - 1 }
             if idx >= 0 {
-                checker_bind_pattern_list_inplace(c, pat.sub_patterns, checker_payload_view((*c).structs, (*c).enums, (*c).fn_sigs, scrut_ty, type_entry_list_get(owner.type_args, idx)))
+                let np = pattern_list_count(pat.sub_patterns)
+                if np != 1 {
+                    checker_report_error_at_inplace(c, pat.span, 278, np, 1, 0)
+                    checker_bind_pattern_list_inplace(c, pat.sub_patterns, ty_error())
+                } else if type_entry_list_count(eff_res.type_args) == 2 {
+                    checker_bind_pattern_list_inplace(c, pat.sub_patterns, checker_payload_view((*c).structs, (*c).enums, (*c).fn_sigs, scrut_ty, type_entry_list_get(eff_res.type_args, idx)))
+                } else {
+                    checker_bind_pattern_list_inplace(c, pat.sub_patterns, ty_unknown())
+                }
             } else {
                 checker_report_error_at_inplace(c, pat.span, 12, 0, 0, 0)
             }
@@ -42621,12 +42820,11 @@ fn checker_contextual_expr_compatible(expr: Expr, actual_ty: TypeEntry, expected
     }
     if actual_ty.kind == TypeKind::TyNamed && expected_ty.kind == TypeKind::TyNamed &&
        name_eq_lit(actual_ty.name, "Result") && name_eq_lit(expected_ty.name, "Result") && expr.kind == ExprKind::ExprCall {
-        let ok = checker_callee_is_bare_ident(expr.left, make_name("Ok"))
-        let err = checker_callee_is_bare_ident(expr.left, make_name("Err"))
-        if ok || err {
+        let ctor_k = checker_callee_result_ctor_kind(expr.left)
+        if ctor_k > 0 {
             match expr.args {
                 Some(args) => {
-                    let idx = if ok { 0 } else { 1 }
+                    let idx = if ctor_k == 1 { 0 } else { 1 }
                     return checker_contextual_expr_compatible((*args).head, type_entry_list_get(actual_ty.type_args, idx), type_entry_list_get(expected_ty.type_args, idx))
                 }
                 None => return false,
@@ -47779,9 +47977,11 @@ impl Checker {
                 result = ty_bool()
             }
         }
-        // KL-20: see the in-place twin -- `==` on a payload-carrying enum is E279.
+        // KL-20: see the in-place twin -- `==` on a payload-carrying enum or builtin Result is E279.
         if (e.bin_op == BinaryOp::OpEq || e.bin_op == BinaryOp::OpNe)
-            && (enum_type_has_payload(c.enums, left_ty) || enum_type_has_payload(c.enums, right_ty)) {
+            && (enum_type_has_payload(c.enums, left_ty) || enum_type_has_payload(c.enums, right_ty)
+                || checker_unwrap_result_scrut_ty_in_tables(c.enums, c.structs, left_ty).0
+                || checker_unwrap_result_scrut_ty_in_tables(c.enums, c.structs, right_ty).0) {
             return (c.report_error_at(e.span, 279, 0, 0, 0), ty_bool())
         }
         // Type-directed == lift (warn-only): boolean equality on the stdlib uncertain

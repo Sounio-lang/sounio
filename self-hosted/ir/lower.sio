@@ -15160,6 +15160,12 @@ fn lower_resolve_result_kind(packed: i64, ok: bool, layouts: &StructLayoutTable)
 }
 
 fn lower_result_payload_kinds(ty: &TypeExpr) -> i64 with Mut, Panic, Div {
+    if (*ty).kind == TypeExprKind::TypeReference || (*ty).kind == TypeExprKind::TypeRefMut {
+        return match (*ty).inner {
+            Some(inner) => lower_result_payload_kinds(&(*inner)),
+            None => 0,
+        }
+    }
     if (*ty).kind != TypeExprKind::TypeNamed || !ir_name_eq_lit(ir_path_first_name((*ty).path), "Result") { return 0 }
     match (*ty).type_args {
         Some(ok) => {
@@ -15171,6 +15177,52 @@ fn lower_result_payload_kinds(ty: &TypeExpr) -> i64 with Mut, Panic, Div {
         None => {}
     }
     0
+}
+
+fn lower_result_type_args_payload_kinds(targs: &Option<Box<TypeExprList>>) -> i64 with Mut, Panic, Div {
+    match *targs {
+        Some(ok) => {
+            match (*ok).tail {
+                Some(err) => {
+                    return 65536 + lower_result_scalar_kind(&(*ok).head) + 8 * lower_result_scalar_kind(&(*err).head)
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    0
+}
+
+fn lower_result_ctor_kind_from_callee(callee: &Expr) -> i64 with Mut, Panic, Div, Alloc {
+    if (*callee).kind == ExprKind::ExprIdent {
+        if ir_name_eq_lit((*callee).name, "Ok") { return 1 }
+        if ir_name_eq_lit((*callee).name, "Err") { return 2 }
+        return 0
+    }
+    if (*callee).kind == ExprKind::ExprPath && (*callee).path.seg_count == 2
+        && ir_name_eq_lit(ir_path_first_name((*callee).path), "Result") {
+        let vname = ir_path_last_name((*callee).path)
+        if ir_name_eq_lit(vname, "Ok") { return 1 }
+        if ir_name_eq_lit(vname, "Err") { return 2 }
+    }
+    0
+}
+
+fn lower_combine_result_payload_kinds(a: i64, b: i64) -> i64 {
+    if a >= 65536 && b >= 65536 {
+        let ok_a = (a - 65536) & 7
+        let err_a = ((a - 65536) >> 3) & 7
+        let ok_b = (b - 65536) & 7
+        let err_b = ((b - 65536) >> 3) & 7
+        let ok = if ok_a != 0 { ok_a } else { ok_b }
+        let err = if err_a != 0 { err_a } else { err_b }
+        return 65536 + ok + 8 * err
+    }
+    if a >= 65536 { return a }
+    if b >= 65536 { return b }
+    if a > 0 { return a }
+    b
 }
 
 fn lower_type_expr_option_payload_kind(ty: &TypeExpr) -> i64 with Mut, Panic, Div {
@@ -25208,6 +25260,60 @@ impl Lowerer {
                     let k = self.lookup_local_opt_payload_kind((*e).name)
                     if k > 0 { return k }
                 }
+                if (*e).kind == ExprKind::ExprBlock {
+                    match (*e).block {
+                        Some(blk) => {
+                            var sl = (*blk).stmts
+                            var tail_k: i64 = 0
+                            while true {
+                                match sl {
+                                    Some(list) => {
+                                        match (*list).tail {
+                                            Some(rest) => { sl = Some(rest) }
+                                            None => {
+                                                if (*list).head.kind == StmtKind::StmtExpr {
+                                                    tail_k = self.opt_expr_option_payload_kind_ref(&(*list).head.expr)
+                                                }
+                                                break
+                                            }
+                                        }
+                                    }
+                                    None => break
+                                }
+                            }
+                            if tail_k > 0 { return tail_k }
+                        }
+                        None => {}
+                    }
+                }
+                if (*e).kind == ExprKind::ExprIf {
+                    var then_k: i64 = 0
+                    match (*e).block {
+                        Some(blk) => {
+                            var sl = (*blk).stmts
+                            while true {
+                                match sl {
+                                    Some(list) => {
+                                        match (*list).tail {
+                                            Some(rest) => { sl = Some(rest) }
+                                            None => {
+                                                if (*list).head.kind == StmtKind::StmtExpr {
+                                                    then_k = self.opt_expr_option_payload_kind_ref(&(*list).head.expr)
+                                                }
+                                                break
+                                            }
+                                        }
+                                    }
+                                    None => break
+                                }
+                            }
+                        }
+                        None => {}
+                    }
+                    let else_k = self.opt_expr_option_payload_kind_ref(&(*e).else_expr)
+                    let joined_k = lower_combine_result_payload_kinds(then_k, else_k)
+                    if joined_k > 0 { return joined_k }
+                }
                 if (*e).kind == ExprKind::ExprPath && (*e).path.seg_count >= 2 {
                     let slot = lower_pe_slot_for_path((*e).path)
                     if slot >= 0 && lower_pe_slot_tp_hash(slot) != 0 {
@@ -25218,6 +25324,39 @@ impl Lowerer {
                 if (*e).kind == ExprKind::ExprCall {
                     match (*e).left {
                         Some(callee_pe) => {
+                            let res_ctor_k = lower_result_ctor_kind_from_callee(&(*callee_pe))
+                            if res_ctor_k > 0 {
+                                let is_user_shadow = if (*callee_pe).kind == ExprKind::ExprPath {
+                                    lower_pe_slot_for_path((*callee_pe).path) >= 0
+                                } else {
+                                    lowerer_lookup_fn_id_by_name_ref(&self, (*callee_pe).name) >= 0
+                                }
+                                if !is_user_shadow {
+                                    let tf_k = lower_result_type_args_payload_kinds(&(*e).type_args)
+                                    if tf_k >= 65536 { return tf_k }
+                                    let tf_k2 = lower_result_type_args_payload_kinds(&(*callee_pe).type_args)
+                                    if tf_k2 >= 65536 { return tf_k2 }
+                                    match (*e).args {
+                                        Some(args) => {
+                                            var arg_sk = self.expr_result_scalar_kind_ref(&(*args).head)
+                                            if arg_sk == 0 && ((*args).head.kind == ExprKind::ExprBoolTrue || (*args).head.kind == ExprKind::ExprBoolFalse) {
+                                                arg_sk = 1
+                                            }
+                                            if arg_sk == 0 && (*args).head.kind == ExprKind::ExprUnary && (*args).head.un_op == UnaryOp::OpNeg {
+                                                match (*args).head.left {
+                                                    Some(neg_in) => {
+                                                        arg_sk = self.expr_result_scalar_kind_ref(&(*neg_in))
+                                                    }
+                                                    None => {}
+                                                }
+                                            }
+                                            if res_ctor_k == 1 { return 65536 + arg_sk }
+                                            return 65536 + 8 * arg_sk
+                                        }
+                                        None => {}
+                                    }
+                                }
+                            }
                             if (*callee_pe).kind == ExprKind::ExprPath && (*callee_pe).path.seg_count >= 2 {
                                 let slot = lower_pe_slot_for_path((*callee_pe).path)
                                 if slot >= 0 && lower_pe_slot_tp_hash(slot) != 0 {
@@ -45030,7 +45169,9 @@ impl Lowerer {
                 var lo = self
                 let skip = lowerer_fresh_label_mut(&!lo)
                 let tag = lowerer_fresh_reg_mut(&!lo)
-                lowerer_emit_mut(&!lo, ir_field_get(tag, scrut, 1, ir_empty_name()))
+                var gi_tag = ir_field_get(tag, scrut, 1, ir_empty_name())
+                if LOWER_MATCH_SCRUT_IS_REF { gi_tag.label_id = 1 }
+                lowerer_emit_mut(&!lo, gi_tag)
                 if ok_result { lowerer_emit_mut(&!lo, ir_branch_true(tag, skip)) }
                 else { lowerer_emit_mut(&!lo, ir_branch_false(tag, skip)) }
                 let kind = lower_resolve_result_kind(opk, ok_result, &(*lo.struct_layouts))
@@ -48729,7 +48870,9 @@ impl Lowerer {
                 let pair_p = self.fresh_reg()
                 var lo = pair_p.0
                 let payload = pair_p.1
-                lo = lo.emit(ir_field_get(payload, cell, 0, ir_empty_name()))
+                var gi_pay = ir_field_get(payload, cell, 0, ir_empty_name())
+                if LOWER_MATCH_SCRUT_IS_REF && LOWER_MATCH_SCRUT_PE_OPK >= 65536 { gi_pay.label_id = 1 }
+                lo = lo.emit(gi_pay)
                 if opk == 2 {
                     lo = lo.emit(ir_mark_float_reg(payload))
                 }
@@ -51838,20 +51981,73 @@ impl Lowerer {
                 None => {}
             }
         }
-        let bare_result_ctor = match e.left {
-            Some(c) => (*c).kind == ExprKind::ExprIdent && (ir_name_eq_lit((*c).name, "Ok") || ir_name_eq_lit((*c).name, "Err")),
-            None => false,
+        let result_ctor_k = match e.left {
+            Some(c) => lower_result_ctor_kind_from_callee(&(*c)),
+            None => 0,
         }
-        if bare_result_ctor && lowerer_lookup_fn_id_by_name_ref(&lo, callee_short) < 0 {
+        let result_ctor_shadowed = match e.left {
+            Some(c) => {
+                if (*c).kind == ExprKind::ExprPath {
+                    lower_pe_slot_for_path((*c).path) >= 0
+                } else {
+                    lowerer_lookup_fn_id_by_name_ref(&lo, callee_short) >= 0
+                }
+            }
+            None => true,
+        }
+        if result_ctor_k > 0 && !result_ctor_shadowed {
             if count_expr_list_ref(&e.args) != 1 {
                 return (lo.lower_pe_refused("Result constructor requires exactly one payload"), IR_INVALID_REG)
+            }
+            // Refuse non-1-word turbofish payload types (tuples, structs, f128, etc.).
+            let tf_pk = lower_result_type_args_payload_kinds(&e.type_args)
+            if tf_pk >= 65536 {
+                let ok_k = (tf_pk - 65536) & 7
+                let err_k = ((tf_pk - 65536) >> 3) & 7
+                if ok_k == 0 || err_k == 0 {
+                    return (lo.lower_pe_refused("Result payload must be a 1-word scalar (int/bool/f64/string)"), IR_INVALID_REG)
+                }
+            }
+            match e.left {
+                Some(c) => {
+                    let tf_pk2 = lower_result_type_args_payload_kinds(&(*c).type_args)
+                    if tf_pk2 >= 65536 {
+                        let ok_k2 = (tf_pk2 - 65536) & 7
+                        let err_k2 = ((tf_pk2 - 65536) >> 3) & 7
+                        if ok_k2 == 0 || err_k2 == 0 {
+                            return (lo.lower_pe_refused("Result payload must be a 1-word scalar (int/bool/f64/string)"), IR_INVALID_REG)
+                        }
+                    }
+                }
+                None => {}
+            }
+            // Refuse known non-1-word payload expressions.
+            match e.args {
+                Some(args0) => {
+                    let a0 = &(*args0).head
+                    let is_bad_kind = (*a0).kind == ExprKind::ExprTupleLit
+                        || (*a0).kind == ExprKind::ExprStructLit
+                        || (*a0).kind == ExprKind::ExprArrayLit
+                        || lo.expr_result_is_wide_float_ref(a0)
+                    let local_st = if (*a0).kind == ExprKind::ExprIdent {
+                        lo.lookup_local_struct_type((*a0).name)
+                    } else {
+                        ir_empty_name()
+                    }
+                    let is_struct_local = local_st.len > 0
+                        && lower_struct_layout_index_of(&(*lo.struct_layouts), local_st) >= 0
+                    if is_bad_kind || is_struct_local {
+                        return (lo.lower_pe_refused("Result payload must be a 1-word scalar (int/bool/f64/string)"), IR_INVALID_REG)
+                    }
+                }
+                None => {}
             }
             let argument = lo.fo_lower_nth_arg_value(&e.args, 0)
             lo = argument.0
             let arg = argument.1
             let cell = lowerer_fresh_reg_mut(&!lo)
             lowerer_emit_mut(&!lo, ir_alloc(cell, lo.aggregate_storage_bytes(2)))
-            let tag = lowerer_emit_i64_const_mut(&!lo, if ir_name_eq_lit(callee_short, "Ok") { 0 } else { 1 })
+            let tag = lowerer_emit_i64_const_mut(&!lo, if result_ctor_k == 1 { 0 } else { 1 })
             lowerer_emit_mut(&!lo, ir_field_set(cell, 0, arg, ir_empty_name()))
             lowerer_emit_mut(&!lo, ir_field_set(cell, 1, tag, ir_empty_name()))
             return (lo, cell)
