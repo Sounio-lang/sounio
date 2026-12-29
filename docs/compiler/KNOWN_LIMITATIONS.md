@@ -682,12 +682,19 @@ it fixes anything. Line numbers are as measured at `3868c1805`.
   and global load/store through a slice parameter. Every one of those is pinned
   by a golden in `tests/gpu/gate_ptx_scalar_literals.sh` or
   `tests/gpu/gate_ptx_codegen.sh`.
-- **What still refuses.** A call to a user function, a value merged at a
-  control-flow join (phi, e.g. an `if` *expression* value), `match`/`switch`,
+- **What still refuses.** A call to a user function, `match`/`switch`,
   aggregate literals (array, struct, tuple), `select`, and algebraic-effect
   operations. Codegen refusals name the construct; the aggregate and `select`
   shapes are refused earlier, at HLIR lowering, as `HLIR_LOWERING_REFUSED`.
   Either way no PTX is written.
+- **`if`-expression values — CLOSED (2026-12-29).** A value merged at a
+  control-flow join is a phi, and a phi is eliminated by copy insertion: the
+  merged register is written at the end of each predecessor, before its branch,
+  and read in the merge block. Registers are global in this emitter, so no
+  renaming and no predicate is involved. The HLIR side had been dropping the
+  then-branch's tail value and typing the merge `void`, so the phi was never
+  even built. Pins: `if_value` and `if_value_nested` in
+  `tests/gpu/gate_ptx_scalar_literals.sh`; both refused before.
 - **Empty body — emits.** `kernel fn step(n: i64) with GPU { }` writes 159
   bytes of PTX. Every `kernel fn` in `examples/` has an empty body, including
   the epistemically named ones in `examples/gpu_epistemic_showcase.sio`

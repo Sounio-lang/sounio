@@ -152,8 +152,12 @@ lowered bool_to_int        'selp\.b64 %rd[0-9]+, %rd[0-9]+, %rd[0-9]+, %p[0-9]+;
 refused unknown_call       'GPU codegen refused: a call .* \(call `scale`\)'
 # Not an intrinsic axis: refused as an unknown call, never read as %tid.x.
 refused thread_id_bad_axis 'GPU codegen refused: a call .* \(call `gpu_thread_id_w`\)'
-# An if-expression value (phi) is refused (HLIR already refuses this shape).
-refused if_value           'HLIR_LOWERING_REFUSED|GPU codegen refused'
+# An if-expression value is a phi: the merged register is written at the end of each
+# predecessor, before its branch, and read in the merge block. The golden pins that
+# placement; the pattern only checks the copy form exists at all.
+lowered if_value           'mov\.f64 %fd[0-9]+, %fd[0-9]+;' 'cvt\.[a-z0-9]+\.pred'
+# The same, nested and on f64: every merged register stays in %fd.
+lowered if_value_nested    'st\.global\.f64 \[%rd[0-9]+\], %fd[0-9]+;' 'cvt\.[a-z0-9]+\.pred'
 # A block expression's value is its tail; it used to be unit, so `y` stored 0.
 lowered block_value        'st\.global\.f64 \[%rd[0-9]+\], %fd[0-9]+;' 'st\.global\.s64'
 # `match` lowered only its first arm, unconditionally, for every thread.

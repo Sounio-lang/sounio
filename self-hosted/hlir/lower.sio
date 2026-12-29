@@ -2931,11 +2931,19 @@ pub fn hlir_lower_expr(state: HlirLowerState, expr: Expr) -> (HlirLowerState, i6
         s = cond_pair.0
         let ifb = hlir_lower_if_begin(s, cond_pair.1)
         s = hlir_lower_switch_to_block(ifb.state, ifb.then_block)
+        // The then-block's tail value is the branch's result. It used to be dropped
+        // here (INVALID passed to then_done), so the merge never saw both sides and
+        // never emitted the phi: `let v = if c { 1 } else { 2 }` produced no value.
+        var then_val: i64 = HLIR_INVALID_VALUE
         match expr.block {
-            Some(then_block) => { s = hlir_lower_block_from_ast(s, *then_block) }
+            Some(then_block) => {
+                let tv = hlir_lower_stmt_list_value(s, (*then_block).stmts)
+                s = tv.0
+                then_val = tv.1
+            }
             None => {}
         }
-        let then_done = hlir_lower_if_then_done(s, ifb.merge_block, HLIR_INVALID_VALUE)
+        let then_done = hlir_lower_if_then_done(s, ifb.merge_block, then_val)
         s = hlir_lower_switch_to_block(then_done.0, ifb.else_block)
         var else_val: i64 = HLIR_INVALID_VALUE
         match expr.else_expr {
@@ -2947,14 +2955,19 @@ pub fn hlir_lower_expr(state: HlirLowerState, expr: Expr) -> (HlirLowerState, i6
             None => {}
         }
         let else_done = hlir_lower_if_else_done(s, ifb.merge_block, else_val)
+        // The merged value's type comes from the branches, not from a blanket void.
+        var merged_ty = hlir_lower_value_type(else_done.0, then_val)
+        if merged_ty.kind == HlirTypeKind::HlirTypeVoid {
+            merged_ty = hlir_lower_value_type(else_done.0, else_val)
+        }
         return hlir_lower_if_finish(
             else_done.0,
             ifb.merge_block,
             then_done.1,
-            HLIR_INVALID_VALUE,
+            then_val,
             else_done.1,
             else_val,
-            hlir_type_void(),
+            merged_ty,
         )
     }
 
