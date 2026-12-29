@@ -102,3 +102,11 @@ models complete publication, unconfirmed outcomes and competing writers
 without external unlink. The executable gate compares independently built
 readers and writers across both targets. The proofs assume the specified
 file operations and do not verify the native instruction encoders or kernel.
+
+### Argument evaluation
+
+[The snapshot example](snapshot.sio) passes a mutable destination path and
+a first reading of 12. Evaluating the second reading changes both local
+variables and yields 5. The writer still publishes to `contrast.evd` and
+returns −7. The reader recomputes 5 − 12 from the same record. The gate
+checks both results and verifies that no `later.evd` was published.

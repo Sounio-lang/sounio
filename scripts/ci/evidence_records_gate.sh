@@ -20,6 +20,7 @@ lean4 "$tmp/Generate.lean"
 [[ $(wc -l <"$tmp/builtin.expected") == 54 ]]
 example=examples/epistemic/evidence_records
 cp "$example"/contrast_{writer,reader}.sio "$tmp/"
+cp "$example/snapshot.sio" "$tmp/"
 cat >"$tmp/policy.sio" <<'SIO'
 fn accept(w:FiniteEvidence<FAcquisitionPolicy,S42>) -> i64 with Epistemic {
     payload_i64(freeze_payload(w))
@@ -39,7 +40,7 @@ for arch in host arm;do
     mkdir "$dir"
     opts=() run=()
     if [[ $arch == arm ]];then opts=(--target aarch64-linux);run=(qemu-aarch64);fi
-    for name in builtin_writer builtin_reader contrast_writer contrast_reader policy opposite;do
+    for name in builtin_writer builtin_reader contrast_writer contrast_reader policy opposite snapshot;do
         "$SOUC_BIN" build "$tmp/$name.sio" "${opts[@]}" -o "$dir/$name" >"$tmp/log" 2>&1 || { tail -18 "$tmp/log";exit 1; }
     done
     (
@@ -74,6 +75,14 @@ for arch in host arm;do
             esac
             [[ $(timeout 8 "${run[@]}" ./policy) == -1 ]] || { echo "accepted $form";exit 1; }
         done
+        (
+            mkdir snapshot_case
+            cd snapshot_case
+            [[ $(timeout 8 "${run[@]}" ../snapshot) == -7 ]]
+            [[ -f contrast.evd && ! -e later.evd ]]
+            [[ $(timeout 8 "${run[@]}" ../contrast_reader) == "contrast -7" ]]
+            echo "$arch preserved the path and both inputs through publication and replay"
+        )
         mkdir race
         cd race
         pids=()
