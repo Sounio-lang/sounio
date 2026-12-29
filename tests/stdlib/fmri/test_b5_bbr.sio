@@ -1,0 +1,272 @@
+//@ run-pass
+//@ requires: madaros
+//@ expect-stdout: B5_BBR_OK
+// L11/B5: FreeSurfer surface geometry + boundary-based registration.
+// Closed forms: the committed triangular surface parses with the right
+// counts and centroid; tetrahedron normals are exact; the boundary
+// contrast on a linear intensity field is exact (trilinear reproduces
+// a plane); the estimate on the committed fixture recovers the planted
+// rigid within the fixture's measured discretization floor (0.15 mm /
+// 0.05 rad — the sampled cost's own maximum sits ~0.07 mm / ~0.03 rad
+// from the continuous truth at 3 mm voxels, see the twin header).
+// Refusals cover format, shape, and the no-usable-vertex case.
+
+use math::pure::{sqrt, abs}
+use collections::numeric_buffer::{
+    NumericBuffer, numeric_buffer_new, numeric_buffer_resize, numeric_buffer_len,
+    numeric_buffer_at, numeric_buffer_set, numeric_buffer_close
+}
+use collections::integer_buffer::{
+    integer_buffer_new, integer_buffer_set, integer_buffer_close
+}
+use fmri::nifti::{
+    nifti_volume_new, nifti_volume_set_spacing, nifti_volume_status, nifti_volume_set, nifti_volume_close
+}
+use fmri::surface_geom::{
+    fs_surface_parse, surface_vertex_normals, SGEO_OK, SGEO_ERR_FORMAT, SGEO_ERR_NUMERIC
+}
+use fmri::bbr::{
+    bbr_cost, bbr_estimate, BBR_OK, BBR_ERR_SHAPE, BBR_ERR_NUMERIC
+}
+
+fn expect(ok: bool, id: i64) -> i64 with IO {
+    if ok { return 0 }
+    print("B5_FAIL check=")
+    println(id)
+    1
+}
+
+fn near(a: f64, b: f64, tol: f64) -> bool {
+    abs(a - b) <= tol
+}
+
+fn raw_byte(src: string, idx: i64) -> i64 {
+    if idx < 0 { return 0 }
+    let v = src[idx as usize] as i64
+    if v < 0 { v + 256 } else { v }
+}
+
+fn read_doubles(path: string, out: &!NumericBuffer) -> i64 with IO, Alloc, Mut, Panic, Div {
+    let size = file_size(path)
+    if size <= 0 || size % 8 != 0 { return 0 - 1 }
+    let raw = read_file(path)
+    let n = size / 8
+    if numeric_buffer_resize(out, n) != 0 { return 0 - 2 }
+    var i: i64 = 0
+    while i < n {
+        var bits: i64 = 0
+        var b: i64 = 0
+        while b < 8 {
+            bits = bits | (raw_byte(raw, i * 8 + b) << (b * 8))
+            b = b + 1
+        }
+        if numeric_buffer_set(out, i, bits_to_f64(bits)) != 0 { return 0 - 2 }
+        i = i + 1
+    }
+    n
+}
+
+fn check_parse_and_normals() -> i64 with IO, Alloc, Mut, Panic, Div {
+    var bad = 0
+    var coords = numeric_buffer_new(0, 268435456)
+    var normals = numeric_buffer_new(0, 268435456)
+    var faces = integer_buffer_new(0, 268435456)
+    let path = "tests/fixtures/fmri/bbr_surface.fs"
+    let size: i64 = file_size(path)
+    let info = fs_surface_parse(read_file(path), size, &!coords, &!faces)
+    bad = bad + expect(info.status == SGEO_OK, 1)
+    bad = bad + expect(info.n_vertices == 10242, 2)
+    bad = bad + expect(info.n_faces == 20480, 3)
+    // Centroid at the volume centre (34.5 mm per axis): the relief terms
+    // are odd in pairs of direction cosines and average out.
+    var mx = 0.0
+    var my = 0.0
+    var mz = 0.0
+    var v: i64 = 0
+    while v < info.n_vertices {
+        mx = mx + numeric_buffer_at(&coords, 3 * v)
+        my = my + numeric_buffer_at(&coords, 3 * v + 1)
+        mz = mz + numeric_buffer_at(&coords, 3 * v + 2)
+        v = v + 1
+    }
+    let nf = info.n_vertices as f64
+    bad = bad + expect(near(mx / nf, 34.5, 0.25) && near(my / nf, 34.5, 0.25) && near(mz / nf, 34.5, 0.25), 4)
+    bad = bad + expect(surface_vertex_normals(&coords, &faces, info.n_vertices, info.n_faces, &!normals) == SGEO_OK, 5)
+    // Unit normals, pointing outward (positive radial component).
+    var unit_ok = true
+    var out_ok = true
+    v = 0
+    while v < info.n_vertices {
+        let ux = numeric_buffer_at(&coords, 3 * v) - 34.5
+        let uy = numeric_buffer_at(&coords, 3 * v + 1) - 34.5
+        let uz = numeric_buffer_at(&coords, 3 * v + 2) - 34.5
+        let nx = numeric_buffer_at(&normals, 3 * v)
+        let ny = numeric_buffer_at(&normals, 3 * v + 1)
+        let nz = numeric_buffer_at(&normals, 3 * v + 2)
+        let len = sqrt(nx * nx + ny * ny + nz * nz)
+        if !near(len, 1.0, 1.0e-12) { unit_ok = false }
+        if (ux * nx + uy * ny + uz * nz) <= 0.0 { out_ok = false }
+        v = v + 1
+    }
+    bad = bad + expect(unit_ok, 6)
+    bad = bad + expect(out_ok, 7)
+    // Truncated view of the same file refuses on format.
+    var c2 = numeric_buffer_new(0, 268435456)
+    var f2 = integer_buffer_new(0, 268435456)
+    let bad_hdr = fs_surface_parse(read_file(path), 100, &!c2, &!f2)
+    bad = bad + expect(bad_hdr.status == SGEO_ERR_FORMAT, 8)
+    let garbage = fs_surface_parse("abc", 3, &!c2, &!f2)
+    bad = bad + expect(garbage.status == SGEO_ERR_FORMAT, 9)
+    numeric_buffer_close(c2)
+    integer_buffer_close(f2)
+    // Tetrahedron: vertex 0 normal is -(1,1,1)/sqrt(3) for this winding.
+    var tc = numeric_buffer_new(12, 1048576)
+    var tn = numeric_buffer_new(0, 1048576)
+    var tf = integer_buffer_new(12, 1048576)
+    let _a = numeric_buffer_set(&!tc, 3, 1.0)
+    let _b = numeric_buffer_set(&!tc, 7, 1.0)
+    let _c = numeric_buffer_set(&!tc, 11, 1.0)
+    let idx: [i64; 12] = [0, 2, 1, 0, 1, 3, 1, 2, 3, 2, 0, 3]
+    var i: i64 = 0
+    while i < 12 {
+        let _s = integer_buffer_set(&!tf, i, idx[i as usize])
+        i = i + 1
+    }
+    bad = bad + expect(surface_vertex_normals(&tc, &tf, 4, 4, &!tn) == SGEO_OK, 10)
+    let u = 1.0 / sqrt(3.0)
+    bad = bad + expect(near(numeric_buffer_at(&tn, 0), 0.0 - u, 1.0e-12) && near(numeric_buffer_at(&tn, 1), 0.0 - u, 1.0e-12) && near(numeric_buffer_at(&tn, 2), 0.0 - u, 1.0e-12), 11)
+    // A vertex touched only by a degenerate (repeated-index) face refuses.
+    var df = integer_buffer_new(3, 1048576)
+    let _d = integer_buffer_set(&!df, 0, 0)
+    let _e = integer_buffer_set(&!df, 1, 0)
+    let _f = integer_buffer_set(&!df, 2, 1)
+    bad = bad + expect(surface_vertex_normals(&tc, &df, 4, 1, &!tn) == SGEO_ERR_NUMERIC, 12)
+    numeric_buffer_close(tc)
+    numeric_buffer_close(tn)
+    integer_buffer_close(tf)
+    integer_buffer_close(df)
+    numeric_buffer_close(coords)
+    numeric_buffer_close(normals)
+    integer_buffer_close(faces)
+    bad
+}
+
+fn check_cost_and_estimate() -> i64 with IO, Alloc, Mut, Panic, Div {
+    var bad = 0
+    // Linear field I = 10 + 2x on an 8^3 grid at 1 mm: trilinear is exact.
+    var vol = nifti_volume_new(8, 8, 8, 1, 1048576)
+    bad = bad + expect(nifti_volume_status(&vol) == 0, 20)
+    nifti_volume_set_spacing(&!vol, 1.0, 1.0, 1.0, 1.0)
+    var i: i64 = 0
+    while i < 512 {
+        let _s = nifti_volume_set(&!vol, i, 10.0 + 2.0 * ((i % 8) as f64))
+        i = i + 1
+    }
+    // 25 vertices on the plane x=4 mm, normals +x.
+    var verts = numeric_buffer_new(75, 1048576)
+    var norms = numeric_buffer_new(75, 1048576)
+    var params = numeric_buffer_new(6, 1048576)
+    var v: i64 = 0
+    var gy: i64 = 0
+    while gy < 5 {
+        var gz: i64 = 0
+        while gz < 5 {
+            let _a = numeric_buffer_set(&!verts, 3 * v, 4.0)
+            let _b = numeric_buffer_set(&!verts, 3 * v + 1, (2 + gy) as f64)
+            let _c = numeric_buffer_set(&!verts, 3 * v + 2, (2 + gz) as f64)
+            let _d = numeric_buffer_set(&!norms, 3 * v, 1.0)
+            v = v + 1
+            gz = gz + 1
+        }
+        gy = gy + 1
+    }
+    // I(p+) = 20, I(p-) = 16 at delta 1: cost = 4/18 = 2/9.
+    let (cpos, used_pos, st_pos) = bbr_cost(&vol, &verts, &norms, 25, &params, 1.0, 1.0)
+    bad = bad + expect(st_pos == BBR_OK && used_pos == 25, 21)
+    bad = bad + expect(near(cpos, 2.0 / 9.0, 1.0e-12), 22)
+    let (cneg, used_neg, st_neg) = bbr_cost(&vol, &verts, &norms, 25, &params, 1.0, -1.0)
+    bad = bad + expect(st_neg == BBR_OK && near(cneg, 0.0 - 2.0 / 9.0, 1.0e-12), 23)
+    // Refusals: delta 0, sign not +-1, params of wrong length.
+    let (_, _, st_d) = bbr_cost(&vol, &verts, &norms, 25, &params, 0.0, 1.0)
+    bad = bad + expect(st_d == BBR_ERR_SHAPE, 24)
+    let (_, _, st_s) = bbr_cost(&vol, &verts, &norms, 25, &params, 1.0, 0.5)
+    bad = bad + expect(st_s == BBR_ERR_SHAPE, 25)
+    var short = numeric_buffer_new(5, 1048576)
+    let (_, _, st_p) = bbr_cost(&vol, &verts, &norms, 25, &short, 1.0, 1.0)
+    bad = bad + expect(st_p == BBR_ERR_SHAPE, 26)
+    // A surface far outside the field of view has no usable vertex.
+    var far = numeric_buffer_new(75, 1048576)
+    v = 0
+    while v < 25 {
+        let _g = numeric_buffer_set(&!far, 3 * v, 500.0)
+        v = v + 1
+    }
+    let (_, _, st_far) = bbr_cost(&vol, &far, &norms, 25, &params, 1.0, 1.0)
+    bad = bad + expect(st_far == BBR_ERR_NUMERIC, 27)
+    numeric_buffer_close(far)
+    numeric_buffer_close(short)
+    nifti_volume_close(vol)
+
+    // Full recovery on the committed fixture pair.
+    var coords = numeric_buffer_new(0, 268435456)
+    var normals = numeric_buffer_new(0, 268435456)
+    var all = numeric_buffer_new(0, 268435456)
+    var p_out = numeric_buffer_new(0, 268435456)
+    var p_init = numeric_buffer_new(0, 268435456)
+    var faces = integer_buffer_new(0, 268435456)
+    let spath = "tests/fixtures/fmri/bbr_surface.fs"
+    let info = fs_surface_parse(read_file(spath), file_size(spath), &!coords, &!faces)
+    bad = bad + expect(info.status == SGEO_OK, 30)
+    bad = bad + expect(surface_vertex_normals(&coords, &faces, info.n_vertices, info.n_faces, &!normals) == SGEO_OK, 31)
+    let n_all = read_doubles("tests/fixtures/fmri/bbr_series.f64", &!all)
+    bad = bad + expect(n_all == 12 + 24 * 24 * 24, 32)
+    var epi = nifti_volume_new(24, 24, 24, 1, 268435456)
+    nifti_volume_set_spacing(&!epi, 3.0, 3.0, 3.0, 1.0)
+    i = 0
+    while i < 24 * 24 * 24 {
+        let _u = nifti_volume_set(&!epi, i, numeric_buffer_at(&all, 12 + i))
+        i = i + 1
+    }
+    let est = bbr_estimate(&epi, &coords, &normals, info.n_vertices, 1.0, 1.0, &p_init, &!p_out, 40)
+    bad = bad + expect(est.status == BBR_OK, 33)
+    bad = bad + expect(est.cost_final > est.cost_initial, 34)
+    bad = bad + expect(est.used_vertices > 9000, 35)
+    var rec_ok = true
+    var j: i64 = 0
+    while j < 6 {
+        let truth = numeric_buffer_at(&all, 6 + j)
+        let tol = if j < 3 { 0.15 } else { 0.05 }
+        if !near(numeric_buffer_at(&p_out, j), truth, tol) { rec_ok = false }
+        j = j + 1
+    }
+    bad = bad + expect(rec_ok, 36)
+    // p_init of a wrong length refuses.
+    var bad_init = numeric_buffer_new(3, 1048576)
+    let est2 = bbr_estimate(&epi, &coords, &normals, info.n_vertices, 1.0, 1.0, &bad_init, &!p_out, 40)
+    bad = bad + expect(est2.status == BBR_ERR_SHAPE, 37)
+    numeric_buffer_close(bad_init)
+    nifti_volume_close(epi)
+    numeric_buffer_close(coords)
+    numeric_buffer_close(normals)
+    numeric_buffer_close(all)
+    numeric_buffer_close(p_out)
+    numeric_buffer_close(p_init)
+    numeric_buffer_close(verts)
+    numeric_buffer_close(norms)
+    numeric_buffer_close(params)
+    integer_buffer_close(faces)
+    bad
+}
+
+fn main() -> i32 with IO, Alloc, Mut, Panic, Div {
+    var bad = 0
+    bad = bad + check_parse_and_normals()
+    bad = bad + check_cost_and_estimate()
+    if bad != 0 {
+        print("B5_FAIL total=")
+        println(bad)
+        return 1
+    }
+    print("B5_BBR_OK\n")
+    0
+}

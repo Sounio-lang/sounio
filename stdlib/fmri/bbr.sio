@@ -1,0 +1,553 @@
+// fmri::bbr — boundary-based registration of BOLD to T1 (line 11, B5).
+//
+// BBR (Greve & Fischl 2009) aligns a functional volume to the anatomy by
+// the gray/white boundary: at the correct alignment, the white-matter
+// surface sits exactly where the EPI intensity changes fastest along the
+// surface normal. This module estimates the rigid surface->EPI map that
+// maximizes the mean relative intensity contrast across the boundary,
+// sampled at +/- delta along each vertex normal:
+//
+//   c_v = sign * (I(p+) - I(p-)) / ((I(p+) + I(p-)) / 2)
+//
+// sign is +1 when intensity increases outward across the surface (T2*
+// EPI: gray matter outside the white surface is brighter than white
+// matter inside), -1 for the opposite contrast (T1-weighted moving
+// image). Vertices whose sample points leave the volume, or whose mean
+// sampled intensity is not positive (outside the brain), are skipped and
+// counted; fewer than 16 usable vertices is a numeric refusal, because
+// the surface then says nothing about this volume.
+//
+// Frame and parameter convention, stated plainly. Vertices and normals
+// are given in millimetres in the EPI voxel-mm frame — the frame where
+// EPI voxel (x, y, z) has its centre at (x*dx, y*dy, z*dz), the same
+// convention as fmri::motion — after the caller's initial alignment.
+// FreeSurfer surfaces live in tkRAS; the tkRAS->EPI bridge needs both
+// volume geometries and belongs to the parity wiring (B7), not here.
+// Parameters p = [tx, ty, tz (mm), rx, ry, rz (rad)] map a surface point
+// v to its EPI position R (v - c) + c + t with R = Rz Ry Rx about the
+// EPI grid centre c, matching motion's convention. The estimated p is
+// the surface->EPI map; BOLD->T1 resampling uses its inverse.
+//
+// Estimation is Levenberg-damped Gauss-Newton ascent on the mean
+// contrast (analytic Jacobian from central-difference image gradients,
+// trust-capped steps accepted only when the measured cost increases).
+// Like the motion estimator this is a local optimizer: it refines an
+// alignment that is already within a few millimetres, which is exactly
+// how BBR is used after a coarse whole-head registration. Accuracy
+// floor on the gate's synthetic (10242-vertex boundary, 3 mm voxels):
+// the sampled cost's own maximum sits ~0.07 mm / ~0.03 rad from the
+// continuous ground truth — a boundary method at EPI resolution
+// cannot claim more here, and the receipt says so.
+//
+// Scope refusals: the EPI must be a single 3D volume (nt == 1; average
+// the series first), its affine axis-aligned with B1 spacing, delta
+// positive and finite, sign exactly +1 or -1.
+//
+// External corroboration target (station spec): fMRIPrep's BOLD->T1
+// transforms on ds003720 — that comparison belongs to B7 parity; here
+// the anchors are analytic ground truth and the C++23 twin.
+
+use math::pure::{sin, cos, sqrt, abs, is_finite}
+use collections::numeric_buffer::{
+    NumericBuffer, numeric_buffer_resize, numeric_buffer_len,
+    numeric_buffer_at, numeric_buffer_set
+}
+use fmri::nifti::{
+    NiftiVolume, nifti_volume_status, nifti_volume_at, nifti_volume_affine_at
+}
+
+pub const BBR_OK: i64 = 0
+pub const BBR_ERR_SHAPE: i64 = 1     // dims, counts, delta, sign
+pub const BBR_ERR_BUFFER: i64 = 2    // caller buffer budget or allocation
+pub const BBR_ERR_NUMERIC: i64 = 3   // too few usable vertices, non-finite
+pub const BBR_ERR_AFFINE: i64 = 4    // affine not axis-aligned
+
+pub struct BbrEstimateInfo {
+    pub status: i64,
+    pub iterations: i64,
+    pub cost_initial: f64,
+    pub cost_final: f64,
+    pub used_vertices: i64,
+}
+
+fn bbr_fail_info(code: i64) -> BbrEstimateInfo {
+    BbrEstimateInfo { status: code, iterations: 0, cost_initial: 0.0, cost_final: 0.0, used_vertices: 0 }
+}
+
+// ============================================================================
+// RIGID GEOMETRY AND SAMPLING (mirrors fmri::motion's house scheme)
+// ============================================================================
+
+fn bbr_rot(rx: f64, ry: f64, rz: f64, out: &![f64; 9]) with Mut, Panic, Div {
+    let ca = cos(rx)
+    let sa = sin(rx)
+    let cb = cos(ry)
+    let sb = sin(ry)
+    let cc = cos(rz)
+    let sc = sin(rz)
+    out[0] = cc * cb
+    out[1] = cc * sb * sa - sc * ca
+    out[2] = cc * sb * ca + sc * sa
+    out[3] = sc * cb
+    out[4] = sc * sb * sa + cc * ca
+    out[5] = sc * sb * ca - cc * sa
+    out[6] = 0.0 - sb
+    out[7] = cb * sa
+    out[8] = cb * ca
+}
+
+fn bbr_rot_deriv(rx: f64, ry: f64, rz: f64, which: i64, out: &![f64; 9]) with Mut, Panic, Div {
+    let ca = cos(rx)
+    let sa = sin(rx)
+    let cb = cos(ry)
+    let sb = sin(ry)
+    let cc = cos(rz)
+    let sc = sin(rz)
+    if which == 3 {
+        out[0] = 0.0
+        out[1] = cc * sb * ca + sc * sa
+        out[2] = sc * ca - cc * sb * sa
+        out[3] = 0.0
+        out[4] = sc * sb * ca - cc * sa
+        out[5] = 0.0 - (sc * sb * sa + cc * ca)
+        out[6] = 0.0
+        out[7] = cb * ca
+        out[8] = 0.0 - cb * sa
+    } else if which == 4 {
+        out[0] = 0.0 - cc * sb
+        out[1] = cc * cb * sa
+        out[2] = cc * cb * ca
+        out[3] = 0.0 - sc * sb
+        out[4] = sc * cb * sa
+        out[5] = sc * cb * ca
+        out[6] = 0.0 - cb
+        out[7] = 0.0 - sb * sa
+        out[8] = 0.0 - sb * ca
+    } else {
+        out[0] = 0.0 - sc * cb
+        out[1] = 0.0 - (sc * sb * sa + cc * ca)
+        out[2] = cc * sa - sc * sb * ca
+        out[3] = cc * cb
+        out[4] = cc * sb * sa - sc * ca
+        out[5] = cc * sb * ca + sc * sa
+        out[6] = 0.0
+        out[7] = 0.0
+        out[8] = 0.0
+    }
+}
+
+fn bbr_clamp(v: f64, hi: i64) -> f64 {
+    if v < 0.0 { return 0.0 }
+    let h = (hi - 1) as f64
+    if v > h { return h }
+    v
+}
+
+fn bbr_sample(vol: &NiftiVolume, x: f64, y: f64, z: f64) -> f64 with Mut, Panic, Div {
+    let cx = bbr_clamp(x, vol.nx)
+    let cy = bbr_clamp(y, vol.ny)
+    let cz = bbr_clamp(z, vol.nz)
+    let x0 = cx as i64
+    let y0 = cy as i64
+    let z0 = cz as i64
+    var x1 = x0 + 1
+    var y1 = y0 + 1
+    var z1 = z0 + 1
+    if x1 > vol.nx - 1 { x1 = vol.nx - 1 }
+    if y1 > vol.ny - 1 { y1 = vol.ny - 1 }
+    if z1 > vol.nz - 1 { z1 = vol.nz - 1 }
+    let fx = cx - (x0 as f64)
+    let fy = cy - (y0 as f64)
+    let fz = cz - (z0 as f64)
+    let sx = vol.nx
+    let sy = vol.nx * vol.ny
+    let c000 = nifti_volume_at(vol, x0 + sx * y0 + sy * z0)
+    let c100 = nifti_volume_at(vol, x1 + sx * y0 + sy * z0)
+    let c010 = nifti_volume_at(vol, x0 + sx * y1 + sy * z0)
+    let c110 = nifti_volume_at(vol, x1 + sx * y1 + sy * z0)
+    let c001 = nifti_volume_at(vol, x0 + sx * y0 + sy * z1)
+    let c101 = nifti_volume_at(vol, x1 + sx * y0 + sy * z1)
+    let c011 = nifti_volume_at(vol, x0 + sx * y1 + sy * z1)
+    let c111 = nifti_volume_at(vol, x1 + sx * y1 + sy * z1)
+    let v00 = c000 + (c100 - c000) * fx
+    let v10 = c010 + (c110 - c010) * fx
+    let v01 = c001 + (c101 - c001) * fx
+    let v11 = c011 + (c111 - c011) * fx
+    let v0 = v00 + (v10 - v00) * fy
+    let v1 = v01 + (v11 - v01) * fy
+    v0 + (v1 - v0) * fz
+}
+
+fn bbr_inside(vol: &NiftiVolume, x: f64, y: f64, z: f64) -> bool {
+    x >= 0.0 && x <= ((vol.nx - 1) as f64) && y >= 0.0 && y <= ((vol.ny - 1) as f64) && z >= 0.0 && z <= ((vol.nz - 1) as f64)
+}
+
+fn bbr_affine_axis_aligned(vol: &NiftiVolume) -> bool {
+    var r: i64 = 0
+    while r < 3 {
+        let diag = abs(nifti_volume_affine_at(vol, r, r))
+        if !(diag > 0.0) { return false }
+        var c: i64 = 0
+        while c < 3 {
+            if c != r && abs(nifti_volume_affine_at(vol, r, c)) > 0.001 * diag { return false }
+            c = c + 1
+        }
+        r = r + 1
+    }
+    true
+}
+
+fn bbr_spacing_ok(vol: &NiftiVolume) -> bool {
+    is_finite(vol.dx_mm) && is_finite(vol.dy_mm) && is_finite(vol.dz_mm) && vol.dx_mm > 0.0 && vol.dy_mm > 0.0 && vol.dz_mm > 0.0
+}
+
+fn bbr_shapes_ok(epi: &NiftiVolume, verts: &NumericBuffer, normals: &NumericBuffer, n_vertices: i64, delta_mm: f64, sign: f64, vol_status: i64) -> i64 {
+    if vol_status != 0 || epi.nt != 1 { return BBR_ERR_SHAPE }
+    if !bbr_spacing_ok(epi) { return BBR_ERR_SHAPE }
+    if !bbr_affine_axis_aligned(epi) { return BBR_ERR_AFFINE }
+    if n_vertices < 3 { return BBR_ERR_SHAPE }
+    if numeric_buffer_len(verts) != 3 * n_vertices || numeric_buffer_len(normals) != 3 * n_vertices { return BBR_ERR_SHAPE }
+    if !is_finite(delta_mm) || !(delta_mm > 0.0) { return BBR_ERR_SHAPE }
+    if sign != 1.0 && sign != -1.0 { return BBR_ERR_SHAPE }
+    BBR_OK
+}
+
+// Mapped sample points (voxel coordinates) for vertex v at offsets
+// +/- delta along its normal, under params p.
+fn bbr_map_pair(epi: &NiftiVolume, rot: [f64; 9], p: [f64; 6], vx: f64, vy: f64, vz: f64, nx: f64, ny: f64, nz: f64, delta_mm: f64, plus: &![f64; 3], minus: &![f64; 3]) with Mut {
+    let ccx = ((epi.nx - 1) as f64) * 0.5 * epi.dx_mm
+    let ccy = ((epi.ny - 1) as f64) * 0.5 * epi.dy_mm
+    let ccz = ((epi.nz - 1) as f64) * 0.5 * epi.dz_mm
+    let sxp = vx + delta_mm * nx - ccx
+    let syp = vy + delta_mm * ny - ccy
+    let szp = vz + delta_mm * nz - ccz
+    let sxm = vx - delta_mm * nx - ccx
+    let sym = vy - delta_mm * ny - ccy
+    let szm = vz - delta_mm * nz - ccz
+    plus[0] = (rot[0] * sxp + rot[1] * syp + rot[2] * szp + ccx + p[0]) / epi.dx_mm
+    plus[1] = (rot[3] * sxp + rot[4] * syp + rot[5] * szp + ccy + p[1]) / epi.dy_mm
+    plus[2] = (rot[6] * sxp + rot[7] * syp + rot[8] * szp + ccz + p[2]) / epi.dz_mm
+    minus[0] = (rot[0] * sxm + rot[1] * sym + rot[2] * szm + ccx + p[0]) / epi.dx_mm
+    minus[1] = (rot[3] * sxm + rot[4] * sym + rot[5] * szm + ccy + p[1]) / epi.dy_mm
+    minus[2] = (rot[6] * sxm + rot[7] * sym + rot[8] * szm + ccz + p[2]) / epi.dz_mm
+}
+
+// Mean relative boundary contrast at params p. Returns
+// (cost, used_vertices, status).
+fn bbr_cost_at(epi: &NiftiVolume, verts: &NumericBuffer, normals: &NumericBuffer, n_vertices: i64, p: [f64; 6], delta_mm: f64, sign: f64) -> (f64, i64, i64) with Mut, Panic, Div {
+    var rot: [f64; 9] = [0.0; 9]
+    bbr_rot(p[3], p[4], p[5], &!rot)
+    var sum = 0.0
+    var used: i64 = 0
+    var v: i64 = 0
+    while v < n_vertices {
+        let vx = numeric_buffer_at(verts, 3 * v)
+        let vy = numeric_buffer_at(verts, 3 * v + 1)
+        let vz = numeric_buffer_at(verts, 3 * v + 2)
+        let nx = numeric_buffer_at(normals, 3 * v)
+        let ny = numeric_buffer_at(normals, 3 * v + 1)
+        let nz = numeric_buffer_at(normals, 3 * v + 2)
+        var plus: [f64; 3] = [0.0; 3]
+        var minus: [f64; 3] = [0.0; 3]
+        bbr_map_pair(epi, rot, p, vx, vy, vz, nx, ny, nz, delta_mm, &!plus, &!minus)
+        if bbr_inside(epi, plus[0], plus[1], plus[2]) && bbr_inside(epi, minus[0], minus[1], minus[2]) {
+            let ip = bbr_sample(epi, plus[0], plus[1], plus[2])
+            let im = bbr_sample(epi, minus[0], minus[1], minus[2])
+            let denom = 0.5 * (ip + im)
+            if denom > 0.0 && is_finite(denom) {
+                sum = sum + sign * (ip - im) / denom
+                used = used + 1
+            }
+        }
+        v = v + 1
+    }
+    if used < 16 { return (0.0, used, BBR_ERR_NUMERIC) }
+    let cost = sum / (used as f64)
+    if !is_finite(cost) { return (0.0, used, BBR_ERR_NUMERIC) }
+    (cost, used, BBR_OK)
+}
+
+// Boundary contrast of the given alignment, for callers who only want
+// to score one (e.g. comparing a native estimate with an external
+// transform at B7 parity). params must hold exactly 6 values.
+// Returns (cost, used_vertices, status).
+pub fn bbr_cost(epi: &NiftiVolume, verts: &NumericBuffer, normals: &NumericBuffer, n_vertices: i64, params: &NumericBuffer, delta_mm: f64, sign: f64) -> (f64, i64, i64) with Mut, Panic, Div {
+    let st = bbr_shapes_ok(epi, verts, normals, n_vertices, delta_mm, sign, nifti_volume_status(epi))
+    if st != BBR_OK { return (0.0, 0, st) }
+    if numeric_buffer_len(params) != 6 { return (0.0, 0, BBR_ERR_SHAPE) }
+    var p: [f64; 6] = [0.0; 6]
+    var j: i64 = 0
+    while j < 6 {
+        p[j as usize] = numeric_buffer_at(params, j)
+        if !is_finite(p[j as usize]) { return (0.0, 0, BBR_ERR_NUMERIC) }
+        j = j + 1
+    }
+    bbr_cost_at(epi, verts, normals, n_vertices, p, delta_mm, sign)
+}
+
+// Solve A x = b for symmetric positive definite 6x6 A by Cholesky.
+fn bbr_solve6(a: [f64; 36], b: [f64; 6], x: &![f64; 6]) -> bool with Mut, Panic, Div {
+    var l: [f64; 36] = [0.0; 36]
+    var i: i64 = 0
+    while i < 6 {
+        var j: i64 = 0
+        while j <= i {
+            var s = a[(i * 6 + j) as usize]
+            var k: i64 = 0
+            while k < j {
+                s = s - l[(i * 6 + k) as usize] * l[(j * 6 + k) as usize]
+                k = k + 1
+            }
+            if i == j {
+                if !(s > 0.0) || !is_finite(s) { return false }
+                l[(i * 6 + i) as usize] = sqrt(s)
+            } else {
+                l[(i * 6 + j) as usize] = s / l[(j * 6 + j) as usize]
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    var y: [f64; 6] = [0.0; 6]
+    i = 0
+    while i < 6 {
+        var s = b[i as usize]
+        var k: i64 = 0
+        while k < i {
+            s = s - l[(i * 6 + k) as usize] * y[k as usize]
+            k = k + 1
+        }
+        y[i as usize] = s / l[(i * 6 + i) as usize]
+        i = i + 1
+    }
+    i = 5
+    while i >= 0 {
+        var s = y[i as usize]
+        var k: i64 = i + 1
+        while k < 6 {
+            s = s - l[(k * 6 + i) as usize] * x[k as usize]
+            k = k + 1
+        }
+        x[i as usize] = s / l[(i * 6 + i) as usize]
+        i = i - 1
+    }
+    true
+}
+
+// Image gradient per voxel at a sample point (central differences).
+fn bbr_grad(epi: &NiftiVolume, w: [f64; 3], out: &![f64; 3]) with Mut, Panic, Div {
+    out[0] = (bbr_sample(epi, w[0] + 1.0, w[1], w[2]) - bbr_sample(epi, w[0] - 1.0, w[1], w[2])) * 0.5
+    out[1] = (bbr_sample(epi, w[0], w[1] + 1.0, w[2]) - bbr_sample(epi, w[0], w[1] - 1.0, w[2])) * 0.5
+    out[2] = (bbr_sample(epi, w[0], w[1], w[2] + 1.0) - bbr_sample(epi, w[0], w[1], w[2] - 1.0)) * 0.5
+}
+
+// Estimate the surface->EPI rigid parameters maximizing boundary
+// contrast. p_init of length 0 starts at identity; of length 6 it is
+// the initial guess. params_out is resized to 6 and always receives
+// the best parameters found, even when the cost never improves.
+pub fn bbr_estimate(epi: &NiftiVolume, verts: &NumericBuffer, normals: &NumericBuffer, n_vertices: i64, delta_mm: f64, sign: f64, p_init: &NumericBuffer, params_out: &!NumericBuffer, max_iter: i64) -> BbrEstimateInfo with Alloc, Mut, Panic, Div {
+    let st = bbr_shapes_ok(epi, verts, normals, n_vertices, delta_mm, sign, nifti_volume_status(epi))
+    if st != BBR_OK { return bbr_fail_info(st) }
+    var p: [f64; 6] = [0.0; 6]
+    let n_init = numeric_buffer_len(p_init)
+    if n_init == 6 {
+        var j: i64 = 0
+        while j < 6 {
+            p[j as usize] = numeric_buffer_at(p_init, j)
+            if !is_finite(p[j as usize]) { return bbr_fail_info(BBR_ERR_NUMERIC) }
+            j = j + 1
+        }
+    } else if n_init != 0 {
+        return bbr_fail_info(BBR_ERR_SHAPE)
+    }
+    if numeric_buffer_resize(params_out, 6) != 0 { return bbr_fail_info(BBR_ERR_BUFFER) }
+    let iters_cap = if max_iter > 0 { max_iter } else { 24 }
+    let ccx = ((epi.nx - 1) as f64) * 0.5 * epi.dx_mm
+    let ccy = ((epi.ny - 1) as f64) * 0.5 * epi.dy_mm
+    let ccz = ((epi.nz - 1) as f64) * 0.5 * epi.dz_mm
+
+    let (cost_start, used_start, cst) = bbr_cost_at(epi, verts, normals, n_vertices, p, delta_mm, sign)
+    if cst != BBR_OK {
+        var j: i64 = 0
+        while j < 6 {
+            let _w = numeric_buffer_set(params_out, j, p[j as usize])
+            j = j + 1
+        }
+        return BbrEstimateInfo { status: cst, iterations: 0, cost_initial: 0.0, cost_final: 0.0, used_vertices: used_start }
+    }
+    var cost = cost_start
+    var used = used_start
+    var status = BBR_OK
+    var iter: i64 = 0
+    var done = false
+    while iter < iters_cap && !done && status == BBR_OK {
+        var rot: [f64; 9] = [0.0; 9]
+        var d0: [f64; 9] = [0.0; 9]
+        var d1: [f64; 9] = [0.0; 9]
+        var d2: [f64; 9] = [0.0; 9]
+        bbr_rot(p[3], p[4], p[5], &!rot)
+        bbr_rot_deriv(p[3], p[4], p[5], 3, &!d0)
+        bbr_rot_deriv(p[3], p[4], p[5], 4, &!d1)
+        bbr_rot_deriv(p[3], p[4], p[5], 5, &!d2)
+        let pc: [f64; 6] = [p[0], p[1], p[2], p[3], p[4], p[5]]
+        var a: [f64; 36] = [0.0; 36]
+        var g: [f64; 6] = [0.0; 6]
+        var v: i64 = 0
+        while v < n_vertices {
+            let vx = numeric_buffer_at(verts, 3 * v)
+            let vy = numeric_buffer_at(verts, 3 * v + 1)
+            let vz = numeric_buffer_at(verts, 3 * v + 2)
+            let nx = numeric_buffer_at(normals, 3 * v)
+            let ny = numeric_buffer_at(normals, 3 * v + 1)
+            let nz = numeric_buffer_at(normals, 3 * v + 2)
+            var plus: [f64; 3] = [0.0; 3]
+            var minus: [f64; 3] = [0.0; 3]
+            bbr_map_pair(epi, rot, pc, vx, vy, vz, nx, ny, nz, delta_mm, &!plus, &!minus)
+            if bbr_inside(epi, plus[0], plus[1], plus[2]) && bbr_inside(epi, minus[0], minus[1], minus[2]) {
+                let ip = bbr_sample(epi, plus[0], plus[1], plus[2])
+                let im = bbr_sample(epi, minus[0], minus[1], minus[2])
+                let denom = 0.5 * (ip + im)
+                if denom > 0.0 && is_finite(denom) {
+                    var gp: [f64; 3] = [0.0; 3]
+                    var gm: [f64; 3] = [0.0; 3]
+                    bbr_grad(epi, plus, &!gp)
+                    bbr_grad(epi, minus, &!gm)
+                    // d/dtheta of the two sample positions, in voxel units.
+                    let spx = vx + delta_mm * nx - ccx
+                    let spy = vy + delta_mm * ny - ccy
+                    let spz = vz + delta_mm * nz - ccz
+                    let smx = vx - delta_mm * nx - ccx
+                    let smy = vy - delta_mm * ny - ccy
+                    let smz = vz - delta_mm * nz - ccz
+                    var jac: [f64; 6] = [0.0; 6]
+                    var th: i64 = 0
+                    while th < 6 {
+                        var dpp: [f64; 3] = [0.0; 3]
+                        var dpm: [f64; 3] = [0.0; 3]
+                        if th == 0 {
+                            dpp = [1.0 / epi.dx_mm, 0.0, 0.0]
+                            dpm = [1.0 / epi.dx_mm, 0.0, 0.0]
+                        } else if th == 1 {
+                            dpp = [0.0, 1.0 / epi.dy_mm, 0.0]
+                            dpm = [0.0, 1.0 / epi.dy_mm, 0.0]
+                        } else if th == 2 {
+                            dpp = [0.0, 0.0, 1.0 / epi.dz_mm]
+                            dpm = [0.0, 0.0, 1.0 / epi.dz_mm]
+                        } else {
+                            let d = if th == 3 { d0 } else if th == 4 { d1 } else { d2 }
+                            dpp[0] = (d[0] * spx + d[1] * spy + d[2] * spz) / epi.dx_mm
+                            dpp[1] = (d[3] * spx + d[4] * spy + d[5] * spz) / epi.dy_mm
+                            dpp[2] = (d[6] * spx + d[7] * spy + d[8] * spz) / epi.dz_mm
+                            dpm[0] = (d[0] * smx + d[1] * smy + d[2] * smz) / epi.dx_mm
+                            dpm[1] = (d[3] * smx + d[4] * smy + d[5] * smz) / epi.dy_mm
+                            dpm[2] = (d[6] * smx + d[7] * smy + d[8] * smz) / epi.dz_mm
+                        }
+                        let dip = gp[0] * dpp[0] + gp[1] * dpp[1] + gp[2] * dpp[2]
+                        let dim = gm[0] * dpm[0] + gm[1] * dpm[1] + gm[2] * dpm[2]
+                        let dnum = dip - dim
+                        let dden = 0.5 * (dip + dim)
+                        jac[th as usize] = sign * (dnum * denom - (ip - im) * dden) / (denom * denom)
+                        th = th + 1
+                    }
+                    var r1: i64 = 0
+                    while r1 < 6 {
+                        g[r1 as usize] = g[r1 as usize] + jac[r1 as usize]
+                        var c1: i64 = 0
+                        while c1 < 6 {
+                            a[(r1 * 6 + c1) as usize] = a[(r1 * 6 + c1) as usize] + jac[r1 as usize] * jac[c1 as usize]
+                            c1 = c1 + 1
+                        }
+                        r1 = r1 + 1
+                    }
+                }
+            }
+            v = v + 1
+        }
+        // Levenberg ascent with a trust cap: the solved step is scaled
+        // so no translation exceeds 1 mm and no rotation 0.01 rad, then
+        // halved until the measured cost increases; damping escalates
+        // only when no halving of the step improves. The cap matters:
+        // the raw GN step for a mean (not sum-of-squares) objective is
+        // systematically oversized, and lambda alone then trades wild
+        // steps for crawls (measured on the twin fixture: worst
+        // translation recovery 1.03 mm without the cap, 0.07 mm with).
+        var trace = 0.0
+        var di: i64 = 0
+        while di < 6 {
+            trace = trace + a[(di * 6 + di) as usize]
+            di = di + 1
+        }
+        var improved = false
+        var lam_scale = 0.0
+        var trial: i64 = 0
+        while trial < 7 && !improved {
+            var aa: [f64; 36] = a
+            if lam_scale > 0.0 {
+                let lam = lam_scale * (trace / 6.0 + 0.000000000001)
+                var dj: i64 = 0
+                while dj < 6 {
+                    aa[(dj * 6 + dj) as usize] = aa[(dj * 6 + dj) as usize] + lam
+                    dj = dj + 1
+                }
+            }
+            var step: [f64; 6] = [0.0; 6]
+            if bbr_solve6(aa, g, &!step) {
+                var max_t = 0.0
+                var max_r = 0.0
+                var si: i64 = 0
+                while si < 6 {
+                    let ad = abs(step[si as usize])
+                    if si < 3 && ad > max_t { max_t = ad }
+                    if si >= 3 && ad > max_r { max_r = ad }
+                    si = si + 1
+                }
+                var cap = 1.0
+                if max_t > 1.0 { cap = 1.0 / max_t }
+                if max_r > 0.0 && 0.01 / max_r < cap { cap = 0.01 / max_r }
+                var scale = cap
+                var halvings: i64 = 0
+                while halvings < 8 && !improved {
+                    var cand: [f64; 6] = [0.0; 6]
+                    var finite = true
+                    var pi2: i64 = 0
+                    while pi2 < 6 {
+                        cand[pi2 as usize] = pc[pi2 as usize] + step[pi2 as usize] * scale
+                        if !is_finite(cand[pi2 as usize]) { finite = false }
+                        pi2 = pi2 + 1
+                    }
+                    if finite {
+                        let (c_new, u_new, st_new) = bbr_cost_at(epi, verts, normals, n_vertices, cand, delta_mm, sign)
+                        if st_new == BBR_OK && c_new > cost {
+                            var step_t = 0.0
+                            var step_r = 0.0
+                            var pi3: i64 = 0
+                            while pi3 < 6 {
+                                p[pi3 as usize] = cand[pi3 as usize]
+                                let ad = abs(step[pi3 as usize] * scale)
+                                if pi3 < 3 && ad > step_t { step_t = ad }
+                                if pi3 >= 3 && ad > step_r { step_r = ad }
+                                pi3 = pi3 + 1
+                            }
+                            cost = c_new
+                            used = u_new
+                            improved = true
+                            iter = iter + 1
+                            if step_t < 0.0001 && step_r < 0.00001 { done = true }
+                        }
+                    }
+                    scale = scale * 0.5
+                    halvings = halvings + 1
+                }
+            }
+            lam_scale = if lam_scale == 0.0 { 0.001 } else { lam_scale * 10.0 }
+            trial = trial + 1
+        }
+        if !improved { done = true }
+    }
+    var j: i64 = 0
+    while j < 6 && status == BBR_OK {
+        if numeric_buffer_set(params_out, j, p[j as usize]) != 0 { status = BBR_ERR_BUFFER }
+        j = j + 1
+    }
+    BbrEstimateInfo { status: status, iterations: iter, cost_initial: cost_start, cost_final: cost, used_vertices: used }
+}

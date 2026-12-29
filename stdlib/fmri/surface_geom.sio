@@ -1,0 +1,165 @@
+// fmri::surface_geom — FreeSurfer binary surface geometry (line 11, B5).
+//
+// Reads the triangular FreeSurfer surface format (surf/lh.white and
+// friends, as recon-all writes them and fMRIPrep carries them):
+//
+//   3-byte big-endian magic 16777214, a create-stamp line and one more
+//   newline-terminated line (both skipped), then big-endian int32
+//   vertex and face counts, float32 vertex coordinates (mm, FreeSurfer
+//   surface RAS / tkRAS), and int32 triangle indices.
+//
+// Coordinates pass through untouched: they are in the surface's own
+// tkRAS frame, NOT in any volume's voxel frame. Bridging tkRAS to a
+// BOLD volume needs the two volume geometries (the file's optional
+// volume-info trailer is ignored here, as nibabel does by default);
+// that wiring is B7's. Quad files (magic 16777215 / 16777213, the
+// pre-2004 format) are refused: modern FreeSurfer writes triangles.
+//
+// Vertex normals are area-weighted averages of the incident face
+// normals, following face winding (outward for FreeSurfer surfaces).
+// A vertex touched by no non-degenerate face has no normal and is
+// refused, not silently zeroed.
+
+use math::pure::{sqrt, is_finite}
+use collections::numeric_buffer::{
+    NumericBuffer, numeric_buffer_resize, numeric_buffer_len,
+    numeric_buffer_at, numeric_buffer_set
+}
+use collections::integer_buffer::{
+    IntegerBuffer, integer_buffer_resize, integer_buffer_len,
+    integer_buffer_at, integer_buffer_set
+}
+use fmri::surface_io::{f32_bits_to_f64}
+
+pub const SGEO_OK: i64 = 0
+pub const SGEO_ERR_SHAPE: i64 = 1    // caller-side dims/counts mismatch
+pub const SGEO_ERR_BUFFER: i64 = 2   // caller buffer budget or allocation
+pub const SGEO_ERR_NUMERIC: i64 = 3  // degenerate geometry (no normal)
+pub const SGEO_ERR_FORMAT: i64 = 4   // magic, header, truncation, bad index
+
+pub struct FsSurfaceInfo {
+    pub status: i64,
+    pub n_vertices: i64,
+    pub n_faces: i64,
+}
+
+fn sgeo_fail(code: i64) -> FsSurfaceInfo {
+    FsSurfaceInfo { status: code, n_vertices: 0, n_faces: 0 }
+}
+
+fn byte_at(raw: string, i: i64) -> i64 { (str_char_at(raw, i) as i64) & 255 }
+
+fn be32(raw: string, p: i64) -> i64 {
+    let u = (byte_at(raw, p) << 24) | (byte_at(raw, p + 1) << 16) | (byte_at(raw, p + 2) << 8) | byte_at(raw, p + 3)
+    if u >= 2147483648 { u - 4294967296 } else { u }
+}
+
+fn be_u32(raw: string, p: i64) -> i64 {
+    (byte_at(raw, p) << 24) | (byte_at(raw, p + 1) << 16) | (byte_at(raw, p + 2) << 8) | byte_at(raw, p + 3)
+}
+
+// Index one past the next '\n' at or after p, or -1 when none remains.
+fn skip_line(raw: string, n: i64, p: i64) -> i64 {
+    var i = p
+    while i < n {
+        if byte_at(raw, i) == 10 { return i + 1 }
+        i = i + 1
+    }
+    0 - 1
+}
+
+// Parse a triangular FreeSurfer surface into coords (3*n_vertices, mm)
+// and faces (3*n_faces vertex indices). `n_bytes` is the file size:
+// str_len stops at the first NUL and this format is binary throughout.
+// Bytes after the face array (the optional volume-info trailer) are
+// ignored.
+pub fn fs_surface_parse(raw: string, n_bytes: i64, coords: &!NumericBuffer, faces: &!IntegerBuffer) -> FsSurfaceInfo with Alloc, Mut, Panic, Div {
+    let n = n_bytes
+    if n < 3 { return sgeo_fail(SGEO_ERR_FORMAT) }
+    let magic = (byte_at(raw, 0) << 16) | (byte_at(raw, 1) << 8) | byte_at(raw, 2)
+    if magic != 16777214 { return sgeo_fail(SGEO_ERR_FORMAT) }
+    var p = skip_line(raw, n, 3)
+    if p < 0 { return sgeo_fail(SGEO_ERR_FORMAT) }
+    p = skip_line(raw, n, p)
+    if p < 0 || p + 8 > n { return sgeo_fail(SGEO_ERR_FORMAT) }
+    let vnum = be32(raw, p)
+    let fnum = be32(raw, p + 4)
+    if vnum < 3 || vnum > 2000000 || fnum < 1 || fnum > 4000000 { return sgeo_fail(SGEO_ERR_FORMAT) }
+    let coord0 = p + 8
+    let face0 = coord0 + 12 * vnum
+    if face0 + 12 * fnum > n { return sgeo_fail(SGEO_ERR_FORMAT) }
+    if numeric_buffer_resize(coords, 3 * vnum) != 0 { return sgeo_fail(SGEO_ERR_BUFFER) }
+    var i: i64 = 0
+    while i < 3 * vnum {
+        let v = f32_bits_to_f64(be_u32(raw, coord0 + 4 * i))
+        if !is_finite(v) { return sgeo_fail(SGEO_ERR_FORMAT) }
+        if numeric_buffer_set(coords, i, v) != 0 { return sgeo_fail(SGEO_ERR_BUFFER) }
+        i = i + 1
+    }
+    if integer_buffer_resize(faces, 3 * fnum) != 0 { return sgeo_fail(SGEO_ERR_BUFFER) }
+    i = 0
+    while i < 3 * fnum {
+        let idx = be32(raw, face0 + 4 * i)
+        if idx < 0 || idx >= vnum { return sgeo_fail(SGEO_ERR_FORMAT) }
+        if integer_buffer_set(faces, i, idx) != 0 { return sgeo_fail(SGEO_ERR_BUFFER) }
+        i = i + 1
+    }
+    FsSurfaceInfo { status: SGEO_OK, n_vertices: vnum, n_faces: fnum }
+}
+
+fn sgeo_accum(out: &!NumericBuffer, vtx: i64, nx: f64, ny: f64, nz: f64) -> bool with Mut, Panic {
+    let ox = numeric_buffer_at(out, 3 * vtx)
+    let oy = numeric_buffer_at(out, 3 * vtx + 1)
+    let oz = numeric_buffer_at(out, 3 * vtx + 2)
+    if numeric_buffer_set(out, 3 * vtx, ox + nx) != 0 { return false }
+    if numeric_buffer_set(out, 3 * vtx + 1, oy + ny) != 0 { return false }
+    if numeric_buffer_set(out, 3 * vtx + 2, oz + nz) != 0 { return false }
+    true
+}
+
+// Area-weighted vertex normals into out (3*n_vertices, unit length).
+// Degenerate faces (zero cross product) contribute nothing; a vertex
+// left with a zero accumulated normal is SGEO_ERR_NUMERIC.
+pub fn surface_vertex_normals(coords: &NumericBuffer, faces: &IntegerBuffer, n_vertices: i64, n_faces: i64, out: &!NumericBuffer) -> i64 with Alloc, Mut, Panic, Div {
+    if n_vertices < 3 || n_faces < 1 { return SGEO_ERR_SHAPE }
+    if numeric_buffer_len(coords) != 3 * n_vertices || integer_buffer_len(faces) != 3 * n_faces { return SGEO_ERR_SHAPE }
+    if numeric_buffer_resize(out, 3 * n_vertices) != 0 { return SGEO_ERR_BUFFER }
+    var i: i64 = 0
+    while i < 3 * n_vertices {
+        if numeric_buffer_set(out, i, 0.0) != 0 { return SGEO_ERR_BUFFER }
+        i = i + 1
+    }
+    var f: i64 = 0
+    while f < n_faces {
+        let a = integer_buffer_at(faces, 3 * f)
+        let b = integer_buffer_at(faces, 3 * f + 1)
+        let c = integer_buffer_at(faces, 3 * f + 2)
+        if a < 0 || a >= n_vertices || b < 0 || b >= n_vertices || c < 0 || c >= n_vertices { return SGEO_ERR_SHAPE }
+        let ux = numeric_buffer_at(coords, 3 * b) - numeric_buffer_at(coords, 3 * a)
+        let uy = numeric_buffer_at(coords, 3 * b + 1) - numeric_buffer_at(coords, 3 * a + 1)
+        let uz = numeric_buffer_at(coords, 3 * b + 2) - numeric_buffer_at(coords, 3 * a + 2)
+        let vx = numeric_buffer_at(coords, 3 * c) - numeric_buffer_at(coords, 3 * a)
+        let vy = numeric_buffer_at(coords, 3 * c + 1) - numeric_buffer_at(coords, 3 * a + 1)
+        let vz = numeric_buffer_at(coords, 3 * c + 2) - numeric_buffer_at(coords, 3 * a + 2)
+        let nx = uy * vz - uz * vy
+        let ny = uz * vx - ux * vz
+        let nz = ux * vy - uy * vx
+        if !sgeo_accum(out, a, nx, ny, nz) { return SGEO_ERR_BUFFER }
+        if !sgeo_accum(out, b, nx, ny, nz) { return SGEO_ERR_BUFFER }
+        if !sgeo_accum(out, c, nx, ny, nz) { return SGEO_ERR_BUFFER }
+        f = f + 1
+    }
+    var v: i64 = 0
+    while v < n_vertices {
+        let nx = numeric_buffer_at(out, 3 * v)
+        let ny = numeric_buffer_at(out, 3 * v + 1)
+        let nz = numeric_buffer_at(out, 3 * v + 2)
+        let len = sqrt(nx * nx + ny * ny + nz * nz)
+        if !(len > 0.0) || !is_finite(len) { return SGEO_ERR_NUMERIC }
+        if numeric_buffer_set(out, 3 * v, nx / len) != 0 { return SGEO_ERR_BUFFER }
+        if numeric_buffer_set(out, 3 * v + 1, ny / len) != 0 { return SGEO_ERR_BUFFER }
+        if numeric_buffer_set(out, 3 * v + 2, nz / len) != 0 { return SGEO_ERR_BUFFER }
+        v = v + 1
+    }
+    SGEO_OK
+}
