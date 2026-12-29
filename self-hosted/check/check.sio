@@ -47,6 +47,7 @@ use check::ontology_side_table_cache::{
 }
 use check::mod::{check_policy_requirements_to_ir}
 use parser::ast::*
+use parser::projections::*
 use parser::parser::{parser_span_int_literal_u64_band}
 use ir::ir::*
 use check::hyper::{resolve_algebra_name}
@@ -398,9 +399,13 @@ pub struct Checker {
     pub loop_takes_value: i64,
     pub loop_break_seen: bool,
     pub loop_break_ty: TypeEntry,
+    pub loop_entry: LoopLinearEntry,
     pub suppress_linear_consume_depth: i64,
     pub type_depth: i64,
     pub expr_depth: i64,
+    // Only a field base, method receiver or match scrutinee may inspect *owner.
+    pub projection_depth: i64,
+    pub reborrow_depth: i64,
     pub complexity_budget: i64,
     // SIO-417/d80: scoped const-int table. Heap side table (see defs.sio);
     // only the pointer rides by-value copies (was ~19.5KB inline).
@@ -463,8 +468,7 @@ pub struct Checker {
     // itself. ns_branch_depth tracks "are we currently inside some if/match
     // branch's body" (incremented by checker_ns_branch_enter_inplace,
     // decremented by checker_merge_ns_reassigned_inplace, independent of the
-    // borrow system's own branch_depth since match arms don't participate in
-    // that one). ns_reassigned_names/_count is the flat, non-nesting-scoped
+    // linear branch snapshots). ns_reassigned_names/_count is the flat, non-nesting-scoped
     // list of outer-scope Knowledge var names reassigned since the
     // OUTERMOST branch context began; only cleared when ns_branch_depth
     // returns to 0, so a nested if/match's merge can force a name to top in
@@ -1443,6 +1447,9 @@ fn setup_intrinsics(tbl: *mut FnSigTable) with Mut, Panic, Div, Alloc {
         is_method: false,
         self_type_name: Name { buf: [0; 384], len: 0 },
         self_type_entry: ty_unit(),
+        receiver_mode: 0,
+        forwards_once: false,
+        observed_owners: None,
         effects: [0; 8],
         effect_count: 0,
         is_kernel: false,
@@ -1515,6 +1522,9 @@ fn setup_intrinsics(tbl: *mut FnSigTable) with Mut, Panic, Div, Alloc {
         is_method: false,
         self_type_name: Name { buf: [0; 384], len: 0 },
         self_type_entry: ty_unit(),
+        receiver_mode: 0,
+        forwards_once: false,
+        observed_owners: None,
         effects: [0; 8],
         effect_count: 0,
         is_kernel: false,
@@ -1558,6 +1568,9 @@ fn setup_intrinsics(tbl: *mut FnSigTable) with Mut, Panic, Div, Alloc {
         is_method: false,
         self_type_name: Name { buf: [0; 384], len: 0 },
         self_type_entry: ty_unit(),
+        receiver_mode: 0,
+        forwards_once: false,
+        observed_owners: None,
         effects: [0; 8],
         effect_count: 0,
         is_kernel: false,
@@ -1610,6 +1623,9 @@ fn setup_intrinsics(tbl: *mut FnSigTable) with Mut, Panic, Div, Alloc {
         is_method: false,
         self_type_name: Name { buf: [0; 384], len: 0 },
         self_type_entry: ty_unit(),
+        receiver_mode: 0,
+        forwards_once: false,
+        observed_owners: None,
         effects: [0; 8],
         effect_count: 0,
         is_kernel: false,
@@ -1650,6 +1666,9 @@ fn setup_intrinsics(tbl: *mut FnSigTable) with Mut, Panic, Div, Alloc {
         is_method: false,
         self_type_name: Name { buf: [0; 384], len: 0 },
         self_type_entry: ty_unit(),
+        receiver_mode: 0,
+        forwards_once: false,
+        observed_owners: None,
         effects: [0; 8],
         effect_count: 0,
         is_kernel: false,
@@ -1696,6 +1715,9 @@ fn setup_intrinsics(tbl: *mut FnSigTable) with Mut, Panic, Div, Alloc {
         is_method: false,
         self_type_name: Name { buf: [0; 384], len: 0 },
         self_type_entry: ty_unit(),
+        receiver_mode: 0,
+        forwards_once: false,
+        observed_owners: None,
         effects: [0; 8],
         effect_count: 0,
         is_kernel: false,
@@ -1730,6 +1752,9 @@ fn setup_intrinsics(tbl: *mut FnSigTable) with Mut, Panic, Div, Alloc {
         is_method: false,
         self_type_name: Name { buf: [0; 384], len: 0 },
         self_type_entry: ty_unit(),
+        receiver_mode: 0,
+        forwards_once: false,
+        observed_owners: None,
         effects: [0; 8],
         effect_count: 0,
         is_kernel: false,
@@ -2930,9 +2955,12 @@ pub fn checker_new() -> Checker with Mut, Panic, Div, Alloc {
         loop_takes_value: 0,
         loop_break_seen: false,
         loop_break_ty: ty_unit(),
+        loop_entry: borrow_empty_loop(),
         suppress_linear_consume_depth: 0,
         type_depth: 0,
         expr_depth: 0,
+        projection_depth: -1,
+        reborrow_depth: 0,
         complexity_budget: 0,
         const_ints: const_int_table_alloc(),
         effects: effect_table_new(),
@@ -3082,9 +3110,12 @@ pub fn checker_init_in_place(raw: *mut Checker) with Mut, Panic, Div, Alloc {
     (*raw).loop_takes_value = 0
     (*raw).loop_break_seen = false
     (*raw).loop_break_ty = ty_unit()
+    (*raw).loop_entry = borrow_empty_loop()
     (*raw).suppress_linear_consume_depth = 0
     (*raw).type_depth = 0
     (*raw).expr_depth = 0
+    (*raw).projection_depth = -1
+    (*raw).reborrow_depth = 0
     (*raw).complexity_budget = 0
     (*raw).const_ints = const_int_table_alloc()
     (*raw).effects = effect_table_new()
@@ -3194,9 +3225,12 @@ fn checker_store_from_value(dst: *mut Checker, src: Checker) with Mut, Panic, Di
     (*dst).loop_takes_value = src.loop_takes_value
     (*dst).loop_break_seen = src.loop_break_seen
     (*dst).loop_break_ty = src.loop_break_ty
+    (*dst).loop_entry = src.loop_entry
     (*dst).suppress_linear_consume_depth = src.suppress_linear_consume_depth
     (*dst).type_depth = src.type_depth
     (*dst).expr_depth = src.expr_depth
+    (*dst).projection_depth = src.projection_depth
+    (*dst).reborrow_depth = src.reborrow_depth
     (*dst).complexity_budget = src.complexity_budget
     (*(*dst).const_ints).name_bufs = (*src.const_ints).name_bufs
     (*(*dst).const_ints).name_lens = (*src.const_ints).name_lens
@@ -4250,6 +4284,9 @@ fn checker_lower_fn_type_expr_mut(c: *mut Checker, te: TypeExpr) -> TypeEntry wi
         is_method: false,
         self_type_name: Name { buf: [0; 384], len: 0 },
         self_type_entry: ty_unit(),
+        receiver_mode: 0,
+        forwards_once: false,
+        observed_owners: None,
         effects: eff_pair.effects,
         effect_count: eff_pair.count,
         is_kernel: false,
@@ -6149,44 +6186,157 @@ fn checker_const_int_bind_unknown_inplace(c: *mut Checker, name: Name) with Mut,
     checker_const_int_bind_raw_inplace(c, name, 0, 0)
 }
 
+// The optional owner index hides generic field parameters during the
+// structure fixed point. Only value tuples recurse. Named types read the
+// current table approximation, so recursive declarations cannot loop here.
+// Nonnegative indices are structure owners. -1 means no owner. Enum
+// indices are encoded as -2-index to keep the two tables disjoint.
+fn checker_owned_mode(structs: *mut StructTable, enums: *mut EnumTable, sigs: *mut FnSigTable, ty: TypeEntry, owner_idx: i64) -> i64 with Mut, Panic, Div {
+    if ty.kind == TypeKind::TyNamed {
+        if owner_idx >= 0 {
+            let owner = (*structs).entries[owner_idx as usize]
+            var param: i64 = 0
+            while param < owner.type_param_count {
+                if name_eq(ty.name, owner.type_param_names[param as usize]) { return 0 }
+                param = param + 1
+            }
+        }
+        if owner_idx <= -2 {
+            let owner = (*enums).entries[(0 - 2 - owner_idx) as usize]
+            var param: i64 = 0
+            while param < owner.type_param_count {
+                if name_eq(ty.name, owner.type_param_names[param as usize]) { return 0 }
+                param = param + 1
+            }
+        }
+        let idx = struct_table_find(structs, ty.name)
+        if idx >= 0 {
+            if (*structs).entries[idx].is_linear { return 2 }
+            if (*structs).entries[idx].is_affine { return 1 }
+            return 0
+        }
+        let sum_idx = enum_table_find(enums, ty.name)
+        if sum_idx >= 0 { return (*enums).entries[sum_idx as usize].owned_mode }
+        if name_eq_lit(ty.name, "Option") || name_eq_lit(ty.name, "Box") {
+            match ty.inner {
+                Some(inner) => return checker_owned_mode(structs, enums, sigs, *inner, owner_idx)
+                None => {}
+            }
+        }
+        if name_eq_lit(ty.name, "Result") {
+            var payloads = ty.type_args
+            var joined: i64 = 0
+            while joined < 2 {
+                match payloads {
+                    Some(arg) => {
+                        let mode = checker_owned_mode(structs, enums, sigs, (*arg).head, owner_idx)
+                        joined = borrow_product_join(joined, mode)
+                        payloads = (*arg).tail
+                    }
+                    None => break
+                }
+            }
+            return joined
+        }
+    } else if ty.kind == TypeKind::TyFn && ty.fn_sig_id >= 0 {
+        if fn_sig_table_get(sigs, ty.fn_sig_id).is_linear_closure { return 2 }
+    } else if ty.kind == TypeKind::TyTuple {
+        var mode: i64 = 0
+        var cur = ty.tuple_elems
+        while mode < 2 {
+            match cur {
+                Some(node) => {
+                    let child = checker_owned_mode(structs, enums, sigs, (*node).head, owner_idx)
+                    mode = borrow_product_join(mode, child)
+                    cur = (*node).tail
+                }
+                None => break
+            }
+        }
+        return mode
+    }
+    0
+}
+
+// Inspecting through either reference kind cannot manufacture an owner.
+// Preserve ordinary scalar copies. A projected linear or affine component
+// is a shared view, even when reached through an exclusive reference.
+fn checker_borrowed_container(ty: TypeEntry) -> bool {
+    ty.kind == TypeKind::TyRef || ty.kind == TypeKind::TyRefMut
+}
+
+fn checker_deref_action(structs: *mut StructTable, enums: *mut EnumTable, sigs: *mut FnSigTable, operand: TypeEntry, result: TypeEntry, depth: i64, projection: i64) -> i64 with Mut, Panic, Div {
+    let borrowed = checker_borrowed_container(operand)
+    var mode: i64 = 0
+    if borrowed { mode = checker_owned_mode(structs, enums, sigs, result, -1) }
+    borrow_deref_action(borrowed, mode, depth, projection)
+}
+
+fn checker_payload_view(structs: *mut StructTable, enums: *mut EnumTable, sigs: *mut FnSigTable, container: TypeEntry, payload: TypeEntry) -> TypeEntry with Mut, Panic, Div, Alloc {
+    if checker_borrowed_container(container) && checker_owned_mode(structs, enums, sigs, payload, -1) != 0 {
+        return ty_ref(payload)
+    }
+    payload
+}
+
+// An explicit & or &! already supplies the view for its immediate
+// operand. Keep automatic views on inner projections, pattern payloads
+// and standalone reads. A shared parent never grants an exclusive view.
+// Zero is inactive; positive depth is shared and negative is exclusive.
+fn checker_reborrow_depth(op: UnaryOp, depth: i64) -> i64 {
+    if op == UnaryOp::OpRef { return depth + 1 }
+    if op == UnaryOp::OpRefMut { return 0 - (depth + 1) }
+    0
+}
+
+fn checker_projection_container(base: TypeEntry, depth: i64, reborrow: i64) -> TypeEntry with Mut, Panic, Div, Alloc {
+    if reborrow != 0 && (reborrow == depth || (reborrow == 0 - depth && base.kind == TypeKind::TyRefMut)) {
+        return call_ref_inner_or_self(base)
+    }
+    base
+}
+
+// Walk exactly the selected prefix. Invalid selectors never default to slot 0.
+// The base determines ownership even when the slot itself is a nested product.
+// The flag distinguishes a missing index from an existing erroneous element.
+fn checker_tuple_projection(structs: *mut StructTable, enums: *mut EnumTable, sigs: *mut FnSigTable, base: TypeEntry, field: Name) -> (TypeEntry, bool) with Mut, Panic, Div, Alloc {
+    var index = ast_tuple_index(field)
+    if index < 0 { return (ty_error(), false) }
+    let owner = call_ref_inner_or_self(base)
+    var slots = owner.tuple_elems
+    while true {
+        match slots {
+            Some(slot) => {
+                if index == 0 { return (checker_payload_view(structs, enums, sigs, base, (*slot).head), true) }
+                slots = (*slot).tail
+                index = index - 1
+            }
+            None => break
+        }
+    }
+    (ty_error(), false)
+}
+
+// Scope the exception to the immediate child expression. A call nested
+// inside a field base must still check all its arguments as ordinary moves.
+fn checker_project_base_inplace(c: *mut Checker, expr: Option<Box<Expr> >) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
+    let saved = (*c).projection_depth
+    (*c).projection_depth = (*c).expr_depth + 1
+    let base = checker_check_opt_expr_inplace(c, expr)
+    (*c).projection_depth = saved
+    base
+}
+
 fn checker_is_affine_type_inplace(c: *mut Checker, ty: TypeEntry) -> bool with Mut, Panic, Div {
-    if ty.kind == TypeKind::TyNamed {
-        let idx = struct_table_find((*c).structs, ty.name)
-        if idx >= 0 {
-            return (*(*c).structs).entries[idx].is_affine
-        }
-    }
-    false
+    checker_owned_mode((*c).structs, (*c).enums, (*c).fn_sigs, ty, -1) == 1
 }
 
-// Linear OR affine: both are consumed by a by-value use and refuse a second
-// one (E039). Only linear values must be consumed (E040).
 fn checker_is_linear_type_inplace(c: *mut Checker, ty: TypeEntry) -> bool with Mut, Panic, Div {
-    if ty.kind == TypeKind::TyNamed {
-        let idx = struct_table_find((*c).structs, ty.name)
-        if idx >= 0 {
-            return (*(*c).structs).entries[idx].is_linear || (*(*c).structs).entries[idx].is_affine
-        }
-    }
-    if ty.kind == TypeKind::TyFn && ty.fn_sig_id >= 0 {
-        return fn_sig_table_get((*c).fn_sigs, ty.fn_sig_id).is_linear_closure
-    }
-    false
+    checker_owned_mode((*c).structs, (*c).enums, (*c).fn_sigs, ty, -1) != 0
 }
 
-// Strict linear ONLY (excludes `affine struct`): requires exact-once [1..1]
-// continuation multiplicity across suspension (`perform` or effectful call).
 fn checker_is_strict_linear_type_inplace(c: *mut Checker, ty: TypeEntry) -> bool with Mut, Panic, Div {
-    if ty.kind == TypeKind::TyNamed {
-        let idx = struct_table_find((*c).structs, ty.name)
-        if idx >= 0 {
-            return (*(*c).structs).entries[idx].is_linear
-        }
-    }
-    if ty.kind == TypeKind::TyFn && ty.fn_sig_id >= 0 {
-        return fn_sig_table_get((*c).fn_sigs, ty.fn_sig_id).is_linear_closure
-    }
-    false
+    checker_owned_mode((*c).structs, (*c).enums, (*c).fn_sigs, ty, -1) == 2
 }
 
 // ---- collect phase, true *mut (the crash is HERE, in collect, not check) ----
@@ -6599,6 +6749,9 @@ fn checker_collect_fn_def_inplace(c: *mut Checker, opt: Option<Box<FnDef> >, vis
                 is_method: false,
                 self_type_name: Name { buf: [0; 384], len: 0 },
                 self_type_entry: ty_unit(),
+                receiver_mode: 0,
+                forwards_once: ast_forwards_callback_once((*fd).params, (*fd).body.stmts),
+                observed_owners: None,
                 effects: kernel_effects,
                 effect_count: kernel_effect_count,
                 is_kernel: is_kernel_fn,
@@ -7730,6 +7883,7 @@ fn checker_collect_enum_def_inplace(c: *mut Checker, name: Name, opt: Option<Box
             let vr = checker_collect_variants_mut(c, (*ed).variants)
             (*c).current_type_params = saved_tp
             let info = EnumInfo {
+                owned_mode: 0,
                 name: name,
                 variants: vr.variants,
                 variant_count: vr.count,
@@ -9243,17 +9397,53 @@ pub fn checker_collect_items_inplace(c: *mut Checker, items: Option<Box<ItemList
 // the enclosing struct. Compute the least fixed point after collection so
 // nested forward declarations have the same meaning as earlier declarations.
 fn checker_propagate_linear_fields(c: *mut Checker) with Mut, Panic, Div {
-    let structs = (*c).structs
-    var any_linear = false
-    var i: i64 = 0
-    while i < (*structs).count {
-        if (*structs).entries[i as usize].is_linear { any_linear = true; break }
-        i = i + 1
+    checker_propagate_product_modes((*c).structs, (*c).enums, (*c).fn_sigs)
+}
+
+// A value may contain any one of the variants. The obligation on the
+// opaque value must cover the strongest payload until a pattern opens it.
+fn checker_variant_mode(structs: *mut StructTable, enums: *mut EnumTable, sigs: *mut FnSigTable, index: i64) -> i64 with Mut, Panic, Div {
+    let info = enum_table_get(enums, index)
+    var mode = info.owned_mode
+    var variants = info.variants
+    while mode < 2 {
+        match variants {
+            Some(variant) => {
+                var fields = (*variant).head.fields
+                while mode < 2 {
+                    match fields {
+                        Some(field) => {
+                            let child = checker_owned_mode(structs, enums, sigs, (*field).head.ty, 0 - 2 - index)
+                            mode = borrow_product_join(mode, child)
+                            fields = (*field).tail
+                        }
+                        None => break
+                    }
+                }
+                variants = (*variant).tail
+            }
+            None => break
+        }
     }
-    if !any_linear { return }
+    mode
+}
+
+fn checker_propagate_product_modes(structs: *mut StructTable, enums: *mut EnumTable, sigs: *mut FnSigTable) with Mut, Panic, Div {
+    var i: i64 = 0
     var changed = true
     while changed {
         changed = false
+        i = 0
+        while i < (*enums).count {
+            let mode = checker_variant_mode(structs, enums, sigs, i)
+            if mode > (*enums).entries[i as usize].owned_mode {
+                var updated_sum = enum_table_get(enums, i)
+                updated_sum.owned_mode = mode
+                (*enums).entries[i as usize] = updated_sum
+                changed = true
+            }
+            i = i + 1
+        }
         i = 0
         while i < (*structs).count {
             let owner = (*structs).entries[i as usize]
@@ -9263,22 +9453,14 @@ fn checker_propagate_linear_fields(c: *mut Checker) with Mut, Panic, Div {
                     match fields {
                         Some(node) => {
                             let ty = (*node).head.ty
-                            var bound_parameter = false
-                            var param: i64 = 0
-                            while param < owner.type_param_count {
-                                if name_eq(ty.name, owner.type_param_names[param as usize]) { bound_parameter = true; break }
-                                param = param + 1
-                            }
-                            if ty.kind == TypeKind::TyNamed && !bound_parameter {
-                                let child = struct_table_find(structs, ty.name)
-                                if child >= 0 && (*structs).entries[child as usize].is_linear {
-                                    var updated = owner
-                                    updated.is_linear = true
-                                    updated.is_affine = false
-                                    (*structs).entries[i as usize] = updated
-                                    changed = true
-                                    break
-                                }
+                            let child = checker_owned_mode(structs, enums, sigs, ty, i)
+                            if child == 2 || (child == 1 && !owner.is_affine) {
+                                var updated = owner
+                                updated.is_linear = child == 2
+                                updated.is_affine = child == 1
+                                (*structs).entries[i as usize] = updated
+                                changed = true
+                                break
                             }
                             fields = (*node).tail
                         }
@@ -9773,6 +9955,9 @@ fn checker_collect_impl_method_inplace(c: *mut Checker, item: Item, type_name: N
                 is_method: true,
                 self_type_name: type_name,
                 self_type_entry: (*c).current_impl_type,
+                receiver_mode: checker_declared_receiver((*fd).params),
+                forwards_once: false,
+                observed_owners: None,
                 effects: fn_effects,
                 effect_count: fn_effect_count,
                 is_kernel: false,
@@ -11322,6 +11507,12 @@ fn checker_check_stmts_inplace(c: *mut Checker, opt: Option<Box<StmtList> >) -> 
                 CHECK_EXPECTED_MONO_ENUM_IDX = if is_tail_expr { saved_tail_ctx } else { 0 - 1 }
                 prefixes = prefix_mark(c,&(*list).head,prefixes)
                 last_ty = checker_check_stmt_inplace(c, (*list).head)
+                if (*list).head.kind == StmtKind::StmtLet && checker_name_is_destructure_temp((*list).head.name) {
+                    let temp = (*list).head.name
+                    let product = type_env_lookup(&(*c).env, temp)
+                    let code = checker_product_transfer((*c).structs, (*c).enums, (*c).fn_sigs, product, temp, (*list).tail, None, empty_name())
+                    checker_report_transfer(c, (*list).head.span, code)
+                }
                 if !is_tail_expr && (*list).head.kind == StmtKind::StmtExpr {
                     epi42_check_discarded_stmt_expr_inplace(c, (*list).head)
                 }
@@ -11437,7 +11628,7 @@ fn checker_check_ident_named(c: *mut Checker, name: Name, span: Span) -> TypeEnt
         checker_report_undeclared_inplace(c, span, name)
         return ty_error()
     }
-    let ident_ty = (*c).env.lookup(name)
+    let ident_ty = checker_read_callable(&!(*c).borrows, name, (*c).env.lookup(name))
     if checker_is_linear_type_inplace(c, ident_ty) && (*c).suppress_linear_consume_depth == 0 {
         if borrow_is_borrowed(&(*c).borrows, name) {
             checker_report_error_at_inplace(c, span, 38, 3, 0, 0)
@@ -11470,8 +11661,19 @@ fn checker_check_binary_fields(c: *mut Checker, span: Span, left: Option<Box<Exp
 }
 
 fn checker_check_unary_fields(c: *mut Checker, span: Span, op: UnaryOp, operand: Option<Box<Expr> >) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
+    let outer_reborrow = (*c).reborrow_depth
+    (*c).reborrow_depth = checker_reborrow_depth(op, (*c).expr_depth)
     let operand_ty = checker_check_opt_expr_inplace(c, operand)
+    (*c).reborrow_depth = outer_reborrow
     let result = unary_result_type(op, operand_ty)
+    if op == UnaryOp::OpDeref {
+        let action = checker_deref_action((*c).structs, (*c).enums, (*c).fn_sigs, operand_ty, result, (*c).expr_depth, (*c).projection_depth)
+        if action == 1 { return operand_ty }
+        if action == 38 {
+            checker_report_error_at_inplace(c, span, 38, 3, 0, 0)
+            return ty_error()
+        }
+    }
     if result.kind == TypeKind::TyError && !is_error_or_unknown(operand_ty) {
         checker_report_error_at_inplace(c, span, 5, 0, 0, 0)
     }
@@ -11479,13 +11681,22 @@ fn checker_check_unary_fields(c: *mut Checker, span: Span, op: UnaryOp, operand:
 }
 
 fn checker_check_field_fields(c: *mut Checker, span: Span, base: Option<Box<Expr> >, name: Name) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
-    let base_ty = checker_check_opt_expr_inplace(c, base)
+    let base_ty = checker_project_base_inplace(c, base)
+    if (*c).suppress_linear_consume_depth == 0 && !checker_is_split_base(base) {
+        let projection_code = checker_product_transfer((*c).structs, (*c).enums, (*c).fn_sigs, base_ty, empty_name(), None, None, name)
+        checker_report_transfer(c, span, projection_code)
+    }
     if is_error_or_unknown(base_ty) {
         return base_ty
     }
     var lookup = base_ty
     if base_ty.kind == TypeKind::TyRef || base_ty.kind == TypeKind::TyRefMut {
         lookup = call_ref_inner_or_self(base_ty)
+    }
+    if lookup.kind == TypeKind::TyTuple {
+        let elem = checker_tuple_projection((*c).structs, (*c).enums, (*c).fn_sigs, checker_projection_container(base_ty, (*c).expr_depth, (*c).reborrow_depth), name)
+        if !elem.1 { checker_report_error_at_inplace(c, span, 47, 0, 0, 0) }
+        return elem.0
     }
     if lookup.kind == TypeKind::TyNamed {
         let struct_idx = struct_table_find((*c).structs, lookup.name)
@@ -11495,7 +11706,7 @@ fn checker_check_field_fields(c: *mut Checker, span: Span, base: Option<Box<Expr
             if field_ty.kind == TypeKind::TyError && !field_info_list_has(si.fields, name) {
                 checker_report_no_field_inplace(c, span, name, base_ty)
             }
-            return field_ty
+            return checker_payload_view((*c).structs, (*c).enums, (*c).fn_sigs, checker_projection_container(base_ty, (*c).expr_depth, (*c).reborrow_depth), field_ty)
         }
     }
     checker_report_no_field_inplace(c, span, name, base_ty)
@@ -11520,53 +11731,49 @@ fn checker_check_if_fields(c: *mut Checker, span: Span, cond: Option<Box<Expr> >
     if !is_error_or_unknown(cond_ty) && !is_bool_type(cond_ty) {
         checker_report_mismatch_inplace(c, span, 6, ty_bool(), cond_ty)
     }
+    let before = borrow_loop_entry(&(*c).borrows)
+    let rewind = checker_record_exit((*c).fn_sigs, &(*c).borrows, before)
     let then_ty = checker_check_opt_block_inplace(c, then_block)
+    var paths = before
+    if then_ty.kind != TypeKind::TyNever { paths = checker_record_exit((*c).fn_sigs, &(*c).borrows, paths) }
+    checker_apply_linear_exits_inplace(c, rewind)
     let res_ty = match else_expr {
-        None => ty_unit()
+        None => {
+            paths = checker_record_exit((*c).fn_sigs, &(*c).borrows, paths)
+            ty_unit()
+        }
         Some(_) => {
             let else_ty = checker_check_opt_expr_inplace(c, else_expr)
+            if else_ty.kind != TypeKind::TyNever { paths = checker_record_exit((*c).fn_sigs, &(*c).borrows, paths) }
             if !checker_types_compatible_inplace(c, then_ty, else_ty) {
                 checker_report_mismatch_inplace(c, span, 7, then_ty, else_ty)
             }
-            then_ty
+            if then_ty.kind == TypeKind::TyNever { else_ty } else { then_ty }
         }
     }
+    checker_apply_linear_exits_inplace(c, paths)
     checker_check_if_ensure_inplace(c, span)
     res_ty
 }
 
-// Only caller-owned entries are live on the loop's zero-iteration path.
-struct LoopLinearEntry {
-    available: [bool; 128],
-    count: i64,
-}
-
-fn checker_loop_linear_entry(c: *mut Checker) -> LoopLinearEntry with Mut, Panic, Div {
-    var state = LoopLinearEntry { available: [false; 128], count: (*c).borrows.count }
-    var i: i64 = 0
-    while i < state.count {
-        let entry = (*c).borrows.entries[i as usize]
-        state.available[i as usize] = entry.is_linear && !entry.consumed
-        i = i + 1
-    }
-    state
-}
-
-fn checker_check_loop_consumption(c: *mut Checker, state: &LoopLinearEntry, span: Span) with Mut, IO, Panic, Div, Alloc {
-    var i: i64 = 0
-    while i < (*state).count {
-        if (*state).available[i as usize] && (*c).borrows.entries[i as usize].consumed {
-            checker_report_error_at_inplace(c, span, 39, 0, 0, 0)
-            print("   = note: a value owned outside the loop may be consumed more than once\n")
-            return
-        }
-        i = i + 1
+fn checker_check_loop_edge(c: *mut Checker, state: &LoopLinearEntry, span: Span, value_exit: bool) with Mut, IO, Panic, Div, Alloc {
+    let code = borrow_loop_edge(&(*c).borrows, state, value_exit)
+    if code == 39 {
+        checker_report_error_at_inplace(c, span, 39, 0, 0, 0)
+        print("   = note: a value owned outside the loop may be consumed more than once\n")
+    } else if code == 40 {
+        (*c).had_error = true
+        (*c).error_count = (*c).error_count + 1
+        (*c).diag_emitted = true
+        print("error[E040]: linear value not consumed on loop edge\n")
     }
 }
 
 fn checker_check_while_fields(c: *mut Checker, span: Span, cond: Option<Box<Expr> >, body: Option<Box<Block> >) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
-    let linear_entry = checker_loop_linear_entry(c)
+    let linear_entry = borrow_loop_entry(&(*c).borrows)
     let cond_ty = checker_check_opt_expr_inplace(c, cond)
+    // The final false test also exits without running the refill.
+    checker_check_loop_edge(c, &linear_entry, span, false)
     if !is_error_or_unknown(cond_ty) && !is_bool_type(cond_ty) {
         checker_report_mismatch_inplace(c, span, 6, ty_bool(), cond_ty)
     }
@@ -11575,10 +11782,15 @@ fn checker_check_while_fields(c: *mut Checker, span: Span, cond: Option<Box<Expr
         return ty_error()
     }
     (*c).loop_depth = (*c).loop_depth + 1
-    let lv_saved = checker_loop_value_enter_inplace(c, 0)
+    // A false guard or empty iterator exits with the post-guard state.
+    let initial_exit = checker_record_exit((*c).fn_sigs, &(*c).borrows, linear_entry)
+    let lv_saved = checker_loop_value_enter_inplace(c, 0, initial_exit)
     let _body_ty = checker_check_opt_block_inplace(c, body)
+    if _body_ty.kind != TypeKind::TyNever { (*c).loop_entry = checker_record_back((*c).fn_sigs, &(*c).borrows, (*c).loop_entry) }
+    let generation_code = checker_finish_loop((*c).fn_sigs, &!(*c).borrows, &(*c).loop_entry)
+    checker_report_transfer(c, span, generation_code)
     let _lv_ty = checker_loop_value_leave_inplace(c, lv_saved)
-    checker_check_loop_consumption(c, &linear_entry, span)
+    checker_check_loop_edge(c, &linear_entry, span, false)
     (*c).loop_depth = (*c).loop_depth - 1
     ty_unit()
 }
@@ -11668,21 +11880,51 @@ fn checker_check_struct_fields_reboxed(c: *mut Checker, opt: Option<Box<StructFi
     }
 }
 
+// Scalar matches can fall through without selecting an arm. Include that
+// path in ownership joins unless unguarded patterns cover the domain.
+// User enum coverage is checked separately by the variant checker.
+fn checker_scalar_match_may_miss(arms: Option<Box<MatchArmList> >, ty: TypeEntry) -> bool with Mut, Panic, Div, Alloc, IO {
+    if !is_integer_type(ty) && !is_bool_type(ty) && ty.kind != TypeKind::TyString { return false }
+    var cursor = arms
+    var coverage = borrow_empty_coverage()
+    while true {
+        match cursor {
+            Some(list) => {
+                let pat = (*list).head.pattern
+                var guarded = false
+                match (*list).head.guard {
+                    Some(_) => { guarded = true }
+                    None => {}
+                }
+                let all_values = pat.kind == PatternKind::PatWildcard
+                    || (pat.kind == PatternKind::PatBinding && !ast_is_global_const_name(pat.name))
+                coverage = borrow_cover_arm(coverage, guarded, all_values,
+                    pat.kind == PatternKind::PatBoolTrue, pat.kind == PatternKind::PatBoolFalse)
+                cursor = (*list).tail
+            }
+            None => break
+        }
+    }
+    borrow_match_may_miss(coverage, is_bool_type(ty))
+}
+
 fn checker_check_match_arms_reboxed(c: *mut Checker, opt: Option<Box<MatchArmList> >, scrut_ty: TypeEntry) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
     var cur = opt
     var result_ty = ty_unit()
     var seen_first = false
+    let before = borrow_loop_entry(&(*c).borrows)
+    let rewind = checker_record_exit((*c).fn_sigs, &(*c).borrows, before)
+    var paths = before
+    if checker_scalar_match_may_miss(opt, scrut_ty) { paths = rewind }
     while true {
         match cur {
             Some(list) => {
-                type_env_push_scope_mut(&!(*c).env)
-                let pat = (*list).head.pattern
-                checker_bind_pattern_inplace(c, pat, scrut_ty)
-                let _guard_ty = checker_check_opt_expr_inplace(c, (*list).head.guard)
-                let body = (*list).head.body
-                let arm_ty = checker_check_opt_expr_inplace(c, Some(Box::new(body)))
-                type_env_pop_scope_mut(&!(*c).env)
-                if !seen_first {
+                checker_apply_linear_exits_inplace(c, rewind)
+                let arm_ty = checker_check_match_arm_inplace(c, (*list).head, scrut_ty)
+                if arm_ty.kind != TypeKind::TyNever {
+                    paths = checker_record_exit((*c).fn_sigs, &(*c).borrows, paths)
+                }
+                if !seen_first || result_ty.kind == TypeKind::TyNever {
                     result_ty = arm_ty
                     seen_first = true
                 } else if !checker_types_compatible_inplace(c, arm_ty, result_ty) {
@@ -11693,6 +11935,8 @@ fn checker_check_match_arms_reboxed(c: *mut Checker, opt: Option<Box<MatchArmLis
             None => break
         }
     }
+    checker_apply_linear_exits_inplace(c, paths)
+    if paths.seen_exit && result_ty.kind == TypeKind::TyNever { return ty_unit() }
     result_ty
 }
 
@@ -11825,6 +12069,7 @@ fn checker_check_return_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with
             if is_epistemic_type((*c).current_return_type) && is_epistemic_type(val_ty) {
                 ret_expr_ok = checker_knowledge_subsumes(c, val_ty, (*c).current_return_type)
             }
+            if checker_callback_loses_owner((*c).fn_sigs, val_ty, 0, false) { ret_expr_ok = false }
             let ret_unit_verdict = checker_return_unit_verdict(c, val_ty, (*c).current_return_type)
             if ret_unit_verdict == 2 {
                 checker_report_unit_return_mismatch_inplace(c, e.span, val_ty.unit_id, (*c).current_return_type.unit_id)
@@ -12808,6 +13053,11 @@ fn checker_check_break_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
             }
         }
     }
+    if (*c).loop_depth > 0 {
+        let entry = (*c).loop_entry
+        checker_check_loop_edge(c, &entry, e.span, (*c).loop_takes_value == 1)
+        (*c).loop_entry = checker_record_exit((*c).fn_sigs, &(*c).borrows, entry)
+    }
     ty_never()
 }
 
@@ -12835,19 +13085,22 @@ pub struct LoopValueSaved {
     pub takes_value: i64,
     pub break_seen: bool,
     pub break_ty: TypeEntry,
+    pub entry: LoopLinearEntry,
 }
 
 // Enter a loop body: takes_value is 1 for `loop`, 0 for `while`/`for`. Returns
 // the enclosing loop's state, which checker_loop_value_leave_inplace restores.
-fn checker_loop_value_enter_inplace(c: *mut Checker, takes_value: i64) -> LoopValueSaved with Mut {
+fn checker_loop_value_enter_inplace(c: *mut Checker, takes_value: i64, entry: LoopLinearEntry) -> LoopValueSaved with Mut {
     let saved = LoopValueSaved {
         prefix_base: (*c).prefix_loop_base,
         takes_value: (*c).loop_takes_value,
         break_seen: (*c).loop_break_seen,
         break_ty: (*c).loop_break_ty,
+        entry: (*c).loop_entry,
     }
     (*c).prefix_loop_base = (*c).open_prefixes
     (*c).loop_takes_value = takes_value
+    (*c).loop_entry = entry
     (*c).loop_break_seen = false
     (*c).loop_break_ty = ty_unit()
     saved
@@ -12862,12 +13115,18 @@ fn checker_loop_value_leave_inplace(c: *mut Checker, saved: LoopValueSaved) -> T
     (*c).loop_takes_value = saved.takes_value
     (*c).loop_break_seen = saved.break_seen
     (*c).loop_break_ty = saved.break_ty
+    (*c).loop_entry = saved.entry
     result
 }
 
 fn checker_check_continue_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
     if (*c).loop_depth == 0 {
         checker_report_error_at_inplace(c, e.span, 45, 0, 0, 0)
+    }
+    if (*c).loop_depth > 0 {
+        let entry = (*c).loop_entry
+        checker_check_loop_edge(c, &entry, e.span, false)
+        (*c).loop_entry = checker_record_back((*c).fn_sigs, &(*c).borrows, entry)
     }
     ty_never()
 }
@@ -14436,107 +14695,22 @@ fn checker_check_opt_block_inplace(c: *mut Checker, opt: Option<Box<Block> >) ->
 // and dodges the by-value check_path_expr SRET crash. The non-recursive work (bool check,
 // condition narrowing, branch-type compat) is faithful to the by-value original.
 // ============================================================
-// Branch-aware merge of linear consumption
-//
-// A linear value must be consumed on EVERY path, so the two arms of an `if` are
-// alternatives, not a sequence. Threading them sequentially -- what happens
-// without these three calls -- is wrong in both directions:
-//
-//   if c { use(t) } else { use(t) }   E039, though sound (the else-arm
-//                                     inherited the then-arm's consumption)
-//   if c { use(t) }                   accepted, though `t` survives unconsumed
-//                                     on the implicit else path
-//
-// These mutate (*c).borrows fields in place rather than going through BorrowEnv
-// methods. Two other shapes were built and measured and neither is usable:
-// by-value `self -> BorrowEnv` methods (three aggregate round-trips per `if`),
-// and `&!BorrowEnv` methods (mutations never land; reaching one through a
-// pointer segfaults).
-// ============================================================
-
-// Record the on-entry `consumed` state for this branch level.
-fn checker_branch_enter_inplace(c: *mut Checker) with Mut, Panic, Div, Alloc, IO {
-    let d = (*c).borrows.branch_depth
-    (*c).borrows.branch_depth = d + 1
-    // Beyond the tracked nesting depth the counter stays balanced but nothing is
-    // stored; the merge then leaves state alone, degrading to the old sequential
-    // behaviour rather than merging against a stale snapshot.
-    if d < MAX_BRANCH_LEVELS {
-        var i: i64 = 0
-        while i < (*c).borrows.count {
-            (*c).borrows.branch_snap[i * MAX_BRANCH_SNAP + 2 * d] = (*c).borrows.entries[i].consumed
-            i = i + 1
-        }
-    }
-}
-
-// Stash the end-of-then-arm state and rewind to the on-entry state, so the
-// else-arm is checked from the same starting point the then-arm had.
-fn checker_branch_then_done_inplace(c: *mut Checker) with Mut, Panic, Div, Alloc, IO {
-    let d = (*c).borrows.branch_depth - 1
-    if d >= 0 && d < MAX_BRANCH_LEVELS {
-        var i: i64 = 0
-        while i < (*c).borrows.count {
-            (*c).borrows.branch_snap[i * MAX_BRANCH_SNAP + 2 * d + 1] = (*c).borrows.entries[i].consumed
-            // Whole-element read-modify-write. Assigning THROUGH a nested place --
-            // `(*c).borrows.entries[i].consumed = ...`, i.e. deref -> field -> index ->
-            // field -- is not resolved by the lean_single front end, which is the seed
-            // that builds Madaros. It reports `unknown identifier consumed` and the
-            // emitted store lands somewhere else in the Checker (issue #1471). The rest
-            // of this file already uses this idiom for the same reason; see the
-            // TypeEnv.bindings update in checker_env_mark_mutable_inplace.
-            var be_rewind = (*c).borrows.entries[i as usize]
-            be_rewind.consumed = (*c).borrows.branch_snap[i * MAX_BRANCH_SNAP + 2 * d]
-            (*c).borrows.entries[i as usize] = be_rewind
-            i = i + 1
-        }
-    }
-}
-
-// Combine the two arms. A linear binding is consumed after the `if` only if
-// BOTH arms consumed it; if exactly one did, linearity forbids it (E040).
-// An affine binding is at most once, so the arms may disagree, but the flag
-// that survives is the OR of the two arms. `checker_branch_then_done_inplace`
-// rewinds to the incoming state before the else arm, so skipping the affine
-// row left `if c { spend(p) } else {}` with `p` unconsumed and a later
-// `spend(p)` accepted on the path that already spent it.
-fn checker_merge_if_branches_inplace(c: *mut Checker) with Mut, Panic, Div, Alloc, IO {
-    let d = (*c).borrows.branch_depth - 1
-    if d < 0 {
-        return
-    }
-    (*c).borrows.branch_depth = d
-    if d >= MAX_BRANCH_LEVELS {
-        return
-    }
-    var mismatch: i64 = 0
-    var i: i64 = 0
-    while i < (*c).borrows.count {
-        if (*c).borrows.entries[i].is_linear && !(*c).borrows.branch_snap[i * MAX_BRANCH_SNAP + 2 * d] {
-            let then_consumed = (*c).borrows.branch_snap[i * MAX_BRANCH_SNAP + 2 * d + 1]
-            let else_consumed = (*c).borrows.entries[i].consumed
-            var be_merge = (*c).borrows.entries[i as usize]
-            if be_merge.is_affine {
-                be_merge.consumed = then_consumed || else_consumed
-            } else if then_consumed != else_consumed {
-                mismatch = mismatch + 1
-                be_merge.consumed = true
-            } else {
-                be_merge.consumed = then_consumed
-            }
-            (*c).borrows.entries[i as usize] = be_merge
-        }
-        i = i + 1
-    }
-    if mismatch > 0 {
+// Each conditional owns its snapshots on the checker call stack. Only
+// fallthrough arms enter this join. Jumps went to the enclosing loop or
+// callable already. Store whole entries through the raw checker, since
+// mutating nested fields via &!BorrowEnv does not survive bootstrapping.
+fn checker_apply_linear_exits_inplace(c: *mut Checker, exits: LoopLinearEntry) with Mut, Panic, Div, IO {
+    if exits.conflict {
         (*c).had_error = true
         (*c).error_count = (*c).error_count + 1
         (*c).diag_emitted = true
-        print("error[E040]: linear value not consumed on every path (")
-        print_int(mismatch)
-        print(" value(s) consumed in one branch only)\n")
-        print("   = help: a linear value must be consumed on both branches of an `if`, or on neither\n")
-        print("   = note: linear types enforce single-use semantics for resources\n")
+        print("error[E040]: linear value not consumed on every path (inconsistent availability)\n")
+    } else if exits.seen_exit {
+        var i: i64 = 0
+        while i < exits.count {
+            (*c).borrows.entries[i] = borrow_exit_slot((*c).borrows.entries[i], &exits, i)
+            i = i + 1
+        }
     }
 }
 
@@ -14546,9 +14720,9 @@ fn checker_merge_if_branches_inplace(c: *mut Checker) with Mut, Panic, Div, Allo
 //
 // grok-4.6's round-3 finding: a Knowledge var REASSIGNED inside an if/match
 // branch is not ns-union'd (or forced to top) across the merge --
-// checker_merge_if_branches_inplace above only merges LINEAR-CONSUME flags,
+// checker_apply_linear_exits_inplace above only merges LINEAR-CONSUME flags,
 // never a binding's noise_set_id, and there was no TypeEnv snapshot/merge
-// machinery at all (unlike (*c).borrows' branch_snap array). Worse: the
+// machinery at all. Worse: the
 // reassignment inside the branch does not even SURVIVE past the branch's own
 // block scope -- checker_check_block_inplace push_scope()s on entry and
 // pop_scope()s on exit around every block, including if/else arms and match
@@ -14564,8 +14738,8 @@ fn checker_merge_if_branches_inplace(c: *mut Checker) with Mut, Panic, Div, Allo
 // implements the codex-sanctioned sound fallback -- any TyKnowledge binding
 // reassigned anywhere inside a branch is forced to top (-1) once merge sees
 // it again in the surviving outer scope. Mechanism: ns_branch_depth (>0
-// means "inside some if/match branch body", independent of the borrow
-// system's own branch_depth since match arms never touch that one) gates
+// means "inside some if/match branch body", independent of the linear
+// branch snapshots) gates
 // checker_check_assign_stmt_inplace into recording the reassigned NAME
 // (ns_reassigned_names/_count) instead of writing a rebind that would just
 // be discarded; checker_merge_ns_reassigned_inplace, called at every if/
@@ -14692,13 +14866,16 @@ fn checker_check_if_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut
     if cond_guard.0 != 0 {
         (*c).refine_cond_env = refine_static_env_push((*c).refine_cond_env, cond_guard.1)
     }
-    checker_branch_enter_inplace(c)
+    let before = borrow_loop_entry(&(*c).borrows)
+    let rewind = checker_record_exit((*c).fn_sigs, &(*c).borrows, before)
     checker_ns_branch_enter_inplace(c)
     epi40_sel_enter(c, e.left, e.block, e.else_expr)
     CHECK_EXPECTED_MONO_ENUM_IDX = saved_if_ctx
     let then_ty = checker_check_opt_block_inplace(c, e.block)
     CHECK_EXPECTED_MONO_ENUM_IDX = 0 - 1
-    checker_branch_then_done_inplace(c)
+    var paths = before
+    if then_ty.kind != TypeKind::TyNever { paths = checker_record_exit((*c).fn_sigs, &(*c).borrows, paths) }
+    checker_apply_linear_exits_inplace(c, rewind)
     (*c).refine_cond_env = saved_cond_env
     // The `match` stays the TAIL expression and the merge is called from inside
     // each arm: hoisting it into `let result = match { ... }` with trailing
@@ -14742,7 +14919,8 @@ fn checker_check_if_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut
             if !branches_ok {
                 checker_report_mismatch_inplace(c, e.span, 7, then_ty, else_ty)
             }
-            checker_merge_if_branches_inplace(c)
+            if else_ty.kind != TypeKind::TyNever { paths = checker_record_exit((*c).fn_sigs, &(*c).borrows, paths) }
+            checker_apply_linear_exits_inplace(c, paths)
             // N2 CFG join (codex ruling 2026-08-23, closes the missing-join
             // gap grok-4.6 flagged): `if c {measure(1)} else {measure(2)}`
             // must not silently keep only the then-branch's noise_set_id.
@@ -14751,7 +14929,8 @@ fn checker_check_if_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut
             // the incoming known IDs; top if either incoming is top".
             // SOUNIO_NS_SABOTAGE_JOIN=1 skips the union, reproducing the
             // pre-fix "one branch" bug as the per-rule negative control.
-            var joined = then_join_ty
+            var joined = checker_join_callable((*c).fn_sigs, then_join_ty, else_join_ty)
+            if then_ty.kind == TypeKind::TyNever { joined = else_join_ty }
             if then_ty.kind == TypeKind::TyKnowledge && else_ty.kind == TypeKind::TyKnowledge {
                 if !checker_ns_sabotage_join() {
                     joined.noise_set_id = ns_union((*c).ns_table, then_ty.noise_set_id, else_ty.noise_set_id)
@@ -14780,11 +14959,10 @@ fn checker_check_if_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut
             joined
         }
         None => {
-            // No else-arm: nothing is consumed on that path, which is what
-            // branch_then_done rewound to, so the merge flags a value the
-            // then-arm consumed.
+            // The implicit else falls through with the entry state.
             (*c).refine_cond_env = saved_cond_env
-            checker_merge_if_branches_inplace(c)
+            paths = checker_record_exit((*c).fn_sigs, &(*c).borrows, paths)
+            checker_apply_linear_exits_inplace(c, paths)
             // env-φ (round 3): a bare `if c { x = measure(2) }` -- codex's
             // OWN literal example -- has no else-arm to union against, but
             // still needs x forced to top: the implicit else path never
@@ -14923,8 +15101,10 @@ fn checker_check_while_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
     // The condition is re-evaluated each iteration, so it is widened too.
     checker_loop_prewiden_block(c, &e.block)
     // Condition (via the *mut spine). Must be bool.
-    let linear_entry = checker_loop_linear_entry(c)
+    let linear_entry = borrow_loop_entry(&(*c).borrows)
     let cond_ty = checker_check_opt_expr_inplace(c, e.left)
+    // The final false test also exits without running the refill.
+    checker_check_loop_edge(c, &linear_entry, e.span, false)
     if !is_error_or_unknown(cond_ty) && !is_bool_type(cond_ty) {
         checker_report_mismatch_inplace(c, e.span, 6, ty_bool(), cond_ty)
     }
@@ -14952,12 +15132,17 @@ fn checker_check_while_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
     epi40_stop_enter(c, e.left)
     // Loop body block (via the *mut spine; its type is discarded, exactly as the
     // by-value original discards body_pair.1).
-    let lv_saved = checker_loop_value_enter_inplace(c, 0)
+    // A false guard or empty iterator exits with the post-guard state.
+    let initial_exit = checker_record_exit((*c).fn_sigs, &(*c).borrows, linear_entry)
+    let lv_saved = checker_loop_value_enter_inplace(c, 0, initial_exit)
     let _body_ty = checker_check_opt_block_inplace(c, e.block)
+    if _body_ty.kind != TypeKind::TyNever { (*c).loop_entry = checker_record_back((*c).fn_sigs, &(*c).borrows, (*c).loop_entry) }
+    let generation_code = checker_finish_loop((*c).fn_sigs, &!(*c).borrows, &(*c).loop_entry)
+    checker_report_transfer(c, e.span, generation_code)
     let _lv_ty = checker_loop_value_leave_inplace(c, lv_saved)
     epi40_stop_leave()
     checker_merge_ns_reassigned_inplace(c)
-    checker_check_loop_consumption(c, &linear_entry, e.span)
+    checker_check_loop_edge(c, &linear_entry, e.span, false)
     (*c).loop_depth = (*c).loop_depth - 1
     ty_unit()
 }
@@ -14975,8 +15160,19 @@ fn checker_check_loop_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with M
     }
     (*c).loop_depth = (*c).loop_depth + 1
     borrow_release_exclusive_borrows_mut(&!(*c).borrows)
-    let lv_saved = checker_loop_value_enter_inplace(c, 1)
+    let linear_entry = borrow_loop_entry(&(*c).borrows)
+    let lv_saved = checker_loop_value_enter_inplace(c, 1, linear_entry)
     let _body_ty = checker_check_opt_block_inplace(c, e.block)
+    if _body_ty.kind != TypeKind::TyNever {
+        checker_check_loop_edge(c, &linear_entry, e.span, false)
+    }
+    // The last body state is a back edge or a terminated path. Only breaks
+    // supply the environment that reaches the expression after this loop.
+    if _body_ty.kind != TypeKind::TyNever { (*c).loop_entry = checker_record_back((*c).fn_sigs, &(*c).borrows, (*c).loop_entry) }
+    let exits = (*c).loop_entry
+    checker_apply_linear_exits_inplace(c, exits)
+    let generation_code = checker_finish_loop((*c).fn_sigs, &!(*c).borrows, &exits)
+    checker_report_transfer(c, e.span, generation_code)
     let loop_ty = checker_loop_value_leave_inplace(c, lv_saved)
     (*c).loop_depth = (*c).loop_depth - 1
     loop_ty
@@ -15008,7 +15204,7 @@ fn checker_iteration_element(structs: *mut StructTable, iterable: TypeEntry) -> 
 
 fn checker_check_for_in_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
     let iter_ty = checker_check_opt_expr_inplace(c, e.left)
-    let linear_entry = checker_loop_linear_entry(c)
+    let linear_entry = borrow_loop_entry(&(*c).borrows)
     checker_loop_prewiden_block(c, &e.block)
     type_env_push_scope_mut(&!(*c).env)
     borrow_push_scope_mut(&!(*c).borrows)
@@ -15033,10 +15229,15 @@ fn checker_check_for_in_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with
     // stale pre-loop handle -- the merge's own write was thrown away before
     // it could be read back.
     checker_ns_branch_enter_inplace(c)
-    let lv_saved = checker_loop_value_enter_inplace(c, 0)
+    // A false guard or empty iterator exits with the post-guard state.
+    let initial_exit = checker_record_exit((*c).fn_sigs, &(*c).borrows, linear_entry)
+    let lv_saved = checker_loop_value_enter_inplace(c, 0, initial_exit)
     let _body_ty = checker_check_opt_block_inplace(c, e.block)
+    if _body_ty.kind != TypeKind::TyNever { (*c).loop_entry = checker_record_back((*c).fn_sigs, &(*c).borrows, (*c).loop_entry) }
+    let generation_code = checker_finish_loop((*c).fn_sigs, &!(*c).borrows, &(*c).loop_entry)
+    checker_report_transfer(c, e.span, generation_code)
     let _lv_ty = checker_loop_value_leave_inplace(c, lv_saved)
-    checker_check_loop_consumption(c, &linear_entry, e.span)
+    checker_check_loop_edge(c, &linear_entry, e.span, false)
     (*c).loop_depth = (*c).loop_depth - 1
     checker_pop_const_scope_inplace(c)
     borrow_pop_scope_mut(&!(*c).borrows)
@@ -15198,7 +15399,7 @@ fn checker_check_array_lit_inplace(c: *mut Checker, e: Expr) -> TypeEntry with M
 // unary_operand_name (ident, index -> root).
 // #1581: field-path borrows, done in place on (*c).borrows (by-value BorrowEnv
 // method round-trips of a 4096-slot struct are a known crash shape here; see
-// the comment above checker_branch_enter_inplace). A borrow of `s.y` is
+// the comment above checker_apply_linear_exits_inplace). A borrow of `s.y` is
 // tracked under the path name "s.y". Two names overlap when one is a prefix
 // of the other at a `.` boundary (`s`/`s.y`, `s.y`/`s.y.z`) or they are equal;
 // disjoint fields (`s.x`/`s.y`) do not. Returns 0, 37 (shared vs exclusive)
@@ -15344,13 +15545,24 @@ fn checker_check_unary_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
         }
     }
     if named_borrow { (*c).suppress_linear_consume_depth = (*c).suppress_linear_consume_depth + 1 }
+    let outer_reborrow = (*c).reborrow_depth
+    (*c).reborrow_depth = checker_reborrow_depth(e.un_op, (*c).expr_depth)
     let operand_ty = checker_check_opt_expr_inplace(c, e.left)
+    (*c).reborrow_depth = outer_reborrow
     if named_borrow { (*c).suppress_linear_consume_depth = (*c).suppress_linear_consume_depth - 1 }
     if e.un_op == UnaryOp::OpRefMut {
         checker_check_assign_mutability_inplace(c, e.left, e.span)
     }
     // Op-typing (pure helper).
     let result = unary_result_type(e.un_op, operand_ty)
+    if e.un_op == UnaryOp::OpDeref {
+        let action = checker_deref_action((*c).structs, (*c).enums, (*c).fn_sigs, operand_ty, result, (*c).expr_depth, (*c).projection_depth)
+        if action == 1 { return operand_ty }
+        if action == 38 {
+            checker_report_error_at_inplace(c, e.span, 38, 3, 0, 0)
+            return ty_error()
+        }
+    }
     if result.kind == TypeKind::TyError && !is_error_or_unknown(operand_ty) {
         checker_report_error_at_inplace(c, e.span, 5, 0, 0, 0)
     }
@@ -15518,7 +15730,11 @@ fn checker_check_field_access_inplace(c: *mut Checker, e: Expr) -> TypeEntry wit
     if checker_expr_is_gpu_axis_field(e) {
         return ty_i64()
     }
-    let base_ty = checker_check_opt_expr_inplace(c, e.left)
+    let base_ty = checker_project_base_inplace(c, e.left)
+    if (*c).suppress_linear_consume_depth == 0 && !checker_is_split_base(e.left) {
+        let projection_code = checker_product_transfer((*c).structs, (*c).enums, (*c).fn_sigs, base_ty, empty_name(), None, None, e.name)
+        checker_report_transfer(c, e.span, projection_code)
+    }
     if base_ty.kind == TypeKind::TyNamed && name_eq_lit(base_ty.name, "$LinuxSleep") && name_eq_lit(e.name, "await") {
         return ty_unit()
     }
@@ -15707,25 +15923,10 @@ fn checker_check_field_access_inplace(c: *mut Checker, e: Expr) -> TypeEntry wit
             // For now accept any short field name and return inner type
             inner_ty
         }
-    } else if base_ty.kind == TypeKind::TyTuple {
-        // Tuple field access by index (e.g. t.0, t.1, t.10)
-        // The field name contains the index as ascii digits
-        var idx: i64 = 0
-        var di: i64 = 0
-        while di < e.name.len && di < 8 {
-            let ch = (e.name.buf[di as usize] as i64) - 48
-            if ch < 0 || ch > 9 { break }
-            idx = idx * 10 + ch
-            di = di + 1
-        }
-        let tuple_count = type_entry_list_count(base_ty.tuple_elems)
-        if idx >= tuple_count {
-            checker_report_error_at_inplace(c, e.span, 47, 0, 0, 0)
-            ty_error()
-        } else {
-            let elem = type_entry_list_get(base_ty.tuple_elems, idx)
-            elem
-        }
+    } else if call_ref_inner_or_self(base_ty).kind == TypeKind::TyTuple {
+        let elem = checker_tuple_projection((*c).structs, (*c).enums, (*c).fn_sigs, checker_projection_container(base_ty, (*c).expr_depth, (*c).reborrow_depth), e.name)
+        if !elem.1 { checker_report_error_at_inplace(c, e.span, 47, 0, 0, 0) }
+        elem.0
     } else if base_ty.kind == TypeKind::TyRef || base_ty.kind == TypeKind::TyRefMut {
         // name.buf[0] (TypeEntry byte 8 — within the *mut SRET window) holds the struct_idx
         // encoded by ty_ref_with_idx / ty_ref_mut_with_idx at signature-lowering time.
@@ -15759,7 +15960,7 @@ fn checker_check_field_access_inplace(c: *mut Checker, e: Expr) -> TypeEntry wit
             } else if field_exists && (*c).enforce_visibility && !checker_field_visible_inplace(c, struct_idx, e.name) {
                 checker_report_error_at_inplace(c, e.span, 259, 0, 0, 0)
             }
-            field_ty
+            checker_payload_view((*c).structs, (*c).enums, (*c).fn_sigs, checker_projection_container(base_ty, (*c).expr_depth, (*c).reborrow_depth), field_ty)
         } else {
             ty_error()
         }
@@ -15832,14 +16033,35 @@ fn checker_check_index_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, 
 // for compatibility (error code 18 on the remaining arm's span) — is faithful to the
 // by-value originals: same error code, same span, same TypeEntry returns. Empty arm list
 // returns ty_unit() exactly as check_match_arms' None branch.
+// An unguarded scalar projection cannot store the temporary reference.
+// Keep the loan for calls, blocks, guards or reference-valued results.
+fn checker_match_projection(ex: Expr) -> bool with Mut, Panic, Div, Alloc {
+    if ex.kind == ExprKind::ExprFieldAccess {
+        let base = expr_opt_get(ex.left)
+        if base == 0 as *mut Expr { return false }
+        return checker_match_projection(*base)
+    }
+    ex.kind == ExprKind::ExprIdent || ex.kind == ExprKind::ExprIntLit ||
+        ex.kind == ExprKind::ExprFloatLit || ex.kind == ExprKind::ExprBoolTrue ||
+        ex.kind == ExprKind::ExprBoolFalse
+}
+
 fn checker_check_match_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
     // Scrutinee via the *mut spine (faithful to check_match_expr's self.check_opt_expr(e.left)).
     let saved_match_ctx = CHECK_EXPECTED_MONO_ENUM_IDX
     CHECK_EXPECTED_MONO_ENUM_IDX = 0 - 1
-    let scrut_ty = checker_check_opt_expr_inplace(c, e.left)
+    let prior_errors = (*c).error_count
+    let subject_loan = checker_explicit_loan_name(e.left)
+    var projection_only = subject_loan.len > 0
+    let scrut_ty = checker_project_base_inplace(c, e.left)
     // Iterate the arm list. The FIRST arm's body type is the match result type
     // (check_match_arms' first_ty); each REMAINING arm's body type is compared against it
     // (check_remaining_arms). No arms => ty_unit() (check_match_arms' None branch).
+    // The scrutinee is evaluated once. Each arm sees the state after it.
+    let before = borrow_loop_entry(&(*c).borrows)
+    let rewind = checker_record_exit((*c).fn_sigs, &(*c).borrows, before)
+    var paths = before
+    if checker_scalar_match_may_miss(e.arms, scrut_ty) { paths = rewind }
     var cursor = e.arms
     var result_ty = ty_unit()
     var seen_first = false
@@ -15855,8 +16077,17 @@ fn checker_check_match_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
         match cursor {
             Some(list) => {
                 let arm = (*list).head
+                if projection_only {
+                    if expr_opt_get(arm.guard) != 0 as *mut Expr || !checker_match_projection(arm.body) {
+                        projection_only = false
+                    }
+                }
                 CHECK_EXPECTED_MONO_ENUM_IDX = saved_match_ctx
+                checker_apply_linear_exits_inplace(c, rewind)
                 let arm_ty_raw = checker_check_match_arm_inplace(c, arm, scrut_ty)
+                if arm_ty_raw.kind != TypeKind::TyNever {
+                    paths = checker_record_exit((*c).fn_sigs, &(*c).borrows, paths)
+                }
                 CHECK_EXPECTED_MONO_ENUM_IDX = 0 - 1
                 // #830: an arm whose value is an unsuffixed float literal adopts a
                 // narrower float type from its sibling arms, as at the if/else join.
@@ -15886,7 +16117,7 @@ fn checker_check_match_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
                 if !arm_is_lit {
                     result_all_lit = false
                 }
-                if !seen_first {
+                if !seen_first || result_ty.kind == TypeKind::TyNever {
                     // First arm: its body type becomes the expected/result type.
                     result_ty = arm_ty
                     seen_first = true
@@ -15901,6 +16132,7 @@ fn checker_check_match_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
                         arm_ok = checker_knowledge_subsumes(c, arm_ty, result_ty)
                             && checker_knowledge_subsumes(c, result_ty, arm_ty)
                     }
+                    if arm_ok { result_ty = checker_join_callable((*c).fn_sigs, result_ty, arm_ty) }
                     if !arm_ok {
                         checker_report_mismatch_inplace(c, arm.span, 18, result_ty, arm_ty)
                     }
@@ -15936,9 +16168,14 @@ fn checker_check_match_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
     // env-φ (round 3): force top on any Knowledge var reassigned inside any
     // arm, in the now-restored outer scope -- same counterpart-to-the-
     // result-value-join role as the if/else site.
+    checker_apply_linear_exits_inplace(c, paths)
     checker_merge_ns_reassigned_inplace(c)
     checker_check_enum_match_exhaustive_inplace(c, e, scrut_ty)
+    if projection_only && prior_errors == (*c).error_count && (is_numeric_type(result_ty) || result_ty.kind == TypeKind::TyBool) {
+        borrow_release_borrow_mut(&!(*c).borrows, subject_loan)
+    }
     CHECK_EXPECTED_MONO_ENUM_IDX = saved_match_ctx
+    if paths.seen_exit && result_ty.kind == TypeKind::TyNever { return ty_unit() }
     result_ty
 }
 
@@ -16027,10 +16264,62 @@ fn checker_pattern_covers_variant_inplace(c: *mut Checker, pat: Pattern, vname: 
     false
 }
 
+// The built-in sums have no EnumInfo entry. An owned scrutinee still
+// requires coverage on every tag. A guarded arm may fail, and a refutable
+// payload cannot stand in for the full variant.
+fn checker_standard_sum_missing(arms: Option<Box<MatchArmList> >, ty: TypeEntry) -> i64 with Mut, Panic, Div, Alloc {
+    if ty.kind != TypeKind::TyNamed { return 0 }
+    let option = name_eq_lit(ty.name, "Option")
+    if !option && !name_eq_lit(ty.name, "Result") { return 0 }
+    let left = if option { make_name("Some") } else { make_name("Ok") }
+    let right = if option { make_name("None") } else { make_name("Err") }
+    var seen_left = false
+    var seen_right = false
+    var cur = arms
+    while true {
+        match cur {
+            Some(node) => {
+                let pat = (*node).head.pattern
+                match (*node).head.guard {
+                    Some(_) => {}
+                    None => {
+                        if pat.kind == PatternKind::PatWildcard { return 0 }
+                        if pat.kind == PatternKind::PatBinding && !ast_is_global_const_name(pat.name) { return 0 }
+                        if pat.kind == PatternKind::PatEnum {
+                            let tag = checker_copy_string_list_tail_to_name(pat.path.segments)
+                            var total = false
+                            match pat.sub_patterns {
+                                None => { total = option && name_eq(tag, right) }
+                                Some(part) => {
+                                    let p = (*part).head
+                                    total = p.kind == PatternKind::PatWildcard || p.kind == PatternKind::PatBinding
+                                }
+                            }
+                            if total && name_eq(tag, left) { seen_left = true }
+                            if total && name_eq(tag, right) { seen_right = true }
+                        }
+                    }
+                }
+                cur = (*node).tail
+            }
+            None => break
+        }
+    }
+    var missing: i64 = 0
+    if !seen_left { missing = missing + 1 }
+    if !seen_right { missing = missing + 1 }
+    missing
+}
+
 // Every user enum variant needs an exhaustive arm or an unconditional catch-all.
 fn checker_check_enum_match_exhaustive_inplace(c: *mut Checker, e: Expr, scrut_ty: TypeEntry) with Mut, Panic, Div, Alloc, IO {
     let enum_idx = checker_scrut_user_enum_idx_inplace(c, scrut_ty)
     if enum_idx < 0 {
+        let owner = call_ref_inner_or_self(scrut_ty)
+        if checker_is_linear_type_inplace(c, owner) {
+            let missing_builtin = checker_standard_sum_missing(e.arms, owner)
+            if missing_builtin > 0 { checker_report_error_at_inplace(c, e.span, 280, missing_builtin, 0, 0) }
+        }
         return
     }
     let ei = enum_table_get((*c).enums, enum_idx)
@@ -16894,6 +17183,9 @@ fn checker_check_closure_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry wit
     (*c).current_effects = [0; 8]
     (*c).current_effect_count = 0
 
+    let read_start = borrow_read_snapshot(&!(*c).borrows)
+    let prior_uses = (*c).borrows.uses
+    (*c).borrows.uses = None
     let outer_borrow_count = (*c).borrows.count
     type_env_push_scope_mut(&!(*c).env)
     borrow_push_scope_mut(&!(*c).borrows)
@@ -16957,6 +17249,7 @@ fn checker_check_closure_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry wit
 
     // An outer linear binding is captured exactly when checking the closure body
     // transfers it from owned to consumed. Closure parameters start after this range.
+    let observed_owners = borrow_finish_closure_reads(&!(*c).borrows, &read_start, prior_uses)
     var capture_linear = false
     var capture_linear_count: i64 = 0
     var capture_i: i64 = 0
@@ -17016,6 +17309,9 @@ fn checker_check_closure_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry wit
         is_method: false,
         self_type_name: Name { buf: [0; 384], len: 0 },
         self_type_entry: ty_unit(),
+        receiver_mode: 0,
+        forwards_once: false,
+        observed_owners: observed_owners,
         effects: inferred_effects,
         effect_count: inferred_effect_count,
         is_kernel: false,
@@ -17388,17 +17684,83 @@ fn checker_check_method_call_with_base_ty_inplace(c: *mut Checker, e: Expr, base
     }
 }
 
+// Ordinary arguments omit self. Preserve its contract separately so argument
+// numbering and generic substitution retain the existing calling convention.
+fn checker_declared_receiver(params: Option<Box<ParamList> >) -> i64 with Mut, Panic, Div, Alloc {
+    match params {
+        None => 0
+        Some(pl) => {
+            if !(*pl).head.is_self { return 0 }
+            if (*pl).head.ty.kind == TypeExprKind::TypeReference { return 2 }
+            if (*pl).head.ty.kind == TypeExprKind::TypeRefMut { return 3 }
+            1
+        }
+    }
+}
+
+fn checker_receiver_action(structs: *mut StructTable, enums: *mut EnumTable, sigs: *mut FnSigTable, base: TypeEntry, method: Name, named: bool) -> i64 with Mut, Panic, Div, Alloc {
+    let owner = call_ref_inner_or_self(base)
+    if owner.kind != TypeKind::TyNamed { return 0 }
+    let mode = checker_owned_mode(structs, enums, sigs, owner, -1)
+    if mode == 0 { return 0 }
+    var id = fn_sig_table_find_method_semantic(sigs, owner, method)
+    if id < 0 { id = checker_template_receiver_id(sigs, owner, method) }
+    if id < 0 { return 0 }
+    let sig = fn_sig_table_get(sigs, id)
+    var reference: i64 = 0
+    if base.kind == TypeKind::TyRef { reference = 2 }
+    if base.kind == TypeKind::TyRefMut { reference = 3 }
+    borrow_receiver_action(mode, sig.receiver_mode, reference, named)
+}
+
+fn checker_direct_receiver(opt: Option<Box<Expr> >) -> Name with Mut, Panic, Div, Alloc {
+    let place = expr_opt_get(opt)
+    if place != 0 as *mut Expr {
+        if (*place).kind == ExprKind::ExprIdent { return (*place).name }
+    }
+    empty_name()
+}
+
+fn checker_receiver_loan_name(name: Name, action: i64, opt: Option<Box<Expr> >) -> Name with Mut, Panic, Div, Alloc {
+    if action != 4 { return name }
+    checker_explicit_loan_name(opt)
+}
+
+fn checker_explicit_loan_name(opt: Option<Box<Expr> >) -> Name with Mut, Panic, Div, Alloc {
+    let place = expr_opt_get(opt)
+    if place != 0 as *mut Expr {
+        if (*place).kind == ExprKind::ExprUnary && ((*place).un_op == UnaryOp::OpRef || (*place).un_op == UnaryOp::OpRefMut) {
+            return checker_direct_receiver((*place).left)
+        }
+    }
+    empty_name()
+}
+
+fn checker_release_receiver(env: &!BorrowEnv, name: Name, action: i64, code: i64, result: TypeEntry) with Mut, Panic, Div, Alloc {
+    if code != 0 || name.len == 0 || action < 2 || action > 4 { return }
+    // A returned view can extend the loan past the call expression.
+    if checker_borrowed_container(result) { return }
+    borrow_release_borrow_mut(env, name)
+}
+
 fn checker_check_method_call_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
     if checker_expr_is_gpu_launch_descriptor_call(e) || checker_expr_is_gpu_sync_call(e) {
         checker_check_expr_list_no_type_no_linear_consume_inplace(c, e.args)
         return ty_unit()
     }
-    (*c).suppress_linear_consume_depth = (*c).suppress_linear_consume_depth + 1
-    let base_ty = checker_check_opt_expr_inplace(c, e.left)
-    if (*c).suppress_linear_consume_depth > 0 {
-        (*c).suppress_linear_consume_depth = (*c).suppress_linear_consume_depth - 1
-    }
-    checker_check_method_call_with_base_ty_inplace(c, e, base_ty)
+    let name = checker_direct_receiver(e.left)
+    let named = name.len > 0
+    if named { (*c).suppress_linear_consume_depth = (*c).suppress_linear_consume_depth + 1 }
+    let base_ty = checker_project_base_inplace(c, e.left)
+    if named { (*c).suppress_linear_consume_depth = (*c).suppress_linear_consume_depth - 1 }
+    let action = checker_receiver_action((*c).structs, (*c).enums, (*c).fn_sigs, base_ty, e.name, named)
+    if action == 3 { checker_check_assign_mutability_inplace(c, e.left, e.span) }
+    let code = borrow_begin_receiver(&!(*c).borrows, name, action)
+    if code == 38 { checker_report_error_at_inplace(c, e.span, 38, 3, 0, 0) }
+    else { checker_report_transfer(c, e.span, code) }
+    let result = checker_check_method_call_with_base_ty_inplace(c, e, base_ty)
+    checker_release_receiver(&!(*c).borrows, checker_receiver_loan_name(name, action, e.left), action, code, result)
+    result
 }
 
 
@@ -17524,11 +17886,11 @@ fn checker_check_one_call_arg_inplace(c: *mut Checker, arg_expr: Expr, param_inf
     let implicit_borrow =
         arg_expr.kind == ExprKind::ExprIdent &&
         (param_info.ty.kind == TypeKind::TyRef || param_info.ty.kind == TypeKind::TyRefMut)
-    if implicit_borrow {
+    if arg_expr.kind == ExprKind::ExprIdent {
         (*c).suppress_linear_consume_depth = (*c).suppress_linear_consume_depth + 1
     }
     let arg_ty = checker_check_expr_inplace(c, arg_expr)
-    if implicit_borrow && (*c).suppress_linear_consume_depth > 0 {
+    if arg_expr.kind == ExprKind::ExprIdent && (*c).suppress_linear_consume_depth > 0 {
         (*c).suppress_linear_consume_depth = (*c).suppress_linear_consume_depth - 1
     }
     if arg_ty.kind == param_info.ty.kind {
@@ -17577,6 +17939,250 @@ fn checker_check_one_call_arg_inplace(c: *mut Checker, arg_expr: Expr, param_inf
     }
 }
 
+// Signature declarations stay immutable. Each mutable function binding owns
+// a current signature in its lexical slot, just as it owns a current value.
+fn checker_current_callable(env: &BorrowEnv, name: Name, declared: TypeEntry) -> TypeEntry with Mut, Panic, Div {
+    if declared.kind != TypeKind::TyFn { return declared }
+    let index = borrow_find_idx(env, name)
+    if index < 0 { return declared }
+    let id = env.entries[index].callable
+    if id < 0 { return declared }
+    ty_fn(id)
+}
+
+// Record reads, including alias formation and forwarding. A destination of
+// plain assignment is a place and is removed from this log before the RHS.
+fn checker_read_callable(env: &!BorrowEnv, name: Name, declared: TypeEntry) -> TypeEntry with Mut, Panic, Div, Alloc {
+    let current = checker_current_callable(env, name, declared)
+    if current.kind == TypeKind::TyFn {
+        let slot = borrow_find_idx(env, name)
+        if slot >= 0 && env.entries[slot].callable >= 0 {
+            env.watch_clock = env.watch_clock + 1
+            let event = CallableRead { signature: current.fn_sig_id, slot: slot, written: env.entries[slot].callable_write, read_at: env.watch_clock, tail: env.callable_reads }
+            env.callable_reads = Some(Box::new(event))
+        }
+    }
+    current
+}
+
+fn checker_merge_callable_ids(sigs: *mut FnSigTable, a: i64, b: i64) -> i64 with Mut, Panic, Div, Alloc {
+    if a < 0 { return b }
+    if b < 0 || a == b { return a }
+    let joined = checker_join_callable(sigs, ty_fn(a), ty_fn(b))
+    joined.fn_sig_id
+}
+
+// Fallthrough and continue can re-enter the header. Break never does.
+fn checker_record_back(sigs: *mut FnSigTable, env: &BorrowEnv, previous: LoopLinearEntry) -> LoopLinearEntry with Mut, Panic, Div, Alloc {
+    var state = borrow_record_back_edge(env, previous)
+    var i: i64 = 0
+    while i < state.count && i < env.count {
+        let id = env.entries[i].callable
+        if id >= 0 {
+            state.back_callable[i] = checker_merge_callable_ids(sigs, state.back_callable[i], id)
+        }
+        i = i + 1
+    }
+    state
+}
+
+// A replay that reaches a read before a definite store must not introduce
+// obligations absent from the signature already checked on the first trip.
+fn checker_replay_covered(sigs: *mut FnSigTable, first: i64, back: i64) -> bool with Mut, Panic, Div {
+    if back < 0 || first == back { return true }
+    if first < 0 { return false }
+    let known = fn_sig_table_get(sigs, first)
+    let next = fn_sig_table_get(sigs, back)
+    if known.is_linear_closure != next.is_linear_closure { return false }
+    var cur = next.observed_owners
+    while true {
+        match cur {
+            None => break,
+            Some(item) => {
+                if borrow_cover_clock(known.observed_owners, &(*item)) < 0 { return false }
+                cur = (*item).tail
+            }
+        }
+    }
+    true
+}
+
+fn checker_finish_loop(sigs: *mut FnSigTable, env: &!BorrowEnv, state: &LoopLinearEntry) -> i64 with Mut, Panic, Div, Alloc {
+    let code = borrow_finish_generations(env, state)
+    if code != 0 { return code }
+    var cur = env.callable_reads
+    while true {
+        match cur {
+            None => break,
+            Some(event) => {
+                if (*event).read_at <= state.watch_clock { break }
+                let slot = (*event).slot
+                if slot >= 0 && slot < state.count && (*event).written <= state.watch_clock {
+                    let back = state.back_callable[slot]
+                    if !checker_replay_covered(sigs, (*event).signature, back) { return 39 }
+                    if back >= 0 {
+                        let checked = fn_sig_table_get(sigs, (*event).signature)
+                        let carried = fn_sig_table_get(sigs, back)
+                        var reads = carried.observed_owners
+                        while true {
+                            match reads {
+                                None => break,
+                                Some(dep) => {
+                                    let owner = (*dep).slot
+                                    if owner < 0 || owner >= state.count { return 39 }
+                                    if (*dep).generation < state.back_generation[owner] {
+                                        if env.entries[owner].is_affine { return 268 }
+                                        return 39
+                                    }
+                                    // The original call recorded the checked clocks.
+                                    // A carried capture can predate an enclosing
+                                    // loop even when the checked one was local.
+                                    // Preserve that older use for every outer cut.
+                                    if (*dep).created < borrow_cover_clock(checked.observed_owners, &(*dep)) {
+                                        borrow_record_observation_use(env, &(*dep))
+                                    }
+                                    reads = (*dep).tail
+                                }
+                            }
+                        }
+                    }
+                }
+                cur = (*event).tail
+            }
+        }
+    }
+    var i: i64 = 0
+    while i < state.count && i < env.count {
+        if state.seen_exit && state.exit_callable[i] >= 0 {
+            var id = state.exit_callable[i]
+            let written = state.exit_write[i]
+            // An early break can see a previous trip's last store. If every
+            // exit overwrites the slot, no back-edge value can escape.
+            if written <= state.watch_clock {
+                id = checker_merge_callable_ids(sigs, id, state.back_callable[i])
+            }
+            env.entries[i].callable = id
+            env.entries[i].callable_write = written
+        }
+        i = i + 1
+    }
+    0
+}
+
+// A store replaces the dependency set on this path. Distinct alternatives
+// are joined only where control flow converges. Never turn a reusable slot
+// into a once-only slot (or silently drop the old linear requirement).
+fn checker_replace_callable(sigs: *mut FnSigTable, env: &!BorrowEnv, name: Name, expected: TypeEntry, actual: TypeEntry) -> bool with Mut, Panic, Div {
+    if expected.kind != TypeKind::TyFn || actual.kind != TypeKind::TyFn { return false }
+    let index = borrow_find_idx(env, name)
+    if index < env.return_start || index < 0 || actual.fn_sig_id < 0 { return false }
+    if env.entries[index].callable != expected.fn_sig_id || expected.fn_sig_id < 0 { return false }
+    let src = fn_sig_table_get(sigs, actual.fn_sig_id)
+    if src.is_linear_closure != env.entries[index].is_linear { return false }
+    var cur = src.observed_owners
+    while true {
+        match cur {
+            None => break,
+            Some(read) => {
+                let owner = (*read).slot
+                if owner < 0 || owner >= env.count { return false }
+                if env.entries[owner].scope_depth > env.entries[index].scope_depth { return false }
+                cur = (*read).tail
+            }
+        }
+    }
+    env.watch_clock = env.watch_clock + 1
+    env.entries[index].callable_write = env.watch_clock
+    env.entries[index].callable = actual.fn_sig_id
+    true
+}
+
+fn checker_store_callable(sigs: *mut FnSigTable, env: &!BorrowEnv, target: Option<Box<Expr>>, expected: TypeEntry, actual: TypeEntry, ordinary: bool) -> bool with Mut, Panic, Div, Alloc {
+    match target {
+        Some(dst) => {
+            if (*dst).kind == ExprKind::ExprIdent {
+                let index = borrow_find_idx(env, (*dst).name)
+                if index >= 0 && env.entries[index].callable >= 0 {
+                    if !checker_fn_types_structurally_compatible_table(sigs, actual, expected) ||
+                       !checker_fn_types_structurally_compatible_table(sigs, expected, actual) { return false }
+                    return checker_replace_callable(sigs, env, (*dst).name, expected, actual)
+                }
+            }
+        }
+        None => {}
+    }
+    // No lexical slot for a projected store. Preserve plain stores while
+    // refusing to erase the identity of a captured obligation.
+    ordinary && !checker_callback_loses_owner(sigs, actual, 0, false) && !checker_callback_loses_owner(sigs, expected, 0, false)
+}
+
+fn checker_record_exit(sigs: *mut FnSigTable, env: &BorrowEnv, previous: LoopLinearEntry) -> LoopLinearEntry with Mut, Panic, Div, Alloc {
+    var state = borrow_record_exit(env, previous)
+    if state.conflict { return state }
+    var i: i64 = 0
+    while i < state.count {
+        let id = env.entries[i].callable
+        let prior = previous.exit_callable[i]
+        let written = env.entries[i].callable_write
+        if !previous.seen_exit || written < previous.exit_write[i] { state.exit_write[i] = written }
+        if !previous.seen_exit || id == prior {
+            state.exit_callable[i] = id
+        } else if id >= 0 && prior >= 0 {
+            let joined = checker_join_callable(sigs, ty_fn(prior), ty_fn(id))
+            state.exit_callable[i] = joined.fn_sig_id
+        } else {
+            state.conflict = true
+        }
+        i = i + 1
+    }
+    state
+}
+
+// A branch chooses one callable at runtime. Keep the obligations of both
+// alternatives without changing either original declaration or its name.
+fn checker_join_callable(sigs: *mut FnSigTable, left: TypeEntry, right: TypeEntry) -> TypeEntry with Mut, Panic, Div, Alloc {
+    if left.kind != TypeKind::TyFn || right.kind != TypeKind::TyFn || left.fn_sig_id == right.fn_sig_id { return left }
+    if right.fn_sig_id < 0 { return left }
+    if left.fn_sig_id < 0 { return right }
+    let base = fn_sig_table_get(sigs, left.fn_sig_id)
+    let other = fn_sig_table_get(sigs, right.fn_sig_id)
+    // Compatibility is directional (subset). Keep the larger accepted row.
+    let wider = !checker_fn_sig_effects_compatible(other, base) && checker_fn_sig_effects_compatible(base, other)
+    if !checker_callback_loses_owner(sigs, left, 0, false) && !checker_callback_loses_owner(sigs, right, 0, false) {
+        if wider { return right }
+        return left
+    }
+    let row = if wider { other } else { base }
+    var count = base.linear_capture_count
+    if other.linear_capture_count > count { count = other.linear_capture_count }
+    let owners = borrow_union_reads(base.observed_owners, other.observed_owners)
+    let joined = FnSig {
+        name: empty_name(), params: base.params, param_count: base.param_count,
+        return_type: base.return_type, is_method: false, self_type_name: empty_name(),
+        self_type_entry: ty_unit(), receiver_mode: 0, forwards_once: false,
+        observed_owners: owners, effects: row.effects, effect_count: row.effect_count,
+        is_kernel: false, is_epistemic_kernel: false, is_extern: false, ffi_binding: 0,
+        type_params: None, is_linear_closure: base.is_linear_closure || other.is_linear_closure,
+        linear_capture_count: count, epistemic_epsilon: base.epistemic_epsilon,
+        epistemic_min_confidence: base.epistemic_min_confidence,
+        visibility_kind: base.visibility_kind, defining_module_seg_count: base.defining_module_seg_count,
+        defining_module_id: base.defining_module_id, visibility: base.visibility, defining_module: base.defining_module,
+    }
+    let id = fn_sig_table_add(sigs, joined)
+    if id < 0 { panic("callable join signature table exhausted") }
+    ty_fn(id)
+}
+
+// A captured obligation cannot be erased into a freely reusable function
+// parameter. A proven direct forward transfers it into exactly one call.
+fn checker_callback_loses_owner(sigs: *mut FnSigTable, actual: TypeEntry, index: i64, forwards_once: bool) -> bool with Mut, Panic, Div {
+    if actual.kind != TypeKind::TyFn || actual.fn_sig_id < 0 { return false }
+    if index == 0 && forwards_once { return false }
+    let sig = fn_sig_table_get(sigs, actual.fn_sig_id)
+    if sig.is_linear_closure { return true }
+    match sig.observed_owners { Some(_) => true, None => false }
+}
+
 // *mut transcription of check_call_args_inner (16907): the arg is checked via the spine;
 // the boundary contracts inspect the already-computed arg_ty (no re-check) and are bridged.
 // ns_watch_idx: codex ruling 2026-08-23 (fail-closed call-projection fix).
@@ -17588,7 +18194,12 @@ fn checker_check_one_call_arg_inplace(c: *mut Checker, arg_expr: Expr, param_inf
 // arg wins" (grok-4.6 found that fail-open: add_noise(x){x+measure(0)} and
 // first(a,b){a} both narrowed to a real handle instead of top).
 fn checker_check_call_args_inplace(c: *mut Checker, args: ExprListHandle, params: FnParamListHandle, expected_count: i64, call_span: Span, ns_watch_idx: i64) with Mut, Panic, Div, Alloc, IO {
+    checker_check_args_contract_inplace(c, args, params, expected_count, call_span, ns_watch_idx, false)
+}
+
+fn checker_check_args_contract_inplace(c: *mut Checker, args: ExprListHandle, params: FnParamListHandle, expected_count: i64, call_span: Span, ns_watch_idx: i64, forwards_once: bool) with Mut, Panic, Div, Alloc, IO {
     var current = args
+    var forwarded_id: i64 = -1
     var idx: i64 = 0
     while current.ptr != 0 as *mut ExprList {
         let param_info = fn_param_list_handle_get(params, idx)
@@ -17688,9 +18299,19 @@ fn checker_check_call_args_inplace(c: *mut Checker, args: ExprListHandle, params
         if has_param_info && primitive_exact && (arg_ty.kind == TypeKind::TyF64 || arg_ty.kind == TypeKind::TyI64) {
             checker_check_call_arg_unit_boundary_inplace(c, arg_expr, arg_ty, param_info.ty, call_span)
         }
+        if forwards_once && idx == 0 && arg_ty.kind == TypeKind::TyFn { forwarded_id = arg_ty.fn_sig_id }
+        if has_param_info && checker_callback_loses_owner((*c).fn_sigs, arg_ty, idx, forwards_once) {
+            checker_report_mismatch_inplace(c, call_span, 9, param_info.ty, arg_ty)
+            print("   = note: a closure with linear captures requires a single direct forward of its arguments\n")
+        }
         checker_check_call_arg_post_inplace(c, call_span, arg_expr, arg_ty, param_info.ty, has_param_info, primitive_exact, implicit_borrow)
         current = expr_list_handle_next(current)
         idx = idx + 1
+    }
+    if forwarded_id >= 0 {
+        let callback = fn_sig_table_get((*c).fn_sigs, forwarded_id)
+        let code = borrow_validate_reads(&!(*c).borrows, callback.observed_owners)
+        checker_report_transfer(c, call_span, code)
     }
     if expected_count >= 0 && idx != expected_count {
         checker_report_error_at_inplace(c, call_span, 10, 0, 0, 0)
@@ -20669,13 +21290,14 @@ fn checker_check_call_direct_sig_inplace(c: *mut Checker, e: Expr, direct_sig_id
     let ns_proj_d = ns_proj_table_get((*c).ns_proj, direct_sig_id)
     let ns_watch_d = if ns_proj_d.0 { ns_proj_d.1 } else { 0 - 1 }
     ns_call_args_push()
-    checker_check_call_args_inplace(
+    checker_check_args_contract_inplace(
         c,
         expr_list_handle(e.args),
         fn_param_list_handle(effective_params),
         direct_sig.param_count,
         e.span,
         ns_watch_d,
+        direct_sig.forwards_once,
     )
     checker_check_callee_effects_named_inplace(c, e.span, direct_sig.effects, direct_sig.effect_count, direct_sig.name)
     checker_check_confidence_gate_inplace(c, e, direct_sig.epistemic_min_confidence)
@@ -20704,6 +21326,20 @@ fn checker_check_call_direct_sig_inplace(c: *mut Checker, e: Expr, direct_sig_id
     ns_result
 }
 
+
+// The prelude binds these constructors as unknown functions. Once
+// ordinary signatures have been resolved, their one argument is a move.
+fn checker_standard_sum_type(some_ctor: bool, ok_ctor: bool, payload: TypeEntry) -> TypeEntry with Mut, Panic, Div, Alloc {
+    if some_ctor {
+        var opt = ty_named(make_name("Option"))
+        opt.inner = Some(Box::new(payload))
+        return opt
+    }
+    var result = ty_named(make_name("Result"))
+    let err = TypeEntryList { head: if ok_ctor { ty_unknown() } else { payload }, tail: None }
+    result.type_args = Some(Box::new(TypeEntryList { head: if ok_ctor { payload } else { ty_unknown() }, tail: Some(Box::new(err)) }))
+    result
+}
 
 fn checker_check_call_indirect_inplace(c: *mut Checker, e: Expr, callee_is_local_fn: bool) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
     checker_check_call_indirect_with_ctx_inplace(c, e, callee_is_local_fn, 0 - 1)
@@ -20859,7 +21495,9 @@ fn checker_check_call_indirect_with_ctx_inplace(c: *mut Checker, e: Expr, callee
         // the real callee). Only the DIRECT named-call path (direct_sig_id above)
         // may project; here we watch nothing so the result defaults to top.
         let ns_watch = 0 - 1
-        checker_check_call_args_inplace(c, expr_list_handle(e.args), fn_param_list_handle(effective_params), sig.param_count, e.span, ns_watch)
+        checker_check_args_contract_inplace(c, expr_list_handle(e.args), fn_param_list_handle(effective_params), sig.param_count, e.span, ns_watch, false)
+        let read_code = borrow_validate_reads(&!(*c).borrows, sig.observed_owners)
+        checker_report_transfer(c, e.span, read_code)
         checker_check_callee_effects_named_inplace(c, e.span, sig.effects, sig.effect_count, sig.name)
         checker_release_call_arg_borrows_inplace(c, e.args, effective_params)
         if refused_unimplemented {
@@ -20873,7 +21511,8 @@ fn checker_check_call_indirect_with_ctx_inplace(c: *mut Checker, e: Expr, callee
     } else if is_error_or_unknown(callee_ty) {
         let ok_ctor = checker_callee_is_bare_ident(e.left, make_name("Ok"))
         let err_ctor = checker_callee_is_bare_ident(e.left, make_name("Err"))
-        if callee_ty.kind == TypeKind::TyUnknown && (ok_ctor || err_ctor) {
+        let some_ctor = checker_callee_is_bare_ident(e.left, make_name("Some"))
+        if callee_ty.kind == TypeKind::TyUnknown && (some_ctor || ok_ctor || err_ctor) {
             let argc = expr_list_handle_count(expr_list_handle(e.args))
             if argc != 1 {
                 checker_report_error_at_inplace(c, e.span, 10, 1, argc, 0)
@@ -20881,12 +21520,12 @@ fn checker_check_call_indirect_with_ctx_inplace(c: *mut Checker, e: Expr, callee
             }
             match e.args {
                 Some(args) => {
+                    let saved_depth = (*c).suppress_linear_consume_depth
+                    (*c).suppress_linear_consume_depth = 0
                     let payload = checker_check_expr_inplace(c, (*args).head)
+                    (*c).suppress_linear_consume_depth = saved_depth
                     checker_release_call_arg_borrows_inplace(c, e.args, None)
-                    var result = ty_named(make_name("Result"))
-                    let err = TypeEntryList { head: if err_ctor { payload } else { ty_unknown() }, tail: None }
-                    result.type_args = Some(Box::new(TypeEntryList { head: if ok_ctor { payload } else { ty_unknown() }, tail: Some(Box::new(err)) }))
-                    return result
+                    return checker_standard_sum_type(some_ctor, ok_ctor, payload)
                 }
                 None => return ty_error(),
             }
@@ -30288,16 +30927,120 @@ fn checker_ontology_boundary_check_call_arg_contract_inplace(c: *mut Checker, ar
 
 
 
-// #2766: the parser desugars a destructuring `let S { a, b } = q` (and a tuple
-// `let (a, b) = t`) into `let __tupN = q` followed by one `let a = __tupN.a` per
-// field. The source `q` is consumed exactly once, by the first statement; the
-// per-field reads of the compiler temp are not uses of a linear value, they are
-// that single move split by field. Tracking the temp as linear reported the
-// second field read as E039 (and, with a field skipped, E040), rejecting a
-// correct single use. The temp is therefore tracked as non-linear.
+// Parser-generated split moves use a source-inexpressible name. In
+// particular, a user binding named __tup0 has ordinary ownership.
 fn checker_name_is_destructure_temp(n: Name) -> bool {
-    n.len > 5 && n.buf[0] == 95 as i8 && n.buf[1] == 95 as i8 && n.buf[2] == 116 as i8
-        && n.buf[3] == 117 as i8 && n.buf[4] == 112 as i8
+    n.len > 4 && n.buf[0] == 36 as i8 && n.buf[1] == 116 as i8
+        && n.buf[2] == 117 as i8 && n.buf[3] == 112 as i8
+}
+
+// Inspect the projections emitted for this split move. A nested split has
+// its own temporary and its own check. Its projections must not be credited
+// to the enclosing product, even when the field names coincide.
+fn checker_product_field_matches(field: Name, index: i64, selected: Name) -> bool with Mut, Panic, Div {
+    if index < 0 { return name_eq(field, selected) }
+    ast_tuple_index(selected) == index
+}
+
+fn checker_split_count(field: Name, index: i64, temp: Name, stmts: Option<Box<StmtList> >, pats: Option<Box<PatFieldList> >, selector: Name) -> i64 with Mut, Panic, Div, Alloc {
+    if selector.len > 0 {
+        if checker_product_field_matches(field, index, selector) { return 1 }
+        return 0
+    }
+    var hits: i64 = 0
+    var p = pats
+    while true {
+        match p {
+            Some(node) => {
+                if name_eq((*node).head.name, field) { hits = hits + 1 }
+                p = (*node).tail
+            }
+            None => break
+        }
+    }
+    var cur = stmts
+    while true {
+        match cur {
+            Some(list) => {
+                if (*list).head.kind != StmtKind::StmtLet { break }
+                match (*list).head.expr {
+                    Some(proj) => {
+                        if (*proj).kind != ExprKind::ExprFieldAccess { return hits }
+                        match (*proj).left {
+                            Some(base) => {
+                                if (*base).kind != ExprKind::ExprIdent || !checker_name_is_destructure_temp((*base).name) { return hits }
+                                if name_eq((*base).name, temp) && checker_product_field_matches(field, index, (*proj).name) {
+                                    hits = hits + 1
+                                }
+                            }
+                            None => return hits
+                        }
+                    }
+                    None => return hits
+                }
+                cur = (*list).tail
+            }
+            None => break
+        }
+    }
+    hits
+}
+
+fn checker_product_transfer(structs: *mut StructTable, enums: *mut EnumTable, sigs: *mut FnSigTable, ty: TypeEntry, temp: Name, stmts: Option<Box<StmtList> >, pats: Option<Box<PatFieldList> >, selector: Name) -> i64 with Mut, Panic, Div, Alloc {
+    if ty.kind == TypeKind::TyTuple {
+        var cur = ty.tuple_elems
+        var i: i64 = 0
+        while true {
+            match cur {
+                Some(node) => {
+                    let mode = checker_owned_mode(structs, enums, sigs, (*node).head, -1)
+                    if mode != 0 {
+                        let hits = checker_split_count(empty_name(), i, temp, stmts, pats, selector)
+                        let code = borrow_projection_error(mode, hits)
+                        if code != 0 { return code }
+                    }
+                    cur = (*node).tail
+                    i = i + 1
+                }
+                None => break
+            }
+        }
+    } else if ty.kind == TypeKind::TyNamed {
+        let idx = struct_table_find(structs, ty.name)
+        if idx < 0 { return 0 }
+        if !(*structs).entries[idx].is_linear && !(*structs).entries[idx].is_affine { return 0 }
+        var fields = (*structs).entries[idx].fields
+        while true {
+            match fields {
+                Some(node) => {
+                    let mode = checker_owned_mode(structs, enums, sigs, (*node).head.ty, idx)
+                    if mode != 0 {
+                        let hits = checker_split_count((*node).head.name, -1, temp, stmts, pats, selector)
+                        let code = borrow_projection_error(mode, hits)
+                        if code != 0 { return code }
+                    }
+                    fields = (*node).tail
+                }
+                None => break
+            }
+        }
+    }
+    0
+}
+
+fn checker_is_split_base(base: Option<Box<Expr> >) -> bool with Mut, Panic, Div {
+    match base {
+        Some(e) => (*e).kind == ExprKind::ExprIdent && checker_name_is_destructure_temp((*e).name)
+        None => false
+    }
+}
+
+fn checker_report_transfer(c: *mut Checker, span: Span, code: i64) with Mut, Panic, Div, Alloc, IO {
+    if code == 40 {
+        checker_report_unconsumed_count_inplace(c, 1)
+    } else if code != 0 {
+        checker_report_error_at_inplace(c, span, code, 0, 0, 0)
+    }
 }
 
 // *mut ExprIdent leaf — transcription of the by-value ExprIdent arm (13856). env lookup +
@@ -30322,7 +31065,7 @@ fn checker_check_ident_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
         checker_report_undeclared_inplace(c, e.span, e.name)
         return ty_error()
     }
-    let ident_ty = type_env_lookup(&(*c).env, e.name)
+    let ident_ty = checker_read_callable(&!(*c).borrows, e.name, type_env_lookup(&(*c).env, e.name))
     if ident_ty.kind == TypeKind::TyNamed && name_eq_lit(ident_ty.name,"$EvidencePrefix") {
         checker_report_error_at_inplace(c,e.span,476,0,0,0)
         return ty_error()
@@ -30578,7 +31321,16 @@ fn checker_check_match_arm_inplace(c: *mut Checker, arm: MatchArm, scrut_ty: Typ
     CHECK_EXPECTED_MONO_ENUM_IDX = 0 - 1
     match arm.guard {
         Some(g) => {
+            // A failed guard resumes matching. It cannot spend a capability
+            // that the next arm still owns, including a pattern binding.
+            let guard_entry = borrow_loop_entry(&(*c).borrows)
             let _guard_ty = checker_check_expr_inplace(c, *g)
+            let code = borrow_loop_edge(&(*c).borrows, &guard_entry, false)
+            if code == 39 {
+                checker_report_error_at_inplace(c, arm.span, 39, 0, 0, 0)
+            } else if code == 40 {
+                checker_report_unconsumed_count_inplace(c, 1)
+            }
         }
         _ => {}
     }
@@ -30633,7 +31385,10 @@ fn checker_check_user_variant_ctor_args_inplace(c: *mut Checker, e: Expr, varian
     while true {
         match acur {
             Some(al) => {
+                let saved_depth = (*c).suppress_linear_consume_depth
+                (*c).suppress_linear_consume_depth = 0
                 let arg_ty = checker_check_expr_inplace(c, (*al).head)
+                (*c).suppress_linear_consume_depth = saved_depth
                 match fcur {
                     Some(fl) => {
                         let fty = (*fl).head.ty
@@ -30721,7 +31476,38 @@ fn checker_scrut_user_enum_idx_inplace(c: *mut Checker, scrut_ty: TypeEntry) -> 
 // variant). A count that differs from the declaration is E278; `E::V` with no
 // sub-patterns tests the tag only. A path that names no variant of the
 // scrutinee's enum binds its sub-patterns to the error type.
-fn checker_bind_user_variant_pattern_inplace(c: *mut Checker, pat: Pattern, enum_idx: i64) with Mut, Panic, Div, Alloc, IO {
+// A pattern with just a tag has no destinations. Positional bindings
+// are paired with fields in declaration order. Named payloads instead
+// follow the field list of this variant alone.
+fn checker_variant_transfer(structs: *mut StructTable, enums: *mut EnumTable, sigs: *mut FnSigTable, fields: Option<Box<FieldInfoList> >, pat: Pattern) -> i64 with Mut, Panic, Div, Alloc {
+    var rest = fields
+    var positional = pat.sub_patterns
+    while true {
+        match rest {
+            Some(item) => {
+                let mode = checker_owned_mode(structs, enums, sigs, (*item).head.ty, -1)
+                var count: i64 = 0
+                if pat.kind == PatternKind::PatStruct {
+                    if mode > 0 {
+                        count = checker_split_count((*item).head.name, -1, empty_name(), None, pat.pat_fields, empty_name())
+                    }
+                } else {
+                    match positional {
+                        Some(sub) => { count = 1; positional = (*sub).tail }
+                        None => {}
+                    }
+                }
+                let code = borrow_projection_error(mode, count)
+                if code != 0 { return code }
+                rest = (*item).tail
+            }
+            None => break
+        }
+    }
+    0
+}
+
+fn checker_bind_user_variant_pattern_inplace(c: *mut Checker, pat: Pattern, enum_idx: i64, container: TypeEntry) with Mut, Panic, Div, Alloc, IO {
     let ei = enum_table_get((*c).enums, enum_idx)
     let vname = checker_copy_string_list_tail_to_name(pat.path.segments)
     if !variant_info_list_has(ei.variants, vname) {
@@ -30729,6 +31515,10 @@ fn checker_bind_user_variant_pattern_inplace(c: *mut Checker, pat: Pattern, enum
         return
     }
     let vfields = variant_info_list_find_fields(ei.variants, vname)
+    if !checker_borrowed_container(container) {
+        let code = checker_variant_transfer((*c).structs, (*c).enums, (*c).fn_sigs, vfields, pat)
+        checker_report_transfer(c, pat.span, code)
+    }
     let np = pattern_list_count(pat.sub_patterns)
     let nf = field_info_list_count(vfields)
     if np > 0 && np != nf {
@@ -30747,7 +31537,7 @@ fn checker_bind_user_variant_pattern_inplace(c: *mut Checker, pat: Pattern, enum
                     }
                     None => {}
                 }
-                checker_bind_pattern_inplace(c, (*pl).head, fty)
+                checker_bind_pattern_inplace(c, (*pl).head, checker_payload_view((*c).structs, (*c).enums, (*c).fn_sigs, container, fty))
                 pcur = (*pl).tail
             }
             None => break
@@ -30758,11 +31548,15 @@ fn checker_bind_user_variant_pattern_inplace(c: *mut Checker, pat: Pattern, enum
 // KL-20: `E::V { f: p, .. }` against a user enum: each field binds to the type
 // that field has in the named variant. A field the variant does not declare is
 // E012.
-fn checker_bind_user_variant_struct_pattern_inplace(c: *mut Checker, pat: Pattern, enum_idx: i64) with Mut, Panic, Div, Alloc, IO {
+fn checker_bind_user_variant_struct_pattern_inplace(c: *mut Checker, pat: Pattern, enum_idx: i64, container: TypeEntry) with Mut, Panic, Div, Alloc, IO {
     let ei = enum_table_get((*c).enums, enum_idx)
     let vname = checker_copy_string_list_tail_to_name(pat.path.segments)
     let known_variant = variant_info_list_has(ei.variants, vname)
     let vfields = variant_info_list_find_fields(ei.variants, vname)
+    if !checker_borrowed_container(container) {
+        let code = checker_variant_transfer((*c).structs, (*c).enums, (*c).fn_sigs, vfields, pat)
+        checker_report_transfer(c, pat.span, code)
+    }
     var cur = pat.pat_fields
     while true {
         match cur {
@@ -30775,7 +31569,7 @@ fn checker_bind_user_variant_struct_pattern_inplace(c: *mut Checker, pat: Patter
                         checker_report_error_at_inplace(c, (*list).head.pattern.span, 12, 0, 0, 0)
                     }
                 }
-                checker_bind_pattern_inplace(c, (*list).head.pattern, fty)
+                checker_bind_pattern_inplace(c, (*list).head.pattern, checker_payload_view((*c).structs, (*c).enums, (*c).fn_sigs, container, fty))
                 cur = (*list).tail
             }
             None => break
@@ -30784,7 +31578,9 @@ fn checker_bind_user_variant_struct_pattern_inplace(c: *mut Checker, pat: Patter
 }
 
 fn checker_bind_pattern_inplace(c: *mut Checker, pat: Pattern, scrut_ty: TypeEntry) with Mut, Panic, Div, Alloc, IO {
-    if pat.kind == PatternKind::PatBinding {
+    if pat.kind == PatternKind::PatWildcard && checker_is_strict_linear_type_inplace(c, scrut_ty) {
+        checker_report_unconsumed_count_inplace(c, 1)
+    } else if pat.kind == PatternKind::PatBinding {
         var scrut_bound = scrut_ty
         if pat.is_mut { scrut_bound.knight_form_id = 0 }
         type_env_bind_mut(&!(*c).env, pat.name, scrut_bound, pat.is_mut)
@@ -30798,15 +31594,16 @@ fn checker_bind_pattern_inplace(c: *mut Checker, pat: Pattern, scrut_ty: TypeEnt
         // KL-20: a payload sub-pattern on a USER enum (`Shape::Circle(r)`) binds
         // positionally to the variant's declared payload field types. The scrutinee
         // may reach the enum through `&` / `&!` (a `p: &Proposition` parameter).
+        let owner = call_ref_inner_or_self(scrut_ty)
         let scrut_enum_idx = checker_scrut_user_enum_idx_inplace(c, scrut_ty)
         if scrut_enum_idx >= 0 {
-            checker_bind_user_variant_pattern_inplace(c, pat, scrut_enum_idx)
-        } else if scrut_ty.kind == TypeKind::TyNamed && name_eq_lit(scrut_ty.name, "Result")
-            && type_entry_list_count(scrut_ty.type_args) == 2 {
+            checker_bind_user_variant_pattern_inplace(c, pat, scrut_enum_idx, scrut_ty)
+        } else if owner.kind == TypeKind::TyNamed && name_eq_lit(owner.name, "Result")
+            && type_entry_list_count(owner.type_args) == 2 {
             let variant = checker_copy_string_list_tail_to_name(pat.path.segments)
             let idx = if name_eq_lit(variant, "Ok") { 0 } else if name_eq_lit(variant, "Err") { 1 } else { 0 - 1 }
             if idx >= 0 {
-                checker_bind_pattern_list_inplace(c, pat.sub_patterns, type_entry_list_get(scrut_ty.type_args, idx))
+                checker_bind_pattern_list_inplace(c, pat.sub_patterns, checker_payload_view((*c).structs, (*c).enums, (*c).fn_sigs, scrut_ty, type_entry_list_get(owner.type_args, idx)))
             } else {
                 checker_report_error_at_inplace(c, pat.span, 12, 0, 0, 0)
             }
@@ -30814,8 +31611,8 @@ fn checker_bind_pattern_inplace(c: *mut Checker, pat: Pattern, scrut_ty: TypeEnt
             // Single-payload variant (e.g. Some(x) on Option<T>/Box<T>): the scrutinee
             // carries the payload type in .inner (Box/Option lowering). Bind the payload
             // sub-pattern to that inner type so (*x) / (*x).field type correctly.
-            match scrut_ty.inner {
-                Some(inner_box) => checker_bind_pattern_list_inplace(c, pat.sub_patterns, *inner_box)
+            match owner.inner {
+                Some(inner_box) => checker_bind_pattern_list_inplace(c, pat.sub_patterns, checker_payload_view((*c).structs, (*c).enums, (*c).fn_sigs, scrut_ty, *inner_box))
                 None => checker_bind_pattern_list_inplace(c, pat.sub_patterns, scrut_ty)
             }
         }
@@ -30825,8 +31622,10 @@ fn checker_bind_pattern_inplace(c: *mut Checker, pat: Pattern, scrut_ty: TypeEnt
         // name). Also through `&` / `&!`.
         let scrut_enum_idx_s = checker_scrut_user_enum_idx_inplace(c, scrut_ty)
         if scrut_enum_idx_s >= 0 {
-            checker_bind_user_variant_struct_pattern_inplace(c, pat, scrut_enum_idx_s)
+            checker_bind_user_variant_struct_pattern_inplace(c, pat, scrut_enum_idx_s, scrut_ty)
         } else {
+            let code = checker_product_transfer((*c).structs, (*c).enums, (*c).fn_sigs, scrut_ty, empty_name(), None, pat.pat_fields, empty_name())
+            checker_report_transfer(c, pat.span, code)
             checker_bind_struct_pat_fields_inplace(c, pat.pat_fields, scrut_ty)
         }
     } else if pat.kind == PatternKind::PatTuple {
@@ -30834,9 +31633,10 @@ fn checker_bind_pattern_inplace(c: *mut Checker, pat: Pattern, scrut_ty: TypeEnt
         // count. Fire ONLY on a KNOWN tuple type (never on unknown/incomplete
         // inference), so valid code with matching arity is untouched. Sounio has
         // no tuple rest-pattern (`(a, ..)`), so strict equality is correct.
-        if scrut_ty.kind == TypeKind::TyTuple {
+        let owner = call_ref_inner_or_self(scrut_ty)
+        if owner.kind == TypeKind::TyTuple {
             let pat_n = pattern_list_count(pat.sub_patterns)
-            let ty_n = type_entry_list_count(scrut_ty.tuple_elems)
+            let ty_n = type_entry_list_count(owner.tuple_elems)
             if pat_n != ty_n {
                 checker_report_error_at_inplace(c, pat.span, 213, pat_n, ty_n, 0)
             }
@@ -30882,11 +31682,12 @@ fn checker_bind_tuple_pattern_list_idx_inplace(c: *mut Checker, opt: Option<Box<
     while true {
         match cur {
             Some(list) => {
+                let owner = call_ref_inner_or_self(scrut_ty)
                 var elem_ty = ty_unknown()
-                if scrut_ty.kind == TypeKind::TyTuple {
-                    elem_ty = type_entry_list_get(scrut_ty.tuple_elems, idx)
+                if owner.kind == TypeKind::TyTuple {
+                    elem_ty = type_entry_list_get(owner.tuple_elems, idx)
                 }
-                checker_bind_pattern_inplace(c, (*list).head, elem_ty)
+                checker_bind_pattern_inplace(c, (*list).head, checker_payload_view((*c).structs, (*c).enums, (*c).fn_sigs, scrut_ty, elem_ty))
                 cur = (*list).tail
                 idx = idx + 1
             }
@@ -30900,21 +31701,22 @@ fn checker_bind_struct_pat_fields_inplace(c: *mut Checker, opt: Option<Box<PatFi
     while true {
         match cur {
             Some(list) => {
+                let owner = call_ref_inner_or_self(scrut_ty)
                 var field_ty = ty_unknown()
-                if scrut_ty.kind == TypeKind::TyNamed {
-                    let struct_idx = struct_table_find((*c).structs, scrut_ty.name)
+                if owner.kind == TypeKind::TyNamed {
+                    let struct_idx = struct_table_find((*c).structs, owner.name)
                     if struct_idx >= 0 {
                         let si = struct_table_get((*c).structs, struct_idx)
                         field_ty = field_info_list_find(si.fields, (*list).head.name)
                     } else {
-                        let enum_idx = enum_table_find((*c).enums, scrut_ty.name)
+                        let enum_idx = enum_table_find((*c).enums, owner.name)
                         if enum_idx >= 0 {
                             let ei = enum_table_get((*c).enums, enum_idx)
                             field_ty = variant_fields_find_field(ei.variants, (*list).head.name)
                         }
                     }
                 }
-                checker_bind_pattern_inplace(c, (*list).head.pattern, field_ty)
+                checker_bind_pattern_inplace(c, (*list).head.pattern, checker_payload_view((*c).structs, (*c).enums, (*c).fn_sigs, scrut_ty, field_ty))
                 cur = (*list).tail
             }
             None => break
@@ -31304,6 +32106,9 @@ fn checker_check_let_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with Mu
         if is_epistemic_type(ann_ty) && is_epistemic_type(init_ty) {
             init_context_ok = checker_knowledge_subsumes(c, init_ty, ann_ty)
         }
+        if init_ty.kind == TypeKind::TyFn && ann_ty.kind == TypeKind::TyFn {
+            init_context_ok = checker_fn_types_structurally_compatible_table((*c).fn_sigs, init_ty, ann_ty)
+        }
         if !init_context_ok && !int_lit_narrow && !enum_int_ok {
             checker_report_mismatch_inplace(c, s.span, 1, ann_ty, init_ty)
         }
@@ -31319,7 +32124,8 @@ fn checker_check_let_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with Mu
             None => {}
         }
         if ann_ty.kind == init_ty.kind
-            && (((ann_ty.kind == TypeKind::TyContest) && ann_ty.epistemic_meta_id >= 0)
+            && (ann_ty.kind == TypeKind::TyFn
+                || ((ann_ty.kind == TypeKind::TyContest) && ann_ty.epistemic_meta_id >= 0)
                 || ((ann_ty.kind == TypeKind::TyRobust) && ann_ty.robustness_level_id >= 0 && ann_ty.robustness_scope_id >= 0)
                 || ann_ty.kind == TypeKind::TyValidated
                 || ann_ty.kind == TypeKind::TyAdmissible
@@ -31470,6 +32276,9 @@ fn checker_check_var_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with Mu
         if is_epistemic_type(ann_ty) && is_epistemic_type(init_ty) {
             init_context_ok = checker_knowledge_subsumes(c, init_ty, ann_ty)
         }
+        if init_ty.kind == TypeKind::TyFn && ann_ty.kind == TypeKind::TyFn {
+            init_context_ok = checker_fn_types_structurally_compatible_table((*c).fn_sigs, init_ty, ann_ty)
+        }
         if !init_context_ok && !int_lit_narrow {
             checker_report_mismatch_inplace(c, s.span, 1, ann_ty, init_ty)
         }
@@ -31485,7 +32294,8 @@ fn checker_check_var_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with Mu
             None => {}
         }
         if ann_ty.kind == init_ty.kind
-            && (((ann_ty.kind == TypeKind::TyContest) && ann_ty.epistemic_meta_id >= 0)
+            && (ann_ty.kind == TypeKind::TyFn
+                || ((ann_ty.kind == TypeKind::TyContest) && ann_ty.epistemic_meta_id >= 0)
                 || ((ann_ty.kind == TypeKind::TyRobust) && ann_ty.robustness_level_id >= 0 && ann_ty.robustness_scope_id >= 0)
                 || ann_ty.kind == TypeKind::TyValidated
                 || ann_ty.kind == TypeKind::TyAdmissible
@@ -31563,7 +32373,15 @@ fn checker_check_var_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with Mu
         checker_const_int_bind_unknown_inplace(c, s.name)
     }
     let lin = checker_is_linear_type_inplace(c, bind_ty) && !checker_name_is_destructure_temp(s.name)
+    let binding_slot = (*c).borrows.count
     let track_code = checker_track_binding_inplace(c, s.name, lin, s.span)
+    if bind_ty.kind == TypeKind::TyFn {
+        if (*c).borrows.count > binding_slot {
+            (*c).borrows.entries[binding_slot].callable = bind_ty.fn_sig_id
+        } else if !lin {
+            checker_report_error_at_inplace(c, s.span, 275, 0, 0, 0)
+        }
+    }
     if track_code == 0 && lin && checker_is_affine_type_inplace(c, bind_ty) {
         borrow_mark_affine_mut(&!(*c).borrows, s.name)
     }
@@ -31773,7 +32591,11 @@ fn checker_check_assign_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with
         }
     }
     if owned_slot >= 0 { (*c).suppress_linear_consume_depth = (*c).suppress_linear_consume_depth + 1 }
+    let before_target = (*c).borrows.callable_reads
     let target_ty = checker_check_opt_expr_inplace(c, s.target)
+    if s.assign_op == AssignOp::AssignEq && target_ty.kind == TypeKind::TyFn && checker_direct_receiver(s.target).len > 0 {
+        (*c).borrows.callable_reads = before_target
+    }
     if owned_slot >= 0 { (*c).suppress_linear_consume_depth = (*c).suppress_linear_consume_depth - 1 }
     let saved_assign_ctx = CHECK_EXPECTED_MONO_ENUM_IDX
     CHECK_EXPECTED_MONO_ENUM_IDX = if s.assign_op == AssignOp::AssignEq {
@@ -31784,14 +32606,8 @@ fn checker_check_assign_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with
     let val_ty = checker_check_opt_expr_inplace(c, s.expr)
     CHECK_EXPECTED_MONO_ENUM_IDX = saved_assign_ctx
     if owned_slot >= 0 {
-        var previous = (*c).borrows.entries[owned_slot as usize]
-        if previous.state != 0 || checker_place_borrow_conflict_inplace(c, previous.name, true, owned_slot) {
-            checker_report_error_at_inplace(c, s.span, 38, 0, 0, 0)
-        } else if !previous.consumed && !previous.is_affine {
-            checker_report_unconsumed_count_inplace(c, 1)
-        }
-        previous.consumed = false
-        (*c).borrows.entries[owned_slot as usize] = previous
+        let refill_code = borrow_refill(&!(*c).borrows, owned_slot)
+        checker_report_transfer(c, s.span, refill_code)
     }
     if s.assign_op != AssignOp::AssignEq {
         if !is_error_or_unknown(target_ty) && !is_error_or_unknown(val_ty) {
@@ -31823,6 +32639,9 @@ fn checker_check_assign_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with
                     }
                 } else {
                     var assign_ok = checker_contextual_expr_compatible(*val_expr, val_ty, target_ty)
+                    if target_ty.kind == TypeKind::TyFn && val_ty.kind == TypeKind::TyFn {
+                        assign_ok = checker_store_callable((*c).fn_sigs, &!(*c).borrows, s.target, target_ty, val_ty, assign_ok)
+                    }
                     if is_epistemic_type(target_ty) && is_epistemic_type(val_ty) {
                         assign_ok = checker_knowledge_subsumes(c, val_ty, target_ty)
                     }
@@ -41202,6 +42021,9 @@ fn checker_contextual_expr_compatible(expr: Expr, actual_ty: TypeEntry, expected
 // expression is not directly available here. Use the checker's last_literal_kind to detect
 // that the final expression was an integer literal, so `fn f() -> i32 { 0 }` checks OK.
 fn checker_fn_body_return_compatible_inplace(c: *mut Checker, body_ty: TypeEntry, return_ty: TypeEntry) -> bool with Mut, Panic, Div, Alloc, IO {
+    // A plain fn return signature cannot carry an obligation tied to a
+    // lexical owner in the callee. Never erase that obligation on escape.
+    if checker_callback_loses_owner((*c).fn_sigs, body_ty, 0, false) { return false }
     if checker_observation_boundary(body_ty, return_ty, has_effect_id((*c).current_effects, (*c).current_effect_count, 13)) { return true }
     // Four-axis epistemic subsumption is AUTHORITATIVE for epistemic return types,
     // checked BEFORE the generic structural check below -- not as a fallback reached
@@ -41826,6 +42648,9 @@ impl Checker {
             is_method: false,
             self_type_name: Name { buf: [0; 384], len: 0 },
             self_type_entry: ty_unit(),
+            receiver_mode: 0,
+            forwards_once: false,
+            observed_owners: None,
             effects: effects,
             effect_count: effect_count,
             is_kernel: false,
@@ -44024,6 +44849,9 @@ impl Checker {
                     is_method: false,
                     self_type_name: Name { buf: [0; 384], len: 0 },
                     self_type_entry: ty_unit(),
+                    receiver_mode: 0,
+                    forwards_once: ast_forwards_callback_once((*fd).params, (*fd).body.stmts),
+                    observed_owners: None,
                     effects: kernel_effects,
                     effect_count: kernel_effect_count,
                     is_kernel: is_kernel_fn,
@@ -44204,6 +45032,7 @@ impl Checker {
                 let variants = pair.variants
                 let variant_count = pair.count
                 let info = EnumInfo {
+                    owned_mode: 0,
                     name: name,
                     variants: variants,
                     variant_count: variant_count,
@@ -45108,6 +45937,9 @@ impl Checker {
                     is_method: true,
                     self_type_name: type_name,
                     self_type_entry: c.current_impl_type,
+                    receiver_mode: checker_declared_receiver((*fd).params),
+                    forwards_once: false,
+                    observed_owners: None,
                     effects: fn_effects,
                     effect_count: fn_effect_count,
                     is_kernel: false,
@@ -45195,6 +46027,7 @@ impl Checker {
         let cap0 = c.type_env_capacity_ok()
         c = cap0.0
         if !cap0.1 { return c }
+        checker_propagate_product_modes(c.structs, c.enums, c.fn_sigs)
         var cursor = items
         while true {
             match cursor {
@@ -45321,6 +46154,7 @@ impl Checker {
                     if is_epistemic_type(sig2.return_type) && is_epistemic_type(body_ty) {
                         body_ret_ok = check_return_expr_knowledge_subsumes(c.ontology_items, body_ty, sig2.return_type)
                     }
+                    if checker_callback_loses_owner(c.fn_sigs, body_ty, 0, false) { body_ret_ok = false }
                     if !body_ret_ok && !int_lit_narrow && !enum_int_ok {
                         c = c.report_mismatch((*fd).span, 8, sig2.return_type, body_ty)
                     }
@@ -45365,6 +46199,9 @@ impl Checker {
             let self_linear = c.is_linear_type(c.current_impl_type)
             let tracked_self = c.borrows.track(p.name, self_linear)
             c.borrows = tracked_self.0
+            if self_linear && tracked_self.1 == 0 && checker_owned_mode(c.structs, c.enums, c.fn_sigs, c.current_impl_type, -1) == 1 {
+                c.borrows = c.borrows.mark_affine(p.name)
+            }
             if tracked_self.1 != 0 { c = c.report_error_at(p.span, tracked_self.1, 0, 0, 0) }
             c
         } else {
@@ -45385,6 +46222,9 @@ impl Checker {
             let lin = c.is_linear_type(bound_ty)
             let tracked_param = c.borrows.track(p.name, lin)
             c.borrows = tracked_param.0
+            if lin && tracked_param.1 == 0 && checker_owned_mode(c.structs, c.enums, c.fn_sigs, bound_ty, -1) == 1 {
+                c.borrows = c.borrows.mark_affine(p.name)
+            }
             if tracked_param.1 != 0 { c = c.report_error_at(p.span, tracked_param.1, 0, 0, 0) }
             c
         }
@@ -45462,6 +46302,7 @@ impl Checker {
                     if is_epistemic_type(sig2.return_type) && is_epistemic_type(body_ty) {
                         body_ret_ok2 = check_return_expr_knowledge_subsumes(c.ontology_items, body_ty, sig2.return_type)
                     }
+                    if checker_callback_loses_owner(c.fn_sigs, body_ty, 0, false) { body_ret_ok2 = false }
                     if !body_ret_ok2 {
                         c = c.report_mismatch((*fd).span, 8, sig2.return_type, body_ty)
                     }
@@ -45524,12 +46365,31 @@ impl Checker {
         (c, result_ty)
     }
 
+    fn report_transfer(self, span: Span, code: i64) -> Checker with Mut, Panic, Div, Alloc, IO {
+        var c = self
+        if code == 40 {
+            c.had_error = true
+            c.error_count = c.error_count + 1
+            c.diag_emitted = true
+            print("error[E040]: linear value not consumed during destructuring\n")
+        } else if code != 0 {
+            c = c.report_error_at(span, code, 0, 0, 0)
+        }
+        c
+    }
+
     fn check_stmts(self, opt: Option<Box<StmtList> >) -> (Checker, TypeEntry) with Mut, Panic, Div, Alloc, IO {
         match opt {
             Some(list) => {
                 let pair = self.check_stmt((*list).head)
                 var c = pair.0
                 let stmt_ty = pair.1
+                if (*list).head.kind == StmtKind::StmtLet && checker_name_is_destructure_temp((*list).head.name) {
+                    let temp = (*list).head.name
+                    let product = type_env_lookup(&c.env, temp)
+                    let code = checker_product_transfer(c.structs, c.enums, c.fn_sigs, product, temp, (*list).tail, None, empty_name())
+                    c = c.report_transfer((*list).head.span, code)
+                }
                 match (*list).tail {
                     Some(_) => c.check_stmts((*list).tail)
                     None => (c, stmt_ty)
@@ -45585,7 +46445,8 @@ impl Checker {
                 None => {}
             }
             if ann_ty.kind == init_ty.kind
-                && (((ann_ty.kind == TypeKind::TyContest) && ann_ty.epistemic_meta_id >= 0)
+                && (ann_ty.kind == TypeKind::TyFn
+                    || ((ann_ty.kind == TypeKind::TyContest) && ann_ty.epistemic_meta_id >= 0)
                     || ((ann_ty.kind == TypeKind::TyRobust) && ann_ty.robustness_level_id >= 0 && ann_ty.robustness_scope_id >= 0)
                     || ann_ty.kind == TypeKind::TyValidated
                     || ann_ty.kind == TypeKind::TyAdmissible
@@ -45635,6 +46496,9 @@ impl Checker {
         let lin = c.is_linear_type(bind_ty) && !checker_name_is_destructure_temp(s.name)
         let tracked_let = c.borrows.track(s.name, lin)
         c.borrows = tracked_let.0
+        if lin && tracked_let.1 == 0 && checker_owned_mode(c.structs, c.enums, c.fn_sigs, bind_ty, -1) == 1 {
+            c.borrows = c.borrows.mark_affine(s.name)
+        }
         if tracked_let.1 != 0 { c = c.report_error_at(s.span, tracked_let.1, 0, 0, 0) }
         (c, ty_unit())
     }
@@ -45681,7 +46545,8 @@ impl Checker {
                 None => {}
             }
             if ann_ty.kind == init_ty.kind
-                && (((ann_ty.kind == TypeKind::TyContest) && ann_ty.epistemic_meta_id >= 0)
+                && (ann_ty.kind == TypeKind::TyFn
+                    || ((ann_ty.kind == TypeKind::TyContest) && ann_ty.epistemic_meta_id >= 0)
                     || ((ann_ty.kind == TypeKind::TyRobust) && ann_ty.robustness_level_id >= 0 && ann_ty.robustness_scope_id >= 0)
                     || ann_ty.kind == TypeKind::TyValidated
                     || ann_ty.kind == TypeKind::TyAdmissible
@@ -45729,8 +46594,19 @@ impl Checker {
         }
         // Track variable for borrow checking (linear if struct is declared linear)
         let lin = c.is_linear_type(bind_ty) && !checker_name_is_destructure_temp(s.name)
+        let binding_slot = c.borrows.count
         let tracked_var = c.borrows.track(s.name, lin)
         c.borrows = tracked_var.0
+        if bind_ty.kind == TypeKind::TyFn {
+            if c.borrows.count > binding_slot {
+                c.borrows.entries[binding_slot].callable = bind_ty.fn_sig_id
+            } else if !lin {
+                c = c.report_error_at(s.span, 275, 0, 0, 0)
+            }
+        }
+        if lin && tracked_var.1 == 0 && checker_owned_mode(c.structs, c.enums, c.fn_sigs, bind_ty, -1) == 1 {
+            c.borrows = c.borrows.mark_affine(s.name)
+        }
         if tracked_var.1 != 0 { c = c.report_error_at(s.span, tracked_var.1, 0, 0, 0) }
         (c, ty_unit())
     }
@@ -45766,16 +46642,7 @@ impl Checker {
     }
 
     fn is_linear_type(self, ty: TypeEntry) -> bool with Mut, Panic, Div {
-        if ty.kind == TypeKind::TyNamed {
-            let idx = struct_table_find(self.structs, ty.name)
-            if idx >= 0 {
-                return (*self.structs).entries[idx].is_linear
-            }
-        }
-        if ty.kind == TypeKind::TyFn && ty.fn_sig_id >= 0 {
-            return fn_sig_table_get(self.fn_sigs, ty.fn_sig_id).is_linear_closure
-        }
-        false
+        checker_owned_mode(self.structs, self.enums, self.fn_sigs, ty, -1) != 0
     }
 
     fn check_expr_stmt(self, s: Stmt) -> (Checker, TypeEntry) with Mut, Panic, Div, Alloc, IO {
@@ -45784,12 +46651,30 @@ impl Checker {
 
     fn check_assign_stmt(self, s: Stmt) -> (Checker, TypeEntry) with Mut, Panic, Div, Alloc, IO {
         var c = self
+        var owned_slot: i64 = -1
+        if s.assign_op == AssignOp::AssignEq {
+            let target_name = checker_direct_receiver(s.target)
+            if target_name.len > 0 {
+                let slot = borrow_find_idx(&c.borrows, target_name)
+                if slot >= 0 && c.borrows.entries[slot as usize].is_linear { owned_slot = slot }
+            }
+        }
+        if owned_slot >= 0 { c.suppress_linear_consume_depth = c.suppress_linear_consume_depth + 1 }
+        let before_target = c.borrows.callable_reads
         let target_pair = c.check_opt_expr(s.target)
         c = target_pair.0
+        if owned_slot >= 0 { c.suppress_linear_consume_depth = c.suppress_linear_consume_depth - 1 }
         let target_ty = target_pair.1
+        if s.assign_op == AssignOp::AssignEq && target_ty.kind == TypeKind::TyFn && checker_direct_receiver(s.target).len > 0 {
+            c.borrows.callable_reads = before_target
+        }
         let val_pair = c.check_opt_expr(s.expr)
         c = val_pair.0
         let val_ty = val_pair.1
+        if owned_slot >= 0 {
+            let refill_code = borrow_refill(&!c.borrows, owned_slot)
+            c = c.report_transfer(s.span, refill_code)
+        }
         // Compound assignments (PlusEq MinusEq etc.) require numeric operands
         if s.assign_op != AssignOp::AssignEq {
             if !is_error_or_unknown(target_ty) && !is_error_or_unknown(val_ty) {
@@ -45809,6 +46694,9 @@ impl Checker {
             match s.expr {
                 Some(val_expr) => {
                     var assign_ok = checker_contextual_expr_compatible(*val_expr, val_ty, target_ty)
+                    if target_ty.kind == TypeKind::TyFn && val_ty.kind == TypeKind::TyFn {
+                        assign_ok = checker_store_callable(c.fn_sigs, &!c.borrows, s.target, target_ty, val_ty, assign_ok)
+                    }
                     if is_epistemic_type(target_ty) && is_epistemic_type(val_ty) {
                         assign_ok = check_return_expr_knowledge_subsumes(c.ontology_items, val_ty, target_ty)
                     }
@@ -45968,7 +46856,7 @@ impl Checker {
                     let c_err = c.report_undeclared(e.span, e.name)
                     return (c_err, ty_error())
                 }
-                let ident_ty = type_env_lookup(&c.env, e.name)
+                let ident_ty = checker_read_callable(&!c.borrows, e.name, type_env_lookup(&c.env, e.name))
                 // If this is a linear type variable, mark it as consumed
                 var c2 = c
                 if c2.is_linear_type(ident_ty) && c2.suppress_linear_consume_depth == 0 {
@@ -46605,11 +47493,21 @@ impl Checker {
         }
         var for_operand = self
         if named_borrow { for_operand.suppress_linear_consume_depth = for_operand.suppress_linear_consume_depth + 1 }
+        for_operand.reborrow_depth = checker_reborrow_depth(e.un_op, self.expr_depth)
         let pair = for_operand.check_opt_expr(e.left)
         var c = pair.0
+        c.reborrow_depth = self.reborrow_depth
         if named_borrow { c.suppress_linear_consume_depth = c.suppress_linear_consume_depth - 1 }
         let operand_ty = pair.1
         let result = unary_result_type(e.un_op, operand_ty)
+        if e.un_op == UnaryOp::OpDeref {
+            let action = checker_deref_action(c.structs, c.enums, c.fn_sigs, operand_ty, result, c.expr_depth, c.projection_depth)
+            if action == 1 { return (c, operand_ty) }
+            if action == 38 {
+                c = c.report_error_at(e.span, 38, 3, 0, 0)
+                return (c, ty_error())
+            }
+        }
         if result.kind == TypeKind::TyError && !is_error_or_unknown(operand_ty) {
             c = c.report_error_at(e.span, 5, 0, 0, 0)
         }
@@ -46643,9 +47541,17 @@ impl Checker {
         if checker_expr_is_gpu_axis_field(e) {
             return (self, ty_i64())
         }
-        let pair = self.check_opt_expr(e.left)
+        var root = self
+        let saved_depth = root.projection_depth
+        root.projection_depth = root.expr_depth + 1
+        let pair = root.check_opt_expr(e.left)
         var c = pair.0
+        c.projection_depth = saved_depth
         let base_ty = pair.1
+        if c.suppress_linear_consume_depth == 0 && !checker_is_split_base(e.left) {
+            let projection_code = checker_product_transfer(c.structs, c.enums, c.fn_sigs, base_ty, empty_name(), None, None, e.name)
+            c = c.report_transfer(e.span, projection_code)
+        }
         if base_ty.kind == TypeKind::TyNamed && name_eq_lit(base_ty.name, "$LinuxSleep") && name_eq_lit(e.name, "await") {
             return (c, ty_unit())
         }
@@ -46785,25 +47691,10 @@ impl Checker {
                 // For now accept any short field name and return inner type
                 (c, inner_ty)
             }
-        } else if base_ty.kind == TypeKind::TyTuple {
-            // Tuple field access by index (e.g. t.0, t.1, t.15). Read every
-            // digit: one character made `t.15` resolve as index 1.
-            var idx: i64 = 0
-            var di: i64 = 0
-            while di < e.name.len && di < 8 {
-                let ch = (e.name.buf[di as usize] as i64) - 48
-                if ch < 0 || ch > 9 { break }
-                idx = idx * 10 + ch
-                di = di + 1
-            }
-            let tuple_count = type_entry_list_count(base_ty.tuple_elems)
-            if idx >= tuple_count {
-                c = c.report_error_at(e.span, 47, 0, 0, 0)
-                (c, ty_error())
-            } else {
-                let elem = type_entry_list_get(base_ty.tuple_elems, idx)
-                (c, elem)
-            }
+        } else if call_ref_inner_or_self(base_ty).kind == TypeKind::TyTuple {
+            let elem = checker_tuple_projection(c.structs, c.enums, c.fn_sigs, checker_projection_container(base_ty, c.expr_depth, c.reborrow_depth), e.name)
+            if !elem.1 { c = c.report_error_at(e.span, 47, 0, 0, 0) }
+            (c, elem.0)
         } else if base_ty.kind == TypeKind::TyRef || base_ty.kind == TypeKind::TyRefMut {
             let inner = call_ref_inner_or_self(base_ty)
             if inner.kind == TypeKind::TyNamed {
@@ -46822,7 +47713,7 @@ impl Checker {
                             c = c.report_error_at(e.span, 259, 0, 0, 0)
                         }
                     }
-                    (c, field_ty)
+                    (c, checker_payload_view(c.structs, c.enums, c.fn_sigs, checker_projection_container(base_ty, c.expr_depth, c.reborrow_depth), field_ty))
                 } else {
                     (c, ty_error())
                 }
@@ -46883,16 +47774,35 @@ impl Checker {
             let c_gpu = self.check_expr_list_no_type_no_linear_consume(e.args)
             return (c_gpu, ty_unit())
         }
-        // Method receiver evaluation should not eagerly consume linear values,
-        // because receiver passing mode is method-signature dependent.
-        var checker_for_base = self
-        checker_for_base.suppress_linear_consume_depth = checker_for_base.suppress_linear_consume_depth + 1
-        let base_pair = checker_for_base.check_opt_expr(e.left)
-        var c = base_pair.0
-        if c.suppress_linear_consume_depth > 0 {
-            c.suppress_linear_consume_depth = c.suppress_linear_consume_depth - 1
+        let name = checker_direct_receiver(e.left)
+        let named = name.len > 0
+        var root = self
+        if named { root.suppress_linear_consume_depth = root.suppress_linear_consume_depth + 1 }
+        let saved_depth = root.projection_depth
+        root.projection_depth = root.expr_depth + 1
+        let pair = root.check_opt_expr(e.left)
+        var c = pair.0
+        c.projection_depth = saved_depth
+        if named { c.suppress_linear_consume_depth = c.suppress_linear_consume_depth - 1 }
+        let base = pair.1
+        let action = checker_receiver_action(c.structs, c.enums, c.fn_sigs, base, e.name, named)
+        if action == 3 { c = c.check_assign_mutability(e.left, e.span) }
+        let code = borrow_begin_receiver(&!c.borrows, name, action)
+        if code == 38 { c = c.report_error_at(e.span, 38, 3, 0, 0) }
+        else { c = c.report_transfer(e.span, code) }
+        var receiver = base
+        if checker_borrowed_container(base) {
+            let owner = call_ref_inner_or_self(base)
+            if owner.kind == TypeKind::TyNamed { receiver = owner }
         }
-        let base_ty = base_pair.1
+        let checked = c.check_method_after_receiver(e, receiver)
+        var done = checked.0
+        checker_release_receiver(&!done.borrows, checker_receiver_loan_name(name, action, e.left), action, code, checked.1)
+        (done, checked.1)
+    }
+
+    fn check_method_after_receiver(self, e: Expr, base_ty: TypeEntry) -> (Checker, TypeEntry) with Mut, Panic, Div, Alloc, IO {
+        var c = self
         if name_matches_str3(e.name, 108, 101, 110) && len_method_supported(base_ty) {
             let call_start_borrows = c.borrows
             c = c.check_expr_list_no_type_no_linear_consume(e.args)
@@ -47601,7 +48511,23 @@ impl Checker {
                 None => {}
             }
             ns_call_args_push()
-            c = c.check_call_args(e.args, effective_params, sig.param_count, e.span)
+            let callee_name = checker_direct_receiver(e.left)
+            var direct_forward = false
+            if sig.forwards_once && name_eq(callee_name, sig.name) {
+                direct_forward = true
+                var scan = c.env.count - 1
+                while scan >= 0 {
+                    let binding = type_env_get_binding(&c.env, scan)
+                    if name_eq(binding.name, callee_name) {
+                        if binding.scope_depth > 0 { direct_forward = false }
+                        break
+                    }
+                    scan = scan - 1
+                }
+            }
+            c = c.check_call_args_inner(e.args, effective_params, 0, sig.param_count, e.span, direct_forward)
+            let read_code = borrow_validate_reads(&!c.borrows, sig.observed_owners)
+            c = c.report_transfer(e.span, read_code)
             // E230 call-site obligations are discharged by the canonical
             // in-place checker above. The compatibility by-value spine must
             // not cast its managed Checker value to *mut Checker: that raw
@@ -47619,6 +48545,29 @@ impl Checker {
                 (c, effective_return_type)
             }
         } else if is_error_or_unknown(callee_ty) {
+            let some_ctor = checker_callee_is_bare_ident(e.left, make_name("Some"))
+            let ok_ctor = checker_callee_is_bare_ident(e.left, make_name("Ok"))
+            let err_ctor = checker_callee_is_bare_ident(e.left, make_name("Err"))
+            if callee_ty.kind == TypeKind::TyUnknown && (some_ctor || ok_ctor || err_ctor) {
+                let argc = expr_list_count_opt(e.args)
+                if argc != 1 {
+                    c = c.report_error_at(e.span, 10, 1, argc, 0)
+                    return (c, ty_error())
+                }
+                match e.args {
+                    Some(args) => {
+                        let before = c.borrows
+                        let saved_depth = c.suppress_linear_consume_depth
+                        c.suppress_linear_consume_depth = 0
+                        let arg = c.check_expr((*args).head)
+                        c = arg.0
+                        c.suppress_linear_consume_depth = saved_depth
+                        c = c.release_call_arg_borrows(e.args, None, before)
+                        return (c, checker_standard_sum_type(some_ctor, ok_ctor, arg.1))
+                    }
+                    None => return (c, ty_error())
+                }
+            }
             let call_start_borrows = c.borrows
             c = c.check_expr_list_no_type_no_linear_consume(e.args)
             c = c.release_call_arg_borrows(e.args, None, call_start_borrows)
@@ -49737,7 +50686,7 @@ impl Checker {
 
     fn check_call_args(self, args: Option<Box<ExprList> >, params: Option<Box<FnParamList> >, expected_count: i64, call_span: Span) -> Checker with Mut, Panic, Div, Alloc, IO {
         var c = self
-        c = c.check_call_args_inner(args, params, 0, expected_count, call_span)
+        c = c.check_call_args_inner(args, params, 0, expected_count, call_span, false)
         c
     }
 
@@ -50098,7 +51047,7 @@ impl Checker {
         false
     }
 
-    fn check_call_args_inner(self, args: Option<Box<ExprList> >, params: Option<Box<FnParamList> >, idx: i64, expected_count: i64, call_span: Span) -> Checker with Mut, Panic, Div, Alloc, IO {
+    fn check_call_args_inner(self, args: Option<Box<ExprList> >, params: Option<Box<FnParamList> >, idx: i64, expected_count: i64, call_span: Span, forwards_once: bool) -> Checker with Mut, Panic, Div, Alloc, IO {
         match args {
             Some(arg_list) => {
                 let arg_expr = (*arg_list).head
@@ -50108,13 +51057,13 @@ impl Checker {
                     (param_info.ty.kind == TypeKind::TyRef || param_info.ty.kind == TypeKind::TyRefMut)
 
                 var checker_for_arg = self
-                if implicit_borrow {
+                if arg_expr.kind == ExprKind::ExprIdent {
                     checker_for_arg.suppress_linear_consume_depth = checker_for_arg.suppress_linear_consume_depth + 1
                 }
 
                 let pair = checker_for_arg.check_expr(arg_expr)
                 var c = pair.0
-                if implicit_borrow && c.suppress_linear_consume_depth > 0 {
+                if arg_expr.kind == ExprKind::ExprIdent && c.suppress_linear_consume_depth > 0 {
                     c.suppress_linear_consume_depth = c.suppress_linear_consume_depth - 1
                 }
                 let arg_ty = pair.1
@@ -50122,6 +51071,10 @@ impl Checker {
 
                 // Check against parameter type and boundary contracts
                 let has_param_info = !name_is_empty(param_info.name) || param_info.ty.kind != TypeKind::TyError
+                if has_param_info && checker_callback_loses_owner(c.fn_sigs, arg_ty, idx, forwards_once) {
+                    c = c.report_error_at(call_span, 9, 0, 0, 0)
+                    print("   = note: a closure with linear captures requires a single direct forward of its arguments\n")
+                }
                 // SIO-428: a decimal band literal to a signed parameter is the
                 // silent wrap; refuse with the targeted diagnostic (mirrors the
                 // *mut spine's checker_check_call_arg_post_inplace). An
@@ -50154,11 +51107,17 @@ impl Checker {
                         let consume_result = c.borrows.consume_linear(arg_expr.name)
                         c.borrows = consume_result.0
                         if consume_result.1 != 0 {
-                            c = c.report_error_at(call_span, 39, 0, 0, 0)
+                            c = c.report_error_at(call_span, consume_result.1, 0, 0, 0)
                         }
                     }
                 }
-                c.check_call_args_inner((*arg_list).tail, params, idx + 1, expected_count, call_span)
+                var checked = c.check_call_args_inner((*arg_list).tail, params, idx + 1, expected_count, call_span, forwards_once)
+                if forwards_once && idx == 0 && arg_ty.kind == TypeKind::TyFn && arg_ty.fn_sig_id >= 0 {
+                    let callback = fn_sig_table_get(checked.fn_sigs, arg_ty.fn_sig_id)
+                    let code = borrow_validate_reads(&!checked.borrows, callback.observed_owners)
+                    checked = checked.report_transfer(call_span, code)
+                }
+                checked
             }
             None => {
                 // Check arity: idx should equal expected_count
@@ -50225,10 +51184,15 @@ impl Checker {
         if cond_guard.0 != 0 {
             c.refine_cond_env = refine_static_env_push(c.refine_cond_env, cond_guard.1)
         }
+        let before = borrow_loop_entry(&c.borrows)
+        let rewind = checker_record_exit(c.fn_sigs, &c.borrows, before)
         // Check then block (with narrowed env)
         let then_pair = c.check_opt_block(e.block)
         c = then_pair.0
         let then_ty = then_pair.1
+        var paths = before
+        if then_ty.kind != TypeKind::TyNever { paths = checker_record_exit(c.fn_sigs, &c.borrows, paths) }
+        c = c.apply_linear_exits(rewind)
         // Restore env before else branch (negation narrowing is not yet implemented
         // — the safe choice is no narrowing in the else branch).
         c.refine_cond_env = saved_cond_env
@@ -50238,6 +51202,8 @@ impl Checker {
                 let else_pair = c.check_expr(*else_e)
                 c = else_pair.0
                 let else_ty = else_pair.1
+                if else_ty.kind != TypeKind::TyNever { paths = checker_record_exit(c.fn_sigs, &c.borrows, paths) }
+                c = c.apply_linear_exits(paths)
                 // Restore after else branch
                 c.refine_cond_env = saved_cond_env
                 // Join-site metadata symmetry -- mirrors checker_check_if_expr_inplace:
@@ -50267,9 +51233,13 @@ impl Checker {
                         c = c.report_mismatch(ens_bv1.ensure_expr.span, 6, ty_bool(), ens_p1.1)
                     }
                 }
-                (c, then_join_ty)
+                if then_ty.kind == TypeKind::TyNever { return (c, else_join_ty) }
+                let joined = checker_join_callable(c.fn_sigs, then_join_ty, else_join_ty)
+                (c, joined)
             }
             None => {
+                paths = checker_record_exit(c.fn_sigs, &c.borrows, paths)
+                c = c.apply_linear_exits(paths)
                 c.refine_cond_env = saved_cond_env
                 let ens_bv2 = ast_if_ensure_find(e.span)
                 if ens_bv2.found {
@@ -50295,9 +51265,18 @@ impl Checker {
     // --------------------------------------------------------
 
     fn check_match_expr(self, e: Expr) -> (Checker, TypeEntry) with Mut, Panic, Div, Alloc, IO {
-        let scrut_pair = self.check_opt_expr(e.left)
+        var root = self
+        let saved_depth = root.projection_depth
+        root.projection_depth = root.expr_depth + 1
+        let scrut_pair = root.check_opt_expr(e.left)
         var c = scrut_pair.0
+        c.projection_depth = saved_depth
         let scrut_ty = scrut_pair.1
+        let owner = call_ref_inner_or_self(scrut_ty)
+        if c.is_linear_type(owner) && enum_table_find(c.enums, owner.name) < 0 {
+            let missing = checker_standard_sum_missing(e.arms, owner)
+            if missing > 0 { c = c.report_error_at(e.span, 280, missing, 0, 0) }
+        }
         c.check_match_arms(e.arms, scrut_ty)
     }
 
@@ -50305,15 +51284,20 @@ impl Checker {
         match opt {
             Some(list) => {
                 let first_arm = (*list).head
+                let before = borrow_loop_entry(&self.borrows)
+                let rewind = checker_record_exit(self.fn_sigs, &self.borrows, before)
+                var paths = before
+                if checker_scalar_match_may_miss(opt, scrut_ty) { paths = rewind }
                 let pair = self.check_match_arm(first_arm, scrut_ty)
                 var c = pair.0
                 let first_ty = pair.1
+                if first_ty.kind != TypeKind::TyNever { paths = checker_record_exit(c.fn_sigs, &c.borrows, paths) }
                 // #830: carry literal-fit state and the final joined type through
                 // the by-value route, including a literal before a typed f32 arm.
                 let first_lit_mag = checker_arm_body_float_literal_magnitude(first_arm.body)
                 let first_is_lit = first_lit_mag >= 0.0
                 let first_fits_f32 = !first_is_lit || first_lit_mag <= 3.4028235e38
-                c.check_remaining_arms((*list).tail, scrut_ty, first_ty, first_is_lit, first_fits_f32)
+                c.check_remaining_arms((*list).tail, scrut_ty, first_ty, first_is_lit, first_fits_f32, rewind, paths)
             }
             None => (self, ty_unit())
         }
@@ -50341,6 +51325,18 @@ impl Checker {
         if !arm_is_const_value {
             c = c.bind_pattern(arm.pattern, scrut_ty)
         }
+        match arm.guard {
+            Some(g) => {
+                let guard_entry = borrow_loop_entry(&c.borrows)
+                let guard_pair = c.check_expr(*g)
+                c = guard_pair.0
+                let saved_entry = c.loop_entry
+                c.loop_entry = guard_entry
+                c = c.require_loop_edge(arm.span, false)
+                c.loop_entry = saved_entry
+            }
+            None => {}
+        }
         let pair = c.check_expr(arm.body)
         c = pair.0
         let body_ty = pair.1
@@ -50351,13 +51347,16 @@ impl Checker {
         (c, body_ty)
     }
 
-    fn check_remaining_arms(self, opt: Option<Box<MatchArmList> >, scrut_ty: TypeEntry, expected_ty: TypeEntry, prior_all_lit: bool, prior_fit_f32: bool) -> (Checker, TypeEntry) with Mut, Panic, Div, Alloc, IO {
+    fn check_remaining_arms(self, opt: Option<Box<MatchArmList> >, scrut_ty: TypeEntry, expected_ty: TypeEntry, prior_all_lit: bool, prior_fit_f32: bool, rewind: LoopLinearEntry, incoming: LoopLinearEntry) -> (Checker, TypeEntry) with Mut, Panic, Div, Alloc, IO {
         match opt {
             Some(list) => {
                 let arm = (*list).head
-                let pair = self.check_match_arm(arm, scrut_ty)
+                let restored = self.apply_linear_exits(rewind)
+                let pair = restored.check_match_arm(arm, scrut_ty)
                 var c = pair.0
                 let arm_ty_raw = pair.1
+                var paths = incoming
+                if arm_ty_raw.kind != TypeKind::TyNever { paths = checker_record_exit(c.fn_sigs, &c.borrows, paths) }
                 let arm_lit_mag = checker_arm_body_float_literal_magnitude(arm.body)
                 let arm_is_lit = arm_lit_mag >= 0.0
                 var fits_f32 = prior_fit_f32
@@ -50365,6 +51364,7 @@ impl Checker {
                     fits_f32 = false
                 }
                 var result_ty = expected_ty
+                if expected_ty.kind == TypeKind::TyNever { result_ty = arm_ty_raw }
                 var arm_ty = arm_ty_raw
                 // Mirror the in-place match normalizer; computed f64 values
                 // never narrow, and every earlier literal must fit f32.
@@ -50384,26 +51384,41 @@ impl Checker {
                     arm_ok = check_return_expr_knowledge_subsumes(c.ontology_items, arm_ty_raw, expected_ty)
                         && check_return_expr_knowledge_subsumes(c.ontology_items, expected_ty, arm_ty_raw)
                 }
+                if arm_ok { result_ty = checker_join_callable(c.fn_sigs, result_ty, arm_ty) }
                 if !arm_ok {
                     c = c.report_mismatch(arm.span, 18, result_ty, arm_ty)
                 }
-                c.check_remaining_arms((*list).tail, scrut_ty, result_ty, all_lit, fits_f32)
+                c.check_remaining_arms((*list).tail, scrut_ty, result_ty, all_lit, fits_f32, rewind, paths)
             }
-            None => (self, expected_ty)
+            None => {
+                let joined = self.apply_linear_exits(incoming)
+                if incoming.seen_exit && expected_ty.kind == TypeKind::TyNever { return (joined, ty_unit()) }
+                (joined, expected_ty)
+            }
         }
     }
 
     fn bind_pattern(self, pat: Pattern, scrut_ty: TypeEntry) -> Checker with Mut, Panic, Div, Alloc, IO {
         match pat.kind {
-            PatternKind::PatWildcard => self
+            PatternKind::PatWildcard => {
+                var c = self
+                if checker_owned_mode(c.structs, c.enums, c.fn_sigs, scrut_ty, -1) == 2 {
+                    c.had_error = true
+                    c.error_count = c.error_count + 1
+                    c.diag_emitted = true
+                    print("error[E040]: linear value not consumed by wildcard\n")
+                }
+                c
+            }
             PatternKind::PatBinding => {
                 var c = self
                 type_env_bind_mut(&!c.env, pat.name, scrut_ty, pat.is_mut)
                 c = c.const_int_bind_unknown(pat.name)
                 // Track pattern binding for borrow checking (linear if type is linear)
-                let lin = c.is_linear_type(scrut_ty)
-                let tracked_pat = c.borrows.track(pat.name, lin)
+                let mode = checker_owned_mode(c.structs, c.enums, c.fn_sigs, scrut_ty, -1)
+                let tracked_pat = c.borrows.track(pat.name, mode != 0)
                 c.borrows = tracked_pat.0
+                if mode == 1 && tracked_pat.1 == 0 { c.borrows = c.borrows.mark_affine(pat.name) }
                 if tracked_pat.1 != 0 { c = c.report_error_at(pat.span, tracked_pat.1, 0, 0, 0) }
                 c
             }
@@ -50412,17 +51427,77 @@ impl Checker {
             PatternKind::PatBoolFalse => self
             PatternKind::PatStringLit => self
             PatternKind::PatEnum => {
-                // Enum variant pattern — bind sub-patterns with scrut_ty
-                // (variant field types not tracked yet, use scrut_ty as fallback)
-                self.bind_pattern_list(pat.sub_patterns, scrut_ty)
+                let owner = call_ref_inner_or_self(scrut_ty)
+                let idx = enum_table_find(self.enums, owner.name)
+                if owner.kind == TypeKind::TyNamed && idx >= 0 {
+                    return self.bind_variant_fields(pat, idx, scrut_ty)
+                }
+                if name_eq_lit(owner.name, "Result") && type_entry_list_count(owner.type_args) == 2 {
+                    let tag = checker_copy_string_list_tail_to_name(pat.path.segments)
+                    let pos = if name_eq_lit(tag, "Ok") { 0 } else { 1 }
+                    return self.bind_pattern_list(pat.sub_patterns, checker_payload_view(self.structs, self.enums, self.fn_sigs, scrut_ty, type_entry_list_get(owner.type_args, pos)))
+                }
+                match owner.inner {
+                    Some(inner) => self.bind_pattern_list(pat.sub_patterns, checker_payload_view(self.structs, self.enums, self.fn_sigs, scrut_ty, *inner))
+                    None => self.bind_pattern_list(pat.sub_patterns, scrut_ty)
+                }
             }
             PatternKind::PatStruct => {
+                let owner = call_ref_inner_or_self(scrut_ty)
+                let idx = enum_table_find(self.enums, owner.name)
+                if owner.kind == TypeKind::TyNamed && idx >= 0 {
+                    return self.bind_variant_fields(pat, idx, scrut_ty)
+                }
                 // Struct destructuring — bind field patterns with their field types
-                self.bind_struct_pat_fields(pat.pat_fields, scrut_ty)
+                let code = checker_product_transfer(self.structs, self.enums, self.fn_sigs, scrut_ty, empty_name(), None, pat.pat_fields, empty_name())
+                let checked = self.report_transfer(pat.span, code)
+                checked.bind_struct_pat_fields(pat.pat_fields, scrut_ty)
             }
             PatternKind::PatTuple => self.bind_tuple_pattern_list(pat.sub_patterns, scrut_ty)
             PatternKind::PatOr => self.bind_pattern_list(pat.sub_patterns, scrut_ty)
         }
+    }
+
+    fn bind_variant_fields(self, pat: Pattern, idx: i64, container: TypeEntry) -> Checker with Mut, Panic, Div, Alloc, IO {
+        let info = enum_table_get(self.enums, idx)
+        let tag = checker_copy_string_list_tail_to_name(pat.path.segments)
+        let fields = variant_info_list_find_fields(info.variants, tag)
+        var code: i64 = 0
+        if !checker_borrowed_container(container) {
+            code = checker_variant_transfer(self.structs, self.enums, self.fn_sigs, fields, pat)
+        }
+        var c = self.report_transfer(pat.span, code)
+        if pat.kind == PatternKind::PatStruct {
+            var named = pat.pat_fields
+            while true {
+                match named {
+                    Some(field) => {
+                        let ty = field_info_list_find(fields, (*field).head.name)
+                        c = c.bind_pattern((*field).head.pattern, checker_payload_view(c.structs, c.enums, c.fn_sigs, container, ty))
+                        named = (*field).tail
+                    }
+                    None => break
+                }
+            }
+        } else {
+            var parts = pat.sub_patterns
+            var rest = fields
+            while true {
+                match parts {
+                    Some(part) => {
+                        var ty = ty_error()
+                        match rest {
+                            Some(field) => { ty = (*field).head.ty; rest = (*field).tail }
+                            None => {}
+                        }
+                        c = c.bind_pattern((*part).head, checker_payload_view(c.structs, c.enums, c.fn_sigs, container, ty))
+                        parts = (*part).tail
+                    }
+                    None => break
+                }
+            }
+        }
+        c
     }
 
     fn bind_pattern_list(self, opt: Option<Box<PatternList> >, scrut_ty: TypeEntry) -> Checker with Mut, Panic, Div, Alloc, IO {
@@ -50440,16 +51515,17 @@ impl Checker {
             Some(list) => {
                 var c = self
                 // Look up the field type from either a struct or enum variant
+                let owner = call_ref_inner_or_self(scrut_ty)
                 var field_ty = ty_unknown()
-                if scrut_ty.kind == TypeKind::TyNamed {
+                if owner.kind == TypeKind::TyNamed {
                     // First try: look up as struct
-                    let struct_idx = struct_table_find(c.structs, scrut_ty.name)
+                    let struct_idx = struct_table_find(c.structs, owner.name)
                     if struct_idx >= 0 {
                         let si = struct_table_get(c.structs, struct_idx)
                         field_ty = field_info_list_find(si.fields, (*list).head.name)
                     } else {
                         // Second try: look up as enum — find which variant has this field
-                        let enum_idx = enum_table_find(c.enums, scrut_ty.name)
+                        let enum_idx = enum_table_find(c.enums, owner.name)
                         if enum_idx >= 0 {
                             let ei = enum_table_get(c.enums, enum_idx)
                             // Search all variants for one that has this field
@@ -50457,7 +51533,7 @@ impl Checker {
                         }
                     }
                 }
-                c = c.bind_pattern((*list).head.pattern, field_ty)
+                c = c.bind_pattern((*list).head.pattern, checker_payload_view(c.structs, c.enums, c.fn_sigs, scrut_ty, field_ty))
                 c.bind_struct_pat_fields((*list).tail, scrut_ty)
             }
             None => self
@@ -50472,11 +51548,12 @@ impl Checker {
     fn bind_tuple_pattern_list_idx(self, opt: Option<Box<PatternList> >, scrut_ty: TypeEntry, idx: i64) -> Checker with Mut, Panic, Div, Alloc, IO {
         match opt {
             Some(list) => {
+                let owner = call_ref_inner_or_self(scrut_ty)
                 var elem_ty = ty_unknown()
-                if scrut_ty.kind == TypeKind::TyTuple {
-                    elem_ty = type_entry_list_get(scrut_ty.tuple_elems, idx)
+                if owner.kind == TypeKind::TyTuple {
+                    elem_ty = type_entry_list_get(owner.tuple_elems, idx)
                 }
-                var c = self.bind_pattern((*list).head, elem_ty)
+                var c = self.bind_pattern((*list).head, checker_payload_view(self.structs, self.enums, self.fn_sigs, scrut_ty, elem_ty))
                 c.bind_tuple_pattern_list_idx((*list).tail, scrut_ty, idx + 1)
             }
             None => self
@@ -50486,6 +51563,37 @@ impl Checker {
     // --------------------------------------------------------
     // While, Loop, Block, Return
     // --------------------------------------------------------
+
+    fn apply_linear_exits(self, exits: LoopLinearEntry) -> Checker with Mut, Panic, Div, IO {
+        var c = self
+        if exits.conflict {
+            c.had_error = true
+            c.error_count = c.error_count + 1
+            c.diag_emitted = true
+            print("error[E040]: linear availability differs between exits\n")
+        } else if exits.seen_exit {
+            var i: i64 = 0
+            while i < exits.count {
+                c.borrows.entries[i] = borrow_exit_slot(c.borrows.entries[i], &exits, i)
+                i = i + 1
+            }
+        }
+        c
+    }
+
+    fn require_loop_edge(self, span: Span, value_exit: bool) -> Checker with Mut, Panic, Div, Alloc, IO {
+        var c = self
+        let code = borrow_loop_edge(&c.borrows, &c.loop_entry, value_exit)
+        if code == 39 {
+            c = c.report_error_at(span, 39, 0, 0, 0)
+        } else if code == 40 {
+            c.had_error = true
+            c.error_count = c.error_count + 1
+            c.diag_emitted = true
+            print("error[E040]: linear value not consumed on loop edge\n")
+        }
+        c
+    }
 
     fn check_break_expr(self, e: Expr) -> (Checker, TypeEntry) with Mut, Panic, Div, Alloc, IO {
         var c = self
@@ -50520,6 +51628,10 @@ impl Checker {
                 }
             }
         }
+        if c.loop_depth > 0 {
+            c = c.require_loop_edge(e.span, c.loop_takes_value == 1)
+            c.loop_entry = checker_record_exit(c.fn_sigs, &c.borrows, c.loop_entry)
+        }
         (c, ty_never())
     }
 
@@ -50527,6 +51639,10 @@ impl Checker {
         var c = self
         if c.loop_depth == 0 {
             c = c.report_error_at(e.span, 45, 0, 0, 0)
+        }
+        if c.loop_depth > 0 {
+            c = c.require_loop_edge(e.span, false)
+            c.loop_entry = checker_record_back(c.fn_sigs, &c.borrows, c.loop_entry)
         }
         (c, ty_never())
     }
@@ -50547,6 +51663,9 @@ impl Checker {
         let lv_saved_takes = c.loop_takes_value
         let lv_saved_seen = c.loop_break_seen
         let lv_saved_ty = c.loop_break_ty
+        let linear_entry = borrow_loop_entry(&c.borrows)
+        let saved_entry = c.loop_entry
+        c.loop_entry = checker_record_exit(c.fn_sigs, &c.borrows, linear_entry)
         c.loop_takes_value = 0
         c.loop_break_seen = false
         let body_pair = c.check_opt_block(e.block)
@@ -50555,6 +51674,11 @@ impl Checker {
         c.loop_takes_value = lv_saved_takes
         c.loop_break_seen = lv_saved_seen
         c.loop_break_ty = lv_saved_ty
+        c = c.require_loop_edge(e.span, false)
+        if body_pair.1.kind != TypeKind::TyNever { c.loop_entry = checker_record_back(c.fn_sigs, &c.borrows, c.loop_entry) }
+        let generation_code = checker_finish_loop(c.fn_sigs, &!c.borrows, &c.loop_entry)
+        c = c.report_transfer(e.span, generation_code)
+        c.loop_entry = saved_entry
         c.loop_depth = c.loop_depth - 1
         c = c.pop_const_scope()
         c.borrows = c.borrows.pop_scope()
@@ -50563,8 +51687,13 @@ impl Checker {
     }
 
     fn check_while_expr(self, e: Expr) -> (Checker, TypeEntry) with Mut, Panic, Div, Alloc, IO {
+        let linear_entry = borrow_loop_entry(&self.borrows)
         let cond_pair = self.check_opt_expr(e.left)
         var c = cond_pair.0
+        let guard_saved = c.loop_entry
+        c.loop_entry = linear_entry
+        c = c.require_loop_edge(e.span, false)
+        c.loop_entry = guard_saved
         let cond_ty = cond_pair.1
         if !is_error_or_unknown(cond_ty) && !is_bool_type(cond_ty) {
             c = c.report_mismatch(e.span, 6, ty_bool(), cond_ty)
@@ -50586,6 +51715,8 @@ impl Checker {
         let lv_saved_takes = c.loop_takes_value
         let lv_saved_seen = c.loop_break_seen
         let lv_saved_ty = c.loop_break_ty
+        let saved_entry = c.loop_entry
+        c.loop_entry = checker_record_exit(c.fn_sigs, &c.borrows, linear_entry)
         c.loop_takes_value = 0
         c.loop_break_seen = false
         let body_pair = c.check_opt_block(e.block)
@@ -50594,6 +51725,11 @@ impl Checker {
         c.loop_takes_value = lv_saved_takes
         c.loop_break_seen = lv_saved_seen
         c.loop_break_ty = lv_saved_ty
+        c = c.require_loop_edge(e.span, false)
+        if body_pair.1.kind != TypeKind::TyNever { c.loop_entry = checker_record_back(c.fn_sigs, &c.borrows, c.loop_entry) }
+        let generation_code = checker_finish_loop(c.fn_sigs, &!c.borrows, &c.loop_entry)
+        c = c.report_transfer(e.span, generation_code)
+        c.loop_entry = saved_entry
         c.loop_depth = c.loop_depth - 1
         (c, ty_unit())
     }
@@ -50614,6 +51750,9 @@ impl Checker {
         let lv_saved_takes = c.loop_takes_value
         let lv_saved_seen = c.loop_break_seen
         let lv_saved_ty = c.loop_break_ty
+        let linear_entry = borrow_loop_entry(&c.borrows)
+        let saved_entry = c.loop_entry
+        c.loop_entry = linear_entry
         c.loop_takes_value = 1
         c.loop_break_seen = false
         let pair = c.check_opt_block(e.block)
@@ -50624,6 +51763,14 @@ impl Checker {
         c.loop_takes_value = lv_saved_takes
         c.loop_break_seen = lv_saved_seen
         c.loop_break_ty = lv_saved_ty
+        if pair.1.kind != TypeKind::TyNever {
+            c = c.require_loop_edge(e.span, false)
+        }
+        if pair.1.kind != TypeKind::TyNever { c.loop_entry = checker_record_back(c.fn_sigs, &c.borrows, c.loop_entry) }
+        c = c.apply_linear_exits(c.loop_entry)
+        let generation_code = checker_finish_loop(c.fn_sigs, &!c.borrows, &c.loop_entry)
+        c = c.report_transfer(e.span, generation_code)
+        c.loop_entry = saved_entry
         c.loop_depth = c.loop_depth - 1
         (c, loop_ty)
     }
@@ -50679,6 +51826,7 @@ impl Checker {
                 if is_epistemic_type(c.current_return_type) && is_epistemic_type(val_ty) && val_ty.kind == c.current_return_type.kind {
                     ret_ok = check_return_expr_knowledge_subsumes(c.ontology_items, val_ty, c.current_return_type)
                 }
+                if checker_callback_loses_owner(c.fn_sigs, val_ty, 0, false) { ret_ok = false }
                 if !ret_ok {
                     c = c.report_mismatch(e.span, 8, c.current_return_type, val_ty)
                 }
@@ -51190,6 +52338,9 @@ impl Checker {
         c.current_effect_count = 0
 
         // Push scope for parameters
+        let read_start = borrow_read_snapshot(&!c.borrows)
+        let prior_uses = c.borrows.uses
+        c.borrows.uses = None
         let outer_borrow_count = c.borrows.count
         type_env_push_scope_mut(&!c.env)
         c.borrows = c.borrows.push_scope()
@@ -51255,6 +52406,7 @@ impl Checker {
 
         // An outer linear binding is captured exactly when checking the closure body
         // transfers it from owned to consumed. Closure parameters start after this range.
+        let observed_owners = borrow_finish_closure_reads(&!c.borrows, &read_start, prior_uses)
         var capture_linear = false
         var capture_linear_count: i64 = 0
         var capture_i: i64 = 0
@@ -51319,6 +52471,9 @@ impl Checker {
             is_method: false,
             self_type_name: Name { buf: [0; 384], len: 0 },
             self_type_entry: ty_unit(),
+            receiver_mode: 0,
+            forwards_once: false,
+            observed_owners: observed_owners,
             effects: inferred_effects,
             effect_count: inferred_effect_count,
             is_kernel: false,
@@ -51389,6 +52544,9 @@ impl Checker {
         let lin = c.is_linear_type(param_ty)
         let tracked_cl = c.borrows.track(p.name, lin)
         c.borrows = tracked_cl.0
+        if lin && tracked_cl.1 == 0 && checker_owned_mode(c.structs, c.enums, c.fn_sigs, param_ty, -1) == 1 {
+            c.borrows = c.borrows.mark_affine(p.name)
+        }
         if tracked_cl.1 != 0 { c = c.report_error_at(p.span, tracked_cl.1, 0, 0, 0) }
         c
     }
@@ -51872,6 +53030,7 @@ fn checker_mono_enum_inplace(c: *mut Checker, tmpl_idx: i64, lowered_args: TypeE
     }
     let mono_variants = monomorphize_variants_inplace((*c).structs, tmpl_variants, tmpl_tp_buf, type_entry_list_clone(&lowered_args))
     let mono_info = EnumInfo {
+        owned_mode: 0,
         name: mangled,
         variants: mono_variants,
         variant_count: tmpl_variant_count,
@@ -51885,6 +53044,7 @@ fn checker_mono_enum_inplace(c: *mut Checker, tmpl_idx: i64, lowered_args: TypeE
         defining_module: tmpl_mod,
     }
     enum_table_add((*c).enums, mono_info)
+    checker_propagate_linear_fields(c)
     ty_named(mangled)
 }
 
@@ -52186,12 +53346,16 @@ fn s3b_impl_type_params(sig: FnSig, current: TypeParamBuf) -> TypeParamBuf with 
 // exist (unspecialized program): the method of `impl S<T>` (registered on S__T)
 // with T := A taken from the receiver's recorded arguments.
 fn s3b_instance_method_sig_id(c: *mut Checker, base_ty: TypeEntry, name: Name) -> i64 with Mut, Panic, Div {
+    checker_template_receiver_id((*c).fn_sigs, base_ty, name)
+}
+
+fn checker_template_receiver_id(sigs: *mut FnSigTable, base_ty: TypeEntry, name: Name) -> i64 with Mut, Panic, Div {
     let op = s3b_origin_find(base_ty.name)
     if op == 0 {
         return 0 - 1
     }
     let o = op as *mut S3bOrigin
-    s3b_find_template_method((*c).fn_sigs, (*o).tmpl_name, name)
+    s3b_find_template_method(sigs, (*o).tmpl_name, name)
 }
 
 // S3b: `first` followed by the names of `second` that `first` does not
