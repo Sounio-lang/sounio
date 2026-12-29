@@ -1,0 +1,146 @@
+// L11/B3 driver: estimate rigid motion, resample, FD/DVARS, for the C++23
+// twin (tests/stdlib/fmri/twins/b3_motion_twin.cpp).
+//
+// usage: motion_b3_eval <fixture.f64> <params.f64> <corrected.f64> <qc.f64>
+//
+// Fixture layout: nx ny nz nt dx dy dz, ground-truth params (6*nt, read
+// past), then volumes. QC dump: FD (nt, radius 50 mm) then DVARS (nt) of
+// the corrected volumes.
+
+use collections::numeric_buffer::{
+    NumericBuffer, numeric_buffer_new, numeric_buffer_resize, numeric_buffer_len,
+    numeric_buffer_status, numeric_buffer_at, numeric_buffer_set, numeric_buffer_close
+}
+use fmri::nifti::{
+    nifti_volume_new, nifti_volume_set_spacing, nifti_volume_status,
+    nifti_volume_at, nifti_volume_set, nifti_volume_close
+}
+use fmri::motion::{
+    motion_estimate, motion_apply, motion_fd_series, motion_dvars_series, MOT_OK
+}
+
+fn raw_byte(src: string, idx: i64) -> i64 {
+    if idx < 0 { return 0 }
+    let v = src[idx as usize] as i64
+    if v < 0 { v + 256 } else { v }
+}
+
+fn read_doubles(path: string, out: &!NumericBuffer) -> i64 with IO, Alloc, Mut, Panic, Div {
+    let size = file_size(path)
+    if size <= 0 || size % 8 != 0 { return 0 - 1 }
+    let raw = read_file(path)
+    let n = size / 8
+    if numeric_buffer_resize(out, n) != 0 { return 0 - 2 }
+    var i: i64 = 0
+    while i < n {
+        var bits: i64 = 0
+        var b: i64 = 0
+        while b < 8 {
+            bits = bits | (raw_byte(raw, i * 8 + b) << (b * 8))
+            b = b + 1
+        }
+        if numeric_buffer_set(out, i, bits_to_f64(bits)) != 0 { return 0 - 2 }
+        i = i + 1
+    }
+    n
+}
+
+fn write_doubles(path: string, data: &NumericBuffer, cap_ok: bool) -> i64 with IO, Mut, Panic {
+    let n = numeric_buffer_len(data)
+    if n * 8 > 8388608 { return 0 - 3 }
+    if !cap_ok { return 0 - 3 }
+    var buf: [i8; 8388608] = [0; 8388608]
+    var i: i64 = 0
+    while i < n {
+        let bits = f64_to_bits(numeric_buffer_at(data, i))
+        var b: i64 = 0
+        while b < 8 {
+            buf[i * 8 + b] = ((bits >> (b * 8)) & 255) as i8
+            b = b + 1
+        }
+        i = i + 1
+    }
+    if write_file(path, buf, n * 8) < 0 { return 0 - 4 }
+    0
+}
+
+fn main() -> i32 with IO, Alloc, Mut, Panic, Div {
+    if arg_count() != 4 {
+        println("usage: motion_b3_eval <fixture.f64> <params.f64> <corrected.f64> <qc.f64>")
+        return 64
+    }
+    var all = numeric_buffer_new(0, 268435456)
+    var params = numeric_buffer_new(0, 268435456)
+    var corrected = numeric_buffer_new(0, 268435456)
+    var fd = numeric_buffer_new(0, 268435456)
+    var dvars = numeric_buffer_new(0, 268435456)
+    var qc = numeric_buffer_new(0, 268435456)
+    var rc: i64 = 0
+    let n_all = read_doubles(get_arg(0), &!all)
+    if n_all < 7 {
+        rc = 2
+    } else {
+        let nx = numeric_buffer_at(&all, 0) as i64
+        let ny = numeric_buffer_at(&all, 1) as i64
+        let nz = numeric_buffer_at(&all, 2) as i64
+        let nt = numeric_buffer_at(&all, 3) as i64
+        let dx = numeric_buffer_at(&all, 4)
+        let dy = numeric_buffer_at(&all, 5)
+        let dz = numeric_buffer_at(&all, 6)
+        let head = 7 + 6 * nt
+        if nx <= 0 || ny <= 0 || nz <= 0 || nt <= 0 || n_all != head + nx * ny * nz * nt {
+            rc = 3
+        } else {
+            var vol = nifti_volume_new(nx, ny, nz, nt, 268435456)
+            if nifti_volume_status(&vol) != 0 {
+                rc = 4
+            } else {
+                nifti_volume_set_spacing(&!vol, dx, dy, dz, 1.0)
+                var i: i64 = 0
+                while i < nx * ny * nz * nt {
+                    let _u = nifti_volume_set(&!vol, i, numeric_buffer_at(&all, head + i))
+                    i = i + 1
+                }
+                let info = motion_estimate(&vol, 0, &!params, 24)
+                if info.status != MOT_OK {
+                    print("B3_EVAL_ERR estimate=")
+                    println(info.status)
+                    rc = 5
+                } else if motion_fd_series(&params, nt, 50.0, &!fd) != MOT_OK {
+                    rc = 6
+                } else if motion_apply(&!vol, &params, 268435456) != MOT_OK {
+                    rc = 7
+                } else if motion_dvars_series(&vol, &!dvars) != MOT_OK {
+                    rc = 8
+                } else {
+                    if numeric_buffer_resize(&!corrected, nx * ny * nz * nt) != 0 || numeric_buffer_resize(&!qc, 2 * nt) != 0 {
+                        rc = 9
+                    } else {
+                        var j: i64 = 0
+                        while j < nx * ny * nz * nt {
+                            let _u2 = numeric_buffer_set(&!corrected, j, nifti_volume_at(&vol, j))
+                            j = j + 1
+                        }
+                        var q: i64 = 0
+                        while q < nt {
+                            let _a = numeric_buffer_set(&!qc, q, numeric_buffer_at(&fd, q))
+                            let _b = numeric_buffer_set(&!qc, nt + q, numeric_buffer_at(&dvars, q))
+                            q = q + 1
+                        }
+                        if write_doubles(get_arg(1), &params, true) != 0 { rc = 10 }
+                        if rc == 0 && write_doubles(get_arg(2), &corrected, true) != 0 { rc = 11 }
+                        if rc == 0 && write_doubles(get_arg(3), &qc, true) != 0 { rc = 12 }
+                    }
+                }
+            }
+            nifti_volume_close(vol)
+        }
+    }
+    numeric_buffer_close(all)
+    numeric_buffer_close(params)
+    numeric_buffer_close(corrected)
+    numeric_buffer_close(fd)
+    numeric_buffer_close(dvars)
+    numeric_buffer_close(qc)
+    rc as i32
+}

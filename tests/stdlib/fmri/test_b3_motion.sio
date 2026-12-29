@@ -1,0 +1,305 @@
+//@ run-pass
+//@ requires: madaros
+//@ expect-stdout: B3_MOTION_OK
+// L11/B3: rigid 6-DOF motion correction + FD/DVARS.
+// Ground truth is analytic: a Gaussian-blob field sampled at
+// inverse-mapped points (the head moved by the known truth, no
+// interpolation at generation). The estimator must recover the truth
+// within the measured trilinear bias floor (worst 0.015 mm / 0.0022 rad on
+// the twin fixture; tolerances here 0.05 mm / 0.005 rad). FD and DVARS are
+// checked in closed form; identity resampling must be bit-identical and a
+// one-voxel integer translation exact in the interior.
+
+use math::pure::{sin, cos, exp, abs}
+use collections::numeric_buffer::{
+    NumericBuffer, numeric_buffer_new, numeric_buffer_len,
+    numeric_buffer_at, numeric_buffer_set, numeric_buffer_close
+}
+use fmri::nifti::{
+    NiftiVolume, nifti_volume_new, nifti_volume_set_spacing, nifti_volume_status,
+    nifti_volume_at, nifti_volume_set, nifti_volume_close
+}
+use fmri::motion::{
+    motion_estimate, motion_apply, motion_fd_series, motion_dvars_series,
+    MOT_OK, MOT_ERR_SHAPE
+}
+
+fn expect(ok: bool, id: i64) -> i64 with IO {
+    if ok { return 0 }
+    print("B3_FAIL check=")
+    println(id)
+    1
+}
+
+fn field(x: f64, y: f64, z: f64) -> f64 with Mut, Panic, Div {
+    var v = 10.0
+    var ddx = x - 10.0
+    var ddy = y - 12.0
+    var ddz = z - 8.0
+    v = v + 100.0 * exp(0.0 - (ddx * ddx + ddy * ddy + ddz * ddz) / 32.0)
+    ddx = x - 22.0
+    ddy = y - 9.0
+    ddz = z - 14.0
+    v = v + 70.0 * exp(0.0 - (ddx * ddx + ddy * ddy + ddz * ddz) / 18.0)
+    ddx = x - 15.0
+    ddy = y - 22.0
+    ddz = z - 6.0
+    v = v + 50.0 * exp(0.0 - (ddx * ddx + ddy * ddy + ddz * ddz) / 50.0)
+    v
+}
+
+fn truth_at(t: i64, j: i64) -> f64 {
+    if t == 1 {
+        if j == 0 { return 0.4 }
+        if j == 1 { return -0.3 }
+        if j == 2 { return 0.2 }
+        if j == 3 { return 0.004 }
+        if j == 4 { return -0.003 }
+        return 0.005
+    }
+    if t == 2 {
+        if j == 0 { return -0.8 }
+        if j == 1 { return 0.6 }
+        if j == 2 { return -0.4 }
+        if j == 3 { return -0.006 }
+        if j == 4 { return 0.008 }
+        return -0.004
+    }
+    if t == 3 {
+        if j == 0 { return 1.4 }
+        if j == 1 { return -1.1 }
+        if j == 2 { return 0.9 }
+        if j == 3 { return 0.012 }
+        if j == 4 { return -0.010 }
+        return 0.014
+    }
+    if t == 4 {
+        if j == 0 { return -1.8 }
+        if j == 1 { return 1.2 }
+        if j == 2 { return -0.7 }
+        if j == 3 { return 0.016 }
+        if j == 4 { return 0.012 }
+        return -0.018
+    }
+    0.0
+}
+
+// Scanner voxel (mm) -> head-fixed field point under truth motion t:
+// F point = R^T (y - c - trans) + c, R = Rz Ry Rx.
+fn inverse_map(t: i64, yx: f64, yy: f64, yz: f64, out: &![f64; 3]) with Mut, Panic, Div {
+    let ca = cos(truth_at(t, 3))
+    let sa = sin(truth_at(t, 3))
+    let cb = cos(truth_at(t, 4))
+    let sb = sin(truth_at(t, 4))
+    let cc = cos(truth_at(t, 5))
+    let sc = sin(truth_at(t, 5))
+    let r00 = cc * cb
+    let r01 = cc * sb * sa - sc * ca
+    let r02 = cc * sb * ca + sc * sa
+    let r10 = sc * cb
+    let r11 = sc * sb * sa + cc * ca
+    let r12 = sc * sb * ca - cc * sa
+    let r20 = 0.0 - sb
+    let r21 = cb * sa
+    let r22 = cb * ca
+    let cx = 15.0
+    let cy = 15.0
+    let cz = 11.0
+    let mx = yx - cx - truth_at(t, 0)
+    let my = yy - cy - truth_at(t, 1)
+    let mz = yz - cz - truth_at(t, 2)
+    out[0] = r00 * mx + r10 * my + r20 * mz + cx
+    out[1] = r01 * mx + r11 * my + r21 * mz + cy
+    out[2] = r02 * mx + r12 * my + r22 * mz + cz
+}
+
+fn build_moved_volume() -> NiftiVolume with Alloc, Mut, Panic, Div {
+    var vol = nifti_volume_new(16, 16, 12, 5, 1048576)
+    nifti_volume_set_spacing(&!vol, 2.0, 2.0, 2.0, 1.0)
+    var t: i64 = 0
+    while t < 5 {
+        var z: i64 = 0
+        while z < 12 {
+            var y: i64 = 0
+            while y < 16 {
+                var x: i64 = 0
+                while x < 16 {
+                    var fp: [f64; 3] = [0.0; 3]
+                    inverse_map(t, (x as f64) * 2.0, (y as f64) * 2.0, (z as f64) * 2.0, &!fp)
+                    let _u = nifti_volume_set(&!vol, x + 16 * y + 256 * z + 3072 * t, field(fp[0], fp[1], fp[2]))
+                    x = x + 1
+                }
+                y = y + 1
+            }
+            z = z + 1
+        }
+        t = t + 1
+    }
+    vol
+}
+
+fn check_estimate() -> i64 with IO, Alloc, Mut, Panic, Div {
+    var bad = 0
+    var vol = build_moved_volume()
+    var params = numeric_buffer_new(0, 1048576)
+    let info = motion_estimate(&vol, 0, &!params, 24)
+    bad = bad + expect(info.status == MOT_OK, 1)
+    bad = bad + expect(info.cost_final < info.cost_initial * 0.02, 2)
+    var worst_t = 0.0
+    var worst_r = 0.0
+    var t: i64 = 0
+    while t < 5 {
+        var j: i64 = 0
+        while j < 6 {
+            let e = abs(numeric_buffer_at(&params, t * 6 + j) - truth_at(t, j))
+            if j < 3 && e > worst_t { worst_t = e }
+            if j >= 3 && e > worst_r { worst_r = e }
+            j = j + 1
+        }
+        t = t + 1
+    }
+    bad = bad + expect(worst_t <= 0.05, 3)
+    bad = bad + expect(worst_r <= 0.005, 4)
+    // After correction, every volume approximates the reference field.
+    // Interior only: boundary voxels sample outside the acquired grid
+    // (edge hold), where no method can recover the field.
+    bad = bad + expect(motion_apply(&!vol, &params, 1048576) == MOT_OK, 5)
+    var worst_v = 0.0
+    var ss_v = 0.0
+    var n_v = 0.0
+    t = 1
+    while t < 5 {
+        var z2: i64 = 1
+        while z2 < 11 {
+            var y2: i64 = 1
+            while y2 < 15 {
+                var x2: i64 = 1
+                while x2 < 15 {
+                    let idx2 = x2 + 16 * y2 + 256 * z2
+                    let d = abs(nifti_volume_at(&vol, 3072 * t + idx2) - nifti_volume_at(&vol, idx2))
+                    if d > worst_v { worst_v = d }
+                    ss_v = ss_v + d * d
+                    n_v = n_v + 1.0
+                    x2 = x2 + 1
+                }
+                y2 = y2 + 1
+            }
+            z2 = z2 + 1
+        }
+        t = t + 1
+    }
+    // Bounds are the measured trilinear resampling floor on this field:
+    // worst voxel 9.1 at the sigma-3mm blob peak under a 0.7-voxel shift,
+    // interior RMS 0.88 intensity units (amplitudes to ~180). The accuracy
+    // claim is the parameter recovery, checks 3-4.
+    bad = bad + expect(worst_v <= 12.0 && ss_v / n_v <= 1.0, 6)
+    numeric_buffer_close(params)
+    nifti_volume_close(vol)
+    bad
+}
+
+fn check_fd_dvars() -> i64 with IO, Alloc, Mut, Panic, Div {
+    var bad = 0
+    var params = numeric_buffer_new(18, 1048576)
+    var fd = numeric_buffer_new(0, 1048576)
+    // t1: tx +0.1, rz +0.002 -> FD = 0.1 + 50*0.002 = 0.2
+    let _a = numeric_buffer_set(&!params, 6, 0.1)
+    let _b = numeric_buffer_set(&!params, 11, 0.002)
+    // t2: back to t1 values except ty -0.3 -> FD = 0.3
+    let _c = numeric_buffer_set(&!params, 12, 0.1)
+    let _d = numeric_buffer_set(&!params, 13, -0.3)
+    let _e = numeric_buffer_set(&!params, 17, 0.002)
+    bad = bad + expect(motion_fd_series(&params, 3, 50.0, &!fd) == MOT_OK, 11)
+    bad = bad + expect(numeric_buffer_at(&fd, 0) == 0.0, 12)
+    bad = bad + expect(abs(numeric_buffer_at(&fd, 1) - 0.2) <= 0.000000000001, 13)
+    bad = bad + expect(abs(numeric_buffer_at(&fd, 2) - 0.3) <= 0.000000000001, 14)
+    numeric_buffer_close(params)
+    numeric_buffer_close(fd)
+
+    var vol = nifti_volume_new(2, 2, 1, 3, 1048576)
+    nifti_volume_set_spacing(&!vol, 2.0, 2.0, 2.0, 1.0)
+    var i: i64 = 0
+    while i < 4 {
+        let _u = nifti_volume_set(&!vol, i, 5.0)
+        let _v = nifti_volume_set(&!vol, 4 + i, 5.0)
+        let _w = nifti_volume_set(&!vol, 8 + i, 7.0)
+        i = i + 1
+    }
+    var dvars = numeric_buffer_new(0, 1048576)
+    bad = bad + expect(motion_dvars_series(&vol, &!dvars) == MOT_OK, 15)
+    bad = bad + expect(numeric_buffer_at(&dvars, 0) == 0.0 && numeric_buffer_at(&dvars, 1) == 0.0, 16)
+    bad = bad + expect(abs(numeric_buffer_at(&dvars, 2) - 2.0) <= 0.000000000001, 17)
+    numeric_buffer_close(dvars)
+    nifti_volume_close(vol)
+    bad
+}
+
+fn check_apply_exact() -> i64 with IO, Alloc, Mut, Panic, Div {
+    var bad = 0
+    var vol = nifti_volume_new(4, 3, 2, 2, 1048576)
+    nifti_volume_set_spacing(&!vol, 2.0, 2.0, 2.0, 1.0)
+    var i: i64 = 0
+    while i < 48 {
+        let _u = nifti_volume_set(&!vol, i, (i as f64) * 1.5 - 20.0)
+        i = i + 1
+    }
+    var before = numeric_buffer_new(48, 1048576)
+    i = 0
+    while i < 48 {
+        let _u = numeric_buffer_set(&!before, i, nifti_volume_at(&vol, i))
+        i = i + 1
+    }
+    var params = numeric_buffer_new(12, 1048576)
+    // Identity on both volumes: bit-identical.
+    bad = bad + expect(motion_apply(&!vol, &params, 1048576) == MOT_OK, 21)
+    var same = true
+    i = 0
+    while i < 48 {
+        if nifti_volume_at(&vol, i) != numeric_buffer_at(&before, i) { same = false }
+        i = i + 1
+    }
+    bad = bad + expect(same, 22)
+    // One-voxel x translation on volume 1 (tx = 2 mm at 2 mm spacing):
+    // corrected[x] = original[x+1] exactly where in bounds.
+    let _s = numeric_buffer_set(&!params, 6, 2.0)
+    bad = bad + expect(motion_apply(&!vol, &params, 1048576) == MOT_OK, 23)
+    var shift_ok = true
+    var z: i64 = 0
+    while z < 2 {
+        var y: i64 = 0
+        while y < 3 {
+            var x: i64 = 0
+            while x < 3 {
+                let got = nifti_volume_at(&vol, 24 + x + 4 * y + 12 * z)
+                let want = numeric_buffer_at(&before, 24 + (x + 1) + 4 * y + 12 * z)
+                if got != want { shift_ok = false }
+                x = x + 1
+            }
+            y = y + 1
+        }
+        z = z + 1
+    }
+    bad = bad + expect(shift_ok, 24)
+    // Refusals.
+    var short = numeric_buffer_new(6, 1048576)
+    bad = bad + expect(motion_apply(&!vol, &short, 1048576) == MOT_ERR_SHAPE, 25)
+    numeric_buffer_close(short)
+    numeric_buffer_close(params)
+    numeric_buffer_close(before)
+    nifti_volume_close(vol)
+    bad
+}
+
+fn main() -> i32 with IO, Alloc, Mut, Panic, Div {
+    var bad = 0
+    bad = bad + check_estimate()
+    bad = bad + check_fd_dvars()
+    bad = bad + check_apply_exact()
+    if bad != 0 {
+        print("B3_FAIL total=")
+        println(bad)
+        return 1
+    }
+    print("B3_MOTION_OK\n")
+    0
+}
