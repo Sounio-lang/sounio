@@ -6230,6 +6230,30 @@ fn tc_missing_effect(tok: i64) -> i64 with IO, Mut, Panic {
     return 0
 }
 
+// Resolve ordinary functions first, including user declarations with a
+// witness name. A primitive operand cannot carry a nominal witness.
+fn tc_unresolved_call(tok: i64, argc: i64, operand: i64) with IO, Mut, Panic {
+    if argc == 1 && (ty_is_numeric(operand) || operand == 3 || operand == 4) {
+        if token_is_ident_text(tok, "sign_consensus") || token_is_ident_text(tok, "relative_band")
+            || token_is_ident_text(tok, "max_tail_risk") || token_is_ident_text(tok, "mechanistic_divergence")
+            || token_is_ident_text(tok, "identifiability_floor") {
+            tc_coded_error(tok, 79, "contest witness builtin requires Contest<T, Family, Policy>")
+            return
+        }
+        if token_is_ident_text(tok, "deferral_reason") {
+            tc_coded_error(tok, 101, "deferral_reason(...) requires Deferred<T>")
+            print("   = help: call deferral_reason(...) on the result of defer_action(...)\n")
+            return
+        }
+        if token_is_ident_text(tok, "recourse_reason") {
+            tc_coded_error(tok, 109, "recourse_reason(...) requires RecoursePlan<T>")
+            print("   = help: extract witness values over explicit recourse plans\n")
+            return
+        }
+    }
+    tc_undefined_var(tok)
+}
+
 fn tc_linear_violation(tok: i64, msg: string) with IO, Mut, Panic {
     print("error: ")
     print(msg)
@@ -6617,7 +6641,6 @@ fn tc_arity_error(tok: i64, msg: string) with IO, Mut, Panic {
 }
 
 fn tc_epistemic_boundary(tok: i64) with IO, Mut, Panic {
-    if type_has_knowledge(EXPR_TY, EXPR_TY_HASH) { print("found Knowledge\n") }
     print("error[P0003]: Type mismatch — expected confidence level not satisfied: Knowledge ε boundary violation at line ")
     print_int(TL[tok as usize])
     print("\n")
@@ -7020,6 +7043,14 @@ fn print_scaled_million(v: i64) with IO, Mut, Panic, Div {
     if frac < 100 { print("0") }
     if frac < 10 { print("0") }
     print_int(frac)
+}
+
+fn print_tail_mismatch() with IO, Mut, Panic, Div {
+    print("error[E218]: tail type mismatch — expected ")
+    print_type_label(CURRENT_RET_TY, CURRENT_RET_HASH)
+    print(", found ")
+    print_type_label(LAST_STMT_TY, LAST_STMT_TY_HASH)
+    print(" at ")
 }
 
 fn print_call_type(ty: i64, h: i64) with IO, Mut, Panic, Div {
@@ -28098,6 +28129,27 @@ fn compile_primary() with IO, Mut, Panic, Div {
                     SCAN_TY = 0
                     SCAN_TY_HASH = 0
                 }
+                // An implicit shared loan of a scalar needs its stack address.
+                // Never enqueue a failed acquisition for release.
+                if SCAN_TY == 10 && ref_hash_mut(SCAN_TY_HASH) == 0 && (EXPR_TY == 1 || EXPR_TY == 4)
+                    && ref_hash_inner_ty(SCAN_TY_HASH) == EXPR_TY && ref_hash_inner_hash(SCAN_TY_HASH) == EXPR_TY_HASH
+                    && EP == arg_begin + 1 && TK[arg_begin as usize] == 3 {
+                    let vs = TS[arg_begin as usize]
+                    let ve = TE[arg_begin as usize]
+                    let vi = var_find_idx(vs, ve)
+                    if vi >= 0 && VAR_MOVED[vi as usize] == 0 {
+                        if VAR_BORROW_EXCL[vi as usize] > 0 || pb_var_conflict(vi, 0) {
+                            tc_linear_violation(arg_begin, "cannot borrow as shared because it is also borrowed as mutable")
+                        } else if CALL_ARG_BORROW_N < 4096 {
+                            VAR_BORROW_COUNT[vi as usize] = VAR_BORROW_COUNT[vi as usize] + 1
+                            CALL_ARG_BORROW_VI[CALL_ARG_BORROW_N as usize] = vi
+                            CALL_ARG_BORROW_EXCL[CALL_ARG_BORROW_N as usize] = 0
+                            CALL_ARG_BORROW_N = CALL_ARG_BORROW_N + 1
+                            em(0x48); em(0x8d); em(0x85); em32(0 - var_find(vs, ve) * 8)
+                        } else { tc_error_hard(arg_begin, "too many call argument borrows") }
+                        EXPR_TY = 10; EXPR_TY_HASH = SCAN_TY_HASH
+                    }
+                }
                 // A named struct is already an address. Use the same exclusive
                 // loan lifetime as an explicit &! argument.
                 if SCAN_TY == 10 && ref_hash_mut(SCAN_TY_HASH) == 1 && EXPR_TY == 6 && ref_hash_inner_ty(SCAN_TY_HASH) == 6 && ref_hash_inner_hash(SCAN_TY_HASH) == EXPR_TY_HASH && EP == arg_begin + 1 && TK[arg_begin as usize] == 3 {
@@ -28637,7 +28689,7 @@ fn compile_primary() with IO, Mut, Panic, Div {
                     EXPR_CH_SET = b9c_ch_union
                     EXPR_PARAM_USED = b9c_pu_union
                 } else {
-                    tc_undefined_var(call_tok)
+                    tc_unresolved_call(call_tok, argc, EXPR_TY)
                     emit_drop_call_args_x86(abi_argc + call_extra_stack_args_x86(abi_argc, 6))
                     em(0x31); em(0xc0)
                     EXPR_IS_F64 = 0
@@ -38018,7 +38070,12 @@ fn compile_stmt() with IO, Mut, Panic, Div {
                 if type_has_knowledge(decl_ty, decl_ty_hash) || type_has_knowledge(EXPR_TY, EXPR_TY_HASH) {
                     if knowledge_hash_is(EXPR_TY_HASH) && (0 - EXPR_TY_HASH) % 1048576 == 1048575 {
                         tc_error_hard(EP, "type mismatch: Knowledge[f64, Knightian, released]")
-                    } else { tc_epistemic_boundary(EP) }
+                    } else {
+                        if type_has_knowledge(EXPR_TY, EXPR_TY_HASH) {
+                            print("found Knowledge\n")
+                        }
+                        tc_epistemic_boundary(EP)
+                    }
                 } else {
                     tc_decl_init_mismatch(EP - 1, decl_ty, decl_ty_hash, EXPR_TY, EXPR_TY_HASH)
                 }
@@ -46081,7 +46138,7 @@ fn compile_all() -> i64 with IO, Mut, Panic, Div {
                     LAST_STMT_TY_HASH = 0
                 }
                 if (CURRENT_RET_TY == 13) != (LAST_STMT_TY == 13) && (CURRENT_RET_TY != 0 || CURRENT_RET_HASH != 0) && (LAST_STMT_TY != 0 || LAST_STMT_TY_HASH != 0) {
-                    print("error[E218]: tail type mismatch — expected "); print_type_label(CURRENT_RET_TY, CURRENT_RET_HASH); print(", found "); print_type_label(LAST_STMT_TY, LAST_STMT_TY_HASH); print(" at ")
+                    print_tail_mismatch()
                     print_src_loc_for_tok(EP - 1)
                     print(" (bundle line ")
                     print_int(TL[(EP - 1) as usize])
@@ -46094,7 +46151,7 @@ fn compile_all() -> i64 with IO, Mut, Panic, Div {
                             if type_has_knowledge(CURRENT_RET_TY, CURRENT_RET_HASH) || type_has_knowledge(LAST_STMT_TY, LAST_STMT_TY_HASH) {
                                 tc_epistemic_boundary(EP)
                             } else {
-                                print("error[E218]: tail type mismatch — expected "); print_type_label(CURRENT_RET_TY, CURRENT_RET_HASH); print(", found "); print_type_label(LAST_STMT_TY, LAST_STMT_TY_HASH); print(" at ")
+                                print_tail_mismatch()
                                 print_src_loc_for_tok(EP - 1)
                                 print(" (bundle line ")
                                 print_int(TL[(EP - 1) as usize])
@@ -52068,7 +52125,7 @@ fn compile_primary_a64() with IO, Mut, Panic, Div {
                     EXPR_CH_SET = b9ca_ch_union
                     EXPR_PARAM_USED = b9ca_pu_union
                 } else {
-                    tc_undefined_var(name_tok)
+                    tc_unresolved_call(name_tok, argc, EXPR_TY)
                     em32(0xD2800000)
                     EXPR_IS_F64 = 0
                     EXPR_TY = 0
@@ -57355,7 +57412,7 @@ fn compile_all_arm64() -> i64 with IO, Mut, Panic, Div {
                                 // `warning:` and marked nothing, so a tail whose type
                                 // does not match the declared return type was accepted
                                 // on aarch64.
-                                print("error[E218]: tail type mismatch — expected "); print_type_label(CURRENT_RET_TY, CURRENT_RET_HASH); print(", found "); print_type_label(LAST_STMT_TY, LAST_STMT_TY_HASH); print(" at ")
+                                print_tail_mismatch()
                                 print_src_loc_for_tok(EP - 1)
                                 print(" (bundle line ")
                                 print_int(TL[(EP - 1) as usize])
