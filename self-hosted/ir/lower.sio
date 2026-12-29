@@ -51052,6 +51052,8 @@ impl Lowerer {
         if timed {
             let duration = lo.fo_lower_nth_arg_value(&e.args,arity)
             lo = duration.0
+            let budget = lowerer_fresh_reg_mut(&!lo)
+            lowerer_emit_mut(&!lo,ir_copy(budget,duration.1))
             let cancelled = lo.fo_lower_nth_arg_value(&e.args,arity+1)
             lo = cancelled.0
             let zero = lowerer_emit_i64_const_mut(&!lo,0)
@@ -51066,11 +51068,11 @@ impl Lowerer {
                 lowerer_emit_mut(&!lo,ir_branch_true(low,failure))
                 lowerer_emit_mut(&!lo,ir_branch_true(high,failure))
             }
-            let negative = worker_binary(&!lo,duration.1,BinaryOp::OpLt,zero)
-            let excess = worker_binary(&!lo,duration.1,BinaryOp::OpGt,max_ms)
+            let negative = worker_binary(&!lo,budget,BinaryOp::OpLt,zero)
+            let excess = worker_binary(&!lo,budget,BinaryOp::OpGt,max_ms)
             lowerer_emit_mut(&!lo,ir_branch_true(negative,failure))
             lowerer_emit_mut(&!lo,ir_branch_true(excess,failure))
-            lowerer_emit_mut(&!lo,ir_branch_false(duration.1,timeout))
+            if !monitored { lowerer_emit_mut(&!lo,ir_branch_false(budget,timeout)) }
             let size = lowerer_emit_i64_const_mut(&!lo,if LOWER_ARM64_LINUX { 32 } else { 16 })
             let storage = lo.emit_runtime_call1(make_name("heap_alloc"),size)
             lo = storage.0
@@ -51087,9 +51089,14 @@ impl Lowerer {
                 let retry = lowerer_fresh_label_mut(&!lo)
                 lowerer_emit_mut(&!lo,ir_label(retry))
                 worker_poll_watch(&!lo,&timer,unused,zero,retry,unwind,zero)
+                // A pending stop or invalid descriptor takes priority even at zero.
+                // Use the pre-launch cleanup path to release the polling buffer.
+                let immediate = worker_binary(&!lo,budget,BinaryOp::OpEq,zero)
+                lowerer_emit_mut(&!lo,ir_copy(timer.expired,immediate))
+                lowerer_emit_mut(&!lo,ir_branch_true(immediate,unwind))
             }
             let now = worker_now_ms(&!lo,timer.ts,zero,unwind)
-            timer.end_ms = worker_binary(&!lo,now,BinaryOp::OpAdd,duration.1)
+            timer.end_ms = worker_binary(&!lo,now,BinaryOp::OpAdd,budget)
             var fields = workers
             var k = width
             while true {
@@ -51310,7 +51317,10 @@ impl Lowerer {
             while i < shape.width {
                 let input = lo.fo_lower_nth_arg_value(&(*e).args,i+2)
                 lo = input.0
-                shape.rule.base[i as usize] = input.1
+                // A path may name a mutable slot overwritten by the next operand.
+                let saved = lowerer_fresh_reg_mut(&!lo)
+                lowerer_emit_mut(&!lo,ir_copy(saved,input.1))
+                shape.rule.base[i as usize] = saved
                 i = i+1
             }
             let failed = lowerer_fresh_label_mut(&!lo)

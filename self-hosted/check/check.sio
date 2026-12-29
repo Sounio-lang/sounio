@@ -11521,7 +11521,7 @@ fn checker_check_stmts_inplace(c: *mut Checker, opt: Option<Box<StmtList> >) -> 
                     checker_report_transfer(c, (*list).head.span, code)
                 }
                 if !is_tail_expr && (*list).head.kind == StmtKind::StmtExpr {
-                    if last_ty.kind == TypeKind::TyEvidenceAttempt || last_ty.kind == TypeKind::TyEvidenceFailure {
+                    if checker_is_strict_linear_type_inplace(c, last_ty) {
                         checker_report_error_at_inplace(c,(*list).head.span,470,0,0,0)
                     }
                     epi42_check_discarded_stmt_expr_inplace(c, (*list).head)
@@ -11730,6 +11730,9 @@ fn checker_check_index_fields(c: *mut Checker, span: Span, base: Option<Box<Expr
         checker_report_mismatch_inplace(c, span, 14, ty_i64(), idx_ty)
     }
     let elem = indexable_elem_type(base_ty)
+    if checker_is_strict_linear_type_inplace(c, elem) {
+        checker_report_error_at_inplace(c, span, 470, 0, 0, 0)
+    }
     if elem.kind == TypeKind::TyError && !is_error_or_unknown(base_ty) {
         checker_report_error_at_inplace(c, span, 13, 0, 0, 0)
     }
@@ -11755,7 +11758,7 @@ fn checker_check_if_fields(c: *mut Checker, span: Span, cond: Option<Box<Expr> >
         Some(_) => {
             let else_ty = checker_check_opt_expr_inplace(c, else_expr)
             if else_ty.kind != TypeKind::TyNever { paths = checker_record_exit((*c).fn_sigs, &(*c).borrows, paths) }
-            if !checker_types_compatible_inplace(c, then_ty, else_ty) {
+            if then_ty.kind != TypeKind::TyNever && else_ty.kind != TypeKind::TyNever && !checker_types_compatible_inplace(c, then_ty, else_ty) {
                 checker_report_mismatch_inplace(c, span, 7, then_ty, else_ty)
             }
             if then_ty.kind == TypeKind::TyNever { else_ty } else { then_ty }
@@ -14918,7 +14921,10 @@ fn checker_check_if_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut
             let else_lit_f = checker_else_arm_float_literal_expr(e.else_expr)
             let then_join_ty = checker_if_arm_float_literal_join_ty(then_ty, then_lit_f, else_ty)
             let else_join_ty = checker_if_arm_float_literal_join_ty(else_ty, else_lit_f, then_ty)
-            var branches_ok = checker_types_compatible_inplace(c, then_join_ty, else_join_ty)
+            // Divergence supplies no value at this join. Keep the identity
+            // comparison strict for every pair of returning arms.
+            var branches_ok = then_ty.kind == TypeKind::TyNever || else_ty.kind == TypeKind::TyNever ||
+                checker_types_compatible_inplace(c, then_join_ty, else_join_ty)
             // Join-site metadata symmetry: checker_types_compatible_inplace delegates
             // to types_compatible, whose TyKnowledge branch (compat.sio, deliberately
             // import-free) only compares inner type + epsilon -- it never inspects
@@ -15154,6 +15160,9 @@ fn checker_check_while_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
     let initial_exit = checker_record_exit((*c).fn_sigs, &(*c).borrows, linear_entry)
     let lv_saved = checker_loop_value_enter_inplace(c, 0, initial_exit)
     let _body_ty = checker_check_opt_block_inplace(c, e.block)
+    if checker_is_strict_linear_type_inplace(c, _body_ty) {
+        checker_report_error_at_inplace(c, e.span, 470, 0, 0, 0)
+    }
     if _body_ty.kind != TypeKind::TyNever {
         (*c).loop_entry = checker_record_back((*c).fn_sigs, &(*c).borrows, (*c).loop_entry)
     } else {
@@ -15189,6 +15198,9 @@ fn checker_check_loop_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with M
     let linear_entry = borrow_loop_entry(&(*c).borrows)
     let lv_saved = checker_loop_value_enter_inplace(c, 1, linear_entry)
     let _body_ty = checker_check_opt_block_inplace(c, e.block)
+    if checker_is_strict_linear_type_inplace(c, _body_ty) {
+        checker_report_error_at_inplace(c, e.span, 470, 0, 0, 0)
+    }
     if _body_ty.kind != TypeKind::TyNever {
         checker_check_loop_edge(c, &linear_entry, e.span, false)
     }
@@ -15259,6 +15271,9 @@ fn checker_check_for_in_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with
     let initial_exit = checker_record_exit((*c).fn_sigs, &(*c).borrows, linear_entry)
     let lv_saved = checker_loop_value_enter_inplace(c, 0, initial_exit)
     let _body_ty = checker_check_opt_block_inplace(c, e.block)
+    if checker_is_strict_linear_type_inplace(c, _body_ty) {
+        checker_report_error_at_inplace(c, e.span, 470, 0, 0, 0)
+    }
     if _body_ty.kind != TypeKind::TyNever {
         (*c).loop_entry = checker_record_back((*c).fn_sigs, &(*c).borrows, (*c).loop_entry)
     } else {
@@ -15330,6 +15345,8 @@ fn checker_check_block_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
 // per-element by-value Checker copy ever occurs. The non-recursive tail logic
 // (count-type-compat check, IntLit-literal check, element-type unification) is faithful to
 // the by-value originals: same diagnostics, spans, and TypeEntry returns.
+// Indexing is a repeatable read. Until arrays track moves per slot,
+// admitting a strict element would allow both duplication and disposal.
 fn checker_check_array_lit_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
     // ---- Repeat form: [elem; count] ----------------------------------------
     // Original (check_array_lit 16638): triggers only when BOTH e.left (elem) and
@@ -15340,6 +15357,9 @@ fn checker_check_array_lit_inplace(c: *mut Checker, e: Expr) -> TypeEntry with M
                 // Route elem and count through the *mut spine (faithful to the two
                 // self.check_expr calls in the original, in the same left-then-right order).
                 let elem_ty = checker_check_expr_inplace(c, *elem_box)
+                if checker_is_strict_linear_type_inplace(c, elem_ty) {
+                    checker_report_error_at_inplace(c, e.span, 470, 0, 0, 0)
+                }
                 let count_ty = checker_check_expr_inplace(c, *count_box)
                 let count_e = *count_box
                 // count must be i64
@@ -15374,6 +15394,9 @@ fn checker_check_array_lit_inplace(c: *mut Checker, e: Expr) -> TypeEntry with M
         match cur {
             Some(list) => {
                 let elem_ty = checker_check_expr_inplace(c, (*list).head)
+                if checker_is_strict_linear_type_inplace(c, elem_ty) {
+                    checker_report_error_at_inplace(c, (*list).head.span, 470, 0, 0, 0)
+                }
                 if !have_first {
                     first_ty = elem_ty
                     have_first = true
@@ -16038,6 +16061,9 @@ fn checker_check_index_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, 
         }
     }
     let elem_ty = indexable_elem_type(base_ty)
+    if checker_is_strict_linear_type_inplace(c, elem_ty) {
+        checker_report_error_at_inplace(c, e.span, 470, 0, 0, 0)
+    }
     if !is_error_or_unknown(base_ty) && elem_ty.kind == TypeKind::TyError {
         // base is a concrete-but-not-indexable type (E13).
         checker_report_error_at_inplace(c, e.span, 13, 0, 0, 0)
