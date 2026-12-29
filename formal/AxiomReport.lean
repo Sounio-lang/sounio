@@ -43,6 +43,7 @@ import SCPureKernelTCB
 import SCSyndromeSelectiveEpistemic
 import Epistemic
 import SecondOrderGUM
+import CorrelationPSD
 import TypeCheckerSoundness
 import OctonionAlgebra
 import OctonionGraph
@@ -453,6 +454,7 @@ run_cmd do
 #print axioms Sounio.Epistemic.bold_resting_state_zero
 #print axioms Sounio.Epistemic.gemm_row_eps_nonneg
 #print axioms Sounio.SecondOrderGUM.second_order_dominates_first_order_rat
+#print axioms Sounio.CorrelationPSD.checkPSD_iff
 #print axioms Sounio.TypeCheckerSoundness.check_ep_implies_eval_bounded
 #print axioms Sounio.FreeConvolveRTransform.free_convolve_comm
 #print axioms Sounio.GradientTopologyBridge.canary_gtt_corresponds_rat
