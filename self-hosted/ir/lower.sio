@@ -3,6 +3,7 @@
 module ir::lower
 
 use parser::ast::*
+use parser::projections::*
 use ir::ir::*
 use ir::knight_ir::{KnightRuntimeIds, ir_ensure_knight_runtime}
 use check::noise_sets::{knight_release_has}
@@ -4236,7 +4237,7 @@ var LOWER_FN_TUPLE_ARR_SLOT: [i64; 32768] = [-1; 32768]
 // collector once per loaded module and must keep accumulating within one
 // compilation.
 var LOWER_HOF_TRANSPARENT_HASH: [i64; 4096] = [0; 4096]
-var LOWER_HOF_TRANSPARENT_LEN: [i64; 4096] = [0; 4096]
+var LOWER_HOF_TRANSPARENT_NAME_ID: [i64; 4096] = [0; 4096]
 var LOWER_HOF_TRANSPARENT_COUNT: i64 = 0
 
 // Integer/bool slots of a function's declared tuple return type, indexed by the
@@ -12164,87 +12165,25 @@ fn lower_hof_transparent_known(n: Name) -> bool with Mut, Panic, Div {
     let h = fo_name_hash(n)
     var i: i64 = 0
     while i < LOWER_HOF_TRANSPARENT_COUNT {
-        if LOWER_HOF_TRANSPARENT_HASH[i as usize] == h && LOWER_HOF_TRANSPARENT_LEN[i as usize] == n.len { return true }
+        if LOWER_HOF_TRANSPARENT_HASH[i as usize] == h && ir_name_eq(ir_name_at(LOWER_HOF_TRANSPARENT_NAME_ID[i as usize]), n) { return true }
         i = i + 1
     }
     false
 }
 
 fn lower_fn_def_is_transparent_hof_ast(fd: &FnDef) -> bool with Mut, Panic, Div {
-    var stmt_expr: Option<Box<Expr>> = None
-    match (*fd).body.stmts {
-        Some(sl) => {
-            match (*sl).tail {
-                Some(_) => { return false }
-                None => {}
-            }
-            if (*sl).head.kind != StmtKind::StmtExpr { return false }
-            stmt_expr = (*sl).head.expr
-        }
-        None => { return false }
-    }
-    var call_ptr = 0 as *mut Expr
-    match stmt_expr {
-        Some(eb) => {
-            if (*eb).kind == ExprKind::ExprReturn {
-                match (*eb).left {
-                    Some(inner) => { call_ptr = inner as *mut Expr }
-                    None => { return false }
-                }
-            } else {
-                call_ptr = eb as *mut Expr
-            }
-        }
-        None => { return false }
-    }
-    if (*call_ptr).kind != ExprKind::ExprCall { return false }
-    let first = match (*fd).params {
-        Some(pl) => pl,
-        None => { return false }
-    }
-    if (*first).head.ty.kind != TypeExprKind::TypeFn { return false }
-    match (*call_ptr).left {
-        Some(callee) => {
-            if (*callee).kind != ExprKind::ExprIdent { return false }
-            if !ir_name_eq((*callee).name, (*first).head.name) { return false }
-        }
-        None => { return false }
-    }
-    var pcur = (*first).tail
-    var acur = (*call_ptr).args
-    var nparams: i64 = 0
-    while true {
-        match pcur {
-            Some(pn) => {
-                match acur {
-                    Some(an) => {
-                        if (*an).head.kind != ExprKind::ExprIdent { return false }
-                        if !ir_name_eq((*an).head.name, (*pn).head.name) { return false }
-                        acur = (*an).tail
-                    }
-                    None => { return false }
-                }
-                pcur = (*pn).tail
-                nparams = nparams + 1
-            }
-            None => {
-                match acur {
-                    Some(_) => { return false }
-                    None => {}
-                }
-                break
-            }
-        }
-    }
-    nparams >= 1
+    ast_forwards_callback_once((*fd).params, (*fd).body.stmts)
 }
 
 fn lower_hof_transparent_note(name: Name, fd: &FnDef) with Mut, Panic, Div {
     if lower_hof_transparent_known(name) { return }
     if !lower_fn_def_is_transparent_hof_ast(fd) { return }
     if LOWER_HOF_TRANSPARENT_COUNT >= 4096 { return }
+    // A hash hit alone must never authorize skipping another function body.
+    let id = ir_intern_name(name)
+    if id <= 0 { return }
     LOWER_HOF_TRANSPARENT_HASH[LOWER_HOF_TRANSPARENT_COUNT as usize] = fo_name_hash(name)
-    LOWER_HOF_TRANSPARENT_LEN[LOWER_HOF_TRANSPARENT_COUNT as usize] = name.len
+    LOWER_HOF_TRANSPARENT_NAME_ID[LOWER_HOF_TRANSPARENT_COUNT as usize] = id
     LOWER_HOF_TRANSPARENT_COUNT = LOWER_HOF_TRANSPARENT_COUNT + 1
 }
 
@@ -13618,18 +13557,7 @@ fn lower_opt_type_is_array_of_f64(opt: &Option<Box<TypeExpr>>) -> bool with Mut,
 // #1502: a tuple element is accessed as a FieldAccess whose name is the decimal
 // slot index ("0", "1", ...). Returns the index, or -1 for an ordinary field name.
 fn lower_name_tuple_index(n: Name) -> i64 with Mut, Panic, Div {
-    if n.len <= 0 { return 0 - 1 }
-    if n.len > 2 { return 0 - 1 }
-    var v: i64 = 0
-    var i: i64 = 0
-    while i < n.len {
-        let c = n.buf[i as usize] as i64
-        if c < 48 { return 0 - 1 }
-        if c > 57 { return 0 - 1 }
-        v = v * 10 + (c - 48)
-        i = i + 1
-    }
-    v
+    ast_tuple_index(n)
 }
 
 // #1502: bit k set iff element k of a declared tuple type is f64. Tuple element
@@ -14641,12 +14569,53 @@ fn lower_result_scalar_kind(ty: &TypeExpr) -> i64 with Mut, Panic, Div {
     0
 }
 
+// Scalar pairs retain the original two three-bit fields. A structure
+// name may be interned before layouts exist. Reserve twenty bits per arm
+// (IR_NAME_POOL_MAX is 262144), with bit 40 marking this wider form.
+// These descriptors live only in the lowerer's i64 metadata, never in
+// the runtime Result cell.
+fn lower_pack_result_kinds(ok: i64, err: i64) -> i64 {
+    if ok < 0 || err < 0 || ok >= 1048576 || err >= 1048576 { return 0 }
+    if ok < 8 && err < 8 { return 65536 + ok + 8 * err }
+    1099511627776 + ok + 1048576 * err
+}
+
+fn lower_unpack_result_kind(packed: i64, ok: bool) -> i64 with Div {
+    if packed >= 1099511627776 && packed < 2199023255552 {
+        let bits = packed - 1099511627776
+        if ok { return bits % 1048576 }
+        return bits / 1048576
+    }
+    if packed < 65536 || packed >= 65600 { return 0 }
+    let bits = packed - 65536
+    if ok { bits & 7 } else { (bits >> 3) & 7 }
+}
+
+fn lower_result_arm_descriptor(ty: &TypeExpr) -> i64 with Mut, Panic, Div {
+    let scalar = lower_result_scalar_kind(ty)
+    if scalar != 0 { return scalar }
+    if (*ty).kind != TypeExprKind::TypeNamed { return 0 }
+    let id = ir_intern_name(tg_path_last_name(&(*ty).path))
+    if id <= 0 { return 0 }
+    lower_opt_payload_struct_base() + id
+}
+
+fn lower_resolve_result_kind(packed: i64, ok: bool, layouts: &StructLayoutTable) -> i64 with Mut, Panic, Div {
+    let kind = lower_unpack_result_kind(packed, ok)
+    if kind == 1 || kind == 2 || kind == 3 { return kind }
+    if kind <= lower_opt_payload_struct_base() { return 0 }
+    let name = ir_name_at(kind - lower_opt_payload_struct_base())
+    let li = lower_struct_layout_index_of(layouts, name)
+    if li < 0 { return 0 }
+    lower_opt_payload_struct_base() + li
+}
+
 fn lower_result_payload_kinds(ty: &TypeExpr) -> i64 with Mut, Panic, Div {
     if (*ty).kind != TypeExprKind::TypeNamed || !ir_name_eq_lit(ir_path_first_name((*ty).path), "Result") { return 0 }
     match (*ty).type_args {
         Some(ok) => {
             match (*ok).tail {
-                Some(err) => { return 65536 + lower_result_scalar_kind(&(*ok).head) + 8 * lower_result_scalar_kind(&(*err).head) }
+                Some(err) => { return lower_pack_result_kinds(lower_result_arm_descriptor(&(*ok).head), lower_result_arm_descriptor(&(*err).head)) }
                 None => {}
             }
         }
@@ -14688,6 +14657,18 @@ fn lower_opt_payload_struct_base() -> i64 { 1024 }
 
 // Payload kind of `Option<T>` including user structs, given the layout table.
 fn lower_type_expr_option_payload_kind_in(ty: &TypeExpr, layouts: &StructLayoutTable) -> i64 with Mut, Panic, Div {
+    // A reference to an Option points to its cell handle. The payload
+    // metadata belongs to the pointee, just as for an owned Option.
+    if (*ty).kind == TypeExprKind::TypeReference || (*ty).kind == TypeExprKind::TypeRefMut {
+        match (*ty).inner {
+            Some(inner) => {
+                if (*inner).kind == TypeExprKind::TypeNamed && ir_name_eq_lit(ir_path_first_name((*inner).path), "Option") {
+                    return lower_type_expr_option_payload_kind_in(&(*inner), layouts)
+                }
+            }
+            None => {}
+        }
+    }
     let rk = lower_result_payload_kinds(ty)
     if rk != 0 { return rk }
     let k = lower_type_expr_option_payload_kind(ty)
@@ -18951,72 +18932,8 @@ fn captured_block_misuses_value(block: &Block, scan: CapturedClosureValueScan) -
     false
 }
 
-fn captured_param_count(params: &Option<Box<ParamList>>) -> i64 with Alloc, Mut, Div {
-    var n: i64 = 0
-    var cur = params
-    while true {
-        match *cur {
-            Some(node) => {
-                n = n + 1
-                cur = &(*node).tail
-            }
-            _ => return n,
-        }
-    }
-    0
-}
-
-fn captured_first_param_name(params: &Option<Box<ParamList>>) -> Name with Alloc, Mut, Div {
-    match *params {
-        Some(node) => (*node).head.name,
-        _ => ir_empty_name(),
-    }
-}
-
-fn captured_expr_is_transparent_hof_body(e: &Expr, first_param: Name) -> bool with Mut, Panic, Div {
-    if (*e).kind == ExprKind::ExprReturn {
-        match (*e).left {
-            Some(ret) => return captured_expr_is_transparent_hof_body(&(*ret), first_param),
-            _ => return false,
-        }
-    }
-    if (*e).kind == ExprKind::ExprBinary {
-        return false
-    }
-    if (*e).kind != ExprKind::ExprCall { return false }
-    match (*e).left {
-        Some(callee) => {
-            ir_name_eq(captured_expr_callee_name(&(*callee)), first_param)
-        }
-        _ => false,
-    }
-}
-
-fn captured_stmt_list_has_transparent_hof_body(stmts: &Option<Box<StmtList>>, first_param: Name) -> bool with Mut, Panic, Div {
-    var cur = stmts
-    while true {
-        match *cur {
-            Some(node) => {
-                match (*node).head.expr {
-                    Some(e) => {
-                        if captured_expr_is_transparent_hof_body(&(*e), first_param) {
-                            return true
-                        }
-                    }
-                    _ => {}
-                }
-                cur = &(*node).tail
-            }
-            _ => return false,
-        }
-    }
-    false
-}
-
 fn captured_fn_is_transparent_hof(fd: &FnDef) -> bool with Mut, Panic, Div, Alloc {
-    if captured_param_count(&(*fd).params) < 2 { return false }
-    let first_param = captured_first_param_name(&(*fd).params)
-    captured_stmt_list_has_transparent_hof_body(&(*fd).body.stmts, first_param)
+    lower_fn_def_is_transparent_hof_ast(fd)
 }
 
 fn captured_collect_transparent_hofs(items: &Option<Box<ItemList>>, scan: CapturedClosureValueScan) -> CapturedClosureValueScan with Mut, Panic, Div, Alloc {
@@ -24701,7 +24618,7 @@ impl Lowerer {
                     let fid = self.expr_method_fn_id(&(*e))
                     if fid >= 0 && fid < (*self.module).fn_count {
                         let nid = ir_intern_name(ir_fn_get(&(*self.module), fid as usize).name)
-                        if nid > 0 && nid <= 65536 {
+                        if nid > 0 && nid <= 262144 {
                             let sk = LOWER_OPTION_RETURN_SCALAR_KIND[nid as usize]
                             if sk > 0 { return sk }
                             let pn = LOWER_OPTION_RETURN_PAYLOAD_NAME[nid as usize]
@@ -40181,7 +40098,10 @@ impl Lowerer {
         match s.expr {
             Some(expr_box_closure) => {
                 if (*expr_box_closure).kind == ExprKind::ExprClosure {
-                    lhs_lo.allow_direct_capturing_closure_literal = true
+                    // A binding can be selected, aliased or returned. Native
+                    // indirect calls carry a descriptor for the whole lifetime
+                    // of the value, including its first use in this scope.
+                    lhs_lo.allow_direct_capturing_closure_literal = !LOWER_NATIVE_CLOSURE_ENVS
                 }
             }
             _ => {}
@@ -44380,13 +44300,13 @@ impl Lowerer {
     // Lower match arms as a linear if/else chain
     // `opk` is the scrutinee's Option payload kind (opt_expr_option_payload_kind_ref),
     // 0 when unknown or when the scrutinee is not an Option.
-    fn lower_match_arms_ref(self, scrut: i64, res: i64, l_end: i64, arms: &Option<Box<MatchArmList>>, payload_layout: i64, opk: i64) -> Lowerer with Mut, Panic, Div, Alloc, IO {
+    fn lower_match_arms_ref(self, scrut: i64, whole: i64, res: i64, l_end: i64, arms: &Option<Box<MatchArmList>>, payload_layout: i64, opk: i64) -> Lowerer with Mut, Panic, Div, Alloc, IO {
         var lo = self
         var current = arms
         while true {
             match *current {
                 Some(list) => {
-                    lo = lo.lower_match_arm_ref(scrut, res, l_end, &(*list).head, payload_layout, opk)
+                    lo = lo.lower_match_arm_ref(scrut, whole, res, l_end, &(*list).head, payload_layout, opk)
                     current = &(*list).tail
                 }
                 _ => break
@@ -44396,7 +44316,7 @@ impl Lowerer {
     }
 
     fn lower_match_arms(self, scrut: i64, res: i64, l_end: i64, arms: Option<Box<MatchArmList>>) -> Lowerer with Mut, Panic, Div, Alloc, IO {
-        self.lower_match_arms_ref(scrut, res, l_end, &arms, 0 - 1, 0)
+        self.lower_match_arms_ref(scrut, scrut, res, l_end, &arms, 0 - 1, 0)
     }
 
     // Lower a single match arm: test pattern, conditionally execute body
@@ -44413,7 +44333,7 @@ impl Lowerer {
         }
     }
 
-    fn lower_match_arm_ref(self, scrut: i64, res: i64, l_end: i64, arm: &MatchArm, payload_layout: i64, opk: i64) -> Lowerer with Mut, Panic, Div, Alloc, IO {
+    fn lower_match_arm_ref(self, scrut: i64, whole: i64, res: i64, l_end: i64, arm: &MatchArm, payload_layout: i64, opk: i64) -> Lowerer with Mut, Panic, Div, Alloc, IO {
         let pat = &arm.pattern
         if pat.kind == PatternKind::PatWildcard {
             // Wildcard matches the pattern unconditionally; an `if` guard can still reject it,
@@ -44456,7 +44376,8 @@ impl Lowerer {
             lo
         } else if pat.kind == PatternKind::PatBinding {
             // Binding matches the pattern; bind the scrutinee, then a guard may reject it.
-            var lo = self.bind_local(pat.name, scrut, pat.is_mut)
+            var lo = self.bind_local(pat.name, whole, pat.is_mut)
+            if whole != scrut { lo = lo.bind_local_ref(pat.name) }
             let pair_l = lo.fresh_label()
             lo = pair_l.0
             let l_skip = pair_l.1
@@ -44486,10 +44407,9 @@ impl Lowerer {
                 lowerer_emit_mut(&!lo, ir_field_get(tag, scrut, 1, ir_empty_name()))
                 if ok_result { lowerer_emit_mut(&!lo, ir_branch_true(tag, skip)) }
                 else { lowerer_emit_mut(&!lo, ir_branch_false(tag, skip)) }
-                let bits = opk - 65536
-                let kind = if opk < 65536 { 0 } else if ok_result { bits & 7 } else { (bits >> 3) & 7 }
+                let kind = lower_resolve_result_kind(opk, ok_result, &(*lo.struct_layouts))
                 if kind == 0 {
-                    return lo.lower_pe_refused("a Result pattern without a known scalar payload type")
+                    return lo.lower_pe_refused("a Result pattern without a known scalar or structure layout")
                 }
                 lo = lo.lower_option_payload_pattern(scrut, &pat.sub_patterns, skip, kind, -1)
                 lo = lo.lower_arm_guard(&arm.guard, skip)
@@ -44911,7 +44831,7 @@ impl Lowerer {
     }
 
     fn lower_match_arm(self, scrut: i64, res: i64, l_end: i64, arm: MatchArm) -> Lowerer with Mut, Panic, Div, Alloc, IO {
-        self.lower_match_arm_ref(scrut, res, l_end, &arm, 0 - 1, 0)
+        self.lower_match_arm_ref(scrut, scrut, res, l_end, &arm, 0 - 1, 0)
     }
 
     // Evaluate the first call argument (no longer used for Some(x); see lower_option_some_cell)
@@ -48150,6 +48070,9 @@ impl Lowerer {
                     lo = lo.bind_local((*inner).name, payload, (*inner).is_mut)
                     if opk >= lower_opt_payload_struct_base() {
                         let li = opk - lower_opt_payload_struct_base()
+                        if li >= (*lo.struct_layouts).count {
+                            return lo.lower_option_pattern_refused("unresolved payload layout")
+                        }
                         let sname = (*lo.struct_layouts).entries[li as usize].type_name
                         lo = lo.bind_local_struct_type((*inner).name, sname, false)
                     } else if opk > 0 {
@@ -52972,6 +52895,11 @@ impl Lowerer {
                 if (*recv).kind == ExprKind::ExprFieldAccess {
                     return self.expr_receiver_struct_type_ref(&(*recv))
                 }
+                // Resolve the method against the referent. Argument lowering
+                // still passes the original borrow and avoids a second OpRef.
+                if (*recv).kind == ExprKind::ExprUnary && ((*recv).un_op == UnaryOp::OpRef || (*recv).un_op == UnaryOp::OpRefMut) {
+                    return self.lower_method_recv_type(&(*recv).left)
+                }
                 // `(*p).method()`. There was no ExprUnary case at all, so a deref
                 // receiver came back empty and the call went to the BARE method
                 // name -- which invents a body-less function, exactly as the
@@ -54041,10 +53969,51 @@ impl Lowerer {
         (lo, res)
     }
 
+    // Scalar and inferred Option locals can lack a named structure layout.
+    // Use the same bare constructor rule as lower_match_arm_ref. Qualified
+    // variants may belong to a user enum and retain their own representation.
+    fn match_has_option_tag(self, arms: &Option<Box<MatchArmList>>) -> bool with Mut, Panic, Div, Alloc, IO {
+        var current = arms
+        while true {
+            match *current {
+                Some(list) => {
+                    if (*list).head.pattern.kind == PatternKind::PatEnum && (*list).head.pattern.path.seg_count == 1 {
+                        let tag = ir_path_last_name((*list).head.pattern.path)
+                        if ir_name_is_some(tag) || ir_name_is_none(tag) { return true }
+                    }
+                    current = &(*list).tail
+                }
+                None => return false,
+            }
+        }
+        false
+    }
+
     fn lower_match_expr_ref(self, e: &Expr) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
+        // Infer the payload layout from the local underneath an explicit
+        // borrow. Its address remains available to whole-subject bindings.
+        match (*e).left {
+            Some(se) => {
+                if (*se).kind == ExprKind::ExprUnary && ((*se).un_op == UnaryOp::OpRef || (*se).un_op == UnaryOp::OpRefMut) {
+                    match (*se).left {
+                        Some(slot_expr) => {
+                            if (*slot_expr).kind == ExprKind::ExprIdent && (ir_name_eq_lit(self.lookup_local_struct_type((*slot_expr).name), "Option") || self.match_has_option_tag(&(*e).arms)) {
+                                return self.lower_match_subject_ref(e, &(*se).left, true)
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
+            None => {}
+        }
+        self.lower_match_subject_ref(e, &(*e).left, false)
+    }
+
+    fn lower_match_subject_ref(self, e: &Expr, subject: &Option<Box<Expr>>, explicit_option_ref: bool) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
         let res_is_float = self.expr_result_is_float_ref(e)
         var payload_layout: i64 = 0 - 1
-        match (*e).left {
+        match *subject {
             Some(scrut_expr) => { if (*scrut_expr).kind == ExprKind::ExprIdent {
                     payload_layout = lower_option_payload_for_local(self.locals, self.scope_depth, (*scrut_expr).name)
                     // A local copied from an Option<Box<T>> global (`var cur =
@@ -54087,13 +54056,32 @@ impl Lowerer {
                 } }
             None => {}
         }
-        let scrut_is_ref = match e.left {
+        let scrut_is_ref = match *subject {
             Some(se) => (*se).kind == ExprKind::ExprIdent && self.lookup_local_is_ref((*se).name),
             None => false,
         }
-        let pair_scrut = self.lower_opt_expr_ref(&e.left)
+        // Evaluate the original expression exactly once. A whole-subject
+        // binding needs this address even when tags inspect the cell word.
+        let pair_scrut = self.lower_opt_expr_ref(&(*e).left)
         var lo = pair_scrut.0
-        let scrut = pair_scrut.1
+        let whole = pair_scrut.1
+        var scrut = whole
+        // An Option reference addresses a slot holding either zero or a
+        // cell handle. Test that word, never the address of the slot.
+        // A payload can itself be zero. Extract it only in the Some arm.
+        if scrut_is_ref || explicit_option_ref {
+            match *subject {
+                Some(se) => {
+                    if ir_name_eq_lit(lo.lookup_local_struct_type((*se).name), "Option") || lo.match_has_option_tag(&(*e).arms) {
+                        let loaded = lo.fresh_reg()
+                        lo = loaded.0
+                        lo = lo.emit(ir_unaryop(loaded.1, UnaryOp::OpDeref, scrut))
+                        scrut = loaded.1
+                    }
+                }
+                None => {}
+            }
+        }
         let saved_scrut_is_ref = LOWER_MATCH_SCRUT_IS_REF
         let pair_res = lo.fresh_reg()
         lo = pair_res.0
@@ -54101,8 +54089,8 @@ impl Lowerer {
         let pair_end = lo.fresh_label()
         lo = pair_end.0
         let l_end = pair_end.1
-        let scrut_opk = lo.opt_expr_option_payload_kind_ref(&e.left)
-        let scrut_tuple_float_mask = match e.left {
+        let scrut_opk = lo.opt_expr_option_payload_kind_ref(subject)
+        let scrut_tuple_float_mask = match *subject {
             Some(se) => lo.expr_result_tuple_float_mask_ref(&(*se)),
             None => 0,
         }
@@ -54111,7 +54099,7 @@ impl Lowerer {
         LOWER_MATCH_SCRUT_IS_REF = scrut_is_ref
         LOWER_MATCH_SCRUT_TUPLE_FLOAT_MASK = scrut_tuple_float_mask
         LOWER_MATCH_SCRUT_PE_OPK = scrut_opk
-        lo = lo.lower_match_arms_ref(scrut, res, l_end, &e.arms, payload_layout, scrut_opk)
+        lo = lo.lower_match_arms_ref(scrut, whole, res, l_end, &e.arms, payload_layout, scrut_opk)
         LOWER_MATCH_SCRUT_IS_REF = saved_scrut_is_ref
         LOWER_MATCH_SCRUT_TUPLE_FLOAT_MASK = saved_tuple_float_mask
         LOWER_MATCH_SCRUT_PE_OPK = saved_scrut_pe_opk
@@ -56489,22 +56477,9 @@ impl Lowerer {
         let saved_loaded = lo.current_func_loaded
         let saved_allow_direct_capture = lo.allow_direct_capturing_closure_literal
 
-        // 2b. Scan the closure body for captured free variables (idents bound in the
-        // enclosing scope, not lambda params) BEFORE wiping locals. Captures become LEADING
-        // params on the synthetic fn and are injected at the (direct) call site.
-        // Only look for captures when the CONSUMER will inject them. A capturing
-        // closure has no environment: its captures become leading params of the
-        // synthetic fn and are prepended by the caller, which only happens where
-        // allow_direct_capturing_closure_literal is set (`let f = <literal>` and
-        // the HOF path).
-        //
-        // Elsewhere the closure escapes as a bare fn-ref. Detecting captures there
-        // would make the synthetic fn expect parameters nobody passes -- measured
-        // rc=139 on `fn mk(a) -> fn(i64)->i64 { |x| x * a }`, where main today
-        // returns a wrong 0 instead. A crash is worse than the wrong answer that
-        // is already recorded, so the unsupported case keeps its existing shape
-        // rather than acquiring a new failure mode. Escaping captures need a real
-        // environment -- the "captures are TBD (Phase 2)" case (#1542).
+        // Scan free variables before wiping the enclosing locals. Immediate
+        // direct consumers inject leading parameters. Native function values
+        // take an environment instead. Reject unsupported escaping captures.
         var captures = empty_capture_list()
         var heap_environment = false
         if saved_allow_direct_capture {
