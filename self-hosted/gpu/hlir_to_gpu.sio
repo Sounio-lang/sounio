@@ -1677,6 +1677,38 @@ fn hlir_type_kind_to_gpu(kind: HlirTypeKind) -> GpuType {
 }
 
 var HLIR_GPU_ALLOCA_SLOTS: [i64; 2048] = [0; 2048]
+
+// Non-kernel functions of the module being rendered, by name, for call inlining.
+// Filled once per module by the renderer; a call whose callee is not here refuses.
+var HLIR_GPU_CALLEES: [HlirFunction; 32] = [hlir_function_new(0, hlir_empty_name()); 32]
+var HLIR_GPU_CALLEE_COUNT: i64 = 0
+// Guards against a recursive callee inlining forever.
+var HLIR_GPU_INLINE_DEPTH: i64 = 0
+// Highest block id the current kernel uses. Inlined blocks are numbered above it, so
+// they cannot collide with the caller's own blocks that are not emitted yet.
+var HLIR_GPU_BLOCK_BASE: i64 = 0
+
+fn hlir_gpu_load_callees(module: &HlirModule) with Mut {
+    HLIR_GPU_CALLEE_COUNT = 0
+    var i: i64 = 0
+    while i < module.fn_count {
+        let f = module.functions[i as usize]
+        if !f.is_kernel && HLIR_GPU_CALLEE_COUNT < 32 {
+            HLIR_GPU_CALLEES[HLIR_GPU_CALLEE_COUNT as usize] = f
+            HLIR_GPU_CALLEE_COUNT = HLIR_GPU_CALLEE_COUNT + 1
+        }
+        i = i + 1
+    }
+}
+
+fn hlir_gpu_find_callee(name: HlirName) -> i64 {
+    var i: i64 = 0
+    while i < HLIR_GPU_CALLEE_COUNT {
+        if hlir_name_eq(HLIR_GPU_CALLEES[i as usize].name, name) { return i }
+        i = i + 1
+    }
+    0 - 1
+}
 var HLIR_GPU_TEMP_REG: i64 = 1024
 
 fn hlir_gpu_type_to_tag(ty: GpuType) -> i64 {
@@ -1876,6 +1908,175 @@ fn hlir_gpu_insert_op(kernel: GpuKernelIr, idx: i64, op: GpuOp) -> GpuKernelIr w
     k.op_count = k.op_count + 1
     k = gpu_kernel_bump_reg(k, op.dst_reg, op.ty)
     k = gpu_kernel_bump_reg(k, op.lhs_reg, op.ty)
+    k
+}
+
+// Fill in what an instruction cannot know about itself: a store's value type, and a
+// binary op's operand classes (which travel in cast_source/cast_target, fields a
+// binary op does not otherwise use). Inlined instructions never pass through the
+// driver's walk, so the inliner calls this too.
+fn hlir_gpu_annotate_instr(func: HlirFunction, instr: HlirInstr) -> HlirInstr {
+    var x = instr
+    if x.op_kind == HLIR_OP_STORE {
+        let store_ty = hlir_function_lookup_local_type(func, x.store_value)
+        if store_ty.kind != HlirTypeKind::HlirTypeVoid { x.ty = store_ty }
+    } else if x.op_kind == HLIR_OP_BINARY {
+        let lhs_ty = hlir_function_lookup_local_type(func, x.lhs)
+        if lhs_ty.kind != HlirTypeKind::HlirTypeVoid { x.cast_source = lhs_ty }
+        let rhs_ty = hlir_function_lookup_local_type(func, x.rhs)
+        if rhs_ty.kind != HlirTypeKind::HlirTypeVoid { x.cast_target = rhs_ty }
+        if x.bin_op >= HLIR_BIN_EQ && x.bin_op <= HLIR_BIN_FOGE && lhs_ty.kind != HlirTypeKind::HlirTypeVoid {
+            x.ty = lhs_ty
+        }
+    }
+    x
+}
+
+// Rewrite an instruction's value ids by `base` and its block ids by `bofs`, for
+// inlining a callee into the caller's register and block space.
+fn hlir_gpu_shift_instr(instr: HlirInstr, base: i64, bofs: i64) -> HlirInstr {
+    var x = instr
+    if x.result >= 0 { x.result = x.result + base }
+    if x.src >= 0 { x.src = x.src + base }
+    if x.lhs >= 0 { x.lhs = x.lhs + base }
+    if x.rhs >= 0 { x.rhs = x.rhs + base }
+    if x.base >= 0 { x.base = x.base + base }
+    if x.index >= 0 { x.index = x.index + base }
+    if x.store_ptr >= 0 { x.store_ptr = x.store_ptr + base }
+    if x.store_value >= 0 { x.store_value = x.store_value + base }
+    if x.cast_value >= 0 { x.cast_value = x.cast_value + base }
+    if x.insert_value >= 0 { x.insert_value = x.insert_value + base }
+    var i: i64 = 0
+    while i < x.call_arg_count {
+        if x.call_args[i as usize] >= 0 { x.call_args[i as usize] = x.call_args[i as usize] + base }
+        i = i + 1
+    }
+    i = 0
+    while i < x.phi_count {
+        x.phi_incoming[i as usize].block_id = x.phi_incoming[i as usize].block_id + bofs
+        if x.phi_incoming[i as usize].value_id >= 0 {
+            x.phi_incoming[i as usize].value_id = x.phi_incoming[i as usize].value_id + base
+        }
+        i = i + 1
+    }
+    x
+}
+
+// Inline a call. The callee's blocks are appended to the current op stream under a
+// register and block-id offset, the arguments are copied into its parameter
+// registers, and each return copies into the call's result. Registers are global in
+// this emitter, so the offset is all the renaming needed -- no PTX call ABI.
+fn hlir_gpu_inline_call(kernel: GpuKernelIr, instr: HlirInstr, ci: i64) -> GpuKernelIr with Mut, Panic {
+    var k = kernel
+    let callee = HLIR_GPU_CALLEES[ci as usize]
+    if callee.param_count != instr.call_arg_count || callee.block_count == 0 || HLIR_GPU_INLINE_DEPTH >= 8 {
+        hlir_gpu_refuse_call(instr.call_name)
+        return k
+    }
+    var callee_max: i64 = 0
+    var maxb: i64 = 0
+    var bi: i64 = 0
+    while bi < callee.block_count {
+        let b = callee.blocks[bi as usize]
+        if b.id > maxb { maxb = b.id }
+        var ii: i64 = 0
+        while ii < b.instr_count {
+            let x = b.instrs[ii as usize]
+            if x.result > callee_max { callee_max = x.result }
+            ii = ii + 1
+        }
+        bi = bi + 1
+    }
+    let base = HLIR_GPU_TEMP_REG + 1024
+    HLIR_GPU_TEMP_REG = base + callee_max + 1
+    let bofs = HLIR_GPU_BLOCK_BASE + 1
+    HLIR_GPU_BLOCK_BASE = bofs + maxb + 1
+    let cont = HLIR_GPU_BLOCK_BASE
+    HLIR_GPU_BLOCK_BASE = cont + 1
+
+    var pi: i64 = 0
+    while pi < callee.param_count {
+        var cp = gpu_op_new()
+        cp.opcode = GpuOpcode::GpuAddImm
+        cp.dst_reg = callee.params[pi as usize].value_id + base
+        cp.lhs_reg = instr.call_args[pi as usize]
+        cp.rhs_imm = 0
+        cp.ty = hlir_type_kind_to_gpu(callee.params[pi as usize].ty.kind)
+        k = gpu_kernel_append_op(k, cp)
+        pi = pi + 1
+    }
+    var enter = gpu_op_new()
+    enter.opcode = GpuOpcode::GpuBra
+    enter.src_reg = 0
+    enter.rhs_imm = callee.blocks[0].id + bofs
+    enter.pred_reg = 0 - 1
+    k = gpu_kernel_append_op(k, enter)
+
+    HLIR_GPU_INLINE_DEPTH = HLIR_GPU_INLINE_DEPTH + 1
+    bi = 0
+    while bi < callee.block_count {
+        let b = callee.blocks[bi as usize]
+        var lab = gpu_op_new()
+        lab.opcode = GpuOpcode::GpuBra
+        lab.src_reg = 1
+        lab.rhs_imm = b.id + bofs
+        k = gpu_kernel_append_op(k, lab)
+        var ii: i64 = 0
+        while ii < b.instr_count {
+            // Annotate first: the callee's local type table is keyed by its own ids.
+            let x = hlir_gpu_shift_instr(hlir_gpu_annotate_instr(callee, b.instrs[ii as usize]), base, bofs)
+            k = hlir_instr_to_gpu_ops(k, x)
+            ii = ii + 1
+        }
+        let term = b.terminator
+        if term.kind == HLIR_TERM_RETURN {
+            if term.return_value != HLIR_INVALID_VALUE && instr.result >= 0 {
+                var rv = gpu_op_new()
+                rv.opcode = GpuOpcode::GpuAddImm
+                rv.dst_reg = instr.result
+                rv.lhs_reg = term.return_value + base
+                rv.rhs_imm = 0
+                rv.ty = hlir_type_kind_to_gpu(instr.ty.kind)
+                k = gpu_kernel_append_op(k, rv)
+            }
+            var br = gpu_op_new()
+            br.opcode = GpuOpcode::GpuBra
+            br.src_reg = 0
+            br.rhs_imm = cont
+            br.pred_reg = 0 - 1
+            k = gpu_kernel_append_op(k, br)
+        } else if term.kind == HLIR_TERM_BRANCH {
+            var br = gpu_op_new()
+            br.opcode = GpuOpcode::GpuBra
+            br.src_reg = 0
+            br.rhs_imm = term.branch_target + bofs
+            br.pred_reg = 0 - 1
+            k = gpu_kernel_append_op(k, br)
+        } else if term.kind == HLIR_TERM_COND_BRANCH {
+            var t1 = gpu_op_new()
+            t1.opcode = GpuOpcode::GpuBra
+            t1.src_reg = 0
+            t1.rhs_imm = term.then_block + bofs
+            t1.pred_reg = term.cond_value + base
+            k = gpu_kernel_append_op(k, t1)
+            var t2 = gpu_op_new()
+            t2.opcode = GpuOpcode::GpuBra
+            t2.src_reg = 0
+            t2.rhs_imm = term.else_block + bofs
+            t2.pred_reg = 0 - 1
+            k = gpu_kernel_append_op(k, t2)
+        } else {
+            hlir_gpu_refuse(HLIR_GPU_REFUSE_CALL)
+        }
+        bi = bi + 1
+    }
+    HLIR_GPU_INLINE_DEPTH = HLIR_GPU_INLINE_DEPTH - 1
+
+    var cl = gpu_op_new()
+    cl.opcode = GpuOpcode::GpuBra
+    cl.src_reg = 1
+    cl.rhs_imm = cont
+    k = gpu_kernel_append_op(k, cl)
     k
 }
 
@@ -2324,6 +2525,12 @@ fn hlir_instr_to_gpu_ops(kernel: GpuKernelIr, instr: HlirInstr) -> GpuKernelIr w
             hlir_gpu_refuse(HLIR_GPU_REFUSE_UNARY_TYPE)
         }
     } else if op_kind == HLIR_OP_CALL_DIRECT {
+        // A call to a function of this module is inlined; anything else must be a GPU
+        // intrinsic or a recognised hypercomplex builtin, or it refuses below.
+        let callee_idx = hlir_gpu_find_callee(instr.call_name)
+        if callee_idx >= 0 {
+            return hlir_gpu_inline_call(k, instr, callee_idx)
+        }
         // Check if it's a GPU intrinsic by name
         // gpu_thread_id_x → GpuGetTid axis=0
         // gpu_block_id_x  → GpuGetBid axis=0
@@ -2993,6 +3200,15 @@ pub(crate) fn hlir_function_to_gpu_kernel(func: HlirFunction) -> GpuKernelIr wit
         mbi = mbi + 1
     }
     HLIR_GPU_TEMP_REG = max_ssa + 1024
+    HLIR_GPU_BLOCK_BASE = 0
+    var bmx: i64 = 0
+    var bmi: i64 = 0
+    while bmi < func.block_count {
+        let bb = func.blocks[bmi as usize]
+        if bb.id > bmx { bmx = bb.id }
+        bmi = bmi + 1
+    }
+    HLIR_GPU_BLOCK_BASE = bmx
     var kernel = gpu_kernel_new()
 
     // Copy kernel name
@@ -3045,29 +3261,7 @@ pub(crate) fn hlir_function_to_gpu_kernel(func: HlirFunction) -> GpuKernelIr wit
         var ii: i64 = 0
         while ii < block.instr_count {
             var instr = block.instrs[ii as usize]
-            if instr.op_kind == HLIR_OP_STORE {
-                let store_ty = hlir_function_lookup_local_type(func, instr.store_value)
-                if store_ty.kind != HlirTypeKind::HlirTypeVoid {
-                    instr.ty = store_ty
-                }
-            } else if instr.op_kind == HLIR_OP_BINARY {
-                // The operand classes travel in cast_source/cast_target, which a binary
-                // op does not otherwise use: the emitter converts an operand whose class
-                // differs from the operation's instead of reading a register of the
-                // wrong width that nothing wrote.
-                let lhs_ty = hlir_function_lookup_local_type(func, instr.lhs)
-                if lhs_ty.kind != HlirTypeKind::HlirTypeVoid {
-                    instr.cast_source = lhs_ty
-                }
-                let rhs_ty = hlir_function_lookup_local_type(func, instr.rhs)
-                if rhs_ty.kind != HlirTypeKind::HlirTypeVoid {
-                    instr.cast_target = rhs_ty
-                }
-                if instr.bin_op >= HLIR_BIN_EQ && instr.bin_op <= HLIR_BIN_FOGE &&
-                   lhs_ty.kind != HlirTypeKind::HlirTypeVoid {
-                    instr.ty = lhs_ty
-                }
-            }
+            instr = hlir_gpu_annotate_instr(func, instr)
             kernel = hlir_instr_to_gpu_ops(kernel, instr)
             ii = ii + 1
         }
@@ -3430,6 +3624,7 @@ pub(crate) fn hlir_kernels_to_ptx_for_sm(module: HlirModule, sm_arch: i64) -> Pt
     if kcount == 0 {
         return combined
     }
+    hlir_gpu_load_callees(&module)
     var ki: i64 = 0
     while ki < kcount {
         let fidx = hlir_get_kernel_index(module, ki)

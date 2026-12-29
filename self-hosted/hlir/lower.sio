@@ -107,6 +107,11 @@ pub struct HlirLowerState {
     pub in_function: bool,
     // Current function name (for diagnostics)
     pub current_func_name: HlirName,
+    // Declared return types by function name, so a call is typed by its callee instead
+    // of a blanket i64 (which made an f64-returning call land in an integer register).
+    pub fn_names: [HlirName; 128],
+    pub fn_rets: [HlirType; 128],
+    pub fn_count: i64,
     // Octonion value model (GPU first-class `a * h`): an octonion value is a repr
     // value-id whose 8 f64 components live in 8 separate value-ids. oct_keys[k] holds
     // the repr id, oct_comps[k*8 + c] holds component c's value-id.
@@ -156,6 +161,9 @@ pub fn hlir_lower_state_new() -> HlirLowerState with Div, Mut, Panic {
         error_count: 0,
         in_function: false,
         current_func_name: hlir_empty_name(),
+        fn_names: [hlir_empty_name(); 128],
+        fn_rets: [hlir_type_void(); 128],
+        fn_count: 0,
         oct_keys: [0 - 1; 128],
         oct_comps: [0; 2048],
         oct_dims: [0; 128],
@@ -912,6 +920,16 @@ pub fn hlir_lower_assign_named(state: HlirLowerState, name: HlirName, val: i64) 
 // ============================================================================
 // Statement lowering — variable read
 // ============================================================================
+
+// Declared return type of `name`, or void when it is not a function of this module.
+fn hlir_lower_fn_ret(state: HlirLowerState, name: HlirName) -> HlirType {
+    var i: i64 = 0
+    while i < state.fn_count {
+        if hlir_name_eq(state.fn_names[i as usize], name) { return state.fn_rets[i as usize] }
+        i = i + 1
+    }
+    hlir_type_void()
+}
 
 // Type a read out of `name` produces. A `var` slot carries its declared type; anything
 // else is a direct SSA read where the type is unused, so i64 keeps the old behaviour.
@@ -3066,7 +3084,9 @@ pub fn hlir_lower_expr(state: HlirLowerState, expr: Expr) -> (HlirLowerState, i6
         let args_pair = hlir_lower_expr_list(s, expr.args, [HLIR_INVALID_VALUE; 64], 0)
         s = args_pair.state
         var call_vals: [i64; 64] = args_pair.values
-        return hlir_lower_call(s, callee, call_vals, args_pair.count, hlir_type_i64())
+        var call_ret = hlir_lower_fn_ret(s, hlir_name_from_str(callee))
+        if call_ret.kind == HlirTypeKind::HlirTypeVoid { call_ret = hlir_type_i64() }
+        return hlir_lower_call(s, callee, call_vals, args_pair.count, call_ret)
     }
 
     if expr.kind == ExprKind::ExprMethodCall {
@@ -3314,6 +3334,12 @@ pub fn hlir_lower_function(state: HlirLowerState, ast_func: FnDef, is_kernel: bo
     var s = state
     let fn_name = hlir_ast_name_to_string(ast_func.name)
     let ret_ty = hlir_type_from_ast_opt(ast_func.return_type)
+    // Record the signature so a call to this function is typed by it.
+    if s.fn_count < 128 {
+        s.fn_names[s.fn_count as usize] = hlir_name_from_str(fn_name)
+        s.fn_rets[s.fn_count as usize] = ret_ty
+        s.fn_count = s.fn_count + 1
+    }
     s = hlir_lower_begin_function(s, fn_name, ret_ty)
     if is_kernel {
         s = hlir_lower_set_kernel(s)
@@ -3409,7 +3435,10 @@ pub fn hlir_lower_gpu_kernels_module_with_epistemic(ast_module: Program, epistem
     } else {
         s = hlir_lower_set_module_name(s, "module")
     }
-    s = hlir_lower_items_filtered(s, ast_module.items, true)
+    // Every function, not only the kernels: a kernel may call a plain fn, and the
+    // emitter inlines those. The renderer still emits only `is_kernel` functions as
+    // entries, so the extra ones cost nothing when nothing calls them.
+    s = hlir_lower_items_filtered(s, ast_module.items, false)
     hlir_lower_finish_module(s)
 }
 

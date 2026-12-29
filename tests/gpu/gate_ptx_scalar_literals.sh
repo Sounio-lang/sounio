@@ -148,10 +148,15 @@ lowered var_local_inferred 'st\.global\.f64 \[%rd[0-9]+\], %fd[0-9]+;' 'cvt\.rzi
 lowered var_local_bool     'mov\.pred %p[0-9]+, 1;' 'mov\.pred %p[0-9]+, %rd'
 # `cvt` has no predicate form, so a bool cast goes through selp between 1 and 0.
 lowered bool_to_int        'selp\.b64 %rd[0-9]+, %rd[0-9]+, %rd[0-9]+, %p[0-9]+;' 'cvt\.[a-z0-9]+\.pred'
-# A call to a user fn vanished; the store wrote an unwritten register.
-refused unknown_call       'GPU codegen refused: a call .* \(call `scale`\)'
-# Not an intrinsic axis: refused as an unknown call, never read as %tid.x.
-refused thread_id_bad_axis 'GPU codegen refused: a call .* \(call `gpu_thread_id_w`\)'
+# A call to a user fn is inlined, not dropped: the callee body appears in the kernel.
+lowered unknown_call       'mul\.rn\.f64 %fd[0-9]+, %fd[0-9]+, %fd[0-9]+;' 'GPU codegen refused'
+# A user fn named like an intrinsic is inlined, never read as %tid.x.
+lowered thread_id_bad_axis 'mov\.u64 %rd[0-9]+, 0;' 'tid\.x'
+# A call inlines the callee's blocks under a register and block-id offset, and each
+# return copies into the call's result register.
+lowered call_inline        'add\.s64 %rd[0-9]+, %rd[0-9]+, %rd[0-9]+;' 'GPU codegen refused'
+# Nested calls and control flow inside the callee inline too, in the callee's classes.
+lowered call_inline_nested 'setp\.lt\.f64 %p[0-9]+, %fd[0-9]+, %fd[0-9]+;' 'cvt\.[a-z0-9.]+ %f[0-9]+, %rd[0-9]+,'
 # An if-expression value is a phi: the merged register is written at the end of each
 # predecessor, before its branch, and read in the merge block. The golden pins that
 # placement; the pattern only checks the copy form exists at all.

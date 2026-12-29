@@ -682,10 +682,21 @@ it fixes anything. Line numbers are as measured at `3868c1805`.
   and global load/store through a slice parameter. Every one of those is pinned
   by a golden in `tests/gpu/gate_ptx_scalar_literals.sh` or
   `tests/gpu/gate_ptx_codegen.sh`.
-- **What still refuses.** A call to a user function, aggregate literals (array,
-  struct, tuple), `select`, and algebraic-effect operations. Codegen refusals
-  name the construct; the aggregate and `select` shapes are refused earlier, at
-  HLIR lowering, as `HLIR_LOWERING_REFUSED`. Either way no PTX is written.
+- **What still refuses.** Aggregate literals (array, struct, tuple), `select`,
+  and algebraic-effect operations. Codegen refusals name the construct; the
+  aggregate and `select` shapes are refused earlier, at HLIR lowering, as
+  `HLIR_LOWERING_REFUSED`. Either way no PTX is written.
+- **Calls to a user function — CLOSED by inlining (2026-12-29).** A call used
+  to vanish from the kernel. The callee's blocks are now appended to the
+  caller's op stream under a register and block-id offset, its arguments are
+  copied into its parameter registers, and each return copies into the call's
+  result. Registers are global in this emitter, so the offset is the whole
+  renaming — there is no PTX call ABI. The GPU lowering also lowers non-kernel
+  functions now, and calls are typed by the callee's declared return type
+  instead of a blanket `i64`. Bounds: same module only, inline depth 8, and a
+  callee whose terminator is a switch refuses. Pins: `call_inline`,
+  `call_inline_nested`, `unknown_call` and `thread_id_bad_axis` in
+  `tests/gpu/gate_ptx_scalar_literals.sh`.
 - **`match` — CLOSED for literal patterns (2026-12-29).** `match` used to lower
   only its first arm, unconditionally, for every thread. It is now a comparison
   chain: one `setp.eq` plus a predicated branch per case, then a branch to the
