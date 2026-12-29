@@ -3450,13 +3450,17 @@ pub fn compile_ir_function(nc: NativeCompiler, func: IrFunction, fn_index: i64) 
         effective_func = ph_run_on_func(effective_func)
     }
 
-    // Frame size now combines actual spill pressure with the allocatable preg save set.
+    // Frame size now combines actual spill pressure with the allocatable preg save set
+    // plus one dedicated slot below locals/spills to preserve callee-saved rbx.
     let preg_mask = nc_used_allocatable_preg_mask(c, effective_func.reg_count)
-    let frame_size = x86_align_frame_size_for_calls(nc_min_frame_size(c, effective_func), preg_mask)
+    let base_frame_size = nc_min_frame_size(c, effective_func)
+    let rbx_save_disp = -(base_frame_size + 8)
+    let frame_size = x86_align_frame_size_for_calls(base_frame_size + 16, preg_mask)
     c.current_frame_size = frame_size
 
     // Emit prologue
     c.code = emit_prologue_with_preg_mask(c.code, frame_size, preg_mask)
+    c.code = emit_store_reg_rbp_disp32(c.code, rbx_save_disp, 3)
 
     // Spill parameters from ABI registers to their stack slots
     c = spill_ir_params(c, effective_func)
@@ -3468,8 +3472,9 @@ pub fn compile_ir_function(nc: NativeCompiler, func: IrFunction, fn_index: i64) 
         ip = ip + 1
     }
 
-    // Record epilogue offset, emit epilogue
+    // Record epilogue offset, restore rbx, emit epilogue
     let epilogue_offset = c.code.len
+    c.code = emit_load_rbp_disp32_rbx(c.code, rbx_save_disp)
     c.code = emit_epilogue_with_preg_mask(c.code, preg_mask)
 
     // Patch all return jumps to point to the epilogue
@@ -4288,10 +4293,13 @@ pub fn compile_ir_function_v2(nc: NativeCompiler, func: IrFunction, machine_func
     c.current_machine_spill_count = ra_state.spill_count
 
     let preg_mask = nc_used_allocatable_preg_mask(c, machine_func.temp_count)
-    let frame_size = x86_align_frame_size_for_calls(native_v2_local_frame_size(machine_func.temp_count, c.current_machine_spill_count), preg_mask)
+    let base_frame_size = native_v2_local_frame_size(machine_func.temp_count, c.current_machine_spill_count)
+    let rbx_save_disp = -(base_frame_size + 8)
+    let frame_size = x86_align_frame_size_for_calls(base_frame_size + 16, preg_mask)
     c.current_frame_size = frame_size
 
     c.code = emit_prologue_with_preg_mask(c.code, frame_size, preg_mask)
+    c.code = emit_store_reg_rbp_disp32(c.code, rbx_save_disp, 3)
 
     // --- spill_ir_params (inlined, no &!) ---
     var sp_i = 0
@@ -4319,6 +4327,7 @@ pub fn compile_ir_function_v2(nc: NativeCompiler, func: IrFunction, machine_func
     }
 
     let epilogue_offset = c.code.len
+    c.code = emit_load_rbp_disp32_rbx(c.code, rbx_save_disp)
     c.code = emit_epilogue_with_preg_mask(c.code, preg_mask)
 
     // --- patch_return_jumps (inlined, no &!) ---
@@ -4376,14 +4385,18 @@ pub fn compile_ir_function_v2_into(nc: &! NativeCompiler, func: &IrFunction, mac
     native_v2_run_machine_regalloc_ref_mut(nc, machine_func)
 
     let preg_mask = native_v2_used_allocatable_preg_mask_ref(nc, (*machine_func).temp_count)
-    let frame_size = x86_align_frame_size_for_calls(native_v2_local_frame_size((*machine_func).temp_count, (*nc).current_machine_spill_count), preg_mask)
+    let base_frame_size = native_v2_local_frame_size((*machine_func).temp_count, (*nc).current_machine_spill_count)
+    let rbx_save_disp = -(base_frame_size + 8)
+    let frame_size = x86_align_frame_size_for_calls(base_frame_size + 16, preg_mask)
     (*nc).current_frame_size = frame_size
 
     (*nc).code = emit_prologue_with_preg_mask((*nc).code, frame_size, preg_mask)
+    (*nc).code = emit_store_reg_rbp_disp32((*nc).code, rbx_save_disp, 3)
     spill_ir_params_ref_mut(nc, func)
     native_v2_emit_machine_function_ref_mut(nc, machine_func, fn_index, function_offset)
 
     let epilogue_offset = (*nc).code.len
+    (*nc).code = emit_load_rbp_disp32_rbx((*nc).code, rbx_save_disp)
     (*nc).code = emit_epilogue_with_preg_mask((*nc).code, preg_mask)
     patch_return_jumps_mut(nc, epilogue_offset)
     patch_label_forwards_mut(nc)
@@ -4442,14 +4455,18 @@ fn compile_ir_function_v2_mut(nc: &! NativeCompiler, func: IrFunction, machine_f
     native_v2_run_machine_regalloc_mut(nc, machine_func)
 
     let preg_mask = nc_used_allocatable_preg_mask((*nc), machine_func.temp_count)
-    let frame_size = x86_align_frame_size_for_calls(native_v2_local_frame_size(machine_func.temp_count, (*nc).current_machine_spill_count), preg_mask)
+    let base_frame_size = native_v2_local_frame_size(machine_func.temp_count, (*nc).current_machine_spill_count)
+    let rbx_save_disp = -(base_frame_size + 8)
+    let frame_size = x86_align_frame_size_for_calls(base_frame_size + 16, preg_mask)
     (*nc).current_frame_size = frame_size
 
     (*nc).code = emit_prologue_with_preg_mask((*nc).code, frame_size, preg_mask)
+    (*nc).code = emit_store_reg_rbp_disp32((*nc).code, rbx_save_disp, 3)
     spill_ir_params_mut(nc, func)
     native_v2_emit_machine_function_mut(nc, machine_func, fn_index, NC_FN_OFFSETS[fn_index as usize])
 
     let epilogue_offset = (*nc).code.len
+    (*nc).code = emit_load_rbp_disp32_rbx((*nc).code, rbx_save_disp)
     (*nc).code = emit_epilogue_with_preg_mask((*nc).code, preg_mask)
     patch_return_jumps_mut(nc, epilogue_offset)
     patch_label_forwards_mut(nc)
