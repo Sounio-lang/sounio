@@ -19,6 +19,11 @@ cat > compiler <<'COMPILER'
 #!/usr/bin/env bash
 [[ "$1" != --version ]] || { echo fixture; exit 0; }
 echo "${2##*/}" >> "$SEEN"
+if [[ ${2##*/} == negative.sio ]]; then
+    echo "error[${DIAG:-E266}] in main" >&2
+    if [[ ${WRITE_ELF:-0} == 1 ]]; then touch "$4"; fi
+    exit "${NEG_RC:-1}"
+fi
 if [[ ${PROGRAM_OUT+x} && ${2##*/} == a.sio ]]; then
     printf '%s\n' "$DECOY"
     cat > "$4" <<'PROGRAM'
@@ -123,4 +128,22 @@ if grep -Fxq 'a.sio compile' tests/madaros_corpus_baseline.txt; then
 fi
 grep -Fxq 'b.sio compile' tests/madaros_corpus_baseline.txt
 grep -Fq "$sha" tests/madaros_corpus_baseline.txt
+# A pinned negative stays in the inventory. Require its exact diagnostic,
+# the ordinary refusal exit and no output artifact.
+cp baseline.before tests/madaros_corpus_baseline.txt
+cat > tests/run-pass/negative.sio <<'NEG'
+//@ compile-fail
+//@ error-pattern-madaros: [E266]
+fn main() {}
+NEG
+digest=$(sha256sum tests/run-pass/negative.sio | cut -d' ' -f1)
+printf '{"negative":"%s"}\n' "$digest" > tests/engine_parity_controls.json
+bash "$gate" > negative.log
+grep -Fxq 'negative.sio' seen
+DIAG=E267 reject 'invalid refusal' bash "$gate"
+NEG_RC=0 reject 'invalid refusal' bash "$gate"
+NEG_RC=139 reject 'invalid refusal' bash "$gate"
+WRITE_ELF=1 reject 'invalid refusal' bash "$gate"
+echo '// changed' >> tests/run-pass/negative.sio
+reject 'invalid refusal' bash "$gate"
 echo MADAROS_CORPUS_SHARD_SELFTEST_OK

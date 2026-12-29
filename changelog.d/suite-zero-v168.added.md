@@ -1,0 +1,1 @@
+The Lorenz v168 portfolio now exposes a second receipt chain derived from all 48 fields. Existing consumers retain the historical anchors. The venlafaxine XR literature comparison gains an opt-in portal scenario with an analytic steady-state check. Its agreement with the four serum bands depends on calibrated clearance. The original dissertation scenario remains available.
