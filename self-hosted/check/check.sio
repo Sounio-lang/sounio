@@ -7631,6 +7631,8 @@ fn checker_collect_runtime_builtins_inplace(c: *mut Checker) with Mut, Panic, Di
     checker_bind_import_unknown_inplace(c, make_name("tanh"))
     checker_bind_import_unknown_inplace(c, make_name("asin"))
     checker_bind_import_unknown_inplace(c, make_name("acos"))
+    checker_bind_import_unknown_inplace(c, make_name("ln"))
+    checker_bind_import_unknown_inplace(c, make_name("atan2"))
     checker_bind_import_unknown_inplace(c, make_name("pow"))
     // Track A extern "C" wrapper intrinsics (docs/audit/MADAROS_EXTERN_C_
     // BUILTIN_PORT_DISPATCH_2026-08-16): the parser rewrites an extern
@@ -11610,7 +11612,7 @@ fn checker_check_stmts_inplace(c: *mut Checker, opt: Option<Box<StmtList> >) -> 
                     checker_report_transfer(c, (*list).head.span, code)
                 }
                 if !is_tail_expr && (*list).head.kind == StmtKind::StmtExpr {
-                    if last_ty.kind == TypeKind::TyEvidenceAttempt || last_ty.kind == TypeKind::TyEvidenceFailure {
+                    if checker_is_strict_linear_type_inplace(c, last_ty) {
                         checker_report_error_at_inplace(c,(*list).head.span,470,0,0,0)
                     }
                     epi42_check_discarded_stmt_expr_inplace(c, (*list).head)
@@ -11819,6 +11821,9 @@ fn checker_check_index_fields(c: *mut Checker, span: Span, base: Option<Box<Expr
         checker_report_mismatch_inplace(c, span, 14, ty_i64(), idx_ty)
     }
     let elem = indexable_elem_type(base_ty)
+    if checker_is_strict_linear_type_inplace(c, elem) {
+        checker_report_error_at_inplace(c, span, 470, 0, 0, 0)
+    }
     if elem.kind == TypeKind::TyError && !is_error_or_unknown(base_ty) {
         checker_report_error_at_inplace(c, span, 13, 0, 0, 0)
     }
@@ -11844,7 +11849,7 @@ fn checker_check_if_fields(c: *mut Checker, span: Span, cond: Option<Box<Expr> >
         Some(_) => {
             let else_ty = checker_check_opt_expr_inplace(c, else_expr)
             if else_ty.kind != TypeKind::TyNever { paths = checker_record_exit((*c).fn_sigs, &(*c).borrows, paths) }
-            if !checker_types_compatible_inplace(c, then_ty, else_ty) {
+            if then_ty.kind != TypeKind::TyNever && else_ty.kind != TypeKind::TyNever && !checker_types_compatible_inplace(c, then_ty, else_ty) {
                 checker_report_mismatch_inplace(c, span, 7, then_ty, else_ty)
             }
             if then_ty.kind == TypeKind::TyNever { else_ty } else { then_ty }
@@ -15007,7 +15012,10 @@ fn checker_check_if_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut
             let else_lit_f = checker_else_arm_float_literal_expr(e.else_expr)
             let then_join_ty = checker_if_arm_float_literal_join_ty(then_ty, then_lit_f, else_ty)
             let else_join_ty = checker_if_arm_float_literal_join_ty(else_ty, else_lit_f, then_ty)
-            var branches_ok = checker_types_compatible_inplace(c, then_join_ty, else_join_ty)
+            // Divergence supplies no value at this join. Keep the identity
+            // comparison strict for every pair of returning arms.
+            var branches_ok = then_ty.kind == TypeKind::TyNever || else_ty.kind == TypeKind::TyNever ||
+                checker_types_compatible_inplace(c, then_join_ty, else_join_ty)
             // Join-site metadata symmetry: checker_types_compatible_inplace delegates
             // to types_compatible, whose TyKnowledge branch (compat.sio, deliberately
             // import-free) only compares inner type + epsilon -- it never inspects
@@ -15243,6 +15251,9 @@ fn checker_check_while_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
     let initial_exit = checker_record_exit((*c).fn_sigs, &(*c).borrows, linear_entry)
     let lv_saved = checker_loop_value_enter_inplace(c, 0, initial_exit)
     let _body_ty = checker_check_opt_block_inplace(c, e.block)
+    if checker_is_strict_linear_type_inplace(c, _body_ty) {
+        checker_report_error_at_inplace(c, e.span, 470, 0, 0, 0)
+    }
     if _body_ty.kind != TypeKind::TyNever {
         (*c).loop_entry = checker_record_back((*c).fn_sigs, &(*c).borrows, (*c).loop_entry)
     } else {
@@ -15278,6 +15289,9 @@ fn checker_check_loop_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with M
     let linear_entry = borrow_loop_entry(&(*c).borrows)
     let lv_saved = checker_loop_value_enter_inplace(c, 1, linear_entry)
     let _body_ty = checker_check_opt_block_inplace(c, e.block)
+    if checker_is_strict_linear_type_inplace(c, _body_ty) {
+        checker_report_error_at_inplace(c, e.span, 470, 0, 0, 0)
+    }
     if _body_ty.kind != TypeKind::TyNever {
         checker_check_loop_edge(c, &linear_entry, e.span, false)
     }
@@ -15348,6 +15362,9 @@ fn checker_check_for_in_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with
     let initial_exit = checker_record_exit((*c).fn_sigs, &(*c).borrows, linear_entry)
     let lv_saved = checker_loop_value_enter_inplace(c, 0, initial_exit)
     let _body_ty = checker_check_opt_block_inplace(c, e.block)
+    if checker_is_strict_linear_type_inplace(c, _body_ty) {
+        checker_report_error_at_inplace(c, e.span, 470, 0, 0, 0)
+    }
     if _body_ty.kind != TypeKind::TyNever {
         (*c).loop_entry = checker_record_back((*c).fn_sigs, &(*c).borrows, (*c).loop_entry)
     } else {
@@ -15419,6 +15436,8 @@ fn checker_check_block_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
 // per-element by-value Checker copy ever occurs. The non-recursive tail logic
 // (count-type-compat check, IntLit-literal check, element-type unification) is faithful to
 // the by-value originals: same diagnostics, spans, and TypeEntry returns.
+// Indexing is a repeatable read. Until arrays track moves per slot,
+// admitting a strict element would allow both duplication and disposal.
 fn checker_check_array_lit_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
     // ---- Repeat form: [elem; count] ----------------------------------------
     // Original (check_array_lit 16638): triggers only when BOTH e.left (elem) and
@@ -15429,6 +15448,9 @@ fn checker_check_array_lit_inplace(c: *mut Checker, e: Expr) -> TypeEntry with M
                 // Route elem and count through the *mut spine (faithful to the two
                 // self.check_expr calls in the original, in the same left-then-right order).
                 let elem_ty = checker_check_expr_inplace(c, *elem_box)
+                if checker_is_strict_linear_type_inplace(c, elem_ty) {
+                    checker_report_error_at_inplace(c, e.span, 470, 0, 0, 0)
+                }
                 let count_ty = checker_check_expr_inplace(c, *count_box)
                 let count_e = *count_box
                 // count must be i64
@@ -15463,6 +15485,9 @@ fn checker_check_array_lit_inplace(c: *mut Checker, e: Expr) -> TypeEntry with M
         match cur {
             Some(list) => {
                 let elem_ty = checker_check_expr_inplace(c, (*list).head)
+                if checker_is_strict_linear_type_inplace(c, elem_ty) {
+                    checker_report_error_at_inplace(c, (*list).head.span, 470, 0, 0, 0)
+                }
                 if !have_first {
                     first_ty = elem_ty
                     have_first = true
@@ -16127,6 +16152,9 @@ fn checker_check_index_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, 
         }
     }
     let elem_ty = indexable_elem_type(base_ty)
+    if checker_is_strict_linear_type_inplace(c, elem_ty) {
+        checker_report_error_at_inplace(c, e.span, 470, 0, 0, 0)
+    }
     if !is_error_or_unknown(base_ty) && elem_ty.kind == TypeKind::TyError {
         // base is a concrete-but-not-indexable type (E13).
         checker_report_error_at_inplace(c, e.span, 13, 0, 0, 0)
@@ -17307,6 +17335,8 @@ fn checker_check_closure_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry wit
     (*c).current_effect_count = 0
 
     let read_start = borrow_read_snapshot(&!(*c).borrows)
+    let prior_uses = (*c).borrows.uses
+    (*c).borrows.uses = None
     let outer_borrow_count = (*c).borrows.count
     type_env_push_scope_mut(&!(*c).env)
     borrow_push_scope_mut(&!(*c).borrows)
@@ -17370,7 +17400,7 @@ fn checker_check_closure_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry wit
 
     // An outer linear binding is captured exactly when checking the closure body
     // transfers it from owned to consumed. Closure parameters start after this range.
-    let observed_owners = borrow_read_dependencies(&(*c).borrows, &read_start)
+    let observed_owners = borrow_finish_closure_reads(&!(*c).borrows, &read_start, prior_uses)
     var capture_linear = false
     var capture_linear_count: i64 = 0
     var capture_i: i64 = 0
@@ -39884,7 +39914,11 @@ fn checker_check_libm_call_inplace(c: *mut Checker, e: Expr, name: Name) with Mu
     while args.ptr != 0 as *mut ExprList {
         let arg = (*args.ptr).head
         let ty = checker_check_expr_inplace(c, arg)
-        if ty.kind != TypeKind::TyF64 {
+        if ty.kind == TypeKind::TyUnknown || ty.kind == TypeKind::TyError {
+            // An unresolved argument (a native builtin such as bits_to_f64
+            // is bound without a result type) is not a type mismatch; an
+            // already-reported error must not be reported twice.
+        } else if ty.kind != TypeKind::TyF64 {
             checker_report_mismatch_inplace(c, arg.span, 9, ty_f64(), ty)
         } else if !binary {
             checker_check_transcendental_arg_unit_inplace(c, arg.span, ty)
@@ -39926,6 +39960,13 @@ fn name_is_native_backend_builtin(n: Name) -> bool with Mut, Panic, Div, Alloc, 
     if name_eq_lit(n, "print_f64") { return true }        // id 15
     if name_eq_lit(n, "exp") { return true }              // id 16
     if name_eq_lit(n, "log") { return true }              // id 17
+    if name_eq_lit(n, "ln") { return true }               // id 17 (alias of log)
+    if name_eq_lit(n, "tan") { return true }              // id 93 (native::math_trans)
+    if name_eq_lit(n, "atan") { return true }             // id 87
+    if name_eq_lit(n, "tanh") { return true }             // id 88
+    if name_eq_lit(n, "asin") { return true }             // id 89
+    if name_eq_lit(n, "acos") { return true }             // id 90
+    if name_eq_lit(n, "atan2") { return true }            // id 91
     if name_eq_lit(n, "sin") { return true }              // id 18
     if name_eq_lit(n, "cos") { return true }              // id 19
     if name_eq_lit(n, "str_char_at") { return true }      // id 20
@@ -40035,6 +40076,12 @@ fn native_backend_builtin_arity_is_valid(n: Name, argc: i64) -> bool with Mut, P
             || name_eq_lit(n, "print_f64")
             || name_eq_lit(n, "exp")
             || name_eq_lit(n, "log")
+            || name_eq_lit(n, "ln")
+            || name_eq_lit(n, "tan")
+            || name_eq_lit(n, "atan")
+            || name_eq_lit(n, "tanh")
+            || name_eq_lit(n, "asin")
+            || name_eq_lit(n, "acos")
             || name_eq_lit(n, "sin")
             || name_eq_lit(n, "cos")
             || name_eq_lit(n, "assert")
@@ -40063,6 +40110,7 @@ fn native_backend_builtin_arity_is_valid(n: Name, argc: i64) -> bool with Mut, P
             || name_eq_lit(n, "acknowledge")
             || name_eq_lit(n, "require_confidence")
             || name_eq_lit(n, "pow")
+            || name_eq_lit(n, "atan2")
             || name_eq_lit(n, "heap_realloc")
             || name_eq_lit(n, "__sounio_seq_push")
             || name_eq_lit(n, "__sounio_seq_push_scalar")
@@ -52901,6 +52949,8 @@ impl Checker {
 
         // Push scope for parameters
         let read_start = borrow_read_snapshot(&!c.borrows)
+        let prior_uses = c.borrows.uses
+        c.borrows.uses = None
         let outer_borrow_count = c.borrows.count
         type_env_push_scope_mut(&!c.env)
         c.borrows = c.borrows.push_scope()
@@ -52966,7 +53016,7 @@ impl Checker {
 
         // An outer linear binding is captured exactly when checking the closure body
         // transfers it from owned to consumed. Closure parameters start after this range.
-        let observed_owners = borrow_read_dependencies(&c.borrows, &read_start)
+        let observed_owners = borrow_finish_closure_reads(&!c.borrows, &read_start, prior_uses)
         var capture_linear = false
         var capture_linear_count: i64 = 0
         var capture_i: i64 = 0

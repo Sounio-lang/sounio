@@ -221,6 +221,33 @@ library struct field does not automatically acquire the builtin `Knowledge`
 gate because its field has the same name. Absence of a diagnostic also does
 not prove that epistemic meaning survived lowering.
 
+### E361: fusion after selection (Madaros)
+
+In the [refusal example](../../tests/compile-fail/adr040_e361_post_selection_unconditioned_fusion.sio),
+`fx` and `fy` share an error source. Choosing `fx` only above a threshold
+can shift the mean error as well as the covariance. Leaving the branch
+does not make `fuse_seq(chosen, fy)` unconditional again.
+The [checker](../../self-hosted/check/check.sio) tracks selection on the
+operands in `epi40_check_fusion_operand_inplace`.
+
+From the repository root with bundled Linux x86-64 Madaros, expect the
+first command to **fail** with `error[E361]` (post-selection unconditioned
+fusion, exit 1). Run the second separately; it should print
+`ADR040_NATIVE_EPISTEMIC_PASS` and exit 0.
+
+```bash
+./bin/souc check tests/compile-fail/adr040_e361_post_selection_unconditioned_fusion.sio
+```
+
+```bash
+./bin/souc run tests/run-pass/adr040_native_selective_anytime_rung3.sio
+```
+
+The [passing controls](../../tests/run-pass/adr040_native_selective_anytime_rung3.sio)
+use independent follow-up measurements or, for a supported threshold model,
+`selective_fuse_polyhedral`. Source labels alone cannot make real measurements
+independent. See the [migration guidance](../RELEASE_POLICY.md#epistemic-refusals).
+
 ## Precision, algebra, unsupported operations, and resources
 
 A refusal can protect against silent corruption. Treat these as operation-specific
@@ -233,7 +260,7 @@ implementation limits until the requested path has evidence.
 | `E249` | Retained V0-A reservation identity, with no live modular parser emitter in the inspected V0-B source. | Inspect the emitted diagnostic and specific operation/profile. Do not infer that all wide types are unavailable. |
 | `E250` | A called `extern "C"` function lacks implementation on the selected native path. | Distinguish declaration from call. Use only an implemented call or report missing backend integration. |
 | `E251`, `E252` | Refused algebra-dependent variance shortcut or unjustified reassociation strategy. | Preserve variance, multiplication law, order, and parenthesization. Review the model/implementation contract. |
-| Modular `E221` | A math function is bound for checking but lacks native emission. | Inspect the backend and an existing driver; frontend acceptance is not execution. |
+| Modular `E221` | Historical: tan, atan, tanh, asin, acos were bound but lacked native emission. They are emitted now (`native::math_trans`) and the check is gone. | A math name bound for checking but not emitted would now compile to an illegal instruction; add the emitter before binding. |
 | Seed/codegen `E217`–`E223` | Body-span, return/pass-layout, unresolved-call, entrypoint, or capacity failures in published identities. | Check syntax/declarations and the deciding backend. Internal invariants need a reproducer and compiler repair. |
 | `E224`–`E229`, `E258`, explicit overflow | Import/readability, source/token/name capacity, or truncation refusal on the emitting route. | Verify the real dependency and path. Arbitrarily shortening literals or identities changes the program. |
 
@@ -515,7 +542,7 @@ page is not a fresh execution receipt.
 | E300 | type-checker | error | integer constant is out of range for the annotated type: a compile-time-known constant bound to `i8`/`u8`/`i32`/`u32` must fit (SIO-207). `let c: i32 = 2147483648` used to compile and store 2^31 in an `i32`; an `i64` constant expression that overflows (`9223372036854775807 + 1`, `MIN * 2`) is refused with the same code (ADR-031 R1); signed runtime overflow of `+`/`-`/`*`/negation traps instead of wrapping, with `wrapping_add`/`wrapping_sub`/`wrapping_mul` as the explicit wrap | — |
 | E301 | type-checker/units | error | unit registry capacity exceeded; refusing to discard a unit dimension | The 128 slots include builtins, named units, and derived dimensions. Reuse existing units or reduce distinct declarations/dimensions; exhaustion never makes a value dimensionless (#3548). |
 | E302 | type-checker/control | error | `break` with a value is only allowed inside `loop` | Inside `while` or `for` a `break` carries no value: only `loop` is an expression whose value its breaks supply. Use `loop { .. }`, or assign a `var` declared before the loop and `break` bare. The value used to be lowered and dropped. |
-| E303 | native-lowering/epistemic | error | GUM channel capacity exceeded: first-order lowering supports at most 64 channels per function | Includes synthetic residual channels in a compilation using Knowledge or uncertainty operations. Pure numeric bookkeeping alone does not trigger this refusal (#3545). |
+| E303 | native-lowering/epistemic | error | GUM channel capacity exceeded: first-order lowering supports at most 64 channels per function | Also: second-order lowering keeps a Hessian for at most 128 locals per function; a local past that is refused instead of reading back as a structural zero from `hessian_of`. Also: the pure-helper transfer table and the f64-global table hold 512 entries each; a program past that is refused (they used to hold 64 and silently dropped the rest). Includes synthetic residual channels in a compilation using Knowledge or uncertainty operations. Pure numeric bookkeeping alone does not trigger this refusal (#3545). |
 | E304 | native-lowering/epistemic | error | GUM correlation channel capacity exceeded: correlate() supports only channels 0 through 63 | Applies to both literal and runtime correlation coefficients; refusing preserves covariance instead of silently assuming independence (#3545). |
 | E305 | type-checker/epistemic | error | the consistency policy of meet must be a positive numeric literal | An `E_n` limit is a declared modelling choice (ADR-016, decision 3.3), not a value computed at run time. Write `meet(a, b, consistency: 2.0)`. |
 | E306 | type-checker/epistemic | error | retract needs `because:` with a non-empty string literal | Leaving a contest is explicit and its reason is recorded (ADR-016, decision 4.3): `retract(c, x, because: "...")`. |
@@ -634,6 +661,14 @@ page is not a fresh execution receipt.
 | E445 | type-checker/epistemic-silicon | error | hardware exactness requires a verified voter and two replicas matching an independent reference | Use `silicon_claim_exact` with distinct replicas, a separate reference, and inline conditioning on the same vote. |
 | E450 | type-checker/precision | error | invalid robust precision contract, lineage or correlation domain | Check distinct source bindings, quadratic axes, field number, budgets and the positive semidefinite correlation interval. |
 | E451 | type-checker/precision | error | no feasible robust precision plan | Check the floors and output ceilings of the requested contract. |
+| E464 | type-checker/evidence | error | invalid finite evidence inputs, domain or premise | Supply positional literals to `finite_evidence` and check the chosen relation's arity, domain and premise. |
+| E465 | type-checker/evidence | error | evidence operations require Epistemic | Declare the `Epistemic` effect on the enclosing function. |
+| E466 | type-checker/evidence | error | invalid evidence family, study, metric or projection | Keep the original family and study, use the matching metric and payload accessor, and obtain evidence through its constructor instead of a cast. |
+| E467 | type-checker/evidence | error | checked evidence requires Panic | Declare `Panic` for `checked_evidence` or handle the attempt from `try_evidence`. |
+| E468 | type-checker/evidence | error | invalid checked evidence shape or input type | Check the study and family literals and pass the relation's required number of positional `i64` inputs. |
+| E470 | type-checker/evidence | error | an evidence attempt must be consumed exactly once | Route the attempt to one consumer on every reachable path. |
+| E471 | type-checker/evidence | error | invalid evidence transition or handler signature | Match handlers to the attempt's study and family and keep domain and premise failures distinct. |
+| E473 | type-checker/evidence | error | invalid worker input, result, join or recovery signature | Pair each attempt with its worker in order, match join parameters to worker results and check recovery return types. |
 | E475 | type-checker/evidence | error | invalid test martingale: require Epistemic, null in 1..999 and three stakes in 0..1000 | Use immutable literal inputs with the Epistemic effect. |
 | E476 | type-checker/evidence | error | invalid filtration transition, escaped handle or unconsumed prefix | Match a reveal with its prefix and stake, use only available observations and close every live prefix. |
 | E-STRUCT-PATTERN | type-checker/pattern (lean_single) | error | Unsupported struct pattern or unknown field. Use `field`, `field: name`, `field: _`, or `..`. | — |
