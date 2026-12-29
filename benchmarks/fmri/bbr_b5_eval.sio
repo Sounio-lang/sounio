@@ -1,0 +1,145 @@
+// L11/B5 driver: parse a FreeSurfer surface, compute normals, estimate
+// the BBR alignment against a fixture mean-EPI volume, dump everything
+// for the C++23 twin (tests/stdlib/fmri/twins/b5_bbr_twin.cpp).
+//
+// usage: bbr_b5_eval <surface.fs> <series.f64> <normals_out.f64>
+//                    <params_out.f64> <meta_out.f64>
+//
+// Series layout: nx ny nz dx dy dz, ground-truth params (6, read past),
+// then the volume. Delta 1 mm, sign +1, matching the twin. Meta dump:
+// cost_initial, cost_final, used_vertices, iterations.
+
+use collections::numeric_buffer::{
+    NumericBuffer, numeric_buffer_new, numeric_buffer_resize, numeric_buffer_len,
+    numeric_buffer_at, numeric_buffer_set, numeric_buffer_close
+}
+use collections::integer_buffer::{
+    integer_buffer_new, integer_buffer_close
+}
+use fmri::nifti::{
+    nifti_volume_new, nifti_volume_set_spacing, nifti_volume_status,
+    nifti_volume_set, nifti_volume_close
+}
+use fmri::surface_geom::{fs_surface_parse, surface_vertex_normals, SGEO_OK}
+use fmri::bbr::{bbr_estimate, BBR_OK}
+
+fn raw_byte(src: string, idx: i64) -> i64 {
+    if idx < 0 { return 0 }
+    let v = src[idx as usize] as i64
+    if v < 0 { v + 256 } else { v }
+}
+
+fn read_doubles(path: string, out: &!NumericBuffer) -> i64 with IO, Alloc, Mut, Panic, Div {
+    let size = file_size(path)
+    if size <= 0 || size % 8 != 0 { return 0 - 1 }
+    let raw = read_file(path)
+    let n = size / 8
+    if numeric_buffer_resize(out, n) != 0 { return 0 - 2 }
+    var i: i64 = 0
+    while i < n {
+        var bits: i64 = 0
+        var b: i64 = 0
+        while b < 8 {
+            bits = bits | (raw_byte(raw, i * 8 + b) << (b * 8))
+            b = b + 1
+        }
+        if numeric_buffer_set(out, i, bits_to_f64(bits)) != 0 { return 0 - 2 }
+        i = i + 1
+    }
+    n
+}
+
+fn write_doubles(path: string, data: &NumericBuffer, cap_ok: bool) -> i64 with IO, Mut, Panic {
+    let n = numeric_buffer_len(data)
+    if n * 8 > 8388608 { return 0 - 3 }
+    if !cap_ok { return 0 - 3 }
+    var buf: [i8; 8388608] = [0; 8388608]
+    var i: i64 = 0
+    while i < n {
+        let bits = f64_to_bits(numeric_buffer_at(data, i))
+        var b: i64 = 0
+        while b < 8 {
+            buf[i * 8 + b] = ((bits >> (b * 8)) & 255) as i8
+            b = b + 1
+        }
+        i = i + 1
+    }
+    if write_file(path, buf, n * 8) < 0 { return 0 - 4 }
+    0
+}
+
+fn main() -> i32 with IO, Alloc, Mut, Panic, Div {
+    if arg_count() != 5 {
+        println("usage: bbr_b5_eval <surface.fs> <series.f64> <normals_out.f64> <params_out.f64> <meta_out.f64>")
+        return 64
+    }
+    var coords = numeric_buffer_new(0, 268435456)
+    var normals = numeric_buffer_new(0, 268435456)
+    var all = numeric_buffer_new(0, 268435456)
+    var params = numeric_buffer_new(0, 268435456)
+    var p_init = numeric_buffer_new(0, 268435456)
+    var meta = numeric_buffer_new(0, 268435456)
+    var faces = integer_buffer_new(0, 268435456)
+    var rc: i64 = 0
+    let surf_path = get_arg(0)
+    let surf_size: i64 = file_size(surf_path)
+    let info = fs_surface_parse(read_file(surf_path), surf_size, &!coords, &!faces)
+    if info.status != SGEO_OK {
+        rc = 2
+    } else if surface_vertex_normals(&coords, &faces, info.n_vertices, info.n_faces, &!normals) != SGEO_OK {
+        rc = 3
+    } else if write_doubles(get_arg(2), &normals, true) != 0 {
+        rc = 4
+    } else {
+        let n_all = read_doubles(get_arg(1), &!all)
+        if n_all < 12 {
+            rc = 5
+        } else {
+            let nx = numeric_buffer_at(&all, 0) as i64
+            let ny = numeric_buffer_at(&all, 1) as i64
+            let nz = numeric_buffer_at(&all, 2) as i64
+            let dx = numeric_buffer_at(&all, 3)
+            let dy = numeric_buffer_at(&all, 4)
+            let dz = numeric_buffer_at(&all, 5)
+            if nx <= 0 || ny <= 0 || nz <= 0 || n_all != 12 + nx * ny * nz {
+                rc = 6
+            } else {
+                var vol = nifti_volume_new(nx, ny, nz, 1, 268435456)
+                if nifti_volume_status(&vol) != 0 {
+                    rc = 7
+                } else {
+                    nifti_volume_set_spacing(&!vol, dx, dy, dz, 1.0)
+                    var i: i64 = 0
+                    while i < nx * ny * nz {
+                        let _u = nifti_volume_set(&!vol, i, numeric_buffer_at(&all, 12 + i))
+                        i = i + 1
+                    }
+                    let est = bbr_estimate(&vol, &coords, &normals, info.n_vertices, 1.0, 1.0, &p_init, &!params, 40)
+                    if est.status != BBR_OK {
+                        print("B5_EVAL_ERR estimate=")
+                        println(est.status)
+                        rc = 8
+                    } else if numeric_buffer_resize(&!meta, 4) != 0 {
+                        rc = 9
+                    } else {
+                        let _a = numeric_buffer_set(&!meta, 0, est.cost_initial)
+                        let _b = numeric_buffer_set(&!meta, 1, est.cost_final)
+                        let _c = numeric_buffer_set(&!meta, 2, est.used_vertices as f64)
+                        let _d = numeric_buffer_set(&!meta, 3, est.iterations as f64)
+                        if write_doubles(get_arg(3), &params, true) != 0 { rc = 10 }
+                        if rc == 0 && write_doubles(get_arg(4), &meta, true) != 0 { rc = 11 }
+                    }
+                }
+                nifti_volume_close(vol)
+            }
+        }
+    }
+    numeric_buffer_close(coords)
+    numeric_buffer_close(normals)
+    numeric_buffer_close(all)
+    numeric_buffer_close(params)
+    numeric_buffer_close(p_init)
+    numeric_buffer_close(meta)
+    integer_buffer_close(faces)
+    rc as i32
+}

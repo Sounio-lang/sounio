@@ -319,7 +319,7 @@ int compare(const std::vector<double>& want, const std::vector<double>& got, dou
         return 1;
     }
     for (std::size_t i = 0; i < want.size(); ++i) {
-        if (std::fabs(got[i] - want[i]) > tol + tol * std::fabs(want[i])) {
+        if (!std::isfinite(got[i]) || std::fabs(got[i] - want[i]) > tol + tol * std::fabs(want[i])) {
             std::fprintf(stderr, "MISMATCH %s[%zu] got=%.17g want=%.17g\n", what, i, got[i], want[i]);
             return 1;
         }
