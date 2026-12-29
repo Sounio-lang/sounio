@@ -717,9 +717,12 @@ it fixes anything. Line numbers are as measured at `3868c1805`.
   `var_local_f64`, `var_local_f32`, `var_local_i32`, `var_local_compound_i32`,
   `var_local_compound_f64` and `var_local_inferred` goldens, with the `var_local`
   i64 golden unchanged. Each fails on the compiler before the fix.
-- **`bool` `var` — refused.** A predicate slot has no storage rule: `GpuAddImm`
-  has no `mov.pred` form for a slot move, so a bool local fails closed rather
-  than landing in an integer register. Pin: `var_local_bool` in the same gate.
+- **`bool` `var` — CLOSED (2026-12-29).** A predicate slot: the literal
+  materialises with `mov.pred %pN, 1|0`, the slot moves with `mov.pred`, and a
+  bool cast goes through `selp` between materialised 1 and 0 because `cvt` has
+  no predicate form. A bool stored to global memory is widened to a word first
+  (`st.global.pred` does not exist). Pins: `bool_lit`, `var_local_bool` and
+  `bool_to_int` in the same gate; all three refused before this.
 - **Target divergence.** The dispatch line announces `target=cuda-sm80`
   while the emitted PTX carries `.target sm_50`. Relevant on its own to any
   parity claim that compares a GPU artifact against a CPU reference.
@@ -763,8 +766,7 @@ it fixes anything. Line numbers are as measured at `3868c1805`.
   closed with a diagnostic code (`no_extent`, `extent_not_first`,
   `arity_over_cap`, `no_output_slice`, `unsupported_param_type`,
   `multiple_extents`). Gate: `tests/gpu/param_plan/gate_param_plan.sh`. The
-  `bool` slot above is still open, and so is the CPU lowering of
-  `perform GPU.launch`.
+  CPU lowering of `perform GPU.launch` is still open.
 
 ### KL-17 — #2773: same-named items in different modules
 

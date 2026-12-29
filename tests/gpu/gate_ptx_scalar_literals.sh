@@ -118,7 +118,8 @@ lowered f32_lit          'mov\.f32 %f[0-9]+, 0f3DCCCCCD;' "mul\\.rn\\.f64|st\\.g
 # tid + -5 : integer negation from its own zero, never from %rd0
 lowered int_lit_neg      'sub\.s64 %rd[0-9]+, %rd[0-9]+, %rd[0-9]+;' "sub\\.[su]64 %rd[0-9]+, %rd0,"
 
-refused bool_lit          'refus(ed|ing to emit PTX)'
+# A bool literal materialises as a predicate (`mov.pred`), never as an integer 0.
+lowered bool_lit          'mov\.pred %p[0-9]+, 1;' 'mov\.u64 %rd[0-9]+, 0;'
 refused int_lit_float_ctx 'E004|cannot be combined'
 
 # Constructs the emitter used to drop without a word (follow-up to P0.8.1).
@@ -143,8 +144,10 @@ lowered var_local_compound_f64 'mul\.rn\.f64 %fd[0-9]+, %fd[0-9]+, %fd[0-9]+;' '
 # An omitted annotation takes the initializer's type: 0.5 must not truncate to an
 # integer slot (it used to become cvt.rzi.u64.f64 and store 0).
 lowered var_local_inferred 'st\.global\.f64 \[%rd[0-9]+\], %fd[0-9]+;' 'cvt\.rzi\.u64\.f64'
-# A bool `var` has no predicate slot yet: refused (pre-existing), never silently wrong.
-refused var_local_bool     'GpuAddImm \(float/i32/bool register class\)'
+# A bool `var` is a predicate slot: literal, load, store and branch all stay in %p.
+lowered var_local_bool     'mov\.pred %p[0-9]+, 1;' 'mov\.pred %p[0-9]+, %rd'
+# `cvt` has no predicate form, so a bool cast goes through selp between 1 and 0.
+lowered bool_to_int        'selp\.b64 %rd[0-9]+, %rd[0-9]+, %rd[0-9]+, %p[0-9]+;' 'cvt\.[a-z0-9]+\.pred'
 # A call to a user fn vanished; the store wrote an unwritten register.
 refused unknown_call       'GPU codegen refused: a call .* \(call `scale`\)'
 # Not an intrinsic axis: refused as an unknown call, never read as %tid.x.

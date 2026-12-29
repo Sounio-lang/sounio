@@ -17,9 +17,10 @@ Three more shapes in the same family are fixed with it:
 - An omitted annotation takes the initializer's type: `var acc = 0.5` used to
   reach the slot as `void`, fall back to the slot's pointer type, and store 0.
 
-`i64`, `f64`, `f32` and `i32` locals lower. A `bool` local still refuses
-(`GpuAddImm` has no `mov.pred` slot move) and is pinned as a refusal rather than
-left to land in an integer register. Pinned by six new cases in
+`i64`, `f64`, `f32`, `i32` and `bool` locals lower. A `bool` is a predicate
+slot: the literal materialises with `mov.pred`, a bool cast goes through `selp`
+because `cvt` has no predicate form, and a bool stored to global memory is
+widened to a word first. Pinned by nine new cases in
 `tests/gpu/gate_ptx_scalar_literals.sh`, each failing on the previous compiler.
-KL-22 records the remaining `bool` hole. No device run: the evidence is
-structural PTX, with no `ptxas` on the recording host.
+No device run: the evidence is structural PTX, with no `ptxas` on the recording
+host.

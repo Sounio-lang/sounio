@@ -1718,6 +1718,61 @@ fn hlir_gpu_coerce_reg(kernel: GpuKernelIr, reg: i64, from_ty: GpuType, to_ty: G
     var k = kernel
     if reg < 0 { return (k, reg) }
     if hlir_gpu_store_class(from_ty) == hlir_gpu_store_class(to_ty) { return (k, reg) }
+    // A predicate is not an integer register, so `cvt` does not apply: an integer
+    // becomes a predicate through `setp.ne` against zero, and a predicate becomes an
+    // integer through `selp` between materialised 1 and 0.
+    if to_ty == GpuType::GpuBool {
+        let z = HLIR_GPU_TEMP_REG
+        HLIR_GPU_TEMP_REG = HLIR_GPU_TEMP_REG + 1
+        var zop = gpu_op_new()
+        zop.opcode = GpuOpcode::GpuAddImm
+        zop.dst_reg = z
+        zop.lhs_reg = 0 - 1
+        zop.rhs_imm = 0
+        zop.ty = from_ty
+        k = gpu_kernel_append_op(k, zop)
+        let p = HLIR_GPU_TEMP_REG
+        HLIR_GPU_TEMP_REG = HLIR_GPU_TEMP_REG + 1
+        var sp = gpu_op_new()
+        sp.opcode = GpuOpcode::GpuSetpNe
+        sp.dst_reg = p
+        sp.lhs_reg = reg
+        sp.rhs_reg = z
+        sp.ty = from_ty
+        k = gpu_kernel_append_op(k, sp)
+        return (k, p)
+    }
+    if from_ty == GpuType::GpuBool {
+        let one = HLIR_GPU_TEMP_REG
+        HLIR_GPU_TEMP_REG = HLIR_GPU_TEMP_REG + 1
+        var oop = gpu_op_new()
+        oop.opcode = GpuOpcode::GpuAddImm
+        oop.dst_reg = one
+        oop.lhs_reg = 0 - 1
+        oop.rhs_imm = 1
+        oop.ty = to_ty
+        k = gpu_kernel_append_op(k, oop)
+        let zero = HLIR_GPU_TEMP_REG
+        HLIR_GPU_TEMP_REG = HLIR_GPU_TEMP_REG + 1
+        var zop2 = gpu_op_new()
+        zop2.opcode = GpuOpcode::GpuAddImm
+        zop2.dst_reg = zero
+        zop2.lhs_reg = 0 - 1
+        zop2.rhs_imm = 0
+        zop2.ty = to_ty
+        k = gpu_kernel_append_op(k, zop2)
+        let d = HLIR_GPU_TEMP_REG
+        HLIR_GPU_TEMP_REG = HLIR_GPU_TEMP_REG + 1
+        var sl = gpu_op_new()
+        sl.opcode = GpuOpcode::GpuSelp
+        sl.dst_reg = d
+        sl.lhs_reg = one
+        sl.rhs_reg = zero
+        sl.src_reg = reg
+        sl.ty = to_ty
+        k = gpu_kernel_append_op(k, sl)
+        return (k, d)
+    }
     let tmp = HLIR_GPU_TEMP_REG
     HLIR_GPU_TEMP_REG = HLIR_GPU_TEMP_REG + 1
     var cv = gpu_op_new()
@@ -1816,6 +1871,11 @@ fn gpu_kernel_append_op(kernel: GpuKernelIr, op: GpuOp) -> GpuKernelIr with Mut,
             k = gpu_kernel_bump_reg(k, op.dst_reg, op.ty)
         } else if op.opcode == GpuOpcode::GpuBra {
             k = gpu_kernel_bump_reg(k, op.pred_reg, GpuType::GpuBool)
+        } else if op.opcode == GpuOpcode::GpuSelp {
+            k = gpu_kernel_bump_reg(k, op.dst_reg, op.ty)
+            k = gpu_kernel_bump_reg(k, op.lhs_reg, op.ty)
+            k = gpu_kernel_bump_reg(k, op.rhs_reg, op.ty)
+            k = gpu_kernel_bump_reg(k, op.src_reg, GpuType::GpuBool)
         } else {
             k = gpu_kernel_bump_reg(k, op.dst_reg, op.ty)
             k = gpu_kernel_bump_reg(k, op.src_reg, op.ty)
@@ -2025,20 +2085,9 @@ fn hlir_instr_to_gpu_ops(kernel: GpuKernelIr, instr: HlirInstr) -> GpuKernelIr w
             // the slot's class instead of being moved across register files.
             let slot_ty = hlir_gpu_tag_to_type(HLIR_GPU_ALLOCA_SLOTS[instr.store_ptr as usize])
             let val_ty = if instr.ty.kind == HlirTypeKind::HlirTypeVoid { slot_ty } else { hlir_type_kind_to_gpu(instr.ty.kind) }
-            var src = instr.store_value
-            if hlir_gpu_store_class(val_ty) != hlir_gpu_store_class(slot_ty) {
-                let tmp = HLIR_GPU_TEMP_REG
-                HLIR_GPU_TEMP_REG = HLIR_GPU_TEMP_REG + 1
-                var cv = gpu_op_new()
-                cv.opcode = GpuOpcode::GpuCvt
-                cv.dst_reg = tmp
-                cv.src_reg = instr.store_value
-                cv.dst_ty = slot_ty
-                cv.src_ty = val_ty
-                cv.ty = slot_ty
-                k = gpu_kernel_append_op(k, cv)
-                src = tmp
-            }
+            let cc = hlir_gpu_coerce_reg(k, instr.store_value, val_ty, slot_ty)
+            k = cc.0
+            let src = cc.1
             var mv = gpu_op_new()
             mv.opcode = GpuOpcode::GpuAddImm
             mv.dst_reg = instr.store_ptr
@@ -2047,11 +2096,19 @@ fn hlir_instr_to_gpu_ops(kernel: GpuKernelIr, instr: HlirInstr) -> GpuKernelIr w
             mv.ty = slot_ty
             k = gpu_kernel_append_op(k, mv)
         } else {
-            let st_ty = if instr.ty.kind == HlirTypeKind::HlirTypeVoid { GpuType::GpuI64 } else { hlir_type_kind_to_gpu(instr.ty.kind) }
+            var st_ty = if instr.ty.kind == HlirTypeKind::HlirTypeVoid { GpuType::GpuI64 } else { hlir_type_kind_to_gpu(instr.ty.kind) }
+            var gsrc = instr.store_value
+            if st_ty == GpuType::GpuBool {
+                // PTX has no `st.global.pred`: widen the predicate to a word first.
+                let gc = hlir_gpu_coerce_reg(k, instr.store_value, GpuType::GpuBool, GpuType::GpuU64)
+                k = gc.0
+                gsrc = gc.1
+                st_ty = GpuType::GpuU64
+            }
             var op = gpu_op_new()
             op.opcode = GpuOpcode::GpuStoreGlobal
             op.addr_reg = instr.store_ptr
-            op.src_reg = instr.store_value
+            op.src_reg = gsrc
             op.ty = st_ty
             op.memory_space = GpuMemorySpace::GpuMemGlobal
             k = gpu_kernel_append_op(k, op)
@@ -2098,7 +2155,9 @@ fn hlir_instr_to_gpu_ops(kernel: GpuKernelIr, instr: HlirInstr) -> GpuKernelIr w
         if op.ty == GpuType::GpuF64 || op.ty == GpuType::GpuF32 {
             op.rhs_imm = hlir_gpu_float_const_bits(instr.constant, op.ty)
         } else if op.ty == GpuType::GpuBool || ck == HlirConstKind::HlirConstBool {
-            hlir_gpu_refuse(HLIR_GPU_REFUSE_BOOL_CONST)
+            // A predicate materialises from its own bit; `mov.pred` is the only form.
+            op.ty = GpuType::GpuBool
+            op.rhs_imm = if instr.constant.bool_val { 1 } else { 0 }
         } else if ck == HlirConstKind::HlirConstFloat {
             hlir_gpu_refuse(HLIR_GPU_REFUSE_FLOAT_LIT_INT_SLOT)
         } else if ck == HlirConstKind::HlirConstInt {
@@ -2121,15 +2180,30 @@ fn hlir_instr_to_gpu_ops(kernel: GpuKernelIr, instr: HlirInstr) -> GpuKernelIr w
         op.ty = hlir_type_kind_to_gpu(instr.ty.kind)
         k = gpu_kernel_append_op(k, op)
     } else if op_kind == HLIR_OP_CAST {
-        // Type conversion
-        var op = gpu_op_new()
-        op.opcode = GpuOpcode::GpuCvt
-        op.dst_reg = instr.result
-        op.src_reg = instr.cast_value
-        op.dst_ty = hlir_type_kind_to_gpu(instr.cast_target.kind)
-        op.src_ty = hlir_type_kind_to_gpu(instr.cast_source.kind)
-        op.ty = hlir_type_kind_to_gpu(instr.cast_target.kind)
-        k = gpu_kernel_append_op(k, op)
+        let dty = hlir_type_kind_to_gpu(instr.cast_target.kind)
+        let sty = hlir_type_kind_to_gpu(instr.cast_source.kind)
+        if dty == GpuType::GpuBool || sty == GpuType::GpuBool {
+            // `cvt` has no predicate form: go through setp/selp, then move the result
+            // into the instruction's own register.
+            let cc = hlir_gpu_coerce_reg(k, instr.cast_value, sty, dty)
+            k = cc.0
+            var mv = gpu_op_new()
+            mv.opcode = GpuOpcode::GpuAddImm
+            mv.dst_reg = instr.result
+            mv.lhs_reg = cc.1
+            mv.rhs_imm = 0
+            mv.ty = dty
+            k = gpu_kernel_append_op(k, mv)
+        } else {
+            var op = gpu_op_new()
+            op.opcode = GpuOpcode::GpuCvt
+            op.dst_reg = instr.result
+            op.src_reg = instr.cast_value
+            op.dst_ty = dty
+            op.src_ty = sty
+            op.ty = dty
+            k = gpu_kernel_append_op(k, op)
+        }
     } else if op_kind == HLIR_OP_ALLOCA {
         // The slot's register class comes from the ALLOCATED type. instr.ty is the
         // pointer type of the slot itself (hlir_type_ptr(-1)), so reading it tagged
