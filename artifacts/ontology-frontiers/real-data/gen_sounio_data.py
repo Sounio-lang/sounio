@@ -322,7 +322,7 @@ def main(argv=None):
         f.write(f"pub var m_conf: [i64; {M}] = [0; {M}]  // per-10000\n")
         f.write(f"pub var m_keep: [bool; {M}] = [true; {M}]\n\n")
 
-        f.write("pub fn init_data() {\n")
+        f.write("pub fn init_data() with Mut {\n")
         # Madaros silently drops statements beyond the 682nd in one
         # function body (verified 2026-08-02, see REAL_RESULTS.md), so the
         # assignments are emitted in chunks of 500 statements per helper.
@@ -363,7 +363,7 @@ def main(argv=None):
             f.write(f"    init_chunk_{ci}()\n")
         f.write("}\n\n")
         for ci, chunk in enumerate(chunks):
-            f.write(f"pub fn init_chunk_{ci}() {{\n")
+            f.write(f"pub fn init_chunk_{ci}() with Mut {{\n")
             for stmt in chunk:
                 f.write(f"    {stmt}\n")
             f.write("}\n\n")
