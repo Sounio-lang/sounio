@@ -8,6 +8,7 @@ use ir::ir::*
 use ir::knight_ir::{KnightRuntimeIds, ir_ensure_knight_runtime}
 use check::noise_sets::{knight_release_has}
 use ir::numeric_payload::{ir_wide_compile_pool_reset, ir_wide_compile_pool_intern_low}
+use check::evidence_rules::*
 use check::specializer::{spec_dce_filter_with_global_marks, spec_dce_global_marks_ready, spec_item_module_lookup, spec_item_module_populated, spec_item_module_overflowed}
 use io::trace::*
 use io::env::{read_env}
@@ -10463,6 +10464,96 @@ fn lowerer_emit_mut(lo: &! Lowerer, instr: IrInstr) with Mut, Panic, Div, IO {
     }
 }
 
+// Emit only the selected model. Bounds precede arithmetic and every
+// denominator is checked before division. No witness escapes a failed guard.
+fn model_guard(lo: &! Lowerer, condition: i64, failed: i64) with Mut, Panic, Div, IO {
+    lowerer_emit_mut(lo,ir_branch_false(condition,failed))
+}
+
+fn model_magnitude(lo: &! Lowerer, x: i64, neg: i64, zero: i64) -> i64 with Mut, Panic, Div, IO {
+    let out = lowerer_fresh_reg_mut(lo)
+    let done = lowerer_fresh_label_mut(lo)
+    lowerer_emit_mut(lo,ir_copy(out,x))
+    lowerer_emit_mut(lo,ir_branch_false(neg,done))
+    let magnitude = worker_binary(lo,zero,BinaryOp::OpSub,x)
+    lowerer_emit_mut(lo,ir_copy(out,magnitude))
+    lowerer_emit_mut(lo,ir_label(done))
+    out
+}
+
+// Inputs pass domain checks. Each guarded operation preserves [-MAX,MAX],
+// so negation and division by a positive magnitude are always defined.
+fn model_check_step(lo: &! Lowerer, op: BinaryOp, x: i64, y: i64, zero: i64, outside: i64) with Mut, Panic, Div, IO {
+    if op != BinaryOp::OpMul && op != BinaryOp::OpAdd && op != BinaryOp::OpSub { return }
+    let done = lowerer_fresh_label_mut(lo)
+    let nx = worker_binary(lo,x,BinaryOp::OpLt,zero)
+    let ny = worker_binary(lo,y,BinaryOp::OpLt,zero)
+    if op == BinaryOp::OpMul {
+        let nonzero = worker_binary(lo,y,BinaryOp::OpNe,zero)
+        lowerer_emit_mut(lo,ir_branch_false(nonzero,done))
+    } else {
+        let grows = if op == BinaryOp::OpAdd { BinaryOp::OpEq } else { BinaryOp::OpNe }
+        let check = worker_binary(lo,nx,grows,ny)
+        lowerer_emit_mut(lo,ir_branch_false(check,done))
+    }
+    let ax = model_magnitude(lo,x,nx,zero)
+    let ay = model_magnitude(lo,y,ny,zero)
+    let top = lowerer_emit_i64_const_mut(lo,9223372036854775807)
+    let bound_op = if op == BinaryOp::OpMul { BinaryOp::OpDiv } else { BinaryOp::OpSub }
+    let bound = worker_binary(lo,top,bound_op,ay)
+    let within_bound = worker_binary(lo,ax,BinaryOp::OpLe,bound)
+    model_guard(lo,within_bound,outside)
+    lowerer_emit_mut(lo,ir_label(done))
+}
+fn model_result_reg(lo: &! Lowerer, shape: EvidenceShape, failed: i64, outside: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
+    var rule = shape.rule
+    let zero = lowerer_emit_i64_const_mut(lo,0)
+    var pad = shape.width
+    while pad < 4 {
+        rule.base[pad as usize] = zero
+        pad = pad+1
+    }
+    rule.base[4] = zero
+    rule.base[5] = lowerer_emit_i64_const_mut(lo,1)
+    rule.base[6] = lowerer_emit_i64_const_mut(lo,2)
+    rule.base[7] = lowerer_emit_i64_const_mut(lo,4)
+    rule.base[8] = lowerer_emit_i64_const_mut(lo,1000)
+    rule.base[9] = lowerer_emit_i64_const_mut(lo,shape.limit)
+    var cursor = rule.steps
+    while true {
+        match cursor {
+            Some(node) => {
+                let step = *node
+                cursor = step.next
+                if step.literal >= 0 {
+                    let literal = lowerer_emit_i64_const_mut(lo,step.literal)
+                    evidence_write(&!rule,step.dest,literal)
+                    continue
+                }
+                let x = evidence_word(&rule,step.left)
+                let y = evidence_word(&rule,step.right)
+                model_check_step(lo,step.op,x,y,zero,outside)
+                if step.op == BinaryOp::OpDiv || step.op == BinaryOp::OpRem {
+                    let nonzero = worker_binary(lo,y,BinaryOp::OpNe,zero)
+                    model_guard(lo,nonzero,failed)
+                }
+                let z = worker_binary(lo,x,step.op,y)
+                if step.op == BinaryOp::OpBitAnd || step.op == BinaryOp::OpBitXor {
+                    // AND and XOR can synthesize INT64_MIN. OR could
+                    // only do so if an operand were already INT64_MIN.
+                    let bottom = lowerer_emit_i64_const_mut(lo,0-9223372036854775807)
+                    let fits = worker_binary(lo,z,BinaryOp::OpGe,bottom)
+                    model_guard(lo,fits,outside)
+                }
+                if step.premise { model_guard(lo,z,if step.domain { outside } else { failed }) }
+                evidence_write(&!rule,step.dest,z)
+            }
+            None => break
+        }
+    }
+    evidence_word(&rule,shape.result)
+}
+
 // SIO-3020: const/unit emission for callers that already hold &!Lowerer.
 fn lowerer_emit_i64_const_mut(lo: &! Lowerer, value: i64) -> i64 with Mut, Panic, Div, IO {
     let reg = lowerer_fresh_reg_mut(lo)
@@ -13958,21 +14049,48 @@ fn lower_opt_type_is_tuple_of_all_f64(opt: &Option<Box<TypeExpr>>) -> bool with 
 // whereas indexing its row produces a scalar f64. References do not add rank.
 // Native Linux worker transport. Only integer words cross the process boundary.
 // Registers holding addresses below point to stack spills, never GC handles.
-var LOWER_LINUX_WORKERS: bool = false
-pub fn lower_swap_linux_workers(enabled: bool) -> bool with Mut {
-    let prior = LOWER_LINUX_WORKERS
-    LOWER_LINUX_WORKERS = enabled
+// Slice handles and closure tags use a separate x86-64 representation.
+// Enabling Linux workers on a second ABI must leave those decisions intact.
+var LOWER_X86_LINUX: bool = false
+var LOWER_ARM64_LINUX: bool = false
+
+pub fn lower_swap_linux_workers(abi: i64) -> i64 with Mut {
+    let prior = if LOWER_X86_LINUX { 1 } else if LOWER_ARM64_LINUX { 2 } else { 0 }
+    LOWER_X86_LINUX = abi == 1
+    LOWER_ARM64_LINUX = abi == 2
     prior
 }
 
+// Worker operation IDs follow the original x86-64 syscall table.
+// Translate only compiler-emitted operations. User syscall6 stays raw.
+fn worker_arm64_number(op: i64) -> i64 {
+    if op == 0 { return 63 }    // read
+    if op == 1 { return 64 }    // write
+    if op == 3 { return 57 }    // close
+    if op == 7 { return 73 }    // ppoll, timespec supplied by worker_poll
+    if op == 35 { return 101 }  // nanosleep
+    if op == 57 { return 220 }  // clone
+    if op == 60 { return 93 }   // exit
+    if op == 61 { return 260 }  // wait4
+    if op == 62 { return 129 }  // kill
+    if op == 228 { return 113 } // clock_gettime
+    if op == 293 { return 59 }  // pipe2
+    0-1
+}
+
 fn worker_syscall(lo: &! Lowerer, number: i64, first: i64, second: i64, third: i64, zero: i64) -> i64 with Mut, Panic, Div, Alloc, IO {
-    let nr = lowerer_emit_i64_const_mut(lo, number)
+    let syscall = if LOWER_ARM64_LINUX { worker_arm64_number(number) } else { number }
+    if syscall < 0 { (*lo).error_count = (*lo).error_count+1 return 0-1 }
+    let nr = lowerer_emit_i64_const_mut(lo,syscall)
+    // clone(SIGCHLD, NULL, NULL, NULL, 0) inherits a private copy of the
+    // parent's stack and address space. There are no CLONE_VM or thread flags.
+    let arg0 = if LOWER_ARM64_LINUX && number == 57 { lowerer_emit_i64_const_mut(lo,17) } else { first }
     var args: Option<Box<IrRegList>> = None
     var i: i64 = 0
     while i < 3 { args = ir_reg_list_prepend(zero, args); i = i + 1 }
     args = ir_reg_list_prepend(third, args)
     args = ir_reg_list_prepend(second, args)
-    args = ir_reg_list_prepend(first, args)
+    args = ir_reg_list_prepend(arg0, args)
     args = ir_reg_list_prepend(nr, args)
     let id = lowerer_find_or_add_fn_id_mut(lo, make_name("syscall6"))
     let dst = lowerer_fresh_reg_mut(lo)
@@ -13984,6 +14102,173 @@ fn worker_binary(lo: &! Lowerer, lhs: i64, op: BinaryOp, rhs: i64) -> i64 with M
     let dst = lowerer_fresh_reg_mut(lo)
     lowerer_emit_mut(lo, ir_binop(dst, lhs, op, rhs))
     dst
+}
+
+// Compile-time stack of pending child handles. Reverse waits plus
+// prepending restore source order independently of process completion.
+struct EvidenceChild {
+    task: i64,
+    packet: bool,
+    unwind: i64,
+    previous: Option<Box<EvidenceChild> >,
+}
+
+// A bounded group runs every receiver in a child. A single monotonic
+// deadline covers launches and joins. Child pipes are private, so HUP
+// means the complete message (or a terminal short transfer) is available.
+fn worker_now_ms(lo: &! Lowerer, ts: i64, zero: i64, fail: i64) -> i64 with Mut, Panic, Div, Alloc, IO {
+    let clock = lowerer_emit_i64_const_mut(lo,1)
+    let rc = worker_syscall(lo,228,clock,ts,zero,zero)
+    lowerer_emit_mut(lo,ir_branch_true(rc,fail))
+    let seconds = lowerer_fresh_reg_mut(lo)
+    lowerer_emit_mut(lo,ir_unaryop(seconds,UnaryOp::OpDeref,ts))
+    let offset = lowerer_emit_i64_const_mut(lo,8)
+    let sub = worker_binary(lo,ts,BinaryOp::OpAdd,offset)
+    let nanos = lowerer_fresh_reg_mut(lo)
+    lowerer_emit_mut(lo,ir_unaryop(nanos,UnaryOp::OpDeref,sub))
+    let thousand = lowerer_emit_i64_const_mut(lo,1000)
+    let million = lowerer_emit_i64_const_mut(lo,1000000)
+    let whole = worker_binary(lo,seconds,BinaryOp::OpMul,thousand)
+    let fraction = worker_binary(lo,nanos,BinaryOp::OpDiv,million)
+    worker_binary(lo,whole,BinaryOp::OpAdd,fraction)
+}
+
+fn worker_unwind(lo: &! Lowerer, task: i64, zero: i64) with Mut, Panic, Div, Alloc, IO {
+    let pid = worker_field(lo,task,0)
+    let rd = worker_field(lo,task,1)
+    let signal = lowerer_emit_i64_const_mut(lo,9)
+    worker_syscall(lo,62,pid,signal,zero,zero)
+    worker_retry(lo,61,pid,zero,zero,zero)
+    worker_syscall(lo,3,rd,zero,zero,zero)
+}
+
+// The monotonic clock and poll never access the scratch space at the
+// same time. During poll its two words hold the cancellation fd and the
+// private child pipe. Only the parent observes the caller-owned fd.
+struct GroupDeadline {
+    watch: i64,
+    stopped: i64,
+    ts: i64,
+    end_ms: i64,
+    expired: i64,
+    fail: i64,
+}
+
+// ARM64 Linux exposes ppoll. The kernel may modify its timeout, so
+// rebuild it on each attempt in the second half of the timer allocation.
+// The first two words remain available for the pollfd array.
+fn worker_poll(lo: &! Lowerer, timer: &GroupDeadline, fds: i64, count: i64, ms: i64, zero: i64) -> i64 with Mut, Panic, Div, Alloc, IO {
+    if !LOWER_ARM64_LINUX { return worker_syscall(lo,7,fds,count,ms,zero) }
+    let offset = lowerer_emit_i64_const_mut(lo,16)
+    let timeout = worker_binary(lo,(*timer).ts,BinaryOp::OpAdd,offset)
+    let eight = lowerer_emit_i64_const_mut(lo,8)
+    let sub = worker_binary(lo,timeout,BinaryOp::OpAdd,eight)
+    let thousand = lowerer_emit_i64_const_mut(lo,1000)
+    let million = lowerer_emit_i64_const_mut(lo,1000000)
+    let seconds = worker_binary(lo,ms,BinaryOp::OpDiv,thousand)
+    let remainder = worker_binary(lo,ms,BinaryOp::OpRem,thousand)
+    let nanos = worker_binary(lo,remainder,BinaryOp::OpMul,million)
+    lowerer_emit_mut(lo,ir_store_ptr(timeout,seconds))
+    lowerer_emit_mut(lo,ir_store_ptr(sub,nanos))
+    worker_syscall(lo,7,fds,count,timeout,zero)
+}
+
+// Encode POLLIN in the events field. Invalid descriptors and POLLERR
+// must go to the failure handler. Readability or HUP cancels without
+// consuming data. A stop request wins over a simultaneous child result.
+fn worker_poll_watch(lo: &! Lowerer, timer: &GroupDeadline, rd: i64, timeout_ms: i64, retry: i64, abort: i64, zero: i64) -> i64 with Mut, Panic, Div, Alloc, IO {
+    let input = lowerer_emit_i64_const_mut(lo,4294967296)
+    let first = worker_binary(lo,(*timer).watch,BinaryOp::OpAdd,input)
+    lowerer_emit_mut(lo,ir_store_ptr((*timer).ts,first))
+    let bytes = lowerer_emit_i64_const_mut(lo,8)
+    let second = worker_binary(lo,(*timer).ts,BinaryOp::OpAdd,bytes)
+    lowerer_emit_mut(lo,ir_store_ptr(second,rd))
+    let count = lowerer_emit_i64_const_mut(lo,2)
+    let rc = worker_poll(lo,timer,(*timer).ts,count,timeout_ms,zero)
+    let eintr = lowerer_emit_i64_const_mut(lo,0-4)
+    let interrupted = worker_binary(lo,rc,BinaryOp::OpEq,eintr)
+    lowerer_emit_mut(lo,ir_branch_true(interrupted,retry))
+    let failed = worker_binary(lo,rc,BinaryOp::OpLt,zero)
+    lowerer_emit_mut(lo,ir_branch_true(failed,abort))
+    let word = lowerer_fresh_reg_mut(lo)
+    lowerer_emit_mut(lo,ir_unaryop(word,UnaryOp::OpDeref,(*timer).ts))
+    let shift = lowerer_emit_i64_const_mut(lo,48)
+    let events = worker_binary(lo,word,BinaryOp::OpShr,shift)
+    let errors = lowerer_emit_i64_const_mut(lo,40)
+    let bad = worker_binary(lo,events,BinaryOp::OpBitAnd,errors)
+    lowerer_emit_mut(lo,ir_branch_true(bad,abort))
+    let signals = lowerer_emit_i64_const_mut(lo,17)
+    let stop = worker_binary(lo,events,BinaryOp::OpBitAnd,signals)
+    lowerer_emit_mut(lo,ir_copy((*timer).stopped,stop))
+    lowerer_emit_mut(lo,ir_branch_true(stop,abort))
+    rc
+}
+
+fn worker_wait_until(lo: &! Lowerer, child: &EvidenceChild, timer: &GroupDeadline, zero: i64) -> i64 with Mut, Panic, Div, Alloc, IO {
+    let pid = worker_field(lo,(*child).task,0)
+    let rd = worker_field(lo,(*child).task,1)
+    let abort = (*child).unwind
+    let close = lowerer_fresh_label_mut(lo)
+    let done = lowerer_fresh_label_mut(lo)
+    let retry = lowerer_fresh_label_mut(lo)
+    let one = lowerer_emit_i64_const_mut(lo,1)
+    let eintr = lowerer_emit_i64_const_mut(lo,0-4)
+    lowerer_emit_mut(lo,ir_label(retry))
+    let now = worker_now_ms(lo,(*timer).ts,zero,abort)
+    let left = worker_binary(lo,(*timer).end_ms,BinaryOp::OpSub,now)
+    let late = worker_binary(lo,left,BinaryOp::OpLe,zero)
+    lowerer_emit_mut(lo,ir_copy((*timer).expired,late))
+    lowerer_emit_mut(lo,ir_branch_true(late,abort))
+    // Linux pollfd is fd:i32, events:i16, revents:i16. events=0
+    // observes HUP without waking for the first half of a packet.
+    var ready = 0-1
+    if (*timer).watch >= 0 {
+        ready = worker_poll_watch(lo,timer,rd,left,retry,abort,zero)
+    } else {
+        let descriptor = lowerer_fresh_reg_mut(lo)
+        lowerer_emit_mut(lo,ir_copy(descriptor,rd))
+        let addr = worker_stack_address(lo,descriptor)
+        ready = worker_poll(lo,timer,addr,one,left,zero)
+        let interrupted = worker_binary(lo,ready,BinaryOp::OpEq,eintr)
+        lowerer_emit_mut(lo,ir_branch_true(interrupted,retry))
+    }
+    let expired = worker_binary(lo,ready,BinaryOp::OpEq,zero)
+    lowerer_emit_mut(lo,ir_copy((*timer).expired,expired))
+    let bad = worker_binary(lo,ready,BinaryOp::OpNe,one)
+    lowerer_emit_mut(lo,ir_branch_true(bad,abort))
+    let status = lowerer_emit_i64_const_mut(lo,0)
+    let status_ptr = worker_stack_address(lo,status)
+    let joined = worker_retry(lo,61,pid,status_ptr,zero,zero)
+    let wrong = worker_binary(lo,joined,BinaryOp::OpNe,pid)
+    lowerer_emit_mut(lo,ir_branch_true(wrong,close))
+    lowerer_emit_mut(lo,ir_branch_true(status,close))
+    let first = worker_read_checked(lo,rd,zero,close)
+    var value = first
+    if (*child).packet {
+        let second = worker_read_checked(lo,rd,zero,close)
+        value = lowerer_fresh_reg_mut(lo)
+        lowerer_emit_mut(lo,ir_alloc_array(value,16,2))
+        ev_set(lo,value,0,first)
+        ev_set(lo,value,1,second)
+    }
+    worker_syscall(lo,3,rd,zero,zero,zero)
+    lowerer_emit_mut(lo,ir_jump(done))
+    lowerer_emit_mut(lo,ir_label(close))
+    worker_syscall(lo,3,rd,zero,zero,zero)
+    // The current pid has already been waited on. Cleanup starts
+    // with the next older sibling, never a potentially reused pid.
+    match (*child).previous {
+        Some(prev) => { lowerer_emit_mut(lo,ir_jump((*prev).unwind)) }
+        None => { lowerer_emit_mut(lo,ir_jump((*timer).fail)) }
+    }
+    lowerer_emit_mut(lo,ir_label(done))
+    value
+}
+
+fn worker_recovery(lo: &! Lowerer, name: Name, dst: i64, done: i64) with Mut, Panic, Div, Alloc, IO {
+    let id = lowerer_find_or_add_fn_id_mut(lo,name)
+    lowerer_emit_mut(lo,ir_call(dst,id,name,None,0))
+    lowerer_emit_mut(lo,ir_jump(done))
 }
 
 fn worker_stack_address(lo: &! Lowerer, value: i64) -> i64 with Mut, Panic, Div, IO {
@@ -14011,17 +14296,22 @@ fn worker_abort_if(lo: &! Lowerer, bad: i64, zero: i64) with Mut, Panic, Div, Al
 }
 
 fn worker_pipe(lo: &! Lowerer, zero: i64) -> (i64, i64) with Mut, Panic, Div, Alloc, IO {
+    worker_pipe_checked(lo,zero,0-1)
+}
+
+fn worker_pipe_checked(lo: &! Lowerer, zero: i64, fail: i64) -> (i64,i64) with Mut, Panic, Div, Alloc, IO {
     let fds = lowerer_emit_i64_const_mut(lo, 0)
     let addr = worker_stack_address(lo, fds)
     let flags = lowerer_emit_i64_const_mut(lo, 524288)
     let pipe_rc = worker_syscall(lo, 293, addr, flags, zero, zero)
-    worker_abort_if(lo, pipe_rc, zero)
+    if fail < 0 { worker_abort_if(lo,pipe_rc,zero) } else { lowerer_emit_mut(lo,ir_branch_true(pipe_rc,fail)) }
     let mask = lowerer_emit_i64_const_mut(lo, 4294967295)
     let shift = lowerer_emit_i64_const_mut(lo, 32)
     let rd = worker_binary(lo, fds, BinaryOp::OpBitAnd, mask)
     let wr = worker_binary(lo, fds, BinaryOp::OpShr, shift)
     (rd, wr)
 }
+
 
 struct PrefixStream {
     values: [i64; 7],
@@ -14060,8 +14350,8 @@ fn loop_check(lo: &! Lowerer, actual: i64, expected: i64, code: i64, result: i64
 }
 
 fn lower_worker_spawn(lo: &! Lowerer, expr: &Expr) -> i64 with Mut, Panic, Div, Alloc, IO {
-    if !LOWER_LINUX_WORKERS {
-        print("error: process workers require the native x86-64 Linux target\n")
+    if !LOWER_X86_LINUX && !LOWER_ARM64_LINUX {
+        print("error: process workers require native Linux on x86-64 or AArch64\n")
         lowerer_mark_hard_error(lo)
         return lowerer_emit_i64_const_mut(lo, 0)
     }
@@ -14082,7 +14372,7 @@ fn lower_worker_spawn(lo: &! Lowerer, expr: &Expr) -> i64 with Mut, Panic, Div, 
     thunk.kind = ExprKind::ExprClosure
     thunk.closure_body = Some(Box::new(block))
     let prev_direct = (*lo).allow_direct_capturing_closure_literal
-    (*lo).allow_direct_capturing_closure_literal = true
+    (*lo).allow_direct_capturing_closure_literal = !LOWER_NATIVE_CLOSURE_ENVS
     let lifted = (*lo).lower_closure_expr_ref(&thunk)
     *lo = lifted.0
     (*lo).allow_direct_capturing_closure_literal = prev_direct
@@ -14093,6 +14383,7 @@ fn lower_worker_spawn(lo: &! Lowerer, expr: &Expr) -> i64 with Mut, Panic, Div, 
         lowerer_emit_mut(lo, ir_call_indirect(value, lifted.1, None, 0))
     } else {
         let idx = (*lo).find_closure_cap_idx(fid)
+        if idx < 0 { lowerer_mark_hard_error(lo) return value }
         let caps = (*lo).closure_caps
         let count = (*caps).entries[idx as usize].cap_count
         var args: Option<Box<IrRegList>> = None
@@ -14103,11 +14394,33 @@ fn lower_worker_spawn(lo: &! Lowerer, expr: &Expr) -> i64 with Mut, Panic, Div, 
         }
         lowerer_emit_mut(lo, ir_call(value, fid, ir_empty_name(), args, count))
     }
-    let value_ptr = worker_stack_address(lo, value)
-    let eight = lowerer_emit_i64_const_mut(lo, 8)
-    let n = worker_retry(lo, 1, wr, value_ptr, eight, zero)
-    let bad = worker_binary(lo, n, BinaryOp::OpNe, eight)
-    worker_abort_if(lo, bad, zero)
+    worker_publish(lo, value, pid, rd, wr, parent, zero)
+}
+
+// Shared scalar pipe protocol for spawn and paired evidence receivers.
+fn worker_publish(lo: &! Lowerer, value: i64, pid: i64, rd: i64, wr: i64, parent: i64, zero: i64) -> i64 with Mut, Panic, Div, Alloc, IO {
+    worker_publish_result(lo,value,pid,rd,wr,parent,zero,false)
+}
+
+// IR arrays are handles, not syscall buffers. Send only the projected
+// tag and scalar through the existing stack-word ABI.
+fn worker_write_word(lo: &! Lowerer, wr: i64, value: i64, zero: i64) with Mut, Panic, Div, Alloc, IO {
+    let ptr = worker_stack_address(lo,value)
+    let size = lowerer_emit_i64_const_mut(lo,8)
+    let n = worker_retry(lo,1,wr,ptr,size,zero)
+    let bad = worker_binary(lo,n,BinaryOp::OpNe,size)
+    worker_abort_if(lo,bad,zero)
+}
+
+fn worker_publish_result(lo: &! Lowerer, value: i64, pid: i64, rd: i64, wr: i64, parent: i64, zero: i64, packet: bool) -> i64 with Mut, Panic, Div, Alloc, IO {
+    if packet {
+        let tag = ev_get(lo,value,0)
+        let word = ev_get(lo,value,1)
+        worker_write_word(lo,wr,tag,zero)
+        worker_write_word(lo,wr,word,zero)
+    } else {
+        worker_write_word(lo,wr,value,zero)
+    }
     worker_syscall(lo, 60, zero, zero, zero, zero)
     lowerer_emit_mut(lo, ir_label(parent))
     worker_syscall(lo, 3, wr, zero, zero, zero)
@@ -14132,7 +14445,7 @@ fn worker_field(lo: &! Lowerer, task: i64, slot: i64) -> i64 with Mut, Panic, Di
 // The kernel writes the remaining time on EINTR, so retries preserve elapsed time.
 fn lower_worker_sleep(lo: &! Lowerer, ms: i64) -> i64 with Mut, Panic, Div, Alloc, IO {
     let zero = lowerer_emit_i64_const_mut(lo, 0)
-    if !LOWER_LINUX_WORKERS {
+    if !LOWER_X86_LINUX && !LOWER_ARM64_LINUX {
         print("error: sleep requires the native x86-64 Linux target\n")
         lowerer_mark_hard_error(lo)
         return zero
@@ -14160,6 +14473,24 @@ fn lower_worker_sleep(lo: &! Lowerer, ms: i64) -> i64 with Mut, Panic, Div, Allo
 }
 
 fn lower_worker_wait(lo: &! Lowerer, task: i64) -> i64 with Mut, Panic, Div, Alloc, IO {
+    lower_worker_wait_result(lo,task,false)
+}
+
+fn worker_read_word(lo: &! Lowerer, rd: i64, zero: i64) -> i64 with Mut, Panic, Div, Alloc, IO {
+    worker_read_checked(lo,rd,zero,0-1)
+}
+
+fn worker_read_checked(lo: &! Lowerer, rd: i64, zero: i64, fail: i64) -> i64 with Mut, Panic, Div, Alloc, IO {
+    let value = lowerer_emit_i64_const_mut(lo,0)
+    let ptr = worker_stack_address(lo,value)
+    let size = lowerer_emit_i64_const_mut(lo,8)
+    let n = worker_retry(lo,0,rd,ptr,size,zero)
+    let short_read = worker_binary(lo,n,BinaryOp::OpNe,size)
+    if fail < 0 { worker_abort_if(lo,short_read,zero) } else { lowerer_emit_mut(lo,ir_branch_true(short_read,fail)) }
+    value
+}
+
+fn lower_worker_wait_result(lo: &! Lowerer, task: i64, packet: bool) -> i64 with Mut, Panic, Div, Alloc, IO {
     let cached = lowerer_fresh_label_mut(lo)
     let ready = worker_field(lo, task, 2)
     lowerer_emit_mut(lo, ir_branch_true(ready, cached))
@@ -14172,13 +14503,16 @@ fn lower_worker_wait(lo: &! Lowerer, task: i64) -> i64 with Mut, Panic, Div, All
     worker_abort_if(lo, status, zero)
     let wrong_pid = worker_binary(lo, pid, BinaryOp::OpNe, joined)
     worker_abort_if(lo, wrong_pid, zero)
-    let value = lowerer_emit_i64_const_mut(lo, 0)
-    let value_ptr = worker_stack_address(lo, value)
-    let eight = lowerer_emit_i64_const_mut(lo, 8)
-    let n = worker_retry(lo, 0, rd, value_ptr, eight, zero)
-    worker_syscall(lo, 3, rd, zero, zero, zero)
-    let short_read = worker_binary(lo, n, BinaryOp::OpNe, eight)
-    worker_abort_if(lo, short_read, zero)
+    let first = worker_read_word(lo,rd,zero)
+    var value = first
+    if packet {
+        let second = worker_read_word(lo,rd,zero)
+        value = lowerer_fresh_reg_mut(lo)
+        lowerer_emit_mut(lo,ir_alloc_array(value,16,2))
+        ev_set(lo,value,0,first)
+        ev_set(lo,value,1,second)
+    }
+    worker_syscall(lo,3,rd,zero,zero,zero)
     let one = lowerer_emit_i64_const_mut(lo, 1)
     lowerer_emit_mut(lo, ir_field_set(task, 3, value, ir_empty_name()))
     lowerer_emit_mut(lo, ir_field_set(task, 2, one, ir_empty_name()))
@@ -22272,7 +22606,7 @@ impl Lowerer {
     // The native x86-64 Linux runtime already supplies a bounded payload
     // move. Other targets have stubs. Match the summary's reservation guard.
     fn record_payload_copy_available(self) -> bool with IO, Mut, Panic, Div {
-        LOWER_LINUX_WORKERS && lower_rgn_enabled() && self.module.fn_count <= IR_MAX_FUNCS - lower_rgn_fn_headroom()
+        LOWER_X86_LINUX && lower_rgn_enabled() && self.module.fn_count <= IR_MAX_FUNCS - lower_rgn_fn_headroom()
     }
 
     // The field's handle has passed the null guard. Allocate with the same
@@ -43639,7 +43973,7 @@ impl Lowerer {
             if e.un_op == UnaryOp::OpRef || e.un_op == UnaryOp::OpRefMut {
                 match e.left {
                     Some(inner) => {
-                        if LOWER_LINUX_WORKERS && (*inner).kind == ExprKind::ExprIndex {
+                        if LOWER_X86_LINUX && (*inner).kind == ExprKind::ExprIndex {
                             match (*inner).right {
                                 Some(ix) => { if (*ix).kind == ExprKind::ExprRange { return self.lower_expr_ref(e) } }
                                 None => {}
@@ -43660,7 +43994,7 @@ impl Lowerer {
                 lo1 = pair_d.0
                 let dst = pair_d.1
                 // Linux accepts both caller-owned reference cells and durable slice handles.
-                if LOWER_LINUX_WORKERS {
+                if LOWER_X86_LINUX {
                     var resolve = ir_array_len(dst, src)
                     resolve.imm_flags = IR_SLICE_BACKING_BASE
                     lo1 = lo1.emit(resolve)
@@ -48588,7 +48922,7 @@ impl Lowerer {
         }
         if self.name_is_worker_channel(callee_name) {
             var lo = self
-            if !LOWER_LINUX_WORKERS {
+            if !LOWER_X86_LINUX && !LOWER_ARM64_LINUX {
                 print("error: native channels require x86-64 Linux\n")
                 lowerer_mark_hard_error(&!lo)
                 return lo.emit_unit()
@@ -51016,7 +51350,370 @@ impl Lowerer {
         (lo,data)
     }
 
+    fn lower_parallel_evidence(self, e: &Expr, parallel: bool, op: i64) -> (Lowerer,i64) with Mut, Panic, Div, Alloc, IO {
+        var lo = self
+        if parallel && !LOWER_X86_LINUX && !LOWER_ARM64_LINUX {
+            print("error: parallel_evidence requires native Linux process workers on x86-64 or AArch64\n")
+            lowerer_mark_hard_error(&!lo)
+            return (lo,0-1)
+        }
+        let monitored = op == 316
+        let timed = monitored || op == 315
+        let arity = lo.expr_list_len_ref(&(*e).args) - (if timed { 5 } else { 0 })
+        let width = if parallel { arity/2 } else { 2 }
+        if (parallel && (width < 2 || arity != 2*width+1)) || (!parallel && arity != 3) {
+            lowerer_mark_hard_error(&!lo)
+            return (lo,0-1)
+        }
+        var workers = (*e).args
+        var i: i64 = 0
+        while i < width {
+            match workers {
+                Some(a) => { workers = (*a).tail }
+                None => { lowerer_mark_hard_error(&!lo) return (lo,0-1) }
+            }
+            i = i+1
+        }
+        var timer = GroupDeadline { watch: 0-1, stopped: 0-1, ts: 0-1, end_ms: 0-1, expired: 0-1, fail: 0-1 }
+        var cancel = 0-1
+        var timeout = 0-1
+        var failure = 0-1
+        var unwind = 0-1
+        var on_cancel = ir_empty_name()
+        var on_timeout = ir_empty_name()
+        var on_failure = ir_empty_name()
+        if timed {
+            let duration = lo.fo_lower_nth_arg_value(&e.args,arity)
+            lo = duration.0
+            let budget = lowerer_fresh_reg_mut(&!lo)
+            lowerer_emit_mut(&!lo,ir_copy(budget,duration.1))
+            let cancelled = lo.fo_lower_nth_arg_value(&e.args,arity+1)
+            lo = cancelled.0
+            let zero = lowerer_emit_i64_const_mut(&!lo,0)
+            cancel = lowerer_fresh_label_mut(&!lo)
+            timeout = lowerer_fresh_label_mut(&!lo)
+            failure = lowerer_fresh_label_mut(&!lo)
+            if !monitored { lowerer_emit_mut(&!lo,ir_branch_true(cancelled.1,cancel)) }
+            let max_ms = lowerer_emit_i64_const_mut(&!lo,2147483647)
+            if monitored {
+                let low = worker_binary(&!lo,cancelled.1,BinaryOp::OpLt,zero)
+                let high = worker_binary(&!lo,cancelled.1,BinaryOp::OpGt,max_ms)
+                lowerer_emit_mut(&!lo,ir_branch_true(low,failure))
+                lowerer_emit_mut(&!lo,ir_branch_true(high,failure))
+            }
+            let negative = worker_binary(&!lo,budget,BinaryOp::OpLt,zero)
+            let excess = worker_binary(&!lo,budget,BinaryOp::OpGt,max_ms)
+            lowerer_emit_mut(&!lo,ir_branch_true(negative,failure))
+            lowerer_emit_mut(&!lo,ir_branch_true(excess,failure))
+            if !monitored { lowerer_emit_mut(&!lo,ir_branch_false(budget,timeout)) }
+            let size = lowerer_emit_i64_const_mut(&!lo,if LOWER_ARM64_LINUX { 32 } else { 16 })
+            let storage = lo.emit_runtime_call1(make_name("heap_alloc"),size)
+            lo = storage.0
+            timer.ts = storage.1
+            lowerer_emit_mut(&!lo,ir_branch_false(timer.ts,failure))
+            timer.expired = lowerer_emit_i64_const_mut(&!lo,0)
+            timer.fail = lowerer_fresh_label_mut(&!lo)
+            unwind = timer.fail
+            if monitored {
+                timer.watch = cancelled.1
+                timer.stopped = lowerer_emit_i64_const_mut(&!lo,0)
+                // Validate before pipe creation can reuse a closed fd.
+                let unused = lowerer_emit_i64_const_mut(&!lo,0-1)
+                let retry = lowerer_fresh_label_mut(&!lo)
+                lowerer_emit_mut(&!lo,ir_label(retry))
+                worker_poll_watch(&!lo,&timer,unused,zero,retry,unwind,zero)
+                // A pending stop or invalid descriptor takes priority even at zero.
+                // Use the pre-launch cleanup path to release the polling buffer.
+                let immediate = worker_binary(&!lo,budget,BinaryOp::OpEq,zero)
+                lowerer_emit_mut(&!lo,ir_copy(timer.expired,immediate))
+                lowerer_emit_mut(&!lo,ir_branch_true(immediate,unwind))
+            }
+            let now = worker_now_ms(&!lo,timer.ts,zero,unwind)
+            timer.end_ms = worker_binary(&!lo,now,BinaryOp::OpAdd,budget)
+            var fields = workers
+            var k = width
+            while true {
+                match fields {
+                    Some(a) => {
+                        if k == arity+2 { on_timeout = (*a).head.name }
+                        if k == arity+3 { on_cancel = (*a).head.name }
+                        if k == arity+4 { on_failure = (*a).head.name }
+                        fields = (*a).tail
+                        k = k+1
+                    }
+                    None => break
+                }
+            }
+        }
+        var pending: Option<Box<EvidenceChild> > = None
+        var result = 0-1
+        i = 0
+        while parallel && i < width {
+            let input = lo.fo_lower_nth_arg_value(&e.args,i)
+            lo = input.0
+            var name = ir_empty_name()
+            match workers {
+                Some(a) => {
+                    name = (*a).head.name
+                    workers = (*a).tail
+                }
+                None => { lowerer_mark_hard_error(&!lo) return (lo,0-1) }
+            }
+            if !timed && i == width-1 {
+                let local_result = lo.emit_runtime_call1(name,input.1)
+                lo = local_result.0
+                result = local_result.1
+            } else {
+                let worker_id = lowerer_lookup_fn_id_by_name_ref(&lo,name)
+                if worker_id < 0 {
+                    print("error: missing parallel worker signature\n")
+                    lowerer_mark_hard_error(&!lo)
+                    return (lo,0-1)
+                }
+                let layout = ir_fn_get(&(*lo.module),worker_id).return_struct_name
+                let packet = ir_name_eq_lit(layout,"EvidencePayload")
+                if !packet && !ir_name_eq_lit(layout,"i64") {
+                    print("error: unsupported parallel worker result layout\n")
+                    lowerer_mark_hard_error(&!lo)
+                    return (lo,0-1)
+                }
+                let zero = lowerer_emit_i64_const_mut(&!lo,0)
+                let ends = worker_pipe_checked(&!lo,zero,unwind)
+                let pid = worker_syscall(&!lo,57,zero,zero,zero,zero)
+                let failed = worker_binary(&!lo,pid,BinaryOp::OpLt,zero)
+                if timed {
+                    let spawned = lowerer_fresh_label_mut(&!lo)
+                    lowerer_emit_mut(&!lo,ir_branch_false(failed,spawned))
+                    worker_syscall(&!lo,3,ends.0,zero,zero,zero)
+                    worker_syscall(&!lo,3,ends.1,zero,zero,zero)
+                    lowerer_emit_mut(&!lo,ir_jump(unwind))
+                    lowerer_emit_mut(&!lo,ir_label(spawned))
+                } else {
+                    worker_abort_if(&!lo,failed,zero)
+                }
+                let parent = lowerer_fresh_label_mut(&!lo)
+                lowerer_emit_mut(&!lo,ir_branch_true(pid,parent))
+                worker_syscall(&!lo,3,ends.0,zero,zero,zero)
+                let child = lo.emit_runtime_call1(name,input.1)
+                lo = child.0
+                let task = worker_publish_result(&!lo,child.1,pid,ends.0,ends.1,parent,zero,packet)
+                if timed { unwind = lowerer_fresh_label_mut(&!lo) }
+                pending = Some(Box::new(EvidenceChild { task: task, packet: packet, unwind: unwind, previous: pending }))
+            }
+            i = i+1
+        }
+        var combine = ir_empty_name()
+        match workers {
+            Some(a) => { combine = (*a).head.name }
+            None => { lowerer_mark_hard_error(&!lo) return (lo,0-1) }
+        }
+        if !parallel {
+            let first = lo.fo_lower_nth_arg_value(&e.args,0)
+            lo = first.0
+            let second = lo.fo_lower_nth_arg_value(&e.args,1)
+            lo = second.0
+            return lo.emit_runtime_call2(combine,first.1,second.1)
+        }
+        let launched = pending
+        var args: Option<Box<IrRegList> > = None
+        if !timed { args = Some(Box::new(ir_reg_list_single(result))) }
+        while true {
+            match pending {
+                Some(node) => {
+                    let remote = if timed {
+                        let zero = lowerer_emit_i64_const_mut(&!lo,0)
+                        worker_wait_until(&!lo,&(*node),&timer,zero)
+                    } else { lower_worker_wait_result(&!lo,(*node).task,(*node).packet) }
+                    args = ir_reg_list_prepend(remote,args)
+                    pending = (*node).previous
+                }
+                None => break
+            }
+        }
+        let id = lowerer_find_or_add_fn_id_mut(&!lo,combine)
+        let dst = lowerer_fresh_reg_mut(&!lo)
+        if timed {
+            let freed = lo.emit_runtime_call1(make_name("heap_free"),timer.ts)
+            lo = freed.0
+        }
+        lowerer_emit_mut(&!lo,ir_call(dst,id,combine,args,width))
+        if timed {
+            let done = lowerer_fresh_label_mut(&!lo)
+            lowerer_emit_mut(&!lo,ir_jump(done))
+            var rest = launched
+            while true {
+                match rest {
+                    Some(node) => {
+                        lowerer_emit_mut(&!lo,ir_label((*node).unwind))
+                        let zero = lowerer_emit_i64_const_mut(&!lo,0)
+                        worker_unwind(&!lo,(*node).task,zero)
+                        rest = (*node).previous
+                    }
+                    None => break
+                }
+            }
+            lowerer_emit_mut(&!lo,ir_label(timer.fail))
+            let released = lo.emit_runtime_call1(make_name("heap_free"),timer.ts)
+            lo = released.0
+            if monitored { lowerer_emit_mut(&!lo,ir_branch_true(timer.stopped,cancel)) }
+            lowerer_emit_mut(&!lo,ir_branch_true(timer.expired,timeout))
+            lowerer_emit_mut(&!lo,ir_label(failure))
+            worker_recovery(&!lo,on_failure,dst,done)
+            lowerer_emit_mut(&!lo,ir_label(cancel))
+            worker_recovery(&!lo,on_cancel,dst,done)
+            lowerer_emit_mut(&!lo,ir_label(timeout))
+            worker_recovery(&!lo,on_timeout,dst,done)
+            lowerer_emit_mut(&!lo,ir_label(done))
+        }
+        (lo,dst)
+    }
+
+    fn lower_recovery(self, e: &Expr, op: i64) -> (Lowerer,i64) with Mut, Panic, Div, Alloc, IO {
+        let source = self.fo_lower_nth_arg_value(&e.args,0)
+        var lo = source.0
+        if op == 310 { return (lo,source.1) }
+        var cur = (*e).args
+        var i: i64 = 0
+        var good = make_name("")
+        var bad = make_name("")
+        var premise = ir_empty_name()
+        let arity = if op == 311 { 2 } else if op == 312 { 4 } else { 3 }
+        while i < arity {
+            match cur {
+                Some(a) => {
+                    if i == 1 { good = (*a).head.name }
+                    if i == 2 { bad = (*a).head.name }
+                    if i == 3 { premise = (*a).head.name }
+                    cur = (*a).tail
+                    i = i+1
+                }
+                None => { lo.error_count = lo.error_count+1 return (lo,0-1) }
+            }
+        }
+        if op == 311 { return lo.emit_runtime_call1(good,source.1) }
+        let reason = ev_get(&!lo,source.1,2)
+        let failed = lowerer_fresh_label_mut(&!lo)
+        let done = lowerer_fresh_label_mut(&!lo)
+        let result = lowerer_fresh_reg_mut(&!lo)
+        lowerer_emit_mut(&!lo,ir_branch_true(reason,failed))
+        let ok = lo.emit_runtime_call1(good,source.1)
+        lo = ok.0
+        lowerer_emit_mut(&!lo,ir_copy(result,ok.1))
+        lowerer_emit_mut(&!lo,ir_jump(done))
+        lowerer_emit_mut(&!lo,ir_label(failed))
+        if op == 312 {
+            let domain = lowerer_fresh_label_mut(&!lo)
+            let one = lowerer_emit_i64_const_mut(&!lo,1)
+            let outside = worker_binary(&!lo,reason,BinaryOp::OpEq,one)
+            lowerer_emit_mut(&!lo,ir_branch_true(outside,domain))
+            let retry = lo.emit_runtime_call1(premise,reason)
+            lo = retry.0
+            lowerer_emit_mut(&!lo,ir_copy(result,retry.1))
+            lowerer_emit_mut(&!lo,ir_jump(done))
+            lowerer_emit_mut(&!lo,ir_label(domain))
+        }
+        let err = lo.emit_runtime_call1(bad,reason)
+        lo = err.0
+        lowerer_emit_mut(&!lo,ir_copy(result,err.1))
+        lowerer_emit_mut(&!lo,ir_label(done))
+        (lo,result)
+    }
+
+    fn lower_model_call(self, e: &Expr, op: i64) -> (Lowerer,i64) with Mut, Panic, Div, Alloc, IO {
+        var lo = self
+        if op >= 313 && op <= 316 { return lo.lower_parallel_evidence(e,op != 314,op) }
+        if op >= 309 && op <= 312 { return lo.lower_recovery(e,op) }
+        if op != 298 && op != 307 && op != 308 {
+            let packet = lo.fo_lower_nth_arg_value(&(*e).args,0)
+            lo = packet.0
+            if op == 299 { return (lo,packet.1) }
+            if op == 295 || op == 296 {
+                let wire = ev_get(&!lo,packet.1,0)
+                let radix = lowerer_emit_i64_const_mut(&!lo,256)
+                let id = worker_binary(&!lo,wire,if op == 295 { BinaryOp::OpDiv } else { BinaryOp::OpRem },radix)
+                return (lo,id)
+            }
+            let word = ev_get(&!lo,packet.1,1)
+            return (lo,word)
+        }
+        var tag: i64 = 0
+        var value: i64 = 0-1
+        if op == 298 {
+            let pair = spec_finite_evidence(e)
+            tag = pair.0
+            value = lowerer_emit_i64_const_mut(&!lo,pair.1)
+        } else {
+            var shape = evidence_shape(e)
+            tag = shape.tag
+            if tag == 0 { lo.error_count = lo.error_count+1 return (lo,0-1) }
+            var i: i64 = 0
+            while i < shape.width {
+                let input = lo.fo_lower_nth_arg_value(&(*e).args,i+2)
+                lo = input.0
+                // A path may name a mutable slot overwritten by the next operand.
+                let saved = lowerer_fresh_reg_mut(&!lo)
+                lowerer_emit_mut(&!lo,ir_copy(saved,input.1))
+                shape.rule.base[i as usize] = saved
+                i = i+1
+            }
+            let failed = lowerer_fresh_label_mut(&!lo)
+            let done = lowerer_fresh_label_mut(&!lo)
+            let outside = if op == 308 { lowerer_fresh_label_mut(&!lo) } else { failed }
+            value = model_result_reg(&!lo,shape,failed,outside)
+            if op == 308 {
+                // Preserve the witness ABI at offsets 0 and 1. Never read an
+                // uninitialized model register on either rejection path.
+                let reason = lowerer_fresh_reg_mut(&!lo)
+                let data = lowerer_fresh_reg_mut(&!lo)
+                lowerer_emit_mut(&!lo,ir_copy(data,value))
+                let code0 = lowerer_emit_i64_const_mut(&!lo,0)
+                lowerer_emit_mut(&!lo,ir_copy(reason,code0))
+                lowerer_emit_mut(&!lo,ir_jump(done))
+                lowerer_emit_mut(&!lo,ir_label(outside))
+                let code1 = lowerer_emit_i64_const_mut(&!lo,1)
+                lowerer_emit_mut(&!lo,ir_copy(reason,code1))
+                lowerer_emit_mut(&!lo,ir_copy(data,reason))
+                lowerer_emit_mut(&!lo,ir_jump(done))
+                lowerer_emit_mut(&!lo,ir_label(failed))
+                let code2 = lowerer_emit_i64_const_mut(&!lo,2)
+                lowerer_emit_mut(&!lo,ir_copy(reason,code2))
+                lowerer_emit_mut(&!lo,ir_copy(data,reason))
+                lowerer_emit_mut(&!lo,ir_label(done))
+                let packet = lowerer_fresh_reg_mut(&!lo)
+                lowerer_emit_mut(&!lo,ir_alloc_array(packet,24,3))
+                let identity = lowerer_emit_i64_const_mut(&!lo,tag)
+                ev_set(&!lo,packet,0,identity)
+                ev_set(&!lo,packet,1,data)
+                ev_set(&!lo,packet,2,reason)
+                return (lo,packet)
+            }
+            lowerer_emit_mut(&!lo,ir_jump(done))
+            lowerer_emit_mut(&!lo,ir_label(failed))
+            let zero = lowerer_emit_i64_const_mut(&!lo,0)
+            let stop = lo.emit_runtime_call1(make_name("assert"),zero)
+            lo = stop.0
+            lowerer_emit_mut(&!lo,ir_jump(failed))
+            lowerer_emit_mut(&!lo,ir_label(done))
+        }
+        if tag == 0 { lo.error_count = lo.error_count+1 return (lo,0-1) }
+        let wire = lowerer_emit_i64_const_mut(&!lo,tag)
+        let out = lowerer_fresh_reg_mut(&!lo)
+        lowerer_emit_mut(&!lo,ir_alloc_array(out,16,2))
+        ev_set(&!lo,out,0,wire)
+        ev_set(&!lo,out,1,value)
+        (lo,out)
+    }
+
     fn lower_call_expr_ref(self, e: &Expr) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
+        match (*e).left {
+            Some(f) => {
+                if (*f).kind == ExprKind::ExprIdent {
+                    let op = evidence_op((*f).name)
+                    if op != 0 { return self.lower_model_call(e,op) }
+                }
+            }
+            None => {}
+        }
         var lo = self
         match (*e).left {
             Some(pf) => {
@@ -53561,7 +54258,7 @@ impl Lowerer {
         var base_ref = IR_INVALID_REG
         match (*index_e).left {
             Some(base) => {
-                if LOWER_LINUX_WORKERS {
+                if LOWER_X86_LINUX {
                     let source = lo.lower_expr_ref(&(*base))
                     lo = source.0
                     base_ref = source.1
@@ -53588,8 +54285,8 @@ impl Lowerer {
             None => { lowerer_mark_hard_error(&!lo); return (lo, IR_INVALID_REG) }
         }
         let len_reg = lowerer_fresh_reg_mut(&!lo)
-        var length = ir_array_len(len_reg, if LOWER_LINUX_WORKERS { base_ref } else { handle })
-        if LOWER_LINUX_WORKERS { length.label_id = 1 }
+        var length = ir_array_len(len_reg, if LOWER_X86_LINUX { base_ref } else { handle })
+        if LOWER_X86_LINUX { length.label_id = 1 }
         lo = lo.emit(length)
         var lo_reg = IR_INVALID_REG
         match (*range_e).left {
@@ -53644,7 +54341,7 @@ impl Lowerer {
         lo = pair_c3.0
         let pair_a3 = lo.emit_runtime_call1(make_name("assert"), pair_c3.1)
         lo = pair_a3.0
-        if LOWER_LINUX_WORKERS {
+        if LOWER_X86_LINUX {
             let view = lowerer_fresh_reg_mut(&!lo)
             var allocate = ir_alloc(view, lo.aggregate_storage_bytes(3))
             allocate.label_id = IR_ALLOC_SLICE_VIEW
@@ -57036,7 +57733,7 @@ impl Lowerer {
             }
             let tag_pair = lo.fresh_reg()
             lo = tag_pair.0
-            if LOWER_LINUX_WORKERS {
+            if LOWER_X86_LINUX {
                 // A GC handle is a small integer. Linux code addresses can be odd,
                 // so distinguish a closure environment using the sign bit. Publish
                 // the underlying allocation before obscuring its managed handle.
