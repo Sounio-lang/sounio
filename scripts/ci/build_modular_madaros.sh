@@ -5,7 +5,7 @@
 #   bash scripts/ci/build_modular_madaros.sh [--self-hosted] [OUTPUT_PATH]
 #
 # Default OUTPUT_PATH: artifacts/self-hosted/madaros
-# --self-hosted uses the verified Madaros fixed point as stage zero.
+# --self-hosted uses the verified Madaros distribution as stage zero.
 # It ignores ambient SOUC_BIN wrappers and never derives a lean_single seed.
 #
 # The legacy (default) build derives a *source-tracking* seed from the current lean_single.sio
@@ -83,31 +83,14 @@ resolve_bootstrap_elf() {
     return 1
 }
 
-TMP_SEED_DIR=""
-snapshot=""
-cleanup() {
-    if [[ -n "$snapshot" ]]; then rm -rf -- "$snapshot"; fi
-    if [[ -n "$TMP_SEED_DIR" && -d "$TMP_SEED_DIR" ]]; then
-        rm -rf "$TMP_SEED_DIR"
-    fi
-}
-trap cleanup EXIT
-
 if (( self_hosted )); then
     source scripts/lib/souc_invoke.sh
-    # Slurm 61227, receipt 36dd31904fd651f65b0549b792f6ac8d8927460466dfba279aabbeb182b1217f.
-    # The distribution ELF has only 2,621,440 relocation slots. Keep this
-    # larger bootstrap private to this build, without replacing bin/madaros.
-    stage0=madaros-stage0-linux-x86_64
-    TMP_SEED_DIR="$(mktemp -d "${TMPDIR:-/tmp}/madaros-stage0.XXXXXXXX")"
-    BOOTSTRAP_ELF="$TMP_SEED_DIR/$stage0"
-    if [[ "$OUT" -ef "bin/$stage0.gz" || "$OUT" -ef "bin/$stage0.sha256" ]]; then
-        echo "error: output would overwrite pinned bootstrap inputs" >&2
-        exit 2
-    fi
-    gzip -dc "bin/$stage0.gz" >"$BOOTSTRAP_ELF" || exit 78
-    (cd "$TMP_SEED_DIR" && sha256sum -c "$ROOT_DIR/bin/$stage0.sha256") || exit 78
-    chmod 700 "$BOOTSTRAP_ELF"
+    BOOTSTRAP_ELF="$ROOT_DIR/bin/madaros-linux-x86_64"
+    [[ -s "$BOOTSTRAP_ELF.gz" && -s "$BOOTSTRAP_ELF.sha256" ]] || {
+        echo "error: missing pinned Madaros distribution" >&2
+        exit 78
+    }
+    bash scripts/lib/materialize_madaros_prebuilt.sh --verify
     [[ $(souc_banner "$BOOTSTRAP_ELF") == madaros ]] || {
         echo "error: stage zero must be Madaros" >&2
         exit 78
@@ -137,6 +120,15 @@ rm -f "$OUT"
 # the bootstrap ELF is a committed binary that may lag the source, so we first
 # compile the CURRENT lean_single.sio with it to obtain a fresh seed that carries the
 # current source's features (arena/vmem #719 etc.), then compile main.sio with that.
+TMP_SEED_DIR=""
+snapshot=""
+cleanup() {
+    if [[ -n "$snapshot" ]]; then rm -rf -- "$snapshot"; fi
+    if [[ -n "$TMP_SEED_DIR" && -d "$TMP_SEED_DIR" ]]; then
+        rm -rf "$TMP_SEED_DIR"
+    fi
+}
+trap cleanup EXIT
 
 # The freshness decision must be made on the seed ACTUALLY resolved, not on
 # whether the variable happened to be set. resolve_bootstrap_elf REJECTS `#!`
