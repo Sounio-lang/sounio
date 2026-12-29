@@ -624,7 +624,7 @@ fn count_ex_targets() -> i64 with Div, Panic {
 // sb, anything else = atomic aclos): ordered atom pairs (c1, c2),
 // c1 != c2, with some atom ancestor of c1 disjoint with some atom
 // ancestor of c2.  Rebuilds the partner-mask matrix pm in place.
-fn count_conflicts(sel: i64) -> i64 with Div, Panic {
+fn count_conflicts(sel: i64) -> i64 with Mut, Div, Panic {
     var c: i64 = 0
     var d1: i64 = 0
     var d2: i64 = 0
@@ -1346,7 +1346,7 @@ def mirror_synth():
 
 
 def emit_init(f, assigns, chunk=500, prefix=""):
-    f.write(f"pub fn {prefix}init_data() {{\n")
+    f.write(f"pub fn {prefix}init_data() with Mut {{\n")
     n = 0
     for i in range(0, len(assigns), chunk):
         f.write(f"    {prefix}init_chunk_{n}()\n")
@@ -1354,7 +1354,7 @@ def emit_init(f, assigns, chunk=500, prefix=""):
     f.write("}\n\n")
     n = 0
     for i in range(0, len(assigns), chunk):
-        f.write(f"pub fn {prefix}init_chunk_{n}() {{\n")
+        f.write(f"pub fn {prefix}init_chunk_{n}() with Mut {{\n")
         for stmt in assigns[i:i + chunk]:
             f.write(f"    {stmt}\n")
         f.write("}\n\n")
