@@ -651,6 +651,12 @@ _run_test_case() {
         esac
     done < "$file"
 
+    # The native wrapper reads SOUNIO_TEST_TARGET. The Madaros CLI takes argv.
+    local -a check_args=()
+    if [[ -n "$check_target" && "$suite_engine" == madaros && "$SOUC_BIN" -ef "$ROOT_DIR/bin/souc" ]]; then
+        check_args=(--target "$check_target")
+    fi
+
     if [[ -n "${KNOWN_FAILURE_MAP[$rel_file]:-}" ]]; then
         is_known_failure=true
         known_reason="${known_reason:-hardened diagnostics blocker manifest}"
@@ -870,7 +876,7 @@ _run_test_case() {
     
     if $is_run_pass || $is_check_only; then
         if $is_check_only; then
-            output=$(SOUNIO_TEST_TARGET="$check_target" timeout "$timeout_val" "$SOUC_BIN" check "$file" 2>&1) || exit_code=$?
+            output=$(SOUNIO_TEST_TARGET="$check_target" timeout "$timeout_val" "$SOUC_BIN" check "$file" "${check_args[@]}" 2>&1) || exit_code=$?
             raw_exit=$exit_code
             if [[ $exit_code -eq 124 ]]; then
                 test_output="check timed out after ${timeout_val}s"
@@ -1009,7 +1015,7 @@ _run_test_case() {
         # `check` runs the boundary-preserving visibility/type pass, whereas
         # `compile` can "pass" on unrelated backend / missing-main failures
         # without ever exercising the guarantee (see audit 2026-07-24).
-        output=$(SOUNIO_TEST_TARGET="$check_target" timeout "$timeout_val" "$SOUC_BIN" check "$file" 2>&1) || exit_code=$?
+        output=$(SOUNIO_TEST_TARGET="$check_target" timeout "$timeout_val" "$SOUC_BIN" check "$file" "${check_args[@]}" 2>&1) || exit_code=$?
         raw_exit=$exit_code
         if [[ $exit_code -eq 124 ]]; then
             test_output="check timed out after ${timeout_val}s"
@@ -1318,12 +1324,30 @@ echo ""
 # write (OOM under the job cap is the realistic producer) otherwise vanishes
 # from the totals, and a dropped failing test is a silent green.
 EXPECTED_RESULTS=0
+declare -A fixture_groups=()
 for f in "${TEST_FILES[@]}"; do
     basename="$(basename "$f")"
     if test_matches_filter "$basename"; then
         ((EXPECTED_RESULTS++))
+        if [[ "$suite_engine" == madaros ]]; then
+            case "${f#"$ROOT_DIR"/}" in
+                tests/run-pass/kl14[bcd]_*.sio|tests/run-pass/dynlink_*.sio|tests/run-pass/sysv_alignment_thunk_witness.sio)
+                    fixture_groups[dynlink]=1 ;;
+                tests/stdlib/massive/test_platform.sio|tests/stdlib/massive/test_time.sio|tests/stdlib/profile/test_profiler_e2e.sio|tests/stdlib/sync/test_atomic_e2e.sio|tests/stdlib/sync/test_mutex_e2e.sio)
+                    fixture_groups[platform]=1 ;;
+            esac
+        fi
     fi
 done
+
+# Build once, before launching any workers. Never skip a test on build failure.
+if (( ${#fixture_groups[@]} )); then
+    fixture_dir="${SOUNIO_TEST_FIXTURE_DIR:-$TEST_TMP/native-libs}"
+    if [[ -z "${SOUNIO_TEST_FIXTURE_DIR:-}" ]]; then
+        bash "$ROOT_DIR/scripts/dev/build_suite_fixtures.sh" "$fixture_dir" "${!fixture_groups[@]}" || exit 1
+    fi
+    export LD_LIBRARY_PATH="$fixture_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
 
 # Run tests in parallel with job limit
 job_count=0
