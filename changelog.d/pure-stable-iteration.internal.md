@@ -1,0 +1,1 @@
+Stop Newton iteration for square roots at a floating-point fixed point and the reduced logarithm series when the next same-sign term no longer changes the rounded sum. Keep both existing iteration caps.
