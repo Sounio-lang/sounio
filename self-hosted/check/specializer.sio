@@ -214,6 +214,7 @@ var SPEC_TA_COUNT: i64 = 0
 var SPEC_TA_PTRS: [i64; 512] = [0; 512]
 var SPEC_TA_AMBIGUOUS: [bool; 512] = [false; 512]
 var SPEC_TA_OVERFLOW: bool = false
+var SPEC_TA_HIT_LIMIT: bool = false
 var SPEC_TA_ACTIVE_CTX: i64 = 0
 
 var SPEC_ST_COUNT: i64 = 0
@@ -333,6 +334,7 @@ fn spec_reset_state() with Mut {
     SPEC_DROPPED_SOURCE = 0
     SPEC_TA_COUNT = 0
     SPEC_TA_OVERFLOW = false
+    SPEC_TA_HIT_LIMIT = false
     SPEC_TA_ACTIVE_CTX = 0
     var ti: i64 = 0
     while ti < SPEC_TA_MAX {
@@ -1513,7 +1515,7 @@ fn spec_collect_type_aliases(items: Option<Box<ItemList>>) with Mut, Panic, Div,
     }
 }
 
-fn spec_ta_is_builtin(name: Name) -> bool {
+fn spec_ta_is_builtin(name: Name) -> bool with Mut, Panic, Div {
     name_eq_lit(name, "i8") || name_eq_lit(name, "i16") || name_eq_lit(name, "i32")
         || name_eq_lit(name, "i64") || name_eq_lit(name, "i128") || name_eq_lit(name, "isize")
         || name_eq_lit(name, "u8") || name_eq_lit(name, "u16") || name_eq_lit(name, "u32")
@@ -1567,7 +1569,11 @@ fn spec_ta_list_needs_expand(opt: Option<Box<TypeExprList>>, depth: i64) -> bool
 }
 
 fn spec_expand_type_alias_inner(te: TypeExpr, depth: i64) -> TypeExpr with Mut, Panic, Div, Alloc {
-    if SPEC_TA_COUNT == 0 || depth > 16 { return te }
+    if SPEC_TA_COUNT == 0 { return te }
+    if depth > 16 {
+        SPEC_TA_HIT_LIMIT = true
+        return te
+    }
     if te.kind == TypeExprKind::TypeReference || te.kind == TypeExprKind::TypeRefMut {
         match te.inner {
             None => { return te }
@@ -1603,7 +1609,10 @@ fn spec_expand_type_alias_inner(te: TypeExpr, depth: i64) -> TypeExpr with Mut, 
 }
 
 fn spec_expand_type_alias_list_inner(opt: Option<Box<TypeExprList>>, depth: i64) -> Option<Box<TypeExprList>> with Mut, Panic, Div, Alloc {
-    if depth > 16 { return opt }
+    if depth > 16 {
+        SPEC_TA_HIT_LIMIT = true
+        return opt
+    }
     match opt {
         None => None
         Some(list) => Some(Box::new(TypeExprList {
@@ -1614,11 +1623,13 @@ fn spec_expand_type_alias_list_inner(opt: Option<Box<TypeExprList>>, depth: i64)
 }
 
 fn spec_expand_type_alias(te: TypeExpr, depth: i64) -> TypeExpr with Mut, Panic, Div, Alloc {
+    SPEC_TA_HIT_LIMIT = false
     if !spec_ta_needs_expand(te, depth) { return te }
     spec_expand_type_alias_inner(te, depth)
 }
 
 fn spec_expand_type_alias_list(opt: Option<Box<TypeExprList>>, depth: i64) -> Option<Box<TypeExprList>> with Mut, Panic, Div, Alloc {
+    SPEC_TA_HIT_LIMIT = false
     if !spec_ta_list_needs_expand(opt, depth) { return opt }
     spec_expand_type_alias_list_inner(opt, depth)
 }
@@ -1662,7 +1673,9 @@ fn spec_render_type_string_canon(ety: TypeExpr) -> string with Mut, Panic, Div, 
 }
 
 fn spec_render_type_string(te: TypeExpr) -> string with Mut, Panic, Div, Alloc {
-    spec_render_type_string_canon(spec_expand_type_alias(te, 0))
+    let ety = spec_expand_type_alias(te, 0)
+    if SPEC_TA_HIT_LIMIT { return "" }
+    spec_render_type_string_canon(ety)
 }
 
 // Source spelling of a type for diagnostics (`()`, `&T`, `&!T`, `B<a, b>`);
@@ -1742,7 +1755,9 @@ fn spec_mangle_name_canon(base: Name, targs: Option<Box<TypeExprList>>) -> Name 
 }
 
 fn spec_mangle_name(base: Name, targs: Option<Box<TypeExprList>>) -> Name with Mut, Panic, Div, Alloc {
-    spec_mangle_name_canon(base, spec_expand_type_alias_list(targs, 0))
+    let etargs = spec_expand_type_alias_list(targs, 0)
+    if SPEC_TA_HIT_LIMIT { return empty_name() }
+    spec_mangle_name_canon(base, etargs)
 }
 
 // Length-prefix every source name; tag every constructor and delimit every
@@ -1853,11 +1868,15 @@ fn spec_fn_args_key_canon(args: Option<Box<TypeExprList>>) -> string with Mut, P
 }
 
 fn spec_fn_type_key(te: TypeExpr) -> string with Mut, Panic, Div, Alloc {
-    spec_fn_type_key_canon(spec_expand_type_alias(te, 0))
+    let ety = spec_expand_type_alias(te, 0)
+    if SPEC_TA_HIT_LIMIT { return "" }
+    spec_fn_type_key_canon(ety)
 }
 
 fn spec_fn_args_key(args: Option<Box<TypeExprList>>) -> string with Mut, Panic, Div, Alloc {
-    spec_fn_args_key_canon(spec_expand_type_alias_list(args, 0))
+    let eargs = spec_expand_type_alias_list(args, 0)
+    if SPEC_TA_HIT_LIMIT { return "" }
+    spec_fn_args_key_canon(eargs)
 }
 
 fn spec_fn_key_canon(base: Name, args: Option<Box<TypeExprList>>) -> Name with Mut, Panic, Div, Alloc {
@@ -1871,7 +1890,9 @@ fn spec_fn_key_canon(base: Name, args: Option<Box<TypeExprList>>) -> Name with M
 }
 
 fn spec_fn_key(base: Name, args: Option<Box<TypeExprList>>) -> Name with Mut, Panic, Div, Alloc {
-    spec_fn_key_canon(base, spec_expand_type_alias_list(args, 0))
+    let eargs = spec_expand_type_alias_list(args, 0)
+    if SPEC_TA_HIT_LIMIT { return empty_name() }
+    spec_fn_key_canon(base, eargs)
 }
 
 fn spec_fn_instance_find(slot: i64, key: Name) -> i64 with Mut, Panic, Div {
@@ -2504,6 +2525,11 @@ fn spec_ensure_instance(base_name: Name, targs: Option<Box<TypeExprList>>) with 
     let gt_idx = spec_generic_table_find(base_name)
     if gt_idx < 0 { return }
     let exp_targs = spec_expand_type_alias_list(targs, 0)
+    if SPEC_TA_HIT_LIMIT {
+        SPEC_GF_POISONED[gt_idx as usize] = true
+        SPEC_UNSOUND_POISON = true
+        return
+    }
     if spec_type_args_count(exp_targs) != spec_generic_table_tp_count(gt_idx) { return }
     let key = spec_fn_key_canon(base_name, exp_targs)
     if spec_name_is_empty(key) {
