@@ -3,7 +3,7 @@
 fMRI analysis pipeline.
 
 ## Functions
-- NIfTI loading
+- NIfTI loading and writing (`nifti.sio`): NIfTI-1/2 reader and writer with header units typed and converted to mm and s, integer scaling, qform/sform affines, plus the bounded uint8 fixture layer the S0 gates use. Bounds: single-file `.nii`; writer datatypes 2/4/16/64 up to an 8 MiB output buffer.
 - Preprocessing
 - Atlas parcellation (AAL, Desikan-Killiany)
 - Connectivity with epistemic uncertainty

@@ -1,0 +1,74 @@
+// L11/B1 driver: decode a .nii with fmri::nifti and dump it for the C++23
+// twin (tests/stdlib/fmri/twins/b1_nifti_twin.cpp).
+//
+// usage: nifti_b1_eval <in.nii> <out.f64>
+// out.f64 (little-endian f64): nx ny nz nt datatype dx_mm dy_mm dz_mm tr_s
+// affine[16] row-major, then the decoded voxels.
+
+use fmri::nifti::{
+    NiftiVolume, nifti_load_volume, nifti_volume_status, nifti_volume_len,
+    nifti_volume_at, nifti_volume_affine_at, nifti_volume_close
+}
+
+fn put_f64_le(buf: &![i8; 8388608], off: i64, v: f64) with Mut, Panic {
+    let bits = f64_to_bits(v)
+    var i: i64 = 0
+    while i < 8 {
+        buf[off + i] = ((bits >> (i * 8)) & 255) as i8
+        i = i + 1
+    }
+}
+
+fn dump(vol: &NiftiVolume, out_path: string) -> i32 with IO, Mut, Panic {
+    let n = nifti_volume_len(vol)
+    let total = (25 + n) * 8
+    if total > 8388608 {
+        return 3
+    }
+    var buf: [i8; 8388608] = [0; 8388608]
+    put_f64_le(&!buf, 0, vol.nx as f64)
+    put_f64_le(&!buf, 8, vol.ny as f64)
+    put_f64_le(&!buf, 16, vol.nz as f64)
+    put_f64_le(&!buf, 24, vol.nt as f64)
+    put_f64_le(&!buf, 32, vol.datatype as f64)
+    put_f64_le(&!buf, 40, vol.dx_mm)
+    put_f64_le(&!buf, 48, vol.dy_mm)
+    put_f64_le(&!buf, 56, vol.dz_mm)
+    put_f64_le(&!buf, 64, vol.tr_s)
+    var r: i64 = 0
+    while r < 4 {
+        var c: i64 = 0
+        while c < 4 {
+            put_f64_le(&!buf, 72 + (r * 4 + c) * 8, nifti_volume_affine_at(vol, r, c))
+            c = c + 1
+        }
+        r = r + 1
+    }
+    var i: i64 = 0
+    while i < n {
+        put_f64_le(&!buf, 200 + i * 8, nifti_volume_at(vol, i))
+        i = i + 1
+    }
+    if write_file(out_path, buf, total) < 0 {
+        return 4
+    }
+    0
+}
+
+fn main() -> i32 with IO, Alloc, Mut, Panic, Div {
+    if arg_count() != 2 {
+        println("usage: nifti_b1_eval <in.nii> <out.f64>")
+        return 64
+    }
+    var vol = nifti_load_volume(get_arg(0), 67108864)
+    var rc = 0
+    if nifti_volume_status(&vol) != 0 {
+        print("B1_EVAL_ERR code=")
+        println(nifti_volume_status(&vol))
+        rc = 2
+    } else {
+        rc = dump(&vol, get_arg(1))
+    }
+    nifti_volume_close(vol)
+    rc
+}
