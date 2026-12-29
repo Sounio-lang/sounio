@@ -13,30 +13,37 @@ Sounio is **self-hosted and prebuilt**. There is no Rust or Cargo build (`Cargo.
 
 ## 1. Linux x86-64 Quick Setup
 
-```bash
-git clone https://github.com/Sounio-lang/sounio.git
-cd sounio
-
-# Decompress and SHA-256 verify bin/madaros-linux-x86_64
-bash scripts/lib/materialize_madaros_prebuilt.sh
-
-./bin/souc --version
-./bin/souc info
-./bin/souc check examples/hello.sio
-./bin/souc run examples/hello.sio
-```
-
-When running `./bin/souc` from outside the repository root, export `SOUNIO_STDLIB_PATH`:
+On **Linux x86-64**, start in a writable directory with Git, HTTPS CA certificates, Bash, gzip and GNU coreutils. Install Node.js for the launcher’s advisory checks. Stay in the repository root after `cd sounio`. Stop if a command fails.
 
 ```bash
-export SOUNIO_STDLIB_PATH=/path/to/sounio/stdlib
+git clone --depth 1 https://github.com/Sounio-lang/sounio.git &&
+cd sounio &&
+./bin/souc info &&
+./bin/souc --version &&
+cat > hello.sio <<'EOF' &&
+fn main() -> i32 with IO {
+    println("Hello, Sounio")
+    return 0
+}
+EOF
+./bin/souc check hello.sio &&
+./bin/souc compile hello.sio -o hello.elf &&
+./hello.elf &&
+./bin/souc run hello.sio
 ```
 
-Optional user-local install target (`Makefile:247-250`):
+Look for `check: OK`. `compile` writes the executable without running it. `./hello.elf` prints `Hello, Sounio` and exits with status 0. `run` builds a temporary executable and prints the same greeting after the compiler logs.
+
+An `E-SRB-000` warning with `mode=advisory verdict=UNKNOWN` means the science boundary could not be classified. It is separate from the type check and program output.
+
+Keep the checkout: [`make install`](../../Makefile) copies only the launcher, not its supporting scripts or compiler. See [INSTALL.md](../../INSTALL.md#linux-x86-64) to verify the checksum. If you need to work elsewhere, save the root path before changing directories:
 
 ```bash
-make install   # installs bin/souc to ~/.local/bin/souc (keep SOUNIO_STDLIB_PATH set)
+export SOUNIO_STDLIB_PATH="$PWD/stdlib"
+SOUNIO_ROOT="$PWD"
 ```
+
+Then invoke `"$SOUNIO_ROOT/bin/souc"` instead of `./bin/souc`.
 
 ## 2. macOS Apple Silicon
 

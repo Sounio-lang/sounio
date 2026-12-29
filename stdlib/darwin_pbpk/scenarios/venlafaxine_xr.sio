@@ -4,6 +4,10 @@
 //   matrix_er (Korsmeyer-Peppas) → GI absorption → parent PBPK28
 //   → CYP2D6 formation → ODV PBPK28 → ODV/parent PGx readout
 //
+// The description below covers the original dissertation API. For the
+// versioned literature comparison see vfx_portal_interval and
+// docs/audit/VENLAFAXINE_XR_PORTAL_V2.md.
+//
 // Operator splitting per step (Lie-Trotter, same pattern as semaglutide_sc_depot):
 //   1. Matrix releases dissolved dose to gut pool
 //   2. First-order absorption (ka) from gut pool → parent blood input
@@ -34,6 +38,7 @@
 
 use darwin_pbpk::core::pbpk28_params::*
 use darwin_pbpk::tsit5_pbpk28::*
+use darwin_pbpk::theta_pbpk28::*
 use darwin_pbpk::release::matrix_er::*
 use darwin_pbpk::drugs::venlafaxine::*
 use darwin_pbpk::pgx::cyp2d6_venlafaxine::*
@@ -47,10 +52,10 @@ pub struct VenlafaxineXrScenario {
     pub odv:    PBPKState28,
     gut_mg: f64,
     pheno:  i32,
-    // Fluxes of the most recent step (mg): absorbed into parent blood, and
-    // parent converted to ODV. Read by the steady-state audit.
+    // Last step (mg). The hepatic loss includes competing pathways in v2.
+    // Only the yield-weighted share enters ODV in that model.
     last_absorbed_mg: f64,
-    last_formed_mg:   f64,
+    last_hepatic_mg:   f64,
 }
 
 pub fn vfx_scenario_init(pheno: i32) -> VenlafaxineXrScenario {
@@ -60,7 +65,7 @@ pub fn vfx_scenario_init(pheno: i32) -> VenlafaxineXrScenario {
         gut_mg: 0.0,
         pheno:  pheno,
         last_absorbed_mg: 0.0,
-        last_formed_mg:   0.0,
+        last_hepatic_mg:   0.0,
     }
 }
 
@@ -93,16 +98,49 @@ pub fn vfx_parent_step_with_formation(
     return pbpk28_full_cn_step_sink_mut(parent, pp, parent_input, dt, vfx_liver_organ(), cl_form)
 }
 
-// One split step given the mass `released_mg` the matrix dissolves into the gut
-// over [t, t + dt] (summed over every dose on board). Records the step's
-// absorbed and formed masses in the returned scenario for the steady-state
-// audit below.
-fn vfx_step_released(
+// XR revision 2. These are relative exposure predictions, not measured
+// enzyme abundances. Use ODV/V relative AUC as a proxy for formation
+// capacity at fixed CYP2C19 AS 2, CYP2D6 AS 0, 1, 2 and 3 (PMID 38443631).
+// The Shams comparison bands are not inputs.
+fn vfx_portal_scale(pheno: i32) -> f64 with Div {
+    if pheno == 0 { return 0.17 / 3.65 }
+    if pheno == 1 { return 0.75 / 1.84 }
+    if pheno == 3 { return 1.11 / 0.61 }
+    return 1.0
+}
+
+// Configuration C in VENLAFAXINE_PGX_STRUCTURE_AUDIT_2026-09-26.md,
+// with an independent phenotype scale. The competing hepatic pathway
+// removes parent without feeding ODV. Only renal clearance is central.
+fn vfx_portal_hepatic(pheno: i32) -> f64 with Div {
+    return 83.0 * vfx_portal_scale(pheno) + 13.0
+}
+
+fn vfx_portal_yield(pheno: i32) -> f64 with Div {
+    let fraction = 43.0 * vfx_portal_scale(pheno) / vfx_portal_hepatic(pheno)
+    return fraction * (263.38 / 277.40)
+}
+
+// Convert venous clearance to a sink on organ-average concentrations.
+// Finite permeability remains in the compartment solve.
+fn vfx_portal_sink(pheno: i32, p: PBPKParams28) -> f64 with Div, Panic {
+    let f = p.vasc_frac[1]
+    return vfx_portal_hepatic(pheno) / (f + (1.0 - f) * p.kp[1])
+}
+
+// Configuration C calibrates ODV clearance from an apparent 0.38 L/h/kg
+// and the nominal 43/100 fraction. This is NOT an IV clearance measurement.
+fn vfx_portal_odv_cl() -> f64 { return 0.43 * 0.38 * 70.0 }
+
+// One split step with summed release from all doses on board.
+fn vfx_step_model(
+    portal: bool,
     scen: VenlafaxineXrScenario,
     released_mg: f64,
     dt: f64
 ) -> VenlafaxineXrScenario with Mut, Div, Panic {
-    let op = vfx_odv_params(scen.pheno)
+    var op = vfx_odv_params(scen.pheno)
+    if portal { op.cl_central = vfx_portal_odv_cl() }
     let f_abs = venlafaxine_f_oral_xr()
     let ka = venlafaxine_ka_abs()
 
@@ -111,19 +149,33 @@ fn vfx_step_released(
 
     // 2. First-order absorption from gut pool; F applied to absorbed fraction.
     let frac_abs = 1.0 - mer_exp_neg(0.0 - ka * dt)
-    let absorb_amt = f_abs * gut * frac_abs
-    gut = gut - absorb_amt
+    // For portal delivery the gut loses the full released fraction.
+    // The label gives a lower bound of 92% absorbed and F about 45%.
+    // The hepatic sink handles first pass, so do not apply F again.
+    let leaving = gut * frac_abs
+    let absorb_amt = if portal { 0.92 * leaving } else { f_abs * gut * frac_abs }
+    gut = gut - (if portal { leaving } else { absorb_amt })
     if gut < 0.0 { gut = 0.0 }
 
     let parent_input = absorb_amt / dt
 
     // 3. Parent transport + CYP2D6 formation sink on the liver, one implicit solve.
     var out_parent = scen.parent
-    let form_mg = vfx_parent_step_with_formation(&!out_parent, scen.pheno, parent_input, dt)
-
-    // 4. ODV receives exactly the parent mass converted in step 3.
-    let odv_input = form_mg / dt
-    var out_odv = pbpk28_full_cn_step(scen.odv, op, odv_input, dt)
+    var hepatic_mg = 0.0
+    var out_odv = scen.odv
+    if portal {
+        var pp = vfx_parent_params(scen.pheno)
+        pp.cl_central = 4.0
+        // Backward Euler keeps the stiff vascular route positive. Use
+        // the corresponding right endpoint rule throughout the audit.
+        var ledger = pbpk28_ledger_zero()
+        hepatic_mg = pbpk28_theta_step_routed_sink_mut(&!out_parent, pp, parent_input, 1, dt, 1.0, 1, vfx_portal_sink(scen.pheno, pp), &!ledger)
+        pbpk28_theta_step_mut(&!out_odv, op, hepatic_mg * vfx_portal_yield(scen.pheno) / dt, dt, 1.0, &!ledger)
+        if ledger.neg_mass > 0.0 || ledger.rejected_input > 0.0 { panic("invalid portal solve") }
+    } else {
+        hepatic_mg = vfx_parent_step_with_formation(&!out_parent, scen.pheno, parent_input, dt)
+        out_odv = pbpk28_full_cn_step(scen.odv, op, hepatic_mg / dt, dt)
+    }
 
     VenlafaxineXrScenario {
         parent: out_parent,
@@ -131,8 +183,16 @@ fn vfx_step_released(
         gut_mg: gut,
         pheno:  scen.pheno,
         last_absorbed_mg: absorb_amt,
-        last_formed_mg:   form_mg,
+        last_hepatic_mg:   hepatic_mg,
     }
+}
+
+fn vfx_step_released(
+    scen: VenlafaxineXrScenario,
+    released_mg: f64,
+    dt: f64
+) -> VenlafaxineXrScenario with Mut, Div, Panic {
+    return vfx_step_model(false, scen, released_mg, dt)
 }
 
 fn vfx_strang_step(
@@ -339,8 +399,45 @@ pub fn vfx_ss_interval(
     tau: f64,
     dt: f64
 ) -> VfxSsInterval with Mut, Div, Panic {
-    let pp = vfx_parent_params(pheno)
-    let op = vfx_odv_params(pheno)
+    return vfx_model_interval(false, pheno, rel, n_doses, tau, dt)
+}
+
+// XR v2 uses right-endpoint quadrature with backward Euler. Summing
+// the steps gives the same DC balance as above with S = dt sum(x_next).
+// The ODV yield is at most one, so the parent mass error bound still
+// applies even though part of the hepatic loss is diverted.
+pub fn vfx_portal_interval(pheno: i32, dt: f64) -> VfxSsInterval with Mut, Div, Panic {
+    if pheno < 0 || pheno > 3 || !(dt > 0.0 && dt <= 24.0) { panic("invalid portal regimen") }
+    return vfx_model_interval(true, pheno, venlafaxine_xr_matrix_gohel2008(), 10, 24.0, dt)
+}
+
+// At steady state portal input U enters the hepatic vascular space.
+// Blood balance gives Q Cv = (Q + CLc) Cb. Tissue equilibrium gives
+// Ct/Cv = PS / (PS/Kp + CLsink Vt/V). ODV input is yield * CLsink * Cavg.
+pub fn vfx_portal_closed_form(pheno: i32) -> f64 with Mut, Div, Panic {
+    if pheno < 0 || pheno > 3 { panic("invalid portal phenotype") }
+    let p = vfx_parent_params(pheno)
+    let cl = vfx_portal_sink(pheno, p)
+    let fv = p.vasc_frac[1]
+    let tau = p.ps[1] / (p.ps[1] / p.kp[1] + cl * (1.0 - fv))
+    let central = 4.0
+    return vfx_portal_yield(pheno) * cl * (fv + (1.0 - fv) * tau) * (1.0 + central / p.q[1]) / vfx_portal_odv_cl()
+}
+
+fn vfx_model_interval(
+    portal: bool,
+    pheno: i32,
+    rel: MatrixReleaseModel,
+    n_doses: i32,
+    tau: f64,
+    dt: f64
+) -> VfxSsInterval with Mut, Div, Panic {
+    var pp = vfx_parent_params(pheno)
+    var op = vfx_odv_params(pheno)
+    if portal {
+        pp.cl_central = 4.0
+        op.cl_central = vfx_portal_odv_cl()
+    }
     let h = 0.5 * dt
     let vb = pp.v_ref[0]
     if !(n_doses >= 1 && dt > 0.0 && tau >= dt) {
@@ -355,7 +452,7 @@ pub fn vfx_ss_interval(
     var s = vfx_scenario_init(pheno)
     var n: i64 = 0
     while n < n_warm {
-        s = vfx_step_released(s, vfx_released_qtau(rel, n_doses, steps_per_tau, n, dt), dt)
+        s = vfx_step_model(portal, s, vfx_released_qtau(rel, n_doses, steps_per_tau, n, dt), dt)
         n = n + 1
     }
 
@@ -371,16 +468,19 @@ pub fn vfx_ss_interval(
         let mo0 = pbpk28_total_mass(s.odv, op)
         let cp0 = s.parent.cv[0]
         let co0 = s.odv.cv[0]
-        s = vfx_step_released(s, vfx_released_qtau(rel, n_doses, steps_per_tau, n, dt), dt)
+        s = vfx_step_model(portal, s, vfx_released_qtau(rel, n_doses, steps_per_tau, n, dt), dt)
         let cp1 = s.parent.cv[0]
         let co1 = s.odv.cv[0]
-        auc_p = auc_p + h * (cp0 + cp1)
-        auc_o = auc_o + h * (co0 + co1)
+        let ap = if portal { dt * cp1 } else { h * (cp0 + cp1) }
+        let ao = if portal { dt * co1 } else { h * (co0 + co1) }
+        auc_p = auc_p + ap
+        auc_o = auc_o + ao
         var rp = pbpk28_total_mass(s.parent, pp)
-            - (mp0 + s.last_absorbed_mg - h * pp.cl_central * (cp0 + cp1) - s.last_formed_mg)
+            - (mp0 + s.last_absorbed_mg - pp.cl_central * ap - s.last_hepatic_mg)
         if rp < 0.0 { rp = 0.0 - rp }
+        let delivered = if portal { s.last_hepatic_mg * vfx_portal_yield(pheno) } else { s.last_hepatic_mg }
         var ro = pbpk28_total_mass(s.odv, op)
-            - (mo0 + s.last_formed_mg - h * op.cl_central * (co0 + co1))
+            - (mo0 + delivered - op.cl_central * ao)
         if ro < 0.0 { ro = 0.0 - ro }
         res_p = res_p + rp
         res_o = res_o + ro
