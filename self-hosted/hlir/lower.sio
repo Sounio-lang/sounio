@@ -2387,6 +2387,46 @@ pub fn hlir_lower_expr_list(
     }
 }
 
+// The then-arm of an `if` expression when it is exactly one literal expression.
+// Returns (state, then-literal, both-arms-are-literals).
+// Walk a then-arm whose statements must all be literal expressions; returns the last
+// one. Written without outer-variable mutation: an assignment inside a `match` arm does
+// not reach the enclosing scope here.
+fn hlir_if_lit_walk(list: Box<StmtList>, none: Expr) -> (Expr, bool) {
+    match (*list).tail {
+        Some(t) => { return hlir_if_lit_walk(t, none) }
+        None => {
+            match (*list).head.expr {
+                Some(x) => { return (*x, true) }
+                None => { return (none, false) }
+            }
+        }
+    }
+}
+
+fn hlir_lower_if_literal_arms(state: HlirLowerState, expr: Expr) -> (HlirLowerState, Expr, bool) with Mut, Panic, Div, Alloc {
+    let zero = Span { file_id: 0, start: 0, end: 0 }
+    let none = mk_expr(ExprKind::ExprError, zero)
+    match expr.block {
+        Some(b) => {
+            match (*b).stmts {
+                Some(l) => {
+                    let r = hlir_if_lit_walk(l, none)
+                    if !r.1 { return (state, none, false) }
+                    match expr.else_expr {
+                        Some(e) => {
+                            return (state, r.0, true)
+                        }
+                        None => { return (state, none, false) }
+                    }
+                }
+                None => { return (state, none, false) }
+            }
+        }
+        None => { return (state, none, false) }
+    }
+}
+
 // HlirName and Name are structurally identical; the hash helper takes the AST form.
 fn hlir_ast_name_from_hlir(n: HlirName) -> Name {
     Name { buf: n.buf, len: n.len }
@@ -3189,6 +3229,20 @@ pub fn hlir_lower_expr(state: HlirLowerState, expr: Expr) -> (HlirLowerState, i6
     }
 
     if expr.kind == ExprKind::ExprIf {
+        // Both arms a bare literal: a select evaluates both unconditionally, which is
+        // exact when neither arm can have an effect. Anything else keeps the block and
+        // phi path.
+        let lit_pair = hlir_lower_if_literal_arms(s, expr)
+        if lit_pair.2 {
+            let cond_pair = hlir_lower_expr_opt(lit_pair.0, expr.left)
+            var s2 = cond_pair.0
+            let tv = hlir_lower_expr(s2, lit_pair.1)
+            s2 = tv.0
+            let ev_pair = hlir_lower_expr_opt(s2, expr.else_expr)
+            s2 = ev_pair.0
+            let sel_ty = hlir_lower_value_type(s2, tv.1)
+            return hlir_lower_select(s2, cond_pair.1, tv.1, ev_pair.1, sel_ty)
+        }
         let cond_pair = hlir_lower_expr_opt(s, expr.left)
         s = cond_pair.0
         let ifb = hlir_lower_if_begin(s, cond_pair.1)

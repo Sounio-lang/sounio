@@ -174,9 +174,9 @@ lowered call_inline_nested 'setp\.lt\.f64 %p[0-9]+, %fd[0-9]+, %fd[0-9]+;' 'cvt\
 # An if-expression value is a phi: the merged register is written at the end of each
 # predecessor, before its branch, and read in the merge block. The golden pins that
 # placement; the pattern only checks the copy form exists at all.
-lowered if_value           'mov\.f64 %fd[0-9]+, %fd[0-9]+;' 'cvt\.[a-z0-9]+\.pred'
+lowered if_value           'selp\.f64 %fd[0-9]+, %fd[0-9]+, %fd[0-9]+, %p[0-9]+;' 'cvt\.[a-z0-9]+\.pred'
 # The same, nested and on f64: every merged register stays in %fd.
-lowered if_value_nested    'st\.global\.f64 \[%rd[0-9]+\], %fd[0-9]+;' 'cvt\.[a-z0-9]+\.pred'
+lowered if_value_nested    'selp\.f64 %fd[0-9]+, %fd[0-9]+, %fd[0-9]+, %p[0-9]+;' 'cvt\.[a-z0-9]+\.pred'
 # A block expression's value is its tail; it used to be unit, so `y` stored 0.
 lowered block_value        'st\.global\.f64 \[%rd[0-9]+\], %fd[0-9]+;' 'st\.global\.s64'
 # `match` used to lower only its first arm, unconditionally, for every thread. It is

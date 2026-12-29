@@ -682,7 +682,7 @@ it fixes anything. Line numbers are as measured at `3868c1805`.
   and global load/store through a slice parameter. Every one of those is pinned
   by a golden in `tests/gpu/gate_ptx_scalar_literals.sh` or
   `tests/gpu/gate_ptx_codegen.sh`.
-- **What still refuses.** `select` and algebraic-effect operations. Codegen refusals name the construct; the
+- **What still refuses.** Algebraic-effect operations. Codegen refusals name the construct; the
   aggregate and `select` shapes are refused earlier, at HLIR lowering, as
   `HLIR_LOWERING_REFUSED`. Either way no PTX is written.
 - **Array literals — CLOSED (2026-12-29).** An array literal lives in a
@@ -702,6 +702,14 @@ it fixes anything. Line numbers are as measured at `3868c1805`.
   collide share a slot, and a field read through anything but a literal or a
   `var` slot falls back to `i64`. Pins: `struct_local` and
   `struct_local_assign` in `tests/gpu/gate_ptx_scalar_literals.sh`.
+- **`if`-expression with two bare arms — CLOSED as a select (2026-12-29).**
+  When both arms are a single bare expression, the value is a `selp` instead of
+  a branch pair and a phi. **Both arms are then evaluated unconditionally**, so
+  an arm containing a call runs on both paths — that is the cost of the shape,
+  and the phi path is still used whenever an arm has more than one statement.
+  Pins: `if_value` and `if_value_nested` in
+  `tests/gpu/gate_ptx_scalar_literals.sh`. `HLIR_OP_SELECT` is also lowered in
+  the emitter now, which it was not before.
 - **Tuple literals — CLOSED (2026-12-29).** A tuple is lowered as a struct whose
   field names are the element indices, so `t.0` hashes to the slot the literal
   wrote and the struct path carries it. It inherits that path's bounds: the
