@@ -18263,6 +18263,14 @@ fn checker_check_call_args_inplace(c: *mut Checker, args: ExprListHandle, params
     checker_check_args_contract_inplace(c, args, params, expected_count, call_span, ns_watch_idx, false)
 }
 
+fn checker_materialize_shared_arg(arg: ExprListHandle) with Mut, Panic, Div, Alloc, IO {
+    let value = (*arg.ptr).head
+    var loan = mk_expr(ExprKind::ExprUnary, value.span)
+    loan.un_op = UnaryOp::OpRef
+    loan.left = Some(Box::new(value))
+    (*arg.ptr).head = loan
+}
+
 fn checker_check_args_contract_inplace(c: *mut Checker, args: ExprListHandle, params: FnParamListHandle, expected_count: i64, call_span: Span, ns_watch_idx: i64, forwards_once: bool) with Mut, Panic, Div, Alloc, IO {
     var current = args
     var forwarded_id: i64 = -1
@@ -18371,6 +18379,12 @@ fn checker_check_args_contract_inplace(c: *mut Checker, args: ExprListHandle, pa
             print("   = note: a closure with linear captures requires a single direct forward of its arguments\n")
         }
         checker_check_call_arg_post_inplace(c, call_span, arg_expr, arg_ty, param_info.ty, has_param_info, primitive_exact, implicit_borrow)
+        // Preserve the checked shared loan in the expression consumed by IR.
+        // References already carry an address and must not be wrapped again.
+        if implicit_borrow && param_info.ty.kind == TypeKind::TyRef &&
+           (arg_ty.kind == TypeKind::TyI64 || arg_ty.kind == TypeKind::TyBool) {
+            checker_materialize_shared_arg(current)
+        }
         current = expr_list_handle_next(current)
         idx = idx + 1
     }
