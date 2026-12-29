@@ -10699,11 +10699,17 @@ fn checker_expr_provenance_opt(c: *mut Checker, opt: Option<Box<Expr> >) -> i64 
 // Evaluate a closed, pure integer expression over the current history.
 // For a primitive observation only the interval matters. After a projection
 // a linear term names its distinct certificate, even if two intervals agree.
+struct HistoryPower {
+    id: i64, exponent: i64, next: i64,
+}
 struct HistoryTerm {
-    coeff: i64, x: i64, y: i64, tail: Option<Box<HistoryTerm> >,
+    coeff: i64, powers: i64, tail: Option<Box<HistoryTerm> >,
 }
 struct HistoryValue {
-    low: i64, high: i64, terms: Option<Box<HistoryTerm> >,
+    // A sorted set of directly projected certificates. Each exponent is one.
+    // Normalization can erase a coefficient but never a certificate ceiling.
+    dependencies: i64,
+    raw: bool, derived: bool, low: i64, high: i64, terms: Option<Box<HistoryTerm> >,
 }
 struct HistoryLocal {
     name: Name, value: i64, tail: Option<Box<HistoryLocal> >,
@@ -10723,9 +10729,19 @@ fn history_before(earlier: i64, later: i64) -> bool with Mut, Panic, Div {
     false
 }
 
-fn history_value(lo: i64, hi: i64, terms: Option<Box<HistoryTerm> >) -> i64 with Mut, Alloc {
-    let p = Box::new(HistoryValue { low: lo, high: hi, terms: terms })
+fn history_value(lo: i64, hi: i64, raw: bool, derived: bool) -> i64 with Mut, Alloc {
+    let p = Box::new(HistoryValue { dependencies: 0, low: lo, high: hi, raw: raw, derived: derived, terms: None })
     (p as *mut HistoryValue) as i64
+}
+
+fn history_atom(lo: i64, hi: i64, id: i64, raw: bool) -> i64 with Mut, Alloc {
+    let v = history_value(lo,hi,raw,id != 0 && !raw)
+    let p = v as *mut HistoryValue
+    let powers = if id == 0 { 0 } else { history_power(id,1,0) }
+    if !raw { (*p).dependencies = powers }
+    let coeff = if id == 0 { lo } else { 1 }
+    (*p).terms = Some(Box::new(HistoryTerm { coeff: coeff, powers: powers, tail: None }))
+    v
 }
 
 fn history_product_fits(a: i64,b: i64) -> bool with Mut, Panic, Div {
@@ -10751,6 +10767,106 @@ fn history_plus_fits(a: i64,b: i64,sub: bool) -> bool with Mut, Panic, Div {
     a <= top-b
 }
 
+// Immutable monomials store positive exponents in increasing binding-ID
+// order. Source identity is the PrefixBinding, never the observed integer.
+fn history_power(id: i64, exponent: i64, next: i64) -> i64 with Mut, Alloc {
+    let p = Box::new(HistoryPower { id: id, exponent: exponent, next: next })
+    (p as *mut HistoryPower) as i64
+}
+
+fn history_merge_powers(left: i64, right: i64, union_only: bool) -> i64 with Mut, Panic, Div, Alloc {
+    var a = left
+    var b = right
+    var head: i64 = 0
+    var last: i64 = 0
+    while a != 0 && b != 0 {
+        let u = a as *mut HistoryPower
+        let v = b as *mut HistoryPower
+        var node: i64 = 0
+        if (*u).id == (*v).id {
+            var degree: i64 = 1
+            if !union_only {
+                if !history_plus_fits((*u).exponent,(*v).exponent,false) { return 0-1 }
+                degree = (*u).exponent+(*v).exponent
+            }
+            node = history_power((*u).id,degree,0)
+            a = (*u).next
+            b = (*v).next
+        } else if (*u).id < (*v).id {
+            node = history_power((*u).id,(*u).exponent,0)
+            a = (*u).next
+        } else {
+            node = history_power((*v).id,(*v).exponent,0)
+            b = (*v).next
+        }
+        if last == 0 { head = node }
+        else {
+            let prev = last as *mut HistoryPower
+            (*prev).next = node
+        }
+        last = node
+    }
+    let rest = if a == 0 { b } else { a }
+    if last == 0 { return rest }
+    let prev = last as *mut HistoryPower
+    (*prev).next = rest
+    head
+}
+
+fn history_same_powers(left: i64, right: i64) -> bool with Mut {
+    var a = left
+    var b = right
+    while a != b {
+        if a == 0 || b == 0 { return false }
+        let u = a as *mut HistoryPower
+        let v = b as *mut HistoryPower
+        if (*u).id != (*v).id || (*u).exponent != (*v).exponent { return false }
+        a = (*u).next
+        b = (*v).next
+    }
+    true
+}
+
+// Only the fresh result owns mutable coefficients. Never modify a helper
+// argument or a local reused by several branches of the expression.
+fn history_accumulate(out: *mut HistoryValue, powers: i64, coeff: i64, sub: bool) -> bool with Mut, Panic, Div, Alloc {
+    if coeff == 0 { return true }
+    var cur = (*out).terms
+    while true {
+        match cur {
+            Some(m) => {
+                if history_same_powers((*m).powers,powers) {
+                    let p = m as *mut HistoryTerm
+                    if !history_plus_fits((*p).coeff,coeff,sub) { return false }
+                    if sub { (*p).coeff = (*p).coeff-coeff }
+                    else { (*p).coeff = (*p).coeff+coeff }
+                    return true
+                }
+                cur = (*m).tail
+            }
+            None => break
+        }
+    }
+    if !history_plus_fits(0,coeff,sub) { return false }
+    let initial = if sub { 0-coeff } else { coeff }
+    (*out).terms = Some(Box::new(HistoryTerm { coeff: initial, powers: powers, tail: (*out).terms }))
+    true
+}
+
+fn history_sum_terms(out: *mut HistoryValue, src: *mut HistoryValue, sub: bool) -> bool with Mut, Panic, Div, Alloc {
+    var cur = (*src).terms
+    while true {
+        match cur {
+            Some(p) => {
+                if !history_accumulate(out,(*p).powers,(*p).coeff,sub) { return false }
+                cur = (*p).tail
+            }
+            None => break
+        }
+    }
+    true
+}
+
 fn history_binary(left: i64, right: i64, op: BinaryOp) -> i64 with Mut, Panic, Div, Alloc {
     if left == 0 || right == 0 { return 0 }
     let a = left as *mut HistoryValue
@@ -10760,21 +10876,13 @@ fn history_binary(left: i64, right: i64, op: BinaryOp) -> i64 with Mut, Panic, D
         let first = if sub { (*b).high } else { (*b).low }
         let last = if sub { (*b).low } else { (*b).high }
         if !history_plus_fits((*a).low,first,sub) || !history_plus_fits((*a).high,last,sub) { return 0 }
-        var terms = (*a).terms
-        var cur = (*b).terms
-        while true {
-            match cur {
-                Some(p) => {
-                    if sub && (*p).coeff == 0-9223372036854775807-1 { return 0 }
-                    let v = if sub { 0-(*p).coeff } else { (*p).coeff }
-                    terms = Some(Box::new(HistoryTerm { coeff: v, x: (*p).x, y: (*p).y, tail: terms }))
-                    cur = (*p).tail
-                }
-                None => break
-            }
-        }
-        if sub { return history_value((*a).low-first,(*a).high-last,terms) }
-        return history_value((*a).low+first,(*a).high+last,terms)
+        let low = if sub { (*a).low-first } else { (*a).low+first }
+        let high = if sub { (*a).high-last } else { (*a).high+last }
+        let result = history_value(low,high,(*a).raw || (*b).raw,(*a).derived || (*b).derived)
+        let dst = result as *mut HistoryValue
+        (*dst).dependencies = history_merge_powers((*a).dependencies,(*b).dependencies,true)
+        if !history_sum_terms(dst,a,false) || !history_sum_terms(dst,b,sub) { return 0 }
+        return result
     }
     if op != BinaryOp::OpMul { return 0 }
     var lo = 9223372036854775807
@@ -10789,7 +10897,9 @@ fn history_binary(left: i64, right: i64, op: BinaryOp) -> i64 with Mut, Panic, D
         if z > hi { hi = z }
         i = i+1
     }
-    var out: Option<Box<HistoryTerm> > = None
+    let result = history_value(lo,hi,(*a).raw || (*b).raw,(*a).derived || (*b).derived)
+    let dst = result as *mut HistoryValue
+    (*dst).dependencies = history_merge_powers((*a).dependencies,(*b).dependencies,true)
     var outer = (*a).terms
     while true {
         match outer {
@@ -10799,16 +10909,11 @@ fn history_binary(left: i64, right: i64, op: BinaryOp) -> i64 with Mut, Panic, D
                     match inner {
                         Some(q) => {
                             if !history_product_fits((*p).coeff,(*q).coeff) { return 0 }
-                            var x = (*p).x
-                            var y = (*p).y
-                            if x == 0 {
-                                x = (*q).x
-                                y = (*q).y
-                            } else if (*q).x != 0 {
-                                if y != 0 || (*q).y != 0 { return 0 }
-                                y = (*q).x
+                            let coeff = (*p).coeff*(*q).coeff
+                            if coeff != 0 {
+                                let powers = history_merge_powers((*p).powers,(*q).powers,false)
+                                if powers < 0 || !history_accumulate(dst,powers,coeff,false) { return 0 }
                             }
-                            out = Some(Box::new(HistoryTerm { coeff: (*p).coeff*(*q).coeff, x: x, y: y, tail: out }))
                             inner = (*q).tail
                         }
                         None => break
@@ -10819,7 +10924,7 @@ fn history_binary(left: i64, right: i64, op: BinaryOp) -> i64 with Mut, Panic, D
             None => break
         }
     }
-    history_value(lo,hi,out)
+    result
 }
 
 fn history_i64(t: &TypeExpr) -> bool with Mut, Panic, Div, Alloc {
@@ -10832,7 +10937,7 @@ fn history_expr(c: *mut Checker, scope: &HistoryScope, e: &Expr, depth: i64) -> 
     if checker_expr_depth_exceeded(depth) { return 0 }
     if (*e).kind == ExprKind::ExprIntLit {
         let v = (*e).int_val
-        return history_value(v,v,Some(Box::new(HistoryTerm { coeff: v, x: 0, y: 0, tail: None })))
+        return history_atom(v,v,0,false)
     }
     if (*e).kind == ExprKind::ExprIdent {
         var cur = (*scope).locals
@@ -10851,12 +10956,12 @@ fn history_expr(c: *mut Checker, scope: &HistoryScope, e: &Expr, depth: i64) -> 
         let b = id as *mut PrefixBinding
         if !history_before((*b).origin,(*scope).target) { return 0 }
         if (*b).role == 263 {
-            return history_value(0,1,Some(Box::new(HistoryTerm { coeff: 1, x: id, y: 0, tail: None })))
+            return history_atom(0,1,id,true)
         }
         if (*b).role != 266 { return 0 }
         let src = (*b).stake as *mut PrefixBinding
         let domain = (*src).form as *mut HistoryValue
-        return history_value((*domain).low,(*domain).high,Some(Box::new(HistoryTerm { coeff: 1, x: (*b).stake, y: 0, tail: None })))
+        return history_atom((*domain).low,(*domain).high,(*b).stake,false)
     }
     if (*e).kind == ExprKind::ExprBinary {
         let lhs = expr_opt_get((*e).left)
@@ -10980,27 +11085,9 @@ fn history_available(c: *mut Checker, e: &Expr, dst: *mut PrefixBinding, k: i64)
                     if form == 0 { return false }
                     (*dst).form = form
                     let p = form as *mut HistoryValue
-                    var terms = (*p).terms
-                    var raw_read = false
-                    while true {
-                        match terms {
-                            Some(t) => {
-                                var axis: i64 = 0
-                                while axis < 2 {
-                                    let id = if axis == 0 { (*t).x } else { (*t).y }
-                                    if id != 0 {
-                                        let src = id as *mut PrefixBinding
-                                        if (*src).role == 265 { (*dst).derived = true }
-                                        else { raw_read = true }
-                                    }
-                                    axis = axis+1
-                                }
-                                terms = (*t).tail
-                            }
-                            None => break
-                        }
-                    }
-                    if raw_read && (*dst).derived { return false }
+                    // Canceled reads still count for provenance and availability.
+                    (*dst).derived = (*p).derived
+                    if (*p).raw && (*p).derived { return false }
                 } else if index == 2 && k == 265 {
                     // Only intermediate charges need room for a one-past-ceiling sentinel.
                     // Source caps and squared RMS limits are checked separately by the solver.
@@ -11065,13 +11152,21 @@ fn history_expand(id: i64, n: i64, roots: i64, rows: i64, depth: i64) -> i64 wit
         rp_set_word(rows,(row+slot) as usize,1)
     } else {
         let v = (*b).form as *mut HistoryValue
+        var refs = (*v).dependencies
+        while refs != 0 {
+            let dep = refs as *mut HistoryPower
+            if history_expand((*dep).id,n,roots,rows,depth+1) < 0 { return 0-1 }
+            refs = (*dep).next
+        }
         var terms = (*v).terms
         while true {
             match terms {
                 Some(m) => {
                     if (*m).coeff == 0 { terms = (*m).tail continue }
-                    if (*m).y != 0 { return 0-1 }
-                    let src = history_expand((*m).x,n,roots,rows,depth+1)
+                    if (*m).powers == 0 { return 0-1 }
+                    let axis = (*m).powers as *mut HistoryPower
+                    if (*axis).exponent != 1 || (*axis).next != 0 { return 0-1 }
+                    let src = history_expand((*axis).id,n,roots,rows,depth+1)
                     if src < 0 { return 0-1 }
                     var i: i64 = 0
                     while i < n {
@@ -11180,17 +11275,35 @@ fn history_plan(e: &Expr, dst: *mut PrefixBinding, n: i64, t: *mut RobustInput, 
     // between the earliest two distinct direct axes of the final policy.
     var first: i64 = 0-1
     var second: i64 = 0-1
+    var refs = (*v).dependencies
+    while refs != 0 {
+        let dep = refs as *mut HistoryPower
+        let axis = history_expand((*dep).id,n,roots,(*t).limits,0)
+        if axis < 0 { return 450 }
+        if axis > first { second = first first = axis }
+        else if axis != first && axis > second { second = axis }
+        refs = (*dep).next
+    }
     while true {
         match terms {
             Some(m) => {
                 if (*m).coeff == 0 { terms = (*m).tail continue }
-                let a = history_expand((*m).x,n,roots,(*t).limits,0)
-                let b = history_expand((*m).y,n,roots,(*t).limits,0)
+                // The covariance solver needs a homogeneous quadratic after
+                // normalization. Never truncate an unmodeled remainder.
+                if (*m).powers == 0 { return 450 }
+                let x = (*m).powers as *mut HistoryPower
+                var other = (*x).id
+                if (*x).next == 0 {
+                    if (*x).exponent > 2 { return 476 }
+                    if (*x).exponent != 2 { return 450 }
+                } else {
+                    let y = (*x).next as *mut HistoryPower
+                    if (*x).exponent != 1 || (*y).exponent != 1 || (*y).next != 0 { return 476 }
+                    other = (*y).id
+                }
+                let a = history_expand((*x).id,n,roots,(*t).limits,0)
+                let b = history_expand(other,n,roots,(*t).limits,0)
                 if a < 0 || b < 0 { return 450 }
-                if a > first { second = first first = a }
-                else if a != first && a > second { second = a }
-                if b > first { second = first first = b }
-                else if b != first && b > second { second = b }
                 if !history_outer(t,a,b,n,(*m).coeff) { return 450 }
                 terms = (*m).tail
             }
