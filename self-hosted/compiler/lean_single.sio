@@ -2763,6 +2763,11 @@ fn init_unit_table() with Mut, Panic {
     unit_register_h(10356074548,   DIM_FREQ)     // kHz  hash_3(k,H,z)=3000009+107*31+72*62+122*93=3019136
     unit_register_h(108716374442,    DIM_PRESSURE) // Pa
     unit_register_h(57520666493,   DIM_PRESSURE) // kPa  hash_3(k,P,a)=3000009+107*31+80*62+97*93=3017307
+    // Clinical quantity names share the dimensional basis of check/units.sio.
+    unit_register_h(str_lit_hash("mg_dL"), dim_sub(DIM_MASS, DIM_VOLUME))
+    unit_register_h(str_lit_hash("mmol_L"), dim_sub(DIM_AMOUNT, DIM_VOLUME))
+    unit_register_h(str_lit_hash("U_L"), dim_sub(dim_sub(DIM_AMOUNT, DIM_TIME), DIM_VOLUME))
+    unit_register_h(str_lit_hash("mm_h"), dim_sub(DIM_LEN, DIM_TIME))
     unit_register_h(37732744875,     DIM_VOLUME)   // L    (litre)
     unit_register_h(88033087196,    DIM_VOLUME)   // mL
     unit_register_h(61190898900,    DIM_VOLUME)   // uL   hash_2(u,L)=2000006+117*31+76*62=2008345
@@ -6612,6 +6617,7 @@ fn tc_arity_error(tok: i64, msg: string) with IO, Mut, Panic {
 }
 
 fn tc_epistemic_boundary(tok: i64) with IO, Mut, Panic {
+    if type_has_knowledge(EXPR_TY, EXPR_TY_HASH) { print("found Knowledge\n") }
     print("error[P0003]: Type mismatch — expected confidence level not satisfied: Knowledge ε boundary violation at line ")
     print_int(TL[tok as usize])
     print("\n")
@@ -7016,6 +7022,32 @@ fn print_scaled_million(v: i64) with IO, Mut, Panic, Div {
     print_int(frac)
 }
 
+fn print_call_type(ty: i64, h: i64) with IO, Mut, Panic, Div {
+    let row = tup_cache_lookup(h)
+    if row < 0 { print_type_label(ty, h); return }
+    let n = TUP_CACHE_TCOUNT[row as usize]
+    print("(")
+    var i: i64 = 0
+    while i < n && i < 16 {
+        if i != 0 { print(", ") }
+        let idx = row * 16 + i
+        if i == 0 { print_type_label(TUP_CACHE_FIRST_TY[row as usize], TUP_CACHE_FIRST_HASH[row as usize]) }
+        else if i == n - 1 { print_type_label(TUP_CACHE_LAST_TY[row as usize], TUP_CACHE_LAST_HASH[row as usize]) }
+        else { print_type_label(TUP_CACHE_ELEM_TY[idx as usize], TUP_CACHE_ELEM_HASH[idx as usize]) }
+        i = i + 1
+    }
+    print(")")
+}
+
+fn tc_call_mismatch(tok: i64) with IO, Mut, Panic, Div {
+    tc_linear_violation(tok, "error[E001]: Type mismatch in call argument — declared type does not match")
+    print("argument type does not match parameter: expected ")
+    print_call_type(SCAN_TY, SCAN_TY_HASH)
+    print(", found ")
+    print_call_type(EXPR_TY, EXPR_TY_HASH)
+    print("\n")
+}
+
 fn print_type_label(ty: i64, ty_hash: i64) with IO, Mut, Panic, Div {
     if ty == 14 { print("i256"); return }
     if ty == 15 { print("i128"); return }
@@ -7228,7 +7260,7 @@ fn tc_wrong_arity(tok: i64, expected: i64, got: i64) with IO, Mut, Panic {
 }
 
 fn tc_wrong_arity_hard(tok: i64, expected: i64, got: i64) with IO, Mut, Panic {
-    print("error[E006]: arity mismatch at line ")
+    print("error[E006]: argument arity mismatch at line ")
     print_int(TL[tok as usize])
     print(" expected ")
     print_int(expected)
@@ -11255,6 +11287,11 @@ fn try_tc_ontology_call_error(tok: i64, param_hash: i64, arg_hash: i64) -> i64 w
         return 1
     }
     if ONT_SUB_MATRIX[(ai * 64 + pi) as usize] != 0 { return 2 }
+    print("argument type does not match parameter: expected ")
+    rx_print_src(ONT_CLS_S[pi as usize], ONT_CLASS_E[pi as usize])
+    print(", found ")
+    rx_print_src(ONT_CLS_S[ai as usize], ONT_CLASS_E[ai as usize])
+    print("\n")
     ont_error(tok, 152, "cannot prove ontology subsumption at this call site")
     return 1
 }
@@ -28109,7 +28146,7 @@ fn compile_primary() with IO, Mut, Panic, Div {
                         }
                     } else {
                         let ont_r = try_tc_ontology_call_error(call_tok, SCAN_TY_HASH, EXPR_TY_HASH)
-                        if ont_r == 0 { tc_linear_violation(call_tok, "error[E001]: Type mismatch in call argument — declared type does not match") }
+                        if ont_r == 0 { tc_call_mismatch(call_tok) }
                     }
                 }
                 try_apply_call_arg_refinement(call_tok)
@@ -33461,7 +33498,7 @@ fn compile_gpu_launch_stmt_x86() with IO, Mut, Panic, Div {
                     tc_epistemic_boundary(call_tok)
                 } else {
                     let ont_r = try_tc_ontology_call_error(call_tok, SCAN_TY_HASH, EXPR_TY_HASH)
-                    if ont_r == 0 { tc_linear_violation(call_tok, "error[E001]: Type mismatch in call argument — declared type does not match") }
+                    if ont_r == 0 { tc_call_mismatch(call_tok) }
                 }
             }
             try_apply_call_arg_refinement(call_tok)
@@ -40419,6 +40456,11 @@ fn compile_stmt() with IO, Mut, Panic, Div {
             // the single-pattern path at the tagged emission below loads [scrut]→tag). Emit a
             // tag test per tagged element, ALL jumping to the shared skip; bind payloads; body.
             if is_tuple_pattern == 1 {
+                // Slots describe storage, not pattern arity (a field can span many slots).
+                let pattern_row = tup_cache_lookup(match_scrut_hash)
+                if pattern_row >= 0 && TUP_CACHE_TCOUNT[pattern_row as usize] != tpat_count {
+                    tc_coded_error(EP - 1, 213, "tuple destructure arity mismatch")
+                }
                 var tup_first_slots: i64 = (match_scrut_hash % 1000000) / 1000
                 if tup_first_slots < 1 { tup_first_slots = 1 }
                 let elem1_off = tup_first_slots * 8
@@ -46039,7 +46081,7 @@ fn compile_all() -> i64 with IO, Mut, Panic, Div {
                     LAST_STMT_TY_HASH = 0
                 }
                 if (CURRENT_RET_TY == 13) != (LAST_STMT_TY == 13) && (CURRENT_RET_TY != 0 || CURRENT_RET_HASH != 0) && (LAST_STMT_TY != 0 || LAST_STMT_TY_HASH != 0) {
-                    print("error[E218]: tail type mismatch at ")
+                    print("error[E218]: tail type mismatch — expected "); print_type_label(CURRENT_RET_TY, CURRENT_RET_HASH); print(", found "); print_type_label(LAST_STMT_TY, LAST_STMT_TY_HASH); print(" at ")
                     print_src_loc_for_tok(EP - 1)
                     print(" (bundle line ")
                     print_int(TL[(EP - 1) as usize])
@@ -46052,7 +46094,7 @@ fn compile_all() -> i64 with IO, Mut, Panic, Div {
                             if type_has_knowledge(CURRENT_RET_TY, CURRENT_RET_HASH) || type_has_knowledge(LAST_STMT_TY, LAST_STMT_TY_HASH) {
                                 tc_epistemic_boundary(EP)
                             } else {
-                                print("error[E218]: tail type mismatch at ")
+                                print("error[E218]: tail type mismatch — expected "); print_type_label(CURRENT_RET_TY, CURRENT_RET_HASH); print(", found "); print_type_label(LAST_STMT_TY, LAST_STMT_TY_HASH); print(" at ")
                                 print_src_loc_for_tok(EP - 1)
                                 print(" (bundle line ")
                                 print_int(TL[(EP - 1) as usize])
@@ -51646,7 +51688,7 @@ fn compile_primary_a64() with IO, Mut, Panic, Div {
                         }
                     } else {
                         let ont_r = try_tc_ontology_call_error(call_tok, SCAN_TY_HASH, EXPR_TY_HASH)
-                        if ont_r == 0 { tc_linear_violation(call_tok, "error[E001]: Type mismatch in call argument — declared type does not match") }
+                        if ont_r == 0 { tc_call_mismatch(call_tok) }
                     }
                 }
                 try_apply_call_arg_refinement(call_tok)
@@ -57313,7 +57355,7 @@ fn compile_all_arm64() -> i64 with IO, Mut, Panic, Div {
                                 // `warning:` and marked nothing, so a tail whose type
                                 // does not match the declared return type was accepted
                                 // on aarch64.
-                                print("error[E218]: tail type mismatch at ")
+                                print("error[E218]: tail type mismatch — expected "); print_type_label(CURRENT_RET_TY, CURRENT_RET_HASH); print(", found "); print_type_label(LAST_STMT_TY, LAST_STMT_TY_HASH); print(" at ")
                                 print_src_loc_for_tok(EP - 1)
                                 print(" (bundle line ")
                                 print_int(TL[(EP - 1) as usize])
