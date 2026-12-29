@@ -10704,6 +10704,9 @@ struct HistoryTerm {
     coeff: i64, powers: i64, tail: Option<Box<HistoryTerm> >,
 }
 struct HistoryValue {
+    // A sorted set of directly projected certificates. Each exponent is one.
+    // Normalization can erase a coefficient but never a certificate ceiling.
+    dependencies: i64,
     raw: bool, derived: bool, low: i64, high: i64, terms: Option<Box<HistoryTerm> >,
 }
 struct HistoryLocal {
@@ -10725,7 +10728,7 @@ fn history_before(earlier: i64, later: i64) -> bool with Mut, Panic, Div {
 }
 
 fn history_value(lo: i64, hi: i64, raw: bool, derived: bool) -> i64 with Mut, Alloc {
-    let p = Box::new(HistoryValue { low: lo, high: hi, raw: raw, derived: derived, terms: None })
+    let p = Box::new(HistoryValue { dependencies: 0, low: lo, high: hi, raw: raw, derived: derived, terms: None })
     (p as *mut HistoryValue) as i64
 }
 
@@ -10733,6 +10736,7 @@ fn history_atom(lo: i64, hi: i64, id: i64, raw: bool) -> i64 with Mut, Alloc {
     let v = history_value(lo,hi,raw,id != 0 && !raw)
     let p = v as *mut HistoryValue
     let powers = if id == 0 { 0 } else { history_power(id,1,0) }
+    if !raw { (*p).dependencies = powers }
     let coeff = if id == 0 { lo } else { 1 }
     (*p).terms = Some(Box::new(HistoryTerm { coeff: coeff, powers: powers, tail: None }))
     v
@@ -10768,7 +10772,7 @@ fn history_power(id: i64, exponent: i64, next: i64) -> i64 with Mut, Alloc {
     (p as *mut HistoryPower) as i64
 }
 
-fn history_multiply_powers(left: i64, right: i64) -> i64 with Mut, Panic, Div, Alloc {
+fn history_merge_powers(left: i64, right: i64, union_only: bool) -> i64 with Mut, Panic, Div, Alloc {
     var a = left
     var b = right
     var head: i64 = 0
@@ -10778,8 +10782,12 @@ fn history_multiply_powers(left: i64, right: i64) -> i64 with Mut, Panic, Div, A
         let v = b as *mut HistoryPower
         var node: i64 = 0
         if (*u).id == (*v).id {
-            if !history_plus_fits((*u).exponent,(*v).exponent,false) { return 0-1 }
-            node = history_power((*u).id,(*u).exponent+(*v).exponent,0)
+            var degree: i64 = 1
+            if !union_only {
+                if !history_plus_fits((*u).exponent,(*v).exponent,false) { return 0-1 }
+                degree = (*u).exponent+(*v).exponent
+            }
+            node = history_power((*u).id,degree,0)
             a = (*u).next
             b = (*v).next
         } else if (*u).id < (*v).id {
@@ -10819,7 +10827,7 @@ fn history_same_powers(left: i64, right: i64) -> bool with Mut {
 
 // Only the fresh result owns mutable coefficients. Never modify a helper
 // argument or a local reused by several branches of the expression.
-fn history_accumulate(out: *mut HistoryValue, powers: i64, coeff: i64) -> bool with Mut, Panic, Div, Alloc {
+fn history_accumulate(out: *mut HistoryValue, powers: i64, coeff: i64, sub: bool) -> bool with Mut, Panic, Div, Alloc {
     if coeff == 0 { return true }
     var cur = (*out).terms
     while true {
@@ -10827,8 +10835,9 @@ fn history_accumulate(out: *mut HistoryValue, powers: i64, coeff: i64) -> bool w
             Some(m) => {
                 if history_same_powers((*m).powers,powers) {
                     let p = m as *mut HistoryTerm
-                    if !history_plus_fits((*p).coeff,coeff,false) { return false }
-                    (*p).coeff = (*p).coeff+coeff
+                    if !history_plus_fits((*p).coeff,coeff,sub) { return false }
+                    if sub { (*p).coeff = (*p).coeff-coeff }
+                    else { (*p).coeff = (*p).coeff+coeff }
                     return true
                 }
                 cur = (*m).tail
@@ -10836,7 +10845,9 @@ fn history_accumulate(out: *mut HistoryValue, powers: i64, coeff: i64) -> bool w
             None => break
         }
     }
-    (*out).terms = Some(Box::new(HistoryTerm { coeff: coeff, powers: powers, tail: (*out).terms }))
+    if !history_plus_fits(0,coeff,sub) { return false }
+    let initial = if sub { 0-coeff } else { coeff }
+    (*out).terms = Some(Box::new(HistoryTerm { coeff: initial, powers: powers, tail: (*out).terms }))
     true
 }
 
@@ -10845,9 +10856,7 @@ fn history_sum_terms(out: *mut HistoryValue, src: *mut HistoryValue, sub: bool) 
     while true {
         match cur {
             Some(p) => {
-                if sub && (*p).coeff == 0-9223372036854775807-1 { return false }
-                let v = if sub { 0-(*p).coeff } else { (*p).coeff }
-                if !history_accumulate(out,(*p).powers,v) { return false }
+                if !history_accumulate(out,(*p).powers,(*p).coeff,sub) { return false }
                 cur = (*p).tail
             }
             None => break
@@ -10869,6 +10878,7 @@ fn history_binary(left: i64, right: i64, op: BinaryOp) -> i64 with Mut, Panic, D
         let high = if sub { (*a).high-last } else { (*a).high+last }
         let result = history_value(low,high,(*a).raw || (*b).raw,(*a).derived || (*b).derived)
         let dst = result as *mut HistoryValue
+        (*dst).dependencies = history_merge_powers((*a).dependencies,(*b).dependencies,true)
         if !history_sum_terms(dst,a,false) || !history_sum_terms(dst,b,sub) { return 0 }
         return result
     }
@@ -10887,6 +10897,7 @@ fn history_binary(left: i64, right: i64, op: BinaryOp) -> i64 with Mut, Panic, D
     }
     let result = history_value(lo,hi,(*a).raw || (*b).raw,(*a).derived || (*b).derived)
     let dst = result as *mut HistoryValue
+    (*dst).dependencies = history_merge_powers((*a).dependencies,(*b).dependencies,true)
     var outer = (*a).terms
     while true {
         match outer {
@@ -10898,8 +10909,8 @@ fn history_binary(left: i64, right: i64, op: BinaryOp) -> i64 with Mut, Panic, D
                             if !history_product_fits((*p).coeff,(*q).coeff) { return 0 }
                             let coeff = (*p).coeff*(*q).coeff
                             if coeff != 0 {
-                                let powers = history_multiply_powers((*p).powers,(*q).powers)
-                                if powers < 0 || !history_accumulate(dst,powers,coeff) { return 0 }
+                                let powers = history_merge_powers((*p).powers,(*q).powers,false)
+                                if powers < 0 || !history_accumulate(dst,powers,coeff,false) { return 0 }
                             }
                             inner = (*q).tail
                         }
@@ -11139,6 +11150,12 @@ fn history_expand(id: i64, n: i64, roots: i64, rows: i64, depth: i64) -> i64 wit
         rp_set_word(rows,(row+slot) as usize,1)
     } else {
         let v = (*b).form as *mut HistoryValue
+        var refs = (*v).dependencies
+        while refs != 0 {
+            let dep = refs as *mut HistoryPower
+            if history_expand((*dep).id,n,roots,rows,depth+1) < 0 { return 0-1 }
+            refs = (*dep).next
+        }
         var terms = (*v).terms
         while true {
             match terms {
@@ -11256,6 +11273,15 @@ fn history_plan(e: &Expr, dst: *mut PrefixBinding, n: i64, t: *mut RobustInput, 
     // between the earliest two distinct direct axes of the final policy.
     var first: i64 = 0-1
     var second: i64 = 0-1
+    var refs = (*v).dependencies
+    while refs != 0 {
+        let dep = refs as *mut HistoryPower
+        let axis = history_expand((*dep).id,n,roots,(*t).limits,0)
+        if axis < 0 { return 450 }
+        if axis > first { second = first first = axis }
+        else if axis != first && axis > second { second = axis }
+        refs = (*dep).next
+    }
     while true {
         match terms {
             Some(m) => {
@@ -11276,10 +11302,6 @@ fn history_plan(e: &Expr, dst: *mut PrefixBinding, n: i64, t: *mut RobustInput, 
                 let a = history_expand((*x).id,n,roots,(*t).limits,0)
                 let b = history_expand(other,n,roots,(*t).limits,0)
                 if a < 0 || b < 0 { return 450 }
-                if a > first { second = first first = a }
-                else if a != first && a > second { second = a }
-                if b > first { second = first first = b }
-                else if b != first && b > second { second = b }
                 if !history_outer(t,a,b,n,(*m).coeff) { return 450 }
                 terms = (*m).tail
             }
