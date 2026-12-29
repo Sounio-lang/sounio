@@ -653,7 +653,8 @@ _run_test_case() {
 
     # The native wrapper reads SOUNIO_TEST_TARGET. The Madaros CLI takes argv.
     local -a check_args=()
-    if [[ -n "$check_target" && "$suite_engine" == madaros && "$SOUC_BIN" -ef "$ROOT_DIR/bin/souc" ]]; then
+    if [[ -n "$check_target" && "$suite_engine" == madaros &&
+          ( "$SOUC_BIN" -ef "$ROOT_DIR/bin/souc" || "$SOUC_BIN" -ef "$ROOT_DIR/bin/madaros" ) ]]; then
         check_args=(--target "$check_target")
     fi
 
