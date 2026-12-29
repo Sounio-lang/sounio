@@ -45,6 +45,17 @@ expect "$(classify_pr self-hosted/check/robust_precision.sio)" compiler true
 for source in scripts/ci/{arm64_indirect,linear_refill}_gate.sh formal/LinearRefill.lean tests/compiler/linear_refill/nested.sio; do
   expect "$(classify_pr "$source")" compiler true
 done
+expect "$(classify_pr scripts/ci/evidence_rules_gate.sh)" compiler true
+expect "$(classify_pr scripts/ci/evidence_workers_gate.sh)" compiler true
+expect "$(classify_pr formal/EvidenceArithmetic.lean)" compiler true
+expect "$(classify_pr formal/EvidenceReach.lean)" compiler true
+expect "$(classify_pr formal/EvidenceTransport.lean)" compiler true
+expect "$(classify_pr formal/LiveCancellation.lean)" compiler true
+expect "$(classify_pr formal/OperationalPayload.lean)" compiler true
+expect "$(classify_pr formal/ParallelEvidence.lean)" compiler true
+expect "$(classify_pr formal/WorkerGroup.lean)" compiler true
+expect "$(classify_pr tests/compiler/finite_evidence.txt)" compiler true
+expect "$(classify_pr tests/compiler/evidence_families.txt)" compiler true
 expect "$(classify_pr scripts/ci/filtration_prefix_gate.sh)" compiler true
 expect "$(classify_pr scripts/ci/filtration_prefix_gate.sh)" lean true
 expect "$(classify_pr scripts/ci/temporal_precision_gate.sh)" compiler true

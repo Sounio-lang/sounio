@@ -661,6 +661,14 @@ page is not a fresh execution receipt.
 | E445 | type-checker/epistemic-silicon | error | hardware exactness requires a verified voter and two replicas matching an independent reference | Use `silicon_claim_exact` with distinct replicas, a separate reference, and inline conditioning on the same vote. |
 | E450 | type-checker/precision | error | invalid robust precision contract, lineage or correlation domain | Check distinct source bindings, quadratic axes, field number, budgets and the positive semidefinite correlation interval. |
 | E451 | type-checker/precision | error | no feasible robust precision plan | Check the floors and output ceilings of the requested contract. |
+| E464 | type-checker/evidence | error | invalid finite evidence inputs, domain or premise | Supply positional literals to `finite_evidence` and check the chosen relation's arity, domain and premise. |
+| E465 | type-checker/evidence | error | evidence operations require Epistemic | Declare the `Epistemic` effect on the enclosing function. |
+| E466 | type-checker/evidence | error | invalid evidence family, study, metric or projection | Keep the original family and study, use the matching metric and payload accessor, and obtain evidence through its constructor instead of a cast. |
+| E467 | type-checker/evidence | error | checked evidence requires Panic | Declare `Panic` for `checked_evidence` or handle the attempt from `try_evidence`. |
+| E468 | type-checker/evidence | error | invalid checked evidence shape or input type | Check the study and family literals and pass the relation's required number of positional `i64` inputs. |
+| E470 | type-checker/evidence | error | an evidence attempt must be consumed exactly once | Route the attempt to one consumer on every reachable path. |
+| E471 | type-checker/evidence | error | invalid evidence transition or handler signature | Match handlers to the attempt's study and family and keep domain and premise failures distinct. |
+| E473 | type-checker/evidence | error | invalid worker input, result, join or recovery signature | Pair each attempt with its worker in order, match join parameters to worker results and check recovery return types. |
 | E475 | type-checker/evidence | error | invalid test martingale: require Epistemic, null in 1..999 and three stakes in 0..1000 | Use immutable literal inputs with the Epistemic effect. |
 | E476 | type-checker/evidence | error | invalid filtration transition, escaped handle or unconsumed prefix | Match a reveal with its prefix and stake, use only available observations and close every live prefix. |
 | E-STRUCT-PATTERN | type-checker/pattern (lean_single) | error | Unsupported struct pattern or unknown field. Use `field`, `field: name`, `field: _`, or `..`. | — |
