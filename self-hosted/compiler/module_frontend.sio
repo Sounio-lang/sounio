@@ -3809,7 +3809,33 @@ pub fn module_frontend_collect_ast_closure_programs_into(
             // parser. The already-loaded AST remains untouched for identity and
             // checking; the old by-value AST extractor could consume its ItemList
             // before the lowering consumer received it.
-            let imports = module_frontend_import_files_from_source(caller_path)
+            var imports = module_frontend_import_files_from_source(caller_path)
+            // The source scan only returns existing files. An unresolved bare
+            // module has no terminal item for name resolution to diagnose.
+            // Consult parsed uses (never comments) without consuming the AST.
+            let programs = mf_preflight_programs_box()
+            var items = (*programs).programs[work_front as usize].items
+            var scanning = true
+            while scanning {
+                match items {
+                    None => { scanning = false }
+                    Some(list) => {
+                        if (*list).head.kind == ItemKind::ItemUse && (*list).head.use_path.seg_count == 1 {
+                            let dir = module_frontend_path_directory_slice(caller_path)
+                            let dep = resolve_import_file_path((*list).head.use_path, dir)
+                            if str_len(dep) > 0 && !file_exists(dep) && !import_path_list_contains(imports, dep) {
+                                if imports.count < 256 {
+                                    imports.paths[imports.count] = dep
+                                    imports.count = imports.count + 1
+                                } else {
+                                    imports.overflowed = true
+                                }
+                            }
+                        }
+                        items = (*list).tail
+                    }
+                }
+            }
             if imports.overflowed {
                 // More `use` statements than ImportList can hold. Reported through the same channel as
                 // the walker's own caps so the closure is never silently incomplete.
