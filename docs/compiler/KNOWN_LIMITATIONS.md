@@ -821,12 +821,21 @@ it fixes anything. Line numbers are as measured at `3868c1805`.
   `scripts/ci/madaros_visibility_context_gate.sh`, case
   `unresolved-arg-instance`) and the exactly-one-diagnostic case
   `private-struct-specialized-generic` in the same gate.
-- **Residual — a type alias as a turbofish argument.** `mk::<Num>()` with
-  `type Num = i64` names the instance from the alias spelling in the
-  specializer (`_Mg1_W3_Num`) and from the resolved type in the checker
-  (`_Mg1_W3_i64`), so the result is not accepted where a `W<i64>` is required
-  (E009). Two names for one type: a false refusal, never two types under one
-  name. Measured on the bracket spelling as well; not introduced here.
+- **Type alias as a turbofish/bracket argument — CLOSED (ADR-129, 2026-12-28).**
+  `self-hosted/check/specializer.sio` now collects non-generic top-level
+  `ItemTypeAlias` declarations (excluding refinement types, and marking
+  conflicting duplicates ambiguous) and expands them with a cycle-bounded
+  pass (`depth <= 16`, skipping ambiguous aliases, active generic type
+  parameters, and generic struct names) at the entry of
+  `spec_render_type_string`, `spec_fn_type_key`, `spec_type_arg_is_scalar`,
+  and type-argument substitution/instantiation sites (`spec_subst_type`,
+  `spec_get_or_create_struct_instance`, `spec_ensure_instance`,
+  `spec_mi_emit_impl`). Chained aliases (`Deep -> Num -> i64`), reference
+  aliases (`&Num -> &i64`), method calls on `W<Num>`, and
+  `mk::<Num>`/`mk::<i64>` deduplication (`__sp_002mkAN003i64EE`, single
+  instance `_Mg1_W3_i64`) all agree with the checker.
+  Pin: `tests/run-pass/mangle_type_alias_turbofish.sio`;
+  gate: `scripts/ci/madaros_kl23_type_alias_turbofish_gate.sh`.
 - **Not covered.** Function instances made by the specializer (`__sp_…`) use
   their own length-prefixed key and their own refusal ("generic
   specialization cannot be represented safely").

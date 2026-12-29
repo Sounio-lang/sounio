@@ -9,7 +9,8 @@ source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.madaros-status
 
 # Madaros Status — coordination note for the fleet
 
-> **TL;DR:** Madaros is the **default compiler**: `bin/souc` routes to Madaros.
+> **TL;DR:** Madaros is **green on `origin/main`**, and is the **default
+> compiler**: `bin/souc` routes to Madaros.
 > The 2026-06-21 blocker cluster in GitHub issue #356 is closed on
 > `main@4c452498c`: source-to-ELF global/BSS witnesses are controls, #313 is
 > closed, and promoted-workspace self-build parity is green. Do not treat stale
@@ -110,9 +111,9 @@ MADAROS_RAW_BIN=artifacts/self-hosted/madaros bin/madaros check /tmp
 
 ## What stale state looks like (and why it lies)
 
-A `bin/madaros` launcher or a local raw `artifacts/self-hosted/madaros` ELF that
-was **built before `17d1157be`** still carries the old behavior — that binary is
-**not evidence** about current `main`. Likewise, lanes under
+A `bin/madaros` launcher or stale raw `artifacts/self-hosted/madaros`
+binaries that were **built before `17d1157be`** still carry the old behavior —
+those binaries are **not** evidence about current `main`. Likewise, lanes under
 `/workspace/sounio-checker`, `/workspace/sounio-semcall-main`,
 `/workspace/sounio-project-spine`, etc. may hold old checker code or local edits.
 You cannot conclude "Madaros is broken" from any of those without first bringing
