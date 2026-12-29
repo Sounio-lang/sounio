@@ -1,0 +1,109 @@
+// Binary64 bit records for replay.cpp. Each variant changes only order or confidence.
+use epistemic::correlation::{correlated_from_source, correlated_independent, combine_correlated, correlated_variance, correlated_set_residual}
+use epistemic::fusion_identity::{Fused, fusion_observation, fusion_weight, fusion_add_error, fuse_seq, fuse_joint2, ERROR_SOLVER, ERROR_VILLE}
+
+struct Sample { a: f64, b: f64, p: f64, extra: f64 }
+struct Seed { n: i64 }
+fn draw(s: &!Seed) -> f64 with Mut {
+    (*s).n = ((*s).n * 48271) % 2147483647
+    (((*s).n % 17) as f64 - 8.0) * 0.125
+}
+
+fn operand(id: i64, s: Sample, conf: f64, tag: i64) -> Fused with Mut, Div, Panic {
+    let x = correlated_from_source(0.0,41,1.0,conf)
+    let y = correlated_from_source(0.0,42,1.0,conf)
+    var cv = combine_correlated(x,y,s.a,s.b,0.0)
+    if s.a == 0.0 && s.b == 0.0 {
+        cv = correlated_from_source(0.0,43,0.0,conf)
+    }
+    cv.value = (id as f64) - 1.0
+    cv = correlated_set_residual(cv,s.p*s.p)
+    fusion_add_error(fusion_observation(id,cv),tag,s.extra,false)
+}
+
+fn bits(x: f64) with IO {
+    print(" ")
+    print_int(f64_to_bits(x))
+}
+
+fn sample(s: Sample) with IO {
+    bits(s.a)
+    bits(s.b)
+    bits(s.p)
+    bits(s.extra)
+}
+
+fn emit(kind: i64, r: Fused) with IO, Mut {
+    print("R ")
+    print_int(kind)
+    print(" ")
+    print_int(r.status)
+    bits(fusion_weight(r,1))
+    bits(fusion_weight(r,2))
+    bits(fusion_weight(r,3))
+    bits(correlated_variance(r.cv))
+    println("")
+}
+
+fn run_case(n: i64, u: Sample, v: Sample, shared: bool) with IO, Mut, Div, Panic {
+    var variant = 0
+    while variant < 4 {
+        let conf = if variant % 2 == 0 { 0.9 } else { 0.5 }
+        let x = operand(1,u,conf,ERROR_SOLVER)
+        let y = operand(2,v,0.9,if shared { ERROR_SOLVER } else { ERROR_VILLE })
+        let z = fusion_observation(3,correlated_independent(0.0,1.0,0.9))
+        let l = if variant < 2 { x } else { y }
+        let r = if variant < 2 { y } else { x }
+        print("I ")
+        print_int(n)
+        print(" ")
+        print_int(variant)
+        print(" ")
+        print_int(if shared { 1 } else { 0 })
+        sample(u)
+        sample(v)
+        println("")
+        let j = fuse_joint2(l,r)
+        let s = fuse_seq(l,r)
+        emit(0,j)
+        emit(1,s)
+        emit(2,fuse_seq(j,l))
+        emit(3,fuse_seq(s,l))
+        emit(4,fuse_joint2(fusion_add_error(j,ERROR_VILLE,0.0,false),z))
+        emit(5,fuse_joint2(j,l))
+        emit(6,fuse_joint2(s,z))
+        emit(7,fuse_seq(s,z))
+        variant = variant + 1
+    }
+}
+
+fn main() -> i32 with IO, Mut, Div, Panic {
+    var seed = Seed { n: 20261228 }
+    var i = 0
+    while i < 768 {
+        if i < 256 {
+            // Count representable steps on either side of magnitude one.
+            let sign = if i < 128 { 1.0 } else { -1.0 }
+            let step = if i % 128 < 64 { -1.1102230246251565e-16 } else { 2.220446049250313e-16 }
+            let d = ((1+i%64) as f64)*step
+            run_case(i,Sample { a: sign, b: sign, p: 0.0, extra: 0.0 },
+                Sample { a: -sign*(1.0+d), b: -sign, p: 0.0, extra: 0.0 },true)
+        } else {
+            var a = draw(&!seed)
+            var b = draw(&!seed)
+            var c = draw(&!seed)
+            let d = draw(&!seed)
+            if i % 5 == 0 { a = 0.0 }
+            if i % 7 == 0 { b = 0.0 }
+            if i % 3 == 0 { c = 0.0 }
+            let p = 1.125 + draw(&!seed)
+            let q = 1.125 + draw(&!seed)
+            let h = if i % 4 == 0 { 0.0 } else { 1.125 + draw(&!seed) }
+            let k = if i % 6 == 0 { 0.0 } else { 1.125 + draw(&!seed) }
+            run_case(i,Sample { a: a, b: b, p: p, extra: h },
+                Sample { a: c, b: d, p: q, extra: k },i % 2 == 0)
+        }
+        i = i + 1
+    }
+    0
+}
