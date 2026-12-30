@@ -846,6 +846,23 @@ pub fn borrow_read_snapshot(env: &!BorrowEnv) -> BorrowReadSnapshot with Mut, Pa
 }
 
 pub fn borrow_read_dependencies(env: &BorrowEnv, snap: &BorrowReadSnapshot) -> Option<Box<BorrowObservation>> with Mut, Panic, Div, Alloc {
+    var first: [i64; 128] = [0; 128]
+    var events = env.uses
+    while true {
+        match events {
+            None => break,
+            Some(event) => {
+                if (*event).called <= snap.created { break }
+                let i = (*event).slot
+                let created = (*event).created
+                if i >= 0 && i < snap.count && (*event).generation == snap.generation[i] &&
+                   (first[i] == 0 || created < first[i]) {
+                    first[i] = created
+                }
+                events = (*event).tail
+            }
+        }
+    }
     var result: Option<Box<BorrowObservation>> = None
     var i = snap.count
     while i > 0 {
@@ -853,8 +870,24 @@ pub fn borrow_read_dependencies(env: &BorrowEnv, snap: &BorrowReadSnapshot) -> O
         let entry = env.entries[i]
         let exclusive = entry.mutations != snap.writes[i]
         if entry.is_linear && !entry.consumed && (exclusive || entry.observations != snap.reads[i]) {
-            result = Some(Box::new(BorrowObservation { created: snap.created, slot: i, generation: snap.generation[i], exclusive: exclusive, tail: result }))
+            let created = if first[i] > 0 && first[i] < snap.created { first[i] } else { snap.created }
+            result = Some(Box::new(BorrowObservation { created: created, slot: i, generation: snap.generation[i], exclusive: exclusive, tail: result }))
         }
+    }
+    result
+}
+
+// Checking a closure is not a call. Its own loops see local events, but
+// an enclosing loop receives them only through a subsequent invocation.
+// Collapse calls on the same incarnation to the earliest creation clock.
+pub fn borrow_finish_closure_reads(env: &!BorrowEnv, snap: &BorrowReadSnapshot, prior: Option<Box<BorrowUse>>) -> Option<Box<BorrowObservation>> with Mut, Panic, Div, Alloc {
+    let result = borrow_read_dependencies(env, snap)
+    env.uses = prior
+    var i = snap.count
+    while i > 0 {
+        i = i - 1
+        env.entries[i].observations = snap.reads[i]
+        env.entries[i].mutations = snap.writes[i]
     }
     result
 }

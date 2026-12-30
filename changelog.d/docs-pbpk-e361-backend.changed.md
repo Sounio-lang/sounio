@@ -1,0 +1,1 @@
+The PBPK guide now points to a runnable simulation. The diagnostics reference links to an E361 refusal and passing control, and the epistemic backend guide distinguishes the Madaros variance example from the retired Rust design. No compiler behavior changed.

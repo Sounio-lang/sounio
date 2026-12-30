@@ -78,6 +78,11 @@ requires the same study, compare their IDs as in [pair.sio](pair.sio).
   the same family, metric, scalar and ID. It accepts no replacement ID.
   The original static value remains usable.
 
+The compiler captures the study ID before it evaluates the remaining
+arguments. In [identity.sio](identity.sio) the last observation changes
+the caller’s ID from 42 to 43. Publication and replay still report study
+42. A request made with ID 0 still fails if an observation sets it to 44.
+
 The pair example uses two equal charges. The join sums them only when both
 IDs equal the expected maximum. It reports −1 for an adjacent ID. On an
 invalid request the worker supplies a separately validated charge from
