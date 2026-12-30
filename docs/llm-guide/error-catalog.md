@@ -661,6 +661,8 @@ page is not a fresh execution receipt.
 | E445 | type-checker/epistemic-silicon | error | hardware exactness requires a verified voter and two replicas matching an independent reference | Use `silicon_claim_exact` with distinct replicas, a separate reference, and inline conditioning on the same vote. |
 | E446 | type-checker/epistemic | error | partial observation overlap in fuse_seq | ADR-034 §4. Use `fuse_joint2` or supply the common readings to `fuse_seq_overlap` when correction is justified. |
 | E447 | type-checker/epistemic | error | shared reading through a nonlinear transformation | ADR-034 §9. Use `fuse_seq_first_order` or `fuse_joint_first_order` to accept approximate covariance. |
+| E448 | type-checker/epistemic | error | exit or owner use bypasses shared error scope | ADR-054. Move the exit outside the block so close and fuse run. |
+| E449 | type-checker/epistemic | error | reading or reopening a closed shared error | ADR-054. Add before close or keep groups open explicitly for mixed data. |
 | E450 | type-checker/precision | error | invalid robust precision contract, lineage or correlation domain | Check distinct source bindings, quadratic axes, field number, budgets and the positive semidefinite correlation interval. |
 | E451 | type-checker/precision | error | no feasible robust precision plan | Check the floors and output ceilings of the requested contract. |
 | E464 | type-checker/evidence | error | invalid finite evidence inputs, domain or premise | Supply positional literals to `finite_evidence` and check the chosen relation's arity, domain and premise. |

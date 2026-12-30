@@ -7252,6 +7252,7 @@ pub fn checker_validate_selective_imports_inplace(c: *mut Checker) with Mut, Pan
 
 fn checker_use_module_reset() with Mut {
     ORIGIN_IMPORT_COUNT = 0
+    STREAM_MODULE_PRESENT = false
     CHECKER_USE_MODULE_COUNT = 0
     CHECKER_USE_MODULE_OVERFLOWED = false
     CHECKER_USE_MODULE_OVERFLOW_REPORTED = false
@@ -7521,6 +7522,7 @@ fn checker_collect_known_module_backing_imports_inplace(c: *mut Checker, path: A
 }
 
 fn checker_collect_use_item_inplace(c: *mut Checker, item: Item) with Mut, Panic, Div, Alloc, IO {
+    if item.use_path.seg_count >= 2 && name_eq_lit(ast_path_range_name(item.use_path, 1, 1), "fusion_stream") { STREAM_MODULE_PRESENT = true }
     if item.use_path.seg_count >= 2 && name_eq_lit(ast_path_range_name(item.use_path, 0, 0), "epistemic") && name_eq_lit(ast_path_range_name(item.use_path, 1, 1), "fusion_identity") {
         if ORIGIN_IMPORT_COUNT < 256 && !origin_enabled(c) {
             ORIGIN_IMPORTS[ORIGIN_IMPORT_COUNT as usize] = (*c).current_module_id
@@ -11612,8 +11614,134 @@ fn prefix_finish(c: *mut Checker, xs: Option<Box<PrefixBinding> >) with Mut, Pan
     }
 }
 
+// ADR-054. A fact belongs to a lexical stream slot, not a spelling or a
+// process-wide integer. A statement list exports no new facts to its caller
+// (one branch may not execute). Kills, in contrast, survive branch exit.
+var STREAM_MODULE_PRESENT: bool = false
+var STREAM_CLOSED_N: i64 = 0
+var STREAM_OWNER: [i64; 256]
+var STREAM_LITERAL: [i64; 256]
+var STREAM_BINDING: [i64; 256]
+var STREAM_LOOP: [i64; 256]
+var STREAM_LIVE: i64 = -1
+var STREAM_LIVE_LOOP: i64 = 0
+var STREAM_FLOOR: i64 = 0
+
+fn stream_key(c: *mut Checker, opt: Option<Box<Expr>>) -> (i64, i64) with Mut, Panic, Div {
+    let literal = epi42_signed_int_lit_val(opt)
+    if literal.0 { return (literal.1, 0) }
+    match opt {
+        Some(e) => {
+            if (*e).kind == ExprKind::ExprIdent { return type_env_stream_key(&(*c).env, (*e).name) }
+        }
+        None => {}
+    }
+    (0, 0)
+}
+
+fn stream_owner_slot(c: *mut Checker, opt: Option<Box<Expr>>) -> i64 with Mut, Panic, Div {
+    match opt {
+        Some(e) => {
+            if (*e).kind == ExprKind::ExprIdent { return type_env_lookup_slot(&(*c).env, (*e).name) }
+        }
+        None => {}
+    }
+    -1
+}
+
+fn stream_forget(owner: i64) with Mut, Panic, Div {
+    var i = STREAM_FLOOR
+    while i < STREAM_CLOSED_N {
+        if STREAM_OWNER[i as usize] == owner { STREAM_OWNER[i as usize] = -1 }
+        i = i + 1
+    }
+}
+
+fn stream_record(owner: i64, key: (i64, i64), loops: i64) with Mut, Panic, Div {
+    if owner < 0 || (key.0 == 0 && key.1 == 0) || STREAM_CLOSED_N >= 256 { return }
+    let i = STREAM_CLOSED_N as usize
+    STREAM_OWNER[i] = owner
+    STREAM_LITERAL[i] = key.0
+    STREAM_BINDING[i] = key.1
+    STREAM_LOOP[i] = loops
+    STREAM_CLOSED_N = STREAM_CLOSED_N + 1
+}
+
+fn stream_was_closed(c: *mut Checker, owner: i64, key: (i64, i64)) -> bool with Mut, Panic, Div {
+    if owner < 0 { return false }
+    var j = STREAM_FLOOR
+    while j < STREAM_CLOSED_N {
+        let i = j as usize
+        if STREAM_OWNER[i] == owner && STREAM_LOOP[i] == (*c).loop_depth &&
+           STREAM_LITERAL[i] == key.0 && STREAM_BINDING[i] == key.1 { return true }
+        j = j + 1
+    }
+    false
+}
+
+fn stream_runtime_fn(c: *mut Checker, n: Name) -> bool with Mut, Panic, Div {
+    if type_env_lookup_scope(&(*c).env, n) > 0 { return false }
+    let ix = fn_sig_table_find((*c).fn_sigs, n)
+    if ix < 0 { return false }
+    let sig = fn_sig_table_get((*c).fn_sigs, ix)
+    name_eq_lit(checker_unit_path_first_name(sig.defining_module), "epistemic/fusion_stream")
+}
+
+fn stream_state_op(n: Name) -> bool with Mut, Panic, Div {
+    name_eq_lit(n, "stream_open") || name_eq_lit(n, "stream_open_drift") ||
+    name_eq_lit(n, "stream_add") || name_eq_lit(n, "stream_close") || name_eq_lit(n, "stream_fuse")
+}
+
+// Only the real runtime operations preserve a stream's closed-ID ledger.
+fn stream_assignment(c: *mut Checker, s: &Stmt) with Mut, Panic, Div, Alloc, IO {
+    let owner = stream_owner_slot(c, (*s).target)
+    if owner < 0 { return }
+    if owner == STREAM_LIVE { checker_report_error_at_inplace(c, (*s).span, 448, 0, 0, 0) }
+    match (*s).expr {
+        Some(rhs) => {
+            if (*rhs).kind == ExprKind::ExprCall {
+                match (*rhs).left {
+                    Some(f) => {
+                        let n = rev_callee_leaf_name(&(*f))
+                        if stream_state_op(n) && stream_runtime_fn(c,n) &&
+                            stream_owner_slot(c, expr_list_head((*rhs).args)) == owner { return }
+                    }
+                    None => {}
+                }
+            }
+        }
+        None => {}
+    }
+    stream_forget(owner)
+}
+
+fn stream_check_call(c: *mut Checker, e: &Expr) with Mut, Panic, Div, Alloc, IO {
+    let generated = name_eq_lit((*e).op_name, "$stream_call")
+    let f = match (*e).left { Some(x) => x, None => return }
+    let n = rev_callee_leaf_name(&(*f))
+    if !stream_state_op(n) { return }
+    if !stream_runtime_fn(c, n) {
+        if generated { checker_report_error_at_inplace(c, (*e).span, 448, 0, 0, 0) }
+        return
+    }
+    if generated {
+        // A closure or spawned worker cannot inherit the implicit receiver.
+        if name_eq_lit(n, "stream_add") && STREAM_LIVE < 0 {
+            checker_report_error_at_inplace(c, (*e).span, 448, 0, 0, 0)
+        }
+        return
+    }
+    if name_eq_lit(n, "stream_close") || name_eq_lit(n, "stream_fuse") { return }
+    let owner = stream_owner_slot(c, expr_list_head((*e).args))
+    let key = stream_key(c, expr_list_head(expr_list_tail((*e).args)))
+    if stream_was_closed(c, owner, key) {
+        checker_report_error_at_inplace(c, (*e).span, 449, 0, 0, 0)
+    }
+}
+
 fn checker_check_stmts_inplace(c: *mut Checker, opt: Option<Box<StmtList> >) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
     let outer_prefixes = (*c).open_prefixes
+    let closed_at_entry = STREAM_CLOSED_N
     var prefixes: Option<Box<PrefixBinding> > = None
     let saved_tail_ctx = CHECK_EXPECTED_MONO_ENUM_IDX
     var cursor = opt
@@ -11672,6 +11800,7 @@ fn checker_check_stmts_inplace(c: *mut Checker, opt: Option<Box<StmtList> >) -> 
         }
     }
     prefix_finish(c,prefixes)
+    STREAM_CLOSED_N = closed_at_entry
     (*c).open_prefixes = outer_prefixes
     CHECK_EXPECTED_MONO_ENUM_IDX = saved_tail_ctx
     last_ty
@@ -12352,6 +12481,13 @@ fn checker_check_expr_group_b_inplace(c: *mut Checker, e: Expr) -> (bool, TypeEn
     } else { return (false, ty_error()) }
 }
 fn checker_check_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
+    if STREAM_LIVE >= 0 {
+        let jump = e.kind == ExprKind::ExprBreak || e.kind == ExprKind::ExprContinue
+        if e.kind == ExprKind::ExprReturn || (jump && (*c).loop_depth <= STREAM_LIVE_LOOP) ||
+            (e.kind == ExprKind::ExprIdent && type_env_lookup_slot(&(*c).env, e.name) == STREAM_LIVE) {
+            checker_report_error_at_inplace(c, e.span, 448, 0, 0, 0)
+        }
+    }
     if prefix_exit_loses_obligation(e.kind,(*c).open_prefixes,(*c).prefix_loop_base) {
         checker_report_error_at_inplace(c,e.span,476,0,0,0)
     }
@@ -15433,6 +15569,29 @@ fn checker_worker_handle(result: TypeEntry) -> TypeEntry with Mut, Panic, Div, A
 }
 
 fn checker_check_block_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
+    if e.int_val == 5401 {
+        // The first generated let captures the original ID expression.
+        let body = match e.block { Some(b) => b, None => return ty_error() }
+        let first = match (*body).stmts { Some(x) => x, None => return ty_error() }
+        let key = stream_key(c, (*first).head.expr)
+        let owner = type_env_lookup_slot(&(*c).env, e.op_name)
+        if stream_was_closed(c, owner, key) {
+            checker_report_error_at_inplace(c, e.span, 449, 0, 0, 0)
+        }
+        let ty = checker_check_opt_block_inplace(c, e.block)
+        stream_record(owner, key, (*c).loop_depth)
+        return ty
+    }
+    if e.int_val == 5402 {
+        let prior = STREAM_LIVE
+        let depth = STREAM_LIVE_LOOP
+        STREAM_LIVE = type_env_lookup_slot(&(*c).env, e.op_name)
+        STREAM_LIVE_LOOP = (*c).loop_depth
+        let ty = checker_check_opt_block_inplace(c, e.block)
+        STREAM_LIVE = prior
+        STREAM_LIVE_LOOP = depth
+        return ty
+    }
     if name_eq_lit(e.name, "spawn") {
         var required: [i64; 8] = [0; 8]
         required[0] = 6
@@ -15447,7 +15606,13 @@ fn checker_check_block_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
         (*c).current_return_type = ty_i64()
         (*c).borrows.return_start = (*c).borrows.count
         (*c).loop_depth = 0
+    let prior_stream = STREAM_LIVE
+    let prior_floor = STREAM_FLOOR
+    STREAM_FLOOR = STREAM_CLOSED_N
+    STREAM_LIVE = -1
         let result = checker_check_opt_block_inplace(c, e.block)
+    STREAM_LIVE = prior_stream
+    STREAM_FLOOR = prior_floor
         (*c).open_prefixes = saved_open
         (*c).prefix_loop_base = saved_base
         (*c).loop_depth = outer_loop
@@ -15714,6 +15879,7 @@ fn checker_report_borrow_error(c: *mut Checker, span: Span, code: i64, name: Nam
 }
 
 fn checker_check_unary_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
+    if STREAM_CLOSED_N > 0 && e.un_op == UnaryOp::OpRefMut { stream_forget(stream_owner_slot(c, e.left)) }
     // Half-open slice borrow: &arr[a..b] / &!arr[a..b]
     if (e.un_op == UnaryOp::OpRef || e.un_op == UnaryOp::OpRefMut) && expr_is_half_open_range(e.left) {
         return checker_check_slice_borrow_expr_inplace(c, e)
@@ -17403,7 +17569,13 @@ fn checker_check_closure_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry wit
     (*c).current_return_type = declared_return
     let saved_loop = (*c).loop_depth
     (*c).loop_depth = 0
+    let prior_stream = STREAM_LIVE
+    let prior_floor = STREAM_FLOOR
+    STREAM_FLOOR = STREAM_CLOSED_N
+    STREAM_LIVE = -1
     let body_ty = checker_check_opt_expr_inplace(c, e.closure_body)
+    STREAM_LIVE = prior_stream
+    STREAM_FLOOR = prior_floor
     (*c).open_prefixes = saved_open
     (*c).prefix_loop_base = saved_base
     (*c).loop_depth = saved_loop
@@ -30414,6 +30586,7 @@ fn checker_evidence_call(c: *mut Checker, e: &Expr, op: i64) -> TypeEntry with M
 }
 
 fn checker_check_call_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
+    if STREAM_CLOSED_N > STREAM_FLOOR || e.op_name.len > 0 { stream_check_call(c, &e) }
     match e.left {
         Some(f) => {
             if (*f).kind == ExprKind::ExprIdent {
@@ -33110,6 +33283,8 @@ fn checker_check_let_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with Mu
         None => {}
     }
     // Evaluate before binding so a shadowing let reads its outer initializer.
+    var id_key: (i64, i64) = (0, 0)
+    if STREAM_MODULE_PRESENT { id_key = stream_key(c, s.expr) }
     if origin_enabled(c) {
         let slot = (*c).env.count
         let facts = origin_opt(c, s.expr, 0)
@@ -33119,6 +33294,7 @@ fn checker_check_let_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with Mu
         type_env_bind_mut(&!(*c).env, s.name, bind_ty, false)
     }
     type_env_set_last_conf(&(*c).env, let_conf)
+    if STREAM_MODULE_PRESENT { type_env_set_stream_key((*c).env.count - 1, id_key) }
     ns_field_clear_var_at_scope(s.name, (*c).env.scope_depth)
     if bind_ty.kind == TypeKind::TyNamed {
         match s.expr {
@@ -33494,6 +33670,7 @@ fn checker_type_has_ref(c: *mut Checker, ty: TypeEntry, depth: i64) -> bool with
 }
 
 fn checker_check_assign_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
+    if STREAM_CLOSED_N > STREAM_FLOOR || STREAM_LIVE >= 0 { stream_assignment(c, &s) }
     // A plain binding target is a place, not a read that consumes its value.
     // Check the RHS before testing the old obligation: `t = transfer(t)`
     // moves the old value and installs a fresh one in the same binding.
@@ -38217,6 +38394,8 @@ fn print_error_message_epi40(code: i64) with IO, Mut, Panic, Div {
     else if code == 445 { print("hardware exactness requires a verified voter and two replicas matching an independent reference") }
     else if code == 446 { print("partial observation overlap in fuse_seq") }
     else if code == 447 { print("shared reading through a nonlinear transformation") }
+    else if code == 448 { print("control flow or owner use bypasses the shared error scope") }
+    else if code == 449 { print("reading or reopening a closed shared error in this stream") }
     else if code == 444 { print("parallel Kulisch136Acc shard merge (kulisch136_merge_*) omits homomorphic syndrome_join lattice reduction") }
 }
 
@@ -38392,6 +38571,8 @@ fn print_error_help_epi40(code: i64) with IO, Mut, Panic, Div {
     else if code == 445 { print("   |\n   = help: use silicon_claim_exact(vote, &a, &b, &c, &reference, condition_on_hardware_syndrome(obs, vote, prior, bound)) with distinct bindings\n") }
     else if code == 446 { print("   |\n   = help: use fuse_joint2 or supply the common readings to fuse_seq_overlap when correction is justified\n") }
     else if code == 447 { print("   |\n   = help: use fuse_seq_first_order or fuse_joint_first_order to accept approximate covariance\n") }
+    else if code == 448 { print("   |\n   = help: move the exit or owner access outside the block so stream_close and stream_fuse run first\n") }
+    else if code == 449 { print("   |\n   = help: move stream_add inside the original block or keep the group open explicitly for mixed data\n") }
     else if code == 444 {
         print("   |\n   = help: pair parallel SLR/GPU shard merges with homomorphic `syndrome_join` / `syndrome_join_votes` or call `kulisch136_merge_with_syndrome`\n")
     }
@@ -38569,6 +38750,8 @@ fn print_error_note_epi40(code: i64) with IO, Mut, Panic, Div {
     else if code == 445 { print("   = note: two replicas can agree on the same error even when status is 1 and the syndrome is conditioned\n") }
     else if code == 446 { print("   = note: both operands contain a common reading and each has a reading absent from the other\n") }
     else if code == 447 { print("   = note: a first-order covariance uses local derivatives and marks the fusion approximate\n") }
+    else if code == 448 { print("   = note: the block owns its stream until fallthrough and requires the original fusion_stream operations\n") }
+    else if code == 449 { print("   = note: closing releases the live slot but retains the source ID for the life of this stream\n") }
     else if code == 444 {
         print("   = note: parallel SLR/GPU Kulisch136 reduction must satisfy the homomorphism `merge(a, b)` <-> `syndrome_join(syn_a, syn_b)` to conserve fault provenance across tiles\n")
     }
@@ -38593,7 +38776,7 @@ fn print_error_message(code: i64) with IO, Mut, Panic, Div {
     if code == 425 { print("only one @persistent or @storage service per compilation"); return }
     if code == 426 { print("@persistent or @storage target or certificate unavailable, use native or U250 without --emit-lean-cert"); return }
     if code >= 355 && code <= 359 { print_error_message_rev(code); return }
-    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 389) || (code >= 391 && code <= 420) || (code >= 441 && code <= 447) { print_error_message_epi40(code); return }
+    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 389) || (code >= 391 && code <= 420) || (code >= 441 && code <= 449) { print_error_message_epi40(code); return }
     // Basic types (1-10)
     if code == 1 { print("this binding expects a different type") }
     else if code == 2 { print("cannot assign this value to the target") }
@@ -38876,7 +39059,7 @@ fn print_error_message(code: i64) with IO, Mut, Panic, Div {
 // Print help text for error codes (actionable fix suggestions)
 fn print_error_help(code: i64) with IO, Mut, Panic, Div {
     if code >= 355 && code <= 359 { print_error_help_rev(code); return }
-    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 389) || (code >= 391 && code <= 420) || (code >= 441 && code <= 447) { print_error_help_epi40(code); return }
+    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 389) || (code >= 391 && code <= 420) || (code >= 441 && code <= 449) { print_error_help_epi40(code); return }
     // Basic types (1-10) - top 10 most common errors
     if code == 1 {
         print("   |\n   = help: the variable declaration and assigned value have incompatible types\n")
@@ -39283,7 +39466,7 @@ fn print_error_help(code: i64) with IO, Mut, Panic, Div {
 // Print note text for error codes (additional context)
 fn print_error_note(code: i64) with IO, Mut, Panic, Div {
     if code >= 355 && code <= 359 { print_error_note_rev(code); return }
-    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 389) || (code >= 391 && code <= 420) || (code >= 441 && code <= 447) { print_error_note_epi40(code); return }
+    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 389) || (code >= 391 && code <= 420) || (code >= 441 && code <= 449) { print_error_note_epi40(code); return }
     // Basic types (1-10)
     if code == 1 {
         print("   = note: Sounio requires explicit type conversions—use `as` to convert between compatible types\n")

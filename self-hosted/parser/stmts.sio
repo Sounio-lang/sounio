@@ -168,6 +168,94 @@ fn tplet_emit_struct_fields(opt: Option<Box<PatFieldList>>, temp: Name, span: Sp
         None => {},
     }
 }
+// ADR-054. Reuse ordinary call, assignment and block nodes throughout.
+// The working stream and captured source use lexer-inaccessible names.
+// A nested scope saves and restores its enclosing short-add receiver.
+var STREAM_PARSE_SERIAL: i64 = 0
+var STREAM_PARSE_ACTIVE: i64 = 0
+
+fn stream_temp(serial: i64, source: bool) -> Name with Mut, Panic, Div {
+    var n = tplet_temp_name(serial)
+    n.buf[1] = if source { 103 as i8 } else { 115 as i8 }
+    n
+}
+
+fn stream_ident(n: Name, span: Span) -> Expr with Mut {
+    var e = mk_expr(ExprKind::ExprIdent, span)
+    e.name = n
+    e
+}
+
+fn stream_stmt(k: StmtKind, n: Name, e: Expr) -> Stmt with Mut, Alloc {
+    var dest: Option<Box<Expr>> = None
+    if k == StmtKind::StmtAssign { dest = Some(Box::new(stream_ident(n, e.span))) }
+    Stmt { kind: k, span: e.span, name: if k == StmtKind::StmtAssign { empty_name() } else { n },
+           ty: None, expr: Some(Box::new(e)), target: dest, assign_op: AssignOp::AssignEq }
+}
+
+fn stream_arg(e: Expr, tail: Option<Box<ExprList>>) -> Option<Box<ExprList>> with Alloc {
+    Some(Box::new(ExprList { label: empty_name(), head: e, tail: tail }))
+}
+
+fn stream_call(n: Name, state: Name, group: Name, tail: Option<Box<ExprList>>, span: Span) -> Expr with Mut, Alloc, Panic, Div {
+    var e = mk_expr(ExprKind::ExprCall, span)
+    e.left = Some(Box::new(stream_ident(n, span)))
+    let rest = stream_arg(stream_ident(group, span), tail)
+    e.args = stream_arg(stream_ident(state, span), rest)
+    e.op_name = make_name("$stream_call")
+    e
+}
+
+fn stream_push(s: Stmt, tail: Option<Box<StmtList>>) -> Option<Box<StmtList>> with Alloc {
+    Some(Box::new(StmtList { head: s, tail: tail }))
+}
+
+fn stream_short_add(s: Stmt) -> Stmt with Mut, Panic, Div, Alloc {
+    if s.kind != StmtKind::StmtExpr { return s }
+    let e = match s.expr { Some(x) => x, None => return s }
+    if (*e).kind != ExprKind::ExprCall { return s }
+    let f = match (*e).left { Some(x) => x, None => return s }
+    if (*f).kind != ExprKind::ExprIdent || !name_eq_lit((*f).name, "stream_add") { return s }
+    var args = (*e).args
+    var count = 0
+    while true {
+        match args {
+            Some(a) => { args = (*a).tail; count = count + 1 }
+            None => break,
+        }
+    }
+    if count != 3 { return s }
+    let state = stream_temp(STREAM_PARSE_ACTIVE, false)
+    let group = stream_temp(STREAM_PARSE_ACTIVE, true)
+    let add = stream_call((*f).name, state, group, (*e).args, s.span)
+    stream_stmt(StmtKind::StmtAssign, state, add)
+}
+
+// Keep the user body in its own lexical block. Its bindings cannot shadow
+// the owner or the close/fuse functions at the generated epilogue.
+fn stream_lower(owner: Name, source: Expr, open_name: Name, drift: Option<Box<ExprList>>,
+               body: Block, serial: i64, span: Span) -> Stmt with Mut, Panic, Div, Alloc {
+    let state = stream_temp(serial, false)
+    let group = stream_temp(serial, true)
+    let open_call = stream_call(open_name, owner, group, drift, span)
+    let close_call = stream_call(make_name("stream_close"), state, group, None, span)
+    let fuse_call = stream_call(make_name("stream_fuse"), state, group, None, span)
+    var inner = mk_expr(ExprKind::ExprBlock, body.span)
+    inner.block = Some(Box::new(body))
+    inner.int_val = 5402
+    inner.op_name = owner
+    var xs = stream_push(stream_stmt(StmtKind::StmtAssign, owner, fuse_call), None)
+    xs = stream_push(stream_stmt(StmtKind::StmtAssign, state, close_call), xs)
+    xs = stream_push(stream_stmt(StmtKind::StmtExpr, empty_name(), inner), xs)
+    xs = stream_push(stream_stmt(StmtKind::StmtVar, state, open_call), xs)
+    xs = stream_push(stream_stmt(StmtKind::StmtLet, group, source), xs)
+    var scope = mk_expr(ExprKind::ExprBlock, span)
+    scope.block = Some(Box::new(Block { stmts: xs, span: span }))
+    scope.int_val = 5401
+    scope.op_name = owner
+    stream_stmt(StmtKind::StmtExpr, empty_name(), scope)
+}
+
 
 impl Parser {
     // ============================================================
@@ -210,6 +298,7 @@ impl Parser {
             let pair = p.parse_stmt()
             p = pair.0
             var stmt = pair.1
+            if STREAM_PARSE_ACTIVE > 0 { stmt = stream_short_add(stmt) }
 
             var late_assign_code = parser_assign_op_code(p)
             if late_assign_code < 0 {
@@ -271,9 +360,51 @@ impl Parser {
     // Statement
     // ============================================================
 
+    // Only statement-initial 'with' enters this grammar. No new keyword.
+    fn parse_stream_scope(self) -> (Parser, Stmt) with Mut, IO, Panic, Div, Alloc {
+        let start = self.current_span()
+        var p = parser_advance(self)
+        let opening = p.current_name()
+        let drifting = name_eq_lit(opening, "stream_open_drift")
+        if !drifting && !name_eq_lit(opening, "stream_open") {
+            p.had_error = true
+            p.error_count = p.error_count + 1
+            print("expected stream_open or stream_open_drift after with\n")
+            return (p, stream_stmt(StmtKind::StmtExpr, empty_name(), error_expr(start)))
+        }
+        p = p.expect_ident()
+        p = p.expect(TokenKind::LParen)
+        let owner = p.current_name()
+        p = p.expect_ident()
+        p = p.expect(TokenKind::Comma)
+        p = parse_expr_entry(p)
+        let source = parser_take_expr_box()
+        var drift: Option<Box<ExprList>> = None
+        if drifting {
+            p = p.expect(TokenKind::Comma)
+            p = parse_expr_entry(p)
+            let phi = parser_take_expr_box()
+            p = p.expect(TokenKind::Comma)
+            p = parse_expr_entry(p)
+            let variance = parser_take_expr_box()
+            drift = stream_arg(*phi, stream_arg(*variance, None))
+        }
+        p = p.expect(TokenKind::RParen)
+        let outer = STREAM_PARSE_ACTIVE
+        STREAM_PARSE_SERIAL = STREAM_PARSE_SERIAL + 1
+        let serial = STREAM_PARSE_SERIAL
+        STREAM_PARSE_ACTIVE = serial
+        let pair = p.parse_block()
+        STREAM_PARSE_ACTIVE = outer
+        p = pair.0
+        let stmt = stream_lower(owner, *source, opening, drift, pair.1, serial, p.span_from(start))
+        (p, stmt)
+    }
+
     fn parse_stmt(self) -> (Parser, Stmt) with Mut, IO, Panic, Div, Alloc {
         let k = self.peek()
 
+        if k == TokenKind::With { return self.parse_stream_scope() }
         if k == TokenKind::Let {
             self.parse_let_stmt()
         } else if k == TokenKind::Var {

@@ -1,0 +1,64 @@
+//@ run-pass
+//@ requires: madaros
+//@ expect-stdout: STREAM BLOCK PASS
+use epistemic::correlation::{CorrelatedValue, correlated_from_source, correlated_set_residual}
+use epistemic::fusion_stream::*
+
+fn sample(id: i64) -> CorrelatedValue with Mut, Div, Panic {
+    correlated_set_residual(correlated_from_source(7.0, id, 1.0, 1.0), 1.0)
+}
+
+fn calibration(calls: &!i64) -> i64 with Mut {
+    *calls = *calls + 1
+    7
+}
+
+fn late(id: i64) -> i64 with Mut, Div, Panic {
+    var s = fusion_stream()
+    with stream_open(s, 7) {
+        stream_add(1, 0, sample(7))
+    }
+    s = stream_add(s, id, 2, 0, sample(id))
+    s.status
+}
+
+fn main() -> i32 with IO, Mut, Div, Panic {
+    let first_cv = sample(7)
+    let next_cv = sample(7)
+    var s = fusion_stream()
+    var calls: i64 = 0
+    with stream_open(s, calibration(&!calls)) {
+        stream_add(1, 0, first_cv)
+        stream_add(2, 0, next_cv)
+    }
+    let fixed = stream_result(s)
+    assert(calls == 1 && fixed.status == 0 && fixed.mean == 7.0 && fixed.variance == 1.5)
+
+    let g = 7
+    var t = fusion_stream()
+    with stream_open_drift(t, g, 0.5, 1.0) {
+        stream_add(1, 0, first_cv)
+        stream_add(2, 3, next_cv)
+    }
+    let drift = stream_result(t)
+    assert(drift.status == 0 && drift.mean == 7.0 && drift.variance == 1.0625)
+
+    // Inner loop jumps never leave the scope. A different group can follow.
+    with stream_open(t, 8) {
+        var i = 0
+        while i < 4 {
+            i = i + 1
+            if i == 1 { continue }
+            stream_add(i + 1, 0, sample(8))
+            if i == 3 { break }
+        }
+    }
+    assert(stream_result(t).status == 0 && stream_result(t).variance < drift.variance)
+    // A fresh stream owns a fresh ledger.
+    t = fusion_stream()
+    with stream_open(t, 7) { stream_add(1, 0, first_cv) }
+    assert(stream_result(t).status == 0)
+    assert(late(7) == 3)
+    println("STREAM BLOCK PASS")
+    0
+}
