@@ -9,7 +9,7 @@ module native::codegen_x86_linux
 use parser::ast::{Name}
 use linker::ffi_library::{ffi_linux_musl, ffi_implicit_library, ffi_library_soname, ffi_binding_library, ffi_binding_name, ffi_binding_abi}
 use lexer::span::{srcmap_line, srcmap_col, srcmap_embed_len, srcmap_embed_byte}
-use ir::ir::{ir_fn_name_eq_at, IrModule, IrFunction, IrInstr, IrOpcode, IR_A_SRC_SITE, IR_MAX_FUNCS, IR_MAX_STRINGS, IR_MAX_VREGS, IR_CONST_I64_ARRAY_FLAG, IR_CONST_I64_POOL_CAP, ir_const_i64_pool_at, IR_FLOAT_REG_MARKER_FLAG, IR_GLOBAL_NONREF_STORE_FLAG, IR_BOX_ALLOC_FLAG, IR_ALLOC_SLICE_VIEW, IR_SLICE_VIEW_LENGTH, IR_SLICE_BACKING_BASE, IR_ALLOC_PACKED_I8, IR_ALLOC_PACKED_U8, IR_ALLOC_LIKE_SOURCE, IR_XOR_TWIST_CAYLEY_DICKSON_SIGN, IR_XOR_CANDIDATE_AUTO, ir_reg_count_is_valid, ir_function_regs_are_valid, ir_xor_convolution_s, ir_name_eq, BSS_BASE_LINUX, IR_STRATEGY_BSS_GLOBAL, BSS_INIT_STRING_MAGIC, ir_bss_packed_header_needed, IR_VALIDATE_FAIL_DST, IR_VALIDATE_FAIL_INSTR, IR_VALIDATE_FAIL_OP, IR_VALIDATE_FAIL_SRC1, IR_VALIDATE_FAIL_SRC2}
+use ir::ir::{ir_name_eq_lit, ir_fn_name_eq_at, IrModule, IrFunction, IrInstr, IrOpcode, IR_A_SRC_SITE, IR_MAX_FUNCS, IR_MAX_STRINGS, IR_MAX_VREGS, IR_CONST_I64_ARRAY_FLAG, IR_CONST_I64_POOL_CAP, ir_const_i64_pool_at, IR_FLOAT_REG_MARKER_FLAG, IR_GLOBAL_NONREF_STORE_FLAG, IR_BOX_ALLOC_FLAG, IR_ALLOC_SLICE_VIEW, IR_SLICE_VIEW_LENGTH, IR_SLICE_BACKING_BASE, IR_ALLOC_PACKED_I8, IR_ALLOC_PACKED_U8, IR_ALLOC_LIKE_SOURCE, IR_XOR_TWIST_CAYLEY_DICKSON_SIGN, IR_XOR_CANDIDATE_AUTO, ir_reg_count_is_valid, ir_function_regs_are_valid, ir_xor_convolution_s, ir_name_eq, BSS_BASE_LINUX, IR_STRATEGY_BSS_GLOBAL, BSS_INIT_STRING_MAGIC, ir_bss_packed_header_needed, IR_VALIDATE_FAIL_DST, IR_VALIDATE_FAIL_INSTR, IR_VALIDATE_FAIL_OP, IR_VALIDATE_FAIL_SRC1, IR_VALIDATE_FAIL_SRC2}
 use native::encode::*
 use native::elf::*
 use native::aarch64::*
@@ -4377,7 +4377,12 @@ fn emit_store_rax_runtime_context_field_into(nc: &! NativeCompiler, field_offset
 }
 
 fn emit_load_runtime_context_ptr_rbx_into(nc: &! NativeCompiler) with Mut, Panic, Div {
-    if (*nc).hosted_output { (*nc).ir_validation_failed = true; return }
+    if (*nc).hosted_output {
+        // The public thunk owns the mapping. Internal calls inherit r15.
+        (*nc).hosted_context = true
+        rgn_emit_mov(nc, 3, 15)
+        return
+    }
     let disp_pos = (*nc).code.len + 3
     nc_emit_mov_rbx_rip_disp32(nc, 0)
     nc_add_data_section_reloc(nc, disp_pos, (*nc).runtime_context_slot_offset)
@@ -13431,6 +13436,10 @@ fn nc_core_emit_alloc_desc_into(nc: &! NativeCompiler, dst: i64, type_tag: i64, 
 // Reuse the checked allocator/handle ABI, but temporarily select the Box pool.
 // The aggregate heap cursor and region-GC domain are restored before returning.
 fn nc_core_emit_box_alloc_into(nc: &! NativeCompiler, dst: i64, type_tag: i64, elem_count: i64) -> bool with Mut, Panic, Div {
+    if (*nc).hosted_output {
+        // A call-scoped managed heap needs no second, persistent Box arena.
+        return nc_core_emit_alloc_kind_into(nc, dst, type_tag, elem_count, false, true)
+    }
     emit_load_runtime_context_field_rax_into(nc, runtime_context_field_box_heap_base())
     nc_emit_test_rax_rax(nc)
     let initialized = (*nc).code.len
@@ -15383,8 +15392,14 @@ pub fn compile_ir_function_v2_core_ir_into(nc: &! NativeCompiler, func: &IrFunct
             nc_wide_longdiv_into(nc, lhs_v, rhs_v, dst_v, limbs, 1)
         } else if instr_op == IrOpcode::IrLoadGlobal {
             let bss_off = IR_A_IMM_I64[(ir_region_slot_r((*func).region, (i))) as usize]
-            let abs_addr = BSS_BASE_LINUX + bss_off
-            nc_emit_mov_rax_imm(nc, abs_addr)
+            if (*nc).hosted_output {
+                if bss_off < 0 || bss_off > (*nc).bss_total_size - 8 { return false }
+                let site = (*nc).code.len + 3
+                nc_emit_lea_rax_rip_disp32(nc, 0)
+                nc_add_data_section_reloc(nc, site, (*nc).hosted_global_base + bss_off)
+            } else {
+                nc_emit_mov_rax_imm(nc, BSS_BASE_LINUX + bss_off)
+            }
             nc_emit_load_rax_mem_rax(nc)
             nc_core_store_rax_to_temp(nc, IR_A_DST[(ir_region_slot_r((*func).region, (i))) as usize])
             nc_core_mark_int_reg(nc, IR_A_DST[(ir_region_slot_r((*func).region, (i))) as usize])
@@ -15398,10 +15413,17 @@ pub fn compile_ir_function_v2_core_ir_into(nc: &! NativeCompiler, func: &IrFunct
                 nc_rgn_emit_store_barrier(nc, IR_A_SRC1[store_slot as usize], 0 - 1)
             }
             let bss_off = IR_A_IMM_I64[store_slot as usize]
-            let abs_addr = BSS_BASE_LINUX + bss_off
             nc_core_load_temp_to_rax(nc, IR_A_SRC1[store_slot as usize])
-            nc_emit_mov_reg_imm(nc, 3, abs_addr)
-            nc_emit_store_rax_mem_rbx_disp32(nc, 0)
+            if (*nc).hosted_output {
+                if bss_off < 0 || bss_off > (*nc).bss_total_size - 8 ||
+                   IR_A_IMM_FLAGS[store_slot as usize] != IR_GLOBAL_NONREF_STORE_FLAG { return false }
+                let site = (*nc).code.len + 3
+                nc_emit_mov_rip_disp32_rax(nc, 0)
+                nc_add_data_section_reloc(nc, site, (*nc).hosted_global_base + bss_off)
+            } else {
+                nc_emit_mov_reg_imm(nc, 3, BSS_BASE_LINUX + bss_off)
+                nc_emit_store_rax_mem_rbx_disp32(nc, 0)
+            }
         } else {
             return false
         }
@@ -27360,11 +27382,53 @@ fn hosted_arg_reg(i: i64) -> i64 {
     9
 }
 
+// Each invocation owns a separate anonymous mapping, including reentrant
+// callbacks. The mapping holds the context, handle table and 64 MiB of data.
+// Never expose a managed result to the caller after releasing that mapping.
+fn hosted_map_size() -> i64 with Mut, Panic, Div {
+    runtime_context_size() + nc_handle_table_bytes() + 67108864
+}
+
+fn hosted_map(c: &! NativeCompiler) with Mut, Panic, Div {
+    nc_emit_mov_rax_imm(c, 9)
+    nc_emit_mov_rdi_imm(c, 0)
+    nc_emit_mov_reg_imm(c, 6, hosted_map_size())
+    nc_emit_mov_reg_imm(c, 2, 3)
+    nc_emit_mov_r10_imm32(c, 34)
+    nc_emit_mov_r8_imm32(c, -1)
+    nc_emit_mov_r9_imm32(c, 0)
+    nc_emit_syscall(c)
+    nc_emit_test_rax_rax(c)
+    nc_emit_jns_rel8(c, 2)
+    nc_emit_byte(c, 0x0f); nc_emit_byte(c, 0x0b) // ud2 on mmap failure
+    rgn_emit_mov(c, 15, 0)
+    emit_entry_trampoline_context_into(c)
+    nc_emit_mov_rax_r15(c)
+    nc_emit_mov_reg_imm(c, 1, hosted_map_size())
+    nc_emit_add_reg_reg(c, 0, 1)
+    emit_store_rax_runtime_context_field_into(c, runtime_context_field_heap_limit())
+    emit_store_runtime_context_imm_into(c, runtime_context_field_stdout_fd(), 1)
+    emit_store_runtime_context_imm_into(c, runtime_context_field_stderr_fd(), 2)
+}
+
+fn hosted_unmap(c: &! NativeCompiler) with Mut, Panic, Div {
+    nc_emit_push_rax(c)
+    rgn_emit_mov(c, 7, 15)
+    nc_emit_mov_reg_imm(c, 6, hosted_map_size())
+    nc_emit_mov_rax_imm(c, 11)
+    nc_emit_syscall(c)
+    nc_emit_pop_rax(c)
+}
+
 fn hosted_entry(c: &! NativeCompiler, f: &IrFunction, fi: i64) -> bool with Mut, Panic, Div {
-    if NC_HOST_COUNT >= 65 || (*f).param_count > 6 || (*f).is_sret != 0 ||
+    if NC_HOST_COUNT >= 65 || (*f).param_count < 0 || (*f).param_count > 64 || (*f).is_sret != 0 ||
        (*f).wide_param_limbs != 0 || (*f).wide_return_bits != 0 || (*f).f128_param_mask != 0 ||
        (*f).return_fixed_array_len > 0 || (*f).returns_float > 1 || (*f).returns_float < 0 ||
        (*f).ffi_binding > 0 || (*f).compile_strategy == IR_STRATEGY_EXTERN { return false }
+    let result = (*f).return_struct_name
+    if result.len > 0 && !ir_name_eq_lit(result, "i64") && !ir_name_eq_lit(result, "u64") &&
+       !ir_name_eq_lit(result, "i32") && !ir_name_eq_lit(result, "u32") &&
+       !ir_name_eq_lit(result, "bool") && !ir_name_eq_lit(result, "f64") { return false }
     let target = NC_FN_OFFSETS[fi as usize]
     if target < 0 || target >= (*c).code.len { return false }
     NC_HOST_INDEX[NC_HOST_COUNT as usize] = fi
@@ -27379,31 +27443,64 @@ fn hosted_entry(c: &! NativeCompiler, f: &IrFunction, fi: i64) -> bool with Mut,
         nc_emit_byte(c, 0x50 + r)
         r = r + 1
     }
-    // Move right to left so no incoming integer argument is overwritten.
+    // Capture the input stack before padding. r12+48 points at the
+    // first incoming stack argument (return address and five saved words).
+    rgn_emit_mov(c, 12, 4)
+    let n = (*f).param_count
+    let spills = if n > 6 { n - 6 } else { 0 }
+    if spills % 2 != 0 { nc_emit_sub_rsp_imm32(c, 8) }
     var i: i64 = 0
+    var ints: i64 = 0
     var floats: i64 = 0
-    while i < (*f).param_count {
-        if ir_float_bits_get(f, (*f).param_regs[i as usize]) { floats = floats + 1 }
+    var stack: i64 = 0
+    while i < n {
+        if ir_float_bits_get(f, (*f).param_regs[i as usize]) {
+            if floats >= 8 { stack = stack + 1 }
+            floats = floats + 1
+        } else {
+            if ints >= 6 { stack = stack + 1 }
+            ints = ints + 1
+        }
         i = i + 1
     }
+    // Stage all argument words before mmap clobbers the SysV registers.
     while i > 0 {
         i = i - 1
-        let dst = hosted_arg_reg(i)
+        var memory = false
         if ir_float_bits_get(f, (*f).param_regs[i as usize]) {
             floats = floats - 1
-            // movq r64, xmmN
-            nc_emit_byte(c, 0x66)
-            nc_emit_byte(c, 0x48 + dst / 8)
-            nc_emit_byte(c, 0x0f)
-            nc_emit_byte(c, 0x7e)
-            nc_emit_byte(c, 0xc0 + 8 * floats + dst % 8)
-        } else if floats > 0 {
-            rgn_emit_mov(c, dst, hosted_arg_reg(i - floats))
+            memory = floats >= 8
+            if !memory {
+                nc_emit_byte(c, 0x66); nc_emit_byte(c, 0x48)
+                nc_emit_byte(c, 0x0f); nc_emit_byte(c, 0x7e)
+                nc_emit_byte(c, 0xc0 + 8 * floats) // movq rax, xmmN
+            }
+        } else {
+            ints = ints - 1
+            memory = ints >= 6
+            if !memory { rgn_emit_mov(c, 0, hosted_arg_reg(ints)) }
         }
+        if memory {
+            stack = stack - 1
+            // mov rax, [r12 + disp32]
+            nc_emit_byte(c, 0x49); nc_emit_byte(c, 0x8b)
+            nc_emit_byte(c, 0x84); nc_emit_byte(c, 0x24)
+            nc_emit_u32_le(c, 48 + stack * 8)
+        }
+        nc_emit_push_rax(c)
+    }
+    if (*c).hosted_context { hosted_map(c) }
+    while i < n && i < 6 {
+        let reg = hosted_arg_reg(i)
+        if reg >= 8 { nc_emit_byte(c, 0x41) }
+        nc_emit_byte(c, 0x58 + reg % 8)
+        i = i + 1
     }
     nc_emit_byte(c, 0xe8)
     let disp = target - (*c).code.len - 4
     nc_emit_u32_le(c, disp)
+    if (*c).hosted_context { hosted_unmap(c) }
+    if spills > 0 { nc_emit_add_rsp_imm32(c, (spills + spills % 2) * 8) }
     if (*f).returns_float == 1 { nc_emit_movq_xmm0_rax(c) }
     while r > 4 {
         r = r - 1
@@ -27420,15 +27517,35 @@ fn compile_module_for_obj(nc: NativeCompiler, module: &IrModule, include_main: b
     var c = x86_compile_module_streaming_begin(nc, module)
     c.hosted_output = true
     NC_HOST_COUNT = 0
-    if (*module).bss_total_size != 0 || (*module).export_count > 64 {
+    c.hosted_global_base = c.data.len
+    c.bss_total_size = (*module).bss_total_size
+    if c.bss_total_size < 0 || c.bss_total_size > 8192 - c.data.len || (*module).export_count > 64 {
         println("error: hosted ELF cannot represent fixed-address globals or excess exports")
         c.ir_validation_failed = true
         return c
     }
+    c.data.len = c.data.len + c.bss_total_size
     var main_idx: i64 = -1
     var fi = 0
     while fi < module.fn_count {
         let f = ir_fn_get(module, fi)
+        if f.compile_strategy == IR_STRATEGY_BSS_GLOBAL {
+            // Scalar globals live in the writable segment of this ELF.
+            let off = f.param_count
+            if f.bss_size != 8 || off < 0 || off > c.bss_total_size - 8 ||
+               f.instr_count != 0 || f.return_struct_name.len != 0 {
+                println("error: hosted ELF cannot represent this global layout")
+                c.ir_validation_failed = true
+                return c
+            }
+            if f.returns_float == 1 {
+                var k: i64 = 0
+                while k < 8 {
+                    c.data.bytes[(c.hosted_global_base + off + k) as usize] = ((f.prof_counter_id >> (8 * k)) & 255) as i8
+                    k = k + 1
+                }
+            }
+        }
         if include_main && name_is_main(f.name) { main_idx = fi }
         if !compile_ir_function_v2_from_ir_into(&! c, &f, fi) {
             c.ir_validation_failed = true
@@ -27605,7 +27722,7 @@ fn finalize_elf64_shared(nc: &! NativeCompiler, module: &IrModule) -> Elf64Binar
     let libs = native_v2_dynlink_unique_lib_count(&(*nc))
     let imports = native_v2_dynlink_unique_count(&(*nc))
     let exports = NC_HOST_COUNT
-    if (*nc).reloc_overflow || (*nc).ir_validation_failed || (*nc).ir_vreg_overflow || (*module).bss_total_size != 0 { return bin }
+    if (*nc).reloc_overflow || (*nc).ir_validation_failed || (*nc).ir_vreg_overflow { return bin }
     if exports < 0 || exports > 64 || libs < 0 || libs > 32 || imports > 256 || native_v2_dynlink_conflicting_bindings(&(*nc)) { return bin }
     let text = 4096
     let ro = (text + (*nc).code.len + 7) / 8 * 8
