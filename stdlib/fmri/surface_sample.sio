@@ -1,0 +1,476 @@
+// fmri::surface_sample — volume->surface ribbon sampling and spherical
+// resampling to a target surface (line 11, B6).
+//
+// Two halves of the station, one module because they are always used
+// together:
+//
+// 1. Ribbon sampling (surf_sample_volume): for each vertex, sample the
+//    BOLD volume along the white->pial segment at fractions
+//    frac_start, +frac_step, ... up to frac_stop (the mri_vol2surf
+//    --projfrac-avg scheme fMRIPrep uses, endpoints included), mapped
+//    into volume space by the B5 surface->EPI rigid, trilinear, and
+//    averaged. Samples outside the volume are excluded from the
+//    average; a vertex with no in-volume sample gets 0.0 and is
+//    counted in the info (a surface larger than the field of view is
+//    normal; a surface with NO usable vertex is refused).
+//
+// 2. Spherical resampling (surf_resample_sphere): for each target
+//    vertex direction, find the containing source-sphere triangle and
+//    barycentrically interpolate — the mri_surf2surf operation that
+//    carries native-surface data to fsaverage5. Weights are the planar
+//    barycentric coordinates of the target projected onto the
+//    triangle's plane, so they sum to 1 exactly. Triangle search is
+//    face-order with a centroid dot-product rejection at twice the
+//    largest face angular radius (the prism preimage of a chord
+//    triangle bulges past its geodesic edges, so 1x is not a safe
+//    cutoff — measured on the gate fixture). Adjacent prisms leave
+//    micro-gaps along edges where no projection lands inside any
+//    triangle; those targets take the least-outside face's clamped
+//    weights and are counted separately (`clamped`), and only a mesh
+//    with no usable face at all leaves a target `unmatched` (0.0,
+//    counted — the annot precedent).
+//
+// Data layout is the surface_io house layout, vertex-major:
+// value(v, t) = data[v * nt + t], so the output feeds A1/A2 natively.
+// Frames and the rigid convention are fmri::bbr's (voxel-mm frame,
+// R = Rz Ry Rx about the grid centre); sphere coordinates are
+// normalized internally, so radius-100 FreeSurfer spheres and unit
+// spheres both work. One hemisphere per call; the caller loops.
+//
+// Scope refusals: the volume affine must be axis-aligned with B1
+// spacing; white/pial (or sphere) vertex sets must match their data;
+// fraction range within [0, 1] with positive step and at most 1024
+// fractions.
+
+use math::pure::{sin, cos, sqrt, abs, is_finite}
+use collections::numeric_buffer::{
+    NumericBuffer, numeric_buffer_new, numeric_buffer_resize, numeric_buffer_len,
+    numeric_buffer_status, numeric_buffer_at, numeric_buffer_set, numeric_buffer_close
+}
+use collections::integer_buffer::{
+    IntegerBuffer, integer_buffer_len, integer_buffer_at
+}
+use fmri::nifti::{
+    NiftiVolume, nifti_volume_status, nifti_volume_at, nifti_volume_affine_at
+}
+
+pub const SSMP_OK: i64 = 0
+pub const SSMP_ERR_SHAPE: i64 = 1    // dims, counts, fraction range
+pub const SSMP_ERR_BUFFER: i64 = 2   // caller buffer budget or allocation
+pub const SSMP_ERR_NUMERIC: i64 = 3  // no usable vertex, zero-length direction
+pub const SSMP_ERR_AFFINE: i64 = 4   // affine not axis-aligned
+
+pub struct SurfSampleInfo {
+    pub status: i64,
+    pub n_frac: i64,
+    pub used_vertices: i64,
+    pub empty_vertices: i64,
+}
+
+pub struct SurfResampleInfo {
+    pub status: i64,
+    pub matched: i64,
+    pub clamped: i64,
+    pub unmatched: i64,
+}
+
+fn ssmp_sample_fail(code: i64) -> SurfSampleInfo {
+    SurfSampleInfo { status: code, n_frac: 0, used_vertices: 0, empty_vertices: 0 }
+}
+
+fn ssmp_resample_fail(code: i64) -> SurfResampleInfo {
+    SurfResampleInfo { status: code, matched: 0, clamped: 0, unmatched: 0 }
+}
+
+// ============================================================================
+// RIGID GEOMETRY AND VOLUME SAMPLING (house scheme, as fmri::bbr)
+// ============================================================================
+
+fn ssmp_rot(rx: f64, ry: f64, rz: f64, out: &![f64; 9]) with Mut, Panic, Div {
+    let ca = cos(rx)
+    let sa = sin(rx)
+    let cb = cos(ry)
+    let sb = sin(ry)
+    let cc = cos(rz)
+    let sc = sin(rz)
+    out[0] = cc * cb
+    out[1] = cc * sb * sa - sc * ca
+    out[2] = cc * sb * ca + sc * sa
+    out[3] = sc * cb
+    out[4] = sc * sb * sa + cc * ca
+    out[5] = sc * sb * ca - cc * sa
+    out[6] = 0.0 - sb
+    out[7] = cb * sa
+    out[8] = cb * ca
+}
+
+fn ssmp_clamp(v: f64, hi: i64) -> f64 {
+    if v < 0.0 { return 0.0 }
+    let h = (hi - 1) as f64
+    if v > h { return h }
+    v
+}
+
+fn ssmp_sample(vol: &NiftiVolume, t: i64, x: f64, y: f64, z: f64) -> f64 with Mut, Panic, Div {
+    let cx = ssmp_clamp(x, vol.nx)
+    let cy = ssmp_clamp(y, vol.ny)
+    let cz = ssmp_clamp(z, vol.nz)
+    let x0 = cx as i64
+    let y0 = cy as i64
+    let z0 = cz as i64
+    var x1 = x0 + 1
+    var y1 = y0 + 1
+    var z1 = z0 + 1
+    if x1 > vol.nx - 1 { x1 = vol.nx - 1 }
+    if y1 > vol.ny - 1 { y1 = vol.ny - 1 }
+    if z1 > vol.nz - 1 { z1 = vol.nz - 1 }
+    let fx = cx - (x0 as f64)
+    let fy = cy - (y0 as f64)
+    let fz = cz - (z0 as f64)
+    let base = vol.nx * vol.ny * vol.nz * t
+    let sx = vol.nx
+    let sy = vol.nx * vol.ny
+    let c000 = nifti_volume_at(vol, base + x0 + sx * y0 + sy * z0)
+    let c100 = nifti_volume_at(vol, base + x1 + sx * y0 + sy * z0)
+    let c010 = nifti_volume_at(vol, base + x0 + sx * y1 + sy * z0)
+    let c110 = nifti_volume_at(vol, base + x1 + sx * y1 + sy * z0)
+    let c001 = nifti_volume_at(vol, base + x0 + sx * y0 + sy * z1)
+    let c101 = nifti_volume_at(vol, base + x1 + sx * y0 + sy * z1)
+    let c011 = nifti_volume_at(vol, base + x0 + sx * y1 + sy * z1)
+    let c111 = nifti_volume_at(vol, base + x1 + sx * y1 + sy * z1)
+    let v00 = c000 + (c100 - c000) * fx
+    let v10 = c010 + (c110 - c010) * fx
+    let v01 = c001 + (c101 - c001) * fx
+    let v11 = c011 + (c111 - c011) * fx
+    let v0 = v00 + (v10 - v00) * fy
+    let v1 = v01 + (v11 - v01) * fy
+    v0 + (v1 - v0) * fz
+}
+
+fn ssmp_inside(vol: &NiftiVolume, x: f64, y: f64, z: f64) -> bool {
+    x >= 0.0 && x <= ((vol.nx - 1) as f64) && y >= 0.0 && y <= ((vol.ny - 1) as f64) && z >= 0.0 && z <= ((vol.nz - 1) as f64)
+}
+
+fn ssmp_affine_axis_aligned(vol: &NiftiVolume) -> bool {
+    var r: i64 = 0
+    while r < 3 {
+        let diag = abs(nifti_volume_affine_at(vol, r, r))
+        if !(diag > 0.0) { return false }
+        var c: i64 = 0
+        while c < 3 {
+            if c != r && abs(nifti_volume_affine_at(vol, r, c)) > 0.001 * diag { return false }
+            c = c + 1
+        }
+        r = r + 1
+    }
+    true
+}
+
+fn ssmp_spacing_ok(vol: &NiftiVolume) -> bool {
+    is_finite(vol.dx_mm) && is_finite(vol.dy_mm) && is_finite(vol.dz_mm) && vol.dx_mm > 0.0 && vol.dy_mm > 0.0 && vol.dz_mm > 0.0
+}
+
+// ============================================================================
+// RIBBON SAMPLING
+// ============================================================================
+
+// Sample the volume series onto the surface along white->pial segments.
+// params (the B5 surface->EPI rigid) of length 0 means identity.
+// out is resized to n_vertices * vol.nt, vertex-major.
+pub fn surf_sample_volume(vol: &NiftiVolume, white: &NumericBuffer, pial: &NumericBuffer, n_vertices: i64, params: &NumericBuffer, frac_start: f64, frac_stop: f64, frac_step: f64, out: &!NumericBuffer) -> SurfSampleInfo with Alloc, Mut, Panic, Div {
+    if nifti_volume_status(vol) != 0 || vol.nt < 1 { return ssmp_sample_fail(SSMP_ERR_SHAPE) }
+    if !ssmp_spacing_ok(vol) { return ssmp_sample_fail(SSMP_ERR_SHAPE) }
+    if !ssmp_affine_axis_aligned(vol) { return ssmp_sample_fail(SSMP_ERR_AFFINE) }
+    if n_vertices < 1 { return ssmp_sample_fail(SSMP_ERR_SHAPE) }
+    if numeric_buffer_len(white) != 3 * n_vertices || numeric_buffer_len(pial) != 3 * n_vertices { return ssmp_sample_fail(SSMP_ERR_SHAPE) }
+    if !is_finite(frac_start) || !is_finite(frac_stop) || !is_finite(frac_step) { return ssmp_sample_fail(SSMP_ERR_SHAPE) }
+    if frac_start < 0.0 || frac_stop > 1.0 || !(frac_start < frac_stop) || !(frac_step > 0.0) { return ssmp_sample_fail(SSMP_ERR_SHAPE) }
+    let n_frac = ((frac_stop - frac_start) / frac_step + 0.000000001) as i64 + 1
+    if n_frac < 1 || n_frac > 1024 { return ssmp_sample_fail(SSMP_ERR_SHAPE) }
+    var p: [f64; 6] = [0.0; 6]
+    let n_params = numeric_buffer_len(params)
+    if n_params == 6 {
+        var j: i64 = 0
+        while j < 6 {
+            p[j as usize] = numeric_buffer_at(params, j)
+            if !is_finite(p[j as usize]) { return ssmp_sample_fail(SSMP_ERR_NUMERIC) }
+            j = j + 1
+        }
+    } else if n_params != 0 {
+        return ssmp_sample_fail(SSMP_ERR_SHAPE)
+    }
+    if numeric_buffer_resize(out, n_vertices * vol.nt) != 0 { return ssmp_sample_fail(SSMP_ERR_BUFFER) }
+    var rot: [f64; 9] = [0.0; 9]
+    ssmp_rot(p[3], p[4], p[5], &!rot)
+    let ccx = ((vol.nx - 1) as f64) * 0.5 * vol.dx_mm
+    let ccy = ((vol.ny - 1) as f64) * 0.5 * vol.dy_mm
+    let ccz = ((vol.nz - 1) as f64) * 0.5 * vol.dz_mm
+    var used_vertices: i64 = 0
+    var status = SSMP_OK
+    var v: i64 = 0
+    while v < n_vertices && status == SSMP_OK {
+        let wx = numeric_buffer_at(white, 3 * v)
+        let wy = numeric_buffer_at(white, 3 * v + 1)
+        let wz = numeric_buffer_at(white, 3 * v + 2)
+        let ex = numeric_buffer_at(pial, 3 * v) - wx
+        let ey = numeric_buffer_at(pial, 3 * v + 1) - wy
+        let ez = numeric_buffer_at(pial, 3 * v + 2) - wz
+        // Inside-count is time-independent; sample positions are shared.
+        var count: i64 = 0
+        var k: i64 = 0
+        while k < n_frac {
+            let fr = frac_start + (k as f64) * frac_step
+            let sx = wx + fr * ex - ccx
+            let sy = wy + fr * ey - ccy
+            let sz = wz + fr * ez - ccz
+            let qx = (rot[0] * sx + rot[1] * sy + rot[2] * sz + ccx + p[0]) / vol.dx_mm
+            let qy = (rot[3] * sx + rot[4] * sy + rot[5] * sz + ccy + p[1]) / vol.dy_mm
+            let qz = (rot[6] * sx + rot[7] * sy + rot[8] * sz + ccz + p[2]) / vol.dz_mm
+            if ssmp_inside(vol, qx, qy, qz) { count = count + 1 }
+            k = k + 1
+        }
+        if count > 0 { used_vertices = used_vertices + 1 }
+        var t: i64 = 0
+        while t < vol.nt && status == SSMP_OK {
+            var sum = 0.0
+            if count > 0 {
+                k = 0
+                while k < n_frac {
+                    let fr = frac_start + (k as f64) * frac_step
+                    let sx = wx + fr * ex - ccx
+                    let sy = wy + fr * ey - ccy
+                    let sz = wz + fr * ez - ccz
+                    let qx = (rot[0] * sx + rot[1] * sy + rot[2] * sz + ccx + p[0]) / vol.dx_mm
+                    let qy = (rot[3] * sx + rot[4] * sy + rot[5] * sz + ccy + p[1]) / vol.dy_mm
+                    let qz = (rot[6] * sx + rot[7] * sy + rot[8] * sz + ccz + p[2]) / vol.dz_mm
+                    if ssmp_inside(vol, qx, qy, qz) {
+                        sum = sum + ssmp_sample(vol, t, qx, qy, qz)
+                    }
+                    k = k + 1
+                }
+                sum = sum / (count as f64)
+            }
+            if numeric_buffer_set(out, v * vol.nt + t, sum) != 0 { status = SSMP_ERR_BUFFER }
+            if !is_finite(sum) { status = SSMP_ERR_NUMERIC }
+            t = t + 1
+        }
+        v = v + 1
+    }
+    if status == SSMP_OK && used_vertices == 0 { status = SSMP_ERR_NUMERIC }
+    SurfSampleInfo { status: status, n_frac: n_frac, used_vertices: used_vertices, empty_vertices: n_vertices - used_vertices }
+}
+
+// ============================================================================
+// SPHERICAL RESAMPLING
+// ============================================================================
+
+// Unit directions of a coordinate buffer into dst (same length).
+// Returns false on a zero-length or non-finite vertex.
+fn ssmp_unit_dirs(src: &NumericBuffer, n_vertices: i64, dst: &!NumericBuffer) -> bool with Mut, Panic, Div {
+    var v: i64 = 0
+    while v < n_vertices {
+        let x = numeric_buffer_at(src, 3 * v)
+        let y = numeric_buffer_at(src, 3 * v + 1)
+        let z = numeric_buffer_at(src, 3 * v + 2)
+        let len = sqrt(x * x + y * y + z * z)
+        if !(len > 0.0) || !is_finite(len) { return false }
+        if numeric_buffer_set(dst, 3 * v, x / len) != 0 { return false }
+        if numeric_buffer_set(dst, 3 * v + 1, y / len) != 0 { return false }
+        if numeric_buffer_set(dst, 3 * v + 2, z / len) != 0 { return false }
+        v = v + 1
+    }
+    true
+}
+
+// Planar barycentric coordinates of q (projected onto the plane of
+// triangle a,b,c in unit-direction space sdir) via signed sub-areas
+// against the face normal. False on a degenerate (zero-area) face.
+fn ssmp_bary(sdir: &NumericBuffer, a: i64, b: i64, c: i64, qx: f64, qy: f64, qz: f64, out: &![f64; 3]) -> bool with Mut, Panic, Div {
+    let ax = numeric_buffer_at(sdir, 3 * a)
+    let ay = numeric_buffer_at(sdir, 3 * a + 1)
+    let az = numeric_buffer_at(sdir, 3 * a + 2)
+    let bx = numeric_buffer_at(sdir, 3 * b)
+    let by = numeric_buffer_at(sdir, 3 * b + 1)
+    let bz = numeric_buffer_at(sdir, 3 * b + 2)
+    let cx = numeric_buffer_at(sdir, 3 * c)
+    let cy = numeric_buffer_at(sdir, 3 * c + 1)
+    let cz = numeric_buffer_at(sdir, 3 * c + 2)
+    let ex = bx - ax
+    let ey = by - ay
+    let ez = bz - az
+    let gx = cx - ax
+    let gy = cy - ay
+    let gz = cz - az
+    let nx = ey * gz - ez * gy
+    let ny = ez * gx - ex * gz
+    let nz = ex * gy - ey * gx
+    let nn = nx * nx + ny * ny + nz * nz
+    if !(nn > 0.0) { return false }
+    let s0x = (by - qy) * (cz - qz) - (bz - qz) * (cy - qy)
+    let s0y = (bz - qz) * (cx - qx) - (bx - qx) * (cz - qz)
+    let s0z = (bx - qx) * (cy - qy) - (by - qy) * (cx - qx)
+    let s1x = (cy - qy) * (az - qz) - (cz - qz) * (ay - qy)
+    let s1y = (cz - qz) * (ax - qx) - (cx - qx) * (az - qz)
+    let s1z = (cx - qx) * (ay - qy) - (cy - qy) * (ax - qx)
+    let s2x = (ay - qy) * (bz - qz) - (az - qz) * (by - qy)
+    let s2y = (az - qz) * (bx - qx) - (ax - qx) * (bz - qz)
+    let s2z = (ax - qx) * (by - qy) - (ay - qy) * (bx - qx)
+    out[0] = (s0x * nx + s0y * ny + s0z * nz) / nn
+    out[1] = (s1x * nx + s1y * ny + s1z * nz) / nn
+    out[2] = (s2x * nx + s2y * ny + s2z * nz) / nn
+    true
+}
+
+// Resample vertex-major data (n_src * nt) from the source sphere onto
+// the target sphere's vertices by barycentric interpolation of the
+// containing source triangle. data_out is resized to n_tgt * nt.
+pub fn surf_resample_sphere(src_coords: &NumericBuffer, src_faces: &IntegerBuffer, n_src: i64, n_faces: i64, tgt_coords: &NumericBuffer, n_tgt: i64, data_in: &NumericBuffer, nt: i64, data_out: &!NumericBuffer, max_bytes: i64) -> SurfResampleInfo with Alloc, Mut, Panic, Div {
+    if n_src < 3 || n_faces < 1 || n_tgt < 1 || nt < 1 { return ssmp_resample_fail(SSMP_ERR_SHAPE) }
+    if numeric_buffer_len(src_coords) != 3 * n_src || integer_buffer_len(src_faces) != 3 * n_faces { return ssmp_resample_fail(SSMP_ERR_SHAPE) }
+    if numeric_buffer_len(tgt_coords) != 3 * n_tgt || numeric_buffer_len(data_in) != n_src * nt { return ssmp_resample_fail(SSMP_ERR_SHAPE) }
+    if numeric_buffer_resize(data_out, n_tgt * nt) != 0 { return ssmp_resample_fail(SSMP_ERR_BUFFER) }
+    var sdir = numeric_buffer_new(3 * n_src, max_bytes)
+    var tdir = numeric_buffer_new(3 * n_tgt, max_bytes)
+    var cent = numeric_buffer_new(3 * n_faces, max_bytes)
+    var code = SSMP_OK
+    if numeric_buffer_status(&sdir) != 0 || numeric_buffer_status(&tdir) != 0 || numeric_buffer_status(&cent) != 0 {
+        code = SSMP_ERR_BUFFER
+    }
+    if code == SSMP_OK && !ssmp_unit_dirs(src_coords, n_src, &!sdir) { code = SSMP_ERR_NUMERIC }
+    if code == SSMP_OK && !ssmp_unit_dirs(tgt_coords, n_tgt, &!tdir) { code = SSMP_ERR_NUMERIC }
+    // Face centroid directions and the rejection threshold: cos of
+    // twice the largest face angular radius (see module header).
+    var min_cos = 1.0
+    if code == SSMP_OK {
+        var f: i64 = 0
+        while f < n_faces && code == SSMP_OK {
+            let a = integer_buffer_at(src_faces, 3 * f)
+            let b = integer_buffer_at(src_faces, 3 * f + 1)
+            let c = integer_buffer_at(src_faces, 3 * f + 2)
+            if a < 0 || a >= n_src || b < 0 || b >= n_src || c < 0 || c >= n_src { code = SSMP_ERR_SHAPE }
+            if code == SSMP_OK {
+                var cx = numeric_buffer_at(&sdir, 3 * a) + numeric_buffer_at(&sdir, 3 * b) + numeric_buffer_at(&sdir, 3 * c)
+                var cy = numeric_buffer_at(&sdir, 3 * a + 1) + numeric_buffer_at(&sdir, 3 * b + 1) + numeric_buffer_at(&sdir, 3 * c + 1)
+                var cz = numeric_buffer_at(&sdir, 3 * a + 2) + numeric_buffer_at(&sdir, 3 * b + 2) + numeric_buffer_at(&sdir, 3 * c + 2)
+                let len = sqrt(cx * cx + cy * cy + cz * cz)
+                if !(len > 0.0) || !is_finite(len) { code = SSMP_ERR_NUMERIC }
+                if code == SSMP_OK {
+                    cx = cx / len
+                    cy = cy / len
+                    cz = cz / len
+                    if numeric_buffer_set(&!cent, 3 * f, cx) != 0 { code = SSMP_ERR_BUFFER }
+                    if numeric_buffer_set(&!cent, 3 * f + 1, cy) != 0 { code = SSMP_ERR_BUFFER }
+                    if numeric_buffer_set(&!cent, 3 * f + 2, cz) != 0 { code = SSMP_ERR_BUFFER }
+                    let da = cx * numeric_buffer_at(&sdir, 3 * a) + cy * numeric_buffer_at(&sdir, 3 * a + 1) + cz * numeric_buffer_at(&sdir, 3 * a + 2)
+                    let db = cx * numeric_buffer_at(&sdir, 3 * b) + cy * numeric_buffer_at(&sdir, 3 * b + 1) + cz * numeric_buffer_at(&sdir, 3 * b + 2)
+                    let dc = cx * numeric_buffer_at(&sdir, 3 * c) + cy * numeric_buffer_at(&sdir, 3 * c + 1) + cz * numeric_buffer_at(&sdir, 3 * c + 2)
+                    var dm = da
+                    if db < dm { dm = db }
+                    if dc < dm { dm = dc }
+                    if dm < min_cos { min_cos = dm }
+                }
+            }
+            f = f + 1
+        }
+    }
+    let reject_cos = 2.0 * min_cos * min_cos - 1.0
+    var matched: i64 = 0
+    var clamped_count: i64 = 0
+    var tv: i64 = 0
+    while tv < n_tgt && code == SSMP_OK {
+        let qx = numeric_buffer_at(&tdir, 3 * tv)
+        let qy = numeric_buffer_at(&tdir, 3 * tv + 1)
+        let qz = numeric_buffer_at(&tdir, 3 * tv + 2)
+        var hit_face: i64 = 0 - 1
+        var use_face: i64 = 0 - 1
+        var w0 = 0.0
+        var w1 = 0.0
+        var w2 = 0.0
+        var pass: i64 = 0
+        while pass < 2 && use_face < 0 {
+            var best_face: i64 = 0 - 1
+            var best_min = 0.0 - 1000000000000000000000000000000.0
+            var bu0 = 0.0
+            var bu1 = 0.0
+            var bu2 = 0.0
+            var f: i64 = 0
+            while f < n_faces && hit_face < 0 {
+                var consider = pass == 1
+                if pass == 0 {
+                    let cd = numeric_buffer_at(&cent, 3 * f) * qx + numeric_buffer_at(&cent, 3 * f + 1) * qy + numeric_buffer_at(&cent, 3 * f + 2) * qz
+                    consider = cd >= reject_cos
+                }
+                if consider {
+                    let a = integer_buffer_at(src_faces, 3 * f)
+                    let b = integer_buffer_at(src_faces, 3 * f + 1)
+                    let c = integer_buffer_at(src_faces, 3 * f + 2)
+                    var u: [f64; 3] = [0.0; 3]
+                    if ssmp_bary(&sdir, a, b, c, qx, qy, qz, &!u) {
+                        var mu = u[0]
+                        if u[1] < mu { mu = u[1] }
+                        if u[2] < mu { mu = u[2] }
+                        if mu > best_min {
+                            best_min = mu
+                            best_face = f
+                            bu0 = u[0]
+                            bu1 = u[1]
+                            bu2 = u[2]
+                        }
+                        if u[0] >= -0.000000000001 && u[1] >= -0.000000000001 && u[2] >= -0.000000000001 {
+                            hit_face = f
+                            bu0 = u[0]
+                            bu1 = u[1]
+                            bu2 = u[2]
+                        }
+                    }
+                }
+                f = f + 1
+            }
+            if hit_face >= 0 {
+                use_face = hit_face
+            } else if best_face >= 0 {
+                use_face = best_face
+            }
+            if use_face >= 0 {
+                w0 = if bu0 < 0.0 { 0.0 } else { bu0 }
+                w1 = if bu1 < 0.0 { 0.0 } else { bu1 }
+                w2 = if bu2 < 0.0 { 0.0 } else { bu2 }
+                let ws = w0 + w1 + w2
+                if ws > 0.0 {
+                    w0 = w0 / ws
+                    w1 = w1 / ws
+                    w2 = w2 / ws
+                } else {
+                    // Planar barycentric weights sum to 1, so at
+                    // least one is positive; this is unreachable, but
+                    // never write NaN weights.
+                    use_face = 0 - 1
+                    hit_face = 0 - 1
+                }
+            }
+            pass = pass + 1
+        }
+        var t: i64 = 0
+        while t < nt && code == SSMP_OK {
+            var val = 0.0
+            if use_face >= 0 {
+                let a = integer_buffer_at(src_faces, 3 * use_face)
+                let b = integer_buffer_at(src_faces, 3 * use_face + 1)
+                let c = integer_buffer_at(src_faces, 3 * use_face + 2)
+                val = w0 * numeric_buffer_at(data_in, a * nt + t) + w1 * numeric_buffer_at(data_in, b * nt + t) + w2 * numeric_buffer_at(data_in, c * nt + t)
+            }
+            if numeric_buffer_set(data_out, tv * nt + t, val) != 0 { code = SSMP_ERR_BUFFER }
+            t = t + 1
+        }
+        if hit_face >= 0 {
+            matched = matched + 1
+        } else if use_face >= 0 {
+            clamped_count = clamped_count + 1
+        }
+        tv = tv + 1
+    }
+    numeric_buffer_close(sdir)
+    numeric_buffer_close(tdir)
+    numeric_buffer_close(cent)
+    SurfResampleInfo { status: code, matched: matched, clamped: clamped_count, unmatched: n_tgt - matched - clamped_count }
+}
