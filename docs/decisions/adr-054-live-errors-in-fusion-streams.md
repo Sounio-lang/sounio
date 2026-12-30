@@ -9,7 +9,7 @@ source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.decisions.adr-
 
 # ADR-054: Live shared errors in fusion streams
 
-- Status: **Accepted** (founder decision 2026-12-26, runtime only)
+- Status: **Proposed**
 - Decider: Demetrios Chiuratto Agourakis
 - Refines [ADR-034](adr-034-knowledge-fusion-with-identity.md) for a declared stream of raw observations of one constant quantity.
 
@@ -21,7 +21,21 @@ its identity if another sample arrives. Drift poses a different problem. A new
 measurement can tell us about an earlier error through the current drift.
 Keeping only a running mean and its variance can lose that information.
 
-## Decision
+## Founder decision and open questions
+
+On 2026-12-26 the founder decided that capacity limits the shared errors
+alive at the same time. Reading count does not consume that capacity.
+For grouped data the error closes at the end of its block. For mixed data
+the program explicitly declares the close. Late use of a closed error
+is refused. This change supplies the runtime operations only.
+
+Three choices in the runtime implementation await the founder's approval.
+
+1. Require strictly increasing reading IDs across the whole stream.
+2. Remember at most 64 distinct error identities over the stream's lifetime.
+3. Allow one closed group to await fusion at a time.
+
+## Proposed runtime
 
 The explicit [stream API](../../stdlib/epistemic/fusion_stream.sio) requests
 the minimum-variance linear unbiased estimate under the following model.
