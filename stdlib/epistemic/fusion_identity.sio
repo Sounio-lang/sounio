@@ -73,6 +73,8 @@ struct FusionAxis {
 }
 
 pub struct Fused {
+    // Affine loadings used only for a subsequent weight solve.
+    has_contrast: bool, contrast: CorrelatedValue,
     add_err: [f64; 4], add_move: [f64; 4],
     pub solver: RoundingNumber, pub input: RoundingNumber,
     pub chi_square: f64, pub dof: i64,
@@ -99,7 +101,7 @@ pub fn fusion_observation(id: i64, cv: CorrelatedValue) -> Fused {
     let zero = RoundingNumber { value: 0.0, is_bound: true }
     let input = RoundingNumber { value: 1.1102230246251565e-16 * fusion_abs(cv.value) + 1.0e-300, is_bound: true }
     let axis = FusionAxis { add_err: [0.0; 4], add_move: [0.0; 4], solver: zero, input: input, weight_err: [0.0; 4], weight_move: [0.0; 4], cv: cv, membership: 0, w0: 0.0, w1: 0.0, w2: 0.0, w3: 0.0 }
-    Fused { add_err: [0.0; 4], add_move: [0.0; 4], solver: zero, input: input, weight_err: [0.0; 4], weight_move: [0.0; 4], chi_square: 0.0, dof: 0,
+    Fused { has_contrast: false, contrast: correlated_independent(0.0,0.0,1.0), add_err: [0.0; 4], add_move: [0.0; 4], solver: zero, input: input, weight_err: [0.0; 4], weight_move: [0.0; 4], chi_square: 0.0, dof: 0,
         cv: cv, count: 1, axes: 0, axis0: axis, axis1: axis, axis2: axis, axis3: axis, ob0: ob, ob1: ob, ob2: ob, ob3: ob,
         corrections: 0, first: record, second: record,
         status: 0, offending_a: 0, offending_b: 0 }
@@ -438,6 +440,128 @@ fn minus_term(x: Expansion, y: Expansion) -> Expansion {
     plus_term(x, Expansion { hi: 0.0 - y.hi, lo: 0.0 - y.lo })
 }
 
+fn add_difference_source(ids: &![i64; 16], count: &!i64, id: i64) with Mut {
+    if id == 0 { return }
+    var i = 0
+    while i < *count {
+        if (*ids)[i] == id { return }
+        i = i + 1
+    }
+    (*ids)[*count] = id
+    *count = *count + 1
+}
+fn source_sensitivity(cv: CorrelatedValue, id: i64) -> f64 with Mut {
+    if id == 0 { return 0.0 }
+    var i = 0
+    while i < cv.source_count {
+        if get_source_id(cv, i) == id { return get_source_sens(cv, i) }
+        i = i + 1
+    }
+    0.0
+}
+
+fn source_uncertainty(cv: CorrelatedValue, id: i64) -> f64 with Mut {
+    if id == 0 { return 0.0 }
+    var i = 0
+    while i < cv.source_count {
+        if get_source_id(cv, i) == id { return get_source_u(cv, i) }
+        i = i + 1
+    }
+    0.0
+}
+
+// Grow an expansion with TwoSum, smallest word first. Each weight times
+// sensitivity times unit contributes at most four words, four readings
+// contribute at most sixteen. Retain the product tails through cancellation.
+struct SignedSum { words: [f64; 16], count: i64 }
+
+fn accumulate_word(sum: &!SignedSum, x: f64) with Mut, Panic {
+    if x == 0.0 { return }
+    var q = x
+    var i = 0
+    var n = 0
+    while i < (*sum).count {
+        let y = (*sum).words[i]
+        let s = q + y
+        let t = s - q
+        let low = (q - (s - t)) + (y - t)
+        if low != 0.0 {
+            (*sum).words[n] = low
+            n = n + 1
+        }
+        q = s
+        i = i + 1
+    }
+    if q != 0.0 {
+        (*sum).words[n] = q
+        n = n + 1
+    }
+    (*sum).count = n
+}
+
+fn accumulate_product(sum: &!SignedSum, w: f64, x: f64) with Mut, Panic {
+    accumulate_word(&!(*sum), product_error(w,x))
+    accumulate_word(&!(*sum), w*x)
+}
+
+fn signed_total(sum: SignedSum) -> f64 with Mut, Panic {
+    var total = 0.0
+    var i = 0
+    while i < sum.count {
+        total = total + sum.words[i]
+        i = i + 1
+    }
+    total
+}
+
+// Use original units even when a committed operand has already rounded
+// or cancelled a source. An addition instead belongs to the summary.
+fn reconstruct_readings(out: Fused, base: CorrelatedValue) -> Fused with Mut, Div, Panic {
+    let slots = observation_order(out)
+    var cv = base
+    var ids: [i64; 16] = [0; 16]
+    var sources = 0
+    var i = 0
+    while i < out.count {
+        let reading = (observation_at(out,slots[i])).reading
+        var j = 0
+        while j < reading.source_count {
+            let id = get_source_id(reading,j)
+            if id < FUSION_ERROR_BASE || id > FUSION_SOLVER_ID {
+                add_difference_source(&!ids,&!sources,id)
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    var k = 0
+    while k < sources {
+        let id = ids[k]
+        var sum = SignedSum { words: [0.0; 16], count: 0 }
+        i = 0
+        while i < out.count {
+            let ob = observation_at(out,slots[i])
+            let s = source_sensitivity(ob.reading,id)
+            let u = source_uncertainty(ob.reading,id)
+            if ob.weight != 0.0 && s != 0.0 && u != 0.0 {
+                accumulate_product(&!sum,ob.weight,product_error(s,u))
+                accumulate_product(&!sum,ob.weight,s*u)
+            }
+            i = i + 1
+        }
+        if sum.count != 0 {
+            let amplitude = signed_total(sum)
+            if amplitude == 0.0 || !(amplitude-amplitude == 0.0) { return refusal(out,6,out.ob0.id,id) }
+            if cv.source_count == 4 { return refusal(out,5,id,out.ob0.id) }
+            let axis = correlated_fusion_axis(id,correlated_confidence(cv))
+            cv = combine_correlated(cv,axis,1.0,amplitude,cv.value)
+        }
+        k = k + 1
+    }
+    var result = out
+    result.cv = cv
+    result
+}
 fn fused_pair(x: Fused, y: Fused, a: f64, b: f64, low: f64, swapped: bool) -> Fused with Mut, Div, Panic {
     var out = fusion_empty()
     if swapped {
@@ -475,7 +599,33 @@ fn fused_pair(x: Fused, y: Fused, a: f64, b: f64, low: f64, swapped: bool) -> Fu
         cv = correlated_set_residual(original, correlated_residual_variance(cv))
         cv.value = mean
     }
-    set_fused_value(out, cv, out.count < x.count + y.count)
+    let repeated = out.count < x.count + y.count
+    // Repeating a reading rounds the aggregate weights again. Reconstruct
+    // those weights, and also protect a purely shared sequential contrast
+    // where rounding each product first can erase the entire uncertainty.
+    if repeated || x.has_contrast || y.has_contrast || correlated_residual_variance(cv) == 0.0 {
+        let conf = correlated_confidence(cv)
+        var base = correlated_independent(mean,0.0,conf)
+        var j = 0
+        while j < cv.source_count {
+            let id = get_source_id(cv,j)
+            if id >= FUSION_ERROR_BASE && id <= FUSION_SOLVER_ID {
+                base = combine_correlated(base,correlated_fusion_axis(id,conf),1.0,source_amplitude(cv,id),mean)
+            }
+            j = j + 1
+        }
+        if base.source_count == 0 {
+            let fitted = set_fused_value(out,cv,repeated)
+            if fitted.status == 0 {
+                out.contrast = fitted.cv
+                out.has_contrast = true
+            }
+        }
+        let rebuilt = reconstruct_readings(out,base)
+        if rebuilt.status != 0 { return rebuilt }
+        return set_fused_value(out,rebuilt.cv,true)
+    }
+    set_fused_value(out,cv,false)
 }
 
 fn valid_operand(x: Fused) -> Fused with Mut {
@@ -601,26 +751,6 @@ pub fn fusion_add_error(x: Fused, tag: i64, sigma: f64, only_missing: bool) -> F
     out
 }
 
-fn source_sensitivity(cv: CorrelatedValue, id: i64) -> f64 with Mut {
-    if id == 0 { return 0.0 }
-    var i = 0
-    while i < cv.source_count {
-        if get_source_id(cv, i) == id { return get_source_sens(cv, i) }
-        i = i + 1
-    }
-    0.0
-}
-
-fn source_uncertainty(cv: CorrelatedValue, id: i64) -> f64 with Mut {
-    if id == 0 { return 0.0 }
-    var i = 0
-    while i < cv.source_count {
-        if get_source_id(cv, i) == id { return get_source_u(cv, i) }
-        i = i + 1
-    }
-    0.0
-}
-
 fn amplitude_term(cv: CorrelatedValue, id: i64) -> Expansion with Mut {
     times_term(scalar_term(source_sensitivity(cv, id)), scalar_term(source_uncertainty(cv, id)))
 }
@@ -642,17 +772,6 @@ fn source_contrast_amplitude(child: CorrelatedValue, parent: CorrelatedValue, id
     }
 }
 
-// A reconstructed amplitude has one initial term and at most four
-// edge-term multiply/add pairs.  The standard forward bound gamma_m uses
-// m*u/(1-m*u), with two rounded operations per edge term.  A residual within
-// that bound is not a representable surviving source component; treating it
-// as zero preserves exact source cancellation without a data-tuned threshold.
-fn reconstruction_roundoff_bound(sum_abs: f64, edge_terms: i64) -> f64 {
-    let unit_roundoff = 2.220446049250313e-16
-    let operations = 2.0 * (edge_terms as f64)
-    let denominator = 1.0 - operations * unit_roundoff
-    if denominator <= 0.0 { sum_abs } else { operations * unit_roundoff / denominator * sum_abs }
-}
 
 // Evaluate D = ||b-a||² and Var(y)-Cov(x,y) = b·(b-a) without subtracting
 // nearly equal variances. The common scale cancels in the quotient.
@@ -1177,18 +1296,58 @@ fn checked_pair(out: Fused, x: Fused, y: Fused, w: f64) -> Fused with Mut, Div, 
     check_rounding(r,axes,1,[0; 4],[1; 4],coeff,inverse,den > 0.0)
 }
 
-pub fn fuse_seq(x: Fused, y: Fused) -> Fused with Mut, Div, Panic {
-    let left = valid_operand(x)
-    let right = valid_operand(y)
+
+// The next solve needs the affine contrast coordinates before the
+// observation weights were rounded separately. Reattach any later named
+// additions by ID. Never use this representation to report uncertainty.
+fn fitting_operand(x: Fused) -> Fused with Mut, Div, Panic {
+    if !x.has_contrast { return x }
+    var cv = x.contrast
+    cv.value = x.cv.value
+    // While axes are retained, the saved fit already includes their
+    // additions. A later widening commits the axes. If it changed an
+    // existing addition, use the committed summary as the new operand.
+    if x.axes > 0 {
+        var original = x
+        original.cv = cv
+        return original
+    }
+    var slot = 0
+    while slot < cv.source_count {
+        let key = get_source_id(cv,slot)
+        if key >= FUSION_ERROR_BASE && key <= FUSION_SOLVER_ID { return x }
+        slot = slot + 1
+    }
+    var i = 0
+    while i < x.cv.source_count {
+        let id = get_source_id(x.cv,i)
+        if id >= FUSION_ERROR_BASE && id <= FUSION_SOLVER_ID {
+            let source = correlated_fusion_axis(id,correlated_confidence(x.cv))
+            if cv.source_count == 4 { return x }
+            cv = combine_correlated(cv,source,1.0,source_amplitude(x.cv,id),cv.value)
+        }
+        i = i + 1
+    }
+    var fit = x
+    fit.cv = cv
+    fit
+}
+pub fn fuse_seq(a: Fused, b: Fused) -> Fused with Mut, Div, Panic {
+    let left = valid_operand(a)
+    let right = valid_operand(b)
     if left.status != 0 { return left }
     if right.status != 0 { return right }
+    let x = fitting_operand(a)
+    let y = fitting_operand(b)
     let ux = correlated_uncertainty(x.cv)
     let uy = correlated_uncertainty(y.cv)
-    if ux < uy || (ux == uy && before_set(x, y)) { return ordered_seq(y, x, true) }
-    ordered_seq(x, y, false)
+    if ux < uy || (ux == uy && before_set(x, y)) { return ordered_seq(b, a, true) }
+    ordered_seq(a, b, false)
 }
 
-fn ordered_seq(x: Fused, y: Fused, swapped: bool) -> Fused with Mut, Div, Panic {
+fn ordered_seq(left: Fused, right: Fused, swapped: bool) -> Fused with Mut, Div, Panic {
+    let x = fitting_operand(left)
+    let y = fitting_operand(right)
     let common = if swapped { partial_common(y, x) } else { partial_common(x, y) }
     if common.count > 0 && common.count < x.count && common.count < y.count {
         return refusal(x, 2, common.id0, if common.count == 2 { common.id1 } else { common.id0 })
@@ -1217,7 +1376,17 @@ fn ordered_seq(x: Fused, y: Fused, swapped: bool) -> Fused with Mut, Div, Panic 
             low = (minus_term(num, times_term(den, scalar_term(w)))).hi / den.hi
         } else { w = difference_weight(x, y, union, sqrt(scale)) }
     } else { w = v / d }
-    checked_pair(fused_pair(x, y, w, 1.0 - w, low, swapped),x,y,w)
+    // Certificates for additions index the reported slots. Keep their
+    // order even if the fit used another basis for computing the weights.
+    var j = 0
+    while j < left.cv.source_count + right.cv.source_count {
+        let id = if j < left.cv.source_count { get_source_id(left.cv,j) } else { get_source_id(right.cv,j-left.cv.source_count) }
+        if id >= FUSION_ERROR_BASE && id <= FUSION_SOLVER_ID {
+            return checked_pair(fused_pair(left,right,w,1.0-w,low,swapped),left,right,w)
+        }
+        j = j + 1
+    }
+    checked_pair(fused_pair(x,y,w,1.0-w,low,swapped),x,y,w)
 }
 
 // Name both readings if they share a source. Testing aggregate covariance misses
@@ -1528,16 +1697,6 @@ struct DifferenceSolution {
     weights: [f64; 4], residual_variance: f64, status: i64, offending: i64, other: i64,
 }
 
-fn add_difference_source(ids: &![i64; 16], count: &!i64, id: i64) with Mut {
-    if id == 0 { return }
-    var i = 0
-    while i < *count {
-        if (*ids)[i] == id { return }
-        i = i + 1
-    }
-    (*ids)[*count] = id
-    *count = *count + 1
-}
 
 fn difference_dot(left_child: Fused, left_parent: Fused, right_child: Fused, right_parent: Fused, union: Fused) -> Expansion with Mut, Div, Panic {
     var ids: [i64; 16] = [0; 16]
@@ -1830,9 +1989,15 @@ fn solve_differences_qr(rows: [f64; 80], rhs: [f64; 20], deltas: [f64; 4], value
     out
 }
 
+fn reconstruction_roundoff_bound(sum_abs: f64, edge_terms: i64) -> f64 {
+    let unit_roundoff = 2.220446049250313e-16
+    let operations = 2.0 * (edge_terms as f64)
+    let denominator = 1.0 - operations * unit_roundoff
+    if denominator <= 0.0 { sum_abs } else { operations * unit_roundoff / denominator * sum_abs }
+}
 // One step of iterative refinement for the mean. Evaluate stationarity
 // in extended precision and reuse R for the two triangular solves. Never
-// invert an unresolved direction or replace the QR uncertainty estimate.
+// invert an unresolved direction.
 fn refine_mean(sol: DifferenceSolution, union: Fused, parents: [i64; 4], children: [i64; 4], n: i64) -> [f64; 4] with Mut, Div, Panic {
     var step: [f64; 4] = [0.0; 4]
     var zero: [f64; 4] = [0.0; 4]
@@ -1921,8 +2086,19 @@ fn correct_overlap(automatic: bool, node: i64, x: Fused, y: Fused, common: Fused
     }
     let checked = independent_pedigree(union)
     if checked.status != 0 { return checked }
-    // The global solver floor lives on summaries, outside the leaf records.
-    // Its presence on both sides cannot certify independent private parts.
+    // A shared tagged error cannot be subtracted through a separator
+    // that lacks it. Only the ID and net loading survive aggregation.
+    i = 0
+    while i < x.cv.source_count {
+        let id = get_source_id(x.cv,i)
+        if id >= FUSION_ERROR_BASE && id < FUSION_SOLVER_ID &&
+            source_amplitude(x.cv,id) != 0.0 && source_amplitude(y.cv,id) != 0.0 &&
+            source_amplitude(common.cv,id) == 0.0 {
+            return refusal(union,3,x.ob0.id,y.ob0.id)
+        }
+        i = i + 1
+    }
+    // The global solver floor cannot be attributed to common readings.
     if source_amplitude(x.cv,FUSION_SOLVER_ID) != 0.0 && source_amplitude(y.cv,FUSION_SOLVER_ID) != 0.0 {
         return refusal(union, 3, x.ob0.id, y.ob0.id)
     }
@@ -2034,7 +2210,7 @@ pub fn fuse_joint(n: i64, a: Fused, b: Fused, c: Fused, d: Fused) -> Fused with 
     while i < n {
         let parent = operand_at(a, b, c, d, i)
         if parent.axes == 0 {
-            union = store_axis(union, pack_axis(union, parent), parent.ob0.id)
+            union = store_axis(union, pack_axis(union, fitting_operand(parent)), parent.ob0.id)
         } else {
             var j = 0
             while j < parent.axes {
@@ -2294,9 +2470,6 @@ pub fn fuse_joint(n: i64, a: Fused, b: Fused, c: Fused, d: Fused) -> Fused with 
         }
     }
     var out = union
-    // Each axis has at most four source IDs. Accumulate all signed amplitudes
-    // before enforcing the four surviving slots of the observed joint value.
-    var amplitudes: [f64; 16] = [0.0; 16]
     var mean = reference.cv.value
     var confidence = correlated_confidence(reference.cv)
     var exact_axis = 0 - 1
@@ -2367,47 +2540,67 @@ pub fn fuse_joint(n: i64, a: Fused, b: Fused, c: Fused, d: Fused) -> Fused with 
         residual_variance = residual_variance + ob.weight * correlated_residual_variance(ob.reading) * ob.weight
         i = i + 1
     }
-    // Use the reverse projection when the contrast sum loses all digits.
+    let base = correlated_independent(mean,0.0,confidence)
+    let reconstructed = reconstruct_readings(out,base)
+    if reconstructed.status != 0 { return reconstructed }
+    var cv = reconstructed.cv
     var k = 0
     while k < sources {
-        amplitudes[k] = source_amplitude(reference.cv, ids[k])
-        var sum_abs = fusion_abs(amplitudes[k])
-        var edge_terms = 0
-        i = 0
-        while i < edges {
-            let child = unpack_axis(union, joint_axis_at(union, children[i]))
-            let parent = unpack_axis(union, joint_axis_at(union, parents[i]))
-            let term = edge_coeff[i] * source_contrast_amplitude(child.cv, parent.cv, ids[k])
-            amplitudes[k] = amplitudes[k] + term
-            sum_abs = sum_abs + fusion_abs(term)
-            edge_terms = edge_terms + 1
-            i = i + 1
-        }
-        if fusion_abs(amplitudes[k]) <= reconstruction_roundoff_bound(sum_abs, edge_terms) {
-            residual_variance = add_square(residual_variance, sol.projected[k])
-            amplitudes[k] = 0.0
+        let id = ids[k]
+        if id >= FUSION_ERROR_BASE && id <= FUSION_SOLVER_ID {
+            var sum = SignedSum { words: [0.0; 16], count: 0 }
+            i = 0
+            while i < union.axes {
+                let axis = joint_axis_at(union,i)
+                accumulate_product(&!sum,axis_weights[i],source_amplitude(axis.cv,id))
+                i = i + 1
+            }
+            if sum.count != 0 {
+                if cv.source_count == 4 { return refusal(out,5,id,out.ob0.id) }
+                let source = correlated_fusion_axis(id,confidence)
+                cv = combine_correlated(cv,source,1.0,signed_total(sum),mean)
+            }
         }
         k = k + 1
     }
-    var cv = correlated_independent(mean, 0.0, confidence)
-    i = 0
-    while i < sources {
-        if amplitudes[i] != 0.0 {
-            if cv.source_count == 4 { return refusal(out, 5, ids[i], out.ob0.id) }
-            // Canonical unit-one storage keeps the amplitude as the primary
-            // quantity.  Dividing by a large original unit and multiplying it
-            // back would reintroduce the cancellation this path removed.
-            let source = correlated_fusion_axis(ids[i], confidence)
-            cv = combine_correlated(cv, source, 1.0, amplitudes[i], mean)
-        }
-        i = i + 1
-    }
-    // Orthogonal QR preserves the norm of these same components. Subtracting
-    // their rounded totals would erase private noise below one shared ulp.
     if !(residual_variance >= 0.0 && residual_variance - residual_variance == 0.0) { return refusal(out, 6, out.ob0.id, out.ob0.id) }
     cv = correlated_set_residual(cv, residual_variance)
-    if correlated_uncertainty(cv) == 0.0 && sol.residual_variance > 0.0 {
-        cv = correlated_set_residual(cv, sol.residual_variance)
+    // Preserve the existing estimator for subsequent weight solves.
+    // Its numerical QR residual is private to the solve. It must never
+    // become reported noise or a substitute for the signed reconstruction.
+    var fit = base
+    var fit_residual = residual_variance
+    var usable = true
+    k = 0
+    while k < sources && usable {
+        let id = ids[k]
+        var value = source_amplitude(reference.cv,id)
+        var scale = fusion_abs(value)
+        i = 0
+        while i < edges {
+            let child = joint_axis_at(union,children[i])
+            let parent = joint_axis_at(union,parents[i])
+            let term = edge_coeff[i]*source_contrast_amplitude(child.cv,parent.cv,id)
+            value = value + term
+            scale = scale + fusion_abs(term)
+            i = i + 1
+        }
+        if fusion_abs(value) <= reconstruction_roundoff_bound(scale,edges) {
+            fit_residual = add_square(fit_residual,sol.projected[k])
+        } else if fit.source_count == 4 {
+            usable = false
+        } else {
+            fit = combine_correlated(fit,correlated_fusion_axis(id,confidence),1.0,value,mean)
+        }
+        k = k + 1
+    }
+    if usable && fit_residual >= 0.0 {
+        fit = correlated_set_residual(fit,fit_residual)
+        if correlated_uncertainty(fit) == 0.0 && sol.residual_variance > 0.0 {
+            fit = correlated_set_residual(fit,sol.residual_variance)
+        }
+        out.contrast = fit
+        out.has_contrast = true
     }
     let result = set_fused_value(out, cv, false)
     if result.status != 0 { return result }
