@@ -171,7 +171,7 @@ int main(void) { return other(2) != 23 || observed(2) != 22; }
 C
 "$RAW" --emit-obj "$WORK/other.sio" -o "$WORK/other.o"
 "$cc" -Wl,-z,noexecstack "$WORK/pair.c" "$WORK/export.o" "$WORK/other.o" -Wl,--no-as-needed -L"$WORK" -ld05_b -ldl -o "$WORK/pair"
-LD_PRELOAD="$WORK/libd05_a.so" timeout 10 "$WORK/pair"
+timeout 10 env LD_PRELOAD="$WORK/libd05_a.so" "$WORK/pair"
 
 cat >"$WORK/global.sio" <<'SIO'
 extern "C" from "libd05_b.so" { fn d05_shared(n: i64) -> i64 }
