@@ -1,0 +1,1 @@
+The native seed now rejects mismatched tuple patterns (E213) and calls that mix mass and amount concentrations (unit mismatch in call argument). Madaros retains earlier loans after a failed call, so further conflicting borrows report E037 or E038.
