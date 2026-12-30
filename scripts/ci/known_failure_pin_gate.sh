@@ -267,9 +267,17 @@ STUB
 
   # A pinned historical header must never turn a broken NS contract into XFAIL.
   local stem=ns_indirect_call_top_trace variant expected
-  printf '%s\n' "tests/run-pass/$stem.sio" > "$tmp/ns-list"
+  printf '%s\n' "./tests/run-pass/$stem.sio" > "$tmp/ns-list"
   cat > "$tmp/ns" <<'STUB'
 #!/usr/bin/env bash
+if [[ "$NS_CASE" == target && "$1" != info ]]; then
+  [[ "$3" == --target && "$4" == test-target ]] || exit 2
+  case "$1" in
+    build) set -- "$2" "$5" "$6" ;;
+    --check) set -- check "$2" ;;
+    *) exit 2 ;;
+  esac
+fi
 case "$1" in
   info) echo 'raw_mode: modular' ;;
   check)
@@ -293,11 +301,12 @@ case "$1" in
 esac
 STUB
   chmod +x "$tmp/ns"
-  for variant in valid accepted crash emitted missing bad_trace bad_partner disabled; do
+  for variant in valid target accepted crash emitted missing bad_trace bad_partner disabled; do
     expected=fail
-    [[ "$variant" != valid ]] || expected=pass
+    [[ "$variant" != valid && "$variant" != target ]] || expected=pass
     junit="$tmp/ns-$variant.xml"
-    NS_CASE="$variant" SOUNIO_NS_DISABLE="$(if [[ "$variant" == disabled ]]; then echo 1; fi)" \
+    SOUNIO_TEST_TARGET="$(if [[ "$variant" == target ]]; then echo test-target; fi)" \
+      NS_CASE="$variant" SOUNIO_NS_DISABLE="$(if [[ "$variant" == disabled ]]; then echo 1; fi)" \
       SOUNIO_TEST_SOUC_BIN="$tmp/ns" SOUNIO_TEST_JUNIT_FILE="$junit" \
       bash "$HARNESS" --test-list "$tmp/ns-list" --filter "$stem" --format junit \
       >"$tmp/log-ns-$variant" 2>&1 || true
@@ -315,7 +324,7 @@ STUB
     echo "selftest FAILED: header reader read past a bare // line" >&2
     return 1
   fi
-  echo "known_failure_pin_gate: selftest OK (16 harness cases x 2 modes, 7 manifest-pin cases, 6 engine-scoped cases, 8 NS cases, header rule)"
+  echo "known_failure_pin_gate: selftest OK (16 harness cases x 2 modes, 7 manifest-pin cases, 6 engine-scoped cases, 9 NS cases, header rule)"
 }
 
 selftest

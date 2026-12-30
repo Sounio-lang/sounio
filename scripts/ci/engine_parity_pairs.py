@@ -75,11 +75,13 @@ def limit_build():
     resource.setrlimit(resource.RLIMIT_AS, (cap if soft == resource.RLIM_INFINITY else min(soft, cap), hard))
 
 
-def observe(compiler, madaros, path, expected, timeout):
+def observe(compiler, madaros, path, expected, timeout, target=""):
     label = f"{compiler} {path.name}"
     with tempfile.TemporaryDirectory() as tmp:
         elf = Path(tmp) / "probe"
         command = [compiler, str(path.relative_to(ROOT))]
+        if madaros and target:
+            command = [compiler, "build", command[1], "--target", target]
         if madaros:
             command.append("-o")
         build = subprocess.run([*command, elf], capture_output=True, timeout=timeout,
@@ -95,6 +97,10 @@ def observe(compiler, madaros, path, expected, timeout):
             return
         require(build.returncode == 0 and elf.is_file(), f"{label} build failed: {log[-600:]!r}")
         elf.chmod(0o700)
+        if sys.platform == "darwin" and madaros:
+            kind = subprocess.check_output(["file", "-b", elf], timeout=timeout)
+            if b"Mach-O" in kind:
+                subprocess.run(["codesign", "-s", "-", "-f", elf], check=True, timeout=timeout)
         run = subprocess.run([elf], capture_output=True, timeout=timeout)
         require(run.returncode == 0 and run.stdout == expected.encode(),
                 f"{label} oracle failed: rc={run.returncode} stdout={run.stdout[:200]!r}")
@@ -125,9 +131,10 @@ def check_trace(stem, trace):
     require(valid, f"{stem} provenance mismatch: calls={calls}")
 
 
-def trace_partner(stem, mad, seconds):
+def trace_partner(stem, mad, seconds, target=""):
     path = f"tests/run-pass/parity_pair_{stem}.sio"
-    result = subprocess.run([mad, "check", path], capture_output=True, text=True,
+    command = [mad, "--check", path, "--target", target] if target else [mad, "check", path]
+    result = subprocess.run(command, capture_output=True, text=True,
                             timeout=seconds, check=True,
                             env={**os.environ, "SOUNIO_NS_TRACE": "1"})
     check_trace(stem, result.stdout + result.stderr)
@@ -148,14 +155,14 @@ def suite_controls():
     return paths
 
 
-def suite_check(path, mad, seconds):
+def suite_check(path, mad, seconds, target):
     require(not os.environ.get("SOUNIO_NS_DISABLE"), "default noise checker required")
     stem = suite_controls()[path]
     expected = CONTROL[stem][1]
     require(isinstance(expected, tuple) and "[E230]" in expected, "missing N3 refusal")
-    observe(mad, True, ROOT / path, expected, seconds)
-    trace_partner(stem, mad, seconds)
-    observe(mad, True, PASS / f"parity_pair_{stem}.sio", expected_output(stem), seconds)
+    observe(mad, True, ROOT / path, expected, seconds, target)
+    trace_partner(stem, mad, seconds, target)
+    observe(mad, True, PASS / f"parity_pair_{stem}.sio", expected_output(stem), seconds, target)
     print(f"{stem}: refused {expected}, trace and executable partner passed")
 
 
@@ -165,8 +172,8 @@ def main():
         print(*suite_controls(), sep="\n")
         return
     if sys.argv[1] == "--suite-check":
-        path, mad, timeout = sys.argv[2:]
-        suite_check(path, mad, int(timeout))
+        path, mad, timeout, target = sys.argv[2:]
+        suite_check(path, mad, int(timeout), target)
         return
     lean, mad, seconds, matrix = sys.argv[1:]
     require(not os.environ.get("SOUNIO_NS_DISABLE"), "default noise checker required")

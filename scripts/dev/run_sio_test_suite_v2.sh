@@ -740,10 +740,11 @@ _run_test_case() {
     # Pinned NS originals must fail compilation in production. Verify their
     # exact refusal and independently execute the positive partner. Neither
     # failure nor success goes through the historical xfail classification.
-    if [[ "$suite_engine" == madaros && -n "${ns_controls[$rel_file]:-}" ]]; then
+    if [[ "$suite_engine" == madaros && "$requires" == madaros ]] && $inline_known_failure &&
+            [[ "$file" -ef "$ROOT_DIR/tests/run-pass/$basename" && "$basename" == ns_*_trace.sio ]]; then
         local ns_result ns_start=$SECONDS
         if ns_result=$(python3 "$ROOT_DIR/scripts/ci/engine_parity_pairs.py" \
-                --suite-check "$rel_file" "$probe_bin" "$timeout_val" 2>&1); then
+                --suite-check "tests/run-pass/$basename" "$probe_bin" "$timeout_val" "$check_target" 2>&1); then
             write_result pass "$ns_result" pass "$((SECONDS - ns_start))" ""
         else
             write_result fail "${ns_result: -600}" fail "$((SECONDS - ns_start))" ""
@@ -1249,12 +1250,6 @@ fi
 # regression that fails a DIFFERENT way (a new SIGSEGV, a wrong answer) still reports
 # as a fresh fail instead of being silently absorbed by an old entry that was about
 # something else. Plain `path` entries (most of the file) are unchecked, as before.
-declare -A ns_controls=()
-if [[ "$suite_engine" == madaros ]]; then
-    ns_paths=$(python3 "$ROOT_DIR/scripts/ci/engine_parity_pairs.py" --suite-controls) || exit 1
-    while IFS= read -r path; do ns_controls["$path"]=1; done <<<"$ns_paths"
-fi
-
 KNOWN_FAILURES_FILE="${SOUNIO_TEST_KNOWN_FAILURES_FILE:-}"
 declare -A KNOWN_FAILURE_MAP=()
 declare -A KNOWN_FAILURE_REASON_MAP=()
