@@ -41,7 +41,7 @@ use fmri::motion::{motion_estimate, motion_apply, motion_fd_series, MOT_OK}
 use fmri::surface_geom::{
     fs_surface_parse, fs_surface_volume_geom, surface_vertex_normals, SGEO_OK
 }
-use fmri::bbr::{bbr_estimate, BBR_OK}
+use fmri::bbr::{bbr_estimate, bbr_cost, BBR_OK}
 use fmri::surface_sample::{surf_sample_volume, surf_resample_sphere, SSMP_OK}
 
 const BIG: i64 = 8589934592
@@ -171,40 +171,6 @@ fn write_doubles(path: string, data: &NumericBuffer) -> i64 with IO, Mut, Panic 
         done = done + take
     }
     0
-}
-
-// ---- median via a 1024-bin histogram over [vmin, vmax] -----------
-fn volume_median(vol: &NiftiVolume) -> f64 with Mut, Panic, Div {
-    let total = vol.nx * vol.ny * vol.nz * vol.nt
-    var lo = nifti_volume_at(vol, 0)
-    var hi = lo
-    var i: i64 = 0
-    while i < total {
-        let v = nifti_volume_at(vol, i)
-        if v < lo { lo = v }
-        if v > hi { hi = v }
-        i = i + 1
-    }
-    if !(hi > lo) { return lo }
-    var bins: [i64; 1024] = [0; 1024]
-    i = 0
-    while i < total {
-        let v = nifti_volume_at(vol, i)
-        var b = (((v - lo) / (hi - lo)) * 1024.0) as i64
-        if b < 0 { b = 0 }
-        if b > 1023 { b = 1023 }
-        bins[b as usize] = bins[b as usize] + 1
-        i = i + 1
-    }
-    let half = total / 2
-    var acc: i64 = 0
-    var b2: i64 = 0
-    while b2 < 1024 {
-        acc = acc + bins[b2 as usize]
-        if acc >= half { return lo + ((b2 as f64) + 0.5) * (hi - lo) / 1024.0 }
-        b2 = b2 + 1
-    }
-    hi
 }
 
 // Load one FS surface into house voxel-mm coordinates:
@@ -406,7 +372,7 @@ fn st_surfaces(dir: string, ox: f64, oy: f64, oz: f64, wl: &!NumericBuffer, pl: 
 
 struct BbrOut { rc: i64, c0: f64, c1: f64, used: i64, iters: i64 }
 
-fn st_bbr(meanvol: &NiftiVolume, g: Geom, step: f64, wl: &NumericBuffer, wr: &NumericBuffer, nml: &NumericBuffer, nmr: &NumericBuffer, nwl: i64, nwr: i64, verts: &!NumericBuffer, norms: &!NumericBuffer, p_init: &!NumericBuffer, p_out: &!NumericBuffer, rc_in: i64) -> BbrOut with IO, Alloc, Mut, Panic, Div {
+fn st_bbr(meanvol: &NiftiVolume, wl: &NumericBuffer, wr: &NumericBuffer, nml: &NumericBuffer, nmr: &NumericBuffer, nwl: i64, nwr: i64, verts: &!NumericBuffer, norms: &!NumericBuffer, p_init: &!NumericBuffer, p_out: &!NumericBuffer, rc_in: i64) -> BbrOut with IO, Alloc, Mut, Panic, Div {
     var bo = BbrOut { rc: rc_in, c0: 0.0, c1: 0.0, used: 0, iters: 0 }
     if rc_in != 0 { return bo }
     println("stage: bbr")
@@ -433,59 +399,79 @@ fn st_bbr(meanvol: &NiftiVolume, g: Geom, step: f64, wl: &NumericBuffer, wr: &Nu
         }
         ci = ci + 1
     }
-    let med = volume_median(meanvol)
-    var mx: f64 = 0.0
-    var my: f64 = 0.0
-    var mz: f64 = 0.0
-    var mc: i64 = 0
-    var kk: i64 = 0
-    while kk < g.anz {
-        var jj: i64 = 0
-        while jj < g.any_y {
-            var ii2: i64 = 0
-            while ii2 < g.anx {
-                if nifti_volume_voxel(meanvol, ii2, jj, kk, 0) > med {
-                    mx = mx + (ii2 as f64) * step
-                    my = my + (jj as f64) * step
-                    mz = mz + (kk as f64) * step
-                    mc = mc + 1
-                }
-                ii2 = ii2 + 1
-            }
-            jj = jj + 1
-        }
-        kk = kk + 1
-    }
-    if mc < 1000 {
+    // Coarse translation grid around the header alignment (p=0):
+    // the smoke measured the mask-centroid init of the original
+    // registration BELOW the header cost (0.0021 vs 0.0102) and
+    // the LM stuck in a local basin (0.030 vs 0.053 at fMRIPrep's
+    // transform), while a +/-6 mm grid at 2 mm steps peaks at
+    // 0.082. Grid on every 4th vertex, then LM from the peak --
+    // the same coarse-to-fine structure bbregister uses. This
+    // replaces the centroid init; see the PREREG amendment.
+    var gv = numeric_buffer_new(0, BIG)
+    var gn = numeric_buffer_new(0, BIG)
+    var cand = numeric_buffer_new(0, BIG)
+    let nsub = nall / 4
+    if numeric_buffer_resize(&!gv, 3 * nsub) != 0 {
         bo.rc = 36
-        return bo
     }
-    var sx: f64 = 0.0
-    var sy: f64 = 0.0
-    var sz: f64 = 0.0
-    var si: i64 = 0
-    while si < nall {
-        sx = sx + numeric_buffer_at(verts, 3 * si)
-        sy = sy + numeric_buffer_at(verts, 3 * si + 1)
-        sz = sz + numeric_buffer_at(verts, 3 * si + 2)
-        si = si + 1
+    if bo.rc == 0 && numeric_buffer_resize(&!gn, 3 * nsub) != 0 {
+        bo.rc = 36
     }
-    if numeric_buffer_resize(p_init, 6) != 0 {
+    if bo.rc == 0 && numeric_buffer_resize(&!cand, 6) != 0 {
+        bo.rc = 36
+    }
+    if bo.rc == 0 && numeric_buffer_resize(p_init, 6) != 0 {
         bo.rc = 37
-        return bo
     }
-    if numeric_buffer_set(p_init, 0, mx / (mc as f64) - sx / (nall as f64)) != 0 {
-        bo.rc = 37
-        return bo
+    if bo.rc == 0 {
+        var si: i64 = 0
+        var badg = false
+        while si < nsub && !badg {
+            var cc: i64 = 0
+            while cc < 3 {
+                if numeric_buffer_set(&!gv, 3 * si + cc, numeric_buffer_at(verts, 12 * si + cc)) != 0 { badg = true }
+                if numeric_buffer_set(&!gn, 3 * si + cc, numeric_buffer_at(norms, 12 * si + cc)) != 0 { badg = true }
+                cc = cc + 1
+            }
+            si = si + 1
+        }
+        if badg { bo.rc = 36 }
     }
-    if numeric_buffer_set(p_init, 1, my / (mc as f64) - sy / (nall as f64)) != 0 {
-        bo.rc = 37
-        return bo
+    if bo.rc == 0 {
+        println("stage: bbr grid")
+        var best_cost = 0.0 - 1.0e30
+        var gx: i64 = -3
+        while gx <= 3 && bo.rc == 0 {
+            var gy: i64 = -3
+            while gy <= 3 && bo.rc == 0 {
+                var gz: i64 = -3
+                while gz <= 3 && bo.rc == 0 {
+                    if numeric_buffer_set(&!cand, 0, (gx * 2) as f64) != 0 { bo.rc = 36 }
+                    if bo.rc == 0 && numeric_buffer_set(&!cand, 1, (gy * 2) as f64) != 0 { bo.rc = 36 }
+                    if bo.rc == 0 && numeric_buffer_set(&!cand, 2, (gz * 2) as f64) != 0 { bo.rc = 36 }
+                    if bo.rc == 0 {
+                        let (gc, gu, gst) = bbr_cost(meanvol, &gv, &gn, nsub, &cand, 1.0, 0.0 - 1.0)
+                        if gst == BBR_OK && gc > best_cost {
+                            best_cost = gc
+                            if numeric_buffer_set(p_init, 0, (gx * 2) as f64) != 0 { bo.rc = 37 }
+                            if numeric_buffer_set(p_init, 1, (gy * 2) as f64) != 0 { bo.rc = 37 }
+                            if numeric_buffer_set(p_init, 2, (gz * 2) as f64) != 0 { bo.rc = 37 }
+                            let _u = gu
+                        }
+                    }
+                    gz = gz + 1
+                }
+                gy = gy + 1
+            }
+            gx = gx + 1
+        }
+        print("bbr grid best cost x1e6: ")
+        println((best_cost * 1000000.0) as i64)
     }
-    if numeric_buffer_set(p_init, 2, mz / (mc as f64) - sz / (nall as f64)) != 0 {
-        bo.rc = 37
-        return bo
-    }
+    numeric_buffer_close(gv)
+    numeric_buffer_close(gn)
+    numeric_buffer_close(cand)
+    if bo.rc != 0 { return bo }
     let binfo = bbr_estimate(meanvol, verts, norms, nall, 1.0, 0.0 - 1.0, p_init, p_out, 40)
     if binfo.status != BBR_OK {
         bo.rc = 38
@@ -608,7 +594,7 @@ fn main() -> i32 with IO, Alloc, Mut, Panic, Div {
     rc = st_motion(&!vol, g.nt, &!mparams, &!fd, rc)
     rc = st_mean(&vol, &!meanvol, g.anx * g.any_y * g.anz, g.nt, rc)
     let so = st_surfaces(get_arg(2), g.mnx, g.mny, g.mnz, &!wl, &!pl, &!wr, &!pr, &!nml, &!nmr, &!fl, &!fpl, &!fr, &!fpr, rc)
-    let bo = st_bbr(&meanvol, g, step, &wl, &wr, &nml, &nmr, so.nwl, so.nwr, &!verts, &!norms, &!p_init, &!p_out, so.rc)
+    let bo = st_bbr(&meanvol, &wl, &wr, &nml, &nmr, so.nwl, so.nwr, &!verts, &!norms, &!p_init, &!p_out, so.rc)
     rc = st_hemi(&vol, &wl, &pl, so.nwl, &p_out, get_arg(2) + "/lh.sphere.reg", get_arg(3) + "/fsaverage5_lh.sphere.reg.fs", g.nt, get_arg(4) + "_lh.f64", &!sampled, &!src, &!tgt, &!out, &!sfaces, &!tfaces, bo.rc)
     rc = st_hemi(&vol, &wr, &pr, so.nwr, &p_out, get_arg(2) + "/rh.sphere.reg", get_arg(3) + "/fsaverage5_rh.sphere.reg.fs", g.nt, get_arg(4) + "_rh.f64", &!sampled, &!src, &!tgt, &!out, &!sfaces, &!tfaces, rc)
     rc = st_meta(get_arg(4) + "_meta.f64", g, step, so, bo, &p_init, &p_out, &mparams, &fd, &!meta, rc)
