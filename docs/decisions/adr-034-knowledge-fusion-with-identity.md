@@ -33,7 +33,7 @@ Read on main `ace9aa30`, 2026-12-21.
 - `stdlib/epistemic/correlation.sio`: `CorrelatedValue` with up to four error sources. **A fifth surviving source is refused**, no longer absorbed into `residual_u2`.
 - C++23 twin `tests/oracles/fusion/fuse_identity_twin.cpp` (defaults to correction and models truncated input as R1). The stdlib run-pass tests are `tests/run-pass/fusion_identity_*.sio`.
 - Lean: `formal/lean4/fusion/{Binary,GLS,Reassociation,Witness}.lean` (lib `Fusion` of `formal/lean4`) and `formal/lean4/fusion/joint/` (separate Mathlib project, see "Owed").
-- The stdlib checks overlap at run time. The compiler checks and diagnostics described below are proposed.
+- Madaros diagnoses proven overlap (E446, E447). The stdlib checks dynamic identities at run time.
 
 ### Measurements
 
@@ -79,14 +79,45 @@ Founder decision, 2026-12-21 (replaces the 2026-12-05 "correct and declare").
 
 A **partially overlapping node** is a `fuse_seq` node whose children share some observation identities without one containing the other.
 
-- **Default: refused.** Today R2 carries offending IDs. The proposed diagnostic names the shared reading(s) and suggests `fuse_joint` or a laminar rewrite of the tree.
-- **Opt-in: the Chong–Mori correction.** The program asks for it explicitly at the node (`fuse_seq_overlap` in the stdlib today; the surface form is fixed when the compiler check lands). The node is then computed as I = I_a + I_b − I_c, so that the common information is counted once, and the rewrite is recorded in the provenance of the resulting `Knowledge`: the node, the common observations subtracted, and the use of a correction in place of literal binary evaluation. Today `Fused` records the node and subtracted IDs, without comparing numerical values.
+- **Default refusal.** E446 points to the call and suggests `fuse_joint2` or explicit correction. R2 carries the offending IDs at run time.
+- **Opt-in: the Chong–Mori correction.** The program asks for it explicitly at the node (using `fuse_seq_overlap` or `fuse_seq_overlap_at`). The node is then computed as I = I_a + I_b − I_c, so that the common information is counted once, and the rewrite is recorded in the provenance of the resulting `Knowledge`: the node, the common observations subtracted, and the use of a correction in place of literal binary evaluation. Today `Fused` records the node and subtracted IDs, without comparing numerical values.
 - **What the opt-in asserts.** For Gaussian likelihoods, conditional independence of the private parts given the common readings and the unknown mean suffices for exact information subtraction. Today the run time conservatively rejects any shared nonzero source ID between distinct readings in the union (R3). It cannot see undeclared sources. Writing the opt-in is therefore a declared assertion of conditional independence. It is to use the mechanism modelled for declared independence assertions in N-26 (scoped, listed in the `used` set of a `decide` certificate, removal refuses the verdict). Wiring it into that certificate is owed by N-26 (§7) and does not block this ADR.
-- **Where the refusal happens.** Observation identity is a run-time value; the proposed type carries creation-site may-sets and scope.
+- **Where the refusal happens.** Observation identity is a run-time value. Madaros tracks local creation sites through immutable bindings.
   - Certain partial overlap (e.g. witness 3 with z bound once): compile error.
   - Possible partial overlap (e.g. readings created at one site inside a loop): compiles; the run time refuses (status R2 today) if partial overlap occurs.
   - Must-disjoint: accepted.
   - Invariant: no value leaves a partially overlapping node without the opt-in. This ADR does not claim the check is purely static.
+
+#### What counts as certain
+
+The checker assigns a fresh singleton to a `reading` evaluation outside
+a loop. Copies retain the set. These sets use a separate instance of the
+noise-set table. Two readings from the same noise source still have distinct
+identities. At a fusion or derivation, take the union of operand origins.
+At a branch, intersect the guaranteed origins and union the possible ones.
+Track guaranteed nonlinear paths separately, intersecting them at branches
+too. A literal nonlinear derivative flag or a reciprocal operation marks
+its input origins, including origins with zero derivative.
+
+For valid operands L and R, E446 on `fuse_seq` requires **all three** sets
+below to be nonempty.
+
+* `must(L) ∩ must(R)`
+* `must(L) ∖ may(R)`
+* `must(R) ∖ may(L)`
+
+E447 requires an origin guaranteed nonlinear on one side and guaranteed
+present on the other, including pairs in joint fusion. Linear containment
+is legal. The explicit correction and first-order calls have their own
+runtime checks. Their operands still have to meet selection, sealed-group,
+sampling and hardware requirements. Counted joint calls with literal arity
+ignore unused padding.
+
+For external IDs, loop-created readings, mutable bindings, parameters,
+unsupported expressions or exhausted capacity, use an empty lower bound
+and an unknown upper bound. In particular a possible origin can never
+prove absence. The analysis handles single-expression branch blocks and
+nonbinding match arms. Dynamic cases retain the runtime check.
 
 ### 5. What the compiler may rewrite
 
@@ -248,4 +279,4 @@ Accepted by the founder on 2026-12-21. The items owed before acceptance are met:
    - In `formal/lean4/fusion/joint/` (Mathlib, rev `db584cd6`): for positive definite Σ, `fuse_joint` optimality and regrouping with axes retained (`FuseJoint.lean`); laminar trees equal the joint GLS (`laminar_joint`, the "if" direction only, for covariances with a common term k plus strictly positive private variances, k = 0 being the independent case); the Chong–Mori-corrected node equals the joint GLS under the scalar separator or block innovation precision factorisation for Gaussian conditional independence (`chong_mori`, `chong_mori_blocks`). Built from source and axiom-audited at commit `ace9aa3014787f48cf45ad19a06ff613ff3eeaac` (DARWIN Slurm job 47531, Lean v4.33.0, Mathlib `db584cd6`): 39 theorem reports, 38 with exactly `[propext, Classical.choice, Quot.sound]` and `weight_equation` with none. No CI job builds `formal/lean4/fusion/joint`, so this holds for that commit only; a CI gate is a follow-up, not a condition of acceptance.
 2. **Numerics:** §8. Open: a Madaros run of the §8 cases under the diversity rule, cross-backend identity, and a designed Type B rounding component (§8.4).
 3. **Novelty, which does not block:** Birch and delayed sampling were read on 2026-12-21. They treat the program as a posterior (reading A), mark by type (`Random<Real>`) which variables may be treated analytically, restrict analytic treatment to forests (one parent per node) and fall back silently to sampling otherwise; they do not treat shared evidence or provenance. A five-angle search is still owed before any novelty claim about §4 or §7.
-4. The compile-time half of §4 (must-overlap error) is the compiler station of line 5; open.
+4. Madaros implements the local compile-time check in §4. The runtime guard remains necessary for uncertain identities.
