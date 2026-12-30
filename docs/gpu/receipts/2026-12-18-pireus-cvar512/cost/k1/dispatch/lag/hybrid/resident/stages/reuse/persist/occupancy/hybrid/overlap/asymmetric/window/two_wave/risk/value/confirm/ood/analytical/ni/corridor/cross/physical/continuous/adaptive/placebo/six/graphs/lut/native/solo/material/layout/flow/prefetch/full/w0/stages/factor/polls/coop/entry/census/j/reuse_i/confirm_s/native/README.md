@@ -1,8 +1,8 @@
 # Native GP2 StartD mirrored crossover · 2026-12-30 UTC
 
 The L4 cleared all three prespecified margins. The RTX A5000 cleared
-none. Keep I available on both, prefer S on the tested L4, and retain I
-as the conservative choice for the A5000. The A5000 wall interval
+none. The GB10 cleared only the D → B cost margin. Prefer S with I
+fallback on the tested L4 and retain I on A5000 and GB10. The A5000 wall interval
 supports neither a clear win nor a clear loss for S.
 
 |Device|I → S M decisions/s|I → S D → D µs|I → S D → B µs|
@@ -16,7 +16,24 @@ supports neither a clear win nor a clear loss for S.
 |D → D saved µs, lower > 0.5|1.499 [0.994, 2.049]|0.613 [0.192, 1.101]|
 |D → B added µs, upper < 2|0.715 [0.143, 1.338]|0.512 [−1.167, 2.803]|
 
-We reused the [five frozen panels](../protocol.md) on both devices.
+## Blackwell follow-up
+
+Slurm job 63297 on spark-8e54 completed all five panels in 01:13:07,
+exit 0. The [GB10 results](121/results.csv) use the original gates.
+
+|Metric|I|S|Paired contrast [95% CI]|Gate|
+|---|---:|---:|---:|---|
+|Wall M decisions/s|99.524131|99.524859|+0.000731% [−0.029497, 0.031148]|FAIL|
+|D → D µs|605.082|605.264|−0.182 saved [−0.450, 0.084]|FAIL|
+|D → B µs|715.629|716.151|+0.522 added [−0.029, 1.059]|PASS|
+
+GB10 ISSI and SIIS gains were +0.0051% and −0.0036%. IIII and SSSS
+inner slot effects were −0.0015% and −0.0013%. All four intervals
+include zero. The GB10 wall difference is unresolved at this precision.
+
+## Common analysis
+
+We reused the [five frozen panels](../protocol.md) on all three devices.
 Each device ran one allocation with five sequential panels, 67,977 seeds,
 960 sequences, 110,080 batches, 42,505 D → D and 11,144 D → B.
 The 50,000 paired bootstrap draws with seed 59273 resample panels and
@@ -33,7 +50,7 @@ two mirror orientations equally. The controls do not adjust the estimate.
 
 ## Validation and provenance
 
-The GPU logs passed every mode for both arms, including exact CPU/PTX
+The GPU logs passed every mode for both arms on each GPU, including exact CPU/PTX
 comparisons on defined state, output, trace and routing fields. As in the
 parent protocol five undefined prefix diagnostics are excluded. The
 250-step rollback checks covered 1,151 fresh cases per device plus
@@ -51,20 +68,20 @@ The same cases were reused across devices.
   logs, group data, oracle and sensor outputs. Per-panel stderr was
   retained only for L4. The earlier staging attempt 62383 failed before
   measurement because the temporary directory did not persist.
-* GB10 sm_121 has [assembly records](121/assembly.txt) only. The ARM64
-  oracle reproduced groups, bank, ids and oracle.log for panel zero.
-  Slurm GPU-GUARD rejected 62406 before execution due to about 105,629 MiB
-  of external unified memory usage. The held request was cancelled. The
-  other GB10 was allocated. No Blackwell GPU result or parity claim.
-  The ARM64 C++ host adapter compiled but has no GPU validation.
+* GB10 sm_121 used the [assembled workers](121/assembly.txt) and the
+  ARM64 C++ Driver API adapter. The first request 62406 was blocked by
+  GPU-GUARD. After an authorized temporary pause of idle host inference,
+  job 63297 passed all five modes on every panel. The ARM oracle matched
+  the frozen input and output hashes. The service restarted after the job.
+  Compare S and I within each board. Cross-board wall rates include host
+  implementation differences. GB10 does not validate native ARM64 codegen.
 
 The pinned Madaros compiled the Sounio emitter and x86-64 hosts directly.
 The full compiler with the new CLI was not bootstrapped. The four StartD
 PTX outputs matched the frozen PTX byte for byte before retargeting.
 ptxas 12.9 assembled both arms for all targets. The two L4 S cubins
 differed from the historical binaries. Every other L4 cubin matched.
-Use this run for within-device comparisons. The letters refer to the
-entry algorithm, not identity across assembler builds.
+Use this run for within-device comparisons. The letters identify the entry algorithms.
 
 The per-device directories contain input and kernel hashes, assembly
 logs, panel validation manifests, slot estimates and paired nanosecond
