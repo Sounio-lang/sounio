@@ -88,6 +88,24 @@ A **partially overlapping node** is a `fuse_seq` node whose children share some 
   - Must-disjoint: accepted.
   - Invariant: no value leaves a partially overlapping node without the opt-in. This ADR does not claim the check is purely static.
 
+#### Certifying a corrected pair
+
+For `certify_blue_sufficient`, Madaros recognizes two immutable plain
+`fuse_seq` pairs {z,x} and {z,y} in either order, with z supplied as the
+separator to either overlap operator. Each leaf must be an immutable
+`fusion_observation` or `fusion_observation_external` with a nonnegative
+literal ID. The three IDs must be distinct. This proves proper partial
+overlap. Success at run time additionally requires equal readings for
+repeated IDs and independent source sets across IDs.
+
+In that model, write p for precision. The pair precisions are p_z + p_x
+and p_z + p_y. Subtracting p_z leaves the joint precision, and the same
+identity holds for the precision-weighted observations. A private reading
+of zero variance gives the exact-reading limit on success. The common
+variance must be positive. This argument concerns the estimator in exact
+arithmetic, subject to §8 for floating point. E364 remains for an inherited
+nonlaminar result, a fallback to ordinary fusion, or an unproved separator.
+
 #### What counts as certain
 
 The checker assigns a fresh singleton to a `reading` evaluation outside
@@ -217,6 +235,24 @@ E376 refuses direct reciprocal exposure on that mean. E377 refuses
 individual safety and Gaussian-tail decisions on it. These checks preserve
 the distinction statically. Callers must carry the numeric heterogeneity
 separately for later use.
+
+Ordinary derivations retain the union of both operands’ group IDs for E378.
+`seal_fold_group` discharges only its named group on the returned value.
+The population mean retains its separate ADR-041 collapse rule. The checker
+tracks nonnegative literal IDs within a function. After 62 distinct IDs,
+additional groups share a conservative bit that a single fold cannot clear.
+
+`project_doob_innovation(sampled, history_obs, persist_weight)` discharges
+the endogenous clock on `sampled` alone. The checker then joins the
+history’s provenance, including selection, hardware and group obligations.
+It retains history even for a literal zero weight, so a zero contribution
+can still cause a conservative refusal.
+
+Field projections and numeric casts can carry a Q scale or an obligation
+time through a derived value. A join of two different known scales, current
+times or seal times retains the conflict. A subsequent scale check (E379)
+or prescription check (E384) rejects the conflicting metadata in either
+operand order.
 
 At the stored coefficients, replay each ordinary source from the original
 readings by the signed rule in §8. For a named error added to an input
