@@ -37,6 +37,8 @@ done
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT_DIR"
 
+. "$ROOT_DIR/scripts/lib/classify_compile.sh"
+
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/sounio-year1-gate.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 
@@ -58,24 +60,22 @@ fi
 # ---------------------------------------------------------------------------
 echo "[stage 1/5] Compile-fail negative controls..."
 
-set +e
-./bin/souc check demos/anniversary_year1/compile_fail/lie1_heuristic_cannot_authorize.sio >"$WORK/lie1.out" 2>&1
-rc1=$?
-./bin/souc check demos/anniversary_year1/compile_fail/lie2_forged_safe_authorization.sio >"$WORK/lie2.out" 2>&1
-rc2=$?
-set -e
+rc1=0
+rc2=0
+sounio_capture_rc rc1 "$WORK/lie1.out" -- ./bin/souc check demos/anniversary_year1/compile_fail/lie1_heuristic_cannot_authorize.sio
+sounio_capture_rc rc2 "$WORK/lie2.out" -- ./bin/souc check demos/anniversary_year1/compile_fail/lie2_forged_safe_authorization.sio
 
-if [[ "$rc1" -eq 0 ]] || ! grep -q "error\[E009\]" "$WORK/lie1.out"; then
-    echo "FAIL: lie1_heuristic_cannot_authorize.sio did not fail with error[E009] (rc=$rc1)" >&2
+if ! sounio_expect_refusal "$rc1" "$WORK/lie1.out" "" "E009"; then
+    echo "FAIL: lie1_heuristic_cannot_authorize.sio expected E009 refusal, got $(sounio_refusal_reason)" >&2
     cat "$WORK/lie1.out" >&2
     exit 1
 fi
-if [[ "$rc2" -eq 0 ]] || ! grep -q "error\[E176\]" "$WORK/lie2.out"; then
-    echo "FAIL: lie2_forged_safe_authorization.sio did not fail with error[E176] (rc=$rc2)" >&2
+if ! sounio_expect_refusal "$rc2" "$WORK/lie2.out" "" "E176"; then
+    echo "FAIL: lie2_forged_safe_authorization.sio expected E176 refusal, got $(sounio_refusal_reason)" >&2
     cat "$WORK/lie2.out" >&2
     exit 1
 fi
-echo "  PASS: lie1 refused with error[E009] (rc=$rc1), lie2 refused with error[E176] (rc=$rc2)"
+echo "  PASS: lie1 refused with error[E009] ($(sounio_classify_compile "$rc1" "$WORK/lie1.out"; sounio_refusal_reason)), lie2 refused with error[E176] ($(sounio_classify_compile "$rc2" "$WORK/lie2.out"; sounio_refusal_reason))"
 
 # ---------------------------------------------------------------------------
 # Stage 2: Layer 1 Clinical Vancomycin PK + ADR-034 + SoundEnclosure vs C++23
@@ -158,7 +158,7 @@ cp "$REF_CERT_A" "$REF_CERT_B" "$REF_SCG_A" "$REF_SCG_B" "$WORK/drift_ref/"
 printf '# drift\n' >> "$WORK/drift_ref/patient_a_unsafe.cert"
 DRIFT_SHA_PRE="$(sha256sum "$WORK/drift_ref/patient_a_unsafe.cert" | awk '{print $1}')"
 if compare_layer1_snapshots "$WORK/drift_ref" "$GEN_DIR" >"$WORK/drift_ctl.out" 2>&1; then
-    echo "FAIL: drift negative control did not reject modified snapshot" >&2
+    echo "FAIL: drift negative control failed to flag modified snapshot" >&2 # refusal-classifier-exempt: file snapshot comparison, not a compiler invocation
     exit 1
 fi
 DRIFT_SHA_POST="$(sha256sum "$WORK/drift_ref/patient_a_unsafe.cert" | awk '{print $1}')"
