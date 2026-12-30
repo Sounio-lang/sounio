@@ -88,7 +88,7 @@ struct Group {
             double h = x.a-b, t = v+x.r, s = t+h*h*d, e = y-m-x.a*z;
             m += (v-b*h*d)/s*e;
             z += h*d/s*e;
-            b = (x.r/t)*b + (v/t)*x.a;
+            b = v > x.r ? x.a - (x.r/t)*h : b + (v/t)*h;
             v *= x.r/t;
             d *= t/s;
         }
