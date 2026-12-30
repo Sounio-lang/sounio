@@ -11,7 +11,7 @@ if not __debug__:
 layouts = ("ISSI", "SIIS", "IIII", "SSSS")
 
 
-def read_panel(c, seen):
+def read_panel(c, seen, device="NVIDIA L4"):
     p = Path(str(c))
     seeds = [int(r["seed"]) for r in csv.DictReader((p/"seeds.csv").open())]
     assert seeds == sorted(set(seeds)) and seen.isdisjoint(seeds)
@@ -20,7 +20,7 @@ def read_panel(c, seen):
     seen.update(seeds)
     job = (p/"jobid").read_text().strip()
     log = gzip.decompress((p/"job.log.gz").read_bytes()).decode().splitlines()
-    assert log[0]=="JOB="+job and "NVIDIA L4" in log[2] and log[-1]=="PASS"
+    assert log[0]=="JOB="+job and device in log[2] and log[-1]=="PASS"
     assert [l for l in log if l.startswith("verified ")] == [f"verified {i}" for i in range(5)]
     assert log.count(f"cohort {c}")==1
     for i in range(4):
@@ -118,6 +118,10 @@ def report():
         panels.append(rows.reshape(192,-1))
         for arm,v in zip("IS",summary(rows.sum(0))[1:3]):
             jobs.append([job,n,k,arm,65536/v[0,0],*v[0,1:]])
+    summarize(jobs, panels)
+
+
+def summarize(jobs, panels):
     assert len(set(r[0] for r in jobs[1:]))==5
     save("jobs",jobs)
     draws = bootstrap(np.vstack(panels))
