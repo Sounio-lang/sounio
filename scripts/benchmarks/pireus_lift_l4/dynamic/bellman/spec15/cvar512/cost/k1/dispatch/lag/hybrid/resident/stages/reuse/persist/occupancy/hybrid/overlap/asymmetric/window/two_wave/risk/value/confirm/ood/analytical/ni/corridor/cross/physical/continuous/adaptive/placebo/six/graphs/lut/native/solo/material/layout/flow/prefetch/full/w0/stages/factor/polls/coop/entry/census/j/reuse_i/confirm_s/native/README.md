@@ -1,10 +1,18 @@
 # GP2 W0 native StartD
 
-Use the frozen confirm_s build and its five input directories. The new
-deployment host loads Final (S) before graph construction. It tries Initial
-(I) if the module or dyn symbol is unavailable. No graph is constructed
-without a usable StartD. There is no retry of a submitted graph.
-The mirror requires both workers. The previously published W0 harness
+Use the frozen confirm_s build and its five input directories. The deployment
+host probes the compute capability of CUDA visible device zero during
+graph setup. With the default `auto` policy, sm_89 tries Final (S)
+and falls back to Initial (I) if the module or dyn symbol is unavailable.
+Other SMs and failed probes select I conservatively. The capability
+identifies an SM family, so this policy also covers untested sm_89 boards.
+Pass `i` or `s` as the second argument of build.sh to require exactly
+one worker in deploy. The mirror always requires both arms and ignores
+the deployment override. Run `bash "$here/select.sh"` for the CPU-only
+driver stub checks, including missing modules, probe failure and strict
+overrides. No GPU timing comes from that stub.
+
+The previously published W0 harness
 and its input digest stay intact.
 
 The compiler surface is `--emit-gp2-startd`, with `--fallback-i` and

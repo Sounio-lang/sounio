@@ -1,7 +1,7 @@
 // Resolve before graph construction. A missing or incompatible S module may
 // fall back to I. Zero means no usable worker and must abort graph creation.
 use hetero::cuda_exec::{CudaExec, ce_function}
-use hetero::probe_cuda::{pb_cstr}
+use hetero::probe_cuda::{pb_cstr, CudaProbe, cuda_probe_sm}
 
 extern "C" {
     fn dlsym(handle: *mut u8, symbol: *mut u8) -> *mut u8
@@ -23,4 +23,26 @@ pub fn gp2_startd(g: &CudaExec, steps: i64, force_i: bool, allow_fallback: bool)
         if s != 0 || !allow_fallback { return s }
     }
     if steps == 16 { gp2_load_startd(g,"Initial16.cubin") } else { gp2_load_startd(g,"Initial250.cubin") }
+}
+
+// 0 = automatic, 1 = force I, 2 = force S. Overrides require that exact
+// worker. Only the automatic sm_89 policy can downgrade S to I.
+pub fn gp2_startd_mode(sm: i32, requested: i64) -> i64 {
+    if requested == 1 || requested == 2 { return requested }
+    if requested != 0 { return 0-1 }
+    if sm == 89 { return 0 }
+    1
+}
+
+pub fn gp2_startd_select(g: &CudaExec, steps: i64, requested: i64) -> i64 with Mut, Alloc, Panic {
+    if !g.ok { return 0 }
+    var sm: i32 = 0
+    if requested == 0 {
+        // ce_open retains the primary context of visible ordinal zero.
+        let probe = CudaProbe { handle: g.cuda, available: true, device_count: 1 }
+        sm = cuda_probe_sm(&probe,0)
+    }
+    let mode = gp2_startd_mode(sm,requested)
+    if mode < 0 { return 0 }
+    gp2_startd(g,steps,mode == 1,mode == 0)
 }
