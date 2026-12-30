@@ -131,3 +131,92 @@ centroid-init / native estimate / fMRIPrep transform. The full run
 is one Slurm job (cpu-hpc, selfcompile QoS for the build step only
 if the gate pattern requires it) over 30 runs; expected failure
 mode if any is BBR capture, not runtime.
+
+---
+
+## Amendment 1 (2026-12-30, after the 60-volume smoke, before submission)
+
+Protocol constants changed below are justified by measurements
+stated with each; **no tolerance or falsifier threshold changes**.
+Where the original text and this amendment disagree, the amendment
+wins.
+
+1. **Target sphere source.** The templateflow checkout's den-10k
+   sphere files are 0-byte placeholders. The fsaverage5 target is
+   instead the FreeSurfer subject shipped inside the fMRIPrep
+   25.2.8 image (`opt/freesurfer/subjects/fsaverage5/surf/
+   {lh,rh}.sphere.reg`, FS binary, 10242 vertices, radius 100),
+   copied to `l11-b7/fsaverage5_{lh,rh}.sphere.reg.fs`, sha256
+   `5772df32ee7a0eaaf1f3296a3c4f1c51c075e7fe58e53cbc92bdb5ddec62fbf4`
+   (both hemispheres identical). No format conversion is needed.
+
+2. **Motion reference.** `motion_estimate` takes a reference volume
+   index, not a temporal mean: the chain uses the middle volume
+   (ref_t = nt/2), with the estimator's warm start across volumes.
+
+3. **A1 cleaning.** Primary-arm cleaning is `surface_detrend_zscore`
+   only. `surface_align` resamples onto a stimulus grid for the
+   TRIBE comparison and does not apply here; both arms are already
+   on the acquisition grid.
+
+4. **BBR initialization — and a measured negative.** The
+   mask-centroid init measured *worse* than the header alignment
+   on the smoke (cost 0.0021 vs 0.0102 at sign −1), and the LM
+   then stuck in a local basin: native final cost 0.0300 against
+   0.0534 at fMRIPrep's transform (placement 14.9 mm mean). A
+   coarse translation grid finds a higher objective peak (0.082)
+   — but it is a spurious pose: two further full smokes (grid-init
+   and header-init) both converge ≈9–11 mm from fMRIPrep's
+   placement with surface metrics at chance (tSNR spatial r
+   0.02–0.03). A five-subject probe on the aligned field shows
+   this is general: in 10/10 hemispheres the global maximum of
+   the δ=1 mm boundary objective on the distortion-uncorrected
+   EPI sits away from fMRIPrep's pose (which scores below the
+   spurious peak everywhere, and below the header alignment in
+   4/10). The surfaces, bridge and normals are exonerated by a
+   T1-field control (cost 0.24 at identity, ≈0 when shifted).
+   Reading: without susceptibility-distortion correction (no
+   phase-B station covers SDC; fMRIPrep applied it), the BBR
+   objective on this dataset does not attain its maximum at the
+   anatomical alignment, so neither local refinement nor global
+   search over this objective recovers it. The geometry
+   falsifier fires as designed; whether the 30-run array still
+   runs for the formal per-run verdict is a founder decision
+   recorded in the station receipt.
+
+5. **I_diff assembly.** Per subject, half A is the concatenation of
+   runs 1–3 parcel series and half B of runs 4–6 (1230 samples
+   each); FCs are A2 Fisher-z edge vectors over 200 parcels. The
+   per-run FC tolerance is the Pearson correlation of those edge
+   vectors between arms.
+
+6. **FD quantifier.** The FD criterion reads on the **median** of
+   the 30 per-run Pearson correlations (minimum also reported).
+
+7. **External-transform cost.** The prep (`prep_ext_xfms.py`,
+   stdlib-only) emits fMRIPrep's coregistration as a 4×4 RAS matrix
+   per run; the driver converts it to house parameters about the
+   aligned-grid centre and scores `bbr_cost` on its own mean
+   volume, recording it in the meta dump. The matrix is a scoring
+   anchor only, never a chain input.
+
+8. **Defects found and fixed on the way** (same-change rule):
+   hot-loop array scratch in motion/bbr/surface_sample exhausted
+   the runtime handle table at real-data scale (exit 182,
+   4,194,304 objects, fixed by hoisting — B3/B5/B6 twin gates
+   pass unchanged). Recorded as a follow-up, not fixed here:
+   B3's estimator samples the field 7× per voxel for central-
+   difference gradients (~5 s per GN iteration at 788k voxels,
+   measured by isolated microbenchmark); an analytic trilinear
+   gradient would cut this ~4× but changes the estimator path
+   and its twin, so the run pays the cost instead.
+
+9. **Run predictions (measured, sub-001 run-01, 60 volumes,
+   t560):** load+STC 12 s, grid resample 56 s, motion 1324 s,
+   mean/surfaces 3 s, BBR LM 145 s, sampling+resampling 200 s
+   per hemisphere; total 32 min 23 s, peak RSS 0.93 GB.
+   Extrapolated to 410 volumes: ≈3 h per run (motion-dominated),
+   RSS ≈7 GB. Submission is therefore a 30-task Slurm array
+   (cpu-hpc, 8 h limit, 24 G per task) plus an aggregation job,
+   both building the pinned commit recorded in the receipt.
+   Pinned commit: `PINNED_SHA` (substituted at submission).
