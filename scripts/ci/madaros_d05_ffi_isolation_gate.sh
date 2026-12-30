@@ -177,6 +177,7 @@ timeout 10 env LD_PRELOAD="$WORK/libd05_a.so" "$WORK/pair"
 cat >"$WORK/global.sio" <<'SIO'
 extern "C" from "libd05_b.so" { fn d05_shared(n: i64) -> i64 }
 var counter: i64 = 17
+pub fn borrowed() -> i64 with Mut { let p = &counter; *p }
 pub fn recalled() -> i64 with Mut { counter }
 pub fn remember(x: i64) -> i64 with IO, Mut { counter = d05_shared(x); counter }
 SIO
@@ -199,7 +200,7 @@ cat >"$WORK/host.c" <<'C'
 #include <pthread.h>
 extern long seventh(long,long,long,long,long,long,long);
 extern double spilled(double,long,double,long,double,long,double,long,double,long,double,long,long,double,double,double);
-extern long recalled(void), remember(long), boxed(long);
+extern long borrowed(void), recalled(void), remember(long), boxed(long);
 static void *run(void *arg) {
     for (long n = 0; n < 32; ++n)
         if (boxed(n) != n+20) return arg;
@@ -208,7 +209,7 @@ static void *run(void *arg) {
 int main(void) {
     if (seventh(1,2,3,4,5,6,7) != 140) return 11;
     if (spilled(1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16.25) != 253.25) return 12;
-    if (recalled() != 17 || remember(7) != 27 || recalled() != 27) return 13;
+    if (borrowed() != 17 || recalled() != 17 || remember(7) != 27 || recalled() != 27 || borrowed() != 27) return 13;
     pthread_t t;
     void *res = 0;
     if (pthread_create(&t, 0, run, &t)) return 14;
@@ -238,12 +239,26 @@ SIO
 cat >"$WORK/escape.sio" <<'SIO'
 pub fn escape(x: i64) -> Box<i64> with Alloc, Mut { Box::new(x) }
 SIO
-for kind in aggregate escape; do
+cat >"$WORK/deferred.sio" <<'SIO'
+fn seed() -> i64 { 42 }
+var counter: i64 = seed()
+pub fn initial() -> i64 with Mut { counter }
+SIO
+cat >"$WORK/checked.sio" <<'SIO'
+pub fn checked(x: i32, y: i32) -> i32 { x + y }
+SIO
+for kind in aggregate escape deferred checked; do
+  target=()
   reason="error: hosted ELF cannot"
+  if [[ $kind == deferred ]]; then reason="error: hosted ELF cannot run deferred global initializers"; fi
+  if [[ $kind == checked ]]; then
+    target=(--target aarch64-linux)
+    reason="error: hosted AArch64 cannot represent"
+  fi
   if [[ $kind == escape ]]; then reason="error: unsupported hosted ELF export signature"; fi
   for ext in obj so; do
     rc=0
-    timeout 60 "$RAW" "--emit-$ext" "$WORK/$kind.sio" -o "$WORK/$kind.$ext" >"$WORK/reject" 2>&1 || rc=$?
+    timeout 60 "$RAW" "--emit-$ext" "$WORK/$kind.sio" "${target[@]}" -o "$WORK/$kind.$ext" >"$WORK/reject" 2>&1 || rc=$?
     if ! sounio_expect_refusal "$rc" "$WORK/reject" "$WORK/$kind.$ext" "$reason"; then
       cat "$WORK/reject" >&2
       fail "wrong $kind rejection for $ext"
