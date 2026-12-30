@@ -4,7 +4,7 @@
 # Cross-validates Generic Sounio Core (SCG) Lint across up to 4 independent engines:
 #   1. Native Sounio: tools/sc_lint/sc_lint.sio (always required)
 #   2. C++23 twin:    tests/oracles/sc_generic/sc_lint_twin.cpp (always required, -Werror)
-#   3. OCaml twin:    tools/sc_lint_ml/ (auto-detected; required if SC_LINT_REQUIRE_4WAY=1)
+#   3. OCaml twin:    tools/sc_lint_ml/ (auto-detected; required if SC_LINT_REQUIRE_3WAY=1 or SC_LINT_REQUIRE_4WAY=1)
 #   4. Lean 4 kernel: formal/.lake/build/bin/sc-core-check (auto-detected; required if SC_LINT_REQUIRE_4WAY=1)
 #
 # Corpus:
@@ -15,7 +15,7 @@
 #   - C5 live sabotage flip             (typed num -> refused E314 on all active engines)
 #
 # Usage:
-#   bash scripts/ci/sc_generic_core_lint_gate.sh [--require-4way]
+#   bash scripts/ci/sc_generic_core_lint_gate.sh [--require-3way | --require-4way]
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -24,10 +24,12 @@ cd "$ROOT"
 . "$ROOT/scripts/lib/gate_assert.sh"
 gate_name "sc_generic_core_lint_gate"
 
+REQUIRE_3WAY="${SC_LINT_REQUIRE_3WAY:-0}"
 REQUIRE_4WAY="${SC_LINT_REQUIRE_4WAY:-0}"
 for arg in "$@"; do
     case "$arg" in
-        --require-4way) REQUIRE_4WAY=1 ;;
+        --require-3way) REQUIRE_3WAY=1 ;;
+        --require-4way) REQUIRE_4WAY=1; REQUIRE_3WAY=1 ;;
         -h|--help)
             sed -n '2,18p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
             exit 0
@@ -80,8 +82,8 @@ if command -v dune >/dev/null 2>&1 && command -v ocamlc >/dev/null 2>&1; then
     [[ -x "$ML_BIN" ]] || gate_fail "dune built no executable at $ML_BIN"
     HAS_OCAML=1
     ENGINES+=("ocaml")
-elif [[ "$REQUIRE_4WAY" == "1" ]]; then
-    gate_fail "SC_LINT_REQUIRE_4WAY=1 but dune/ocamlc not available"
+elif [[ "$REQUIRE_3WAY" == "1" || "$REQUIRE_4WAY" == "1" ]]; then
+    gate_fail "SC_LINT_REQUIRE_3WAY/4WAY=1 but dune/ocamlc not available"
 fi
 
 # Detect Lean 4 sc-core-check binary

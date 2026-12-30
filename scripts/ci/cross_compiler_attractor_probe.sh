@@ -19,8 +19,10 @@
 #                       and emits structured receipts (receipt.tsv and receipt.json).
 #                       NEVER touches bin/ or artifacts/self-hosted/madaros.
 #   --work <dir>        Override WORK directory for --full (default: /tmp/sounio-cross-attractor).
+#   --selftest          Verify --full allocates a unique child directory and never deletes
+#                       unrelated files in a pre-existing --work directory.
 #   --skip-committed    In --full mode, skip Route C (committed bin/madaros-linux-x86_64).
-#   KEEP_WORK=1         Retain WORK directory after --full exits (default: cleaned up on exit).
+#   KEEP_WORK=1         Retain the run subdirectory after --full exits (default: cleaned up on exit).
 #   -h, --help          Show usage.
 
 set -euo pipefail
@@ -49,13 +51,14 @@ fi
 COMMITTED_MADAROS="$ROOT_DIR/bin/madaros-linux-x86_64"
 
 usage() {
-  sed -n '2,27p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,29p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --fast) MODE="fast"; shift ;;
     --full) MODE="full"; shift ;;
+    --selftest) MODE="selftest"; shift ;;
     --work)
       if [[ $# -lt 2 ]]; then
         echo "error: --work requires a directory argument" >&2
@@ -113,6 +116,84 @@ _check_audit_doc() {
     }
   done
   echo "[cross-attractor] audit doc OK: ${AUDIT_DOC#$ROOT_DIR/}"
+}
+
+run_selftest() {
+  local st_tmp
+  st_tmp="$(mktemp -d "${TMPDIR:-/tmp}/sounio-cross-attractor-selftest.XXXXXX")"
+  local existing="$st_tmp/existing_dir"
+  local fresh="$st_tmp/fresh_dir"
+  mkdir -p "$existing"
+  printf 'preserve-me\n' > "$existing/notes.txt"
+
+  local rc=0
+  set +e
+  SOUNIO_CROSS_ATTRACTOR_MIN_AVAIL_MIB=999999999 \
+    bash "${BASH_SOURCE[0]}" --full --work "$existing" >"$st_tmp/t1.log" 2>&1
+  rc=$?
+  set -e
+  if [[ "$rc" -ne 99 ]]; then
+    cat "$st_tmp/t1.log" >&2
+    rm -rf -- "$st_tmp"
+    echo "FAIL: selftest case 1 expected rc=99, got $rc" >&2
+    exit 1
+  fi
+  if [[ ! -f "$existing/notes.txt" || "$(cat "$existing/notes.txt")" != "preserve-me" ]]; then
+    rm -rf -- "$st_tmp"
+    echo "FAIL: selftest case 1 deleted or modified existing file in --work" >&2
+    exit 1
+  fi
+  local leftovers
+  leftovers="$(find "$existing" -mindepth 1 -maxdepth 1 -name 'run.*' | wc -l)"
+  if [[ "$leftovers" -ne 0 ]]; then
+    rm -rf -- "$st_tmp"
+    echo "FAIL: selftest case 1 left $leftovers run.* dir(s) behind" >&2
+    exit 1
+  fi
+
+  set +e
+  KEEP_WORK=1 SOUNIO_CROSS_ATTRACTOR_MIN_AVAIL_MIB=999999999 \
+    bash "${BASH_SOURCE[0]}" --full --work "$existing" >"$st_tmp/t2.log" 2>&1
+  rc=$?
+  set -e
+  if [[ "$rc" -ne 99 ]]; then
+    cat "$st_tmp/t2.log" >&2
+    rm -rf -- "$st_tmp"
+    echo "FAIL: selftest case 2 expected rc=99, got $rc" >&2
+    exit 1
+  fi
+  if [[ ! -f "$existing/notes.txt" || "$(cat "$existing/notes.txt")" != "preserve-me" ]]; then
+    rm -rf -- "$st_tmp"
+    echo "FAIL: selftest case 2 deleted or modified existing file in --work" >&2
+    exit 1
+  fi
+  local kept
+  kept="$(find "$existing" -mindepth 1 -maxdepth 1 -type d -name 'run.*' | wc -l)"
+  if [[ "$kept" -ne 1 ]]; then
+    rm -rf -- "$st_tmp"
+    echo "FAIL: selftest case 2 expected 1 retained run.* dir, got $kept" >&2
+    exit 1
+  fi
+
+  set +e
+  SOUNIO_CROSS_ATTRACTOR_MIN_AVAIL_MIB=999999999 \
+    bash "${BASH_SOURCE[0]}" --full --work "$fresh" >"$st_tmp/t3.log" 2>&1
+  rc=$?
+  set -e
+  if [[ "$rc" -ne 99 ]]; then
+    cat "$st_tmp/t3.log" >&2
+    rm -rf -- "$st_tmp"
+    echo "FAIL: selftest case 3 expected rc=99, got $rc" >&2
+    exit 1
+  fi
+  if [[ -e "$fresh" ]]; then
+    rm -rf -- "$st_tmp"
+    echo "FAIL: selftest case 3 did not remove newly created empty --work dir" >&2
+    exit 1
+  fi
+
+  rm -rf -- "$st_tmp"
+  echo "[cross-attractor] work-dir cleanup selftest: PASS"
 }
 
 run_fast() {
@@ -177,6 +258,7 @@ run_fast() {
 
   echo "[cross-attractor] fast: both engines run hello.sio -> 'Hello, Sounio' (madaros=$(_bytes "$hello_madaros")B, lean_single=$(_bytes "$hello_ls")B)"
 
+  run_selftest
   _check_audit_doc
   echo "CROSS_COMPILER_ATTRACTOR_FAST_OK"
 }
@@ -343,15 +425,35 @@ PY
 }
 
 run_full() {
-  mkdir -p "$WORK"
-  if [[ "${KEEP_WORK:-0}" != "1" ]]; then
-    trap 'rm -rf -- "'"$WORK"'"' EXIT
-  fi
   _is_elf "$LS_BOOT" || { echo "FAIL: missing or non-ELF bootstrap compiler: $LS_BOOT" >&2; exit 1; }
   [[ -f "$LEAN_SRC" && -f "$MAIN_SRC" && -f "$HELLO_SRC" ]] || {
     echo "FAIL: missing required source files" >&2
     exit 1
   }
+
+  local work_base="$WORK"
+  local created_base=0
+  if [[ ! -e "$work_base" ]]; then
+    created_base=1
+  elif [[ ! -d "$work_base" ]]; then
+    echo "FAIL: --work path exists and is not a directory: $work_base" >&2
+    exit 1
+  fi
+  mkdir -p "$work_base"
+  local run_work
+  run_work="$(mktemp -d "$work_base/run.XXXXXX")"
+  WORK="$run_work"
+  if [[ "${KEEP_WORK:-0}" == "1" ]]; then
+    echo "[cross-attractor] KEEP_WORK=1: retaining run directory $WORK"
+  else
+    _cleanup_full_work() {
+      rm -rf -- "$run_work"
+      if [[ "$created_base" -eq 1 ]]; then
+        rmdir "$work_base" 2>/dev/null || true
+      fi
+    }
+    trap _cleanup_full_work EXIT
+  fi
 
   # Never silently point at a foreign stdlib or write into the shared cache.
   export SOUNIO_STDLIB_PATH="$ROOT_DIR/stdlib"
@@ -515,4 +617,5 @@ PY
 case "$MODE" in
   fast) run_fast ;;
   full) run_full ;;
+  selftest) run_selftest ;;
 esac

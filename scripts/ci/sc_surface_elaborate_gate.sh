@@ -8,10 +8,11 @@
 #   - tools/sc_lint/sc_lint.sio           (native Sounio Core Lint)
 #   - tests/oracles/sc_generic/sc_lint_twin.cpp (independent C++23 twin)
 #   - plus OCaml (tools/sc_lint_ml/) and Lean 4 (sc-core-check) when available
-#     (required when SC_LINT_REQUIRE_4WAY=1 or --require-4way).
+#     (OCaml required when SC_LINT_REQUIRE_3WAY=1 or --require-3way;
+#      both OCaml and Lean 4 required when SC_LINT_REQUIRE_4WAY=1 or --require-4way).
 #
 # Verifies:
-#   - 6 positive P1 + epistemic surface controls (accepted by elaborator & all linters)
+#   - 7 positive P1 + epistemic surface controls (incl. nested implicit generic inference)
 #   - 5 negative E13/epistemic surface controls (N1, N2, N3, N4 turbofish -> E315;
 #     N5 unreleased Knightian -> E314) matching `./bin/souc check` for N1..N4
 #   - N4 unsolved phantom probe (`make()` without turbofish): sc_elaborate refuses
@@ -19,7 +20,7 @@
 #   - Clinical surface gates patient_{a,b}_clinical_gate.sio -> E314 / typed num
 #
 # Usage:
-#   bash scripts/ci/sc_surface_elaborate_gate.sh [--require-4way]
+#   bash scripts/ci/sc_surface_elaborate_gate.sh [--require-3way | --require-4way]
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -28,12 +29,14 @@ cd "$ROOT"
 . "$ROOT/scripts/lib/gate_assert.sh"
 gate_name "sc_surface_elaborate_gate"
 
+REQUIRE_3WAY="${SC_LINT_REQUIRE_3WAY:-0}"
 REQUIRE_4WAY="${SC_LINT_REQUIRE_4WAY:-0}"
 for arg in "$@"; do
     case "$arg" in
-        --require-4way) REQUIRE_4WAY=1 ;;
+        --require-3way) REQUIRE_3WAY=1 ;;
+        --require-4way) REQUIRE_4WAY=1; REQUIRE_3WAY=1 ;;
         -h|--help)
-            sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+            sed -n '2,22p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *) gate_fail "unknown argument: $arg" ;;
@@ -77,8 +80,8 @@ if command -v dune >/dev/null 2>&1 && command -v ocamlc >/dev/null 2>&1; then
     ML_BIN="$TMP/ml_build/default/sc_lint_ml.exe"
     [[ -x "$ML_BIN" ]] || gate_fail "missing OCaml binary $ML_BIN"
     ENGINES+=("ocaml")
-elif [[ "$REQUIRE_4WAY" == "1" ]]; then
-    gate_fail "SC_LINT_REQUIRE_4WAY=1 but dune/ocamlc not available"
+elif [[ "$REQUIRE_3WAY" == "1" || "$REQUIRE_4WAY" == "1" ]]; then
+    gate_fail "SC_LINT_REQUIRE_3WAY/4WAY=1 but dune/ocamlc not available"
 fi
 
 if [[ -x "$LEAN_BIN" ]]; then
@@ -175,6 +178,7 @@ elab_case "p1_implicit_literal_infer"   "typed num"   "skip" tests/sc_elaborate/
 elab_case "p1_borrowed_bound_ok"        "typed num"   "ok"   tests/sc_elaborate/p1_borrowed_bound_ok.sio
 elab_case "p1_qual_infer"               "typed num"   "skip" tests/sc_elaborate/p1_qual_infer_helper.sio tests/sc_elaborate/p1_qual_infer_main.sio
 elab_case "p1_method_turbofish_ok"      "typed num"   "ok"   tests/sc_elaborate/p1_method_turbofish_ok.sio
+elab_case "p1_nested_implicit_generic"  "typed num"   "skip" tests/sc_elaborate/p1_nested_implicit_generic_infer.sio
 elab_case "p1_epistemic_precise_gate"   "typed num"   "skip" tests/sc_elaborate/p1_epistemic_precise_gate_ok.sio
 
 # Negative E13 surface controls (Layer-(a) E315 coincidence with ./bin/souc check)
@@ -191,6 +195,6 @@ elab_case "n4_unsolved_phantom_bound"   "elab_refused E315" "skip" tests/sc_elab
 elab_case "patient_a_clinical_gate"     "refused E314" "skip" demos/anniversary_year1/surface/patient_a_clinical_gate.sio
 elab_case "patient_b_clinical_gate"     "typed num"    "skip" demos/anniversary_year1/surface/patient_b_clinical_gate.sio
 
-require_min_count "$cases" 14 "elaborator cases"
+require_min_count "$cases" 15 "elaborator cases"
 engines_csv="$(IFS=,; echo "${ENGINES[*]}")"
-echo "SC_SURFACE_ELABORATE_GATE_OK (${cases}/14 cases; engines=${engines_csv})"
+echo "SC_SURFACE_ELABORATE_GATE_OK (${cases}/15 cases; engines=${engines_csv})"
