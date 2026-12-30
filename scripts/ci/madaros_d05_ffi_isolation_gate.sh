@@ -4,6 +4,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"
+source scripts/lib/classify_compile.sh
 export SOUNIO_STDLIB_PATH="${SOUNIO_STDLIB_PATH:-$ROOT/stdlib}"
 RAW="${MADAROS_RAW_BIN:-${SOUNIO_MADAROS_BIN:-}}"
 [[ -n "$RAW" && -x "$RAW" ]] || { echo "set MADAROS_RAW_BIN to a Madaros ELF" >&2; exit 2; }
@@ -12,6 +13,11 @@ WORK="$(mktemp -d "${TMPDIR:-/tmp}/sounio-d05.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 
 fail() { printf 'madaros_d05_ffi_isolation_gate: FAIL %s\n' "$*" >&2; exit 1; }
+case ${SOUNIO_LINUX_LIBC:-glibc} in
+  glibc) cc=gcc; loader=/lib64/ld-linux-x86-64.so.2 ;;
+  musl) cc=musl-gcc; loader=/lib/ld-musl-x86_64.so.1 ;;
+  *) fail "unsupported libc" ;;
+esac
 cat >"$WORK/a.c" <<'C'
 #include <stdint.h>
 int64_t d05_anchor(void) { return 1; }
@@ -26,9 +32,9 @@ cat >"$WORK/transitive.c" <<'C'
 extern int64_t d05_anchor(void);
 int64_t d05_dependency_anchor(void) { return d05_anchor(); }
 C
-gcc -shared -fPIC -Wl,-soname,libd05_a.so "$WORK/a.c" -o "$WORK/libd05_a.so"
-gcc -shared -fPIC -Wl,-soname,libd05_b.so "$WORK/b.c" -o "$WORK/libd05_b.so"
-gcc -shared -fPIC -Wl,-soname,libd05_transitive.so "$WORK/transitive.c" -L"$WORK" -ld05_a -o "$WORK/libd05_transitive.so"
+"$cc" -shared -fPIC -Wl,-soname,libd05_a.so "$WORK/a.c" -o "$WORK/libd05_a.so"
+"$cc" -shared -fPIC -Wl,-soname,libd05_b.so "$WORK/b.c" -o "$WORK/libd05_b.so"
+"$cc" -shared -fPIC -Wl,-soname,libd05_transitive.so "$WORK/transitive.c" -L"$WORK" -ld05_a -o "$WORK/libd05_transitive.so"
 dependency="$(readelf -d "$WORK/libd05_transitive.so")"
 grep -Fq 'Shared library: [libd05_a.so]' <<<"$dependency" ||
   fail "transitive library must depend on the provider of d05_shared"
@@ -76,6 +82,8 @@ build() {
 
 for mode in --native-v2-compile --native-compile; do
   build "$mode" collision
+  interpreter="$(readelf -lW "$WORK/collision.elf")"
+  grep -Fq "Requesting program interpreter: $loader]" <<<"$interpreter" || fail "expected $loader"
   mapfile -t needed < <(readelf -d "$WORK/collision.elf" | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p')
   [[ "${needed[0]:-}" == libd05_a.so && "${needed[*]}" == *libd05_b.so* ]] ||
     fail "expected libd05_a.so first, followed by libd05_b.so (got ${needed[*]})"
@@ -90,5 +98,103 @@ for mode in --native-v2-compile --native-compile; do
     fail "dependency symbol must be refused before the call, got rc=$rc stdout=$(cat "$WORK/out")"
   grep -Fq 'declared FFI symbol not provided by its library' "$WORK/err" || fail "missing isolation diagnostic"
   echo "D05_TRANSITIVE_REFUSAL_PASS mode=$mode exit=$rc"
+done
+
+# Export two distinct addresses and call the second through the C ABI.
+# The global scope deliberately contains a competing definition.
+cat >"$WORK/export.sio" <<'SIO'
+extern "C" from "libd05_b.so" {
+    fn d05_shared(n: i64) -> i64
+}
+pub fn mixed(x: f64, y: i64, z: f64) -> f64 { x + (y as f64) + z }
+pub fn baseline(x: i64) -> i64 { x + 1 }
+pub fn observed(x: i64) -> i64 with IO { d05_shared(x) }
+SIO
+cat >"$WORK/client.c" <<'C'
+#include <stdint.h>
+extern int64_t baseline(int64_t);
+extern int64_t observed(int64_t);
+int main(void) {
+    if (baseline(2) != 3) return 1;
+    if (observed(2) != 22) return 2;
+    return 0;
+}
+C
+"$RAW" --emit-obj "$WORK/export.sio" -o "$WORK/export.o"
+"$cc" -Wl,-z,noexecstack "$WORK/client.c" "$WORK/export.o" -Wl,--no-as-needed -L"$WORK" -ld05_b -ldl -o "$WORK/client-obj"
+LD_PRELOAD="$WORK/libd05_a.so" "$WORK/client-obj"
+# ET_REL carries no DT_NEEDED. The final link must retain the provider.
+"$cc" -Wl,-z,noexecstack "$WORK/client.c" "$WORK/export.o" -ldl -o "$WORK/missing"
+rc=0
+LD_PRELOAD="$WORK/libd05_a.so" "$WORK/missing" >"$WORK/out" 2>"$WORK/err" || rc=$?
+[[ $rc == 126 && ! -s "$WORK/out" ]] || fail "missing provider returned $rc"
+grep -Fq 'declared FFI symbol not provided by its library' "$WORK/err" || fail "missing provider diagnostic"
+"$RAW" --emit-so "$WORK/export.sio" -o "$WORK/libobserve.so"
+readelf -dW "$WORK/libobserve.so" >"$WORK/dynamic"
+grep -Fq 'Shared library: [libd05_b.so]' "$WORK/dynamic"
+if grep -Fq TEXTREL "$WORK/dynamic"; then fail "dynamic writes to text"; fi
+readelf -Wr "$WORK/libobserve.so" >"$WORK/relocations"
+grep -Eq 'R_X86_64_GLOB_DAT.* dlsym ' "$WORK/relocations"
+"$cc" "$WORK/client.c" -L"$WORK" -lobserve -o "$WORK/client-so"
+LD_PRELOAD="$WORK/libd05_a.so" "$WORK/client-so"
+# The C caller keeps RBX live across a normal arithmetic function, then
+# checks independent SysV integer and SSE argument positions.
+cat >"$WORK/abi.c" <<'C'
+#include <stdint.h>
+extern int64_t baseline(int64_t);
+extern double mixed(double, int64_t, double);
+int main(void) {
+    register int64_t guard __asm__("rbx") = 98765;
+    __asm__ volatile ("" : "+r"(guard));
+    int64_t y = baseline(2);
+    __asm__ volatile ("" : "+r"(guard));
+    if (guard != 98765 || y != 3) return 3;
+    if (mixed(1.25, 4, 2.5) != 7.75) return 4;
+    return 0;
+}
+C
+for artifact in export.o libobserve.so; do
+  "$cc" -O2 -Wl,-z,noexecstack "$WORK/abi.c" "$WORK/$artifact" -Wl,--no-as-needed -L"$WORK" -ld05_b -ldl -o "$WORK/abi"
+  "$WORK/abi"
+done
+
+# Two local thunks for the same declaration, plus an implicit import.
+cat >"$WORK/other.sio" <<'SIO'
+extern "C" from "libd05_b.so" { fn d05_shared(n: i64) -> i64 }
+extern "C" { fn kl14b_add(a: i64, b: i64) -> i64 }
+pub fn other(x: i64) -> i64 with IO { kl14b_add(d05_shared(x), 1) }
+SIO
+cat >"$WORK/pair.c" <<'C'
+long kl14b_add(long a, long b) { return a + b; }
+extern long other(long);
+extern long observed(long);
+int main(void) { return other(2) != 23 || observed(2) != 22; }
+C
+"$RAW" --emit-obj "$WORK/other.sio" -o "$WORK/other.o"
+"$cc" -Wl,-z,noexecstack "$WORK/pair.c" "$WORK/export.o" "$WORK/other.o" -Wl,--no-as-needed -L"$WORK" -ld05_b -ldl -o "$WORK/pair"
+timeout 10 env LD_PRELOAD="$WORK/libd05_a.so" "$WORK/pair"
+
+cat >"$WORK/global.sio" <<'SIO'
+extern "C" from "libd05_b.so" { fn d05_shared(n: i64) -> i64 }
+var counter: i64 = 0
+pub fn remember(x: i64) -> i64 with IO, Mut { counter = d05_shared(x); counter }
+SIO
+cat >"$WORK/heap.sio" <<'SIO'
+extern "C" from "libd05_b.so" { fn d05_shared(n: i64) -> i64 }
+pub fn boxed(x: i64) -> i64 with IO, Alloc, Mut, Panic {
+    let value = Box::new(d05_shared(x))
+    *value
+}
+SIO
+for kind in global heap; do
+  for ext in obj so; do
+    rc=0
+    timeout 60 "$RAW" "--emit-$ext" "$WORK/$kind.sio" -o "$WORK/$kind.$ext" >"$WORK/reject" 2>&1 || rc=$?
+    if ! sounio_expect_refusal "$rc" "$WORK/reject" "$WORK/$kind.$ext" 'error: hosted ELF cannot'; then
+      cat "$WORK/reject" >&2
+      fail "wrong $kind rejection for $ext"
+    fi
+    [[ ! -e "$WORK/$kind.$ext" ]] || fail "partial $ext for $kind"
+  done
 done
 echo "MADAROS_D05_FFI_ISOLATION_GATE_OK"
