@@ -60,6 +60,40 @@ theorem same_id (a b : EvidenceTransport.Key)
 
 #print axioms promote_exact
 #print axioms same_id
+-- Only a successful replay releases the study and its computed value.
+def discover (issued : Nat) (expected actual : List Nat) (computed : Option Int)
+    (s m : Nat) : Option (Nat × Int) :=
+  (deliver issued expected (header false issued actual) computed s m).map (issued, ·)
+
+theorem exact_discovery (issued id : Nat) (expected actual : List Nat)
+    (computed : Option Int) (s m : Nat) (y : Int) :
+    discover issued expected actual computed s m = some (id,y) ↔
+    issued = id ∧ (0 < (issued : Int) ∧ (issued : Int) ≤ maxWord) ∧
+    actual = expected ∧ computed = some y ∧ encode y = (s,m) ∧ y.natAbs ≤ maxWord := by
+  have pair : ∀ o : Option Int, o.map (issued, ·) = some (id,y) ↔
+      issued = id ∧ o = some y := by
+    intro o
+    cases o <;> simp
+  rw [discover, pair, exact_delivery]
+  simp
+
+def released (result : Option (Nat × Int)) : Nat :=
+  (result.map Prod.fst).getD 0
+
+theorem released_exact (issued : Nat) (expected actual : List Nat) (computed : Option Int)
+    (s m : Nat) :
+    released (discover issued expected actual computed s m) ≠ 0 ↔
+    ∃ y, deliver issued expected (header false issued actual) computed s m = some y := by
+  unfold discover
+  cases h : deliver issued expected (header false issued actual) computed s m with
+  | none => simp [released]
+  | some y =>
+    have valid := ((exact_delivery ..).mp h).1.1
+    simp [released, show issued ≠ 0 by omega]
+
+#print axioms exact_discovery
+#print axioms released_exact
+
 #print axioms exact_delivery
 #print axioms mismatch
 #print axioms valid_roundtrip

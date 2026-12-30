@@ -19,7 +19,7 @@ source scripts/lib/resolve_souc.sh
 sounio_require_souc
 work=$(mktemp -d)
 src=examples/epistemic/runtime_study
-for name in writer reader pair; do
+for name in writer reader discover pair; do
     "$SOUC_BIN" build "$src/$name.sio" -o "$work/$name"
 done
 (
@@ -29,11 +29,13 @@ done
     ./reader
     printf x >>study.dat
     ./reader
+    ./discover
     ./pair
 )
 # study 42 contrast -7
 # study 42 contrast -7
 # study 43 failure 1
+# study 42 contrast -7
 # 12 -1 42
 ```
 
@@ -55,10 +57,20 @@ requires the same study, compare their IDs as in [pair.sio](pair.sio).
   the full requested ID and the local relation before delivering a witness.
   They use the same [V4 file format](../evidence_records/README.md) as
   the statically indexed operations.
+* [`discover_study("FCausalEffect",path)`](discover.sio) requires Epistemic
+  and IO. Use it when the family is known but the study ID is stored only
+  in the record. The optional named `ceiling` follows the same rules as
+  replay. The compiler reads the ID from the same buffer as the observations,
+  requires a positive i64, matches the rest of the contract and recomputes
+  the result. The attempt exposes the ID only on success. Both malformed
+  records (failure 1) and false premises (failure 2) report ID zero.
+  A different positive ID on an otherwise valid record is accepted as a
+  different study. Use `replay_study` to enforce a known ID. Neither operation
+  authenticates the issuer.
 * `resolve_study(t,accepted,failed)` consumes the attempt once. The two
-  [handlers](handlers.sio) take the requested i64 ID followed by a witness
-  or a linear failure for the declared family. On failure that ID describes
-  the request, even when invalid. It does not establish who produced a file.
+  [handlers](handlers.sio) take the i64 ID followed by a witness
+  or a linear failure for the declared family. For operations with a requested
+  ID, that ID is returned even when invalid. Discovery has no requested ID.
   `resolve_evidence` remains available for handlers that only need the packet.
 * `study_id` projects the ID from a runtime witness or a frozen runtime
   payload. Static payloads use `seal_id` and `seal_family`.
@@ -86,7 +98,12 @@ producer and consumer, compares static and runtime files, runs two worker
 join modes, and exercises invalid contracts. [RuntimeStudy.lean](../../../formal/RuntimeStudy.lean)
 proves the exact delivery criterion for a supplied relation result, rejection
 of different IDs, round trips, disjoint type tags and preservation of the
-study during packing. Tests exercise the IR, process transport and native
+study during packing. The discovery theorems characterize the pair
+of ID and value and prove that the released ID is nonzero exactly when
+replay at the recorded ID succeeds, given the computed relation result.
+The gate changes every fixed word of a policy contract separately, checks
+the two ID boundaries outside the domain and exercises both failure codes.
+Tests exercise the IR, process transport and native
 code. These IDs do not authenticate a physical instrument or establish
 freshness, calibration or chain of custody.
 
