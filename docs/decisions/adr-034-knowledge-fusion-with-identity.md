@@ -223,6 +223,10 @@ For the invariant check, feed the compiled `tests/oracles/fusion/derived.sio`
 program's stdout to the C++23 executable built from the sibling
 `derived.cpp`. It reconstructs the original error components from the seed
 and checks the variance of the returned weights independently of optimality.
+Run `derived_cross.sio` and `derived_cross.cpp` the same way. For 256
+seeded triples they check transformed joints, repeated origins, reopened
+axes, and additions on both readings and summaries. The binary128
+comparison uses the relative criterion in §8, including exact zero.
 
 ## Witnesses
 
