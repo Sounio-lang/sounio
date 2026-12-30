@@ -119,10 +119,10 @@ def extraRows : List String := ["60 UnitResponse 1 7 1 0 -6", "67 CausalContrast
 
 -- Generate separate Sounio programs. Keep one study throughout, so a record
 -- swap between two equivalent relations tests family identity alone.
-def generate (dir : String) : IO Unit := do
-  let indexType := "S42"
-  let idArg := "42"
-  let replayOp := "replay_evidence"
+def generate (dir : String) (study : Option Nat := none) : IO Unit := do
+  let indexType := if study.isSome then "RuntimeStudy" else "S42"
+  let idArg := toString (study.getD 42)
+  let replayOp := if study.isSome then "replay_study" else "replay_evidence"
   let readRows := fun (name : String) => do
     let text ← IO.FS.readFile ("tests/compiler/" ++ name ++ ".txt")
     pure (text.trimAscii.toString.splitOn "\n")
@@ -151,7 +151,10 @@ def generate (dir : String) : IO Unit := do
       defs := defs ++ s!"fn ok{k}(w:FiniteEvidence<{name},{indexType}>) -> i64 with Epistemic " ++
         "{ let p = freeze_payload(w) " ++ get ++ " }\n" ++
         s!"fn bad{k}(e:EvidenceFailure<{name},{indexType}>) -> i64 with Epistemic " ++ "{ 0-failure_code(e) }\n"
-    writer := writer ++ s!"    let w{n} = record_evidence({call},{args}{bound})\n    print_int(ok{k}(w{n})) print(\"\\n\")\n"
+    if study.isSome then
+      writer := writer ++ s!"    let w{n} = try_record_study({call},{args}{bound})\n    print_int(resolve_evidence(w{n},ok{k},bad{k})) print(\"\\n\")\n"
+    else
+      writer := writer ++ s!"    let w{n} = record_evidence({call},{args}{bound})\n    print_int(ok{k}(w{n})) print(\"\\n\")\n"
     reader := reader ++ s!"    let t{n} = {replayOp}({call}{bound})\n    print_int(resolve_evidence(t{n},ok{k},bad{k})) print(\"\\n\")\n"
     expected := expected ++ r ++ "\n"
     n := n+1
