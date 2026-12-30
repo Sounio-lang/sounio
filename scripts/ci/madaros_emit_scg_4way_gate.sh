@@ -190,6 +190,20 @@ run_fail_closed "n07_unsupported_loop" "tests/madaros_emit_scg/n07_fail_closed_u
 run_case "cleveland_observed_gate"    "demos/cleveland_human_verdict/gates/observed_calibrator_gate.sio"    "typed num"    "ok"
 run_case "cleveland_censored_gate"    "demos/cleveland_human_verdict/gates/censored_ca_unreleased_gate.sio" "refused E314" "E314"
 
-require_min_count "$cases" 16 "madaros_emit_scg cases"
+# Multi-module closure + #3944 drop/trunc/requireExact surface (Step 3 expansion)
+run_case "p08_multimodule_cancel"     "tests/madaros_emit_scg/p08_multimodule_main.sio"                 "typed num"                   "emit_only"
+run_case "p09_drop_with_reason"       "tests/madaros_emit_scg/p09_drop_with_reason.sio"                 "typed D(\"bedside_display_only\")" "emit_only"
+run_case "p10_require_exact_scalar"   "tests/madaros_emit_scg/p10_require_exact_pure_scalar.sio"        "typed num"                   "emit_only"
+run_case "n08_require_exact_e230"     "tests/madaros_emit_scg/n08_require_exact_refuses_aleatory_e230.sio" "refused E230"             "emit_only"
+run_case "n09_trunc_aleatory_e350"    "tests/madaros_emit_scg/n09_trunc_aleatory_refused_e350.sio"      "refused E350"                "emit_only"
+run_case "n10_drop_missing_e351"      "tests/madaros_emit_scg/n10_drop_missing_reason_refused_e351.sio" "refused E351"                "emit_only"
+run_case "n11_exact_after_drop_e352"  "tests/madaros_emit_scg/n11_require_exact_after_drop_refused_e352.sio" "refused E352"           "emit_only"
+run_case "n12_multimodule_e314"       "tests/madaros_emit_scg/n12_multimodule_conflicting_knight_e314.sio"   "refused E314"           "emit_only"
+
+# Clinical WDBC Oncology Multi-Module Gates (Study 303/404)
+run_case "wdbc_fna_diff_release"      "demos/wdbc_human_verdict/gates/fna_differential_release_gate.sio"   "typed num"    "ok"
+run_case "wdbc_fna_uncal_raw"         "demos/wdbc_human_verdict/gates/fna_uncalibrated_raw_gate.sio"       "refused E230" "E314"
+
+require_min_count "$cases" 26 "madaros_emit_scg cases"
 engines_csv="$(IFS=,; echo "${ENGINES[*]}")"
-echo "MADAROS_EMIT_SCG_4WAY_GATE_OK (${cases}/16 cases; engines=${engines_csv})"
+echo "MADAROS_EMIT_SCG_4WAY_GATE_OK (${cases}/26 cases; engines=${engines_csv})"

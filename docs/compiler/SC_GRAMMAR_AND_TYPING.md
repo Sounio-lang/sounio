@@ -324,3 +324,13 @@ The sibling .expect contains exactly one ASCII LF-terminated line, either `refus
 For opaque rigid seal results, equality is syntactic after applying the stated seal equations. The order is used at dictionary entry and in the designated ordinary Self-result comparisons. Only dictionary entry inserts a Widen node. Fresh path tails scope over results constructed by the body, never over types imported with its argument.
 
 The arithmetic rows operate on num and Knowledge only. D may be passed, paired, projected, checked or discarded again. No arithmetic coercion from D exists. Check each function body once under a fresh symbolic path tail. An impl ordinary result comparison or contract check must hold for every path (a symbolic fresh(n,π) cannot equal a closed path constant). Shape errors in Require/RequireExact on pairs are E315. Parentheses in expression syntax delimit a binary operation or pair only. A file has no imports or implicit final expression.
+
+## Rational LCM Invariance & Multi-Module `--emit-scg` Bridge
+
+`formal/SCCore.lean` formally discharges the decimal-rational LCM denominator-clearing step used by `self-hosted/check/scg_emit.sio` (zero `sorry`, constructive axioms `[propext, Quot.sound]`):
+- `SCCore.normF_scaleF`: for any nonzero `k : Int`, `normF (scaleF k l) = scaleF k (normF l)`.
+- `SCCore.live_scaleF_eq`: for any nonzero `k : Int`, `live (scaleF k l) = live l`.
+- `SCCore.lcm_scale_require_eq`: for any nonzero `k : Int`, `typeOf fns (fuel + 2) Γ p (.require (.scale k e)) = typeOf fns (fuel + 1) Γ p (.require e)`.
+- `SCCore.w_decimal_lcm_cancel`: kernel witness for `0.1*q + 0.2*q - 0.3*q` cleared by `L = 10` (`[propext]`).
+
+`self-hosted/check/scg_emit.sio` supports multi-module `use` closure lowering (`scg_begin` / `scg_collect_module` / `scg_emit_module_defs` / `scg_finish` via `compiler_emit_scg_closure` in `self-hosted/compiler/main.sio`), distinguishing `Trait::m` from `module::fn`, plus `#3944` `drop(e[, reason])`, `trunc(e[, declared])`, and `requireExact(e)` across `26/26` 4-way cases in `scripts/ci/madaros_emit_scg_4way_gate.sh`.

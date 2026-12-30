@@ -1,0 +1,122 @@
+// demos/wdbc_human_verdict/federated_clinical_router.sio
+//
+// Independent blind multi-specialty federation auditor across N = 872 real
+// human patients:
+//   - Cleveland Clinic Cardiology (Study 101 discovery, Study 202 held-out)
+//   - Wisconsin Oncology FNA      (Study 303 discovery, Study 404 held-out)
+//
+// Compiled independently of both cohort evaluators. Contains NO hardcoded
+// study IDs in any V4 replay call: discovers study IDs purely from validated
+// V4 .evd files on disk using #4092 `discover_study` and #4093 single-buffer
+// multi-family `route_study` across FValidation, FFairnessGap, and
+// FAcquisitionPolicy.
+
+fn disc_ok_val(id: i64, w: FiniteEvidence<FValidation, RuntimeStudy>) -> i64 with Epistemic {
+    let p = freeze_payload(w)
+    if study_id(w) != id || study_id(p) != id { return 0 - 99 }
+    return id * 10000 + payload_i64(p)
+}
+
+fn disc_fail_val(id: i64, e: EvidenceFailure<FValidation, RuntimeStudy>) -> i64 with Epistemic {
+    let _id = id
+    return 0 - failure_code(e)
+}
+
+fn disc_ok_gap(id: i64, w: FiniteEvidence<FFairnessGap, RuntimeStudy>) -> i64 with Epistemic {
+    let p = freeze_payload(w)
+    if study_id(w) != id || study_id(p) != id { return 0 - 99 }
+    return id * 10000 + payload_i64(p)
+}
+
+fn disc_fail_gap(id: i64, e: EvidenceFailure<FFairnessGap, RuntimeStudy>) -> i64 with Epistemic {
+    let _id = id
+    return 0 - failure_code(e)
+}
+
+fn disc_ok_pol(id: i64, w: FiniteEvidence<FAcquisitionPolicy, RuntimeStudy>) -> i64 with Epistemic {
+    let p = freeze_payload(w)
+    if study_id(w) != id || study_id(p) != id { return 0 - 99 }
+    return id * 10000 + payload_i64(p)
+}
+
+fn disc_fail_pol(id: i64, e: EvidenceFailure<FAcquisitionPolicy, RuntimeStudy>) -> i64 with Epistemic {
+    let _id = id
+    return 0 - failure_code(e)
+}
+
+fn route_val(id: i64, w: FiniteEvidence<FValidation, RuntimeStudy>) -> i64 with Epistemic, IO {
+    let v = payload_i64(freeze_payload(w))
+    print("ROUTE fam=FValidation id=") print_int(id) print(" val=") print_int(v) print("\n")
+    return id * 10000 + v
+}
+
+fn route_gap(id: i64, w: FiniteEvidence<FFairnessGap, RuntimeStudy>) -> i64 with Epistemic, IO {
+    let v = payload_i64(freeze_payload(w))
+    print("ROUTE fam=FFairnessGap id=") print_int(id) print(" val=") print_int(v) print("\n")
+    return id * 10000 + v
+}
+
+fn route_pol(id: i64, w: FiniteEvidence<FAcquisitionPolicy, RuntimeStudy>) -> i64 with Epistemic, IO {
+    let v = payload_i64(freeze_payload(w))
+    print("ROUTE fam=FAcquisitionPolicy id=") print_int(id) print(" val=") print_int(v) print("\n")
+    return id * 10000 + v
+}
+
+fn route_rej(reason: i64) -> i64 with IO {
+    print("ROUTE fam=REJECTED reason=") print_int(reason) print("\n")
+    return 0 - reason
+}
+
+fn check_same_study(a_packed: i64, b_packed: i64) -> i64 {
+    if a_packed <= 0 || b_packed <= 0 { return 0 - 1 }
+    let sid_a = a_packed / 10000
+    let sid_b = b_packed / 10000
+    if sid_a != sid_b { return 0 - 1 }
+    return sid_a
+}
+
+fn main() -> i64 with Epistemic, IO {
+    // 1. Blind discovery (#4092) across 2 specialties x 4 cohorts (N = 872 patients)
+    let d101 = resolve_study(discover_study("FValidation", "study101_disc.evd"), disc_ok_val, disc_fail_val)
+    let d202 = resolve_study(discover_study("FFairnessGap", "study202_gap.evd"), disc_ok_gap, disc_fail_gap)
+    let d303 = resolve_study(discover_study("FValidation", "study303_disc.evd"), disc_ok_val, disc_fail_val)
+    let d404g = resolve_study(discover_study("FFairnessGap", "study404_gap.evd"), disc_ok_gap, disc_fail_gap)
+    let d404p = resolve_study(discover_study("FAcquisitionPolicy", "study404_policy.evd"), disc_ok_pol, disc_fail_pol)
+
+    print("DISCOVER clev101_id=") print_int(d101 / 10000) print(" val=") print_int(d101 % 10000) print("\n")
+    print("DISCOVER clev202_id=") print_int(d202 / 10000) print(" val=") print_int(d202 % 10000) print("\n")
+    print("DISCOVER wdbc303_id=") print_int(d303 / 10000) print(" val=") print_int(d303 % 10000) print("\n")
+    print("DISCOVER wdbc404g_id=") print_int(d404g / 10000) print(" val=") print_int(d404g % 10000) print("\n")
+    print("DISCOVER wdbc404p_id=") print_int(d404p / 10000) print(" val=") print_int(d404p % 10000) print("\n")
+
+    // 2. Same-study join allowed; cross-specialty & discovery->held-out joins refused (-1)
+    let j_same = check_same_study(d404g, d404p)
+    let j_cross_spec = check_same_study(d202, d404g)
+    let j_disc_held = check_same_study(d303, d404g)
+    print("JOIN same_404=") print_int(j_same)
+    print(" cross_specialty=") print_int(j_cross_spec)
+    print(" disc_vs_heldout=") print_int(j_disc_held)
+    print("\n")
+
+    // 3. Single-buffer blind multi-family routing (#4093) on incoming.evd + all cohorts
+    let r101 = route_study("study101_disc.evd", route_rej,
+        FValidation: route_val, FFairnessGap: route_gap, FAcquisitionPolicy: route_pol)
+    let r202 = route_study("study202_gap.evd", route_rej,
+        FValidation: route_val, FFairnessGap: route_gap, FAcquisitionPolicy: route_pol)
+    let r303 = route_study("study303_disc.evd", route_rej,
+        FValidation: route_val, FFairnessGap: route_gap, FAcquisitionPolicy: route_pol)
+    let r404g = route_study("study404_gap.evd", route_rej,
+        FValidation: route_val, FFairnessGap: route_gap, FAcquisitionPolicy: route_pol)
+    let r404p = route_study("study404_policy.evd", route_rej,
+        FValidation: route_val, FFairnessGap: route_gap, FAcquisitionPolicy: route_pol)
+    let rtamp = route_study("tampered.evd", route_rej,
+        FValidation: route_val, FFairnessGap: route_gap, FAcquisitionPolicy: route_pol)
+    let rmiss = route_study("does_not_exist.evd", route_rej,
+        FValidation: route_val, FFairnessGap: route_gap, FAcquisitionPolicy: route_pol)
+
+    assert(r101 == d101 && r202 == d202 && r303 == d303 && r404g == d404g && r404p == d404p)
+    assert(j_same == 404 && j_cross_spec == (0 - 1) && j_disc_held == (0 - 1))
+    assert(rtamp == (0 - 1) && rmiss == (0 - 1))
+    print("FEDERATED_ROUTER_OK cohorts=4 specialties=2 total_patients=872\n")
+    0
+}

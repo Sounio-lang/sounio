@@ -57,7 +57,7 @@ use module_frontend::{load_multimodule_ir, load_multimodule_ir_traced, load_mult
 use module_frontend::{preflight_multimodule_frontend, load_multimodule_epistemic_into, MultiModuleIrResult, MultiModuleFrontendResult, LoadMultimoduleIrTrace, empty_multimodule_ir_result, bridge_lower_single_module_box, ModuleFrontendLowerBoxResult, module_frontend_import_files_from_source, ImportPathList, module_frontend_preflight_shared_active}
 use module_frontend::{ModuleClosure, module_frontend_collect_ast_closure_into, module_frontend_file_maybe_has_use, module_frontend_preflight_check_single_shared, module_frontend_preflight_collect_shared_into, module_frontend_preflight_identity_shared, module_frontend_preflight_prepare_shared, module_frontend_preflight_set_paths, module_frontend_preflight_publish_shared, module_frontend_preflight_session_end}
 use check::check::{checker_emit_op2, checker_swap_native_libm, checker_persistent_target, checker_persistent_fpga, checker_take_persistent, checker_take_records}
-use check::scg_emit::{scg_emit_file}
+use check::scg_emit::{scg_emit_file, scg_begin, scg_collect_module, scg_emit_module_defs, scg_finish}
 use module_parse::{ImportList, load_module_file, extract_imports_from_ast, file_exists}
 use frontend_callsite_probe::{run_frontend_callsite_probe}
 use claim_executor::{claim_executor_verify}
@@ -2078,6 +2078,56 @@ fn run_science_boundary_closure_report(
     }
 }
 
+fn compiler_emit_scg_closure(source_path: string, out_path: string) -> i64 with IO, Mut, Panic, Div, Alloc {
+    if !module_frontend_file_maybe_has_use(source_path) {
+        let emit_prog = load_module_file(source_path)
+        return scg_emit_file(emit_prog.items, source_path, out_path)
+    }
+    var closure = ModuleClosure {
+        paths: [""; 256],
+        edge_callers: [""; 1024],
+        edge_dependencies: [""; 1024],
+        unresolved_callers: [""; 256],
+        unresolved_imports: [""; 256],
+        unresolved_paths: [""; 256],
+        node_count: 0,
+        edge_count: 0,
+        unresolved_count: 0,
+        saturated: false,
+        parse_failed: false,
+        parse_failed_path: "",
+    }
+    let complete = module_frontend_collect_ast_closure_into(source_path, &!closure)
+    if !complete || closure.parse_failed || closure.unresolved_count > 0 {
+        if closure.node_count == 0 && !closure.parse_failed && closure.unresolved_count == 0 {
+            let emit_prog = load_module_file(source_path)
+            return scg_emit_file(emit_prog.items, source_path, out_path)
+        }
+        print("error: --emit-scg: incomplete module closure for ")
+        print(source_path)
+        print("\n")
+        return 1
+    }
+    if closure.node_count <= 0 {
+        let emit_prog = load_module_file(source_path)
+        return scg_emit_file(emit_prog.items, source_path, out_path)
+    }
+    scg_begin()
+    var k: i64 = closure.node_count - 1
+    while k >= 0 {
+        let p = load_module_file(closure.paths[k as usize])
+        scg_collect_module(p.items, k == 0)
+        k = k - 1
+    }
+    k = closure.node_count - 1
+    while k >= 0 {
+        let p = load_module_file(closure.paths[k as usize])
+        scg_emit_module_defs(p.items, k == 0)
+        k = k - 1
+    }
+    scg_finish(source_path, out_path)
+}
+
 fn run_emit_scg_mode(args: ArgList, flag_index: i64) with IO, Mut, Panic, Div, Alloc {
     if flag_index + 2 >= args.len {
         print("usage: --emit-scg <src.sio> <out.scg>\n")
@@ -2091,11 +2141,16 @@ fn run_emit_scg_mode(args: ArgList, flag_index: i64) with IO, Mut, Panic, Div, A
         print("\n")
         panic("emit-scg failed")
     }
-    let prog = load_module_file(src)
-    let verdict = module_frontend_check_items_with_source_context(prog.items, src)
+    var verdict: i64 = 0
+    if module_frontend_file_maybe_has_use(src) {
+        let ok = compiler_visibility_preflight(src)
+        if !ok { verdict = 1 }
+    } else {
+        let prog = load_module_file(src)
+        verdict = module_frontend_check_items_with_source_context(prog.items, src)
+    }
     // Reload unspecialized AST so unused/generic templates stay intact (ADR-033 Decision 4).
-    let emit_prog = load_module_file(src)
-    let rc = scg_emit_file(emit_prog.items, src, out)
+    let rc = compiler_emit_scg_closure(src, out)
     if rc != 0 {
         panic("emit-scg failed")
     }
@@ -2120,8 +2175,7 @@ fn run_check_mode(args: ArgList, flag_index: i64) with IO, Mut, Panic, Div, Allo
     let _restore = checker_swap_native_libm(prev)
     let emit_scg_path = compiler_mode_option_string(args, "--emit-scg", "--emit-scg", "")
     if str_len(emit_scg_path) > 0 {
-        let emit_prog = load_module_file(source_path)
-        let emit_rc = scg_emit_file(emit_prog.items, source_path, emit_scg_path)
+        let emit_rc = compiler_emit_scg_closure(source_path, emit_scg_path)
         if emit_rc != 0 {
             panic("check failed: --emit-scg refused")
         }

@@ -163,6 +163,10 @@ run_cmd do
 #print axioms SCCore.w2_author_same
 #print axioms SCCore.w3_distinct_names
 #print axioms SCCore.zd_scale_zero
+#print axioms SCCore.normF_scaleF
+#print axioms SCCore.live_scaleF_eq
+#print axioms SCCore.lcm_scale_require_eq
+#print axioms SCCore.w_decimal_lcm_cancel
 
 -- ADR-037 Station R4: SC_rev reversible & counterfactual calculus.
 #print axioms Sounio.SCRev.affine_disjoint_sound

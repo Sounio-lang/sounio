@@ -1548,6 +1548,126 @@ theorem author_sub_self_refused (fns : List Expr) (n a : Nat) (lo hi : Int) (hle
   simp [typeOf, hle, reqOK, live, normF, tyScale, tyAdd, appF, scaleF, Ident.src,
     Src.releasing, SSet.join]
 
+/-! ### 8.2 Rational LCM denominator-clearing invariance -/
+
+theorem scaleF_append (k : Int) (a b : LinF) :
+    scaleF k (a ++ b) = scaleF k a ++ scaleF k b := by
+  simp [scaleF, List.map_append]
+
+theorem insertR_scaleF (k : Int) (e : Src × Int) (acc : LinF) :
+    insertR (e.1, k * e.2) (scaleF k acc) = scaleF k (insertR e acc) := by
+  induction acc with
+  | nil => simp [insertR, scaleF]
+  | cons e' r ih =>
+    unfold scaleF at ih ⊢
+    by_cases h : e'.1 = e.1
+    · simp [insertR, h, Int.mul_add]
+    · simp [insertR, h, ih]
+
+theorem foldl_insertR_scaleF (k : Int) (l acc : LinF) :
+    (scaleF k l).foldl (fun a e => insertR e a) (scaleF k acc) =
+      scaleF k (l.foldl (fun a e => insertR e a) acc) := by
+  induction l generalizing acc with
+  | nil => simp [scaleF]
+  | cons e r ih =>
+    change (scaleF k r).foldl (fun a e => insertR e a) (insertR (e.1, k * e.2) (scaleF k acc)) =
+      scaleF k (r.foldl (fun a e => insertR e a) (insertR e acc))
+    rw [insertR_scaleF]
+    exact ih (insertR e acc)
+
+theorem filter_releasing_scaleF (k : Int) (l : LinF) :
+    (scaleF k l).filter (fun e => e.1.releasing) =
+      scaleF k (l.filter (fun e => e.1.releasing)) := by
+  induction l with
+  | nil => simp [scaleF]
+  | cons e r ih =>
+    cases hr : e.1.releasing <;> simp [scaleF, List.filter_cons, hr] at ih ⊢ <;> exact ih
+
+theorem filter_nonreleasing_scaleF (k : Int) (l : LinF) :
+    (scaleF k l).filter (fun e => !e.1.releasing) =
+      scaleF k (l.filter (fun e => !e.1.releasing)) := by
+  induction l with
+  | nil => simp [scaleF]
+  | cons e r ih =>
+    cases hr : e.1.releasing <;> simp [scaleF, List.filter_cons, hr] at ih ⊢ <;> exact ih
+
+theorem mul_bne_zero_of_ne_zero {k : Int} (hk : k ≠ 0) (c : Int) :
+    (k * c != 0) = (c != 0) := by
+  by_cases hc : c = 0
+  · subst hc; simp
+  · have hm : k * c ≠ 0 := by
+      intro h
+      rcases Int.mul_eq_zero.mp h with h' | h'
+      · exact hk h'
+      · exact hc h'
+    have h1 : (k * c == 0) = false := beq_false_of_ne hm
+    have h2 : (c == 0) = false := beq_false_of_ne hc
+    change (!(k * c == 0)) = (!(c == 0))
+    rw [h1, h2]
+
+theorem filter_nonzero_scaleF (k : Int) (hk : k ≠ 0) (l : LinF) :
+    (scaleF k l).filter (fun e => e.2 != 0) =
+      scaleF k (l.filter (fun e => e.2 != 0)) := by
+  induction l with
+  | nil => simp [scaleF]
+  | cons e r ih =>
+    have hmul := mul_bne_zero_of_ne_zero hk e.2
+    unfold scaleF at ih ⊢
+    cases hc : (e.2 != 0)
+    · have hm : (k * e.2 != 0) = false := by rw [hmul, hc]
+      simp [List.filter_cons, hc, hm, ih]
+    · have hm : (k * e.2 != 0) = true := by rw [hmul, hc]
+      simp [List.filter_cons, hc, hm, ih]
+
+/-- Nonzero integer scaling commutes structurally with the A1.3 normal form:
+    clearing rational denominators by an LCM multiplier `k ≠ 0` neither invents
+    cancellation nor destroys proved cancellation, and leaves non-releasing
+    entries untouched in order. -/
+theorem normF_scaleF (k : Int) (hk : k ≠ 0) (l : LinF) :
+    normF (scaleF k l) = scaleF k (normF l) := by
+  unfold normF
+  rw [filter_releasing_scaleF]
+  have hfold := foldl_insertR_scaleF k (l.filter (fun e => e.1.releasing)) []
+  have hnil : scaleF k [] = [] := rfl
+  rw [hnil] at hfold
+  rw [hfold]
+  rw [filter_nonzero_scaleF k hk]
+  rw [filter_nonreleasing_scaleF]
+  rw [scaleF_append]
+
+theorem any_nonzero_scaleF (k : Int) (hk : k ≠ 0) (l : LinF) :
+    (scaleF k l).any (fun e => e.2 != 0) = l.any (fun e => e.2 != 0) := by
+  induction l with
+  | nil => simp [scaleF]
+  | cons e r ih =>
+    unfold scaleF at ih ⊢
+    simp only [List.map_cons, List.any_cons, mul_bne_zero_of_ne_zero hk e.2, ih]
+
+/-- Nonzero integer LCM scaling preserves Knightian liveness identically. -/
+theorem live_scaleF_eq (k : Int) (hk : k ≠ 0) (l : LinF) :
+    live (scaleF k l) = live l := by
+  unfold live
+  rw [normF_scaleF k hk l, any_nonzero_scaleF k hk]
+
+/-- Exact rational denominator-clearing (`scale k e` for `k ≠ 0`) preserves
+    the static `require` typing verdict (`some .num` vs `none`) for every
+    expression `e`, environment `Γ`, and function table `fns`. -/
+theorem lcm_scale_require_eq (fns : List Expr) (fuel : Nat) (Γ : List (Nat × Ty))
+    (p : List Nat) (k : Int) (hk : k ≠ 0) (e : Expr) :
+    typeOf fns (fuel + 2) Γ p (.require (.scale k e)) =
+      typeOf fns (fuel + 1) Γ p (.require e) := by
+  simp only [typeOf]
+  cases h : typeOf fns fuel Γ p e with
+  | none => simp
+  | some t =>
+    cases t with
+    | num => simp [tyScale]
+    | pair _ _ => simp [tyScale]
+    | kn a kk f =>
+      cases f with
+      | none => simp [tyScale, reqOK]
+      | some l => simp [tyScale, reqOK, live_scaleF_eq k hk l]
+
 /-! ## 9. The decidable E314 check, and import order -/
 
 def consistentB (occ : List (Nat × Int × Int)) : Bool :=
@@ -1706,6 +1826,16 @@ theorem w3_distinct_names :
 theorem zd_scale_zero :
     typeOf wFns 10 [] [] (.require (.scale 0 wq)) = some .num ∧
     eval oracle wFns 10 [] [] (.require (.scale 0 wq)) = .ok (.num 0) := by
+  constructor <;> rfl
+
+/-- Kernel witness for `0.1*q + 0.2*q - 0.3*q` cleared by `L = 10`
+    (`1*q + 2*q - 3*q`), where IEEE-754 float addition drifts by `5.55e-17`
+    but exact integer-cleared `SCCore` proves `Zc` release and evaluates to `0`. -/
+theorem w_decimal_lcm_cancel :
+    typeOf wFns 10 [] []
+      (.require (.sub (.add (.scale 1 wq) (.scale 2 wq)) (.scale 3 wq))) = some .num ∧
+    eval oracle wFns 10 [] []
+      (.require (.sub (.add (.scale 1 wq) (.scale 2 wq)) (.scale 3 wq))) = .ok (.num 0) := by
   constructor <;> rfl
 
 /-! ## 12. ADR-032 decisions 22 and 25: scalar checking and lowering

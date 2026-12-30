@@ -1,0 +1,590 @@
+// demos/wdbc_human_verdict/wdbc_human_verdict.sio
+//
+// Pre-registered real public human clinical cohort verdict:
+//   Wisconsin Diagnostic Breast Cancer (WDBC, N = 569 FNA biopsies,
+//   Wolberg, Street & Mangasarian, Operations Research 1995; 43(4):570-577).
+//   Pre-registration: demos/wdbc_human_verdict/PREREGISTRATION_2026-12-30.md
+//   Frozen SHA-256:   2403001463a47e8786cedeaaa9343f32edb3ee48a86b12b09d1397e92f24f39c
+//
+// Integrates:
+//   - Direct parsing of datasets/san_real_patient/wdbc.data (569 rows, 0 missing)
+//   - Locked file-order split: Study 303 (rows 1..284) -> Study 404 (rows 285..569)
+//   - Diagonal-variance Fisher discriminant fitted strictly on Study 303
+//   - Separated 4-channel SoundEnclosure (val, err, u, K) using measured per-biopsy
+//     nuclear SEs (cols 12..21) and 4-sig-fig quantization half-ULP
+//   - #4091/#4092/#4093 V4 atomic study records:
+//       study303_disc.evd   (FValidation, study_id = 303)
+//       study404_gap.evd    (FFairnessGap, study_id = 404)
+//       study404_policy.evd (FAcquisitionPolicy, study_id = 404)
+//   - 36-integer Layer-3 Sporos .cert packets for first decided and first
+//     abstained borderline biopsy in Study 404.
+//
+// Run inside a scratch working directory (writes .evd and .cert files to cwd).
+
+use epistemic::sound_enclosure::*
+
+const N_FEAT: i64 = 10
+const N_TOTAL: i64 = 569
+const N_DISC: i64 = 284
+const N_EVAL: i64 = 285
+const MAX_ROWS: i64 = 580
+const EPS_VAR: f64 = 1.0e-12
+const W_SCALE_F: f64 = 10000.0
+const X_SCALE_F: f64 = 10000.0
+const S_SCALE_F: f64 = 100000000.0
+const W_SCALE_I: i64 = 10000
+const X_SCALE_I: i64 = 10000
+const W_OFFSET: i64 = 100000000000
+const S_OFFSET: i64 = 1000000000000000
+
+fn abs_f64(x: f64) -> f64 {
+    if x < 0.0 { return 0.0 - x }
+    return x
+}
+
+fn floor_f64_i64(x: f64) -> i64 with Mut, Panic {
+    var n = x as i64
+    if (n as f64) > x { n = n - 1 }
+    return n
+}
+
+fn ceil_f64_i64(x: f64) -> i64 with Mut, Panic {
+    var n = x as i64
+    if (n as f64) < x { n = n + 1 }
+    return n
+}
+
+fn round_f64_i64(x: f64) -> i64 with Mut, Panic {
+    if x >= 0.0 { return floor_f64_i64(x + 0.5) }
+    return 0 - floor_f64_i64((0.0 - x) + 0.5)
+}
+
+// 4-significant-digit recoding half-ULP (wdbc.names §7):
+//   0.5 * 10^(floor(log10(|v|)) - 3) for v != 0, else 0.0.
+fn quant_half_ulp_4sf(v: f64) -> f64 with Mut {
+    let av = abs_f64(v)
+    if av == 0.0 { return 0.0 }
+    var p: f64 = 1.0
+    var e: i64 = 0
+    while av >= p * 10.0 && e < 20 {
+        p = p * 10.0
+        e = e + 1
+    }
+    while av < p && e > (0 - 20) {
+        p = p / 10.0
+        e = e - 1
+    }
+    return 0.5 * p * 0.001
+}
+
+fn print_fixed15(x: f64) with IO, Mut, Div, Panic {
+    var ax = x
+    if ax < 0.0 {
+        print("-")
+        ax = 0.0 - ax
+    }
+    let scale_i: i64 = 1000000000000000
+    let scale_f: f64 = 1000000000000000.0
+    let int_part = floor_f64_i64(ax)
+    let rem = ax - (int_part as f64)
+    var frac = floor_f64_i64(rem * scale_f + 0.5)
+    var whole = int_part
+    if frac >= scale_i {
+        frac = frac - scale_i
+        whole = whole + 1
+    }
+    print_int(whole)
+    print(".")
+    var div: i64 = 100000000000000
+    while div > 0 {
+        let d = (frac / div) % 10
+        print_int(d)
+        div = div / 10
+    }
+}
+
+fn buf_push_byte(buf: &![i8; 2048], pos: i64, b: i64) -> i64 with Mut, Panic {
+    (*buf)[pos as usize] = b as i8
+    return pos + 1
+}
+
+fn buf_push_i64(buf: &![i8; 2048], pos_in: i64, val: i64) -> i64 with Mut, Div, Panic {
+    var pos = pos_in
+    var v = val
+    if v == 0 {
+        return buf_push_byte(buf, pos, 48)
+    }
+    if v < 0 {
+        pos = buf_push_byte(buf, pos, 45)
+        v = 0 - v
+    }
+    var digits: [i64; 24] = [0; 24]
+    var nd: i64 = 0
+    while v > 0 {
+        digits[nd as usize] = v % 10
+        v = v / 10
+        nd = nd + 1
+    }
+    var i = nd - 1
+    while i >= 0 {
+        pos = buf_push_byte(buf, pos, 48 + digits[i as usize])
+        i = i - 1
+    }
+    return pos
+}
+
+fn buf_print_line(buf: &[i8; 2048], len: i64) with IO, Mut, Panic {
+    var i: i64 = 0
+    while i < len {
+        print_char((*buf)[i as usize] as i64)
+        i = i + 1
+    }
+}
+
+fn parse_f64_slice(raw: string, start: i64, end_pos: i64) -> f64 with Mut, Panic {
+    var p = start
+    var neg = false
+    if p < end_pos && str_char_at(raw, p) == 45 {
+        neg = true
+        p = p + 1
+    }
+    var whole: f64 = 0.0
+    var frac: f64 = 0.0
+    var scale: f64 = 1.0
+    var seen_dot = false
+    while p < end_pos {
+        let c = str_char_at(raw, p)
+        if c == 46 {
+            seen_dot = true
+        } else if c >= 48 && c <= 57 {
+            let d = (c - 48) as f64
+            if !seen_dot {
+                whole = whole * 10.0 + d
+            } else {
+                scale = scale * 10.0
+                frac = frac + d / scale
+            }
+        }
+        p = p + 1
+    }
+    let val = whole + frac
+    if neg { return 0.0 - val }
+    return val
+}
+
+// V4 runtime-study handlers
+fn v4_ok_val(id: i64, w: FiniteEvidence<FValidation, RuntimeStudy>) -> i64 with Epistemic {
+    let p = freeze_payload(w)
+    if study_id(w) != id || study_id(p) != id { return 0 - 99 }
+    return payload_i64(p)
+}
+
+fn v4_fail_val(id: i64, e: EvidenceFailure<FValidation, RuntimeStudy>) -> i64 with Epistemic {
+    let _id = id
+    return 0 - failure_code(e)
+}
+
+fn v4_ok_gap(id: i64, w: FiniteEvidence<FFairnessGap, RuntimeStudy>) -> i64 with Epistemic {
+    let p = freeze_payload(w)
+    if study_id(w) != id || study_id(p) != id { return 0 - 99 }
+    return payload_i64(p)
+}
+
+fn v4_fail_gap(id: i64, e: EvidenceFailure<FFairnessGap, RuntimeStudy>) -> i64 with Epistemic {
+    let _id = id
+    return 0 - failure_code(e)
+}
+
+fn v4_ok_pol(id: i64, w: FiniteEvidence<FAcquisitionPolicy, RuntimeStudy>) -> i64 with Epistemic {
+    let p = freeze_payload(w)
+    if study_id(w) != id || study_id(p) != id { return 0 - 99 }
+    return payload_i64(p)
+}
+
+fn v4_fail_pol(id: i64, e: EvidenceFailure<FAcquisitionPolicy, RuntimeStudy>) -> i64 with Epistemic {
+    let _id = id
+    return 0 - failure_code(e)
+}
+
+fn build_cert_buf(
+    bias: f64,
+    w: &[f64; 10],
+    x: &[f64; 10],
+    u_val: f64,
+    k_val: f64,
+    buf: &![i8; 2048]
+) -> i64 with Mut, Div, Panic {
+    var pos: i64 = 0
+    let b_lo = floor_f64_i64(bias * W_SCALE_F)
+    let b_hi = ceil_f64_i64(bias * W_SCALE_F)
+    var sum_lo = b_lo * X_SCALE_I + S_OFFSET
+    var sum_hi = b_hi * X_SCALE_I + S_OFFSET
+    pos = buf_push_i64(buf, pos, b_lo + W_OFFSET)
+    pos = buf_push_byte(buf, pos, 32)
+    pos = buf_push_i64(buf, pos, b_hi + W_OFFSET)
+    var j: i64 = 0
+    while j < N_FEAT {
+        let wj_lo = floor_f64_i64((*w)[j as usize] * W_SCALE_F)
+        let wj_hi = ceil_f64_i64((*w)[j as usize] * W_SCALE_F)
+        let xj_s = round_f64_i64((*x)[j as usize] * X_SCALE_F)
+        assert(xj_s >= 0)
+        sum_lo = sum_lo + wj_lo * xj_s
+        sum_hi = sum_hi + wj_hi * xj_s
+        pos = buf_push_byte(buf, pos, 32)
+        pos = buf_push_i64(buf, pos, wj_lo + W_OFFSET)
+        pos = buf_push_byte(buf, pos, 32)
+        pos = buf_push_i64(buf, pos, wj_hi + W_OFFSET)
+        pos = buf_push_byte(buf, pos, 32)
+        pos = buf_push_i64(buf, pos, xj_s)
+        j = j + 1
+    }
+    let u_s = ceil_f64_i64(u_val * S_SCALE_F)
+    let k_s = ceil_f64_i64(k_val * S_SCALE_F)
+    pos = buf_push_byte(buf, pos, 32)
+    pos = buf_push_i64(buf, pos, sum_lo)
+    pos = buf_push_byte(buf, pos, 32)
+    pos = buf_push_i64(buf, pos, sum_hi)
+    pos = buf_push_byte(buf, pos, 32)
+    pos = buf_push_i64(buf, pos, u_s)
+    pos = buf_push_byte(buf, pos, 32)
+    pos = buf_push_i64(buf, pos, k_s)
+    pos = buf_push_byte(buf, pos, 10)
+    return pos
+}
+
+fn main() -> i64 with IO, Mut, Div, Panic, Epistemic {
+    let raw = read_file("datasets/san_real_patient/wdbc.data")
+    let rlen = str_len(raw)
+    assert(rlen > 0)
+
+    var data_x: [f64; 5800] = [0.0; 5800]   // 580 * 10 nuclear means
+    var data_se: [f64; 5800] = [0.0; 5800]  // 580 * 10 nuclear SEs
+    var y_arr: [i64; 580] = [0; 580]
+    var n_rows: i64 = 0
+
+    var p: i64 = 0
+    while p < rlen && n_rows < MAX_ROWS {
+        var line_end = p
+        while line_end < rlen && str_char_at(raw, line_end) != 10 {
+            line_end = line_end + 1
+        }
+        if line_end > p {
+            var col: i64 = 0
+            var tok_start = p
+            var q = p
+            while q <= line_end {
+                if q == line_end || str_char_at(raw, q) == 44 {
+                    if col == 1 {
+                        // 'M' = 77 -> 1, 'B' = 66 -> 0
+                        let ch = str_char_at(raw, tok_start)
+                        if ch == 77 { y_arr[n_rows as usize] = 1 }
+                        else { y_arr[n_rows as usize] = 0 }
+                    } else if col >= 2 && col <= 11 {
+                        let fj = col - 2
+                        data_x[(n_rows * N_FEAT + fj) as usize] = parse_f64_slice(raw, tok_start, q)
+                    } else if col >= 12 && col <= 21 {
+                        let fj = col - 12
+                        data_se[(n_rows * N_FEAT + fj) as usize] = parse_f64_slice(raw, tok_start, q)
+                    }
+                    col = col + 1
+                    tok_start = q + 1
+                }
+                q = q + 1
+            }
+            if col >= 22 {
+                n_rows = n_rows + 1
+            }
+        }
+        p = line_end + 1
+    }
+    assert(n_rows == N_TOTAL)
+
+    // Fit diagonal-variance Fisher LDA strictly on Study 303 (rows 0..283)
+    var mu_pos: [f64; 10] = [0.0; 10]
+    var mu_neg: [f64; 10] = [0.0; 10]
+    var mu_all: [f64; 10] = [0.0; 10]
+    var n_pos: i64 = 0
+    var n_neg: i64 = 0
+    var i: i64 = 0
+    while i < N_DISC {
+        var j: i64 = 0
+        if y_arr[i as usize] == 1 {
+            n_pos = n_pos + 1
+            while j < N_FEAT {
+                let xv = data_x[(i * N_FEAT + j) as usize]
+                mu_pos[j as usize] = mu_pos[j as usize] + xv
+                mu_all[j as usize] = mu_all[j as usize] + xv
+                j = j + 1
+            }
+        } else {
+            n_neg = n_neg + 1
+            while j < N_FEAT {
+                let xv = data_x[(i * N_FEAT + j) as usize]
+                mu_neg[j as usize] = mu_neg[j as usize] + xv
+                mu_all[j as usize] = mu_all[j as usize] + xv
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+    assert(n_pos > 0 && n_neg > 0 && n_pos + n_neg == N_DISC)
+
+    var j: i64 = 0
+    while j < N_FEAT {
+        mu_pos[j as usize] = mu_pos[j as usize] / (n_pos as f64)
+        mu_neg[j as usize] = mu_neg[j as usize] / (n_neg as f64)
+        mu_all[j as usize] = mu_all[j as usize] / (N_DISC as f64)
+        j = j + 1
+    }
+
+    var var_all: [f64; 10] = [0.0; 10]
+    i = 0
+    while i < N_DISC {
+        j = 0
+        while j < N_FEAT {
+            let d = data_x[(i * N_FEAT + j) as usize] - mu_all[j as usize]
+            var_all[j as usize] = var_all[j as usize] + d * d
+            j = j + 1
+        }
+        i = i + 1
+    }
+
+    var w: [f64; 10] = [0.0; 10]
+    var bias: f64 = 0.0
+    j = 0
+    while j < N_FEAT {
+        let v = var_all[j as usize] / (N_DISC as f64) + EPS_VAR
+        w[j as usize] = (mu_pos[j as usize] - mu_neg[j as usize]) / v
+        bias = bias - 0.5 * w[j as usize] * (mu_pos[j as usize] + mu_neg[j as usize])
+        j = j + 1
+    }
+
+    print("BIAS ") print_fixed15(bias) print("\n")
+    j = 0
+    while j < N_FEAT {
+        print("WEIGHT ") print_int(j) print(" ") print_fixed15(w[j as usize]) print("\n")
+        j = j + 1
+    }
+
+    // Study 303 discovery error
+    var disc_err: i64 = 0
+    i = 0
+    while i < N_DISC {
+        var m = bias
+        j = 0
+        while j < N_FEAT {
+            m = m + w[j as usize] * data_x[(i * N_FEAT + j) as usize]
+            j = j + 1
+        }
+        let pred = if m > 0.0 { 1 } else { 0 }
+        if pred != y_arr[i as usize] { disc_err = disc_err + 1 }
+        i = i + 1
+    }
+
+    // Evaluate locked held-out Study 404 (rows 284..568 -> 1-indexed 285..569)
+    var naive_err: i64 = 0
+    var decided: i64 = 0
+    var decided_err: i64 = 0
+    var abstained: i64 = 0
+    var rule_in: i64 = 0
+    var rule_out: i64 = 0
+    var straddle_decided: i64 = 0
+    var abs_fn_caught: i64 = 0
+    var abs_fp_caught: i64 = 0
+    var dec_fn: i64 = 0
+    var dec_fp: i64 = 0
+
+    var rep_d_set = false
+    var rep_d_row: i64 = 0
+    var rep_d_x: [f64; 10] = [0.0; 10]
+    var rep_d_u: f64 = 0.0
+    var rep_d_k: f64 = 0.0
+
+    var rep_a_set = false
+    var rep_a_row: i64 = 0
+    var rep_a_x: [f64; 10] = [0.0; 10]
+    var rep_a_u: f64 = 0.0
+    var rep_a_k: f64 = 0.0
+
+    i = N_DISC
+    while i < N_TOTAL {
+        var m = bias
+        var enc = se_point(bias)
+        var u2: f64 = 0.0
+        var ep_k: f64 = 0.0
+        var xi: [f64; 10] = [0.0; 10]
+        j = 0
+        while j < N_FEAT {
+            let xval = data_x[(i * N_FEAT + j) as usize]
+            let sval = data_se[(i * N_FEAT + j) as usize]
+            xi[j as usize] = xval
+            let term = w[j as usize] * xval
+            m = m + term
+            enc = se_add(enc, se_mul(se_point(w[j as usize]), se_point(xval)))
+            let ws = w[j as usize] * sval
+            u2 = u2 + ws * ws
+            ep_k = ep_k + abs_f64(w[j as usize]) * (0.10 * sval + quant_half_ulp_4sf(xval))
+            j = j + 1
+        }
+        let u_val = sqrt(u2)
+        let rad = u_val + ep_k
+        let err_lo = se_lo(enc)
+        let err_hi = se_hi(enc)
+        assert(m >= err_lo && m <= err_hi)
+
+        let lo_tot = err_lo - rad
+        let hi_tot = err_hi + rad
+
+        var verdict: i64 = SE_ABSTAIN_BAND
+        if lo_tot > 0.0 {
+            verdict = SE_DECIDED_ABOVE
+        } else if hi_tot < 0.0 {
+            verdict = SE_DECIDED_BELOW
+        }
+        let se_v = se_decide(enc, ep_k, u_val, 0.0)
+        assert(se_v == verdict)
+
+        let naive_pred = if m > 0.0 { 1 } else { 0 }
+        let y_true = y_arr[i as usize]
+        if naive_pred != y_true { naive_err = naive_err + 1 }
+
+        if verdict == SE_DECIDED_ABOVE || verdict == SE_DECIDED_BELOW {
+            decided = decided + 1
+            let dec_pred = if verdict == SE_DECIDED_ABOVE { 1 } else { 0 }
+            if verdict == SE_DECIDED_ABOVE { rule_in = rule_in + 1 } else { rule_out = rule_out + 1 }
+            if dec_pred != y_true {
+                decided_err = decided_err + 1
+                if y_true == 1 { dec_fn = dec_fn + 1 } else { dec_fp = dec_fp + 1 }
+            }
+            if lo_tot <= 0.0 && hi_tot >= 0.0 {
+                straddle_decided = straddle_decided + 1
+            }
+            if !rep_d_set {
+                rep_d_set = true
+                rep_d_row = i + 1
+                rep_d_u = u_val
+                rep_d_k = ep_k
+                j = 0
+                while j < N_FEAT { rep_d_x[j as usize] = xi[j as usize]; j = j + 1 }
+            }
+        } else {
+            abstained = abstained + 1
+            if naive_pred != y_true {
+                if y_true == 1 { abs_fn_caught = abs_fn_caught + 1 } else { abs_fp_caught = abs_fp_caught + 1 }
+            }
+            if !rep_a_set {
+                rep_a_set = true
+                rep_a_row = i + 1
+                rep_a_u = u_val
+                rep_a_k = ep_k
+                j = 0
+                while j < N_FEAT { rep_a_x[j as usize] = xi[j as usize]; j = j + 1 }
+            }
+        }
+
+        print("ROW ") print_int(i + 1)
+        print(" ") print_int(naive_pred)
+        print(" ") print_int(verdict)
+        print(" ") print_fixed15(m)
+        print(" ") print_fixed15(err_lo)
+        print(" ") print_fixed15(err_hi)
+        print(" ") print_fixed15(u_val)
+        print(" ") print_fixed15(ep_k)
+        print(" ") print_fixed15(lo_tot)
+        print(" ") print_fixed15(hi_tot)
+        print("\n")
+        i = i + 1
+    }
+
+    assert(rep_d_set && rep_a_set)
+    var buf_d: [i8; 2048] = [0; 2048]
+    let len_d = build_cert_buf(bias, &w, &rep_d_x, rep_d_u, rep_d_k, &!buf_d)
+    let wd = write_file("patient_study404_decided.cert", buf_d, len_d)
+    assert(wd >= 0)
+    print("CERT_DECIDED ")
+    buf_print_line(&buf_d, len_d)
+
+    var buf_a: [i8; 2048] = [0; 2048]
+    let len_a = build_cert_buf(bias, &w, &rep_a_x, rep_a_u, rep_a_k, &!buf_a)
+    let wa = write_file("patient_study404_abstained.cert", buf_a, len_a)
+    assert(wa >= 0)
+    print("CERT_ABSTAINED ")
+    buf_print_line(&buf_a, len_a)
+
+    // V4 atomic runtime-study evidence records (Studies 303 and 404)
+    let disc_err_pm = round_f64_i64((disc_err as f64) * 1000.0 / (N_DISC as f64))
+    let naive_err_pm = round_f64_i64((naive_err as f64) * 1000.0 / (N_EVAL as f64))
+    let decided_err_pm = round_f64_i64((decided_err as f64) * 1000.0 / (decided as f64))
+    let abstained_pm = (abstained * 1000) / N_EVAL
+    let abstained_pct = (abstained * 100) / N_EVAL
+
+    var sid: i64 = 303
+    let rec303 = try_record_study(sid, "FValidation", "study303_disc.evd", 0, disc_err_pm)
+    let rec303_v = resolve_study(rec303, v4_ok_val, v4_fail_val)
+    sid = 303
+    let rep303 = replay_study(sid, "FValidation", "study303_disc.evd")
+    let rep303_v = resolve_study(rep303, v4_ok_val, v4_fail_val)
+
+    sid = 404
+    let rec404 = try_record_study(sid, "FFairnessGap", "study404_gap.evd", decided_err_pm, naive_err_pm)
+    let rec404_v = resolve_study(rec404, v4_ok_gap, v4_fail_gap)
+    sid = 404
+    let rep404 = replay_study(sid, "FFairnessGap", "study404_gap.evd")
+    let rep404_v = resolve_study(rep404, v4_ok_gap, v4_fail_gap)
+
+    // FAcquisitionPolicy built-in ceiling is 10000: encode exact integer abstention percent (abstained*100 / N_EVAL).
+    sid = 404
+    let rec404p = try_record_study(sid, "FAcquisitionPolicy", "study404_policy.evd", abstained * 100, N_EVAL)
+    let rec404p_v = resolve_study(rec404p, v4_ok_pol, v4_fail_pol)
+    sid = 404
+    let rep404p = replay_study(sid, "FAcquisitionPolicy", "study404_policy.evd")
+    let rep404p_v = resolve_study(rep404p, v4_ok_pol, v4_fail_pol)
+
+    // Negative control: violated premise (a=naive > b=decided on FValidation -> failure 2)
+    sid = 404
+    let prem_t = try_study(sid, "FValidation", naive_err_pm, decided_err_pm)
+    let prem_v = resolve_study(prem_t, v4_ok_val, v4_fail_val)
+
+    print("STUDY303 n_disc=") print_int(N_DISC)
+    print(" n_pos=") print_int(n_pos)
+    print(" n_neg=") print_int(n_neg)
+    print(" disc_err=") print_int(disc_err)
+    print(" disc_err_pm=") print_int(disc_err_pm)
+    print("\n")
+
+    print("STUDY404 n_eval=") print_int(N_EVAL)
+    print(" naive_err=") print_int(naive_err)
+    print(" naive_err_pm=") print_int(naive_err_pm)
+    print(" decided=") print_int(decided)
+    print(" decided_err=") print_int(decided_err)
+    print(" decided_err_pm=") print_int(decided_err_pm)
+    print(" abstained=") print_int(abstained)
+    print(" abstained_pm=") print_int(abstained_pm)
+    print(" rule_in=") print_int(rule_in)
+    print(" rule_out=") print_int(rule_out)
+    print(" straddle_decided=") print_int(straddle_decided)
+    print("\n")
+
+    print("ERRORS abs_fn_caught=") print_int(abs_fn_caught)
+    print(" abs_fp_caught=") print_int(abs_fp_caught)
+    print(" dec_fn=") print_int(dec_fn)
+    print(" dec_fp=") print_int(dec_fp)
+    print(" rep_decided_row=") print_int(rep_d_row)
+    print(" rep_abstained_row=") print_int(rep_a_row)
+    print("\n")
+
+    print("V4_STUDY303_REC=") print_int(rec303_v)
+    print(" V4_STUDY303_REP=") print_int(rep303_v)
+    print(" V4_STUDY404_GAP_REC=") print_int(rec404_v)
+    print(" V4_STUDY404_GAP_REP=") print_int(rep404_v)
+    print(" V4_STUDY404_POL_REC=") print_int(rec404p_v)
+    print(" V4_STUDY404_POL_REP=") print_int(rep404p_v)
+    print(" V4_PREMISE_FAIL=") print_int(prem_v)
+    print("\n")
+
+    assert(rec303_v == disc_err_pm && rep303_v == disc_err_pm)
+    assert(rec404_v == (naive_err_pm - decided_err_pm) && rep404_v == (naive_err_pm - decided_err_pm))
+    assert(rec404p_v == abstained_pct && rep404p_v == abstained_pct)
+    assert(prem_v == (0 - 2))
+    0
+}

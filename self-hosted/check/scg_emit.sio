@@ -605,7 +605,16 @@ fn scg_classify_fn_boundary(fd: *mut FnDef) -> i64 with Mut, Panic, Div {
     0
 }
 
-fn scg_collect_items(items: Option<Box<ItemList> >) with Mut, Panic, Div {
+fn scg_is_known_trait(nm: Name) -> bool with Mut, Panic, Div {
+    var i: i64 = 0
+    while i < SCG_TR_COUNT {
+        if name_eq(SCG_TR_NAMES[i as usize], nm) { return true }
+        i = i + 1
+    }
+    false
+}
+
+fn scg_collect_items_mode(items: Option<Box<ItemList> >, is_root: bool) with Mut, Panic, Div {
     var cur = items
     while true {
         match cur {
@@ -613,19 +622,25 @@ fn scg_collect_items(items: Option<Box<ItemList> >) with Mut, Panic, Div {
                 let it = &(*node).head
                 if (*it).kind == ItemKind::ItemFn {
                     let fd = item_fn_def_ptr(it)
-                    if fd != (0 as *mut FnDef) && SCG_FN_COUNT < 128 {
-                        let idx = SCG_FN_COUNT
-                        SCG_FN_NAMES[idx as usize] = (*fd).name
-                        SCG_FN_KIND[idx as usize] = scg_classify_fn_boundary(fd)
-                        SCG_FN_PTRS[idx as usize] = fd
-                        SCG_FN_COUNT = idx + 1
-                        if name_eq_lit((*fd).name, "main") || name_eq_lit((*fd).name, "sc_entry") {
-                            SCG_CUR_MAIN = fd
+                    if fd != (0 as *mut FnDef) {
+                        let is_entry = name_eq_lit((*fd).name, "main") || name_eq_lit((*fd).name, "sc_entry")
+                        if is_entry {
+                            if is_root {
+                                SCG_CUR_MAIN = fd
+                            }
+                        } else if scg_fn_lookup((*fd).name) >= 0 {
+                            scg_fail("duplicate function name across SCG module closure")
+                        } else if SCG_FN_COUNT < 128 {
+                            let idx = SCG_FN_COUNT
+                            SCG_FN_NAMES[idx as usize] = (*fd).name
+                            SCG_FN_KIND[idx as usize] = scg_classify_fn_boundary(fd)
+                            SCG_FN_PTRS[idx as usize] = fd
+                            SCG_FN_COUNT = idx + 1
                         }
                     }
                 } else if (*it).kind == ItemKind::ItemTrait {
                     let td = item_trait_def_ptr(it)
-                    if td != (0 as *mut TraitItemDef) && !name_eq_lit((*td).name, "Precise") && SCG_TR_COUNT < 64 {
+                    if td != (0 as *mut TraitItemDef) && !name_eq_lit((*td).name, "Precise") && !scg_is_known_trait((*td).name) && SCG_TR_COUNT < 64 {
                         SCG_TR_NAMES[SCG_TR_COUNT as usize] = (*td).name
                         SCG_TR_COUNT = SCG_TR_COUNT + 1
                     }
@@ -635,6 +650,10 @@ fn scg_collect_items(items: Option<Box<ItemList> >) with Mut, Panic, Div {
             None => break
         }
     }
+}
+
+fn scg_collect_items(items: Option<Box<ItemList> >) with Mut, Panic, Div {
+    scg_collect_items_mode(items, true)
 }
 
 // ============================================================
@@ -1045,32 +1064,36 @@ fn scg_emit_call_expr(e: *mut Expr) with Mut, Panic, Div {
         Some(c) => { callee = c as *mut Expr }
         None => { scg_fail("call missing callee"); return }
     }
-    // Qualified trait method call: Trait::m::<Disp>(arg)
+    // Qualified call: either Trait::m::<Disp>(arg) or module::func(arg)
+    var fnm = empty_name()
     if (*callee).kind == ExprKind::ExprPath && (*callee).path.seg_count == 2 {
         let tr = scg_path_seg_name_clean(&(*callee).path, 0)
         let mn = scg_path_seg_name_clean(&(*callee).path, 1)
-        if scg_expr_list_count((*e).args) != 1 {
-            scg_fail("SCG trait method call requires 1 argument")
+        if scg_is_known_trait(tr) {
+            if scg_expr_list_count((*e).args) != 1 {
+                scg_fail("SCG trait method call requires 1 argument")
+                return
+            }
+            scg_emit_name(tr)
+            scg_emit_byte(46)
+            scg_emit_name(mn)
+            scg_emit_byte(91)
+            match (*e).type_args {
+                Some(ta) => { scg_emit_type_expr((&(*ta).head) as *mut TypeExpr, true) }
+                None => { scg_emit_str("num") }
+            }
+            scg_emit_str("](")
+            scg_emit_expr(scg_expr_list_at((*e).args, 0))
+            scg_emit_byte(41)
             return
         }
-        scg_emit_name(tr)
-        scg_emit_byte(46)
-        scg_emit_name(mn)
-        scg_emit_byte(91)
-        match (*e).type_args {
-            Some(ta) => { scg_emit_type_expr((&(*ta).head) as *mut TypeExpr, true) }
-            None => { scg_emit_str("num") }
-        }
-        scg_emit_str("](")
-        scg_emit_expr(scg_expr_list_at((*e).args, 0))
-        scg_emit_byte(41)
-        return
-    }
-    if (*callee).kind != ExprKind::ExprIdent {
+        fnm = mn
+    } else if (*callee).kind != ExprKind::ExprIdent {
         scg_fail("unsupported callee expression in SCG emission")
         return
+    } else {
+        fnm = (*callee).name
     }
-    let fnm = (*callee).name
     let argc = scg_expr_list_count((*e).args)
 
     // Built-in epistemic constructors & boundaries
@@ -1155,7 +1178,13 @@ fn scg_emit_call_expr(e: *mut Expr) with Mut, Panic, Div {
         return
     }
     if name_eq_lit(fnm, "drop") {
-        if argc != 2 { scg_fail("drop() requires 2 arguments (expr, reason)"); return }
+        if argc == 1 {
+            scg_emit_str("drop(")
+            scg_emit_expr(scg_expr_list_at((*e).args, 0))
+            scg_emit_byte(41)
+            return
+        }
+        if argc != 2 { scg_fail("drop() requires 1 or 2 arguments (expr[, reason])"); return }
         let r = scg_expr_list_at((*e).args, 1)
         if r == (0 as *mut Expr) || (*r).kind != ExprKind::ExprStringLit {
             scg_fail("drop() reason must be a string literal")
@@ -1169,6 +1198,19 @@ fn scg_emit_call_expr(e: *mut Expr) with Mut, Panic, Div {
         return
     }
     if name_eq_lit(fnm, "trunc") || name_eq_lit(fnm, "trunc_declared") {
+        if argc == 2 && name_eq_lit(fnm, "trunc") {
+            let m = scg_expr_list_at((*e).args, 1)
+            if m == (0 as *mut Expr) || (*m).kind != ExprKind::ExprStringLit {
+                scg_fail("trunc() method must be a string literal")
+                return
+            }
+            scg_emit_str("trunc(")
+            scg_emit_expr(scg_expr_list_at((*e).args, 0))
+            scg_emit_byte(44)
+            scg_emit_name(ast_string_lit_payload((*m).name))
+            scg_emit_byte(41)
+            return
+        }
         if argc != 1 { scg_fail("trunc() requires 1 argument"); return }
         scg_emit_str("trunc(")
         scg_emit_expr(scg_expr_list_at((*e).args, 0))
@@ -1744,18 +1786,19 @@ fn scg_emit_fn_item(fd: *mut FnDef) with Mut, Panic, Div {
     scg_emit_byte(10)
 }
 
-// Public entry point called from self-hosted/compiler/main.sio.
-// Returns 0 on success (file written), 1 on fail-closed lowering refusal or write error.
-pub fn scg_emit_file(items: Option<Box<ItemList> >, source_path: string, out_path: string) -> i64 with IO, Mut, Panic, Div {
+// Multi-module streaming entry points called from self-hosted/compiler/main.sio.
+pub fn scg_begin() with Mut, Panic {
     scg_reset_state()
-    scg_collect_items(items)
-    if SCG_CUR_MAIN == (0 as *mut FnDef) {
-        print("error: --emit-scg: ")
-        print(source_path)
-        print(" has no main() or sc_entry() function\n")
-        return 1
-    }
     scg_emit_str("# G1\n")
+}
+
+pub fn scg_collect_module(items: Option<Box<ItemList> >, is_root: bool) with Mut, Panic, Div {
+    scg_collect_items_mode(items, is_root)
+}
+
+pub fn scg_emit_module_defs(items: Option<Box<ItemList> >, is_root: bool) with Mut, Panic, Div {
+    let _unused = is_root
+    if SCG_ERR != 0 { return }
     var cur = items
     while true {
         match cur {
@@ -1777,11 +1820,26 @@ pub fn scg_emit_file(items: Option<Box<ItemList> >, source_path: string, out_pat
             None => break
         }
     }
-    if SCG_ERR == 0 {
-        scg_emit_str("run ")
-        scg_emit_stmt_list((*SCG_CUR_MAIN).body.stmts)
-        scg_emit_byte(10)
+}
+
+pub fn scg_finish(source_path: string, out_path: string) -> i64 with IO, Mut, Panic, Div {
+    if SCG_ERR != 0 {
+        print("error: --emit-scg: ")
+        print(SCG_ERR_MSG)
+        print(" (")
+        print(source_path)
+        print(")\n")
+        return 1
     }
+    if SCG_CUR_MAIN == (0 as *mut FnDef) {
+        print("error: --emit-scg: ")
+        print(source_path)
+        print(" has no main() or sc_entry() function\n")
+        return 1
+    }
+    scg_emit_str("run ")
+    scg_emit_stmt_list((*SCG_CUR_MAIN).body.stmts)
+    scg_emit_byte(10)
     if SCG_ERR != 0 {
         print("error: --emit-scg: ")
         print(SCG_ERR_MSG)
@@ -1803,4 +1861,13 @@ pub fn scg_emit_file(items: Option<Box<ItemList> >, source_path: string, out_pat
     print_int(SCG_LEN)
     print("\n")
     0
+}
+
+// Public entry point called from self-hosted/compiler/main.sio.
+// Returns 0 on success (file written), 1 on fail-closed lowering refusal or write error.
+pub fn scg_emit_file(items: Option<Box<ItemList> >, source_path: string, out_path: string) -> i64 with IO, Mut, Panic, Div {
+    scg_begin()
+    scg_collect_module(items, true)
+    scg_emit_module_defs(items, true)
+    scg_finish(source_path, out_path)
 }
