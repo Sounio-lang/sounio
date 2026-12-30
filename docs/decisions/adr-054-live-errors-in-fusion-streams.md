@@ -78,6 +78,8 @@ let result = stream_result(s)
 ```
 
 The first argument names the mutable owner. Evaluate the source ID once.
+The body uses the implicit receiver exclusively. Access the named stream
+before or after the block. Use the original runtime functions in scope.
 The three-argument `stream_add` statement uses the block's working stream
 and captured ID. At fallthrough close the group, fuse it once and write
 the stream back to its owner. Check the result status before using it.

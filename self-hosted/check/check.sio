@@ -11692,17 +11692,35 @@ fn stream_state_op(n: Name) -> bool with Mut, Panic, Div {
     name_eq_lit(n, "stream_add") || name_eq_lit(n, "stream_close") || name_eq_lit(n, "stream_fuse")
 }
 
-// Only the real runtime operations preserve a stream's closed-ID ledger.
+// Copies inherit the ledger as it stands at the copy site. A later reset
+// of the original binding cannot erase the copy's facts.
+fn stream_copy_ledger(src: i64, dst: i64) with Mut, Panic, Div {
+    if src < 0 || dst < 0 || src == dst { return }
+    let end = STREAM_CLOSED_N
+    var j = STREAM_FLOOR
+    while j < end {
+        let i = j as usize
+        if STREAM_OWNER[i] == src {
+            stream_record(dst, (STREAM_LITERAL[i], STREAM_BINDING[i]), STREAM_LOOP[i])
+        }
+        j = j + 1
+    }
+}
+
 fn stream_assignment(c: *mut Checker, s: &Stmt) with Mut, Panic, Div, Alloc, IO {
     let owner = stream_owner_slot(c, (*s).target)
     if owner < 0 { return }
-    if owner == STREAM_LIVE { checker_report_error_at_inplace(c, (*s).span, 448, 0, 0, 0) }
+    let src = stream_owner_slot(c, (*s).expr)
+    if src == owner { return }
     match (*s).expr {
         Some(rhs) => {
             if (*rhs).kind == ExprKind::ExprCall {
                 match (*rhs).left {
                     Some(f) => {
                         let n = rev_callee_leaf_name(&(*f))
+                        // The generated write-back consumes the hidden working
+                        // copy. It preserves all earlier groups on this owner.
+                        if name_eq_lit((*rhs).op_name, "$stream_call") && name_eq_lit(n, "stream_fuse") { return }
                         if stream_state_op(n) && stream_runtime_fn(c,n) &&
                             stream_owner_slot(c, expr_list_head((*rhs).args)) == owner { return }
                     }
@@ -11713,6 +11731,7 @@ fn stream_assignment(c: *mut Checker, s: &Stmt) with Mut, Panic, Div, Alloc, IO 
         None => {}
     }
     stream_forget(owner)
+    stream_copy_ledger(src, owner)
 }
 
 fn stream_check_call(c: *mut Checker, e: &Expr) with Mut, Panic, Div, Alloc, IO {
@@ -15569,7 +15588,7 @@ fn checker_worker_handle(result: TypeEntry) -> TypeEntry with Mut, Panic, Div, A
 }
 
 fn checker_check_block_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
-    if e.int_val == 5401 {
+    if e.int_val == ast_stream_scope_tag() {
         // The first generated let captures the original ID expression.
         let body = match e.block { Some(b) => b, None => return ty_error() }
         let first = match (*body).stmts { Some(x) => x, None => return ty_error() }
@@ -15582,7 +15601,7 @@ fn checker_check_block_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
         stream_record(owner, key, (*c).loop_depth)
         return ty
     }
-    if e.int_val == 5402 {
+    if e.int_val == ast_stream_body_tag() {
         let prior = STREAM_LIVE
         let depth = STREAM_LIVE_LOOP
         STREAM_LIVE = type_env_lookup_slot(&(*c).env, e.op_name)
@@ -15606,13 +15625,13 @@ fn checker_check_block_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
         (*c).current_return_type = ty_i64()
         (*c).borrows.return_start = (*c).borrows.count
         (*c).loop_depth = 0
-    let prior_stream = STREAM_LIVE
-    let prior_floor = STREAM_FLOOR
-    STREAM_FLOOR = STREAM_CLOSED_N
-    STREAM_LIVE = -1
+        let prior_stream = STREAM_LIVE
+        let prior_floor = STREAM_FLOOR
+        STREAM_FLOOR = STREAM_CLOSED_N
+        STREAM_LIVE = -1
         let result = checker_check_opt_block_inplace(c, e.block)
-    STREAM_LIVE = prior_stream
-    STREAM_FLOOR = prior_floor
+        STREAM_LIVE = prior_stream
+        STREAM_FLOOR = prior_floor
         (*c).open_prefixes = saved_open
         (*c).prefix_loop_base = saved_base
         (*c).loop_depth = outer_loop
@@ -33285,6 +33304,7 @@ fn checker_check_let_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with Mu
     // Evaluate before binding so a shadowing let reads its outer initializer.
     var id_key: (i64, i64) = (0, 0)
     if STREAM_MODULE_PRESENT { id_key = stream_key(c, s.expr) }
+    if STREAM_CLOSED_N > STREAM_FLOOR { stream_copy_ledger(stream_owner_slot(c, s.expr), (*c).env.count) }
     if origin_enabled(c) {
         let slot = (*c).env.count
         let facts = origin_opt(c, s.expr, 0)
@@ -33444,6 +33464,7 @@ fn checker_check_var_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with Mu
     // ADR-032 A1.3: a `var` can be reassigned through a reference the checker
     // does not follow, so it never carries a proved-zero form.
     bind_ty.knight_form_id = 0
+    if STREAM_CLOSED_N > STREAM_FLOOR { stream_copy_ledger(stream_owner_slot(c, s.expr), (*c).env.count) }
     type_env_bind_mut(&!(*c).env, s.name, bind_ty, true)
     ns_field_clear_var_at_scope(s.name, (*c).env.scope_depth)
     if bind_ty.kind == TypeKind::TyNamed {
@@ -33670,7 +33691,6 @@ fn checker_type_has_ref(c: *mut Checker, ty: TypeEntry, depth: i64) -> bool with
 }
 
 fn checker_check_assign_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
-    if STREAM_CLOSED_N > STREAM_FLOOR || STREAM_LIVE >= 0 { stream_assignment(c, &s) }
     // A plain binding target is a place, not a read that consumes its value.
     // Check the RHS before testing the old obligation: `t = transfer(t)`
     // moves the old value and installs a fresh one in the same binding.
@@ -33700,6 +33720,7 @@ fn checker_check_assign_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with
         0 - 1
     }
     let val_ty = checker_check_opt_expr_inplace(c, s.expr)
+    if STREAM_CLOSED_N > STREAM_FLOOR { stream_assignment(c, &s) }
     CHECK_EXPECTED_MONO_ENUM_IDX = saved_assign_ctx
     if owned_slot >= 0 {
         let refill_code = borrow_refill(&!(*c).borrows, owned_slot)
