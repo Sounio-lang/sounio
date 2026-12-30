@@ -29,6 +29,8 @@ echo "[b5-gate] station test PASS"
 g++ -std=c++23 -O2 -ffp-contract=off -Wall -Wextra -Werror tests/stdlib/fmri/twins/b5_bbr_twin.cpp -o "$TMP_DIR/twin"
 mkdir "$TMP_DIR/fx"; "$TMP_DIR/twin" fixtures "$TMP_DIR/fx"
 cmp "$TMP_DIR/fx/lh.ellipsoid" "$FX/bbr_surface.fs" || fail "surface fixture differs from the generator"
+cmp "$TMP_DIR/fx/lh.ellipsoid_trail" "$FX/bbr_surface_trail.fs" || fail "trailer fixture differs from the generator"
+cmp "$TMP_DIR/fx/lh.ellipsoid_trail_bad" "$FX/bbr_surface_trail_bad.fs" || fail "bad-trailer fixture differs from the generator"
 cmp "$TMP_DIR/fx/bbr_series.f64" "$FX/bbr_series.f64" || fail "series fixture differs from the generator"
 echo "[b5-gate] fixtures are the generator output PASS"
 

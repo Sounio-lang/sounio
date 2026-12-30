@@ -220,6 +220,39 @@ int fixtures(const char* dir) {
     for (auto& fc : m.f) { put_be32(b, fc[0]); put_be32(b, fc[1]); put_be32(b, fc[2]); }
     write_bytes(std::string(dir) + "/lh.ellipsoid", b);
 
+    // The same mesh with a FreeSurfer volume-geometry trailer, the
+    // shape real recon-all surfaces carry (L11/B7): BE i32 20, then
+    // eight "key = values" lines in fixed order.
+    std::vector<unsigned char> bt = b;
+    put_be32(bt, 20);
+    const char* volinfo =
+        "valid = 1\n"
+        "filename = ../mri/nu.mgz\n"
+        "volume = 256 256 256\n"
+        "voxelsize = 1.000000 1.000000 1.000000\n"
+        "xras = -1.000000 0.000000 0.000000\n"
+        "yras = 0.000000 0.000000 -1.000000\n"
+        "zras = 0.000000 1.000000 0.000000\n"
+        "cras = -0.223401 22.056201 9.723800\n";
+    bt.insert(bt.end(), volinfo, volinfo + std::strlen(volinfo));
+    write_bytes(std::string(dir) + "/lh.ellipsoid_trail", bt);
+
+    // Malformed trailer: the last key is misspelled; the parser must
+    // refuse it as a format error (a recognized head, bad lines).
+    std::vector<unsigned char> bb = b;
+    put_be32(bb, 20);
+    const char* volbad =
+        "valid = 1\n"
+        "filename = ../mri/nu.mgz\n"
+        "volume = 256 256 256\n"
+        "voxelsize = 1.000000 1.000000 1.000000\n"
+        "xras = -1.000000 0.000000 0.000000\n"
+        "yras = 0.000000 0.000000 -1.000000\n"
+        "zras = 0.000000 1.000000 0.000000\n"
+        "crasx = -0.223401 22.056201 9.723800\n";
+    bb.insert(bb.end(), volbad, volbad + std::strlen(volbad));
+    write_bytes(std::string(dir) + "/lh.ellipsoid_trail_bad", bb);
+
     auto r = rot_of(kTruth);
     std::vector<double> out = {(double)kN, (double)kN, (double)kN, kD, kD, kD};
     out.insert(out.end(), kTruth.begin(), kTruth.end());
