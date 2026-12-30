@@ -1,0 +1,50 @@
+//@ run-pass
+//@ requires: madaros
+//@ expect-stdout-contains: SOIR_FFI_OK
+use ir::ir::*
+use ir::serialize::*
+use parser::ast::{make_name, name_eq_lit}
+use linker::ffi_library::*
+
+fn main() -> i32 with IO, Mut, Panic, Div, Alloc {
+    ffi_reset_declared_libraries()
+    var m = ir_empty_module()
+    var f = ir_empty_function()
+    f.name = make_name("cbrt")
+    f.returns_float = 1
+    let lib = ffi_library_register(make_name("libm.so.6"))
+    f.ffi_binding = ffi_binding_register(f.name, lib, 31, 3)
+    if f.ffi_binding != 1 { return 1 }
+    ir_module_fn_set(&! m, 0, f)
+    m.fn_count = 1
+    var buf: [i8; 131072] = [0; 131072]
+    var len: i64 = 0
+    serialize_ir_module_ref(&m, &! buf, &! len)
+    if len < 61 || buf[5] != 15 { return 2 }
+
+    // Occupy the old ID, forcing the reader to rebuild from the wire.
+    ffi_reset_declared_libraries()
+    let other = ffi_library_register(make_name("libother.so"))
+    if ffi_binding_register(make_name("other"), other, 5, 0) != 1 { return 3 }
+    let before = ffi_import_checkpoint()
+    let short = deserialize_ir_module_ref(&buf, len - 1)
+    if short.fn_count != 0 || ffi_import_checkpoint() != before { return 4 }
+    let extra = deserialize_ir_module_ref(&buf, len + 1)
+    if extra.fn_count != 0 || ffi_import_checkpoint() != before { return 5 }
+    buf[(len - 1) as usize] = 47 as i8
+    let path = deserialize_ir_module_ref(&buf, len)
+    if path.fn_count != 0 || ffi_import_checkpoint() != before { return 6 }
+    buf[(len - 1) as usize] = 54 as i8
+    let restored = deserialize_ir_module_ref(&buf, len)
+    if restored.fn_count != 1 { return 7 }
+    let g = ir_fn_get(&restored, 0)
+    if g.ffi_binding != 2 || g.returns_float != 1 { return 8 }
+    if ffi_binding_signature(g.ffi_binding) != 31 || ffi_binding_abi(g.ffi_binding) != 3 { return 9 }
+    if !name_eq_lit(ffi_library_soname(ffi_binding_library(g.ffi_binding)), "libm.so.6") { return 10 }
+    if !name_eq_lit(ffi_binding_name(g.ffi_binding), "cbrt") { return 11 }
+    buf[(len - 1) as usize] = 55 as i8
+    let conflict = deserialize_ir_module_ref(&buf, len)
+    if conflict.fn_count != 0 || ffi_binding_find(make_name("cbrt")) != 2 { return 12 }
+    println("SOIR_FFI_OK")
+    0
+}

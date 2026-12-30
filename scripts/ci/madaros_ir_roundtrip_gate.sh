@@ -15,9 +15,8 @@
 #      arguments, integer lets, an extern call -- carried by v6, not by the old
 #      v2 writer): rc 0, "ir-roundtrip: OK"; and --ir-dump rc 0.
 #   2. tests/fixtures/soir/globals_extern_call.sio (BSS global + extern f64
-#      call) and tests/fixtures/soir/int_calls_roundtrip.sio (named return
-#      types): nonzero rc, "SOIR v6 cannot represent <reason>", no "OK" -- for
-#      both modes.
+#      call) must still be refused. Named integer returns in int_calls_roundtrip.sio
+#      now carry the optional result-name slot and must round-trip.
 #   3. Mutation: SOUNIO_SABOTAGE_IR_ROUNDTRIP=1 flips one bit of the image that
 #      is decoded (the first function name's first byte); --ir-roundtrip must
 #      report that the decoded module re-encodes differently and fail, so the
@@ -76,7 +75,8 @@ echo "$TAG: PASS mutation: flipped name byte caught (rc=$rc): $(grep -m1 're-enc
 
 expect_refused --ir-roundtrip tests/fixtures/soir/globals_extern_call.sio
 expect_refused --ir-dump tests/fixtures/soir/globals_extern_call.sio
-expect_refused --ir-roundtrip tests/fixtures/soir/int_calls_roundtrip.sio
+expect_ok --ir-roundtrip tests/fixtures/soir/int_calls_roundtrip.sio
+expect_ok --ir-dump tests/fixtures/soir/int_calls_roundtrip.sio
 # The wide-integer call ABI (IrFunction wide_param_limbs / wide_return_bits) is
 # not in SOIR v6. The refusal must NAME it: these functions also carry other
 # fields the preflight refuses (a named return type), or trip the writer's

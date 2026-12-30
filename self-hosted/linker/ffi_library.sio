@@ -2,6 +2,11 @@ module linker::ffi_library
 
 use parser::ast::{Name, empty_name, name_eq, name_eq_lit, make_name}
 
+// The loader choice belongs to the target, not the per-parse registry.
+var FFI_MUSL: bool = false
+pub fn ffi_use_musl() with Mut { FFI_MUSL = true }
+pub fn ffi_linux_musl() -> bool { FFI_MUSL }
+
 // The built-in Linux FFI library IDs are contiguous from 1.
 // An empty result denotes an unregistered ID.
 pub fn ffi_library_soname(lib_id: i64) -> Name with Mut, Panic, Div {
@@ -10,6 +15,7 @@ pub fn ffi_library_soname(lib_id: i64) -> Name with Mut, Panic, Div {
     if lib_id == 3 { return make_name("libkl14d_a.so") }
     if lib_id == 4 { return make_name("libkl14d_b.so") }
     if lib_id == 5 { return make_name("libzstd.so.1") }
+    if lib_id == 6 && ffi_linux_musl() { return make_name("libc.so") }
     if lib_id == 6 { return make_name("libdl.so.2") }
     if lib_id == 7 { return make_name("libkl14d_align.so") }
     if lib_id == 8 { return make_name("libm.so.6") }
@@ -138,4 +144,36 @@ pub fn ffi_binding_find(symbol: Name) -> i64 with Mut, Panic, Div {
         id = id + 1
     }
     0
+}
+
+// A failed module import must not leave its partial declarations visible.
+// The registry only appends, so restoring both cursors discards new entries.
+pub fn ffi_import_checkpoint() -> i64 {
+    FFI_NEXT_LIBRARY * 128 + FFI_NEXT_BINDING
+}
+
+pub fn ffi_import_rollback(mark: i64) with Mut, Div {
+    FFI_NEXT_LIBRARY = mark / 128
+    FFI_NEXT_BINDING = mark % 128
+}
+
+pub fn ffi_binding_signature(id: i64) -> i64 with Panic {
+    if id <= 0 || id >= FFI_NEXT_BINDING { return 0 }
+    FFI_BINDING_SIGNATURE[id as usize]
+}
+
+// Invert items_ffi_register_fn's base-four encoding. Never trust a serialized
+// adapter index: the parameter kinds and return kind determine it.
+pub fn ffi_signature_abi(signature: i64) -> i64 with Div {
+    var code = signature
+    var args: i64 = 0
+    var floats: i64 = 0
+    while code >= 8 {
+        if code % 4 == 0 || args >= 6 { return 0 - 1 }
+        if code % 4 == 3 { floats = floats + 1 }
+        args = args + 1
+        code = code / 4
+    }
+    if code < 4 || floats > 2 || (floats > 0 && floats != args) { return 0 - 1 }
+    floats * 2 + (if code == 7 { 1 } else { 0 })
 }
