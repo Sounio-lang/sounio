@@ -240,8 +240,7 @@ cat >"$WORK/escape.sio" <<'SIO'
 pub fn escape(x: i64) -> Box<i64> with Alloc, Mut { Box::new(x) }
 SIO
 cat >"$WORK/deferred.sio" <<'SIO'
-fn seed() -> i64 { 42 }
-var counter: i64 = seed()
+var counter: i64 = (4.5 > 2.0) as i64
 pub fn initial() -> i64 with Mut { counter }
 SIO
 cat >"$WORK/checked.sio" <<'SIO'
@@ -253,7 +252,7 @@ for kind in aggregate escape deferred checked; do
   if [[ $kind == deferred ]]; then reason="error: hosted ELF cannot run deferred global initializers"; fi
   if [[ $kind == checked ]]; then
     target=(--target aarch64-linux)
-    reason="error: hosted AArch64 cannot represent"
+    reason="error: hosted AArch64 cannot represent checked i32 arithmetic"
   fi
   if [[ $kind == escape ]]; then reason="error: unsupported hosted ELF export signature"; fi
   for ext in obj so; do
