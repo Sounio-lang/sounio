@@ -1742,7 +1742,12 @@ fn hlir_gpu_tag_to_type(tag: i64) -> GpuType {
 // Register file a store must move through. A pointer and a u64 are the same register,
 // so they compare equal; anything else must match exactly or be converted first.
 fn hlir_gpu_store_class(t: GpuType) -> GpuType {
-    if t == GpuType::GpuPtr { GpuType::GpuU64 } else { t }
+    // Signed and unsigned of the same width are the same register, so a move between
+    // them is bit-identical and needs no conversion; only a width or kind change does.
+    if t == GpuType::GpuPtr { GpuType::GpuU64 }
+    else if t == GpuType::GpuI64 { GpuType::GpuU64 }
+    else if t == GpuType::GpuI32 { GpuType::GpuU32 }
+    else { t }
 }
 
 // Convert `reg` from `from_ty` into `to_ty` through a scratch register and return the
@@ -2213,6 +2218,12 @@ fn hlir_instr_to_gpu_ops(kernel: GpuKernelIr, instr: HlirInstr) -> GpuKernelIr w
     if op_kind == HLIR_OP_BINARY {
         if instr.bin_op == HLIR_BIN_SREM || instr.bin_op == HLIR_BIN_UREM {
             let rem_ty = hlir_type_kind_to_gpu(instr.ty.kind)
+            // Both operands are read in the remainder's class; an i32 operand read an
+            // unwritten %rd here.
+            let lc = hlir_gpu_coerce_reg(k, instr.lhs, hlir_type_kind_to_gpu(instr.cast_source.kind), rem_ty)
+            k = lc.0
+            let rc = hlir_gpu_coerce_reg(k, instr.rhs, hlir_type_kind_to_gpu(instr.cast_target.kind), rem_ty)
+            k = rc.0
             let q_reg = HLIR_GPU_TEMP_REG
             let p_reg = HLIR_GPU_TEMP_REG + 1
             HLIR_GPU_TEMP_REG = HLIR_GPU_TEMP_REG + 2
@@ -2220,8 +2231,8 @@ fn hlir_instr_to_gpu_ops(kernel: GpuKernelIr, instr: HlirInstr) -> GpuKernelIr w
             var qop = gpu_op_new()
             qop.opcode = GpuOpcode::GpuDiv
             qop.dst_reg = q_reg
-            qop.lhs_reg = instr.lhs
-            qop.rhs_reg = instr.rhs
+            qop.lhs_reg = lc.1
+            qop.rhs_reg = rc.1
             qop.ty = rem_ty
             k = gpu_kernel_append_op(k, qop)
 
@@ -2229,14 +2240,14 @@ fn hlir_instr_to_gpu_ops(kernel: GpuKernelIr, instr: HlirInstr) -> GpuKernelIr w
             mop.opcode = GpuOpcode::GpuMul
             mop.dst_reg = p_reg
             mop.lhs_reg = q_reg
-            mop.rhs_reg = instr.rhs
+            mop.rhs_reg = rc.1
             mop.ty = rem_ty
             k = gpu_kernel_append_op(k, mop)
 
             var sop = gpu_op_new()
             sop.opcode = GpuOpcode::GpuSub
             sop.dst_reg = instr.result
-            sop.lhs_reg = instr.lhs
+            sop.lhs_reg = lc.1
             sop.rhs_reg = p_reg
             sop.ty = rem_ty
             k = gpu_kernel_append_op(k, sop)
@@ -2244,16 +2255,11 @@ fn hlir_instr_to_gpu_ops(kernel: GpuKernelIr, instr: HlirInstr) -> GpuKernelIr w
             let shift_ty = hlir_type_kind_to_gpu(instr.ty.kind)
             var amt_reg = instr.rhs
             if shift_ty == GpuType::GpuI64 || shift_ty == GpuType::GpuU64 || shift_ty == GpuType::GpuB64 {
-                amt_reg = HLIR_GPU_TEMP_REG
-                HLIR_GPU_TEMP_REG = HLIR_GPU_TEMP_REG + 1
-                var cvt = gpu_op_new()
-                cvt.opcode = GpuOpcode::GpuCvt
-                cvt.dst_reg = amt_reg
-                cvt.src_reg = instr.rhs
-                cvt.dst_ty = GpuType::GpuU32
-                cvt.src_ty = GpuType::GpuU64
-                cvt.ty = GpuType::GpuU32
-                k = gpu_kernel_append_op(k, cvt)
+                // The amount is always read as u32; its own class decides the conversion,
+                // not a hardcoded u64 source (an i32 count read an unwritten %rd).
+                let ac = hlir_gpu_coerce_reg(k, instr.rhs, hlir_type_kind_to_gpu(instr.cast_target.kind), GpuType::GpuU32)
+                k = ac.0
+                amt_reg = ac.1
             }
             var op = gpu_op_new()
             op.opcode = hlir_bin_op_to_gpu_opcode(instr.bin_op)
@@ -2365,10 +2371,14 @@ fn hlir_instr_to_gpu_ops(kernel: GpuKernelIr, instr: HlirInstr) -> GpuKernelIr w
         let elem_ty = hlir_type_kind_to_gpu(instr.ty.kind)
         let scale_reg = instr.result + 512
 
+        // The index is scaled as a word; an i32 index must be widened or the multiply
+        // reads an unwritten %rd.
+        let ic = hlir_gpu_coerce_reg(k, instr.index, hlir_type_kind_to_gpu(instr.cast_source.kind), GpuType::GpuU64)
+        k = ic.0
         var scale = gpu_op_new()
         scale.opcode = GpuOpcode::GpuMulImm
         scale.dst_reg = scale_reg
-        scale.lhs_reg = instr.index
+        scale.lhs_reg = ic.1
         scale.rhs_imm = hlir_gpu_type_size_bytes(elem_ty)
         scale.ty = GpuType::GpuU64
         scale.dst_ty = GpuType::GpuU64

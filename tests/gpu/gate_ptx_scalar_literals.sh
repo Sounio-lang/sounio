@@ -169,6 +169,10 @@ lowered handle_plain       'mov\.u64 %rd[0-9]+, 7;' 'GPU codegen refused'
 # names the operation. It still refuses: an effect declaration is a signature with no
 # body, and a kernel has no handler stack to dispatch through.
 refused perform_op         'call `bump`|HLIR_LOWERING_REFUSED'
+# An i32 value used as an index, a remainder operand or a shift count is widened first.
+# Each of these read an unwritten %rd before: the address multiply, the division, and
+# the shift-amount conversion all assumed a 64-bit operand.
+lowered i32_index_rem_shift 'shl\.b64 %rd[0-9]+, %rd[0-9]+, %r[0-9]+;' 'mul\.lo\.u64 %rd[0-9]+, %r[0-9]+,|div\.s64 %rd[0-9]+, %rd[0-9]+, %r[0-9]+'
 # A bool `var` is a predicate slot: literal, load, store and branch all stay in %p.
 lowered var_local_bool     'mov\.pred %p[0-9]+, 1;' 'mov\.pred %p[0-9]+, %rd'
 # `cvt` has no predicate form, so a bool cast goes through selp between 1 and 0.
