@@ -16,12 +16,59 @@ use lexer::span::{SRCMAP_N, SRCMAP_PATH_USED, SRCMAP_LS_USED, SRCMAP_CURRENT, SR
 
 // Invalidate pre-binding manifests that can bypass parsing declared FFI.
 pub let SMDC_VERSION: i64 = 4
-// Generated in a private build tree. Unstamped builds fail closed.
+// Generated in a private build tree. Raw builds require a measured ELF.
 pub let SMDC_PRODUCER: i64 = 0
 pub let SMDC_CHECKER: i64 = 0
 pub let SMDC_LOWER: i64 = 0
 pub let SMDC_TC_DOMAIN: i64 = 0
 pub let SMDC_IR_DOMAIN: i64 = 0
+
+// Stamped builds keep their directed compatibility domains. For an unstamped
+// Linux ELF, derive a private namespace from the actual running executable.
+// Use negative IDs so a raw build cannot match a positive manifest ID.
+// No partial read, missing procfs or zero-sized image may enable cache hits.
+var SMDC_RAW_PRODUCER: i64 = 0
+var SMDC_RAW_DOMAIN: i64 = 0
+
+fn smdc_identity(stamp: i64) -> i64 {
+    if SMDC_PRODUCER != 0 { return stamp }
+    SMDC_RAW_DOMAIN
+}
+
+fn smdc_producer_id() -> i64 {
+    if SMDC_PRODUCER != 0 { return SMDC_PRODUCER }
+    SMDC_RAW_PRODUCER
+}
+
+// Called before opening any entries, when the stream buffer is still idle.
+pub fn smdc_init_running_elf() with IO, Mut, Panic, Div {
+    if SMDC_PRODUCER != 0 || SMDC_RAW_PRODUCER != 0 { return }
+    let exe = "/proc/self/exe"
+    let fd = syscall6(2, exe, 0, 0, 0, 0, 0)
+    if fd < 0 { return }
+    let size = syscall6(8, fd, 0, 2, 0, 0, 0)
+    if size <= 0 || syscall6(8, fd, 0, 0, 0, 0, 0) != 0 {
+        let _bad = syscall6(3, fd, 0, 0, 0, 0, 0)
+        return
+    }
+    var h = smdc_hash_init()
+    var total: i64 = 0
+    while total < size {
+        let got = syscall6(0, fd, &! SMDC_BUF, SMDC_CHUNK_SIZE, 0, 0, 0)
+        if got <= 0 || got > SMDC_CHUNK_SIZE { break }
+        var i: i64 = 0
+        while i < got {
+            let b = SMDC_BUF[i as usize] as i64
+            smdc_hash_byte(&! h, b)
+            i = i + 1
+        }
+        total = total + got
+    }
+    let _closed = syscall6(3, fd, 0, 0, 0, 0, 0)
+    if total != size { return }
+    SMDC_RAW_PRODUCER = (0 - 1) - (h.lo & 4611686018427387903)
+    SMDC_RAW_DOMAIN = (0 - 1) - (h.hi & 4611686018427387903)
+}
 
 fn smdc_accept_stage(kind: i64, writer: i64, reader: i64) -> bool {
     if writer == reader { return true }
@@ -36,13 +83,13 @@ pub let SMDC_MODE_CLEAN_FRONTEND: i64 = 5
 pub let SMDC_HEADER_BYTES: i64 = 80
 
 fn smdc_admission(mode: i64) -> i64 {
-    if mode == SMDC_MODE_TYPECHECK_CLEAN || mode == SMDC_MODE_CLEAN_FRONTEND { return SMDC_CHECKER }
+    if mode == SMDC_MODE_TYPECHECK_CLEAN || mode == SMDC_MODE_CLEAN_FRONTEND { return smdc_identity(SMDC_CHECKER) }
     0
 }
 
 fn smdc_content(mode: i64) -> i64 {
     if mode == SMDC_MODE_TYPECHECK_CLEAN { return 0 }
-    SMDC_LOWER
+    smdc_identity(SMDC_LOWER)
 }
 pub let SMDC_CHUNK_SIZE: i64 = 262144
 pub let SMDC_MAX_SIZE: i64 = 67108864
@@ -889,7 +936,7 @@ pub fn smdc_set_host_linux_x86(v: bool) with Mut {
 pub fn smdc_prepare_signature_begin(loaded: i64, into_acc: bool) with IO, Mut, Panic, Div {
     var all_h = smdc_hash_init()
     smdc_hash_i64(&! all_h, SMDC_VERSION)
-    smdc_hash_i64(&! all_h, SMDC_IR_DOMAIN)
+    smdc_hash_i64(&! all_h, smdc_identity(SMDC_IR_DOMAIN))
     smdc_hash_i64(&! all_h, SMDC_TARGET_ARCH)
     smdc_hash_i64(&! all_h, SMDC_TARGET_OS)
     smdc_hash_bool(&! all_h, into_acc)
@@ -1492,6 +1539,10 @@ fn smdc_finalize_and_write(
     mode: i64,
     linux_x86: bool
 ) -> bool with IO, Mut, Panic, Div {
+    if smdc_producer_id() == 0 {
+        smdc_stream_abort_close()
+        return false
+    }
     if SMDC_ERR != 0 {
         if SMDC_LAST_FAIL_REASON == 0 { SMDC_LAST_FAIL_REASON = 8 }
         smdc_stream_abort_close()
@@ -1534,7 +1585,7 @@ fn smdc_finalize_and_write(
     smdc_w_hdr_i64_at(24, key.hi)
     smdc_w_hdr_i64_at(32, payload_len)
     smdc_w_hdr_i64_at(40, fnv)
-    smdc_w_hdr_i64_at(48, SMDC_PRODUCER)
+    smdc_w_hdr_i64_at(48, smdc_producer_id())
     smdc_w_hdr_i64_at(56, smdc_admission(mode))
     smdc_w_hdr_i64_at(64, smdc_content(mode))
     smdc_w_hdr_i64_at(72, 100 + mode)
@@ -1619,7 +1670,8 @@ fn smdc_verify_header_and_load(
     let admission = smdc_r_i64(raw, &! pos, sz)
     let content_id = smdc_r_i64(raw, &! pos, sz)
     let contract_id = smdc_r_i64(raw, &! pos, sz)
-    if SMDC_PRODUCER == 0 || producer == 0 || contract_id != 100 + want_mode { return (false, "") }
+    if smdc_producer_id() == 0 || producer == 0 || contract_id != 100 + want_mode { return (false, "") }
+    if SMDC_PRODUCER == 0 && producer != smdc_producer_id() { return (false, "") }
     if !smdc_accept_stage(4, admission, smdc_admission(want_mode)) || !smdc_accept_stage(1, content_id, smdc_content(want_mode)) { return (false, "") }
     if SMDC_ERR != 0 { return (false, "") }
     if ver != SMDC_VERSION || mode != want_mode || flags != 0 {
@@ -2916,7 +2968,7 @@ pub fn smdc_compute_tc_all_sig(
     smdc_hash_i64(&! h, SMDC_VERSION)
     smdc_hash_i64(&! h, SMDC_MODE_TYPECHECK_CLEAN)
     SMDC_TC_COUNT = 0
-    smdc_hash_i64(&! h, SMDC_TC_DOMAIN)
+    smdc_hash_i64(&! h, smdc_identity(SMDC_TC_DOMAIN))
     smdc_hash_i64(&! h, 2026121002)
     smdc_hash_i64(&! h, check_env_flags)
     smdc_hash_i64(&! h, count)
@@ -3038,8 +3090,8 @@ pub fn smdc_fe_index_key(
     var h = smdc_hash_init()
     smdc_hash_i64(&! h, SMDC_VERSION)
     smdc_hash_i64(&! h, SMDC_MODE_CLEAN_FRONTEND)
-    smdc_hash_i64(&! h, SMDC_TC_DOMAIN)
-    smdc_hash_i64(&! h, SMDC_IR_DOMAIN)
+    smdc_hash_i64(&! h, smdc_identity(SMDC_TC_DOMAIN))
+    smdc_hash_i64(&! h, smdc_identity(SMDC_IR_DOMAIN))
     smdc_hash_string(&! h, read_env("SOUNIO_EFFECT_INFER"))
     smdc_hash_string(&! h, read_env("SOUNIO_NS_SABOTAGE"))
     smdc_hash_string(&! h, read_env("SOUNIO_NS_SABOTAGE_CALL_PROJ"))
