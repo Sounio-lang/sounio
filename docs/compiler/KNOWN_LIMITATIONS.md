@@ -788,6 +788,12 @@ it fixes anything. Line numbers are as measured at `3868c1805`.
   `var_local_f64`, `var_local_f32`, `var_local_i32`, `var_local_compound_i32`,
   `var_local_compound_f64` and `var_local_inferred` goldens, with the `var_local`
   i64 golden unchanged. Each fails on the compiler before the fix.
+- **`acc *= 2.0` on an `f32` local — CLOSED (2026-12-29).** The checker refused
+  it (`expected f32, found f64`) because the literal defaults to `f64`. A bare
+  float literal on the right of a compound assignment now takes the target's
+  width, which is the same contextual rule the binary expression path already
+  applies to literals; a non-literal `f64` operand is still a mismatch. Pin:
+  `var_local_compound_f32` in `tests/gpu/gate_ptx_scalar_literals.sh`.
 - **`bool` `var` — CLOSED (2026-12-29).** A predicate slot: the literal
   materialises with `mov.pred %pN, 1|0`, the slot moves with `mov.pred`, and a
   bool cast goes through `selp` between materialised 1 and 0 because `cvt` has

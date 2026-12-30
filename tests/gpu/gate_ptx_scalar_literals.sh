@@ -139,6 +139,9 @@ lowered var_local_i32      'cvt\.s32\.s64 %r[0-9]+, %rd[0-9]+;' 'st\.global\.s64
 # An operand of another class is converted to the operation's class before the opcode
 # reads it: the i32 local is widened for the i64 add, never read out of the unwritten %rd.
 lowered var_local_compound_i32 'cvt\.s64\.s32 %rd[0-9]+, %r[0-9]+;' 'st\.global\.s64'
+# A compound update on an f32 local: the literal takes the target's width at the
+# checker, so the update is accepted and the value comes back as f32 for the store.
+lowered var_local_compound_f32 'cvt\.rn\.f32\.f64 %f[0-9]+, %fd[0-9]+;' 'st\.global\.f64'
 # A compound update on an f64 local stays in %fd end to end.
 lowered var_local_compound_f64 'mul\.rn\.f64 %fd[0-9]+, %fd[0-9]+, %fd[0-9]+;' 'mul\.rn\.f64 %fd[0-9]+, %rd'
 # An omitted annotation takes the initializer's type: 0.5 must not truncate to an
