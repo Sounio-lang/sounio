@@ -73,6 +73,8 @@ struct FusionAxis {
 }
 
 pub struct Fused {
+    // Affine loadings used only for a subsequent weight solve.
+    contrast: CorrelatedValue,
     add_err: [f64; 4], add_move: [f64; 4],
     pub solver: RoundingNumber, pub input: RoundingNumber,
     pub chi_square: f64, pub dof: i64,
@@ -99,7 +101,7 @@ pub fn fusion_observation(id: i64, cv: CorrelatedValue) -> Fused {
     let zero = RoundingNumber { value: 0.0, is_bound: true }
     let input = RoundingNumber { value: 1.1102230246251565e-16 * fusion_abs(cv.value) + 1.0e-300, is_bound: true }
     let axis = FusionAxis { add_err: [0.0; 4], add_move: [0.0; 4], solver: zero, input: input, weight_err: [0.0; 4], weight_move: [0.0; 4], cv: cv, membership: 0, w0: 0.0, w1: 0.0, w2: 0.0, w3: 0.0 }
-    Fused { add_err: [0.0; 4], add_move: [0.0; 4], solver: zero, input: input, weight_err: [0.0; 4], weight_move: [0.0; 4], chi_square: 0.0, dof: 0,
+    Fused { contrast: correlated_independent(0.0,0.0,1.0), add_err: [0.0; 4], add_move: [0.0; 4], solver: zero, input: input, weight_err: [0.0; 4], weight_move: [0.0; 4], chi_square: 0.0, dof: 0,
         cv: cv, count: 1, axes: 0, axis0: axis, axis1: axis, axis2: axis, axis3: axis, ob0: ob, ob1: ob, ob2: ob, ob3: ob,
         corrections: 0, first: record, second: record,
         status: 0, offending_a: 0, offending_b: 0 }
@@ -1287,6 +1289,27 @@ fn checked_pair(out: Fused, x: Fused, y: Fused, w: f64) -> Fused with Mut, Div, 
     check_rounding(r,axes,1,[0; 4],[1; 4],coeff,inverse,den > 0.0)
 }
 
+
+// The next solve needs the affine contrast coordinates before the
+// observation weights were rounded separately. Reattach any later named
+// additions by ID. Never use this representation to report uncertainty.
+fn fitting_operand(x: Fused) -> Fused with Mut, Div, Panic {
+    if x.contrast.source_count == 0 { return x }
+    var cv = x.contrast
+    cv.value = x.cv.value
+    var i = 0
+    while i < x.cv.source_count {
+        let id = get_source_id(x.cv,i)
+        if id >= FUSION_ERROR_BASE && id <= FUSION_SOLVER_ID {
+            let source = correlated_fusion_axis(id,correlated_confidence(x.cv))
+            cv = combine_correlated(cv,source,1.0,source_amplitude(x.cv,id),cv.value)
+        }
+        i = i + 1
+    }
+    var fit = x
+    fit.cv = correlated_set_residual(cv,correlated_residual_variance(x.cv))
+    fit
+}
 pub fn fuse_seq(x: Fused, y: Fused) -> Fused with Mut, Div, Panic {
     let left = valid_operand(x)
     let right = valid_operand(y)
@@ -1298,7 +1321,9 @@ pub fn fuse_seq(x: Fused, y: Fused) -> Fused with Mut, Div, Panic {
     ordered_seq(x, y, false)
 }
 
-fn ordered_seq(x: Fused, y: Fused, swapped: bool) -> Fused with Mut, Div, Panic {
+fn ordered_seq(left: Fused, right: Fused, swapped: bool) -> Fused with Mut, Div, Panic {
+    let x = fitting_operand(left)
+    let y = fitting_operand(right)
     let common = if swapped { partial_common(y, x) } else { partial_common(x, y) }
     if common.count > 0 && common.count < x.count && common.count < y.count {
         return refusal(x, 2, common.id0, if common.count == 2 { common.id1 } else { common.id0 })
@@ -1327,7 +1352,7 @@ fn ordered_seq(x: Fused, y: Fused, swapped: bool) -> Fused with Mut, Div, Panic 
             low = (minus_term(num, times_term(den, scalar_term(w)))).hi / den.hi
         } else { w = difference_weight(x, y, union, sqrt(scale)) }
     } else { w = v / d }
-    checked_pair(fused_pair(x, y, w, 1.0 - w, low, swapped),x,y,w)
+    checked_pair(fused_pair(left, right, w, 1.0 - w, low, swapped),x,y,w)
 }
 
 // Name both readings if they share a source. Testing aggregate covariance misses
@@ -1993,7 +2018,6 @@ fn correct_overlap(automatic: bool, node: i64, x: Fused, y: Fused, common: Fused
     }
     let checked = independent_pedigree(union)
     if checked.status != 0 { return checked }
-    // The global solver floor lives on summaries, outside the leaf records.
     // A shared tagged error cannot be subtracted through a separator
     // that lacks it. Only the ID and net loading survive aggregation.
     i = 0
@@ -2006,7 +2030,7 @@ fn correct_overlap(automatic: bool, node: i64, x: Fused, y: Fused, common: Fused
         }
         i = i + 1
     }
-    // Its presence on both sides cannot certify independent private parts.
+    // The global solver floor cannot be attributed to common readings.
     if source_amplitude(x.cv,FUSION_SOLVER_ID) != 0.0 && source_amplitude(y.cv,FUSION_SOLVER_ID) != 0.0 {
         return refusal(union, 3, x.ob0.id, y.ob0.id)
     }
@@ -2118,7 +2142,7 @@ pub fn fuse_joint(n: i64, a: Fused, b: Fused, c: Fused, d: Fused) -> Fused with 
     while i < n {
         let parent = operand_at(a, b, c, d, i)
         if parent.axes == 0 {
-            union = store_axis(union, pack_axis(union, parent), parent.ob0.id)
+            union = store_axis(union, pack_axis(union, fitting_operand(parent)), parent.ob0.id)
         } else {
             var j = 0
             while j < parent.axes {
@@ -2473,6 +2497,35 @@ pub fn fuse_joint(n: i64, a: Fused, b: Fused, c: Fused, d: Fused) -> Fused with 
     }
     if !(residual_variance >= 0.0 && residual_variance - residual_variance == 0.0) { return refusal(out, 6, out.ob0.id, out.ob0.id) }
     cv = correlated_set_residual(cv, residual_variance)
+    // Keep the solver's affine coordinates separate from the variance
+    // replay. In a later solve, 1 - small rounded to one can lose a
+    // contrast even though the original edge coefficient was accurate.
+    // Use the signed replay throughout if a coordinate has lost sign,
+    // support or more than half its significand to cancellation.
+    var fit = base
+    var usable = true
+    k = 0
+    while k < sources && usable {
+        let id = ids[k]
+        if id < FUSION_ERROR_BASE || id > FUSION_SOLVER_ID {
+            var value = source_amplitude(reference.cv,id)
+            i = 0
+            while i < edges {
+                let child = joint_axis_at(union,children[i])
+                let parent = joint_axis_at(union,parents[i])
+                value = value + edge_coeff[i]*source_contrast_amplitude(child.cv,parent.cv,id)
+                i = i + 1
+            }
+            let direct = source_amplitude(cv,id)
+            if !(fusion_abs(value-direct) <= 1.4901161193847656e-8*fusion_abs(direct)) {
+                usable = false
+            } else if value != 0.0 {
+                fit = combine_correlated(fit,correlated_fusion_axis(id,confidence),1.0,value,mean)
+            }
+        }
+        k = k + 1
+    }
+    if usable && fit.source_count == cv.source_count { out.contrast = fit }
     let result = set_fused_value(out, cv, false)
     if result.status != 0 { return result }
     // R' z = P' delta on the resolved subspace. Its squared norm is
