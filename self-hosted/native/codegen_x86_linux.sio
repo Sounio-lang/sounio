@@ -27453,7 +27453,8 @@ fn hosted_entry(c: &! NativeCompiler, f: &IrFunction, fi: i64) -> bool with Mut,
     rgn_emit_mov(c, 12, 4)
     let n = (*f).param_count
     let spills = if n > 6 { n - 6 } else { 0 }
-    if spills % 2 != 0 { nc_emit_sub_rsp_imm32(c, 8) }
+    // One padding word. The frame probe helper assumes an established rbp.
+    if spills % 2 != 0 { nc_emit_push_rax(c) }
     var i: i64 = 0
     var ints: i64 = 0
     var floats: i64 = 0
@@ -27907,13 +27908,14 @@ pub(crate) fn compile_to_shared(module: &IrModule) -> Elf64Binary with IO, Mut, 
 
 // Linux AAPCS64 leaf and local-call libraries. No startup trampoline, fixed
 // image addresses, imports or implicit allocation registers in this profile.
-pub(crate) fn compile_a64_hosted(module: &IrModule, shared: bool) -> Elf64Binary with Mut, Panic, Div, Alloc {
+pub(crate) fn compile_a64_hosted(module: &IrModule, shared: bool) -> Elf64Binary with IO, Mut, Panic, Div, Alloc {
     if (*module).bss_total_size != 0 || (*module).export_count > 64 ||
-       (*module).fn_count <= 0 || (*module).fn_count > IR_MAX_FUNCS { return elf_binary_new() }
+       (*module).fn_count <= 0 || (*module).fn_count > IR_MAX_FUNCS { println("error: hosted AArch64 cannot represent module layout"); return elf_binary_new() }
     ELF_STRTAB_OVERFLOW = 0
     nc_gpu_launch_reset()
     nc_gpu_launch_bind_module_fns(module)
-    if NC_GPU_LAUNCH_MAP_N != 0 { return elf_binary_new() }
+    if NC_GPU_LAUNCH_MAP_N != 0 { println("error: hosted AArch64 cannot represent GPU launch"); return elf_binary_new() }
+    var nc = compiler_new()
     var c = a64_preview_compiler_new()
     c.fn_count = (*module).fn_count
     var symbols = symbol_data_new()
@@ -27921,7 +27923,7 @@ pub(crate) fn compile_a64_hosted(module: &IrModule, shared: bool) -> Elf64Binary
     var i: i64 = 0
     while i < c.fn_count {
         let f = ir_fn_get(module, i)
-        if !hosted_scalar_signature(&f) || f.instr_count <= 0 || f.param_count > 8 { return elf_binary_new() }
+        if !hosted_scalar_signature(&f) || f.instr_count <= 0 || f.param_count > 8 { println("error: hosted AArch64 cannot represent function signature"); return elf_binary_new() }
         var j: i64 = 0
         while j < f.instr_count {
             let ins = ir_arena_load(ir_region_slot_r(f.region, j))
@@ -27931,23 +27933,23 @@ pub(crate) fn compile_a64_hosted(module: &IrModule, shared: bool) -> Elf64Binary
                 op == IrOpcode::IrCopy || op == IrOpcode::IrBinOp || op == IrOpcode::IrUnaryOp ||
                 op == IrOpcode::IrJump || op == IrOpcode::IrLabel || op == IrOpcode::IrBranchTrue ||
                 op == IrOpcode::IrBranchFalse || op == IrOpcode::IrCall || op == IrOpcode::IrReturn) {
-                return elf_binary_new()
+                println("error: hosted AArch64 cannot represent instruction"); return elf_binary_new()
             }
             j = j + 1
         }
         symbols = symbol_data_add_name(symbols, i, f.name.buf, f.name.len)
         let pair = a64_preview_compile_ir_function(c, f, i)
-        if str_len(pair.1) > 0 { return elf_binary_new() }
+        if str_len(pair.1) > 0 { println("error: hosted AArch64 cannot represent backend" + pair.1); return elf_binary_new() }
         c = pair.0
         NC_FN_OFFSETS[i as usize] = A64L_FN_OFFSETS[i as usize]
         i = i + 1
     }
     if A64L_EXTERN_RELOC_COUNT != 0 || A64L_RODATA_LEN != 0 || c.data_patch_count != 0 ||
-       ELF_STRTAB_OVERFLOW != 0 { return elf_binary_new() }
+       ELF_STRTAB_OVERFLOW != 0 { println("error: hosted AArch64 cannot represent relocation"); return elf_binary_new() }
     i = 0
     while i < c.call_patch_count {
         let idx = A64L_CALL_PATCH_TARGETS[i as usize]
-        if idx < 0 || idx >= c.fn_count { return elf_binary_new() }
+        if idx < 0 || idx >= c.fn_count { println("error: hosted AArch64 cannot represent call target"); return elf_binary_new() }
         i = i + 1
     }
     c = a64_preview_patch_calls(c)
@@ -27962,7 +27964,7 @@ pub(crate) fn compile_a64_hosted(module: &IrModule, shared: bool) -> Elf64Binary
             e = e + 1
         }
         if visible {
-            if NC_HOST_COUNT >= 65 { return elf_binary_new() }
+            if NC_HOST_COUNT >= 65 { println("error: hosted AArch64 cannot represent export count"); return elf_binary_new() }
             NC_HOST_INDEX[NC_HOST_COUNT as usize] = i
             NC_HOST_ENTRY[NC_HOST_COUNT as usize] = c.code.len
             NC_HOST_COUNT = NC_HOST_COUNT + 1
@@ -27983,7 +27985,7 @@ pub(crate) fn compile_a64_hosted(module: &IrModule, shared: bool) -> Elf64Binary
                 }
             }
             let disp = A64L_FN_OFFSETS[i as usize] - c.code.len
-            if disp < -134217728 || disp >= 134217728 { return elf_binary_new() }
+            if disp < -134217728 || disp >= 134217728 { println("error: hosted AArch64 cannot represent branch displacement"); return elf_binary_new() }
             c.code = a64_emit_bl(c.code, disp)
             if f.returns_float == 1 { c.code = a64_emit_fmov_x_to_d(c.code, 0, 0) }
             c.code = a64_emit_ldp_post(c.code, A64_FP, A64_LR, A64_SP, 16)
@@ -27991,10 +27993,9 @@ pub(crate) fn compile_a64_hosted(module: &IrModule, shared: bool) -> Elf64Binary
         }
         i = i + 1
     }
-    if NC_HOST_COUNT == 0 || c.code.len >= nc_code_capacity_bytes() { return elf_binary_new() }
+    if NC_HOST_COUNT == 0 || c.code.len >= nc_code_capacity_bytes() { println("error: hosted AArch64 cannot represent text or export table"); return elf_binary_new() }
     // All branch displacements are local. Reuse only the ELF layout and
     // symbol writers, with empty relocation tables and the AArch64 machine ID.
-    var nc = compiler_new()
     nc.fn_count = c.fn_count
     nc.code = c.code
     var image = elf_binary_new()
