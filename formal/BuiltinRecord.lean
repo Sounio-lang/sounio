@@ -50,6 +50,23 @@ theorem negativeZero : decode 1 0 = none := by decide
 #print axioms SignedRecord.exact
 #print axioms SignedRecord.roundTrip
 #print axioms SignedRecord.negativeZero
+-- Domain failure (1) precedes premise failure (2). Zero means the
+-- canonical claim is ready for the equality check against the result.
+def precheck (s m : Nat) (premise : Bool) : Nat :=
+  match decode s m with
+  | none => 1
+  | some _ => if premise then 0 else 2
+
+theorem malformed_first (s m : Nat) (premise : Bool) (bad : decode s m = none) :
+    precheck s m premise = 1 := by simp [precheck, bad]
+
+theorem premise_only_if_canonical (s m : Nat) :
+    precheck s m false = 2 ↔ ∃ x : Int, encode x = (s,m) ∧ x.natAbs ≤ maxWord := by
+  simp only [← exact]
+  cases h : decode s m <;> simp [precheck, h]
+
+#print axioms malformed_first
+#print axioms premise_only_if_canonical
 end SignedRecord
 
 namespace BuiltinRecord

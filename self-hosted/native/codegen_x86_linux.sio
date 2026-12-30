@@ -32,6 +32,7 @@ use native::codegen_plan::*
 // and wraps them in the scalar-builtin calling shape. Regenerate with
 // scripts/dev/gen_math_ffi_emitters.py -- do not hand-edit the constants.
 use native::math_ffi_emitters::{emit_builtin_ffi_pow, emit_builtin_ffi_tgamma}
+use native::math_trans::{name_is_ln, name_is_tan, name_is_atan, name_is_tanh, name_is_asin, name_is_acos, name_is_atan2, emit_builtin_mt_tan, emit_builtin_mt_atan, emit_builtin_mt_tanh, emit_builtin_mt_asin, emit_builtin_mt_acos, emit_builtin_mt_atan2}
 // Sprint 40: IR-level dual-path transformation for Instrumented strategy
 use ir::opt_strategy::{ir_opt_apply_strategy}
 // io::trace is a lightweight extraction of io::file_write's trace helpers.
@@ -1628,8 +1629,12 @@ fn native_v2_region_builtin_id(n: Name) -> i64 with Mut, Panic, Div {
     0
 }
 
+// Keep publication out of the scalar math dispatch (93 is tan).
+fn native_v2_record_write_id() -> i64 { 118 }
+
 fn native_v2_builtin_id_for_name_ref(name: &Name) -> i64 with Mut, Panic, Div {
     if name_eq_lit(*name,"$prefix_read") { return 117 }
+    if name_eq_lit(*name, "__sounio.record.write") { return native_v2_record_write_id() }
     if name_ref_is_print_int(name) { return 1 }
     if name_ref_is_print_u64(name) { return 83 }
     if name_ref_is_print_char(name) { return 2 }
@@ -1826,7 +1831,7 @@ fn native_v2_builtin_id_for_func_ref(func: &IrFunction) -> i64 with Mut, Panic, 
     if name_eq_lit((*func).name, "read_line") { return 100 }
     if name_eq_lit((*func).name, "sample_uniform") { return 107 }
     if name_is_read_file((*func).name) { return 11 }
-    if name_eq_lit((*func).name, "__sounio.record.write") { return 93 }
+    if name_eq_lit((*func).name, "__sounio.record.write") { return native_v2_record_write_id() }
     if name_is_write_file((*func).name) { return 12 }
     if name_is_append_file((*func).name) { return 92 }
     if name_is_file_size((*func).name) { return 13 }
@@ -1890,6 +1895,13 @@ fn native_v2_builtin_id_for_func_ref(func: &IrFunction) -> i64 with Mut, Panic, 
         if name_is_ffi_pow((*func).name) { return 49 }
         if name_is_pow((*func).name) { return 49 }
         if name_is_ffi_tgamma((*func).name) { return 50 }
+        if name_is_ln((*func).name) { return 17 }      // alias of log
+        if name_is_tan((*func).name) { return 93 }
+        if name_is_atan((*func).name) { return 87 }
+        if name_is_tanh((*func).name) { return 88 }
+        if name_is_asin((*func).name) { return 89 }
+        if name_is_acos((*func).name) { return 90 }
+        if name_is_atan2((*func).name) { return 91 }
     if name_is___sounio_gpu_init((*func).name) { return 110 }
     if name_is___sounio_gpu_alloc((*func).name) { return 111 }
     if name_is___sounio_gpu_free((*func).name) { return 112 }
@@ -9130,6 +9142,48 @@ fn emit_record_publish_x86(nc: NativeCompiler) -> NativeCompiler with Mut, Panic
     c.code = emit_mov_r8_imm32(c.code,4096)
     c.code = emit_mov_rax_imm(c.code,265)
     c.code = emit_syscall(c.code)
+    // Kernels denying AT_EMPTY_PATH may return ENOENT or EPERM.
+    // Retry only those errors. Keep the unnamed inode and pinned parent.
+    // Unsigned rax >= -2 selects exactly -2 and -1.
+    c.code = emit_byte(c.code,0x48) // cmp rax,-2
+    c.code = emit_byte(c.code,0x83)
+    c.code = emit_byte(c.code,0xf8)
+    c.code = emit_byte(c.code,0xfe)
+    let skip_proc = c.code.len
+    c.code = emit_byte(c.code,0x0f) // jb
+    c.code = emit_byte(c.code,0x82)
+    c.code = emit_u32_le(c.code,0)
+    // Reuse the parent path scratch area. A Linux fd has at most 10 digits.
+    c.code = emit_mov_rsi_rsp(c.code)
+    c.code = emit_byte(c.code,0x48) // add rsi,32
+    c.code = emit_byte(c.code,0x83)
+    c.code = emit_byte(c.code,0xc6)
+    c.code = emit_byte(c.code,32)
+    c.code = emit_mov_byte_mem_rsi_imm8(c.code,0)
+    c.code = emit_load_rbp_disp32_rax(c.code,-48)
+    c.code = emit_mov_reg_imm(c.code,1,10)
+    let digits = c.code.len
+    c.code = emit_xor_rdx_rdx(c.code)
+    c.code = emit_idiv_rcx(c.code)
+    c.code = emit_add_rdx_imm8(c.code,48)
+    c.code = emit_dec_rsi(c.code)
+    c.code = emit_mov_byte_mem_rsi_dl(c.code)
+    c.code = emit_test_rax_rax(c.code)
+    c.code = emit_jnz_rel8(c.code,digits-c.code.len-2)
+    let proc_path = "/proc/self/fd/"
+    var at = str_len(proc_path)
+    while at > 0 {
+        at = at-1
+        c.code = emit_dec_rsi(c.code)
+        c.code = emit_mov_byte_mem_rsi_imm8(c.code,str_char_at(proc_path,at) as i64)
+    }
+    // Absolute source path ignores dirfd. r10 still holds the original leaf.
+    c.code = emit_load_rbp_disp32_rax(c.code,-56)
+    c.code = emit_mov_rdx_rax(c.code)
+    c.code = emit_mov_r8_imm32(c.code,1024) // AT_SYMLINK_FOLLOW
+    c.code = emit_mov_rax_imm(c.code,265)
+    c.code = emit_syscall(c.code)
+    c.code = patch_u32_le(c.code,skip_proc+2,c.code.len-skip_proc-6)
     c.code = emit_test_rax_rax(c.code)
     let link_failed = c.code.len
     c.code = emit_jnz_rel32(c.code)
@@ -9731,6 +9785,8 @@ pub(crate) fn emit_builtin_log(nc: NativeCompiler) -> NativeCompiler with Mut, P
     let one_off = c.rodata.last_offset
     c.rodata = data_section_add_f64(c.rodata, 0x4000000000000000)   // 2.0
     let two_off = c.rodata.last_offset
+    c.rodata = data_section_add_f64(c.rodata, 0x4350000000000000)   // 2^54, subnormal pre-scale
+    let p54_off = c.rodata.last_offset
 
     // 1/(2k+1) for k = 0..12, indexed by k.
     var dc: [i64; 13] = [0; 13]
@@ -9768,6 +9824,80 @@ pub(crate) fn emit_builtin_log(nc: NativeCompiler) -> NativeCompiler with Mut, P
     c.code = emit_mov_reg_reg(c.code, 0, 7)
     c.code = emit_store_rax_rbp_disp32(c.code, 0 - 8)     // input bits
 
+    // ---- edge cases (previously silent wrong values) ------------------
+    // NaN -> x + x; +-0 -> -inf; x < 0 -> NaN; +inf -> +inf;
+    // subnormal -> scale by 2^54 (exact) and subtract 54 from the exponent.
+    // The polynomial below is only valid for a normal, positive, finite input:
+    // fed 0 it returned log(2^-1023) = -709.09, fed -1 it returned 0.
+    c.code = emit_mov_reg_imm(c.code, 3, 0x7FFFFFFFFFFFFFFF)
+    c.code = emit_and_rax_rbx(c.code)
+    c.code = emit_mov_rbx_rax(c.code)                     // rbx = |bits|
+    c.code = emit_mov_reg_imm(c.code, 0, 0x7FF0000000000000)
+    c.code = emit_cmp_rbx_rax(c.code)
+    c.code = emit_setg_al(c.code)
+    c.code = emit_test_al_al(c.code)
+    c.code = emit_jz_rel32(c.code)
+    let lg_nan_skip = c.code.len - 6
+    c.code = emit_movsd_xmm0_rbp_disp8(c.code, 0 - 8)
+    c.code = emit_movsd_xmm1_rbp_disp8(c.code, 0 - 8)
+    c.code = emit_addsd_xmm0_xmm1(c.code)
+    c.code = emit_movq_rax_xmm0(c.code)
+    c.code = emit_jmp_rel32(c.code)
+    let lg_end1 = c.code.len - 5
+    c.code = patch_u32_le(c.code, lg_nan_skip + 2, c.code.len - (lg_nan_skip + 6))
+
+    c.code = emit_mov_rax_rbx(c.code)
+    c.code = emit_test_rax_rax(c.code)
+    c.code = emit_jnz_rel32(c.code)
+    let lg_zero_skip = c.code.len - 6
+    c.code = emit_mov_reg_imm(c.code, 0, 0xFFF0000000000000)  // -inf
+    c.code = emit_jmp_rel32(c.code)
+    let lg_end2 = c.code.len - 5
+    c.code = patch_u32_le(c.code, lg_zero_skip + 2, c.code.len - (lg_zero_skip + 6))
+
+    c.code = emit_load_rbp_disp32_rax(c.code, 0 - 8)
+    c.code = emit_mov_reg_imm(c.code, 1, 63)
+    c.code = emit_shr_rax_cl(c.code)
+    c.code = emit_test_rax_rax(c.code)
+    c.code = emit_jz_rel32(c.code)
+    let lg_neg_skip = c.code.len - 6
+    c.code = emit_mov_reg_imm(c.code, 0, 0xFFF8000000000000)  // NaN
+    c.code = emit_jmp_rel32(c.code)
+    let lg_end3 = c.code.len - 5
+    c.code = patch_u32_le(c.code, lg_neg_skip + 2, c.code.len - (lg_neg_skip + 6))
+
+    c.code = emit_mov_reg_imm(c.code, 0, 0x7FF0000000000000)
+    c.code = emit_cmp_rbx_rax(c.code)
+    c.code = emit_sete_al(c.code)
+    c.code = emit_test_al_al(c.code)
+    c.code = emit_jz_rel32(c.code)
+    let lg_inf_skip = c.code.len - 6
+    c.code = emit_mov_reg_imm(c.code, 0, 0x7FF0000000000000)   // sete clobbered al
+    c.code = emit_jmp_rel32(c.code)
+    let lg_end4 = c.code.len - 5
+    c.code = patch_u32_le(c.code, lg_inf_skip + 2, c.code.len - (lg_inf_skip + 6))
+
+    // subnormal flag at [rbp-120]
+    c.code = emit_mov_reg_imm(c.code, 0, 0)
+    c.code = emit_store_rax_rbp_disp32(c.code, 0 - 120)
+    c.code = emit_mov_reg_imm(c.code, 0, 0x0010000000000000)
+    c.code = emit_cmp_rbx_rax(c.code)
+    c.code = emit_setl_al(c.code)
+    c.code = emit_test_al_al(c.code)
+    c.code = emit_jz_rel32(c.code)
+    let lg_sub_skip = c.code.len - 6
+    c.code = emit_movsd_xmm0_rbp_disp8(c.code, 0 - 8)
+    let p_p54 = c.code.len
+    c.code = emit_movsd_xmm1_rip_disp32(c.code, 0)
+    c.relocs = add_rip_reloc(c.relocs, p_p54 + 4, p54_off)
+    c.code = emit_mulsd_xmm0_xmm1(c.code)
+    c.code = emit_movq_rax_xmm0(c.code)
+    c.code = emit_store_rax_rbp_disp32(c.code, 0 - 8)
+    c.code = emit_mov_reg_imm(c.code, 0, 54)
+    c.code = emit_store_rax_rbp_disp32(c.code, 0 - 120)
+    c.code = patch_u32_le(c.code, lg_sub_skip + 2, c.code.len - (lg_sub_skip + 6))
+    c.code = emit_load_rbp_disp32_rax(c.code, 0 - 8)
+
     // e = ((bits >> 52) & 0x7FF) - 1023
     c.code = emit_mov_reg_imm(c.code, 1, 52)
     var sh1 = c.code
@@ -9780,6 +9910,11 @@ pub(crate) fn emit_builtin_log(nc: NativeCompiler) -> NativeCompiler with Mut, P
     c.code = emit_mov_reg_imm(c.code, 3, 1023)
     c.code = emit_sub_rax_rbx(c.code)
     c.code = emit_store_rax_rbp_disp32(c.code, 0 - 64)    // e
+    c.code = emit_load_rbp_disp32_rax(c.code, 0 - 120)
+    c.code = emit_mov_rbx_rax(c.code)
+    c.code = emit_load_rbp_disp32_rax(c.code, 0 - 64)
+    c.code = emit_sub_rax_rbx(c.code)
+    c.code = emit_store_rax_rbp_disp32(c.code, 0 - 64)    // e -= 54 for a scaled subnormal
 
     // m_bits = (bits & mantissa_mask) | 0x3FF0000000000000  ->  m in [1, 2)
     c.code = emit_load_rbp_disp32_rax(c.code, 0 - 8)
@@ -9875,6 +10010,10 @@ pub(crate) fn emit_builtin_log(nc: NativeCompiler) -> NativeCompiler with Mut, P
     c.code = emit_addsd_xmm0_xmm1(c.code)
 
     c.code = emit_movq_rax_xmm0(c.code)
+    c.code = patch_u32_le(c.code, lg_end1 + 1, c.code.len - (lg_end1 + 5))
+    c.code = patch_u32_le(c.code, lg_end2 + 1, c.code.len - (lg_end2 + 5))
+    c.code = patch_u32_le(c.code, lg_end3 + 1, c.code.len - (lg_end3 + 5))
+    c.code = patch_u32_le(c.code, lg_end4 + 1, c.code.len - (lg_end4 + 5))
     c.code = emit_add_rsp_imm32(c.code, 128)
     c.code = emit_pop_rbp(c.code)
     c.code = emit_ret(c.code)
@@ -12242,7 +12381,7 @@ pub fn native_v2_builtin_id_for_name(name: Name) -> i64 with Mut, Panic, Div {
     if name_is_str_concat(name) { return 10 }
     if name_is_array_concat(name) { return 72 }
     if name_is_read_file(name) { return 11 }
-    if name_eq_lit(name, "__sounio.record.write") { return 93 }
+    if name_eq_lit(name, "__sounio.record.write") { return native_v2_record_write_id() }
     if name_is_write_file(name) { return 12 }
     if name_is_append_file(name) { return 92 }
     if name_is_file_size(name) { return 13 }
@@ -12302,6 +12441,13 @@ pub fn native_v2_builtin_id_for_name(name: Name) -> i64 with Mut, Panic, Div {
         if name_is_ffi_pow(name) { return 49 }
         if name_is_pow(name) { return 49 }
         if name_is_ffi_tgamma(name) { return 50 }
+        if name_is_ln(name) { return 17 }      // alias of log
+        if name_is_tan(name) { return 93 }
+        if name_is_atan(name) { return 87 }
+        if name_is_tanh(name) { return 88 }
+        if name_is_asin(name) { return 89 }
+        if name_is_acos(name) { return 90 }
+        if name_is_atan2(name) { return 91 }
     if name_is___sounio_gpu_init(name) { return 110 }
     if name_is___sounio_gpu_alloc(name) { return 111 }
     if name_is___sounio_gpu_free(name) { return 112 }
@@ -12335,6 +12481,7 @@ pub fn native_v2_builtin_returns_float(builtin_id: i64) -> bool {
     if builtin_id == 48 { return true }  // ffi_ceil
     if builtin_id == 49 { return true }  // ffi_pow
     if builtin_id == 50 { return true }  // ffi_tgamma
+    if (builtin_id >= 87 && builtin_id <= 91) || builtin_id == 93 { return true }  // tan atan tanh asin acos atan2
     false
 }
 
@@ -12361,6 +12508,12 @@ fn native_v2_emit_builtin_by_id_into(nc: &! NativeCompiler, builtin_id: i64) wit
     if builtin_id == 48 { native_v2_persist_builtin_emit_into(nc, emit_builtin_ffi_ceil((*nc))); return }
     if builtin_id == 49 { native_v2_persist_builtin_emit_into(nc, emit_builtin_ffi_pow((*nc))); return }
     if builtin_id == 50 { native_v2_persist_builtin_emit_into(nc, emit_builtin_ffi_tgamma((*nc))); return }
+    if builtin_id == 93 { native_v2_persist_builtin_emit_into(nc, emit_builtin_mt_tan((*nc))); return }
+    if builtin_id == 87 { native_v2_persist_builtin_emit_into(nc, emit_builtin_mt_atan((*nc))); return }
+    if builtin_id == 88 { native_v2_persist_builtin_emit_into(nc, emit_builtin_mt_tanh((*nc))); return }
+    if builtin_id == 89 { native_v2_persist_builtin_emit_into(nc, emit_builtin_mt_asin((*nc))); return }
+    if builtin_id == 90 { native_v2_persist_builtin_emit_into(nc, emit_builtin_mt_acos((*nc))); return }
+    if builtin_id == 91 { native_v2_persist_builtin_emit_into(nc, emit_builtin_mt_atan2((*nc))); return }
     if builtin_id == 51 { emit_builtin_native_seq_push_into(nc); return }
     if builtin_id == 70 { emit_builtin_native_seq_push_scalar_into(nc); return }
     if builtin_id == 52 { emit_builtin_native_seq_get_into(nc); return }
@@ -12391,7 +12544,7 @@ fn native_v2_emit_builtin_by_id_into(nc: &! NativeCompiler, builtin_id: i64) wit
     // array_concat: same persist route as str_concat (large-aggregate miscompile).
     if builtin_id == 72 { native_v2_persist_builtin_emit_into(nc, emit_builtin_array_concat((*nc))); return }
     if builtin_id == 11 { native_v2_persist_builtin_emit_into(nc, emit_builtin_read_file((*nc))); return }
-    if builtin_id == 93 { native_v2_persist_builtin_emit_into(nc, emit_builtin_record_write((*nc))); return }
+    if builtin_id == native_v2_record_write_id() { native_v2_persist_builtin_emit_into(nc, emit_builtin_record_write((*nc))); return }
     if builtin_id == 12 { native_v2_persist_builtin_emit_into(nc, emit_builtin_write_file((*nc))); return }
     if builtin_id == 92 { native_v2_persist_builtin_emit_into(nc, emit_builtin_append_file((*nc))); return }
     if builtin_id == 13 { native_v2_persist_builtin_emit_into(nc, emit_builtin_file_size((*nc))); return }
@@ -20475,6 +20628,39 @@ fn a64_record_publish(c: A64PreviewCompiler) -> A64PreviewCompiler with Mut, Pan
     out.code = a64_emit_movz(out.code,A64_X4,4096,0)
     out.code = a64_emit_movz(out.code,A64_X8,37,0) // linkat
     out.code = a64_emit_svc(out.code,0)
+    // Retry only ENOENT and EPERM using the still-open descriptor.
+    out.code = a64_emit_mov_imm64(out.code,A64_X9,-2)
+    out.code = a64_emit_cmp(out.code,A64_X0,A64_X9)
+    let skip_proc = out.code.len
+    out.code = a64_emit_b_cond(out.code,A64_COND_CC,0)
+    // The 256-byte packing buffer is dead after the last write.
+    out.code = a64_emit_add_imm(out.code,A64_X1,A64_SP,32)
+    out.code = a64_emit_strb(out.code,A64_XZR,A64_X1,0)
+    out.code = a64_emit_mov(out.code,A64_X9,A64_X11)
+    out.code = a64_emit_movz(out.code,A64_X10,10,0)
+    let digits = out.code.len
+    out.code = a64_emit_udiv(out.code,A64_X13,A64_X9,A64_X10)
+    out.code = a64_emit_msub(out.code,A64_X14,A64_X13,A64_X10,A64_X9)
+    out.code = a64_emit_add_imm(out.code,A64_X14,A64_X14,48)
+    out.code = a64_emit_sub_imm(out.code,A64_X1,A64_X1,1)
+    out.code = a64_emit_strb(out.code,A64_X14,A64_X1,0)
+    out.code = a64_emit_mov(out.code,A64_X9,A64_X13)
+    out.code = a64_emit_cbnz(out.code,A64_X9,digits-out.code.len)
+    let proc_path = "/proc/self/fd/"
+    var at = str_len(proc_path)
+    while at > 0 {
+        at = at-1
+        out.code = a64_emit_sub_imm(out.code,A64_X1,A64_X1,1)
+        out.code = a64_emit_movz(out.code,A64_X14,str_char_at(proc_path,at) as i64,0)
+        out.code = a64_emit_strb(out.code,A64_X14,A64_X1,0)
+    }
+    out.code = a64_emit_mov(out.code,A64_X0,A64_X11)
+    out.code = a64_emit_mov(out.code,A64_X2,A64_X6)
+    out.code = a64_emit_mov(out.code,A64_X3,A64_X16)
+    out.code = a64_emit_movz(out.code,A64_X4,1024,0) // AT_SYMLINK_FOLLOW
+    out.code = a64_emit_movz(out.code,A64_X8,37,0)
+    out.code = a64_emit_svc(out.code,0)
+    out.code = a64_preview_patch_b_cond_raw(out.code,skip_proc,out.code.len,A64_COND_CC)
     out.code = a64_emit_cmp_imm(out.code,A64_X0,0)
     let link_failed = out.code.len
     out.code = a64_emit_b_cond(out.code,A64_COND_NE,0)
