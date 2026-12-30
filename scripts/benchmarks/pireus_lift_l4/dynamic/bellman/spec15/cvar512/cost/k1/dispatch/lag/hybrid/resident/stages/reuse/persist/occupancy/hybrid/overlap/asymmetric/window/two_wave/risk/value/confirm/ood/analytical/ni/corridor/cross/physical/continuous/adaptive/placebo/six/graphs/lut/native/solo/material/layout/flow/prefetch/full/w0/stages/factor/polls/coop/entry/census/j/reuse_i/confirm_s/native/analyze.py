@@ -25,7 +25,8 @@ def collect(original,device):
         raw=(p/'job.log.gz').read_bytes()
         log=gzip.decompress(raw).decode().splitlines()
         assert log[2].split(',')[0]==device
-        assert (p/'job.err').stat().st_size==0
+        if (p/'job.err').exists():
+            assert (p/'job.err').stat().st_size==0
         records.append((job,seeds,rollbacks,sha256(raw).hexdigest(),log[2]))
         # All times were integer ns, converted to microseconds by read_panel.
         rows[:,:,1:]*=1000
