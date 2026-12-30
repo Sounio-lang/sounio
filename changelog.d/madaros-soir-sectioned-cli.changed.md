@@ -1,0 +1,1 @@
+Madaros `--ir-roundtrip` now encodes a nonempty function graph and strings as sectioned SOIR v6 and checks the decoded module by re-encoding it byte for byte. The CLI profile refuses unsupported metadata instead of dropping it; `--ir-dump` and cache consumers still use the legacy LSOI stream.
