@@ -165,12 +165,19 @@ whose actual uncertainty was √(5/9).
 
 | Case | Rule |
 |---|---|
-| Group mean or Doob innovation | Exact linear coefficients (1/2, 1/2) or (1, −persist_weight). Ordinary partial overlap still requires joint fusion or refusal. |
-| Reciprocal or mean of reciprocals | Propagate signed derivatives. Shared origin on a nonlinear path gives R2 by default, even if the coefficient cancels. |
+| `mean_across_groups` | Coefficients (1/2, 1/2) propagate the input variances and covariance into the uncertainty of the mean, including any heterogeneity already in the inputs. The result neither adds nor stores `var_het_preserved` and does not estimate individual spread. ADR-041 flags the collapse through E376 and E377. |
+| Doob innovation | Exact linear coefficients (1, −persist_weight). Ordinary partial overlap still requires joint fusion or refusal. |
+| Reciprocal or mean of reciprocals | Propagate signed derivatives. A shared origin on a nonlinear path gives R2 by default, even if the coefficient cancels. For `map_groups_nonlinear_inv`, the squared half-spread of the two mapped values sets a floor on the propagated variance. |
 | Explicit `fuse_seq_first_order` or `fuse_joint_first_order` | Use the derivative covariance for that shared path. The sequential operation commits the literal pair even for partial overlap. The result carries `approximate = true`, inherited downstream. |
 | Group unit with a supplied marginal | Retain the source reading as provenance. No slope was supplied, so refuse reuse of that origin even with first-order consent. |
 | Jensen midpoint and stratified wild-type constant | Fixed shifts have slope one. The supplied constant has slope zero on both target and mediator. |
 | Conditional widening | Keep the same reading. The unchanged value and residual plus a named `ERROR_CONDITIONAL` amplitude √max(0, shift) give the specified diagonal variance increment. |
+
+ADR-041 marks a group mean as `HET_COLLAPSED` and `POP_MEAN_ESTIMAND`.
+E376 refuses direct reciprocal exposure on that mean. E377 refuses
+individual safety and Gaussian-tail decisions on it. These checks preserve
+the distinction statically. Callers must carry the numeric heterogeneity
+separately for later use.
 
 Each origin retains the strongest path used to reach it (raw, linear,
 nonlinear, unspecified). A subsequent joint solve can reopen joint axes,
@@ -180,8 +187,15 @@ does not establish the likelihood being subtracted. The approximation
 flag records consent used at fusion. Reciprocal marginal uncertainties
 themselves are first-order. Transformation rounding numbers are estimates.
 
-A supplied group variance and any excess of squared Jensen half-width
-over input variance are modelled as independent private errors keyed by
+For two mapped groups, squared half-spread is the squared standard error
+of their mean estimated from the two values. With scale 16 and independent
+unit errors at 2 and 8, the slopes −2 and −0.125 propagate variance
+4.015625. The half-spread is 3, so the excess 4.984375 brings the
+variance to 9. Equal mapped values retain all propagated uncertainty.
+
+A supplied group variance and any positive excess of the squared mapped
+half-spread or squared Jensen half-width over propagated variance are
+modelled as independent private errors keyed by
 the fresh ID. Each positive term consumes one observation slot. A fifth
 origin, fifth surviving named source, or exhausted allocator returns R5.
 The label and coefficients describe library constructors. Hand edits to

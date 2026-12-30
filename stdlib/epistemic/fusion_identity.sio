@@ -518,11 +518,21 @@ fn valid_operand(x: Fused) -> Fused with Mut {
 // An independent model term (if present) needs its own private residual slot.
 pub fn derive_value(x: Fused, y: Fused, dx: f64, dy: f64, value: f64,
                     nonlinear: bool, extra_variance: f64) -> Fused with Mut, Div, Panic {
+    derive_model(x, y, dx, dy, value, nonlinear, extra_variance, false)
+}
+
+pub fn derive_with_floor(x: Fused, y: Fused, dx: f64, dy: f64, value: f64,
+                         nonlinear: bool, variance_floor: f64) -> Fused with Mut, Div, Panic {
+    derive_model(x, y, dx, dy, value, nonlinear, variance_floor, true)
+}
+
+fn derive_model(x: Fused, y: Fused, dx: f64, dy: f64, value: f64,
+                nonlinear: bool, variance: f64, is_floor: bool) -> Fused with Mut, Div, Panic {
     let left = valid_operand(x)
     let right = valid_operand(y)
     if left.status != 0 { return left }
     if right.status != 0 { return right }
-    if !(extra_variance >= 0.0 && extra_variance - extra_variance == 0.0 &&
+    if !(variance >= 0.0 && variance - variance == 0.0 &&
          dx - dx == 0.0 && dy - dy == 0.0) { return refusal(x, 4, x.ob0.id, y.ob0.id) }
     var out = append_pedigree(fusion_empty(), x, dx)
     if out.status != 0 { return out }
@@ -531,6 +541,14 @@ pub fn derive_value(x: Fused, y: Fused, dx: f64, dy: f64, value: f64,
     var cv = x.cv
     if !try_combine_correlated(x.cv, y.cv, dx, dy, value, &!cv) {
         return refusal(out, 5, x.ob0.id, y.ob0.id)
+    }
+    var extra_variance = variance
+    if is_floor {
+        // Merge repeated private coefficients before comparing the two variances.
+        let propagated = set_fused_value(out, cv, true)
+        if propagated.status != 0 { return propagated }
+        let excess = variance - correlated_variance(propagated.cv)
+        extra_variance = if excess > 0.0 { excess } else { 0.0 }
     }
     let fresh = reading(correlated_independent(value, sqrt(extra_variance), correlated_confidence(cv)))
     if fresh.status != 0 { return fresh }
