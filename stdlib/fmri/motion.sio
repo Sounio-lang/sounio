@@ -115,7 +115,10 @@ fn mot_rot_deriv(rx: f64, ry: f64, rz: f64, which: i64, out: &![f64; 9]) with Mu
 
 // Sample position (voxel coordinates) for reference voxel (x, y, z) under
 // params p (mm/rad) with spacing d and centre c (both mm).
-fn mot_map_point(rot: [f64; 9], p: [f64; 6], cx: f64, cy: f64, cz: f64, dx: f64, dy: f64, dz: f64, x: i64, y: i64, z: i64, out: &![f64; 3]) with Mut {
+// By reference since L11/B7 scale testing: this runs once per
+// voxel per iteration, and arrays by value allocate in the runtime
+// handle table (4.2M objects exhausted it on a real 60-volume run).
+fn mot_map_point(rot: &[f64; 9], p: &[f64; 6], cx: f64, cy: f64, cz: f64, dx: f64, dy: f64, dz: f64, x: i64, y: i64, z: i64, out: &![f64; 3]) with Mut {
     let mx = (x as f64) * dx - cx
     let my = (y as f64) * dy - cy
     let mz = (z as f64) * dz - cz
@@ -291,14 +294,18 @@ fn mot_estimate_one(vol: &NiftiVolume, t: i64, ref_t: i64, p: &![f64; 6], max_it
         var g: [f64; 6] = [0.0; 6]
         var ssr = 0.0
         var used: i64 = 0
+        // Scratch hoisted out of the voxel loop: array locals inside
+        // a hot loop allocate in the runtime handle table and
+        // exhaust it at real-data scale (L11/B7 finding).
+        var w: [f64; 3] = [0.0; 3]
+        var jac: [f64; 6] = [0.0; 6]
         var z: i64 = 0
         while z < vol.nz {
             var y: i64 = 0
             while y < vol.ny {
                 var x: i64 = 0
                 while x < vol.nx {
-                    var w: [f64; 3] = [0.0; 3]
-                    mot_map_point(rot, pc, cx, cy, cz, dx, dy, dz, x, y, z, &!w)
+                    mot_map_point(&rot, &pc, cx, cy, cz, dx, dy, dz, x, y, z, &!w)
                     if mot_inside(vol, w[0], w[1], w[2]) {
                         let ref_v = nifti_volume_at(vol, x + vol.nx * y + vol.nx * vol.ny * z + vol.nx * vol.ny * vol.nz * ref_t)
                         let mov_v = mot_sample(vol, t, w[0], w[1], w[2])
@@ -309,7 +316,6 @@ fn mot_estimate_one(vol: &NiftiVolume, t: i64, ref_t: i64, p: &![f64; 6], max_it
                         let mx = (x as f64) * dx - cx
                         let my = (y as f64) * dy - cy
                         let mz = (z as f64) * dz - cz
-                        var jac: [f64; 6] = [0.0; 6]
                         jac[0] = gx / dx
                         jac[1] = gy / dy
                         jac[2] = gz / dz
@@ -495,14 +501,14 @@ pub fn motion_apply(vol: &!NiftiVolume, params: &NumericBuffer, max_bytes: i64) 
             }
             var rot: [f64; 9] = [0.0; 9]
             mot_rot(p[3], p[4], p[5], &!rot)
+            var w: [f64; 3] = [0.0; 3]
             var z: i64 = 0
             while z < vol.nz && !failed {
                 var y: i64 = 0
                 while y < vol.ny && !failed {
                     var x: i64 = 0
                     while x < vol.nx && !failed {
-                        var w: [f64; 3] = [0.0; 3]
-                        mot_map_point(rot, p, cx, cy, cz, dx, dy, dz, x, y, z, &!w)
+                        mot_map_point(&rot, &p, cx, cy, cz, dx, dy, dz, x, y, z, &!w)
                         let v = mot_sample_flat(&src, vol.nx, vol.ny, vol.nz, w[0], w[1], w[2])
                         if nifti_volume_set(vol, vol_vox * t + x + vol.nx * y + vol.nx * vol.ny * z, v) != 0 {
                             failed = true

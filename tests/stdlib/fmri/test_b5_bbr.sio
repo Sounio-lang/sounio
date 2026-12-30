@@ -23,7 +23,7 @@ use fmri::nifti::{
     nifti_volume_new, nifti_volume_set_spacing, nifti_volume_status, nifti_volume_set, nifti_volume_close
 }
 use fmri::surface_geom::{
-    fs_surface_parse, surface_vertex_normals, SGEO_OK, SGEO_ERR_FORMAT, SGEO_ERR_NUMERIC
+    fs_surface_parse, fs_surface_volume_geom, surface_vertex_normals, SGEO_OK, SGEO_ERR_FORMAT, SGEO_ERR_NUMERIC
 }
 use fmri::bbr::{
     bbr_cost, bbr_estimate, BBR_OK, BBR_ERR_SHAPE, BBR_ERR_NUMERIC
@@ -258,10 +258,42 @@ fn check_cost_and_estimate() -> i64 with IO, Alloc, Mut, Panic, Div {
     bad
 }
 
+// Volume-geometry trailer (L11/B7): absent on the plain fixture,
+// parsed exactly on the trailer variant, refused when malformed.
+fn check_volume_geom() -> i64 with IO, Alloc, Mut, Panic, Div {
+    var bad: i64 = 0
+    let plain = "tests/fixtures/fmri/bbr_surface.fs"
+    let trail = "tests/fixtures/fmri/bbr_surface_trail.fs"
+    let badp = "tests/fixtures/fmri/bbr_surface_trail_bad.fs"
+    let gp = fs_surface_volume_geom(read_file(plain), file_size(plain))
+    bad = bad + expect(gp.status == SGEO_OK && gp.present == 0, 40)
+    let g = fs_surface_volume_geom(read_file(trail), file_size(trail))
+    bad = bad + expect(g.status == SGEO_OK && g.present == 1, 41)
+    bad = bad + expect(g.dim_x == 256 && g.dim_y == 256 && g.dim_z == 256, 42)
+    bad = bad + expect(near(g.vox_x, 1.0, 0.0) && near(g.xras_x, -1.0, 0.0) && near(g.xras_y, 0.0, 0.0) && near(g.yras_z, -1.0, 0.0) && near(g.zras_y, 1.0, 0.0), 43)
+    bad = bad + expect(near(g.cras_x, -0.223401, 1.0e-12) && near(g.cras_y, 22.056201, 1.0e-12) && near(g.cras_z, 9.7238, 1.0e-12), 44)
+    let gb = fs_surface_volume_geom(read_file(badp), file_size(badp))
+    bad = bad + expect(gb.status == SGEO_ERR_FORMAT, 45)
+    // The mesh parser ignores the tail: same counts with the trailer.
+    var c3 = numeric_buffer_new(0, 268435456)
+    var f3 = integer_buffer_new(0, 268435456)
+    let infot = fs_surface_parse(read_file(trail), file_size(trail), &!c3, &!f3)
+    bad = bad + expect(infot.status == SGEO_OK && infot.n_vertices > 1000, 46)
+    numeric_buffer_close(c3)
+    integer_buffer_close(f3)
+    let gg = fs_surface_volume_geom("abc", 3)
+    bad = bad + expect(gg.status == SGEO_ERR_FORMAT, 47)
+    // Cutting 20 bytes lands inside the cras line: a token is missing.
+    let gt = fs_surface_volume_geom(read_file(trail), file_size(trail) - 20)
+    bad = bad + expect(gt.status == SGEO_ERR_FORMAT, 48)
+    bad
+}
+
 fn main() -> i32 with IO, Alloc, Mut, Panic, Div {
     var bad = 0
     bad = bad + check_parse_and_normals()
     bad = bad + check_cost_and_estimate()
+    bad = bad + check_volume_geom()
     if bad != 0 {
         print("B5_FAIL total=")
         println(bad)

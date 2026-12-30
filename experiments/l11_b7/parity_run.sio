@@ -1,0 +1,411 @@
+// L11/B7 per-run parity metrics (pre-registration:
+// experiments/l11_b7/PREREG.md). One run, both arms:
+//   native:  native_chain fsaverage5 series (.f64, vertex-major)
+//   fmriprep: derivatives func.gii (surface_io GIFTI parser)
+// Per-vertex tSNR on the uncleaned series, then identical A1
+// cleaning (surface_detrend_zscore) on both arms, Schaefer-200
+// parcellation (annot entry 0 = medial wall, excluded; lh 1..100
+// -> parcels 0..99, rh 1..100 -> 100..199), Fisher-z edge-vector
+// FC via the A2 fc_stack_row kernel.
+//
+// usage: parity_run <nat_lh.f64> <nat_rh.f64> <fmri_lh.func.gii>
+//                   <fmri_rh.func.gii> <annot_lh> <annot_rh> <out>
+// Outputs: <out>_tsnr.f64  [20484 native | 20484 fmriprep]
+//          <out>_fc.f64    [19900 native | 19900 fmriprep]
+//          <out>_parc.f64  [200 x nt native | 200 x nt fmriprep]
+//          <out>_scalars.f64 [tsnr_med_nat, tsnr_med_fmri,
+//                              tsnr_spatial_r, fc_r, nt]
+
+use math::pure::{sqrt, is_finite, abs}
+use collections::numeric_buffer::{
+    NumericBuffer, numeric_buffer_new, numeric_buffer_resize, numeric_buffer_len,
+    numeric_buffer_at, numeric_buffer_set, numeric_buffer_close
+}
+use collections::integer_buffer::{
+    integer_buffer_new, integer_buffer_resize, integer_buffer_at, integer_buffer_set, integer_buffer_close
+}
+use fmri::surface_io::{
+    gifti_parse_func, surface_detrend_zscore, annot_parse, SURFACE_OK
+}
+use fmri::fingerprint::{fc_stack_row, fc_edge_count, FP_OK}
+
+const BIG: i64 = 1073741824
+const NV5: i64 = 10242
+
+fn raw_byte(src: string, idx: i64) -> i64 {
+    if idx < 0 { return 0 }
+    let v = src[idx as usize] as i64
+    if v < 0 { v + 256 } else { v }
+}
+
+fn read_doubles(path: string, out: &!NumericBuffer) -> i64 with IO, Alloc, Mut, Panic, Div {
+    let size = file_size(path)
+    if size <= 0 || size % 8 != 0 { return 0 - 1 }
+    let raw = read_file(path)
+    let n = size / 8
+    if numeric_buffer_resize(out, n) != 0 { return 0 - 2 }
+    var i: i64 = 0
+    while i < n {
+        var bits: i64 = 0
+        var b: i64 = 0
+        while b < 8 {
+            bits = bits | (raw_byte(raw, i * 8 + b) << (b * 8))
+            b = b + 1
+        }
+        if numeric_buffer_set(out, i, bits_to_f64(bits)) != 0 { return 0 - 2 }
+        i = i + 1
+    }
+    n
+}
+
+fn write_doubles(path: string, data: &NumericBuffer) -> i64 with IO, Mut, Panic {
+    let n = numeric_buffer_len(data)
+    let chunk: i64 = 1048576
+    var buf: [i8; 8388608] = [0; 8388608]
+    var done: i64 = 0
+    var first = true
+    while done < n {
+        var take = n - done
+        if take > chunk { take = chunk }
+        var i: i64 = 0
+        while i < take {
+            let bits = f64_to_bits(numeric_buffer_at(data, done + i))
+            var b: i64 = 0
+            while b < 8 {
+                buf[i * 8 + b] = ((bits >> (b * 8)) & 255) as i8
+                b = b + 1
+            }
+            i = i + 1
+        }
+        let rc = if first { write_file(path, buf, take * 8) } else { append_file(path, buf, take * 8) }
+        if rc < 0 { return 0 - 4 }
+        first = false
+        done = done + take
+    }
+    0
+}
+
+// Pearson correlation of two length-n buffers; -2 on degeneracy.
+fn pearson(a: &NumericBuffer, b: &NumericBuffer, n: i64) -> f64 with Mut, Panic, Div {
+    var ma = 0.0
+    var mb = 0.0
+    var i: i64 = 0
+    while i < n {
+        ma = ma + numeric_buffer_at(a, i)
+        mb = mb + numeric_buffer_at(b, i)
+        i = i + 1
+    }
+    ma = ma / (n as f64)
+    mb = mb / (n as f64)
+    var sab = 0.0
+    var saa = 0.0
+    var sbb = 0.0
+    i = 0
+    while i < n {
+        let da = numeric_buffer_at(a, i) - ma
+        let db = numeric_buffer_at(b, i) - mb
+        sab = sab + da * db
+        saa = saa + da * da
+        sbb = sbb + db * db
+        i = i + 1
+    }
+    if !(saa > 0.0) || !(sbb > 0.0) || !is_finite(sab) { return 0.0 - 2.0 }
+    sab / sqrt(saa * sbb)
+}
+
+// Median by 1024-bin histogram (driver pattern).
+fn median_hist(data: &NumericBuffer) -> f64 with Mut, Panic, Div {
+    let total = numeric_buffer_len(data)
+    var lo = numeric_buffer_at(data, 0)
+    var hi = lo
+    var i: i64 = 0
+    while i < total {
+        let v = numeric_buffer_at(data, i)
+        if v < lo { lo = v }
+        if v > hi { hi = v }
+        i = i + 1
+    }
+    if !(hi > lo) { return lo }
+    var bins: [i64; 1024] = [0; 1024]
+    i = 0
+    while i < total {
+        let v = numeric_buffer_at(data, i)
+        var b = (((v - lo) / (hi - lo)) * 1024.0) as i64
+        if b < 0 { b = 0 }
+        if b > 1023 { b = 1023 }
+        bins[b as usize] = bins[b as usize] + 1
+        i = i + 1
+    }
+    let half = total / 2
+    var acc: i64 = 0
+    var b2: i64 = 0
+    while b2 < 1024 {
+        acc = acc + bins[b2 as usize]
+        if acc >= half { return lo + ((b2 as f64) + 0.5) * (hi - lo) / 1024.0 }
+        b2 = b2 + 1
+    }
+    hi
+}
+
+// Per-vertex tSNR (mean/std over time) of a vertex-major series
+// into dst[offset .. offset+nv). Zero-variance vertex -> 0.
+fn tsnr_into(series: &NumericBuffer, nv: i64, nt: i64, dst: &!NumericBuffer, offset: i64) -> i64 with Mut, Panic, Div {
+    var v: i64 = 0
+    while v < nv {
+        var mean = 0.0
+        var t: i64 = 0
+        while t < nt {
+            mean = mean + numeric_buffer_at(series, v * nt + t)
+            t = t + 1
+        }
+        mean = mean / (nt as f64)
+        var ss = 0.0
+        t = 0
+        while t < nt {
+            let dd = numeric_buffer_at(series, v * nt + t) - mean
+            ss = ss + dd * dd
+            t = t + 1
+        }
+        let sd = sqrt(ss / ((nt - 1) as f64))
+        let val = if sd > 0.0 && is_finite(sd) { abs(mean) / sd } else { 0.0 }
+        if numeric_buffer_set(dst, offset + v, val) != 0 { return 1 }
+        v = v + 1
+    }
+    0
+}
+
+// Parcel means of one hemisphere into parc[global_parcel * nt + t].
+// labels: 0 = medial wall, 1..100 parcels; -1 unassigned. base is
+// the global offset of parcel 1 (0 lh, 100 rh). Accumulation into
+// parc and counting into counts[200]; division happens in
+// parcel_finish once both hemispheres are in.
+fn parcel_accum(series: &NumericBuffer, labels: &IntegerBuffer, nv: i64, nt: i64, base: i64, parc: &!NumericBuffer, counts: &!IntegerBuffer) -> i64 with Mut, Panic {
+    var v: i64 = 0
+    while v < nv {
+        let lab = integer_buffer_at(labels, v)
+        if lab >= 1 && lab <= 100 {
+            let gp = base + lab - 1
+            let prev_count = integer_buffer_at(counts, gp)
+            if integer_buffer_set(counts, gp, prev_count + 1) != 0 { return 1 }
+            var t: i64 = 0
+            while t < nt {
+                let cur = numeric_buffer_at(parc, gp * nt + t)
+                if numeric_buffer_set(parc, gp * nt + t, cur + numeric_buffer_at(series, v * nt + t)) != 0 { return 1 }
+                t = t + 1
+            }
+        }
+        v = v + 1
+    }
+    0
+}
+
+fn parcel_finish(parc: &!NumericBuffer, counts: &IntegerBuffer, nt: i64) -> i64 with Mut, Panic, Div {
+    var p: i64 = 0
+    while p < 200 {
+        let c = integer_buffer_at(counts, p)
+        if c < 1 { return 2 }
+        var t: i64 = 0
+        while t < nt {
+            let cur_val = numeric_buffer_at(parc, p * nt + t)
+            if numeric_buffer_set(parc, p * nt + t, cur_val / (c as f64)) != 0 { return 1 }
+            t = t + 1
+        }
+        p = p + 1
+    }
+    0
+}
+
+fn main() -> i32 with IO, Alloc, Mut, Panic, Div {
+    if arg_count() != 7 {
+        println("usage: parity_run <nat_lh.f64> <nat_rh.f64> <fmri_lh.gii> <fmri_rh.gii> <annot_lh> <annot_rh> <out>")
+        return 64
+    }
+    var nl = numeric_buffer_new(0, BIG)
+    var nr = numeric_buffer_new(0, BIG)
+    var fl = numeric_buffer_new(0, BIG)
+    var fr = numeric_buffer_new(0, BIG)
+    var tsnr = numeric_buffer_new(0, BIG)
+    var parc_n = numeric_buffer_new(0, BIG)
+    var parc_f = numeric_buffer_new(0, BIG)
+    var fc_all = numeric_buffer_new(0, BIG)
+    var scalars = numeric_buffer_new(0, BIG)
+    var lab_l = integer_buffer_new(0, BIG)
+    var lab_r = integer_buffer_new(0, BIG)
+    var counts = integer_buffer_new(0, BIG)
+    var rc: i64 = 0
+    var nt: i64 = 0
+
+    let n_nl = read_doubles(get_arg(0), &!nl)
+    let n_nr = read_doubles(get_arg(1), &!nr)
+    if n_nl <= 0 || n_nr != n_nl || n_nl % NV5 != 0 { rc = 10 }
+    if rc == 0 { nt = n_nl / NV5 }
+    if rc == 0 {
+        let gi = gifti_parse_func(read_file(get_arg(2)), &!fl)
+        if gi.status != SURFACE_OK || gi.n_vertices != NV5 || gi.n_samples != nt { rc = 11 }
+    }
+    if rc == 0 {
+        let gi = gifti_parse_func(read_file(get_arg(3)), &!fr)
+        if gi.status != SURFACE_OK || gi.n_vertices != NV5 || gi.n_samples != nt { rc = 12 }
+    }
+    if rc == 0 {
+        if numeric_buffer_resize(&!tsnr, 4 * NV5) != 0 { rc = 13 }
+    }
+    if rc == 0 && tsnr_into(&nl, NV5, nt, &!tsnr, 0) != 0 { rc = 14 }
+    if rc == 0 && tsnr_into(&nr, NV5, nt, &!tsnr, NV5) != 0 { rc = 14 }
+    if rc == 0 && tsnr_into(&fl, NV5, nt, &!tsnr, 2 * NV5) != 0 { rc = 14 }
+    if rc == 0 && tsnr_into(&fr, NV5, nt, &!tsnr, 3 * NV5) != 0 { rc = 14 }
+    if rc == 0 {
+        let ci = surface_detrend_zscore(&!nl, NV5, nt)
+        if ci.status != SURFACE_OK { rc = 15 }
+    }
+    if rc == 0 {
+        let ci = surface_detrend_zscore(&!nr, NV5, nt)
+        if ci.status != SURFACE_OK { rc = 15 }
+    }
+    if rc == 0 {
+        let ci = surface_detrend_zscore(&!fl, NV5, nt)
+        if ci.status != SURFACE_OK { rc = 15 }
+    }
+    if rc == 0 {
+        let ci = surface_detrend_zscore(&!fr, NV5, nt)
+        if ci.status != SURFACE_OK { rc = 15 }
+    }
+    if rc == 0 {
+        let ai = annot_parse(read_file(get_arg(4)), file_size(get_arg(4)), &!lab_l)
+        if ai.status != SURFACE_OK || ai.n_vertices != NV5 || ai.n_entries != 101 { rc = 16 }
+    }
+    if rc == 0 {
+        let ai = annot_parse(read_file(get_arg(5)), file_size(get_arg(5)), &!lab_r)
+        if ai.status != SURFACE_OK || ai.n_vertices != NV5 || ai.n_entries != 101 { rc = 17 }
+    }
+    if rc == 0 {
+        if numeric_buffer_resize(&!parc_n, 200 * nt) != 0 { rc = 18 }
+        if numeric_buffer_resize(&!parc_f, 200 * nt) != 0 { rc = 18 }
+        if integer_buffer_resize(&!counts, 200) != 0 { rc = 18 }
+    }
+    if rc == 0 && parcel_accum(&nl, &lab_l, NV5, nt, 0, &!parc_n, &!counts) != 0 { rc = 19 }
+    if rc == 0 && parcel_accum(&nr, &lab_r, NV5, nt, 100, &!parc_n, &!counts) != 0 { rc = 19 }
+    if rc == 0 && parcel_finish(&!parc_n, &counts, nt) != 0 { rc = 20 }
+    if rc == 0 {
+        var zi: i64 = 0
+        while zi < 200 {
+            if integer_buffer_set(&!counts, zi, 0) != 0 { rc = 20 }
+            zi = zi + 1
+        }
+    }
+    if rc == 0 && parcel_accum(&fl, &lab_l, NV5, nt, 0, &!parc_f, &!counts) != 0 { rc = 19 }
+    if rc == 0 && parcel_accum(&fr, &lab_r, NV5, nt, 100, &!parc_f, &!counts) != 0 { rc = 19 }
+    if rc == 0 && parcel_finish(&!parc_f, &counts, nt) != 0 { rc = 20 }
+
+    let ne = fc_edge_count(200)
+    if rc == 0 {
+        if numeric_buffer_resize(&!fc_all, 2 * ne) != 0 { rc = 21 }
+    }
+    if rc == 0 {
+        // fc_stack_row writes at index*ne of a caller-sized buffer;
+        // emulate the second row by asking for index 0 twice would
+        // overwrite, so compute into fc_all with index 0 and 1 over
+        // a two-row view is not available: the kernel indexes the
+        // stack the same way. Use two calls with an offset copy.
+        let fi = fc_stack_row(&parc_n, 0, 200, nt, &!fc_all)
+        if fi.status != FP_OK { rc = 22 }
+    }
+    if rc == 0 {
+        var tmp = numeric_buffer_new(0, BIG)
+        if numeric_buffer_resize(&!tmp, ne) != 0 { rc = 22 }
+        if rc == 0 {
+            let fi = fc_stack_row(&parc_f, 0, 200, nt, &!tmp)
+            if fi.status != FP_OK { rc = 22 }
+        }
+        if rc == 0 {
+            var e: i64 = 0
+            while e < ne {
+                if numeric_buffer_set(&!fc_all, ne + e, numeric_buffer_at(&tmp, e)) != 0 { rc = 22 }
+                e = e + 1
+            }
+        }
+        numeric_buffer_close(tmp)
+    }
+
+    if rc == 0 {
+        // Pearson/median work on plain buffers; stage the halves.
+        var t1 = numeric_buffer_new(0, BIG)
+        var t2 = numeric_buffer_new(0, BIG)
+        if numeric_buffer_resize(&!t1, 2 * NV5) != 0 { rc = 23 }
+        if numeric_buffer_resize(&!t2, 2 * NV5) != 0 { rc = 23 }
+        if rc == 0 {
+            var i: i64 = 0
+            while i < 2 * NV5 {
+                if numeric_buffer_set(&!t1, i, numeric_buffer_at(&tsnr, i)) != 0 { rc = 23 }
+                if numeric_buffer_set(&!t2, i, numeric_buffer_at(&tsnr, 2 * NV5 + i)) != 0 { rc = 23 }
+                i = i + 1
+            }
+        }
+        if rc == 0 {
+            let med_n = median_hist(&t1)
+            let med_f = median_hist(&t2)
+            let spat = pearson(&t1, &t2, 2 * NV5)
+            // FC correlation between the two halves of fc_all.
+            if numeric_buffer_resize(&!t1, ne) != 0 { rc = 24 }
+            if numeric_buffer_resize(&!t2, ne) != 0 { rc = 24 }
+            var fcr: f64 = 0.0 - 2.0
+            if rc == 0 {
+                var e: i64 = 0
+                while e < ne {
+                    if numeric_buffer_set(&!t1, e, numeric_buffer_at(&fc_all, e)) != 0 { rc = 24 }
+                    if numeric_buffer_set(&!t2, e, numeric_buffer_at(&fc_all, ne + e)) != 0 { rc = 24 }
+                    e = e + 1
+                }
+                fcr = pearson(&t1, &t2, ne)
+            }
+            if rc == 0 && numeric_buffer_resize(&!scalars, 5) != 0 { rc = 24 }
+            if numeric_buffer_set(&!scalars, 0, med_n) != 0 { rc = 24 }
+            if numeric_buffer_set(&!scalars, 1, med_f) != 0 { rc = 24 }
+            if numeric_buffer_set(&!scalars, 2, spat) != 0 { rc = 24 }
+            if numeric_buffer_set(&!scalars, 3, fcr) != 0 { rc = 24 }
+            if numeric_buffer_set(&!scalars, 4, nt as f64) != 0 { rc = 24 }
+        }
+        numeric_buffer_close(t1)
+        numeric_buffer_close(t2)
+    }
+
+    if rc == 0 && write_doubles(get_arg(6) + "_tsnr.f64", &tsnr) != 0 { rc = 30 }
+    if rc == 0 && write_doubles(get_arg(6) + "_fc.f64", &fc_all) != 0 { rc = 31 }
+    if rc == 0 {
+        var parcbig = numeric_buffer_new(0, BIG)
+        if numeric_buffer_resize(&!parcbig, 400 * nt) != 0 { rc = 32 }
+        if rc == 0 {
+            var i: i64 = 0
+            while i < 200 * nt {
+                if numeric_buffer_set(&!parcbig, i, numeric_buffer_at(&parc_n, i)) != 0 { rc = 32 }
+                if numeric_buffer_set(&!parcbig, 200 * nt + i, numeric_buffer_at(&parc_f, i)) != 0 { rc = 32 }
+                i = i + 1
+            }
+        }
+        if rc == 0 && write_doubles(get_arg(6) + "_parc.f64", &parcbig) != 0 { rc = 32 }
+        numeric_buffer_close(parcbig)
+    }
+    if rc == 0 && write_doubles(get_arg(6) + "_scalars.f64", &scalars) != 0 { rc = 33 }
+
+    numeric_buffer_close(nl)
+    numeric_buffer_close(nr)
+    numeric_buffer_close(fl)
+    numeric_buffer_close(fr)
+    numeric_buffer_close(tsnr)
+    numeric_buffer_close(parc_n)
+    numeric_buffer_close(parc_f)
+    numeric_buffer_close(fc_all)
+    numeric_buffer_close(scalars)
+    integer_buffer_close(lab_l)
+    integer_buffer_close(lab_r)
+    integer_buffer_close(counts)
+    if rc != 0 {
+        print("PARITY_RUN_FAIL stage=")
+        println(rc)
+        return rc as i32
+    }
+    println("PARITY_RUN_OK")
+    0
+}
+
+

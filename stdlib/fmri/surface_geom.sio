@@ -30,6 +30,7 @@ use collections::integer_buffer::{
     integer_buffer_at, integer_buffer_set
 }
 use fmri::surface_io::{f32_bits_to_f64}
+use fmri::tabular_ingest::{parse_f64_exact}
 
 pub const SGEO_OK: i64 = 0
 pub const SGEO_ERR_SHAPE: i64 = 1    // caller-side dims/counts mismatch
@@ -105,6 +106,237 @@ pub fn fs_surface_parse(raw: string, n_bytes: i64, coords: &!NumericBuffer, face
         i = i + 1
     }
     FsSurfaceInfo { status: SGEO_OK, n_vertices: vnum, n_faces: fnum }
+}
+
+// FreeSurfer volume-geometry trailer. After the face table, real
+// recon-all surfaces carry a big-endian i32 extension head (20, or
+// the triple 2/0/20) followed by eight text lines "key = values" in
+// fixed order: valid, filename, volume, voxelsize, xras, yras,
+// zras, cras. Surface coordinates are tkRAS; scanner RAS is
+// tkRAS + cras, with xras/yras/zras the conformed volume's axis
+// directions and volume its voxel dimensions. Mirrors nibabel's
+// _read_volume_info: an absent or unrecognized trailer is present=0
+// with status OK; a recognized head with malformed lines is
+// SGEO_ERR_FORMAT.
+pub struct FsVolumeGeom {
+    pub status: i64,
+    pub present: i64,
+    pub dim_x: i64, pub dim_y: i64, pub dim_z: i64,
+    pub vox_x: f64, pub vox_y: f64, pub vox_z: f64,
+    pub xras_x: f64, pub xras_y: f64, pub xras_z: f64,
+    pub yras_x: f64, pub yras_y: f64, pub yras_z: f64,
+    pub zras_x: f64, pub zras_y: f64, pub zras_z: f64,
+    pub cras_x: f64, pub cras_y: f64, pub cras_z: f64
+}
+
+fn sgeo_geom_fail(code: i64, present: i64) -> FsVolumeGeom {
+    FsVolumeGeom {
+        status: code, present: present,
+        dim_x: 0, dim_y: 0, dim_z: 0,
+        vox_x: 0.0, vox_y: 0.0, vox_z: 0.0,
+        xras_x: 0.0, xras_y: 0.0, xras_z: 0.0,
+        yras_x: 0.0, yras_y: 0.0, yras_z: 0.0,
+        zras_x: 0.0, zras_y: 0.0, zras_z: 0.0,
+        cras_x: 0.0, cras_y: 0.0, cras_z: 0.0
+    }
+}
+
+fn sgeo_find_byte(raw: string, n: i64, from: i64, target: i64) -> i64 with Panic {
+    var i = from
+    while i < n {
+        if byte_at(raw, i) == target { return i }
+        i = i + 1
+    }
+    -1
+}
+
+// Trim spaces/tabs/CR inside [a, b); returns 1 iff the trimmed span
+// equals the literal key byte for byte.
+fn sgeo_key_eq(raw: string, a0: i64, b0: i64, key: string) -> i64 with Panic {
+    var a = a0
+    var b = b0
+    while a < b && (byte_at(raw, a) == 32 || byte_at(raw, a) == 9) { a = a + 1 }
+    while b > a && (byte_at(raw, b - 1) == 32 || byte_at(raw, b - 1) == 9 || byte_at(raw, b - 1) == 13) { b = b - 1 }
+    if b - a != str_len(key) { return 0 }
+    var i: i64 = 0
+    while i < b - a {
+        if byte_at(raw, a + i) != (str_char_at(key, i) as i64) { return 0 }
+        i = i + 1
+    }
+    1
+}
+
+// One parsed trailer value; ok=0 on any malformation. Scalar
+// results keep the trailer parser free of linear buffers.
+struct SgeoNum { ok: i64, iv: i64, fv: f64 }
+
+// Token k (0-based) of the value span [a, b); separators space/tab/CR.
+struct SgeoSpan { ok: i64, s: i64, e: i64 }
+
+fn sgeo_token(raw: string, a: i64, b: i64, k: i64) -> SgeoSpan with Mut, Panic {
+    var i = a
+    var seen: i64 = -1
+    while i < b {
+        while i < b && (byte_at(raw, i) == 32 || byte_at(raw, i) == 9 || byte_at(raw, i) == 13) { i = i + 1 }
+        if i >= b { break }
+        seen = seen + 1
+        let s = i
+        while i < b && !(byte_at(raw, i) == 32 || byte_at(raw, i) == 9 || byte_at(raw, i) == 13) { i = i + 1 }
+        if seen == k { return SgeoSpan { ok: 1, s: s, e: i } }
+    }
+    SgeoSpan { ok: 0, s: -1, e: -1 }
+}
+
+// Strict decimal-integer token [a, b).
+fn sgeo_parse_i64(raw: string, a: i64, b: i64) -> SgeoNum with Mut, Panic {
+    var i = a
+    var neg = false
+    if i < b && byte_at(raw, i) == 45 { neg = true
+        i = i + 1 }
+    else if i < b && byte_at(raw, i) == 43 { i = i + 1 }
+    if i >= b { return SgeoNum { ok: 0, iv: 0, fv: 0.0 } }
+    var v: i64 = 0
+    while i < b {
+        let c = byte_at(raw, i)
+        if c < 48 || c > 57 { return SgeoNum { ok: 0, iv: 0, fv: 0.0 } }
+        v = v * 10 + (c - 48)
+        i = i + 1
+    }
+    SgeoNum { ok: 1, iv: if neg { 0 - v } else { v }, fv: 0.0 }
+}
+
+// Strict float token [a, b): digit/sign/dot/exponent characters
+// only, then the exact parser; non-finite is a format error.
+fn sgeo_parse_f64(raw: string, a: i64, b: i64) -> SgeoNum with Mut, Panic, Div {
+    if a >= b { return SgeoNum { ok: 0, iv: 0, fv: 0.0 } }
+    var digits: i64 = 0
+    var i = a
+    while i < b {
+        let c = byte_at(raw, i)
+        let okc = (c >= 48 && c <= 57) || c == 45 || c == 43 || c == 46 || c == 101 || c == 69
+        if !okc { return SgeoNum { ok: 0, iv: 0, fv: 0.0 } }
+        if c >= 48 && c <= 57 { digits = digits + 1 }
+        i = i + 1
+    }
+    if digits == 0 { return SgeoNum { ok: 0, iv: 0, fv: 0.0 } }
+    let v = parse_f64_exact(raw, a, b)
+    if !is_finite(v) { return SgeoNum { ok: 0, iv: 0, fv: 0.0 } }
+    SgeoNum { ok: 1, iv: 0, fv: v }
+}
+
+// One "key = ..." line starting at `ls`: next = offset of the next
+// line, or -1 on malformation. is_int selects the value shape:
+// 2 = string value (key only), 1 = integer triplet, 0 = float
+// triplet. A fourth token is a format error.
+struct SgeoLine { next: i64, i0: i64, i1: i64, i2: i64, f0: f64, f1: f64, f2: f64 }
+
+fn sgeo_line_fail() -> SgeoLine {
+    SgeoLine { next: -1, i0: 0, i1: 0, i2: 0, f0: 0.0, f1: 0.0, f2: 0.0 }
+}
+
+fn sgeo_geom_line(raw: string, n: i64, ls: i64, key: string, is_int: i64) -> SgeoLine with Mut, Panic, Div {
+    let nl = sgeo_find_byte(raw, n, ls, 10)
+    let le = if nl < 0 { n } else { nl }
+    let nx = if nl < 0 { n } else { nl + 1 }
+    let eq = sgeo_find_byte(raw, le, ls, 61)
+    if eq < 0 { return sgeo_line_fail() }
+    if sgeo_key_eq(raw, ls, eq, key) != 1 { return sgeo_line_fail() }
+    if is_int == 2 {
+        return SgeoLine { next: nx, i0: 0, i1: 0, i2: 0, f0: 0.0, f1: 0.0, f2: 0.0 }
+    }
+    let t3 = sgeo_token(raw, eq + 1, le, 3)
+    if t3.ok != 0 { return sgeo_line_fail() }
+    let t0 = sgeo_token(raw, eq + 1, le, 0)
+    let t1 = sgeo_token(raw, eq + 1, le, 1)
+    let t2 = sgeo_token(raw, eq + 1, le, 2)
+    if t0.ok != 1 || t1.ok != 1 || t2.ok != 1 { return sgeo_line_fail() }
+    if is_int == 1 {
+        let p0 = sgeo_parse_i64(raw, t0.s, t0.e)
+        let p1 = sgeo_parse_i64(raw, t1.s, t1.e)
+        let p2 = sgeo_parse_i64(raw, t2.s, t2.e)
+        if p0.ok != 1 || p1.ok != 1 || p2.ok != 1 { return sgeo_line_fail() }
+        SgeoLine { next: nx, i0: p0.iv, i1: p1.iv, i2: p2.iv, f0: 0.0, f1: 0.0, f2: 0.0 }
+    } else {
+        let p0 = sgeo_parse_f64(raw, t0.s, t0.e)
+        let p1 = sgeo_parse_f64(raw, t1.s, t1.e)
+        let p2 = sgeo_parse_f64(raw, t2.s, t2.e)
+        if p0.ok != 1 || p1.ok != 1 || p2.ok != 1 { return sgeo_line_fail() }
+        SgeoLine { next: nx, i0: 0, i1: 0, i2: 0, f0: p0.fv, f1: p1.fv, f2: p2.fv }
+    }
+}
+
+pub fn fs_surface_volume_geom(raw: string, n_bytes: i64) -> FsVolumeGeom with Alloc, Mut, Panic, Div {
+    let n = n_bytes
+    if n < 3 { return sgeo_geom_fail(SGEO_ERR_FORMAT, 0) }
+    let magic = (byte_at(raw, 0) << 16) | (byte_at(raw, 1) << 8) | byte_at(raw, 2)
+    if magic != 16777214 { return sgeo_geom_fail(SGEO_ERR_FORMAT, 0) }
+    var p = skip_line(raw, n, 3)
+    if p < 0 { return sgeo_geom_fail(SGEO_ERR_FORMAT, 0) }
+    p = skip_line(raw, n, p)
+    if p < 0 || p + 8 > n { return sgeo_geom_fail(SGEO_ERR_FORMAT, 0) }
+    let vnum = be32(raw, p)
+    let fnum = be32(raw, p + 4)
+    if vnum < 3 || vnum > 2000000 || fnum < 1 || fnum > 4000000 { return sgeo_geom_fail(SGEO_ERR_FORMAT, 0) }
+    let coord0 = p + 8
+    let face0 = coord0 + 12 * vnum
+    let tail = face0 + 12 * fnum
+    if tail > n { return sgeo_geom_fail(SGEO_ERR_FORMAT, 0) }
+    if tail == n { return sgeo_geom_fail(SGEO_OK, 0) }
+    if tail + 4 > n { return sgeo_geom_fail(SGEO_ERR_FORMAT, 0) }
+    let head = be32(raw, tail)
+    var ls: i64 = -1
+    if head == 20 { ls = tail + 4 }
+    else if head == 2 {
+        if tail + 12 > n { return sgeo_geom_fail(SGEO_ERR_FORMAT, 0) }
+        if be32(raw, tail + 4) == 0 && be32(raw, tail + 8) == 20 { ls = tail + 12 }
+    }
+    if ls < 0 { return sgeo_geom_fail(SGEO_OK, 0) }
+    // valid / filename are string pairs: only the key is validated.
+    let l_valid = sgeo_geom_line(raw, n, ls, "valid", 2)
+    if l_valid.next < 0 { return sgeo_geom_fail(SGEO_ERR_FORMAT, 1) }
+    let l_name = sgeo_geom_line(raw, n, l_valid.next, "filename", 2)
+    if l_name.next < 0 { return sgeo_geom_fail(SGEO_ERR_FORMAT, 1) }
+    let l_vol = sgeo_geom_line(raw, n, l_name.next, "volume", 1)
+    if l_vol.next < 0 { return sgeo_geom_fail(SGEO_ERR_FORMAT, 1) }
+    let dx = l_vol.i0
+    let dy = l_vol.i1
+    let dz = l_vol.i2
+    let l_vox = sgeo_geom_line(raw, n, l_vol.next, "voxelsize", 0)
+    if l_vox.next < 0 { return sgeo_geom_fail(SGEO_ERR_FORMAT, 1) }
+    let vx = l_vox.f0
+    let vy = l_vox.f1
+    let vz = l_vox.f2
+    let l_xras = sgeo_geom_line(raw, n, l_vox.next, "xras", 0)
+    if l_xras.next < 0 { return sgeo_geom_fail(SGEO_ERR_FORMAT, 1) }
+    let xx = l_xras.f0
+    let xy = l_xras.f1
+    let xz = l_xras.f2
+    let l_yras = sgeo_geom_line(raw, n, l_xras.next, "yras", 0)
+    if l_yras.next < 0 { return sgeo_geom_fail(SGEO_ERR_FORMAT, 1) }
+    let yx = l_yras.f0
+    let yy = l_yras.f1
+    let yz = l_yras.f2
+    let l_zras = sgeo_geom_line(raw, n, l_yras.next, "zras", 0)
+    if l_zras.next < 0 { return sgeo_geom_fail(SGEO_ERR_FORMAT, 1) }
+    let zx = l_zras.f0
+    let zy = l_zras.f1
+    let zz = l_zras.f2
+    let l_cras = sgeo_geom_line(raw, n, l_zras.next, "cras", 0)
+    if l_cras.next < 0 { return sgeo_geom_fail(SGEO_ERR_FORMAT, 1) }
+    let cx = l_cras.f0
+    let cy = l_cras.f1
+    let cz = l_cras.f2
+    if dx < 1 || dy < 1 || dz < 1 { return sgeo_geom_fail(SGEO_ERR_FORMAT, 1) }
+    if !(vx > 0.0) || !(vy > 0.0) || !(vz > 0.0) { return sgeo_geom_fail(SGEO_ERR_FORMAT, 1) }
+    FsVolumeGeom {
+        status: SGEO_OK, present: 1,
+        dim_x: dx, dim_y: dy, dim_z: dz,
+        vox_x: vx, vox_y: vy, vox_z: vz,
+        xras_x: xx, xras_y: xy, xras_z: xz,
+        yras_x: yx, yras_y: yy, yras_z: yz,
+        zras_x: zx, zras_y: zy, zras_z: zz,
+        cras_x: cx, cras_y: cy, cras_z: cz
+    }
 }
 
 fn sgeo_accum(out: &!NumericBuffer, vtx: i64, nx: f64, ny: f64, nz: f64) -> bool with Mut, Panic {

@@ -1,0 +1,363 @@
+// L11/B7 parity verdict aggregator (pre-registration:
+// experiments/l11_b7/PREREG.md). Reads the 30 native-chain meta
+// dumps, the 30 parity_run metric dumps, and the prepared
+// fMRIPrep FD columns; scores every registered tolerance and
+// falsifier; prints CHECK lines (1 = hold) and dumps all values.
+//
+// usage: parity_score <native_dir> <metrics_dir> <prep_dir> <out.f64>
+// Files: <native_dir>/sub-00S_run-0R_meta.f64
+//        <metrics_dir>/sub-00S_run-0R_{scalars,parc}.f64
+//        <prep_dir>/sub-00S_run-0R_fd_fmriprep.f64
+//
+// out.f64 layout:
+//   [0] runs scored            [1] tSNR-ratio in-band count
+//   [2] median tSNR spatial r  [3] median FC r
+//   [4] median FD r            [5] min FD r
+//   [6] BBR geometry failures  [7] BBR cost-decrease failures
+//   [8] I_diff native          [9] I_diff fMRIPrep
+//   [10] permutation p native  [11] permutation p fMRIPrep
+//   [12] median tSNR ratio     [13] min FC r
+//   [14] min tSNR spatial r    [15] max |FD mean ratio - 1|
+
+use math::pure::{sqrt, is_finite, abs}
+use collections::numeric_buffer::{
+    NumericBuffer, numeric_buffer_new, numeric_buffer_resize, numeric_buffer_len,
+    numeric_buffer_at, numeric_buffer_set, numeric_buffer_close
+}
+use fmri::fingerprint::{
+    fc_stack_row, fc_edge_count, similarity_matrix, identifiability,
+    identifiability_permutation, FP_OK
+}
+
+const BIG: i64 = 1073741824
+
+fn raw_byte(src: string, idx: i64) -> i64 {
+    if idx < 0 { return 0 }
+    let v = src[idx as usize] as i64
+    if v < 0 { v + 256 } else { v }
+}
+
+fn read_doubles(path: string, out: &!NumericBuffer) -> i64 with IO, Alloc, Mut, Panic, Div {
+    let size = file_size(path)
+    if size <= 0 || size % 8 != 0 { return 0 - 1 }
+    let raw = read_file(path)
+    let n = size / 8
+    if numeric_buffer_resize(out, n) != 0 { return 0 - 2 }
+    var i: i64 = 0
+    while i < n {
+        var bits: i64 = 0
+        var b: i64 = 0
+        while b < 8 {
+            bits = bits | (raw_byte(raw, i * 8 + b) << (b * 8))
+            b = b + 1
+        }
+        if numeric_buffer_set(out, i, bits_to_f64(bits)) != 0 { return 0 - 2 }
+        i = i + 1
+    }
+    n
+}
+
+fn write_doubles(path: string, data: &NumericBuffer) -> i64 with IO, Mut, Panic {
+    let n = numeric_buffer_len(data)
+    var buf: [i8; 8388608] = [0; 8388608]
+    if n * 8 > 8388608 { return 0 - 3 }
+    var i: i64 = 0
+    while i < n {
+        let bits = f64_to_bits(numeric_buffer_at(data, i))
+        var b: i64 = 0
+        while b < 8 {
+            buf[i * 8 + b] = ((bits >> (b * 8)) & 255) as i8
+            b = b + 1
+        }
+        i = i + 1
+    }
+    if write_file(path, buf, n * 8) < 0 { return 0 - 4 }
+    0
+}
+
+fn sub_name(s: i64) -> string {
+    if s == 0 { return "sub-001" }
+    if s == 1 { return "sub-002" }
+    if s == 2 { return "sub-003" }
+    if s == 3 { return "sub-004" }
+    "sub-005"
+}
+
+fn run_name(r: i64) -> string {
+    if r == 0 { return "run-01" }
+    if r == 1 { return "run-02" }
+    if r == 2 { return "run-03" }
+    if r == 3 { return "run-04" }
+    if r == 4 { return "run-05" }
+    "run-06"
+}
+
+// Exact median of up to 30 scalars by insertion sort.
+fn median30(vals: &[f64; 30], n: i64) -> f64 with Mut, Panic, Div {
+    var a: [f64; 30] = [0.0; 30]
+    var i: i64 = 0
+    while i < n {
+        a[i as usize] = vals[i as usize]
+        i = i + 1
+    }
+    i = 1
+    while i < n {
+        let key = a[i as usize]
+        var j = i - 1
+        while j >= 0 && a[j as usize] > key {
+            a[(j + 1) as usize] = a[j as usize]
+            j = j - 1
+        }
+        a[(j + 1) as usize] = key
+        i = i + 1
+    }
+    if n % 2 == 1 { return a[(n / 2) as usize] }
+    (a[(n / 2 - 1) as usize] + a[(n / 2) as usize]) * 0.5
+}
+
+fn pearson_range(a: &NumericBuffer, a_off: i64, b: &NumericBuffer, n: i64) -> f64 with Mut, Panic, Div {
+    var ma = 0.0
+    var mb = 0.0
+    var i: i64 = 0
+    while i < n {
+        ma = ma + numeric_buffer_at(a, a_off + i)
+        mb = mb + numeric_buffer_at(b, i)
+        i = i + 1
+    }
+    ma = ma / (n as f64)
+    mb = mb / (n as f64)
+    var sab = 0.0
+    var saa = 0.0
+    var sbb = 0.0
+    i = 0
+    while i < n {
+        let da = numeric_buffer_at(a, a_off + i) - ma
+        let db = numeric_buffer_at(b, i) - mb
+        sab = sab + da * db
+        saa = saa + da * da
+        sbb = sbb + db * db
+        i = i + 1
+    }
+    if !(saa > 0.0) || !(sbb > 0.0) || !is_finite(sab) { return 0.0 - 2.0 }
+    sab / sqrt(saa * sbb)
+}
+
+fn check(id: i64, ok: i64) with IO {
+    print("CHECK ")
+    println(id)
+    println(ok)
+}
+
+fn main() -> i32 with IO, Alloc, Mut, Panic, Div {
+    if arg_count() != 4 {
+        println("usage: parity_score <native_dir> <metrics_dir> <prep_dir> <out.f64>")
+        return 64
+    }
+    var meta = numeric_buffer_new(0, BIG)
+    var scal = numeric_buffer_new(0, BIG)
+    var parc = numeric_buffer_new(0, BIG)
+    var fdf = numeric_buffer_new(0, BIG)
+    var stack_an = numeric_buffer_new(0, BIG)
+    var stack_bn = numeric_buffer_new(0, BIG)
+    var stack_af = numeric_buffer_new(0, BIG)
+    var stack_bf = numeric_buffer_new(0, BIG)
+    var fc_an = numeric_buffer_new(0, BIG)
+    var fc_bn = numeric_buffer_new(0, BIG)
+    var fc_af = numeric_buffer_new(0, BIG)
+    var fc_bf = numeric_buffer_new(0, BIG)
+    var sim = numeric_buffer_new(0, BIG)
+    var outv = numeric_buffer_new(0, BIG)
+    var rc: i64 = 0
+    let nt: i64 = 410
+    let nhalf: i64 = 3 * nt
+    let ne = fc_edge_count(200)
+    if numeric_buffer_resize(&!stack_an, 5 * 200 * nhalf) != 0 { rc = 1 }
+    if numeric_buffer_resize(&!stack_bn, 5 * 200 * nhalf) != 0 { rc = 1 }
+    if numeric_buffer_resize(&!stack_af, 5 * 200 * nhalf) != 0 { rc = 1 }
+    if numeric_buffer_resize(&!stack_bf, 5 * 200 * nhalf) != 0 { rc = 1 }
+    if numeric_buffer_resize(&!fc_an, 5 * ne) != 0 { rc = 1 }
+    if numeric_buffer_resize(&!fc_bn, 5 * ne) != 0 { rc = 1 }
+    if numeric_buffer_resize(&!fc_af, 5 * ne) != 0 { rc = 1 }
+    if numeric_buffer_resize(&!fc_bf, 5 * ne) != 0 { rc = 1 }
+
+    var ratios: [f64; 30] = [0.0; 30]
+    var spats: [f64; 30] = [0.0; 30]
+    var fcrs: [f64; 30] = [0.0; 30]
+    var fdrs: [f64; 30] = [0.0; 30]
+    var in_band: i64 = 0
+    var geom_fail: i64 = 0
+    var decrease_fail: i64 = 0
+    var nonfinite: i64 = 0
+    var max_fd_ratio_dev: f64 = 0.0
+    var idx: i64 = 0
+    var s: i64 = 0
+    while s < 5 && rc == 0 {
+        var r: i64 = 0
+        while r < 6 && rc == 0 {
+            let base = sub_name(s) + "_" + run_name(r)
+            if read_doubles(get_arg(0) + "/" + base + "_meta.f64", &!meta) < 29 + 7 * nt { rc = 2 }
+            if rc == 0 && read_doubles(get_arg(1) + "/" + base + "_scalars.f64", &!scal) != 5 { rc = 3 }
+            if rc == 0 && read_doubles(get_arg(1) + "/" + base + "_parc.f64", &!parc) != 400 * nt { rc = 4 }
+            if rc == 0 && read_doubles(get_arg(2) + "/" + base + "_fd_fmriprep.f64", &!fdf) != nt { rc = 5 }
+            if rc == 0 {
+                if (numeric_buffer_at(&meta, 0) as i64) != nt { rc = 6 }
+            }
+            if rc == 0 {
+                let ratio = numeric_buffer_at(&scal, 0) / numeric_buffer_at(&scal, 1)
+                ratios[idx as usize] = ratio
+                if ratio >= 0.85 && ratio <= 1.10 { in_band = in_band + 1 }
+                spats[idx as usize] = numeric_buffer_at(&scal, 2)
+                fcrs[idx as usize] = numeric_buffer_at(&scal, 3)
+                var fi: i64 = 0
+                while fi < 5 {
+                    if !is_finite(numeric_buffer_at(&scal, fi)) { nonfinite = nonfinite + 1 }
+                    fi = fi + 1
+                }
+                // BBR geometry falsifiers from the chain meta.
+                if numeric_buffer_at(&meta, 24) < numeric_buffer_at(&meta, 23) { decrease_fail = decrease_fail + 1 }
+                if numeric_buffer_at(&meta, 28 + 7 * nt) == 1.0 {
+                    if numeric_buffer_at(&meta, 24) < numeric_buffer_at(&meta, 27 + 7 * nt) - 0.005 { geom_fail = geom_fail + 1 }
+                }
+                // FD correlation vs the prepared fMRIPrep column.
+                fdrs[idx as usize] = pearson_range(&meta, 27 + 6 * nt, &fdf, nt)
+                var mfd_n = 0.0
+                var mfd_f = 0.0
+                var ti: i64 = 0
+                while ti < nt {
+                    mfd_n = mfd_n + numeric_buffer_at(&meta, 27 + 6 * nt + ti)
+                    mfd_f = mfd_f + numeric_buffer_at(&fdf, ti)
+                    ti = ti + 1
+                }
+                if mfd_f > 0.0 {
+                    let dev = abs(mfd_n / mfd_f - 1.0)
+                    if dev > max_fd_ratio_dev { max_fd_ratio_dev = dev }
+                }
+                // Half stacks for I_diff: runs 1-3 -> A, 4-6 -> B.
+                let half_base = s * 200 * nhalf
+                let run_off = (r % 3) * nt
+                var p: i64 = 0
+                while p < 200 {
+                    var t2: i64 = 0
+                    while t2 < nt {
+                        let vn = numeric_buffer_at(&parc, p * nt + t2)
+                        let vf = numeric_buffer_at(&parc, 200 * nt + p * nt + t2)
+                        let dst = half_base + p * nhalf + run_off + t2
+                        if r < 3 {
+                            if numeric_buffer_set(&!stack_an, dst, vn) != 0 { rc = 7 }
+                            if numeric_buffer_set(&!stack_af, dst, vf) != 0 { rc = 7 }
+                        } else {
+                            if numeric_buffer_set(&!stack_bn, dst, vn) != 0 { rc = 7 }
+                            if numeric_buffer_set(&!stack_bf, dst, vf) != 0 { rc = 7 }
+                        }
+                        t2 = t2 + 1
+                    }
+                    p = p + 1
+                }
+            }
+            idx = idx + 1
+            r = r + 1
+        }
+        s = s + 1
+    }
+
+    var id_nat: f64 = 0.0
+    var id_fmri: f64 = 0.0
+    var p_nat: f64 = 1.0
+    var p_fmri: f64 = 1.0
+    if rc == 0 {
+        var s2: i64 = 0
+        while s2 < 5 && rc == 0 {
+            if fc_stack_row(&stack_an, s2, 200, nhalf, &!fc_an).status != FP_OK { rc = 8 }
+            if rc == 0 && fc_stack_row(&stack_bn, s2, 200, nhalf, &!fc_bn).status != FP_OK { rc = 8 }
+            if rc == 0 && fc_stack_row(&stack_af, s2, 200, nhalf, &!fc_af).status != FP_OK { rc = 8 }
+            if rc == 0 && fc_stack_row(&stack_bf, s2, 200, nhalf, &!fc_bf).status != FP_OK { rc = 8 }
+            s2 = s2 + 1
+        }
+    }
+    if rc == 0 {
+        if similarity_matrix(&fc_an, &fc_bn, 5, ne, &!sim) != FP_OK { rc = 9 }
+        if rc == 0 {
+            let ob = identifiability(&sim, 5)
+            let pm = identifiability_permutation(&sim, 5)
+            if ob.status != FP_OK || pm.status != FP_OK { rc = 9 }
+            id_nat = ob.i_diff
+            p_nat = pm.p
+        }
+    }
+    if rc == 0 {
+        if similarity_matrix(&fc_af, &fc_bf, 5, ne, &!sim) != FP_OK { rc = 9 }
+        if rc == 0 {
+            let ob = identifiability(&sim, 5)
+            let pm = identifiability_permutation(&sim, 5)
+            if ob.status != FP_OK || pm.status != FP_OK { rc = 9 }
+            id_fmri = ob.i_diff
+            p_fmri = pm.p
+        }
+    }
+
+    if rc == 0 {
+        let med_ratio = median30(&ratios, 30)
+        let med_spat = median30(&spats, 30)
+        let med_fcr = median30(&fcrs, 30)
+        let med_fdr = median30(&fdrs, 30)
+        var min_fdr = fdrs[0]
+        var min_fcr = fcrs[0]
+        var min_spat = spats[0]
+        var i2: i64 = 1
+        while i2 < 30 {
+            if fdrs[i2 as usize] < min_fdr { min_fdr = fdrs[i2 as usize] }
+            if fcrs[i2 as usize] < min_fcr { min_fcr = fcrs[i2 as usize] }
+            if spats[i2 as usize] < min_spat { min_spat = spats[i2 as usize] }
+            i2 = i2 + 1
+        }
+        if numeric_buffer_resize(&!outv, 16) != 0 { rc = 10 }
+        if numeric_buffer_set(&!outv, 0, 30.0) != 0 { rc = 10 }
+        if numeric_buffer_set(&!outv, 1, in_band as f64) != 0 { rc = 10 }
+        if numeric_buffer_set(&!outv, 2, med_spat) != 0 { rc = 10 }
+        if numeric_buffer_set(&!outv, 3, med_fcr) != 0 { rc = 10 }
+        if numeric_buffer_set(&!outv, 4, med_fdr) != 0 { rc = 10 }
+        if numeric_buffer_set(&!outv, 5, min_fdr) != 0 { rc = 10 }
+        if numeric_buffer_set(&!outv, 6, geom_fail as f64) != 0 { rc = 10 }
+        if numeric_buffer_set(&!outv, 7, decrease_fail as f64) != 0 { rc = 10 }
+        if numeric_buffer_set(&!outv, 8, id_nat) != 0 { rc = 10 }
+        if numeric_buffer_set(&!outv, 9, id_fmri) != 0 { rc = 10 }
+        if numeric_buffer_set(&!outv, 10, p_nat) != 0 { rc = 10 }
+        if numeric_buffer_set(&!outv, 11, p_fmri) != 0 { rc = 10 }
+        if numeric_buffer_set(&!outv, 12, med_ratio) != 0 { rc = 10 }
+        if numeric_buffer_set(&!outv, 13, min_fcr) != 0 { rc = 10 }
+        if numeric_buffer_set(&!outv, 14, min_spat) != 0 { rc = 10 }
+        if numeric_buffer_set(&!outv, 15, max_fd_ratio_dev) != 0 { rc = 10 }
+        if rc == 0 && write_doubles(get_arg(3), &outv) != 0 { rc = 11 }
+        // Registered verdicts.
+        check(1, if in_band >= 27 { 1 } else { 0 })
+        check(2, if med_spat >= 0.90 { 1 } else { 0 })
+        check(3, if med_fcr >= 0.85 { 1 } else { 0 })
+        check(4, if abs(id_nat - id_fmri) <= 0.10 && id_nat > 0.0 && id_fmri > 0.0 && p_nat < 0.05 && p_fmri < 0.05 { 1 } else { 0 })
+        check(5, if med_fdr >= 0.90 { 1 } else { 0 })
+        check(6, if geom_fail <= 6 { 1 } else { 0 })
+        check(7, if decrease_fail == 0 && nonfinite == 0 { 1 } else { 0 })
+    }
+
+    numeric_buffer_close(meta)
+    numeric_buffer_close(scal)
+    numeric_buffer_close(parc)
+    numeric_buffer_close(fdf)
+    numeric_buffer_close(stack_an)
+    numeric_buffer_close(stack_bn)
+    numeric_buffer_close(stack_af)
+    numeric_buffer_close(stack_bf)
+    numeric_buffer_close(fc_an)
+    numeric_buffer_close(fc_bn)
+    numeric_buffer_close(fc_af)
+    numeric_buffer_close(fc_bf)
+    numeric_buffer_close(sim)
+    numeric_buffer_close(outv)
+    if rc != 0 {
+        print("PARITY_SCORE_FAIL stage=")
+        println(rc)
+        return rc as i32
+    }
+    println("PARITY_SCORE_OK")
+    0
+}
+
