@@ -1,0 +1,174 @@
+// L11/B6 driver: ribbon-sample a fixture BOLD series onto white/pial
+// surfaces under a given alignment, then resample the sampled series
+// from the native sphere to a rotated fsaverage5-density sphere, for
+// the C++23 twin (tests/stdlib/fmri/twins/b6_surface_sample_twin.cpp).
+//
+// usage: surf_b6_eval <lh.white> <lh.pial> <series.f64> <sphere_src>
+//                     <sphere_tgt> <sampled_out.f64> <resampled_out.f64>
+//                     <meta_out.f64>
+//
+// Series layout: nx ny nz nt dx dy dz, alignment params (6), then the
+// volumes (time-major). Fractions 0..1 step 0.25, matching the twin.
+// Meta dump: used_vertices, empty_vertices, matched, clamped, unmatched.
+
+use collections::numeric_buffer::{
+    NumericBuffer, numeric_buffer_new, numeric_buffer_resize, numeric_buffer_len,
+    numeric_buffer_at, numeric_buffer_set, numeric_buffer_close
+}
+use collections::integer_buffer::{
+    IntegerBuffer, integer_buffer_new, integer_buffer_close
+}
+use fmri::nifti::{
+    nifti_volume_new, nifti_volume_set_spacing, nifti_volume_status,
+    nifti_volume_set, nifti_volume_close
+}
+use fmri::surface_geom::{fs_surface_parse, SGEO_OK}
+use fmri::surface_sample::{surf_sample_volume, surf_resample_sphere, SSMP_OK}
+
+fn raw_byte(src: string, idx: i64) -> i64 {
+    if idx < 0 { return 0 }
+    let v = src[idx as usize] as i64
+    if v < 0 { v + 256 } else { v }
+}
+
+fn read_doubles(path: string, out: &!NumericBuffer) -> i64 with IO, Alloc, Mut, Panic, Div {
+    let size = file_size(path)
+    if size <= 0 || size % 8 != 0 { return 0 - 1 }
+    let raw = read_file(path)
+    let n = size / 8
+    if numeric_buffer_resize(out, n) != 0 { return 0 - 2 }
+    var i: i64 = 0
+    while i < n {
+        var bits: i64 = 0
+        var b: i64 = 0
+        while b < 8 {
+            bits = bits | (raw_byte(raw, i * 8 + b) << (b * 8))
+            b = b + 1
+        }
+        if numeric_buffer_set(out, i, bits_to_f64(bits)) != 0 { return 0 - 2 }
+        i = i + 1
+    }
+    n
+}
+
+fn write_doubles(path: string, data: &NumericBuffer, cap_ok: bool) -> i64 with IO, Mut, Panic {
+    let n = numeric_buffer_len(data)
+    if n * 8 > 8388608 { return 0 - 3 }
+    if !cap_ok { return 0 - 3 }
+    var buf: [i8; 8388608] = [0; 8388608]
+    var i: i64 = 0
+    while i < n {
+        let bits = f64_to_bits(numeric_buffer_at(data, i))
+        var b: i64 = 0
+        while b < 8 {
+            buf[i * 8 + b] = ((bits >> (b * 8)) & 255) as i8
+            b = b + 1
+        }
+        i = i + 1
+    }
+    if write_file(path, buf, n * 8) < 0 { return 0 - 4 }
+    0
+}
+
+fn main() -> i32 with IO, Alloc, Mut, Panic, Div {
+    if arg_count() != 8 {
+        println("usage: surf_b6_eval <lh.white> <lh.pial> <series.f64> <sphere_src> <sphere_tgt> <sampled_out.f64> <resampled_out.f64> <meta_out.f64>")
+        return 64
+    }
+    var white = numeric_buffer_new(0, 268435456)
+    var pial = numeric_buffer_new(0, 268435456)
+    var ssrc = numeric_buffer_new(0, 268435456)
+    var stgt = numeric_buffer_new(0, 268435456)
+    var all = numeric_buffer_new(0, 268435456)
+    var params = numeric_buffer_new(0, 268435456)
+    var sampled = numeric_buffer_new(0, 268435456)
+    var resampled = numeric_buffer_new(0, 268435456)
+    var meta = numeric_buffer_new(0, 268435456)
+    var fwhite = integer_buffer_new(0, 268435456)
+    var fpial = integer_buffer_new(0, 268435456)
+    var fssrc = integer_buffer_new(0, 268435456)
+    var fstgt = integer_buffer_new(0, 268435456)
+    var rc: i64 = 0
+    let iw = fs_surface_parse(read_file(get_arg(0)), file_size(get_arg(0)), &!white, &!fwhite)
+    let ip = fs_surface_parse(read_file(get_arg(1)), file_size(get_arg(1)), &!pial, &!fpial)
+    let isrc = fs_surface_parse(read_file(get_arg(3)), file_size(get_arg(3)), &!ssrc, &!fssrc)
+    let itgt = fs_surface_parse(read_file(get_arg(4)), file_size(get_arg(4)), &!stgt, &!fstgt)
+    if iw.status != SGEO_OK || ip.status != SGEO_OK || isrc.status != SGEO_OK || itgt.status != SGEO_OK {
+        rc = 2
+    } else if iw.n_vertices != ip.n_vertices || iw.n_vertices != isrc.n_vertices {
+        rc = 3
+    } else {
+        let n_all = read_doubles(get_arg(2), &!all)
+        if n_all < 13 {
+            rc = 4
+        } else {
+            let nx = numeric_buffer_at(&all, 0) as i64
+            let ny = numeric_buffer_at(&all, 1) as i64
+            let nz = numeric_buffer_at(&all, 2) as i64
+            let nt = numeric_buffer_at(&all, 3) as i64
+            let dx = numeric_buffer_at(&all, 4)
+            let dy = numeric_buffer_at(&all, 5)
+            let dz = numeric_buffer_at(&all, 6)
+            if nx <= 0 || ny <= 0 || nz <= 0 || nt <= 0 || n_all != 13 + nx * ny * nz * nt || numeric_buffer_resize(&!params, 6) != 0 {
+                rc = 5
+            } else {
+                var j: i64 = 0
+                while j < 6 {
+                    let _s = numeric_buffer_set(&!params, j, numeric_buffer_at(&all, 7 + j))
+                    j = j + 1
+                }
+                var vol = nifti_volume_new(nx, ny, nz, nt, 268435456)
+                if nifti_volume_status(&vol) != 0 {
+                    rc = 6
+                } else {
+                    nifti_volume_set_spacing(&!vol, dx, dy, dz, 1.0)
+                    var i: i64 = 0
+                    while i < nx * ny * nz * nt {
+                        let _u = nifti_volume_set(&!vol, i, numeric_buffer_at(&all, 13 + i))
+                        i = i + 1
+                    }
+                    let sinfo = surf_sample_volume(&vol, &white, &pial, iw.n_vertices, &params, 0.0, 1.0, 0.25, &!sampled)
+                    if sinfo.status != SSMP_OK {
+                        print("B6_EVAL_ERR sample=")
+                        println(sinfo.status)
+                        rc = 7
+                    } else if write_doubles(get_arg(5), &sampled, true) != 0 {
+                        rc = 8
+                    } else {
+                        let rinfo = surf_resample_sphere(&ssrc, &fssrc, isrc.n_vertices, isrc.n_faces, &stgt, itgt.n_vertices, &sampled, nt, &!resampled, 268435456)
+                        if rinfo.status != SSMP_OK {
+                            print("B6_EVAL_ERR resample=")
+                            println(rinfo.status)
+                            rc = 9
+                        } else if numeric_buffer_resize(&!meta, 5) != 0 {
+                            rc = 10
+                        } else {
+                            let _a = numeric_buffer_set(&!meta, 0, sinfo.used_vertices as f64)
+                            let _b = numeric_buffer_set(&!meta, 1, sinfo.empty_vertices as f64)
+                            let _c = numeric_buffer_set(&!meta, 2, rinfo.matched as f64)
+                            let _d = numeric_buffer_set(&!meta, 3, rinfo.clamped as f64)
+                            let _e = numeric_buffer_set(&!meta, 4, rinfo.unmatched as f64)
+                            if write_doubles(get_arg(6), &resampled, true) != 0 { rc = 11 }
+                            if rc == 0 && write_doubles(get_arg(7), &meta, true) != 0 { rc = 12 }
+                        }
+                    }
+                }
+                nifti_volume_close(vol)
+            }
+        }
+    }
+    numeric_buffer_close(white)
+    numeric_buffer_close(pial)
+    numeric_buffer_close(ssrc)
+    numeric_buffer_close(stgt)
+    numeric_buffer_close(all)
+    numeric_buffer_close(params)
+    numeric_buffer_close(sampled)
+    numeric_buffer_close(resampled)
+    numeric_buffer_close(meta)
+    integer_buffer_close(fwhite)
+    integer_buffer_close(fpial)
+    integer_buffer_close(fssrc)
+    integer_buffer_close(fstgt)
+    rc as i32
+}

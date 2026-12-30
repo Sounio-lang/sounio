@@ -17,7 +17,7 @@ function check(w,s,f){
  assert.equal(fmri.length,1,'keep the fMRI gates together');
  assert(fmri[0].includes("\n        if: matrix.group == 'core'\n"),'run fMRI on core');
  assert.deepEqual(fmri[0].split('        run: |\n')[1]?.trim().split(/\n */),[
-  'smyrnis_s0_sl1','smyrnis_s1_s3','smyrnis_s4','smyrnis_phase0','a1_surface','a2_fingerprint','b1_nifti','b2_slice_timing','b3_motion','b4_confounds','b5_bbr'
+  'smyrnis_s0_sl1','smyrnis_s1_s3','smyrnis_s4','smyrnis_phase0','a1_surface','a2_fingerprint','b1_nifti','b2_slice_timing','b3_motion','b4_confounds','b5_bbr','b6_surface_sample'
  ].map(name=>'bash scripts/ci/fmri_'+name+'_gate.sh'),'fMRI gate inventory or order changed');
  assert(block.includes('name: stdlib-deep-science-${{ matrix.group }}-${{ github.sha }}-${{ github.run_attempt }}'),'partition artifact collision');
  assert(s.includes('case "$group" in all|core|integration|reference-controls) ;; *) echo "invalid STDLIB_DEEP_GROUP" >&2; exit 64 ;; esac'),'unknown groups must fail');
