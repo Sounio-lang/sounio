@@ -105,6 +105,7 @@ cat >"$WORK/export.sio" <<'SIO'
 extern "C" from "libd05_b.so" {
     fn d05_shared(n: i64) -> i64
 }
+pub fn mixed(x: f64, y: i64, z: f64) -> f64 { x + (y as f64) + z }
 pub fn baseline(x: i64) -> i64 { x + 1 }
 pub fn observed(x: i64) -> i64 with IO { d05_shared(x) }
 SIO
@@ -135,4 +136,62 @@ readelf -Wr "$WORK/libobserve.so" >"$WORK/relocations"
 grep -Eq 'R_X86_64_GLOB_DAT.* dlsym ' "$WORK/relocations"
 "$cc" "$WORK/client.c" -L"$WORK" -lobserve -o "$WORK/client-so"
 LD_PRELOAD="$WORK/libd05_a.so" "$WORK/client-so"
+# The C caller keeps RBX live across a normal arithmetic function, then
+# checks independent SysV integer and SSE argument positions.
+cat >"$WORK/abi.c" <<'C'
+#include <stdint.h>
+extern int64_t baseline(int64_t);
+extern double mixed(double, int64_t, double);
+int main(void) {
+    register int64_t guard __asm__("rbx") = 98765;
+    __asm__ volatile ("" : "+r"(guard));
+    int64_t y = baseline(2);
+    __asm__ volatile ("" : "+r"(guard));
+    if (guard != 98765 || y != 3) return 3;
+    if (mixed(1.25, 4, 2.5) != 7.75) return 4;
+    return 0;
+}
+C
+for artifact in export.o libobserve.so; do
+  "$cc" -O2 -Wl,-z,noexecstack "$WORK/abi.c" "$WORK/$artifact" -Wl,--no-as-needed -L"$WORK" -ld05_b -ldl -o "$WORK/abi"
+  "$WORK/abi"
+done
+
+# Two local thunks for the same declaration, plus an implicit import.
+cat >"$WORK/other.sio" <<'SIO'
+extern "C" from "libd05_b.so" { fn d05_shared(n: i64) -> i64 }
+extern "C" { fn kl14b_add(a: i64, b: i64) -> i64 }
+pub fn other(x: i64) -> i64 with IO { kl14b_add(d05_shared(x), 1) }
+SIO
+cat >"$WORK/pair.c" <<'C'
+long kl14b_add(long a, long b) { return a + b; }
+extern long other(long);
+extern long observed(long);
+int main(void) { return other(2) != 23 || observed(2) != 22; }
+C
+"$RAW" --emit-obj "$WORK/other.sio" -o "$WORK/other.o"
+"$cc" -Wl,-z,noexecstack "$WORK/pair.c" "$WORK/export.o" "$WORK/other.o" -Wl,--no-as-needed -L"$WORK" -ld05_b -ldl -o "$WORK/pair"
+LD_PRELOAD="$WORK/libd05_a.so" timeout 10 "$WORK/pair"
+
+cat >"$WORK/global.sio" <<'SIO'
+extern "C" from "libd05_b.so" { fn d05_shared(n: i64) -> i64 }
+var counter: i64 = 0
+pub fn remember(x: i64) -> i64 with IO, Mut { counter = d05_shared(x); counter }
+SIO
+cat >"$WORK/heap.sio" <<'SIO'
+extern "C" from "libd05_b.so" { fn d05_shared(n: i64) -> i64 }
+pub fn boxed(x: i64) -> i64 with IO, Alloc, Mut, Panic {
+    let value = Box::new(d05_shared(x))
+    *value
+}
+SIO
+for kind in global heap; do
+  for ext in obj so; do
+    if "$RAW" "--emit-$ext" "$WORK/$kind.sio" -o "$WORK/$kind.$ext" >"$WORK/reject" 2>&1; then
+      fail "$kind unexpectedly accepted for $ext"
+    fi
+    grep -Fq 'error: hosted ELF cannot' "$WORK/reject" || { cat "$WORK/reject"; fail "wrong $kind rejection"; }
+    [[ ! -e "$WORK/$kind.$ext" ]] || fail "partial $ext for $kind"
+  done
+done
 echo "MADAROS_D05_FFI_ISOLATION_GATE_OK"
