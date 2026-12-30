@@ -58,6 +58,9 @@ expect "$(classify_pr tests/compiler/finite_evidence.txt)" compiler true
 expect "$(classify_pr tests/compiler/evidence_families.txt)" compiler true
 expect "$(classify_pr scripts/ci/history_polynomial_gate.sh)" compiler true
 expect "$(classify_pr formal/HistoryPolynomial.lean)" compiler true
+expect "$(classify_pr scripts/ci/evidence_records_gate.sh)" compiler true
+expect "$(classify_pr formal/AtomicRecord.lean)" compiler true
+expect "$(classify_pr formal/BuiltinRecord.lean)" compiler true
 expect "$(classify_pr scripts/ci/filtration_prefix_gate.sh)" compiler true
 expect "$(classify_pr scripts/ci/filtration_prefix_gate.sh)" lean true
 expect "$(classify_pr scripts/ci/temporal_precision_gate.sh)" compiler true
