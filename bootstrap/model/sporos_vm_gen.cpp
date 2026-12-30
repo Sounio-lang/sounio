@@ -1461,8 +1461,10 @@ struct Asm {
   std::vector<RoItem> ro_items;
   int n = 0;
 
-  void label(std::string name) {
-    items.push_back(AsmItem{.kind = AsmItem::Kind::Label, .label = std::move(name)});
+  // Borrow text at the many emission sites. Store owned copies here, including
+  // labels assembled from temporary strings, so views never escape a call.
+  void label(std::string_view name) {
+    items.push_back(AsmItem{.kind = AsmItem::Kind::Label, .label = std::string(name)});
   }
 
   std::string fresh(std::string_view stem) {
@@ -1470,51 +1472,51 @@ struct Asm {
     return std::string(stem) + "_" + std::to_string(n);
   }
 
-  void i(Encoded enc, std::string c = "") {
-    items.push_back(AsmItem{.kind = AsmItem::Kind::Inst, .enc = std::move(enc), .comment = std::move(c)});
+  void i(Encoded enc, std::string_view c = {}) {
+    items.push_back(AsmItem{.kind = AsmItem::Kind::Inst, .enc = std::move(enc), .comment = std::string(c)});
   }
 
-  void jmp(std::string lab, std::string c = "", bool far = false) {
-    items.push_back(AsmItem{.kind = AsmItem::Kind::Jump, .is_jcc = false, .target_lab = std::move(lab), .comment = std::move(c), .far = far});
+  void jmp(std::string_view lab, std::string_view c = {}, bool far = false) {
+    items.push_back(AsmItem{.kind = AsmItem::Kind::Jump, .is_jcc = false, .target_lab = std::string(lab), .comment = std::string(c), .far = far});
   }
 
-  void jcc(Cc cc, std::string lab, std::string c = "", bool far = false) {
-    items.push_back(AsmItem{.kind = AsmItem::Kind::Jump, .is_jcc = true, .cc = static_cast<int>(cc), .target_lab = std::move(lab), .comment = std::move(c), .far = far});
+  void jcc(Cc cc, std::string_view lab, std::string_view c = {}, bool far = false) {
+    items.push_back(AsmItem{.kind = AsmItem::Kind::Jump, .is_jcc = true, .cc = static_cast<int>(cc), .target_lab = std::string(lab), .comment = std::string(c), .far = far});
   }
 
-  void call(std::string lab, std::string c = "") {
-    items.push_back(AsmItem{.kind = AsmItem::Kind::Call, .target_lab = std::move(lab), .comment = std::move(c)});
+  void call(std::string_view lab, std::string_view c = {}) {
+    items.push_back(AsmItem{.kind = AsmItem::Kind::Call, .target_lab = std::string(lab), .comment = std::string(c)});
   }
 
-  void mov_label(int d, std::string lab, std::string c = "") {
-    items.push_back(AsmItem{.kind = AsmItem::Kind::MovLabel, .reg = d, .target_lab = std::move(lab), .comment = std::move(c)});
+  void mov_label(int d, std::string_view lab, std::string_view c = {}) {
+    items.push_back(AsmItem{.kind = AsmItem::Kind::MovLabel, .reg = d, .target_lab = std::string(lab), .comment = std::string(c)});
   }
 
-  void raw_voter(std::vector<u8> bs, std::string c = "") {
-    items.push_back(AsmItem{.kind = AsmItem::Kind::Raw, .enc = Encoded{std::move(bs), Ins{.kind = Ins::Kind::Voter}}, .comment = std::move(c)});
+  void raw_voter(std::vector<u8> bs, std::string_view c = {}) {
+    items.push_back(AsmItem{.kind = AsmItem::Kind::Raw, .enc = Encoded{std::move(bs), Ins{.kind = Ins::Kind::Voter}}, .comment = std::string(c)});
   }
 
-  void ro_label(std::string name) {
-    ro_items.push_back(RoItem{.kind = RoItem::Kind::Label, .label = std::move(name)});
+  void ro_label(std::string_view name) {
+    ro_items.push_back(RoItem{.kind = RoItem::Kind::Label, .label = std::string(name)});
   }
 
-  void ro_bytes(std::vector<u8> bs, std::string c = "") {
-    ro_items.push_back(RoItem{.kind = RoItem::Kind::Bytes, .bytes = std::move(bs), .comment = std::move(c)});
+  void ro_bytes(std::vector<u8> bs, std::string_view c = {}) {
+    ro_items.push_back(RoItem{.kind = RoItem::Kind::Bytes, .bytes = std::move(bs), .comment = std::string(c)});
   }
 
-  void ro_cstr(std::string_view s, std::string c = "") {
+  void ro_cstr(std::string_view s, std::string_view c = {}) {
     std::vector<u8> bs(s.begin(), s.end());
     bs.push_back(0);
-    ro_bytes(std::move(bs), std::move(c));
+    ro_bytes(std::move(bs), c);
   }
 
-  void ro_str(std::string_view s, std::string c = "") {
+  void ro_str(std::string_view s, std::string_view c = {}) {
     std::vector<u8> bs(s.begin(), s.end());
-    ro_bytes(std::move(bs), std::move(c));
+    ro_bytes(std::move(bs), c);
   }
 
-  void ro_qword_label(std::string target, std::string c = "") {
-    ro_items.push_back(RoItem{.kind = RoItem::Kind::QwordLabel, .label = std::move(target), .comment = std::move(c)});
+  void ro_qword_label(std::string target, std::string_view c = {}) {
+    ro_items.push_back(RoItem{.kind = RoItem::Kind::QwordLabel, .label = std::move(target), .comment = std::string(c)});
   }
 
   struct Result {
