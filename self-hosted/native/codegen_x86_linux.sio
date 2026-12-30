@@ -27416,7 +27416,7 @@ fn hosted_entry(c: &! NativeCompiler, f: &IrFunction, fi: i64) -> bool with Mut,
 }
 
 // Compile module to ET_REL relocatable .o (no entry trampoline, no reloc patching)
-fn compile_module_for_obj(nc: NativeCompiler, module: &IrModule) -> NativeCompiler with IO, Mut, Panic, Div, Alloc {
+fn compile_module_for_obj(nc: NativeCompiler, module: &IrModule, include_main: bool) -> NativeCompiler with IO, Mut, Panic, Div, Alloc {
     var c = x86_compile_module_streaming_begin(nc, module)
     c.hosted_output = true
     NC_HOST_COUNT = 0
@@ -27429,7 +27429,7 @@ fn compile_module_for_obj(nc: NativeCompiler, module: &IrModule) -> NativeCompil
     var fi = 0
     while fi < module.fn_count {
         let f = ir_fn_get(module, fi)
-        if name_is_main(f.name) { main_idx = fi }
+        if include_main && name_is_main(f.name) { main_idx = fi }
         if !compile_ir_function_v2_from_ir_into(&! c, &f, fi) {
             c.ir_validation_failed = true
             return c
@@ -27447,6 +27447,13 @@ fn compile_module_for_obj(nc: NativeCompiler, module: &IrModule) -> NativeCompil
         while fi < (*module).fn_count && !ir_fn_name_eq_at(module, fi, &en) { fi = fi + 1 }
         if fi >= (*module).fn_count { c.ir_validation_failed = true; return c }
         let ef = ir_fn_get(module, fi)
+        // A public extern is visible to Sounio importers but it is not
+        // a definition owned by this ELF file.
+        if ef.ffi_binding > 0 || ef.compile_strategy == IR_STRATEGY_EXTERN ||
+           (ef.instr_count == 0 && name_is_dynlink_extern(ef.name)) {
+            ei = ei + 1
+            continue
+        }
         if !hosted_entry(&! c, &ef, fi) {
             println("error: unsupported hosted ELF export signature")
             c.ir_validation_failed = true
@@ -27494,7 +27501,7 @@ fn compile_module_for_obj(nc: NativeCompiler, module: &IrModule) -> NativeCompil
 
 pub(crate) fn compile_to_obj(module: &IrModule) -> Elf64Binary with IO, Mut, Panic, Div, Alloc {
     var nc = compiler_new()
-    nc = compile_module_for_obj(nc, module)
+    nc = compile_module_for_obj(nc, module, true)
 
     let has_rodata = nc.rodata.len > 0
     let has_data = nc.data.len > 0
@@ -27597,7 +27604,7 @@ fn finalize_elf64_shared(nc: &! NativeCompiler, module: &IrModule) -> Elf64Binar
     var bin = elf_binary_new()
     let libs = native_v2_dynlink_unique_lib_count(&(*nc))
     let imports = native_v2_dynlink_unique_count(&(*nc))
-    let exports = (*module).export_count
+    let exports = NC_HOST_COUNT
     if (*nc).reloc_overflow || (*nc).ir_validation_failed || (*nc).ir_vreg_overflow || (*module).bss_total_size != 0 { return bin }
     if exports < 0 || exports > 64 || libs < 0 || libs > 32 || imports > 256 || native_v2_dynlink_conflicting_bindings(&(*nc)) { return bin }
     let text = 4096
@@ -27656,7 +27663,7 @@ fn finalize_elf64_shared(nc: &! NativeCompiler, module: &IrModule) -> Elf64Binar
     i = 0
     while i < exports {
         names[(i + 1) as usize] = bin.len - strings
-        so_emit_name(&! bin, (*module).export_names[i as usize])
+        so_emit_name(&! bin, ir_function_name_at(module, NC_HOST_INDEX[i as usize]))
         i = i + 1
     }
     var lib_count: i64 = 0
@@ -27685,10 +27692,6 @@ fn finalize_elf64_shared(nc: &! NativeCompiler, module: &IrModule) -> Elf64Binar
     emit_symtab_entry_ref(&! bin, 0, 0, 0, 0, 0, 0)
     i = 0
     while i < exports {
-        let en = (*module).export_names[i as usize]
-        var fi: i64 = 0
-        while fi < (*nc).fn_count && !ir_fn_name_eq_at(module, fi, &en) { fi = fi + 1 }
-        if fi == (*nc).fn_count { return elf_binary_new() }
         emit_symtab_entry_ref(&! bin, names[(i + 1) as usize], 2, 1, 1, text + NC_HOST_ENTRY[i as usize], 0)
         i = i + 1
     }
@@ -27775,6 +27778,6 @@ fn finalize_elf64_shared(nc: &! NativeCompiler, module: &IrModule) -> Elf64Binar
 
 pub(crate) fn compile_to_shared(module: &IrModule) -> Elf64Binary with IO, Mut, Panic, Div, Alloc {
     var nc = compiler_new()
-    nc = compile_module_for_obj(nc, module)
+    nc = compile_module_for_obj(nc, module, false)
     finalize_elf64_shared(&! nc, module)
 }
