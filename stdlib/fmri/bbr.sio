@@ -214,7 +214,10 @@ fn bbr_shapes_ok(epi: &NiftiVolume, verts: &NumericBuffer, normals: &NumericBuff
 
 // Mapped sample points (voxel coordinates) for vertex v at offsets
 // +/- delta along its normal, under params p.
-fn bbr_map_pair(epi: &NiftiVolume, rot: [f64; 9], p: [f64; 6], vx: f64, vy: f64, vz: f64, nx: f64, ny: f64, nz: f64, delta_mm: f64, plus: &![f64; 3], minus: &![f64; 3]) with Mut {
+// Arrays by reference: this runs once per vertex per cost
+// evaluation, and by-value arrays allocate in the runtime handle
+// table at real-data scale (L11/B7 finding, as in motion.sio).
+fn bbr_map_pair(epi: &NiftiVolume, rot: &[f64; 9], p: &[f64; 6], vx: f64, vy: f64, vz: f64, nx: f64, ny: f64, nz: f64, delta_mm: f64, plus: &![f64; 3], minus: &![f64; 3]) with Mut {
     let ccx = ((epi.nx - 1) as f64) * 0.5 * epi.dx_mm
     let ccy = ((epi.ny - 1) as f64) * 0.5 * epi.dy_mm
     let ccz = ((epi.nz - 1) as f64) * 0.5 * epi.dz_mm
@@ -234,11 +237,13 @@ fn bbr_map_pair(epi: &NiftiVolume, rot: [f64; 9], p: [f64; 6], vx: f64, vy: f64,
 
 // Mean relative boundary contrast at params p. Returns
 // (cost, used_vertices, status).
-fn bbr_cost_at(epi: &NiftiVolume, verts: &NumericBuffer, normals: &NumericBuffer, n_vertices: i64, p: [f64; 6], delta_mm: f64, sign: f64) -> (f64, i64, i64) with Mut, Panic, Div {
+fn bbr_cost_at(epi: &NiftiVolume, verts: &NumericBuffer, normals: &NumericBuffer, n_vertices: i64, p: &[f64; 6], delta_mm: f64, sign: f64) -> (f64, i64, i64) with Mut, Panic, Div {
     var rot: [f64; 9] = [0.0; 9]
     bbr_rot(p[3], p[4], p[5], &!rot)
     var sum = 0.0
     var used: i64 = 0
+    var plus: [f64; 3] = [0.0; 3]
+    var minus: [f64; 3] = [0.0; 3]
     var v: i64 = 0
     while v < n_vertices {
         let vx = numeric_buffer_at(verts, 3 * v)
@@ -247,9 +252,7 @@ fn bbr_cost_at(epi: &NiftiVolume, verts: &NumericBuffer, normals: &NumericBuffer
         let nx = numeric_buffer_at(normals, 3 * v)
         let ny = numeric_buffer_at(normals, 3 * v + 1)
         let nz = numeric_buffer_at(normals, 3 * v + 2)
-        var plus: [f64; 3] = [0.0; 3]
-        var minus: [f64; 3] = [0.0; 3]
-        bbr_map_pair(epi, rot, p, vx, vy, vz, nx, ny, nz, delta_mm, &!plus, &!minus)
+        bbr_map_pair(epi, &rot, p, vx, vy, vz, nx, ny, nz, delta_mm, &!plus, &!minus)
         if bbr_inside(epi, plus[0], plus[1], plus[2]) && bbr_inside(epi, minus[0], minus[1], minus[2]) {
             let ip = bbr_sample(epi, plus[0], plus[1], plus[2])
             let im = bbr_sample(epi, minus[0], minus[1], minus[2])
@@ -282,7 +285,7 @@ pub fn bbr_cost(epi: &NiftiVolume, verts: &NumericBuffer, normals: &NumericBuffe
         if !is_finite(p[j as usize]) { return (0.0, 0, BBR_ERR_NUMERIC) }
         j = j + 1
     }
-    bbr_cost_at(epi, verts, normals, n_vertices, p, delta_mm, sign)
+    bbr_cost_at(epi, verts, normals, n_vertices, &p, delta_mm, sign)
 }
 
 // Solve A x = b for symmetric positive definite 6x6 A by Cholesky.
@@ -366,7 +369,7 @@ pub fn bbr_estimate(epi: &NiftiVolume, verts: &NumericBuffer, normals: &NumericB
     let ccy = ((epi.ny - 1) as f64) * 0.5 * epi.dy_mm
     let ccz = ((epi.nz - 1) as f64) * 0.5 * epi.dz_mm
 
-    let (cost_start, used_start, cst) = bbr_cost_at(epi, verts, normals, n_vertices, p, delta_mm, sign)
+    let (cost_start, used_start, cst) = bbr_cost_at(epi, verts, normals, n_vertices, &p, delta_mm, sign)
     if cst != BBR_OK {
         var j: i64 = 0
         while j < 6 {
@@ -392,6 +395,8 @@ pub fn bbr_estimate(epi: &NiftiVolume, verts: &NumericBuffer, normals: &NumericB
         let pc: [f64; 6] = [p[0], p[1], p[2], p[3], p[4], p[5]]
         var a: [f64; 36] = [0.0; 36]
         var g: [f64; 6] = [0.0; 6]
+        var plus: [f64; 3] = [0.0; 3]
+        var minus: [f64; 3] = [0.0; 3]
         var v: i64 = 0
         while v < n_vertices {
             let vx = numeric_buffer_at(verts, 3 * v)
@@ -400,9 +405,7 @@ pub fn bbr_estimate(epi: &NiftiVolume, verts: &NumericBuffer, normals: &NumericB
             let nx = numeric_buffer_at(normals, 3 * v)
             let ny = numeric_buffer_at(normals, 3 * v + 1)
             let nz = numeric_buffer_at(normals, 3 * v + 2)
-            var plus: [f64; 3] = [0.0; 3]
-            var minus: [f64; 3] = [0.0; 3]
-            bbr_map_pair(epi, rot, pc, vx, vy, vz, nx, ny, nz, delta_mm, &!plus, &!minus)
+            bbr_map_pair(epi, &rot, &pc, vx, vy, vz, nx, ny, nz, delta_mm, &!plus, &!minus)
             if bbr_inside(epi, plus[0], plus[1], plus[2]) && bbr_inside(epi, minus[0], minus[1], minus[2]) {
                 let ip = bbr_sample(epi, plus[0], plus[1], plus[2])
                 let im = bbr_sample(epi, minus[0], minus[1], minus[2])
@@ -516,7 +519,7 @@ pub fn bbr_estimate(epi: &NiftiVolume, verts: &NumericBuffer, normals: &NumericB
                         pi2 = pi2 + 1
                     }
                     if finite {
-                        let (c_new, u_new, st_new) = bbr_cost_at(epi, verts, normals, n_vertices, cand, delta_mm, sign)
+                        let (c_new, u_new, st_new) = bbr_cost_at(epi, verts, normals, n_vertices, &cand, delta_mm, sign)
                         if st_new == BBR_OK && c_new > cost {
                             var step_t = 0.0
                             var step_r = 0.0
