@@ -1,0 +1,216 @@
+// ADR-054. One immutable, increasing reading-ID sequence per stream.
+// Each live group estimates (constant mean, current error). Factor its
+// covariance as [[v+b*b*d,-b*d],[-b*d,d]] to retain small private noise
+// even when the common error dwarfs it. A static group has phi = D = 1.
+use epistemic::correlation::{CorrelatedValue, correlated_residual_variance, get_source_id, get_source_sens, get_source_u}
+use epistemic::fusion_identity::RoundingNumber
+
+struct StreamGroup {
+    id: i64, phi: f64, stationary: f64, tick: i64, started: bool,
+    mean: f64, drift: f64, v: f64, b: f64, d: f64,
+    mean_err: f64, drift_err: f64,
+}
+
+pub struct FusionStream {
+    pub status: i64, pub offending: i64,
+    seen: [i64; 64], used: i64, last: i64, started: bool,
+    g0: StreamGroup, g1: StreamGroup, g2: StreamGroup, g3: StreamGroup,
+    pending: StreamGroup, total: StreamGroup,
+}
+
+pub struct StreamResult {
+    pub status: i64, pub mean: f64, pub variance: f64, pub solver: RoundingNumber,
+}
+
+fn stream_slot(id: i64, phi: f64, stationary: f64) -> StreamGroup {
+    StreamGroup { id: id, phi: phi, stationary: stationary, tick: 0, started: false,
+        mean: 0.0, drift: 0.0, v: 0.0, b: 0.0, d: stationary,
+        mean_err: 0.0, drift_err: 0.0 }
+}
+
+pub fn fusion_stream() -> FusionStream {
+    let blank = stream_slot(0, 0.0, 0.0)
+    FusionStream { status: 0, offending: 0, seen: [0; 64], used: 0, last: 0, started: false,
+        g0: blank, g1: blank, g2: blank, g3: blank, pending: blank, total: blank }
+}
+
+fn stream_fail(s: FusionStream, status: i64, id: i64) -> FusionStream with Mut {
+    var out = s
+    out.status = status
+    out.offending = id
+    out
+}
+
+fn stream_get(s: FusionStream, id: i64) -> StreamGroup {
+    if s.g0.id == id { return s.g0 }
+    if s.g1.id == id { return s.g1 }
+    if s.g2.id == id { return s.g2 }
+    if s.g3.id == id { return s.g3 }
+    stream_slot(0, 0.0, 0.0)
+}
+
+fn stream_put(s: FusionStream, id: i64, g: StreamGroup) -> FusionStream with Mut {
+    var out = s
+    if s.g0.id == id { out.g0 = g }
+    else if s.g1.id == id { out.g1 = g }
+    else if s.g2.id == id { out.g2 = g }
+    else if s.g3.id == id { out.g3 = g }
+    else { return stream_fail(s, 5, g.id) }
+    out
+}
+
+fn stream_finite(x: f64) -> bool { x - x == 0.0 }
+fn stream_abs(x: f64) -> f64 { if x < 0.0 { return -x } x }
+
+/// Reserve the tombstone at open, so close can never lose an identity.
+pub fn stream_open_drift(s: FusionStream, id: i64, phi: f64, stationary: f64) -> FusionStream with Mut, Panic {
+    if s.status != 0 { return s }
+    if id == 0 || !stream_finite(phi) || stream_abs(phi) > 1.0 || !stream_finite(stationary) || stationary < 0.0 {
+        return stream_fail(s, 4, id)
+    }
+    var i = 0
+    while i < s.used {
+        if s.seen[i] == id { return stream_fail(s, 3, id) }
+        i = i + 1
+    }
+    if i == 64 { return stream_fail(s, 5, id) }
+    var out = stream_put(s, 0, stream_slot(id, phi, stationary))
+    if out.status != 0 { return out }
+    out.seen[i] = id
+    out.used = i + 1
+    out
+}
+
+pub fn stream_open(s: FusionStream, id: i64) -> FusionStream with Mut, Panic {
+    stream_open_drift(s, id, 1.0, 1.0)
+}
+
+fn stream_predict(g: StreamGroup, gap: i64) -> StreamGroup with Mut, Div, Panic {
+    var n = gap
+    var power = g.phi
+    var rho = 1.0
+    while n > 0 {
+        if n % 2 == 1 { rho = rho * power }
+        power = power * power
+        n = n / 2
+    }
+    if rho == 1.0 { return g }
+    var out = g
+    let q = (1.0 - rho) * (1.0 + rho) * g.stationary
+    out.d = rho * rho * g.d + q
+    out.b = 0.0
+    if out.d > 0.0 {
+        out.v = g.v + g.b * (g.b * g.d) * (q / out.d)
+        out.b = g.b * (rho * g.d / out.d)
+    }
+    out.drift = rho * g.drift
+    out.drift_err = stream_abs(rho) * g.drift_err + 1.1102230246251565e-16 * stream_abs(out.drift)
+    out
+}
+
+// Scalar innovation update with H = [1,a]. The first observation sets
+// the diffuse mean exactly. Track first-order mean arithmetic at fixed gains.
+fn stream_update(g: StreamGroup, tick: i64, y: f64, a: f64, r: f64) -> StreamGroup with Mut, Div, Panic {
+    var out = g
+    out.tick = tick
+    if !g.started {
+        out.started = true
+        out.mean = y
+        out.v = r
+        out.b = a
+        return out
+    }
+    let p = stream_predict(g, tick - g.tick)
+    let h = a - p.b
+    let t = p.v + r
+    let innovation = t + h * (h * p.d)
+    let k = (p.v - p.b * (h * p.d)) / innovation
+    let l = h * p.d / innovation
+    let residual = (y - p.mean) - a * p.drift
+    out.mean = p.mean + k * residual
+    out.drift = p.drift + l * residual
+    out.v = p.v * (r / t)
+    out.b = (r / t) * p.b + (p.v / t) * a
+    out.d = p.d * (t / innovation)
+    let eps = 1.1102230246251565e-16
+    let local = eps * (stream_abs(y) + stream_abs(p.mean) + stream_abs(a * p.drift) + 2.0 * stream_abs(residual))
+    out.mean_err = stream_abs(1.0 - k) * p.mean_err + stream_abs(k) * (local + stream_abs(a) * p.drift_err) + eps * stream_abs(out.mean)
+    out.drift_err = stream_abs(1.0 - l * a) * p.drift_err + stream_abs(l) * (local + p.mean_err) + eps * stream_abs(out.drift)
+    out
+}
+
+fn stream_valid(g: StreamGroup) -> bool {
+    stream_finite(g.mean) && stream_finite(g.drift) && g.v > 0.0 && stream_finite(g.v + g.b * (g.b * g.d)) && (g.stationary == 0.0 || g.d > 0.0) && stream_finite(g.mean_err + g.drift_err)
+}
+
+/// cv is raw. Its signed source amplitude multiplies the declared process.
+/// A source-free reading has zero loading. Time is local to the group.
+pub fn stream_add(s: FusionStream, id: i64, reading_id: i64, tick: i64, cv: CorrelatedValue) -> FusionStream with Mut, Div, Panic {
+    if s.status != 0 { return s }
+    let g = stream_get(s, id)
+    if g.id == 0 { return stream_fail(s, 3, id) }
+    if s.started && reading_id <= s.last { return stream_fail(s, 2, reading_id) }
+    if cv.source_count < 0 || cv.source_count > 1 { return stream_fail(s, 3, id) }
+    var a = 0.0
+    if cv.source_count == 1 {
+        let src = get_source_id(cv, 0)
+        if src != id { return stream_fail(s, 3, src) }
+        a = get_source_sens(cv, 0) * get_source_u(cv, 0)
+    }
+    let r = correlated_residual_variance(cv)
+    if tick < g.tick || !stream_finite(r) || r <= 0.0 || !stream_finite(cv.value) || !stream_finite(a) {
+        return stream_fail(s, 4, reading_id)
+    }
+    let next = stream_update(g, tick, cv.value, a, r)
+    if !stream_valid(next) { return stream_fail(s, 6, reading_id) }
+    var out = stream_put(s, id, next)
+    out.started = true
+    out.last = reading_id
+    out
+}
+
+/// Marginalise into the single pending slot. Fuse it before the next close.
+pub fn stream_close(s: FusionStream, id: i64) -> FusionStream with Mut {
+    if s.status != 0 { return s }
+    let g = stream_get(s, id)
+    if g.id == 0 { return stream_fail(s, 3, id) }
+    if !g.started { return stream_fail(s, 4, id) }
+    if s.pending.started { return stream_fail(s, 5, id) }
+    var out = stream_put(s, id, stream_slot(0, 0.0, 0.0))
+    var closed = stream_slot(id, 0.0, 0.0)
+    closed.started = true
+    closed.mean = g.mean
+    closed.mean_err = g.mean_err
+    closed.v = g.v + g.b * (g.b * g.d)
+    out.pending = closed
+    out
+}
+
+/// Consume once, within this stream. No import of detached summaries.
+pub fn stream_fuse(s: FusionStream, id: i64) -> FusionStream with Mut, Div, Panic {
+    if s.status != 0 { return s }
+    let x = s.pending
+    if !x.started || x.id != id { return stream_fail(s, 3, id) }
+    var out = s
+    var total = x
+    if s.total.started {
+        let a = s.total
+        let sum = a.v + x.v
+        let left = x.v / sum
+        let right = a.v / sum
+        total.mean = left * a.mean + right * x.mean
+        total.v = a.v * left
+        total.mean_err = left * a.mean_err + right * x.mean_err + 3.3306690738754696e-16 * (stream_abs(left * a.mean) + stream_abs(right * x.mean))
+    }
+    if !stream_valid(total) { return stream_fail(s, 6, id) }
+    out.total = total
+    out.pending = stream_slot(0, 0.0, 0.0)
+    out
+}
+
+pub fn stream_result(s: FusionStream) -> StreamResult with Mut {
+    var code = s.status
+    if code == 0 && (!s.total.started || s.pending.started || s.g0.id != 0 || s.g1.id != 0 || s.g2.id != 0 || s.g3.id != 0) { code = 4 }
+    StreamResult { status: code, mean: s.total.mean, variance: s.total.v,
+        solver: RoundingNumber { value: s.total.mean_err, is_bound: false } }
+}
