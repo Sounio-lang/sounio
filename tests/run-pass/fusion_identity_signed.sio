@@ -1,13 +1,36 @@
 //@ run-pass
 //@ expect-stdout: SIGNED RECONSTRUCTION PASS
-use epistemic::correlation::{correlated_from_source, correlated_independent, combine_correlated, correlated_variance, correlated_residual_variance, get_source_sens, get_source_id}
-use epistemic::fusion_identity::{Fused, fusion_observation, fusion_add_error, fuse_joint2, fuse_seq, fuse_seq_overlap, ERROR_VILLE}
+use epistemic::correlation::{correlated_set_residual, correlated_from_source, correlated_independent, combine_correlated, correlated_variance, correlated_residual_variance, get_source_sens, get_source_id}
+use epistemic::fusion_identity::{Fused, fusion_weight, fusion_observation, fusion_add_error, fuse_joint2, fuse_seq, fuse_seq_overlap, ERROR_VILLE}
 
 fn retained(r: Fused) -> bool with Mut, Div, Panic {
     if r.status != 0 || r.cv.source_count != 2 || correlated_residual_variance(r.cv) != 0.0 { return false }
     let i = if get_source_id(r.cv,0) == 41 { 0 } else { 1 }
     let v = correlated_variance(r.cv)
     get_source_sens(r.cv,i) > 0.0 && get_source_sens(r.cv,1-i) < 0.0 && v > 9.86e-32 && v < 2.0e-31
+}
+
+// ADR-034 instrument S, case 6982. Rounding each inner observation
+// weight before forming the next contrast moves the outer mean.
+fn leaf(id: i64, v: i64, q: i64, s: i64, u: i64) -> Fused with Mut, Div, Panic {
+    let value = bits_to_f64(v)
+    let cv = correlated_independent(value,0.0,1.0)
+    let source = correlated_from_source(0.0,1,bits_to_f64(u),1.0)
+    let reading = combine_correlated(cv,source,1.0,bits_to_f64(s),value)
+    fusion_observation(id,correlated_set_residual(reading,bits_to_f64(q)))
+}
+
+fn stable_fit() -> bool with Mut, Div, Panic {
+    let a = leaf(1,-4537415073123008512,4522884185148358656,-4628216170728652800,4602678819172646912)
+    let b = leaf(2,-4638027551069962240,4588136077088260096,-4611638644938113024,4589168020290535424)
+    let c = leaf(3,4554829292902547456,4534365105176969216,4603252214486532096,4625196817309499392)
+    let d = leaf(4,4580313550072840192,4527055242637869056,4603897249854914560,4616189618054758400)
+    let r = fuse_seq(fuse_joint2(a,b),fuse_joint2(c,d))
+    r.status == 0 && f64_to_bits(r.cv.value) == -4578532219938685290 &&
+        f64_to_bits(fusion_weight(r,1)) == 4565866419068528630 &&
+        f64_to_bits(fusion_weight(r,2)) == -4675976893006252808 &&
+        f64_to_bits(fusion_weight(r,3)) == -4622645278088017979 &&
+        f64_to_bits(fusion_weight(r,4)) == 4608938646699531758
 }
 
 fn main() -> i32 with IO, Mut, Div, Panic {
@@ -34,6 +57,7 @@ fn main() -> i32 with IO, Mut, Div, Panic {
         println("lost signed sources")
         failures = failures + 1
     }
+    if !stable_fit() { return 3 }
     if failures != 0 { return 2 }
     println("SIGNED RECONSTRUCTION PASS")
     0
