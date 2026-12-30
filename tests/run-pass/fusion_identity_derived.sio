@@ -1,0 +1,90 @@
+//@ run-pass
+//@ expect-stdout: DERIVED IDENTITY PASS
+use epistemic::correlation::{correlated_independent, correlated_from_source, correlated_variance, add_correlated}
+use epistemic::fusion_identity::{Fused, reading, fusion_observation, fusion_observation_id, fusion_weight, fuse_seq, fuse_seq_overlap, fuse_joint2, fuse_joint3, fuse_seq_first_order, fuse_joint_first_order}
+use epistemic::noncommutative_triad::{mean_across_groups, map_groups_nonlinear_inv, nonlinear_reciprocal_exposure, group_unit_observation, jensen_transport, stratify_ontology_evsi}
+use epistemic::reversible_affine_doob::project_doob_innovation
+use epistemic::selective_fusion::justify_conditional_covariance
+
+fn near(x: f64, y: f64) -> bool {
+    x - y < 1.0e-12 && y - x < 1.0e-12
+}
+
+fn expect_result(r: Fused, value: f64, variance: f64) with Panic {
+    assert(r.status == 0)
+    assert(near(r.cv.value, value))
+    assert(near(correlated_variance(r.cv), variance))
+}
+
+fn both(x: Fused, y: Fused, value: f64, variance: f64) with Mut, Div, Panic {
+    expect_result(fuse_seq(x,y), value, variance)
+    expect_result(fuse_seq(y,x), value, variance)
+    expect_result(fuse_joint2(x,y), value, variance)
+    expect_result(fuse_joint2(y,x), value, variance)
+}
+
+fn unit(id: i64, value: f64) -> Fused {
+    fusion_observation(id, correlated_independent(value, 1.0, 1.0))
+}
+
+fn main() with IO, Mut, Div, Panic {
+    let a = unit(0, 2.0)
+    let b = unit(2, 8.0)
+    let c = unit(3, 5.0)
+    let m = mean_across_groups(a,b,0.0)
+    let n = mean_across_groups(b,c,0.0)
+    assert(m.derived_id != 0 && m.derived_id != 2 && m.derived_id != n.derived_id)
+    assert(m.count == 2 && fusion_weight(m,0) == 0.5 && fusion_weight(m,2) == 0.5)
+    let next = reading(a.cv)
+    assert(fusion_observation_id(next,0) != m.derived_id)
+    both(m,b,5.0,0.5)
+    both(m,a,5.0,0.5)
+    both(m,c,5.0,1.0/3.0)
+    expect_result(mean_across_groups(a,a,0.0),2.0,1.0)
+    assert(fuse_seq(m,n).status == 2 && fuse_seq_overlap(m,n,b).status == 2)
+    expect_result(fuse_joint2(m,n),5.75,0.375)
+    expect_result(fuse_joint2(n,m),5.75,0.375)
+    let k = justify_conditional_covariance(a,0.25)
+    assert(k.count == 1 && fusion_observation_id(k,0) == 0 && k.cv.source_count == 1)
+    both(a,k,2.0,1.0)
+    let innovation = project_doob_innovation(a,b,0.5)
+    assert(fusion_weight(innovation,2) == -0.5)
+    expect_result(innovation,-2.0,1.25)
+    let j = jensen_transport(a,0.0,8.0,1.0)
+    expect_result(j.0,4.0,4.0)
+    both(j.0,a,2.0,1.0)
+    let g = group_unit_observation(5.0,1.0,4.0,7,a)
+    expect_result(g,5.0,5.0)
+    assert(fuse_seq_first_order(g,a).status == 2)
+    let clean = stratify_ontology_evsi(a,b,0.1,4.0,5.0,7.0,0.05)
+    assert(clean.0.count == 2 && clean.0.derived_id != 0)
+    expect_result(clean.0,4.0,0.0)
+
+    // Slopes -4 and -2 share the same private error. Weights -1 and 2 cancel it.
+    let p = nonlinear_reciprocal_exposure(16.0,a)
+    let q = nonlinear_reciprocal_exposure(8.0,a)
+    assert(fuse_seq(p,q).status == 2 && fuse_joint2(q,p).status == 2)
+    assert(fuse_seq(a,p).status == 2 && fuse_joint3(b,p,a).status == 2)
+    let s = fuse_seq_first_order(p,q)
+    let t = fuse_joint_first_order(2,q,p,p,p)
+    assert(s.approximate && t.approximate)
+    expect_result(s,0.0,0.0)
+    expect_result(t,0.0,0.0)
+    assert(fuse_seq(s,c).approximate)
+    assert(fuse_seq(fuse_joint2(p,c),a).status == 2)
+    let mapped = map_groups_nonlinear_inv(16.0,a,b)
+    expect_result(mapped,5.0,4.015625)
+    assert(fuse_seq(mapped,n).status == 2)
+    let allowed = fuse_seq_first_order(mapped,n)
+    assert(allowed.status == 0 && allowed.approximate)
+
+    let four = mean_across_groups(m,mean_across_groups(c,unit(4,1.0),0.0),0.0)
+    assert(four.status == 0 && four.count == 4)
+    assert(mean_across_groups(four,unit(5,2.0),0.0).status == 5)
+    let xy = add_correlated(correlated_from_source(1.0,11,1.0,1.0),correlated_from_source(1.0,12,1.0,1.0))
+    let zw = add_correlated(correlated_from_source(1.0,13,1.0,1.0),correlated_from_source(1.0,14,1.0,1.0))
+    let full = fusion_observation(10,add_correlated(xy,zw))
+    let fifth = fusion_observation(11,correlated_from_source(1.0,15,1.0,1.0))
+    assert(mean_across_groups(full,fifth,0.0).status == 5)
+    println("DERIVED IDENTITY PASS")
+}
