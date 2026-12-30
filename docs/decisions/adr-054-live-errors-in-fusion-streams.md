@@ -42,11 +42,55 @@ Use a unit coefficient for a drift already scaled by D. The stream computes
 the marginal variance from r, a and D, ignoring cached total uncertainty and
 confidence. The result carries no confidence or reusable observation axes.
 
-### Lifetime and proposed block lowering
+### Proposed surface form, awaiting founder approval
 
-For grouped data a future block over g lowers to the following state operations.
-Evaluate g once and thread the returned state through every call. Check status
-before consuming the final result. No compiler syntax changes here.
+The lifetime rule is decided. The spelling below is **proposed**. Reuse
+`with` at the start of a statement with an explicit opening call. Ordinary
+braces delimit a body but identify no owner. A policy's `scope` names a
+policy context. An effect handler's `with` introduces a delimited body,
+but a handler needs effect operations and continuations. This form uses
+the same token and ordinary block syntax without installing a handler.
+It reserves no new names.
+
+For a calibration shared by two samples, import
+`epistemic::fusion_stream::*` and use a mutable stream. Here `first_cv`
+and `next_cv` carry source 7 or have zero loading.
+
+```sio
+var s = fusion_stream()
+with stream_open(s, 7) {
+    stream_add(1, 0, first_cv)
+    stream_add(2, 0, next_cv)
+}
+let result = stream_result(s)
+```
+
+For drift, supply persistence and stationary variance in the header.
+The second observation is three ticks after the first.
+
+```sio
+var s = fusion_stream()
+with stream_open_drift(s, g, 0.5, 1.0) {
+    stream_add(1, 0, first_cv)
+    stream_add(2, 3, next_cv)
+}
+let result = stream_result(s)
+```
+
+The first argument names the mutable owner. Evaluate the source ID once.
+The three-argument `stream_add` statement uses the block's working stream
+and captured ID. At fallthrough close the group, fuse it once and write
+the stream back to its owner. Check the result status before using it.
+A return or a loop jump that would bypass this close is an error. A jump
+confined to a loop inside the body leaves the close reachable. Reopening
+or adding a reading to a certainly closed source in that stream is a
+compile-time error. Dynamic identity checks remain in the runtime (R3).
+The explicit calls below remain available for mixed data.
+
+### Lifetime and lowering
+
+For the first example take `g = 7`, `first_id = 1` and `next_id = 2`.
+The equivalent operations, with the working state shown as `s`, are
 
 ```sio
 var s = fusion_stream()
