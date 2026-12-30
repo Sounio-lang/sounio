@@ -8,7 +8,7 @@
 // fMRIPrep image's own FreeSurfer subjects dir as data prep).
 //
 // usage: native_chain <bold.nii> <bold.json> <surf_dir>
-//                     <shared_dir> <out_prefix>
+//                     <shared_dir> <out_prefix> [ext_xfm_ras.f64]
 //
 // surf_dir holds lh.white, lh.pial.T1, lh.sphere.reg (and rh.*).
 // shared_dir holds fsaverage5_lh.sphere.reg.fs and the rh twin.
@@ -19,8 +19,10 @@
 //   [11..17)=BBR init params [17..23)=BBR final params
 //   [23]=bbr cost_initial [24]=cost_final [25]=used [26]=iters
 //   [27..27+6nt)=motion params [27+6nt..27+7nt)=FD series (r=50)
+//   [27+7nt]=BBR cost at the optional external transform,
+//   [28+7nt]=1 when that cost was computed
 
-use math::pure::{abs, is_finite}
+use math::pure::{abs, is_finite, asin, atan}
 use collections::numeric_buffer::{
     NumericBuffer, numeric_buffer_new, numeric_buffer_resize, numeric_buffer_len,
     numeric_buffer_at, numeric_buffer_set, numeric_buffer_close
@@ -171,6 +173,110 @@ fn write_doubles(path: string, data: &NumericBuffer) -> i64 with IO, Mut, Panic 
         done = done + take
     }
     0
+}
+
+fn raw_byte(src: string, idx: i64) -> i64 {
+    if idx < 0 { return 0 }
+    let v = src[idx as usize] as i64
+    if v < 0 { v + 256 } else { v }
+}
+
+fn read_doubles(path: string, out: &!NumericBuffer) -> i64 with IO, Alloc, Mut, Panic, Div {
+    let size = file_size(path)
+    if size <= 0 || size % 8 != 0 { return 0 - 1 }
+    let raw = read_file(path)
+    let n = size / 8
+    if numeric_buffer_resize(out, n) != 0 { return 0 - 2 }
+    var i: i64 = 0
+    while i < n {
+        var bits: i64 = 0
+        var b: i64 = 0
+        while b < 8 {
+            bits = bits | (raw_byte(raw, i * 8 + b) << (b * 8))
+            b = b + 1
+        }
+        if numeric_buffer_set(out, i, bits_to_f64(bits)) != 0 { return 0 - 2 }
+        i = i + 1
+    }
+    n
+}
+
+fn atan2_house(y: f64, x: f64) -> f64 with Mut, Panic, Div {
+    let pi = 3.141592653589793
+    if x > 0.0 { return atan(y / x) }
+    if x < 0.0 {
+        if y >= 0.0 { return atan(y / x) + pi }
+        return atan(y / x) - pi
+    }
+    if y > 0.0 { return pi * 0.5 }
+    if y < 0.0 { return 0.0 - pi * 0.5 }
+    0.0
+}
+
+// Cost of an external alignment (fMRIPrep's coregistration,
+// converted by the run prep to a 4x4 RAS matrix T1->BOLD in a
+// 16-double file) under the same BBR objective -- the geometry
+// falsifier of the pre-registration. has=0 when no file given.
+struct ExtOut { rc: i64, has: i64, cost: f64 }
+
+fn st_ext_cost(meanvol: &NiftiVolume, verts: &NumericBuffer, norms: &NumericBuffer, nall: i64, g: Geom, step: f64, ext_path: string, have_ext: i64, mtmp: &!NumericBuffer, ptmp: &!NumericBuffer, rc_in: i64) -> ExtOut with IO, Alloc, Mut, Panic, Div {
+    var eo = ExtOut { rc: rc_in, has: 0, cost: 0.0 }
+    if rc_in != 0 || have_ext == 0 { return eo }
+    if read_doubles(ext_path, mtmp) != 16 {
+        eo.rc = 60
+        return eo
+    }
+    let r00 = numeric_buffer_at(mtmp, 0)
+    let r10 = numeric_buffer_at(mtmp, 4)
+    let r20 = numeric_buffer_at(mtmp, 8)
+    let r21 = numeric_buffer_at(mtmp, 9)
+    let r22 = numeric_buffer_at(mtmp, 10)
+    let te_x = numeric_buffer_at(mtmp, 3)
+    let te_y = numeric_buffer_at(mtmp, 7)
+    let te_z = numeric_buffer_at(mtmp, 11)
+    let cx = ((g.anx - 1) as f64) * 0.5 * step
+    let cy = ((g.any_y - 1) as f64) * 0.5 * step
+    let cz = ((g.anz - 1) as f64) * 0.5 * step
+    let ex = g.mnx + cx
+    let ey = g.mny + cy
+    let ez = g.mnz + cz
+    let r01 = numeric_buffer_at(mtmp, 1)
+    let r02 = numeric_buffer_at(mtmp, 2)
+    let r11 = numeric_buffer_at(mtmp, 5)
+    let r12 = numeric_buffer_at(mtmp, 6)
+    // t_house = R * (org + c) + t_ext - org - c
+    let tx = r00 * ex + r01 * ey + r02 * ez + te_x - g.mnx - cx
+    let ty = r10 * ex + r11 * ey + r12 * ez + te_y - g.mny - cy
+    let tz = r20 * ex + r21 * ey + r22 * ez + te_z - g.mnz - cz
+    var sry = 0.0 - r20
+    if sry > 1.0 { sry = 1.0 }
+    if sry < 0.0 - 1.0 { sry = 0.0 - 1.0 }
+    let ry = asin(sry)
+    let rx = atan2_house(r21, r22)
+    let rz = atan2_house(r10, r00)
+    if numeric_buffer_resize(ptmp, 6) != 0 {
+        eo.rc = 61
+        return eo
+    }
+    if numeric_buffer_set(ptmp, 0, tx) != 0 { eo.rc = 61 }
+    if eo.rc == 0 && numeric_buffer_set(ptmp, 1, ty) != 0 { eo.rc = 61 }
+    if eo.rc == 0 && numeric_buffer_set(ptmp, 2, tz) != 0 { eo.rc = 61 }
+    if eo.rc == 0 && numeric_buffer_set(ptmp, 3, rx) != 0 { eo.rc = 61 }
+    if eo.rc == 0 && numeric_buffer_set(ptmp, 4, ry) != 0 { eo.rc = 61 }
+    if eo.rc == 0 && numeric_buffer_set(ptmp, 5, rz) != 0 { eo.rc = 61 }
+    if eo.rc == 0 {
+        let (ec, eu, est) = bbr_cost(meanvol, verts, norms, nall, ptmp, 1.0, 0.0 - 1.0)
+        if est != BBR_OK {
+            eo.rc = 62
+            return eo
+        }
+        eo.has = 1
+        eo.cost = ec
+        let _u = eu
+        print("ext xfm cost x1e6: ")
+        println((ec * 1000000.0) as i64)
+    }
+    eo
 }
 
 // Load one FS surface into house voxel-mm coordinates:
@@ -505,9 +611,9 @@ fn st_hemi(vol: &NiftiVolume, white: &NumericBuffer, pial: &NumericBuffer, nv: i
     0
 }
 
-fn st_meta(path: string, g: Geom, step: f64, so: SurfOut, bo: BbrOut, p_init: &NumericBuffer, p_out: &NumericBuffer, mparams: &NumericBuffer, fd: &NumericBuffer, meta: &!NumericBuffer, rc_in: i64) -> i64 with IO, Alloc, Mut, Panic, Div {
+fn st_meta(path: string, g: Geom, step: f64, so: SurfOut, bo: BbrOut, eo: ExtOut, p_init: &NumericBuffer, p_out: &NumericBuffer, mparams: &NumericBuffer, fd: &NumericBuffer, meta: &!NumericBuffer, rc_in: i64) -> i64 with IO, Alloc, Mut, Panic, Div {
     if rc_in != 0 { return rc_in }
-    if numeric_buffer_resize(meta, 27 + 7 * g.nt) != 0 { return 50 }
+    if numeric_buffer_resize(meta, 29 + 7 * g.nt) != 0 { return 50 }
     if numeric_buffer_set(meta, 0, g.nt as f64) != 0 { return 50 }
     if numeric_buffer_set(meta, 1, g.anx as f64) != 0 { return 50 }
     if numeric_buffer_set(meta, 2, g.any_y as f64) != 0 { return 50 }
@@ -539,13 +645,15 @@ fn st_meta(path: string, g: Geom, step: f64, so: SurfOut, bo: BbrOut, p_init: &N
         if numeric_buffer_set(meta, 27 + 6 * g.nt + mi, numeric_buffer_at(fd, mi)) != 0 { return 50 }
         mi = mi + 1
     }
+    if numeric_buffer_set(meta, 27 + 7 * g.nt, eo.cost) != 0 { return 50 }
+    if numeric_buffer_set(meta, 28 + 7 * g.nt, eo.has as f64) != 0 { return 50 }
     if write_doubles(path, meta) != 0 { return 51 }
     0
 }
 
 fn main() -> i32 with IO, Alloc, Mut, Panic, Div {
-    if arg_count() != 5 {
-        println("usage: native_chain <bold.nii> <bold.json> <surf_dir> <shared_dir> <out_prefix>")
+    if arg_count() < 5 || arg_count() > 6 {
+        println("usage: native_chain <bold.nii> <bold.json> <surf_dir> <shared_dir> <out_prefix> [ext_xfm_ras.f64]")
         return 64
     }
     let step: f64 = 2.0
@@ -573,6 +681,8 @@ fn main() -> i32 with IO, Alloc, Mut, Panic, Div {
     var fpl = integer_buffer_new(0, BIG)
     var fr = integer_buffer_new(0, BIG)
     var fpr = integer_buffer_new(0, BIG)
+    var mtmp = numeric_buffer_new(0, BIG)
+    var ptmp = numeric_buffer_new(0, BIG)
     var sfaces = integer_buffer_new(0, BIG)
     var tfaces = integer_buffer_new(0, BIG)
 
@@ -597,7 +707,8 @@ fn main() -> i32 with IO, Alloc, Mut, Panic, Div {
     let bo = st_bbr(&meanvol, &wl, &wr, &nml, &nmr, so.nwl, so.nwr, &!verts, &!norms, &!p_init, &!p_out, so.rc)
     rc = st_hemi(&vol, &wl, &pl, so.nwl, &p_out, get_arg(2) + "/lh.sphere.reg", get_arg(3) + "/fsaverage5_lh.sphere.reg.fs", g.nt, get_arg(4) + "_lh.f64", &!sampled, &!src, &!tgt, &!out, &!sfaces, &!tfaces, bo.rc)
     rc = st_hemi(&vol, &wr, &pr, so.nwr, &p_out, get_arg(2) + "/rh.sphere.reg", get_arg(3) + "/fsaverage5_rh.sphere.reg.fs", g.nt, get_arg(4) + "_rh.f64", &!sampled, &!src, &!tgt, &!out, &!sfaces, &!tfaces, rc)
-    rc = st_meta(get_arg(4) + "_meta.f64", g, step, so, bo, &p_init, &p_out, &mparams, &fd, &!meta, rc)
+    let eo = st_ext_cost(&meanvol, &verts, &norms, so.nwl + so.nwr, g, step, if arg_count() == 6 { get_arg(5) } else { "" }, if arg_count() == 6 { 1 } else { 0 }, &!mtmp, &!ptmp, rc)
+    rc = st_meta(get_arg(4) + "_meta.f64", g, step, so, bo, eo, &p_init, &p_out, &mparams, &fd, &!meta, rc)
 
     nifti_volume_close(raw_vol)
     nifti_volume_close(vol)
@@ -616,6 +727,8 @@ fn main() -> i32 with IO, Alloc, Mut, Panic, Div {
     numeric_buffer_close(p_init)
     numeric_buffer_close(p_out)
     numeric_buffer_close(meta)
+    numeric_buffer_close(mtmp)
+    numeric_buffer_close(ptmp)
     numeric_buffer_close(sampled)
     numeric_buffer_close(src)
     numeric_buffer_close(tgt)
