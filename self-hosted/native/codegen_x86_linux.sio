@@ -27420,8 +27420,8 @@ fn hosted_unmap(c: &! NativeCompiler) with Mut, Panic, Div {
     nc_emit_pop_rax(c)
 }
 
-fn hosted_entry(c: &! NativeCompiler, f: &IrFunction, fi: i64) -> bool with Mut, Panic, Div {
-    if NC_HOST_COUNT >= 65 || (*f).param_count < 0 || (*f).param_count > 64 || (*f).is_sret != 0 ||
+fn hosted_scalar_signature(f: &IrFunction) -> bool with Mut, Panic, Div {
+    if (*f).param_count < 0 || (*f).param_count > 64 || (*f).is_sret != 0 ||
        (*f).wide_param_limbs != 0 || (*f).wide_return_bits != 0 || (*f).f128_param_mask != 0 ||
        (*f).return_fixed_array_len > 0 || (*f).returns_float > 1 || (*f).returns_float < 0 ||
        (*f).ffi_binding > 0 || (*f).compile_strategy == IR_STRATEGY_EXTERN { return false }
@@ -27429,6 +27429,11 @@ fn hosted_entry(c: &! NativeCompiler, f: &IrFunction, fi: i64) -> bool with Mut,
     if result.len > 0 && !ir_name_eq_lit(result, "i64") && !ir_name_eq_lit(result, "u64") &&
        !ir_name_eq_lit(result, "i32") && !ir_name_eq_lit(result, "u32") &&
        !ir_name_eq_lit(result, "bool") && !ir_name_eq_lit(result, "f64") { return false }
+    true
+}
+
+fn hosted_entry(c: &! NativeCompiler, f: &IrFunction, fi: i64) -> bool with Mut, Panic, Div {
+    if NC_HOST_COUNT >= 65 || !hosted_scalar_signature(f) { return false }
     let target = NC_FN_OFFSETS[fi as usize]
     if target < 0 || target >= (*c).code.len { return false }
     NC_HOST_INDEX[NC_HOST_COUNT as usize] = fi
@@ -27897,4 +27902,107 @@ pub(crate) fn compile_to_shared(module: &IrModule) -> Elf64Binary with IO, Mut, 
     var nc = compiler_new()
     nc = compile_module_for_obj(nc, module, false)
     finalize_elf64_shared(&! nc, module)
+}
+
+
+// Linux AAPCS64 leaf and local-call libraries. No startup trampoline, fixed
+// image addresses, imports or implicit allocation registers in this profile.
+pub(crate) fn compile_a64_hosted(module: &IrModule, shared: bool) -> Elf64Binary with Mut, Panic, Div, Alloc {
+    if (*module).bss_total_size != 0 || (*module).export_count > 64 ||
+       (*module).fn_count <= 0 || (*module).fn_count > IR_MAX_FUNCS { return elf_binary_new() }
+    ELF_STRTAB_OVERFLOW = 0
+    nc_gpu_launch_reset()
+    nc_gpu_launch_bind_module_fns(module)
+    if NC_GPU_LAUNCH_MAP_N != 0 { return elf_binary_new() }
+    var c = a64_preview_compiler_new()
+    c.fn_count = (*module).fn_count
+    var symbols = symbol_data_new()
+    NC_HOST_COUNT = 0
+    var i: i64 = 0
+    while i < c.fn_count {
+        let f = ir_fn_get(module, i)
+        if !hosted_scalar_signature(&f) || f.instr_count <= 0 || f.param_count > 8 { return elf_binary_new() }
+        var j: i64 = 0
+        while j < f.instr_count {
+            let ins = ir_arena_load(ir_region_slot_r(f.region, j))
+            let op = ins.op
+            if !(op == IrOpcode::IrNop || op == IrOpcode::IrLoadImm || op == IrOpcode::IrLoadBool ||
+                op == IrOpcode::IrLoadFloat || op == IrOpcode::IrIntToFloat || op == IrOpcode::IrFloatToInt ||
+                op == IrOpcode::IrCopy || op == IrOpcode::IrBinOp || op == IrOpcode::IrUnaryOp ||
+                op == IrOpcode::IrJump || op == IrOpcode::IrLabel || op == IrOpcode::IrBranchTrue ||
+                op == IrOpcode::IrBranchFalse || op == IrOpcode::IrCall || op == IrOpcode::IrReturn) {
+                return elf_binary_new()
+            }
+            j = j + 1
+        }
+        symbols = symbol_data_add_name(symbols, i, f.name.buf, f.name.len)
+        let pair = a64_preview_compile_ir_function(c, f, i)
+        if str_len(pair.1) > 0 { return elf_binary_new() }
+        c = pair.0
+        NC_FN_OFFSETS[i as usize] = A64L_FN_OFFSETS[i as usize]
+        i = i + 1
+    }
+    if A64L_EXTERN_RELOC_COUNT != 0 || A64L_RODATA_LEN != 0 || c.data_patch_count != 0 ||
+       ELF_STRTAB_OVERFLOW != 0 { return elf_binary_new() }
+    i = 0
+    while i < c.call_patch_count {
+        let idx = A64L_CALL_PATCH_TARGETS[i as usize]
+        if idx < 0 || idx >= c.fn_count { return elf_binary_new() }
+        i = i + 1
+    }
+    c = a64_preview_patch_calls(c)
+    i = 0
+    while i < c.fn_count {
+        let f = ir_fn_get(module, i)
+        var visible = !shared && name_is_main(f.name)
+        var e: i64 = 0
+        while e < (*module).export_count {
+            let en = (*module).export_names[e as usize]
+            if ir_fn_name_eq_at(module, i, &en) { visible = true }
+            e = e + 1
+        }
+        if visible {
+            if NC_HOST_COUNT >= 65 { return elf_binary_new() }
+            NC_HOST_INDEX[NC_HOST_COUNT as usize] = i
+            NC_HOST_ENTRY[NC_HOST_COUNT as usize] = c.code.len
+            NC_HOST_COUNT = NC_HOST_COUNT + 1
+            c.code = a64_emit_stp_pre(c.code, A64_FP, A64_LR, A64_SP, -16)
+            var floats: i64 = 0
+            var k: i64 = 0
+            while k < f.param_count {
+                if ir_float_bits_get(&f, f.param_regs[k as usize]) { floats = floats + 1 }
+                k = k + 1
+            }
+            while k > 0 {
+                k = k - 1
+                if ir_float_bits_get(&f, f.param_regs[k as usize]) {
+                    floats = floats - 1
+                    c.code = a64_emit_fmov_d_to_x(c.code, k, floats)
+                } else if floats > 0 {
+                    c.code = a64_emit_mov(c.code, k, k - floats)
+                }
+            }
+            let disp = A64L_FN_OFFSETS[i as usize] - c.code.len
+            if disp < -134217728 || disp >= 134217728 { return elf_binary_new() }
+            c.code = a64_emit_bl(c.code, disp)
+            if f.returns_float == 1 { c.code = a64_emit_fmov_x_to_d(c.code, 0, 0) }
+            c.code = a64_emit_ldp_post(c.code, A64_FP, A64_LR, A64_SP, 16)
+            c.code = a64_emit_ret(c.code)
+        }
+        i = i + 1
+    }
+    if NC_HOST_COUNT == 0 || c.code.len >= nc_code_capacity_bytes() { return elf_binary_new() }
+    // All branch displacements are local. Reuse only the ELF layout and
+    // symbol writers, with empty relocation tables and the AArch64 machine ID.
+    var nc = compiler_new()
+    nc.fn_count = c.fn_count
+    nc.code = c.code
+    var image = elf_binary_new()
+    if shared {
+        image = finalize_elf64_shared(&! nc, module)
+    } else {
+        image = finalize_elf64_relocatable(c.code, nc.rodata, nc.data, rela_section_new(), symbols, c.fn_count, 0)
+    }
+    if image.len > 0 { elf_patch_u16_ref(&! image, 18, elf_machine_aarch64()) }
+    image
 }
