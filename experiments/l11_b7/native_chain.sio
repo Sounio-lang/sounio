@@ -1,0 +1,653 @@
+// L11/B7 native preprocessing chain driver (pre-registration:
+// experiments/l11_b7/PREREG.md). Raw BOLD -> B2 slice timing ->
+// one resampling onto an axis-aligned RAS grid -> B3 motion ->
+// B5 BBR from a mask-centroid initialization -> B6 ribbon sampling
+// and resampling to fsaverage5. No fMRIPrep output enters the
+// chain; shared inputs are the FreeSurfer surfaces and the
+// fsaverage5 target spheres (FreeSurfer binary, copied from the
+// fMRIPrep image's own FreeSurfer subjects dir as data prep).
+//
+// usage: native_chain <bold.nii> <bold.json> <surf_dir>
+//                     <shared_dir> <out_prefix>
+//
+// surf_dir holds lh.white, lh.pial.T1, lh.sphere.reg (and rh.*).
+// shared_dir holds fsaverage5_lh.sphere.reg.fs and the rh twin.
+// Outputs: <out_prefix>_lh.f64 / _rh.f64 (vertex-major fsaverage5
+// series, 10242 x nt) and <out_prefix>_meta.f64:
+//   [0]=nt [1..4)=aligned nx ny nz [4]=spacing mm
+//   [5..8)=aligned-grid RAS origin [8..11)=cras (lh)
+//   [11..17)=BBR init params [17..23)=BBR final params
+//   [23]=bbr cost_initial [24]=cost_final [25]=used [26]=iters
+//   [27..27+6nt)=motion params [27+6nt..27+7nt)=FD series (r=50)
+
+use math::pure::{abs, is_finite}
+use collections::numeric_buffer::{
+    NumericBuffer, numeric_buffer_new, numeric_buffer_resize, numeric_buffer_len,
+    numeric_buffer_at, numeric_buffer_set, numeric_buffer_close
+}
+use collections::integer_buffer::{
+    integer_buffer_new, integer_buffer_len, integer_buffer_close
+}
+use fmri::nifti::{
+    nifti_load_volume, nifti_volume_new, nifti_volume_set_spacing,
+    nifti_volume_status, nifti_volume_at, nifti_volume_set,
+    nifti_volume_voxel, nifti_volume_affine_at, nifti_volume_close, NiftiVolume
+}
+use fmri::slice_timing::{
+    slice_timing_from_sidecar, slice_timing_reference_time,
+    slice_timing_correct_volume, STC_CUBIC
+}
+use fmri::motion::{motion_estimate, motion_apply, motion_fd_series, MOT_OK}
+use fmri::surface_geom::{
+    fs_surface_parse, fs_surface_volume_geom, surface_vertex_normals, SGEO_OK
+}
+use fmri::bbr::{bbr_estimate, BBR_OK}
+use fmri::surface_sample::{surf_sample_volume, surf_resample_sphere, SSMP_OK}
+
+const BIG: i64 = 8589934592
+
+// ---- dense 4x4 inverse (Gauss-Jordan, partial pivot) -------------
+fn invert4(a: &[f64; 16], inv: &![f64; 16]) -> i64 with Mut, Panic, Div {
+    var m: [f64; 16] = [0.0; 16]
+    var o: [f64; 16] = [0.0; 16]
+    var i: i64 = 0
+    while i < 16 {
+        m[i as usize] = a[i as usize]
+        o[i as usize] = if i % 5 == 0 { 1.0 } else { 0.0 }
+        i = i + 1
+    }
+    var col: i64 = 0
+    while col < 4 {
+        var piv = col
+        var best = abs(m[(col * 4 + col) as usize])
+        var r: i64 = col + 1
+        while r < 4 {
+            let v = abs(m[(r * 4 + col) as usize])
+            if v > best { best = v
+                piv = r }
+            r = r + 1
+        }
+        if !(best > 0.0) || !is_finite(best) { return 0 }
+        if piv != col {
+            var c: i64 = 0
+            while c < 4 {
+                let tm = m[(col * 4 + c) as usize]
+                m[(col * 4 + c) as usize] = m[(piv * 4 + c) as usize]
+                m[(piv * 4 + c) as usize] = tm
+                let to = o[(col * 4 + c) as usize]
+                o[(col * 4 + c) as usize] = o[(piv * 4 + c) as usize]
+                o[(piv * 4 + c) as usize] = to
+                c = c + 1
+            }
+        }
+        let d = m[(col * 4 + col) as usize]
+        var c2: i64 = 0
+        while c2 < 4 {
+            m[(col * 4 + c2) as usize] = m[(col * 4 + c2) as usize] / d
+            o[(col * 4 + c2) as usize] = o[(col * 4 + c2) as usize] / d
+            c2 = c2 + 1
+        }
+        var r2: i64 = 0
+        while r2 < 4 {
+            if r2 != col {
+                let f = m[(r2 * 4 + col) as usize]
+                if f != 0.0 {
+                    var c3: i64 = 0
+                    while c3 < 4 {
+                        m[(r2 * 4 + c3) as usize] = m[(r2 * 4 + c3) as usize] - f * m[(col * 4 + c3) as usize]
+                        o[(r2 * 4 + c3) as usize] = o[(r2 * 4 + c3) as usize] - f * o[(col * 4 + c3) as usize]
+                        c3 = c3 + 1
+                    }
+                }
+            }
+            r2 = r2 + 1
+        }
+        col = col + 1
+    }
+    i = 0
+    while i < 16 {
+        inv[i as usize] = o[i as usize]
+        i = i + 1
+    }
+    1
+}
+
+// ---- trilinear sample of a raw-grid volume at fractional voxel --
+fn tri_at(vol: &NiftiVolume, fx: f64, fy: f64, fz: f64, t: i64) -> f64 with Panic, Div {
+    let nx = vol.nx
+    let ny = vol.ny
+    let nz = vol.nz
+    if fx < 0.0 || fy < 0.0 || fz < 0.0 { return 0.0 }
+    if fx > (nx - 1) as f64 || fy > (ny - 1) as f64 || fz > (nz - 1) as f64 { return 0.0 }
+    var x0 = fx as i64
+    var y0 = fy as i64
+    var z0 = fz as i64
+    if x0 > nx - 2 { x0 = nx - 2 }
+    if y0 > ny - 2 { y0 = ny - 2 }
+    if z0 > nz - 2 { z0 = nz - 2 }
+    let ax = fx - (x0 as f64)
+    let ay = fy - (y0 as f64)
+    let az = fz - (z0 as f64)
+    let c000 = nifti_volume_voxel(vol, x0, y0, z0, t)
+    let c100 = nifti_volume_voxel(vol, x0 + 1, y0, z0, t)
+    let c010 = nifti_volume_voxel(vol, x0, y0 + 1, z0, t)
+    let c110 = nifti_volume_voxel(vol, x0 + 1, y0 + 1, z0, t)
+    let c001 = nifti_volume_voxel(vol, x0, y0, z0 + 1, t)
+    let c101 = nifti_volume_voxel(vol, x0 + 1, y0, z0 + 1, t)
+    let c011 = nifti_volume_voxel(vol, x0, y0 + 1, z0 + 1, t)
+    let c111 = nifti_volume_voxel(vol, x0 + 1, y0 + 1, z0 + 1, t)
+    let x00 = c000 + ax * (c100 - c000)
+    let x10 = c010 + ax * (c110 - c010)
+    let x01 = c001 + ax * (c101 - c001)
+    let x11 = c011 + ax * (c111 - c011)
+    let y0v = x00 + ay * (x10 - x00)
+    let y1v = x01 + ay * (x11 - x01)
+    y0v + az * (y1v - y0v)
+}
+
+// ---- f64 dump in 8 MiB chunks (eval-driver house pattern) -------
+fn write_doubles(path: string, data: &NumericBuffer) -> i64 with IO, Mut, Panic {
+    let n = numeric_buffer_len(data)
+    let chunk: i64 = 1048576
+    var buf: [i8; 8388608] = [0; 8388608]
+    var done: i64 = 0
+    var first = true
+    while done < n {
+        var take = n - done
+        if take > chunk { take = chunk }
+        var i: i64 = 0
+        while i < take {
+            let bits = f64_to_bits(numeric_buffer_at(data, done + i))
+            var b: i64 = 0
+            while b < 8 {
+                buf[i * 8 + b] = ((bits >> (b * 8)) & 255) as i8
+                b = b + 1
+            }
+            i = i + 1
+        }
+        let rc = if first { write_file(path, buf, take * 8) } else { append_file(path, buf, take * 8) }
+        if rc < 0 { return 0 - 4 }
+        first = false
+        done = done + take
+    }
+    0
+}
+
+// ---- median via a 1024-bin histogram over [vmin, vmax] -----------
+fn volume_median(vol: &NiftiVolume) -> f64 with Mut, Panic, Div {
+    let total = vol.nx * vol.ny * vol.nz * vol.nt
+    var lo = nifti_volume_at(vol, 0)
+    var hi = lo
+    var i: i64 = 0
+    while i < total {
+        let v = nifti_volume_at(vol, i)
+        if v < lo { lo = v }
+        if v > hi { hi = v }
+        i = i + 1
+    }
+    if !(hi > lo) { return lo }
+    var bins: [i64; 1024] = [0; 1024]
+    i = 0
+    while i < total {
+        let v = nifti_volume_at(vol, i)
+        var b = (((v - lo) / (hi - lo)) * 1024.0) as i64
+        if b < 0 { b = 0 }
+        if b > 1023 { b = 1023 }
+        bins[b as usize] = bins[b as usize] + 1
+        i = i + 1
+    }
+    let half = total / 2
+    var acc: i64 = 0
+    var b2: i64 = 0
+    while b2 < 1024 {
+        acc = acc + bins[b2 as usize]
+        if acc >= half { return lo + ((b2 as f64) + 0.5) * (hi - lo) / 1024.0 }
+        b2 = b2 + 1
+    }
+    hi
+}
+
+// Load one FS surface into house voxel-mm coordinates:
+// mm = tkRAS + cras - grid_origin_ras. Returns vertex count or -1.
+fn load_surface_mm(path: string, cx: f64, cy: f64, cz: f64, ox: f64, oy: f64, oz: f64, coords: &!NumericBuffer, faces: &!IntegerBuffer) -> i64 with IO, Alloc, Mut, Panic, Div {
+    let info = fs_surface_parse(read_file(path), file_size(path), coords, faces)
+    if info.status != SGEO_OK { return 0 - 1 }
+    var i: i64 = 0
+    let nv = info.n_vertices
+    while i < nv {
+        let x = numeric_buffer_at(coords, 3 * i) + cx - ox
+        let y = numeric_buffer_at(coords, 3 * i + 1) + cy - oy
+        let z = numeric_buffer_at(coords, 3 * i + 2) + cz - oz
+        if numeric_buffer_set(coords, 3 * i, x) != 0 { return 0 - 1 }
+        if numeric_buffer_set(coords, 3 * i + 1, y) != 0 { return 0 - 1 }
+        if numeric_buffer_set(coords, 3 * i + 2, z) != 0 { return 0 - 1 }
+        i = i + 1
+    }
+    nv
+}
+
+fn load_surface(path: string, coords: &!NumericBuffer, faces: &!IntegerBuffer) -> i64 with IO, Alloc, Mut, Panic, Div {
+    let info = fs_surface_parse(read_file(path), file_size(path), coords, faces)
+    if info.status != SGEO_OK { return 0 - 1 }
+    info.n_vertices
+}
+
+// ----------------------------------------------------------------
+// Stages. The owned linear volumes/buffers live in main and are
+// never touched inside a branch there (the linearity checker
+// counts a use under `if` as consumption); every stage takes
+// references plus the incoming rc and short-circuits on entry.
+
+struct Geom {
+    rc: i64, nx0: i64, ny0: i64, nz0: i64, nt: i64,
+    anx: i64, any_y: i64, anz: i64,
+    mnx: f64, mny: f64, mnz: f64, tr_s: f64
+}
+
+fn st_geom(vol: &NiftiVolume, ainv: &![f64; 16], step: f64) -> Geom with Mut, Panic, Div {
+    var g = Geom { rc: 0, nx0: 0, ny0: 0, nz0: 0, nt: 0, anx: 1, any_y: 1, anz: 1, mnx: 0.0, mny: 0.0, mnz: 0.0, tr_s: 0.0 }
+    if nifti_volume_status(vol) != 0 {
+        g.rc = 10
+        return g
+    }
+    g.nx0 = vol.nx
+    g.ny0 = vol.ny
+    g.nz0 = vol.nz
+    g.nt = vol.nt
+    g.tr_s = vol.tr_s as f64
+    var a: [f64; 16] = [0.0; 16]
+    var r: i64 = 0
+    while r < 4 {
+        var c: i64 = 0
+        while c < 4 {
+            a[(r * 4 + c) as usize] = nifti_volume_affine_at(vol, r, c)
+            c = c + 1
+        }
+        r = r + 1
+    }
+    var mxx = a[3]
+    var mxy = a[7]
+    var mxz = a[11]
+    g.mnx = a[3]
+    g.mny = a[7]
+    g.mnz = a[11]
+    var corner: i64 = 0
+    while corner < 8 {
+        let ci = if corner % 2 == 1 { (g.nx0 - 1) as f64 } else { 0.0 }
+        let cj = if (corner / 2) % 2 == 1 { (g.ny0 - 1) as f64 } else { 0.0 }
+        let ck = if (corner / 4) % 2 == 1 { (g.nz0 - 1) as f64 } else { 0.0 }
+        let px = a[0] * ci + a[1] * cj + a[2] * ck + a[3]
+        let py = a[4] * ci + a[5] * cj + a[6] * ck + a[7]
+        let pz = a[8] * ci + a[9] * cj + a[10] * ck + a[11]
+        if px < g.mnx { g.mnx = px }
+        if px > mxx { mxx = px }
+        if py < g.mny { g.mny = py }
+        if py > mxy { mxy = py }
+        if pz < g.mnz { g.mnz = pz }
+        if pz > mxz { mxz = pz }
+        corner = corner + 1
+    }
+    g.anx = ((mxx - g.mnx) / step) as i64 + 1
+    g.any_y = ((mxy - g.mny) / step) as i64 + 1
+    g.anz = ((mxz - g.mnz) / step) as i64 + 1
+    if invert4(&a, ainv) != 1 { g.rc = 13 }
+    g
+}
+
+fn st_stc(vol: &!NiftiVolume, json: string, nz: i64, times: &!NumericBuffer, rc_in: i64) -> i64 with IO, Alloc, Mut, Panic, Div {
+    if rc_in != 0 { return rc_in }
+    println("stage: stc")
+    let info = slice_timing_from_sidecar(json, nz, times)
+    if info.status != 0 { return 11 }
+    let t_ref = slice_timing_reference_time(times)
+    if slice_timing_correct_volume(vol, times, t_ref as f64, STC_CUBIC, BIG) != 0 { return 12 }
+    0
+}
+
+fn st_resample(src: &NiftiVolume, dst: &!NiftiVolume, g: Geom, ainv: &[f64; 16], step: f64, rc_in: i64) -> i64 with IO, Mut, Panic, Div {
+    if rc_in != 0 { return rc_in }
+    println("stage: resample")
+    if nifti_volume_status(dst) != 0 { return 14 }
+    var t: i64 = 0
+    while t < g.nt {
+        var k: i64 = 0
+        while k < g.anz {
+            var j: i64 = 0
+            while j < g.any_y {
+                var ii: i64 = 0
+                while ii < g.anx {
+                    let rx = g.mnx + (ii as f64) * step
+                    let ry = g.mny + (j as f64) * step
+                    let rz = g.mnz + (k as f64) * step
+                    let vx = ainv[0] * rx + ainv[1] * ry + ainv[2] * rz + ainv[3]
+                    let vy = ainv[4] * rx + ainv[5] * ry + ainv[6] * rz + ainv[7]
+                    let vz = ainv[8] * rx + ainv[9] * ry + ainv[10] * rz + ainv[11]
+                    let idx = ii + g.anx * (j + g.any_y * (k + g.anz * t))
+                    if nifti_volume_set(dst, idx, tri_at(src, vx, vy, vz, t)) != 0 { return 15 }
+                    ii = ii + 1
+                }
+                j = j + 1
+            }
+            k = k + 1
+        }
+        t = t + 1
+    }
+    0
+}
+
+fn st_motion(vol: &!NiftiVolume, nt: i64, mparams: &!NumericBuffer, fd: &!NumericBuffer, rc_in: i64) -> i64 with IO, Alloc, Mut, Panic, Div {
+    if rc_in != 0 { return rc_in }
+    println("stage: motion")
+    let minfo = motion_estimate(vol, nt / 2, mparams, 20)
+    if minfo.status != MOT_OK { return 20 }
+    if motion_apply(vol, mparams, BIG) != MOT_OK { return 21 }
+    if motion_fd_series(mparams, nt, 50.0, fd) != MOT_OK { return 22 }
+    0
+}
+
+fn st_mean(src: &NiftiVolume, dst: &!NiftiVolume, vvox: i64, nt: i64, rc_in: i64) -> i64 with IO, Mut, Panic, Div {
+    if rc_in != 0 { return rc_in }
+    println("stage: mean")
+    if nifti_volume_status(dst) != 0 { return 23 }
+    var vi: i64 = 0
+    while vi < vvox {
+        var acc = 0.0
+        var tt: i64 = 0
+        while tt < nt {
+            acc = acc + nifti_volume_at(src, vi + vvox * tt)
+            tt = tt + 1
+        }
+        if nifti_volume_set(dst, vi, acc / (nt as f64)) != 0 { return 24 }
+        vi = vi + 1
+    }
+    0
+}
+
+struct SurfOut {
+    rc: i64, nwl: i64, nwr: i64,
+    cras_lx: f64, cras_ly: f64, cras_lz: f64
+}
+
+fn st_surfaces(dir: string, ox: f64, oy: f64, oz: f64, wl: &!NumericBuffer, pl: &!NumericBuffer, wr: &!NumericBuffer, pr: &!NumericBuffer, nml: &!NumericBuffer, nmr: &!NumericBuffer, fl: &!IntegerBuffer, fpl: &!IntegerBuffer, fr: &!IntegerBuffer, fpr: &!IntegerBuffer, rc_in: i64) -> SurfOut with IO, Alloc, Mut, Panic, Div {
+    var so = SurfOut { rc: rc_in, nwl: 0, nwr: 0, cras_lx: 0.0, cras_ly: 0.0, cras_lz: 0.0 }
+    if rc_in != 0 { return so }
+    println("stage: surfaces")
+    let gl = fs_surface_volume_geom(read_file(dir + "/lh.white"), file_size(dir + "/lh.white"))
+    if gl.status != SGEO_OK || gl.present != 1 {
+        so.rc = 30
+        return so
+    }
+    let gr = fs_surface_volume_geom(read_file(dir + "/rh.white"), file_size(dir + "/rh.white"))
+    if gr.status != SGEO_OK || gr.present != 1 {
+        so.rc = 31
+        return so
+    }
+    so.cras_lx = gl.cras_x
+    so.cras_ly = gl.cras_y
+    so.cras_lz = gl.cras_z
+    so.nwl = load_surface_mm(dir + "/lh.white", gl.cras_x, gl.cras_y, gl.cras_z, ox, oy, oz, wl, fl)
+    let npl = load_surface_mm(dir + "/lh.pial.T1", gl.cras_x, gl.cras_y, gl.cras_z, ox, oy, oz, pl, fpl)
+    so.nwr = load_surface_mm(dir + "/rh.white", gr.cras_x, gr.cras_y, gr.cras_z, ox, oy, oz, wr, fr)
+    let npr = load_surface_mm(dir + "/rh.pial.T1", gr.cras_x, gr.cras_y, gr.cras_z, ox, oy, oz, pr, fpr)
+    if so.nwl < 0 || npl != so.nwl || so.nwr < 0 || npr != so.nwr {
+        so.rc = 32
+        return so
+    }
+    if surface_vertex_normals(wl, fl, so.nwl, integer_buffer_len(fl) / 3, nml) != SGEO_OK {
+        so.rc = 33
+        return so
+    }
+    if surface_vertex_normals(wr, fr, so.nwr, integer_buffer_len(fr) / 3, nmr) != SGEO_OK {
+        so.rc = 34
+        return so
+    }
+    so
+}
+
+struct BbrOut { rc: i64, c0: f64, c1: f64, used: i64, iters: i64 }
+
+fn st_bbr(meanvol: &NiftiVolume, g: Geom, step: f64, wl: &NumericBuffer, wr: &NumericBuffer, nml: &NumericBuffer, nmr: &NumericBuffer, nwl: i64, nwr: i64, verts: &!NumericBuffer, norms: &!NumericBuffer, p_init: &!NumericBuffer, p_out: &!NumericBuffer, rc_in: i64) -> BbrOut with IO, Alloc, Mut, Panic, Div {
+    var bo = BbrOut { rc: rc_in, c0: 0.0, c1: 0.0, used: 0, iters: 0 }
+    if rc_in != 0 { return bo }
+    println("stage: bbr")
+    let nall = nwl + nwr
+    if numeric_buffer_resize(verts, 3 * nall) != 0 {
+        bo.rc = 35
+        return bo
+    }
+    if numeric_buffer_resize(norms, 3 * nall) != 0 {
+        bo.rc = 35
+        return bo
+    }
+    var ci: i64 = 0
+    while ci < 3 * nall {
+        let sv = if ci < 3 * nwl { numeric_buffer_at(wl, ci) } else { numeric_buffer_at(wr, ci - 3 * nwl) }
+        let sn = if ci < 3 * nwl { numeric_buffer_at(nml, ci) } else { numeric_buffer_at(nmr, ci - 3 * nwl) }
+        if numeric_buffer_set(verts, ci, sv) != 0 {
+            bo.rc = 35
+            return bo
+        }
+        if numeric_buffer_set(norms, ci, sn) != 0 {
+            bo.rc = 35
+            return bo
+        }
+        ci = ci + 1
+    }
+    let med = volume_median(meanvol)
+    var mx: f64 = 0.0
+    var my: f64 = 0.0
+    var mz: f64 = 0.0
+    var mc: i64 = 0
+    var kk: i64 = 0
+    while kk < g.anz {
+        var jj: i64 = 0
+        while jj < g.any_y {
+            var ii2: i64 = 0
+            while ii2 < g.anx {
+                if nifti_volume_voxel(meanvol, ii2, jj, kk, 0) > med {
+                    mx = mx + (ii2 as f64) * step
+                    my = my + (jj as f64) * step
+                    mz = mz + (kk as f64) * step
+                    mc = mc + 1
+                }
+                ii2 = ii2 + 1
+            }
+            jj = jj + 1
+        }
+        kk = kk + 1
+    }
+    if mc < 1000 {
+        bo.rc = 36
+        return bo
+    }
+    var sx: f64 = 0.0
+    var sy: f64 = 0.0
+    var sz: f64 = 0.0
+    var si: i64 = 0
+    while si < nall {
+        sx = sx + numeric_buffer_at(verts, 3 * si)
+        sy = sy + numeric_buffer_at(verts, 3 * si + 1)
+        sz = sz + numeric_buffer_at(verts, 3 * si + 2)
+        si = si + 1
+    }
+    if numeric_buffer_resize(p_init, 6) != 0 {
+        bo.rc = 37
+        return bo
+    }
+    if numeric_buffer_set(p_init, 0, mx / (mc as f64) - sx / (nall as f64)) != 0 {
+        bo.rc = 37
+        return bo
+    }
+    if numeric_buffer_set(p_init, 1, my / (mc as f64) - sy / (nall as f64)) != 0 {
+        bo.rc = 37
+        return bo
+    }
+    if numeric_buffer_set(p_init, 2, mz / (mc as f64) - sz / (nall as f64)) != 0 {
+        bo.rc = 37
+        return bo
+    }
+    let binfo = bbr_estimate(meanvol, verts, norms, nall, 1.0, 0.0 - 1.0, p_init, p_out, 40)
+    if binfo.status != BBR_OK {
+        bo.rc = 38
+        return bo
+    }
+    bo.c0 = binfo.cost_initial
+    bo.c1 = binfo.cost_final
+    bo.used = binfo.used_vertices
+    bo.iters = binfo.iterations
+    print("bbr used vertices: ")
+    println(bo.used)
+    bo
+}
+
+// Sample one hemisphere and resample it onto fsaverage5.
+// Scratch buffers belong to the caller (reused across hemispheres).
+fn st_hemi(vol: &NiftiVolume, white: &NumericBuffer, pial: &NumericBuffer, nv: i64, params: &NumericBuffer, sphere_reg_path: string, fs5_path: string, nt: i64, out_path: string, sampled: &!NumericBuffer, src: &!NumericBuffer, tgt: &!NumericBuffer, out: &!NumericBuffer, sfaces: &!IntegerBuffer, tfaces: &!IntegerBuffer, rc_in: i64) -> i64 with IO, Alloc, Mut, Panic, Div {
+    if rc_in != 0 { return rc_in }
+    println("stage: hemi")
+    let sinfo = surf_sample_volume(vol, white, pial, nv, params, 0.0, 1.0, 0.1, sampled)
+    if sinfo.status != SSMP_OK { return 41 }
+    let nsrc = load_surface(sphere_reg_path, src, sfaces)
+    if nsrc != nv { return 42 }
+    let ntgt = load_surface(fs5_path, tgt, tfaces)
+    if ntgt != 10242 { return 43 }
+    let rinfo = surf_resample_sphere(src, sfaces, nsrc, integer_buffer_len(sfaces) / 3, tgt, ntgt, sampled, nt, out, BIG)
+    if rinfo.status != SSMP_OK { return 44 }
+    print("resample unmatched: ")
+    println(rinfo.unmatched)
+    if write_doubles(out_path, out) != 0 { return 45 }
+    0
+}
+
+fn st_meta(path: string, g: Geom, step: f64, so: SurfOut, bo: BbrOut, p_init: &NumericBuffer, p_out: &NumericBuffer, mparams: &NumericBuffer, fd: &NumericBuffer, meta: &!NumericBuffer, rc_in: i64) -> i64 with IO, Alloc, Mut, Panic, Div {
+    if rc_in != 0 { return rc_in }
+    if numeric_buffer_resize(meta, 27 + 7 * g.nt) != 0 { return 50 }
+    if numeric_buffer_set(meta, 0, g.nt as f64) != 0 { return 50 }
+    if numeric_buffer_set(meta, 1, g.anx as f64) != 0 { return 50 }
+    if numeric_buffer_set(meta, 2, g.any_y as f64) != 0 { return 50 }
+    if numeric_buffer_set(meta, 3, g.anz as f64) != 0 { return 50 }
+    if numeric_buffer_set(meta, 4, step) != 0 { return 50 }
+    if numeric_buffer_set(meta, 5, g.mnx) != 0 { return 50 }
+    if numeric_buffer_set(meta, 6, g.mny) != 0 { return 50 }
+    if numeric_buffer_set(meta, 7, g.mnz) != 0 { return 50 }
+    if numeric_buffer_set(meta, 8, so.cras_lx) != 0 { return 50 }
+    if numeric_buffer_set(meta, 9, so.cras_ly) != 0 { return 50 }
+    if numeric_buffer_set(meta, 10, so.cras_lz) != 0 { return 50 }
+    var pi: i64 = 0
+    while pi < 6 {
+        if numeric_buffer_set(meta, 11 + pi, numeric_buffer_at(p_init, pi)) != 0 { return 50 }
+        if numeric_buffer_set(meta, 17 + pi, numeric_buffer_at(p_out, pi)) != 0 { return 50 }
+        pi = pi + 1
+    }
+    if numeric_buffer_set(meta, 23, bo.c0) != 0 { return 50 }
+    if numeric_buffer_set(meta, 24, bo.c1) != 0 { return 50 }
+    if numeric_buffer_set(meta, 25, bo.used as f64) != 0 { return 50 }
+    if numeric_buffer_set(meta, 26, bo.iters as f64) != 0 { return 50 }
+    var mi: i64 = 0
+    while mi < 6 * g.nt {
+        if numeric_buffer_set(meta, 27 + mi, numeric_buffer_at(mparams, mi)) != 0 { return 50 }
+        mi = mi + 1
+    }
+    mi = 0
+    while mi < g.nt {
+        if numeric_buffer_set(meta, 27 + 6 * g.nt + mi, numeric_buffer_at(fd, mi)) != 0 { return 50 }
+        mi = mi + 1
+    }
+    if write_doubles(path, meta) != 0 { return 51 }
+    0
+}
+
+fn main() -> i32 with IO, Alloc, Mut, Panic, Div {
+    if arg_count() != 5 {
+        println("usage: native_chain <bold.nii> <bold.json> <surf_dir> <shared_dir> <out_prefix>")
+        return 64
+    }
+    let step: f64 = 2.0
+    var ainv: [f64; 16] = [0.0; 16]
+    var raw_vol = nifti_load_volume(get_arg(0), BIG)
+    var times = numeric_buffer_new(0, 1048576)
+    var mparams = numeric_buffer_new(0, BIG)
+    var fd = numeric_buffer_new(0, BIG)
+    var wl = numeric_buffer_new(0, BIG)
+    var pl = numeric_buffer_new(0, BIG)
+    var wr = numeric_buffer_new(0, BIG)
+    var pr = numeric_buffer_new(0, BIG)
+    var nml = numeric_buffer_new(0, BIG)
+    var nmr = numeric_buffer_new(0, BIG)
+    var verts = numeric_buffer_new(0, BIG)
+    var norms = numeric_buffer_new(0, BIG)
+    var p_init = numeric_buffer_new(0, BIG)
+    var p_out = numeric_buffer_new(0, BIG)
+    var meta = numeric_buffer_new(0, BIG)
+    var sampled = numeric_buffer_new(0, BIG)
+    var src = numeric_buffer_new(0, BIG)
+    var tgt = numeric_buffer_new(0, BIG)
+    var out = numeric_buffer_new(0, BIG)
+    var fl = integer_buffer_new(0, BIG)
+    var fpl = integer_buffer_new(0, BIG)
+    var fr = integer_buffer_new(0, BIG)
+    var fpr = integer_buffer_new(0, BIG)
+    var sfaces = integer_buffer_new(0, BIG)
+    var tfaces = integer_buffer_new(0, BIG)
+
+    let g = st_geom(&raw_vol, &!ainv, step)
+    var vol = nifti_volume_new(g.anx, g.any_y, g.anz, g.nt, BIG)
+    var meanvol = nifti_volume_new(g.anx, g.any_y, g.anz, 1, BIG)
+    nifti_volume_set_spacing(&!vol, step, step, step, g.tr_s)
+    nifti_volume_set_spacing(&!meanvol, step, step, step, g.tr_s)
+    print("aligned grid x: ")
+    println(g.anx)
+    print("aligned grid y: ")
+    println(g.any_y)
+    print("aligned grid z: ")
+    println(g.anz)
+
+    var rc: i64 = g.rc
+    rc = st_stc(&!raw_vol, read_file(get_arg(1)), g.nz0, &!times, rc)
+    rc = st_resample(&raw_vol, &!vol, g, &ainv, step, rc)
+    rc = st_motion(&!vol, g.nt, &!mparams, &!fd, rc)
+    rc = st_mean(&vol, &!meanvol, g.anx * g.any_y * g.anz, g.nt, rc)
+    let so = st_surfaces(get_arg(2), g.mnx, g.mny, g.mnz, &!wl, &!pl, &!wr, &!pr, &!nml, &!nmr, &!fl, &!fpl, &!fr, &!fpr, rc)
+    let bo = st_bbr(&meanvol, g, step, &wl, &wr, &nml, &nmr, so.nwl, so.nwr, &!verts, &!norms, &!p_init, &!p_out, so.rc)
+    rc = st_hemi(&vol, &wl, &pl, so.nwl, &p_out, get_arg(2) + "/lh.sphere.reg", get_arg(3) + "/fsaverage5_lh.sphere.reg.fs", g.nt, get_arg(4) + "_lh.f64", &!sampled, &!src, &!tgt, &!out, &!sfaces, &!tfaces, bo.rc)
+    rc = st_hemi(&vol, &wr, &pr, so.nwr, &p_out, get_arg(2) + "/rh.sphere.reg", get_arg(3) + "/fsaverage5_rh.sphere.reg.fs", g.nt, get_arg(4) + "_rh.f64", &!sampled, &!src, &!tgt, &!out, &!sfaces, &!tfaces, rc)
+    rc = st_meta(get_arg(4) + "_meta.f64", g, step, so, bo, &p_init, &p_out, &mparams, &fd, &!meta, rc)
+
+    nifti_volume_close(raw_vol)
+    nifti_volume_close(vol)
+    nifti_volume_close(meanvol)
+    numeric_buffer_close(times)
+    numeric_buffer_close(mparams)
+    numeric_buffer_close(fd)
+    numeric_buffer_close(wl)
+    numeric_buffer_close(pl)
+    numeric_buffer_close(wr)
+    numeric_buffer_close(pr)
+    numeric_buffer_close(nml)
+    numeric_buffer_close(nmr)
+    numeric_buffer_close(verts)
+    numeric_buffer_close(norms)
+    numeric_buffer_close(p_init)
+    numeric_buffer_close(p_out)
+    numeric_buffer_close(meta)
+    numeric_buffer_close(sampled)
+    numeric_buffer_close(src)
+    numeric_buffer_close(tgt)
+    numeric_buffer_close(out)
+    integer_buffer_close(fl)
+    integer_buffer_close(fpl)
+    integer_buffer_close(fr)
+    integer_buffer_close(fpr)
+    integer_buffer_close(sfaces)
+    integer_buffer_close(tfaces)
+    if rc != 0 {
+        print("CHAIN_FAIL stage=")
+        println(rc)
+        return rc as i32
+    }
+    println("CHAIN_OK")
+    0
+}
+
+
+
