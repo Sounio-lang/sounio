@@ -750,6 +750,7 @@ pub fn evidence_op(n: Name) -> i64 with Mut, Panic, Div {
     if name_eq_lit(n,"resolve_study") { return 333 }
     if name_eq_lit(n,"try_study") { return 340 }
     if name_eq_lit(n,"try_record_study") { return 341 }
+    if name_eq_lit(n,"route_study") { return 345 }
     if name_eq_lit(n,"discover_study") { return 344 }
     if name_eq_lit(n,"replay_study") { return 342 }
     if name_eq_lit(n,"record_evidence") { return 318 }
@@ -772,6 +773,45 @@ pub fn evidence_op(n: Name) -> i64 with Mut, Panic, Div {
 pub fn evidence_runtime_study(op: i64) -> bool { (op >= 340 && op <= 342) || op == 344 }
 pub fn evidence_writes_record(op: i64) -> bool { op == 318 || op == 341 }
 pub fn evidence_reads_record(op: i64) -> bool { op == 319 || op == 342 || op == 344 }
+
+// A route is a closed set of locally declared contracts. Compute the
+// largest legal V4 file before reading, independently of external bytes.
+pub fn evidence_route_bounds(e: &Expr) -> (i64,i64) with Mut, Panic, Div, Alloc {
+    var cur = (*e).args
+    var seen: [i64; 97] = [0; 97]
+    let limit: i64 = 10000
+    var bound: i64 = 0
+    var pos: i64 = 0
+    while true {
+        match cur {
+            Some(a) => {
+                let name = (*a).label
+                if pos < 2 {
+                    if name.len != 0 { return (0,0) }
+                } else if name_eq_lit(name,"ceiling") {
+                    match (*a).tail { Some(_) => return (0,0), None => {} }
+                    let n = evidence_literal_input(&(*a).head)
+                    if !n.0 || n.1 < 0 { return (0,0) }
+                    return (n.1,bound)
+                } else {
+                    let k = spec_seal_family(name)
+                    if k <= 0 || k > 96 { return (0,0) }
+                    if seen[k as usize] != 0 || spec_metric_name(k).len == 0 { return (0,0) }
+                    seen[k as usize] = 1
+                    var rule = empty_evidence_rule()
+                    if evidence_program(&!rule,k) < 0 { return (0,0) }
+                    let size = 19*(8+name.len+4*rule.count+rule.arity+2)
+                    if size > bound { bound = size }
+                }
+                if pos > 0 && (*a).head.kind != ExprKind::ExprIdent { return (0,0) }
+                pos = pos+1
+                cur = (*a).tail
+            }
+            None => break
+        }
+    }
+    (limit,bound)
+}
 
 pub fn evidence_shape(e: &Expr) -> EvidenceShape with Mut, Panic, Div, Alloc {
     evidence_call_shape(e,0)
