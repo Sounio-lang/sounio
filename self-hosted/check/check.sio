@@ -49,6 +49,7 @@ use check::ontology_side_table_cache::{
 use check::mod::{check_policy_requirements_to_ir}
 use parser::ast::*
 use parser::projections::*
+use parser::parser::{mk_expr}
 use ir::ir::*
 use check::hyper::{resolve_algebra_name}
 
@@ -10084,9 +10085,11 @@ fn checker_check_bounded_type_param_method_call_inplace(c: *mut Checker, e: Expr
                     let self_args = TypeEntryList { head: base_ty, tail: None }
                     let effective_params = checker_substitute_fn_params(fn_param_list_clone(&sig.params), self_buf, type_entry_list_clone(&self_args))
                     let effective_return_type = substitute_type_param(sig.return_type, self_buf, type_entry_list_clone(&self_args))
+                    var prior_loans: [i64; 128] = [0; 128]
+                    checker_snapshot_call_loans(c, &!prior_loans)
                     checker_check_call_args_inplace(c, expr_list_handle(e.args), fn_param_list_handle(effective_params), sig.param_count, e.span, 0 - 1)
                     checker_check_callee_effects_named_inplace(c, e.span, sig.effects, sig.effect_count, sig.name)
-                    checker_release_call_arg_borrows_inplace(c, e.args, effective_params)
+                    checker_release_new_call_loans(c, e.args, effective_params, &prior_loans)
                     return effective_return_type
                 }
                 b = (*bn).tail
@@ -17757,9 +17760,11 @@ fn checker_check_method_call_with_base_ty_inplace(c: *mut Checker, e: Expr, base
                 }
                 None => {}
             }
+            var prior_loans: [i64; 128] = [0; 128]
+            checker_snapshot_call_loans(c, &!prior_loans)
             checker_check_call_args_inplace(c, expr_list_handle(e.args), fn_param_list_handle(effective_params), sig.param_count, e.span, 0 - 1)
             checker_check_callee_effects_named_inplace(c, e.span, sig.effects, sig.effect_count, sig.name)
-            checker_release_call_arg_borrows_inplace(c, e.args, effective_params)
+            checker_release_new_call_loans(c, e.args, effective_params, &prior_loans)
             effective_return_type
         } else if s3b_instance_method_sig_id(c, base_ty, e.name) >= 0 {
             s3b_check_template_instance_method_call_inplace(c, e, base_ty)
@@ -17822,9 +17827,11 @@ fn checker_check_method_call_with_base_ty_inplace(c: *mut Checker, e: Expr, base
                 }
                 None => {}
             }
+            var prior_loans: [i64; 128] = [0; 128]
+            checker_snapshot_call_loans(c, &!prior_loans)
             checker_check_call_args_inplace(c, expr_list_handle(e.args), fn_param_list_handle(effective_params), sig.param_count, e.span, 0 - 1)
             checker_check_callee_effects_named_inplace(c, e.span, sig.effects, sig.effect_count, sig.name)
-            checker_release_call_arg_borrows_inplace(c, e.args, effective_params)
+            checker_release_new_call_loans(c, e.args, effective_params, &prior_loans)
             effective_return_type
         } else {
             checker_report_error_at_inplace(c, e.span, 19, 0, 0, 0)
@@ -18369,6 +18376,14 @@ fn checker_check_call_args_inplace(c: *mut Checker, args: ExprListHandle, params
     checker_check_args_contract_inplace(c, args, params, expected_count, call_span, ns_watch_idx, false)
 }
 
+fn checker_materialize_shared_arg(arg: ExprListHandle) with Mut, Panic, Div, Alloc, IO {
+    let value = (*arg.ptr).head
+    var loan = mk_expr(ExprKind::ExprUnary, value.span)
+    loan.un_op = UnaryOp::OpRef
+    loan.left = Some(Box::new(value))
+    (*arg.ptr).head = loan
+}
+
 fn checker_check_args_contract_inplace(c: *mut Checker, args: ExprListHandle, params: FnParamListHandle, expected_count: i64, call_span: Span, ns_watch_idx: i64, forwards_once: bool) with Mut, Panic, Div, Alloc, IO {
     var current = args
     var forwarded_id: i64 = -1
@@ -18477,6 +18492,12 @@ fn checker_check_args_contract_inplace(c: *mut Checker, args: ExprListHandle, pa
             print("   = note: a closure with linear captures requires a single direct forward of its arguments\n")
         }
         checker_check_call_arg_post_inplace(c, call_span, arg_expr, arg_ty, param_info.ty, has_param_info, primitive_exact, implicit_borrow)
+        // Preserve the checked shared loan in the expression consumed by IR.
+        // References already carry an address and must not be wrapped again.
+        if implicit_borrow && param_info.ty.kind == TypeKind::TyRef &&
+           (arg_ty.kind == TypeKind::TyI64 || arg_ty.kind == TypeKind::TyBool) {
+            checker_materialize_shared_arg(current)
+        }
         current = expr_list_handle_next(current)
         idx = idx + 1
     }
@@ -21462,6 +21483,8 @@ fn checker_check_call_direct_sig_inplace(c: *mut Checker, e: Expr, direct_sig_id
     let ns_proj_d = ns_proj_table_get((*c).ns_proj, direct_sig_id)
     let ns_watch_d = if ns_proj_d.0 { ns_proj_d.1 } else { 0 - 1 }
     ns_call_args_push()
+    var prior_loans: [i64; 128] = [0; 128]
+    checker_snapshot_call_loans(c, &!prior_loans)
     checker_check_args_contract_inplace(
         c,
         expr_list_handle(e.args),
@@ -21479,7 +21502,7 @@ fn checker_check_call_direct_sig_inplace(c: *mut Checker, e: Expr, direct_sig_id
     checker_check_sedenion_recurrence_inplace(c, e, direct_sig)
     checker_check_sedenion_ergodic_inplace(c, e, direct_sig)
     checker_check_sedenion_boxkite_cms_inplace(c, e, direct_sig)
-    checker_release_call_arg_borrows_inplace(c, e.args, effective_params)
+    checker_release_new_call_loans(c, e.args, effective_params, &prior_loans)
     if refused_unimplemented {
         ns_call_args_pop()
         (*c).last_call_arg_ns = outer_arg_ns_d
@@ -21667,11 +21690,13 @@ fn checker_check_call_indirect_with_ctx_inplace(c: *mut Checker, e: Expr, callee
         // the real callee). Only the DIRECT named-call path (direct_sig_id above)
         // may project; here we watch nothing so the result defaults to top.
         let ns_watch = 0 - 1
+        var prior_loans: [i64; 128] = [0; 128]
+        checker_snapshot_call_loans(c, &!prior_loans)
         checker_check_args_contract_inplace(c, expr_list_handle(e.args), fn_param_list_handle(effective_params), sig.param_count, e.span, ns_watch, false)
         let read_code = borrow_validate_reads(&!(*c).borrows, sig.observed_owners)
         checker_report_transfer(c, e.span, read_code)
         checker_check_callee_effects_named_inplace(c, e.span, sig.effects, sig.effect_count, sig.name)
-        checker_release_call_arg_borrows_inplace(c, e.args, effective_params)
+        checker_release_new_call_loans(c, e.args, effective_params, &prior_loans)
         if refused_unimplemented {
             (*c).last_call_arg_ns = outer_arg_ns
             ty_error()
@@ -30951,6 +30976,35 @@ fn checker_check_io_builtin_effects_inplace(c: *mut Checker, span: Span, source:
 }
 
 fn checker_release_call_arg_borrows_inplace(c: *mut Checker, args: Option<Box<ExprList> >, params: Option<Box<FnParamList> >) with Mut, Panic, Div, Alloc, IO {
+    // Untyped builtins have no parameter contract.
+    let empty: [i64; 128] = [0; 128]
+    checker_release_new_call_loans(c, args, params, &empty)
+}
+
+// A failed argument may leave a live loan unchanged. Record a floor for
+// each binding, without copying BorrowEnv or rolling back moves or reads.
+// Exclusive loans use -1, shared loans their count, free bindings zero.
+fn checker_snapshot_call_loans(c: *mut Checker, floor: &![i64; 128]) with Mut, Panic, Div, Alloc, IO {
+    var i: i64 = 0
+    while i < (*c).borrows.count {
+        let state = (*c).borrows.entries[i].state
+        if state == 2 { floor[i] = -1 }
+        else if state == 1 { floor[i] = (*c).borrows.entries[i].shared_count }
+        i = i + 1
+    }
+}
+
+fn checker_release_new_loan(c: *mut Checker, name: Name, floor: &[i64; 128]) with Mut, Panic, Div, Alloc, IO {
+    let idx = borrow_find_idx(&(*c).borrows, name)
+    if idx < 0 { return }
+    let state = (*c).borrows.entries[idx].state
+    if (state == 2 && floor[idx] == 0) ||
+       (state == 1 && floor[idx] >= 0 && (*c).borrows.entries[idx].shared_count > floor[idx]) {
+        borrow_release_borrow_mut(&!(*c).borrows, name)
+    }
+}
+
+fn checker_release_new_call_loans(c: *mut Checker, args: Option<Box<ExprList> >, params: Option<Box<FnParamList> >, floor: &[i64; 128]) with Mut, Panic, Div, Alloc, IO {
     // Keep the stack bounded even for long calls and variadic tails.
     var arg_cursor = args
     var param_cursor = params
@@ -30976,22 +31030,14 @@ fn checker_release_call_arg_borrows_inplace(c: *mut Checker, args: Option<Box<Ex
                 }
 
                 if arg_expr.kind == ExprKind::ExprIdent && implicit_release_kind != 0 {
-                    // Release borrows unconditionally after call returns.
-                    // Previous logic used state delta (before_pair vs current_pair)
-                    // which failed when consecutive calls borrow the same variable
-                    // (the second call saw before_pair.0 == 2 from the first call's
-                    // un-released borrow, and skipped the release).
-                    if implicit_release_kind == 1 || implicit_release_kind == 2 {
-                        borrow_release_borrow_mut(&!(*c).borrows, arg_expr.name)
-                    }
+                    checker_release_new_loan(c, arg_expr.name, floor)
                 }
 
                 if arg_expr.kind == ExprKind::ExprUnary &&
                    (arg_expr.un_op == UnaryOp::OpRef || arg_expr.un_op == UnaryOp::OpRefMut) {
                     let borrow_name = checker_borrow_place_name(c, arg_expr.left)
                     if !name_is_empty(borrow_name) {
-                        // Unconditionally release call-site borrows after call returns
-                        borrow_release_borrow_mut(&!(*c).borrows, borrow_name)
+                        checker_release_new_loan(c, borrow_name, floor)
                     }
                 }
 
@@ -36619,6 +36665,7 @@ impl Checker {
             print_int(span.end)
         }
         print(": recourse_reason(...) requires RecoursePlan<T>\n")
+        print("   = help: extract witness values over explicit recourse plans\n")
         print("   |\n   = found ")
         print_type_name(got)
         print("\n")
@@ -54176,8 +54223,10 @@ fn s3b_check_template_instance_method_call_inplace(c: *mut Checker, e: Expr, bas
         effective_return_type = s3b_subst_inplace((*c).structs, sig.return_type, all_names, all_args)
     }
     S3B_FN_SIGS = saved_fn_sigs
+    var prior_loans: [i64; 128] = [0; 128]
+    checker_snapshot_call_loans(c, &!prior_loans)
     checker_check_call_args_inplace(c, expr_list_handle(e.args), fn_param_list_handle(effective_params), sig.param_count, e.span, 0 - 1)
     checker_check_callee_effects_named_inplace(c, e.span, sig.effects, sig.effect_count, sig.name)
-    checker_release_call_arg_borrows_inplace(c, e.args, effective_params)
+    checker_release_new_call_loans(c, e.args, effective_params, &prior_loans)
     effective_return_type
 }
