@@ -109,6 +109,12 @@ pub struct HlirLowerState {
     pub current_func_name: HlirName,
     // Declared return types by function name, so a call is typed by its callee instead
     // of a blanket i64 (which made an f64-returning call land in an integer register).
+    // Handler clauses in scope, innermost last: `perform` is substituted by the clause
+    // body (a tail-resumptive handler). Only plain expression clauses are recorded.
+    pub hnd_eff: [HlirName; 8],
+    pub hnd_op: [HlirName; 32],
+    pub hnd_body: [Expr; 32],
+    pub hnd_count: i64,
     pub fn_names: [HlirName; 128],
     pub fn_rets: [HlirType; 128],
     pub fn_count: i64,
@@ -161,6 +167,10 @@ pub fn hlir_lower_state_new() -> HlirLowerState with Div, Mut, Panic {
         error_count: 0,
         in_function: false,
         current_func_name: hlir_empty_name(),
+        hnd_eff: [hlir_empty_name(); 8],
+        hnd_op: [hlir_empty_name(); 32],
+        hnd_body: [hlir_empty_expr(); 32],
+        hnd_count: 0,
         fn_names: [hlir_empty_name(); 128],
         fn_rets: [hlir_type_void(); 128],
         fn_count: 0,
@@ -2427,6 +2437,36 @@ fn hlir_lower_if_literal_arms(state: HlirLowerState, expr: Expr) -> (HlirLowerSt
     }
 }
 
+// Record a handler's clauses. Only plain expression clauses with no parameters are
+// supported; a `return` clause, a catch-all or a parameter list refuses.
+fn hlir_lower_push_clauses(state: HlirLowerState, eff: HlirName, clauses: Option<Box<HandlerClauseList>>) -> (HlirLowerState, bool) with Mut, Panic, Div, Alloc {
+    match clauses {
+        Some(l) => {
+            let cl = (*l).head
+            if cl.is_return { return (state, false) }
+            if cl.is_catchall { return (state, false) }
+            match cl.body_expr {
+                Some(b) => {
+                    var s = state
+                    if s.hnd_count < 32 {
+                        s.hnd_eff[s.hnd_count as usize] = eff
+                        s.hnd_op[s.hnd_count as usize] = hlir_name_from_str(hlir_ast_name_to_string(cl.op_name))
+                        s.hnd_body[s.hnd_count as usize] = *b
+                        s.hnd_count = s.hnd_count + 1
+                    }
+                    hlir_lower_push_clauses(s, eff, (*l).tail)
+                }
+                None => { return (state, false) }
+            }
+        }
+        None => (state, true),
+    }
+}
+
+fn hlir_empty_expr() -> Expr {
+    mk_expr(ExprKind::ExprError, Span { file_id: 0, start: 0, end: 0 })
+}
+
 // HlirName and Name are structurally identical; the hash helper takes the AST form.
 fn hlir_ast_name_from_hlir(n: HlirName) -> Name {
     Name { buf: n.buf, len: n.len }
@@ -3456,9 +3496,44 @@ pub fn hlir_lower_expr(state: HlirLowerState, expr: Expr) -> (HlirLowerState, i6
         return (s, result)
     }
 
+    if expr.kind == ExprKind::ExprHandle {
+        let eff = hlir_name_from_str(hlir_ast_name_to_string(expr.name))
+        let saved = s.hnd_count
+        let pushed = hlir_lower_push_clauses(s, eff, expr.handler_clauses)
+        s = pushed.0
+        if !pushed.1 { return (s, HLIR_INVALID_VALUE) }
+        var body: (HlirLowerState, i64) = (s, HLIR_INVALID_VALUE)
+        match expr.block {
+            Some(b) => { body = hlir_lower_stmt_list_value(s, (*b).stmts) }
+            None => {}
+        }
+        s = body.0
+        s.hnd_count = saved
+        return (s, body.1)
+    }
+
     if expr.kind == ExprKind::ExprPerform {
-        // `perform E.op(args)` becomes a direct call to `op`. There is no handler stack in
-        // a kernel, so this models the single implicit handler rather than dispatch.
+        // A matching handler clause in scope substitutes the perform (tail-resumptive
+        // handler: `resume(x)` is the identity). Without one, fall back to a call to the
+        // operation, which refuses when the effect declaration has no body.
+        let eff = hlir_name_from_str(hlir_ast_name_to_string(expr.name))
+        let hname = hlir_name_from_str(hlir_ast_name_to_string(expr.op_name))
+        var hi: i64 = s.hnd_count - 1
+        while hi >= 0 {
+            if hlir_name_eq(s.hnd_eff[hi as usize], eff) && hlir_name_eq(s.hnd_op[hi as usize], hname) {
+                let cl_body = s.hnd_body[hi as usize]
+                // `resume(x)` is its own node, not a call. For a tail handler it is the
+                // identity, so the clause's value is x.
+                if cl_body.kind == ExprKind::ExprResume {
+                    match cl_body.left {
+                        Some(v) => { return hlir_lower_expr(s, *v) }
+                        None => { return hlir_lower_unit(s) }
+                    }
+                }
+                return hlir_lower_expr(s, cl_body)
+            }
+            hi = hi - 1
+        }
         let op_name = hlir_ast_name_to_string(expr.op_name)
         let args_pair = hlir_lower_expr_list(s, expr.args, [0; 64], 0)
         s = args_pair.state

@@ -682,11 +682,18 @@ it fixes anything. Line numbers are as measured at `3868c1805`.
   and global load/store through a slice parameter. Every one of those is pinned
   by a golden in `tests/gpu/gate_ptx_scalar_literals.sh` or
   `tests/gpu/gate_ptx_codegen.sh`.
-- **What still refuses.** Algebraic-effect operations. `perform E.op(args)`
-  lowers to a call to `op`, so the diagnostic names the operation instead of the
-  op kind — but it still refuses: an effect declaration is a signature with no
-  body, and a kernel has no handler stack to dispatch through. Pin:
-  `perform_op` in `tests/gpu/gate_ptx_scalar_literals.sh`. Codegen refusals name the construct; the
+- **Effect handlers — CLOSED for tail-resumptive clauses (2026-12-30).**
+  `handle<E> { body } with { on op() -> <expr> }` records its clauses and a
+  matching `perform` is substituted by the clause body, with `resume(x)` treated
+  as the identity. This is static substitution, not a handler stack. Bounds:
+  clauses must be a bare expression with no parameters, no `return` clause and
+  no catch-all; a handler that resumes more than once, or a `perform` with no
+  clause in scope, still refuses. Pins: `handle_resume` and `handle_plain` in
+  `tests/gpu/gate_ptx_scalar_literals.sh`.
+- **`perform` with no clause in scope still refuses.** It lowers to a call to
+  the operation, so the diagnostic names the operation instead of the op kind —
+  but an effect declaration is a signature with no body. Pin: `perform_op` in
+  the same gate. Codegen refusals name the construct; the
   aggregate and `select` shapes are refused earlier, at HLIR lowering, as
   `HLIR_LOWERING_REFUSED`. Either way no PTX is written.
 - **Array literals — CLOSED (2026-12-29).** An array literal lives in a

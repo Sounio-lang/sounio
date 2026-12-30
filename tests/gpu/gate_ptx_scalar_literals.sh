@@ -161,9 +161,13 @@ lowered struct_local_assign 'st\.local\.f64 \[%rd[0-9]+\], %fd[0-9]+;' 'ld\.glob
 # A tuple is a struct whose field names are the indices: `t.0` and `t.1` hash to the
 # slots the literal wrote, and both read back as f64.
 lowered tuple_local        'ld\.local\.f64 %fd[0-9]+, \[%rd[0-9]+\];' 'ld\.global\.f64'
-# `perform E.op()` lowers to a call to `op`, so the refusal names the operation. It
-# still refuses: an effect declaration is a signature with no body, and a kernel has no
-# handler stack to dispatch through.
+# A handler clause in scope substitutes the perform: the clause body is lowered in its
+# place, and `resume(x)` is the identity for a tail handler.
+lowered handle_resume      'mov\.u64 %rd[0-9]+, 7;' 'GPU codegen refused'
+lowered handle_plain       'mov\.u64 %rd[0-9]+, 7;' 'GPU codegen refused'
+# Without a clause in scope, `perform E.op()` lowers to a call to `op`, so the refusal
+# names the operation. It still refuses: an effect declaration is a signature with no
+# body, and a kernel has no handler stack to dispatch through.
 refused perform_op         'call `bump`|HLIR_LOWERING_REFUSED'
 # A bool `var` is a predicate slot: literal, load, store and branch all stay in %p.
 lowered var_local_bool     'mov\.pred %p[0-9]+, 1;' 'mov\.pred %p[0-9]+, %rd'
