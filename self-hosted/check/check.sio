@@ -26312,7 +26312,11 @@ fn origin_block(c: *mut Checker, blk: Option<Box<Block> >, depth: i64) -> Fusion
         Some(b) => {
             match (*b).stmts {
                 Some(st) => {
-                    if (*st).tail == None && (*st).head.kind == StmtKind::StmtExpr {
+                    match (*st).tail {
+                        Some(_) => return unknown_origins(),
+                        None => {}
+                    }
+                    if (*st).head.kind == StmtKind::StmtExpr {
                         return origin_opt(c, (*st).head.expr, depth)
                     }
                 }
@@ -26324,12 +26328,18 @@ fn origin_block(c: *mut Checker, blk: Option<Box<Block> >, depth: i64) -> Fusion
     unknown_origins()
 }
 
-fn origin_local(c: *mut Checker, n: Name) -> bool with Mut, Panic, Div {
-    if type_env_lookup_scope(&(*c).env, n) > 0 { return true }
+// A leaf spelling alone cannot prove identity (including a local homonym).
+fn origin_resolved(c: *mut Checker, n: Name) -> bool with Mut, Panic, Div {
+    if type_env_lookup_scope(&(*c).env, n) > 0 { return false }
     let sid = fn_sig_table_find((*c).fn_sigs, n)
     if sid < 0 { return false }
     let sig = fn_sig_table_get((*c).fn_sigs, sid)
-    sig.defining_module_id == (*c).current_module_id
+    if sig.defining_module_id == (*c).current_module_id { return false }
+    let unit = checker_unit_path_first_name(sig.defining_module)
+    name_eq_lit(unit, "epistemic/fusion_identity")
+        || name_eq_lit(unit, "epistemic/noncommutative_triad")
+        || name_eq_lit(unit, "epistemic/reversible_affine_doob")
+        || name_eq_lit(unit, "epistemic/selective_fusion")
 }
 
 fn origin_eval(c: *mut Checker, e: Expr, depth: i64) -> FusionOrigins with Mut, Panic, Div, Alloc {
@@ -26368,7 +26378,7 @@ fn origin_eval(c: *mut Checker, e: Expr, depth: i64) -> FusionOrigins with Mut, 
         Some(f) => { n = rev_callee_leaf_name(&(*f)) }
         None => return unknown_origins(),
     }
-    if origin_local(c, n) { return unknown_origins() }
+    if !origin_resolved(c, n) { return unknown_origins() }
     if name_eq_lit(n, "reading") {
         if (*c).loop_depth > 0 || ORIGIN_NEXT >= ns_source_cap() { return unknown_origins() }
         let site = ns_singleton(t, ORIGIN_NEXT)
@@ -26429,7 +26439,7 @@ fn origin_eval(c: *mut Checker, e: Expr, depth: i64) -> FusionOrigins with Mut, 
 }
 
 fn origin_check(c: *mut Checker, e: Expr, n: Name) -> i64 with Mut, Panic, Div, Alloc {
-    if !origin_enabled(c) || origin_local(c, n) { return 0 }
+    if !origin_enabled(c) || !origin_resolved(c, n) { return 0 }
     let seq = name_eq_lit(n, "fuse_seq")
     if !seq && (!fusion_joint_name(n) || name_eq_lit(n, "fuse_joint_first_order")) { return 0 }
     let t = (*c).origin_table
@@ -33101,9 +33111,10 @@ fn checker_check_let_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with Mu
     }
     // Evaluate before binding so a shadowing let reads its outer initializer.
     if origin_enabled(c) {
+        let slot = (*c).env.count
         let facts = origin_opt(c, s.expr, 0)
         type_env_bind_mut(&!(*c).env, s.name, bind_ty, false)
-        type_env_set_origins((*c).env.count - 1, facts)
+        if (*c).env.count > slot { type_env_set_origins(slot, facts) }
     } else {
         type_env_bind_mut(&!(*c).env, s.name, bind_ty, false)
     }
