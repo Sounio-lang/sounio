@@ -1,0 +1,50 @@
+// Run this program and feed stdout to derived.cpp. Emit binary64 bits so
+// the reference does not check rounded decimal printouts.
+use epistemic::correlation::{correlated_from_source, correlated_set_residual, correlated_variance}
+use epistemic::fusion_identity::{Fused, fusion_observation, fusion_weight, fuse_seq, fuse_joint2}
+use epistemic::noncommutative_triad::mean_across_groups
+use epistemic::reversible_affine_doob::project_doob_innovation
+
+fn sensor(id: i64, seed: i64, conf: f64) -> Fused with Mut, Div, Panic {
+    let amplitude = ((seed % 7) as f64) / 4.0
+    let private_var = (((seed / 7) % 16 + 1) as f64) / 8.0
+    let value = (((seed / 112) % 97) as f64) / 8.0
+    let cv = correlated_from_source(value, 70, amplitude, conf)
+    fusion_observation(id, correlated_set_residual(cv, private_var))
+}
+
+fn emit_result(x: Fused) with Mut, IO, Panic {
+    assert(x.status == 0)
+    print("ROW ")
+    var id = 1
+    while id <= 3 {
+        print_int(f64_to_bits(fusion_weight(x,id)))
+        print(" ")
+        id = id + 1
+    }
+    print_int(f64_to_bits(x.cv.value))
+    print(" ")
+    print_int(f64_to_bits(correlated_variance(x.cv)))
+    println("")
+}
+
+fn main() with Mut, Div, Panic, IO {
+    var seed = 12345
+    var i = 0
+    while i < 256 {
+        seed = (seed * 48271) % 2147483647
+        let a = sensor(1,seed,0.4)
+        seed = (seed * 48271) % 2147483647
+        let b = sensor(2,seed,0.9)
+        seed = (seed * 48271) % 2147483647
+        let c = sensor(3,seed,0.7)
+        let m = mean_across_groups(a,b,0.0)
+        let r = if i % 3 == 0 { a } else if i % 3 == 1 { b } else { c }
+        emit_result(fuse_seq(m,r))
+        emit_result(fuse_joint2(r,m))
+        emit_result(fuse_seq(mean_across_groups(a,a,0.0),c))
+        emit_result(fuse_joint2(m,mean_across_groups(b,c,0.0)))
+        emit_result(fuse_seq(project_doob_innovation(m,a,0.75),a))
+        i = i + 1
+    }
+}

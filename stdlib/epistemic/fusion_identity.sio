@@ -40,6 +40,8 @@ pub struct FusionObservation {
     pub id: i64,
     pub weight: f64,
     reading: CorrelatedValue,
+    // Strongest path from this origin: raw, linear, first-order, unspecified.
+    path: i64,
 }
 
 struct ChildIds { count: i64, a: i64, b: i64, c: i64 }
@@ -75,6 +77,8 @@ struct FusionAxis {
 pub struct Fused {
     // Affine loadings used only for a subsequent weight solve.
     has_contrast: bool, contrast: CorrelatedValue,
+    // A transformation has its own ID. Observation slots always index origins.
+    pub derived_id: i64, pub approximate: bool,
     add_err: [f64; 4], add_move: [f64; 4],
     pub solver: RoundingNumber, pub input: RoundingNumber,
     pub chi_square: f64, pub dof: i64,
@@ -96,12 +100,12 @@ fn empty_correction() -> FusionCorrection {
 }
 
 pub fn fusion_observation(id: i64, cv: CorrelatedValue) -> Fused {
-    let ob = FusionObservation { id: id, weight: 1.0, reading: cv }
+    let ob = FusionObservation { id: id, weight: 1.0, path: 0, reading: cv }
     let record = empty_correction()
     let zero = RoundingNumber { value: 0.0, is_bound: true }
     let input = RoundingNumber { value: 1.1102230246251565e-16 * fusion_abs(cv.value) + 1.0e-300, is_bound: true }
     let axis = FusionAxis { add_err: [0.0; 4], add_move: [0.0; 4], solver: zero, input: input, weight_err: [0.0; 4], weight_move: [0.0; 4], cv: cv, membership: 0, w0: 0.0, w1: 0.0, w2: 0.0, w3: 0.0 }
-    Fused { has_contrast: false, contrast: correlated_independent(0.0,0.0,1.0), add_err: [0.0; 4], add_move: [0.0; 4], solver: zero, input: input, weight_err: [0.0; 4], weight_move: [0.0; 4], chi_square: 0.0, dof: 0,
+    Fused { derived_id: 0, approximate: false, has_contrast: false, contrast: correlated_independent(0.0,0.0,1.0), add_err: [0.0; 4], add_move: [0.0; 4], solver: zero, input: input, weight_err: [0.0; 4], weight_move: [0.0; 4], chi_square: 0.0, dof: 0,
         cv: cv, count: 1, axes: 0, axis0: axis, axis1: axis, axis2: axis, axis3: axis, ob0: ob, ob1: ob, ob2: ob, ob3: ob,
         corrections: 0, first: record, second: record,
         status: 0, offending_a: 0, offending_b: 0 }
@@ -204,6 +208,7 @@ fn same_reading(a: CorrelatedValue, b: CorrelatedValue) -> bool with Mut {
 fn put_observation(x: Fused, ob: FusionObservation, scale: f64) -> Fused with Mut {
     var out = x
     var slot = observation_slot(x, ob.id)
+    var path = ob.path
     var weight = scale * ob.weight
     if slot < 0 {
         if out.count == 4 { return refusal(x, 5, ob.id, x.ob0.id) }
@@ -212,13 +217,38 @@ fn put_observation(x: Fused, ob: FusionObservation, scale: f64) -> Fused with Mu
     } else {
         let prev = observation_at(x, slot)
         if !same_reading(prev.reading, ob.reading) { return refusal(x, 2, ob.id, ob.id) }
+        if prev.path > path { path = prev.path }
         weight = weight + prev.weight
     }
-    let entry = FusionObservation { id: ob.id, weight: weight, reading: ob.reading }
+    let entry = FusionObservation { id: ob.id, weight: weight, path: path, reading: ob.reading }
     if slot == 0 { out.ob0 = entry }
     if slot == 1 { out.ob1 = entry }
     if slot == 2 { out.ob2 = entry }
     if slot == 3 { out.ob3 = entry }
+    out
+}
+
+// An early refusal may have only one operand's pedigree. Preserve the
+// strongest path for every representable origin without changing the
+// diagnostic, even when two readings disagree under the same ID.
+fn inherit_refusal(result: Fused, operand: Fused) -> Fused with Mut {
+    if result.status == 0 { return result }
+    var out = result
+    out.approximate = result.approximate || operand.approximate
+    if out.count < 0 || out.count > 4 { return out }
+    var i = 0
+    while i < operand.count && i < 4 {
+        let ob = observation_at(operand,i)
+        if ob.path > 0 {
+            let slot = observation_slot(out,ob.id)
+            if slot < 0 && out.count < 4 { out = put_observation(out,ob,0.0) }
+            if slot == 0 && out.ob0.path < ob.path { out.ob0.path = ob.path }
+            if slot == 1 && out.ob1.path < ob.path { out.ob1.path = ob.path }
+            if slot == 2 && out.ob2.path < ob.path { out.ob2.path = ob.path }
+            if slot == 3 && out.ob3.path < ob.path { out.ob3.path = ob.path }
+        }
+        i = i + 1
+    }
     out
 }
 
@@ -261,6 +291,7 @@ fn put_record(x: Fused, c: FusionCorrection) -> Fused with Mut, Panic {
 fn append_pedigree(x: Fused, y: Fused, scale: f64) -> Fused with Mut, Panic {
     var out = x
     var i = 0
+    out.approximate = x.approximate || y.approximate
     while i < y.count {
         out = put_observation(out, observation_at(y, i), scale)
         if out.status != 0 { return out }
@@ -655,6 +686,117 @@ fn valid_operand(x: Fused) -> Fused with Mut {
         return refusal(x, 6, x.ob0.id, x.ob0.id)
     }
     x
+}
+
+// Commit the transformation as one axis, retaining even zero-weight origins.
+// An independent model term (if present) needs its own private residual slot.
+pub fn derive_value(x: Fused, y: Fused, dx: f64, dy: f64, value: f64,
+                    nonlinear: bool, extra_variance: f64) -> Fused with Mut, Div, Panic {
+    derive_model(x, y, dx, dy, value, nonlinear, extra_variance, false)
+}
+
+pub fn derive_with_floor(x: Fused, y: Fused, dx: f64, dy: f64, value: f64,
+                         nonlinear: bool, variance_floor: f64) -> Fused with Mut, Div, Panic {
+    derive_model(x, y, dx, dy, value, nonlinear, variance_floor, true)
+}
+
+fn derive_model(x: Fused, y: Fused, dx: f64, dy: f64, value: f64,
+                nonlinear: bool, variance: f64, is_floor: bool) -> Fused with Mut, Div, Panic {
+    let result = transform_axis(x,y,dx,dy,value,nonlinear,variance,is_floor)
+    inherit_refusal(inherit_refusal(result,x),y)
+}
+
+fn transform_axis(x: Fused, y: Fused, dx: f64, dy: f64, value: f64,
+                  nonlinear: bool, variance: f64, is_floor: bool) -> Fused with Mut, Div, Panic {
+    let left = valid_operand(x)
+    let right = valid_operand(y)
+    if left.status != 0 { return left }
+    if right.status != 0 { return right }
+    if !(variance >= 0.0 && variance - variance == 0.0 &&
+         dx - dx == 0.0 && dy - dy == 0.0) { return refusal(x, 4, x.ob0.id, y.ob0.id) }
+    // Start with neither open axes nor a saved QR contrast. Subsequent
+    // solves use the transformed loadings, never a parent's affine fit.
+    var out = append_pedigree(fusion_empty(), x, dx)
+    if out.status != 0 { return out }
+    out = append_pedigree(out, y, dy)
+    if out.status != 0 { return out }
+    let cx = correlated_confidence(x.cv)
+    let cy = correlated_confidence(y.cv)
+    let conf = if cx < cy { cx } else { cy }
+    let rebuilt = reconstruct_readings(out,correlated_independent(value,0.0,conf))
+    if rebuilt.status != 0 { return rebuilt }
+    var cv = rebuilt.cv
+    // Additions belong to the input axes, not the immutable observations.
+    var ids: [i64; 16] = [0; 16]
+    var sources = 0
+    var i = 0
+    while i < x.cv.source_count + y.cv.source_count {
+        let id = if i < x.cv.source_count { get_source_id(x.cv,i) } else { get_source_id(y.cv,i-x.cv.source_count) }
+        if id >= FUSION_ERROR_BASE && id <= FUSION_SOLVER_ID {
+            add_difference_source(&!ids,&!sources,id)
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < sources {
+        let id = ids[i]
+        var sum = SignedSum { words: [0.0; 16], count: 0 }
+        accumulate_product(&!sum,dx,source_amplitude(x.cv,id))
+        accumulate_product(&!sum,dy,source_amplitude(y.cv,id))
+        if sum.count != 0 {
+            if cv.source_count == 4 { return refusal(out,5,id,out.ob0.id) }
+            cv = combine_correlated(cv,correlated_fusion_axis(id,conf),1.0,signed_total(sum),value)
+        }
+        i = i + 1
+    }
+    var extra_variance = variance
+    if is_floor {
+        // Merge repeated private coefficients before comparing the two variances.
+        let propagated = set_fused_value(out, cv, true)
+        if propagated.status != 0 { return propagated }
+        let excess = variance - correlated_variance(propagated.cv)
+        extra_variance = if excess > 0.0 { excess } else { 0.0 }
+    }
+    let fresh = reading(correlated_independent(value, sqrt(extra_variance), correlated_confidence(cv)))
+    if fresh.status != 0 { return fresh }
+    if observation_slot(out, fresh.ob0.id) >= 0 { return refusal(out, 5, fresh.ob0.id, fresh.ob0.id) }
+    out.derived_id = fresh.ob0.id
+    let path = if nonlinear { 2 } else { 1 }
+    if out.ob0.path < path { out.ob0.path = path }
+    if out.ob1.path < path { out.ob1.path = path }
+    if out.ob2.path < path { out.ob2.path = path }
+    if out.ob3.path < path { out.ob3.path = path }
+    if extra_variance > 0.0 {
+        out = put_observation(out, fresh.ob0, 1.0)
+        if out.status != 0 { return out }
+    }
+    // No enclosure of the transformation or its Jacobian has been proved.
+    out.solver = RoundingNumber { value: fusion_abs(dx)*x.solver.value + fusion_abs(dy)*y.solver.value, is_bound: false }
+    out.input = RoundingNumber { value: fusion_abs(dx)*x.input.value + fusion_abs(dy)*y.input.value, is_bound: false }
+    set_fused_value(out, cv, true)
+}
+
+// A supplied group marginal gives no slope with respect to its provenance.
+// Refuse shared provenance even on the first-order route.
+pub fn derive_marginal(x: Fused, value: f64, variance: f64) -> Fused with Mut, Div, Panic {
+    var out = derive_value(x, x, 0.0, 0.0, value, false, variance)
+    if out.status != 0 { return out }
+    out.ob0.path = 3
+    if x.count > 1 { out.ob1.path = 3 }
+    if x.count > 2 { out.ob2.path = 3 }
+    if x.count > 3 { out.ob3.path = 3 }
+    out
+}
+
+fn shared_path(x: Fused, y: Fused, limit: i64) -> i64 with Mut {
+    var i = 0
+    while i < x.count {
+        let ob = observation_at(x, i)
+        let j = observation_slot(y, ob.id)
+        if j >= 0 && (ob.path >= limit || (observation_at(y, j)).path >= limit) { return i }
+        i = i + 1
+    }
+    -1
 }
 
 fn source_amplitude(cv: CorrelatedValue, id: i64) -> f64 with Mut {
@@ -1332,24 +1474,46 @@ fn fitting_operand(x: Fused) -> Fused with Mut, Div, Panic {
     fit.cv = cv
     fit
 }
-pub fn fuse_seq(a: Fused, b: Fused) -> Fused with Mut, Div, Panic {
-    let left = valid_operand(a)
-    let right = valid_operand(b)
-    if left.status != 0 { return left }
-    if right.status != 0 { return right }
-    let x = fitting_operand(a)
-    let y = fitting_operand(b)
-    let ux = correlated_uncertainty(x.cv)
-    let uy = correlated_uncertainty(y.cv)
-    if ux < uy || (ux == uy && before_set(x, y)) { return ordered_seq(b, a, true) }
-    ordered_seq(a, b, false)
+pub fn fuse_seq(x: Fused, y: Fused) -> Fused with Mut, Div, Panic {
+    seq_policy(x, y, false)
 }
 
-fn ordered_seq(left: Fused, right: Fused, swapped: bool) -> Fused with Mut, Div, Panic {
+pub fn fuse_seq_first_order(x: Fused, y: Fused) -> Fused with Mut, Div, Panic {
+    seq_policy(x, y, true)
+}
+
+fn seq_policy(x: Fused, y: Fused, allow: bool) -> Fused with Mut, Div, Panic {
+    let result = seq_solve(x,y,allow)
+    inherit_refusal(inherit_refusal(result,x),y)
+}
+
+fn seq_solve(x: Fused, y: Fused, allow: bool) -> Fused with Mut, Div, Panic {
+    let left = valid_operand(x)
+    let right = valid_operand(y)
+    if left.status != 0 { return left }
+    if right.status != 0 { return right }
+    let slot = shared_path(x, y, if allow { 3 } else { 2 })
+    if slot >= 0 {
+        let id = fusion_observation_id(x, slot)
+        return refusal(x, 2, id, id)
+    }
+    let linearized = allow && shared_path(x, y, 2) >= 0
+    let fx = fitting_operand(x)
+    let fy = fitting_operand(y)
+    let ux = correlated_uncertainty(fx.cv)
+    let uy = correlated_uncertainty(fy.cv)
+    var result = if ux < uy || (ux == uy && before_set(fx,fy)) {
+        ordered_seq(y,x,true,linearized)
+    } else { ordered_seq(x,y,false,linearized) }
+    if linearized { result.approximate = true }
+    result
+}
+
+fn ordered_seq(left: Fused, right: Fused, swapped: bool, linearized: bool) -> Fused with Mut, Div, Panic {
     let x = fitting_operand(left)
     let y = fitting_operand(right)
     let common = if swapped { partial_common(y, x) } else { partial_common(x, y) }
-    if common.count > 0 && common.count < x.count && common.count < y.count {
+    if !linearized && common.count > 0 && common.count < x.count && common.count < y.count {
         return refusal(x, 2, common.id0, if common.count == 2 { common.id1 } else { common.id0 })
     }
     let vx = correlated_variance(x.cv)
@@ -1530,6 +1694,7 @@ fn pack_axis(union: Fused, operand: Fused) -> FusionAxis with Mut, Panic {
 
 fn unpack_axis(parent: Fused, axis: FusionAxis) -> Fused with Mut, Div, Panic {
     var out = fusion_empty()
+    out.approximate = parent.approximate
     out.cv = axis.cv
     out.solver = axis.solver
     out.add_err = axis.add_err
@@ -1543,7 +1708,7 @@ fn unpack_axis(parent: Fused, axis: FusionAxis) -> Fused with Mut, Div, Panic {
             let slot = out.count
             out.weight_err[slot] = axis.weight_err[i]
             out.weight_move[slot] = axis.weight_move[i]
-            let ob = FusionObservation { id: original.id, weight: axis_weight(axis, i), reading: original.reading }
+            let ob = FusionObservation { id: original.id, weight: axis_weight(axis, i), path: original.path, reading: original.reading }
             out = put_observation(out, ob, 1.0)
         }
         bits = bits / 2
@@ -2039,7 +2204,7 @@ fn set_observation_weight(x: Fused, id: i64, weight: f64) -> Fused with Mut {
     let slot = observation_slot(x, id)
     if slot < 0 { return refusal(x, 5, id, x.ob0.id) }
     let old = observation_at(x, slot)
-    let entry = FusionObservation { id: old.id, weight: weight, reading: old.reading }
+    let entry = FusionObservation { id: old.id, weight: weight, path: old.path, reading: old.reading }
     var out = x
     if slot == 0 { out.ob0 = entry }
     if slot == 1 { out.ob1 = entry }
@@ -2050,6 +2215,11 @@ fn set_observation_weight(x: Fused, id: i64, weight: f64) -> Fused with Mut {
 
 // The caller can use its own stable node ID for a provenance certificate.
 fn correct_overlap(automatic: bool, node: i64, x: Fused, y: Fused, common: Fused) -> Fused with Mut, Div, Panic {
+    let result = solve_overlap(automatic,node,x,y,common)
+    inherit_refusal(inherit_refusal(inherit_refusal(result,x),y),common)
+}
+
+fn solve_overlap(automatic: bool, node: i64, x: Fused, y: Fused, common: Fused) -> Fused with Mut, Div, Panic {
     let left = valid_operand(x)
     let right = valid_operand(y)
     let shared = valid_operand(common)
@@ -2059,6 +2229,10 @@ fn correct_overlap(automatic: bool, node: i64, x: Fused, y: Fused, common: Fused
     var record = partial_common(x, y)
     if record.count == 0 || record.count == x.count || record.count == y.count {
         return fuse_seq(x, y)
+    }
+    // Origin membership alone cannot license subtracting a transformed axis.
+    if shared_path(x,x,1) >= 0 || shared_path(y,y,1) >= 0 || shared_path(common,common,1) >= 0 {
+        return refusal(x, 2, record.id0, node)
     }
     record.node = node
     var i = 0
@@ -2196,12 +2370,36 @@ fn axis_refusal(union: Fused, x: Fused, y: Fused) -> Fused with Mut, Panic {
 // wrappers below avoid padding at call sites. A nested joint contributes its
 // original axes; a sequential or corrected result contributes one axis.
 pub fn fuse_joint(n: i64, a: Fused, b: Fused, c: Fused, d: Fused) -> Fused with Mut, Div, Panic {
+    joint_policy(n, a, b, c, d, false)
+}
+
+pub fn fuse_joint_first_order(n: i64, a: Fused, b: Fused, c: Fused, d: Fused) -> Fused with Mut, Div, Panic {
+    joint_policy(n, a, b, c, d, true)
+}
+
+fn joint_policy(n: i64, a: Fused, b: Fused, c: Fused, d: Fused, allow: bool) -> Fused with Mut, Div, Panic {
+    var result = joint_solve(n,a,b,c,d,allow)
+    var i = 0
+    while result.status != 0 && i < n && i < 4 {
+        result = inherit_refusal(result,operand_at(a,b,c,d,i))
+        i = i + 1
+    }
+    result
+}
+
+fn joint_solve(n: i64, a: Fused, b: Fused, c: Fused, d: Fused, allow: bool) -> Fused with Mut, Div, Panic {
     if n < 2 || n > 4 { return refusal(a, 5, n, 4) }
     var union = fusion_empty()
     var i = 0
     while i < n {
         let operand = valid_operand(operand_at(a, b, c, d, i))
         if operand.status != 0 { return operand }
+        let slot = shared_path(operand, union, if allow { 3 } else { 2 })
+        if slot >= 0 {
+            let id = fusion_observation_id(operand, slot)
+            return refusal(operand, 2, id, id)
+        }
+        if allow && shared_path(operand, union, 2) >= 0 { union.approximate = true }
         union = append_pedigree(union, operand, 0.0)
         if union.status != 0 { return union }
         i = i + 1
