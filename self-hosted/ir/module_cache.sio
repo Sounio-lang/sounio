@@ -11,6 +11,7 @@ module ir::module_cache
 
 use parser::ast::*
 use ir::ir::*
+use check::evidence_rules::{evidence_op}
 use io::env::{read_env}
 use lexer::span::{SRCMAP_N, SRCMAP_PATH_USED, SRCMAP_LS_USED, SRCMAP_CURRENT, SRCMAP_PENDING, SRCMAP_LEXED, SRCMAP_STDROOT_LEN, srcmap_begin_file, srcmap_add_line_start, srcmap_note_stdlib_root}
 
@@ -540,7 +541,15 @@ fn smdc_hash_stmt(h: &! SmdcHash128, st: &Stmt, include_span: bool) with Mut, Pa
     smdc_hash_i64(h, (*st).assign_op as i64)
 }
 
+// Evidence calls inline imported model bodies. Observe them during the
+// complete AST walk, before DCE removes functions used only as models.
+var SMDC_SCAN_MODELS: bool = false
+var SMDC_USES_MODELS: bool = false
+
 fn smdc_hash_expr(h: &! SmdcHash128, e: &Expr, include_span: bool) with Mut, Panic, Div {
+    if SMDC_SCAN_MODELS && !SMDC_USES_MODELS {
+        if evidence_op((*e).name) != 0 { SMDC_USES_MODELS = true }
+    }
     smdc_hash_i64(h, (*e).kind as i64)
     if include_span { smdc_hash_span(h, &(*e).span) }
     smdc_hash_i64(h, (*e).int_val)
@@ -933,7 +942,28 @@ pub fn smdc_set_host_linux_x86(v: bool) with Mut {
     SMDC_HOST_LINUX_X86 = if v { 1 } else { 0 }
 }
 
-pub fn smdc_prepare_signature_begin(loaded: i64, into_acc: bool) with IO, Mut, Panic, Div {
+// Conservatively include the whole source graph when a module references
+// evidence operations. Ordinary graphs retain signature-only invalidation.
+// Use this same digest for type checking, seed IR and dependency IR.
+fn smdc_hash_model_inputs(h: &! SmdcHash128, programs: &! [Program; 256], count: i64) with Mut, Panic, Div {
+    SMDC_SCAN_MODELS = true
+    SMDC_USES_MODELS = false
+    var bodies = smdc_hash_init()
+    var i: i64 = 0
+    while i < count && i < 256 {
+        let bh = smdc_hash_items_body(&(*programs)[i as usize].items)
+        smdc_hash_i64(&! bodies,bh.lo)
+        smdc_hash_i64(&! bodies,bh.hi)
+        i = i+1
+    }
+    SMDC_SCAN_MODELS = false
+    if SMDC_USES_MODELS {
+        smdc_hash_i64(h,bodies.lo)
+        smdc_hash_i64(h,bodies.hi)
+    }
+}
+
+pub fn smdc_prepare_signature_begin(programs: &! [Program; 256], loaded: i64, into_acc: bool) with IO, Mut, Panic, Div {
     var all_h = smdc_hash_init()
     smdc_hash_i64(&! all_h, SMDC_VERSION)
     smdc_hash_i64(&! all_h, smdc_identity(SMDC_IR_DOMAIN))
@@ -948,6 +978,7 @@ pub fn smdc_prepare_signature_begin(loaded: i64, into_acc: bool) with IO, Mut, P
     smdc_hash_string(&! all_h, read_env("SOUNIO_NV2_HANDLE_LOG2"))
     smdc_hash_string(&! all_h, read_env("SOUNIO_NATIVE_CLOSURES"))
     smdc_hash_string(&! all_h, read_env("SOUNIO_LINUX_WORKERS"))
+    smdc_hash_model_inputs(&! all_h,programs,loaded)
     SMDC_ALL_SIG_LO = all_h.lo
     SMDC_ALL_SIG_HI = all_h.hi
 }
@@ -985,7 +1016,7 @@ pub fn smdc_prepare_signature_hashes(
     loaded: i64,
     into_acc: bool
 ) with IO, Mut, Panic, Div {
-    smdc_prepare_signature_begin(loaded, into_acc)
+    smdc_prepare_signature_begin(programs, loaded, into_acc)
     var i: i64 = 0
     while i < loaded && i < 256 {
         var prog = (*programs)[i as usize]
@@ -2972,6 +3003,7 @@ pub fn smdc_compute_tc_all_sig(
     smdc_hash_i64(&! h, 2026121002)
     smdc_hash_i64(&! h, check_env_flags)
     smdc_hash_i64(&! h, count)
+    smdc_hash_model_inputs(&! h,programs,count)
     var i: i64 = 0
     while i < count && i < 256 {
         var p: Program = (*programs)[i as usize]

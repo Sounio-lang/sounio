@@ -114,3 +114,16 @@ run from 1 through 9999999. The zero study field marks a runtime type.
 A runtime packet carries the full positive i64 ID. Use `seal_id` on a
 static payload or `study_id` on a runtime payload. The stable built-in
 `seal_family` projection is unavailable for local indices.
+
+## Model bodies and compilation
+
+Negative integer constants in a model use subtraction from zero in the V4
+instruction stream. Observations still have to be nonnegative. The ontology
+checker shares the current compilation’s model registry during validation.
+
+An imported formula can change without changing its signature. For programs
+using evidence operations, the compiler includes the module graph’s bodies
+in the shared type-checking and IR cache keys. This can rebuild unrelated
+consumers in the same graph. Ordinary programs retain signature-based
+invalidation. The gate changes the imported scale from 1000 to 2000 and
+checks that an unchanged caller moves from 150 to 300 on the same cache.
