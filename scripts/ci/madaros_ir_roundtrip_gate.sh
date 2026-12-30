@@ -8,6 +8,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"
+source scripts/lib/classify_compile.sh
 TAG="madaros_ir_roundtrip_gate"
 fail() { echo "$TAG: FAIL $*" >&2; exit 1; }
 
@@ -35,11 +36,10 @@ expect_ok() {  # <mode> <file>
 expect_refused() {  # <mode> <file>
   local rc=0
   raw "$1" "$2" >"$WORK/out" 2>&1 || rc=$?
-  if [[ $rc -eq 0 ]] || grep -q "^ir-roundtrip: OK\|^ir-dump: bytes=" "$WORK/out"; then
+  if ! sounio_expect_refusal "$rc" "$WORK/out" "" "SOIR v6 cannot represent" || grep -q "^ir-roundtrip: OK\|^ir-dump: bytes=" "$WORK/out"; then
     tail -n 20 "$WORK/out" >&2
     fail "$1 $2 exited $rc and/or claimed success; SOIR cannot represent this program"
   fi
-  grep -q "SOIR v6 cannot represent" "$WORK/out" || { tail -n 20 "$WORK/out" >&2; fail "$1 $2 refused without naming what SOIR cannot represent"; }
   echo "$TAG: PASS $1 $2 refused (rc=$rc): $(grep -m1 'SOIR v6 cannot represent' "$WORK/out")"
 }
 
@@ -50,7 +50,7 @@ expect_ok --ir-dump tests/fixtures/soir/v6_calls_and_lets.sio
 # Mutation: with one encoded byte flipped the decode must report a mismatch.
 rc=0
 SOUNIO_SABOTAGE_IR_ROUNDTRIP=1 raw --ir-roundtrip tests/fixtures/soir/v2_representable.sio >"$WORK/out" 2>&1 || rc=$?
-if [[ $rc -eq 0 ]] || grep -q "^ir-roundtrip: OK" "$WORK/out" || ! grep -q "the decoded module re-encodes differently" "$WORK/out"; then
+if ! sounio_expect_refusal "$rc" "$WORK/out" "" "the decoded module re-encodes differently" || grep -q "^ir-roundtrip: OK" "$WORK/out"; then
   tail -n 20 "$WORK/out" >&2
   fail "sabotaged image (instruction immediate flipped with fresh digest) was not caught by the round trip (rc=$rc)"
 fi
@@ -58,7 +58,7 @@ echo "$TAG: PASS mutation: flipped instruction immediate caught (rc=$rc): $(grep
 
 rc=0
 SOUNIO_SABOTAGE_IR_ROUNDTRIP=checksum raw --ir-roundtrip tests/fixtures/soir/v2_representable.sio >"$WORK/out" 2>&1 || rc=$?
-if [[ $rc -eq 0 ]] || grep -q "^ir-roundtrip: OK" "$WORK/out" || ! grep -q "section digest mismatch" "$WORK/out"; then
+if ! sounio_expect_refusal "$rc" "$WORK/out" "" "section digest mismatch" || grep -q "^ir-roundtrip: OK" "$WORK/out"; then
   tail -n 20 "$WORK/out" >&2
   fail "bad section digest was not caught by the reader (rc=$rc)"
 fi
@@ -92,17 +92,17 @@ echo "$TAG: PASS on-disk SOIR v6 dump decodes and re-encodes byte-for-byte"
 rc=0
 raw --ir-dump tests/fixtures/soir/globals_extern_call.sio -o "$WORK/refused.soir" >"$WORK/out" 2>&1 || rc=$?
 [[ "$rc" == 1 && ! -e "$WORK/refused.soir" ]] || fail "unrepresentable IR did not refuse before output"
-grep -Fq 'module BSS globals' "$WORK/out" || fail "diagnostic did not identify unsupported BSS"
+sounio_expect_refusal "$rc" "$WORK/out" "$WORK/refused.soir" "module BSS globals" || fail "diagnostic did not identify unsupported BSS"
 
 rc=0
 raw --ir-dump "$dump_fixture" -o "$WORK/nonexistent/out.soir" >"$WORK/out" 2>&1 || rc=$?
 [[ "$rc" == 1 ]] || fail "dump reported success at an unwritable path"
-grep -Fq 'could not write sectioned SOIR v6' "$WORK/out" || fail "missing dump I/O failure diagnostic"
+sounio_expect_refusal "$rc" "$WORK/out" "$WORK/nonexistent/out.soir" "could not write sectioned SOIR v6" || fail "missing dump I/O failure diagnostic"
 
 rc=0
 raw --ir-dump "$dump_fixture" -o >"$WORK/out" 2>&1 || rc=$?
 [[ "$rc" == 1 ]] || fail "dump accepted a missing output argument"
-grep -Fq 'missing output path' "$WORK/out" || fail "missing output argument diagnostic"
+sounio_expect_refusal "$rc" "$WORK/out" "" "missing output path" || fail "missing output argument diagnostic"
 
 expect_refused --ir-roundtrip tests/fixtures/soir/globals_extern_call.sio
 expect_refused --ir-dump tests/fixtures/soir/globals_extern_call.sio
