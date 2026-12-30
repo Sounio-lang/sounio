@@ -64,11 +64,14 @@ suite_files() {
 }
 
 unpinned_known_failures() {
-  local f h
+  local f h strict
+  strict=$(python3 scripts/ci/engine_parity_pairs.py --suite-controls) || return 1
   while IFS= read -r f; do
     h="$(header_lines "$f")"
     grep -qE '^[[:space:]]*//@ known-failure' <<<"$h" || continue
     grep -qE '^[[:space:]]*//@ xfail-(expect|exit):' <<<"$h" && continue
+    # Hash-verified NS controls have mandatory refusal and execution checks.
+    grep -Fxq "$f" <<<"$strict" && continue
     printf '%s\n' "$f"
   done < <(suite_files) | LC_ALL=C sort
 }
@@ -262,13 +265,66 @@ STUB
     fi
   done
 
+  # A pinned historical header must never turn a broken NS contract into XFAIL.
+  local stem=ns_indirect_call_top_trace variant expected
+  printf '%s\n' "./tests/run-pass/$stem.sio" > "$tmp/ns-list"
+  cat > "$tmp/ns" <<'STUB'
+#!/usr/bin/env bash
+if [[ "$NS_CASE" == target && "$1" != info ]]; then
+  [[ "$3" == --target && "$4" == test-target ]] || exit 2
+  case "$1" in
+    build) set -- "$2" "$5" "$6" ;;
+    --check) set -- check "$2" ;;
+    *) exit 2 ;;
+  esac
+fi
+case "$1" in
+  info) echo 'raw_mode: modular' ;;
+  check)
+    echo 'NS_TRACE measure=3'
+    echo 'NS_TRACE measure=1'
+    echo 'NS_TRACE call=1'
+    echo 'NS_TRACE call=-1'
+    if [[ "$NS_CASE" != bad_trace ]]; then echo 'NS_TRACE call=-1'; fi ;;
+  */parity_pair_*)
+    printf '#!/bin/sh\necho "PASS pair ns_indirect_call_top_trace"\n' > "$3"
+    if [[ "$NS_CASE" == bad_partner ]]; then echo 'exit 2' >> "$3"; fi ;;
+  *)
+    echo 'error[E230] in main'
+    if [[ "$NS_CASE" != missing ]]; then echo 'error[E002] in main'; fi
+    case "$NS_CASE" in
+      accepted) exit 0 ;;
+      crash) exit 139 ;;
+      emitted) touch "$3" ;;
+    esac
+    exit 1 ;;
+esac
+STUB
+  chmod +x "$tmp/ns"
+  for variant in valid target accepted crash emitted missing bad_trace bad_partner disabled; do
+    expected=fail
+    [[ "$variant" != valid && "$variant" != target ]] || expected=pass
+    junit="$tmp/ns-$variant.xml"
+    SOUNIO_TEST_TARGET="$(if [[ "$variant" == target ]]; then echo test-target; fi)" \
+      NS_CASE="$variant" SOUNIO_NS_DISABLE="$(if [[ "$variant" == disabled ]]; then echo 1; fi)" \
+      SOUNIO_TEST_SOUC_BIN="$tmp/ns" SOUNIO_TEST_JUNIT_FILE="$junit" \
+      bash "$HARNESS" --test-list "$tmp/ns-list" --filter "$stem" --format junit \
+      >"$tmp/log-ns-$variant" 2>&1 || true
+    got="$(status_of "$junit" "$stem")"
+    if [[ "$got" != "$expected" ]]; then
+      cat "$tmp/log-ns-$variant" "$junit" >&2
+      echo "selftest FAILED (NS $variant): got $got, expected $expected" >&2
+      return 1
+    fi
+  done
+
   # The ratchet's header reader must stop where the harness stops.
   printf '//@ run-pass\n//\n//@ known-failure: late\nfn main() {}\n' > "$tmp/late.sio"
   if header_lines "$tmp/late.sio" | grep -q 'known-failure'; then
     echo "selftest FAILED: header reader read past a bare // line" >&2
     return 1
   fi
-  echo "known_failure_pin_gate: selftest OK (16 harness cases x 2 modes, 7 manifest-pin cases, 6 engine-scoped cases, header rule)"
+  echo "known_failure_pin_gate: selftest OK (16 harness cases x 2 modes, 7 manifest-pin cases, 6 engine-scoped cases, 9 NS cases, header rule)"
 }
 
 selftest
