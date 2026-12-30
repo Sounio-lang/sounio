@@ -16,9 +16,23 @@
 #   Stage 5: Option II cross-compiler attractor smoke & audit receipt check (--fast)
 #
 # Usage:
-#   bash scripts/ci/sounio_year1_anniversary_gate.sh
+#   bash scripts/ci/sounio_year1_anniversary_gate.sh [--require-4way]
 
 set -euo pipefail
+
+for arg in "$@"; do
+    case "$arg" in
+        --require-4way) export SC_LINT_REQUIRE_4WAY=1 ;;
+        -h|--help)
+            sed -n '2,22p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+            exit 0
+            ;;
+        *)
+            echo "FAIL: unknown argument: $arg" >&2
+            exit 2
+            ;;
+    esac
+done
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT_DIR"
@@ -68,19 +82,30 @@ echo "  PASS: lie1 refused with error[E009] (rc=$rc1), lie2 refused with error[E
 # ---------------------------------------------------------------------------
 echo "[stage 2/5] Layer 1: Vancomycin PK vertical closure & C++23 twin..."
 
-CERT_A="demos/anniversary_year1/certificates/patient_a_unsafe.cert"
-CERT_B="demos/anniversary_year1/certificates/patient_b_safe.cert"
-SCG_A="demos/anniversary_year1/certificates/patient_a_live.scg"
-SCG_B="demos/anniversary_year1/certificates/patient_b_live.scg"
+REF_DIR="${SOUNIO_YEAR1_REF_DIR:-$ROOT_DIR/demos/anniversary_year1/certificates}"
+REF_CERT_A="$REF_DIR/patient_a_unsafe.cert"
+REF_CERT_B="$REF_DIR/patient_b_safe.cert"
+REF_SCG_A="$REF_DIR/patient_a_live.scg"
+REF_SCG_B="$REF_DIR/patient_b_live.scg"
 
-CERT_A_PRE="$( [[ -f "$CERT_A" ]] && sha256sum "$CERT_A" | awk '{print $1}' || echo absent )"
-CERT_B_PRE="$( [[ -f "$CERT_B" ]] && sha256sum "$CERT_B" | awk '{print $1}' || echo absent )"
-SCG_A_PRE="$( [[ -f "$SCG_A" ]] && sha256sum "$SCG_A" | awk '{print $1}' || echo absent )"
-SCG_B_PRE="$( [[ -f "$SCG_B" ]] && sha256sum "$SCG_B" | awk '{print $1}' || echo absent )"
+for ref_f in "$REF_CERT_A" "$REF_CERT_B" "$REF_SCG_A" "$REF_SCG_B"; do
+    [[ -f "$ref_f" ]] || {
+        echo "FAIL: missing reference snapshot: $ref_f" >&2
+        exit 1
+    }
+done
+
+PRE_CERT_A_SHA="$(sha256sum "$REF_CERT_A" | awk '{print $1}')"
+PRE_CERT_B_SHA="$(sha256sum "$REF_CERT_B" | awk '{print $1}')"
+PRE_SCG_A_SHA="$(sha256sum "$REF_SCG_A" | awk '{print $1}')"
+PRE_SCG_B_SHA="$(sha256sum "$REF_SCG_B" | awk '{print $1}')"
 
 ./bin/souc check demos/anniversary_year1/vancomycin_vertical_closure.sio >"$WORK/l1_check.out" 2>&1
 ./bin/souc compile demos/anniversary_year1/vancomycin_vertical_closure.sio -o "$WORK/vanco_vertical.elf" >"$WORK/l1_compile.out" 2>&1
-"$WORK/vanco_vertical.elf" >"$WORK/l1_telemetry.out"
+
+GEN_DIR="$WORK/l1_run/demos/anniversary_year1/certificates"
+mkdir -p "$GEN_DIR"
+(cd "$WORK/l1_run" && "$WORK/vanco_vertical.elf") >"$WORK/l1_telemetry.out"
 
 grep -q "^VANCOMYCIN_VERTICAL_CLOSURE_PASS$" "$WORK/l1_telemetry.out" || {
     echo "FAIL: missing VANCOMYCIN_VERTICAL_CLOSURE_PASS" >&2
@@ -88,18 +113,64 @@ grep -q "^VANCOMYCIN_VERTICAL_CLOSURE_PASS$" "$WORK/l1_telemetry.out" || {
     exit 1
 }
 
-for pair in "CERT_A:$CERT_A:$CERT_A_PRE" "CERT_B:$CERT_B:$CERT_B_PRE" "SCG_A:$SCG_A:$SCG_A_PRE" "SCG_B:$SCG_B:$SCG_B_PRE"; do
+GEN_CERT_A="$GEN_DIR/patient_a_unsafe.cert"
+GEN_CERT_B="$GEN_DIR/patient_b_safe.cert"
+GEN_SCG_A="$GEN_DIR/patient_a_live.scg"
+GEN_SCG_B="$GEN_DIR/patient_b_live.scg"
+
+compare_layer1_snapshots() {
+    local rdir="$1"
+    local gdir="$2"
+    local fname rsha gsha
+    for fname in patient_a_unsafe.cert patient_b_safe.cert patient_a_live.scg patient_b_live.scg; do
+        if [[ ! -f "$rdir/$fname" ]]; then
+            echo "FAIL: missing reference file $rdir/$fname" >&2
+            return 1
+        fi
+        if [[ ! -f "$gdir/$fname" ]]; then
+            echo "FAIL: missing generated file $gdir/$fname" >&2
+            return 1
+        fi
+        if ! cmp -s "$rdir/$fname" "$gdir/$fname"; then
+            rsha="$(sha256sum "$rdir/$fname" | awk '{print $1}')"
+            gsha="$(sha256sum "$gdir/$fname" | awk '{print $1}')"
+            echo "FAIL: live-emitted $fname drifted from reference snapshot ($rsha -> $gsha)" >&2
+            return 1
+        fi
+    done
+    return 0
+}
+
+compare_layer1_snapshots "$REF_DIR" "$GEN_DIR"
+
+for pair in "CERT_A:$REF_CERT_A:$PRE_CERT_A_SHA" "CERT_B:$REF_CERT_B:$PRE_CERT_B_SHA" "SCG_A:$REF_SCG_A:$PRE_SCG_A_SHA" "SCG_B:$REF_SCG_B:$PRE_SCG_B_SHA"; do
     IFS=: read -r lbl fpath pre <<< "$pair"
     post="$(sha256sum "$fpath" | awk '{print $1}')"
-    if [[ "$pre" != "absent" && "$pre" != "$post" ]]; then
-        echo "FAIL: live-emitted $lbl drifted from committed snapshot ($pre -> $post)" >&2
+    if [[ "$pre" != "$post" ]]; then
+        echo "FAIL: reference baseline $lbl was mutated during gate ($pre -> $post)" >&2
         exit 1
     fi
 done
 
+# Negative control: prove snapshot drift fails non-zero without modifying the reference directory.
+mkdir -p "$WORK/drift_ref"
+cp "$REF_CERT_A" "$REF_CERT_B" "$REF_SCG_A" "$REF_SCG_B" "$WORK/drift_ref/"
+printf '# drift\n' >> "$WORK/drift_ref/patient_a_unsafe.cert"
+DRIFT_SHA_PRE="$(sha256sum "$WORK/drift_ref/patient_a_unsafe.cert" | awk '{print $1}')"
+if compare_layer1_snapshots "$WORK/drift_ref" "$GEN_DIR" >"$WORK/drift_ctl.out" 2>&1; then
+    echo "FAIL: drift negative control did not reject modified snapshot" >&2
+    exit 1
+fi
+DRIFT_SHA_POST="$(sha256sum "$WORK/drift_ref/patient_a_unsafe.cert" | awk '{print $1}')"
+if [[ "$DRIFT_SHA_PRE" != "$DRIFT_SHA_POST" ]]; then
+    echo "FAIL: drift negative control modified reference copy ($DRIFT_SHA_PRE -> $DRIFT_SHA_POST)" >&2
+    exit 1
+fi
+echo "  PASS: Layer-1 outputs isolated in temp dir; reference drift rejected without overwrite"
+
 g++ -std=c++23 -O2 -ffp-contract=off -Wall -Wextra -Werror \
     tests/oracles/anniversary_vancomycin_vertical_twin.cpp -o "$WORK/vanco_twin"
-"$WORK/vanco_twin" "$WORK/l1_telemetry.out" "$CERT_A" "$CERT_B" "$SCG_A" "$SCG_B" >"$WORK/l1_twin.out"
+"$WORK/vanco_twin" "$WORK/l1_telemetry.out" "$GEN_CERT_A" "$GEN_CERT_B" "$GEN_SCG_A" "$GEN_SCG_B" >"$WORK/l1_twin.out"
 sed 's/^/  /' "$WORK/l1_twin.out"
 grep -q "^TWIN_PASS " "$WORK/l1_twin.out" || {
     echo "FAIL: Layer 1 C++23 twin did not print TWIN_PASS" >&2
@@ -130,12 +201,18 @@ if [[ -x "$ROOT_DIR/formal/.lake/build/bin/sc-core-check" ]]; then
     L2_ENGINES+=("lean4:$ROOT_DIR/formal/.lake/build/bin/sc-core-check")
 fi
 
+if [[ "${SC_LINT_REQUIRE_4WAY:-0}" == "1" && "${#L2_ENGINES[@]}" -ne 4 ]]; then
+    echo "FAIL: SC_LINT_REQUIRE_4WAY=1 requires all 4 SCG engines (sounio,cpp23,ocaml,lean4); got $(IFS=,; echo "${L2_ENGINES[*]%%:*}")" >&2
+    exit 1
+fi
+echo "  PASS [stage3_engines]: ${#L2_ENGINES[@]}-way ($(IFS=,; echo "${L2_ENGINES[*]%%:*}"))"
+
 "$WORK/sc_elaborate.elf" demos/anniversary_year1/surface/patient_a_clinical_gate.sio >"$WORK/patient_a_elab.scg"
 "$WORK/sc_elaborate.elf" demos/anniversary_year1/surface/patient_b_clinical_gate.sio >"$WORK/patient_b_elab.scg"
 
 for spec in \
-    "patient_a_live:$SCG_A:refused E314" \
-    "patient_b_live:$SCG_B:typed num" \
+    "patient_a_live:$GEN_SCG_A:refused E314" \
+    "patient_b_live:$GEN_SCG_B:typed num" \
     "patient_a_elab:$WORK/patient_a_elab.scg:refused E314" \
     "patient_b_elab:$WORK/patient_b_elab.scg:typed num"; do
     IFS=: read -r lbl scg want <<< "$spec"
@@ -227,9 +304,9 @@ grep -q "SELFTEST_SUMMARY=6/6 passed" "$WORK/sporos_selftest.out" || {
 }
 
 # Construct 4 sabotaged certificates from the live Layer-1 files.
-sed 's/ 450070527 / 450070526 /' "$CERT_A" >"$WORK/sab_auc_hi_minus1.cert"
-sed 's/ 2353503 / 2353505 /' "$CERT_B" >"$WORK/sab_cl_lo_tampered.cert"
-sed 's/ 55239899 / 55239898 /' "$CERT_B" >"$WORK/sab_crcl_hi_minus1.cert"
+sed 's/ 450070527 / 450070526 /' "$GEN_CERT_A" >"$WORK/sab_auc_hi_minus1.cert"
+sed 's/ 2353503 / 2353505 /' "$GEN_CERT_B" >"$WORK/sab_cl_lo_tampered.cert"
+sed 's/ 55239899 / 55239898 /' "$GEN_CERT_B" >"$WORK/sab_crcl_hi_minus1.cert"
 printf '65 70000000 BAD_INPUT 1400000\n' >"$WORK/sab_malformed.cert"
 
 check_four_way() {
@@ -281,15 +358,39 @@ check_four_way() {
         }
         echo "  PASS [$label]: rc=$rc_vm 4-way match (Lean4-DAG/vm/fast/audit) | $(cat "$WORK/${label}.vm.out")"
     else
-        local lake_bin=""
+        local lean_bin="" lake_bin=""
+        if command -v lean >/dev/null 2>&1; then
+            lean_bin="$(command -v lean)"
+        elif [[ -x "$HOME/.elan/bin/lean" ]]; then
+            lean_bin="$HOME/.elan/bin/lean"
+        fi
         if command -v lake >/dev/null 2>&1; then
             lake_bin="$(command -v lake)"
         elif [[ -x "$HOME/.elan/bin/lake" ]]; then
             lake_bin="$HOME/.elan/bin/lake"
         fi
-        if [[ -n "$lake_bin" ]]; then
+        local cert_abs="$cert"
+        [[ "$cert_abs" == /* ]] || cert_abs="$ROOT_DIR/$cert_abs"
+        local spb_abs="$SPB"
+        [[ "$spb_abs" == /* ]] || spb_abs="$ROOT_DIR/$spb_abs"
+        if [[ -n "$lean_bin" && -d "$ROOT_DIR/formal/.lake/build/lib/lean" ]]; then
             set +e
-            (cd "$ROOT_DIR/formal" && SPOROS_SPB="$ROOT_DIR/$SPB" SPOROS_CERT="$ROOT_DIR/$cert" SPOROS_OUT="$WORK/${label}.lean.out" "$lake_bin" env lean "$ROOT_DIR/demos/anniversary_year1/sporos_lrun_verify.lean") >/dev/null 2>"$WORK/${label}.lean.err"
+            (cd "$ROOT_DIR/formal" && LEAN_PATH="$ROOT_DIR/formal/.lake/build/lib/lean" SPOROS_SPB="$spb_abs" SPOROS_CERT="$cert_abs" SPOROS_OUT="$WORK/${label}.lean.out" "$lean_bin" "$ROOT_DIR/demos/anniversary_year1/sporos_lrun_verify.lean") >/dev/null 2>"$WORK/${label}.lean.err"
+            local rc_lean=$?
+            set -e
+            if [[ "$rc_lean" -ne "$want_rc" ]]; then
+                echo "FAIL [$label]: Lean4 SporosProvLen.lrun exit mismatch want=$want_rc got=$rc_lean" >&2
+                cat "$WORK/${label}.lean.err" >&2
+                exit 1
+            fi
+            cmp -s "$WORK/${label}.vm.out" "$WORK/${label}.lean.out" || {
+                echo "FAIL [$label]: Lean4 SporosProvLen.lrun vs sporos_vm stdout mismatch" >&2
+                exit 1
+            }
+            echo "  PASS [$label]: rc=$rc_vm 4-way match (Lean4-lrun/vm/fast/audit) | $(cat "$WORK/${label}.vm.out")"
+        elif [[ -n "$lake_bin" ]]; then
+            set +e
+            (cd "$ROOT_DIR/formal" && SPOROS_SPB="$spb_abs" SPOROS_CERT="$cert_abs" SPOROS_OUT="$WORK/${label}.lean.out" "$lake_bin" env lean "$ROOT_DIR/demos/anniversary_year1/sporos_lrun_verify.lean") >/dev/null 2>"$WORK/${label}.lean.err"
             local rc_lean=$?
             set -e
             if [[ "$rc_lean" -ne "$want_rc" ]]; then
@@ -308,15 +409,15 @@ check_four_way() {
     fi
 }
 
-check_four_way "patient_b_safe" "$CERT_B" 0 "AUTHORIZED prov_len=" "lrun"
-check_four_way "patient_a_unsafe" "$CERT_A" 2 "ABSTAIN_UNSAFE_WINDOW prov_len=" "lrun"
+check_four_way "patient_b_safe" "$GEN_CERT_B" 0 "AUTHORIZED prov_len=" "lrun"
+check_four_way "patient_a_unsafe" "$GEN_CERT_A" 2 "ABSTAIN_UNSAFE_WINDOW prov_len=" "lrun"
 check_four_way "sab_auc_hi_minus1" "$WORK/sab_auc_hi_minus1.cert" 1 "INVALID_ENCLOSURE" "dag"
 check_four_way "sab_cl_lo_tampered" "$WORK/sab_cl_lo_tampered.cert" 1 "INVALID_ENCLOSURE" "dag"
 check_four_way "sab_crcl_hi_minus1" "$WORK/sab_crcl_hi_minus1.cert" 1 "INVALID_ENCLOSURE" "dag"
 check_four_way "sab_malformed" "$WORK/sab_malformed.cert" 1 "INVALID_ENCLOSURE" "dag"
 
 echo "  --- Exact x86-64 ptrace & Unwrapped Origin Set Audit ---"
-"$WORK/sporos_step_audit" --trace-x86 bootstrap/model/sporos_vm "$SPB" "$CERT_B" "$CERT_A" >"$WORK/trace_audit.out"
+"$WORK/sporos_step_audit" --trace-x86 bootstrap/model/sporos_vm "$SPB" "$GEN_CERT_B" "$GEN_CERT_A" >"$WORK/trace_audit.out"
 sed 's/^/  /' "$WORK/trace_audit.out"
 for req in "DISTINCT_ORIGINS=" "DISTINCT_INPUT_BYTES=" "L_VM_VOTE_CALLS=" "X86_TOTAL_STEPS=" "X86_POST_FIRST_VOTE_STEPS="; do
     grep -q "$req" "$WORK/trace_audit.out" || {
