@@ -76,7 +76,7 @@ for arch in host arm;do
     mkdir "$dir"
     opts=() run=()
     if [[ $arch == arm ]];then opts=(--target aarch64-linux);run=(qemu-aarch64);fi
-    for name in writer reader contrast_writer contrast_reader builtin_writer builtin_reader pair local order promote matrix;do
+    for name in writer reader contrast_writer contrast_reader builtin_writer builtin_reader pair local order promote matrix identity;do
         "$SOUC_BIN" build "$tmp/$name.sio" "${opts[@]}" -o "$dir/$name" >"$tmp/log" 2>&1 ||
             { echo "$arch failed to compile $name";tail -18 "$tmp/log";exit 1; }
     done
@@ -96,6 +96,9 @@ for arch in host arm;do
             diff -u matrix.expected matrix.got && [[ ! -e invalid.evd ]])
         echo "$arch matched 36 ID comparisons and a rejected publication"
         [[ $(find . -name '*.evd' | wc -l) == 54 ]]
+        expect identity 'study 42 contrast -7
+study 42 contrast -7
+study 0 failure 1'
         : >study.dat
         expect writer 'study 0 failure 1'
         [[ ! -e contrast.evd ]]
