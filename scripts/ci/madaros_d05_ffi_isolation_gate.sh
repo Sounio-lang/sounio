@@ -251,4 +251,14 @@ for kind in aggregate escape; do
     [[ ! -e "$WORK/$kind.$ext" ]] || fail "partial $ext for $kind"
   done
 done
+# Cross-target artifacts must contain actual AArch64 code and public entries.
+for ext in obj so; do
+  "$RAW" "--emit-$ext" tests/fixtures/hosted/abi.sio --target aarch64-linux -o "$WORK/arm.$ext"
+  readelf -h "$WORK/arm.$ext" >"$WORK/header"
+  grep -Eq 'Machine:.*AArch64' "$WORK/header"
+  readelf -Ws "$WORK/arm.$ext" >"$WORK/symbols"
+  for name in answer blend; do
+    grep -Eq "FUNC +GLOBAL .* $name$" "$WORK/symbols"
+  done
+done
 echo "MADAROS_D05_FFI_ISOLATION_GATE_OK"

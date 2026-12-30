@@ -29,7 +29,10 @@ and kind 2, strings/names, both at section schema 1. The frame header carries
 the profile schema fingerprint, declared total size, and directory bounds.
 Each directory entry carries its own payload bounds and Adler-32 checksum.
 The graph starts with a function count, followed by function records and their
-instruction bodies. This profile also preserves the instruction source-site
+instruction bodies. Each function includes a 136-byte result-name record.
+When present, the sparse declared-FFI suffix contains a record count followed
+by ascending function indices, signatures, result kinds and length-prefixed
+symbol and library names. The CLI also preserves the instruction source-site
 word and binary64 immediate bits. The string section starts with a count and
 uses the bounded 128-byte name records. It does not embed an LSOI image.
 
