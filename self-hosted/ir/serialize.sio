@@ -3,6 +3,7 @@
 module ir::serialize
 
 use parser::ast::*
+use linker::ffi_library::{ffi_import_checkpoint, ffi_import_rollback, ffi_binding_signature, ffi_signature_abi, ffi_library_soname, ffi_binding_library, ffi_binding_name, ffi_library_register, ffi_binding_register}
 use ir::ir::*
 use check::types::*
 // Legacy SOIR Binary Format (identified by "LSOI" magic, ADR-028 D-21 phase 1):
@@ -62,6 +63,8 @@ let SOIR_FEATURE_CALL_ARGS: i8 = 1
 let SOIR_FEATURE_SRET_ABI: i8 = 2
 let SOIR_FEATURE_RETURN_KNOWLEDGE_KIND: i8 = 4
 let SOIR_FEATURES_CURRENT: i8 = SOIR_FEATURE_CALL_ARGS | SOIR_FEATURE_SRET_ABI | SOIR_FEATURE_RETURN_KNOWLEDGE_KIND
+let SOIR_FEATURE_DECLARED_FFI: i8 = 8
+let SOIR_FEATURE_NAMED_RESULT: i8 = 16
 let SOIR_FEATURES_V5: i8 = SOIR_FEATURE_CALL_ARGS | SOIR_FEATURE_SRET_ABI
 let SOIR_MAX_SIZE: i64 = 131072  // 128KB max module size
 
@@ -725,6 +728,10 @@ fn serialize_ir_function(buf: &![i8; 131072], pos: i64, func: IrFunction) -> i64
         p = soir_write_i64(buf, p, func.return_kn_value_float)
     }
 
+    if ((*buf)[5] & SOIR_FEATURE_NAMED_RESULT) != 0 {
+        p = write_name(buf, p, func.return_struct_name)
+    }
+
     // Write instructions
     var j: i64 = 0
     while j < func.instr_count {
@@ -877,6 +884,18 @@ fn deserialize_ir_function(buf: &[i8; 131072], len: i64, pos: i64, version: i8, 
             return (empty, p)
         }
     }
+    var result_name = ir_empty_name()
+    if (features & SOIR_FEATURE_NAMED_RESULT) != 0 {
+        if p < 0 || p > len - 136 {
+            soir_note_deser_refusal()
+            let empty = ir_empty_function()
+            return (empty, p)
+        }
+        let decoded_name = read_name(buf, p)
+        result_name = decoded_name.0
+        p = decoded_name.1
+    }
+
 
     // Read instructions into the arena (post-#1649: IrFunction has `region`,
     // not an inline `instrs` array). Allocate a region sized to instr_count,
@@ -923,7 +942,7 @@ fn deserialize_ir_function(buf: &[i8; 131072], len: i64, pos: i64, version: i8, 
         compile_strategy: compile_strategy,
         returns_float: 0,
         return_kn_value_float: return_kn_value_float,
-        return_struct_name: ir_empty_name(),
+        return_struct_name: result_name,
         return_fixed_array_len: 0 - 1,
         prof_counter_id: prof_counter_id,
         hyper_algebra_kind: hyper_algebra_kind,
@@ -3904,6 +3923,72 @@ fn deserialize_ir_epistemic_section(buf: &[i8; 131072], pos: i64, len: i64) -> (
 // Madaros doubled the compiler binary (125 MB -> 229 MB), so the IR modes in
 // compiler/main.sio kept a second, lossy writer. The module is borrowed too
 // (an IrModule carries a 16384-entry string table).
+// Feature 8 adds a sparse table after the algebra table. Records are in
+// function order. IDs belong to the current process and never cross the wire.
+fn soir_ffi_write_text(buf: &![i8; 131072], start: i64, n: Name) -> i64 with Mut, Panic, Div {
+    var p = soir_write_i64(buf, start, n.len)
+    var i: i64 = 0
+    while i < n.len {
+        p = write_i8(buf, p, n.buf[i as usize])
+        i = i + 1
+    }
+    p
+}
+
+fn soir_ffi_read_text(buf: &[i8; 131072], start: i64, len: i64, provider: bool) -> Name with Mut, Panic, Div {
+    var n = empty_name()
+    if start < 0 || start > len - 8 { return n }
+    let size = soir_read_i64(buf, start).0
+    if size <= 0 || size > 384 || size > len - start - 8 || (provider && size > 382) { return n }
+    var i: i64 = 0
+    while i < size {
+        let c = (*buf)[(start + 8 + i) as usize]
+        let ident = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+        if !ident && !(provider && (c == 46 || c == 45 || c == 43)) { return empty_name() }
+        n.buf[i as usize] = c
+        i = i + 1
+    }
+    n.len = size
+    if name_eq_lit(n, ".") || name_eq_lit(n, "..") { return empty_name() }
+    n
+}
+
+fn soir_restore_ffi(m: &! IrModule, buf: &[i8; 131072], start: i64, len: i64) -> bool with Mut, Panic, Div, Alloc {
+    if start < 0 || start > len - 8 { return false }
+    let count = soir_read_i64(buf, start).0
+    if count <= 0 || count > (*m).fn_count { return false }
+    var pos = start + 8
+    var previous: i64 = 0 - 1
+    var i: i64 = 0
+    while i < count {
+        if pos > len - 24 { return false }
+        let idx = soir_read_i64(buf, pos).0
+        let signature = soir_read_i64(buf, pos + 8).0
+        let result = soir_read_i64(buf, pos + 16).0
+        let abi = ffi_signature_abi(signature)
+        if idx <= previous || idx >= (*m).fn_count || abi < 0 || (result != 0 && result != 1) { return false }
+        previous = idx
+        pos = pos + 24
+        let symbol = soir_ffi_read_text(buf, pos, len, false)
+        if symbol.len == 0 { return false }
+        pos = pos + 8 + symbol.len
+        let soname = soir_ffi_read_text(buf, pos, len, true)
+        if soname.len == 0 { return false }
+        pos = pos + 8 + soname.len
+        var f = ir_fn_get(&(*m), idx)
+        if f.instr_count != 0 { return false }
+        let lib = ffi_library_register(soname)
+        if lib <= 0 { return false }
+        let binding = ffi_binding_register(symbol, lib, signature, abi)
+        if binding <= 0 { return false }
+        f.ffi_binding = binding
+        f.returns_float = result
+        ir_fn_set(m, idx, f)
+        i = i + 1
+    }
+    pos == len
+}
+
 pub fn serialize_ir_module_ref(module: &IrModule, buf: &![i8; 131072], out_len: &! i64) with Mut, Panic, Div, Alloc {
     var pos: i64 = 0
     let refusals_before = SOIR_SER_REFUSAL_COUNT
@@ -3930,14 +4015,23 @@ pub fn serialize_ir_module_ref(module: &IrModule, buf: &![i8; 131072], out_len: 
     // Write function count
     pos = soir_write_i64(buf, pos, (*module).fn_count)
 
+    // The optional name slot is present on every function if any return
+    // layout needs it. Old readers reject the feature before reading slots.
+    var scan: i64 = 0
+    while scan < (*module).fn_count {
+        let header_fn = ir_fn_get(module, scan)
+        if header_fn.return_struct_name.len > 0 {
+            (*buf)[5] = SOIR_FEATURES_CURRENT | SOIR_FEATURE_NAMED_RESULT
+            break
+        }
+        scan = scan + 1
+    }
     // Write functions
+    var bindings: i64 = 0
     var i: i64 = 0
     while i < (*module).fn_count {
         let function = ir_fn_get(module, i)
-        if function.ffi_binding > 0 {
-            *out_len = 0
-            return
-        }
+        if function.ffi_binding > 0 { bindings = bindings + 1 }
         pos = serialize_ir_function(buf, pos, function)
         i = i + 1
     }
@@ -3958,6 +4052,32 @@ pub fn serialize_ir_module_ref(module: &IrModule, buf: &![i8; 131072], out_len: 
 
     if SOIR_VERSION >= 3 {
         pos = serialize_ir_algebra_table(buf, pos, &(*module).algebras)
+    }
+
+    if bindings > 0 {
+        (*buf)[5] = (*buf)[5] | SOIR_FEATURE_DECLARED_FFI
+        pos = soir_write_i64(buf, pos, bindings)
+        i = 0
+        while i < (*module).fn_count {
+            let f = ir_fn_get(module, i)
+            let id = f.ffi_binding
+            if id > 0 {
+                let soname = ffi_library_soname(ffi_binding_library(id))
+                let symbol = ffi_binding_name(id)
+                let signature = ffi_binding_signature(id)
+                if soname.len == 0 || symbol.len == 0 || ffi_signature_abi(signature) < 0 || f.instr_count != 0 {
+                    SOIR_SER_REFUSAL_COUNT = SOIR_SER_REFUSAL_COUNT + 1
+                    *out_len = 0
+                    return
+                }
+                pos = soir_write_i64(buf, pos, i)
+                pos = soir_write_i64(buf, pos, signature)
+                pos = soir_write_i64(buf, pos, f.returns_float)
+                pos = soir_ffi_write_text(buf, pos, symbol)
+                pos = soir_ffi_write_text(buf, pos, soname)
+            }
+            i = i + 1
+        }
     }
 
     if SOIR_SER_REFUSAL_COUNT != refusals_before {
@@ -4009,7 +4129,9 @@ pub fn deserialize_ir_module_ref(buf: &[i8; 131072], len: i64) -> IrModule with 
     }
     let features = if version >= 5 { (*buf)[5] } else { 0 as i8 }
     let expected_features = if version == 5 { SOIR_FEATURES_V5 } else { SOIR_FEATURES_CURRENT }
-    if features != expected_features {
+    let has_ffi = (features & SOIR_FEATURE_DECLARED_FFI) != 0
+    let optional = SOIR_FEATURE_DECLARED_FFI | SOIR_FEATURE_NAMED_RESULT
+    if features != expected_features && (version != 6 || (features | optional) != (SOIR_FEATURES_CURRENT | optional)) {
         soir_note_deser_refusal()
         SOIR_DESER_LAST_STATUS = SOIR_LEGACY_DESER_ERR_BAD_FEATURES
         return ir_empty_module()
@@ -4118,6 +4240,17 @@ pub fn deserialize_ir_module_ref(buf: &[i8; 131072], len: i64) -> IrModule with 
         }
         module.algebras = alg_pair.0
         pos = alg_pair.1
+    }
+
+    if has_ffi {
+        let checkpoint = ffi_import_checkpoint()
+        if !soir_restore_ffi(&! module, buf, pos, len) {
+            ffi_import_rollback(checkpoint)
+            soir_note_deser_refusal()
+            SOIR_DESER_LAST_STATUS = SOIR_LEGACY_DESER_ERR_PAYLOAD
+            return ir_empty_module()
+        }
+        pos = len
     }
 
     // Every serializer version emitted by this module is canonical: accepting

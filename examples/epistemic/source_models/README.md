@@ -23,6 +23,12 @@ pub fn loss(missing: i64, scheduled: i64) -> i64 {
 }
 ```
 
+[snapshot.sio](snapshot.sio) starts with three missing observations. The
+last argument changes that local variable to four and returns the scheduled
+count of twenty. The model uses the original three, so both the writer
+and the two independent read paths return 150 parts per thousand. The
+record matches the literal-input writer byte for byte.
+
 [main.sio](main.sio) imports both declarations. A literal proof
 `finite_evidence(42,loss,1,20)` yields a `FiniteEvidence<loss,S42>`.
 Freezing gives `EvidencePayload<loss,Result,i64,S42>`. A different model

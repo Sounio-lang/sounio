@@ -10,7 +10,7 @@ lean4() { "${LEAN_BIN:-lean}" -DwarningAsError=true "$@"; }
 version=$(sed 's/.*:v//' formal/lean-toolchain)
 [[ $(lean4 --version) == "Lean (version $version,"* ]]
 lean4 -o "$tmp/HistoryPolynomial.olean" formal/HistoryPolynomial.lean | tee "$tmp/axioms"
-[[ $(grep -c "^'HistoryPolynomial\." "$tmp/axioms") == 6 ]]
+[[ $(grep -c "^'HistoryPolynomial\." "$tmp/axioms") == 9 ]]
 if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/axioms";then exit 1;fi
 printf 'import HistoryPolynomial\n#eval HistoryPolynomial.rows\n' >"$tmp/Rows.lean"
 lean4 "$tmp/Rows.lean" >"$tmp/rows"
@@ -85,6 +85,43 @@ reject mixed 's/cubic_delta(x,y,z)/other-other/'
 reject future 's/100+bit/100+bit+other-other/'
 reject overflow 's/cubic_delta(x,y,z)/power4(100000)-power4(100000)/'
 echo 'Seven remainder, source identity, provenance and overflow controls passed'
+# The pre-polynomial compiler required these ceilings even for terms with
+# zero net sensitivity. Compare every field, including covariance axes.
+sed -e '/let policy/i\    let sum = available_by(h2,x+y,0)\n    let projected = require_available(h2,sum)' \
+    -e 's/cubic_delta(x,y,z)/projected*projected-projected*projected/' "$tmp/cancel.sio" >"$tmp/limit.sio"
+sed '/let policy/i\    let middle = available_by(h2,x+projected-projected,10)\n    let axis = require_available(h2,middle)' "$tmp/limit.sio" |
+    sed 's/x\*x-x\*y+z\*z+projected\*projected-projected\*projected/axis*axis-x*y+z*z/' >"$tmp/transitive.sio"
+sed 's/z\*z+cubic_delta(x,y,z)/z*z-z*z/' "$tmp/cancel.sio" >"$tmp/listed.sio"
+cat >"$tmp/limit.expected" <<'ROWS'
+2 10000 0 0 4 840000 809 809 652864 0 0
+2 10101 0 0 4 840000 809 809 652864 0 0
+2 10101 0 0 4 840000 809 809 652864 0 0
+2 10201 0 0 4 840000 809 809 652864 0 0
+ROWS
+cat >"$tmp/listed.expected" <<'ROWS'
+2 0 7 5 10 130682 766 1220 584536 0 27
+2 -100 7 5 10 130682 766 1220 584536 0 27
+2 101 7 5 10 130682 766 1220 584536 0 27
+2 0 7 5 10 130682 766 1220 584536 0 27
+ROWS
+replay limit limit.expected
+replay transitive limit.expected
+replay listed listed.expected
+echo 'Direct and transitive ceilings and canceled source reachability preserved'
+sed '/let left/,$d' "$tmp/cancel.sio" >"$tmp/minimum.sio"
+cat >>"$tmp/minimum.sio" <<'SIO'
+    let delta = available_by(h1,(0-9223372036854775807-1)-(0-9223372036854775807-1),10)
+    let value = require_available(h1,delta)
+    let receipt = close_filtration(h2)
+    print_int(value) print("\n")
+    0
+}
+SIO
+printf '0\n0\n0\n0\n' >"$tmp/zero.expected"
+replay minimum zero.expected
+# A zero domain isolates coefficient overflow from endpoint overflow.
+reject absent_minimum 's/100+bit/0/; s/cubic_delta(x,y,z)/0-((0-9223372036854775807-1)*x)/'
+echo 'Minimum minus minimum accepted and unrepresentable subtraction rejected'
 
 # Keep runtime values exactly 0 or 1. These failures must come from the
 # symbolic arithmetic, independently of the interval endpoints.

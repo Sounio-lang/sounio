@@ -132,10 +132,18 @@ echo "Failed checked model stopped before publication (exit $rc)"
 build identity || { tail -15 "$tmp/log"; exit 1; }
 timeout 15 "${runner[@]}" "$tmp/identity" | cmp - "$tmp/identity.expected"
 echo '257 locally indexed models matched Lean'
-cp "$src"/{reader,writer}.sio "$tmp/"
-for name in reader writer;do
+cp "$src"/{reader,writer,snapshot}.sio "$tmp/"
+for name in reader writer snapshot;do
     build "$name" || { tail -15 "$tmp/log"; exit 1; }
 done
+mkdir "$tmp/mutable"
+(
+    cd "$tmp/mutable"
+    [[ $(timeout 10 "${runner[@]}" ../snapshot) == 150 ]]
+    cmp ../reference.evd loss.evd
+    [[ $(timeout 10 "${runner[@]}" ../reader) == '150 150' ]]
+)
+echo 'The source model, V4 bytes and both consumers retained the first observation'
 # Preserve the result at (3,20), changing only an instruction literal.
 sed -i 's/missing \* 1000/missing * 1001/' "$tmp/models.sio"
 cp "$tmp/reader.sio" "$tmp/changed.sio"

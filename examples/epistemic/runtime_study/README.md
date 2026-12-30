@@ -78,6 +78,11 @@ requires the same study, compare their IDs as in [pair.sio](pair.sio).
   the same family, metric, scalar and ID. It accepts no replacement ID.
   The original static value remains usable.
 
+The compiler captures the study ID before it evaluates the remaining
+arguments. In [identity.sio](identity.sio) the last observation changes
+the caller’s ID from 42 to 43. Publication and replay still report study
+42. A request made with ID 0 still fails if an observation sets it to 44.
+
 The pair example uses two equal charges. The join sums them only when both
 IDs equal the expected maximum. It reports −1 for an adjacent ID. On an
 invalid request the worker supplies a separately validated charge from
@@ -120,7 +125,10 @@ let value = route_study("incoming.evd", rejected,
 Declare each supported family once. Labels can also refer to visible
 [source models](../source_models/README.md). The optional final
 `ceiling: 10000` sets one common observation ceiling. The path expression
-runs once. The reader checks file size, then uses one buffer to compare
+runs once. The reader opens the file once and reads at most one byte
+beyond the largest declared record to detect excess data. It closes the
+descriptor before decoding and frees the buffer before calling either
+handler. All candidates use the same bytes. The reader checks
 the complete V4 contract for each candidate of matching size. Family
 labels select locally compiled relations. The file cannot add an arm.
 A new call can observe a different file.
@@ -156,8 +164,8 @@ done
 Run `SOUNIO_TRACE_RECORDS=1 bash scripts/ci/study_route_gate.sh` with
 the same prerequisites plus strace. One generated reader covers all 49
 built-in models. The gate compares the handler, ID and value for all four
-writer/reader architecture combinations. It traces a last-arm match on
-x86-64 and checks rejected signatures, effects and duplicate labels.
+writer/reader architecture combinations. It traces the descriptor and buffer on a last-arm match, a false
+premise and a malformed signed claim on x86-64 and checks rejected signatures, effects and duplicate labels.
 
 [StudyRoute.lean](../../../formal/StudyRoute.lean) proves that the encoded
 V4 body uniquely determines a local contract, characterizes selection

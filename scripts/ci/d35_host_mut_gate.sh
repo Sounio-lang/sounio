@@ -60,8 +60,8 @@ for engine in madaros lean_single; do
     fi
     for src in "${cases[@]}"; do
         file=$src
-        if [[ $engine == lean_single && $src == tests/*/d35_* ]]; then
-            # E260 would mask the actual store on the seed.
+        if [[ $engine == lean_single && $src == tests/compile-fail/d35_* ]]; then
+            # Isolate E035 on global writes. Test local shadowing verbatim.
             file="$tmp/${src##*/}"
             sed 's/d35_counter += /d35_counter = d35_counter + /' "$src" > "$file"
         fi

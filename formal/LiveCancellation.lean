@@ -90,6 +90,18 @@ def report : Outcome → Int
   | .expired => -1
   | .unavailable => -3
 
+-- Preflight runs before a zero deadline can expire. No worker response
+-- can affect the outcome at that boundary.
+theorem zeroBudget (flags : Nat) (late : Bool) (responses : List (Option Message)) :
+    decidePoll flags (dispatch false 0 late responses) =
+      match signal flags with
+      | .quiet => .expired
+      | .stop => .cancelled
+      | .invalid => .unavailable := by
+  cases h : signal flags <;> simp [decidePoll, h, dispatch]
+
+#print axioms zeroBudget
+
 def generate : IO Unit := do
   let budgets : List Int := [5000,0,5000,-1]
   let answers := budgets.zipWith (fun b c => report (dispatch c b false pending))
@@ -97,6 +109,8 @@ def generate : IO Unit := do
   IO.FS.writeFile "deadline.expected" (String.intercalate " " (answers.map toString) ++ "\n")
   let polls := [0,1,16,32].map fun f => report (decidePoll f (dispatch false 5000 false pending))
   IO.FS.writeFile "poll.expected" (String.intercalate " " (polls.map toString) ++ "\n")
+  let immediate := [0,1,16,32].map fun f => report (decidePoll f (dispatch false 0 false pending))
+  IO.FS.writeFile "instant.expected" (String.intercalate " " (immediate.map toString) ++ "\n")
   let ordered := [5,6,10001].map fun n => toString (fixture n)
   IO.FS.writeFile "ordered.expected" (String.intercalate " " ordered ++ "\n")
 

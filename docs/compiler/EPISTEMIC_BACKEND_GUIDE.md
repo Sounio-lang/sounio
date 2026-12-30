@@ -9,10 +9,58 @@ source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.compiler.epist
 
 # Epistemic Backend Guide
 
-> **⚠️ File paths updated 2026-07-11 (doc-reality audit).** This page was written against the retired Rust compiler tree (`crates/`, `compiler/src/*.rs`, `codegen/llvm/`); those files no longer exist — the compiler is self-hosted Sounio (Madaros v0.80.0). The design and concepts below remain accurate, but the epistemic backend/runtime now lives in `self-hosted/` as `.sio` (knowledge-runtime guards in `self-hosted/compiler/knowledge_runtime_guard*.sio`, native emission in `self-hosted/native/`) — not any `epistemic_runtime.rs` / `c_layout.rs` / LLVM backend variant. Do not look for the `.rs` paths below.
+## Madaros: variance of a sum on Linux x86-64
 
-> **Which epistemic surface is which.** This document uses `Knowledge<T>` to describe the compiler's internal epistemic backend: runtime modes, memory layouts and the C-ABI. For user code there are two checked surfaces. `Knowledge<T>` with `measure(value, uncertainty: σ)` is a lower-level intrinsic: `tests/run-pass/variance_of_measure_sum.sio` runs on Madaros, and [`docs/reference/KNOWLEDGE_REFERENCE.md`](../reference/KNOWLEDGE_REFERENCE.md) documents it. The preferred stdlib API is the `Epistemic` struct from `stdlib/epistemic/knowledge.sio`, used through free functions (`ep_measured`, `ep_val`, `ep_std`, `ep_add`, `ep_mul`, `ep_div`, `ep_merge`, `ep_is_credible`) and exercised by `tests/stdlib/epistemic/test_knowledge_madaros_import_e2e.sio` and `tests/run-pass/ep_gum_covariance.sio`. Measured on Madaros on 2026-10-06: a `.uncertainty` field access on a `Knowledge<f64>` is refused (`error[E012] … has no field named`), so examples below that use it do not compile. `Knowledge<mg>` type-checks and runs; unit soundness is tracked separately ([#2751](https://github.com/Sounio-lang/sounio/issues/2751), [#2752](https://github.com/Sounio-lang/sounio/issues/2752)). See [`docs/compiler/KNOWN_LIMITATIONS.md`](KNOWN_LIMITATIONS.md).
+The [variance example](../../tests/run-pass/variance_of_measure_sum.sio)
+takes the values of two `Knowledge<f64>` measurements and asks for the
+variance of their sum. This diagram follows that example, not every
+epistemic operation or target.
 
+```text
+measure(10, σ = 2)     measure(3, σ = 3)
+        |                      |
+        +----------+-----------+
+                   |
+                   v
+       Type check the program
+                   |
+                   v
+       Lower the sum of the two values
+       and variance_of(total) to IR
+                   |
+                   v
+       Emit a native x86-64 executable
+                   |
+                   v
+       Run: variance_total = 13
+```
+
+- [Module frontend](../../self-hosted/compiler/module_frontend.sio):
+  type checks and lowers the program before native emission.
+- [IR lowering](../../self-hosted/ir/lower.sio):
+  `lower_variance_of_call_ref` handles the variance query.
+- [Linux x86-64 code generation](../../self-hosted/native/codegen_x86_linux.sio):
+  `compile_native_v2_preview_to_file` writes the native output.
+
+From the repository root with the bundled compiler and matching standard library:
+
+```bash
+./bin/souc run tests/run-pass/variance_of_measure_sum.sio
+```
+
+Expect `variance_total=13.000000`, `variance_a=4.000000`,
+`variance_b=9.000000`, then `PASS` (exit 0). The two variances add in
+this example; shared error sources can require a covariance term.
+See the [Knowledge reference](../reference/KNOWLEDGE_REFERENCE.md) and
+[known limitations](KNOWN_LIMITATIONS.md).
+
+> **Which epistemic surface is which?** This example uses the lower-level `Knowledge<T>` intrinsic. The preferred stdlib API is the `Epistemic` struct from `stdlib/epistemic/knowledge.sio`, used through free functions (`ep_measured`, `ep_val`, `ep_std`, `ep_add`, `ep_mul`, `ep_div`, `ep_merge`, `ep_is_credible`) and exercised by `tests/stdlib/epistemic/test_knowledge_madaros_import_e2e.sio` and `tests/run-pass/ep_gum_covariance.sio`. Measured on Madaros on 2026-10-06: a `.uncertainty` field access on a `Knowledge<f64>` is refused (`error[E012] … has no field named`), so examples below that use it do not compile. `Knowledge<mg>` type-checks and runs; unit soundness is tracked separately ([#2751](https://github.com/Sounio-lang/sounio/issues/2751), [#2752](https://github.com/Sounio-lang/sounio/issues/2752)). See [`docs/compiler/KNOWN_LIMITATIONS.md`](KNOWN_LIMITATIONS.md).
+
+## Historical design: retired Rust compiler
+
+> Sections 1–12 below preserve the earlier design. The runtime modes,
+> byte counts, C ABI, LLVM path and examples are **not** a specification
+> of Madaros. The Rust source paths refer to the retired tree.
 
 ## 1. Introduction
 
@@ -37,9 +85,11 @@ This modular design ensures that epistemic information is tightly coupled with t
 
 ### Runtime Architecture
 
+**Historical Rust design, not the current Madaros pipeline.**
+
 ```
 ┌──────────────────────────────────────────────────────────────┐
-│                    EPISTEMIC BACKEND                         │
+│                EPISTEMIC BACKEND (HISTORICAL)                │
 ├──────────────────────────────────────────────────────────────┤
 │                                                              │
 │  Knowledge<T> Source Code                                    │
@@ -47,29 +97,29 @@ This modular design ensures that epistemic information is tightly coupled with t
 │         ▼                                                    │
 │  ┌─────────────────┐                                         │
 │  │  Type Checker   │  Check epistemic constraints            │
-│  └────────┬────────┘                                         │
-│           │                                                  │
-│           ▼                                                  │
+│  └──────┬──────────┘                                         │
+│         │                                                    │
+│         ▼                                                    │
 │  ┌─────────────────┐                                         │
-│  │  Mode Selection │  Full / Compact / Erased               │
-│  └────────┬────────┘                                         │
-│           │                                                  │
-│           ├─────────────┬─────────────┬──────────────┐       │
-│           ▼             ▼             ▼              ▼       │
-│    ┌─────────┐   ┌──────────┐  ┌──────────┐  ┌──────────┐   │
-│    │  Full   │   │ Compact  │  │  Erased  │  │   LLVM   │   │
-│    │ Runtime │   │ Runtime  │  │  (zero)  │  │  Backend │   │
-│    │ 41 bytes│   │ 14 bytes │  │  8 bytes │  │          │   │
-│    └────┬────┘   └─────┬────┘  └─────┬────┘  └─────┬────┘   │
-│         │              │             │             │        │
-│         ▼              ▼             ▼             ▼        │
-│  ┌──────────────────────────────────────────────────────┐   │
-│  │  C Runtime Functions (epistemic_runtime.rs)          │   │
-│  │  - sounio_epistemic_add_full/compact                 │   │
-│  │  - sounio_epistemic_mul_full/compact                 │   │
-│  │  - sounio_epistemic_meet/join                        │   │
-│  │  System V ABI / x86-64 calling convention            │   │
-│  └──────────────────────────────────────────────────────┘   │
+│  │  Mode Selection │  Full / Compact / Erased                │
+│  └──────┬──────────┘                                         │
+│         │                                                    │
+│         ├──────────────┬─────────────┬─────────────┐         │
+│         ▼              ▼             ▼             ▼         │
+│    ┌─────────┐   ┌──────────┐  ┌──────────┐  ┌──────────┐    │
+│    │  Full   │   │ Compact  │  │  Erased  │  │   LLVM   │    │
+│    │ Runtime │   │ Runtime  │  │  (zero)  │  │  Backend │    │
+│    │ 41 bytes│   │ 14 bytes │  │  8 bytes │  │          │    │
+│    └────┬────┘   └─────┬────┘  └─────┬────┘  └─────┬────┘    │
+│         │              │             │             │         │
+│         ▼              ▼             ▼             ▼         │
+│  ┌──────────────────────────────────────────────────────┐    │
+│  │  C Runtime Functions (epistemic_runtime.rs)          │    │
+│  │  - sounio_epistemic_add_full/compact                 │    │
+│  │  - sounio_epistemic_mul_full/compact                 │    │
+│  │  - sounio_epistemic_meet/join                        │    │
+│  │  System V ABI / x86-64 calling convention            │    │
+│  └──────────────────────────────────────────────────────┘    │
 │                                                              │
 └──────────────────────────────────────────────────────────────┘
 ```
