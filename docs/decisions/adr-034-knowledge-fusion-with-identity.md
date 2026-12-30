@@ -142,9 +142,56 @@ A subsequent fusion must see the added uncertainty even when it encounters the s
 
 `numerical_source` uses one solver source across trajectories, as required by ADR-039. At a partial overlap, a solver source present on both sides triggers R3 because its contribution cannot be attributed to the common readings alone. An explicit second addition combines the magnitudes in quadrature. `fuse_trajectory_numerical` supplies the floor only to operands that lack it. For two independent unit-variance readings with a common floor of 0.25, the variance is 0.5 + 0.25² = 0.5625.
 
-Ville widening, polyhedral inflation, conditional covariance adjustment of a composite, and nonfatal hardware syndrome conditioning each have a distinct operation tag. The tag and sorted observation IDs determine the source ID. Two copies widened by the same operation share their added error. The label cannot distinguish different computations over the same observations. Hash collision is also possible within a tag. `correlated_from_source` raises a panic on an external source ID in the inclusive range 6000000000000000000 through 6288230376151711744.
+Ville widening, polyhedral inflation, conditional covariance adjustment, and nonfatal hardware syndrome conditioning each have a distinct operation tag. The tag and sorted observation IDs determine the source ID. Two copies widened by the same operation share their added error. The label cannot distinguish different computations over the same observations. Hash collision is also possible within a tag. `correlated_from_source` raises a panic on an external source ID in the inclusive range 6000000000000000000 through 6288230376151711744.
 
-The next train will address computed-value identity. A hand edit to `cv` can still disagree with the stored readings. A residual comparison alone would also reject legitimate QR reconstruction variance. The single-observation paths in `justify_conditional_covariance` and `project_doob_innovation`, the composite mean in `project_doob_innovation`, and six triad transformations still reuse an existing identity. Those transformations are `group_unit_observation`, `mean_across_groups`, `map_groups_nonlinear_inv`, `nonlinear_reciprocal_exposure`, `jensen_transport` and `stratify_ontology_evsi`.
+### 9. Derived values (founder decision of 2026-12-26)
+
+A transformation commits one axis. Its nonzero `derived_id` comes from the
+same allocator as `reading`. Copies retain it. Zero in this field means no
+transformation label, including on ordinary fusion nodes. The observation
+slots still name **origins**. Use `fusion_observation_id` to enumerate them
+and `fusion_weight` for their signed coefficients. A transformation label
+does not grant an extra independent measurement.
+
+For a function of X and Y with slopes a and b, store a·wᵢ(X) + b·wᵢ(Y)
+once per immutable origin i. Keep zero coefficients for overlap checks.
+An origin's private variance vᵢ contributes wᵢ²vᵢ to the variance and
+wᵢ(X)wᵢ(Y)vᵢ to a later covariance. Shared source amplitudes combine
+with the same slopes. Thus the mean of independent unit-error readings
+has covariance 1/2 with either parent. Fusing it with either parent
+returns the mean with u = √(1/2). The old mean reused the first ID,
+so pairing it with the second reading reported √(1/3) for an estimate
+whose actual uncertainty was √(5/9).
+
+| Case | Rule |
+|---|---|
+| Group mean or Doob innovation | Exact linear coefficients (1/2, 1/2) or (1, −persist_weight). Ordinary partial overlap still requires joint fusion or refusal. |
+| Reciprocal or mean of reciprocals | Propagate signed derivatives. Shared origin on a nonlinear path gives R2 by default, even if the coefficient cancels. |
+| Explicit `fuse_seq_first_order` or `fuse_joint_first_order` | Use the derivative covariance for that shared path. The sequential operation commits the literal pair even for partial overlap. The result carries `approximate = true`, inherited downstream. |
+| Group unit with a supplied marginal | Retain the source reading as provenance. No slope was supplied, so refuse reuse of that origin even with first-order consent. |
+| Jensen midpoint and stratified wild-type constant | Fixed shifts have slope one. The supplied constant has slope zero on both target and mediator. |
+| Conditional widening | Keep the same reading. The unchanged value and residual plus a named `ERROR_CONDITIONAL` amplitude √max(0, shift) give the specified diagonal variance increment. |
+
+Each origin retains the strongest path used to reach it (raw, linear,
+nonlinear, unspecified). A subsequent joint solve can reopen joint axes,
+but cannot reopen a transformation. A partial Chong–Mori subtraction
+involving a transformed axis returns R2 because its origin list alone
+does not establish the likelihood being subtracted. The approximation
+flag records consent used at fusion. Reciprocal marginal uncertainties
+themselves are first-order. Transformation rounding numbers are estimates.
+
+A supplied group variance and any excess of squared Jensen half-width
+over input variance are modelled as independent private errors keyed by
+the fresh ID. Each positive term consumes one observation slot. A fifth
+origin, fifth surviving named source, or exhausted allocator returns R5.
+The label and coefficients describe library constructors. Hand edits to
+`cv` can still disagree with the pedigree.
+
+The run-pass witness is `tests/run-pass/fusion_identity_derived.sio`.
+For the invariant check, feed the compiled `tests/oracles/fusion/derived.sio`
+program's stdout to the C++23 executable built from the sibling
+`derived.cpp`. It reconstructs the original error components from the seed
+and checks the variance of the returned weights independently of optimality.
 
 ## Witnesses
 
