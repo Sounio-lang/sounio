@@ -1,0 +1,1806 @@
+// self-hosted/check/scg_emit.sio
+//
+// ADR-032 / ADR-033 internal compiler bridge: lowers Madaros's parsed Program
+// AST (before specialization, so unused/generic templates are preserved) into
+// the `# G1` Generic Sounio Core (`SCG`) wire format verified 4-way across
+// Lean 4 (`sc-core-check`), OCaml (`sc_lint_ml`), native Sounio (`sc_lint.sio`),
+// and C++23 (`sc_lint_twin.cpp`).
+//
+// Fail-closed: any unsupported construct (mutable `var`, loops, side-effecting
+// branches, non-constant bounds, fractional scaling overflow, unrepresentable
+// decimal beyond micro-units where exact scaling fails, or malformed shapes)
+// aborts with a diagnostic and writes NO output file.
+//
+// Surface lowering rules:
+//   - `knight("name", lo, hi, identity: quantity)`
+//       -> `knight(<name_id>, <lo_u>, <hi_u>, quantity)` (same name -> same id,
+//          preserving both Zc cancellation and global E314 bound conflict check)
+//   - `knight("name", lo, hi, identity: occurrence(author("label")))`
+//       -> `knight(<name_id>, <lo_u>, <hi_u>, author(<label_id>))`
+//   - `measure(center, sd)` -> `gauss(<fresh_id>, <sd_u>)`
+//   - `fn req(v: Knowledge[f64, ε == 0.0])` (or `<= 0.0`) -> `requireExact(e)`
+//   - `fn req(v: Knowledge[f64, ε < c])` (or `<= / >= / == c`, c > 0) -> `require(e)`
+//   - Exact source-text decimal rationals (`ExprFloatLit.int_val` packed as
+//     `nn * 128 + (kk + 1)`, never IEEE f64): linear `+`/`-` chains with
+//     rational literal factors clear denominators via exact LCM so
+//     `0.1*x + 0.2*x - 0.3*x` lowers to exact integer `scale(...)` coefficients
+//     whose `normF` sum is 0, while `0.1*x + 0.2*x - 0.300001*x` sums to -1
+//     and is refused `E314` by all 4 SCG Core Lint engines.
+//   - `trait` (except predeclared `Precise`), `impl`, `fn<T: B + ...>`, pairs,
+//     `.0`/`.1` projections, `fst`/`snd`, `let` sharing, `mul(N, e1, e2)`,
+//     `drop(e, "reason")`, `trunc(e[, declared])`, `opaque(e)`,
+//     `independent_add`, `runtime_mix`, and recursive/extern calls as `opaque`.
+
+module check::scg_emit
+
+use parser::ast::*
+
+// ============================================================
+// Output byte buffer (module-global to avoid 64KB stack frames)
+// ============================================================
+
+var SCG_BUF: [i8; 65536] = [0; 65536]
+var SCG_LEN: i64 = 0
+var SCG_ERR: i64 = 0
+var SCG_ERR_MSG: string = ""
+
+fn scg_fail(msg: string) with Mut {
+    if SCG_ERR == 0 {
+        SCG_ERR = 1
+        SCG_ERR_MSG = msg
+    }
+}
+
+fn scg_emit_byte(b: i64) with Mut, Panic {
+    if SCG_ERR != 0 { return }
+    if SCG_LEN >= 65535 {
+        scg_fail("SCG output exceeds 65536 bytes")
+        return
+    }
+    SCG_BUF[SCG_LEN as usize] = b as i8
+    SCG_LEN = SCG_LEN + 1
+}
+
+fn scg_emit_str(s: string) with Mut, Panic {
+    if SCG_ERR != 0 { return }
+    let n = str_len(s)
+    var i: i64 = 0
+    while i < n {
+        if SCG_LEN >= 65535 {
+            scg_fail("SCG output exceeds 65536 bytes")
+            return
+        }
+        SCG_BUF[SCG_LEN as usize] = str_char_at(s, i) as i8
+        SCG_LEN = SCG_LEN + 1
+        i = i + 1
+    }
+}
+
+fn scg_emit_name(nm: Name) with Mut, Panic {
+    if SCG_ERR != 0 { return }
+    var i: i64 = 0
+    while i < nm.len && i < 384 {
+        if SCG_LEN >= 65535 {
+            scg_fail("SCG output exceeds 65536 bytes")
+            return
+        }
+        SCG_BUF[SCG_LEN as usize] = nm.buf[i as usize]
+        SCG_LEN = SCG_LEN + 1
+        i = i + 1
+    }
+}
+
+fn scg_emit_i64(v: i64) with Mut, Panic, Div {
+    if SCG_ERR != 0 { return }
+    if v == 0 {
+        scg_emit_byte(48)
+        return
+    }
+    if v == (0 - 9223372036854775807) - 1 {
+        scg_fail("i64 min literal unrepresentable in SCG emitter")
+        return
+    }
+    var x = v
+    if x < 0 {
+        scg_emit_byte(45)
+        x = 0 - x
+    }
+    var digits: [i64; 24] = [0; 24]
+    var nd: i64 = 0
+    while x > 0 && nd < 24 {
+        digits[nd as usize] = x % 10
+        x = x / 10
+        nd = nd + 1
+    }
+    var i = nd - 1
+    while i >= 0 {
+        scg_emit_byte(48 + digits[i as usize])
+        i = i - 1
+    }
+}
+
+// ============================================================
+// Exact rational arithmetic (source-text decimal rationals)
+// ============================================================
+
+fn scg_abs(a: i64) -> i64 {
+    if a < 0 { 0 - a } else { a }
+}
+
+fn scg_rat_lim() -> i64 { 35184372088832 } // 2^45
+
+fn scg_gcd(a: i64, b: i64) -> i64 with Mut, Panic, Div {
+    var x = scg_abs(a)
+    var y = scg_abs(b)
+    while y != 0 {
+        let t = x % y
+        x = y
+        y = t
+    }
+    if x == 0 { 1 } else { x }
+}
+
+var SCG_RN: i64 = 0
+var SCG_RD: i64 = 1
+
+fn scg_mul_safe(a: i64, b: i64) -> bool with Mut, Panic, Div {
+    if a == 0 || b == 0 { return true }
+    scg_abs(a) <= scg_rat_lim() / scg_abs(b)
+}
+
+fn scg_lcm(a: i64, b: i64) -> i64 with Mut, Panic, Div {
+    if a <= 0 || b <= 0 { return 0 }
+    let g = scg_gcd(a, b)
+    let q = a / g
+    if !scg_mul_safe(q, b) { return 0 }
+    q * b
+}
+
+fn scg_pow10(k: i64) -> i64 with Mut, Panic, Div {
+    var p: i64 = 1
+    var i: i64 = 0
+    while i < k {
+        if !scg_mul_safe(p, 10) { return 0 }
+        p = p * 10
+        i = i + 1
+    }
+    p
+}
+
+fn scg_rat_reduce(n: i64, d: i64) -> bool with Mut, Panic, Div {
+    if d <= 0 || scg_abs(n) > scg_rat_lim() || d > scg_rat_lim() {
+        return false
+    }
+    if n == 0 {
+        SCG_RN = 0
+        SCG_RD = 1
+        return true
+    }
+    let g = scg_gcd(n, d)
+    SCG_RN = n / g
+    SCG_RD = d / g
+    true
+}
+
+fn scg_rat_add(n1: i64, d1: i64, n2: i64, d2: i64) -> bool with Mut, Panic, Div {
+    let l = scg_lcm(d1, d2)
+    if l <= 0 { return false }
+    let m1 = l / d1
+    let m2 = l / d2
+    if !scg_mul_safe(n1, m1) || !scg_mul_safe(n2, m2) { return false }
+    let a = n1 * m1
+    let b = n2 * m2
+    if scg_abs(a) > scg_rat_lim() - scg_abs(b) { return false }
+    scg_rat_reduce(a + b, l)
+}
+
+fn scg_rat_mul(n1: i64, d1: i64, n2: i64, d2: i64) -> bool with Mut, Panic, Div {
+    if d1 <= 0 || d2 <= 0 { return false }
+    if n1 == 0 || n2 == 0 {
+        SCG_RN = 0
+        SCG_RD = 1
+        return true
+    }
+    let g1 = scg_gcd(n1, d2)
+    let g2 = scg_gcd(n2, d1)
+    let a = n1 / g1
+    let b = n2 / g2
+    let c = d1 / g2
+    let d = d2 / g1
+    if !scg_mul_safe(a, b) || !scg_mul_safe(c, d) { return false }
+    scg_rat_reduce(a * b, c * d)
+}
+
+// Parse an AST constant literal expression into exact rational SCG_RN / SCG_RD.
+// Never reads IEEE f64 for decimal literals.
+fn scg_const_rat(e: *mut Expr) -> bool with Mut, Panic, Div {
+    SCG_RN = 0
+    SCG_RD = 1
+    if e == (0 as *mut Expr) { return false }
+    if (*e).kind == ExprKind::ExprIntLit {
+        if (*e).name.len != 0 { return false }
+        return scg_rat_reduce((*e).int_val, 1)
+    }
+    if (*e).kind == ExprKind::ExprFloatLit {
+        if (*e).name.len != 0 || (*e).path.seg_count != 0 { return false }
+        let packed = (*e).int_val
+        if packed <= 0 { return false }
+        let kk = (packed % 128) - 1
+        let nn = packed / 128
+        if kk < 0 || kk > 12 { return false }
+        let d = scg_pow10(kk)
+        if d <= 0 { return false }
+        return scg_rat_reduce(nn, d)
+    }
+    if (*e).kind == ExprKind::ExprUnary && (*e).un_op == UnaryOp::OpNeg {
+        match (*e).left {
+            Some(inner) => {
+                if !scg_const_rat(inner as *mut Expr) { return false }
+                SCG_RN = 0 - SCG_RN
+                return true
+            }
+            None => return false
+        }
+    }
+    if (*e).kind == ExprKind::ExprBinary {
+        var lp: *mut Expr = 0 as *mut Expr
+        var rp: *mut Expr = 0 as *mut Expr
+        match (*e).left { Some(x) => { lp = x as *mut Expr } None => return false }
+        match (*e).right { Some(x) => { rp = x as *mut Expr } None => return false }
+        if !scg_const_rat(lp) { return false }
+        let ln = SCG_RN
+        let ld = SCG_RD
+        if !scg_const_rat(rp) { return false }
+        let rn = SCG_RN
+        let rd = SCG_RD
+        if (*e).bin_op == BinaryOp::OpAdd { return scg_rat_add(ln, ld, rn, rd) }
+        if (*e).bin_op == BinaryOp::OpSub { return scg_rat_add(ln, ld, 0 - rn, rd) }
+        if (*e).bin_op == BinaryOp::OpMul { return scg_rat_mul(ln, ld, rn, rd) }
+    }
+    false
+}
+
+// Convert exact rational (SCG_RN / SCG_RD) to micro-units (S = 1_000_000).
+// Fails closed if not exactly representable in micro-units.
+fn scg_rat_to_micro(n: i64, d: i64) -> (bool, i64) with Mut, Panic, Div {
+    if !scg_rat_mul(n, d, 1000000, 1) { return (false, 0) }
+    if SCG_RD != 1 { return (false, 0) }
+    (true, SCG_RN)
+}
+
+// ============================================================
+// Canonical ID tables & function/type registries
+// ============================================================
+
+var SCG_SITE_SEQ: i64 = 1
+var SCG_MUL_SEQ: i64 = 1
+var SCG_GAUSS_SEQ: i64 = 1
+var SCG_IO_SEQ: i64 = 1
+
+var SCG_KN_NAMES: [Name; 128] = [empty_name(); 128]
+var SCG_KN_COUNT: i64 = 0
+
+var SCG_AU_NAMES: [Name; 128] = [empty_name(); 128]
+var SCG_AU_COUNT: i64 = 0
+
+// Function classification:
+//   0 = normal fn, 1 = require boundary, 2 = requireExact boundary,
+//   3 = extern/opaque, 4 = recursive/opaque
+var SCG_FN_NAMES: [Name; 128] = [empty_name(); 128]
+var SCG_FN_KIND: [i64; 128] = [0; 128]
+var SCG_FN_PTRS: [*mut FnDef; 128] = [0 as *mut FnDef; 128]
+var SCG_FN_COUNT: i64 = 0
+
+// Trait names (non-Precise)
+var SCG_TR_NAMES: [Name; 64] = [empty_name(); 64]
+var SCG_TR_COUNT: i64 = 0
+
+// Type-argument inference globals (tracks A/K sets of current `let` bindings)
+var SCG_INF_OK: i64 = 0
+var SCG_INF_A: [i64; 32] = [0; 32]
+var SCG_INF_A_N: i64 = 0
+var SCG_INF_K: [i64; 32] = [0; 32]
+var SCG_INF_K_N: i64 = 0
+var SCG_INF_KIND: i64 = 0 // 0=num, 1=tracked
+
+// Local epistemic summary table (for implicit generic type-arg inference)
+var SCG_ENV_NAME: [Name; 64] = [empty_name(); 64]
+var SCG_ENV_KIND: [i64; 64] = [0; 64]     // 0=num, 1=tracked, 2=other
+var SCG_ENV_A_OFF: [i64; 64] = [0; 64]
+var SCG_ENV_A_LEN: [i64; 64] = [0; 64]
+var SCG_ENV_K_OFF: [i64; 64] = [0; 64]
+var SCG_ENV_K_LEN: [i64; 64] = [0; 64]
+var SCG_ENV_COUNT: i64 = 0
+
+var SCG_SRC_POOL: [i64; 2048] = [0; 2048]
+var SCG_SRC_POOL_LEN: i64 = 0
+
+// Method parameter rename (inside impl body, rename param -> `x`)
+var SCG_RENAME_FROM: Name = empty_name()
+var SCG_RENAME_ACTIVE: i64 = 0
+
+var SCG_CUR_MAIN: *mut FnDef = 0 as *mut FnDef
+
+// Source name counters for inference (mirrors emit order)
+var SCG_INF_GAUSS_SEQ: i64 = 1
+var SCG_INF_KN_NAMES: [Name; 128] = [empty_name(); 128]
+var SCG_INF_KN_COUNT: i64 = 0
+
+fn scg_reset_state() with Mut, Panic {
+    SCG_LEN = 0
+    SCG_ERR = 0
+    SCG_ERR_MSG = ""
+    SCG_SITE_SEQ = 1
+    SCG_MUL_SEQ = 1
+    SCG_GAUSS_SEQ = 1
+    SCG_IO_SEQ = 1
+    SCG_KN_COUNT = 0
+    SCG_AU_COUNT = 0
+    SCG_FN_COUNT = 0
+    SCG_TR_COUNT = 0
+    SCG_ENV_COUNT = 0
+    SCG_SRC_POOL_LEN = 0
+    SCG_RENAME_ACTIVE = 0
+    SCG_CUR_MAIN = 0 as *mut FnDef
+    SCG_INF_GAUSS_SEQ = 1
+    SCG_INF_KN_COUNT = 0
+}
+
+fn scg_intern_knight(nm: Name) -> i64 with Mut, Panic, Div {
+    var i: i64 = 0
+    while i < SCG_KN_COUNT {
+        if name_eq(SCG_KN_NAMES[i as usize], nm) { return i + 1 }
+        i = i + 1
+    }
+    if SCG_KN_COUNT >= 128 {
+        scg_fail("exceeded 128 Knightian source names")
+        return 0
+    }
+    let id = SCG_KN_COUNT
+    SCG_KN_NAMES[id as usize] = nm
+    SCG_KN_COUNT = id + 1
+    id + 1
+}
+
+fn scg_intern_author(nm: Name) -> i64 with Mut, Panic, Div {
+    var i: i64 = 0
+    while i < SCG_AU_COUNT {
+        if name_eq(SCG_AU_NAMES[i as usize], nm) { return i + 1 }
+        i = i + 1
+    }
+    if SCG_AU_COUNT >= 128 {
+        scg_fail("exceeded 128 author occurrence labels")
+        return 0
+    }
+    let id = SCG_AU_COUNT
+    SCG_AU_NAMES[id as usize] = nm
+    SCG_AU_COUNT = id + 1
+    id + 1
+}
+
+fn scg_fn_lookup(nm: Name) -> i64 with Mut, Panic, Div {
+    var i: i64 = 0
+    while i < SCG_FN_COUNT {
+        if name_eq(SCG_FN_NAMES[i as usize], nm) { return i }
+        i = i + 1
+    }
+    0 - 1
+}
+
+fn scg_is_print_builtin(nm: Name) -> bool with Mut, Panic, Div {
+    name_eq_lit(nm, "print") || name_eq_lit(nm, "println")
+        || name_eq_lit(nm, "print_int") || name_eq_lit(nm, "print_char")
+        || name_eq_lit(nm, "eprintln")
+}
+
+// ============================================================
+// AST list / path accessors
+// ============================================================
+
+fn scg_expr_list_count(opt: Option<Box<ExprList> >) -> i64 with Mut, Panic {
+    var cur = opt
+    var n: i64 = 0
+    while true {
+        match cur {
+            Some(node) => { n = n + 1; cur = (*node).tail }
+            None => return n
+        }
+    }
+    n
+}
+
+fn scg_expr_list_at(opt: Option<Box<ExprList> >, idx: i64) -> *mut Expr with Mut, Panic {
+    var cur = opt
+    var i: i64 = 0
+    while true {
+        match cur {
+            Some(node) => {
+                if i == idx {
+                    return (&(*node).head) as *mut Expr
+                }
+                i = i + 1
+                cur = (*node).tail
+            }
+            None => return 0 as *mut Expr
+        }
+    }
+    0 as *mut Expr
+}
+
+fn scg_expr_list_label_at(opt: Option<Box<ExprList> >, idx: i64) -> Name with Mut, Panic {
+    var cur = opt
+    var i: i64 = 0
+    while true {
+        match cur {
+            Some(node) => {
+                if i == idx { return (*node).label }
+                i = i + 1
+                cur = (*node).tail
+            }
+            None => return empty_name()
+        }
+    }
+    empty_name()
+}
+
+fn scg_param_count(opt: Option<Box<ParamList> >) -> i64 with Mut, Panic {
+    var cur = opt
+    var n: i64 = 0
+    while true {
+        match cur {
+            Some(node) => { n = n + 1; cur = (*node).tail }
+            None => return n
+        }
+    }
+    n
+}
+
+fn scg_str_list_name(sl: *mut StringList) -> Name with Mut, Panic {
+    var nm = empty_name()
+    var i: i64 = 0
+    while i < (*sl).head_len && i < 384 {
+        nm.buf[i as usize] = (*sl).head_buf[i as usize]
+        i = i + 1
+    }
+    nm.len = (*sl).head_len
+    nm
+}
+
+fn scg_path_seg_name_clean(p: &AstPath, idx: i64) -> Name with Mut, Panic {
+    if idx < 0 || idx >= (*p).seg_count { return empty_name() }
+    if idx == 0 { return scg_str_list_name((&(*p).segments) as *mut StringList) }
+    var cur = (*p).segments.tail
+    var i: i64 = 1
+    while true {
+        match cur {
+            Some(node) => {
+                if i == idx { return scg_str_list_name(node as *mut StringList) }
+                i = i + 1
+                cur = (*node).tail
+            }
+            None => return empty_name()
+        }
+    }
+    empty_name()
+}
+
+// ============================================================
+// Recursion & precision-boundary classification
+// ============================================================
+
+fn scg_expr_calls_name(e: *mut Expr, target: Name) -> bool with Mut, Panic, Div {
+    if e == (0 as *mut Expr) { return false }
+    if (*e).kind == ExprKind::ExprCall {
+        match (*e).left {
+            Some(callee) => {
+                if (*callee).kind == ExprKind::ExprIdent && name_eq((*callee).name, target) {
+                    return true
+                }
+                if scg_expr_calls_name(callee as *mut Expr, target) { return true }
+            }
+            None => {}
+        }
+        var cur = (*e).args
+        while true {
+            match cur {
+                Some(a) => {
+                    if scg_expr_calls_name((&(*a).head) as *mut Expr, target) { return true }
+                    cur = (*a).tail
+                }
+                None => break
+            }
+        }
+        return false
+    }
+    match (*e).left {
+        Some(l) => { if scg_expr_calls_name(l as *mut Expr, target) { return true } }
+        None => {}
+    }
+    match (*e).right {
+        Some(r) => { if scg_expr_calls_name(r as *mut Expr, target) { return true } }
+        None => {}
+    }
+    match (*e).args {
+        Some(al) => {
+            var cur = Some(al)
+            while true {
+                match cur {
+                    Some(a) => {
+                        if scg_expr_calls_name((&(*a).head) as *mut Expr, target) { return true }
+                        cur = (*a).tail
+                    }
+                    None => break
+                }
+            }
+        }
+        None => {}
+    }
+    match (*e).block {
+        Some(blk) => {
+            var s = (*blk).stmts
+            while true {
+                match s {
+                    Some(sn) => {
+                        match (*sn).head.expr {
+                            Some(se) => { if scg_expr_calls_name(se as *mut Expr, target) { return true } }
+                            None => {}
+                        }
+                        s = (*sn).tail
+                    }
+                    None => break
+                }
+            }
+        }
+        None => {}
+    }
+    false
+}
+
+fn scg_block_calls_name(blk: &Block, target: Name) -> bool with Mut, Panic, Div {
+    var s = (*blk).stmts
+    while true {
+        match s {
+            Some(sn) => {
+                match (*sn).head.expr {
+                    Some(se) => { if scg_expr_calls_name(se as *mut Expr, target) { return true } }
+                    None => {}
+                }
+                s = (*sn).tail
+            }
+            None => break
+        }
+    }
+    false
+}
+
+// Classify a single-parameter `Knowledge[f64, ε ...]` function as:
+//   0 = ordinary fn, 1 = require boundary, 2 = requireExact boundary
+fn scg_classify_fn_boundary(fd: *mut FnDef) -> i64 with Mut, Panic, Div {
+    if (*fd).is_extern { return 3 }
+    if scg_param_count((*fd).params) == 1 {
+        match (*fd).params {
+            Some(pl) => {
+                let pty = (*pl).head.ty
+                if pty.kind == TypeExprKind::TypeKnowledge {
+                    match pty.knowledge_info {
+                        Some(ki) => {
+                            match (*ki).epsilon {
+                                Some(eb) => {
+                                    if ((*eb).op == CompareOp::CmpEq || (*eb).op == CompareOp::CmpLe) && (*eb).value == 0.0 {
+                                        return 2
+                                    }
+                                    return 1
+                                }
+                                None => { return 1 }
+                            }
+                        }
+                        None => { return 1 }
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    if scg_block_calls_name(&(*fd).body, (*fd).name) { return 4 }
+    0
+}
+
+fn scg_collect_items(items: Option<Box<ItemList> >) with Mut, Panic, Div {
+    var cur = items
+    while true {
+        match cur {
+            Some(node) => {
+                let it = &(*node).head
+                if (*it).kind == ItemKind::ItemFn {
+                    let fd = item_fn_def_ptr(it)
+                    if fd != (0 as *mut FnDef) && SCG_FN_COUNT < 128 {
+                        let idx = SCG_FN_COUNT
+                        SCG_FN_NAMES[idx as usize] = (*fd).name
+                        SCG_FN_KIND[idx as usize] = scg_classify_fn_boundary(fd)
+                        SCG_FN_PTRS[idx as usize] = fd
+                        SCG_FN_COUNT = idx + 1
+                        if name_eq_lit((*fd).name, "main") || name_eq_lit((*fd).name, "sc_entry") {
+                            SCG_CUR_MAIN = fd
+                        }
+                    }
+                } else if (*it).kind == ItemKind::ItemTrait {
+                    let td = item_trait_def_ptr(it)
+                    if td != (0 as *mut TraitItemDef) && !name_eq_lit((*td).name, "Precise") && SCG_TR_COUNT < 64 {
+                        SCG_TR_NAMES[SCG_TR_COUNT as usize] = (*td).name
+                        SCG_TR_COUNT = SCG_TR_COUNT + 1
+                    }
+                }
+                cur = (*node).tail
+            }
+            None => break
+        }
+    }
+}
+
+// ============================================================
+// Type emission (`num`, `Self`, `Knowledge`, `(t, t)`, `tracked`)
+// ============================================================
+
+fn scg_emit_type_expr(ty: *mut TypeExpr, is_head: bool) with Mut, Panic, Div {
+    if (*ty).kind == TypeExprKind::TypeSelfUpper {
+        scg_emit_str("Self")
+        return
+    }
+    if (*ty).kind == TypeExprKind::TypeTuple {
+        var c0: *mut TypeExpr = 0 as *mut TypeExpr
+        var c1: *mut TypeExpr = 0 as *mut TypeExpr
+        var n: i64 = 0
+        var cur = (*ty).type_args
+        while true {
+            match cur {
+                Some(t) => {
+                    if n == 0 { c0 = (&(*t).head) as *mut TypeExpr }
+                    if n == 1 { c1 = (&(*t).head) as *mut TypeExpr }
+                    n = n + 1
+                    cur = (*t).tail
+                }
+                None => break
+            }
+        }
+        if n != 2 {
+            scg_fail("SCG only supports 2-element tuple types")
+            return
+        }
+        scg_emit_byte(40)
+        scg_emit_type_expr(c0, is_head)
+        scg_emit_byte(44)
+        scg_emit_type_expr(c1, is_head)
+        scg_emit_byte(41)
+        return
+    }
+    if (*ty).kind == TypeExprKind::TypeKnowledge {
+        if is_head {
+            scg_emit_str("Knowledge")
+        } else {
+            scg_emit_str("K[?;?;?]")
+        }
+        return
+    }
+    if (*ty).kind == TypeExprKind::TypeNamed {
+        let nm = scg_path_seg_name_clean(&(*ty).path, 0)
+        if name_eq_lit(nm, "i64") || name_eq_lit(nm, "i32") || name_eq_lit(nm, "f64")
+            || name_eq_lit(nm, "f32") || name_eq_lit(nm, "num") {
+            scg_emit_str("num")
+            return
+        }
+        if name_eq_lit(nm, "Self") {
+            scg_emit_str("Self")
+            return
+        }
+        if name_eq_lit(nm, "Knowledge") || name_eq_lit(nm, "ScKnowledge") {
+            if is_head { scg_emit_str("Knowledge") } else { scg_emit_str("K[?;?;?]") }
+            return
+        }
+        scg_emit_name(nm)
+        return
+    }
+    if (*ty).kind == TypeExprKind::TypeReference || (*ty).kind == TypeExprKind::TypeRefMut {
+        match (*ty).inner {
+            Some(inner) => { scg_emit_type_expr(inner as *mut TypeExpr, is_head); return }
+            None => {}
+        }
+    }
+    scg_fail("unsupported type expression in SCG emission")
+}
+
+// ============================================================
+// Linear `+` / `-` flattening for exact rational scaling
+// ============================================================
+
+var SCG_LIN_SIGN: [i64; 32] = [0; 32]
+var SCG_LIN_NUM: [i64; 32] = [0; 32]
+var SCG_LIN_DEN: [i64; 32] = [0; 32]
+var SCG_LIN_ATOM: [i64; 32] = [0; 32]
+var SCG_LIN_LEN: i64 = 0
+var SCG_LIN_OK: bool = true
+
+fn scg_lin_push(sign: i64, num: i64, den: i64, atom: i64) with Mut, Panic, Div {
+    if SCG_LIN_LEN >= 32 {
+        SCG_LIN_OK = false
+        return
+    }
+    let i = SCG_LIN_LEN
+    SCG_LIN_SIGN[i as usize] = sign
+    SCG_LIN_NUM[i as usize] = num
+    SCG_LIN_DEN[i as usize] = den
+    SCG_LIN_ATOM[i as usize] = atom
+    SCG_LIN_LEN = i + 1
+}
+
+fn scg_flatten_linear(e: *mut Expr, sign: i64, num: i64, den: i64) with Mut, Panic, Div {
+    if !SCG_LIN_OK || e == (0 as *mut Expr) {
+        SCG_LIN_OK = false
+        return
+    }
+    if (*e).kind == ExprKind::ExprUnary && (*e).un_op == UnaryOp::OpNeg {
+        match (*e).left {
+            Some(inner) => { scg_flatten_linear(inner as *mut Expr, 0 - sign, num, den); return }
+            None => { SCG_LIN_OK = false; return }
+        }
+    }
+    if (*e).kind == ExprKind::ExprBinary {
+        var lp: *mut Expr = 0 as *mut Expr
+        var rp: *mut Expr = 0 as *mut Expr
+        match (*e).left { Some(x) => { lp = x as *mut Expr } None => { SCG_LIN_OK = false; return } }
+        match (*e).right { Some(x) => { rp = x as *mut Expr } None => { SCG_LIN_OK = false; return } }
+        if (*e).bin_op == BinaryOp::OpAdd {
+            scg_flatten_linear(lp, sign, num, den)
+            scg_flatten_linear(rp, sign, num, den)
+            return
+        }
+        if (*e).bin_op == BinaryOp::OpSub {
+            scg_flatten_linear(lp, sign, num, den)
+            scg_flatten_linear(rp, 0 - sign, num, den)
+            return
+        }
+        if (*e).bin_op == BinaryOp::OpMul {
+            if scg_const_rat(lp) {
+                let cn = SCG_RN
+                let cd = SCG_RD
+                if scg_rat_mul(num, den, cn, cd) {
+                    scg_flatten_linear(rp, sign, SCG_RN, SCG_RD)
+                    return
+                }
+                SCG_LIN_OK = false
+                return
+            }
+            if scg_const_rat(rp) {
+                let cn = SCG_RN
+                let cd = SCG_RD
+                if scg_rat_mul(num, den, cn, cd) {
+                    scg_flatten_linear(lp, sign, SCG_RN, SCG_RD)
+                    return
+                }
+                SCG_LIN_OK = false
+                return
+            }
+        }
+    }
+    scg_lin_push(sign, num, den, e as i64)
+}
+
+// ============================================================
+// Expression lowering (`SCG` `# G1`)
+// ============================================================
+
+fn scg_knight_identity_emit(args: Option<Box<ExprList> >) with Mut, Panic, Div {
+    let n = scg_expr_list_count(args)
+    if n != 4 {
+        scg_fail("knight() requires 4 arguments with identity:")
+        return
+    }
+    let lbl = scg_expr_list_label_at(args, 3)
+    if !name_eq_lit(lbl, "identity") {
+        scg_fail("knight() 4th argument must be labeled identity:")
+        return
+    }
+    let a4 = scg_expr_list_at(args, 3)
+    if a4 == (0 as *mut Expr) {
+        scg_fail("missing knight() identity expression")
+        return
+    }
+    if (*a4).kind == ExprKind::ExprIdent && name_eq_lit((*a4).name, "quantity") {
+        scg_emit_str("quantity")
+        return
+    }
+    if (*a4).kind == ExprKind::ExprCall {
+        match (*a4).left {
+            Some(c) => {
+                if (*c).kind == ExprKind::ExprIdent && name_eq_lit((*c).name, "occurrence") {
+                    if scg_expr_list_count((*a4).args) == 1 {
+                        let inner = scg_expr_list_at((*a4).args, 0)
+                        if inner != (0 as *mut Expr) && (*inner).kind == ExprKind::ExprCall {
+                            match (*inner).left {
+                                Some(kc) => {
+                                    if (*kc).kind == ExprKind::ExprIdent && name_eq_lit((*kc).name, "author")
+                                        && scg_expr_list_count((*inner).args) == 1 {
+                                        let alit = scg_expr_list_at((*inner).args, 0)
+                                        if alit != (0 as *mut Expr) && (*alit).kind == ExprKind::ExprStringLit {
+                                            let author_nm = ast_string_lit_payload((*alit).name)
+                                            if author_nm.len > 0 {
+                                                let aid = scg_intern_author(author_nm)
+                                                scg_emit_str("author(")
+                                                scg_emit_i64(aid)
+                                                scg_emit_byte(41)
+                                                return
+                                            }
+                                        }
+                                    }
+                                }
+                                None => {}
+                            }
+                        }
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    scg_fail("unsupported knight() identity (expected quantity or occurrence(author(\"label\")))")
+}
+
+fn scg_emit_env_lookup(nm: Name) -> i64 with Mut, Panic, Div {
+    var i = SCG_ENV_COUNT - 1
+    while i >= 0 {
+        if name_eq(SCG_ENV_NAME[i as usize], nm) { return i }
+        i = i - 1
+    }
+    0 - 1
+}
+
+fn scg_inf_add_a(id: i64) with Mut, Panic {
+    var i: i64 = 0
+    while i < SCG_INF_A_N {
+        if SCG_INF_A[i as usize] == id { return }
+        i = i + 1
+    }
+    if SCG_INF_A_N < 32 {
+        SCG_INF_A[SCG_INF_A_N as usize] = id
+        SCG_INF_A_N = SCG_INF_A_N + 1
+    } else {
+        SCG_INF_OK = 0
+    }
+}
+
+fn scg_inf_add_k(id: i64) with Mut, Panic {
+    var i: i64 = 0
+    while i < SCG_INF_K_N {
+        if SCG_INF_K[i as usize] == id { return }
+        i = i + 1
+    }
+    if SCG_INF_K_N < 32 {
+        SCG_INF_K[SCG_INF_K_N as usize] = id
+        SCG_INF_K_N = SCG_INF_K_N + 1
+    } else {
+        SCG_INF_OK = 0
+    }
+}
+
+fn scg_inf_reset() with Mut {
+    SCG_INF_OK = 1
+    SCG_INF_KIND = 0
+    SCG_INF_A_N = 0
+    SCG_INF_K_N = 0
+}
+
+fn scg_inf_env_save(nm: Name) with Mut, Panic {
+    if SCG_ENV_COUNT >= 64 || SCG_SRC_POOL_LEN + SCG_INF_A_N + SCG_INF_K_N > 2048 { return }
+    let idx = SCG_ENV_COUNT
+    SCG_ENV_NAME[idx as usize] = nm
+    SCG_ENV_KIND[idx as usize] = if SCG_INF_OK == 0 { 2 } else { SCG_INF_KIND }
+    SCG_ENV_A_OFF[idx as usize] = SCG_SRC_POOL_LEN
+    SCG_ENV_A_LEN[idx as usize] = SCG_INF_A_N
+    var i: i64 = 0
+    while i < SCG_INF_A_N {
+        SCG_SRC_POOL[SCG_SRC_POOL_LEN as usize] = SCG_INF_A[i as usize]
+        SCG_SRC_POOL_LEN = SCG_SRC_POOL_LEN + 1
+        i = i + 1
+    }
+    SCG_ENV_K_OFF[idx as usize] = SCG_SRC_POOL_LEN
+    SCG_ENV_K_LEN[idx as usize] = SCG_INF_K_N
+    i = 0
+    while i < SCG_INF_K_N {
+        SCG_SRC_POOL[SCG_SRC_POOL_LEN as usize] = SCG_INF_K[i as usize]
+        SCG_SRC_POOL_LEN = SCG_SRC_POOL_LEN + 1
+        i = i + 1
+    }
+    SCG_ENV_COUNT = idx + 1
+}
+
+fn scg_inf_lookup_knight(nm: Name) -> i64 with Mut, Panic, Div {
+    var i: i64 = 0
+    while i < SCG_KN_COUNT {
+        if name_eq(SCG_KN_NAMES[i as usize], nm) { return i + 1 }
+        i = i + 1
+    }
+    0 - 1
+}
+
+// Compute lightweight (A, K) sets of an expression WITHOUT mutating emit counters.
+// Only used to fill implicit call-site type arguments like `auth((w + scr, w + scr))`.
+fn scg_inf_expr(e: *mut Expr) with Mut, Panic, Div {
+    if e == (0 as *mut Expr) { SCG_INF_OK = 0; return }
+    let k = (*e).kind
+    if k == ExprKind::ExprIntLit || k == ExprKind::ExprFloatLit { return }
+    if k == ExprKind::ExprIdent {
+        let idx = scg_emit_env_lookup((*e).name)
+        if idx < 0 || SCG_ENV_KIND[idx as usize] == 2 {
+            SCG_INF_OK = 0
+            return
+        }
+        if SCG_ENV_KIND[idx as usize] == 1 {
+            SCG_INF_KIND = 1
+            var i: i64 = 0
+            let ao = SCG_ENV_A_OFF[idx as usize]
+            let al = SCG_ENV_A_LEN[idx as usize]
+            while i < al { scg_inf_add_a(SCG_SRC_POOL[(ao + i) as usize]); i = i + 1 }
+            i = 0
+            let ko = SCG_ENV_K_OFF[idx as usize]
+            let kl = SCG_ENV_K_LEN[idx as usize]
+            while i < kl { scg_inf_add_k(SCG_SRC_POOL[(ko + i) as usize]); i = i + 1 }
+        }
+        return
+    }
+    if k == ExprKind::ExprTupleLit {
+        scg_inf_expr(scg_expr_list_at((*e).args, 0))
+        return
+    }
+    if k == ExprKind::ExprBinary {
+        if (*e).bin_op == BinaryOp::OpAdd || (*e).bin_op == BinaryOp::OpSub {
+            match (*e).left { Some(l) => scg_inf_expr(l as *mut Expr) None => { SCG_INF_OK = 0 } }
+            match (*e).right { Some(r) => scg_inf_expr(r as *mut Expr) None => { SCG_INF_OK = 0 } }
+            return
+        }
+    }
+    if k == ExprKind::ExprCall {
+        match (*e).left {
+            Some(c) => {
+                if (*c).kind == ExprKind::ExprIdent && name_eq_lit((*c).name, "measure") {
+                    SCG_INF_KIND = 1
+                    scg_inf_add_a(SCG_INF_GAUSS_SEQ)
+                    SCG_INF_GAUSS_SEQ = SCG_INF_GAUSS_SEQ + 1
+                    return
+                }
+                if (*c).kind == ExprKind::ExprIdent && name_eq_lit((*c).name, "knight") {
+                    let a0 = scg_expr_list_at((*e).args, 0)
+                    if a0 != (0 as *mut Expr) && (*a0).kind == ExprKind::ExprStringLit {
+                        let kid = scg_inf_lookup_knight(ast_string_lit_payload((*a0).name))
+                        if kid > 0 {
+                            SCG_INF_KIND = 1
+                            scg_inf_add_k(kid)
+                            return
+                        }
+                    }
+                    SCG_INF_OK = 0
+                    return
+                }
+            }
+            None => {}
+        }
+    }
+    SCG_INF_OK = 0
+}
+
+fn scg_emit_sorted_qset(buf: [i64; 32], n: i64) with Mut, Panic, Div {
+    var arr = buf
+    // Insertion sort ascending
+    var i: i64 = 1
+    while i < n {
+        let key = arr[i as usize]
+        var j = i - 1
+        while j >= 0 && arr[j as usize] > key {
+            arr[(j + 1) as usize] = arr[j as usize]
+            j = j - 1
+        }
+        arr[(j + 1) as usize] = key
+        i = i + 1
+    }
+    scg_emit_byte(123) // '{'
+    i = 0
+    while i < n {
+        if i > 0 { scg_emit_byte(44) }
+        scg_emit_byte(113) // 'q'
+        scg_emit_i64(arr[i as usize])
+        i = i + 1
+    }
+    scg_emit_byte(125) // '}'
+}
+
+fn scg_emit_inferred_targ(arg: *mut Expr) with Mut, Panic, Div {
+    let saved_g = SCG_INF_GAUSS_SEQ
+    scg_inf_reset()
+    scg_inf_expr(arg)
+    SCG_INF_GAUSS_SEQ = saved_g
+    if SCG_INF_OK == 0 {
+        scg_emit_str("K[?;?;?]")
+        return
+    }
+    if SCG_INF_KIND == 0 {
+        scg_emit_str("num")
+        return
+    }
+    scg_emit_str("K[")
+    scg_emit_sorted_qset(SCG_INF_A, SCG_INF_A_N)
+    scg_emit_byte(59)
+    scg_emit_sorted_qset(SCG_INF_K, SCG_INF_K_N)
+    if SCG_INF_K_N == 0 {
+        scg_emit_str(";[]]")
+    } else if SCG_INF_K_N == 1 {
+        scg_emit_str(";[q")
+        scg_emit_i64(SCG_INF_K[0])
+        scg_emit_str(":1]]")
+    } else {
+        scg_emit_str(";?]")
+    }
+}
+
+fn scg_emit_call_expr(e: *mut Expr) with Mut, Panic, Div {
+    var callee: *mut Expr = 0 as *mut Expr
+    match (*e).left {
+        Some(c) => { callee = c as *mut Expr }
+        None => { scg_fail("call missing callee"); return }
+    }
+    // Qualified trait method call: Trait::m::<Disp>(arg)
+    if (*callee).kind == ExprKind::ExprPath && (*callee).path.seg_count == 2 {
+        let tr = scg_path_seg_name_clean(&(*callee).path, 0)
+        let mn = scg_path_seg_name_clean(&(*callee).path, 1)
+        if scg_expr_list_count((*e).args) != 1 {
+            scg_fail("SCG trait method call requires 1 argument")
+            return
+        }
+        scg_emit_name(tr)
+        scg_emit_byte(46)
+        scg_emit_name(mn)
+        scg_emit_byte(91)
+        match (*e).type_args {
+            Some(ta) => { scg_emit_type_expr((&(*ta).head) as *mut TypeExpr, true) }
+            None => { scg_emit_str("num") }
+        }
+        scg_emit_str("](")
+        scg_emit_expr(scg_expr_list_at((*e).args, 0))
+        scg_emit_byte(41)
+        return
+    }
+    if (*callee).kind != ExprKind::ExprIdent {
+        scg_fail("unsupported callee expression in SCG emission")
+        return
+    }
+    let fnm = (*callee).name
+    let argc = scg_expr_list_count((*e).args)
+
+    // Built-in epistemic constructors & boundaries
+    if name_eq_lit(fnm, "knight") {
+        if argc != 4 {
+            scg_fail("knight() requires 4 arguments (name, lo, hi, identity: ...)")
+            return
+        }
+        let a0 = scg_expr_list_at((*e).args, 0)
+        if a0 == (0 as *mut Expr) || (*a0).kind != ExprKind::ExprStringLit {
+            scg_fail("knight() source name must be a string literal")
+            return
+        }
+        let src_nm = ast_string_lit_payload((*a0).name)
+        if src_nm.len == 0 {
+            scg_fail("knight() source name must be non-empty")
+            return
+        }
+        if !scg_const_rat(scg_expr_list_at((*e).args, 1)) {
+            scg_fail("knight() lower bound must be a finite constant literal")
+            return
+        }
+        let lo_m = scg_rat_to_micro(SCG_RN, SCG_RD)
+        if !lo_m.0 {
+            scg_fail("knight() lower bound unrepresentable at micro-unit scale")
+            return
+        }
+        if !scg_const_rat(scg_expr_list_at((*e).args, 2)) {
+            scg_fail("knight() upper bound must be a finite constant literal")
+            return
+        }
+        let hi_m = scg_rat_to_micro(SCG_RN, SCG_RD)
+        if !hi_m.0 {
+            scg_fail("knight() upper bound unrepresentable at micro-unit scale")
+            return
+        }
+        let kid = scg_intern_knight(src_nm)
+        scg_emit_str("knight(")
+        scg_emit_i64(kid)
+        scg_emit_byte(44)
+        scg_emit_i64(lo_m.1)
+        scg_emit_byte(44)
+        scg_emit_i64(hi_m.1)
+        scg_emit_byte(44)
+        scg_knight_identity_emit((*e).args)
+        scg_emit_byte(41)
+        return
+    }
+    if name_eq_lit(fnm, "measure") {
+        if argc != 2 {
+            scg_fail("measure() requires 2 arguments (center, sd)")
+            return
+        }
+        if !scg_const_rat(scg_expr_list_at((*e).args, 1)) {
+            scg_fail("measure() sd must be a finite constant literal")
+            return
+        }
+        let sd_m = scg_rat_to_micro(SCG_RN, SCG_RD)
+        if !sd_m.0 || sd_m.1 <= 0 {
+            scg_fail("measure() sd must be strictly positive and representable in micro-units")
+            return
+        }
+        let gid = SCG_GAUSS_SEQ
+        SCG_GAUSS_SEQ = gid + 1
+        scg_emit_str("gauss(")
+        scg_emit_i64(gid)
+        scg_emit_byte(44)
+        scg_emit_i64(sd_m.1)
+        scg_emit_byte(41)
+        return
+    }
+    if name_eq_lit(fnm, "require") || name_eq_lit(fnm, "require_exact")
+        || name_eq_lit(fnm, "opaque") || name_eq_lit(fnm, "fst") || name_eq_lit(fnm, "snd") {
+        if argc != 1 {
+            scg_fail("unary epistemic primitive requires 1 argument")
+            return
+        }
+        if name_eq_lit(fnm, "require_exact") { scg_emit_str("requireExact(") }
+        else { scg_emit_name(fnm); scg_emit_byte(40) }
+        scg_emit_expr(scg_expr_list_at((*e).args, 0))
+        scg_emit_byte(41)
+        return
+    }
+    if name_eq_lit(fnm, "drop") {
+        if argc != 2 { scg_fail("drop() requires 2 arguments (expr, reason)"); return }
+        let r = scg_expr_list_at((*e).args, 1)
+        if r == (0 as *mut Expr) || (*r).kind != ExprKind::ExprStringLit {
+            scg_fail("drop() reason must be a string literal")
+            return
+        }
+        scg_emit_str("drop(")
+        scg_emit_expr(scg_expr_list_at((*e).args, 0))
+        scg_emit_str(",\"")
+        scg_emit_name(ast_string_lit_payload((*r).name))
+        scg_emit_str("\")")
+        return
+    }
+    if name_eq_lit(fnm, "trunc") || name_eq_lit(fnm, "trunc_declared") {
+        if argc != 1 { scg_fail("trunc() requires 1 argument"); return }
+        scg_emit_str("trunc(")
+        scg_emit_expr(scg_expr_list_at((*e).args, 0))
+        if name_eq_lit(fnm, "trunc_declared") { scg_emit_str(",declared") }
+        scg_emit_byte(41)
+        return
+    }
+    if name_eq_lit(fnm, "independent_add") || name_eq_lit(fnm, "runtime_mix") {
+        if argc != 2 { scg_fail("binary boundary check requires 2 arguments"); return }
+        if name_eq_lit(fnm, "independent_add") { scg_emit_str("independentAdd(") }
+        else { scg_emit_str("runtimeMix(") }
+        scg_emit_expr(scg_expr_list_at((*e).args, 0))
+        scg_emit_byte(44)
+        scg_emit_expr(scg_expr_list_at((*e).args, 1))
+        scg_emit_byte(41)
+        return
+    }
+    if name_eq_lit(fnm, "mul_ep") {
+        if argc != 2 { scg_fail("mul_ep() requires 2 arguments"); return }
+        let mid = SCG_MUL_SEQ
+        SCG_MUL_SEQ = mid + 1
+        scg_emit_str("mul(")
+        scg_emit_i64(mid)
+        scg_emit_byte(44)
+        scg_emit_expr(scg_expr_list_at((*e).args, 0))
+        scg_emit_byte(44)
+        scg_emit_expr(scg_expr_list_at((*e).args, 1))
+        scg_emit_byte(41)
+        return
+    }
+
+    // User-defined function lookup (boundary, extern/recursive, or generic fn)
+    let fidx = scg_fn_lookup(fnm)
+    if fidx < 0 {
+        scg_fail("unknown function call in SCG emission")
+        return
+    }
+    let fk = SCG_FN_KIND[fidx as usize]
+    if fk == 1 {
+        if argc != 1 { scg_fail("require boundary expects 1 argument"); return }
+        scg_emit_str("require(")
+        scg_emit_expr(scg_expr_list_at((*e).args, 0))
+        scg_emit_byte(41)
+        return
+    }
+    if fk == 2 {
+        if argc != 1 { scg_fail("requireExact boundary expects 1 argument"); return }
+        scg_emit_str("requireExact(")
+        scg_emit_expr(scg_expr_list_at((*e).args, 0))
+        scg_emit_byte(41)
+        return
+    }
+    if fk == 3 || fk == 4 {
+        if argc != 1 { scg_fail("opaque call lowering expects 1 argument"); return }
+        scg_emit_str("opaque(")
+        scg_emit_expr(scg_expr_list_at((*e).args, 0))
+        scg_emit_byte(41)
+        return
+    }
+    if argc != 1 {
+        scg_fail("SCG user function calls require 1 argument (use a pair for 2)")
+        return
+    }
+    let site = SCG_SITE_SEQ
+    SCG_SITE_SEQ = site + 1
+    scg_emit_name(fnm)
+    scg_emit_byte(64)
+    scg_emit_i64(site)
+    scg_emit_byte(91)
+    match (*e).type_args {
+        Some(ta) => {
+            var cur = Some(ta)
+            var first = true
+            while true {
+                match cur {
+                    Some(t) => {
+                        if !first { scg_emit_byte(44) }
+                        scg_emit_type_expr((&(*t).head) as *mut TypeExpr, false)
+                        first = false
+                        cur = (*t).tail
+                    }
+                    None => break
+                }
+            }
+        }
+        None => {
+            scg_emit_inferred_targ(scg_expr_list_at((*e).args, 0))
+        }
+    }
+    scg_emit_str("](")
+    scg_emit_expr(scg_expr_list_at((*e).args, 0))
+    scg_emit_byte(41)
+}
+
+fn scg_emit_scaled_atom(coeff: i64, atom: *mut Expr) with Mut, Panic, Div {
+    if coeff == 1 {
+        scg_emit_expr(atom)
+        return
+    }
+    scg_emit_str("scale(")
+    scg_emit_i64(coeff)
+    scg_emit_byte(44)
+    scg_emit_expr(atom)
+    scg_emit_byte(41)
+}
+
+fn scg_emit_linear_chain(e: *mut Expr) -> bool with Mut, Panic, Div {
+    SCG_LIN_LEN = 0
+    SCG_LIN_OK = true
+    scg_flatten_linear(e, 1, 1, 1)
+    if !SCG_LIN_OK || SCG_LIN_LEN == 0 {
+        return false
+    }
+    var has_frac = false
+    var i: i64 = 0
+    while i < SCG_LIN_LEN {
+        if SCG_LIN_DEN[i as usize] != 1 { has_frac = true }
+        i = i + 1
+    }
+    if !has_frac {
+        // Pure integer coefficients: emit standard `+`/`-` with `scale(k, e)`
+        i = 0
+        var open: i64 = 0
+        while open + 1 < SCG_LIN_LEN {
+            scg_emit_byte(40)
+            open = open + 1
+        }
+        while i < SCG_LIN_LEN {
+            let sgn = SCG_LIN_SIGN[i as usize]
+            let num = SCG_LIN_NUM[i as usize]
+            let atom = SCG_LIN_ATOM[i as usize] as *mut Expr
+            if i == 0 {
+                scg_emit_scaled_atom(sgn * num, atom)
+            } else {
+                if sgn < 0 {
+                    scg_emit_str(" - ")
+                    scg_emit_scaled_atom(num, atom)
+                } else {
+                    scg_emit_str(" + ")
+                    scg_emit_scaled_atom(num, atom)
+                }
+                scg_emit_byte(41)
+            }
+            i = i + 1
+        }
+        return true
+    }
+    // Fractional decimal rationals present: clear common denominator via exact LCM.
+    // Multiplying every term by positive integer L preserves exact zero-sum release.
+    var lcm_den: i64 = 1
+    i = 0
+    while i < SCG_LIN_LEN {
+        lcm_den = scg_lcm(lcm_den, SCG_LIN_DEN[i as usize])
+        if lcm_den <= 0 {
+            scg_fail("rational LCM overflow in linear combination")
+            return true
+        }
+        i = i + 1
+    }
+    var open2: i64 = 0
+    while open2 + 1 < SCG_LIN_LEN {
+        scg_emit_byte(40)
+        open2 = open2 + 1
+    }
+    i = 0
+    while i < SCG_LIN_LEN {
+        let sgn = SCG_LIN_SIGN[i as usize]
+        let num = SCG_LIN_NUM[i as usize]
+        let den = SCG_LIN_DEN[i as usize]
+        let mul = lcm_den / den
+        if !scg_mul_safe(num, mul) {
+            scg_fail("scaled coefficient overflow in linear combination")
+            return true
+        }
+        let coeff = sgn * num * mul
+        if i > 0 { scg_emit_str(" + ") }
+        scg_emit_scaled_atom(coeff, SCG_LIN_ATOM[i as usize] as *mut Expr)
+        if i > 0 { scg_emit_byte(41) }
+        i = i + 1
+    }
+    true
+}
+
+fn scg_emit_stmt_list(stmts: Option<Box<StmtList> >) with Mut, Panic, Div {
+    match stmts {
+        None => { scg_emit_byte(48) }
+        Some(node) => {
+            let st = &(*node).head
+            let rest = (*node).tail
+            if (*st).kind == StmtKind::StmtLet {
+                match (*st).expr {
+                    Some(init) => {
+                        let ip = init as *mut Expr
+                        let g_before = SCG_GAUSS_SEQ
+                        scg_emit_str("let ")
+                        scg_emit_name((*st).name)
+                        scg_emit_str(" = ")
+                        scg_emit_expr(ip)
+                        scg_emit_str(" in ")
+                        SCG_INF_GAUSS_SEQ = g_before
+                        scg_inf_reset()
+                        scg_inf_expr(ip)
+                        scg_inf_env_save((*st).name)
+                        scg_emit_stmt_list(rest)
+                        return
+                    }
+                    None => { scg_fail("let statement missing initializer"); return }
+                }
+            }
+            if (*st).kind == StmtKind::StmtExpr {
+                match (*st).expr {
+                    Some(se) => {
+                        let is_last = match rest { None => true Some(_) => false }
+                        if !is_last && (*se).kind == ExprKind::ExprCall {
+                            match (*se).left {
+                                Some(c) => {
+                                    if (*c).kind == ExprKind::ExprIdent && scg_is_print_builtin((*c).name) {
+                                        let argc = scg_expr_list_count((*se).args)
+                                        if argc == 1 {
+                                            let a0 = scg_expr_list_at((*se).args, 0)
+                                            if a0 != (0 as *mut Expr) && (*a0).kind == ExprKind::ExprStringLit {
+                                                // Pure string print statement: skip without erasing checks.
+                                                scg_emit_stmt_list(rest)
+                                                return
+                                            }
+                                            // Non-string print arg (e.g. println(req(x))): keep checked via let!
+                                            let io_id = SCG_IO_SEQ
+                                            SCG_IO_SEQ = io_id + 1
+                                            scg_emit_str("let _sio_io")
+                                            scg_emit_i64(io_id)
+                                            scg_emit_str(" = ")
+                                            scg_emit_expr(a0)
+                                            scg_emit_str(" in ")
+                                            scg_emit_stmt_list(rest)
+                                            return
+                                        }
+                                        scg_emit_stmt_list(rest)
+                                        return
+                                    }
+                                }
+                                None => {}
+                            }
+                        }
+                        if is_last {
+                            scg_emit_expr(se as *mut Expr)
+                            return
+                        }
+                        let io_id = SCG_IO_SEQ
+                        SCG_IO_SEQ = io_id + 1
+                        scg_emit_str("let _sio_seq")
+                        scg_emit_i64(io_id)
+                        scg_emit_str(" = ")
+                        scg_emit_expr(se as *mut Expr)
+                        scg_emit_str(" in ")
+                        scg_emit_stmt_list(rest)
+                        return
+                    }
+                    None => { scg_emit_stmt_list(rest); return }
+                }
+            }
+            scg_fail("unsupported statement in SCG emission (var/assign forbidden)")
+        }
+    }
+}
+
+fn scg_emit_expr(e: *mut Expr) with Mut, Panic, Div {
+    if SCG_ERR != 0 { return }
+    if e == (0 as *mut Expr) {
+        scg_fail("null expression in SCG emission")
+        return
+    }
+    let k = (*e).kind
+    if k == ExprKind::ExprIntLit {
+        scg_emit_i64((*e).int_val)
+        return
+    }
+    if k == ExprKind::ExprIdent {
+        if SCG_RENAME_ACTIVE != 0 && name_eq((*e).name, SCG_RENAME_FROM) {
+            scg_emit_byte(120) // 'x'
+        } else {
+            scg_emit_name((*e).name)
+        }
+        return
+    }
+    if k == ExprKind::ExprUnary && (*e).un_op == UnaryOp::OpNeg {
+        match (*e).left {
+            Some(inner) => {
+                if (*inner).kind == ExprKind::ExprIntLit {
+                    scg_emit_i64(0 - (*inner).int_val)
+                    return
+                }
+                scg_emit_str("scale(-1,")
+                scg_emit_expr(inner as *mut Expr)
+                scg_emit_byte(41)
+                return
+            }
+            None => { scg_fail("unary neg missing operand"); return }
+        }
+    }
+    if k == ExprKind::ExprTupleLit {
+        if scg_expr_list_count((*e).args) != 2 {
+            scg_fail("SCG only supports 2-element tuple literals")
+            return
+        }
+        scg_emit_byte(40)
+        scg_emit_expr(scg_expr_list_at((*e).args, 0))
+        scg_emit_byte(44)
+        scg_emit_expr(scg_expr_list_at((*e).args, 1))
+        scg_emit_byte(41)
+        return
+    }
+    if k == ExprKind::ExprFieldAccess {
+        match (*e).left {
+            Some(base) => {
+                if name_eq_lit((*e).name, "0") {
+                    scg_emit_str("fst(")
+                    scg_emit_expr(base as *mut Expr)
+                    scg_emit_byte(41)
+                    return
+                }
+                if name_eq_lit((*e).name, "1") {
+                    scg_emit_str("snd(")
+                    scg_emit_expr(base as *mut Expr)
+                    scg_emit_byte(41)
+                    return
+                }
+                scg_fail("unsupported field projection in SCG emission (expected .0 or .1)")
+                return
+            }
+            None => { scg_fail("field access missing base"); return }
+        }
+    }
+    if k == ExprKind::ExprBinary {
+        if (*e).bin_op == BinaryOp::OpAdd || (*e).bin_op == BinaryOp::OpSub {
+            if scg_emit_linear_chain(e) { return }
+            scg_fail("failed to flatten linear combination for SCG emission")
+            return
+        }
+        if (*e).bin_op == BinaryOp::OpMul {
+            var lp: *mut Expr = 0 as *mut Expr
+            var rp: *mut Expr = 0 as *mut Expr
+            match (*e).left { Some(x) => { lp = x as *mut Expr } None => { scg_fail("mul missing lhs"); return } }
+            match (*e).right { Some(x) => { rp = x as *mut Expr } None => { scg_fail("mul missing rhs"); return } }
+            if scg_const_rat(lp) {
+                if SCG_RD != 1 {
+                    scg_fail("non-integer rational scale outside linear combination")
+                    return
+                }
+                scg_emit_str("scale(")
+                scg_emit_i64(SCG_RN)
+                scg_emit_byte(44)
+                scg_emit_expr(rp)
+                scg_emit_byte(41)
+                return
+            }
+            if scg_const_rat(rp) {
+                if SCG_RD != 1 {
+                    scg_fail("non-integer rational scale outside linear combination")
+                    return
+                }
+                scg_emit_str("scale(")
+                scg_emit_i64(SCG_RN)
+                scg_emit_byte(44)
+                scg_emit_expr(lp)
+                scg_emit_byte(41)
+                return
+            }
+            let mid = SCG_MUL_SEQ
+            SCG_MUL_SEQ = mid + 1
+            scg_emit_str("mul(")
+            scg_emit_i64(mid)
+            scg_emit_byte(44)
+            scg_emit_expr(lp)
+            scg_emit_byte(44)
+            scg_emit_expr(rp)
+            scg_emit_byte(41)
+            return
+        }
+        scg_fail("unsupported binary operator in SCG emission")
+        return
+    }
+    if k == ExprKind::ExprCall {
+        scg_emit_call_expr(e)
+        return
+    }
+    if k == ExprKind::ExprBlock {
+        match (*e).block {
+            Some(blk) => { scg_emit_stmt_list((*blk).stmts); return }
+            None => { scg_fail("empty block in SCG emission"); return }
+        }
+    }
+    if k == ExprKind::ExprReturn {
+        match (*e).left {
+            Some(val) => { scg_emit_expr(val as *mut Expr); return }
+            None => { scg_emit_byte(48); return }
+        }
+    }
+    scg_fail("unsupported expression construct in SCG emission")
+}
+
+// ============================================================
+// Item emission (`bound`, `impl`, `fn`, `run`)
+// ============================================================
+
+fn scg_emit_trait_item(td: *mut TraitItemDef) with Mut, Panic, Div {
+    if name_eq_lit((*td).name, "Precise") { return }
+    scg_emit_str("bound ")
+    scg_emit_name((*td).name)
+    scg_emit_str(" { ")
+    var cur = (*td).methods
+    var first = true
+    while true {
+        match cur {
+            Some(node) => {
+                let it = &(*node).head
+                let fd = item_fn_def_ptr(it)
+                if fd != (0 as *mut FnDef) {
+                    if !first { scg_emit_str("; ") }
+                    scg_emit_name((*fd).name)
+                    scg_emit_str(" : ")
+                    match (*fd).params {
+                        Some(pl) => scg_emit_type_expr((&(*pl).head.ty) as *mut TypeExpr, false)
+                        None => scg_emit_str("num")
+                    }
+                    scg_emit_str(" -> ")
+                    match (*fd).return_type {
+                        Some(rt) => {
+                            if (*rt).kind == TypeExprKind::TypeKnowledge {
+                                scg_emit_str("tracked")
+                                match (*rt).knowledge_info {
+                                    Some(ki) => {
+                                        match (*ki).epsilon {
+                                            Some(eb) => {
+                                                if ((*eb).op == CompareOp::CmpEq || (*eb).op == CompareOp::CmpLe) && (*eb).value == 0.0 {
+                                                    scg_emit_str("; contract Exact")
+                                                } else {
+                                                    scg_emit_str("; contract NoK")
+                                                }
+                                            }
+                                            None => {}
+                                        }
+                                    }
+                                    None => {}
+                                }
+                            } else if (*rt).kind == TypeExprKind::TypeNamed {
+                                let rnm = scg_path_seg_name_clean(&(*rt).path, 0)
+                                if name_eq_lit(rnm, "TrackedPreservesNoK") {
+                                    scg_emit_str("tracked; contract PreservesNoK")
+                                } else if name_eq_lit(rnm, "TrackedNoK") {
+                                    scg_emit_str("tracked; contract NoK")
+                                } else if name_eq_lit(rnm, "TrackedExact") {
+                                    scg_emit_str("tracked; contract Exact")
+                                } else if name_eq_lit(rnm, "Tracked") {
+                                    scg_emit_str("tracked")
+                                } else {
+                                    scg_emit_type_expr(rt as *mut TypeExpr, false)
+                                }
+                            } else {
+                                scg_emit_type_expr(rt as *mut TypeExpr, false)
+                            }
+                        }
+                        None => scg_emit_str("num")
+                    }
+                    first = false
+                }
+                cur = (*node).tail
+            }
+            None => break
+        }
+    }
+    scg_emit_str(" }\n")
+}
+
+fn scg_emit_impl_item(im: *mut ImplDef) with Mut, Panic, Div {
+    if (*im).trait_name.len == 0 { return }
+    scg_emit_str("impl ")
+    scg_emit_name((*im).trait_name)
+    scg_emit_str(" for ")
+    scg_emit_type_expr((&(*im).target_type) as *mut TypeExpr, true)
+    scg_emit_str(" { ")
+    var cur = (*im).methods
+    var first = true
+    while true {
+        match cur {
+            Some(node) => {
+                let it = &(*node).head
+                let fd = item_fn_def_ptr(it)
+                if fd != (0 as *mut FnDef) {
+                    if !first { scg_emit_str("; ") }
+                    scg_emit_name((*fd).name)
+                    scg_emit_str(" = ")
+                    SCG_RENAME_ACTIVE = 0
+                    match (*fd).params {
+                        Some(pl) => {
+                            SCG_RENAME_FROM = (*pl).head.name
+                            SCG_RENAME_ACTIVE = 1
+                        }
+                        None => {}
+                    }
+                    scg_emit_stmt_list((*fd).body.stmts)
+                    SCG_RENAME_ACTIVE = 0
+                    first = false
+                }
+                cur = (*node).tail
+            }
+            None => break
+        }
+    }
+    scg_emit_str(" }\n")
+}
+
+fn scg_emit_fn_item(fd: *mut FnDef) with Mut, Panic, Div {
+    let fidx = scg_fn_lookup((*fd).name)
+    if fidx >= 0 && SCG_FN_KIND[fidx as usize] != 0 { return }
+    if name_eq_lit((*fd).name, "main") || name_eq_lit((*fd).name, "sc_entry") { return }
+    if scg_param_count((*fd).params) != 1 {
+        scg_fail("SCG user function must have exactly 1 parameter")
+        return
+    }
+    scg_emit_str("fn ")
+    scg_emit_name((*fd).name)
+    scg_emit_byte(60)
+    match (*fd).type_params {
+        Some(tpl) => {
+            var cur = Some(tpl)
+            var first = true
+            while true {
+                match cur {
+                    Some(tp) => {
+                        if !first { scg_emit_byte(44) }
+                        scg_emit_name((*tp).head.name)
+                        match (*tp).head.bounds {
+                            Some(bl) => {
+                                scg_emit_byte(58)
+                                var bc = Some(bl)
+                                var bfirst = true
+                                while true {
+                                    match bc {
+                                        Some(b) => {
+                                            if !bfirst { scg_emit_str(" + ") }
+                                            scg_emit_type_expr((&(*b).head) as *mut TypeExpr, false)
+                                            bfirst = false
+                                            bc = (*b).tail
+                                        }
+                                        None => break
+                                    }
+                                }
+                            }
+                            None => {}
+                        }
+                        first = false
+                        cur = (*tp).tail
+                    }
+                    None => break
+                }
+            }
+        }
+        None => {
+            scg_emit_str("_U")
+        }
+    }
+    scg_emit_str(">(")
+    match (*fd).params {
+        Some(pl) => {
+            scg_emit_name((*pl).head.name)
+            scg_emit_byte(58)
+            scg_emit_type_expr((&(*pl).head.ty) as *mut TypeExpr, false)
+        }
+        None => {}
+    }
+    scg_emit_str(") = ")
+    scg_emit_stmt_list((*fd).body.stmts)
+    scg_emit_byte(10)
+}
+
+// Public entry point called from self-hosted/compiler/main.sio.
+// Returns 0 on success (file written), 1 on fail-closed lowering refusal or write error.
+pub fn scg_emit_file(items: Option<Box<ItemList> >, source_path: string, out_path: string) -> i64 with IO, Mut, Panic, Div {
+    scg_reset_state()
+    scg_collect_items(items)
+    if SCG_CUR_MAIN == (0 as *mut FnDef) {
+        print("error: --emit-scg: ")
+        print(source_path)
+        print(" has no main() or sc_entry() function\n")
+        return 1
+    }
+    scg_emit_str("# G1\n")
+    var cur = items
+    while true {
+        match cur {
+            Some(node) => {
+                let it = &(*node).head
+                if (*it).kind == ItemKind::ItemTrait {
+                    let td = item_trait_def_ptr(it)
+                    if td != (0 as *mut TraitItemDef) { scg_emit_trait_item(td) }
+                } else if (*it).kind == ItemKind::ItemImpl {
+                    let im = item_impl_def_ptr(it)
+                    if im != (0 as *mut ImplDef) { scg_emit_impl_item(im) }
+                } else if (*it).kind == ItemKind::ItemFn {
+                    let fd = item_fn_def_ptr(it)
+                    if fd != (0 as *mut FnDef) { scg_emit_fn_item(fd) }
+                }
+                if SCG_ERR != 0 { break }
+                cur = (*node).tail
+            }
+            None => break
+        }
+    }
+    if SCG_ERR == 0 {
+        scg_emit_str("run ")
+        scg_emit_stmt_list((*SCG_CUR_MAIN).body.stmts)
+        scg_emit_byte(10)
+    }
+    if SCG_ERR != 0 {
+        print("error: --emit-scg: ")
+        print(SCG_ERR_MSG)
+        print(" (")
+        print(source_path)
+        print(")\n")
+        return 1
+    }
+    let wr = write_file(out_path, SCG_BUF, SCG_LEN)
+    if wr < 0 {
+        print("error: --emit-scg: failed to write ")
+        print(out_path)
+        print("\n")
+        return 1
+    }
+    print("--emit-scg: wrote ")
+    print(out_path)
+    print(" bytes=")
+    print_int(SCG_LEN)
+    print("\n")
+    0
+}

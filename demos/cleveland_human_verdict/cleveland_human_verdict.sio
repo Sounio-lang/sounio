@@ -1,0 +1,659 @@
+// demos/cleveland_human_verdict/cleveland_human_verdict.sio
+//
+// Pre-registered real public human clinical cohort verdict:
+//   Cleveland Clinic Foundation Coronary Artery Disease (N = 303 patients,
+//   Detrano et al., Am. J. Cardiol. 1989; 64:304-310).
+//   Pre-registration: demos/cleveland_human_verdict/PREREGISTRATION_2026-12-30.md
+//   Frozen SHA-256:   162caf143a68272b951ff02ec401bced5051a02789a5ec6709e21b08c1b653d7
+//
+// Integrates:
+//   - Direct parsing of datasets/san_real_patient/processed.cleveland.data
+//   - Locked chronological split: Study 101 (rows 1..151) -> Study 202 (rows 152..303)
+//   - Separated 4-channel SoundEnclosure (val, err, u, K) vs naive mode imputation
+//   - #4091 runtime study identities & V4 atomic 19-digit .evd evidence records
+//     (try_record_study, replay_study, resolve_study, study_id, try_study)
+//   - Live emission of 45-integer Layer-3 Sporos .cert packets for decided and
+//     censored held-out representatives.
+//
+// Run inside a scratch working directory (writes .evd and .cert files to cwd).
+
+use epistemic::sound_enclosure::*
+
+const N_FEAT: i64 = 13
+const N_PAR: i64 = 14
+const MAX_ROWS: i64 = 320
+const LAMBDA: f64 = 10.0
+const EPS_F64: f64 = 2.220446049250313e-16
+const SIGMA_TRESTBPS: f64 = 2.0
+const SIGMA_CHOL: f64 = 6.0
+const SIGMA_THALACH: f64 = 2.0
+const SIGMA_OLDPEAK: f64 = 0.10
+const Z_95: f64 = 1.96
+const BETA_OFFSET: i64 = 100000000
+const SCORE_OFFSET: i64 = 1000000000000
+
+fn abs_f64(x: f64) -> f64 {
+    if x < 0.0 { return 0.0 - x }
+    return x
+}
+
+fn floor_f64_i64(x: f64) -> i64 with Mut, Panic {
+    var n = x as i64
+    if (n as f64) > x { n = n - 1 }
+    return n
+}
+
+fn ceil_f64_i64(x: f64) -> i64 with Mut, Panic {
+    var n = x as i64
+    if (n as f64) < x { n = n + 1 }
+    return n
+}
+
+fn round_f64_i64(x: f64) -> i64 with Mut, Panic {
+    if x >= 0.0 { return floor_f64_i64(x + 0.5) }
+    return 0 - floor_f64_i64((0.0 - x) + 0.5)
+}
+
+fn print_fixed15(x: f64) with IO, Mut, Div, Panic {
+    var ax = x
+    if ax < 0.0 {
+        print("-")
+        ax = 0.0 - ax
+    }
+    let scale_i: i64 = 1000000000000000
+    let scale_f: f64 = 1000000000000000.0
+    let int_part = floor_f64_i64(ax)
+    let rem = ax - (int_part as f64)
+    var frac = floor_f64_i64(rem * scale_f + 0.5)
+    var whole = int_part
+    if frac >= scale_i {
+        frac = frac - scale_i
+        whole = whole + 1
+    }
+    print_int(whole)
+    print(".")
+    var div: i64 = 100000000000000
+    while div > 0 {
+        let d = (frac / div) % 10
+        print_int(d)
+        div = div / 10
+    }
+}
+
+fn buf_push_byte(buf: &![i8; 2048], pos: i64, b: i64) -> i64 with Mut, Panic {
+    (*buf)[pos as usize] = b as i8
+    return pos + 1
+}
+
+fn buf_push_i64(buf: &![i8; 2048], pos_in: i64, val: i64) -> i64 with Mut, Div, Panic {
+    var pos = pos_in
+    var v = val
+    if v == 0 {
+        return buf_push_byte(buf, pos, 48)
+    }
+    if v < 0 {
+        pos = buf_push_byte(buf, pos, 45)
+        v = 0 - v
+    }
+    var digits: [i64; 24] = [0; 24]
+    var nd: i64 = 0
+    while v > 0 {
+        digits[nd as usize] = v % 10
+        v = v / 10
+        nd = nd + 1
+    }
+    var i = nd - 1
+    while i >= 0 {
+        pos = buf_push_byte(buf, pos, 48 + digits[i as usize])
+        i = i - 1
+    }
+    return pos
+}
+
+fn buf_print_line(buf: &[i8; 2048], len: i64) with IO, Mut, Panic {
+    var i: i64 = 0
+    while i < len {
+        print_char((*buf)[i as usize] as i64)
+        i = i + 1
+    }
+}
+
+// Parse a decimal float token from raw[start..end].
+fn parse_f64_slice(raw: string, start: i64, end_pos: i64) -> f64 with Mut, Panic {
+    var p = start
+    var neg = false
+    if p < end_pos && str_char_at(raw, p) == 45 {
+        neg = true
+        p = p + 1
+    }
+    var whole: f64 = 0.0
+    var frac: f64 = 0.0
+    var scale: f64 = 1.0
+    var seen_dot = false
+    while p < end_pos {
+        let c = str_char_at(raw, p)
+        if c == 46 {
+            seen_dot = true
+        } else if c >= 48 && c <= 57 {
+            let d = (c - 48) as f64
+            if !seen_dot {
+                whole = whole * 10.0 + d
+            } else {
+                scale = scale * 10.0
+                frac = frac + d / scale
+            }
+        }
+        p = p + 1
+    }
+    let val = whole + frac
+    if neg { return 0.0 - val }
+    return val
+}
+
+// V4 runtime-study handlers (#4091)
+fn v4_ok_val(id: i64, w: FiniteEvidence<FValidation, RuntimeStudy>) -> i64 with Epistemic {
+    let p = freeze_payload(w)
+    if study_id(w) != id || study_id(p) != id { return 0 - 99 }
+    return payload_i64(p)
+}
+
+fn v4_fail_val(id: i64, e: EvidenceFailure<FValidation, RuntimeStudy>) -> i64 with Epistemic {
+    let _id = id
+    return 0 - failure_code(e)
+}
+
+fn v4_ok_gap(id: i64, w: FiniteEvidence<FFairnessGap, RuntimeStudy>) -> i64 with Epistemic {
+    let p = freeze_payload(w)
+    if study_id(w) != id || study_id(p) != id { return 0 - 99 }
+    return payload_i64(p)
+}
+
+fn v4_fail_gap(id: i64, e: EvidenceFailure<FFairnessGap, RuntimeStudy>) -> i64 with Epistemic {
+    let _id = id
+    return 0 - failure_code(e)
+}
+
+fn build_cert_buf(
+    beta: &[f64; 14],
+    xe: &[f64; 13],
+    a95: f64,
+    ep_k: f64,
+    buf: &![i8; 2048]
+) -> i64 with Mut, Div, Panic {
+    var pos: i64 = 0
+    let b0_lo = floor_f64_i64((*beta)[0] * 1000000.0) + BETA_OFFSET
+    let b0_hi = ceil_f64_i64((*beta)[0] * 1000000.0) + BETA_OFFSET
+    var sum_lo = (b0_lo - BETA_OFFSET) * 1000 + SCORE_OFFSET
+    var sum_hi = (b0_hi - BETA_OFFSET) * 1000 + SCORE_OFFSET
+    pos = buf_push_i64(buf, pos, b0_lo)
+    pos = buf_push_byte(buf, pos, 32)
+    pos = buf_push_i64(buf, pos, b0_hi)
+    var j: i64 = 0
+    while j < N_FEAT {
+        let bj_lo = floor_f64_i64((*beta)[(j + 1) as usize] * 1000000.0)
+        let bj_hi = ceil_f64_i64((*beta)[(j + 1) as usize] * 1000000.0)
+        let xj_m = round_f64_i64((*xe)[j as usize] * 1000.0)
+        sum_lo = sum_lo + bj_lo * xj_m
+        sum_hi = sum_hi + bj_hi * xj_m
+        pos = buf_push_byte(buf, pos, 32)
+        pos = buf_push_i64(buf, pos, bj_lo + BETA_OFFSET)
+        pos = buf_push_byte(buf, pos, 32)
+        pos = buf_push_i64(buf, pos, bj_hi + BETA_OFFSET)
+        pos = buf_push_byte(buf, pos, 32)
+        pos = buf_push_i64(buf, pos, xj_m)
+        j = j + 1
+    }
+    let a95_n = ceil_f64_i64(a95 * 1000000000.0)
+    let ep_k_n = ceil_f64_i64(ep_k * 1000000000.0)
+    pos = buf_push_byte(buf, pos, 32)
+    pos = buf_push_i64(buf, pos, sum_lo)
+    pos = buf_push_byte(buf, pos, 32)
+    pos = buf_push_i64(buf, pos, sum_hi)
+    pos = buf_push_byte(buf, pos, 32)
+    pos = buf_push_i64(buf, pos, a95_n)
+    pos = buf_push_byte(buf, pos, 32)
+    pos = buf_push_i64(buf, pos, ep_k_n)
+    pos = buf_push_byte(buf, pos, 10)
+    return pos
+}
+
+fn main() -> i64 with IO, Epistemic, Mut, Div, Panic {
+    let raw = read_file("datasets/san_real_patient/processed.cleveland.data")
+    let rlen = str_len(raw)
+    assert(rlen > 10000)
+
+    var data_x: [f64; 4160] = [0.0; 4160]   // 320 * 13
+    var ca_miss: [i64; 320] = [0; 320]
+    var thal_miss: [i64; 320] = [0; 320]
+    var y_arr: [i64; 320] = [0; 320]
+    var nrows: i64 = 0
+
+    var pos: i64 = 0
+    while pos < rlen {
+        var eol = pos
+        while eol < rlen && str_char_at(raw, eol) != 10 {
+            eol = eol + 1
+        }
+        var line_end = eol
+        if line_end > pos && str_char_at(raw, line_end - 1) == 13 {
+            line_end = line_end - 1
+        }
+        if line_end > pos {
+            var tok_start = pos
+            var col: i64 = 0
+            while tok_start <= line_end && col < 14 {
+                var tok_end = tok_start
+                while tok_end < line_end && str_char_at(raw, tok_end) != 44 {
+                    tok_end = tok_end + 1
+                }
+                if col < N_FEAT {
+                    if tok_end == tok_start + 1 && str_char_at(raw, tok_start) == 63 {
+                        if col == 11 { ca_miss[nrows as usize] = 1 }
+                        else if col == 12 { thal_miss[nrows as usize] = 1 }
+                        else { assert(false) }
+                        data_x[(nrows * N_FEAT + col) as usize] = 0.0
+                    } else {
+                        data_x[(nrows * N_FEAT + col) as usize] = parse_f64_slice(raw, tok_start, tok_end)
+                    }
+                } else {
+                    let num_v = parse_f64_slice(raw, tok_start, tok_end)
+                    y_arr[nrows as usize] = if num_v >= 0.5 { 1 } else { 0 }
+                }
+                col = col + 1
+                tok_start = tok_end + 1
+            }
+            assert(col == 14)
+            nrows = nrows + 1
+        }
+        pos = eol + 1
+    }
+    assert(nrows == 303)
+
+    // Study 101: rows 1..151 (indices 0..150), complete cases only.
+    var nc: i64 = 0
+    var disc_missing: i64 = 0
+    var mu: [f64; 13] = [0.0; 13]
+    var sd: [f64; 13] = [0.0; 13]
+    var i: i64 = 0
+    while i < 151 {
+        if ca_miss[i as usize] != 0 || thal_miss[i as usize] != 0 {
+            disc_missing = disc_missing + 1
+        } else {
+            nc = nc + 1
+            var j: i64 = 0
+            while j < N_FEAT {
+                mu[j as usize] = mu[j as usize] + data_x[(i * N_FEAT + j) as usize]
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+    var j: i64 = 0
+    while j < N_FEAT {
+        mu[j as usize] = mu[j as usize] / (nc as f64)
+        j = j + 1
+    }
+    i = 0
+    while i < 151 {
+        if ca_miss[i as usize] == 0 && thal_miss[i as usize] == 0 {
+            j = 0
+            while j < N_FEAT {
+                let d = data_x[(i * N_FEAT + j) as usize] - mu[j as usize]
+                sd[j as usize] = sd[j as usize] + d * d
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+    j = 0
+    while j < N_FEAT {
+        sd[j as usize] = sqrt(sd[j as usize] / (nc as f64))
+        j = j + 1
+    }
+
+    // Normal equations: (Z^T Z + lambda * I_14) w = Z^T y_tilde
+    var amat: [f64; 196] = [0.0; 196]
+    var rhs: [f64; 14] = [0.0; 14]
+    var a: i64 = 0
+    while a < N_PAR {
+        amat[(a * N_PAR + a) as usize] = LAMBDA
+        a = a + 1
+    }
+    var z: [f64; 14] = [0.0; 14]
+    i = 0
+    while i < 151 {
+        if ca_miss[i as usize] == 0 && thal_miss[i as usize] == 0 {
+            z[0] = 1.0
+            j = 0
+            while j < N_FEAT {
+                z[(j + 1) as usize] = (data_x[(i * N_FEAT + j) as usize] - mu[j as usize]) / sd[j as usize]
+                j = j + 1
+            }
+            let yt = if y_arr[i as usize] == 1 { 1.0 } else { 0.0 - 1.0 }
+            a = 0
+            while a < N_PAR {
+                rhs[a as usize] = rhs[a as usize] + z[a as usize] * yt
+                var b: i64 = 0
+                while b < N_PAR {
+                    amat[(a * N_PAR + b) as usize] = amat[(a * N_PAR + b) as usize] + z[a as usize] * z[b as usize]
+                    b = b + 1
+                }
+                a = a + 1
+            }
+        }
+        i = i + 1
+    }
+
+    // Gaussian elimination with partial pivoting
+    var k: i64 = 0
+    while k < N_PAR {
+        var piv = k
+        var best = abs_f64(amat[(k * N_PAR + k) as usize])
+        var r = k + 1
+        while r < N_PAR {
+            let v = abs_f64(amat[(r * N_PAR + k) as usize])
+            if v > best {
+                best = v
+                piv = r
+            }
+            r = r + 1
+        }
+        if piv != k {
+            var c: i64 = 0
+            while c < N_PAR {
+                let tmp = amat[(piv * N_PAR + c) as usize]
+                amat[(piv * N_PAR + c) as usize] = amat[(k * N_PAR + c) as usize]
+                amat[(k * N_PAR + c) as usize] = tmp
+                c = c + 1
+            }
+            let tb = rhs[piv as usize]
+            rhs[piv as usize] = rhs[k as usize]
+            rhs[k as usize] = tb
+        }
+        let diag = amat[(k * N_PAR + k) as usize]
+        r = k + 1
+        while r < N_PAR {
+            let fac = amat[(r * N_PAR + k) as usize] / diag
+            var c: i64 = k
+            while c < N_PAR {
+                amat[(r * N_PAR + c) as usize] = amat[(r * N_PAR + c) as usize] - fac * amat[(k * N_PAR + c) as usize]
+                c = c + 1
+            }
+            rhs[r as usize] = rhs[r as usize] - fac * rhs[k as usize]
+            r = r + 1
+        }
+        k = k + 1
+    }
+    var w: [f64; 14] = [0.0; 14]
+    var bi: i64 = N_PAR - 1
+    while bi >= 0 {
+        var s = rhs[bi as usize]
+        var c: i64 = bi + 1
+        while c < N_PAR {
+            s = s - amat[(bi * N_PAR + c) as usize] * w[c as usize]
+            c = c + 1
+        }
+        w[bi as usize] = s / amat[(bi * N_PAR + bi) as usize]
+        bi = bi - 1
+    }
+
+    var beta: [f64; 14] = [0.0; 14]
+    var sum_bm: f64 = 0.0
+    j = 0
+    while j < N_FEAT {
+        beta[(j + 1) as usize] = w[(j + 1) as usize] / sd[j as usize]
+        sum_bm = sum_bm + beta[(j + 1) as usize] * mu[j as usize]
+        j = j + 1
+    }
+    beta[0] = w[0] - sum_bm
+
+    // Study 101 complete-case training error
+    var disc_err: i64 = 0
+    i = 0
+    while i < 151 {
+        if ca_miss[i as usize] == 0 && thal_miss[i as usize] == 0 {
+            var m = beta[0]
+            j = 0
+            while j < N_FEAT {
+                m = m + beta[(j + 1) as usize] * data_x[(i * N_FEAT + j) as usize]
+                j = j + 1
+            }
+            let pred = if m > 0.0 { 1 } else { 0 }
+            if pred != y_arr[i as usize] { disc_err = disc_err + 1 }
+        }
+        i = i + 1
+    }
+
+    // Aleatory GUM measurement uncertainty
+    let ut = beta[4] * SIGMA_TRESTBPS
+    let uc = beta[5] * SIGMA_CHOL
+    let uh = beta[8] * SIGMA_THALACH
+    let uo = beta[10] * SIGMA_OLDPEAK
+    let u_val = sqrt(ut * ut + uc * uc + uh * uh + uo * uo)
+    let a95_val = Z_95 * u_val
+
+    print("BETA")
+    var pj: i64 = 0
+    while pj < N_PAR {
+        print(" ")
+        print_fixed15(beta[pj as usize])
+        pj = pj + 1
+    }
+    print("\n")
+
+    // Study 202: locked held-out rows 152..303 (indices 151..302)
+    var n_val: i64 = 0
+    var naive_err: i64 = 0
+    var decided: i64 = 0
+    var decided_err: i64 = 0
+    var abstained: i64 = 0
+    var rule_in: i64 = 0
+    var rule_out: i64 = 0
+    var cens_total: i64 = 0
+    var cens_naive_err: i64 = 0
+    var cens_abstain: i64 = 0
+    var cens_straddle_decided: i64 = 0
+
+    var rep_d_set = false
+    var rep_c_set = false
+    var rep_d_xe: [f64; 13] = [0.0; 13]
+    var rep_c_xe: [f64; 13] = [0.0; 13]
+    var rep_d_k: f64 = 0.0
+    var rep_c_k: f64 = 0.0
+    var rep_d_row: i64 = 0
+    var rep_c_row: i64 = 0
+
+    i = 151
+    while i < 303 {
+        n_val = n_val + 1
+        var m_naive = beta[0]
+        var val = beta[0]
+        var scale = 1.0 + abs_f64(beta[0])
+        var xe: [f64; 13] = [0.0; 13]
+        j = 0
+        while j < N_FEAT {
+            var xn = data_x[(i * N_FEAT + j) as usize]
+            var xv = xn
+            if j == 11 && ca_miss[i as usize] != 0 {
+                xn = 0.0
+                xv = 1.5
+            }
+            if j == 12 && thal_miss[i as usize] != 0 {
+                xn = 3.0
+                xv = 5.0
+            }
+            xe[j as usize] = xv
+            m_naive = m_naive + beta[(j + 1) as usize] * xn
+            let term = beta[(j + 1) as usize] * xv
+            val = val + term
+            scale = scale + abs_f64(term)
+            j = j + 1
+        }
+        let naive_pred = if m_naive > 0.0 { 1 } else { 0 }
+        if naive_pred != y_arr[i as usize] { naive_err = naive_err + 1 }
+
+        let rrad = 64.0 * EPS_F64 * scale
+        let err_lo = val - rrad
+        let err_hi = val + rrad
+        var ep_k = 0.0
+        if ca_miss[i as usize] != 0 { ep_k = ep_k + abs_f64(beta[12]) * 1.5 }
+        if thal_miss[i as usize] != 0 { ep_k = ep_k + abs_f64(beta[13]) * 2.0 }
+
+        var se_enc = se_point(beta[0])
+        var sj: i64 = 0
+        while sj < N_FEAT {
+            se_enc = se_add(se_enc, se_mul(se_point(beta[(sj + 1) as usize]), se_point(xe[sj as usize])))
+            sj = sj + 1
+        }
+        assert(se_lo(se_enc) >= err_lo && se_hi(se_enc) <= err_hi)
+        let se_v = se_decide(se_enc, ep_k, a95_val, 0.0)
+        // Map pre-registered [err_lo, err_hi] threshold decision against 0.0:
+        //   L = err_lo - a95 - K > 0 -> SE_DECIDED_ABOVE (1)
+        //   U = err_hi + a95 + K < 0 -> SE_DECIDED_BELOW (2)
+        //   else -> SE_ABSTAIN_BAND (3)
+        let lo_tot = err_lo - a95_val - ep_k
+        let hi_tot = err_hi + a95_val + ep_k
+        var verdict = SE_ABSTAIN_BAND
+        if lo_tot > 0.0 {
+            verdict = SE_DECIDED_ABOVE
+            rule_in = rule_in + 1
+            decided = decided + 1
+            if y_arr[i as usize] != 1 { decided_err = decided_err + 1 }
+            if !rep_d_set && ca_miss[i as usize] == 0 && thal_miss[i as usize] == 0 {
+                rep_d_set = true
+                rep_d_row = i + 1
+                rep_d_k = ep_k
+                var cj: i64 = 0
+                while cj < N_FEAT { rep_d_xe[cj as usize] = xe[cj as usize]; cj = cj + 1 }
+            }
+        } else if hi_tot < 0.0 {
+            verdict = SE_DECIDED_BELOW
+            rule_out = rule_out + 1
+            decided = decided + 1
+            if y_arr[i as usize] != 0 { decided_err = decided_err + 1 }
+            if !rep_d_set && ca_miss[i as usize] == 0 && thal_miss[i as usize] == 0 {
+                rep_d_set = true
+                rep_d_row = i + 1
+                rep_d_k = ep_k
+                var cj: i64 = 0
+                while cj < N_FEAT { rep_d_xe[cj as usize] = xe[cj as usize]; cj = cj + 1 }
+            }
+        } else {
+            abstained = abstained + 1
+            if !rep_c_set && (ca_miss[i as usize] != 0 || thal_miss[i as usize] != 0) {
+                rep_c_set = true
+                rep_c_row = i + 1
+                rep_c_k = ep_k
+                var cj: i64 = 0
+                while cj < N_FEAT { rep_c_xe[cj as usize] = xe[cj as usize]; cj = cj + 1 }
+            }
+        }
+        assert(se_v == verdict)
+
+        if ca_miss[i as usize] != 0 || thal_miss[i as usize] != 0 {
+            cens_total = cens_total + 1
+            if naive_pred != y_arr[i as usize] { cens_naive_err = cens_naive_err + 1 }
+            if verdict == SE_ABSTAIN_BAND { cens_abstain = cens_abstain + 1 }
+            let kl = val - ep_k
+            let ku = val + ep_k
+            if kl <= 0.0 && ku >= 0.0 && verdict != SE_ABSTAIN_BAND {
+                cens_straddle_decided = cens_straddle_decided + 1
+            }
+        }
+
+        print("ROW ") print_int(i + 1)
+        print(" ") print_int(naive_pred)
+        print(" ") print_int(verdict)
+        print(" ") print_fixed15(val)
+        print(" ") print_fixed15(err_lo)
+        print(" ") print_fixed15(err_hi)
+        print(" ") print_fixed15(u_val)
+        print(" ") print_fixed15(a95_val)
+        print(" ") print_fixed15(ep_k)
+        print("\n")
+        i = i + 1
+    }
+
+    assert(rep_d_set && rep_c_set)
+    var buf_d: [i8; 2048] = [0; 2048]
+    let len_d = build_cert_buf(&beta, &rep_d_xe, a95_val, rep_d_k, &!buf_d)
+    let wd = write_file("patient_study202_decided.cert", buf_d, len_d)
+    assert(wd >= 0)
+    print("CERT_DECIDED ")
+    buf_print_line(&buf_d, len_d)
+
+    var buf_c: [i8; 2048] = [0; 2048]
+    let len_c = build_cert_buf(&beta, &rep_c_xe, a95_val, rep_c_k, &!buf_c)
+    let wc = write_file("patient_study202_censored.cert", buf_c, len_c)
+    assert(wc >= 0)
+    print("CERT_CENSORED ")
+    buf_print_line(&buf_c, len_c)
+
+    // #4091 V4 atomic runtime-study evidence records (Studies 101 and 202)
+    let disc_err_pm = round_f64_i64((disc_err as f64) * 1000.0 / (nc as f64))
+    let naive_err_pm = round_f64_i64((naive_err as f64) * 1000.0 / (n_val as f64))
+    let decided_err_pm = round_f64_i64((decided_err as f64) * 1000.0 / (decided as f64))
+
+    var sid: i64 = 101
+    let rec101 = try_record_study(sid, "FValidation", "study101_disc.evd", 0, disc_err_pm)
+    let rec101_v = resolve_study(rec101, v4_ok_val, v4_fail_val)
+    sid = 101
+    let rep101 = replay_study(sid, "FValidation", "study101_disc.evd")
+    let rep101_v = resolve_study(rep101, v4_ok_val, v4_fail_val)
+
+    sid = 202
+    let rec202 = try_record_study(sid, "FFairnessGap", "study202_gap.evd", decided_err_pm, naive_err_pm)
+    let rec202_v = resolve_study(rec202, v4_ok_gap, v4_fail_gap)
+    sid = 202
+    let rep202 = replay_study(sid, "FFairnessGap", "study202_gap.evd")
+    let rep202_v = resolve_study(rep202, v4_ok_gap, v4_fail_gap)
+
+    // Negative control 1: cross-study anti-leakage (101 reading 202's .evd -> failure 1)
+    sid = 101
+    let cross_t = replay_study(sid, "FFairnessGap", "study202_gap.evd")
+    let cross_v = resolve_study(cross_t, v4_ok_gap, v4_fail_gap)
+
+    // Negative control 2: violated model premise (a=naive > b=decided on FValidation -> failure 2)
+    sid = 202
+    let prem_t = try_study(sid, "FValidation", naive_err_pm, decided_err_pm)
+    let prem_v = resolve_study(prem_t, v4_ok_val, v4_fail_val)
+
+    print("STUDY101 n_complete=") print_int(nc)
+    print(" n_missing=") print_int(disc_missing)
+    print(" disc_err=") print_int(disc_err)
+    print(" disc_err_pm=") print_int(disc_err_pm)
+    print("\n")
+
+    print("STUDY202 n_val=") print_int(n_val)
+    print(" naive_err=") print_int(naive_err)
+    print(" naive_err_pm=") print_int(naive_err_pm)
+    print(" decided=") print_int(decided)
+    print(" decided_err=") print_int(decided_err)
+    print(" decided_err_pm=") print_int(decided_err_pm)
+    print(" abstained=") print_int(abstained)
+    print(" rule_in=") print_int(rule_in)
+    print(" rule_out=") print_int(rule_out)
+    print("\n")
+
+    print("CENSORED total=") print_int(cens_total)
+    print(" naive_err=") print_int(cens_naive_err)
+    print(" abstained=") print_int(cens_abstain)
+    print(" straddle_decided=") print_int(cens_straddle_decided)
+    print(" rep_decided_row=") print_int(rep_d_row)
+    print(" rep_censored_row=") print_int(rep_c_row)
+    print("\n")
+
+    print("V4_STUDY101_REC=") print_int(rec101_v)
+    print(" V4_STUDY101_REP=") print_int(rep101_v)
+    print(" V4_STUDY202_REC=") print_int(rec202_v)
+    print(" V4_STUDY202_REP=") print_int(rep202_v)
+    print(" V4_CROSS_STUDY=") print_int(cross_v)
+    print(" V4_PREMISE_FAIL=") print_int(prem_v)
+    print("\n")
+
+    assert(rec101_v == disc_err_pm && rep101_v == disc_err_pm)
+    assert(rec202_v == (naive_err_pm - decided_err_pm) && rep202_v == (naive_err_pm - decided_err_pm))
+    assert(cross_v == (0 - 1))
+    assert(prem_v == (0 - 2))
+    0
+}

@@ -1,0 +1,195 @@
+#!/usr/bin/env bash
+# scripts/ci/madaros_emit_scg_4way_gate.sh
+#
+# Ousadia A (ADR-032 / ADR-033): Internal self-hosted Madaros `--emit-scg`
+# bridge verified 4-way across independent Core Lint engines:
+#   - Lean 4   (formal/.lake/build/bin/sc-core-check)
+#   - OCaml    (tools/sc_lint_ml/)
+#   - Sounio   (tools/sc_lint/sc_lint.sio)
+#   - C++23    (tests/oracles/sc_generic/sc_lint_twin.cpp)
+#
+# Uses MADAROS_RAW_BIN (if set) or builds current-source Madaros via
+# scripts/ci/build_modular_madaros.sh into a temp directory.
+#
+# Usage:
+#   SC_LINT_REQUIRE_4WAY=1 bash scripts/ci/madaros_emit_scg_4way_gate.sh
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+cd "$ROOT"
+
+. "$ROOT/scripts/lib/gate_assert.sh"
+. "$ROOT/scripts/lib/classify_compile.sh"
+gate_name "madaros_emit_scg_4way_gate"
+
+REQUIRE_3WAY="${SC_LINT_REQUIRE_3WAY:-0}"
+REQUIRE_4WAY="${SC_LINT_REQUIRE_4WAY:-0}"
+for arg in "$@"; do
+    case "$arg" in
+        --require-3way) REQUIRE_3WAY=1 ;;
+        --require-4way) REQUIRE_4WAY=1; REQUIRE_3WAY=1 ;;
+        -h|--help)
+            sed -n '2,16p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+            exit 0
+            ;;
+        *) gate_fail "unknown argument: $arg" ;;
+    esac
+done
+
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/madaros-emit-scg-gate.XXXXXX")"
+trap 'rm -rf -- "$TMP"' EXIT
+
+if [[ -n "${MADAROS_RAW_BIN:-}" && -x "${MADAROS_RAW_BIN:-}" ]]; then
+    RAW_BIN="$MADAROS_RAW_BIN"
+else
+    RAW_BIN="$TMP/madaros_current"
+    bash "$ROOT/scripts/ci/build_modular_madaros.sh" "$RAW_BIN" >"$TMP/madaros_build.log" 2>&1 || {
+        tail -n 60 "$TMP/madaros_build.log" >&2 || true
+        gate_fail "failed to build current-source Madaros"
+    }
+fi
+require_executable "$RAW_BIN"
+
+SIO_LINT="$TMP/sc_lint"
+CPP_LINT="$TMP/sc_lint_twin"
+./bin/souc compile tools/sc_lint/sc_lint.sio -o "$SIO_LINT" >"$TMP/lint_build.log" 2>&1 || {
+    cat "$TMP/lint_build.log" >&2
+    gate_fail "failed to compile tools/sc_lint/sc_lint.sio"
+}
+g++ -std=c++23 -O2 -Wall -Wextra -Werror tests/oracles/sc_generic/sc_lint_twin.cpp -o "$CPP_LINT"
+
+ENGINES=("sounio" "cpp23")
+ML_BIN=""
+LEAN_BIN="$ROOT/formal/.lake/build/bin/sc-core-check"
+
+if ! command -v dune >/dev/null 2>&1 && [[ -x "$HOME/.opam/uneq-loom/bin/dune" ]]; then
+    export PATH="$HOME/.opam/uneq-loom/bin:$PATH"
+fi
+if command -v dune >/dev/null 2>&1 && command -v ocamlc >/dev/null 2>&1; then
+    mkdir -p "$TMP/ml_build"
+    dune build --root "$ROOT/tools/sc_lint_ml" --build-dir "$TMP/ml_build" ./sc_lint_ml.exe >"$TMP/ml_build.log" 2>&1 || {
+        cat "$TMP/ml_build.log" >&2
+        gate_fail "failed to build tools/sc_lint_ml"
+    }
+    ML_BIN="$TMP/ml_build/default/sc_lint_ml.exe"
+    require_executable "$ML_BIN"
+    ENGINES+=("ocaml")
+elif [[ "$REQUIRE_3WAY" == "1" || "$REQUIRE_4WAY" == "1" ]]; then
+    gate_fail "SC_LINT_REQUIRE_3WAY/4WAY=1 but dune/ocamlc not available"
+fi
+
+if [[ -x "$LEAN_BIN" ]]; then
+    ENGINES+=("lean4")
+elif [[ "$REQUIRE_4WAY" == "1" ]]; then
+    gate_fail "SC_LINT_REQUIRE_4WAY=1 but $LEAN_BIN not found/executable"
+fi
+
+engine_bin() {
+    case "$1" in
+        sounio) printf '%s' "$SIO_LINT" ;;
+        cpp23)  printf '%s' "$CPP_LINT" ;;
+        ocaml)  printf '%s' "$ML_BIN" ;;
+        lean4)  printf '%s' "$LEAN_BIN" ;;
+    esac
+}
+
+verify_scg_all() {
+    local label="$1" scg="$2" want="$3"
+    local eng bin got rc
+    for eng in "${ENGINES[@]}"; do
+        bin="$(engine_bin "$eng")"
+        set +e
+        got="$("$bin" "$scg" 2>"$TMP/${label}.${eng}.err")"
+        rc=$?
+        set -e
+        if [[ "$rc" -ne 0 ]]; then
+            cat "$TMP/${label}.${eng}.err" >&2 || true
+            gate_fail "[$label] engine=$eng exited rc=$rc on $scg"
+        fi
+        require_nonempty "$got" "[$label] engine=$eng empty verdict"
+        if [[ "$got" != "$want" ]]; then
+            echo "[$label] emitted SCG:" >&2
+            cat "$scg" >&2
+            gate_fail "[$label] engine=$eng got '$got' (want '$want')"
+        fi
+    done
+}
+
+cases=0
+run_case() {
+    local label="$1" src="$2" want_scg="$3" madaros_expect="$4"
+    local scg="$TMP/${label}.scg"
+    local log="$TMP/${label}.madaros.log"
+    local rc=0
+
+    if [[ "$madaros_expect" == "ok" ]]; then
+        ( ulimit -S -s 524288 2>/dev/null || true; ulimit -v 67108864 2>/dev/null || true; exec timeout 120 "$RAW_BIN" --check "$src" --emit-scg "$scg" ) >"$log" 2>&1 || rc=$?
+        if [[ "$rc" -ne 0 ]]; then
+            cat "$log" >&2
+            gate_fail "[$label] Madaros --check --emit-scg failed on positive fixture $src (rc=$rc)"
+        fi
+        grep -qF "check: OK" "$log" || { cat "$log" >&2; gate_fail "[$label] missing 'check: OK'"; }
+    elif [[ "$madaros_expect" == "emit_only" ]]; then
+        ( ulimit -S -s 524288 2>/dev/null || true; ulimit -v 67108864 2>/dev/null || true; exec timeout 120 "$RAW_BIN" --emit-scg "$src" "$scg" ) >"$log" 2>&1 || rc=$?
+        if [[ "$rc" -ne 0 ]]; then
+            cat "$log" >&2
+            gate_fail "[$label] Madaros --emit-scg failed on $src (rc=$rc)"
+        fi
+    else
+        # Expected compiler refusal: route through classify_compile.sh
+        local tmp_rc=0
+        sounio_capture_rc tmp_rc "$log" env bash -c 'ulimit -S -s 524288 2>/dev/null || true; ulimit -v 67108864 2>/dev/null || true; exec timeout 120 "$1" --check "$2" --emit-scg "$3"' _ "$RAW_BIN" "$src" "$scg"
+        sounio_expect_refusal "$tmp_rc" "$log" "$label" || gate_fail "[$label] unexpected outcome on $src"
+        grep -qF "error[${madaros_expect}]" "$log" || {
+            cat "$log" >&2
+            gate_fail "[$label] Madaros missed error[${madaros_expect}] on $src"
+        }
+    fi
+
+    require_nonempty_file "$scg" "[$label] Madaros wrote empty or missing SCG"
+    verify_scg_all "$label" "$scg" "$want_scg"
+    echo "  PASS [$label]: Madaros($madaros_expect) -> SCG -> ${#ENGINES[@]}-way == '$want_scg'"
+    cases=$((cases + 1))
+}
+
+run_fail_closed() {
+    local label="$1" src="$2"
+    local scg="$TMP/${label}.scg"
+    local log="$TMP/${label}.log"
+    local tmp_rc=0
+    sounio_capture_rc tmp_rc "$log" env bash -c 'ulimit -S -s 524288 2>/dev/null || true; ulimit -v 67108864 2>/dev/null || true; exec timeout 120 "$1" --emit-scg "$2" "$3"' _ "$RAW_BIN" "$src" "$scg"
+    sounio_expect_refusal "$tmp_rc" "$log" "$label" || gate_fail "[$label] fail-closed check failed"
+    if [[ -e "$scg" ]]; then
+        gate_fail "[$label] fail-closed violation: wrote output file $scg"
+    fi
+    echo "  PASS [$label]: fail-closed refused (rc=$tmp_rc, no SCG written)"
+    cases=$((cases + 1))
+}
+
+# Positive fixtures (real Madaros epistemic surface -> --emit-scg -> N-way SCG)
+run_case "p01_a13_self_cancel"        "tests/madaros_emit_scg/p01_a13_self_cancel.sio"        "typed num" "ok"
+run_case "p02_a13_scaled_cancel"      "tests/madaros_emit_scg/p02_a13_scaled_cancel.sio"      "typed num" "ok"
+run_case "p03_a13_decimal_rationals"  "tests/madaros_emit_scg/p03_a13_decimal_rationals.sio"  "typed num" "ok"
+run_case "p04_a13_zero_literal"       "tests/madaros_emit_scg/p04_a13_zero_literal.sio"       "typed num" "ok"
+run_case "p05_aleatory_measure"       "tests/madaros_emit_scg/p05_aleatory_measure_precise.sio" "typed num" "ok"
+run_case "p06_pair_field_projection"  "tests/madaros_emit_scg/p06_pair_field_projection.sio"  "typed num" "ok"
+run_case "p07_generic_preserves_nok"  "tests/madaros_emit_scg/p07_generic_preserves_nok.sio"  "typed num" "emit_only"
+
+# Negative fixtures (exact diagnostic coincidence: Madaros E314 == 4-way SCG refused E314)
+run_case "n01_unreleased_knight"      "tests/madaros_emit_scg/n01_unreleased_knight_e314.sio"          "refused E314" "E314"
+run_case "n02_author_no_cancel"       "tests/madaros_emit_scg/n02_author_occurrence_no_cancel_e314.sio" "refused E314" "E314"
+run_case "n03_conflicting_bounds"     "tests/madaros_emit_scg/n03_conflicting_knight_bounds_e314.sio"  "refused E314" "E314"
+run_case "n04_bilinear_knight"        "tests/madaros_emit_scg/n04_bilinear_knight_product_e314.sio"    "refused E314" "E314"
+run_case "n05_decimal_near_miss"      "tests/madaros_emit_scg/n05_decimal_near_miss_e314.sio"          "refused E314" "E314"
+run_case "n06_generic_bound_e315"     "tests/madaros_emit_scg/n06_generic_bound_violation_e315.sio"    "refused E315" "emit_only"
+
+# Fail-closed unsupported construct
+run_fail_closed "n07_unsupported_loop" "tests/madaros_emit_scg/n07_fail_closed_unsupported_loop.sio"
+
+# Clinical Cleveland Clinic Cohort Gates (Ousadia C x Ousadia A)
+run_case "cleveland_observed_gate"    "demos/cleveland_human_verdict/gates/observed_calibrator_gate.sio"    "typed num"    "ok"
+run_case "cleveland_censored_gate"    "demos/cleveland_human_verdict/gates/censored_ca_unreleased_gate.sio" "refused E314" "E314"
+
+require_min_count "$cases" 16 "madaros_emit_scg cases"
+engines_csv="$(IFS=,; echo "${ENGINES[*]}")"
+echo "MADAROS_EMIT_SCG_4WAY_GATE_OK (${cases}/16 cases; engines=${engines_csv})"
