@@ -163,6 +163,38 @@ name="$(basename "$src")"
 printf '%s\n' "$name" >> "$WORK/ran.txt"
 elf="$WORK/${name%.sio}.elf"
 
+# Some historical engine controls must keep their run-pass path. A
+# negative contract is mandatory, never a skip or a baseline candidate.
+# Only digest-pinned controls can opt in. A crash, another diagnostic,
+# successful compilation or an emitted artifact must fail even on refresh.
+if grep -qxE '^//@[[:blank:]]*compile-fail[[:space:]]*' "$src"; then
+  log="$elf.refusal"
+  "$MADAROS" compile "$src" -o "$elf" >"$log" 2>&1
+  rc=$?
+  if [[ $rc == 1 && ! -e "$elf" ]] && python3 - "$src" "$log" <<'CHECK_REFUSAL'
+import hashlib
+import json
+import re
+import sys
+from pathlib import Path
+
+source, log = map(Path, sys.argv[1:])
+pins = json.loads(Path("tests/engine_parity_controls.json").read_text())
+if pins.get(source.stem) != hashlib.sha256(source.read_bytes()).hexdigest():
+    sys.exit("missing or stale engine control digest")
+expected = re.findall(r"^//@ error-pattern-madaros: (.+)$", source.read_text(), re.M)
+actual = re.findall(r"^error(\[E[0-9]+\])", log.read_text(), re.M)
+if len(expected) != 1 or actual != expected:
+    sys.exit(f"expected {expected}, got {actual}")
+CHECK_REFUSAL
+  then
+    exit 0
+  fi
+  echo "[madaros-corpus] invalid refusal for $name (exit $rc)" >&2
+  tail -n 12 "$log" >&2
+  exit 1
+fi
+
 # A test declaring an environment feature we are not providing is not a failure.
 if grep -qE '^//@ requires: (gpu|llvm|lean_single)' "$src" 2>/dev/null ||
    grep -qE '^//@ known-failure' "$src" 2>/dev/null; then

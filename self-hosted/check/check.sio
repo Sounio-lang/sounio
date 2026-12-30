@@ -49,7 +49,7 @@ use check::ontology_side_table_cache::{
 use check::mod::{check_policy_requirements_to_ir}
 use parser::ast::*
 use parser::projections::*
-use parser::parser::{parser_span_int_literal_u64_band}
+use parser::parser::{mk_expr}
 use ir::ir::*
 use check::hyper::{resolve_algebra_name}
 
@@ -7631,6 +7631,8 @@ fn checker_collect_runtime_builtins_inplace(c: *mut Checker) with Mut, Panic, Di
     checker_bind_import_unknown_inplace(c, make_name("tanh"))
     checker_bind_import_unknown_inplace(c, make_name("asin"))
     checker_bind_import_unknown_inplace(c, make_name("acos"))
+    checker_bind_import_unknown_inplace(c, make_name("ln"))
+    checker_bind_import_unknown_inplace(c, make_name("atan2"))
     checker_bind_import_unknown_inplace(c, make_name("pow"))
     // Track A extern "C" wrapper intrinsics (docs/audit/MADAROS_EXTERN_C_
     // BUILTIN_PORT_DISPATCH_2026-08-16): the parser rewrites an extern
@@ -10083,9 +10085,11 @@ fn checker_check_bounded_type_param_method_call_inplace(c: *mut Checker, e: Expr
                     let self_args = TypeEntryList { head: base_ty, tail: None }
                     let effective_params = checker_substitute_fn_params(fn_param_list_clone(&sig.params), self_buf, type_entry_list_clone(&self_args))
                     let effective_return_type = substitute_type_param(sig.return_type, self_buf, type_entry_list_clone(&self_args))
+                    var prior_loans: [i64; 128] = [0; 128]
+                    checker_snapshot_call_loans(c, &!prior_loans)
                     checker_check_call_args_inplace(c, expr_list_handle(e.args), fn_param_list_handle(effective_params), sig.param_count, e.span, 0 - 1)
                     checker_check_callee_effects_named_inplace(c, e.span, sig.effects, sig.effect_count, sig.name)
-                    checker_release_call_arg_borrows_inplace(c, e.args, effective_params)
+                    checker_release_new_call_loans(c, e.args, effective_params, &prior_loans)
                     return effective_return_type
                 }
                 b = (*bn).tail
@@ -10702,6 +10706,9 @@ struct HistoryTerm {
     coeff: i64, powers: i64, tail: Option<Box<HistoryTerm> >,
 }
 struct HistoryValue {
+    // A sorted set of directly projected certificates. Each exponent is one.
+    // Normalization can erase a coefficient but never a certificate ceiling.
+    dependencies: i64,
     raw: bool, derived: bool, low: i64, high: i64, terms: Option<Box<HistoryTerm> >,
 }
 struct HistoryLocal {
@@ -10723,7 +10730,7 @@ fn history_before(earlier: i64, later: i64) -> bool with Mut, Panic, Div {
 }
 
 fn history_value(lo: i64, hi: i64, raw: bool, derived: bool) -> i64 with Mut, Alloc {
-    let p = Box::new(HistoryValue { low: lo, high: hi, raw: raw, derived: derived, terms: None })
+    let p = Box::new(HistoryValue { dependencies: 0, low: lo, high: hi, raw: raw, derived: derived, terms: None })
     (p as *mut HistoryValue) as i64
 }
 
@@ -10731,6 +10738,7 @@ fn history_atom(lo: i64, hi: i64, id: i64, raw: bool) -> i64 with Mut, Alloc {
     let v = history_value(lo,hi,raw,id != 0 && !raw)
     let p = v as *mut HistoryValue
     let powers = if id == 0 { 0 } else { history_power(id,1,0) }
+    if !raw { (*p).dependencies = powers }
     let coeff = if id == 0 { lo } else { 1 }
     (*p).terms = Some(Box::new(HistoryTerm { coeff: coeff, powers: powers, tail: None }))
     v
@@ -10766,7 +10774,7 @@ fn history_power(id: i64, exponent: i64, next: i64) -> i64 with Mut, Alloc {
     (p as *mut HistoryPower) as i64
 }
 
-fn history_multiply_powers(left: i64, right: i64) -> i64 with Mut, Panic, Div, Alloc {
+fn history_merge_powers(left: i64, right: i64, union_only: bool) -> i64 with Mut, Panic, Div, Alloc {
     var a = left
     var b = right
     var head: i64 = 0
@@ -10776,8 +10784,12 @@ fn history_multiply_powers(left: i64, right: i64) -> i64 with Mut, Panic, Div, A
         let v = b as *mut HistoryPower
         var node: i64 = 0
         if (*u).id == (*v).id {
-            if !history_plus_fits((*u).exponent,(*v).exponent,false) { return 0-1 }
-            node = history_power((*u).id,(*u).exponent+(*v).exponent,0)
+            var degree: i64 = 1
+            if !union_only {
+                if !history_plus_fits((*u).exponent,(*v).exponent,false) { return 0-1 }
+                degree = (*u).exponent+(*v).exponent
+            }
+            node = history_power((*u).id,degree,0)
             a = (*u).next
             b = (*v).next
         } else if (*u).id < (*v).id {
@@ -10817,7 +10829,7 @@ fn history_same_powers(left: i64, right: i64) -> bool with Mut {
 
 // Only the fresh result owns mutable coefficients. Never modify a helper
 // argument or a local reused by several branches of the expression.
-fn history_accumulate(out: *mut HistoryValue, powers: i64, coeff: i64) -> bool with Mut, Panic, Div, Alloc {
+fn history_accumulate(out: *mut HistoryValue, powers: i64, coeff: i64, sub: bool) -> bool with Mut, Panic, Div, Alloc {
     if coeff == 0 { return true }
     var cur = (*out).terms
     while true {
@@ -10825,8 +10837,9 @@ fn history_accumulate(out: *mut HistoryValue, powers: i64, coeff: i64) -> bool w
             Some(m) => {
                 if history_same_powers((*m).powers,powers) {
                     let p = m as *mut HistoryTerm
-                    if !history_plus_fits((*p).coeff,coeff,false) { return false }
-                    (*p).coeff = (*p).coeff+coeff
+                    if !history_plus_fits((*p).coeff,coeff,sub) { return false }
+                    if sub { (*p).coeff = (*p).coeff-coeff }
+                    else { (*p).coeff = (*p).coeff+coeff }
                     return true
                 }
                 cur = (*m).tail
@@ -10834,7 +10847,9 @@ fn history_accumulate(out: *mut HistoryValue, powers: i64, coeff: i64) -> bool w
             None => break
         }
     }
-    (*out).terms = Some(Box::new(HistoryTerm { coeff: coeff, powers: powers, tail: (*out).terms }))
+    if !history_plus_fits(0,coeff,sub) { return false }
+    let initial = if sub { 0-coeff } else { coeff }
+    (*out).terms = Some(Box::new(HistoryTerm { coeff: initial, powers: powers, tail: (*out).terms }))
     true
 }
 
@@ -10843,9 +10858,7 @@ fn history_sum_terms(out: *mut HistoryValue, src: *mut HistoryValue, sub: bool) 
     while true {
         match cur {
             Some(p) => {
-                if sub && (*p).coeff == 0-9223372036854775807-1 { return false }
-                let v = if sub { 0-(*p).coeff } else { (*p).coeff }
-                if !history_accumulate(out,(*p).powers,v) { return false }
+                if !history_accumulate(out,(*p).powers,(*p).coeff,sub) { return false }
                 cur = (*p).tail
             }
             None => break
@@ -10867,6 +10880,7 @@ fn history_binary(left: i64, right: i64, op: BinaryOp) -> i64 with Mut, Panic, D
         let high = if sub { (*a).high-last } else { (*a).high+last }
         let result = history_value(low,high,(*a).raw || (*b).raw,(*a).derived || (*b).derived)
         let dst = result as *mut HistoryValue
+        (*dst).dependencies = history_merge_powers((*a).dependencies,(*b).dependencies,true)
         if !history_sum_terms(dst,a,false) || !history_sum_terms(dst,b,sub) { return 0 }
         return result
     }
@@ -10885,6 +10899,7 @@ fn history_binary(left: i64, right: i64, op: BinaryOp) -> i64 with Mut, Panic, D
     }
     let result = history_value(lo,hi,(*a).raw || (*b).raw,(*a).derived || (*b).derived)
     let dst = result as *mut HistoryValue
+    (*dst).dependencies = history_merge_powers((*a).dependencies,(*b).dependencies,true)
     var outer = (*a).terms
     while true {
         match outer {
@@ -10896,8 +10911,8 @@ fn history_binary(left: i64, right: i64, op: BinaryOp) -> i64 with Mut, Panic, D
                             if !history_product_fits((*p).coeff,(*q).coeff) { return 0 }
                             let coeff = (*p).coeff*(*q).coeff
                             if coeff != 0 {
-                                let powers = history_multiply_powers((*p).powers,(*q).powers)
-                                if powers < 0 || !history_accumulate(dst,powers,coeff) { return 0 }
+                                let powers = history_merge_powers((*p).powers,(*q).powers,false)
+                                if powers < 0 || !history_accumulate(dst,powers,coeff,false) { return 0 }
                             }
                             inner = (*q).tail
                         }
@@ -11137,6 +11152,12 @@ fn history_expand(id: i64, n: i64, roots: i64, rows: i64, depth: i64) -> i64 wit
         rp_set_word(rows,(row+slot) as usize,1)
     } else {
         let v = (*b).form as *mut HistoryValue
+        var refs = (*v).dependencies
+        while refs != 0 {
+            let dep = refs as *mut HistoryPower
+            if history_expand((*dep).id,n,roots,rows,depth+1) < 0 { return 0-1 }
+            refs = (*dep).next
+        }
         var terms = (*v).terms
         while true {
             match terms {
@@ -11254,6 +11275,15 @@ fn history_plan(e: &Expr, dst: *mut PrefixBinding, n: i64, t: *mut RobustInput, 
     // between the earliest two distinct direct axes of the final policy.
     var first: i64 = 0-1
     var second: i64 = 0-1
+    var refs = (*v).dependencies
+    while refs != 0 {
+        let dep = refs as *mut HistoryPower
+        let axis = history_expand((*dep).id,n,roots,(*t).limits,0)
+        if axis < 0 { return 450 }
+        if axis > first { second = first first = axis }
+        else if axis != first && axis > second { second = axis }
+        refs = (*dep).next
+    }
     while true {
         match terms {
             Some(m) => {
@@ -11274,10 +11304,6 @@ fn history_plan(e: &Expr, dst: *mut PrefixBinding, n: i64, t: *mut RobustInput, 
                 let a = history_expand((*x).id,n,roots,(*t).limits,0)
                 let b = history_expand(other,n,roots,(*t).limits,0)
                 if a < 0 || b < 0 { return 450 }
-                if a > first { second = first first = a }
-                else if a != first && a > second { second = a }
-                if b > first { second = first first = b }
-                else if b != first && b > second { second = b }
                 if !history_outer(t,a,b,n,(*m).coeff) { return 450 }
                 terms = (*m).tail
             }
@@ -11610,7 +11636,7 @@ fn checker_check_stmts_inplace(c: *mut Checker, opt: Option<Box<StmtList> >) -> 
                     checker_report_transfer(c, (*list).head.span, code)
                 }
                 if !is_tail_expr && (*list).head.kind == StmtKind::StmtExpr {
-                    if last_ty.kind == TypeKind::TyEvidenceAttempt || last_ty.kind == TypeKind::TyEvidenceFailure {
+                    if checker_is_strict_linear_type_inplace(c, last_ty) {
                         checker_report_error_at_inplace(c,(*list).head.span,470,0,0,0)
                     }
                     epi42_check_discarded_stmt_expr_inplace(c, (*list).head)
@@ -11819,6 +11845,9 @@ fn checker_check_index_fields(c: *mut Checker, span: Span, base: Option<Box<Expr
         checker_report_mismatch_inplace(c, span, 14, ty_i64(), idx_ty)
     }
     let elem = indexable_elem_type(base_ty)
+    if checker_is_strict_linear_type_inplace(c, elem) {
+        checker_report_error_at_inplace(c, span, 470, 0, 0, 0)
+    }
     if elem.kind == TypeKind::TyError && !is_error_or_unknown(base_ty) {
         checker_report_error_at_inplace(c, span, 13, 0, 0, 0)
     }
@@ -11844,7 +11873,7 @@ fn checker_check_if_fields(c: *mut Checker, span: Span, cond: Option<Box<Expr> >
         Some(_) => {
             let else_ty = checker_check_opt_expr_inplace(c, else_expr)
             if else_ty.kind != TypeKind::TyNever { paths = checker_record_exit((*c).fn_sigs, &(*c).borrows, paths) }
-            if !checker_types_compatible_inplace(c, then_ty, else_ty) {
+            if then_ty.kind != TypeKind::TyNever && else_ty.kind != TypeKind::TyNever && !checker_types_compatible_inplace(c, then_ty, else_ty) {
                 checker_report_mismatch_inplace(c, span, 7, then_ty, else_ty)
             }
             if then_ty.kind == TypeKind::TyNever { else_ty } else { then_ty }
@@ -15007,7 +15036,10 @@ fn checker_check_if_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut
             let else_lit_f = checker_else_arm_float_literal_expr(e.else_expr)
             let then_join_ty = checker_if_arm_float_literal_join_ty(then_ty, then_lit_f, else_ty)
             let else_join_ty = checker_if_arm_float_literal_join_ty(else_ty, else_lit_f, then_ty)
-            var branches_ok = checker_types_compatible_inplace(c, then_join_ty, else_join_ty)
+            // Divergence supplies no value at this join. Keep the identity
+            // comparison strict for every pair of returning arms.
+            var branches_ok = then_ty.kind == TypeKind::TyNever || else_ty.kind == TypeKind::TyNever ||
+                checker_types_compatible_inplace(c, then_join_ty, else_join_ty)
             // Join-site metadata symmetry: checker_types_compatible_inplace delegates
             // to types_compatible, whose TyKnowledge branch (compat.sio, deliberately
             // import-free) only compares inner type + epsilon -- it never inspects
@@ -15243,6 +15275,9 @@ fn checker_check_while_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
     let initial_exit = checker_record_exit((*c).fn_sigs, &(*c).borrows, linear_entry)
     let lv_saved = checker_loop_value_enter_inplace(c, 0, initial_exit)
     let _body_ty = checker_check_opt_block_inplace(c, e.block)
+    if checker_is_strict_linear_type_inplace(c, _body_ty) {
+        checker_report_error_at_inplace(c, e.span, 470, 0, 0, 0)
+    }
     if _body_ty.kind != TypeKind::TyNever {
         (*c).loop_entry = checker_record_back((*c).fn_sigs, &(*c).borrows, (*c).loop_entry)
     } else {
@@ -15278,6 +15313,9 @@ fn checker_check_loop_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with M
     let linear_entry = borrow_loop_entry(&(*c).borrows)
     let lv_saved = checker_loop_value_enter_inplace(c, 1, linear_entry)
     let _body_ty = checker_check_opt_block_inplace(c, e.block)
+    if checker_is_strict_linear_type_inplace(c, _body_ty) {
+        checker_report_error_at_inplace(c, e.span, 470, 0, 0, 0)
+    }
     if _body_ty.kind != TypeKind::TyNever {
         checker_check_loop_edge(c, &linear_entry, e.span, false)
     }
@@ -15348,6 +15386,9 @@ fn checker_check_for_in_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with
     let initial_exit = checker_record_exit((*c).fn_sigs, &(*c).borrows, linear_entry)
     let lv_saved = checker_loop_value_enter_inplace(c, 0, initial_exit)
     let _body_ty = checker_check_opt_block_inplace(c, e.block)
+    if checker_is_strict_linear_type_inplace(c, _body_ty) {
+        checker_report_error_at_inplace(c, e.span, 470, 0, 0, 0)
+    }
     if _body_ty.kind != TypeKind::TyNever {
         (*c).loop_entry = checker_record_back((*c).fn_sigs, &(*c).borrows, (*c).loop_entry)
     } else {
@@ -15419,6 +15460,8 @@ fn checker_check_block_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
 // per-element by-value Checker copy ever occurs. The non-recursive tail logic
 // (count-type-compat check, IntLit-literal check, element-type unification) is faithful to
 // the by-value originals: same diagnostics, spans, and TypeEntry returns.
+// Indexing is a repeatable read. Until arrays track moves per slot,
+// admitting a strict element would allow both duplication and disposal.
 fn checker_check_array_lit_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
     // ---- Repeat form: [elem; count] ----------------------------------------
     // Original (check_array_lit 16638): triggers only when BOTH e.left (elem) and
@@ -15429,6 +15472,9 @@ fn checker_check_array_lit_inplace(c: *mut Checker, e: Expr) -> TypeEntry with M
                 // Route elem and count through the *mut spine (faithful to the two
                 // self.check_expr calls in the original, in the same left-then-right order).
                 let elem_ty = checker_check_expr_inplace(c, *elem_box)
+                if checker_is_strict_linear_type_inplace(c, elem_ty) {
+                    checker_report_error_at_inplace(c, e.span, 470, 0, 0, 0)
+                }
                 let count_ty = checker_check_expr_inplace(c, *count_box)
                 let count_e = *count_box
                 // count must be i64
@@ -15463,6 +15509,9 @@ fn checker_check_array_lit_inplace(c: *mut Checker, e: Expr) -> TypeEntry with M
         match cur {
             Some(list) => {
                 let elem_ty = checker_check_expr_inplace(c, (*list).head)
+                if checker_is_strict_linear_type_inplace(c, elem_ty) {
+                    checker_report_error_at_inplace(c, (*list).head.span, 470, 0, 0, 0)
+                }
                 if !have_first {
                     first_ty = elem_ty
                     have_first = true
@@ -16127,6 +16176,9 @@ fn checker_check_index_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, 
         }
     }
     let elem_ty = indexable_elem_type(base_ty)
+    if checker_is_strict_linear_type_inplace(c, elem_ty) {
+        checker_report_error_at_inplace(c, e.span, 470, 0, 0, 0)
+    }
     if !is_error_or_unknown(base_ty) && elem_ty.kind == TypeKind::TyError {
         // base is a concrete-but-not-indexable type (E13).
         checker_report_error_at_inplace(c, e.span, 13, 0, 0, 0)
@@ -17307,6 +17359,8 @@ fn checker_check_closure_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry wit
     (*c).current_effect_count = 0
 
     let read_start = borrow_read_snapshot(&!(*c).borrows)
+    let prior_uses = (*c).borrows.uses
+    (*c).borrows.uses = None
     let outer_borrow_count = (*c).borrows.count
     type_env_push_scope_mut(&!(*c).env)
     borrow_push_scope_mut(&!(*c).borrows)
@@ -17370,7 +17424,7 @@ fn checker_check_closure_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry wit
 
     // An outer linear binding is captured exactly when checking the closure body
     // transfers it from owned to consumed. Closure parameters start after this range.
-    let observed_owners = borrow_read_dependencies(&(*c).borrows, &read_start)
+    let observed_owners = borrow_finish_closure_reads(&!(*c).borrows, &read_start, prior_uses)
     var capture_linear = false
     var capture_linear_count: i64 = 0
     var capture_i: i64 = 0
@@ -17706,9 +17760,11 @@ fn checker_check_method_call_with_base_ty_inplace(c: *mut Checker, e: Expr, base
                 }
                 None => {}
             }
+            var prior_loans: [i64; 128] = [0; 128]
+            checker_snapshot_call_loans(c, &!prior_loans)
             checker_check_call_args_inplace(c, expr_list_handle(e.args), fn_param_list_handle(effective_params), sig.param_count, e.span, 0 - 1)
             checker_check_callee_effects_named_inplace(c, e.span, sig.effects, sig.effect_count, sig.name)
-            checker_release_call_arg_borrows_inplace(c, e.args, effective_params)
+            checker_release_new_call_loans(c, e.args, effective_params, &prior_loans)
             effective_return_type
         } else if s3b_instance_method_sig_id(c, base_ty, e.name) >= 0 {
             s3b_check_template_instance_method_call_inplace(c, e, base_ty)
@@ -17771,9 +17827,11 @@ fn checker_check_method_call_with_base_ty_inplace(c: *mut Checker, e: Expr, base
                 }
                 None => {}
             }
+            var prior_loans: [i64; 128] = [0; 128]
+            checker_snapshot_call_loans(c, &!prior_loans)
             checker_check_call_args_inplace(c, expr_list_handle(e.args), fn_param_list_handle(effective_params), sig.param_count, e.span, 0 - 1)
             checker_check_callee_effects_named_inplace(c, e.span, sig.effects, sig.effect_count, sig.name)
-            checker_release_call_arg_borrows_inplace(c, e.args, effective_params)
+            checker_release_new_call_loans(c, e.args, effective_params, &prior_loans)
             effective_return_type
         } else {
             checker_report_error_at_inplace(c, e.span, 19, 0, 0, 0)
@@ -18318,6 +18376,14 @@ fn checker_check_call_args_inplace(c: *mut Checker, args: ExprListHandle, params
     checker_check_args_contract_inplace(c, args, params, expected_count, call_span, ns_watch_idx, false)
 }
 
+fn checker_materialize_shared_arg(arg: ExprListHandle) with Mut, Panic, Div, Alloc, IO {
+    let value = (*arg.ptr).head
+    var loan = mk_expr(ExprKind::ExprUnary, value.span)
+    loan.un_op = UnaryOp::OpRef
+    loan.left = Some(Box::new(value))
+    (*arg.ptr).head = loan
+}
+
 fn checker_check_args_contract_inplace(c: *mut Checker, args: ExprListHandle, params: FnParamListHandle, expected_count: i64, call_span: Span, ns_watch_idx: i64, forwards_once: bool) with Mut, Panic, Div, Alloc, IO {
     var current = args
     var forwarded_id: i64 = -1
@@ -18426,6 +18492,12 @@ fn checker_check_args_contract_inplace(c: *mut Checker, args: ExprListHandle, pa
             print("   = note: a closure with linear captures requires a single direct forward of its arguments\n")
         }
         checker_check_call_arg_post_inplace(c, call_span, arg_expr, arg_ty, param_info.ty, has_param_info, primitive_exact, implicit_borrow)
+        // Preserve the checked shared loan in the expression consumed by IR.
+        // References already carry an address and must not be wrapped again.
+        if implicit_borrow && param_info.ty.kind == TypeKind::TyRef &&
+           (arg_ty.kind == TypeKind::TyI64 || arg_ty.kind == TypeKind::TyBool) {
+            checker_materialize_shared_arg(current)
+        }
         current = expr_list_handle_next(current)
         idx = idx + 1
     }
@@ -21411,6 +21483,8 @@ fn checker_check_call_direct_sig_inplace(c: *mut Checker, e: Expr, direct_sig_id
     let ns_proj_d = ns_proj_table_get((*c).ns_proj, direct_sig_id)
     let ns_watch_d = if ns_proj_d.0 { ns_proj_d.1 } else { 0 - 1 }
     ns_call_args_push()
+    var prior_loans: [i64; 128] = [0; 128]
+    checker_snapshot_call_loans(c, &!prior_loans)
     checker_check_args_contract_inplace(
         c,
         expr_list_handle(e.args),
@@ -21428,7 +21502,7 @@ fn checker_check_call_direct_sig_inplace(c: *mut Checker, e: Expr, direct_sig_id
     checker_check_sedenion_recurrence_inplace(c, e, direct_sig)
     checker_check_sedenion_ergodic_inplace(c, e, direct_sig)
     checker_check_sedenion_boxkite_cms_inplace(c, e, direct_sig)
-    checker_release_call_arg_borrows_inplace(c, e.args, effective_params)
+    checker_release_new_call_loans(c, e.args, effective_params, &prior_loans)
     if refused_unimplemented {
         ns_call_args_pop()
         (*c).last_call_arg_ns = outer_arg_ns_d
@@ -21616,11 +21690,13 @@ fn checker_check_call_indirect_with_ctx_inplace(c: *mut Checker, e: Expr, callee
         // the real callee). Only the DIRECT named-call path (direct_sig_id above)
         // may project; here we watch nothing so the result defaults to top.
         let ns_watch = 0 - 1
+        var prior_loans: [i64; 128] = [0; 128]
+        checker_snapshot_call_loans(c, &!prior_loans)
         checker_check_args_contract_inplace(c, expr_list_handle(e.args), fn_param_list_handle(effective_params), sig.param_count, e.span, ns_watch, false)
         let read_code = borrow_validate_reads(&!(*c).borrows, sig.observed_owners)
         checker_report_transfer(c, e.span, read_code)
         checker_check_callee_effects_named_inplace(c, e.span, sig.effects, sig.effect_count, sig.name)
-        checker_release_call_arg_borrows_inplace(c, e.args, effective_params)
+        checker_release_new_call_loans(c, e.args, effective_params, &prior_loans)
         if refused_unimplemented {
             (*c).last_call_arg_ns = outer_arg_ns
             ty_error()
@@ -30971,6 +31047,35 @@ fn checker_check_io_builtin_effects_inplace(c: *mut Checker, span: Span, source:
 }
 
 fn checker_release_call_arg_borrows_inplace(c: *mut Checker, args: Option<Box<ExprList> >, params: Option<Box<FnParamList> >) with Mut, Panic, Div, Alloc, IO {
+    // Untyped builtins have no parameter contract.
+    let empty: [i64; 128] = [0; 128]
+    checker_release_new_call_loans(c, args, params, &empty)
+}
+
+// A failed argument may leave a live loan unchanged. Record a floor for
+// each binding, without copying BorrowEnv or rolling back moves or reads.
+// Exclusive loans use -1, shared loans their count, free bindings zero.
+fn checker_snapshot_call_loans(c: *mut Checker, floor: &![i64; 128]) with Mut, Panic, Div, Alloc, IO {
+    var i: i64 = 0
+    while i < (*c).borrows.count {
+        let state = (*c).borrows.entries[i].state
+        if state == 2 { floor[i] = -1 }
+        else if state == 1 { floor[i] = (*c).borrows.entries[i].shared_count }
+        i = i + 1
+    }
+}
+
+fn checker_release_new_loan(c: *mut Checker, name: Name, floor: &[i64; 128]) with Mut, Panic, Div, Alloc, IO {
+    let idx = borrow_find_idx(&(*c).borrows, name)
+    if idx < 0 { return }
+    let state = (*c).borrows.entries[idx].state
+    if (state == 2 && floor[idx] == 0) ||
+       (state == 1 && floor[idx] >= 0 && (*c).borrows.entries[idx].shared_count > floor[idx]) {
+        borrow_release_borrow_mut(&!(*c).borrows, name)
+    }
+}
+
+fn checker_release_new_call_loans(c: *mut Checker, args: Option<Box<ExprList> >, params: Option<Box<FnParamList> >, floor: &[i64; 128]) with Mut, Panic, Div, Alloc, IO {
     // Keep the stack bounded even for long calls and variadic tails.
     var arg_cursor = args
     var param_cursor = params
@@ -30996,22 +31101,14 @@ fn checker_release_call_arg_borrows_inplace(c: *mut Checker, args: Option<Box<Ex
                 }
 
                 if arg_expr.kind == ExprKind::ExprIdent && implicit_release_kind != 0 {
-                    // Release borrows unconditionally after call returns.
-                    // Previous logic used state delta (before_pair vs current_pair)
-                    // which failed when consecutive calls borrow the same variable
-                    // (the second call saw before_pair.0 == 2 from the first call's
-                    // un-released borrow, and skipped the release).
-                    if implicit_release_kind == 1 || implicit_release_kind == 2 {
-                        borrow_release_borrow_mut(&!(*c).borrows, arg_expr.name)
-                    }
+                    checker_release_new_loan(c, arg_expr.name, floor)
                 }
 
                 if arg_expr.kind == ExprKind::ExprUnary &&
                    (arg_expr.un_op == UnaryOp::OpRef || arg_expr.un_op == UnaryOp::OpRefMut) {
                     let borrow_name = checker_borrow_place_name(c, arg_expr.left)
                     if !name_is_empty(borrow_name) {
-                        // Unconditionally release call-site borrows after call returns
-                        borrow_release_borrow_mut(&!(*c).borrows, borrow_name)
+                        checker_release_new_loan(c, borrow_name, floor)
                     }
                 }
 
@@ -36639,6 +36736,7 @@ impl Checker {
             print_int(span.end)
         }
         print(": recourse_reason(...) requires RecoursePlan<T>\n")
+        print("   = help: extract witness values over explicit recourse plans\n")
         print("   |\n   = found ")
         print_type_name(got)
         print("\n")
@@ -39964,7 +40062,11 @@ fn checker_check_libm_call_inplace(c: *mut Checker, e: Expr, name: Name) with Mu
     while args.ptr != 0 as *mut ExprList {
         let arg = (*args.ptr).head
         let ty = checker_check_expr_inplace(c, arg)
-        if ty.kind != TypeKind::TyF64 {
+        if ty.kind == TypeKind::TyUnknown || ty.kind == TypeKind::TyError {
+            // An unresolved argument (a native builtin such as bits_to_f64
+            // is bound without a result type) is not a type mismatch; an
+            // already-reported error must not be reported twice.
+        } else if ty.kind != TypeKind::TyF64 {
             checker_report_mismatch_inplace(c, arg.span, 9, ty_f64(), ty)
         } else if !binary {
             checker_check_transcendental_arg_unit_inplace(c, arg.span, ty)
@@ -40006,6 +40108,13 @@ fn name_is_native_backend_builtin(n: Name) -> bool with Mut, Panic, Div, Alloc, 
     if name_eq_lit(n, "print_f64") { return true }        // id 15
     if name_eq_lit(n, "exp") { return true }              // id 16
     if name_eq_lit(n, "log") { return true }              // id 17
+    if name_eq_lit(n, "ln") { return true }               // id 17 (alias of log)
+    if name_eq_lit(n, "tan") { return true }              // id 93 (native::math_trans)
+    if name_eq_lit(n, "atan") { return true }             // id 87
+    if name_eq_lit(n, "tanh") { return true }             // id 88
+    if name_eq_lit(n, "asin") { return true }             // id 89
+    if name_eq_lit(n, "acos") { return true }             // id 90
+    if name_eq_lit(n, "atan2") { return true }            // id 91
     if name_eq_lit(n, "sin") { return true }              // id 18
     if name_eq_lit(n, "cos") { return true }              // id 19
     if name_eq_lit(n, "str_char_at") { return true }      // id 20
@@ -40115,6 +40224,12 @@ fn native_backend_builtin_arity_is_valid(n: Name, argc: i64) -> bool with Mut, P
             || name_eq_lit(n, "print_f64")
             || name_eq_lit(n, "exp")
             || name_eq_lit(n, "log")
+            || name_eq_lit(n, "ln")
+            || name_eq_lit(n, "tan")
+            || name_eq_lit(n, "atan")
+            || name_eq_lit(n, "tanh")
+            || name_eq_lit(n, "asin")
+            || name_eq_lit(n, "acos")
             || name_eq_lit(n, "sin")
             || name_eq_lit(n, "cos")
             || name_eq_lit(n, "assert")
@@ -40143,6 +40258,7 @@ fn native_backend_builtin_arity_is_valid(n: Name, argc: i64) -> bool with Mut, P
             || name_eq_lit(n, "acknowledge")
             || name_eq_lit(n, "require_confidence")
             || name_eq_lit(n, "pow")
+            || name_eq_lit(n, "atan2")
             || name_eq_lit(n, "heap_realloc")
             || name_eq_lit(n, "__sounio_seq_push")
             || name_eq_lit(n, "__sounio_seq_push_scalar")
@@ -42180,7 +42296,7 @@ fn checker_expr_is_int_literal_like(e: Expr) -> bool {
 // test: the accumulated int_val has already wrapped by the time the AST exists.
 fn checker_expr_is_decimal_band_literal(e: Expr) -> bool with Mut, Panic {
     if e.kind != ExprKind::ExprIntLit { return false }
-    parser_span_int_literal_u64_band(e.span.start, e.span.end)
+    e.f128_lit_exact
 }
 
 // Signed narrow machine integers: the targets into which a decimal band literal
@@ -52981,6 +53097,8 @@ impl Checker {
 
         // Push scope for parameters
         let read_start = borrow_read_snapshot(&!c.borrows)
+        let prior_uses = c.borrows.uses
+        c.borrows.uses = None
         let outer_borrow_count = c.borrows.count
         type_env_push_scope_mut(&!c.env)
         c.borrows = c.borrows.push_scope()
@@ -53046,7 +53164,7 @@ impl Checker {
 
         // An outer linear binding is captured exactly when checking the closure body
         // transfers it from owned to consumed. Closure parameters start after this range.
-        let observed_owners = borrow_read_dependencies(&c.borrows, &read_start)
+        let observed_owners = borrow_finish_closure_reads(&!c.borrows, &read_start, prior_uses)
         var capture_linear = false
         var capture_linear_count: i64 = 0
         var capture_i: i64 = 0
@@ -54176,8 +54294,10 @@ fn s3b_check_template_instance_method_call_inplace(c: *mut Checker, e: Expr, bas
         effective_return_type = s3b_subst_inplace((*c).structs, sig.return_type, all_names, all_args)
     }
     S3B_FN_SIGS = saved_fn_sigs
+    var prior_loans: [i64; 128] = [0; 128]
+    checker_snapshot_call_loans(c, &!prior_loans)
     checker_check_call_args_inplace(c, expr_list_handle(e.args), fn_param_list_handle(effective_params), sig.param_count, e.span, 0 - 1)
     checker_check_callee_effects_named_inplace(c, e.span, sig.effects, sig.effect_count, sig.name)
-    checker_release_call_arg_borrows_inplace(c, e.args, effective_params)
+    checker_release_new_call_loans(c, e.args, effective_params, &prior_loans)
     effective_return_type
 }
