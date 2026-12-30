@@ -4,6 +4,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"
+source scripts/lib/classify_compile.sh
 export SOUNIO_STDLIB_PATH="${SOUNIO_STDLIB_PATH:-$ROOT/stdlib}"
 RAW="${MADAROS_RAW_BIN:-${SOUNIO_MADAROS_BIN:-}}"
 [[ -n "$RAW" && -x "$RAW" ]] || { echo "set MADAROS_RAW_BIN to a Madaros ELF" >&2; exit 2; }
@@ -187,10 +188,12 @@ pub fn boxed(x: i64) -> i64 with IO, Alloc, Mut, Panic {
 SIO
 for kind in global heap; do
   for ext in obj so; do
-    if "$RAW" "--emit-$ext" "$WORK/$kind.sio" -o "$WORK/$kind.$ext" >"$WORK/reject" 2>&1; then
-      fail "$kind unexpectedly accepted for $ext"
+    rc=0
+    timeout 60 "$RAW" "--emit-$ext" "$WORK/$kind.sio" -o "$WORK/$kind.$ext" >"$WORK/reject" 2>&1 || rc=$?
+    if ! sounio_expect_refusal "$rc" "$WORK/reject" "$WORK/$kind.$ext" 'error: hosted ELF cannot'; then
+      cat "$WORK/reject" >&2
+      fail "wrong $kind rejection for $ext"
     fi
-    grep -Fq 'error: hosted ELF cannot' "$WORK/reject" || { cat "$WORK/reject"; fail "wrong $kind rejection"; }
     [[ ! -e "$WORK/$kind.$ext" ]] || fail "partial $ext for $kind"
   done
 done
