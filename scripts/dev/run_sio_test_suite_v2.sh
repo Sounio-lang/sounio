@@ -737,6 +737,24 @@ _run_test_case() {
         esac
     fi
     
+    # Pinned NS originals must fail compilation in production. Verify their
+    # exact refusal and independently execute the positive partner. Neither
+    # failure nor success goes through the historical xfail classification.
+    if [[ "$suite_engine" == madaros && -n "${ns_controls[$rel_file]:-}" ]]; then
+        local ns_result ns_start=$SECONDS
+        if ns_result=$(python3 "$ROOT_DIR/scripts/ci/engine_parity_pairs.py" \
+                --suite-check "$rel_file" "$probe_bin" "$timeout_val" 2>&1); then
+            write_result pass "$ns_result" pass "$((SECONDS - ns_start))" ""
+        else
+            write_result fail "${ns_result: -600}" fail "$((SECONDS - ns_start))" ""
+        fi
+        if [[ -n "${SOUNIO_TEST_RESULTS_DIR:-}" ]]; then
+            printf '%s\n' "$ns_result" > "$SOUNIO_TEST_RESULTS_DIR/result_$idx.log"
+            cp "$output_file" "$SOUNIO_TEST_RESULTS_DIR/"
+        fi
+        return
+    fi
+
     # Skip tests with no annotation
     if ! $is_run_pass && ! $is_compile_fail && ! $is_check_only && ! $is_typecheck_fail; then
         write_result skip "no-annotation"
@@ -1231,6 +1249,12 @@ fi
 # regression that fails a DIFFERENT way (a new SIGSEGV, a wrong answer) still reports
 # as a fresh fail instead of being silently absorbed by an old entry that was about
 # something else. Plain `path` entries (most of the file) are unchecked, as before.
+declare -A ns_controls=()
+if [[ "$suite_engine" == madaros ]]; then
+    ns_paths=$(python3 "$ROOT_DIR/scripts/ci/engine_parity_pairs.py" --suite-controls) || exit 1
+    while IFS= read -r path; do ns_controls["$path"]=1; done <<<"$ns_paths"
+fi
+
 KNOWN_FAILURES_FILE="${SOUNIO_TEST_KNOWN_FAILURES_FILE:-}"
 declare -A KNOWN_FAILURE_MAP=()
 declare -A KNOWN_FAILURE_REASON_MAP=()

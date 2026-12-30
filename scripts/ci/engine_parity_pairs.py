@@ -87,7 +87,10 @@ def observe(compiler, madaros, path, expected, timeout):
         log = build.stdout + build.stderr
         if isinstance(expected, tuple):
             require(build.returncode == 1 and not elf.exists()
-                    and all(x.encode() in log for x in expected),
+                    and all(x.encode() in log for x in expected)
+                    and (not (madaros and path.stem.startswith("ns_")) or
+                         all(any(line.startswith(b"error" + x.encode()) for line in log.splitlines())
+                             for x in expected)),
                     f"{label} expected refusal {expected}, got {build.returncode}: {log[-600:]!r}")
             return
         require(build.returncode == 0 and elf.is_file(), f"{label} build failed: {log[-600:]!r}")
@@ -122,18 +125,55 @@ def check_trace(stem, trace):
     require(valid, f"{stem} provenance mismatch: calls={calls}")
 
 
+def trace_partner(stem, mad, seconds):
+    path = f"tests/run-pass/parity_pair_{stem}.sio"
+    result = subprocess.run([mad, "check", path], capture_output=True, text=True,
+                            timeout=seconds, check=True,
+                            env={**os.environ, "SOUNIO_NS_TRACE": "1"})
+    check_trace(stem, result.stdout + result.stderr)
+
+
+def suite_controls():
+    # The overflow witness is trace-only, without a run-pass annotation.
+    # The other five files retain their historical headers byte for byte.
+    pins = json.loads((ROOT / "tests/engine_parity_controls.json").read_text())
+    paths = {}
+    for stem in CONTROL:
+        if stem.startswith("ns_") and stem != "ns_env_join_overflow_trace":
+            original = PASS / f"{stem}.sio"
+            require(hashlib.sha256(original.read_bytes()).hexdigest() == pins[stem],
+                    f"changed control {stem}")
+            paths[str(original.relative_to(ROOT))] = stem
+    require(len(paths) == 5, "missing NS suite controls")
+    return paths
+
+
+def suite_check(path, mad, seconds):
+    require(not os.environ.get("SOUNIO_NS_DISABLE"), "default noise checker required")
+    stem = suite_controls()[path]
+    expected = CONTROL[stem][1]
+    require(isinstance(expected, tuple) and "[E230]" in expected, "missing N3 refusal")
+    observe(mad, True, ROOT / path, expected, seconds)
+    trace_partner(stem, mad, seconds)
+    observe(mad, True, PASS / f"parity_pair_{stem}.sio", expected_output(stem), seconds)
+    print(f"{stem}: refused {expected}, trace and executable partner passed")
+
+
 def main():
     os.chdir(ROOT)
+    if sys.argv[1:] == ["--suite-controls"]:
+        print(*suite_controls(), sep="\n")
+        return
+    if sys.argv[1] == "--suite-check":
+        path, mad, timeout = sys.argv[2:]
+        suite_check(path, mad, int(timeout))
+        return
     lean, mad, seconds, matrix = sys.argv[1:]
     require(not os.environ.get("SOUNIO_NS_DISABLE"), "default noise checker required")
     count = check_inventory(read_rows(Path(matrix)))
     for stem, original in CONTROL.items():
         if stem.startswith("ns_"):
-            path = f"tests/run-pass/parity_pair_{stem}.sio"
-            result = subprocess.run([mad, "check", path], capture_output=True, text=True,
-                                    timeout=int(seconds), check=True,
-                                    env={**os.environ, "SOUNIO_NS_TRACE": "1"})
-            check_trace(stem, result.stdout + result.stderr)
+            trace_partner(stem, mad, int(seconds))
         for index, compiler in enumerate([lean, mad]):
             observe(compiler, index == 1, PASS / f"{stem}.sio", original[index], int(seconds))
             observe(compiler, index == 1, PASS / f"parity_pair_{stem}.sio",
