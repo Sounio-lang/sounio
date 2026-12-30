@@ -19,7 +19,7 @@ source scripts/lib/resolve_souc.sh
 sounio_require_souc
 work=$(mktemp -d)
 src=examples/epistemic/runtime_study
-for name in writer reader pair; do
+for name in writer reader discover pair; do
     "$SOUC_BIN" build "$src/$name.sio" -o "$work/$name"
 done
 (
@@ -29,11 +29,13 @@ done
     ./reader
     printf x >>study.dat
     ./reader
+    ./discover
     ./pair
 )
 # study 42 contrast -7
 # study 42 contrast -7
 # study 43 failure 1
+# study 42 contrast -7
 # 12 -1 42
 ```
 
@@ -55,10 +57,20 @@ requires the same study, compare their IDs as in [pair.sio](pair.sio).
   the full requested ID and the local relation before delivering a witness.
   They use the same [V4 file format](../evidence_records/README.md) as
   the statically indexed operations.
+* [`discover_study("FCausalEffect",path)`](discover.sio) requires Epistemic
+  and IO. Use it when the family is known but the study ID is stored only
+  in the record. The optional named `ceiling` follows the same rules as
+  replay. The compiler reads the ID from the same buffer as the observations,
+  requires a positive i64, matches the rest of the contract and recomputes
+  the result. The attempt exposes the ID only on success. Both malformed
+  records (failure 1) and false premises (failure 2) report ID zero.
+  A different positive ID on an otherwise valid record is accepted as a
+  different study. Use `replay_study` to enforce a known ID. Neither operation
+  authenticates the issuer.
 * `resolve_study(t,accepted,failed)` consumes the attempt once. The two
-  [handlers](handlers.sio) take the requested i64 ID followed by a witness
-  or a linear failure for the declared family. On failure that ID describes
-  the request, even when invalid. It does not establish who produced a file.
+  [handlers](handlers.sio) take the i64 ID followed by a witness
+  or a linear failure for the declared family. For operations with a requested
+  ID, that ID is returned even when invalid. Discovery has no requested ID.
   `resolve_evidence` remains available for handlers that only need the packet.
 * `study_id` projects the ID from a runtime witness or a frozen runtime
   payload. Static payloads use `seal_id` and `seal_family`.
@@ -86,7 +98,12 @@ producer and consumer, compares static and runtime files, runs two worker
 join modes, and exercises invalid contracts. [RuntimeStudy.lean](../../../formal/RuntimeStudy.lean)
 proves the exact delivery criterion for a supplied relation result, rejection
 of different IDs, round trips, disjoint type tags and preservation of the
-study during packing. Tests exercise the IR, process transport and native
+study during packing. The discovery theorems characterize the pair
+of ID and value and prove that the released ID is nonzero exactly when
+replay at the recorded ID succeeds, given the computed relation result.
+The gate changes every fixed word of a policy contract separately, checks
+the two ID boundaries outside the domain and exercises both failure codes.
+Tests exercise the IR, process transport and native
 code. These IDs do not authenticate a physical instrument or establish
 freshness, calibration or chain of custody.
 
@@ -94,3 +111,64 @@ Set `SOUNIO_TRACE_RECORDS=1` to inject file sync, link and directory sync
 errors via strace. In all three cases the example reports failure 1 for
 study 42. Only the last case leaves a visible record. The gate compares
 its bytes and replays it before accepting the recovery behavior.
+
+## Read a file whose family is unknown
+
+A program can handle several kinds of evidence on the same input path.
+The [reader](route.sio) below accepts a contrast or an acquisition policy.
+
+```sio
+let value = route_study("incoming.evd", rejected,
+    FCausalEffect: accepted, FAcquisitionPolicy: policy)
+```
+
+Declare each supported built-in family once. The optional final
+`ceiling: 10000` sets one common observation ceiling. The path expression
+runs once. The reader opens the file once and reads at most one byte
+beyond the largest declared record to detect excess data. It closes the
+descriptor before decoding and frees the buffer before calling either
+handler. All candidates use the same bytes. The reader checks
+the complete V4 contract for each candidate of matching size. Family
+labels select locally compiled relations. The file cannot add an arm.
+A new call can observe a different file.
+
+Each named receiver takes an i64 study ID and a
+`FiniteEvidence<Family,RuntimeStudy>` for its label. Only the selected
+receiver runs, after the ID, computation and signed claim pass validation.
+If nothing qualifies, the fallback takes one i64 reason. Code 1 covers
+unreadable input, unknown contracts, invalid domains and inconsistent
+claims. Code 2 reports a failed premise of a matched model. Neither
+failure supplies a witness or study ID.
+
+The call requires IO, Epistemic and the effects of all receivers.
+All functions must return i64 or the same exact evidence payload type.
+The [payload example](route_payload.sio) uses a separately validated
+reserve from study 42. It returns that reserve on failure even if the
+rejected file names another study. This is an application recovery choice.
+
+```sh
+for name in route route_payload; do
+    "$SOUC_BIN" build "$src/$name.sio" -o "$work/$name"
+done
+(
+    cd "$work"
+    cp contrast.evd incoming.evd
+    ./route
+    ./route_payload
+)
+# study 42 contrast -7
+# 42 5
+```
+
+Run `SOUNIO_TRACE_RECORDS=1 bash scripts/ci/study_route_gate.sh` with
+the same prerequisites plus strace. One generated reader covers all 49
+built-in models. The gate compares the handler, ID and value for all four
+writer/reader architecture combinations. It traces the descriptor and buffer on a last-arm match, a false
+premise and a malformed signed claim on x86-64 and checks rejected signatures, effects and duplicate labels.
+
+[StudyRoute.lean](../../../formal/StudyRoute.lean) proves that the encoded
+V4 body uniquely determines a local contract, characterizes selection
+and successful delivery, and proves invariance under reordering. These
+proofs assume parsed fields and a supplied model evaluation. Native
+tests exercise parsing, code generation and IO. The operation does not
+verify instrument identity, calibration or freshness.

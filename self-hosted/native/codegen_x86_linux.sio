@@ -7,9 +7,9 @@
 module native::codegen_x86_linux
 
 use parser::ast::{Name}
-use linker::ffi_library::{ffi_implicit_library, ffi_library_soname, ffi_binding_library, ffi_binding_name, ffi_binding_abi}
+use linker::ffi_library::{ffi_linux_musl, ffi_implicit_library, ffi_library_soname, ffi_binding_library, ffi_binding_name, ffi_binding_abi}
 use lexer::span::{srcmap_line, srcmap_col, srcmap_embed_len, srcmap_embed_byte}
-use ir::ir::{IrModule, IrFunction, IrInstr, IrOpcode, IR_A_SRC_SITE, IR_MAX_FUNCS, IR_MAX_STRINGS, IR_MAX_VREGS, IR_CONST_I64_ARRAY_FLAG, IR_CONST_I64_POOL_CAP, ir_const_i64_pool_at, IR_FLOAT_REG_MARKER_FLAG, IR_GLOBAL_NONREF_STORE_FLAG, IR_BOX_ALLOC_FLAG, IR_ALLOC_SLICE_VIEW, IR_SLICE_VIEW_LENGTH, IR_SLICE_BACKING_BASE, IR_ALLOC_PACKED_I8, IR_ALLOC_PACKED_U8, IR_ALLOC_LIKE_SOURCE, IR_XOR_TWIST_CAYLEY_DICKSON_SIGN, IR_XOR_CANDIDATE_AUTO, ir_reg_count_is_valid, ir_function_regs_are_valid, ir_xor_convolution_s, ir_name_eq, BSS_BASE_LINUX, IR_STRATEGY_BSS_GLOBAL, BSS_INIT_STRING_MAGIC, ir_bss_packed_header_needed, IR_VALIDATE_FAIL_DST, IR_VALIDATE_FAIL_INSTR, IR_VALIDATE_FAIL_OP, IR_VALIDATE_FAIL_SRC1, IR_VALIDATE_FAIL_SRC2}
+use ir::ir::{ir_fn_name_eq_at, IrModule, IrFunction, IrInstr, IrOpcode, IR_A_SRC_SITE, IR_MAX_FUNCS, IR_MAX_STRINGS, IR_MAX_VREGS, IR_CONST_I64_ARRAY_FLAG, IR_CONST_I64_POOL_CAP, ir_const_i64_pool_at, IR_FLOAT_REG_MARKER_FLAG, IR_GLOBAL_NONREF_STORE_FLAG, IR_BOX_ALLOC_FLAG, IR_ALLOC_SLICE_VIEW, IR_SLICE_VIEW_LENGTH, IR_SLICE_BACKING_BASE, IR_ALLOC_PACKED_I8, IR_ALLOC_PACKED_U8, IR_ALLOC_LIKE_SOURCE, IR_XOR_TWIST_CAYLEY_DICKSON_SIGN, IR_XOR_CANDIDATE_AUTO, ir_reg_count_is_valid, ir_function_regs_are_valid, ir_xor_convolution_s, ir_name_eq, BSS_BASE_LINUX, IR_STRATEGY_BSS_GLOBAL, BSS_INIT_STRING_MAGIC, ir_bss_packed_header_needed, IR_VALIDATE_FAIL_DST, IR_VALIDATE_FAIL_INSTR, IR_VALIDATE_FAIL_OP, IR_VALIDATE_FAIL_SRC1, IR_VALIDATE_FAIL_SRC2}
 use native::encode::*
 use native::elf::*
 use native::aarch64::*
@@ -2558,15 +2558,26 @@ fn native_v2_emit_ffi_resolver(nc: &! NativeCompiler) with Mut, Panic, Div {
     nc_emit_mov_rdi_rax(nc)
     nc_emit_lea_rax_rbp_disp32(nc, dl_info)
     nc_emit_mov_reg_reg(nc, 6, 0)
-    nc_emit_lea_rax_rbp_disp32(nc, symbol_map)
-    nc_emit_mov_rdx_rax(nc)
-    nc_emit_mov_reg_imm(nc, 1, 2) // RTLD_DL_LINKMAP
-    native_v2_emit_ffi_loader_call(nc, make_name("dladdr1"))
+    if ffi_linux_musl() {
+        native_v2_emit_ffi_loader_call(nc, make_name("dladdr"))
+    } else {
+        nc_emit_lea_rax_rbp_disp32(nc, symbol_map)
+        nc_emit_mov_rdx_rax(nc)
+        nc_emit_mov_reg_imm(nc, 1, 2) // RTLD_DL_LINKMAP
+        native_v2_emit_ffi_loader_call(nc, make_name("dladdr1"))
+    }
     nc_emit_byte(nc, 0x85); nc_emit_byte(nc, 0xc0) // test eax, eax
     nc_emit_jz_rel32(nc)
     let no_symbol_map = (*nc).code.len - 4
     nc_emit_load_rbp_disp32_reg(nc, 1, library_map)
-    nc_emit_load_rbp_disp32_rax(nc, symbol_map)
+    if ffi_linux_musl() {
+        // musl has dladdr but no dladdr1. Compare the defining DSO base
+        // (Dl_info.dli_fbase) with link_map.l_addr from the declared handle.
+        nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x8b); nc_emit_byte(nc, 0x09) // mov rcx,[rcx]
+        nc_emit_load_rbp_disp32_rax(nc, dl_info + 8)
+    } else {
+        nc_emit_load_rbp_disp32_rax(nc, symbol_map)
+    }
     nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x39); nc_emit_byte(nc, 0xc8) // cmp rax, rcx
     nc_emit_jnz_rel32(nc)
     let wrong_library = (*nc).code.len - 4
@@ -4366,6 +4377,7 @@ fn emit_store_rax_runtime_context_field_into(nc: &! NativeCompiler, field_offset
 }
 
 fn emit_load_runtime_context_ptr_rbx_into(nc: &! NativeCompiler) with Mut, Panic, Div {
+    if (*nc).hosted_output { (*nc).ir_validation_failed = true; return }
     let disp_pos = (*nc).code.len + 3
     nc_emit_mov_rbx_rip_disp32(nc, 0)
     nc_add_data_section_reloc(nc, disp_pos, (*nc).runtime_context_slot_offset)
@@ -5171,8 +5183,13 @@ fn emit_builtin_print_str(nc: NativeCompiler) -> NativeCompiler with Mut, Panic,
 }
 
 fn emit_stdout_write_syscall_linux_into(nc: &! NativeCompiler) with Mut, Panic, Div {
-    emit_load_runtime_context_field_rax_into(nc, runtime_context_field_stdout_fd())
-    nc_emit_mov_rdi_rax(nc)
+    if (*nc).hosted_output {
+        // No Sounio startup trampoline initializes a context in a C host.
+        nc_emit_mov_reg_imm(nc, 7, 1)
+    } else {
+        emit_load_runtime_context_field_rax_into(nc, runtime_context_field_stdout_fd())
+        nc_emit_mov_rdi_rax(nc)
+    }
     nc_emit_mov_rax_imm(nc, 1)
     nc_emit_syscall(nc)
 }
@@ -6756,6 +6773,7 @@ fn rgn_patch_to(nc: &! NativeCompiler, at: i64, target: i64) with Mut, Panic, Di
 // recognises (`mov rbx, [rip+d]` among them) and silently skips any other: a
 // `mov rcx, [rip+d]` stays `[rip+0]`. rbx itself is preserved.
 fn rgn_emit_load_ctx(nc: &! NativeCompiler, r: i64) with Mut, Panic, Div {
+    if (*nc).hosted_output { (*nc).ir_validation_failed = true; return }
     if r != 3 { nc_emit_byte(nc, 0x53) }  // push rbx
     let disp_pos = (*nc).code.len + 3
     nc_emit_mov_rbx_rip_disp32(nc, 0)
@@ -25076,7 +25094,7 @@ fn native_v2_write_min_elf64_to_file(output_path: string, nc: &! NativeCompiler,
     }
 
     let interp_off: i64 = 512
-    let interp_len: i64 = 28
+    let interp_len: i64 = if ffi_linux_musl() { 25 } else { 28 }
 
     var phnum: i64 = 2
     if rodata_len > 0 { phnum = phnum + 1 }
@@ -25217,7 +25235,11 @@ fn native_v2_build_elf_image_into(nc: &! NativeCompiler, base_addr: i64, entry_o
     native_v2_file_emit_phdr(phoff, 0x6474e551, 6, 0, 0, 0, 0, 16)
 
     if needs_dyn {
-        native_v2_elf_write_cstr(interp_off, "/lib64/ld-linux-x86-64.so.2")
+        if ffi_linux_musl() {
+            native_v2_elf_write_cstr(interp_off, "/lib/ld-musl-x86_64.so.1")
+        } else {
+            native_v2_elf_write_cstr(interp_off, "/lib64/ld-linux-x86-64.so.2")
+        }
     }
 
     var i: i64 = 0
@@ -27150,8 +27172,8 @@ fn finalize_elf64_relocatable(
     data: StringTable,
     rela: RelaSection,
     symbols: SymbolData,
-    fn_offsets: [i64; 16384],
-    fn_count: i64
+    fn_count: i64,
+    import_count: i64
 ) -> Elf64Binary with Mut, Panic, Div {
     var bin = elf_binary_new()
 
@@ -27215,10 +27237,26 @@ fn finalize_elf64_relocatable(
     // function symbols (STT_FUNC=2, STB_GLOBAL=1, shndx=.text=1)
     var fi = 0
     while fi < fn_count {
-        let fn_name_off = NC_SYM_NAME_OFFSETS[fi as usize]
-        let fn_off = fn_offsets[fi as usize]
-        emit_symtab_entry_ref(&! bin, fn_name_off, 2, 1, sec_text, fn_off, 0)
+        // Read the streaming table in place. Passing this 128 KiB array
+        // by value shifts symbol addresses in a Madaros-built compiler.
+        let fn_off = NC_FN_OFFSETS[fi as usize]
+        if fn_off < 0 || fn_off >= code.len { return elf_binary_new() }
+        // Anonymous local targets cannot interpose on a real C import.
+        emit_symtab_entry_ref(&! bin, 0, 2, 0, sec_text, fn_off, 0)
         fi = fi + 1
+    }
+    var ex: i64 = 0
+    while ex < NC_HOST_COUNT {
+        let idx = NC_HOST_INDEX[ex as usize]
+        emit_symtab_entry_ref(&! bin, NC_SYM_NAME_OFFSETS[idx as usize], 2, 1, sec_text, NC_HOST_ENTRY[ex as usize], 0)
+        ex = ex + 1
+    }
+    // The wrappers are defined here. Their loader calls bind through
+    // undefined GOT symbols supplied by the final ELF link.
+    var imp: i64 = 0
+    while imp < import_count {
+        emit_symtab_entry_ref(&! bin, NC_SYM_NAME_OFFSETS[(fn_count + imp) as usize], 2, 1, 0, 0, 0)
+        imp = imp + 1
     }
     let symtab_size = bin.len - symtab_offset
 
@@ -27293,7 +27331,7 @@ fn finalize_elf64_relocatable(
     }
     // .symtab (sh_link=.strtab, sh_info=first_global_sym_idx)
     emit_section_header_ref(&! bin, 21, sht_symtab, 0,
-        0, symtab_offset, symtab_size, sec_strtab, sym_first_fn, 8, 24)
+        0, symtab_offset, symtab_size, sec_strtab, sym_first_fn + fn_count, 8, 24)
     // .strtab
     emit_section_header_ref(&! bin, 29, sht_strtab, 0,
         0, strtab_offset, strtab_size, 0, 0, 1, 0)
@@ -27311,20 +27349,159 @@ fn finalize_elf64_relocatable(
     bin
 }
 
+// SysV splits integer and SSE arguments into independent register banks.
+// The internal ABI uses one word per argument, including f64 bits.
+fn hosted_arg_reg(i: i64) -> i64 {
+    if i == 0 { return 7 }
+    if i == 1 { return 6 }
+    if i == 2 { return 2 }
+    if i == 3 { return 1 }
+    if i == 4 { return 8 }
+    9
+}
+
+fn hosted_entry(c: &! NativeCompiler, f: &IrFunction, fi: i64) -> bool with Mut, Panic, Div {
+    if NC_HOST_COUNT >= 65 || (*f).param_count > 6 || (*f).is_sret != 0 ||
+       (*f).wide_param_limbs != 0 || (*f).wide_return_bits != 0 || (*f).f128_param_mask != 0 ||
+       (*f).return_fixed_array_len > 0 || (*f).returns_float > 1 || (*f).returns_float < 0 ||
+       (*f).ffi_binding > 0 || (*f).compile_strategy == IR_STRATEGY_EXTERN { return false }
+    let target = NC_FN_OFFSETS[fi as usize]
+    if target < 0 || target >= (*c).code.len { return false }
+    NC_HOST_INDEX[NC_HOST_COUNT as usize] = fi
+    NC_HOST_ENTRY[NC_HOST_COUNT as usize] = (*c).code.len
+    NC_HOST_COUNT = NC_HOST_COUNT + 1
+    // Save rbx and r12..r15. Five pushes align rsp before the call.
+    // The ordinary function prologue already saves rbp.
+    nc_emit_byte(c, 0x53)
+    var r: i64 = 4
+    while r < 8 {
+        nc_emit_byte(c, 0x41)
+        nc_emit_byte(c, 0x50 + r)
+        r = r + 1
+    }
+    // Move right to left so no incoming integer argument is overwritten.
+    var i: i64 = 0
+    var floats: i64 = 0
+    while i < (*f).param_count {
+        if ir_float_bits_get(f, (*f).param_regs[i as usize]) { floats = floats + 1 }
+        i = i + 1
+    }
+    while i > 0 {
+        i = i - 1
+        let dst = hosted_arg_reg(i)
+        if ir_float_bits_get(f, (*f).param_regs[i as usize]) {
+            floats = floats - 1
+            // movq r64, xmmN
+            nc_emit_byte(c, 0x66)
+            nc_emit_byte(c, 0x48 + dst / 8)
+            nc_emit_byte(c, 0x0f)
+            nc_emit_byte(c, 0x7e)
+            nc_emit_byte(c, 0xc0 + 8 * floats + dst % 8)
+        } else if floats > 0 {
+            rgn_emit_mov(c, dst, hosted_arg_reg(i - floats))
+        }
+    }
+    nc_emit_byte(c, 0xe8)
+    let disp = target - (*c).code.len - 4
+    nc_emit_u32_le(c, disp)
+    if (*f).returns_float == 1 { nc_emit_movq_xmm0_rax(c) }
+    while r > 4 {
+        r = r - 1
+        nc_emit_byte(c, 0x41)
+        nc_emit_byte(c, 0x58 + r)
+    }
+    nc_emit_pop_rbx(c)
+    nc_emit_byte(c, 0xc3)
+    true
+}
+
 // Compile module to ET_REL relocatable .o (no entry trampoline, no reloc patching)
-fn compile_module_for_obj(nc: NativeCompiler, module: &IrModule) -> NativeCompiler with Mut, Panic, Div, Alloc {
+fn compile_module_for_obj(nc: NativeCompiler, module: &IrModule, include_main: bool) -> NativeCompiler with IO, Mut, Panic, Div, Alloc {
     var c = x86_compile_module_streaming_begin(nc, module)
+    c.hosted_output = true
+    NC_HOST_COUNT = 0
+    if (*module).bss_total_size != 0 || (*module).export_count > 64 {
+        println("error: hosted ELF cannot represent fixed-address globals or excess exports")
+        c.ir_validation_failed = true
+        return c
+    }
+    var main_idx: i64 = -1
     var fi = 0
     while fi < module.fn_count {
-        c = compile_ir_function(c, ir_fn_get(module, fi as usize), fi)
+        let f = ir_fn_get(module, fi)
+        if include_main && name_is_main(f.name) { main_idx = fi }
+        if !compile_ir_function_v2_from_ir_into(&! c, &f, fi) {
+            c.ir_validation_failed = true
+            return c
+        }
         fi = fi + 1
     }
+    if c.ir_validation_failed {
+        println("error: hosted ELF cannot access the standalone runtime context")
+        return c
+    }
+    var ei: i64 = 0
+    while ei < (*module).export_count {
+        let en = (*module).export_names[ei as usize]
+        fi = 0
+        while fi < (*module).fn_count && !ir_fn_name_eq_at(module, fi, &en) { fi = fi + 1 }
+        if fi >= (*module).fn_count { c.ir_validation_failed = true; return c }
+        let ef = ir_fn_get(module, fi)
+        // A public extern is visible to Sounio importers but it is not
+        // a definition owned by this ELF file.
+        if ef.ffi_binding > 0 || ef.compile_strategy == IR_STRATEGY_EXTERN ||
+           (ef.instr_count == 0 && name_is_dynlink_extern(ef.name)) {
+            ei = ei + 1
+            continue
+        }
+        if !hosted_entry(&! c, &ef, fi) {
+            println("error: unsupported hosted ELF export signature")
+            c.ir_validation_failed = true
+            return c
+        }
+        if fi == main_idx { main_idx = -1 }
+        ei = ei + 1
+    }
+    if main_idx >= 0 {
+        let mf = ir_fn_get(module, main_idx)
+        if !hosted_entry(&! c, &mf, main_idx) { c.ir_validation_failed = true; return c }
+    }
+    // The declared provider stub uses the streaming emitter. Merge its
+    // separate constant pool and relocation sites into the object tables.
+    let base = c.rodata.len
+    if base + c.flat_rodata_len > 8192 || c.rodata_overflow_bytes_attempted > nc_flat_rodata_capacity() || c.code_overflow || c.relocs.overflow {
+        c.reloc_overflow = true
+        return c
+    }
+    var j: i64 = 0
+    while j < c.flat_rodata_len {
+        c.rodata.bytes[(base + j) as usize] = NC_BIG_RODATA[j as usize]
+        j = j + 1
+    }
+    c.rodata.len = base + c.flat_rodata_len
+    j = 0
+    while j < c.flat_reloc_count {
+        let site = NC_FLAT_RELOC_OFFSETS[j as usize]
+        let kind = NC_FLAT_RELOC_KIND_CODES[j as usize]
+        let target = NC_FLAT_RELOC_TARGET_INDICES[j as usize]
+        if kind == 1 {
+            c.relocs = add_call_reloc(c.relocs, site, target)
+        } else if kind == 2 {
+            c.relocs = add_rip_reloc(c.relocs, site, base + target)
+        } else if kind == 3 {
+            c.relocs = add_data_section_reloc(c.relocs, site, target)
+        } else {
+            c.reloc_overflow = true
+        }
+        j = j + 1
+    }
+    if c.relocs.overflow { c.reloc_overflow = true }
     c
 }
 
-pub(crate) fn compile_to_obj(module: &IrModule) -> Elf64Binary with Mut, Panic, Div, Alloc {
+pub(crate) fn compile_to_obj(module: &IrModule) -> Elf64Binary with IO, Mut, Panic, Div, Alloc {
     var nc = compiler_new()
-    nc = compile_module_for_obj(nc, module)
+    nc = compile_module_for_obj(nc, module, true)
 
     let has_rodata = nc.rodata.len > 0
     let has_data = nc.data.len > 0
@@ -27336,8 +27513,36 @@ pub(crate) fn compile_to_obj(module: &IrModule) -> Elf64Binary with Mut, Panic, 
         (if has_rodata { 3 } else { 2 })
     } else { 0 }
 
-    let rela = collect_rela_section(nc.relocs, sym_first_fn, sym_rodata, sym_data)
-    finalize_elf64_relocatable(nc.code, nc.rodata, nc.data, rela, nc.symbols, NC_FN_OFFSETS, nc.fn_count)
+    if nc.reloc_overflow || nc.ir_validation_failed || nc.ir_vreg_overflow || nc.relocs.count > 8192 / 24 {
+        return elf_binary_new()
+    }
+    var rela = collect_rela_section(nc.relocs, sym_first_fn, sym_rodata, sym_data)
+    // The declaration resolver emits RIP-relative indirect calls (FF 15).
+    // Carry their disp32 sites as R_X86_64_GOTPCREL, not PLT32. Library-only
+    // markers have no instruction site. The SONAME itself lives in .rodata.
+    var imported: i64 = 0
+    var ri: i64 = 0
+    while ri < nc.extern_relocs.count {
+        let er = nc.extern_relocs.entries[ri as usize]
+        if er.sym_len > 0 {
+            if er.offset < 0 || er.offset > nc.code.len - 4 || rela.len > 8192 - 24 { return elf_binary_new() }
+            let idx = native_v2_dynlink_sym_index(&nc, er.sym_buf, er.sym_len)
+            if idx <= 0 || idx > imported + 1 { return elf_binary_new() }
+            if idx > imported {
+                if nc.fn_count + imported >= IR_MAX_FUNCS || nc.symbols.strtab_len + er.sym_len >= 32768 {
+                    return elf_binary_new()
+                }
+                nc.symbols = symbol_data_add_name(nc.symbols, nc.fn_count + imported, er.sym_buf, er.sym_len)
+                imported = idx
+            }
+            let sym = sym_first_fn + nc.fn_count + NC_HOST_COUNT + idx - 1
+            rela = rela_emit_i64_le(rela, er.offset)
+            rela = rela_emit_i64_le(rela, sym * 4294967296 + 9)
+            rela = rela_emit_i64_le(rela, 0 - 4)
+        }
+        ri = ri + 1
+    }
+    finalize_elf64_relocatable(nc.code, nc.rodata, nc.data, rela, nc.symbols, nc.fn_count, imported)
 }
 
 // Sprint 110: ET_DYN shared object (.so) emission
@@ -27378,99 +27583,201 @@ fn so_emit_phdr(bin: &! Elf64Binary, p_type: i64, p_flags: i64, p_offset: i64, p
     elf_emit_u64_ref(bin, p_align)
 }
 
-fn finalize_elf64_shared(code: CodeBuffer, symbols: SymbolData, fn_offsets: [i64; 16384], export_names: [Name; 64], export_count: i64) -> Elf64Binary with Mut, Panic, Div {
-    var bin = elf_binary_new()
-    so_emit_dyn_elf_hdr(&! bin, 2)
-    let phdr0_pos = bin.len
-    so_emit_phdr(&! bin, 1, 5, 0, 0, 0, 0, 4096)
-    let phdr1_pos = bin.len
-    so_emit_phdr(&! bin, 2, 6, 0, 0, 0, 0, 8)
-    while bin.len < 4096 { elf_emit_byte_ref(&! bin, 0) }
-    let text_offset = bin.len
-    elf_emit_text_ref(&! bin, code.len)
-    while bin.len % 8 != 0 { elf_emit_byte_ref(&! bin, 0) }
-    let dynsym_offset = bin.len
-    emit_symtab_entry_ref(&! bin, 0, 0, 0, 0, 0, 0)
-    var dynstr_buf: [i8; 2048] = [0; 2048]
-    var dynstr_len: i64 = 1
-    var dynstr_name_offsets: [i64; 64] = [0; 64]
-    var ei = 0
-    while ei < export_count {
-        dynstr_name_offsets[ei as usize] = dynstr_len
-        let en = export_names[ei as usize]
-        var ni = 0
-        while ni < en.len {
-            if dynstr_len < 2048 { dynstr_buf[dynstr_len as usize] = en.buf[ni as usize]; dynstr_len = dynstr_len + 1 }
-            ni = ni + 1
-        }
-        if dynstr_len < 2048 { dynstr_buf[dynstr_len as usize] = 0; dynstr_len = dynstr_len + 1 }
-        emit_symtab_entry_ref(&! bin, dynstr_name_offsets[ei as usize], 2, 1, 1, 4096, 0)
-        ei = ei + 1
+// ET_DYN uses equal file offsets and virtual addresses. Resolve local calls
+// and constant references at link time. Only the writable GOT needs loader
+// relocations. The executable text never needs a dynamic write.
+fn so_emit_name(bin: &! Elf64Binary, name: Name) with Mut, Panic, Div {
+    var i: i64 = 0
+    while i < name.len {
+        elf_emit_byte_ref(bin, name.buf[i as usize] as i64)
+        i = i + 1
     }
-    let dynsym_size = bin.len - dynsym_offset
-    let dynsym_count = 1 + export_count
-    let dynstr_offset = bin.len
-    var dsi = 0
-    while dsi < dynstr_len { elf_emit_byte_ref(&! bin, dynstr_buf[dsi as usize] as i64); dsi = dsi + 1 }
-    let dynstr_size = dynstr_len
-    while bin.len % 4 != 0 { elf_emit_byte_ref(&! bin, 0) }
-    let hash_offset = bin.len
-    elf_emit_u32_ref(&! bin, 1)
-    elf_emit_u32_ref(&! bin, dynsym_count)
-    let bucket_val: i64 = if export_count > 0 { 1 } else { 0 }
-    elf_emit_u32_ref(&! bin, bucket_val)
-    elf_emit_u32_ref(&! bin, 0)
-    var ci = 1
-    while ci < dynsym_count { let next_ci: i64 = if ci + 1 < dynsym_count { ci + 1 } else { 0 }; elf_emit_u32_ref(&! bin, next_ci); ci = ci + 1 }
-    let hash_size = bin.len - hash_offset
-    while bin.len % 8 != 0 { elf_emit_byte_ref(&! bin, 0) }
-    let dynamic_offset = bin.len
-    elf_emit_u64_ref(&! bin, 4); elf_emit_u64_ref(&! bin, hash_offset)
-    elf_emit_u64_ref(&! bin, 5); elf_emit_u64_ref(&! bin, dynstr_offset)
-    elf_emit_u64_ref(&! bin, 6); elf_emit_u64_ref(&! bin, dynsym_offset)
-    elf_emit_u64_ref(&! bin, 10); elf_emit_u64_ref(&! bin, dynstr_size)
-    elf_emit_u64_ref(&! bin, 11); elf_emit_u64_ref(&! bin, 24)
-    elf_emit_u64_ref(&! bin, 0); elf_emit_u64_ref(&! bin, 0)
-    let dynamic_size = bin.len - dynamic_offset
-    let shstrtab_offset = bin.len
+    elf_emit_byte_ref(bin, 0)
+}
+
+fn so_dynamic_entry(bin: &! Elf64Binary, tag: i64, value: i64) with Mut, Panic, Div {
+    elf_emit_u64_ref(bin, tag)
+    elf_emit_u64_ref(bin, value)
+}
+
+fn finalize_elf64_shared(nc: &! NativeCompiler, module: &IrModule) -> Elf64Binary with Mut, Panic, Div {
+    var bin = elf_binary_new()
+    let libs = native_v2_dynlink_unique_lib_count(&(*nc))
+    let imports = native_v2_dynlink_unique_count(&(*nc))
+    let exports = NC_HOST_COUNT
+    if (*nc).reloc_overflow || (*nc).ir_validation_failed || (*nc).ir_vreg_overflow || (*module).bss_total_size != 0 { return bin }
+    if exports < 0 || exports > 64 || libs < 0 || libs > 32 || imports > 256 || native_v2_dynlink_conflicting_bindings(&(*nc)) { return bin }
+    let text = 4096
+    let ro = (text + (*nc).code.len + 7) / 8 * 8
+    let data = (ro + (*nc).rodata.len + 4095) / 4096 * 4096
+    let got = (data + (*nc).data.len + 7) / 8 * 8
+    let nsyms = 1 + exports + imports
+    // Bound dynamic entries, section names and headers before emitting bytes.
+    let str_max = native_v2_dynlink_dynstr_need(&(*nc)) + exports * 385
+    if got + imports * 32 + nsyms * 28 + str_max + libs * 16 + 2048 > 1048576 { return bin }
+    // Keep the same flat relocation path as native executables. The pool
+    // appended by compile_module_for_obj starts after any inline constants.
+    if (*nc).relocs.count != (*nc).flat_reloc_count { return bin }
+    let pool_offset = ro + (*nc).rodata.len - (*nc).flat_rodata_len
+    apply_relocations_into(nc, pool_offset, data)
+    if (*nc).reloc_unpatched_count != 0 { return bin }
+    var i: i64 = 0
+    while i < (*nc).extern_relocs.count {
+        let er = (*nc).extern_relocs.entries[i as usize]
+        if er.sym_len > 0 {
+            let idx = native_v2_dynlink_sym_index(&(*nc), er.sym_buf, er.sym_len)
+            if idx <= 0 || idx > imports || er.offset < 0 || er.offset > (*nc).code.len - 4 { return bin }
+            nc_patch_u32_le(nc, er.offset, got + (idx - 1) * 8 - text - er.offset - 4)
+        }
+        i = i + 1
+    }
+
+    so_emit_dyn_elf_hdr(&! bin, 4)
+    so_emit_phdr(&! bin, 1, 5, 0, 0, data, data, 4096)
+    let rw = bin.len
+    so_emit_phdr(&! bin, 1, 6, data, data, 0, 0, 4096)
+    let dyn = bin.len
+    so_emit_phdr(&! bin, 2, 6, 0, 0, 0, 0, 8)
+    emit_program_header_gnu_stack_ref(&! bin)
+    while bin.len < text { elf_emit_byte_ref(&! bin, 0) }
+    elf_emit_text_ref(&! bin, (*nc).code.len)
+    while bin.len < ro { elf_emit_byte_ref(&! bin, 0) }
+    i = 0
+    while i < (*nc).rodata.len {
+        elf_emit_byte_ref(&! bin, (*nc).rodata.bytes[i as usize] as i64)
+        i = i + 1
+    }
+    while bin.len < data { elf_emit_byte_ref(&! bin, 0) }
+    i = 0
+    while i < (*nc).data.len {
+        elf_emit_byte_ref(&! bin, (*nc).data.bytes[i as usize] as i64)
+        i = i + 1
+    }
+    while bin.len < got + imports * 8 { elf_emit_byte_ref(&! bin, 0) }
+
+    let strings = bin.len
+    var names: [i64; 321] = [0; 321]
+    var needed: [i64; 32] = [0; 32]
+    var seen: [bool; 64] = [false; 64]
     elf_emit_byte_ref(&! bin, 0)
-    elf_emit_byte_ref(&! bin, 46); elf_emit_byte_ref(&! bin, 116); elf_emit_byte_ref(&! bin, 101); elf_emit_byte_ref(&! bin, 120); elf_emit_byte_ref(&! bin, 116); elf_emit_byte_ref(&! bin, 0)
-    elf_emit_byte_ref(&! bin, 46); elf_emit_byte_ref(&! bin, 100); elf_emit_byte_ref(&! bin, 121); elf_emit_byte_ref(&! bin, 110); elf_emit_byte_ref(&! bin, 115); elf_emit_byte_ref(&! bin, 121); elf_emit_byte_ref(&! bin, 109); elf_emit_byte_ref(&! bin, 0)
-    elf_emit_byte_ref(&! bin, 46); elf_emit_byte_ref(&! bin, 100); elf_emit_byte_ref(&! bin, 121); elf_emit_byte_ref(&! bin, 110); elf_emit_byte_ref(&! bin, 115); elf_emit_byte_ref(&! bin, 116); elf_emit_byte_ref(&! bin, 114); elf_emit_byte_ref(&! bin, 0)
-    elf_emit_byte_ref(&! bin, 46); elf_emit_byte_ref(&! bin, 104); elf_emit_byte_ref(&! bin, 97); elf_emit_byte_ref(&! bin, 115); elf_emit_byte_ref(&! bin, 104); elf_emit_byte_ref(&! bin, 0)
-    elf_emit_byte_ref(&! bin, 46); elf_emit_byte_ref(&! bin, 100); elf_emit_byte_ref(&! bin, 121); elf_emit_byte_ref(&! bin, 110); elf_emit_byte_ref(&! bin, 97); elf_emit_byte_ref(&! bin, 109); elf_emit_byte_ref(&! bin, 105); elf_emit_byte_ref(&! bin, 99); elf_emit_byte_ref(&! bin, 0)
-    elf_emit_byte_ref(&! bin, 46); elf_emit_byte_ref(&! bin, 115); elf_emit_byte_ref(&! bin, 104); elf_emit_byte_ref(&! bin, 115); elf_emit_byte_ref(&! bin, 116); elf_emit_byte_ref(&! bin, 114); elf_emit_byte_ref(&! bin, 116); elf_emit_byte_ref(&! bin, 97); elf_emit_byte_ref(&! bin, 98); elf_emit_byte_ref(&! bin, 0)
-    let shstrtab_size = bin.len - shstrtab_offset
+    i = 0
+    while i < exports {
+        names[(i + 1) as usize] = bin.len - strings
+        so_emit_name(&! bin, ir_function_name_at(module, NC_HOST_INDEX[i as usize]))
+        i = i + 1
+    }
+    var lib_count: i64 = 0
+    i = 0
+    while i < (*nc).extern_relocs.count {
+        let er = (*nc).extern_relocs.entries[i as usize]
+        let lib = native_v2_dynlink_reloc_library(&er)
+        if !seen[lib as usize] {
+            seen[lib as usize] = true
+            needed[lib_count as usize] = bin.len - strings
+            lib_count = lib_count + 1
+            so_emit_name(&! bin, ffi_library_soname(lib))
+        }
+        if er.sym_len > 0 {
+            let idx = exports + native_v2_dynlink_sym_index(&(*nc), er.sym_buf, er.sym_len)
+            if names[idx as usize] == 0 {
+                names[idx as usize] = bin.len - strings
+                so_emit_name(&! bin, Name { buf: er.sym_buf, len: er.sym_len })
+            }
+        }
+        i = i + 1
+    }
+    let string_bytes = bin.len - strings
     while bin.len % 8 != 0 { elf_emit_byte_ref(&! bin, 0) }
-    let shoff = bin.len
-    let shnum: i64 = 7
-    let shstrndx: i64 = 6
+    let symbols = bin.len
+    emit_symtab_entry_ref(&! bin, 0, 0, 0, 0, 0, 0)
+    i = 0
+    while i < exports {
+        emit_symtab_entry_ref(&! bin, names[(i + 1) as usize], 2, 1, 1, text + NC_HOST_ENTRY[i as usize], 0)
+        i = i + 1
+    }
+    i = 0
+    while i < imports {
+        emit_symtab_entry_ref(&! bin, names[(exports + 1 + i) as usize], 2, 1, 0, 0, 0)
+        i = i + 1
+    }
+    let hash_off = bin.len
+    elf_emit_u32_ref(&! bin, 1)
+    elf_emit_u32_ref(&! bin, nsyms)
+    elf_emit_u32_ref(&! bin, if exports > 0 { 1 } else { 0 })
+    i = 0
+    while i < nsyms {
+        elf_emit_u32_ref(&! bin, if i > 0 && i < exports { i + 1 } else { 0 })
+        i = i + 1
+    }
+    let hash_bytes = bin.len - hash_off
+    while bin.len % 8 != 0 { elf_emit_byte_ref(&! bin, 0) }
+    let rela = bin.len
+    i = 0
+    while i < imports {
+        elf_emit_u64_ref(&! bin, got + i * 8)
+        elf_emit_u64_ref(&! bin, (exports + 1 + i) * 4294967296 + 6) // GLOB_DAT
+        elf_emit_u64_ref(&! bin, 0)
+        i = i + 1
+    }
+    let dynamic = bin.len
+    i = 0
+    while i < libs {
+        so_dynamic_entry(&! bin, 1, needed[i as usize])
+        i = i + 1
+    }
+    so_dynamic_entry(&! bin, 4, hash_off)
+    so_dynamic_entry(&! bin, 5, strings)
+    so_dynamic_entry(&! bin, 6, symbols)
+    so_dynamic_entry(&! bin, 10, string_bytes)
+    so_dynamic_entry(&! bin, 11, 24)
+    if imports > 0 {
+        so_dynamic_entry(&! bin, 7, rela)
+        so_dynamic_entry(&! bin, 8, imports * 24)
+        so_dynamic_entry(&! bin, 9, 24)
+    }
+    so_dynamic_entry(&! bin, 0, 0)
+    let dyn_bytes = bin.len - dynamic
+    elf_patch_u64_ref(&! bin, rw + 32, bin.len - data)
+    elf_patch_u64_ref(&! bin, rw + 40, bin.len - data)
+    elf_patch_u64_ref(&! bin, dyn + 8, dynamic)
+    elf_patch_u64_ref(&! bin, dyn + 16, dynamic)
+    elf_patch_u64_ref(&! bin, dyn + 24, dynamic)
+    elf_patch_u64_ref(&! bin, dyn + 32, dyn_bytes)
+    elf_patch_u64_ref(&! bin, dyn + 40, dyn_bytes)
+
+    let shstr = bin.len
+    elf_emit_byte_ref(&! bin, 0)
+    elf_builder_emit_cstr_ref(&! bin, ".text")
+    elf_builder_emit_cstr_ref(&! bin, ".rodata")
+    elf_builder_emit_cstr_ref(&! bin, ".data")
+    elf_builder_emit_cstr_ref(&! bin, ".got")
+    elf_builder_emit_cstr_ref(&! bin, ".dynstr")
+    elf_builder_emit_cstr_ref(&! bin, ".dynsym")
+    elf_builder_emit_cstr_ref(&! bin, ".hash")
+    elf_builder_emit_cstr_ref(&! bin, ".rela.dyn")
+    elf_builder_emit_cstr_ref(&! bin, ".dynamic")
+    elf_builder_emit_cstr_ref(&! bin, ".shstrtab")
+    let shstr_len = bin.len - shstr
+    while bin.len % 8 != 0 { elf_emit_byte_ref(&! bin, 0) }
+    elf_patch_u64_ref(&! bin, 40, bin.len)
+    elf_patch_u16_ref(&! bin, 60, 11)
+    elf_patch_u16_ref(&! bin, 62, 10)
     emit_section_header_ref(&! bin, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
-    emit_section_header_ref(&! bin, 1, 1, 6, 4096, text_offset, code.len, 0, 0, 16, 0)
-    emit_section_header_ref(&! bin, 7, 11, 2, dynsym_offset, dynsym_offset, dynsym_size, 3, 1, 8, 24)
-    emit_section_header_ref(&! bin, 15, 3, 2, dynstr_offset, dynstr_offset, dynstr_size, 0, 0, 1, 0)
-    emit_section_header_ref(&! bin, 23, 5, 2, hash_offset, hash_offset, hash_size, 2, 0, 4, 4)
-    emit_section_header_ref(&! bin, 29, 6, 3, dynamic_offset, dynamic_offset, dynamic_size, 3, 0, 8, 16)
-    emit_section_header_ref(&! bin, 38, 3, 0, 0, shstrtab_offset, shstrtab_size, 0, 0, 1, 0)
-    let total_size = bin.len
-    elf_patch_u64_ref(&! bin, 40, shoff)
-    elf_patch_u16_ref(&! bin, 60, shnum)
-    elf_patch_u16_ref(&! bin, 62, shstrndx)
-    elf_patch_u64_ref(&! bin, phdr0_pos + 8, 0)
-    elf_patch_u64_ref(&! bin, phdr0_pos + 16, 0)
-    elf_patch_u64_ref(&! bin, phdr0_pos + 24, 0)
-    elf_patch_u64_ref(&! bin, phdr0_pos + 32, total_size)
-    elf_patch_u64_ref(&! bin, phdr0_pos + 40, total_size)
-    elf_patch_u64_ref(&! bin, phdr1_pos + 8, dynamic_offset)
-    elf_patch_u64_ref(&! bin, phdr1_pos + 16, dynamic_offset)
-    elf_patch_u64_ref(&! bin, phdr1_pos + 24, dynamic_offset)
-    elf_patch_u64_ref(&! bin, phdr1_pos + 32, dynamic_size)
-    elf_patch_u64_ref(&! bin, phdr1_pos + 40, dynamic_size)
+    emit_section_header_ref(&! bin, 1, 1, 6, text, text, (*nc).code.len, 0, 0, 16, 0) // .text
+    emit_section_header_ref(&! bin, 7, 1, 2, ro, ro, (*nc).rodata.len, 0, 0, 8, 0) // .rodata
+    emit_section_header_ref(&! bin, 15, 1, 3, data, data, (*nc).data.len, 0, 0, 8, 0) // .data
+    emit_section_header_ref(&! bin, 21, 1, 3, got, got, imports * 8, 0, 0, 8, 8) // .got
+    emit_section_header_ref(&! bin, 26, 3, 2, strings, strings, string_bytes, 0, 0, 1, 0) // .dynstr
+    emit_section_header_ref(&! bin, 34, 11, 2, symbols, symbols, nsyms * 24, 5, 1, 8, 24) // .dynsym
+    emit_section_header_ref(&! bin, 42, 5, 2, hash_off, hash_off, hash_bytes, 6, 0, 4, 4) // .hash
+    emit_section_header_ref(&! bin, 48, 4, 2, rela, rela, imports * 24, 6, 0, 8, 24) // .rela.dyn
+    emit_section_header_ref(&! bin, 58, 6, 3, dynamic, dynamic, dyn_bytes, 5, 0, 8, 16) // .dynamic
+    emit_section_header_ref(&! bin, 67, 3, 0, 0, shstr, shstr_len, 0, 0, 1, 0) // .shstrtab
     bin
 }
 
-pub(crate) fn compile_to_shared(module: &IrModule) -> Elf64Binary with Mut, Panic, Div, Alloc {
+pub(crate) fn compile_to_shared(module: &IrModule) -> Elf64Binary with IO, Mut, Panic, Div, Alloc {
     var nc = compiler_new()
-    nc = compile_module_for_obj(nc, module)
-    finalize_elf64_shared(nc.code, nc.symbols, NC_FN_OFFSETS, module.export_names, module.export_count)
+    nc = compile_module_for_obj(nc, module, false)
+    finalize_elf64_shared(&! nc, module)
 }
