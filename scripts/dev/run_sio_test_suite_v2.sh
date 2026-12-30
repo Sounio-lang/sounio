@@ -410,38 +410,7 @@ KNOWN_FAILURE=0
 XPAS=0
 XPAS_LIST=""
 FLAKY=0
-VACUOUS_KNOWN=0
-VACUOUS_STALE=""
 ERRORS=""
-
-# Vacuous-expect-stdout/error-pattern baseline. The //@ expect-stdout: / //@
-# error-pattern: extraction below used to quote the whole `=~` pattern, which
-# makes bash treat it as a literal string instead of a regex, so the capture
-# group never captured and every such assertion matched vacuously (an empty
-# expected string always matches). Fixing the extraction (see the comment at
-# the expect_stdout/error_patterns parse loop) makes every test whose
-# annotation was actually wrong fail for real, for the first time -- these are
-# PRE-EXISTING wrong annotations, not regressions caused by the fix. Mirrors
-# scripts/ci/madaros_corpus_regression_gate.sh: compare the failure LIST
-# against a checked-in baseline (tests/vacuous_expect_baseline.txt) and
-# tolerate only entries already listed there, so the fix can land without
-# turning the required `full-test-suite` CI job red. Unlike
-# the per-engine failure manifest, this baseline is always active (not gated to
-# --format junit with no filter) so it also covers local/manual runs.
-#
-# Regenerate: SOUNIO_VACUOUS_BASELINE_REFRESH=1 bash scripts/run_sio_test_suite.sh
-VACUOUS_BASELINE_FILE="$ROOT_DIR/tests/vacuous_expect_baseline.txt"
-VACUOUS_REFRESH="${SOUNIO_VACUOUS_BASELINE_REFRESH:-0}"
-declare -A VACUOUS_BASELINE_MAP=()
-if [[ "$VACUOUS_REFRESH" != "1" && -f "$VACUOUS_BASELINE_FILE" ]]; then
-    while IFS= read -r line; do
-        line="${line%%#*}"
-        line="${line#"${line%%[![:space:]]*}"}"
-        line="${line%"${line##*[![:space:]]}"}"
-        [[ -z "$line" ]] && continue
-        VACUOUS_BASELINE_MAP["$line"]=1
-    done < "$VACUOUS_BASELINE_FILE"
-fi
 
 # JUnit XML output file
 JUNIT_FILE="${SOUNIO_TEST_JUNIT_FILE:-$ROOT_DIR/test-results.xml}"
@@ -533,7 +502,6 @@ _run_test_case() {
     local is_check_only=false
     local is_known_failure=false
     local is_flaky=false
-    local is_vacuous_baseline=false
     local timeout_val=30
     local skip_if=""
     local requires=""
@@ -661,14 +629,6 @@ _run_test_case() {
     if [[ -n "${KNOWN_FAILURE_MAP[$rel_file]:-}" ]]; then
         is_known_failure=true
         known_reason="${known_reason:-hardened diagnostics blocker manifest}"
-    fi
-
-    # See the VACUOUS_BASELINE_MAP loading comment above. Membership is
-    # recorded regardless of exit code, same as is_known_failure -- whether it
-    # counts as a tolerated failure (vxfail) or a "now passes, shrink the
-    # baseline" notice (vxpas) is decided once exit_code is known below.
-    if [[ "$VACUOUS_REFRESH" != "1" && -n "${VACUOUS_BASELINE_MAP[$rel_file]:-}" ]]; then
-        is_vacuous_baseline=true
     fi
 
     # Check filter
@@ -1099,9 +1059,6 @@ _run_test_case() {
         if $is_known_failure; then
             status="xpas"
             category="known-failure"
-        elif $is_vacuous_baseline; then
-            status="vxpas"
-            category="vacuous-baseline"
         elif $is_flaky; then
             status="pass"
             category="flaky"
@@ -1113,9 +1070,6 @@ _run_test_case() {
         if $is_known_failure; then
             status="xfail"
             category="known-failure"
-        elif $is_vacuous_baseline; then
-            status="vxfail"
-            category="vacuous-baseline"
         elif $is_flaky; then
             status="fail"
             category="flaky"
@@ -1402,10 +1356,6 @@ for path in sorted(Path(sys.argv[1]).glob("result_*.json")):
         ET.SubElement(case, "failure", message="stale known-failure: test now passes on this engine")
     elif status == "xfail":
         ET.SubElement(case, "skipped", message="Known failure")
-    elif status == "vxfail":
-        ET.SubElement(case, "skipped", message="Vacuous-annotation baseline: " + message)
-    elif status == "vxpas":
-        ET.SubElement(case, "system-out").text = "Vacuous-annotation baseline entry now passes; remove it"
     elif status == "skip":
         ET.SubElement(case, "skipped")
 if report_xml:
@@ -1439,31 +1389,11 @@ while IFS= read -r -d '' f && IFS= read -r -d '' status && IFS= read -r -d '' na
             # A known-failure that passes is a stale claim, not a green test.
             # Counted separately and always announced: swallowing it as PASS
             # is how 240 imported/native 139 tags sat green until a census
-            # (docs/audit/KNOWN_FAILURE_XPAS_SIGNAL_2026-08-18.md). Same
-            # lesson as vxpas below.
+            # (docs/audit/KNOWN_FAILURE_XPAS_SIGNAL_2026-08-18.md).
             ((XPAS++))
             XPAS_LIST="${XPAS_LIST}    $name
 "
             echo "  XPAS  $name (known failure now passes)"
-            ;;
-        vxfail)
-            # Tolerated because it is listed in tests/vacuous_expect_baseline.txt.
-            # Counted and reported, never silently dropped: a tolerated failure
-            # that does not appear in the summary is indistinguishable from a
-            # test that never ran.
-            ((VACUOUS_KNOWN++))
-            if [[ "$VERBOSE" == "1" ]]; then
-                echo "  VXFAIL  $name (vacuous-annotation baseline)"
-            fi
-            ;;
-        vxpas)
-            # Listed in the baseline but now passing. Always announced, not only
-            # under --verbose: the baseline must shrink as annotations are fixed,
-            # and a stale entry silently absorbing a pass is how a baseline rots
-            # into a permanent mute.
-            ((PASS++))
-            VACUOUS_STALE="${VACUOUS_STALE}    $name
-"
             ;;
         skip)
             ((SKIP++))
@@ -1475,8 +1405,7 @@ while IFS= read -r -d '' f && IFS= read -r -d '' status && IFS= read -r -d '' na
             # A result file whose status cannot be parsed -- truncated or
             # malformed JSON, the realistic producer being a worker killed
             # mid-write. Dropping it made the totals undercount: a failing
-            # test that vanishes is a silent green (the same reasoning as the
-            # vxfail comment above, applied to the parse-failure path).
+            # test that vanishes is a silent green.
             # Count it and fail below instead of silently omitting it.
             ((UNPARSED++))
             echo "  UNPARSED  $f (status=[$status])" >&2
@@ -1491,10 +1420,9 @@ echo "  Pass: $PASS"
 echo "  Fail: $FAIL"
 [[ $KNOWN_FAILURE -gt 0 ]] && echo "  Known failures: $KNOWN_FAILURE"
 [[ $XPAS -gt 0 ]] && echo "  Unexpected passes (stale known-failure): $XPAS"
-[[ $VACUOUS_KNOWN -gt 0 ]] && echo "  Vacuous-annotation baseline (tolerated): $VACUOUS_KNOWN"
 [[ $FLAKY -gt 0 ]] && echo "  Flaky: $FLAKY"
 echo "  Skip: $SKIP"
-echo "  Total: $((PASS + FAIL + SKIP + KNOWN_FAILURE + VACUOUS_KNOWN + XPAS))"
+echo "  Total: $((PASS + FAIL + SKIP + KNOWN_FAILURE + XPAS))"
 [[ $UNPARSED -gt 0 ]] && echo "  Unparsed: $UNPARSED"
 
 # Completeness: the counts above must describe every filtered test exactly
@@ -1532,16 +1460,6 @@ if [[ -n "$XPAS_LIST" ]]; then
     echo "  Madaros decides a Madaros-named tag; lean_single decides whether"
     echo "  the file needs requires: madaros. Zeros on one engine do not"
     echo "  license dropping a tag about the other."
-fi
-
-if [[ -n "$VACUOUS_STALE" ]]; then
-    echo ""
-    echo "=== Vacuous-annotation baseline entries that passed in THIS run ==="
-    printf '%s' "$VACUOUS_STALE"
-    echo "  The baseline is calibrated against the CI engine (souc-stage2 /"
-    echo "  lean_single, via SOUNIO_TEST_SOUC_BIN). Under a different engine most"
-    echo "  entries pass, so this list is only a removal instruction when the run"
-    echo "  used the CI engine. Confirm there before deleting an entry."
 fi
 
 if [[ "$FORMAT" == "junit" ]]; then
