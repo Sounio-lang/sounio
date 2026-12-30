@@ -745,6 +745,12 @@ pub fn evidence_op(n: Name) -> i64 with Mut, Panic, Div {
     if name_eq_lit(n,"parallel_evidence_poll") { return 316 }
     if name_eq_lit(n,"seal_family") { return 296 }
     if name_eq_lit(n,"recover_evidence") { return 312 }
+    if name_eq_lit(n,"runtime_payload") { return 343 }
+    if name_eq_lit(n,"study_id") { return 332 }
+    if name_eq_lit(n,"resolve_study") { return 333 }
+    if name_eq_lit(n,"try_study") { return 340 }
+    if name_eq_lit(n,"try_record_study") { return 341 }
+    if name_eq_lit(n,"replay_study") { return 342 }
     if name_eq_lit(n,"record_evidence") { return 318 }
     if name_eq_lit(n,"replay_evidence") { return 319 }
     if name_eq_lit(n,"try_evidence") { return 308 }
@@ -760,12 +766,19 @@ pub fn evidence_op(n: Name) -> i64 with Mut, Panic, Div {
     0
 }
 
+// A type-level RuntimeStudy has the family in the low byte and zero
+// study bits. At runtime its first packet word holds the full positive ID.
+pub fn evidence_runtime_study(op: i64) -> bool { op >= 340 && op <= 342 }
+pub fn evidence_writes_record(op: i64) -> bool { op == 318 || op == 341 }
+pub fn evidence_reads_record(op: i64) -> bool { op == 319 || op == 342 }
+
 pub fn evidence_shape(e: &Expr) -> EvidenceShape with Mut, Panic, Div, Alloc {
     evidence_call_shape(e,0)
 }
 
 pub fn evidence_call_shape(e: &Expr, op: i64) -> EvidenceShape with Mut, Panic, Div, Alloc {
-    let record = op == 318 || op == 319
+    let dynamic = evidence_runtime_study(op)
+    let record = evidence_writes_record(op) || evidence_reads_record(op)
     let bad = EvidenceShape { signed_record: false, minimum: 0, tag: 0, width: 0, limit: 0, rule: empty_evidence_rule(), result: 0 }
     match (*e).type_args { Some(_) => return bad, None => {} }
     var cur = (*e).args
@@ -784,7 +797,7 @@ pub fn evidence_call_shape(e: &Expr, op: i64) -> EvidenceShape with Mut, Panic, 
                     limit = number.1
                     break
                 }
-                if pos == 0 {
+                if pos == 0 && !dynamic {
                     if (*a).head.kind != ExprKind::ExprIntLit { return bad }
                     study_id = (*a).head.int_val
                 }
@@ -799,12 +812,12 @@ pub fn evidence_call_shape(e: &Expr, op: i64) -> EvidenceShape with Mut, Panic, 
             None => break
         }
     }
-    let tag = evidence_tag(study_id,k)
+    let tag = if dynamic { k } else { evidence_tag(study_id,k) }
     if tag == 0 { return bad }
     var rule = empty_evidence_rule()
     let result = evidence_program(&!rule,k)
     if record {
-        if result < 0 || pos != (if op == 318 { rule.arity+3 } else { 3 }) { return bad }
+        if result < 0 || pos != (if evidence_writes_record(op) { rule.arity+3 } else { 3 }) { return bad }
         return EvidenceShape { signed_record: false, minimum: 0, tag: tag, width: rule.arity, limit: limit, rule: rule, result: result }
     }
     let width = pos-2
