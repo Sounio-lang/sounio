@@ -1,5 +1,7 @@
 # Native GP2 StartD mirrored crossover · 2026-12-30 UTC
 
+See the [native E2E measurements](e2e/README.md) for the follow-up without the C++ oracle.
+
 See the [Sounio seed replay and CPU oracle](oracle/README.md) for the fixture and lane comparisons.
 
 See the [native ARM64 follow-up](arm64/README.md) for the matched Sounio and C++ runs on Spark 3c59.

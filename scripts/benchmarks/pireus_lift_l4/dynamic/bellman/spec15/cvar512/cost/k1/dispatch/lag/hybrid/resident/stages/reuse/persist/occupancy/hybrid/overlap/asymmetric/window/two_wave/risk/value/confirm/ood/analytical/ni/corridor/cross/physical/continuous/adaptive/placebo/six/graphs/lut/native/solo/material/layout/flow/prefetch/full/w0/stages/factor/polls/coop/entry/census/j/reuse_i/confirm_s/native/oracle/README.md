@@ -60,3 +60,30 @@ the log, bank, groups and every packed lane ID with cmp.
 * maps.sio reproduces the MT19937 shuffle, sequence pools, density and
   grouping schedule, four warp probes and route selection. The policy
   parser is specialized to the frozen dyadic grid.
+
+## Package without the legacy oracle
+
+To reproduce the E2E run, stage in a fresh directory. Use the matching
+architecture for preparation and replay. The prepared inputs and numbered
+directories can move between CPU and GPU nodes. Relative links created
+by prepare.sh are recreated by job.sh. Keep the same confirm binary
+and cubins as the corresponding frozen native run.
+
+```bash
+mkdir -p bin scripts/native
+cp "$bin"/{bank,maps,run.sh,inputs.sha} bin/
+cp "$here/job.sh" scripts/
+cp "$here/oracle/e2e.sh" scripts/native/
+grep -v '  oracle$' "$prior/frozen.sha" >frozen.sha
+cp "$prior/confirm.sha" .
+sha256sum bin/* scripts/job.sh scripts/native/e2e.sh >runtime.sha
+bash scripts/native/e2e.sh >progress 2>errors
+bash "$here/oracle/collect.sh" "$panels" "$device" "$out"
+```
+
+Here prior is the device-specific native receipt, device is NVIDIA L4
+or NVIDIA GB10 and out is a separate output directory. The GB10 uses
+the arm64/sounio prior. The collector runs offline. cpu_seconds includes
+bank and lane generation with hash checks. host_seconds spans the input
+pipe and full mirror program including initialization, verification and
+all crossover slots. Neither is the per-decision throughput estimator.
