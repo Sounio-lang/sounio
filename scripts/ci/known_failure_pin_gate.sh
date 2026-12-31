@@ -354,7 +354,7 @@ if [[ "${1:-}" == "--write-baseline" ]]; then
   # Shrink-only applies to the writer too: regenerating must never be a way
   # to admit a new unpinned known failure.
   if [[ -f "$BASELINE" ]]; then
-    old_baseline="$(grep -v '^#' "$BASELINE" | sed '/^[[:space:]]*$/d' | LC_ALL=C sort)"
+    old_baseline="$(sed '/^#/d;/^[[:space:]]*$/d' "$BASELINE" | LC_ALL=C sort)"
     added="$(LC_ALL=C comm -13 <(printf '%s\n' "$old_baseline") <(printf '%s\n' "$current") | sed '/^$/d')"
     if [[ -n "$added" ]]; then
       echo "known_failure_pin_gate: REFUSED --write-baseline: it would add unpinned known failures:" >&2
@@ -375,7 +375,7 @@ if [[ "${1:-}" == "--write-baseline" ]]; then
 fi
 
 [[ -f "$BASELINE" ]] || { echo "known_failure_pin_gate: FAIL: missing ${BASELINE#$ROOT_DIR/}" >&2; exit 1; }
-baseline="$(grep -v '^#' "$BASELINE" | sed '/^[[:space:]]*$/d' | LC_ALL=C sort)"
+baseline="$(sed '/^#/d;/^[[:space:]]*$/d' "$BASELINE" | LC_ALL=C sort)"
 
 new="$(LC_ALL=C comm -13 <(printf '%s\n' "$baseline") <(printf '%s\n' "$current") | sed '/^$/d')"
 gone="$(LC_ALL=C comm -23 <(printf '%s\n' "$baseline") <(printf '%s\n' "$current") | sed '/^$/d')"
