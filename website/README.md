@@ -33,6 +33,7 @@ npm run check:quality
 - route/redirect contracts
 - brand asset checks
 - navigation integrity (no broken internal links)
+- sitemap reachability (every `sitemap-0.xml` URL is linked from `/`)
 - locale fallback and syntax highlight checks
 
 ## Route Notes

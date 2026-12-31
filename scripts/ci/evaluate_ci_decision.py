@@ -36,6 +36,7 @@ def main() -> int:
         # deliberately skipped on main pushes, merge groups and other events.
         "gen2-merge-lane-gate": event == "pull_request",
         "contracts": True,
+        "information-recovery": True,
         "native-selfhost-linux-x86_64": any(
             truthy(impact.get(key)) for key in ("compiler", "runtime", "stdlib", "tests", "full")
         ),
@@ -45,6 +46,9 @@ def main() -> int:
         "source-bootstrap-selfhost-linux-x86_64": truthy(impact.get("compiler")) or truthy(impact.get("full")),
         "source-bootstrap-regressions": truthy(impact.get("compiler")) or truthy(impact.get("full")),
         "scientific-reference-controls": any(
+            truthy(impact.get(key)) for key in ("compiler", "runtime", "stdlib", "tests", "full")
+        ),
+        "epistemic-current-source": any(
             truthy(impact.get(key)) for key in ("compiler", "runtime", "stdlib", "tests", "full")
         ),
         "current-source-madaros": any(

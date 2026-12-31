@@ -67,11 +67,24 @@ MSIZE=268435456 bash bootstrap/model/l2_ddc.sh prepare /path/to/packet
 bash /path/to/packet/l2_ddc.sh verify /path/to/packet /path/to/results
 ```
 
-Preparation checks the L1 fixed point, validates the L2 SPR1 image and
-compiles the full `lean_single.sio` twice for byte equality. The reference
-seed defaults to `bin/souc-lean-single-x86_64`. An archived seed can be
+Preparation checks the L1 fixed point and validates the L2 SPR1 image.
+The current compiler imports four modules. To compile them from the
+single-unit L2 language, the gate first builds the last standalone
+frontend twice from source. Reproduce the pinned input with
+
+```sh
+git show 7fb5dca1eb8c528c31e0e40cd84e4a8d8ea3a03d:self-hosted/compiler/lean_single.sio | gzip -n -9 > bootstrap/model/l2-corpus/standalone.sio.gz
+```
+
+The two L2 outputs must agree and reproduce the historical seed digest
+by self-compilation. The L2-built frontend then compiles the full live
+source twice for byte equality. The packet hashes the frontend source,
+its executable and each imported module. Each live build must report
+the same import list. No historical executable is needed.
+
+The reference seed defaults to `bin/souc-lean-single-x86_64`. An archived seed can be
 supplied with `--seed` and `--seed-receipt`. Verification compiles the
-same source with the reference seed and the L2-built compiler, compares
+same source with the reference seed and the independently built live compiler, compares
 the results byte for byte, then repeats through generation 7. The gate
 records function intervals from `--debug-fn-map` and checks that enabling
 the map leaves the ELF bytes unchanged. It writes `receipt.json` and

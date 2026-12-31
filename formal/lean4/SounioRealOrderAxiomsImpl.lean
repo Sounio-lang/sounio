@@ -111,13 +111,13 @@ theorem leR_add_le_add_right_seq {a b c : SounioRealCauchy} (h : leR a b) :
 theorem zero_ne_oneR :
     ¬ RealEq Sounio.RealCauchy.SounioRealCauchy.zero Sounio.RealCauchy.SounioRealCauchy.one := by
   intro h
-  obtain ⟨N, hN⟩ := h (1/2) (by native_decide)
+  obtain ⟨N, hN⟩ := h (1/2) (by grind)
   obtain ⟨_, h2⟩ := hN N (Nat.le_refl N)
   -- h2 : -(zero.seq N - one.seq N) ≤ 1/2, with zero.seq N = 0, one.seq N = 1
   have hbad : ¬ (-(Sounio.RealCauchy.SounioRealCauchy.zero.seq N
       - Sounio.RealCauchy.SounioRealCauchy.one.seq N) ≤ (1/2 : Rat)) := by
     show ¬ (-((0 : Rat) - 1) ≤ (1/2 : Rat))
-    native_decide
+    grind
   exact hbad h2
 
 /-! ## Order axiom: totality (the fragile one — proved via the Cauchy modulus) -/

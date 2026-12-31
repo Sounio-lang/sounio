@@ -2,18 +2,15 @@
 # Build the modular Stage1 Sounio compiler (Madaros) from self-hosted/compiler/main.sio.
 #
 # Usage:
-#   bash scripts/ci/build_modular_madaros.sh [OUTPUT_PATH]
+#   bash scripts/ci/build_modular_madaros.sh [--self-hosted] [OUTPUT_PATH]
 #
-# Default OUTPUT_PATH: bin/madaros
+# Default OUTPUT_PATH: artifacts/self-hosted/madaros
+# --self-hosted uses the verified Madaros distribution as stage zero.
+# It ignores ambient SOUC_BIN wrappers and never derives a lean_single seed.
 #
-# The build derives a *source-tracking* seed from the current lean_single.sio
-# before compiling main.sio. The checked-in bin/souc-lean-single-x86_64 seed lags
-# the source (it predates the #719 arena/vmem fixes: the 16MB resolve_imports SRC
-# guard and __arena_*/__pool_* intrinsics) and fails main.sio at the import wall
-# ("import too large for SRC buffer: patterns.sio"). Rather than freeze a new seed
-# binary (bootstrap-chain provenance rot is tracked separately in #725), we compile
-# the current lean_single.sio with a committed bootstrap ELF to obtain a fresh seed
-# that carries the current source's features, then compile main.sio with THAT seed.
+# The legacy (default) build derives a *source-tracking* seed from the current lean_single.sio
+# before compiling main.sio. Rebuild from source even when the committed
+# fixed-point seed is current, so local compiler edits are always included.
 # Because these compiles are CPU-heavy, the script serializes through
 # scripts/dev/souc-build-lock.sh so multiple agents do not stampede the workspace pod.
 #
@@ -35,6 +32,11 @@ cd "$ROOT_DIR"
 # shellcheck source=../dev/madaros-cache.sh
 source "$ROOT_DIR/scripts/dev/madaros-cache.sh"
 
+self_hosted=0
+if [[ ${1:-} == --self-hosted ]]; then
+    self_hosted=1
+    shift
+fi
 OUT="${1:-$ROOT_DIR/artifacts/self-hosted/madaros}"
 if [[ "$OUT" == -* ]]; then
     echo "error: output path must not start with '-': $OUT" >&2
@@ -61,15 +63,15 @@ relax_bootstrap_vmem_limit
 
 # Resolve the bootstrap ELF used to derive the source-tracking seed. It MUST be an
 # ELF — never the bin/souc wrapper (a #!-script that now routes to Madaros); the
-# `#!` guard skips any wrapper. bin/souc-linux-x86_64 is preferred over the older
-# bin/souc-lean-single-x86_64 seed because it tracks the current lean_single.sio
-# source (it can compile it), whereas the committed lean_single seed lags (#725).
+# `#!` guard skips any wrapper. Prefer the same raw fixed-point seed as
+# lean_single_fixed_point_gate.sh. The historical distribution ELF faults
+# when compiling lean_single with the shared EL classifier.
 # An explicitly-provided SOUC_BIN/SOUNIO_SOUC_BIN wins (e.g. a fresh gen3.elf from
 # `make build`).
 resolve_bootstrap_elf() {
     local cand
     for cand in "${SOUC_BIN:-}" "${SOUNIO_SOUC_BIN:-}" \
-                "$ROOT_DIR/bin/souc-linux-x86_64" "$ROOT_DIR/bin/souc-lean-single-x86_64" \
+                "$ROOT_DIR/bin/souc-lean-single-x86_64" "$ROOT_DIR/bin/souc-linux-x86_64" \
                 "$ROOT_DIR/bin/souc"; do
         if [[ -n "$cand" && -x "$cand" && "$(head -c2 "$cand" 2>/dev/null)" != '#!' ]]; then
             echo "$cand"
@@ -77,11 +79,31 @@ resolve_bootstrap_elf() {
         fi
     done
     echo "error: build_modular_madaros: no bootstrap ELF found" >&2
-    echo "  tried (ELF only): SOUC_BIN, SOUNIO_SOUC_BIN, $ROOT_DIR/bin/souc-linux-x86_64, $ROOT_DIR/bin/souc-lean-single-x86_64, $ROOT_DIR/bin/souc" >&2
+    echo "  tried (ELF only): SOUC_BIN, SOUNIO_SOUC_BIN, $ROOT_DIR/bin/souc-lean-single-x86_64, $ROOT_DIR/bin/souc-linux-x86_64, $ROOT_DIR/bin/souc" >&2
     return 1
 }
 
-BOOTSTRAP_ELF="$(resolve_bootstrap_elf)"
+if (( self_hosted )); then
+    source scripts/lib/souc_invoke.sh
+    BOOTSTRAP_ELF="$ROOT_DIR/bin/madaros-linux-x86_64"
+    [[ -s "$BOOTSTRAP_ELF.gz" && -s "$BOOTSTRAP_ELF.sha256" ]] || {
+        echo "error: missing pinned Madaros distribution" >&2
+        exit 78
+    }
+    bash scripts/lib/materialize_madaros_prebuilt.sh --verify
+    [[ $(souc_banner "$BOOTSTRAP_ELF") == madaros ]] || {
+        echo "error: stage zero must be Madaros" >&2
+        exit 78
+    }
+    export SOUNIO_NV2_HANDLE_LOG2="${SOUNIO_NV2_HANDLE_LOG2:-28}"
+    ulimit -s 1048576
+else
+    BOOTSTRAP_ELF="$(resolve_bootstrap_elf)"
+fi
+if [[ "$OUT" -ef "$BOOTSTRAP_ELF" ]]; then
+    echo "error: output would overwrite bootstrap compiler" >&2
+    exit 2
+fi
 LEAN_SRC="$ROOT_DIR/self-hosted/compiler/lean_single.sio"
 SRC="$ROOT_DIR/self-hosted/compiler/main.sio"
 
@@ -117,6 +139,7 @@ trap cleanup EXIT
 # Measured 2026-07-30 while rebuilding to re-confirm the FO GUM stack.
 PROVIDED_SEED=0
 for v in SOUC_BIN SOUNIO_SOUC_BIN; do
+    if (( self_hosted )); then break; fi
     val="${!v:-}"
     [[ -n "$val" ]] || continue
     if [[ "$val" == "$BOOTSTRAP_ELF" ]]; then
@@ -127,7 +150,10 @@ for v in SOUC_BIN SOUNIO_SOUC_BIN; do
     fi
 done
 
-if [[ $PROVIDED_SEED -eq 1 ]]; then
+if (( self_hosted )); then
+    SEED="$BOOTSTRAP_ELF"
+    echo "→ self-hosted bootstrap using verified Madaros: $SEED"
+elif [[ $PROVIDED_SEED -eq 1 ]]; then
     SEED="$BOOTSTRAP_ELF"
     echo "→ using provided seed directly (SOUC_BIN/SOUNIO_SOUC_BIN): $SEED"
 else
@@ -137,7 +163,7 @@ else
     fi
     TMP_SEED_DIR="$(mktemp -d "${TMPDIR:-/tmp}/madaros-seed.XXXXXX")"
     SEED="$TMP_SEED_DIR/gen_seed.elf"
-    echo "→ deriving source-tracking seed from lean_single.sio (committed seed lags; see #725)"
+    echo "→ deriving source-tracking seed from lean_single.sio"
     echo "  bootstrap ELF: $BOOTSTRAP_ELF"
     echo "  lean src:      $LEAN_SRC"
     echo "  gen seed:      $SEED"
@@ -169,7 +195,10 @@ BUILD_KEY="$(madaros_build_key "$SEED" "$TREE_KEY")"
 BUILD_KEY=$(printf '%s\n' "$BUILD_KEY" "$(_mc_sha "$snapshot/self-hosted/ir/module_cache.sio")" | sha256sum | cut -d' ' -f1)
 echo "  key:   $BUILD_KEY"
 build_cmd=("$SEED" "$SRC" "$OUT")
-if [[ ${SEED##*/} == madaros* || ${SOUNIO_SEED_CLI:-} == madaros ]]; then
+if (( self_hosted )); then
+    export SOUNIO_STDLIB_PATH="$snapshot/stdlib"
+    build_cmd=("$SEED" build "$SRC" "$OUT")
+elif [[ ${SEED##*/} == madaros* || ${SOUNIO_SEED_CLI:-} == madaros ]]; then
     build_cmd=("$SEED" compile "$SRC" -o "$OUT")
 fi
 MADAROS_CACHE_TREE_AT_KEY="$TREE_KEY" \

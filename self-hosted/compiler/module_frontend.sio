@@ -3,6 +3,7 @@
 // Multimodule frontend and IR-loading lane split from module_loader.sio.
 // Keeps frontend probes off the native/wasm/optimizer/thin-link backend surface.
 
+use linker::ffi_library::{ffi_reset_declared_libraries, ffi_declared_bindings_present}
 use parser::ast::{AstPath, empty_path, Item, ItemKind, ItemList, Name, ParamList, Program, StringList, make_name, ast_reset_global_var_inits, GLOBAL_VAR_INIT_SUPPRESS_RESET, lower_named_item_terminal_note, ast_path_prefix_name, ast_path_range_name_reset, ast_named_item_terminal_reset}
 use parser::mod::{count_items}
 use parser::parser::{parser_last_error_count, parser_reset_last_errors}
@@ -16,6 +17,7 @@ use ir::lower::{lower_hard_error_report, lower_program_to_ir_trace, lower_progra
 use native::codegen_x86_linux::{compile_native_v2_preview_to_file, native_resolve_target, native_v2_builtin_id_for_name, native_v2_builtin_returns_float, ARCH_X86_64, OS_LINUX, ARCH_AARCH64, OS_MACOS}
 use check::knowledge_context::{knowledge_context_validate_items, knowledge_context_validate_items_values_only}
 use check::check::{checker_swap_native_libm}
+use ir::ir::{ir_const_i64_begin}
 use ir::lower::{lower_swap_linux_workers, lower_swap_native_closure_envs, lower_untyped_field_trace_init, lower_untyped_field_trace_dump, lower_strict_field_report}
 use gpu::native_metal::{native_metal_begin, native_metal_collect_program, native_metal_failed}
 use resolve::mod::{resolve_modules}
@@ -97,6 +99,7 @@ fn module_frontend_global_init_compile_begin() with IO, Mut, Panic, Div {
     smdc_reset_context()
     OCP_RESEARCH_EXACT_INTEGRAL_CENTER = 0
     ast_reset_global_var_inits()
+    ffi_reset_declared_libraries()
     GLOBAL_VAR_INIT_SUPPRESS_RESET = 1
     // #1645: arm the durable lowering-error channel for THIS compile. It is
     // deliberately not reset per lowering pass -- a compile runs several and an
@@ -1204,6 +1207,11 @@ fn module_frontend_named_import_terminal_is_type(parent_file_path: string, termi
         i = i + 1
     }
     false
+}
+
+fn module_frontend_bare_import_file(path: AstPath, caller: string) -> string with IO, Mut, Panic, Div, Alloc {
+    if path.seg_count != 1 { return "" }
+    resolve_import_file_path(path, module_frontend_path_directory_slice(caller))
 }
 
 fn resolve_import_file_path(path: AstPath, cur_dir: string) -> string with IO, Mut, Panic, Div, Alloc {
@@ -3458,6 +3466,7 @@ fn ir_module_restore_user_main_calls(module: &! IrModule, user_main: IrFunction)
     slot.label_count = user_main.label_count
     slot.param_count = user_main.param_count
     slot.compile_strategy = user_main.compile_strategy
+    slot.ffi_binding = user_main.ffi_binding
     slot.returns_float = user_main.returns_float
     slot.return_struct_name = user_main.return_struct_name
     slot.prof_counter_id = user_main.prof_counter_id
@@ -3579,6 +3588,7 @@ pub fn module_frontend_preflight_session_begin() with IO, Mut, Panic, Div {
     module_frontend_apply_name_pool_limit()
     smdc_reset_context()
     ast_reset_global_var_inits()
+    ffi_reset_declared_libraries()
     GLOBAL_VAR_INIT_SUPPRESS_RESET = 1
     MF_PREFLIGHT_SHARED_ACTIVE = 0
     MF_PREFLIGHT_SHARED_COUNT = 0
@@ -3804,7 +3814,32 @@ pub fn module_frontend_collect_ast_closure_programs_into(
             // parser. The already-loaded AST remains untouched for identity and
             // checking; the old by-value AST extractor could consume its ItemList
             // before the lowering consumer received it.
-            let imports = module_frontend_import_files_from_source(caller_path)
+            var imports = module_frontend_import_files_from_source(caller_path)
+            // The source scan only returns existing files. An unresolved bare
+            // module has no terminal item for name resolution to diagnose.
+            // Consult parsed uses (never comments) without consuming the AST.
+            let caller: Program = mf_preflight_get_program(work_front)
+            var items = caller.items
+            var scanning = true
+            while scanning {
+                match items {
+                    None => { scanning = false }
+                    Some(list) => {
+                        if (*list).head.kind == ItemKind::ItemUse {
+                            let dep = module_frontend_bare_import_file((*list).head.use_path, caller_path)
+                            if str_len(dep) > 0 && !file_exists(dep) && !import_path_list_contains(imports, dep) {
+                                if imports.count < 256 {
+                                    imports.paths[imports.count] = dep
+                                    imports.count = imports.count + 1
+                                } else {
+                                    imports.overflowed = true
+                                }
+                            }
+                        }
+                        items = (*list).tail
+                    }
+                }
+            }
             if imports.overflowed {
                 // More `use` statements than ImportList can hold. Reported through the same channel as
                 // the walker's own caps so the closure is never silently incomplete.
@@ -6691,6 +6726,7 @@ fn module_frontend_populate_imported_programs(
 ) -> i64 with IO, Mut, Panic, Div, Alloc {
     var file_paths: [string; 256] = [""; 256]
     (*programs)[0] = load_module_file(main_path)
+    if module_frontend_import_parse_failed(main_path) { return 0 }
     module_frontend_store_string_slot(&! file_paths, 0, main_path)
     var loaded: i64 = 1
     var visited_paths: [string; 256] = [""; 256]
@@ -6712,6 +6748,7 @@ fn module_frontend_populate_imported_programs(
                 module_frontend_store_string_slot(&! visited_paths, visited_count, file_path)
                 visited_count = visited_count + 1
                 (*programs)[loaded] = load_module_file(file_path)
+                if module_frontend_import_parse_failed(file_path) { return 0 }
                 module_frontend_store_string_slot(&! file_paths, loaded, file_path)
                 loaded = loaded + 1
                 trace.loaded_modules = loaded
@@ -6729,7 +6766,11 @@ fn module_frontend_populate_imported_programs(
 pub fn module_frontend_check_imported_modules_verdict(main_path: string) -> i64 with IO, Mut, Panic, Div, Alloc {
     var trace = empty_load_multimodule_ir_trace()
     var programs: [Program; 256] = [mf_empty_program(); 256]
+    let previous_suppress = GLOBAL_VAR_INIT_SUPPRESS_RESET
+    if previous_suppress == 0 { ffi_reset_declared_libraries() }
+    GLOBAL_VAR_INIT_SUPPRESS_RESET = 1
     let loaded = module_frontend_populate_imported_programs(main_path, &! programs, &! trace)
+    GLOBAL_VAR_INIT_SUPPRESS_RESET = previous_suppress
     if loaded <= 0 {
         return 0
     }
@@ -7082,7 +7123,8 @@ fn module_frontend_lower_programs_array_direct_box_multi(
     // by-value load then &prog.items is the proven A14-safe pattern.
     let into_acc_default = module_frontend_into_acc_enabled()
     let cache_dir = read_env("SOUNIO_MODULE_IR_CACHE_DIR")
-    let cache_enabled = str_len(cache_dir) > 0
+    // SMDC cannot restore process-local FFI binding IDs. Lower the whole graph live.
+    let cache_enabled = str_len(cache_dir) > 0 && !ffi_declared_bindings_present()
     let cache_readonly = str_eq(read_env("SOUNIO_MODULE_IR_CACHE_READONLY"), "1")
     let cache_trace = str_eq(read_env("SOUNIO_MODULE_IR_CACHE_TRACE"), "1")
     let shard_mod = smdc_parse_i64_env("SOUNIO_LOWER_SHARD_MOD", 1)
@@ -7096,7 +7138,7 @@ fn module_frontend_lower_programs_array_direct_box_multi(
     lower_use_module_reset()
     lower_fn_tuple_arr_reset()
     if cache_enabled {
-        smdc_prepare_signature_begin(loaded, into_acc_default)
+        smdc_prepare_signature_begin(programs, loaded, into_acc_default)
     }
     var fo_pi: i64 = 0
     while fo_pi < loaded {
@@ -8329,10 +8371,12 @@ pub fn module_frontend_compile_imported_to_file_for_target(
 ) -> i32 with IO, Mut, Div, Panic, Alloc {
     let target = native_resolve_target(requested_target, "auto", explicit_target)
     let previous_math = checker_swap_native_libm((target.arch_id == ARCH_AARCH64() && target.os_id == OS_MACOS()) || (target.arch_id == ARCH_X86_64() && target.os_id == OS_LINUX()))
-    let previous_workers = lower_swap_linux_workers(target.arch_id == ARCH_X86_64() && target.os_id == OS_LINUX())
-    let previous_closures = lower_swap_native_closure_envs((target.arch_id == ARCH_AARCH64() && target.os_id == OS_MACOS()) || (target.arch_id == ARCH_X86_64() && target.os_id == OS_LINUX()))
+    let previous_workers = lower_swap_linux_workers(module_worker_abi(target.arch_id,target.os_id))
+    let previous_closures = lower_swap_native_closure_envs((target.arch_id == ARCH_AARCH64() && (target.os_id == OS_MACOS() || target.os_id == OS_LINUX())) || (target.arch_id == ARCH_X86_64() && target.os_id == OS_LINUX()))
     native_metal_begin(target.arch_id == ARCH_AARCH64() && target.os_id == OS_MACOS())
+    ir_const_i64_begin(target.arch_id == ARCH_X86_64() && target.os_id == OS_LINUX())
     let result = module_frontend_compile_imported_to_file_target_impl(main_path, output_path, optimize, requested_target, explicit_target)
+    ir_const_i64_begin(false)
     let _restored = checker_swap_native_libm(previous_math)
     let _restored_workers = lower_swap_linux_workers(previous_workers)
     let _restored_closures = lower_swap_native_closure_envs(previous_closures)
@@ -8351,6 +8395,14 @@ pub fn module_frontend_compile_imported_to_file_for_target_with_preflight(
     explicit_target: bool
 ) -> i32 with IO, Mut, Div, Panic, Alloc {
     module_frontend_compile_imported_to_file_for_target(main_path, output_path, optimize, requested_target, explicit_target)
+}
+
+fn module_frontend_import_parse_failed(path: string) -> bool with IO, Mut, Panic, Div {
+    if parser_last_error_count() == 0 { return false }
+    print("Parse failed in imported module ")
+    print(path)
+    print("\n")
+    true
 }
 
 fn module_frontend_compile_imported_to_file_target_impl(
@@ -8465,6 +8517,10 @@ fn module_frontend_compile_imported_to_file_target_impl(
                     visited_count = visited_count + 1
                     if file_exists(file_path) {
                         programs[loaded] = load_module_file(file_path)
+                        if module_frontend_import_parse_failed(file_path) {
+                            module_frontend_global_init_compile_end()
+                            return 1
+                        }
                         module_frontend_store_string_slot(&! file_paths, loaded, file_path)
                         loaded = loaded + 1
                         trace.loaded_modules = loaded
@@ -8496,6 +8552,10 @@ fn module_frontend_compile_imported_to_file_target_impl(
                     visited_count = visited_count + 1
                     if file_exists(soft_path) {
                         programs[loaded] = load_module_file(soft_path)
+                        if module_frontend_import_parse_failed(soft_path) {
+                            module_frontend_global_init_compile_end()
+                            return 1
+                        }
                         module_frontend_store_string_slot(&! file_paths, loaded, soft_path)
                         loaded = loaded + 1
                         trace.loaded_modules = loaded
@@ -8517,6 +8577,10 @@ fn module_frontend_compile_imported_to_file_target_impl(
                     visited_count = visited_count + 1
                     if file_exists(fmt_path) {
                         programs[loaded] = load_module_file(fmt_path)
+                        if module_frontend_import_parse_failed(fmt_path) {
+                            module_frontend_global_init_compile_end()
+                            return 1
+                        }
                         module_frontend_store_string_slot(&! file_paths, loaded, fmt_path)
                         loaded = loaded + 1
                         trace.loaded_modules = loaded
@@ -8543,6 +8607,15 @@ fn module_frontend_compile_imported_to_file_target_impl(
     print("imported_compile: loaded ")
     print_int(loaded)
     print(" modules\n")
+
+    if ffi_declared_bindings_present() {
+        let target = native_resolve_target(requested_target, "auto", explicit_target)
+        if target.arch_id != ARCH_X86_64() || target.os_id != OS_LINUX() {
+            print("error: declared FFI bindings require x86-64 Linux\n")
+            module_frontend_global_init_compile_end()
+            return 1
+        }
+    }
 
     module_frontend_pfi_note_use_targets(&! programs, file_paths, loaded)
     smdc_set_module_paths(&file_paths, loaded)
@@ -8784,7 +8857,7 @@ fn module_frontend_compile_imported_to_file_target_impl(
         explicit_target,
         &! trace
     )
-    if emit_rc == 0 && MF_FE_READY_TO_RECORD == 1 && !use_collapse && !native_metal_failed() && loaded >= 2 {
+    if emit_rc == 0 && MF_FE_READY_TO_RECORD == 1 && !ffi_declared_bindings_present() && !use_collapse && !native_metal_failed() && loaded >= 2 {
         let fe_cache_dir = read_env("SOUNIO_MODULE_IR_CACHE_DIR")
         if str_len(fe_cache_dir) > 0 && !str_eq(read_env("SOUNIO_MODULE_IR_CACHE_READONLY"), "1") && !str_eq(read_env("SOUNIO_MODULE_FE_CACHE"), "0") {
             let fe_tgt = native_resolve_target(requested_target, "auto", explicit_target)
@@ -8937,8 +9010,8 @@ pub fn module_frontend_try_fast_warm_compile_to_file(
     }
 
     let previous_math = checker_swap_native_libm((target.arch_id == ARCH_AARCH64() && target.os_id == OS_MACOS()) || (target.arch_id == ARCH_X86_64() && target.os_id == OS_LINUX()))
-    let previous_workers = lower_swap_linux_workers(target.arch_id == ARCH_X86_64() && target.os_id == OS_LINUX())
-    let previous_closures = lower_swap_native_closure_envs((target.arch_id == ARCH_AARCH64() && target.os_id == OS_MACOS()) || (target.arch_id == ARCH_X86_64() && target.os_id == OS_LINUX()))
+    let previous_workers = lower_swap_linux_workers(module_worker_abi(target.arch_id,target.os_id))
+    let previous_closures = lower_swap_native_closure_envs((target.arch_id == ARCH_AARCH64() && (target.os_id == OS_MACOS() || target.os_id == OS_LINUX())) || (target.arch_id == ARCH_X86_64() && target.os_id == OS_LINUX()))
     native_metal_begin(false)
     lower_merge_state_reset()
     module_frontend_global_init_compile_begin()
@@ -10063,6 +10136,10 @@ fn load_multimodule_ir_to_box_traced(main_path: string, trace: &! LoadMultimodul
                 if file_exists(file_path) {
                     if module_frontend_lower_trace_enabled() { print("module_frontend_full: load_dep_begin\n") }
                     programs[loaded] = load_module_file(file_path)
+                    if module_frontend_import_parse_failed(file_path) {
+                    module_frontend_global_init_compile_end()
+                        return module_frontend_lower_direct_box_error("parse_failed")
+                    }
                     if module_frontend_lower_trace_enabled() { print("module_frontend_full: load_dep_done\n") }
                     module_frontend_store_string_slot(&! file_paths, loaded, file_path)
                     loaded = loaded + 1
@@ -10295,6 +10372,9 @@ pub fn load_multimodule_ir_counts_traced(main_path: string, trace: &! LoadMultim
                 visited_count = visited_count + 1
                 if file_exists(file_path) {
                     programs[loaded] = load_module_file(file_path)
+                    if module_frontend_import_parse_failed(file_path) {
+                        return multimodule_ir_counts_error("parse_failed")
+                    }
                     module_frontend_store_string_slot(&! file_paths, loaded, file_path)
                     loaded = loaded + 1
                     trace.loaded_modules = loaded
@@ -10664,4 +10744,11 @@ pub fn load_multimodule_epistemic_into(main_path: string, out: &! IrEpistemicSec
 
     (*out) = merged_epistemic
     multimodule_frontend_ok()
+}
+
+fn module_worker_abi(arch: i64, os: i64) -> i64 {
+    if os != OS_LINUX() { return 0 }
+    if arch == ARCH_X86_64() { return 1 }
+    if arch == ARCH_AARCH64() { return 2 }
+    0
 }

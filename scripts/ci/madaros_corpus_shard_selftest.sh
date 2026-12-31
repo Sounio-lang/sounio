@@ -19,6 +19,21 @@ cat > compiler <<'COMPILER'
 #!/usr/bin/env bash
 [[ "$1" != --version ]] || { echo fixture; exit 0; }
 echo "${2##*/}" >> "$SEEN"
+if [[ ${2##*/} == negative.sio ]]; then
+    echo "error[${DIAG:-E266}] in main" >&2
+    if [[ ${WRITE_ELF:-0} == 1 ]]; then touch "$4"; fi
+    exit "${NEG_RC:-1}"
+fi
+if [[ ${PROGRAM_OUT+x} && ${2##*/} == a.sio ]]; then
+    printf '%s\n' "$DECOY"
+    cat > "$4" <<'PROGRAM'
+#!/bin/sh
+printf '%s\n' "$DECOY" >&2
+printf '%s' "$PROGRAM_OUT"
+exit "${PROGRAM_RC:-0}"
+PROGRAM
+    exit 0
+fi
 if [[ ${LARGE_STDOUT:-0} == 1 && ${2##*/} == a.sio ]]; then
     printf '%s\n' '#!/bin/sh' "head -c 150000 /dev/zero | tr '\\0' X" > "$4"
     exit 0
@@ -58,6 +73,28 @@ sed '/^a.sio /d' baseline.before > tests/madaros_corpus_baseline.txt
 reject 'a.sio compile' run_shard 0 8
 printf '//@ expect-stdout: REQUIRED_MARKER\n' >> tests/run-pass/a.sio
 LARGE_STDOUT=1 out=inherited reject 'a.sio stdout' run_shard 0 8
+# Neither compiler output nor program stderr can supply missing markers.
+cat >> tests/run-pass/a.sio <<'MARKERS'
+//@ expect-stdout-contains: -[a].*
+//@ expect-stdout:  second
+//@ expect-stdout-contains: last
+MARKERS
+export DECOY=$'REQUIRED_MARKER\n-[a].*\n second\nlast'
+PROGRAM_OUT=$'prefix last suffix\n second\n-[a].* REQUIRED_MARKER!' run_shard 0 8 > complete.log
+PROGRAM_OUT='' reject 'a.sio stdout' run_shard 0 8
+[[ $(grep -c '^    - a.sio stdout$' refusal.log) == 1 ]]
+PROGRAM_OUT='REQUIRED_MARKER -abc  second last' reject 'missing stdout: -[a].*' run_shard 0 8
+PROGRAM_OUT=$'REQUIRED_MARKER -[a].*\nsecond last' reject 'missing stdout:  second' run_shard 0 8
+PROGRAM_OUT='REQUIRED_MARKER -[a].*  second' reject 'missing stdout: last' run_shard 0 8
+PROGRAM_OUT="$DECOY" PROGRAM_RC=7 reject 'a.sio run' run_shard 0 8
+cat > tests/run-pass/a.sio <<'CONTAINS'
+//@ expect-stdout-contains: first
+//@ expect-stdout-contains: last
+fn main() -> i32 { return 0 }
+CONTAINS
+PROGRAM_OUT='first' reject 'missing stdout: last' run_shard 0 8
+PROGRAM_OUT='last first' run_shard 0 8 > contains.log
+unset DECOY
 # Refresh requires a complete CI job on main, and can only shrink the measured baseline.
 git init -q
 git add "$gate" tests
@@ -91,4 +128,22 @@ if grep -Fxq 'a.sio compile' tests/madaros_corpus_baseline.txt; then
 fi
 grep -Fxq 'b.sio compile' tests/madaros_corpus_baseline.txt
 grep -Fq "$sha" tests/madaros_corpus_baseline.txt
+# A pinned negative stays in the inventory. Require its exact diagnostic,
+# the ordinary refusal exit and no output artifact.
+cp baseline.before tests/madaros_corpus_baseline.txt
+cat > tests/run-pass/negative.sio <<'NEG'
+//@ compile-fail
+//@ error-pattern-madaros: [E266]
+fn main() {}
+NEG
+digest=$(sha256sum tests/run-pass/negative.sio | cut -d' ' -f1)
+printf '{"negative":"%s"}\n' "$digest" > tests/engine_parity_controls.json
+bash "$gate" > negative.log
+grep -Fxq 'negative.sio' seen
+DIAG=E267 reject 'invalid refusal' bash "$gate"
+NEG_RC=0 reject 'invalid refusal' bash "$gate"
+NEG_RC=139 reject 'invalid refusal' bash "$gate"
+WRITE_ELF=1 reject 'invalid refusal' bash "$gate"
+echo '// changed' >> tests/run-pass/negative.sio
+reject 'invalid refusal' bash "$gate"
 echo MADAROS_CORPUS_SHARD_SELFTEST_OK

@@ -128,12 +128,21 @@ else
     case "$path" in stdlib/*) mark stdlib; recognized=true ;; esac
     # The SCO examples and their expected stdout are scientific regression fixtures.
     case "$path" in tests/*|examples/sco_corpus/*|check_sounio.sh|scripts/ci/fusion_multiarm_twin_gate.sh) mark tests; recognized=true ;; esac
+    case "$path" in scripts/ci/arm64_indirect_gate.sh|scripts/ci/linear_refill_gate.sh|formal/LinearRefill.lean|tests/compiler/linear_refill/*) mark compiler; recognized=true ;; esac
+    case "$path" in scripts/ci/evidence_rules_gate.sh|scripts/ci/evidence_workers_gate.sh|examples/epistemic/parallel_evidence/*|examples/epistemic/runtime_evidence/*|formal/EvidenceArithmetic.lean|formal/EvidenceReach.lean|formal/EvidenceTransport.lean|formal/LiveCancellation.lean|formal/OperationalPayload.lean|formal/ParallelEvidence.lean|formal/WorkerGroup.lean|tests/compiler/finite_evidence.txt|tests/compiler/evidence_families.txt) mark compiler; recognized=true ;; esac
+    case "$path" in scripts/ci/history_polynomial_gate.sh|formal/HistoryPolynomial.lean|tests/compiler/history_polynomial/*) mark compiler; recognized=true ;; esac
+    case "$path" in scripts/ci/evidence_records_gate.sh|formal/AtomicRecord.lean|formal/BuiltinRecord.lean|examples/epistemic/evidence_records/*) mark compiler; recognized=true ;; esac
+    case "$path" in scripts/ci/runtime_study_gate.sh|formal/RuntimeStudy.lean|examples/epistemic/runtime_study/*) mark compiler; recognized=true ;; esac
+    case "$path" in scripts/ci/study_route_gate.sh|formal/StudyRoute.lean) mark compiler; recognized=true ;; esac
+    case "$path" in scripts/ci/source_models_gate.sh|formal/SourceModels.lean|formal/SourceRecord.lean|examples/epistemic/source_models/*) mark compiler; recognized=true ;; esac
+    case "$path" in scripts/ci/filtration_prefix_gate.sh|scripts/ci/temporal_precision_gate.sh) mark lean; mark compiler; recognized=true ;; esac
     # The bootstrap chain (Bootstrap Proofs job) and the rest of formal/ (Lean Proofs job).
     # The package files and the toolchain belong to both, as does the axiom report script.
     case "$path" in
       formal/Bootstrap/*|formal/Sporos/*|formal/Sporos.lean|bootstrap/model/*) mark bootstrap; recognized=true ;;
       formal/lakefile.lean|formal/lean-toolchain|formal/lake-manifest.json|scripts/ci/lean_axiom_report.sh) mark bootstrap; mark lean; recognized=true ;;
       formal/lean4/*|formal/*.lean) mark lean; recognized=true ;;
+      bin/souc|bin/madaros|bin/madaros-linux-x86_64.gz|bin/madaros-linux-x86_64.sha256|scripts/lib/resolve_souc.sh|scripts/lib/resolve_madaros.sh|scripts/lib/materialize_madaros_prebuilt.sh|scripts/lib/gate_assert.sh|self-hosted/check/robust_precision.sio|tests/compiler/robust_many/*|scripts/ci/robust_many_gate.sh) mark lean; recognized=true ;;
       # The Det.Binary32 silicon witness: its driver and gate belong to the Lean Proofs job.
       tests/oracles/binary32_det/*|scripts/ci/binary32_det_silicon_gate.sh) mark lean; recognized=true ;;
       # The gfx1201 and SASS encoder oracles and the kir 0-draft lowering gates run in Native Linux Regressions.

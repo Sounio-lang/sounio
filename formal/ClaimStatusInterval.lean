@@ -256,36 +256,36 @@ theorem ds_lo_ge {t : Nat} {a b : IConf}
 -- ---------------------------------------------------------------------------
 
 /-- Interval weakest link of [0.90, 0.98] and [0.85, 0.95] is [0.85, 0.95]. -/
-theorem ex_wl : wl ⟨900, 980⟩ ⟨850, 950⟩ = ⟨850, 950⟩ := by native_decide
+theorem ex_wl : wl ⟨900, 980⟩ ⟨850, 950⟩ = ⟨850, 950⟩ := by decide
 
 /-- Chain [0.90,0.98] → [0.85,0.95] → [0.88,0.96] keeps lo at 0.85. -/
 theorem ex_chain :
     chainIConf ⟨900, 980⟩ [⟨850, 950⟩, ⟨880, 960⟩] = ⟨850, 950⟩ := by
-  native_decide
+  decide
 
 /-- The chain's lo clears the 0.85 high-confidence threshold. -/
 theorem ex_chain_threshold :
     850 ≤ (chainIConf ⟨900, 980⟩ [⟨850, 950⟩, ⟨880, 960⟩]).lo := by
-  native_decide
+  decide
 
 /-- DS fusion of assay [0.55, 0.65] and docking [0.50, 0.60]:
     lo = dsNum 550 500 / 1000 = 775000/1000 = 0.775,
     hi = dsNum 650 600 / 1000 = 860000/1000 = 0.860. -/
-theorem ex_ds : ds ⟨550, 650⟩ ⟨500, 600⟩ = ⟨775, 860⟩ := by native_decide
+theorem ex_ds : ds ⟨550, 650⟩ ⟨500, 600⟩ = ⟨775, 860⟩ := by decide
 
 /-- The fused interval contains the pointwise fusion of the midpoints:
     dsNum 600 550 / 1000 = 820 ∈ [775, 860]. -/
 theorem ex_ds_contains_midpoint :
     (ds ⟨550, 650⟩ ⟨500, 600⟩).contains (dsNum 600 550 / 1000) := by
   unfold IConf.contains
-  native_decide
+  decide
 
 /-- The fused lo (0.775) clears the best source lo (0.55) — and even the
     0.70 threshold that no single source lo meets. -/
 theorem ex_ds_lifts :
     max 550 500 ≤ (ds ⟨550, 650⟩ ⟨500, 600⟩).lo ∧
     700 ≤ (ds ⟨550, 650⟩ ⟨500, 600⟩).lo := by
-  native_decide
+  decide
 
 /-- Validity of all concrete intervals involved. -/
 theorem ex_valid :
@@ -293,6 +293,6 @@ theorem ex_valid :
     IConf.valid ⟨880, 960⟩ ∧ IConf.valid ⟨550, 650⟩ ∧
     IConf.valid ⟨500, 600⟩ ∧ IConf.valid (ds ⟨550, 650⟩ ⟨500, 600⟩) := by
   unfold IConf.valid
-  native_decide
+  decide
 
 end Sounio.ClaimStatusInterval

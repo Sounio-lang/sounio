@@ -80,4 +80,14 @@ strsz="$(readelf -d "$elf" | awk '/\(STRSZ\)/ {print $3}')"
 [[ "$strsz" == "$want" ]] || fail "all_symbols: DT_STRSZ=$strsz, expected exactly $want (sized from content)"
 echo "$TAG: PASS all_symbols (6 NEEDED, 13 symbols, DT_STRSZ=$strsz)"
 
+python3 scripts/ci/lib/dynlink_tables_coherence.py
+
+# Repeated calls reuse a thunk. Insert distinct sites directly to exercise
+# the exact capacity and the first rejected entry in the production table.
+cp -R self-hosted/native "$WORKDIR/native"
+cp scripts/ci/extern_reloc_boundary.sio "$WORKDIR/"
+"$RAW" build "$WORKDIR/extern_reloc_boundary.sio" -o "$WORKDIR/boundary"
+chmod +x "$WORKDIR/boundary"
+"$WORKDIR/boundary" | grep -Fx 'extern_reloc_boundary: PASS'
+
 echo "MADAROS_DYNLINK_CAPS_GATE_OK"

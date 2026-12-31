@@ -14,15 +14,45 @@
 // State values: 0 = Owned (unborrowed), 1 = SharedBorrow, 2 = ExclusiveBorrow
 // shared_count tracks number of active shared borrows
 
-// Two snapshot slots per nested `if` level; 16 levels of nesting are tracked.
-// Beyond that the merge degrades to the old sequential behaviour rather than
-// misreporting.
+// Retain the historical snapshot storage layout through bootstrap parity.
+// The checker now stores the two branch states in each conditional frame.
 use parser::ast::{name_eq}
 pub const MAX_BRANCH_LEVELS: i64 = 16
 pub const MAX_BRANCH_SNAP: i64 = 32
 const BRANCH_SNAP_PLANE: i64 = 4096   // 128 entries * MAX_BRANCH_SNAP
 
+// A closure may inspect an owner without consuming it. Retain the lexical
+// slot and its incarnation, independent of temporary loan release and names.
+pub struct BorrowUse {
+    pub slot: i64,
+    pub generation: i64,
+    pub created: i64,
+    pub called: i64,
+    pub tail: Option<Box<BorrowUse>>,
+}
+
+pub struct BorrowObservation {
+    pub created: i64,
+    pub slot: i64,
+    pub generation: i64,
+    pub exclusive: bool,
+    pub tail: Option<Box<BorrowObservation>>,
+}
+
+pub struct CallableRead {
+    pub signature: i64,
+    pub slot: i64,
+    pub written: i64,
+    pub read_at: i64,
+    pub tail: Option<Box<CallableRead>>,
+}
+
 pub struct BorrowEntry {
+    pub callable_write: i64,
+    pub callable: i64,  // current mutable function signature, -1 for other slots
+    pub generation: i64,
+    pub observations: i64,
+    pub mutations: i64,
     pub name: Name,
     pub state: i64,          // 0=Owned, 1=SharedBorrow, 2=ExclusiveBorrow
     pub shared_count: i64,   // Number of active shared borrows
@@ -35,6 +65,7 @@ pub struct BorrowEntry {
 
 fn empty_borrow_entry() -> BorrowEntry {
     BorrowEntry {
+        generation: 0, observations: 0, mutations: 0, callable: -1, callable_write: 0,
         name: Name { buf: [0; 384], len: 0 },
         state: 0,
         shared_count: 0,
@@ -51,12 +82,15 @@ fn empty_borrow_entry() -> BorrowEntry {
 // ============================================================
 
 pub struct BorrowEnv {
+    pub callable_reads: Option<Box<CallableRead>>,
+    pub watch_clock: i64,
+    pub uses: Option<Box<BorrowUse>>,
     pub entries: [BorrowEntry; 128],
     pub count: i64,
     pub scope_starts: [i64; 64],
     pub scope_depth: i64,
     pub return_start: i64,   // first borrow entry owned by the current callable
-    pub branch_depth: i64,   // nesting level of `if` currently being checked
+    pub branch_depth: i64,   // reserved legacy layout
     // Snapshots of `consumed`, laid out FLAT as entry-major
     // [entry * MAX_BRANCH_SNAP + 2*level (+1)], so the write is a single-level
     // indexed store rather than the known-fragile `entries[i].snap[j]` shape.
@@ -112,6 +146,7 @@ pub fn borrow_paths_overlap(a: Name, b: Name) -> bool with Mut, Panic, Div {
 
 pub fn borrow_env_new() -> BorrowEnv {
     BorrowEnv {
+        watch_clock: 0, uses: None, callable_reads: None,
         entries: [empty_borrow_entry(); 128],
         count: 0,
         scope_starts: [0; 64],
@@ -164,7 +199,9 @@ impl BorrowEnv {
     fn track(self, name: Name, is_linear: bool) -> (BorrowEnv, i64) with Mut, Panic, Div {
         var env = self
         if env.count < 128 {
+            let generation = env.entries[env.count].generation + 1
             env.entries[env.count] = BorrowEntry {
+                generation: generation, observations: 0, mutations: 0, callable: -1, callable_write: 0,
                 name: name,
                 state: 0,
                 shared_count: 0,
@@ -256,6 +293,7 @@ impl BorrowEnv {
         }
         // Increment shared borrow count
         env.entries[idx].state = 1
+        if entry.is_linear { env.entries[idx].observations = entry.observations + 1 }
         env.entries[idx].shared_count = entry.shared_count + 1
         (env, 0)
     }
@@ -276,6 +314,7 @@ impl BorrowEnv {
             return (env, 38)
         }
         env.entries[idx].state = 2
+        if entry.is_linear { env.entries[idx].mutations = entry.mutations + 1 }
         (env, 0)
     }
 
@@ -409,7 +448,9 @@ pub fn borrow_find_idx(env: &BorrowEnv, name: Name) -> i64 with Mut, Panic, Div 
 
 pub fn borrow_track_mut(env: &!BorrowEnv, name: Name, is_linear: bool) -> i64 with Mut, Panic, Div {
     if env.count < 128 {
+        let generation = env.entries[env.count].generation + 1
         env.entries[env.count] = BorrowEntry {
+            generation: generation, observations: 0, mutations: 0, callable: -1, callable_write: 0,
             name: name,
             state: 0,
             shared_count: 0,
@@ -490,6 +531,7 @@ pub fn borrow_try_shared_borrow_mut(env: &!BorrowEnv, name: Name) -> i64 with Mu
         return 37
     }
     env.entries[idx].state = 1
+    if entry.is_linear { env.entries[idx].observations = entry.observations + 1 }
     env.entries[idx].shared_count = entry.shared_count + 1
     0
 }
@@ -513,6 +555,7 @@ pub fn borrow_try_exclusive_borrow_mut(env: &!BorrowEnv, name: Name) -> i64 with
         return 38
     }
     env.entries[idx].state = 2
+    if entry.is_linear { env.entries[idx].mutations = entry.mutations + 1 }
     0
 }
 
@@ -602,4 +645,425 @@ pub fn borrow_release_exclusive_borrows_mut(env: &!BorrowEnv) with Mut, Panic, D
         }
         i = i + 1
     }
+}
+
+// Index by lexical slot, including consumed slots. A refill must preserve
+// availability on every back edge and every exit with a zero-trip peer.
+pub struct LoopLinearEntry {
+    pub back_callable: [i64; 128],
+    pub exit_write: [i64; 128],
+    pub exit_callable: [i64; 128],
+    pub watch_clock: i64,
+    pub exit_generation: [i64; 128],
+    pub back_generation: [i64; 128],
+    pub seen_exit: bool,
+    pub conflict: bool,
+    pub exit_consumed: [bool; 128],
+    pub available: [bool; 128],
+    pub count: i64,
+}
+
+pub fn borrow_empty_loop() -> LoopLinearEntry {
+    LoopLinearEntry {
+        back_callable: [-1; 128], exit_write: [0; 128],
+        exit_callable: [-1; 128], watch_clock: 0, exit_generation: [0; 128], back_generation: [0; 128],
+        available: [false; 128], count: 0,
+        exit_consumed: [false; 128], seen_exit: false, conflict: false,
+    }
+}
+
+// A strict slot must agree across every reachable exit, including when
+// initially empty. Affine slots remain usable only if no exit consumed them.
+// Only the lexical prefix survives. Inner locals were checked at the jump.
+pub fn borrow_record_exit(env: &BorrowEnv, previous: LoopLinearEntry) -> LoopLinearEntry with Mut, Panic, Div {
+    var state = previous
+    if env.count < state.count {
+        state.conflict = true
+        return state
+    }
+    var i: i64 = 0
+    while i < state.count {
+        let e = env.entries[i]
+        if e.is_linear {
+            if !state.seen_exit || state.exit_generation[i] < e.generation {
+                state.exit_generation[i] = e.generation
+            }
+            if !state.seen_exit {
+                state.exit_consumed[i] = e.consumed
+            } else if e.is_affine {
+                state.exit_consumed[i] = state.exit_consumed[i] || e.consumed
+            } else if state.exit_consumed[i] != e.consumed {
+                state.conflict = true
+            }
+        }
+        i = i + 1
+    }
+    state.seen_exit = true
+    state
+}
+
+pub fn borrow_loop_entry(env: &BorrowEnv) -> LoopLinearEntry with Mut, Panic, Div {
+    var state = borrow_empty_loop()
+    state.count = env.count
+    state.watch_clock = env.watch_clock
+    var i: i64 = 0
+    while i < state.count {
+        let entry = env.entries[i]
+        state.available[i] = entry.is_linear && !entry.consumed
+        i = i + 1
+    }
+    state
+}
+
+// A value-producing loop has no zero-trip exit. Its break payload may
+// consume an outer value. Locals still have to be discharged after the
+// payload is checked, before the jump discards their scopes.
+pub fn borrow_loop_edge(env: &BorrowEnv, state: &LoopLinearEntry, value_exit: bool) -> i64 with Mut, Panic, Div {
+    if env.count < state.count { return 39 }
+    if !value_exit {
+        var i: i64 = 0
+        while i < state.count {
+            let entry = env.entries[i]
+            if entry.is_linear && state.available[i] == entry.consumed {
+                if entry.consumed { return 39 }
+                if !entry.is_affine { return 40 }
+            }
+            i = i + 1
+        }
+    }
+    if borrow_count_unconsumed_from(env, state.count) > 0 { return 40 }
+    0
+}
+
+// Guarded arms may all fail. Only unguarded arms establish total coverage.
+// For an open scalar domain, both Boolean literals still do not suffice.
+pub struct ScalarCoverage {
+    pub any_value: bool,
+    pub yes: bool,
+    pub no: bool,
+}
+
+pub fn borrow_empty_coverage() -> ScalarCoverage {
+    ScalarCoverage { any_value: false, yes: false, no: false }
+}
+
+pub fn borrow_cover_arm(previous: ScalarCoverage, guarded: bool, any_value: bool, yes: bool, no: bool) -> ScalarCoverage {
+    if guarded { return previous }
+    ScalarCoverage {
+        any_value: previous.any_value || any_value,
+        yes: previous.yes || yes,
+        no: previous.no || no,
+    }
+}
+
+pub fn borrow_match_may_miss(coverage: ScalarCoverage, boolean: bool) -> bool {
+    !coverage.any_value && !(boolean && coverage.yes && coverage.no)
+}
+
+// Product ownership. Unrestricted < affine < strict linear. References
+// contribute no owned slots. A strict component makes the whole product strict.
+pub fn borrow_product_join(left: i64, right: i64) -> i64 {
+    if left > right { left } else { right }
+}
+
+// One destructuring move can transfer each owned component at most once.
+// Only a strict component additionally requires at least one destination.
+pub fn borrow_projection_error(mode: i64, destinations: i64) -> i64 {
+    if mode == 2 && destinations == 0 { return 40 }
+    if mode == 2 && destinations > 1 { return 39 }
+    if mode == 1 && destinations > 1 { return 268 }
+    0
+}
+
+// 0 copies an unrestricted value, 1 keeps a borrowed view, 38 denies a move.
+// A projection authorizes only its immediate base, never a nested argument.
+pub fn borrow_deref_action(borrowed: bool, mode: i64, depth: i64, projection: i64) -> i64 {
+    if !borrowed || mode == 0 { return 0 }
+    if projection >= 0 && depth == projection { return 1 }
+    38
+}
+
+// 0 means the expression has already evaluated the receiver. For a direct
+// identifier defer the move (1) or call-scoped loan (2/3) until resolution.
+// A borrowed temporary still needs an owner to discharge a strict obligation.
+pub fn borrow_receiver_action(mode: i64, receiver: i64, reference: i64, named: bool) -> i64 {
+    if mode == 0 || receiver == 0 { return 0 }
+    if reference != 0 {
+        if receiver == 1 || (receiver == 3 && reference == 2) { return 38 }
+        // A temporary reference may already hold a loan from unary evaluation.
+        if !named { return 4 }
+        return 0
+    }
+    if named { return receiver }
+    if receiver != 1 && mode == 2 { return 40 }
+    0
+}
+
+pub fn borrow_begin_receiver(env: &!BorrowEnv, name: Name, action: i64) -> i64 with Mut, Panic, Div {
+    if action == 4 { return 0 }
+    if action == 0 || action >= 38 { return action }
+    let idx = borrow_find_idx(env, name)
+    if idx < 0 { return 0 }
+    if env.entries[idx as usize].consumed {
+        if env.entries[idx as usize].is_affine { return 268 }
+        return 39
+    }
+    var i: i64 = 0
+    while i < env.count {
+        if env.entries[i].state != 0 && (i == idx || borrow_paths_overlap(env.entries[i].name, name)) {
+            if action != 2 { return 38 }
+            if env.entries[i].state == 2 { return 37 }
+        }
+        i = i + 1
+    }
+    if action == 1 { return borrow_consume_linear_mut(env, name) }
+    if action == 2 { return borrow_try_shared_borrow_mut(env, name) }
+    borrow_try_exclusive_borrow_mut(env, name)
+}
+
+// Snapshot only the counters. Ownership is still determined by the normal
+// move checker. A moved capture is owned by the closure, not a live loan.
+pub struct BorrowReadSnapshot {
+    pub created: i64,
+    pub count: i64,
+    pub reads: [i64; 128],
+    pub writes: [i64; 128],
+    pub generation: [i64; 128],
+}
+
+pub fn borrow_read_snapshot(env: &!BorrowEnv) -> BorrowReadSnapshot with Mut, Panic, Div {
+    env.watch_clock = env.watch_clock + 1
+    var snap = BorrowReadSnapshot { created: env.watch_clock, count: env.count, reads: [0; 128], writes: [0; 128], generation: [0; 128] }
+    var i: i64 = 0
+    while i < env.count {
+        let entry = env.entries[i]
+        snap.reads[i] = entry.observations
+        snap.writes[i] = entry.mutations
+        snap.generation[i] = entry.generation
+        i = i + 1
+    }
+    snap
+}
+
+pub fn borrow_read_dependencies(env: &BorrowEnv, snap: &BorrowReadSnapshot) -> Option<Box<BorrowObservation>> with Mut, Panic, Div, Alloc {
+    var first: [i64; 128] = [0; 128]
+    var events = env.uses
+    while true {
+        match events {
+            None => break,
+            Some(event) => {
+                if (*event).called <= snap.created { break }
+                let i = (*event).slot
+                let created = (*event).created
+                if i >= 0 && i < snap.count && (*event).generation == snap.generation[i] &&
+                   (first[i] == 0 || created < first[i]) {
+                    first[i] = created
+                }
+                events = (*event).tail
+            }
+        }
+    }
+    var result: Option<Box<BorrowObservation>> = None
+    var i = snap.count
+    while i > 0 {
+        i = i - 1
+        let entry = env.entries[i]
+        let exclusive = entry.mutations != snap.writes[i]
+        if entry.is_linear && !entry.consumed && (exclusive || entry.observations != snap.reads[i]) {
+            let created = if first[i] > 0 && first[i] < snap.created { first[i] } else { snap.created }
+            result = Some(Box::new(BorrowObservation { created: created, slot: i, generation: snap.generation[i], exclusive: exclusive, tail: result }))
+        }
+    }
+    result
+}
+
+// Checking a closure is not a call. Its own loops see local events, but
+// an enclosing loop receives them only through a subsequent invocation.
+// Collapse calls on the same incarnation to the earliest creation clock.
+pub fn borrow_finish_closure_reads(env: &!BorrowEnv, snap: &BorrowReadSnapshot, prior: Option<Box<BorrowUse>>) -> Option<Box<BorrowObservation>> with Mut, Panic, Div, Alloc {
+    let result = borrow_read_dependencies(env, snap)
+    env.uses = prior
+    var i = snap.count
+    while i > 0 {
+        i = i - 1
+        env.entries[i].observations = snap.reads[i]
+        env.entries[i].mutations = snap.writes[i]
+    }
+    result
+}
+
+// Keep the original creation clock as well as the slot and incarnation.
+// Two reads of the same owner may straddle a loop boundary.
+pub fn borrow_has_read(reads: Option<Box<BorrowObservation>>, item: &BorrowObservation) -> bool with Mut, Panic, Div {
+    var scan = reads
+    while true {
+        match scan {
+            None => break,
+            Some(old) => {
+                if (*old).slot == item.slot && (*old).generation == item.generation &&
+                   (*old).created == item.created && (*old).exclusive == item.exclusive { return true }
+                scan = (*old).tail
+            }
+        }
+    }
+    false
+}
+
+pub fn borrow_union_reads(left: Option<Box<BorrowObservation>>, right: Option<Box<BorrowObservation>>) -> Option<Box<BorrowObservation>> with Mut, Panic, Div, Alloc {
+    var result = left
+    var rest = right
+    while true {
+        match rest {
+            None => break,
+            Some(item) => {
+                if !borrow_has_read(result, &(*item)) {
+                    result = Some(Box::new(BorrowObservation { created: (*item).created, slot: (*item).slot,
+                        generation: (*item).generation, exclusive: (*item).exclusive, tail: result }))
+                }
+                rest = (*item).tail
+            }
+        }
+    }
+    result
+}
+
+// Replay needs the same incarnation and sufficient access. Keep exact
+// identity for the join above, since creation times affect outer loops.
+pub fn borrow_cover_clock(reads: Option<Box<BorrowObservation>>, item: &BorrowObservation) -> i64 with Mut, Panic, Div {
+    var scan = reads
+    var earliest: i64 = -1
+    while true {
+        match scan {
+            None => break,
+            Some(old) => {
+                if (*old).slot == item.slot && (*old).generation == item.generation &&
+                   ((*old).exclusive || !item.exclusive) {
+                    if earliest < 0 || (*old).created < earliest { earliest = (*old).created }
+                }
+                scan = (*old).tail
+            }
+        }
+    }
+    earliest
+}
+
+pub fn borrow_record_observation_use(env: &!BorrowEnv, dep: &BorrowObservation) with Mut, Panic, Div, Alloc {
+    env.watch_clock = env.watch_clock + 1
+    let event = BorrowUse { slot: dep.slot, generation: dep.generation, created: dep.created, called: env.watch_clock, tail: env.uses }
+    env.uses = Some(Box::new(event))
+}
+
+pub fn borrow_read_verdict(present: bool, same: bool, consumed: bool, affine: bool, state: i64, exclusive: bool) -> i64 {
+    if !present || !same || consumed {
+        if affine { return 268 }
+        return 39
+    }
+    if exclusive && state != 0 { return 38 }
+    if state == 2 { return 37 }
+    0
+}
+
+// Check after argument evaluation, since another argument may move an
+// observed owner. Propagate successful observations into an enclosing body.
+pub fn borrow_validate_reads(env: &!BorrowEnv, deps: Option<Box<BorrowObservation>>) -> i64 with Mut, Panic, Div, Alloc {
+    var cur = deps
+    while true {
+        match cur {
+            Some(node) => {
+                let i = (*node).slot
+                if i < 0 || i >= env.count { return 39 }
+                let entry = env.entries[i]
+                let same = entry.generation == (*node).generation
+                let code = borrow_read_verdict(entry.is_linear, same, entry.consumed, entry.is_affine, entry.state, (*node).exclusive)
+                if code != 0 { return code }
+                borrow_record_observation_use(env, &(*node))
+                if (*node).exclusive {
+                    env.entries[i].mutations = entry.mutations + 1
+                } else {
+                    env.entries[i].observations = entry.observations + 1
+                }
+                cur = (*node).tail
+            }
+            None => break
+        }
+    }
+    0
+}
+
+// Replace a slot only when it has no live loan or strict obligation.
+// Incarnations survive scope pop so reusing the slot cannot revive a view.
+pub fn borrow_refill(env: &!BorrowEnv, slot: i64) -> i64 with Mut, Panic, Div {
+    let previous = env.entries[slot as usize]
+    if previous.state != 0 { return 38 }
+    var i: i64 = 0
+    while i < env.count {
+        if i != slot && env.entries[i].state != 0 && borrow_paths_overlap(env.entries[i].name, previous.name) { return 38 }
+        i = i + 1
+    }
+    if !previous.consumed && !previous.is_affine { return 40 }
+    env.entries[slot as usize].generation = previous.generation + 1
+    env.entries[slot as usize].consumed = false
+    0
+}
+
+// Keep back edges separate from breaks. A use before a break is not by
+// itself a repeated use. Inner loops have their own clock cut and prefix.
+pub fn borrow_record_back_edge(env: &BorrowEnv, previous: LoopLinearEntry) -> LoopLinearEntry with Mut, Panic, Div {
+    var state = previous
+    var i: i64 = 0
+    while i < state.count && i < env.count {
+        let generation = env.entries[i].generation
+        if generation > state.back_generation[i] { state.back_generation[i] = generation }
+        i = i + 1
+    }
+    state
+}
+
+pub fn borrow_replayed_use(created: i64, entered: i64, called: i64, captured: i64, back: i64) -> bool {
+    created <= entered && entered < called && captured < back
+}
+
+// An outer closure used in this body can run again after any back edge.
+// A closure created inside the body obtains fresh observations each trip.
+pub fn borrow_finish_generations(env: &!BorrowEnv, state: &LoopLinearEntry) -> i64 with Mut, Panic, Div, Alloc {
+    var i: i64 = 0
+    while i < state.count && i < env.count {
+        var slot = env.entries[i]
+        if slot.is_linear {
+            if slot.generation < state.exit_generation[i] { slot.generation = state.exit_generation[i] }
+            if slot.generation < state.back_generation[i] { slot.generation = state.back_generation[i] }
+            env.entries[i] = slot
+        }
+        i = i + 1
+    }
+    var cur = env.uses
+    while true {
+        match cur {
+            Some(event) => {
+                if (*event).called <= state.watch_clock { return 0 }
+                let index = (*event).slot
+                if index >= 0 && index < state.count {
+                    if borrow_replayed_use((*event).created, state.watch_clock, (*event).called, (*event).generation, state.back_generation[index]) {
+                        if index < env.count && env.entries[index].is_affine { return 268 }
+                        return 39
+                    }
+                }
+                cur = (*event).tail
+            }
+            None => break
+        }
+    }
+    0
+}
+
+// Restore the same slot for a sibling arm or apply a joined set of exits.
+pub fn borrow_exit_slot(original: BorrowEntry, exits: &LoopLinearEntry, index: i64) -> BorrowEntry with Mut, Panic, Div {
+    var slot = original
+    slot.callable = exits.exit_callable[index]
+    slot.callable_write = exits.exit_write[index]
+    if slot.is_linear {
+        slot.consumed = exits.exit_consumed[index]
+        slot.generation = exits.exit_generation[index]
+    }
+    slot
 }

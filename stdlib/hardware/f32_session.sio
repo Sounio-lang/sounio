@@ -1,0 +1,59 @@
+// Checked native session. The synchronous CPU call is its own acknowledgement.
+// The external queue adapter in tools/fpga owns the CU and the timeout fence.
+module hardware::f32_session
+
+use hardware::reversible_f32::{f32_step, F32_REMOVE, F32_QUERY, F32_RESET}
+
+pub const SESSION_OK: i64 = 0
+pub const SESSION_INVALID: i64 = 1
+pub const SESSION_FULL: i64 = 2
+pub const SESSION_MISSING: i64 = 3
+pub const SESSION_NOT_READY: i64 = 4
+
+pub struct F32Session {
+    raw: [i64; 15],
+    words: [i64; 4096],
+    len: i64,
+    ready: bool,
+}
+
+pub fn f32_session_open() -> F32Session {
+    F32Session { raw: [0; 15], words: [0; 4096], len: 0, ready: true }
+}
+
+pub fn f32_session_size(session: &F32Session) -> i64 {
+    session.len
+}
+
+// Store bit patterns, including signed zero and NaN payloads. Swap deletion
+// preserves multiplicity. RESET logically discards the array in constant time.
+pub fn f32_session_send(session: &!F32Session, cmd: i64, out: &![i64; 16]) -> i64 with Mut, Panic, Div {
+    if !session.ready { return SESSION_NOT_READY }
+    if cmd == F32_RESET {
+        session.len = 0
+    } else if cmd == F32_QUERY {
+        f32_step(&!session.raw, cmd, out)
+        return SESSION_OK
+    } else if cmd < 0 || cmd >= F32_QUERY {
+        return SESSION_INVALID
+    } else if cmd < F32_REMOVE {
+        if session.len >= 4096 { return SESSION_FULL }
+        session.words[session.len as usize] = cmd
+        session.len = session.len + 1
+    } else {
+        let word = cmd - F32_REMOVE
+        var i: i64 = 0
+        while i < session.len && session.words[i as usize] != word {
+            i = i + 1
+        }
+        if i == session.len { return SESSION_MISSING }
+        session.len = session.len - 1
+        session.words[i as usize] = session.words[session.len as usize]
+    }
+    f32_step(&!session.raw, cmd, out)
+    SESSION_OK
+}
+
+pub fn f32_session_close(session: &!F32Session) with Mut {
+    session.ready = false
+}

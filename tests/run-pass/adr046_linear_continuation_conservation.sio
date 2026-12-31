@@ -1,0 +1,240 @@
+//@ run-pass
+//@ requires: madaros
+//@ expect-stdout: ADR046_CONSERVATION_OK
+//@ description: ADR-046 positive conservation suite: [lo..hi] multiplicity, linear survival across @resumes(once) & interproc perform, affine survival across abort, and balanced early return
+
+use effects::linear_continuation::{
+    LinearStep,
+    AffineAbort,
+    LinearPermit,
+    AffineLease,
+    consume_linear_permit,
+    consume_affine_lease,
+    run_linear_step_demo,
+    run_affine_abort_demo,
+}
+
+effect OuterOnce {
+    @resumes(once)
+    fn emit_outer(x: i64) -> i64
+}
+
+effect InnerOnce {
+    @resumes(once)
+    fn emit_inner(x: i64) -> i64
+}
+
+effect LocalBalanced {
+    fn ask(x: i64) -> i64
+}
+
+effect GateShot {
+    @resumes(at_most_once)
+    fn check(x: i64) -> i64
+}
+
+linear struct DuoCap {
+    a: i64,
+    b: i64,
+}
+
+affine struct LeaseCap {
+    tag: i64,
+}
+
+fn peek_duo_a(c: &DuoCap) -> i64 {
+    c.a
+}
+
+fn spend_duo(c: DuoCap) -> i64 {
+    let hi = peek_duo_a(&c)
+    let lo = c.b
+    hi * 100 + lo
+}
+
+fn spend_lease(l: LeaseCap) -> i64 {
+    l.tag
+}
+
+// Scenario 1 & 2: single and loop @resumes(once) with multi-field linear struct
+fn test_single_and_loop_once() -> i64 with IO, Mut, Panic, Div, Alloc {
+    let single = handle<InnerOnce> {
+        let cap = DuoCap { a: 4, b: 17 }
+        let reply = perform InnerOnce.emit_inner(9)
+        spend_duo(cap) + reply
+    } with {
+        on emit_inner(x) -> resume(x * 3)
+        return(v) -> v
+    }
+
+    let looped = handle<InnerOnce> {
+        let cap = DuoCap { a: 5, b: 23 }
+        var acc: i64 = 0
+        var i: i64 = 1
+        while i <= 4 {
+            acc = acc + perform InnerOnce.emit_inner(i)
+            i = i + 1
+        }
+        spend_duo(cap) + acc
+    } with {
+        on emit_inner(x) -> resume(x * 10)
+        return(v) -> v
+    }
+
+    if single != 444 { return 1 }
+    if looped != 623 { return 2 }
+    0
+}
+
+// Scenario 3: Unannotated effect inside lexical [1..1] balanced early-return handler
+fn test_unannotated_balanced_early_return() -> i64 with IO, Mut, Panic, Div, Alloc {
+    let r1 = handle<LocalBalanced> {
+        let cap = DuoCap { a: 2, b: 11 }
+        let x = perform LocalBalanced.ask(-5)
+        spend_duo(cap) + x
+    } with {
+        on ask(v) -> {
+            if v < 0 { return resume(10) }
+            resume(20)
+        }
+        return(z) -> z
+    }
+    let r2 = handle<LocalBalanced> {
+        let cap = DuoCap { a: 2, b: 11 }
+        let x = perform LocalBalanced.ask(5)
+        spend_duo(cap) + x
+    } with {
+        on ask(v) -> {
+            if v < 0 { return resume(10) }
+            resume(20)
+        }
+        return(z) -> z
+    }
+    if r1 != 221 { return 3 }
+    if r2 != 231 { return 4 }
+    0
+}
+
+// Scenario 4 & 5: Interprocedural cross-function perform + dynamically nested handlers
+fn interproc_helper(seed: i64) -> i64 with Mut, Panic, Div, Alloc, OuterOnce {
+    let inner_cap = DuoCap { a: 6, b: seed }
+    let reply = perform OuterOnce.emit_outer(seed)
+    spend_duo(inner_cap) + reply
+}
+
+fn nested_inner_helper(v: i64) -> i64 with Mut, Panic, Div, Alloc, OuterOnce {
+    handle<InnerOnce> {
+        let cap_in = DuoCap { a: 8, b: 2 }
+        let a = perform OuterOnce.emit_outer(v)
+        let b = perform InnerOnce.emit_inner(v + 1)
+        spend_duo(cap_in) + a + b
+    } with {
+        on emit_inner(x) -> resume(x * 3)
+        return(r) -> r + 5
+    }
+}
+
+fn test_interproc_and_nested() -> i64 with IO, Mut, Panic, Div, Alloc {
+    let inter = handle<OuterOnce> {
+        let outer_cap = DuoCap { a: 1, b: 9 }
+        let sub = interproc_helper(7)
+        spend_duo(outer_cap) + sub
+    } with {
+        on emit_outer(x) -> resume(x * 4)
+        return(v) -> v
+    }
+
+    let nested = handle<OuterOnce> {
+        let outer_cap = DuoCap { a: 3, b: 4 }
+        let sub = nested_inner_helper(6)
+        spend_duo(outer_cap) + sub
+    } with {
+        on emit_outer(x) -> resume(x + 100)
+        return(v) -> v + 1
+    }
+
+    if inter != 744 { return 5 }
+    if nested != 1239 { return 6 }
+    0
+}
+
+// Scenario 6 & 7: Affine across abort/once + consuming linear in perform argument
+fn test_affine_and_consume_in_perform_arg() -> i64 with IO, Mut, Panic, Div, Alloc {
+    let gate_resumed = handle<GateShot> {
+        let lease = LeaseCap { tag: 15 }
+        let x = perform GateShot.check(0)
+        spend_lease(lease) + x
+    } with {
+        on check(v) -> {
+            if v > 0 { return 900 + v }
+            resume(33)
+        }
+        return(w) -> w
+    }
+
+    let gate_aborted = handle<GateShot> {
+        let lease = LeaseCap { tag: 15 }
+        let x = perform GateShot.check(7)
+        spend_lease(lease) + x
+    } with {
+        on check(v) -> {
+            if v > 0 { return 900 + v }
+            resume(33)
+        }
+        return(w) -> w
+    }
+
+    let lin_consumed_in_arg = handle<GateShot> {
+        let cap = DuoCap { a: 9, b: 12 }
+        perform GateShot.check(spend_duo(cap))
+    } with {
+        on check(v) -> v + 1
+        return(w) -> w
+    }
+
+    if gate_resumed != 48 { return 7 }
+    if gate_aborted != 907 { return 8 }
+    if lin_consumed_in_arg != 913 { return 9 }
+    0
+}
+
+fn main() -> i64 with IO, Mut, Panic, Div, Alloc {
+    let c1 = test_single_and_loop_once()
+    if c1 != 0 { return c1 }
+    let c2 = test_unannotated_balanced_early_return()
+    if c2 != 0 { return c2 }
+    let c3 = test_interproc_and_nested()
+    if c3 != 0 { return c3 }
+    let c4 = test_affine_and_consume_in_perform_arg()
+    if c4 != 0 { return c4 }
+
+    // Scenario 8: stdlib module effects::linear_continuation
+    let s1 = run_linear_step_demo(4)
+    let s2 = run_affine_abort_demo(25)
+    if s1 != 10020 { return 10 }
+    if s2 != 125 { return 11 }
+
+    let p = LinearPermit { id: 2, accum: 5 }
+    let a = AffineLease { tag: 9 }
+    let local_sum = handle<LinearStep> {
+        let tick_val = perform LinearStep.step_tick(12)
+        consume_linear_permit(p) + consume_affine_lease(a) + tick_val
+    } with {
+        on step_tick(x) -> resume(x + 1)
+        return(v) -> v
+    }
+    if local_sum != 2027 { return 12 }
+
+    let alt_abort = handle<AffineAbort> {
+        let la = AffineLease { tag: 3 }
+        let k = perform AffineAbort.abort_now(41)
+        k + consume_affine_lease(la)
+    } with {
+        on abort_now(code) -> code
+        return(v) -> v
+    }
+    if alt_abort != 41 { return 13 }
+
+    println("ADR046_CONSERVATION_OK")
+    0
+}

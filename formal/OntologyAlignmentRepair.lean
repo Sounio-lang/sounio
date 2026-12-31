@@ -311,7 +311,7 @@ def exCandidates : List (Fin 5) := [2, 4, 3, 0, 1]
     prototype: m2 (id 2), m4 (id 4), m0 (id 0). -/
 theorem ex_repair :
     repair exConflicts [] exCandidates = [0, 4, 2] := by
-  native_decide
+  decide
 
 /-- The conflict oracle is symmetric. -/
 theorem exConflicts_sym : ∀ a b : Fin 5, exConflicts a b = exConflicts b a := by
@@ -337,7 +337,7 @@ theorem ex_witness_1 :
     ∃ k : Fin 5, k ∈ repair exConflicts [] exCandidates ∧
       exConflicts 1 k = true := by
   rw [ex_repair]
-  exact ⟨0, by decide, by native_decide⟩
+  exact ⟨0, by decide, by decide⟩
 
 /-- Instance of the witness theorem: the dropped mapping 3 conflicts with
     the retained mapping 2. -/
@@ -345,6 +345,6 @@ theorem ex_witness_3 :
     ∃ k : Fin 5, k ∈ repair exConflicts [] exCandidates ∧
       exConflicts 3 k = true := by
   rw [ex_repair]
-  exact ⟨2, by decide, by native_decide⟩
+  exact ⟨2, by decide, by decide⟩
 
 end Sounio.OntologyAlignmentRepair

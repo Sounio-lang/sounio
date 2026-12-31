@@ -189,7 +189,7 @@ def emit_expected(f, ex):
 
 
 def emit_init(f, assigns, chunk=500):
-    f.write("pub fn init_data() {\n")
+    f.write("pub fn init_data() with Mut {\n")
     n = 0
     for i in range(0, len(assigns), chunk):
         f.write(f"    init_chunk_{n}()\n")
@@ -197,7 +197,7 @@ def emit_init(f, assigns, chunk=500):
     f.write("}\n\n")
     n = 0
     for i in range(0, len(assigns), chunk):
-        f.write(f"pub fn init_chunk_{n}() {{\n")
+        f.write(f"pub fn init_chunk_{n}() with Mut {{\n")
         for stmt in assigns[i:i + chunk]:
             f.write(f"    {stmt}\n")
         f.write("}\n\n")

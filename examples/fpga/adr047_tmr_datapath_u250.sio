@@ -1,0 +1,61 @@
+// examples/fpga/adr047_tmr_datapath_u250.sio
+//
+// ADR-047 Pillar 3 FPGA Kernel: Verified @pipeline(ii = 1) @clock(mhz = 250)
+// @fault_tolerant(tmr, domain = datapath) with explicit anti-collapse lane barriers
+// (`#pragma HLS INLINE off` volatile barriers) and bitwise majority voting on Alveo U250.
+
+use hardware::fault_tolerant_tmr::{
+    tmr_lane_barrier_i64, tmr_vote_i64
+}
+
+@pipeline(ii = 1)
+@clock(mhz = 250)
+@memory_ports(ports = 4)
+@fault_tolerant(tmr, domain = datapath)
+pub fn krnl_tmr_datapath_u250(xs: [i64; 1024], fault_a: [i64; 1024], fault_b: [i64; 1024], n: i64, out: &![i64; 1024]) with Mut, Panic, Div {
+    for i in 0..n {
+        let v = xs[i as usize]
+        let fa = fault_a[i as usize]
+        let fb = fault_b[i as usize]
+        let v0 = tmr_lane_barrier_i64(0, v)
+        let v1 = tmr_lane_barrier_i64(1, v)
+        let v2 = tmr_lane_barrier_i64(2, v)
+        let l0 = ((v0 * 7) + 19) ^ fa
+        let l1 = ((v1 * 7) + 19) ^ fb
+        let l2 = (v2 * 7) + 19
+        out[i as usize] = tmr_vote_i64(l0, l1, l2)
+    }
+}
+
+fn main() -> i64 with IO, Mut, Panic, Div {
+    var xs: [i64; 1024] = [0; 1024]
+    var fault_a: [i64; 1024] = [0; 1024]
+    var fault_b: [i64; 1024] = [0; 1024]
+    var out: [i64; 1024] = [0; 1024]
+    var i: i64 = 0
+    while i < 64 {
+        xs[i as usize] = i * 3 - 25
+        // Single-lane multi-bit burst on odd indices; disjoint 16-bit lane upsets (bits 0..15 vs 32..47) on even indices
+        fault_a[i as usize] = if (i % 2) == 0 { 65535 } else { 1099511627775 }
+        fault_b[i as usize] = if (i % 2) == 0 { 281470681743360 } else { 0 }
+        i = i + 1
+    }
+    krnl_tmr_datapath_u250(xs, fault_a, fault_b, 64, &!out)
+    i = 0
+    while i < 64 {
+        let gold = (xs[i as usize] * 7) + 19
+        if out[i as usize] != gold {
+            print("ADR047_TMR_KERNEL_SIO_FAIL idx=")
+            print_int(i)
+            print(" out=")
+            print_int(out[i as usize])
+            print(" gold=")
+            print_int(gold)
+            print("\n")
+            return 1
+        }
+        i = i + 1
+    }
+    print("ADR047_TMR_KERNEL_SIO_PASS n=64 masked_sdc=0\n")
+    0
+}

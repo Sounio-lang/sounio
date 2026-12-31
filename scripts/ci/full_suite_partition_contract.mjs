@@ -30,15 +30,21 @@ function check(w){
 check(workflow);
 assert(fs.readFileSync(helper,'utf8').includes('bash "$ROOT/scripts/run_sio_test_suite.sh" --list-tests'),'inventory must come from the public canonical runner');
 if(process.argv[3]==='--selftest'){
+ // Several jobs pin their worker budget. Mutate only the job under test.
+ const start=workflow.indexOf('  full-test-suite:\n');
+ const end=workflow.indexOf('  slow-lane:\n',start);
+ assert(start>=0 && end>start,'full suite boundaries missing');
+ const mutate=(from,to)=>workflow.slice(0,start)+
+   workflow.slice(start,end).replace(from,to)+workflow.slice(end);
  const mutations=[
-  workflow.replace('          set -euo pipefail\n          chmod +x /tmp/souc-stage2','          set -eu\n          chmod +x /tmp/souc-stage2'),
-  workflow.replace('          grep -Fxq "Parallel jobs: 2" "$RUNNER_TEMP/full-suite/console.log"','          true'),
-  workflow.replace('shard: [0, 1, 2, 3]','shard: [0, 1, 2]'),
-  workflow.replace('SOUNIO_TEST_JOBS_DYNAMIC: "0"','SOUNIO_TEST_JOBS_DYNAMIC: "1"'),
-  workflow.replace('FULL_SUITE_SHARD: ${{ matrix.shard }}','FULL_SUITE_SHARD: 0'),
-  workflow.replace('"$RUNNER_TEMP/full-suite/selected.list" --format junit --jobs 2','"$RUNNER_TEMP/full-suite/selected.list" --format junit --jobs 7'),
-  workflow.replace('if: matrix.shard == 0','if: matrix.shard == 9'),
-  workflow.replace('test-results-${{ matrix.shard }}-${{ github.run_attempt }}','test-results'),
+  mutate('          set -euo pipefail\n          chmod +x /tmp/souc-stage2','          set -eu\n          chmod +x /tmp/souc-stage2'),
+  mutate('          grep -Fxq "Parallel jobs: 2" "$RUNNER_TEMP/full-suite/console.log"','          true'),
+  mutate('shard: [0, 1, 2, 3]','shard: [0, 1, 2]'),
+  mutate('SOUNIO_TEST_JOBS_DYNAMIC: "0"','SOUNIO_TEST_JOBS_DYNAMIC: "1"'),
+  mutate('FULL_SUITE_SHARD: ${{ matrix.shard }}','FULL_SUITE_SHARD: 0'),
+  mutate('"$RUNNER_TEMP/full-suite/selected.list" --format junit --jobs 2','"$RUNNER_TEMP/full-suite/selected.list" --format junit --jobs 7'),
+  mutate('if: matrix.shard == 0','if: matrix.shard == 9'),
+  mutate('test-results-${{ matrix.shard }}-${{ github.run_attempt }}','test-results'),
  ];
  for(const [i,w] of mutations.entries()){assert.notEqual(w,workflow,'ineffective mutation '+i);assert.throws(()=>check(w),'accepted mutation '+i);}
  const temp=fs.mkdtempSync(path.join(os.tmpdir(),'full-suite-partition-fixture-'));

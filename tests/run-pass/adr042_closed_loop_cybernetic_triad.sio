@@ -1,0 +1,133 @@
+//@ run-pass
+//@ requires: madaros
+//@ expect-stdout-contains: ADR042_CLOSED_LOOP_CYBERNETIC_PASS
+//
+// adr042_closed_loop_cybernetic_triad.sio -- Positive native witness for ADR-042 (κ × λ × μ).
+// Verifies (`1a2a3a`):
+//   1. `μ` (`1a`): Two-moment `i64` syndrome (`syndrome2_mix_step` + `invert`) localizes
+//      Sol's Day-4 `[20, 23] -> [21, 23]` edit in ONE closed-form division (`R1 / R0 = 4`)
+//      with zero search, while catching a 2-day linear spoof (`Day 3 + Day 5`) via
+//      non-zero PIREUS residual.
+//   2. `κ` (`2a`): `O(1)` reversible Feistel adjoint (`adjoint_o1_clarke_step` + `clarke_join`)
+//      amortizes a step-1 zero-straddling interval `[0, 2]` with step-2 `[6, 6]` into `[6, 8]`
+//      excluding zero, passing `certify_descent_step`; checks exact `qlift_jump_margin`.
+//   3. `λ` (`3a`): Pre-seal linear `RefusedObligation` elimination: `MendelianTail ->
+//      prescribe_el_genotyping` (`Day 2 + 2 < 7`) and `TubeStraddle -> prescribe_optimal_tdm_window`
+//      (`Day 5 + 1 < 7` with Clarke-certified peak sensitivity).
+
+use epistemic::cybernetic_loop::*
+
+reversible fn clarke_feistel_pk_step(s: &![i64; 2], u: i64) with Mut {
+    s[0] += u
+    s[1] += s[0] * 3
+}
+
+fn main() -> i32 with IO, Mut, Div, Panic {
+    // 1. Pillar μ (`1a`): O(1) closed-form fault decode on Sol's 6-day L4 trace (days 1..6)
+    // Raw moments and a zero residual alone never prove a unique fault.
+    let raw = witness_syndrome_2moment(2, 8, 6, 10)
+    let candidate = decode_syndrome_o1(raw, 100, 0)
+    if candidate.verdict != 3 || candidate.fault_day != 4 { return 31 }
+    let invalid_stride = decode_syndrome_o1(raw, 0, 0)
+    if invalid_stride.verdict != 2 { return 32 }
+    let stride: i64 = 1048576
+    var syn_true: [i64; 2] = [0, 0]
+    let d1 = pack_obs_syndrome(10, 0, stride, 9)
+    let d2 = pack_obs_syndrome(13, 0, stride, 9)
+    let d3 = pack_obs_syndrome(17, 8, stride, 9)
+    let d4 = pack_obs_syndrome(21, 8, stride, 9)
+    let d5 = pack_obs_syndrome(37, 1, stride, 9)
+    let d6 = pack_obs_syndrome(40, 1, stride, 9)
+    syndrome2_mix_step(&!syn_true, 1, d1)
+    syndrome2_mix_step(&!syn_true, 2, d2)
+    syndrome2_mix_step(&!syn_true, 3, d3)
+    syndrome2_mix_step(&!syn_true, 4, d4)
+    syndrome2_mix_step(&!syn_true, 5, d5)
+    syndrome2_mix_step(&!syn_true, 6, d6)
+
+    // Replay reverse with corrupted Day 4 (`low=20, exc=8`):
+    var syn_bad: [i64; 2] = [syn_true[0], syn_true[1]]
+    let d4_bad = pack_obs_syndrome(20, 8, stride, 9)
+    invert syndrome2_mix_step(&!syn_bad, 6, d6)
+    invert syndrome2_mix_step(&!syn_bad, 5, d5)
+    invert syndrome2_mix_step(&!syn_bad, 4, d4_bad)
+    invert syndrome2_mix_step(&!syn_bad, 3, d3)
+    invert syndrome2_mix_step(&!syn_bad, 2, d2)
+    invert syndrome2_mix_step(&!syn_bad, 1, d1)
+
+    let w_single = witness_syndrome_2moment(syn_bad[0], syn_bad[1], 6, 60000000)
+    let dec1 = decode_syndrome_o1(w_single, stride, 0)
+    if dec1.verdict != 3 || dec1.fault_day != 4 || dec1.d_low != 1 || dec1.d_high != 0 {
+        return 1
+    }
+
+    // 2-day linear spoof (`Day 3 low=16`, `Day 5 low=36`) produces `R0=2M, R1=8M -> t*=4`
+    // in linear syndrome space, but nonzero nonlinear PIREUS residual catches it cleanly (`verdict == 2`).
+    var syn_spoof: [i64; 2] = [syn_true[0], syn_true[1]]
+    invert syndrome2_mix_step(&!syn_spoof, 6, d6)
+    invert syndrome2_mix_step(&!syn_spoof, 5, pack_obs_syndrome(36, 1, stride, 9))
+    invert syndrome2_mix_step(&!syn_spoof, 4, d4)
+    invert syndrome2_mix_step(&!syn_spoof, 3, pack_obs_syndrome(16, 8, stride, 9))
+    invert syndrome2_mix_step(&!syn_spoof, 2, d2)
+    invert syndrome2_mix_step(&!syn_spoof, 1, d1)
+    let w_spoof = witness_syndrome_2moment(syn_spoof[0], syn_spoof[1], 6, 60000000)
+    let dec2 = decode_syndrome_o1(w_spoof, stride, 42)
+    if dec2.verdict != 2 {
+        return 2
+    }
+
+    // 2. Pillar κ (`2a`): O(1) reversible Feistel + Clarke quantization interval exclusion
+    let jmarg = qlift_jump_margin(65535 + 65536, 131072)
+    if jmarg != 1 {
+        return 3
+    }
+    var fk_st: [i64; 2] = [65535, 1000]
+    clarke_feistel_pk_step(&!fk_st, 1)
+    invert clarke_feistel_pk_step(&!fk_st, 1)
+    if fk_st[0] != 65535 || fk_st[1] != 1000 {
+        return 4
+    }
+    let g1 = adjoint_o1_clarke_step(clarke_feistel_pk_step, fk_st, 1, 1)
+    let g2 = adjoint_o1_clarke_step(clarke_feistel_pk_step, fk_st, 6, 0)
+    let g_tot = clarke_join(g1, g2)
+    if !certify_descent_step(g_tot) || g_tot.lo != 6 || g_tot.hi != 8 {
+        return 5
+    }
+
+    // 3. Pillar λ (`3a`): Pre-seal clinical stent PBPK closed-loop prescriptions (`t_seal = 7`)
+    let r_geno = refuse_mendelian_tail(2, 7, 124191, 5000)
+    let rx_geno = prescribe_el_genotyping(r_geno, 3422, 124191, 2, 2, 7)
+    if rx_geno.action_kind != 2 || rx_geno.arrival_day != 4 || rx_geno.pre_seal_margin != 3 {
+        return 6
+    }
+
+    let r_tdm = refuse_tube_straddle(2, 7, 52000, 40000)
+    let peak_sep = clarke_tube_literal(10, 14, 0)
+    let rx_tdm = prescribe_optimal_tdm_window(r_tdm, peak_sep, 5, 1, 2, 7)
+    if rx_tdm.action_kind != 3 || rx_tdm.target_locus_or_day != 5 || rx_tdm.pre_seal_margin != 1 {
+        return 7
+    }
+
+    let r_col = refuse_moral_collider(1, 7, 100, 50)
+    let rx_col = prescribe_mediator_stratification(r_col, 2, 1, 1, 7)
+    let r_prec = refuse_clarke_ambiguity(1, 7, 1, 0)
+    let rx_prec = prescribe_precision_refinement(r_prec, 8, 1, 1, 7)
+    if rx_col.action_kind != 1 || rx_prec.action_kind != 4 {
+        return 8
+    }
+
+    print("ADR042_CLOSED_LOOP_CYBERNETIC_PASS day=")
+    print_int(dec1.fault_day)
+    print(" spoof_verdict=")
+    print_int(dec2.verdict)
+    print(" clarke_lo=")
+    print_int(g_tot.lo)
+    print(" clarke_hi=")
+    print_int(g_tot.hi)
+    print(" rx_geno_margin=")
+    print_int(rx_geno.pre_seal_margin)
+    print(" rx_tdm_day=")
+    print_int(rx_tdm.target_locus_or_day)
+    println("")
+    0
+}

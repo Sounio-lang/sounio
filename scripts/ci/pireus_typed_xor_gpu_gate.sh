@@ -29,6 +29,9 @@ for src in tests/gpu/sedenion_mul_source_level.sio tests/gpu/sedenion_mul_source
         fail "$tag lacks Metal Pireus recipe"
       grep -q 'fma(' "$out" || fail "$tag lacks Metal twofold multiply"
     else
+      [[ "$(grep -c '^[[:space:]]*\.param ' "$out")" == 3 &&
+         "$(grep -c '^[[:space:]]*\.param \.u64 ' "$out")" == 3 ]] || \
+        fail "$tag requires exactly three pointer parameters"
       grep -q 'shfl.sync.bfly.b32' "$out" || fail "$tag lacks DGX XOR shuffle"
       grep -q 'st.global.f64' "$out" || fail "$tag lacks DGX f64 store"
     fi

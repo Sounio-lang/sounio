@@ -89,7 +89,7 @@ reject_text '^pub struct OcpSealedExactBitwiseRebracketAuthority \{' "$OPT"
 require_text '^fn ocp_issue_exact_bitwise_rebracket_authority\(' "$OPT"
 reject_text '^pub fn ocp_issue_exact_bitwise_rebracket_authority\(' "$OPT"
 require_text 'func: &! IrFunction,' "$OPT"
-require_text 'ocp_try_exact_bitwise_rebracket\(&! result, i, la_inner_def\)' "$OPT"
+require_text 'ocp_try_exact_bitwise_rebracket\(rf, i, la_inner_def\)' "$OPT"
 require_text 'outer_const_use_count != 1' "$OPT"
 require_text 'ocp_rebracket_has_canonical_scalar_operands' "$OPT"
 require_text 'ocp_rebracket_function_has_complete_use_model' "$OPT"
@@ -148,13 +148,15 @@ require_text 'pipeline\.exact_bitwise_refusal_reason_mask != 0' "$MAIN"
 require_text 'mode == "--rebracket-authority-smoke"' "$MAIN"
 require_text '\[rebracket-compiler\] PROBE: cases=' "$MAIN"
 require_text '\[rebracket-compiler\] PASS: cases=21 applications=5 unchanged_refusals=16 pipeline=1' "$MAIN"
-require_text 'module_frontend_compile_imported_to_file\(opts\.input_file, opts\.output_file, opts\.optimize\)' "$MAIN"
+require_text 'module_frontend_compile_imported_to_file_for_target_with_preflight\(source_path, out_path, optimize, requested_target, explicit_target\)' "$MAIN"
 require_text '^pub fn module_frontend_compile_imported_to_file\(' "$FRONTEND"
-require_text 'opt_cleanup_module_inplace\(&! \(\*module_box\)\)' "$FRONTEND"
-require_text 'opt_cleanup_module_inplace\(&! merged_module\)' "$FRONTEND"
+for phase in single-post-resolve merged-post-finalize; do
+  rg -Uq "let cleanup_receipt = opt_cleanup_module_inplace\\(&! \\(\\*module_box\\)\\)\n +module_frontend_print_rebracket_receipt\\(\"$phase\", cleanup_receipt\\)" "$FRONTEND" ||
+    fail "missing cleanup receipt for $phase"
+done
 require_text '\[rebracket-native-v2\] phase=' "$FRONTEND"
 require_text 'if !optimize \{' "$NATIVE_DRIVER"
-require_text 'module_frontend_compile_imported_to_file\(main_path, output_path, optimize\)' "$NATIVE_DRIVER"
+require_text 'module_frontend_compile_imported_to_file_for_target\(main_path, output_path, optimize, requested_target, explicit_target\)' "$NATIVE_DRIVER"
 
 occurrence_fields="$(count_struct_i64_fields OcpExactBitwiseRebracketOccurrence)"
 flow_certificate_fields="$(count_struct_i64_fields OcpExactBitwiseFlowUseCertificate)"
@@ -214,14 +216,13 @@ for forbidden_control in IrCall IrCallExtern IrCallIndirect IrCallSret IrPhi; do
     fail "explicit control-use model must refuse $forbidden_control"  # refusal-classifier-exempt: source-text check on the optimizer, no compiler run
 done
 
-# #1680: the const-fold blocks run in one scan again (ocp_const_fold_scan); the
-# former pass_a1/pass_a2/pass_b split never shared tracker state between them.
+# The scan delegates each instruction to three helpers; inspect all four bodies.
 scan_slice="$(awk '
-  /^fn ocp_const_fold_scan\(/ { inside=1 }
+  /^fn ocp_const_fold_scan(_a1|_a2|_b)?\(/ { inside=1 }
   inside { print }
-  inside && /^}/ { exit }
+  inside && /^}/ { inside=0 }
 ' "$OPT")"
-[[ -n "$scan_slice" ]] || fail "ocp_const_fold_scan is missing"
+[[ "$scan_slice" == *'ocp_const_fold_scan_b(&! result, i, exact_bitwise_use_model_ok, exact_bitwise_audit)'* ]] || fail "ocp_const_fold_scan is missing"
 [[ "$scan_slice" == *'former direct'* || "$scan_slice" == *'former Block BG direct'* ]] ||
   fail "the const-fold scan must declare its authority-owned rebracketing handoff"
 [[ "$scan_slice" != *'Block AE: And-mask chain fold'* ]] ||
@@ -290,15 +291,9 @@ bash "$ROOT_DIR/scripts/ci/no_false_float_axioms.sh" >"$WORK/no-false-float.log"
 compiler_state="unknown"
 compiler_path="unknown"
 native_v2_reachability="not-required"
-compiler_help_log="$WORK/compiler.help.log"
-"$SOUC" --help >"$compiler_help_log" 2>&1 || true
-
-if rg -Fq -- '--rebracket-authority-smoke' "$compiler_help_log"; then
-  compiler_smoke_log="$WORK/compiler.smoke.log"
-  if ! "$SOUC" --rebracket-authority-smoke >"$compiler_smoke_log" 2>&1; then
-    cat "$compiler_smoke_log" >&2
-    fail "current-source compiler advertised the authority smoke but failed it"
-  fi
+# Internal modes need not appear in the public wrapper's help.
+compiler_smoke_log="$WORK/compiler.smoke.log"
+if "$SOUC" --rebracket-authority-smoke >"$compiler_smoke_log" 2>&1; then
   rg -Fxq '[rebracket-compiler] PASS: cases=21 applications=5 unchanged_refusals=16 pipeline=1 replay=0 calls=0 packed=0 cross_block=1 nondom=0 backedge=0 duplicate=0 missing=0 base_kill=0 phi=0 control_elsewhere=1 float_ir=0 runtime_d7=0 float_gum=0 global=0' \
     "$compiler_smoke_log" || {
       cat "$compiler_smoke_log" >&2
@@ -307,7 +302,11 @@ if rg -Fq -- '--rebracket-authority-smoke' "$compiler_help_log"; then
   compiler_state="executable"
   compiler_path="internal-smoke"
 else
-  # The checked-in compiler predates the focused internal mode. Keep the
+  if rg -q 'rebracket-compiler' "$compiler_smoke_log" || [[ "$REQUIRE_COMPILER" == 1 ]]; then
+    cat "$compiler_smoke_log" >&2
+    fail "compiler authority smoke failed"
+  fi
+  # Older compilers predate the focused internal mode. Keep the
   # modular import as a diagnostic classifier only: its historical real
   # cross-module privacy and IrFunction-capacity failures are not acceptance.
   compiler_check_log="$WORK/compiler.check.log"

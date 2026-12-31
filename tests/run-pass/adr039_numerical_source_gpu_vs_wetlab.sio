@@ -1,0 +1,178 @@
+//@ run-pass
+//@ requires: madaros
+//@ expect-stdout-contains: ADR039_NUMERICAL_GPU_VS_WETLAB_PASS
+
+// adr039_numerical_source_gpu_vs_wetlab.sio -- ADR-039 Pillar 3 (zeta) Witness.
+// Demonstrates:
+//   1. `E374` refusal if solver discretization `num_mask` is stripped during trajectory fusion.
+//   2. `FuseJointNumerical` invariance: `weights(adrCov + 0.25*11^T) == [2/3, -1/3, 2/3]`
+//      with irreducible total variance floor `1/3 + 0.25 = 7/12`.
+//   3. 1,000-trial ODE + Richardson defect estimator driving the ADR-025 GPU-vs-WetLab
+//      allocator through REFINE_GPU_MESH (1) -> DRAW_WETLAB_ASSAY (2) -> CERTIFIED_DECISION (0).
+
+use math::pure::{abs, cos, exp, ln, pi, sqrt}
+use epistemic::selective_fusion::{Mat3, gls_weights_3}
+
+fn admit_num_fusion(num_mask: i64, retained_num: bool) -> i64 {
+    if num_mask != 0 && !retained_num {
+        return 374 // E374: correlated numerical discretization source omitted
+    }
+    0
+}
+
+fn rng_step(x: i64) -> i64 {
+    var v = x
+    v = v ^ (v << 13)
+    v = v ^ ((v >> 7) & 0x01ffffffffffffff)
+    v = v ^ (v << 17)
+    v
+}
+
+fn rng_u01(x: i64) -> f64 {
+    let low = x & 0x000fffffffffffff
+    (low as f64) / 4503599627370496.0
+}
+
+fn euler_solve(c0: f64, k: f64, t_end: f64, n_steps: i64) -> f64 with Mut, Div, Panic {
+    let dt = t_end / (n_steps as f64)
+    var c = c0
+    var i: i64 = 0
+    while i < n_steps {
+        c = c + dt * (-k * c)
+        i = i + 1
+    }
+    c
+}
+
+fn rk2_solve(c0: f64, k: f64, t_end: f64, n_steps: i64) -> f64 with Mut, Div, Panic {
+    let dt = t_end / (n_steps as f64)
+    var c = c0
+    var i: i64 = 0
+    while i < n_steps {
+        let k1 = -k * c
+        let c_mid = c + dt * k1
+        let k2 = -k * c_mid
+        c = c + 0.5 * dt * (k1 + k2)
+        i = i + 1
+    }
+    c
+}
+
+fn allocate_decision(margin: f64, delta_num: f64, r_lab: f64) -> i64 {
+    if delta_num + r_lab < margin { return 0 } // CERTIFIED_DECISION
+    if margin <= delta_num || r_lab < delta_num { return 1 } // REFINE_GPU_MESH
+    2 // DRAW_WETLAB_ASSAY
+}
+
+fn main() -> i32 with IO, Mut, Div, Panic {
+    // Part A: Static E374 check.
+    if admit_num_fusion(10, false) != 374 {
+        println("FAIL e374")
+        return 1
+    }
+    if admit_num_fusion(10, true) != 0 {
+        println("FAIL num_admit")
+        return 2
+    }
+
+    // Part B: Exact FuseJointNumerical invariance on `adrCov + 0.25 * 11^T`.
+    let sh2: f64 = 0.25
+    let num_cov = Mat3 {
+        m00: 1.0 + sh2, m01: 1.0 + sh2, m02: 0.0 + sh2,
+        m10: 1.0 + sh2, m11: 3.0 + sh2, m12: 1.0 + sh2,
+        m20: 0.0 + sh2, m21: 1.0 + sh2, m22: 1.0 + sh2,
+    }
+    let gw = gls_weights_3(num_cov)
+    if !gw.0 {
+        println("FAIL num_cov_inv")
+        return 3
+    }
+    let w = gw.1
+    let var_tot = gw.2
+    if abs(w.x0 - 2.0 / 3.0) > 1.0e-12 ||
+       abs(w.x1 + 1.0 / 3.0) > 1.0e-12 ||
+       abs(w.x2 - 2.0 / 3.0) > 1.0e-12 ||
+       abs(var_tot - (1.0 / 3.0 + sh2)) > 1.0e-12 {
+        println("FAIL num_cov_weights")
+        return 4
+    }
+
+    // Part C: Richardson dual-step + ADR-025 GPU vs WetLab allocator + 1,000-trial ODE coverage.
+    let c0: f64 = 100.0
+    let ke: f64 = 0.35
+    let t_end: f64 = 2.5
+    let tau_tox: f64 = 40.0
+    let sigma_lab: f64 = 1.2
+    let z975: f64 = 1.959963984540054
+    let c_true = c0 * exp(-ke * t_end)
+
+    let e_coarse = euler_solve(c0, ke, t_end, 5)
+    let e_half = euler_solve(c0, ke, t_end, 10)
+    let rich_e = 2.0 * e_half - e_coarse
+    let d_e_half = abs(e_half - e_coarse)
+
+    let rk_coarse = rk2_solve(c0, ke, t_end, 40)
+    let rk_fine = rk2_solve(c0, ke, t_end, 80)
+    let d_rk_fine = abs(rk_fine - rk_coarse) / 3.0
+    let rich_rk = (4.0 * rk_fine - rk_coarse) / 3.0
+
+    let s1 = allocate_decision(abs(rich_e - tau_tox), d_e_half, z975 * sigma_lab / sqrt(64.0))
+    let s2 = allocate_decision(abs(rich_rk - tau_tox), d_rk_fine, z975 * sigma_lab / sqrt(1.0))
+    let s3 = allocate_decision(abs(rich_rk - tau_tox), d_rk_fine, z975 * sigma_lab / sqrt(16.0))
+    if s1 != 1 || s2 != 2 || s3 != 0 {
+        println("FAIL alloc_stages")
+        return 5
+    }
+
+    var rng: i64 = 0x51a7beef12345678
+    var naive_cov_hits: i64 = 0
+    var rich_cov_hits: i64 = 0
+    let n_ode: i64 = 1000
+    let half_w64 = z975 * sigma_lab / 8.0
+    let half_w16 = z975 * sigma_lab / 4.0 + d_rk_fine
+
+    var tr: i64 = 0
+    while tr < n_ode {
+        var acc64: f64 = 0.0
+        var acc16: f64 = 0.0
+        var k: i64 = 0
+        while k < 64 {
+            rng = rng_step(rng)
+            let u1_raw = rng_u01(rng)
+            let u1 = if u1_raw < 1.0e-12 { 1.0e-12 } else { u1_raw }
+            rng = rng_step(rng)
+            let u2 = rng_u01(rng)
+            let z = sqrt(-2.0 * ln(u1)) * cos(2.0 * pi() * u2)
+            let obs_err = sigma_lab * z
+            acc64 = acc64 + (c_true + obs_err)
+            if k < 16 {
+                acc16 = acc16 + (c_true + obs_err)
+            }
+            k = k + 1
+        }
+        let mean64_bias = e_coarse + ((acc64 / 64.0) - c_true)
+        let mean16_rich = rich_rk + ((acc16 / 16.0) - c_true)
+        if abs(mean64_bias - c_true) <= half_w64 {
+            naive_cov_hits = naive_cov_hits + 1
+        }
+        if abs(mean16_rich - c_true) <= half_w16 {
+            rich_cov_hits = rich_cov_hits + 1
+        }
+        tr = tr + 1
+    }
+
+    let naive_cov = (naive_cov_hits as f64) / (n_ode as f64)
+    let rich_cov = (rich_cov_hits as f64) / (n_ode as f64)
+    if naive_cov >= 0.05 || rich_cov < 0.93 {
+        println("FAIL ode_coverage")
+        return 6
+    }
+
+    print("alloc=1_2_0 naive_cov_hits=")
+    print_int(naive_cov_hits)
+    print(" rich_cov_hits=")
+    print_int(rich_cov_hits)
+    print("\n")
+    println("ADR039_NUMERICAL_GPU_VS_WETLAB_PASS")
+    0
+}

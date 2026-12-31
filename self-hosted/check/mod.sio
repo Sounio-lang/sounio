@@ -9,10 +9,12 @@
 module check::mod
 
 use ir::ir::*
+use linker::ffi_library::{ffi_declared_bindings_present}
 use ir::module_cache::{SmdcHash128, smdc_hash_init, smdc_items_supported_for_tc_cache, smdc_compute_tc_all_sig, smdc_compute_tc_module_key, smdc_try_hit_typecheck_clean, smdc_record_typecheck_clean}
 use io::env::{read_env}
 use parser::ast::*
 use check::check::*
+use check::evidence_rules::{evidence_collect_sources, evidence_source_context, evidence_restore_context}
 use check::gradient_topology::{GTT_QUERY_SEEN, gtt_check_items}
 use check::defs::*
 use check::specializer::{spec_item_module_lookup, spec_item_module_populated, spec_item_module_overflowed, spec_take_dropped_templates, spec_dropped_templates_source}
@@ -682,6 +684,7 @@ pub fn check_items_verdict_boot4_with_module_map(items: Option<Box<ItemList>>, m
     // checker_collect_item_only_mut's own comment in check.sio for why the
     // old per-item checker_collect_items_mut call was O(items^2).
     checker_collect_runtime_builtins_once_mut(checker_ptr)
+    evidence_collect_sources(items,false)
     var cur = items
     while true {
         match cur {
@@ -789,6 +792,7 @@ fn check_dropped_generic_templates_with_module_map(items: Option<Box<ItemList>>,
     checker_collect_runtime_builtins_once_mut(checker_ptr)
     // The unspecialized merged list, which already holds the parked templates;
     // see check_dropped_generic_templates.
+    evidence_collect_sources(source,false)
     var cur = source
     while true {
         match cur {
@@ -851,10 +855,12 @@ pub fn check_items_ontology_verdict(items: Option<Box<ItemList>>) -> i64 with Mu
         return 0
     }
     let checker_ptr = check_mod_alloc_checker()
+    let outer = evidence_source_context()
     checker_init_in_place(checker_ptr)
     checker_validate_ontology_items_inplace(checker_ptr, items)
     let bad = checker_had_error_scalar(checker_ptr)
     heap_free(checker_ptr as i64)
+    evidence_restore_context(outer.0,outer.1)
     bad
 }
 
@@ -884,6 +890,7 @@ pub fn check_modules_verdict_boot4_with_visibility(programs: &! [Program; 256], 
     var e: i64 = 0
     while e < count && e < 256 {
         (*checker_ptr).current_module = (*programs)[e as usize].module_path
+        evidence_collect_sources((*programs)[e as usize].items,false)
         checker_collect_effect_items_inplace(checker_ptr, (*programs)[e as usize].items)
         e = e + 1
     }
@@ -913,7 +920,7 @@ pub fn check_modules_verdict_boot4_with_visibility(programs: &! [Program; 256], 
     let tc_cache_disabled = str_eq(read_env("SOUNIO_MODULE_TC_CACHE"), "0")
     let tc_cache_readonly = str_eq(read_env("SOUNIO_MODULE_IR_CACHE_READONLY"), "1")
     let tc_cache_trace = str_eq(read_env("SOUNIO_MODULE_IR_CACHE_TRACE"), "1")
-    var tc_cache_active = str_len(tc_cache_dir) > 0 && !tc_cache_disabled && count <= 256
+    var tc_cache_active = str_len(tc_cache_dir) > 0 && !tc_cache_disabled && count <= 256 && !ffi_declared_bindings_present()
     var tc_env_flags: i64 = 0
     if enforce_visibility { tc_env_flags = tc_env_flags | 1 }
     if str_eq(read_env("SOUNIO_EFFECT_INFER"), "1") { tc_env_flags = tc_env_flags | 2 }
@@ -949,7 +956,8 @@ pub fn check_modules_verdict_boot4_with_visibility(programs: &! [Program; 256], 
     while i < count && i < 256 {
         var tc_mod_key = smdc_hash_init()
         var mod_hit = false
-        if tc_cache_active {
+        let cache_body = tc_cache_active && !checker_op2_needs_body(i)
+        if cache_body {
             var pcopy = (*programs)[i as usize]
             tc_mod_key = smdc_compute_tc_module_key(tc_all_sig, i, &pcopy)
             if smdc_try_hit_typecheck_clean(tc_cache_dir, tc_mod_key) {
@@ -969,7 +977,7 @@ pub fn check_modules_verdict_boot4_with_visibility(programs: &! [Program; 256], 
                 heap_free(checker_ptr as i64)
                 return 1
             }
-            if tc_cache_active && !tc_cache_readonly && checker_had_error_scalar(checker_ptr) == 0 && (*checker_ptr).error_count == 0 && (*checker_ptr).warning_count == 0 && !ast_named_item_terminal_overflowed() && !ast_path_range_name_overflowed() && !spec_item_module_overflowed() {
+            if cache_body && !tc_cache_readonly && checker_had_error_scalar(checker_ptr) == 0 && (*checker_ptr).error_count == 0 && (*checker_ptr).warning_count == 0 && !ast_named_item_terminal_overflowed() && !ast_path_range_name_overflowed() && !spec_item_module_overflowed() {
                 let onto_rc = check_items_ontology_verdict((*programs)[i as usize].items)
                 if onto_rc == 0 {
                     tc_onto_checked[i as usize] = true

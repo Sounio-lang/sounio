@@ -185,6 +185,12 @@ Without declared identity the checker could not model cancellation: `k - k` has 
 
 Run it: `cd formal && lake build SCCore && lake env lean AxiomReport.lean`, or the CI step `scripts/ci/lean_axiom_report.sh`.
 
+### 5.2 Generic templates and dictionary entry
+
+`SCCore.Generic` checks rigid item parameters, every explicit bound, simultaneous type and path substitution, nominal dictionaries, structural Precise, both Knowledge representatives, independent Self input matching at Knowledge, ordinary Self-result refinement, sealing, and all four tracked-result contracts. The checker retains a plan for each accepted function and each checked method representative. Instantiation selects the dictionary and its binder, evaluates the operand once, and enters the body through an identity widen at Knowledge heads. It keeps the caller's declared view and the representative's residual truncation plan. The executable `sc-core-check FILE.scg` checks the whole module and prints its static judgement.
+
+`Generic.sc_sound` applies to the closed, certified judgement `Generic.typeOf`. Evaluation returns a value at the certified type with consistent named bounds, exhausts fuel, or refuses at a residual E350 guard. For E350 the theorem supplies the instantiated code and a `GuardReached` witness for its executed path to a nonempty term list. The kernel reduction `Generic.residual_trunc_counterexample` exhibits that third outcome on `G1_residual_trunc`. The value-or-fuel conclusion holds under guard success (`Generic.sc_sound_of_guard_success`). The four refusal theorems are `Generic.require_never_imprecise`, `Generic.requireExact_never_imprecise`, `Generic.consistent_never_conflict`, and `Generic.opaque_refused_at_require`. The open checker `Generic.infer` and closed instance validation are distinct judgements. Deriving every instance certificate from open checking alone remains part of (e).
+
 ## 6. Step-1 obligations (ADR-032 §Plan, item 1)
 
 | Obligation | Status |
@@ -198,9 +204,10 @@ Run it: `cd formal && lake build SCCore && lake env lean AxiomReport.lean`, or t
 | A and K are kept apart; an aleatory value meets `require` but not `requireExact` | ESTABLISHED in the fragment: the `typeOf` examples for `k3 + g5`, `require g5`, `requireExact g5`, and the square of an aleatory value (whose residue stays in A). |
 | A type-correct, value-changing rewrite passes Core Lint and fails semantic refinement | Needs Core Lint and theorem (d). NOT ESTABLISHED; depends on step 2. |
 | Generic type application, repeated evidence checks and path substitution agree across three implementations | NOT ESTABLISHED |
-| Contract checking, hole refusals and instance preservation (e) | NOT ESTABLISHED |
-| Scalar Precise evidence survives substitution: for every closing substitution satisfying the binder bounds, a rigid Precise leaf becomes a scalar admitted by Require with result num. Every PreservesNoK input condition proved using these leaves still holds after substitution. | NOT ESTABLISHED. P2 owes this part of ADR-033 (e), including the discard boundary. |
-| Widen preserves value typing: for every closed SCG value v and closed types t,r, HasTy v t and t ⊑ r imply HasTy v r (§7). | NOT ESTABLISHED. P2 owes the proof for the extended value/type relation. |
+| Tracked contract views, including frozen conditional views, and refusal of a K-injecting impl | ESTABLISHED by `Generic.contract_view_sound`, `Generic.frozen_contract_sound`, `Generic.impl_noK_refused`, `Generic.impl_conditional_top_refused`, and `Generic.impl_preservesNoK_refused`. |
+| Instance preservation (e) for the full monomorphization pass | NOT ESTABLISHED |
+| Scalar Precise evidence survives substitution: for every closing substitution satisfying the binder bounds, a rigid Precise leaf becomes a scalar admitted by Require with result num. Every PreservesNoK input condition proved using these leaves still holds after substitution. | ESTABLISHED by `Generic.application_closing`, `Generic.precise_subst_require` and `Generic.allPrecise_subst`, including discard. |
+| Widen preserves value typing: for every closed SCG value v and closed types t,r, HasTy v t and t ⊑ r imply HasTy v r (§7). | ESTABLISHED by `Generic.widen_preserves` for the extended value and type relation. |
 | Variance shadows across dictionary entry: instance lowering must use the actual argument's source sets for shadow selection, or treat Unknown as selecting a shadow. | NOT ESTABLISHED. Owed by the specialization slices. The choice is open. Lean’s `emitShadow` selects iff some operand has a known nonempty A or K. Entry can hide that fact. |
 
 Decision 3 of ADR-032 asks for (a) and (b) to be closed before step 3. Both are closed **for this fragment**, including fields, which step 3 lowers first. Summaries as data are the remaining extension before step 3's call construct.

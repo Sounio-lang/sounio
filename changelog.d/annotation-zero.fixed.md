@@ -1,0 +1,1 @@
+Shared integer and boolean arguments passed implicitly to reference parameters now use the local address. The test suite enforces stdout and diagnostic annotations without a historical exception list.

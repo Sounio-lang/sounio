@@ -20,11 +20,24 @@ source_of_truth: docs/governance/topic-registry.v1.json#repo.frontdoor.readme
 
 **Scientific computing with explicit uncertainty, units and effects — powered by a self-hosted compiler.**
 
-> **Status: research language (pre-1.0).** APIs may change; not recommended for production use. Open limits: [KNOWN_LIMITATIONS.md](docs/compiler/KNOWN_LIMITATIONS.md).
+> **Sounio 3.0 (pre-release)** is a research language. APIs may change. Avoid production use. Open limits: [KNOWN_LIMITATIONS.md](docs/compiler/KNOWN_LIMITATIONS.md).
 
 Sounio is an epistemic systems language created by **Demetrios Chiuratto Agourakis**. Its scientific abstractions and compiler are developed together: measurements carry uncertainty, quantities carry dimensions, and computations declare effects. Explore the language, the compiler and a scientific library spanning eight research domains below.
 
 [Explore the science](#a-scientific-library-across-disciplines) · [Language reference](docs/spec/LANGUAGE_SPECIFICATION.md) · [Explore the compiler](#architecture) · [Start here](#get-started)
+
+## Epistemic refusals in Sounio 3.0
+
+Suppose you keep a measurement only when it exceeds a threshold. That choice can bias the estimate. If you then combine it with a reading that shares its error source, Madaros can refuse the fusion at compile time with **E361**.
+
+```sio
+let chosen = if fx.cv.value > 15.0 { fx } else { fallback }
+let bad = fuse_seq(chosen, fy)
+```
+
+In the [complete example](tests/compile-fail/adr040_e361_post_selection_unconditioned_fusion.sio), `fx` and `fy` share a source. One way to proceed is to use the screen only to decide when to collect two independent follow-up readings. The [passing example](tests/run-pass/adr040_native_selective_anytime_rung3.sio) also shows a selection-aware estimator for a supported threshold model. The compiler can check the dependencies represented in the program. Establishing independence in the experiment remains the researcher's responsibility.
+
+[How to read and migrate a refusal](docs/RELEASE_POLICY.md#epistemic-refusals)
 
 ## Science expressed in the program
 
@@ -73,16 +86,38 @@ The compiler lives in this repository alongside the language. Follow the impleme
 
 The default `bin/souc` route selects Madaros; its committed prebuilt compiler is Linux x86-64. Apple Silicon also has a separate current-source native ARM64 build and real Metal execution route integrated in [#2978](https://github.com/Sounio-lang/sounio/pull/2978); see the [macOS ARM64 guide](docs/compiler/MADAROS_MACOS_ARM64.md) for its setup and limits. A clean checkout still needs the documented native artifact before the launcher can use that route. Inspect the selected artifact before running examples.
 
-```sh
-git clone https://github.com/Sounio-lang/sounio.git
-cd sounio
-export SOUNIO_STDLIB_PATH="$PWD/stdlib"
-./bin/souc --version
-./bin/souc info
-./bin/souc check examples/hello.sio
+On **Linux x86-64**, start in a writable directory with Git, HTTPS CA certificates, Bash, gzip and GNU coreutils. Install Node.js for the launcher’s advisory checks. Stay in the repository root after `cd sounio`. Stop if a command fails.
+
+```bash
+git clone --depth 1 https://github.com/Sounio-lang/sounio.git &&
+cd sounio &&
+./bin/souc info &&
+./bin/souc --version &&
+cat > hello.sio <<'EOF' &&
+fn main() -> i32 with IO {
+    println("Hello, Sounio")
+    return 0
+}
+EOF
+./bin/souc check hello.sio &&
+./bin/souc compile hello.sio -o hello.elf &&
+./hello.elf &&
+./bin/souc run hello.sio
 ```
 
-For setup and route details, read [INSTALL.md](INSTALL.md), [Madaros status](docs/MADAROS_STATUS.md) and the [launcher](bin/souc). Historical setup notes can describe different artifacts; the selected compiler, host and source revision determine the route.
+Look for `check: OK`. `compile` writes the executable without running it. `./hello.elf` prints `Hello, Sounio` and exits with status 0. `run` builds a temporary executable and prints the same greeting after the compiler logs.
+
+See [installation notes](INSTALL.md#linux-x86-64) for the checksum and advisory warnings. For compiler selection, see [Madaros status](docs/MADAROS_STATUS.md) and the [launcher](bin/souc).
+
+## Reversible FPGA kernels
+
+On Linux x86-64 the bundled Madaros emits a complete Vitis HLS kernel for each direction.
+
+```bash
+./bin/souc compile examples/fpga/adr037_reversible_clinical_u250.sio -t fpga-u250-resident-fwd -o hr16_fwd.cpp
+```
+
+Use `fpga-u250-resident-inv` for the inverse. The [U250 guide](docs/evidence/hr-native/README.md) covers both widths, the memory layout and physical measurements. Each of the four example kernels issued one independent state per clock during the resident phase. Loading and draining the batch take additional cycles.
 
 ## Read the evidence
 

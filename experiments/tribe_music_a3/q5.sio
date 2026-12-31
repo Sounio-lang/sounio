@@ -1,0 +1,1057 @@
+use collections::numeric_buffer::{NumericBuffer,numeric_buffer_new,numeric_buffer_at,numeric_buffer_set,numeric_buffer_close}
+use fmri::surface_io::{gifti_parse_func,f32_bits_to_f64,surface_detrend_zscore,surface_align,surface_timing_from_sidecar}
+use fmri::fingerprint::{fp_draw,crossfit_residual,identifiability,identifiability_permutation,similarity_matrix}
+use math::pure::{sqrt,exp,ln,abs,is_finite}
+use collections::integer_buffer::{IntegerBuffer,integer_buffer_new,integer_buffer_at,integer_buffer_close}
+use fmri::surface_io::{annot_parse}
+use fmri::tabular_ingest::{parse_f64_exact,format_f64_17g_into}
+
+unit s;
+unit Hz = 1 / s;
+var edge_i:[i64;985]=[0;985]
+var edge_j:[i64;985]=[0;985]
+var WAIT_STATUS: [i64; 1] = [0; 1]
+
+fn diagnostic(msg:string) with IO {
+    syscall6(1,2,msg,str_len(msg),0,0,0)
+    syscall6(1,2,"\n",1,0,0,0)
+}
+
+fn buf(n:i64) -> NumericBuffer with Mut,Alloc,Div { numeric_buffer_new(n,n*8) }
+
+fn little_f32(raw:string,i:i64) -> f64 with Mut {
+    let p=i*4
+    let a=(str_char_at(raw,p) as i64)&255
+    let b=(str_char_at(raw,p+1) as i64)&255
+    let c=(str_char_at(raw,p+2) as i64)&255
+    let d=(str_char_at(raw,p+3) as i64)&255
+    f32_bits_to_f64(a | (b<<8) | (c<<16) | (d<<24))
+}
+
+fn number(n:i64,width:i64) -> string with Mut,Div,Alloc {
+    var v=n
+    var out=""
+    var digits:i64=0
+    while digits<width || v>0 {
+        let k=v%10
+        let digit=str_slice("0123456789",k,k+1)
+        out=str_concat(digit,out)
+        v=v/10
+        digits=digits+1
+    }
+    out
+}
+
+fn surface_stem(root:string,subject:i64,run:i64,right:bool) -> string with Mut,Div,Alloc {
+    let id=str_concat("sub-",number(subject,3))
+    var p=str_concat(root,"/derivatives/fmriprep-25.2.8/")
+    p=str_concat(p,id)
+    p=str_concat(p,"/func/")
+    p=str_concat(p,id)
+    p=str_concat(p,"_task-Test_run-")
+    p=str_concat(p,number(run,2))
+    if right { p=str_concat(p,"_hemi-R") } else { p=str_concat(p,"_hemi-L") }
+    str_concat(p,"_space-fsaverage5_bold")
+}
+
+// The caller stages all results until every subject has passed ingestion.
+fn read_surface(path:string,out:&!NumericBuffer) -> i64 with Alloc,Mut,Div,IO,Panic {
+    if file_size(path)<=0 { diagnostic(str_concat("missing ",path)); return 0 - 1 }
+    let info=gifti_parse_func(read_file(path),out)
+    if info.status!=0 { diagnostic(str_concat(str_concat("refused ",path),str_concat(" status=",number(info.status,1)))); return 0 - info.status }
+    if info.n_samples!=410 { diagnostic(str_concat("unexpected volume count ",path)); return 0 - 1 }
+    info.n_vertices
+}
+
+fn get(a:&NumericBuffer,i:i64)->f64 with Panic { numeric_buffer_at(a,i) }
+fn put(a:&!NumericBuffer,i:i64,x:f64) with Mut,Panic { assert(numeric_buffer_set(a,i,x)==0) }
+fn add(a:&!NumericBuffer,i:i64,x:f64) with Mut,Panic { let v=get(a,i)+x; put(a,i,v) }
+fn zeroes(n:i64)->NumericBuffer with Mut,Alloc,Div,Panic {
+    var a=buf(n)
+    var i:i64=0
+    while i<n { put(&!a,i,0.0); i=i+1 }
+    a
+}
+fn net_name(k:i64)->string {
+    if k==1 { return "Vis" } if k==2 { return "SomMot" }
+    if k==3 { return "DorsAttn" } if k==4 { return "SalVentAttn" }
+    if k==5 { return "Limbic" } if k==6 { return "Cont" }
+    "Default"
+}
+fn matches(raw:string,p:i64,n:i64,word:string)->bool with Mut {
+    let m=str_len(word)
+    if m>n { return false }
+    var i:i64=0
+    while i<m {
+        if str_char_at(raw,p+i)!=str_char_at(word,i) { return false }
+        i=i+1
+    }
+    true
+}
+fn be(raw:string,p:i64)->i64 with Mut {
+    var v:i64=0
+    var i:i64=0
+    while i<4 { v=v*256+((str_char_at(raw,p+i) as i64)&255); i=i+1 }
+    v
+}
+// annot_parse validates the table and returns structure ids. Walk the validated
+// table once to map those ids to AUD membership or the parcel's network.
+fn atlas(path:string,hemi:i64,aud:bool,labels:&!NumericBuffer,nets:&!NumericBuffer)->i64 with IO,Alloc,Mut,Panic,Div {
+    let size=file_size(path)
+    if size<4 { diagnostic(str_concat("missing ",path)); return 0 }
+    let raw=read_file(path)
+    var ids=integer_buffer_new(0,10242*8)
+    let nv=atlas_table(path,raw,size,hemi,aud,labels,nets,&!ids)
+    integer_buffer_close(ids)
+    nv
+}
+fn atlas_table(path:string,raw:string,size:i64,hemi:i64,aud:bool,labels:&!NumericBuffer,nets:&!NumericBuffer,ids:&!IntegerBuffer)->i64 with IO,Alloc,Mut,Panic,Div {
+    let info=annot_parse(raw,size,ids)
+    if info.status!=0 { diagnostic(str_concat("refused annotation ",path)); return 0 }
+    let nv=info.n_vertices
+    let tab=4+nv*8
+    var p=tab+16+be(raw,tab+12)+4
+    var meta:[i64;4096]=[0;4096]
+    var e:i64=0
+    var count:i64=0
+    while e<info.n_entries {
+        let id=be(raw,p)
+        let n=be(raw,p+4)
+        p=p+8
+        if aud {
+            if matches(raw,p,n,"G_temp_sup-G_T_transv") && (n==21 || (n==22 && str_char_at(raw,p+21)==0)) {
+                meta[id as usize]=1
+                count=count+1
+            }
+        } else if id>0 {
+            count=count+1
+            if count>100 { return 0 }
+            let region=hemi*100+count
+            meta[id as usize]=region
+            var j:i64=0
+            while j<n {
+                if str_char_at(raw,p+j)==95 {
+                    var k:i64=1
+                    while k<=7 {
+                        let name=net_name(k)
+                        let end=j+1+str_len(name)
+                        if end<n && matches(raw,p+j+1,n-j-1,name) && str_char_at(raw,p+end)==95 {
+                            put(nets,region,k as f64)
+                        }
+                        k=k+1
+                    }
+                }
+                j=j+1
+            }
+        }
+        p=p+n+16
+        e=e+1
+    }
+    var v:i64=0
+    while v<nv {
+        let id=integer_buffer_at(ids,v)
+        var label:i64=0
+        if id>=0 { label=meta[id as usize] }
+        put(labels,hemi*10242+v,label as f64)
+        v=v+1
+    }
+    if aud && count!=1 { return 0 }
+    if !aud && count!=100 { return 0 }
+    nv
+}
+
+fn file_run(root:string,dir:string,tag:string,run:i64,suffix:string)->string with Alloc,Mut,Div {
+    var p=str_concat(root,dir)
+    p=str_concat(p,tag)
+    p=str_concat(p,"run-")
+    p=str_concat(p,number(run,2))
+    str_concat(p,suffix)
+}
+
+// Optional per-file audit stream. The batch launcher uses a job-local file
+// and copies its records to the Slurm log.
+fn log_constants(path:string,n:i64)->bool with IO,Mut,Alloc,Div,Panic {
+    if arg_count()<2 { return true }
+    let prefix=str_concat("surface ",path)
+    let counts=str_concat(prefix," n_constant=")
+    let value=str_concat(counts,number(n,1))
+    let line=str_concat(value,"\n")
+    let size=str_len(line)
+    if size>4200 { return false }
+    var bytes:[i8;4200]=[0;4200]
+    var i:i64=0
+    while i<size { bytes[i as usize]=str_char_at(line,i) as i8; i=i+1 }
+    append_file(get_arg(1),bytes,size)==size
+}
+
+
+fn nuisance_name(c:i64)->string with Alloc,Div {
+    if c==14 { return "csf" } if c==15 { return "white_matter" }
+    let k=(c-2)%6
+    let base=if k==0 {"trans_x"} else if k==1 {"trans_y"} else if k==2 {"trans_z"} else if k==3 {"rot_x"} else if k==4 {"rot_y"} else {"rot_z"}
+    if c>=8 { return str_concat(base,"_derivative1") }
+    base
+}
+
+// Column-major, two-pass modified Gram-Schmidt. Rank-deficient nuisance
+// columns have zero basis vector and do not change the fitted subspace.
+fn basis(q:&!NumericBuffer,n:i64,cols:i64) with Mut,Div,Panic {
+    var c:i64=0
+    while c<cols {
+        var t:i64=0
+        var mu=0.0
+        while t<n { mu=mu+get(q,c*n+t); t=t+1 }
+        mu=if c==0 {0.0} else {mu/(n as f64)}
+        var ss=0.0
+        t=0
+        while t<n { let x=get(q,c*n+t)-mu; put(q,c*n+t,x); ss=ss+x*x; t=t+1 }
+        let norm=if ss>0.0 {sqrt(ss)} else {1.0}
+        t=0
+        while t<n {let z=get(q,c*n+t)/norm; put(q,c*n+t,z); t=t+1}
+        var pass:i64=0
+        while pass<2 {
+            var j:i64=0
+            while j<c {
+                var dot=0.0
+                t=0
+                while t<n { dot=dot+get(q,j*n+t)*get(q,c*n+t); t=t+1 }
+                t=0
+                while t<n { let z=0.0-dot*get(q,j*n+t); add(q,c*n+t,z); t=t+1 }
+                j=j+1
+            }
+            pass=pass+1
+        }
+        ss=0.0
+        t=0
+        while t<n { let v=get(q,c*n+t); ss=ss+v*v; t=t+1 }
+        let inv=if ss>1.0e-24 {1.0/sqrt(ss)} else {0.0}
+        t=0
+        while t<n {let z=get(q,c*n+t)*inv; put(q,c*n+t,z); t=t+1}
+        c=c+1
+    }
+}
+
+fn residual(q:&NumericBuffer,y:&!NumericBuffer,off:i64,n:i64,cols:i64)->f64 with Mut,Panic,Div {
+    var c:i64=0
+    while c<cols {
+        var dot=0.0
+        var t:i64=0
+        while t<n {dot=dot+get(q,c*n+t)*get(y,off+t); t=t+1}
+        t=0
+        while t<n {add(y,off+t,0.0-dot*get(q,c*n+t)); t=t+1}
+        c=c+1
+    }
+    var mu=0.0
+    var t:i64=0
+    while t<n {mu=mu+get(y,off+t); t=t+1}
+    mu=mu/(n as f64)
+    var ss=0.0
+    t=0
+    while t<n {let x=get(y,off+t)-mu; put(y,off+t,x); ss=ss+x*x; t=t+1}
+    sqrt(ss/((n-1) as f64))
+}
+fn source_run(r:i64,k:i64)->i64 with Div {(r+k)%6}
+fn design(path:string,q:&!NumericBuffer)->bool with IO,Mut,Div,Alloc,Panic {
+    let raw=read_file(path)
+    let size=str_len(raw)
+    var map:[i64;16]=[-1;16]
+    var pos:i64=0
+    var row:i64= -1
+    while pos<size {
+        if row>=410 {return false}
+        var col:i64=0
+        var line=true
+        while line {
+            let start=pos
+            while pos<size && str_char_at(raw,pos)!=9 && str_char_at(raw,pos)!=10 && str_char_at(raw,pos)!=13 {pos=pos+1}
+            var c:i64=2
+            while c<16 {
+                if row<0 {
+                    let name=nuisance_name(c)
+                    if pos-start==str_len(name) && matches(raw,start,pos-start,name) {map[c as usize]=col}
+                } else if map[c as usize]==col {
+                    let x=if pos-start==3 && matches(raw,start,3,"n/a") {0.0} else {parse_f64_exact(raw,start,pos)}
+                    if !is_finite(x) {return false}
+                    put(q,c*410+row,x)
+                }
+                c=c+1
+            }
+            line=pos<size && str_char_at(raw,pos)==9
+            if pos<size && str_char_at(raw,pos)==13 {pos=pos+1}
+            if pos<size {pos=pos+1}
+            col=col+1
+        }
+        if row>=0 {put(q,row,1.0); put(q,410+row,row as f64)}
+        row=row+1
+    }
+    var c:i64=2
+    while c<16 {if map[c as usize]<0 {return false}; c=c+1}
+    if row!=410 {return false}
+    basis(q,410,16)
+    true
+}
+fn predictions(root:string,nv:i64,x:&!NumericBuffer)->bool with Mut,IO,Alloc,Div,Panic {
+    var r:i64=0
+    while r<6 {
+        let path=file_run(root,"/a3-q1/preds/","true-",r+1,".f32")
+        if file_size(path)!=2*nv*615*4 {diagnostic(path); return false}
+        let raw=read_file(path)
+        var v:i64=0
+        while v<2*nv {
+            var t:i64=0
+            while t<615 {
+                let val=little_f32(raw,v*615+t)
+                if !is_finite(val) {diagnostic(path); return false}
+                if t>=15 && t<600 && (t-15)%150<135 {
+                    add(x,((r*2*nv+v)*135)+(t-15)%150,val*0.25)
+                }
+                t=t+1
+            }
+            v=v+1
+        }
+        r=r+1
+    }
+    true
+}
+fn pool_vertices(path:string,logging:bool,data:&!NumericBuffer,r:i64,h:i64,nv:i64,labels:&NumericBuffer,q:&NumericBuffer,vertices:&NumericBuffer,
+    pool:&!NumericBuffer,px:&!NumericBuffer,count:&!NumericBuffer)->bool with Mut,IO,Div,Alloc,Panic {
+    var row=buf(410)
+    var v:i64=0
+    var dead:i64=0
+    var ok=true
+    while v<nv && ok {
+        let p=(get(labels,h*10242+v) as i64)-1
+        var t:i64=0
+        var live=false
+        var peak=0.0
+        while t<410 {
+            let z=get(data,v*410+t)
+            if z!=get(data,v*410) {live=true}
+            if abs(z)>peak {peak=abs(z)}
+            put(&!row,t,z)
+            t=t+1
+        }
+        if live {
+            let sd=residual(q,&!row,0,410,16)
+            if !(sd>1.0e-12*peak) {diagnostic(str_concat("zero NR residual variance ",path)); ok=false; break}
+            if p>=0 {
+                add(count,p,1.0)
+                t=0
+                while t<410 {add(pool,(200+p)*410+t,get(&row,t)/sd); t=t+1}
+                var k:i64=0
+                while k<6 {
+                    let src=(source_run(r,k)*2*nv+h*nv+v)*135
+                    t=0
+                    while t<135 {add(px,(k*200+p)*135+t,get(vertices,src+t)); t=t+1}
+                    k=k+1
+                }
+            }
+        } else {dead=dead+1}
+        v=v+1
+    }
+    if ok && logging {ok=log_constants(path,dead)}
+    let clean=surface_detrend_zscore(data,nv,410)
+    ok=ok && clean.status==0
+    v=0
+    while v<nv {
+        let p=(get(labels,h*10242+v) as i64)-1
+        if p>=0 {
+            var t:i64=0
+            while t<410 {add(pool,p*410+t,get(data,v*410+t)); t=t+1}
+        }
+        v=v+1
+    }
+    numeric_buffer_close(row)
+    ok
+}
+fn hemi(root:string,sid:i64,r:i64,h:i64,nv:i64,labels:&NumericBuffer,q:&NumericBuffer,vertices:&NumericBuffer,
+    pool:&!NumericBuffer,px:&!NumericBuffer,count:&!NumericBuffer)->bool with Mut,IO,Div,Alloc,Panic {
+    let stem=surface_stem(root,sid+1,r+1,h==1)
+    let path=str_concat(stem,".func.gii")
+    let tm=surface_timing_from_sidecar(read_file(str_concat(stem,".json")))
+    if tm.status!=0 || abs(tm.tr_seconds-1.5)>1.0e-9 || abs(tm.start_seconds-0.709)>1.0e-9 {diagnostic(stem); return false}
+    var data=numeric_buffer_new(0,nv*410*8)
+    var ok=read_surface(path,&!data)==nv
+    if ok {ok=pool_vertices(path,true,&!data,r,h,nv,labels,q,vertices,pool,px,count)}
+    numeric_buffer_close(data)
+    ok
+}
+
+fn ingest(root:string,sid:i64,r:i64,nv:i64,labels:&NumericBuffer,vertices:&NumericBuffer,y:&!NumericBuffer,x:&!NumericBuffer)->bool with IO,Mut,Div,Alloc,Panic {
+    let stem=surface_stem(root,sid+1,r+1,false)
+    let suffix="_hemi-L_space-fsaverage5_bold"
+    let path=str_concat(str_slice(stem,0,str_len(stem)-str_len(suffix)),"_desc-confounds_timeseries.tsv")
+    var q=buf(16*410)
+    var ok=design(path,&!q)
+    if !ok {diagnostic(path)}
+    var pool=zeroes(400*410)
+    var px=zeroes(6*200*135)
+    var count=zeroes(200)
+    var h:i64=0
+    while h<2 && ok {
+        ok=hemi(root,sid,r,h,nv,labels,&q,vertices,&!pool,&!px,&!count)
+        h=h+1
+    }
+    var grid=numeric_buffer_new(0,400*620*8)
+    let tm=surface_timing_from_sidecar(read_file(str_concat(stem,".json")))
+    let tr:s=tm.tr_seconds
+    let start:s=tm.start_seconds
+    let rate:Hz=1.0
+    let offset:s=5.0
+    let first:s=15.0
+    let g=surface_align(&pool,400,410,&!grid,tr,start,rate,offset,first)
+    ok=ok && g.status==0 && g.n_out>=585
+    var p:i64=0
+    while p<200 && ok {
+        let n=get(&count,p)
+        if n==0.0 {diagnostic(str_concat("empty parcel P",number(p+1,3))); ok=false; break}
+        var k:i64=0
+        while k<6 {
+            var t:i64=0
+            var mu=0.0
+            while t<135 {mu=mu+get(&px,(k*200+p)*135+t)/n; t=t+1}
+            t=0
+            while t<135 {put(x,((((sid*6+k)*200+p)*6+r)*135)+t,get(&px,(k*200+p)*135+t)/n-mu/135.0); t=t+1}
+            k=k+1
+        }
+        var mode:i64=0
+        while mode<2 {
+            var rep:i64=0
+            while rep<4 {
+                let src=(mode*200+p)*g.n_out+rep*150
+                let dst=((((mode*5+sid)*200+p)*6+r)*4+rep)*135
+                var mu=0.0
+                var t:i64=0
+                while t<135 {mu=mu+get(&grid,src+t)/n; t=t+1}
+                t=0
+                while t<135 {put(y,dst+t,get(&grid,src+t)/n-mu/135.0); t=t+1}
+                rep=rep+1
+            }
+            mode=mode+1
+        }
+        p=p+1
+    }
+    numeric_buffer_close(grid); numeric_buffer_close(px); numeric_buffer_close(q); numeric_buffer_close(count); numeric_buffer_close(pool)
+    ok
+}
+fn aud(p:i64)->bool {p==14 || p==15 || p==43 || p==115 || p==116}
+fn variant(v:i64)->string {if v==0 {return "P5"} if v==1 {return "P4"} "NR5"}
+fn loudness(path:string,out:&!NumericBuffer)->bool with IO,Alloc,Mut,Div,Panic {
+    if file_size(path)<=0 { diagnostic(path); return false }
+    let raw=read_file(path)
+    let n=str_len(raw)
+    var samples:[f64;615]=[0.0;615]
+    var i:i64=0
+    var k:i64=0
+    while i<n {
+        while i<n && (str_char_at(raw,i) as i64)<=32 { i=i+1 }
+        if i<n {
+            let start=i
+            while i<n && (str_char_at(raw,i) as i64)>32 { i=i+1 }
+            if k==615 { return false }
+            samples[k as usize]=parse_f64_exact(raw,start,i)
+            if !is_finite(samples[k as usize]) {return false}
+            k=k+1
+        }
+    }
+    if k!=615 { return false }
+    var h:[f64;33]=[0.0;33]
+    i=0
+    while i<=32 {
+        let t=i as f64
+        let t2=t*t
+        let t5=t2*t2*t
+        h[i as usize]=exp(0.0-t)*(t5/120.0-t5*t5*t5/7846046208000.0)
+        i=i+1
+    }
+    i=0
+    while i<615 {
+        var sum:f64=0.0
+        k=0
+        while k<=32 && k<=i { sum=sum+h[k as usize]*samples[(i-k) as usize]; k=k+1 }
+        put(out,i,sum)
+        i=i+1
+    }
+    true
+}
+
+fn project_loud(g:&NumericBuffer,r:i64,out:&!NumericBuffer) with Mut,Div,Panic {
+    var c:i64=0
+    while c<2 {
+        var p:i64=0; var mu=0.0
+        let off=(c*6+r)*135
+        while p<135 {
+            var q:i64=0; var value=0.0
+            while q<4 {
+                let t=20+150*q+p
+                value=value+if c==0 {get(g,t)} else {(get(g,t+1)-get(g,t-1))*0.5}
+                q=q+1
+            }
+            put(out,off+p,value*0.25); mu=mu+value*0.25; p=p+1
+        }
+        p=0
+        while p<135 {add(out,off+p,0.0-mu/135.0); p=p+1}
+        c=c+1
+    }
+}
+fn load_loud(root:string,out:&!NumericBuffer)->bool with IO,Mut,Div,Panic,Alloc {
+    var g=buf(615); var r:i64=0; var ok=true
+    while r<6 && ok {
+        let path=file_run(root,"/a3-q1/loud/","",r+1,".txt")
+        ok=loudness(path,&!g)
+        if ok {project_loud(&g,r,out)} else {diagnostic(path)}
+        r=r+1
+    }
+    numeric_buffer_close(g); ok
+}
+fn region(k:i64)->string with Mut,Alloc,Div {
+    if k==0 {return "AUD"} if k==1 {return "AUDR"} if k==2 {return "AUDQ"}
+    str_concat("P",number(k-2,3))
+}
+// ET/N, L/LN, LT/LTN, ETo/No and ETa/Na occupy contiguous own/shift blocks.
+fn estimator(e:i64)->string with Alloc,Mut,Div {
+    if e==0 {return "E0"} if e==1 {return "ET"} if e<7 {return str_concat("N",number(e-1,1))}
+    if e==7 {return "L1"} if e==8 {return "L"} if e<14 {return str_concat("LN",number(e-8,1))}
+    if e==14 {return "LT"} if e<20 {return str_concat("LTN",number(e-14,1))}
+    if e==20 {return "ETo"} if e<26 {return str_concat("No",number(e-20,1))}
+    if e==26 {return "ETa"} if e<32 {return str_concat("Na",number(e-26,1))}
+    if e<41 {return str_concat("H",number(e-31,1))}
+    if e==41 {return "D6"} "D7"
+}
+fn applies(e:i64,p:i64)->bool {
+    if e>=26 {return aud(p)} if e>=20 {return !aud(p)} e!=0
+}
+fn column_name(c:i64)->string {if c==0 {return "x_g"} if c==1 {return "x_d"} "T"}
+
+// Normalize to population variance one, retain Z for application and factor
+// its training copy by two passes of modified Gram-Schmidt. R includes both passes.
+fn fit(z:&!NumericBuffer,y:&NumericBuffer,n:i64,cols:i64,beta:&!NumericBuffer)->i64 with Mut,Alloc,Div,Panic {
+    var q=buf(cols*n); var upper:[f64;9]=[0.0;9]
+    var c:i64=0; var bad:i64= -1
+    while c<cols && bad<0 {
+        var t:i64=0; var mean=0.0
+        while t<n {mean=mean+get(z,c*n+t); t=t+1}
+        mean=mean/(n as f64)
+        var ss=0.0; t=0
+        while t<n {let d=get(z,c*n+t)-mean; ss=ss+d*d; t=t+1}
+        if !(ss>0.0) {bad=c; break}
+        let sd=sqrt(ss/(n as f64))
+        t=0
+        while t<n {let d=(get(z,c*n+t)-mean)/sd; put(z,c*n+t,d); put(&!q,c*n+t,d); t=t+1}
+        var pass:i64=0
+        while pass<2 {
+            var j:i64=0
+            while j<c {
+                var dot=0.0; t=0
+                while t<n {dot=dot+get(&q,c*n+t)*get(&q,j*n+t); t=t+1}
+                upper[(j*3+c) as usize]=upper[(j*3+c) as usize]+dot
+                t=0
+                while t<n {let step=0.0-dot*get(&q,j*n+t); add(&!q,c*n+t,step); t=t+1}
+                j=j+1
+            }
+            pass=pass+1
+        }
+        ss=0.0; t=0
+        while t<n {let d=get(&q,c*n+t); ss=ss+d*d; t=t+1}
+        if !(ss>=(n as f64)*1e-10) {bad=c; break}
+        let norm=sqrt(ss); upper[(c*3+c) as usize]=norm
+        var dot=0.0; t=0
+        while t<n {let u=get(&q,c*n+t)/norm; put(&!q,c*n+t,u); dot=dot+u*get(y,t); t=t+1}
+        put(beta,c,dot); c=c+1
+    }
+    while c>0 && bad<0 {
+        c=c-1; var j=c+1; var b=get(beta,c)
+        while j<cols {b=b-upper[(c*3+j) as usize]*get(beta,j); j=j+1}
+        put(beta,c,b/upper[(c*3+c) as usize])
+    }
+    numeric_buffer_close(q); bad
+}
+fn apply_fit(y:&NumericBuffer,z:&NumericBuffer,beta:&NumericBuffer,n:i64,cols:i64,out:&!NumericBuffer) with Mut,Panic {
+    var t:i64=0
+    while t<n {
+        var val=get(y,t); var c:i64=0
+        while c<cols {val=val-get(z,c*n+t)*get(beta,c); c=c+1}
+        put(out,t,val); t=t+1
+    }
+}
+fn choose_value(e:i64,p:i64,y:f64,res:f64)->f64 {if applies(e,p) {return res} y}
+fn stacked(y:&NumericBuffer,x:&NumericBuffer,loud:&NumericBuffer,v:i64,n:i64,e:i64,a:&!NumericBuffer,b:&!NumericBuffer) with Alloc,Mut,Div,Panic,IO {
+    let cols=if e>=14 && e<20 {3} else if e>=8 && e<14 {2} else {1}
+    let ls=if e>=8 && e<14 {e-8} else {0}
+    let ts=if e>=26 {e-26} else if e>=20 {e-20} else if e>=14 {e-14} else if e>=1 && e<7 {e-1} else {0}
+    let mode=if v==2 {1} else {0}
+    var ya=buf(1620); var yb=buf(1620); var za=buf(cols*1620); var zb=buf(cols*1620)
+    var ba=buf(cols); var bb=buf(cols); var ra=zeroes(1620); var rb=zeroes(1620)
+    var s:i64=0
+    while s<n {
+        var p:i64=0
+        while p<200 {
+            let dst=(s*200+p)*1620
+            let src=((mode*5+s)*200+p)*3240
+            var t:i64=0
+            while t<1620 {
+                put(&!ya,t,get(y,src+t)); put(&!yb,t,get(y,src+1620+t))
+                t=t+1
+            }
+            if applies(e,p) {
+                t=0
+                while t<1620 {
+                    let r=t/540; let phase=t%135
+                    var c:i64=0
+                    while c<cols {
+                        let tribe=e<7 || e>=20 || c==2
+                        let at=((s*6+ts)*200+p)*810+r*135+phase
+                        let va=if tribe {get(x,at)} else {get(loud,(c*6+source_run(r,ls))*135+phase)}
+                        let vb=if tribe {get(x,at+405)} else {get(loud,(c*6+source_run(r+3,ls))*135+phase)}
+                        put(&!za,c*1620+t,va); put(&!zb,c*1620+t,vb); c=c+1
+                    }
+                    t=t+1
+                }
+                if cols==1 {
+                    let status=crossfit_residual(&ya,&za,1620,&yb,&zb,1620,1,&!ra,&!rb,&!ba,&!bb)
+                    if status!=0 {diagnostic(if e==7 {"refused x_g"} else {"refused T"}); assert(false)}
+                } else {
+                    let ca=fit(&!za,&ya,1620,cols,&!ba); let cb=fit(&!zb,&yb,1620,cols,&!bb)
+                    if ca>=0 || cb>=0 {diagnostic(str_concat("refused ",column_name(if ca>=0 {ca} else {cb}))); assert(false)}
+                    apply_fit(&ya,&za,&bb,1620,cols,&!ra); apply_fit(&yb,&zb,&ba,1620,cols,&!rb)
+                }
+            }
+            t=0
+            while t<1620 {
+                put(a,dst+t,choose_value(e,p,get(&ya,t),get(&ra,t)))
+                put(b,dst+t,choose_value(e,p,get(&yb,t),get(&rb,t))); t=t+1
+            }
+            p=p+1
+        }
+        s=s+1
+    }
+    numeric_buffer_close(ya); numeric_buffer_close(yb); numeric_buffer_close(za); numeric_buffer_close(zb)
+    numeric_buffer_close(ba); numeric_buffer_close(bb); numeric_buffer_close(ra); numeric_buffer_close(rb)
+}
+fn emit(v:i64,k:i64,key:string,value:f64) with IO,Alloc,Mut,Div,Panic {
+    print(variant(v)); print_char(9); print(region(k)); print_char(9); print(key); print_char(9)
+    if !is_finite(value) {println("NA"); return}
+    var bytes:[i8;64]=[0;64]
+    let n=format_f64_17g_into(value,&!bytes)
+    var j:i64=0
+    while j<n {print_char(bytes[j as usize] as i64); j=j+1}
+    print_char(10)
+}
+// DT records were centered per run and repetition during ingestion.
+fn regions(y:&NumericBuffer,indices:&!NumericBuffer,counts:&!NumericBuffer) with IO,Alloc,Div,Mut,Panic {
+    var scores=buf(200); var means=buf(5*810); var sim=buf(25)
+    var selected:[bool;200]=[false;200]
+    var p:i64=0
+    while p<200 {
+        if !aud(p) {
+            var s:i64=0
+            while s<5 {
+                var i:i64=0
+                while i<810 {
+                    let src=((s*200+p)*6+i/135)*540+i%135
+                    let avg=(get(y,src)+get(y,src+135)+get(y,src+270)+get(y,src+405))*0.25
+                    put(&!means,s*810+i,avg); i=i+1
+                }
+                s=s+1
+            }
+            assert(similarity_matrix(&means,&means,5,810,&!sim)==0)
+            var total=0.0; s=0
+            while s<5 {var j=s+1; while j<5 {total=total+get(&sim,s*5+j); j=j+1}; s=s+1}
+            put(&!scores,p,total/10.0); emit(0,p+3,"c",total/10.0)
+        }
+        p=p+1
+    }
+    var rank:i64=0
+    while rank<39 {
+        var best:i64= -1; p=0
+        while p<200 {
+            if !aud(p) && !selected[p as usize] {
+                if best<0 {best=p} else if get(&scores,p)>get(&scores,best) {best=p}
+            }
+            p=p+1
+        }
+        selected[best as usize]=true; rank=rank+1
+    }
+    var edge:i64=0; p=0
+    while p<200 {
+        if !aud(p) {emit(0,p+3,"inR",if selected[p as usize] {1.0} else {0.0})}
+        var j=p+1
+        while j<200 {
+            if aud(p) || aud(j) {
+                edge_i[edge as usize]=p; edge_j[edge as usize]=j; put(indices,edge,edge as f64)
+                if !(aud(p) && aud(j)) {
+                    let k=if selected[p as usize] || selected[j as usize] {1} else {2}
+                    let count=get(counts,k) as i64; put(indices,k*985+count,edge as f64); add(counts,k,1.0)
+                }
+                edge=edge+1
+            }
+            j=j+1
+        }
+        p=p+1
+    }
+    assert(edge==985 && get(counts,1)==195.0 && get(counts,2)==780.0)
+    put(counts,0,985.0)
+    numeric_buffer_close(means); numeric_buffer_close(sim); numeric_buffer_close(scores)
+}
+fn report_sim(v:i64,k:i64,e:i64,n:i64,sim:&NumericBuffer) with Mut,Alloc,Div,Panic,IO {
+    let est=estimator(e); let obs=identifiability(sim,n); let perm=identifiability_permutation(sim,n)
+    emit(v,k,str_concat(est,".idiff"),obs.i_diff); emit(v,k,str_concat(est,".iself"),obs.i_self)
+    emit(v,k,str_concat(est,".iothers"),obs.i_others); emit(v,k,str_concat(est,".p"),perm.p)
+    var hits:i64=0; var s:i64=0
+    while s<n {
+        let diag=get(sim,s*n+s)
+        var row=true; var col=true; var sum=0.0; var j:i64=0
+        while j<n {
+            let u=get(sim,s*n+j); let w=get(sim,j*n+s)
+            if u>diag {row=false} if w>diag {col=false}
+            if j!=s {sum=sum+u+w}
+            j=j+1
+        }
+        if row {hits=hits+1} if col {hits=hits+1}
+        if k==0 {emit(v,k,str_concat(str_concat(est,".d."),number(s+1,1)),diag-sum/((2*(n-1)) as f64))}
+        s=s+1
+    }
+    emit(v,k,str_concat(est,".acc"),(hits as f64)/((2*n) as f64))
+}
+// Store all replicate differences together so contrast SE retains covariance.
+fn evaluate(fa:&NumericBuffer,fb:&NumericBuffer,indices:&NumericBuffer,counts:&NumericBuffer,v:i64,e:i64,n:i64,b:i64,res:&!NumericBuffer)->f64 with Alloc,Mut,IO,Div,Panic {
+    var others=0.0
+    var sim=buf(n*n); var k:i64=0
+    while k<3 {
+        {
+            let m=get(counts,k) as i64
+            var ca=buf(n*m); var cb=buf(n*m)
+            var s:i64=0
+            while s<n {
+                var j:i64=0
+                while j<m {
+                    let ix=s*985+(get(indices,k*985+j) as i64)
+                    put(&!ca,s*m+j,get(fa,ix)); put(&!cb,s*m+j,get(fb,ix)); j=j+1
+                }
+                s=s+1
+            }
+            let rc=similarity_matrix(&ca,&cb,n,m,&!sim)
+            numeric_buffer_close(ca); numeric_buffer_close(cb)
+            assert(rc==0)
+            let obs=identifiability(&sim,n)
+            if k==0 {others=obs.i_others}
+            put(res,(b*3+k)*43+e,obs.i_diff)
+            if b==0 {report_sim(v,k,e,n,&sim)}
+        }
+        k=k+1
+    }
+    numeric_buffer_close(sim)
+    others
+}
+fn fp_below(k:i64)->i64 with Div {((fp_draw(20261220,k)>>33)&2147483647)%27}
+// Moment layout is [subject][clip][sum, sum-square, upper triangle].
+fn moments(a:&NumericBuffer,n:i64,m:&!NumericBuffer) with Mut,Panic,Div {
+    var s:i64=0
+    while s<n {
+        var c:i64=0
+        while c<27 {
+            let dst=(s*27+c)*1385
+            let start=(c/9)*540+(c%9)*15
+            var tile:[f64;12000]=[0.0;12000]
+            var p:i64=0
+            while p<200 {
+                var t:i64=0; var sum=0.0; var ss=0.0
+                while t<60 {let z=get(a,(s*200+p)*1620+start+t/15*135+t%15); tile[(p*60+t) as usize]=z; sum=sum+z; ss=ss+z*z; t=t+1}
+                put(m,dst+p,sum); put(m,dst+200+p,ss); p=p+1
+            }
+            var edge:i64=0
+            while edge<985 {
+                    let p=edge_i[edge as usize]; let j=edge_j[edge as usize]
+                    var dot=0.0; var t:i64=0
+                    while t<60 {dot=dot+tile[(p*60+t) as usize]*tile[(j*60+t) as usize]; t=t+1}
+                    put(m,dst+400+edge,dot); edge=edge+1
+            }
+            c=c+1
+        }
+        s=s+1
+    }
+}
+fn bootstrap_fc(m:&NumericBuffer,n:i64,b:i64,h:i64,fc:&!NumericBuffer) with Mut,Div,Panic {
+    var weight:[i64;27]=[0;27]
+    var c:i64=0
+    while c<27 {let j=if b<0 {c} else {fp_below((2*b+h)*27+c)}; weight[j as usize]=weight[j as usize]+1; c=c+1}
+    var s:i64=0
+    while s<n {
+        var sums:[f64;1385]=[0.0;1385]
+        c=0
+        while c<27 {
+            let w=weight[c as usize] as f64
+            if w>0.0 {
+                let off=(s*27+c)*1385
+                var i:i64=0
+                while i<1385 {sums[i as usize]=sums[i as usize]+w*get(m,off+i); i=i+1}
+            }
+            c=c+1
+        }
+        var e:i64=0; var i:i64=0
+        var scale:[f64;200]=[0.0;200]
+        while i<200 {let total=sums[i as usize]; scale[i as usize]=sqrt(sums[(200+i) as usize]-total*total/1620.0); i=i+1}
+        while e<985 {
+                let i=edge_i[e as usize]; let j=edge_j[e as usize]
+                let si=sums[i as usize]; let sj=sums[j as usize]
+                var r=(sums[(400+e) as usize]-si*sj/1620.0)/(scale[i as usize]*scale[j as usize])
+                if r>0.999999999999 {r=0.999999999999} if r< -0.999999999999 {r= -0.999999999999}
+                put(fc,s*985+e,0.5*ln((1.0+r)/(1.0-r)))
+                e=e+1
+        }
+        s=s+1
+    }
+}
+// Fork only after residuals and both moment tables are complete. Linux
+// copy-on-write shares the inputs. Each child owns distinct replicate rows.
+fn bootstrap_batch(ma:&NumericBuffer,mb:&NumericBuffer,n:i64,v:i64,e:i64,indices:&NumericBuffer,counts:&NumericBuffer,
+    fa:&!NumericBuffer,fb:&!NumericBuffer,res:&!NumericBuffer,reps:i64,workers:i64) with Alloc,Mut,Div,Panic,IO {
+    let bytes=reps*3*8
+    let addr=syscall6(9,0,bytes,3,33,-1,0)
+    assert(addr>0)
+    var ids:[i64;16]=[0;16]
+    var lane:i64=0
+    while lane<workers {
+        let pid=if workers>1 {syscall6(57,0,0,0,0,0,0)} else {0}
+        assert(pid>=0)
+        if pid==0 {
+            var j=lane
+            while j<reps {
+                bootstrap_fc(ma,n,j,0,fa); bootstrap_fc(mb,n,j,1,fb)
+                let ignored=evaluate(fa,fb,indices,counts,v,e,n,j+1,res)
+                var k:i64=0
+                while k<3 {
+
+                    write_f64(addr as *mut f64,j*3+k,get(res,((j+1)*3+k)*43+e))
+                    k=k+1
+                }
+                j=j+workers
+            }
+            if workers>1 {syscall6(60,0,0,0,0,0,0)}
+        }
+        ids[lane as usize]=pid; lane=lane+1
+    }
+    if workers>1 {
+        lane=0
+        while lane<workers {
+            let pid=ids[lane as usize]
+            assert(syscall6(61,pid,&!WAIT_STATUS,0,0,0,0)==pid)
+            assert(WAIT_STATUS[0]==0)
+            lane=lane+1
+        }
+    }
+    var j:i64=0
+    while j<reps {
+        var k:i64=0
+        while k<3 {
+            put(res,((j+1)*3+k)*43+e,read_f64(addr as *mut f64,j*3+k))
+            k=k+1
+        }
+        j=j+1
+    }
+    assert(syscall6(11,addr,bytes,0,0,0,0)==0)
+}
+fn shifted_mean(res:&NumericBuffer,at:i64,own:i64)->f64 with Mut,Div,Panic {
+    var j:i64=1; var total=0.0
+    while j<=5 {total=total+get(res,at+own+j); j=j+1}
+    total/5.0
+}
+fn contrasts(res:&!NumericBuffer,v:i64,reps:i64) with Mut,Alloc,IO,Panic,Div {
+    var b:i64=0
+    while b<=reps {
+        var k:i64=0
+        while k<3 {
+            let at=(b*3+k)*43
+            let e0=get(res,at); let et=get(res,at+1); let l=get(res,at+8); let lt=get(res,at+14)
+            let h2=l-shifted_mean(res,at,8); let h5=lt-shifted_mean(res,at,14)
+            let h6=et-shifted_mean(res,at,1); let h7=get(res,at+20)-shifted_mean(res,at,20)
+            let h8=get(res,at+26)-shifted_mean(res,at,26); let h9=get(res,at+7)-e0
+            put(res,at+32,l-e0); put(res,at+33,h2); put(res,at+34,et-l); put(res,at+35,lt-l)
+            put(res,at+36,h5); put(res,at+37,h6); put(res,at+38,h7); put(res,at+39,h8); put(res,at+40,h9)
+            k=k+1
+        }
+        let at=b*3*43
+        let d6=get(res,at+43+37)-get(res,at+86+37)
+        let d7=get(res,at+43+38)-get(res,at+86+38)
+        put(res,at+41,d6); put(res,at+42,d7); b=b+1
+    }
+    var k:i64=0
+    while k<3 {
+        var j:i64=0
+        while j<(if k==0 {43} else {41}) {
+            if j>=32 {emit(v,k,estimator(j),get(res,k*43+j))}
+            if reps>0 {
+                var avg=0.0; var ss=0.0; b=1
+                while b<=reps {let val=get(res,(b*3+k)*43+j); let d=val-avg; avg=avg+d/(b as f64); ss=ss+d*(val-avg); b=b+1}
+                emit(v,k,str_concat(estimator(j),".se"),sqrt(ss/((reps-1) as f64)))
+            }
+            j=j+1
+        }
+        k=k+1
+    }
+}
+fn analyze(y:&NumericBuffer,x:&NumericBuffer,loud:&NumericBuffer,indices:&NumericBuffer,counts:&NumericBuffer,v:i64) with Alloc,Mut,Div,Panic,IO {
+    let n=if v==1 {4} else {5}
+    let reps=if v==2 {0} else {1000}
+    var res=buf((reps+1)*3*43)
+    var a=buf(n*200*1620); var b=buf(n*200*1620); var fa=buf(n*985); var fb=buf(n*985)
+    var ma=buf(n*27*1385); var mb=buf(n*27*1385)
+    var e:i64=0
+    while e<32 {
+        stacked(y,x,loud,v,n,e,&!a,&!b)
+        moments(&a,n,&!ma); moments(&b,n,&!mb)
+        bootstrap_fc(&ma,n,-1,0,&!fa); bootstrap_fc(&mb,n,-1,1,&!fb)
+        let ignored=evaluate(&fa,&fb,indices,counts,v,e,n,0,&!res)
+        if reps>0 {bootstrap_batch(&ma,&mb,n,v,e,indices,counts,&!fa,&!fb,&!res,reps,16)}
+        e=e+1
+    }
+    contrasts(&!res,v,reps)
+    numeric_buffer_close(ma); numeric_buffer_close(mb); numeric_buffer_close(a); numeric_buffer_close(b)
+    numeric_buffer_close(fa); numeric_buffer_close(fb); numeric_buffer_close(res)
+}
+fn regression_cases(collinear:bool)->i64 with Alloc,Mut,Div,IO,Panic {
+    var z=buf(8); var y=buf(4); var beta=buf(2); var out=buf(4)
+    var single=buf(4); var other=buf(4); var target=buf(4); var ra=buf(4); var rb=buf(4)
+    var ba=buf(1); var bb=buf(1)
+    var i:i64=0
+    while i<4 {
+        let u=if i<2 {-1.0} else {1.0}
+        let w=if i%2==0 {-1.0} else {1.0}
+        put(&!z,i,u); put(&!z,4+i,if collinear {u} else {u+w})
+        put(&!y,i,2.0*u-3.0*(u+w)/sqrt(2.0))
+        put(&!single,i,10.0+2.0*u); put(&!other,i,3.0-w)
+        put(&!target,i,5.0*w); i=i+1
+    }
+    let bad=fit(&!z,&y,4,2,&!beta)
+    if collinear {assert(bad==1); diagnostic(str_concat("refused ",column_name(bad)))}
+    else {
+        assert(bad<0 && abs(get(&beta,0)-2.0)<1e-12 && abs(get(&beta,1)+3.0)<1e-12)
+        apply_fit(&y,&z,&beta,4,2,&!out)
+        i=0; while i<4 {assert(abs(get(&out,i))<1e-12); i=i+1}
+        assert(crossfit_residual(&y,&single,4,&target,&other,4,1,&!ra,&!rb,&!ba,&!bb)==0)
+        assert(fit(&!single,&y,4,1,&!ba)<0 && fit(&!other,&target,4,1,&!bb)<0)
+        apply_fit(&y,&single,&bb,4,1,&!out)
+        i=0; while i<4 {assert(abs(get(&out,i)-get(&ra,i))<1e-12); i=i+1}
+        apply_fit(&target,&other,&ba,4,1,&!out)
+        i=0; while i<4 {assert(abs(get(&out,i)-get(&rb,i))<1e-12); i=i+1}
+    }
+    numeric_buffer_close(z); numeric_buffer_close(y); numeric_buffer_close(beta); numeric_buffer_close(out)
+    numeric_buffer_close(single); numeric_buffer_close(other); numeric_buffer_close(target)
+    numeric_buffer_close(ra); numeric_buffer_close(rb); numeric_buffer_close(ba); numeric_buffer_close(bb)
+    bad
+}
+fn cases(path:string) with Alloc,Mut,Div,IO,Panic {
+    assert(regression_cases(false)<0)
+    var g=buf(615); var loud=buf(1620)
+    assert(loudness(path,&!g)); project_loud(&g,0,&!loud)
+    // An impulse at second 200 is phase 30 in repetition 1. Differencing
+    // against phase zero cancels centering; the response at lag 1 is h(1)/4.
+    let h1=exp(-1.0)*(1.0/120.0-1.0/7846046208000.0)
+    assert(abs(get(&loud,31)-get(&loud,0)-h1/4.0)<1e-13)
+    assert(abs(get(&loud,810+30)-get(&loud,810)-h1/8.0)<1e-13)
+    numeric_buffer_close(g); numeric_buffer_close(loud)
+    var k:i64=1
+    while k<=5 {assert(source_run(5,k)==k-1); k=k+1}
+    var p:i64=0
+    while p<200 {
+        let raw=1.125+(p as f64)
+        assert(choose_value(20,p,raw,-1.0)==(if aud(p) {raw} else {-1.0}))
+        assert(choose_value(26,p,raw,-1.0)==(if aud(p) {-1.0} else {raw})); p=p+1
+    }
+    println("regression, impulse alignment, one-sided identity and shift checks passed")
+}
+// Compare frozen Q4 and Q5 tables in either row order. Index the 152 shared
+// AUD quantities by variant, estimator, and statistic (including subject d).
+fn overlap_table(path:string,reference:bool,values:&!NumericBuffer,seen:&!NumericBuffer)->bool with IO,Alloc,Mut,Div,Panic {
+    let raw=read_file(path); let size=str_len(raw)
+    var pos:i64=0; var matched:i64=0; var worst=0.0
+    while pos<size {
+        var end=pos; while end<size && str_char_at(raw,end)!=10 {end=end+1}
+        var a=pos; while a<end && str_char_at(raw,a)!=9 {a=a+1}
+        var b=a+1; while b<end && str_char_at(raw,b)!=9 {b=b+1}
+        var c=b+1; while c<end && str_char_at(raw,c)!=9 {c=c+1}
+        if c>=end {return false}
+        if b-a==4 && matches(raw,a+1,3,"AUD") {
+            let v=if a-pos==2 && matches(raw,pos,2,"P5") {0} else if a-pos==2 && matches(raw,pos,2,"P4") {1} else if a-pos==3 && matches(raw,pos,3,"NR5") {2} else {-1}
+            if v<0 {return false}
+            var dot=b+1; while dot<c && str_char_at(raw,dot)!=46 {dot=dot+1}
+            let name=str_slice(raw,b+1,dot)
+            let suffix=if dot<c {str_slice(raw,dot+1,c)} else {""}
+            var est:i64=0; while est<7 && name!=estimator(est) {est=est+1}
+            let contrast=name==(if reference {"G3"} else {"H6"})
+            var stat:i64= -1
+            if contrast {if suffix=="" {stat=0} if suffix=="se" && v<2 {stat=5}}
+            else if est<7 {
+                if suffix=="idiff" {stat=0} if suffix=="iself" {stat=1}
+                if suffix=="iothers" {stat=2} if suffix=="p" {stat=3}
+                if suffix=="acc" {stat=4} if suffix=="se" && v<2 {stat=5}
+                if est<2 && c-dot==4 && matches(raw,dot+1,2,"d.") {
+                    let sid=(str_char_at(raw,c-1) as i64)-48
+                    if sid>=1 && sid<=(if v==1 {4} else {5}) {stat=5+sid}
+                }
+            }
+            if stat>=0 {
+                let key=(v*8+est)*11+stat
+                let na=end-c==3 && matches(raw,c+1,2,"NA")
+                let val=if na {0.0} else {parse_f64_exact(raw,c+1,end)}
+                if !is_finite(val) {return false}
+                let flag=if na {2.0} else {1.0}
+                if reference {
+                    if get(seen,key)!=0.0 {return false}
+                    put(values,key,val); put(seen,key,flag)
+                } else {
+                    if get(seen,key)!=flag {return false}
+                    let delta=abs(val-get(values,key))
+                    if delta>1e-9 {diagnostic(str_slice(raw,pos,end)); return false}
+                    if delta>worst {worst=delta}
+                    put(seen,key,3.0)
+                }
+                matched=matched+1
+            }
+        }
+        pos=end+1
+    }
+    matched==152
+}
+fn overlap(q4:string,q5:string)->bool with IO,Alloc,Mut,Div,Panic {
+    var values=buf(264); var seen=zeroes(264)
+    let ok=overlap_table(q4,true,&!values,&!seen) && overlap_table(q5,false,&!values,&!seen)
+    numeric_buffer_close(values); numeric_buffer_close(seen); ok
+}
+fn main()->i32 with Mut,Alloc,Div,IO,Panic {
+    if arg_count()==3 && get_arg(0)=="--overlap" {return if overlap(get_arg(1),get_arg(2)) {0} else {1}}
+    if arg_count()==2 && get_arg(0)=="--unit" {cases(get_arg(1)); return 0}
+    if arg_count()==1 && get_arg(0)=="--collinear" {let bad=regression_cases(true); return if bad>=0 {1} else {0}}
+    if arg_count()!=2 {diagnostic("usage: q5 BASE LOG"); return 2}
+    let root=get_arg(0)
+    var labels=zeroes(20484); var nets=zeroes(201)
+    var nv:i64=0; var h:i64=0; var ok=true
+    while h<2 && ok {
+        let side=if h==0 {"lh."} else {"rh."}
+        let path=str_concat(str_concat(root,"/data/schaefer2018-200-fsaverage5/"),str_concat(side,"Schaefer2018_200Parcels_7Networks_order.annot"))
+        let n=atlas(path,h,false,&!labels,&!nets)
+        ok=n>0 && n<=10242 && (h==0 || n==nv); nv=n; h=h+1
+    }
+    var vertices=zeroes(12*nv*135)
+    if ok {ok=predictions(root,nv,&!vertices)}
+    var y=buf(2*5*200*3240); var x=buf(5*6*200*810)
+    var s:i64=0
+    while s<5 && ok {
+        var r:i64=0
+        while r<6 && ok {ok=ingest(root,s,r,nv,&labels,&vertices,&!y,&!x); r=r+1}
+        s=s+1
+    }
+    var loud=buf(1620); var indices=buf(3*985); var counts=zeroes(3)
+    if ok {ok=load_loud(root,&!loud)}
+    if ok {
+        println("variant\tregion\tquantity\tvalue")
+        regions(&y,&!indices,&!counts)
+        var v:i64=0
+        while v<3 {analyze(&y,&x,&loud,&indices,&counts,v); v=v+1}
+    }
+    numeric_buffer_close(loud); numeric_buffer_close(indices); numeric_buffer_close(counts)
+    numeric_buffer_close(y); numeric_buffer_close(x); numeric_buffer_close(vertices)
+    numeric_buffer_close(labels); numeric_buffer_close(nets)
+    if ok {return 0}
+    1
+}

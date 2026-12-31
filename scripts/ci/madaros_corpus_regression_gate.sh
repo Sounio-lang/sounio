@@ -163,6 +163,38 @@ name="$(basename "$src")"
 printf '%s\n' "$name" >> "$WORK/ran.txt"
 elf="$WORK/${name%.sio}.elf"
 
+# Some historical engine controls must keep their run-pass path. A
+# negative contract is mandatory, never a skip or a baseline candidate.
+# Only digest-pinned controls can opt in. A crash, another diagnostic,
+# successful compilation or an emitted artifact must fail even on refresh.
+if grep -qxE '^//@[[:blank:]]*compile-fail[[:space:]]*' "$src"; then
+  log="$elf.refusal"
+  "$MADAROS" compile "$src" -o "$elf" >"$log" 2>&1
+  rc=$?
+  if [[ $rc == 1 && ! -e "$elf" ]] && python3 - "$src" "$log" <<'CHECK_REFUSAL'
+import hashlib
+import json
+import re
+import sys
+from pathlib import Path
+
+source, log = map(Path, sys.argv[1:])
+pins = json.loads(Path("tests/engine_parity_controls.json").read_text())
+if pins.get(source.stem) != hashlib.sha256(source.read_bytes()).hexdigest():
+    sys.exit("missing or stale engine control digest")
+expected = re.findall(r"^//@ error-pattern-madaros: (.+)$", source.read_text(), re.M)
+actual = re.findall(r"^error(\[E[0-9]+\])", log.read_text(), re.M)
+if len(expected) != 1 or actual != expected:
+    sys.exit(f"expected {expected}, got {actual}")
+CHECK_REFUSAL
+  then
+    exit 0
+  fi
+  echo "[madaros-corpus] invalid refusal for $name (exit $rc)" >&2
+  tail -n 12 "$log" >&2
+  exit 1
+fi
+
 # A test declaring an environment feature we are not providing is not a failure.
 if grep -qE '^//@ requires: (gpu|llvm|lean_single)' "$src" 2>/dev/null ||
    grep -qE '^//@ known-failure' "$src" 2>/dev/null; then
@@ -218,8 +250,30 @@ trap 'rm -f "$stdout_file"' EXIT
 # BYTES under Madaros while lean_single printed the full receipt, and this gate
 # reported it as newly fixed (#1498). A program that produces nothing scored the
 # same as one that produced the right answer.
-marker="$(sed -n 's|^//@ expect-stdout:[[:space:]]*||p' "$src" | head -1)"
-if [ -n "$marker" ] && ! grep -Fq -- "$marker" "$stdout_file"; then
+# Both directives require literal substrings, not whole lines or ordered
+# matches. Strip only the separator space; indentation can be significant.
+missing="$(OUTPUT="$stdout_file" awk '
+  sub(/^\/\/@[[:blank:]]*expect-stdout(-contains)?:[[:blank:]]?/, "") {
+    sub(/\r$/, "")
+    required[++n] = $0
+    pending++
+  }
+  END {
+    while (pending && (rc = getline line < ENVIRON["OUTPUT"]) > 0) {
+      for (i in required) {
+        if (length(required[i]) && index(line, required[i])) {
+          delete required[i]
+          pending--
+        }
+      }
+    }
+    if (rc < 0) exit 2
+    for (i = 1; i <= n; i++)
+      if (i in required) print "missing stdout: " required[i]
+  }
+' "$src")" || exit 1
+if [[ -n "$missing" ]]; then
+  printf '%s\n' "$missing" > "$elf.missing" || exit 1
   echo "$name stdout"
 fi
 exit 0
@@ -348,7 +402,9 @@ if [[ "$NEW_COUNT" -gt 0 ]]; then
       _tmo="$(sed -n 's|^//@[[:space:]]*timeout:[[:space:]]*\([0-9][0-9]*\)[[:space:]]*$|\1|p' "$_src" | head -1)"
       timeout "${_tmo:-30}" "$_elf" 2>&1 | tail -n 15 | cut -c1-300 | sed 's/^/    | /' >&2
       echo "    | program exit status: ${PIPESTATUS[0]}" >&2
-      echo "    | expected marker: $(sed -n 's|^//@ expect-stdout:[[:space:]]*||p' "$_src" | head -1)" >&2
+      if [[ "$_stage" == stdout ]]; then
+        sed 's/^/    | /' "$_elf.missing" >&2
+      fi
     fi
     _shown=$((_shown + 1))
   done < "$WORK/new.txt"

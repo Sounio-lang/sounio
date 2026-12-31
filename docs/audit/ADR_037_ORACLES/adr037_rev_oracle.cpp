@@ -9,7 +9,6 @@
 //   4. Executable Core Lint pass vs Semantic Refinement fail discriminant (ADR-032 Decision 4).
 
 #include <array>
-#include <cassert>
 #include <cfenv>
 #include <cmath>
 #include <cstdint>
@@ -22,6 +21,8 @@
 namespace {
 
 using Sedenion16 = std::array<int64_t, 16>;
+
+inline void require_true(bool cond) { if (!cond) std::abort(); }
 
 // ---------------------------------------------------------------------------
 // 1. Exact IEEE-754 .rn.f64 non-FMA quantum lifting (ADR-037 §10 Ruling 3)
@@ -354,7 +355,7 @@ struct ToyStmt {
 };
 
 inline bool core_lint_passes(const ToyStmt& stmt) {
-    // Core Lint checks E352 disjointness and slot bounds only (well-formedness).
+    // Core Lint checks E356 disjointness and slot bounds only (well-formedness).
     if (stmt.write_slot >= 16) return false;
     if (stmt.read_slot != SIZE_MAX && stmt.read_slot == stmt.write_slot) return false;
     return true;
@@ -415,52 +416,52 @@ void check_100k_pk_roundtrip() {
         };
         trace.push_back(in);
         const bool ok = clinical_pk_step_fwd(state, in);
-        assert(ok);
+        require_true(ok);
     }
 
     for (size_t t = N; t-- > 0;) {
         const bool ok = clinical_pk_step_inv(state, trace[t]);
-        assert(ok);
+        require_true(ok);
     }
 
     size_t mismatches = 0;
     for (size_t k = 0; k < 16; ++k) {
         if (state[k] != initial[k]) ++mismatches;
     }
-    assert(mismatches == 0);
+    require_true(mismatches == 0);
 
-    // BiologicalStore seal monotonicity + E355 refusal + counterfactual restoration
+    // BiologicalStore seal monotonicity + E359 refusal + counterfactual restoration
     BiologicalStore bs{initial, false};
     for (size_t t = 0; t < 64; ++t) {
         const bool ok = clinical_pk_step_fwd(bs.regs, trace[t]);
-        assert(ok);
+        require_true(ok);
         if (t == 32) bs.seal = true; // seal_irrevocable triggered at step 32
-        assert(bs.seal == (t >= 32));
+        require_true(bs.seal == (t >= 32));
     }
-    // Live rollback refused once sealed (E355)
-    assert(bs.seal == true);
+    // Live rollback refused once sealed (E359)
+    require_true(bs.seal == true);
     // Pearl Rung-3 4-phase counterfactual executes despite seal and restores ambient store bit-exact
     const Sedenion16 ambient_before = bs.regs;
     Sedenion16 scratch = bs.regs;
     for (size_t t = 64; t-- > 16;) {
-        assert(clinical_pk_step_inv(scratch, trace[t]));
+        require_true(clinical_pk_step_inv(scratch, trace[t]));
     }
     for (size_t t = 16; t < 64; ++t) {
         PkInput cf_in = trace[t];
         cf_in.dose_ug = 300; // intervened lower dose
-        assert(clinical_pk_step_fwd(scratch, cf_in));
+        require_true(clinical_pk_step_fwd(scratch, cf_in));
     }
     const int64_t cf_probe_word8 = scratch[8];
     (void)cf_probe_word8;
     for (size_t t = 64; t-- > 16;) {
         PkInput cf_in = trace[t];
         cf_in.dose_ug = 300;
-        assert(clinical_pk_step_inv(scratch, cf_in));
+        require_true(clinical_pk_step_inv(scratch, cf_in));
     }
     for (size_t t = 16; t < 64; ++t) {
-        assert(clinical_pk_step_fwd(scratch, trace[t]));
+        require_true(clinical_pk_step_fwd(scratch, trace[t]));
     }
-    assert(scratch == ambient_before);
+    require_true(scratch == ambient_before);
 
     std::printf("CHECK1_100K_PK_ROUNDTRIP_PASS steps=%zu mismatches=%zu counterfactual_restored=16/16\n",
                 N, mismatches);
@@ -489,38 +490,38 @@ void check_sol_6step_sequence_replay() {
     const std::array<int, 7> expected_verdict = { 1, 1, 0, 0, 3, 3, 3 };
 
     Sedenion16 s = initial_state_day1(day1);
-    assert(s == expected_fwd[0]);
-    assert(clinical_verdict(s) == expected_verdict[0]);
+    require_true(s == expected_fwd[0]);
+    require_true(clinical_verdict(s) == expected_verdict[0]);
 
     for (size_t step = 0; step < 6; ++step) {
-        assert(pireus_variant_d_step(s, obs[step], static_cast<int64_t>(step), false, false));
-        assert(s == expected_fwd[step + 1]);
-        assert(clinical_verdict(s) == expected_verdict[step + 1]);
+        require_true(pireus_variant_d_step(s, obs[step], static_cast<int64_t>(step), false, false));
+        require_true(s == expected_fwd[step + 1]);
+        require_true(clinical_verdict(s) == expected_verdict[step + 1]);
     }
 
     size_t recovered_words = 0;
     for (size_t step = 6; step-- > 0;) {
-        assert(pireus_variant_d_step(s, obs[step], static_cast<int64_t>(step), true, false));
+        require_true(pireus_variant_d_step(s, obs[step], static_cast<int64_t>(step), true, false));
         for (size_t k = 0; k < 16; ++k) {
-            assert(s[k] == expected_fwd[step][k]);
+            require_true(s[k] == expected_fwd[step][k]);
             ++recovered_words;
         }
-        assert(clinical_verdict(s) == expected_verdict[step]);
+        require_true(clinical_verdict(s) == expected_verdict[step]);
     }
-    assert(recovered_words == 96);
+    require_true(recovered_words == 96);
 
     // Exact tamper control from sequence-receipt.json (Day 4 [21,23] -> [20,23])
     Sedenion16 tamper = expected_fwd[6];
     for (size_t step = 6; step-- > 2;) {
         Measurement m = obs[step];
         if (step == 2) m.low = 20;
-        assert(pireus_variant_d_step(tamper, m, static_cast<int64_t>(step), true, false));
+        require_true(pireus_variant_d_step(tamper, m, static_cast<int64_t>(step), true, false));
     }
     const Sedenion16 expected_tamper_day3 = {
         0, 0, 0, 0, 41, 44, 37, 101, 0, 0, 0, 0, -44, 41, 101, -21
     };
-    assert(tamper == expected_tamper_day3);
-    assert(clinical_verdict(tamper) == 0); // same ACCEPT verdict, dark fiber diverged
+    require_true(tamper == expected_tamper_day3);
+    require_true(clinical_verdict(tamper) == 0); // same ACCEPT verdict, dark fiber diverged
 
     std::printf("CHECK2_SOL_6STEP_REPLAY_PASS recovered_words=%zu/96 tamper_control=1\n",
                 recovered_words);
@@ -542,7 +543,7 @@ size_t run_unit_localization(bool super_quantum_lift, std::vector<Measurement>& 
     const Sedenion16 seed = initial_state_day1(day1);
     Sedenion16 final_state = seed;
     for (size_t step = 0; step < 6; ++step) {
-        assert(pireus_variant_d_step(final_state, original[step], static_cast<int64_t>(step), false, super_quantum_lift));
+        require_true(pireus_variant_d_step(final_state, original[step], static_cast<int64_t>(step), false, super_quantum_lift));
     }
 
     out_matches.clear();
@@ -565,7 +566,7 @@ size_t run_unit_localization(bool super_quantum_lift, std::vector<Measurement>& 
                 cand_log[idx] = cand;
                 Sedenion16 s = final_state;
                 for (size_t step = 6; step-- > 0;) {
-                    assert(pireus_variant_d_step(s, cand_log[step], static_cast<int64_t>(step), true, super_quantum_lift));
+                    require_true(pireus_variant_d_step(s, cand_log[step], static_cast<int64_t>(step), true, super_quantum_lift));
                 }
                 if (s == seed) {
                     out_matches.push_back(cand);
@@ -579,16 +580,16 @@ size_t run_unit_localization(bool super_quantum_lift, std::vector<Measurement>& 
 void check_deadband_collision_and_qlift_collapse() {
     std::vector<Measurement> unscaled_matches;
     const size_t tested_unscaled = run_unit_localization(false, unscaled_matches);
-    assert(tested_unscaled == 24);
-    assert(unscaled_matches.size() == 2);
-    assert(unscaled_matches[0].day == 4 && unscaled_matches[0].low == 21 && unscaled_matches[0].high == 23);
-    assert(unscaled_matches[1].day == 5 && unscaled_matches[1].low == 38 && unscaled_matches[1].high == 39);
+    require_true(tested_unscaled == 24);
+    require_true(unscaled_matches.size() == 2);
+    require_true(unscaled_matches[0].day == 4 && unscaled_matches[0].low == 21 && unscaled_matches[0].high == 23);
+    require_true(unscaled_matches[1].day == 5 && unscaled_matches[1].low == 38 && unscaled_matches[1].high == 39);
 
     std::vector<Measurement> lifted_matches;
     const size_t tested_lifted = run_unit_localization(true, lifted_matches);
-    assert(tested_lifted == 24);
-    assert(lifted_matches.size() == 1);
-    assert(lifted_matches[0].day == 4 && lifted_matches[0].low == 21 && lifted_matches[0].high == 23);
+    require_true(tested_lifted == 24);
+    require_true(lifted_matches.size() == 1);
+    require_true(lifted_matches[0].day == 4 && lifted_matches[0].low == 21 && lifted_matches[0].high == 23);
 
     std::printf("CHECK3_DEADBAND_COLLAPSE_PASS unscaled=%zu/%zu lifted=%zu/%zu unique_day=%lld_[%lld,%lld]\n",
                 unscaled_matches.size(), tested_unscaled,
@@ -604,14 +605,14 @@ void check_lint_vs_refinement_discriminant() {
 
     // Core Lint passes on s_corrupt (valid slot & disjoint read/write footprint)
     const bool lint_ok = core_lint_passes(s_corrupt);
-    assert(lint_ok == true);
+    require_true(lint_ok == true);
 
     // Semantic bijection fails when inverting corrupted pass with invert(s_good)
     const Sedenion16 sigma{};
     Sedenion16 state = sigma;
     eval_toy(state, s_corrupt);
     eval_toy(state, invert_toy(s_good));
-    assert(state[0] == 1 && state != sigma);
+    require_true(state[0] == 1 && state != sigma);
 
     std::printf("CHECK4_LINT_VS_REFINEMENT_DISCRIMINANT_PASS core_lint=%d semantic_bijection=0\n",
                 lint_ok ? 1 : 0);

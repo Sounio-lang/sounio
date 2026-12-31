@@ -35,6 +35,14 @@ class InvalidParamsError(ValueError):
     """A request violates the method-specific MCP parameter contract."""
 
 
+class ToolInputError(ValueError):
+    """A tool's own inputSchema rejected the supplied arguments.
+
+    This is a recoverable tool-level failure, not a JSON-RPC protocol error:
+    the outer ``tools/call`` request was well formed and named a real tool.
+    """
+
+
 class MethodNotFoundError(ValueError):
     """The request asked for a method this server does not implement."""
 
@@ -569,30 +577,30 @@ def _validate_tool_arguments(name: str, arguments: dict[str, Any]) -> None:
     spec = _TOOL_ARGUMENT_SPEC[name]
     for key in sorted(spec["required"]):
         if key not in arguments:
-            raise InvalidParamsError(f"tools/call arguments.{key} is required for {name}")
+            raise ToolInputError(f"tools/call arguments.{key} is required for {name}")
     for key in sorted(spec["strings"]):
         if key in arguments and not isinstance(arguments[key], str):
-            raise InvalidParamsError(f"tools/call arguments.{key} must be a string")
+            raise ToolInputError(f"tools/call arguments.{key} must be a string")
     for key in sorted(spec["string_lists"]):
         if key not in arguments:
             continue
         value = arguments[key]
         if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
-            raise InvalidParamsError(f"tools/call arguments.{key} must be an array of strings")
+            raise ToolInputError(f"tools/call arguments.{key} must be an array of strings")
     for key in sorted(spec["integers"]):
         if key not in arguments:
             continue
         value = arguments[key]
         if isinstance(value, bool):
-            raise InvalidParamsError(f"tools/call arguments.{key} must be an integer")
+            raise ToolInputError(f"tools/call arguments.{key} must be an integer")
         if isinstance(value, float):
             # JSON Schema 2020-12 considers numbers without a fractional part
             # integers, so 45.0 is accepted; the caller normalizes it to int.
             if value.is_integer():
                 continue
-            raise InvalidParamsError(f"tools/call arguments.{key} must be an integer")
+            raise ToolInputError(f"tools/call arguments.{key} must be an integer")
         if not isinstance(value, int):
-            raise InvalidParamsError(f"tools/call arguments.{key} must be an integer")
+            raise ToolInputError(f"tools/call arguments.{key} must be an integer")
     for key in sorted(spec["string_maps"]):
         if key not in arguments:
             continue
@@ -601,7 +609,7 @@ def _validate_tool_arguments(name: str, arguments: dict[str, Any]) -> None:
             isinstance(map_key, str) and isinstance(map_value, str)
             for map_key, map_value in value.items()
         ):
-            raise InvalidParamsError(f"tools/call arguments.{key} must be an object of strings")
+            raise ToolInputError(f"tools/call arguments.{key} must be an object of strings")
 
 
 def _call_tool(params: object, modern: bool) -> dict[str, Any]:
@@ -615,7 +623,25 @@ def _call_tool(params: object, modern: bool) -> dict[str, Any]:
         raise InvalidParamsError("tools/call params.arguments must be an object")
     if name not in _TOOL_ARGUMENT_SPEC:
         raise InvalidParamsError(f"unknown tool: {name}")
-    _validate_tool_arguments(name, arguments)
+    try:
+        _validate_tool_arguments(name, arguments)
+    except ToolInputError as exc:
+        # A valid outer tools/call whose arguments violate the advertised
+        # inputSchema is a recoverable tool error, not a JSON-RPC protocol
+        # error (both the 2025-11-25 and 2026-07-28 error-handling contracts
+        # reserve -32602 for the protocol layer). Return isError=true with
+        # the diagnostic and no tool invocation so the client can repair and
+        # retry. structuredContent is omitted: there is no result document to
+        # validate against the advertised outputSchema on this path. Outer
+        # request problems (bad params container, non-string name, unknown
+        # tool) keep -32602 above and in the dispatch table.
+        response = {
+            "content": [{"type": "text", "text": str(exc)}],
+            "isError": True,
+        }
+        if modern:
+            response["resultType"] = "complete"
+        return response
 
     if name == "sounio_compile":
         result = asyncio.run(

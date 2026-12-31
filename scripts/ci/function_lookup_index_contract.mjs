@@ -27,7 +27,7 @@ function check(w,b,s){
  assert(s.includes('    FN_COUNT = 0\n    fn_lookup_index_reset()\n'),'new compilation must reset derived names');
  for(const name of ['fn_find','fn_find_free']){
   const body=fn(s,name);assert(body.includes('fn_lookup_index_sync()'));
-  assert(body.includes('FN_LOOKUP_HASH[i as usize] == h && name_eq('),'hash match cannot replace exact bytes');
+  assert(body.includes('FN_LOOKUP_HASH[i as usize] == h && span_name_eq('),'hash match cannot replace exact bytes');
  }
  assert(fn(s,'fn_find_free').includes('FN_IN_IMPL[i as usize] == 0'),'method classification must be read live');
  assert.equal((s.match(/^\s*FN_NS\[.*\]\s*=/gm)||[]).length,1,'reassess name-span mutation lifecycle');
@@ -38,7 +38,7 @@ function check(w,b,s){
 }
 check(workflow,builder,source);
 if(process.argv.includes('--selftest')){
- for(const [w,b,s] of [[workflow.replace(linux,'true'),builder,source],[workflow,builder.replace(mac,'true'),source],[workflow,builder,source.replace('    FN_COUNT = 0\n    fn_lookup_index_reset()','    FN_COUNT = 0')],[workflow,builder,source.replaceAll('FN_LOOKUP_HASH[i as usize] == h && name_eq(','FN_LOOKUP_HASH[i as usize] == h || name_eq(')],[workflow,builder,source.replace('if FN_IN_IMPL[i as usize] == 0 { return i }','if true { return i }')]])assert.throws(()=>check(w,b,s),'accepted missing lookup obligation');
+ for(const [w,b,s] of [[workflow.replace(linux,'true'),builder,source],[workflow,builder.replace(mac,'true'),source],[workflow,builder,source.replace('    FN_COUNT = 0\n    fn_lookup_index_reset()','    FN_COUNT = 0')],[workflow,builder,source.replaceAll('FN_LOOKUP_HASH[i as usize] == h && span_name_eq(','FN_LOOKUP_HASH[i as usize] == h || span_name_eq(')],[workflow,builder,source.replace('if FN_IN_IMPL[i as usize] == 0 { return i }','if true { return i }')]])assert.throws(()=>check(w,b,s),'accepted missing lookup obligation');
  console.log('FUNCTION_LOOKUP_INDEX_BYPASS_CONTROLS_PASS');
 }
 const compilerAt=process.argv.indexOf('--compiler');
@@ -85,7 +85,7 @@ int main(int argc,char**argv){
  entries[a].method=1;entries[b].method=1;p<<"    FN_IN_IMPL["<<a<<" as usize] = 1\n    FN_IN_IMPL["<<b<<" as usize] = 1\n";query("duplicate");
  entries.back().method=1;p<<"    FN_IN_IMPL[3 as usize] = 1\n";query("duplicate");
  add("appended",0);query("appended");query("duplicate");
- // Zero-length and out-of-source spans retain original sb/name_eq behavior.
+ // Zero-length and out-of-source spans retain original sb/span_name_eq behavior.
  add("",0);query("");query_span(-3,-3);add(std::string(3,'\0'),0);query_span(-3,0);query_span(20000,20003);
  // Same full production hash, not merely the same bucket; byte equality matters.
  reset();const auto pair=collision();if(hash_name(pair.first)!=hash_name(pair.second))return 3;
@@ -125,7 +125,7 @@ int main(int argc,char**argv){
   }else{
   execFileSync(oracle,[path.join(tmp,'main.sio'),path.join(tmp,'expected.txt'),path.join(tmp,'collision.txt')],{timeout:30000});
   const globals=['SRC','SRC_LEN','FN_NS','FN_NE','FN_IN_IMPL','FN_COUNT','FN_LOOKUP_HEAD','FN_LOOKUP_TAIL','FN_LOOKUP_NEXT','FN_LOOKUP_HASH','FN_LOOKUP_INDEXED'].map(name=>{const m=source.match(new RegExp('^var '+name+':.*$','m'));assert(m,'missing actual global '+name);return m[0]+'\n';}).join('');
-  const names=['sb','gl_name_hash','name_eq','fn_lookup_index_reset','fn_lookup_index_sync','fn_find_linear','fn_find_free_linear','fn_find','fn_find_free'];
+  const names=['sb','gl_name_hash','span_name_eq','src_match','fn_find_lit','fn_lookup_index_reset','fn_lookup_index_sync','fn_find_linear','fn_find_free_linear','fn_find','fn_find_free'];
   const helpers=names.map(name=>fn(source,name)+'\n').join('\n');
   const main=fs.readFileSync(path.join(tmp,'main.sio'),'utf8'),expected=fs.readFileSync(path.join(tmp,'expected.txt'),'utf8');
   const darwin=process.platform==='darwin';
@@ -144,7 +144,7 @@ int main(int argc,char**argv){
         }`;
   assert(helpers.includes(chain));
   const stale=helpers.replace('FN_LOOKUP_HASH[i as usize] = h','FN_LOOKUP_HASH[i as usize] = h\n        LOOKUP_CLASS_CACHE[i as usize] = FN_IN_IMPL[i as usize]').replace(fn(source,'fn_find_free'),fn(source,'fn_find_free').replaceAll('FN_IN_IMPL[','LOOKUP_CLASS_CACHE['));
-  const mutants=[['hash-without-byte-equality',helpers.replaceAll(' && name_eq(FN_NS[i as usize], FN_NE[i as usize], ns, ne)','')],['reverse-registration-order',helpers.replace(chain,'        FN_LOOKUP_NEXT[i as usize] = FN_LOOKUP_HEAD[bucket as usize]\n        FN_LOOKUP_HEAD[bucket as usize] = entry')],['missing-index-reset',helpers.replace('    FN_LOOKUP_INDEXED = 0','    // reset deliberately omitted')],['stale-method-classification',stale,'var LOOKUP_CLASS_CACHE: [i64; 65536] = [0; 65536]\n']];
+  const mutants=[['hash-without-byte-equality',helpers.replaceAll(' && span_name_eq(FN_NS[i as usize], FN_NE[i as usize], ns, ne)','')],['reverse-registration-order',helpers.replace(chain,'        FN_LOOKUP_NEXT[i as usize] = FN_LOOKUP_HEAD[bucket as usize]\n        FN_LOOKUP_HEAD[bucket as usize] = entry')],['missing-index-reset',helpers.replace('    FN_LOOKUP_INDEXED = 0','    // reset deliberately omitted')],['stale-method-classification',stale,'var LOOKUP_CLASS_CACHE: [i64; 65536] = [0; 65536]\n']];
   for(const [label,body,extra]of mutants){assert.notEqual(body,helpers,'mutant did not alter production helper');const bad=run(label,body,extra);assert(bad.status!==0||bad.stdout!==expected,'invalid lookup mutant accepted: '+label);}
   console.log(fs.readFileSync(path.join(tmp,'collision.txt'),'utf8').trim());
   console.log('FUNCTION_LOOKUP_ACTUAL_SOUNIO_CPP23_ORACLE_AND_4_MUTANTS_PASS platform='+process.platform);

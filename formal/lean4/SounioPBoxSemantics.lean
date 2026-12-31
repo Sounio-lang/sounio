@@ -245,171 +245,90 @@ theorem addR_dominance_monotone
 
     ⚠ TRUST BOUNDARY: depends on `Float.toRat` (axiom 1) and
     `Float.IsFiniteNormal` (axiom 2). -/
-noncomputable def toRatPBox
-    (p : Sounio.Knightian.PBox)
-    (hlo : Sounio.IEEE754.Float.IsFiniteNormal p.lo_mean)
-    (hhi : Sounio.IEEE754.Float.IsFiniteNormal p.hi_mean)
-    (hva : Sounio.IEEE754.Float.IsFiniteNormal p.variance) :
+structure PBoxB64 where
+  lo_mean : Sounio.IEEE754.BFloat64
+  hi_mean : Sounio.IEEE754.BFloat64
+  variance : Sounio.IEEE754.BFloat64
+  confidence : Nat
+  deriving Repr
+
+def WellFormedB64 (p : PBoxB64) : Prop :=
+  p.lo_mean ≤ p.hi_mean ∧ Sounio.IEEE754.zero64 false ≤ p.variance ∧ p.confidence ≤ 100
+
+def dominatesB64 (q p : PBoxB64) : Prop :=
+  q.lo_mean ≤ p.lo_mean ∧ p.hi_mean ≤ q.hi_mean
+
+def toRatPBox
+    (p : PBoxB64)
+    (_hlo : Sounio.IEEE754.BFloat64.IsFiniteNormal p.lo_mean)
+    (_hhi : Sounio.IEEE754.BFloat64.IsFiniteNormal p.hi_mean)
+    (_hva : Sounio.IEEE754.BFloat64.IsFiniteNormal p.variance) :
     PBoxR := {
-  lo  := Sounio.IEEE754.Float.toRat p.lo_mean,
-  hi  := Sounio.IEEE754.Float.toRat p.hi_mean,
-  var := Sounio.IEEE754.Float.toRat p.variance
+  lo  := p.lo_mean.toRat,
+  hi  := p.hi_mean.toRat,
+  var := p.variance.toRat
 }
 
-/-- **Float-to-ℚ bridge theorem** (lo ≤ hi conjunct).
-
-    If `p` is `WellFormed` (Float: `lo_mean ≤ hi_mean`) and
-    `lo_mean`, `hi_mean` are finite-normal, then
-    `(toRatPBox p ...).lo ≤ (toRatPBox p ...).hi`.
-
-    Proof: single application of `Float.toRat_le_iff_finite`.
-
-    ⚠ TRUST BOUNDARY: depends on `Float.toRat_le_iff_finite`
-    (axiom 3). No additional axioms beyond the 5 IEEE-754 spec. -/
 theorem wf_float_to_rat_lo_hi
-    (p : Sounio.Knightian.PBox)
-    (hlo : Sounio.IEEE754.Float.IsFiniteNormal p.lo_mean)
-    (hhi : Sounio.IEEE754.Float.IsFiniteNormal p.hi_mean)
-    (hva : Sounio.IEEE754.Float.IsFiniteNormal p.variance)
-    (hwf : Sounio.Knightian.WellFormed p) :
+    (p : PBoxB64)
+    (hlo : Sounio.IEEE754.BFloat64.IsFiniteNormal p.lo_mean)
+    (hhi : Sounio.IEEE754.BFloat64.IsFiniteNormal p.hi_mean)
+    (hva : Sounio.IEEE754.BFloat64.IsFiniteNormal p.variance)
+    (hwf : WellFormedB64 p) :
     (toRatPBox p hlo hhi hva).lo ≤ (toRatPBox p hlo hhi hva).hi := by
   obtain ⟨h_lo_le_hi, _, _⟩ := hwf
-  -- h_lo_le_hi : p.lo_mean ≤ p.hi_mean (Float)
-  -- toRat_le_iff_finite lifts this to Rat.le
-  exact (Sounio.IEEE754.Float.toRat_le_iff_finite hlo hhi).mp h_lo_le_hi
+  exact (Sounio.IEEE754.BFloat64.toRat_le_iff_finite hlo hhi).mp h_lo_le_hi
 
-/-- **Float-to-ℚ bridge theorem** (var ≥ 0 conjunct).
-
-    If the Rat-image of `variance` is nonneg (supplied as explicit
-    hypothesis `hvar_rat`), then `(toRatPBox p ...).var ≥ 0`.
-
-    The hypothesis `hvar_rat` captures the trust boundary honestly:
-    proving `Float.toRat (0 : Float) = (0 : Rat)` requires either
-    a 6th IEEE-754 axiom (zero-preservation) or an in-tree binary64
-    bit-decode (Phase 2). Rather than adding an opaque axiom, we
-    expose the Rat fact as an explicit caller obligation.
-
-    In practice, the caller derives `hvar_rat` from their
-    zero-preservation axiom/lemma + `Float.toRat_le_iff_finite`. -/
 theorem wf_float_to_rat_var
-    (p : Sounio.Knightian.PBox)
-    (hlo : Sounio.IEEE754.Float.IsFiniteNormal p.lo_mean)
-    (hhi : Sounio.IEEE754.Float.IsFiniteNormal p.hi_mean)
-    (hva : Sounio.IEEE754.Float.IsFiniteNormal p.variance)
-    (hvar_rat : (0 : Rat) ≤ Sounio.IEEE754.Float.toRat p.variance) :
+    (p : PBoxB64)
+    (hlo : Sounio.IEEE754.BFloat64.IsFiniteNormal p.lo_mean)
+    (hhi : Sounio.IEEE754.BFloat64.IsFiniteNormal p.hi_mean)
+    (hva : Sounio.IEEE754.BFloat64.IsFiniteNormal p.variance)
+    (hvar_rat : (0 : Rat) ≤ p.variance.toRat) :
     (0 : Rat) ≤ (toRatPBox p hlo hhi hva).var :=
   hvar_rat
 
-/-- **Float-to-ℚ full bridge** (both WellFormedR conjuncts).
-
-    Combines `wf_float_to_rat_lo_hi` and `wf_float_to_rat_var`.
-    Depends on the 5 IEEE-754 axioms + the caller-supplied
-    `hvar_rat` (Rat-level var ≥ 0). -/
 theorem wf_float_to_rat
-    (p : Sounio.Knightian.PBox)
-    (hlo : Sounio.IEEE754.Float.IsFiniteNormal p.lo_mean)
-    (hhi : Sounio.IEEE754.Float.IsFiniteNormal p.hi_mean)
-    (hva : Sounio.IEEE754.Float.IsFiniteNormal p.variance)
-    (hwf : Sounio.Knightian.WellFormed p)
-    (hvar_rat : (0 : Rat) ≤ Sounio.IEEE754.Float.toRat p.variance) :
+    (p : PBoxB64)
+    (hlo : Sounio.IEEE754.BFloat64.IsFiniteNormal p.lo_mean)
+    (hhi : Sounio.IEEE754.BFloat64.IsFiniteNormal p.hi_mean)
+    (hva : Sounio.IEEE754.BFloat64.IsFiniteNormal p.variance)
+    (hwf : WellFormedB64 p)
+    (hvar_rat : (0 : Rat) ≤ p.variance.toRat) :
     WellFormedR (toRatPBox p hlo hhi hva) :=
   ⟨wf_float_to_rat_lo_hi p hlo hhi hva hwf,
    wf_float_to_rat_var   p hlo hhi hva hvar_rat⟩
 
--- ================================================================
--- §5. Float-to-ℚ dominance bridge
--- ================================================================
---
--- ⚠ TRUST BOUNDARY: the two theorems below use the 5 IEEE-754
--- axioms, specifically `Float.toRat_le_iff_finite` (axiom 3).
--- The pure-ℚ theorems in §3 (addR_dominance_monotone, etc.) are
--- ALREADY PROVEN and are invoked here.
---
--- NOTE ON STATEMENT SCOPE:
--- `dominatesR_of_dominates` bridges Float `dominates` (lo_mean/hi_mean
--- band inequality) to ℚ `dominatesR` over the EXACT RATIONAL IMAGES
--- of the inputs. This is NOT a statement about `Float.add` outputs —
--- `toRat` does not commute with `Float.add` (there is no homomorphism;
--- `Float.add_rne_bound` gives only an error budget, not equality).
--- `add_dominance_monotone_rat` therefore proves dominance of addR
--- applied to the RATIONAL IMAGES of the *input* endpoints, not of
--- the Float `add` result.
-
-/-- **BRIDGE THEOREM**: Float `dominates q p` implies `dominatesR`
-    over the rational images.
-
-    If `q.lo_mean ≤ p.lo_mean` and `p.hi_mean ≤ q.hi_mean` (Float),
-    and all four fields are finite-normal, then the corresponding
-    `PBoxR` images satisfy `dominatesR (toRatPBox q ..) (toRatPBox p ..)`.
-
-    Proof: two applications of `Float.toRat_le_iff_finite` (axiom 3).
-
-    ⚠ TRUST BOUNDARY: exactly 3 of the 5 IEEE-754 axioms.
-    `#print axioms dominatesR_of_dominates` shows:
-    `[IsFiniteNormal, toRat, toRat_le_iff_finite]`.
-    The `mul_rne_bound` and `add_rne_bound` axioms are NOT needed here
-    because `addR` is pure ℚ and never called in this proof. -/
 theorem dominatesR_of_dominates
-    (q p : Sounio.Knightian.PBox)
-    (hqlo : Sounio.IEEE754.Float.IsFiniteNormal q.lo_mean)
-    (hqhi : Sounio.IEEE754.Float.IsFiniteNormal q.hi_mean)
-    (hqva : Sounio.IEEE754.Float.IsFiniteNormal q.variance)
-    (hplo : Sounio.IEEE754.Float.IsFiniteNormal p.lo_mean)
-    (hphi : Sounio.IEEE754.Float.IsFiniteNormal p.hi_mean)
-    (hpva : Sounio.IEEE754.Float.IsFiniteNormal p.variance)
-    (hdom : Sounio.Knightian.dominates q p) :
+    (q p : PBoxB64)
+    (hqlo : Sounio.IEEE754.BFloat64.IsFiniteNormal q.lo_mean)
+    (hqhi : Sounio.IEEE754.BFloat64.IsFiniteNormal q.hi_mean)
+    (hqva : Sounio.IEEE754.BFloat64.IsFiniteNormal q.variance)
+    (hplo : Sounio.IEEE754.BFloat64.IsFiniteNormal p.lo_mean)
+    (hphi : Sounio.IEEE754.BFloat64.IsFiniteNormal p.hi_mean)
+    (hpva : Sounio.IEEE754.BFloat64.IsFiniteNormal p.variance)
+    (hdom : dominatesB64 q p) :
     dominatesR (toRatPBox q hqlo hqhi hqva) (toRatPBox p hplo hphi hpva) := by
   obtain ⟨hlo, hhi⟩ := hdom
-  constructor
-  · -- (toRatPBox q ..).lo ≤ (toRatPBox p ..).lo
-    -- i.e., Float.toRat q.lo_mean ≤ Float.toRat p.lo_mean
-    exact (Sounio.IEEE754.Float.toRat_le_iff_finite hqlo hplo).mp hlo
-  · -- (toRatPBox p ..).hi ≤ (toRatPBox q ..).hi
-    -- i.e., Float.toRat p.hi_mean ≤ Float.toRat q.hi_mean
-    exact (Sounio.IEEE754.Float.toRat_le_iff_finite hphi hqhi).mp hhi
+  exact ⟨(Sounio.IEEE754.BFloat64.toRat_le_iff_finite hqlo hplo).mp hlo,
+         (Sounio.IEEE754.BFloat64.toRat_le_iff_finite hphi hqhi).mp hhi⟩
 
-/-- **REAL DISCHARGE** of `SounioKnightian.add_dominance_monotone` over ℚ images.
-
-    This is the genuine content of the Float-level placeholder
-    `SounioKnightian.add_dominance_monotone` (currently `: True`).
-    That theorem CANNOT be restated in `SounioKnightian.lean` itself
-    (which is *imported by* this file — restating it there would create
-    an import cycle). The ℚ discharge lives here; the Knightian file's
-    `: True` placeholder bears a comment pointing to this theorem.
-
-    **What this proves:** If `qa` Float-dominates `a` and `qb` Float-dominates `b`
-    (with all 12 fields finite-normal), then the ℚ-image `addR` of `(qa, qb)`
-    dominates the ℚ-image `addR` of `(a, b)`:
-
-        dominatesR (addR (toRatPBox qa ..) (toRatPBox qb ..))
-                   (addR (toRatPBox a ..)  (toRatPBox b ..))
-
-    **What this does NOT prove:** dominance of `Float.add qa qb` over
-    `Float.add a b`. `toRat` does not commute with `Float.add`; the
-    bridge only covers the rational images of the *input* PBoxes.
-
-    ⚠ TRUST BOUNDARY: 3 of the 5 IEEE-754 axioms + [propext, Classical.choice, Quot.sound].
-    `#print axioms add_dominance_monotone_rat` shows:
-    `[propext, Classical.choice, Quot.sound, IsFiniteNormal, toRat, toRat_le_iff_finite]`.
-    The `mul_rne_bound` and `add_rne_bound` axioms are not needed (addR is pure ℚ).
-    The inner `addR_dominance_monotone` call is pure-ℚ; propext/choice/Quot enter via
-    the `obtain` destructor in the two `dominatesR_of_dominates` calls. -/
 theorem add_dominance_monotone_rat
-    (a b qa qb : Sounio.Knightian.PBox)
-    (hqalo : Sounio.IEEE754.Float.IsFiniteNormal qa.lo_mean)
-    (hqahi : Sounio.IEEE754.Float.IsFiniteNormal qa.hi_mean)
-    (hqava : Sounio.IEEE754.Float.IsFiniteNormal qa.variance)
-    (halo  : Sounio.IEEE754.Float.IsFiniteNormal a.lo_mean)
-    (hahi  : Sounio.IEEE754.Float.IsFiniteNormal a.hi_mean)
-    (hava  : Sounio.IEEE754.Float.IsFiniteNormal a.variance)
-    (hqblo : Sounio.IEEE754.Float.IsFiniteNormal qb.lo_mean)
-    (hqbhi : Sounio.IEEE754.Float.IsFiniteNormal qb.hi_mean)
-    (hqbva : Sounio.IEEE754.Float.IsFiniteNormal qb.variance)
-    (hblo  : Sounio.IEEE754.Float.IsFiniteNormal b.lo_mean)
-    (hbhi  : Sounio.IEEE754.Float.IsFiniteNormal b.hi_mean)
-    (hbva  : Sounio.IEEE754.Float.IsFiniteNormal b.variance)
-    (hda : Sounio.Knightian.dominates qa a)
-    (hdb : Sounio.Knightian.dominates qb b) :
+    (a b qa qb : PBoxB64)
+    (hqalo : Sounio.IEEE754.BFloat64.IsFiniteNormal qa.lo_mean)
+    (hqahi : Sounio.IEEE754.BFloat64.IsFiniteNormal qa.hi_mean)
+    (hqava : Sounio.IEEE754.BFloat64.IsFiniteNormal qa.variance)
+    (halo  : Sounio.IEEE754.BFloat64.IsFiniteNormal a.lo_mean)
+    (hahi  : Sounio.IEEE754.BFloat64.IsFiniteNormal a.hi_mean)
+    (hava  : Sounio.IEEE754.BFloat64.IsFiniteNormal a.variance)
+    (hqblo : Sounio.IEEE754.BFloat64.IsFiniteNormal qb.lo_mean)
+    (hqbhi : Sounio.IEEE754.BFloat64.IsFiniteNormal qb.hi_mean)
+    (hqbva : Sounio.IEEE754.BFloat64.IsFiniteNormal qb.variance)
+    (hblo  : Sounio.IEEE754.BFloat64.IsFiniteNormal b.lo_mean)
+    (hbhi  : Sounio.IEEE754.BFloat64.IsFiniteNormal b.hi_mean)
+    (hbva  : Sounio.IEEE754.BFloat64.IsFiniteNormal b.variance)
+    (hda : dominatesB64 qa a)
+    (hdb : dominatesB64 qb b) :
     dominatesR
       (addR (toRatPBox qa hqalo hqahi hqava) (toRatPBox qb hqblo hqbhi hqbva))
       (addR (toRatPBox a  halo  hahi  hava)  (toRatPBox b  hblo  hbhi  hbva)) :=

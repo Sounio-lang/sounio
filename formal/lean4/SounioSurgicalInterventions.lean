@@ -1,4 +1,6 @@
 import SounioZeroDivisorBridge
+set_option maxRecDepth 200000
+set_option maxHeartbeats 4000000
 
 /-!
 # Sounio Surgical Interventions
@@ -20,7 +22,7 @@ We factor the content into two clearly-labelled tiers, mirroring the
 discipline of Paper B:
 
   * **Computational layer** — concrete, decidable facts about `PrimSed`
-    primitives, verified by `native_decide` on finite data.
+    primitives, checked by the kernel or inherited from the bridge.
   * **Propositional scaffold** — the abstract correspondences that map
     those primitives to the three Sounio type guarantees.  These are
     deliberately kept propositional (type `Prop`) because a full algebraic
@@ -78,7 +80,7 @@ def alice_kernel : List PrimSed := annihilatorsOfA
 /-- The alice kernel has exactly 4 basis primitives. -/
 theorem alice_kernel_is_4d : alice_kernel.length = 4 := by
   unfold alice_kernel
-  native_decide
+  decide
 
 /-- Every alice-kernel basis vector is annihilated by A = e3+e10 (the
     structural witness that contributions encoded in this subspace can
@@ -95,7 +97,7 @@ theorem unlearning_kernel_exact :
 theorem alice_kernel_fully_annihilated :
     alice_kernel.all (fun v => isZeroPair primA v) := by
   unfold alice_kernel
-  native_decide
+  decide
 
 -- ================================================================
 -- §3. Theorem 2: Editing locality (G5, Editable<T>)
@@ -110,6 +112,27 @@ theorem editing_locality_fiber9 :
         (fun p => xorLabel p.2 == 9)) :=
   fiber9_annihilation_is_local
 
+-- Check the four exhaustive predicates together so the kernel can share
+-- reductions of the pair table and complements across them.
+private theorem surgicalChecks :
+    (validPrims.all (fun u =>
+      (orderedZDPairs.filter (fun p => p.1 == u)).all
+        (fun p => xorLabel p.2 == xorLabel u)) = true) ∧
+    (validPrims.all (fun u =>
+      (validPrims.filter (fun v =>
+        u ≠ v && ¬(isZeroPair u v))).length == 79) = true) ∧
+    (validPrims.all (fun u =>
+      let ann := (orderedZDPairs.filter (fun p => p.1 == u)).map (fun p => p.2)
+      let comp := validPrims.filter (fun v =>
+                    u ≠ v && ¬(isZeroPair u v))
+      -- the two index sets are disjoint:
+      ann.all (fun v => ¬(comp.contains v))) = true) ∧
+    (validPrims.all (fun u =>
+      let a := (orderedZDPairs.filter (fun p => p.1 == u)).length
+      let c := (validPrims.filter (fun v => u ≠ v && ¬(isZeroPair u v))).length
+      a + 1 + c == 84) = true) := by
+  decide +kernel
+
 /-- **Editing locality (kernel bound)**: for every primitive A' and every
     right-annihilator v of A', v's own xor-fiber equals A's fiber.  Edits
     confined to the annihilator subspace of A' therefore leave the other
@@ -118,8 +141,8 @@ theorem editing_locality_fiber9 :
 theorem editing_locality_kernel_bound :
     validPrims.all (fun u =>
       (orderedZDPairs.filter (fun p => p.1 == u)).all
-        (fun p => xorLabel p.2 == xorLabel u)) := by
-  native_decide
+        (fun p => xorLabel p.2 == xorLabel u)) :=
+  surgicalChecks.1
 
 -- ================================================================
 -- §4. Theorem 3: Capability removal preserves complement (G7)
@@ -146,8 +169,8 @@ theorem capability_complement_is_large :
 theorem capability_removal_preserves_complement :
     validPrims.all (fun u =>
       (validPrims.filter (fun v =>
-        u ≠ v && ¬(isZeroPair u v))).length == 79) := by
-  native_decide
+        u ≠ v && ¬(isZeroPair u v))).length == 79) :=
+  surgicalChecks.2.1
 
 -- ================================================================
 -- §5. Propositional scaffold — connection to Sounio type system
@@ -181,7 +204,7 @@ abbrev Level := Nat
 def surgicalAvailable (n : Level) : Prop := n ≥ 4
 
 /-- Sedenions (level 4) have all three surgical interventions available,
-    as witnessed by the three `native_decide` theorems above. -/
+    as witnessed by the computational results above. -/
 theorem sedenion_has_all_surgical :
     surgicalAvailable 4 ∧
     validPrims.length = 84 ∧
@@ -237,8 +260,8 @@ theorem composition_preserves_orthogonal_complement :
       let comp := validPrims.filter (fun v =>
                     u ≠ v && ¬(isZeroPair u v))
       -- the two index sets are disjoint:
-      ann.all (fun v => ¬(comp.contains v))) := by
-  native_decide
+      ann.all (fun v => ¬(comp.contains v))) :=
+  surgicalChecks.2.2.1
 
 /-- Complementary cardinality sanity check used in Paper G's Tables 1-2:
     annihilator size = 4, complement size = 79, primitive-total = 84 = 4 + 1 + 79. -/
@@ -246,8 +269,8 @@ theorem composition_cardinality_balance :
     validPrims.all (fun u =>
       let a := (orderedZDPairs.filter (fun p => p.1 == u)).length
       let c := (validPrims.filter (fun v => u ≠ v && ¬(isZeroPair u v))).length
-      a + 1 + c == 84) := by
-  native_decide
+      a + 1 + c == 84) :=
+  surgicalChecks.2.2.2
 
 -- ================================================================
 -- §7. Theorem 5: Audit witness is a derivation (G9)
@@ -299,7 +322,7 @@ fp-exact when called on a state it was armed against. -/
 theorem revive_inverse_property :
     annihilatorsOfA.all (fun v =>
       isZeroPair primA v) := by
-  native_decide
+  decide
 
 /-- The revive window is well-defined: there exists a canonical set of
     primitives (the 4D kernel) on which revival is fp-exact, and the
@@ -310,7 +333,7 @@ theorem revive_window_well_defined :
     alice_kernel.length = 4 ∧
     (validPrims.filter (fun v => primA ≠ v && ¬(isZeroPair primA v))).length = 79 := by
   refine ⟨alice_kernel_is_4d, ?_⟩
-  native_decide
+  decide
 
 -- ================================================================
 -- §9. Unified 6-fold surgical calculus
@@ -322,7 +345,7 @@ theorem revive_window_well_defined :
 
     Paper G's central result: the 6-fold closure of model-editing
     operations is exactly what the 168-class ZD projective graph of
-    𝕊 supports, and this is reached by simple `native_decide`. -/
+    𝕊 supports, by the component proofs above. -/
 theorem surgical_hexad :
     -- G3: unlearning kernel is exact
     (alice_kernel.all (fun v => isZeroPair primA v)) ∧

@@ -70,11 +70,11 @@ theorem rat_sub_split (x y z : Rat) : x - z = (x - y) + (y - z) := by
 
 /-- Half of a positive rational is positive. -/
 theorem rat_half_pos {ε : Rat} (hε : 0 < ε) : 0 < ε * (1/2) :=
-  Rat.mul_pos hε (by native_decide)
+  Rat.mul_pos hε (by grind)
 
 /-- Two halves sum to the whole. -/
 theorem rat_add_halves (ε : Rat) : ε * (1/2) + ε * (1/2) = ε := by
-  rw [← Rat.mul_add, show ((1:Rat)/2 + 1/2) = 1 from by native_decide, Rat.mul_one]
+  rw [← Rat.mul_add, show ((1:Rat)/2 + 1/2) = 1 from by grind, Rat.mul_one]
 
 /-- `RealEq` is **transitive**: the ε/2 triangle inequality over `Rat`. With `realEq_refl`/
     `realEq_symm`, this discharges `RealEqTransObligation` and makes `RealEq` an equivalence. -/
@@ -257,8 +257,8 @@ theorem realEq_abs {a b : SounioRealCauchy} (h : RealEq a b) (ε : Rat) (hε : 0
 /-- **A Cauchy sequence is eventually bounded** in absolute value. -/
 theorem cauchy_bounded {f : Nat → Rat} (hf : Sounio.RealCauchy.IsCauchy f) :
     ∃ B N, 0 ≤ B ∧ ∀ n, N ≤ n → ratAbs (f n) ≤ B := by
-  obtain ⟨N, hN⟩ := hf 1 (by native_decide)
-  refine ⟨ratAbs (f N) + 1, N, rat_add_nonneg (ratAbs_nonneg _) (by native_decide), fun n hn => ?_⟩
+  obtain ⟨N, hN⟩ := hf 1 (by grind)
+  refine ⟨ratAbs (f N) + 1, N, rat_add_nonneg (ratAbs_nonneg _) (by grind), fun n hn => ?_⟩
   obtain ⟨h1, h2⟩ := hN n N hn (Nat.le_refl N)
   apply ratAbs_le
   · have hb : f n ≤ 1 + f N := Rat.sub_right_le_iff_le_add.mp h1
@@ -276,7 +276,7 @@ theorem cauchy_bounded {f : Nat → Rat} (hf : Sounio.RealCauchy.IsCauchy f) :
 
 /-- `(Bf+Bg+1) > 0` for nonnegative `Bf,Bg`. -/
 theorem rat_K_pos {Bf Bg : Rat} (hBf : 0 ≤ Bf) (hBg : 0 ≤ Bg) : 0 < Bf + Bg + 1 := by
-  have h01 : (0 : Rat) < 1 := by native_decide
+  have h01 : (0 : Rat) < 1 := by grind
   have hs : (0 : Rat) ≤ Bf + Bg := rat_add_nonneg hBf hBg
   have : (0 : Rat) + 1 ≤ (Bf + Bg) + 1 := Rat.add_le_add_right.mpr hs
   rw [Rat.zero_add] at this
@@ -308,7 +308,7 @@ private theorem rat_prod_bound
   rw [hrew]
   have hle : (Bf + Bg) * (ε * (Bf + Bg + 1)⁻¹) ≤ (Bf + Bg + 1) * (ε * (Bf + Bg + 1)⁻¹) := by
     apply Rat.mul_le_mul_of_nonneg_right _ hδnn
-    have : (Bf + Bg) + 0 ≤ (Bf + Bg) + 1 := Rat.add_le_add_left.mpr (by native_decide)
+    have : (Bf + Bg) + 0 ≤ (Bf + Bg) + 1 := Rat.add_le_add_left.mpr (by grind)
     rwa [Rat.add_zero] at this
   rw [rat_K_delta hKne] at hle
   exact hle

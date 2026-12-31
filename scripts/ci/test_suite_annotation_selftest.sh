@@ -131,6 +131,40 @@ run_job_probe 12 "$TMP/jobs_explicit_high.log" \
     SOUNIO_TEST_MEMORY_BYTES=$((8 * 1024 * 1024 * 1024)) \
     SOUNIO_TEST_JOBS_CAP=2 -- --jobs 12
 
+# Exercise the same raw ELF -> native wrapper route as Full Test Suite.
+# The compiler logs the source path (including 77); the program prints 0.
+if [[ "$(uname -sm)" == "Linux x86_64" ]]; then
+    (
+        export SOUNIO_TEST_SOUC_BIN="$ROOT_DIR/bin/souc-lean-single-x86_64"
+        export SOUNIO_TEST_RESULTS_DIR="$TMP/native-results"
+        for key in expect-stdout expect-stdout-contains; do
+            src="$TMP/${key}_77.sio"
+            cat > "$src" <<SIO
+//@ run-pass
+//@ $key: 77
+fn main() -> i32 with IO {
+    println("0")
+    return 0
+}
+SIO
+            printf '%s\n' "$src" > "$TMP/native.list"
+            expect_rc 1 "$TMP/native.log" run_list "$TMP/native.list"
+            marker="missing stdout: 77"
+            if [[ "$key" == expect-stdout-contains ]]; then marker="missing stdout contains: 77"; fi
+            grep -Fq "$marker" "$TMP/native.log" || fail "$key: expected harness diagnostic '$marker'"
+            grep -Fq "$src" "$SOUNIO_TEST_RESULTS_DIR/result_1.log" || fail "compiler log lost"
+
+            sed -i 's/println("0")/println("177")/' "$src"
+            expect_rc 0 "$TMP/native.log" run_list "$TMP/native.list"
+            grep -Fq "PASS  ${src##*/}" "$TMP/native.log" || fail "$key rejected partial output"
+
+            sed -i 's/return 0/return 9/' "$src"
+            expect_rc 1 "$TMP/native.log" run_list "$TMP/native.list"
+            grep -Fq "run exited 9" "$TMP/native.log" || fail "$key masked a nonzero exit"
+        done
+    )
+fi
+
 # --- 1. Live contains: hello prints "Hello, Sounio!" ---
 cp "$HELLO" "$TMP/hello_contains.sio"
 # Insert the assertion after the existing //@ run-pass line.
@@ -264,5 +298,59 @@ run_job_probe 1 "$TMP/ci-fixed.log" \
 run_job_probe 4 "$TMP/ci-implicit.log" \
     SOUNIO_TEST_JOBS_DYNAMIC=1 SOUNIO_TEST_CPU_COUNT=16 \
     SOUNIO_TEST_MEMORY_BYTES=8589934592 SOUNIO_TEST_JOBS_CAP=8
+
+# The same inventory must run the common case and exactly the matching witness.
+if [[ "$(uname -sm)" == "Linux x86_64" ]]; then
+    (
+        unset SOUC_BIN SOUNIO_TEST_SOUC_BIN SOUNIO_SOUC_ENGINE SOUNIO_SOUC_BIN
+        unset SOUNIO_MADAROS_AVAILABLE SOUNIO_SOUC_RAW_MODE MADAROS_RAW_BIN SOUNIO_MADAROS_BIN
+        seed="$ROOT_DIR/bin/souc-lean-single-x86_64"
+        modular="$ROOT_DIR/bin/madaros-linux-x86_64"
+        madaros_case=a1_3_release_r1_self_cancel.sio
+        seed_case=diagnostic_codes_refinement.sio
+        printf '%s\n' "tests/run-pass/$madaros_case" "tests/compile-fail/$seed_case" \
+            tests/run-pass/hello.sio > "$TMP/family.list"
+        log="$TMP/family.log"
+        family_run() {
+            env "$@" bash "$HARNESS" --test-list "$TMP/family.list" --jobs 2 --verbose
+        }
+        check_family() {
+            local run="$1" skip="$2" reason="$3"
+            shift 3
+            expect_rc 0 "$log" family_run "$@"
+            grep -Fq "PASS  $run" "$log" || fail "missing $run"
+            grep -Fq "PASS  hello.sio" "$log" || fail "missing common case"
+            grep -Fq "SKIP  $skip (requires:$reason)" "$log" || fail "wrong skip for $skip"
+        }
+        check_madaros() { check_family "$madaros_case" "$seed_case" lean_single "$@"; }
+        check_seed() { check_family "$seed_case" "$madaros_case" madaros "$@"; }
+
+        check_madaros
+        check_madaros SOUNIO_TEST_SOUC_BIN="$ROOT_DIR/bin/madaros"
+        check_madaros SOUNIO_TEST_SOUC_BIN="$ROOT_DIR/bin/souc" SOUNIO_SOUC_BIN="$seed"
+        check_seed SOUNIO_TEST_SOUC_BIN="$ROOT_DIR/bin/souc" SOUNIO_SOUC_ENGINE=lean_single
+        check_madaros SOUNIO_TEST_SOUC_BIN="$modular"
+        check_madaros SOUNIO_TEST_SOUC_BIN="$modular" SOUNIO_MADAROS_AVAILABLE=1 SOUNIO_SOUC_RAW_MODE=modular
+        check_seed SOUNIO_SOUC_ENGINE=lean_single MADAROS_RAW_BIN="$modular"
+        check_seed SOUNIO_TEST_SOUC_BIN="$seed" SOUNIO_TEST_JOBS_DYNAMIC=0 CI=true
+        ln -s "$seed" "$TMP/madaros-misnamed"
+        check_seed SOUNIO_TEST_SOUC_BIN="$TMP/madaros-misnamed"
+        check_seed SOUNIO_TEST_SOUC_BIN="$ROOT_DIR/scripts/ci/souc-native-wrapper.sh" SOUNIO_TEST_NATIVE_BIN="$seed"
+        expect_rc 1 "$log" family_run SOUNIO_TEST_SOUC_BIN="$TMP/mock-souc"
+        for family in lean_single madaros; do
+            grep -Fq "cannot identify compiler for requires:$family" "$log" || fail "opaque wrapper: $family"
+        done
+        grep -Fq 'PASS  hello.sio' "$log" || fail "opaque wrapper lost common case"
+        for flag in 0 1 invalid; do
+            expect_rc 2 "$log" family_run SOUNIO_TEST_SOUC_BIN="$seed" SOUNIO_MADAROS_AVAILABLE="$flag"
+            grep -Fq 'SOUNIO_MADAROS_AVAILABLE' "$log" || fail "missing flag diagnostic"
+            ! grep -q '^Found ' "$log" || fail "started workers for inconsistent family"
+        done
+        expect_rc 2 "$log" family_run SOUNIO_TEST_SOUC_BIN=/bin/true
+        grep -Fq 'cannot identify compiler' "$log" || fail "accepted unknown ELF"
+        expect_rc 2 "$log" family_run SOUNIO_TEST_SOUC_BIN="$seed" SOUNIO_SOUC_RAW_MODE=modular
+        grep -Fq 'SOUNIO_SOUC_RAW_MODE' "$log" || fail "accepted conflicting raw mode"
+    )
+fi
 
 echo "TEST_SUITE_ANNOTATION_SELFTEST_PASS"

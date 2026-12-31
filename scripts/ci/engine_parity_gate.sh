@@ -35,13 +35,12 @@
 # that conflation is the same bug this gate exists to catch.
 #
 # Usage
+#   scripts/ci/engine_parity_gate.sh --absolute         # require AGREE on every path
 #   scripts/ci/engine_parity_gate.sh                    # gate against baseline
-#   scripts/ci/engine_parity_gate.sh --update-baseline  # regenerate baseline
+#   scripts/ci/engine_parity_gate.sh --update-baseline  # retire verified agreements
 #   scripts/ci/engine_parity_gate.sh --only PATTERN     # triage a subset
 #
-# `--only` is for triage and for regenerating a scoped baseline. Do NOT gate
-# with it: the observed set is compared against the WHOLE baseline, so every
-# entry outside the filter reads as "improved". Gate on the full corpus.
+# `--only` is triage only. It must never replace the full baseline.
 #   SOUNIO_PARITY_JOBS=8 scripts/ci/engine_parity_gate.sh
 #
 # Environment
@@ -74,15 +73,37 @@ default_jobs=$(( cores - 2 ))
 [ "$default_jobs" -gt 8 ] && default_jobs=8
 JOBS="${SOUNIO_PARITY_JOBS:-$default_jobs}"
 
+ABSOLUTE=0
 UPDATE_BASELINE=0
 ONLY=""
 while [ $# -gt 0 ]; do
     case "$1" in
+        --absolute) ABSOLUTE=1; shift ;;
         --update-baseline) UPDATE_BASELINE=1; shift ;;
-        --only) ONLY="${2:-}"; shift 2 ;;
+        --only)
+            if [[ -z "${2:-}" || "${2:-}" == --* || -n "$ONLY" ]]; then
+                echo "engine-parity: expected one nonempty --only pattern" >&2
+                exit 2
+            fi
+            ONLY="$2"; shift 2 ;;
         *) echo "engine-parity: unknown argument: $1" >&2; exit 2 ;;
     esac
 done
+
+if [[ "$ABSOLUTE" = 1 && ( -n "$ONLY" || "$UPDATE_BASELINE" = 1 ) ]]; then
+    echo "[engine-parity] FAIL: --absolute requires the entire corpus and a read-only baseline" >&2
+    exit 2
+fi
+
+if [[ -n "$ONLY" && "$UPDATE_BASELINE" = 1 ]]; then
+    echo "[engine-parity] FAIL: a subset cannot replace the full baseline" >&2
+    exit 2
+fi
+
+if [[ "$MADAROS" -ef "$LEAN" ]]; then
+    echo "[engine-parity] FAIL: two independent compilers required" >&2
+    exit 1
+fi
 
 for bin in "$MADAROS" "$LEAN"; do
     if [ ! -x "$bin" ]; then
@@ -107,8 +128,8 @@ trap 'rm -rf "$WORK"' EXIT
 
 # --- per-file worker -------------------------------------------------------
 # Emits one line: "<status>\t<relpath>" where status is one of
-#   AGREE          both engines produced identical stdout
-#   DIVERGE        both ran, stdout differs
+#   AGREE          identical, stable stdout and exit status
+#   DIVERGE        both ran, stdout or exit status differs
 #   MADAROS-ONLY   only Madaros produced a running binary
 #   LEAN-ONLY      only lean_single did
 #   NEITHER        neither did
@@ -123,7 +144,10 @@ cat > "$WORK/parity_one.sh" <<'WORKER'
 #!/usr/bin/env bash
 set -uo pipefail
 src="$1"; madaros="$2"; lean="$3"; work="$4"; to="$5"
-tag=$(printf '%s' "$src" | tr '/.' '__')
+# A flattened path can alias another program running concurrently.
+work=$(mktemp -d "$work/case.XXXXXXXX") || exit 1
+trap 'rm -rf "$work"' EXIT
+tag=obs
 
 run_engine() {
     # Separate declarations: under `set -u`, referencing ${kind} in the same
@@ -140,7 +164,10 @@ run_engine() {
         ( ulimit -v 8000000 2>/dev/null || true; timeout "$to" "$lean" "$src" "$elf" ) >/dev/null 2>&1
         crc=$?
     fi
-    if [ ! -s "$elf" ]; then
+    if [ "$crc" -ne 0 ]; then
+        echo "[engine-parity] compile $kind rc=$crc $src" >&2
+    fi
+    if [ "$crc" -ne 0 ] || [ ! -s "$elf" ]; then
         # EXACTLY 124 is timeout(1) reporting that IT killed the compiler.
         # Anything above that is 128+signal -- a crash, not a clock. Using
         # -ge here misfiled every SIGSEGV (139) as a timeout, which is the
@@ -151,6 +178,10 @@ run_engine() {
     chmod +x "$elf" 2>/dev/null
     timeout "$to" "$elf" >"$out" 2>/dev/null
     local rc=$?
+    if [ "$rc" -ge 124 ]; then
+        echo "[engine-parity] execute $kind rc=$rc $src" >&2
+    fi
+    printf '%s\n' "$rc" >"$out.rc" || exit 1
     rm -f "$elf"
     # A crash or timeout is not an output to compare, so neither can be mistaken
     # for agreement -- but they are reported differently. Exactly 124 is the
@@ -171,40 +202,49 @@ run_engine lean; l_rc=$?
 [ "$l_rc" -eq 0 ] && ok_l=1
 [ "$l_rc" -eq 2 ] && slow_l=1
 
-if [ "$ok_m" = 1 ] && [ "$ok_l" = 1 ]; then
-    if cmp -s "$work/${tag}_mad.out" "$work/${tag}_lean.out"; then
+if [ "$slow_m" = 1 ] || [ "$slow_l" = 1 ]; then
+    printf 'TIMEOUT\t%s\n' "$src"
+elif [ "$ok_m" = 1 ] && [ "$ok_l" = 1 ]; then
+    # An empty stdout is common. Check the process status independently.
+    # Repeat both successful observations, including apparent agreements.
+    stable=1
+    for kind in mad lean; do
+        obs="$work/${tag}_${kind}.out"
+        mv "$obs" "$obs.first" || exit 1
+        mv "$obs.rc" "$obs.rc.first" || exit 1
+        run_engine "$kind"
+        retry=$?
+        if [ "$retry" = 2 ]; then
+            printf 'TIMEOUT\t%s\n' "$src"
+            exit 0
+        fi
+        if [ "$retry" != 0 ] || ! cmp -s "$obs" "$obs.first" || ! cmp -s "$obs.rc" "$obs.rc.first"; then
+            stable=0
+        fi
+    done
+    if [ "$stable" != 1 ]; then
+        printf 'NONDETERMINISTIC\t%s\n' "$src"
+    elif cmp -s "$work/${tag}_mad.out" "$work/${tag}_lean.out" &&
+         cmp -s "$work/${tag}_mad.out.rc" "$work/${tag}_lean.out.rc"; then
+        # Equal loader failures do not exercise the indirect call.
+        if [ "$src" = tests/run-pass/kl14d_dlopen.sio ]; then
+            if [ "$(cat "$work/${tag}_mad.out.rc")" != 0 ] ||
+               ! printf '%s\n' 'kl14d_dlopen: PASS' | cmp -s - "$work/${tag}_mad.out"; then
+                echo "[engine-parity] failed dlopen witness: $src" >&2
+                exit 1
+            fi
+        fi
         printf 'AGREE\t%s\n' "$src"
     else
-        # Before calling it a divergence, check the program is comparable at all.
-        # `println` of a struct prints its ADDRESS, so such a program prints
-        # something different on every run under EITHER engine -- three in the
-        # corpus do (covid_2020_kernel, epsilon_comparison_valid,
-        # knightian_syntax, all `println(<Knowledge struct>)`). Byte-comparing
-        # those says nothing about the engines, and pinning three filenames would
-        # go stale, so the property is MEASURED: run each engine a second time and
-        # see whether it still agrees with itself.
-        cp "$work/${tag}_mad.out" "$work/${tag}_mad.out1" 2>/dev/null
-        cp "$work/${tag}_lean.out" "$work/${tag}_lean.out1" 2>/dev/null
-        nondet=0
-        run_engine mad  && { cmp -s "$work/${tag}_mad.out"  "$work/${tag}_mad.out1"  || nondet=1; }
-        run_engine lean && { cmp -s "$work/${tag}_lean.out" "$work/${tag}_lean.out1" || nondet=1; }
-        rm -f "$work/${tag}_mad.out1" "$work/${tag}_lean.out1"
-        if [ "$nondet" = 1 ]; then
-            printf 'NONDETERMINISTIC\t%s\n' "$src"
-        else
-            printf 'DIVERGE\t%s\n' "$src"
-        fi
+        printf 'DIVERGE\t%s\n' "$src"
     fi
 elif [ "$ok_m" = 1 ]; then
     printf 'MADAROS-ONLY\t%s\n' "$src"
 elif [ "$ok_l" = 1 ]; then
     printf 'LEAN-ONLY\t%s\n' "$src"
-elif [ "$slow_m" = 1 ] || [ "$slow_l" = 1 ]; then
-    printf 'TIMEOUT\t%s\n' "$src"
 else
     printf 'NEITHER\t%s\n' "$src"
 fi
-rm -f "$work/${tag}_mad.out" "$work/${tag}_lean.out"
 WORKER
 chmod +x "$WORK/parity_one.sh"
 
@@ -251,9 +291,23 @@ collect_sources() {
 }
 
 if [ -n "$ONLY" ]; then
-    sources=$(find tests/run-pass -name '*.sio' | grep -F "$ONLY" | sort | collect_sources)
+    sources=$(find tests/run-pass -name '*.sio' | grep -F -- "$ONLY" | sort | collect_sources)
 else
     sources=$(find tests/run-pass -name '*.sio' | sort | collect_sources)
+fi
+
+# Compile the same shared objects used by the native dynlink gates.
+# Missing dependencies must stop the run before either engine is scored.
+if grep -Eq '/(dynlink_|kl14[bcd]_|sysv_alignment_thunk_witness)' <<<"$sources"; then
+    mkdir "$WORK/lib" || exit 1
+    for probe in kl14b_probe kl14c_probe kl14d_a kl14d_b kl14d_align kl14d_dl; do
+        case "$probe" in
+            kl14d_*) fixture="kl14d/lib_${probe#kl14d_}.c" ;;
+            *) fixture="${probe%_probe}/$probe.c" ;;
+        esac
+        gcc -shared -fPIC -O0 -o "$WORK/lib/lib$probe.so" "tests/fixtures/$fixture" || exit 1
+    done
+    export LD_LIBRARY_PATH="$WORK/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 fi
 
 total=$(printf '%s\n' "$sources" | grep -c . || true)
@@ -275,9 +329,23 @@ echo "[engine-parity] progress: wc -l $WORK/results.tsv   (of $total)"
 echo "[engine-parity] madaros=$MADAROS"
 echo "[engine-parity] lean   =$LEAN"
 
-printf '%s\n' "$sources" \
-    | xargs -P "$JOBS" -I{} "$WORK/parity_one.sh" {} "$MADAROS" "$LEAN" "$WORK" "$TIMEOUT" \
-    > "$WORK/results.tsv" 2>/dev/null
+# Avoid co-scheduling memory-intensive integrations on the hosted runner.
+# Both queues use the same worker, limits and verdicts. Check their union
+# against the original selection below, independently of the partition.
+printf '%s\n' "$sources" | sort > "$WORK/expected.txt" || exit 1
+python3 scripts/ci/engine_parity_compare.py partition "$WORK/expected.txt" \
+    "$WORK/serial" "$WORK/parallel" || exit 1
+for queue in serial parallel; do
+    [ -s "$WORK/$queue" ] || continue
+    workers=$JOBS
+    if [ "$queue" = serial ]; then workers=1; fi
+    echo "[engine-parity] $queue jobs=$workers paths=$(wc -l < "$WORK/$queue")"
+    xargs -P "$workers" -I{} "$WORK/parity_one.sh" {} "$MADAROS" "$LEAN" "$WORK" "$TIMEOUT" \
+        < "$WORK/$queue" >> "$WORK/results.tsv" || {
+        echo "[engine-parity] FAIL: parity worker failed" >&2
+        exit 1
+    }
+done
 
 sort -o "$WORK/results.tsv" "$WORK/results.tsv"
 
@@ -287,11 +355,11 @@ sort -o "$WORK/results.tsv" "$WORK/results.tsv"
 # failure every count below reads 0, observed.txt reads empty, and comm
 # reports "no new divergences"; zero evidence must not read as a clean run
 # (the same contract the v2 suite's result-completeness asserts enforce).
+
 n_rows=$(grep -c . "$WORK/results.tsv" || true)
 if [ "$n_rows" -ne "$total" ]; then
     echo "[engine-parity] FAIL: incomplete results -- $n_rows of $total programs answered" >&2
     cut -f2 "$WORK/results.tsv" | sort > "$WORK/answered.txt"
-    printf '%s\n' "$sources" | sort > "$WORK/expected.txt"
     comm -13 "$WORK/answered.txt" "$WORK/expected.txt" | sed 's/^/  no-verdict: /' >&2
     exit 1
 fi
@@ -306,37 +374,20 @@ nondet_n=$(grep -c '^NONDETERMINISTIC' "$WORK/results.tsv" || true)
 
 echo "[engine-parity] agree=$agree diverge=$diverge madaros-only=$mad_only lean-only=$lean_only neither=$neither timeout=$timedout nondet=$nondet_n"
 
-# The baseline records every non-AGREE verdict. AGREE is the goal state and is
-# deliberately not recorded, so the file shrinks as the engines converge.
-grep -v '^AGREE' "$WORK/results.tsv" > "$WORK/observed.txt" || true
-
-if [ "$UPDATE_BASELINE" = 1 ]; then
-    cp "$WORK/observed.txt" "$BASELINE"
-    echo "[engine-parity] baseline updated: $(wc -l < "$BASELINE") entries"
-    exit 0
-fi
-
 if [ ! -f "$BASELINE" ]; then
-    echo "[engine-parity] FAIL: no baseline at $BASELINE — run with --update-baseline" >&2
+    echo "[engine-parity] FAIL: restore missing reference $BASELINE from version control" >&2
     exit 1
 fi
 
-new=$(comm -13 "$BASELINE" "$WORK/observed.txt" || true)
-fixed=$(comm -23 "$BASELINE" "$WORK/observed.txt" || true)
-
-new_count=$(printf '%s\n' "$new" | grep -c . || true)
-fixed_count=$(printf '%s\n' "$fixed" | grep -c . || true)
-
-if [ "$fixed_count" -gt 0 ]; then
-    echo "[engine-parity] $fixed_count entries improved (now agreeing or newly running):"
-    printf '%s\n' "$fixed" | sed 's/^/  + /'
+scope=full
+if [[ -n "$ONLY" ]]; then scope=subset; fi
+if [[ "$UPDATE_BASELINE" = 1 ]]; then scope=retire; fi
+if [[ "$ABSOLUTE" = 1 ]]; then scope=absolute; fi
+# The historical controls retain their own raw verdicts. Check both sides
+# against independent expectations before permitting any retirement.
+if [[ -z "$ONLY" ]]; then
+    python3 -B scripts/ci/engine_parity_pairs.py "$LEAN" "$MADAROS" "$TIMEOUT" \
+        "$WORK/results.tsv" || exit 1
 fi
-
-if [ "$new_count" -gt 0 ]; then
-    echo "[engine-parity] FAIL: $new_count new engine divergences" >&2
-    printf '%s\n' "$new" | sed 's/^/  - /' >&2
-    exit 1
-fi
-
-echo "[engine-parity] PASS: no new engine divergences ($(wc -l < "$BASELINE") known)"
-exit 0
+python3 scripts/ci/engine_parity_compare.py "$scope" "$WORK/expected.txt" \
+    "$WORK/results.tsv" "$BASELINE"

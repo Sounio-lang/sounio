@@ -1,0 +1,61 @@
+// examples/fpga/adr047_kulisch_f64_u250.sio
+//
+// ADR-047 Pillar 1 FPGA Kernel: Verified @pipeline(ii = 1) @clock(mhz = 250)
+// @exact_rounded 72-limb radix-2^30 Kulisch Binary64 superaccumulator for Alveo U250.
+// Preserves full 2160-bit exact accumulation with carry-deferred 3-digit updates
+// (`RecMII = 1`, `ResMII = 1`) and a single round-to-nearest-even projection.
+
+use hardware::kulisch_f64::{
+    kulisch_f64_zero, kulisch_f64_add_bits, kulisch_f64_to_bits_rn
+}
+
+@pipeline(ii = 1)
+@clock(mhz = 250)
+@memory_ports(ports = 2)
+@exact_rounded
+pub fn krnl_kulisch_f64_sum(xs: [i64; 4096], n: i64, out: &![i64; 1]) with Mut, Panic, Div {
+    var acc = kulisch_f64_zero()
+    for i in 0..n {
+        kulisch_f64_add_bits(&!acc, xs[i as usize])
+    }
+    out[0] = kulisch_f64_to_bits_rn(&acc)
+}
+
+fn main() -> i64 with IO, Mut, Panic, Div {
+    var xs: [i64; 4096] = [0; 4096]
+    let min_i64: i64 = (0 - 9223372036854775807) - 1
+    // +2^1000 + 1.0 + 2^-53 + 2^-53 - 2^1000 == 1.0 + 2^-52 (0x3FF0000000000001 = 4607182418800017409)
+    let p_big: i64 = 9092767799640129536       // 0x7E70000000000000 (+2^1000)
+    let m_big: i64 = min_i64 | p_big           // 0xFE70000000000000 (-2^1000)
+    let one_pos: i64 = 4607182418800017408     // 0x3FF0000000000000 (+1.0)
+    let half_ulp: i64 = 4368491638549381120    // 0x3CA0000000000000 (+2^-53)
+    let exp_bits: i64 = 4607182418800017409    // 0x3FF0000000000001 (1.0 + 2^-52)
+    xs[0] = p_big
+    xs[1] = one_pos
+    xs[2] = half_ulp
+    xs[3] = half_ulp
+    xs[4] = m_big
+    var out: [i64; 1] = [0; 1]
+    krnl_kulisch_f64_sum(xs, 5, &!out)
+    if out[0] != exp_bits {
+        print("ADR047_KULISCH_F64_KERNEL_SIO_FAIL out=")
+        print_int(out[0])
+        print("\n")
+        return 1
+    }
+    // Extreme cancellation down to Binary64 subnormal 2^-1074 (bits = 1)
+    let p_huge: i64 = 9214364837600034816      // 0x7FE0000000000000 (+2^1023)
+    let m_huge: i64 = min_i64 | p_huge         // 0xFFE0000000000000 (-2^1023)
+    xs[0] = p_huge
+    xs[1] = 1
+    xs[2] = m_huge
+    krnl_kulisch_f64_sum(xs, 3, &!out)
+    if out[0] != 1 {
+        print("ADR047_KULISCH_F64_SUB_FAIL out=")
+        print_int(out[0])
+        print("\n")
+        return 1
+    }
+    print("ADR047_KULISCH_F64_KERNEL_SIO_PASS out=4607182418800017409 subnormal=1\n")
+    0
+}

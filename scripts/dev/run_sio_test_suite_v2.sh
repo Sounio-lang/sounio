@@ -28,6 +28,8 @@
 #   //@ requires: FEATURE     — feature dependency (gpu|llvm|madaros|lean_single|slow|vendor-material)
 #   //@ flaky                 — known flaky test
 #   //@ timeout: SECONDS      — override default timeout
+#   FILE.sio.madaros-stack-kib — Madaros worker stack in KiB (512 MiB to 1 GiB)
+#                               unless MADAROS_STACK_KB was set by the caller
 #
 # Unknown `expect-*` / `expected-*` header keys fail the test. They used to
 # be skipped silently, so `expect-stdout-contains` asserted nothing.
@@ -56,6 +58,7 @@
 #     Unset keeps the historical default-target behavior.
 #   SOUNIO_TEST_SOUC_BIN=<path>  override the compiler binary (a raw ELF is
 #     routed through scripts/ci/souc-native-wrapper.sh).
+#   SOUNIO_MADAROS_AVAILABLE=1  assert Madaros (unset for automatic selection).
 #   SOUNIO_STDLIB_PATH=<dir>     forwarded to the compiler.
 
 set -uo pipefail
@@ -100,7 +103,12 @@ fi
 if [[ -n "${SOUNIO_TEST_SOUC_BIN:-}" ]]; then
     if [[ -r "$SOUNIO_TEST_SOUC_BIN" ]] \
        && [[ "$(head -c 2 "$SOUNIO_TEST_SOUC_BIN" 2>/dev/null)" == "#!" ]]; then
-        export SOUNIO_SOUC_BIN="$SOUNIO_TEST_SOUC_BIN"
+        if [[ "$SOUNIO_TEST_SOUC_BIN" -ef "$ROOT_DIR/bin/souc" ]]; then
+            # The harness override wins. A raw override would receive verbs untranslated.
+            unset SOUNIO_SOUC_BIN
+        else
+            export SOUNIO_SOUC_BIN="$SOUNIO_TEST_SOUC_BIN"
+        fi
         SOUC_BIN="$SOUNIO_TEST_SOUC_BIN"
     else
         export SOUNIO_SOUC_BIN="$SOUNIO_TEST_SOUC_BIN"
@@ -135,16 +143,19 @@ _sounio_engine_md5() {
 # from one path. With no override, $SOUC_BIN is bin/souc, whose default engine
 # is Madaros whenever a Madaros ELF resolves -- the committed prebuilt
 # bin/madaros-linux-x86_64 included (bin/souc auto-materializes it from the
-# tracked .gz) -- and which falls back to lean_single only when none resolves.
+# tracked .gz). Missing Madaros is not an implicit switch to the seed.
 # The previous heuristic reported lean_single whenever artifacts/self-hosted/
 # madaros was absent, so a run the committed Madaros prebuilt produced was
 # bannered "engine=lean_single elf=bin/souc-lean-single-x86_64", md5 of a
 # compiler that ran nothing. Measured 2026-10-29 on main 439b42c5: prebuilt
 # materialized, no env set, no artifacts build -- the banner named lean_single
 # (md5 2640b5b1) while every test executed on Madaros v0.80.0.
-if [[ -n "${SOUNIO_TEST_SOUC_BIN:-}" ]]; then
+if [[ -n "${SOUNIO_TEST_SOUC_BIN:-}" && ! "$SOUC_BIN" -ef "$ROOT_DIR/bin/souc" ]]; then
     SOUNIO_ENGINE_KIND="explicit"
     SOUNIO_ENGINE_ELF="$SOUNIO_TEST_SOUC_BIN"
+elif [[ ! "$SOUC_BIN" -ef "$ROOT_DIR/bin/souc" ]]; then
+    SOUNIO_ENGINE_KIND="explicit"
+    SOUNIO_ENGINE_ELF="$SOUC_BIN"
 elif [[ -n "${SOUNIO_SOUC_BIN:-}" && -x "${SOUNIO_SOUC_BIN}" \
        && "$(head -c 2 "${SOUNIO_SOUC_BIN}" 2>/dev/null)" != '#!' ]]; then
     # bin/souc execs an explicit ELF override directly (raw lean_single CLI).
@@ -159,7 +170,7 @@ elif [[ "${SOUNIO_SOUC_ENGINE:-}" == "lean_single" \
     # lean_single staleness refusal below.
     SOUNIO_ENGINE_KIND="lean_single"
     SOUNIO_ENGINE_ELF="$ROOT_DIR/bin/souc-lean-single-x86_64"
-    [[ -x "$SOUNIO_ENGINE_ELF" ]] || SOUNIO_ENGINE_ELF="$ROOT_DIR/bin/souc-lean-single-x86_64"
+    [[ -x "$SOUNIO_ENGINE_ELF" ]] || SOUNIO_ENGINE_ELF="$ROOT_DIR/bin/souc-linux-x86_64"
 else
     # Mirror bin/souc's Madaros resolution order: MADAROS_RAW_BIN,
     # SOUNIO_MADAROS_BIN, host raw, the local artifacts build, then the
@@ -212,14 +223,8 @@ else
             break
         fi
     done
-    if [[ -n "$_engine_banner_madaros" ]]; then
-        SOUNIO_ENGINE_KIND="madaros"
-        SOUNIO_ENGINE_ELF="$_engine_banner_madaros"
-    else
-        SOUNIO_ENGINE_KIND="lean_single"
-        SOUNIO_ENGINE_ELF="$ROOT_DIR/bin/souc-lean-single-x86_64"
-        [[ -x "$SOUNIO_ENGINE_ELF" ]] || SOUNIO_ENGINE_ELF="$ROOT_DIR/bin/souc-lean-single-x86_64"
-    fi
+    SOUNIO_ENGINE_KIND="madaros"
+    SOUNIO_ENGINE_ELF="${_engine_banner_madaros:-$ROOT_DIR/bin/madaros-linux-x86_64}"
     unset _engine_banner_madaros _engine_banner_cand _engine_banner_mat_rc _engine_banner_override
 fi
 
@@ -405,38 +410,7 @@ KNOWN_FAILURE=0
 XPAS=0
 XPAS_LIST=""
 FLAKY=0
-VACUOUS_KNOWN=0
-VACUOUS_STALE=""
 ERRORS=""
-
-# Vacuous-expect-stdout/error-pattern baseline. The //@ expect-stdout: / //@
-# error-pattern: extraction below used to quote the whole `=~` pattern, which
-# makes bash treat it as a literal string instead of a regex, so the capture
-# group never captured and every such assertion matched vacuously (an empty
-# expected string always matches). Fixing the extraction (see the comment at
-# the expect_stdout/error_patterns parse loop) makes every test whose
-# annotation was actually wrong fail for real, for the first time -- these are
-# PRE-EXISTING wrong annotations, not regressions caused by the fix. Mirrors
-# scripts/ci/madaros_corpus_regression_gate.sh: compare the failure LIST
-# against a checked-in baseline (tests/vacuous_expect_baseline.txt) and
-# tolerate only entries already listed there, so the fix can land without
-# turning the required `full-test-suite` CI job red. Unlike
-# the per-engine failure manifest, this baseline is always active (not gated to
-# --format junit with no filter) so it also covers local/manual runs.
-#
-# Regenerate: SOUNIO_VACUOUS_BASELINE_REFRESH=1 bash scripts/run_sio_test_suite.sh
-VACUOUS_BASELINE_FILE="$ROOT_DIR/tests/vacuous_expect_baseline.txt"
-VACUOUS_REFRESH="${SOUNIO_VACUOUS_BASELINE_REFRESH:-0}"
-declare -A VACUOUS_BASELINE_MAP=()
-if [[ "$VACUOUS_REFRESH" != "1" && -f "$VACUOUS_BASELINE_FILE" ]]; then
-    while IFS= read -r line; do
-        line="${line%%#*}"
-        line="${line#"${line%%[![:space:]]*}"}"
-        line="${line%"${line##*[![:space:]]}"}"
-        [[ -z "$line" ]] && continue
-        VACUOUS_BASELINE_MAP["$line"]=1
-    done < "$VACUOUS_BASELINE_FILE"
-fi
 
 # JUnit XML output file
 JUNIT_FILE="${SOUNIO_TEST_JUNIT_FILE:-$ROOT_DIR/test-results.xml}"
@@ -528,7 +502,6 @@ _run_test_case() {
     local is_check_only=false
     local is_known_failure=false
     local is_flaky=false
-    local is_vacuous_baseline=false
     local timeout_val=30
     local skip_if=""
     local requires=""
@@ -646,17 +619,16 @@ _run_test_case() {
         esac
     done < "$file"
 
+    # The native wrapper reads SOUNIO_TEST_TARGET. The Madaros CLI takes argv.
+    local -a check_args=()
+    if [[ -n "$check_target" && "$suite_engine" == madaros &&
+          ( "$SOUC_BIN" -ef "$ROOT_DIR/bin/souc" || "$SOUC_BIN" -ef "$ROOT_DIR/bin/madaros" ) ]]; then
+        check_args=(--target "$check_target")
+    fi
+
     if [[ -n "${KNOWN_FAILURE_MAP[$rel_file]:-}" ]]; then
         is_known_failure=true
         known_reason="${known_reason:-hardened diagnostics blocker manifest}"
-    fi
-
-    # See the VACUOUS_BASELINE_MAP loading comment above. Membership is
-    # recorded regardless of exit code, same as is_known_failure -- whether it
-    # counts as a tolerated failure (vxfail) or a "now passes, shrink the
-    # baseline" notice (vxpas) is decided once exit_code is known below.
-    if [[ "$VACUOUS_REFRESH" != "1" && -n "${VACUOUS_BASELINE_MAP[$rel_file]:-}" ]]; then
-        is_vacuous_baseline=true
     fi
 
     # Check filter
@@ -708,34 +680,15 @@ _run_test_case() {
         case "$requires" in
             gpu) [[ -z "${SOUNIO_GPU_AVAILABLE:-}" ]] && { write_result skip "requires:gpu"; return; } ;;
             llvm) [[ -z "${SOUNIO_LLVM_AVAILABLE:-}" ]] && { write_result skip "requires:llvm"; return; } ;;
-            # `requires: madaros` — feature lives only in the modular Madaros compiler
-            # (check.sio), not in the lean_single bootstrap that builds the suite's
-            # stage2 binary. Skipped unless SOUNIO_MADAROS_AVAILABLE is set (a future
-            # Madaros-based test job sets it). Tracked: Madaros-official migration.
-            madaros) [[ -z "${SOUNIO_MADAROS_AVAILABLE:-}" ]] && { write_result skip "requires:madaros"; return; } ;;
-            # `requires: lean_single` — the mirror of the above: the feature lives
-            # only in the lean_single bootstrap, so the test must NOT run on the
-            # Madaros job. Refinement subtyping is the case that needed this:
-            # lean_single evaluates the predicate and emits E208/E209, while
-            # Madaros carries the diagnostic (E042, "value does not satisfy the
-            # refinement predicate") but never reaches it, because it relates a
-            # refinement type to its base in NEITHER direction -- measured
-            # 2026-09-03: `fn f(x: Positive) -> i32 { x }` is E008 and
-            # `let p: Positive = 0` is E001, a bare type mismatch where the
-            # predicate should have spoken. Without this arm such a test would
-            # fail on the Madaros job for a reason unrelated to what it asserts.
-            lean_single)
-                # Gated on what will ACTUALLY run, not on a declaration. The
-                # madaros arm above trusts SOUNIO_MADAROS_AVAILABLE, which is a
-                # statement of intent; a local checkout with a built Madaros and
-                # that variable unset runs Madaros anyway, and the test would
-                # then fail with "missing error: ..." as though the compiler were
-                # wrong instead of the test being inapplicable. Second clause is
-                # bin/souc's own rule, restated once: it picks Madaros when a
-                # local artifact exists and no explicit engine was handed in.
-                if [[ -n "${SOUNIO_MADAROS_AVAILABLE:-}" ]] \
-                   || { [[ -z "${SOUNIO_TEST_SOUC_BIN:-}" ]] && [[ -x "$ROOT_DIR/artifacts/self-hosted/madaros" ]]; }; then
-                    write_result skip "requires:lean_single"
+            madaros|lean_single)
+                # Opaque subcommand wrappers can run common tests, but cannot
+                # establish either coverage or inapplicability for a family.
+                if [[ "$suite_engine" == explicit ]]; then
+                    write_result fail "cannot identify compiler for requires:$requires"
+                    return
+                fi
+                if [[ "$suite_engine" != "$requires" ]]; then
+                    write_result skip "requires:$requires"
                     return
                 fi
                 ;;
@@ -784,6 +737,25 @@ _run_test_case() {
         esac
     fi
     
+    # Pinned NS originals must fail compilation in production. Verify their
+    # exact refusal and independently execute the positive partner. Neither
+    # failure nor success goes through the historical xfail classification.
+    if [[ "$suite_engine" == madaros && "$requires" == madaros ]] && $inline_known_failure &&
+            [[ "$file" -ef "$ROOT_DIR/tests/run-pass/$basename" && "$basename" == ns_*_trace.sio ]]; then
+        local ns_result ns_start=$SECONDS
+        if ns_result=$(python3 "$ROOT_DIR/scripts/ci/engine_parity_pairs.py" \
+                --suite-check "tests/run-pass/$basename" "$probe_bin" "$timeout_val" "$check_target" 2>&1); then
+            write_result pass "$ns_result" pass "$((SECONDS - ns_start))" ""
+        else
+            write_result fail "${ns_result: -600}" fail "$((SECONDS - ns_start))" ""
+        fi
+        if [[ -n "${SOUNIO_TEST_RESULTS_DIR:-}" ]]; then
+            printf '%s\n' "$ns_result" > "$SOUNIO_TEST_RESULTS_DIR/result_$idx.log"
+            cp "$output_file" "$SOUNIO_TEST_RESULTS_DIR/"
+        fi
+        return
+    fi
+
     # Skip tests with no annotation
     if ! $is_run_pass && ! $is_compile_fail && ! $is_check_only && ! $is_typecheck_fail; then
         write_result skip "no-annotation"
@@ -854,8 +826,27 @@ _run_test_case() {
         timeout_val="$configured_timeout"
     fi
 
+    # Keep resource-heavy fixtures byte-identical and isolate the setting
+    # to this worker. Never claim a reservation the OS refused to grant.
+    if [[ "$suite_engine" == madaros && -f "$file.madaros-stack-kib" ]]; then
+        local stack_kib
+        stack_kib=$(< "$file.madaros-stack-kib")
+        if [[ ! "$stack_kib" =~ ^[1-9][0-9]{5,6}$ ]] || (( stack_kib < 524288 || stack_kib > 1048576 )); then
+            write_result fail "invalid Madaros stack sidecar (expected 524288..1048576 KiB)"
+            return
+        fi
+        if [[ -z "${MADAROS_STACK_KB:-}" ]]; then
+            if ! ulimit -Ss "$stack_kib" 2>/dev/null; then
+                write_result fail "cannot reserve $stack_kib KiB of Madaros stack"
+                return
+            fi
+            local -x MADAROS_STACK_KB="$stack_kib"
+        fi
+    fi
+
     # Execute test
     local output=""
+    local stdout_file=""
     local exit_code=0
     local test_output=""
     local first_diag=""
@@ -865,7 +856,7 @@ _run_test_case() {
     
     if $is_run_pass || $is_check_only; then
         if $is_check_only; then
-            output=$(SOUNIO_TEST_TARGET="$check_target" timeout "$timeout_val" "$SOUC_BIN" check "$file" 2>&1) || exit_code=$?
+            output=$(SOUNIO_TEST_TARGET="$check_target" timeout "$timeout_val" "$SOUC_BIN" check "$file" "${check_args[@]}" 2>&1) || exit_code=$?
             raw_exit=$exit_code
             if [[ $exit_code -eq 124 ]]; then
                 test_output="check timed out after ${timeout_val}s"
@@ -885,7 +876,17 @@ _run_test_case() {
                 mapfile -t run_args < "${file}.args"
                 run_args=(-- "${run_args[@]}")
             fi
-            output=$(timeout "$timeout_val" "$SOUC_BIN" run "$file" "${run_args[@]}" 2>&1) || exit_code=$?
+            if (( ${#expect_stdout[@]} || ${#expect_stdout_contains[@]} )); then
+                # Keep the combined transcript for diagnostics and xfail, but
+                # only match program stdout. pipefail retains the run status.
+                stdout_file="$TEST_TMP/stdout_$idx"
+                output=$({
+                    SOUNIO_RUN_PROGRAM_STDOUT_ONLY=1 timeout "$timeout_val" "$SOUC_BIN" run "$file" "${run_args[@]}" |
+                        tee "$stdout_file"
+                } 2>&1) || exit_code=$?
+            else
+                output=$(timeout "$timeout_val" "$SOUC_BIN" run "$file" "${run_args[@]}" 2>&1) || exit_code=$?
+            fi
             raw_exit=$exit_code
             if [[ $exit_code -eq 124 ]]; then
                 test_output="run timed out after ${timeout_val}s"
@@ -924,8 +925,12 @@ _run_test_case() {
         # absent. The here-string form has no writer process to lose writes.
         # Guarded by scripts/ci/sigpipe_hygiene_gate.sh.
         if [[ $exit_code -eq 0 ]]; then
+            local stdout="$output"
+            if [[ -n "$stdout_file" ]]; then
+                stdout=$(<"$stdout_file")
+            fi
             for pattern in "${expect_stdout[@]}"; do
-                if ! grep -qF -- "$pattern" <<<"$output"; then
+                if ! grep -qF -- "$pattern" <<<"$stdout"; then
                     exit_code=1
                     test_output="missing stdout: $pattern"
                     break
@@ -933,7 +938,7 @@ _run_test_case() {
             done
             if [[ $exit_code -eq 0 ]]; then
                 for pattern in "${expect_stdout_contains[@]}"; do
-                    if ! grep -qF -- "$pattern" <<<"$output"; then
+                    if ! grep -qF -- "$pattern" <<<"$stdout"; then
                         exit_code=1
                         test_output="missing stdout contains: $pattern"
                         break
@@ -990,7 +995,7 @@ _run_test_case() {
         # `check` runs the boundary-preserving visibility/type pass, whereas
         # `compile` can "pass" on unrelated backend / missing-main failures
         # without ever exercising the guarantee (see audit 2026-07-24).
-        output=$(SOUNIO_TEST_TARGET="$check_target" timeout "$timeout_val" "$SOUC_BIN" check "$file" 2>&1) || exit_code=$?
+        output=$(SOUNIO_TEST_TARGET="$check_target" timeout "$timeout_val" "$SOUC_BIN" check "$file" "${check_args[@]}" 2>&1) || exit_code=$?
         raw_exit=$exit_code
         if [[ $exit_code -eq 124 ]]; then
             test_output="check timed out after ${timeout_val}s"
@@ -1073,9 +1078,6 @@ _run_test_case() {
         if $is_known_failure; then
             status="xpas"
             category="known-failure"
-        elif $is_vacuous_baseline; then
-            status="vxpas"
-            category="vacuous-baseline"
         elif $is_flaky; then
             status="pass"
             category="flaky"
@@ -1087,9 +1089,6 @@ _run_test_case() {
         if $is_known_failure; then
             status="xfail"
             category="known-failure"
-        elif $is_vacuous_baseline; then
-            status="vxfail"
-            category="vacuous-baseline"
         elif $is_flaky; then
             status="fail"
             category="flaky"
@@ -1165,7 +1164,7 @@ else
     # nothing rather than fail (same contract as the globs above). Tests here
     # are gated by their own annotations like every other fixture -- a
     # `//@ requires: madaros` header is enforced by run_test, so these run
-    # only on the Madaros job (SOUNIO_MADAROS_AVAILABLE=1) and skip elsewhere.
+    # only on Madaros and skip elsewhere.
     for f in "$ROOT_DIR"/tests/self-hosted/*.sio; do
         [[ -f "$f" ]] && TEST_FILES+=("$f")
     done
@@ -1199,23 +1198,49 @@ if [[ "$LIST_TESTS" == "1" ]]; then
     exit 0
 fi
 
-# The dispatcher knows the family for its default routes. An explicit ELF may
-# be either family under any filename, so identify its own CLI banner once.
-# A custom subcommand wrapper can report its raw mode via the info command.
+# Resolve once for requirements, diagnostics, manifests and stack sidecars.
+# Listing above is an inventory operation and must never execute the compiler.
 suite_engine="$SOUNIO_ENGINE_KIND"
-if [[ "$suite_engine" == explicit ]]; then
-    if [[ "$(head -c 2 "$SOUNIO_ENGINE_ELF" 2>/dev/null)" == '#!' ]]; then
-        diagnostic_info=$(timeout 5 "$SOUNIO_ENGINE_ELF" info 2>&1) || :
-        if grep -Eq '^raw_mode:[[:space:]]+modular$' <<<"$diagnostic_info"; then suite_engine=madaros
-        elif grep -Eq '^raw_mode:[[:space:]]+legacy$' <<<"$diagnostic_info"; then suite_engine=lean_single
+probe_bin="$SOUNIO_ENGINE_ELF"
+if [[ "$(head -c 2 "$probe_bin" 2>/dev/null)" == '#!' ]]; then
+    if diagnostic_info=$(timeout 5 "$probe_bin" info 2>&1); then
+        # Prefer the underlying ELF: native wrapper modes can be guessed
+        # from filenames or overridden by the environment.
+        reported_elf=$(sed -n 's/^raw_elf:[[:blank:]]*//p' <<<"$diagnostic_info")
+        raw_modes=$(awk '/^raw_mode:/ {print $0}' <<<"$diagnostic_info")
+        if [[ -n "$reported_elf" ]]; then probe_bin="$reported_elf"
+        elif [[ "$raw_modes" =~ ^raw_mode:[[:blank:]]+modular$ ]]; then suite_engine=madaros
+        elif [[ "$raw_modes" =~ ^raw_mode:[[:blank:]]+legacy$ ]]; then suite_engine=lean_single
         fi
-    else
-        diagnostic_info=$(timeout 5 "$SOUNIO_ENGINE_ELF" 2>&1) || :
-        case "$diagnostic_info" in
-            "Madaros v"*) suite_engine=madaros ;;
-            "Usage: mini_native "*) suite_engine=lean_single ;;
-        esac
     fi
+fi
+if [[ "$probe_bin" != "$SOUNIO_ENGINE_ELF" || "$(head -c 2 "$probe_bin" 2>/dev/null)" != '#!' ]]; then
+    # Both raw CLIs normally exit 1 without arguments. Check even dispatcher
+    # candidates: a file named madaros need not be a modular compiler.
+    probe_rc=0
+    diagnostic_info=$(timeout 5 "$probe_bin" 2>&1) || probe_rc=$?
+    case "$probe_rc:$diagnostic_info" in
+        [01]:"Madaros v"*) suite_engine=madaros; raw_mode=modular ;;
+        [01]:"Usage: mini_native "*) suite_engine=lean_single; raw_mode=legacy ;;
+        *) echo "harness: cannot identify compiler: $probe_bin (rc=$probe_rc)" >&2; exit 2 ;;
+    esac
+    if [[ "$SOUNIO_ENGINE_KIND" != explicit && "$SOUNIO_ENGINE_KIND" != "$suite_engine" ]]; then
+        echo "harness: $SOUNIO_ENGINE_KIND route resolved to $suite_engine: $SOUNIO_ENGINE_ELF" >&2
+        exit 2
+    fi
+    if [[ "$SOUC_BIN" -ef "$ROOT_DIR/scripts/ci/souc-native-wrapper.sh" ]]; then
+        if [[ "${SOUNIO_SOUC_RAW_MODE:-$raw_mode}" != "$raw_mode" ]]; then
+            echo "harness: SOUNIO_SOUC_RAW_MODE=$SOUNIO_SOUC_RAW_MODE conflicts with $suite_engine" >&2
+            exit 2
+        fi
+        # Do not let the native wrapper guess again from the ELF basename.
+        export SOUNIO_SOUC_RAW_MODE="$raw_mode"
+    fi
+fi
+if [[ -n "${SOUNIO_MADAROS_AVAILABLE:-}" ]] &&
+   [[ "$SOUNIO_MADAROS_AVAILABLE" != 1 || "$suite_engine" != madaros ]]; then
+    echo "harness: SOUNIO_MADAROS_AVAILABLE=$SOUNIO_MADAROS_AVAILABLE requires 1 and a verified Madaros compiler (got $suite_engine)" >&2
+    exit 2
 fi
 
 # Repo-level blocker manifest. This lets CI stay strict about new failures while
@@ -1273,12 +1298,30 @@ echo ""
 # write (OOM under the job cap is the realistic producer) otherwise vanishes
 # from the totals, and a dropped failing test is a silent green.
 EXPECTED_RESULTS=0
+declare -A fixture_groups=()
 for f in "${TEST_FILES[@]}"; do
     basename="$(basename "$f")"
     if test_matches_filter "$basename"; then
         ((EXPECTED_RESULTS++))
+        if [[ "$suite_engine" == madaros ]]; then
+            case "${f#"$ROOT_DIR"/}" in
+                tests/run-pass/kl14[bcd]_*.sio|tests/run-pass/dynlink_*.sio|tests/run-pass/sysv_alignment_thunk_witness.sio)
+                    fixture_groups[dynlink]=1 ;;
+                tests/stdlib/massive/test_platform.sio|tests/stdlib/massive/test_time.sio|tests/stdlib/profile/test_profiler_e2e.sio|tests/stdlib/sync/test_atomic_e2e.sio|tests/stdlib/sync/test_mutex_e2e.sio)
+                    fixture_groups[platform]=1 ;;
+            esac
+        fi
     fi
 done
+
+# Build once, before launching any workers. Never skip a test on build failure.
+if (( ${#fixture_groups[@]} )); then
+    fixture_dir="${SOUNIO_TEST_FIXTURE_DIR:-$TEST_TMP/native-libs}"
+    if [[ -z "${SOUNIO_TEST_FIXTURE_DIR:-}" ]]; then
+        bash "$ROOT_DIR/scripts/dev/build_suite_fixtures.sh" "$fixture_dir" "${!fixture_groups[@]}" || exit 1
+    fi
+    export LD_LIBRARY_PATH="$fixture_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
 
 # Run tests in parallel with job limit
 job_count=0
@@ -1332,10 +1375,6 @@ for path in sorted(Path(sys.argv[1]).glob("result_*.json")):
         ET.SubElement(case, "failure", message="stale known-failure: test now passes on this engine")
     elif status == "xfail":
         ET.SubElement(case, "skipped", message="Known failure")
-    elif status == "vxfail":
-        ET.SubElement(case, "skipped", message="Vacuous-annotation baseline: " + message)
-    elif status == "vxpas":
-        ET.SubElement(case, "system-out").text = "Vacuous-annotation baseline entry now passes; remove it"
     elif status == "skip":
         ET.SubElement(case, "skipped")
 if report_xml:
@@ -1369,31 +1408,11 @@ while IFS= read -r -d '' f && IFS= read -r -d '' status && IFS= read -r -d '' na
             # A known-failure that passes is a stale claim, not a green test.
             # Counted separately and always announced: swallowing it as PASS
             # is how 240 imported/native 139 tags sat green until a census
-            # (docs/audit/KNOWN_FAILURE_XPAS_SIGNAL_2026-08-18.md). Same
-            # lesson as vxpas below.
+            # (docs/audit/KNOWN_FAILURE_XPAS_SIGNAL_2026-08-18.md).
             ((XPAS++))
             XPAS_LIST="${XPAS_LIST}    $name
 "
             echo "  XPAS  $name (known failure now passes)"
-            ;;
-        vxfail)
-            # Tolerated because it is listed in tests/vacuous_expect_baseline.txt.
-            # Counted and reported, never silently dropped: a tolerated failure
-            # that does not appear in the summary is indistinguishable from a
-            # test that never ran.
-            ((VACUOUS_KNOWN++))
-            if [[ "$VERBOSE" == "1" ]]; then
-                echo "  VXFAIL  $name (vacuous-annotation baseline)"
-            fi
-            ;;
-        vxpas)
-            # Listed in the baseline but now passing. Always announced, not only
-            # under --verbose: the baseline must shrink as annotations are fixed,
-            # and a stale entry silently absorbing a pass is how a baseline rots
-            # into a permanent mute.
-            ((PASS++))
-            VACUOUS_STALE="${VACUOUS_STALE}    $name
-"
             ;;
         skip)
             ((SKIP++))
@@ -1405,8 +1424,7 @@ while IFS= read -r -d '' f && IFS= read -r -d '' status && IFS= read -r -d '' na
             # A result file whose status cannot be parsed -- truncated or
             # malformed JSON, the realistic producer being a worker killed
             # mid-write. Dropping it made the totals undercount: a failing
-            # test that vanishes is a silent green (the same reasoning as the
-            # vxfail comment above, applied to the parse-failure path).
+            # test that vanishes is a silent green.
             # Count it and fail below instead of silently omitting it.
             ((UNPARSED++))
             echo "  UNPARSED  $f (status=[$status])" >&2
@@ -1421,10 +1439,9 @@ echo "  Pass: $PASS"
 echo "  Fail: $FAIL"
 [[ $KNOWN_FAILURE -gt 0 ]] && echo "  Known failures: $KNOWN_FAILURE"
 [[ $XPAS -gt 0 ]] && echo "  Unexpected passes (stale known-failure): $XPAS"
-[[ $VACUOUS_KNOWN -gt 0 ]] && echo "  Vacuous-annotation baseline (tolerated): $VACUOUS_KNOWN"
 [[ $FLAKY -gt 0 ]] && echo "  Flaky: $FLAKY"
 echo "  Skip: $SKIP"
-echo "  Total: $((PASS + FAIL + SKIP + KNOWN_FAILURE + VACUOUS_KNOWN + XPAS))"
+echo "  Total: $((PASS + FAIL + SKIP + KNOWN_FAILURE + XPAS))"
 [[ $UNPARSED -gt 0 ]] && echo "  Unparsed: $UNPARSED"
 
 # Completeness: the counts above must describe every filtered test exactly
@@ -1462,16 +1479,6 @@ if [[ -n "$XPAS_LIST" ]]; then
     echo "  Madaros decides a Madaros-named tag; lean_single decides whether"
     echo "  the file needs requires: madaros. Zeros on one engine do not"
     echo "  license dropping a tag about the other."
-fi
-
-if [[ -n "$VACUOUS_STALE" ]]; then
-    echo ""
-    echo "=== Vacuous-annotation baseline entries that passed in THIS run ==="
-    printf '%s' "$VACUOUS_STALE"
-    echo "  The baseline is calibrated against the CI engine (souc-stage2 /"
-    echo "  lean_single, via SOUNIO_TEST_SOUC_BIN). Under a different engine most"
-    echo "  entries pass, so this list is only a removal instruction when the run"
-    echo "  used the CI engine. Confirm there before deleting an entry."
 fi
 
 if [[ "$FORMAT" == "junit" ]]; then

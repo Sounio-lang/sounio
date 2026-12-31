@@ -8,6 +8,7 @@
 use parser::ast::{BinaryOp, CompareOp, Expr, ExprKind, Name, StudyHypothesis, StudyOutcome, TypeParamDefList, UnaryOp, Visibility, ast_name_hash, ast_type_reaches, empty_name, empty_path, empty_study_hypothesis, empty_study_outcome, name_eq, visibility_private, visibility_pub}
 use lexer::span::{Span}
 use check::types::*
+use check::borrow::{BorrowObservation}
 
 // ============================================================
 // Field info (for struct fields)
@@ -320,6 +321,8 @@ fn variant_info_list_append(list: VariantInfoList, node: VariantInfoList) -> Var
 // ============================================================
 
 pub struct EnumInfo {
+    // Upper bound over owned fields of all variants, after collection.
+    pub owned_mode: i64,
     pub name: Name,
     pub variants: Option<Box<VariantInfoList>>,
     pub variant_count: i64,
@@ -335,6 +338,7 @@ pub struct EnumInfo {
 
 fn empty_enum_info() -> EnumInfo {
     EnumInfo {
+        owned_mode: 0,
         name: Name { buf: [0; 384], len: 0 },
         variants: None,
         variant_count: 0,
@@ -1365,6 +1369,9 @@ pub struct FnSig {
     pub is_method: bool,
     pub self_type_name: Name,
     pub self_type_entry: TypeEntry,   // Semantic receiver type (replaces string heuristic)
+    pub receiver_mode: i64,   // absent 0, owned 1, shared 2, exclusive 3
+    pub forwards_once: bool,
+    pub observed_owners: Option<Box<BorrowObservation>>,
     pub effects: [i64; 8],        // Effect IDs (encoded as integers for now)
     pub effect_count: i64,
     pub is_kernel: bool,
@@ -1374,6 +1381,7 @@ pub struct FnSig {
     // compiles to an empty stub and every call reads whatever is in rax (0).
     // Carried here so check_call_expr can refuse the call instead.
     pub is_extern: bool,
+    pub ffi_binding: i64,  // 0 = no explicit library binding
     // The declared type parameters of the function with their trait bounds
     // (None when not generic, or for a synthesized signature). A call that
     // instantiates them is refused (E315) when a type argument has no impl
@@ -1400,11 +1408,14 @@ fn empty_fn_sig() -> FnSig {
         is_method: false,
         self_type_name: Name { buf: [0; 384], len: 0 },
         self_type_entry: ty_unit(),
+        receiver_mode: 0,
+        forwards_once: false,
+        observed_owners: None,
         effects: [0; 8],
         effect_count: 0,
         is_kernel: false,
         is_epistemic_kernel: false,
-        is_extern: false, type_params: None,
+        is_extern: false, ffi_binding: 0, type_params: None,
         is_linear_closure: false,
         linear_capture_count: 0,
         epistemic_epsilon: 0.0 - 1.0,
@@ -3839,6 +3850,7 @@ pub struct EffectOpInfo {
     pub effect_id: i64,
     pub param_count: i64,
     pub ret_ty: TypeEntry,
+    pub resumes_mode: i64,
 }
 
 fn empty_effect_op_info() -> EffectOpInfo {
@@ -3847,6 +3859,7 @@ fn empty_effect_op_info() -> EffectOpInfo {
         effect_id: -1,
         param_count: 0,
         ret_ty: empty_type_entry(),
+        resumes_mode: 0,
     }
 }
 
@@ -3894,6 +3907,7 @@ pub struct FxFrameTable {
     pub perf_owner: [i64; 64],
     pub perf_count: i64,
     pub frame_eff: [i64; 8],
+    pub frame_exact_once_bits: [i64; 32],
     pub depth: i64,
     pub in_clause: i64,
     pub clause_op_ret: TypeEntry,
@@ -3903,6 +3917,11 @@ pub struct FxFrameTable {
 pub fn fx_frame_table_alloc() -> *mut FxFrameTable with Alloc {
     let raw = heap_alloc(8192) as *mut FxFrameTable
     (*raw).perf_count = 0
+    var bi: i64 = 0
+    while bi < 32 {
+        (*raw).frame_exact_once_bits[bi as usize] = 0
+        bi = bi + 1
+    }
     (*raw).depth = 0
     (*raw).in_clause = 0
     (*raw).clause_op_ret = empty_type_entry()

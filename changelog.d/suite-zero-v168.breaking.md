@@ -1,0 +1,1 @@
+The refreshed `lean_single` compiler rejects malformed `Model<I, O>` aliases and non-model family members (E063), calls to study functions without the required `Hypothesis` effect (E035), and explicit type argument lists of the wrong length. Supply both model parameters, keep each family member a model, declare the required effect and match the generic parameter count.

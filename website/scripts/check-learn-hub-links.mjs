@@ -165,6 +165,11 @@ for (const locale of LOCALES) {
     const needle = `<a href="${href}">`;
     if (!grid.includes(needle)) errors.push(`${locale}: learn-grid missing ${needle}`);
   }
+  const tutorialsHref = locale === 'en' ? '/tutorials/' : `/${locale}/tutorials/`;
+  const tutorialsNeedle = `<a href="${tutorialsHref}">`;
+  if (!html.includes(tutorialsNeedle)) {
+    errors.push(`${locale}: learn hub missing ${tutorialsNeedle}`);
+  }
 }
 
 const english = errors.some((error) => error.startsWith('en:'))

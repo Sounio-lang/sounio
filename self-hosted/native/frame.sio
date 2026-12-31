@@ -295,10 +295,14 @@ pub fn nc_v2_label_capacity() -> i64 { 65536 }
 // bytes. Four i64 arrays: 64 MiB to 80 MiB of BSS, FileSiz 0, not on the
 // stack and not in the ELF image, so the load-base window below
 // BSS_BASE_LINUX is unchanged. Overflow stays fail-closed (rc=20).
-pub var NC_FLAT_RELOC_OFFSETS: [i64; 2621440] = [0; 2621440]
-pub var NC_FLAT_RELOC_KIND_CODES: [i64; 2621440] = [0; 2621440]
-pub var NC_FLAT_RELOC_IS_FUNCTIONS: [i64; 2621440] = [0; 2621440]
-pub var NC_FLAT_RELOC_TARGET_INDICES: [i64; 2621440] = [0; 2621440]
+// Slurm 59519 needed 2,627,224 relocations for 14,909 functions at
+// 5f90580ff4. Reserve 3,145,728 slots (96 MiB across four BSS arrays).
+// The seed requires literal dimensions and the flat cache uses contiguous
+// storage. Preserve the overflow sentinel and rc=20 at the new boundary.
+pub var NC_FLAT_RELOC_OFFSETS: [i64; 3145728] = [0; 3145728]
+pub var NC_FLAT_RELOC_KIND_CODES: [i64; 3145728] = [0; 3145728]
+pub var NC_FLAT_RELOC_IS_FUNCTIONS: [i64; 3145728] = [0; 3145728]
+pub var NC_FLAT_RELOC_TARGET_INDICES: [i64; 3145728] = [0; 3145728]
 
 // Single source of truth for the NC_FLAT_RELOC_* bound. The four DECLARATIONS
 // above must stay literals (Sounio array sizes are not expressions); every bound
@@ -307,7 +311,7 @@ pub var NC_FLAT_RELOC_TARGET_INDICES: [i64; 2621440] = [0; 2621440]
 // NativeCompiler.reloc_overflow and compile_native_v2_preview_to_file returns
 // rc=20 (distinct from the code-buffer rc=19). Pinned by
 // scripts/ci/native_capacity_tiers_gate.sh.
-pub fn nc_flat_reloc_capacity() -> i64 { 2621440 }
+pub fn nc_flat_reloc_capacity() -> i64 { 3145728 }
 
 // A relocation whose kind_code apply_relocations_into does not know (anything
 // but 1 call, 2 rodata, 3 data, 4 fn-address) used to fall through the kind
@@ -371,6 +375,10 @@ pub fn nc_flat_data_capacity() -> i64 { 262144 }
 // ============================================================================
 // Function index -> code offset. BSS, not a field of NativeCompiler.
 // compiler_new fills every slot with -1 (unset). 0 would be a real offset.
+// Internal calls use NC_FN_OFFSETS. C exports point at separate SysV entries.
+pub var NC_HOST_ENTRY: [i64; 65] = [0; 65]
+pub var NC_HOST_INDEX: [i64; 65] = [0; 65]
+pub var NC_HOST_COUNT: i64 = 0
 pub var NC_FN_OFFSETS: [i64; 16384] = [0; 16384]
 
 
@@ -554,6 +562,7 @@ pub struct NativeCompiler {
     pub prof_sprof_name_offset: i64,       // .rodata offset for "profile.sprof" filename
 
     // RuntimeContext metadata (.data slot + counter base)
+    pub hosted_output: bool,
     pub runtime_context_slot_offset: i64,
     pub prof_counter_data_base: i64,
     pub descriptor_data_offset: i64,
@@ -800,6 +809,7 @@ pub fn compiler_new() -> NativeCompiler with Mut {
     out.prof_counter_count = 0
     out.prof_dump_fn_index = -1
     out.prof_sprof_name_offset = 0
+    out.hosted_output = false
     out.runtime_context_slot_offset = 0
     out.prof_counter_data_base = runtime_context_global_slot_size()
     out.descriptor_data_offset = -1
@@ -877,6 +887,10 @@ pub fn compiler_new() -> NativeCompiler with Mut {
 // derives the routes from the callers of apply_relocations_into and fails if
 // any of them reaches a write without passing through here.
 pub fn native_reloc_refuse_if_invalid(nc: &NativeCompiler) -> i32 with IO {
+    if (*nc).extern_relocs.overflow {
+        print("Error: native external relocation table overflow -- refusing to emit an ELF with unpatched calls\n")
+        return 30
+    }
     if NC_RELOC_UNKNOWN_KIND_COUNT > 0 {
         print("Error: native relocation of unknown kind ")
         print_int(NC_RELOC_UNKNOWN_KIND_FIRST)

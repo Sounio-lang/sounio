@@ -29,7 +29,8 @@
 #                            Set 0 for unlimited. See MADAROS_HARDENING_PLAN_2026-08-12.md.
 #                            If the hard limit forbids it, compile commands refuse
 #                            with rc 75 (#2813); a smaller value is the opt-in to try.
-#   MADAROS_VMEM_LIMIT_KB  — virtual-memory guard (default 32 GiB)
+#   MADAROS_VMEM_LIMIT_KB  — virtual-memory guard (Linux 64 GiB, otherwise 32 GiB)
+#   MADAROS_CHECK_TIMEOUT_SECONDS — raw check deadline, 1..900 (default 120)
 #   MADAROS_NATIVE_COMPILE_TIMEOUT_SECONDS — native compile deadline, 1..600
 #                            seconds (default 300); does not change GPU/check deadlines.
 #
@@ -151,7 +152,6 @@ if [[ "${SOUNIO_REQUIRE_COMMITTED_MADAROS:-0}" == "1" ]]; then
   fi
 fi
 
-MADAROS_VMEM_LIMIT_KB="${MADAROS_VMEM_LIMIT_KB:-33554432}"
 SCIENCE_BOUNDARY_TOOL="$ROOT_DIR/tools/science_boundary/attestor.mjs"
 SCIENCE_PACKAGE_RELEASE_TOOL="$ROOT_DIR/tools/science_boundary/package_release.py"
 SCIENCE_BOUNDARY_MODE="auto"
@@ -183,6 +183,21 @@ export MADAROS_STACK_KB
 # address-space limit on Linux when invoked directly (bin/madaros and the
 # suite wrapper already reserve it via ulimit; the ELF covers the gap).
 export SOUNIO_HOST_OS="$(uname -s)"
+# Linux Gen2 uses 2^28 handles. The runtime can reserve 48 GiB before
+# touching any pages. With a 32 GiB cap its halving loop can skip past the
+# minimum mapping and exit 184 before parsing argv. Keep room for the ELF too.
+if [[ "$SOUNIO_HOST_OS" == Linux ]]; then
+  MADAROS_VMEM_LIMIT_KB="${MADAROS_VMEM_LIMIT_KB:-67108864}"
+  # Asking for more than the inherited hard limit leaves a potentially
+  # much smaller soft limit in place. Use the available headroom instead.
+  _hard_vmem=$(ulimit -H -v)
+  if [[ $_hard_vmem =~ ^[0-9]+$ && $MADAROS_VMEM_LIMIT_KB =~ ^[0-9]+$ ]] &&
+     (( 10#$MADAROS_VMEM_LIMIT_KB > 10#$_hard_vmem )); then
+    MADAROS_VMEM_LIMIT_KB=$_hard_vmem
+  fi
+else
+  MADAROS_VMEM_LIMIT_KB="${MADAROS_VMEM_LIMIT_KB:-33554432}"
+fi
 if [[ "$(uname -s)" == Darwin ]]; then
   export SOUNIO_METAL_RUNTIME="${SOUNIO_METAL_RUNTIME:-$ROOT_DIR/artifacts/self-hosted/libsounio_metal.dylib}"
 fi
@@ -567,23 +582,22 @@ _run_raw_check() {
   local src="$1"
   shift
   _check_source_arg "$src"
+  local check_timeout="${MADAROS_CHECK_TIMEOUT_SECONDS-120}"
+  if [[ ! "$check_timeout" =~ ^[1-9][0-9]{0,2}$ ]] || (( check_timeout > 900 )); then
+    echo "error: madaros check: MADAROS_CHECK_TIMEOUT_SECONDS must be an integer from 1 to 900" >&2
+    return 2
+  fi
+  local tmp_empty="" rc=0
   if [[ ! -s "$src" ]]; then
-    local tmp_empty
     tmp_empty="$(mktemp "${TMPDIR:-/tmp}/madaros-empty-check.sio.XXXXXX")"
     printf '\n' > "$tmp_empty"
-    "$RAW_MADAROS" --check "$tmp_empty" "$@"
-    local rc=$?
-    rm -f "$tmp_empty"
-    return "$rc"
+    src="$tmp_empty"
   fi
-  # Guard: bounded vmem + 120 s timeout. Current Madaros pre-maps a large arena;
-  # older 8/16 GB caps trip the arena guard before larger checks can run.
-  # Lane A1: surface the raw status instead of relying on set -e alone.
-  local rc=0
-  set +e
-  ( ulimit -v "$MADAROS_VMEM_LIMIT_KB" 2>/dev/null || true; exec timeout 120 "$RAW_MADAROS" --check "$src" "$@" )
-  rc=$?
-  set -e
+  # Bound both paths and preserve the status of timeout or the compiler.
+  ( ulimit -v "$MADAROS_VMEM_LIMIT_KB" 2>/dev/null || true
+    exec timeout "$check_timeout" "$RAW_MADAROS" --check "$src" "$@"
+  ) || rc=$?
+  if [[ -n "$tmp_empty" ]]; then rm -f "$tmp_empty"; fi
   return "$rc"
 }
 
@@ -594,6 +608,7 @@ _parse_build_options() {
   BUILD_GPU_TARGET="cuda-sm80"
   BUILD_GPU_BINARY_FORMAT=""
   BUILD_GPU_LAUNCH_REPORT=0
+  BUILD_EMIT_LEAN_CERT=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
       -t|--target)
@@ -639,6 +654,14 @@ _parse_build_options() {
       --gpu-launch-report)
         BUILD_GPU_LAUNCH_REPORT=1
         shift
+        ;;
+      --emit-lean-cert)
+        if [[ $# -lt 2 ]]; then
+          echo "error: madaros build: --emit-lean-cert requires a path" >&2
+          return 2
+        fi
+        BUILD_EMIT_LEAN_CERT="$2"
+        shift 2
         ;;
       --gpu-precision)
         if [[ $# -lt 2 ]]; then
@@ -714,7 +737,10 @@ _compile_source_to_artifact() {
   if [[ "$BUILD_GPU_LAUNCH_REPORT" == "1" ]]; then
     native_extra+=(--gpu-launch-report)
   fi
-  if [[ "$BUILD_GPU_LAUNCH_REPORT" == "1" ]] || grep -qE '(^|[[:space:]])kernel[[:space:]]+fn[[:space:]]' "$src" 2>/dev/null; then
+  if [[ -n "$BUILD_EMIT_LEAN_CERT" ]]; then
+    native_extra+=(--emit-lean-cert "$BUILD_EMIT_LEAN_CERT")
+  fi
+  if [[ "$BUILD_GPU_LAUNCH_REPORT" == "1" ]] || grep -qE '(^|[[:space:]])((kernel([[:space:]]+reversible)?|reversible[[:space:]]+kernel)[[:space:]]+fn[[:space:]])' "$src" 2>/dev/null; then
     # Launch preparation lowers kernels to HLIR, and HlirModule is returned by
     # value (functions[1024] and friends, ~12MB of frame). Measured: 8MB and
     # 1GB segfault on complex modules, 4GB holds. The vmem limit is 32GB, so it fits.
@@ -733,6 +759,9 @@ _compile_source_to_artifact() {
     if [[ -s "$out" ]]; then
       echo "error: madaros build: discarding partial ELF at $out" >&2
       rm -f "$out"
+    fi
+    if [[ -n "$BUILD_EMIT_LEAN_CERT" && -e "$BUILD_EMIT_LEAN_CERT" ]]; then
+      rm -f "$BUILD_EMIT_LEAN_CERT"
     fi
     return "$rc"
   fi
@@ -841,7 +870,11 @@ _run_source() {
   local tmp_dir out
   tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/madaros-run.XXXXXX")"
   out="$tmp_dir/main.elf"
-  _build_source "$src" -o "$out"
+  if [[ "${SOUNIO_RUN_PROGRAM_STDOUT_ONLY:-0}" == 1 ]]; then
+    _build_source "$src" -o "$out" >&2
+  else
+    _build_source "$src" -o "$out"
+  fi
   if [[ "$(uname -s)" == Darwin ]] && file "$out" | grep -q 'Mach-O'; then
     codesign -s - -f "$out"
   fi

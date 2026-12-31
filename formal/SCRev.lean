@@ -2,16 +2,16 @@
   SCRev.lean — ADR-037 Station R4: Mechanized Lean 4 Proof Suite for SC_rev
 
   Covers the core theorems of ADR-037 (Reversible & Counterfactual Calculus):
-    1. `affine_disjoint_sound` (E352 Ruling 2): Constant + closed-form integer
+    1. `affine_disjoint_sound` (E356 Ruling 2): Constant + closed-form integer
        affine index disjointness via Bezout / GCD divisibility.
     2. `sc_rev_involution`, `sc_rev_bijection`, `qlift_rn_determinism` (Theorems 1 & 4):
        Syntactic adjoint involution `I(I(S)) = S`, big-step store bijection
-       under E351..E354 well-formedness (including `ifEnsure` postconditions,
+       under E355..E358 well-formedness (including `ifEnsure` postconditions,
        Ruling 1 auto-ensure, and bounded `forRange` loop reversal), and
        disjoint-footprint lifting invariance for arbitrary pure deterministic RHS.
     3. `temporal_seal_monotone`, `rollback_refused_when_sealed`, and
        `counterfactual_store_preservation` (Theorems 2 & 5): BiologicalStore
-       irrevocability monotonicity, E355 refusal of live rollback once sealed,
+       irrevocability monotonicity, E359 refusal of live rollback once sealed,
        and Pearl Rung-3 4-phase in-place counterfactual restoration (retiring
        the 2026-07-25 `revivable.sio` snapshot-cheat ledger debt).
     4. `zd_clinical_noninterference` (Theorem 3): Protected clinical readout
@@ -37,7 +37,7 @@ set_option linter.unnecessarySimpa false
 
 namespace Sounio.SCRev
 
-/-! ## 1. Ruling 2: Integer Affine Footprint Disjointness (E352) -/
+/-! ## 1. Ruling 2: Integer Affine Footprint Disjointness (E356) -/
 
 /-- Decidable O(1) affine footprint disjointness checker (ADR-037 §10 Ruling 2):
     two affine accesses `a * i + b` and `c * i + d` over the same loop index
@@ -54,7 +54,7 @@ private theorem int_gcd_dvd_right (a c : Int) : (Int.gcd a c : Int) ∣ c := by
   have h : Int.gcd a c ∣ c.natAbs := Nat.gcd_dvd_right a.natAbs c.natAbs
   exact Int.ofNat_dvd_left.mpr h
 
-/-- **E352 Ruling 2 Soundness (`affine_disjoint_sound`):**
+/-- **E356 Ruling 2 Soundness (`affine_disjoint_sound`):**
     If `(a = c ∧ b ≠ d)` or `¬((Int.gcd a c : Int) ∣ (d - b))`, then for every
     integer index `i`, `a * i + b ≠ c * i + d`. -/
 theorem affine_disjoint_sound (a b c d : Int)
@@ -136,7 +136,7 @@ def Place.eval (ρ : Env) : Place → Int
   | .slot idx => idx
   | .affine var a b => a * ρ var + b
 
-/-- Static disjointness predicate on places (`E352` Ruling 2). -/
+/-- Static disjointness predicate on places (`E356` Ruling 2). -/
 def PlaceDisjoint : Place → Place → Bool
   | .slot i, .slot j => i != j
   | .affine v1 a b, .affine v2 c d => v1 == v2 && affineDisjoint a b c d
@@ -361,8 +361,8 @@ mutual
         else evalForDesc ρ v lo n body σ
 end
 
-/-- `CoreLintOK`: decidable syntactic well-formedness checker (`E352` / `E353`).
-    Enforces non-aliasing read/write footprints (`E352`) and swap disjointness. -/
+/-- `CoreLintOK`: decidable syntactic well-formedness checker (`E356` / `E357`).
+    Enforces non-aliasing read/write footprints (`E356`) and swap disjointness. -/
 def CoreLintOK : RevStmt → Bool
   | .addAssign p e => e.reads.all (PlaceDisjoint p)
   | .subAssign p e => e.reads.all (PlaceDisjoint p)
@@ -792,7 +792,7 @@ inductive RevErr where
   deriving DecidableEq, Repr
 
 /-- Live biological rollback (`rollback_revivable`): executes the syntactic
-    inverse only when `seal = false`; refuses with `E355` when sealed. -/
+    inverse only when `seal = false`; refuses with `E359` when sealed. -/
 def rollbackRevivable (ρ : Env) (s : RevStmt) (bs : BiologicalStore) :
     Except RevErr BiologicalStore :=
   if bs.«seal» then .error .e355SealViolation
@@ -800,7 +800,7 @@ def rollbackRevivable (ρ : Env) (s : RevStmt) (bs : BiologicalStore) :
     | some regs' => .ok { regs := regs', «seal» := false }
     | none => .error .evalFailed
 
-/-- **Theorem 5b (`rollback_refused_when_sealed`, E355):**
+/-- **Theorem 5b (`rollback_refused_when_sealed`, E359):**
     Live `rollback_revivable` refuses with `e355SealViolation` whenever `seal = true`. -/
 theorem rollback_refused_when_sealed (ρ : Env) (s : RevStmt) (bs : BiologicalStore)
     (hsealed : bs.«seal» = true) :

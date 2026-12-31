@@ -209,11 +209,11 @@ theorem zeroNeOneR : zeroR' ≠ oneR := fun h => zero_ne_oneR (Quotient.exact h)
 /-! ## Order (Phase 2c): the ε-eventual order `leR` descends to `leReal` on the quotient. -/
 
 theorem rat_third_pos {ε : Rat} (hε : 0 < ε) : 0 < ε * (1/3) :=
-  Rat.mul_pos hε (by native_decide)
+  Rat.mul_pos hε (by grind)
 
 theorem rat_add_thirds (ε : Rat) : ε * (1/3) + ε * (1/3) + ε * (1/3) = ε := by
   rw [← Rat.mul_add, ← Rat.mul_add,
-      show ((1:Rat)/3 + 1/3 + 1/3) = 1 from by native_decide, Rat.mul_one]
+      show ((1:Rat)/3 + 1/3 + 1/3) = 1 from by grind, Rat.mul_one]
 
 theorem rat_collect_thirds (y ε : Rat) :
     y + ε * (1/3) + ε * (1/3) + ε * (1/3) = y + ε := by
@@ -297,8 +297,12 @@ theorem leReal_mul_nonneg {x y : Real} (hx : leReal zeroR' x) (hy : leReal zeroR
 
 theorem one_le_primeRat (j : Fin 4) :
     (1 : Rat) ≤ rfOfNat Rat.add 0 1 (primeNatLit j) := by
-  have h : ∀ k : Fin 4, (1 : Rat) ≤ rfOfNat Rat.add 0 1 (primeNatLit k) := by native_decide
-  exact h j
+  rcases j with ⟨_ | _ | _ | _ | k, hk⟩
+  · dsimp [primeNatLit, rfOfNat]; grind
+  · dsimp [primeNatLit, rfOfNat]; grind
+  · dsimp [primeNatLit, rfOfNat]; grind
+  · dsimp [primeNatLit, rfOfNat]; grind
+  · omega
 
 noncomputable def newtonC (j : Fin 4) : SounioRealCauchy :=
   ⟨newton (rfOfNat Rat.add 0 1 (primeNatLit j)), newton_cauchy _ (one_le_primeRat j)⟩
@@ -322,7 +326,7 @@ theorem rootR_nonneg (j : Fin 4) : leReal zeroR' (rootR j) := by
   have h1 : (1 : Rat) ≤ newton (rfOfNat Rat.add 0 1 (primeNatLit j)) n :=
     newton_ge_one _ (one_le_primeRat j) n
   have h0 : (0 : Rat) ≤ newton (rfOfNat Rat.add 0 1 (primeNatLit j)) n :=
-    Rat.le_trans (by native_decide) h1
+    Rat.le_trans (by grind) h1
   have hstep : newton (rfOfNat Rat.add 0 1 (primeNatLit j)) n + 0
       ≤ newton (rfOfNat Rat.add 0 1 (primeNatLit j)) n + ε :=
     (Rat.add_le_add_left).mpr (Rat.le_of_lt hε)

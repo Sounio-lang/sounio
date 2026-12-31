@@ -1,4 +1,6 @@
 import SounioCayleyDickson
+set_option maxRecDepth 200000
+set_option maxHeartbeats 4000000
 /-!
 # Skew Dagger Multicategory with Fano-Selective Invertibility
 
@@ -172,14 +174,14 @@ structure FanoSelectiveSkew where
 theorem oct_fano_iff_wave_zero :
     (allImagTriples.filter (fun t =>
       (isFano t.1 t.2.1 t.2.2) == (waveFunc t.1 t.2.1 t.2.2 == 0))).length = 343 := by
-  native_decide
+  decide
 
 /-- Verification: all non-Fano triples have wave = ±2 (binary norm). -/
 theorem oct_nonfano_binary :
     (allImagTriples.filter (fun t =>
       !isFano t.1 t.2.1 t.2.2 &&
       (waveFunc t.1 t.2.1 t.2.2 == 2 || waveFunc t.1 t.2.1 t.2.2 == -2))).length = 168 := by
-  native_decide
+  decide
 
 -- ================================================================
 -- §6. Dagger on octonion triples
@@ -217,13 +219,13 @@ def countClass (c : AssocClass) : Nat :=
   (allImagTriples.filter (fun t => classifyTriple t.1 t.2.1 t.2.2 == c)).length
 
 /-- Exactly 175 triples have invertible associators. -/
-theorem invertible_count : countClass .Invertible = 175 := by native_decide
+theorem invertible_count : countClass .Invertible = 175 := by decide
 
 /-- Exactly 84 triples are forward-only. -/
-theorem forward_only_count : countClass .ForwardOnly = 84 := by native_decide
+theorem forward_only_count : countClass .ForwardOnly = 84 := by decide
 
 /-- Exactly 84 triples are backward-only. -/
-theorem backward_only_count : countClass .BackwardOnly = 84 := by native_decide
+theorem backward_only_count : countClass .BackwardOnly = 84 := by decide
 
 -- ================================================================
 -- §8. Dagger exchanges forward and backward
@@ -234,21 +236,21 @@ theorem dagger_forward_to_backward :
     (allImagTriples.filter (fun t =>
       classifyTriple t.1 t.2.1 t.2.2 == .ForwardOnly &&
       classifyTriple (octDagger t).1 (octDagger t).2.1 (octDagger t).2.2 ==
-        .BackwardOnly)).length = 84 := by native_decide
+        .BackwardOnly)).length = 84 := by decide
 
 /-- The dagger maps BackwardOnly triples to ForwardOnly triples. -/
 theorem dagger_backward_to_forward :
     (allImagTriples.filter (fun t =>
       classifyTriple t.1 t.2.1 t.2.2 == .BackwardOnly &&
       classifyTriple (octDagger t).1 (octDagger t).2.1 (octDagger t).2.2 ==
-        .ForwardOnly)).length = 84 := by native_decide
+        .ForwardOnly)).length = 84 := by decide
 
 /-- The dagger preserves Invertible triples (they are self-dual). -/
 theorem dagger_preserves_invertible :
     (allImagTriples.filter (fun t =>
       classifyTriple t.1 t.2.1 t.2.2 == .Invertible &&
       classifyTriple (octDagger t).1 (octDagger t).2.1 (octDagger t).2.2 ==
-        .Invertible)).length = 175 := by native_decide
+        .Invertible)).length = 175 := by decide
 
 -- ================================================================
 -- §9. The skew category is NOT monoidal (genuine non-associativity)
@@ -260,7 +262,7 @@ theorem exists_noninvertible_associator :
     ∃ i j k, 1 ≤ i ∧ i ≤ 7 ∧ 1 ≤ j ∧ j ≤ 7 ∧ 1 ≤ k ∧ k ≤ 7 ∧
     classifyTriple i j k ≠ .Invertible := by
   exact ⟨1, 2, 4, by omega, by omega, by omega, by omega, by omega, by omega,
-    by native_decide⟩
+    by decide⟩
 
 /-- But there also exist triples where the associator IS invertible.
     This proves the category is not "fully skew" — it has partial associativity.
@@ -269,7 +271,7 @@ theorem exists_invertible_associator :
     ∃ i j k, 1 ≤ i ∧ i ≤ 7 ∧ 1 ≤ j ∧ j ≤ 7 ∧ 1 ≤ k ∧ k ≤ 7 ∧
     classifyTriple i j k = .Invertible := by
   exact ⟨1, 2, 3, by omega, by omega, by omega, by omega, by omega, by omega,
-    by native_decide⟩
+    by decide⟩
 
 -- ================================================================
 -- §10. THE CATEGORICAL LIFT: Skew Monoidal Coherence
@@ -307,13 +309,13 @@ def reassocFactor (a b c : Nat) : Int :=
 theorem reassocFactor_binary :
     (allImagTriples.filter (fun t =>
       reassocFactor t.1 t.2.1 t.2.2 == 1 ||
-      reassocFactor t.1 t.2.1 t.2.2 == -1)).length = 343 := by native_decide
+      reassocFactor t.1 t.2.1 t.2.2 == -1)).length = 343 := by decide
 
 /-- φ = 1 if and only if the triple is Fano (associative). -/
 theorem reassocFactor_one_iff_fano :
     (allImagTriples.filter (fun t =>
       (reassocFactor t.1 t.2.1 t.2.2 == 1) ==
-      isFano t.1 t.2.1 t.2.2)).length = 343 := by native_decide
+      isFano t.1 t.2.1 t.2.2)).length = 343 := by decide
 
 -- ================================================================
 -- §11. Unitor identities
@@ -328,7 +330,7 @@ def allOctQuadruples : List (Nat × Nat × Nat × Nat) :=
         (List.range 8).map (fun d => (a, b, c, d)))))
 
 /-- There are 8⁴ = 4096 quadruples. -/
-theorem quad_count : allOctQuadruples.length = 4096 := by native_decide
+theorem quad_count : allOctQuadruples.length = 4096 := by decide
 
 /-- All basis pairs (a,b) with a,b ∈ {0,...,7}. -/
 def allOctPairs : List (Nat × Nat) :=
@@ -339,13 +341,13 @@ def allOctPairs : List (Nat × Nat) :=
     The identity element e₀ is a left unit. -/
 theorem left_unitor_identity :
     (allOctPairs.filter (fun p => octSigma 0 p.2 == 1)).length = 64 := by
-  native_decide
+  decide
 
 /-- Right unitor: σ(a, 0) = 1 for all a ∈ {0,...,7}.
     The identity element e₀ is a right unit. -/
 theorem right_unitor_identity :
     (allOctPairs.filter (fun p => octSigma p.1 0 == 1)).length = 64 := by
-  native_decide
+  decide
 
 -- ================================================================
 -- §12. THE PENTAGON (3-cocycle condition)
@@ -381,7 +383,7 @@ def pentagonHolds (a b c d : Nat) : Bool :=
 theorem pentagon_coherence :
     (allOctQuadruples.filter (fun q =>
       pentagonHolds q.1 q.2.1 q.2.2.1 q.2.2.2)).length = 4096 := by
-  native_decide
+  decide
 
 -- ================================================================
 -- §13. Full skew monoidal coherence (summary)

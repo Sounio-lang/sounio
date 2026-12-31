@@ -1,0 +1,73 @@
+// stdlib/effects/linear_continuation.sio
+// ADR-046: Continuation multiplicity contracts and substructural linear/affine
+// resource conservation across algebraic effect handlers.
+
+module effects::linear_continuation
+
+pub effect LinearStep {
+    @resumes(once)
+    fn step_tick(x: i64) -> i64
+}
+
+pub effect AffineAbort {
+    @resumes(never)
+    fn abort_now(code: i64) -> i64
+}
+
+pub effect AffineGate {
+    @resumes(at_most_once)
+    fn gate_check(v: i64) -> i64
+}
+
+pub linear struct LinearPermit {
+    pub id: i64,
+    pub accum: i64,
+}
+
+pub affine struct AffineLease {
+    pub tag: i64,
+}
+
+pub fn read_linear_permit_id(p: &LinearPermit) -> i64 {
+    p.id
+}
+
+pub fn consume_linear_permit(p: LinearPermit) -> i64 {
+    let hi = read_linear_permit_id(&p)
+    let lo = p.accum
+    hi * 1000 + lo
+}
+
+pub fn consume_affine_lease(a: AffineLease) -> i64 {
+    a.tag
+}
+
+pub fn step_with_permit(delta: i64) -> i64 with Mut, Panic, Div, Alloc, LinearStep {
+    let tok = LinearPermit { id: 7, accum: delta }
+    let reply = perform LinearStep.step_tick(delta)
+    consume_linear_permit(tok) + reply
+}
+
+pub fn run_linear_step_demo(base: i64) -> i64 with IO, Mut, Panic, Div, Alloc {
+    let r = handle<LinearStep> {
+        let outer = LinearPermit { id: 3, accum: base }
+        let inner = step_with_permit(5)
+        consume_linear_permit(outer) + inner
+    } with {
+        on step_tick(x) -> resume(x * 2)
+        return(v) -> v + 1
+    }
+    r
+}
+
+pub fn run_affine_abort_demo(code: i64) -> i64 with IO, Mut, Panic, Div, Alloc {
+    let r = handle<AffineAbort> {
+        let lease = AffineLease { tag: 55 }
+        let v = perform AffineAbort.abort_now(code)
+        v + consume_affine_lease(lease)
+    } with {
+        on abort_now(c) -> c + 100
+        return(x) -> x
+    }
+    r
+}
