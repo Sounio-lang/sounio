@@ -38,6 +38,29 @@ This replay supports the D → D improvement and limits the D → B penalty,
 but the wall interval includes zero. The two measurements do not isolate
 the effect of the oracle language on throughput.
 
+## NVIDIA GB10
+
+Spark 8e54 ran the AArch64 Sounio mirror in [Slurm job 64342](gpu.psv)
+for 01:28:36, exit 0. All [five panels](121/validation.csv) passed
+including the final check on each panel. Rollback counts matched the L4.
+The two devices used identical regenerated inputs and schedules. The
+[ARM preparation](aarch64.txt) ran on Spark 3c59 with eight CPU cores
+in 2,944.024 s. Bank, maps and hash checks took 1,075.51 s and the
+complete host pipelines took 4,235.04 s on 8e54. See [stage times](121/durations.csv).
+
+|[Paired comparison](121/results.csv)|I|S|S relative to I [95% CI]|Gate|
+|---|---:|---:|---:|---|
+|Wall M decisions/s|99.137|99.118|−0.018% [−0.072, 0.045]|Fail|
+|D → D µs|606.551|606.669|−0.118 saved [−0.412, 0.194]|Fail|
+|D → B µs|720.838|720.370|−0.468 added [−1.319, 0.531]|Pass|
+
+Retain I on GB10. S meets the D → B cost limit, with no demonstrated
+throughput or D → D advantage on this board. GPU job 64306 on 3c59
+was cancelled while pending. The first 8e54 submission, 64340, failed
+before launch due to scratch directory ownership. Correcting the owner
+allowed the same package to run. The idle inference service was paused
+on 8e54 and returned HTTP 200 after restoration.
+
 ## Interpretation and replay
 
 The original paired bootstrap resamples five whole panels 50,000 times.
