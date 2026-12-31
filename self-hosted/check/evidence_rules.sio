@@ -805,6 +805,17 @@ struct EvidenceRoots {
 }
 var EVIDENCE_ROOTS: i64 = 0
 
+// Nested checkers may clear their own registry but must restore both
+// the source roots and the exact local numbering before lowering resumes.
+pub fn evidence_source_context() -> (i64,i64) with Mut {
+    (EVIDENCE_ROOTS,SPEC_MODEL_NAMES)
+}
+
+pub fn evidence_restore_context(roots: i64, names: i64) with Mut {
+    EVIDENCE_ROOTS = roots
+    SPEC_MODEL_NAMES = names
+}
+
 pub fn evidence_reset_sources() with Mut {
     EVIDENCE_ROOTS = 0
     SPEC_MODEL_NAMES = 0
@@ -1062,6 +1073,76 @@ fn model_mask(rule: &! EvidenceRule, frame: ModelFrame, slot: i64) -> i64 with M
     model_value(rule,frame,frame.gate,BinaryOp::OpMul,slot,0-1)
 }
 
+// The frontend resolves module imports before checking and may rename
+// declarations during identity resolution. Keep the item lists themselves
+// so a qualified call sees the same post-identity names as bare calls.
+struct EvidenceImport {
+    caller: Option<Box<ItemList> >,
+    qualifier: AstPath,
+    target: i64,
+    items: Option<Box<ItemList> >,
+    next: i64,
+}
+var EVIDENCE_IMPORTS: i64 = 0
+
+pub fn evidence_import_reset() with Mut { EVIDENCE_IMPORTS = 0 }
+
+pub fn evidence_import_note(caller: Option<Box<ItemList> >, qualifier: AstPath, target: i64, items: Option<Box<ItemList> >) with Mut, Alloc {
+    let p = heap_alloc(1024) as *mut EvidenceImport
+    (*p).caller = caller
+    (*p).qualifier = qualifier
+    (*p).target = target
+    (*p).items = items
+    (*p).next = EVIDENCE_IMPORTS
+    EVIDENCE_IMPORTS = p as i64
+}
+
+fn model_declared_in(items: Option<Box<ItemList> >, n: Name, exported: bool) -> bool with Mut, Panic, Div {
+    var cur = items
+    while true {
+        match cur {
+            Some(node) => {
+                if name_eq((*node).head.name,n) {
+                    match (*node).head.fn_def {
+                        Some(_) => return !exported || visibility_is_pub((*node).head.visibility)
+                        None => {}
+                    }
+                }
+                cur = (*node).tail
+            }
+            None => return false
+        }
+    }
+    false
+}
+
+// Check the defining edge as well as the unique post-identity name.
+// Only the current function's imports apply, even inside a nested call.
+fn model_qualified_name(frame: ModelFrame, path: AstPath) -> Name with Mut, Panic, Div {
+    if path.seg_count < 2 || frame.path == 0 { return empty_name() }
+    let caller = frame.path as *mut ModelBinding
+    let q = ast_path_range_name(path,0,path.seg_count-2)
+    let n = ast_path_range_name(path,path.seg_count-1,path.seg_count-1)
+    var edge = EVIDENCE_IMPORTS
+    var owner = 0-1
+    while edge != 0 {
+        let p = edge as *mut EvidenceImport
+        let imp = (*p).qualifier
+        let last = imp.seg_count-1
+        if last >= 0 && (name_eq(q,ast_path_range_name(imp,0,last)) ||
+            (path.seg_count == 2 && name_eq(q,ast_path_range_name(imp,last,last)))) {
+            if model_declared_in((*p).caller,(*caller).name,false) {
+                if owner >= 0 && owner != (*p).target { return empty_name() }
+                if !model_declared_in((*p).items,n,true) { return empty_name() }
+                owner = (*p).target
+            }
+        }
+        edge = (*p).next
+    }
+    if owner < 0 { return empty_name() }
+    n
+}
+
 // Resolve a pure helper once per call site. Arguments run eagerly and
 // left to right in the caller. No implicit ceiling or result check is
 // inserted at a helper boundary. Only the outer model produces evidence.
@@ -1070,8 +1151,12 @@ fn model_call(rule: &! EvidenceRule, frame: ModelFrame, scope: i64, e: &Expr, de
     match (*e).left {
         Some(c) => {
             match (*c).type_args { Some(_) => return 0-1, None => {} }
-            if (*c).kind != ExprKind::ExprIdent { return 0-1 }
-            name = (*c).name
+            if (*c).kind == ExprKind::ExprPath {
+                name = model_qualified_name(frame,(*c).path)
+            } else {
+                if (*c).kind != ExprKind::ExprIdent { return 0-1 }
+                name = (*c).name
+            }
         }
         None => return 0-1
     }

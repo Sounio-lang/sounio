@@ -11,9 +11,10 @@
 // Restore the broader modular baseline imports first; we can narrow these again
 // once the uncapped main.sio lane is type-stable.
 use lexer::mod::*
-use linker::ffi_library::{ffi_declared_bindings_present}
+use linker::ffi_library::{ffi_reset_declared_libraries, ffi_use_musl}
 use parser::ast::*
 use ir::ir::*
+use ir::module_cache::{smdc_init_running_elf}
 use check::dependent::*
 use check::types::*
 use check::compat::*
@@ -1693,8 +1694,8 @@ fn compiler_preflight_ir_load(path: string) -> CompilerIrLoadResult with IO, Mut
 // What SOIR v6 does not carry is refused BY NAME before anything is written,
 // so neither mode can claim a round trip over a lossy image. The fields below
 // are absent from serialize_ir_function / serialize_ir_module_ref, and the
-// reader hard-codes them (deserialize_ir_function: returns_float 0,
-// return_struct_name empty, return_fixed_array_len -1, bss_size 0,
+// reader defaults them (returns_float 0 outside declared FFI slots,
+// return_fixed_array_len -1, bss_size 0,
 // first_param_is_ref 0, f128_param_mask 0).
 fn compiler_soir_unrepresentable(module: &IrModule) -> string with Mut, Panic, Div, Alloc {
     if (*module).bss_total_size != 0 { return "module BSS globals (bss_total_size)" }
@@ -1715,7 +1716,6 @@ fn compiler_soir_unrepresentable(module: &IrModule) -> string with Mut, Panic, D
         let f = ir_fn_get(module, i)
         if f.name.len < 0 || f.name.len > 128 { return "fn name longer than 128 bytes" }
         let nm = str_from_bytes(f.name.buf, f.name.len)
-        if f.ffi_binding > 0 { return "fn `" + nm + "`: declared FFI library binding" }
         if f.compile_strategy == 99 { return "BSS global `" + nm + "`" }
         // The wide-integer call ABI (iN/uN, N > 64) lives in IrFunction fields the
         // SOIR v6 writer does not carry: a round trip would drop them and decode a
@@ -1724,8 +1724,8 @@ fn compiler_soir_unrepresentable(module: &IrModule) -> string with Mut, Panic, D
         // function also carries.
         if f.wide_param_limbs != 0 { return "fn `" + nm + "`: wide_param_limbs (iN/uN > 64-bit params, limb-array ABI)" }
         if f.wide_return_bits != 0 { return "fn `" + nm + "`: wide_return_bits (iN/uN > 64-bit return, hidden out-array param)" }
-        if f.returns_float != 0 { return "fn `" + nm + "`: returns_float (f64 return)" }
-        if f.return_struct_name.len != 0 { return "fn `" + nm + "`: return_struct_name (named return type)" }
+        if f.returns_float != 0 && f.ffi_binding == 0 { return "fn `" + nm + "`: returns_float (f64 return)" }
+        if f.return_struct_name.len < 0 || f.return_struct_name.len > 128 { return "fn `" + nm + "`: return_struct_name length" }
         if f.return_fixed_array_len != 0 - 1 { return "fn `" + nm + "`: return_fixed_array_len" }
         if f.bss_size != 0 { return "fn `" + nm + "`: bss_size (BSS global)" }
         if f.first_param_is_ref != 0 { return "fn `" + nm + "`: first_param_is_ref" }
@@ -2183,6 +2183,8 @@ fn run_ir_roundtrip_mode(args: ArgList, flag_index: i64) with IO, Mut, Panic, Di
         let flipped = ((image_in[24] as i64) ^ 1) & 255
         image_in[24] = flipped as i8
     }
+    // Decode with no declaration IDs inherited from parsing.
+    ffi_reset_declared_libraries()
     let restored = deserialize_ir_module_ref(&image_in, len_in)
     if restored.fn_count != ir_result.module.fn_count || restored.string_count != ir_result.module.string_count {
         println("error: ir roundtrip: the decode refused the image or lost entries (functions " + int_to_string(restored.fn_count) + " of " + int_to_string(ir_result.module.fn_count) + ", strings " + int_to_string(restored.string_count) + " of " + int_to_string(ir_result.module.string_count) + ")")
@@ -2250,11 +2252,11 @@ fn run_emit_obj_mode(args: ArgList, flag_index: i64) with IO, Mut, Panic, Div, A
     if !ir_result.ok {
         panic("emit-obj: frontend failed")
     }
-    if ffi_declared_bindings_present() {
-        println("error: emit-obj: declared FFI library bindings require executable output")
+    let obj = compile_to_obj(&(*ir_result.module))
+    if obj.len <= 0 {
+        println("error: emit-obj: invalid IR or unrepresentable ELF relocations")
         panic("emit-obj failed")
     }
-    let obj = compile_to_obj(&(*ir_result.module))
     let ok = io_write_elf_to_file(output_path, obj)
     if ok {
         println("emit-obj: " + output_path + " (" + int_to_string(obj.len) + " bytes)")
@@ -2268,11 +2270,11 @@ fn run_emit_so_mode(args: ArgList, flag_index: i64) with IO, Mut, Panic, Div, Al
     let output_path = compiler_mode_output_path(args, "output.so")
     let ir_result = load_multimodule_ir(source_path)
     if !ir_result.ok { panic("emit-so: frontend failed") }
-    if ffi_declared_bindings_present() {
-        println("error: emit-so: declared FFI library bindings require executable output")
+    let so = compile_to_shared(&(*ir_result.module))
+    if so.len <= 0 {
+        println("error: emit-so: invalid IR or unrepresentable shared-library layout")
         panic("emit-so failed")
     }
-    let so = compile_to_shared(&(*ir_result.module))
     let ok = io_write_elf_to_file(output_path, so)
     if ok { println("emit-so: " + output_path + " (" + int_to_string(so.len) + " bytes)"); return }
     panic("emit-so: write failed")
@@ -31222,10 +31224,25 @@ fn compiler_self_elevate_stack() with IO, Mut, Panic, Div, Alloc {
 
 fn main() with IO, Mut, Panic, Div, Alloc {
     compiler_self_elevate_stack()
-    // Madaros compiles through native/codegen_x86_linux.sio, the only backend
-    // that implements the region-reclamation runtime (ir/lower.sio).
-    lower_rgn_backend_opt_in()
+    let linux_libc = read_env("SOUNIO_LINUX_LIBC")
+    if str_eq(linux_libc, "musl") {
+        ffi_use_musl()
+    } else if str_len(linux_libc) > 0 && !str_eq(linux_libc, "glibc") {
+        println("error: SOUNIO_LINUX_LIBC must be glibc or musl")
+        panic("unsupported libc")
+    }
+    if str_len(read_env("SOUNIO_MODULE_IR_CACHE_DIR")) > 0 {
+        let cache_host = native_resolve_target("native", "auto", false)
+        if cache_host.arch_id == ARCH_X86_64() && cache_host.os_id == OS_LINUX() {
+            smdc_init_running_elf()
+        }
+    }
     let args = get_args()
+    // Region bookkeeping assumes the executable startup runtime owns the
+    // process. A host linking a .o or loading a .so supplies its own entry.
+    if !compiler_mode_has_flag(args, "--emit-obj") && !compiler_mode_has_flag(args, "--emit-so") {
+        lower_rgn_backend_opt_in()
+    }
 
     // Check for --serve BEFORE printing banner (stdout is binary protocol)
     if compiler_mode_has_flag(args, "--serve") {

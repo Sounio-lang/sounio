@@ -57,10 +57,18 @@ for arch in host arm;do
         if [[ $arch == host && ${SOUNIO_TRACE_RECORDS:-0} == 1 ]];then
             # Choose the final arm so misses must reuse the same buffer.
             cp 93.evd incoming.evd
-            strace -qq -o trace -e trace=open,openat,read ./all_routes >out
-            grep -qx '93 9223372036854775807 1' out
-            [[ $(grep -c '"incoming.evd"' trace) == 1 ]]
-            [[ $(grep -c '^read(' trace) == 1 ]]
+            trace_route() {
+                timeout 15 strace -qq -o trace -e trace=open,openat,read,close,mmap,munmap ./all_routes >out
+                grep -qx -- "$1" out
+                [[ $(grep -c '"incoming.evd"' trace) == 1 ]]
+                [[ $(grep -c '^close(' trace) == 1 ]]
+                # One payload read on the regular file, then an EOF probe.
+                awk '/^read\(/ { n++; if ((n==1 && $NF!=bytes) || (n==2 && $NF!=0)) bad=1 }
+                     /^mmap\(/ && !/MAP_NORESERVE/ { live[$NF]++; allocated++ }
+                     /^munmap\(/ { split($1,a,"[,()]"); if ($NF!=0 || --live[a[2]]!=0) bad=1; freed++ }
+                     END { exit (bad || n!=2 || allocated!=1 || freed!=1) }' bytes="$(wc -c <incoming.evd)" trace
+            }
+            trace_route '93 9223372036854775807 1'
         fi
         cp 67.evd incoming.evd
         both 'study 9223372036854775807 contrast 5'
@@ -83,6 +91,11 @@ for arch in host arm;do
         mutate $((n-5)) 999 1
         mutate $((n-1)) 5 1
         mutate $((n-3)) 0 2
+        if [[ $arch == host && ${SOUNIO_TRACE_RECORDS:-0} == 1 ]];then trace_route '-2';fi
+        printf '%019d' 2 | dd of=incoming.evd bs=1 seek=$((19*(n-2))) conv=notrunc status=none
+        both 'failure 1'
+        expect all_routes '-1'
+        if [[ $arch == host && ${SOUNIO_TRACE_RECORDS:-0} == 1 ]];then trace_route '-1';fi
         head -c -1 43.evd >incoming.evd
         both 'failure 1'
         cat 43.evd 43.evd >incoming.evd

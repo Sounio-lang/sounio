@@ -175,6 +175,16 @@ if [[ -z "${SOUNIO_MADAROS_F64_LOWERING_GATE_BIN:-}" ]]; then
 fi
 [[ -x "$MADAROS_ELF" ]] || fail "Madaros is missing or not executable: $MADAROS_ELF"
 
+# These native x86-64 probes require Madaros. Run all six on the same
+# source-built binary as the lowering checks and reject skipped tests.
+(
+  cd "$ROOT_DIR"
+  SOUNIO_TEST_SOUC_BIN="$MADAROS_ELF" SOUNIO_MADAROS_AVAILABLE=1 \
+    bash scripts/run_sio_test_suite.sh --test-list tests/madaros/math_intrinsics/manifest.txt --jobs 2 --verbose
+) | tee "$WORK/native-math.log"
+grep -Fxq '  Pass: 6' "$WORK/native-math.log" && grep -Fxq '  Skip: 0' "$WORK/native-math.log" \
+  || fail "expected all six Madaros math probes to pass"
+
 SOUNIO_MADAROS_DEREF_F64_GATE_BIN="$MADAROS_ELF" \
 SOUNIO_MADAROS_DEREF_F64_GATE_DIR="$WORK/deref" \
 SOUNIO_MADAROS_DEREF_F64_GATE_KEEP=1 \
