@@ -255,7 +255,10 @@ before this amendment was written:
    parity output existed: cubic B-spline displacement along
    the aligned-grid PE axis (y), control grid 5×7×5, |u| ≤
    8 mm, bending-energy prior λ = 0.01, estimation by
-   coordinate pattern search (budget 6000 evaluations) on
+   coordinate pattern search (soft budget of 6000
+   evaluations: on exhaustion the best field seen is used
+   and the budget status recorded in the meta tail — the
+   first smoke spent the full budget in ≈565 s) on
    every 37th white-surface vertex against `bbr_cost`
    (δ = 1 mm, sign −1) at the frozen first-BBR pose; the full
    series is then unwarped in place (no Jacobian modulation
