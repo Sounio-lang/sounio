@@ -1006,9 +1006,10 @@ fn cvol_eval2(fixed: &NiftiVolume, moving: &NiftiVolume, fmask: &NiftiVolume, mm
 }
 
 // Masked rigid estimator with multi-start: p_init plus the
-// moments candidates compete at stride 4; the winner seeds the
-// same deterministic pattern search with masked evaluation,
-// trust region about p_init. cand_buf is resized.
+// moments candidates inside the trust region about p_init
+// compete at stride 4 (candidates outside it are skipped);
+// the winner seeds the same deterministic pattern search with
+// masked evaluation. cand_buf is resized.
 pub fn coreg_estimate_rigid_v2(fixed: &NiftiVolume, moving: &NiftiVolume, fmask: &NiftiVolume, mmask: &NiftiVolume, metric: i64, bins: i64, p_init: &NumericBuffer, max_evals: i64, params_out: &!NumericBuffer, cand_buf: &!NumericBuffer, scratch: &!NumericBuffer) -> CoregInfo with Alloc, Mut, Panic, Div {
     let st = cvol_validate_mask(fixed, moving, fmask, mmask, p_init)
     if st != CVOL_OK { return cvol_fail(st) }
@@ -1040,7 +1041,18 @@ pub fn coreg_estimate_rigid_v2(fixed: &NiftiVolume, moving: &NiftiVolume, fmask:
                 if numeric_buffer_set(scratch, j, numeric_buffer_at(cand_buf, cand_i * 6 + j)) != 0 { status = CVOL_ERR_BUFFER }
                 j = j + 1
             }
-            if status == CVOL_OK {
+            // Candidates outside the trust region about p_init are
+            // skipped, not evaluated: principal-axis flips land
+            // ~pi away and would otherwise seed the search where
+            // every step is trust-rejected, freezing the result.
+            var cand_trust = true
+            j = 0
+            while j < 6 {
+                let lj = if j < 3 { 15.0 } else { 0.15 }
+                if abs(numeric_buffer_at(scratch, j) - numeric_buffer_at(p_init, j)) > lj { cand_trust = false }
+                j = j + 1
+            }
+            if status == CVOL_OK && cand_trust {
                 let (sc_c, _uc, stc) = cvol_eval2(fixed, moving, fmask, mmask, metric, bins, scratch, 4)
                 evals = evals + 1
                 if stc != CVOL_OK {

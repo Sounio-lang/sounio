@@ -14,6 +14,10 @@
 //   [8] ncc_peak [9..12) ncc peak translation
 //   [12] placement est NMI (mm) [13] placement est NCC (mm)
 //   [14] placement header (mm) [15] status
+//   v2 arms (Otsu+erosion masks, 2-pass binomial smoothing,
+//   masked scores, multi-start masked estimator):
+//   [16] nmi_m_header [17] nmi_m_fmri [18] ncc_m_header
+//   [19] ncc_m_fmri [20] placement v2 NMI [21] placement v2 NCC
 
 use math::pure::{abs, is_finite, asin, atan, sqrt, sin, cos}
 use collections::numeric_buffer::{
@@ -27,6 +31,8 @@ use fmri::nifti::{
 }
 use fmri::coreg_vol::{
     coreg_score_nmi, coreg_score_ncc, coreg_estimate_rigid,
+    coreg_score_nmi_masked, coreg_score_ncc_masked,
+    coreg_estimate_rigid_v2, coreg_box_smooth,
     CVOL_OK, CVOL_METRIC_NMI, CVOL_METRIC_NCC
 }
 
@@ -409,6 +415,200 @@ fn placement_mm(pa: &NumericBuffer, pb: &NumericBuffer, g: Geom, step: f64) -> f
     sum / (cnt as f64)
 }
 
+// Otsu threshold + one 6-neighbour erosion (edge-clamped) into
+// a same-dims mask volume. Bench-local, declared constant.
+fn otsu_erode_mask(vol: &NiftiVolume, mask: &!NiftiVolume, scratch: &!NumericBuffer) -> i64 with Alloc, Mut, Panic, Div {
+    if nifti_volume_status(vol) != 0 || nifti_volume_status(mask) != 0 { return 1 }
+    let nvox = vol.nx * vol.ny * vol.nz
+    var lo = nifti_volume_at(vol, 0)
+    var hi = lo
+    var i: i64 = 0
+    while i < nvox {
+        let v = nifti_volume_at(vol, i)
+        if is_finite(v) {
+            if v < lo { lo = v }
+            if v > hi { hi = v }
+        }
+        i = i + 1
+    }
+    if !(hi > lo) { return 2 }
+    var hist: [f64; 256] = [0.0; 256]
+    i = 0
+    while i < nvox {
+        let v = nifti_volume_at(vol, i)
+        if is_finite(v) {
+            var b = ((v - lo) / (hi - lo) * 256.0) as i64
+            if b < 0 { b = 0 }
+            if b > 255 { b = 255 }
+            hist[b as usize] = hist[b as usize] + 1.0
+        }
+        i = i + 1
+    }
+    var total = 0.0
+    var sum_all = 0.0
+    var b2: i64 = 0
+    while b2 < 256 {
+        total = total + hist[b2 as usize]
+        sum_all = sum_all + hist[b2 as usize] * (b2 as f64)
+        b2 = b2 + 1
+    }
+    var wb = 0.0
+    var sumb = 0.0
+    var best_var = 0.0 - 1.0
+    var best_b: i64 = 0
+    b2 = 0
+    while b2 < 256 {
+        wb = wb + hist[b2 as usize]
+        sumb = sumb + hist[b2 as usize] * (b2 as f64)
+        let wf = total - wb
+        if wb > 0.0 && wf > 0.0 {
+            let mb = sumb / wb
+            let mf = (sum_all - sumb) / wf
+            let between = wb * wf * (mb - mf) * (mb - mf)
+            if between > best_var {
+                best_var = between
+                best_b = b2
+            }
+        }
+        b2 = b2 + 1
+    }
+    let thr = lo + ((best_b as f64) + 0.5) * (hi - lo) / 256.0
+    i = 0
+    while i < nvox {
+        let v = nifti_volume_at(vol, i)
+        if nifti_volume_set(mask, i, if is_finite(v) && v > thr { 1.0 } else { 0.0 }) != 0 { return 3 }
+        i = i + 1
+    }
+    if numeric_buffer_resize(scratch, nvox) != 0 { return 4 }
+    let nx = vol.nx
+    let ny = vol.ny
+    let nz = vol.nz
+    var z: i64 = 0
+    while z < nz {
+        var y: i64 = 0
+        while y < ny {
+            var x: i64 = 0
+            while x < nx {
+                var xm = x - 1
+                var xp = x + 1
+                var ym = y - 1
+                var yp = y + 1
+                var zm = z - 1
+                var zp = z + 1
+                if xm < 0 { xm = 0 }
+                if xp > nx - 1 { xp = nx - 1 }
+                if ym < 0 { ym = 0 }
+                if yp > ny - 1 { yp = ny - 1 }
+                if zm < 0 { zm = 0 }
+                if zp > nz - 1 { zp = nz - 1 }
+                let idx = x + nx * y + nx * ny * z
+                var keep = nifti_volume_at(mask, idx) > 0.5
+                if keep && nifti_volume_at(mask, xm + nx * y + nx * ny * z) <= 0.5 { keep = false }
+                if keep && nifti_volume_at(mask, xp + nx * y + nx * ny * z) <= 0.5 { keep = false }
+                if keep && nifti_volume_at(mask, x + nx * ym + nx * ny * z) <= 0.5 { keep = false }
+                if keep && nifti_volume_at(mask, x + nx * yp + nx * ny * z) <= 0.5 { keep = false }
+                if keep && nifti_volume_at(mask, x + nx * y + nx * ny * zm) <= 0.5 { keep = false }
+                if keep && nifti_volume_at(mask, x + nx * y + nx * ny * zp) <= 0.5 { keep = false }
+                if numeric_buffer_set(scratch, idx, if keep { 1.0 } else { 0.0 }) != 0 { return 5 }
+                x = x + 1
+            }
+            y = y + 1
+        }
+        z = z + 1
+    }
+    i = 0
+    while i < nvox {
+        if nifti_volume_set(mask, i, numeric_buffer_at(scratch, i)) != 0 { return 6 }
+        i = i + 1
+    }
+    0
+}
+
+// V2 arms: masks from the raw fields, smoothed field copies,
+// masked anchor scores and multi-start masked estimates.
+fn st_v2_arms(epi: &NiftiVolume, anat: &NiftiVolume, pf: &NumericBuffer, p0: &NumericBuffer, g: Geom, step: f64, outv: &!NumericBuffer, est_n: &!NumericBuffer, est_c: &!NumericBuffer, cand: &!NumericBuffer, scratch: &!NumericBuffer, rc_in: i64) -> i64 with IO, Alloc, Mut, Panic, Div {
+    if rc_in != 0 { return rc_in }
+    var emask = nifti_volume_new(g.anx, g.any_y, g.anz, 1, BIG)
+    var amask = nifti_volume_new(g.anx, g.any_y, g.anz, 1, BIG)
+    var epi_s = nifti_volume_new(g.anx, g.any_y, g.anz, 1, BIG)
+    var anat_s = nifti_volume_new(g.anx, g.any_y, g.anz, 1, BIG)
+    nifti_volume_set_spacing(&!emask, step, step, step, g.tr_s)
+    nifti_volume_set_spacing(&!amask, step, step, step, g.tr_s)
+    nifti_volume_set_spacing(&!epi_s, step, step, step, g.tr_s)
+    nifti_volume_set_spacing(&!anat_s, step, step, step, g.tr_s)
+    var rc: i64 = 0
+    println("stage: v2 masks+smooth")
+    if otsu_erode_mask(epi, &!emask, scratch) != 0 { rc = 40 }
+    if rc == 0 && otsu_erode_mask(anat, &!amask, scratch) != 0 { rc = 41 }
+    let nvox = g.anx * g.any_y * g.anz
+    var i: i64 = 0
+    while i < nvox && rc == 0 {
+        if nifti_volume_set(&!epi_s, i, nifti_volume_at(epi, i)) != 0 { rc = 42 }
+        if rc == 0 && nifti_volume_set(&!anat_s, i, nifti_volume_at(anat, i)) != 0 { rc = 42 }
+        i = i + 1
+    }
+    if rc == 0 {
+        var ce: i64 = 0
+        var ca: i64 = 0
+        var i2: i64 = 0
+        while i2 < nvox {
+            if nifti_volume_at(&emask, i2) > 0.5 { ce = ce + 1 }
+            if nifti_volume_at(&amask, i2) > 0.5 { ca = ca + 1 }
+            i2 = i2 + 1
+        }
+        print("v2 mask voxels epi=")
+        print(ce)
+        print(" anat=")
+        println(ca)
+    }
+    if rc == 0 && coreg_box_smooth(&!epi_s, scratch, 2) != CVOL_OK { rc = 43 }
+    if rc == 0 && coreg_box_smooth(&!anat_s, scratch, 2) != CVOL_OK { rc = 44 }
+    var nm_h = 0.0
+    var nm_f = 0.0
+    var nc_h = 0.0
+    var nc_f = 0.0
+    if rc == 0 {
+        let (a1, x1, t1) = coreg_score_nmi_masked(&epi_s, &anat_s, &emask, &amask, p0, 32, 2)
+        let (a2, x2, t2) = coreg_score_nmi_masked(&epi_s, &anat_s, &emask, &amask, pf, 32, 2)
+        let (a3, _x3, t3) = coreg_score_ncc_masked(&epi_s, &anat_s, &emask, &amask, p0, 2)
+        let (a4, _x4, t4) = coreg_score_ncc_masked(&epi_s, &anat_s, &emask, &amask, pf, 2)
+        print("v2 masked used header=")
+        print(x1)
+        print(" fmri=")
+        println(x2)
+        if t1 != CVOL_OK || t2 != CVOL_OK || t3 != CVOL_OK || t4 != CVOL_OK { rc = 45 }
+        nm_h = a1
+        nm_f = a2
+        nc_h = a3
+        nc_f = a4
+    }
+    if rc == 0 {
+        println("stage: v2 estimate nmi")
+        let inf = coreg_estimate_rigid_v2(&epi_s, &anat_s, &emask, &amask, CVOL_METRIC_NMI, 32, p0, 4000, est_n, cand, scratch)
+        if inf.status != CVOL_OK { rc = 46 }
+    }
+    if rc == 0 {
+        println("stage: v2 estimate ncc")
+        let inf2 = coreg_estimate_rigid_v2(&epi_s, &anat_s, &emask, &amask, CVOL_METRIC_NCC, 32, p0, 4000, est_c, cand, scratch)
+        if inf2.status != CVOL_OK { rc = 47 }
+    }
+    if rc == 0 {
+        let pl_n = placement_mm(est_n, pf, g, step)
+        let pl_c = placement_mm(est_c, pf, g, step)
+        if numeric_buffer_set(outv, 16, nm_h) != 0 { rc = 48 }
+        if numeric_buffer_set(outv, 17, nm_f) != 0 { rc = 48 }
+        if numeric_buffer_set(outv, 18, nc_h) != 0 { rc = 48 }
+        if numeric_buffer_set(outv, 19, nc_f) != 0 { rc = 48 }
+        if numeric_buffer_set(outv, 20, pl_n) != 0 { rc = 48 }
+        if numeric_buffer_set(outv, 21, pl_c) != 0 { rc = 48 }
+    }
+    nifti_volume_close(emask)
+    nifti_volume_close(amask)
+    nifti_volume_close(epi_s)
+    nifti_volume_close(anat_s)
+    rc
+}
+
 fn main() -> i32 with IO, Alloc, Mut, Panic, Div {
     if arg_count() != 4 {
         println("usage: bakeoff <bold.nii> <t1w.nii> <xfm_ras.f64> <out.f64>")
@@ -424,7 +624,7 @@ fn main() -> i32 with IO, Alloc, Mut, Panic, Div {
     var cand = numeric_buffer_new(0, 1048576)
     var est_n = numeric_buffer_new(0, 1048576)
     var est_c = numeric_buffer_new(0, 1048576)
-    var scratch = numeric_buffer_new(0, 1048576)
+    var scratch = numeric_buffer_new(0, 268435456)
     var outv = numeric_buffer_new(0, 1048576)
     let g = st_geom(&bold, &!ainv, step)
     var epi = nifti_volume_new(g.anx, g.any_y, g.anz, 1, BIG)
@@ -437,7 +637,7 @@ fn main() -> i32 with IO, Alloc, Mut, Panic, Div {
     if rc == 0 { rc = fmri_params(&mtmp, g, step, &!pf) }
     if numeric_buffer_resize(&!p0, 6) != 0 && rc == 0 { rc = 31 }
     if numeric_buffer_resize(&!cand, 6) != 0 && rc == 0 { rc = 31 }
-    if numeric_buffer_resize(&!outv, 16) != 0 && rc == 0 { rc = 31 }
+    if numeric_buffer_resize(&!outv, 22) != 0 && rc == 0 { rc = 31 }
 
     var nmi_h = 0.0
     var nmi_f = 0.0
@@ -527,6 +727,7 @@ fn main() -> i32 with IO, Alloc, Mut, Panic, Div {
         if numeric_buffer_set(&!outv, 14, pl_h) != 0 { rc = 37 }
         if numeric_buffer_set(&!outv, 15, rc as f64) != 0 { rc = 37 }
     }
+    rc = st_v2_arms(&epi, &anat, &pf, &p0, g, step, &!outv, &!est_n, &!est_c, &!cand, &!scratch, rc)
     if rc == 0 && write_doubles(get_arg(3), &outv) != 0 { rc = 38 }
 
     nifti_volume_close(bold)
