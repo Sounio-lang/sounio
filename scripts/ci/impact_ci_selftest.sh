@@ -65,6 +65,12 @@ expect "$(classify_pr scripts/ci/runtime_study_gate.sh)" compiler true
 expect "$(classify_pr formal/RuntimeStudy.lean)" compiler true
 expect "$(classify_pr scripts/ci/study_route_gate.sh)" compiler true
 expect "$(classify_pr formal/StudyRoute.lean)" compiler true
+expect "$(classify_pr scripts/ci/source_models_gate.sh)" compiler true
+expect "$(classify_pr formal/SourceModels.lean)" compiler true
+expect "$(classify_pr formal/SourceRecord.lean)" compiler true
+expect "$(classify_pr scripts/ci/model_composition_gate.sh)" compiler true
+expect "$(classify_pr formal/Arm64LabelFixups.lean)" compiler true
+expect "$(classify_pr formal/ModelComposition.lean)" compiler true
 expect "$(classify_pr scripts/ci/filtration_prefix_gate.sh)" compiler true
 expect "$(classify_pr scripts/ci/filtration_prefix_gate.sh)" lean true
 expect "$(classify_pr scripts/ci/temporal_precision_gate.sh)" compiler true

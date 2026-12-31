@@ -22,6 +22,24 @@ def polynomial(seed, salt, *values):
     return sum(x * 16777619**i for i, x in enumerate(reversed(coefficients))) % 1000000007
 
 
+def check_child1():
+    # Reconstruct the imported seed independently of the Sounio mix loop.
+    # FIELDS[0:2] are immutable catalogue anchors, not computed receipts.
+    instance = polynomial(229, 3137, *FIELDS[2:31], 3, 2, 8, 1, 1, 1, 8, 0,
+                          256, 32, 1000000, 5, *FIELDS[35:45], 47)
+    certificate = polynomial(233, 3163, instance, *FIELDS[35:40], 1, 8, 0,
+                             *FIELDS[40:48])
+    artifact = polynomial(239, 3181, instance, certificate, 39, 1, 2, 8, 0,
+                          *FIELDS[40:45], 47, 255)
+    tail = [FIELDS[i] for i in AUDIT[2:-3]] + [47, 255]
+    replay, revised = (polynomial(241, 3203, value, instance, certificate, *tail)
+                       for value in (FIELDS[0], artifact))
+    if (FIELDS[:2] != (277189357, 29837118) or len(tail) != 29 or
+            (instance, certificate, artifact, replay, revised) !=
+            (7187617, 361973575, 109981354, 777314173, 712656616)):
+        raise SystemExit("unexpected child-1 obligation seed chain")
+
+
 def chain(receipt):
     audit = polynomial(199, 2053, receipt, *(FIELDS[i] for i in AUDIT))
     entry = polynomial(101, 1103, 171, receipt, audit, 1, 171)
@@ -36,6 +54,7 @@ def chain(receipt):
 
 
 if __name__ == "__main__":
+    check_child1()
     published = (455287687, 365381856, 754167191, 785481354, 412187632,
                  953600335, 849717348, 769183626, 438739269)
     revised = (391530755, 602241957, 312353752, 343667915, 970374200,
