@@ -1,0 +1,182 @@
+// demos/year2_wave2_pillars/fermentation_authority.sio
+//
+// Pillar VII — Dedicated epistemic fermentation authority module.
+// Defines phantom path-marker types and a module-private generic
+// `PathKnowledge<T, P>` carrying an RFC 2104 HMAC-SHA256 integrity seal
+// computed via stdlib/crypto/sha256.sio::hmac_sha256.
+//
+// Note: the witness key below is intentionally deterministic and public in
+// source so any verifier can reproduce the integrity seal; this demonstrates
+// module-private opacity (E176) + real HMAC-SHA256 tamper detection, NOT a
+// hardware secret store.
+
+module fermentation_authority
+
+use crypto::sha256::{hmac_sha256, sha256_digest_byte, SHA256Digest}
+
+pub struct DirectAssay { pub marker: i64 }
+pub struct CalibratedDerived { pub marker: i64 }
+pub struct ModelImputed { pub marker: i64 }
+pub struct Simulated { pub marker: i64 }
+pub struct UnknownPath { pub marker: i64 }
+
+// Non-pub struct => module-private constructor and fields (E176 outside this module).
+struct PathKnowledge<T, P> {
+    value: T,
+    path_witness: P,
+    unc_bp: i64,
+    path_tag: i64,
+    row_idx: i64,
+    seal: [u8; 32],
+}
+
+struct DischargedValue {
+    value_f64: f64,
+    unc_bp: i64,
+    source_path_tag: i64,
+    reason_tag: i64,
+}
+
+pub fn path_tag_direct() -> i64 { 4 }
+pub fn path_tag_calibrated() -> i64 { 3 }
+pub fn path_tag_imputed() -> i64 { 2 }
+pub fn path_tag_simulated() -> i64 { 1 }
+pub fn path_tag_unknown() -> i64 { 0 }
+
+pub fn discharge_reason_export() -> i64 { 7101 }
+
+fn ferment_key(key: &![u8; 256]) with Mut, Panic {
+    // Fixed 16-byte ASCII witness key: "SOUNIO-FERMENT26"
+    (*key)[0] = 83 as u8
+    (*key)[1] = 79 as u8
+    (*key)[2] = 85 as u8
+    (*key)[3] = 78 as u8
+    (*key)[4] = 73 as u8
+    (*key)[5] = 79 as u8
+    (*key)[6] = 45 as u8
+    (*key)[7] = 70 as u8
+    (*key)[8] = 69 as u8
+    (*key)[9] = 82 as u8
+    (*key)[10] = 77 as u8
+    (*key)[11] = 69 as u8
+    (*key)[12] = 78 as u8
+    (*key)[13] = 84 as u8
+    (*key)[14] = 50 as u8
+    (*key)[15] = 54 as u8
+}
+
+fn push_i64_be(buf: &![u8; 256], offset: i32, v: i64) with Mut, Panic {
+    var k: i32 = 0
+    while k < 8 {
+        let shift: i32 = (7 - k) * 8
+        (*buf)[(offset + k) as usize] = ((v >> shift) & 255) as u8
+        k = k + 1
+    }
+}
+
+fn compute_seal(val_bits: i64, unc_bp: i64, path_tag: i64, row_idx: i64) -> [u8; 32] with Mut, Panic, Div {
+    var key: [u8; 256] = [0; 256]
+    var msg: [u8; 256] = [0; 256]
+    ferment_key(&!key)
+    push_i64_be(&!msg, 0, val_bits)
+    push_i64_be(&!msg, 8, unc_bp)
+    push_i64_be(&!msg, 16, path_tag)
+    push_i64_be(&!msg, 24, row_idx)
+    let digest: SHA256Digest = hmac_sha256(key, 16, msg, 32)
+    var out: [u8; 32] = [0; 32]
+    var i: i32 = 0
+    while i < 32 {
+        out[i as usize] = (sha256_digest_byte(&digest, i)) as u8
+        i = i + 1
+    }
+    out
+}
+
+fn seals_equal(a: [u8; 32], b: [u8; 32]) -> i64 with Mut, Panic {
+    var diff: i64 = 0
+    var i: i32 = 0
+    while i < 32 {
+        diff = diff | ((a[i as usize] as i64) ^ (b[i as usize] as i64))
+        i = i + 1
+    }
+    if diff == 0 { 1 } else { 0 }
+}
+
+pub fn ferment_join_tag(a: i64, b: i64) -> i64 {
+    if a <= b { a } else { b }
+}
+
+pub fn ferment_direct_assay(val: f64, unc_bp: i64, row_idx: i64) -> PathKnowledge<f64, DirectAssay> with Mut, Panic, Div {
+    let s = compute_seal(f64_to_bits(val), unc_bp, path_tag_direct(), row_idx)
+    PathKnowledge { value: val, path_witness: DirectAssay { marker: 4 }, unc_bp: unc_bp, path_tag: path_tag_direct(), row_idx: row_idx, seal: s }
+}
+
+pub fn ferment_calibrated(val: f64, unc_bp: i64, row_idx: i64) -> PathKnowledge<f64, CalibratedDerived> with Mut, Panic, Div {
+    let s = compute_seal(f64_to_bits(val), unc_bp, path_tag_calibrated(), row_idx)
+    PathKnowledge { value: val, path_witness: CalibratedDerived { marker: 3 }, unc_bp: unc_bp, path_tag: path_tag_calibrated(), row_idx: row_idx, seal: s }
+}
+
+pub fn ferment_model_imputed(val: f64, unc_bp: i64, row_idx: i64) -> PathKnowledge<f64, ModelImputed> with Mut, Panic, Div {
+    let s = compute_seal(f64_to_bits(val), unc_bp, path_tag_imputed(), row_idx)
+    PathKnowledge { value: val, path_witness: ModelImputed { marker: 2 }, unc_bp: unc_bp, path_tag: path_tag_imputed(), row_idx: row_idx, seal: s }
+}
+
+pub fn ferment_simulated(val: f64, unc_bp: i64, row_idx: i64) -> PathKnowledge<f64, Simulated> with Mut, Panic, Div {
+    let s = compute_seal(f64_to_bits(val), unc_bp, path_tag_simulated(), row_idx)
+    PathKnowledge { value: val, path_witness: Simulated { marker: 1 }, unc_bp: unc_bp, path_tag: path_tag_simulated(), row_idx: row_idx, seal: s }
+}
+
+pub fn ferment_unknown(val: f64, unc_bp: i64, row_idx: i64) -> PathKnowledge<f64, UnknownPath> with Mut, Panic, Div {
+    let s = compute_seal(f64_to_bits(val), unc_bp, path_tag_unknown(), row_idx)
+    PathKnowledge { value: val, path_witness: UnknownPath { marker: 0 }, unc_bp: unc_bp, path_tag: path_tag_unknown(), row_idx: row_idx, seal: s }
+}
+
+pub fn consume_direct_assay_ca(pk: PathKnowledge<f64, DirectAssay>) -> i64 with Mut, Panic, Div {
+    let expected = compute_seal(f64_to_bits(pk.value), pk.unc_bp, pk.path_tag, pk.row_idx)
+    if pk.path_tag != path_tag_direct() { return 0 }
+    seals_equal(expected, pk.seal)
+}
+
+pub fn verify_imputed_seal(pk: PathKnowledge<f64, ModelImputed>) -> i64 with Mut, Panic, Div {
+    let expected = compute_seal(f64_to_bits(pk.value), pk.unc_bp, pk.path_tag, pk.row_idx)
+    if pk.path_tag != path_tag_imputed() { return 0 }
+    seals_equal(expected, pk.seal)
+}
+
+pub fn direct_value_f64(pk: PathKnowledge<f64, DirectAssay>) -> f64 { pk.value }
+pub fn imputed_value_f64(pk: PathKnowledge<f64, ModelImputed>) -> f64 { pk.value }
+pub fn direct_unc_bp(pk: PathKnowledge<f64, DirectAssay>) -> i64 { pk.unc_bp }
+pub fn imputed_unc_bp(pk: PathKnowledge<f64, ModelImputed>) -> i64 { pk.unc_bp }
+pub fn direct_seal_prefix_hex_u32(pk: PathKnowledge<f64, DirectAssay>) -> i64 {
+    ((pk.seal[0] as i64) << 24) |
+    ((pk.seal[1] as i64) << 16) |
+    ((pk.seal[2] as i64) << 8) |
+    (pk.seal[3] as i64)
+}
+pub fn imputed_seal_prefix_hex_u32(pk: PathKnowledge<f64, ModelImputed>) -> i64 {
+    ((pk.seal[0] as i64) << 24) |
+    ((pk.seal[1] as i64) << 16) |
+    ((pk.seal[2] as i64) << 8) |
+    (pk.seal[3] as i64)
+}
+
+pub fn simulate_seal_tamper_detected(val: f64, unc_bp: i64, row_idx: i64) -> i64 with Mut, Panic, Div {
+    let pk = ferment_direct_assay(val, unc_bp, row_idx)
+    var tampered = pk.seal
+    tampered[0] = ((tampered[0] as i64) ^ 1) as u8
+    let expected = compute_seal(f64_to_bits(pk.value), pk.unc_bp, pk.path_tag, pk.row_idx)
+    if seals_equal(expected, tampered) == 0 { 1 } else { 0 }
+}
+
+pub fn discharge_direct_assay(pk: PathKnowledge<f64, DirectAssay>, reason: i64) -> DischargedValue with Panic {
+    assert(reason != 0)
+    DischargedValue {
+        value_f64: pk.value,
+        unc_bp: pk.unc_bp,
+        source_path_tag: pk.path_tag,
+        reason_tag: reason,
+    }
+}
+
+pub fn discharged_source_tag(d: DischargedValue) -> i64 { d.source_path_tag }
+pub fn discharged_reason_tag(d: DischargedValue) -> i64 { d.reason_tag }

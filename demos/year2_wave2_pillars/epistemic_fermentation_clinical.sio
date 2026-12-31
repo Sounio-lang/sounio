@@ -1,0 +1,189 @@
+// demos/year2_wave2_pillars/epistemic_fermentation_clinical.sio
+//
+// Pillar VII — Generic PathKnowledge<T, P> & HMAC-SHA256 Epistemic Fermentation
+// on real UCI Cleveland patient data (datasets/san_real_patient/processed.cleveland.data).
+//   - N = 303 rows
+//   - Column 11 (`ca`, fluoroscopy vessels): 299 DirectAssay (176 measured ca=0.0)
+//     vs 4 missing `?` imputed as ModelImputed 0.0 with identical (val=0.0, unc_bp=500).
+//   - Every value carries an RFC 2104 HMAC-SHA256 integrity seal computed inside
+//     the private authority boundary of fermentation_authority.sio.
+
+use fermentation_authority::{
+    DirectAssay,
+    ModelImputed,
+    path_tag_direct,
+    path_tag_imputed,
+    path_tag_simulated,
+    discharge_reason_export,
+    ferment_join_tag,
+    ferment_direct_assay,
+    ferment_model_imputed,
+    consume_direct_assay_ca,
+    verify_imputed_seal,
+    direct_value_f64,
+    imputed_value_f64,
+    direct_unc_bp,
+    imputed_unc_bp,
+    direct_seal_prefix_hex_u32,
+    imputed_seal_prefix_hex_u32,
+    simulate_seal_tamper_detected,
+    discharge_direct_assay,
+    discharged_source_tag,
+    discharged_reason_tag,
+}
+
+fn main() -> i32 with IO, Mut, Panic, Div {
+    let data = read_file("datasets/san_real_patient/processed.cleveland.data")
+    let n: i64 = str_len(data)
+    var rows: i64 = 0
+    var direct_count: i64 = 0
+    var direct_zero_count: i64 = 0
+    var imputed_count: i64 = 0
+    var seals_ok: i64 = 1
+    var first_direct_zero_row: i64 = -1
+    var first_direct_zero_prefix: i64 = 0
+    var first_imputed_row: i64 = -1
+    var first_imputed_prefix: i64 = 0
+
+    var line_start: i64 = 0
+    var pos: i64 = 0
+    while pos <= n {
+        let is_end: bool = pos == n
+        let is_nl: bool = if is_end { true } else { str_char_at(data, pos) == 10 }
+        if is_nl {
+            if pos > line_start {
+                // Extract column 11 (0-indexed, comma-separated)
+                var col: i64 = 0
+                var c_start: i64 = line_start
+                var c_end: i64 = line_start
+                var p: i64 = line_start
+                while p <= pos {
+                    let at_sep: bool = if p == pos { true } else { str_char_at(data, p) == 44 }
+                    if at_sep {
+                        if col == 11 {
+                            c_end = p
+                        }
+                        if col < 11 {
+                            c_start = p + 1
+                        }
+                        col = col + 1
+                    }
+                    p = p + 1
+                }
+                let ch0 = str_char_at(data, c_start)
+                if ch0 == 63 {
+                    // '?' missing fluoroscopy count -> ModelImputed 0.0 (same surface as measured ca=0.0!)
+                    let pk_imp = ferment_model_imputed(0.0, 500, rows)
+                    if verify_imputed_seal(pk_imp) != 1 { seals_ok = 0 }
+                    if first_imputed_row < 0 {
+                        first_imputed_row = rows
+                        first_imputed_prefix = imputed_seal_prefix_hex_u32(pk_imp)
+                    }
+                    imputed_count = imputed_count + 1
+                } else {
+                    // Measured digit '0'..'3' -> DirectAssay
+                    let ca_val: f64 = (ch0 - 48) as f64
+                    let pk_dir = ferment_direct_assay(ca_val, 500, rows)
+                    if consume_direct_assay_ca(pk_dir) != 1 { seals_ok = 0 }
+                    if ch0 == 48 {
+                        if first_direct_zero_row < 0 {
+                            first_direct_zero_row = rows
+                            first_direct_zero_prefix = direct_seal_prefix_hex_u32(pk_dir)
+                        }
+                        direct_zero_count = direct_zero_count + 1
+                    }
+                    direct_count = direct_count + 1
+                }
+                rows = rows + 1
+            }
+            line_start = pos + 1
+        }
+        pos = pos + 1
+    }
+
+    // Same surface check on row 0 (DirectAssay ca=0.0, unc=500) vs first missing row (ModelImputed 0.0, unc=500)
+    let sample_dir = ferment_direct_assay(0.0, 500, 0)
+    let sample_imp = ferment_model_imputed(0.0, 500, 0)
+    let same_surface: i64 = if
+        f64_to_bits(direct_value_f64(sample_dir)) == f64_to_bits(imputed_value_f64(sample_imp)) &&
+        direct_unc_bp(sample_dir) == imputed_unc_bp(sample_imp)
+    { 1 } else { 0 }
+    let distinct_seal_same_row: i64 = if
+        direct_seal_prefix_hex_u32(sample_dir) != imputed_seal_prefix_hex_u32(sample_imp)
+    { 1 } else { 0 }
+    let tamper_detected = simulate_seal_tamper_detected(0.0, 500, 0)
+    let join_ok: i64 = if
+        ferment_join_tag(path_tag_direct(), path_tag_imputed()) == path_tag_imputed() &&
+        ferment_join_tag(path_tag_imputed(), path_tag_simulated()) == path_tag_simulated()
+    { 1 } else { 0 }
+    let dis = discharge_direct_assay(sample_dir, discharge_reason_export())
+    let discharge_ok: i64 = if
+        discharged_source_tag(dis) == path_tag_direct() &&
+        discharged_reason_tag(dis) == discharge_reason_export()
+    { 1 } else { 0 }
+
+    print("CLEVELAND_ROWS=")
+    print_int(rows)
+    print("\n")
+    print("DIRECT_ASSAY_COUNT=")
+    print_int(direct_count)
+    print("\n")
+    print("DIRECT_ZERO_COUNT=")
+    print_int(direct_zero_count)
+    print("\n")
+    print("MODEL_IMPUTED_COUNT=")
+    print_int(imputed_count)
+    print("\n")
+    print("FIRST_DIRECT_ZERO_ROW=")
+    print_int(first_direct_zero_row)
+    print("\n")
+    print("FIRST_DIRECT_ZERO_SEAL_U32=")
+    print_int(first_direct_zero_prefix)
+    print("\n")
+    print("FIRST_IMPUTED_ROW=")
+    print_int(first_imputed_row)
+    print("\n")
+    print("FIRST_IMPUTED_SEAL_U32=")
+    print_int(first_imputed_prefix)
+    print("\n")
+    print("SAMPLE_ROW0_DIRECT_SEAL_U32=")
+    print_int(direct_seal_prefix_hex_u32(sample_dir))
+    print("\n")
+    print("SAMPLE_ROW0_IMPUTED_SEAL_U32=")
+    print_int(imputed_seal_prefix_hex_u32(sample_imp))
+    print("\n")
+    print("SEALS_VERIFIED=")
+    print_int(seals_ok)
+    print("\n")
+    print("SAME_SURFACE=")
+    print_int(same_surface)
+    print("\n")
+    print("DISTINCT_SEAL_SAME_ROW=")
+    print_int(distinct_seal_same_row)
+    print("\n")
+    print("TAMPER_DETECTED=")
+    print_int(tamper_detected)
+    print("\n")
+    print("JOIN_NO_UPGRADE=")
+    print_int(join_ok)
+    print("\n")
+    print("DISCHARGE_OK=")
+    print_int(discharge_ok)
+    print("\n")
+
+    if rows == 303 &&
+       direct_count == 299 &&
+       direct_zero_count == 176 &&
+       imputed_count == 4 &&
+       seals_ok == 1 &&
+       same_surface == 1 &&
+       distinct_seal_same_row == 1 &&
+       tamper_detected == 1 &&
+       join_ok == 1 &&
+       discharge_ok == 1 {
+        println("EPISTEMIC_FERMENTATION PASS")
+        return 0
+    }
+    println("EPISTEMIC_FERMENTATION FAIL")
+    1
+}
