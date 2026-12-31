@@ -37,6 +37,13 @@ dir=$(mktemp -d)
   Two certificates with identical readings have different identities.
   The example deliberately acquires y and z from the same bit. Replacing
   the imported helper by x²y − x²z must still fail at the solver boundary.
+* Precision obligations are collected independently from coefficients.
+  For example, if a projected sum of x and y has ceiling zero, including
+  its square and subtracting the same square leaves both budgets at zero.
+  This also applies through linear intermediates. A referenced source
+  remains eligible for the query even if its entire contribution cancels.
+  Signed subtraction checks the final difference, so MIN minus MIN can
+  produce zero while zero minus MIN remains invalid.
 * The checker validates reads and interval arithmetic before accepting the
   simplified result. Cancellation cannot legalize a future read, erase a
   mixture of raw and projected reads, or rescue an overflowing intermediate.
@@ -66,3 +73,10 @@ memory, checked arithmetic and code generation is exercised by tests.
 The gate compares four histories at degrees 3, 4, 7, 16, 31 and 62, checks
 both cubic and quartic cancellation against the robust plan, and exercises
 overflow with zero and unit values on both sides of the representable boundary.
+
+The direct, transitive and source-reachability controls compare all plan
+fields against four histories each from the pre-polynomial compiler at
+`a36a68bd93`. The Lean proofs `union_mem` and `ceilings_preserved` model
+the union of projected bindings and preservation of their constraints.
+`subtraction_guard` proves the range test for subtraction of signed 64-bit
+coefficients. The tests check the implementation of those operations.

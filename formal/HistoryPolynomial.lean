@@ -89,6 +89,37 @@ theorem separate (x y z : Int) : x*x*y - x*x*z = x*x*(y-z) := by grind
 #print axioms collect_eval
 #print axioms cancel
 #print axioms separate
+-- Separate the obligations of evaluating an expression from its denotation.
+-- Equal projected identities coalesce even if their coefficients cancel.
+inductive UnionRefs : List Nat → List Nat → List Nat → Prop where
+  | leftEnd (ys) : UnionRefs [] ys ys
+  | rightEnd (xs) : UnionRefs xs [] xs
+  | left {xs ys zs k} : UnionRefs xs ys zs → UnionRefs (k::xs) ys (k::zs)
+  | right {xs ys zs k} : UnionRefs xs ys zs → UnionRefs xs (k::ys) (k::zs)
+  | same {xs ys zs k} : UnionRefs xs ys zs → UnionRefs (k::xs) (k::ys) (k::zs)
+
+theorem union_mem {xs ys zs} (h : UnionRefs xs ys zs) (id : Nat) :
+    id ∈ zs ↔ id ∈ xs ∨ id ∈ ys := by
+  induction h <;> simp_all <;> grind
+
+theorem ceilings_preserved {xs ys zs} (h : UnionRefs xs ys zs)
+    (charge cap : Nat → Nat) :
+    (∀ i ∈ zs, charge i ≤ cap i) ↔
+    (∀ i ∈ xs, charge i ≤ cap i) ∧ (∀ i ∈ ys, charge i ≤ cap i) := by
+  simp only [union_mem h]
+  grind
+
+theorem subtraction_guard (a b : Int)
+    (ha : -9223372036854775808 ≤ a ∧ a ≤ 9223372036854775807)
+    (hb : -9223372036854775808 ≤ b ∧ b ≤ 9223372036854775807) :
+    (if b < 0 then a ≤ 9223372036854775807 + b else -9223372036854775808 + b ≤ a) ↔
+    -9223372036854775808 ≤ a-b ∧ a-b ≤ 9223372036854775807 := by
+  split <;> omega
+
+#print axioms union_mem
+#print axioms ceilings_preserved
+#print axioms subtraction_guard
+
 
 def rows : IO Unit := do
   for degree in [3,4,7,16,31,62] do

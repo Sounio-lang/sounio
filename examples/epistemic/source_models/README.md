@@ -23,6 +23,12 @@ pub fn loss(missing: i64, scheduled: i64) -> i64 {
 }
 ```
 
+[snapshot.sio](snapshot.sio) starts with three missing observations. The
+last argument changes that local variable to four and returns the scheduled
+count of twenty. The model uses the original three, so both the writer
+and the two independent read paths return 150 parts per thousand. The
+record matches the literal-input writer byte for byte.
+
 [main.sio](main.sio) imports both declarations. A literal proof
 `finite_evidence(42,loss,1,20)` yields a `FiniteEvidence<loss,S42>`.
 Freezing gives `EvidencePayload<loss,Result,i64,S42>`. A different model
@@ -165,3 +171,16 @@ expansion accounting. [Arm64LabelFixups.lean](../../../formal/Arm64LabelFixups.l
 covers scratch layout, aligned displacement arithmetic and the bound on
 ELF metadata after the page-aligned payload. The theorems
 do not establish full compiler correctness.
+
+## Model bodies and compilation
+
+Negative integer constants in a model use subtraction from zero in the V4
+instruction stream. Observations still have to be nonnegative. The ontology
+checker shares the current compilation’s model registry during validation.
+
+An imported formula can change without changing its signature. For programs
+using evidence operations, the compiler includes the module graph’s bodies
+in the shared type-checking and IR cache keys. This can rebuild unrelated
+consumers in the same graph. Ordinary programs retain signature-based
+invalidation. The gate changes the imported scale from 1000 to 2000 and
+checks that an unchanged caller moves from 150 to 300 on the same cache.

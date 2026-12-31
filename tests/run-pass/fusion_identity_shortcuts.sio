@@ -1,0 +1,64 @@
+//@ run-pass
+//@ expect-stdout: FUSION SHORTCUTS PASS
+use hardware::epistemic_kulisch_tmr::{EpistemicSiliconVote, condition_on_hardware_syndrome}
+use epistemic::correlation::{correlated_from_source, correlated_set_residual, correlated_variance, combine_correlated}
+use epistemic::fusion_identity::{Fused, fusion_observation, fusion_weight, fuse_joint2, fuse_seq, fuse_seq_overlap}
+use epistemic::selective_fusion::{justify_conditional_covariance, numerical_source, selective_fuse_polyhedral}
+
+fn expect_var(label: string, r: Fused, target: f64) -> i32 with IO {
+    let d = correlated_variance(r.cv) - target
+    if r.status == 0 && d < 1.0e-14 && d > -1.0e-14 { return 0 }
+    print(label)
+    print_f64(correlated_variance(r.cv))
+    println("")
+    1
+}
+
+fn main() -> i32 with IO, Mut, Div, Panic {
+    var errors: i32 = 0
+    let x = correlated_from_source(1.0, 21, 1.0, 1.0)
+    let y = correlated_from_source(1.2, 22, 1.0, 1.0)
+    let a = fusion_observation(1, x)
+    let b = fusion_observation(2, y)
+    let c = fusion_observation(3, correlated_from_source(1.1, 23, 1.0, 1.0))
+    let tie = fuse_joint2(a, fusion_observation(2, correlated_from_source(2.0, 21, 1.0, 1.0)))
+    if tie.status != 0 || fusion_weight(tie,1) != 0.5 || fusion_weight(tie,2) != 0.5 { return 1 }
+    let pair = fuse_joint2(a,b)
+    let vote = EpistemicSiliconVote { voted_bits: 0, syndrome: 0, status: 0, disagree_limbs: 0, lane_mask: 0 }
+    let h = condition_on_hardware_syndrome(pair,vote,0.125,1.0)
+    let k = justify_conditional_covariance(pair,0.125)
+    errors = errors + expect_var("P2 ",fuse_joint2(h,k),0.5625)
+    errors = errors + expect_var("P2 reverse ",fuse_joint2(k,h),0.5625)
+    var i = 0
+    while i < 2 {
+        let conf = if i == 0 { 0.5 } else { 0.9 }
+        let u = fusion_observation(1,correlated_set_residual(correlated_from_source(1.0,31,0.0,conf),4.0))
+        let v = fusion_observation(2,correlated_from_source(2.0,32,1.0,0.9))
+        errors = errors + expect_var("P3 ",fuse_seq(u,v),0.8)
+        errors = errors + expect_var("P3 reverse ",fuse_seq(v,u),0.8)
+        i = i + 1
+    }
+    let selected = selective_fuse_polyhedral(a,b,0.0)
+    if selected.status != 0 || selected.solver.is_bound || selected.input.is_bound {
+        println("P4 stale certificate")
+        errors = errors + 1
+    }
+    let nc = numerical_source(c,1.0)
+    let left = fuse_seq(numerical_source(a,1.0),nc)
+    let right = fuse_seq(numerical_source(b,1.0),nc)
+    if fuse_seq_overlap(left,right,nc).status != 3 {
+        println("P6 missing R3")
+        errors = errors + 1
+    }
+    let e = fusion_observation(1,combine_correlated(x,y,1.0,0.0,1.0))
+    let f = fusion_observation(2,combine_correlated(x,y,0.0,2.0,1.2))
+    let g = fusion_observation(3,combine_correlated(x,y,1.0,1.0,1.1))
+    let j = fuse_joint2(e,f)
+    let plain = fuse_joint2(j,g)
+    let zero = fuse_joint2(numerical_source(j,0.0),g)
+    errors = errors + expect_var("P7 ",zero,0.0)
+    if plain.status != 0 || zero.cv.value != plain.cv.value || correlated_variance(zero.cv) != correlated_variance(plain.cv) { errors = errors + 1 }
+    if errors != 0 { return 1 }
+    println("FUSION SHORTCUTS PASS")
+    0
+}

@@ -151,16 +151,28 @@ for args in 'x: i64, y: f64' 'x: f64, y: f64, z: f64' \
   expect_refusal "$WORKDIR/bad.sio" 'unsupported ABI in declared FFI binding bad'
 done
 
-cat >"$WORKDIR/unsupported_soir.sio" <<'SIO'
+cat >"$WORKDIR/declared_ffi.sio" <<'SIO'
 extern "C" from "libm.so.6" { fn cbrt(x: f64) -> f64 }
 fn main() -> i32 with IO {
     if cbrt(8.0) < 1.99 { return 1 }
     0
 }
 SIO
-for mode in --ir-dump --ir-roundtrip --emit-obj --emit-so; do
-  expect_refusal "$WORKDIR/unsupported_soir.sio" 'declared FFI library binding' "$mode"
+for mode in --ir-dump --ir-roundtrip; do
+  "$RAW" "$mode" "$WORKDIR/declared_ffi.sio" >"$WORKDIR/soir.log" 2>&1 || { cat "$WORKDIR/soir.log" >&2; exit 1; }
+  grep -Eq "^${mode#--}: (OK )?bytes=[1-9]" "$WORKDIR/soir.log"
 done
+# The object carries the loader relocations and SONAMEs. Link it with
+# a stock toolchain and execute all four signatures from the source above.
+"$RAW" --emit-obj "$WORKDIR/declared.sio" -o "$WORKDIR/declared.o"
+readelf -Wr "$WORKDIR/declared.o" >"$WORKDIR/relocs"
+for loader in dlopen dlinfo dlsym dladdr1 dlclose; do
+  grep -Eq "R_X86_64_GOTPCREL[[:space:]].* $loader - 4$" "$WORKDIR/relocs"
+done
+gcc -Wl,-z,noexecstack "$WORKDIR/declared.o" -Wl,--no-as-needed -L"$WORKDIR" -ld04_custom -lm -ldl -o "$WORKDIR/from-object"
+object_output=$("$WORKDIR/from-object")
+[[ $object_output == D04_DECLARED_LIBRARIES_OK ]]
+
 
 cat >"$WORKDIR/conflicting.sio" <<'SIO'
 extern "C" from "libd04_a.so" { fn d04_inc(x: i64) -> i64 }
