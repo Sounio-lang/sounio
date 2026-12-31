@@ -5,12 +5,15 @@ use check::owl_el::*
 // scripts/dev/refresh_lean_seed.sh and the committed bootstrap compiler.
 
 // ─── Global buffers ───
-var SRC: [i8; 16777216] = [0; 16777216]
+var SRC: [i8; 25165824] = [0; 25165824]
 var SRC_LEN: i64 = 0
 // Capacity of SRC, as a name rather than a literal repeated at each writer.
 // append_src_lit carried its own copy of an older 2 MiB bound long after SRC
 // was raised to 16 MiB, and silently truncated everything past it.
-var SRC_CAP: i64 = 16777216
+// Imports, generated names and the native prelude share a 24 MiB arena.
+// Individual source files retain their original 16 MiB budget.
+var SRC_CAP: i64 = 25165824
+var SRC_FILE_CAP: i64 = 16777216
 // Set when a write to SRC was dropped for lack of room. Checked where IO is
 // available; append_src_lit itself has no IO in its effect row.
 var SRC_OVERFLOW: i64 = 0
@@ -1002,8 +1005,8 @@ fn st_find(hash: i64) -> i64 with Panic, Mut {
 // scanned once; queries inspect at most the remaining 255 bytes. Appending SRC
 // extends the index. Replacing existing bytes must reset it (see main and
 // strip_extern_blocks); token renaming only appends and needs no invalidation.
-// 16 MiB SRC / 256 + the terminal boundary, not an import-count limit.
-var SRC_FILE_PREFIX: [i64; 65537] = [0; 65537]
+// 24 MiB SRC / 256 + the terminal boundary, not an import-count limit.
+var SRC_FILE_PREFIX: [i64; 98305] = [0; 98305]
 var SRC_FILE_INDEXED: i64 = 0
 var SRC_FILE_LAST: i64 = 0
 
@@ -60080,7 +60083,7 @@ fn resolve_imports() with IO, Mut, Panic, Div {
                 print_imp_path()
                 print("\n")
             } else {
-                if fsz <= 0 || fsz >= 16777216 {
+                if fsz <= 0 || fsz >= SRC_FILE_CAP {
                     print("warning: import size invalid; using read count for ")
                     print_imp_path()
                     print("\n")
@@ -60116,7 +60119,7 @@ fn resolve_imports() with IO, Mut, Panic, Div {
                         print("error[E226]: import path table full: ")
                         print_imp_path()
                         print("\n")
-                    } else if copy_len >= 16777216 || SRC_LEN + fp_len + copy_len + 3 >= 16777216 {
+                    } else if copy_len >= SRC_FILE_CAP || SRC_LEN + fp_len + copy_len + 3 >= SRC_CAP {
                         IMPORT_RESOLUTION_FAILED = 1
                         print("error[E227]: import too large for SRC buffer: ")
                         print_imp_path()
@@ -60138,7 +60141,7 @@ fn resolve_imports() with IO, Mut, Panic, Div {
                         SRC[SRC_LEN as usize] = 2
                         SRC_LEN = SRC_LEN + 1
                         var ci: i64 = 0
-                        while ci < copy_len && SRC_LEN + ci < 16777216 {
+                        while ci < copy_len && SRC_LEN + ci < SRC_CAP {
                             SRC[(SRC_LEN + ci) as usize] = raw[ci as usize]
                             ci = ci + 1
                         }
@@ -60790,6 +60793,14 @@ fn main() -> i64 with IO, Mut, Panic, Div, Alloc {
     src_file_marker_index_reset()
     let raw = read_file(src)
     let sz = file_size(src)
+    if sz > SRC_FILE_CAP {
+        print("error: source too large: ")
+        print_int(sz)
+        print(" bytes exceeds single-file limit of ")
+        print_int(SRC_FILE_CAP)
+        print("\n")
+        return 1
+    }
     var i: i64 = 0
     while i < sz && i < SRC_CAP { SRC[i as usize] = str_char_at(raw, i) as i8; i = i + 1 }
     SRC_LEN = if sz < SRC_CAP { sz } else { SRC_CAP }
