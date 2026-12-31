@@ -46,7 +46,7 @@ There is no hidden state. A function takes the generator and returns it, advance
 
 - Write imports as `random::distributions`, not `stdlib::random::distributions`. A program that uses both spellings loads the file twice.
 - Pass generators around as `PcgState`. `Pcg64`, `DstPcg64` and `SmpPcg64` are earlier names of it that do not work in the signatures of your own functions.
-- In a hot loop, `pcg_next_f64_into(&!g)` advances the generator in place. It gives the same stream as `dst_pcg64_next_f64` and took less than half the time for 10 million draws.
+- In a hot loop, `pcg_next_f64_into(&!g)` advances the generator in place. It gives the same stream as `dst_pcg64_next_f64` without building a new state for each draw.
 - `smp_shuffle_f64` and `shuffle_i64` reorder the array they are given. `rng_shuffle` returns a reordered copy.
 - `poisson_sample` rounds a normal draw from rate 30 up. For exact counts use `poisson_count_draw` in `stats::checked_count_sampling`.
 - Constructors do not check their parameters: a shape or rate that is not positive gives infinite, NaN or meaningless draws, not an error.

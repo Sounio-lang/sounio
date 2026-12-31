@@ -2,9 +2,9 @@
 //@ requires: madaros
 //@ expect-stdout-contains: RANDOM_SAMPLING_UTILITIES_PASS
 // Every function of stdlib/random/sampling.sio, and normal_sample_pair, seed 42.
-// The expected values come from a Python implementation on the raw stream of
-// numpy.random.PCG64 2.5.3 with the same state. The seed is fixed, so the result is
-// the same on every run. lean_single has no growable arrays, which this module
+// The expected values come from tests/reference/random_samplers_reference.cpp, a
+// C++23 implementation of the published algorithms. The seed is fixed, so the
+// result is the same on every run. lean_single has no growable arrays, which this module
 // builds, and cannot read the third element of a tuple.
 
 use random::pcg64_core::{PcgState}
@@ -47,6 +47,17 @@ fn check_near(tag: i64, got: f64, want: f64) -> i64 with IO {
 
 // The next raw output tells how many draws a function has consumed.
 fn next_raw(rng: PcgState) -> i64 { return smp_pcg64_next_i64(rng).1 }
+
+// The raw output after `n` draws from seed 42.
+fn next_after(n: i64) -> i64 with Mut {
+    var g = smp_pcg64_new(42)
+    var i: i64 = 0
+    while i < n {
+        g = smp_pcg64_next_i64(g).0
+        i = i + 1
+    }
+    return next_raw(g)
+}
 
 fn first_raw() -> i64 { 2915081201720324186 }
 
@@ -172,6 +183,34 @@ fn test_weighted() -> i64 with IO, Mut {
         i = i + 1
     }
     fails = fails + check_true(435, same && ones > 400 && ones < 600)
+
+    // The smallest positive f64 as a weight: u * total rounds up to the total for
+    // half of the uniforms, and still an index of weight 0 is never chosen.
+    var least = 1.0
+    i = 0
+    while i < 1074 {
+        least = 0.5 * least
+        i = i + 1
+    }
+    fails = fails + check_true(436, least > 0.0 && 0.5 * least == 0.0)
+    let faint: [f64] = [least, 0.0]
+    let faint_pair: [f64] = [least, 2.0 * least, 0.0]
+    var zeroth = true
+    ones = 0
+    g = smp_pcg64_new(42)
+    i = 0
+    while i < 1000 {
+        let r = sample_weighted_index(faint, g)
+        let q = sample_weighted_index(faint_pair, g)
+        if r.1 != 0 { zeroth = false }
+        if q.1 == 1 { ones = ones + 1 }
+        if q.1 == 2 { zeroth = false }
+        g = r.0
+        i = i + 1
+    }
+    fails = fails + check_true(437, zeroth)
+    fails = fails + check_true(438, ones == 630)
+    fails = fails + check_true(439, next_raw(g) == next_after(1000))
 
     // Without a positive total weight there is nothing to choose by.
     let zeros: [f64] = [0.0, 0.0, 0.0]
