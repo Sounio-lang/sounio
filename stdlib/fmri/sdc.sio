@@ -1,0 +1,303 @@
+// Susceptibility distortion correction field (L11/B9, design:
+// experiments/l11_b8/DESIGN.md). The displacement is a tensor-
+// product cubic B-spline along the phase-encoding (PE) axis
+// only: u(x) in millimetres, coefficients on a coarse control
+// grid spanning the volume. Field estimation (Gauss-Newton
+// against the boundary objective with a bending-energy prior)
+// is a separate entry point; this module owns the field
+// representation, its analytic PE derivative and the unwarp
+// resampling.
+//
+// Conventions. The distorted observation D is the true image U
+// displaced along PE: signal from true position x is observed
+// at x + u(x). Unwarping therefore samples
+// U(x) = D(x + u(x) e_pe), with optional Jacobian modulation
+// U(x) *= |1 + du/dpe| compensating pile-up/stretch. Control
+// grids map voxel coordinate q in [0, n-1] to grid coordinate
+// q*(nc-1)/(n-1) independently per axis, indices clamped.
+
+use math::pure::{abs, is_finite}
+use collections::numeric_buffer::{
+    NumericBuffer, numeric_buffer_resize, numeric_buffer_len,
+    numeric_buffer_at, numeric_buffer_set
+}
+use fmri::nifti::{
+    NiftiVolume, nifti_volume_status, nifti_volume_at, nifti_volume_voxel, nifti_volume_set
+}
+
+pub const SDC_OK: i64 = 0
+pub const SDC_ERR_SHAPE: i64 = 1     // volume/coefficient shape mismatch
+pub const SDC_ERR_BUFFER: i64 = 2    // caller buffer failure
+pub const SDC_ERR_NUMERIC: i64 = 3   // non-finite coefficient or foldover
+pub const SDC_ERR_AFFINE: i64 = 4    // affine not axis-aligned
+
+pub const SDC_MAX_CTRL: i64 = 64     // per-axis control-point cap
+pub const SDC_UMAX_MM: f64 = 8.0     // design displacement bound
+
+fn sdc_clamp_i(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    v
+}
+
+// Uniform cubic B-spline basis at t in [0,1] (w0..w3) and its
+// derivative with respect to t (d0..d3).
+fn sdc_basis(t: f64, w: &![f64; 4]) with Mut, Panic, Div {
+    let t2 = t * t
+    let t3 = t2 * t
+    let u = 1.0 - t
+    w[0] = u * u * u / 6.0
+    w[1] = (3.0 * t3 - 6.0 * t2 + 4.0) / 6.0
+    w[2] = (0.0 - 3.0 * t3 + 3.0 * t2 + 3.0 * t + 1.0) / 6.0
+    w[3] = t3 / 6.0
+}
+
+fn sdc_basis_d(t: f64, d: &![f64; 4]) with Mut, Panic, Div {
+    let u = 1.0 - t
+    d[0] = 0.0 - u * u * 0.5
+    d[1] = (3.0 * t * t - 4.0 * t) * 0.5
+    d[2] = (0.0 - 3.0 * t * t + 2.0 * t + 1.0) * 0.5
+    d[3] = t * t * 0.5
+}
+
+// Grid coordinate decomposition for one axis: voxel q (real) in
+// a volume of size n with nc control points -> base cell index
+// and per-neighbour weights (and derivatives when want_d).
+fn sdc_axis(q: f64, n: i64, nc: i64, base_out: &![i64; 1], w: &![f64; 4], d: &![f64; 4], want_d: bool) with Mut, Panic, Div {
+    var g = 0.0
+    if n > 1 && nc > 1 {
+        g = q * ((nc - 1) as f64) / ((n - 1) as f64)
+    }
+    var cell = g as i64
+    if (cell as f64) > g { cell = cell - 1 }
+    if cell < 0 { cell = 0 }
+    if cell > nc - 1 { cell = nc - 1 }
+    var t = g - (cell as f64)
+    if t < 0.0 { t = 0.0 }
+    if t > 1.0 { t = 1.0 }
+    if cell == nc - 1 && nc > 1 {
+        cell = nc - 2
+        t = 1.0
+    }
+    base_out[0] = cell - 1
+    sdc_basis(t, w)
+    if want_d {
+        sdc_basis_d(t, d)
+    } else {
+        d[0] = 0.0
+        d[1] = 0.0
+        d[2] = 0.0
+        d[3] = 0.0
+    }
+}
+
+fn sdc_validate(vol: &NiftiVolume, coeffs: &NumericBuffer, ncx: i64, ncy: i64, ncz: i64, pe_axis: i64) -> i64 with Mut, Panic {
+    if nifti_volume_status(vol) != 0 { return SDC_ERR_SHAPE }
+    if pe_axis < 0 || pe_axis > 2 { return SDC_ERR_SHAPE }
+    if ncx < 2 || ncy < 2 || ncz < 2 { return SDC_ERR_SHAPE }
+    if ncx > SDC_MAX_CTRL || ncy > SDC_MAX_CTRL || ncz > SDC_MAX_CTRL { return SDC_ERR_SHAPE }
+    if numeric_buffer_len(coeffs) != ncx * ncy * ncz { return SDC_ERR_SHAPE }
+    if !(vol.dx_mm > 0.0) || !(vol.dy_mm > 0.0) || !(vol.dz_mm > 0.0) { return SDC_ERR_SHAPE }
+    SDC_OK
+}
+
+// Displacement u in mm at voxel-space point (x,y,z). coeffs are
+// indexed i + ncx*(j + ncy*k).
+pub fn sdc_field_at(vol: &NiftiVolume, coeffs: &NumericBuffer, ncx: i64, ncy: i64, ncz: i64, x: f64, y: f64, z: f64) -> f64 with Mut, Panic, Div {
+    var bx: [i64; 1] = [0]
+    var by: [i64; 1] = [0]
+    var bz: [i64; 1] = [0]
+    var wx: [f64; 4] = [0.0; 4]
+    var wy: [f64; 4] = [0.0; 4]
+    var wz: [f64; 4] = [0.0; 4]
+    var dd: [f64; 4] = [0.0; 4]
+    sdc_axis(x, vol.nx, ncx, &!bx, &!wx, &!dd, false)
+    sdc_axis(y, vol.ny, ncy, &!by, &!wy, &!dd, false)
+    sdc_axis(z, vol.nz, ncz, &!bz, &!wz, &!dd, false)
+    var acc = 0.0
+    var kz: i64 = 0
+    while kz < 4 {
+        let cz2 = sdc_clamp_i(bz[0] + kz, 0, ncz - 1)
+        var ky: i64 = 0
+        while ky < 4 {
+            let cy2 = sdc_clamp_i(by[0] + ky, 0, ncy - 1)
+            var kx: i64 = 0
+            while kx < 4 {
+                let cx2 = sdc_clamp_i(bx[0] + kx, 0, ncx - 1)
+                let c = numeric_buffer_at(coeffs, cx2 + ncx * cy2 + ncx * ncy * cz2)
+                acc = acc + wx[kx as usize] * wy[ky as usize] * wz[kz as usize] * c
+                kx = kx + 1
+            }
+            ky = ky + 1
+        }
+        kz = kz + 1
+    }
+    acc
+}
+
+// Analytic derivative du/d(pe_mm) at a voxel-space point.
+pub fn sdc_field_deriv_pe(vol: &NiftiVolume, coeffs: &NumericBuffer, ncx: i64, ncy: i64, ncz: i64, pe_axis: i64, x: f64, y: f64, z: f64) -> f64 with Mut, Panic, Div {
+    var bx: [i64; 1] = [0]
+    var by: [i64; 1] = [0]
+    var bz: [i64; 1] = [0]
+    var wx: [f64; 4] = [0.0; 4]
+    var wy: [f64; 4] = [0.0; 4]
+    var wz: [f64; 4] = [0.0; 4]
+    var dxv: [f64; 4] = [0.0; 4]
+    var dyv: [f64; 4] = [0.0; 4]
+    var dzv: [f64; 4] = [0.0; 4]
+    sdc_axis(x, vol.nx, ncx, &!bx, &!wx, &!dxv, pe_axis == 0)
+    sdc_axis(y, vol.ny, ncy, &!by, &!wy, &!dyv, pe_axis == 1)
+    sdc_axis(z, vol.nz, ncz, &!bz, &!wz, &!dzv, pe_axis == 2)
+    // dg/dq_vox per PE axis, then /spacing for per-mm.
+    var dg = 0.0
+    var dsp = 1.0
+    if pe_axis == 0 {
+        if vol.nx > 1 && ncx > 1 { dg = ((ncx - 1) as f64) / ((vol.nx - 1) as f64) }
+        dsp = vol.dx_mm
+    }
+    if pe_axis == 1 {
+        if vol.ny > 1 && ncy > 1 { dg = ((ncy - 1) as f64) / ((vol.ny - 1) as f64) }
+        dsp = vol.dy_mm
+    }
+    if pe_axis == 2 {
+        if vol.nz > 1 && ncz > 1 { dg = ((ncz - 1) as f64) / ((vol.nz - 1) as f64) }
+        dsp = vol.dz_mm
+    }
+    var acc = 0.0
+    var kz: i64 = 0
+    while kz < 4 {
+        let cz2 = sdc_clamp_i(bz[0] + kz, 0, ncz - 1)
+        var ky: i64 = 0
+        while ky < 4 {
+            let cy2 = sdc_clamp_i(by[0] + ky, 0, ncy - 1)
+            var kx: i64 = 0
+            while kx < 4 {
+                let cx2 = sdc_clamp_i(bx[0] + kx, 0, ncx - 1)
+                let c = numeric_buffer_at(coeffs, cx2 + ncx * cy2 + ncx * ncy * cz2)
+                var axw = wx[kx as usize]
+                var ayw = wy[ky as usize]
+                var azw = wz[kz as usize]
+                if pe_axis == 0 { axw = dxv[kx as usize] }
+                if pe_axis == 1 { ayw = dyv[ky as usize] }
+                if pe_axis == 2 { azw = dzv[kz as usize] }
+                acc = acc + axw * ayw * azw * c
+                kx = kx + 1
+            }
+            ky = ky + 1
+        }
+        kz = kz + 1
+    }
+    acc * dg / dsp
+}
+
+// Trilinear sample of one timepoint plane held in scratch.
+fn sdc_sample_plane(vol: &NiftiVolume, plane: &NumericBuffer, x: f64, y: f64, z: f64) -> f64 with Mut, Panic {
+    if x < 0.0 || y < 0.0 || z < 0.0 { return 0.0 }
+    if x > ((vol.nx - 1) as f64) || y > ((vol.ny - 1) as f64) || z > ((vol.nz - 1) as f64) { return 0.0 }
+    var x0 = x as i64
+    var y0 = y as i64
+    var z0 = z as i64
+    if x0 > vol.nx - 2 { x0 = vol.nx - 2 }
+    if y0 > vol.ny - 2 { y0 = vol.ny - 2 }
+    if z0 > vol.nz - 2 { z0 = vol.nz - 2 }
+    if x0 < 0 { x0 = 0 }
+    if y0 < 0 { y0 = 0 }
+    if z0 < 0 { z0 = 0 }
+    let fx = x - (x0 as f64)
+    let fy = y - (y0 as f64)
+    let fz = z - (z0 as f64)
+    let nx = vol.nx
+    let ny = vol.ny
+    let c000 = numeric_buffer_at(plane, x0 + nx * y0 + nx * ny * z0)
+    let c100 = numeric_buffer_at(plane, x0 + 1 + nx * y0 + nx * ny * z0)
+    let c010 = numeric_buffer_at(plane, x0 + nx * (y0 + 1) + nx * ny * z0)
+    let c110 = numeric_buffer_at(plane, x0 + 1 + nx * (y0 + 1) + nx * ny * z0)
+    let c001 = numeric_buffer_at(plane, x0 + nx * y0 + nx * ny * (z0 + 1))
+    let c101 = numeric_buffer_at(plane, x0 + 1 + nx * y0 + nx * ny * (z0 + 1))
+    let c011 = numeric_buffer_at(plane, x0 + nx * (y0 + 1) + nx * ny * (z0 + 1))
+    let c111 = numeric_buffer_at(plane, x0 + 1 + nx * (y0 + 1) + nx * ny * (z0 + 1))
+    let v00 = c000 + (c100 - c000) * fx
+    let v10 = c010 + (c110 - c010) * fx
+    let v01 = c001 + (c101 - c001) * fx
+    let v11 = c011 + (c111 - c011) * fx
+    let v0 = v00 + (v10 - v00) * fy
+    let v1 = v01 + (v11 - v01) * fy
+    v0 + (v1 - v0) * fz
+}
+
+// In-place unwarp of every timepoint: U(x) = D(x + u(x) e_pe),
+// trilinear, zeros outside the field of view. With modulate,
+// intensities scale by |1 + du/dpe|; a non-positive Jacobian
+// (foldover) is a numeric refusal before any voxel is written.
+// Coefficients beyond the design bound |u| <= SDC_UMAX_MM are
+// refused. scratch holds one timepoint plane.
+pub fn sdc_unwarp_volume(vol: &!NiftiVolume, coeffs: &NumericBuffer, ncx: i64, ncy: i64, ncz: i64, pe_axis: i64, modulate: bool, scratch: &!NumericBuffer) -> i64 with Alloc, Mut, Panic, Div {
+    let st = sdc_validate(vol, coeffs, ncx, ncy, ncz, pe_axis)
+    if st != SDC_OK { return st }
+    var ci: i64 = 0
+    while ci < numeric_buffer_len(coeffs) {
+        let c = numeric_buffer_at(coeffs, ci)
+        if !is_finite(c) || abs(c) > SDC_UMAX_MM { return SDC_ERR_NUMERIC }
+        ci = ci + 1
+    }
+    var dsp = vol.dy_mm
+    if pe_axis == 0 { dsp = vol.dx_mm }
+    if pe_axis == 2 { dsp = vol.dz_mm }
+    // Foldover pre-check on the voxel grid (derivative only
+    // matters when modulating, but a folded field is invalid
+    // either way for a displacement model).
+    var z: i64 = 0
+    while z < vol.nz {
+        var y: i64 = 0
+        while y < vol.ny {
+            var x: i64 = 0
+            while x < vol.nx {
+                let dv = sdc_field_deriv_pe(vol, coeffs, ncx, ncy, ncz, pe_axis, x as f64, y as f64, z as f64)
+                if !is_finite(dv) || 1.0 + dv <= 0.0 { return SDC_ERR_NUMERIC }
+                x = x + 1
+            }
+            y = y + 1
+        }
+        z = z + 1
+    }
+    let nvox = vol.nx * vol.ny * vol.nz
+    if numeric_buffer_resize(scratch, nvox) != 0 { return SDC_ERR_BUFFER }
+    var t: i64 = 0
+    while t < vol.nt {
+        var i: i64 = 0
+        while i < nvox {
+            if numeric_buffer_set(scratch, i, nifti_volume_at(vol, t * nvox + i)) != 0 { return SDC_ERR_BUFFER }
+            i = i + 1
+        }
+        z = 0
+        while z < vol.nz {
+            var y2: i64 = 0
+            while y2 < vol.ny {
+                var x2: i64 = 0
+                while x2 < vol.nx {
+                    let u = sdc_field_at(vol, coeffs, ncx, ncy, ncz, x2 as f64, y2 as f64, z as f64)
+                    let sh = u / dsp
+                    var sx = x2 as f64
+                    var sy = y2 as f64
+                    var sz = z as f64
+                    if pe_axis == 0 { sx = sx + sh }
+                    if pe_axis == 1 { sy = sy + sh }
+                    if pe_axis == 2 { sz = sz + sh }
+                    var v = sdc_sample_plane(vol, scratch, sx, sy, sz)
+                    if modulate {
+                        let dv = sdc_field_deriv_pe(vol, coeffs, ncx, ncy, ncz, pe_axis, x2 as f64, y2 as f64, z as f64)
+                        v = v * abs(1.0 + dv)
+                    }
+                    let idx = x2 + vol.nx * y2 + vol.nx * vol.ny * z
+                    if nifti_volume_set(vol, t * nvox + idx, v) != 0 { return SDC_ERR_BUFFER }
+                    x2 = x2 + 1
+                }
+                y2 = y2 + 1
+            }
+            z = z + 1
+        }
+        t = t + 1
+    }
+    SDC_OK
+}
