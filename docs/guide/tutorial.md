@@ -9,7 +9,7 @@ source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.guide.tutorial
 
 # Sounio Language Tutorial
 
-A step-by-step guide to Sounio at commit `faa353fb53626fba3c6ee585a7a82ea5dd52f205`.
+The first program uses a fresh checkout. The language examples in sections 2–6 target commit `faa353fb53626fba3c6ee585a7a82ea5dd52f205`.
 
 Every runnable or intentionally-refused code block in this tutorial corresponds to a standalone file under [`docs/snippets/guide/`](../snippets/guide/). Compiler diagnostics are indexed in [Compiler Diagnostics Reference](../reference/diagnostics.md).
 
@@ -26,22 +26,18 @@ Every runnable or intentionally-refused code block in this tutorial corresponds 
 
 ## 1. Build and Run
 
-The default compiler entrypoint is [`./bin/souc`](../../bin/souc), which routes to **Madaros** (the self-hosted modular compiler). On Linux x86-64, the tracked prebuilt archive `bin/madaros-linux-x86_64.gz` is materialized and SHA-256 verified against `bin/madaros-linux-x86_64.sha256` on first invocation (or explicitly via [`scripts/lib/materialize_madaros_prebuilt.sh`](../../scripts/lib/materialize_madaros_prebuilt.sh)).
+On **Linux x86-64**, start in a writable directory with Git, HTTPS CA certificates, Bash, gzip and GNU coreutils. Install Node.js for the launcher’s advisory checks. The first invocation unpacks and verifies the bundled Madaros compiler. Keep the checkout intact and run the remaining commands from its root.
 
 ```bash
-git clone https://github.com/Sounio-lang/sounio.git
+git clone --depth 1 https://github.com/Sounio-lang/sounio.git
 cd sounio
-bash scripts/lib/materialize_madaros_prebuilt.sh
+./bin/souc info
 ./bin/souc --version
-./bin/souc check examples/hello.sio
-./bin/souc run examples/hello.sio
 ```
 
-- Inside the repository root, `./bin/souc` resolves `stdlib` automatically. Outside the repository root, set `export SOUNIO_STDLIB_PATH=/path/to/sounio/stdlib` (`AGENTS.md`).
-- The legacy bootstrap seed (`bin/souc-lean-single-x86_64`) can be forced explicitly with `SOUNIO_SOUC_ENGINE=lean_single` (`bin/souc:431-443`).
-- On Apple Silicon, follow [MADAROS_MACOS_ARM64.md](../compiler/MADAROS_MACOS_ARM64.md).
+For Apple Silicon, follow the [native ARM64 guide](../compiler/MADAROS_MACOS_ARM64.md) instead.
 
-Snippet [`docs/snippets/guide/hello.sio`](../snippets/guide/hello.sio):
+Save this program as `hello.sio` beside the `bin/` directory, not inside it. It matches the [Hello snippet](../snippets/guide/hello.sio).
 
 ```sio
 fn main() -> i32 with IO {
@@ -49,6 +45,19 @@ fn main() -> i32 with IO {
     return 0
 }
 ```
+
+`main` is the entry point. `with IO` allows the call to `println`, and `return 0` signals success. Run these commands in order, stopping on failure:
+
+```bash
+./bin/souc check hello.sio
+./bin/souc compile hello.sio -o hello.elf
+./hello.elf
+./bin/souc run hello.sio
+```
+
+Look for `check: OK`. `compile` writes the executable without running it. `./hello.elf` prints `Hello, Sounio` and exits with status 0. `run` builds a temporary executable and prints the same greeting after the compiler logs.
+
+An `E-SRB-000` warning with `mode=advisory verdict=UNKNOWN` means the science boundary could not be classified. It is separate from the type check and program output.
 
 ---
 

@@ -8,7 +8,7 @@ lean_lib Sounio where
   roots := #[`ElfLinker, `TypeChecker, `Effects, `LinearTypes, `Epistemic,
              `EquivalenceTheory,
              `OctonionAlgebra, `OctonionGraph, `FanoLabellingOrbits, `EpistemicGemm,
-             `EffectLinear, `HessianAD, `SecondOrderGUM, `NonAssocHessian,
+             `EffectLinear, `HessianAD, `SecondOrderGUM, `CorrelationPSD, `NonAssocHessian,
              `TypeCheckerSoundness, `KnowledgeArithmeticSoundness,
              `ChannelAssignmentSemantics, `GradientTopology,
              `GradientTopologyBridge, `FreeConvolveRTransform,

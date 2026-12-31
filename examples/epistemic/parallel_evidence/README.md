@@ -9,7 +9,7 @@ source_of_truth: docs/governance/topic-registry.v1.json#repo.examples.epistemic.
 
 # Checking a measurement and joining evidence in Sounio
 
-The acquisition example in [main.sio](main.sio) uses the byte count in
+The acquisition example in [main.sio](main.sio) uses the file size in bytes, including embedded zeros, of
 `samples.dat` as an input. It skips one round, stops early, and keeps a
 separate reference alive through the loop. With three bytes the first pair
 costs 8 + 9. The next three exceed the first instrument's budget. The last
@@ -85,6 +85,18 @@ and compares the results with that formula. A separate test imports a receipt
 with a private field. Its constructor and accessor return a cost of 6 while
 an integer cast to the same receipt fails with E466.
 
+## Evaluation and ownership
+
+Each model input retains its value at the point of evaluation. Updating a
+local in a later argument cannot change an earlier operand. When one arm
+of an `if` returns early, only the surviving arm supplies the evidence.
+Two returning arms must still agree on study and family.
+
+A loop discards its body result. Consume each attempt before the end of
+the iteration. Array reads can repeat, so storing strict linear values in
+array literals or extracting them by index is rejected with E470. Use
+separate bindings and pass them to the workers in order.
+
 ## Order, deadlines and cancellation
 
 [Group](group.sio) passes four distinct attempt bindings, four corresponding
@@ -100,7 +112,9 @@ success, timeout, cancellation and unavailability. Timed groups run all
 workers in children. [Watch](watch.sio) uses `parallel_evidence_poll`
 with a caller-owned descriptor in place of the flag. Readiness or hangup
 cancels the group without consuming the request. An invalid descriptor
-selects unavailability. Both forms require Async and Epistemic. Polling
+selects unavailability. The initial poll precedes expiration even at zero
+milliseconds. A quiet descriptor then selects timeout before worker launch.
+Both forms require Async and Epistemic. Polling
 also requires IO. Native worker support targets Linux x86-64 and AArch64.
 The AArch64 gate uses QEMU user mode.
 

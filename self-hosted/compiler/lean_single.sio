@@ -5,12 +5,14 @@ use check::owl_el::*
 // scripts/dev/refresh_lean_seed.sh and the committed bootstrap compiler.
 
 // ─── Global buffers ───
-var SRC: [i8; 16777216] = [0; 16777216]
+// The imported compiler plus prelude nearly fills 16 MiB before local
+// renaming appends synthesized tokens. Keep SRC_FILE_PREFIX in sync.
+var SRC: [i8; 25165824] = [0; 25165824]
 var SRC_LEN: i64 = 0
 // Capacity of SRC, as a name rather than a literal repeated at each writer.
 // append_src_lit carried its own copy of an older 2 MiB bound long after SRC
 // was raised to 16 MiB, and silently truncated everything past it.
-var SRC_CAP: i64 = 16777216
+var SRC_CAP: i64 = 25165824
 // Set when a write to SRC was dropped for lack of room. Checked where IO is
 // available; append_src_lit itself has no IO in its effect row.
 var SRC_OVERFLOW: i64 = 0
@@ -1002,8 +1004,8 @@ fn st_find(hash: i64) -> i64 with Panic, Mut {
 // scanned once; queries inspect at most the remaining 255 bytes. Appending SRC
 // extends the index. Replacing existing bytes must reset it (see main and
 // strip_extern_blocks); token renaming only appends and needs no invalidation.
-// 16 MiB SRC / 256 + the terminal boundary, not an import-count limit.
-var SRC_FILE_PREFIX: [i64; 65537] = [0; 65537]
+// 24 MiB SRC / 256 + the terminal boundary, not an import-count limit.
+var SRC_FILE_PREFIX: [i64; 98305] = [0; 98305]
 var SRC_FILE_INDEXED: i64 = 0
 var SRC_FILE_LAST: i64 = 0
 
@@ -2606,6 +2608,19 @@ fn type_hash_unit_dim(h: i64) -> i64 with Panic, Mut, Div {
     return unit_lookup_dim(h)
 }
 
+fn apply_float_literal_unit(flit_uh: i64) with Mut, Panic, Div {
+    if flit_uh != 0 { EXPR_UNIT = flit_uh; EXPR_UNIT_DIM = unit_lookup_dim(flit_uh) }
+    else if TK[EP as usize] == 23 && TE[(EP - 1) as usize] == TS[EP as usize]
+        && TK[(EP + 1) as usize] == 3 && TK[(EP + 2) as usize] == 24 {
+        let u = gl_name_hash(TS[(EP + 1) as usize], TE[(EP + 1) as usize])
+        if unit_is_registered_h(u) {
+            EXPR_UNIT = u
+            EXPR_UNIT_DIM = unit_lookup_dim(u)
+            EP = EP + 3
+        }
+    }
+}
+
 fn unit_call_arg_mismatch(param_hash: i64, expr_unit: i64, expr_dim: i64) -> bool with Panic, Mut, Div {
     let param_dim = type_hash_unit_dim(param_hash)
     // KL-13: a bare / dimensionless parameter must refuse a dimensionful
@@ -2763,6 +2778,11 @@ fn init_unit_table() with Mut, Panic {
     unit_register_h(10356074548,   DIM_FREQ)     // kHz  hash_3(k,H,z)=3000009+107*31+72*62+122*93=3019136
     unit_register_h(108716374442,    DIM_PRESSURE) // Pa
     unit_register_h(57520666493,   DIM_PRESSURE) // kPa  hash_3(k,P,a)=3000009+107*31+80*62+97*93=3017307
+    // Clinical quantity names share the dimensional basis of check/units.sio.
+    unit_register_h(str_lit_hash("mg_dL"), dim_sub(DIM_MASS, DIM_VOLUME))
+    unit_register_h(str_lit_hash("mmol_L"), dim_sub(DIM_AMOUNT, DIM_VOLUME))
+    unit_register_h(str_lit_hash("U_L"), dim_sub(dim_sub(DIM_AMOUNT, DIM_TIME), DIM_VOLUME))
+    unit_register_h(str_lit_hash("mm_h"), dim_sub(DIM_LEN, DIM_TIME))
     unit_register_h(37732744875,     DIM_VOLUME)   // L    (litre)
     unit_register_h(88033087196,    DIM_VOLUME)   // mL
     unit_register_h(61190898900,    DIM_VOLUME)   // uL   hash_2(u,L)=2000006+117*31+76*62=2008345
@@ -6225,6 +6245,30 @@ fn tc_missing_effect(tok: i64) -> i64 with IO, Mut, Panic {
     return 0
 }
 
+// Resolve ordinary functions first, including user declarations with a
+// witness name. A primitive operand cannot carry a nominal witness.
+fn tc_unresolved_call(tok: i64, argc: i64, operand: i64) with IO, Mut, Panic {
+    if argc == 1 && (ty_is_numeric(operand) || operand == 3 || operand == 4) {
+        if token_is_ident_text(tok, "sign_consensus") || token_is_ident_text(tok, "relative_band")
+            || token_is_ident_text(tok, "max_tail_risk") || token_is_ident_text(tok, "mechanistic_divergence")
+            || token_is_ident_text(tok, "identifiability_floor") {
+            tc_coded_error(tok, 79, "contest witness builtin requires Contest<T, Family, Policy>")
+            return
+        }
+        if token_is_ident_text(tok, "deferral_reason") {
+            tc_coded_error(tok, 101, "deferral_reason(...) requires Deferred<T>")
+            print("   = help: call deferral_reason(...) on the result of defer_action(...)\n")
+            return
+        }
+        if token_is_ident_text(tok, "recourse_reason") {
+            tc_coded_error(tok, 109, "recourse_reason(...) requires RecoursePlan<T>")
+            print("   = help: extract witness values over explicit recourse plans\n")
+            return
+        }
+    }
+    tc_undefined_var(tok)
+}
+
 fn tc_linear_violation(tok: i64, msg: string) with IO, Mut, Panic {
     print("error: ")
     print(msg)
@@ -6957,6 +7001,7 @@ fn tc_effect_call_violation(tok: i64, callee_eff: i64, caller_eff: i64) -> i64 w
     tc_mark_failed()
     print("error[E035]: effect not declared in function signature at line ")
     print_int(TL[tok as usize])
+    if (callee_eff & 256) != 0 && (caller_eff & 256) == 0 { print(" missing: Hypothesis") }
     print("\n")
     return 0
 }
@@ -7013,6 +7058,40 @@ fn print_scaled_million(v: i64) with IO, Mut, Panic, Div {
     if frac < 100 { print("0") }
     if frac < 10 { print("0") }
     print_int(frac)
+}
+
+fn print_tail_mismatch() with IO, Mut, Panic, Div {
+    print("error[E218]: tail type mismatch — expected ")
+    print_type_label(CURRENT_RET_TY, CURRENT_RET_HASH)
+    print(", found ")
+    print_type_label(LAST_STMT_TY, LAST_STMT_TY_HASH)
+    print(" at ")
+}
+
+fn print_call_type(ty: i64, h: i64) with IO, Mut, Panic, Div {
+    let row = tup_cache_lookup(h)
+    if row < 0 { print_type_label(ty, h); return }
+    let n = TUP_CACHE_TCOUNT[row as usize]
+    print("(")
+    var i: i64 = 0
+    while i < n && i < 16 {
+        if i != 0 { print(", ") }
+        let idx = row * 16 + i
+        if i == 0 { print_type_label(TUP_CACHE_FIRST_TY[row as usize], TUP_CACHE_FIRST_HASH[row as usize]) }
+        else if i == n - 1 { print_type_label(TUP_CACHE_LAST_TY[row as usize], TUP_CACHE_LAST_HASH[row as usize]) }
+        else { print_type_label(TUP_CACHE_ELEM_TY[idx as usize], TUP_CACHE_ELEM_HASH[idx as usize]) }
+        i = i + 1
+    }
+    print(")")
+}
+
+fn tc_call_mismatch(tok: i64) with IO, Mut, Panic, Div {
+    tc_linear_violation(tok, "error[E001]: Type mismatch in call argument — declared type does not match")
+    print("argument type does not match parameter: expected ")
+    print_call_type(SCAN_TY, SCAN_TY_HASH)
+    print(", found ")
+    print_call_type(EXPR_TY, EXPR_TY_HASH)
+    print("\n")
 }
 
 fn print_type_label(ty: i64, ty_hash: i64) with IO, Mut, Panic, Div {
@@ -7227,7 +7306,7 @@ fn tc_wrong_arity(tok: i64, expected: i64, got: i64) with IO, Mut, Panic {
 }
 
 fn tc_wrong_arity_hard(tok: i64, expected: i64, got: i64) with IO, Mut, Panic {
-    print("error[E006]: arity mismatch at line ")
+    print("error[E006]: argument arity mismatch at line ")
     print_int(TL[tok as usize])
     print(" expected ")
     print_int(expected)
@@ -11254,6 +11333,11 @@ fn try_tc_ontology_call_error(tok: i64, param_hash: i64, arg_hash: i64) -> i64 w
         return 1
     }
     if ONT_SUB_MATRIX[(ai * 64 + pi) as usize] != 0 { return 2 }
+    print("argument type does not match parameter: expected ")
+    rx_print_src(ONT_CLS_S[pi as usize], ONT_CLASS_E[pi as usize])
+    print(", found ")
+    rx_print_src(ONT_CLS_S[ai as usize], ONT_CLASS_E[ai as usize])
+    print("\n")
     ont_error(tok, 152, "cannot prove ontology subsumption at this call site")
     return 1
 }
@@ -12397,6 +12481,31 @@ fn var_find_ty_hash(ns: i64, ne: i64) -> i64 with Panic, Mut {
 }
 
 // Release call-site borrows recorded during a call's argument list
+fn emit_implicit_shared_arg(arg_begin: i64, a64: bool) with IO, Mut, Panic, Div {
+    // An implicit shared loan of a scalar needs its stack address.
+    // Never enqueue a failed acquisition for release.
+    if SCAN_TY == 10 && ref_hash_mut(SCAN_TY_HASH) == 0 && (EXPR_TY == 1 || EXPR_TY == 4)
+        && ref_hash_inner_ty(SCAN_TY_HASH) == EXPR_TY && ref_hash_inner_hash(SCAN_TY_HASH) == EXPR_TY_HASH
+        && EP == arg_begin + 1 && TK[arg_begin as usize] == 3 {
+        let vs = TS[arg_begin as usize]
+        let ve = TE[arg_begin as usize]
+        let vi = var_find_idx(vs, ve)
+        if vi >= 0 && VAR_MOVED[vi as usize] == 0 {
+            if VAR_BORROW_EXCL[vi as usize] > 0 || pb_var_conflict(vi, 0) {
+                tc_linear_violation(arg_begin, "cannot borrow as shared because it is also borrowed as mutable")
+            } else if CALL_ARG_BORROW_N < 4096 {
+                VAR_BORROW_COUNT[vi as usize] = VAR_BORROW_COUNT[vi as usize] + 1
+                CALL_ARG_BORROW_VI[CALL_ARG_BORROW_N as usize] = vi
+                CALL_ARG_BORROW_EXCL[CALL_ARG_BORROW_N as usize] = 0
+                CALL_ARG_BORROW_N = CALL_ARG_BORROW_N + 1
+                let slot = var_find(vs, ve)
+                if a64 { emit_lea_var_a64(slot) } else { emit_lea_var(slot) }
+            } else { tc_error_hard(arg_begin, "too many call argument borrows") }
+            EXPR_TY = 10; EXPR_TY_HASH = SCAN_TY_HASH
+        }
+    }
+}
+
 // Release borrows recorded from index `from_n` to current CALL_ARG_BORROW_N,
 // then restore CALL_ARG_BORROW_N to from_n.  Supports nested calls correctly:
 // each call saves its own base and only releases the borrows it added.
@@ -22979,10 +23088,21 @@ fn recursive_transfer(t: i64) -> bool with Mut, Panic {
     recursive
 }
 
+// The synthetic group follows "x = x op". A plain mutable local
+// integer is a pure store, including when it shadows a global. A field,
+// dereference or index must never inherit permission from a same-named local.
+fn compound_local_integer(group: i64) -> bool with Mut, Panic {
+    if group < 4 || TK[(group-4) as usize] != 3 || TK[(group-3) as usize] != 16 ||
+        TK[(group-2) as usize] != 3 || !tok_text_same(group-4,group-2) { return false }
+    let vi = var_find_idx(TS[(group-2) as usize], TE[(group-2) as usize])
+    if vi < 0 { return false }
+    return VAR_MUT[vi as usize] != 0 && VAR_TY[vi as usize] == 1
+}
+
 fn compile_primary() with IO, Mut, Panic, Div {
     // Synthetic RHS grouping for stable compound stores: x = x op (rhs).
     if TK[EP as usize] == 899 {
-        if FN_EXPLICIT_MUT[CURRENT_FN as usize] == 0 { tc_compound_assign_lex(EP) }
+        if FN_EXPLICIT_MUT[CURRENT_FN as usize] == 0 && !compound_local_integer(EP) { tc_compound_assign_lex(EP) }
         EP = EP + 1
         compile_or()
         return
@@ -23106,16 +23226,7 @@ fn compile_primary() with IO, Mut, Panic, Div {
         LAST_LITERAL_F64_FRAC = fl_frac
         LAST_LITERAL_F64_DENOM = fl_denom
         if LAST_LITERAL_F64_DENOM == 0 { LAST_LITERAL_F64_DENOM = 1 }
-        if flit_uh != 0 { EXPR_UNIT = flit_uh; EXPR_UNIT_DIM = unit_lookup_dim(flit_uh) }
-        else if TK[EP as usize] == 23 && TE[(EP - 1) as usize] == TS[EP as usize]
-            && TK[(EP + 1) as usize] == 3 && TK[(EP + 2) as usize] == 24 {
-            let u = gl_name_hash(TS[(EP + 1) as usize], TE[(EP + 1) as usize])
-            if unit_is_registered_h(u) {
-                EXPR_UNIT = u
-                EXPR_UNIT_DIM = unit_lookup_dim(u)
-                EP = EP + 3
-            }
-        }
+        apply_float_literal_unit(flit_uh)
         return
     }
     if k == 48 {
@@ -27350,7 +27461,10 @@ fn compile_primary() with IO, Mut, Panic, Div {
                 EXPR_PARAM_USED = pw_x_param_used | pw_y_param_used
                 return
             }
-            if !local_callable && (ident_fi < 0 || extern_c_math_stub == 1) && (src_match(ns, ne - ns, "sqrt") || src_match(ns, ne - ns, "sin") || src_match(ns, ne - ns, "cos") || src_match(ns, ne - ns, "exp") || src_match(ns, ne - ns, "ln") || src_match(ns, ne - ns, "log") || src_match(ns, ne - ns, "tan") || src_match(ns, ne - ns, "atan") || src_match(ns, ne - ns, "tanh") || src_match(ns, ne - ns, "asin") || src_match(ns, ne - ns, "acos")) {
+            // A receiver-only method (e.g. Epistemic.sqrt) cannot shadow
+            // an unqualified scalar intrinsic. Free functions retain priority.
+            let unary_builtin = ident_fi < 0 || extern_c_math_stub == 1 || FN_IN_IMPL[ident_fi as usize] != 0
+            if !local_callable && unary_builtin && (src_match(ns, ne - ns, "sqrt") || src_match(ns, ne - ns, "sin") || src_match(ns, ne - ns, "cos") || src_match(ns, ne - ns, "exp") || src_match(ns, ne - ns, "ln") || src_match(ns, ne - ns, "log") || src_match(ns, ne - ns, "tan") || src_match(ns, ne - ns, "atan") || src_match(ns, ne - ns, "tanh") || src_match(ns, ne - ns, "asin") || src_match(ns, ne - ns, "acos")) {
                 EP = EP + 1
                 if TK[EP as usize] == 7 {
                     tc_wrong_arity(name_tok, 1, 0)
@@ -28046,6 +28160,7 @@ fn compile_primary() with IO, Mut, Panic, Div {
                     SCAN_TY = 0
                     SCAN_TY_HASH = 0
                 }
+                emit_implicit_shared_arg(arg_begin, false)
                 // A named struct is already an address. Use the same exclusive
                 // loan lifetime as an explicit &! argument.
                 if SCAN_TY == 10 && ref_hash_mut(SCAN_TY_HASH) == 1 && EXPR_TY == 6 && ref_hash_inner_ty(SCAN_TY_HASH) == 6 && ref_hash_inner_hash(SCAN_TY_HASH) == EXPR_TY_HASH && EP == arg_begin + 1 && TK[arg_begin as usize] == 3 {
@@ -28094,7 +28209,7 @@ fn compile_primary() with IO, Mut, Panic, Div {
                         }
                     } else {
                         let ont_r = try_tc_ontology_call_error(call_tok, SCAN_TY_HASH, EXPR_TY_HASH)
-                        if ont_r == 0 { tc_linear_violation(call_tok, "error[E001]: Type mismatch in call argument — declared type does not match") }
+                        if ont_r == 0 { tc_call_mismatch(call_tok) }
                     }
                 }
                 try_apply_call_arg_refinement(call_tok)
@@ -28585,7 +28700,7 @@ fn compile_primary() with IO, Mut, Panic, Div {
                     EXPR_CH_SET = b9c_ch_union
                     EXPR_PARAM_USED = b9c_pu_union
                 } else {
-                    tc_undefined_var(call_tok)
+                    tc_unresolved_call(call_tok, argc, EXPR_TY)
                     emit_drop_call_args_x86(abi_argc + call_extra_stack_args_x86(abi_argc, 6))
                     em(0x31); em(0xc0)
                     EXPR_IS_F64 = 0
@@ -30285,7 +30400,12 @@ fn compile_postfix_chain(allow_cast: bool) with IO, Mut, Panic, Div {
                         var m_ci: i64 = 0
                         while m_ci < 70 { CALL_SH[(m_csb + m_ci) as usize] = -1; m_ci = m_ci + 1 }
                     }
+                    let method_outer = IN_CALL_ARGS
+                    let method_loans = CALL_ARG_BORROW_N
+                    let method_paths = PB_N
+                    IN_CALL_ARGS = 1
                     while TK[EP as usize] != 7 && TK[EP as usize] != 0 {
+                        let method_arg = EP
                         compile_or()
                         if m_csok && margc < 16 { call_sh_capture(m_csb + margc * 70) }
                         if margc < 16 {
@@ -30304,6 +30424,7 @@ fn compile_postfix_chain(allow_cast: bool) with IO, Mut, Panic, Div {
                         let recv = FN_NAME_TOK[mfi as usize]+2
                         let implicit_self = token_is_ident_text(recv, "self") && TK[(recv+1) as usize] != 43
                         scan_fn_param_type(mfi, if implicit_self { margc-1 } else { margc })
+                        emit_implicit_shared_arg(method_arg, false)
                         if SCAN_TY == 13 && F128_MEMBERS {
                             words = words + emit_push_f128_call_arg_x86(method_tok)
                         } else {
@@ -30316,6 +30437,9 @@ fn compile_postfix_chain(allow_cast: bool) with IO, Mut, Panic, Div {
                         if TK[EP as usize] == 28 { EP = EP + 1 }
                     }
                     if TK[EP as usize] == 7 { EP = EP + 1 }
+                    IN_CALL_ARGS = method_outer
+                    release_call_arg_borrows(method_loans)
+                    PB_N = method_paths
                     if FN_ARITY[mfi as usize] != margc { tc_wrong_arity(method_tok, FN_ARITY[mfi as usize], margc) }
                     // #2776: argument shadows into the callee's BSS blocks, indexed
                     // by parameter position (the receiver is position 0). Every
@@ -33446,7 +33570,7 @@ fn compile_gpu_launch_stmt_x86() with IO, Mut, Panic, Div {
                     tc_epistemic_boundary(call_tok)
                 } else {
                     let ont_r = try_tc_ontology_call_error(call_tok, SCAN_TY_HASH, EXPR_TY_HASH)
-                    if ont_r == 0 { tc_linear_violation(call_tok, "error[E001]: Type mismatch in call argument — declared type does not match") }
+                    if ont_r == 0 { tc_call_mismatch(call_tok) }
                 }
             }
             try_apply_call_arg_refinement(call_tok)
@@ -33896,6 +34020,14 @@ fn tuple_skip_value_a64() with IO, Mut, Panic, Div {
         return
     }
     compile_or_a64()
+}
+
+fn check_match_tuple_arity(match_scrut_hash: i64, tpat_count: i64, tok: i64) with IO, Mut, Panic {
+    // Slots describe storage, not pattern arity (a field can span many slots).
+    let pattern_row = tup_cache_lookup(match_scrut_hash)
+    if pattern_row >= 0 && TUP_CACHE_TCOUNT[pattern_row as usize] != tpat_count {
+        tc_coded_error(tok, 213, "tuple destructure arity mismatch")
+    }
 }
 
 // Destructure a tuple-returning expression into pattern variables (x86 path).
@@ -37335,11 +37467,85 @@ fn contest_decl(word: string, id: i64) -> i64 with Mut, Panic {
     }
     found
 }
+// Count top-level type arguments only. Nested generics, tuple types
+// and fixed array types can contain their own separators.
+fn explicit_type_arity(open: i64) -> i64 with Mut, Panic {
+    var q = open + 1
+    var depth: i64 = 1
+    var n: i64 = 0
+    var start = q
+    while q < TC {
+        let k = TK[q as usize]
+        if k == 0 || k == 77 { break }
+        if depth == 1 && k == 28 {
+            n = n + 1
+            start = q + 1
+        }
+        if k == 23 || k == 6 || k == 41 || k == 8 { depth = depth + 1 }
+        if k == 24 || k == 7 || k == 42 || k == 9 { depth = depth - 1 }
+        if k == 39 { depth = depth - 2 }
+        if depth <= 0 {
+            if q > start { n = n + 1 }
+            return n
+        }
+        q = q + 1
+    }
+    -1
+}
+
+// Follow simple local type aliases while retaining the nominal family
+// member name. Stop at a terminal RHS or a repeated declaration. The
+// slow cursor advances on alternate steps, so cycles need no depth cap.
+fn contest_model_decl(decl: i64) -> i64 with Mut, Panic {
+    var cur = decl
+    var slow = decl
+    var advance = false
+    while cur >= 0 && cur + 3 < TC && TK[(cur+2) as usize] == 16 {
+        if contest_word(cur+3,"Model") { return cur }
+        if TK[(cur+3) as usize] != 3 { return -1 }
+        cur = contest_decl("type",cur+3)
+        if advance {
+            slow = contest_decl("type",slow+3)
+            if slow < 0 || cur == slow { return -1 }
+        }
+        advance = !advance
+    }
+    -1
+}
+
+// Contests are not required to instantiate a family. Check the declarations
+// themselves before erasing type parameters during monomorphization.
+fn validate_model_declarations() with IO, Mut, Panic {
+    var p: i64 = 0
+    while p + 4 < TC {
+        if TK[(p+2) as usize] == 16 {
+            if contest_word(p,"type") && contest_word(p+3,"Model") && TK[(p+4) as usize] == 23 {
+                if explicit_type_arity(p+4) != 2 {
+                    tc_coded_error(p+3,63,"Model expects an input and an output type")
+                }
+            }
+            if contest_word(p,"models") && TK[(p+3) as usize] == 41 {
+                var q = p + 4
+                while q < TC && TK[q as usize] == 3 {
+                    let decl = contest_decl("type",q)
+                    if decl >= 0 && decl+3 < TC && TK[(decl+2) as usize] == 16 && contest_model_decl(decl) < 0 {
+                        tc_coded_error(q,63,"models family member must be a Model alias")
+                    }
+                    q = q + 1
+                    if q >= TC || TK[q as usize] != 28 { break }
+                    q = q + 1
+                }
+            }
+        }
+        p = p + 1
+    }
+}
+
 fn contest_scalar_family(t: i64, model: i64) -> bool with Mut, Panic {
     let fam = contest_decl("models",t+4)
     let pol = contest_decl("policy",t+6)
     if fam < 0 || fam+5 >= TC || pol < 0 || pol+4 >= TC { return false }
-    let m = contest_decl("type",fam+4)
+    let m = contest_model_decl(contest_decl("type",fam+4))
     if m < 0 || m+8 >= TC
         || TK[(m+2) as usize] != 16 || !contest_word(m+3,"Model")
         || TK[(m+4) as usize] != 23 || TK[(m+6) as usize] != 28 || TK[(m+8) as usize] != 24
@@ -37892,7 +38098,12 @@ fn compile_stmt() with IO, Mut, Panic, Div {
                 if type_has_knowledge(decl_ty, decl_ty_hash) || type_has_knowledge(EXPR_TY, EXPR_TY_HASH) {
                     if knowledge_hash_is(EXPR_TY_HASH) && (0 - EXPR_TY_HASH) % 1048576 == 1048575 {
                         tc_error_hard(EP, "type mismatch: Knowledge[f64, Knightian, released]")
-                    } else { tc_epistemic_boundary(EP) }
+                    } else {
+                        if type_has_knowledge(EXPR_TY, EXPR_TY_HASH) {
+                            print("found Knowledge\n")
+                        }
+                        tc_epistemic_boundary(EP)
+                    }
                 } else {
                     tc_decl_init_mismatch(EP - 1, decl_ty, decl_ty_hash, EXPR_TY, EXPR_TY_HASH)
                 }
@@ -40330,6 +40541,7 @@ fn compile_stmt() with IO, Mut, Panic, Div {
             // the single-pattern path at the tagged emission below loads [scrut]→tag). Emit a
             // tag test per tagged element, ALL jumping to the shared skip; bind payloads; body.
             if is_tuple_pattern == 1 {
+                check_match_tuple_arity(match_scrut_hash, tpat_count, EP - 1)
                 var tup_first_slots: i64 = (match_scrut_hash % 1000000) / 1000
                 if tup_first_slots < 1 { tup_first_slots = 1 }
                 let elem1_off = tup_first_slots * 8
@@ -42968,6 +43180,10 @@ fn mono_pass() with IO, Mut, Panic, Div {
                 d_gi = 0
                 while d_gi < GEN_FN_COUNT {
                     if span_name_eq(d_cns, d_cne, GEN_FN_NS[d_gi as usize], GEN_FN_NE[d_gi as usize]) {
+                        let declared = explicit_type_arity(GEN_FN_BDY_S[d_gi as usize] + 2)
+                        if explicit_type_arity(p+2) != declared {
+                            tc_coded_error(p,6,"wrong number of arguments in explicit type list")
+                        }
                         d_mi = mono_register_fn(d_gi, d_tys, d_tye, d_ty2s, d_ty2e)
                         d_gi = GEN_FN_COUNT
                     }
@@ -44448,6 +44664,7 @@ fn compile_all() -> i64 with IO, Mut, Panic, Div {
     p = 0
 
     // Pass 0c+0d: monomorphization (in separate function to limit stack usage)
+    validate_model_declarations()
     mono_pass()
     p = 0
     // Pass 0b: register global variables
@@ -44797,8 +45014,13 @@ fn compile_all() -> i64 with IO, Mut, Panic, Div {
             // Find opening { of study block to set study_depth
             var sq: i64 = p + 1
             while sq < TC && TK[sq as usize] != 8 && TK[sq as usize] != 0 { sq = sq + 1 }
-            if sq < TC && TK[sq as usize] == 8 { sig_study_depth = 1 }
-            // Don't skip — let normal loop iteration continue
+            if sq < TC && TK[sq as usize] == 8 {
+                // Count the opening brace exactly once. Otherwise the next
+                // top-level function also inherits Hypothesis.
+                sig_study_depth = 1
+                p = sq + 1
+                continue
+            }
         }
         if sig_study_depth > 0 {
             if TK[p as usize] == 8 { sig_study_depth = sig_study_depth + 1 }
@@ -45940,7 +46162,7 @@ fn compile_all() -> i64 with IO, Mut, Panic, Div {
                     LAST_STMT_TY_HASH = 0
                 }
                 if (CURRENT_RET_TY == 13) != (LAST_STMT_TY == 13) && (CURRENT_RET_TY != 0 || CURRENT_RET_HASH != 0) && (LAST_STMT_TY != 0 || LAST_STMT_TY_HASH != 0) {
-                    print("error[E218]: tail type mismatch at ")
+                    print_tail_mismatch()
                     print_src_loc_for_tok(EP - 1)
                     print(" (bundle line ")
                     print_int(TL[(EP - 1) as usize])
@@ -45953,7 +46175,7 @@ fn compile_all() -> i64 with IO, Mut, Panic, Div {
                             if type_has_knowledge(CURRENT_RET_TY, CURRENT_RET_HASH) || type_has_knowledge(LAST_STMT_TY, LAST_STMT_TY_HASH) {
                                 tc_epistemic_boundary(EP)
                             } else {
-                                print("error[E218]: tail type mismatch at ")
+                                print_tail_mismatch()
                                 print_src_loc_for_tok(EP - 1)
                                 print(" (bundle line ")
                                 print_int(TL[(EP - 1) as usize])
@@ -48662,7 +48884,7 @@ fn compile_primary_a64() with IO, Mut, Panic, Div {
         LAST_LITERAL_F64_FRAC = fl_frac
         LAST_LITERAL_F64_DENOM = fl_denom
         EXPR_TY_HASH = 0
-        if flit_uh != 0 { EXPR_UNIT = flit_uh; EXPR_UNIT_DIM = unit_lookup_dim(flit_uh) }
+        apply_float_literal_unit(flit_uh)
         return
     }
     if k == 48 {
@@ -51502,6 +51724,7 @@ fn compile_primary_a64() with IO, Mut, Panic, Div {
             B5_ARG_VCOUNT = 0
             B9_ARG_CH_COUNT = 0
             while TK[EP as usize] != 7 && TK[EP as usize] != 0 {
+                let arg_begin = EP
                 compile_or_a64()
                 // β⁵: capture variance shadow for this argument
                 if argc < 16 { B5_VSHADOW[argc as usize] = EXPR_VSHADOW }
@@ -51535,6 +51758,7 @@ fn compile_primary_a64() with IO, Mut, Panic, Div {
                     SCAN_TY = 0
                     SCAN_TY_HASH = 0
                 }
+                emit_implicit_shared_arg(arg_begin, true)
                 if (SCAN_TY == 0 || SCAN_TY == 2) && unit_call_arg_mismatch(SCAN_TY_HASH, EXPR_UNIT, EXPR_UNIT_DIM) {
                     tc_linear_violation(call_tok, "unit mismatch in call argument")
                 }
@@ -51547,7 +51771,7 @@ fn compile_primary_a64() with IO, Mut, Panic, Div {
                         }
                     } else {
                         let ont_r = try_tc_ontology_call_error(call_tok, SCAN_TY_HASH, EXPR_TY_HASH)
-                        if ont_r == 0 { tc_linear_violation(call_tok, "error[E001]: Type mismatch in call argument — declared type does not match") }
+                        if ont_r == 0 { tc_call_mismatch(call_tok) }
                     }
                 }
                 try_apply_call_arg_refinement(call_tok)
@@ -51927,7 +52151,7 @@ fn compile_primary_a64() with IO, Mut, Panic, Div {
                     EXPR_CH_SET = b9ca_ch_union
                     EXPR_PARAM_USED = b9ca_pu_union
                 } else {
-                    tc_undefined_var(name_tok)
+                    tc_unresolved_call(name_tok, argc, EXPR_TY)
                     em32(0xD2800000)
                     EXPR_IS_F64 = 0
                     EXPR_TY = 0
@@ -52796,14 +53020,26 @@ fn compile_postfix_tail_a64() with IO, Mut, Panic, Div {
                     }
                     emit_push_a64()
                     var margc: i64 = 1
+                    let method_outer = IN_CALL_ARGS
+                    let method_loans = CALL_ARG_BORROW_N
+                    let method_paths = PB_N
+                    IN_CALL_ARGS = 1
                     while TK[EP as usize] != 7 && TK[EP as usize] != 0 {
+                        let method_arg = EP
                         compile_or_a64()
+                        let recv = FN_NAME_TOK[mfi as usize]+2
+                        let implicit_self = token_is_ident_text(recv, "self") && TK[(recv+1) as usize] != 43
+                        scan_fn_param_type(mfi, if implicit_self { margc-1 } else { margc })
+                        emit_implicit_shared_arg(method_arg, true)
                         materialize_aggregate_expr_a64()
                         emit_push_a64()
                         margc = margc + 1
                         if TK[EP as usize] == 28 { EP = EP + 1 }
                     }
                     if TK[EP as usize] == 7 { EP = EP + 1 }
+                    IN_CALL_ARGS = method_outer
+                    release_call_arg_borrows(method_loans)
+                    PB_N = method_paths
                     if FN_ARITY[mfi as usize] != margc { tc_wrong_arity(method_tok, FN_ARITY[mfi as usize], margc) }
                     let a64_margs_drop = emit_setup_call_args_a64(margc)
                     PATCH_OFF[PATCH_COUNT as usize] = CL
@@ -56552,7 +56788,27 @@ fn compile_stmt_a64_body() with IO, Mut, Panic, Div {
                 disc = EP
             }
             if arm_tk == 4 { disc = TV[EP as usize]; EP = EP + 1 }
-            if arm_tk != 57 && arm_tk != 58 && arm_tk != 59 && arm_tk != 60 && arm_tk != 3 && arm_tk != 4 { EP = EP + 1 }
+            var tuple_start: i64 = -1
+            if arm_tk == 6 {
+                // Reuse the pointer destructurer for flat identifier / wildcard arms.
+                tuple_start = EP
+                EP = EP + 1
+                var count: i64 = 0
+                while TK[EP as usize] == 3 {
+                    count = count + 1
+                    EP = EP + 1
+                    if TK[EP as usize] != 28 { break }
+                    EP = EP + 1
+                }
+                if TK[EP as usize] != 7 || count == 0 || tup_cache_lookup(match_scrut_hash_a) < 0 {
+                    tc_error_hard(tuple_start, "expected a flat tuple binding pattern and tuple scrutinee")
+                    return
+                }
+                check_match_tuple_arity(match_scrut_hash_a, count, EP)
+                EP = EP + 1
+                is_var_bind = 1
+            }
+            if arm_tk != 57 && arm_tk != 58 && arm_tk != 59 && arm_tk != 60 && arm_tk != 3 && arm_tk != 4 && arm_tk != 6 { EP = EP + 1 }
             // Phase 1.4: Or-pattern detection (A | B | C => body) — ARM64
             var is_or_pattern_a64: i64 = 0
             if is_var_bind == 1 && TK[EP as usize] == 45 {
@@ -56686,7 +56942,9 @@ fn compile_stmt_a64_body() with IO, Mut, Panic, Div {
             }
             // Variable binding pattern (with optional guard) — ARM64
             if is_or_pattern_a64 == 0 && is_var_bind == 1 {
-                if spat_si >= 0 {
+                if tuple_start >= 0 {
+                    tuple_destructure_from_ptr_a64(tuple_start, match_scrut_hash_a, match_slot)
+                } else if spat_si >= 0 {
                     struct_destructure_a64(spat_start, spat_si, match_slot)
                 } else {
                     emit_load_var_a64(match_slot)
@@ -57214,7 +57472,7 @@ fn compile_all_arm64() -> i64 with IO, Mut, Panic, Div {
                                 // `warning:` and marked nothing, so a tail whose type
                                 // does not match the declared return type was accepted
                                 // on aarch64.
-                                print("error[E218]: tail type mismatch at ")
+                                print_tail_mismatch()
                                 print_src_loc_for_tok(EP - 1)
                                 print(" (bundle line ")
                                 print_int(TL[(EP - 1) as usize])
@@ -59824,7 +60082,7 @@ fn resolve_imports() with IO, Mut, Panic, Div {
                 print_imp_path()
                 print("\n")
             } else {
-                if fsz <= 0 || fsz >= 16777216 {
+                if fsz <= 0 || fsz >= SRC_CAP {
                     print("warning: import size invalid; using read count for ")
                     print_imp_path()
                     print("\n")
@@ -59860,7 +60118,7 @@ fn resolve_imports() with IO, Mut, Panic, Div {
                         print("error[E226]: import path table full: ")
                         print_imp_path()
                         print("\n")
-                    } else if copy_len >= 16777216 || SRC_LEN + fp_len + copy_len + 3 >= 16777216 {
+                    } else if copy_len >= SRC_CAP || SRC_LEN + fp_len + copy_len + 3 >= SRC_CAP {
                         IMPORT_RESOLUTION_FAILED = 1
                         print("error[E227]: import too large for SRC buffer: ")
                         print_imp_path()
@@ -59882,7 +60140,7 @@ fn resolve_imports() with IO, Mut, Panic, Div {
                         SRC[SRC_LEN as usize] = 2
                         SRC_LEN = SRC_LEN + 1
                         var ci: i64 = 0
-                        while ci < copy_len && SRC_LEN + ci < 16777216 {
+                        while ci < copy_len && SRC_LEN + ci < SRC_CAP {
                             SRC[(SRC_LEN + ci) as usize] = raw[ci as usize]
                             ci = ci + 1
                         }
@@ -60006,11 +60264,12 @@ fn append_extern_stub_name(idx: i64) with Mut, Panic {
     let noff = EXTERN_STUB_NAME_OFF[idx as usize]
     let nlen = EXTERN_STUB_NAME_LEN[idx as usize]
     var k: i64 = 0
-    while k < nlen && SRC_LEN < 8388607 {
+    while k < nlen && SRC_LEN < SRC_CAP - 1 {
         SRC[SRC_LEN as usize] = EXTERN_STUB_NAME_BUF[(noff + k) as usize]
         SRC_LEN = SRC_LEN + 1
         k = k + 1
     }
+    if k < nlen { SRC_OVERFLOW = 1 }
 }
 
 // Generate Sounio stub source code for all registered extern "C" functions.

@@ -11,7 +11,7 @@ case ${1:-} in
 --kernel)
     (cd formal
      "${LEAN_BIN:-lean}" -DwarningAsError=true -o "$tmp/LinearRefill.olean" LinearRefill.lean | tee "$tmp/audit"
-     [[ $(grep -c "^'LinearRefill\." "$tmp/audit") == 55 ]]
+     [[ $(grep -c "^'LinearRefill\." "$tmp/audit") == 58 ]]
      if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/audit"; then exit 1; fi
      echo 'import LinearRefill' >"$tmp/option.lean"
      echo '#eval (List.range 65).forM fun i => IO.println (LinearRefill.optionRow i)' >>"$tmp/option.lean"
@@ -288,6 +288,12 @@ case ${1:-} in
     reject "$dir/replisolated.sio" E002
     accept "$dir/readoptzero.sio" 42099
     accept "$dir/readoptinline.sio" 42994299
+    accept "$dir/optionfallback.sio" 42042994299
+    accept "$dir/cbdeferred.sio" 44
+    accept "$dir/cbdeferredinner.sio" 7744
+    for kind in cbdeferredcall cbdeferredchain cbdeferredprior;do
+        reject "$dir/$kind.sio" E039
+    done
     accept "$dir/optionrows.sio" "$(cat "$dir/optionrows.expected")"
     accept "$dir/matchloan.sio" 4242
     reject "$dir/matchalias.sio" E038
@@ -315,7 +321,7 @@ case ${1:-} in
         reject "$dir/$kind.sio" E039
     done
     echo "linear refill cases=$cases failures=$failures target=$arch positive=$positives negative=$negatives"
-    [[ $cases == 166 && $positives == 73 && $negatives == 93 && $failures == 0 ]]
+    [[ $cases == 172 && $positives == 76 && $negatives == 96 && $failures == 0 ]]
     echo LINEAR_REFILL_LANGUAGE_OK
     ;;
 *) exit 2 ;;

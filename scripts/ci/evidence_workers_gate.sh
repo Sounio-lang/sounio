@@ -15,7 +15,7 @@ version=$(sed "s@.*:v@@" formal/lean-toolchain)
 for mod in WorkerGroup LiveCancellation ParallelEvidence;do
     lean4 -o "$tmp/$mod.olean" "formal/$mod.lean" >"$tmp/$mod.log" || { cat "$tmp/$mod.log";exit 1; }
     if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/$mod.log";then exit 1;fi
-    case $mod in WorkerGroup) count=7;; LiveCancellation) count=11;; ParallelEvidence) count=24;; esac
+    case $mod in WorkerGroup) count=7;; LiveCancellation) count=12;; ParallelEvidence) count=24;; esac
     [[ $(grep -c "^'$mod\." "$tmp/$mod.log") == "$count" ]]
 done
 printf 'import LiveCancellation\n#eval LiveCancellation.generate\n' >"$tmp/generate.lean"
@@ -41,6 +41,51 @@ build "$example/main.sio" exe
 printf 'import ParallelEvidence\n#eval ParallelEvidence.verify "%s/plans"\n' "$tmp" >"$tmp/Replay.lean"
 lean4 "$tmp/Replay.lean" | tee "$tmp/replay"
 grep -Fxq 'Lean verified 40 native pairs and 10 surviving references' "$tmp/replay"
+# A mutable input must be sampled before evaluation of the next operand.
+# Both returning branches must preserve the study, but a return contributes no value.
+case_body() {
+    printf 'use instruments::instrument_a\nfn main() -> i64 with Epistemic, IO, Mut, Panic {\n%s\n0\n}\n' "$1" >"$tmp/client.sio"
+}
+attempt='try_evidence(301,"FAcquisitionPlan",10,2,4,0)'
+case_body 'var n: i64 = 2
+    let a = try_evidence(301,"FAcquisitionPlan",10,n,{ n = 3  4 },0)
+    print_int(instrument_a(a))'
+build "$tmp/client.sio" snapshot
+[[ $(timeout 8 "${run[@]}" "$tmp/snapshot") == 8 ]]
+for branch in "if false { return 1 } else { $attempt }" "if true { $attempt } else { return 1 }";do
+    case_body "let a = $branch
+    print_int(instrument_a(a))"
+    build "$tmp/client.sio" surviving
+    [[ $(timeout 8 "${run[@]}" "$tmp/surviving") == 8 ]]
+done
+refuse_body() {
+    case_body "$2"
+    rm -f "$tmp/refused"
+    if "$SOUC_BIN" build "$tmp/client.sio" "${target[@]}" -o "$tmp/refused" >"$tmp/log" 2>&1 ||
+       [[ -e "$tmp/refused" ]] || ! grep -Fq "error[$1]" "$tmp/log";then
+        echo "expected $1 for $2";tail -12 "$tmp/log";exit 1
+    fi
+}
+refuse_body E007 "let a = if false { ${attempt/301/302} } else { $attempt }
+    print_int(instrument_a(a))"
+for head in 'while true' 'for i in 0..1' loop;do
+    refuse_body E470 "$head { $attempt }"
+done
+for items in "[$attempt]" "[$attempt; 2]";do
+    refuse_body E470 "let items = $items
+    print_int(instrument_a(items[0])) print_int(instrument_a(items[0]))"
+done
+echo 'Snapshot, diverging branches, study identity, loop tails and linear arrays passed'
+
+(
+    cd "$tmp"
+    printf 'a\000b' >samples.dat
+    timeout 8 "${run[@]}" ./exe >binary
+    sed -n '4p' plans >three
+    diff -u three binary
+)
+sed 's/trial(5000,9)/trial(0,9)/' "$example/watch.sio" >"$tmp/instant.sio"
+build "$tmp/instant.sio" instant
 for name in group deadline watch ordered certified nested;do
     build "$example/$name.sio" "$name"
 done
@@ -59,12 +104,16 @@ done
     mkfifo control hup
     exec 9<>control 8<>hup 7<hup
     exec 8>&-
-    quiet=$(timeout 10 "${run[@]}" ./watch)
-    requested=$(timeout 10 "${run[@]}" ./watch 9<<<requested)
-    closed=$(timeout 10 "${run[@]}" ./watch 9<&7)
-    invalid=$(timeout 10 "${run[@]}" ./watch 9<&-)
-    printf '%s %s %s %s\n' "$quiet" "$requested" "$closed" "$invalid" >actual
-    diff -u poll.expected actual
+    for probe in watch instant;do
+        quiet=$(timeout 10 "${run[@]}" "./$probe")
+        requested=$(timeout 10 "${run[@]}" "./$probe" 9<<<requested)
+        closed=$(timeout 10 "${run[@]}" "./$probe" 9<&7)
+        invalid=$(timeout 10 "${run[@]}" "./$probe" 9<&-)
+        printf '%s %s %s %s\n' "$quiet" "$requested" "$closed" "$invalid" >actual
+        expected=poll
+        if [[ $probe == instant ]];then expected=instant;fi
+        diff -u "$expected.expected" actual
+    done
 )
 echo 'Ordered scalar and packet joins, deadline, cancellation, HUP and invalid descriptor passed'
 # Two outer slots and two local slots, including repeated study indices.
