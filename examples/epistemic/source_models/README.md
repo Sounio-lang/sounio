@@ -43,6 +43,9 @@ The certified fragment supports integer literals, parameters, immutable
 local bindings, addition, subtraction, multiplication, division and
 remainder. You can also use unary minus, bitwise AND, OR and XOR,
 nested conditional expressions and direct calls to pure integer helpers.
+A module import such as `use rules` permits `rules::recover(x,y)` when
+the target exports that function. Each helper uses its own imports.
+A matching name in a different module cannot satisfy the qualifier.
 Comparisons support short-circuit conjunction and disjunction. A terminal
 guard with an explicit `-1` alternative preserves the original instruction
 encoding. Other alternatives compute ordinary integers. Names cannot
