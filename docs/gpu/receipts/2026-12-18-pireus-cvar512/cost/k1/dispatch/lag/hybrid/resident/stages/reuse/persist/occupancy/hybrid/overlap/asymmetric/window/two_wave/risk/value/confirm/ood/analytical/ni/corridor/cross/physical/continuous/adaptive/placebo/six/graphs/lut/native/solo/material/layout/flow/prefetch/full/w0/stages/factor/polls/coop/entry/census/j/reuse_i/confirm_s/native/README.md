@@ -1,5 +1,7 @@
 # Native GP2 StartD mirrored crossover · 2026-12-30 UTC
 
+See the [native ARM64 follow-up](arm64/README.md) for the matched Sounio and C++ runs on Spark 3c59.
+
 The L4 cleared all three prespecified margins. The RTX A5000 cleared
 none. The GB10 cleared only the D → B cost margin. Prefer S with I
 fallback on the tested L4 and retain I on A5000 and GB10. The A5000 wall interval

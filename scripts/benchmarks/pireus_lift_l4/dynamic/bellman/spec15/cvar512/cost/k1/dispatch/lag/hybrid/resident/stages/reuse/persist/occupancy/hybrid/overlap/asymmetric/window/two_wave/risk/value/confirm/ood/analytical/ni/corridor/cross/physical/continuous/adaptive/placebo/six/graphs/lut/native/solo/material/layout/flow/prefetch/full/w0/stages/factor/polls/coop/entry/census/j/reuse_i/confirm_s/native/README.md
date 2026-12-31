@@ -40,17 +40,43 @@ bash "$here/job.sh"
 
 Use arch 86, 89 or 121. The example above targets Linux x86-64 hosts.
 The 86 assembly lowers the PTX target directive only. The 121 assembly
-uses the same virtual instructions as 89. For ARM64 the pinned compiler
-cannot lower this whole host. Its indirect call emitter handles the first
-eight register arguments and the CUDA launch has eleven. The separate
-ARM64 Driver API port uses the same device modules. Build both the
-standalone oracle and this host locally on ARM64 using the CUDA headers
-and regenerate frozen.sha before submission.
+uses the same virtual instructions as 89.
+## Linux AArch64
+
+The historical x86-64 prebuilt stops after the first eight indirect call
+arguments. Use build_arm.sh on an x86-64 compiler node. It builds Madaros
+from 14c61f4ab3, which includes 0f9e491320, and stages the two GP2 stdlib
+modules from this checkout. Only the Linux syscall numbers change in the
+mirror host. Keep the original 12 sm_121 workers and five panel directories.
 
 ```bash
+(cd "$host" && bash "$here/build_arm.sh" "$frozen")
+```
+
+On the Spark, stage the resulting files in the run directory. Run the
+independent call test before launching any GPU workload. Its C callee
+checks all eleven arguments over 257 calls. The ELF that drives CUDA
+does not link this test library. The external oracle runs before timing.
+
+```bash
+gcc -shared -fPIC -O2 "$here/launch.c" -o launch.so
+./arm_abi
 g++ -O3 -std=c++17 -I. w0.cpp -o oracle
+cp mirror-arm confirm
+sha256sum inputs expected policy schedule.txt oracle confirm >frozen.sha
+bash "$here/job.sh"
+```
+
+To run the historical control, use a second copy of the inputs and
+rebuild its host on the same Spark. Regenerate frozen.sha and run job.sh.
+
+```bash
 g++ -O3 -std=c++17 -Wall -Werror=return-type -I. "$here/arm.cpp" -lcuda -ldl -o confirm
 ```
+
+After replaying the two result sets, run compare_hosts.py from their
+parent directory with sounio/ and cpp/ as siblings. Both hosts use the
+same panel and sequence bootstrap indices.
 
 Each panel directory starts with fresh, size, cohort, data.sha and
 panel.sha from the confirmation. Use a disposable copy. job.sh checks
