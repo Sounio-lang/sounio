@@ -136,6 +136,7 @@ HOST_PREBUILTS=()
 case "$HOST_PLATFORM" in
     Linux:x86_64|Linux:amd64)
         HOST_PREBUILTS=(
+            "$ROOT_DIR/bin/souc-lean-single-x86_64"
             "$ROOT_DIR/bin/souc-linux-x86_64"
             "$ROOT_DIR/artifacts/self-hosted/souc-self-hosted-x86_64"
             "$ROOT_DIR/artifacts/bootstrap/souc-native-v1.0.0.elf"
@@ -176,7 +177,7 @@ fi
 if [ "$FORCE_SOURCE_BOOTSTRAP" != "1" ]; then
     for NATIVE_PREBUILT in "${HOST_PREBUILTS[@]}"; do
         if [ -x "$NATIVE_PREBUILT" ]; then
-            echo "Using native compiler artifact for $HOST_PLATFORM..."
+            echo "Using native compiler artifact for $HOST_PLATFORM: $NATIVE_PREBUILT"
             cp "$NATIVE_PREBUILT" "$OUT"
             chmod +x "$OUT"
             if declare -F sounio_ad_hoc_codesign >/dev/null 2>&1; then
