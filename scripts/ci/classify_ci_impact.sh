@@ -128,6 +128,8 @@ else
     case "$path" in stdlib/*) mark stdlib; recognized=true ;; esac
     # The SCO examples and their expected stdout are scientific regression fixtures.
     case "$path" in tests/*|examples/sco_corpus/*|check_sounio.sh|scripts/ci/fusion_multiarm_twin_gate.sh) mark tests; recognized=true ;; esac
+    # Year-2 Wave-2 pillar executables are parity fixtures run by scientific-reference-controls.
+    case "$path" in demos/year2_wave2_pillars/*|tools/convergence/*|scripts/ci/sounio_year2_wave2_four_pillars_gate.sh|scripts/ci/convergence_detector_blind_gate.sh|scripts/ci/xor_zero_encounter_native_gate.sh|scripts/ci/epistemic_fermentation_sealed_gate.sh|scripts/ci/spark_arbiter_cross_arch_gate.sh) mark tests; recognized=true ;; esac
     case "$path" in scripts/ci/arm64_indirect_gate.sh|scripts/ci/linear_refill_gate.sh|formal/LinearRefill.lean|tests/compiler/linear_refill/*) mark compiler; recognized=true ;; esac
     case "$path" in scripts/ci/evidence_rules_gate.sh|scripts/ci/evidence_workers_gate.sh|examples/epistemic/parallel_evidence/*|examples/epistemic/runtime_evidence/*|formal/EvidenceArithmetic.lean|formal/EvidenceReach.lean|formal/EvidenceTransport.lean|formal/LiveCancellation.lean|formal/OperationalPayload.lean|formal/ParallelEvidence.lean|formal/WorkerGroup.lean|tests/compiler/finite_evidence.txt|tests/compiler/evidence_families.txt) mark compiler; recognized=true ;; esac
     case "$path" in scripts/ci/history_polynomial_gate.sh|formal/HistoryPolynomial.lean|tests/compiler/history_polynomial/*) mark compiler; recognized=true ;; esac
