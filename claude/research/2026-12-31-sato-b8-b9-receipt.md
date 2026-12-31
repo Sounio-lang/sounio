@@ -72,5 +72,11 @@ appended below on submission.
 
 ## Submission
 
-- Pinned commit: `PINNED_SHA` (substituted at submission)
-- Array job: `ARRAY_JOB` · Score job: `SCORE_JOB`
+- Pinned commit: `ef70ee7a27b159cde6cec14726d0cf2f59604560`
+- Array job: 64183 (30 tasks, `header sdc`) · Score job:
+  64194 (`afterany:64183`). First attempt (64148) failed in
+  2 s on every task: the Slinky sbatch client does not
+  forward `--export=ALL` environment, so `SOUNIO_SHA`
+  arrived empty; resubmitted with explicit
+  `--export=SOUNIO_SHA=<sha>`, verified by probe jobs
+  64181/64182 and by the array's own startup lines.
