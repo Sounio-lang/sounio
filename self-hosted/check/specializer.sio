@@ -3778,50 +3778,14 @@ fn spec_finish_fn_item(it: Item, symbol: Name) -> Item with Mut, Panic, Div, All
     // MI instances also need the rewrite: `S::<A>::f(..)` -> `S__A::f(..)` and
     // `S<A>` in signatures/let annotations -> `S__A`.
     if !SPEC_FN_MULTI && SPEC_II_COUNT == 0 { return it }
-    // This runs for EVERY ordinary (non-generic-template) item too, not
-    // only generic ones -- spec_finalize_items's final branch calls
-    // spec_finish_fn_item(it, it.name) unconditionally -- so it is exactly
-    // where a module-qualified call inside an ORDINARY function's body gets
-    // rewritten by spec_subst_block -> spec_rewrite_call_mut ->
-    // spec_call_expr_callee_name, over the MERGED item list, after
-    // specialize_generics_multi has already reset SPEC_CURRENT_MODULE_ID to
-    // -1. Restore the item's OWN declaring module (SPEC_ITEM_MODULE_HASH,
-    // populated per-module before this pass runs -- see its own comment)
-    // for the duration of its own substitution, so a qualified call here is
-    // validated against the module that actually wrote it, not whichever
-    // module happens to occupy `programs[0]`. An empty registry (the
-    // single-module specialize_generics() path, which never populates it)
-    // leaves SPEC_CURRENT_MODULE_ID untouched, matching that path's existing
-    // -1-means-module-0 convention.
-    //
-    // Round 11 (review comment 4100285088): guarding the assignment on
-    // `owner >= 0` left SPEC_CURRENT_MODULE_ID at whatever the PRECEDING
-    // item selected when THIS item's own owner could not be found (a
-    // synthesized instance symbol, a capacity miss, or now an ambiguous
-    // collision -- see spec_item_module_note's own comment) -- silently
-    // reinstating the exact "inherit stale traversal state" bug finding 2
-    // (comment 4099548914, check/mod.sio) already fixed for the checker's
-    // own per-item walk. Always assign: owner is -1 (never a real module id)
-    // when unmapped, so this item's own substitution correctly finds nothing
-    // in the per-module registries rather than borrowing the previous item's
-    // module.
+    // Rewrite ordinary and generic bodies under their own module. In a
+    // merged list always overwrite the previous owner, including on a miss
+    // or ambiguity. The single-module path leaves the registry empty.
     if SPEC_ITEM_MODULE_COUNT > 0 {
         SPEC_CURRENT_MODULE_ID = spec_item_module_lookup(it.name)
-        // Round 12 (review comment 4106485514): this restores the template's
-        // owner module ONLY for the duration of the substitution call just
-        // below -- the returned item is then renamed to `symbol` (a mangled
-        // `__sp_...` multi-instance name), but the registry above is still
-        // keyed by `it.name`, the ORIGINAL template name. A later per-item
-        // walk over the FINALIZED item list (check_items_verdict_boot4_with_module_map,
-        // lowerer_lower_program_bodies_mut) looks the clone up by its new
-        // `symbol` name, which was never registered, so it gets
-        // SPEC_ITEM_MODULE_NOT_FOUND and any module-qualified free call still
-        // in the clone's body fails qualifier lookup and lowers to a mangled
-        // stub -- for a clone that legitimately belongs to a real module.
-        // Register the emitted symbol under the SAME owner here so the later
-        // walk can find it under either name; a no-op when symbol == it.name
-        // or when the owner is unresolved (spec_item_module_note skips
-        // n.len<=0 and already-known names on its own).
+        // Preserve qualifier lookup under the emitted alias for later
+        // checker and lowering walks. This legacy registry is independent
+        // of the witness carried by the declaration itself.
         if SPEC_CURRENT_MODULE_ID >= 0 {
             spec_item_module_note(SPEC_CURRENT_MODULE_ID, symbol)
         }
