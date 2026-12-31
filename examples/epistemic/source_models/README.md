@@ -41,10 +41,16 @@ Use an unambiguous, visible top-level function with one or more i64
 parameters, i64 return type, no type parameters and no declared effects.
 The certified fragment supports integer literals, parameters, immutable
 local bindings, addition, subtraction, multiplication, division and
-remainder. An optional final guard uses comparisons and left-to-right
-short-circuit conjunction. The false branch must be `-1`. Guards may
-nest in the success block. Names cannot shadow an earlier binding.
-Calls to helpers, mutable state, loops and recursion are outside this
+remainder. You can also use unary minus, bitwise AND, OR and XOR,
+nested conditional expressions and direct calls to pure integer helpers.
+A module import such as `use rules` permits `rules::recover(x,y)` when
+the target exports that function. Each helper uses its own imports.
+A matching name in a different module cannot satisfy the qualifier.
+Comparisons support short-circuit conjunction and disjunction. A terminal
+guard with an explicit `-1` alternative preserves the original instruction
+encoding. Other alternatives compute ordinary integers. Names cannot
+shadow an earlier binding. Mutable state, loops, recursion, indirect
+calls, generic helpers and labeled helper arguments are outside this
 fragment. The compiler rejects unsupported bodies.
 
 Supply the exact declared number of observations. [grid.sio](grid.sio)
@@ -57,6 +63,45 @@ comparison, division or remainder by zero, or negative final result is a
 premise failure (2). A rejected literal fails compilation. A rejected
 `checked_evidence` stops execution. Use `try_evidence` or `try_study` for
 a linear attempt that requires recovery.
+
+## Compose a model from functions
+
+[The rules](rules.sio) calculate a batch rate when division is exact
+and use a fallback for incomplete batches. A negative helper result
+is an ordinary intermediate that a caller can recover from.
+
+```sio
+pub fn per_batch(x:i64,y:i64) -> i64 {
+    if y > 0 && x % y == 0 { x / y } else { -1 }
+}
+
+pub fn recover(x:i64,y:i64) -> i64 {
+    let q = per_batch(x,y)
+    if q < 0 { x + y } else { q }
+}
+```
+
+[The client](composed.sio) imports `adapt`, which calls both helpers
+through nested branches. With inputs 7 and 0 the result is 7. The
+inactive remainder and division cannot fail. Arguments of a selected
+call run in source order even when a helper ignores a parameter. A zero
+divisor in such an argument still rejects the model. Only the root
+receives the input range checks and final nonnegative result obligation.
+
+The compiler translates the selected declaration and its transitive
+helper bodies into one checked instruction stream. At replay a change
+to the instructions of an inactive branch also invalidates the record.
+Helper names alone are not part of the serialized identity.
+
+[Repeated calls](diamond.sio) and [overlapping arguments](split.sio)
+can expand exponentially. The compiler first tries ordinary expansion.
+If repeated work exhausts its allowance it retries with completed call
+reuse, then with instruction reuse. It checks the target, branch and
+ordered argument slots before sharing a completed call. Distinct
+instructions sharing a hash are compared by their full keys. The
+expression traversal limit is 256 levels. Repeated work has a separate
+allowance starting at 256, credited for first visits and, in the compact
+pass, distinct callees. Excess expansion fails during checking.
 
 ## Independent programs
 
@@ -114,6 +159,68 @@ run from 1 through 9999999. The zero study field marks a runtime type.
 A runtime packet carries the full positive i64 ID. Use `seal_id` on a
 static payload or `study_id` on a runtime payload. The stable built-in
 `seal_family` projection is unavailable for local indices.
+
+For composition run `bash scripts/ci/model_composition_gate.sh` and
+`bash scripts/ci/model_composition_gate.sh --arm64`. The latter uses
+GNU od, readelf and QEMU. It checks the executable segment of a
+44-level model for expanded conditional jumps beyond the signed 19-bit
+range and compares its output with Lean. The AArch64 emitter uses the
+IR register capacity (65,536 slots) and selects the large ELF writer
+when the estimated layout exceeds 1 MiB. A floating-point regression
+exercises register kinds above the old 16,384-slot ceiling. The checker and the two Linux emitters are tested using native
+programs. [ModelComposition.lean](../../../formal/ModelComposition.lean)
+models branch selection, argument failure, value reuse, lookup and
+expansion accounting. [Arm64LabelFixups.lean](../../../formal/Arm64LabelFixups.lean)
+covers scratch layout, aligned displacement arithmetic and the bound on
+ELF metadata after the page-aligned payload. The theorems
+do not establish full compiler correctness.
+
+## Large programs on Linux AArch64
+
+Linux AArch64 ELF writers separate load segments at 64 KiB boundaries.
+The inline writer keeps its first text mapping at offset 4096. The large
+writer maps its headers separately and starts text at offset 65536.
+The extra padding counts toward the file limit. ADRP instructions still
+use 4 KiB units. The gate checks page separation for 4, 16 and 64 KiB
+using the emitted program headers. These layout checks do not require
+a kernel configured for each of the three page sizes.
+
+Calls, function references, string addresses and global offset table
+loads are recorded in pages of 256 relocations. Each entry names its
+kind, instruction offset and target. The backend resolves the entries
+after it knows function and segment addresses. It checks the instruction
+span, alignment, target and representable displacement before writing.
+The pages live for the compilation. Code and data buffers, the 64-entry
+dynamic symbol table and the instruction set still impose limits.
+
+For an end-to-end check, run the following with a source build selected
+through the repository resolver. On an x86-64 host the prefix must contain
+the AArch64 Linux loader, libc and libm.
+
+```sh
+QEMU_LD_PREFIX=/usr/aarch64-linux-gnu bash scripts/ci/arm64_relocations_gate.sh
+```
+
+Install clang and lld for the hosted client. It calls an exported function
+that invokes a private helper. Both the relocatable object and the shared
+library must return 42 for input 39. On Linux AArch64 omit the prefix. The gate compares output for 16,640
+calls, 8,320 string references, 4,160 function references and a mixed
+case. It also checks dynamic imports with readelf and executes both a
+direct power calculation and explicit C declarations of pow and tgamma.
+Direct and imported calls to the builtins `tan`, `atan`, `asin`, `acos`,
+`tanh` and `atan2` use the same Linux AArch64 target capability.
+Use the builtins directly. Declaring these six as C externs is outside
+this interface. They require f64 arguments and the two arguments to
+`atan2` must have matching units. The gate checks arity and type errors.
+
+The floating-point bridge moves the argument bits from integer registers
+to d0 and, for binary operations, d1. It moves the result back from d0.
+
+Run the composition gate above for the Lean audit. The page and slot
+proofs assume fresh allocation. The reverse-order patch theorem assumes
+disjoint writes. It does not prove that the emitter always generates
+disjoint sites. Mach-O preview applies only the call fixups and has
+separate layout rules.
 
 ## Model bodies and compilation
 
