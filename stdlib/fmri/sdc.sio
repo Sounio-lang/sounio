@@ -16,12 +16,11 @@
 // grids map voxel coordinate q in [0, n-1] to grid coordinate
 // q*(nc-1)/(n-1) independently per axis, indices clamped.
 
-use math::pure::{abs, is_finite}
+use math::pure::{abs, is_finite, sin, cos}
 use collections::numeric_buffer::{
     NumericBuffer, numeric_buffer_resize, numeric_buffer_len,
     numeric_buffer_at, numeric_buffer_set
 }
-use fmri::bbr::{bbr_cost, BBR_OK}
 use fmri::nifti::{
     NiftiVolume, nifti_volume_status, nifti_volume_at, nifti_volume_voxel, nifti_volume_set
 }
@@ -367,31 +366,133 @@ struct SdcEval {
     obj: f64, bbr: f64, bend: f64, used: i64, status: i64
 }
 
-// Copy epi into work, unwarp with coeffs, score. work must have
-// identical dims/spacing to epi (caller-built).
-fn sdc_eval_objective(epi: &NiftiVolume, work: &!NiftiVolume, coeffs: &NumericBuffer, ncx: i64, ncy: i64, ncz: i64, pe_axis: i64, verts: &NumericBuffer, normals: &NumericBuffer, n_vertices: i64, rigid: &NumericBuffer, delta_mm: f64, sign: f64, lambda: f64, plane: &!NumericBuffer) -> SdcEval with Alloc, Mut, Panic, Div {
-    var ev = SdcEval { obj: 0.0, bbr: 0.0, bend: 0.0, used: 0, status: SDC_OK }
-    let total = epi.nx * epi.ny * epi.nz * epi.nt
+fn sdc_rot9(rx: f64, ry: f64, rz: f64, out: &![f64; 9]) with Mut, Panic, Div {
+    let ca = cos(rx)
+    let sa = sin(rx)
+    let cb = cos(ry)
+    let sb = sin(ry)
+    let cc = cos(rz)
+    let sc = sin(rz)
+    out[0] = cc * cb
+    out[1] = cc * sb * sa - sc * ca
+    out[2] = cc * sb * ca + sc * sa
+    out[3] = sc * cb
+    out[4] = sc * sb * sa + cc * ca
+    out[5] = sc * sb * ca - cc * sa
+    out[6] = 0.0 - sb
+    out[7] = cb * sa
+    out[8] = cb * ca
+}
+
+fn sdc_sample_vol(vol: &NiftiVolume, x: f64, y: f64, z: f64) -> f64 with Mut, Panic {
+    var x0 = x as i64
+    var y0 = y as i64
+    var z0 = z as i64
+    if x0 > vol.nx - 2 { x0 = vol.nx - 2 }
+    if y0 > vol.ny - 2 { y0 = vol.ny - 2 }
+    if z0 > vol.nz - 2 { z0 = vol.nz - 2 }
+    if x0 < 0 { x0 = 0 }
+    if y0 < 0 { y0 = 0 }
+    if z0 < 0 { z0 = 0 }
+    let fx = x - (x0 as f64)
+    let fy = y - (y0 as f64)
+    let fz = z - (z0 as f64)
+    let c000 = nifti_volume_voxel(vol, x0, y0, z0, 0)
+    let c100 = nifti_volume_voxel(vol, x0 + 1, y0, z0, 0)
+    let c010 = nifti_volume_voxel(vol, x0, y0 + 1, z0, 0)
+    let c110 = nifti_volume_voxel(vol, x0 + 1, y0 + 1, z0, 0)
+    let c001 = nifti_volume_voxel(vol, x0, y0, z0 + 1, 0)
+    let c101 = nifti_volume_voxel(vol, x0 + 1, y0, z0 + 1, 0)
+    let c011 = nifti_volume_voxel(vol, x0, y0 + 1, z0 + 1, 0)
+    let c111 = nifti_volume_voxel(vol, x0 + 1, y0 + 1, z0 + 1, 0)
+    let v00 = c000 + (c100 - c000) * fx
+    let v10 = c010 + (c110 - c010) * fx
+    let v01 = c001 + (c101 - c001) * fx
+    let v11 = c011 + (c111 - c011) * fx
+    let v0 = v00 + (v10 - v00) * fy
+    let v1 = v01 + (v11 - v01) * fy
+    v0 + (v1 - v0) * fz
+}
+
+// Boundary contrast of the unwarped image without unwarping
+// anything: the BBR sample points of bbr_cost (house rigid map,
+// +/- delta along normals) are displaced along PE by the
+// field, U(q) = D(q + u(q) e_pe), and sampled once in the
+// original EPI. Identical objective to scoring an explicitly
+// unwarped copy, minus one interpolation and the volume copy.
+fn sdc_bbr_cost_field(epi: &NiftiVolume, coeffs: &NumericBuffer, ncx: i64, ncy: i64, ncz: i64, pe_axis: i64, verts: &NumericBuffer, normals: &NumericBuffer, n_vertices: i64, rigid: &NumericBuffer, delta_mm: f64, sign: f64) -> (f64, i64, i64) with Mut, Panic, Div {
+    var p: [f64; 6] = [0.0; 6]
     var i: i64 = 0
-    while i < total {
-        if nifti_volume_set(work, i, nifti_volume_at(epi, i)) != 0 {
-            ev.status = SDC_ERR_BUFFER
-            return ev
-        }
+    while i < 6 {
+        p[i as usize] = numeric_buffer_at(rigid, i)
         i = i + 1
     }
-    let st = sdc_unwarp_volume(work, coeffs, ncx, ncy, ncz, pe_axis, false, plane)
-    if st != SDC_OK {
-        ev.status = st
-        return ev
+    var rot: [f64; 9] = [0.0; 9]
+    sdc_rot9(p[3], p[4], p[5], &!rot)
+    let ccx = ((epi.nx - 1) as f64) * 0.5 * epi.dx_mm
+    let ccy = ((epi.ny - 1) as f64) * 0.5 * epi.dy_mm
+    let ccz = ((epi.nz - 1) as f64) * 0.5 * epi.dz_mm
+    var dsp = epi.dy_mm
+    if pe_axis == 0 { dsp = epi.dx_mm }
+    if pe_axis == 2 { dsp = epi.dz_mm }
+    var sum = 0.0
+    var used: i64 = 0
+    var v: i64 = 0
+    while v < n_vertices {
+        let vx = numeric_buffer_at(verts, 3 * v)
+        let vy = numeric_buffer_at(verts, 3 * v + 1)
+        let vz = numeric_buffer_at(verts, 3 * v + 2)
+        let unx = numeric_buffer_at(normals, 3 * v)
+        let uny = numeric_buffer_at(normals, 3 * v + 1)
+        let unz = numeric_buffer_at(normals, 3 * v + 2)
+        let sxp = vx + delta_mm * unx - ccx
+        let syp = vy + delta_mm * uny - ccy
+        let szp = vz + delta_mm * unz - ccz
+        let sxm = vx - delta_mm * unx - ccx
+        let sym = vy - delta_mm * uny - ccy
+        let szm = vz - delta_mm * unz - ccz
+        var qpx = (rot[0] * sxp + rot[1] * syp + rot[2] * szp + ccx + p[0]) / epi.dx_mm
+        var qpy = (rot[3] * sxp + rot[4] * syp + rot[5] * szp + ccy + p[1]) / epi.dy_mm
+        var qpz = (rot[6] * sxp + rot[7] * syp + rot[8] * szp + ccz + p[2]) / epi.dz_mm
+        var qmx = (rot[0] * sxm + rot[1] * sym + rot[2] * szm + ccx + p[0]) / epi.dx_mm
+        var qmy = (rot[3] * sxm + rot[4] * sym + rot[5] * szm + ccy + p[1]) / epi.dy_mm
+        var qmz = (rot[6] * sxm + rot[7] * sym + rot[8] * szm + ccz + p[2]) / epi.dz_mm
+        if pe_axis == 0 {
+            qpx = qpx + sdc_field_at(epi, coeffs, ncx, ncy, ncz, qpx, qpy, qpz) / dsp
+            qmx = qmx + sdc_field_at(epi, coeffs, ncx, ncy, ncz, qmx, qmy, qmz) / dsp
+        }
+        if pe_axis == 1 {
+            qpy = qpy + sdc_field_at(epi, coeffs, ncx, ncy, ncz, qpx, qpy, qpz) / dsp
+            qmy = qmy + sdc_field_at(epi, coeffs, ncx, ncy, ncz, qmx, qmy, qmz) / dsp
+        }
+        if pe_axis == 2 {
+            qpz = qpz + sdc_field_at(epi, coeffs, ncx, ncy, ncz, qpx, qpy, qpz) / dsp
+            qmz = qmz + sdc_field_at(epi, coeffs, ncx, ncy, ncz, qmx, qmy, qmz) / dsp
+        }
+        let in_p = qpx >= 0.0 && qpx <= ((epi.nx - 1) as f64) && qpy >= 0.0 && qpy <= ((epi.ny - 1) as f64) && qpz >= 0.0 && qpz <= ((epi.nz - 1) as f64)
+        let in_m = qmx >= 0.0 && qmx <= ((epi.nx - 1) as f64) && qmy >= 0.0 && qmy <= ((epi.ny - 1) as f64) && qmz >= 0.0 && qmz <= ((epi.nz - 1) as f64)
+        if in_p && in_m {
+            let ip = sdc_sample_vol(epi, qpx, qpy, qpz)
+            let im = sdc_sample_vol(epi, qmx, qmy, qmz)
+            let denom = 0.5 * (ip + im)
+            if denom > 0.0 && is_finite(denom) {
+                sum = sum + sign * (ip - im) / denom
+                used = used + 1
+            }
+        }
+        v = v + 1
     }
-    let (c, used, bst) = bbr_cost(work, verts, normals, n_vertices, rigid, delta_mm, sign)
-    if bst != BBR_OK {
-        ev.status = SDC_ERR_NUMERIC
-        return ev
-    }
-    if !is_finite(c) {
-        ev.status = SDC_ERR_NUMERIC
+    if used < 16 { return (0.0, used, SDC_ERR_NUMERIC) }
+    let cost = sum / (used as f64)
+    if !is_finite(cost) { return (0.0, used, SDC_ERR_NUMERIC) }
+    (cost, used, SDC_OK)
+}
+
+fn sdc_eval_objective(epi: &NiftiVolume, coeffs: &NumericBuffer, ncx: i64, ncy: i64, ncz: i64, pe_axis: i64, verts: &NumericBuffer, normals: &NumericBuffer, n_vertices: i64, rigid: &NumericBuffer, delta_mm: f64, sign: f64, lambda: f64) -> SdcEval with Mut, Panic, Div {
+    var ev = SdcEval { obj: 0.0, bbr: 0.0, bend: 0.0, used: 0, status: SDC_OK }
+    let (c, used, bst) = sdc_bbr_cost_field(epi, coeffs, ncx, ncy, ncz, pe_axis, verts, normals, n_vertices, rigid, delta_mm, sign)
+    if bst != SDC_OK {
+        ev.status = bst
         return ev
     }
     ev.bbr = c
@@ -402,13 +503,14 @@ fn sdc_eval_objective(epi: &NiftiVolume, work: &!NiftiVolume, coeffs: &NumericBu
 }
 
 // Estimate spline coefficients from zero by coordinate pattern
-// search (steps 2, 1, 0.5, 0.25 mm; |c| <= SDC_UMAX_MM),
+// search (steps 2 .. 0.125 mm; |c| <= SDC_UMAX_MM),
 // maximizing bbr - lambda*bending at the frozen rigid pose.
-// coeffs_out is resized and zero-initialized by this call.
-// work is a caller volume with epi's dims and spacing.
-pub fn sdc_estimate_field_bbr(epi: &NiftiVolume, work: &!NiftiVolume, ncx: i64, ncy: i64, ncz: i64, pe_axis: i64, verts: &NumericBuffer, normals: &NumericBuffer, n_vertices: i64, rigid: &NumericBuffer, delta_mm: f64, sign: f64, lambda: f64, max_evals: i64, coeffs_out: &!NumericBuffer, plane: &!NumericBuffer) -> SdcEstimateInfo with Alloc, Mut, Panic, Div {
-    if nifti_volume_status(work) != 0 { return sdc_est_fail(SDC_ERR_SHAPE) }
-    if work.nx != epi.nx || work.ny != epi.ny || work.nz != epi.nz || work.nt != epi.nt { return sdc_est_fail(SDC_ERR_SHAPE) }
+// coeffs_out is resized and zero-initialized by this call. A
+// folded final field (1 + du/dpe <= 0 anywhere on the grid)
+// is a numeric refusal.
+pub fn sdc_estimate_field_bbr(epi: &NiftiVolume, ncx: i64, ncy: i64, ncz: i64, pe_axis: i64, verts: &NumericBuffer, normals: &NumericBuffer, n_vertices: i64, rigid: &NumericBuffer, delta_mm: f64, sign: f64, lambda: f64, max_evals: i64, coeffs_out: &!NumericBuffer) -> SdcEstimateInfo with Alloc, Mut, Panic, Div {
+    if numeric_buffer_len(rigid) != 6 { return sdc_est_fail(SDC_ERR_SHAPE) }
+    if numeric_buffer_len(verts) < 3 * n_vertices || numeric_buffer_len(normals) < 3 * n_vertices { return sdc_est_fail(SDC_ERR_SHAPE) }
     if !(lambda >= 0.0) || !is_finite(lambda) { return sdc_est_fail(SDC_ERR_SHAPE) }
     if max_evals < 1 { return sdc_est_fail(SDC_ERR_SHAPE) }
     let nc = ncx * ncy * ncz
@@ -422,7 +524,7 @@ pub fn sdc_estimate_field_bbr(epi: &NiftiVolume, work: &!NiftiVolume, ncx: i64, 
     if stv != SDC_OK { return sdc_est_fail(stv) }
     var status: i64 = SDC_OK
     var evals: i64 = 0
-    let ev0 = sdc_eval_objective(epi, work, coeffs_out, ncx, ncy, ncz, pe_axis, verts, normals, n_vertices, rigid, delta_mm, sign, lambda, plane)
+    let ev0 = sdc_eval_objective(epi, coeffs_out, ncx, ncy, ncz, pe_axis, verts, normals, n_vertices, rigid, delta_mm, sign, lambda)
     evals = evals + 1
     if ev0.status != SDC_OK { return sdc_est_fail(ev0.status) }
     var best = ev0.obj
@@ -448,7 +550,7 @@ pub fn sdc_estimate_field_bbr(epi: &NiftiVolume, work: &!NiftiVolume, ncx: i64, 
                         } else {
                             if numeric_buffer_set(coeffs_out, ci2, cand) != 0 { status = SDC_ERR_BUFFER }
                             if status == SDC_OK {
-                                let ev = sdc_eval_objective(epi, work, coeffs_out, ncx, ncy, ncz, pe_axis, verts, normals, n_vertices, rigid, delta_mm, sign, lambda, plane)
+                                let ev = sdc_eval_objective(epi, coeffs_out, ncx, ncy, ncz, pe_axis, verts, normals, n_vertices, rigid, delta_mm, sign, lambda)
                                 evals = evals + 1
                                 if ev.status != SDC_OK {
                                     status = ev.status
@@ -470,6 +572,22 @@ pub fn sdc_estimate_field_bbr(epi: &NiftiVolume, work: &!NiftiVolume, ncx: i64, 
             }
         }
         level = level + 1
+    }
+    if status == SDC_OK {
+        var fz: i64 = 0
+        while fz < epi.nz && status == SDC_OK {
+            var fy: i64 = 0
+            while fy < epi.ny && status == SDC_OK {
+                var fx2: i64 = 0
+                while fx2 < epi.nx && status == SDC_OK {
+                    let dv = sdc_field_deriv_pe(epi, coeffs_out, ncx, ncy, ncz, pe_axis, fx2 as f64, fy as f64, fz as f64)
+                    if !is_finite(dv) || 1.0 + dv <= 0.0 { status = SDC_ERR_NUMERIC }
+                    fx2 = fx2 + 1
+                }
+                fy = fy + 1
+            }
+            fz = fz + 1
+        }
     }
     var info = sdc_est_fail(status)
     info.cost_initial = cost_initial

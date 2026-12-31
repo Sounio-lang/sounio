@@ -244,7 +244,13 @@ before this amendment was written:
    against the boundary objective instead.
 
 2. **B9 synthetic SDC joins the chain** behind the trailing
-   `sdc` driver argument. Constants are declared in
+   `sdc` driver argument, and the first-BBR initialization
+   for the re-run is the header alignment (driver `header`
+   argument): it is the best measured rigid anchor on this
+   dataset (4.53 mm placement on sub-001 run-01, ≈4.6 mm
+   mean in the five-subject probe, against 9–15 mm for
+   grid/LM poses on the uncorrected objective). Constants
+   are declared in
    `st_sdc` (native_chain.sio) and were fixed before any
    parity output existed: cubic B-spline displacement along
    the aligned-grid PE axis (y), control grid 5×7×5, |u| ≤
