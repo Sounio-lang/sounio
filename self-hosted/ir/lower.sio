@@ -34338,6 +34338,48 @@ impl Lowerer {
         false
     }
 
+    // Print lowers its argument normally. An if copies the chosen register
+    // without converting a literal to a handle, unlike an f128 arithmetic op.
+    // Require an actual binary128 value on every path to the join.
+    fn print_f128_ready_ref(self, e: &Expr) -> bool with Mut, Panic, Div, Alloc {
+        if (*e).kind == ExprKind::ExprIf {
+            if !self.print_f128_block_ready_ref(&(*e).block) { return false }
+            match (*e).else_expr {
+                Some(other) => { return self.print_f128_ready_ref(&(*other)) }
+                None => { return false }
+            }
+        }
+        if (*e).kind == ExprKind::ExprBlock {
+            return self.print_f128_block_ready_ref(&(*e).block)
+        }
+        self.expr_result_is_wide_float_ref(e) && self.lower_f128_value_ready_ref(e)
+    }
+
+    fn print_f128_block_ready_ref(self, block_opt: &Option<Box<Block>>) -> bool with Mut, Panic, Div, Alloc {
+        match *block_opt {
+            Some(blk) => {
+                match (*blk).stmts {
+                    Some(list) => {
+                        // Dispatch precedes lowering the block. A preceding
+                        // binding could shadow the local seen in this scope.
+                        match (*list).tail {
+                            Some(_) => { return false }
+                            None => {}
+                        }
+                        if (*list).head.kind != StmtKind::StmtExpr { return false }
+                        match (*list).head.expr {
+                            Some(value) => { return self.print_f128_ready_ref(&(*value)) }
+                            None => {}
+                        }
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+        false
+    }
+
     fn println_dispatch_name(self, args: &Option<Box<ExprList>>) -> Name with Mut, Panic, Div, Alloc {
         match *args {
             Some(list) => {
@@ -34352,7 +34394,7 @@ impl Lowerer {
                     make_name("print_f64")
                 // Kind 5 also covers f256. Only a materialized binary128
                 // operand may be passed to the binary128 formatter.
-                } else if sk == 5 && self.lower_f128_value_ready_ref(&(*list).head) {
+                } else if sk == 5 && self.print_f128_ready_ref(&(*list).head) {
                     make_name("println_f128")
                 } else if sk == 3 || (sk != 5 && self.expr_result_is_string_ref(&(*list).head)) {
                     make_name("print")
