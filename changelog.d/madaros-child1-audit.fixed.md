@@ -1,0 +1,1 @@
+The Lorenz child-1 obligation seed now has an R2 audit entry point for the computed artifact. It rejects historical artifacts and nonzero proof claims. The original audit function remains available for replaying the published input.
