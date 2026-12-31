@@ -1,0 +1,1147 @@
+// fmri::coreg_vol — volumetric rigid coregistration (line 11, B8).
+//
+// Design: experiments/l11_b8/DESIGN.md. The B7 smoke measured that
+// the B5 boundary objective, on distortion-uncorrected EPI, is not
+// maximised at the anatomical pose. This station estimates the
+// rigid pose from whole-volume similarity instead, landing inside
+// the B5 basin so boundary refinement (and, later, the B9 field
+// estimation on the unwarped field) starts from a pose that does
+// not depend on that objective.
+//
+// Slice 1 scope, stated plainly: two similarity scores
+// (Studholme normalized mutual information and masked global
+// correlation) and a deterministic pattern-search estimator over
+// the house rigid parameterization. The B8.0 bake-off compares
+// these exact code paths on real anchors before the estimator's
+// metric is frozen in the station pre-registration.
+//
+// Frame contract: both volumes live on the SAME axis-aligned
+// grid (same dims, same spacing in mm) — the driver resamples
+// the T1 onto the aligned EPI grid once, a declared
+// interpolation, exactly as B7 does for the BOLD. Parameters are
+// the house convention: for a fixed-image voxel x (mm about the
+// grid centre c), the moving image is sampled at
+// x' = R (x - c) + c + t, R = Rz Ry Rx, translations in mm,
+// rotations in rad. Only timepoint 0 of each volume is read.
+// Search is bounded: candidates farther than 15 mm or 0.15 rad
+// per component from p_init are refused evaluation, so the
+// estimator cannot walk to a distant spurious optimum.
+
+use math::pure::{sin, cos, sqrt, abs, is_finite, ln, asin, atan}
+use collections::numeric_buffer::{
+    NumericBuffer, numeric_buffer_resize, numeric_buffer_len,
+    numeric_buffer_at, numeric_buffer_set
+}
+use fmri::nifti::{
+    NiftiVolume, nifti_volume_status, nifti_volume_at, nifti_volume_set, nifti_volume_affine_at
+}
+
+pub const CVOL_OK: i64 = 0
+pub const CVOL_ERR_SHAPE: i64 = 1     // dims/spacing/params mismatch
+pub const CVOL_ERR_BUFFER: i64 = 2    // caller buffer failure
+pub const CVOL_ERR_NUMERIC: i64 = 3   // degenerate histogram, budget, non-finite
+pub const CVOL_ERR_AFFINE: i64 = 4    // affine not axis-aligned
+
+pub const CVOL_METRIC_NMI: i64 = 0
+pub const CVOL_METRIC_NCC: i64 = 1
+
+pub struct CoregInfo {
+    pub status: i64,
+    pub score_initial: f64,
+    pub score_final: f64,
+    pub used_voxels: i64,
+    pub evaluations: i64
+}
+
+fn cvol_fail(code: i64) -> CoregInfo {
+    CoregInfo { status: code, score_initial: 0.0, score_final: 0.0, used_voxels: 0, evaluations: 0 }
+}
+
+// ============================================================================
+// RIGID GEOMETRY + SAMPLING (mirrors the B3/B5 helpers; arrays by
+// reference in hot paths — the handle-table lesson of B7)
+// ============================================================================
+
+fn cvol_rot(rx: f64, ry: f64, rz: f64, out: &![f64; 9]) with Mut, Panic, Div {
+    let ca = cos(rx)
+    let sa = sin(rx)
+    let cb = cos(ry)
+    let sb = sin(ry)
+    let cc = cos(rz)
+    let sc = sin(rz)
+    out[0] = cc * cb
+    out[1] = cc * sb * sa - sc * ca
+    out[2] = cc * sb * ca + sc * sa
+    out[3] = sc * cb
+    out[4] = sc * sb * sa + cc * ca
+    out[5] = sc * sb * ca - cc * sa
+    out[6] = 0.0 - sb
+    out[7] = cb * sa
+    out[8] = cb * ca
+}
+
+fn cvol_map_point(rot: &[f64; 9], p: &[f64; 6], cx: f64, cy: f64, cz: f64, dx: f64, dy: f64, dz: f64, x: i64, y: i64, z: i64, out: &![f64; 3]) with Mut, Div {
+    let mx = (x as f64) * dx - cx
+    let my = (y as f64) * dy - cy
+    let mz = (z as f64) * dz - cz
+    let wx = rot[0] * mx + rot[1] * my + rot[2] * mz + cx + p[0]
+    let wy = rot[3] * mx + rot[4] * my + rot[5] * mz + cy + p[1]
+    let wz = rot[6] * mx + rot[7] * my + rot[8] * mz + cz + p[2]
+    out[0] = wx / dx
+    out[1] = wy / dy
+    out[2] = wz / dz
+}
+
+fn cvol_inside(vol: &NiftiVolume, x: f64, y: f64, z: f64) -> bool {
+    x >= 0.0 && x <= ((vol.nx - 1) as f64) && y >= 0.0 && y <= ((vol.ny - 1) as f64) && z >= 0.0 && z <= ((vol.nz - 1) as f64)
+}
+
+// Trilinear sample of timepoint 0; caller guarantees inside.
+fn cvol_sample(vol: &NiftiVolume, x: f64, y: f64, z: f64) -> f64 with Mut, Panic {
+    var x0 = x as i64
+    var y0 = y as i64
+    var z0 = z as i64
+    if x0 > vol.nx - 2 { x0 = vol.nx - 2 }
+    if y0 > vol.ny - 2 { y0 = vol.ny - 2 }
+    if z0 > vol.nz - 2 { z0 = vol.nz - 2 }
+    if x0 < 0 { x0 = 0 }
+    if y0 < 0 { y0 = 0 }
+    if z0 < 0 { z0 = 0 }
+    let fx = x - (x0 as f64)
+    let fy = y - (y0 as f64)
+    let fz = z - (z0 as f64)
+    let sx = vol.nx
+    let sy = vol.nx * vol.ny
+    let c000 = nifti_volume_at(vol, x0 + sx * y0 + sy * z0)
+    let c100 = nifti_volume_at(vol, x0 + 1 + sx * y0 + sy * z0)
+    let c010 = nifti_volume_at(vol, x0 + sx * (y0 + 1) + sy * z0)
+    let c110 = nifti_volume_at(vol, x0 + 1 + sx * (y0 + 1) + sy * z0)
+    let c001 = nifti_volume_at(vol, x0 + sx * y0 + sy * (z0 + 1))
+    let c101 = nifti_volume_at(vol, x0 + 1 + sx * y0 + sy * (z0 + 1))
+    let c011 = nifti_volume_at(vol, x0 + sx * (y0 + 1) + sy * (z0 + 1))
+    let c111 = nifti_volume_at(vol, x0 + 1 + sx * (y0 + 1) + sy * (z0 + 1))
+    let v00 = c000 + (c100 - c000) * fx
+    let v10 = c010 + (c110 - c010) * fx
+    let v01 = c001 + (c101 - c001) * fx
+    let v11 = c011 + (c111 - c011) * fx
+    let v0 = v00 + (v10 - v00) * fy
+    let v1 = v01 + (v11 - v01) * fy
+    v0 + (v1 - v0) * fz
+}
+
+fn cvol_affine_axis_aligned(vol: &NiftiVolume) -> bool {
+    var r: i64 = 0
+    while r < 3 {
+        let diag = abs(nifti_volume_affine_at(vol, r, r))
+        if !(diag > 0.0) { return false }
+        var c: i64 = 0
+        while c < 3 {
+            if c != r && abs(nifti_volume_affine_at(vol, r, c)) > 0.001 * diag { return false }
+            c = c + 1
+        }
+        r = r + 1
+    }
+    true
+}
+
+// Shared validation for both scores and the estimator. Returns a
+// CVOL_ status; equal dims and spacing are the slice-1 contract.
+fn cvol_validate(fixed: &NiftiVolume, moving: &NiftiVolume, params: &NumericBuffer) -> i64 with Mut, Panic {
+    if nifti_volume_status(fixed) != 0 || nifti_volume_status(moving) != 0 { return CVOL_ERR_SHAPE }
+    if fixed.nx != moving.nx || fixed.ny != moving.ny || fixed.nz != moving.nz { return CVOL_ERR_SHAPE }
+    if fixed.nx < 4 || fixed.ny < 4 || fixed.nz < 4 { return CVOL_ERR_SHAPE }
+    if !(fixed.dx_mm > 0.0) || !(fixed.dy_mm > 0.0) || !(fixed.dz_mm > 0.0) { return CVOL_ERR_SHAPE }
+    if abs(fixed.dx_mm - moving.dx_mm) > 0.000000001 || abs(fixed.dy_mm - moving.dy_mm) > 0.000000001 || abs(fixed.dz_mm - moving.dz_mm) > 0.000000001 { return CVOL_ERR_SHAPE }
+    if numeric_buffer_len(params) != 6 { return CVOL_ERR_SHAPE }
+    var i: i64 = 0
+    while i < 6 {
+        if !is_finite(numeric_buffer_at(params, i)) { return CVOL_ERR_NUMERIC }
+        i = i + 1
+    }
+    if !cvol_affine_axis_aligned(fixed) || !cvol_affine_axis_aligned(moving) { return CVOL_ERR_AFFINE }
+    CVOL_OK
+}
+
+// Robust intensity range (approx p1..p99.5) by a 256-bin
+// histogram over strided voxels of timepoint 0. ok=0 if the
+// volume is constant on the sample grid.
+struct CvolRange { ok: i64, lo: f64, hi: f64 }
+
+fn cvol_range(vol: &NiftiVolume, stride: i64) -> CvolRange with Mut, Panic, Div {
+    var lo = nifti_volume_at(vol, 0)
+    var hi = lo
+    var count: i64 = 0
+    var z: i64 = 0
+    while z < vol.nz {
+        var y: i64 = 0
+        while y < vol.ny {
+            var x: i64 = 0
+            while x < vol.nx {
+                let v = nifti_volume_at(vol, x + vol.nx * y + vol.nx * vol.ny * z)
+                if is_finite(v) {
+                    if v < lo { lo = v }
+                    if v > hi { hi = v }
+                    count = count + 1
+                }
+                x = x + stride
+            }
+            y = y + stride
+        }
+        z = z + stride
+    }
+    if count < 27 || !(hi > lo) { return CvolRange { ok: 0, lo: 0.0, hi: 0.0 } }
+    var bins: [i64; 256] = [0; 256]
+    z = 0
+    while z < vol.nz {
+        var y2: i64 = 0
+        while y2 < vol.ny {
+            var x2: i64 = 0
+            while x2 < vol.nx {
+                let v = nifti_volume_at(vol, x2 + vol.nx * y2 + vol.nx * vol.ny * z)
+                if is_finite(v) {
+                    var b = (((v - lo) / (hi - lo)) * 256.0) as i64
+                    if b < 0 { b = 0 }
+                    if b > 255 { b = 255 }
+                    bins[b as usize] = bins[b as usize] + 1
+                }
+                x2 = x2 + stride
+            }
+            y2 = y2 + stride
+        }
+        z = z + stride
+    }
+    let at1 = (count as f64) * 0.01
+    let at995 = (count as f64) * 0.995
+    var acc: i64 = 0
+    var lo_q = lo
+    var hi_q = hi
+    var seen_lo = false
+    var b2: i64 = 0
+    while b2 < 256 {
+        acc = acc + bins[b2 as usize]
+        if !seen_lo && (acc as f64) >= at1 {
+            lo_q = lo + ((b2 as f64) + 0.5) * (hi - lo) / 256.0
+            seen_lo = true
+        }
+        if (acc as f64) >= at995 {
+            hi_q = lo + ((b2 as f64) + 0.5) * (hi - lo) / 256.0
+            b2 = 256
+        } else {
+            b2 = b2 + 1
+        }
+    }
+    if !(hi_q > lo_q) { return CvolRange { ok: 0, lo: 0.0, hi: 0.0 } }
+    CvolRange { ok: 1, lo: lo_q, hi: hi_q }
+}
+
+fn cvol_bin(v: f64, lo: f64, hi: f64, bins: i64) -> i64 with Div {
+    var b = (((v - lo) / (hi - lo)) * (bins as f64)) as i64
+    if b < 0 { b = 0 }
+    if b > bins - 1 { b = bins - 1 }
+    b
+}
+
+fn cvol_entropy_from_probs(hist: &[f64; 4096], n: i64, total: f64) -> f64 with Mut, Panic, Div {
+    var h = 0.0
+    var i: i64 = 0
+    while i < n {
+        let p = hist[i as usize] / total
+        if p > 0.0 { h = h - p * ln(p) }
+        i = i + 1
+    }
+    h
+}
+
+// Studholme normalized mutual information, (H(A)+H(B))/H(A,B)
+// in [1, 2], of `moving` sampled into `fixed` under `params`.
+// Fixed voxels are taken on the stride subgrid; a sample counts
+// only when the mapped point is inside the moving volume and
+// both intensities are finite. Returns (score, used, status);
+// score is 0 unless status is CVOL_OK.
+pub fn coreg_score_nmi(fixed: &NiftiVolume, moving: &NiftiVolume, params: &NumericBuffer, bins: i64, stride: i64) -> (f64, i64, i64) with Mut, Panic, Div {
+    let st = cvol_validate(fixed, moving, params)
+    if st != CVOL_OK { return (0.0, 0, st) }
+    if bins < 2 || bins > 64 || stride < 1 { return (0.0, 0, CVOL_ERR_SHAPE) }
+    let rf = cvol_range(fixed, stride)
+    let rm = cvol_range(moving, stride)
+    if rf.ok != 1 || rm.ok != 1 { return (0.0, 0, CVOL_ERR_NUMERIC) }
+    var p: [f64; 6] = [0.0; 6]
+    var i: i64 = 0
+    while i < 6 {
+        p[i as usize] = numeric_buffer_at(params, i)
+        i = i + 1
+    }
+    var rot: [f64; 9] = [0.0; 9]
+    cvol_rot(p[3], p[4], p[5], &!rot)
+    let dx = fixed.dx_mm
+    let dy = fixed.dy_mm
+    let dz = fixed.dz_mm
+    let cx = ((fixed.nx - 1) as f64) * 0.5 * dx
+    let cy = ((fixed.ny - 1) as f64) * 0.5 * dy
+    let cz = ((fixed.nz - 1) as f64) * 0.5 * dz
+    var joint: [f64; 4096] = [0.0; 4096]
+    var used: i64 = 0
+    var w: [f64; 3] = [0.0; 3]
+    var z: i64 = 0
+    while z < fixed.nz {
+        var y: i64 = 0
+        while y < fixed.ny {
+            var x: i64 = 0
+            while x < fixed.nx {
+                cvol_map_point(&rot, &p, cx, cy, cz, dx, dy, dz, x, y, z, &!w)
+                if cvol_inside(moving, w[0], w[1], w[2]) {
+                    let a = nifti_volume_at(fixed, x + fixed.nx * y + fixed.nx * fixed.ny * z)
+                    let b = cvol_sample(moving, w[0], w[1], w[2])
+                    if is_finite(a) && is_finite(b) {
+                        let ba = cvol_bin(a, rf.lo, rf.hi, bins)
+                        let bb = cvol_bin(b, rm.lo, rm.hi, bins)
+                        joint[(ba * bins + bb) as usize] = joint[(ba * bins + bb) as usize] + 1.0
+                        used = used + 1
+                    }
+                }
+                x = x + stride
+            }
+            y = y + stride
+        }
+        z = z + stride
+    }
+    if used < 27 { return (0.0, used, CVOL_ERR_NUMERIC) }
+    var ma: [f64; 4096] = [0.0; 4096]
+    var mb: [f64; 4096] = [0.0; 4096]
+    var ba2: i64 = 0
+    while ba2 < bins {
+        var bb2: i64 = 0
+        while bb2 < bins {
+            let v = joint[(ba2 * bins + bb2) as usize]
+            ma[ba2 as usize] = ma[ba2 as usize] + v
+            mb[bb2 as usize] = mb[bb2 as usize] + v
+            bb2 = bb2 + 1
+        }
+        ba2 = ba2 + 1
+    }
+    let total = used as f64
+    let hab = cvol_entropy_from_probs(&joint, bins * bins, total)
+    if !(hab > 0.0) || !is_finite(hab) { return (0.0, used, CVOL_ERR_NUMERIC) }
+    let ha = cvol_entropy_from_probs(&ma, bins, total)
+    let hb = cvol_entropy_from_probs(&mb, bins, total)
+    let score = (ha + hb) / hab
+    if !is_finite(score) { return (0.0, used, CVOL_ERR_NUMERIC) }
+    (score, used, CVOL_OK)
+}
+
+// Masked global Pearson correlation of `moving` sampled into
+// `fixed` under `params`, same sampling contract as the NMI.
+pub fn coreg_score_ncc(fixed: &NiftiVolume, moving: &NiftiVolume, params: &NumericBuffer, stride: i64) -> (f64, i64, i64) with Mut, Panic, Div {
+    let st = cvol_validate(fixed, moving, params)
+    if st != CVOL_OK { return (0.0, 0, st) }
+    if stride < 1 { return (0.0, 0, CVOL_ERR_SHAPE) }
+    var p: [f64; 6] = [0.0; 6]
+    var i: i64 = 0
+    while i < 6 {
+        p[i as usize] = numeric_buffer_at(params, i)
+        i = i + 1
+    }
+    var rot: [f64; 9] = [0.0; 9]
+    cvol_rot(p[3], p[4], p[5], &!rot)
+    let dx = fixed.dx_mm
+    let dy = fixed.dy_mm
+    let dz = fixed.dz_mm
+    let cx = ((fixed.nx - 1) as f64) * 0.5 * dx
+    let cy = ((fixed.ny - 1) as f64) * 0.5 * dy
+    let cz = ((fixed.nz - 1) as f64) * 0.5 * dz
+    var sa = 0.0
+    var sb = 0.0
+    var sab = 0.0
+    var saa = 0.0
+    var sbb = 0.0
+    var used: i64 = 0
+    var w: [f64; 3] = [0.0; 3]
+    var z: i64 = 0
+    while z < fixed.nz {
+        var y: i64 = 0
+        while y < fixed.ny {
+            var x: i64 = 0
+            while x < fixed.nx {
+                cvol_map_point(&rot, &p, cx, cy, cz, dx, dy, dz, x, y, z, &!w)
+                if cvol_inside(moving, w[0], w[1], w[2]) {
+                    let a = nifti_volume_at(fixed, x + fixed.nx * y + fixed.nx * fixed.ny * z)
+                    let b = cvol_sample(moving, w[0], w[1], w[2])
+                    if is_finite(a) && is_finite(b) {
+                        sa = sa + a
+                        sb = sb + b
+                        sab = sab + a * b
+                        saa = saa + a * a
+                        sbb = sbb + b * b
+                        used = used + 1
+                    }
+                }
+                x = x + stride
+            }
+            y = y + stride
+        }
+        z = z + stride
+    }
+    if used < 27 { return (0.0, used, CVOL_ERR_NUMERIC) }
+    let n = used as f64
+    let cov = sab - sa * sb / n
+    let va = saa - sa * sa / n
+    let vb = sbb - sb * sb / n
+    if !(va > 0.0) || !(vb > 0.0) { return (0.0, used, CVOL_ERR_NUMERIC) }
+    let score = cov / sqrt(va * vb)
+    if !is_finite(score) { return (0.0, used, CVOL_ERR_NUMERIC) }
+    (score, used, CVOL_OK)
+}
+
+fn cvol_eval(fixed: &NiftiVolume, moving: &NiftiVolume, metric: i64, bins: i64, stride: i64, params: &NumericBuffer) -> (f64, i64, i64) with Mut, Panic, Div {
+    if metric == CVOL_METRIC_NMI {
+        coreg_score_nmi(fixed, moving, params, bins, stride)
+    } else {
+        coreg_score_ncc(fixed, moving, params, stride)
+    }
+}
+
+fn cvol_copy_params(src: &NumericBuffer, dst: &!NumericBuffer) -> i64 with Mut, Panic {
+    var i: i64 = 0
+    while i < 6 {
+        if numeric_buffer_set(dst, i, numeric_buffer_at(src, i)) != 0 { return 1 }
+        i = i + 1
+    }
+    0
+}
+
+// Deterministic compass pattern search over the 6 rigid
+// parameters, coarse to fine in (stride, step) levels:
+//   (4, 4.0mm, .04) (4, 2.0, .02) (2, 1.0, .01)
+//   (1, 0.5, .005) (1, 0.25, .0025)
+// A candidate component farther than 15 mm / 0.15 rad from
+// p_init is never evaluated. Exhausting max_evals before the
+// final level completes is CVOL_ERR_NUMERIC (params_out still
+// holds the best pose found). `scratch` is a caller buffer
+// resized to 6. Maximizes the chosen metric.
+pub fn coreg_estimate_rigid(fixed: &NiftiVolume, moving: &NiftiVolume, metric: i64, bins: i64, p_init: &NumericBuffer, max_evals: i64, params_out: &!NumericBuffer, scratch: &!NumericBuffer) -> CoregInfo with Alloc, Mut, Panic, Div {
+    let st = cvol_validate(fixed, moving, p_init)
+    if st != CVOL_OK { return cvol_fail(st) }
+    if metric != CVOL_METRIC_NMI && metric != CVOL_METRIC_NCC { return cvol_fail(CVOL_ERR_SHAPE) }
+    if metric == CVOL_METRIC_NMI && (bins < 2 || bins > 64) { return cvol_fail(CVOL_ERR_SHAPE) }
+    if max_evals < 13 { return cvol_fail(CVOL_ERR_SHAPE) }
+    if numeric_buffer_resize(params_out, 6) != 0 { return cvol_fail(CVOL_ERR_BUFFER) }
+    if numeric_buffer_resize(scratch, 6) != 0 { return cvol_fail(CVOL_ERR_BUFFER) }
+    if cvol_copy_params(p_init, params_out) != 0 { return cvol_fail(CVOL_ERR_BUFFER) }
+    var status = CVOL_OK
+    var evals: i64 = 0
+    var used_final: i64 = 0
+    let (s0, u0, st0) = cvol_eval(fixed, moving, metric, bins, 4, params_out)
+    evals = evals + 1
+    if st0 != CVOL_OK { return cvol_fail(st0) }
+    var best = s0
+    used_final = u0
+    var level: i64 = 0
+    while level < 5 && status == CVOL_OK {
+        var stride: i64 = 1
+        var step_t = 0.25
+        var step_r = 0.0025
+        if level == 0 { stride = 4
+            step_t = 4.0
+            step_r = 0.04 }
+        if level == 1 { stride = 4
+            step_t = 2.0
+            step_r = 0.02 }
+        if level == 2 { stride = 2
+            step_t = 1.0
+            step_r = 0.01 }
+        if level == 3 { stride = 1
+            step_t = 0.5
+            step_r = 0.005 }
+        var improved = true
+        while improved && status == CVOL_OK {
+            improved = false
+            var k: i64 = 0
+            while k < 6 && status == CVOL_OK {
+                var sgn: i64 = 0
+                while sgn < 2 && status == CVOL_OK {
+                    let step = if k < 3 { step_t } else { step_r }
+                    let delta = if sgn == 0 { step } else { 0.0 - step }
+                    if cvol_copy_params(params_out, scratch) != 0 { status = CVOL_ERR_BUFFER }
+                    var cand_v = 0.0
+                    if status == CVOL_OK {
+                        cand_v = numeric_buffer_at(scratch, k) + delta
+                        let lim = if k < 3 { 15.0 } else { 0.15 }
+                        if abs(cand_v - numeric_buffer_at(p_init, k)) > lim { cand_v = numeric_buffer_at(scratch, k) }
+                    }
+                    if status == CVOL_OK {
+                        if cand_v == numeric_buffer_at(scratch, k) {
+                            // at the trust-region boundary: skip
+                        } else if evals >= max_evals {
+                            status = CVOL_ERR_NUMERIC
+                        } else {
+                            if numeric_buffer_set(scratch, k, cand_v) != 0 { status = CVOL_ERR_BUFFER }
+                            if status == CVOL_OK {
+                                let (sc, uu, stc) = cvol_eval(fixed, moving, metric, bins, stride, scratch)
+                                evals = evals + 1
+                                if stc != CVOL_OK {
+                                    status = stc
+                                } else if sc > best {
+                                    best = sc
+                                    used_final = uu
+                                    if cvol_copy_params(scratch, params_out) != 0 { status = CVOL_ERR_BUFFER }
+                                    improved = true
+                                }
+                            }
+                        }
+                    }
+                    sgn = sgn + 1
+                }
+                k = k + 1
+            }
+        }
+        level = level + 1
+    }
+    var score_final = best
+    if status == CVOL_OK {
+        let (sf, uf, stf) = cvol_eval(fixed, moving, metric, bins, 1, params_out)
+        if stf != CVOL_OK {
+            status = stf
+        } else {
+            score_final = sf
+            used_final = uf
+        }
+    }
+    var info = cvol_fail(status)
+    info.score_initial = s0
+    info.score_final = score_final
+    info.used_voxels = used_final
+    info.evaluations = evals
+    info
+}
+
+// ============================================================================
+// V2: SMOOTHING, MASKED SCORES, MOMENTS CANDIDATES
+// (design elements the B8.0 bake-off calls for; v1 above is the
+// bare estimator the twin covers)
+// ============================================================================
+
+fn cvol_atan2(y: f64, x: f64) -> f64 with Mut, Panic, Div {
+    let pi = 3.141592653589793
+    if x > 0.0 { return atan(y / x) }
+    if x < 0.0 {
+        if y >= 0.0 { return atan(y / x) + pi }
+        return atan(y / x) - pi
+    }
+    if y > 0.0 { return pi * 0.5 }
+    if y < 0.0 { return 0.0 - pi * 0.5 }
+    0.0
+}
+
+fn cvol_get(from_scratch: bool, vol: &NiftiVolume, scratch: &NumericBuffer, idx: i64) -> f64 with Mut, Panic {
+    if from_scratch { numeric_buffer_at(scratch, idx) } else { nifti_volume_at(vol, idx) }
+}
+
+fn cvol_put(to_scratch: bool, vol: &!NiftiVolume, scratch: &!NumericBuffer, idx: i64, v: f64) -> i64 with Mut, Panic {
+    if to_scratch { numeric_buffer_set(scratch, idx, v) } else { nifti_volume_set(vol, idx, v) }
+}
+
+// One separable binomial [1,2,1]/4 pass along `axis` (0,1,2),
+// edge-clamped, timepoint 0. src/sink alternate vol<->scratch.
+fn cvol_smooth_axis(vol: &!NiftiVolume, scratch: &!NumericBuffer, src_scratch: bool, axis: i64) -> i64 with Mut, Panic {
+    let nx = vol.nx
+    let ny = vol.ny
+    let nz = vol.nz
+    var z: i64 = 0
+    while z < nz {
+        var y: i64 = 0
+        while y < ny {
+            var x: i64 = 0
+            while x < nx {
+                var xm = x - 1
+                var xp = x + 1
+                var ym = y - 1
+                var yp = y + 1
+                var zm = z - 1
+                var zp = z + 1
+                if xm < 0 { xm = 0 }
+                if xp > nx - 1 { xp = nx - 1 }
+                if ym < 0 { ym = 0 }
+                if yp > ny - 1 { yp = ny - 1 }
+                if zm < 0 { zm = 0 }
+                if zp > nz - 1 { zp = nz - 1 }
+                let idx = x + nx * y + nx * ny * z
+                var im = idx
+                var ip = idx
+                if axis == 0 {
+                    im = xm + nx * y + nx * ny * z
+                    ip = xp + nx * y + nx * ny * z
+                }
+                if axis == 1 {
+                    im = x + nx * ym + nx * ny * z
+                    ip = x + nx * yp + nx * ny * z
+                }
+                if axis == 2 {
+                    im = x + nx * y + nx * ny * zm
+                    ip = x + nx * y + nx * ny * zp
+                }
+                let v = (cvol_get(src_scratch, vol, scratch, im) + 2.0 * cvol_get(src_scratch, vol, scratch, idx) + cvol_get(src_scratch, vol, scratch, ip)) * 0.25
+                if cvol_put(!src_scratch, vol, scratch, idx, v) != 0 { return 1 }
+                x = x + 1
+            }
+            y = y + 1
+        }
+        z = z + 1
+    }
+    0
+}
+
+// In-place binomial smoothing, `passes` full 3-axis rounds on
+// timepoint 0. scratch is resized to the voxel count.
+pub fn coreg_box_smooth(vol: &!NiftiVolume, scratch: &!NumericBuffer, passes: i64) -> i64 with Alloc, Mut, Panic, Div {
+    if nifti_volume_status(vol) != 0 { return CVOL_ERR_SHAPE }
+    if passes < 0 { return CVOL_ERR_SHAPE }
+    let nvox = vol.nx * vol.ny * vol.nz
+    if numeric_buffer_resize(scratch, nvox) != 0 { return CVOL_ERR_BUFFER }
+    var p: i64 = 0
+    while p < passes {
+        if cvol_smooth_axis(vol, scratch, false, 0) != 0 { return CVOL_ERR_BUFFER }
+        if cvol_smooth_axis(vol, scratch, true, 1) != 0 { return CVOL_ERR_BUFFER }
+        if cvol_smooth_axis(vol, scratch, false, 2) != 0 { return CVOL_ERR_BUFFER }
+        var i: i64 = 0
+        while i < nvox {
+            if nifti_volume_set(vol, i, numeric_buffer_at(scratch, i)) != 0 { return CVOL_ERR_BUFFER }
+            i = i + 1
+        }
+        p = p + 1
+    }
+    CVOL_OK
+}
+
+fn cvol_validate_mask(fixed: &NiftiVolume, moving: &NiftiVolume, fmask: &NiftiVolume, mmask: &NiftiVolume, params: &NumericBuffer) -> i64 with Mut, Panic {
+    let st = cvol_validate(fixed, moving, params)
+    if st != CVOL_OK { return st }
+    if nifti_volume_status(fmask) != 0 || nifti_volume_status(mmask) != 0 { return CVOL_ERR_SHAPE }
+    if fmask.nx != fixed.nx || fmask.ny != fixed.ny || fmask.nz != fixed.nz { return CVOL_ERR_SHAPE }
+    if mmask.nx != fixed.nx || mmask.ny != fixed.ny || mmask.nz != fixed.nz { return CVOL_ERR_SHAPE }
+    CVOL_OK
+}
+
+// Masked NMI: a strided fixed voxel counts only when its fixed
+// mask value and the trilinear-sampled moving mask value both
+// exceed 0.5. Same binning contract as coreg_score_nmi.
+pub fn coreg_score_nmi_masked(fixed: &NiftiVolume, moving: &NiftiVolume, fmask: &NiftiVolume, mmask: &NiftiVolume, params: &NumericBuffer, bins: i64, stride: i64) -> (f64, i64, i64) with Mut, Panic, Div {
+    let st = cvol_validate_mask(fixed, moving, fmask, mmask, params)
+    if st != CVOL_OK { return (0.0, 0, st) }
+    if bins < 2 || bins > 64 || stride < 1 { return (0.0, 0, CVOL_ERR_SHAPE) }
+    let rf = cvol_range(fixed, stride)
+    let rm = cvol_range(moving, stride)
+    if rf.ok != 1 || rm.ok != 1 { return (0.0, 0, CVOL_ERR_NUMERIC) }
+    var p: [f64; 6] = [0.0; 6]
+    var i: i64 = 0
+    while i < 6 {
+        p[i as usize] = numeric_buffer_at(params, i)
+        i = i + 1
+    }
+    var rot: [f64; 9] = [0.0; 9]
+    cvol_rot(p[3], p[4], p[5], &!rot)
+    let dx = fixed.dx_mm
+    let dy = fixed.dy_mm
+    let dz = fixed.dz_mm
+    let cx = ((fixed.nx - 1) as f64) * 0.5 * dx
+    let cy = ((fixed.ny - 1) as f64) * 0.5 * dy
+    let cz = ((fixed.nz - 1) as f64) * 0.5 * dz
+    var joint: [f64; 4096] = [0.0; 4096]
+    var used: i64 = 0
+    var w: [f64; 3] = [0.0; 3]
+    var z: i64 = 0
+    while z < fixed.nz {
+        var y: i64 = 0
+        while y < fixed.ny {
+            var x: i64 = 0
+            while x < fixed.nx {
+                let idx = x + fixed.nx * y + fixed.nx * fixed.ny * z
+                if nifti_volume_at(fmask, idx) > 0.5 {
+                    cvol_map_point(&rot, &p, cx, cy, cz, dx, dy, dz, x, y, z, &!w)
+                    if cvol_inside(moving, w[0], w[1], w[2]) && cvol_sample(mmask, w[0], w[1], w[2]) > 0.5 {
+                        let a = nifti_volume_at(fixed, idx)
+                        let b = cvol_sample(moving, w[0], w[1], w[2])
+                        if is_finite(a) && is_finite(b) {
+                            let ba = cvol_bin(a, rf.lo, rf.hi, bins)
+                            let bb = cvol_bin(b, rm.lo, rm.hi, bins)
+                            joint[(ba * bins + bb) as usize] = joint[(ba * bins + bb) as usize] + 1.0
+                            used = used + 1
+                        }
+                    }
+                }
+                x = x + stride
+            }
+            y = y + stride
+        }
+        z = z + stride
+    }
+    if used < 27 { return (0.0, used, CVOL_ERR_NUMERIC) }
+    var ma: [f64; 4096] = [0.0; 4096]
+    var mb: [f64; 4096] = [0.0; 4096]
+    var ba2: i64 = 0
+    while ba2 < bins {
+        var bb2: i64 = 0
+        while bb2 < bins {
+            let v = joint[(ba2 * bins + bb2) as usize]
+            ma[ba2 as usize] = ma[ba2 as usize] + v
+            mb[bb2 as usize] = mb[bb2 as usize] + v
+            bb2 = bb2 + 1
+        }
+        ba2 = ba2 + 1
+    }
+    let total = used as f64
+    let hab = cvol_entropy_from_probs(&joint, bins * bins, total)
+    if !(hab > 0.0) || !is_finite(hab) { return (0.0, used, CVOL_ERR_NUMERIC) }
+    let score = (cvol_entropy_from_probs(&ma, bins, total) + cvol_entropy_from_probs(&mb, bins, total)) / hab
+    if !is_finite(score) { return (0.0, used, CVOL_ERR_NUMERIC) }
+    (score, used, CVOL_OK)
+}
+
+// Masked global Pearson correlation, same sampling contract.
+pub fn coreg_score_ncc_masked(fixed: &NiftiVolume, moving: &NiftiVolume, fmask: &NiftiVolume, mmask: &NiftiVolume, params: &NumericBuffer, stride: i64) -> (f64, i64, i64) with Mut, Panic, Div {
+    let st = cvol_validate_mask(fixed, moving, fmask, mmask, params)
+    if st != CVOL_OK { return (0.0, 0, st) }
+    if stride < 1 { return (0.0, 0, CVOL_ERR_SHAPE) }
+    var p: [f64; 6] = [0.0; 6]
+    var i: i64 = 0
+    while i < 6 {
+        p[i as usize] = numeric_buffer_at(params, i)
+        i = i + 1
+    }
+    var rot: [f64; 9] = [0.0; 9]
+    cvol_rot(p[3], p[4], p[5], &!rot)
+    let dx = fixed.dx_mm
+    let dy = fixed.dy_mm
+    let dz = fixed.dz_mm
+    let cx = ((fixed.nx - 1) as f64) * 0.5 * dx
+    let cy = ((fixed.ny - 1) as f64) * 0.5 * dy
+    let cz = ((fixed.nz - 1) as f64) * 0.5 * dz
+    var sa = 0.0
+    var sb = 0.0
+    var sab = 0.0
+    var saa = 0.0
+    var sbb = 0.0
+    var used: i64 = 0
+    var w: [f64; 3] = [0.0; 3]
+    var z: i64 = 0
+    while z < fixed.nz {
+        var y: i64 = 0
+        while y < fixed.ny {
+            var x: i64 = 0
+            while x < fixed.nx {
+                let idx = x + fixed.nx * y + fixed.nx * fixed.ny * z
+                if nifti_volume_at(fmask, idx) > 0.5 {
+                    cvol_map_point(&rot, &p, cx, cy, cz, dx, dy, dz, x, y, z, &!w)
+                    if cvol_inside(moving, w[0], w[1], w[2]) && cvol_sample(mmask, w[0], w[1], w[2]) > 0.5 {
+                        let a = nifti_volume_at(fixed, idx)
+                        let b = cvol_sample(moving, w[0], w[1], w[2])
+                        if is_finite(a) && is_finite(b) {
+                            sa = sa + a
+                            sb = sb + b
+                            sab = sab + a * b
+                            saa = saa + a * a
+                            sbb = sbb + b * b
+                            used = used + 1
+                        }
+                    }
+                }
+                x = x + stride
+            }
+            y = y + stride
+        }
+        z = z + stride
+    }
+    if used < 27 { return (0.0, used, CVOL_ERR_NUMERIC) }
+    let n = used as f64
+    let cov = sab - sa * sb / n
+    let va = saa - sa * sa / n
+    let vb = sbb - sb * sb / n
+    if !(va > 0.0) || !(vb > 0.0) { return (0.0, used, CVOL_ERR_NUMERIC) }
+    let score = cov / sqrt(va * vb)
+    if !is_finite(score) { return (0.0, used, CVOL_ERR_NUMERIC) }
+    (score, used, CVOL_OK)
+}
+
+
+
+// ---- mask moments --------------------------------------------------------
+
+struct MaskMoments {
+    count: i64, cx: f64, cy: f64, cz: f64,
+    cxx: f64, cxy: f64, cxz: f64, cyy: f64, cyz: f64, czz: f64
+}
+
+fn cvol_moments(mask: &NiftiVolume) -> MaskMoments with Mut, Panic, Div {
+    var m = MaskMoments { count: 0, cx: 0.0, cy: 0.0, cz: 0.0, cxx: 0.0, cxy: 0.0, cxz: 0.0, cyy: 0.0, cyz: 0.0, czz: 0.0 }
+    var sx = 0.0
+    var sy = 0.0
+    var sz = 0.0
+    var z: i64 = 0
+    while z < mask.nz {
+        var y: i64 = 0
+        while y < mask.ny {
+            var x: i64 = 0
+            while x < mask.nx {
+                if nifti_volume_at(mask, x + mask.nx * y + mask.nx * mask.ny * z) > 0.5 {
+                    sx = sx + (x as f64) * mask.dx_mm
+                    sy = sy + (y as f64) * mask.dy_mm
+                    sz = sz + (z as f64) * mask.dz_mm
+                    m.count = m.count + 1
+                }
+                x = x + 1
+            }
+            y = y + 1
+        }
+        z = z + 1
+    }
+    if m.count == 0 { return m }
+    let n = m.count as f64
+    m.cx = sx / n
+    m.cy = sy / n
+    m.cz = sz / n
+    z = 0
+    while z < mask.nz {
+        var y: i64 = 0
+        while y < mask.ny {
+            var x: i64 = 0
+            while x < mask.nx {
+                if nifti_volume_at(mask, x + mask.nx * y + mask.nx * mask.ny * z) > 0.5 {
+                    let ux = (x as f64) * mask.dx_mm - m.cx
+                    let uy = (y as f64) * mask.dy_mm - m.cy
+                    let uz = (z as f64) * mask.dz_mm - m.cz
+                    m.cxx = m.cxx + ux * ux
+                    m.cxy = m.cxy + ux * uy
+                    m.cxz = m.cxz + ux * uz
+                    m.cyy = m.cyy + uy * uy
+                    m.cyz = m.cyz + uy * uz
+                    m.czz = m.czz + uz * uz
+                }
+                x = x + 1
+            }
+            y = y + 1
+        }
+        z = z + 1
+    }
+    m.cxx = m.cxx / n
+    m.cxy = m.cxy / n
+    m.cxz = m.cxz / n
+    m.cyy = m.cyy / n
+    m.cyz = m.cyz / n
+    m.czz = m.czz / n
+    m
+}
+
+// Cyclic Jacobi eigendecomposition of a symmetric 3x3. Eigenvalues
+// into evals, eigenvectors as columns of evec (row-major 3x3).
+fn cvol_jacobi3(a_in: &[f64; 9], evals: &![f64; 3], evec: &![f64; 9]) with Mut, Panic, Div {
+    var a: [f64; 9] = [0.0; 9]
+    var i: i64 = 0
+    while i < 9 {
+        a[i as usize] = a_in[i as usize]
+        evec[i as usize] = if i == 0 || i == 4 || i == 8 { 1.0 } else { 0.0 }
+        i = i + 1
+    }
+    var sweep: i64 = 0
+    while sweep < 30 {
+        var pair: i64 = 0
+        while pair < 3 {
+            var p = 0
+            var q = 1
+            if pair == 1 {
+                p = 0
+                q = 2
+            }
+            if pair == 2 {
+                p = 1
+                q = 2
+            }
+            let apq = a[(p * 3 + q) as usize]
+            if abs(apq) > 1.0e-14 {
+                let app = a[(p * 3 + p) as usize]
+                let aqq = a[(q * 3 + q) as usize]
+                let theta = 0.5 * (aqq - app) / apq
+                var t = 1.0 / (abs(theta) + sqrt(theta * theta + 1.0))
+                if theta < 0.0 { t = 0.0 - t }
+                let c = 1.0 / sqrt(t * t + 1.0)
+                let s = t * c
+                var k: i64 = 0
+                while k < 3 {
+                    let akp = a[(k * 3 + p) as usize]
+                    let akq = a[(k * 3 + q) as usize]
+                    a[(k * 3 + p) as usize] = c * akp - s * akq
+                    a[(k * 3 + q) as usize] = s * akp + c * akq
+                    k = k + 1
+                }
+                k = 0
+                while k < 3 {
+                    let apk = a[(p * 3 + k) as usize]
+                    let aqk = a[(q * 3 + k) as usize]
+                    a[(p * 3 + k) as usize] = c * apk - s * aqk
+                    a[(q * 3 + k) as usize] = s * apk + c * aqk
+                    k = k + 1
+                }
+                k = 0
+                while k < 3 {
+                    let vkp = evec[(k * 3 + p) as usize]
+                    let vkq = evec[(k * 3 + q) as usize]
+                    evec[(k * 3 + p) as usize] = c * vkp - s * vkq
+                    evec[(k * 3 + q) as usize] = s * vkp + c * vkq
+                    k = k + 1
+                }
+            }
+            pair = pair + 1
+        }
+        sweep = sweep + 1
+    }
+    evals[0] = a[0]
+    evals[1] = a[4]
+    evals[2] = a[8]
+}
+
+// Moments-based candidate poses (fixed -> moving sampling maps)
+// as consecutive 6-doubles in out_buf (resized to 6*count).
+// Candidate 0: centroid translation only. Candidates 1..5: the
+// four proper principal-axis alignments (sign pairs, det +1)
+// with centroid-mapping translations. Returns count or -status.
+pub fn coreg_moments_candidates(fmask: &NiftiVolume, mmask: &NiftiVolume, out_buf: &!NumericBuffer) -> i64 with Alloc, Mut, Panic, Div {
+    if nifti_volume_status(fmask) != 0 || nifti_volume_status(mmask) != 0 { return 0 - CVOL_ERR_SHAPE }
+    if fmask.nx != mmask.nx || fmask.ny != mmask.ny || fmask.nz != mmask.nz { return 0 - CVOL_ERR_SHAPE }
+    let fm = cvol_moments(fmask)
+    let mm = cvol_moments(mmask)
+    if fm.count < 27 || mm.count < 27 { return 0 - CVOL_ERR_NUMERIC }
+    let cx = ((fmask.nx - 1) as f64) * 0.5 * fmask.dx_mm
+    let cy = ((fmask.ny - 1) as f64) * 0.5 * fmask.dy_mm
+    let cz = ((fmask.nz - 1) as f64) * 0.5 * fmask.dz_mm
+    if numeric_buffer_resize(out_buf, 30) != 0 { return 0 - CVOL_ERR_BUFFER }
+    if numeric_buffer_set(out_buf, 0, mm.cx - fm.cx) != 0 { return 0 - CVOL_ERR_BUFFER }
+    if numeric_buffer_set(out_buf, 1, mm.cy - fm.cy) != 0 { return 0 - CVOL_ERR_BUFFER }
+    if numeric_buffer_set(out_buf, 2, mm.cz - fm.cz) != 0 { return 0 - CVOL_ERR_BUFFER }
+    var count: i64 = 1
+    var cf: [f64; 9] = [fm.cxx, fm.cxy, fm.cxz, fm.cxy, fm.cyy, fm.cyz, fm.cxz, fm.cyz, fm.czz]
+    var cm: [f64; 9] = [mm.cxx, mm.cxy, mm.cxz, mm.cxy, mm.cyy, mm.cyz, mm.cxz, mm.cyz, mm.czz]
+    var ef: [f64; 3] = [0.0; 3]
+    var em: [f64; 3] = [0.0; 3]
+    var vf: [f64; 9] = [0.0; 9]
+    var vm: [f64; 9] = [0.0; 9]
+    cvol_jacobi3(&cf, &!ef, &!vf)
+    cvol_jacobi3(&cm, &!em, &!vm)
+    var of: [i64; 3] = [0, 1, 2]
+    var om: [i64; 3] = [0, 1, 2]
+    var pass: i64 = 0
+    while pass < 2 {
+        var j: i64 = 0
+        while j < 2 {
+            if ef[of[(j + 1) as usize] as usize] > ef[of[j as usize] as usize] {
+                let tmp = of[j as usize]
+                of[j as usize] = of[(j + 1) as usize]
+                of[(j + 1) as usize] = tmp
+            }
+            if em[om[(j + 1) as usize] as usize] > em[om[j as usize] as usize] {
+                let tmp = om[j as usize]
+                om[j as usize] = om[(j + 1) as usize]
+                om[(j + 1) as usize] = tmp
+            }
+            j = j + 1
+        }
+        pass = pass + 1
+    }
+    if ef[of[2] as usize] > 0.0 && em[om[2] as usize] > 0.0 {
+        var s1i: i64 = 0
+        while s1i < 2 {
+            var s2i: i64 = 0
+            while s2i < 2 {
+                let s1 = if s1i == 0 { 1.0 } else { 0.0 - 1.0 }
+                let s2 = if s2i == 0 { 1.0 } else { 0.0 - 1.0 }
+                let s3 = s1 * s2
+                var r: [f64; 9] = [0.0; 9]
+                var row: i64 = 0
+                while row < 3 {
+                    var col: i64 = 0
+                    while col < 3 {
+                        var acc = 0.0
+                        var kk: i64 = 0
+                        while kk < 3 {
+                            var sg = s1
+                            if kk == 1 { sg = s2 }
+                            if kk == 2 { sg = s3 }
+                            acc = acc + vm[(row * 3 + om[kk as usize]) as usize] * sg * vf[(col * 3 + of[kk as usize]) as usize]
+                            kk = kk + 1
+                        }
+                        r[(row * 3 + col) as usize] = acc
+                        col = col + 1
+                    }
+                    row = row + 1
+                }
+                let ux = fm.cx - cx
+                let uy = fm.cy - cy
+                let uz = fm.cz - cz
+                let tx = mm.cx - (r[0] * ux + r[1] * uy + r[2] * uz) - cx
+                let ty = mm.cy - (r[3] * ux + r[4] * uy + r[5] * uz) - cy
+                let tz = mm.cz - (r[6] * ux + r[7] * uy + r[8] * uz) - cz
+                var sry = 0.0 - r[6]
+                if sry > 1.0 { sry = 1.0 }
+                if sry < 0.0 - 1.0 { sry = 0.0 - 1.0 }
+                let base = count * 6
+                if numeric_buffer_set(out_buf, base + 0, tx) != 0 { return 0 - CVOL_ERR_BUFFER }
+                if numeric_buffer_set(out_buf, base + 1, ty) != 0 { return 0 - CVOL_ERR_BUFFER }
+                if numeric_buffer_set(out_buf, base + 2, tz) != 0 { return 0 - CVOL_ERR_BUFFER }
+                if numeric_buffer_set(out_buf, base + 3, cvol_atan2(r[7], r[8])) != 0 { return 0 - CVOL_ERR_BUFFER }
+                if numeric_buffer_set(out_buf, base + 4, asin(sry)) != 0 { return 0 - CVOL_ERR_BUFFER }
+                if numeric_buffer_set(out_buf, base + 5, cvol_atan2(r[3], r[0])) != 0 { return 0 - CVOL_ERR_BUFFER }
+                count = count + 1
+                s2i = s2i + 1
+            }
+            s1i = s1i + 1
+        }
+    }
+    if numeric_buffer_resize(out_buf, 6 * count) != 0 { return 0 - CVOL_ERR_BUFFER }
+    count
+}
+
+fn cvol_eval2(fixed: &NiftiVolume, moving: &NiftiVolume, fmask: &NiftiVolume, mmask: &NiftiVolume, metric: i64, bins: i64, p: &NumericBuffer, stride: i64) -> (f64, i64, i64) with Mut, Panic, Div {
+    if metric == CVOL_METRIC_NCC {
+        coreg_score_ncc_masked(fixed, moving, fmask, mmask, p, stride)
+    } else {
+        coreg_score_nmi_masked(fixed, moving, fmask, mmask, p, bins, stride)
+    }
+}
+
+// Masked rigid estimator with multi-start: p_init plus the
+// moments candidates inside the trust region about p_init
+// compete at stride 4 (candidates outside it are skipped);
+// the winner seeds the same deterministic pattern search with
+// masked evaluation. cand_buf is resized.
+pub fn coreg_estimate_rigid_v2(fixed: &NiftiVolume, moving: &NiftiVolume, fmask: &NiftiVolume, mmask: &NiftiVolume, metric: i64, bins: i64, p_init: &NumericBuffer, max_evals: i64, params_out: &!NumericBuffer, cand_buf: &!NumericBuffer, scratch: &!NumericBuffer) -> CoregInfo with Alloc, Mut, Panic, Div {
+    let st = cvol_validate_mask(fixed, moving, fmask, mmask, p_init)
+    if st != CVOL_OK { return cvol_fail(st) }
+    if metric != CVOL_METRIC_NMI && metric != CVOL_METRIC_NCC { return cvol_fail(CVOL_ERR_SHAPE) }
+    if metric == CVOL_METRIC_NMI && (bins < 2 || bins > 64) { return cvol_fail(CVOL_ERR_SHAPE) }
+    if max_evals < 1 { return cvol_fail(CVOL_ERR_SHAPE) }
+    let ncand = coreg_moments_candidates(fmask, mmask, cand_buf)
+    if ncand < 0 { return cvol_fail(0 - ncand) }
+    if numeric_buffer_resize(params_out, 6) != 0 { return cvol_fail(CVOL_ERR_BUFFER) }
+    if numeric_buffer_resize(scratch, 6) != 0 { return cvol_fail(CVOL_ERR_BUFFER) }
+    var status: i64 = CVOL_OK
+    var evals: i64 = 0
+    let (s_init, _u_init, st_init) = cvol_eval2(fixed, moving, fmask, mmask, metric, bins, p_init, 4)
+    evals = evals + 1
+    if st_init != CVOL_OK { status = st_init }
+    var best = s_init
+    var i: i64 = 0
+    while i < 6 {
+        if status == CVOL_OK && numeric_buffer_set(params_out, i, numeric_buffer_at(p_init, i)) != 0 { status = CVOL_ERR_BUFFER }
+        i = i + 1
+    }
+    var cand_i: i64 = 0
+    while cand_i < ncand && status == CVOL_OK {
+        if evals >= max_evals {
+            status = CVOL_ERR_NUMERIC
+        } else {
+            var j: i64 = 0
+            while j < 6 {
+                if numeric_buffer_set(scratch, j, numeric_buffer_at(cand_buf, cand_i * 6 + j)) != 0 { status = CVOL_ERR_BUFFER }
+                j = j + 1
+            }
+            // Candidates outside the trust region about p_init are
+            // skipped, not evaluated: principal-axis flips land
+            // ~pi away and would otherwise seed the search where
+            // every step is trust-rejected, freezing the result.
+            var cand_trust = true
+            j = 0
+            while j < 6 {
+                let lj = if j < 3 { 15.0 } else { 0.15 }
+                if abs(numeric_buffer_at(scratch, j) - numeric_buffer_at(p_init, j)) > lj { cand_trust = false }
+                j = j + 1
+            }
+            if status == CVOL_OK && cand_trust {
+                let (sc_c, _uc, stc) = cvol_eval2(fixed, moving, fmask, mmask, metric, bins, scratch, 4)
+                evals = evals + 1
+                if stc != CVOL_OK {
+                    status = stc
+                } else if sc_c > best {
+                    best = sc_c
+                    j = 0
+                    while j < 6 {
+                        if numeric_buffer_set(params_out, j, numeric_buffer_at(scratch, j)) != 0 { status = CVOL_ERR_BUFFER }
+                        j = j + 1
+                    }
+                }
+            }
+        }
+        cand_i = cand_i + 1
+    }
+    let strides: [i64; 5] = [4, 4, 2, 1, 1]
+    let step_t: [f64; 5] = [4.0, 2.0, 1.0, 0.5, 0.25]
+    let step_r: [f64; 5] = [0.04, 0.02, 0.01, 0.005, 0.0025]
+    var level: i64 = 0
+    while level < 5 && status == CVOL_OK {
+        var improved = true
+        while improved && status == CVOL_OK {
+            improved = false
+            var k: i64 = 0
+            while k < 6 && status == CVOL_OK {
+                var sgn: i64 = 0
+                while sgn < 2 && status == CVOL_OK {
+                    let step = (if k < 3 { step_t[level as usize] } else { step_r[level as usize] }) * (if sgn == 0 { 1.0 } else { 0.0 - 1.0 })
+                    var j: i64 = 0
+                    while j < 6 {
+                        if numeric_buffer_set(scratch, j, numeric_buffer_at(params_out, j)) != 0 { status = CVOL_ERR_BUFFER }
+                        j = j + 1
+                    }
+                    let cur_k = numeric_buffer_at(scratch, k)
+                    if status == CVOL_OK && numeric_buffer_set(scratch, k, cur_k + step) != 0 { status = CVOL_ERR_BUFFER }
+                    var inside_trust = true
+                    j = 0
+                    while j < 6 {
+                        let lj = if j < 3 { 15.0 } else { 0.15 }
+                        if abs(numeric_buffer_at(scratch, j) - numeric_buffer_at(p_init, j)) > lj { inside_trust = false }
+                        j = j + 1
+                    }
+                    if status == CVOL_OK && inside_trust {
+                        if evals >= max_evals {
+                            status = CVOL_ERR_NUMERIC
+                        } else {
+                            let (sc2, _u2, st2) = cvol_eval2(fixed, moving, fmask, mmask, metric, bins, scratch, strides[level as usize])
+                            evals = evals + 1
+                            if st2 != CVOL_OK {
+                                status = st2
+                            } else if sc2 > best {
+                                best = sc2
+                                improved = true
+                                j = 0
+                                while j < 6 {
+                                    if numeric_buffer_set(params_out, j, numeric_buffer_at(scratch, j)) != 0 { status = CVOL_ERR_BUFFER }
+                                    j = j + 1
+                                }
+                            }
+                        }
+                    }
+                    sgn = sgn + 1
+                }
+                k = k + 1
+            }
+        }
+        level = level + 1
+    }
+    var score_final = best
+    var used_final: i64 = 0
+    if status == CVOL_OK {
+        if evals >= max_evals {
+            status = CVOL_ERR_NUMERIC
+        } else {
+            let (sf, uf, stf) = cvol_eval2(fixed, moving, fmask, mmask, metric, bins, params_out, 1)
+            evals = evals + 1
+            if stf != CVOL_OK {
+                status = stf
+            } else {
+                score_final = sf
+                used_final = uf
+            }
+        }
+    }
+    var info = cvol_fail(status)
+    info.score_initial = s_init
+    info.score_final = score_final
+    info.used_voxels = used_final
+    info.evaluations = evals
+    info
+}

@@ -44,7 +44,7 @@ mkdir -p "$W/out"
   "$BASE/data/freesurfer/$SUB/surf" \
   "$B7" \
   "$W/out/$TAG" \
-  "$B7/prep/${TAG}_xfm_ras.f64"
+  "$B7/prep/${TAG}_xfm_ras.f64" header sdc
 "$W/parity_run" \
   "$W/out/${TAG}_lh.f64" "$W/out/${TAG}_rh.f64" \
   "$BASE/derivatives/fmriprep-25.2.8/$SUB/func/${SUB}_task-Test_${RUN}_hemi-L_space-fsaverage5_bold.func.gii" \

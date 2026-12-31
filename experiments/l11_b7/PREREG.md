@@ -220,3 +220,57 @@ wins.
    (cpu-hpc, 8 h limit, 24 G per task) plus an aggregation job,
    both building the pinned commit recorded in the receipt.
    Pinned commit: `PINNED_SHA` (substituted at submission).
+
+---
+
+## Amendment 2 (2026-12-31, founder decision: build the missing geometry)
+
+Amendment 1 item 4 left the formal verdict to a founder
+decision; the decision was to design and implant the missing
+piece (experiments/l11_b8/DESIGN.md) rather than run the array
+against a known-firing falsifier. What changed, all measured
+before this amendment was written:
+
+1. **B8 volumetric coregistration does not reach the basin.**
+   NMI/NCC scores, masks, smoothing and moments multi-start
+   were implanted in `stdlib/fmri/coreg_vol.sio` and measured
+   on the anchor bench (`experiments/l11_b8/BAKEOFF.md`):
+   within-brain cross-modal signal on the uncorrected field
+   is barely above independence (masked NMI 1.0086), and no
+   volumetric estimator beat the header placement (4.53 mm).
+   The rigid pose for the parity re-run therefore stays the
+   chain's existing first-BBR result; B8's role is the
+   measured negative that justifies estimating the field
+   against the boundary objective instead.
+
+2. **B9 synthetic SDC joins the chain** behind the trailing
+   `sdc` driver argument, and the first-BBR initialization
+   for the re-run is the header alignment (driver `header`
+   argument): it is the best measured rigid anchor on this
+   dataset (4.53 mm placement on sub-001 run-01, ≈4.6 mm
+   mean in the five-subject probe, against 9–15 mm for
+   grid/LM poses on the uncorrected objective). Constants
+   are declared in
+   `st_sdc` (native_chain.sio) and were fixed before any
+   parity output existed: cubic B-spline displacement along
+   the aligned-grid PE axis (y), control grid 5×7×5, |u| ≤
+   8 mm, bending-energy prior λ = 0.01, estimation by
+   coordinate pattern search (soft budget of 6000
+   evaluations: on exhaustion the best field seen is used
+   and the budget status recorded in the meta tail — the
+   first smoke spent the full budget in ≈565 s) on
+   every 37th white-surface vertex against `bbr_cost`
+   (δ = 1 mm, sign −1) at the frozen first-BBR pose; the full
+   series is then unwarped in place (no Jacobian modulation
+   in v1), the mean refreshed, and BBR re-anchored from the
+   same pose. Field coefficients and stage costs are
+   recorded in the meta tail. No fMRIPrep fieldmap enters;
+   agreement with `desc-preproc_fieldmap` is reported in the
+   receipt only.
+
+3. **Falsifiers unchanged.** The geometry falsifier now reads
+   on the re-anchored pose and the unwarped mean; tolerances,
+   I_diff assembly and FD quantifier are exactly as before.
+   The `sdc` argument is part of the submission array command
+   for every run; runs without it remain byte-compatible with
+   Amendment 1.

@@ -1,0 +1,326 @@
+//@ run-pass
+//@ requires: madaros
+//@ expect-stdout: B8_COREG_OK
+// L11/B8 slice 1: volumetric rigid coregistration scores + pattern
+// search estimator. Ground truth is analytic, as in B3: the fixed
+// volume samples a Gaussian-blob field F on the grid; the moving
+// volume samples F at inverse-mapped points, so sampling the moving
+// volume under the true parameters reproduces the fixed volume
+// exactly (up to trilinear error). NMI is tested under an inverted
+// intensity remap (multimodal), NCC under a positive affine remap.
+// Recovery tolerances are the pattern-search discretization floor
+// (finest steps 0.25 mm / 0.0025 rad) widened x2, frozen here
+// before the twin exists.
+
+use math::pure::{sin, cos, exp, abs, is_finite}
+use collections::numeric_buffer::{
+    numeric_buffer_new, numeric_buffer_resize,
+    numeric_buffer_at, numeric_buffer_set, numeric_buffer_close
+}
+use fmri::nifti::{
+    nifti_volume_new, nifti_volume_set_spacing, nifti_volume_status,
+    nifti_volume_at, nifti_volume_set, nifti_volume_close
+}
+use fmri::coreg_vol::{
+    coreg_score_nmi, coreg_score_ncc, coreg_estimate_rigid,
+    coreg_score_nmi_masked, coreg_score_ncc_masked,
+    coreg_moments_candidates, coreg_estimate_rigid_v2, coreg_box_smooth,
+    CVOL_OK, CVOL_ERR_SHAPE, CVOL_ERR_NUMERIC,
+    CVOL_METRIC_NMI, CVOL_METRIC_NCC
+}
+
+fn expect(ok: bool, id: i64) -> i64 with IO {
+    if ok { return 0 }
+    print("B8_FAIL check=")
+    println(id)
+    1
+}
+
+fn near(a: f64, b: f64, tol: f64) -> bool {
+    is_finite(a) && abs(a - b) <= tol
+}
+
+fn field(x: f64, y: f64, z: f64) -> f64 with Mut, Panic, Div {
+    var v = 20.0
+    var ddx = x - 9.0
+    var ddy = y - 11.0
+    var ddz = z - 7.0
+    v = v + 120.0 * exp(0.0 - (ddx * ddx + ddy * ddy + ddz * ddz) / 40.0)
+    ddx = x - 23.0
+    ddy = y - 10.0
+    ddz = z - 15.0
+    v = v + 80.0 * exp(0.0 - (ddx * ddx + ddy * ddy + ddz * ddz) / 22.0)
+    ddx = x - 16.0
+    ddy = y - 23.0
+    ddz = z - 6.0
+    v = v + 60.0 * exp(0.0 - (ddx * ddx + ddy * ddy + ddz * ddz) / 60.0)
+    ddx = x - 12.0
+    ddy = y - 16.0
+    ddz = z - 18.0
+    v = v + 45.0 * exp(0.0 - (ddx * ddx + ddy * ddy + ddz * ddz) / 12.0)
+    v
+}
+
+fn truth(j: i64) -> f64 {
+    if j == 0 { return 3.0 }
+    if j == 1 { return 0.0 - 2.0 }
+    if j == 2 { return 1.5 }
+    if j == 3 { return 0.03 }
+    if j == 4 { return 0.0 - 0.02 }
+    0.025
+}
+
+// Inverse house map in voxel coords: moving(z) samples F here so
+// that estimator sampling under truth reproduces fixed.
+fn inv_map(zx: f64, zy: f64, zz: f64, out: &![f64; 3]) with Mut, Panic, Div {
+    let dx = 2.0
+    let cx = 31.0
+    let cy = 31.0
+    let cz = 23.0
+    let ca = cos(truth(3))
+    let sa = sin(truth(3))
+    let cb = cos(truth(4))
+    let sb = sin(truth(4))
+    let cc = cos(truth(5))
+    let sc = sin(truth(5))
+    // R = Rz Ry Rx entries
+    let r00 = cc * cb
+    let r01 = cc * sb * sa - sc * ca
+    let r02 = cc * sb * ca + sc * sa
+    let r10 = sc * cb
+    let r11 = sc * sb * sa + cc * ca
+    let r12 = sc * sb * ca - cc * sa
+    let r20 = 0.0 - sb
+    let r21 = cb * sa
+    let r22 = cb * ca
+    let px = zx * dx - cx - truth(0)
+    let py = zy * dx - cy - truth(1)
+    let pz = zz * dx - cz - truth(2)
+    // x_mm = R^T p + c
+    let mx = r00 * px + r10 * py + r20 * pz + cx
+    let my = r01 * px + r11 * py + r21 * pz + cy
+    let mz = r02 * px + r12 * py + r22 * pz + cz
+    out[0] = mx / dx
+    out[1] = my / dx
+    out[2] = mz / dx
+}
+
+fn check_scores_and_recovery() -> i64 with IO, Alloc, Mut, Panic, Div {
+    var bad: i64 = 0
+    var fixed = nifti_volume_new(32, 32, 24, 1, 268435456)
+    var mov_inv = nifti_volume_new(32, 32, 24, 1, 268435456)
+    var mov_same = nifti_volume_new(32, 32, 24, 1, 268435456)
+    nifti_volume_set_spacing(&!fixed, 2.0, 2.0, 2.0, 1.5)
+    nifti_volume_set_spacing(&!mov_inv, 2.0, 2.0, 2.0, 1.5)
+    nifti_volume_set_spacing(&!mov_same, 2.0, 2.0, 2.0, 1.5)
+    bad = bad + expect(nifti_volume_status(&fixed) == 0 && nifti_volume_status(&mov_inv) == 0 && nifti_volume_status(&mov_same) == 0, 1)
+    var w: [f64; 3] = [0.0; 3]
+    var z: i64 = 0
+    while z < 24 {
+        var y: i64 = 0
+        while y < 32 {
+            var x: i64 = 0
+            while x < 32 {
+                let idx = x + 32 * y + 32 * 32 * z
+                let fv = field(x as f64, y as f64, z as f64)
+                if nifti_volume_set(&!fixed, idx, fv) != 0 { bad = bad + 1 }
+                inv_map(x as f64, y as f64, z as f64, &!w)
+                let mv = field(w[0], w[1], w[2])
+                if nifti_volume_set(&!mov_inv, idx, 500.0 - 2.0 * mv) != 0 { bad = bad + 1 }
+                if nifti_volume_set(&!mov_same, idx, 30.0 + 1.5 * mv) != 0 { bad = bad + 1 }
+                x = x + 1
+            }
+            y = y + 1
+        }
+        z = z + 1
+    }
+    var p0 = numeric_buffer_new(0, 1048576)
+    var pt = numeric_buffer_new(0, 1048576)
+    var pout = numeric_buffer_new(0, 1048576)
+    var scratch = numeric_buffer_new(0, 1048576)
+    if numeric_buffer_resize(&!p0, 6) != 0 { bad = bad + 1 }
+    if numeric_buffer_resize(&!pt, 6) != 0 { bad = bad + 1 }
+    var j: i64 = 0
+    while j < 6 {
+        if numeric_buffer_set(&!pt, j, truth(j)) != 0 { bad = bad + 1 }
+        j = j + 1
+    }
+    // Identical volumes: NMI must be 2, NCC must be 1.
+    let (nmi_id, _u1, st1) = coreg_score_nmi(&fixed, &fixed, &p0, 32, 1)
+    bad = bad + expect(st1 == CVOL_OK && near(nmi_id, 2.0, 0.001), 2)
+    let (ncc_id, _u2, st2) = coreg_score_ncc(&fixed, &fixed, &p0, 1)
+    bad = bad + expect(st2 == CVOL_OK && near(ncc_id, 1.0, 0.000000001), 3)
+    // NMI at the truth beats NMI at identity (inverted contrast).
+    let (nmi_t, _u3, st3) = coreg_score_nmi(&fixed, &mov_inv, &pt, 32, 1)
+    let (nmi_0, _u4, st4) = coreg_score_nmi(&fixed, &mov_inv, &p0, 32, 1)
+    bad = bad + expect(st3 == CVOL_OK && st4 == CVOL_OK && nmi_t > nmi_0 + 0.05, 4)
+    // NMI recovery from identity.
+    let info = coreg_estimate_rigid(&fixed, &mov_inv, CVOL_METRIC_NMI, 32, &p0, 4000, &!pout, &!scratch)
+    bad = bad + expect(info.status == CVOL_OK, 5)
+    bad = bad + expect(info.score_final > info.score_initial, 6)
+    var rec = true
+    j = 0
+    while j < 6 {
+        let tol = if j < 3 { 0.6 } else { 0.006 }
+        if !near(numeric_buffer_at(&pout, j), truth(j), tol) { rec = false }
+        j = j + 1
+    }
+    bad = bad + expect(rec, 7)
+    // NCC recovery under a positive affine intensity remap.
+    let info2 = coreg_estimate_rigid(&fixed, &mov_same, CVOL_METRIC_NCC, 32, &p0, 4000, &!pout, &!scratch)
+    bad = bad + expect(info2.status == CVOL_OK, 8)
+    var rec2 = true
+    j = 0
+    while j < 6 {
+        let tol2 = if j < 3 { 0.6 } else { 0.006 }
+        if !near(numeric_buffer_at(&pout, j), truth(j), tol2) { rec2 = false }
+        j = j + 1
+    }
+    bad = bad + expect(rec2, 9)
+    // Refusals.
+    let (_s1, _u5, st5) = coreg_score_nmi(&fixed, &mov_inv, &pt, 1, 1)
+    bad = bad + expect(st5 == CVOL_ERR_SHAPE, 10)
+    let info3 = coreg_estimate_rigid(&fixed, &mov_inv, CVOL_METRIC_NMI, 32, &p0, 13, &!pout, &!scratch)
+    bad = bad + expect(info3.status == CVOL_ERR_NUMERIC, 11)
+    numeric_buffer_close(p0)
+    numeric_buffer_close(pt)
+    numeric_buffer_close(pout)
+    numeric_buffer_close(scratch)
+    nifti_volume_close(fixed)
+    nifti_volume_close(mov_inv)
+    nifti_volume_close(mov_same)
+    bad
+}
+
+fn fill_truth(buf: &!NumericBuffer) -> i64 with Alloc, Mut, Panic, Div {
+    if numeric_buffer_resize(buf, 6) != 0 { return 1 }
+    var j: i64 = 0
+    while j < 6 {
+        if numeric_buffer_set(buf, j, truth(j)) != 0 { return 1 }
+        j = j + 1
+    }
+    0
+}
+
+fn check_v2() -> i64 with IO, Alloc, Mut, Panic, Div {
+    var bad: i64 = 0
+    let nx: i64 = 32
+    let ny: i64 = 32
+    let nz: i64 = 24
+    var fixed = nifti_volume_new(nx, ny, nz, 1, 268435456)
+    var mov_inv = nifti_volume_new(nx, ny, nz, 1, 268435456)
+    var fm1 = nifti_volume_new(nx, ny, nz, 1, 268435456)
+    var mm1 = nifti_volume_new(nx, ny, nz, 1, 268435456)
+    var fbox = nifti_volume_new(nx, ny, nz, 1, 268435456)
+    var mbox = nifti_volume_new(nx, ny, nz, 1, 268435456)
+    nifti_volume_set_spacing(&!fixed, 2.0, 2.0, 2.0, 1.5)
+    nifti_volume_set_spacing(&!mov_inv, 2.0, 2.0, 2.0, 1.5)
+    nifti_volume_set_spacing(&!fm1, 2.0, 2.0, 2.0, 1.5)
+    nifti_volume_set_spacing(&!mm1, 2.0, 2.0, 2.0, 1.5)
+    nifti_volume_set_spacing(&!fbox, 2.0, 2.0, 2.0, 1.5)
+    nifti_volume_set_spacing(&!mbox, 2.0, 2.0, 2.0, 1.5)
+    bad = bad + expect(nifti_volume_status(&fixed) == 0 && nifti_volume_status(&mov_inv) == 0, 20)
+    var z: i64 = 0
+    while z < nz {
+        var y: i64 = 0
+        while y < ny {
+            var x: i64 = 0
+            while x < nx {
+                let idx = x + nx * y + nx * ny * z
+                var w: [f64; 3] = [0.0; 3]
+                inv_map(x as f64, y as f64, z as f64, &!w)
+                if nifti_volume_set(&!fixed, idx, field(x as f64, y as f64, z as f64)) != 0 { bad = bad + 1 }
+                if nifti_volume_set(&!mov_inv, idx, 500.0 - 2.0 * field(w[0], w[1], w[2])) != 0 { bad = bad + 1 }
+                if nifti_volume_set(&!fm1, idx, 1.0) != 0 { bad = bad + 1 }
+                if nifti_volume_set(&!mm1, idx, 1.0) != 0 { bad = bad + 1 }
+                let in_f = x >= 6 && x < 18 && y >= 8 && y < 22 && z >= 5 && z < 15
+                let in_m = x >= 8 && x < 20 && y >= 7 && y < 21 && z >= 6 && z < 16
+                if nifti_volume_set(&!fbox, idx, if in_f { 1.0 } else { 0.0 }) != 0 { bad = bad + 1 }
+                if nifti_volume_set(&!mbox, idx, if in_m { 1.0 } else { 0.0 }) != 0 { bad = bad + 1 }
+                x = x + 1
+            }
+            y = y + 1
+        }
+        z = z + 1
+    }
+    var p0 = numeric_buffer_new(0, 1048576)
+    var pt = numeric_buffer_new(0, 1048576)
+    var pout = numeric_buffer_new(0, 1048576)
+    var cand = numeric_buffer_new(0, 1048576)
+    var scratch = numeric_buffer_new(0, 268435456)
+    if numeric_buffer_resize(&!p0, 6) != 0 { bad = bad + 1 }
+    bad = bad + fill_truth(&!pt)
+    // All-ones masks make the masked scores identical to v1.
+    let (sm, um, stm) = coreg_score_nmi_masked(&fixed, &mov_inv, &fm1, &mm1, &pt, 32, 1)
+    let (su, uu, stu) = coreg_score_nmi(&fixed, &mov_inv, &pt, 32, 1)
+    bad = bad + expect(stm == CVOL_OK && stu == CVOL_OK, 21)
+    bad = bad + expect(um == uu && near(sm, su, 1.0e-12), 22)
+    let (scm, _ucm, stcm) = coreg_score_ncc_masked(&fixed, &mov_inv, &fm1, &mm1, &pt, 1)
+    let (scu, _ucu, stcu) = coreg_score_ncc(&fixed, &mov_inv, &pt, 1)
+    bad = bad + expect(stcm == CVOL_OK && stcu == CVOL_OK && near(scm, scu, 1.0e-12), 23)
+    // Moments: shifted box centroid is (+4,-2,+2) mm at 2 mm spacing.
+    let ncand = coreg_moments_candidates(&fbox, &mbox, &!cand)
+    bad = bad + expect(ncand == 5, 24)
+    bad = bad + expect(near(numeric_buffer_at(&cand, 0), 4.0, 1.0e-9) && near(numeric_buffer_at(&cand, 1), 0.0 - 2.0, 1.0e-9) && near(numeric_buffer_at(&cand, 2), 2.0, 1.0e-9), 25)
+    var finite_all = true
+    var j: i64 = 0
+    while j < 30 {
+        if !is_finite(numeric_buffer_at(&cand, j)) { finite_all = false }
+        j = j + 1
+    }
+    bad = bad + expect(finite_all, 26)
+    // V2 estimator with all-ones masks recovers the truth (NMI).
+    let info = coreg_estimate_rigid_v2(&fixed, &mov_inv, &fm1, &mm1, CVOL_METRIC_NMI, 32, &p0, 8000, &!pout, &!cand, &!scratch)
+    bad = bad + expect(info.status == CVOL_OK, 27)
+    var rec = true
+    j = 0
+    while j < 6 {
+        let tol = if j < 3 { 0.6 } else { 0.006 }
+        if !near(numeric_buffer_at(&pout, j), truth(j), tol) { rec = false }
+        j = j + 1
+    }
+    bad = bad + expect(rec, 28)
+    // Smoother: conserves total intensity, lowers a spike.
+    var spike = nifti_volume_new(nx, ny, nz, 1, 268435456)
+    nifti_volume_set_spacing(&!spike, 2.0, 2.0, 2.0, 1.5)
+    let peak_idx = 16 + nx * 16 + nx * ny * 12
+    if nifti_volume_set(&!spike, peak_idx, 1000.0) != 0 { bad = bad + 1 }
+    bad = bad + expect(coreg_box_smooth(&!spike, &!scratch, 2) == CVOL_OK, 29)
+    var tot = 0.0
+    var mx = 0.0
+    var i: i64 = 0
+    while i < nx * ny * nz {
+        let v = nifti_volume_at(&spike, i)
+        tot = tot + v
+        if v > mx { mx = v }
+        i = i + 1
+    }
+    bad = bad + expect(near(tot, 1000.0, 1.0e-6), 30)
+    bad = bad + expect(mx < 500.0 && mx > 0.0, 31)
+    numeric_buffer_close(p0)
+    numeric_buffer_close(pt)
+    numeric_buffer_close(pout)
+    numeric_buffer_close(cand)
+    numeric_buffer_close(scratch)
+    nifti_volume_close(fixed)
+    nifti_volume_close(mov_inv)
+    nifti_volume_close(fm1)
+    nifti_volume_close(mm1)
+    nifti_volume_close(fbox)
+    nifti_volume_close(mbox)
+    nifti_volume_close(spike)
+    bad
+}
+
+fn main() -> i32 with IO, Alloc, Mut, Panic, Div {
+    var bad = 0
+    bad = bad + check_scores_and_recovery()
+    bad = bad + check_v2()
+    if bad == 0 {
+        print("B8_COREG_OK\n")
+        return 0
+    }
+    print("B8_COREG_FAIL count=")
+    println(bad)
+    1
+}
