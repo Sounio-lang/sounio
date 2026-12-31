@@ -11,6 +11,8 @@
 #   //@ compile-fail          — expect a compiler diagnostic, not a timeout or signal
 #   //@ ignore                — skip this test
 #   //@ check-only            — compile only, do not execute
+#   //@ run-refusal: MARKER  — require exit 1 and exactly MARKER plus newline on stdout
+#   //@ expect-stdout-file: fixtures/NAME — compare stdout byte for byte
 #   //@ expect-stdout: X      — stdout must contain X (run-pass only)
 #   //@ expect-stdout-contains: X — stdout must contain X (run-pass only)
 #   //@ error-pattern: X      — rejection must contain X (compile-fail/typecheck-fail)
@@ -495,7 +497,7 @@ _run_test_case() {
     basename="$(basename "$file")"
     local rel_file="${file#$ROOT_DIR/}"
     
-    local is_run_pass=false
+    local is_run_pass=false refusal_marker="" golden=""
     local is_compile_fail=false
     local is_typecheck_fail=false
     local is_ignored=false
@@ -544,6 +546,13 @@ _run_test_case() {
             expect_key="${expect_key%% *}"
             case "$expect_key" in
                 expect-stdout|expect-stdout-contains) ;;
+                expect-stdout-file)
+                    if [[ -z "$golden" && "$expect_line" =~ ^//@\ expect-stdout-file:\ (fixtures/[a-zA-Z0-9_-]+[.][a-zA-Z0-9]+)$ ]]; then
+                        golden="$(dirname "$file")/${BASH_REMATCH[1]}"
+                    else
+                        unknown_expect=expect-stdout-file
+                    fi
+                    ;;
                 *)
                     if [[ -z "$unknown_expect" ]]; then
                         unknown_expect="$expect_key"
@@ -553,6 +562,13 @@ _run_test_case() {
         fi
         case "$line" in
             *"//@ run-pass"*) is_run_pass=true ;;
+            *"//@ run-refusal"*)
+                if [[ -z "$refusal_marker" && "$expect_line" =~ ^//@\ run-refusal:\ ([A-Z][A-Z0-9_]+)$ ]]; then
+                    refusal_marker="${BASH_REMATCH[1]}"
+                else
+                    unknown_expect=run-refusal
+                fi
+                ;;
             *"//@ compile-fail"*) is_compile_fail=true ;;
             *"//@ typecheck-fail"*) is_typecheck_fail=true ;;
             *"//@ check-target: "*) check_target="${expect_line#*//@ check-target: }" ;;
@@ -636,6 +652,17 @@ _run_test_case() {
         return
     fi
 
+    if [[ -n "$refusal_marker" ]]; then
+        if $is_run_pass || $is_compile_fail || $is_typecheck_fail || $is_check_only || $is_known_failure || $is_ignored || [[ -n "$golden" ]]; then
+            write_result fail "conflicting run-refusal mode"
+            return
+        fi
+        is_run_pass=true
+    fi
+    if [[ -n "$golden" ]] && { ! $is_run_pass || $is_check_only || $is_compile_fail || $is_typecheck_fail || [[ ! -s "$golden" || ! -f "$golden" || -L "$golden" ]]; }; then
+        write_result fail "invalid run-pass stdout fixture: $golden"
+        return
+    fi
     if [[ -n "$unknown_expect" ]]; then
         write_result fail "unknown annotation: $unknown_expect (expected: expect-stdout|expect-stdout-contains)"
         return
@@ -877,7 +904,7 @@ _run_test_case() {
                 mapfile -t run_args < "${file}.args"
                 run_args=(-- "${run_args[@]}")
             fi
-            if (( ${#expect_stdout[@]} || ${#expect_stdout_contains[@]} )); then
+            if [[ -n "$golden$refusal_marker" ]] || (( ${#expect_stdout[@]} || ${#expect_stdout_contains[@]} )); then
                 # Keep the combined transcript for diagnostics and xfail, but
                 # only match program stdout. pipefail retains the run status.
                 stdout_file="$TEST_TMP/stdout_$idx"
@@ -889,7 +916,17 @@ _run_test_case() {
                 output=$(timeout "$timeout_val" "$SOUC_BIN" run "$file" "${run_args[@]}" 2>&1) || exit_code=$?
             fi
             raw_exit=$exit_code
-            if [[ $exit_code -eq 124 ]]; then
+            if [[ -n "$refusal_marker" ]]; then
+                if [[ $raw_exit -eq 1 ]] && printf '%s\n' "$refusal_marker" | cmp -s - "$stdout_file"; then
+                    exit_code=0
+                else
+                    test_output="expected witnessed refusal $refusal_marker with exit 1, got exit $raw_exit"
+                    exit_code=1
+                fi
+            elif [[ $exit_code -eq 0 && -n "$golden" ]] && ! cmp -s "$golden" "$stdout_file"; then
+                test_output="stdout differs from $golden"
+                exit_code=1
+            elif [[ $exit_code -eq 124 ]]; then
                 test_output="run timed out after ${timeout_val}s"
             elif [[ $exit_code -ne 0 ]]; then
                 # Keep the numeric verdict AND a snippet of compiler/program
