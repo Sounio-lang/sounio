@@ -201,7 +201,9 @@ the AArch64 Linux loader, libc and libm.
 QEMU_LD_PREFIX=/usr/aarch64-linux-gnu bash scripts/ci/arm64_relocations_gate.sh
 ```
 
-On Linux AArch64 omit the prefix. The gate compares output for 16,640
+Install clang and lld for the hosted client. It calls an exported function
+that invokes a private helper. Both the relocatable object and the shared
+library must return 42 for input 39. On Linux AArch64 omit the prefix. The gate compares output for 16,640
 calls, 8,320 string references, 4,160 function references and a mixed
 case. It also checks dynamic imports with readelf and executes both a
 direct power calculation and explicit C declarations of pow and tgamma.

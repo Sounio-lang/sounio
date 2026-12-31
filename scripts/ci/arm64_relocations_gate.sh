@@ -135,6 +135,32 @@ for name in calls refs data mixed power declared direct imported;do
     timeout 30 "${runner[@]}" "$dest/$name" | cmp "$dest/$name.expected" -
     echo "$name matched"
 done
+# Check a real local BL relocation inside an exported function. Both
+# objects and shared libraries must let this independent AAPCS64 caller
+# reach answer(39), which calls the private inc function and returns 42.
+cat >"$dest/start.s" <<'ASM'
+.text
+.global _start
+_start:
+    mov x0, #39
+    bl answer
+    cmp x0, #42
+    cset x0, ne
+    mov x8, #93
+    svc #0
+ASM
+clang --target=aarch64-linux-gnu -c "$dest/start.s" -o "$dest/start.o"
+for ext in obj so; do
+    "$SOUC_BIN" "--emit-$ext" tests/fixtures/hosted/abi.sio --target aarch64-linux -o "$dest/libabi.$ext"
+    opts=()
+    if [[ $ext == so ]]; then
+        opts=(-dynamic-linker /lib/ld-linux-aarch64.so.1 -rpath "$dest")
+    fi
+    ld.lld -m aarch64elf "${opts[@]}" -o "$dest/test-$ext" "$dest/start.o" "$dest/libabi.$ext"
+    timeout 10 "${runner[@]}" "$dest/test-$ext"
+    echo "Hosted $ext local call matched"
+done
+
 reject() {
     echo "fn main() -> i64 { $1 as i64 }" > "$dest/bad.sio"
     local rc
