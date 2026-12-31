@@ -88,6 +88,55 @@ int main(int argc,char**argv){
    fs.chmodSync(out,0o755);if(darwin)execFileSync('codesign',['-s','-','-f',out],{stdio:'pipe'});
    return spawnSync(out,[],{encoding:'utf8',timeout:30000,maxBuffer:8*1024*1024});
   }
+  // A complete name fits up to the reserved final byte. A partial name
+  // and a full buffer must both signal overflow before code generation.
+  const stubGlobals=source.match(/^var (?:SRC_CAP|SRC_OVERFLOW|EXTERN_STUB_NAME_(?:BUF|OFF|LEN)):.*$/gm);
+  assert.equal(stubGlobals.length,5);
+  const stub=source.match(/^fn append_extern_stub_name\([^]*?^}/m)[0];
+  const probe=stubGlobals.join('\n')+'\n'+stub+`
+fn main() -> i64 with Mut, Panic {
+    EXTERN_STUB_NAME_BUF[0] = 65
+    EXTERN_STUB_NAME_BUF[1] = 66
+    EXTERN_STUB_NAME_LEN[0] = 2
+    SRC_LEN = SRC_CAP - 3
+    append_extern_stub_name(0)
+    if SRC_LEN != SRC_CAP - 1 || SRC_OVERFLOW != 0 { return 1 }
+    if SRC[(SRC_CAP-3) as usize] != 65 || SRC[(SRC_CAP-2) as usize] != 66 { return 2 }
+    append_extern_stub_name(0)
+    if SRC_LEN != SRC_CAP - 1 || SRC_OVERFLOW != 1 { return 3 }
+    SRC_OVERFLOW = 0
+    SRC_LEN = SRC_CAP - 2
+    append_extern_stub_name(0)
+    if SRC_LEN != SRC_CAP - 1 || SRC_OVERFLOW != 1 { return 4 }
+    if SRC[(SRC_CAP-2) as usize] != 65 || SRC[(SRC_CAP-1) as usize] != 0 { return 5 }
+    0
+}
+`;
+  const stubs=run('stub-capacity',probe);
+  assert.equal(stubs.status,0,'extern stub boundary failure '+stubs.status+' '+stubs.stderr);
+  console.log('SOURCE_STUB_CAPACITY_PASS bytes='+cap);
+  // Exercise the importer in the freshly bootstrapped Linux compiler.
+  // The function appears after the padding so a truncated read cannot pass.
+  if(process.platform==='linux'){
+   const options={cwd:tmp,encoding:'utf8',timeout:90000};
+   fs.writeFileSync(path.join(tmp,'entry.sio'),'use volume::answer\nfn main() -> i64 { answer() }\n');
+   for(const size of [16*1024*1024,Number(cap)]){
+    const out=path.join(tmp,'volume-'+size);
+    fs.writeFileSync(path.join(tmp,'volume.sio'),'//'+'x'.repeat(size)+'\npub fn answer() -> i64 { 42 }\n');
+    const built=spawnSync(compiler,['entry.sio',out],options);
+    const log=built.stdout+built.stderr;
+    if(size===Number(cap)){
+     assert.equal(built.status,1,log);
+     assert.match(log,/error\[E227\]: import too large for SRC buffer/);
+     assert(!fs.existsSync(out),'oversized import produced an executable');
+    }else{
+     assert.equal(built.status,0,log);
+     fs.chmodSync(out,0o755);
+     assert.equal(spawnSync(out,[],options).status,42,'missing function beyond 16 MiB');
+    }
+   }
+   console.log('SOURCE_IMPORT_CAPACITY_PASS bytes='+cap);
+  }
   const good=run('actual',helper+main);assert.equal(good.status,0,good.stderr);assert.equal(good.stdout,expected,'actual source differs from original linear oracle');
   for(const [label,body]of [['inclusive-marker',helper.replace('while i < end {','while i <= end {')+main],['missing-reset',helper+main.replace('    // replaced-prefix-reset\n    src_file_marker_index_reset()','    // reset deliberately omitted')]]){
    const bad=run(label,body);assert(bad.status!==0||bad.stdout!==expected,'invalid boundary/reset mutant accepted: '+label);
