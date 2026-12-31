@@ -3195,5 +3195,135 @@ def residualWitness : Check (GTy × Run Value) := do
 theorem residual_trunc_counterexample :
     residualWitness = .ok (top,.error .truncation) := by rfl
 
+/-! ### ADR-033 Obligation (e): Monomorphization preserves source liveness & refusals -/
+
+theorem mapPath_releasing (p : List Nat) (s : Src) :
+    (mapPath p s).releasing = s.releasing := by
+  cases s <;> rfl
+
+theorem mapPath_of_releasing {p : List Nat} {s : Src} (h : s.releasing = true) :
+    mapPath p s = s := by
+  cases s <;> simp [Src.releasing, mapPath] at h ⊢
+
+abbrev mapForm (p : List Nat) (l : LinF) : LinF :=
+  l.map (fun e => (mapPath p e.1, e.2))
+
+theorem mapForm_append (p : List Nat) (a b : LinF) :
+    mapForm p (a ++ b) = mapForm p a ++ mapForm p b := by
+  simp [mapForm, List.map_append]
+
+theorem filter_rel_mapForm (p : List Nat) (l : LinF) :
+    (mapForm p l).filter (fun e => e.1.releasing) = l.filter (fun e => e.1.releasing) := by
+  induction l with
+  | nil => simp [mapForm]
+  | cons e r ih =>
+    unfold mapForm at ih ⊢
+    cases hr : e.1.releasing
+    · simp [List.filter_cons, mapPath_releasing, hr, ih]
+    · simp [List.filter_cons, mapPath_releasing, hr, mapPath_of_releasing hr, ih]
+
+theorem filter_nonrel_mapForm (p : List Nat) (l : LinF) :
+    (mapForm p l).filter (fun e => !e.1.releasing) =
+      mapForm p (l.filter (fun e => !e.1.releasing)) := by
+  induction l with
+  | nil => simp [mapForm]
+  | cons e r ih =>
+    unfold mapForm at ih ⊢
+    cases hr : e.1.releasing <;> simp [List.filter_cons, mapPath_releasing, hr, ih]
+
+theorem mapForm_id_of_all_rel (p : List Nat) (m : LinF)
+    (hm : ∀ x ∈ m, x.1.releasing = true) : mapForm p m = m := by
+  induction m with
+  | nil => simp [mapForm]
+  | cons e r ih =>
+    have he : e.1.releasing = true := hm e (by simp)
+    have hr := ih (fun x hx => hm x (by simp [hx]))
+    unfold mapForm at hr ⊢
+    simp [List.map_cons, mapPath_of_releasing he, hr]
+
+/-- Path-tail instantiation (`mapPath p`) commutes structurally with `normF`:
+    releasing sources (`quantity` and `io`) are path-invariant, and
+    non-releasing residues preserve their order and coefficients. -/
+theorem normF_mapPath (p : List Nat) (l : LinF) :
+    normF (mapForm p l) = mapForm p (normF l) := by
+  unfold normF
+  rw [filter_rel_mapForm, filter_nonrel_mapForm, mapForm_append]
+  have hall : ∀ x ∈ ((l.filter (fun e => e.1.releasing)).foldl (fun acc e => insertR e acc) []).filter
+      (fun e => e.2 != 0), x.1.releasing = true := by
+    intro x hx
+    rw [List.mem_filter] at hx
+    exact foldl_rel (l.filter (fun e => e.1.releasing)) []
+      (fun y hy => by simpa using (List.mem_filter.mp hy).2) (by simp) x hx.1
+  rw [mapForm_id_of_all_rel p _ hall]
+
+theorem any_nonzero_mapForm (p : List Nat) (l : LinF) :
+    (mapForm p l).any (fun e => e.2 != 0) = l.any (fun e => e.2 != 0) := by
+  induction l with
+  | nil => simp [mapForm]
+  | cons e r ih =>
+    unfold mapForm at ih ⊢
+    simp only [List.map_cons, List.any_cons, ih]
+
+/-- Path-tail instantiation preserves Knightian liveness identically. -/
+theorem live_mapPath_eq (p : List Nat) (l : LinF) :
+    live (mapForm p l) = live l := by
+  unfold live
+  rw [normF_mapPath, any_nonzero_mapForm]
+
+theorem mapSet_eq_empty_iff (p : List Nat) (k : SSet) :
+    mapSet p k = .known [] ↔ k = .known [] := by
+  cases k with
+  | unknown => simp [mapSet]
+  | known xs => cases xs <;> simp [mapSet]
+
+theorem reqOK_mapPath_eq (p : List Nat) (k : SSet) (f : Option LinF) :
+    reqOK (mapSet p k) (f.map (mapForm p)) = reqOK k f := by
+  unfold reqOK
+  have h1 : decide (mapSet p k = .known []) = decide (k = .known []) :=
+    decide_eq_decide.mpr (mapSet_eq_empty_iff p k)
+  rw [h1]
+  cases f with
+  | none => rfl
+  | some l => simp [live_mapPath_eq]
+
+/-- ADR-033(e): template instantiation preserves exact `require` acceptance
+    and `E314` refusal on every tracked `Knowledge` type. -/
+theorem adr033_e_require_tracked_eq (Δ : Params) (σ : String → GTy)
+    (p : List Nat) (a k : SSet) (f : Option LinF) :
+    requireType [] (subst σ p (.kn a k f)) = requireType Δ (.kn a k f) := by
+  simp only [subst, requireType]
+  change (if reqOK (mapSet p k) (f.map (mapForm p)) then Except.ok GTy.num else Except.error "E314") =
+    (if reqOK k f then Except.ok GTy.num else Except.error "E314")
+  rw [reqOK_mapPath_eq]
+
+/-- ADR-033(e): template instantiation preserves exact `requireExact`
+    acceptance and `E230` refusal on every tracked `Knowledge` type. -/
+theorem adr033_e_requireExact_tracked_eq (Δ : Params) (σ : String → GTy)
+    (p : List Nat) (a k : SSet) (f : Option LinF) :
+    unaryType [] .exact (subst σ p (.kn a k f)) = unaryType Δ .exact (.kn a k f) := by
+  simp only [subst, unaryType]
+  cases a <;> cases k <;> simp [mapSet]
+  case known.known xs ys => cases xs <;> cases ys <;> simp [mapSet]
+
+/-- ADR-033(e): under any closing type-argument substitution, every
+    `require` accepted in the template remains accepted at instantiation. -/
+theorem adr033_e_require_closing_preserved {Δ : Params} {σ : String → GTy}
+    (h : Closing Δ σ) (p : List Nat) (t : GTy)
+    (ht : requireType Δ t = .ok .num) :
+    requireType [] (subst σ p t) = .ok .num := by
+  cases t with
+  | num => exact ht
+  | discarded _ => exact ht
+  | pair _ _ => simp [requireType] at ht
+  | sealed _ => simp [requireType] at ht
+  | rigid n =>
+    simp only [requireType] at ht
+    by_cases hp : precise Δ (.rigid n) = true
+    · exact precise_subst_require h hp p
+    · simp [hp] at ht
+  | kn a k f =>
+    rw [adr033_e_require_tracked_eq Δ σ p a k f]
+    exact ht
+
 end Generic
 end SCCore

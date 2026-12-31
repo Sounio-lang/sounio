@@ -1,0 +1,3203 @@
+// self-hosted/check/scg_lint.sio
+//
+// In-compiler `# G1` Generic Sounio Core (SCG) Core Lint embedded directly
+// inside Madaros (zero E309 module-level initializers: all globals are 0 or
+// [0; N] literals). Mirrors tools/sc_lint/sc_lint.sio.
+
+module check::scg_lint
+
+use check::scg_emit::{scg_buf_len, scg_buf_byte_u8}
+
+// Independent Native Sounio implementation of Generic Sounio Core (SCG) Lint.
+// Specification: docs/compiler/SC_GRAMMAR_AND_TYPING.md §1–§7.
+// Architecture: flat parallel arena arrays with integer handles,
+// signed BigInt in base 10^9 limbs, and explicit error-status flags.
+
+// ---------- Error status (0=ok, 1=refused E<code>, 2=fatal exit 2) ----------
+var SCGL_ERR_KIND: i64 = 0
+var SCGL_ERR_CODE: i64 = 0
+
+fn scgl_refuse(code: i64) -> i64 with Mut {
+    if SCGL_ERR_KIND == 0 {
+        SCGL_ERR_KIND = 1
+        SCGL_ERR_CODE = code
+    }
+    return 0
+}
+
+fn scgl_fatal() -> i64 with Mut {
+    SCGL_ERR_KIND = 2
+    return 0
+}
+
+// ---------- String byte pool ----------
+var SCGL_STR_BYTES: [i64; 16384] = [0; 16384]
+var SCGL_STR_BYTES_USED: i64 = 0
+var SCGL_STR_OFF: [i64; 2048] = [0; 2048]
+var SCGL_STR_LEN: [i64; 2048] = [0; 2048]
+var SCGL_STR_USED: i64 = 0
+
+fn scgl_str_intern_from(start: i64, n: i64) -> i64 with Mut, Panic {
+    if SCGL_STR_USED >= 2048 || SCGL_STR_BYTES_USED + n > 16384 {
+        scgl_fatal()
+        return 0
+    }
+    let id = SCGL_STR_USED
+    let off = SCGL_STR_BYTES_USED
+    var i: i64 = 0
+    while i < n {
+        SCGL_STR_BYTES[(off + i) as usize] = scgl_src_byte(start + i)
+        i = i + 1
+    }
+    SCGL_STR_OFF[id as usize] = off
+    SCGL_STR_LEN[id as usize] = n
+    SCGL_STR_BYTES_USED = off + n
+    SCGL_STR_USED = id + 1
+    return id
+}
+
+fn scgl_str_intern_lit(lit: string) -> i64 with Mut, Panic {
+    let n = str_len(lit)
+    if SCGL_STR_USED >= 2048 || SCGL_STR_BYTES_USED + n > 16384 {
+        scgl_fatal()
+        return 0
+    }
+    let id = SCGL_STR_USED
+    let off = SCGL_STR_BYTES_USED
+    var i: i64 = 0
+    while i < n {
+        SCGL_STR_BYTES[(off + i) as usize] = str_char_at(lit, i)
+        i = i + 1
+    }
+    SCGL_STR_OFF[id as usize] = off
+    SCGL_STR_LEN[id as usize] = n
+    SCGL_STR_BYTES_USED = off + n
+    SCGL_STR_USED = id + 1
+    return id
+}
+
+fn scgl_str_eq(a: i64, b: i64) -> bool with Panic {
+    let la = SCGL_STR_LEN[a as usize]
+    let lb = SCGL_STR_LEN[b as usize]
+    if la != lb { return false }
+    let oa = SCGL_STR_OFF[a as usize]
+    let ob = SCGL_STR_OFF[b as usize]
+    var i: i64 = 0
+    while i < la {
+        if SCGL_STR_BYTES[(oa + i) as usize] != SCGL_STR_BYTES[(ob + i) as usize] {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn scgl_str_eq_lit(id: i64, lit: string) -> bool with Panic {
+    let l = SCGL_STR_LEN[id as usize]
+    if l != str_len(lit) { return false }
+    let o = SCGL_STR_OFF[id as usize]
+    var i: i64 = 0
+    while i < l {
+        if SCGL_STR_BYTES[(o + i) as usize] != str_char_at(lit, i) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn scgl_src_slice_eq_lit(start: i64, n: i64, lit: string) -> bool with Panic {
+    if n != str_len(lit) { return false }
+    var i: i64 = 0
+    while i < n {
+        if scgl_src_byte(start + i) != str_char_at(lit, i) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn scgl_str_print(id: i64) with IO, Mut, Panic {
+    let o = SCGL_STR_OFF[id as usize]
+    let l = SCGL_STR_LEN[id as usize]
+    var i: i64 = 0
+    while i < l {
+        print_char(SCGL_STR_BYTES[(o + i) as usize])
+        i = i + 1
+    }
+}
+
+// ---------- Signed BigInt arena (base 10^9, little-endian limbs) ----------
+let BIG_BASE: i64 = 1000000000
+
+var SCGL_BIG_LIMBS: [i64; 32768] = [0; 32768]
+var SCGL_BIG_LIMBS_USED: i64 = 0
+var SCGL_BIG_SIGN: [i64; 4096] = [0; 4096] // 0 = non-neg, 1 = neg (never 1 when len == 0)
+var SCGL_BIG_OFF: [i64; 4096] = [0; 4096]
+var SCGL_BIG_LEN: [i64; 4096] = [0; 4096]
+var SCGL_BIG_USED: i64 = 0
+
+// Scratch buffer for BigInt arithmetic
+var SCGL_BIG_SCR: [i64; 1024] = [0; 1024]
+
+fn scgl_big_alloc(sign: i64, off: i64, len_in: i64) -> i64 with Mut, Panic {
+    var l = len_in
+    while l > 0 && SCGL_BIG_LIMBS[(off + l - 1) as usize] == 0 {
+        l = l - 1
+    }
+    if SCGL_BIG_USED >= 4096 {
+        scgl_fatal()
+        return 0
+    }
+    let id = SCGL_BIG_USED
+    if l == 0 {
+        SCGL_BIG_SIGN[id as usize] = 0
+    } else {
+        SCGL_BIG_SIGN[id as usize] = sign
+    }
+    SCGL_BIG_OFF[id as usize] = off
+    SCGL_BIG_LEN[id as usize] = l
+    SCGL_BIG_USED = id + 1
+    return id
+}
+
+fn scgl_big_zero() -> i64 with Mut, Panic {
+    return scgl_big_alloc(0, SCGL_BIG_LIMBS_USED, 0)
+}
+
+fn scgl_big_from_small(v: i64) -> i64 with Mut, Panic {
+    if v == 0 { return scgl_big_zero() }
+    if SCGL_BIG_LIMBS_USED + 2 > 32768 {
+        scgl_fatal()
+        return 0
+    }
+    let off = SCGL_BIG_LIMBS_USED
+    var sign: i64 = 0
+    var mag = v
+    if v < 0 {
+        sign = 1
+        mag = 0 - v
+    }
+    SCGL_BIG_LIMBS[off as usize] = mag
+    SCGL_BIG_LIMBS_USED = off + 1
+    return scgl_big_alloc(sign, off, 1)
+}
+
+fn scgl_big_is_zero(id: i64) -> bool with Panic {
+    return SCGL_BIG_LEN[id as usize] == 0
+}
+
+fn scgl_big_from_dec_slice(start: i64, n: i64, is_neg: i64) -> i64 with Mut, Panic, Div {
+    if n <= 0 {
+        scgl_fatal()
+        return 0
+    }
+    // Trim check already done by lexer (no leading zeros)
+    var num_limbs = (n + 8) / 9
+    if num_limbs > 1024 || SCGL_BIG_LIMBS_USED + num_limbs > 32768 {
+        scgl_fatal()
+        return 0
+    }
+    let off = SCGL_BIG_LIMBS_USED
+    var li: i64 = 0
+    var end_pos = start + n
+    while end_pos > start {
+        var chunk_start = end_pos - 9
+        if chunk_start < start { chunk_start = start }
+        var val: i64 = 0
+        var p = chunk_start
+        while p < end_pos {
+            let ch = scgl_src_byte(p)
+            if ch < 48 || ch > 57 {
+                scgl_fatal()
+                return 0
+            }
+            val = val * 10 + (ch - 48)
+            p = p + 1
+        }
+        SCGL_BIG_LIMBS[(off + li) as usize] = val
+        li = li + 1
+        end_pos = chunk_start
+    }
+    SCGL_BIG_LIMBS_USED = off + li
+    return scgl_big_alloc(is_neg, off, li)
+}
+
+fn scgl_big_cmp_mag(a: i64, b: i64) -> i64 with Mut, Panic {
+    let la = SCGL_BIG_LEN[a as usize]
+    let lb = SCGL_BIG_LEN[b as usize]
+    if la < lb { return -1 }
+    if la > lb { return 1 }
+    let oa = SCGL_BIG_OFF[a as usize]
+    let ob = SCGL_BIG_OFF[b as usize]
+    var i = la - 1
+    while i >= 0 {
+        let va = SCGL_BIG_LIMBS[(oa + i) as usize]
+        let vb = SCGL_BIG_LIMBS[(ob + i) as usize]
+        if va < vb { return -1 }
+        if va > vb { return 1 }
+        i = i - 1
+    }
+    return 0
+}
+
+fn scgl_big_cmp(a: i64, b: i64) -> i64 with Mut, Panic {
+    let sa = SCGL_BIG_SIGN[a as usize]
+    let sb = SCGL_BIG_SIGN[b as usize]
+    if sa != sb {
+        if sa == 1 { return -1 }
+        return 1
+    }
+    let m = scgl_big_cmp_mag(a, b)
+    if sa == 1 { return 0 - m }
+    return m
+}
+
+fn scgl_big_eq(a: i64, b: i64) -> bool with Mut, Panic {
+    return scgl_big_cmp(a, b) == 0
+}
+
+fn scgl_big_add_mag(a: i64, b: i64, sign: i64) -> i64 with Mut, Panic {
+    let la = SCGL_BIG_LEN[a as usize]
+    let lb = SCGL_BIG_LEN[b as usize]
+    let oa = SCGL_BIG_OFF[a as usize]
+    let ob = SCGL_BIG_OFF[b as usize]
+    var max_l = la
+    if lb > max_l { max_l = lb }
+    if SCGL_BIG_LIMBS_USED + max_l + 1 > 32768 {
+        scgl_fatal()
+        return 0
+    }
+    let off = SCGL_BIG_LIMBS_USED
+    var carry: i64 = 0
+    var i: i64 = 0
+    while i < max_l || carry > 0 {
+        var sum = carry
+        if i < la { sum = sum + SCGL_BIG_LIMBS[(oa + i) as usize] }
+        if i < lb { sum = sum + SCGL_BIG_LIMBS[(ob + i) as usize] }
+        if sum >= BIG_BASE {
+            SCGL_BIG_LIMBS[(off + i) as usize] = sum - BIG_BASE
+            carry = 1
+        } else {
+            SCGL_BIG_LIMBS[(off + i) as usize] = sum
+            carry = 0
+        }
+        i = i + 1
+    }
+    SCGL_BIG_LIMBS_USED = off + i
+    return scgl_big_alloc(sign, off, i)
+}
+
+fn scgl_big_sub_mag(a: i64, b: i64, sign: i64) -> i64 with Mut, Panic {
+    // Assumes |a| >= |b|
+    let la = SCGL_BIG_LEN[a as usize]
+    let lb = SCGL_BIG_LEN[b as usize]
+    let oa = SCGL_BIG_OFF[a as usize]
+    let ob = SCGL_BIG_OFF[b as usize]
+    if SCGL_BIG_LIMBS_USED + la > 32768 {
+        scgl_fatal()
+        return 0
+    }
+    let off = SCGL_BIG_LIMBS_USED
+    var borrow: i64 = 0
+    var i: i64 = 0
+    while i < la {
+        var cur = SCGL_BIG_LIMBS[(oa + i) as usize] - borrow
+        if i < lb { cur = cur - SCGL_BIG_LIMBS[(ob + i) as usize] }
+        if cur < 0 {
+            cur = cur + BIG_BASE
+            borrow = 1
+        } else {
+            borrow = 0
+        }
+        SCGL_BIG_LIMBS[(off + i) as usize] = cur
+        i = i + 1
+    }
+    SCGL_BIG_LIMBS_USED = off + la
+    return scgl_big_alloc(sign, off, la)
+}
+
+fn scgl_big_add(a: i64, b: i64) -> i64 with Mut, Panic {
+    if scgl_big_is_zero(a) { return b }
+    if scgl_big_is_zero(b) { return a }
+    let sa = SCGL_BIG_SIGN[a as usize]
+    let sb = SCGL_BIG_SIGN[b as usize]
+    if sa == sb {
+        return scgl_big_add_mag(a, b, sa)
+    }
+    let cm = scgl_big_cmp_mag(a, b)
+    if cm == 0 { return scgl_big_zero() }
+    if cm > 0 { return scgl_big_sub_mag(a, b, sa) }
+    return scgl_big_sub_mag(b, a, sb)
+}
+
+fn scgl_big_mul(a: i64, b: i64) -> i64 with Mut, Panic, Div {
+    if scgl_big_is_zero(a) || scgl_big_is_zero(b) { return scgl_big_zero() }
+    let la = SCGL_BIG_LEN[a as usize]
+    let lb = SCGL_BIG_LEN[b as usize]
+    let oa = SCGL_BIG_OFF[a as usize]
+    let ob = SCGL_BIG_OFF[b as usize]
+    let total = la + lb
+    if total > 1024 || SCGL_BIG_LIMBS_USED + total > 32768 {
+        scgl_fatal()
+        return 0
+    }
+    var k: i64 = 0
+    while k < total {
+        SCGL_BIG_SCR[k as usize] = 0
+        k = k + 1
+    }
+    var i: i64 = 0
+    while i < la {
+        let av = SCGL_BIG_LIMBS[(oa + i) as usize]
+        var carry: i64 = 0
+        var j: i64 = 0
+        while j < lb || carry > 0 {
+            var cur = SCGL_BIG_SCR[(i + j) as usize] + carry
+            if j < lb {
+                cur = cur + av * SCGL_BIG_LIMBS[(ob + j) as usize]
+            }
+            SCGL_BIG_SCR[(i + j) as usize] = cur % BIG_BASE
+            carry = cur / BIG_BASE
+            j = j + 1
+        }
+        i = i + 1
+    }
+    let off = SCGL_BIG_LIMBS_USED
+    k = 0
+    while k < total {
+        SCGL_BIG_LIMBS[(off + k) as usize] = SCGL_BIG_SCR[k as usize]
+        k = k + 1
+    }
+    SCGL_BIG_LIMBS_USED = off + total
+    var sign: i64 = 0
+    if SCGL_BIG_SIGN[a as usize] != SCGL_BIG_SIGN[b as usize] { sign = 1 }
+    return scgl_big_alloc(sign, off, total)
+}
+
+fn scgl_big_print(id: i64) with IO, Mut, Panic, Div {
+    let l = SCGL_BIG_LEN[id as usize]
+    if l == 0 {
+        print("0")
+        return
+    }
+    if SCGL_BIG_SIGN[id as usize] == 1 {
+        print_char(45)
+    }
+    let o = SCGL_BIG_OFF[id as usize]
+    print_int(SCGL_BIG_LIMBS[(o + l - 1) as usize])
+    var i = l - 2
+    while i >= 0 {
+        let v = SCGL_BIG_LIMBS[(o + i) as usize]
+        var thresh: i64 = 100000000
+        while thresh >= 10 {
+            if v < thresh { print_char(48) }
+            thresh = thresh / 10
+        }
+        print_int(v)
+        i = i - 1
+    }
+}
+
+// ---------- Path pool (for fresh residue sources) ----------
+var SCGL_PATH_DATA: [i64; 8192] = [0; 8192]
+var SCGL_PATH_USED: i64 = 0
+
+fn scgl_path_push_copy(old_off: i64, old_len: i64, tail_off: i64, tail_len: i64) -> i64 with Mut, Panic {
+    if SCGL_PATH_USED + old_len + tail_len > 8192 {
+        scgl_fatal()
+        return 0
+    }
+    let off = SCGL_PATH_USED
+    var i: i64 = 0
+    while i < old_len {
+        SCGL_PATH_DATA[(off + i) as usize] = SCGL_PATH_DATA[(old_off + i) as usize]
+        i = i + 1
+    }
+    i = 0
+    while i < tail_len {
+        SCGL_PATH_DATA[(off + old_len + i) as usize] = SCGL_PATH_DATA[(tail_off + i) as usize]
+        i = i + 1
+    }
+    SCGL_PATH_USED = off + old_len + tail_len
+    return off
+}
+
+fn scgl_path_prepend_site(site_big: i64, old_off: i64, old_len: i64) -> i64 with Mut, Panic {
+    if SCGL_PATH_USED + 1 + old_len > 8192 {
+        scgl_fatal()
+        return 0
+    }
+    let off = SCGL_PATH_USED
+    SCGL_PATH_DATA[off as usize] = site_big
+    var i: i64 = 0
+    while i < old_len {
+        SCGL_PATH_DATA[(off + 1 + i) as usize] = SCGL_PATH_DATA[(old_off + i) as usize]
+        i = i + 1
+    }
+    SCGL_PATH_USED = off + 1 + old_len
+    return off
+}
+
+// ---------- Source arena ----------
+// tag: 0=quantity, 1=io, 2=author, 3=fresh
+var SCGL_SRC_TAG: [i64; 4096] = [0; 4096]
+var SCGL_SRC_N: [i64; 4096] = [0; 4096]
+var SCGL_SRC_A: [i64; 4096] = [0; 4096]
+var SCGL_SRC_B: [i64; 4096] = [0; 4096]
+var SCGL_SRC_POFF: [i64; 4096] = [0; 4096]
+var SCGL_SRC_PLEN: [i64; 4096] = [0; 4096]
+var SCGL_SRC_PSYM: [i64; 4096] = [0; 4096]
+var SCGL_SRC_USED: i64 = 0
+
+fn scgl_src_new(tag: i64, n_big: i64, a_big: i64, b_big: i64, poff: i64, plen: i64, psym: i64) -> i64 with Mut, Panic {
+    if SCGL_SRC_USED >= 4096 {
+        scgl_fatal()
+        return 0
+    }
+    let id = SCGL_SRC_USED
+    SCGL_SRC_TAG[id as usize] = tag
+    SCGL_SRC_N[id as usize] = n_big
+    SCGL_SRC_A[id as usize] = a_big
+    SCGL_SRC_B[id as usize] = b_big
+    SCGL_SRC_POFF[id as usize] = poff
+    SCGL_SRC_PLEN[id as usize] = plen
+    SCGL_SRC_PSYM[id as usize] = psym
+    SCGL_SRC_USED = id + 1
+    return id
+}
+
+fn scgl_src_is_releasing(id: i64) -> bool with Panic {
+    let t = SCGL_SRC_TAG[id as usize]
+    return t == 0 || t == 1
+}
+
+fn scgl_src_cmp(x: i64, y: i64) -> i64 with Mut, Panic {
+    let tx = SCGL_SRC_TAG[x as usize]
+    let ty = SCGL_SRC_TAG[y as usize]
+    if tx < ty { return -1 }
+    if tx > ty { return 1 }
+    let cn = scgl_big_cmp(SCGL_SRC_N[x as usize], SCGL_SRC_N[y as usize])
+    if cn != 0 { return cn }
+    if tx == 0 { return 0 }
+    if tx == 1 {
+        let ca = scgl_big_cmp(SCGL_SRC_A[x as usize], SCGL_SRC_A[y as usize])
+        if ca != 0 { return ca }
+        return scgl_big_cmp(SCGL_SRC_B[x as usize], SCGL_SRC_B[y as usize])
+    }
+    if tx == 2 {
+        return scgl_big_cmp(SCGL_SRC_A[x as usize], SCGL_SRC_A[y as usize])
+    }
+    // fresh: compare path elements left to right; shorter prefix first
+    let lx = SCGL_SRC_PLEN[x as usize]
+    let ly = SCGL_SRC_PLEN[y as usize]
+    let ox = SCGL_SRC_POFF[x as usize]
+    let oy = SCGL_SRC_POFF[y as usize]
+    var m = lx
+    if ly < m { m = ly }
+    var i: i64 = 0
+    while i < m {
+        let cp = scgl_big_cmp(SCGL_PATH_DATA[(ox + i) as usize], SCGL_PATH_DATA[(oy + i) as usize])
+        if cp != 0 { return cp }
+        i = i + 1
+    }
+    if lx < ly { return -1 }
+    if lx > ly { return 1 }
+    let sx = SCGL_SRC_PSYM[x as usize]
+    let sy = SCGL_SRC_PSYM[y as usize]
+    if sx < sy { return -1 }
+    if sx > sy { return 1 }
+    return 0
+}
+
+fn scgl_src_inst_path(id: i64, tail_off: i64, tail_len: i64, tail_sym: i64) -> i64 with Mut, Panic {
+    if SCGL_SRC_TAG[id as usize] != 3 || SCGL_SRC_PSYM[id as usize] == 0 {
+        return id
+    }
+    let old_off = SCGL_SRC_POFF[id as usize]
+    let old_len = SCGL_SRC_PLEN[id as usize]
+    let new_off = scgl_path_push_copy(old_off, old_len, tail_off, tail_len)
+    return scgl_src_new(3, SCGL_SRC_N[id as usize], 0, 0, new_off, old_len + tail_len, tail_sym)
+}
+
+fn scgl_src_print(id: i64) with IO, Mut, Panic, Div {
+    let t = SCGL_SRC_TAG[id as usize]
+    if t == 0 {
+        print_char(113)
+        scgl_big_print(SCGL_SRC_N[id as usize])
+        return
+    }
+    if t == 1 {
+        print_char(105)
+        scgl_big_print(SCGL_SRC_N[id as usize])
+        print_char(46)
+        scgl_big_print(SCGL_SRC_A[id as usize])
+        print_char(46)
+        scgl_big_print(SCGL_SRC_B[id as usize])
+        return
+    }
+    if t == 2 {
+        print_char(97)
+        scgl_big_print(SCGL_SRC_N[id as usize])
+        print_char(46)
+        scgl_big_print(SCGL_SRC_A[id as usize])
+        return
+    }
+    print_char(114)
+    scgl_big_print(SCGL_SRC_N[id as usize])
+    print_char(91)
+    let o = SCGL_SRC_POFF[id as usize]
+    let l = SCGL_SRC_PLEN[id as usize]
+    var i: i64 = 0
+    while i < l {
+        if i > 0 { print_char(44) }
+        scgl_big_print(SCGL_PATH_DATA[(o + i) as usize])
+        i = i + 1
+    }
+    print_char(93)
+}
+
+// ---------- Canonical sorted deduplicated Source Set arena ----------
+var SCGL_SET_ELEMS: [i64; 8192] = [0; 8192]
+var SCGL_SET_ELEMS_USED: i64 = 0
+var SCGL_SET_UNK: [i64; 4096] = [0; 4096]
+var SCGL_SET_OFF: [i64; 4096] = [0; 4096]
+var SCGL_SET_LEN: [i64; 4096] = [0; 4096]
+var SCGL_SET_USED: i64 = 0
+var SCGL_SET_SCR: [i64; 1024] = [0; 1024]
+
+fn scgl_set_new_unknown() -> i64 with Mut, Panic {
+    if SCGL_SET_USED >= 4096 {
+        scgl_fatal()
+        return 0
+    }
+    let id = SCGL_SET_USED
+    SCGL_SET_UNK[id as usize] = 1
+    SCGL_SET_OFF[id as usize] = 0
+    SCGL_SET_LEN[id as usize] = 0
+    SCGL_SET_USED = id + 1
+    return id
+}
+
+fn scgl_set_new_empty() -> i64 with Mut, Panic {
+    if SCGL_SET_USED >= 4096 {
+        scgl_fatal()
+        return 0
+    }
+    let id = SCGL_SET_USED
+    SCGL_SET_UNK[id as usize] = 0
+    SCGL_SET_OFF[id as usize] = 0
+    SCGL_SET_LEN[id as usize] = 0
+    SCGL_SET_USED = id + 1
+    return id
+}
+
+fn scgl_set_new_singleton(s: i64) -> i64 with Mut, Panic {
+    if SCGL_SET_USED >= 4096 || SCGL_SET_ELEMS_USED >= 8192 {
+        scgl_fatal()
+        return 0
+    }
+    let off = SCGL_SET_ELEMS_USED
+    SCGL_SET_ELEMS[off as usize] = s
+    SCGL_SET_ELEMS_USED = off + 1
+    let id = SCGL_SET_USED
+    SCGL_SET_UNK[id as usize] = 0
+    SCGL_SET_OFF[id as usize] = off
+    SCGL_SET_LEN[id as usize] = 1
+    SCGL_SET_USED = id + 1
+    return id
+}
+
+fn scgl_set_from_scratch(count: i64) -> i64 with Mut, Panic {
+    // Insertion sort + dedup SET_SCR[0..count]
+    var i: i64 = 1
+    while i < count {
+        let key = SCGL_SET_SCR[i as usize]
+        var j = i - 1
+        while j >= 0 && scgl_src_cmp(SCGL_SET_SCR[j as usize], key) > 0 {
+            SCGL_SET_SCR[(j + 1) as usize] = SCGL_SET_SCR[j as usize]
+            j = j - 1
+        }
+        SCGL_SET_SCR[(j + 1) as usize] = key
+        i = i + 1
+    }
+    var out_n: i64 = 0
+    i = 0
+    while i < count {
+        if out_n == 0 || scgl_src_cmp(SCGL_SET_SCR[(out_n - 1) as usize], SCGL_SET_SCR[i as usize]) != 0 {
+            SCGL_SET_SCR[out_n as usize] = SCGL_SET_SCR[i as usize]
+            out_n = out_n + 1
+        }
+        i = i + 1
+    }
+    if SCGL_SET_USED >= 4096 || SCGL_SET_ELEMS_USED + out_n > 8192 {
+        scgl_fatal()
+        return 0
+    }
+    let off = SCGL_SET_ELEMS_USED
+    i = 0
+    while i < out_n {
+        SCGL_SET_ELEMS[(off + i) as usize] = SCGL_SET_SCR[i as usize]
+        i = i + 1
+    }
+    SCGL_SET_ELEMS_USED = off + out_n
+    let id = SCGL_SET_USED
+    SCGL_SET_UNK[id as usize] = 0
+    SCGL_SET_OFF[id as usize] = off
+    SCGL_SET_LEN[id as usize] = out_n
+    SCGL_SET_USED = id + 1
+    return id
+}
+
+fn scgl_set_is_empty(id: i64) -> bool with Panic {
+    return SCGL_SET_UNK[id as usize] == 0 && SCGL_SET_LEN[id as usize] == 0
+}
+
+fn scgl_set_is_known_nonempty(id: i64) -> bool with Panic {
+    return SCGL_SET_UNK[id as usize] == 0 && SCGL_SET_LEN[id as usize] > 0
+}
+
+fn scgl_set_contains(id: i64, s: i64) -> bool with Mut, Panic {
+    if SCGL_SET_UNK[id as usize] == 1 { return true }
+    let o = SCGL_SET_OFF[id as usize]
+    let l = SCGL_SET_LEN[id as usize]
+    var i: i64 = 0
+    while i < l {
+        if scgl_src_cmp(SCGL_SET_ELEMS[(o + i) as usize], s) == 0 { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn scgl_set_eq(a: i64, b: i64) -> bool with Mut, Panic {
+    if SCGL_SET_UNK[a as usize] != SCGL_SET_UNK[b as usize] { return false }
+    if SCGL_SET_UNK[a as usize] == 1 { return true }
+    let la = SCGL_SET_LEN[a as usize]
+    let lb = SCGL_SET_LEN[b as usize]
+    if la != lb { return false }
+    let oa = SCGL_SET_OFF[a as usize]
+    let ob = SCGL_SET_OFF[b as usize]
+    var i: i64 = 0
+    while i < la {
+        if scgl_src_cmp(SCGL_SET_ELEMS[(oa + i) as usize], SCGL_SET_ELEMS[(ob + i) as usize]) != 0 {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn scgl_set_join(a: i64, b: i64) -> i64 with Mut, Panic {
+    if SCGL_SET_UNK[a as usize] == 1 || SCGL_SET_UNK[b as usize] == 1 {
+        return scgl_set_new_unknown()
+    }
+    let la = SCGL_SET_LEN[a as usize]
+    let lb = SCGL_SET_LEN[b as usize]
+    if la + lb > 1024 {
+        scgl_fatal()
+        return 0
+    }
+    let oa = SCGL_SET_OFF[a as usize]
+    let ob = SCGL_SET_OFF[b as usize]
+    var n: i64 = 0
+    var i: i64 = 0
+    while i < la {
+        SCGL_SET_SCR[n as usize] = SCGL_SET_ELEMS[(oa + i) as usize]
+        n = n + 1
+        i = i + 1
+    }
+    i = 0
+    while i < lb {
+        SCGL_SET_SCR[n as usize] = SCGL_SET_ELEMS[(ob + i) as usize]
+        n = n + 1
+        i = i + 1
+    }
+    return scgl_set_from_scratch(n)
+}
+
+fn scgl_set_with_src(a: i64, s: i64) -> i64 with Mut, Panic {
+    if SCGL_SET_UNK[a as usize] == 1 { return scgl_set_new_unknown() }
+    let la = SCGL_SET_LEN[a as usize]
+    if la + 1 > 1024 {
+        scgl_fatal()
+        return 0
+    }
+    let oa = SCGL_SET_OFF[a as usize]
+    var i: i64 = 0
+    while i < la {
+        SCGL_SET_SCR[i as usize] = SCGL_SET_ELEMS[(oa + i) as usize]
+        i = i + 1
+    }
+    SCGL_SET_SCR[la as usize] = s
+    return scgl_set_from_scratch(la + 1)
+}
+
+fn scgl_set_disjoint(a: i64, b: i64) -> bool with Mut, Panic {
+    if SCGL_SET_UNK[a as usize] == 1 || SCGL_SET_UNK[b as usize] == 1 { return false }
+    let la = SCGL_SET_LEN[a as usize]
+    let lb = SCGL_SET_LEN[b as usize]
+    let oa = SCGL_SET_OFF[a as usize]
+    let ob = SCGL_SET_OFF[b as usize]
+    var i: i64 = 0
+    var j: i64 = 0
+    while i < la && j < lb {
+        let c = scgl_src_cmp(SCGL_SET_ELEMS[(oa + i) as usize], SCGL_SET_ELEMS[(ob + j) as usize])
+        if c == 0 { return false }
+        if c < 0 { i = i + 1 } else { j = j + 1 }
+    }
+    return true
+}
+
+fn scgl_set_inst_path(id: i64, tail_off: i64, tail_len: i64, tail_sym: i64) -> i64 with Mut, Panic {
+    if SCGL_SET_UNK[id as usize] == 1 { return scgl_set_new_unknown() }
+    let l = SCGL_SET_LEN[id as usize]
+    if l > 1024 {
+        scgl_fatal()
+        return 0
+    }
+    let o = SCGL_SET_OFF[id as usize]
+    var i: i64 = 0
+    while i < l {
+        SCGL_SET_SCR[i as usize] = scgl_src_inst_path(SCGL_SET_ELEMS[(o + i) as usize], tail_off, tail_len, tail_sym)
+        if SCGL_ERR_KIND != 0 { return 0 }
+        i = i + 1
+    }
+    return scgl_set_from_scratch(l)
+}
+
+fn scgl_set_print(id: i64) with IO, Mut, Panic, Div {
+    if SCGL_SET_UNK[id as usize] == 1 {
+        print_char(63)
+        return
+    }
+    print_char(123)
+    let o = SCGL_SET_OFF[id as usize]
+    let l = SCGL_SET_LEN[id as usize]
+    var i: i64 = 0
+    while i < l {
+        if i > 0 { print_char(44) }
+        scgl_src_print(SCGL_SET_ELEMS[(o + i) as usize])
+        i = i + 1
+    }
+    print_char(125)
+}
+
+// ---------- Raw Knightian Form arena ----------
+var SCGL_FRM_SRC: [i64; 8192] = [0; 8192]
+var SCGL_FRM_COEFF: [i64; 8192] = [0; 8192]
+var SCGL_FRM_USED_ELEMS: i64 = 0
+var SCGL_FRM_KNOWN: [i64; 4096] = [0; 4096]
+var SCGL_FRM_OFF: [i64; 4096] = [0; 4096]
+var SCGL_FRM_LEN: [i64; 4096] = [0; 4096]
+var SCGL_FRM_USED: i64 = 0
+
+var SCGL_LIVE_SRC: [i64; 1024] = [0; 1024]
+var SCGL_LIVE_SUM: [i64; 1024] = [0; 1024]
+
+fn scgl_frm_new_none() -> i64 with Mut, Panic {
+    if SCGL_FRM_USED >= 4096 {
+        scgl_fatal()
+        return 0
+    }
+    let id = SCGL_FRM_USED
+    SCGL_FRM_KNOWN[id as usize] = 0
+    SCGL_FRM_OFF[id as usize] = 0
+    SCGL_FRM_LEN[id as usize] = 0
+    SCGL_FRM_USED = id + 1
+    return id
+}
+
+fn scgl_frm_new_empty() -> i64 with Mut, Panic {
+    if SCGL_FRM_USED >= 4096 {
+        scgl_fatal()
+        return 0
+    }
+    let id = SCGL_FRM_USED
+    SCGL_FRM_KNOWN[id as usize] = 1
+    SCGL_FRM_OFF[id as usize] = 0
+    SCGL_FRM_LEN[id as usize] = 0
+    SCGL_FRM_USED = id + 1
+    return id
+}
+
+fn scgl_frm_new_slice(off: i64, len_in: i64) -> i64 with Mut, Panic {
+    if SCGL_FRM_USED >= 4096 {
+        scgl_fatal()
+        return 0
+    }
+    let id = SCGL_FRM_USED
+    SCGL_FRM_KNOWN[id as usize] = 1
+    SCGL_FRM_OFF[id as usize] = off
+    SCGL_FRM_LEN[id as usize] = len_in
+    SCGL_FRM_USED = id + 1
+    return id
+}
+
+fn scgl_frm_new_singleton(s: i64, c_big: i64) -> i64 with Mut, Panic {
+    if SCGL_FRM_USED_ELEMS >= 8192 {
+        scgl_fatal()
+        return 0
+    }
+    let off = SCGL_FRM_USED_ELEMS
+    SCGL_FRM_SRC[off as usize] = s
+    SCGL_FRM_COEFF[off as usize] = c_big
+    SCGL_FRM_USED_ELEMS = off + 1
+    return scgl_frm_new_slice(off, 1)
+}
+
+fn scgl_frm_is_known_empty(id: i64) -> bool with Panic {
+    return SCGL_FRM_KNOWN[id as usize] == 1 && SCGL_FRM_LEN[id as usize] == 0
+}
+
+fn scgl_frm_eq(a: i64, b: i64) -> bool with Mut, Panic {
+    if SCGL_FRM_KNOWN[a as usize] != SCGL_FRM_KNOWN[b as usize] { return false }
+    if SCGL_FRM_KNOWN[a as usize] == 0 { return true }
+    let la = SCGL_FRM_LEN[a as usize]
+    let lb = SCGL_FRM_LEN[b as usize]
+    if la != lb { return false }
+    let oa = SCGL_FRM_OFF[a as usize]
+    let ob = SCGL_FRM_OFF[b as usize]
+    var i: i64 = 0
+    while i < la {
+        if scgl_src_cmp(SCGL_FRM_SRC[(oa + i) as usize], SCGL_FRM_SRC[(ob + i) as usize]) != 0 {
+            return false
+        }
+        if !scgl_big_eq(SCGL_FRM_COEFF[(oa + i) as usize], SCGL_FRM_COEFF[(ob + i) as usize]) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn scgl_frm_scale(c_big: i64, id: i64) -> i64 with Mut, Panic, Div {
+    if SCGL_FRM_KNOWN[id as usize] == 0 { return scgl_frm_new_none() }
+    let l = SCGL_FRM_LEN[id as usize]
+    if SCGL_FRM_USED_ELEMS + l > 8192 {
+        scgl_fatal()
+        return 0
+    }
+    let o = SCGL_FRM_OFF[id as usize]
+    let new_off = SCGL_FRM_USED_ELEMS
+    var i: i64 = 0
+    while i < l {
+        SCGL_FRM_SRC[(new_off + i) as usize] = SCGL_FRM_SRC[(o + i) as usize]
+        SCGL_FRM_COEFF[(new_off + i) as usize] = scgl_big_mul(c_big, SCGL_FRM_COEFF[(o + i) as usize])
+        if SCGL_ERR_KIND != 0 { return 0 }
+        i = i + 1
+    }
+    SCGL_FRM_USED_ELEMS = new_off + l
+    return scgl_frm_new_slice(new_off, l)
+}
+
+fn scgl_frm_concat(a: i64, b: i64) -> i64 with Mut, Panic {
+    if SCGL_FRM_KNOWN[a as usize] == 0 || SCGL_FRM_KNOWN[b as usize] == 0 {
+        return scgl_frm_new_none()
+    }
+    let la = SCGL_FRM_LEN[a as usize]
+    let lb = SCGL_FRM_LEN[b as usize]
+    if SCGL_FRM_USED_ELEMS + la + lb > 8192 {
+        scgl_fatal()
+        return 0
+    }
+    let oa = SCGL_FRM_OFF[a as usize]
+    let ob = SCGL_FRM_OFF[b as usize]
+    let new_off = SCGL_FRM_USED_ELEMS
+    var i: i64 = 0
+    while i < la {
+        SCGL_FRM_SRC[(new_off + i) as usize] = SCGL_FRM_SRC[(oa + i) as usize]
+        SCGL_FRM_COEFF[(new_off + i) as usize] = SCGL_FRM_COEFF[(oa + i) as usize]
+        i = i + 1
+    }
+    i = 0
+    while i < lb {
+        SCGL_FRM_SRC[(new_off + la + i) as usize] = SCGL_FRM_SRC[(ob + i) as usize]
+        SCGL_FRM_COEFF[(new_off + la + i) as usize] = SCGL_FRM_COEFF[(ob + i) as usize]
+        i = i + 1
+    }
+    SCGL_FRM_USED_ELEMS = new_off + la + lb
+    return scgl_frm_new_slice(new_off, la + lb)
+}
+
+fn scgl_frm_inst_path(id: i64, tail_off: i64, tail_len: i64, tail_sym: i64) -> i64 with Mut, Panic {
+    if SCGL_FRM_KNOWN[id as usize] == 0 { return scgl_frm_new_none() }
+    let l = SCGL_FRM_LEN[id as usize]
+    if SCGL_FRM_USED_ELEMS + l > 8192 {
+        scgl_fatal()
+        return 0
+    }
+    let o = SCGL_FRM_OFF[id as usize]
+    let new_off = SCGL_FRM_USED_ELEMS
+    var i: i64 = 0
+    while i < l {
+        SCGL_FRM_SRC[(new_off + i) as usize] = scgl_src_inst_path(SCGL_FRM_SRC[(o + i) as usize], tail_off, tail_len, tail_sym)
+        SCGL_FRM_COEFF[(new_off + i) as usize] = SCGL_FRM_COEFF[(o + i) as usize]
+        if SCGL_ERR_KIND != 0 { return 0 }
+        i = i + 1
+    }
+    SCGL_FRM_USED_ELEMS = new_off + l
+    return scgl_frm_new_slice(new_off, l)
+}
+
+fn scgl_frm_is_live(id: i64) -> bool with Mut, Panic {
+    let o = SCGL_FRM_OFF[id as usize]
+    let l = SCGL_FRM_LEN[id as usize]
+    var rel_n: i64 = 0
+    var i: i64 = 0
+    while i < l {
+        let s = SCGL_FRM_SRC[(o + i) as usize]
+        let c = SCGL_FRM_COEFF[(o + i) as usize]
+        if scgl_src_is_releasing(s) {
+            var found: i64 = -1
+            var j: i64 = 0
+            while j < rel_n {
+                if scgl_src_cmp(SCGL_LIVE_SRC[j as usize], s) == 0 { found = j }
+                j = j + 1
+            }
+            if found >= 0 {
+                SCGL_LIVE_SUM[found as usize] = scgl_big_add(SCGL_LIVE_SUM[found as usize], c)
+                if SCGL_ERR_KIND != 0 { return false }
+            } else {
+                if rel_n >= 1024 {
+                    scgl_fatal()
+                    return false
+                }
+                SCGL_LIVE_SRC[rel_n as usize] = s
+                SCGL_LIVE_SUM[rel_n as usize] = c
+                rel_n = rel_n + 1
+            }
+        } else {
+            if !scgl_big_is_zero(c) { return true }
+        }
+        i = i + 1
+    }
+    var j: i64 = 0
+    while j < rel_n {
+        if !scgl_big_is_zero(SCGL_LIVE_SUM[j as usize]) { return true }
+        j = j + 1
+    }
+    return false
+}
+
+fn scgl_frm_print(id: i64) with IO, Mut, Panic, Div {
+    if SCGL_FRM_KNOWN[id as usize] == 0 {
+        print_char(63)
+        return
+    }
+    print_char(91)
+    let o = SCGL_FRM_OFF[id as usize]
+    let l = SCGL_FRM_LEN[id as usize]
+    var i: i64 = 0
+    while i < l {
+        if i > 0 { print_char(44) }
+        scgl_src_print(SCGL_FRM_SRC[(o + i) as usize])
+        print_char(58)
+        scgl_big_print(SCGL_FRM_COEFF[(o + i) as usize])
+        i = i + 1
+    }
+    print_char(93)
+}
+
+// ---------- Type arena ----------
+// kind: 0=Num, 1=Discard(a=str_id), 2=Knowledge(a=set_A, b=set_K, c=frm),
+//       3=Pair(a=left, b=right), 4=TVar(a=idx), 5=Seal(a=inner), 6=Self
+var SCGL_TY_KIND: [i64; 8192] = [0; 8192]
+var SCGL_TY_A: [i64; 8192] = [0; 8192]
+var SCGL_TY_B: [i64; 8192] = [0; 8192]
+var SCGL_TY_C: [i64; 8192] = [0; 8192]
+var SCGL_TY_USED: i64 = 0
+
+fn scgl_ty_new(kind: i64, a: i64, b: i64, c: i64) -> i64 with Mut, Panic {
+    if SCGL_TY_USED >= 8192 {
+        scgl_fatal()
+        return 0
+    }
+    let id = SCGL_TY_USED
+    SCGL_TY_KIND[id as usize] = kind
+    SCGL_TY_A[id as usize] = a
+    SCGL_TY_B[id as usize] = b
+    SCGL_TY_C[id as usize] = c
+    SCGL_TY_USED = id + 1
+    return id
+}
+
+fn scgl_ty_num() -> i64 with Mut, Panic { return scgl_ty_new(0, 0, 0, 0) }
+fn scgl_ty_self() -> i64 with Mut, Panic { return scgl_ty_new(6, 0, 0, 0) }
+fn scgl_ty_discard(sid: i64) -> i64 with Mut, Panic { return scgl_ty_new(1, sid, 0, 0) }
+fn scgl_ty_know(sa: i64, sk: i64, f: i64) -> i64 with Mut, Panic { return scgl_ty_new(2, sa, sk, f) }
+fn scgl_ty_pair(l: i64, r: i64) -> i64 with Mut, Panic { return scgl_ty_new(3, l, r, 0) }
+fn scgl_ty_var(idx: i64) -> i64 with Mut, Panic { return scgl_ty_new(4, idx, 0, 0) }
+
+fn scgl_ty_top_know() -> i64 with Mut, Panic {
+    return scgl_ty_know(scgl_set_new_unknown(), scgl_set_new_unknown(), scgl_frm_new_none())
+}
+
+fn scgl_ty_nok_know() -> i64 with Mut, Panic {
+    return scgl_ty_know(scgl_set_new_unknown(), scgl_set_new_empty(), scgl_frm_new_empty())
+}
+
+fn scgl_ty_exact_know() -> i64 with Mut, Panic {
+    return scgl_ty_know(scgl_set_new_empty(), scgl_set_new_empty(), scgl_frm_new_empty())
+}
+
+fn scgl_ty_eq(a: i64, b: i64) -> bool with Mut, Panic {
+    let ka = SCGL_TY_KIND[a as usize]
+    let kb = SCGL_TY_KIND[b as usize]
+    if ka != kb { return false }
+    if ka == 0 || ka == 6 { return true }
+    if ka == 1 { return scgl_str_eq(SCGL_TY_A[a as usize], SCGL_TY_A[b as usize]) }
+    if ka == 2 {
+        return scgl_set_eq(SCGL_TY_A[a as usize], SCGL_TY_A[b as usize]) &&
+               scgl_set_eq(SCGL_TY_B[a as usize], SCGL_TY_B[b as usize]) &&
+               scgl_frm_eq(SCGL_TY_C[a as usize], SCGL_TY_C[b as usize])
+    }
+    if ka == 3 {
+        return scgl_ty_eq(SCGL_TY_A[a as usize], SCGL_TY_A[b as usize]) &&
+               scgl_ty_eq(SCGL_TY_B[a as usize], SCGL_TY_B[b as usize])
+    }
+    if ka == 4 { return SCGL_TY_A[a as usize] == SCGL_TY_A[b as usize] }
+    if ka == 5 { return scgl_ty_eq(SCGL_TY_A[a as usize], SCGL_TY_A[b as usize]) }
+    return false
+}
+
+fn scgl_ty_seal(t: i64) -> i64 with Mut, Panic {
+    let k = SCGL_TY_KIND[t as usize]
+    if k == 0 || k == 1 { return t }
+    if k == 2 { return scgl_ty_top_know() }
+    if k == 3 {
+        let l = scgl_ty_seal(SCGL_TY_A[t as usize])
+        let r = scgl_ty_seal(SCGL_TY_B[t as usize])
+        return scgl_ty_pair(l, r)
+    }
+    if k == 4 { return scgl_ty_new(5, t, 0, 0) }
+    if k == 5 { return scgl_ty_seal(SCGL_TY_A[t as usize]) }
+    scgl_fatal()
+    return 0
+}
+
+fn scgl_ty_subst_self(t: i64, rep: i64) -> i64 with Mut, Panic {
+    let k = SCGL_TY_KIND[t as usize]
+    if k == 6 { return rep }
+    if k == 3 {
+        let l = scgl_ty_subst_self(SCGL_TY_A[t as usize], rep)
+        let r = scgl_ty_subst_self(SCGL_TY_B[t as usize], rep)
+        return scgl_ty_pair(l, r)
+    }
+    return t
+}
+
+// Type-arg list pool (shared by parser for Apply targs)
+var SCGL_TARGS_DATA: [i64; 4096] = [0; 4096]
+var SCGL_TARGS_USED: i64 = 0
+
+fn scgl_ty_subst_and_path(t: i64, targs_off: i64, has_path: i64, poff: i64, plen: i64, psym: i64) -> i64 with Mut, Panic {
+    let k = SCGL_TY_KIND[t as usize]
+    if k == 0 || k == 1 { return t }
+    if k == 2 {
+        if has_path == 0 { return t }
+        let na = scgl_set_inst_path(SCGL_TY_A[t as usize], poff, plen, psym)
+        let nk = scgl_set_inst_path(SCGL_TY_B[t as usize], poff, plen, psym)
+        let nf = scgl_frm_inst_path(SCGL_TY_C[t as usize], poff, plen, psym)
+        if SCGL_ERR_KIND != 0 { return 0 }
+        return scgl_ty_know(na, nk, nf)
+    }
+    if k == 3 {
+        let l = scgl_ty_subst_and_path(SCGL_TY_A[t as usize], targs_off, has_path, poff, plen, psym)
+        let r = scgl_ty_subst_and_path(SCGL_TY_B[t as usize], targs_off, has_path, poff, plen, psym)
+        if SCGL_ERR_KIND != 0 { return 0 }
+        return scgl_ty_pair(l, r)
+    }
+    if k == 4 {
+        let idx = SCGL_TY_A[t as usize]
+        return SCGL_TARGS_DATA[(targs_off + idx) as usize]
+    }
+    if k == 5 {
+        let inner = scgl_ty_subst_and_path(SCGL_TY_A[t as usize], targs_off, has_path, poff, plen, psym)
+        if SCGL_ERR_KIND != 0 { return 0 }
+        return scgl_ty_seal(inner)
+    }
+    scgl_fatal()
+    return 0
+}
+
+fn scgl_ty_print(t: i64) with IO, Mut, Panic, Div {
+    let k = SCGL_TY_KIND[t as usize]
+    if k == 0 {
+        print("num")
+        return
+    }
+    if k == 1 {
+        print("D(\"")
+        scgl_str_print(SCGL_TY_A[t as usize])
+        print("\")")
+        return
+    }
+    if k == 2 {
+        print("K[")
+        scgl_set_print(SCGL_TY_A[t as usize])
+        print_char(59)
+        scgl_set_print(SCGL_TY_B[t as usize])
+        print_char(59)
+        scgl_frm_print(SCGL_TY_C[t as usize])
+        print_char(93)
+        return
+    }
+    if k == 3 {
+        print_char(40)
+        scgl_ty_print(SCGL_TY_A[t as usize])
+        print_char(44)
+        scgl_ty_print(SCGL_TY_B[t as usize])
+        print_char(41)
+        return
+    }
+    scgl_fatal()
+}
+
+// ---------- Head arena ----------
+// kind: 0=Num, 1=Discard(a=str_id), 2=Knowledge, 3=Pair(a=l, b=r), 4=BadClosedK
+var SCGL_HEAD_KIND: [i64; 2048] = [0; 2048]
+var SCGL_HEAD_A: [i64; 2048] = [0; 2048]
+var SCGL_HEAD_B: [i64; 2048] = [0; 2048]
+var SCGL_HEAD_USED: i64 = 0
+
+fn scgl_head_new(kind: i64, a: i64, b: i64) -> i64 with Mut, Panic {
+    if SCGL_HEAD_USED >= 2048 {
+        scgl_fatal()
+        return 0
+    }
+    let id = SCGL_HEAD_USED
+    SCGL_HEAD_KIND[id as usize] = kind
+    SCGL_HEAD_A[id as usize] = a
+    SCGL_HEAD_B[id as usize] = b
+    SCGL_HEAD_USED = id + 1
+    return id
+}
+
+fn scgl_head_has_bad_k(h: i64) -> bool with Panic {
+    let k = SCGL_HEAD_KIND[h as usize]
+    if k == 4 { return true }
+    if k == 3 {
+        return scgl_head_has_bad_k(SCGL_HEAD_A[h as usize]) || scgl_head_has_bad_k(SCGL_HEAD_B[h as usize])
+    }
+    return false
+}
+
+fn scgl_head_has_knowledge(h: i64) -> bool with Panic {
+    let k = SCGL_HEAD_KIND[h as usize]
+    if k == 2 { return true }
+    if k == 3 {
+        return scgl_head_has_knowledge(SCGL_HEAD_A[h as usize]) || scgl_head_has_knowledge(SCGL_HEAD_B[h as usize])
+    }
+    return false
+}
+
+fn scgl_head_eq(a: i64, b: i64) -> bool with Panic {
+    let ka = SCGL_HEAD_KIND[a as usize]
+    let kb = SCGL_HEAD_KIND[b as usize]
+    if ka != kb { return false }
+    if ka == 0 || ka == 2 { return true }
+    if ka == 1 { return scgl_str_eq(SCGL_HEAD_A[a as usize], SCGL_HEAD_A[b as usize]) }
+    if ka == 3 {
+        return scgl_head_eq(SCGL_HEAD_A[a as usize], SCGL_HEAD_A[b as usize]) &&
+               scgl_head_eq(SCGL_HEAD_B[a as usize], SCGL_HEAD_B[b as usize])
+    }
+    return false
+}
+
+fn scgl_head_matches_ty(h: i64, t: i64) -> bool with Panic {
+    let hk = SCGL_HEAD_KIND[h as usize]
+    let tk = SCGL_TY_KIND[t as usize]
+    if hk == 0 { return tk == 0 }
+    if hk == 1 { return tk == 1 && scgl_str_eq(SCGL_HEAD_A[h as usize], SCGL_TY_A[t as usize]) }
+    if hk == 2 { return tk == 2 }
+    if hk == 3 {
+        return tk == 3 &&
+               scgl_head_matches_ty(SCGL_HEAD_A[h as usize], SCGL_TY_A[t as usize]) &&
+               scgl_head_matches_ty(SCGL_HEAD_B[h as usize], SCGL_TY_B[t as usize])
+    }
+    return false
+}
+
+fn scgl_head_to_rep(h: i64, k_unknown: i64) -> i64 with Mut, Panic {
+    let hk = SCGL_HEAD_KIND[h as usize]
+    if hk == 0 { return scgl_ty_num() }
+    if hk == 1 { return scgl_ty_discard(SCGL_HEAD_A[h as usize]) }
+    if hk == 2 {
+        var sk: i64 = 0
+        if k_unknown == 1 { sk = scgl_set_new_unknown() } else { sk = scgl_set_new_empty() }
+        return scgl_ty_know(scgl_set_new_unknown(), sk, scgl_frm_new_none())
+    }
+    if hk == 3 {
+        let l = scgl_head_to_rep(SCGL_HEAD_A[h as usize], k_unknown)
+        let r = scgl_head_to_rep(SCGL_HEAD_B[h as usize], k_unknown)
+        return scgl_ty_pair(l, r)
+    }
+    scgl_fatal()
+    return 0
+}
+
+// ---------- Expression arena ----------
+// kind:
+//   0 = Lit(a=big_val)
+//   1 = Var(a=str_id)
+//   2 = Knight(a=name_big, b=lo_big, c=hi_big, d=id_kind[0=qty,1=io,2=auth], e=key_a_big, f=key_b_big)
+//   3 = Gauss(a=name_big, b=sd_big)
+//   4 = Let(a=name_str, b=init, c=body)
+//   5 = Bin(a=op[0='+',1='-',2=','], b=lhs, c=rhs)
+//   6 = Scale(a=c_big, b=operand)
+//   7 = Mul(a=node_big, b=lhs, c=rhs)
+//   8 = Unary(a=op[0=fst,1=snd,2=require,3=requireExact,4=opaque], b=operand)
+//   9 = Apply(a=fn_str, b=site_big, c=targs_off, d=targs_len, e=arg_expr)
+//  10 = Method(a=bound_str, b=meth_str, c=disp_know, d=disp_ty, e=arg_expr)
+//  11 = Drop(a=operand, b=has_reason, c=reason_str)
+//  12 = Trunc(a=operand, b=has_meth, c=meth_str)
+//  13 = IndAdd(a=lhs, b=rhs)
+//  14 = RuntimeMix(a=lhs, b=rhs)
+var SCGL_EXPR_KIND: [i64; 8192] = [0; 8192]
+var SCGL_EXPR_A: [i64; 8192] = [0; 8192]
+var SCGL_EXPR_B: [i64; 8192] = [0; 8192]
+var SCGL_EXPR_C: [i64; 8192] = [0; 8192]
+var SCGL_EXPR_D: [i64; 8192] = [0; 8192]
+var SCGL_EXPR_E: [i64; 8192] = [0; 8192]
+var SCGL_EXPR_F: [i64; 8192] = [0; 8192]
+var SCGL_EXPR_USED: i64 = 0
+
+fn scgl_expr_new(k: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 with Mut, Panic {
+    if SCGL_EXPR_USED >= 8192 {
+        scgl_fatal()
+        return 0
+    }
+    let id = SCGL_EXPR_USED
+    SCGL_EXPR_KIND[id as usize] = k
+    SCGL_EXPR_A[id as usize] = a
+    SCGL_EXPR_B[id as usize] = b
+    SCGL_EXPR_C[id as usize] = c
+    SCGL_EXPR_D[id as usize] = d
+    SCGL_EXPR_E[id as usize] = e
+    SCGL_EXPR_F[id as usize] = f
+    SCGL_EXPR_USED = id + 1
+    return id
+}
+
+// ---------- Knight declaration table ----------
+var SCGL_KNIGHT_NAME: [i64; 1024] = [0; 1024]
+var SCGL_KNIGHT_LO: [i64; 1024] = [0; 1024]
+var SCGL_KNIGHT_HI: [i64; 1024] = [0; 1024]
+var SCGL_KNIGHT_USED: i64 = 0
+
+fn scgl_record_knight(nm: i64, lo: i64, hi: i64) with Mut, Panic {
+    if SCGL_KNIGHT_USED >= 1024 {
+        scgl_fatal()
+        return
+    }
+    let id = SCGL_KNIGHT_USED
+    SCGL_KNIGHT_NAME[id as usize] = nm
+    SCGL_KNIGHT_LO[id as usize] = lo
+    SCGL_KNIGHT_HI[id as usize] = hi
+    SCGL_KNIGHT_USED = id + 1
+}
+
+fn scgl_check_knight_consistency() with Mut, Panic {
+    var i: i64 = 0
+    while i < SCGL_KNIGHT_USED {
+        var j = i + 1
+        while j < SCGL_KNIGHT_USED {
+            if scgl_big_eq(SCGL_KNIGHT_NAME[i as usize], SCGL_KNIGHT_NAME[j as usize]) {
+                if !scgl_big_eq(SCGL_KNIGHT_LO[i as usize], SCGL_KNIGHT_LO[j as usize]) ||
+                   !scgl_big_eq(SCGL_KNIGHT_HI[i as usize], SCGL_KNIGHT_HI[j as usize]) {
+                    scgl_refuse(314)
+                    return
+                }
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+}
+
+// ---------- Declaration tables ----------
+// Bounds
+var SCGL_BOUND_NAME: [i64; 256] = [0; 256]
+var SCGL_BOUND_MOFF: [i64; 256] = [0; 256]
+var SCGL_BOUND_MLEN: [i64; 256] = [0; 256]
+var SCGL_BOUND_USED: i64 = 0
+
+var SCGL_METH_NAME: [i64; 512] = [0; 512]
+var SCGL_METH_IN: [i64; 512] = [0; 512]
+var SCGL_METH_TRACKED: [i64; 512] = [0; 512]
+var SCGL_METH_OUT: [i64; 512] = [0; 512]
+var SCGL_METH_CONTRACT: [i64; 512] = [0; 512] // 0=omitted, 1=NoK, 2=Exact, 3=PreservesNoK
+var SCGL_METH_USED: i64 = 0
+
+// Impls (registered after check)
+var SCGL_IMPL_BOUND: [i64; 512] = [0; 512]
+var SCGL_IMPL_HEAD: [i64; 512] = [0; 512]
+var SCGL_IMPL_USED: i64 = 0
+
+// Impl methods (parsed)
+var SCGL_IMETH_NAME: [i64; 1024] = [0; 1024]
+var SCGL_IMETH_BODY: [i64; 1024] = [0; 1024]
+var SCGL_IMETH_USED: i64 = 0
+
+// Type parameters (parsed & stored per fn)
+var SCGL_TPARAM_NAME: [i64; 512] = [0; 512]
+var SCGL_TPARAM_BOFF: [i64; 512] = [0; 512]
+var SCGL_TPARAM_BLEN: [i64; 512] = [0; 512]
+var SCGL_TPARAM_USED: i64 = 0
+
+var SCGL_TPBOUND_STR: [i64; 1024] = [0; 1024]
+var SCGL_TPBOUND_USED: i64 = 0
+
+// Functions (checked & registered)
+var SCGL_FN_NAME: [i64; 256] = [0; 256]
+var SCGL_FN_TPOFF: [i64; 256] = [0; 256]
+var SCGL_FN_TPLEN: [i64; 256] = [0; 256]
+var SCGL_FN_PARAM: [i64; 256] = [0; 256]
+var SCGL_FN_PARAM_TY: [i64; 256] = [0; 256]
+var SCGL_FN_RET_TY: [i64; 256] = [0; 256]
+var SCGL_FN_USED: i64 = 0
+
+// Items list (in file order)
+// kind: 0=bound, 1=impl, 2=fn
+var SCGL_ITEM_KIND: [i64; 512] = [0; 512]
+var SCGL_ITEM_A: [i64; 512] = [0; 512]
+var SCGL_ITEM_B: [i64; 512] = [0; 512]
+var SCGL_ITEM_C: [i64; 512] = [0; 512]
+var SCGL_ITEM_D: [i64; 512] = [0; 512]
+var SCGL_ITEM_E: [i64; 512] = [0; 512]
+var SCGL_ITEM_F: [i64; 512] = [0; 512]
+var SCGL_ITEM_USED: i64 = 0
+
+// ---------- Lexer ----------
+// token kinds:
+//  0=Ident, 1=Nat, 2=Str, 3=Arrow,
+//  4=<, 5=>, 6=(, 7=), 8=[, 9=], 10={, 11=},
+//  12=,, 13=;, 14=:, 15=., 16==, 17=+, 18=-, 19=@, 20=?, 21=EOF
+var SCGL_TOK_KIND: [i64; 8192] = [0; 8192]
+var SCGL_TOK_START: [i64; 8192] = [0; 8192]
+var SCGL_TOK_LEN: [i64; 8192] = [0; 8192]
+var SCGL_TOK_ADJ: [i64; 8192] = [0; 8192]
+var SCGL_TOK_COUNT: i64 = 0
+var SCGL_TOK_POS: i64 = 0
+
+var SCGL_SRC_BUF: [i8; 1048576] = [0; 1048576]
+
+fn scgl_src_byte(idx: i64) -> i64 with Panic {
+    if idx < 0 || idx >= SCGL_SRC_LEN { return 0 }
+    let b = SCGL_SRC_BUF[idx as usize] as i64
+    if b < 0 { b + 256 } else { b }
+}
+var SCGL_SRC_LEN: i64 = 0
+
+fn scgl_is_ws(c: i64) -> bool {
+    return c == 32 || c == 9 || c == 10 || c == 13
+}
+
+fn scgl_is_alpha(c: i64) -> bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+}
+
+fn scgl_is_digit(c: i64) -> bool {
+    return c >= 48 && c <= 57
+}
+
+fn scgl_push_tok(k: i64, start: i64, n: i64, adj: i64) with Mut, Panic {
+    if SCGL_TOK_COUNT >= 8192 {
+        scgl_fatal()
+        return
+    }
+    let idx = SCGL_TOK_COUNT
+    SCGL_TOK_KIND[idx as usize] = k
+    SCGL_TOK_START[idx as usize] = start
+    SCGL_TOK_LEN[idx as usize] = n
+    SCGL_TOK_ADJ[idx as usize] = adj
+    SCGL_TOK_COUNT = idx + 1
+}
+
+fn scgl_punct_kind(c: i64) -> i64 {
+    if c == 60 { return 4 }
+    if c == 62 { return 5 }
+    if c == 40 { return 6 }
+    if c == 41 { return 7 }
+    if c == 91 { return 8 }
+    if c == 93 { return 9 }
+    if c == 123 { return 10 }
+    if c == 125 { return 11 }
+    if c == 44 { return 12 }
+    if c == 59 { return 13 }
+    if c == 58 { return 14 }
+    if c == 46 { return 15 }
+    if c == 61 { return 16 }
+    if c == 43 { return 17 }
+    if c == 45 { return 18 }
+    if c == 64 { return 19 }
+    if c == 63 { return 20 }
+    return -1
+}
+
+fn scgl_tokenize_all() with Mut, Panic {
+    let n = SCGL_SRC_LEN
+    // Header: "# G0" or "# G1" followed by LF (or CRLF)
+    if n < 5 {
+        scgl_fatal()
+        return
+    }
+    if scgl_src_byte(0) != 35 ||
+       scgl_src_byte(1) != 32 ||
+       scgl_src_byte(2) != 71 {
+        scgl_fatal()
+        return
+    }
+    let ver = scgl_src_byte(3)
+    if ver != 48 && ver != 49 {
+        scgl_fatal()
+        return
+    }
+    var p: i64 = 4
+    if p < n && scgl_src_byte(p) == 13 { p = p + 1 }
+    if p >= n || scgl_src_byte(p) != 10 {
+        scgl_fatal()
+        return
+    }
+    p = p + 1
+
+    while p < n {
+        let ws_start = p
+        while p < n && scgl_is_ws(scgl_src_byte(p)) { p = p + 1 }
+        if p >= n { break }
+        var adj: i64 = 0
+        if p == ws_start && SCGL_TOK_COUNT > 0 { adj = 1 }
+        let c = scgl_src_byte(p)
+        if scgl_is_alpha(c) {
+            let start = p
+            p = p + 1
+            while p < n && (scgl_is_alpha(scgl_src_byte(p)) || scgl_is_digit(scgl_src_byte(p))) {
+                p = p + 1
+            }
+            scgl_push_tok(0, start, p - start, adj)
+        } else {
+            if scgl_is_digit(c) {
+                let start = p
+                p = p + 1
+                while p < n && scgl_is_digit(scgl_src_byte(p)) { p = p + 1 }
+                if p - start > 1 && c == 48 {
+                    scgl_fatal()
+                    return
+                }
+                scgl_push_tok(1, start, p - start, adj)
+            } else {
+                if c == 34 {
+                    p = p + 1
+                    let start = p
+                    while p < n && scgl_src_byte(p) != 34 {
+                        let sc = scgl_src_byte(p)
+                        if sc < 32 || sc > 126 || sc == 92 {
+                            scgl_fatal()
+                            return
+                        }
+                        p = p + 1
+                    }
+                    if p >= n {
+                        scgl_fatal()
+                        return
+                    }
+                    scgl_push_tok(2, start, p - start, adj)
+                    p = p + 1
+                } else {
+                    if c == 45 && p + 1 < n && scgl_src_byte(p + 1) == 62 {
+                        scgl_push_tok(3, p, 2, adj)
+                        p = p + 2
+                    } else {
+                        let pk = scgl_punct_kind(c)
+                        if pk < 0 {
+                            scgl_fatal()
+                            return
+                        }
+                        scgl_push_tok(pk, p, 1, adj)
+                        p = p + 1
+                    }
+                }
+            }
+        }
+        if SCGL_ERR_KIND != 0 { return }
+    }
+    scgl_push_tok(21, n, 0, 0)
+}
+
+fn scgl_is_reserved_slice(start: i64, n: i64) -> bool with Panic {
+    if scgl_src_slice_eq_lit(start, n, "run") { return true }
+    if scgl_src_slice_eq_lit(start, n, "fn") { return true }
+    if scgl_src_slice_eq_lit(start, n, "bound") { return true }
+    if scgl_src_slice_eq_lit(start, n, "impl") { return true }
+    if scgl_src_slice_eq_lit(start, n, "for") { return true }
+    if scgl_src_slice_eq_lit(start, n, "contract") { return true }
+    if scgl_src_slice_eq_lit(start, n, "tracked") { return true }
+    if scgl_src_slice_eq_lit(start, n, "NoK") { return true }
+    if scgl_src_slice_eq_lit(start, n, "Exact") { return true }
+    if scgl_src_slice_eq_lit(start, n, "PreservesNoK") { return true }
+    if scgl_src_slice_eq_lit(start, n, "num") { return true }
+    if scgl_src_slice_eq_lit(start, n, "D") { return true }
+    if scgl_src_slice_eq_lit(start, n, "Knowledge") { return true }
+    if scgl_src_slice_eq_lit(start, n, "Self") { return true }
+    if scgl_src_slice_eq_lit(start, n, "K") { return true }
+    if scgl_src_slice_eq_lit(start, n, "let") { return true }
+    if scgl_src_slice_eq_lit(start, n, "in") { return true }
+    if scgl_src_slice_eq_lit(start, n, "scale") { return true }
+    if scgl_src_slice_eq_lit(start, n, "mul") { return true }
+    if scgl_src_slice_eq_lit(start, n, "fst") { return true }
+    if scgl_src_slice_eq_lit(start, n, "snd") { return true }
+    if scgl_src_slice_eq_lit(start, n, "require") { return true }
+    if scgl_src_slice_eq_lit(start, n, "requireExact") { return true }
+    if scgl_src_slice_eq_lit(start, n, "opaque") { return true }
+    if scgl_src_slice_eq_lit(start, n, "drop") { return true }
+    if scgl_src_slice_eq_lit(start, n, "trunc") { return true }
+    if scgl_src_slice_eq_lit(start, n, "independentAdd") { return true }
+    if scgl_src_slice_eq_lit(start, n, "runtimeMix") { return true }
+    if scgl_src_slice_eq_lit(start, n, "knight") { return true }
+    if scgl_src_slice_eq_lit(start, n, "gauss") { return true }
+    if scgl_src_slice_eq_lit(start, n, "quantity") { return true }
+    if scgl_src_slice_eq_lit(start, n, "io") { return true }
+    if scgl_src_slice_eq_lit(start, n, "author") { return true }
+    return false
+}
+
+// ---------- Parser helpers ----------
+var SCGL_PARSE_TPOFF: i64 = 0
+var SCGL_PARSE_TPLEN: i64 = 0
+var SCGL_PARSE_ALLOW_SELF: i64 = 0
+
+fn scgl_peek_kind(off: i64) -> i64 with Panic {
+    let idx = SCGL_TOK_POS + off
+    if idx >= SCGL_TOK_COUNT { return 21 }
+    return SCGL_TOK_KIND[idx as usize]
+}
+
+fn scgl_peek_is_kw(off: i64, kw: string) -> bool with Panic {
+    let idx = SCGL_TOK_POS + off
+    if idx >= SCGL_TOK_COUNT { return false }
+    if SCGL_TOK_KIND[idx as usize] != 0 { return false }
+    return scgl_src_slice_eq_lit(SCGL_TOK_START[idx as usize], SCGL_TOK_LEN[idx as usize], kw)
+}
+
+fn scgl_match_kind(k: i64) -> bool with Mut, Panic {
+    if scgl_peek_kind(0) == k {
+        SCGL_TOK_POS = SCGL_TOK_POS + 1
+        return true
+    }
+    return false
+}
+
+fn scgl_match_kw(kw: string) -> bool with Mut, Panic {
+    if scgl_peek_is_kw(0, kw) {
+        SCGL_TOK_POS = SCGL_TOK_POS + 1
+        return true
+    }
+    return false
+}
+
+fn scgl_expect_kind(k: i64) with Mut, Panic {
+    if scgl_peek_kind(0) != k {
+        scgl_fatal()
+        return
+    }
+    SCGL_TOK_POS = SCGL_TOK_POS + 1
+}
+
+fn scgl_expect_kw(kw: string) with Mut, Panic {
+    if !scgl_peek_is_kw(0, kw) {
+        scgl_fatal()
+        return
+    }
+    SCGL_TOK_POS = SCGL_TOK_POS + 1
+}
+
+fn scgl_parse_name() -> i64 with Mut, Panic {
+    if scgl_peek_kind(0) != 0 {
+        scgl_fatal()
+        return 0
+    }
+    let s = SCGL_TOK_START[SCGL_TOK_POS as usize]
+    let n = SCGL_TOK_LEN[SCGL_TOK_POS as usize]
+    if scgl_is_reserved_slice(s, n) {
+        scgl_fatal()
+        return 0
+    }
+    SCGL_TOK_POS = SCGL_TOK_POS + 1
+    return scgl_str_intern_from(s, n)
+}
+
+fn scgl_parse_nat() -> i64 with Mut, Panic, Div {
+    if scgl_peek_kind(0) != 1 {
+        scgl_fatal()
+        return 0
+    }
+    let s = SCGL_TOK_START[SCGL_TOK_POS as usize]
+    let n = SCGL_TOK_LEN[SCGL_TOK_POS as usize]
+    SCGL_TOK_POS = SCGL_TOK_POS + 1
+    return scgl_big_from_dec_slice(s, n, 0)
+}
+
+fn scgl_parse_int() -> i64 with Mut, Panic, Div {
+    if scgl_peek_kind(0) == 18 {
+        SCGL_TOK_POS = SCGL_TOK_POS + 1
+        if scgl_peek_kind(0) != 1 || SCGL_TOK_ADJ[SCGL_TOK_POS as usize] != 1 {
+            scgl_fatal()
+            return 0
+        }
+        let s = SCGL_TOK_START[SCGL_TOK_POS as usize]
+        let n = SCGL_TOK_LEN[SCGL_TOK_POS as usize]
+        SCGL_TOK_POS = SCGL_TOK_POS + 1
+        return scgl_big_from_dec_slice(s, n, 1)
+    }
+    return scgl_parse_nat()
+}
+
+fn scgl_parse_str() -> i64 with Mut, Panic {
+    if scgl_peek_kind(0) != 2 {
+        scgl_fatal()
+        return 0
+    }
+    let s = SCGL_TOK_START[SCGL_TOK_POS as usize]
+    let n = SCGL_TOK_LEN[SCGL_TOK_POS as usize]
+    SCGL_TOK_POS = SCGL_TOK_POS + 1
+    return scgl_str_intern_from(s, n)
+}
+
+fn scgl_parse_src() -> i64 with Mut, Panic, Div {
+    if scgl_peek_kind(0) != 0 {
+        scgl_fatal()
+        return 0
+    }
+    let s = SCGL_TOK_START[SCGL_TOK_POS as usize]
+    let n = SCGL_TOK_LEN[SCGL_TOK_POS as usize]
+    if n < 2 {
+        scgl_fatal()
+        return 0
+    }
+    let tag = scgl_src_byte(s)
+    let dstart = s + 1
+    let dlen = n - 1
+    if dlen > 1 && scgl_src_byte(dstart) == 48 {
+        scgl_fatal()
+        return 0
+    }
+    let n_big = scgl_big_from_dec_slice(dstart, dlen, 0)
+    if SCGL_ERR_KIND != 0 { return 0 }
+    SCGL_TOK_POS = SCGL_TOK_POS + 1
+    if tag == 113 {
+        return scgl_src_new(0, n_big, 0, 0, 0, 0, 0)
+    }
+    if tag == 105 {
+        scgl_expect_kind(15)
+        let d_big = scgl_parse_nat()
+        scgl_expect_kind(15)
+        let r_big = scgl_parse_nat()
+        if SCGL_ERR_KIND != 0 { return 0 }
+        return scgl_src_new(1, n_big, d_big, r_big, 0, 0, 0)
+    }
+    if tag == 97 {
+        scgl_expect_kind(15)
+        let l_big = scgl_parse_nat()
+        if SCGL_ERR_KIND != 0 { return 0 }
+        return scgl_src_new(2, n_big, l_big, 0, 0, 0, 0)
+    }
+    if tag == 114 {
+        scgl_expect_kind(8)
+        var tmp_p: [i64; 128] = [0; 128]
+        var plen: i64 = 0
+        if scgl_peek_kind(0) != 9 {
+            while true {
+                if plen >= 128 {
+                    scgl_fatal()
+                    return 0
+                }
+                tmp_p[plen as usize] = scgl_parse_nat()
+                if SCGL_ERR_KIND != 0 { return 0 }
+                plen = plen + 1
+                if !scgl_match_kind(12) { break }
+            }
+        }
+        scgl_expect_kind(9)
+        if SCGL_ERR_KIND != 0 { return 0 }
+        if SCGL_PATH_USED + plen > 8192 {
+            scgl_fatal()
+            return 0
+        }
+        let poff = SCGL_PATH_USED
+        var i: i64 = 0
+        while i < plen {
+            SCGL_PATH_DATA[(poff + i) as usize] = tmp_p[i as usize]
+            i = i + 1
+        }
+        SCGL_PATH_USED = poff + plen
+        return scgl_src_new(3, n_big, 0, 0, poff, plen, 0)
+    }
+    scgl_fatal()
+    return 0
+}
+
+fn scgl_parse_set() -> i64 with Mut, Panic, Div {
+    if scgl_match_kind(20) { return scgl_set_new_unknown() }
+    scgl_expect_kind(10)
+    var tmp: [i64; 256] = [0; 256]
+    var cnt: i64 = 0
+    if scgl_peek_kind(0) != 11 {
+        while true {
+            if cnt >= 256 {
+                scgl_fatal()
+                return 0
+            }
+            tmp[cnt as usize] = scgl_parse_src()
+            if SCGL_ERR_KIND != 0 { return 0 }
+            cnt = cnt + 1
+            if !scgl_match_kind(12) { break }
+        }
+    }
+    scgl_expect_kind(11)
+    if SCGL_ERR_KIND != 0 { return 0 }
+    var i: i64 = 0
+    while i < cnt {
+        SCGL_SET_SCR[i as usize] = tmp[i as usize]
+        i = i + 1
+    }
+    return scgl_set_from_scratch(cnt)
+}
+
+fn scgl_parse_form() -> i64 with Mut, Panic, Div {
+    if scgl_match_kind(20) { return scgl_frm_new_none() }
+    scgl_expect_kind(8)
+    var tmp_s: [i64; 256] = [0; 256]
+    var tmp_c: [i64; 256] = [0; 256]
+    var cnt: i64 = 0
+    if scgl_peek_kind(0) != 9 {
+        while true {
+            if cnt >= 256 {
+                scgl_fatal()
+                return 0
+            }
+            tmp_s[cnt as usize] = scgl_parse_src()
+            scgl_expect_kind(14)
+            tmp_c[cnt as usize] = scgl_parse_int()
+            if SCGL_ERR_KIND != 0 { return 0 }
+            cnt = cnt + 1
+            if !scgl_match_kind(12) { break }
+        }
+    }
+    scgl_expect_kind(9)
+    if SCGL_ERR_KIND != 0 { return 0 }
+    if SCGL_FRM_USED_ELEMS + cnt > 8192 {
+        scgl_fatal()
+        return 0
+    }
+    let off = SCGL_FRM_USED_ELEMS
+    var i: i64 = 0
+    while i < cnt {
+        SCGL_FRM_SRC[(off + i) as usize] = tmp_s[i as usize]
+        SCGL_FRM_COEFF[(off + i) as usize] = tmp_c[i as usize]
+        i = i + 1
+    }
+    SCGL_FRM_USED_ELEMS = off + cnt
+    return scgl_frm_new_slice(off, cnt)
+}
+
+fn scgl_parse_tracked_ty() -> i64 with Mut, Panic, Div {
+    scgl_expect_kw("K")
+    scgl_expect_kind(8)
+    let sa = scgl_parse_set()
+    scgl_expect_kind(13)
+    let sk = scgl_parse_set()
+    scgl_expect_kind(13)
+    let f = scgl_parse_form()
+    scgl_expect_kind(9)
+    if SCGL_ERR_KIND != 0 { return 0 }
+    if SCGL_FRM_KNOWN[f as usize] == 1 && SCGL_SET_UNK[sk as usize] == 0 {
+        let fo = SCGL_FRM_OFF[f as usize]
+        let fl = SCGL_FRM_LEN[f as usize]
+        var i: i64 = 0
+        while i < fl {
+            if !scgl_set_contains(sk, SCGL_FRM_SRC[(fo + i) as usize]) {
+                scgl_fatal()
+                return 0
+            }
+            i = i + 1
+        }
+    }
+    return scgl_ty_know(sa, sk, f)
+}
+
+fn scgl_parse_ty() -> i64 with Mut, Panic, Div {
+    if SCGL_ERR_KIND != 0 { return 0 }
+    if scgl_match_kw("num") { return scgl_ty_num() }
+    if SCGL_PARSE_ALLOW_SELF == 1 && scgl_match_kw("Self") { return scgl_ty_self() }
+    if scgl_match_kw("D") {
+        scgl_expect_kind(6)
+        let r = scgl_parse_str()
+        if SCGL_ERR_KIND != 0 { return 0 }
+        if SCGL_STR_LEN[r as usize] == 0 {
+            scgl_fatal()
+            return 0
+        }
+        scgl_expect_kind(7)
+        return scgl_ty_discard(r)
+    }
+    if scgl_peek_is_kw(0, "K") {
+        return scgl_parse_tracked_ty()
+    }
+    if scgl_match_kind(6) {
+        let l = scgl_parse_ty()
+        scgl_expect_kind(12)
+        let r = scgl_parse_ty()
+        scgl_expect_kind(7)
+        if SCGL_ERR_KIND != 0 { return 0 }
+        return scgl_ty_pair(l, r)
+    }
+    let nm = scgl_parse_name()
+    if SCGL_ERR_KIND != 0 { return 0 }
+    var k: i64 = 0
+    while k < SCGL_PARSE_TPLEN {
+        if scgl_str_eq(SCGL_TPARAM_NAME[(SCGL_PARSE_TPOFF + k) as usize], nm) {
+            return scgl_ty_var(k)
+        }
+        k = k + 1
+    }
+    scgl_fatal()
+    return 0
+}
+
+fn scgl_parse_head() -> i64 with Mut, Panic, Div {
+    if SCGL_ERR_KIND != 0 { return 0 }
+    if scgl_match_kw("num") { return scgl_head_new(0, 0, 0) }
+    if scgl_match_kw("Knowledge") { return scgl_head_new(2, 0, 0) }
+    if scgl_match_kw("D") {
+        scgl_expect_kind(6)
+        let r = scgl_parse_str()
+        if SCGL_ERR_KIND != 0 { return 0 }
+        if SCGL_STR_LEN[r as usize] == 0 {
+            scgl_fatal()
+            return 0
+        }
+        scgl_expect_kind(7)
+        return scgl_head_new(1, r, 0)
+    }
+    if scgl_peek_is_kw(0, "K") {
+        scgl_parse_tracked_ty()
+        if SCGL_ERR_KIND != 0 { return 0 }
+        return scgl_head_new(4, 0, 0)
+    }
+    if scgl_match_kind(6) {
+        let l = scgl_parse_head()
+        scgl_expect_kind(12)
+        let r = scgl_parse_head()
+        scgl_expect_kind(7)
+        if SCGL_ERR_KIND != 0 { return 0 }
+        return scgl_head_new(3, l, r)
+    }
+    scgl_fatal()
+    return 0
+}
+
+fn scgl_parse_expr() -> i64 with Mut, Panic, Div {
+    if SCGL_ERR_KIND != 0 { return 0 }
+    let pk = scgl_peek_kind(0)
+    if pk == 1 || pk == 18 {
+        let v = scgl_parse_int()
+        return scgl_expr_new(0, v, 0, 0, 0, 0, 0)
+    }
+    if scgl_match_kind(6) {
+        let e1 = scgl_parse_expr()
+        if SCGL_ERR_KIND != 0 { return 0 }
+        var op: i64 = -1
+        if scgl_match_kind(17) { op = 0 }
+        else {
+            if scgl_match_kind(18) { op = 1 }
+            else {
+                if scgl_match_kind(12) { op = 2 }
+                else {
+                    scgl_fatal()
+                    return 0
+                }
+            }
+        }
+        let e2 = scgl_parse_expr()
+        scgl_expect_kind(7)
+        if SCGL_ERR_KIND != 0 { return 0 }
+        return scgl_expr_new(5, op, e1, e2, 0, 0, 0)
+    }
+    if pk != 0 {
+        scgl_fatal()
+        return 0
+    }
+    if scgl_match_kw("knight") {
+        scgl_expect_kind(6)
+        let nm = scgl_parse_nat()
+        scgl_expect_kind(12)
+        let lo = scgl_parse_int()
+        scgl_expect_kind(12)
+        let hi = scgl_parse_int()
+        scgl_expect_kind(12)
+        var idk: i64 = 0
+        var ka: i64 = 0
+        var kb: i64 = 0
+        if scgl_match_kw("quantity") {
+            idk = 0
+        } else {
+            if scgl_match_kw("io") {
+                idk = 1
+                scgl_expect_kind(6)
+                ka = scgl_parse_nat()
+                scgl_expect_kind(12)
+                kb = scgl_parse_nat()
+                scgl_expect_kind(7)
+            } else {
+                if scgl_match_kw("author") {
+                    idk = 2
+                    scgl_expect_kind(6)
+                    ka = scgl_parse_nat()
+                    scgl_expect_kind(7)
+                } else {
+                    scgl_fatal()
+                    return 0
+                }
+            }
+        }
+        scgl_expect_kind(7)
+        if SCGL_ERR_KIND != 0 { return 0 }
+        scgl_record_knight(nm, lo, hi)
+        return scgl_expr_new(2, nm, lo, hi, idk, ka, kb)
+    }
+    if scgl_match_kw("gauss") {
+        scgl_expect_kind(6)
+        let nm = scgl_parse_nat()
+        scgl_expect_kind(12)
+        let sd = scgl_parse_int()
+        scgl_expect_kind(7)
+        if SCGL_ERR_KIND != 0 { return 0 }
+        return scgl_expr_new(3, nm, sd, 0, 0, 0, 0)
+    }
+    if scgl_match_kw("let") {
+        let nm = scgl_parse_name()
+        scgl_expect_kind(16)
+        let init_e = scgl_parse_expr()
+        scgl_expect_kw("in")
+        let body_e = scgl_parse_expr()
+        if SCGL_ERR_KIND != 0 { return 0 }
+        return scgl_expr_new(4, nm, init_e, body_e, 0, 0, 0)
+    }
+    if scgl_match_kw("scale") {
+        scgl_expect_kind(6)
+        let c = scgl_parse_int()
+        scgl_expect_kind(12)
+        let e = scgl_parse_expr()
+        scgl_expect_kind(7)
+        if SCGL_ERR_KIND != 0 { return 0 }
+        return scgl_expr_new(6, c, e, 0, 0, 0, 0)
+    }
+    if scgl_match_kw("mul") {
+        scgl_expect_kind(6)
+        let node = scgl_parse_nat()
+        scgl_expect_kind(12)
+        let e1 = scgl_parse_expr()
+        scgl_expect_kind(12)
+        let e2 = scgl_parse_expr()
+        scgl_expect_kind(7)
+        if SCGL_ERR_KIND != 0 { return 0 }
+        return scgl_expr_new(7, node, e1, e2, 0, 0, 0)
+    }
+    if scgl_match_kw("fst") {
+        scgl_expect_kind(6)
+        let e = scgl_parse_expr()
+        scgl_expect_kind(7)
+        return scgl_expr_new(8, 0, e, 0, 0, 0, 0)
+    }
+    if scgl_match_kw("snd") {
+        scgl_expect_kind(6)
+        let e = scgl_parse_expr()
+        scgl_expect_kind(7)
+        return scgl_expr_new(8, 1, e, 0, 0, 0, 0)
+    }
+    if scgl_match_kw("require") {
+        scgl_expect_kind(6)
+        let e = scgl_parse_expr()
+        scgl_expect_kind(7)
+        return scgl_expr_new(8, 2, e, 0, 0, 0, 0)
+    }
+    if scgl_match_kw("requireExact") {
+        scgl_expect_kind(6)
+        let e = scgl_parse_expr()
+        scgl_expect_kind(7)
+        return scgl_expr_new(8, 3, e, 0, 0, 0, 0)
+    }
+    if scgl_match_kw("opaque") {
+        scgl_expect_kind(6)
+        let e = scgl_parse_expr()
+        scgl_expect_kind(7)
+        return scgl_expr_new(8, 4, e, 0, 0, 0, 0)
+    }
+    if scgl_match_kw("drop") {
+        scgl_expect_kind(6)
+        let e = scgl_parse_expr()
+        var has_r: i64 = 0
+        var r_str: i64 = 0
+        if scgl_match_kind(12) {
+            has_r = 1
+            r_str = scgl_parse_str()
+        }
+        scgl_expect_kind(7)
+        return scgl_expr_new(11, e, has_r, r_str, 0, 0, 0)
+    }
+    if scgl_match_kw("trunc") {
+        scgl_expect_kind(6)
+        let e = scgl_parse_expr()
+        var has_m: i64 = 0
+        var m_str: i64 = 0
+        if scgl_match_kind(12) {
+            if scgl_peek_kind(0) != 0 {
+                scgl_fatal()
+                return 0
+            }
+            let ms = SCGL_TOK_START[SCGL_TOK_POS as usize]
+            let mn = SCGL_TOK_LEN[SCGL_TOK_POS as usize]
+            if !scgl_src_slice_eq_lit(ms, mn, "declared") && scgl_is_reserved_slice(ms, mn) {
+                scgl_fatal()
+                return 0
+            }
+            SCGL_TOK_POS = SCGL_TOK_POS + 1
+            has_m = 1
+            m_str = scgl_str_intern_from(ms, mn)
+        }
+        scgl_expect_kind(7)
+        return scgl_expr_new(12, e, has_m, m_str, 0, 0, 0)
+    }
+    if scgl_match_kw("independentAdd") {
+        scgl_expect_kind(6)
+        let e1 = scgl_parse_expr()
+        scgl_expect_kind(12)
+        let e2 = scgl_parse_expr()
+        scgl_expect_kind(7)
+        return scgl_expr_new(13, e1, e2, 0, 0, 0, 0)
+    }
+    if scgl_match_kw("runtimeMix") {
+        scgl_expect_kind(6)
+        let e1 = scgl_parse_expr()
+        scgl_expect_kind(12)
+        let e2 = scgl_parse_expr()
+        scgl_expect_kind(7)
+        return scgl_expr_new(14, e1, e2, 0, 0, 0, 0)
+    }
+    let nm = scgl_parse_name()
+    if SCGL_ERR_KIND != 0 { return 0 }
+    if scgl_match_kind(19) {
+        let site = scgl_parse_nat()
+        scgl_expect_kind(8)
+        var tmp_t: [i64; 64] = [0; 64]
+        var tlen: i64 = 0
+        while true {
+            if tlen >= 64 {
+                scgl_fatal()
+                return 0
+            }
+            tmp_t[tlen as usize] = scgl_parse_ty()
+            if SCGL_ERR_KIND != 0 { return 0 }
+            tlen = tlen + 1
+            if !scgl_match_kind(12) { break }
+        }
+        scgl_expect_kind(9)
+        scgl_expect_kind(6)
+        let arg = scgl_parse_expr()
+        scgl_expect_kind(7)
+        if SCGL_ERR_KIND != 0 { return 0 }
+        if SCGL_TARGS_USED + tlen > 4096 {
+            scgl_fatal()
+            return 0
+        }
+        let toff = SCGL_TARGS_USED
+        var i: i64 = 0
+        while i < tlen {
+            SCGL_TARGS_DATA[(toff + i) as usize] = tmp_t[i as usize]
+            i = i + 1
+        }
+        SCGL_TARGS_USED = toff + tlen
+        return scgl_expr_new(9, nm, site, toff, tlen, arg, 0)
+    }
+    if scgl_match_kind(15) {
+        let meth = scgl_parse_name()
+        scgl_expect_kind(8)
+        var disp_k: i64 = 0
+        var disp_t: i64 = 0
+        if scgl_match_kw("Knowledge") {
+            disp_k = 1
+        } else {
+            disp_t = scgl_parse_ty()
+        }
+        scgl_expect_kind(9)
+        scgl_expect_kind(6)
+        let arg = scgl_parse_expr()
+        scgl_expect_kind(7)
+        if SCGL_ERR_KIND != 0 { return 0 }
+        return scgl_expr_new(10, nm, meth, disp_k, disp_t, arg, 0)
+    }
+    return scgl_expr_new(1, nm, 0, 0, 0, 0, 0)
+}
+
+fn scgl_item_push(k: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) with Mut, Panic {
+    if SCGL_ITEM_USED >= 512 {
+        scgl_fatal()
+        return
+    }
+    let idx = SCGL_ITEM_USED
+    SCGL_ITEM_KIND[idx as usize] = k
+    SCGL_ITEM_A[idx as usize] = a
+    SCGL_ITEM_B[idx as usize] = b
+    SCGL_ITEM_C[idx as usize] = c
+    SCGL_ITEM_D[idx as usize] = d
+    SCGL_ITEM_E[idx as usize] = e
+    SCGL_ITEM_F[idx as usize] = f
+    SCGL_ITEM_USED = idx + 1
+}
+
+fn scgl_parse_item_bound() with Mut, Panic, Div {
+    let nm = scgl_parse_name()
+    scgl_expect_kind(10)
+    SCGL_PARSE_TPOFF = 0
+    SCGL_PARSE_TPLEN = 0
+    SCGL_PARSE_ALLOW_SELF = 1
+    let moff = SCGL_METH_USED
+    var mlen: i64 = 0
+    if scgl_peek_kind(0) != 11 {
+        while true {
+            if SCGL_METH_USED >= 512 {
+                scgl_fatal()
+                return
+            }
+            let mn = scgl_parse_name()
+            scgl_expect_kind(14)
+            let in_ty = scgl_parse_ty()
+            scgl_expect_kind(3)
+            var is_tr: i64 = 0
+            var out_ty: i64 = 0
+            if scgl_match_kw("tracked") {
+                is_tr = 1
+            } else {
+                out_ty = scgl_parse_ty()
+            }
+            var contract: i64 = 0
+            if scgl_peek_kind(0) == 13 && scgl_peek_is_kw(1, "contract") {
+                SCGL_TOK_POS = SCGL_TOK_POS + 2
+                if is_tr == 0 {
+                    scgl_fatal()
+                    return
+                }
+                if scgl_match_kw("NoK") { contract = 1 }
+                else {
+                    if scgl_match_kw("Exact") { contract = 2 }
+                    else {
+                        if scgl_match_kw("PreservesNoK") { contract = 3 }
+                        else {
+                            scgl_fatal()
+                            return
+                        }
+                    }
+                }
+            }
+            if SCGL_ERR_KIND != 0 { return }
+            let mid = SCGL_METH_USED
+            SCGL_METH_NAME[mid as usize] = mn
+            SCGL_METH_IN[mid as usize] = in_ty
+            SCGL_METH_TRACKED[mid as usize] = is_tr
+            SCGL_METH_OUT[mid as usize] = out_ty
+            SCGL_METH_CONTRACT[mid as usize] = contract
+            SCGL_METH_USED = mid + 1
+            mlen = mlen + 1
+            if !scgl_match_kind(13) { break }
+        }
+    }
+    SCGL_PARSE_ALLOW_SELF = 0
+    scgl_expect_kind(11)
+    if SCGL_ERR_KIND != 0 { return }
+    scgl_item_push(0, nm, moff, mlen, 0, 0, 0)
+}
+
+fn scgl_parse_item_impl() with Mut, Panic, Div {
+    let bname = scgl_parse_name()
+    scgl_expect_kw("for")
+    let head = scgl_parse_head()
+    scgl_expect_kind(10)
+    SCGL_PARSE_TPOFF = 0
+    SCGL_PARSE_TPLEN = 0
+    SCGL_PARSE_ALLOW_SELF = 0
+    let imoff = SCGL_IMETH_USED
+    var imlen: i64 = 0
+    if scgl_peek_kind(0) != 11 {
+        while true {
+            if SCGL_IMETH_USED >= 1024 {
+                scgl_fatal()
+                return
+            }
+            let mn = scgl_parse_name()
+            scgl_expect_kind(16)
+            let body = scgl_parse_expr()
+            if SCGL_ERR_KIND != 0 { return }
+            let iid = SCGL_IMETH_USED
+            SCGL_IMETH_NAME[iid as usize] = mn
+            SCGL_IMETH_BODY[iid as usize] = body
+            SCGL_IMETH_USED = iid + 1
+            imlen = imlen + 1
+            if !scgl_match_kind(13) { break }
+        }
+    }
+    scgl_expect_kind(11)
+    if SCGL_ERR_KIND != 0 { return }
+    scgl_item_push(1, bname, head, imoff, imlen, 0, 0)
+}
+
+fn scgl_parse_item_fn() with Mut, Panic, Div {
+    let nm = scgl_parse_name()
+    scgl_expect_kind(4)
+    let tpoff = SCGL_TPARAM_USED
+    var tplen: i64 = 0
+    while true {
+        if SCGL_TPARAM_USED >= 512 {
+            scgl_fatal()
+            return
+        }
+        let tpn = scgl_parse_name()
+        let boff = SCGL_TPBOUND_USED
+        var blen: i64 = 0
+        if scgl_match_kind(14) {
+            while true {
+                if SCGL_TPBOUND_USED >= 1024 {
+                    scgl_fatal()
+                    return
+                }
+                let bn = scgl_parse_name()
+                if SCGL_ERR_KIND != 0 { return }
+                SCGL_TPBOUND_STR[SCGL_TPBOUND_USED as usize] = bn
+                SCGL_TPBOUND_USED = SCGL_TPBOUND_USED + 1
+                blen = blen + 1
+                if !scgl_match_kind(17) { break }
+            }
+        }
+        let tid = SCGL_TPARAM_USED
+        SCGL_TPARAM_NAME[tid as usize] = tpn
+        SCGL_TPARAM_BOFF[tid as usize] = boff
+        SCGL_TPARAM_BLEN[tid as usize] = blen
+        SCGL_TPARAM_USED = tid + 1
+        tplen = tplen + 1
+        if !scgl_match_kind(12) { break }
+    }
+    scgl_expect_kind(5)
+    scgl_expect_kind(6)
+    let pname = scgl_parse_name()
+    scgl_expect_kind(14)
+    SCGL_PARSE_TPOFF = tpoff
+    SCGL_PARSE_TPLEN = tplen
+    SCGL_PARSE_ALLOW_SELF = 0
+    let pty = scgl_parse_ty()
+    scgl_expect_kind(7)
+    scgl_expect_kind(16)
+    let body = scgl_parse_expr()
+    SCGL_PARSE_TPOFF = 0
+    SCGL_PARSE_TPLEN = 0
+    if SCGL_ERR_KIND != 0 { return }
+    scgl_item_push(2, nm, tpoff, tplen, pname, pty, body)
+}
+
+fn scgl_parse_file() -> i64 with Mut, Panic, Div {
+    while scgl_peek_kind(0) == 0 && !scgl_peek_is_kw(0, "run") {
+        if scgl_match_kw("bound") { scgl_parse_item_bound() }
+        else {
+            if scgl_match_kw("impl") { scgl_parse_item_impl() }
+            else {
+                if scgl_match_kw("fn") { scgl_parse_item_fn() }
+                else {
+                    scgl_fatal()
+                    return 0
+                }
+            }
+        }
+        if SCGL_ERR_KIND != 0 { return 0 }
+    }
+    scgl_expect_kw("run")
+    SCGL_PARSE_TPOFF = 0
+    SCGL_PARSE_TPLEN = 0
+    SCGL_PARSE_ALLOW_SELF = 0
+    let run_e = scgl_parse_expr()
+    if SCGL_ERR_KIND != 0 { return 0 }
+    if scgl_peek_kind(0) != 21 {
+        scgl_fatal()
+        return 0
+    }
+    return run_e
+}
+
+// ---------- Type Checker ----------
+var SCGL_ACTIVE_TPOFF: i64 = 0
+var SCGL_ACTIVE_TPLEN: i64 = 0
+var SCGL_ENV_NAME: [i64; 2048] = [0; 2048]
+var SCGL_ENV_TY: [i64; 2048] = [0; 2048]
+var SCGL_ENV_LEN: i64 = 0
+
+var SCGL_PRECISE_STR: i64 = 0
+var SCGL_X_STR: i64 = 0
+
+fn scgl_find_bound(nm: i64) -> i64 with Panic {
+    var i: i64 = 0
+    while i < SCGL_BOUND_USED {
+        if scgl_str_eq(SCGL_BOUND_NAME[i as usize], nm) { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+fn scgl_find_fn(nm: i64) -> i64 with Panic {
+    var i: i64 = 0
+    while i < SCGL_FN_USED {
+        if scgl_str_eq(SCGL_FN_NAME[i as usize], nm) { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+fn scgl_find_bound_method(bid: i64, mname: i64) -> i64 with Panic {
+    let off = SCGL_BOUND_MOFF[bid as usize]
+    let len_m = SCGL_BOUND_MLEN[bid as usize]
+    var i: i64 = 0
+    while i < len_m {
+        if scgl_str_eq(SCGL_METH_NAME[(off + i) as usize], mname) { return off + i }
+        i = i + 1
+    }
+    return -1
+}
+
+fn scgl_tparam_has_bound(idx: i64, bname: i64) -> bool with Panic {
+    if idx < 0 || idx >= SCGL_ACTIVE_TPLEN { return false }
+    let tid = SCGL_ACTIVE_TPOFF + idx
+    let boff = SCGL_TPARAM_BOFF[tid as usize]
+    let blen = SCGL_TPARAM_BLEN[tid as usize]
+    var i: i64 = 0
+    while i < blen {
+        if scgl_str_eq(SCGL_TPBOUND_STR[(boff + i) as usize], bname) { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn scgl_has_impl_matching(bname: i64, ty: i64) -> bool with Panic {
+    var i: i64 = 0
+    while i < SCGL_IMPL_USED {
+        if scgl_str_eq(SCGL_IMPL_BOUND[i as usize], bname) && scgl_head_matches_ty(SCGL_IMPL_HEAD[i as usize], ty) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn scgl_has_exact_knowledge_impl(bname: i64) -> bool with Panic {
+    var i: i64 = 0
+    while i < SCGL_IMPL_USED {
+        if scgl_str_eq(SCGL_IMPL_BOUND[i as usize], bname) && SCGL_HEAD_KIND[SCGL_IMPL_HEAD[i as usize] as usize] == 2 {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn scgl_satisfies_precise(ty: i64) -> bool with Panic {
+    let k = SCGL_TY_KIND[ty as usize]
+    if k == 4 { return scgl_tparam_has_bound(SCGL_TY_A[ty as usize], SCGL_PRECISE_STR) }
+    if k == 0 || k == 1 { return true }
+    if k == 2 { return scgl_set_is_empty(SCGL_TY_B[ty as usize]) }
+    return false
+}
+
+fn scgl_check_evidence(bname: i64, ty: i64) -> bool with Panic {
+    if scgl_str_eq(bname, SCGL_PRECISE_STR) { return scgl_satisfies_precise(ty) }
+    let k = SCGL_TY_KIND[ty as usize]
+    if k == 4 { return scgl_tparam_has_bound(SCGL_TY_A[ty as usize], bname) }
+    if k == 5 { return false }
+    return scgl_has_impl_matching(bname, ty)
+}
+
+fn scgl_preserves_nok_ok(ty: i64) -> bool with Panic {
+    let k = SCGL_TY_KIND[ty as usize]
+    if k == 0 || k == 1 { return true }
+    if k == 2 { return scgl_set_is_empty(SCGL_TY_B[ty as usize]) }
+    if k == 4 { return scgl_tparam_has_bound(SCGL_TY_A[ty as usize], SCGL_PRECISE_STR) }
+    if k == 3 {
+        return scgl_preserves_nok_ok(SCGL_TY_A[ty as usize]) && scgl_preserves_nok_ok(SCGL_TY_B[ty as usize])
+    }
+    return false
+}
+
+fn scgl_contract_result(c: i64, actual_in: i64) -> i64 with Mut, Panic {
+    if c == 1 { return scgl_ty_nok_know() }
+    if c == 2 { return scgl_ty_exact_know() }
+    if c == 3 {
+        if scgl_preserves_nok_ok(actual_in) { return scgl_ty_nok_know() }
+        return scgl_ty_top_know()
+    }
+    return scgl_ty_top_know()
+}
+
+fn scgl_match_knowledge_input(sig_in: i64, actual: i64) -> bool with Mut, Panic {
+    let sk = SCGL_TY_KIND[sig_in as usize]
+    if sk == 6 { return SCGL_TY_KIND[actual as usize] == 2 }
+    if sk == 3 {
+        if SCGL_TY_KIND[actual as usize] != 3 { return false }
+        return scgl_match_knowledge_input(SCGL_TY_A[sig_in as usize], SCGL_TY_A[actual as usize]) &&
+               scgl_match_knowledge_input(SCGL_TY_B[sig_in as usize], SCGL_TY_B[actual as usize])
+    }
+    return scgl_ty_eq(sig_in, actual)
+}
+
+fn scgl_check_self_refined(h: i64, res: i64) -> bool with Panic {
+    let hk = SCGL_HEAD_KIND[h as usize]
+    let rk = SCGL_TY_KIND[res as usize]
+    if hk == 0 { return rk == 0 }
+    if hk == 1 { return rk == 1 && scgl_str_eq(SCGL_HEAD_A[h as usize], SCGL_TY_A[res as usize]) }
+    if hk == 2 { return rk == 2 }
+    if hk == 3 {
+        if rk != 3 { return false }
+        return scgl_check_self_refined(SCGL_HEAD_A[h as usize], SCGL_TY_A[res as usize]) &&
+               scgl_check_self_refined(SCGL_HEAD_B[h as usize], SCGL_TY_B[res as usize])
+    }
+    return false
+}
+
+fn scgl_check_ordinary_refined(decl_t: i64, res: i64, h: i64) -> bool with Mut, Panic {
+    let dk = SCGL_TY_KIND[decl_t as usize]
+    if dk == 6 { return scgl_check_self_refined(h, res) }
+    if dk == 3 {
+        if SCGL_TY_KIND[res as usize] != 3 { return false }
+        return scgl_check_ordinary_refined(SCGL_TY_A[decl_t as usize], SCGL_TY_A[res as usize], h) &&
+               scgl_check_ordinary_refined(SCGL_TY_B[decl_t as usize], SCGL_TY_B[res as usize], h)
+    }
+    return scgl_ty_eq(decl_t, res)
+}
+
+fn scgl_add_types(t1: i64, t2: i64) -> i64 with Mut, Panic {
+    let k1 = SCGL_TY_KIND[t1 as usize]
+    let k2 = SCGL_TY_KIND[t2 as usize]
+    if k1 == 0 && k2 == 0 { return scgl_ty_num() }
+    if k1 == 0 && k2 == 2 { return t2 }
+    if k1 == 2 && k2 == 0 { return t1 }
+    if k1 == 2 && k2 == 2 {
+        let na = scgl_set_join(SCGL_TY_A[t1 as usize], SCGL_TY_A[t2 as usize])
+        let nk = scgl_set_join(SCGL_TY_B[t1 as usize], SCGL_TY_B[t2 as usize])
+        let nf = scgl_frm_concat(SCGL_TY_C[t1 as usize], SCGL_TY_C[t2 as usize])
+        if SCGL_ERR_KIND != 0 { return 0 }
+        return scgl_ty_know(na, nk, nf)
+    }
+    scgl_refuse(315)
+    return 0
+}
+
+fn scgl_env_push(nm: i64, ty: i64) with Mut, Panic {
+    if SCGL_ENV_LEN >= 2048 {
+        scgl_fatal()
+        return
+    }
+    SCGL_ENV_NAME[SCGL_ENV_LEN as usize] = nm
+    SCGL_ENV_TY[SCGL_ENV_LEN as usize] = ty
+    SCGL_ENV_LEN = SCGL_ENV_LEN + 1
+}
+
+fn scgl_env_lookup(nm: i64) -> i64 with Mut, Panic {
+    var i = SCGL_ENV_LEN - 1
+    while i >= 0 {
+        if scgl_str_eq(SCGL_ENV_NAME[i as usize], nm) { return SCGL_ENV_TY[i as usize] }
+        i = i - 1
+    }
+    scgl_refuse(315)
+    return 0
+}
+
+fn scgl_check_mul_types(node_big: i64, t1: i64, t2: i64, poff: i64, plen: i64, psym: i64) -> i64 with Mut, Panic {
+    let k1 = SCGL_TY_KIND[t1 as usize]
+    let k2 = SCGL_TY_KIND[t2 as usize]
+    if k1 == 0 && k2 == 0 { return scgl_ty_num() }
+    if k1 == 0 && k2 == 2 {
+        var f = scgl_frm_new_none()
+        if scgl_frm_is_known_empty(SCGL_TY_C[t2 as usize]) { f = scgl_frm_new_empty() }
+        return scgl_ty_know(SCGL_TY_A[t2 as usize], SCGL_TY_B[t2 as usize], f)
+    }
+    if k1 == 2 && k2 == 0 {
+        var f = scgl_frm_new_none()
+        if scgl_frm_is_known_empty(SCGL_TY_C[t1 as usize]) { f = scgl_frm_new_empty() }
+        return scgl_ty_know(SCGL_TY_A[t1 as usize], SCGL_TY_B[t1 as usize], f)
+    }
+    if k1 == 2 && k2 == 2 {
+        let a1 = SCGL_TY_A[t1 as usize]
+        let kk1 = SCGL_TY_B[t1 as usize]
+        let f1 = SCGL_TY_C[t1 as usize]
+        let a2 = SCGL_TY_A[t2 as usize]
+        let kk2 = SCGL_TY_B[t2 as usize]
+        let f2 = SCGL_TY_C[t2 as usize]
+        if scgl_set_is_empty(a1) && scgl_set_is_empty(kk1) && scgl_set_is_empty(a2) && scgl_set_is_empty(kk2) {
+            return scgl_ty_exact_know()
+        }
+        let cp = scgl_path_push_copy(poff, plen, 0, 0)
+        let fr = scgl_src_new(3, node_big, 0, 0, cp, plen, psym)
+        let na = scgl_set_with_src(scgl_set_join(a1, a2), fr)
+        var nk: i64 = 0
+        if scgl_set_is_empty(kk1) && scgl_set_is_empty(kk2) {
+            nk = scgl_set_new_empty()
+        } else {
+            nk = scgl_set_with_src(scgl_set_join(kk1, kk2), fr)
+        }
+        var nf: i64 = 0
+        if scgl_frm_is_known_empty(f1) && scgl_frm_is_known_empty(f2) {
+            nf = scgl_frm_new_empty()
+        } else {
+            nf = scgl_frm_new_none()
+        }
+        if SCGL_ERR_KIND != 0 { return 0 }
+        return scgl_ty_know(na, nk, nf)
+    }
+    scgl_refuse(315)
+    return 0
+}
+
+fn scgl_check_require(t: i64) -> i64 with Mut, Panic {
+    let k = SCGL_TY_KIND[t as usize]
+    if k == 0 || k == 1 { return scgl_ty_num() }
+    if k == 4 {
+        if scgl_tparam_has_bound(SCGL_TY_A[t as usize], SCGL_PRECISE_STR) { return scgl_ty_num() }
+        scgl_refuse(314)
+        return 0
+    }
+    if k == 5 {
+        scgl_refuse(314)
+        return 0
+    }
+    if k == 2 {
+        if scgl_set_is_empty(SCGL_TY_B[t as usize]) { return scgl_ty_num() }
+        let f = SCGL_TY_C[t as usize]
+        if SCGL_FRM_KNOWN[f as usize] == 1 && !scgl_frm_is_live(f) {
+            if SCGL_ERR_KIND != 0 { return 0 }
+            return scgl_ty_num()
+        }
+        if SCGL_ERR_KIND != 0 { return 0 }
+        scgl_refuse(314)
+        return 0
+    }
+    scgl_refuse(315)
+    return 0
+}
+
+fn scgl_check_require_exact(t: i64) -> i64 with Mut, Panic {
+    let k = SCGL_TY_KIND[t as usize]
+    if k == 0 { return scgl_ty_num() }
+    if k == 1 {
+        scgl_refuse(352)
+        return 0
+    }
+    if k == 4 || k == 5 {
+        scgl_refuse(230)
+        return 0
+    }
+    if k == 2 {
+        if scgl_set_is_empty(SCGL_TY_A[t as usize]) && scgl_set_is_empty(SCGL_TY_B[t as usize]) {
+            return scgl_ty_num()
+        }
+        scgl_refuse(230)
+        return 0
+    }
+    scgl_refuse(315)
+    return 0
+}
+
+fn scgl_check_expr(eid: i64, poff: i64, plen: i64, psym: i64) -> i64 with Mut, Panic, Div {
+    if SCGL_ERR_KIND != 0 { return 0 }
+    let ek = SCGL_EXPR_KIND[eid as usize]
+    let ea = SCGL_EXPR_A[eid as usize]
+    let eb = SCGL_EXPR_B[eid as usize]
+    let ec = SCGL_EXPR_C[eid as usize]
+    let ed = SCGL_EXPR_D[eid as usize]
+    let ee = SCGL_EXPR_E[eid as usize]
+    let ef = SCGL_EXPR_F[eid as usize]
+    if ek == 0 { return scgl_ty_num() }
+    if ek == 1 { return scgl_env_lookup(ea) }
+    if ek == 2 {
+        if scgl_big_cmp(eb, ec) > 0 {
+            scgl_refuse(314)
+            return 0
+        }
+        var s: i64 = 0
+        if ed == 0 { s = scgl_src_new(0, ea, 0, 0, 0, 0, 0) }
+        if ed == 1 { s = scgl_src_new(1, ea, ee, ef, 0, 0, 0) }
+        if ed == 2 { s = scgl_src_new(2, ea, ee, 0, 0, 0, 0) }
+        let f = scgl_frm_new_singleton(s, scgl_big_from_small(1))
+        return scgl_ty_know(scgl_set_new_empty(), scgl_set_new_singleton(s), f)
+    }
+    if ek == 3 {
+        let s = scgl_src_new(0, ea, 0, 0, 0, 0, 0)
+        return scgl_ty_know(scgl_set_new_singleton(s), scgl_set_new_empty(), scgl_frm_new_empty())
+    }
+    if ek == 4 {
+        let it = scgl_check_expr(eb, poff, plen, psym)
+        if SCGL_ERR_KIND != 0 { return 0 }
+        scgl_env_push(ea, it)
+        let bt = scgl_check_expr(ec, poff, plen, psym)
+        if SCGL_ENV_LEN > 0 { SCGL_ENV_LEN = SCGL_ENV_LEN - 1 }
+        return bt
+    }
+    if ek == 5 {
+        let t1 = scgl_check_expr(eb, poff, plen, psym)
+        let t2 = scgl_check_expr(ec, poff, plen, psym)
+        if SCGL_ERR_KIND != 0 { return 0 }
+        if ea == 2 { return scgl_ty_pair(t1, t2) }
+        if ea == 0 { return scgl_add_types(t1, t2) }
+        var rhs = t2
+        if SCGL_TY_KIND[t2 as usize] == 2 {
+            let nf = scgl_frm_scale(scgl_big_from_small(-1), SCGL_TY_C[t2 as usize])
+            if SCGL_ERR_KIND != 0 { return 0 }
+            rhs = scgl_ty_know(SCGL_TY_A[t2 as usize], SCGL_TY_B[t2 as usize], nf)
+        } else {
+            if SCGL_TY_KIND[t2 as usize] != 0 {
+                scgl_refuse(315)
+                return 0
+            }
+        }
+        return scgl_add_types(t1, rhs)
+    }
+    if ek == 6 {
+        let t = scgl_check_expr(eb, poff, plen, psym)
+        if SCGL_ERR_KIND != 0 { return 0 }
+        if SCGL_TY_KIND[t as usize] == 0 { return t }
+        if SCGL_TY_KIND[t as usize] == 2 {
+            let nf = scgl_frm_scale(ea, SCGL_TY_C[t as usize])
+            if SCGL_ERR_KIND != 0 { return 0 }
+            return scgl_ty_know(SCGL_TY_A[t as usize], SCGL_TY_B[t as usize], nf)
+        }
+        scgl_refuse(315)
+        return 0
+    }
+    if ek == 7 {
+        let t1 = scgl_check_expr(eb, poff, plen, psym)
+        let t2 = scgl_check_expr(ec, poff, plen, psym)
+        if SCGL_ERR_KIND != 0 { return 0 }
+        return scgl_check_mul_types(ea, t1, t2, poff, plen, psym)
+    }
+    if ek == 8 {
+        let t = scgl_check_expr(eb, poff, plen, psym)
+        if SCGL_ERR_KIND != 0 { return 0 }
+        if ea == 0 {
+            if SCGL_TY_KIND[t as usize] != 3 {
+                scgl_refuse(315)
+                return 0
+            }
+            return SCGL_TY_A[t as usize]
+        }
+        if ea == 1 {
+            if SCGL_TY_KIND[t as usize] != 3 {
+                scgl_refuse(315)
+                return 0
+            }
+            return SCGL_TY_B[t as usize]
+        }
+        if ea == 2 { return scgl_check_require(t) }
+        if ea == 3 { return scgl_check_require_exact(t) }
+        return scgl_ty_top_know()
+    }
+    if ek == 9 {
+        let fid = scgl_find_fn(ea)
+        if fid < 0 {
+            scgl_refuse(315)
+            return 0
+        }
+        let tplen = SCGL_FN_TPLEN[fid as usize]
+        if ed != tplen {
+            scgl_refuse(315)
+            return 0
+        }
+        let tpoff = SCGL_FN_TPOFF[fid as usize]
+        var i: i64 = 0
+        while i < tplen {
+            let tid = tpoff + i
+            let boff = SCGL_TPARAM_BOFF[tid as usize]
+            let blen = SCGL_TPARAM_BLEN[tid as usize]
+            let targ = SCGL_TARGS_DATA[(ec + i) as usize]
+            var j: i64 = 0
+            while j < blen {
+                if !scgl_check_evidence(SCGL_TPBOUND_STR[(boff + j) as usize], targ) {
+                    scgl_refuse(315)
+                    return 0
+                }
+                j = j + 1
+            }
+            i = i + 1
+        }
+        let arg_ty = scgl_check_expr(ee, poff, plen, psym)
+        if SCGL_ERR_KIND != 0 { return 0 }
+        let exp_param = scgl_ty_subst_and_path(SCGL_FN_PARAM_TY[fid as usize], ec, 0, 0, 0, 0)
+        if SCGL_ERR_KIND != 0 { return 0 }
+        if !scgl_ty_eq(arg_ty, exp_param) {
+            scgl_refuse(315)
+            return 0
+        }
+        let cpoff = scgl_path_prepend_site(eb, poff, plen)
+        if SCGL_ERR_KIND != 0 { return 0 }
+        return scgl_ty_subst_and_path(SCGL_FN_RET_TY[fid as usize], ec, 1, cpoff, plen + 1, psym)
+    }
+    if ek == 10 {
+        let bid = scgl_find_bound(ea)
+        if bid < 0 {
+            scgl_refuse(315)
+            return 0
+        }
+        let mid = scgl_find_bound_method(bid, eb)
+        if mid < 0 {
+            scgl_refuse(315)
+            return 0
+        }
+        if ec == 1 {
+            if !scgl_has_exact_knowledge_impl(ea) {
+                scgl_refuse(315)
+                return 0
+            }
+            let arg_ty = scgl_check_expr(ee, poff, plen, psym)
+            if SCGL_ERR_KIND != 0 { return 0 }
+            if !scgl_match_knowledge_input(SCGL_METH_IN[mid as usize], arg_ty) {
+                scgl_refuse(315)
+                return 0
+            }
+            if SCGL_METH_TRACKED[mid as usize] == 1 {
+                return scgl_contract_result(SCGL_METH_CONTRACT[mid as usize], arg_ty)
+            }
+            return scgl_ty_seal(scgl_ty_subst_self(SCGL_METH_OUT[mid as usize], scgl_ty_top_know()))
+        }
+        if !scgl_check_evidence(ea, ed) {
+            scgl_refuse(315)
+            return 0
+        }
+        let arg_ty = scgl_check_expr(ee, poff, plen, psym)
+        if SCGL_ERR_KIND != 0 { return 0 }
+        let exp_in = scgl_ty_subst_self(SCGL_METH_IN[mid as usize], ed)
+        if !scgl_ty_eq(arg_ty, exp_in) {
+            scgl_refuse(315)
+            return 0
+        }
+        if SCGL_METH_TRACKED[mid as usize] == 1 {
+            return scgl_contract_result(SCGL_METH_CONTRACT[mid as usize], arg_ty)
+        }
+        return scgl_ty_seal(scgl_ty_subst_self(SCGL_METH_OUT[mid as usize], ed))
+    }
+    if ek == 11 {
+        let t = scgl_check_expr(ea, poff, plen, psym)
+        if SCGL_ERR_KIND != 0 { return 0 }
+        let tk = SCGL_TY_KIND[t as usize]
+        if tk != 0 && tk != 1 && tk != 2 {
+            scgl_refuse(315)
+            return 0
+        }
+        if eb == 0 || SCGL_STR_LEN[ec as usize] == 0 {
+            scgl_refuse(351)
+            return 0
+        }
+        return scgl_ty_discard(ec)
+    }
+    if ek == 12 {
+        let t = scgl_check_expr(ea, poff, plen, psym)
+        if SCGL_ERR_KIND != 0 { return 0 }
+        let tk = SCGL_TY_KIND[t as usize]
+        if tk != 0 && tk != 1 && tk != 2 {
+            scgl_refuse(315)
+            return 0
+        }
+        if eb == 1 {
+            if scgl_str_eq_lit(ec, "declared") { return t }
+            scgl_refuse(353)
+            return 0
+        }
+        if tk == 2 {
+            if scgl_set_is_known_nonempty(SCGL_TY_A[t as usize]) || scgl_set_is_known_nonempty(SCGL_TY_B[t as usize]) {
+                scgl_refuse(350)
+                return 0
+            }
+        }
+        return t
+    }
+    if ek == 13 {
+        let t1 = scgl_check_expr(ea, poff, plen, psym)
+        let t2 = scgl_check_expr(eb, poff, plen, psym)
+        if SCGL_ERR_KIND != 0 { return 0 }
+        if SCGL_TY_KIND[t1 as usize] != 2 || SCGL_TY_KIND[t2 as usize] != 2 {
+            scgl_refuse(230)
+            return 0
+        }
+        if !scgl_set_disjoint(SCGL_TY_A[t1 as usize], SCGL_TY_A[t2 as usize]) {
+            scgl_refuse(230)
+            return 0
+        }
+        return scgl_add_types(t1, t2)
+    }
+    if ek == 14 {
+        let t1 = scgl_check_expr(ea, poff, plen, psym)
+        let t2 = scgl_check_expr(eb, poff, plen, psym)
+        if SCGL_ERR_KIND != 0 { return 0 }
+        if SCGL_TY_KIND[t1 as usize] == 2 && SCGL_TY_KIND[t2 as usize] == 0 {
+            scgl_refuse(313)
+            return 0
+        }
+        scgl_refuse(315)
+        return 0
+    }
+    scgl_refuse(315)
+    return 0
+}
+
+fn scgl_check_item_bound(idx: i64) with Mut, Panic {
+    let nm = SCGL_ITEM_A[idx as usize]
+    let moff = SCGL_ITEM_B[idx as usize]
+    let mlen = SCGL_ITEM_C[idx as usize]
+    if scgl_str_eq(nm, SCGL_PRECISE_STR) || scgl_find_bound(nm) >= 0 || mlen == 0 {
+        scgl_refuse(315)
+        return
+    }
+    var i: i64 = 0
+    while i < mlen {
+        var j = i + 1
+        while j < mlen {
+            if scgl_str_eq(SCGL_METH_NAME[(moff + i) as usize], SCGL_METH_NAME[(moff + j) as usize]) {
+                scgl_refuse(315)
+                return
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    if SCGL_BOUND_USED >= 256 {
+        scgl_fatal()
+        return
+    }
+    let bid = SCGL_BOUND_USED
+    SCGL_BOUND_NAME[bid as usize] = nm
+    SCGL_BOUND_MOFF[bid as usize] = moff
+    SCGL_BOUND_MLEN[bid as usize] = mlen
+    SCGL_BOUND_USED = bid + 1
+}
+
+fn scgl_check_item_impl(idx: i64) with Mut, Panic, Div {
+    let bname = SCGL_ITEM_A[idx as usize]
+    let head = SCGL_ITEM_B[idx as usize]
+    let imoff = SCGL_ITEM_C[idx as usize]
+    let imlen = SCGL_ITEM_D[idx as usize]
+    if scgl_str_eq(bname, SCGL_PRECISE_STR) {
+        scgl_refuse(315)
+        return
+    }
+    let bid = scgl_find_bound(bname)
+    if bid < 0 {
+        scgl_refuse(315)
+        return
+    }
+    if scgl_head_has_bad_k(head) {
+        scgl_refuse(315)
+        return
+    }
+    var p: i64 = 0
+    while p < SCGL_IMPL_USED {
+        if scgl_str_eq(SCGL_IMPL_BOUND[p as usize], bname) && scgl_head_eq(SCGL_IMPL_HEAD[p as usize], head) {
+            scgl_refuse(315)
+            return
+        }
+        p = p + 1
+    }
+    let mlen = SCGL_BOUND_MLEN[bid as usize]
+    if imlen != mlen {
+        scgl_refuse(315)
+        return
+    }
+    var i: i64 = 0
+    while i < imlen {
+        let mn = SCGL_IMETH_NAME[(imoff + i) as usize]
+        if scgl_find_bound_method(bid, mn) < 0 {
+            scgl_refuse(315)
+            return
+        }
+        var j = i + 1
+        while j < imlen {
+            if scgl_str_eq(mn, SCGL_IMETH_NAME[(imoff + j) as usize]) {
+                scgl_refuse(315)
+                return
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    let has_k = scgl_head_has_knowledge(head)
+    let rep_top = scgl_head_to_rep(head, 1)
+    var rep_nok: i64 = 0
+    if has_k { rep_nok = scgl_head_to_rep(head, 0) }
+    SCGL_ACTIVE_TPOFF = 0
+    SCGL_ACTIVE_TPLEN = 0
+    i = 0
+    while i < imlen {
+        let mid = scgl_find_bound_method(bid, SCGL_IMETH_NAME[(imoff + i) as usize])
+        let body = SCGL_IMETH_BODY[(imoff + i) as usize]
+        let in_top = scgl_ty_subst_self(SCGL_METH_IN[mid as usize], rep_top)
+        SCGL_ENV_LEN = 0
+        scgl_env_push(SCGL_X_STR, in_top)
+        let res_top = scgl_check_expr(body, 0, 0, 1)
+        if SCGL_ERR_KIND != 0 { return }
+        if SCGL_METH_TRACKED[mid as usize] == 1 {
+            if SCGL_TY_KIND[res_top as usize] != 2 {
+                scgl_refuse(315)
+                return
+            }
+            let ct = SCGL_METH_CONTRACT[mid as usize]
+            if ct == 1 && !scgl_set_is_empty(SCGL_TY_B[res_top as usize]) {
+                scgl_refuse(315)
+                return
+            }
+            if ct == 2 && (!scgl_set_is_empty(SCGL_TY_A[res_top as usize]) || !scgl_set_is_empty(SCGL_TY_B[res_top as usize])) {
+                scgl_refuse(315)
+                return
+            }
+            if ct == 3 {
+                if !has_k {
+                    if scgl_preserves_nok_ok(in_top) && !scgl_set_is_empty(SCGL_TY_B[res_top as usize]) {
+                        scgl_refuse(315)
+                        return
+                    }
+                } else {
+                    let in_nok = scgl_ty_subst_self(SCGL_METH_IN[mid as usize], rep_nok)
+                    SCGL_ENV_LEN = 0
+                    scgl_env_push(SCGL_X_STR, in_nok)
+                    let res_nok = scgl_check_expr(body, 0, 0, 1)
+                    if SCGL_ERR_KIND == 2 { return }
+                    if SCGL_ERR_KIND == 1 {
+                        SCGL_ERR_CODE = 315
+                        return
+                    }
+                    if SCGL_TY_KIND[res_nok as usize] != 2 {
+                        scgl_refuse(315)
+                        return
+                    }
+                    if scgl_preserves_nok_ok(in_nok) && !scgl_set_is_empty(SCGL_TY_B[res_nok as usize]) {
+                        scgl_refuse(315)
+                        return
+                    }
+                }
+            }
+        } else {
+            if !has_k {
+                let exp_out = scgl_ty_subst_self(SCGL_METH_OUT[mid as usize], rep_top)
+                if !scgl_ty_eq(res_top, exp_out) {
+                    scgl_refuse(315)
+                    return
+                }
+            } else {
+                if !scgl_check_ordinary_refined(SCGL_METH_OUT[mid as usize], res_top, head) {
+                    scgl_refuse(315)
+                    return
+                }
+            }
+        }
+        i = i + 1
+    }
+    if SCGL_IMPL_USED >= 512 {
+        scgl_fatal()
+        return
+    }
+    SCGL_IMPL_BOUND[SCGL_IMPL_USED as usize] = bname
+    SCGL_IMPL_HEAD[SCGL_IMPL_USED as usize] = head
+    SCGL_IMPL_USED = SCGL_IMPL_USED + 1
+}
+
+fn scgl_check_item_fn(idx: i64) with Mut, Panic, Div {
+    let nm = SCGL_ITEM_A[idx as usize]
+    let tpoff = SCGL_ITEM_B[idx as usize]
+    let tplen = SCGL_ITEM_C[idx as usize]
+    let pname = SCGL_ITEM_D[idx as usize]
+    let pty = SCGL_ITEM_E[idx as usize]
+    let body = SCGL_ITEM_F[idx as usize]
+    if scgl_find_fn(nm) >= 0 {
+        scgl_refuse(315)
+        return
+    }
+    var i: i64 = 0
+    while i < tplen {
+        let tid = tpoff + i
+        let tpn = SCGL_TPARAM_NAME[tid as usize]
+        var k = i + 1
+        while k < tplen {
+            if scgl_str_eq(tpn, SCGL_TPARAM_NAME[(tpoff + k) as usize]) {
+                scgl_refuse(315)
+                return
+            }
+            k = k + 1
+        }
+        let boff = SCGL_TPARAM_BOFF[tid as usize]
+        let blen = SCGL_TPARAM_BLEN[tid as usize]
+        var j: i64 = 0
+        while j < blen {
+            if scgl_find_bound(SCGL_TPBOUND_STR[(boff + j) as usize]) < 0 {
+                scgl_refuse(315)
+                return
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    SCGL_ACTIVE_TPOFF = tpoff
+    SCGL_ACTIVE_TPLEN = tplen
+    SCGL_ENV_LEN = 0
+    scgl_env_push(pname, pty)
+    let ret = scgl_check_expr(body, 0, 0, 1)
+    if SCGL_ERR_KIND != 0 { return }
+    if SCGL_FN_USED >= 256 {
+        scgl_fatal()
+        return
+    }
+    let fid = SCGL_FN_USED
+    SCGL_FN_NAME[fid as usize] = nm
+    SCGL_FN_TPOFF[fid as usize] = tpoff
+    SCGL_FN_TPLEN[fid as usize] = tplen
+    SCGL_FN_PARAM[fid as usize] = pname
+    SCGL_FN_PARAM_TY[fid as usize] = pty
+    SCGL_FN_RET_TY[fid as usize] = ret
+    SCGL_FN_USED = fid + 1
+}
+
+fn scgl_reset_all() with Mut {
+    SCGL_ERR_KIND = 0
+    SCGL_ERR_CODE = 0
+    SCGL_STR_BYTES_USED = 0
+    SCGL_STR_USED = 0
+    SCGL_BIG_LIMBS_USED = 0
+    SCGL_BIG_USED = 0
+    SCGL_PATH_USED = 0
+    SCGL_SRC_USED = 0
+    SCGL_SET_ELEMS_USED = 0
+    SCGL_SET_USED = 0
+    SCGL_FRM_USED_ELEMS = 0
+    SCGL_FRM_USED = 0
+    SCGL_TY_USED = 0
+    SCGL_TARGS_USED = 0
+    SCGL_HEAD_USED = 0
+    SCGL_EXPR_USED = 0
+    SCGL_KNIGHT_USED = 0
+    SCGL_BOUND_USED = 0
+    SCGL_METH_USED = 0
+    SCGL_IMPL_USED = 0
+    SCGL_IMETH_USED = 0
+    SCGL_TPARAM_USED = 0
+    SCGL_TPBOUND_USED = 0
+    SCGL_FN_USED = 0
+    SCGL_ITEM_USED = 0
+    SCGL_TOK_COUNT = 0
+    SCGL_TOK_POS = 0
+    SCGL_PARSE_TPOFF = 0
+    SCGL_PARSE_TPLEN = 0
+    SCGL_PARSE_ALLOW_SELF = 0
+    SCGL_ACTIVE_TPOFF = 0
+    SCGL_ACTIVE_TPLEN = 0
+    SCGL_ENV_LEN = 0
+    SCGL_PRECISE_STR = 0
+    SCGL_X_STR = 0
+}
+
+fn scgl_run_core(print_prefix_mode: i64) -> i64 with IO, Mut, Panic, Div {
+    scgl_reset_all()
+    scgl_tokenize_all()
+    if SCGL_ERR_KIND != 0 {
+        if print_prefix_mode == 1 { println("error: internal SCG tokenize error") }
+        return 2
+    }
+    let run_e = scgl_parse_file()
+    if SCGL_ERR_KIND != 0 {
+        if print_prefix_mode == 1 { println("error: internal SCG parse error") }
+        return 2
+    }
+    SCGL_PRECISE_STR = scgl_str_intern_lit("Precise")
+    SCGL_X_STR = scgl_str_intern_lit("x")
+    SCGL_BOUND_NAME[0] = SCGL_PRECISE_STR
+    SCGL_BOUND_MOFF[0] = 0
+    SCGL_BOUND_MLEN[0] = 0
+    SCGL_BOUND_USED = 1
+
+    scgl_check_knight_consistency()
+    if SCGL_ERR_KIND == 2 {
+        if print_prefix_mode == 1 { println("error: internal SCG wire overflow") }
+        return 2
+    }
+    if SCGL_ERR_KIND == 0 {
+        var i: i64 = 0
+        while i < SCGL_ITEM_USED {
+            let ik = SCGL_ITEM_KIND[i as usize]
+            if ik == 0 { scgl_check_item_bound(i) }
+            if ik == 1 { scgl_check_item_impl(i) }
+            if ik == 2 { scgl_check_item_fn(i) }
+            if SCGL_ERR_KIND != 0 { break }
+            i = i + 1
+        }
+    }
+    var res_ty: i64 = 0
+    if SCGL_ERR_KIND == 0 {
+        SCGL_ACTIVE_TPOFF = 0
+        SCGL_ACTIVE_TPLEN = 0
+        SCGL_ENV_LEN = 0
+        res_ty = scgl_check_expr(run_e, 0, 0, 0)
+    }
+    if SCGL_ERR_KIND == 2 {
+        if print_prefix_mode == 1 { println("error: internal SCG check overflow") }
+        return 2
+    }
+    if SCGL_ERR_KIND == 1 {
+        if print_prefix_mode == 1 {
+            print("error[E")
+            print_int(SCGL_ERR_CODE)
+            print("]: SCG Core Lint refused\n")
+            return 1
+        }
+        print("refused E")
+        print_int(SCGL_ERR_CODE)
+        print("\n")
+        return 0
+    }
+    if print_prefix_mode == 1 {
+        print("scg-check: typed ")
+    } else {
+        print("typed ")
+    }
+    scgl_ty_print(res_ty)
+    print("\n")
+    return 0
+}
+
+// Standalone wire-format linter matching tools/sc_lint/sc_lint.sio exit contract.
+pub fn scgl_lint_file(path: string) -> i64 with IO, Mut, Panic, Div {
+    let sz = file_size(path)
+    if sz <= 0 || sz > 1048576 { return 2 }
+    let raw = read_file(path)
+    let rlen = str_len(raw)
+    if rlen != sz { return 2 }
+    var i: i64 = 0
+    while i < sz {
+        SCGL_SRC_BUF[i as usize] = str_char_at(raw, i) as i8
+        i = i + 1
+    }
+    SCGL_SRC_LEN = sz
+    return scgl_run_core(0)
+}
+
+// In-memory verifier for the buffer emitted by check::scg_emit.
+pub fn scgl_check_in_memory() -> i64 with IO, Mut, Panic, Div {
+    let sz = scg_buf_len()
+    if sz <= 0 || sz > 1048576 {
+        println("error: internal SCG buffer empty or oversized")
+        return 2
+    }
+    var i: i64 = 0
+    while i < sz {
+        SCGL_SRC_BUF[i as usize] = scg_buf_byte_u8(i) as i8
+        i = i + 1
+    }
+    SCGL_SRC_LEN = sz
+    return scgl_run_core(1)
+}

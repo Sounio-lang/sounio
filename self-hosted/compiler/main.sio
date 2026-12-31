@@ -57,7 +57,8 @@ use module_frontend::{load_multimodule_ir, load_multimodule_ir_traced, load_mult
 use module_frontend::{preflight_multimodule_frontend, load_multimodule_epistemic_into, MultiModuleIrResult, MultiModuleFrontendResult, LoadMultimoduleIrTrace, empty_multimodule_ir_result, bridge_lower_single_module_box, ModuleFrontendLowerBoxResult, module_frontend_import_files_from_source, ImportPathList, module_frontend_preflight_shared_active}
 use module_frontend::{ModuleClosure, module_frontend_collect_ast_closure_into, module_frontend_file_maybe_has_use, module_frontend_preflight_check_single_shared, module_frontend_preflight_collect_shared_into, module_frontend_preflight_identity_shared, module_frontend_preflight_prepare_shared, module_frontend_preflight_set_paths, module_frontend_preflight_publish_shared, module_frontend_preflight_session_end}
 use check::check::{checker_emit_op2, checker_swap_native_libm, checker_persistent_target, checker_persistent_fpga, checker_take_persistent, checker_take_records}
-use check::scg_emit::{scg_emit_file, scg_begin, scg_collect_module, scg_emit_module_defs, scg_finish}
+use check::scg_emit::{scg_emit_file, scg_begin, scg_collect_module, scg_emit_module_defs, scg_finish, scg_finish_mem}
+use check::scg_lint::{scgl_lint_file, scgl_check_in_memory}
 use module_parse::{ImportList, load_module_file, extract_imports_from_ast, file_exists}
 use frontend_callsite_probe::{run_frontend_callsite_probe}
 use claim_executor::{claim_executor_verify}
@@ -2128,6 +2129,112 @@ fn compiler_emit_scg_closure(source_path: string, out_path: string) -> i64 with 
     scg_finish(source_path, out_path)
 }
 
+fn compiler_emit_scg_closure_mem(source_path: string) -> i64 with IO, Mut, Panic, Div, Alloc {
+    if !module_frontend_file_maybe_has_use(source_path) {
+        let emit_prog = load_module_file(source_path)
+        scg_begin()
+        scg_collect_module(emit_prog.items, true)
+        scg_emit_module_defs(emit_prog.items, true)
+        return scg_finish_mem(source_path)
+    }
+    var closure = ModuleClosure {
+        paths: [""; 256],
+        edge_callers: [""; 1024],
+        edge_dependencies: [""; 1024],
+        unresolved_callers: [""; 256],
+        unresolved_imports: [""; 256],
+        unresolved_paths: [""; 256],
+        node_count: 0,
+        edge_count: 0,
+        unresolved_count: 0,
+        saturated: false,
+        parse_failed: false,
+        parse_failed_path: "",
+    }
+    let complete = module_frontend_collect_ast_closure_into(source_path, &!closure)
+    if !complete || closure.parse_failed || closure.unresolved_count > 0 {
+        if closure.node_count == 0 && !closure.parse_failed && closure.unresolved_count == 0 {
+            let emit_prog = load_module_file(source_path)
+            scg_begin()
+            scg_collect_module(emit_prog.items, true)
+            scg_emit_module_defs(emit_prog.items, true)
+            return scg_finish_mem(source_path)
+        }
+        print("error: --emit-scg: incomplete module closure for ")
+        print(source_path)
+        print("\n")
+        return 1
+    }
+    if closure.node_count <= 0 {
+        let emit_prog = load_module_file(source_path)
+        scg_begin()
+        scg_collect_module(emit_prog.items, true)
+        scg_emit_module_defs(emit_prog.items, true)
+        return scg_finish_mem(source_path)
+    }
+    scg_begin()
+    var k: i64 = closure.node_count - 1
+    while k >= 0 {
+        let p = load_module_file(closure.paths[k as usize])
+        scg_collect_module(p.items, k == 0)
+        k = k - 1
+    }
+    k = closure.node_count - 1
+    while k >= 0 {
+        let p = load_module_file(closure.paths[k as usize])
+        scg_emit_module_defs(p.items, k == 0)
+        k = k - 1
+    }
+    scg_finish_mem(source_path)
+}
+
+fn compiler_exit_hard(code: i64) with IO, Mut, Panic, Div {
+    let host = native_resolve_target("native", "auto", false)
+    if host.arch_id == ARCH_X86_64() && host.os_id == OS_LINUX() {
+        syscall6(231, code, 0, 0, 0, 0, 0)
+    }
+    if code != 0 {
+        panic("command failed")
+    }
+}
+
+fn run_scg_lint_mode(args: ArgList, flag_index: i64) with IO, Mut, Panic, Div {
+    if flag_index + 1 >= args.len {
+        compiler_exit_hard(2)
+        return
+    }
+    let path = arg_list_get(args, flag_index + 1)
+    let rc = scgl_lint_file(path)
+    if rc != 0 {
+        compiler_exit_hard(rc)
+    }
+}
+
+fn run_check_scg_mode(args: ArgList, flag_index: i64) with IO, Mut, Panic, Div, Alloc {
+    if flag_index + 1 >= args.len {
+        print("usage: --check-scg <src.sio>\n")
+        compiler_exit_hard(2)
+        return
+    }
+    let src = arg_list_get(args, flag_index + 1)
+    if !file_exists(src) {
+        print("--check-scg: cannot read ")
+        print(src)
+        print("\n")
+        compiler_exit_hard(2)
+        return
+    }
+    let emit_rc = compiler_emit_scg_closure_mem(src)
+    if emit_rc != 0 {
+        compiler_exit_hard(1)
+        return
+    }
+    let lint_rc = scgl_check_in_memory()
+    if lint_rc != 0 {
+        compiler_exit_hard(lint_rc)
+    }
+}
+
 fn run_emit_scg_mode(args: ArgList, flag_index: i64) with IO, Mut, Panic, Div, Alloc {
     if flag_index + 2 >= args.len {
         print("usage: --emit-scg <src.sio> <out.scg>\n")
@@ -2178,6 +2285,16 @@ fn run_check_mode(args: ArgList, flag_index: i64) with IO, Mut, Panic, Div, Allo
         let emit_rc = compiler_emit_scg_closure(source_path, emit_scg_path)
         if emit_rc != 0 {
             panic("check failed: --emit-scg refused")
+        }
+    }
+    if compiler_mode_has_flag(args, "--scg") {
+        let mem_rc = compiler_emit_scg_closure_mem(source_path)
+        if mem_rc != 0 {
+            panic("check failed: --scg emit refused")
+        }
+        let scg_rc = scgl_check_in_memory()
+        if scg_rc != 0 {
+            compiler_exit_hard(scg_rc)
         }
     }
     if ok {
@@ -31342,6 +31459,14 @@ fn main() with IO, Mut, Panic, Div, Alloc {
         run_version_json_mode()
         return
     }
+    var pre_idx: i64 = 0
+    while pre_idx < args.len {
+        if arg_list_get(args, pre_idx) == "--scg-lint" {
+            run_scg_lint_mode(args, pre_idx)
+            return
+        }
+        pre_idx = pre_idx + 1
+    }
     println("Madaros v0.80.0 -- the Sounio self-hosted compiler")
     println("the bare highland that does not negotiate with ill-formed code -- Sfakia, Crete")
     println("Horizon 3: self-hosted primary compiler.")
@@ -31376,6 +31501,9 @@ fn main() with IO, Mut, Panic, Div, Alloc {
             return
         } else if mode == "--emit-scg" {
             run_emit_scg_mode(args, arg_idx)
+            return
+        } else if mode == "--check-scg" {
+            run_check_scg_mode(args, arg_idx)
             return
         } else if mode == "build" {
             run_native_v2_compile_mode(args, arg_idx)

@@ -333,4 +333,13 @@ The arithmetic rows operate on num and Knowledge only. D may be passed, paired, 
 - `SCCore.lcm_scale_require_eq`: for any nonzero `k : Int`, `typeOf fns (fuel + 2) Γ p (.require (.scale k e)) = typeOf fns (fuel + 1) Γ p (.require e)`.
 - `SCCore.w_decimal_lcm_cancel`: kernel witness for `0.1*q + 0.2*q - 0.3*q` cleared by `L = 10` (`[propext]`).
 
-`self-hosted/check/scg_emit.sio` supports multi-module `use` closure lowering (`scg_begin` / `scg_collect_module` / `scg_emit_module_defs` / `scg_finish` via `compiler_emit_scg_closure` in `self-hosted/compiler/main.sio`), distinguishing `Trait::m` from `module::fn`, plus `#3944` `drop(e[, reason])`, `trunc(e[, declared])`, and `requireExact(e)` across `26/26` 4-way cases in `scripts/ci/madaros_emit_scg_4way_gate.sh`.
+`self-hosted/check/scg_emit.sio` supports multi-module `use` closure lowering (`scg_begin` / `scg_collect_module` / `scg_emit_module_defs` / `scg_finish` / `scg_finish_mem` via `compiler_emit_scg_closure` in `self-hosted/compiler/main.sio`), distinguishing `Trait::m` from `module::fn`, plus `#3944` `drop(e[, reason])`, `trunc(e[, declared])`, and `requireExact(e)`. `self-hosted/check/scg_lint.sio` embeds the `# G1 SCG` Core Lint directly inside Madaros (`--scg-lint <file.scg>`, `--check-scg <src.sio>`, and `check <src.sio> --scg`), with zero `E309` module-level initializers, verified across **`30/30` 5-way cases** (Lean 4, OCaml, native Sounio, C++23, and embedded Madaros `--scg-lint` / `--check-scg`) in `scripts/ci/madaros_emit_scg_4way_gate.sh`.
+
+## `ADR-033` Obligation `(e)` Path-Renaming Invariance (`formal/SCCore.lean`)
+
+`formal/SCCore.lean` (`namespace Generic`) proves that `require` and `requireExact` precision verdicts are invariant under any path-renaming map `mapPath` preserving releasing vs non-releasing provenance (zero `sorry`, constructive axioms `[propext, Quot.sound]`):
+- `SCCore.Generic.normF_mapPath`
+- `SCCore.Generic.live_mapPath_eq`
+- `SCCore.Generic.adr033_e_require_tracked_eq`
+- `SCCore.Generic.adr033_e_requireExact_tracked_eq`
+- `SCCore.Generic.adr033_e_require_closing_preserved`

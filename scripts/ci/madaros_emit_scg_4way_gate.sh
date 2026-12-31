@@ -148,7 +148,30 @@ run_case() {
 
     require_nonempty_file "$scg" "[$label] Madaros wrote empty or missing SCG"
     verify_scg_all "$label" "$scg" "$want_scg"
-    echo "  PASS [$label]: Madaros($madaros_expect) -> SCG -> ${#ENGINES[@]}-way == '$want_scg'"
+    # In-compiler embedded G1 SCG Core Lint (`--scg-lint`) must match all 4 engines.
+    local inproc_got=""
+    inproc_got="$("$RAW_BIN" --scg-lint "$scg" 2>"$TMP/${label}.inproc.err")" || {
+        cat "$TMP/${label}.inproc.err" >&2 || true
+        gate_fail "[$label] in-compiler --scg-lint failed on $scg"
+    }
+    if [[ "$inproc_got" != "$want_scg" ]]; then
+        gate_fail "[$label] in-compiler --scg-lint got '$inproc_got' (want '$want_scg')"
+    fi
+    # In-process Madaros `--check-scg` (no intermediate file) on real .sio gates.
+    if [[ "$madaros_expect" == "ok" ]]; then
+        local cscg_log="$TMP/${label}.check_scg.log"
+        ( ulimit -S -s 524288 2>/dev/null || true; ulimit -v 67108864 2>/dev/null || true; exec timeout 120 "$RAW_BIN" --check-scg "$src" ) >"$cscg_log" 2>&1 || {
+            cat "$cscg_log" >&2
+            gate_fail "[$label] in-compiler --check-scg failed on positive fixture $src"
+        }
+        grep -qF "scg-check: $want_scg" "$cscg_log" || { cat "$cscg_log" >&2; gate_fail "[$label] --check-scg missing 'scg-check: $want_scg'"; }
+    elif [[ "$madaros_expect" != "emit_only" ]]; then
+        local cscg_log="$TMP/${label}.check_scg.log" cscg_rc=0 want_code="${want_scg#refused }"
+        sounio_capture_rc cscg_rc "$cscg_log" env bash -c 'ulimit -S -s 524288 2>/dev/null || true; ulimit -v 67108864 2>/dev/null || true; exec timeout 120 "$1" --check-scg "$2"' _ "$RAW_BIN" "$src"
+        sounio_expect_refusal "$cscg_rc" "$cscg_log" "${label}_check_scg" || gate_fail "[$label] --check-scg unexpected outcome on $src"
+        grep -qF "error[${want_code}]: SCG Core Lint refused" "$cscg_log" || { cat "$cscg_log" >&2; gate_fail "[$label] --check-scg missing 'error[${want_code}]: SCG Core Lint refused'"; }
+    fi
+    echo "  PASS [$label]: Madaros($madaros_expect) -> SCG -> ${#ENGINES[@]}-way+inproc == '$want_scg'"
     cases=$((cases + 1))
 }
 
@@ -204,6 +227,14 @@ run_case "n12_multimodule_e314"       "tests/madaros_emit_scg/n12_multimodule_co
 run_case "wdbc_fna_diff_release"      "demos/wdbc_human_verdict/gates/fna_differential_release_gate.sio"   "typed num"    "ok"
 run_case "wdbc_fna_uncal_raw"         "demos/wdbc_human_verdict/gates/fna_uncalibrated_raw_gate.sio"       "refused E230" "E314"
 
-require_min_count "$cases" 26 "madaros_emit_scg cases"
+# Clinical PhysioNet EEGMMIDB Neuro-EEG Multi-Module Gates (Study 505/606)
+run_case "eeg_diff_ref"               "demos/eeg_octonion_verdict/gates/eeg_differential_referential_gate.sio"   "typed num"    "ok"
+run_case "eeg_floating_gnd"           "demos/eeg_octonion_verdict/gates/eeg_floating_ground_unreleased_gate.sio" "refused E230" "E314"
+
+# Clinical Billings Hospital Haberman Survival Multi-Module Gates (Study 707/808)
+run_case "haberman_receptor_cal"      "demos/haberman_survival_verdict/gates/axillary_receptor_calibrated_gate.sio" "typed num"    "ok"
+run_case "haberman_unmeasured_her2"   "demos/haberman_survival_verdict/gates/unmeasured_her2_era1958_gate.sio"      "refused E230" "E314"
+
+require_min_count "$cases" 30 "madaros_emit_scg cases"
 engines_csv="$(IFS=,; echo "${ENGINES[*]}")"
-echo "MADAROS_EMIT_SCG_4WAY_GATE_OK (${cases}/26 cases; engines=${engines_csv})"
+echo "MADAROS_EMIT_SCG_4WAY_GATE_OK (${cases}/30 cases; engines=${engines_csv}+inproc)"

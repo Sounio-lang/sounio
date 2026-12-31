@@ -859,4 +859,253 @@ theorem octMul_expand (i j : Fin 8) :
   revert i j
   decide
 
+-- ---------------------------------------------------------------------------
+-- §24. Division-algebra property, associator, and Artin 2D subalgebra
+-- ---------------------------------------------------------------------------
+
+/-- Octonions have no zero divisors (normed division algebra property). -/
+theorem oct_no_zero_divisors (x y : Oct)
+    (hx : octNormSq x ≠ 0) (hy : octNormSq y ≠ 0) :
+    octNormSq (octMul x y) ≠ 0 := by
+  rw [oct_norm_multiplicative]
+  exact Int.mul_ne_zero hx hy
+
+/-- Exact octonion associator `(a * b) * c - a * (b * c)`. -/
+def octAssoc (a b c : Oct) : Oct :=
+  octSub (octMul (octMul a b) c) (octMul a (octMul b c))
+
+/-- Exact squared Euclidean norm of the octonion associator. -/
+def octAssocSq (a b c : Oct) : Int :=
+  octNormSq (octAssoc a b c)
+
+/-- Embedding of the 2D complex subalgebra `span(e₀, e₁)` into `𝕆`. -/
+def octEmbed2D (u v : Int) : Oct :=
+  ⟨u, v, 0, 0, 0, 0, 0, 0⟩
+
+private def pOct2D (i0 i1 : Nat) : POct :=
+  ⟨.var i0, .var i1, .const 0, .const 0, .const 0, .const 0, .const 0, .const 0⟩
+
+/-- Artin 2D associativity: any three elements in `span(e₀, e₁)` associate identically. -/
+theorem artin_2d_associative (a0 a1 b0 b1 c0 c1 : Int) :
+    octMul (octMul (octEmbed2D a0 a1) (octEmbed2D b0 b1)) (octEmbed2D c0 c1) =
+    octMul (octEmbed2D a0 a1) (octMul (octEmbed2D b0 b1) (octEmbed2D c0 c1)) := by
+  let env : List Int := [a0, a1, b0, b1, c0, c1]
+  let pa := pOct2D 0 1
+  let pb := pOct2D 2 3
+  let pc := pOct2D 4 5
+  change (pOctMul (pOctMul pa pb) pc).eval env = (pOctMul pa (pOctMul pb pc)).eval env
+  exact oct_eq_of_eqPoly env _ _ (by decide)
+
+/-- Artin 2D negative control: squared associator norm vanishes identically on `span(e₀, e₁)`. -/
+theorem artin_2d_associator_zero (a0 a1 b0 b1 c0 c1 : Int) :
+    octAssocSq (octEmbed2D a0 a1) (octEmbed2D b0 b1) (octEmbed2D c0 c1) = 0 := by
+  unfold octAssocSq octAssoc
+  rw [artin_2d_associative]
+  simp only [octSub, octAdd, octNeg, octNormSq]
+  have hzero (z : Int) : z + -z = 0 := Int.add_right_neg z
+  simp [hzero]
+
+-- ---------------------------------------------------------------------------
+-- §25. 16D Cayley-Dickson Sedenions & Moreno zero-divisor norm collapse
+-- ---------------------------------------------------------------------------
+
+/-- A 16D sedenion built by Cayley-Dickson doubling over `𝕆`: `𝕊 = 𝕆 ⊕ 𝕆ℓ`. -/
+structure Sed where
+  hi : Oct
+  lo : Oct
+  deriving DecidableEq, Repr
+
+/-- Euclidean squared norm on 16D sedenions. -/
+def sedNormSq (s : Sed) : Int :=
+  octNormSq s.hi + octNormSq s.lo
+
+/-- Cayley-Dickson sedenion multiplication: `(a, b)(c, d) = (ac - conj(d)b, da + b·conj(c))`. -/
+def sedMul (x y : Sed) : Sed :=
+  ⟨octSub (octMul x.hi y.hi) (octMul (octConj y.lo) x.lo),
+   octAdd (octMul y.lo x.hi) (octMul x.lo (octConj y.hi))⟩
+
+/-- Zero sedenion. -/
+def sedZero : Sed :=
+  ⟨⟨0, 0, 0, 0, 0, 0, 0, 0⟩, ⟨0, 0, 0, 0, 0, 0, 0, 0⟩⟩
+
+/-- Moreno zero-divisor factor `u = e₃ + e₁₀`. -/
+def morenoU : Sed := ⟨e3, e2⟩
+
+/-- Moreno zero-divisor factor `v = e₆ - e₁₅`. -/
+def morenoV : Sed := ⟨e6, octNeg e7⟩
+
+/-- In 16D Cayley-Dickson sedenions, norm multiplicativity fails catastrophically:
+    `‖e₃ + e₁₀‖² = 2`, `‖e₆ - e₁₅‖² = 2`, yet `(e₃ + e₁₀)(e₆ - e₁₅) = 0`. -/
+theorem sedenion_moreno_zero_divisor :
+    sedNormSq morenoU = 2 ∧
+    sedNormSq morenoV = 2 ∧
+    sedMul morenoU morenoV = sedZero ∧
+    sedNormSq (sedMul morenoU morenoV) = 0 := by
+  decide
+
+-- ---------------------------------------------------------------------------
+-- §26. Overflow-free 64-bit bound for Layer-3 Sporos (`octonion_assoc_verify.spb`)
+-- ---------------------------------------------------------------------------
+
+/-- Componentwise bound `∀ k ∈ {0..7}, -B ≤ x_k ≤ B`. -/
+def OctBounded (B : Int) (x : Oct) : Prop :=
+  (-B ≤ x.e0 ∧ x.e0 ≤ B) ∧ (-B ≤ x.e1 ∧ x.e1 ≤ B) ∧
+  (-B ≤ x.e2 ∧ x.e2 ≤ B) ∧ (-B ≤ x.e3 ∧ x.e3 ≤ B) ∧
+  (-B ≤ x.e4 ∧ x.e4 ≤ B) ∧ (-B ≤ x.e5 ∧ x.e5 ≤ B) ∧
+  (-B ≤ x.e6 ∧ x.e6 ≤ B) ∧ (-B ≤ x.e7 ∧ x.e7 ≤ B)
+
+instance (B : Int) (x : Oct) : Decidable (OctBounded B x) := by
+  unfold OctBounded
+  infer_instance
+
+private theorem abs_mul_bound {a b M N : Int} (hM : 0 ≤ M) (hN : 0 ≤ N)
+    (ha : -M ≤ a ∧ a ≤ M) (hb : -N ≤ b ∧ b ≤ N) :
+    -(M * N) ≤ a * b ∧ a * b ≤ M * N := by
+  have hMN : 0 ≤ M * N := Int.mul_nonneg hM hN
+  cases Int.le_total 0 a with
+  | inl ha0 =>
+    cases Int.le_total 0 b with
+    | inl hb0 =>
+      have h1 : a * b ≤ M * b := Int.mul_le_mul_of_nonneg_right ha.2 hb0
+      have h2 : M * b ≤ M * N := Int.mul_le_mul_of_nonneg_left hb.2 hM
+      have h0 : 0 ≤ a * b := Int.mul_nonneg ha0 hb0
+      exact ⟨by omega, by omega⟩
+    | inr hb0 =>
+      have hnb : 0 ≤ -b := by omega
+      have h1 : a * (-b) ≤ M * (-b) := Int.mul_le_mul_of_nonneg_right ha.2 hnb
+      have h2 : M * (-b) ≤ M * N := Int.mul_le_mul_of_nonneg_left (by omega) hM
+      have h0 : 0 ≤ a * (-b) := Int.mul_nonneg ha0 hnb
+      have heq : a * (-b) = -(a * b) := Int.mul_neg a b
+      rw [heq] at h0 h1
+      exact ⟨by omega, by omega⟩
+  | inr ha0 =>
+    have hna : 0 ≤ -a := by omega
+    cases Int.le_total 0 b with
+    | inl hb0 =>
+      have h1 : (-a) * b ≤ M * b := Int.mul_le_mul_of_nonneg_right (by omega) hb0
+      have h2 : M * b ≤ M * N := Int.mul_le_mul_of_nonneg_left hb.2 hM
+      have h0 : 0 ≤ (-a) * b := Int.mul_nonneg hna hb0
+      have heq : (-a) * b = -(a * b) := Int.neg_mul a b
+      rw [heq] at h0 h1
+      exact ⟨by omega, by omega⟩
+    | inr hb0 =>
+      have hnb : 0 ≤ -b := by omega
+      have h1 : (-a) * (-b) ≤ M * (-b) := Int.mul_le_mul_of_nonneg_right (by omega) hnb
+      have h2 : M * (-b) ≤ M * N := Int.mul_le_mul_of_nonneg_left (by omega) hM
+      have h0 : 0 ≤ (-a) * (-b) := Int.mul_nonneg hna hnb
+      have heq : (-a) * (-b) = a * b := by rw [Int.neg_mul, Int.mul_neg, Int.neg_neg]
+      rw [heq] at h0 h1
+      exact ⟨by omega, by omega⟩
+
+private theorem sq_bound_of_abs {d B : Int} (hB : 0 ≤ B) (hd : -B ≤ d ∧ d ≤ B) :
+    0 ≤ d ^ 2 ∧ d ^ 2 ≤ B * B := by
+  have hsq : d ^ 2 = d * d := by rw [Int.pow_succ, Int.pow_succ, Int.pow_zero, Int.one_mul]
+  rw [hsq]
+  have hub := (abs_mul_bound hB hB hd hd).2
+  cases Int.le_total 0 d with
+  | inl h0 => exact ⟨Int.mul_nonneg h0 h0, hub⟩
+  | inr h0 =>
+    have hn : 0 ≤ -d := by omega
+    have hnn : 0 ≤ (-d) * (-d) := Int.mul_nonneg hn hn
+    have heq : (-d) * (-d) = d * d := by rw [Int.neg_mul, Int.mul_neg, Int.neg_neg]
+    rw [heq] at hnn
+    exact ⟨hnn, hub⟩
+
+theorem octMul_bounded {M N : Int} (hM : 0 ≤ M) (hN : 0 ≤ N)
+    {x y : Oct} (hx : OctBounded M x) (hy : OctBounded N y) :
+    OctBounded (8 * (M * N)) (octMul x y) := by
+  rcases hx with ⟨hx0, hx1, hx2, hx3, hx4, hx5, hx6, hx7⟩
+  rcases hy with ⟨hy0, hy1, hy2, hy3, hy4, hy5, hy6, hy7⟩
+  have p00 := abs_mul_bound hM hN hx0 hy0; have p01 := abs_mul_bound hM hN hx0 hy1
+  have p02 := abs_mul_bound hM hN hx0 hy2; have p03 := abs_mul_bound hM hN hx0 hy3
+  have p04 := abs_mul_bound hM hN hx0 hy4; have p05 := abs_mul_bound hM hN hx0 hy5
+  have p06 := abs_mul_bound hM hN hx0 hy6; have p07 := abs_mul_bound hM hN hx0 hy7
+  have p10 := abs_mul_bound hM hN hx1 hy0; have p11 := abs_mul_bound hM hN hx1 hy1
+  have p12 := abs_mul_bound hM hN hx1 hy2; have p13 := abs_mul_bound hM hN hx1 hy3
+  have p14 := abs_mul_bound hM hN hx1 hy4; have p15 := abs_mul_bound hM hN hx1 hy5
+  have p16 := abs_mul_bound hM hN hx1 hy6; have p17 := abs_mul_bound hM hN hx1 hy7
+  have p20 := abs_mul_bound hM hN hx2 hy0; have p21 := abs_mul_bound hM hN hx2 hy1
+  have p22 := abs_mul_bound hM hN hx2 hy2; have p23 := abs_mul_bound hM hN hx2 hy3
+  have p24 := abs_mul_bound hM hN hx2 hy4; have p25 := abs_mul_bound hM hN hx2 hy5
+  have p26 := abs_mul_bound hM hN hx2 hy6; have p27 := abs_mul_bound hM hN hx2 hy7
+  have p30 := abs_mul_bound hM hN hx3 hy0; have p31 := abs_mul_bound hM hN hx3 hy1
+  have p32 := abs_mul_bound hM hN hx3 hy2; have p33 := abs_mul_bound hM hN hx3 hy3
+  have p34 := abs_mul_bound hM hN hx3 hy4; have p35 := abs_mul_bound hM hN hx3 hy5
+  have p36 := abs_mul_bound hM hN hx3 hy6; have p37 := abs_mul_bound hM hN hx3 hy7
+  have p40 := abs_mul_bound hM hN hx4 hy0; have p41 := abs_mul_bound hM hN hx4 hy1
+  have p42 := abs_mul_bound hM hN hx4 hy2; have p43 := abs_mul_bound hM hN hx4 hy3
+  have p44 := abs_mul_bound hM hN hx4 hy4; have p45 := abs_mul_bound hM hN hx4 hy5
+  have p46 := abs_mul_bound hM hN hx4 hy6; have p47 := abs_mul_bound hM hN hx4 hy7
+  have p50 := abs_mul_bound hM hN hx5 hy0; have p51 := abs_mul_bound hM hN hx5 hy1
+  have p52 := abs_mul_bound hM hN hx5 hy2; have p53 := abs_mul_bound hM hN hx5 hy3
+  have p54 := abs_mul_bound hM hN hx5 hy4; have p55 := abs_mul_bound hM hN hx5 hy5
+  have p56 := abs_mul_bound hM hN hx5 hy6; have p57 := abs_mul_bound hM hN hx5 hy7
+  have p60 := abs_mul_bound hM hN hx6 hy0; have p61 := abs_mul_bound hM hN hx6 hy1
+  have p62 := abs_mul_bound hM hN hx6 hy2; have p63 := abs_mul_bound hM hN hx6 hy3
+  have p64 := abs_mul_bound hM hN hx6 hy4; have p65 := abs_mul_bound hM hN hx6 hy5
+  have p66 := abs_mul_bound hM hN hx6 hy6; have p67 := abs_mul_bound hM hN hx6 hy7
+  have p70 := abs_mul_bound hM hN hx7 hy0; have p71 := abs_mul_bound hM hN hx7 hy1
+  have p72 := abs_mul_bound hM hN hx7 hy2; have p73 := abs_mul_bound hM hN hx7 hy3
+  have p74 := abs_mul_bound hM hN hx7 hy4; have p75 := abs_mul_bound hM hN hx7 hy5
+  have p76 := abs_mul_bound hM hN hx7 hy6; have p77 := abs_mul_bound hM hN hx7 hy7
+  simp only [OctBounded, octMul, Oct.hi, Oct.lo, Oct.fromQuats, quatMul, quatAdd, quatSub, quatConj,
+             Int.neg_mul, Int.mul_neg,
+             Int.mul_comm y.e4, Int.mul_comm y.e5, Int.mul_comm y.e6, Int.mul_comm y.e7]
+  refine ⟨⟨?_, ?_⟩, ⟨?_, ?_⟩, ⟨?_, ?_⟩, ⟨?_, ?_⟩, ⟨?_, ?_⟩, ⟨?_, ?_⟩, ⟨?_, ?_⟩, ⟨?_, ?_⟩⟩
+  all_goals omega
+
+/-- Discharges `octonion_assoc_verify.spb`'s `|v_k| ≤ 120` guard for signed 64-bit arithmetic:
+    `0 ≤ ‖(ab)c - a(bc)‖² ≤ 8 * (2 * 8^2 * 120^3)^2 = 391,378,894,848,000,000 < 2^63 - 1`. -/
+theorem sporos_oct_assoc_no_i64_overflow {a b c : Oct}
+    (ha : OctBounded 120 a) (hb : OctBounded 120 b) (hc : OctBounded 120 c) :
+    0 ≤ octAssocSq a b c ∧
+    octAssocSq a b c ≤ 391378894848000000 ∧
+    octAssocSq a b c < 9223372036854775807 := by
+  have hab : OctBounded 115200 (octMul a b) := by
+    have h := octMul_bounded (by omega) (by omega) ha hb
+    simpa using h
+  have hl : OctBounded 110592000 (octMul (octMul a b) c) := by
+    have h := octMul_bounded (by omega) (by omega) hab hc
+    simpa using h
+  have hbc : OctBounded 115200 (octMul b c) := by
+    have h := octMul_bounded (by omega) (by omega) hb hc
+    simpa using h
+  have hr : OctBounded 110592000 (octMul a (octMul b c)) := by
+    have h := octMul_bounded (by omega) (by omega) ha hbc
+    simpa using h
+  rcases hl with ⟨hl0, hl1, hl2, hl3, hl4, hl5, hl6, hl7⟩
+  rcases hr with ⟨hr0, hr1, hr2, hr3, hr4, hr5, hr6, hr7⟩
+  have s0 := sq_bound_of_abs (d := (octMul (octMul a b) c).e0 - (octMul a (octMul b c)).e0) (B := 221184000) (by omega) ⟨by omega, by omega⟩
+  have s1 := sq_bound_of_abs (d := (octMul (octMul a b) c).e1 - (octMul a (octMul b c)).e1) (B := 221184000) (by omega) ⟨by omega, by omega⟩
+  have s2 := sq_bound_of_abs (d := (octMul (octMul a b) c).e2 - (octMul a (octMul b c)).e2) (B := 221184000) (by omega) ⟨by omega, by omega⟩
+  have s3 := sq_bound_of_abs (d := (octMul (octMul a b) c).e3 - (octMul a (octMul b c)).e3) (B := 221184000) (by omega) ⟨by omega, by omega⟩
+  have s4 := sq_bound_of_abs (d := (octMul (octMul a b) c).e4 - (octMul a (octMul b c)).e4) (B := 221184000) (by omega) ⟨by omega, by omega⟩
+  have s5 := sq_bound_of_abs (d := (octMul (octMul a b) c).e5 - (octMul a (octMul b c)).e5) (B := 221184000) (by omega) ⟨by omega, by omega⟩
+  have s6 := sq_bound_of_abs (d := (octMul (octMul a b) c).e6 - (octMul a (octMul b c)).e6) (B := 221184000) (by omega) ⟨by omega, by omega⟩
+  have s7 := sq_bound_of_abs (d := (octMul (octMul a b) c).e7 - (octMul a (octMul b c)).e7) (B := 221184000) (by omega) ⟨by omega, by omega⟩
+  simp only [octAssocSq, octAssoc, octNormSq, octSub, octAdd, octNeg, ← Int.sub_eq_add_neg]
+  exact ⟨by omega, by omega, by omega⟩
+
+-- ---------------------------------------------------------------------------
+-- §27. Real held-out human brainwave triad (`Study 606`, PhysioNet EEGMMIDB)
+-- ---------------------------------------------------------------------------
+
+/-- Real held-out eyes-closed peak alpha octonion sample `A` (`enc - 120` from `CERT_ALPHA`). -/
+def study606HumanA : Oct := ⟨45, 45, 65, 17, 111, -92, -120, -95⟩
+/-- Real held-out eyes-closed peak alpha octonion sample `B` (`enc - 120` from `CERT_ALPHA`). -/
+def study606HumanB : Oct := ⟨-79, -95, -63, -115, -60, 71, 41, 66⟩
+/-- Real held-out eyes-closed peak alpha octonion sample `C` (`enc - 120` from `CERT_ALPHA`). -/
+def study606HumanC : Oct := ⟨44, 57, 51, 14, 103, 117, 88, 101⟩
+
+/-- Lean 4 kernel witness verifying the real held-out human `Study 606` cortical alpha
+    triad is within the overflow-free `±120` box and has exact squared associator
+    `70,474,646,011,992 > 1,129,716,947,777` (62.4x above squared noise + LSB bound). -/
+theorem study606_human_alpha_triad_verified :
+    OctBounded 120 study606HumanA ∧
+    OctBounded 120 study606HumanB ∧
+    OctBounded 120 study606HumanC ∧
+    octAssocSq study606HumanA study606HumanB study606HumanC = 70474646011992 ∧
+    1129716947777 < octAssocSq study606HumanA study606HumanB study606HumanC := by
+  decide
+
 end Sounio.OctonionAlgebra

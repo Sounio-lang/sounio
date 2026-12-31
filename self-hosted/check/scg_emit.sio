@@ -42,13 +42,74 @@ use parser::ast::*
 var SCG_BUF: [i8; 65536] = [0; 65536]
 var SCG_LEN: i64 = 0
 var SCG_ERR: i64 = 0
-var SCG_ERR_MSG: string = ""
+var SCG_ERR_BUF: [i8; 256] = [0; 256]
+var SCG_ERR_LEN: i64 = 0
 
-fn scg_fail(msg: string) with Mut {
+fn scg_fail(msg: string) with Mut, Panic {
     if SCG_ERR == 0 {
         SCG_ERR = 1
-        SCG_ERR_MSG = msg
+        let n = str_len(msg)
+        var i: i64 = 0
+        while i < n && i < 255 {
+            SCG_ERR_BUF[i as usize] = str_char_at(msg, i) as i8
+            i = i + 1
+        }
+        SCG_ERR_LEN = i
     }
+}
+
+fn scg_print_err_msg() with IO, Mut, Panic {
+    var i: i64 = 0
+    while i < SCG_ERR_LEN {
+        print_char(SCG_ERR_BUF[i as usize] as i64)
+        i = i + 1
+    }
+}
+
+fn scg_slot_eq_name128(buf: &[i8; 49152], lens: &[i64; 128], idx: i64, nm: Name) -> bool with Mut, Panic {
+    let l = (*lens)[idx as usize]
+    if l != nm.len { return false }
+    let off = idx * 384
+    var i: i64 = 0
+    while i < l && i < 384 {
+        if (*buf)[(off + i) as usize] != nm.buf[i as usize] { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn scg_slot_set_name128(buf: &![i8; 49152], lens: &![i64; 128], idx: i64, nm: Name) with Mut, Panic {
+    let off = idx * 384
+    let l = if nm.len < 384 { nm.len } else { 384 }
+    var i: i64 = 0
+    while i < l {
+        (*buf)[(off + i) as usize] = nm.buf[i as usize]
+        i = i + 1
+    }
+    (*lens)[idx as usize] = l
+}
+
+fn scg_slot_eq_name64(buf: &[i8; 24576], lens: &[i64; 64], idx: i64, nm: Name) -> bool with Mut, Panic {
+    let l = (*lens)[idx as usize]
+    if l != nm.len { return false }
+    let off = idx * 384
+    var i: i64 = 0
+    while i < l && i < 384 {
+        if (*buf)[(off + i) as usize] != nm.buf[i as usize] { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn scg_slot_set_name64(buf: &![i8; 24576], lens: &![i64; 64], idx: i64, nm: Name) with Mut, Panic {
+    let off = idx * 384
+    let l = if nm.len < 384 { nm.len } else { 384 }
+    var i: i64 = 0
+    while i < l {
+        (*buf)[(off + i) as usize] = nm.buf[i as usize]
+        i = i + 1
+    }
+    (*lens)[idx as usize] = l
 }
 
 fn scg_emit_byte(b: i64) with Mut, Panic {
@@ -277,22 +338,26 @@ var SCG_MUL_SEQ: i64 = 1
 var SCG_GAUSS_SEQ: i64 = 1
 var SCG_IO_SEQ: i64 = 1
 
-var SCG_KN_NAMES: [Name; 128] = [empty_name(); 128]
+var SCG_KN_BUF: [i8; 49152] = [0; 49152]
+var SCG_KN_LEN: [i64; 128] = [0; 128]
 var SCG_KN_COUNT: i64 = 0
 
-var SCG_AU_NAMES: [Name; 128] = [empty_name(); 128]
+var SCG_AU_BUF: [i8; 49152] = [0; 49152]
+var SCG_AU_LEN: [i64; 128] = [0; 128]
 var SCG_AU_COUNT: i64 = 0
 
 // Function classification:
 //   0 = normal fn, 1 = require boundary, 2 = requireExact boundary,
 //   3 = extern/opaque, 4 = recursive/opaque
-var SCG_FN_NAMES: [Name; 128] = [empty_name(); 128]
+var SCG_FN_BUF: [i8; 49152] = [0; 49152]
+var SCG_FN_LEN: [i64; 128] = [0; 128]
 var SCG_FN_KIND: [i64; 128] = [0; 128]
-var SCG_FN_PTRS: [*mut FnDef; 128] = [0 as *mut FnDef; 128]
+var SCG_FN_PTRS: [i64; 128] = [0; 128]
 var SCG_FN_COUNT: i64 = 0
 
 // Trait names (non-Precise)
-var SCG_TR_NAMES: [Name; 64] = [empty_name(); 64]
+var SCG_TR_BUF: [i8; 24576] = [0; 24576]
+var SCG_TR_LEN: [i64; 64] = [0; 64]
 var SCG_TR_COUNT: i64 = 0
 
 // Type-argument inference globals (tracks A/K sets of current `let` bindings)
@@ -304,7 +369,8 @@ var SCG_INF_K_N: i64 = 0
 var SCG_INF_KIND: i64 = 0 // 0=num, 1=tracked
 
 // Local epistemic summary table (for implicit generic type-arg inference)
-var SCG_ENV_NAME: [Name; 64] = [empty_name(); 64]
+var SCG_ENV_BUF: [i8; 24576] = [0; 24576]
+var SCG_ENV_NLEN: [i64; 64] = [0; 64]
 var SCG_ENV_KIND: [i64; 64] = [0; 64]     // 0=num, 1=tracked, 2=other
 var SCG_ENV_A_OFF: [i64; 64] = [0; 64]
 var SCG_ENV_A_LEN: [i64; 64] = [0; 64]
@@ -316,20 +382,39 @@ var SCG_SRC_POOL: [i64; 2048] = [0; 2048]
 var SCG_SRC_POOL_LEN: i64 = 0
 
 // Method parameter rename (inside impl body, rename param -> `x`)
-var SCG_RENAME_FROM: Name = empty_name()
+var SCG_RENAME_BUF: [i8; 384] = [0; 384]
+var SCG_RENAME_LEN: i64 = 0
 var SCG_RENAME_ACTIVE: i64 = 0
 
-var SCG_CUR_MAIN: *mut FnDef = 0 as *mut FnDef
+var SCG_CUR_MAIN: i64 = 0
 
 // Source name counters for inference (mirrors emit order)
 var SCG_INF_GAUSS_SEQ: i64 = 1
-var SCG_INF_KN_NAMES: [Name; 128] = [empty_name(); 128]
-var SCG_INF_KN_COUNT: i64 = 0
+
+fn scg_rename_set(nm: Name) with Mut, Panic {
+    let l = if nm.len < 384 { nm.len } else { 384 }
+    var i: i64 = 0
+    while i < l {
+        SCG_RENAME_BUF[i as usize] = nm.buf[i as usize]
+        i = i + 1
+    }
+    SCG_RENAME_LEN = l
+}
+
+fn scg_rename_eq(nm: Name) -> bool with Mut, Panic {
+    if nm.len != SCG_RENAME_LEN { return false }
+    var i: i64 = 0
+    while i < SCG_RENAME_LEN {
+        if SCG_RENAME_BUF[i as usize] != nm.buf[i as usize] { return false }
+        i = i + 1
+    }
+    true
+}
 
 fn scg_reset_state() with Mut, Panic {
     SCG_LEN = 0
     SCG_ERR = 0
-    SCG_ERR_MSG = ""
+    SCG_ERR_LEN = 0
     SCG_SITE_SEQ = 1
     SCG_MUL_SEQ = 1
     SCG_GAUSS_SEQ = 1
@@ -340,16 +425,16 @@ fn scg_reset_state() with Mut, Panic {
     SCG_TR_COUNT = 0
     SCG_ENV_COUNT = 0
     SCG_SRC_POOL_LEN = 0
+    SCG_RENAME_LEN = 0
     SCG_RENAME_ACTIVE = 0
-    SCG_CUR_MAIN = 0 as *mut FnDef
+    SCG_CUR_MAIN = 0
     SCG_INF_GAUSS_SEQ = 1
-    SCG_INF_KN_COUNT = 0
 }
 
 fn scg_intern_knight(nm: Name) -> i64 with Mut, Panic, Div {
     var i: i64 = 0
     while i < SCG_KN_COUNT {
-        if name_eq(SCG_KN_NAMES[i as usize], nm) { return i + 1 }
+        if scg_slot_eq_name128(&SCG_KN_BUF, &SCG_KN_LEN, i, nm) { return i + 1 }
         i = i + 1
     }
     if SCG_KN_COUNT >= 128 {
@@ -357,7 +442,7 @@ fn scg_intern_knight(nm: Name) -> i64 with Mut, Panic, Div {
         return 0
     }
     let id = SCG_KN_COUNT
-    SCG_KN_NAMES[id as usize] = nm
+    scg_slot_set_name128(&!SCG_KN_BUF, &!SCG_KN_LEN, id, nm)
     SCG_KN_COUNT = id + 1
     id + 1
 }
@@ -365,7 +450,7 @@ fn scg_intern_knight(nm: Name) -> i64 with Mut, Panic, Div {
 fn scg_intern_author(nm: Name) -> i64 with Mut, Panic, Div {
     var i: i64 = 0
     while i < SCG_AU_COUNT {
-        if name_eq(SCG_AU_NAMES[i as usize], nm) { return i + 1 }
+        if scg_slot_eq_name128(&SCG_AU_BUF, &SCG_AU_LEN, i, nm) { return i + 1 }
         i = i + 1
     }
     if SCG_AU_COUNT >= 128 {
@@ -373,7 +458,7 @@ fn scg_intern_author(nm: Name) -> i64 with Mut, Panic, Div {
         return 0
     }
     let id = SCG_AU_COUNT
-    SCG_AU_NAMES[id as usize] = nm
+    scg_slot_set_name128(&!SCG_AU_BUF, &!SCG_AU_LEN, id, nm)
     SCG_AU_COUNT = id + 1
     id + 1
 }
@@ -381,7 +466,7 @@ fn scg_intern_author(nm: Name) -> i64 with Mut, Panic, Div {
 fn scg_fn_lookup(nm: Name) -> i64 with Mut, Panic, Div {
     var i: i64 = 0
     while i < SCG_FN_COUNT {
-        if name_eq(SCG_FN_NAMES[i as usize], nm) { return i }
+        if scg_slot_eq_name128(&SCG_FN_BUF, &SCG_FN_LEN, i, nm) { return i }
         i = i + 1
     }
     0 - 1
@@ -608,7 +693,7 @@ fn scg_classify_fn_boundary(fd: *mut FnDef) -> i64 with Mut, Panic, Div {
 fn scg_is_known_trait(nm: Name) -> bool with Mut, Panic, Div {
     var i: i64 = 0
     while i < SCG_TR_COUNT {
-        if name_eq(SCG_TR_NAMES[i as usize], nm) { return true }
+        if scg_slot_eq_name64(&SCG_TR_BUF, &SCG_TR_LEN, i, nm) { return true }
         i = i + 1
     }
     false
@@ -626,22 +711,22 @@ fn scg_collect_items_mode(items: Option<Box<ItemList> >, is_root: bool) with Mut
                         let is_entry = name_eq_lit((*fd).name, "main") || name_eq_lit((*fd).name, "sc_entry")
                         if is_entry {
                             if is_root {
-                                SCG_CUR_MAIN = fd
+                                SCG_CUR_MAIN = fd as i64
                             }
                         } else if scg_fn_lookup((*fd).name) >= 0 {
                             scg_fail("duplicate function name across SCG module closure")
                         } else if SCG_FN_COUNT < 128 {
                             let idx = SCG_FN_COUNT
-                            SCG_FN_NAMES[idx as usize] = (*fd).name
+                            scg_slot_set_name128(&!SCG_FN_BUF, &!SCG_FN_LEN, idx, (*fd).name)
                             SCG_FN_KIND[idx as usize] = scg_classify_fn_boundary(fd)
-                            SCG_FN_PTRS[idx as usize] = fd
+                            SCG_FN_PTRS[idx as usize] = fd as i64
                             SCG_FN_COUNT = idx + 1
                         }
                     }
                 } else if (*it).kind == ItemKind::ItemTrait {
                     let td = item_trait_def_ptr(it)
                     if td != (0 as *mut TraitItemDef) && !name_eq_lit((*td).name, "Precise") && !scg_is_known_trait((*td).name) && SCG_TR_COUNT < 64 {
-                        SCG_TR_NAMES[SCG_TR_COUNT as usize] = (*td).name
+                        scg_slot_set_name64(&!SCG_TR_BUF, &!SCG_TR_LEN, SCG_TR_COUNT, (*td).name)
                         SCG_TR_COUNT = SCG_TR_COUNT + 1
                     }
                 }
@@ -866,7 +951,7 @@ fn scg_knight_identity_emit(args: Option<Box<ExprList> >) with Mut, Panic, Div {
 fn scg_emit_env_lookup(nm: Name) -> i64 with Mut, Panic, Div {
     var i = SCG_ENV_COUNT - 1
     while i >= 0 {
-        if name_eq(SCG_ENV_NAME[i as usize], nm) { return i }
+        if scg_slot_eq_name64(&SCG_ENV_BUF, &SCG_ENV_NLEN, i, nm) { return i }
         i = i - 1
     }
     0 - 1
@@ -910,7 +995,7 @@ fn scg_inf_reset() with Mut {
 fn scg_inf_env_save(nm: Name) with Mut, Panic {
     if SCG_ENV_COUNT >= 64 || SCG_SRC_POOL_LEN + SCG_INF_A_N + SCG_INF_K_N > 2048 { return }
     let idx = SCG_ENV_COUNT
-    SCG_ENV_NAME[idx as usize] = nm
+    scg_slot_set_name64(&!SCG_ENV_BUF, &!SCG_ENV_NLEN, idx, nm)
     SCG_ENV_KIND[idx as usize] = if SCG_INF_OK == 0 { 2 } else { SCG_INF_KIND }
     SCG_ENV_A_OFF[idx as usize] = SCG_SRC_POOL_LEN
     SCG_ENV_A_LEN[idx as usize] = SCG_INF_A_N
@@ -934,7 +1019,7 @@ fn scg_inf_env_save(nm: Name) with Mut, Panic {
 fn scg_inf_lookup_knight(nm: Name) -> i64 with Mut, Panic, Div {
     var i: i64 = 0
     while i < SCG_KN_COUNT {
-        if name_eq(SCG_KN_NAMES[i as usize], nm) { return i + 1 }
+        if scg_slot_eq_name128(&SCG_KN_BUF, &SCG_KN_LEN, i, nm) { return i + 1 }
         i = i + 1
     }
     0 - 1
@@ -1488,7 +1573,7 @@ fn scg_emit_expr(e: *mut Expr) with Mut, Panic, Div {
         return
     }
     if k == ExprKind::ExprIdent {
-        if SCG_RENAME_ACTIVE != 0 && name_eq((*e).name, SCG_RENAME_FROM) {
+        if SCG_RENAME_ACTIVE != 0 && scg_rename_eq((*e).name) {
             scg_emit_byte(120) // 'x'
         } else {
             scg_emit_name((*e).name)
@@ -1705,7 +1790,7 @@ fn scg_emit_impl_item(im: *mut ImplDef) with Mut, Panic, Div {
                     SCG_RENAME_ACTIVE = 0
                     match (*fd).params {
                         Some(pl) => {
-                            SCG_RENAME_FROM = (*pl).head.name
+                            scg_rename_set((*pl).head.name)
                             SCG_RENAME_ACTIVE = 1
                         }
                         None => {}
@@ -1822,32 +1907,47 @@ pub fn scg_emit_module_defs(items: Option<Box<ItemList> >, is_root: bool) with M
     }
 }
 
-pub fn scg_finish(source_path: string, out_path: string) -> i64 with IO, Mut, Panic, Div {
+pub fn scg_buf_len() -> i64 { SCG_LEN }
+
+pub fn scg_buf_byte_u8(idx: i64) -> i64 with Panic {
+    if idx < 0 || idx >= SCG_LEN { return 0 }
+    let b = SCG_BUF[idx as usize] as i64
+    if b < 0 { b + 256 } else { b }
+}
+
+pub fn scg_finish_mem(source_path: string) -> i64 with IO, Mut, Panic, Div {
     if SCG_ERR != 0 {
         print("error: --emit-scg: ")
-        print(SCG_ERR_MSG)
+        scg_print_err_msg()
         print(" (")
         print(source_path)
         print(")\n")
         return 1
     }
-    if SCG_CUR_MAIN == (0 as *mut FnDef) {
+    if SCG_CUR_MAIN == 0 {
         print("error: --emit-scg: ")
         print(source_path)
         print(" has no main() or sc_entry() function\n")
         return 1
     }
+    let main_fd = SCG_CUR_MAIN as *mut FnDef
     scg_emit_str("run ")
-    scg_emit_stmt_list((*SCG_CUR_MAIN).body.stmts)
+    scg_emit_stmt_list((*main_fd).body.stmts)
     scg_emit_byte(10)
     if SCG_ERR != 0 {
         print("error: --emit-scg: ")
-        print(SCG_ERR_MSG)
+        scg_print_err_msg()
         print(" (")
         print(source_path)
         print(")\n")
         return 1
     }
+    0
+}
+
+pub fn scg_finish(source_path: string, out_path: string) -> i64 with IO, Mut, Panic, Div {
+    let rc = scg_finish_mem(source_path)
+    if rc != 0 { return rc }
     let wr = write_file(out_path, SCG_BUF, SCG_LEN)
     if wr < 0 {
         print("error: --emit-scg: failed to write ")

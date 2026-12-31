@@ -1,0 +1,692 @@
+// demos/eeg_octonion_verdict/eeg_octonion_verdict.sio
+//
+// Pre-registered raw 64-channel human brainwave (.edf) non-associative
+// Cayley-Dickson octonion verdict (PhysioNet EEGMMIDB, Schalk et al. 2004).
+//   Pre-registration: demos/eeg_octonion_verdict/PREREGISTRATION_2026-12-31.md
+//   Frozen SHA-256:   eb249da1072f2569b8ab59ce3cc9174ee7724922ccd94d1c5cdf9345b35d287e
+//
+// Integrates:
+//   - Pure native Sounio binary .edf parser (120 raw files, 30 humans, 64 ch)
+//   - Locked subject split: Study 505 (S001..S015) -> Study 606 (S016..S030)
+//   - Non-associative Cayley-Dickson octonion multiplication (stdlib/algebra/octonion.sio)
+//   - 106-bit double-double accumulation (stdlib/math/dd64.sio) vs f64 control
+//   - Artin 2D subalgebra zero-associator negative control
+//   - Separated 4-channel SoundEnclosure (val, err, u, K)
+//   - #4091/#4092/#4093 V4 atomic study records (study505_disc.evd, study606_alpha.evd)
+//   - Overflow-free (|v_k| <= 120 uV) 26-int Layer-3 Sporos .cert packets for real
+//     held-out Study 606 alpha triad and Artin 2D collinear triad.
+
+use algebra::octonion::{oct_mul, oct_norm_sq}
+use math::dd64::{Dd64, dd_zero, dd_from_f64, dd_add, dd_mul, dd_to_f64}
+use epistemic::sound_enclosure::*
+
+const N_SUBJ: i64 = 30
+const N_DISC_SUBJ: i64 = 15
+const N_RUNS: i64 = 4
+const MAX_SAMPLES: i64 = 24000
+const OCT_OFF: i64 = 120
+const SIGMA_ELEC: f64 = 1.0
+
+fn abs_f64(x: f64) -> f64 {
+    if x < 0.0 { return 0.0 - x }
+    return x
+}
+
+fn floor_f64_i64(x: f64) -> i64 with Mut, Panic {
+    var n = x as i64
+    if (n as f64) > x { n = n - 1 }
+    return n
+}
+
+fn ceil_f64_i64(x: f64) -> i64 with Mut, Panic {
+    var n = x as i64
+    if (n as f64) < x { n = n + 1 }
+    return n
+}
+
+fn round_f64_i64(x: f64) -> i64 with Mut, Panic {
+    if x >= 0.0 { return floor_f64_i64(x + 0.5) }
+    return 0 - floor_f64_i64((0.0 - x) + 0.5)
+}
+
+fn raw_u8(s: string, idx: i64) -> i64 with Panic {
+    let b = str_char_at(s, idx)
+    if b < 0 { return b + 256 }
+    return b
+}
+
+fn read_i16_le(s: string, off: i64) -> i64 with Panic {
+    let lo = raw_u8(s, off)
+    let hi = raw_u8(s, off + 1)
+    let u = lo + hi * 256
+    if u >= 32768 { return u - 65536 }
+    return u
+}
+
+fn parse_ascii_int(s: string, start: i64, len: i64) -> i64 with Mut, Panic {
+    var p = start
+    let end = start + len
+    while p < end && raw_u8(s, p) == 32 { p = p + 1 }
+    var neg = false
+    if p < end && raw_u8(s, p) == 45 { neg = true; p = p + 1 }
+    var v: i64 = 0
+    while p < end {
+        let c = raw_u8(s, p)
+        if c >= 48 && c <= 57 { v = v * 10 + (c - 48) }
+        else { break }
+        p = p + 1
+    }
+    if neg { return 0 - v }
+    return v
+}
+
+fn parse_ascii_f64(s: string, start: i64, len: i64) -> f64 with Mut, Panic {
+    var p = start
+    let end = start + len
+    while p < end && raw_u8(s, p) == 32 { p = p + 1 }
+    var neg = false
+    if p < end && raw_u8(s, p) == 45 { neg = true; p = p + 1 }
+    else if p < end && raw_u8(s, p) == 43 { p = p + 1 }
+    var whole: f64 = 0.0
+    var frac: f64 = 0.0
+    var scale: f64 = 1.0
+    var dot = false
+    while p < end {
+        let c = raw_u8(s, p)
+        if c == 46 { dot = true }
+        else if c >= 48 && c <= 57 {
+            let d = (c - 48) as f64
+            if !dot { whole = whole * 10.0 + d }
+            else { scale = scale * 10.0; frac = frac + d / scale }
+        } else { break }
+        p = p + 1
+    }
+    let val = whole + frac
+    if neg { return 0.0 - val }
+    return val
+}
+
+fn to_lower_ascii(c: i64) -> i64 {
+    if c >= 65 && c <= 90 { return c + 32 }
+    return c
+}
+
+// Match trimmed lowercase EDF channel label (ignoring trailing '.' and spaces)
+// against canonical 8 cortical channels:
+//   0:cz 1:c3 2:c4 3:fc3 4:fc4 5:o1 6:o2 7:oz
+fn match_canonical_channel(s: string, start: i64, len: i64) -> i64 with Mut, Panic {
+    var e = start + len
+    while e > start && (raw_u8(s, e - 1) == 32 || raw_u8(s, e - 1) == 46) { e = e - 1 }
+    var p = start
+    while p < e && raw_u8(s, p) == 32 { p = p + 1 }
+    let n = e - p
+    if n == 2 {
+        let c0 = to_lower_ascii(raw_u8(s, p))
+        let c1 = to_lower_ascii(raw_u8(s, p + 1))
+        if c0 == 99 && c1 == 122 { return 0 }  // cz
+        if c0 == 99 && c1 == 51 { return 1 }   // c3
+        if c0 == 99 && c1 == 52 { return 2 }   // c4
+        if c0 == 111 && c1 == 49 { return 5 }  // o1
+        if c0 == 111 && c1 == 50 { return 6 }  // o2
+        if c0 == 111 && c1 == 122 { return 7 } // oz
+    } else if n == 3 {
+        let c0 = to_lower_ascii(raw_u8(s, p))
+        let c1 = to_lower_ascii(raw_u8(s, p + 1))
+        let c2 = to_lower_ascii(raw_u8(s, p + 2))
+        if c0 == 102 && c1 == 99 && c2 == 51 { return 3 } // fc3
+        if c0 == 102 && c1 == 99 && c2 == 52 { return 4 } // fc4
+    }
+    return 0 - 1
+}
+
+fn print_fixed10(x: f64) with IO, Mut, Div, Panic {
+    var ax = x
+    if ax < 0.0 { print("-"); ax = 0.0 - ax }
+    let scale_i: i64 = 10000000000
+    let scale_f: f64 = 10000000000.0
+    let ip = floor_f64_i64(ax)
+    let rem = ax - (ip as f64)
+    var fp = floor_f64_i64(rem * scale_f + 0.5)
+    var whole = ip
+    if fp >= scale_i { fp = fp - scale_i; whole = whole + 1 }
+    print_int(whole)
+    print(".")
+    var div: i64 = 1000000000
+    while div > 0 {
+        print_int((fp / div) % 10)
+        div = div / 10
+    }
+}
+
+fn buf_push_byte(buf: &![i8; 2048], pos: i64, b: i64) -> i64 with Mut, Panic {
+    (*buf)[pos as usize] = b as i8
+    return pos + 1
+}
+
+fn buf_push_i64(buf: &![i8; 2048], pos_in: i64, val: i64) -> i64 with Mut, Div, Panic {
+    var pos = pos_in
+    var v = val
+    if v == 0 { return buf_push_byte(buf, pos, 48) }
+    if v < 0 { pos = buf_push_byte(buf, pos, 45); v = 0 - v }
+    var digits: [i64; 24] = [0; 24]
+    var nd: i64 = 0
+    while v > 0 { digits[nd as usize] = v % 10; v = v / 10; nd = nd + 1 }
+    var i = nd - 1
+    while i >= 0 { pos = buf_push_byte(buf, pos, 48 + digits[i as usize]); i = i - 1 }
+    return pos
+}
+
+fn buf_print_line(buf: &[i8; 2048], len: i64) with IO, Mut, Panic {
+    var i: i64 = 0
+    while i < len { print_char((*buf)[i as usize] as i64); i = i + 1 }
+}
+
+fn oct_i64_mul(a: &[i64; 8], b: &[i64; 8], out: &![i64; 8]) with Mut, Panic {
+    (*out)[0] = (*a)[0]*(*b)[0] - (*a)[1]*(*b)[1] - (*a)[2]*(*b)[2] - (*a)[3]*(*b)[3] - (*a)[4]*(*b)[4] - (*a)[5]*(*b)[5] - (*a)[6]*(*b)[6] - (*a)[7]*(*b)[7]
+    (*out)[1] = (*a)[0]*(*b)[1] + (*a)[1]*(*b)[0] + (*a)[2]*(*b)[3] - (*a)[3]*(*b)[2] + (*a)[4]*(*b)[5] - (*a)[5]*(*b)[4] - (*a)[6]*(*b)[7] + (*a)[7]*(*b)[6]
+    (*out)[2] = (*a)[0]*(*b)[2] + (*a)[2]*(*b)[0] - (*a)[1]*(*b)[3] + (*a)[3]*(*b)[1] + (*a)[4]*(*b)[6] - (*a)[6]*(*b)[4] + (*a)[5]*(*b)[7] - (*a)[7]*(*b)[5]
+    (*out)[3] = (*a)[0]*(*b)[3] + (*a)[3]*(*b)[0] + (*a)[1]*(*b)[2] - (*a)[2]*(*b)[1] + (*a)[4]*(*b)[7] - (*a)[7]*(*b)[4] - (*a)[5]*(*b)[6] + (*a)[6]*(*b)[5]
+    (*out)[4] = (*a)[0]*(*b)[4] + (*a)[4]*(*b)[0] - (*a)[1]*(*b)[5] + (*a)[5]*(*b)[1] - (*a)[2]*(*b)[6] + (*a)[6]*(*b)[2] - (*a)[3]*(*b)[7] + (*a)[7]*(*b)[3]
+    (*out)[5] = (*a)[0]*(*b)[5] + (*a)[5]*(*b)[0] + (*a)[1]*(*b)[4] - (*a)[4]*(*b)[1] - (*a)[2]*(*b)[7] + (*a)[7]*(*b)[2] + (*a)[3]*(*b)[6] - (*a)[6]*(*b)[3]
+    (*out)[6] = (*a)[0]*(*b)[6] + (*a)[6]*(*b)[0] + (*a)[1]*(*b)[7] - (*a)[7]*(*b)[1] + (*a)[2]*(*b)[4] - (*a)[4]*(*b)[2] - (*a)[3]*(*b)[5] + (*a)[5]*(*b)[3]
+    (*out)[7] = (*a)[0]*(*b)[7] + (*a)[7]*(*b)[0] - (*a)[1]*(*b)[6] + (*a)[6]*(*b)[1] + (*a)[2]*(*b)[5] - (*a)[5]*(*b)[2] + (*a)[3]*(*b)[4] - (*a)[4]*(*b)[3]
+}
+
+fn oct_i64_assoc_sq(a: &[i64; 8], b: &[i64; 8], c: &[i64; 8]) -> i64 with Mut, Panic {
+    var ab: [i64; 8] = [0; 8]
+    var l: [i64; 8] = [0; 8]
+    var bc: [i64; 8] = [0; 8]
+    var r: [i64; 8] = [0; 8]
+    oct_i64_mul(a, b, &!ab)
+    oct_i64_mul(&ab, c, &!l)
+    oct_i64_mul(b, c, &!bc)
+    oct_i64_mul(a, &bc, &!r)
+    var s: i64 = 0
+    var k: i64 = 0
+    while k < 8 {
+        let d = l[k as usize] - r[k as usize]
+        s = s + d * d
+        k = k + 1
+    }
+    return s
+}
+
+fn build_triad_cert(
+    a: &[i64; 8],
+    b: &[i64; 8],
+    c: &[i64; 8],
+    assoc_sq: i64,
+    noise_sq: i64,
+    buf: &![i8; 2048]
+) -> i64 with Mut, Div, Panic {
+    var pos: i64 = 0
+    var k: i64 = 0
+    while k < 8 {
+        if k > 0 { pos = buf_push_byte(buf, pos, 32) }
+        pos = buf_push_i64(buf, pos, (*a)[k as usize] + OCT_OFF)
+        k = k + 1
+    }
+    k = 0
+    while k < 8 {
+        pos = buf_push_byte(buf, pos, 32)
+        pos = buf_push_i64(buf, pos, (*b)[k as usize] + OCT_OFF)
+        k = k + 1
+    }
+    k = 0
+    while k < 8 {
+        pos = buf_push_byte(buf, pos, 32)
+        pos = buf_push_i64(buf, pos, (*c)[k as usize] + OCT_OFF)
+        k = k + 1
+    }
+    pos = buf_push_byte(buf, pos, 32)
+    pos = buf_push_i64(buf, pos, assoc_sq)
+    pos = buf_push_byte(buf, pos, 32)
+    pos = buf_push_i64(buf, pos, noise_sq)
+    pos = buf_push_byte(buf, pos, 10)
+    return pos
+}
+
+fn digit_str(d: i64) -> string {
+    if d == 0 { return "0" }
+    if d == 1 { return "1" }
+    if d == 2 { return "2" }
+    if d == 3 { return "3" }
+    if d == 4 { return "4" }
+    if d == 5 { return "5" }
+    if d == 6 { return "6" }
+    if d == 7 { return "7" }
+    if d == 8 { return "8" }
+    return "9"
+}
+
+fn make_edf_path(subj: i64, run: i64) -> string with Mut, Div, Panic {
+    let d1 = subj / 10
+    let d0 = subj % 10
+    let s1 = digit_str(d1)
+    let s0 = digit_str(d0)
+    let r0 = digit_str(run)
+    return str_concat(
+        str_concat(str_concat("data/eegmmidb/S0", s1), str_concat(s0, "R0")),
+        str_concat(r0, ".edf")
+    )
+}
+
+// V4 runtime-study handlers
+fn v4_ok_val(id: i64, w: FiniteEvidence<FValidation, RuntimeStudy>) -> i64 with Epistemic {
+    let p = freeze_payload(w)
+    if study_id(w) != id || study_id(p) != id { return 0 - 99 }
+    return payload_i64(p)
+}
+
+fn v4_fail_val(id: i64, e: EvidenceFailure<FValidation, RuntimeStudy>) -> i64 with Epistemic {
+    let _id = id
+    return 0 - failure_code(e)
+}
+
+fn main() -> i64 with IO, Mut, Div, Panic, NonAssoc, Epistemic {
+    // Reusable recording buffer (8 * 24000 f64s = 1.5 MiB? Keep compact via 1D channel-major array)
+    var sig: [f64; 160000] = [0.0; 160000]  // up to 20000 samples * 8 channels
+
+    var disc_sig_ok: i64 = 0
+    var eval_sig_ok: i64 = 0
+    var disc_trunc: i64 = 0
+    var eval_trunc: i64 = 0
+    var eval_artin_zero: i64 = 0
+    var all_artin_zero: i64 = 0
+    var max_dd_drift: f64 = 0.0
+
+    var disc_alpha_wins: i64 = 0
+    var disc_alpha_losses: i64 = 0
+    var disc_alpha_abst: i64 = 0
+    var disc_delta_sum: f64 = 0.0
+
+    var eval_alpha_wins: i64 = 0
+    var eval_alpha_losses: i64 = 0
+    var eval_alpha_abst: i64 = 0
+    var eval_delta_sum: f64 = 0.0
+
+    // Best clean (|v_k| <= 120 uV) held-out R02 alpha triad for Layer-3 Sporos
+    var best_a: [i64; 8] = [0; 8]
+    var best_b: [i64; 8] = [0; 8]
+    var best_c: [i64; 8] = [0; 8]
+    var best_assoc_sq: i64 = 0
+    var best_noise_sq: i64 = 0
+    var best_found = false
+
+    var artin_a: [i64; 8] = [0; 8]
+    var artin_b: [i64; 8] = [0; 8]
+    var artin_c: [i64; 8] = [0; 8]
+    var artin_found = false
+
+    var s: i64 = 1
+    while s <= N_SUBJ {
+        var rho_r1: f64 = 0.0
+        var rho_r2: f64 = 0.0
+        var u_r1: f64 = 0.0
+        var u_r2: f64 = 0.0
+        var k_r1: f64 = 0.0
+        var k_r2: f64 = 0.0
+
+        var r1_ok = false
+        var r2_ok = false
+        var r: i64 = 1
+        while r <= N_RUNS {
+            let path = make_edf_path(s, r)
+            let fsz = file_size(path)
+            assert(fsz > 256)
+            let raw = read_file(path)
+            // Note: binary .edf files contain embedded NUL bytes, so str_len(raw)
+            // stops at the first 0x00; rely on file_size(path) and exact header
+            // size check (fsz == hdr_bytes + 2 * nrec * rec_words) below.
+
+            let hdr_bytes = parse_ascii_int(raw, 184, 8)
+            let nrec = parse_ascii_int(raw, 236, 8)
+            let ns = parse_ascii_int(raw, 252, 4)
+            assert(hdr_bytes > 256 && nrec > 0 && ns >= 8 && ns <= 128)
+
+            var ch_map: [i64; 8] = [0 - 1; 8]
+            var spr: [i64; 128] = [0; 128]
+            var ch_word_off: [i64; 128] = [0; 128]
+            var gain: [f64; 8] = [0.0; 8]
+            var pmin_c: [f64; 8] = [0.0; 8]
+            var dmin_c: [f64; 8] = [0.0; 8]
+
+            let off_lbl = 256
+            let off_pmin = 256 + 16 * ns + 80 * ns + 8 * ns
+            let off_pmax = off_pmin + 8 * ns
+            let off_dmin = off_pmax + 8 * ns
+            let off_dmax = off_dmin + 8 * ns
+            let off_spr = off_dmax + 8 * ns + 80 * ns
+
+            var ci: i64 = 0
+            var rec_words: i64 = 0
+            while ci < ns {
+                spr[ci as usize] = parse_ascii_int(raw, off_spr + 8 * ci, 8)
+                ch_word_off[ci as usize] = rec_words
+                rec_words = rec_words + spr[ci as usize]
+                let canon = match_canonical_channel(raw, off_lbl + 16 * ci, 16)
+                if canon >= 0 {
+                    ch_map[canon as usize] = ci
+                    let pmn = parse_ascii_f64(raw, off_pmin + 8 * ci, 8)
+                    let pmx = parse_ascii_f64(raw, off_pmax + 8 * ci, 8)
+                    let dmn = parse_ascii_f64(raw, off_dmin + 8 * ci, 8)
+                    let dmx = parse_ascii_f64(raw, off_dmax + 8 * ci, 8)
+                    pmin_c[canon as usize] = pmn
+                    dmin_c[canon as usize] = dmn
+                    gain[canon as usize] = (pmx - pmn) / (dmx - dmn)
+                }
+                ci = ci + 1
+            }
+            let expected_fsz = hdr_bytes + 2 * nrec * rec_words
+            if fsz != expected_fsz {
+                if s <= N_DISC_SUBJ { disc_trunc = disc_trunc + 1 }
+                else { eval_trunc = eval_trunc + 1 }
+                print("REC_REFUSED_TRUNCATED S") print_int(s) print(" R") print_int(r)
+                print(" actual=") print_int(fsz)
+                print(" expected=") print_int(expected_fsz)
+                print("\n")
+                r = r + 1
+                continue
+            }
+
+            var k: i64 = 0
+            var max_g: f64 = 0.0
+            var spr_ch0: i64 = spr[ch_map[0] as usize]
+            while k < 8 {
+                assert(ch_map[k as usize] >= 0)
+                assert(spr[ch_map[k as usize] as usize] == spr_ch0)
+                let ag = abs_f64(gain[k as usize])
+                if ag > max_g { max_g = ag }
+                k = k + 1
+            }
+            let total_t = nrec * spr_ch0
+            assert(total_t > 16 && total_t <= 20000)
+
+            // Decode calibrated uV and compute per-channel recording mean
+            var means: [f64; 8] = [0.0; 8]
+            var rec_i: i64 = 0
+            while rec_i < nrec {
+                let rec_base = hdr_bytes + 2 * rec_i * rec_words
+                var si: i64 = 0
+                while si < spr_ch0 {
+                    let t_idx = rec_i * spr_ch0 + si
+                    k = 0
+                    while k < 8 {
+                        let ch = ch_map[k as usize]
+                        let woff = rec_base + 2 * (ch_word_off[ch as usize] + si)
+                        let dv = read_i16_le(raw, woff) as f64
+                        let uv = pmin_c[k as usize] + (dv - dmin_c[k as usize]) * gain[k as usize]
+                        sig[(t_idx * 8 + k) as usize] = uv
+                        means[k as usize] = means[k as usize] + uv
+                        k = k + 1
+                    }
+                    si = si + 1
+                }
+                rec_i = rec_i + 1
+            }
+            k = 0
+            while k < 8 {
+                means[k as usize] = means[k as usize] / (total_t as f64)
+                k = k + 1
+            }
+            var t_i: i64 = 0
+            while t_i < total_t {
+                k = 0
+                while k < 8 {
+                    sig[(t_i * 8 + k) as usize] = sig[(t_i * 8 + k) as usize] - means[k as usize]
+                    k = k + 1
+                }
+                t_i = t_i + 1
+            }
+
+            // Compute stride-4 non-overlapping octonion triads in Dd64 and f64
+            var sum_a_dd = dd_zero()
+            var sum_p_dd = dd_zero()
+            var sum_s_dd = dd_zero()
+            var sum_a_f64: f64 = 0.0
+            var artin_sum: f64 = 0.0
+            var m_cnt: i64 = 0
+
+            let sigma_adc_max = max_g / sqrt(12.0)
+            let sigma_chan = sqrt(sigma_adc_max * sigma_adc_max + SIGMA_ELEC * SIGMA_ELEC)
+            let delta_lsb = 0.5 * max_g
+
+            var oa: [f64; 8] = [0.0; 8]
+            var ob: [f64; 8] = [0.0; 8]
+            var oc: [f64; 8] = [0.0; 8]
+            var oab: [f64; 8] = [0.0; 8]
+            var ol: [f64; 8] = [0.0; 8]
+            var obc: [f64; 8] = [0.0; 8]
+            var orr: [f64; 8] = [0.0; 8]
+
+            var a2: [f64; 8] = [0.0; 8]
+            var b2: [f64; 8] = [0.0; 8]
+            var c2: [f64; 8] = [0.0; 8]
+            var ab2: [f64; 8] = [0.0; 8]
+            var l2: [f64; 8] = [0.0; 8]
+            var bc2: [f64; 8] = [0.0; 8]
+            var r2: [f64; 8] = [0.0; 8]
+
+            t_i = 4
+            while t_i < total_t - 4 {
+                k = 0
+                while k < 8 {
+                    oa[k as usize] = sig[((t_i - 4) * 8 + k) as usize]
+                    ob[k as usize] = sig[(t_i * 8 + k) as usize]
+                    oc[k as usize] = sig[((t_i + 4) * 8 + k) as usize]
+                    k = k + 1
+                }
+                oct_mul(&oa, &ob, &!oab)
+                oct_mul(&oab, &oc, &!ol)
+                oct_mul(&ob, &oc, &!obc)
+                oct_mul(&oa, &obc, &!orr)
+
+                var asq: f64 = 0.0
+                k = 0
+                while k < 8 {
+                    let df = ol[k as usize] - orr[k as usize]
+                    asq = asq + df * df
+                    k = k + 1
+                }
+                let na2 = oct_norm_sq(&oa)
+                let nb2 = oct_norm_sq(&ob)
+                let nc2 = oct_norm_sq(&oc)
+                let psq = (na2 * nb2) * nc2
+                let na = sqrt(na2)
+                let nb = sqrt(nb2)
+                let nc = sqrt(nc2)
+                let sens = na * nb + nb * nc + na * nc
+
+                sum_a_f64 = sum_a_f64 + asq
+                sum_a_dd = dd_add(sum_a_dd, dd_from_f64(asq))
+                sum_p_dd = dd_add(sum_p_dd, dd_from_f64(psq))
+                sum_s_dd = dd_add(sum_s_dd, dd_from_f64(sens))
+
+                // Artin 2D control: span(e0, e1)
+                a2[0] = oa[0]; a2[1] = oa[5]
+                b2[0] = ob[0]; b2[1] = ob[5]
+                c2[0] = oc[0]; c2[1] = oc[5]
+                oct_mul(&a2, &b2, &!ab2)
+                oct_mul(&ab2, &c2, &!l2)
+                oct_mul(&b2, &c2, &!bc2)
+                oct_mul(&a2, &bc2, &!r2)
+                k = 0
+                while k < 8 {
+                    let d2 = l2[k as usize] - r2[k as usize]
+                    artin_sum = artin_sum + d2 * d2
+                    k = k + 1
+                }
+
+                // Candidate clean held-out Study 606 R02 triad for Layer-3 Sporos (|v_k| <= 120)
+                if s > N_DISC_SUBJ && r == 2 {
+                    var ia: [i64; 8] = [0; 8]
+                    var ib: [i64; 8] = [0; 8]
+                    var ic: [i64; 8] = [0; 8]
+                    var ok_rng = true
+                    k = 0
+                    while k < 8 {
+                        let va = round_f64_i64(oa[k as usize])
+                        let vb = round_f64_i64(ob[k as usize])
+                        let vc = round_f64_i64(oc[k as usize])
+                        ia[k as usize] = va
+                        ib[k as usize] = vb
+                        ic[k as usize] = vc
+                        if va < (0 - OCT_OFF) || va > OCT_OFF { ok_rng = false }
+                        if vb < (0 - OCT_OFF) || vb > OCT_OFF { ok_rng = false }
+                        if vc < (0 - OCT_OFF) || vc > OCT_OFF { ok_rng = false }
+                        k = k + 1
+                    }
+                    if ok_rng {
+                        if !artin_found {
+                            artin_found = true
+                            artin_a[0] = ia[0]; artin_a[1] = ia[5]
+                            artin_b[0] = ib[0]; artin_b[1] = ib[5]
+                            artin_c[0] = ic[0]; artin_c[1] = ic[5]
+                        }
+                        let iasq = oct_i64_assoc_sq(&ia, &ib, &ic)
+                        let single_rad = (2.0 * sqrt(6.0) * sigma_chan + 4.0 * delta_lsb) * sens
+                        let n_sq_i = ceil_f64_i64(single_rad * single_rad)
+                        if iasq > n_sq_i && iasq > best_assoc_sq {
+                            best_found = true
+                            best_assoc_sq = iasq
+                            best_noise_sq = n_sq_i
+                            k = 0
+                            while k < 8 {
+                                best_a[k as usize] = ia[k as usize]
+                                best_b[k as usize] = ib[k as usize]
+                                best_c[k as usize] = ic[k as usize]
+                                k = k + 1
+                            }
+                        }
+                    }
+                }
+
+                m_cnt = m_cnt + 1
+                t_i = t_i + 4
+            }
+
+            let sum_a_val = dd_to_f64(sum_a_dd)
+            let sum_p_val = dd_to_f64(sum_p_dd)
+            let sum_s_val = dd_to_f64(sum_s_dd)
+            let drift = abs_f64(sum_a_val - sum_a_f64)
+            if drift > max_dd_drift { max_dd_drift = drift }
+
+            let mf = m_cnt as f64
+            let v_assoc = sqrt(sum_a_val / mf)
+            let v_prod = sqrt(sum_p_val / mf)
+            let rho = v_assoc / v_prod
+            let mean_s = sum_s_val / mf
+            let u_v = (2.0 * sqrt(6.0) * sigma_chan * mean_s) / sqrt(mf)
+            let k_v = (4.0 * delta_lsb * mean_s) / sqrt(mf)
+            let dec_v = se_decide(se_point(v_assoc), k_v, u_v, 0.0)
+
+            if artin_sum == 0.0 {
+                all_artin_zero = all_artin_zero + 1
+                if s > N_DISC_SUBJ { eval_artin_zero = eval_artin_zero + 1 }
+            }
+            if dec_v == SE_DECIDED_ABOVE {
+                if s <= N_DISC_SUBJ { disc_sig_ok = disc_sig_ok + 1 }
+                else { eval_sig_ok = eval_sig_ok + 1 }
+            }
+
+            if r == 1 {
+                r1_ok = true
+                rho_r1 = rho
+                u_r1 = u_v / v_prod
+                k_r1 = k_v / v_prod
+            } else if r == 2 {
+                r2_ok = true
+                rho_r2 = rho
+                u_r2 = u_v / v_prod
+                k_r2 = k_v / v_prod
+            }
+
+            print("REC S") print_int(s) print(" R") print_int(r)
+            print(" M=") print_int(m_cnt)
+            print(" rho=") print_fixed10(rho)
+            print(" u=") print_fixed10(u_v / v_prod)
+            print(" k=") print_fixed10(k_v / v_prod)
+            print(" dec=") print_int(dec_v)
+            print(" artin=") print_fixed10(artin_sum)
+            print("\n")
+            r = r + 1
+        }
+
+        assert(r1_ok && r2_ok)
+        let delta_enc = se_sub(se_point(rho_r2), se_point(rho_r1))
+        let u_d = sqrt(u_r2 * u_r2 + u_r1 * u_r1)
+        let k_d = k_r2 + k_r1
+        let d_dec = se_decide(delta_enc, k_d, u_d, 0.0)
+        let delta = rho_r2 - rho_r1
+        if s <= N_DISC_SUBJ {
+            disc_delta_sum = disc_delta_sum + delta
+            if d_dec == SE_DECIDED_ABOVE { disc_alpha_wins = disc_alpha_wins + 1 }
+            else if d_dec == SE_DECIDED_BELOW { disc_alpha_losses = disc_alpha_losses + 1 }
+            else { disc_alpha_abst = disc_alpha_abst + 1 }
+        } else {
+            eval_delta_sum = eval_delta_sum + delta
+            if d_dec == SE_DECIDED_ABOVE { eval_alpha_wins = eval_alpha_wins + 1 }
+            else if d_dec == SE_DECIDED_BELOW { eval_alpha_losses = eval_alpha_losses + 1 }
+            else { eval_alpha_abst = eval_alpha_abst + 1 }
+        }
+        s = s + 1
+    }
+
+    assert(best_found && artin_found)
+    assert(oct_i64_assoc_sq(&artin_a, &artin_b, &artin_c) == 0)
+
+    var buf_a: [i8; 2048] = [0; 2048]
+    let len_a = build_triad_cert(&best_a, &best_b, &best_c, best_assoc_sq, best_noise_sq, &!buf_a)
+    assert(write_file("triad_study606_alpha.cert", buf_a, len_a) >= 0)
+    print("CERT_ALPHA ")
+    buf_print_line(&buf_a, len_a)
+
+    var buf_0: [i8; 2048] = [0; 2048]
+    let len_0 = build_triad_cert(&artin_a, &artin_b, &artin_c, 0, best_noise_sq, &!buf_0)
+    assert(write_file("triad_study606_artin2d.cert", buf_0, len_0) >= 0)
+    print("CERT_ARTIN2D ")
+    buf_print_line(&buf_0, len_0)
+
+    // V4 atomic runtime-study records (Studies 505 and 606)
+    let disc_mean_pm = round_f64_i64((disc_delta_sum / (N_DISC_SUBJ as f64)) * 1000.0)
+    let eval_mean_pm = round_f64_i64((eval_delta_sum / (N_DISC_SUBJ as f64)) * 1000.0)
+    var sid: i64 = 505
+    let rec505 = try_record_study(sid, "FValidation", "study505_disc.evd", 0, disc_sig_ok)
+    let rec505_v = resolve_study(rec505, v4_ok_val, v4_fail_val)
+    sid = 606
+    let rec606 = try_record_study(sid, "FValidation", "study606_alpha.evd", 0, eval_sig_ok)
+    let rec606_v = resolve_study(rec606, v4_ok_val, v4_fail_val)
+
+    print("STUDY505 sig_ok=") print_int(disc_sig_ok)
+    print("/") print_int(60 - disc_trunc)
+    print(" trunc_refused=") print_int(disc_trunc)
+    print("/60 wins=") print_int(disc_alpha_wins)
+    print(" losses=") print_int(disc_alpha_losses)
+    print(" abst=") print_int(disc_alpha_abst)
+    print(" mean_delta_rho=") print_fixed10(disc_delta_sum / (N_DISC_SUBJ as f64))
+    print(" mean_pm=") print_int(disc_mean_pm)
+    print("\n")
+
+    print("STUDY606 sig_ok=") print_int(eval_sig_ok)
+    print("/") print_int(60 - eval_trunc)
+    print(" trunc_refused=") print_int(eval_trunc)
+    print("/60 artin_zero=") print_int(eval_artin_zero)
+    print("/") print_int(60 - eval_trunc)
+    print(" wins=") print_int(eval_alpha_wins)
+    print(" losses=") print_int(eval_alpha_losses)
+    print(" abst=") print_int(eval_alpha_abst)
+    print(" mean_delta_rho=") print_fixed10(eval_delta_sum / (N_DISC_SUBJ as f64))
+    print(" mean_pm=") print_int(eval_mean_pm)
+    print("\n")
+
+    print("DD64_MAX_DRIFT=") print_fixed10(max_dd_drift)
+    print(" ALL_ARTIN_ZERO=") print_int(all_artin_zero)
+    print("/") print_int(120 - disc_trunc - eval_trunc)
+    print(" TRUNC_REFUSED=") print_int(disc_trunc + eval_trunc)
+    print("/120 V4_STUDY505=") print_int(rec505_v)
+    print(" V4_STUDY606=") print_int(rec606_v)
+    print("\n")
+
+    assert(rec505_v == disc_sig_ok && rec606_v == eval_sig_ok)
+    0
+}

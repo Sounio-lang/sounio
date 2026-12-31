@@ -167,6 +167,11 @@ run_cmd do
 #print axioms SCCore.live_scaleF_eq
 #print axioms SCCore.lcm_scale_require_eq
 #print axioms SCCore.w_decimal_lcm_cancel
+#print axioms SCCore.Generic.normF_mapPath
+#print axioms SCCore.Generic.live_mapPath_eq
+#print axioms SCCore.Generic.adr033_e_require_tracked_eq
+#print axioms SCCore.Generic.adr033_e_requireExact_tracked_eq
+#print axioms SCCore.Generic.adr033_e_require_closing_preserved
 
 -- ADR-037 Station R4: SC_rev reversible & counterfactual calculus.
 #print axioms Sounio.SCRev.affine_disjoint_sound
@@ -594,3 +599,8 @@ run_cmd do
 #print axioms SCCore.Generic.certified_run_safe
 #print axioms SCCore.Generic.bind_truncation_iff
 #print axioms SCCore.Generic.eval_truncation_iff
+#print axioms Sounio.OctonionAlgebra.oct_no_zero_divisors
+#print axioms Sounio.OctonionAlgebra.artin_2d_associator_zero
+#print axioms Sounio.OctonionAlgebra.sedenion_moreno_zero_divisor
+#print axioms Sounio.OctonionAlgebra.sporos_oct_assoc_no_i64_overflow
+#print axioms Sounio.OctonionAlgebra.study606_human_alpha_triad_verified

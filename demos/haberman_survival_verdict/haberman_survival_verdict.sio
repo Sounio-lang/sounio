@@ -1,0 +1,330 @@
+// demos/haberman_survival_verdict/haberman_survival_verdict.sio
+//
+// Pre-registered Billings Hospital Post-Surgical 5-Year Breast Cancer Survival
+// Verdict (Haberman 1976, N = 306 patients, 1958-1970):
+//   Pre-registration: demos/haberman_survival_verdict/PREREGISTRATION_2026-12-31.md
+//   Frozen SHA-256:   0559550d14ef8543bf44733f193a895a93a2ae7f49267b57c483a35ece773f26
+//
+// Locked split (0-indexed):
+//   Study 707 (Discovery): even rows (0, 2, ..., 304; N = 153)
+//   Study 808 (Held-Out):  odd rows  (1, 3, ..., 305; N = 153)
+
+use epistemic::sound_enclosure::*
+
+const N_TOTAL: i64 = 306
+const N_DISC: i64 = 153
+const N_EVAL: i64 = 153
+const N_FEAT: i64 = 3
+const EPS_VAR: f64 = 1.0e-9
+const K_HER2: f64 = 0.25
+const HALF_Q4: f64 = 0.00005
+
+fn abs_f64(x: f64) -> f64 {
+    if x < 0.0 { return 0.0 - x }
+    return x
+}
+
+fn floor_f64_i64(x: f64) -> i64 with Mut, Panic {
+    var n = x as i64
+    if (n as f64) > x { n = n - 1 }
+    return n
+}
+
+fn round_f64_i64(x: f64) -> i64 with Mut, Panic {
+    if x >= 0.0 { return floor_f64_i64(x + 0.5) }
+    return 0 - floor_f64_i64((0.0 - x) + 0.5)
+}
+
+fn quant4(x: f64) -> f64 with Mut, Div, Panic {
+    let q = round_f64_i64(x * 10000.0)
+    return (q as f64) / 10000.0
+}
+
+fn se_coeff_q4(qval: f64) -> SoundEnclosure with Mut, Panic {
+    return se_hull(se_point(qval - HALF_Q4), se_point(qval + HALF_Q4))
+}
+
+fn print_fixed10(x: f64) with IO, Mut, Div, Panic {
+    var ax = x
+    if ax < 0.0 { print("-"); ax = 0.0 - ax }
+    let scale_i: i64 = 10000000000
+    let scale_f: f64 = 10000000000.0
+    let ip = floor_f64_i64(ax)
+    let rem = ax - (ip as f64)
+    var fp = floor_f64_i64(rem * scale_f + 0.5)
+    var whole = ip
+    if fp >= scale_i { fp = fp - scale_i; whole = whole + 1 }
+    print_int(whole)
+    print(".")
+    var div: i64 = 1000000000
+    while div > 0 { print_int((fp / div) % 10); div = div / 10 }
+}
+
+// Natural log ln(x) for x >= 1 via range reduction to [sqrt(0.5), sqrt(2)] + atanh series.
+fn ln_pos(x_in: f64) -> f64 with Mut, Div, Panic {
+    assert(x_in > 0.0)
+    let ln2 = 0.69314718055994530942
+    var x = x_in
+    var k: i64 = 0
+    while x >= 1.4142135623730951 { x = x * 0.5; k = k + 1 }
+    while x < 0.7071067811865476 { x = x * 2.0; k = k - 1 }
+    let t = (x - 1.0) / (x + 1.0)
+    let t2 = t * t
+    var term = t
+    var sum = t
+    var n: i64 = 3
+    while n <= 45 {
+        term = term * t2
+        sum = sum + term / (n as f64)
+        n = n + 2
+    }
+    return 2.0 * sum + (k as f64) * ln2
+}
+
+// V4 runtime-study handlers
+fn v4_ok_val(id: i64, w: FiniteEvidence<FValidation, RuntimeStudy>) -> i64 with Epistemic {
+    let p = freeze_payload(w)
+    if study_id(w) != id || study_id(p) != id { return 0 - 99 }
+    return payload_i64(p)
+}
+
+fn v4_fail_val(id: i64, e: EvidenceFailure<FValidation, RuntimeStudy>) -> i64 with Epistemic {
+    let _id = id
+    return 0 - failure_code(e)
+}
+
+fn v4_ok_pol(id: i64, w: FiniteEvidence<FAcquisitionPolicy, RuntimeStudy>) -> i64 with Epistemic {
+    let p = freeze_payload(w)
+    if study_id(w) != id || study_id(p) != id { return 0 - 99 }
+    return payload_i64(p)
+}
+
+fn v4_fail_pol(id: i64, e: EvidenceFailure<FAcquisitionPolicy, RuntimeStudy>) -> i64 with Epistemic {
+    let _id = id
+    return 0 - failure_code(e)
+}
+
+fn main() -> i64 with IO, Mut, Div, Panic, Epistemic {
+    let path = "datasets/san_real_patient/haberman.data"
+    let fsz = file_size(path)
+    assert(fsz > 100)
+    let raw = read_file(path)
+    let rlen = str_len(raw)
+
+    var age_a: [i64; 306] = [0; 306]
+    var yr_a: [i64; 306] = [0; 306]
+    var nd_a: [i64; 306] = [0; 306]
+    var y_a: [i64; 306] = [0; 306]
+    var x_a: [f64; 918] = [0.0; 918]
+
+    var pos: i64 = 0
+    var row: i64 = 0
+    while pos < rlen && row < N_TOTAL {
+        while pos < rlen && (str_char_at(raw, pos) == 10 || str_char_at(raw, pos) == 13 || str_char_at(raw, pos) == 32) {
+            pos = pos + 1
+        }
+        if pos >= rlen { break }
+        var vals: [i64; 4] = [0; 4]
+        var col: i64 = 0
+        while col < 4 {
+            var v: i64 = 0
+            while pos < rlen {
+                let c = str_char_at(raw, pos)
+                if c >= 48 && c <= 57 { v = v * 10 + (c - 48); pos = pos + 1 }
+                else { break }
+            }
+            vals[col as usize] = v
+            if pos < rlen && str_char_at(raw, pos) == 44 { pos = pos + 1 }
+            col = col + 1
+        }
+        age_a[row as usize] = vals[0]
+        yr_a[row as usize] = vals[1]
+        nd_a[row as usize] = vals[2]
+        assert(vals[3] == 1 || vals[3] == 2)
+        y_a[row as usize] = if vals[3] == 2 { 1 } else { 0 }
+        x_a[(row * N_FEAT + 0) as usize] = vals[0] as f64
+        x_a[(row * N_FEAT + 1) as usize] = vals[1] as f64
+        x_a[(row * N_FEAT + 2) as usize] = ln_pos(1.0 + (vals[2] as f64))
+        row = row + 1
+    }
+    assert(row == N_TOTAL)
+
+    // Fit diagonal-variance log-prior Fisher LDA strictly on even rows (Study 707)
+    var mu_pos: [f64; 3] = [0.0; 3]
+    var mu_neg: [f64; 3] = [0.0; 3]
+    var mu_all: [f64; 3] = [0.0; 3]
+    var n_pos: i64 = 0
+    var n_neg: i64 = 0
+    var i: i64 = 0
+    while i < N_TOTAL {
+        if (i % 2) == 0 {
+            var j: i64 = 0
+            if y_a[i as usize] == 1 {
+                n_pos = n_pos + 1
+                while j < N_FEAT {
+                    let xv = x_a[(i * N_FEAT + j) as usize]
+                    mu_pos[j as usize] = mu_pos[j as usize] + xv
+                    mu_all[j as usize] = mu_all[j as usize] + xv
+                    j = j + 1
+                }
+            } else {
+                n_neg = n_neg + 1
+                while j < N_FEAT {
+                    let xv = x_a[(i * N_FEAT + j) as usize]
+                    mu_neg[j as usize] = mu_neg[j as usize] + xv
+                    mu_all[j as usize] = mu_all[j as usize] + xv
+                    j = j + 1
+                }
+            }
+        }
+        i = i + 1
+    }
+    assert(n_pos + n_neg == N_DISC)
+
+    var j: i64 = 0
+    while j < N_FEAT {
+        mu_pos[j as usize] = mu_pos[j as usize] / (n_pos as f64)
+        mu_neg[j as usize] = mu_neg[j as usize] / (n_neg as f64)
+        mu_all[j as usize] = mu_all[j as usize] / (N_DISC as f64)
+        j = j + 1
+    }
+    var var_all: [f64; 3] = [0.0; 3]
+    i = 0
+    while i < N_TOTAL {
+        if (i % 2) == 0 {
+            j = 0
+            while j < N_FEAT {
+                let d = x_a[(i * N_FEAT + j) as usize] - mu_all[j as usize]
+                var_all[j as usize] = var_all[j as usize] + d * d
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+    var w: [f64; 3] = [0.0; 3]
+    var wq: [f64; 3] = [0.0; 3]
+    var bias: f64 = 0.0
+    j = 0
+    while j < N_FEAT {
+        let v = var_all[j as usize] / (N_DISC as f64) + EPS_VAR
+        w[j as usize] = (mu_pos[j as usize] - mu_neg[j as usize]) / v
+        wq[j as usize] = quant4(w[j as usize])
+        bias = bias - 0.5 * w[j as usize] * (mu_pos[j as usize] + mu_neg[j as usize])
+        j = j + 1
+    }
+    bias = bias + ln_pos((n_pos as f64) / (n_neg as f64))
+    let bq = quant4(bias)
+
+    print("BIAS ") print_fixed10(bias) print(" BQ=") print_fixed10(bq) print("\n")
+    j = 0
+    while j < N_FEAT {
+        print("W ") print_int(j) print(" ") print_fixed10(w[j as usize]) print(" WQ=") print_fixed10(wq[j as usize]) print("\n")
+        j = j + 1
+    }
+
+    // Study 707 discovery error
+    var disc_err: i64 = 0
+    i = 0
+    while i < N_TOTAL {
+        if (i % 2) == 0 {
+            var m = bias
+            j = 0
+            while j < N_FEAT { m = m + w[j as usize] * x_a[(i * N_FEAT + j) as usize]; j = j + 1 }
+            let pred = if m > 0.0 { 1 } else { 0 }
+            if pred != y_a[i as usize] { disc_err = disc_err + 1 }
+        }
+        i = i + 1
+    }
+
+    // Evaluate locked odd rows (Study 808, N = 153)
+    let sigma_yr = 1.0 / sqrt(12.0)
+    var naive_err: i64 = 0
+    var decided: i64 = 0
+    var decided_err: i64 = 0
+    var abstained: i64 = 0
+    var abst_caught: i64 = 0
+    var rule_in: i64 = 0
+    var rule_out: i64 = 0
+    var straddle: i64 = 0
+
+    i = 0
+    while i < N_TOTAL {
+        if (i % 2) == 1 {
+            var m = bias
+            var enc = se_coeff_q4(bq)
+            j = 0
+            while j < N_FEAT {
+                let xv = x_a[(i * N_FEAT + j) as usize]
+                m = m + w[j as usize] * xv
+                enc = se_add(enc, se_mul(se_coeff_q4(wq[j as usize]), se_point(xv)))
+                j = j + 1
+            }
+            let nd_f = nd_a[i as usize] as f64
+            let s2 = sqrt(nd_f + 0.25) / (1.0 + nd_f)
+            let u_i = sqrt((w[0] * sigma_yr) * (w[0] * sigma_yr) + (w[1] * sigma_yr) * (w[1] * sigma_yr) + (w[2] * s2) * (w[2] * s2))
+            let dec = se_decide(enc, K_HER2, u_i, 0.0)
+            let pred_naive = if m > 0.0 { 1 } else { 0 }
+            let is_nerr = pred_naive != y_a[i as usize]
+            if is_nerr { naive_err = naive_err + 1 }
+            if dec == SE_DECIDED_ABOVE {
+                decided = decided + 1
+                rule_in = rule_in + 1
+                if y_a[i as usize] != 1 { decided_err = decided_err + 1 }
+                if se_lo(enc) <= 0.0 && se_hi(enc) >= 0.0 { straddle = straddle + 1 }
+            } else if dec == SE_DECIDED_BELOW {
+                decided = decided + 1
+                rule_out = rule_out + 1
+                if y_a[i as usize] != 0 { decided_err = decided_err + 1 }
+                if se_lo(enc) <= 0.0 && se_hi(enc) >= 0.0 { straddle = straddle + 1 }
+            } else {
+                abstained = abstained + 1
+                if is_nerr { abst_caught = abst_caught + 1 }
+            }
+            print("ROW ") print_int(i)
+            print(" m=") print_fixed10(m)
+            print(" lo=") print_fixed10(se_lo(enc))
+            print(" hi=") print_fixed10(se_hi(enc))
+            print(" u=") print_fixed10(u_i)
+            print(" dec=") print_int(dec)
+            print("\n")
+        }
+        i = i + 1
+    }
+
+    let disc_err_pm = round_f64_i64((disc_err as f64) * 1000.0 / (N_DISC as f64))
+    let naive_err_pm = round_f64_i64((naive_err as f64) * 1000.0 / (N_EVAL as f64))
+    let decided_err_pm = round_f64_i64((decided_err as f64) * 1000.0 / (decided as f64))
+    let abst_pct = (abstained * 100) / N_EVAL
+
+    var sid: i64 = 707
+    let rec707_v = resolve_study(try_record_study(sid, "FValidation", "study707_disc.evd", 0, disc_err_pm), v4_ok_val, v4_fail_val)
+    sid = 808
+    let rec808_v = resolve_study(try_record_study(sid, "FValidation", "study808_val.evd", 0, decided_err_pm), v4_ok_val, v4_fail_val)
+    sid = 808
+    let rec808p_v = resolve_study(try_record_study(sid, "FAcquisitionPolicy", "study808_policy.evd", abstained * 100, N_EVAL), v4_ok_pol, v4_fail_pol)
+
+    print("STUDY707 n_disc=") print_int(N_DISC)
+    print(" n_pos=") print_int(n_pos)
+    print(" n_neg=") print_int(n_neg)
+    print(" disc_err=") print_int(disc_err)
+    print(" disc_err_pm=") print_int(disc_err_pm)
+    print("\n")
+    print("STUDY808 n_eval=") print_int(N_EVAL)
+    print(" naive_err=") print_int(naive_err)
+    print(" naive_err_pm=") print_int(naive_err_pm)
+    print(" decided=") print_int(decided)
+    print(" decided_err=") print_int(decided_err)
+    print(" decided_err_pm=") print_int(decided_err_pm)
+    print(" abstained=") print_int(abstained)
+    print(" abst_caught=") print_int(abst_caught)
+    print(" rule_in=") print_int(rule_in)
+    print(" rule_out=") print_int(rule_out)
+    print(" straddle=") print_int(straddle)
+    print(" V4_707=") print_int(rec707_v)
+    print(" V4_808=") print_int(rec808_v)
+    print(" V4_808P=") print_int(rec808p_v)
+    print("\n")
+
+    assert(rec707_v == disc_err_pm && rec808_v == decided_err_pm && rec808p_v == abst_pct)
+    0
+}
