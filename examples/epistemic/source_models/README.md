@@ -175,6 +175,53 @@ covers scratch layout, aligned displacement arithmetic and the bound on
 ELF metadata after the page-aligned payload. The theorems
 do not establish full compiler correctness.
 
+## Large programs on Linux AArch64
+
+Linux AArch64 ELF writers separate load segments at 64 KiB boundaries.
+The inline writer keeps its first text mapping at offset 4096. The large
+writer maps its headers separately and starts text at offset 65536.
+The extra padding counts toward the file limit. ADRP instructions still
+use 4 KiB units. The gate checks page separation for 4, 16 and 64 KiB
+using the emitted program headers. These layout checks do not require
+a kernel configured for each of the three page sizes.
+
+Calls, function references, string addresses and global offset table
+loads are recorded in pages of 256 relocations. Each entry names its
+kind, instruction offset and target. The backend resolves the entries
+after it knows function and segment addresses. It checks the instruction
+span, alignment, target and representable displacement before writing.
+The pages live for the compilation. Code and data buffers, the 64-entry
+dynamic symbol table and the instruction set still impose limits.
+
+For an end-to-end check, run the following with a source build selected
+through the repository resolver. On an x86-64 host the prefix must contain
+the AArch64 Linux loader, libc and libm.
+
+```sh
+QEMU_LD_PREFIX=/usr/aarch64-linux-gnu bash scripts/ci/arm64_relocations_gate.sh
+```
+
+Install clang and lld for the hosted client. It calls an exported function
+that invokes a private helper. Both the relocatable object and the shared
+library must return 42 for input 39. On Linux AArch64 omit the prefix. The gate compares output for 16,640
+calls, 8,320 string references, 4,160 function references and a mixed
+case. It also checks dynamic imports with readelf and executes both a
+direct power calculation and explicit C declarations of pow and tgamma.
+Direct and imported calls to the builtins `tan`, `atan`, `asin`, `acos`,
+`tanh` and `atan2` use the same Linux AArch64 target capability.
+Use the builtins directly. Declaring these six as C externs is outside
+this interface. They require f64 arguments and the two arguments to
+`atan2` must have matching units. The gate checks arity and type errors.
+
+The floating-point bridge moves the argument bits from integer registers
+to d0 and, for binary operations, d1. It moves the result back from d0.
+
+Run the composition gate above for the Lean audit. The page and slot
+proofs assume fresh allocation. The reverse-order patch theorem assumes
+disjoint writes. It does not prove that the emitter always generates
+disjoint sites. Mach-O preview applies only the call fixups and has
+separate layout rules.
+
 ## Model bodies and compilation
 
 Negative integer constants in a model use subtraction from zero in the V4

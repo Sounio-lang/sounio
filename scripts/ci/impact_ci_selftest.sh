@@ -71,6 +71,7 @@ expect "$(classify_pr formal/SourceRecord.lean)" compiler true
 expect "$(classify_pr scripts/ci/model_composition_gate.sh)" compiler true
 expect "$(classify_pr formal/Arm64LabelFixups.lean)" compiler true
 expect "$(classify_pr formal/ModelComposition.lean)" compiler true
+expect "$(classify_pr scripts/ci/arm64_relocations_gate.sh)" compiler true
 expect "$(classify_pr scripts/ci/filtration_prefix_gate.sh)" compiler true
 expect "$(classify_pr scripts/ci/filtration_prefix_gate.sh)" lean true
 expect "$(classify_pr scripts/ci/temporal_precision_gate.sh)" compiler true
