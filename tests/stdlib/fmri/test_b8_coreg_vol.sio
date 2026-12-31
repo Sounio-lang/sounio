@@ -19,10 +19,12 @@ use collections::numeric_buffer::{
 }
 use fmri::nifti::{
     nifti_volume_new, nifti_volume_set_spacing, nifti_volume_status,
-    nifti_volume_set, nifti_volume_close
+    nifti_volume_at, nifti_volume_set, nifti_volume_close
 }
 use fmri::coreg_vol::{
     coreg_score_nmi, coreg_score_ncc, coreg_estimate_rigid,
+    coreg_score_nmi_masked, coreg_score_ncc_masked,
+    coreg_moments_candidates, coreg_estimate_rigid_v2, coreg_box_smooth,
     CVOL_OK, CVOL_ERR_SHAPE, CVOL_ERR_NUMERIC,
     CVOL_METRIC_NMI, CVOL_METRIC_NCC
 }
@@ -190,9 +192,130 @@ fn check_scores_and_recovery() -> i64 with IO, Alloc, Mut, Panic, Div {
     bad
 }
 
+fn fill_truth(buf: &!NumericBuffer) -> i64 with Alloc, Mut, Panic, Div {
+    if numeric_buffer_resize(buf, 6) != 0 { return 1 }
+    var j: i64 = 0
+    while j < 6 {
+        if numeric_buffer_set(buf, j, truth(j)) != 0 { return 1 }
+        j = j + 1
+    }
+    0
+}
+
+fn check_v2() -> i64 with IO, Alloc, Mut, Panic, Div {
+    var bad: i64 = 0
+    let nx: i64 = 32
+    let ny: i64 = 32
+    let nz: i64 = 24
+    var fixed = nifti_volume_new(nx, ny, nz, 1, 268435456)
+    var mov_inv = nifti_volume_new(nx, ny, nz, 1, 268435456)
+    var fm1 = nifti_volume_new(nx, ny, nz, 1, 268435456)
+    var mm1 = nifti_volume_new(nx, ny, nz, 1, 268435456)
+    var fbox = nifti_volume_new(nx, ny, nz, 1, 268435456)
+    var mbox = nifti_volume_new(nx, ny, nz, 1, 268435456)
+    nifti_volume_set_spacing(&!fixed, 2.0, 2.0, 2.0, 1.5)
+    nifti_volume_set_spacing(&!mov_inv, 2.0, 2.0, 2.0, 1.5)
+    nifti_volume_set_spacing(&!fm1, 2.0, 2.0, 2.0, 1.5)
+    nifti_volume_set_spacing(&!mm1, 2.0, 2.0, 2.0, 1.5)
+    nifti_volume_set_spacing(&!fbox, 2.0, 2.0, 2.0, 1.5)
+    nifti_volume_set_spacing(&!mbox, 2.0, 2.0, 2.0, 1.5)
+    bad = bad + expect(nifti_volume_status(&fixed) == 0 && nifti_volume_status(&mov_inv) == 0, 20)
+    var z: i64 = 0
+    while z < nz {
+        var y: i64 = 0
+        while y < ny {
+            var x: i64 = 0
+            while x < nx {
+                let idx = x + nx * y + nx * ny * z
+                var w: [f64; 3] = [0.0; 3]
+                inv_map(x as f64, y as f64, z as f64, &!w)
+                if nifti_volume_set(&!fixed, idx, field(x as f64, y as f64, z as f64)) != 0 { bad = bad + 1 }
+                if nifti_volume_set(&!mov_inv, idx, 500.0 - 2.0 * field(w[0], w[1], w[2])) != 0 { bad = bad + 1 }
+                if nifti_volume_set(&!fm1, idx, 1.0) != 0 { bad = bad + 1 }
+                if nifti_volume_set(&!mm1, idx, 1.0) != 0 { bad = bad + 1 }
+                let in_f = x >= 6 && x < 18 && y >= 8 && y < 22 && z >= 5 && z < 15
+                let in_m = x >= 8 && x < 20 && y >= 7 && y < 21 && z >= 6 && z < 16
+                if nifti_volume_set(&!fbox, idx, if in_f { 1.0 } else { 0.0 }) != 0 { bad = bad + 1 }
+                if nifti_volume_set(&!mbox, idx, if in_m { 1.0 } else { 0.0 }) != 0 { bad = bad + 1 }
+                x = x + 1
+            }
+            y = y + 1
+        }
+        z = z + 1
+    }
+    var p0 = numeric_buffer_new(0, 1048576)
+    var pt = numeric_buffer_new(0, 1048576)
+    var pout = numeric_buffer_new(0, 1048576)
+    var cand = numeric_buffer_new(0, 1048576)
+    var scratch = numeric_buffer_new(0, 268435456)
+    if numeric_buffer_resize(&!p0, 6) != 0 { bad = bad + 1 }
+    bad = bad + fill_truth(&!pt)
+    // All-ones masks make the masked scores identical to v1.
+    let (sm, um, stm) = coreg_score_nmi_masked(&fixed, &mov_inv, &fm1, &mm1, &pt, 32, 1)
+    let (su, uu, stu) = coreg_score_nmi(&fixed, &mov_inv, &pt, 32, 1)
+    bad = bad + expect(stm == CVOL_OK && stu == CVOL_OK, 21)
+    bad = bad + expect(um == uu && near(sm, su, 1.0e-12), 22)
+    let (scm, _ucm, stcm) = coreg_score_ncc_masked(&fixed, &mov_inv, &fm1, &mm1, &pt, 1)
+    let (scu, _ucu, stcu) = coreg_score_ncc(&fixed, &mov_inv, &pt, 1)
+    bad = bad + expect(stcm == CVOL_OK && stcu == CVOL_OK && near(scm, scu, 1.0e-12), 23)
+    // Moments: shifted box centroid is (+4,-2,+2) mm at 2 mm spacing.
+    let ncand = coreg_moments_candidates(&fbox, &mbox, &!cand)
+    bad = bad + expect(ncand == 5, 24)
+    bad = bad + expect(near(numeric_buffer_at(&cand, 0), 4.0, 1.0e-9) && near(numeric_buffer_at(&cand, 1), 0.0 - 2.0, 1.0e-9) && near(numeric_buffer_at(&cand, 2), 2.0, 1.0e-9), 25)
+    var finite_all = true
+    var j: i64 = 0
+    while j < 30 {
+        if !is_finite(numeric_buffer_at(&cand, j)) { finite_all = false }
+        j = j + 1
+    }
+    bad = bad + expect(finite_all, 26)
+    // V2 estimator with all-ones masks recovers the truth (NMI).
+    let info = coreg_estimate_rigid_v2(&fixed, &mov_inv, &fm1, &mm1, CVOL_METRIC_NMI, 32, &p0, 8000, &!pout, &!cand, &!scratch)
+    bad = bad + expect(info.status == CVOL_OK, 27)
+    var rec = true
+    j = 0
+    while j < 6 {
+        let tol = if j < 3 { 0.6 } else { 0.006 }
+        if !near(numeric_buffer_at(&pout, j), truth(j), tol) { rec = false }
+        j = j + 1
+    }
+    bad = bad + expect(rec, 28)
+    // Smoother: conserves total intensity, lowers a spike.
+    var spike = nifti_volume_new(nx, ny, nz, 1, 268435456)
+    nifti_volume_set_spacing(&!spike, 2.0, 2.0, 2.0, 1.5)
+    let peak_idx = 16 + nx * 16 + nx * ny * 12
+    if nifti_volume_set(&!spike, peak_idx, 1000.0) != 0 { bad = bad + 1 }
+    bad = bad + expect(coreg_box_smooth(&!spike, &!scratch, 2) == CVOL_OK, 29)
+    var tot = 0.0
+    var mx = 0.0
+    var i: i64 = 0
+    while i < nx * ny * nz {
+        let v = nifti_volume_at(&spike, i)
+        tot = tot + v
+        if v > mx { mx = v }
+        i = i + 1
+    }
+    bad = bad + expect(near(tot, 1000.0, 1.0e-6), 30)
+    bad = bad + expect(mx < 500.0 && mx > 0.0, 31)
+    numeric_buffer_close(p0)
+    numeric_buffer_close(pt)
+    numeric_buffer_close(pout)
+    numeric_buffer_close(cand)
+    numeric_buffer_close(scratch)
+    nifti_volume_close(fixed)
+    nifti_volume_close(mov_inv)
+    nifti_volume_close(fm1)
+    nifti_volume_close(mm1)
+    nifti_volume_close(fbox)
+    nifti_volume_close(mbox)
+    nifti_volume_close(spike)
+    bad
+}
+
 fn main() -> i32 with IO, Alloc, Mut, Panic, Div {
     var bad = 0
     bad = bad + check_scores_and_recovery()
+    bad = bad + check_v2()
     if bad == 0 {
         print("B8_COREG_OK\n")
         return 0
