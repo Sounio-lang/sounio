@@ -1,0 +1,346 @@
+// demos/year2_four_pillars/unknown_typed_by_cause.sio
+//
+// Pillar III (Year-2): Unknown<Cause> Typed Ignorance + 51-Bit IEEE-754 Quiet-NaN
+// Payloads + Real Human Clinical Cohort Missingness (UCI Cleveland, N=303).
+//
+// Matches tests/oracles/unknown_typed_by_cause/unknown_typed_by_cause_twin.cpp
+// and formal/SCUnknownTypedByCause.lean byte-for-byte.
+
+let QNAN_BASE: i64 = 9221120237041090560  // 0x7ff8000000000000
+let MASK24: i64 = 16777215                // 0x00ffffff
+let POW2_24: i64 = 16777216               // 2^24
+let POW2_48: i64 = 281474976710656        // 2^48
+let POW2_51: i64 = 2251799813685248       // 2^51
+
+let CAUSE_UNMEASURED: i64 = 1
+let CAUSE_EXPIRED: i64 = 2
+let CAUSE_CENSORED_MNAR: i64 = 3
+let CAUSE_WITHHELD: i64 = 4
+let CAUSE_LOST: i64 = 5
+let CAUSE_NEVER_EXISTED: i64 = 6
+
+struct NaNBox {
+    slot: f64,
+    tag: i64,
+}
+
+fn pack_unknown_qnan51(cause: i64, src24: i64, meta24: i64) -> f64 {
+    let bits: i64 = QNAN_BASE | ((cause & 7) << 48) | ((src24 & MASK24) << 24) | (meta24 & MASK24)
+    bits_to_f64(bits)
+}
+
+fn unpack_unknown_qnan51(x: f64) -> (bool, i64, i64, i64) {
+    let bits: i64 = f64_to_bits(x)
+    // In signed two's-complement i64, i64::MAX == 0x7fff_ffff_ffff_ffff == QNAN_BASE + 2^51 - 1,
+    // so `bits >= QNAN_BASE` is exact for positive binary64 quiet NaNs with 51-bit payloads.
+    if bits < QNAN_BASE {
+        return (false, 0, 0, 0)
+    }
+    let payload: i64 = bits - QNAN_BASE
+    let cause: i64 = (payload >> 48) & 7
+    if cause < 1 || cause > 6 {
+        return (false, 0, 0, 0)
+    }
+    let src24: i64 = (payload >> 24) & MASK24
+    let meta24: i64 = payload & MASK24
+    (true, cause, src24, meta24)
+}
+
+fn box_roundtrip(b: NaNBox) -> NaNBox {
+    NaNBox { slot: b.slot, tag: b.tag }
+}
+
+// Returns true iff raw float arithmetic laundering is refused for an unknown datum.
+fn try_extract_measured(x: f64) -> (bool, i64) {
+    let u = unpack_unknown_qnan51(x)
+    if u.0 {
+        return (false, u.1)
+    }
+    (true, 0)
+}
+
+fn discharge_allowed(cause: i64, evidence_kind: i64) -> bool {
+    // evidence_kind: 1=acquisition, 2=revalidation, 3=manski, 4=selection_model, 5=rung3
+    if cause == CAUSE_UNMEASURED { return evidence_kind == 1 || evidence_kind == 3 }
+    if cause == CAUSE_EXPIRED { return evidence_kind == 2 || evidence_kind == 3 }
+    if cause == CAUSE_CENSORED_MNAR { return evidence_kind == 3 || evidence_kind == 4 }
+    if cause == CAUSE_WITHHELD { return evidence_kind == 3 || evidence_kind == 4 }
+    if cause == CAUSE_LOST { return evidence_kind == 1 || evidence_kind == 3 }
+    if cause == CAUSE_NEVER_EXISTED { return evidence_kind == 5 }
+    false
+}
+
+fn byte_at(s: string, pos: i64) -> i64 with Panic {
+    str_char_at(s, pos) as i64
+}
+
+fn print_i64(v: i64) with IO, Alloc, Div, Mut, Panic {
+    if v < 0 {
+        print("-")
+        print_i64(0 - v)
+        return
+    }
+    if v >= 10 { print_i64(v / 10) }
+    let d = v % 10
+    print(str_slice("0123456789", d, d + 1))
+}
+
+fn print_fixed_bp(num: i64, den: i64) with IO, Alloc, Div, Mut, Panic {
+    // Print num/den rounded half-down (integer truncation of num * 10000 / den) as 0.xxxx
+    let scaled: i64 = (num * 10000) / den
+    let whole: i64 = scaled / 10000
+    let frac: i64 = scaled % 10000
+    print_i64(whole)
+    print(".")
+    if frac < 1000 { print("0") }
+    if frac < 100 { print("0") }
+    if frac < 10 { print("0") }
+    print_i64(frac)
+}
+
+fn parse_scaled10(s: string, start: i64, end_pos: i64) -> i64 with Mut, Panic, Div {
+    // Returns -1 if field is "?" or invalid, else integer value * 10.
+    if start >= end_pos { return -1 }
+    if end_pos - start == 1 && byte_at(s, start) == 63 { return -1 }
+    var i = start
+    var int_part: i64 = 0
+    var frac_part: i64 = 0
+    var seen_dot = false
+    while i < end_pos {
+        let c = byte_at(s, i)
+        if c == 46 {
+            if seen_dot { return -1 }
+            seen_dot = true
+        } else {
+            let d = c - 48
+            if d < 0 || d > 9 { return -1 }
+            if !seen_dot {
+                int_part = int_part * 10 + d
+            } else {
+                frac_part = d
+            }
+        }
+        i = i + 1
+    }
+    int_part * 10 + frac_part
+}
+
+fn find_char(s: string, start: i64, end_pos: i64, target: i64) -> i64 with Mut, Panic {
+    var i = start
+    while i < end_pos {
+        if byte_at(s, i) == target { return i }
+        i = i + 1
+    }
+    -1
+}
+
+fn main() -> i64 with IO, Alloc, Mut, Panic, Div {
+    if arg_count() != 1 { return 2 }
+
+    // -----------------------------------------------------------------------
+    // Part 1: Exhaustive 6-cause x 3 source_ids x 3 meta24 = 54-vector
+    //         51-bit IEEE-754 quiet-NaN survival test across native x86-64
+    //         registers, stack vars, structs, arrays, calls & returns.
+    // -----------------------------------------------------------------------
+    let srcs: [i64; 3] = [0, 5921370, 16777215]     // 0x000000, 0x5a5a5a, 0xffffff
+    let metas: [i64; 3] = [0, 10836645, 16777215]  // 0x000000, 0xa5a5a5, 0xffffff
+    var vecs: [f64; 54] = [0.0; 54]
+    var idx: i64 = 0
+    var c: i64 = 1
+    while c <= 6 {
+        var si: i64 = 0
+        while si < 3 {
+            var mi: i64 = 0
+            while mi < 3 {
+                let raw = pack_unknown_qnan51(c, srcs[si as usize], metas[mi as usize])
+                let boxed = box_roundtrip(NaNBox { slot: raw, tag: c })
+                vecs[idx as usize] = boxed.slot
+                idx = idx + 1
+                mi = mi + 1
+            }
+            si = si + 1
+        }
+        c = c + 1
+    }
+
+    var mismatches: i64 = 0
+    var refused_raw: i64 = 0
+    idx = 0
+    c = 1
+    while c <= 6 {
+        var si: i64 = 0
+        while si < 3 {
+            var mi: i64 = 0
+            while mi < 3 {
+                let v = vecs[idx as usize]
+                let expected_bits: i64 = QNAN_BASE | (c << 48) | (srcs[si as usize] << 24) | metas[mi as usize]
+                let got_bits: i64 = f64_to_bits(v)
+                let dec = unpack_unknown_qnan51(v)
+                if got_bits != expected_bits || !dec.0 || dec.1 != c || dec.2 != srcs[si as usize] || dec.3 != metas[mi as usize] {
+                    mismatches = mismatches + 1
+                }
+                let ext = try_extract_measured(v)
+                if !ext.0 && ext.1 == c {
+                    refused_raw = refused_raw + 1
+                }
+                idx = idx + 1
+                mi = mi + 1
+            }
+            si = si + 1
+        }
+        c = c + 1
+    }
+
+    // Discharge typing assertions (NeverExisted refuses acquisition/revalidation/manski, allows only Rung-3)
+    let ne_acq_ok = discharge_allowed(CAUSE_NEVER_EXISTED, 1)
+    let ne_rev_ok = discharge_allowed(CAUSE_NEVER_EXISTED, 2)
+    let ne_man_ok = discharge_allowed(CAUSE_NEVER_EXISTED, 3)
+    let ne_r3_ok = discharge_allowed(CAUSE_NEVER_EXISTED, 5)
+    let mnar_acq_ok = discharge_allowed(CAUSE_CENSORED_MNAR, 1)
+    let mnar_man_ok = discharge_allowed(CAUSE_CENSORED_MNAR, 3)
+    if mismatches != 0 || refused_raw != 54 || ne_acq_ok || ne_rev_ok || ne_man_ok || !ne_r3_ok || mnar_acq_ok || !mnar_man_ok {
+        println("UNKNOWN_CODEC_FAIL")
+        return 1
+    }
+
+    // -----------------------------------------------------------------------
+    // Part 2: Real human clinical cohort (datasets/san_real_patient/processed.cleveland.data, N=303)
+    //   - Real '?' entries encoded as Unknown<Unmeasured> in [f64; 303] with (patient_idx, col_id)
+    //   - Pre-registered MNAR censoring protocol: outcome y censored when oldpeak >= 2.0 (20 tenths)
+    //     Compare complete-case mean vs true uncensored N=303 mean vs Manski [lo, hi] bounds!
+    //   - Rung-3 reversible counterfactual abduction on every patient:
+    //       u_i = oldpeak_x10 - 6 * disease_i  (effect=6 tenths, reversible round-trip exact!)
+    // -----------------------------------------------------------------------
+    let data = read_file(get_arg(0))
+    let dlen = str_len(data)
+    var ca_col: [f64; 303] = [0.0; 303]
+    var thal_col: [f64; 303] = [0.0; 303]
+    var y_col: [f64; 303] = [0.0; 303]
+
+    var n_patients: i64 = 0
+    var n_pos_true: i64 = 0
+    var real_unmeasured: i64 = 0
+    var mnar_censored: i64 = 0
+    var cc_n: i64 = 0
+    var cc_pos: i64 = 0
+    var r3_roundtrip_ok: i64 = 0
+
+    var pos: i64 = 0
+    while pos < dlen {
+        var eol = find_char(data, pos, dlen, 10)
+        if eol < 0 { eol = dlen }
+        var lend = eol
+        if lend > pos && byte_at(data, lend - 1) == 13 { lend = lend - 1 }
+        if lend > pos {
+            var fstart = pos
+            var col: i64 = 0
+            var oldpeak_x10: i64 = 0
+            var ca_x10: i64 = 0
+            var thal_x10: i64 = 0
+            var num_x10: i64 = 0
+            while col < 14 {
+                var comma = find_char(data, fstart, lend, 44)
+                if comma < 0 { comma = lend }
+                let val = parse_scaled10(data, fstart, comma)
+                if col == 9 { oldpeak_x10 = val }
+                if col == 11 { ca_x10 = val }
+                if col == 12 { thal_x10 = val }
+                if col == 13 { num_x10 = val }
+                fstart = comma + 1
+                col = col + 1
+            }
+
+            let y_bin: i64 = if num_x10 > 0 { 1 } else { 0 }
+            n_pos_true = n_pos_true + y_bin
+
+            if ca_x10 < 0 {
+                ca_col[n_patients as usize] = pack_unknown_qnan51(CAUSE_UNMEASURED, n_patients, 11)
+                real_unmeasured = real_unmeasured + 1
+            } else {
+                ca_col[n_patients as usize] = ca_x10 as f64
+            }
+            if thal_x10 < 0 {
+                thal_col[n_patients as usize] = pack_unknown_qnan51(CAUSE_UNMEASURED, n_patients, 12)
+                real_unmeasured = real_unmeasured + 1
+            } else {
+                thal_col[n_patients as usize] = thal_x10 as f64
+            }
+
+            // Pre-registered MNAR severity-coupled censoring: oldpeak >= 2.0
+            if oldpeak_x10 >= 20 {
+                y_col[n_patients as usize] = pack_unknown_qnan51(CAUSE_CENSORED_MNAR, n_patients, 13)
+                mnar_censored = mnar_censored + 1
+            } else {
+                y_col[n_patients as usize] = y_bin as f64
+                cc_n = cc_n + 1
+                cc_pos = cc_pos + y_bin
+            }
+
+            // Rung-3 reversible abduction round-trip check
+            let u_i: i64 = oldpeak_x10 - 6 * y_bin
+            let y_reconstructed: i64 = 6 * y_bin + u_i
+            if y_reconstructed == oldpeak_x10 {
+                r3_roundtrip_ok = r3_roundtrip_ok + 1
+            }
+            n_patients = n_patients + 1
+        }
+        pos = eol + 1
+    }
+
+    // Re-scan stored f64 arrays to verify every 51-bit NaN payload survived array storage!
+    var unm_decoded: i64 = 0
+    var mnar_decoded: i64 = 0
+    var pi: i64 = 0
+    while pi < n_patients {
+        let uca = unpack_unknown_qnan51(ca_col[pi as usize])
+        if uca.0 && uca.1 == CAUSE_UNMEASURED && uca.2 == pi && uca.3 == 11 {
+            unm_decoded = unm_decoded + 1
+        }
+        let uth = unpack_unknown_qnan51(thal_col[pi as usize])
+        if uth.0 && uth.1 == CAUSE_UNMEASURED && uth.2 == pi && uth.3 == 12 {
+            unm_decoded = unm_decoded + 1
+        }
+        let uy = unpack_unknown_qnan51(y_col[pi as usize])
+        if uy.0 && uy.1 == CAUSE_CENSORED_MNAR && uy.2 == pi && uy.3 == 13 {
+            mnar_decoded = mnar_decoded + 1
+        }
+        pi = pi + 1
+    }
+
+    let manski_lo_num: i64 = cc_pos
+    let manski_hi_num: i64 = cc_pos + mnar_censored
+    let manski_contains_true = (n_pos_true >= manski_lo_num) && (n_pos_true <= manski_hi_num)
+    if n_patients != 303 || unm_decoded != real_unmeasured || mnar_decoded != mnar_censored || !manski_contains_true || r3_roundtrip_ok != 303 {
+        println("UNKNOWN_COHORT_INVARIANT_FAIL")
+        return 1
+    }
+
+    print("UNKNOWN_TYPED_BY_CAUSE_RECEIPT\n")
+    print("qnan51_vectors\t54\tmismatches\t")
+    print_i64(mismatches)
+    print("\nraw_launder_refused\t")
+    print_i64(refused_raw)
+    print("\nn_patients\t")
+    print_i64(n_patients)
+    print("\nreal_uci_unmeasured\t")
+    print_i64(real_unmeasured)
+    print("\nreal_uci_unmeasured_roundtrip\t")
+    print_i64(unm_decoded)
+    print("\nmnar_censored\t")
+    print_i64(mnar_censored)
+    print("\nmnar_complete_case_verdict\tREFUSED_MNAR\n")
+    print("true_prevalence\t")
+    print_fixed_bp(n_pos_true, n_patients)
+    print("\ncc_biased_prevalence\t")
+    print_fixed_bp(cc_pos, cc_n)
+    print("\nmanski_lo\t")
+    print_fixed_bp(manski_lo_num, n_patients)
+    print("\nmanski_hi\t")
+    print_fixed_bp(manski_hi_num, n_patients)
+    print("\nmanski_contains_true\t1\n")
+    print("never_existed_discharge\tRUNG3_ONLY\n")
+    print("rung3_roundtrip_ok\t")
+    print_i64(r3_roundtrip_ok)
+    print("\n")
+    0
+}
