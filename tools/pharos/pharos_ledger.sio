@@ -1,0 +1,426 @@
+// tools/pharos/pharos_ledger.sio
+//
+// Pillar I (Year-2): Pharos Executable Loss Ledger & Certificate Emitter.
+// Matches tests/oracles/pharos/pharos_ledger_twin.cpp and formal/SCPharosLossLedger.lean
+// byte-for-byte on verdicts, SHA-256-bound certificates, and exit codes:
+//   0 = ADMITTED / census OK / diff clean
+//   1 = REFUSED_BUDGET / diff non-empty
+//   2 = REFUSED_SILENCE (unregistered pass or observed loss exceeding pass ceiling)
+//   3 = malformed input / CLI usage error
+
+use crypto::sha256::{
+    SHA256State, SHA256Digest,
+    sha256_init, sha256_update_byte, sha256_finalize, sha256_digest_byte
+}
+
+fn byte_at(s: string, pos: i64) -> i64 with Panic {
+    str_char_at(s, pos) as i64
+}
+
+fn print_i64(v: i64) with IO, Alloc, Div, Mut, Panic {
+    if v < 0 {
+        print("-")
+        print_i64(0 - v)
+        return
+    }
+    if v >= 10 { print_i64(v / 10) }
+    let d = v % 10
+    print(str_slice("0123456789", d, d + 1))
+}
+
+fn hash_str(st: &!SHA256State, text: string) with Mut, Panic, Div {
+    let n = str_len(text)
+    var i: i64 = 0
+    while i < n {
+        sha256_update_byte(&!(*st), byte_at(text, i))
+        i = i + 1
+    }
+}
+
+fn hash_i64(st: &!SHA256State, v: i64) with Mut, Panic, Div {
+    if v < 0 {
+        sha256_update_byte(&!(*st), 45)
+        hash_i64(&!(*st), 0 - v)
+        return
+    }
+    if v >= 10 { hash_i64(&!(*st), v / 10) }
+    sha256_update_byte(&!(*st), 48 + (v % 10))
+}
+
+fn emit_and_hash_str(st: &!SHA256State, text: string) with IO, Mut, Panic, Div {
+    print(text)
+    hash_str(&!(*st), text)
+}
+
+fn emit_and_hash_i64(st: &!SHA256State, v: i64) with IO, Alloc, Mut, Panic, Div {
+    print_i64(v)
+    hash_i64(&!(*st), v)
+}
+
+fn print_hex_byte(b: i64) with IO, Alloc, Div {
+    let hi = (b >> 4) & 15
+    let lo = b & 15
+    print(str_slice("0123456789abcdef", hi, hi + 1))
+    print(str_slice("0123456789abcdef", lo, lo + 1))
+}
+
+fn grade_name(rank: i64) -> string {
+    if rank == 0 { return "loss-free" }
+    if rank == 1 { return "rounding-shift" }
+    if rank == 2 { return "reassociation" }
+    if rank == 3 { return "precision-demotion" }
+    if rank == 4 { return "provenance-collapse" }
+    "unaccounted-silence"
+}
+
+fn parse_decimal(s: string, start: i64, end_pos: i64) -> i64 with Mut, Panic, Div {
+    if start >= end_pos { return -1 }
+    var i = start
+    var acc: i64 = 0
+    while i < end_pos {
+        let d = byte_at(s, i) - 48
+        if d < 0 || d > 9 || acc > 214748364 { return -1 }
+        acc = acc * 10 + d
+        i = i + 1
+    }
+    acc
+}
+
+fn is_hex64(s: string) -> bool with Mut, Panic {
+    if str_len(s) != 64 { return false }
+    var i: i64 = 0
+    while i < 64 {
+        let c = byte_at(s, i)
+        let ok = (c >= 48 && c <= 57) || (c >= 97 && c <= 102)
+        if !ok { return false }
+        i = i + 1
+    }
+    true
+}
+
+// Returns (rank, bits) or (-1, 0) on parse failure.
+fn parse_grade(s: string, bits_override: i64) -> (i64, i64) with Mut, Panic, Div {
+    if str_eq(s, "loss-free") { return (0, 53) }
+    if str_eq(s, "rounding-shift") { return (1, 53) }
+    if str_eq(s, "reassociation") { return (2, 53) }
+    if str_eq(s, "precision-demotion") {
+        if bits_override <= 0 || bits_override > 113 { return (-1, 0) }
+        return (3, bits_override)
+    }
+    let n = str_len(s)
+    if n > 19 && str_eq(str_slice(s, 0, 19), "precision-demotion:") {
+        let v = parse_decimal(s, 19, n)
+        if v <= 0 || v > 113 { return (-1, 0) }
+        return (3, v)
+    }
+    if str_eq(s, "provenance-collapse") { return (4, 0) }
+    if str_eq(s, "unaccounted-silence") { return (5, 0) }
+    (-1, 0)
+}
+
+fn loss_le(ra: i64, ba: i64, rb: i64, bb: i64) -> bool {
+    if ra == 3 && rb == 3 { return bb <= ba }
+    ra <= rb
+}
+
+fn loss_compose(ra: i64, ba: i64, rb: i64, bb: i64) -> (i64, i64) {
+    if ra == 5 || rb == 5 { return (5, 0) }
+    if ra == 4 || rb == 4 { return (4, 0) }
+    if ra == 3 && rb == 3 {
+        let m = if ba < bb { ba } else { bb }
+        return (3, m)
+    }
+    if ra == 3 { return (3, ba) }
+    if rb == 3 { return (3, bb) }
+    if ra == 2 || rb == 2 { return (2, 53) }
+    if ra == 1 || rb == 1 { return (1, 53) }
+    (0, 53)
+}
+
+// Factual closed-world census of all 50 self-hosted/ir/*.sio modules on origin/main (9304ba4433).
+// Returns (max_rank, min_bits) or (-1, 0) if unregistered.
+fn ir_census_lookup(p: string) -> (i64, i64) {
+    if str_eq(p, "self-hosted/ir/algebra.sio") { return (0, 53) }
+    if str_eq(p, "self-hosted/ir/alias_analysis.sio") { return (0, 53) }
+    if str_eq(p, "self-hosted/ir/arena_v2_shadow.sio") { return (0, 53) }
+    if str_eq(p, "self-hosted/ir/arena_v2_soir_bridge.sio") { return (0, 53) }
+    if str_eq(p, "self-hosted/ir/async_lower.sio") { return (0, 53) }
+    if str_eq(p, "self-hosted/ir/auto_vectorize.sio") { return (2, 53) }
+    if str_eq(p, "self-hosted/ir/cfg.sio") { return (0, 53) }
+    if str_eq(p, "self-hosted/ir/closure.sio") { return (0, 53) }
+    if str_eq(p, "self-hosted/ir/const_prop.sio") { return (1, 53) }
+    if str_eq(p, "self-hosted/ir/constant_fold.sio") { return (1, 53) }
+    if str_eq(p, "self-hosted/ir/dce.sio") { return (0, 53) }
+    if str_eq(p, "self-hosted/ir/dead_code.sio") { return (0, 53) }
+    if str_eq(p, "self-hosted/ir/dep_graph.sio") { return (0, 53) }
+    if str_eq(p, "self-hosted/ir/disasm.sio") { return (0, 53) }
+    if str_eq(p, "self-hosted/ir/effects.sio") { return (0, 53) }
+    if str_eq(p, "self-hosted/ir/effects_self_test_runner.sio") { return (0, 53) }
+    if str_eq(p, "self-hosted/ir/effects_t03_probe.sio") { return (0, 53) }
+    if str_eq(p, "self-hosted/ir/egraph.sio") { return (2, 53) }
+    if str_eq(p, "self-hosted/ir/incremental.sio") { return (0, 53) }
+    if str_eq(p, "self-hosted/ir/inline.sio") { return (0, 53) }
+    if str_eq(p, "self-hosted/ir/ir.sio") { return (0, 53) }
+    if str_eq(p, "self-hosted/ir/knight_ir.sio") { return (0, 53) }
+    if str_eq(p, "self-hosted/ir/layout.sio") { return (0, 53) }
+    if str_eq(p, "self-hosted/ir/locality.sio") { return (0, 53) }
+    if str_eq(p, "self-hosted/ir/loop_opt.sio") { return (2, 53) }
+    if str_eq(p, "self-hosted/ir/lower.sio") { return (0, 53) }
+    if str_eq(p, "self-hosted/ir/memory_analysis.sio") { return (0, 53) }
+    if str_eq(p, "self-hosted/ir/mod.sio") { return (0, 53) }
+    if str_eq(p, "self-hosted/ir/module_cache.sio") { return (0, 53) }
+    if str_eq(p, "self-hosted/ir/normalize.sio") { return (0, 53) }
+    if str_eq(p, "self-hosted/ir/numeric_payload.sio") { return (0, 53) }
+    if str_eq(p, "self-hosted/ir/numeric_payload_wire.sio") { return (0, 53) }
+    if str_eq(p, "self-hosted/ir/opt_cleanup.sio") { return (2, 53) }
+    if str_eq(p, "self-hosted/ir/opt_strategy.sio") { return (0, 53) }
+    if str_eq(p, "self-hosted/ir/optimize.sio") { return (0, 53) }
+    if str_eq(p, "self-hosted/ir/profile.sio") { return (0, 53) }
+    if str_eq(p, "self-hosted/ir/reach_probe_runner.sio") { return (0, 53) }
+    if str_eq(p, "self-hosted/ir/reach_self_test_runner.sio") { return (0, 53) }
+    if str_eq(p, "self-hosted/ir/reachability.sio") { return (0, 53) }
+    if str_eq(p, "self-hosted/ir/rebracket_authority_self_test_runner.sio") { return (2, 53) }
+    if str_eq(p, "self-hosted/ir/serialize.sio") { return (0, 53) }
+    if str_eq(p, "self-hosted/ir/soir_reader.sio") { return (0, 53) }
+    if str_eq(p, "self-hosted/ir/soir_v6_reader.sio") { return (0, 53) }
+    if str_eq(p, "self-hosted/ir/soir_v6_writer.sio") { return (0, 53) }
+    if str_eq(p, "self-hosted/ir/soir_writer.sio") { return (0, 53) }
+    if str_eq(p, "self-hosted/ir/ssa.sio") { return (0, 53) }
+    if str_eq(p, "self-hosted/ir/stream_reach.sio") { return (0, 53) }
+    if str_eq(p, "self-hosted/ir/stream_reach_self_test_runner.sio") { return (0, 53) }
+    if str_eq(p, "self-hosted/ir/tailcall.sio") { return (0, 53) }
+    if str_eq(p, "self-hosted/ir/verify.sio") { return (0, 53) }
+    (-1, 0)
+}
+
+fn find_char(s: string, start: i64, end_pos: i64, target: i64) -> i64 with Mut, Panic {
+    var i = start
+    while i < end_pos {
+        if byte_at(s, i) == target { return i }
+        i = i + 1
+    }
+    -1
+}
+
+fn cmd_census(list_path: string) -> i64 with IO, Alloc, Mut, Panic, Div {
+    let data = read_file(list_path)
+    let len = str_len(data)
+    if len == 0 { return 3 }
+    var pos: i64 = 0
+    var total: i64 = 0
+    var unaccounted: i64 = 0
+    while pos < len {
+        var eol = find_char(data, pos, len, 10)
+        if eol < 0 { eol = len }
+        var line_end = eol
+        if line_end > pos && byte_at(data, line_end - 1) == 13 {
+            line_end = line_end - 1
+        }
+        if line_end > pos {
+            let path = str_slice(data, pos, line_end)
+            let entry = ir_census_lookup(path)
+            if entry.0 < 0 {
+                unaccounted = unaccounted + 1
+                print("UNACCOUNTED\t")
+                print(path)
+                print("\n")
+            }
+            total = total + 1
+        }
+        pos = eol + 1
+    }
+    if total == 0 { return 3 }
+    if unaccounted > 0 {
+        print("PHAROS_CENSUS\tREFUSED_SILENCE\ttotal=")
+        print_i64(total)
+        print("\tregistered=50\tunaccounted=")
+        print_i64(unaccounted)
+        print("\n")
+        return 2
+    }
+    print("PHAROS_CENSUS\tOK\ttotal=")
+    print_i64(total)
+    print("\tregistered=50\tunaccounted=0\n")
+    0
+}
+
+// Parse one TSV line: pass_path \t site_id \t observed_grade \t bits
+// Returns (ok, site_id, eff_rank, eff_bits)
+fn eval_trace_line(line: string) -> (bool, i64, i64, i64) with Alloc, Mut, Panic, Div {
+    let n = str_len(line)
+    let t1 = find_char(line, 0, n, 9)
+    if t1 < 0 { return (false, 0, 0, 0) }
+    let t2 = find_char(line, t1 + 1, n, 9)
+    if t2 < 0 { return (false, 0, 0, 0) }
+    let t3 = find_char(line, t2 + 1, n, 9)
+    if t3 < 0 { return (false, 0, 0, 0) }
+    if find_char(line, t3 + 1, n, 9) >= 0 { return (false, 0, 0, 0) }
+
+    let pass_path = str_slice(line, 0, t1)
+    let site_id = parse_decimal(line, t1 + 1, t2)
+    let grade_str = str_slice(line, t2 + 1, t3)
+    let bits = parse_decimal(line, t3 + 1, n)
+    if site_id < 0 || bits < 0 { return (false, 0, 0, 0) }
+    let obs = parse_grade(grade_str, bits)
+    if obs.0 < 0 { return (false, 0, 0, 0) }
+
+    let ceil = ir_census_lookup(pass_path)
+    if ceil.0 >= 0 && loss_le(obs.0, obs.1, ceil.0, ceil.1) {
+        return (true, site_id, obs.0, obs.1)
+    }
+    (true, site_id, 5, 0)
+}
+
+fn cmd_verify(trace_path: string, budget_str: string, elf_sha: string) -> i64 with IO, Alloc, Mut, Panic, Div {
+    if !is_hex64(elf_sha) { return 3 }
+    let budget = parse_grade(budget_str, 53)
+    if budget.0 < 0 { return 3 }
+    let data = read_file(trace_path)
+    let len = str_len(data)
+    var pos: i64 = 0
+    var pass_count: i64 = 0
+    var tot_rank: i64 = 0
+    var tot_bits: i64 = 53
+    var first_breach: i64 = -1
+    var breach_rank: i64 = 0
+
+    while pos < len {
+        var eol = find_char(data, pos, len, 10)
+        if eol < 0 { eol = len }
+        var line_end = eol
+        if line_end > pos && byte_at(data, line_end - 1) == 13 {
+            line_end = line_end - 1
+        }
+        if line_end > pos {
+            let line = str_slice(data, pos, line_end)
+            let ev = eval_trace_line(line)
+            if !ev.0 { return 3 }
+            let comp = loss_compose(tot_rank, tot_bits, ev.2, ev.3)
+            tot_rank = comp.0
+            tot_bits = comp.1
+            if first_breach < 0 && !loss_le(ev.2, ev.3, budget.0, budget.1) {
+                first_breach = pass_count
+                breach_rank = ev.2
+            }
+            pass_count = pass_count + 1
+        }
+        pos = eol + 1
+    }
+
+    var verdict = "ADMITTED"
+    var rc: i64 = 0
+    if budget.0 >= 5 || tot_rank == 5 {
+        verdict = "REFUSED_SILENCE"
+        rc = 2
+    } else if !loss_le(tot_rank, tot_bits, budget.0, budget.1) {
+        verdict = "REFUSED_BUDGET"
+        rc = 1
+    }
+
+    var st = sha256_init()
+    emit_and_hash_str(&!st, "PHAROS_CERT_V1\n")
+    emit_and_hash_str(&!st, "elf_sha256\t")
+    emit_and_hash_str(&!st, elf_sha)
+    emit_and_hash_str(&!st, "\npass_count\t")
+    emit_and_hash_i64(&!st, pass_count)
+    emit_and_hash_str(&!st, "\nmax_budget\t")
+    emit_and_hash_str(&!st, grade_name(budget.0))
+    emit_and_hash_str(&!st, "\naccumulated_loss\t")
+    emit_and_hash_str(&!st, grade_name(tot_rank))
+    emit_and_hash_str(&!st, "\ndominant_mantissa_bits\t")
+    let dom_bits = if tot_rank == 3 { tot_bits } else { 53 }
+    emit_and_hash_i64(&!st, dom_bits)
+    emit_and_hash_str(&!st, "\nbreach_index\t")
+    let bi = if rc == 1 { first_breach } else { -1 }
+    emit_and_hash_i64(&!st, bi)
+    emit_and_hash_str(&!st, "\nbreach_grade\t")
+    let bg = if rc == 1 { grade_name(breach_rank) } else { "none" }
+    emit_and_hash_str(&!st, bg)
+    emit_and_hash_str(&!st, "\nverdict\t")
+    emit_and_hash_str(&!st, verdict)
+    emit_and_hash_str(&!st, "\n")
+
+    let dig: SHA256Digest = sha256_finalize(st)
+    print("cert_sha256\t")
+    var k: i32 = 0
+    while k < 32 {
+        print_hex_byte(sha256_digest_byte(&dig, k))
+        k = k + 1
+    }
+    print("\n")
+    rc
+}
+
+fn cmd_diff(clean_path: string, planted_path: string) -> i64 with IO, Alloc, Mut, Panic, Div {
+    let dc = read_file(clean_path)
+    let dp = read_file(planted_path)
+    let nc = str_len(dc)
+    let np = str_len(dp)
+
+    var pc: i64 = 0
+    var pp: i64 = 0
+    var idx: i64 = 0
+    var diffs: i64 = 0
+
+    while true {
+        while pc < nc && (byte_at(dc, pc) == 10 || byte_at(dc, pc) == 13) { pc = pc + 1 }
+        while pp < np && (byte_at(dp, pp) == 10 || byte_at(dp, pp) == 13) { pp = pp + 1 }
+        if pc >= nc && pp >= np { break }
+        if pc >= nc || pp >= np { return 3 }
+
+        var ec = find_char(dc, pc, nc, 10)
+        if ec < 0 { ec = nc }
+        var lc_end = ec
+        if lc_end > pc && byte_at(dc, lc_end - 1) == 13 { lc_end = lc_end - 1 }
+        var ep = find_char(dp, pp, np, 10)
+        if ep < 0 { ep = np }
+        var lp_end = ep
+        if lp_end > pp && byte_at(dp, lp_end - 1) == 13 { lp_end = lp_end - 1 }
+
+        let lc = str_slice(dc, pc, lc_end)
+        let lp = str_slice(dp, pp, lp_end)
+        let evc = eval_trace_line(lc)
+        let evp = eval_trace_line(lp)
+        if !evc.0 || !evp.0 { return 3 }
+
+        let same_rank = evc.2 == evp.2
+        let same_bits = if evc.2 == 3 { evc.3 == evp.3 } else { true }
+        if !same_rank || !same_bits {
+            let t1 = find_char(lp, 0, str_len(lp), 9)
+            let p_path = str_slice(lp, 0, t1)
+            print("DIFF\tindex=")
+            print_i64(idx)
+            print("\tsite=")
+            print_i64(evp.1)
+            print("\tpass=")
+            print(p_path)
+            print("\tclean=")
+            print(grade_name(evc.2))
+            print("\tplanted=")
+            print(grade_name(evp.2))
+            print("\n")
+            diffs = diffs + 1
+        }
+        idx = idx + 1
+        pc = ec + 1
+        pp = ep + 1
+    }
+    print("PHAROS_DIFF_COUNT\t")
+    print_i64(diffs)
+    print("\n")
+    if diffs == 0 { 0 } else { 1 }
+}
+
+fn main() -> i64 with IO, Alloc, Mut, Panic, Div {
+    let ac = arg_count()
+    if ac == 2 && str_eq(get_arg(0), "census") {
+        return cmd_census(get_arg(1))
+    }
+    if ac == 4 && str_eq(get_arg(0), "verify") {
+        return cmd_verify(get_arg(1), get_arg(2), get_arg(3))
+    }
+    if ac == 3 && str_eq(get_arg(0), "diff") {
+        return cmd_diff(get_arg(1), get_arg(2))
+    }
+    3
+}
