@@ -51,6 +51,15 @@ def verify(paths, controls):
     missing = (pins.keys() | controls) - set(paths)
     if missing:
         raise ValueError(f"paths missing from harness {sorted(missing)}")
+    # Seven census members are imported modules without a main. Ensure
+    # each remains part of an executable test on Madaros.
+    imported = set()
+    for path in paths:
+        if not path.startswith("tests/run-pass/"):
+            continue
+        if classify(path, controls) not in {"both", "madaros"} or "run-pass" not in header(path):
+            continue
+        imported.update(re.findall(r"^use (imported_\w+)::", Path(path).read_text(), re.M))
     counts = Counter()
     for path in paths:
         route = classify(path, controls)
@@ -63,6 +72,8 @@ def verify(paths, controls):
             raise ValueError(f"{path} route changed from {expected} to {route}")
         if route in {"lean_single", "ignore"} and sha256(Path(path).read_bytes()).hexdigest() != digest:
             raise ValueError(f"{path} excluded source changed, re-evaluate on both engines")
+        if path.startswith("tests/run-pass/imported_") and route == "ignore" and Path(path).stem not in imported:
+            raise ValueError(f"{path} orphaned import fixture")
         counts[route] += 1
     print("Madaros coverage", len(paths), "suite paths, historical 318", dict(counts))
 

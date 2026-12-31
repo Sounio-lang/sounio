@@ -1,1 +1,1 @@
-Run previously unselected suite witnesses under explicit contracts. Check aggregate return values and their neighboring tuple fields on both engines.
+Check direct and staged tuple returns on both native engines. Restore missing suite contracts, verify exact output fixtures and distinguish runtime refusals from compilation failures. Invalidate stale integer facts on nested writes, validate audit and transition targets, and refuse unsupported wide float printing before publishing a trapping executable.
