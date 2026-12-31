@@ -51,7 +51,10 @@ for kind in direct nested; do
                         length(slots)==4 && length(targets)==4 && length(instances)==4 &&
                         length(sites)==n && length(calls)==n && length(results)==n) }
                 ' "$work/log"
-                readelf -h "$exe" >/dev/null
+                # Linux x86-64 ELF, little endian. Workers have coreutils
+                # but may lack binutils. The kernel also loads it below.
+                [[ $(od -An -tx1 -N6 "$exe" | tr -d ' ') == 7f454c460201 ]]
+                [[ $(od -An -tx1 -j18 -N2 "$exe" | tr -d ' ') == 3e00 ]]
                 timeout 10 "$exe" >"$work/out" 2>"$work/err"
                 test ! -s "$work/err"
                 cmp "$work/expect" "$work/out"
