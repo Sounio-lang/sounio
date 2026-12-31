@@ -3003,6 +3003,7 @@ pub fn checker_new() -> Checker with Mut, Panic, Div, Alloc {
 var CHECK_EXPECTED_MONO_ENUM_IDX: i64 = -1
 
 pub fn checker_init_in_place(raw: *mut Checker) with Mut, Panic, Div, Alloc {
+    evidence_reset_sources()
     PERSIST_TOP_COUNT = 0
     // Fresh per Checker instance -- every entry point that allocates one
     // (check_modules_verdict_boot4_with_visibility et al.) calls this once
@@ -9392,6 +9393,7 @@ pub fn checker_collect_items_inplace(c: *mut Checker, items: Option<Box<ItemList
     // ontology subclass relations by name (E009 subsumption). Single shallow
     // pointer write — persists where deep ontology_kernel mutation does not.
     (*c).ontology_items = items
+    evidence_collect_sources(items,true)
     checker_collect_runtime_builtins_inplace(c)
     // Effects first: a `with X` in a signature is resolved while that
     // signature is collected, so X must already be registered even when its
@@ -30337,7 +30339,7 @@ fn checker_model_recovery(c: *mut Checker, e: &Expr, op: i64) -> TypeEntry with 
                         result = ty_i64()
                     } else if cap.kind != TypeKind::TyEvidenceAttempt { break }
                     tag = cap.array_size
-                    if op == 333 && tag >= 256 { break }
+                    if op == 333 && evidence_tag_study(tag) != 0 { break }
                 } else {
                     if (*a).head.kind != ExprKind::ExprIdent { break }
                     let n = (*a).head.name
@@ -30398,11 +30400,11 @@ fn checker_evidence_annotation(c: *mut Checker, base: Name, args: Option<Box<Typ
                 match arg.type_args { Some(_) => break, None => {} }
                 let name = checker_copy_string_list_to_name(arg.path.segments)
                 if pos == 0 {
-                    k = spec_seal_family(name)
+                    k = evidence_named_family(name)
                     if spec_metric_name(k).len == 0 { break }
                 } else if pos == last {
                     match (*a).tail { Some(_) => break, None => {} }
-                    var tag = k
+                    var tag = runtime_study_tag(k)
                     if !name_eq_lit(name,"RuntimeStudy") {
                         var study_id: i64 = 0
                         if name.len < 2 || name.len > 8 || name.buf[0] != 83 || name.buf[1] == 48 { break }
@@ -30465,7 +30467,9 @@ fn checker_study_route(c: *mut Checker, e: &Expr) -> TypeEntry with Mut, Panic, 
                             match (*first).tail {
                                 Some(p) => {
                                     if pos == 1 || (*p).head.ty.kind != TypeKind::TyFiniteWitness { break }
-                                    if (*p).head.ty.array_size != spec_seal_family((*a).label) { break }
+                                    let family = evidence_named_family((*a).label)
+                                    if family > 96 && evidence_receiver(c,(*a).label) < 0 { break }
+                                    if (*p).head.ty.array_size != runtime_study_tag(family) { break }
                                     match (*p).tail { Some(_) => break, None => {} }
                                 }
                                 None => { if pos != 1 { break } }
@@ -30488,6 +30492,13 @@ fn checker_study_route(c: *mut Checker, e: &Expr) -> TypeEntry with Mut, Panic, 
 fn checker_evidence_call(c: *mut Checker, e: &Expr, op: i64) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
     checker_require_effect_mut(c,(*e).span,8,465)
     if op == 345 { return checker_study_route(c,e) }
+    if op == 298 || op == 307 || op == 308 || evidence_runtime_study(op) || evidence_reads_record(op) || evidence_writes_record(op) {
+        let family = evidence_record_family(e,op == 344)
+        if family.len > 0 && spec_seal_family(family) == 0 && evidence_receiver(c,family) < 0 {
+            checker_report_error_at_inplace(c,(*e).span,if op == 298 { 464 } else { 468 },0,0,0)
+            return ty_error()
+        }
+    }
     if op == 298 {
         let pair = spec_finite_evidence(e)
         if pair.0 > 0 { return ty_evidence_packet(TypeKind::TyFiniteWitness,pair.0) }
@@ -30540,16 +30551,18 @@ fn checker_evidence_call(c: *mut Checker, e: &Expr, op: i64) -> TypeEntry with M
                         if op == 299 && t.kind == TypeKind::TyFiniteWitness {
                             return ty_evidence_packet(TypeKind::TyEvidencePayload,t.array_size)
                         }
-                        if op == 332 && t.array_size > 0 && t.array_size < 256 &&
+                        if op == 332 && t.array_size > 0 && evidence_tag_study(t.array_size) == 0 &&
                            (t.kind == TypeKind::TyFiniteWitness || t.kind == TypeKind::TyEvidencePayload) {
                             return ty_i64()
                         }
                         if t.kind == TypeKind::TyEvidencePayload {
-                            if op == 343 && t.array_size >= 256 {
-                                return ty_evidence_packet(TypeKind::TyEvidencePayload,t.array_size%256)
+                            let family = evidence_tag_family(t.array_size)
+                            let fixed = evidence_tag_study(t.array_size) != 0
+                            if op == 343 && fixed {
+                                return ty_evidence_packet(TypeKind::TyEvidencePayload,runtime_study_tag(family))
                             }
-                            if (op == 295 || op == 296) && t.array_size >= 256 { return ty_i64() }
-                            let flag = evidence_flag(t.array_size%256)
+                            if (op == 295 || (op == 296 && family <= 96)) && fixed { return ty_i64() }
+                            let flag = evidence_flag(family)
                             if op == 300 && !flag { return ty_i64() }
                             if op == 301 && flag { return ty_bool() }
                         }
