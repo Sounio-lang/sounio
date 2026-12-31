@@ -30,6 +30,7 @@ pub const SDC_ERR_SHAPE: i64 = 1     // volume/coefficient shape mismatch
 pub const SDC_ERR_BUFFER: i64 = 2    // caller buffer failure
 pub const SDC_ERR_NUMERIC: i64 = 3   // non-finite coefficient or foldover
 pub const SDC_ERR_AFFINE: i64 = 4    // affine not axis-aligned
+pub const SDC_ERR_BUDGET: i64 = 5    // eval budget spent; coeffs hold best-so-far
 
 pub const SDC_MAX_CTRL: i64 = 64     // per-axis control-point cap
 pub const SDC_UMAX_MM: f64 = 8.0     // design displacement bound
@@ -507,7 +508,10 @@ fn sdc_eval_objective(epi: &NiftiVolume, coeffs: &NumericBuffer, ncx: i64, ncy: 
 // maximizing bbr - lambda*bending at the frozen rigid pose.
 // coeffs_out is resized and zero-initialized by this call. A
 // folded final field (1 + du/dpe <= 0 anywhere on the grid)
-// is a numeric refusal.
+// is a numeric refusal. Exhausting max_evals returns
+// SDC_ERR_BUDGET with coeffs_out holding the best field seen
+// (Info fields filled); whether that is usable is the
+// caller's decision.
 pub fn sdc_estimate_field_bbr(epi: &NiftiVolume, ncx: i64, ncy: i64, ncz: i64, pe_axis: i64, verts: &NumericBuffer, normals: &NumericBuffer, n_vertices: i64, rigid: &NumericBuffer, delta_mm: f64, sign: f64, lambda: f64, max_evals: i64, coeffs_out: &!NumericBuffer) -> SdcEstimateInfo with Alloc, Mut, Panic, Div {
     if numeric_buffer_len(rigid) != 6 { return sdc_est_fail(SDC_ERR_SHAPE) }
     if numeric_buffer_len(verts) < 3 * n_vertices || numeric_buffer_len(normals) < 3 * n_vertices { return sdc_est_fail(SDC_ERR_SHAPE) }
@@ -546,7 +550,7 @@ pub fn sdc_estimate_field_bbr(epi: &NiftiVolume, ncx: i64, ncy: i64, ncz: i64, p
                     let cand = old + steps[level as usize] * (if sgn == 0 { 1.0 } else { 0.0 - 1.0 })
                     if abs(cand) <= SDC_UMAX_MM {
                         if evals >= max_evals {
-                            status = SDC_ERR_NUMERIC
+                            status = SDC_ERR_BUDGET
                         } else {
                             if numeric_buffer_set(coeffs_out, ci2, cand) != 0 { status = SDC_ERR_BUFFER }
                             if status == SDC_OK {
@@ -573,7 +577,7 @@ pub fn sdc_estimate_field_bbr(epi: &NiftiVolume, ncx: i64, ncy: i64, ncz: i64, p
         }
         level = level + 1
     }
-    if status == SDC_OK {
+    if status == SDC_OK || status == SDC_ERR_BUDGET {
         var fz: i64 = 0
         while fz < epi.nz && status == SDC_OK {
             var fy: i64 = 0
