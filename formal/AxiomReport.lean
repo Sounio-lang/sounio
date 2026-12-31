@@ -604,3 +604,9 @@ run_cmd do
 #print axioms Sounio.OctonionAlgebra.sedenion_moreno_zero_divisor
 #print axioms Sounio.OctonionAlgebra.sporos_oct_assoc_no_i64_overflow
 #print axioms Sounio.OctonionAlgebra.study606_human_alpha_triad_verified
+#print axioms Sounio.OctonionAlgebra.oct_assoc_xy_zero
+#print axioms Sounio.OctonionAlgebra.oct_ar2_nonlinear_persistence_associator_zero
+#print axioms Sounio.OctonionAlgebra.oct_assoc_time_reversal_odd
+#print axioms Sounio.OctonionAlgebra.oct_detailed_balance_pair_cancel
+#print axioms Sounio.OctonionAlgebra.oct_assoc_time_reversal_norm_eq
+#print axioms Sounio.OctonionAlgebra.kossakowski_relapse_triad_verified

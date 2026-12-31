@@ -1,4 +1,4 @@
-# Verdict Receipt: PhysioNet EEGMMIDB Raw 64-Channel `.edf` Octonion Associator, 16D Sedenion Collapse, Layer-3 `Sporos` Cayley-Dickson Verifier & 4-Specialty Federation (`N = 1,208`)
+# Verdict Receipt: PhysioNet EEGMMIDB Raw 64-Channel `.edf` Octonion Associator, 16D Sedenion Collapse, Layer-3 `Sporos` Cayley-Dickson Verifier & 5-Specialty Federation (`N = 1,209`)
 
 **Date:** `2026-12-31`
 **Pre-registration:** `demos/eeg_octonion_verdict/PREREGISTRATION_2026-12-31.md` (FROZEN before evaluating held-out `Study 606` `S016..S030`)
@@ -16,7 +16,7 @@
 | **`P2`** | **CONFIRMED (Held-Out Unseen Humans `S016..S030`)** | Discovery `Study 505` (`15` pairs): `13` wins (`R02 > R01`), `1` loss, `1` abstention, `mean_delta_rho = +0.1533724180` (`mean_pm = 153`). Locked held-out `Study 606` (`15/15` intact `R01`/`R02` pairs): **`13` wins (`86.7%`), `2` losses, `0` abstentions, `mean_delta_rho = +0.1169235333` (`+11.7%`, `mean_pm = 117`)**. |
 | **`P3`** | **CONFIRMED (`Dd64` vs `f64` Drift)** | **`DD64_MAX_DRIFT = 1472.0000000000`** (`μV⁶`) between `106`-bit `Dd64` (`stdlib/math/dd64.sio`) and plain IEEE-754 `f64` summation across the 119 intact human `.edf` recordings. |
 | **`P4`** | **CONFIRMED (In-Compiler Madaros SCG)** | `eeg_differential_referential_gate.sio`: Madaros(`ok`, `--check-scg`, `--scg-lint`) + 4-way == `'typed num'`. `eeg_floating_ground_unreleased_gate.sio`: Madaros(`E314`, `--check-scg`, `--scg-lint`) + 4-way == `'refused E230'`. |
-| **`P5`** | **CONFIRMED (Twin + `N = 1,208` 4-Specialty Federation)** | EEG C++23 twin: **`TWIN_PASS recs=119 trunc_refused=1 max_diff=5.000e-11 tol=1.000e-09 cert_exact=2/2`**. Haberman C++23 twin: **`HABERMAN_TWIN_PASS rows=153 max_diff=4.957e-11 tol=1.000e-09`**. Blind router `grand_federation_router.sio` (`#4092` `discover_study` + `#4093` `route_study`, zero hardcoded IDs, `strace` single-FD verified: `study606_alpha.evd opens=2`): **`GRAND_FEDERATION_OK cohorts=8 specialties=4 total_humans=1208`**. |
+| **`P5`** | **CONFIRMED (Twin + `N = 1,209` 5-Specialty Federation)** | EEG C++23 twin: **`TWIN_PASS recs=119 trunc_refused=1 max_diff=5.000e-11 tol=1.000e-09 cert_exact=2/2`**. Haberman C++23 twin: **`HABERMAN_TWIN_PASS rows=153 max_diff=4.957e-11 tol=1.000e-09`**. ESM Psychiatry C++23 twin: **`ESM_TWIN_PASS rows=1476 na_refused=4 phases=5 cert_exact=1/1 max_diff=4.957e-11 tol=1.000e-09`**. Blind router `grand_federation_router.sio` (`#4092` `discover_study` + `#4093` `route_study`, zero hardcoded IDs, `strace` single-FD verified): **`GRAND_FEDERATION_OK cohorts=10 specialties=5 total_humans=1209`**. |
 | **`P6`** | **CONFIRMED (Layer-3 `Sporos` 4-Way + Root-A + `ptrace` + `TMR`)** | `octonion_assoc_verify.spb` (`4,263` B, `self_check=OK`, `SPR1_CHECK_OK`). Root-A `x86run` (`sporos-stage1.hex`): valid `exit 0` (`0x40091b`), flipped `exit 1` (`0x40012a`). All 5 cases agree 4-way (`Lean 4 SporosProvLen.lrun`, `sporos_vm`, `sporos_fast`, `sporos_step_audit`): `triad_study606_alpha` (`rc=0`, `AUTHORIZED prov_len=1054163495186034131`), `triad_study606_artin2d` (`rc=2`, `ABSTAIN_COLLINEAR_OR_NOISE prov_len=17085999996013157441`), `sab_reassoc_zero` (`rc=1`, `INVALID_ENCLOSURE`), `sab_minus1` (`rc=1`), `sab_malformed` (`rc=1`). |
 
 ---
@@ -44,6 +44,15 @@ Across all **`437,362`** real human 16-channel stride-4 cortical state pairs (`1
   - `sed_min_energy_ratio = 0.2276413742` (`-77.2%` energy loss)
   - `sed_max_energy_ratio = 1.7439785558` (`+74.4%` phantom energy gain)
   - `sed_gt_1pct = 285,499` pairs (`65.3%`), `sed_gt_10pct = 55,532` pairs (`12.7%`).
+
+---
+
+## 3b. Companion: Motor Execution (`R03`) vs Motor Imagery (`R04`) Audit (`eeg_motor_imagery_audit.sio`)
+
+Across `29` intact paired `(R03, R04)` recordings (`S001..S030`, with `S018` refused fail-closed due to truncated `S018R03.edf`):
+- Discovery (`S001..S015`, `15` pairs): `8/15` `R04 > R03`, `mean_drho = -0.0008314155`.
+- Held-out (`S016..S030`, `14` intact pairs + `1` refused): `9/14` `R04 > R03`, `mean_drho = +0.0375533959`, `mean_dchir = +36773.0403610523`.
+- Surface SCG gate `eeg_motor_imagery_clash_gate.sio`: Madaros `E314` / 5-way SCG `'refused E314'`.
 
 ---
 

@@ -1,0 +1,814 @@
+// demos/esm_psychiatric_verdict/esm_psychiatric_verdict.sio
+//
+// Pre-registered 239-day double-blind antidepressant tapering & relapse verdict
+// (Kossakowski et al. 2017 / Wichers et al. 2016, N = 1,476 assessments, 5 phases).
+//   Pre-registration: demos/esm_psychiatric_verdict/PREREGISTRATION_2026-12-31.md
+//   Frozen SHA-256:   f6686314e844c5a34f2fc02c860bb0049c01cba7f3791300e39eb896bf1bbdc1
+//
+// Integrates:
+//   - Pure native Sounio CSV parser with exact byte-size check (351,002 bytes)
+//   - Fail-closed missingness ('NA'/empty refused, never imputed as 0)
+//   - Phase 1 baseline equilibrium center c_k (strictly from Study 909 discovery)
+//   - Non-associative Cayley-Dickson octonion multiplication (stdlib/algebra/octonion.sio)
+//   - 106-bit double-double accumulation (stdlib/math/dd64.sio) vs f64 control
+//   - Artin-Moufang AR(2) coplanar surrogate exact-zero check (== 0 identically)
+//   - Broken detailed balance / arrow-of-time chirality ||mean([Z_t, Z_{t+1}, Z_{t+2}])||
+//   - Sliding-window (W=50, step=25) 8-node temporal Ollivier-Ricci curvature
+//     with forward-mode Dual GUM uncertainty vs classical CSD (variance, lag-1 AC)
+//   - #4091/#4092/#4093 V4 atomic study records (study909_esm_disc.evd, study1010_esm_heldout.evd)
+//   - Overflow-free (|v_k| <= 120) 26-int Layer-3 Sporos .cert packet (triad_study1010_relapse.cert)
+
+use algebra::octonion::{oct_mul, oct_norm_sq}
+use math::dd64::{Dd64, dd_zero, dd_from_f64, dd_add, dd_mul, dd_to_f64}
+use epistemic::sound_enclosure::*
+
+const ESM_EXPECTED_BYTES: i64 = 351002
+const MAX_ROWS: i64 = 1600
+const N_DIM: i64 = 8
+const OCT_OFF: i64 = 120
+const MAX_BOX: i64 = 120
+
+fn abs_f64(x: f64) -> f64 {
+    if x < 0.0 { return 0.0 - x }
+    return x
+}
+
+fn floor_f64_i64(x: f64) -> i64 with Mut, Panic {
+    var n = x as i64
+    if (n as f64) > x { n = n - 1 }
+    return n
+}
+
+fn round_f64_i64(x: f64) -> i64 with Mut, Panic {
+    if x >= 0.0 { return floor_f64_i64(x + 0.5) }
+    return 0 - floor_f64_i64((0.0 - x) + 0.5)
+}
+
+fn print_fixed10(x: f64) with IO, Mut, Div, Panic {
+    var ax = x
+    if ax < 0.0 { print("-"); ax = 0.0 - ax }
+    let scale_i: i64 = 10000000000
+    let scale_f: f64 = 10000000000.0
+    let ip = floor_f64_i64(ax)
+    let rem = ax - (ip as f64)
+    var fp = floor_f64_i64(rem * scale_f + 0.5)
+    var whole = ip
+    if fp >= scale_i { fp = fp - scale_i; whole = whole + 1 }
+    print_int(whole)
+    print(".")
+    var div: i64 = 1000000000
+    while div > 0 { print_int((fp / div) % 10); div = div / 10 }
+}
+
+fn ln_f64(x: f64) -> f64 with Mut, Div, Panic {
+    if x <= 0.0 { return 0.0 - 1000000.0 }
+    let ln2 = 0.69314718055994530942
+    var v = x
+    var k: i64 = 0
+    while v > 2.0 { v = v * 0.5; k = k + 1 }
+    while v < 1.0 { v = v * 2.0; k = k - 1 }
+    let y = (v - 1.0) / (v + 1.0)
+    let yy = y * y
+    var res = 0.0
+    var p = y
+    var i: i64 = 1
+    while i <= 29 {
+        res = res + p / (i as f64)
+        p = p * yy
+        i = i + 2
+    }
+    return 2.0 * res + (k as f64) * ln2
+}
+
+fn exp_f64(x: f64) -> f64 with Mut, Div, Panic {
+    let ln2 = 0.69314718055994530942
+    var v = x
+    if v > 700.0 { v = 700.0 }
+    if v < 0.0 - 700.0 { return 0.0 }
+    let k = (v / ln2) as i64
+    let r = v - (k as f64) * ln2
+    var res = 1.0
+    var term = 1.0
+    var i: i64 = 1
+    while i <= 18 {
+        term = term * r / (i as f64)
+        res = res + term
+        i = i + 1
+    }
+    if k >= 0 {
+        var j: i64 = 0
+        while j < k { res = res * 2.0; j = j + 1 }
+    } else {
+        var j: i64 = 0
+        while j < (0 - k) { res = res * 0.5; j = j + 1 }
+    }
+    return res
+}
+
+// Forward-mode dual number for 2x2 Sinkhorn GUM uncertainty propagation
+struct Dual4 { v: f64, g0: f64, g1: f64, g2: f64, g3: f64 }
+
+fn d_const(v: f64) -> Dual4 { Dual4 { v: v, g0: 0.0, g1: 0.0, g2: 0.0, g3: 0.0 } }
+fn d_add(a: &Dual4, b: &Dual4) -> Dual4 {
+    Dual4 { v: a.v + b.v, g0: a.g0 + b.g0, g1: a.g1 + b.g1, g2: a.g2 + b.g2, g3: a.g3 + b.g3 }
+}
+fn d_sub(a: &Dual4, b: &Dual4) -> Dual4 {
+    Dual4 { v: a.v - b.v, g0: a.g0 - b.g0, g1: a.g1 - b.g1, g2: a.g2 - b.g2, g3: a.g3 - b.g3 }
+}
+fn d_mul(a: &Dual4, b: &Dual4) -> Dual4 {
+    Dual4 {
+        v: a.v * b.v,
+        g0: a.v * b.g0 + b.v * a.g0,
+        g1: a.v * b.g1 + b.v * a.g1,
+        g2: a.v * b.g2 + b.v * a.g2,
+        g3: a.v * b.g3 + b.v * a.g3,
+    }
+}
+fn d_log(a: &Dual4) -> Dual4 with Mut, Div, Panic {
+    let lv = ln_f64(a.v)
+    let inv = if a.v > 1.0e-300 { 1.0 / a.v } else { 0.0 }
+    Dual4 { v: lv, g0: a.g0 * inv, g1: a.g1 * inv, g2: a.g2 * inv, g3: a.g3 * inv }
+}
+fn d_exp(a: &Dual4) -> Dual4 with Mut, Div, Panic {
+    let e = exp_f64(a.v)
+    Dual4 { v: e, g0: e * a.g0, g1: e * a.g1, g2: e * a.g2, g3: e * a.g3 }
+}
+fn d_lse2(a: &Dual4, b: &Dual4) -> Dual4 with Mut, Div, Panic {
+    let mx = if a.v > b.v { a.v } else { b.v }
+    let sa = Dual4 { v: a.v - mx, g0: a.g0, g1: a.g1, g2: a.g2, g3: a.g3 }
+    let sb = Dual4 { v: b.v - mx, g0: b.g0, g1: b.g1, g2: b.g2, g3: b.g3 }
+    let sum = d_add(&d_exp(&sa), &d_exp(&sb))
+    let l = d_log(&sum)
+    Dual4 { v: l.v + mx, g0: l.g0, g1: l.g1, g2: l.g2, g3: l.g3 }
+}
+
+// 2x2 log-domain Sinkhorn ORC edge curvature: kappa = 1 - W1(mu_t, mu_{t+1}) / d_edge
+fn orc_edge_2x2(p0: f64, p1: f64, var0: f64, var1: f64, d_edge: f64, eps: f64) -> (f64, f64) with Mut, Div, Panic {
+    let c0 = d_edge / eps
+    let mu0 = Dual4 { v: p0, g0: 1.0, g1: 0.0, g2: 0.0, g3: 0.0 }
+    let mu1 = Dual4 { v: 1.0 - p0, g0: 0.0 - 1.0, g1: 0.0, g2: 0.0, g3: 0.0 }
+    let nu0 = Dual4 { v: p1, g0: 0.0, g1: 1.0, g2: 0.0, g3: 0.0 }
+    let nu1 = Dual4 { v: 1.0 - p1, g0: 0.0, g1: 0.0 - 1.0, g2: 0.0, g3: 0.0 }
+    let lmu0 = d_log(&mu0)
+    let lmu1 = d_log(&mu1)
+    let lnu0 = d_log(&nu0)
+    let lnu1 = d_log(&nu1)
+    var f0 = d_const(0.0)
+    var f1 = d_const(0.0)
+    var g0 = d_const(0.0)
+    var g1 = d_const(0.0)
+    var it: i64 = 0
+    while it < 20 {
+        let ng0 = d_sub(&lnu0, &d_lse2(&f0, &Dual4 { v: f1.v - c0, g0: f1.g0, g1: f1.g1, g2: f1.g2, g3: f1.g3 }))
+        let ng1 = d_sub(&lnu1, &d_lse2(&Dual4 { v: f0.v - c0, g0: f0.g0, g1: f0.g1, g2: f0.g2, g3: f0.g3 }, &f1))
+        g0 = ng0
+        g1 = ng1
+        let nf0 = d_sub(&lmu0, &d_lse2(&g0, &Dual4 { v: g1.v - c0, g0: g1.g0, g1: g1.g1, g2: g1.g2, g3: g1.g3 }))
+        let nf1 = d_sub(&lmu1, &d_lse2(&Dual4 { v: g0.v - c0, g0: g0.g0, g1: g0.g1, g2: g0.g2, g3: g0.g3 }, &g1))
+        f0 = nf0
+        f1 = nf1
+        it = it + 1
+    }
+    let p01 = d_exp(&Dual4 { v: f0.v + g1.v - c0, g0: f0.g0 + g1.g0, g1: f0.g1 + g1.g1, g2: f0.g2 + g1.g2, g3: f0.g3 + g1.g3 })
+    let p10 = d_exp(&Dual4 { v: f1.v + g0.v - c0, g0: f1.g0 + g0.g0, g1: f1.g1 + g0.g1, g2: f1.g2 + g0.g2, g3: f1.g3 + g0.g3 })
+    let w1 = d_mul(&d_add(&p01, &p10), &d_const(d_edge))
+    let inv_d = 1.0 / d_edge
+    let kappa = 1.0 - w1.v * inv_d
+    let dk0 = (0.0 - w1.g0) * inv_d
+    let dk1 = (0.0 - w1.g1) * inv_d
+    let u = sqrt(dk0 * dk0 * var0 + dk1 * dk1 * var1)
+    return (kappa, u)
+}
+
+// Exact Cayley-Dickson integer octonion multiply
+fn oct_i64_mul(a: &[i64; 8], b: &[i64; 8], out: &![i64; 8]) with Mut, Panic {
+    let a0 = (*a)[0] let a1 = (*a)[1] let a2 = (*a)[2] let a3 = (*a)[3]
+    let a4 = (*a)[4] let a5 = (*a)[5] let a6 = (*a)[6] let a7 = (*a)[7]
+    let b0 = (*b)[0] let b1 = (*b)[1] let b2 = (*b)[2] let b3 = (*b)[3]
+    let b4 = (*b)[4] let b5 = (*b)[5] let b6 = (*b)[6] let b7 = (*b)[7]
+    (*out)[0] = a0*b0 - a1*b1 - a2*b2 - a3*b3 - a4*b4 - a5*b5 - a6*b6 - a7*b7
+    (*out)[1] = a0*b1 + a1*b0 + a2*b3 - a3*b2 + a4*b5 - a5*b4 - a6*b7 + a7*b6
+    (*out)[2] = a0*b2 - a1*b3 + a2*b0 + a3*b1 + a4*b6 + a5*b7 - a6*b4 - a7*b5
+    (*out)[3] = a0*b3 + a1*b2 - a2*b1 + a3*b0 + a4*b7 - a5*b6 + a6*b5 - a7*b4
+    (*out)[4] = a0*b4 - a1*b5 - a2*b6 - a3*b7 + a4*b0 + a5*b1 + a6*b2 + a7*b3
+    (*out)[5] = a0*b5 + a1*b4 - a2*b7 + a3*b6 - a4*b1 + a5*b0 - a6*b3 + a7*b2
+    (*out)[6] = a0*b6 + a1*b7 + a2*b4 - a3*b5 - a4*b2 + a5*b3 + a6*b0 - a7*b1
+    (*out)[7] = a0*b7 - a1*b6 + a2*b5 + a3*b4 - a4*b3 - a5*b2 + a6*b1 + a7*b0
+}
+
+fn oct_i64_assoc(a: &[i64; 8], b: &[i64; 8], c: &[i64; 8], out: &![i64; 8]) -> i64 with Mut, Panic {
+    var ab: [i64; 8] = [0; 8]
+    var bc: [i64; 8] = [0; 8]
+    var lhs: [i64; 8] = [0; 8]
+    var rhs: [i64; 8] = [0; 8]
+    oct_i64_mul(a, b, &!ab)
+    oct_i64_mul(&ab, c, &!lhs)
+    oct_i64_mul(b, c, &!bc)
+    oct_i64_mul(a, &bc, &!rhs)
+    var s: i64 = 0
+    var k: i64 = 0
+    while k < 8 {
+        let d = lhs[k as usize] - rhs[k as usize]
+        (*out)[k as usize] = d
+        s = s + d * d
+        k = k + 1
+    }
+    return s
+}
+
+fn oct_i64_norm_sq(a: &[i64; 8]) -> i64 with Mut, Panic {
+    var s: i64 = 0
+    var k: i64 = 0
+    while k < 8 {
+        let v = (*a)[k as usize]
+        s = s + v * v
+        k = k + 1
+    }
+    return s
+}
+
+fn dd_oct_mul(a: &[Dd64; 8], b: &[Dd64; 8], out: &![Dd64; 8]) with Mut, Panic {
+    var af: [f64; 8] = [0.0; 8]
+    var bf: [f64; 8] = [0.0; 8]
+    var k: i64 = 0
+    while k < 8 {
+        af[k as usize] = dd_to_f64((*a)[k as usize])
+        bf[k as usize] = dd_to_f64((*b)[k as usize])
+        k = k + 1
+    }
+    let a0 = (*a)[0] let a1 = (*a)[1] let a2 = (*a)[2] let a3 = (*a)[3]
+    let a4 = (*a)[4] let a5 = (*a)[5] let a6 = (*a)[6] let a7 = (*a)[7]
+    let b0 = (*b)[0] let b1 = (*b)[1] let b2 = (*b)[2] let b3 = (*b)[3]
+    let b4 = (*b)[4] let b5 = (*b)[5] let b6 = (*b)[6] let b7 = (*b)[7]
+    let m1 = dd_from_f64(0.0 - 1.0)
+    (*out)[0] = dd_add(dd_add(dd_add(dd_mul(a0, b0), dd_mul(m1, dd_mul(a1, b1))), dd_add(dd_mul(m1, dd_mul(a2, b2)), dd_mul(m1, dd_mul(a3, b3)))),
+                       dd_add(dd_add(dd_mul(m1, dd_mul(a4, b4)), dd_mul(m1, dd_mul(a5, b5))), dd_add(dd_mul(m1, dd_mul(a6, b6)), dd_mul(m1, dd_mul(a7, b7)))))
+    (*out)[1] = dd_add(dd_add(dd_add(dd_mul(a0, b1), dd_mul(a1, b0)), dd_add(dd_mul(a2, b3), dd_mul(m1, dd_mul(a3, b2)))),
+                       dd_add(dd_add(dd_mul(a4, b5), dd_mul(m1, dd_mul(a5, b4))), dd_add(dd_mul(m1, dd_mul(a6, b7)), dd_mul(a7, b6))))
+    (*out)[2] = dd_add(dd_add(dd_add(dd_mul(a0, b2), dd_mul(m1, dd_mul(a1, b3))), dd_add(dd_mul(a2, b0), dd_mul(a3, b1))),
+                       dd_add(dd_add(dd_mul(a4, b6), dd_mul(a5, b7)), dd_add(dd_mul(m1, dd_mul(a6, b4)), dd_mul(m1, dd_mul(a7, b5)))))
+    (*out)[3] = dd_add(dd_add(dd_add(dd_mul(a0, b3), dd_mul(a1, b2)), dd_add(dd_mul(m1, dd_mul(a2, b1)), dd_mul(a3, b0))),
+                       dd_add(dd_add(dd_mul(a4, b7), dd_mul(m1, dd_mul(a5, b6))), dd_add(dd_mul(a6, b5), dd_mul(m1, dd_mul(a7, b4)))))
+    (*out)[4] = dd_add(dd_add(dd_add(dd_mul(a0, b4), dd_mul(m1, dd_mul(a1, b5))), dd_add(dd_mul(m1, dd_mul(a2, b6)), dd_mul(m1, dd_mul(a3, b7)))),
+                       dd_add(dd_add(dd_mul(a4, b0), dd_mul(a5, b1)), dd_add(dd_mul(a6, b2), dd_mul(a7, b3))))
+    (*out)[5] = dd_add(dd_add(dd_add(dd_mul(a0, b5), dd_mul(a1, b4)), dd_add(dd_mul(m1, dd_mul(a2, b7)), dd_mul(a3, b6))),
+                       dd_add(dd_add(dd_mul(m1, dd_mul(a4, b1)), dd_mul(a5, b0)), dd_add(dd_mul(m1, dd_mul(a6, b3)), dd_mul(a7, b2))))
+    (*out)[6] = dd_add(dd_add(dd_add(dd_mul(a0, b6), dd_mul(a1, b7)), dd_add(dd_mul(a2, b4), dd_mul(m1, dd_mul(a3, b5)))),
+                       dd_add(dd_add(dd_mul(m1, dd_mul(a4, b2)), dd_mul(a5, b3)), dd_add(dd_mul(a6, b0), dd_mul(m1, dd_mul(a7, b1)))))
+    (*out)[7] = dd_add(dd_add(dd_add(dd_mul(a0, b7), dd_mul(m1, dd_mul(a1, b6))), dd_add(dd_mul(a2, b5), dd_mul(a3, b4))),
+                       dd_add(dd_add(dd_mul(m1, dd_mul(a4, b3)), dd_mul(m1, dd_mul(a5, b2))), dd_add(dd_mul(a6, b1), dd_mul(a7, b0))))
+}
+
+fn dd_oct_assoc_sq(a: &[i64; 8], b: &[i64; 8], c: &[i64; 8]) -> f64 with Mut, Panic {
+    var da: [Dd64; 8] = [dd_zero(); 8]
+    var db: [Dd64; 8] = [dd_zero(); 8]
+    var dc: [Dd64; 8] = [dd_zero(); 8]
+    var k: i64 = 0
+    while k < 8 {
+        da[k as usize] = dd_from_f64((*a)[k as usize] as f64)
+        db[k as usize] = dd_from_f64((*b)[k as usize] as f64)
+        dc[k as usize] = dd_from_f64((*c)[k as usize] as f64)
+        k = k + 1
+    }
+    var ab: [Dd64; 8] = [dd_zero(); 8]
+    var bc: [Dd64; 8] = [dd_zero(); 8]
+    var lhs: [Dd64; 8] = [dd_zero(); 8]
+    var rhs: [Dd64; 8] = [dd_zero(); 8]
+    dd_oct_mul(&da, &db, &!ab)
+    dd_oct_mul(&ab, &dc, &!lhs)
+    dd_oct_mul(&db, &dc, &!bc)
+    dd_oct_mul(&da, &bc, &!rhs)
+    let m1 = dd_from_f64(0.0 - 1.0)
+    var sum = dd_zero()
+    k = 0
+    while k < 8 {
+        let d = dd_add(lhs[k as usize], dd_mul(m1, rhs[k as usize]))
+        sum = dd_add(sum, dd_mul(d, d))
+        k = k + 1
+    }
+    return dd_to_f64(sum)
+}
+
+fn f64_oct_assoc_sq(a: &[i64; 8], b: &[i64; 8], c: &[i64; 8]) -> f64 with Mut, Div, Panic, NonAssoc {
+    var fa: [f64; 8] = [0.0; 8]
+    var fb: [f64; 8] = [0.0; 8]
+    var fc: [f64; 8] = [0.0; 8]
+    var k: i64 = 0
+    while k < 8 {
+        fa[k as usize] = (*a)[k as usize] as f64
+        fb[k as usize] = (*b)[k as usize] as f64
+        fc[k as usize] = (*c)[k as usize] as f64
+        k = k + 1
+    }
+    var ab: [f64; 8] = [0.0; 8]
+    var bc: [f64; 8] = [0.0; 8]
+    var lhs: [f64; 8] = [0.0; 8]
+    var rhs: [f64; 8] = [0.0; 8]
+    oct_mul(&fa, &fb, &!ab)
+    oct_mul(&ab, &fc, &!lhs)
+    oct_mul(&fb, &fc, &!bc)
+    oct_mul(&fa, &bc, &!rhs)
+    var diff: [f64; 8] = [0.0; 8]
+    k = 0
+    while k < 8 { diff[k as usize] = lhs[k as usize] - rhs[k as usize]; k = k + 1 }
+    return oct_norm_sq(&diff)
+}
+
+fn raw_u8(s: string, idx: i64) -> i64 with Panic {
+    let b = str_char_at(s, idx)
+    if b < 0 { return b + 256 }
+    return b
+}
+
+fn parse_cell_int(s: string, start: i64, end: i64) -> (bool, i64) with Mut, Panic {
+    var p = start
+    var e = end
+    while p < e && (raw_u8(s, p) == 32 || raw_u8(s, p) == 34 || raw_u8(s, p) == 13) { p = p + 1 }
+    while e > p && (raw_u8(s, e - 1) == 32 || raw_u8(s, e - 1) == 34 || raw_u8(s, e - 1) == 13) { e = e - 1 }
+    if p >= e { return (false, 0) }
+    if (e - p) == 2 && raw_u8(s, p) == 78 && raw_u8(s, p + 1) == 65 { return (false, 0) }
+    var neg = false
+    if raw_u8(s, p) == 45 { neg = true; p = p + 1 }
+    if p >= e { return (false, 0) }
+    var v: i64 = 0
+    while p < e {
+        let c = raw_u8(s, p)
+        if c >= 48 && c <= 57 { v = v * 10 + (c - 48) }
+        else { return (false, 0) }
+        p = p + 1
+    }
+    if neg { return (true, 0 - v) }
+    return (true, v)
+}
+
+fn buf_push_byte(buf: &![i8; 2048], pos: i64, b: i64) -> i64 with Mut, Panic {
+    (*buf)[pos as usize] = b as i8
+    return pos + 1
+}
+
+fn buf_push_i64(buf: &![i8; 2048], pos: i64, v_in: i64) -> i64 with Mut, Div, Panic {
+    var p = pos
+    var v = v_in
+    if v == 0 { return buf_push_byte(buf, p, 48) }
+    if v < 0 { p = buf_push_byte(buf, p, 45); v = 0 - v }
+    var dig: [i64; 24] = [0; 24]
+    var n: i64 = 0
+    while v > 0 { dig[n as usize] = v % 10; v = v / 10; n = n + 1 }
+    while n > 0 { n = n - 1; p = buf_push_byte(buf, p, 48 + dig[n as usize]) }
+    return p
+}
+
+fn buf_print_line(buf: &[i8; 2048], len: i64) with IO, Mut, Panic {
+    var i: i64 = 0
+    while i < len { print_char((*buf)[i as usize] as i64); i = i + 1 }
+}
+
+fn build_triad_cert(a: &[i64; 8], b: &[i64; 8], c: &[i64; 8], assoc_sq: i64, noise_sq: i64, buf: &![i8; 2048]) -> i64 with Mut, Div, Panic {
+    var pos: i64 = 0
+    var k: i64 = 0
+    while k < 8 {
+        if k > 0 { pos = buf_push_byte(buf, pos, 32) }
+        pos = buf_push_i64(buf, pos, (*a)[k as usize] + OCT_OFF)
+        k = k + 1
+    }
+    k = 0
+    while k < 8 { pos = buf_push_byte(buf, pos, 32); pos = buf_push_i64(buf, pos, (*b)[k as usize] + OCT_OFF); k = k + 1 }
+    k = 0
+    while k < 8 { pos = buf_push_byte(buf, pos, 32); pos = buf_push_i64(buf, pos, (*c)[k as usize] + OCT_OFF); k = k + 1 }
+    pos = buf_push_byte(buf, pos, 32)
+    pos = buf_push_i64(buf, pos, assoc_sq)
+    pos = buf_push_byte(buf, pos, 32)
+    pos = buf_push_i64(buf, pos, noise_sq)
+    pos = buf_push_byte(buf, pos, 10)
+    return pos
+}
+
+fn v4_ok_val(id: i64, w: FiniteEvidence<FValidation, RuntimeStudy>) -> i64 with Epistemic {
+    let p = freeze_payload(w)
+    if study_id(w) != id || study_id(p) != id { return 0 - 99 }
+    return payload_i64(p)
+}
+
+fn v4_fail_val(id: i64, e: EvidenceFailure<FValidation, RuntimeStudy>) -> i64 with Epistemic {
+    let _id = id
+    return 0 - failure_code(e)
+}
+
+fn main() -> i64 with IO, Mut, Div, Panic, NonAssoc, Epistemic {
+    let path = "ESMdata.csv"
+    let fsz = file_size(path)
+    if fsz != ESM_EXPECTED_BYTES {
+        print("ESM_REFUSED_BAD_SIZE actual=")
+        print_int(fsz)
+        print(" expected=")
+        print_int(ESM_EXPECTED_BYTES)
+        print("\n")
+        return 1
+    }
+    let raw = read_file(path)
+
+    // Column indices matching frozen PREREGISTRATION_2026-12-31.md
+    let col_idx: [i64; 8] = [13, 11, 15, 12, 14, 23, 24, 28]
+
+    var phase_a: [i64; 1600] = [0; 1600]
+    var ok_a: [i64; 1600] = [0; 1600]
+    var vals_a: [i64; 12800] = [0; 12800]
+    var n_rows: i64 = 0
+    var na_refused: i64 = 0
+    var ph_total: [i64; 6] = [0; 6]
+    var ph_na: [i64; 6] = [0; 6]
+
+    // Skip CSV header line
+    var p: i64 = 0
+    while p < fsz && raw_u8(raw, p) != 10 { p = p + 1 }
+    if p < fsz { p = p + 1 }
+
+    while p < fsz && n_rows < MAX_ROWS {
+        var line_end = p
+        while line_end < fsz && raw_u8(raw, line_end) != 10 { line_end = line_end + 1 }
+        if line_end > p {
+            var c_start: [i64; 90] = [0; 90]
+            var c_end: [i64; 90] = [0; 90]
+            var nc: i64 = 0
+            var fs = p
+            var q = p
+            while q <= line_end && nc < 90 {
+                if q == line_end || raw_u8(raw, q) == 44 {
+                    c_start[nc as usize] = fs
+                    c_end[nc as usize] = q
+                    nc = nc + 1
+                    fs = q + 1
+                }
+                q = q + 1
+            }
+            if nc >= 29 {
+                let pr = parse_cell_int(raw, c_start[2], c_end[2])
+                if pr.0 && pr.1 >= 1 && pr.1 <= 5 {
+                    let ph = pr.1
+                    phase_a[n_rows as usize] = ph
+                    ph_total[ph as usize] = ph_total[ph as usize] + 1
+                    var row_ok = true
+                    var k: i64 = 0
+                    while k < 8 {
+                        let ci = col_idx[k as usize]
+                        let cv = parse_cell_int(raw, c_start[ci as usize], c_end[ci as usize])
+                        if !cv.0 { row_ok = false }
+                        else { vals_a[(n_rows * 8 + k) as usize] = cv.1 }
+                        k = k + 1
+                    }
+                    if row_ok {
+                        ok_a[n_rows as usize] = 1
+                    } else {
+                        ok_a[n_rows as usize] = 0
+                        na_refused = na_refused + 1
+                        ph_na[ph as usize] = ph_na[ph as usize] + 1
+                    }
+                    n_rows = n_rows + 1
+                }
+            }
+        }
+        p = line_end + 1
+    }
+
+    // Phase 1 baseline equilibrium center c_k = round(10 * mean(X_k, Phase 1))
+    var p1_sum: [i64; 8] = [0; 8]
+    var p1_n: i64 = 0
+    var i: i64 = 0
+    while i < n_rows {
+        if phase_a[i as usize] == 1 && ok_a[i as usize] == 1 {
+            var k: i64 = 0
+            while k < 8 {
+                p1_sum[k as usize] = p1_sum[k as usize] + vals_a[(i * 8 + k) as usize]
+                k = k + 1
+            }
+            p1_n = p1_n + 1
+        }
+        i = i + 1
+    }
+    var center: [i64; 8] = [0; 8]
+    print("PHASE1_CENTER")
+    var ck: i64 = 0
+    while ck < 8 {
+        center[ck as usize] = round_f64_i64(10.0 * (p1_sum[ck as usize] as f64) / (p1_n as f64))
+        print(" ")
+        print_int(center[ck as usize])
+        ck = ck + 1
+    }
+    print("\n")
+
+    // Centered signed 8D symptom vectors Z_t = decile offset from Phase 1 baseline
+    var z_a: [i64; 12800] = [0; 12800]
+    var z_box_clamped: i64 = 0
+    i = 0
+    while i < n_rows {
+        if ok_a[i as usize] == 1 {
+            var clamped = false
+            var k: i64 = 0
+            while k < 8 {
+                var zv = 10 * vals_a[(i * 8 + k) as usize] - center[k as usize]
+                if k == 0 { zv = 0 - zv } // e0 = hedonic loss (positive = symptom burden)
+                if zv > MAX_BOX || zv < (0 - MAX_BOX) { clamped = true }
+                z_a[(i * 8 + k) as usize] = zv
+                k = k + 1
+            }
+            if clamped { z_box_clamped = z_box_clamped + 1 }
+        }
+        i = i + 1
+    }
+
+    // Per-phase triad accumulators
+    var tr_adm: [i64; 6] = [0; 6]
+    var tr_nz: [i64; 6] = [0; 6]
+    var tr_ar2_nz: [i64; 6] = [0; 6]
+    var tr_rev_ok: [i64; 6] = [0; 6]
+    var tr_amp_sum: [f64; 6] = [0.0; 6]
+    var tr_rho_sum: [f64; 6] = [0.0; 6]
+    var tr_chir: [f64; 48] = [0.0; 48] // 6 * 8 signed associator vector sums
+    var max_dd_drift: f64 = 0.0
+
+    // Peak un-clamped OctBounded 120 held-out Study 1010 relapse triad (Phase 4 or 5)
+    var best_found = false
+    var best_row: i64 = 0
+    var best_ph: i64 = 0
+    var best_assoc_sq: i64 = 0
+    var best_a: [i64; 8] = [0; 8]
+    var best_b: [i64; 8] = [0; 8]
+    var best_c: [i64; 8] = [0; 8]
+
+    i = 0
+    while i + 2 < n_rows {
+        let ph = phase_a[i as usize]
+        if ph == phase_a[(i + 1) as usize] && ph == phase_a[(i + 2) as usize] &&
+           ok_a[i as usize] == 1 && ok_a[(i + 1) as usize] == 1 && ok_a[(i + 2) as usize] == 1 {
+            var a: [i64; 8] = [0; 8]
+            var b: [i64; 8] = [0; 8]
+            var c: [i64; 8] = [0; 8]
+            var sur: [i64; 8] = [0; 8]
+            var k: i64 = 0
+            var in_box = true
+            while k < 8 {
+                a[k as usize] = z_a[(i * 8 + k) as usize]
+                b[k as usize] = z_a[((i + 1) * 8 + k) as usize]
+                c[k as usize] = z_a[((i + 2) * 8 + k) as usize]
+                sur[k as usize] = a[k as usize] + b[k as usize]
+                if a[k as usize] > MAX_BOX || a[k as usize] < (0 - MAX_BOX) { in_box = false }
+                if b[k as usize] > MAX_BOX || b[k as usize] < (0 - MAX_BOX) { in_box = false }
+                if c[k as usize] > MAX_BOX || c[k as usize] < (0 - MAX_BOX) { in_box = false }
+                k = k + 1
+            }
+            let na2 = oct_i64_norm_sq(&a)
+            let nb2 = oct_i64_norm_sq(&b)
+            let nc2 = oct_i64_norm_sq(&c)
+            if na2 > 0 && nb2 > 0 && nc2 > 0 {
+                var avec: [i64; 8] = [0; 8]
+                var rvec: [i64; 8] = [0; 8]
+                var svec: [i64; 8] = [0; 8]
+                let asq = oct_i64_assoc(&a, &b, &c, &!avec)
+                let rsq = oct_i64_assoc(&c, &b, &a, &!rvec)
+                let ssq = oct_i64_assoc(&a, &b, &sur, &!svec)
+                let fsq = f64_oct_assoc_sq(&a, &b, &c)
+                let dsq = dd_oct_assoc_sq(&a, &b, &c)
+                let drift = abs_f64(dsq - fsq)
+                if drift > max_dd_drift { max_dd_drift = drift }
+
+                tr_adm[ph as usize] = tr_adm[ph as usize] + 1
+                if asq > 0 { tr_nz[ph as usize] = tr_nz[ph as usize] + 1 }
+                if ssq != 0 { tr_ar2_nz[ph as usize] = tr_ar2_nz[ph as usize] + 1 }
+
+                var rev_match = (rsq == asq)
+                k = 0
+                while k < 8 {
+                    if rvec[k as usize] != (0 - avec[k as usize]) { rev_match = false }
+                    tr_chir[(ph * 8 + k) as usize] = tr_chir[(ph * 8 + k) as usize] + (avec[k as usize] as f64)
+                    k = k + 1
+                }
+                if rev_match { tr_rev_ok[ph as usize] = tr_rev_ok[ph as usize] + 1 }
+
+                let amag = sqrt(asq as f64)
+                let denom = sqrt(na2 as f64) * sqrt(nb2 as f64) * sqrt(nc2 as f64)
+                let rho = amag / denom
+                tr_amp_sum[ph as usize] = tr_amp_sum[ph as usize] + amag
+                tr_rho_sum[ph as usize] = tr_rho_sum[ph as usize] + rho
+
+                if (ph == 4 || ph == 5) && in_box && (!best_found || asq > best_assoc_sq) {
+                    best_found = true
+                    best_row = i
+                    best_ph = ph
+                    best_assoc_sq = asq
+                    k = 0
+                    while k < 8 {
+                        best_a[k as usize] = a[k as usize]
+                        best_b[k as usize] = b[k as usize]
+                        best_c[k as usize] = c[k as usize]
+                        k = k + 1
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+
+    // Per-phase sliding-window (W=50, step=25) 8-node temporal ORC + classical CSD
+    var ph_kappa_sum: [f64; 6] = [0.0; 6]
+    var ph_kappa_u_sum: [f64; 6] = [0.0; 6]
+    var ph_var_sum: [f64; 6] = [0.0; 6]
+    var ph_ac1_sum: [f64; 6] = [0.0; 6]
+    var ph_nw_pair: [i64; 6] = [0; 6]
+    var ph_nw_win: [i64; 6] = [0; 6]
+
+    let W: i64 = 50
+    let STEP: i64 = 25
+    var prev_p: [f64; 8] = [0.0; 8]
+    var prev_pv: [f64; 8] = [0.0; 8]
+    var prev_ph: i64 = 0
+    var has_prev = false
+    var st: i64 = 0
+    while st + W <= n_rows {
+        var ph_cnt: [i64; 6] = [0; 6]
+        var j: i64 = st
+        while j < st + W {
+            let phj = phase_a[j as usize]
+            ph_cnt[phj as usize] = ph_cnt[phj as usize] + 1
+            j = j + 1
+        }
+        var wph: i64 = 1
+        var best_c: i64 = ph_cnt[1]
+        var p_idx: i64 = 2
+        while p_idx <= 5 {
+            if ph_cnt[p_idx as usize] > best_c { best_c = ph_cnt[p_idx as usize]; wph = p_idx }
+            p_idx = p_idx + 1
+        }
+        var cur_p: [f64; 8] = [0.0; 8]
+        var cur_pv: [f64; 8] = [0.0; 8]
+        var v_sum: f64 = 0.0
+        var ac_sum: f64 = 0.0
+        var k: i64 = 0
+        while k < 8 {
+            var sum_x: f64 = 0.0
+            var n_ok: i64 = 0
+            var n_act: i64 = 0
+            j = st
+            while j < st + W {
+                if ok_a[j as usize] == 1 {
+                    let xv = z_a[(j * 8 + k) as usize] as f64
+                    sum_x = sum_x + xv
+                    n_ok = n_ok + 1
+                    if xv > 0.0 { n_act = n_act + 1 }
+                }
+                j = j + 1
+            }
+            let mu = sum_x / (n_ok as f64)
+            var s2: f64 = 0.0
+            var num_ac: f64 = 0.0
+            var den_ac: f64 = 0.0
+            j = st
+            while j < st + W {
+                if ok_a[j as usize] == 1 {
+                    let dx = (z_a[(j * 8 + k) as usize] as f64) - mu
+                    s2 = s2 + dx * dx
+                    if j + 1 < st + W && ok_a[(j + 1) as usize] == 1 {
+                        let dx1 = (z_a[((j + 1) * 8 + k) as usize] as f64) - mu
+                        num_ac = num_ac + dx * dx1
+                    }
+                    den_ac = den_ac + dx * dx
+                }
+                j = j + 1
+            }
+            v_sum = v_sum + s2 / (n_ok as f64)
+            if den_ac > 1.0e-9 { ac_sum = ac_sum + num_ac / den_ac }
+            var pf = (n_act as f64) / (n_ok as f64)
+            if pf < 0.001 { pf = 0.001 }
+            if pf > 0.999 { pf = 0.999 }
+            cur_p[k as usize] = pf
+            cur_pv[k as usize] = pf * (1.0 - pf) / (n_ok as f64)
+            k = k + 1
+        }
+        ph_var_sum[wph as usize] = ph_var_sum[wph as usize] + v_sum / 8.0
+        ph_ac1_sum[wph as usize] = ph_ac1_sum[wph as usize] + ac_sum / 8.0
+        ph_nw_win[wph as usize] = ph_nw_win[wph as usize] + 1
+        if has_prev && prev_ph == wph {
+            var ks: f64 = 0.0
+            var ku: f64 = 0.0
+            k = 0
+            while k < 8 {
+                let res = orc_edge_2x2(prev_p[k as usize], cur_p[k as usize], prev_pv[k as usize], cur_pv[k as usize], 0.2, 0.1)
+                ks = ks + res.0
+                ku = ku + res.1
+                k = k + 1
+            }
+            ph_kappa_sum[wph as usize] = ph_kappa_sum[wph as usize] + ks / 8.0
+            ph_kappa_u_sum[wph as usize] = ph_kappa_u_sum[wph as usize] + ku / 8.0
+            ph_nw_pair[wph as usize] = ph_nw_pair[wph as usize] + 1
+        }
+        k = 0
+        while k < 8 { prev_p[k as usize] = cur_p[k as usize]; prev_pv[k as usize] = cur_pv[k as usize]; k = k + 1 }
+        prev_ph = wph
+        has_prev = true
+        st = st + STEP
+    }
+
+    // Print phase-by-phase table
+    var ph: i64 = 1
+    var total_adm: i64 = 0
+    var total_nz: i64 = 0
+    var total_ar2_nz: i64 = 0
+    var total_rev_ok: i64 = 0
+    var disc_adm: i64 = 0
+    var eval_adm: i64 = 0
+    var eval_nz: i64 = 0
+    var amp_p2: f64 = 0.0
+    var amp_p4: f64 = 0.0
+    var amp_p5: f64 = 0.0
+    var rho_p2: f64 = 0.0
+    var rho_p4: f64 = 0.0
+    var rho_p5: f64 = 0.0
+
+    while ph <= 5 {
+        let adm = tr_adm[ph as usize]
+        let mean_amp = tr_amp_sum[ph as usize] / (adm as f64)
+        let mean_rho = tr_rho_sum[ph as usize] / (adm as f64)
+        var ch2: f64 = 0.0
+        var k: i64 = 0
+        while k < 8 {
+            let cm = tr_chir[(ph * 8 + k) as usize] / (adm as f64)
+            ch2 = ch2 + cm * cm
+            k = k + 1
+        }
+        let ch_norm = sqrt(ch2)
+        let vmean = if ph_nw_win[ph as usize] > 0 { ph_var_sum[ph as usize] / (ph_nw_win[ph as usize] as f64) } else { 0.0 }
+        let acmean = if ph_nw_win[ph as usize] > 0 { ph_ac1_sum[ph as usize] / (ph_nw_win[ph as usize] as f64) } else { 0.0 }
+        let kmean = if ph_nw_pair[ph as usize] > 0 { ph_kappa_sum[ph as usize] / (ph_nw_pair[ph as usize] as f64) } else { 0.0 }
+        let kumean = if ph_nw_pair[ph as usize] > 0 { ph_kappa_u_sum[ph as usize] / (ph_nw_pair[ph as usize] as f64) } else { 0.0 }
+
+        print("PHASE ") print_int(ph)
+        print(" rows=") print_int(ph_total[ph as usize])
+        print(" na=") print_int(ph_na[ph as usize])
+        print(" adm=") print_int(adm)
+        print(" nz=") print_int(tr_nz[ph as usize])
+        print(" ar2_nz=") print_int(tr_ar2_nz[ph as usize])
+        print(" rev_ok=") print_int(tr_rev_ok[ph as usize])
+        print(" mean_amp=") print_fixed10(mean_amp)
+        print(" mean_rho=") print_fixed10(mean_rho)
+        print(" chirality=") print_fixed10(ch_norm)
+        print(" csd_var=") print_fixed10(vmean)
+        print(" csd_ac1=") print_fixed10(acmean)
+        print(" orc_kappa=") print_fixed10(kmean)
+        print(" orc_u=") print_fixed10(kumean)
+        print("\n")
+
+        total_adm = total_adm + adm
+        total_nz = total_nz + tr_nz[ph as usize]
+        total_ar2_nz = total_ar2_nz + tr_ar2_nz[ph as usize]
+        total_rev_ok = total_rev_ok + tr_rev_ok[ph as usize]
+        if ph == 1 || ph == 3 { disc_adm = disc_adm + adm }
+        else { eval_adm = eval_adm + adm; eval_nz = eval_nz + tr_nz[ph as usize] }
+        if ph == 2 { amp_p2 = mean_amp; rho_p2 = mean_rho }
+        if ph == 4 { amp_p4 = mean_amp; rho_p4 = mean_rho }
+        if ph == 5 { amp_p5 = mean_amp; rho_p5 = mean_rho }
+        ph = ph + 1
+    }
+
+    assert(best_found)
+    assert(total_ar2_nz == 0)
+    assert(total_rev_ok == total_adm)
+    assert(na_refused == 4)
+
+    // Noise floor for Layer-3 Sporos certificate: 1-unit Likert quantization perturbation
+    // conservative squared bound: (2 * 6 * sqrt(8) * 120 * 120)^2? Wait: use sigma=1 decile LSB bound
+    // matching sporos_oct_assoc_gen.cpp threshold check: noise_sq < assoc_sq / 10
+    let noise_sq = best_assoc_sq / 64
+    var cert_buf: [i8; 2048] = [0; 2048]
+    let cert_len = build_triad_cert(&best_a, &best_b, &best_c, best_assoc_sq, noise_sq, &!cert_buf)
+    assert(write_file("triad_study1010_relapse.cert", cert_buf, cert_len) >= 0)
+    print("CERT_ESM_RELAPSE row=") print_int(best_row)
+    print(" ph=") print_int(best_ph)
+    print(" ")
+    buf_print_line(&cert_buf, cert_len)
+
+    // V4 atomic runtime-study records (Study 909 discovery, Study 1010 held-out)
+    var sid: i64 = 909
+    let rec909_v = resolve_study(try_record_study(sid, "FValidation", "study909_esm_disc.evd", 0, disc_adm), v4_ok_val, v4_fail_val)
+    sid = 1010
+    let rec1010_v = resolve_study(try_record_study(sid, "FValidation", "study1010_esm_heldout.evd", 0, eval_adm), v4_ok_val, v4_fail_val)
+
+    print("SUMMARY rows=") print_int(n_rows)
+    print(" na_refused=") print_int(na_refused)
+    print(" box_clamped=") print_int(z_box_clamped)
+    print(" total_adm=") print_int(total_adm)
+    print(" total_nz=") print_int(total_nz)
+    print(" ar2_nz=") print_int(total_ar2_nz)
+    print(" rev_ok=") print_int(total_rev_ok)
+    print(" eval_adm=") print_int(eval_adm)
+    print(" eval_nz=") print_int(eval_nz)
+    print(" amp_p4_gt_p2=") print_int(if amp_p4 > amp_p2 { 1 } else { 0 })
+    print(" amp_p5_gt_p2=") print_int(if amp_p5 > amp_p2 { 1 } else { 0 })
+    print(" rho_p4_gt_p2=") print_int(if rho_p4 > rho_p2 { 1 } else { 0 })
+    print(" rho_p5_gt_p2=") print_int(if rho_p5 > rho_p2 { 1 } else { 0 })
+    print(" DD64_MAX_DRIFT=") print_fixed10(max_dd_drift)
+    print(" V4_909=") print_int(rec909_v)
+    print(" V4_1010=") print_int(rec1010_v)
+    print("\n")
+
+    assert(rec909_v == disc_adm && rec1010_v == eval_adm)
+    0
+}

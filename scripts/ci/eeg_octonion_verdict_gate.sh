@@ -81,8 +81,11 @@ MADAROS_RAW_BIN="$RAW_BIN" ./bin/souc compile demos/eeg_octonion_verdict/eeg_oct
 MADAROS_RAW_BIN="$RAW_BIN" ./bin/souc compile demos/eeg_octonion_verdict/eeg_sedenion_collapse_audit.sio -o "$TMP/sed_audit" >"$TMP/sed_build.log" 2>&1 || {
     cat "$TMP/sed_build.log" >&2; gate_fail "failed to compile eeg_sedenion_collapse_audit.sio"
 }
-MADAROS_RAW_BIN="$RAW_BIN" ./bin/souc compile demos/haberman_survival_verdict/haberman_survival_verdict.sio -o "$TMP/hab_eval" >"$TMP/hab_build.log" 2>&1 || {
+    MADAROS_RAW_BIN="$RAW_BIN" ./bin/souc compile demos/haberman_survival_verdict/haberman_survival_verdict.sio -o "$TMP/hab_eval" >"$TMP/hab_build.log" 2>&1 || {
     cat "$TMP/hab_build.log" >&2; gate_fail "failed to compile haberman_survival_verdict.sio"
+}
+MADAROS_RAW_BIN="$RAW_BIN" ./bin/souc compile demos/esm_psychiatric_verdict/esm_psychiatric_verdict.sio -o "$TMP/esm_eval" >"$TMP/esm_build.log" 2>&1 || {
+    cat "$TMP/esm_build.log" >&2; gate_fail "failed to compile esm_psychiatric_verdict.sio"
 }
 
 mkdir -p "$TMP/run"
@@ -100,17 +103,27 @@ ln -s "$ROOT/data" "$TMP/run/data"
 (cd "$TMP/run" && "$TMP/sed_audit") >"$TMP/sed_report.txt" 2>"$TMP/sed_run.err" || {
     cat "$TMP/sed_run.err" >&2 || true; gate_fail "eeg_sedenion_collapse_audit failed"
 }
+python3 -c '
+import zipfile, hashlib, sys
+with zipfile.ZipFile(sys.argv[1]) as z:
+    raw = z.read("ESMdata/ESMdata.csv")
+assert len(raw) == 351002 and hashlib.sha256(raw).hexdigest() == "8e9e6f46330859d20a13f8a58542de483f5766c75001a99066ac8ce5e114f6cd"
+open(sys.argv[2], "wb").write(raw)
+' "$ROOT/data/external/ESMdata.zip" "$TMP/run/ESMdata.csv"
 (cd "$TMP/run" && "$TMP/hab_eval") >"$TMP/hab_report.txt" 2>"$TMP/hab_run.err" || {
     cat "$TMP/hab_run.err" >&2 || true; gate_fail "haberman_survival_verdict failed"
 }
-for f in study101_disc.evd study202_gap.evd study303_disc.evd study404_gap.evd study404_policy.evd study505_disc.evd study606_alpha.evd study707_disc.evd study808_val.evd study808_policy.evd triad_study606_alpha.cert triad_study606_artin2d.cert; do
+(cd "$TMP/run" && "$TMP/esm_eval") >"$TMP/esm_report.txt" 2>"$TMP/esm_run.err" || {
+    cat "$TMP/esm_run.err" >&2 || true; gate_fail "esm_psychiatric_verdict failed"
+}
+for f in study101_disc.evd study202_gap.evd study303_disc.evd study404_gap.evd study404_policy.evd study505_disc.evd study606_alpha.evd study707_disc.evd study808_val.evd study808_policy.evd study909_esm_disc.evd study1010_esm_heldout.evd triad_study606_alpha.cert triad_study606_artin2d.cert triad_study1010_relapse.cert; do
     require_nonempty_file "$TMP/run/$f" "$f missing"
 done
 grep -E "^(REC_REFUSED_TRUNCATED|CERT_|STUDY505|STUDY606|DD64_MAX_DRIFT)" "$TMP/eeg_report.txt"
 cat "$TMP/sed_report.txt"
 grep -E "^(BIAS|W |STUDY707|STUDY808)" "$TMP/hab_report.txt"
 
-echo "=== [3/6] Independent Blind 4-Specialty Federation Router (N=1,208) ==="
+echo "=== [3/6] Independent Blind 5-Specialty Federation Router (N=1,209) ==="
 MADAROS_RAW_BIN="$RAW_BIN" ./bin/souc compile demos/eeg_octonion_verdict/grand_federation_router.sio -o "$TMP/grand_router" >"$TMP/router_build.log" 2>&1 || {
     cat "$TMP/router_build.log" >&2; gate_fail "failed to compile grand_federation_router.sio"
 }
@@ -124,7 +137,7 @@ open(sys.argv[2], "wb").write(b)
     cat "$TMP/router_out.txt" >&2; gate_fail "grand_federation_router failed"
 }
 cat "$TMP/router_out.txt"
-grep -qF "GRAND_FEDERATION_OK cohorts=8 specialties=4 total_humans=1208" "$TMP/router_out.txt" || gate_fail "missing GRAND_FEDERATION_OK"
+grep -qF "GRAND_FEDERATION_OK cohorts=10 specialties=5 total_humans=1209" "$TMP/router_out.txt" || gate_fail "missing GRAND_FEDERATION_OK"
 if command -v strace >/dev/null 2>&1; then
     (cd "$TMP/run" && strace -qq -o "$TMP/router.strace" -e trace=open,openat,close "$TMP/grand_router" >/dev/null 2>&1) || gate_fail "strace grand_federation_router failed"
     eeg_opens="$(grep -c '"study606_alpha.evd"' "$TMP/router.strace" || true)"

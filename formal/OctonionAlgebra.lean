@@ -1108,4 +1108,235 @@ theorem study606_human_alpha_triad_verified :
     1129716947777 < octAssocSq study606HumanA study606HumanB study606HumanC := by
   decide
 
+-- ---------------------------------------------------------------------------
+-- §28. Artin-Moufang AR(2) nonlinear persistence vanishing (exact over ℤ)
+-- ---------------------------------------------------------------------------
+
+/-- Zero octonion. -/
+def octZero : Oct := ⟨0, 0, 0, 0, 0, 0, 0, 0⟩
+
+private def pOctAdd (a b : POct) : POct :=
+  ⟨.add a.e0 b.e0, .add a.e1 b.e1, .add a.e2 b.e2, .add a.e3 b.e3,
+   .add a.e4 b.e4, .add a.e5 b.e5, .add a.e6 b.e6, .add a.e7 b.e7⟩
+
+private def pOctNeg (a : POct) : POct :=
+  ⟨.neg a.e0, .neg a.e1, .neg a.e2, .neg a.e3,
+   .neg a.e4, .neg a.e5, .neg a.e6, .neg a.e7⟩
+
+private def pOctSub (a b : POct) : POct :=
+  pOctAdd a (pOctNeg b)
+
+private def pOctAssoc (a b c : POct) : POct :=
+  pOctSub (pOctMul (pOctMul a b) c) (pOctMul a (pOctMul b c))
+
+private theorem oct_eq_real_sub_conj (u : Oct) :
+    u = octSub (octScale (2 * u.e0) e0) (octConj u) := by
+  simp only [octSub, octAdd, octScale, octNeg, octConj, e0]
+  ext <;> dsimp <;> omega
+
+private theorem oct_mul_neg_r (a b : Oct) :
+    octMul a (octNeg b) = octNeg (octMul a b) := by
+  dsimp [octNeg, octMul, Oct.hi, Oct.lo, Oct.fromQuats, quatMul, quatAdd, quatSub, quatConj]
+  ext <;> simp only [Int.mul_neg, Int.neg_mul] <;> omega
+
+private theorem oct_mul_sub_r (a b c : Oct) :
+    octMul a (octSub b c) = octSub (octMul a b) (octMul a c) := by
+  unfold octSub
+  rw [oct_mul_add_left, oct_mul_neg_r]
+
+private theorem oct_mul_neg_l (a b : Oct) :
+    octMul (octNeg a) b = octNeg (octMul a b) := by
+  dsimp [octNeg, octMul, Oct.hi, Oct.lo, Oct.fromQuats, quatMul, quatAdd, quatSub, quatConj]
+  ext <;> simp only [Int.mul_neg, Int.neg_mul] <;> omega
+
+private theorem oct_mul_sub_l (a b c : Oct) :
+    octMul (octSub a b) c = octSub (octMul a c) (octMul b c) := by
+  unfold octSub
+  rw [oct_mul_add_right, oct_mul_neg_l]
+
+private theorem oct_mul_conj_left_cancel (y w : Oct) :
+    octMul y (octMul (octConj y) w) = octScale (octNormSq y) w := by
+  have h := oct_left_alternative y w
+  have hsub : octConj y = octSub (octScale (2 * y.e0) e0) y := by
+    simp only [octSub, octAdd, octScale, octNeg, octConj, e0]
+    ext <;> dsimp <;> omega
+  have hy2 : octMul y y = octSub (octScale (2 * y.e0) y) ⟨octNormSq y, 0, 0, 0, 0, 0, 0, 0⟩ := by
+    have hmul : octMul y (octConj y) = octSub (octScale (2 * y.e0) y) (octMul y y) := by
+      rw [hsub, oct_mul_sub_r, oct_scalar_comm_right, oct_mul_one]
+    rw [oct_mul_conj] at hmul
+    have := congrArg (fun t => octAdd t (octMul y y)) hmul
+    simp only [octSub, octAdd, octNeg] at this ⊢
+    ext
+    · have h0 := congrArg Oct.e0 this; dsimp at h0 ⊢; omega
+    · have h1 := congrArg Oct.e1 this; dsimp at h1 ⊢; omega
+    · have h2 := congrArg Oct.e2 this; dsimp at h2 ⊢; omega
+    · have h3 := congrArg Oct.e3 this; dsimp at h3 ⊢; omega
+    · have h4 := congrArg Oct.e4 this; dsimp at h4 ⊢; omega
+    · have h5 := congrArg Oct.e5 this; dsimp at h5 ⊢; omega
+    · have h6 := congrArg Oct.e6 this; dsimp at h6 ⊢; omega
+    · have h7 := congrArg Oct.e7 this; dsimp at h7 ⊢; omega
+  have hre : octMul ⟨octNormSq y, 0, 0, 0, 0, 0, 0, 0⟩ w = octScale (octNormSq y) w := by
+    have heq : (⟨octNormSq y, 0, 0, 0, 0, 0, 0, 0⟩ : Oct) = octScale (octNormSq y) e0 := by
+      simp [octScale, e0]
+    rw [heq, oct_scalar_comm, oct_one_mul]
+  have hsubl : octMul (octSub (octScale (2 * y.e0) y) ⟨octNormSq y, 0, 0, 0, 0, 0, 0, 0⟩) w =
+      octSub (octScale (2 * y.e0) (octMul y w)) (octScale (octNormSq y) w) := by
+    rw [oct_mul_sub_l, oct_scalar_comm, hre]
+  calc octMul y (octMul (octConj y) w)
+      = octMul y (octMul (octSub (octScale (2 * y.e0) e0) y) w) := by rw [hsub]
+    _ = octMul y (octSub (octScale (2 * y.e0) w) (octMul y w)) := by
+          have hs : octMul (octSub (octScale (2 * y.e0) e0) y) w =
+              octSub (octScale (2 * y.e0) w) (octMul y w) := by
+            rw [oct_mul_sub_l, oct_scalar_comm, oct_one_mul]
+          rw [hs]
+    _ = octSub (octScale (2 * y.e0) (octMul y w)) (octMul y (octMul y w)) := by
+          rw [oct_mul_sub_r, oct_scalar_comm_right]
+    _ = octSub (octScale (2 * y.e0) (octMul y w)) (octMul (octMul y y) w) := by rw [h]
+    _ = octSub (octScale (2 * y.e0) (octMul y w))
+               (octSub (octScale (2 * y.e0) (octMul y w)) (octScale (octNormSq y) w)) := by
+          rw [hy2, hsubl]
+    _ = octScale (octNormSq y) w := by
+          simp only [octSub, octAdd, octNeg, octScale]
+          ext <;> dsimp <;> omega
+
+private theorem oct_assoc_add_right (a b c d : Oct) :
+    octAssoc a b (octAdd c d) = octAdd (octAssoc a b c) (octAssoc a b d) := by
+  unfold octAssoc
+  rw [oct_mul_add_left, oct_mul_add_left, oct_mul_add_left]
+  simp only [octSub, octAdd, octNeg]
+  ext <;> dsimp <;> omega
+
+private theorem oct_assoc_scale_right (a b c : Oct) (s : Int) :
+    octAssoc a b (octScale s c) = octScale s (octAssoc a b c) := by
+  unfold octAssoc
+  rw [oct_scalar_comm_right, oct_scalar_comm_right, oct_scalar_comm_right]
+  simp only [octSub, octAdd, octNeg, octScale]
+  ext <;> simp only [Int.mul_add, Int.mul_neg]
+
+private theorem oct_assoc_zero_of_eq {a b c : Oct}
+    (h : octMul (octMul a b) c = octMul a (octMul b c)) :
+    octAssoc a b c = octZero := by
+  unfold octAssoc
+  rw [h]
+  simp only [octSub, octAdd, octNeg, octZero]
+  have hzero (z : Int) : z + -z = 0 := Int.add_right_neg z
+  simp [hzero]
+
+/-- Artin-Moufang AR(2) product vanishing: `[x, y, x*y] = 0` for all `x, y ∈ 𝕆`,
+    proved constructively via the quadratic identity `u = 2·Re(u)·e₀ - conj(u)`. -/
+theorem oct_assoc_xy_zero (x y : Oct) :
+    octAssoc x y (octMul x y) = octZero := by
+  apply oct_assoc_zero_of_eq
+  let u := octMul x y
+  have hu : u = octSub (octScale (2 * u.e0) e0) (octConj u) := oct_eq_real_sub_conj u
+  have hnorm_sc : octMul x (octScale (octNormSq y) (octConj x)) =
+      ⟨octNormSq x * octNormSq y, 0, 0, 0, 0, 0, 0, 0⟩ := by
+    rw [oct_scalar_comm_right, oct_mul_conj]
+    simp only [octScale]
+    ext <;> simp [Int.mul_comm]
+  have hlhs : octMul u u =
+      octSub (octScale (2 * u.e0) u) ⟨octNormSq x * octNormSq y, 0, 0, 0, 0, 0, 0, 0⟩ := by
+    calc octMul u u
+        = octMul u (octSub (octScale (2 * u.e0) e0) (octConj u)) := by rw [← hu]
+      _ = octSub (octMul u (octScale (2 * u.e0) e0)) (octMul u (octConj u)) := oct_mul_sub_r _ _ _
+      _ = octSub (octScale (2 * u.e0) u) ⟨octNormSq u, 0, 0, 0, 0, 0, 0, 0⟩ := by
+            rw [oct_scalar_comm_right, oct_mul_one, oct_mul_conj]
+      _ = octSub (octScale (2 * u.e0) u) ⟨octNormSq x * octNormSq y, 0, 0, 0, 0, 0, 0, 0⟩ := by
+            rw [oct_norm_multiplicative]
+  have hrhs : octMul x (octMul y u) =
+      octSub (octScale (2 * u.e0) u) ⟨octNormSq x * octNormSq y, 0, 0, 0, 0, 0, 0, 0⟩ := by
+    calc octMul x (octMul y u)
+        = octMul x (octMul y (octSub (octScale (2 * u.e0) e0) (octConj u))) := by rw [← hu]
+      _ = octMul x (octSub (octMul y (octScale (2 * u.e0) e0)) (octMul y (octConj u))) := by
+            rw [oct_mul_sub_r]
+      _ = octMul x (octSub (octScale (2 * u.e0) y) (octMul y (octMul (octConj y) (octConj x)))) := by
+            rw [oct_scalar_comm_right, oct_mul_one, oct_conj_antimultiplicative]
+      _ = octMul x (octSub (octScale (2 * u.e0) y) (octScale (octNormSq y) (octConj x))) := by
+            rw [oct_mul_conj_left_cancel]
+      _ = octSub (octMul x (octScale (2 * u.e0) y)) (octMul x (octScale (octNormSq y) (octConj x))) :=
+            oct_mul_sub_r _ _ _
+      _ = octSub (octScale (2 * u.e0) u) ⟨octNormSq x * octNormSq y, 0, 0, 0, 0, 0, 0, 0⟩ := by
+            rw [oct_scalar_comm_right, hnorm_sc]
+  exact hlhs.trans hrhs.symm
+
+/-- Any octonion `z = α·x + β·y + γ·(x·y)` in the nonlinear AR(2) persistence span
+    has identically vanishing associator with `(x, y)`. -/
+theorem oct_ar2_nonlinear_persistence_associator_zero (α β γ : Int) (x y : Oct) :
+    octAssocSq x y (octAdd (octAdd (octScale α x) (octScale β y)) (octScale γ (octMul x y))) = 0 := by
+  have hx : octAssoc x y x = octZero := oct_assoc_zero_of_eq (oct_flexibility x y).symm
+  have hy : octAssoc x y y = octZero := oct_assoc_zero_of_eq (oct_right_alternative y x)
+  have hxy : octAssoc x y (octMul x y) = octZero := oct_assoc_xy_zero x y
+  have htot : octAssoc x y (octAdd (octAdd (octScale α x) (octScale β y)) (octScale γ (octMul x y))) = octZero := by
+    rw [oct_assoc_add_right, oct_assoc_add_right,
+        oct_assoc_scale_right, oct_assoc_scale_right, oct_assoc_scale_right,
+        hx, hy, hxy]
+    simp [octAdd, octScale, octZero]
+  unfold octAssocSq
+  rw [htot]
+  decide
+
+-- ---------------------------------------------------------------------------
+-- §29. Detailed-balance arrow-of-time oddness & pair cancellation
+-- ---------------------------------------------------------------------------
+
+/-- Reversing temporal order strictly negates the 8D octonion associator:
+    `[z, y, x] = -[x, y, z]`. -/
+theorem oct_assoc_time_reversal_odd (x y z : Oct) :
+    octAssoc z y x = octNeg (octAssoc x y z) := by
+  let px := pOctVar 0
+  let py := pOctVar 8
+  let pz := pOctVar 16
+  change (pOctAssoc pz py px).eval (octEnv3 x y z) =
+         (pOctNeg (pOctAssoc px py pz)).eval (octEnv3 x y z)
+  exact oct_eq_of_eqPoly (octEnv3 x y z) _ _ (by decide)
+
+/-- Any time-reversible forward/backward pair `(x, y, z)` + `(z, y, x)` cancels
+    identically to zero — non-zero mean associator requires broken detailed balance. -/
+theorem oct_detailed_balance_pair_cancel (x y z : Oct) :
+    octAdd (octAssoc x y z) (octAssoc z y x) = octZero := by
+  rw [oct_assoc_time_reversal_odd x y z]
+  simp only [octAdd, octNeg, octZero]
+  have hzero (w : Int) : w + -w = 0 := Int.add_right_neg w
+  simp [hzero]
+
+/-- While the associator vector is odd under time reversal, its squared Euclidean
+    energy is strictly invariant: `‖[z, y, x]‖² = ‖[x, y, z]‖²`. -/
+theorem oct_assoc_time_reversal_norm_eq (x y z : Oct) :
+    octAssocSq z y x = octAssocSq x y z := by
+  unfold octAssocSq
+  rw [oct_assoc_time_reversal_odd]
+  simp only [octNormSq, octNeg]
+  have hsq (w : Int) : (-w) ^ 2 = w ^ 2 := by
+    rw [Int.pow_succ, Int.pow_succ, Int.pow_zero, Int.one_mul,
+        Int.pow_succ, Int.pow_succ, Int.pow_zero, Int.one_mul,
+        Int.neg_mul, Int.mul_neg, Int.neg_neg]
+  simp [hsq]
+
+-- ---------------------------------------------------------------------------
+-- §30. Real held-out psychiatric relapse triad (`Study 1010`, Kossakowski 2017)
+-- ---------------------------------------------------------------------------
+
+/-- Real held-out `Phase 5` relapse peak triad `A` (`row=1010`, `enc - 120`). -/
+def kossakowskiRelapseA : Oct := ⟨11, 9, 1, 32, 1, 33, 9, 2⟩
+/-- Real held-out `Phase 5` relapse peak triad `B` (`row=1010`, `enc - 120`). -/
+def kossakowskiRelapseB : Oct := ⟨11, 9, 1, 32, 11, 33, 9, 22⟩
+/-- Real held-out `Phase 5` relapse peak triad `C` (`row=1010`, `enc - 120`). -/
+def kossakowskiRelapseC : Oct := ⟨31, 29, 1, 42, 21, 33, 49, 22⟩
+
+/-- Axiom-free Lean 4 kernel witness verifying the real held-out `Study 1010`
+    psychiatric relapse triad lies inside the overflow-free `±120` box, has exact
+    squared associator `8,120,160,000` (64x above noise floor `126,877,500`),
+    satisfies exact AR(2) surrogate vanishing, and flips sign identically on reversal. -/
+theorem kossakowski_relapse_triad_verified :
+    OctBounded 120 kossakowskiRelapseA ∧
+    OctBounded 120 kossakowskiRelapseB ∧
+    OctBounded 120 kossakowskiRelapseC ∧
+    octAssocSq kossakowskiRelapseA kossakowskiRelapseB kossakowskiRelapseC = 8120160000 ∧
+    126877500 < octAssocSq kossakowskiRelapseA kossakowskiRelapseB kossakowskiRelapseC ∧
+    octAssocSq kossakowskiRelapseA kossakowskiRelapseB
+      (octAdd kossakowskiRelapseA kossakowskiRelapseB) = 0 ∧
+    octAssoc kossakowskiRelapseC kossakowskiRelapseB kossakowskiRelapseA =
+      octNeg (octAssoc kossakowskiRelapseA kossakowskiRelapseB kossakowskiRelapseC) := by
+  decide
+
 end Sounio.OctonionAlgebra

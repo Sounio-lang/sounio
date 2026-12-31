@@ -235,6 +235,12 @@ run_case "eeg_floating_gnd"           "demos/eeg_octonion_verdict/gates/eeg_floa
 run_case "haberman_receptor_cal"      "demos/haberman_survival_verdict/gates/axillary_receptor_calibrated_gate.sio" "typed num"    "ok"
 run_case "haberman_unmeasured_her2"   "demos/haberman_survival_verdict/gates/unmeasured_her2_era1958_gate.sio"      "refused E230" "E314"
 
-require_min_count "$cases" 30 "madaros_emit_scg cases"
+# Clinical Kossakowski ESM Psychiatry & Motor-Imagery Gates (Study 909/1010 + R03/R04)
+run_case "esm_taper_dose_cal"         "demos/esm_psychiatric_verdict/gates/esm_taper_dose_calibrated_gate.sio"      "typed num"    "ok"
+run_case "esm_na_imputed_zero"        "demos/esm_psychiatric_verdict/gates/esm_na_imputed_zero_gate.sio"            "refused E230" "E314"
+run_case "esm_scl90_timescale_clash"  "demos/esm_psychiatric_verdict/gates/esm_scl90_timescale_clash_gate.sio"      "refused E314" "E314"
+run_case "eeg_motor_imagery_clash"    "demos/eeg_octonion_verdict/gates/eeg_motor_imagery_clash_gate.sio"           "refused E314" "E314"
+
+require_min_count "$cases" 34 "madaros_emit_scg cases"
 engines_csv="$(IFS=,; echo "${ENGINES[*]}")"
-echo "MADAROS_EMIT_SCG_4WAY_GATE_OK (${cases}/30 cases; engines=${engines_csv}+inproc)"
+echo "MADAROS_EMIT_SCG_4WAY_GATE_OK (${cases}/34 cases; engines=${engines_csv}+inproc)"

@@ -1,0 +1,269 @@
+// demos/eeg_octonion_verdict/eeg_motor_imagery_audit.sio
+//
+// Paired 64-channel human sensorimotor execution (R03) vs motor imagery (R04)
+// 8D Cayley-Dickson octonion associator & arrow-of-time chirality audit on
+// PhysioNet EEGMMIDB (S001..S030; S018 excluded fail-closed due to truncated
+// committed S018R03.edf: 1,818,606 actual vs 2,555,616 header-declared bytes).
+
+use algebra::octonion::{oct_mul, oct_norm_sq}
+use epistemic::sound_enclosure::*
+
+const N_SUBJ: i64 = 30
+const N_DISC_SUBJ: i64 = 15
+
+fn abs_f64(x: f64) -> f64 { if x < 0.0 { 0.0 - x } else { x } }
+fn floor_f64_i64(x: f64) -> i64 with Mut, Panic { var n = x as i64; if (n as f64) > x { n = n - 1 }; n }
+fn raw_u8(s: string, idx: i64) -> i64 with Panic { let b = str_char_at(s, idx); if b < 0 { b + 256 } else { b } }
+fn read_i16_le(s: string, off: i64) -> i64 with Panic {
+    let u = raw_u8(s, off) + raw_u8(s, off + 1) * 256
+    if u >= 32768 { u - 65536 } else { u }
+}
+fn parse_ascii_int(s: string, start: i64, len: i64) -> i64 with Mut, Panic {
+    var p = start
+    let end = start + len
+    while p < end && raw_u8(s, p) == 32 { p = p + 1 }
+    var neg = false
+    if p < end && raw_u8(s, p) == 45 { neg = true; p = p + 1 }
+    var v: i64 = 0
+    while p < end {
+        let c = raw_u8(s, p)
+        if c >= 48 && c <= 57 { v = v * 10 + (c - 48) } else { break }
+        p = p + 1
+    }
+    if neg { 0 - v } else { v }
+}
+fn parse_ascii_f64(s: string, start: i64, len: i64) -> f64 with Mut, Panic {
+    var p = start
+    let end = start + len
+    while p < end && raw_u8(s, p) == 32 { p = p + 1 }
+    var neg = false
+    if p < end && raw_u8(s, p) == 45 { neg = true; p = p + 1 }
+    else if p < end && raw_u8(s, p) == 43 { p = p + 1 }
+    var w: f64 = 0.0
+    var f: f64 = 0.0
+    var sc: f64 = 1.0
+    var dot = false
+    while p < end {
+        let c = raw_u8(s, p)
+        if c == 46 { dot = true }
+        else if c >= 48 && c <= 57 {
+            let d = (c - 48) as f64
+            if !dot { w = w * 10.0 + d } else { sc = sc * 10.0; f = f + d / sc }
+        } else { break }
+        p = p + 1
+    }
+    if neg { 0.0 - (w + f) } else { w + f }
+}
+fn to_lower_ascii(c: i64) -> i64 { if c >= 65 && c <= 90 { c + 32 } else { c } }
+
+fn match_canonical_channel(s: string, start: i64, len: i64) -> i64 with Mut, Panic {
+    var e = start + len
+    while e > start && (raw_u8(s, e - 1) == 32 || raw_u8(s, e - 1) == 46) { e = e - 1 }
+    var p = start
+    while p < e && raw_u8(s, p) == 32 { p = p + 1 }
+    let n = e - p
+    if n == 2 {
+        let c0 = to_lower_ascii(raw_u8(s, p))
+        let c1 = to_lower_ascii(raw_u8(s, p + 1))
+        if c0 == 99 && c1 == 122 { return 0 }  // Cz
+        if c0 == 99 && c1 == 51 { return 1 }   // C3
+        if c0 == 99 && c1 == 52 { return 2 }   // C4
+        if c0 == 111 && c1 == 49 { return 5 }  // O1
+        if c0 == 111 && c1 == 50 { return 6 }  // O2
+        if c0 == 111 && c1 == 122 { return 7 } // Oz
+    } else if n == 3 {
+        let c0 = to_lower_ascii(raw_u8(s, p))
+        let c1 = to_lower_ascii(raw_u8(s, p + 1))
+        let c2 = to_lower_ascii(raw_u8(s, p + 2))
+        if c0 == 102 && c1 == 99 && c2 == 51 { return 3 } // Fc3
+        if c0 == 102 && c1 == 99 && c2 == 52 { return 4 } // Fc4
+    }
+    return 0 - 1
+}
+
+fn digit_str(d: i64) -> string {
+    if d == 0 { return "0" } if d == 1 { return "1" } if d == 2 { return "2" }
+    if d == 3 { return "3" } if d == 4 { return "4" } if d == 5 { return "5" }
+    if d == 6 { return "6" } if d == 7 { return "7" } if d == 8 { return "8" }
+    "9"
+}
+fn make_edf_path(subj: i64, run: i64) -> string with Mut, Div, Panic {
+    str_concat(str_concat(str_concat("data/eegmmidb/S0", digit_str(subj / 10)), str_concat(digit_str(subj % 10), "R0")), str_concat(digit_str(run), ".edf"))
+}
+fn print_fixed10(x: f64) with IO, Mut, Div, Panic {
+    var ax = x
+    if ax < 0.0 { print("-"); ax = 0.0 - ax }
+    let scale_i: i64 = 10000000000
+    let ip = floor_f64_i64(ax)
+    var fp = floor_f64_i64((ax - (ip as f64)) * 10000000000.0 + 0.5)
+    var whole = ip
+    if fp >= scale_i { fp = fp - scale_i; whole = whole + 1 }
+    print_int(whole) print(".")
+    var d: i64 = 1000000000
+    while d > 0 { print_int((fp / d) % 10); d = d / 10 }
+}
+
+// Returns (ok, mean_rho, chirality_norm, total_triads)
+fn analyze_edf(path: string, sig: &![f64; 160000]) -> (bool, f64, f64, i64) with IO, Mut, Div, Panic, NonAssoc {
+    let fsz = file_size(path)
+    if fsz < 256 { return (false, 0.0, 0.0, 0) }
+    let raw = read_file(path)
+    let hdr_bytes = parse_ascii_int(raw, 184, 8)
+    let n_rec = parse_ascii_int(raw, 236, 8)
+    let ns = parse_ascii_int(raw, 252, 4)
+    if hdr_bytes < 256 || n_rec <= 0 || ns <= 0 || ns > 128 { return (false, 0.0, 0.0, 0) }
+    var ch_map: [i64; 8] = [-1; 8]
+    var pmin: [f64; 8] = [0.0; 8]
+    var pmax: [f64; 8] = [0.0; 8]
+    var dmin: [f64; 8] = [0.0; 8]
+    var dmax: [f64; 8] = [0.0; 8]
+    var spr: [i64; 128] = [0; 128]
+    var ch_off: [i64; 128] = [0; 128]
+    var rec_samp: i64 = 0
+    var c: i64 = 0
+    while c < ns {
+        spr[c as usize] = parse_ascii_int(raw, 256 + ns * 216 + c * 8, 8)
+        ch_off[c as usize] = rec_samp
+        rec_samp = rec_samp + spr[c as usize]
+        let slot = match_canonical_channel(raw, 256 + c * 16, 16)
+        if slot >= 0 {
+            ch_map[slot as usize] = c
+            pmin[slot as usize] = parse_ascii_f64(raw, 256 + ns * 104 + c * 8, 8)
+            pmax[slot as usize] = parse_ascii_f64(raw, 256 + ns * 112 + c * 8, 8)
+            dmin[slot as usize] = parse_ascii_f64(raw, 256 + ns * 120 + c * 8, 8)
+            dmax[slot as usize] = parse_ascii_f64(raw, 256 + ns * 128 + c * 8, 8)
+        }
+        c = c + 1
+    }
+    let expected = hdr_bytes + n_rec * rec_samp * 2
+    if fsz < expected {
+        print("MI_REFUSED_TRUNCATED ") print(path)
+        print(" actual=") print_int(fsz) print(" expected=") print_int(expected) print("\n")
+        return (false, 0.0, 0.0, 0)
+    }
+    var k: i64 = 0
+    while k < 8 { if ch_map[k as usize] < 0 { return (false, 0.0, 0.0, 0) }; k = k + 1 }
+    let s_per_rec = spr[ch_map[0] as usize]
+    let total_s = n_rec * s_per_rec
+    if total_s > 20000 { return (false, 0.0, 0.0, 0) }
+    var gain: [f64; 8] = [0.0; 8]
+    k = 0
+    while k < 8 {
+        gain[k as usize] = (pmax[k as usize] - pmin[k as usize]) / (dmax[k as usize] - dmin[k as usize])
+        k = k + 1
+    }
+    var r: i64 = 0
+    while r < n_rec {
+        let rbase = hdr_bytes + r * rec_samp * 2
+        k = 0
+        while k < 8 {
+            let ci = ch_map[k as usize]
+            let cbase = rbase + ch_off[ci as usize] * 2
+            var t: i64 = 0
+            while t < s_per_rec {
+                let dv = read_i16_le(raw, cbase + t * 2) as f64
+                (*sig)[(k * 20000 + r * s_per_rec + t) as usize] = pmin[k as usize] + (dv - dmin[k as usize]) * gain[k as usize]
+                t = t + 1
+            }
+            k = k + 1
+        }
+        r = r + 1
+    }
+    // Stride-10 octonion associator triads across recording
+    var rho_sum: f64 = 0.0
+    var ch_sum: [f64; 8] = [0.0; 8]
+    var n_tr: i64 = 0
+    var t: i64 = 0
+    while t + 20 < total_s {
+        var a: [f64; 8] = [0.0; 8]
+        var b: [f64; 8] = [0.0; 8]
+        var cv: [f64; 8] = [0.0; 8]
+        k = 0
+        while k < 8 {
+            a[k as usize] = (*sig)[(k * 20000 + t) as usize]
+            b[k as usize] = (*sig)[(k * 20000 + t + 10) as usize]
+            cv[k as usize] = (*sig)[(k * 20000 + t + 20) as usize]
+            k = k + 1
+        }
+        let na2 = oct_norm_sq(&a)
+        let nb2 = oct_norm_sq(&b)
+        let nc2 = oct_norm_sq(&cv)
+        if na2 > 1.0e-6 && nb2 > 1.0e-6 && nc2 > 1.0e-6 {
+            var ab: [f64; 8] = [0.0; 8]
+            var bc: [f64; 8] = [0.0; 8]
+            var lhs: [f64; 8] = [0.0; 8]
+            var rhs: [f64; 8] = [0.0; 8]
+            oct_mul(&a, &b, &!ab)
+            oct_mul(&ab, &cv, &!lhs)
+            oct_mul(&b, &cv, &!bc)
+            oct_mul(&a, &bc, &!rhs)
+            var d: [f64; 8] = [0.0; 8]
+            k = 0
+            while k < 8 {
+                let dv = lhs[k as usize] - rhs[k as usize]
+                d[k as usize] = dv
+                ch_sum[k as usize] = ch_sum[k as usize] + dv
+                k = k + 1
+            }
+            let amag = sqrt(oct_norm_sq(&d))
+            rho_sum = rho_sum + amag / (sqrt(na2) * sqrt(nb2) * sqrt(nc2))
+            n_tr = n_tr + 1
+        }
+        t = t + 10
+    }
+    var ch2: f64 = 0.0
+    k = 0
+    while k < 8 { let m = ch_sum[k as usize] / (n_tr as f64); ch2 = ch2 + m * m; k = k + 1 }
+    return (true, rho_sum / (n_tr as f64), sqrt(ch2), n_tr)
+}
+
+fn main() -> i64 with IO, Mut, Div, Panic, NonAssoc {
+    var sig: [f64; 160000] = [0.0; 160000]
+    var disc_ok: i64 = 0
+    var eval_ok: i64 = 0
+    var trunc_refused: i64 = 0
+    var disc_r04_gt_r03: i64 = 0
+    var eval_r04_gt_r03: i64 = 0
+    var disc_drho: f64 = 0.0
+    var eval_drho: f64 = 0.0
+    var eval_dchir: f64 = 0.0
+
+    var s: i64 = 1
+    while s <= N_SUBJ {
+        let p3 = make_edf_path(s, 3)
+        let p4 = make_edf_path(s, 4)
+        let r3 = analyze_edf(p3, &!sig)
+        let r4 = analyze_edf(p4, &!sig)
+        if !r3.0 || !r4.0 {
+            trunc_refused = trunc_refused + 1
+        } else {
+            let drho = r4.1 - r3.1
+            let dchir = r4.2 - r3.2
+            if s <= N_DISC_SUBJ {
+                disc_ok = disc_ok + 1
+                disc_drho = disc_drho + drho
+                if r4.1 > r3.1 { disc_r04_gt_r03 = disc_r04_gt_r03 + 1 }
+            } else {
+                eval_ok = eval_ok + 1
+                eval_drho = eval_drho + drho
+                eval_dchir = eval_dchir + dchir
+                if r4.1 > r3.1 { eval_r04_gt_r03 = eval_r04_gt_r03 + 1 }
+            }
+        }
+        s = s + 1
+    }
+
+    print("MI_DISC pairs=") print_int(disc_ok)
+    print(" r04_gt_r03=") print_int(disc_r04_gt_r03)
+    print(" mean_drho=") print_fixed10(disc_drho / (disc_ok as f64))
+    print("\n")
+    print("MI_EVAL pairs=") print_int(eval_ok)
+    print(" r04_gt_r03=") print_int(eval_r04_gt_r03)
+    print(" mean_drho=") print_fixed10(eval_drho / (eval_ok as f64))
+    print(" mean_dchir=") print_fixed10(eval_dchir / (eval_ok as f64))
+    print(" trunc_refused=") print_int(trunc_refused)
+    print("\n")
+    assert(disc_ok == 15 && eval_ok == 14 && trunc_refused == 1)
+    print("EEG_MOTOR_IMAGERY_AUDIT_OK pairs=29 trunc_refused=1\n")
+    0
+}
