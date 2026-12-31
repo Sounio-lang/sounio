@@ -2556,7 +2556,11 @@ pub fn lower_hard_error_report() with IO, Mut, Panic, Div {
     if IR_LOWER_HARD_ERROR == 0 {
         return
     }
-    if IR_LOWER_HARD_ERROR_REASON == 2 {
+    if IR_LOWER_HARD_ERROR_REASON == 13 {
+        print("  cause: wide float print requires a binary128 operand in function `")
+        ir_print_flat_name(&IR_LOWER_HARD_ERROR_FN_BUF, IR_LOWER_HARD_ERROR_FN_LEN)
+        print("`\n")
+    } else if IR_LOWER_HARD_ERROR_REASON == 2 {
         print("  cause: cannot safely lower print/println argument with unresolved scalar kind in function `")
         ir_print_flat_name(&IR_LOWER_HARD_ERROR_FN_BUF, IR_LOWER_HARD_ERROR_FN_LEN)
         print("`\n")
@@ -34346,9 +34350,11 @@ impl Lowerer {
                     }
                 } else if sk == 2 {
                     make_name("print_f64")
-                } else if sk == 5 {
+                // Kind 5 also covers f256. Only a materialized binary128
+                // operand may be passed to the binary128 formatter.
+                } else if sk == 5 && self.lower_f128_value_ready_ref(&(*list).head) {
                     make_name("println_f128")
-                } else if sk == 3 || self.expr_result_is_string_ref(&(*list).head) {
+                } else if sk == 3 || (sk != 5 && self.expr_result_is_string_ref(&(*list).head)) {
                     make_name("print")
                 } else {
                     // The name is deliberately numeric as a poison-safe fallback:
@@ -34357,7 +34363,7 @@ impl Lowerer {
                     // the unresolved word as a char pointer.
                     if !self.probe_mode {
                         if IR_LOWER_HARD_ERROR == 0 {
-                            IR_LOWER_HARD_ERROR_REASON = 2
+                            IR_LOWER_HARD_ERROR_REASON = if sk == 5 { 13 } else { 2 }
                             IR_LOWER_HARD_ERROR_NEEDED = 0
                             IR_LOWER_HARD_ERROR_LIMIT = 0
                             ir_copy_name_to_flat(&(*self.current_func).name, &! IR_LOWER_HARD_ERROR_FN_BUF, &! IR_LOWER_HARD_ERROR_FN_LEN)
@@ -50358,43 +50364,45 @@ impl Lowerer {
 
     fn lower_f128_expr_ready_ref(self, opt: &Option<Box<Expr>>) -> bool with Mut, Panic, Div, Alloc {
         match *opt {
-            Some(e) => {
-                if (*e).kind == ExprKind::ExprFloatLit { return true }
-                if (*e).kind == ExprKind::ExprIdent {
-                    return self.lookup_local_scalar_kind((*e).name) == 5 && self.lookup_local_wide_bits((*e).name) == 128
-                }
-                if (*e).kind == ExprKind::ExprFieldAccess {
-                    // V0-E.5.5: an f128 struct field is a handle slot, ready as-is.
-                    return self.lower_field_is_f128_ref(&(*e).left, (*e).name)
-                }
-                if (*e).kind == ExprKind::ExprIndex {
-                    // V0-E.5.7: an element of a `[f128; N]` array, likewise.
-                    return self.lower_index_base_is_f128_array_ref(&(*e).left)
-                }
-                if (*e).kind == ExprKind::ExprBinary {
-                    // Only value-producing ops feed another f128 op; a comparison
-                    // yields bool and is never a ready f128 operand.
-                    if lower_binary_op_is_compare((*e).bin_op) { return false }
-                    return self.lower_f128_binary_op_supported((*e).bin_op)
-                        && self.lower_f128_expr_ready_ref(&(*e).left)
-                        && self.lower_f128_expr_ready_ref(&(*e).right)
-                }
-                if (*e).kind == ExprKind::ExprUnary {
-                    return (*e).un_op == UnaryOp::OpNeg && self.lower_f128_expr_ready_ref(&(*e).left)
-                }
-                if (*e).kind == ExprKind::ExprCall {
-                    let callee_short = lower_f128_expr_callee_short_opt(&(*e).left)
-                    return ir_name_eq_lit(callee_short, "f128_from_limbs")
-                        || self.lower_callee_returns_f128_ref(&(*e).left)
-                }
-                if (*e).kind == ExprKind::ExprMethodCall {
-                    // V0-E.5.6: a `-> f128` method call is a ready handle operand.
-                    return self.lower_method_call_returns_f128_ref(&(*e))
-                }
-                false
-            }
+            Some(e) => self.lower_f128_value_ready_ref(&(*e)),
             None => false,
         }
+    }
+
+    fn lower_f128_value_ready_ref(self, e: &Expr) -> bool with Mut, Panic, Div, Alloc {
+        if (*e).kind == ExprKind::ExprFloatLit { return true }
+        if (*e).kind == ExprKind::ExprIdent {
+            return self.lookup_local_scalar_kind((*e).name) == 5 && self.lookup_local_wide_bits((*e).name) == 128
+        }
+        if (*e).kind == ExprKind::ExprFieldAccess {
+            // V0-E.5.5: an f128 struct field is a handle slot, ready as-is.
+            return self.lower_field_is_f128_ref(&(*e).left, (*e).name)
+        }
+        if (*e).kind == ExprKind::ExprIndex {
+            // V0-E.5.7: an element of a `[f128; N]` array, likewise.
+            return self.lower_index_base_is_f128_array_ref(&(*e).left)
+        }
+        if (*e).kind == ExprKind::ExprBinary {
+            // Only value-producing ops feed another f128 op; a comparison
+            // yields bool and is never a ready f128 operand.
+            if lower_binary_op_is_compare((*e).bin_op) { return false }
+            return self.lower_f128_binary_op_supported((*e).bin_op)
+                && self.lower_f128_expr_ready_ref(&(*e).left)
+                && self.lower_f128_expr_ready_ref(&(*e).right)
+        }
+        if (*e).kind == ExprKind::ExprUnary {
+            return (*e).un_op == UnaryOp::OpNeg && self.lower_f128_expr_ready_ref(&(*e).left)
+        }
+        if (*e).kind == ExprKind::ExprCall {
+            let callee_short = lower_f128_expr_callee_short_opt(&(*e).left)
+            return ir_name_eq_lit(callee_short, "f128_from_limbs")
+                || self.lower_callee_returns_f128_ref(&(*e).left)
+        }
+        if (*e).kind == ExprKind::ExprMethodCall {
+            // V0-E.5.6: a `-> f128` method call is a ready handle operand.
+            return self.lower_method_call_returns_f128_ref(&(*e))
+        }
+        false
     }
 
     // `a && b` and `a || b` short-circuit (ADR-014, closing EXEC-040): the
