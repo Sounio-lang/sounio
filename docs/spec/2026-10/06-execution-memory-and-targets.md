@@ -194,8 +194,10 @@ must be read with `madaros_v2_enir_gate_scope.sh`, which can classify protected
 surface drift as a skip rather than execute the lane.
 
 `EXEC-009` — `source-observed`: public raw `--ir-dump` and `--ir-roundtrip`
-use the real binary serializer and a representability check.
-`compiler_soir_unrepresentable` rejects metadata that the selected SOIR image
+use the same sectioned SOIR v6 graph/strings serializer and representability
+check. The dump prints a summary and writes the binary image when given
+`-o FILE` or `--output FILE`.
+`compiler_soir_cli_unrepresentable` rejects metadata that the selected SOIR image
 cannot retain, including named-return metadata, float-return metadata, selected
 reference/wide-parameter fields, BSS/ontology state, and other enumerated fields.
 The roundtrip compares bytes after decode/re-encode. It is a losslessness check
