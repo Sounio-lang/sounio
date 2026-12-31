@@ -187,4 +187,5 @@ if [[ "$RC" -ne 0 ]]; then
   exit 1
 fi
 
+python3 scripts/ci/madaros_coverage.py || exit 1
 echo "test annotation coverage passed: every top-level run-pass and compile-fail file either runs or declares its skip, and every //@ line is inside the header the harness reads."
