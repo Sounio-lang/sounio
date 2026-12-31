@@ -6,7 +6,7 @@
 
 module native::codegen_x86_linux
 
-use parser::ast::{Name}
+use parser::ast::{Name, BinaryOp}
 use linker::ffi_library::{ffi_linux_musl, ffi_implicit_library, ffi_library_soname, ffi_binding_library, ffi_binding_name, ffi_binding_abi}
 use lexer::span::{srcmap_line, srcmap_col, srcmap_embed_len, srcmap_embed_byte}
 use ir::ir::{ir_name_eq_lit, ir_fn_name_eq_at, IrModule, IrFunction, IrInstr, IrOpcode, IR_A_SRC_SITE, IR_BSS_ADDRESS_FLAG, IR_MAX_FUNCS, IR_MAX_STRINGS, IR_MAX_VREGS, IR_CONST_I64_ARRAY_FLAG, IR_CONST_I64_POOL_CAP, ir_const_i64_pool_at, IR_FLOAT_REG_MARKER_FLAG, IR_GLOBAL_NONREF_STORE_FLAG, IR_BOX_ALLOC_FLAG, IR_ALLOC_SLICE_VIEW, IR_SLICE_VIEW_LENGTH, IR_SLICE_BACKING_BASE, IR_ALLOC_PACKED_I8, IR_ALLOC_PACKED_U8, IR_ALLOC_LIKE_SOURCE, IR_XOR_TWIST_CAYLEY_DICKSON_SIGN, IR_XOR_CANDIDATE_AUTO, ir_reg_count_is_valid, ir_function_regs_are_valid, ir_xor_convolution_s, ir_name_eq, BSS_BASE_LINUX, IR_STRATEGY_BSS_GLOBAL, BSS_INIT_STRING_MAGIC, ir_bss_packed_header_needed, IR_VALIDATE_FAIL_DST, IR_VALIDATE_FAIL_INSTR, IR_VALIDATE_FAIL_OP, IR_VALIDATE_FAIL_SRC1, IR_VALIDATE_FAIL_SRC2}
@@ -14710,7 +14710,8 @@ pub fn compile_ir_function_v2_core_ir_into(nc: &! NativeCompiler, func: &IrFunct
                 nc_core_mark_float_reg(nc, mark_reg)
             }
         } else if instr_op == IrOpcode::IrLoadImm {
-            let imm_value = IR_A_IMM_I64[(ir_region_slot_r((*func).region, (i))) as usize]
+            let imm_slot = ir_region_slot_r((*func).region, (i))
+            let imm_value = IR_A_IMM_I64[imm_slot as usize]
             if imm_value == (0 - 4242) {
                 if i < 1 {
                     return false
@@ -14724,19 +14725,18 @@ pub fn compile_ir_function_v2_core_ir_into(nc: &! NativeCompiler, func: &IrFunct
                 }
                 nc_emit_mov_rax_imm(nc, 0)
                 nc_core_store_rax_to_temp(nc, prev_instr.dst)
+            } else if (*nc).hosted_output && IR_A_IMM_FLAGS[imm_slot as usize] == IR_BSS_ADDRESS_FLAG {
+                let bss_off = imm_value - BSS_BASE_LINUX
+                if bss_off < 0 || bss_off > (*nc).bss_total_size - 8 { return false }
+                let site = (*nc).code.len + 3
+                nc_emit_lea_rax_rip_disp32(nc, 0)
+                nc_add_data_section_reloc(nc, site, (*nc).hosted_global_base + bss_off)
+                nc_core_store_rax_to_temp(nc, IR_A_DST[imm_slot as usize])
+                nc_core_mark_int_reg(nc, IR_A_DST[imm_slot as usize])
             } else {
-                if (*nc).hosted_output && IR_A_IMM_FLAGS[ir_region_slot_r((*func).region, i) as usize] == IR_BSS_ADDRESS_FLAG {
-                    // Only the lowerer's tagged BSS addresses are relative to .data.
-                    // Numeric literals in the standalone address range stay literal.
-                    if imm_value < BSS_BASE_LINUX || imm_value > BSS_BASE_LINUX + (*nc).bss_total_size - 8 { return false }
-                    let site = (*nc).code.len + 3
-                    nc_emit_lea_rax_rip_disp32(nc, 0)
-                    nc_add_data_section_reloc(nc, site, (*nc).hosted_global_base + (imm_value - BSS_BASE_LINUX))
-                } else {
-                    nc_emit_mov_rax_imm(nc, imm_value)
-                }
-                nc_core_store_rax_to_temp(nc, IR_A_DST[(ir_region_slot_r((*func).region, (i))) as usize])
-                nc_core_mark_int_reg(nc, IR_A_DST[(ir_region_slot_r((*func).region, (i))) as usize])
+                nc_emit_mov_rax_imm(nc, imm_value)
+                nc_core_store_rax_to_temp(nc, IR_A_DST[imm_slot as usize])
+                nc_core_mark_int_reg(nc, IR_A_DST[imm_slot as usize])
             }
         } else if instr_op == IrOpcode::IrLoadBool {
             nc_emit_mov_rax_imm(nc, IR_A_IMM_I64[(ir_region_slot_r((*func).region, (i))) as usize])
@@ -28000,6 +28000,9 @@ pub(crate) fn compile_a64_hosted(module: &IrModule, shared: bool) -> Elf64Binary
                 op == IrOpcode::IrCopy || op == IrOpcode::IrBinOp || op == IrOpcode::IrUnaryOp ||
                 op == IrOpcode::IrJump || op == IrOpcode::IrLabel || op == IrOpcode::IrBranchTrue ||
                 op == IrOpcode::IrBranchFalse || op == IrOpcode::IrCall || op == IrOpcode::IrReturn) {
+                println("error: hosted AArch64 cannot represent instruction"); return elf_binary_new()
+            }
+            if op == IrOpcode::IrLoadImm && ins.imm_flags == IR_BSS_ADDRESS_FLAG {
                 println("error: hosted AArch64 cannot represent instruction"); return elf_binary_new()
             }
             j = j + 1

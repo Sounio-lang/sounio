@@ -177,9 +177,16 @@ timeout 10 env LD_PRELOAD="$WORK/libd05_a.so" "$WORK/pair"
 cat >"$WORK/global.sio" <<'SIO'
 extern "C" from "libd05_b.so" { fn d05_shared(n: i64) -> i64 }
 var counter: i64 = 17
+fn read_counter(p: &i64) -> i64 { *p }
+fn write_counter(p: &! i64) -> i64 with Mut {
+    *p = 99
+    *p
+}
 pub fn borrowed() -> i64 with Mut { let p = &counter; *p }
 pub fn recalled() -> i64 with Mut { counter }
 pub fn remember(x: i64) -> i64 with IO, Mut { counter = d05_shared(x); counter }
+pub fn via_ref() -> i64 with Mut { read_counter(&counter) }
+pub fn poke() -> i64 with Mut { write_counter(&! counter) }
 SIO
 cat >"$WORK/heap.sio" <<'SIO'
 extern "C" from "libd05_b.so" { fn d05_shared(n: i64) -> i64 }
@@ -200,7 +207,7 @@ cat >"$WORK/host.c" <<'C'
 #include <pthread.h>
 extern long seventh(long,long,long,long,long,long,long);
 extern double spilled(double,long,double,long,double,long,double,long,double,long,double,long,long,double,double,double);
-extern long borrowed(void), recalled(void), remember(long), boxed(long);
+extern long borrowed(void), recalled(void), remember(long), boxed(long), via_ref(void), poke(void);
 static void *run(void *arg) {
     for (long n = 0; n < 32; ++n)
         if (boxed(n) != n+20) return arg;
@@ -210,6 +217,8 @@ int main(void) {
     if (seventh(1,2,3,4,5,6,7) != 140) return 11;
     if (spilled(1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16.25) != 253.25) return 12;
     if (borrowed() != 17 || recalled() != 17 || remember(7) != 27 || recalled() != 27 || borrowed() != 27) return 13;
+    if (via_ref() != 27) return 16;
+    if (poke() != 99 || via_ref() != 99 || recalled() != 99) return 17;
     pthread_t t;
     void *res = 0;
     if (pthread_create(&t, 0, run, &t)) return 14;
