@@ -9,6 +9,12 @@
 //
 // usage: native_chain <bold.nii> <bold.json> <surf_dir>
 //                     <shared_dir> <out_prefix> [ext_xfm_ras.f64]
+//                     [grid|header] [sdc]
+// With the trailing `sdc` argument (Amendment 2), a B9 stage
+// runs between the first BBR and surface sampling: the
+// PE-constrained spline field is estimated on the mean at the
+// frozen first-BBR pose, the series is unwarped in place, and
+// BBR re-anchors from that pose on the refreshed mean.
 //
 // surf_dir holds lh.white, lh.pial.T1, lh.sphere.reg (and rh.*).
 // shared_dir holds fsaverage5_lh.sphere.reg.fs and the rh twin.
@@ -21,6 +27,9 @@
 //   [27..27+6nt)=motion params [27+6nt..27+7nt)=FD series (r=50)
 //   [27+7nt]=BBR cost at the optional external transform,
 //   [28+7nt]=1 when that cost was computed
+//   Amendment-2 tail, present only with `sdc`, at [29+7nt..]:
+//   enabled, status, sdc cost_initial, cost_final, bending,
+//   evaluations, ncx, ncy, ncz, then 175 spline coefficients
 
 use math::pure::{abs, is_finite, asin, atan}
 use collections::numeric_buffer::{
@@ -45,6 +54,7 @@ use fmri::surface_geom::{
 }
 use fmri::bbr::{bbr_estimate, bbr_cost, BBR_OK}
 use fmri::surface_sample::{surf_sample_volume, surf_resample_sphere, SSMP_OK}
+use fmri::sdc::{sdc_estimate_field_bbr, sdc_unwarp_volume, SDC_OK}
 
 const BIG: i64 = 8589934592
 
@@ -592,6 +602,80 @@ fn st_bbr(meanvol: &NiftiVolume, wl: &NumericBuffer, wr: &NumericBuffer, nml: &N
     bo
 }
 
+struct SdcOut { rc: i64, enabled: i64, c0: f64, c1: f64, bend: f64, evals: i64 }
+
+// B9 stage (Amendment 2): estimate the PE-constrained spline
+// field on the motion-corrected mean at the frozen first-BBR
+// pose, then unwarp the full series in place. Declared
+// constants: control grid 5x7x5, PE axis = aligned-grid y
+// (ds003720 phase encoding j), lambda 0.01, vertex stride 37
+// for estimation only, evaluation budget 6000, chain BBR
+// delta/sign (1 mm, -1). No-op unless enabled.
+fn st_sdc(meanvol: &NiftiVolume, work: &!NiftiVolume, vol: &!NiftiVolume, verts: &NumericBuffer, norms: &NumericBuffer, nall: i64, rigid: &NumericBuffer, coeffs: &!NumericBuffer, sv: &!NumericBuffer, sn: &!NumericBuffer, plane: &!NumericBuffer, enable: i64, rc_in: i64) -> SdcOut with IO, Alloc, Mut, Panic, Div {
+    var so2 = SdcOut { rc: rc_in, enabled: enable, c0: 0.0, c1: 0.0, bend: 0.0, evals: 0 }
+    if rc_in != 0 || enable == 0 { return so2 }
+    println("stage: sdc estimate")
+    let nsub = nall / 37
+    if nsub < 64 {
+        so2.rc = 60
+        return so2
+    }
+    if numeric_buffer_resize(sv, 3 * nsub) != 0 || numeric_buffer_resize(sn, 3 * nsub) != 0 {
+        so2.rc = 61
+        return so2
+    }
+    var si: i64 = 0
+    while si < nsub {
+        var cc: i64 = 0
+        while cc < 3 {
+            if numeric_buffer_set(sv, 3 * si + cc, numeric_buffer_at(verts, 111 * si + cc)) != 0 { so2.rc = 61 }
+            if numeric_buffer_set(sn, 3 * si + cc, numeric_buffer_at(norms, 111 * si + cc)) != 0 { so2.rc = 61 }
+            cc = cc + 1
+        }
+        si = si + 1
+    }
+    if so2.rc != 0 { return so2 }
+    let info = sdc_estimate_field_bbr(meanvol, work, 5, 7, 5, 1, sv, sn, nsub, rigid, 1.0, 0.0 - 1.0, 0.01, 6000, coeffs, plane)
+    if info.status != SDC_OK {
+        so2.rc = 62
+        return so2
+    }
+    so2.c0 = info.cost_initial
+    so2.c1 = info.cost_final
+    so2.bend = info.bending_final
+    so2.evals = info.evaluations
+    print("sdc evals: ")
+    println(so2.evals)
+    println("stage: sdc unwarp series")
+    if sdc_unwarp_volume(vol, coeffs, 5, 7, 5, 1, false, plane) != SDC_OK {
+        so2.rc = 63
+        return so2
+    }
+    so2
+}
+
+// Re-anchor: with SDC enabled, refresh the mean from the
+// unwarped series and run BBR again from the previous pose
+// (init_mode 2 keeps the caller-provided p_init). Disabled:
+// returns the first BBR result unchanged.
+fn st_reanchor(vol: &NiftiVolume, meanvol: &!NiftiVolume, vvox: i64, nt: i64, wl: &NumericBuffer, wr: &NumericBuffer, nml: &NumericBuffer, nmr: &NumericBuffer, nwl: i64, nwr: i64, verts: &!NumericBuffer, norms: &!NumericBuffer, p_init: &!NumericBuffer, p_out: &!NumericBuffer, bo_in: BbrOut, sdo: SdcOut) -> BbrOut with IO, Alloc, Mut, Panic, Div {
+    if sdo.enabled == 0 || sdo.rc != 0 {
+        var bo = bo_in
+        if sdo.rc != 0 { bo.rc = sdo.rc }
+        return bo
+    }
+    println("stage: sdc re-anchor")
+    var rc = st_mean(vol, meanvol, vvox, nt, 0)
+    if rc == 0 {
+        var pi: i64 = 0
+        while pi < 6 {
+            if numeric_buffer_set(p_init, pi, numeric_buffer_at(p_out, pi)) != 0 { rc = 64 }
+            pi = pi + 1
+        }
+    }
+    st_bbr(meanvol, wl, wr, nml, nmr, nwl, nwr, verts, norms, p_init, p_out, 2, rc)
+}
+
 // Sample one hemisphere and resample it onto fsaverage5.
 // Scratch buffers belong to the caller (reused across hemispheres).
 fn st_hemi(vol: &NiftiVolume, white: &NumericBuffer, pial: &NumericBuffer, nv: i64, params: &NumericBuffer, sphere_reg_path: string, fs5_path: string, nt: i64, out_path: string, sampled: &!NumericBuffer, src: &!NumericBuffer, tgt: &!NumericBuffer, out: &!NumericBuffer, sfaces: &!IntegerBuffer, tfaces: &!IntegerBuffer, rc_in: i64) -> i64 with IO, Alloc, Mut, Panic, Div {
@@ -611,9 +695,11 @@ fn st_hemi(vol: &NiftiVolume, white: &NumericBuffer, pial: &NumericBuffer, nv: i
     0
 }
 
-fn st_meta(path: string, g: Geom, step: f64, so: SurfOut, bo: BbrOut, eo: ExtOut, p_init: &NumericBuffer, p_out: &NumericBuffer, mparams: &NumericBuffer, fd: &NumericBuffer, meta: &!NumericBuffer, rc_in: i64) -> i64 with IO, Alloc, Mut, Panic, Div {
+fn st_meta(path: string, g: Geom, step: f64, so: SurfOut, bo: BbrOut, eo: ExtOut, sdo: SdcOut, coeffs: &NumericBuffer, p_init: &NumericBuffer, p_out: &NumericBuffer, mparams: &NumericBuffer, fd: &NumericBuffer, meta: &!NumericBuffer, rc_in: i64) -> i64 with IO, Alloc, Mut, Panic, Div {
     if rc_in != 0 { return rc_in }
-    if numeric_buffer_resize(meta, 29 + 7 * g.nt) != 0 { return 50 }
+    let base_len = 29 + 7 * g.nt
+    let tail = if sdo.enabled == 1 { 9 + 175 } else { 0 }
+    if numeric_buffer_resize(meta, base_len + tail) != 0 { return 50 }
     if numeric_buffer_set(meta, 0, g.nt as f64) != 0 { return 50 }
     if numeric_buffer_set(meta, 1, g.anx as f64) != 0 { return 50 }
     if numeric_buffer_set(meta, 2, g.any_y as f64) != 0 { return 50 }
@@ -647,13 +733,32 @@ fn st_meta(path: string, g: Geom, step: f64, so: SurfOut, bo: BbrOut, eo: ExtOut
     }
     if numeric_buffer_set(meta, 27 + 7 * g.nt, eo.cost) != 0 { return 50 }
     if numeric_buffer_set(meta, 28 + 7 * g.nt, eo.has as f64) != 0 { return 50 }
+    if sdo.enabled == 1 {
+        // Amendment-2 tail at [29+7nt ..]: enabled, status,
+        // cost_initial, cost_final, bending, evaluations,
+        // ncx, ncy, ncz, then the 175 spline coefficients.
+        if numeric_buffer_set(meta, base_len + 0, 1.0) != 0 { return 50 }
+        if numeric_buffer_set(meta, base_len + 1, sdo.rc as f64) != 0 { return 50 }
+        if numeric_buffer_set(meta, base_len + 2, sdo.c0) != 0 { return 50 }
+        if numeric_buffer_set(meta, base_len + 3, sdo.c1) != 0 { return 50 }
+        if numeric_buffer_set(meta, base_len + 4, sdo.bend) != 0 { return 50 }
+        if numeric_buffer_set(meta, base_len + 5, sdo.evals as f64) != 0 { return 50 }
+        if numeric_buffer_set(meta, base_len + 6, 5.0) != 0 { return 50 }
+        if numeric_buffer_set(meta, base_len + 7, 7.0) != 0 { return 50 }
+        if numeric_buffer_set(meta, base_len + 8, 5.0) != 0 { return 50 }
+        var ci: i64 = 0
+        while ci < 175 {
+            if numeric_buffer_set(meta, base_len + 9 + ci, numeric_buffer_at(coeffs, ci)) != 0 { return 50 }
+            ci = ci + 1
+        }
+    }
     if write_doubles(path, meta) != 0 { return 51 }
     0
 }
 
 fn main() -> i32 with IO, Alloc, Mut, Panic, Div {
-    if arg_count() < 5 || arg_count() > 7 {
-        println("usage: native_chain <bold.nii> <bold.json> <surf_dir> <shared_dir> <out_prefix> [ext_xfm_ras.f64] [grid|header]")
+    if arg_count() < 5 || arg_count() > 8 {
+        println("usage: native_chain <bold.nii> <bold.json> <surf_dir> <shared_dir> <out_prefix> [ext_xfm_ras.f64] [grid|header] [sdc]")
         return 64
     }
     let step: f64 = 2.0
@@ -683,14 +788,20 @@ fn main() -> i32 with IO, Alloc, Mut, Panic, Div {
     var fpr = integer_buffer_new(0, BIG)
     var mtmp = numeric_buffer_new(0, BIG)
     var ptmp = numeric_buffer_new(0, BIG)
+    var coeffs = numeric_buffer_new(0, BIG)
+    var sverts = numeric_buffer_new(0, BIG)
+    var snorms = numeric_buffer_new(0, BIG)
+    var plane = numeric_buffer_new(0, BIG)
     var sfaces = integer_buffer_new(0, BIG)
     var tfaces = integer_buffer_new(0, BIG)
 
     let g = st_geom(&raw_vol, &!ainv, step)
     var vol = nifti_volume_new(g.anx, g.any_y, g.anz, g.nt, BIG)
     var meanvol = nifti_volume_new(g.anx, g.any_y, g.anz, 1, BIG)
+    var workvol = nifti_volume_new(g.anx, g.any_y, g.anz, 1, BIG)
     nifti_volume_set_spacing(&!vol, step, step, step, g.tr_s)
     nifti_volume_set_spacing(&!meanvol, step, step, step, g.tr_s)
+    nifti_volume_set_spacing(&!workvol, step, step, step, g.tr_s)
     print("aligned grid x: ")
     println(g.anx)
     print("aligned grid y: ")
@@ -704,15 +815,18 @@ fn main() -> i32 with IO, Alloc, Mut, Panic, Div {
     rc = st_motion(&!vol, g.nt, &!mparams, &!fd, rc)
     rc = st_mean(&vol, &!meanvol, g.anx * g.any_y * g.anz, g.nt, rc)
     let so = st_surfaces(get_arg(2), g.mnx, g.mny, g.mnz, &!wl, &!pl, &!wr, &!pr, &!nml, &!nmr, &!fl, &!fpl, &!fr, &!fpr, rc)
-    let bo = st_bbr(&meanvol, &wl, &wr, &nml, &nmr, so.nwl, so.nwr, &!verts, &!norms, &!p_init, &!p_out, if arg_count() == 7 && get_arg(6) == "header" { 0 } else { 1 }, so.rc)
+    let bo1 = st_bbr(&meanvol, &wl, &wr, &nml, &nmr, so.nwl, so.nwr, &!verts, &!norms, &!p_init, &!p_out, if arg_count() >= 7 && get_arg(6) == "header" { 0 } else { 1 }, so.rc)
+    let sdo = st_sdc(&meanvol, &!workvol, &!vol, &verts, &norms, so.nwl + so.nwr, &p_out, &!coeffs, &!sverts, &!snorms, &!plane, if arg_count() == 8 && get_arg(7) == "sdc" { 1 } else { 0 }, bo1.rc)
+    let bo = st_reanchor(&vol, &!meanvol, g.anx * g.any_y * g.anz, g.nt, &wl, &wr, &nml, &nmr, so.nwl, so.nwr, &!verts, &!norms, &!p_init, &!p_out, bo1, sdo)
     rc = st_hemi(&vol, &wl, &pl, so.nwl, &p_out, get_arg(2) + "/lh.sphere.reg", get_arg(3) + "/fsaverage5_lh.sphere.reg.fs", g.nt, get_arg(4) + "_lh.f64", &!sampled, &!src, &!tgt, &!out, &!sfaces, &!tfaces, bo.rc)
     rc = st_hemi(&vol, &wr, &pr, so.nwr, &p_out, get_arg(2) + "/rh.sphere.reg", get_arg(3) + "/fsaverage5_rh.sphere.reg.fs", g.nt, get_arg(4) + "_rh.f64", &!sampled, &!src, &!tgt, &!out, &!sfaces, &!tfaces, rc)
     let eo = st_ext_cost(&meanvol, &verts, &norms, so.nwl + so.nwr, g, step, if arg_count() >= 6 { get_arg(5) } else { "" }, if arg_count() >= 6 { 1 } else { 0 }, &!mtmp, &!ptmp, rc)
-    rc = st_meta(get_arg(4) + "_meta.f64", g, step, so, bo, eo, &p_init, &p_out, &mparams, &fd, &!meta, rc)
+    rc = st_meta(get_arg(4) + "_meta.f64", g, step, so, bo, eo, sdo, &coeffs, &p_init, &p_out, &mparams, &fd, &!meta, rc)
 
     nifti_volume_close(raw_vol)
     nifti_volume_close(vol)
     nifti_volume_close(meanvol)
+    nifti_volume_close(workvol)
     numeric_buffer_close(times)
     numeric_buffer_close(mparams)
     numeric_buffer_close(fd)
@@ -729,6 +843,10 @@ fn main() -> i32 with IO, Alloc, Mut, Panic, Div {
     numeric_buffer_close(meta)
     numeric_buffer_close(mtmp)
     numeric_buffer_close(ptmp)
+    numeric_buffer_close(coeffs)
+    numeric_buffer_close(sverts)
+    numeric_buffer_close(snorms)
+    numeric_buffer_close(plane)
     numeric_buffer_close(sampled)
     numeric_buffer_close(src)
     numeric_buffer_close(tgt)
