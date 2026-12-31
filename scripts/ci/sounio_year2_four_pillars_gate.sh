@@ -45,7 +45,7 @@ python3 scripts/dev/sounio-lint.py --errors-only "${TMP}/arr_ok.sio" > "${TMP}/l
   || { cat "${TMP}/lint_ok.log" >&2; gate_fail "sounio-lint rejected valid [T; N] array syntax"; }
 rc_bad=0
 python3 scripts/dev/sounio-lint.py --errors-only "${TMP}/semi_bad.sio" > "${TMP}/lint_bad.log" 2>&1 || rc_bad=$?
-[[ "${rc_bad}" -eq 1 ]] || gate_fail "sounio-lint did not reject trailing semicolon (rc=${rc_bad})"
+[[ "${rc_bad}" -eq 1 ]] || gate_fail "sounio-lint did not reject trailing semicolon (rc=${rc_bad})"  # refusal-classifier-exempt: selftest of python linter sounio-lint.py, not souc compiler
 grep -q "no_semicolons" "${TMP}/lint_bad.log" || gate_fail "sounio-lint missing no_semicolons diagnostic"
 
 for f in \
