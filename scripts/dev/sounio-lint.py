@@ -62,10 +62,14 @@ def check_line(line: str, lineno: int, source: str) -> list[Diagnostic]:
         return []
 
     # ── Rule 1: No semicolons ──────────────────────────────────────────────
-    # Allow semicolons inside string literals
-    # Strip string content before checking
-    code_no_strings = re.sub(r'"[^"]*"', '""', stripped)
-    if ";" in code_no_strings:
+    # Allow semicolons inside string literals, trailing line comments, and
+    # Sounio fixed-size array syntax (`[T; N]` / `[val; N]`).
+    code_no_strings = re.sub(r'"(?:\\.|[^"\\])*"', '""', stripped)
+    code_no_comments = re.split(r'//', code_no_strings, maxsplit=1)[0]
+    code_no_arrays = code_no_comments
+    while re.search(r'\[[^\[\];]+;[^\[\];]+\]', code_no_arrays):
+        code_no_arrays = re.sub(r'\[[^\[\];]+;[^\[\];]+\]', '[]', code_no_arrays)
+    if ";" in code_no_arrays:
         # Exception: inside extern "C" { } blocks, inside //@ annotations
         if not content.startswith("//"):
             diags.append(Diagnostic(
