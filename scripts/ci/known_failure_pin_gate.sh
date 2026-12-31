@@ -109,6 +109,24 @@ STUB
   local KF='//@ known-failure: selftest'
   local RP='//@ run-pass'
   local EC='//@ expect-stdout-contains: SELFTEST_PASS'
+  mkdir "$tmp/fixtures"
+  printf 'row\n' > "$tmp/fixtures/row.csv"
+  local gold='//@ expect-stdout-file: fixtures/row.csv'
+  local refusal='//@ run-refusal: READY'
+  mk pin_sidecar 0 row
+  mk pin_sidecar_bad 0 rows
+  printf 'row\n' > "$tmp/pin_sidecar.sio.stdout"
+  cp "$tmp/pin_sidecar.sio.stdout" "$tmp/pin_sidecar_bad.sio.stdout"
+  mk pin_gold 0 row "$RP" "$gold"
+  mk pin_extra 0 'row ' "$RP" "$gold"
+  mk pin_missing 0 row "$RP" '//@ expect-stdout-file: fixtures/missing.csv'
+  mk pin_path 0 row "$RP" '//@ expect-stdout-file: fixtures/../fixtures/row.csv'
+  mk pin_twice 0 row "$RP" "$gold" "$gold"
+  mk pin_refusal 1 READY "$refusal"
+  mk pin_compile_error 1 error "$refusal"
+  mk pin_signal 139 READY "$refusal"
+  mk pin_success 0 READY "$refusal"
+  mk pin_conflict 1 READY "$refusal" "$RP"
   mk pin_ok        1   'SELFTEST_FAIL_HONEST outside_mask=9' "$RP" "$KF" '//@ xfail-expect: FAIL_HONEST outside_mask=9' '//@ xfail-exit: 1' "$EC"
   mk pin_text      1   'SELFTEST_FAIL_HONEST outside_mask=5' "$RP" "$KF" '//@ xfail-expect: FAIL_HONEST outside_mask=9' "$EC"
   mk pin_exit      139 'SELFTEST_FAIL_HONEST outside_mask=9' "$RP" "$KF" '//@ xfail-expect: FAIL_HONEST outside_mask=9' '//@ xfail-exit: 1' "$EC"
@@ -159,7 +177,9 @@ STUB
     SOUNIO_TEST_SOUC_BIN="$tmp/souc" SOUNIO_TEST_JUNIT_FILE="$junit" \
       SOUNIO_TEST_KNOWN_FAILURES_FILE=/dev/null \
       bash "$HARNESS" "${args[@]}" > "$tmp/log-$mode" 2>&1 || true
-    for name in pin_ok:xfail pin_text:fail pin_exit:fail pin_passes:xpas \
+    for name in pin_sidecar:pass pin_sidecar_bad:fail pin_gold:pass pin_extra:fail pin_missing:fail pin_path:fail pin_twice:fail \
+                pin_refusal:pass pin_compile_error:fail pin_signal:fail pin_success:fail pin_conflict:fail \
+                pin_ok:xfail pin_text:fail pin_exit:fail pin_passes:xpas \
                 pin_stranded:fail pin_bad_exit:fail unpinned:xfail \
                 pin_raw0:xfail pin_raw0_as1:fail pin_harness_text:fail \
                 pin_exit_256:fail pin_check_only:xfail \
@@ -324,7 +344,7 @@ STUB
     echo "selftest FAILED: header reader read past a bare // line" >&2
     return 1
   fi
-  echo "known_failure_pin_gate: selftest OK (16 harness cases x 2 modes, 7 manifest-pin cases, 6 engine-scoped cases, 9 NS cases, header rule)"
+  echo "known_failure_pin_gate: selftest OK (28 harness cases x 2 modes, 7 manifest-pin cases, 6 engine-scoped cases, 9 NS cases, header rule)"
 }
 
 selftest
@@ -338,7 +358,7 @@ if [[ "${1:-}" == "--write-baseline" ]]; then
   # Shrink-only applies to the writer too: regenerating must never be a way
   # to admit a new unpinned known failure.
   if [[ -f "$BASELINE" ]]; then
-    old_baseline="$(grep -v '^#' "$BASELINE" | sed '/^[[:space:]]*$/d' | LC_ALL=C sort)"
+    old_baseline="$(sed '/^#/d;/^[[:space:]]*$/d' "$BASELINE" | LC_ALL=C sort)"
     added="$(LC_ALL=C comm -13 <(printf '%s\n' "$old_baseline") <(printf '%s\n' "$current") | sed '/^$/d')"
     if [[ -n "$added" ]]; then
       echo "known_failure_pin_gate: REFUSED --write-baseline: it would add unpinned known failures:" >&2
@@ -359,7 +379,7 @@ if [[ "${1:-}" == "--write-baseline" ]]; then
 fi
 
 [[ -f "$BASELINE" ]] || { echo "known_failure_pin_gate: FAIL: missing ${BASELINE#$ROOT_DIR/}" >&2; exit 1; }
-baseline="$(grep -v '^#' "$BASELINE" | sed '/^[[:space:]]*$/d' | LC_ALL=C sort)"
+baseline="$(sed '/^#/d;/^[[:space:]]*$/d' "$BASELINE" | LC_ALL=C sort)"
 
 new="$(LC_ALL=C comm -13 <(printf '%s\n' "$baseline") <(printf '%s\n' "$current") | sed '/^$/d')"
 gone="$(LC_ALL=C comm -23 <(printf '%s\n' "$baseline") <(printf '%s\n' "$current") | sed '/^$/d')"

@@ -551,6 +551,112 @@ fn mc28_sample_hier_lognormal(
     MC28ParamSample { value: sample, rng: r }
 }
 
+// The M2 statistic consumes only blood AUC. Keep the full ledger for
+// Rannacher startup, then reuse the constant Schur coefficients of the
+// remaining 0.5 h Crank-Nicolson steps. No input or organ sink is present.
+// Retain the full simulation's per-step blood guards, negative mass check,
+// and operation order, including the two separate AUC contributions.
+fn mc28_hierarchical_auc(p: PBPKParams28, dose_mg: f64) -> f64 with Mut, Div, Panic {
+    var st = pbpk28_state_zero()
+    var led = pbpk28_ledger_zero()
+    let vb = p.v_ref[0]
+    st.cv[0] = dose_mg / vb
+    var step: i32 = 0
+    let startup = pbpk28_rannacher_startup_steps()
+    while step < startup {
+        pbpk28_rannacher_step_mut(&!st, p, 0.0, 0.5, true, &!led)
+        let cb = st.cv[0]
+        if cb != cb || cb > 1.0e12 || cb < -1.0e12 { return 0.0 }
+        step = step + 1
+    }
+    let bound = pbpk28_neg_mass_bound_mg()
+    if !(led.neg_mass <= bound) { return 0.0 }
+    var auc = led.auc[0]
+    var beta: [f64; 14] = [0.0; 14]
+    var gamma: [f64; 14] = [0.0; 14]
+    var pp: [f64; 14] = [0.0; 14]
+    var qq: [f64; 14] = [0.0; 14]
+    var rr: [f64; 14] = [0.0; 14]
+    var sb: [f64; 14] = [0.0; 14]
+    var dv: [f64; 14] = [0.0; 14]
+    var dtis: [f64; 14] = [0.0; 14]
+    var det: [f64; 14] = [0.0; 14]
+    var av: [f64; 14] = [0.0; 14]
+    var atis: [f64; 14] = [0.0; 14]
+    var bv: [f64; 14] = [0.0; 14]
+    var bt: [f64; 14] = [0.0; 14]
+    let h = 0.25
+    var sum_q = 0.0
+    var sum_beta_b = 0.0
+    var i: i32 = 1
+    while i < 14 {
+        let vi = p.v_ref[i]
+        let vf = p.vasc_frac[i]
+        let vv_raw = vi * vf
+        let vt_raw = vi * (1.0 - vf)
+        let vv = if vv_raw < 1.0e-30 { 1.0e-30 } else { vv_raw }
+        let vt = if vt_raw < 1.0e-30 { 1.0e-30 } else { vt_raw }
+        let qi = p.q[i]
+        let ps = p.ps[i]
+        let kp = p.kp[i]
+        sum_q = sum_q + qi
+        let kv = (qi + ps) / vv
+        let kt = ps / (vt * kp)
+        beta[i] = h * qi / vb
+        gamma[i] = h * qi / vv
+        pp[i] = 1.0 + h * (kv + 0.0)
+        qq[i] = h * (ps / (vv * kp))
+        rr[i] = h * (ps / vt)
+        sb[i] = 1.0 + h * (kt + 0.0)
+        dv[i] = 1.0 - h * (kv + 0.0)
+        dtis[i] = 1.0 - h * (kt + 0.0)
+        det[i] = pp[i] * sb[i] - qq[i] * rr[i]
+        bv[i] = (sb[i] * gamma[i]) / det[i]
+        bt[i] = (rr[i] * gamma[i]) / det[i]
+        sum_beta_b = sum_beta_b + beta[i] * bv[i]
+        i = i + 1
+    }
+    let k0 = (sum_q + p.cl_central) / vb
+    let denom = (1.0 + h * k0) - sum_beta_b
+    while step < 336 {
+        let old = st.cv[0]
+        var rhs = (1.0 - h * k0) * old + 0.0 / vb
+        var sum_beta_a = 0.0
+        i = 1
+        while i < 14 {
+            let cv = st.cv[i]
+            let ct = st.ct[i]
+            rhs = rhs + beta[i] * cv
+            let rv = gamma[i] * old + dv[i] * cv + qq[i] * ct
+            let rt = rr[i] * cv + dtis[i] * ct
+            av[i] = (sb[i] * rv + qq[i] * rt) / det[i]
+            atis[i] = (rr[i] * rv + pp[i] * rt) / det[i]
+            sum_beta_a = sum_beta_a + beta[i] * av[i]
+            i = i + 1
+        }
+        let cb = (rhs + sum_beta_a) / denom
+        if cb != cb || cb > 1.0e12 || cb < -1.0e12 { return 0.0 }
+        st.cv[0] = cb
+        var neg = 0.0
+        if cb < 0.0 { neg = neg + vb * cb }
+        i = 1
+        while i < 14 {
+            let cv = av[i] + bv[i] * cb
+            let ct = atis[i] + bt[i] * cb
+            st.cv[i] = cv
+            st.ct[i] = ct
+            if cv < 0.0 { neg = neg + p.v_ref[i] * p.vasc_frac[i] * cv }
+            if ct < 0.0 { neg = neg + p.v_ref[i] * (1.0 - p.vasc_frac[i]) * ct }
+            i = i + 1
+        }
+        if 0.0 - neg > bound { return 0.0 }
+        auc = auc + h * old
+        auc = auc + h * cb
+        step = step + 1
+    }
+    auc
+}
+
 fn mc28_run_hierarchical(
     base_prm: PBPKParams28,
     priors:   EpPrior28,
@@ -577,7 +683,7 @@ fn mc28_run_hierarchical(
         }
 
         let prm_s = mc28_params_from_sample(base_prm, priors, vals)
-        let auc   = mc28_auc_fast(prm_s, dose_mg)
+        let auc   = mc28_hierarchical_auc(prm_s, dose_mg)
 
         if mc28_finite(auc) && auc > 0.0 {
             ws = mc28_welford_update(ws, auc)
