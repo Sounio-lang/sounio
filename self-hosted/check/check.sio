@@ -10174,7 +10174,79 @@ fn checker_collect_impl_item_bridge(c: *mut Checker, opt: Option<Box<ImplDef> >)
     checker_collect_impl_def_inplace(c, opt)
 }
 
+// Validate declaration targets in the in-place checker too. The old
+// collect_audit_def and collect_transition_protocol_def run only on the
+// by-value path. A shorthand Contest is legal elsewhere, never on an audit.
+fn checker_full_audit_target(t: TypeExpr) -> bool with Mut, Panic, Div {
+    if t.kind != TypeExprKind::TypeContest { return false }
+    var args = t.type_args
+    var n = 0
+    while true {
+        match args {
+            Some(a) => { n = n + 1; args = (*a).tail }
+            None => break
+        }
+    }
+    n == 3
+}
+
+// Resolve a policy declared in the same source file, independently of
+// declaration order. A module with a homonymous policy is not evidence.
+fn checker_transition_target_inplace(c: *mut Checker, proto: TransitionProtocolDef) with Mut, Panic, Div, Alloc, IO {
+    var cursor = (*c).ontology_items
+    while true {
+        match cursor {
+            Some(list) => {
+                let item = (*list).head
+                if item.kind == ItemKind::ItemTransitionPolicy && item.span.file_id == proto.span.file_id && name_eq(item.name, proto.policy_name) {
+                    match item.transition_policy_def {
+                        Some(policy) => {
+                            let expected = checker_lower_type_expr_mut(c, (*policy).target_type)
+                            let target = checker_lower_type_expr_mut(c, proto.target_type)
+                            if target.kind == TypeKind::TyAlternativeOption && expected.kind != TypeKind::TyError {
+                                let got = knowledge_inner(target)
+                                if got.kind != TypeKind::TyError && !types_compatible(expected, got) {
+                                    checker_report_error_at_inplace(c, proto.span, 125, 0, 0, 0)
+                                    print("   = policy ")
+                                    print_name_value(proto.policy_name)
+                                    print(" expects ")
+                                    print_type_name(expected)
+                                    print(", found ")
+                                    print_type_name(got)
+                                    print("\n")
+                                }
+                            }
+                            return
+                        }
+                        None => {}
+                    }
+                }
+                cursor = (*list).tail
+            }
+            None => break
+        }
+    }
+}
+
 fn checker_check_item_inplace(c: *mut Checker, item: Item) with Mut, Panic, Div, Alloc, IO {
+    if item.kind == ItemKind::ItemAudit {
+        match item.audit_def {
+            Some(ad) => {
+                if !checker_full_audit_target((*ad).target_type) {
+                    checker_report_error_at_inplace(c, (*ad).span, 85, 0, 0, 0)
+                }
+            }
+            None => {}
+        }
+        return
+    }
+    if item.kind == ItemKind::ItemTransitionProtocol {
+        match item.transition_protocol_def {
+            Some(proto) => checker_transition_target_inplace(c, *proto)
+            None => {}
+        }
+        return
+    }
     if item.kind == ItemKind::ItemFn {
         // ADR-031 R1: a module-level `let`/`var` is an ItemFn without a body.
         // The parser recorded an i64 constant initializer that does not fit
