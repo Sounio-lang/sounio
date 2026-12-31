@@ -652,6 +652,16 @@ _run_test_case() {
         return
     fi
 
+    # A verbatim manual example cannot carry extra header lines. Its
+    # sibling .stdout is a complete byte oracle and implies a run-pass.
+    if [[ -e "$file.stdout" || -L "$file.stdout" ]]; then
+        if $is_run_pass || $is_known_failure || $is_ignored || [[ -n "$golden" ]]; then
+            write_result fail "conflicting stdout sidecar"
+            return
+        fi
+        is_run_pass=true
+        golden="$file.stdout"
+    fi
     if [[ -n "$refusal_marker" ]]; then
         if $is_run_pass || $is_compile_fail || $is_typecheck_fail || $is_check_only || $is_known_failure || $is_ignored || [[ -n "$golden" ]]; then
             write_result fail "conflicting run-refusal mode"

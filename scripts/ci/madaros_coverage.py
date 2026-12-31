@@ -28,6 +28,8 @@ def classify(path, controls):
         return "ignore"
     if any(tag.startswith("known-failure") for tag in tags):
         raise ValueError(f"{path} unverified known failure")
+    if Path(path + ".stdout").is_file():
+        tags.append("run-pass")
     if not any(re.match(r"(?:run-pass|run-refusal:|compile-fail|typecheck-fail|check-only)(?:\s|$)", t)
                for t in tags):
         raise ValueError(f"{path} missing suite mode")

@@ -113,6 +113,10 @@ STUB
   printf 'row\n' > "$tmp/fixtures/row.csv"
   local gold='//@ expect-stdout-file: fixtures/row.csv'
   local refusal='//@ run-refusal: READY'
+  mk pin_sidecar 0 row
+  mk pin_sidecar_bad 0 rows
+  printf 'row\n' > "$tmp/pin_sidecar.sio.stdout"
+  cp "$tmp/pin_sidecar.sio.stdout" "$tmp/pin_sidecar_bad.sio.stdout"
   mk pin_gold 0 row "$RP" "$gold"
   mk pin_extra 0 'row ' "$RP" "$gold"
   mk pin_missing 0 row "$RP" '//@ expect-stdout-file: fixtures/missing.csv'
@@ -173,7 +177,7 @@ STUB
     SOUNIO_TEST_SOUC_BIN="$tmp/souc" SOUNIO_TEST_JUNIT_FILE="$junit" \
       SOUNIO_TEST_KNOWN_FAILURES_FILE=/dev/null \
       bash "$HARNESS" "${args[@]}" > "$tmp/log-$mode" 2>&1 || true
-    for name in pin_gold:pass pin_extra:fail pin_missing:fail pin_path:fail pin_twice:fail \
+    for name in pin_sidecar:pass pin_sidecar_bad:fail pin_gold:pass pin_extra:fail pin_missing:fail pin_path:fail pin_twice:fail \
                 pin_refusal:pass pin_compile_error:fail pin_signal:fail pin_success:fail pin_conflict:fail \
                 pin_ok:xfail pin_text:fail pin_exit:fail pin_passes:xpas \
                 pin_stranded:fail pin_bad_exit:fail unpinned:xfail \
@@ -340,7 +344,7 @@ STUB
     echo "selftest FAILED: header reader read past a bare // line" >&2
     return 1
   fi
-  echo "known_failure_pin_gate: selftest OK (26 harness cases x 2 modes, 7 manifest-pin cases, 6 engine-scoped cases, 9 NS cases, header rule)"
+  echo "known_failure_pin_gate: selftest OK (28 harness cases x 2 modes, 7 manifest-pin cases, 6 engine-scoped cases, 9 NS cases, header rule)"
 }
 
 selftest
