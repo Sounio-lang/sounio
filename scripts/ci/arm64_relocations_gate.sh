@@ -8,6 +8,8 @@ source scripts/lib/resolve_souc.sh
 source scripts/lib/classify_compile.sh
 sounio_require_souc
 export SOUNIO_STDLIB_PATH=$PWD/stdlib
+# The same bare atan call must be accepted on the supported Linux target.
+"$SOUC_BIN" check tests/compile-fail/native_math_without_backend_builtin.sio --target aarch64-linux
 
 # 65 x 64 blocks give 4,160 function references, 8,320 string
 # references or 16,640 calls, plus entry and reporting instructions.
