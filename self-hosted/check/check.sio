@@ -33459,6 +33459,23 @@ fn checker_check_assign_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with
         Some(target) => {
             if (*target).kind == ExprKind::ExprIdent {
                 let rhs_pair = checker_eval_const_int_opt_expr_mut(c, s.expr)
+                // A nested assignment can outlive the block's const table
+                // entries. Do not resurrect a stale outer constant on pop.
+                // Stop at the nearest binding so shadowing stays local.
+                let depth = (*(*c).const_ints).scope_depth
+                if depth > 0 {
+                    let mark = (*(*c).const_ints).scope_marks[(depth - 1) as usize]
+                    var slot = (*(*c).const_ints).count - 1
+                    while slot >= 0 {
+                        if checker_const_name_eq_raw(c, slot, (*target).name) {
+                            if slot < mark {
+                                (*(*c).const_ints).known[slot as usize] = 0
+                            }
+                            break
+                        }
+                        slot = slot - 1
+                    }
+                }
                 if rhs_pair.0 != 0 {
                     checker_const_int_bind_value_inplace(c, (*target).name, rhs_pair.1)
                 } else {
