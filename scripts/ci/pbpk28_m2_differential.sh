@@ -20,6 +20,10 @@ from pathlib import Path
 import sys
 p = Path(sys.argv[1])
 src = p.read_text()
+# Only the instrumented copy emits the two completion markers.
+start = src.index("fn mc28_run_hierarchical(")
+idx = src.index(") -> MC28Result with Mut,", start)
+src = src[:idx] + src[idx:].replace("with Mut,", "with IO, Mut,", 1)
 call = "let auc   = mc28_hierarchical_auc(prm_s, dose_mg)"
 if src.count(call) != 1:
     raise SystemExit("M2 solve site missing or ambiguous")
