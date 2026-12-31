@@ -52,7 +52,7 @@ SIO
 lean4 formal/Arm64LabelFixups.lean | tee "$tmp/labels.audit"
 require_nonempty_file "$tmp/labels.audit" "empty Lean report for Arm64LabelFixups"
 reports=$(count_matches "^'Arm64LabelFixups\." "$tmp/labels.audit")
-[[ $reports -eq 15 ]] || gate_fail "expected 15 Arm64LabelFixups axiom reports, got $reports"
+[[ $reports -eq 16 ]] || gate_fail "expected 16 Arm64LabelFixups axiom reports, got $reports"
 if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/labels.audit";then exit 1;fi
 lean4 -o "$tmp/ModelComposition.olean" formal/ModelComposition.lean | tee "$tmp/composition.audit"
 require_nonempty_file "$tmp/composition.audit" "empty Lean report for ModelComposition"
@@ -85,7 +85,7 @@ if [[ ${1:-} == --arm64 ]];then
     # measured from the first word, is outside signed imm19 reach.
     read -r start size < <(LC_ALL=C readelf -lW "$tmp/long_split" |
         awk '$1=="LOAD" && $7=="R" && $8=="E" {print $2, $5}')
-    (( start == 4096 && size > 1048576 && size % 4 == 0 ))
+    (( start == 65536 && size > 1048576 && size % 4 == 0 ))
     od -j "$((start))" -N "$((size))" -An -v -tu4 --endian=little "$tmp/long_split" | awk '
         {
             for (i=1; i<=NF; i++) {

@@ -177,6 +177,14 @@ do not establish full compiler correctness.
 
 ## Large programs on Linux AArch64
 
+Linux AArch64 ELF writers separate load segments at 64 KiB boundaries.
+The inline writer keeps its first text mapping at offset 4096. The large
+writer maps its headers separately and starts text at offset 65536.
+The extra padding counts toward the file limit. ADRP instructions still
+use 4 KiB units. The gate checks page separation for 4, 16 and 64 KiB
+using the emitted program headers. These layout checks do not require
+a kernel configured for each of the three page sizes.
+
 Calls, function references, string addresses and global offset table
 loads are recorded in pages of 256 relocations. Each entry names its
 kind, instruction offset and target. The backend resolves the entries
