@@ -141,17 +141,16 @@ def trace_partner(stem, mad, seconds, target=""):
 
 
 def suite_controls():
-    # The overflow witness is trace-only, without a run-pass annotation.
-    # The other five files retain their historical headers byte for byte.
+    # All six files retain their historical headers byte for byte.
     pins = json.loads((ROOT / "tests/engine_parity_controls.json").read_text())
     paths = {}
     for stem in CONTROL:
-        if stem.startswith("ns_") and stem != "ns_env_join_overflow_trace":
+        if stem.startswith("ns_"):
             original = PASS / f"{stem}.sio"
             require(hashlib.sha256(original.read_bytes()).hexdigest() == pins[stem],
                     f"changed control {stem}")
             paths[str(original.relative_to(ROOT))] = stem
-    require(len(paths) == 5, "missing NS suite controls")
+    require(len(paths) == 6, "missing NS suite controls")
     return paths
 
 

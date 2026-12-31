@@ -740,7 +740,8 @@ _run_test_case() {
     # Pinned NS originals must fail compilation in production. Verify their
     # exact refusal and independently execute the positive partner. Neither
     # failure nor success goes through the historical xfail classification.
-    if [[ "$suite_engine" == madaros && "$requires" == madaros ]] && $inline_known_failure &&
+    if [[ "$suite_engine" == madaros ]] && $inline_known_failure &&
+            [[ "$requires" == madaros || "$basename" == ns_env_join_overflow_trace.sio ]] &&
             [[ "$file" -ef "$ROOT_DIR/tests/run-pass/$basename" && "$basename" == ns_*_trace.sio ]]; then
         local ns_result ns_start=$SECONDS
         if ns_result=$(python3 "$ROOT_DIR/scripts/ci/engine_parity_pairs.py" \

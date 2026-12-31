@@ -6,7 +6,7 @@
 # performing an operation that N3 now (correctly) REFUSES with E230 -- a shared
 # source (s+s) or a top operand (u+m). So under the default checker they no longer
 # compile. The suite enforces pinned refusals and executable partners for
-# the five run-pass originals. The overflow original is trace-only.
+# all six originals, including the overflow witness.
 #
 # Their N2 witness is still valid with the N3 refusal turned OFF: SOUNIO_NS_DISABLE=1
 # disables ONLY the anti-garbling gate, leaving the noise-set dataflow (and its
