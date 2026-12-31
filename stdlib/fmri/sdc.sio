@@ -21,6 +21,7 @@ use collections::numeric_buffer::{
     NumericBuffer, numeric_buffer_resize, numeric_buffer_len,
     numeric_buffer_at, numeric_buffer_set
 }
+use fmri::bbr::{bbr_cost, BBR_OK}
 use fmri::nifti::{
     NiftiVolume, nifti_volume_status, nifti_volume_at, nifti_volume_voxel, nifti_volume_set
 }
@@ -300,4 +301,181 @@ pub fn sdc_unwarp_volume(vol: &!NiftiVolume, coeffs: &NumericBuffer, ncx: i64, n
         t = t + 1
     }
     SDC_OK
+}
+
+// ============================================================================
+// FIELD ESTIMATION AGAINST THE BOUNDARY OBJECTIVE (slice 2)
+// Coordinate pattern search over control coefficients maximizing
+// bbr_cost(unwarped EPI at the frozen rigid pose) minus
+// lambda * bending energy. Same objective the design assigns to
+// Gauss-Newton; the optimizer is the house derivative-free
+// pattern search, deterministic in evaluation order and budget.
+// ============================================================================
+
+// Mean squared second difference of the coefficient grid along
+// all three axes (0 when an axis has fewer than 3 points).
+pub fn sdc_bending_energy(coeffs: &NumericBuffer, ncx: i64, ncy: i64, ncz: i64) -> f64 with Mut, Panic, Div {
+    var acc = 0.0
+    var cnt: i64 = 0
+    var k: i64 = 0
+    while k < ncz {
+        var j: i64 = 0
+        while j < ncy {
+            var i: i64 = 0
+            while i < ncx {
+                let idx = i + ncx * j + ncx * ncy * k
+                let c = numeric_buffer_at(coeffs, idx)
+                if i >= 1 && i <= ncx - 2 {
+                    let d2 = numeric_buffer_at(coeffs, idx - 1) - 2.0 * c + numeric_buffer_at(coeffs, idx + 1)
+                    acc = acc + d2 * d2
+                    cnt = cnt + 1
+                }
+                if j >= 1 && j <= ncy - 2 {
+                    let d2 = numeric_buffer_at(coeffs, idx - ncx) - 2.0 * c + numeric_buffer_at(coeffs, idx + ncx)
+                    acc = acc + d2 * d2
+                    cnt = cnt + 1
+                }
+                if k >= 1 && k <= ncz - 2 {
+                    let d2 = numeric_buffer_at(coeffs, idx - ncx * ncy) - 2.0 * c + numeric_buffer_at(coeffs, idx + ncx * ncy)
+                    acc = acc + d2 * d2
+                    cnt = cnt + 1
+                }
+                i = i + 1
+            }
+            j = j + 1
+        }
+        k = k + 1
+    }
+    if cnt == 0 { return 0.0 }
+    acc / (cnt as f64)
+}
+
+pub struct SdcEstimateInfo {
+    pub status: i64,
+    pub cost_initial: f64,
+    pub cost_final: f64,
+    pub bending_final: f64,
+    pub evaluations: i64,
+    pub used_vertices: i64
+}
+
+fn sdc_est_fail(code: i64) -> SdcEstimateInfo {
+    SdcEstimateInfo { status: code, cost_initial: 0.0, cost_final: 0.0, bending_final: 0.0, evaluations: 0, used_vertices: 0 }
+}
+
+struct SdcEval {
+    obj: f64, bbr: f64, bend: f64, used: i64, status: i64
+}
+
+// Copy epi into work, unwarp with coeffs, score. work must have
+// identical dims/spacing to epi (caller-built).
+fn sdc_eval_objective(epi: &NiftiVolume, work: &!NiftiVolume, coeffs: &NumericBuffer, ncx: i64, ncy: i64, ncz: i64, pe_axis: i64, verts: &NumericBuffer, normals: &NumericBuffer, n_vertices: i64, rigid: &NumericBuffer, delta_mm: f64, sign: f64, lambda: f64, plane: &!NumericBuffer) -> SdcEval with Alloc, Mut, Panic, Div {
+    var ev = SdcEval { obj: 0.0, bbr: 0.0, bend: 0.0, used: 0, status: SDC_OK }
+    let total = epi.nx * epi.ny * epi.nz * epi.nt
+    var i: i64 = 0
+    while i < total {
+        if nifti_volume_set(work, i, nifti_volume_at(epi, i)) != 0 {
+            ev.status = SDC_ERR_BUFFER
+            return ev
+        }
+        i = i + 1
+    }
+    let st = sdc_unwarp_volume(work, coeffs, ncx, ncy, ncz, pe_axis, false, plane)
+    if st != SDC_OK {
+        ev.status = st
+        return ev
+    }
+    let (c, used, bst) = bbr_cost(work, verts, normals, n_vertices, rigid, delta_mm, sign)
+    if bst != BBR_OK {
+        ev.status = SDC_ERR_NUMERIC
+        return ev
+    }
+    if !is_finite(c) {
+        ev.status = SDC_ERR_NUMERIC
+        return ev
+    }
+    ev.bbr = c
+    ev.used = used
+    ev.bend = sdc_bending_energy(coeffs, ncx, ncy, ncz)
+    ev.obj = c - lambda * ev.bend
+    ev
+}
+
+// Estimate spline coefficients from zero by coordinate pattern
+// search (steps 2, 1, 0.5, 0.25 mm; |c| <= SDC_UMAX_MM),
+// maximizing bbr - lambda*bending at the frozen rigid pose.
+// coeffs_out is resized and zero-initialized by this call.
+// work is a caller volume with epi's dims and spacing.
+pub fn sdc_estimate_field_bbr(epi: &NiftiVolume, work: &!NiftiVolume, ncx: i64, ncy: i64, ncz: i64, pe_axis: i64, verts: &NumericBuffer, normals: &NumericBuffer, n_vertices: i64, rigid: &NumericBuffer, delta_mm: f64, sign: f64, lambda: f64, max_evals: i64, coeffs_out: &!NumericBuffer, plane: &!NumericBuffer) -> SdcEstimateInfo with Alloc, Mut, Panic, Div {
+    if nifti_volume_status(work) != 0 { return sdc_est_fail(SDC_ERR_SHAPE) }
+    if work.nx != epi.nx || work.ny != epi.ny || work.nz != epi.nz || work.nt != epi.nt { return sdc_est_fail(SDC_ERR_SHAPE) }
+    if !(lambda >= 0.0) || !is_finite(lambda) { return sdc_est_fail(SDC_ERR_SHAPE) }
+    if max_evals < 1 { return sdc_est_fail(SDC_ERR_SHAPE) }
+    let nc = ncx * ncy * ncz
+    if numeric_buffer_resize(coeffs_out, nc) != 0 { return sdc_est_fail(SDC_ERR_BUFFER) }
+    var i: i64 = 0
+    while i < nc {
+        if numeric_buffer_set(coeffs_out, i, 0.0) != 0 { return sdc_est_fail(SDC_ERR_BUFFER) }
+        i = i + 1
+    }
+    let stv = sdc_validate(epi, coeffs_out, ncx, ncy, ncz, pe_axis)
+    if stv != SDC_OK { return sdc_est_fail(stv) }
+    var status: i64 = SDC_OK
+    var evals: i64 = 0
+    let ev0 = sdc_eval_objective(epi, work, coeffs_out, ncx, ncy, ncz, pe_axis, verts, normals, n_vertices, rigid, delta_mm, sign, lambda, plane)
+    evals = evals + 1
+    if ev0.status != SDC_OK { return sdc_est_fail(ev0.status) }
+    var best = ev0.obj
+    var best_bbr = ev0.bbr
+    var best_bend = ev0.bend
+    var best_used = ev0.used
+    let cost_initial = ev0.bbr
+    let steps: [f64; 5] = [2.0, 1.0, 0.5, 0.25, 0.125]
+    var level: i64 = 0
+    while level < 5 && status == SDC_OK {
+        var improved = true
+        while improved && status == SDC_OK {
+            improved = false
+            var ci2: i64 = 0
+            while ci2 < nc && status == SDC_OK {
+                var sgn: i64 = 0
+                while sgn < 2 && status == SDC_OK {
+                    let old = numeric_buffer_at(coeffs_out, ci2)
+                    let cand = old + steps[level as usize] * (if sgn == 0 { 1.0 } else { 0.0 - 1.0 })
+                    if abs(cand) <= SDC_UMAX_MM {
+                        if evals >= max_evals {
+                            status = SDC_ERR_NUMERIC
+                        } else {
+                            if numeric_buffer_set(coeffs_out, ci2, cand) != 0 { status = SDC_ERR_BUFFER }
+                            if status == SDC_OK {
+                                let ev = sdc_eval_objective(epi, work, coeffs_out, ncx, ncy, ncz, pe_axis, verts, normals, n_vertices, rigid, delta_mm, sign, lambda, plane)
+                                evals = evals + 1
+                                if ev.status != SDC_OK {
+                                    status = ev.status
+                                } else if ev.obj > best {
+                                    best = ev.obj
+                                    best_bbr = ev.bbr
+                                    best_bend = ev.bend
+                                    best_used = ev.used
+                                    improved = true
+                                } else {
+                                    if numeric_buffer_set(coeffs_out, ci2, old) != 0 { status = SDC_ERR_BUFFER }
+                                }
+                            }
+                        }
+                    }
+                    sgn = sgn + 1
+                }
+                ci2 = ci2 + 1
+            }
+        }
+        level = level + 1
+    }
+    var info = sdc_est_fail(status)
+    info.cost_initial = cost_initial
+    info.cost_final = best_bbr
+    info.bending_final = best_bend
+    info.evaluations = evals
+    info.used_vertices = best_used
+    info
 }

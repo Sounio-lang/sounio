@@ -1,0 +1,179 @@
+//@ run-pass
+//@ requires: madaros
+//@ expect-stdout: B9_EST_OK
+// L11/B9 slice 2: field estimation against the boundary
+// objective. Synthetic truth: a planar intensity boundary at
+// y=14 voxels in the undistorted image, displaced along PE (y)
+// by a known linear-in-(x,z) field (exactly representable by
+// the 3x3x3 coefficient grid in the interior). The estimator
+// must (a) raise the BBR cost from the zero field and
+// (b) reproduce the true displacement at the boundary
+// vertices with RMS error <= 0.35 mm and <= 40% of the
+// zero-field RMS. Delta (2 mm) spans the 2-voxel boundary
+// ramp plateau-to-plateau; a delta comparable to the ramp
+// width biases the relative-contrast optimum (measured
+// during development: optimum offset ~-0.85 mm at delta
+// 1 mm). The bending energy has a closed form on a
+// quadratic grid.
+
+use math::pure::{abs, is_finite, sqrt}
+use collections::numeric_buffer::{
+    numeric_buffer_new, numeric_buffer_resize,
+    numeric_buffer_at, numeric_buffer_set, numeric_buffer_close
+}
+use fmri::nifti::{
+    nifti_volume_new, nifti_volume_set_spacing, nifti_volume_status,
+    nifti_volume_at, nifti_volume_set, nifti_volume_close
+}
+use fmri::sdc::{
+    sdc_field_at, sdc_bending_energy, sdc_estimate_field_bbr,
+    SDC_OK
+}
+use fmri::bbr::{bbr_cost, BBR_OK}
+use fmri::sdc::sdc_unwarp_volume
+
+fn expect(ok: bool, id: i64) -> i64 with IO {
+    if ok { return 0 }
+    print("B9EST_FAIL check=")
+    println(id)
+    1
+}
+
+fn near(a: f64, b: f64, tol: f64) -> bool {
+    is_finite(a) && abs(a - b) <= tol
+}
+
+// True field (mm) at voxel (x,z): linear in grid coordinates.
+fn u_true(x: f64, z: f64) -> f64 with Panic, Div {
+    let gx = x * 2.0 / 23.0
+    let gz = z * 2.0 / 19.0
+    1.5 * (gx - 1.0) + 1.0 * (gz - 1.0)
+}
+
+// Undistorted intensity as a function of continuous y (voxels):
+// ramp from 80 to 160 across y in [13,15].
+fn ramp(s: f64) -> f64 with Div {
+    var t = (s - 13.0) / 2.0
+    if t < 0.0 { t = 0.0 }
+    if t > 1.0 { t = 1.0 }
+    80.0 + 80.0 * t
+}
+
+fn main() -> i32 with IO, Alloc, Mut, Panic, Div {
+    var bad: i64 = 0
+    var epi = nifti_volume_new(24, 28, 20, 1, 268435456)
+    var work = nifti_volume_new(24, 28, 20, 1, 268435456)
+    nifti_volume_set_spacing(&!epi, 2.0, 2.0, 2.0, 1.5)
+    nifti_volume_set_spacing(&!work, 2.0, 2.0, 2.0, 1.5)
+    bad = bad + expect(nifti_volume_status(&epi) == 0 && nifti_volume_status(&work) == 0, 0)
+    // Distorted EPI: D(y) = U(y - u/2) in voxel units.
+    var z: i64 = 0
+    while z < 20 {
+        var y: i64 = 0
+        while y < 28 {
+            var x: i64 = 0
+            while x < 24 {
+                let u = u_true(x as f64, z as f64)
+                if nifti_volume_set(&!epi, x + 24 * y + 672 * z, ramp((y as f64) - u / 2.0)) != 0 { bad = bad + 1 }
+                x = x + 1
+            }
+            y = y + 1
+        }
+        z = z + 1
+    }
+    // Vertices on the true boundary plane y=28 mm, normals +y.
+    var verts = numeric_buffer_new(0, 1048576)
+    var normals = numeric_buffer_new(0, 1048576)
+    var rigid = numeric_buffer_new(0, 1048576)
+    var coeffs = numeric_buffer_new(0, 1048576)
+    var truth = numeric_buffer_new(0, 1048576)
+    var plane = numeric_buffer_new(0, 268435456)
+    let nv: i64 = 63
+    if numeric_buffer_resize(&!verts, 3 * nv) != 0 { bad = bad + 1 }
+    if numeric_buffer_resize(&!normals, 3 * nv) != 0 { bad = bad + 1 }
+    if numeric_buffer_resize(&!rigid, 6) != 0 { bad = bad + 1 }
+    var vi: i64 = 0
+    var xi: i64 = 0
+    while xi < 9 {
+        var zi: i64 = 0
+        while zi < 7 {
+            let vx = (4 + xi * 2) as f64 * 2.0
+            let vz = (4 + zi * 2) as f64 * 2.0
+            if numeric_buffer_set(&!verts, 3 * vi + 0, vx) != 0 { bad = bad + 1 }
+            if numeric_buffer_set(&!verts, 3 * vi + 1, 28.0) != 0 { bad = bad + 1 }
+            if numeric_buffer_set(&!verts, 3 * vi + 2, vz) != 0 { bad = bad + 1 }
+            if numeric_buffer_set(&!normals, 3 * vi + 1, 1.0) != 0 { bad = bad + 1 }
+            vi = vi + 1
+            zi = zi + 1
+        }
+        xi = xi + 1
+    }
+    // True coefficients on the 3x3x3 grid.
+    if numeric_buffer_resize(&!truth, 27) != 0 { bad = bad + 1 }
+    var ci: i64 = 0
+    while ci < 27 {
+        let i3 = ci % 3
+        let k3 = ci / 9
+        if numeric_buffer_set(&!truth, ci, 1.5 * ((i3 as f64) - 1.0) + 1.0 * ((k3 as f64) - 1.0)) != 0 { bad = bad + 1 }
+        ci = ci + 1
+    }
+    // Reference cost at the true field (unwarp a copy, score).
+    var i: i64 = 0
+    while i < 13440 {
+        if nifti_volume_set(&!work, i, nifti_volume_at(&epi, i)) != 0 { bad = bad + 1 }
+        i = i + 1
+    }
+    bad = bad + expect(sdc_unwarp_volume(&!work, &truth, 3, 3, 3, 1, false, &!plane) == SDC_OK, 1)
+    let (c_true, _ut, stt) = bbr_cost(&work, &verts, &normals, nv, &rigid, 2.0, 1.0)
+    bad = bad + expect(stt == BBR_OK && is_finite(c_true), 2)
+
+    let info = sdc_estimate_field_bbr(&epi, &!work, 3, 3, 3, 1, &verts, &normals, nv, &rigid, 2.0, 1.0, 0.0, 20000, &!coeffs, &!plane)
+    bad = bad + expect(info.status == SDC_OK, 3)
+    bad = bad + expect(info.cost_final > info.cost_initial + 0.05, 4)
+    bad = bad + expect(info.cost_final >= 0.9 * c_true, 5)
+    // Estimated displacement at boundary vertices vs truth:
+    // RMS error must be <= 0.35 mm and <= 40% of the zero-field
+    // RMS (the objective does not identify every edge vertex
+    // separately, so the claim is on the aggregate field).
+    var se = 0.0
+    var sz = 0.0
+    var vj: i64 = 0
+    while vj < nv {
+        let vxv = numeric_buffer_at(&verts, 3 * vj + 0) / 2.0
+        let vzv = numeric_buffer_at(&verts, 3 * vj + 2) / 2.0
+        let est = sdc_field_at(&epi, &coeffs, 3, 3, 3, vxv, 14.0, vzv)
+        let tru = u_true(vxv, vzv)
+        se = se + (est - tru) * (est - tru)
+        sz = sz + tru * tru
+        vj = vj + 1
+    }
+    let rms_est = sqrt(se / (nv as f64))
+    let rms_zero = sqrt(sz / (nv as f64))
+    bad = bad + expect(rms_est <= 0.35 && rms_est <= 0.4 * rms_zero, 6)
+
+    // Bending-energy closed form: c = i^2 on (4,2,2) -> mean 4.
+    if numeric_buffer_resize(&!truth, 16) != 0 { bad = bad + 1 }
+    ci = 0
+    while ci < 16 {
+        let i4 = (ci % 4) as f64
+        if numeric_buffer_set(&!truth, ci, i4 * i4) != 0 { bad = bad + 1 }
+        ci = ci + 1
+    }
+    bad = bad + expect(near(sdc_bending_energy(&truth, 4, 2, 2), 4.0, 1.0e-12), 7)
+
+    numeric_buffer_close(verts)
+    numeric_buffer_close(normals)
+    numeric_buffer_close(rigid)
+    numeric_buffer_close(coeffs)
+    numeric_buffer_close(truth)
+    numeric_buffer_close(plane)
+    nifti_volume_close(epi)
+    nifti_volume_close(work)
+    if bad == 0 {
+        print("B9_EST_OK\n")
+        return 0
+    }
+    print("B9_EST_FAIL count=")
+    println(bad)
+    1
+}
