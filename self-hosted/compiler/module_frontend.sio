@@ -4,6 +4,7 @@
 // Keeps frontend probes off the native/wasm/optimizer/thin-link backend surface.
 
 use linker::ffi_library::{ffi_reset_declared_libraries, ffi_declared_bindings_present}
+use parser::selected::*
 use parser::ast::{AstPath, empty_path, Item, ItemKind, ItemList, Name, ParamList, Program, StringList, make_name, ast_reset_global_var_inits, GLOBAL_VAR_INIT_SUPPRESS_RESET, lower_named_item_terminal_note, ast_path_prefix_name, ast_path_range_name_reset, ast_named_item_terminal_reset}
 use parser::mod::{count_items}
 use parser::parser::{parser_last_error_count, parser_reset_last_errors}
@@ -7966,6 +7967,7 @@ fn module_frontend_specialized_prepare(
     // spine, which would leave body lower seeing only main with live clones
     // stripped (measured: body_fn_count 4 but only main body-lowered → ZD FAIL
     // / SEGV on empty mono stubs).
+    if SEL_ON { SEL_PHASE = 1 }
     let specialized_tc = specialize_generics_multi(module_frontend_merge_program_items(programs, count), programs, count)
     // Seed-safe i64 mono markers. Leave specialized_items_out as None when
     // mono_n==0 so Option occupancy stays the sole collapse arm.
@@ -7992,6 +7994,7 @@ fn module_frontend_specialized_prepare(
     // Monomorphized + retained non-generic items from every module live in
     // one list under same-name mono. Multi-mod template body lower SEGV'd on
     // cd_add_exact / trait-method array loops (Wave12 residual).
+    if SEL_ON { SEL_PHASE = 2 }
     let specialized_raw = specialize_generics_multi(module_frontend_merge_program_items_for_lowering(programs, count), programs, count)
     let mono_n2: i64 = spec_mono_marker_count()
     if mono_n2 <= 0 {
@@ -8072,6 +8075,51 @@ fn module_frontend_module_has_main_body(module: &IrModule) -> bool with Div, Mut
 // no-externs freestanding failed dual with ir_summary_failed; with-externs
 // + hollow-main guard is the green path (cd_exact body-lowers, dual falls
 // back to multi-mod when main stays ic=0).
+// Verify against the final resolved instructions, even for forward targets.
+fn module_selected_verify(m: &IrModule) with IO, Mut, Panic, Div, Alloc {
+    var row: i64 = 1
+    var seen: i64 = 0
+    let rows = sel_count()
+    while row <= rows {
+        if sel_is_call(row) {
+            let caller = SEL_CALLER[row as usize]
+            let idx = SEL_INDEX[row as usize]
+            if caller >= 0 && caller < m.fn_count {
+                let f = ir_fn_get(m, caller as usize)
+                if idx >= 0 && idx < f.instr_count {
+                    let at = ir_region_slot_r(f.region, idx)
+                    if (IR_A_OP[at as usize] as IrOpcode) == IrOpcode::IrCall {
+                        sel_verify(row, IR_A_FN_ID[at as usize], IR_A_DST[at as usize])
+                        seen = seen + 1
+                    } else { sel_incomplete(7) }
+                } else { sel_incomplete(7) }
+            } else { sel_incomplete(7) }
+        }
+        row = row + 1
+    }
+    // Independently enumerate resolved calls. A missing occurrence must
+    // not turn the surviving subset into a successful certificate.
+    var fi: i64 = 0
+    while fi < m.fn_count {
+        let body = ir_fn_get(m, fi as usize)
+        var ii: i64 = 0
+        while ii < body.instr_count {
+            let at = ir_region_slot_r(body.region, ii)
+            if (IR_A_OP[at as usize] as IrOpcode) == IrOpcode::IrCall {
+                sel_cover(fi, ii, IR_A_FN_ID[at as usize])
+            }
+            ii = ii + 1
+        }
+        fi = fi + 1
+    }
+    if seen == 0 { sel_incomplete(3) }
+    if SEL_ERROR != 0 {
+        print("P2_INCOMPLETE reason=") print_int(SEL_ERROR) print("\n")
+    } else {
+        print("P2_VERIFIED count=") print_int(seen) print("\n")
+    }
+}
+
 fn module_frontend_lower_specialized_items_box(
     items: &Option<Box<ItemList>>,
     programs: &! [Program; 256],
@@ -8126,6 +8174,7 @@ fn module_frontend_lower_specialized_items_box(
             trace.merged_modules = 1
             // Resolve same-module call targets (mono names already in one list).
             ir_module_resolve_all_call_targets(&! (*module_box))
+            if SEL_ON { module_selected_verify(&(*module_box)) }
             if module_frontend_dump_merged_calls_enabled() {
                 print("MERGE_DUMP: specialized_module_post_resolve\n")
                 ir_module_dump_merge_calls(&(*module_box))

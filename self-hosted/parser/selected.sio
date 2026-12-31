@@ -1,0 +1,232 @@
+// Opt-in witness for private generic calls. Handles are epoch-scoped, never
+// addresses. The original boxes survive both merges, the specializer tables
+// do not. Keep this ledger separate from symbol resolution and code selection.
+module parser::selected
+
+use parser::ast::{Name, name_eq, make_name}
+
+pub var SEL_ON: bool = false
+pub var SEL_PHASE: i64 = 0
+pub var SEL_CONTEXT: i64 = 0
+pub var SEL_ERROR: i64 = 0
+// First incomplete reason wins. 1 capacity, 2 expired epoch, 3 unknown,
+// 4 wrong owner/declaration, 5 instantiation mismatch, 6 checker mismatch,
+// 7 invalid IR/result, 8 indirect, 9 missing check, 10 absent on pass two,
+// 11 wrong enclosing function, 12 resolved target mismatch, 13 coverage.
+var SEL_BASE: i64 = 0
+var SEL_N: i64 = 0
+// Kinds: original declaration, source reference, clone, instantiated call.
+var SEL_KIND: [i64; 4096]
+var SEL_PARENT: [i64; 4096]
+var SEL_OWNER: [i64; 4096]
+var SEL_ARGS: [Name; 4096]
+var SEL_ENC: [i64; 4096]
+var SEL_TARGET: [i64; 4096]
+var SEL_SLOT: [i64; 4096]
+var SEL_FN: [i64; 4096]
+var SEL_AGAIN: [bool; 4096]
+pub var SEL_CALLER: [i64; 4096]
+pub var SEL_INDEX: [i64; 4096]
+var SEL_RESULT: [i64; 4096]
+
+pub fn sel_begin(enabled: bool) with Mut {
+    SEL_ON = enabled
+    SEL_PHASE = 0
+    SEL_ERROR = 0
+    SEL_CONTEXT = 0
+    SEL_N = 0
+    if SEL_BASE >= 9223372036854767616 {
+        SEL_ERROR = 1
+        SEL_ON = false
+        return
+    }
+    SEL_BASE = SEL_BASE + 4096
+}
+
+pub fn sel_incomplete(reason: i64) with Mut {
+    if SEL_ERROR == 0 { SEL_ERROR = reason }
+}
+
+fn sel_new(kind: i64, parent: i64, owner: i64) -> i64 with Mut, Panic, Div {
+    if SEL_N >= 4095 { sel_incomplete(1) return 0 }
+    SEL_N = SEL_N + 1
+    let i = SEL_N as usize
+    SEL_KIND[i] = kind
+    SEL_PARENT[i] = parent
+    SEL_OWNER[i] = owner
+    SEL_SLOT[i] = -1
+    SEL_FN[i] = -1
+    SEL_CALLER[i] = -1
+    SEL_INDEX[i] = -1
+    SEL_AGAIN[i] = false
+    SEL_BASE + SEL_N
+}
+
+fn sel_valid(id: i64, kind: i64) -> bool with Mut, Panic, Div {
+    if id <= SEL_BASE || id > SEL_BASE + SEL_N {
+        if id > 0 && id <= SEL_BASE { sel_incomplete(2) } else { sel_incomplete(3) }
+        return false
+    }
+    if SEL_KIND[(id - SEL_BASE) as usize] != kind { sel_incomplete(3) return false }
+    true
+}
+
+pub fn sel_decl(owner: i64) -> i64 with Mut, Panic, Div {
+    if owner < 0 { sel_incomplete(3) return 0 }
+    sel_new(1, 0, owner)
+}
+
+pub fn sel_site(decl: i64, owner: i64) -> i64 with Mut, Panic, Div {
+    if !sel_valid(decl, 1) { return 0 }
+    if SEL_OWNER[(decl - SEL_BASE) as usize] != owner { sel_incomplete(4) return 0 }
+    sel_new(2, decl, owner)
+}
+
+// The length-delimited structural type argument key is captured before
+// erasure. Neither a hash nor the emitted specialization name participates.
+pub fn sel_instance(decl: i64, args: string) -> i64 with Mut, Panic, Div, Alloc {
+    if !sel_valid(decl, 1) { return 0 }
+    if str_len(args) <= 0 || str_len(args) > 110 { sel_incomplete(3) return 0 }
+    let key = make_name(args)
+    var i: i64 = 1
+    while i <= SEL_N {
+        if SEL_KIND[i as usize] == 3 && SEL_PARENT[i as usize] == decl {
+            if name_eq(SEL_ARGS[i as usize], key) { return SEL_BASE + i }
+        }
+        i = i + 1
+    }
+    if SEL_PHASE == 2 { sel_incomplete(5) return 0 }
+    let id = sel_new(3, decl, SEL_OWNER[(decl - SEL_BASE) as usize])
+    if id > 0 { SEL_ARGS[(id - SEL_BASE) as usize] = key }
+    id
+}
+
+pub fn sel_call(site: i64, context: i64, target: i64) -> i64 with Mut, Panic, Div {
+    if !sel_valid(site, 2) || !sel_valid(target, 3) { return 0 }
+    if context <= SEL_BASE || context > SEL_BASE + SEL_N { sel_incomplete(3) return 0 }
+    let kind = SEL_KIND[(context - SEL_BASE) as usize]
+    if kind != 1 && kind != 3 { sel_incomplete(3) return 0 }
+    if SEL_OWNER[(context - SEL_BASE) as usize] != SEL_OWNER[(site - SEL_BASE) as usize] {
+        sel_incomplete(4)
+        return 0
+    }
+    if SEL_PARENT[(site - SEL_BASE) as usize] != SEL_PARENT[(target - SEL_BASE) as usize] {
+        sel_incomplete(4)
+        return 0
+    }
+    var i: i64 = 1
+    while i <= SEL_N {
+        if SEL_KIND[i as usize] == 4 && SEL_PARENT[i as usize] == site && SEL_ENC[i as usize] == context {
+            if SEL_TARGET[i as usize] != target { sel_incomplete(5) return 0 }
+            if SEL_PHASE == 2 { SEL_AGAIN[i as usize] = true }
+            return SEL_BASE + i
+        }
+        i = i + 1
+    }
+    if SEL_PHASE != 1 { sel_incomplete(5) return 0 }
+    let id = sel_new(4, site, SEL_OWNER[(site - SEL_BASE) as usize])
+    if id > 0 {
+        SEL_AGAIN[(site - SEL_BASE) as usize] = true
+        SEL_ENC[(id - SEL_BASE) as usize] = context
+        SEL_TARGET[(id - SEL_BASE) as usize] = target
+    }
+    id
+}
+
+pub fn sel_bind(id: i64, slot: i64, ir: bool) with Mut, Panic, Div {
+    if id == 0 { return }
+    if id <= SEL_BASE || id > SEL_BASE + SEL_N || slot < 0 { sel_incomplete(3) return }
+    let i = (id - SEL_BASE) as usize
+    if SEL_KIND[i] != 1 && SEL_KIND[i] != 3 { sel_incomplete(3) return }
+    var j: i64 = 1
+    while j <= SEL_N {
+        if j as usize != i && SEL_KIND[j as usize] != 4 {
+            if ir && SEL_FN[j as usize] == slot { sel_incomplete(4) return }
+            if !ir && SEL_SLOT[j as usize] == slot { sel_incomplete(4) return }
+        }
+        j = j + 1
+    }
+    if ir {
+        if SEL_FN[i] >= 0 && SEL_FN[i] != slot { sel_incomplete(4) return }
+        SEL_FN[i] = slot
+    } else {
+        if SEL_SLOT[i] >= 0 && SEL_SLOT[i] != slot { sel_incomplete(4) return }
+        SEL_SLOT[i] = slot
+    }
+}
+
+pub fn sel_checked(call: i64, slot: i64) with Mut, Panic, Div {
+    if !sel_valid(call, 4) { return }
+    let i = (call - SEL_BASE) as usize
+    if slot < 0 || SEL_SLOT[(SEL_TARGET[i] - SEL_BASE) as usize] != slot {
+        sel_incomplete(6)
+        return
+    }
+    SEL_SLOT[i] = slot
+}
+
+pub fn sel_emit(call: i64, caller: i64, index: i64, result: i64) with Mut, Panic, Div {
+    if !sel_valid(call, 4) { return }
+    let i = (call - SEL_BASE) as usize
+    if SEL_CALLER[i] >= 0 || caller < 0 || index < 0 || result < 0 { sel_incomplete(7) return }
+    SEL_CALLER[i] = caller
+    SEL_INDEX[i] = index
+    SEL_RESULT[i] = result
+}
+
+pub fn sel_count() -> i64 with Mut, Panic, Div {
+    var i: i64 = 1
+    while i <= SEL_N {
+        if SEL_KIND[i as usize] == 2 && !SEL_AGAIN[i as usize] { sel_incomplete(13) }
+        i = i + 1
+    }
+    SEL_N
+}
+
+// Require a bijection between calls to tracked clones and their records.
+// Caller and instruction are read back after resolution, never used to
+// infer a declaration or instantiate a missing row.
+pub fn sel_cover(caller: i64, index: i64, target: i64) with Mut, Panic, Div {
+    if target < 0 { return }
+    var tracked = false
+    var hits: i64 = 0
+    var i: i64 = 1
+    while i <= SEL_N {
+        let j = i as usize
+        if SEL_KIND[j] == 3 && SEL_FN[j] == target { tracked = true }
+        if SEL_KIND[j] == 4 && SEL_CALLER[j] == caller && SEL_INDEX[j] == index {
+            hits = hits + 1
+        }
+        i = i + 1
+    }
+    if tracked && hits != 1 { sel_incomplete(13) }
+}
+
+pub fn sel_is_call(i: i64) -> bool with Mut, Panic, Div { SEL_KIND[i as usize] == 4 }
+
+pub fn sel_verify(row: i64, target: i64, result: i64) with IO, Mut, Panic, Div {
+    let i = row as usize
+    let t = (SEL_TARGET[i] - SEL_BASE) as usize
+    let c = (SEL_ENC[i] - SEL_BASE) as usize
+    if SEL_SLOT[i] < 0 { sel_incomplete(9) return }
+    if !SEL_AGAIN[i] { sel_incomplete(10) return }
+    if SEL_CALLER[i] != SEL_FN[c] { sel_incomplete(11) return }
+    if target < 0 || SEL_FN[t] != target { sel_incomplete(12) return }
+    if result != SEL_RESULT[i] {
+        sel_incomplete(7)
+        return
+    }
+    print("P2_CALL epoch=") print_int(SEL_BASE)
+    print(" slot=") print_int(SEL_SLOT[i])
+    print(" owner=") print_int(SEL_OWNER[t])
+    print(" decl=") print_int(SEL_PARENT[t])
+    print(" instance=") print_int(SEL_TARGET[i])
+    print(" enclosing=") print_int(SEL_ENC[i])
+    print(" site=") print_int(SEL_PARENT[i])
+    print(" occurrence=") print_int(SEL_BASE + row)
+    print(" caller=") print_int(SEL_CALLER[i])
+    print(" instruction=") print_int(SEL_INDEX[i])
+    print(" target=") print_int(target)
+    print(" result=") print_int(result)
+    print("\n")
+}

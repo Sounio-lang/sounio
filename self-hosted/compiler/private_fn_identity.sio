@@ -150,6 +150,7 @@
 // lean_single (self-hosted/compiler/lean_single.sio) is NOT changed by this
 // and still binds first-loaded; see docs/compiler/KNOWN_LIMITATIONS.md.
 
+use parser::selected::*
 use parser::ast::*
 use io::env::{read_env}
 use io::trace::{io_trace_i64_string}
@@ -218,6 +219,35 @@ var PFI_OFF_CHECKED: i64 = 0
 // always uses (PFI_CUR_MOD, 1).
 var PFI_T_TGT: [i64; 512]
 var PFI_T_DEF: [i64; 512]
+var PFI_SELECTED: [i64; 512]
+
+// Stamp the declarations before walking any bodies, including forward calls.
+// This table belongs only to the current private rename pass.
+fn pfi_selected_declarations(items: Option<Box<ItemList> >) with Mut, Panic, Div, Alloc {
+    var i: i64 = 0
+    while i < PFI_T_COUNT {
+        PFI_SELECTED[i as usize] = 0
+        i = i + 1
+    }
+    var node = pfi_itemlist_ptr(items)
+    while node != 0 as *mut ItemList {
+        if (*node).head.kind == ItemKind::ItemFn {
+            let fd = pfi_fn_def_ptr((*node).head.fn_def)
+            if fd != 0 as *mut FnDef {
+                let id = sel_decl(PFI_CUR_MOD)
+                (*fd).selected_identity = id
+                let idx = pfi_table_find_name((*node).head.name)
+                if idx >= 0 && (*node).head.visibility.kind == 0 {
+                    match (*fd).type_params {
+                        None => {}
+                        Some(_) => { PFI_SELECTED[idx as usize] = id }
+                    }
+                }
+            }
+        }
+        node = pfi_itemlist_next(node)
+    }
+}
 // KL-21 pub residual. `builtin_shadow_apply_items` now also renames an
 // intercepted `pub fn <name>` to `<name>__user` (measured 2026-10-23: no
 // `pub fn` named like an intercepted builtin exists in stdlib/ or
@@ -2131,6 +2161,20 @@ fn pfi_expr(e: Expr) with IO, Mut, Panic, Div, Alloc {
             }
         }
     }
+    if SEL_ON && PFI_PHASE == 0 && PFI_MODE == 3 && e.kind == ExprKind::ExprCall {
+        let callee = pfi_expr_ptr(e.left)
+        if callee != 0 as *mut Expr {
+            var idx: i64 = -1
+            if (*callee).kind == ExprKind::ExprIdent {
+                idx = pfi_table_find_name((*callee).name)
+            } else if (*callee).kind == ExprKind::ExprPath && (*callee).path.seg_count == 1 {
+                idx = pfi_table_find_name(ir_path_last_name((*callee).path))
+            }
+            if pfi_entry_rewritable(idx) && PFI_SELECTED[idx as usize] > 0 {
+                (*callee).selected_site = sel_site(PFI_SELECTED[idx as usize], PFI_CUR_MOD)
+            }
+        }
+    }
     pfi_child(e.left)
     if e.kind == ExprKind::ExprForIn {
         pfi_scope_bind(e.name)
@@ -3016,6 +3060,7 @@ fn pfi_note_type_reach(programs: &! [Program; 256], count: i64) with Mut, Panic,
 }
 
 pub fn private_fn_identity_apply(programs: &! [Program; 256], count: i64) -> i64 with IO, Mut, Panic, Div, Alloc {
+    sel_begin(str_eq(read_env("SOUNIO_SELECTED_TRACE"), "1"))
     if count < 2 {
         PFI_UM_VALID = 0
         ast_type_reach_reset()
@@ -3102,6 +3147,27 @@ pub fn private_fn_identity_apply(programs: &! [Program; 256], count: i64) -> i64
     }
     PFI_PHASE = 0
 
+    // Both sides must be stamped before the first rename removes a
+    // collision. Mode 3 follows the same AST edges without rewriting.
+    if SEL_ON {
+        i = 0
+        while i < count && i < 256 {
+            var original: Program = (*programs)[i as usize]
+            PFI_CUR_MOD = i
+            PFI_T_OVERFLOW = 0
+            pfi_build_table(programs, count, original.items, i)
+            if PFI_T_OVERFLOW != 0 { sel_incomplete(1) }
+            if PFI_T_COUNT > 0 {
+                PFI_MODE = 0
+                pfi_items(original.items)
+                pfi_selected_declarations(original.items)
+                PFI_MODE = 3
+                pfi_items(original.items)
+                PFI_MODE = 0
+            }
+            i = i + 1
+        }
+    }
     i = 0
     while i < count && i < 256 {
         var prog: Program = (*programs)[i as usize]
