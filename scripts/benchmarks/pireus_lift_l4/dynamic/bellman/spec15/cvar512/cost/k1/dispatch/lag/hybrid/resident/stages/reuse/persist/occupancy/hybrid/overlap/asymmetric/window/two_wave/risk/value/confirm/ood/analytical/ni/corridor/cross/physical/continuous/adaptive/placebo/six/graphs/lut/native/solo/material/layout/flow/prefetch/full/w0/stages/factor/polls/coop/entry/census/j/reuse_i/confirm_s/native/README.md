@@ -92,3 +92,10 @@ To replay in a per-GPU receipt directory, run the same command without
 arguments and verify replay.sha. Each paired.npy holds 192 sequences
 by three metrics (wall, D → D, D → B) by 17 columns (batch count and
 16 integer nanosecond totals in layout then slot order).
+
+## Sounio CPU oracle
+
+The [seed replay and CPU oracle](oracle/README.md) can replace both the
+prebuilt fixture directories and the C++ oracle. Set GP2_ORACLE_DIR to
+the directory of the four compiled programs for that path. The original
+command above still reproduces the frozen C++ protocol.

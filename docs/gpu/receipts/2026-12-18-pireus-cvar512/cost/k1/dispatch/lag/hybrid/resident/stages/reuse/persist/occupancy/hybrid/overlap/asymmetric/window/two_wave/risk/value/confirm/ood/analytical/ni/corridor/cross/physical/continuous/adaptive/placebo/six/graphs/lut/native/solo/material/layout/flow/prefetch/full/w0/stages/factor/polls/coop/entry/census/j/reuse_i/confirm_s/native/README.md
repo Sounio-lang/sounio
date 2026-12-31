@@ -1,5 +1,7 @@
 # Native GP2 StartD mirrored crossover · 2026-12-30 UTC
 
+See the [Sounio seed replay and CPU oracle](oracle/README.md) for the fixture and lane comparisons.
+
 See the [native ARM64 follow-up](arm64/README.md) for the matched Sounio and C++ runs on Spark 3c59.
 
 The L4 cleared all three prespecified margins. The RTX A5000 cleared

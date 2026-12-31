@@ -1,0 +1,215 @@
+// The 3272-byte bank record contains a fixture, a 16-step state, then
+// 32 result words and 280 trace words. Guard eligibility drives routing.
+// H16K1 drives the packed reference state. Neither reads expected scores.
+fn metadata(s:i64,y:i64,work:i64) -> i64 with Mut, Div, Panic {
+    advance(s,y,16,0,work,0)
+    let shadow=read_i64(work+80,29)
+    let bk=read_i64(work,6)
+    let bj=read_i64(work,7)
+    let x=read_i64(y,14)
+    let z=read_i64(y,13)
+    let last=read_i64(y,15)
+    // Remove the sixteenth observation for the competing fit.
+    write_i64(work,0,read_i64(work,0)-x*x)
+    write_i64(work,1,read_i64(work,1)-x*z)
+    write_i64(work,2,read_i64(work,2)-z*z)
+    write_i64(work,3,read_i64(work,3)-x*last)
+    write_i64(work,4,read_i64(work,4)-z*last)
+    write_i64(work,5,read_i64(work,5)-last*last)
+    fit(work)
+    let ak=read_i64(work,6)
+    let aj=read_i64(work,7)
+    var guard=(aj==0-16 || mag(ak)==16) && bj==0 && mag(bk)<16
+    if aj==0 && bj==0 && mag(ak)<16 && mag(bk)<16 && ak!=bk {
+        let err=last-pred16(ak*x)
+        let kick=(err+4)>>3
+        let next=pred16(bk*last)
+        let gap=pred16(ak*last)+kick-next
+        let vel=(4*kick-gap+4)>>3
+        let gap2=pred16(ak*next)+2*kick+vel-pred16(bk*next)
+        let saved=shadow-err*err
+        guard=saved>0 && mag(err)>128 && mag(gap)>128 && sq(gap)+sq(gap2)>saved
+    }
+    let tag=bk+32+256+8192+(if bj==0 { 128 } else { 0 })
+    (tag<<16) | (if guard { 1 } else { 0 })
+}
+
+// Evaluate all sixteen rotations once for both top-1 and top-8.
+fn scenarios(s:i64,y:i64,tmp:i64,stats:i64) with Mut, Div, Panic {
+    let path=tmp+400
+    let losses=tmp+720
+    words(path,y,16)
+    var r:i64=0
+    var budget:i64=0
+    while r<16 {
+        var t:i64=0
+        while t<16 {
+            write_i64(path,16+t,read_i64(y,(r+t)&15))
+            t=t+1
+        }
+        advance(s,path,32,0,tmp,0)
+        let fixed=read_i64(tmp+80,20)
+        let cost=read_i64(tmp+80,29)
+        advance(s,path,32,1,tmp,0)
+        if read_i64(tmp+80,31)!=1 { panic("risk prefix changed") }
+        budget=cost-read_i64(tmp+80,29)
+        if budget<=0 { panic("nonpositive saving") }
+        write_i64(losses,r,read_i64(tmp+80,20)-fixed+budget)
+        r=r+1
+    }
+    sorted(losses,16)
+    var sum:i64=0
+    r=8
+    while r<16 { sum=sum+read_i64(losses,r);r=r+1 }
+    write_i64(stats,0,read_i64(losses,15));write_i64(stats,1,budget)
+    write_i64(stats,2,sum);write_i64(stats,3,8*budget)
+}
+
+fn check_score(a:i64,tr:i64,ref:i64) with Mut, Panic {
+    let cols:[i64;6]=[25,19,28,29,30,31]
+    var i:i64=0
+    while i<6 {
+        if read_i64(a,cols[i as usize])!=read_i64(ref,i+2) { panic("result mismatch") }
+        i=i+1
+    }
+    if read_i64(tr,274)!=read_i64(ref,8) || read_i64(tr,275)!=read_i64(ref,9) { panic("risk mismatch") }
+}
+
+fn rollback(s:i64,y:i64,a:i64,tr:i64,tmp:i64,ref:i64) with Mut, Div, Panic {
+    let other=tmp+80
+    let trace=tmp+400
+    advance(s,y,250,0,tmp,trace)
+    if ref!=0 && read_i64(other,19)!=read_i64(ref,3) { panic("fixed loss") }
+    if read_i64(a,19)-read_i64(a,29)!=read_i64(other,19)-read_i64(other,29) { panic("tail loss") }
+    var j:i64=0
+    while j<17 {
+        if read_i64(other,j)!=read_i64(a,j) { panic("rollback state") }
+        j=j+1
+    }
+    j=0
+    while j<274 {
+        if j!=39 && read_i64(trace,j)!=read_i64(tr,j) { panic("rollback trace") }
+        j=j+1
+    }
+}
+
+fn evaluate(s:i64,ref:i64,mem:i64,counters:i64) -> i64 with Mut, Div, Panic {
+    let y=mem
+    let tmp=mem+2000
+    let stats=mem+5000
+    let row=s+776
+    let tr=row+256
+    var i:i64=0
+    while i<250 {
+        let v=(read_i64(s+136,(i+2)/4)>>(((i+2)%4)*16))&65535
+        write_i64(y,i,if v>=32768 { v-65536 } else { v })
+        i=i+1
+    }
+    let tag=metadata(s,y,tmp)
+    write_i64(s,17,(read_i64(s,17)&(0-4294967296))|tag)
+    let guarded=(tag&1)!=0
+    let guard=if guarded { 2 } else { 1 }
+    zero_words(stats,4)
+    zero_words(tr,280)
+    advance(s,y,250,guard,tmp,tr)
+    let eligible=read_i64(tmp+80,31)==1
+    if eligible {
+        write_i64(counters,3,read_i64(counters,3)+1)
+    }
+    var arm:i64=0
+    while arm<2 {
+        var kind=guard
+        if arm!=0 {
+            let offset=(arm-1)*2
+            let sum=read_i64(stats,offset)
+            let budget=read_i64(stats,offset+1)
+            if sum>budget { kind=2 }
+            write_i64(tr,274,sum);write_i64(tr,275,budget)
+        }
+        if arm==1 {
+            advance(s,y,16,kind,tmp,0)
+            words(s+640,tmp+80,17)
+        }
+        if arm!=0 { advance(s,y,250,kind,tmp,tr) }
+        words(row,tmp+80,32)
+        if ref!=0 { check_score(row,tr,ref+80*(arm+1)) }
+        if read_i64(row,31)<0 {
+            rollback(s,y,row,tr,tmp,ref)
+            write_i64(counters,arm,read_i64(counters,arm)+1)
+        }
+        if arm==0 && eligible { scenarios(s,y,tmp,stats) }
+        arm=arm+1
+    }
+    // Preserve the packed K1 row while checking K8 against historical scores.
+    if ref!=0 {
+        let temp=mem+5200
+        zero_words(temp,280)
+        write_i64(temp,274,read_i64(stats,2));write_i64(temp,275,read_i64(stats,3))
+        let k8=if read_i64(stats,2)>read_i64(stats,3) { 2 } else { guard }
+        advance(s,y,250,k8,tmp,temp)
+        let copy=mem+7500
+        words(copy,tmp+80,32)
+        check_score(copy,temp,ref+240)
+        if read_i64(copy,31)<0 {
+            rollback(s,y,copy,temp,tmp,ref)
+            write_i64(counters,2,read_i64(counters,2)+1)
+        }
+    }
+    if eligible { 1 } else { 0 }
+}
+
+fn main() -> i32 with IO, Mut, Alloc, Panic, Div {
+    let count:i64=21835
+    let input=heap_alloc(count*640) as i64
+    let expected=heap_alloc(count*320) as i64
+    let fresh=heap_alloc(count*648) as i64
+    if receive(0,input,count*640)!=count*640 || receive(0,expected,count*320)!=count*320 { return 1 }
+    let bytes=receive(0,fresh,count*648)
+    if bytes<=0 || bytes%648!=0 || bytes>=count*648 { return 2 }
+    let m=bytes/648
+    let buf=heap_alloc(3272*64) as i64
+    let flags=heap_alloc((m+count)*8) as i64
+    let mem=heap_alloc(8192) as i64
+    let counters=mem+7904
+    var phase:i64=0
+    while phase<2 {
+        let n=if phase==0 { count } else { m }
+        zero_words(counters,4)
+        var i:i64=0
+        var last:i64=0
+        while i<n {
+            let dst=buf+(i%64)*3272
+            if phase==0 { words(dst,input+i*640,80) } else {
+                let seed=read_i64(fresh+i*648,0)
+                if seed<=last { return 3 }
+                last=seed
+                words(dst,fresh+i*648+8,80)
+            }
+            if read_i64(dst,15)!=288 { return 4 }
+            let ref=if phase==0 { expected+i*320 } else { 0 }
+            let hot=evaluate(dst,ref,mem,counters)
+            write_i64(flags,phase*count+i,hot)
+            if i%64==63 || i==n-1 { send_all(3,buf,(1+i%64)*3272) }
+            i=i+1
+        }
+        if phase==0 {
+            var arm:i64=0
+            while arm<3 {
+                if arm==0 { print("oracle Guard") }
+                if arm==1 { print("oracle H16K1") }
+                if arm==2 { print("oracle H16K8") }
+                print(" C=");print_int(count);print(" rollback=");print_int(read_i64(counters,arm))
+                print(" eligible=");print_int(read_i64(counters,3));println("")
+                arm=arm+1
+            }
+        } else {
+            print("fresh ");print_int(m);print(" eligible=");print_int(read_i64(counters,3))
+            print(" rollback=");print_int(read_i64(counters,1));println("")
+        }
+        phase=phase+1
+    }
+    send_all(4,flags,(m+count)*8)
+    write_i64(mem,0,(m+count)*3272)
+    send_all(5,mem,8)
+    0
+}

@@ -1,0 +1,228 @@
+// Linux LP64. Syscall numbers below are for x86-64, translated at build
+// time for AArch64. The pipeline supplies open descriptors in fixed order.
+fn receive(fd:i64, dst:i64, capacity:i64) -> i64 with IO, Mut {
+    var pos:i64 = 0
+    while pos < capacity {
+        let got = syscall6(0,fd,dst+pos,capacity-pos,0,0,0)
+        if got < 0 { return 0-1 }
+        if got == 0 { break }
+        pos = pos+got
+    }
+    pos
+}
+
+fn send_all(fd:i64, p:i64, n:i64) with IO, Mut, Panic {
+    var pos:i64 = 0
+    while pos < n {
+        let sent = syscall6(1,fd,p+pos,n-pos,0,0,0)
+        if sent <= 0 { panic("short output") }
+        pos = pos+sent
+    }
+}
+
+fn words(dst:i64, src:i64, n:i64) with Mut {
+    var i:i64 = 0
+    while i<n { write_i64(dst,i,read_i64(src,i)); i=i+1 }
+}
+
+fn zero_words(dst:i64, n:i64) with Mut {
+    var i:i64 = 0
+    while i<n { write_i64(dst,i,0); i=i+1 }
+}
+
+fn sq(a:i64) -> i64 { a*a }
+fn mag(a:i64) -> i64 { if a<0 { 0-a } else { a } }
+fn lesser(a:i64,b:i64) -> i64 { if a<b { a } else { b } }
+fn greater(a:i64,b:i64) -> i64 { if a>b { a } else { b } }
+fn pred16(a:i64) -> i64 with Div {
+    if a<0 { (a-8)/16 } else { (a+8)/16 }
+}
+
+fn loss(q:i64,k:i64,j:i64) -> i64 with Mut {
+    256*read_i64(q,5)+k*k*read_i64(q,0)+j*j*read_i64(q,2)+2*k*j*read_i64(q,1)-32*(k*read_i64(q,3)+j*read_i64(q,4))
+}
+
+// For each j the loss is convex in k. Compare the two adjacent integers
+// in scan order. A flat objective selects the first legal k.
+fn fit(q:i64) with Mut, Div {
+    let xx=read_i64(q,0)
+    var best:i64=9223372036854775807
+    var j:i64=0-16
+    while j<=0 {
+        var k=j-16
+        if xx>0 {
+            let v=16*read_i64(q,3)-j*read_i64(q,1)
+            k=greater(j-16,lesser(16-j,v/xx))
+            if k>j-16 && k*xx>v { k=k-1 }
+        }
+        let end=lesser(k+1,16-j)
+        while k<=end {
+            let l=loss(q,k,j)
+            if l<best {
+                best=l
+                write_i64(q,6,k);write_i64(q,7,j)
+            }
+            k=k+1
+        }
+        j=j+16
+    }
+    write_i64(q,8,best)
+}
+
+// Scratch holds the statistics, result and optional trace. The first
+// seventeen result words are the next state. Input state stays immutable.
+// kind 0 is Fixed16, 1 is speculative, 2 is speculative with veto.
+fn advance(state:i64, ybuf:i64, n:i64, kind:i64, work:i64, trace:i64) with Mut, Div, Panic {
+    let q=work
+    let a=work+80
+    words(a,state,17)
+    zero_words(a+136,15)
+    let k0=read_i64(a,0)
+    let j0=read_i64(a,1)
+    let n0=read_i64(a,2)
+    let s0=read_i64(a,3)
+    let k1=read_i64(a,4)
+    let j1=read_i64(a,5)
+    let n1=read_i64(a,6)
+    let s1=read_i64(a,7)
+    let active=read_i64(a,8)
+    let w=read_i64(a,15)
+    var x=read_i64(a,10)
+    var z=read_i64(a,11)
+    var vel=read_i64(a,12)
+    var fast=read_i64(a,13)
+    var ema=if w==0 { 1024 } else { read_i64(a,14) }
+    let gate=if w==0 { 1024 } else { greater(32,6*ema/256) }
+    let cap=if w==0 { 1024 } else { greater(16,ema/64) }
+    let initial=fast
+    var k=if active==0 { k0 } else { k1 }
+    var j=if active==0 { j0 } else { j1 }
+    var choice=active
+    var fresh:i64=0
+    var recall=false
+    var stop:i64=0
+    var oldk:i64=0
+    var oldj:i64=0
+    var oldf:i64=0
+    var oldv:i64=0
+    var action:i64=0
+    var up:i64=0
+    var down:i64=0
+    var trip:i64=0
+    var reject=false
+    var p0:i64=0
+    var p1:i64=0
+    var e:i64=0
+    var xx:i64=0
+    var xz:i64=0
+    var zz:i64=0
+    var xy:i64=0
+    var zy:i64=0
+    var yy:i64=0
+    var t:i64=0
+    while t<n {
+        let y=read_i64(ybuf,t)
+        var base=pred16(k*x+j*z)
+        if t==16 {
+            write_i64(a,21,ema);write_i64(a,22,fast);write_i64(a,23,vel);write_i64(a,24,128*k+j)
+            if trace!=0 {
+                words(trace,state,17)
+                write_i64(trace,10,x);write_i64(trace,11,z);write_i64(trace,12,vel)
+                write_i64(trace,13,fast);write_i64(trace,14,ema)
+                write_i64(trace,17,k);write_i64(trace,18,j);write_i64(trace,19,choice)
+                write_i64(trace,20,fresh);write_i64(trace,21,up);write_i64(trace,22,down);write_i64(trace,23,trip)
+            }
+        }
+        if trace!=0 && t<250 { write_i64(trace,24+t,base+fast) }
+        if t==15 {
+            let instant=sq(y-base-fast)
+            write_i64(a,28,e);write_i64(a,29,instant);write_i64(a,30,instant)
+            if action==1 {
+                let slow=pred16(oldk*x+oldj*z)
+                let other=sq(y-slow-oldf)
+                write_i64(a,30,other)
+                if instant>=other || kind==2 {
+                    action=0-1
+                    base=slow;fast=oldf;vel=oldv
+                }
+            }
+        }
+        if t>=2 {
+            xx=xx+x*x;xz=xz+x*z;zz=zz+z*z;xy=xy+x*y;zy=zy+z*y;yy=yy+y*y
+        }
+        z=x;x=y
+        let err=y-base-fast
+        if t==15 { e=e+read_i64(a,29) } else { e=e+err*err }
+        if t<16 && trace!=0 {
+            if y-base-initial>gate/2 { up=up+1 }
+            if y-base-initial<0-gate/2 { down=down+1 }
+            if mag(err)>gate { trip=1 }
+        }
+        if y>2048 || y<0-2048 { reject=true }
+        let ae=if err<0 { 0-err } else { err }
+        let lim=lesser(128,greater(4,3*ema/256))
+        ema=(63*ema+256*lesser(cap,ae)+32)/64
+        let v=if ae<=lim { (err+8)>>4 } else { (err+4*vel+4)>>3 }
+        fast=fast+vel+v;vel=v
+        if t==7 || t==14 || t==15 || t==n-1 {
+            write_i64(q,0,xx);write_i64(q,1,xz);write_i64(q,2,zz)
+            write_i64(q,3,xy);write_i64(q,4,zy);write_i64(q,5,yy)
+        }
+        if t==7 {
+            p0=loss(q,k0,j0);p1=loss(q,k1,j1)
+            let ok0=n0!=0 && p0<=6144*s0
+            let ok1=n1!=0 && p1<=6144*s1
+            choice=if ok1 && (!ok0 || p1<p0) { 1 } else { 0 }
+            if !ok0 && !ok1 {
+                fresh=1
+                choice=if n0!=0 { 1 } else { 0 }
+                fit(q);k=read_i64(q,6);j=read_i64(q,7)
+            } else {
+                recall=choice!=active
+                k=if choice==0 { k0 } else { k1 }
+                j=if choice==0 { j0 } else { j1 }
+            }
+            if fresh==1 || recall { fast=0;vel=0 }
+            write_i64(a,17,e);write_i64(a,18,8)
+        }
+        if t==15 && action<0 {
+            stop=16
+            fit(q);k=read_i64(q,6);j=read_i64(q,7)
+            fast=0;vel=0
+        }
+        if recall && stop==0 && (t==15 || (kind!=0 && t==14)) {
+            let held=if choice==1 { loss(q,k1,j1)-p1 } else { loss(q,k0,j0)-p0 }
+            let variance=if choice==1 { s1 } else { s0 }
+            if (t==14 && held>=131072*variance) || (t==15 && held>8192*variance) {
+                if t==14 { action=1;oldk=k;oldj=j;oldf=fast;oldv=vel }
+                fresh=1;choice=1;stop=t+1
+                fit(q);k=read_i64(q,6);j=read_i64(q,7)
+                fast=0;vel=0
+            }
+        }
+        t=t+1
+    }
+    if n==250 { write_i64(a,19,e) }
+    write_i64(a,20,e);write_i64(a,31,action)
+    if reject { write_i64(a,27,1) } else {
+        let ev=loss(q,k0,j0)-p0-loss(q,k1,j1)+p1
+        let count=if ev>0 && n1!=0 && fresh==0 { read_i64(a,9)+1 } else { 0 }
+        write_i64(a,8,choice);write_i64(a,9,count)
+        write_i64(a,10,x);write_i64(a,11,z);write_i64(a,12,vel)
+        write_i64(a,13,fast);write_i64(a,14,ema);write_i64(a,16,ev)
+        fit(q)
+        let off=choice*4
+        write_i64(a,off,read_i64(q,6));write_i64(a,off+1,read_i64(q,7))
+        let prev=if choice==1 && fresh==1 { 0 } else { read_i64(state,off+2) }
+        write_i64(a,off+2,prev+1);write_i64(a,off+3,greater(1,read_i64(q,8)/(256*(n-2))))
+        if count==32 {
+            words(q,a,4);words(a,a+32,4);words(a+32,q,4)
+            write_i64(a,8,1-choice);write_i64(a,9,0);write_i64(a,26,1)
+        }
+    }
+    write_i64(a,15,w+1)
+    if fresh!=0 {
+        choice=if stop==0 { 2 } else { if kind==0 { 3 } else { stop } }
+    }
+    write_i64(a,25,choice)
+}

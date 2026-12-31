@@ -1,0 +1,293 @@
+// MT19937 with 32-bit words. Preserve libstdc++'s paired forward shuffle
+// for ranges below 65536 and its one-draw path at exactly 65536.
+fn seed_mt(p:i64,seed:i64) with Mut {
+    var v=seed
+    write_i64(p,0,v)
+    var i:i64=1
+    while i<624 {
+        v=(1812433253*(v^(v>>30))+i)&4294967295
+        write_i64(p,i,v)
+        i=i+1
+    }
+    write_i64(p,624,624)
+}
+fn draw(p:i64) -> i64 with Mut, Div {
+    var i=read_i64(p,624)
+    if i==624 {
+        i=0
+        while i<624 {
+            let z=(read_i64(p,i)&2147483648)|(read_i64(p,(i+1)%624)&2147483647)
+            let mask=if (z&1)==1 { 2567483615 } else { 0 }
+            write_i64(p,i,read_i64(p,(i+397)%624)^(z>>1)^mask)
+            i=i+1
+        }
+        i=0
+    }
+    write_i64(p,624,i+1)
+    var v=read_i64(p,i)
+    v=v^(v>>11)
+    v=v^((v<<7)&2636928640)
+    v=v^((v<<15)&4022730752)
+    v^(v>>18)
+}
+fn bounded(p:i64,n:i64) -> i64 with Mut,Div {
+    var v=wrapping_mul(draw(p),n)
+    if (v&4294967295)<n {
+        let cutoff=4294967296%n
+        while (v&4294967295)<cutoff { v=wrapping_mul(draw(p),n) }
+    }
+    (v>>32)&4294967295
+}
+fn exchange(p:i64,i:i64,j:i64) with Mut {
+    let x=read_i64(p,i)
+    write_i64(p,i,read_i64(p,j));write_i64(p,j,x)
+}
+fn shuffle(rng:i64,p:i64,n:i64) with Mut,Div {
+    if n<2 { return }
+    var i:i64=1
+    if n==65536 {
+        while i<n {
+            exchange(p,i,bounded(rng,i+1))
+            i=i+1
+        }
+        return
+    }
+    if n%2==0 { exchange(p,1,bounded(rng,2));i=2 }
+    while i<n {
+        let both=bounded(rng,(i+1)*(i+2))
+        exchange(p,i,both/(i+2))
+        exchange(p,i+1,both%(i+2))
+        i=i+2
+    }
+}
+
+fn byte_at(p:i64,i:i64) -> i64 with Mut,Div {
+    (read_i64(p,i/8)>>(8*(i%8)))&255
+}
+
+// Store the exact dyadic policy coordinates on the 65536 grid.
+// Only the sign of the measured gain enters this zero-band selector.
+fn parse_policy(text:i64,size:i64,points:i64) with Mut,Div,Panic {
+    var pos:i64=0
+    var row:i64=0
+    var col:i64=0
+    var n:i64=0
+    var value:i64=0
+    var digits:i64=0
+    var neg=false
+    while pos<size {
+        let ch=byte_at(text,pos)
+        if ch==32 || ch==10 {
+            if col==0 { n=value }
+            if n==65536 {
+                if col==1 || col==2 {
+                    if digits<1 || digits>17 { panic("policy precision") }
+                    var k:i64=1
+                    while k<digits {
+                        if value%5!=0 { panic("off-grid policy") }
+                        value=value/5;k=k+1
+                    }
+                    if row>=38 { panic("policy overflow") }
+                    write_i64(points,row*3+col-1,value<<(17-digits))
+                }
+                if col==3 {
+                    write_i64(points,row*3+2,if neg || value==0 { 0 } else { 1 })
+                    row=row+1
+                }
+            }
+            col=if ch==10 { 0 } else { col+1 }
+            value=0;digits=0;neg=false
+        } else if ch==45 { neg=true }
+        else if ch==46 { digits=1 }
+        else if ch>=48 && ch<=57 {
+            if col==0 || n==65536 {
+                if col==3 { value=value|(ch-48) } else { value=value*10+ch-48 }
+                if digits>0 { digits=digits+1 }
+            }
+        } else { panic("policy token") }
+        pos=pos+1
+    }
+    if row!=38 { panic("policy size") }
+}
+
+fn parse_plan(text:i64,size:i64,plan:i64,starts:i64) with Mut,Div,Panic {
+    var pos:i64=0
+    var row:i64=0
+    var col:i64=0
+    var value:i64=0
+    var seq:i64=0-1
+    while pos<size {
+        let ch=byte_at(text,pos)
+        if ch==32 || ch==10 {
+            if row>=22016 { panic("schedule overflow") }
+            if col==0 && value!=seq {
+                if value!=seq+1 || value>=192 { panic("sequence order") }
+                seq=value;write_i64(starts,seq,row)
+            }
+            if col==5 || col==6 {
+                if value>10000 { panic("invalid fractions") }
+                write_i64(plan,2*row+col-5,value)
+            }
+            if ch==10 {
+                if col!=6 { panic("schedule fields") }
+                row=row+1;col=0
+            } else { col=col+1 }
+            value=0
+        } else if ch>=48 && ch<=57 { value=value*10+ch-48 }
+        else if ch!=45 || col!=4 { panic("schedule token") }
+        pos=pos+1
+    }
+    if row!=22016 || seq!=191 { panic("schedule size") }
+    write_i64(starts,192,row)
+}
+
+// Store four uint16 lane IDs per word. Warp order is applied while packing.
+fn pack(ids:i64,order:i64,out:i64) with Mut {
+    var w:i64=0
+    while w<2048 {
+        let ix=read_i64(order,w)*32
+        var j:i64=0
+        while j<8 {
+            let offset=ix+4*j
+            let a=read_i64(ids,offset)|(read_i64(ids,offset+1)<<16)
+            let b=read_i64(ids,offset+2)|(read_i64(ids,offset+3)<<16)
+            write_i64(out,w*8+j,a|(b<<32))
+            j=j+1
+        }
+        w=w+1
+    }
+}
+
+fn emit(out:i64,flags:i64,points:i64,header:i64,seq:i64,tick:i64) with IO,Mut,Div,Panic {
+    var b:i64=0
+    var hits:i64=0
+    var votes:i64=0
+    while b<4 {
+        let ix=b*512+((b*2654435761>>16)&511)
+        var sum:i64=0
+        var j:i64=0
+        while j<32 {
+            let id=(read_i64(out,ix*8+j/4)>>(16*(j%4)))&65535
+            sum=sum+read_i64(flags,id)
+            j=j+1
+        }
+        write_i64(header,b+3,sum)
+        votes=votes+sum
+        if sum>0 { hits=hits+1 }
+        b=b+1
+    }
+    var route:i64=0
+    var best:i64=10000000000
+    var i:i64=0
+    while i<38 {
+        let d=sq(read_i64(points,i*3)-512*votes)+sq(read_i64(points,i*3+1)-16384*hits)
+        if d<best { route=read_i64(points,i*3+2);best=d }
+        i=i+1
+    }
+    write_i64(header,0,seq);write_i64(header,1,tick);write_i64(header,2,route)
+    send_all(3,out,131072);send_all(4,header,56)
+    if seq!=4294967295 {
+        print("selected ");print_int(seq);print(" ");print_int(tick);print(" ");print_int(route);println("")
+    }
+}
+
+fn pool(src:i64,n:i64,seq:i64,dst:i64) -> i64 with Mut {
+    var i=seq
+    var j:i64=0
+    while i<n {
+        write_i64(dst,j,read_i64(src,i)+21835)
+        i=i+192;j=j+1
+    }
+    j
+}
+fn log_pool(p:i64,n:i64) with Mut,IO {
+    var i:i64=0
+    while i<n { print(" ");print_int(read_i64(p,i)-21835);i=i+1 }
+}
+
+fn main() -> i32 with IO,Mut,Alloc,Panic,Div {
+    let text=heap_alloc(524288) as i64
+    let points=heap_alloc(1024) as i64
+    let plan=heap_alloc(22016*16) as i64
+    let starts=heap_alloc(193*8) as i64
+    let header=heap_alloc(56) as i64
+    if receive(0,header,2)!=2 { return 1 }
+    let c=byte_at(header,0)-48
+    if c<0 || c>4 { return 2 }
+    let flags=heap_alloc(524288) as i64
+    let bytes=receive(0,flags,524288)
+    let n=bytes/8-21835
+    if n<=192 || n>=21835 || bytes%8!=0 { return 3 }
+    parse_policy(text,receive(6,text,524288),points)
+    parse_plan(text,receive(7,text,524288),plan,starts)
+    let rng=heap_alloc(5000) as i64
+    let hot=heap_alloc(n*8) as i64
+    let cold=heap_alloc(n*8) as i64
+    let seqs=heap_alloc(192*8) as i64
+    let a=heap_alloc(1024) as i64
+    let b=heap_alloc(1024) as i64
+    let ids=heap_alloc(65536*8) as i64
+    let order=heap_alloc(2048*8) as i64
+    let out=heap_alloc(131072) as i64
+    var i:i64=0
+    var nh:i64=0
+    var nc:i64=0
+    while i<n {
+        if read_i64(flags,21835+i)==1 { write_i64(hot,nh,i);nh=nh+1 }
+        else { write_i64(cold,nc,i);nc=nc+1 }
+        i=i+1
+    }
+    if nh<192 || nc<192 { return 4 }
+    i=0
+    while i<2048 { write_i64(order,i,i);i=i+1 }
+    var control:i64=0
+    while control<2 {
+        let size=if control==0 { 21835 } else { n }
+        i=0
+        while i<65536 { write_i64(ids,i,control*21835+i%size);i=i+1 }
+        pack(ids,order,out)
+        emit(out,flags,points,header,4294967295,control)
+        control=control+1
+    }
+    i=0
+    while i<192 { write_i64(seqs,i,i);i=i+1 }
+    seed_mt(rng,475253000+c)
+    shuffle(rng,hot,nh);shuffle(rng,cold,nc);shuffle(rng,seqs,192)
+    var s:i64=0
+    while s<192 {
+        let seq=read_i64(seqs,s)
+        let na=pool(hot,nh,seq,a)
+        let nb=pool(cold,nc,seq,b)
+        print("sequence ");print_int(seq);print(" ");print_int(na);print(" ");print_int(nb)
+        log_pool(a,na);log_pool(b,nb);println("")
+        seed_mt(rng,625253000+1024*c+seq)
+        let first=read_i64(starts,seq)
+        var row=first
+        while row<read_i64(starts,seq+1) {
+            let density=read_i64(plan,2*row)
+            let grouping=read_i64(plan,2*row+1)
+            let h=(65536*density+5000)/10000
+            let aligned=65536*grouping/10000
+            let ah=(h*grouping+5000)/10000
+            let ja=draw(rng)%na
+            let jb=draw(rng)%nb
+            // Rotate [ah,h) past the first aligned-ah cold IDs.
+            i=0
+            while i<65536 {
+                let index=if i<ah || i>=h+aligned-ah { i } else { if i<aligned { h+i-ah } else { i-aligned+ah } }
+                if index<h { write_i64(ids,i,read_i64(a,(index+ja)%na)) }
+                else { write_i64(ids,i,read_i64(b,(index+jb)%nb)) }
+                i=i+1
+            }
+            shuffle(rng,ids+aligned*8,65536-aligned)
+            i=0
+            while i<2048 { write_i64(order,i,i);i=i+1 }
+            shuffle(rng,order,2048)
+            pack(ids,order,out)
+            emit(out,flags,points,header,seq,row-first)
+            row=row+1
+        }
+        s=s+1
+    }
+    0
+}
