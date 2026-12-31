@@ -1,0 +1,110 @@
+// L11/B8 eval driver for the C++23 twin: loads the analytic
+// fixture volumes, runs the NMI rigid estimator from identity,
+// dumps params and scores.
+// usage: coreg_b8_eval <fixed.f64> <moving.f64> <params.f64> <scores.f64>
+
+use collections::numeric_buffer::{
+    NumericBuffer, numeric_buffer_new, numeric_buffer_resize, numeric_buffer_len,
+    numeric_buffer_at, numeric_buffer_set, numeric_buffer_close
+}
+use fmri::nifti::{
+    nifti_volume_new, nifti_volume_set_spacing, nifti_volume_status,
+    nifti_volume_set, nifti_volume_close
+}
+use fmri::coreg_vol::{coreg_estimate_rigid, CVOL_METRIC_NMI}
+
+fn raw_byte(src: string, idx: i64) -> i64 {
+    if idx < 0 { return 0 }
+    let v = src[idx as usize] as i64
+    if v < 0 { v + 256 } else { v }
+}
+
+fn read_doubles(path: string, out: &!NumericBuffer) -> i64 with IO, Alloc, Mut, Panic, Div {
+    let size = file_size(path)
+    if size <= 0 || size % 8 != 0 { return 0 - 1 }
+    let raw = read_file(path)
+    let n = size / 8
+    if numeric_buffer_resize(out, n) != 0 { return 0 - 2 }
+    var i: i64 = 0
+    while i < n {
+        var bits: i64 = 0
+        var b: i64 = 0
+        while b < 8 {
+            bits = bits | (raw_byte(raw, i * 8 + b) << (b * 8))
+            b = b + 1
+        }
+        if numeric_buffer_set(out, i, bits_to_f64(bits)) != 0 { return 0 - 2 }
+        i = i + 1
+    }
+    n
+}
+
+fn write_doubles(path: string, data: &NumericBuffer) -> i64 with IO, Mut, Panic {
+    let n = numeric_buffer_len(data)
+    var buf: [i8; 8388608] = [0; 8388608]
+    if n * 8 > 8388608 { return 0 - 3 }
+    var i: i64 = 0
+    while i < n {
+        let bits = f64_to_bits(numeric_buffer_at(data, i))
+        var b: i64 = 0
+        while b < 8 {
+            buf[i * 8 + b] = ((bits >> (b * 8)) & 255) as i8
+            b = b + 1
+        }
+        i = i + 1
+    }
+    if write_file(path, buf, n * 8) < 0 { return 0 - 4 }
+    0
+}
+
+fn main() -> i32 with IO, Alloc, Mut, Panic, Div {
+    if arg_count() != 4 {
+        println("usage: coreg_b8_eval <fixed.f64> <moving.f64> <params.f64> <scores.f64>")
+        return 64
+    }
+    var fdata = numeric_buffer_new(0, 268435456)
+    var mdata = numeric_buffer_new(0, 268435456)
+    var p0 = numeric_buffer_new(0, 1048576)
+    var pout = numeric_buffer_new(0, 1048576)
+    var scratch = numeric_buffer_new(0, 1048576)
+    var scores = numeric_buffer_new(0, 1048576)
+    var fixed = nifti_volume_new(32, 32, 24, 1, 268435456)
+    var moving = nifti_volume_new(32, 32, 24, 1, 268435456)
+    nifti_volume_set_spacing(&!fixed, 2.0, 2.0, 2.0, 1.5)
+    nifti_volume_set_spacing(&!moving, 2.0, 2.0, 2.0, 1.5)
+    var rc: i64 = 0
+    if nifti_volume_status(&fixed) != 0 || nifti_volume_status(&moving) != 0 { rc = 1 }
+    if read_doubles(get_arg(0), &!fdata) != 24576 { rc = 2 }
+    if read_doubles(get_arg(1), &!mdata) != 24576 { rc = 3 }
+    var i: i64 = 0
+    while i < 24576 {
+        if nifti_volume_set(&!fixed, i, numeric_buffer_at(&fdata, i)) != 0 { rc = 4 }
+        if nifti_volume_set(&!moving, i, numeric_buffer_at(&mdata, i)) != 0 { rc = 4 }
+        i = i + 1
+    }
+    if numeric_buffer_resize(&!p0, 6) != 0 { rc = 5 }
+    let info = coreg_estimate_rigid(&fixed, &moving, CVOL_METRIC_NMI, 32, &p0, 4000, &!pout, &!scratch)
+    if numeric_buffer_resize(&!scores, 5) != 0 { rc = 6 }
+    if numeric_buffer_set(&!scores, 0, info.score_initial) != 0 { rc = 6 }
+    if numeric_buffer_set(&!scores, 1, info.score_final) != 0 { rc = 6 }
+    if numeric_buffer_set(&!scores, 2, info.used_voxels as f64) != 0 { rc = 6 }
+    if numeric_buffer_set(&!scores, 3, info.evaluations as f64) != 0 { rc = 6 }
+    if numeric_buffer_set(&!scores, 4, info.status as f64) != 0 { rc = 6 }
+    if write_doubles(get_arg(2), &pout) != 0 { rc = 7 }
+    if write_doubles(get_arg(3), &scores) != 0 { rc = 8 }
+    numeric_buffer_close(fdata)
+    numeric_buffer_close(mdata)
+    numeric_buffer_close(p0)
+    numeric_buffer_close(pout)
+    numeric_buffer_close(scratch)
+    numeric_buffer_close(scores)
+    nifti_volume_close(fixed)
+    nifti_volume_close(moving)
+    if rc != 0 {
+        print("COREG_EVAL_FAIL stage=")
+        println(rc)
+        return rc as i32
+    }
+    println("COREG_EVAL_OK")
+    0
+}
