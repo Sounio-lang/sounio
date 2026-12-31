@@ -5,15 +5,14 @@ use check::owl_el::*
 // scripts/dev/refresh_lean_seed.sh and the committed bootstrap compiler.
 
 // ─── Global buffers ───
+// The imported compiler plus prelude nearly fills 16 MiB before local
+// renaming appends synthesized tokens. Keep SRC_FILE_PREFIX in sync.
 var SRC: [i8; 25165824] = [0; 25165824]
 var SRC_LEN: i64 = 0
 // Capacity of SRC, as a name rather than a literal repeated at each writer.
 // append_src_lit carried its own copy of an older 2 MiB bound long after SRC
 // was raised to 16 MiB, and silently truncated everything past it.
-// Imports, generated names and the native prelude share a 24 MiB arena.
-// Individual source files retain their original 16 MiB budget.
 var SRC_CAP: i64 = 25165824
-var SRC_FILE_CAP: i64 = 16777216
 // Set when a write to SRC was dropped for lack of room. Checked where IO is
 // available; append_src_lit itself has no IO in its effect row.
 var SRC_OVERFLOW: i64 = 0
@@ -60083,7 +60082,7 @@ fn resolve_imports() with IO, Mut, Panic, Div {
                 print_imp_path()
                 print("\n")
             } else {
-                if fsz <= 0 || fsz >= SRC_FILE_CAP {
+                if fsz <= 0 || fsz >= SRC_CAP {
                     print("warning: import size invalid; using read count for ")
                     print_imp_path()
                     print("\n")
@@ -60119,7 +60118,7 @@ fn resolve_imports() with IO, Mut, Panic, Div {
                         print("error[E226]: import path table full: ")
                         print_imp_path()
                         print("\n")
-                    } else if copy_len >= SRC_FILE_CAP || SRC_LEN + fp_len + copy_len + 3 >= SRC_CAP {
+                    } else if copy_len >= SRC_CAP || SRC_LEN + fp_len + copy_len + 3 >= SRC_CAP {
                         IMPORT_RESOLUTION_FAILED = 1
                         print("error[E227]: import too large for SRC buffer: ")
                         print_imp_path()
@@ -60265,11 +60264,12 @@ fn append_extern_stub_name(idx: i64) with Mut, Panic {
     let noff = EXTERN_STUB_NAME_OFF[idx as usize]
     let nlen = EXTERN_STUB_NAME_LEN[idx as usize]
     var k: i64 = 0
-    while k < nlen && SRC_LEN < 8388607 {
+    while k < nlen && SRC_LEN < SRC_CAP - 1 {
         SRC[SRC_LEN as usize] = EXTERN_STUB_NAME_BUF[(noff + k) as usize]
         SRC_LEN = SRC_LEN + 1
         k = k + 1
     }
+    if k < nlen { SRC_OVERFLOW = 1 }
 }
 
 // Generate Sounio stub source code for all registered extern "C" functions.
@@ -60793,14 +60793,6 @@ fn main() -> i64 with IO, Mut, Panic, Div, Alloc {
     src_file_marker_index_reset()
     let raw = read_file(src)
     let sz = file_size(src)
-    if sz > SRC_FILE_CAP {
-        print("error: source too large: ")
-        print_int(sz)
-        print(" bytes exceeds single-file limit of ")
-        print_int(SRC_FILE_CAP)
-        print("\n")
-        return 1
-    }
     var i: i64 = 0
     while i < sz && i < SRC_CAP { SRC[i as usize] = str_char_at(raw, i) as i8; i = i + 1 }
     SRC_LEN = if sz < SRC_CAP { sz } else { SRC_CAP }
