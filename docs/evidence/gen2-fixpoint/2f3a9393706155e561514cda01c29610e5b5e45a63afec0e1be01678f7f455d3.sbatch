@@ -13,8 +13,8 @@
 #SBATCH --job-name=gen2-gate-s35
 #SBATCH --no-requeue
 #SBATCH --partition=gpu-orangefs
-#SBATCH --nodelist=gpuorangefs-r770-proxmox
-#SBATCH --gres=gpu:l4:1
+#SBATCH --nodelist=gpuorangefs-5860-proxmox
+#SBATCH --gres=gpu:rtx4000ada:1
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=54G
 #SBATCH --time=08:00:00
