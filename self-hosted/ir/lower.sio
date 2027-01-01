@@ -16145,6 +16145,19 @@ fn d22_transfers(ins: &IrInstr, trunc_call: bool) -> bool {
         (trunc_call && (op == IrOpcode::IrCall || op == IrOpcode::IrCallExtern))
 }
 
+// A write of an exact value kills the old source bit. In particular
+// a missed match writes zero to the same result slot on each iteration.
+// Float marker nops do not write values. Source reads already set their
+// own predicate immediately before the corresponding field load.
+fn d22_updates_flag(ins: &IrInstr, trunc_call: bool, seed: bool) -> bool {
+    let op = (*ins).op
+    d22_transfers(ins,trunc_call) || op == IrOpcode::IrLoadImm ||
+        op == IrOpcode::IrLoadFloat || op == IrOpcode::IrLoadBool ||
+        op == IrOpcode::IrLoadGlobal || op == IrOpcode::IrIndexGet ||
+        op == IrOpcode::IrCall || op == IrOpcode::IrCallExtern ||
+        op == IrOpcode::IrCallIndirect || (op == IrOpcode::IrFieldGet && !seed)
+}
+
 fn d22_first_input(ins: &IrInstr, slot: i64) -> i64 with Mut, Panic, Div {
     if (*ins).op == IrOpcode::IrCall || (*ins).op == IrOpcode::IrCallExtern {
         return ir_arena_arg_at(slot,0)
@@ -51597,7 +51610,7 @@ impl Lowerer {
             let slot = ir_region_slot_r(region,i)
                 let ins = ir_arena_load(slot)
             if ins.dst >= 0 && ins.dst < regs && flags[ins.dst as usize] >= 0 &&
-                d22_transfers(&ins,call && ins.dst == result) { added = added + 1 }
+                d22_updates_flag(&ins,call && ins.dst == result,flags[ins.dst as usize] < regs) { added = added + 1 }
             i = i + 1
         }
         if limit + added > IR_MAX_INSTRS {
@@ -51615,8 +51628,8 @@ impl Lowerer {
                 let slot = ir_region_slot_r(region,i)
                 let ins = ir_arena_load(slot)
                 let dst = ins.dst
-                if dst >= 0 && dst < regs && flags[dst as usize] >= 0 && d22_transfers(&ins,call && dst == result) {
-                    let lhs = d22_first_input(&ins,slot)
+                if dst >= 0 && dst < regs && flags[dst as usize] >= 0 && d22_updates_flag(&ins,call && dst == result,flags[dst as usize] < regs) {
+                    let lhs = if d22_transfers(&ins,call && dst == result) { d22_first_input(&ins,slot) } else { -1 }
                     let rhs = if ins.op == IrOpcode::IrBinOp { ins.src2 } else { -1 }
                     let a = if lhs >= 0 && lhs < regs { flags[lhs as usize] } else { -1 }
                     let b = if rhs >= 0 && rhs < regs { flags[rhs as usize] } else { -1 }

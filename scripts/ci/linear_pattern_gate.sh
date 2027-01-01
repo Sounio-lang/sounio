@@ -1358,4 +1358,30 @@ for operand in '{ var t = k.value t = 3.5 t }' '{ let t = k.value { let t = 3.5 
     sed "s/    (match b .* as i64/    ($operand) as i64/" "$tmp/flow" >"$file"
     check 3
 done
+cat >"$file" <<'SIO'
+const X:i64 = 1
+linear struct Resource { n:i64 }
+fn pick(p:(bool,i64)) -> Resource {
+    match p { (b,X) => Resource { n:X } }
+}
+fn main() -> i64 with IO {
+    let r = pick((true,42))
+    print_int(r.n) print("\n") 0
+}
+SIO
+check 42
+cat >"$file" <<'SIO'
+fn pick(k:Knowledge<f64>, b:bool) -> i64 with Epistemic, Mut, Panic {
+    ({ var t = 0.0 var i = 0 while i < 2 { t = match i { 0 => k.value } i = i + 1 } t }) as i64
+}
+fn main() -> i64 with IO, Epistemic, Mut, Panic {
+    let k:Knowledge<f64> = measure(3.5, uncertainty:1.0)
+    print_int(pick(k,true)) print("\n") 0
+}
+SIO
+check 0
+sed -i 's/i < 2/i < 1/' "$file"
+expect_runtime_refusal "$tmp/uncertain"
+sed -i 's/uncertainty:1.0/uncertainty:0.0/' "$file"
+check 3
 echo "LINEAR_PATTERN_OK accepted=$yes rejected=$no module_visibility=passed"
