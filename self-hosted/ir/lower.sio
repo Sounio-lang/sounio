@@ -16089,10 +16089,10 @@ fn lower_expr_mentions_root_name(e: &Expr, name: Name) -> bool with Mut, Panic, 
     true
 }
 
-fn lower_match_result_is_ref(e: &Expr) -> bool with Mut, Panic, Div, Alloc {
+fn lower_match_result_node(e: &Expr) -> *mut MatchArmList with Mut, Panic, Div, Alloc {
     if e.kind == ExprKind::ExprMatch {
         match e.arms {
-            Some(list) => return (*list).checked_ref
+            Some(list) => return list as *mut MatchArmList
             None => {}
         }
     } else if e.kind == ExprKind::ExprBlock {
@@ -16105,10 +16105,10 @@ fn lower_match_result_is_ref(e: &Expr) -> bool with Mut, Panic, Div, Alloc {
                             match (*node).tail {
                                 Some(next) => cur = Some(next)
                                 None => {
-                                    if (*node).head.kind != StmtKind::StmtExpr { return false }
+                                    if (*node).head.kind != StmtKind::StmtExpr { return 0 as *mut MatchArmList }
                                     match (*node).head.expr {
-                                        Some(tail) => return lower_match_result_is_ref(&(*tail))
-                                        None => return false
+                                        Some(tail) => return lower_match_result_node(&(*tail))
+                                        None => return 0 as *mut MatchArmList
                                     }
                                 }
                             }
@@ -16120,7 +16120,12 @@ fn lower_match_result_is_ref(e: &Expr) -> bool with Mut, Panic, Div, Alloc {
             None => {}
         }
     }
-    false
+    0 as *mut MatchArmList
+}
+
+fn lower_match_result_is_ref(e: &Expr) -> bool with Mut, Panic, Div, Alloc {
+    let node = lower_match_result_node(e)
+    node as i64 != 0 && (*node).checked_ref
 }
 
 fn lower_type_expr_is_ref_like(ty: &TypeExpr) -> bool {
@@ -40309,6 +40314,10 @@ impl Lowerer {
             return self.expr_result_is_f64_array_ref(cur_if)
         }
         if (*e).kind == ExprKind::ExprMatch {
+            match e.arms {
+                Some(arms) => { if (*arms).checked_array_float { return true } }
+                None => {}
+            }
             return self.match_arms_is_f64_array_ref(&(*e).arms)
         }
         if (*e).kind == ExprKind::ExprBlock {
@@ -41499,12 +41508,14 @@ impl Lowerer {
         // is_ref so IndexGet/Set use the ref_array path. Params already get this from
         // their type; let/var bindings previously did not — so `var p = &!GG; p[i]=v`
         // wrote through the GC-handle path and missed BSS (Defect B alias form).
-        let projected_ref = lo.destructured_referent(&s.expr)
+        var projected_ref = lo.destructured_referent(&s.expr)
         var bind_as_ref = projected_ref.len > 0 || lower_opt_type_is_ref_like(&s.ty)
         if !bind_as_ref {
             match s.expr {
                 Some(rhs_ref) => {
-                    if lower_match_result_is_ref(&(*rhs_ref)) {
+                    let match_node = lower_match_result_node(&(*rhs_ref))
+                    if match_node as i64 != 0 && (*match_node).checked_ref {
+                        projected_ref = (*match_node).checked_layout
                         bind_as_ref = true
                     } else if (*rhs_ref).kind == ExprKind::ExprUnary {
                         if (*rhs_ref).un_op == UnaryOp::OpRef || (*rhs_ref).un_op == UnaryOp::OpRefMut {
@@ -41533,9 +41544,6 @@ impl Lowerer {
             }
         }
         if bind_as_ref {
-            if projected_ref.len > 0 && lower_struct_layout_index_of(&(*lo.struct_layouts),projected_ref) >= 0 {
-                lo = lo.bind_local_struct_type(s.name,projected_ref,false)
-            }
             lo = lo.bind_local_ref(s.name)
             match s.expr {
                 Some(alias_rhs) => {
@@ -41578,7 +41586,7 @@ impl Lowerer {
             // or array pointee keeps whatever the metadata pass recorded.
             //   `let r: &f64 = ...` / `let r: &!f64 = ...`  -> the annotation
             //   `let r = &x` / `&!x` with x an f64 local     -> f64
-            var pointee_name = ir_empty_name()
+            var pointee_name = projected_ref
             match s.ty {
                 Some(ty_box) => {
                     if lower_type_expr_is_ref_like(&(*ty_box)) {
@@ -45630,12 +45638,14 @@ impl Lowerer {
                             } else if lo.field_is_integer_scalar_for_struct(struct_name, fname) {
                                 lo = lo.bind_local_scalar_kind((*sub).name, 1)
                             }
-                            if lo.field_array_elem_is_float_for_struct(struct_name, fname) {
+                            if (*list).head.checked_array_float || lo.field_array_elem_is_float_for_struct(struct_name, fname) {
                                 lo = lo.bind_local_array_elem_float((*sub).name)
                             }
                             let layout = (*list).head.checked_layout
                             let ftype = if layout.len > 0 { layout } else { lo.field_named_type_for_struct(struct_name, fname) }
-                            if ftype.len > 0 && (ir_name_is_box(ftype) || lower_struct_layout_index_of(&(*lo.struct_layouts), ftype) >= 0) {
+                            let scalar_ref = (*list).head.checked_ref && (lower_name_is_f64_scalar_type(ftype)
+                                || lower_name_is_wide_float_type(ftype) || lower_name_is_integer_type(ftype) || lower_name_is_bool_type(ftype))
+                            if ftype.len > 0 && (scalar_ref || ir_name_is_box(ftype) || lower_struct_layout_index_of(&(*lo.struct_layouts), ftype) >= 0) {
                                 lo = lo.bind_local_struct_type((*sub).name, ftype, false)
                             }
                         }
@@ -53375,7 +53385,7 @@ impl Lowerer {
                     // read through it exactly as through a `&S` local. Without
                     // this the field was read at the reference's own address
                     // (`same(&x).n` printed a stack address).
-                    lo1.expr_is_ref_returning_call(&(*base_expr_ref))
+                    lower_match_result_is_ref(&(*base_expr_ref)) || lo1.expr_is_ref_returning_call(&(*base_expr_ref))
                 }
             }
             _ => false,

@@ -774,4 +774,57 @@ fn main() -> i64 with IO {
 }
 SIO
 check 7
+cat >"$file" <<'SIO'
+struct Value { pad:i64, n:i64 }
+struct One { n:i64 }
+struct Two { n:i64 }
+struct Holder { value:&Value }
+fn test(p:Holder) -> i64 {
+    (match p { Holder { value:x } => x }).n
+}
+fn main() -> i64 with IO {
+    let a = Value { pad:13, n:42 }
+    let h = Holder { value:&a }
+    print_int(test(h)) print("\n") 0
+}
+SIO
+check 42
+cat >"$file" <<'SIO'
+struct S { values:[f64;2] }
+fn f(s:S) -> f64 {
+    let a = match s { S { values:x } => x }
+    a[0] * 2.0
+}
+fn main() -> i64 with IO {
+    print_int(f(S { values:[3.5,2.0] }) as i64) print("\n") 0
+}
+SIO
+check 7
+cat >"$file" <<'SIO'
+struct Inner { pad:i64, flag:&f64 }
+struct Outer { inner:&Inner }
+fn pick(p:Outer) -> i64 {
+    let Outer { inner:Inner { flag:x, .. } } = p
+    ((*x + 1.0) * 10.0) as i64
+}
+fn main() -> i64 with IO {
+    let a = 3.5
+    let i = Inner { pad:13, flag:&a }
+    print_int(pick(Outer { inner:&i })) print("\n") 0
+}
+SIO
+check 45
+cat >"$file" <<'SIO'
+struct Inner { pad:i64, flag:&f64 }
+struct Outer { inner:&Inner }
+fn pick(p:Outer) -> i64 {
+    match p { Outer { inner:Inner { flag:x, .. } } => ((*x + 1.0) * 10.0) as i64 }
+}
+fn main() -> i64 with IO {
+    let a = 3.5
+    let i = Inner { pad:13, flag:&a }
+    print_int(pick(Outer { inner:&i })) print("\n") 0
+}
+SIO
+check 45
 echo "LINEAR_PATTERN_OK accepted=$yes rejected=$no module_visibility=passed"
