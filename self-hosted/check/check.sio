@@ -32177,7 +32177,7 @@ fn checker_check_match_arm_inplace(c: *mut Checker, arm: MatchArm, scrut_ty: Typ
     checker_push_const_scope_inplace(c)
     if arm.pattern.kind == PatternKind::PatBinding && checker_pattern_names_global_const_inplace(c, arm.pattern.name) {
         // #2377: value pattern -- binds nothing; the arm compares against the constant.
-        if checker_is_linear_type_inplace(c,scrut_ty) {
+        if !checker_pattern_owner_ok((*c).structs,(*c).enums,(*c).fn_sigs,PatternKind::PatIntLit,scrut_ty) {
             checker_report_error_at_inplace(c,arm.span,478,0,0,0)
         }
     } else {
@@ -32450,12 +32450,14 @@ fn checker_bind_user_variant_struct_pattern_inplace(c: *mut Checker, pat: Patter
 fn checker_pattern_owner_ok(st: *mut StructTable, enums: *mut EnumTable, sigs: *mut FnSigTable, kind: PatternKind, ty: TypeEntry) -> bool with Mut, Panic, Div, Alloc, IO {
     if kind == PatternKind::PatBinding || kind == PatternKind::PatWildcard { return true }
     let subject = call_ref_inner_or_self(ty)
-    if subject.kind == TypeKind::TyEvidenceAttempt || subject.kind == TypeKind::TyEvidenceFailure { return false }
-    if kind == PatternKind::PatStruct { return true }
-    if subject.kind == TypeKind::TyNamed && struct_table_find(st,subject.name) >= 0 {
-        return checker_owned_mode(st,enums,sigs,subject,-1) == 0
-    }
-    true
+    // A scalar comparison cannot transfer any owned component. Check
+    // the referent as well, since a loan hides the owner's representation.
+    if checker_owned_mode(st,enums,sigs,subject,-1) == 0 { return true }
+    if subject.kind == TypeKind::TyTuple { return kind == PatternKind::PatTuple }
+    if subject.kind != TypeKind::TyNamed { return false }
+    if struct_table_find(st,subject.name) >= 0 { return kind == PatternKind::PatStruct }
+    if kind == PatternKind::PatStruct { return enum_table_find(enums,subject.name) >= 0 }
+    kind == PatternKind::PatEnum || kind == PatternKind::PatOr
 }
 
 fn checker_bind_pattern_inplace(c: *mut Checker, pat: Pattern, scrut_ty: TypeEntry) with Mut, Panic, Div, Alloc, IO {
@@ -32542,7 +32544,11 @@ fn checker_bind_pattern_inplace(c: *mut Checker, pat: Pattern, scrut_ty: TypeEnt
             match alt_cur {
                 Some(alts) => {
                     let alt = (*alts).head
-                    if !(alt.kind == PatternKind::PatBinding && checker_pattern_names_global_const_inplace(c, alt.name)) {
+                    if alt.kind == PatternKind::PatBinding && checker_pattern_names_global_const_inplace(c, alt.name) {
+                        if !checker_pattern_owner_ok((*c).structs,(*c).enums,(*c).fn_sigs,PatternKind::PatIntLit,scrut_ty) {
+                            checker_report_error_at_inplace(c,alt.span,478,0,0,0)
+                        }
+                    } else {
                         checker_bind_pattern_inplace(c, alt, scrut_ty)
                     }
                     alt_cur = (*alts).tail
@@ -52340,7 +52346,9 @@ impl Checker {
         c = c.push_const_scope()
         // #2377: a module-level let/const named by a bare arm is a value pattern.
         if arm.pattern.kind == PatternKind::PatBinding && checker_pattern_global(&c.env,arm.pattern.name) {
-            if c.is_linear_type(scrut_ty) { c = c.report_error_at(arm.span,478,0,0,0) }
+            if !checker_pattern_owner_ok(c.structs,c.enums,c.fn_sigs,PatternKind::PatIntLit,scrut_ty) {
+                c = c.report_error_at(arm.span,478,0,0,0)
+            }
         } else {
             c = c.bind_pattern(arm.pattern, scrut_ty)
         }
@@ -52482,7 +52490,27 @@ impl Checker {
                 checked.bind_struct_pat_fields(pat.pat_fields, scrut_ty)
             }
             PatternKind::PatTuple => self.bind_tuple_pattern_list(pat.sub_patterns, scrut_ty)
-            PatternKind::PatOr => self.bind_pattern_list(pat.sub_patterns, scrut_ty)
+            PatternKind::PatOr => {
+                var c = self
+                var cur = pat.sub_patterns
+                while true {
+                    match cur {
+                        Some(node) => {
+                            let alt = (*node).head
+                            if alt.kind == PatternKind::PatBinding && checker_pattern_global(&c.env,alt.name) {
+                                if !checker_pattern_owner_ok(c.structs,c.enums,c.fn_sigs,PatternKind::PatIntLit,scrut_ty) {
+                                    c = c.report_error_at(alt.span,478,0,0,0)
+                                }
+                            } else {
+                                c = c.bind_pattern(alt,scrut_ty)
+                            }
+                            cur = (*node).tail
+                        }
+                        None => break
+                    }
+                }
+                c
+            }
         }
     }
 

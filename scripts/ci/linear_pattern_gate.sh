@@ -578,4 +578,45 @@ reject E101
 if grep -q 'E478' "$tmp/log"; then cat "$tmp/log"; exit 1; fi
 sed 's/let Pair {/let Wrong {/' "$tmp/generic" >"$file"
 reject E478
+cat >"$file" <<'SIO'
+linear struct Resource { n:i64 }
+fn bad(r:(Resource,Resource)) -> i64 {
+    match r { true => 1, false => 2 }
+}
+fn main() -> i64 { 0 }
+SIO
+reject E478
+cat >"$file" <<'SIO'
+const A:i64 = 1
+fn rate(x:i64,y:i64) -> i64 { x/y }
+enum Tag { A, B }
+linear struct Resource { n:i64 }
+fn bad(r:&EvidenceAttempt<rate,S42>,d:Deferred<i64>) -> i64 with Epistemic {
+    let c = deferral_reason({
+        let i = match r { A => 42 }
+        d
+    })
+    0
+}
+fn main() -> i64 { 0 }
+SIO
+reject E478
+cat >"$file" <<'SIO'
+fn main() -> i64 with IO {
+    let flag = false
+    let v = match &flag { x => match x { true => 3, false => 7 } }
+    print_int(v) print("\n") 0
+}
+SIO
+check 7
+cat >"$file" <<'SIO'
+linear struct Resource { n:i64 }
+fn consume(r:Resource) -> i64 { r.n }
+fn main() -> i64 {
+    let r = Resource { n:42 }
+    let f = || -> i64 { consume(r) }
+    match f { true => 1, false => 2 }
+}
+SIO
+reject E478
 echo "LINEAR_PATTERN_OK accepted=$yes rejected=$no module_visibility=passed"
