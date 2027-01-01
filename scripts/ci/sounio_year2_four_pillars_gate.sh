@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
 # Master Gate (Year-2): Runs all four audacious pillars end-to-end:
 #   - sounio-lint.py regression check ([T; N] accepted, trailing `;` rejected) + lint on all 5 .sio files
-#   - Pillar I:   scripts/ci/pharos_loss_ledger_gate.sh
+#   - Pillar I:   scripts/ci/pharos_loss_ledger_gate.sh, only with --pharos-madaros PATH.
+#                 Since Pharos Live the Pillar I gate verifies ledgers that the
+#                 compiler itself emits, so it needs a Madaros built from this
+#                 tree; a prebuilt that predates --emit-loss-ledger ignores the
+#                 flag and writes none. Without the option Pillar I is not run
+#                 here and the final line says so. CI runs it on the
+#                 source-built compiler through scripts/ci/sounio_pharos_live_gate.sh.
 #   - Pillar II:  scripts/ci/root_ddc_and_boot_tmr_gate.sh (--fast default, --full optional)
 #   - Pillar III: scripts/ci/unknown_typed_by_cause_gate.sh
 #   - Pillar IV:  scripts/ci/silicon_syndrome_adr053_vertical_gate.sh
@@ -16,10 +22,12 @@ gate_name "sounio_year2_four_pillars_gate"
 
 DDC_MODE="--fast"
 P4_ARGS=()
+PHAROS_MADAROS=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --full) DDC_MODE="--full"; shift ;;
     --ci) P4_ARGS+=(--skip-lean-kernel-if-unavailable); shift ;;
+    --pharos-madaros) PHAROS_MADAROS="$2"; shift 2 ;;
     *) gate_fail "unknown argument: $1" ;;
   esac
 done
@@ -58,10 +66,16 @@ for f in \
     || { cat "${TMP}/lint_f.log" >&2; gate_fail "sounio-lint failed on ${f}"; }
 done
 
-bash scripts/ci/pharos_loss_ledger_gate.sh
+pillar_i="not-run-here"
+if [[ -n "${PHAROS_MADAROS}" ]]; then
+  bash scripts/ci/pharos_loss_ledger_gate.sh --madaros "${PHAROS_MADAROS}"
+  pillar_i="run"
+else
+  echo "PILLAR_I_NOT_RUN_HERE: pharos_loss_ledger_gate.sh needs a Madaros built from this tree (--pharos-madaros PATH); it runs under scripts/ci/sounio_pharos_live_gate.sh"
+fi
 bash scripts/ci/root_ddc_and_boot_tmr_gate.sh "${DDC_MODE}"
 bash scripts/ci/unknown_typed_by_cause_gate.sh
 bash scripts/ci/silicon_syndrome_adr053_vertical_gate.sh "${P4_ARGS[@]}"
 
-echo "SOUNIO_YEAR2_FOUR_PILLARS_GATE_OK"
+echo "SOUNIO_YEAR2_FOUR_PILLARS_GATE_OK pillar_i=${pillar_i}"
 gate_pass "sounio_year2_four_pillars_gate"
