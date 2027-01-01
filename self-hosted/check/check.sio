@@ -33014,7 +33014,7 @@ fn checker_pattern_scalar_kind(ty: TypeEntry) -> i64 {
 
 fn checker_binding_facts(ty: TypeEntry) -> CheckedBinding with Mut, Panic, Div, Alloc {
     var facts = CheckedBinding {
-        payload: None, error_payload: None,
+        implicit_view: false, payload: None, error_payload: None,
         layout: checker_pattern_layout(ty), borrowed: checker_borrowed_container(ty),
         scalar: checker_pattern_scalar_kind(ty), float_depth: 0,
         unsigned_word: ty.kind == TypeKind::TyU8 || ty.kind == TypeKind::TyU32 || ty.kind == TypeKind::TyU64,
@@ -33070,11 +33070,30 @@ fn checker_binding_facts(ty: TypeEntry) -> CheckedBinding with Mut, Panic, Div, 
     facts
 }
 
-fn checker_note_projection(opt: Option<Box<CheckedBinding>>, ty: TypeEntry) with Mut, Panic, Div, Alloc {
-    match opt {
+fn checker_note_projection(s: Stmt, ty: TypeEntry, env: &TypeEnv, structs: *mut StructTable) with Mut, Panic, Div, Alloc {
+    match s.projection {
         Some(binding) => {
             let node = binding as *mut CheckedBinding
             *node = checker_binding_facts(ty)
+            if !(*node).borrowed { return }
+            // Generated projections always select a field on a named temporary.
+            // A field declared as a reference already stores the reference.
+            match s.expr {
+                Some(field) => match (*field).left {
+                    Some(base) => {
+                        let container = type_env_lookup(env,(*base).name)
+                        if !checker_borrowed_container(container) { return }
+                        let owner = call_ref_inner_or_self(container)
+                        let idx = struct_table_find(structs,owner.name)
+                        if idx < 0 { return }
+                        let info = struct_table_get(structs,idx)
+                        let declared = field_info_list_find(info.fields,(*field).name)
+                        (*node).implicit_view = !checker_borrowed_container(declared)
+                    }
+                    None => {}
+                }
+                None => {}
+            }
         }
         None => {}
     }
@@ -33097,14 +33116,17 @@ fn checker_note_match_result(enums: *mut EnumTable, arms: Option<Box<MatchArmLis
 
 // A nested variant requires a tag check. Never read one as a record,
 // even if a record shares its constructor's terminal name.
-fn checker_note_pattern_field(node: *mut PatFieldList, ty: TypeEntry, st: *mut StructTable, enums: *mut EnumTable, sigs: *mut FnSigTable) -> bool with Mut, Panic, Div, Alloc {
+fn checker_note_pattern_field(node: *mut PatFieldList, container: TypeEntry, ty: TypeEntry, st: *mut StructTable, enums: *mut EnumTable, sigs: *mut FnSigTable) -> bool with Mut, Panic, Div, Alloc {
     let kind = (*node).head.pattern.kind
     if kind == PatternKind::PatIntLit && !is_integer_type(ty) { return false }
     if (kind == PatternKind::PatBoolTrue || kind == PatternKind::PatBoolFalse) && !is_bool_type(ty) { return false }
     // Owned duplicates have a separate transfer diagnostic.
     if checker_split_count((*node).head.name,-1,empty_name(),None,(*node).tail,empty_name()) > 0 &&
         checker_owned_mode(st,enums,sigs,ty,-1) == 0 { return false }
-    (*node).head.binding = Some(Box::new(checker_binding_facts(ty)))
+    let view = checker_payload_view(st,enums,sigs,container,ty)
+    var facts = checker_binding_facts(view)
+    facts.implicit_view = facts.borrowed && !checker_borrowed_container(ty)
+    (*node).head.binding = Some(Box::new(facts))
     if (*node).head.pattern.kind != PatternKind::PatStruct { return true }
     let inner = call_ref_inner_or_self(ty)
     inner.kind == TypeKind::TyNamed && enum_table_find(enums,inner.name) < 0
@@ -33128,7 +33150,7 @@ fn checker_bind_struct_pat_fields_inplace(c: *mut Checker, opt: Option<Box<PatFi
                             checker_report_no_field_inplace(c, sub.span, key, owner)
                         } else if (*c).enforce_visibility && !checker_field_visible_inplace(c, struct_idx, key) {
                             checker_report_error_at_inplace(c, sub.span, 259, 0, 0, 0)
-                        } else if !checker_note_pattern_field(list as *mut PatFieldList,field_ty,(*c).structs,(*c).enums,(*c).fn_sigs) {
+                        } else if !checker_note_pattern_field(list as *mut PatFieldList,scrut_ty,field_ty,(*c).structs,(*c).enums,(*c).fn_sigs) {
                             checker_report_error_at_inplace(c, sub.span, 478, 0, 0, 0)
                         }
                     } else {
@@ -33465,7 +33487,7 @@ fn checker_check_let_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with Mu
     (*c).last_literal_kind = 0  // reset before checking init expr
     let ann_ty = checker_lower_opt_type_inplace(c, s.ty)
     let init_ty = checker_check_binding_init_expr_inplace(c, s.expr, ann_ty)
-    checker_note_projection(s.projection,init_ty)
+    checker_note_projection(s,init_ty,&(*c).env,(*c).structs)
     if checker_name_is_destructure_temp(s.name) {
         match s.target {
             Some(marker) => {
@@ -33686,7 +33708,7 @@ fn checker_check_var_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with Mu
     (*c).last_literal_kind = 0
     let ann_ty = checker_lower_opt_type_inplace(c, s.ty)
     let init_ty = checker_check_binding_init_expr_inplace(c, s.expr, ann_ty)
-    checker_note_projection(s.projection,init_ty)
+    checker_note_projection(s,init_ty,&(*c).env,(*c).structs)
     var bind_ty = init_ty
     if ann_ty.kind != TypeKind::TyUnknown {
         let int_lit_narrow = (*c).last_literal_kind == 1
@@ -47887,7 +47909,7 @@ impl Checker {
         let init_pair = c.check_binding_init_expr(s.expr, ann_ty)
         c = init_pair.0
         let init_ty = init_pair.1
-        checker_note_projection(s.projection,init_ty)
+        checker_note_projection(s,init_ty,&c.env,c.structs)
         if checker_name_is_destructure_temp(s.name) {
             match s.target {
                 Some(marker) => {
@@ -47999,7 +48021,7 @@ impl Checker {
         let init_pair = c.check_binding_init_expr(s.expr, ann_ty)
         c = init_pair.0
         var init_ty = init_pair.1
-        checker_note_projection(s.projection,init_ty)
+        checker_note_projection(s,init_ty,&c.env,c.structs)
         if ann_ty.kind == TypeKind::TyRawPtr {
             match s.expr {
                 None => { init_ty = ann_ty }
@@ -53067,7 +53089,7 @@ impl Checker {
                             c = c.report_no_field(sub.span,key,owner)
                         } else if c.enforce_visibility && !checker_field_visible_from(c.structs,struct_idx,key,c.current_module_id,c.current_module,c.crate_root) {
                             c = c.report_error_at(sub.span,259,0,0,0)
-                        } else if !checker_note_pattern_field(list as *mut PatFieldList,field_ty,c.structs,c.enums,c.fn_sigs) {
+                        } else if !checker_note_pattern_field(list as *mut PatFieldList,scrut_ty,field_ty,c.structs,c.enums,c.fn_sigs) {
                             c = c.report_error_at(sub.span,478,0,0,0)
                         }
                     } else {

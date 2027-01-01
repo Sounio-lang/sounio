@@ -1145,4 +1145,29 @@ cmp "$tmp/control" "$tmp/panic"
 if [[ ${1:---native} == --native && $(uname -m) == x86_64 ]]; then
     grep -Fx 'sounio: integer overflow (u32 +)' "$tmp/panic"
 fi
+cat >"$file" <<'SIO'
+linear struct R { pad:i64, n:i64 }
+linear struct Outer { r:R }
+linear struct Wrap { o:Outer }
+fn pick(p:&Wrap) -> i64 {
+    match p { Wrap { o:Outer { r:x } } => (*x).n }
+}
+fn project(p:&Wrap) -> i64 {
+    let Wrap { o:Outer { r:x } } = p
+    (*x).n
+}
+fn auto_read(p:&Wrap) -> i64 {
+    let Wrap { o:Outer { r:x } } = p
+    x.n
+}
+fn take(p:Wrap) -> i64 {
+    match p { Wrap { o:Outer { r:x } } => x.n }
+}
+fn main() -> i64 with IO {
+    let w = Wrap { o:Outer { r:R { pad:13, n:42 } } }
+    print_int(pick(&w)) print(" ") print_int(project(&w)) print(" ")
+    print_int(auto_read(&w)) print(" ") print_int(take(w)) print("\n") 0
+}
+SIO
+check '42 42 42 42'
 echo "LINEAR_PATTERN_OK accepted=$yes rejected=$no module_visibility=passed"

@@ -41450,6 +41450,13 @@ impl Lowerer {
             }
             _ => {}
         }
+        let projection = lower_binding_ptr(s.projection)
+        if projection as i64 != 0 && (*projection).implicit_view {
+            let view = lo.fresh_reg()
+            lo = view.0
+            lo = lo.emit(ir_unaryop(view.1, UnaryOp::OpRef, bind_reg))
+            bind_reg = view.1
+        }
         lo = lo.bind_local(s.name, bind_reg, is_mut)
         if has_option_payload {
             lo = lo.bind_local_box_inner_layout(s.name, option_payload_layout)
@@ -45742,12 +45749,21 @@ impl Lowerer {
                                 return lo.refuse_struct_pattern("nested field type mismatch")
                             }
                             let saved_ref = LOWER_MATCH_SCRUT_IS_REF
-                            LOWER_MATCH_SCRUT_IS_REF = facts as i64 != 0 && (*facts).borrowed
+                            // Recursion reads the stored field directly. Only a leaf
+                            // binder needs a reference to an implicitly borrowed owner.
+                            LOWER_MATCH_SCRUT_IS_REF = facts as i64 != 0 && (*facts).borrowed && !(*facts).implicit_view
                             lo = lo.bind_struct_pattern_fields(dst, nested, &(*sub).pat_fields, l_skip)
                             LOWER_MATCH_SCRUT_IS_REF = saved_ref
                             if lo.had_error { return lo }
                         } else {
-                            lo = lo.bind_local((*sub).name, dst, (*sub).is_mut)
+                            var value = dst
+                            if facts as i64 != 0 && (*facts).implicit_view {
+                                let view = lo.fresh_reg()
+                                lo = view.0
+                                lo = lo.emit(ir_unaryop(view.1, UnaryOp::OpRef, dst))
+                                value = view.1
+                            }
+                            lo = lo.bind_local((*sub).name, value, (*sub).is_mut)
                             if facts as i64 != 0 {
                                 lo = lo.bind_checked_pattern((*sub).name,(*list).head.binding)
                             } else {
