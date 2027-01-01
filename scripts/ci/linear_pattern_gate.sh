@@ -1002,4 +1002,30 @@ fn main() -> i64 with IO {
 }
 SIO
 check 42
+cat >"$file" <<'SIO'
+struct Inner { n:u64 }
+struct Outer { inner:Inner }
+fn main() -> i64 with IO {
+    let p = Outer { inner:Inner { n:0x8000000000000000 as u64 } }
+    let Outer { inner:Inner { n:x } } = p
+    print_int((x >> 40) as i64) print(" ")
+    let v = match p { Outer { inner:Inner { n:y } } => y }
+    print_int((v >> 40) as i64) print(" ")
+    let z = match p { Outer { inner:Inner { n:y } } => y >> 40 }
+    print_int(z as i64) print("\n") 0
+}
+SIO
+check '8388608 8388608 8388608'
+cat >"$file" <<'SIO'
+struct Inner { values:[[f64;2];2] }
+struct Outer { inner:Inner }
+fn main() -> i64 with IO {
+    let p = Outer { inner:Inner { values:[[3.5,2.0],[1.0,1.0]] } }
+    let v = match p { Outer { inner:Inner { values:x } } => (x[0][0] * 2.0) as i64 }
+    print_int(v) print(" ")
+    let y = match p { Outer { inner:Inner { values:x } } => x }
+    print_int((y[0][0] * 2.0) as i64) print("\n") 0
+}
+SIO
+check '7 7'
 echo "LINEAR_PATTERN_OK accepted=$yes rejected=$no module_visibility=passed"

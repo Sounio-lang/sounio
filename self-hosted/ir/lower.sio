@@ -16089,10 +16089,17 @@ fn lower_expr_mentions_root_name(e: &Expr, name: Name) -> bool with Mut, Panic, 
     true
 }
 
-fn lower_match_result_node(e: &Expr) -> *mut MatchArmList with Mut, Panic, Div, Alloc {
+fn lower_binding_ptr(opt: Option<Box<CheckedBinding>>) -> *mut CheckedBinding with Mut, Panic, Div, Alloc {
+    match opt {
+        Some(facts) => facts as *mut CheckedBinding
+        None => 0 as *mut CheckedBinding
+    }
+}
+
+fn lower_match_result_node(e: &Expr) -> *mut CheckedBinding with Mut, Panic, Div, Alloc {
     if e.kind == ExprKind::ExprMatch {
         match e.arms {
-            Some(list) => return list as *mut MatchArmList
+            Some(list) => return lower_binding_ptr((*list).result_binding)
             None => {}
         }
     } else if e.kind == ExprKind::ExprBlock {
@@ -16105,10 +16112,10 @@ fn lower_match_result_node(e: &Expr) -> *mut MatchArmList with Mut, Panic, Div, 
                             match (*node).tail {
                                 Some(next) => cur = Some(next)
                                 None => {
-                                    if (*node).head.kind != StmtKind::StmtExpr { return 0 as *mut MatchArmList }
+                                    if (*node).head.kind != StmtKind::StmtExpr { return 0 as *mut CheckedBinding }
                                     match (*node).head.expr {
                                         Some(tail) => return lower_match_result_node(&(*tail))
-                                        None => return 0 as *mut MatchArmList
+                                        None => return 0 as *mut CheckedBinding
                                     }
                                 }
                             }
@@ -16120,12 +16127,12 @@ fn lower_match_result_node(e: &Expr) -> *mut MatchArmList with Mut, Panic, Div, 
             None => {}
         }
     }
-    0 as *mut MatchArmList
+    0 as *mut CheckedBinding
 }
 
 fn lower_match_result_is_ref(e: &Expr) -> bool with Mut, Panic, Div, Alloc {
     let node = lower_match_result_node(e)
-    node as i64 != 0 && (*node).checked_ref
+    node as i64 != 0 && (*node).borrowed
 }
 
 fn lower_type_expr_is_ref_like(ty: &TypeExpr) -> bool {
@@ -24585,7 +24592,7 @@ impl Lowerer {
     fn expr_result_tuple_int_mask_ref(self, e: &Expr) -> i64 with Mut, Panic, Div, Alloc {
         if e.kind == ExprKind::ExprMatch || e.kind == ExprKind::ExprBlock {
             let node = lower_match_result_node(e)
-            if node as i64 != 0 && (*node).result_known { return (*node).checked_tuple_ints }
+            if node as i64 != 0 { return (*node).tuple_ints }
         }
         if (*e).kind == ExprKind::ExprIdent {
             return self.lookup_local_tuple_int_mask((*e).name)
@@ -35929,13 +35936,10 @@ impl Lowerer {
 
     fn expr_receiver_struct_type_ref(self, expr: &Expr) -> Name with Mut, Panic, Div, Alloc {
         if expr.kind == ExprKind::ExprMatch {
-            match expr.arms {
-                Some(list) => {
-                    let layout = (*list).checked_layout
-                    if layout.len > 0 && lower_struct_layout_index_of(&(*self.struct_layouts),layout) >= 0 { return layout }
-                    if (*list).result_known && layout.len == 0 { return ir_empty_name() }
-                }
-                None => {}
+            let facts = lower_match_result_node(expr)
+            if facts as i64 != 0 {
+                let layout = (*facts).layout
+                if layout.len == 0 || lower_struct_layout_index_of(&(*self.struct_layouts),layout) >= 0 { return layout }
             }
         }
         if expr.kind == ExprKind::ExprFieldAccess && expr.op_name.len > 0 { return expr.op_name }
@@ -36393,11 +36397,9 @@ impl Lowerer {
     }
 
     fn expr_result_is_wide_float_ref(self, e: &Expr) -> bool with Mut, Panic, Div, Alloc {
-        if e.kind == ExprKind::ExprMatch {
-            match e.arms {
-                Some(list) => { if (*list).result_known { return (*list).checked_scalar == 5 } }
-                None => {}
-            }
+        if e.kind == ExprKind::ExprMatch || e.kind == ExprKind::ExprBlock {
+            let facts = lower_match_result_node(e)
+            if facts as i64 != 0 { return (*facts).scalar == 5 }
         }
         if (*e).kind == ExprKind::ExprIdent {
             return self.lookup_local_scalar_kind((*e).name) == 5
@@ -36567,11 +36569,9 @@ impl Lowerer {
     }
 
     fn expr_result_is_string_ref(self, e: &Expr) -> bool with Mut, Panic, Div, Alloc {
-        if e.kind == ExprKind::ExprMatch {
-            match e.arms {
-                Some(list) => { if (*list).result_known { return (*list).checked_scalar == 3 } }
-                None => {}
-            }
+        if e.kind == ExprKind::ExprMatch || e.kind == ExprKind::ExprBlock {
+            let facts = lower_match_result_node(e)
+            if facts as i64 != 0 { return (*facts).scalar == 3 }
         }
         if (*e).kind == ExprKind::ExprStringLit {
             return true
@@ -36797,6 +36797,10 @@ impl Lowerer {
     }
 
     fn expr_is_unsigned_int_ref(self, e: &Expr) -> bool with Mut, Panic, Div, Alloc {
+        if e.kind == ExprKind::ExprMatch || e.kind == ExprKind::ExprBlock {
+            let facts = lower_match_result_node(e)
+            if facts as i64 != 0 { return (*facts).unsigned_word }
+        }
         if (*e).kind == ExprKind::ExprIntLit {
             if (*e).name.len > 0 && (*e).name.buf[0] == (117 as i8) {
                 return true
@@ -37122,6 +37126,10 @@ impl Lowerer {
     }
 
     fn expr_result_is_float_ref(self, e: &Expr) -> bool with Mut, Panic, Div, Alloc {
+        if e.kind == ExprKind::ExprMatch || e.kind == ExprKind::ExprBlock {
+            let facts = lower_match_result_node(e)
+            if facts as i64 != 0 { return (*facts).scalar == 2 }
+        }
         if (*e).kind == ExprKind::ExprIntLit {
             return false
         }
@@ -37366,7 +37374,6 @@ impl Lowerer {
             while true {
                 match *current {
                     Some(list) => {
-                        if (*list).result_known { return (*list).checked_scalar == 2 }
                         if self.expr_result_is_float_ref(&(*list).head.body) {
                             return true
                         }
@@ -38067,7 +38074,7 @@ impl Lowerer {
     fn expr_result_scalar_kind_ref(self, e: &Expr) -> i64 with Mut, Panic, Div, Alloc {
         if e.kind == ExprKind::ExprMatch || e.kind == ExprKind::ExprBlock {
             let node = lower_match_result_node(e)
-            if node as i64 != 0 && (*node).result_known { return (*node).checked_scalar }
+            if node as i64 != 0 { return (*node).scalar }
         }
         if (*e).kind == ExprKind::ExprIntLit {
             return 1
@@ -40225,6 +40232,10 @@ impl Lowerer {
     }
 
     fn expr_result_is_f64_array_ref(self, e: &Expr) -> bool with Mut, Panic, Div, Alloc {
+        if e.kind == ExprKind::ExprMatch || e.kind == ExprKind::ExprBlock {
+            let facts = lower_match_result_node(e)
+            if facts as i64 != 0 { return (*facts).float_depth == 1 }
+        }
         if (*e).kind == ExprKind::ExprIndex {
             return self.expr_float_array_depth_ref(e) == 1
         }
@@ -40330,10 +40341,6 @@ impl Lowerer {
             return self.expr_result_is_f64_array_ref(cur_if)
         }
         if (*e).kind == ExprKind::ExprMatch {
-            match e.arms {
-                Some(arms) => { if (*arms).result_known { return (*arms).checked_array_float } }
-                None => {}
-            }
             return self.match_arms_is_f64_array_ref(&(*e).arms)
         }
         if (*e).kind == ExprKind::ExprBlock {
@@ -40442,7 +40449,7 @@ impl Lowerer {
     fn expr_result_tuple_float_mask_ref(self, e: &Expr) -> i64 with Mut, Panic, Div, Alloc {
         if e.kind == ExprKind::ExprMatch || e.kind == ExprKind::ExprBlock {
             let node = lower_match_result_node(e)
-            if node as i64 != 0 && (*node).result_known { return (*node).checked_tuple_floats }
+            if node as i64 != 0 { return (*node).tuple_floats }
         }
         if (*e).kind == ExprKind::ExprTupleLit {
             return self.expr_list_tuple_float_mask_ref(&(*e).args, 0)
@@ -40617,7 +40624,7 @@ impl Lowerer {
     fn expr_result_tuple_arr_mask_ref(self, e: &Expr) -> i64 with Mut, Panic, Div, Alloc {
         if e.kind == ExprKind::ExprMatch || e.kind == ExprKind::ExprBlock {
             let node = lower_match_result_node(e)
-            if node as i64 != 0 && (*node).result_known { return (*node).checked_tuple_arrays }
+            if node as i64 != 0 { return (*node).tuple_arrays }
         }
         if (*e).kind == ExprKind::ExprTupleLit {
             return self.expr_list_tuple_f64_array_mask_ref(&(*e).args, 0)
@@ -41489,6 +41496,8 @@ impl Lowerer {
                 if (*facts).borrowed { lo = lo.bind_local_ref(name) }
                 if (*facts).layout.len > 0 { lo = lo.bind_local_struct_type(name,(*facts).layout,false) }
                 if (*facts).scalar > 0 { lo = lo.bind_local_scalar_kind(name,(*facts).scalar) }
+                if (*facts).unsigned_word { lo = lo.bind_local_is_unsigned_int(name) }
+                if (*facts).narrow32 { lo = lo.bind_local_narrow32(name) }
                 if (*facts).float_depth > 0 { lo = lo.bind_local_float_array_depth(name,(*facts).float_depth) }
                 if (*facts).tuple_arrays != 0 { lo = lo.bind_local_tuple_arr_mask(name,(*facts).tuple_arrays) }
                 if (*facts).tuple_floats != 0 { lo = lo.bind_local_tuple_float_mask(name,(*facts).tuple_floats) }
@@ -41547,8 +41556,8 @@ impl Lowerer {
             match s.expr {
                 Some(rhs_ref) => {
                     let match_node = lower_match_result_node(&(*rhs_ref))
-                    if match_node as i64 != 0 && (*match_node).checked_ref {
-                        projected_ref = (*match_node).checked_layout
+                    if match_node as i64 != 0 && (*match_node).borrowed {
+                        projected_ref = (*match_node).layout
                         bind_as_ref = true
                     } else if (*rhs_ref).kind == ExprKind::ExprUnary {
                         if (*rhs_ref).un_op == UnaryOp::OpRef || (*rhs_ref).un_op == UnaryOp::OpRefMut {
@@ -42257,6 +42266,10 @@ impl Lowerer {
     }
 
     fn expr_float_array_depth_ref(self, e: &Expr) -> i64 with Mut, Panic, Div, Alloc {
+        if e.kind == ExprKind::ExprMatch || e.kind == ExprKind::ExprBlock {
+            let facts = lower_match_result_node(e)
+            if facts as i64 != 0 { return (*facts).float_depth }
+        }
         if (*e).kind == ExprKind::ExprIdent {
             var i = (*self.locals).count - 1
             while i >= 0 {
@@ -42469,8 +42482,9 @@ impl Lowerer {
             match s.expr {
                 Some(expr_box_sk) => {
                     let checked_match = lower_match_result_node(&(*expr_box_sk))
-                    if checked_match as i64 != 0 && (*checked_match).result_known {
-                        lo = lo.bind_local_scalar_kind(s.name,(*checked_match).checked_scalar)
+                    if checked_match as i64 != 0 {
+                        lo = lo.bind_local_scalar_kind(s.name,(*checked_match).scalar)
+                        if (*checked_match).narrow32 { lo = lo.bind_local_narrow32(s.name) }
                     } else if (*expr_box_sk).kind == ExprKind::ExprIdent && lo.lookup_local_scalar_kind((*expr_box_sk).name) != 0 {
                         // println scalar-kind fix (2026-08-17): `let b = a` copies a
                         // scalar. The recorded scalar-kind of `a` is authoritative
@@ -45647,7 +45661,8 @@ impl Lowerer {
                         }
                         let fidx = lo.field_idx_from_name(struct_name, fname)
                         if LOWER_STRICT_FIELD_ON != 0 && LOWER_FIELD_GUESS_WHY != 0 { lower_strict_field_note(lo.current_fn_name_for_trace(), fname, LOWER_FIELD_GUESS_WHY) }
-                        let checked_kind = (*list).head.checked_scalar
+                        let facts = lower_binding_ptr((*list).head.binding)
+                        let checked_kind = if facts as i64 == 0 { -1 } else { (*facts).scalar }
                         let is_float = checked_kind == 2 || (checked_kind < 0 && lo.field_is_float_for_struct(struct_name, fname))
                         let pair_d = lo.fresh_reg()
                         lo = pair_d.0
@@ -45669,29 +45684,26 @@ impl Lowerer {
                                 return lo.refuse_struct_pattern("nested field type mismatch")
                             }
                             let saved_ref = LOWER_MATCH_SCRUT_IS_REF
-                            LOWER_MATCH_SCRUT_IS_REF = (*list).head.checked_ref
+                            LOWER_MATCH_SCRUT_IS_REF = facts as i64 != 0 && (*facts).borrowed
                             lo = lo.bind_struct_pattern_fields(dst, nested, &(*sub).pat_fields, l_skip)
                             LOWER_MATCH_SCRUT_IS_REF = saved_ref
                             if lo.had_error { return lo }
                         } else {
                             lo = lo.bind_local((*sub).name, dst, (*sub).is_mut)
-                            if (*list).head.checked_ref { lo = lo.bind_local_ref((*sub).name) }
-                            if checked_kind > 0 {
-                                lo = lo.bind_local_scalar_kind((*sub).name,checked_kind)
-                            } else if is_float {
-                                lo = lo.bind_local_scalar_kind((*sub).name, 2)
-                            } else if checked_kind < 0 && lo.field_is_integer_scalar_for_struct(struct_name, fname) {
-                                lo = lo.bind_local_scalar_kind((*sub).name, 1)
-                            }
-                            if (*list).head.checked_array_float || (checked_kind < 0 && lo.field_array_elem_is_float_for_struct(struct_name, fname)) {
-                                lo = lo.bind_local_array_elem_float((*sub).name)
-                            }
-                            let layout = (*list).head.checked_layout
-                            let ftype = if layout.len > 0 { layout } else { lo.field_named_type_for_struct(struct_name, fname) }
-                            let scalar_ref = (*list).head.checked_ref && (lower_name_is_f64_scalar_type(ftype)
-                                || lower_name_is_wide_float_type(ftype) || lower_name_is_integer_type(ftype) || lower_name_is_bool_type(ftype))
-                            if ftype.len > 0 && (scalar_ref || ir_name_is_box(ftype) || lower_struct_layout_index_of(&(*lo.struct_layouts), ftype) >= 0) {
-                                lo = lo.bind_local_struct_type((*sub).name, ftype, false)
+                            if facts as i64 != 0 {
+                                lo = lo.bind_checked_pattern((*sub).name,(*list).head.binding)
+                            } else {
+                                if is_float { lo = lo.bind_local_scalar_kind((*sub).name,2) }
+                                else if lo.field_is_integer_scalar_for_struct(struct_name,fname) {
+                                    lo = lo.bind_local_scalar_kind((*sub).name,1)
+                                }
+                                if lo.field_array_elem_is_float_for_struct(struct_name,fname) {
+                                    lo = lo.bind_local_array_elem_float((*sub).name)
+                                }
+                                let ftype = lo.field_named_type_for_struct(struct_name,fname)
+                                if ftype.len > 0 && (ir_name_is_box(ftype) || lower_struct_layout_index_of(&(*lo.struct_layouts),ftype) >= 0) {
+                                    lo = lo.bind_local_struct_type((*sub).name,ftype,false)
+                                }
                             }
                         }
                     } else {
@@ -55706,7 +55718,10 @@ impl Lowerer {
             None => false
         }
         let checked_ref = match e.arms {
-            Some(list) => (*list).checked_subject_ref
+            Some(list) => {
+                let facts = lower_binding_ptr((*list).subject_binding)
+                facts as i64 != 0 && (*facts).borrowed
+            }
             None => false
         }
         let scrut_is_ref = match *subject {
