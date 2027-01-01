@@ -913,4 +913,39 @@ fn main() -> i64 with IO {
 }
 SIO
 check 43
+cat >"$file" <<'SIO'
+struct P { values:&[i64;2] }
+fn pick(p:P) -> i64 {
+    let P { values:x } = p
+    x[0]
+}
+fn main() -> i64 with IO {
+    let a:[i64;2] = [42,17]
+    print_int(pick(P { values:&a })) print("\n") 0
+}
+SIO
+check 42
+cat >"$file" <<'SIO'
+struct P { values:&[i64;2] }
+fn pick(p:P) -> i64 {
+    match p { P { values:x } => x[0] }
+}
+fn main() -> i64 with IO {
+    let a:[i64;2] = [42,17]
+    print_int(pick(P { values:&a })) print("\n") 0
+}
+SIO
+check 42
+cat >"$file" <<'SIO'
+struct P { values:&[f64;2] }
+fn pick(p:P) -> i64 {
+    let P { values:x } = p
+    (x[0] * 2.0) as i64
+}
+fn main() -> i64 with IO {
+    let a:[f64;2] = [3.5,2.0]
+    print_int(pick(P { values:&a })) print("\n") 0
+}
+SIO
+check 7
 echo "LINEAR_PATTERN_OK accepted=$yes rejected=$no module_visibility=passed"
