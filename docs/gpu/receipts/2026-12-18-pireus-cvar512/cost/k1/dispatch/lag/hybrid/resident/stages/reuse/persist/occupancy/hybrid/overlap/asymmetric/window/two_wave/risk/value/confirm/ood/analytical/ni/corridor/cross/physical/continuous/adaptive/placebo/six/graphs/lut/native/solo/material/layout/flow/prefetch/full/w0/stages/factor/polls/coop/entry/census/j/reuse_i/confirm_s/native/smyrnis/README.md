@@ -78,3 +78,35 @@ All checks include 17 state words and the full issued prediction trace.
 The separate rollback comparison against Fixed16 excludes the speculative
 prediction itself. Recompute throughput by running timing.py in this
 directory. Regenerating accuracy requires the local dataset and manifests.
+
+## Final device comparisons
+
+All 30 successful panels passed the five audit stages. Decompressed
+groups and CPU oracle logs were byte-identical between architectures
+for every corresponding panel. H16K1 and Fixed16 scores were computed
+from the native bank and matched the reference score digests on both
+transfer workloads. There were no observed CPU/PTX differences in the
+checked states, result rows or predictions. The L4 launch rejected an
+unaligned preliminary fixture as documented above.
+
+|Condition|L4 I / S M decisions/s|GB10 I / S M decisions/s|GB10 vs L4, I [paired 95% CI]|
+|---|---:|---:|---:|
+|Frozen|87.602 / 87.637|99.373 / 99.354|+13.44% [13.05, 13.93]|
+|New synthetic|123.206 / 123.186|116.347 / 116.355|−5.57% [−5.89, −5.28]|
+|Insula replay|151.891 / 151.902|134.622 / 134.577|−11.37% [−11.62, −11.14]|
+
+Every S vs I throughput interval spans zero. The change in device order
+is descriptive. The GB10 control used Spark 3c59 (64527), while the
+two transfer conditions ran on Spark 8e54 in [job 64770](transfer.psv).
+Queued copies 64559 and 64623 were cancelled before allocation. The
+transfer job took 02:05:56 and the paused inference service returned
+HTTP 200 after restoration. Different boards, service loads and run
+times are not resampled by the paired schedule bootstrap. It measures
+variation across the tested schedules, not a population of devices.
+
+The architecture build manifests describe the final aligned version.
+The new synthetic run used the earlier epoch-2 allowance in the transfer
+bank and score programs. Its records all use epoch 288. The alignment
+change applies only to the insula records. The frozen control packages
+are unchanged. Device-specific runtime manifests identify executed
+binaries. Run timing.py followed by `sha256sum -c replay.sha` here.
