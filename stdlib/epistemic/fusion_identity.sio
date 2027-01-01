@@ -593,6 +593,24 @@ fn reconstruct_readings(out: Fused, base: CorrelatedValue) -> Fused with Mut, Di
     result.cv = cv
     result
 }
+// The merge rounds each product before adding. That matters only if a shared
+// source cancels far below its two contributions and the result has no
+// larger uncertainty to cover the loss. The ratio bounds the relative error
+// of the merged amplitude near 1e-12.
+fn merge_cancels(x: CorrelatedValue, y: CorrelatedValue, a: f64, b: f64, merged: CorrelatedValue) -> bool with Mut, Div, Panic {
+    let total = correlated_uncertainty(merged)
+    var i = 0
+    while i < x.source_count {
+        let id = get_source_id(x,i)
+        if source_present(y,id) {
+            let size = fusion_abs(a*source_amplitude(x,id)) + fusion_abs(b*source_amplitude(y,id))
+            if size > 4096.0*total { return true }
+        }
+        i = i + 1
+    }
+    false
+}
+
 fn fused_pair(x: Fused, y: Fused, a: f64, b: f64, low: f64, swapped: bool) -> Fused with Mut, Div, Panic {
     var out = fusion_empty()
     if swapped {
@@ -634,7 +652,8 @@ fn fused_pair(x: Fused, y: Fused, a: f64, b: f64, low: f64, swapped: bool) -> Fu
     // Repeating a reading rounds the aggregate weights again. Reconstruct
     // those weights, and also protect a purely shared sequential contrast
     // where rounding each product first can erase the entire uncertainty.
-    if repeated || x.has_contrast || y.has_contrast || correlated_residual_variance(cv) == 0.0 {
+    let rebuild = repeated || merge_cancels(x.cv,y.cv,a,b,cv)
+    if rebuild || x.has_contrast || y.has_contrast || correlated_residual_variance(cv) == 0.0 {
         let conf = correlated_confidence(cv)
         var base = correlated_independent(mean,0.0,conf)
         // The preliminary merge rounds each product first and can drop a
@@ -664,7 +683,7 @@ fn fused_pair(x: Fused, y: Fused, a: f64, b: f64, low: f64, swapped: bool) -> Fu
             j = j + 1
         }
         if base.source_count == 0 {
-            let fitted = set_fused_value(out,cv,repeated)
+            let fitted = set_fused_value(out,cv,rebuild)
             if fitted.status == 0 {
                 out.contrast = fitted.cv
                 out.has_contrast = true
@@ -1515,7 +1534,12 @@ fn seq_solve(x: Fused, y: Fused, allow: bool) -> Fused with Mut, Div, Panic {
         let id = fusion_observation_id(x, slot)
         return refusal(x, 2, id, id)
     }
-    let linearized = allow && shared_path(x, y, 2) >= 0
+    var linearized = allow && shared_path(x, y, 2) >= 0
+    if allow && !linearized {
+        // Consent also covers the literal pair over a partial overlap (ADR-034, section 9).
+        let common = partial_common(x, y)
+        linearized = common.count > 0 && common.count < x.count && common.count < y.count
+    }
     let fx = fitting_operand(x)
     let fy = fitting_operand(y)
     let ux = correlated_uncertainty(fx.cv)
