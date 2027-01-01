@@ -16134,8 +16134,33 @@ fn lower_binding_ptr(opt: Option<Box<CheckedBinding>>) -> *mut CheckedBinding wi
 // Does this exact .value base feed the current truncation? Copies of
 // Expr share their boxed children. Follow result positions only, never
 // subjects, guards, earlier statements or calls (including with_method).
-fn d22_uses_base(e: &Expr, base: *mut Expr) -> bool with Mut, Panic, Div, Alloc {
+fn d22_uses_base(e: &Expr, base: *mut Expr, scope: Option<Box<StmtList>>, stop: *mut StmtList) -> bool with Mut, Panic, Div, Alloc {
     let k = (*e).kind
+    if k == ExprKind::ExprIdent {
+        // Follow only contributing local definitions, respecting shadowing.
+        // The statement prefix strictly shrinks on each alias edge.
+        var cur = scope
+        var found = 0 as *mut StmtList
+        while true {
+            match cur {
+                Some(st) => {
+                    let ptr = st as *mut StmtList
+                    if ptr == stop { break }
+                    let kind = (*st).head.kind
+                    if (kind == StmtKind::StmtLet || kind == StmtKind::StmtVar) && ir_name_eq((*st).head.name,(*e).name) {
+                        found = ptr
+                    }
+                    cur = (*st).tail
+                }
+                None => break
+            }
+        }
+        if found as i64 == 0 { return false }
+        match (*found).head.expr {
+            Some(rhs) => return d22_uses_base(&(*rhs),base,scope,found)
+            None => return false
+        }
+    }
     if k == ExprKind::ExprFieldAccess && ir_name_eq_lit((*e).name,"value") {
         match (*e).left {
             Some(b) => return (b as *mut Expr) == base
@@ -16144,11 +16169,11 @@ fn d22_uses_base(e: &Expr, base: *mut Expr) -> bool with Mut, Panic, Div, Alloc 
     }
     if k == ExprKind::ExprBinary || k == ExprKind::ExprUnary || k == ExprKind::ExprCast {
         match (*e).left {
-            Some(x) => { if d22_uses_base(&(*x),base) { return true } }
+            Some(x) => { if d22_uses_base(&(*x),base,scope,stop) { return true } }
             None => {}
         }
         match (*e).right {
-            Some(x) => return d22_uses_base(&(*x),base)
+            Some(x) => return d22_uses_base(&(*x),base,scope,stop)
             None => {}
         }
     }
@@ -16157,7 +16182,7 @@ fn d22_uses_base(e: &Expr, base: *mut Expr) -> bool with Mut, Panic, Div, Alloc 
         while true {
             match arms {
                 Some(a) => {
-                    if d22_uses_base(&(*a).head.body,base) { return true }
+                    if d22_uses_base(&(*a).head.body,base,None,0 as *mut StmtList) { return true }
                     arms = (*a).tail
                 }
                 None => break
@@ -16166,7 +16191,7 @@ fn d22_uses_base(e: &Expr, base: *mut Expr) -> bool with Mut, Panic, Div, Alloc 
     }
     if k == ExprKind::ExprBlock || k == ExprKind::ExprIf {
         match (*e).else_expr {
-            Some(other) => { if d22_uses_base(&(*other),base) { return true } }
+            Some(other) => { if d22_uses_base(&(*other),base,scope,stop) { return true } }
             None => {}
         }
         match (*e).block {
@@ -16179,7 +16204,7 @@ fn d22_uses_base(e: &Expr, base: *mut Expr) -> bool with Mut, Panic, Div, Alloc 
                             None => {
                                 if (*st).head.kind != StmtKind::StmtExpr { return false }
                                 match (*st).head.expr {
-                                    Some(tail) => return d22_uses_base(&(*tail),base)
+                                    Some(tail) => return d22_uses_base(&(*tail),base,(*block).stmts,st as *mut StmtList)
                                     None => return false
                                 }
                             }
@@ -41522,13 +41547,8 @@ impl Lowerer {
             }
             _ => {}
         }
-        let projection = lower_binding_ptr(s.projection)
-        if projection as i64 != 0 && (*projection).implicit_view {
-            let view = lo.fresh_reg()
-            lo = view.0
-            lo = lo.emit(ir_unaryop(view.1, UnaryOp::OpRef, bind_reg))
-            bind_reg = view.1
-        }
+        // An implicit record loan carries the owner's aggregate handle.
+        // Taking the address of this temporary would escape a stack slot.
         lo = lo.bind_local(s.name, bind_reg, is_mut)
         if has_option_payload {
             lo = lo.bind_local_box_inner_layout(s.name, option_payload_layout)
@@ -45333,7 +45353,7 @@ impl Lowerer {
     // Lower match arms as a linear if/else chain
     // `opk` is the scrutinee's Option payload kind (opt_expr_option_payload_kind_ref),
     // 0 when unknown or when the scrutinee is not an Option.
-    fn lower_match_arms_ref(self, scrut: i64, whole: i64, res: i64, l_end: i64, arms: &Option<Box<MatchArmList>>, payload_layout: i64, opk: i64) -> Lowerer with Mut, Panic, Div, Alloc, IO {
+    fn lower_match_arms_ref(self, reload: bool, whole: i64, res: i64, l_end: i64, arms: &Option<Box<MatchArmList>>, payload_layout: i64, opk: i64) -> Lowerer with Mut, Panic, Div, Alloc, IO {
         var lo = self
         let subject = match *arms {
             Some(first) => (*first).subject_binding
@@ -45343,7 +45363,16 @@ impl Lowerer {
         while true {
             match *current {
                 Some(list) => {
-                    lo = lo.lower_match_arm_ref(scrut, whole, res, l_end, &(*list).head, payload_layout, opk, subject)
+                    // A failed guard may mutate the borrowed cell. Reuse the
+                    // original address, never the previous arm's loaded word.
+                    var tested = whole
+                    if reload {
+                        let loaded = lo.fresh_reg()
+                        lo = loaded.0
+                        lo = lo.emit(ir_unaryop(loaded.1, UnaryOp::OpDeref, whole))
+                        tested = loaded.1
+                    }
+                    lo = lo.lower_match_arm_ref(tested, whole, res, l_end, &(*list).head, payload_layout, opk, subject)
                     current = &(*list).tail
                 }
                 _ => break
@@ -45353,7 +45382,7 @@ impl Lowerer {
     }
 
     fn lower_match_arms(self, scrut: i64, res: i64, l_end: i64, arms: Option<Box<MatchArmList>>) -> Lowerer with Mut, Panic, Div, Alloc, IO {
-        self.lower_match_arms_ref(scrut, scrut, res, l_end, &arms, 0 - 1, 0)
+        self.lower_match_arms_ref(false, scrut, res, l_end, &arms, 0 - 1, 0)
     }
 
     // Lower a single match arm: test pattern, conditionally execute body
@@ -45834,14 +45863,9 @@ impl Lowerer {
                             LOWER_MATCH_SCRUT_IS_REF = saved_ref
                             if lo.had_error { return lo }
                         } else {
-                            var value = dst
-                            if facts as i64 != 0 && (*facts).implicit_view {
-                                let view = lo.fresh_reg()
-                                lo = view.0
-                                lo = lo.emit(ir_unaryop(view.1, UnaryOp::OpRef, dst))
-                                value = view.1
-                            }
-                            lo = lo.bind_local((*sub).name, value, (*sub).is_mut)
+                            // The reference-field ABI accepts the owner's handle
+                            // directly, including across calls and returns.
+                            lo = lo.bind_local((*sub).name, dst, (*sub).is_mut)
                             if facts as i64 != 0 {
                                 lo = lo.bind_checked_pattern((*sub).name,(*list).head.binding)
                             } else {
@@ -53394,7 +53418,25 @@ impl Lowerer {
             Some(base_expr_raw) => self.expr_is_raw_mut_deref_ref(&(*base_expr_raw)),
             None => false,
         }
-        let pair_b = if raw_mut_deref {
+        // (*loan).field and loan.field use the same reference-field
+        // instruction. It accepts both an explicit address of a caller
+        // slot and an implicit aggregate handle, unlike a raw load.
+        let record_loan = match e.left {
+            Some(deref) => {
+                if !raw_mut_deref && (*deref).kind == ExprKind::ExprUnary && (*deref).un_op == UnaryOp::OpDeref {
+                    match (*deref).left {
+                        Some(arg) => {
+                            let named = (*arg).kind == ExprKind::ExprIdent && self.lookup_local_is_ref((*arg).name)
+                            let borrowed = named || lower_match_result_is_ref(&(*arg)) || self.expr_is_ref_returning_call(&(*arg))
+                            borrowed && lower_struct_layout_index_of(&(*self.struct_layouts),self.expr_receiver_struct_type_ref(&(*arg))) >= 0
+                        }
+                        None => false
+                    }
+                } else { false }
+            }
+            None => false
+        }
+        let pair_b = if raw_mut_deref || record_loan {
             match e.left {
                 Some(deref_expr) => self.lower_opt_expr_ref(&(*deref_expr).left),
                 None => self.lower_opt_expr_ref(&e.left),
@@ -53651,7 +53693,7 @@ impl Lowerer {
         }
         if raw_mut_deref {
             instr.label_id = 2
-        } else if base_is_ref {
+        } else if base_is_ref || record_loan {
             instr.label_id = 1
         } else if field_is_enum_tag {
             // label 5: result is a raw integer tag, not a handle. Emit skips
@@ -53670,7 +53712,7 @@ impl Lowerer {
             match lo2.d22_operand {
                 Some(root) => match e.left {
                     Some(operand) => {
-                        if d22_uses_base(&(*root),operand as *mut Expr) &&
+                        if d22_uses_base(&(*root),operand as *mut Expr,None,0 as *mut StmtList) &&
                             (lo2.field_base_kn_value_float_ref(&e.left) >= 0 || lo2.expr_is_knowledge_operand_ref(&(*operand))) {
                             lo2 = lo2.d22_guard_handle(base, instr.label_id)
                         }
@@ -55887,7 +55929,7 @@ impl Lowerer {
         let pair_scrut = self.lower_opt_expr_ref(&(*e).left)
         var lo = pair_scrut.0
         let whole = pair_scrut.1
-        var scrut = whole
+        var reload = false
         // An Option reference addresses a slot holding either zero or a
         // cell handle. Test that word, never the address of the slot.
         // A payload can itself be zero. Extract it only in the Some arm.
@@ -55895,10 +55937,7 @@ impl Lowerer {
             match *subject {
                 Some(se) => {
                     if unit_enum || cell_sum || ir_name_eq_lit(lo.lookup_local_struct_type((*se).name), "Option") || lo.match_has_option_tag(&(*e).arms) || lo.match_tests_scalar(&(*e).arms) {
-                        let loaded = lo.fresh_reg()
-                        lo = loaded.0
-                        lo = lo.emit(ir_unaryop(loaded.1, UnaryOp::OpDeref, scrut))
-                        scrut = loaded.1
+                        reload = true
                     }
                 }
                 None => {}
@@ -55927,7 +55966,7 @@ impl Lowerer {
             lo.fo_pair_entry = (*lo.current_func).instr_count
             lo.fo_pair_first = (*lo.current_func).reg_count
         }
-        lo = lo.lower_match_arms_ref(scrut, whole, res, l_end, &e.arms, payload_layout, scrut_opk)
+        lo = lo.lower_match_arms_ref(reload, whole, res, l_end, &e.arms, payload_layout, scrut_opk)
         lo.fo_pair_entry = outer_pair_entry
         LOWER_MATCH_SCRUT_IS_REF = saved_scrut_is_ref
         LOWER_MATCH_SCRUT_TUPLE_FLOAT_MASK = saved_tuple_float_mask

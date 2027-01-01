@@ -1265,4 +1265,67 @@ fn main() -> i64 { 0 }
 SIO
     reject E478
 done
+cat >"$file" <<'SIO'
+linear struct R { pad:i64, n:i64 }
+linear struct Outer { r:R }
+linear struct Wrap { o:Outer }
+fn pick(p:&Wrap) -> &R {
+    match p { Wrap { o: Outer { r:x } } => x }
+}
+fn take(p:Wrap) -> i64 {
+    match p { Wrap { o: Outer { r:x } } => x.n }
+}
+fn disturb(a:i64) -> i64 { a+2 }
+fn main() -> i64 with IO {
+    let w = Wrap { o:Outer { r:R { pad:13, n:42 } } }
+    let v = pick(&w)
+    print_int(disturb(1)) print(" ") print_int((*v).n) print(" ") print_int(take(w)) print("\n") 0
+}
+SIO
+check "3 42 42"
+cat >"$file" <<'SIO'
+linear struct R { pad:i64, n:i64 }
+linear struct Outer { r:R }
+linear struct Wrap { o:Outer }
+fn pick(p:&Wrap) -> &R {
+    let Wrap { o: Outer { r:x } } = p
+    x
+}
+fn take(p:Wrap) -> i64 {
+    match p { Wrap { o: Outer { r:x } } => x.n }
+}
+fn disturb(a:i64) -> i64 { a+2 }
+fn main() -> i64 with IO {
+    let w = Wrap { o:Outer { r:R { pad:13, n:42 } } }
+    let v = pick(&w)
+    print_int(disturb(1)) print(" ") print_int((*v).n) print(" ") print_int(take(w)) print("\n") 0
+}
+SIO
+check "3 42 42"
+cat >"$file" <<'SIO'
+fn stale(b:&!bool) -> i64 with Mut {
+    match b { true => 1, false if { *b = true false } => 2, true => 3, _ => 4 }
+}
+fn main() -> i64 with IO, Mut {
+    var b = false
+    print_int(stale(&!b)) print("\n") 0
+}
+SIO
+check 3
+cat >"$file" <<'SIO'
+struct Inner { k:Knowledge<f64> }
+struct Outer { inner:Inner }
+fn main() -> i64 with IO, Epistemic {
+    let k:Knowledge<f64> = measure(3.5, uncertainty:1.0)
+    let p = Outer { inner:Inner { k:k } }
+    let v = match p { Outer { inner:Inner { k:x } } => x }
+    let Outer { inner:Inner { k:w } } = p
+    print_int(((match p { Outer { inner:Inner { k:x } } => { let t = x.value let v2 = t v2 } }) * 2.0) as i64) print("\n") 0
+}
+SIO
+expect_runtime_refusal "$tmp/uncertain"
+sed -i 's/let v2 = t/let v2 = 3.5/' "$file"
+check 7
+sed -i 's/let v2 = 3.5/let v2 = t/;s/uncertainty:1.0/uncertainty:0.0/' "$file"
+check 7
 echo "LINEAR_PATTERN_OK accepted=$yes rejected=$no module_visibility=passed"
