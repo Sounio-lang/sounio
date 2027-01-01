@@ -74,8 +74,9 @@ timeout 120 "$raw" --native-compile "$fixtures/direct/bridge.sio" -o "$work/brid
 }
 grep -Fx 'P2_INCOMPLETE reason=8' "$work/log"
 if grep -q P2_VERIFIED "$work/log"; then exit 1; fi
-run --native-compile "$fixtures/single/main.sio" -O -o "$work/single"
+run --native-compile "$fixtures/single/main.sio" -o "$work/single" -O
 grep -Fx 'P2_VERIFIED count=2' "$work/log"
 if grep -q P2_INCOMPLETE "$work/log"; then exit 1; fi
+chmod u+x "$work/single"
 timeout 10 "$work/single"
 echo MADAROS_SELECTED_IDENTITY_OK
