@@ -134,18 +134,29 @@ int main() {
     const int64_t nz_limb_idx = 30 + ((104 + 8) / 32);
     const int64_t nz_limb_val = int64_t{1} << ((104 + 8) % 32);
 
+    // Exact f64-representable TwoSum absorption witness: (1.0 + 2^-100) - 1.0 == 0.0
+    // with exact lost residual 2^-100 (bits 923 << 52 = 4156821690837794816).
+    const uint64_t pow2_neg100_bits = uint64_t{923} << 52;
+    const double pow2_neg100 = std::bit_cast<double>(pow2_neg100_bits);
+    const double ts_sum = 1.0 + pow2_neg100;
+    const double ts_bv = ts_sum - 1.0;
+    const double ts_err = (1.0 - (ts_sum - ts_bv)) + (pow2_neg100 - ts_bv);
+    const uint64_t ts_err_bits = std::bit_cast<uint64_t>(ts_err);
+
     std::cout << "ZD_NORM_Z=" << static_cast<int64_t>(zn2)
               << " ZD_NORM_W=" << static_cast<int64_t>(wn2)
               << " ZD_NORM_PROD=" << static_cast<int64_t>(pn2) << "\n";
     std::cout << "KULISCH_ROUNDED_BITS=" << rounded_bits
               << " LIMB_IDX=" << nz_limb_idx
               << " LIMB_VAL=" << nz_limb_val << "\n";
+    std::cout << "ZE_ROUNDED_RESIDUAL_BITS=" << ts_err_bits << "\n";
     std::cout << "ZE_FLAGS=1,2,4,8,16\n";
     std::cout << "ALL_ZERO_SURFACE=1\n";
     std::cout << "DISTINCT_PROVENANCE=1\n";
     std::cout << "DISCHARGE_OK=1\n";
 
-    if (all_ok && zn2 == 2.0 && wn2 == 2.0 && pn2 == 0.0 && rounded_bits == 0) {
+    if (all_ok && zn2 == 2.0 && wn2 == 2.0 && pn2 == 0.0 && rounded_bits == 0 &&
+        ts_bv == 0.0 && ts_err_bits == pow2_neg100_bits) {
         std::cout << "XOR_ZERO_ENCOUNTER PASS\n";
         return 0;
     }

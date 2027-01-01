@@ -31,8 +31,10 @@ namespace SCConvergenceDetector
 structure GaugeAction (α : Type) where
   act : Nat → α → α
   inv : Nat → Nat
+  comp : Nat → Nat → Nat
   act_zero : ∀ x, act 0 x = x
   act_inv : ∀ g x, act (inv g) (act g x) = x
+  act_comp : ∀ g₁ g₂ x, act g₂ (act g₁ x) = act (comp g₁ g₂) x
 
 def SameOrbit {α : Type} (G : GaugeAction α) (a b : α) : Prop :=
   ∃ g, G.act g a = b
@@ -49,6 +51,17 @@ theorem sameOrbit_symm {α : Type} (G : GaugeAction α) {a b : α}
   rcases h with ⟨g, hg⟩
   refine ⟨G.inv g, ?_⟩
   rw [← hg, G.act_inv]
+
+theorem sameOrbit_trans {α : Type} (G : GaugeAction α) {a b c : α}
+    (hab : SameOrbit G a b) (hbc : SameOrbit G b c) : SameOrbit G a c := by
+  rcases hab with ⟨g₁, hg₁⟩
+  rcases hbc with ⟨g₂, hg₂⟩
+  refine ⟨G.comp g₁ g₂, ?_⟩
+  rw [← G.act_comp, hg₁, hg₂]
+
+theorem sameOrbit_equivalence {α : Type} (G : GaugeAction α) :
+    Equivalence (SameOrbit G) :=
+  ⟨sameOrbit_refl G, sameOrbit_symm G, sameOrbit_trans G⟩
 
 theorem invariant_eq_of_sameOrbit {α β : Type} (G : GaugeAction α)
     (f : α → β) (hinv : GaugeInvariant G f) {a b : α}
@@ -244,7 +257,8 @@ theorem sabotage_refutes_orbit (G : GaugeAction (Nat → Nat → Bool))
   apply invariant_mismatch_falsifies_orbit G countEdges16 hinv
   have h1 : countEdges16 crownEdge = 42 := by decide +kernel
   have h2 : countEdges16 sabotagedCrownEdge = 41 := sabotage_edge_count_drops
-  omega
+  rw [h1, h2]
+  decide
 
 -- Explicit non-trivial gauge permutation of `H₇ ⊔ K₁` (swap bipartition sides
 -- `{1..7} ↔ {9..15}`, fix `0` and `8`) preserves the undirected crown graph.
@@ -264,6 +278,27 @@ theorem swapSide_preserves_crown :
     ∀ i j : Fin 16,
       crownEdgeUndir (swapSide i.val) (swapSide j.val) = crownEdgeUndir i.val j.val := by
   decide +kernel
+
+-- Concrete non-trivial gauge group witness (Z/2Z side-swap action on pairs).
+def swapPairGauge : GaugeAction (Nat × Nat) where
+  act g p := if g % 2 == 0 then p else (p.2, p.1)
+  inv g := g % 2
+  comp g₁ g₂ := (g₁ + g₂) % 2
+  act_zero p := rfl
+  act_inv g p := by
+    cases p with
+    | mk a b =>
+      rcases Nat.mod_two_eq_zero_or_one g with h0 | h1
+      · simp [h0]
+      · simp [h1]
+  act_comp g₁ g₂ p := by
+    cases p with
+    | mk a b =>
+      have hm12 : (g₁ + g₂) % 2 = (g₁ % 2 + g₂ % 2) % 2 := Nat.add_mod g₁ g₂ 2
+      rw [hm12]
+      rcases Nat.mod_two_eq_zero_or_one g₁ with h1 | h1 <;>
+        rcases Nat.mod_two_eq_zero_or_one g₂ with h2 | h2 <;>
+        simp [h1, h2]
 
 /-! ## 4. Level-5 CD triangle collapse witness `(2, 11, 26)` -/
 

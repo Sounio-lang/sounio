@@ -100,12 +100,14 @@ def slurmPairReady (f : FactFrame) : Bool :=
 def nextEpoch (cur seen : Nat) : Nat :=
   if seen < cur then cur else seen
 
-def stepState (s : ArbiterState) (f : FactFrame) : ArbiterState :=
+def stepState (curEpoch : Nat) (s : ArbiterState) (f : FactFrame) : ArbiterState :=
   match s with
   | .uninitialized =>
     if slurmPairReady f then .slurmOwned else .uninitialized
   | .slurmOwned =>
-    if f.requestK8s then .drainingSlurm else .slurmOwned
+    if !slurmPairReady f then .recoveryRequired
+    else if f.requestK8s then .drainingSlurm
+    else .slurmOwned
   | .drainingSlurm =>
     if f.spark3c59Drained && f.spark8e54Drained && f.activeSlurmJobs == 0 then
       .slurmQuiescent
@@ -134,13 +136,14 @@ def stepState (s : ArbiterState) (f : FactFrame) : ArbiterState :=
   | .slurmRestoring =>
     if slurmPairReady f then .slurmOwned else .recoveryRequired
   | .recoveryRequired =>
-    if f.recoveryClean && slurmPairReady f then .slurmOwned else .recoveryRequired
+    if decide (curEpoch < f.epoch) && f.recoveryClean && slurmPairReady f then .slurmOwned
+    else .recoveryRequired
 
 def step (cfg : ArbiterConfig) (f : FactFrame) : ArbiterConfig :=
   if f.epoch < cfg.epoch || f.ambiguous then
     { state := .recoveryRequired, epoch := cfg.epoch }
   else
-    { state := stepState cfg.state f, epoch := nextEpoch cfg.epoch f.epoch }
+    { state := stepState cfg.epoch cfg.state f, epoch := nextEpoch cfg.epoch f.epoch }
 
 theorem fencing_epoch_monotone (cfg : ArbiterConfig) (f : FactFrame) :
     cfg.epoch ≤ (step cfg f).epoch := by
@@ -194,5 +197,23 @@ theorem k8sReserving_refuses_tp1_and_asymmetric (cfg : ArbiterConfig) (f : FactF
       · exact asymmetric_spark_pair_refuses_k8s_tp2 cfg f (Or.inr h2)
       · exact no_silent_tp1_fallback cfg f h3
     simp [hState, stepState, hnot]
+
+theorem slurmOwned_invalid_authority_forces_recovery (cfg : ArbiterConfig) (f : FactFrame)
+    (hState : cfg.state = .slurmOwned) (hBad : slurmPairReady f = false) :
+    (step cfg f).state = .recoveryRequired := by
+  unfold step
+  split
+  · rfl
+  · simp [hState, stepState, hBad]
+
+theorem recovery_exit_requires_newer_epoch (cfg : ArbiterConfig) (f : FactFrame)
+    (hState : cfg.state = .recoveryRequired)
+    (hExit : (step cfg f).state ≠ .recoveryRequired) :
+    cfg.epoch < f.epoch := by
+  unfold step at hExit
+  split at hExit
+  · contradiction
+  · simp [hState, stepState] at hExit
+    exact hExit.1
 
 end SCSparkPairArbiter

@@ -311,19 +311,18 @@ int main() {
             }
         }
     }
-    const int64_t s0 = 100, d1 = 400, d2 = 900;
-    const int64_t ab1 = (s0 * 750) / 1000 + d1 - (s0 * d1) / 5000;
-    const int64_t ab2 = (ab1 * 750) / 1000 + d2 - (ab1 * d2) / 5000;
-    const int64_t ba1 = (s0 * 750) / 1000 + d2 - (s0 * d2) / 5000;
-    const int64_t ba2 = (ba1 * 750) / 1000 + d1 - (ba1 * d1) / 5000;
-    const int64_t ddi_order_diff = (ab2 != ba2) ? 1 : 0;
+    // Binary saturable CYP3A4-style composition operator (fixed-point milli-units):
+    //   compose(a, b) = (a * 750) / 1000 + b - (a * b) / 5000
+    // Under an operation-preserving algebra isomorphism gauge phi(a * b) = phi(a) . phi(b),
+    // left alternativity (x * x) * y = x * (x * y) is a genuine gauge invariant.
+    auto ddi_compose = [](int64_t a, int64_t b) -> int64_t {
+        return (a * 750) / 1000 + b - (a * b) / 5000;
+    };
+    const int64_t d1 = 400, d2 = 900;
+    const int64_t ddi_order_diff = (ddi_compose(d1, d2) != ddi_compose(d2, d1)) ? 1 : 0;
     const int64_t c_x = 500, c_y = 300;
-    const int64_t aa1 = (s0 * 750) / 1000 + c_x - (s0 * c_x) / 5000;
-    const int64_t aa2 = (aa1 * 750) / 1000 + c_x - (aa1 * c_x) / 5000;
-    const int64_t left_alt_lhs = (aa2 * 750) / 1000 + c_y - (aa2 * c_y) / 5000;
-    const int64_t dbl_x = c_x + c_x;
-    const int64_t s_dbl = (s0 * 750) / 1000 + dbl_x - (s0 * dbl_x) / 5000;
-    const int64_t left_alt_rhs = (s_dbl * 750) / 1000 + c_y - (s_dbl * c_y) / 5000;
+    const int64_t left_alt_lhs = ddi_compose(ddi_compose(c_x, c_x), c_y);
+    const int64_t left_alt_rhs = ddi_compose(c_x, ddi_compose(c_x, c_y));
     const int64_t ddi_alt_fails = (left_alt_lhs != left_alt_rhs) ? 1 : 0;
     const int64_t cross_domain_refused = (oct_alt_fails != ddi_alt_fails) ? 1 : 0;
 
@@ -379,6 +378,7 @@ int main() {
 
     std::cout << "OCT_ASSOC_FAILS=" << oct_assoc_fails << "\n";
     std::cout << "OCT_ALT_FAILS=" << oct_alt_fails << "\n";
+    std::cout << "ALGEBRA_GAUGE=OPERATION_PRESERVING_ISOMORPHISM\n";
     std::cout << "DDI_ORDER_DIFF=" << ddi_order_diff << "\n";
     std::cout << "DDI_ALT_FAILS=" << ddi_alt_fails << "\n";
     std::cout << "CROSS_DOMAIN_ORBIT_REFUSED=" << cross_domain_refused << "\n";

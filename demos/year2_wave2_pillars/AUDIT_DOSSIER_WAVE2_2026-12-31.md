@@ -9,7 +9,7 @@
 
 ## 1. Pillar V — Executable Convergence Detector
 
-- **Lean 4 (pure kernel):** [`formal/SCConvergenceDetector.lean`](../../formal/SCConvergenceDetector.lean) — **24** headline theorems registered in [`formal/AxiomReport.lean`](../../formal/AxiomReport.lean) (`NON_STD = 0`, `sorryAx = 0`, no `Classical.choice`, no `native_decide`).
+- **Lean 4 (pure kernel):** [`formal/SCConvergenceDetector.lean`](../../formal/SCConvergenceDetector.lean) — **26** headline theorems registered in [`formal/AxiomReport.lean`](../../formal/AxiomReport.lean) (`NON_STD = 0`, `sorryAx = 0`, no `Classical.choice`, no `native_decide`; adds `comp`/`act_comp` closure, `sameOrbit_trans`, `sameOrbit_equivalence`, and concrete `swapPairGauge` witness).
 - **Sounio executable:** [`tools/convergence/convergence_detector.sio`](../../tools/convergence/convergence_detector.sio)
 - **C++23 oracle:** [`tests/oracles/convergence/convergence_detector_twin.cpp`](../../tests/oracles/convergence/convergence_detector_twin.cpp) (`-std=c++23 -O2 -Wall -Wextra -Werror`)
 - **Gate:** [`scripts/ci/convergence_detector_blind_gate.sh`](../../scripts/ci/convergence_detector_blind_gate.sh)
@@ -18,7 +18,7 @@
   - Scrambled crown `H_7 ⊔ K_1` (isolated vertex moved `8 -> 3`): `BLIND_COLLISION=1`, `BLIND_TIER=1` (`Hypothesis` ceiling), `LLM_TIER=1`, `NO_WITNESS_TIER=1`, `BIJECTION_VERIFIED=1`, `PROVED_TIER=2` (`WitnessedIsomorphism`).
   - 1-edge sabotage `(1, 10)` removed: `SABOTAGE_EDGES=41`, `SABOTAGE_MIN_DEG=5`, `SABOTAGE_COLLISION=0`.
   - Level-5 CD collapse: `ZD5_EDGES=294`, `ZD5_TRIANGLES=1092`, `ZD5_WITNESS_2_11_26=1`, `ZD5_DISTANCE=3`.
-  - Cross-domain order-dependence probe: `OCT_ASSOC_FAILS=168`, `OCT_ALT_FAILS=0`, `DDI_ORDER_DIFF=1`, `DDI_ALT_FAILS=1`, `CROSS_DOMAIN_ORBIT_REFUSED=1`, `DIGEST=3962850863`.
+  - Cross-domain order-dependence probe (under declared `ALGEBRA_GAUGE=OPERATION_PRESERVING_ISOMORPHISM` comparing genuine binary `ddi_compose(a, b) = (a * 750) / 1000 + b - (a * b) / 5000` left-alternativity `(x ⋆ x) ⋆ y` vs `x ⋆ (x ⋆ y)`): `OCT_ASSOC_FAILS=168`, `OCT_ALT_FAILS=0`, `DDI_ORDER_DIFF=1`, `DDI_ALT_FAILS=1`, `CROSS_DOMAIN_ORBIT_REFUSED=1`, `DIGEST=3962850863`.
 - **`NOT ESTABLISHED`:** General graph isomorphism outside declared domain gauges; any biological isomorphism between octonions and CYP3A4 pharmacology.
 
 ---
@@ -33,7 +33,8 @@
 - **Evidence (`MEASURED`):**
   - `bits = 1..5` direct vs displacement reduction: `MISMATCHES=0` across all dimensions `2, 4, 8, 16, 32`; `NEG_SIGNS = 1, 6, 28, 120, 496`; `LEFT_SQ=1` for all `bits = 1..5`; `COCYCLE=1` for `bits = 1, 2`; `COCYCLE=0` with counterexample `CEX=1,2,4` for `bits = 3, 4, 5`.
   - Sedenion zero-divisor encounter `(e3 + e10) * (e6 - e15)`: `ZD_NORM_Z=2 ZD_NORM_W=2 ZD_NORM_PROD=0`.
-  - Exact `Kulisch136Acc` subnormal underflow `2^-538 * 2^-538 = 2^-1076`: `KULISCH_ROUNDED_BITS=0 LIMB_IDX=33 LIMB_VAL=65536`.
+  - Exact `Kulisch136Acc` subnormal underflow `2^-538 * 2^-538 = 2^-1076`: `KULISCH_ROUNDED_BITS=0 LIMB_IDX=33 LIMB_VAL=65536` (kept separate from `ze_rounded_f64` because `2^-1076` is below `f64` representation).
+  - Exact `f64`-representable TwoSum absorption witness for `ze_rounded_f64`: `(1.0 + 2^-100) - 1.0 = 0.0` with lost residual `2^-100` (`ZE_ROUNDED_RESIDUAL_BITS=4156821690837794816`).
   - Five distinct `ZeroReceiptF64` encounters sharing surface `0.0`: `ZE_FLAGS=1,2,4,8,16`, `ALL_ZERO_SURFACE=1`, `DISTINCT_PROVENANCE=1`, `DISCHARGE_OK=1`.
 - **`NOT ESTABLISHED`:** Performance/ISA lowering claims or vector-permutation speedups for `XorConvolution`.
 
@@ -60,8 +61,8 @@
 
 ## 4. Pillar VIII — `Spark Pair Arbiter` & Live Cross-Arch `x86-64 ↔ ARM64 GB10 Spark` `Kulisch136` Fusion
 
-- **Lean 4 (pure kernel):** [`formal/SCSparkPairArbiter.lean`](../../formal/SCSparkPairArbiter.lean) — **8** headline theorems registered in `AxiomReport.lean` (`NON_STD = 0`, `sorryAx = 0`, no `native_decide`).
-- **Policy executable:** [`demos/year2_wave2_pillars/spark_pair_arbiter_policy.sio`](spark_pair_arbiter_policy.sio) (`ARBITER_PASSED=24`, `ARBITER_TOTAL=24`, `LIVE_ASYM_3C59_MIX_8E54_DRAIN_STATE=10`, `TP1_FALLBACK_STATE=10`, `LEASE_EXPIRY_STATE=10`).
+- **Lean 4 (pure kernel):** [`formal/SCSparkPairArbiter.lean`](../../formal/SCSparkPairArbiter.lean) — **10** headline theorems registered in `AxiomReport.lean` (`NON_STD = 0`, `sorryAx = 0`, no `native_decide`; adds `slurmOwned_invalid_authority_forces_recovery` and `recovery_exit_requires_newer_epoch`).
+- **Policy executable:** [`demos/year2_wave2_pillars/spark_pair_arbiter_policy.sio`](spark_pair_arbiter_policy.sio) (`ARBITER_PASSED=30`, `ARBITER_TOTAL=30`, `LIVE_ASYM_3C59_MIX_8E54_DRAIN_STATE=10`, `TP1_FALLBACK_STATE=10`, `LEASE_EXPIRY_STATE=10`; includes same-epoch recovery refusal, strictly-newer-epoch recovery exit, `SLURM_OWNED` invalid-authority refusal, and unknown-state `s=99`/`s=-5` refusal `-1`).
 - **Cross-arch shard executable:** [`demos/year2_wave2_pillars/cross_arch_kulisch136_shard.sio`](cross_arch_kulisch136_shard.sio)
 - **C++23 fusion oracle:** [`tests/oracles/spark_cross_arch/spark_arbiter_cross_arch_twin.cpp`](../../tests/oracles/spark_cross_arch/spark_arbiter_cross_arch_twin.cpp)
 - **Gate:** [`scripts/ci/spark_arbiter_cross_arch_gate.sh`](../../scripts/ci/spark_arbiter_cross_arch_gate.sh) (offline build-verify + `--live-slurm-spark`).
@@ -84,7 +85,7 @@
 
 ## 5. Summary of Lean 4 Axiom Footprint
 
-- Total Wave-2 headline theorems verified in `formal/AxiomReport.lean`: **55** (`24 + 14 + 9 + 8`), total report lines: **940**.
+- Total Wave-2 headline theorems verified in `formal/AxiomReport.lean`: **59** (`26 + 14 + 9 + 10`), total report lines: **940**.
 - Non-standard axioms on Wave-2 theorems: **0**.
 - `sorryAx` occurrences across entire `formal/AxiomReport.lean`: **0**.
 - `native_decide` occurrences in Wave-2 `.lean` files: **0** (all finite checks use pure-kernel `decide +kernel`).

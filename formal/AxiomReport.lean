@@ -598,6 +598,8 @@ run_cmd do
 -- Year-2 Wave-2 Pillar V: Executable Convergence Detector (pure kernel).
 #print axioms SCConvergenceDetector.sameOrbit_refl
 #print axioms SCConvergenceDetector.sameOrbit_symm
+#print axioms SCConvergenceDetector.sameOrbit_trans
+#print axioms SCConvergenceDetector.sameOrbit_equivalence
 #print axioms SCConvergenceDetector.invariant_eq_of_sameOrbit
 #print axioms SCConvergenceDetector.invariant_mismatch_falsifies_orbit
 #print axioms SCConvergenceDetector.blindCollision_capped_at_hypothesis
@@ -657,3 +659,5 @@ run_cmd do
 #print axioms SCSparkPairArbiter.asymmetric_spark_pair_refuses_k8s_tp2
 #print axioms SCSparkPairArbiter.no_silent_tp1_fallback
 #print axioms SCSparkPairArbiter.k8sReserving_refuses_tp1_and_asymmetric
+#print axioms SCSparkPairArbiter.slurmOwned_invalid_authority_forces_recovery
+#print axioms SCSparkPairArbiter.recovery_exit_requires_newer_epoch

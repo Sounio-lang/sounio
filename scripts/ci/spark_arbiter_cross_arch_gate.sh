@@ -3,8 +3,9 @@
 # x86-64 <-> ARM64 GB10 Spark Kulisch136 + TMR syndrome fusion gate.
 #
 # Offline mode (default, safe for GitHub Actions):
-#   - runs spark_pair_arbiter_policy.sio (24 vectors including live 2026-12-31
-#     spark-3c59=mix / spark-8e54=drain asymmetric refusal)
+#   - runs spark_pair_arbiter_policy.sio (30 vectors including live 2026-12-31
+#     spark-3c59=mix / spark-8e54=drain asymmetric refusal, same-epoch recovery
+#     refusal, SLURM_OWNED authority revalidation, and unknown-state refusal)
 #   - compiles cross_arch_kulisch136_shard.sio to BOTH x86_64-linux (EM_X86_64=62)
 #     and aarch64-linux (EM_AARCH64=183) static ELF64 binaries and verifies e_machine
 #   - executes x86-64 binary and fuses shard0 x86-64 (+) shard1 x86-64 via C++23 oracle
@@ -46,8 +47,8 @@ python3 "$ROOT_DIR/scripts/dev/sounio-lint.py" --errors-only "$SHARD_SIO" \
 
 "$ROOT_DIR/bin/souc" run "$POLICY_SIO" >"$TMP_DIR/policy.raw" 2>&1 \
   || { cat "$TMP_DIR/policy.raw" >&2; fail "spark_pair_arbiter_policy.sio failed"; }
-grep -Fq 'ARBITER_PASSED=24' "$TMP_DIR/policy.raw" \
-  || { cat "$TMP_DIR/policy.raw" >&2; fail "policy did not pass all 24 vectors"; }
+grep -Fq 'ARBITER_PASSED=30' "$TMP_DIR/policy.raw" \
+  || { cat "$TMP_DIR/policy.raw" >&2; fail "policy did not pass all 30 vectors"; }
 grep -Fq 'SPARK_PAIR_ARBITER PASS' "$TMP_DIR/policy.raw" \
   || { cat "$TMP_DIR/policy.raw" >&2; fail "policy missing PASS marker"; }
 
@@ -117,5 +118,5 @@ else
   grep -Fq 'CROSS_ARCH_ORACLE PASS' "$TMP_DIR/oracle.out" \
     || { cat "$TMP_DIR/oracle.out" >&2; fail "oracle missing PASS marker"; }
   cat "$TMP_DIR/oracle.out"
-  echo "[spark-cross-arch] PASS (offline build-verify; ARM64 execution NOT ESTABLISHED without --live-slurm-spark): 24 policy vectors, EM_X86_64=62 & EM_AARCH64=183 OK"
+  echo "[spark-cross-arch] PASS (offline build-verify; ARM64 execution NOT ESTABLISHED without --live-slurm-spark): 30 policy vectors, EM_X86_64=62 & EM_AARCH64=183 OK"
 fi
