@@ -61,7 +61,11 @@ build_and_run() {
   fi
   timeout 300 "${MADAROS}" build "${src}" --target native -o "${elf}" "${extra[@]}" >"${log}" 2>&1 \
     || { tail -20 "${log}" >&2; gate_fail "build failed: ${src} ${extra[*]:-}"; }
-  [[ -x "${elf}" ]] || gate_fail "no executable produced: ${src} ${extra[*]:-}"
+  [[ -s "${elf}" ]] || gate_fail "no ELF produced: ${src} ${extra[*]:-}"
+  # The raw binary writes small outputs through its buffered path at mode 644
+  # (measured 2027-01-01: 8,648-byte ELF, mode 644; a 16,840-byte one, mode 755).
+  # bin/madaros sets the bit for the public route; this gate calls the raw binary.
+  chmod +x "${elf}"
   local rc=0
   timeout 60 "${elf}" >"${TMP}/${tag}.out" 2>&1 || rc=$?
   printf 'exit=%s\n' "${rc}" >>"${TMP}/${tag}.out"
