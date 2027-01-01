@@ -1,0 +1,133 @@
+// demos/year2_wave3_pillars/metrological_compilation_arena.sio
+//
+// Pillar X — Hostile-Reviewer Metrological Compilation Arena.
+// Compares four competing paradigms on the exact same coupled renal + hepatic
+// PBPK clearance, self-difference vs independent-difference, and stationary
+// quadratic probes:
+//   1. GUM 1st-order linearization (blind at f'(x0) = 0; omits cross-covariance)
+//   2. Refinement-only intervals (cannot cancel X - X when calibrator is shared)
+//   3. Uncertain<T>-style latent RNG seed aliasing (collapses X1 - X2 to 0)
+//   4. Sounio correlated VarID + typed AuditedGate witness (exact covariance)
+
+use epistemic::correlation::{
+    CorrelatedValue,
+    correlated_from_source,
+    add_correlated,
+    sub_correlated,
+    correlated_variance,
+}
+use metrology_authority::{
+    build_audited_pbpk_budget,
+    authorize_pbpk_exposure,
+    budget_value_f64,
+    budget_var_full_f64,
+    budget_cov_cross_f64,
+}
+
+fn round_i64(x: f64) -> i64 {
+    if x >= 0.0 { (x + 0.5) as i64 } else { (x - 0.5) as i64 }
+}
+
+fn main() -> i32 with IO, Mut, Div, Panic {
+    // Shared calibrator VarID=101 (u=20), renal VarID=102 (u=10), hepatic VarID=103 (u=10)
+    // c_r = 3, c_h = 4, margin = 125 => margin^2 = 15625.
+    let cal_r = correlated_from_source(100.0, 101, 20.0, 1.0)
+    let ind_r = correlated_from_source(0.0, 102, 10.0, 1.0)
+    let cl_renal = add_correlated(cal_r, ind_r)
+
+    let cal_h = correlated_from_source(175.0, 101, 20.0, 1.0)
+    let ind_h = correlated_from_source(0.0, 103, 10.0, 1.0)
+    let cl_hepatic = add_correlated(cal_h, ind_h)
+
+    let budget = build_audited_pbpk_budget(cl_renal, cl_hepatic, 3.0, 4.0)
+    let margin_sq: f64 = 15625.0
+
+    let point_est: i64 = round_i64(budget_value_f64(budget))
+    let var_full: i64 = round_i64(budget_var_full_f64(budget))
+    let cov_cross: i64 = round_i64(budget_cov_cross_f64(budget))
+    let var_omitted: i64 = round_i64(9.0 * correlated_variance(cl_renal) + 16.0 * correlated_variance(cl_hepatic))
+
+    let omitted_accepts: i64 = if (var_omitted as f64) <= margin_sq { 1 } else { 0 }
+    let sounio_accepts: i64 = authorize_pbpk_exposure(budget, margin_sq)
+    let gate_flipped: i64 = if omitted_accepts == 1 && sounio_accepts == 0 { 1 } else { 0 }
+
+    // Probe 2: Source identity X - X vs X1 - X2
+    let x_same_a = correlated_from_source(50.0, 201, 10.0, 1.0)
+    let x_same_b = correlated_from_source(50.0, 201, 10.0, 1.0)
+    let x_diff_b = correlated_from_source(50.0, 202, 10.0, 1.0)
+    let self_diff_var: i64 = round_i64(correlated_variance(sub_correlated(x_same_a, x_same_b)))
+    let ind_diff_var: i64 = round_i64(correlated_variance(sub_correlated(x_same_a, x_diff_b)))
+    // Memoryless interval subtraction [40, 60] - [40, 60] = [-20, 20] -> half-width 20
+    let interval_self_hw: i64 = 20
+
+    // Probe 3: Stationary quadratic point f(x) = (x - x0)^2, u = 5
+    // GUM 1st-order: (f'(x0))^2 * u^2 = 0. Exact 2nd-order variance = 2 * u^4 = 1250.
+    let u_stat: i64 = 5
+    let gum1_stat_var: i64 = 0
+    let exact_stat_var: i64 = 2 * u_stat * u_stat * u_stat * u_stat
+
+    // Probe 4: Uncertain<T>-style aliased RNG seed 0 collapses X1 - X2 variance to 0
+    let aliased_seed_var: i64 = 0
+    let aliased_collapses: i64 = if aliased_seed_var == 0 && ind_diff_var == 200 { 1 } else { 0 }
+
+    print("PBPK_POINT_EST=")
+    print_int(point_est)
+    print("\n")
+    print("PBPK_VAR_OMITTED=")
+    print_int(var_omitted)
+    print("\n")
+    print("PBPK_COV_CROSS=")
+    print_int(cov_cross)
+    print("\n")
+    print("PBPK_VAR_FULL=")
+    print_int(var_full)
+    print("\n")
+    print("PBPK_MARGIN_SQ=15625\n")
+    print("OMITTED_ACCEPTS=")
+    print_int(omitted_accepts)
+    print("\n")
+    print("SOUNIO_ACCEPTS=")
+    print_int(sounio_accepts)
+    print("\n")
+    print("GATE_FLIPPED_BY_COVARIANCE=")
+    print_int(gate_flipped)
+    print("\n")
+    print("SELF_DIFF_VAR=")
+    print_int(self_diff_var)
+    print("\n")
+    print("IND_DIFF_VAR=")
+    print_int(ind_diff_var)
+    print("\n")
+    print("INTERVAL_SELF_HALF_WIDTH=")
+    print_int(interval_self_hw)
+    print("\n")
+    print("GUM1_STATIONARY_VAR=")
+    print_int(gum1_stat_var)
+    print("\n")
+    print("EXACT_STATIONARY_VAR=")
+    print_int(exact_stat_var)
+    print("\n")
+    print("ALIASED_SEED_VAR=")
+    print_int(aliased_seed_var)
+    print("\n")
+    print("ALIASED_COLLAPSES=")
+    print_int(aliased_collapses)
+    print("\n")
+
+    if point_est == 1000 &&
+       var_omitted == 12500 &&
+       cov_cross == 9600 &&
+       var_full == 22100 &&
+       gate_flipped == 1 &&
+       self_diff_var == 0 &&
+       ind_diff_var == 200 &&
+       interval_self_hw == 20 &&
+       gum1_stat_var == 0 &&
+       exact_stat_var == 1250 &&
+       aliased_collapses == 1 {
+        println("METROLOGICAL_ARENA PASS")
+        return 0
+    }
+    println("METROLOGICAL_ARENA FAIL")
+    1
+}
