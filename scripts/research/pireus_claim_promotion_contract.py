@@ -5,12 +5,12 @@ Verifies, WITHOUT any hardware re-execution and WITHOUT the Loom Guardian,
 that the four sealed PARITY_OPEN Pireus receipts are consumed by four
 ledger-encoded claims (CLAIM_READY scope) under the P5 evidence ceiling:
 
-  C1 RECEIPTS_SEALED_AND_UNTOUCHED
+  C1 RECEIPT_AND_EVIDENCE_INTEGRITY
      The four receipt files (and their four compact evidence files) exist,
      still carry Stage: PARITY_OPEN and Parity-Receipt-Valid: true, and their
      file sha256 digests match the values pinned below. The pins were computed
      on 2026-10-04 from the Founder-Accepted tree (commits 3d384a3f0d and
-     27cfc4f028); any later edit of a receipt fails this clause closed.
+     27cfc4f028); the exact metadata transition in 18a17c99ef is verified separately.
   C2 CLAIMS_PARSE
      Each of the four claim files yields exactly one claim with the expected
      name under scripts/research/falsification_ledger_contract.py's scanner,
@@ -113,6 +113,31 @@ def _read(path):
         return fh.read()
 
 
+# 18a17c99ef withdrew unsubstantiated validation metadata. Require the
+# exact current bytes AND verify that undoing only those two header lines
+# in memory gives the original digest. Never restore the validation claim.
+GOVERNANCE_DIGESTS = {
+    "342d8ba8808c2a926bb2bbf0c09488f7b849967239c932687952ec6ae789a906":
+        "2278b9d7e349bfc53be50ba6825ce4883f65958febf2674a11eae46e1bfa40d1",
+    "bb5c74721df94c980edc70259d369cd39185ae84a3faeed2c791a064c060f24f":
+        "be5f2e6fe855a978fe6b42de118c20f99e756152bfcfc6128bafd0e369420e32",
+    "3c10882eff43d3b197428839996c7a04c009c8f537d0c1451bdf3e8a13e2f385":
+        "57c204852caeee244f1b6e83019ad0b9593685d623f74e88309e395928fe2eb8",
+    "c00a3d4e556688829efadbbf640ea858cfe9520dc04103fa745cf1a8101f7840":
+        "9f6deee3ce32a44c83ba0363594ad84f3ee0d7fba5a7397b2a2e732a5a97db98",
+}
+
+
+def receipt_matches(data, historical):
+    current = b"last_validated: unvalidated\nvalidated_by: none\n"
+    previous = b"last_validated: 2026-03-07\nvalidated_by: A6\n"
+    return (
+        hashlib.sha256(data).hexdigest() == GOVERNANCE_DIGESTS.get(historical)
+        and data.count(current) == 1
+        and hashlib.sha256(data.replace(current, previous, 1)).hexdigest() == historical
+    )
+
+
 def check_C1_receipts_sealed_and_untouched():
     ok = True
     for name, (_, receipt, receipt_sha, evidence, evidence_sha, _, _) in CLAIMS.items():
@@ -123,7 +148,11 @@ def check_C1_receipts_sealed_and_untouched():
                 ok = False
                 continue
             actual = _sha256(full)
-            if actual != pinned:
+            matches = actual == pinned
+            if path == receipt:
+                with open(full, "rb") as stream:
+                    matches = receipt_matches(stream.read(), pinned)
+            if not matches:
                 print(f"C1_FAIL drift {path}: sha256={actual} pinned={pinned}")
                 ok = False
         text = _read(os.path.join(REPO_ROOT, receipt))
@@ -133,7 +162,7 @@ def check_C1_receipts_sealed_and_untouched():
         if "Stage: `PARITY_OPEN`" not in text:
             print(f"C1_FAIL {receipt} lost Stage: PARITY_OPEN")
             ok = False
-    print(f"C1_RECEIPTS_SEALED_AND_UNTOUCHED {'PASS' if ok else 'FAIL'}")
+    print(f"C1_RECEIPT_AND_EVIDENCE_INTEGRITY {'PASS' if ok else 'FAIL'}")
     return ok
 
 
@@ -275,7 +304,7 @@ def main():
     print("=" * 70)
     if passed == total:
         print(f"PIREUS_CLAIM_PROMOTION_VERDICT C_GREEN ({passed}/{total} clauses PASS)")
-        print("PIREUS_CLAIM_PROMOTION_NOTE 4 sealed PARITY_OPEN receipts consumed; 4 claims at CLAIM_READY scope under the P5 ceiling; zero re-execution")
+        print("PIREUS_CLAIM_PROMOTION_NOTE 4 historical fixtures checked, metadata unvalidated, no promotion or re-execution")
         return 0
     print(f"PIREUS_CLAIM_PROMOTION_VERDICT C_AMBER ({passed}/{total} clauses PASS)")
     return 1
