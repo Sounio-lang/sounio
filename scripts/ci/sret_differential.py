@@ -43,12 +43,12 @@ fn main() -> i32 with IO, Mut {{
     return ''.join(code)
 
 
-def verify(case, args):
+def verify(case, args, engines):
     with tempfile.TemporaryDirectory() as tmp:
         src = Path(tmp) / f"tuple_{case}.sio"
         def trial(rows):
             src.write_text(program(case, rows))
-            for name, compiler, flags in [('lean', args.lean, []), ('madaros', args.madaros, ['-o'])]:
+            for name, compiler, flags in engines:
                 elf = Path(tmp) / name
                 elf.unlink(missing_ok=True)
                 step = "build"
@@ -80,9 +80,10 @@ def verify(case, args):
         return True
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("lean", type=Path)
+def main(*, differential=True):
+    parser = argparse.ArgumentParser(description=__doc__ if differential else "Check Madaros against computed tuple fields.")
+    if differential:
+        parser.add_argument("lean", type=Path)
     parser.add_argument("madaros", type=Path)
     parser.add_argument("failures", type=Path)
     parser.add_argument("--count", type=int, default=24)
@@ -92,7 +93,14 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if min(args.count, args.rows, args.jobs) < 1 or args.start < 0:
         parser.error("expected nonempty corpus and nonnegative offset")
+    engines = [("madaros", args.madaros, ["-o"])]
+    if differential:
+        engines.append(("lean", args.lean, []))
     with ThreadPoolExecutor(args.jobs) as pool:
-        passed = sum(pool.map(lambda i: verify(i, args), range(args.start, args.start + args.count)))
+        passed = sum(pool.map(lambda i: verify(i, args, engines), range(args.start, args.start + args.count)))
     print(f"SRET programs={args.count} passed={passed} tuple checks per engine={passed * args.rows * 2}")
     raise SystemExit(int(passed != args.count))
+
+
+if __name__ == "__main__":
+    main()
