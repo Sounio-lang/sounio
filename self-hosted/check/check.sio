@@ -33002,6 +33002,16 @@ fn checker_pattern_layout(ty: TypeEntry) -> Name with Mut, Panic, Div, Alloc {
     (*entry).tmpl_name
 }
 
+// Native value kinds shared by field bindings and match results. Zero
+// denotes a checked non-scalar. Negative is reserved for unchecked fields.
+fn checker_pattern_scalar_kind(ty: TypeEntry) -> i64 {
+    if is_integer_type(ty) || is_bool_type(ty) { return 1 }
+    if is_float_type(ty) { return 2 }
+    if ty.kind == TypeKind::TyString { return 3 }
+    if is_wide_float_type(ty) { return 5 }
+    0
+}
+
 fn checker_note_match_result(enums: *mut EnumTable, arms: Option<Box<MatchArmList> >, subject: TypeEntry, ty: TypeEntry) with Mut, Panic, Div, Alloc {
     match arms {
         Some(list) => {
@@ -33035,7 +33045,7 @@ fn checker_note_match_result(enums: *mut EnumTable, arms: Option<Box<MatchArmLis
                     }
                 }
             }
-            (*node).checked_scalar = if is_float_type(ty) { 2 } else if is_integer_type(ty) { 1 } else { 0 }
+            (*node).checked_scalar = checker_pattern_scalar_kind(ty)
             (*node).checked_ref = checker_borrowed_container(ty)
             (*node).checked_layout = checker_pattern_layout(ty)
         }
@@ -33045,10 +33055,16 @@ fn checker_note_match_result(enums: *mut EnumTable, arms: Option<Box<MatchArmLis
 
 // A nested variant requires a tag check. Never read one as a record,
 // even if a record shares its constructor's terminal name.
-fn checker_note_pattern_field(node: *mut PatFieldList, ty: TypeEntry, enums: *mut EnumTable) -> bool with Mut, Panic, Div, Alloc {
+fn checker_note_pattern_field(node: *mut PatFieldList, ty: TypeEntry, st: *mut StructTable, enums: *mut EnumTable, sigs: *mut FnSigTable) -> bool with Mut, Panic, Div, Alloc {
     (*node).head.checked_array_float = checker_pattern_float_array(ty)
     (*node).head.checked_layout = checker_pattern_layout(ty)
-    (*node).head.checked_float = is_float_type(ty)
+    let kind = (*node).head.pattern.kind
+    if kind == PatternKind::PatIntLit && !is_integer_type(ty) { return false }
+    if (kind == PatternKind::PatBoolTrue || kind == PatternKind::PatBoolFalse) && !is_bool_type(ty) { return false }
+    // Owned duplicates have a separate transfer diagnostic.
+    if checker_split_count((*node).head.name,-1,empty_name(),None,(*node).tail,empty_name()) > 0 &&
+        checker_owned_mode(st,enums,sigs,ty,-1) == 0 { return false }
+    (*node).head.checked_scalar = checker_pattern_scalar_kind(ty)
     (*node).head.checked_ref = checker_borrowed_container(ty)
     if (*node).head.pattern.kind != PatternKind::PatStruct { return true }
     let inner = call_ref_inner_or_self(ty)
@@ -33073,10 +33089,7 @@ fn checker_bind_struct_pat_fields_inplace(c: *mut Checker, opt: Option<Box<PatFi
                             checker_report_no_field_inplace(c, sub.span, key, owner)
                         } else if (*c).enforce_visibility && !checker_field_visible_inplace(c, struct_idx, key) {
                             checker_report_error_at_inplace(c, sub.span, 259, 0, 0, 0)
-                        } else if !checker_note_pattern_field(list as *mut PatFieldList,field_ty,(*c).enums) ||
-                            (sub.kind == PatternKind::PatIntLit && !is_integer_type(field_ty)) ||
-                            ((sub.kind == PatternKind::PatBoolTrue || sub.kind == PatternKind::PatBoolFalse) && !is_bool_type(field_ty)) ||
-                            (checker_split_count(key,-1,empty_name(),None,(*list).tail,empty_name()) > 0 && !checker_is_linear_type_inplace(c,field_ty)) {
+                        } else if !checker_note_pattern_field(list as *mut PatFieldList,field_ty,(*c).structs,(*c).enums,(*c).fn_sigs) {
                             checker_report_error_at_inplace(c, sub.span, 478, 0, 0, 0)
                         }
                     } else {
@@ -53002,9 +53015,7 @@ impl Checker {
                             c = c.report_no_field(sub.span,key,owner)
                         } else if c.enforce_visibility && !checker_field_visible_from(c.structs,struct_idx,key,c.current_module_id,c.current_module,c.crate_root) {
                             c = c.report_error_at(sub.span,259,0,0,0)
-                        } else if !checker_note_pattern_field(list as *mut PatFieldList,field_ty,c.enums) ||
-                            (sub.kind == PatternKind::PatIntLit && !is_integer_type(field_ty)) ||
-                            ((sub.kind == PatternKind::PatBoolTrue || sub.kind == PatternKind::PatBoolFalse) && !is_bool_type(field_ty)) {
+                        } else if !checker_note_pattern_field(list as *mut PatFieldList,field_ty,c.structs,c.enums,c.fn_sigs) {
                             c = c.report_error_at(sub.span,478,0,0,0)
                         }
                     } else {

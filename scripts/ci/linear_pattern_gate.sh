@@ -948,4 +948,29 @@ fn main() -> i64 with IO {
 }
 SIO
 check 7
+cat >"$file" <<'SIO'
+struct Inner { n:i64, flag:bool }
+struct Outer { inner:Inner }
+fn main() -> i64 with IO {
+    let p = Outer { inner:Inner { n:42, flag:false } }
+    println(match p { Outer { inner:Inner { flag:x, .. } } => x })
+    let v = match p { Outer { inner:Inner { n:x, .. } } => x }
+    var w = { match p { Outer { inner:Inner { n:x, .. } } => x } }
+    println(v) println(w) 0
+}
+SIO
+check $'0\n42\n42'
+cat >"$file" <<'SIO'
+struct S { n:i64 }
+fn bad(d:Deferred<i64>) -> i64 with Epistemic {
+    let c = deferral_reason({
+        let p = S { n:1 }
+        let i = match p { S { n:1, n:1 } => 3, _ => 4 }
+        d
+    })
+    0
+}
+fn main() -> i64 { 0 }
+SIO
+reject E478
 echo "LINEAR_PATTERN_OK accepted=$yes rejected=$no module_visibility=passed"

@@ -36407,6 +36407,12 @@ impl Lowerer {
     }
 
     fn expr_result_is_wide_float_ref(self, e: &Expr) -> bool with Mut, Panic, Div, Alloc {
+        if e.kind == ExprKind::ExprMatch {
+            match e.arms {
+                Some(list) => { if (*list).result_known { return (*list).checked_scalar == 5 } }
+                None => {}
+            }
+        }
         if (*e).kind == ExprKind::ExprIdent {
             return self.lookup_local_scalar_kind((*e).name) == 5
         }
@@ -36575,6 +36581,12 @@ impl Lowerer {
     }
 
     fn expr_result_is_string_ref(self, e: &Expr) -> bool with Mut, Panic, Div, Alloc {
+        if e.kind == ExprKind::ExprMatch {
+            match e.arms {
+                Some(list) => { if (*list).result_known { return (*list).checked_scalar == 3 } }
+                None => {}
+            }
+        }
         if (*e).kind == ExprKind::ExprStringLit {
             return true
         }
@@ -38067,13 +38079,9 @@ impl Lowerer {
 
 
     fn expr_result_scalar_kind_ref(self, e: &Expr) -> i64 with Mut, Panic, Div, Alloc {
-        if e.kind == ExprKind::ExprMatch {
-            match e.arms {
-                Some(list) => {
-                    if (*list).result_known { return (*list).checked_scalar }
-                }
-                None => {}
-            }
+        if e.kind == ExprKind::ExprMatch || e.kind == ExprKind::ExprBlock {
+            let node = lower_match_result_node(e)
+            if node as i64 != 0 && (*node).result_known { return (*node).checked_scalar }
         }
         if (*e).kind == ExprKind::ExprIntLit {
             return 1
@@ -42470,7 +42478,10 @@ impl Lowerer {
         } else {
             match s.expr {
                 Some(expr_box_sk) => {
-                    if (*expr_box_sk).kind == ExprKind::ExprIdent && lo.lookup_local_scalar_kind((*expr_box_sk).name) != 0 {
+                    let checked_match = lower_match_result_node(&(*expr_box_sk))
+                    if checked_match as i64 != 0 && (*checked_match).result_known {
+                        lo = lo.bind_local_scalar_kind(s.name,(*checked_match).checked_scalar)
+                    } else if (*expr_box_sk).kind == ExprKind::ExprIdent && lo.lookup_local_scalar_kind((*expr_box_sk).name) != 0 {
                         // println scalar-kind fix (2026-08-17): `let b = a` copies a
                         // scalar. The recorded scalar-kind of `a` is authoritative
                         // (int/bool->1, float->2, string->3); propagate it so a later
@@ -45640,7 +45651,8 @@ impl Lowerer {
                         }
                         let fidx = lo.field_idx_from_name(struct_name, fname)
                         if LOWER_STRICT_FIELD_ON != 0 && LOWER_FIELD_GUESS_WHY != 0 { lower_strict_field_note(lo.current_fn_name_for_trace(), fname, LOWER_FIELD_GUESS_WHY) }
-                        let is_float = (*list).head.checked_float || lo.field_is_float_for_struct(struct_name, fname)
+                        let checked_kind = (*list).head.checked_scalar
+                        let is_float = checked_kind == 2 || (checked_kind < 0 && lo.field_is_float_for_struct(struct_name, fname))
                         let pair_d = lo.fresh_reg()
                         lo = pair_d.0
                         let dst = pair_d.1
@@ -45668,12 +45680,14 @@ impl Lowerer {
                         } else {
                             lo = lo.bind_local((*sub).name, dst, (*sub).is_mut)
                             if (*list).head.checked_ref { lo = lo.bind_local_ref((*sub).name) }
-                            if is_float {
+                            if checked_kind > 0 {
+                                lo = lo.bind_local_scalar_kind((*sub).name,checked_kind)
+                            } else if is_float {
                                 lo = lo.bind_local_scalar_kind((*sub).name, 2)
-                            } else if lo.field_is_integer_scalar_for_struct(struct_name, fname) {
+                            } else if checked_kind < 0 && lo.field_is_integer_scalar_for_struct(struct_name, fname) {
                                 lo = lo.bind_local_scalar_kind((*sub).name, 1)
                             }
-                            if (*list).head.checked_array_float || lo.field_array_elem_is_float_for_struct(struct_name, fname) {
+                            if (*list).head.checked_array_float || (checked_kind < 0 && lo.field_array_elem_is_float_for_struct(struct_name, fname)) {
                                 lo = lo.bind_local_array_elem_float((*sub).name)
                             }
                             let layout = (*list).head.checked_layout
