@@ -136,6 +136,7 @@ else
     case "$path" in scripts/ci/study_route_gate.sh|formal/StudyRoute.lean) mark compiler; recognized=true ;; esac
     case "$path" in scripts/ci/source_models_gate.sh|formal/SourceModels.lean|formal/SourceRecord.lean|examples/epistemic/source_models/*) mark compiler; recognized=true ;; esac
     case "$path" in scripts/ci/model_composition_gate.sh|formal/Arm64LabelFixups.lean|formal/ModelComposition.lean) mark compiler; recognized=true ;; esac
+    case "$path" in scripts/ci/arm64_relocations_gate.sh) mark compiler; recognized=true ;; esac
     case "$path" in scripts/ci/filtration_prefix_gate.sh|scripts/ci/temporal_precision_gate.sh) mark lean; mark compiler; recognized=true ;; esac
     # The bootstrap chain (Bootstrap Proofs job) and the rest of formal/ (Lean Proofs job).
     # The package files and the toolchain belong to both, as does the axiom report script.
