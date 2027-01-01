@@ -15315,7 +15315,7 @@ fn lower_checked_payload(opt: Option<Box<CheckedBinding>>, result: bool, layouts
 }
 
 fn lower_checked_sum_kind(facts: *mut CheckedBinding, layouts: &StructLayoutTable) -> i64 with Mut, Panic, Div, Alloc {
-    if facts as i64 == 0 { return 0 }
+    if facts as i64 == 0 || (*facts).raw_record { return 0 }
     if ir_name_eq_lit((*facts).layout,"Option") {
         return lower_checked_payload((*facts).payload,false,layouts)
     }
@@ -36071,6 +36071,15 @@ impl Lowerer {
     }
 
     fn expr_receiver_struct_type_ref(self, expr: &Expr) -> Name with Mut, Panic, Div, Alloc {
+        if expr.kind == ExprKind::ExprUnary && expr.un_op == UnaryOp::OpDeref {
+            match expr.left {
+                Some(ptr) => {
+                    let facts = lower_match_result_node(&(*ptr))
+                    if facts as i64 != 0 && (*facts).raw_record { return (*facts).layout }
+                }
+                None => {}
+            }
+        }
         if expr.kind == ExprKind::ExprMatch {
             let facts = lower_match_result_node(expr)
             if facts as i64 != 0 {
@@ -41675,6 +41684,7 @@ impl Lowerer {
                 let opk = lower_checked_sum_kind(facts as *mut CheckedBinding,&(*lo.struct_layouts))
                 if opk > 0 { lo = lo.bind_local_opt_payload_kind(name,opk) }
                 if (*facts).borrowed { lo = lo.bind_local_ref(name) }
+                if (*facts).raw_record { lo = lo.bind_local_raw_ptr(name) }
                 if (*facts).layout.len > 0 { lo = lo.bind_local_struct_type(name,(*facts).layout,false) }
                 if (*facts).scalar > 0 { lo = lo.bind_local_scalar_kind(name,(*facts).scalar) }
                 if (*facts).unsigned_word { lo = lo.bind_local_is_unsigned_int(name) }
@@ -42667,6 +42677,10 @@ impl Lowerer {
                 Some(expr_box_sk) => {
                     let checked_match = lower_match_result_node(&(*expr_box_sk))
                     if checked_match as i64 != 0 {
+                        if (*checked_match).raw_record {
+                            lo = lo.bind_local_struct_type(s.name,(*checked_match).layout,false)
+                            lo = lo.bind_local_raw_ptr(s.name)
+                        }
                         if (*checked_match).kn_value_float >= 0 {
                             lowerer_bind_kn_value_float_mut(&! lo, s.name, (*checked_match).kn_value_float)
                         }
@@ -53003,6 +53017,8 @@ impl Lowerer {
         if (*e).un_op != UnaryOp::OpDeref { return false }
         match (*e).left {
             Some(operand) => {
+                let checked = lower_match_result_node(&(*operand))
+                if checked as i64 != 0 && (*checked).raw_record { return true }
                 if (*operand).kind == ExprKind::ExprIdent { return self.lookup_local_is_raw_ptr((*operand).name) }
                 if (*operand).kind == ExprKind::ExprFieldAccess { return self.expr_is_raw_mut_deref_ref(e) }
                 false
@@ -53016,6 +53032,8 @@ impl Lowerer {
         if (*e).un_op != UnaryOp::OpDeref { return false }
         match (*e).left {
             Some(operand) => {
+                let checked = lower_match_result_node(&(*operand))
+                if checked as i64 != 0 && (*checked).raw_record { return true }
                 // `(*(*c).structs).entries[i]`: the operand is a field declared
                 // `*mut S`, so it holds a payload address exactly like a raw
                 // local. Untyped, the generic OpDeref loaded word 0 of the table

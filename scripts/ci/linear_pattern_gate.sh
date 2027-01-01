@@ -1398,4 +1398,28 @@ SIO
 check '42 19'
 sed -i 's/(x,0)/(x,x,x)/;s/print_int(t.0.n)/let a = t print_int(a.2.n)/' "$file"
 check '42 19'
+# The self-hosted compiler selects an optional CheckedBinding pointer
+# with this shape. Conflicting field offsets prohibit a name-only guess.
+cat >"$tmp/raw" <<'SIO'
+struct Other { n:i64, pad:i64 }
+struct Slot { pad:i64, n:i64 }
+fn ptr(p:*mut Slot) -> *mut Slot { p }
+fn read(p:*mut Slot, b:bool) -> i64 {
+    let slot = match b { true => ptr(p), false => 0 as *mut Slot }
+    if slot as i64 == 0 { return 7 }
+    (*slot).n
+}
+fn main() -> i64 with IO, Alloc, Mut {
+    let p = heap_alloc(16) as *mut Slot
+    (*p).pad = 13
+    (*p).n = 42
+    print_int(read(p,true)) print(" ") print_int(read(p,false)) print("\n") 0
+}
+SIO
+cp "$tmp/raw" "$file"
+check '42 7'
+sed 's/let slot =/let slot:*mut Slot =/' "$tmp/raw" >"$file"
+check '42 7'
+sed 's/(\*slot).n/(*(match b { true => ptr(p), false => 0 as *mut Slot })).n/' "$tmp/raw" >"$file"
+check '42 7'
 echo "LINEAR_PATTERN_OK accepted=$yes rejected=$no module_visibility=passed"
