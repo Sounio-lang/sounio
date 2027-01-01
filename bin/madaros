@@ -250,6 +250,9 @@ Usage:
   madaros build <source.sio> -o OUT --emit-loss-ledger <path>
                                       also write the loss ledger of the compilation,
                                       bound to the ELF by SHA-256 (native backend)
+  madaros build <source.sio> -o OUT --max-loss=<grade>
+                                      refuse (error[E448], exit 1) when the ledger
+                                      composes above <grade>; nothing is written
   madaros run <source.sio|project-dir> [-- program-args...]
                                       compile to a temp ELF and run it
   madaros pkg <subcommand>...           package-manager commands
@@ -613,6 +616,8 @@ _parse_build_options() {
   BUILD_GPU_LAUNCH_REPORT=0
   BUILD_EMIT_LEAN_CERT=""
   BUILD_EMIT_LOSS_LEDGER=""
+  BUILD_MAX_LOSS=""
+  BUILD_MAX_LOSS_SEEN=0
   while [[ $# -gt 0 ]]; do
     case "$1" in
       -t|--target)
@@ -682,6 +687,27 @@ _parse_build_options() {
         BUILD_EMIT_LOSS_LEDGER="$2"
         shift 2
         ;;
+      --max-loss|--max-loss=*)
+        # Pharos Live: the raw compiler refuses the compilation with
+        # error[E448] (exit 1) when its loss ledger composes above the grade.
+        # The raw compiler validates the grade; this only forwards it.
+        if [[ "$BUILD_MAX_LOSS_SEEN" == "1" ]]; then
+          echo "error: madaros build: --max-loss given more than once" >&2
+          return 2
+        fi
+        if [[ "$1" == "--max-loss" ]]; then
+          if [[ $# -lt 2 ]]; then
+            echo "error: madaros build: --max-loss requires a grade" >&2
+            return 2
+          fi
+          BUILD_MAX_LOSS="$2"
+          shift 2
+        else
+          BUILD_MAX_LOSS="${1#--max-loss=}"
+          shift
+        fi
+        BUILD_MAX_LOSS_SEEN=1
+        ;;
       --gpu-precision)
         if [[ $# -lt 2 ]]; then
           echo "error: madaros build: --gpu-precision requires f32 or f64" >&2
@@ -711,8 +737,8 @@ _parse_build_options() {
       return 2
       ;;
   esac
-  if [[ "$BUILD_BACKEND" == "gpu" && -n "$BUILD_EMIT_LOSS_LEDGER" ]]; then
-    echo "error: madaros build: --emit-loss-ledger is supported by the native backend only" >&2
+  if [[ "$BUILD_BACKEND" == "gpu" ]] && [[ -n "$BUILD_EMIT_LOSS_LEDGER" || "$BUILD_MAX_LOSS_SEEN" == "1" ]]; then
+    echo "error: madaros build: --emit-loss-ledger and --max-loss are supported by the native backend only" >&2
     return 2
   fi
 }
@@ -765,6 +791,9 @@ _compile_source_to_artifact() {
   fi
   if [[ -n "$BUILD_EMIT_LOSS_LEDGER" ]]; then
     native_extra+=(--emit-loss-ledger "$BUILD_EMIT_LOSS_LEDGER")
+  fi
+  if [[ "$BUILD_MAX_LOSS_SEEN" == "1" ]]; then
+    native_extra+=("--max-loss=$BUILD_MAX_LOSS")
   fi
   if [[ "$BUILD_GPU_LAUNCH_REPORT" == "1" ]] || grep -qE '(^|[[:space:]])((kernel([[:space:]]+reversible)?|reversible[[:space:]]+kernel)[[:space:]]+fn[[:space:]])' "$src" 2>/dev/null; then
     # Launch preparation lowers kernels to HLIR, and HlirModule is returned by

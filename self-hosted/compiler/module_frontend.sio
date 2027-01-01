@@ -10,7 +10,7 @@ use parser::parser::{parser_last_error_count, parser_reset_last_errors}
 use ir::ir::*
 use ir::opt_cleanup::{OcpCleanupModuleReceipt, opt_cleanup_module_inplace, OCP_SKIP_MASK, OCP_RESEARCH_EXACT_INTEGRAL_CENTER, OCP_RESEARCH_EXACT_CENTER_APPLICATIONS, OCP_RESEARCH_EXACT_CENTER_LAST_FUNCTION}
 use io::env::{read_env}
-use ir::loss_ledger::{ll_active, ll_set_silenced_pass, ll_render, ll_overflowed, ll_emit_path, ll_version, ll_events_clear, ll_record_route_stages, ll_sha256_file_hex, LL_OUT_BAD}
+use ir::loss_ledger::{ll_active, ll_set_silenced_pass, ll_render, ll_overflowed, ll_emit_path, ll_version, ll_events_clear, ll_record_route_stages, ll_sha256_file_hex, ll_refused, ll_refusal_text, ll_capacity_overflowed, ll_event_capacity, ll_set_event_capacity, LL_OUT_BAD}
 use lexer::span::{srcmap_note_stdlib_root, SRCMAP_N, SRCMAP_PATH_USED, SRCMAP_LS_USED, SRCMAP_STDROOT_LEN}
 use io::trace::{io_trace_i64_string}
 use check::evidence_rules::{evidence_import_reset, evidence_import_note}
@@ -267,15 +267,18 @@ fn module_frontend_rebracket_trace_enabled() -> bool with IO, Mut, Panic, Div {
 }
 
 // Pharos Live. Recording is configured by the driver before the source is
-// parsed (`build --emit-loss-ledger <path>`); everything below returns at its
-// first line when recording is off.
+// parsed (`build --emit-loss-ledger <path>`, `--max-loss=<grade>`); everything
+// below returns at its first line when recording is off.
 //
-// SOUNIO_LOSS_LEDGER_SILENCE_PASS=<id> drops the notes of that pass. It is the
-// negative control of the gates: it silences the REPORTING only, so the ELF is
-// unchanged and the ledger shows unaccounted-silence for that pass. Memoised:
-// read_env allocates and the runtime allocator never reclaims.
+// Two test controls, read only while recording. Neither changes the ELF.
+// SOUNIO_LOSS_LEDGER_SILENCE_PASS=<id> drops the notes of that pass: it
+// silences the REPORTING only, and the ledger shows unaccounted-silence for
+// that pass. SOUNIO_LOSS_LEDGER_TEST_CAPACITY=<n> lowers the event capacity, so
+// that a small program can show that overflow refuses. Memoised: read_env
+// allocates and the runtime allocator never reclaims.
 var MODULE_FRONTEND_LL_ENV_CHECKED: i64 = 0
 var MODULE_FRONTEND_LL_SILENCE_PASS: i64 = 0
+var MODULE_FRONTEND_LL_TEST_CAPACITY: i64 = 0
 
 // Before the optimiser.
 fn module_frontend_ll_begin() with IO, Mut, Panic, Div, Alloc {
@@ -283,19 +286,36 @@ fn module_frontend_ll_begin() with IO, Mut, Panic, Div, Alloc {
     if MODULE_FRONTEND_LL_ENV_CHECKED == 0 {
         MODULE_FRONTEND_LL_ENV_CHECKED = 1
         MODULE_FRONTEND_LL_SILENCE_PASS = smdc_parse_i64_env("SOUNIO_LOSS_LEDGER_SILENCE_PASS", 0)
+        MODULE_FRONTEND_LL_TEST_CAPACITY = smdc_parse_i64_env("SOUNIO_LOSS_LEDGER_TEST_CAPACITY", 0)
     }
     ll_set_silenced_pass(MODULE_FRONTEND_LL_SILENCE_PASS)
+    if MODULE_FRONTEND_LL_TEST_CAPACITY > 0 {
+        ll_set_event_capacity(MODULE_FRONTEND_LL_TEST_CAPACITY)
+    }
 }
 
-// After the optimiser, before code generation: the stage records of the route.
-// False when the ledger cannot be trusted (capacity, unbalanced brackets, an
-// event that belongs to no stage); the caller refuses the compilation and
-// nothing has been written yet.
+// After the optimiser, before code generation: the stage records of the route,
+// and the decision. No event is reported after this point, so a compilation
+// over its budget (`--max-loss`), or one whose ledger is incomplete (capacity,
+// unbalanced brackets, an event that belongs to no stage), is refused here with
+// error[E448], before anything is written. False means refused; the caller
+// returns 1 and the process exits with status 1.
 fn module_frontend_ll_after_optimizer(optimize: bool) -> bool with IO, Mut, Panic, Div, Alloc {
     if !ll_active() { return true }
     ll_record_route_stages(optimize)
-    if ll_overflowed() {
-        print("error: loss ledger overflowed its capacity, its pass brackets were unbalanced, or an event belongs to no stage; refusing to compile with a partial ledger\n")
+    if ll_refused() {
+        print("error[E448]: loss budget exceeded: ")
+        print(ll_refusal_text())
+        print("\n")
+        if ll_capacity_overflowed() {
+            print("note: the loss ledger overflowed its capacity of ")
+            print_int(ll_event_capacity())
+            print(" event(s); an incomplete ledger is unaccounted-silence and is refused under every budget\n")
+        } else if ll_overflowed() {
+            print("note: the pass brackets of the loss ledger were unbalanced, or an event belongs to no stage; such a ledger is refused under every budget\n")
+        } else {
+            print("help: nothing was written; raise --max-loss to admit this loss, or remove its cause\n")
+        }
         return false
     }
     true

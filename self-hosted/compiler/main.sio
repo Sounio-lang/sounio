@@ -15,7 +15,7 @@ use linker::ffi_library::{ffi_reset_declared_libraries, ffi_use_musl}
 use parser::ast::*
 use ir::ir::*
 use ir::module_cache::{smdc_init_running_elf}
-use ir::loss_ledger::{ll_configure, ll_set_version}
+use ir::loss_ledger::{ll_configure, ll_set_version, ll_parse_grade}
 use check::types::*
 use check::compat::*
 use check::epistemic::*
@@ -1371,7 +1371,7 @@ fn compiler_mode_source_arg(args: ArgList, flag_index: i64, mode_name: string) -
     var i: i64 = flag_index + 1
     while i < args.len {
         let arg = arg_list_get(args, i)
-        if arg == "-o" || arg == "--output" || arg == "-t" || arg == "--target" || arg == "--emit-lean-cert" || arg == "--emit-loss-ledger" {
+        if arg == "-o" || arg == "--output" || arg == "-t" || arg == "--target" || arg == "--emit-lean-cert" || arg == "--emit-loss-ledger" || arg == "--max-loss" {
             i = i + 2
         } else if str_len(arg) > 0 && str_char_at(arg, 0) != 45 {
             return arg
@@ -1399,7 +1399,7 @@ fn compiler_mode_positional_scan(args: ArgList, flag_index: i64, which: i64) -> 
     var seen: i64 = 0
     while i < args.len {
         let arg = arg_list_get(args, i)
-        if arg == "-o" || arg == "--output" || arg == "--to" || arg == "-t" || arg == "--target" || arg == "--emit-lean-cert" || arg == "--emit-loss-ledger" {
+        if arg == "-o" || arg == "--output" || arg == "--to" || arg == "-t" || arg == "--target" || arg == "--emit-lean-cert" || arg == "--emit-loss-ledger" || arg == "--max-loss" {
             i = i + 2
         } else if str_len(arg) > 0 && str_char_at(arg, 0) != 45 {
             if seen == which {
@@ -3350,15 +3350,19 @@ fn compiler_storage_target(target: string, cert: string) with IO, Mut, Panic, Di
 }
 
 // ---------------------------------------------------------------------------
-// Pharos Live: the loss-ledger option of the `build` verb.
+// Pharos Live: the loss-ledger options of the `build` verb.
 //
 //   --emit-loss-ledger <path>    write the loss ledger of this compilation
+//   --max-loss=<grade>           refuse the compilation (error[E448], exit 1)
+//   --max-loss <grade>           when its ledger composes above <grade>
 //
 // The raw binary ignores options it does not know, and a ledger option that is
-// ignored reads as "compiled, nothing to report". So this one is strict: it is
-// accepted on `build` only, in exactly the spelling above, and every other
-// argument that starts with `--emit-loss` or `--max-loss` is a usage error
-// (exit 2) before anything is compiled.
+// ignored reads as "compiled, nothing to report" or "within budget". So these
+// are strict: they are accepted on `build` only, in exactly the spellings
+// above, and every other argument that starts with `--emit-loss` or
+// `--max-loss` is a usage error (exit 2) before anything is compiled. A grade
+// is what ll_parse_grade accepts, which is what the checker's parse_grade
+// accepts.
 // ---------------------------------------------------------------------------
 
 var COMPILER_LL_STAT_A: [i64; 18] = [0; 18]
@@ -3394,7 +3398,7 @@ fn compiler_ll_usage_exit(detail: string) with IO, Mut, Panic, Div {
     print("error: madaros build: ")
     print(detail)
     print("\n")
-    print("usage: madaros build <source.sio> -o <out> [-O] [--emit-loss-ledger <path>]\n")
+    print("usage: madaros build <source.sio> -o <out> [-O] [--emit-loss-ledger <path>] [--max-loss=<grade>]\n")
     let _exited = syscall6(60, 2, 0, 0, 0, 0, 0)
 }
 
@@ -3443,6 +3447,8 @@ fn compiler_ll_check_paths(emit_path: string, out_path: string) with IO, Mut, Pa
 fn compiler_ll_configure_build(args: ArgList, flag_index: i64, out_path: string, requested_target: string) with IO, Mut, Panic, Div, Alloc {
     var emit_path = ""
     var emit_seen = false
+    var budget_text = ""
+    var budget_seen = false
     var i: i64 = flag_index + 1
     while i < args.len {
         let arg = arg_list_get(args, i)
@@ -3455,23 +3461,44 @@ fn compiler_ll_configure_build(args: ArgList, flag_index: i64, out_path: string,
             }
             emit_seen = true
             i = i + 2
+        } else if arg == "--max-loss" {
+            if budget_seen { compiler_ll_usage_exit("--max-loss given more than once") }
+            if i + 1 >= args.len { compiler_ll_usage_exit("--max-loss requires a grade") }
+            budget_text = arg_list_get(args, i + 1)
+            budget_seen = true
+            i = i + 2
+        } else if compiler_ll_has_prefix(arg, "--max-loss=") {
+            if budget_seen { compiler_ll_usage_exit("--max-loss given more than once") }
+            budget_text = str_slice(arg, 11, str_len(arg))
+            budget_seen = true
+            i = i + 1
         } else if compiler_ll_is_ledger_option(arg) {
-            compiler_ll_usage_exit("unknown option " + arg + " (the loss-ledger option is --emit-loss-ledger <path>)")
+            compiler_ll_usage_exit("unknown option " + arg + " (the loss-ledger options are --emit-loss-ledger <path> and --max-loss=<grade>)")
             i = i + 1
         } else {
             i = i + 1
         }
     }
-    if !emit_seen { return }
+    var budget_rank: i64 = 0 - 1
+    var budget_bits: i64 = 0
+    if budget_seen {
+        let grade = ll_parse_grade(budget_text)
+        if grade.0 < 0 {
+            compiler_ll_usage_exit("--max-loss: '" + budget_text + "' is not a loss grade; the grades are loss-free, rounding-shift, reassociation, precision-demotion:<1..113>, provenance-collapse, unaccounted-silence")
+        }
+        budget_rank = grade.0
+        budget_bits = grade.1
+    }
+    if !emit_seen && !budget_seen { return }
     // Version 1 of the ledger describes the x86-64 Linux route only.
     let explicit = (compiler_mode_has_flag(args, "-t") || compiler_mode_has_flag(args, "--target")) && requested_target != "native" && requested_target != "native-auto"
     let spec = native_resolve_target(requested_target, "auto", explicit)
     if compiler_fpga_target(requested_target) || !(spec.arch_id == ARCH_X86_64() && spec.os_id == OS_LINUX()) {
-        compiler_ll_usage_exit("--emit-loss-ledger: the loss ledger is written for the native x86-64 Linux target only, not for --target " + requested_target)
+        compiler_ll_usage_exit("--emit-loss-ledger and --max-loss: the loss ledger is recorded for the native x86-64 Linux target only, not for --target " + requested_target)
     }
-    compiler_ll_check_paths(emit_path, out_path)
+    if emit_seen { compiler_ll_check_paths(emit_path, out_path) }
     ll_set_version(compiler_version_line())
-    ll_configure(emit_path, 0 - 1, 0)
+    ll_configure(emit_path, budget_rank, budget_bits)
 }
 
 fn run_native_v2_compile_mode(args: ArgList, flag_index: i64) with IO, Mut, Panic, Div, Alloc {
@@ -31468,7 +31495,7 @@ fn main() with IO, Mut, Panic, Div, Alloc {
     // ignored.
     if compiler_ll_any_option(args) {
         if !(args.len > 0 && arg_list_get(args, 0) == "build") {
-            compiler_ll_usage_exit("the loss-ledger options are accepted by the build verb only; run: madaros build <source.sio> -o <out> --emit-loss-ledger <path>")
+            compiler_ll_usage_exit("the loss-ledger options are accepted by the build verb only; run: madaros build <source.sio> -o <out> [--emit-loss-ledger <path>] [--max-loss=<grade>]")
         }
     }
     // Region bookkeeping assumes the executable startup runtime owns the

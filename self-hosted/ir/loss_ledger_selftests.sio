@@ -581,6 +581,73 @@ fn ll_test_route(m: &! IrModule) -> i64 with IO, Mut, Panic, Div, Alloc {
     0
 }
 
+// The refusal decision and its text (error[E448]).
+fn ll_test_refusal(m: &! IrModule) -> i64 with IO, Mut, Panic, Div, Alloc {
+    // within budget: not refused
+    ll_configure("", 1, 53)
+    ll_stage_event(111, -1, -1, 1, 53)
+    ll_record_route_stages(false)
+    if ll_refused() { return ll_test_fail("refusal: rounding-shift within rounding-shift") }
+    // over budget: the first offending event in ledger order is named
+    ll_configure("", 1, 53)
+    ll_pass_begin(1, &(*m), 2)
+    ll_note_lossy(9, 2, 53)
+    ll_pass_end(1, &(*m), 2)
+    ll_pass_begin(1, &(*m), 0)
+    ll_note_lossy(4, 2, 53)
+    ll_pass_end(1, &(*m), 0)
+    ll_stage_event(111, -1, -1, 1, 53)
+    ll_record_route_stages(true)
+    if !ll_refused() { return ll_test_fail("refusal: reassociation over rounding-shift") }
+    let t1 = ll_refusal_text()
+    if !str_eq(t1, "composed reassociation, budget rounding-shift; first offending event pass=integral_center fn=0 site=4") {
+        print(t1)
+        return ll_test_fail("refusal: text")
+    }
+    // a demotion budget is compared by bits and printed with them
+    ll_configure("", 3, 24)
+    ll_stage_event(113, -1, -1, 4, 0)
+    ll_record_route_stages(false)
+    let t2 = ll_refusal_text()
+    if !ll_refused() || !str_eq(t2, "composed provenance-collapse, budget precision-demotion:24; first offending event pass=knowledge_ctor_prov_discarded fn=-1 site=-1") {
+        print(t2)
+        return ll_test_fail("refusal: demotion budget")
+    }
+    // no budget: nothing is over it
+    ll_configure("x", -1, 0)
+    ll_stage_event(113, -1, -1, 4, 0)
+    ll_record_route_stages(false)
+    if ll_refused() { return ll_test_fail("refusal: no budget never refuses a complete ledger") }
+    // overflow refuses under every budget and without one, and never reads as
+    // the grade of the events that did fit
+    ll_configure("x", 5, 0)
+    ll_set_event_capacity(1)
+    if ll_event_capacity() != 1 { return ll_test_fail("refusal: test capacity") }
+    ll_stage_event(111, -1, -1, 1, 53)
+    ll_stage_event(113, -1, -1, 4, 0)
+    ll_record_route_stages(false)
+    if !ll_capacity_overflowed() || !ll_refused() { return ll_test_fail("refusal: overflow under unaccounted-silence") }
+    let t3 = ll_refusal_text()
+    if !str_eq(t3, "composed unaccounted-silence, budget unaccounted-silence; first offending event pass=ledger_overflow fn=-1 site=-1") {
+        print(t3)
+        return ll_test_fail("refusal: overflow text")
+    }
+    ll_configure("x", -1, 0)
+    if ll_event_capacity() != 65536 { return ll_test_fail("refusal: ll_configure must restore the capacity") }
+    ll_set_event_capacity(0)
+    ll_set_event_capacity(65537)
+    if ll_event_capacity() != 65536 { return ll_test_fail("refusal: out-of-range capacities are ignored") }
+    // an inconsistent ledger is refused too
+    ll_note_lossy(1, 2, 53)
+    ll_record_route_stages(true)
+    let t4 = ll_refusal_text()
+    if !ll_refused() || !str_eq(t4, "composed unaccounted-silence, budget none; first offending event pass=ledger_inconsistent fn=-1 site=-1") {
+        print(t4)
+        return ll_test_fail("refusal: inconsistent ledger")
+    }
+    0
+}
+
 // FIPS 180-4 vectors through the digest routine the ledger uses.
 fn ll_test_sha256() -> i64 with IO, Mut, Panic, Div, Alloc {
     if !str_eq(ll_sha256_text_hex("", 0), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") {
@@ -612,6 +679,7 @@ pub fn ll_run_self_tests() -> i64 with IO, Mut, Panic, Div, Alloc {
     failures = failures + ll_test_verdict(&! m)
     failures = failures + ll_test_render(&! m)
     failures = failures + ll_test_route(&! m)
+    failures = failures + ll_test_refusal(&! m)
     failures = failures + ll_test_sha256()
     ll_configure("", -1, 0)
     failures

@@ -295,6 +295,7 @@ pub fn ll_configure(emit_path: string, budget_rank: i64, budget_bits: i64) with 
     LL_EMIT_PATH = emit_path
     LL_BUD_RANK = budget_rank
     LL_BUD_BITS = budget_bits
+    LL_EV_CAP = 65536
     if str_len(emit_path) > 0 || budget_rank >= 0 { LL_ACTIVE = 1 } else { LL_ACTIVE = 0 }
     ll_reset()
 }
@@ -313,6 +314,18 @@ pub fn ll_set_silenced_pass(pass_id: i64) with Mut { LL_SILENCED = pass_id }
 pub fn ll_event_count() -> i64 { LL_EV_N }
 
 pub fn ll_overflowed() -> bool { LL_OVERFLOW != 0 || LL_MISUSE != 0 }
+
+// The capacity part of ll_overflowed(): events, bracket depth or stage table.
+pub fn ll_capacity_overflowed() -> bool { LL_OVERFLOW != 0 }
+
+pub fn ll_event_capacity() -> i64 { LL_EV_CAP }
+
+// Test-only: lowers the event capacity, so that a small program can show that
+// overflow refuses.  Values outside 1..65536 are ignored; ll_configure restores
+// the full capacity.
+pub fn ll_set_event_capacity(n: i64) with Mut {
+    if n >= 1 && n <= 65536 { LL_EV_CAP = n }
+}
 
 // ============================================================================
 // Events
@@ -736,6 +749,71 @@ fn ll_put_budget() with Mut, Panic, Div {
         ll_put_str(":")
         ll_put_i64(LL_BUD_BITS)
     }
+}
+
+fn ll_put_grade(rank: i64, bits: i64) with Mut, Panic, Div {
+    ll_put_str(ll_grade_name(rank))
+    if rank == 3 {
+        ll_put_str(":")
+        ll_put_i64(bits)
+    }
+}
+
+// True when the compilation must be refused: the ledger is incomplete (it is
+// then unaccounted-silence whatever it holds, and no budget admits it), or it
+// composes above the declared budget.
+pub fn ll_refused() -> bool with Mut, Panic, Div {
+    ll_overflowed() || ll_over_budget()
+}
+
+// The first event, in ledger order, whose own grade is above the budget; -1
+// when there is none.  Composition is the least upper bound of the order the
+// budget is compared in, so a ledger over budget has such an event unless the
+// excess comes from a stage record alone.
+fn ll_first_offender() -> i64 with Mut, Panic, Div {
+    if LL_BUD_RANK < 0 { return -1 }
+    ll_sort_events()
+    var k: i64 = 0
+    while k < LL_EV_N {
+        let e = LL_SORT_A[k as usize]
+        if !ll_le(LL_EV_RANK[e as usize], LL_EV_BITS[e as usize], LL_BUD_RANK, LL_BUD_BITS) { return e }
+        k = k + 1
+    }
+    -1
+}
+
+// The refusal, as the text that follows `error[E448]: loss budget exceeded: `
+// (the driver prints that head as one literal, which is what the diagnostic
+// identity gate reads as the meaning of the code):
+//   composed <grade>, budget <grade>; first offending event pass=<name>
+//   fn=<index> site=<site>
+// An incomplete ledger is reported as composed unaccounted-silence with the
+// pseudo-pass ledger_overflow (capacity) or ledger_inconsistent (brackets,
+// stages).
+pub fn ll_refusal_text() -> string with Mut, Panic, Div, Alloc {
+    var c = ll_composed()
+    var off: i64 = -1
+    if ll_overflowed() { c = (5, 0) } else { off = ll_first_offender() }
+    LL_OUT_N = 0
+    ll_put_str("composed ")
+    ll_put_grade(c.0, c.1)
+    ll_put_str(", budget ")
+    ll_put_budget()
+    ll_put_str("; first offending event pass=")
+    if LL_OVERFLOW != 0 {
+        ll_put_str("ledger_overflow fn=-1 site=-1")
+    } else if LL_MISUSE != 0 {
+        ll_put_str("ledger_inconsistent fn=-1 site=-1")
+    } else if off < 0 {
+        ll_put_str("none fn=-1 site=-1")
+    } else {
+        ll_put_str(ll_pass_name(LL_EV_PASS[off as usize]))
+        ll_put_str(" fn=")
+        ll_put_i64(LL_EV_FN[off as usize])
+        ll_put_str(" site=")
+        ll_put_i64(LL_EV_SITE[off as usize])
+    }
+    str_from_bytes(LL_OUT, LL_OUT_N)
 }
 
 // Literal support is Task 7; until then the literal counters are zero, no
