@@ -69,11 +69,24 @@ grep -Fx 'P2_INCOMPLETE reason=8' "$work/log"
 if grep -q P2_VERIFIED "$work/log"; then exit 1; fi
 # The knowledge bridge can leave empty stubs. Even when native emission
 # refuses those stubs, the preceding IR witness must reject reassignment.
-timeout 120 "$raw" --native-compile "$fixtures/direct/bridge.sio" -o "$work/bridge" >"$work/log" 2>&1 || {
-    grep -Fxq 'NATIVE_REFUSAL_SUMMARY empty_stub_ud2=2' "$work/log"
+check_ir() {
+    local src=$1 expected=$2 stubs=$3
+    timeout 120 "$raw" --native-compile "$src" -o "$work/probe" >"$work/log" 2>&1 || {
+        grep -Fxq "NATIVE_REFUSAL_SUMMARY empty_stub_ud2=$stubs" "$work/log" || { cat "$work/log"; exit 1; }
+    }
+    grep -Fx "$expected" "$work/log" || { cat "$work/log"; exit 1; }
+    [[ $(grep -Ec '^P2_(VERIFIED|INCOMPLETE)' "$work/log") == 1 ]]
 }
-grep -Fx 'P2_INCOMPLETE reason=8' "$work/log"
-if grep -q P2_VERIFIED "$work/log"; then exit 1; fi
+check_ir "$fixtures/direct/bridge.sio" 'P2_INCOMPLETE reason=8' 2
+cp -R "$fixtures/direct" "$work/shadow"
+echo 'fn unrelated(select: i64) -> i64 { select }' >> "$work/shadow/pfi_a.sio"
+check_ir "$work/shadow/main.sio" 'P2_INCOMPLETE reason=4' 3
+cp -R "$fixtures/single" "$work/dead"
+cat >> "$work/dead/pfi_a.sio" <<'SIO'
+fn unused() -> i64 { select::<i64>(1, 2) }
+fn parked<T>(x: T) -> T { x }
+SIO
+check_ir "$work/dead/main.sio" 'P2_VERIFIED count=2' 2
 run --native-compile "$fixtures/single/main.sio" -o "$work/single" -O
 grep -Fx 'P2_VERIFIED count=2' "$work/log"
 if grep -q P2_INCOMPLETE "$work/log"; then exit 1; fi
