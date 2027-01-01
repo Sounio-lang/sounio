@@ -5263,8 +5263,9 @@ var LOWER_WIDE_RET_SIGNED: i64 = 0
 // read while its locals are still in scope (the fn-body tail is the last one
 // written before the implicit return).
 // Request (-1) a conditional print summary from the next if or block.
-// Union the value paths: ordinary (1), binary128 handle (2), unsupported
-// wide (4). Only a union of exactly 2 may reach the binary128 formatter.
+// Union the paths while local bindings are in scope. Unknown = 1, binary128
+// handle = 2, unsupported wide = 4, f64 = 8, string = 16, i64 = 32, u64 = 64.
+// Only a union of exactly 2 may reach the binary128 formatter.
 var LOWER_PRINT_JOIN: i64 = 0
 var LOWER_BLOCK_TAIL_WIDE_BITS: i64 = 0
 var LOWER_BLOCK_TAIL_WIDE_SIGNED: i64 = 0
@@ -34362,15 +34363,29 @@ impl Lowerer {
     fn print_arm_kind_ref(self, e: &Expr) -> i64 with Mut, Panic, Div, Alloc {
         if (*e).kind == ExprKind::ExprIf || (*e).kind == ExprKind::ExprBlock { return -1 }
         // Ordinary argument lowering does not turn a bare literal into a handle.
-        if !self.expr_result_is_wide_float_ref(e) { return 1 }
-        if self.lower_f128_value_ready_ref(e) { return 2 }
-        4
+        let kind = self.expr_result_scalar_kind_ref(e)
+        if kind == 5 || self.expr_result_is_wide_float_ref(e) {
+            if self.lower_f128_value_ready_ref(e) { return 2 }
+            return 4
+        }
+        if kind == 2 { return 8 }
+        if kind == 3 || self.expr_result_is_string_ref(e) { return 16 }
+        if kind == 1 {
+            if self.expr_result_is_unsigned_int_ref(e) { return 64 }
+            return 32
+        }
+        1
     }
 
     fn println_dispatch_name(self, args: &Option<Box<ExprList>>, arms: i64) -> Name with Mut, Panic, Div, Alloc {
         match *args {
             Some(list) => {
-                let sk = if arms > 1 { 5 } else { self.expr_result_scalar_kind_ref(&(*list).head) }
+                if arms == 8 { return make_name("print_f64") }
+                if arms == 16 { return make_name("print") }
+                if arms == 32 { return make_name("print_int") }
+                if arms == 64 { return make_name("print_u64") }
+                let sk = if arms == 0 { self.expr_result_scalar_kind_ref(&(*list).head) }
+                         else if (arms & 6) != 0 { 5 } else { 0 }
                 if sk == 1 {
                     if self.expr_result_is_unsigned_int_ref(&(*list).head) {
                         make_name("print_u64")
@@ -34383,7 +34398,7 @@ impl Lowerer {
                 // operand may be passed to the binary128 formatter.
                 } else if sk == 5 && (arms == 2 || (arms == 0 && self.lower_f128_value_ready_ref(&(*list).head))) {
                     make_name("println_f128")
-                } else if sk == 3 || (sk != 5 && self.expr_result_is_string_ref(&(*list).head)) {
+                } else if sk == 3 || (arms == 0 && sk != 5 && self.expr_result_is_string_ref(&(*list).head)) {
                     make_name("print")
                 } else {
                     // The name is deliberately numeric as a poison-safe fallback:
