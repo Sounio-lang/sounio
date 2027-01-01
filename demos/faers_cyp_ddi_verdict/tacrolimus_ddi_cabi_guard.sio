@@ -1,0 +1,97 @@
+// Multi-module clinical C-ABI guardrail for Tacrolimus + Sirolimus CYP3A4 DDI.
+// Exported as a boundary-attested SysV x86-64 shared library (`build --shared`).
+// All public functions take and return scalar SysV values only; the imported
+// darwin_pbpk::core::pbpk28_params module stays private to the internal text section.
+
+use darwin_pbpk::core::pbpk28_params::*
+
+fn tac_inputs_valid(
+    trough_lo: f64,
+    trough_hi: f64,
+    siro_ng_ml: f64,
+    cyp3a4_inhib_lo: f64,
+    cyp3a4_inhib_hi: f64
+) -> bool {
+    if !(trough_lo >= 0.0) || !(trough_hi >= 0.0) || !(siro_ng_ml >= 0.0) {
+        return false
+    }
+    if !(cyp3a4_inhib_lo >= 1.0) || !(cyp3a4_inhib_hi >= 1.0) {
+        return false
+    }
+    if !(trough_hi <= 200.0) || !(siro_ng_ml <= 200.0) || !(cyp3a4_inhib_hi <= 20.0) {
+        return false
+    }
+    if trough_hi < trough_lo || cyp3a4_inhib_hi < cyp3a4_inhib_lo {
+        return false
+    }
+    true
+}
+
+fn tac_ddi_boost(siro_ng_ml: f64) -> f64 {
+    1.0 + (0.45 * siro_ng_ml) / (10.0 + siro_ng_ml)
+}
+
+pub fn sounio_tac_pbox_lo_ng_ml(
+    trough_lo: f64,
+    trough_hi: f64,
+    siro_ng_ml: f64,
+    cyp3a4_inhib_lo: f64
+) -> f64 {
+    if !tac_inputs_valid(trough_lo, trough_hi, siro_ng_ml, cyp3a4_inhib_lo, cyp3a4_inhib_lo) {
+        return -1.0
+    }
+    trough_lo * tac_ddi_boost(siro_ng_ml) * cyp3a4_inhib_lo
+}
+
+pub fn sounio_tac_pbox_hi_ng_ml(
+    trough_lo: f64,
+    trough_hi: f64,
+    siro_ng_ml: f64,
+    cyp3a4_inhib_hi: f64
+) -> f64 {
+    if !tac_inputs_valid(trough_lo, trough_hi, siro_ng_ml, cyp3a4_inhib_hi, cyp3a4_inhib_hi) {
+        return -1.0
+    }
+    trough_hi * tac_ddi_boost(siro_ng_ml) * cyp3a4_inhib_hi
+}
+
+// Verdict codes:
+//   0  AUTHORIZED              ([lo_eff, hi_eff] subseteq [5.0, 15.0] and width <= 8.0)
+//   2  ALERT_SUPRATHERAPEUTIC  (hi_eff > 15.0)
+//   3  ALERT_SUBTHERAPEUTIC    (lo_eff < 5.0)
+//   4  ALERT_EPISTEMIC_WIDTH   (hi_eff - lo_eff > 8.0)
+//  -1  REFUSED_INVALID_INPUT   (NaN, negative, inverted, or out-of-range inputs)
+pub fn sounio_tac_guardrail_verdict(
+    trough_lo: f64,
+    trough_hi: f64,
+    siro_ng_ml: f64,
+    cyp3a4_inhib_lo: f64,
+    cyp3a4_inhib_hi: f64
+) -> i64 {
+    if !tac_inputs_valid(trough_lo, trough_hi, siro_ng_ml, cyp3a4_inhib_lo, cyp3a4_inhib_hi) {
+        return -1
+    }
+    let boost = tac_ddi_boost(siro_ng_ml)
+    let lo_eff = trough_lo * boost * cyp3a4_inhib_lo
+    let hi_eff = trough_hi * boost * cyp3a4_inhib_hi
+    if hi_eff > 15.0 {
+        return 2
+    }
+    if lo_eff < 5.0 {
+        return 3
+    }
+    if (hi_eff - lo_eff) > 8.0 {
+        return 4
+    }
+    0
+}
+
+pub fn sounio_tac_pbpk28_anchor_tag() -> i64 {
+    let _s = pbpk28_state_zero()
+    let kp = pbpk28_rapamycin_fullvd_kp_factor()
+    (kp * 1000000.0 + 0.5) as i64
+}
+
+pub fn sounio_tac_sporos_prov_tag() -> i64 {
+    6401329534552970379
+}

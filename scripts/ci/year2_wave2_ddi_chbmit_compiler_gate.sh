@@ -283,4 +283,90 @@ open(sys.argv[2], "wb").write(b)
 cat "$TMP/router.out"
 grep -qF "GRAND_FEDERATION_YEAR2_WAVE2_OK cohorts=20 domains=8 evd_records=22 human_subjects=1819 chbmit_seizures=58 semantic_edges=2837 drugbank_cases=85042 fano_orbits=30" "$TMP/router.out" || gate_fail "missing GRAND_FEDERATION_YEAR2_WAVE2_OK"
 
+echo "=== [6/6] Boundary-Attested Multi-Module Clinical C-ABI Shared Library ==="
+CABI_WS="$TMP/cabi_ws"
+mkdir -p "$CABI_WS/demos" "$CABI_WS/stdlib/darwin_pbpk/core" "$CABI_WS/evidence"
+cp "$ROOT/demos/faers_cyp_ddi_verdict/tacrolimus_ddi_cabi_guard.sio" "$CABI_WS/demos/tacrolimus_ddi_cabi_guard.sio"
+cp "$ROOT/stdlib/darwin_pbpk/core/pbpk28_params.sio" "$CABI_WS/stdlib/darwin_pbpk/core/pbpk28_params.sio"
+cat >"$CABI_WS/science-rings.tsv" <<'TSV'
+path	ring	evidence_status	context_of_use	visibility	enforcement	next_gate	allowed_claim_classes	evidence_refs	declared_by	declared_at	review_state
+stdlib/darwin_pbpk	scientific-package	passes-gate	tacrolimus cyp3a4 ddi c-abi guard	public	strict	package-boundary-receipt	compile|runtime|validated_research	gate:year2_wave2_ddi_chbmit_compiler_gate	SOUNIO-SCIENCE-RESEARCH-BOUNDARY	2027-01-01	reviewed
+demos	research	prospective	tacrolimus cyp3a4 ddi c-abi guard	public	strict	package-boundary-receipt	compile|runtime|validated_research	gate:year2_wave2_ddi_chbmit_compiler_gate	SOUNIO-SCIENCE-RESEARCH-BOUNDARY	2027-01-01	reviewed
+TSV
+printf 'year2_wave2_ddi_chbmit_compiler_gate\n' >"$CABI_WS/evidence/gate.txt"
+SRC_SHA="$(sha256sum "$CABI_WS/demos/tacrolimus_ddi_cabi_guard.sio" | awk '{print $1}')"
+PKG_SHA="$(sha256sum "$CABI_WS/science-rings.tsv" | awk '{print $1}')"
+COMP_SHA="$(sha256sum "$RAW_BIN" | awk '{print $1}')"
+GATE_SHA="$(sha256sum "$CABI_WS/evidence/gate.txt" | awk '{print $1}')"
+cat >"$CABI_WS/claim.toml" <<TOML
+schema = "sounio.claim-contract.v1"
+claim-id = "tacrolimus.cyp3a4.ddi.cabi.guard.v1"
+requested-class = "validated_research"
+context-of-use = "tacrolimus cyp3a4 ddi c-abi guard"
+root-artifact = "demos/tacrolimus_ddi_cabi_guard.sio"
+
+[[evidence]]
+type = "source"
+ref = "demos/tacrolimus_ddi_cabi_guard.sio"
+sha256 = "$SRC_SHA"
+
+[[evidence]]
+type = "package"
+ref = "science-rings.tsv"
+sha256 = "$PKG_SHA"
+
+[[evidence]]
+type = "compiler"
+ref = "$(basename "$RAW_BIN")"
+sha256 = "$COMP_SHA"
+
+[[evidence]]
+type = "gate"
+ref = "evidence/gate.txt"
+sha256 = "$GATE_SHA"
+TOML
+
+SOUNIO_STDLIB_PATH="$CABI_WS/stdlib" \
+MADAROS_RAW_BIN="$RAW_BIN" \
+SOUNIO_MADAROS_BIN="$RAW_BIN" \
+./bin/souc \
+    --science-boundary strict \
+    --science-manifest "$CABI_WS/science-rings.tsv" \
+    --claim-contract "$CABI_WS/claim.toml" \
+    --emit-boundary-receipt "$CABI_WS/guard.receipt.json" \
+    build "$CABI_WS/demos/tacrolimus_ddi_cabi_guard.sio" \
+    --shared -o "$CABI_WS/libtacrolimus_ddi_guard.so" >"$TMP/cabi_build.log" 2>&1 || {
+    cat "$TMP/cabi_build.log" >&2; gate_fail "strict boundary-attested --shared build failed"
+}
+python3 "$ROOT/tools/science_boundary/attestor.py" verify \
+    --receipt "$CABI_WS/guard.receipt.json" \
+    --root "$CABI_WS" \
+    --compiler "$RAW_BIN" \
+    --elf "$CABI_WS/libtacrolimus_ddi_guard.so" >"$TMP/cabi_verify.out"
+grep -qF "PACKAGE_BOUNDARY_RECEIPT_VERIFY_PASS" "$TMP/cabi_verify.out" || gate_fail "guard receipt failed verify"
+
+readelf -Ws "$CABI_WS/libtacrolimus_ddi_guard.so" >"$TMP/cabi_syms.txt"
+grep -Eq 'FUNC +GLOBAL .* sounio_tac_guardrail_verdict$' "$TMP/cabi_syms.txt" || gate_fail "missing global sounio_tac_guardrail_verdict"
+if grep -Eq 'FUNC +GLOBAL .* pbpk28_state_zero$' "$TMP/cabi_syms.txt"; then
+    gate_fail "dependency pub fn pbpk28_state_zero leaked as GLOBAL export"
+fi
+readelf -dW "$CABI_WS/libtacrolimus_ddi_guard.so" >"$TMP/cabi_dyn.txt"
+if grep -Fq TEXTREL "$TMP/cabi_dyn.txt"; then
+    gate_fail "libtacrolimus_ddi_guard.so contains TEXTREL"
+fi
+
+gcc -O2 -Wall -Wextra -Werror -pthread \
+    "$ROOT/tests/oracles/tacrolimus_ddi_cabi_host.c" \
+    -L"$CABI_WS" -ltacrolimus_ddi_guard -Wl,-rpath,"$CABI_WS" -lm \
+    -o "$TMP/tac_cabi_host"
+"$TMP/tac_cabi_host" >"$TMP/tac_cabi_host.out"
+cat "$TMP/tac_cabi_host.out"
+grep -qF "TACROLIMUS_CABI_C_PTHREAD_PASS threads=4 evals=512" "$TMP/tac_cabi_host.out" || gate_fail "C pthread host failed"
+
+python3 "$ROOT/demos/faers_cyp_ddi_verdict/verify_cabi_guard_ctypes.py" \
+    "$CABI_WS/libtacrolimus_ddi_guard.so" \
+    "$CABI_WS/guard.receipt.json" >"$TMP/tac_cabi_ctypes.out"
+cat "$TMP/tac_cabi_ctypes.out"
+grep -qF "TACROLIMUS_CABI_CTYPES_PASS nodes=2" "$TMP/tac_cabi_ctypes.out" || gate_fail "Python ctypes verifier failed"
+
 echo "YEAR2_WAVE2_DDI_CHBMIT_COMPILER_GATE_OK"

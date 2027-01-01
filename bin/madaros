@@ -250,8 +250,8 @@ Usage:
   madaros info                          print resolution path
   madaros check <source.sio|project-dir>
                                       parse, resolve and typecheck
-  madaros build <source.sio|project-dir> [-o OUT] [--backend native|gpu]
-                                      compile source to native ELF or GPU artifact
+  madaros build <source.sio|project-dir> [--shared|--obj] [-o OUT] [--backend native|gpu]
+                                      compile source to native ELF, shared library (.so), object (.o), or GPU artifact
   madaros compile <source.sio|project-dir> [-o OUT]
                                       alias for build
   madaros run <source.sio|project-dir> [-- program-args...]
@@ -630,7 +630,9 @@ _run_raw_check() {
 }
 
 _parse_build_options() {
-  BUILD_OUT="a.out"
+  BUILD_OUT=""
+  BUILD_OUT_EXPLICIT=0
+  BUILD_EMIT_KIND="exe"
   BUILD_BACKEND="native"
   BUILD_TARGET="native"
   BUILD_GPU_TARGET="cuda-sm80"
@@ -653,7 +655,24 @@ _parse_build_options() {
           return 2
         fi
         BUILD_OUT="$2"
+        BUILD_OUT_EXPLICIT=1
         shift 2
+        ;;
+      --shared)
+        if [[ "$BUILD_EMIT_KIND" == "obj" ]]; then
+          echo "error: madaros build: --shared and --obj are mutually exclusive" >&2
+          return 2
+        fi
+        BUILD_EMIT_KIND="shared"
+        shift
+        ;;
+      --obj)
+        if [[ "$BUILD_EMIT_KIND" == "shared" ]]; then
+          echo "error: madaros build: --shared and --obj are mutually exclusive" >&2
+          return 2
+        fi
+        BUILD_EMIT_KIND="obj"
+        shift
         ;;
       --backend)
         if [[ $# -lt 2 ]]; then
@@ -720,6 +739,17 @@ _parse_build_options() {
       return 2
       ;;
   esac
+  if [[ "$BUILD_BACKEND" == "gpu" && "$BUILD_EMIT_KIND" != "exe" ]]; then
+    echo "error: madaros build: --shared/--obj require --backend native" >&2
+    return 2
+  fi
+  if [[ "$BUILD_OUT_EXPLICIT" -eq 0 ]]; then
+    case "$BUILD_EMIT_KIND" in
+      shared) BUILD_OUT="liba.so" ;;
+      obj) BUILD_OUT="a.o" ;;
+      *) BUILD_OUT="a.out" ;;
+    esac
+  fi
 }
 
 _compile_source_to_artifact() {
@@ -758,6 +788,35 @@ _compile_source_to_artifact() {
   if [[ ! "$native_timeout" =~ ^[1-9][0-9]{0,2}$ ]] || (( native_timeout > 600 )); then
     echo "error: madaros build: MADAROS_NATIVE_COMPILE_TIMEOUT_SECONDS must be an integer from 1 to 600" >&2
     return 2
+  fi
+  if [[ "${BUILD_EMIT_KIND:-exe}" == "shared" || "${BUILD_EMIT_KIND:-exe}" == "obj" ]]; then
+    local raw_flag="--emit-obj"
+    [[ "$BUILD_EMIT_KIND" == "shared" ]] && raw_flag="--emit-so"
+    local target_args=()
+    if [[ "$BUILD_TARGET" != "native" ]]; then
+      target_args+=(--target "$BUILD_TARGET")
+    fi
+    set +e
+    ( ulimit -v "$MADAROS_VMEM_LIMIT_KB" 2>/dev/null || true
+      exec timeout "$native_timeout" "$RAW_MADAROS" "$raw_flag" "$src" "${target_args[@]}" -o "$out" )
+    rc=$?
+    set -e
+    if [[ $rc -ne 0 ]]; then
+      echo "error: madaros build: compiler exited with status $rc" >&2
+      if [[ -s "$out" ]]; then
+        echo "error: madaros build: discarding partial artifact at $out" >&2
+        rm -f "$out"
+      fi
+      return "$rc"
+    fi
+    if [[ ! -s "$out" ]]; then
+      echo "error: madaros build: compiler produced no artifact at $out" >&2
+      return 1
+    fi
+    if [[ "$BUILD_EMIT_KIND" == "shared" ]]; then
+      chmod +x "$out"
+    fi
+    return 0
   fi
   set +e
   local native_extra=()
@@ -1054,7 +1113,7 @@ case "$1" in
     fi
     if [[ "$SCIENCE_BOUNDARY_MODE" == "strict" ]]; then
       case "$1" in
-        --native-v2-*|*.sio)
+        --native-v2-*|--emit-so|--emit-obj|*.sio)
           echo "error[E-SRB-000]: strict science boundary cannot attest raw compiler pass-through; use 'madaros build'" >&2
           exit 1
           ;;

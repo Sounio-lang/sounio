@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
 import hashlib
 import importlib.util
@@ -1050,6 +1051,101 @@ def assert_receipts_and_elf(root: Path) -> None:
     )
     check(not legacy_bypass_elf.exists(), "forced lean_single bypass emitted an ELF")
     check("E-SRB-000" in legacy_bypass.stderr, "forced lean_single bypass lacks E-SRB-000")
+
+    for raw_flag, suffix in (("--emit-so", "raw.so"), ("--emit-obj", "raw.o")):
+        raw_out = root / suffix
+        raw_res = run(
+            [
+                str(MADAROS),
+                "--science-boundary",
+                "strict",
+                "--science-manifest",
+                str(manifest),
+                raw_flag,
+                str(hello),
+                "-o",
+                str(raw_out),
+            ],
+            expected=1,
+        )
+        check(not raw_out.exists(), f"strict raw {raw_flag} bypass emitted an artifact")
+        check("E-SRB-000" in raw_res.stderr, f"strict raw {raw_flag} bypass lacks E-SRB-000")
+
+    legacy_so = root / "legacy.so"
+    legacy_so_res = run(
+        [
+            str(SOUC),
+            "build",
+            str(hello),
+            "--shared",
+            "-o",
+            str(legacy_so),
+        ],
+        expected=1,
+        env=legacy_env,
+    )
+    check(not legacy_so.exists(), "forced lean_single --shared emitted an artifact")
+    check("E-SRB-BACKEND-001" in legacy_so_res.stderr, "forced lean_single --shared lacks E-SRB-BACKEND-001")
+
+    cabi_src = write(root / "cabi_triple.sio", "pub fn cabi_triple(x: i64) -> i64 { x * 3 }\n")
+    cabi_so = root / "libcabi_triple.so"
+    cabi_receipt = root / "libcabi_triple.json"
+    run(
+        [
+            str(SOUC),
+            "--science-boundary",
+            "strict",
+            "--science-manifest",
+            str(manifest),
+            "--emit-boundary-receipt",
+            str(cabi_receipt),
+            "build",
+            str(cabi_src),
+            "--shared",
+            "-o",
+            str(cabi_so),
+        ]
+    )
+    check(cabi_so.is_file() and os.access(cabi_so, os.X_OK), "strict build --shared emitted no .so")
+    cabi_verify = run(
+        [
+            sys.executable,
+            str(ATTESTOR),
+            "verify",
+            "--receipt",
+            str(cabi_receipt),
+            "--root",
+            str(root),
+            "--compiler",
+            str(RAW_MADAROS),
+            "--elf",
+            str(cabi_so),
+        ]
+    )
+    check("PACKAGE_BOUNDARY_RECEIPT_VERIFY_PASS" in cabi_verify.stdout, "strict --shared receipt did not verify")
+    lib = ctypes.CDLL(str(cabi_so))
+    lib.cabi_triple.argtypes = [ctypes.c_int64]
+    lib.cabi_triple.restype = ctypes.c_int64
+    check(lib.cabi_triple(14) == 42, "strict --shared library returned wrong cabi_triple(14)")
+
+    rejected_so = reject_root / "stale-rejected.so"
+    rejected_so.write_text("stale", encoding="ascii")
+    run(
+        [
+            str(MADAROS),
+            "--science-boundary",
+            "strict",
+            "--science-manifest",
+            str(reject_manifest),
+            "build",
+            str(reject_src),
+            "--shared",
+            "-o",
+            str(rejected_so),
+        ],
+        expected=1,
+    )
+    check(not rejected_so.exists(), "strict --shared rejection left a stale .so")
 
     advisory_manifest = write_policy(
         root,
