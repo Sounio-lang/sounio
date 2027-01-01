@@ -45,6 +45,7 @@ it fixes anything. Line numbers are as measured at `3868c1805`.
 | KL-22 | Madaros x86-64 `tan(x)` for `|x| >= 2^50` returns NaN (no Payne-Hanek reduction); atan, atan2, asin, acos, tanh, ln are total | madaros |
 | KL-18 | `Hyper<…>` CPU values: Madaros fail-closed; lean_single prints a wrong value (seed) | both |
 | KL-17 | #2773 same-named items across modules: fns resolved per module on both engines; differing same-named structs refused instead of kept apart | both (types) |
+| KL-24 | type aliases in the lowerer: f64/f32 scalar aliases, f64 refinements and one-level float-array aliases CLOSED (2027-01-01); aliases of fn types, `Option<f64>`, nested arrays and the by-value copy of an array alias are silently wrong; tuple aliases and `println` of an integer alias are refused | madaros |
 
 ## Ledger
 
@@ -830,6 +831,105 @@ it fixes anything. Line numbers are as measured at `3868c1805`.
 - **Not covered.** Function instances made by the specializer (`__sp_…`) use
   their own length-prefixed key and their own refusal ("generic
   specialization cannot be represented safely").
+
+### KL-24 — type aliases and refinements in the lowerer
+
+- Engine: `madaros`. The checker resolves `type A = T` to `T`. The lowerer
+  does not: it classifies a type by its spelling (`self-hosted/ir/lower.sio`),
+  and a spelling it does not recognise is an integer word, silently.
+- **Scalar float aliases, refinements of f64, one-level float-array aliases —
+  CLOSED (2027-01-01).** `type Real = f64` (also `f32`, a unit, a refinement
+  `{ p: f64 | .. }`, or an alias of one of these) and `type V2 = [f64; 2]` are
+  registered per declaring module by `lower_use_modules_collect` and answered
+  by `lower_type_expr_is_f64`, `lower_name_is_f64_scalar_type` and
+  `lower_type_expr_is_array_of_f64`. A refinement written in place
+  (`x: { p: f64 | p >= 0.0 }`) and `*x` for `x: &kg` or `x: &Real` are floats
+  too. Before: `fn twice(x: Real) -> Real { x + x }` returned the bits of
+  +inf for `twice(1.5)` (`9218868437227405312`; 3.0 is `4613937818241073152`).
+  Pins: `tests/run-pass/f64_type_alias_arithmetic.sio`,
+  `tests/run-pass/f64_type_alias_println_and_ref_write.sio`.
+- **Alias of another float-carrying type — OPEN, silent wrong value.** Each
+  program below prints `9218868437227405312` (the two bit words of 1.5 added
+  as integers) and exits 0; `4613937818241073152` is expected, and is what the
+  same program prints with the alias written out.
+
+  ```sounio
+  type F = fn(f64) -> f64
+  fn dbl(x: f64) -> f64 { x + x }
+  fn apply(f: F, x: f64) -> f64 { f(x) + f(x) }
+  fn main() -> i32 with IO { println(f64_to_bits(apply(dbl, 0.75)) as i64); 0 }
+  ```
+
+  ```sounio
+  type Of = Option<f64>
+  fn get(o: Of) -> f64 { match o { Some(v) => v + v, None => 0.0 } }
+  fn main() -> i32 with IO { println(f64_to_bits(get(Some(1.5))) as i64); 0 }
+  ```
+
+  ```sounio
+  type M2 = [[f64; 2]; 2]
+  fn tr(m: M2) -> f64 { m[0][0] + m[1][1] }
+  fn main() -> i32 with IO {
+      let m: [[f64; 2]; 2] = [[1.5, 0.0], [0.0, 1.5]]
+      println(f64_to_bits(tr(m)) as i64)
+      0
+  }
+  ```
+
+  Pins (known-failure): `tests/run-pass/kl24_alias_fn_type_result.sio`,
+  `tests/run-pass/kl24_alias_option_f64_payload.sio`,
+  `tests/run-pass/kl24_alias_nested_f64_array.sio`.
+- **By-value parameter typed by an array alias — OPEN, silent wrong value.**
+  The copy a by-value `[T; N]` parameter gets on entry is decided from the
+  length in its type expression, which the alias does not spell; the callee
+  writes into the caller's array. The program prints `11` then `6`; `11` then
+  `5` is expected and is what `v: [i64; 2]` prints. `type V2 = [f64; 2]`
+  behaves the same. Pin (known-failure):
+  `tests/run-pass/kl24_alias_array_param_copy.sio`.
+
+  ```sounio
+  type I2 = [i64; 2]
+  fn bump(v: I2) -> i64 with Mut { var w = v; w[0] = w[0] + 1; w[0] + w[1] }
+  fn main() -> i32 with IO, Mut {
+      let a: [i64; 2] = [5, 5]
+      let r: i64 = bump(a)
+      println(r)
+      println(a[0])
+      0
+  }
+  ```
+- **Tuple alias as a parameter — refused.** `souc build` exits 1 with "2
+  field access(es) whose index is not in the layout table"; the program
+  should print `4613937818241073152`. Pin: none.
+
+  ```sounio
+  type Pair = (f64, f64)
+  fn sum(p: Pair) -> f64 { p.0 + p.1 }
+  fn main() -> i32 with IO {
+      let p: Pair = (1.5, 1.5)
+      println(f64_to_bits(sum(p)) as i64)
+      0
+  }
+  ```
+- **`println` of a call result typed by an integer alias — refused.** `souc
+  build` exits 1 with "cannot safely lower print/println argument with
+  unresolved scalar kind in function `main`"; the program should print `42`.
+  Binding the result first (`let a: i64 = twice(21)`) works. Pin: none.
+
+  ```sounio
+  type Idx = i64
+  fn twice(x: Idx) -> Idx { x + x }
+  fn main() -> i32 with IO { println(twice(21)); 0 }
+  ```
+- **Checker: alias chains declared in reverse order, and aliases used across
+  modules — refused.** `type A2 = A1`, `type A1 = A0`, `type A0 = f64` in that
+  order leaves `A2` opaque (E004 on `x + x` for `x: A2`, E009 at the call);
+  one step (`type B = A` before `type A = f64`) and any chain declared target
+  first are accepted. A function of an importing module whose signature uses
+  an imported alias (`use m::{Real}`, `fn twice(x: Real) -> Real { x + x }`)
+  is refused with E008 "expected Real, found f64" and E009 at the call. A
+  function declared with the alias in its own module and called from another
+  is accepted and correct. Pin: none.
 
 ## Registry-governed, not rungs
 
