@@ -698,6 +698,9 @@ fn main() -> i64 with IO {
 }
 SIO
 check '35 42'
+# Reverse the specialization order without changing the expected result.
+sed -i 's/print_int(get::<i64>(q))/print_int(first)/;s/let v = get::<f64>(p)/let first = get::<i64>(q) let v = get::<f64>(p)/' "$file"
+check '35 42'
 cat >"$file" <<'SIO'
 struct S { n:f64 }
 fn f(p:S) -> f64 {
