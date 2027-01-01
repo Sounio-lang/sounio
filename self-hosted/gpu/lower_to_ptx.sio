@@ -1752,6 +1752,34 @@ fn gpu_refuse_unlowered(buf: PtxBuf, opcode_name: string) -> PtxBuf with IO, Mut
     buf
 }
 
+// First shift contract: a constant count proven in range during HLIR lowering.
+fn gpu_lower_const_shift(buf: PtxBuf, op: GpuOp) -> PtxBuf with IO, Mut, Panic, Div, Alloc {
+    let is32 = op.ty == GpuType::GpuU32 || op.ty == GpuType::GpuI32
+    let is64 = op.ty == GpuType::GpuU64 || op.ty == GpuType::GpuI64
+    let width: i64 = if is32 { 32 } else { 64 }
+    if (!is32 && !is64) || op.rhs_reg >= 0 || op.rhs_imm < 0 || op.rhs_imm >= width {
+        return gpu_refuse_unlowered(buf, "shift requires an in-range constant count")
+    }
+    let opcode = if op.opcode == GpuOpcode::GpuShl {
+        if is64 { "shl.b64" } else { "shl.b32" }
+    } else if op.opcode == GpuOpcode::GpuShr {
+        if is64 { "shr.u64" } else { "shr.u32" }
+    } else {
+        if is64 { "shr.s64" } else { "shr.s32" }
+    }
+    let dst = if is64 { gpu_reg_u64(op.dst_reg) } else { gpu_reg_u32(op.dst_reg) }
+    let lhs = if is64 { gpu_reg_u64(op.lhs_reg) } else { gpu_reg_u32(op.lhs_reg) }
+    var out = ptx_push_str(buf, "    ")
+    out = ptx_push_str(out, opcode)
+    out = ptx_push_str(out, " ")
+    out = ptx_push_str(out, dst)
+    out = ptx_push_str(out, ", ")
+    out = ptx_push_str(out, lhs)
+    out = ptx_push_str(out, ", ")
+    out = gpu_push_i64(out, op.rhs_imm)
+    ptx_push_str(out, ";\n")
+}
+
 // Lower a single GPU operation to PTX
 fn gpu_lower_op(buf: PtxBuf, op: GpuOp, kernel: GpuKernelIr) -> PtxBuf with IO, Mut, Panic, Div, Alloc {
     // Struct-first representation avoids enum field destructuring in the
@@ -2513,6 +2541,8 @@ fn gpu_lower_op(buf: PtxBuf, op: GpuOp, kernel: GpuKernelIr) -> PtxBuf with IO, 
                 GpuType::GpuF64 => ptx_opcode_ld_global_f64(),
                 GpuType::GpuI32 => ptx_opcode_ld_global_s32(),
                 GpuType::GpuI64 => ptx_opcode_ld_global_s64(),
+                GpuType::GpuU32 => ptx_opcode_ld_global_u32(),
+                GpuType::GpuU64 => ptx_opcode_ld_global_u64(),
                 _ => ptx_opcode_ld_global_f32(),
             }
             let dst_str = match op.ty {
@@ -2520,6 +2550,8 @@ fn gpu_lower_op(buf: PtxBuf, op: GpuOp, kernel: GpuKernelIr) -> PtxBuf with IO, 
                 GpuType::GpuF64 => gpu_reg_f64(op.dst_reg),
                 GpuType::GpuI32 => gpu_reg_i32(op.dst_reg),
                 GpuType::GpuI64 => gpu_reg_i64(op.dst_reg),
+                GpuType::GpuU32 => gpu_reg_u32(op.dst_reg),
+                GpuType::GpuU64 => gpu_reg_u64(op.dst_reg),
                 _ => gpu_reg_f32(op.dst_reg),
             }
             ptx_push_predicated_mem2(
@@ -2538,6 +2570,8 @@ fn gpu_lower_op(buf: PtxBuf, op: GpuOp, kernel: GpuKernelIr) -> PtxBuf with IO, 
                 GpuType::GpuF64 => ptx_opcode_st_global_f64(),
                 GpuType::GpuI32 => ptx_opcode_st_global_s32(),
                 GpuType::GpuI64 => ptx_opcode_st_global_s64(),
+                GpuType::GpuU32 => ptx_opcode_st_global_u32(),
+                GpuType::GpuU64 => ptx_opcode_st_global_u64(),
                 _ => ptx_opcode_st_global_f32(),
             }
             let src_str = match op.ty {
@@ -2545,6 +2579,8 @@ fn gpu_lower_op(buf: PtxBuf, op: GpuOp, kernel: GpuKernelIr) -> PtxBuf with IO, 
                 GpuType::GpuF64 => gpu_reg_f64(op.src_reg),
                 GpuType::GpuI32 => gpu_reg_i32(op.src_reg),
                 GpuType::GpuI64 => gpu_reg_i64(op.src_reg),
+                GpuType::GpuU32 => gpu_reg_u32(op.src_reg),
+                GpuType::GpuU64 => gpu_reg_u64(op.src_reg),
                 _ => gpu_reg_f32(op.src_reg),
             }
             ptx_push_predicated_store_mem(
@@ -3161,6 +3197,7 @@ fn gpu_lower_op(buf: PtxBuf, op: GpuOp, kernel: GpuKernelIr) -> PtxBuf with IO, 
         GpuOpcode::GpuShflIdx => gpu_refuse_unlowered(buf, "GpuShflIdx"),
         GpuOpcode::GpuShflUp => gpu_refuse_unlowered(buf, "GpuShflUp"),
         GpuOpcode::GpuShl => {
+            if op.rhs_reg < 0 { return gpu_lower_const_shift(buf, op) }
             var out = buf
             if op.ty == GpuType::GpuU64 || op.ty == GpuType::GpuB64 || op.ty == GpuType::GpuI64 {
                 out = ptx_push_str(out, "    shl.b64 ")
@@ -3180,6 +3217,7 @@ fn gpu_lower_op(buf: PtxBuf, op: GpuOp, kernel: GpuKernelIr) -> PtxBuf with IO, 
             ptx_push_str(out, ";\n")
         }
         GpuOpcode::GpuShr => {
+            if op.rhs_reg < 0 { return gpu_lower_const_shift(buf, op) }
             var out = buf
             if op.ty == GpuType::GpuU64 || op.ty == GpuType::GpuB64 || op.ty == GpuType::GpuI64 {
                 out = ptx_push_str(out, "    shr.u64 ")
@@ -3199,6 +3237,7 @@ fn gpu_lower_op(buf: PtxBuf, op: GpuOp, kernel: GpuKernelIr) -> PtxBuf with IO, 
             ptx_push_str(out, ";\n")
         }
         GpuOpcode::GpuShra => {
+            if op.rhs_reg < 0 { return gpu_lower_const_shift(buf, op) }
             var out = buf
             if op.ty == GpuType::GpuU64 || op.ty == GpuType::GpuB64 || op.ty == GpuType::GpuI64 {
                 out = ptx_push_str(out, "    shr.s64 ")
