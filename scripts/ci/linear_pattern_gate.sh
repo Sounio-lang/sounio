@@ -1255,4 +1255,14 @@ for read in '(match h { Holder { k:x } => x }).value as i64' \
     sed -i 's/uncertainty:1.0/uncertainty:0.0/' "$file"
     check 3
 done
+# Borrowing an opaque attempt again must not expose its representation.
+for body in 'match &r { 0 => 42, _ => 0 }' 'match &r { (x,y) => 42 }' \
+            'match &r { true => 1, false => 0 }' 'let (x,y) = r 42' 'let (x,y) = &r 42'; do
+    cat >"$file" <<SIO
+fn rate(x:i64,y:i64) -> i64 { x/y }
+fn bad(r:&EvidenceAttempt<rate,S42>) -> i64 with Epistemic { $body }
+fn main() -> i64 { 0 }
+SIO
+    reject E478
+done
 echo "LINEAR_PATTERN_OK accepted=$yes rejected=$no module_visibility=passed"

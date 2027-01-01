@@ -207,6 +207,11 @@ positions. Generic instances have distinct pattern trees. When lowering
 rebuilds an imported function, the compiler associates each checked arm
 and projection with its source node and type arguments.
 
+Extra references do not expose the representation of an opaque
+attempt or failure. Scalar tests and tuple destructuring of such a
+loan produce E478. Record patterns automatically follow one reference
+to an owner. Dereference additional layers explicitly before matching.
+
 Matching a shared reference to a linear record borrows its owned
 fields. For a field binder `x` of type `&R`, both `x.n` and `(*x).n`
 read the same field. The original owner remains available after the

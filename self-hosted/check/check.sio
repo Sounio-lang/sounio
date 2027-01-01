@@ -32795,9 +32795,14 @@ fn checker_bind_user_variant_struct_pattern_inplace(c: *mut Checker, pat: Patter
 fn checker_pattern_owner_ok(st: *mut StructTable, enums: *mut EnumTable, sigs: *mut FnSigTable, kind: PatternKind, ty: TypeEntry) -> bool with Mut, Panic, Div, Alloc, IO {
     if kind == PatternKind::PatBinding || kind == PatternKind::PatWildcard { return true }
     let subject = call_ref_inner_or_self(ty)
-    // A scalar comparison cannot transfer any owned component. Check
-    // the referent as well, since a loan hides the owner's representation.
-    if checker_owned_mode(st,enums,sigs,subject,-1) == 0 { return true }
+    // Ownership is hidden by every reference layer. Inspect the ultimate
+    // referent even though pattern lowering only auto-dereferences once.
+    var owner = subject
+    while checker_borrowed_container(owner) {
+        owner = call_ref_inner_or_self(owner)
+    }
+    if checker_owned_mode(st,enums,sigs,owner,-1) == 0 { return true }
+    if checker_borrowed_container(subject) { return false }
     if subject.kind == TypeKind::TyTuple { return kind == PatternKind::PatTuple }
     if subject.kind != TypeKind::TyNamed { return false }
     if struct_table_find(st,subject.name) >= 0 { return kind == PatternKind::PatStruct }
@@ -33495,7 +33500,7 @@ fn checker_check_let_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with Mu
     if checker_name_is_destructure_temp(s.name) {
         match s.target {
             Some(marker) => {
-                if (*marker).kind == ExprKind::ExprIntLit && init_ty.kind != TypeKind::TyTuple && checker_is_linear_type_inplace(c,init_ty) {
+                if (*marker).kind == ExprKind::ExprIntLit && !checker_pattern_owner_ok((*c).structs,(*c).enums,(*c).fn_sigs,PatternKind::PatTuple,init_ty) {
                     checker_report_error_at_inplace(c,s.span,478,0,0,0)
                 }
                 if (*marker).kind == ExprKind::ExprIdent {
@@ -47917,7 +47922,7 @@ impl Checker {
         if checker_name_is_destructure_temp(s.name) {
             match s.target {
                 Some(marker) => {
-                    if (*marker).kind == ExprKind::ExprIntLit && init_ty.kind != TypeKind::TyTuple && c.is_linear_type(init_ty) {
+                    if (*marker).kind == ExprKind::ExprIntLit && !checker_pattern_owner_ok(c.structs,c.enums,c.fn_sigs,PatternKind::PatTuple,init_ty) {
                         c = c.report_error_at(s.span,478,0,0,0)
                     }
                     if (*marker).kind == ExprKind::ExprIdent {
