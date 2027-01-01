@@ -50,7 +50,7 @@ add "$(get COMMON pio4)" "[38] pi/4"
 add "$(get COMMON pio4x3)" "[39] 3*pi/4"
 fin
 
-emit mt_reg_tan_consts 28
+emit mt_reg_tan_consts 58
 add "$(get COMMON inv_pio2)" "[0] 2/pi"
 add "$(get COMMON pio2_1)" "[1] pi/2, part 1"
 add "$(get COMMON pio2_2)" "[2] pi/2, part 2"
@@ -62,6 +62,8 @@ add 0x3FE0000000000000 "[7] 0.5"
 add 0x0000000000000000 "[8] 0.0"
 i=0; for h in $(get SIN_S tab); do add "$h" "[$((9+i))] S[$i] = (-1)^($i+1)/(2*$i+3)!"; i=$((i+1)); done
 i=0; for h in $(get COS_Q tab); do add "$h" "[$((19+i))] Q[$i] = (-1)^$i/(2*$i+4)!"; i=$((i+1)); done
+i=0; for h in $(get PH_PIO2 tab); do add "$h" "[$((28+i))] PH_PIO2[$i]"; i=$((i+1)); done
+i=0; for h in $(get PH_SCALE tab); do add "$h" "[$((50+i))] PH_SCALE[$i] = 2^(-254 + 32*$i)"; i=$((i+1)); done
 fin
 
 emit mt_reg_tanh_consts 21

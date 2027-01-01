@@ -42,7 +42,7 @@ it fixes anything. Line numbers are as measured at `3868c1805`.
 | KL-16 | Hessian Tier-4 (16a–16f CLOSED; residual H-multi/non-H00 if/a64 atan2) | lean_single |
 | KL-20 | enum variants with payloads: Madaros CLOSED for non-generic enums (tagged cells, 2026-10-30); generic enums do not parse; lean_single unchanged | lean_single (+ generic enums) |
 | KL-21 | user fns named like compiler builtins: `pub` residual on Madaros; seed hijacks or rejects | both |
-| KL-22 | Madaros x86-64 `tan(x)` for `|x| >= 2^50` returns NaN (no Payne-Hanek reduction); atan, atan2, asin, acos, tanh, ln are total | madaros |
+| KL-22 | CLOSED for native x86-64 `sin`/`cos`/`tan` (exact 4-limb integer Payne–Hanek `2/π` reduction, 2027-01-01); GPU `--backend gpu` `var`-local body limit remains open | madaros |
 | KL-18 | `Hyper<…>` CPU values: Madaros fail-closed; lean_single prints a wrong value (seed) | both |
 | KL-17 | #2773 same-named items across modules: fns resolved per module on both engines; differing same-named structs refused instead of kept apart | both (types) |
 
@@ -458,17 +458,31 @@ it fixes anything. Line numbers are as measured at `3868c1805`.
   `formal/ChannelAssignmentSemantics.lean`) are a model, not a defect —
   see the history snapshot for the KAS-1 rationale.
 
-### KL-22 — `tan` for huge arguments
+### KL-22 — `sin` / `cos` / `tan` for huge arguments (CLOSED 2027-01-01)
 
-- Engine: `madaros`, x86-64. `tan`, `atan`, `atan2`, `asin`, `acos`, `tanh` and
-  `ln` are emitted by `native::math_trans` (`ln` is `log`). `tan` reduces its
-  argument by n * (pi/2 as four doubles), exact for `|x| < 2^50`. Beyond that
-  the four-part pi/2 no longer covers the quotient and the kernel returns NaN
-  instead of a wrong finite value. A Payne-Hanek reduction (about 1100 bits of
-  2/pi) removes the limit; it is not implemented. Measured maxima over 40000-point
-  grids against a `__float128` reference: atan 0.83 ulp, atan2 1.15, asin 2.02,
-  acos 1.63, tan 2.38, tanh 2.16, ln 2.75; special values are exact
-  (`scripts/dev/gen_math_trans_tests.cpp`, `tests/run-pass/math_trans_values.sio`).
+- Engine: `madaros`, x86-64. `sin`, `cos`, and `tan` now share the unified
+  `emit_builtin_mt_trig` kernel in `self-hosted/native/math_trans.sio`
+  (`emit_builtin_sin`/`emit_builtin_cos` in `codegen_x86_linux.sio` route to
+  `emit_builtin_mt_sin`/`emit_builtin_mt_cos`):
+  - `|x| < 2^28`: 4-part `212`-bit `π/2` `TwoProd` + `TwoDiff` cascade.
+  - `2^28 <= |x| < 2^1024`: exact 4-limb integer Payne–Hanek `2/π` reduction
+    over a 22-word (`1,344`-bit) rodata table (`PH_PIO2[0..21]`), 4×1 unsigned
+    multiply, exact 4-limb borrow complement on the half bit, 8 exact 32-bit
+    `cvtsi2sd` chunks accumulated in double-double, and `mf_dd_mul` by
+    `(pio2_1, pio2_2)`.
+  - Preserves signed zero (`sin(-0.0) == -0.0`, `tan(-0.0) == -0.0`), even
+    symmetry (`cos(-0.0) == 1.0`), `NaN` on `±Inf`/`NaN`, and SysV
+    callee-saved `rbx` across `mt_prologue`/`mt_epilogue`.
+  - Previously, `tan` returned `NaN` for `|x| >= 2^50` and `sin`/`cos` used a
+    77-bit Cody–Waite split with `cvtsd2si` that lost signed zero, drifted
+    silently for `2^29 <= |x| < 2^63`, and overflowed to `±inf` for `|x| >= 2^63`
+    (e.g. `sin(1e25) == -inf`, `cos(1e25) == +inf`).
+  - Pins: `tests/madaros/math_intrinsics/math_trans_values.sio`,
+    `tests/madaros/math_intrinsics/math_trans_payne_hanek_huge.sio` (all
+    binades through `DBL_MAX` + Kargl worst-case `6381956970095103 * 2^797` +
+    GUM `variance_of`/`hessian_of` at `1e16` and `1e25`),
+    `scripts/ci/madaros_current_source_f64_lowering_gate.sh` (`Pass: 7`),
+    and zero-axiom Lean 4 proof `formal/lean4/SounioPayneHanek.lean`.
 
 ### KL-20 — enum payload variants (P1.3)
 

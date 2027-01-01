@@ -29,9 +29,9 @@
 
 use native::encode::*
 use native::elf::{data_section_add_f64}
-use native::reloc::{patch_u32_le}
+use native::reloc::{add_rip_reloc, patch_u32_le}
 use native::codegen_x86_linux::{NativeCompiler}
-use native::math_ffi::{mf_ld0, mf_ld1, mf_st0, mf_ld0c, mf_ld1c, mf_mov_slot, mf_two_diff, mf_two_prod, mf_fabs_slot, mf_fneg_slot, mf_fneg_slot_if, mf_abs_bits_rbx, mf_sign_bit_rax, mf_pow2_slot}
+use native::math_ffi::{mf_ld0, mf_ld1, mf_st0, mf_ld0c, mf_ld1c, mf_mov_slot, mf_two_diff, mf_two_prod, mf_dd_add_d, mf_dd_mul, mf_fabs_slot, mf_fneg_slot, mf_fneg_slot_if, mf_abs_bits_rbx, mf_sign_bit_rax, mf_pow2_slot}
 use native::math_trans_consts::{mt_reg_atan_consts, mt_reg_tan_consts, mt_reg_tanh_consts}
 use parser::ast::{Name}
 
@@ -373,6 +373,7 @@ fn mt_prologue(nc: NativeCompiler, nslots: i64) -> NativeCompiler with Mut, Pani
     c.code = emit_push_rbp(c.code)
     c.code = emit_mov_rbp_rsp(c.code)
     c.code = emit_sub_rsp_imm32(c.code, 8 * nslots + 64)
+    c.code = emit_store_reg_rbp_disp32(c.code, 0 - (8 * nslots + 16), 3)
     c
 }
 
@@ -380,6 +381,7 @@ fn mt_epilogue(nc: NativeCompiler, out: i64, nslots: i64) -> NativeCompiler with
     var c = nc
     c = mf_ld0(c, out)
     c.code = emit_movq_rax_xmm0(c.code)
+    c.code = emit_load_rbp_disp32_rbx(c.code, 0 - (8 * nslots + 16))
     c.code = emit_add_rsp_imm32(c.code, 8 * nslots + 64)
     c.code = emit_pop_rbp(c.code)
     c.code = emit_ret(c.code)
@@ -650,22 +652,31 @@ pub fn emit_builtin_mt_acos(nc: NativeCompiler) -> NativeCompiler with Mut, Pani
 }
 
 // ---------------------------------------------------------------------------
-// tan(x).
+// Unified Payne-Hanek trig kernel: sin (kind 0), cos (kind 1), tan (kind 2).
 //
-// Reduction: n = round(|x| * 2/pi); r = |x| - n*pi/2 where pi/2 is carried as
-// FOUR doubles (212 bits) and each n*part is an exact TwoProd. The nine terms are
-// summed with a TwoSum cascade, so the only rounding is in the running
-// correction, ~2^-106 of the intermediate. Then sin r and cos r by Taylor on
-// |r| <= ~pi/4 and tan = sin/cos (n even) or -cos/sin (n odd). tan is odd.
+// Fast path (|x| < 2^28): n = round(|x| * 2/pi); r = |x| - n*pi/2 where pi/2
+// is carried as FOUR doubles (212 bits), exact TwoProd + TwoDiff cascade.
 //
-// |x| >= 2^50 (n would not fit the 212-bit pi/2) returns NaN: NO Payne-Hanek
-// reduction here. NaN/inf -> NaN. |x| < 2^-27 -> x.
+// Payne-Hanek path (2^28 <= |x| < 2^1024): exact 4-limb integer window of
+// 2/pi from a 22-word (1,344-bit) rodata table, 4x1 unsigned multiply P = M*C,
+// nearest-integer rounding at bit 2^253 with exact 4-limb borrow complement,
+// 8 exact 32-bit cvtsi2sd chunks accumulated in double-double, multiplied by
+// (pio2_1, pio2_2) via mf_dd_mul.
 //
-// Slots: 0 x, 1 out, 2 sg(int), 3 ab, 4 nd, 5 ni(int), 6 S, 7 C, 8 E, 9 term,
-// 10 p, 11 e, 12..19 TwoProd/TwoDiff temps, 20 rh, 21 rl, 22 u, 23 sinr, 24 cosr,
-// 25 poly, 26 scratch, 27 scratch2.
-// Constants (k): 2/pi k, pi/2 parts k+8..k+32, SPLIT k+40, 1.0 k+48, 0.5 k+56,
-// 0.0 k+64, S[i] k+72+8i (i<10), Q[i] k+152+8i (i<9).
+// Shared polynomial: u = rh^2; (w, we) = TwoDiff(1.0, 0.5*u); sin(r) and cos(r)
+// with double-double rl corrections. Quadrant reconstruction preserves signed
+// zero (-0.0) for sin/tan, even symmetry for cos, and returns NaN on +-Inf/NaN.
+//
+// Slots (nslots = 64):
+//   0 x, 1 out, 2 sg(int), 3 ab, 4 nd, 5 sq(int), 6 S, 7 C, 8 E, 9 term,
+//   10 sp, 11 se, 12..19 EFT temps, 20 rh, 21 rl, 22 u, 23 sinr, 24 cosr,
+//   25 pl, 26 sc, 27 sc2, 28 sw, 29 swe, 30 sM, 31 sIdx, 32 sSh,
+//   33..37 sW0..sW4, 38..41 sF0..sF3, 42 sCarry/f_neg, 43 sFh, 44 sFl,
+//   45 sPio2_1, 46 sPio2_2, 47..59 mf_dd_add_d / mf_dd_mul temps.
+// Constants (k, 58 doubles):
+//   2/pi k, pi/2 parts k+8..k+32, SPLIT k+40, 1.0 k+48, 0.5 k+56, 0.0 k+64,
+//   S[i] k+72+8i (i<10), Q[i] k+152+8i (i<9), PH_PIO2[i] k+224+8i (i<22),
+//   PH_SCALE[m] k+400+8m (m<8).
 // ---------------------------------------------------------------------------
 fn mt_tan_acc(nc: NativeCompiler, term: i64, k: i64) -> NativeCompiler with Mut, Panic, Div {
     // (S, E) = two_diff(S, term); C = C + E
@@ -678,28 +689,279 @@ fn mt_tan_acc(nc: NativeCompiler, term: i64, k: i64) -> NativeCompiler with Mut,
     c
 }
 
-pub fn emit_builtin_mt_tan(nc: NativeCompiler) -> NativeCompiler with Mut, Panic, Div {
+fn mt_mov_i64(nc: NativeCompiler, dst: i64, src: i64) -> NativeCompiler with Mut, Panic, Div {
     var c = nc
-    c = mt_reg_tan_consts(c)
-    let k = c.rodata.last_offset - 8 * 27
+    c.code = emit_load_rbp_disp32_rax(c.code, src)
+    c.code = emit_store_rax_rbp_disp32(c.code, dst)
+    c
+}
+
+fn mt_trig_fast_cw(nc: NativeCompiler, k: i64) -> NativeCompiler with Mut, Panic, Div {
+    var c = nc
     let inv_pio2 = k
     let split = k + 40
-    let one = k + 48
-    let half = k + 56
     let zero = k + 64
-    let scf = k + 72
-    let qcf = k + 152
-    let x = mt_s(0)
-    let out = mt_s(1)
-    let sg = mt_s(2)
     let ab = mt_s(3)
     let nd = mt_s(4)
-    let ni = mt_s(5)
+    let sq = mt_s(5)
     let sS = mt_s(6)
     let sC = mt_s(7)
-    let sE = mt_s(8)
     let sp = mt_s(10)
     let se = mt_s(11)
+    let rh = mt_s(20)
+    let rl = mt_s(21)
+    let sc = mt_s(26)
+
+    // Fast path (|x| < 2^28): 4-part 212-bit pi/2 cascade
+    c = mt_fc(c, 2, nd, ab, inv_pio2)
+    c = mf_ld0(c, nd)
+    c.code = emit_roundsd_xmm0_xmm0_imm8(c.code, 8)
+    c = mf_st0(c, nd)
+    c = mf_ld0(c, nd)
+    c.code = emit_cvttsd2si_rax_xmm0(c.code)
+    c.code = emit_mov_reg_imm(c.code, 3, 3)
+    c.code = emit_and_rax_rbx(c.code)
+    c.code = emit_store_rax_rbp_disp32(c.code, sq)    // quadrant = n & 3
+
+    c = mf_mov_slot(c, sS, ab)
+    c = mt_lc(c, sC, zero)
+    var part = 0
+    while part < 4 {
+        c = mf_ld0c(c, k + 8 + 8 * part)
+        c = mf_st0(c, sc)
+        c = mf_two_prod(c, sp, se, nd, sc, split, mt_s(12), mt_s(13), mt_s(14), mt_s(15), mt_s(16), mt_s(17), mt_s(18))
+        c = mt_tan_acc(c, sp, k)
+        c = mt_tan_acc(c, se, k)
+        part = part + 1
+    }
+    c = mt_f(c, 0, rh, sS, sC)
+    c = mt_f(c, 1, sc, rh, sS)
+    c = mt_f(c, 1, rl, sC, sc)
+    c
+}
+
+fn mt_ph_extract_and_load(nc: NativeCompiler, ph_tab: i64) -> NativeCompiler with Mut, Panic, Div {
+    var c = nc
+    let ab = mt_s(3)
+    let sc = mt_s(26)
+    let sM = mt_s(30)
+    let sIdx = mt_s(31)
+    let sSh = mt_s(32)
+
+    // Extract M = (ab_bits & 0x000FFFFFFFFFFFFF) | 0x0010000000000000
+    c.code = emit_load_rbp_disp32_rax(c.code, ab)
+    c.code = emit_mov_reg_imm(c.code, 3, 0x000FFFFFFFFFFFFF)
+    c.code = emit_and_rax_rbx(c.code)
+    c.code = emit_mov_reg_imm(c.code, 3, 0x0010000000000000)
+    c.code = emit_or_rax_rbx(c.code)
+    c.code = emit_store_rax_rbp_disp32(c.code, sM)
+    // E = (ab_bits >> 52) & 0x7FF; s = E - 1013 (= e + 10 in [38, 1033])
+    c.code = emit_load_rbp_disp32_rax(c.code, ab)
+    c.code = emit_mov_reg_imm(c.code, 1, 52)
+    c.code = emit_shr_rax_cl(c.code)
+    c.code = emit_mov_reg_imm(c.code, 3, 0x7FF)
+    c.code = emit_and_rax_rbx(c.code)
+    c.code = emit_mov_reg_imm(c.code, 3, 1013)
+    c.code = emit_sub_rax_rbx(c.code)
+    c.code = emit_store_rax_rbp_disp32(c.code, sc)    // sc = s
+    // idx = s >> 6 (in [0, 16]); sh = s & 63
+    c.code = emit_mov_reg_imm(c.code, 1, 6)
+    c.code = emit_shr_rax_cl(c.code)
+    c.code = emit_store_rax_rbp_disp32(c.code, sIdx)
+    c.code = emit_load_rbp_disp32_rax(c.code, sc)
+    c.code = emit_mov_reg_imm(c.code, 3, 63)
+    c.code = emit_and_rax_rbx(c.code)
+    c.code = emit_store_rax_rbp_disp32(c.code, sSh)
+
+    // rdx = &PH_TAB[0] (single lea RIP relocation at pos + 3), load sW0..sW4.
+    let lea_pos = c.code.len
+    c.code = emit_lea_rax_rip_disp32(c.code, 0)
+    c.relocs = add_rip_reloc(c.relocs, lea_pos + 3, ph_tab)
+    c.code = emit_mov_rdx_rax(c.code)
+    var wj = 0
+    while wj < 5 {
+        c.code = emit_load_rbp_disp32_rbx(c.code, sIdx)
+        if wj > 0 {
+            c.code = emit_mov_reg_imm(c.code, 0, wj)
+            c.code = emit_add_rax_rbx(c.code)
+            c.code = emit_mov_rbx_rax(c.code)
+        }
+        c.code = emit_load_rax_mem_rdx_rbx8(c.code)
+        c.code = emit_store_rax_rbp_disp32(c.code, mt_s(33 + wj))
+        wj = wj + 1
+    }
+    c
+}
+
+fn mt_ph_shift_and_mul(nc: NativeCompiler) -> NativeCompiler with Mut, Panic, Div {
+    var c = nc
+    let sc = mt_s(26)
+    let sM = mt_s(30)
+    let sSh = mt_s(32)
+    let sCarry = mt_s(42)
+
+    // Build 4-limb shifted window C[0..3] in sF0..sF3 (guard sh == 0 for x86 cl % 64).
+    c = mt_jflag(c, sSh, 0)
+    let p_sh0 = mt_jcc_pos(c)
+    // 1 <= sh <= 63
+    var cj = 0
+    while cj < 4 {
+        c.code = emit_load_rbp_disp32_rax(c.code, mt_s(33 + cj))
+        c.code = emit_load_rbp_disp32_rcx(c.code, sSh)
+        c.code = emit_shl_rax_cl(c.code)
+        c.code = emit_store_rax_rbp_disp32(c.code, sc)
+        c.code = emit_mov_reg_imm(c.code, 0, 64)
+        c.code = emit_load_rbp_disp32_rbx(c.code, sSh)
+        c.code = emit_sub_rax_rbx(c.code)
+        c.code = emit_mov_rcx_rax(c.code)
+        c.code = emit_load_rbp_disp32_rax(c.code, mt_s(34 + cj))
+        c.code = emit_shr_rax_cl(c.code)
+        c.code = emit_load_rbp_disp32_rbx(c.code, sc)
+        c.code = emit_or_rax_rbx(c.code)
+        c.code = emit_store_rax_rbp_disp32(c.code, mt_s(41 - cj))
+        cj = cj + 1
+    }
+    c = mt_jmp(c)
+    let j_have_c = mt_jmp_pos(c)
+    // sh == 0
+    c = mt_patch6(c, p_sh0)
+    var cj0 = 0
+    while cj0 < 4 {
+        c = mt_mov_i64(c, mt_s(41 - cj0), mt_s(33 + cj0))
+        cj0 = cj0 + 1
+    }
+    c = mt_patch5(c, j_have_c)
+
+    // 4-limb x 1-limb unsigned multiply: P[0..3] = M * C[0..3] (in place in sF0..sF3).
+    c = mt_seti(c, sCarry, 0)
+    var mj = 0
+    while mj < 4 {
+        let limb_s = mt_s(38 + mj)
+        c.code = emit_load_rbp_disp32_rax(c.code, sM)
+        c.code = emit_load_rbp_disp32_rbx(c.code, limb_s)
+        c.code = emit_mul_reg(c.code, 3)               // rdx:rax = M * C[mj]
+        c.code = emit_load_rbp_disp32_rbx(c.code, sCarry)
+        c.code = emit_add_reg_reg(c.code, 0, 3)        // add carry to rax (sets CF)
+        c.code = emit_mov_reg_imm(c.code, 3, 0)        // preserves CF
+        c.code = emit_adc_reg_reg(c.code, 2, 3)        // add CF to rdx
+        c.code = emit_store_rax_rbp_disp32(c.code, limb_s)
+        c.code = emit_mov_rax_rdx(c.code)
+        c.code = emit_store_rax_rbp_disp32(c.code, sCarry)
+        mj = mj + 1
+    }
+    c
+}
+
+fn mt_ph_round_and_comp(nc: NativeCompiler) -> NativeCompiler with Mut, Panic, Div {
+    var c = nc
+    let sq = mt_s(5)
+    let sF0 = mt_s(38)
+    let sF1 = mt_s(39)
+    let sF2 = mt_s(40)
+    let sF3 = mt_s(41)
+    let sCarry = mt_s(42)
+
+    // Extract quadrant q_raw = (P3 >> 62) & 3, half_bit = (P3 >> 61) & 1, mask F3.
+    c.code = emit_load_rbp_disp32_rax(c.code, sF3)
+    c.code = emit_mov_reg_imm(c.code, 1, 62)
+    c.code = emit_shr_rax_cl(c.code)
+    c.code = emit_mov_reg_imm(c.code, 3, 3)
+    c.code = emit_and_rax_rbx(c.code)
+    c.code = emit_store_rax_rbp_disp32(c.code, sq)
+    c.code = emit_load_rbp_disp32_rax(c.code, sF3)
+    c.code = emit_mov_reg_imm(c.code, 1, 61)
+    c.code = emit_shr_rax_cl(c.code)
+    c.code = emit_mov_reg_imm(c.code, 3, 1)
+    c.code = emit_and_rax_rbx(c.code)
+    c.code = emit_store_rax_rbp_disp32(c.code, sCarry) // reuse sCarry as f_neg
+    c.code = emit_load_rbp_disp32_rax(c.code, sF3)
+    c.code = emit_mov_reg_imm(c.code, 3, 0x3FFFFFFFFFFFFFFF)
+    c.code = emit_and_rax_rbx(c.code)
+    c.code = emit_store_rax_rbp_disp32(c.code, sF3)
+
+    // If half_bit == 1: sq = (sq + 1) & 3; F = 2^254 - F (exact 4-limb borrow chain).
+    c = mt_jflag(c, sCarry, 0)
+    let p_no_comp = mt_jcc_pos(c)
+    c.code = emit_load_rbp_disp32_rax(c.code, sq)
+    c.code = emit_mov_reg_imm(c.code, 3, 1)
+    c.code = emit_add_rax_rbx(c.code)
+    c.code = emit_mov_reg_imm(c.code, 3, 3)
+    c.code = emit_and_rax_rbx(c.code)
+    c.code = emit_store_rax_rbp_disp32(c.code, sq)
+    c.code = emit_mov_reg_imm(c.code, 0, 0)
+    c.code = emit_load_rbp_disp32_rbx(c.code, sF0)
+    c.code = emit_sub_rax_rbx(c.code)
+    c.code = emit_store_rax_rbp_disp32(c.code, sF0)
+    c.code = emit_mov_reg_imm(c.code, 0, 0)
+    c.code = emit_load_rbp_disp32_rbx(c.code, sF1)
+    c.code = emit_sbb_reg_reg(c.code, 0, 3)
+    c.code = emit_store_rax_rbp_disp32(c.code, sF1)
+    c.code = emit_mov_reg_imm(c.code, 0, 0)
+    c.code = emit_load_rbp_disp32_rbx(c.code, sF2)
+    c.code = emit_sbb_reg_reg(c.code, 0, 3)
+    c.code = emit_store_rax_rbp_disp32(c.code, sF2)
+    c.code = emit_mov_reg_imm(c.code, 0, 0x4000000000000000)
+    c.code = emit_load_rbp_disp32_rbx(c.code, sF3)
+    c.code = emit_sbb_reg_reg(c.code, 0, 3)
+    c.code = emit_store_rax_rbp_disp32(c.code, sF3)
+    c = mt_patch6(c, p_no_comp)
+    c
+}
+
+fn mt_ph_to_dd_r(nc: NativeCompiler, k: i64) -> NativeCompiler with Mut, Panic, Div {
+    var c = nc
+    let split = k + 40
+    let zero = k + 64
+    let ph_scale = k + 400
+    let sTerm = mt_s(9)
+    let rh = mt_s(20)
+    let rl = mt_s(21)
+    let sCarry = mt_s(42)
+    let sFh = mt_s(43)
+    let sFl = mt_s(44)
+    let sPio2_1 = mt_s(45)
+    let sPio2_2 = mt_s(46)
+    let tb_dd = mt_s(47)
+
+    // Convert F * 2^-254 to double-double (sFh, sFl) via 8 exact 32-bit chunks.
+    var cm = 0
+    while cm < 8 {
+        let limb_idx = cm >> 1
+        c.code = emit_load_rbp_disp32_rax(c.code, mt_s(38 + limb_idx))
+        if (cm & 1) == 1 {
+            c.code = emit_mov_reg_imm(c.code, 1, 32)
+            c.code = emit_shr_rax_cl(c.code)
+        } else {
+            c.code = emit_mov_reg_imm(c.code, 3, 0xFFFFFFFF)
+            c.code = emit_and_rax_rbx(c.code)
+        }
+        c.code = emit_cvtsi2sd_xmm0_rax(c.code)
+        c = mf_ld1c(c, ph_scale + 8 * cm)
+        c.code = emit_mulsd_xmm0_xmm1(c.code)
+        c = mf_st0(c, sTerm)
+        if cm == 0 {
+            c = mf_mov_slot(c, sFh, sTerm)
+            c = mt_lc(c, sFl, zero)
+        } else {
+            c = mf_dd_add_d(c, sFh, sFl, sFh, sFl, sTerm, tb_dd)
+        }
+        cm = cm + 1
+    }
+    c = mf_fneg_slot_if(c, sFh, sCarry)
+    c = mf_fneg_slot_if(c, sFl, sCarry)
+    c = mt_lc(c, sPio2_1, k + 8)
+    c = mt_lc(c, sPio2_2, k + 16)
+    c = mf_dd_mul(c, rh, rl, sFh, sFl, sPio2_1, sPio2_2, split, tb_dd)
+    c
+}
+
+fn mt_trig_kernel_poly(nc: NativeCompiler, k: i64) -> NativeCompiler with Mut, Panic, Div {
+    var c = nc
+    let one = k + 48
+    let half = k + 56
+    let scf = k + 72
+    let qcf = k + 152
+    let sTerm = mt_s(9)
     let rh = mt_s(20)
     let rl = mt_s(21)
     let u = mt_s(22)
@@ -708,49 +970,11 @@ pub fn emit_builtin_mt_tan(nc: NativeCompiler) -> NativeCompiler with Mut, Panic
     let pl = mt_s(25)
     let sc = mt_s(26)
     let sc2 = mt_s(27)
+    let sw = mt_s(28)
+    let swe = mt_s(29)
 
-    c = mt_prologue(c, 32)
-    c = mt_spill_rdi(c, x)
-    c = mt_jabs(c, x, 0x7FF0000000000000, 0)
-    let p_nonfin = mt_jcc_pos(c)
-    c = mt_jabs(c, x, 0x4310000000000000, 0)
-    let p_huge = mt_jcc_pos(c)
-    c = mt_jabs(c, x, 0x3E40000000000000, 1)
-    let p_tiny = mt_jcc_pos(c)
-    c = mt_sign_to(c, sg, x)
-    c = mf_fabs_slot(c, ab, x)
-
-    // n = round(|x| * 2/pi)
-    c = mt_fc(c, 2, nd, ab, inv_pio2)
-    c = mf_ld0(c, nd)
-    c.code = emit_roundsd_xmm0_xmm0_imm8(c.code, 8)
-    c = mf_st0(c, nd)
-    c = mf_ld0(c, nd)
-    c.code = emit_cvttsd2si_rax_xmm0(c.code)
-    c.code = emit_mov_reg_imm(c.code, 3, 1)
-    c.code = emit_and_rax_rbx(c.code)
-    c.code = emit_store_rax_rbp_disp32(c.code, ni)    // parity of n
-
-    // S = |x|; C = 0; subtract n*(p1+p2+p3+p4) exactly.
-    c = mf_mov_slot(c, sS, ab)
-    c = mt_lc(c, sC, zero)
-    var part = 0
-    while part < 4 {
-        c = mf_ld0c(c, k + 8 + 8 * part)
-        c = mf_st0(c, sc)                              // the part, as a slot
-        c = mf_two_prod(c, sp, se, nd, sc, split, mt_s(12), mt_s(13), mt_s(14), mt_s(15), mt_s(16), mt_s(17), mt_s(18))
-        c = mt_tan_acc(c, sp, k)
-        c = mt_tan_acc(c, se, k)
-        part = part + 1
-    }
-    // r = S + C as (rh, rl)
-    c = mt_f(c, 0, rh, sS, sC)
-    c = mt_f(c, 1, sc, rh, sS)
-    c = mt_f(c, 1, rl, sC, sc)
-
-    // u = rh^2
     c = mt_f(c, 2, u, rh, rh)
-    // cos: (1 - u/2) + u^2 * Q(u)
+    // cos polynomial: u^2 * Q(u)
     c = mt_lc(c, pl, qcf + 8 * 8)
     var qi = 7
     while qi >= 0 {
@@ -758,11 +982,14 @@ pub fn emit_builtin_mt_tan(nc: NativeCompiler) -> NativeCompiler with Mut, Panic
         qi = qi - 1
     }
     c = mt_f(c, 2, sc, u, u)
-    c = mt_f(c, 2, sc, sc, pl)                         // u^2 Q
-    c = mt_fc(c, 2, sc2, u, half)                      // u/2
-    c = mt_cf(c, 1, cosr, one, sc2)                    // 1 - u/2
-    c = mt_f(c, 0, cosr, cosr, sc)
-    // sin: rh + (rh*u*S(u) + rl*cos)
+    c = mt_f(c, 2, sTerm, sc, pl)                     // sTerm = u^2 * Q(u)
+    c = mt_fc(c, 2, sc2, u, half)                      // sc2 = 0.5 * u
+    c = mt_lc(c, sc, one)
+    c = mf_two_diff(c, sw, swe, sc, sc2, mt_s(12), mt_s(13), mt_s(14))
+    // cos0 = sw + (swe + u^2 Q)
+    c = mt_f(c, 0, sc, swe, sTerm)
+    c = mt_f(c, 0, cosr, sw, sc)
+    // sin: rh + (rh * u * S(u) + rl * cos0)
     c = mt_lc(c, pl, scf + 8 * 9)
     var si = 8
     while si >= 0 {
@@ -770,25 +997,141 @@ pub fn emit_builtin_mt_tan(nc: NativeCompiler) -> NativeCompiler with Mut, Panic
         si = si - 1
     }
     c = mt_f(c, 2, sc, rh, u)
-    c = mt_f(c, 2, sc, sc, pl)                         // rh*u*S
+    c = mt_f(c, 2, sc, sc, pl)
     c = mt_f(c, 2, sc2, rl, cosr)
     c = mt_f(c, 0, sc, sc, sc2)
     c = mt_f(c, 0, sinr, rh, sc)
-    // cos correction: cos(rh + rl) = cos rh - rl * sin
+    // cos: sw + (swe + (u^2 Q - rl * sinr))
     c = mt_f(c, 2, sc, rl, sinr)
-    c = mt_f(c, 1, cosr, cosr, sc)
+    c = mt_f(c, 1, sc, sTerm, sc)
+    c = mt_f(c, 0, sc, swe, sc)
+    c = mt_f(c, 0, cosr, sw, sc)
+    c
+}
 
-    // n even: sin/cos; n odd: -cos/sin
-    c = mt_jflag(c, ni, 1)
-    let p_odd = mt_jcc_pos(c)
-    c = mt_f(c, 3, out, sinr, cosr)
+fn mt_trig_quadrant(nc: NativeCompiler, kind: i64) -> NativeCompiler with Mut, Panic, Div {
+    var c = nc
+    let out = mt_s(1)
+    let sg = mt_s(2)
+    let sq = mt_s(5)
+    let sinr = mt_s(23)
+    let cosr = mt_s(24)
+
+    if kind == 2 {
+        // tan: even q -> sin/cos, odd q -> -cos/sin; odd in x.
+        c.code = emit_load_rbp_disp32_rax(c.code, sq)
+        c.code = emit_mov_reg_imm(c.code, 3, 1)
+        c.code = emit_and_rax_rbx(c.code)
+        c.code = emit_store_rax_rbp_disp32(c.code, sq)
+        c = mt_jflag(c, sq, 1)
+        let p_odd = mt_jcc_pos(c)
+        c = mt_f(c, 3, out, sinr, cosr)
+        c = mt_jmp(c)
+        let j_even = mt_jmp_pos(c)
+        c = mt_patch6(c, p_odd)
+        c = mt_f(c, 3, out, cosr, sinr)
+        c = mf_fneg_slot(c, out, out)
+        c = mt_patch5(c, j_even)
+        c = mf_fneg_slot_if(c, out, sg)
+    } else {
+        // sin (kind 0): q=0 sin, q=1 cos, q=2 -sin, q=3 -cos; odd in x.
+        // cos (kind 1): q=0 cos, q=1 -sin, q=2 -cos, q=3 sin; even in x.
+        c = mt_jflag(c, sq, 0)
+        let p_q0 = mt_jcc_pos(c)
+        c.code = emit_load_rbp_disp32_rax(c.code, sq)
+        c.code = emit_mov_reg_imm(c.code, 3, 1)
+        c.code = emit_cmp_rbx_rax(c.code)
+        c.code = emit_sete_al(c.code)
+        c.code = emit_test_al_al(c.code)
+        c.code = emit_jnz_rel32(c.code)
+        let p_q1 = mt_jcc_pos(c)
+        c.code = emit_load_rbp_disp32_rax(c.code, sq)
+        c.code = emit_mov_reg_imm(c.code, 3, 2)
+        c.code = emit_cmp_rbx_rax(c.code)
+        c.code = emit_sete_al(c.code)
+        c.code = emit_test_al_al(c.code)
+        c.code = emit_jnz_rel32(c.code)
+        let p_q2 = mt_jcc_pos(c)
+        // q == 3
+        if kind == 0 {
+            c = mf_fneg_slot(c, out, cosr)
+        } else {
+            c = mf_mov_slot(c, out, sinr)
+        }
+        c = mt_jmp(c)
+        let j_q3 = mt_jmp_pos(c)
+        // q == 2
+        c = mt_patch6(c, p_q2)
+        if kind == 0 {
+            c = mf_fneg_slot(c, out, sinr)
+        } else {
+            c = mf_fneg_slot(c, out, cosr)
+        }
+        c = mt_jmp(c)
+        let j_q2 = mt_jmp_pos(c)
+        // q == 1
+        c = mt_patch6(c, p_q1)
+        if kind == 0 {
+            c = mf_mov_slot(c, out, cosr)
+        } else {
+            c = mf_fneg_slot(c, out, sinr)
+        }
+        c = mt_jmp(c)
+        let j_q1 = mt_jmp_pos(c)
+        // q == 0
+        c = mt_patch6(c, p_q0)
+        if kind == 0 {
+            c = mf_mov_slot(c, out, sinr)
+        } else {
+            c = mf_mov_slot(c, out, cosr)
+        }
+        c = mt_patch5(c, j_q3)
+        c = mt_patch5(c, j_q2)
+        c = mt_patch5(c, j_q1)
+        if kind == 0 {
+            c = mf_fneg_slot_if(c, out, sg)
+        }
+    }
+    c
+}
+
+pub fn emit_builtin_mt_trig(nc: NativeCompiler, kind: i64) -> NativeCompiler with Mut, Panic, Div {
+    var c = nc
+    c = mt_reg_tan_consts(c)
+    let k = c.rodata.last_offset - 8 * 57
+    let one = k + 48
+    let ph_tab = k + 224
+    let x = mt_s(0)
+    let out = mt_s(1)
+    let sg = mt_s(2)
+    let ab = mt_s(3)
+
+    c = mt_prologue(c, 64)
+    c = mt_spill_rdi(c, x)
+    c = mt_jabs(c, x, 0x7FF0000000000000, 0)
+    let p_nonfin = mt_jcc_pos(c)
+    c = mt_jabs(c, x, 0x3E40000000000000, 1)
+    let p_tiny = mt_jcc_pos(c)
+    c = mt_sign_to(c, sg, x)
+    c = mf_fabs_slot(c, ab, x)
+
+    // Split at 2^28 (0x41B0000000000000): fast Cody-Waite vs exact Payne-Hanek.
+    c = mt_jabs(c, ab, 0x41B0000000000000, 0)
+    let p_ph = mt_jcc_pos(c)
+
+    c = mt_trig_fast_cw(c, k)
     c = mt_jmp(c)
-    let j_even = mt_jmp_pos(c)
-    c = mt_patch6(c, p_odd)
-    c = mt_f(c, 3, out, cosr, sinr)
-    c = mf_fneg_slot(c, out, out)
-    c = mt_patch5(c, j_even)
-    c = mf_fneg_slot_if(c, out, sg)
+    let j_have_r = mt_jmp_pos(c)
+
+    c = mt_patch6(c, p_ph)
+    c = mt_ph_extract_and_load(c, ph_tab)
+    c = mt_ph_shift_and_mul(c)
+    c = mt_ph_round_and_comp(c)
+    c = mt_ph_to_dd_r(c, k)
+
+    c = mt_patch5(c, j_have_r)
+    c = mt_trig_kernel_poly(c, k)
+    c = mt_trig_quadrant(c, kind)
     c = mt_jmp(c)
     let e1 = mt_jmp_pos(c)
 
@@ -798,21 +1141,30 @@ pub fn emit_builtin_mt_tan(nc: NativeCompiler) -> NativeCompiler with Mut, Panic
     c = mt_jmp(c)
     let e2 = mt_jmp_pos(c)
 
-    // |x| >= 2^50: refused as NaN (no Payne-Hanek)
-    c = mt_patch6(c, p_huge)
-    c = mt_cc(c, 3, out, zero, zero)
-    c = mt_jmp(c)
-    let e3 = mt_jmp_pos(c)
-
-    // tiny
+    // tiny (|x| < 2^-27, including +-0.0)
     c = mt_patch6(c, p_tiny)
-    c = mf_mov_slot(c, out, x)
+    if kind == 1 {
+        c = mt_lc(c, out, one)
+    } else {
+        c = mf_mov_slot(c, out, x)
+    }
 
     c = mt_patch5(c, e1)
     c = mt_patch5(c, e2)
-    c = mt_patch5(c, e3)
-    c = mt_epilogue(c, out, 32)
+    c = mt_epilogue(c, out, 64)
     c
+}
+
+pub fn emit_builtin_mt_sin(nc: NativeCompiler) -> NativeCompiler with Mut, Panic, Div {
+    emit_builtin_mt_trig(nc, 0)
+}
+
+pub fn emit_builtin_mt_cos(nc: NativeCompiler) -> NativeCompiler with Mut, Panic, Div {
+    emit_builtin_mt_trig(nc, 1)
+}
+
+pub fn emit_builtin_mt_tan(nc: NativeCompiler) -> NativeCompiler with Mut, Panic, Div {
+    emit_builtin_mt_trig(nc, 2)
 }
 
 // ---------------------------------------------------------------------------

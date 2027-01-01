@@ -182,8 +182,8 @@ fi
   SOUNIO_TEST_SOUC_BIN="$MADAROS_ELF" SOUNIO_MADAROS_AVAILABLE=1 \
     bash scripts/run_sio_test_suite.sh --test-list tests/madaros/math_intrinsics/manifest.txt --jobs 2 --verbose
 ) | tee "$WORK/native-math.log"
-grep -Fxq '  Pass: 6' "$WORK/native-math.log" && grep -Fxq '  Skip: 0' "$WORK/native-math.log" \
-  || fail "expected all six Madaros math probes to pass"
+grep -Fxq '  Pass: 7' "$WORK/native-math.log" && grep -Fxq '  Skip: 0' "$WORK/native-math.log" \
+  || fail "expected all seven Madaros math probes to pass"
 
 SOUNIO_MADAROS_DEREF_F64_GATE_BIN="$MADAROS_ELF" \
 SOUNIO_MADAROS_DEREF_F64_GATE_DIR="$WORK/deref" \

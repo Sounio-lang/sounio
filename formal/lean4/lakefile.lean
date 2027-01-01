@@ -872,3 +872,9 @@ lean_lib Fusion where
 -- and EISA (val, err, u) soundness and non-conflation (zero custom axioms).
 @[default_target]
 lean_lib «SounioWideFloatEISA» where
+
+-- KL-22 / Route D: constructive exact 4-limb integer Payne-Hanek 2/pi range
+-- reduction proofs (window decomposition, Kargl worst-case headroom, 8x32-bit
+-- exact chunk reconstruction, half-bit complement, table bounds; zero axioms).
+@[default_target]
+lean_lib «SounioPayneHanek» where

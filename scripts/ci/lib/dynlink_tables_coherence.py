@@ -21,7 +21,7 @@ def check(source, registry):
     routes = re.findall(r'if native_v2_libm_id\(.*?\) > 0 \{ return (\d+) }', names)
     functions = re.findall(r'if name_eq_lit\(n, "([^"]+)"\) \{ return [1-9]\d* }', math)
     rows = re.findall(r'if lib_id == (\d+) \{ return make_name\("([^"]+)"\) }', libraries)
-    if len(routes) != 1 or len(functions) < 6 or len(symbols) < 14:
+    if len(routes) != 1 or len(functions) < 5 or len(symbols) < 14:
         raise ValueError("incomplete extraction of symbol routes")
     if len(symbols) != implicit.count("name_eq_lit("):
         raise ValueError("unrecognized symbol comparison")
