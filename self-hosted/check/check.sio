@@ -33012,39 +33012,69 @@ fn checker_pattern_scalar_kind(ty: TypeEntry) -> i64 {
     0
 }
 
+fn checker_binding_facts(ty: TypeEntry) -> CheckedBinding with Mut, Panic, Div, Alloc {
+    var facts = CheckedBinding {
+        layout: checker_pattern_layout(ty), borrowed: checker_borrowed_container(ty),
+        scalar: checker_pattern_scalar_kind(ty), float_depth: 0,
+        tuple_arrays: 0, tuple_floats: 0, tuple_ints: 0,
+    }
+    var elem = call_ref_inner_or_self(ty)
+    var depth: i64 = 0
+    while elem.kind == TypeKind::TyArray || elem.kind == TypeKind::TySlice || elem.kind == TypeKind::TySliceMut {
+        match elem.inner {
+            Some(inner) => { depth = depth + 1; elem = *inner }
+            None => break
+        }
+    }
+    if is_float_type(elem) { facts.float_depth = depth }
+    // Mirror the native tuple layout's 32 tracked slots. Arm locals
+    // are out of scope by the time a receiving binding is lowered.
+    if ty.kind == TypeKind::TyTuple {
+        var slots = ty.tuple_elems
+        var i: i64 = 0
+        while i < 32 {
+            match slots {
+                Some(slot) => {
+                    let bit: i64 = 1 << (i as i32)
+                    let item = (*slot).head
+                    if checker_pattern_float_array(item) { facts.tuple_arrays = facts.tuple_arrays | bit }
+                    if is_float_type(item) { facts.tuple_floats = facts.tuple_floats | bit }
+                    if is_integer_type(item) { facts.tuple_ints = facts.tuple_ints | bit }
+                    slots = (*slot).tail
+                    i = i + 1
+                }
+                None => break
+            }
+        }
+    }
+    facts
+}
+
+fn checker_note_projection(opt: Option<Box<CheckedBinding>>, ty: TypeEntry) with Mut, Panic, Div, Alloc {
+    match opt {
+        Some(binding) => {
+            let node = binding as *mut CheckedBinding
+            *node = checker_binding_facts(ty)
+        }
+        None => {}
+    }
+}
+
 fn checker_note_match_result(enums: *mut EnumTable, arms: Option<Box<MatchArmList> >, subject: TypeEntry, ty: TypeEntry) with Mut, Panic, Div, Alloc {
     match arms {
         Some(list) => {
             let node = list as *mut MatchArmList
             (*node).result_known = !is_error_or_unknown(ty)
-            (*node).checked_tuple_arrays = 0
-            (*node).checked_tuple_floats = 0
-            (*node).checked_tuple_ints = 0
             (*node).checked_array_float = checker_pattern_float_array(ty)
             (*node).checked_subject_ref = checker_borrowed_container(subject)
             let owner = call_ref_inner_or_self(subject)
             (*node).checked_unit_enum = owner.kind == TypeKind::TyNamed &&
                 enum_table_find(enums,owner.name) >= 0 && !enum_type_has_payload(enums,owner)
-            // Mirror the native tuple layout's 32 tracked slots. Arm locals
-            // are out of scope by the time a receiving binding is lowered.
-            if ty.kind == TypeKind::TyTuple {
-                var slots = ty.tuple_elems
-                var i: i64 = 0
-                while i < 32 {
-                    match slots {
-                        Some(slot) => {
-                            let bit: i64 = 1 << (i as i32)
-                            let item = (*slot).head
-                            if checker_pattern_float_array(item) { (*node).checked_tuple_arrays = (*node).checked_tuple_arrays | bit }
-                            if is_float_type(item) { (*node).checked_tuple_floats = (*node).checked_tuple_floats | bit }
-                            if is_integer_type(item) { (*node).checked_tuple_ints = (*node).checked_tuple_ints | bit }
-                            slots = (*slot).tail
-                            i = i + 1
-                        }
-                        None => break
-                    }
-                }
-            }
+            (*node).subject_binding = Some(Box::new(checker_binding_facts(subject)))
+            let facts = checker_binding_facts(ty)
+            (*node).checked_tuple_arrays = facts.tuple_arrays
+            (*node).checked_tuple_floats = facts.tuple_floats
+            (*node).checked_tuple_ints = facts.tuple_ints
             (*node).checked_scalar = checker_pattern_scalar_kind(ty)
             (*node).checked_ref = checker_borrowed_container(ty)
             (*node).checked_layout = checker_pattern_layout(ty)
@@ -33426,6 +33456,7 @@ fn checker_check_let_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with Mu
     (*c).last_literal_kind = 0  // reset before checking init expr
     let ann_ty = checker_lower_opt_type_inplace(c, s.ty)
     let init_ty = checker_check_binding_init_expr_inplace(c, s.expr, ann_ty)
+    checker_note_projection(s.projection,init_ty)
     if checker_name_is_destructure_temp(s.name) {
         match s.target {
             Some(marker) => {
@@ -33646,6 +33677,7 @@ fn checker_check_var_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with Mu
     (*c).last_literal_kind = 0
     let ann_ty = checker_lower_opt_type_inplace(c, s.ty)
     let init_ty = checker_check_binding_init_expr_inplace(c, s.expr, ann_ty)
+    checker_note_projection(s.projection,init_ty)
     var bind_ty = init_ty
     if ann_ty.kind != TypeKind::TyUnknown {
         let int_lit_narrow = (*c).last_literal_kind == 1
@@ -47846,6 +47878,7 @@ impl Checker {
         let init_pair = c.check_binding_init_expr(s.expr, ann_ty)
         c = init_pair.0
         let init_ty = init_pair.1
+        checker_note_projection(s.projection,init_ty)
         if checker_name_is_destructure_temp(s.name) {
             match s.target {
                 Some(marker) => {
@@ -47957,6 +47990,7 @@ impl Checker {
         let init_pair = c.check_binding_init_expr(s.expr, ann_ty)
         c = init_pair.0
         var init_ty = init_pair.1
+        checker_note_projection(s.projection,init_ty)
         if ann_ty.kind == TypeKind::TyRawPtr {
             match s.expr {
                 None => { init_ty = ann_ty }

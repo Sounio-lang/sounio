@@ -973,4 +973,33 @@ fn bad(d:Deferred<i64>) -> i64 with Epistemic {
 fn main() -> i64 { 0 }
 SIO
 reject E478
+cat >"$file" <<'SIO'
+struct Wrap<T> { payload:T }
+struct Outer { wrap:Wrap<&[i64;2]> }
+fn pick(p:Outer) -> i64 {
+    let Outer { wrap:Wrap { payload:x } } = p
+    x[0]
+}
+fn main() -> i64 with IO {
+    let a:[i64;2] = [42,17]
+    let w:Wrap<&[i64;2]> = Wrap { payload:&a }
+    print_int(pick(Outer { wrap:w })) print("\n") 0
+}
+SIO
+check 42
+cat >"$file" <<'SIO'
+struct Value { pad:i64, n:i64 }
+struct One { n:i64 }
+struct Two { n:i64 }
+struct Holder { value:&Value }
+fn test(p:&Value) -> i64 {
+    match p { v => v.n }
+}
+fn main() -> i64 with IO {
+    let a = Value { pad:13, n:42 }
+    let h = Holder { value:&a }
+    print_int(test(&a)) print("\n") 0
+}
+SIO
+check 42
 echo "LINEAR_PATTERN_OK accepted=$yes rejected=$no module_visibility=passed"

@@ -1849,6 +1849,7 @@ fn spec_subst_stmt_list_opt(opt: Option<Box<StmtList>>, ctx: i64, targs: Option<
             let sp = heap_alloc(16384) as *mut SpecStmtStage
             let tmp = (*list).head
             (*sp).s = tmp
+            (*sp).s.projection = spec_clone_projection((*sp).s.projection,targs)
             (*sp).s.ty = spec_subst_type_opt((*sp).s.ty, ctx, targs)
             (*sp).s.expr = spec_subst_expr_opt((*sp).s.expr, ctx, targs)
             if ctx == 0 - 1 && SPEC_II_COUNT > 0 {
@@ -1936,12 +1937,12 @@ pub fn spec_arm_finish() -> bool with Mut {
     !SPEC_ARM_MISSING
 }
 
-fn spec_transfer_arm(source: i64, target: *mut MatchArmList, targs: Option<Box<TypeExprList>>) with Mut, Panic, Div, Alloc {
-    if SPEC_ARM_PHASE == 0 { return }
+fn spec_checked_peer(source: i64, target: i64, targs: Option<Box<TypeExprList>>) -> i64 with Mut, Panic, Div, Alloc {
+    if SPEC_ARM_PHASE == 0 { return 0 }
     let key = spec_fn_args_key(targs)
     if str_len(key) == 0 {
         SPEC_ARM_MISSING = true
-        return
+        return 0
     }
     // spec_finish_fn_item can rebuild an already specialized body to
     // rename its calls. Follow that clone on each pass. Its pointer differs
@@ -1951,36 +1952,59 @@ fn spec_transfer_arm(source: i64, target: *mut MatchArmList, targs: Option<Box<T
         let entry = cur as *mut SpecCheckedArm
         if SPEC_ARM_PHASE == 1 {
             if (*entry).checked == source {
-                (*entry).checked = target as i64
-                return
+                (*entry).checked = target
+                return 0
             }
         } else if (*entry).replay == source || ((*entry).source == source && str_eq((*entry).args,key)) {
-            (*entry).replay = target as i64
-            let node = (*entry).checked as *mut MatchArmList
-            (*target).checked_layout = (*node).checked_layout
-            (*target).checked_array_float = (*node).checked_array_float
-            (*target).checked_ref = (*node).checked_ref
-            (*target).checked_subject_ref = (*node).checked_subject_ref
-            (*target).result_known = (*node).result_known
-            (*target).checked_scalar = (*node).checked_scalar
-            (*target).checked_unit_enum = (*node).checked_unit_enum
-            (*target).checked_tuple_arrays = (*node).checked_tuple_arrays
-            (*target).checked_tuple_floats = (*node).checked_tuple_floats
-            (*target).checked_tuple_ints = (*node).checked_tuple_ints
-            (*target).head.pattern = (*node).head.pattern
-            return
+            (*entry).replay = target
+            return (*entry).checked
         }
         cur = (*entry).next
     }
     if SPEC_ARM_PHASE == 1 {
         let entry = Box::new(SpecCheckedArm {
-            source: source, args: key, checked: target as i64,
+            source: source, args: key, checked: target,
             replay: 0, next: SPEC_ARM_HEAD,
         })
         SPEC_ARM_HEAD = entry as i64
-        return
+        return 0
     }
     SPEC_ARM_MISSING = true
+    0
+}
+
+fn spec_transfer_arm(source: i64, target: *mut MatchArmList, targs: Option<Box<TypeExprList>>) with Mut, Panic, Div, Alloc {
+    let peer = spec_checked_peer(source,target as i64,targs)
+    if peer == 0 { return }
+    let node = peer as *mut MatchArmList
+    (*target).subject_binding = (*node).subject_binding
+    (*target).checked_layout = (*node).checked_layout
+    (*target).checked_array_float = (*node).checked_array_float
+    (*target).checked_ref = (*node).checked_ref
+    (*target).checked_subject_ref = (*node).checked_subject_ref
+    (*target).result_known = (*node).result_known
+    (*target).checked_scalar = (*node).checked_scalar
+    (*target).checked_unit_enum = (*node).checked_unit_enum
+    (*target).checked_tuple_arrays = (*node).checked_tuple_arrays
+    (*target).checked_tuple_floats = (*node).checked_tuple_floats
+    (*target).checked_tuple_ints = (*node).checked_tuple_ints
+    (*target).head.pattern = (*node).head.pattern
+}
+
+fn spec_clone_projection(opt: Option<Box<CheckedBinding>>, targs: Option<Box<TypeExprList>>) -> Option<Box<CheckedBinding>> with Mut, Panic, Div, Alloc {
+    match opt {
+        None => None
+        Some(binding) => {
+            let clone = Box::new(*binding)
+            let peer = spec_checked_peer(binding as i64,clone as i64,targs)
+            if peer != 0 {
+                let target = clone as *mut CheckedBinding
+                let checked = peer as *mut CheckedBinding
+                *target = *checked
+            }
+            Some(clone)
+        }
+    }
 }
 
 fn spec_subst_match_arm_list_opt(opt: Option<Box<MatchArmList>>, ctx: i64, targs: Option<Box<TypeExprList>>) -> Option<Box<MatchArmList>> with Mut, Panic, Div, Alloc {
@@ -1999,7 +2023,7 @@ fn spec_subst_match_arm_list_opt(opt: Option<Box<MatchArmList>>, ctx: i64, targs
             }
             let result = Box::new(MatchArmList {
                 checked_layout: empty_name(), checked_array_float: false,
-                checked_ref: false, result_known: false, checked_subject_ref: false, checked_scalar: 0,
+                checked_ref: false, result_known: false, checked_subject_ref: false, subject_binding: None, checked_scalar: 0,
                 checked_unit_enum: false, checked_tuple_arrays: 0,
                 checked_tuple_floats: 0, checked_tuple_ints: 0,
                 head: new_arm, tail: spec_subst_match_arm_list_opt((*list).tail, ctx, targs),

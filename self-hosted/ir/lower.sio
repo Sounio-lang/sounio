@@ -3492,23 +3492,17 @@ var LOWER_REF_FIELD_TYPE: [i64; 4096] = [0; 4096]
 var LOWER_REF_FIELD_NAME: [i64; 4096] = [0; 4096]
 var LOWER_REF_FIELD_PTE: [i64; 4096] = [0; 4096]
 
-// Slot presence records a reference independently of whether its
-// pointee has a nominal name (arrays and tuples do not).
-var LOWER_REF_FIELD_FLOAT_DEPTH: [i64; 4096] = [0; 4096]
-
 fn lower_ref_field_note(type_name: Name, field_name: Name, ty: &TypeExpr) with Mut, Panic, Div {
     if (*ty).kind != TypeExprKind::TypeReference && (*ty).kind != TypeExprKind::TypeRefMut { return }
     let pte = lower_opt_type_named_name(&(*ty).inner)
-    let depth = lower_type_float_array_depth(ty)
+    if pte.len <= 0 { return }
     let tid = ir_intern_name(type_name)
     let fid = ir_intern_name(field_name)
-    let pid = if pte.len > 0 { ir_intern_name(pte) } else { 0 }
+    let pid = ir_intern_name(pte)
     var i: i64 = 0
     while i < LOWER_REF_FIELD_COUNT {
         if LOWER_REF_FIELD_TYPE[i as usize] == tid && LOWER_REF_FIELD_NAME[i as usize] == fid {
-            if LOWER_REF_FIELD_PTE[i as usize] != pid || LOWER_REF_FIELD_FLOAT_DEPTH[i as usize] != depth {
-                LOWER_REF_FIELD_PTE[i as usize] = 0 - 1
-            }
+            if LOWER_REF_FIELD_PTE[i as usize] != pid { LOWER_REF_FIELD_PTE[i as usize] = 0 - 1 }
             return
         }
         i = i + 1
@@ -3517,34 +3511,23 @@ fn lower_ref_field_note(type_name: Name, field_name: Name, ty: &TypeExpr) with M
     LOWER_REF_FIELD_TYPE[LOWER_REF_FIELD_COUNT as usize] = tid
     LOWER_REF_FIELD_NAME[LOWER_REF_FIELD_COUNT as usize] = fid
     LOWER_REF_FIELD_PTE[LOWER_REF_FIELD_COUNT as usize] = pid
-    LOWER_REF_FIELD_FLOAT_DEPTH[LOWER_REF_FIELD_COUNT as usize] = depth
     LOWER_REF_FIELD_COUNT = LOWER_REF_FIELD_COUNT + 1
 }
 
-fn lower_ref_field_slot(type_name: Name, field_name: Name) -> i64 with Mut, Panic, Div {
-    if type_name.len <= 0 { return -1 }
+fn lower_ref_field_referent(type_name: Name, field_name: Name) -> Name with Mut, Panic, Div {
+    if type_name.len <= 0 { return ir_empty_name() }
     let tid = ir_intern_name(type_name)
     let fid = ir_intern_name(field_name)
     var i: i64 = 0
     while i < LOWER_REF_FIELD_COUNT {
         if LOWER_REF_FIELD_TYPE[i as usize] == tid && LOWER_REF_FIELD_NAME[i as usize] == fid {
-            if LOWER_REF_FIELD_PTE[i as usize] < 0 { return -1 }
-            return i
+            let pid = LOWER_REF_FIELD_PTE[i as usize]
+            if pid <= 0 { return ir_empty_name() }
+            return ir_name_at(pid)
         }
         i = i + 1
     }
-    -1
-}
-
-fn lower_ref_slot_name(slot: i64) -> Name with Mut, Panic, Div {
-    if slot < 0 { return ir_empty_name() }
-    let pid = LOWER_REF_FIELD_PTE[slot as usize]
-    if pid <= 0 { return ir_empty_name() }
-    ir_name_at(pid)
-}
-
-fn lower_ref_field_referent(type_name: Name, field_name: Name) -> Name with Mut, Panic, Div {
-    lower_ref_slot_name(lower_ref_field_slot(type_name, field_name))
+    ir_empty_name()
 }
 
 fn lower_kn_field_note(type_name: Name, field_name: Name, ty: &TypeExpr) with Mut, Panic, Div {
@@ -20029,6 +20012,7 @@ fn rev_lower_mk_step_call(step_name: Name, state_e: Expr, arr_e: Expr, idx_name:
     call.args = arg_all
 
     Stmt {
+        projection: None,
         kind: StmtKind::StmtExpr,
         span: span,
         name: empty_name(),
@@ -20052,6 +20036,7 @@ fn rev_lower_mk_while_step(t_name: Name, bound_name: Name, dir_down: bool, body_
     var one_e = rev_lower_mk_expr(ExprKind::ExprIntLit, span)
     one_e.int_val = 1
     var step_assign = Stmt {
+        projection: None,
         kind: StmtKind::StmtAssign,
         span: span,
         name: empty_name(),
@@ -20066,6 +20051,7 @@ fn rev_lower_mk_while_step(t_name: Name, bound_name: Name, dir_down: bool, body_
     while_e.left = Some(Box::new(cond_e))
     while_e.block = Some(Box::new(Block { stmts: l1, span: span }))
     Stmt {
+        projection: None,
         kind: StmtKind::StmtExpr,
         span: span,
         name: empty_name(),
@@ -41474,6 +41460,13 @@ impl Lowerer {
             _ => {}
         }
         let final_pair = lo.lower_let_stmt_finalize_ref(s, is_mut, reg, fixed_array_len, fixed_array_word_scalar, rhs_array_elem_is_float, rhs_ident_is_ref, rhs_ident_is_borrow_handle)
+        match s.projection {
+            Some(_) => {
+                let bound = final_pair.0
+                return (bound.bind_checked_pattern(s.name,s.projection),final_pair.1)
+            }
+            None => {}
+        }
         if !has_option_payload { return final_pair }
         var final_lo = final_pair.0
         if has_option_payload {
@@ -41489,28 +41482,21 @@ impl Lowerer {
         (final_lo, final_pair.1)
     }
 
-    // The parser expands nested record lets to projections of $tupN.
-    // Preserve the slot indirection on each hop, including intermediate
-    // borrowed records. The generated owner cannot shadow a user name.
-    fn destructured_ref_slot(self, rhs: &Option<Box<Expr>>) -> i64 with Mut, Panic, Div, Alloc {
-        match *rhs {
-            Some(field) => {
-                if (*field).kind != ExprKind::ExprFieldAccess { return -1 }
-                match (*field).left {
-                    Some(base) => {
-                        let n = (*base).name
-                        if (*base).kind == ExprKind::ExprIdent && n.len > 4 &&
-                            n.buf[0] == 36 as i8 && n.buf[1] == 116 as i8 &&
-                            n.buf[2] == 117 as i8 && n.buf[3] == 112 as i8 {
-                            return lower_ref_field_slot(self.lookup_local_struct_type(n),(*field).name)
-                        }
-                    }
-                    None => {}
-                }
+    fn bind_checked_pattern(self, name: Name, opt: Option<Box<CheckedBinding>>) -> Lowerer with Mut, Panic, Div, Alloc {
+        var lo = self
+        match opt {
+            Some(facts) => {
+                if (*facts).borrowed { lo = lo.bind_local_ref(name) }
+                if (*facts).layout.len > 0 { lo = lo.bind_local_struct_type(name,(*facts).layout,false) }
+                if (*facts).scalar > 0 { lo = lo.bind_local_scalar_kind(name,(*facts).scalar) }
+                if (*facts).float_depth > 0 { lo = lo.bind_local_float_array_depth(name,(*facts).float_depth) }
+                if (*facts).tuple_arrays != 0 { lo = lo.bind_local_tuple_arr_mask(name,(*facts).tuple_arrays) }
+                if (*facts).tuple_floats != 0 { lo = lo.bind_local_tuple_float_mask(name,(*facts).tuple_floats) }
+                if (*facts).tuple_ints != 0 { lo = lo.bind_local_tuple_int_mask(name,(*facts).tuple_ints) }
             }
             None => {}
         }
-        -1
+        lo
     }
 
     fn lower_let_stmt_finalize_ref(
@@ -41546,9 +41532,17 @@ impl Lowerer {
         // is_ref so IndexGet/Set use the ref_array path. Params already get this from
         // their type; let/var bindings previously did not — so `var p = &!GG; p[i]=v`
         // wrote through the GC-handle path and missed BSS (Defect B alias form).
-        let projected_slot = lo.destructured_ref_slot(&s.expr)
-        var projected_ref = lower_ref_slot_name(projected_slot)
-        var bind_as_ref = projected_slot >= 0 || lower_opt_type_is_ref_like(&s.ty)
+        var projected_ref = ir_empty_name()
+        var bind_as_ref = lower_opt_type_is_ref_like(&s.ty)
+        match s.projection {
+            Some(facts) => {
+                if (*facts).borrowed {
+                    bind_as_ref = true
+                    projected_ref = (*facts).layout
+                }
+            }
+            None => {}
+        }
         if !bind_as_ref {
             match s.expr {
                 Some(rhs_ref) => {
@@ -41583,10 +41577,6 @@ impl Lowerer {
             }
         }
         if bind_as_ref {
-            if projected_slot >= 0 {
-                let depth = LOWER_REF_FIELD_FLOAT_DEPTH[projected_slot as usize]
-                if depth > 0 { lo = lo.bind_local_float_array_depth(s.name,depth) }
-            }
             lo = lo.bind_local_ref(s.name)
             match s.expr {
                 Some(alias_rhs) => {
@@ -43431,6 +43421,7 @@ impl Lowerer {
                         bin_expr.left = s.target
                         bin_expr.right = s.expr
                         let desugared = Stmt {
+                            projection: None,
                             kind: s.kind,
                             span: s.span,
                             name: s.name,
@@ -45187,11 +45178,15 @@ impl Lowerer {
     // 0 when unknown or when the scrutinee is not an Option.
     fn lower_match_arms_ref(self, scrut: i64, whole: i64, res: i64, l_end: i64, arms: &Option<Box<MatchArmList>>, payload_layout: i64, opk: i64) -> Lowerer with Mut, Panic, Div, Alloc, IO {
         var lo = self
+        let subject = match arms {
+            Some(first) => (*first).subject_binding
+            None => None
+        }
         var current = arms
         while true {
             match *current {
                 Some(list) => {
-                    lo = lo.lower_match_arm_ref(scrut, whole, res, l_end, &(*list).head, payload_layout, opk)
+                    lo = lo.lower_match_arm_ref(scrut, whole, res, l_end, &(*list).head, payload_layout, opk, subject)
                     current = &(*list).tail
                 }
                 _ => break
@@ -45218,7 +45213,7 @@ impl Lowerer {
         }
     }
 
-    fn lower_match_arm_ref(self, scrut: i64, whole: i64, res: i64, l_end: i64, arm: &MatchArm, payload_layout: i64, opk: i64) -> Lowerer with Mut, Panic, Div, Alloc, IO {
+    fn lower_match_arm_ref(self, scrut: i64, whole: i64, res: i64, l_end: i64, arm: &MatchArm, payload_layout: i64, opk: i64, subject: Option<Box<CheckedBinding>>) -> Lowerer with Mut, Panic, Div, Alloc, IO {
         let pat = &arm.pattern
         if pat.kind == PatternKind::PatWildcard {
             // Wildcard matches the pattern unconditionally; an `if` guard can still reject it,
@@ -45262,6 +45257,7 @@ impl Lowerer {
         } else if pat.kind == PatternKind::PatBinding {
             // Binding matches the pattern; bind the scrutinee, then a guard may reject it.
             var lo = self.bind_local(pat.name, whole, pat.is_mut)
+            lo = lo.bind_checked_pattern(pat.name,subject)
             if LOWER_MATCH_SCRUT_IS_REF || whole != scrut { lo = lo.bind_local_ref(pat.name) }
             let pair_l = lo.fresh_label()
             lo = pair_l.0
@@ -45737,7 +45733,7 @@ impl Lowerer {
     }
 
     fn lower_match_arm(self, scrut: i64, res: i64, l_end: i64, arm: MatchArm) -> Lowerer with Mut, Panic, Div, Alloc, IO {
-        self.lower_match_arm_ref(scrut, scrut, res, l_end, &arm, 0 - 1, 0)
+        self.lower_match_arm_ref(scrut, scrut, res, l_end, &arm, 0 - 1, 0, None)
     }
 
     // Evaluate the first call argument (no longer used for Some(x); see lower_option_some_cell)
@@ -52488,6 +52484,7 @@ impl Lowerer {
         var id_b = rev_lower_mk_expr(ExprKind::ExprIdent, sp)
         id_b.name = name_b
         let asg_a = Stmt {
+            projection: None,
             kind: StmtKind::StmtAssign,
             span: sp,
             name: empty_name(),
@@ -52497,6 +52494,7 @@ impl Lowerer {
             assign_op: AssignOp::AssignEq,
         }
         let asg_b = Stmt {
+            projection: None,
             kind: StmtKind::StmtAssign,
             span: sp,
             name: empty_name(),
@@ -52563,7 +52561,7 @@ impl Lowerer {
         var obs_e = obs_unw
         if obs_unw.kind != ExprKind::ExprIdent {
             let obs_name = rev_lower_unique_name("__cf_obs_", ctr)
-            let s_obs = Stmt { kind: StmtKind::StmtLet, span: sp, name: obs_name, ty: None, expr: Some(Box::new(obs_raw)), target: None, assign_op: AssignOp::AssignEq }
+            let s_obs = Stmt { projection: None, kind: StmtKind::StmtLet, span: sp, name: obs_name, ty: None, expr: Some(Box::new(obs_raw)), target: None, assign_op: AssignOp::AssignEq }
             lo = lo.lower_stmt_ref(&s_obs).0
             obs_e = rev_lower_mk_expr(ExprKind::ExprIdent, sp)
             obs_e.name = obs_name
@@ -52572,15 +52570,15 @@ impl Lowerer {
         var intv_e = intv_unw
         if intv_unw.kind != ExprKind::ExprIdent {
             let intv_name = rev_lower_unique_name("__cf_intv_", ctr)
-            let s_intv = Stmt { kind: StmtKind::StmtLet, span: sp, name: intv_name, ty: None, expr: Some(Box::new(intv_raw)), target: None, assign_op: AssignOp::AssignEq }
+            let s_intv = Stmt { projection: None, kind: StmtKind::StmtLet, span: sp, name: intv_name, ty: None, expr: Some(Box::new(intv_raw)), target: None, assign_op: AssignOp::AssignEq }
             lo = lo.lower_stmt_ref(&s_intv).0
             intv_e = rev_lower_mk_expr(ExprKind::ExprIdent, sp)
             intv_e.name = intv_name
         }
 
-        let s_from = Stmt { kind: StmtKind::StmtLet, span: sp, name: from_name, ty: None, expr: Some(Box::new(from_e)), target: None, assign_op: AssignOp::AssignEq }
+        let s_from = Stmt { projection: None, kind: StmtKind::StmtLet, span: sp, name: from_name, ty: None, expr: Some(Box::new(from_e)), target: None, assign_op: AssignOp::AssignEq }
         lo = lo.lower_stmt_ref(&s_from).0
-        let s_horiz = Stmt { kind: StmtKind::StmtLet, span: sp, name: horiz_name, ty: None, expr: Some(Box::new(horiz_e)), target: None, assign_op: AssignOp::AssignEq }
+        let s_horiz = Stmt { projection: None, kind: StmtKind::StmtLet, span: sp, name: horiz_name, ty: None, expr: Some(Box::new(horiz_e)), target: None, assign_op: AssignOp::AssignEq }
         lo = lo.lower_stmt_ref(&s_horiz).0
 
         // Init loop index `var __cf_t = __cf_T - 1`
@@ -52592,7 +52590,7 @@ impl Lowerer {
         init_t_e.bin_op = BinaryOp::OpSub
         init_t_e.left = Some(Box::new(horiz_id))
         init_t_e.right = Some(Box::new(one_e))
-        let s_t_init = Stmt { kind: StmtKind::StmtVar, span: sp, name: t_name, ty: None, expr: Some(Box::new(init_t_e)), target: None, assign_op: AssignOp::AssignEq }
+        let s_t_init = Stmt { projection: None, kind: StmtKind::StmtVar, span: sp, name: t_name, ty: None, expr: Some(Box::new(init_t_e)), target: None, assign_op: AssignOp::AssignEq }
         lo = lo.lower_stmt_ref(&s_t_init).0
 
         // Phase 1: Abduction Invert[T -> k]
@@ -52605,7 +52603,7 @@ impl Lowerer {
         from_id.name = from_name
         var t_id = rev_lower_mk_expr(ExprKind::ExprIdent, sp)
         t_id.name = t_name
-        let s_t_reset1 = Stmt { kind: StmtKind::StmtAssign, span: sp, name: empty_name(), ty: None, expr: Some(Box::new(from_id)), target: Some(Box::new(t_id)), assign_op: AssignOp::AssignEq }
+        let s_t_reset1 = Stmt { projection: None, kind: StmtKind::StmtAssign, span: sp, name: empty_name(), ty: None, expr: Some(Box::new(from_id)), target: Some(Box::new(t_id)), assign_op: AssignOp::AssignEq }
         lo = lo.lower_stmt_ref(&s_t_reset1).0
         let fwd_intv_call = rev_lower_mk_step_call(step_name, state_e, intv_e, t_name, use_time_arg, sp)
         let w_action = rev_lower_mk_while_step(t_name, horiz_name, false, fwd_intv_call, sp)
@@ -52615,19 +52613,19 @@ impl Lowerer {
         var probe_call = rev_lower_mk_expr(ExprKind::ExprCall, sp)
         probe_call.left = Some(Box::new(probe_e))
         probe_call.args = Some(Box::new(ExprList { label: empty_name(), head: state_e, tail: None }))
-        let s_probe = Stmt { kind: StmtKind::StmtLet, span: sp, name: res_name, ty: None, expr: Some(Box::new(probe_call)), target: None, assign_op: AssignOp::AssignEq }
+        let s_probe = Stmt { projection: None, kind: StmtKind::StmtLet, span: sp, name: res_name, ty: None, expr: Some(Box::new(probe_call)), target: None, assign_op: AssignOp::AssignEq }
         lo = lo.lower_stmt_ref(&s_probe).0
         let res_reg = lo.lookup_local(res_name)
         let res_is_float = lo.lookup_local_scalar_kind(res_name) == 2
 
         // Phase 4: Uncompute intervention [T -> k] and replay observed [k -> T]
-        let s_t_reset2 = Stmt { kind: StmtKind::StmtAssign, span: sp, name: empty_name(), ty: None, expr: Some(Box::new(init_t_e)), target: Some(Box::new(t_id)), assign_op: AssignOp::AssignEq }
+        let s_t_reset2 = Stmt { projection: None, kind: StmtKind::StmtAssign, span: sp, name: empty_name(), ty: None, expr: Some(Box::new(init_t_e)), target: Some(Box::new(t_id)), assign_op: AssignOp::AssignEq }
         lo = lo.lower_stmt_ref(&s_t_reset2).0
         let inv_intv_call = rev_lower_mk_step_call(inv_step_name, state_e, intv_e, t_name, use_time_arg, sp)
         let w_uncomp = rev_lower_mk_while_step(t_name, from_name, true, inv_intv_call, sp)
         lo = lo.lower_stmt_ref(&w_uncomp).0
 
-        let s_t_reset3 = Stmt { kind: StmtKind::StmtAssign, span: sp, name: empty_name(), ty: None, expr: Some(Box::new(from_id)), target: Some(Box::new(t_id)), assign_op: AssignOp::AssignEq }
+        let s_t_reset3 = Stmt { projection: None, kind: StmtKind::StmtAssign, span: sp, name: empty_name(), ty: None, expr: Some(Box::new(from_id)), target: Some(Box::new(t_id)), assign_op: AssignOp::AssignEq }
         lo = lo.lower_stmt_ref(&s_t_reset3).0
         let fwd_obs_call = rev_lower_mk_step_call(step_name, state_e, obs_e, t_name, use_time_arg, sp)
         let w_replay = rev_lower_mk_while_step(t_name, horiz_name, false, fwd_obs_call, sp)
