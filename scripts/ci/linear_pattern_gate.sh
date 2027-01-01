@@ -540,4 +540,42 @@ fn bad(d:Deferred<i64>) -> i64 with Epistemic {
 fn main() -> i64 { 0 }
 SIO
 reject E478
+# Competing field offsets must not determine the layout of a match result.
+cat >"$tmp/layout" <<'SIO'
+struct Value { pad:i64, n:i64 }
+struct One { n:i64 }
+struct Two { n:i64 }
+struct Holder { value:Value }
+fn test(p:Holder) -> i64 {
+    let v = match p { Holder { value:x } => x }
+    v.n
+}
+fn main() -> i64 with IO {
+    let h = Holder { value:Value { pad:13, n:42 } }
+    print_int(test(h)) print("\n") 0
+}
+SIO
+for binding in let var; do
+    sed "s/let v = match/$binding v = match/" "$tmp/layout" >"$file"
+    check 42
+done
+# A synthetic Deferred parameter has no recorded certificate. Only the
+# unrelated deferral error should remain after the valid destructure.
+cat >"$tmp/generic" <<'SIO'
+struct Pair<T> { first:T, second:T }
+fn bad(d:Deferred<i64>) -> i64 with Epistemic {
+    let c = deferral_reason({
+        let p:Pair<i64> = Pair { first:3, second:4 }
+        let Pair { first:x, second:y } = p
+        d
+    })
+    0
+}
+fn main() -> i64 { 0 }
+SIO
+cp "$tmp/generic" "$file"
+reject E101
+if grep -q 'E478' "$tmp/log"; then cat "$tmp/log"; exit 1; fi
+sed 's/let Pair {/let Wrong {/' "$tmp/generic" >"$file"
+reject E478
 echo "LINEAR_PATTERN_OK accepted=$yes rejected=$no module_visibility=passed"

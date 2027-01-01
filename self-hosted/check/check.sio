@@ -5010,8 +5010,7 @@ fn checker_check_contest_expr_expected_mut(c: *mut Checker, e: Expr, expected_co
             if (*subject_expr).kind == ExprKind::ExprIdent {
                 subject_ty = type_env_lookup(&(*c).env, (*subject_expr).name)
             } else {
-                checker_note_type_error_mut(c)
-                return ty_error()
+                subject_ty = checker_check_expr_inplace(c,*subject_expr)
             }
         }
         None => {
@@ -32937,10 +32936,15 @@ fn checker_check_binding_init_expr_bridge(c: *mut Checker, opt: Option<Box<Expr>
     pair.1
 }
 
-fn checker_contest_metadata_bridge(c: *mut Checker, e: Expr, expected: TypeEntry, subject: TypeEntry) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
-    let pair = (*c).check_contest_metadata(e,expected,subject)
-    checker_store_from_value(c,pair.0)
-    pair.1
+// The arm binders are out of scope when lowering the receiving binding.
+// Keep the checked record layout on the match node itself.
+fn checker_note_match_layout(st: *mut StructTable, opt: Option<Box<Expr> >, ty: TypeEntry) with Mut, Panic, Div, Alloc, IO {
+    if ty.kind != TypeKind::TyNamed { return }
+    let expr = expr_opt_get(opt)
+    if expr as i64 == 0 || (*expr).kind != ExprKind::ExprMatch { return }
+    if struct_table_find(st,ty.name) >= 0 {
+        (*expr).op_name = ty.name
+    }
 }
 
 // *mut binding-init dispatch: simple exprs run on the *mut expr spine (which
@@ -32965,19 +32969,8 @@ fn checker_check_binding_init_expr_inplace(c: *mut Checker, opt: Option<Box<Expr
                     path_ty
                 }
             } else if (*e).kind == ExprKind::ExprContest && ann_ty.kind == TypeKind::TyContest {
-                // Only metadata validation needs the by-value bridge.
                 CHECK_EXPECTED_MONO_ENUM_IDX = 0 - 1
-                let r_contest = match (*e).left {
-                    Some(subject) => {
-                        if (*subject).kind == ExprKind::ExprIdent {
-                            checker_check_contest_expr_expected_mut(c, *e, ann_ty)
-                        } else {
-                            let ty = checker_check_expr_inplace(c,*subject)
-                            checker_contest_metadata_bridge(c,*e,ann_ty,ty)
-                        }
-                    }
-                    None => checker_check_binding_init_expr_bridge(c, opt, ann_ty)
-                }
+                let r_contest = checker_check_contest_expr_expected_mut(c, *e, ann_ty)
                 CHECK_EXPECTED_MONO_ENUM_IDX = saved_bind_ctx
                 r_contest
             } else if (*e).kind == ExprKind::ExprCall && call_expr_is_builtin_lift_knowledge((*e).left) {
@@ -33013,6 +33006,7 @@ fn checker_check_let_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with Mu
     (*c).last_literal_kind = 0  // reset before checking init expr
     let ann_ty = checker_lower_opt_type_inplace(c, s.ty)
     let init_ty = checker_check_binding_init_expr_inplace(c, s.expr, ann_ty)
+    checker_note_match_layout((*c).structs,s.expr,init_ty)
     if checker_name_is_destructure_temp(s.name) {
         match s.target {
             Some(marker) => {
@@ -33221,6 +33215,7 @@ fn checker_check_var_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with Mu
     (*c).last_literal_kind = 0
     let ann_ty = checker_lower_opt_type_inplace(c, s.ty)
     let init_ty = checker_check_binding_init_expr_inplace(c, s.expr, ann_ty)
+    checker_note_match_layout((*c).structs,s.expr,init_ty)
     var bind_ty = init_ty
     if ann_ty.kind != TypeKind::TyUnknown {
         let int_lit_narrow = (*c).last_literal_kind == 1
@@ -43406,6 +43401,7 @@ impl Checker {
 
                         // Build mangled name: Name__arg1__arg2
                         let mangled = mangle_generic_name(&tmpl_name, &lowered_args)
+                        s3b_origin_record(mangled,tmpl_name,type_entry_list_clone(&lowered_args))
 
                         // Check if already monomorphized
                         let existing_idx = struct_table_find(c.structs, mangled)
@@ -47414,6 +47410,7 @@ impl Checker {
         let init_pair = c.check_binding_init_expr(s.expr, ann_ty)
         c = init_pair.0
         let init_ty = init_pair.1
+        checker_note_match_layout(c.structs,s.expr,init_ty)
         if checker_name_is_destructure_temp(s.name) {
             match s.target {
                 Some(marker) => {
@@ -47525,6 +47522,7 @@ impl Checker {
         let init_pair = c.check_binding_init_expr(s.expr, ann_ty)
         c = init_pair.0
         var init_ty = init_pair.1
+        checker_note_match_layout(c.structs,s.expr,init_ty)
         if ann_ty.kind == TypeKind::TyRawPtr {
             match s.expr {
                 None => { init_ty = ann_ty }
@@ -49606,11 +49604,7 @@ impl Checker {
         var c = self
         let subject_pair = c.check_opt_expr(e.left)
         c = subject_pair.0
-        c.check_contest_metadata(e,expected_contest_ty,subject_pair.1)
-    }
-
-    fn check_contest_metadata(self, e: Expr, expected_contest_ty: TypeEntry, subject_ty: TypeEntry) -> (Checker, TypeEntry) with Mut, Panic, Div, Alloc, IO {
-        var c = self
+        let subject_ty = subject_pair.1
         if !contest_model_list_present(e.args) {
             c = c.report_error_at(e.span, 58, 0, 0, 0)
         }
@@ -53012,6 +53006,7 @@ impl Checker {
                 let tmpl_defining_module = tmpl.defining_module
                 // Build mangled name
                 let mangled = mangle_generic_name(&tmpl_name, &args)
+                s3b_origin_record(mangled,tmpl_name,type_entry_list_clone(&args))
 
                 // Check if already monomorphized
                 var c = self
