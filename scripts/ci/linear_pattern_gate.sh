@@ -1170,4 +1170,32 @@ fn main() -> i64 with IO {
 }
 SIO
 check '42 42 42 42'
+cat >"$file" <<'SIO'
+struct Inner { k:Knowledge<i64> }
+struct Outer { inner:Inner }
+fn main() -> i64 with IO, Epistemic {
+    let k:Knowledge<i64> = measure(42, uncertainty:1.0)
+    let p = Outer { inner:Inner { k:k } }
+    let v = match p { Outer { inner:Inner { k:x } } => x }
+    let Outer { inner:Inner { k:w } } = p
+    print_int(match p { Outer { inner:Inner { k:x } } => x.value }) print(" ")
+    print_int(v.value + 1) print(" ") print_int(w.value + 1) print(" ")
+    print_int((match p { Outer { inner:Inner { k:x } } => x }).value + 1) print("\n") 0
+}
+SIO
+check '42 43 43 43'
+cat >"$file" <<'SIO'
+struct Inner { k:Knowledge<f64> }
+struct Outer { inner:Inner }
+fn main() -> i64 with IO, Epistemic {
+    let k:Knowledge<f64> = measure(3.5, uncertainty:1.0)
+    let p = Outer { inner:Inner { k:k } }
+    let v = match p { Outer { inner:Inner { k:x } } => x }
+    let Outer { inner:Inner { k:w } } = p
+    print_int(match p { Outer { inner:Inner { k:x } } => (x.value * 2.0) as i64 }) print(" ")
+    print_int((v.value * 2.0) as i64) print(" ") print_int((w.value * 2.0) as i64) print(" ")
+    print_int(((match p { Outer { inner:Inner { k:x } } => x }).value * 2.0) as i64) print("\n") 0
+}
+SIO
+check '7 7 7 7'
 echo "LINEAR_PATTERN_OK accepted=$yes rejected=$no module_visibility=passed"
