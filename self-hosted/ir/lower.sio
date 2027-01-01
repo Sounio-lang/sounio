@@ -5262,6 +5262,10 @@ var LOWER_WIDE_RET_SIGNED: i64 = 0
 // Width facts of the tail expression of the block most recently lowered,
 // read while its locals are still in scope (the fn-body tail is the last one
 // written before the implicit return).
+// Request (-1) a conditional print summary from the next if or block.
+// Union the value paths: ordinary (1), binary128 handle (2), unsupported
+// wide (4). Only a union of exactly 2 may reach the binary128 formatter.
+var LOWER_PRINT_JOIN: i64 = 0
 var LOWER_BLOCK_TAIL_WIDE_BITS: i64 = 0
 var LOWER_BLOCK_TAIL_WIDE_SIGNED: i64 = 0
 var LOWER_BLOCK_TAIL_NARROW: bool = false
@@ -34338,52 +34342,35 @@ impl Lowerer {
         false
     }
 
-    // Print lowers its argument normally. An if copies the chosen register
-    // without converting a literal to a handle, unlike an f128 arithmetic op.
-    // Require an actual binary128 value on every path to the join.
-    fn print_f128_ready_ref(self, e: &Expr) -> bool with Mut, Panic, Div, Alloc {
-        if (*e).kind == ExprKind::ExprIf {
-            if !self.print_f128_block_ready_ref(&(*e).block) { return false }
-            match (*e).else_expr {
-                Some(other) => { return self.print_f128_ready_ref(&(*other)) }
-                None => { return false }
-            }
-        }
-        if (*e).kind == ExprKind::ExprBlock {
-            return self.print_f128_block_ready_ref(&(*e).block)
-        }
-        self.expr_result_is_wide_float_ref(e) && self.lower_f128_value_ready_ref(e)
-    }
-
-    fn print_f128_block_ready_ref(self, block_opt: &Option<Box<Block>>) -> bool with Mut, Panic, Div, Alloc {
-        match *block_opt {
-            Some(blk) => {
-                match (*blk).stmts {
-                    Some(list) => {
-                        // Dispatch precedes lowering the block. A preceding
-                        // binding could shadow the local seen in this scope.
-                        match (*list).tail {
-                            Some(_) => { return false }
-                            None => {}
-                        }
-                        if (*list).head.kind != StmtKind::StmtExpr { return false }
-                        match (*list).head.expr {
-                            Some(value) => { return self.print_f128_ready_ref(&(*value)) }
-                            None => {}
-                        }
-                    }
-                    None => {}
-                }
+    // Lower once, before dispatch, so the arm tails can be classified
+    // with their local bindings in scope. Isolate any nested print calls.
+    fn lower_print_args_ref(self, args: &Option<Box<ExprList>>, arms: &! i64) -> LowerExprArgsResult with Mut, Panic, Div, Alloc, IO {
+        let saved = LOWER_PRINT_JOIN
+        LOWER_PRINT_JOIN = 0
+        match *args {
+            Some(list) => {
+                if (*list).head.kind == ExprKind::ExprIf { LOWER_PRINT_JOIN = -1 }
             }
             None => {}
         }
-        false
+        let result = self.lower_expr_args_ref(args)
+        *arms = LOWER_PRINT_JOIN
+        LOWER_PRINT_JOIN = saved
+        result
     }
 
-    fn println_dispatch_name(self, args: &Option<Box<ExprList>>) -> Name with Mut, Panic, Div, Alloc {
+    fn print_arm_kind_ref(self, e: &Expr) -> i64 with Mut, Panic, Div, Alloc {
+        if (*e).kind == ExprKind::ExprIf || (*e).kind == ExprKind::ExprBlock { return -1 }
+        // Ordinary argument lowering does not turn a bare literal into a handle.
+        if !self.expr_result_is_wide_float_ref(e) { return 1 }
+        if self.lower_f128_value_ready_ref(e) { return 2 }
+        4
+    }
+
+    fn println_dispatch_name(self, args: &Option<Box<ExprList>>, arms: i64) -> Name with Mut, Panic, Div, Alloc {
         match *args {
             Some(list) => {
-                let sk = self.expr_result_scalar_kind_ref(&(*list).head)
+                let sk = if arms > 1 { 5 } else { self.expr_result_scalar_kind_ref(&(*list).head) }
                 if sk == 1 {
                     if self.expr_result_is_unsigned_int_ref(&(*list).head) {
                         make_name("print_u64")
@@ -34394,7 +34381,7 @@ impl Lowerer {
                     make_name("print_f64")
                 // Kind 5 also covers f256. Only a materialized binary128
                 // operand may be passed to the binary128 formatter.
-                } else if sk == 5 && self.print_f128_ready_ref(&(*list).head) {
+                } else if sk == 5 && (arms == 2 || (arms == 0 && self.lower_f128_value_ready_ref(&(*list).head))) {
                     make_name("println_f128")
                 } else if sk == 3 || (sk != 5 && self.expr_result_is_string_ref(&(*list).head)) {
                     make_name("print")
@@ -39918,6 +39905,8 @@ impl Lowerer {
     fn lower_block_ref(self, blk: &Block) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
         var lo = self
         if lower_live_diag_enabled() { print("lower_live: block_begin\n") }
+        let print_arm = LOWER_PRINT_JOIN == -1
+        if print_arm { LOWER_PRINT_JOIN = 1 }
         // V0-E.5.10 / KL-8: the fn body block owns the pending flag; nested blocks
         // inherit LOWER_F128_TAIL_EXPR when lowering an if/else fn tail.
         let tg_body_tail = TG_BODY_PENDING
@@ -39957,6 +39946,9 @@ impl Lowerer {
                             Some(expr_box) => {
                                 if f128_body_tail && is_tail_stmt {
                                     LOWER_F128_TAIL_EXPR = true
+                                }
+                                if print_arm && is_tail_stmt {
+                                    LOWER_PRINT_JOIN = lo.print_arm_kind_ref(&(*expr_box))
                                 }
                                 let pair_tail_raw = if f128_lit_tail_ctx && is_tail_stmt && lower_expr_is_float_literal_like_ref(&(*expr_box)) {
                                     lo.lower_f128_value_ref(&(*expr_box))
@@ -49198,17 +49190,17 @@ impl Lowerer {
             // Redirect bare print(<int literal>) to the print_int builtin: print
             // (=print_str) treats its argument as a char* and would deref the integer
             // value as a pointer. Explicit print_int / print_char are left untouched.
+            var print_arms: i64 = 0
+            let pair_args_builtin: LowerExprArgsResult = self.lower_print_args_ref(&e.args, &! print_arms)
             var print_builtin_name = callee_name
             if name_eq_lit(callee_name, "print") {
-                print_builtin_name = self.println_dispatch_name(&e.args)
+                print_builtin_name = self.println_dispatch_name(&e.args, print_arms)
                 if ir_name_eq_lit(print_builtin_name, "println_f128") {
                     print_builtin_name = make_name("print_f128")
                 }
             }
-            var lo_builtin = self
-            let fn_id_builtin = lowerer_find_or_add_fn_id_mut(&! lo_builtin, print_builtin_name)
-            let pair_args_builtin: LowerExprArgsResult = lo_builtin.lower_expr_args_ref(&e.args)
-            let lo_args_builtin = pair_args_builtin.lowerer
+            var lo_args_builtin = pair_args_builtin.lowerer
+            let fn_id_builtin = lowerer_find_or_add_fn_id_mut(&! lo_args_builtin, print_builtin_name)
             let args_builtin: Option<Box<IrRegList>> = if pair_args_builtin.count <= 0 { None } else { Some(Box::new(pair_args_builtin.regs)) }
             let argc_builtin = pair_args_builtin.count
             let pair_dst_builtin = lo_args_builtin.fresh_reg()
@@ -49243,12 +49235,12 @@ impl Lowerer {
             // print_str treats its argument as a char*; routing a numeric value to it
             // causes a SIGSEGV. The scalar_kind table tracks annotated i64/f64 locals.
             // The common println epilogue already writes a newline.
-            let payload = self.println_dispatch_name(&e.args)
+            var println_arms: i64 = 0
+            let pair_args_pl: LowerExprArgsResult = self.lower_print_args_ref(&e.args, &! println_arms)
+            let payload = self.println_dispatch_name(&e.args, println_arms)
             let pl_print_name = if ir_name_eq_lit(payload, "println_f128") { make_name("print_f128") } else { payload }
-            var lo_pl = self
-            let fn_id_print = lowerer_find_or_add_fn_id_mut(&! lo_pl, pl_print_name)
-            let pair_args_pl: LowerExprArgsResult = lo_pl.lower_expr_args_ref(&e.args)
-            let lo_args_pl = pair_args_pl.lowerer
+            var lo_args_pl = pair_args_pl.lowerer
+            let fn_id_print = lowerer_find_or_add_fn_id_mut(&! lo_args_pl, pl_print_name)
             let args_pl: Option<Box<IrRegList>> = if pair_args_pl.count <= 0 { None } else { Some(Box::new(pair_args_pl.regs)) }
             let argc_pl = pair_args_pl.count
             let pair_dst_pl = lo_args_pl.fresh_reg()
@@ -55395,6 +55387,9 @@ impl Lowerer {
         // in linear order — the else arm), so an f64 if-expr whose else arm is an
         // int-flagged value (e.g. an f64 literal via IrLoadImm) would otherwise
         // leave res untyped and a downstream float consumer cvtsi2sd-corrupts it.
+        let print_join = LOWER_PRINT_JOIN == -1
+        var print_mask: i64 = 0
+        if print_join { LOWER_PRINT_JOIN = 0 }
         let res_is_float = self.expr_result_is_float_ref(e)
         let pair_l_end = self.fresh_label()
         let lo_end = pair_l_end.0
@@ -55424,9 +55419,14 @@ impl Lowerer {
             }
             lo = lo.emit(ir_branch_false(cond, l_else))
 
+            if print_join { LOWER_PRINT_JOIN = -1 }
             let pair_then = match (*cur_if).block {
                 Some(blk) => lo.lower_block_ref(&(*blk)),
                 None => lo.emit_unit(),
+            }
+            if print_join {
+                print_mask = print_mask | LOWER_PRINT_JOIN
+                LOWER_PRINT_JOIN = 0
             }
             lo = pair_then.0
             let then_reg = pair_then.1
@@ -55451,16 +55451,19 @@ impl Lowerer {
             if step_else_if {
                 cur_if = next_if
             } else if has_else {
+                if print_join { LOWER_PRINT_JOIN = lo.print_arm_kind_ref(next_if) }
                 let pair_else = if LOWER_F128_TAIL_EXPR && lower_expr_is_float_literal_like_ref(next_if) {
                     lo.lower_f128_value_ref(next_if)
                 } else {
                     lo.lower_expr_ref(next_if)
                 }
+                if print_join { print_mask = print_mask | LOWER_PRINT_JOIN }
                 lo = pair_else.0
                 let else_reg = pair_else.1
                 lo = lo.emit(ir_copy(res, else_reg))
                 break
             } else {
+                if print_join { print_mask = print_mask | 1 }
                 let pair_none = lo.emit_unit()
                 lo = pair_none.0
                 let else_reg = pair_none.1
@@ -55468,6 +55471,7 @@ impl Lowerer {
                 break
             }
         }
+        if print_join { LOWER_PRINT_JOIN = print_mask }
         lo.fo_pair_entry = outer_pair_entry
         lo = lo.emit(ir_label(l_end))
         if res_is_float {
