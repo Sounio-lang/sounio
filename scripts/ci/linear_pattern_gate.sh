@@ -3,6 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 source scripts/lib/gate_assert.sh
+source scripts/lib/classify_compile.sh
 gate_name linear_pattern
 source scripts/lib/resolve_souc.sh
 sounio_require_souc
@@ -37,7 +38,7 @@ build() {
 reject() {
     local rc=0
     build || rc=$?
-    if [[ $rc != 1 || -e "$tmp/main" ]] || ! grep -Fq "error[$1]" "$tmp/log"; then
+    if [[ $rc != 1 ]] || ! sounio_expect_refusal "$rc" "$tmp/log" "$tmp/main" "$1"; then
         cat "$file" "$tmp/log"
         echo "expected $1" >&2
         exit 1
@@ -121,6 +122,21 @@ check '42 7'
 sed 's/let packet/var packet/;s/match \&packet/match \&!packet/' "$tmp/inline" >"$file"
 check '42 7'
 echo 'Linear results, field shadowing, constructor paths and record borrows passed'
+# A scalar reference tests its pointee and keeps the same coverage obligation.
+sed 's/let a = match t { Tag { ok:true }/let flag = false\n    let b = \&flag\n    let a = match b { true/' "$tmp/miss" >"$file"
+reject E477
+sed 's/let a = match t { Tag { ok:true }/var flag = false\n    let b = \&!flag\n    let a = match b { true/' "$tmp/miss" >"$file"
+reject E477
+cat >"$file" <<'SIO'
+fn test(b:&bool) -> i64 { match b { true => 3, false => 7 } }
+fn main() -> i64 with IO {
+    let a = false
+    let b = true
+    print_int(test(&a)) print(" ") print_int(test(&b)) print("\n")
+    0
+}
+SIO
+check '7 3'
 sed 's/seq:i }/seq:2 }/' "$tmp/let" >"$file"
 reject E478
 sed 's/sample:Sample {/sample:Packet {/' "$tmp/let" >"$file"
@@ -268,4 +284,98 @@ SIO
 check '13 29'
 sed -i 's/pub id/id/' "$tmp/items.sio"
 reject E259
+# An intervening guard can mutate the field before its next test.
+cat >"$file" <<'SIO'
+struct Tag { ok:bool }
+linear struct Resource { n:i64 }
+fn take(r:Resource) -> i64 { r.n }
+fn main() -> i64 with Mut {
+    var t = Tag { ok:false }
+    let r = Resource { n:3 }
+    match t {
+        Tag { ok:true } => take(r),
+        Tag { ok:false } if { t.ok = true; false } => take(r),
+        Tag { ok:false } => take(r),
+    }
+}
+SIO
+reject E040
+cat >"$file" <<'SIO'
+const A:i64 = 1
+linear struct Resource { n:i64 }
+fn run(A:Resource) -> i64 { match A { A => A.n } }
+fn main() -> i64 with IO { print_int(run(Resource { n:7 })) print("\n") 0 }
+SIO
+check 7
+sed 's/match t { Tag { ok:true }/match (false,0) { (true,_)/' "$tmp/miss" >"$file"
+reject E477
+sed 's/match t { Tag { ok:true }/match (false,0) { (flag,i)/;s/main() -> i64 with Epistemic/main() -> i64 with Epistemic, IO/;s/^    resolve_evidence(a,good,bad)$/    print_int(resolve_evidence(a,good,bad)) print("\\n") 0/' "$tmp/miss" >"$file"
+check 8
+cat >"$file" <<'SIO'
+struct S { n:i64 }
+fn main() -> i64 { match 0 { S { n:0 } => 1, _ => 2 } }
+SIO
+reject E478
+sed 's/seq:i }/seq:i, missing:_ }/' "$tmp/let" >"$file"
+reject E012
+cat >"$file" <<'SIO'
+struct Pair<T> { first:T, second:T }
+fn sum(p:Pair<i64>) -> i64 {
+    let Pair { first:x, second:y } = p
+    x+y
+}
+fn select(p:Pair<i64>) -> i64 {
+    match p { Pair { first:x, second:y } => 10*x+y }
+}
+fn main() -> i64 with IO {
+    let p:Pair<i64> = Pair { first:3, second:4 }
+    print_int(sum(p)) print(" ") print_int(select(p)) print("\n")
+    0
+}
+SIO
+check '7 34'
+# The epistemic builtins must use the same pattern checker as ordinary blocks.
+cat >"$tmp/lift" <<'SIO'
+struct Other { n:i64 }
+struct Inner { n:i64 }
+struct Outer { f:Inner }
+fn main() -> i64 with Epistemic {
+    let c = lift_knowledge({
+        let o = Outer { f:Inner { n:2 } }
+        let Outer { f:Other { n:x } } = o
+        measure(x, uncertainty: 0.0)
+    })
+    0
+}
+SIO
+cp "$tmp/lift" "$file"
+reject E478
+sed 's/let Outer { f:Other { n:x } } = o/let x = match o { Outer { f:Inner { n:v } } if 7 => v, _ => 2 }/' "$tmp/lift" >"$file"
+reject E006
+cat >"$file" <<'SIO'
+type M1 = Model<i64, i64>
+models DefaultModels = [M1]
+policy DefaultPolicy for i64 level Stable scope InDistribution {}
+SIO
+sed 's/let c = lift_knowledge({/let c:Contest<i64,DefaultModels,DefaultPolicy> = contest [M1] on {/;s/measure(x, uncertainty: 0.0)/x/;s/^    })/    }/' "$tmp/lift" >>"$file"
+reject E478
+# Qualified record names must resolve to the module that declares the type.
+cat >"$tmp/items.sio" <<'SIO'
+pub struct Item { pub id:i64, secret:i64 }
+pub fn issue(n:i64) -> Item { Item { id:n, secret:2 } }
+SIO
+cat >"$tmp/qualified" <<'SIO'
+use items::*
+fn main() -> i64 with IO {
+    let items::Item { id:i, .. } = issue(3)
+    print_int(i) print("\n") 0
+}
+SIO
+cp "$tmp/qualified" "$file"
+check 3
+sed 's/items::Item/other::Item/' "$tmp/qualified" >"$file"
+reject E478
+sed 's/items::Item { id:i, ../Item { id:i, secret:_/' "$tmp/qualified" >"$file"
+reject E259
+echo 'Tuple coverage, guard mutation, generic records, imports and epistemic blocks passed'
 echo "LINEAR_PATTERN_OK accepted=$yes rejected=$no module_visibility=passed"

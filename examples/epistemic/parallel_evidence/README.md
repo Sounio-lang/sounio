@@ -169,15 +169,19 @@ error. A missed arm also leaves resources from the enclosing scope live.
 
 For a strict linear record the checker accepts an unguarded fallback
 or two unguarded arms whose only tests are opposite Booleans on the
-same field path. For more elaborate partitions include a fallback
+same field path. A guard between these tests can change the subject.
+In that case or for more elaborate partitions include a fallback
 (E477). Nested struct patterns support integer and Boolean literal
 tests. Use `let Packet { sample:Sample { attempt:t, .. }, .. } = p`
 for an unconditional transfer. A refutable record let is rejected
 (E478). Use match when the field value affects the decision.
-The coverage check also applies when matching a copyable record or
-scalar to produce a strict linear result. A missing arm cannot supply
+The coverage check also applies when matching a copyable record, tuple,
+scalar or borrowed Boolean to produce a strict linear result. A missing arm cannot supply
 an acquisition. Field names bind locals even if they shadow a global
-constant. Use a single record name at each level of a record let.
+constant. A generic record can use its registered template name. A qualified
+record name must resolve to its defining module through an import.
+A field named with `field:_` still requires visibility and a valid field name.
+An omitted field in `..` requires no read.
 
 Run `bash scripts/ci/linear_pattern_gate.sh --native` and
 `bash scripts/ci/linear_pattern_gate.sh --arm64` with the pinned Lean
