@@ -247,6 +247,9 @@ Usage:
                                       compile source to native ELF or GPU artifact
   madaros compile <source.sio|project-dir> [-o OUT]
                                       alias for build
+  madaros build <source.sio> -o OUT --emit-loss-ledger <path>
+                                      also write the loss ledger of the compilation,
+                                      bound to the ELF by SHA-256 (native backend)
   madaros run <source.sio|project-dir> [-- program-args...]
                                       compile to a temp ELF and run it
   madaros pkg <subcommand>...           package-manager commands
@@ -609,6 +612,7 @@ _parse_build_options() {
   BUILD_GPU_BINARY_FORMAT=""
   BUILD_GPU_LAUNCH_REPORT=0
   BUILD_EMIT_LEAN_CERT=""
+  BUILD_EMIT_LOSS_LEDGER=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
       -t|--target)
@@ -663,6 +667,21 @@ _parse_build_options() {
         BUILD_EMIT_LEAN_CERT="$2"
         shift 2
         ;;
+      --emit-loss-ledger)
+        # Pharos Live: the raw compiler writes the loss ledger of this
+        # compilation to the path and names the ELF in it by SHA-256. The raw
+        # compiler validates the path; this only forwards it.
+        if [[ $# -lt 2 || -z "${2:-}" || "${2:-}" == -* ]]; then
+          echo "error: madaros build: --emit-loss-ledger requires a path" >&2
+          return 2
+        fi
+        if [[ -n "$BUILD_EMIT_LOSS_LEDGER" ]]; then
+          echo "error: madaros build: --emit-loss-ledger given more than once" >&2
+          return 2
+        fi
+        BUILD_EMIT_LOSS_LEDGER="$2"
+        shift 2
+        ;;
       --gpu-precision)
         if [[ $# -lt 2 ]]; then
           echo "error: madaros build: --gpu-precision requires f32 or f64" >&2
@@ -692,6 +711,10 @@ _parse_build_options() {
       return 2
       ;;
   esac
+  if [[ "$BUILD_BACKEND" == "gpu" && -n "$BUILD_EMIT_LOSS_LEDGER" ]]; then
+    echo "error: madaros build: --emit-loss-ledger is supported by the native backend only" >&2
+    return 2
+  fi
 }
 
 _compile_source_to_artifact() {
@@ -739,6 +762,9 @@ _compile_source_to_artifact() {
   fi
   if [[ -n "$BUILD_EMIT_LEAN_CERT" ]]; then
     native_extra+=(--emit-lean-cert "$BUILD_EMIT_LEAN_CERT")
+  fi
+  if [[ -n "$BUILD_EMIT_LOSS_LEDGER" ]]; then
+    native_extra+=(--emit-loss-ledger "$BUILD_EMIT_LOSS_LEDGER")
   fi
   if [[ "$BUILD_GPU_LAUNCH_REPORT" == "1" ]] || grep -qE '(^|[[:space:]])((kernel([[:space:]]+reversible)?|reversible[[:space:]]+kernel)[[:space:]]+fn[[:space:]])' "$src" 2>/dev/null; then
     # Launch preparation lowers kernels to HLIR, and HlirModule is returned by

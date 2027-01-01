@@ -15,14 +15,21 @@
 // Cost when not recording: every ll_* recording function reads one global
 // (LL_ACTIVE) and returns.  No allocation, no digest.
 //
-// Capacity overflow, a stack overflow of brackets, or an unbalanced bracket
-// sets a flag that ll_overflowed() reports; the caller must refuse the
-// compilation.  Nothing is ever truncated silently.
+// Capacity overflow, a stack overflow of brackets, an unbalanced bracket, or
+// an event that belongs to no stage sets a flag that ll_overflowed() reports;
+// the caller must refuse the compilation.  Nothing is ever truncated silently.
+//
+// The ledger names the ELF by SHA-256.  The digest is computed here, by
+// reading the finished file back in 256 KiB blocks: the backend has four ELF
+// writers and a hook in one of them would miss the others.  The hash is
+// stdlib/crypto/sha256.sio, which the seed compiler builds (measured
+// 2027-01-01: digest of a 20 MB file correct in 0.7 s, no growth per block).
 
 module ir::loss_ledger
 
 use ir::ir::*
 use parser::ast::*
+use crypto::sha256::{SHA256State, SHA256Digest, sha256_init, sha256_update_byte, sha256_finalize, sha256_digest_byte}
 
 // ============================================================================
 // State
@@ -71,6 +78,13 @@ pub var LL_SORT_A: [i64; 65536] = [0; 65536]
 pub var LL_SORT_B: [i64; 65536] = [0; 65536]
 pub var LL_SAVED_F64: f64 = 0.0
 
+// Version line of the running compiler (what --version prints first).
+pub var LL_VERSION: string = ""
+
+// SHA-256: the block the ELF is read back through, and the digest in hex.
+pub var LL_SHA_IO: [i8; 262144] = [0; 262144]
+pub var LL_SHA_HEX: [i8; 64] = [0; 64]
+
 // ============================================================================
 // Identifier tables (one function each; mirrored by the verifier)
 // ============================================================================
@@ -93,10 +107,23 @@ pub fn ll_pass_name(id: i64) -> string {
     if id == 21 { return "loop_opt" }
     if id == 22 { return "tailcall" }
     if id == 30 { return "cleanup_by_value" }
+    if id == 111 { return "f32_cast_elided" }
+    if id == 112 { return "knowledge_binop_provenance_dropped" }
+    if id == 113 { return "knowledge_ctor_prov_discarded" }
     "unknown"
 }
 
+// Stage an event of this pass belongs to, or -1: the optimizer for 1..13,
+// lowering for 111..113.  Ids 20, 21, 22 and 30 are reserved for routes that
+// are not instrumented and belong to no stage.
+pub fn ll_pass_stage(id: i64) -> i64 {
+    if id >= 1 && id <= 13 { return 120 }
+    if id >= 111 && id <= 113 { return 110 }
+    -1
+}
+
 pub fn ll_stage_name(id: i64) -> string {
+    if id == 100 { return "frontend" }
     if id == 110 { return "lowering" }
     if id == 120 { return "optimizer" }
     if id == 130 { return "codegen" }
@@ -276,6 +303,10 @@ pub fn ll_active() -> bool { LL_ACTIVE != 0 }
 
 pub fn ll_emit_path() -> string { LL_EMIT_PATH }
 
+pub fn ll_set_version(version: string) with Mut { LL_VERSION = version }
+
+pub fn ll_version() -> string { LL_VERSION }
+
 // Test-only: notes reported by this pass are dropped.  0 means none.
 pub fn ll_set_silenced_pass(pass_id: i64) with Mut { LL_SILENCED = pass_id }
 
@@ -431,6 +462,36 @@ pub fn ll_note_lossy(site: i64, rank: i64, bits: i64) with Mut, Panic, Div {
     let _e = ll_append_event(pass_id, fi, site, 1, rank, bits)
 }
 
+// An event reported outside any bracket, by a stage that has no pass driver
+// (lowering).  fn_index and site are -1 when the reporting site has none; such
+// events are merged into one line per (pass, fn) whose count is the number of
+// reports.  That count is the number of times the reporting site ran, not the
+// number of source constructs: on the merged-modules route a construct can be
+// lowered more than once (measured 2027-01-01: two `as f32` casts in a
+// two-module program give count 3).  The grade does not depend on the count.
+pub fn ll_stage_event(pass_id: i64, fn_index: i64, site: i64, rank: i64, bits: i64) with Mut, Panic, Div {
+    if LL_ACTIVE == 0 { return }
+    if site < 0 {
+        ll_add_summary(pass_id, fn_index, 1, rank, bits)
+        return
+    }
+    let _e = ll_append_event(pass_id, fn_index, site, 1, rank, bits)
+}
+
+// Forgets every event, keeping the configuration and the overflow flags.  The
+// driver calls it when lowering starts (and again before it lowers a second
+// time after a failed attempt), so that the events are those of the IR that
+// reaches code generation.
+pub fn ll_events_clear() with Mut, Panic, Div {
+    if LL_ACTIVE == 0 { return }
+    LL_EV_N = 0
+    var i: i64 = 0
+    while i < 131072 {
+        LL_HT[i as usize] = -1
+        i = i + 1
+    }
+}
+
 // ============================================================================
 // Stages
 // ============================================================================
@@ -479,6 +540,49 @@ pub fn ll_weakest_basis() -> i64 {
         i = i + 1
     }
     w
+}
+
+// Composition of the events that belong to one stage; (0, 53) when it has none.
+fn ll_stage_events_grade(stage_id: i64) -> (i64, i64) with Mut, Panic, Div {
+    var r: i64 = 0
+    var b: i64 = 53
+    var i: i64 = 0
+    while i < LL_EV_N {
+        if ll_pass_stage(LL_EV_PASS[i as usize]) == stage_id {
+            let c = ll_compose(r, b, LL_EV_RANK[i as usize], LL_EV_BITS[i as usize])
+            r = c.0
+            b = c.1
+        }
+        i = i + 1
+    }
+    (r, b)
+}
+
+// The stage records of the instrumented route (R1 and R2 of the census),
+// written once, after the optimiser and before code generation.  Front end,
+// lowering and code generation are argued by the census; lowering also reports
+// events 111..113.  The optimizer stage exists only when the optimiser ran, and
+// its basis is its events.  Every stage's grade is the composition of its own
+// events.  An event that belongs to none of these stages is a wiring error and
+// is reported through ll_overflowed().
+pub fn ll_record_route_stages(optimize: bool) with Mut, Panic, Div {
+    if LL_ACTIVE == 0 { return }
+    var i: i64 = 0
+    while i < LL_EV_N {
+        let st = ll_pass_stage(LL_EV_PASS[i as usize])
+        if st < 0 { LL_MISUSE = 1 }
+        if st == 120 && !optimize { LL_MISUSE = 1 }
+        i = i + 1
+    }
+    LL_ST_N = 0
+    ll_stage_record(100, 1, 0, 53)
+    let lo = ll_stage_events_grade(110)
+    ll_stage_record(110, 1, lo.0, lo.1)
+    if optimize {
+        let op = ll_stage_events_grade(120)
+        ll_stage_record(120, 2, op.0, op.1)
+    }
+    ll_stage_record(130, 1, 0, 53)
 }
 
 // ============================================================================
@@ -634,8 +738,8 @@ fn ll_put_budget() with Mut, Panic, Div {
     }
 }
 
-// Literal support is Task 7; until then the literal counters are zero and no
-// `literal` lines are written.
+// Literal support is Task 7; until then the literal counters are zero, no
+// `literal` line is written and `listed` is 0.
 pub fn ll_render(elf_sha256_hex: string, optimize: bool, version: string) -> string with Mut, Panic, Div, Alloc {
     LL_OUT_N = 0
     LL_OUT_BAD = 0
@@ -701,9 +805,12 @@ pub fn ll_render(elf_sha256_hex: string, optimize: bool, version: string) -> str
         k = k + 1
     }
 
-    ll_put_str("literals\texact=0\tinexact=0\tundetermined=0\n")
+    ll_put_str("literals\texact=0\tinexact=0\tundetermined=0\tlisted=0\n")
 
-    let c = ll_composed()
+    // A ledger without a stage record measured nothing: it never reads as
+    // loss-free.
+    var c = ll_composed()
+    if LL_ST_N == 0 { c = (5, 0) }
     ll_put_str("verdict\t")
     ll_put_str(ll_grade_name(c.0))
     ll_put_str("\t")
@@ -714,4 +821,68 @@ pub fn ll_render(elf_sha256_hex: string, optimize: bool, version: string) -> str
     ll_put_budget()
     ll_put_str("\tADMITTED\n")
     str_from_bytes(LL_OUT, LL_OUT_N)
+}
+
+// ============================================================================
+// SHA-256 of the ELF
+// ============================================================================
+
+fn ll_sha_hex_digit(v: i64) -> i64 {
+    if v < 10 { return 48 + v }
+    87 + v
+}
+
+// The digest as 64 lowercase hex digits.
+fn ll_sha_hex(digest: &SHA256Digest) -> string with Mut, Panic, Div, Alloc {
+    var k: i32 = 0
+    var pos: i64 = 0
+    while k < 32 {
+        let b = sha256_digest_byte(digest, k)
+        LL_SHA_HEX[pos as usize] = ll_sha_hex_digit((b >> 4) & 15) as i8
+        LL_SHA_HEX[(pos + 1) as usize] = ll_sha_hex_digit(b & 15) as i8
+        pos = pos + 2
+        k = k + 1
+    }
+    str_from_bytes(LL_SHA_HEX, 64)
+}
+
+// SHA-256 of the first `len` bytes of a string (self-tests: FIPS 180-4 vectors).
+pub fn ll_sha256_text_hex(text: string, len: i64) -> string with Mut, Panic, Div, Alloc {
+    var st: SHA256State = sha256_init()
+    var i: i64 = 0
+    while i < len {
+        sha256_update_byte(&! st, (str_char_at(text, i) as i64) & 255)
+        i = i + 1
+    }
+    let digest: SHA256Digest = sha256_finalize(st)
+    ll_sha_hex(&digest)
+}
+
+// SHA-256 of a file read back from disk, as 64 lowercase hex digits; "" when
+// the file cannot be opened or a read fails.
+pub fn ll_sha256_file_hex(path: string) -> string with IO, Mut, Panic, Div, Alloc {
+    let fd = syscall6(2, path, 0, 0, 0, 0, 0)
+    if fd < 0 { return "" }
+    var st: SHA256State = sha256_init()
+    var reading: bool = true
+    var failed: bool = false
+    while reading {
+        let got = syscall6(0, fd, &! LL_SHA_IO, 262144, 0, 0, 0)
+        if got < 0 || got > 262144 {
+            failed = true
+            reading = false
+        } else if got == 0 {
+            reading = false
+        } else {
+            var i: i64 = 0
+            while i < got {
+                sha256_update_byte(&! st, (LL_SHA_IO[i as usize] as i64) & 255)
+                i = i + 1
+            }
+        }
+    }
+    let _closed = syscall6(3, fd, 0, 0, 0, 0, 0)
+    if failed { return "" }
+    let digest: SHA256Digest = sha256_finalize(st)
+    ll_sha_hex(&digest)
 }

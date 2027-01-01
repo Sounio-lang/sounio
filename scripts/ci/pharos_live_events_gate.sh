@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Pharos Live events gate (Task 4).
 #
-# Builds each corpus program with -O and SOUNIO_LOSS_LEDGER_DEBUG=<file> and
-# checks what the optimiser's brackets and notes recorded:
+# Builds each corpus program with -O and --emit-loss-ledger <file> and checks
+# what the optimiser's brackets and notes recorded:
 #   - schema line, no unaccounted-silence, pass ids and names from the table,
 #     every corpus event graded loss-free;
 #   - events from at least three distinct passes across the corpus;
@@ -58,9 +58,10 @@ build() {
   while [[ $# -gt 0 && "$1" != "--" ]]; do envs+=("$1"); shift; done
   [[ "${1:-}" == "--" ]] && shift
   local log="${elf}.log"
-  if [[ -n "${ledger}" ]]; then envs+=("SOUNIO_LOSS_LEDGER_DEBUG=${ledger}"); fi
+  local flags=("$@")
+  if [[ -n "${ledger}" ]]; then flags+=(--emit-loss-ledger "${ledger}"); fi
   rm -f "${elf}" ${ledger:+"${ledger}"}
-  env "${envs[@]}" timeout 300 "${MADAROS}" build "${src}" --target native -o "${elf}" "$@" >"${log}" 2>&1 \
+  env "${envs[@]}" timeout 300 "${MADAROS}" build "${src}" --target native -o "${elf}" "${flags[@]}" >"${log}" 2>&1 \
     || { tail -20 "${log}" >&2; gate_fail "build failed: ${src} $*"; }
   [[ -s "${elf}" ]] || gate_fail "no ELF produced: ${src} $*"
   # The raw binary leaves small outputs at mode 644; bin/madaros sets the bit.
@@ -93,7 +94,7 @@ for src in "${CORPUS[@]}"; do
   # Recording must not change the ELF.
   build "${src}" "${TMP}/${name}.plain.elf" "" -- -O
   cmp -s "${TMP}/${name}.rec.elf" "${TMP}/${name}.plain.elf" \
-    || gate_fail "${name}: the -O ELF differs when SOUNIO_LOSS_LEDGER_DEBUG is set"
+    || gate_fail "${name}: the -O ELF differs when --emit-loss-ledger is given"
 
   # Without -O: a ledger, and no event lines.
   build "${src}" "${TMP}/${name}.noopt.elf" "${TMP}/${name}.noopt.ledger" --

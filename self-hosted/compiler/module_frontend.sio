@@ -10,7 +10,7 @@ use parser::parser::{parser_last_error_count, parser_reset_last_errors}
 use ir::ir::*
 use ir::opt_cleanup::{OcpCleanupModuleReceipt, opt_cleanup_module_inplace, OCP_SKIP_MASK, OCP_RESEARCH_EXACT_INTEGRAL_CENTER, OCP_RESEARCH_EXACT_CENTER_APPLICATIONS, OCP_RESEARCH_EXACT_CENTER_LAST_FUNCTION}
 use io::env::{read_env}
-use ir::loss_ledger::{ll_configure, ll_active, ll_set_silenced_pass, ll_render, ll_overflowed, LL_OUT_BAD}
+use ir::loss_ledger::{ll_active, ll_set_silenced_pass, ll_render, ll_overflowed, ll_emit_path, ll_version, ll_events_clear, ll_record_route_stages, ll_sha256_file_hex, LL_OUT_BAD}
 use lexer::span::{srcmap_note_stdlib_root, SRCMAP_N, SRCMAP_PATH_USED, SRCMAP_LS_USED, SRCMAP_STDROOT_LEN}
 use io::trace::{io_trace_i64_string}
 use check::evidence_rules::{evidence_import_reset, evidence_import_note}
@@ -266,48 +266,119 @@ fn module_frontend_rebracket_trace_enabled() -> bool with IO, Mut, Panic, Div {
     MODULE_FRONTEND_REBRACKET_TRACE_ENABLED_ON == 1
 }
 
-// Pharos Live, TEMPORARY (Task 5 replaces it with --emit-loss-ledger).
-// SOUNIO_LOSS_LEDGER_DEBUG=<path> turns recording on and names the file that
-// receives the ledger after the optimiser. SOUNIO_LOSS_LEDGER_SILENCE_PASS=<id>
-// drops the notes of that pass (test control: it silences the REPORTING only).
-// Memoised: read_env allocates and the runtime allocator never reclaims.
-var MODULE_FRONTEND_LL_DEBUG_PATH: string = ""
-var MODULE_FRONTEND_LL_DEBUG_CHECKED: i64 = 0
+// Pharos Live. Recording is configured by the driver before the source is
+// parsed (`build --emit-loss-ledger <path>`); everything below returns at its
+// first line when recording is off.
+//
+// SOUNIO_LOSS_LEDGER_SILENCE_PASS=<id> drops the notes of that pass. It is the
+// negative control of the gates: it silences the REPORTING only, so the ELF is
+// unchanged and the ledger shows unaccounted-silence for that pass. Memoised:
+// read_env allocates and the runtime allocator never reclaims.
+var MODULE_FRONTEND_LL_ENV_CHECKED: i64 = 0
 var MODULE_FRONTEND_LL_SILENCE_PASS: i64 = 0
 
-fn module_frontend_ll_debug_begin() with IO, Mut, Panic, Div, Alloc {
-    if MODULE_FRONTEND_LL_DEBUG_CHECKED == 0 {
-        MODULE_FRONTEND_LL_DEBUG_CHECKED = 1
-        MODULE_FRONTEND_LL_DEBUG_PATH = read_env("SOUNIO_LOSS_LEDGER_DEBUG")
+// Before the optimiser.
+fn module_frontend_ll_begin() with IO, Mut, Panic, Div, Alloc {
+    if !ll_active() { return }
+    if MODULE_FRONTEND_LL_ENV_CHECKED == 0 {
+        MODULE_FRONTEND_LL_ENV_CHECKED = 1
         MODULE_FRONTEND_LL_SILENCE_PASS = smdc_parse_i64_env("SOUNIO_LOSS_LEDGER_SILENCE_PASS", 0)
     }
-    if str_len(MODULE_FRONTEND_LL_DEBUG_PATH) > 0 {
-        ll_configure(MODULE_FRONTEND_LL_DEBUG_PATH, 0 - 1, 0)
-        ll_set_silenced_pass(MODULE_FRONTEND_LL_SILENCE_PASS)
-    }
+    ll_set_silenced_pass(MODULE_FRONTEND_LL_SILENCE_PASS)
 }
 
-// True when nothing went wrong (or recording is off). On false the caller
-// refuses the compilation; a truncated or unbalanced ledger is never written.
-fn module_frontend_ll_debug_end(optimize: bool) -> bool with IO, Mut, Panic, Div, Alloc {
+// After the optimiser, before code generation: the stage records of the route.
+// False when the ledger cannot be trusted (capacity, unbalanced brackets, an
+// event that belongs to no stage); the caller refuses the compilation and
+// nothing has been written yet.
+fn module_frontend_ll_after_optimizer(optimize: bool) -> bool with IO, Mut, Panic, Div, Alloc {
     if !ll_active() { return true }
+    ll_record_route_stages(optimize)
     if ll_overflowed() {
-        print("Error: loss ledger overflowed its capacity or its pass brackets were unbalanced; refusing to write a partial ledger\n")
+        print("error: loss ledger overflowed its capacity, its pass brackets were unbalanced, or an event belongs to no stage; refusing to compile with a partial ledger\n")
         return false
     }
-    let text = ll_render("", optimize, "debug")
+    true
+}
+
+// Where code generation writes. While recording, the ELF goes to a temporary
+// file next to the output and is renamed only when the ledger is complete, so
+// that a compilation that cannot deliver its ledger delivers no ELF either.
+fn module_frontend_ll_codegen_path(output_path: string) -> string with Mut, Panic, Div, Alloc {
+    if !ll_active() { return output_path }
+    output_path + ".pharos-tmp"
+}
+
+// Code generation or a check after it failed: remove the temporary ELF.
+fn module_frontend_ll_abort(output_path: string) with IO, Mut, Panic, Div, Alloc {
+    if !ll_active() { return }
+    let tmp_elf = output_path + ".pharos-tmp"
+    let _u = syscall6(87, tmp_elf, 0, 0, 0, 0, 0)
+}
+
+// After code generation succeeded. Hashes the ELF by reading the finished file
+// back (whichever of the backend's writers produced it), renders the ledger,
+// and moves both files into place. On false nothing new is left on disk and the
+// files that were at the two paths before are untouched.
+fn module_frontend_ll_finish(output_path: string, optimize: bool) -> bool with IO, Mut, Panic, Div, Alloc {
+    if !ll_active() { return true }
+    let tmp_elf = output_path + ".pharos-tmp"
+    // The buffered writers leave mode 644; a recorded ELF is always 755.
+    let _mode = syscall6(90, tmp_elf, 493, 0, 0, 0, 0)
+    let ledger_path = ll_emit_path()
+    if str_len(ledger_path) == 0 {
+        if syscall6(82, tmp_elf, output_path, 0, 0, 0, 0) != 0 {
+            let _u0 = syscall6(87, tmp_elf, 0, 0, 0, 0, 0)
+            print("error: could not move the compiled ELF to ")
+            print(output_path)
+            print("\n")
+            return false
+        }
+        return true
+    }
+    let digest_hex = ll_sha256_file_hex(tmp_elf)
+    if str_len(digest_hex) != 64 {
+        let _u1 = syscall6(87, tmp_elf, 0, 0, 0, 0, 0)
+        print("error: could not read the compiled ELF back to bind the loss ledger to it\n")
+        return false
+    }
+    let text = ll_render(digest_hex, optimize, ll_version())
     if ll_overflowed() || LL_OUT_BAD != 0 {
-        print("Error: loss ledger could not be rendered within its buffer; refusing to write a partial ledger\n")
+        let _u2 = syscall6(87, tmp_elf, 0, 0, 0, 0, 0)
+        print("error: loss ledger could not be rendered within its buffer; refusing to write a partial ledger\n")
         return false
     }
-    let ledger_path: string = MODULE_FRONTEND_LL_DEBUG_PATH
-    let wr = write_file(ledger_path, text, str_len(text))
-    if wr < 0 {
-        print("Error: could not write the loss ledger to ")
+    let tmp_ledger = ledger_path + ".pharos-tmp"
+    let text_len = str_len(text)
+    let wr = write_file(tmp_ledger, text, text_len)
+    if wr < 0 || file_size(tmp_ledger) != text_len {
+        let _u3 = syscall6(87, tmp_ledger, 0, 0, 0, 0, 0)
+        let _u4 = syscall6(87, tmp_elf, 0, 0, 0, 0, 0)
+        print("error: could not write the loss ledger to ")
         print(ledger_path)
         print("\n")
         return false
     }
+    if syscall6(82, tmp_elf, output_path, 0, 0, 0, 0) != 0 {
+        let _u5 = syscall6(87, tmp_ledger, 0, 0, 0, 0, 0)
+        let _u6 = syscall6(87, tmp_elf, 0, 0, 0, 0, 0)
+        print("error: could not move the compiled ELF to ")
+        print(output_path)
+        print("\n")
+        return false
+    }
+    if syscall6(82, tmp_ledger, ledger_path, 0, 0, 0, 0) != 0 {
+        // The ELF is in place and its ledger is not: take the ELF away again.
+        let _u7 = syscall6(87, tmp_ledger, 0, 0, 0, 0, 0)
+        let _u8 = syscall6(87, output_path, 0, 0, 0, 0, 0)
+        print("error: could not move the loss ledger to ")
+        print(ledger_path)
+        print("\n")
+        return false
+    }
+    print("Loss ledger written to ")
+    print(ledger_path)
+    print("\n")
     true
 }
 
@@ -7171,7 +7242,9 @@ fn module_frontend_lower_programs_array_direct_box_multi(
     let into_acc_default = module_frontend_into_acc_enabled()
     let cache_dir = read_env("SOUNIO_MODULE_IR_CACHE_DIR")
     // SMDC cannot restore process-local FFI binding IDs. Lower the whole graph live.
-    let cache_enabled = str_len(cache_dir) > 0 && !ffi_declared_bindings_present()
+    // Pharos Live: a cached module has no lowering events to report, so a
+    // recording compilation neither reads nor writes the module-IR cache.
+    let cache_enabled = str_len(cache_dir) > 0 && !ffi_declared_bindings_present() && !ll_active()
     let cache_readonly = str_eq(read_env("SOUNIO_MODULE_IR_CACHE_READONLY"), "1")
     let cache_trace = str_eq(read_env("SOUNIO_MODULE_IR_CACHE_TRACE"), "1")
     let shard_mod = smdc_parse_i64_env("SOUNIO_LOWER_SHARD_MOD", 1)
@@ -8765,6 +8838,8 @@ fn module_frontend_compile_imported_to_file_target_impl(
 
     trace.last_stage = "lower_merge"
     print("imported_compile: lower_begin\n")
+    // Pharos Live: the events are those of the lowering that starts here.
+    ll_events_clear()
     lower_untyped_field_trace_init()
     var used_specialized: bool = false
     var lowered: ModuleFrontendLowerDirectBoxResult = module_frontend_lower_direct_box_error("uninitialized")
@@ -8784,6 +8859,8 @@ fn module_frontend_compile_imported_to_file_target_impl(
             print("imported_compile: specialized lower failed (")
             print(lowered.error_msg)
             print(") — multi-mod fallback\n")
+            // The failed attempt's IR is discarded, and so are its events.
+            ll_events_clear()
             lowered = module_frontend_lower_programs_array_direct_box(&! programs, loaded, &! trace)
         }
     } else {
@@ -8838,7 +8915,7 @@ fn module_frontend_compile_imported_to_file_target_impl(
             module_frontend_global_init_compile_end()
             return 1
         }
-        module_frontend_ll_debug_begin()
+        module_frontend_ll_begin()
         if optimize {
             module_frontend_load_ocp_skip_mask()
             let cleanup_receipt = opt_cleanup_module_inplace(&! (*module_box))
@@ -8847,7 +8924,7 @@ fn module_frontend_compile_imported_to_file_target_impl(
         } else {
             module_frontend_print_rebracket_disabled("single-disabled", fn_count)
         }
-        if !module_frontend_ll_debug_end(optimize) {
+        if !module_frontend_ll_after_optimizer(optimize) {
             module_frontend_global_init_compile_end()
             return 1
         }
@@ -8880,8 +8957,9 @@ fn module_frontend_compile_imported_to_file_target_impl(
         }
         module_frontend_print_float_bits_probe("single", &(*module_box))
         let single_target_spec = native_resolve_target(requested_target, "auto", explicit_target)
-        let single_write_rc = compile_native_v2_preview_to_file(&(*module_box), single_target_spec, output_path)
+        let single_write_rc = compile_native_v2_preview_to_file(&(*module_box), single_target_spec, module_frontend_ll_codegen_path(output_path))
         if single_write_rc != 0 {
+            module_frontend_ll_abort(output_path)
             print("Error: Failed to write native binary to ")
             print(output_path)
             print(" rc=")
@@ -8895,7 +8973,12 @@ fn module_frontend_compile_imported_to_file_target_impl(
         // codegen-time write through a sealed region cannot latch unobserved.
         if module_frontend_lower_trace_enabled() { ir_arena_report_usage() }
         if ir_arena_report_violation() {
+            module_frontend_ll_abort(output_path)
             print("Error: refusing to keep a binary -- the IR arena contract was violated during codegen\n")
+            module_frontend_global_init_compile_end()
+            return 1
+        }
+        if !module_frontend_ll_finish(output_path, optimize) {
             module_frontend_global_init_compile_end()
             return 1
         }
@@ -8977,7 +9060,7 @@ fn module_frontend_finalize_and_emit_multimod_box(
         ir_module_dump_merge_calls(&(*module_box))
     }
     print("compile_stage: merged_cleanup_begin\n")
-    module_frontend_ll_debug_begin()
+    module_frontend_ll_begin()
     if optimize {
         module_frontend_load_ocp_skip_mask()
         let cleanup_receipt = opt_cleanup_module_inplace(&! (*module_box))
@@ -8986,7 +9069,7 @@ fn module_frontend_finalize_and_emit_multimod_box(
     } else {
         module_frontend_print_rebracket_disabled("merged-disabled", fn_count)
     }
-    if !module_frontend_ll_debug_end(optimize) {
+    if !module_frontend_ll_after_optimizer(optimize) {
         return 1
     }
     print("compile_stage: merged_seal_begin\n")
@@ -9013,9 +9096,10 @@ fn module_frontend_finalize_and_emit_multimod_box(
     module_frontend_print_float_bits_probe("merged", &(*module_box))
     let target_spec = native_resolve_target(requested_target, "auto", explicit_target)
     print("compile_stage: merged_native_emit_begin\n")
-    let write_rc = compile_native_v2_preview_to_file(&(*module_box), target_spec, output_path)
+    let write_rc = compile_native_v2_preview_to_file(&(*module_box), target_spec, module_frontend_ll_codegen_path(output_path))
     print("compile_stage: merged_native_emit_end\n")
     if write_rc != 0 {
+        module_frontend_ll_abort(output_path)
         print("Error: Failed to write native binary to ")
         print(output_path)
         print(" rc=")
@@ -9025,7 +9109,11 @@ fn module_frontend_finalize_and_emit_multimod_box(
     }
     if module_frontend_lower_trace_enabled() { ir_arena_report_usage() }
     if ir_arena_report_violation() {
+        module_frontend_ll_abort(output_path)
         print("Error: refusing to keep a binary -- the IR arena contract was violated during codegen\n")
+        return 1
+    }
+    if !module_frontend_ll_finish(output_path, optimize) {
         return 1
     }
     print("Written to ")
@@ -9041,6 +9129,9 @@ pub fn module_frontend_try_fast_warm_compile_to_file(
     requested_target: string,
     explicit_target: bool
 ) -> i32 with IO, Mut, Div, Panic, Alloc {
+    // Pharos Live: the warm route replays cached IR, which has no lowering
+    // events; a recording compilation takes the cold route.
+    if ll_active() { return 0 - 1 }
     let cache_dir = read_env("SOUNIO_MODULE_IR_CACHE_DIR")
     if str_len(cache_dir) <= 0 { return 0 - 1 }
     if str_eq(read_env("SOUNIO_MODULE_FE_CACHE"), "0") { return 0 - 1 }

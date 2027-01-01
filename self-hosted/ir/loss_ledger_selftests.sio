@@ -490,20 +490,112 @@ fn ll_test_render(m: &! IrModule) -> i64 with IO, Mut, Panic, Div, Alloc {
     let st = "stage\t110\tlowering\tevent\tloss-free\t53\nstage\t120\toptimizer\tevent\treassociation\t53\nstage\t130\tcodegen\tcensus\tloss-free\t53\n"
     let ev1 = "event\t1\tintegral_center\t0\t9\t1\trounding-shift\t53\nevent\t3\tconst_fold\t0\t2\t1\treassociation\t53\n"
     let ev2 = "event\t3\tconst_fold\t1\t5\t1\treassociation\t53\nevent\t10\tcse\t1\t1\t1\trounding-shift\t53\n"
-    let tail = "literals\texact=0\tinexact=0\tundetermined=0\nverdict\treassociation\t53\tbasis=census\tbudget=none\tADMITTED\n"
+    let tail = "literals\texact=0\tinexact=0\tundetermined=0\tlisted=0\nverdict\treassociation\t53\tbasis=census\tbudget=none\tADMITTED\n"
     let expected = h1 + h2 + st + ev1 + ev2 + tail
     if !str_eq(s1, expected) {
         print(s1)
         return ll_test_fail("render: text differs from the schema-2 layout")
     }
-    // a budget and an optimize=0 header
+    // a budget and an optimize=0 header; with no stage record nothing was
+    // measured, and the verdict line must not say loss-free
     ll_configure("x", 3, 24)
     let h1a = "pharos-ledger\t2\ncompiler\tv\noptimize\t0\ncache\tbypassed\n"
     let s3 = ll_render(hex, false, "v")
-    let e3 = h1a + h2 + "literals\texact=0\tinexact=0\tundetermined=0\nverdict\tloss-free\t53\tbasis=none\tbudget=precision-demotion:24\tADMITTED\n"
+    let e3 = h1a + h2 + "literals\texact=0\tinexact=0\tundetermined=0\tlisted=0\nverdict\tunaccounted-silence\t0\tbasis=none\tbudget=precision-demotion:24\tADMITTED\n"
     if !str_eq(s3, e3) {
         print(s3)
         return ll_test_fail("render: empty ledger")
+    }
+    0
+}
+
+// Stage events, the stage records of the route, and the ledger they render to.
+fn ll_test_route(m: &! IrModule) -> i64 with IO, Mut, Panic, Div, Alloc {
+    let hex = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let h2 = "elf_sha256\t" + hex + "\n"
+    let lits = "literals\texact=0\tinexact=0\tundetermined=0\tlisted=0\n"
+
+    // inactive: a stage event records nothing
+    ll_configure("", -1, 0)
+    ll_stage_event(111, -1, -1, 1, 53)
+    ll_record_route_stages(true)
+    if ll_event_count() != 0 || LL_ST_N != 0 { return ll_test_fail("route: inactive recorded something") }
+
+    // no optimiser, no event: three census stages, and the verdict says census
+    ll_configure("x", -1, 0)
+    ll_record_route_stages(false)
+    if LL_ST_N != 3 || ll_weakest_basis() != 1 || ll_overflowed() { return ll_test_fail("route: three census stages without -O") }
+    let s0 = ll_render(hex, false, "v")
+    let e0 = "pharos-ledger\t2\ncompiler\tv\noptimize\t0\ncache\tbypassed\n" + h2 + "stage\t100\tfrontend\tcensus\tloss-free\t53\nstage\t110\tlowering\tcensus\tloss-free\t53\nstage\t130\tcodegen\tcensus\tloss-free\t53\n" + lits + "verdict\tloss-free\t53\tbasis=census\tbudget=none\tADMITTED\n"
+    if !str_eq(s0, e0) {
+        print(s0)
+        return ll_test_fail("route: ledger of a build without -O")
+    }
+
+    // lowering events merge per pass; each stage is graded by its own events
+    ll_configure("x", -1, 0)
+    ll_stage_event(111, -1, -1, 1, 53)
+    ll_stage_event(113, -1, -1, 4, 0)
+    ll_stage_event(111, -1, -1, 1, 53)
+    if ll_event_count() != 2 { return ll_test_fail("route: stage events without a site must merge per pass") }
+    ll_stage_event(112, 4, 7, 4, 0)
+    if ll_event_count() != 3 { return ll_test_fail("route: a stage event with a site is itemised") }
+    ll_events_clear()
+    if ll_event_count() != 0 { return ll_test_fail("route: ll_events_clear") }
+    ll_stage_event(111, -1, -1, 1, 53)
+    ll_stage_event(111, -1, -1, 1, 53)
+    ll_pass_begin(3, &(*m), 0)
+    ll_note_lossfree()
+    ll_pass_end(3, &(*m), 0)
+    ll_record_route_stages(true)
+    if ll_overflowed() { return ll_test_fail("route: a well-formed route set a refusal flag") }
+    if LL_ST_N != 4 || ll_weakest_basis() != 1 { return ll_test_fail("route: four stages with -O, weakest basis census") }
+    let c = ll_composed()
+    if c.0 != 1 || c.1 != 53 { return ll_test_fail("route: composed grade must be rounding-shift") }
+    let s1 = ll_render(hex, true, "v")
+    let e1 = "pharos-ledger\t2\ncompiler\tv\noptimize\t1\ncache\tbypassed\n" + h2 + "stage\t100\tfrontend\tcensus\tloss-free\t53\nstage\t110\tlowering\tcensus\trounding-shift\t53\nstage\t120\toptimizer\tevent\tloss-free\t53\nstage\t130\tcodegen\tcensus\tloss-free\t53\n" + "event\t111\tf32_cast_elided\t-1\t-1\t2\trounding-shift\t53\nevent\t3\tconst_fold\t0\t-1\t1\tloss-free\t53\n" + lits + "verdict\trounding-shift\t53\tbasis=census\tbudget=none\tADMITTED\n"
+    if !str_eq(s1, e1) {
+        print(s1)
+        return ll_test_fail("route: ledger of a build with -O and a lowering event")
+    }
+    // recording the stages twice does not compose them twice or duplicate them
+    ll_record_route_stages(true)
+    if LL_ST_N != 4 { return ll_test_fail("route: stages recorded twice") }
+
+    // an optimiser event without the optimiser, and an event of no stage, are
+    // wiring errors: the caller must refuse
+    ll_configure("x", -1, 0)
+    ll_pass_begin(3, &(*m), 0)
+    ll_note_lossfree()
+    ll_pass_end(3, &(*m), 0)
+    ll_record_route_stages(false)
+    if !ll_overflowed() { return ll_test_fail("route: optimiser event without -O must refuse") }
+    ll_configure("x", -1, 0)
+    ll_note_lossy(1, 2, 53)
+    ll_record_route_stages(true)
+    if !ll_overflowed() { return ll_test_fail("route: an event outside every stage must refuse") }
+    ll_configure("x", -1, 0)
+    ll_stage_event(20, -1, -1, 0, 53)
+    ll_record_route_stages(true)
+    if !ll_overflowed() { return ll_test_fail("route: a reserved pass id must refuse") }
+    0
+}
+
+// FIPS 180-4 vectors through the digest routine the ledger uses.
+fn ll_test_sha256() -> i64 with IO, Mut, Panic, Div, Alloc {
+    if !str_eq(ll_sha256_text_hex("", 0), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") {
+        return ll_test_fail("sha256: empty message")
+    }
+    if !str_eq(ll_sha256_text_hex("abc", 3), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") {
+        return ll_test_fail("sha256: abc")
+    }
+    let m448 = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+    if str_len(m448) != 56 { return ll_test_fail("sha256: 448-bit message length") }
+    if !str_eq(ll_sha256_text_hex(m448, 56), "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1") {
+        return ll_test_fail("sha256: 448-bit message")
+    }
+    if str_len(ll_sha256_file_hex("/nonexistent-dir-pharos/no-such-file")) != 0 {
+        return ll_test_fail("sha256: an unreadable file must give the empty string")
     }
     0
 }
@@ -519,6 +611,8 @@ pub fn ll_run_self_tests() -> i64 with IO, Mut, Panic, Div, Alloc {
     failures = failures + ll_test_capacity_and_inactive(&! m)
     failures = failures + ll_test_verdict(&! m)
     failures = failures + ll_test_render(&! m)
+    failures = failures + ll_test_route(&! m)
+    failures = failures + ll_test_sha256()
     ll_configure("", -1, 0)
     failures
 }

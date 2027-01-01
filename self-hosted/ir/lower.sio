@@ -12,6 +12,7 @@ use check::evidence_rules::*
 use check::specializer::{spec_dce_filter_with_global_marks, spec_dce_global_marks_ready, spec_item_module_lookup, spec_item_module_populated, spec_item_module_overflowed}
 use io::trace::*
 use io::env::{read_env}
+use ir::loss_ledger::{ll_stage_event}
 
 struct LowerLocalNameSlots {
     values: [Name; 4096],
@@ -12926,6 +12927,19 @@ fn lower_cast_type_is_f64(ct: &Option<Box<TypeExpr>>) -> bool with Mut, Panic, D
             let is_64 = seg.head_buf[1] as i64 == 54 && seg.head_buf[2] as i64 == 52
             let is_32 = seg.head_buf[1] as i64 == 51 && seg.head_buf[2] as i64 == 50
             is_64 || is_32
+        }
+        None => false,
+    }
+}
+
+// Pharos Live, event 111: the cast target is spelled `f32`. The backend carries
+// f32 as f64, so such a cast performs no binary32 rounding.
+fn lower_cast_type_spelled_f32(ct: &Option<Box<TypeExpr>>) -> bool with Mut, Panic, Div {
+    match *ct {
+        Some(te) => {
+            let seg = (*te).path.segments
+            if seg.head_len != 3 { return false }
+            seg.head_buf[0] as i64 == 102 && seg.head_buf[1] as i64 == 51 && seg.head_buf[2] as i64 == 50
         }
         None => false,
     }
@@ -46565,6 +46579,9 @@ impl Lowerer {
         lo = lo.emit(ir_field_set(dst, 0, rv.1, make_name("value")))
         lo = lo.emit(ir_field_set(dst, 1, var_reg, make_name("variance")))
         lo = lo.emit(ir_field_set(dst, 2, cm, make_name("confidence")))
+        // Pharos Live 112 (provenance-collapse): the result record gets value,
+        // variance and confidence; the provenance of neither operand is carried.
+        ll_stage_event(112, 0 - 1, 0 - 1, 4, 0)
         // EPI-006 step 3b: propagate certified Knightian affine form (slot 63).
         // Fast-paths in 3 instructions when neither operand carries Knightian uncertainty.
         let rids_kn = ir_ensure_knight_runtime(&! (*lo.module))
@@ -46919,6 +46936,11 @@ impl Lowerer {
     fn lower_knowledge_ctor_call_ref(self, _span: Span, args: &Option<Box<ExprList>>) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
         if FO_FN_OBSERVES { FO_CONTAINER_KNOWLEDGE_SEEN = true }
         fo_require_uncertainty_tracking()
+        // Pharos Live 113 (provenance-collapse): a third argument is the
+        // provenance, and the 3-field layout has no slot for it.
+        if self.expr_list_len_ref(args) >= 3 {
+            ll_stage_event(113, 0 - 1, 0 - 1, 4, 0)
+        }
         let value_pair = self.lower_measure_value_arg_ref(args)
         let lo1 = value_pair.0
         let value_reg = value_pair.1
@@ -53868,6 +53890,12 @@ impl Lowerer {
             }
             (lo2, dst)
         } else if lower_cast_type_is_f64(&e.cast_type) {
+            // Pharos Live 111 (rounding-shift): `as f32` keeps the f64 value of a
+            // float source, and converts an integer source to f64; neither is
+            // rounded to binary32. Reported, not changed.
+            if lower_cast_type_spelled_f32(&e.cast_type) {
+                ll_stage_event(111, 0 - 1, 0 - 1, 1, 53)
+            }
             if source_is_float {
                 return (lo1, src_reg)
             }
