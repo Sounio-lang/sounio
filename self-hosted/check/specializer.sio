@@ -1914,6 +1914,7 @@ struct SpecCheckedArm {
     source: i64,
     args: string,
     checked: i64,
+    replay: i64,
     next: i64,
 }
 
@@ -1942,15 +1943,19 @@ fn spec_transfer_arm(source: i64, target: *mut MatchArmList, targs: Option<Box<T
         SPEC_ARM_MISSING = true
         return
     }
-    if SPEC_ARM_PHASE == 1 {
-        let entry = Box::new(SpecCheckedArm { source:source, args:key, checked:target as i64, next:SPEC_ARM_HEAD })
-        SPEC_ARM_HEAD = entry as i64
-        return
-    }
+    // spec_finish_fn_item can rebuild an already specialized body to
+    // rename its calls. Follow that clone on each pass. Its pointer differs
+    // between passes and its empty type arguments cannot identify it.
     var cur = SPEC_ARM_HEAD
     while cur != 0 {
         let entry = cur as *mut SpecCheckedArm
-        if (*entry).source == source && str_eq((*entry).args,key) {
+        if SPEC_ARM_PHASE == 1 {
+            if (*entry).checked == source {
+                (*entry).checked = target as i64
+                return
+            }
+        } else if (*entry).replay == source || ((*entry).source == source && str_eq((*entry).args,key)) {
+            (*entry).replay = target as i64
             let node = (*entry).checked as *mut MatchArmList
             (*target).checked_layout = (*node).checked_layout
             (*target).checked_ref = (*node).checked_ref
@@ -1960,6 +1965,14 @@ fn spec_transfer_arm(source: i64, target: *mut MatchArmList, targs: Option<Box<T
             return
         }
         cur = (*entry).next
+    }
+    if SPEC_ARM_PHASE == 1 {
+        let entry = Box::new(SpecCheckedArm {
+            source: source, args: key, checked: target as i64,
+            replay: 0, next: SPEC_ARM_HEAD,
+        })
+        SPEC_ARM_HEAD = entry as i64
+        return
     }
     SPEC_ARM_MISSING = true
 }
