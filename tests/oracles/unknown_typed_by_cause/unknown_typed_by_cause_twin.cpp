@@ -60,6 +60,15 @@ std::string fmt_bp(int64_t num, int64_t den) {
   return oss.str();
 }
 
+std::string fmt_bp_ceil(int64_t num, int64_t den) {
+  int64_t scaled = (num * 10000 + den - 1) / den;
+  int64_t whole = scaled / 10000;
+  int64_t frac = scaled % 10000;
+  std::ostringstream oss;
+  oss << whole << '.' << std::setw(4) << std::setfill('0') << frac;
+  return oss.str();
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -164,7 +173,9 @@ int main(int argc, char** argv) {
             << "true_prevalence\t" << fmt_bp(n_pos_true, n_patients) << "\n"
             << "cc_biased_prevalence\t" << fmt_bp(cc_pos, cc_n) << "\n"
             << "manski_lo\t" << fmt_bp(cc_pos, n_patients) << "\n"
-            << "manski_hi\t" << fmt_bp(cc_pos + mnar_censored, n_patients) << "\n"
+            << "manski_lo_exact\t" << cc_pos << "/" << n_patients << "\n"
+            << "manski_hi\t" << fmt_bp_ceil(cc_pos + mnar_censored, n_patients) << "\n"
+            << "manski_hi_exact\t" << (cc_pos + mnar_censored) << "/" << n_patients << "\n"
             << "manski_contains_true\t1\n"
             << "never_existed_discharge\tRUNG3_ONLY\n"
             << "rung3_roundtrip_ok\t" << r3_ok << "\n";

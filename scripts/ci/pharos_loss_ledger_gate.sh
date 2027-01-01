@@ -102,6 +102,43 @@ rc_cpp=0; "${TMP}/pharos_cpp" verify "${TMP}/silence.tsv" reassociation "${ELF_S
 cmp "${TMP}/silence.sio.cert" "${TMP}/silence.cpp.cert" || gate_fail "silence cert mismatch Sounio vs C++23"
 grep -q '^verdict	REFUSED_SILENCE$' "${TMP}/silence.sio.cert" || gate_fail "ceiling breach not REFUSED_SILENCE"
 
+# 4b. Missing-file, directory-path (rc=3), and genuinely empty 0-byte file (rc=0) parity
+MISSING="${TMP}/does_not_exist.tsv"
+: > "${TMP}/empty.tsv"
+
+for cmd_name in census verify diff_a diff_b; do
+  case "${cmd_name}" in
+    census)
+      rc_sio=0; "${TMP}/pharos_sio" census "${MISSING}" >/dev/null 2>&1 || rc_sio=$?
+      rc_cpp=0; "${TMP}/pharos_cpp" census "${MISSING}" >/dev/null 2>&1 || rc_cpp=$?
+      ;;
+    verify)
+      rc_sio=0; "${TMP}/pharos_sio" verify "${MISSING}" loss-free "${ELF_SHA}" >/dev/null 2>&1 || rc_sio=$?
+      rc_cpp=0; "${TMP}/pharos_cpp" verify "${MISSING}" loss-free "${ELF_SHA}" >/dev/null 2>&1 || rc_cpp=$?
+      ;;
+    diff_a)
+      rc_sio=0; "${TMP}/pharos_sio" diff "${MISSING}" "${TMP}/clean.tsv" >/dev/null 2>&1 || rc_sio=$?
+      rc_cpp=0; "${TMP}/pharos_cpp" diff "${MISSING}" "${TMP}/clean.tsv" >/dev/null 2>&1 || rc_cpp=$?
+      ;;
+    diff_b)
+      rc_sio=0; "${TMP}/pharos_sio" diff "${TMP}/clean.tsv" "${MISSING}" >/dev/null 2>&1 || rc_sio=$?
+      rc_cpp=0; "${TMP}/pharos_cpp" diff "${TMP}/clean.tsv" "${MISSING}" >/dev/null 2>&1 || rc_cpp=$?
+      ;;
+  esac
+  [[ "${rc_sio}" -eq 3 && "${rc_cpp}" -eq 3 ]] || gate_fail "expected rc=3 for missing path on ${cmd_name} (sio=${rc_sio}, cpp=${rc_cpp})"
+done
+
+rc_sio=0; "${TMP}/pharos_sio" verify "${TMP}" loss-free "${ELF_SHA}" >/dev/null 2>&1 || rc_sio=$?
+rc_cpp=0; "${TMP}/pharos_cpp" verify "${TMP}" loss-free "${ELF_SHA}" >/dev/null 2>&1 || rc_cpp=$?
+[[ "${rc_sio}" -eq 3 && "${rc_cpp}" -eq 3 ]] || gate_fail "expected rc=3 for directory path (sio=${rc_sio}, cpp=${rc_cpp})"
+
+rc_sio=0; "${TMP}/pharos_sio" verify "${TMP}/empty.tsv" loss-free "${ELF_SHA}" > "${TMP}/empty.sio.cert" || rc_sio=$?
+rc_cpp=0; "${TMP}/pharos_cpp" verify "${TMP}/empty.tsv" loss-free "${ELF_SHA}" > "${TMP}/empty.cpp.cert" || rc_cpp=$?
+[[ "${rc_sio}" -eq 0 && "${rc_cpp}" -eq 0 ]] || gate_fail "expected rc=0 for empty 0-byte trace (sio=${rc_sio}, cpp=${rc_cpp})"
+cmp "${TMP}/empty.sio.cert" "${TMP}/empty.cpp.cert" || gate_fail "empty trace cert mismatch Sounio vs C++23"
+grep -q '^verdict	ADMITTED$' "${TMP}/empty.sio.cert" || gate_fail "empty trace not ADMITTED"
+grep -q '^pass_count	0$' "${TMP}/empty.sio.cert" || gate_fail "empty trace pass_count != 0"
+
 # 5. Live algebraic + IEEE-754 + dominance witness execution
 "${TMP}/crime_sio" > "${TMP}/crime.run.out" 2>&1 \
   || { cat "${TMP}/crime.run.out" >&2; gate_fail "pharos_calibrated_crime.sio failed at runtime"; }

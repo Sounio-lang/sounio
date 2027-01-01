@@ -3730,7 +3730,171 @@ void emit_boot(Asm& A) {
   A.label("p2_word_done");
 
   // -------------------------------------------------------------------------
-  // checkProg
+  // Independently re-decode immutable file_base -> code2, code3 (never copy code1!)
+  // including temporary +40 (na) and +48 (ann_file_off) metadata, then execute
+  // word-by-word 3-arena TMR majority vote & in-place repair BEFORE checkProg
+  // so validation operates solely on majority-repaired code1.
+  // -------------------------------------------------------------------------
+  auto mk_independent_decode = [&](i32 off_dst, std::string_view tag) {
+    A.i(e_ld(RDI, R15, OFF_TABLE_BYTES));
+    A.call("fn_mmap");
+    A.i(e_st(R15, off_dst, RAX));
+    A.i(e_mov(R14, RAX), "r14 = target arena");
+    A.i(e_ld(R12, R15, OFF_FILE_BASE), "file_base");
+
+    // Header (read directly from file_base, independent of OFF_MAIN/NW/ND cache!)
+    A.i(e_ld32(RAX, R12, 4));
+    A.i(e_st(R14, 0, RAX));
+    A.i(e_ld32(RAX, R12, 8));
+    A.i(e_st(R14, 8, RAX));
+    A.i(e_ld32(RAX, R12, 12));
+    A.i(e_st(R14, 16, RAX));
+    A.i(e_ld(RAX, R15, OFF_TOT_INSTRS));
+    A.i(e_st(R14, 24, RAX));
+
+    // Data metadata
+    A.i(e_movI(RSI, 16));
+    A.i(e_zero(R8));
+    A.i(e_zero(RCX));
+    A.i(e_ld32(R9, R12, 12));
+    std::string dlp = std::string(tag) + "_dlp", ddn = std::string(tag) + "_ddn";
+    A.label(dlp);
+    A.i(e_cmp(RCX, R9));
+    A.jcc(Cc::AE, ddn);
+    A.i(e_ld_idx(MemW::W32, RAX, R12, RSI, 1, 0));
+    A.i(e_aluI(AluOp::Add, RSI, 4));
+    A.i(e_mov(RDX, RCX));
+    A.i(e_shlI(RDX, 4));
+    A.i(e_aluI(AluOp::Add, RDX, 32));
+    A.i(e_st_idx(MemW::W64, R14, RDX, 1, 0, R8));
+    A.i(e_st_idx(MemW::W64, R14, RDX, 1, 8, RAX));
+    A.i(e_alu(AluOp::Add, R8, RAX));
+    A.i(e_alu(AluOp::Add, RSI, RAX));
+    A.i(e_aluI(AluOp::Add, RCX, 1));
+    A.jmp(dlp);
+    A.label(ddn);
+
+    // Words & instructions (including temporary +40=na and +48=ann_file_off for pre-checkProg vote)
+    A.i(e_ld32(R13, R12, 12));
+    A.i(e_shlI(R13, 4));
+    A.i(e_aluI(AluOp::Add, R13, 32));
+    A.i(e_ld32(RAX, R12, 8));
+    A.i(e_shlI(RAX, 6));
+    A.i(e_alu(AluOp::Add, R13, RAX));
+    A.i(e_mov(R8, R13));
+    A.i(e_alu(AluOp::Sub, R8, RAX));
+    A.i(e_alu(AluOp::Add, R8, R14));
+    A.i(e_zero(RCX));
+
+    std::string wlp = std::string(tag) + "_wlp", wdn = std::string(tag) + "_wdn";
+    std::string clp = std::string(tag) + "_clp", cdn = std::string(tag) + "_cdn";
+    std::string np = std::string(tag) + "_np", npo = std::string(tag) + "_npo";
+    std::string i0 = std::string(tag) + "_i0", st = std::string(tag) + "_st";
+
+    A.label(wlp);
+    A.i(e_ld32(RAX, R12, 8));
+    A.i(e_cmp(RCX, RAX));
+    A.jcc(Cc::AE, wdn, "", true);
+    A.i(e_mov(RDX, RCX));
+    A.i(e_shlI(RDX, 6));
+    A.i(e_alu(AluOp::Add, RDX, R8));
+    A.i(e_ld_idx(MemW::W32, RAX, R12, RSI, 1, 0));
+    A.i(e_st(RDX, 0, RAX));
+    A.i(e_ld_idx(MemW::W32, RAX, R12, RSI, 1, 4));
+    A.i(e_st(RDX, 8, RAX));
+    A.i(e_ld_idx(MemW::W32, RAX, R12, RSI, 1, 8));
+    A.i(e_st(RDX, 16, RAX));
+    A.i(e_ld_idx(MemW::W32, R9, R12, RSI, 1, 12));
+    A.i(e_st(RDX, 24, R9));
+    A.i(e_st(RDX, 32, R13));
+    A.i(e_ld_idx(MemW::W32, R10, R12, RSI, 1, 16));
+    A.i(e_st(RDX, 40, R10), "tmp na");
+    A.i(e_aluI(AluOp::Add, RSI, 20));
+    A.i(e_zero(R11));
+    A.label(clp);
+    A.i(e_cmp(R11, R9));
+    A.jcc(Cc::AE, cdn, "", true);
+    A.i(e_ld_idx(MemW::W8, RAX, R12, RSI, 1, 0));
+    A.i(e_aluI(AluOp::Add, RSI, 1));
+    A.i(e_cmpI(RAX, kNPrims));
+    A.jcc(Cc::AE, np);
+    A.i(e_zero(RBX));
+    A.jmp(st);
+    A.label(np);
+    A.i(e_cmpI(RAX, 0x80));
+    A.jcc(Cc::NE, npo);
+    A.i(e_movI(RAX, OP_LIT));
+    A.i(e_ld_idx(MemW::W64, RBX, R12, RSI, 1, 0));
+    A.i(e_aluI(AluOp::Add, RSI, 8));
+    A.jmp(st);
+    A.label(npo);
+    A.i(e_aluI(AluOp::Sub, RAX, 0x80));
+    A.i(e_aluI(AluOp::Add, RAX, OP_LIT));
+    A.i(e_cmpI(RAX, OP_TOR));
+    A.jcc(Cc::E, i0);
+    A.i(e_cmpI(RAX, OP_FROMR));
+    A.jcc(Cc::E, i0);
+    A.i(e_cmpI(RAX, OP_RFETCH));
+    A.jcc(Cc::E, i0);
+    A.i(e_cmpI(RAX, OP_RET));
+    A.jcc(Cc::E, i0);
+    A.i(e_ld_idx(MemW::W32, RBX, R12, RSI, 1, 0));
+    A.i(e_aluI(AluOp::Add, RSI, 4));
+    A.jmp(st);
+    A.label(i0);
+    A.i(e_zero(RBX));
+    A.label(st);
+    A.i(e_st_idx(MemW::W64, R14, R13, 1, 0, RAX));
+    A.i(e_st_idx(MemW::W64, R14, R13, 1, 8, RBX));
+    A.i(e_aluI(AluOp::Add, R13, 16));
+    A.i(e_aluI(AluOp::Add, R11, 1));
+    A.jmp(clp);
+    A.label(cdn);
+    A.i(e_st(RDX, 48, RSI), "tmp ann_file_off");
+    A.i(e_mov(RAX, R10));
+    A.i(e_shlI(RAX, 3));
+    A.i(e_shlI(R10, 2));
+    A.i(e_alu(AluOp::Add, RAX, R10));
+    A.i(e_alu(AluOp::Add, RSI, RAX));
+    A.i(e_aluI(AluOp::Add, RCX, 1));
+    A.jmp(wlp);
+    A.label(wdn);
+  };
+  mk_independent_decode(OFF_CODE2, "ind2");
+  mk_independent_decode(OFF_CODE3, "ind3");
+
+  // Word-by-word 3-arena majority vote & in-place repair across (code1, code2, code3).
+  A.label("L_boot_vote_code");
+  A.i(e_ld(R8, R15, OFF_CODE1));
+  A.i(e_ld(R9, R15, OFF_CODE2));
+  A.i(e_ld(R10, R15, OFF_CODE3));
+  A.i(e_ld(R11, R15, OFF_TABLE_BYTES));
+  A.i(e_zero(RDX));
+  A.label("L_bvc_lp");
+  A.i(e_cmp(RDX, R11));
+  A.jcc(Cc::AE, "L_bvc_done");
+  A.i(e_ld_idx(MemW::W64, RAX, R8, RDX, 1, 0));
+  A.i(e_ld_idx(MemW::W64, RBX, R9, RDX, 1, 0));
+  A.i(e_ld_idx(MemW::W64, RCX, R10, RDX, 1, 0));
+  emit_vote3_inline(A, "boot_code_word_vote");
+  A.i(e_st_idx(MemW::W64, R8, RDX, 1, 0, RAX));
+  A.i(e_st_idx(MemW::W64, R9, RDX, 1, 0, RAX));
+  A.i(e_st_idx(MemW::W64, R10, RDX, 1, 0, RAX));
+  A.i(e_aluI(AluOp::Add, RDX, 8));
+  A.jmp("L_bvc_lp");
+  A.label("L_bvc_done");
+
+  // Reload majority-voted header fields from code1 before checkProg.
+  A.i(e_ld(R14, R15, OFF_CODE1));
+  A.i(e_ld(RAX, R14, 0));
+  A.i(e_st(R15, OFF_MAIN, RAX));
+  A.i(e_ld(RAX, R14, 8));
+  A.i(e_st(R15, OFF_NW, RAX));
+  A.i(e_ld(RAX, R14, 16));
+  A.i(e_st(R15, OFF_ND, RAX));
+
+  // -------------------------------------------------------------------------
+  // checkProg (validates majority-repaired code1)
   // -------------------------------------------------------------------------
   A.i(e_ld(RAX, R15, OFF_MAIN));
   A.i(e_ld(RCX, R15, OFF_NW));
@@ -3961,8 +4125,7 @@ void emit_boot(Asm& A) {
   A.i(e_movI(RAX, 11), "sys_munmap H_buf");
   A.i(e_syscall());
 
-  // Clear temporary +40/+48 fields in words_meta before triplication so code1..3 match encodeFlatProg
-  A.i(e_ld(R14, R15, OFF_CODE1));
+  // Clear temporary +40/+48 fields in words_meta across ALL THREE arenas so code1..3 match encodeFlatProg
   A.i(e_ld(R8, R15, OFF_ND));
   A.i(e_shlI(R8, 4));
   A.i(e_aluI(AluOp::Add, R8, 32));
@@ -3975,162 +4138,18 @@ void emit_boot(Asm& A) {
   A.i(e_mov(RDX, RCX));
   A.i(e_shlI(RDX, 6));
   A.i(e_alu(AluOp::Add, RDX, R8));
+  A.i(e_ld(R14, R15, OFF_CODE1));
+  A.i(e_st_idx(MemW::W64, R14, RDX, 1, 40, RAX));
+  A.i(e_st_idx(MemW::W64, R14, RDX, 1, 48, RAX));
+  A.i(e_ld(R14, R15, OFF_CODE2));
+  A.i(e_st_idx(MemW::W64, R14, RDX, 1, 40, RAX));
+  A.i(e_st_idx(MemW::W64, R14, RDX, 1, 48, RAX));
+  A.i(e_ld(R14, R15, OFF_CODE3));
   A.i(e_st_idx(MemW::W64, R14, RDX, 1, 40, RAX));
   A.i(e_st_idx(MemW::W64, R14, RDX, 1, 48, RAX));
   A.i(e_aluI(AluOp::Add, RCX, 1));
   A.jmp("clr_meta_loop");
   A.label("clr_meta_done");
-
-  // -------------------------------------------------------------------------
-  // Independently re-decode immutable file_base -> code2, code3 (never copy code1!)
-  // then execute word-by-word 3-arena TMR majority vote & in-place repair.
-  // -------------------------------------------------------------------------
-  auto mk_independent_decode = [&](i32 off_dst, std::string_view tag) {
-    A.i(e_ld(RDI, R15, OFF_TABLE_BYTES));
-    A.call("fn_mmap");
-    A.i(e_st(R15, off_dst, RAX));
-    A.i(e_mov(R14, RAX), "r14 = target arena");
-    A.i(e_ld(R12, R15, OFF_FILE_BASE), "file_base");
-
-    // Header (read directly from file_base, independent of OFF_MAIN/NW/ND cache!)
-    A.i(e_ld32(RAX, R12, 4));
-    A.i(e_st(R14, 0, RAX));
-    A.i(e_ld32(RAX, R12, 8));
-    A.i(e_st(R14, 8, RAX));
-    A.i(e_ld32(RAX, R12, 12));
-    A.i(e_st(R14, 16, RAX));
-    A.i(e_ld(RAX, R15, OFF_TOT_INSTRS));
-    A.i(e_st(R14, 24, RAX));
-
-    // Data metadata
-    A.i(e_movI(RSI, 16));
-    A.i(e_zero(R8));
-    A.i(e_zero(RCX));
-    A.i(e_ld32(R9, R12, 12));
-    std::string dlp = std::string(tag) + "_dlp", ddn = std::string(tag) + "_ddn";
-    A.label(dlp);
-    A.i(e_cmp(RCX, R9));
-    A.jcc(Cc::AE, ddn);
-    A.i(e_ld_idx(MemW::W32, RAX, R12, RSI, 1, 0));
-    A.i(e_aluI(AluOp::Add, RSI, 4));
-    A.i(e_mov(RDX, RCX));
-    A.i(e_shlI(RDX, 4));
-    A.i(e_aluI(AluOp::Add, RDX, 32));
-    A.i(e_st_idx(MemW::W64, R14, RDX, 1, 0, R8));
-    A.i(e_st_idx(MemW::W64, R14, RDX, 1, 8, RAX));
-    A.i(e_alu(AluOp::Add, R8, RAX));
-    A.i(e_alu(AluOp::Add, RSI, RAX));
-    A.i(e_aluI(AluOp::Add, RCX, 1));
-    A.jmp(dlp);
-    A.label(ddn);
-
-    // Words & instructions (leaving +40/+48 zero from mmap)
-    A.i(e_ld32(R13, R12, 12));
-    A.i(e_shlI(R13, 4));
-    A.i(e_aluI(AluOp::Add, R13, 32));
-    A.i(e_ld32(RAX, R12, 8));
-    A.i(e_shlI(RAX, 6));
-    A.i(e_alu(AluOp::Add, R13, RAX));
-    A.i(e_mov(R8, R13));
-    A.i(e_alu(AluOp::Sub, R8, RAX));
-    A.i(e_alu(AluOp::Add, R8, R14));
-    A.i(e_zero(RCX));
-
-    std::string wlp = std::string(tag) + "_wlp", wdn = std::string(tag) + "_wdn";
-    std::string clp = std::string(tag) + "_clp", cdn = std::string(tag) + "_cdn";
-    std::string np = std::string(tag) + "_np", npo = std::string(tag) + "_npo";
-    std::string i0 = std::string(tag) + "_i0", st = std::string(tag) + "_st";
-
-    A.label(wlp);
-    A.i(e_ld32(RAX, R12, 8));
-    A.i(e_cmp(RCX, RAX));
-    A.jcc(Cc::AE, wdn, "", true);
-    A.i(e_mov(RDX, RCX));
-    A.i(e_shlI(RDX, 6));
-    A.i(e_alu(AluOp::Add, RDX, R8));
-    A.i(e_ld_idx(MemW::W32, RAX, R12, RSI, 1, 0));
-    A.i(e_st(RDX, 0, RAX));
-    A.i(e_ld_idx(MemW::W32, RAX, R12, RSI, 1, 4));
-    A.i(e_st(RDX, 8, RAX));
-    A.i(e_ld_idx(MemW::W32, RAX, R12, RSI, 1, 8));
-    A.i(e_st(RDX, 16, RAX));
-    A.i(e_ld_idx(MemW::W32, R9, R12, RSI, 1, 12));
-    A.i(e_st(RDX, 24, R9));
-    A.i(e_st(RDX, 32, R13));
-    A.i(e_ld_idx(MemW::W32, R10, R12, RSI, 1, 16));
-    A.i(e_aluI(AluOp::Add, RSI, 20));
-    A.i(e_zero(R11));
-    A.label(clp);
-    A.i(e_cmp(R11, R9));
-    A.jcc(Cc::AE, cdn, "", true);
-    A.i(e_ld_idx(MemW::W8, RAX, R12, RSI, 1, 0));
-    A.i(e_aluI(AluOp::Add, RSI, 1));
-    A.i(e_cmpI(RAX, kNPrims));
-    A.jcc(Cc::AE, np);
-    A.i(e_zero(RBX));
-    A.jmp(st);
-    A.label(np);
-    A.i(e_cmpI(RAX, 0x80));
-    A.jcc(Cc::NE, npo);
-    A.i(e_movI(RAX, OP_LIT));
-    A.i(e_ld_idx(MemW::W64, RBX, R12, RSI, 1, 0));
-    A.i(e_aluI(AluOp::Add, RSI, 8));
-    A.jmp(st);
-    A.label(npo);
-    A.i(e_aluI(AluOp::Sub, RAX, 0x80));
-    A.i(e_aluI(AluOp::Add, RAX, OP_LIT));
-    A.i(e_cmpI(RAX, OP_TOR));
-    A.jcc(Cc::E, i0);
-    A.i(e_cmpI(RAX, OP_FROMR));
-    A.jcc(Cc::E, i0);
-    A.i(e_cmpI(RAX, OP_RFETCH));
-    A.jcc(Cc::E, i0);
-    A.i(e_cmpI(RAX, OP_RET));
-    A.jcc(Cc::E, i0);
-    A.i(e_ld_idx(MemW::W32, RBX, R12, RSI, 1, 0));
-    A.i(e_aluI(AluOp::Add, RSI, 4));
-    A.jmp(st);
-    A.label(i0);
-    A.i(e_zero(RBX));
-    A.label(st);
-    A.i(e_st_idx(MemW::W64, R14, R13, 1, 0, RAX));
-    A.i(e_st_idx(MemW::W64, R14, R13, 1, 8, RBX));
-    A.i(e_aluI(AluOp::Add, R13, 16));
-    A.i(e_aluI(AluOp::Add, R11, 1));
-    A.jmp(clp);
-    A.label(cdn);
-    A.i(e_mov(RAX, R10));
-    A.i(e_shlI(RAX, 3));
-    A.i(e_shlI(R10, 2));
-    A.i(e_alu(AluOp::Add, RAX, R10));
-    A.i(e_alu(AluOp::Add, RSI, RAX));
-    A.i(e_aluI(AluOp::Add, RCX, 1));
-    A.jmp(wlp);
-    A.label(wdn);
-  };
-  mk_independent_decode(OFF_CODE2, "ind2");
-  mk_independent_decode(OFF_CODE3, "ind3");
-
-  // Word-by-word 3-arena majority vote & in-place repair across (code1, code2, code3).
-  A.label("L_boot_vote_code");
-  A.i(e_ld(R8, R15, OFF_CODE1));
-  A.i(e_ld(R9, R15, OFF_CODE2));
-  A.i(e_ld(R10, R15, OFF_CODE3));
-  A.i(e_ld(R11, R15, OFF_TABLE_BYTES));
-  A.i(e_zero(RDX));
-  A.label("L_bvc_lp");
-  A.i(e_cmp(RDX, R11));
-  A.jcc(Cc::AE, "L_bvc_done");
-  A.i(e_ld_idx(MemW::W64, RAX, R8, RDX, 1, 0));
-  A.i(e_ld_idx(MemW::W64, RBX, R9, RDX, 1, 0));
-  A.i(e_ld_idx(MemW::W64, RCX, R10, RDX, 1, 0));
-  emit_vote3_inline(A, "boot_code_word_vote");
-  A.i(e_st_idx(MemW::W64, R8, RDX, 1, 0, RAX));
-  A.i(e_st_idx(MemW::W64, R9, RDX, 1, 0, RAX));
-  A.i(e_st_idx(MemW::W64, R10, RDX, 1, 0, RAX));
-  A.i(e_aluI(AluOp::Add, RDX, 8));
-  A.jmp("L_bvc_lp");
-  A.label("L_bvc_done");
 
   // -------------------------------------------------------------------------
   // Read all stdin into inp_buf

@@ -33,12 +33,12 @@ Evidence labels follow `FOUNDER_INTENT.md` strictly: `MEASURED`, `DERIVED`, `OBS
   - Headline theorems verified via `#print axioms`: `unvotedLoader_fault_mass`, `bootVotedStage_err`, `boot_entry_window_strictly_smaller`, `quadratic_suppression_witness`, `loader_tri_word_majority_sdc_zero`, `loader_tri_word_split_refused`, `bootHeader_single_arena_fault_sdc_zero`.
   - Axiom footprint: standard Lean axioms only (`propext`, `Classical.choice`, `Quot.sound`), with `boot_entry_window_strictly_smaller` using zero axioms.
 - **Boot-voted native VM (`sporos_vm_boot_tmr`, `MEASURED`):**
-  - Generator: `bootstrap/model/sporos_vm_boot_tmr_gen.cpp` (`13,768` bytes, `2,727` instructions self-checked against `X86Vm.decode`, zero `0f 85`, `0f 05` only at syscalls; emits static ELF64 + Format A `.hex` for `seed-a` + Format B `.oct` for `seed-b`).
-  - `L_start=0x402044`, `L_boot_vote_entry=0x402073` (canonical 38-byte TMR voter reached after **`15` instructions**!), `L_boot_vote_code=0x402c54` (independent Pass-2 SPR1 re-decode from immutable `file_base` into `code2` and `code3` + word-by-word 3-arena majority vote & in-place repair).
+  - Generator: `bootstrap/model/sporos_vm_boot_tmr_gen.cpp` (`13,857` bytes, `2,744` instructions self-checked against `X86Vm.decode`, zero `0f 85`, `0f 05` only at syscalls; emits static ELF64 + Format A `.hex` for `seed-a` + Format B `.oct` for `seed-b`).
+  - `L_start=0x402044`, `L_boot_vote_entry=0x402073` (canonical 38-byte TMR voter reached after **`15` instructions**!), `L_boot_vote_code=0x40287e` (independent Pass-2 SPR1 re-decode from immutable `file_base` into `code2` and `code3` including temporary `+40`/`+48` metadata + word-by-word 3-arena majority vote & in-place repair **before** `checkProg`, reloading `OFF_MAIN`/`OFF_NW`/`OFF_ND` from voted `code1`, then zeroing `+40`/`+48` across all three arenas after `chk_all_ok`).
 - **`ptrace` Pre-Vote Window & Single-Bit Loader Fault Injection (`bootstrap/model/boot_tmr_fault_inject.cpp`, `MEASURED`):**
   - `l1-0.spb < l1.sexp`: unhardened `sporos_vm` = **`1,067,333`** instructions to `0x40024a` vs `sporos_vm_boot_tmr` = **`15`** instructions to `0x402073` (**`71,155x` reduction**).
   - `l1.spb < l2.sexp`: unhardened `sporos_vm` = **`1,965,420`** instructions to `0x40024a` vs `sporos_vm_boot_tmr` = **`15`** instructions to `0x402073` (**`131,028x` reduction**).
-  - Single-bit arena fault sweep (`code1`/`code2`/`code3` × 6 word offsets × 4 bit positions = 72 injections): **`masked_ok=72/72`, `sdc=0`**, 3-way split negative control **`split3_exit=3`**, **`split3_sig=0`**.
+  - Single-bit arena fault sweep (`code1`/`code2`/`code3` × 10 offsets incl. header `main`/`nw`/`nd`/`tot_instrs`, `words[main].ins`, `words[0].nc`, `words[0].na`, `words[0].ann_file_off` × 4 bit positions = 120 injections): **`masked_ok=120/120`, `sdc=0`**, 3-way split negative control **`split3_exit=3`**, **`split3_sig=0`**.
   - Note on `boot_tmr_fault_inject.cpp`: stdout capture uses an unlinked `mkstemp` temp file descriptor (no 64 KiB pipe deadlock).
 - **Full Zero-Prebuilt-ELF Diverse Double-Compiling (`scripts/ci/root_ddc_and_boot_tmr_gate.sh --full`, `MEASURED`, 2m36s):**
   - Executed in a `PATH`-stripped hermetic subshell (`env -i`, zero `gcc`/`g++`/`clang`/`cc`/`c++`/`ld`/`as`), starting strictly from `seed-a` (Format A `.hex`) and independently `seed-b` (Format B `.oct`). Every stage matched bit-for-bit (`rootA == rootB`):
@@ -47,7 +47,7 @@ Evidence labels follow `FOUNDER_INTENT.md` strictly: `MEASURED`, `DERIVED`, `OBS
 |---|---|---|
 | `seed-a` | — | `a8accfcbc04afca5f54ad1fd1a33949587fd6e1e0249ec581087d591426330a5` |
 | `seed-b` | — | `bc5608017167b21ab0df1fddda4f23ffab2d825d78c7cb2c09d14b82c4ef7214` |
-| `sporos_vm_boot_tmr` | `13,768` | `98fd28271421971a6e23ce236d747c9d9d4b06b2ac960b8d1c4b93df91b7e06e` |
+| `sporos_vm_boot_tmr` | `13,857` | `513be336b56cb49ada8702c5de9e2bf4e439d8bcaeef39c77d29878c496b5324` |
 | `l1-0.spb` | — | `9426d05819ce932409e71aa230b7878588cd8eace76747f4f9afb8274dfd9151` |
 | `l1.spb` | — | `dbc4438ead363360706453f15ca02bc2bda03976e8e62d30813808a818f225c5` |
 | `l2.spb` | — | `a035a3bfb72841d3dd0af1c477c0e026b3a729d979def58987be5a78661be411` |
@@ -71,7 +71,7 @@ Evidence labels follow `FOUNDER_INTENT.md` strictly: `MEASURED`, `DERIVED`, `OBS
     - `real_uci_unmeasured=6`, `real_uci_unmeasured_roundtrip=6` (all 6 real `?` values in `ca` and `thal`).
     - `mnar_censored=59` (`oldpeak >= 2.0`), `mnar_complete_case_verdict=REFUSED_MNAR`.
     - `true_prevalence=0.4587`, `cc_biased_prevalence=0.3647` (`-0.0940` selection bias under complete-case deletion).
-    - `manski_lo=0.2937`, `manski_hi=0.4884`, `manski_contains_true=1`.
+    - `manski_lo=0.2937` (`manski_lo_exact=89/303`), `manski_hi=0.4885` (`manski_hi_exact=148/303`), `manski_contains_true=1` (outward-rounded decimal enclosures verified against exact rationals).
     - `never_existed_discharge=RUNG3_ONLY`, `rung3_roundtrip_ok=303`.
 
 ---

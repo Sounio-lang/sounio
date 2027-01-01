@@ -6,6 +6,7 @@
 #include <array>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -247,6 +248,8 @@ std::vector<std::string> split_tab(const std::string& line) {
 }
 
 bool read_file_all(const std::string& path, std::string& out) {
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(path, ec)) return false;
   std::ifstream ifs(path, std::ios::binary);
   if (!ifs) return false;
   std::ostringstream oss;

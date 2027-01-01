@@ -42,6 +42,25 @@ cmp "${TMP}/sio.out" "${TMP}/cpp.out" || {
 cat "${TMP}/sio.out"
 grep -q '^qnan51_vectors	54	mismatches	0$' "${TMP}/sio.out" || gate_fail "qNaN51 mismatch"
 grep -q '^manski_contains_true	1$' "${TMP}/sio.out" || gate_fail "Manski bound failed to cover truth"
+python3 - "${TMP}/sio.out" <<'PY' || gate_fail "Manski decimal bounds are not outward-rounded enclosures of exact rationals"
+from decimal import Decimal
+from fractions import Fraction
+import sys
+
+kv = {}
+for line in open(sys.argv[1]):
+    parts = line.rstrip("\n").split("\t")
+    if len(parts) == 2:
+        kv[parts[0]] = parts[1]
+
+lo_dec = Fraction(Decimal(kv["manski_lo"]))
+hi_dec = Fraction(Decimal(kv["manski_hi"]))
+lo_ex = Fraction(kv["manski_lo_exact"])
+hi_ex = Fraction(kv["manski_hi_exact"])
+if not (lo_dec <= lo_ex and hi_dec >= hi_ex):
+    print(f"lo={lo_dec} exact_lo={lo_ex} hi={hi_dec} exact_hi={hi_ex}", file=sys.stderr)
+    sys.exit(1)
+PY
 grep -q '^rung3_roundtrip_ok	303$' "${TMP}/sio.out" || gate_fail "Rung-3 round-trip incomplete"
 
 echo "UNKNOWN_TYPED_BY_CAUSE_GATE_OK"
