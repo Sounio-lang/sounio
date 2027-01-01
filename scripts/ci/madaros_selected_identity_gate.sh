@@ -78,6 +78,17 @@ check_ir() {
     [[ $(grep -Ec '^P2_(VERIFIED|INCOMPLETE)' "$work/log") == 1 ]]
 }
 check_ir "$fixtures/direct/bridge.sio" 'P2_INCOMPLETE reason=8' 2
+cp -R "$fixtures/direct" "$work/method"
+cat > "$work/method/pfi_a.sio" <<'SIO'
+fn select<T>(a: T, b: T) -> T { a }
+struct Picker { id: i64 }
+impl Picker {
+    fn pick(self) -> i64 { select::<i64>(17, 24) }
+}
+pub fn pick_a_int() -> i64 { let p = Picker { id: 1 } p.pick() }
+pub fn pick_a_bool() -> bool { select::<bool>(true, false) }
+SIO
+check_ir "$work/method/main.sio" 'P2_VERIFIED count=4' 2
 cp -R "$fixtures/direct" "$work/shadow"
 echo 'fn unrelated(select: i64) -> i64 { select }' >> "$work/shadow/pfi_a.sio"
 check_ir "$work/shadow/main.sio" 'P2_INCOMPLETE reason=4' 3
