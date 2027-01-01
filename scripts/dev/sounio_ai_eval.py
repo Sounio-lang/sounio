@@ -241,7 +241,7 @@ def extract_candidate_source(text: str) -> tuple[str, dict]:
     """
 
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
-    fenced = re.search(r"```(?:sounio|sio)?[ \t]*\n(?P<body>.*?)\n```", normalized, re.DOTALL | re.IGNORECASE)
+    fenced = re.search(r"```[^\n`]*\n(?P<body>.*?)\n```", normalized, re.DOTALL | re.IGNORECASE)
     if fenced:
         body = fenced.group("body").strip()
         return body + ("\n" if body else ""), {
@@ -282,7 +282,8 @@ def extract_candidate_source(text: str) -> tuple[str, dict]:
         line.startswith(("//", "/*", "*")) or line.endswith("*/") for line in prefix_lines
     )
     prefix_has_sounio_declaration = bool(re.search(sounio_decl_pattern, prefix))
-    if first_code_line and prefix and not prefix_is_commentary and not prefix_has_sounio_declaration:
+    prefix_has_block_syntax = "{" in prefix or "}" in prefix
+    if first_code_line and prefix and not prefix_is_commentary and not prefix_has_sounio_declaration and not prefix_has_block_syntax:
         candidate = candidate[first_code_line.start() :].strip()
         extraction = "from_first_sounio_like_line"
 
@@ -519,6 +520,15 @@ def judge_completion(
     return result
 
 
+def record_behavior_pass(record: dict) -> bool:
+    """True when the sample ran cleanly and did not contradict expected stdout."""
+    return (
+        bool(record.get("run_attempted"))
+        and bool(record.get("run_pass"))
+        and record.get("output_match") is not False
+    )
+
+
 def summarize(records: list[dict]) -> dict:
     by_model: dict[str, list[dict]] = {}
     for record in records:
@@ -571,6 +581,13 @@ def summarize(records: list[dict]) -> dict:
         run_pass = sum(1 for item in selector_records if item.get("run_pass"))
         output_checks = [item for item in selector_records if item.get("output_match") is not None]
         output_match = sum(1 for item in output_checks if item.get("output_match"))
+        behavior_at_1 = sum(1 for item in first_samples if record_behavior_pass(item))
+        selector_behavior_verified = sum(1 for item in selector_records if record_behavior_pass(item))
+        selector_check_false_green = sum(
+            1
+            for item in selector_records
+            if item.get("run_attempted") and not record_behavior_pass(item)
+        )
         syntax_pure_at_1 = sum(1 for item in first_samples if item.get("syntax_pure"))
         candidate_syntax_pure_at_1 = sum(
             1 for item in first_samples if item.get("candidate_syntax_pure")
@@ -617,6 +634,13 @@ def summarize(records: list[dict]) -> dict:
             "runtime_pass_rate": run_pass / run_attempted if run_attempted else None,
             "runtime_attempted": run_attempted,
             "selector_compile_count": len(selector_records),
+            "behavior_at_1": behavior_at_1,
+            "behavior_rate_at_1": behavior_at_1 / total_prompts if total_prompts else 0.0,
+            "selector_behavior_verified_count": selector_behavior_verified,
+            "selector_behavior_rate": (
+                selector_behavior_verified / len(selector_records) if selector_records else None
+            ),
+            "selector_check_false_green_count": selector_check_false_green,
             "first_passing_sample_counts": first_passing_sample_counts,
             "output_match_rate": output_match / len(output_checks) if output_checks else None,
             "output_checks": len(output_checks),
