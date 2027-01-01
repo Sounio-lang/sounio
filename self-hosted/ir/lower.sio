@@ -41442,6 +41442,30 @@ impl Lowerer {
         (final_lo, final_pair.1)
     }
 
+    // The parser expands nested record lets to projections of $tupN.
+    // Preserve the slot indirection on each hop, including intermediate
+    // borrowed records. The generated owner cannot shadow a user name.
+    fn destructured_referent(self, rhs: &Option<Box<Expr>>) -> Name with Mut, Panic, Div, Alloc {
+        match *rhs {
+            Some(field) => {
+                if (*field).kind != ExprKind::ExprFieldAccess { return ir_empty_name() }
+                match (*field).left {
+                    Some(base) => {
+                        let n = (*base).name
+                        if (*base).kind == ExprKind::ExprIdent && n.len > 4 &&
+                            n.buf[0] == 36 as i8 && n.buf[1] == 116 as i8 &&
+                            n.buf[2] == 117 as i8 && n.buf[3] == 112 as i8 {
+                            return lower_ref_field_referent(self.lookup_local_struct_type(n),(*field).name)
+                        }
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+        ir_empty_name()
+    }
+
     fn lower_let_stmt_finalize_ref(
         self,
         s: &Stmt,
@@ -41475,7 +41499,8 @@ impl Lowerer {
         // is_ref so IndexGet/Set use the ref_array path. Params already get this from
         // their type; let/var bindings previously did not — so `var p = &!GG; p[i]=v`
         // wrote through the GC-handle path and missed BSS (Defect B alias form).
-        var bind_as_ref = lower_opt_type_is_ref_like(&s.ty)
+        let projected_ref = lo.destructured_referent(&s.expr)
+        var bind_as_ref = projected_ref.len > 0 || lower_opt_type_is_ref_like(&s.ty)
         if !bind_as_ref {
             match s.expr {
                 Some(rhs_ref) => {
@@ -41508,6 +41533,9 @@ impl Lowerer {
             }
         }
         if bind_as_ref {
+            if projected_ref.len > 0 && lower_struct_layout_index_of(&(*lo.struct_layouts),projected_ref) >= 0 {
+                lo = lo.bind_local_struct_type(s.name,projected_ref,false)
+            }
             lo = lo.bind_local_ref(s.name)
             match s.expr {
                 Some(alias_rhs) => {

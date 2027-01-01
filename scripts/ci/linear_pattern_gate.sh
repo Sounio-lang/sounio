@@ -736,4 +736,42 @@ fn main() -> i64 with IO {
 }
 SIO
 check '7'
+cat >"$file" <<'SIO'
+struct Inner { pad:i64, flag:&bool }
+struct Outer { inner:&Inner }
+fn pick(p:Outer) -> i64 {
+    let Outer { inner:Inner { flag:x, .. } } = p
+    match x { true => 3, false => 7 }
+}
+fn main() -> i64 with IO {
+    let a = false
+    let i = Inner { pad:13, flag:&a }
+    print_int(pick(Outer { inner:&i })) print("\n") 0
+}
+SIO
+check 7
+cat >"$file" <<'SIO'
+struct P { flag:&bool }
+fn pick(p:P) -> i64 {
+    let P { flag:x } = p
+    match x { true => 3, false => 7 }
+}
+fn main() -> i64 with IO {
+    let a = false
+    print_int(pick(P { flag:&a })) print("\n") 0
+}
+SIO
+check 7
+cat >"$file" <<'SIO'
+struct Wrap<T> { payload:T }
+fn pick<T>(p:Wrap<T>) -> i64 {
+    match p { Wrap { payload:x } => match x { true => 3, false => 7 } }
+}
+fn main() -> i64 with IO {
+    let a = false
+    let p:Wrap<&bool> = Wrap { payload:&a }
+    print_int(pick::<&bool>(p)) print("\n") 0
+}
+SIO
+check 7
 echo "LINEAR_PATTERN_OK accepted=$yes rejected=$no module_visibility=passed"
