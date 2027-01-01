@@ -682,4 +682,58 @@ fn main() -> i64 with Mut {
 }
 SIO
 reject E280
+cat >"$file" <<'SIO'
+struct Payload<T> { n:T }
+struct Wrap<T> { p:Payload<T> }
+fn get<T>(w:Wrap<T>) -> T {
+    match w { Wrap { p:Payload { n:x } } => x }
+}
+fn main() -> i64 with IO {
+    let a:Payload<f64> = Payload { n:3.5 }
+    let b:Payload<i64> = Payload { n:42 }
+    let p:Wrap<f64> = Wrap::<f64> { p:a }
+    let q:Wrap<i64> = Wrap::<i64> { p:b }
+    let v = get::<f64>(p)
+    print_int((v * 10.0) as i64) print(" ") print_int(get::<i64>(q)) print("\n") 0
+}
+SIO
+check '35 42'
+cat >"$file" <<'SIO'
+struct S { n:f64 }
+fn f(p:S) -> f64 {
+    let y = match p { S { n:x } => x }
+    y + 1.0
+}
+fn main() -> i64 with IO {
+    print_int((f(S { n:3.5 }) * 10.0) as i64) print("\n") 0
+}
+SIO
+check '45'
+cat >"$file" <<'SIO'
+struct P { flag:&bool }
+fn pick(p:P) -> i64 {
+    match p.flag { true => 3, false => 7 }
+}
+fn main() -> i64 with IO {
+    let a = false
+    print_int(pick(P { flag:&a })) print("\n") 0
+}
+SIO
+check '7'
+cat >"$tmp/items.sio" <<'SIO'
+pub struct P { pub flag:&bool }
+pub fn pick<T>(p:P, x:T) -> i64 {
+    let v = match p { P { flag:y } => y }
+    match v { true => 3, false => 7 }
+}
+SIO
+cat >"$file" <<'SIO'
+use items::{P, pick}
+fn main() -> i64 with IO {
+    let a = false
+    let p = P { flag:&a }
+    print_int(pick::<i64>(p,1)) print("\n") 0
+}
+SIO
+check '7'
 echo "LINEAR_PATTERN_OK accepted=$yes rejected=$no module_visibility=passed"

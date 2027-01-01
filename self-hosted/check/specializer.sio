@@ -1906,6 +1906,64 @@ fn spec_clone_pattern_list(patterns: Option<Box<PatternList>>) -> Option<Box<Pat
     }
 }
 
+// Multi-module lowering rebuilds the item spine after checking. Associate
+// each arm with the original boxed syntax and the full type argument key.
+// Keep only the pattern and annotations from checking. Rebuild guards and
+// bodies independently, since the lowering merge excludes dependency mains.
+struct SpecCheckedArm {
+    source: i64,
+    args: string,
+    checked: i64,
+    next: i64,
+}
+
+var SPEC_ARM_PHASE: i64 = 0
+var SPEC_ARM_HEAD: i64 = 0
+var SPEC_ARM_MISSING: bool = false
+
+pub fn spec_arm_begin() with Mut {
+    SPEC_ARM_HEAD = 0
+    SPEC_ARM_MISSING = false
+    SPEC_ARM_PHASE = 1
+}
+
+pub fn spec_arm_replay() with Mut { SPEC_ARM_PHASE = 2 }
+
+pub fn spec_arm_finish() -> bool with Mut {
+    SPEC_ARM_PHASE = 0
+    SPEC_ARM_HEAD = 0
+    !SPEC_ARM_MISSING
+}
+
+fn spec_transfer_arm(source: i64, target: *mut MatchArmList, targs: Option<Box<TypeExprList>>) with Mut, Panic, Div, Alloc {
+    if SPEC_ARM_PHASE == 0 { return }
+    let key = spec_fn_args_key(targs)
+    if str_len(key) == 0 {
+        SPEC_ARM_MISSING = true
+        return
+    }
+    if SPEC_ARM_PHASE == 1 {
+        let entry = Box::new(SpecCheckedArm { source:source, args:key, checked:target as i64, next:SPEC_ARM_HEAD })
+        SPEC_ARM_HEAD = entry as i64
+        return
+    }
+    var cur = SPEC_ARM_HEAD
+    while cur != 0 {
+        let entry = cur as *mut SpecCheckedArm
+        if (*entry).source == source && str_eq((*entry).args,key) {
+            let node = (*entry).checked as *mut MatchArmList
+            (*target).checked_layout = (*node).checked_layout
+            (*target).checked_ref = (*node).checked_ref
+            (*target).checked_subject_ref = (*node).checked_subject_ref
+            (*target).checked_scalar = (*node).checked_scalar
+            (*target).head.pattern = (*node).head.pattern
+            return
+        }
+        cur = (*entry).next
+    }
+    SPEC_ARM_MISSING = true
+}
+
 fn spec_subst_match_arm_list_opt(opt: Option<Box<MatchArmList>>, ctx: i64, targs: Option<Box<TypeExprList>>) -> Option<Box<MatchArmList>> with Mut, Panic, Div, Alloc {
     match opt {
         None => None
@@ -1920,7 +1978,13 @@ fn spec_subst_match_arm_list_opt(opt: Option<Box<MatchArmList>>, ctx: i64, targs
                 body: (*q).e,
                 span: (*list).head.span,
             }
-            Some(Box::new(MatchArmList { checked_layout: empty_name(), checked_ref: false, head: new_arm, tail: spec_subst_match_arm_list_opt((*list).tail, ctx, targs) }))
+            let result = Box::new(MatchArmList {
+                checked_layout: empty_name(), checked_ref: false,
+                checked_subject_ref: false, checked_scalar: 0,
+                head: new_arm, tail: spec_subst_match_arm_list_opt((*list).tail, ctx, targs),
+            })
+            spec_transfer_arm(list as i64,result as *mut MatchArmList,targs)
+            Some(result)
         }
     }
 }

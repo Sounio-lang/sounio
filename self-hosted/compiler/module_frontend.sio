@@ -24,7 +24,7 @@ use gpu::native_metal::{native_metal_begin, native_metal_collect_program, native
 use resolve::mod::{resolve_modules}
 use module_parse::{extract_imports_from_ast, file_exists, file_path_to_module_path, load_module_file}
 use private_fn_identity::{private_fn_identity_apply, module_struct_identity_check, pfi_use_map_reset, pfi_use_map_module_begin, pfi_use_map_note}
-use check::specializer::{specialize_generics, specialize_generics_multi, spec_last_instantiated, spec_mono_marker_count, spec_append_item_lists, spec_dce_unreachable_item_fns, spec_dce_mark_across_programs, spec_dce_filter_with_global_marks, spec_dce_live_item_fns, spec_report_any_specializer_failure, spec_program_mentions_f128}
+use check::specializer::{spec_arm_begin, spec_arm_replay, spec_arm_finish, specialize_generics, specialize_generics_multi, spec_last_instantiated, spec_mono_marker_count, spec_append_item_lists, spec_dce_unreachable_item_fns, spec_dce_mark_across_programs, spec_dce_filter_with_global_marks, spec_dce_live_item_fns, spec_report_any_specializer_failure, spec_program_mentions_f128}
 use check::mod::{check_items_verdict_boot4_with_module_path}
 use ir::lower::{lower_program_to_ir_summary_box_with_epistemic_ref, lower_program_to_ir_summary_box_with_externs_ref}
 use ir::module_cache::{SmdcHash128, smdc_hash_init, smdc_reset_context, smdc_set_module_paths, smdc_set_target, smdc_set_host_linux_x86, smdc_prepare_signature_begin, smdc_prepare_signature_module, smdc_prepare_signature_finish, smdc_compute_module_key, smdc_compute_seed_key, smdc_capture_pre_into_acc, smdc_record_into_acc_delta, smdc_try_replay_into_acc, smdc_record_dep_box, smdc_try_load_dep_box, smdc_record_seed_acc, smdc_try_load_seed_acc, smdc_last_fail_reason, smdc_parse_i64_env, smdc_cache_entry_exists, smdc_note_fe_mod_key, smdc_record_clean_frontend, smdc_try_load_clean_frontend, smdc_fe_loaded_count, smdc_fe_seed_key, smdc_fe_mod_key, smdc_fe_path, smdc_srcmap_rollback}
@@ -7966,11 +7966,13 @@ fn module_frontend_specialized_prepare(
     // spine, which would leave body lower seeing only main with live clones
     // stripped (measured: body_fn_count 4 but only main body-lowered → ZD FAIL
     // / SEGV on empty mono stubs).
+    spec_arm_begin()
     let specialized_tc = specialize_generics_multi(module_frontend_merge_program_items(programs, count), programs, count)
     // Seed-safe i64 mono markers. Leave specialized_items_out as None when
     // mono_n==0 so Option occupancy stays the sole collapse arm.
     let mono_n: i64 = spec_mono_marker_count()
     if mono_n <= 0 {
+        let unused = spec_arm_finish()
         return 0
     }
     if str_eq(read_env("SOUNIO_MM_SPEC_TRACE"), "1") {
@@ -7992,7 +7994,9 @@ fn module_frontend_specialized_prepare(
     // Monomorphized + retained non-generic items from every module live in
     // one list under same-name mono. Multi-mod template body lower SEGV'd on
     // cd_add_exact / trait-method array loops (Wave12 residual).
+    spec_arm_replay()
     let specialized_raw = specialize_generics_multi(module_frontend_merge_program_items_for_lowering(programs, count), programs, count)
+    let transferred = spec_arm_finish()
     let mono_n2: i64 = spec_mono_marker_count()
     if mono_n2 <= 0 {
         return 0
@@ -8015,6 +8019,10 @@ fn module_frontend_specialized_prepare(
     // Out-param handoff (lean_single-safe). No programs[] mutation.
     // Some(...) is the authoritative "handled / collapse" signal for callers.
     *specialized_items_out = specialized_ir
+    if !transferred {
+        print("error: missing checked match metadata for a specialized arm\n")
+        return 1
+    }
     verdict
 }
 
