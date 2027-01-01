@@ -34,8 +34,9 @@ theorem refinement_only_loses_source_identity (d : Nat) (hd : d > 0) :
     intervalSubHalfWidth d = 2 * d ∧
     intervalSubHalfWidth d > 0 ∧
     selfDiffTrueVar = 0 := by
-  unfold intervalSubHalfWidth selfDiffTrueVar
-  omega
+  refine ⟨rfl, ?_, rfl⟩
+  unfold intervalSubHalfWidth
+  exact Nat.mul_pos (by decide) hd
 
 /-! ## 3. Uncertain<T>-style latent RNG seed aliasing collapses variance -/
 
@@ -67,7 +68,7 @@ theorem pbpk_var_full_strictly_exceeds_omitted
   have h2 : 2 * cR * cH > 0 := Nat.mul_pos h1 hH
   have h3 : 2 * cR * cH * uCal > 0 := Nat.mul_pos h2 hU
   have h4 : 2 * cR * cH * uCal * uCal > 0 := Nat.mul_pos h3 hU
-  omega
+  exact Nat.lt_add_of_pos_right h4
 
 theorem pbpk_covariance_omission_flips_safety_gate :
     let marginSq := 125 * 125

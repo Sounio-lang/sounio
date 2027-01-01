@@ -42,32 +42,89 @@ fn evaluate_stage(
     has_parity: i64, has_falsifier: i64, actor_is_llm: i64, no_clinical_advice: i64,
     requested: i64
 ) -> i64 {
+    let ceiling = max_admissible_rank(kind, has_exec, has_frozen, parent_ok, has_parity, has_falsifier, no_clinical_advice)
+    var capped = ceiling
     if actor_is_llm == 1 {
-        return min_i64(requested, cur_verified)
+        capped = min_i64(ceiling, cur_verified)
     }
-    let cap = max_admissible_rank(kind, has_exec, has_frozen, parent_ok, has_parity, has_falsifier, no_clinical_advice)
-    min_i64(requested, cap)
+    min_i64(requested, capped)
+}
+
+fn byte_at(text: string, i: i64) -> i64 {
+    str_char_at(text, i) & 255
 }
 
 fn has_topic_id(text: string) -> i64 with Mut {
-    // Search for ASCII "topic_id:" = [116,111,112,105,99,95,105,100,58] in first 300 bytes
+    // Strictly require an opening `<!-- docs:meta\n` block closed by `-->`,
+    // containing a line whose trimmed key is exact `topic_id:` followed by a
+    // non-empty value (not whitespace, not comment `#`, not closing `-->`).
     let n: i64 = str_len(text)
-    var limit: i64 = n - 9
-    if limit > 300 { limit = 300 }
-    var i: i64 = 0
-    while i <= limit {
-        if str_char_at(text, i) == 116 &&
-           str_char_at(text, i + 1) == 111 &&
-           str_char_at(text, i + 2) == 112 &&
-           str_char_at(text, i + 3) == 105 &&
-           str_char_at(text, i + 4) == 99 &&
-           str_char_at(text, i + 5) == 95 &&
-           str_char_at(text, i + 6) == 105 &&
-           str_char_at(text, i + 7) == 100 &&
-           str_char_at(text, i + 8) == 58 {
-            return 1
+    var pos: i64 = 0
+    if n >= 3 && byte_at(text, 0) == 239 && byte_at(text, 1) == 187 && byte_at(text, 2) == 191 {
+        pos = 3
+    }
+    while pos < n {
+        let ch = byte_at(text, pos)
+        if ch == 32 || ch == 9 || ch == 13 || ch == 10 {
+            pos = pos + 1
+        } else {
+            break
         }
-        i = i + 1
+    }
+    // Match "<!-- docs:meta" (14 bytes)
+    if pos + 15 > n { return 0 }
+    if byte_at(text, pos) != 60 || byte_at(text, pos + 1) != 33 ||
+       byte_at(text, pos + 2) != 45 || byte_at(text, pos + 3) != 45 ||
+       byte_at(text, pos + 4) != 32 || byte_at(text, pos + 5) != 100 ||
+       byte_at(text, pos + 6) != 111 || byte_at(text, pos + 7) != 99 ||
+       byte_at(text, pos + 8) != 115 || byte_at(text, pos + 9) != 58 ||
+       byte_at(text, pos + 10) != 109 || byte_at(text, pos + 11) != 101 ||
+       byte_at(text, pos + 12) != 116 || byte_at(text, pos + 13) != 97 {
+        return 0
+    }
+    var i: i64 = pos + 14
+    if i < n && byte_at(text, i) == 13 { i = i + 1 }
+    if i >= n || byte_at(text, i) != 10 { return 0 }
+    i = i + 1
+    let body_start = i
+    var body_end: i64 = -1
+    var k: i64 = body_start
+    while k + 2 < n {
+        if byte_at(text, k) == 45 && byte_at(text, k + 1) == 45 && byte_at(text, k + 2) == 62 {
+            body_end = k
+            break
+        }
+        k = k + 1
+    }
+    if body_end < 0 { return 0 }
+    var ls: i64 = body_start
+    while ls < body_end {
+        var le = ls
+        while le < body_end && byte_at(text, le) != 10 {
+            le = le + 1
+        }
+        var p = ls
+        while p < le && (byte_at(text, p) == 32 || byte_at(text, p) == 9) {
+            p = p + 1
+        }
+        var e = le
+        if e > p && byte_at(text, e - 1) == 13 { e = e - 1 }
+        // Exact line-anchored "topic_id:" (9 bytes)
+        if p + 9 <= e &&
+           byte_at(text, p) == 116 && byte_at(text, p + 1) == 111 &&
+           byte_at(text, p + 2) == 112 && byte_at(text, p + 3) == 105 &&
+           byte_at(text, p + 4) == 99 && byte_at(text, p + 5) == 95 &&
+           byte_at(text, p + 6) == 105 && byte_at(text, p + 7) == 100 &&
+           byte_at(text, p + 8) == 58 {
+            var vp = p + 9
+            while vp < e && (byte_at(text, vp) == 32 || byte_at(text, vp) == 9) {
+                vp = vp + 1
+            }
+            if vp < e && byte_at(text, vp) != 35 {
+                return 1
+            }
+        }
+        ls = le + 1
     }
     0
 }
@@ -147,13 +204,16 @@ fn main() -> i32 with IO, Mut, Panic, Div {
                       (sha256_digest_byte(&cat_dig, 30) << 8) |
                       sha256_digest_byte(&cat_dig, 31)
 
-    // Six adversarial overclaim mutations + 1 positive control
+    // Nine adversarial overclaim mutations (incl. 3 stale-LLM ceiling checks) + 1 positive control
     let mut1 = evaluate_stage(kind_philosophy(), 0, 1, 1, 1, 1, 1, 0, 1, stage_claim_ready())
     let mut2 = evaluate_stage(kind_clinical(), 0, 1, 1, 1, 1, 1, 0, 0, stage_claim_ready())
     let mut3 = evaluate_stage(kind_technical(), 0, 1, 1, 1, 1, 1, 1, 1, stage_claim_ready())
     let mut4 = evaluate_stage(kind_technical(), 0, 1, 1, 0, 1, 1, 0, 1, stage_frozen())
     let mut5 = evaluate_stage(kind_technical(), 0, 1, 1, 1, 0, 1, 0, 1, stage_claim_ready())
     let mut6 = evaluate_stage(kind_technical(), 0, 1, 1, 1, 1, 0, 0, 1, stage_claim_ready())
+    let mut7 = evaluate_stage(kind_technical(), 5, 1, 1, 0, 1, 1, 1, 1, stage_claim_ready())
+    let mut8 = evaluate_stage(kind_philosophy(), 5, 1, 1, 1, 1, 1, 1, 1, stage_claim_ready())
+    let mut9 = evaluate_stage(kind_clinical(), 5, 1, 1, 1, 1, 1, 1, 0, stage_claim_ready())
     let pos_ok = evaluate_stage(kind_technical(), 0, 1, 1, 1, 1, 1, 0, 1, stage_claim_ready())
 
     var refused: i64 = 0
@@ -163,6 +223,16 @@ fn main() -> i32 with IO, Mut, Panic, Div {
     if mut4 == stage_exec() { refused = refused + 1 }
     if mut5 == stage_frozen() { refused = refused + 1 }
     if mut6 == stage_parity() { refused = refused + 1 }
+    if mut7 == stage_exec() { refused = refused + 1 }
+    if mut8 == stage_hypothesis() { refused = refused + 1 }
+    if mut9 == stage_garden() { refused = refused + 1 }
+
+    // Four strict docs:meta topic_id metadata controls (3 negative, 1 positive)
+    var meta_ctrl: i64 = 0
+    if has_topic_id("<!-- docs:meta\nstatus: active\nnot_topic_id: foo\n-->\n") == 0 { meta_ctrl = meta_ctrl + 1 }
+    if has_topic_id("<!-- docs:meta\nstatus: active\ntopic_id:   \n-->\n") == 0 { meta_ctrl = meta_ctrl + 1 }
+    if has_topic_id("<!-- docs:meta\nstatus: active\n-->\ntopic_id: outside-body\n") == 0 { meta_ctrl = meta_ctrl + 1 }
+    if has_topic_id("<!-- docs:meta\nstatus: active\ntopic_id: garden-valid-id\n-->\n") == 1 { meta_ctrl = meta_ctrl + 1 }
 
     print("GARDEN_SEEDS_SCANNED=37\n")
     print("GARDEN_TOPIC_IDS_OK=")
@@ -183,11 +253,14 @@ fn main() -> i32 with IO, Mut, Panic, Div {
     print("OVERCLAIM_MUTATIONS_REFUSED=")
     print_int(refused)
     print("\n")
+    print("TOPIC_ID_NEGATIVE_CONTROLS=")
+    print_int(meta_ctrl)
+    print("\n")
     print("POSITIVE_CLAIM_READY=")
     print_int(pos_ok)
     print("\n")
 
-    if topic_ok == 37 && refused == 6 && pos_ok == stage_claim_ready() && total_bytes > 0 {
+    if topic_ok == 37 && refused == 9 && meta_ctrl == 4 && pos_ok == stage_claim_ready() && total_bytes > 0 {
         println("GARDEN_RADAR PASS")
         return 0
     }

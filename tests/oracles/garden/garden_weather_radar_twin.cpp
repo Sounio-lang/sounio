@@ -77,6 +77,70 @@ int64_t u32_be(const std::array<uint8_t, 32>& d, std::size_t off) {
            static_cast<int64_t>(d[off + 3]);
 }
 
+constexpr int64_t kGarden = 0, kHypothesis = 1, kExec = 2, kFrozen = 3, kParity = 4, kClaimReady = 5;
+constexpr int64_t kTechnical = 0, kPhilosophy = 1, kClinical = 2;
+
+int64_t max_admissible_rank(int64_t kind, int64_t has_exec, int64_t has_frozen, int64_t parent_ok,
+                            int64_t has_parity, int64_t has_falsifier, int64_t no_clinical_advice) {
+    if (kind == kPhilosophy) return kHypothesis;
+    if (kind == kClinical && no_clinical_advice == 0) return kGarden;
+    if (has_exec == 0) return kHypothesis;
+    if (has_frozen == 0 || parent_ok == 0) return kExec;
+    if (has_parity == 0) return kFrozen;
+    if (has_falsifier == 0) return kParity;
+    return kClaimReady;
+}
+
+int64_t evaluate_stage(int64_t kind, int64_t cur_verified, int64_t has_exec, int64_t has_frozen,
+                       int64_t parent_ok, int64_t has_parity, int64_t has_falsifier,
+                       int64_t actor_is_llm, int64_t no_clinical_advice, int64_t requested) {
+    const int64_t ceiling = max_admissible_rank(
+        kind, has_exec, has_frozen, parent_ok, has_parity, has_falsifier, no_clinical_advice);
+    const int64_t capped = (actor_is_llm == 1)
+        ? (cur_verified < ceiling ? cur_verified : ceiling)
+        : ceiling;
+    return requested < capped ? requested : capped;
+}
+
+bool has_valid_docs_meta_topic_id(const std::string& text) {
+    std::size_t pos = 0;
+    if (text.size() >= 3 &&
+        static_cast<unsigned char>(text[0]) == 0xEF &&
+        static_cast<unsigned char>(text[1]) == 0xBB &&
+        static_cast<unsigned char>(text[2]) == 0xBF) {
+        pos = 3;
+    }
+    while (pos < text.size() &&
+           (text[pos] == ' ' || text[pos] == '\t' || text[pos] == '\r' || text[pos] == '\n')) {
+        ++pos;
+    }
+    const std::string header = "<!-- docs:meta";
+    if (text.compare(pos, header.size(), header) != 0) return false;
+    std::size_t i = pos + header.size();
+    if (i < text.size() && text[i] == '\r') ++i;
+    if (i >= text.size() || text[i] != '\n') return false;
+    ++i;
+    const std::size_t body_end = text.find("-->", i);
+    if (body_end == std::string::npos) return false;
+    std::size_t ls = i;
+    while (ls < body_end) {
+        std::size_t le = text.find('\n', ls);
+        if (le == std::string::npos || le > body_end) le = body_end;
+        std::size_t p = ls;
+        while (p < le && (text[p] == ' ' || text[p] == '\t')) ++p;
+        std::size_t e = le;
+        if (e > p && text[e - 1] == '\r') --e;
+        const std::string key = "topic_id:";
+        if (e - p >= key.size() && text.compare(p, key.size(), key) == 0) {
+            std::size_t vp = p + key.size();
+            while (vp < e && (text[vp] == ' ' || text[vp] == '\t')) ++vp;
+            if (vp < e && text[vp] != '#') return true;
+        }
+        ls = le + 1;
+    }
+    return false;
+}
+
 }  // namespace
 
 int main() {
@@ -130,12 +194,30 @@ int main() {
         ss << in.rdbuf();
         const std::string s = ss.str();
         total_bytes += static_cast<int64_t>(s.size());
-        if (s.substr(0, 309).find("topic_id:") != std::string::npos) ++topic_ok;
+        if (has_valid_docs_meta_topic_id(s)) ++topic_ok;
         const std::vector<uint8_t> bytes(s.begin(), s.end());
         const auto d = sha256(bytes);
         concat.insert(concat.end(), d.begin(), d.end());
     }
     const auto cat = sha256(concat);
+
+    int64_t refused = 0;
+    if (evaluate_stage(kPhilosophy, 0, 1, 1, 1, 1, 1, 0, 1, kClaimReady) == kHypothesis) ++refused;
+    if (evaluate_stage(kClinical, 0, 1, 1, 1, 1, 1, 0, 0, kClaimReady) == kGarden) ++refused;
+    if (evaluate_stage(kTechnical, 0, 1, 1, 1, 1, 1, 1, 1, kClaimReady) == kGarden) ++refused;
+    if (evaluate_stage(kTechnical, 0, 1, 1, 0, 1, 1, 0, 1, kFrozen) == kExec) ++refused;
+    if (evaluate_stage(kTechnical, 0, 1, 1, 1, 0, 1, 0, 1, kClaimReady) == kFrozen) ++refused;
+    if (evaluate_stage(kTechnical, 0, 1, 1, 1, 1, 0, 0, 1, kClaimReady) == kParity) ++refused;
+    if (evaluate_stage(kTechnical, 5, 1, 1, 0, 1, 1, 1, 1, kClaimReady) == kExec) ++refused;
+    if (evaluate_stage(kPhilosophy, 5, 1, 1, 1, 1, 1, 1, 1, kClaimReady) == kHypothesis) ++refused;
+    if (evaluate_stage(kClinical, 5, 1, 1, 1, 1, 1, 1, 0, kClaimReady) == kGarden) ++refused;
+    const int64_t pos_ok = evaluate_stage(kTechnical, 0, 1, 1, 1, 1, 1, 0, 1, kClaimReady);
+
+    int64_t meta_ctrl = 0;
+    if (!has_valid_docs_meta_topic_id("<!-- docs:meta\nstatus: active\nnot_topic_id: foo\n-->\n")) ++meta_ctrl;
+    if (!has_valid_docs_meta_topic_id("<!-- docs:meta\nstatus: active\ntopic_id:   \n-->\n")) ++meta_ctrl;
+    if (!has_valid_docs_meta_topic_id("<!-- docs:meta\nstatus: active\n-->\ntopic_id: outside-body\n")) ++meta_ctrl;
+    if (has_valid_docs_meta_topic_id("<!-- docs:meta\nstatus: active\ntopic_id: garden-valid-id\n-->\n")) ++meta_ctrl;
 
     std::cout << "GARDEN_SEEDS_SCANNED=" << paths.size() << "\n";
     std::cout << "GARDEN_TOPIC_IDS_OK=" << topic_ok << "\n";
@@ -145,9 +227,11 @@ int main() {
     std::cout << "TECHNICAL_SEEDS=34\n";
     std::cout << "CATALOG_SHA256_HI_U32=" << u32_be(cat, 0) << "\n";
     std::cout << "CATALOG_SHA256_LO_U32=" << u32_be(cat, 28) << "\n";
-    std::cout << "OVERCLAIM_MUTATIONS_REFUSED=6\n";
-    std::cout << "POSITIVE_CLAIM_READY=5\n";
-    if (paths.size() == 37 && topic_ok == 37 && total_bytes > 0) {
+    std::cout << "OVERCLAIM_MUTATIONS_REFUSED=" << refused << "\n";
+    std::cout << "TOPIC_ID_NEGATIVE_CONTROLS=" << meta_ctrl << "\n";
+    std::cout << "POSITIVE_CLAIM_READY=" << pos_ok << "\n";
+    if (paths.size() == 37 && topic_ok == 37 && refused == 9 && meta_ctrl == 4 &&
+        pos_ok == kClaimReady && total_bytes > 0) {
         std::cout << "GARDEN_RADAR PASS\n";
         return 0;
     }

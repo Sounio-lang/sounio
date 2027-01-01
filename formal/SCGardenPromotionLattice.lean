@@ -76,60 +76,104 @@ def maxAdmissibleRank (k : SeedKind) (ev : EvidenceFrame) : Nat :=
 
 def evaluateStage (k : SeedKind) (ev : EvidenceFrame) (requested : GardenStage) :
     GardenStage :=
-  if ev.actorIsLLM then
-    minStage requested ev.currentVerified
-  else
-    minStage requested (stageOfRank (maxAdmissibleRank k ev))
+  let ceiling := stageOfRank (maxAdmissibleRank k ev)
+  let capped := if ev.actorIsLLM then minStage ceiling ev.currentVerified else ceiling
+  minStage requested capped
+
+private theorem minStage_rank_le_left (a b : GardenStage) :
+    (minStage a b).rank ≤ a.rank := by
+  unfold minStage
+  cases a <;> cases b <;> decide
+
+private theorem minStage_rank_le_right (a b : GardenStage) :
+    (minStage a b).rank ≤ b.rank := by
+  unfold minStage
+  cases a <;> cases b <;> decide
+
+private theorem minStage_eq_garden_of_right (a : GardenStage) :
+    minStage a .garden = .garden := by
+  unfold minStage
+  cases a <;> decide
+
+private theorem minStage_eq_claimReady_iff (a b : GardenStage) :
+    minStage a b = .claimReady ↔ a = .claimReady ∧ b = .claimReady := by
+  unfold minStage
+  cases a <;> cases b <;> decide
 
 theorem protected_philosophy_never_leaves_garden_or_hypothesis
-    (ev : EvidenceFrame) (req : GardenStage) (hNoLLM : ev.actorIsLLM = false) :
+    (ev : EvidenceFrame) (req : GardenStage) :
     (evaluateStage .protectedPhilosophy ev req).rank ≤ 1 := by
-  unfold evaluateStage minStage maxAdmissibleRank stageOfRank
-  simp [hNoLLM]
-  cases req <;> decide
+  unfold evaluateStage
+  cases ev.actorIsLLM
+  · exact Nat.le_trans (minStage_rank_le_right _ _)
+      (by simp [maxAdmissibleRank, stageOfRank, GardenStage.rank])
+  · exact Nat.le_trans (minStage_rank_le_right _ _)
+      (Nat.le_trans (minStage_rank_le_left _ _)
+        (by simp [maxAdmissibleRank, stageOfRank, GardenStage.rank]))
 
 theorem clinical_trajectory_requires_no_advice_boundary
     (ev : EvidenceFrame) (req : GardenStage)
-    (hNoLLM : ev.actorIsLLM = false)
     (hNoBound : ev.noClinicalAdviceBoundary = false) :
     evaluateStage .clinicalTrajectory ev req = .garden := by
-  unfold evaluateStage minStage maxAdmissibleRank stageOfRank
-  simp [hNoLLM, hNoBound]
-  cases req <;> decide
+  unfold evaluateStage maxAdmissibleRank stageOfRank
+  simp [hNoBound]
+  cases ev.actorIsLLM
+  · exact minStage_eq_garden_of_right req
+  · have hcap : minStage .garden ev.currentVerified = .garden := by
+      unfold minStage; cases ev.currentVerified <;> decide
+    simpa [hcap] using minStage_eq_garden_of_right req
 
 theorem llm_review_only_cannot_promote
     (k : SeedKind) (ev : EvidenceFrame) (req : GardenStage)
     (hLLM : ev.actorIsLLM = true) :
     (evaluateStage k ev req).rank ≤ ev.currentVerified.rank := by
-  unfold evaluateStage minStage
+  unfold evaluateStage
   simp [hLLM]
-  cases req <;> cases ev.currentVerified <;> decide
+  exact Nat.le_trans (minStage_rank_le_right _ _) (minStage_rank_le_right _ _)
+
+theorem llm_review_respects_admissible_ceiling
+    (k : SeedKind) (ev : EvidenceFrame) (req : GardenStage)
+    (hLLM : ev.actorIsLLM = true) :
+    (evaluateStage k ev req).rank ≤ (stageOfRank (maxAdmissibleRank k ev)).rank := by
+  unfold evaluateStage
+  simp [hLLM]
+  exact Nat.le_trans (minStage_rank_le_right _ _) (minStage_rank_le_left _ _)
 
 theorem parent_hash_drift_demotes_below_frozen
     (k : SeedKind) (ev : EvidenceFrame) (req : GardenStage)
-    (hNoLLM : ev.actorIsLLM = false)
     (hDrift : ev.parentHashMatches = false) :
     (evaluateStage k ev req).rank ≤ GardenStage.sounioExecutable.rank := by
-  unfold evaluateStage minStage maxAdmissibleRank stageOfRank
-  simp [hNoLLM, hDrift]
-  cases k <;> cases ev.noClinicalAdviceBoundary <;> cases ev.hasSounioExec <;>
-    cases req <;> decide
+  have hceil : (stageOfRank (maxAdmissibleRank k ev)).rank ≤ GardenStage.sounioExecutable.rank := by
+    unfold maxAdmissibleRank stageOfRank
+    simp [hDrift]
+    cases k <;> cases ev.noClinicalAdviceBoundary <;> cases ev.hasSounioExec <;> decide
+  unfold evaluateStage
+  cases ev.actorIsLLM
+  · exact Nat.le_trans (minStage_rank_le_right _ _) hceil
+  · exact Nat.le_trans (minStage_rank_le_right _ _)
+      (Nat.le_trans (minStage_rank_le_left _ _) hceil)
 
 theorem claim_ready_iff_full_chain (k : SeedKind) (ev : EvidenceFrame) :
     evaluateStage k ev .claimReady = .claimReady ↔
-      (if ev.actorIsLLM then
-        ev.currentVerified = .claimReady
-      else
-        k ≠ .protectedPhilosophy ∧
-        ev.hasSounioExec = true ∧
-        ev.hasFrozenHash = true ∧
-        ev.parentHashMatches = true ∧
-        ev.hasMaterialOrCppParity = true ∧
-        ev.hasFalsifier = true ∧
-        (k = .clinicalTrajectory → ev.noClinicalAdviceBoundary = true)) := by
+      (k ≠ .protectedPhilosophy ∧
+       ev.hasSounioExec = true ∧
+       ev.hasFrozenHash = true ∧
+       ev.parentHashMatches = true ∧
+       ev.hasMaterialOrCppParity = true ∧
+       ev.hasFalsifier = true ∧
+       (k = .clinicalTrajectory → ev.noClinicalAdviceBoundary = true) ∧
+       (ev.actorIsLLM = true → ev.currentVerified = .claimReady)) := by
   cases ev with
   | mk cV hE hF hP hM hX hLLM hN =>
-    cases hLLM <;> cases k <;> cases cV <;> cases hE <;> cases hF <;>
-      cases hP <;> cases hM <;> cases hX <;> cases hN <;> decide
+    unfold evaluateStage
+    rw [minStage_eq_claimReady_iff]
+    cases hLLM
+    · simp only [Bool.false_eq_true, ↓reduceIte, false_implies, and_true, true_and]
+      cases k <;> cases hE <;> cases hF <;> cases hP <;> cases hM <;> cases hX <;> cases hN <;>
+        simp [maxAdmissibleRank, stageOfRank]
+    · simp only [↓reduceIte, forall_const, true_and]
+      rw [minStage_eq_claimReady_iff]
+      cases k <;> cases cV <;> cases hE <;> cases hF <;> cases hP <;> cases hM <;> cases hX <;> cases hN <;>
+        simp [maxAdmissibleRank, stageOfRank]
 
 end SCGardenPromotionLattice

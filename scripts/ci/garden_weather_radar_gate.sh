@@ -40,4 +40,9 @@ g++ -std=c++23 -O2 -Wall -Wextra -Werror "$CPP_FILE" -o "$TMP_DIR/twin" \
 diff -u "$TMP_DIR/sio.out" "$TMP_DIR/cpp.out" \
   || fail "Sounio and C++23 oracle outputs differ"
 
-echo "[garden-radar] PASS: 37/37 Garden seeds hashed, Sounio==C++23 FIPS 180-4 catalog digest, 6/6 overclaim refusals OK"
+grep -Fq 'OVERCLAIM_MUTATIONS_REFUSED=9' "$TMP_DIR/sio.out" \
+  || { cat "$TMP_DIR/sio.out" >&2; fail "expected 9/9 overclaim mutations refused"; }
+grep -Fq 'TOPIC_ID_NEGATIVE_CONTROLS=4' "$TMP_DIR/sio.out" \
+  || { cat "$TMP_DIR/sio.out" >&2; fail "expected 4/4 strict docs:meta topic_id controls"; }
+
+echo "[garden-radar] PASS: 37/37 Garden seeds hashed, Sounio==C++23 FIPS 180-4 catalog digest, 9/9 overclaim refusals & 4/4 topic_id controls OK"

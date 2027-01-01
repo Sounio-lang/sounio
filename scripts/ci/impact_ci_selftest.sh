@@ -58,6 +58,15 @@ expect "$(classify_pr tests/compiler/finite_evidence.txt)" compiler true
 expect "$(classify_pr tests/compiler/evidence_families.txt)" compiler true
 expect "$(classify_pr scripts/ci/history_polynomial_gate.sh)" compiler true
 expect "$(classify_pr formal/HistoryPolynomial.lean)" compiler true
+
+for w3_path in demos/year2_wave3_pillars/tri_root_cross_isa_auditor.sio tools/garden/garden_weather_radar.sio tools/nma_associator/nma_associator_benchmark.sio scripts/ci/sounio_year2_wave3_four_pillars_gate.sh; do
+  w3_out="$(classify_pr "$w3_path")"
+  expect "$w3_out" tests true
+  expect "$w3_out" full false
+  w3_mg="$(CI_EVENT_NAME=merge_group "$CLASSIFIER" "$w3_path")"
+  expect "$w3_mg" tests true
+  expect "$w3_mg" full false
+done
 expect "$(classify_pr scripts/ci/evidence_records_gate.sh)" compiler true
 expect "$(classify_pr formal/AtomicRecord.lean)" compiler true
 expect "$(classify_pr formal/BuiltinRecord.lean)" compiler true
