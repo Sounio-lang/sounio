@@ -5093,6 +5093,12 @@ fn lowerer_box_empty_big_arrays() -> Box<LowerBigArrays> with Alloc, Mut {
     })
 }
 
+struct D22Read {
+    value: i64,
+    flag: i64,
+    next: Option<Box<D22Read>>,
+}
+
 struct Lowerer {
     module: Box<IrModule>,
     epistemic_contests: Box<LowerEpistemicContestIndex>,
@@ -5138,7 +5144,8 @@ struct Lowerer {
     fo_nchan: i64,
     fo_sigma2: [i64; 64],
     // Insertion point before the outermost conditional and first arm-local reg.
-    d22_operand: Option<Box<Expr>>,
+    d22_active: bool,
+    d22_reads: Option<Box<D22Read>>,
     fo_pair_entry: i64,
     fo_pair_first: i64,
     fo_expr_sens: [i64; 64],
@@ -5704,7 +5711,7 @@ fn lowerer_new() -> Lowerer with Alloc, Mut, Panic, Div {
         pending_variance_reg: -1,
         fo_nchan: 0,
         fo_sigma2: [-1; 64],
-        d22_operand: None,
+        d22_active: false, d22_reads: None,
         fo_pair_entry: -1,
         fo_pair_first: -1,
         fo_expr_sens: [-1; 64],
@@ -6335,7 +6342,7 @@ fn lowerer_new_from_program_summary(summary: &IrProgramSummary, epistemic: &IrEp
         pending_variance_reg: -1,
         fo_nchan: 0,
         fo_sigma2: [-1; 64],
-        d22_operand: None,
+        d22_active: false, d22_reads: None,
         fo_pair_entry: -1,
         fo_pair_first: -1,
         fo_expr_sens: [-1; 64],
@@ -6404,7 +6411,7 @@ fn lowerer_new_from_program_summary_owned(summary: IrProgramSummary, epistemic: 
         pending_variance_reg: -1,
         fo_nchan: 0,
         fo_sigma2: [-1; 64],
-        d22_operand: None,
+        d22_active: false, d22_reads: None,
         fo_pair_entry: -1,
         fo_pair_first: -1,
         fo_expr_sens: [-1; 64],
@@ -6472,7 +6479,7 @@ fn lowerer_from_acc_module(module: Box<IrModule>) -> Lowerer with Alloc, Mut, Pa
         pending_variance_reg: -1,
         fo_nchan: 0,
         fo_sigma2: [-1; 64],
-        d22_operand: None,
+        d22_active: false, d22_reads: None,
         fo_pair_entry: -1,
         fo_pair_first: -1,
         fo_expr_sens: [-1; 64],
@@ -16131,92 +16138,18 @@ fn lower_binding_ptr(opt: Option<Box<CheckedBinding>>) -> *mut CheckedBinding wi
     }
 }
 
-// Does this exact .value base feed the current truncation? Copies of
-// Expr share their boxed children. Follow result positions only, never
-// subjects, guards, earlier statements or calls (including with_method).
-fn d22_uses_base(e: &Expr, base: *mut Expr, scope: Option<Box<StmtList>>, stop: *mut StmtList) -> bool with Mut, Panic, Div, Alloc {
-    let k = (*e).kind
-    if k == ExprKind::ExprIdent {
-        // Follow only contributing local definitions, respecting shadowing.
-        // The statement prefix strictly shrinks on each alias edge.
-        var cur = scope
-        var found = 0 as *mut StmtList
-        while true {
-            match cur {
-                Some(st) => {
-                    let ptr = st as *mut StmtList
-                    if ptr == stop { break }
-                    let kind = (*st).head.kind
-                    if (kind == StmtKind::StmtLet || kind == StmtKind::StmtVar) && ir_name_eq((*st).head.name,(*e).name) {
-                        found = ptr
-                    }
-                    cur = (*st).tail
-                }
-                None => break
-            }
-        }
-        if found as i64 == 0 { return false }
-        match (*found).head.expr {
-            Some(rhs) => return d22_uses_base(&(*rhs),base,scope,found)
-            None => return false
-        }
+fn d22_transfers(ins: &IrInstr, trunc_call: bool) -> bool {
+    let op = (*ins).op
+    op == IrOpcode::IrCopy || op == IrOpcode::IrUnaryOp || op == IrOpcode::IrBinOp ||
+        op == IrOpcode::IrIntToFloat || op == IrOpcode::IrFloatToInt ||
+        (trunc_call && (op == IrOpcode::IrCall || op == IrOpcode::IrCallExtern))
+}
+
+fn d22_first_input(ins: &IrInstr, slot: i64) -> i64 with Mut, Panic, Div {
+    if (*ins).op == IrOpcode::IrCall || (*ins).op == IrOpcode::IrCallExtern {
+        return ir_arena_arg_at(slot,0)
     }
-    if k == ExprKind::ExprFieldAccess && ir_name_eq_lit((*e).name,"value") {
-        match (*e).left {
-            Some(b) => return (b as *mut Expr) == base
-            None => return false
-        }
-    }
-    if k == ExprKind::ExprBinary || k == ExprKind::ExprUnary || k == ExprKind::ExprCast {
-        match (*e).left {
-            Some(x) => { if d22_uses_base(&(*x),base,scope,stop) { return true } }
-            None => {}
-        }
-        match (*e).right {
-            Some(x) => return d22_uses_base(&(*x),base,scope,stop)
-            None => {}
-        }
-    }
-    if k == ExprKind::ExprMatch {
-        var arms = (*e).arms
-        while true {
-            match arms {
-                Some(a) => {
-                    if d22_uses_base(&(*a).head.body,base,None,0 as *mut StmtList) { return true }
-                    arms = (*a).tail
-                }
-                None => break
-            }
-        }
-    }
-    if k == ExprKind::ExprBlock || k == ExprKind::ExprIf {
-        match (*e).else_expr {
-            Some(other) => { if d22_uses_base(&(*other),base,scope,stop) { return true } }
-            None => {}
-        }
-        match (*e).block {
-            Some(block) => {
-                var cur = (*block).stmts
-                while true {
-                    match cur {
-                        Some(st) => match (*st).tail {
-                            Some(next) => cur = Some(next)
-                            None => {
-                                if (*st).head.kind != StmtKind::StmtExpr { return false }
-                                match (*st).head.expr {
-                                    Some(tail) => return d22_uses_base(&(*tail),base,(*block).stmts,st as *mut StmtList)
-                                    None => return false
-                                }
-                            }
-                        }
-                        None => break
-                    }
-                }
-            }
-            None => {}
-        }
-    }
-    false
+    (*ins).src1
 }
 
 fn lower_match_result_node(e: &Expr) -> *mut CheckedBinding with Mut, Panic, Div, Alloc {
@@ -51587,7 +51520,7 @@ impl Lowerer {
 
     // Guard the selected handle at its actual load. Re-evaluating a match
     // here would duplicate effects and read bindings outside their arm.
-    fn d22_guard_handle(self, handle: i64, addressing: i64) -> Lowerer with Mut, Panic, Div, Alloc, IO {
+    fn d22_note_handle(self, handle: i64, addressing: i64, value_reg: i64) -> Lowerer with Mut, Panic, Div, Alloc, IO {
         var lo = self
         let vp = lo.fresh_reg()
         var variance = ir_field_get(vp.1, handle, 1, make_name("variance"))
@@ -51600,9 +51533,119 @@ impl Lowerer {
         let gt = lo.fresh_reg()
         lo = gt.0
         lo = lo.emit(ir_binop_typed(gt.1, vp.1, BinaryOp::OpGt, zp.1, true, true))
+        lo.d22_reads = Some(Box::new(D22Read { value: value_reg, flag: gt.1, next: lo.d22_reads }))
+        lo
+    }
+
+    // Emit one bit of runtime provenance per affected value register.
+    // Copies into mutable locals and branch results write that bit on
+    // the same control-flow edge as the value, including exact overwrites.
+    fn d22_finish(self, start: i64, result: i64, call: bool) -> Lowerer with Mut, Panic, Div, Alloc, IO {
+        match self.d22_reads {
+            None => return self
+            Some(_) => {}
+        }
+        var lo = self
+        if result < 0 || result >= (*lo.current_func).reg_count { return lo.report_error_at(8959) }
+        let region = (*lo.current_func).region
+        let limit = (*lo.current_func).instr_count
+        let regs = (*lo.current_func).reg_count
+        var flags: [i64; 65536]
+        var i: i64 = 0
+        while i < regs { flags[i as usize] = -1 i = i + 1 }
+        var reads = lo.d22_reads
+        while true {
+            match reads {
+                Some(read) => {
+                    let value = (*read).value
+                    if value < 0 || value >= regs { return lo.report_error_at(8959) }
+                    flags[value as usize] = (*read).flag
+                    reads = (*read).next
+                }
+                None => break
+            }
+        }
+        // Reach a fixed point over register dependencies, including
+        // loop backedges. The actual selected path is decided at runtime.
+        var changed = true
+        var added: i64 = 0
+        while changed {
+            changed = false
+            i = start
+            while i < limit {
+                let slot = ir_region_slot_r(region,i)
+                let ins = ir_arena_load(slot)
+                let dst = ins.dst
+                if dst >= 0 && dst < regs && flags[dst as usize] < 0 && d22_transfers(&ins,call && dst == result) {
+                    let lhs = d22_first_input(&ins,slot)
+                    let rhs = if ins.op == IrOpcode::IrBinOp { ins.src2 } else { -1 }
+                    if (lhs >= 0 && lhs < regs && flags[lhs as usize] >= 0) ||
+                        (rhs >= 0 && rhs < regs && flags[rhs as usize] >= 0) {
+                        let shadow = lowerer_fresh_reg_mut(&!lo)
+                        flags[dst as usize] = shadow
+                        changed = true
+                        added = added + 1
+                    }
+                }
+                i = i + 1
+            }
+        }
+        let checked = flags[result as usize]
+        if checked < 0 { return lo }
+        i = start
+        while i < limit {
+            let slot = ir_region_slot_r(region,i)
+                let ins = ir_arena_load(slot)
+            if ins.dst >= 0 && ins.dst < regs && flags[ins.dst as usize] >= 0 &&
+                d22_transfers(&ins,call && ins.dst == result) { added = added + 1 }
+            i = i + 1
+        }
+        if limit + added > IR_MAX_INSTRS {
+            lowerer_mark_hard_error(&!lo)
+            return lo
+        }
+        // Grow before reading slot addresses. Calls retain their arena
+        // argument slices. Branches target labels, never instruction offsets.
+        var out = limit + added
+        if added > 0 {
+            let reserved = ir_region_slot_w(region,out - 1)
+            i = limit
+            while i > start {
+                i = i - 1
+                let slot = ir_region_slot_r(region,i)
+                let ins = ir_arena_load(slot)
+                let dst = ins.dst
+                if dst >= 0 && dst < regs && flags[dst as usize] >= 0 && d22_transfers(&ins,call && dst == result) {
+                    let lhs = d22_first_input(&ins,slot)
+                    let rhs = if ins.op == IrOpcode::IrBinOp { ins.src2 } else { -1 }
+                    let a = if lhs >= 0 && lhs < regs { flags[lhs as usize] } else { -1 }
+                    let b = if rhs >= 0 && rhs < regs { flags[rhs as usize] } else { -1 }
+                    let mark = flags[dst as usize]
+                    var update = ir_load_imm(mark,0)
+                    if a >= 0 && b >= 0 { update = ir_binop(mark,a,BinaryOp::OpBitOr,b) }
+                    else if a >= 0 { update = ir_copy(mark,a) }
+                    else if b >= 0 { update = ir_copy(mark,b) }
+                    out = out - 1
+                    ir_arena_store(ir_region_slot_w(region,out),update)
+                }
+                out = out - 1
+                if out != i { ir_arena_copy_slot(ir_region_slot_w(region,out),slot) }
+            }
+            i = 0
+            while i < regs {
+                let mark = flags[i as usize]
+                if mark >= regs {
+                    out = out - 1
+                    ir_arena_store(ir_region_slot_w(region,out),ir_load_imm(mark,0))
+                }
+                i = i + 1
+            }
+            if out != start { lowerer_mark_hard_error(&!lo) return lo }
+            (*lo.current_func).instr_count = limit + added
+        }
         let lbl_fail = lowerer_fresh_label_mut(&! lo)
         let lbl_ok = lowerer_fresh_label_mut(&! lo)
-        lo = lo.emit(ir_branch_true(gt.1, lbl_fail))
+        lo = lo.emit(ir_branch_true(checked, lbl_fail))
         lo = lo.emit(ir_jump(lbl_ok))
         lo = lo.emit(ir_label(lbl_fail))
         lo = lo.fo_merge_panic(make_name("truncation of a value that carries uncertainty, with no declared method (ADR-032 decision 22)"))
@@ -52448,20 +52491,20 @@ impl Lowerer {
 
     fn lower_call_expr_ref(self, e: &Expr) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
         var lo = self
-        match (*e).left {
-            Some(d22_c) => {
-                if (*d22_c).kind == ExprKind::ExprIdent && (ir_name_eq_lit((*d22_c).name, "floor") || ir_name_eq_lit((*d22_c).name, "ceil") || ir_name_eq_lit((*d22_c).name, "trunc") || ir_name_eq_lit((*d22_c).name, "round")) {
-                    match (*e).args {
-                        Some(d22_ta) => { lo.d22_operand = Some(Box::new((*d22_ta).head)) }
-                        None => {}
-                    }
-                }
-            }
-            None => {}
+        let trunc = match (*e).left {
+            Some(c) => (*c).kind == ExprKind::ExprIdent && (ir_name_eq_lit((*c).name,"floor") ||
+                ir_name_eq_lit((*c).name,"ceil") || ir_name_eq_lit((*c).name,"trunc") || ir_name_eq_lit((*c).name,"round"))
+            None => false
         }
+        if !trunc && !lo.d22_active { return lo.lower_call_body_ref(e) }
+        let start = (*lo.current_func).instr_count
+        lo.d22_active = trunc
+        lo.d22_reads = None
         let pair = lo.lower_call_body_ref(e)
         var after = pair.0
-        after.d22_operand = self.d22_operand
+        if trunc { after = after.d22_finish(start,pair.1,true) }
+        after.d22_active = self.d22_active
+        after.d22_reads = self.d22_reads
         (after,pair.1)
     }
 
@@ -53711,19 +53754,9 @@ impl Lowerer {
         }
         // A borrowed Knowledge is a reference to a handle slot. Read
         // variance through exactly the same base and indirection as value.
-        if ir_name_eq_lit(e.name,"value") {
-            match lo2.d22_operand {
-                Some(root) => match e.left {
-                    Some(operand) => {
-                        if d22_uses_base(&(*root),operand as *mut Expr,None,0 as *mut StmtList) &&
-                            (lo2.field_base_kn_value_float_ref(&e.left) >= 0 || lo2.expr_is_knowledge_operand_ref(&(*operand))) {
-                            lo2 = lo2.d22_guard_handle(base, instr.label_id)
-                        }
-                    }
-                    None => {}
-                }
-                None => {}
-            }
+        if lo2.d22_active && ir_name_eq_lit(e.name,"value") &&
+            (lo2.field_base_kn_value_float_ref(&e.left) >= 0 || lo2.opt_expr_is_knowledge_operand_ref(&e.left)) {
+            lo2 = lo2.d22_note_handle(base, instr.label_id, dst)
         }
         var lo3 = lo2.emit(instr)
         if instr.imm_flags == IR_FLOAT_REG_MARKER_FLAG {
@@ -54000,21 +54033,6 @@ impl Lowerer {
     }
 
     fn lower_cast_expr_ref(self, e: &Expr) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
-        var d22_lo = self
-        let d22_to_int = match e.cast_type {
-            Some(d22_ct) => lower_type_expr_is_integer(&(*d22_ct)),
-            None => false,
-        }
-        if d22_to_int && d22_lo.opt_expr_result_is_float_ref(&e.left) {
-            d22_lo.d22_operand = e.left
-        }
-        let pair = d22_lo.lower_cast_expr_inner_ref(e)
-        var after = pair.0
-        after.d22_operand = self.d22_operand
-        (after,pair.1)
-    }
-
-    fn lower_cast_expr_inner_ref(self, e: &Expr) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
         if lower_opt_type_is_hyper(&e.cast_type) {
             print("error: Hyper<...> values (e.g. Hyper<Octonion, f64>) are not implemented on the native CPU path of this engine\n")
             print("  construction by `as`, arithmetic including multiplication, and component access would compute wrong results (P0.8.2 fail-closed)\n")
@@ -54081,9 +54099,21 @@ impl Lowerer {
                 return lo_m.rgn_call("__ptr_of_ref", obj_reg, 0, 0, 1)
             }
         }
-        let sub = self.lower_opt_expr_ref(&e.left)
+        let trunc = lower_cast_type_is_integer(&e.cast_type) && self.opt_expr_result_is_float_ref(&e.left)
+        var before = self
+        let start = (*self.current_func).instr_count
+        if trunc {
+            before.d22_active = true
+            before.d22_reads = None
+        }
+        let sub = before.lower_opt_expr_ref(&e.left)
         var lo1 = sub.0
         let src_reg = sub.1
+        if trunc {
+            lo1 = lo1.d22_finish(start,src_reg,false)
+            lo1.d22_active = self.d22_active
+            lo1.d22_reads = self.d22_reads
+        }
         let wide_bits = lower_opt_type_wide_bits(&e.cast_type)
         let source_is_float = lo1.opt_expr_result_is_float_ref(&e.left)
         // Region cast hook (LOWER_RGN_CAST_BARRIER_ID): unless the source is

@@ -1328,4 +1328,34 @@ sed -i 's/let v2 = t/let v2 = 3.5/' "$file"
 check 7
 sed -i 's/let v2 = 3.5/let v2 = t/;s/uncertainty:1.0/uncertainty:0.0/' "$file"
 check 7
+# A reaching write carries its own runtime source bit. Test both paths
+# through the branch and ensure that unrelated reads never force a stop.
+cat >"$tmp/flow" <<'SIO'
+fn pick(k:Knowledge<f64>, b:bool) -> i64 with Epistemic, Mut, Panic {
+    (match b { true => { var t = 0.0 t = k.value t }, false => 3.5 }) as i64
+}
+fn main() -> i64 with IO, Epistemic, Mut, Panic {
+    let k:Knowledge<f64> = measure(3.5, uncertainty:1.0)
+    print_int(pick(k,true)) print("\n") 0
+}
+SIO
+for operand in 'match b { true => { var t = 0.0 t = k.value t }, false => 3.5 }' \
+               '{ let t = k.value match b { true => t, false => t } }' \
+               '{ let t = k.value { t } }' \
+               '{ var t = 3.5 if b { t = k.value } t }'; do
+    sed "s/    (match b .* as i64/    ($operand) as i64/" "$tmp/flow" >"$file"
+    expect_runtime_refusal "$tmp/uncertain"
+    if [[ $operand == *'if b'* ]];then
+        sed -i 's/pick(k,true)/pick(k,false)/' "$file"
+        check 3
+        sed -i 's/pick(k,false)/pick(k,true)/' "$file"
+    fi
+    sed -i 's/uncertainty:1.0/uncertainty:0.0/' "$file"
+    check 3
+done
+for operand in '{ var t = k.value t = 3.5 t }' '{ let t = k.value { let t = 3.5 t } }' \
+               '{ let t = k.value match 3.5 { t => t } }'; do
+    sed "s/    (match b .* as i64/    ($operand) as i64/" "$tmp/flow" >"$file"
+    check 3
+done
 echo "LINEAR_PATTERN_OK accepted=$yes rejected=$no module_visibility=passed"
