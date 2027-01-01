@@ -165,6 +165,22 @@ def suite_check(path, mad, seconds, target):
     print(f"{stem}: refused {expected}, trace and executable partner passed")
 
 
+def check_derived_scalars(mad, seconds):
+    # The #4159 witness projected two clocks and discarded their obligations.
+    # Keep its exact bytes as a refusal alongside the executable matrix row.
+    fixtures = ROOT / "scripts/ci/fixtures/adr034"
+    original = fixtures / "original.sio"
+    require(hashlib.sha256(original.read_bytes()).hexdigest() ==
+            "d1ea4e66229acc2214d29f6f470a37f01b6d056057c1fd5147745ecd4bb6abc3",
+            "changed ADR-034 witness")
+    observe(mad, True, original, ("error[E383]",), seconds)
+    for clock in ("now", "seal"):
+        observe(mad, True, fixtures / f"equal_{clock}.sio", "DERIVED SCALARS PASS\n", seconds)
+        conflict = ROOT / f"tests/compile-fail/adr034_e384_derived_{clock}.sio"
+        observe(mad, True, conflict, ("error[E384]",), seconds)
+    print("[engine-parity] ADR-034 original E383, two equal and two conflicting clocks verified")
+
+
 def main():
     os.chdir(ROOT)
     if sys.argv[1:] == ["--suite-controls"]:
@@ -177,6 +193,7 @@ def main():
     lean, mad, seconds, matrix = sys.argv[1:]
     require(not os.environ.get("SOUNIO_NS_DISABLE"), "default noise checker required")
     count = check_inventory(read_rows(Path(matrix)))
+    check_derived_scalars(mad, int(seconds))
     for stem, original in CONTROL.items():
         if stem.startswith("ns_"):
             trace_partner(stem, mad, int(seconds))
