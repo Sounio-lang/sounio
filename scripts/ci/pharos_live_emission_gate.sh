@@ -26,7 +26,15 @@
 #      110 is the composition of its events;
 #   8. the flag is forwarded by bin/souc compile, and refused outside the
 #      `build` verb with a message that names `build`;
-#   9. the temporary variable SOUNIO_LOSS_LEDGER_DEBUG is gone.
+#   9. the temporary variable SOUNIO_LOSS_LEDGER_DEBUG is gone;
+#  10. the literal section (Task 7): every float literal is counted once,
+#      although the compiler parses a file more than once; an inexact literal
+#      (`0.1`) and an undetermined one (more digits than the classifier holds,
+#      a hex-float) are listed with file, line and column; a program whose only
+#      float literals are `0.5` and `2.0` lists none; a literal of an imported
+#      module is listed with that module's file; two runs give the same
+#      section, and so does a recording build that hits the typecheck-clean
+#      cache (step 6); tools/pharos/pharos_ledger.sio accepts the ledgers.
 #
 # Usage: bash scripts/ci/pharos_live_emission_gate.sh [--madaros PATH]
 # PATH is a raw Madaros binary (bin/madaros refuses -O, bin/madaros:682).
@@ -105,6 +113,8 @@ usage_error() {
 field() { awk -F'\t' -v k="$1" '$1==k {print $2; exit}' "$2"; }
 stages() { awk -F'\t' '$1=="stage"' "$1"; }
 events() { awk -F'\t' '$1=="event"' "$1"; }
+# The literal section: the `literal` lines and the `literals` line, in order.
+literal_section() { awk -F'\t' '$1=="literal" || $1=="literals"' "$1"; }
 sha_of() { sha256sum "$1" | cut -d' ' -f1; }
 
 # bound LEDGER ELF TAG -> header lines and the ELF binding.
@@ -294,7 +304,7 @@ pub fn narrow(x: f64) -> f64 {
     y as f64
 }
 
-pub fn scale(x: f64) -> f64 { x * 2.0 + 0.0 }
+pub fn scale(x: f64) -> f64 { x * 2.0 + 0.1 }
 EOF
 cat > "${TMP}/two/twomod.sio" <<'EOF'
 use twomod_helper::{narrow, scale}
@@ -324,9 +334,10 @@ ok_build two.warm2 "${TWO}" "${TMP}/two.warm2.elf" -O
 grep -qE 'module_ir_cache: hit|module_ir_cache hits=[1-9]|native_code_cache.*hits=[1-9]|hit mode=' "${TMP}/two.warm2.log" \
   || echo "note: the second ordinary build reports no cache hit in its log" >&2
 cache_before="$(cd "${TMP}/cache" && find . -type f -exec sha256sum {} + | LC_ALL=C sort)"
+export SOUNIO_MODULE_IR_CACHE_TRACE=1
 ok_build two.rec "${TWO}" "${TMP}/two.rec.elf" -O --emit-loss-ledger "${TMP}/two.rec.ledger"
 cache_after="$(cd "${TMP}/cache" && find . -type f -exec sha256sum {} + | LC_ALL=C sort)"
-unset SOUNIO_MODULE_IR_CACHE_DIR SOUNIO_NATIVE_CODE_CACHE_DIR
+unset SOUNIO_MODULE_IR_CACHE_DIR SOUNIO_NATIVE_CODE_CACHE_DIR SOUNIO_MODULE_IR_CACHE_TRACE
 bound "${TMP}/two.rec.ledger" "${TMP}/two.rec.elf" two.rec
 [[ -n "$(events "${TMP}/two.rec.ledger")" ]] || gate_fail "two.rec: a warm cache emptied the ledger"
 cmp -s "${TMP}/two.rec.ledger" "${TMP}/two.ref.ledger" \
@@ -336,6 +347,11 @@ cmp -s "${TMP}/two.rec.elf" "${TMP}/two.ref.elf" || gate_fail "two.rec: with war
 if grep -qE 'module_ir_cache: hit|hit mode=' "${TMP}/two.rec.log"; then
   gate_fail "two.rec: a recording build reports a cache hit"
 fi
+# The typecheck-clean cache is not bypassed: it skips a module's type check,
+# not its parsing, so the literals are still noted. The comparison with
+# two.ref.ledger above covers the literal section only if that cache was hit.
+grep -qE 'module_tc_cache: hits=[1-9]' "${TMP}/two.rec.log" \
+  || gate_fail "two.rec: the recording build did not hit the typecheck-clean cache; the literal section under that cache is not tested"
 
 # --- 8. Wrapper and verb-less form -------------------------------------------------
 
@@ -365,5 +381,115 @@ SOUNIO_LOSS_LEDGER_DEBUG="${TMP}/dbg.ledger" timeout 300 "${MADAROS}" build "${C
 ok_build dbg2 "${C01}" "${TMP}/dbg2.elf" -O
 cmp -s "${TMP}/dbg.elf" "${TMP}/dbg2.elf" || gate_fail "dbg: SOUNIO_LOSS_LEDGER_DEBUG changes the ELF"
 
-echo "PHAROS_LIVE_EMISSION_GATE_OK ledgers=10 usage_errors=10 lowering_events=3 cache_bypass=1 small_elf_mode_without_flag=${TINY_PLAIN_MODE} madaros=${MADAROS}"
+# --- 10. The literal section (Task 7) ------------------------------------------------
+
+require_file tools/pharos/pharos_ledger.sio
+./bin/souc compile tools/pharos/pharos_ledger.sio -o "${TMP}/pharos_sio" > "${TMP}/checker.compile.log" 2>&1 \
+  || { tail -8 "${TMP}/checker.compile.log" >&2; gate_fail "souc compile failed on tools/pharos/pharos_ledger.sio"; }
+chmod +x "${TMP}/pharos_sio"
+
+# accepted TAG LEDGER ELF -> the checker must accept the ledger for that ELF.
+accepted() {
+  local tag="$1" vrc=0
+  "${TMP}/pharos_sio" verify-ledger "$2" "$3" > "${TMP}/${tag}.verify.out" 2>&1 || vrc=$?
+  [[ "${vrc}" -eq 0 ]] \
+    || { cat "${TMP}/${tag}.verify.out" >&2; gate_fail "${tag}: pharos_ledger verify-ledger exited ${vrc}"; }
+}
+
+# literals_consistent TAG LEDGER -> `listed` is the number of literal lines and
+# inexact + undetermined (no ledger of this gate reaches the cap of 65536).
+literals_consistent() {
+  local tag="$1" L="$2" nl ni nu nlisted
+  nl="$(awk -F'\t' '$1=="literal"' "${L}" | wc -l)"
+  ni="$(awk -F'\t' '$1=="literals" {sub("inexact=","",$3); print $3}' "${L}")"
+  nu="$(awk -F'\t' '$1=="literals" {sub("undetermined=","",$4); print $4}' "${L}")"
+  nlisted="$(awk -F'\t' '$1=="literals" {sub("listed=","",$5); print $5}' "${L}")"
+  [[ "${nlisted}" == "${nl}" && "$(( ni + nu ))" == "${nl}" ]] \
+    || { literal_section "${L}" >&2; gate_fail "${tag}: ${nl} literal line(s), inexact=${ni} undetermined=${nu} listed=${nlisted}"; }
+  [[ "$(awk -F'\t' '$1=="literal" && $2=="inexact"' "${L}" | wc -l)" == "${ni}" ]] \
+    || gate_fail "${tag}: the number of inexact lines is not inexact=${ni}"
+}
+
+# c02: the position of `0.1` is read from the source, not written here.
+C02=tests/pharos_live/corpus/c02_literal_fold.sio
+require_file "${C02}"
+ok_build c02.plain "${C02}" "${TMP}/c02.plain.elf"
+ok_build c02.rec "${C02}" "${TMP}/c02.elf" --emit-loss-ledger "${TMP}/c02.ledger"
+L="${TMP}/c02.ledger"
+bound "${L}" "${TMP}/c02.elf" c02
+cmp -s "${TMP}/c02.elf" "${TMP}/c02.plain.elf" || gate_fail "c02: the ELF differs when --emit-loss-ledger is given"
+c02_line="$(grep -n -m1 -F '0.1' "${C02}" | cut -d: -f1)"
+c02_col="$(awk -v n="${c02_line}" 'NR==n {print index($0, "0.1")}' "${C02}")"
+[[ "${c02_line}" -ge 1 && "${c02_col}" -ge 1 ]] || gate_fail "c02: the corpus program has no 0.1"
+grep -qxF "$(printf 'literal\tinexact\t%s\t%s\t%s' "${C02}" "${c02_line}" "${c02_col}")" "${L}" \
+  || { literal_section "${L}" >&2; gate_fail "c02: no 'literal inexact ${C02} ${c02_line} ${c02_col}' (the position of the first 0.1)"; }
+literals_consistent c02 "${L}"
+# Counted once: the compiler parses this file three times (measured
+# 2027-01-01), and the three counts must add up to the literals in the source.
+c02_src_n="$(grep -v '^[[:space:]]*//' "${C02}" | grep -oE '[0-9]+\.[0-9]+([eE][-+]?[0-9]+)?' | wc -l)"
+c02_led_n="$(awk -F'\t' '$1=="literals" {sub("exact=","",$2); sub("inexact=","",$3); sub("undetermined=","",$4); print $2+$3+$4}' "${L}")"
+[[ "${c02_src_n}" -ge 2 && "${c02_led_n}" == "${c02_src_n}" ]] \
+  || gate_fail "c02: the ledger counts ${c02_led_n} float literal(s), the source has ${c02_src_n}"
+[[ -z "$(awk -F'\t' -v f="${C02}" '$1=="literal" && $3!=f' "${L}")" ]] || gate_fail "c02: a literal line names another file"
+[[ "$(awk -F'\t' '$1=="literal" {print $4 "\t" $5}' "${L}")" == "$(awk -F'\t' '$1=="literal" {print $4 "\t" $5}' "${L}" | sort -n -k1,1 -k2,2)" ]] \
+  || gate_fail "c02: the literal lines are not ordered by line, then column"
+[[ "$(tail -n1 "${L}")" == $'verdict\tloss-free\t53\tbasis=census\tbudget=none\tADMITTED' ]] \
+  || gate_fail "c02: inexact literals changed the verdict: '$(tail -n1 "${L}")'"
+ok_build c02.again "${C02}" "${TMP}/c02.again.elf" --emit-loss-ledger "${TMP}/c02.again.ledger"
+cmp -s "${L}" "${TMP}/c02.again.ledger" || gate_fail "c02: two runs gave different ledgers"
+accepted c02 "${L}" "${TMP}/c02.elf"
+# A loss-free budget admits inexact literals: they are reported, not graded.
+ok_build c02.budget "${C02}" "${TMP}/c02.budget.elf" --max-loss=loss-free --emit-loss-ledger "${TMP}/c02.budget.ledger"
+[[ "$(literal_section "${TMP}/c02.budget.ledger")" == "$(literal_section "${L}")" ]] \
+  || gate_fail "c02: the literal section changes under --max-loss=loss-free"
+
+# Only exact literals: counted, none listed.
+cat > "${TMP}/exact.sio" <<'EOF'
+fn main() -> i64 with IO, Mut, Panic, Div {
+    let x: f64 = 0.5 * 2.0
+    print_int(f64_to_bits(x) as i64)
+    print("\n")
+    0
+}
+EOF
+ok_build exact.rec "${TMP}/exact.sio" "${TMP}/exact.elf" --emit-loss-ledger "${TMP}/exact.ledger"
+bound "${TMP}/exact.ledger" "${TMP}/exact.elf" exact
+[[ "$(literal_section "${TMP}/exact.ledger")" == $'literals\texact=2\tinexact=0\tundetermined=0\tlisted=0' ]] \
+  || { literal_section "${TMP}/exact.ledger" >&2; gate_fail "exact: 0.5 and 2.0 must give exact=2, inexact=0, undetermined=0 and no literal line"; }
+accepted exact "${TMP}/exact.ledger" "${TMP}/exact.elf"
+
+# The three classes. Line 3 has more digits than an i64 significand holds,
+# line 4 is a hex-float: the decimal classifier decides neither.
+cat > "${TMP}/cls.sio" <<'EOF'
+fn main() -> i64 with IO, Mut, Panic, Div {
+    let a: f64 = 0.1
+    let b: f64 = 123456789012345678901234567890.0
+    let c: f64 = 0x1.8p+1
+    let d: f64 = 1e22 + 1e23
+    print_int(f64_to_bits(a + b + c + d) as i64)
+    print("\n")
+    0
+}
+EOF
+ok_build cls.plain "${TMP}/cls.sio" "${TMP}/cls.plain.elf"
+ok_build cls.rec "${TMP}/cls.sio" "${TMP}/cls.elf" --emit-loss-ledger "${TMP}/cls.ledger"
+bound "${TMP}/cls.ledger" "${TMP}/cls.elf" cls
+cmp -s "${TMP}/cls.elf" "${TMP}/cls.plain.elf" || gate_fail "cls: the ELF differs when --emit-loss-ledger is given"
+want_cls="$(printf 'literal\tinexact\t%s\t2\t18\nliteral\tundetermined\t%s\t3\t18\nliteral\tundetermined\t%s\t4\t18\nliteral\tinexact\t%s\t5\t25\nliterals\texact=1\tinexact=2\tundetermined=2\tlisted=4' \
+  "${TMP}/cls.sio" "${TMP}/cls.sio" "${TMP}/cls.sio" "${TMP}/cls.sio")"
+[[ "$(literal_section "${TMP}/cls.ledger")" == "${want_cls}" ]] \
+  || { literal_section "${TMP}/cls.ledger" >&2; gate_fail "cls: the literal section is not the expected one"; }
+accepted cls "${TMP}/cls.ledger" "${TMP}/cls.elf"
+
+# Two modules (built in step 6): the helper's 0.1 is listed with the helper's
+# file; its 2.0 and the main file's 16777217.0 are exact.
+two_col="$(awk 'NR==6 {print index($0, "0.1")}' "${TMP}/two/twomod_helper.sio")"
+want_two="$(printf 'literal\tinexact\t%s\t6\t%s\nliterals\texact=2\tinexact=1\tundetermined=0\tlisted=1' "${TMP}/two/twomod_helper.sio" "${two_col}")"
+[[ "$(literal_section "${TMP}/two.ref.ledger")" == "${want_two}" ]] \
+  || { literal_section "${TMP}/two.ref.ledger" >&2; gate_fail "two: the literal of the imported module is not listed with that module's file"; }
+[[ "$(literal_section "${TMP}/two.rec.ledger")" == "${want_two}" ]] \
+  || gate_fail "two.rec: with warm caches the literal section differs"
+accepted two "${TMP}/two.ref.ledger" "${TMP}/two.ref.elf"
+
+echo "PHAROS_LIVE_EMISSION_GATE_OK ledgers=10 usage_errors=10 lowering_events=3 cache_bypass=1 literal_sections=4 small_elf_mode_without_flag=${TINY_PLAIN_MODE} madaros=${MADAROS}"
 gate_pass "pharos_live_emission_gate"

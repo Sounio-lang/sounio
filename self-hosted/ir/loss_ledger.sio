@@ -24,6 +24,11 @@
 // writers and a hook in one of them would miss the others.  The hash is
 // stdlib/crypto/sha256.sio, which the seed compiler builds (measured
 // 2027-01-01: digest of a 20 MB file correct in 0.7 s, no growth per block).
+//
+// Float literals are a separate section: the parser reports each one as exact,
+// inexact or undetermined in binary64, and the ledger lists the positions of
+// the last two.  They are reported, not graded: no literal changes a stage, the
+// verdict or the budget decision.
 
 module ir::loss_ledger
 
@@ -69,6 +74,29 @@ pub var LL_BUD_BITS: i64 = 0
 pub var LL_SILENCED: i64 = 0
 pub var LL_OVERFLOW: i64 = 0
 pub var LL_MISUSE: i64 = 0
+
+// Float literals.  Counts are complete; only the first 65536 inexact or
+// undetermined ones have a line.  File names are interned in first-seen order
+// (every file that had a literal of any class), ranked by bytes at render.
+// LL_LIT_SEEN is the set of positions already counted (open addressing, key
+// file * 2^50 + line * 2^25 + col, 0 = empty, at most 3/4 full).
+pub var LL_LIT_SEEN: [i64; 1048576] = [0; 1048576]
+pub var LL_LIT_SEEN_N: i64 = 0
+pub var LL_LIT_EXACT: i64 = 0
+pub var LL_LIT_INEXACT: i64 = 0
+pub var LL_LIT_UNDET: i64 = 0
+pub var LL_LIT_N: i64 = 0
+pub var LL_LIT_CLASS: [i64; 65536] = [0; 65536]
+pub var LL_LIT_FILE: [i64; 65536] = [0; 65536]
+pub var LL_LIT_LINE: [i64; 65536] = [0; 65536]
+pub var LL_LIT_COL: [i64; 65536] = [0; 65536]
+pub var LL_LF_N: i64 = 0
+pub var LL_LF_LAST: i64 = -1
+pub var LL_LF_OFF: [i64; 8192] = [0; 8192]
+pub var LL_LF_LEN: [i64; 8192] = [0; 8192]
+pub var LL_LF_RANK: [i64; 8192] = [0; 8192]
+pub var LL_LF_BYTES: [i8; 2097152] = [0; 2097152]
+pub var LL_LF_USED: i64 = 0
 
 // Render buffer and merge-sort scratch.
 pub var LL_OUT: [i8; 16777216] = [0; 16777216]
@@ -287,6 +315,19 @@ pub fn ll_reset() with Mut, Panic, Div {
     LL_SILENCED = 0
     LL_OVERFLOW = 0
     LL_MISUSE = 0
+    LL_LIT_EXACT = 0
+    LL_LIT_INEXACT = 0
+    LL_LIT_UNDET = 0
+    LL_LIT_N = 0
+    LL_LF_N = 0
+    LL_LF_LAST = -1
+    LL_LF_USED = 0
+    LL_LIT_SEEN_N = 0
+    i = 0
+    while i < 1048576 {
+        LL_LIT_SEEN[i as usize] = 0
+        i = i + 1
+    }
 }
 
 // budget_rank = -1 means no budget.  Recording is active when an emit path or a
@@ -494,7 +535,8 @@ pub fn ll_stage_event(pass_id: i64, fn_index: i64, site: i64, rank: i64, bits: i
 // Forgets every event, keeping the configuration and the overflow flags.  The
 // driver calls it when lowering starts (and again before it lowers a second
 // time after a failed attempt), so that the events are those of the IR that
-// reaches code generation.
+// reaches code generation.  The literals stay: they were noted while parsing,
+// which is over when lowering starts.
 pub fn ll_events_clear() with Mut, Panic, Div {
     if LL_ACTIVE == 0 { return }
     LL_EV_N = 0
@@ -503,6 +545,151 @@ pub fn ll_events_clear() with Mut, Panic, Div {
         LL_HT[i as usize] = -1
         i = i + 1
     }
+}
+
+// ============================================================================
+// Float literals (reported, never graded)
+// ============================================================================
+
+// Whether the decimal value mantissa * 10^exp10 is a binary64 value:
+// 0 exact, 1 inexact, 2 undetermined.  tail_nonzero says the literal had
+// digits the mantissa could not hold; the answer is then always 2, as it is
+// for a negative mantissa and for an exponent beyond +-400 (the parser does
+// not bound the exponent it reads).  Zero is exact whatever the exponent.
+//
+// Otherwise the answer is decided, never guessed.  With the factors of ten
+// moved into the exponent: for e < 0 the value is m / (2^-e * 5^-e), a binary
+// fraction only when 5^-e divides m; for e >= 0 its odd part is odd(m) * 5^e.
+// It is exact when that odd part is below 2^53.  No step overflows: the
+// product is tested against 2^53 before each multiplication by 5.
+//
+// No range test is needed.  An exact answer has |e| <= 27 here (5^28 exceeds
+// i64, and 5^23 exceeds 2^53), so its magnitude lies between 2^-27 and 2^137:
+// normal, never subnormal, never near the largest finite double.  A value that
+// is exact only as a subnormal, or the largest finite double written out in
+// full, needs more digits than the mantissa holds and arrives with the tail
+// set; their short spellings (4.9406564584124654e-324,
+// 1.7976931348623157e308) are not those values and are inexact.
+pub fn ll_literal_class(mantissa: i64, exp10: i64, tail_nonzero: bool) -> i64 with Mut, Panic, Div {
+    if tail_nonzero || mantissa < 0 { return 2 }
+    if mantissa == 0 { return 0 }
+    if exp10 > 400 || exp10 < -400 { return 2 }
+    var m = mantissa
+    var e = exp10
+    while m % 10 == 0 {
+        m = m / 10
+        e = e + 1
+    }
+    while e < 0 {
+        if m % 5 != 0 { return 1 }
+        m = m / 5
+        e = e + 1
+    }
+    while m % 2 == 0 { m = m / 2 }
+    while e > 0 {
+        if m >= 9007199254740992 { return 1 }
+        m = m * 5
+        e = e - 1
+    }
+    if m >= 9007199254740992 { return 1 }
+    0
+}
+
+fn ll_lf_is(f: i64, file: string, n: i64) -> bool with Mut, Panic, Div {
+    if LL_LF_LEN[f as usize] != n { return false }
+    let off = LL_LF_OFF[f as usize]
+    var i: i64 = 0
+    while i < n {
+        var c = (str_char_at(file, i) as i64) & 255
+        if c < 32 || c == 127 { c = 63 }
+        if ((LL_LF_BYTES[(off + i) as usize] as i64) & 255) != c { return false }
+        i = i + 1
+    }
+    true
+}
+
+// Index of the file name in the table, interning it; -1 when the table is
+// full, which is a capacity overflow.  A control byte is stored as `?`, so
+// that a name cannot break a line.
+fn ll_lf_intern(file: string) -> i64 with Mut, Panic, Div {
+    let n = str_len(file)
+    if LL_LF_LAST >= 0 && ll_lf_is(LL_LF_LAST, file, n) { return LL_LF_LAST }
+    var f: i64 = 0
+    while f < LL_LF_N && !ll_lf_is(f, file, n) { f = f + 1 }
+    if f == LL_LF_N {
+        if f >= 8192 || LL_LF_USED + n > 2097152 {
+            LL_OVERFLOW = 1
+            return -1
+        }
+        LL_LF_OFF[f as usize] = LL_LF_USED
+        LL_LF_LEN[f as usize] = n
+        var i: i64 = 0
+        while i < n {
+            var c = (str_char_at(file, i) as i64) & 255
+            if c < 32 || c == 127 { c = 63 }
+            LL_LF_BYTES[(LL_LF_USED + i) as usize] = c as i8
+            i = i + 1
+        }
+        LL_LF_USED = LL_LF_USED + n
+        LL_LF_N = f + 1
+    }
+    LL_LF_LAST = f
+    f
+}
+
+// True when this position was counted before; otherwise remembers it.  A set
+// that is 3/4 full is a capacity overflow.
+fn ll_lit_seen(key: i64) -> bool with Mut, Panic, Div {
+    var p = ll_mix(ll_digest_offset(), key) & 1048575
+    while LL_LIT_SEEN[p as usize] != 0 {
+        if LL_LIT_SEEN[p as usize] == key { return true }
+        p = (p + 1) & 1048575
+    }
+    if LL_LIT_SEEN_N >= 786432 {
+        LL_OVERFLOW = 1
+        return true
+    }
+    LL_LIT_SEEN[p as usize] = key
+    LL_LIT_SEEN_N = LL_LIT_SEEN_N + 1
+    false
+}
+
+// One float literal.  cls: 0 exact, 1 inexact, 2 undetermined.  All three are
+// counted; 1 and 2 get a line, up to 65536 lines (the first noted).
+//
+// A literal is its position: the compiler parses a file more than once in one
+// compilation (measured 2027-01-01: the main file three times, or twice when
+// it has imports), and a position noted again is not counted again.  An empty
+// file name says the caller does not know the file: it is written `<unknown>`
+// and its notes are never merged, because two such files can share a position
+// (so a literal there may be counted once per parse).  The same holds for a
+// line or column outside 1..2^25-1 and 0..2^25-1, which no file the lexer
+// accepts (at most 2^24 bytes) can produce.
+pub fn ll_note_literal(cls: i64, file: string, line: i64, col: i64) with Mut, Panic, Div {
+    if LL_ACTIVE == 0 { return }
+    if cls < 0 || cls > 2 {
+        LL_MISUSE = 1
+        return
+    }
+    let known = str_len(file) > 0
+    var f: i64 = 0
+    if known { f = ll_lf_intern(file) } else { f = ll_lf_intern("<unknown>") }
+    if f < 0 { return }
+    if known && line >= 1 && line < 33554432 && col >= 0 && col < 33554432 {
+        if ll_lit_seen(f * 1125899906842624 + line * 33554432 + col) { return }
+    }
+    if cls == 0 {
+        LL_LIT_EXACT = LL_LIT_EXACT + 1
+        return
+    }
+    if cls == 1 { LL_LIT_INEXACT = LL_LIT_INEXACT + 1 } else { LL_LIT_UNDET = LL_LIT_UNDET + 1 }
+    let k = LL_LIT_N
+    if k >= 65536 { return }
+    LL_LIT_CLASS[k as usize] = cls
+    LL_LIT_FILE[k as usize] = f
+    LL_LIT_LINE[k as usize] = line
+    LL_LIT_COL[k as usize] = col
+    LL_LIT_N = k + 1
 }
 
 // ============================================================================
@@ -689,9 +876,41 @@ fn ll_ev_less(a: i64, b: i64) -> bool {
     LL_EV_BITS[x] < LL_EV_BITS[y]
 }
 
-// Bottom-up merge sort of event indices into LL_SORT_A.
-fn ll_sort_events() with Mut, Panic, Div {
-    let n = LL_EV_N
+// File names by bytes (unsigned), a prefix before the longer name.
+fn ll_lf_less(a: i64, b: i64) -> bool with Mut, Panic, Div {
+    let na = LL_LF_LEN[a as usize]
+    let nb = LL_LF_LEN[b as usize]
+    var i: i64 = 0
+    while i < na && i < nb {
+        let x = (LL_LF_BYTES[(LL_LF_OFF[a as usize] + i) as usize] as i64) & 255
+        let y = (LL_LF_BYTES[(LL_LF_OFF[b as usize] + i) as usize] as i64) & 255
+        if x != y { return x < y }
+        i = i + 1
+    }
+    na < nb
+}
+
+// Total order on literal lines: file rank, line, column, class.
+fn ll_lit_less(a: i64, b: i64) -> bool {
+    let x = a as usize
+    let y = b as usize
+    let fx = LL_LF_RANK[LL_LIT_FILE[x] as usize]
+    let fy = LL_LF_RANK[LL_LIT_FILE[y] as usize]
+    if fx != fy { return fx < fy }
+    if LL_LIT_LINE[x] != LL_LIT_LINE[y] { return LL_LIT_LINE[x] < LL_LIT_LINE[y] }
+    if LL_LIT_COL[x] != LL_LIT_COL[y] { return LL_LIT_COL[x] < LL_LIT_COL[y] }
+    LL_LIT_CLASS[x] < LL_LIT_CLASS[y]
+}
+
+// what: 0 events, 1 literal lines, 2 file names.
+fn ll_less(what: i64, a: i64, b: i64) -> bool with Mut, Panic, Div {
+    if what == 0 { return ll_ev_less(a, b) }
+    if what == 1 { return ll_lit_less(a, b) }
+    ll_lf_less(a, b)
+}
+
+// Bottom-up merge sort of the indices 0..n-1 into LL_SORT_A.
+fn ll_sort(n: i64, what: i64) with Mut, Panic, Div {
     var i: i64 = 0
     while i < n {
         LL_SORT_A[i as usize] = i
@@ -709,7 +928,7 @@ fn ll_sort_events() with Mut, Panic, Div {
             var r = mid
             var o = lo
             while l < mid && r < hi {
-                if ll_ev_less(LL_SORT_A[r as usize], LL_SORT_A[l as usize]) {
+                if ll_less(what, LL_SORT_A[r as usize], LL_SORT_A[l as usize]) {
                     LL_SORT_B[o as usize] = LL_SORT_A[r as usize]
                     r = r + 1
                 } else {
@@ -737,6 +956,10 @@ fn ll_sort_events() with Mut, Panic, Div {
         }
         width = width * 2
     }
+}
+
+fn ll_sort_events() with Mut, Panic, Div {
+    ll_sort(LL_EV_N, 0)
 }
 
 fn ll_put_budget() with Mut, Panic, Div {
@@ -816,8 +1039,47 @@ pub fn ll_refusal_text() -> string with Mut, Panic, Div, Alloc {
     str_from_bytes(LL_OUT, LL_OUT_N)
 }
 
-// Literal support is Task 7; until then the literal counters are zero, no
-// `literal` line is written and `listed` is 0.
+// The `literal` lines and the `literals` line.  Lines are ordered by file name
+// (bytes), then line, then column: an order that does not depend on the order
+// the modules were parsed in.
+fn ll_put_literals() with Mut, Panic, Div {
+    ll_sort(LL_LF_N, 2)
+    var k: i64 = 0
+    while k < LL_LF_N {
+        LL_LF_RANK[LL_SORT_A[k as usize] as usize] = k
+        k = k + 1
+    }
+    ll_sort(LL_LIT_N, 1)
+    k = 0
+    while k < LL_LIT_N {
+        let e = LL_SORT_A[k as usize] as usize
+        if LL_LIT_CLASS[e] == 1 { ll_put_str("literal\tinexact\t") } else { ll_put_str("literal\tundetermined\t") }
+        let f = LL_LIT_FILE[e] as usize
+        var i: i64 = 0
+        while i < LL_LF_LEN[f] && LL_OUT_N < 16777216 {
+            LL_OUT[LL_OUT_N as usize] = LL_LF_BYTES[(LL_LF_OFF[f] + i) as usize]
+            LL_OUT_N = LL_OUT_N + 1
+            i = i + 1
+        }
+        if i < LL_LF_LEN[f] { LL_OUT_BAD = 1 }
+        ll_put_str("\t")
+        ll_put_i64(LL_LIT_LINE[e])
+        ll_put_str("\t")
+        ll_put_i64(LL_LIT_COL[e])
+        ll_put_str("\n")
+        k = k + 1
+    }
+    ll_put_str("literals\texact=")
+    ll_put_i64(LL_LIT_EXACT)
+    ll_put_str("\tinexact=")
+    ll_put_i64(LL_LIT_INEXACT)
+    ll_put_str("\tundetermined=")
+    ll_put_i64(LL_LIT_UNDET)
+    ll_put_str("\tlisted=")
+    ll_put_i64(LL_LIT_N)
+    ll_put_str("\n")
+}
+
 pub fn ll_render(elf_sha256_hex: string, optimize: bool, version: string) -> string with Mut, Panic, Div, Alloc {
     LL_OUT_N = 0
     LL_OUT_BAD = 0
@@ -883,7 +1145,7 @@ pub fn ll_render(elf_sha256_hex: string, optimize: bool, version: string) -> str
         k = k + 1
     }
 
-    ll_put_str("literals\texact=0\tinexact=0\tundetermined=0\tlisted=0\n")
+    ll_put_literals()
 
     // A ledger without a stage record measured nothing: it never reads as
     // loss-free.
