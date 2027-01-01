@@ -1,0 +1,60 @@
+// Pipe stdout to derived_cross.cpp. The three origins carry one ordinary
+// source, a solver error shared by 1 and 2, and a Ville addition on 3.
+use epistemic::correlation::{correlated_from_source, correlated_set_residual, correlated_variance, scale_correlated}
+use epistemic::fusion_identity::{Fused, fusion_observation, fusion_weight, fusion_add_error, ERROR_SOLVER, ERROR_VILLE, ERROR_SELECTION, derive_value, fuse_seq, fuse_joint2, fuse_joint3}
+
+fn sensor(id: i64, seed: i64) -> Fused with Mut, Div, Panic {
+    let amplitude = (((seed % 33) - 16) as f64) / 16.0
+    let private_var = (((seed / 33) % 24 + 8) as f64) / 16.0
+    let addition = (((seed / 792) % 16 + 1) as f64) / 32.0
+    let source = correlated_from_source(1.0,70,1.0,0.9)
+    let cv = correlated_set_residual(scale_correlated(source,amplitude),private_var)
+    let x = fusion_observation(id,cv)
+    fusion_add_error(x,if id == 3 { ERROR_VILLE } else { ERROR_SOLVER },addition,false)
+}
+
+fn emit_result(x: Fused) with Mut, IO, Panic {
+    assert(x.status == 0 && !x.input.is_bound && !x.solver.is_bound)
+    print("ROW ")
+    var id = 1
+    while id <= 3 {
+        print_int(f64_to_bits(fusion_weight(x,id)))
+        print(" ")
+        id = id + 1
+    }
+    print_int(f64_to_bits(correlated_variance(x.cv)))
+    println("")
+}
+
+fn main() with Mut, Div, Panic, IO {
+    var seed = 314159
+    var i = 0
+    while i < 256 {
+        seed = (seed * 48271) % 2147483647
+        let a = sensor(1,seed)
+        seed = (seed * 48271) % 2147483647
+        let b = sensor(2,seed)
+        seed = (seed * 48271) % 2147483647
+        let c = sensor(3,seed)
+        let j = fuse_joint2(a,b)
+        let value = 0.75*j.cv.value - 0.25*c.cv.value
+        let t = derive_value(j,c,0.75,-0.25,value,false,0.0)
+        assert(t.derived_id != 0 && t.count == 3)
+        emit_result(t)
+        emit_result(fuse_seq(t,a))
+        let pair = fuse_joint2(a,t)
+        emit_result(pair)
+        emit_result(fuse_joint2(pair,b))
+        emit_result(fuse_joint3(a,t,b))
+        emit_result(derive_value(t,t,1.0,-1.0,0.0,false,0.0))
+
+        // This fourth source exists only on the joint. Its coefficient
+        // can be recovered from the sum of weights 1 and 2.
+        let wider = fusion_add_error(j,ERROR_SELECTION,0.375,false)
+        let u = derive_value(wider,c,0.75,-0.25,value,false,0.0)
+        emit_result(u)
+        emit_result(fuse_seq(c,u))
+        emit_result(fuse_joint2(fuse_joint2(u,c),c))
+        i = i + 1
+    }
+}
