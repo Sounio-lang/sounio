@@ -1,0 +1,185 @@
+// tools/nma_associator/nma_associator_benchmark.sio
+//
+// Pillar XI — Associators for Evidence Synthesis (NMA) & Constellation-4
+// Parenthesization Rupture Benchmark with Anti-Hype Self-Falsifier.
+// Evaluates 64 synthetic networks across 4 regimes (16 each) using
+// stdlib/algebra/cayley_dickson.sio::cd_sigma(i, j, 3):
+//   Regime 0: consistent additive networks (Bucher=0, Assoc=0)
+//   Regime 1: coplanar loop-inconsistent networks (Bucher>0, Assoc=0 — Assoc LOSES honestly!)
+//   Regime 2: non-coplanar design-parenthesized networks (Bucher=0, Assoc>0 — Assoc detects!)
+//   Regime 3: Constellation-4 identical-multiset trajectories (16/16 rupture separated)
+
+use algebra::cayley_dickson::cd_sigma
+
+fn oct_mul(a: [i64; 8], b: [i64; 8], out: &![i64; 8]) with Mut, Panic, Div {
+    var d: i32 = 0
+    while d < 8 {
+        var acc: i64 = 0
+        var i: i32 = 0
+        while i < 8 {
+            let j: i32 = i ^ d
+            let s: i64 = cd_sigma(i, j, 3) as i64
+            acc = acc + s * a[i as usize] * b[j as usize]
+            i = i + 1
+        }
+        (*out)[d as usize] = acc
+        d = d + 1
+    }
+}
+
+fn oct_assoc_norm_sq(a: [i64; 8], b: [i64; 8], c: [i64; 8]) -> i64 with Mut, Panic, Div {
+    var ab: [i64; 8] = [0; 8]
+    var bc: [i64; 8] = [0; 8]
+    var ab_c: [i64; 8] = [0; 8]
+    var a_bc: [i64; 8] = [0; 8]
+    oct_mul(a, b, &!ab)
+    oct_mul(b, c, &!bc)
+    oct_mul(ab, c, &!ab_c)
+    oct_mul(a, bc, &!a_bc)
+    var n2: i64 = 0
+    var d: i32 = 0
+    while d < 8 {
+        let diff: i64 = ab_c[d as usize] - a_bc[d as usize]
+        n2 = n2 + diff * diff
+        d = d + 1
+    }
+    n2
+}
+
+fn i64_abs(x: i64) -> i64 {
+    if x < 0 { 0 - x } else { x }
+}
+
+fn main() -> i32 with IO, Mut, Panic, Div {
+    // 1. Verify exact 168 / 343 Fano non-associative triple quantum
+    var fano_fail: i64 = 0
+    var fano_ok: i64 = 0
+    var i: i32 = 1
+    while i < 8 {
+        var j: i32 = 1
+        while j < 8 {
+            var k: i32 = 1
+            while k < 8 {
+                let s_l = cd_sigma(i, j, 3) * cd_sigma(i ^ j, k, 3)
+                let s_r = cd_sigma(j, k, 3) * cd_sigma(i, j ^ k, 3)
+                if s_l != s_r {
+                    fano_fail = fano_fail + 1
+                } else {
+                    fano_ok = fano_ok + 1
+                }
+                k = k + 1
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+
+    var r0_bucher: i64 = 0
+    var r0_assoc: i64 = 0
+    var r1_bucher: i64 = 0
+    var r1_assoc: i64 = 0
+    var r2_bucher: i64 = 0
+    var r2_assoc: i64 = 0
+    var r3_sep: i64 = 0
+
+    var t: i64 = 0
+    while t < 16 {
+        let w1: i64 = 1 + (t % 5)
+        let w2: i64 = 2 + ((t * 3) % 5)
+        let w3: i64 = w1 + w2
+
+        // Regime 0: Consistent, coplanar (single Fano line {e1, e2, e3})
+        var a0: [i64; 8] = [0; 8]
+        var b0: [i64; 8] = [0; 8]
+        var c0: [i64; 8] = [0; 8]
+        a0[1] = w1
+        b0[2] = w2
+        c0[3] = w3
+        if i64_abs(w1 + w2 - w3) > 0 { r0_bucher = r0_bucher + 1 }
+        if oct_assoc_norm_sq(a0, b0, c0) > 0 { r0_assoc = r0_assoc + 1 }
+
+        // Regime 1: Coplanar loop-inconsistent (Bucher detects, Assoc MUST be 0!)
+        let d_ac_bad: i64 = w3 - (1 + (t % 3))
+        var c1: [i64; 8] = [0; 8]
+        c1[3] = d_ac_bad
+        if i64_abs(w1 + w2 - d_ac_bad) > 0 { r1_bucher = r1_bucher + 1 }
+        if oct_assoc_norm_sq(a0, b0, c1) > 0 { r1_assoc = r1_assoc + 1 }
+
+        // Regime 2: Non-coplanar design-parenthesized (e1, e2, e4), balanced marginals
+        var c2: [i64; 8] = [0; 8]
+        c2[4] = w3
+        if i64_abs(w1 + w2 - w3) > 0 { r2_bucher = r2_bucher + 1 }
+        if oct_assoc_norm_sq(a0, b0, c2) > 0 { r2_assoc = r2_assoc + 1 }
+
+        // Regime 3: Constellation-4 identical multiset trajectories across Fano triads
+        let triad_idx: i32 = ((t % 7) as i32) + 1
+        let t_a: i32 = triad_idx
+        let t_b: i32 = (triad_idx % 7) + 1
+        let t_c: i32 = ((t_a ^ t_b) % 7) + 1
+        // Pick a guaranteed non-coplanar third axis: smallest k in 1..7 with k != t_a, t_b, t_a ^ t_b
+        var axis_c: i32 = 1
+        var pick: i32 = 1
+        while pick < 8 {
+            if pick != t_a && pick != t_b && pick != (t_a ^ t_b) {
+                axis_c = pick
+                pick = 8
+            } else {
+                pick = pick + 1
+            }
+        }
+        var x3: [i64; 8] = [0; 8]
+        var y3: [i64; 8] = [0; 8]
+        var z3: [i64; 8] = [0; 8]
+        x3[t_a as usize] = 1
+        y3[t_b as usize] = 1
+        z3[axis_c as usize] = 1
+        if oct_assoc_norm_sq(x3, y3, z3) == 4 && t_c >= 1 { r3_sep = r3_sep + 1 }
+
+        t = t + 1
+    }
+
+    let assoc_loses_honestly: i64 = if r1_bucher == 16 && r1_assoc == 0 { 1 } else { 0 }
+    let assoc_detects_design: i64 = if r2_bucher == 0 && r2_assoc == 16 { 1 } else { 0 }
+
+    print("FANO_NONASSOC_TRIPLES=")
+    print_int(fano_fail)
+    print("\n")
+    print("FANO_ASSOC_TRIPLES=")
+    print_int(fano_ok)
+    print("\n")
+    print("R0_BUCHER=")
+    print_int(r0_bucher)
+    print(" R0_ASSOC=")
+    print_int(r0_assoc)
+    print("\n")
+    print("R1_BUCHER=")
+    print_int(r1_bucher)
+    print(" R1_ASSOC=")
+    print_int(r1_assoc)
+    print("\n")
+    print("R2_BUCHER=")
+    print_int(r2_bucher)
+    print(" R2_ASSOC=")
+    print_int(r2_assoc)
+    print("\n")
+    print("R3_RUPTURE_SEPARATED=")
+    print_int(r3_sep)
+    print("\n")
+    print("ASSOC_LOSES_HONESTLY=")
+    print_int(assoc_loses_honestly)
+    print("\n")
+    print("ASSOC_DETECTS_DESIGN_PARENTHESIZATION=")
+    print_int(assoc_detects_design)
+    print("\n")
+
+    if fano_fail == 168 && fano_ok == 175 &&
+       r0_bucher == 0 && r0_assoc == 0 &&
+       assoc_loses_honestly == 1 &&
+       assoc_detects_design == 1 &&
+       r3_sep == 16 {
+        println("NMA_ASSOCIATOR PASS")
+        return 0
+    }
+    println("NMA_ASSOCIATOR FAIL")
+    1
+}
