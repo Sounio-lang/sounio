@@ -104,4 +104,66 @@ theorem tacrolimus_high_inhib_alert_verified :
       comboHiPpm 300000 450000 2000 40000 - comboLoPpm 200000 150000 8000 40000 := by
   decide
 
+-- ============================================================================
+-- PG(2,2) Fano-plane labelling discrepancy (Cayley-Dickson XOR vs FAERS CSV)
+-- ============================================================================
+
+/-- Sort a triple of naturals ascending. -/
+def sortTriple (a b c : Nat) : Nat × Nat × Nat :=
+  let (x, y) := if a ≤ b then (a, b) else (b, a)
+  let (x, z) := if x ≤ c then (x, c) else (c, x)
+  let (y, z) := if y ≤ z then (y, z) else (z, y)
+  (x, y, z)
+
+/-- The 7 Fano lines of the Cayley-Dickson XOR octonion basis (`i ^ j ^ k = 0`),
+    matching `stdlib/algebra/octonion.sio` and `formal/FanoLabellingOrbits.lean`. -/
+def cdXorFanoLines : List (Nat × Nat × Nat) :=
+  [(1,2,3), (1,4,5), (1,6,7), (2,4,6), (2,5,7), (3,4,7), (3,5,6)]
+
+/-- The 7 Fano lines marked `True` in `data/faers_*.csv` (cyclic `PG(2,2)` labelling). -/
+def faersCyclicFanoLines : List (Nat × Nat × Nat) :=
+  [(1,2,4), (1,3,7), (1,5,6), (2,3,5), (2,6,7), (3,4,6), (4,5,7)]
+
+/-- Explicit `S_7` isomorphism mapping `cdXorFanoLines` onto `faersCyclicFanoLines`. -/
+def cdToFaersPerm : List Nat := [1, 2, 4, 3, 7, 5, 6]
+
+/-- Apply a 1-indexed length-7 permutation to a triple and return the sorted image. -/
+def applyPermTriple (σ : List Nat) (line : Nat × Nat × Nat) : Nat × Nat × Nat :=
+  let (a, b, c) := line
+  sortTriple (σ.getD (a - 1) 0) (σ.getD (b - 1) 0) (σ.getD (c - 1) 0)
+
+/-- All 21 unordered pairs `(u, v)` with `1 ≤ u < v ≤ 7`. -/
+def all21Pairs7 : List (Nat × Nat) :=
+  [1,2,3,4,5,6,7].flatMap (fun u =>
+    [1,2,3,4,5,6,7].filterMap (fun v =>
+      if u < v then some (u, v) else none))
+
+/-- All 35 unordered triples `(a, b, c)` with `1 ≤ a < b < c ≤ 7`. -/
+def all35Triples7 : List (Nat × Nat × Nat) :=
+  [1,2,3,4,5,6,7].flatMap (fun a =>
+    [1,2,3,4,5,6,7].flatMap (fun b =>
+      [1,2,3,4,5,6,7].filterMap (fun c =>
+        if a < b && b < c then some (a, b, c) else none)))
+
+/-- Check whether `lines` forms a valid 7-line Steiner triple system `S(2,3,7)` (`PG(2,2)`). -/
+def isSteinerPG22 (lines : List (Nat × Nat × Nat)) : Bool :=
+  lines.length == 7 &&
+  lines.all (fun (a, b, c) => 1 ≤ a && a < b && b < c && c ≤ 7) &&
+  all21Pairs7.all (fun (u, v) =>
+    (lines.filter (fun (a, b, c) =>
+      (a == u || b == u || c == u) && (a == v || b == v || c == v))).length == 1)
+
+/-- Zero-axiom kernel theorem explaining the Wave-2 FAERS `H1` discovery (`mismatch = 42`):
+    both the Cayley-Dickson XOR labelling (`stdlib/algebra/octonion.sio`) and the
+    cyclic labelling (`data/faers_*.csv`) are valid isomorphic `PG(2,2)` Fano planes
+    (connected by `cdToFaersPerm = [1,2,4,3,7,5,6]`), yet they share **0** lines and
+    differ on **14** of the 35 triples per table (`3 * 14 = 42` across 3 FAERS tables). -/
+theorem faers_cyclic_vs_cd_fano_isomorphic_disjoint :
+    isSteinerPG22 cdXorFanoLines = true ∧
+    isSteinerPG22 faersCyclicFanoLines = true ∧
+    (cdXorFanoLines.filter (fun l => faersCyclicFanoLines.contains l)).length = 0 ∧
+    (all35Triples7.filter (fun t => cdXorFanoLines.contains t != faersCyclicFanoLines.contains t)).length = 14 ∧
+    (cdXorFanoLines.all (fun l => faersCyclicFanoLines.contains (applyPermTriple cdToFaersPerm l))) = true := by
+  decide
+
 end Sounio.TacrolimusDDIExact

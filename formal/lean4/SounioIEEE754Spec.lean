@@ -669,7 +669,7 @@ theorem roundUnitRNE_half {scaled : Rat} (hpos : 0 < scaled) :
         rw [hdiff]
         exact hle_half (-(rem : Int)) (by omega) (by dsimp [n, d, rem] at hc1 hc2 ⊢; omega)
 
-private def roundPosNormal64 (neg : Bool) (r : Rat) : BFloat64 :=
+def roundPosNormal64 (neg : Bool) (r : Rat) : BFloat64 :=
   let e := binadeExp r
   if e > 1023 then (if neg then negInf64 else posInf64)
   else if e < -1022 then

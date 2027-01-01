@@ -726,6 +726,7 @@ def load_raw_ast_closure_report(path: Path, source: Path, root: Path) -> tuple[C
     status = ""
     declared_nodes: list[Path] = []
     declared_edges: list[tuple[Path, Path]] = []
+    seen_edge_capacity = False
     for line_number, line in enumerate(lines[1:], start=2):
         fields = line.split("\t")
         kind = fields[0] if fields else ""
@@ -736,6 +737,17 @@ def load_raw_ast_closure_report(path: Path, source: Path, root: Path) -> tuple[C
                 closure.capacity = max(1, min(int(fields[1]), 4096))
             except ValueError:
                 closure.parse_failures.append((source, f"invalid capacity on report line {line_number}"))
+        elif kind == "edge_capacity" and len(fields) == 2:
+            if seen_edge_capacity:
+                closure.parse_failures.append((source, f"duplicate raw AST control record: edge_capacity on report line {line_number}"))
+                continue
+            seen_edge_capacity = True
+            try:
+                edge_cap = int(fields[1])
+                if edge_cap < 1 or edge_cap > 65536:
+                    raise ValueError("out of range")
+            except ValueError:
+                closure.parse_failures.append((source, f"invalid edge_capacity on report line {line_number}"))
         elif kind == "saturated" and len(fields) == 2:
             closure.saturated = fields[1] == "true"
         elif kind == "parse_failed" and len(fields) == 2:

@@ -253,6 +253,10 @@ run_case "cyp3a4_uncal_inhib_exact"   "demos/faers_cyp_ddi_verdict/gates/cyp3a4_
 run_case "chbmit_bipolar_cancel"      "demos/chbmit_epilepsy_verdict/gates/chbmit_bipolar_montage_cancel_gate.sio"                  "typed num"    "ok"
 run_case "chbmit_clock_clash"         "demos/chbmit_epilepsy_verdict/gates/chbmit_cross_montage_clock_clash_gate.sio"              "refused E314" "E314"
 
-require_min_count "$cases" 42 "madaros_emit_scg cases"
+# Year-2 Wave 3: All-30 Fano Orbits S_7/PSL(2,7) FAERS/DrugBank (Studies 1919/2020)
+run_case "fano30_orbit_inv_cal"       "demos/faers_cyp_ddi_verdict/gates/fano30_orbit_invariant_calibrated_gate.sio"               "typed num"    "ok"
+run_case "fano30_single_orbit_pick"   "demos/faers_cyp_ddi_verdict/gates/fano30_single_labelling_cherrypick_gate.sio"              "refused E314" "E314"
+
+require_min_count "$cases" 44 "madaros_emit_scg cases"
 engines_csv="$(IFS=,; echo "${ENGINES[*]}")"
-echo "MADAROS_EMIT_SCG_4WAY_GATE_OK (${cases}/42 cases; engines=${engines_csv}+inproc)"
+echo "MADAROS_EMIT_SCG_4WAY_GATE_OK (${cases}/44 cases; engines=${engines_csv}+inproc)"

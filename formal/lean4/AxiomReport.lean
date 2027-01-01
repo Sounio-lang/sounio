@@ -472,3 +472,9 @@ import SounioTacrolimusDDI
 #print axioms Sounio.FloatInstance.vancomycin_cmin_frechet_enclosure_bfloat64
 #print axioms Sounio.PBoxSemantics.add_dominance_monotone_rat
 #print axioms Sounio.TacrolimusDDI.fBoost_final_div_rel_bound
+#print axioms Sounio.TacrolimusDDI.fBoostR_monotone_in_siro
+#print axioms Sounio.TacrolimusDDI.fBoostR_le_rmax
+#print axioms Sounio.TacrolimusDDI.mulBoostR_preserves_wf
+#print axioms Sounio.TacrolimusDDI.combined_f_mult_widens_pbox_rat
+#print axioms Sounio.TacrolimusDDI.fBoostB64_rne_not_monotone_counterexample
+#print axioms Sounio.TacrolimusDDI.addB64_rne_collapses_width_counterexample

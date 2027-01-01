@@ -627,3 +627,4 @@ run_cmd do
 #print axioms Sounio.TacrolimusDDIExact.tacrolimus_siro6_therapeutic_verified
 #print axioms Sounio.TacrolimusDDIExact.tacrolimus_siro12_therapeutic_verified
 #print axioms Sounio.TacrolimusDDIExact.tacrolimus_high_inhib_alert_verified
+#print axioms Sounio.TacrolimusDDIExact.faers_cyclic_vs_cd_fano_isomorphic_disjoint

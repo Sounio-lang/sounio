@@ -1,0 +1,719 @@
+// demos/faers_cyp_ddi_verdict/faers_fano30_orbits_verdict.sio
+//
+// Pre-registered exhaustive all-30 Fano-plane labelling orbits
+// (S_7 / PSL(2,7): 5040 / 168 = 30) audit on FDA FAERS + DrugBank CYP450.
+//   Pre-registration: demos/faers_cyp_ddi_verdict/PREREGISTRATION_FANO30_2027-01-01.md
+//   Frozen SHA-256:   a9350e20b6225a7a8bee86c240a3baac4adba2c505e9949ea2046fc0b350bdf5
+//
+// Pure native Sounio:
+//   - Enumerates all 7! = 5,040 permutations of {1..7} in lexicographic order
+//   - Verifies |Aut(Fano)| = 168 and exactly 30 distinct Steiner PG(2,2) orbits
+//   - Verifies orbit 0 (Cayley-Dickson XOR) vs unique CSV cyclic orbit o_csv
+//     (0 mismatches across 105 rows, 0 shared lines)
+//   - Runs B=10,000 Fisher-Yates LCG permutation tests across ALL 30 orbits
+//     simultaneously (Westfall-Young max-T FWER control) on:
+//       * faers_drugbank.csv asymmetry (seed=20270103)
+//       * faers_drugbank.csv cases     (seed=20270104)
+//       * faers_expanded.csv asymmetry (seed=20270105)
+//       * faers_expanded.csv cases     (seed=20270106)
+//   - Emits V4 atomic records: study1919_fano30_disc.evd, study2020_fano30_heldout.evd
+
+const B_PERM: i64 = 10000
+const N_ROWS: i64 = 35
+const N_ORBITS: i64 = 30
+
+// Module-global flat BSS arrays
+var C_NAME_BUF: [i64; 1024] = [0; 1024]
+var C_NAME_LEN: [i64; 32] = [0; 32]
+var C_BASIS: [i64; 32] = [0; 32]
+
+// Canonical triple table: (a, b, c) with 1 <= a < b < c <= 7 in lex order 0..34
+var T_A: [i64; 64] = [0; 64]
+var T_B: [i64; 64] = [0; 64]
+var T_C: [i64; 64] = [0; 64]
+var T_IDX: [i64; 512] = [0; 512]  // a*64 + b*8 + c -> 0..34 (or -1)
+
+// Cayley-Dickson XOR base 7 lines
+var CD_A: [i64; 8] = [0; 8]
+var CD_B: [i64; 8] = [0; 8]
+var CD_C: [i64; 8] = [0; 8]
+
+// All 30 inequivalent Fano-plane orbits
+var O_MASK: [i64; 64] = [0; 64]
+var O_MULT: [i64; 64] = [0; 64]
+var O_LINES: [i64; 256] = [0; 256]  // 30 * 7 triple indices
+var O_REP: [i64; 256] = [0; 256]    // 30 * 7 permutation values (1..7)
+
+// Current parsed table aligned to canonical triple index 0..34
+var TBL_FANO: [i64; 64] = [0; 64]
+var TBL_CASES: [i64; 64] = [0; 64]
+var TBL_TEMP: [i64; 64] = [0; 64]
+var TBL_ASYM: [f64; 64] = [0.0; 64]
+var TBL_SEEN: [i64; 64] = [0; 64]
+
+// Working arrays for permutation tests
+var W_TRIPLE: [i64; 64] = [0; 64]
+var W_VAL: [f64; 64] = [0.0; 64]
+var W_PERM: [f64; 64] = [0.0; 64]
+var W_TVAL: [f64; 64] = [0.0; 64]
+var W_TVALID: [i64; 64] = [0; 64]
+var W_OBS_DIFF: [f64; 64] = [0.0; 64]
+
+fn u8_at(s: string, i: i64) -> i64 with Panic {
+    let b = str_char_at(s, i)
+    if b < 0 { b + 256 } else { b }
+}
+
+fn floor_f64_i64(x: f64) -> i64 with Mut, Panic {
+    var n = x as i64
+    if (n as f64) > x { n = n - 1 }
+    n
+}
+
+fn print_fixed6(x: f64) with IO, Mut, Div, Panic {
+    var ax = x
+    if ax < 0.0 { print("-"); ax = 0.0 - ax }
+    let ip = floor_f64_i64(ax)
+    var fp = floor_f64_i64((ax - (ip as f64)) * 1000000.0 + 0.5)
+    var w = ip
+    if fp >= 1000000 { fp = fp - 1000000; w = w + 1 }
+    print_int(w)
+    print(".")
+    var div: i64 = 100000
+    while div > 0 { print_int((fp / div) % 10); div = div / 10 }
+}
+
+fn slice_eq_lit(s: string, st: i64, en: i64, lit: string) -> bool with Mut, Panic {
+    let n = str_len(lit)
+    if en - st != n { return false }
+    var i: i64 = 0
+    while i < n { if u8_at(s, st + i) != u8_at(lit, i) { return false }; i = i + 1 }
+    true
+}
+
+fn parse_i64_slice(s: string, st: i64, en: i64) -> (bool, i64) with Mut, Panic {
+    if st >= en { return (false, 0) }
+    var i = st
+    var neg = false
+    if u8_at(s, i) == 45 { neg = true; i = i + 1 }
+    if i >= en { return (false, 0) }
+    var v: i64 = 0
+    while i < en {
+        let c = u8_at(s, i)
+        if c < 48 || c > 57 { return (false, 0) }
+        v = v * 10 + (c - 48)
+        i = i + 1
+    }
+    if neg { (true, 0 - v) } else { (true, v) }
+}
+
+fn parse_f64_slice(s: string, st: i64, en: i64) -> (bool, f64) with Mut, Div, Panic {
+    if st >= en { return (false, 0.0) }
+    var i = st
+    var neg = false
+    if u8_at(s, i) == 45 { neg = true; i = i + 1 }
+    if i >= en { return (false, 0.0) }
+    var whole = 0.0
+    var frac = 0.0
+    var div = 1.0
+    var in_frac = false
+    var has_dig = false
+    while i < en {
+        let c = u8_at(s, i)
+        if c >= 48 && c <= 57 {
+            has_dig = true
+            let d = (c - 48) as f64
+            if in_frac { div = div * 10.0; frac = frac + d / div }
+            else { whole = whole * 10.0 + d }
+        } else if c == 46 && !in_frac {
+            in_frac = true
+        } else {
+            return (false, 0.0)
+        }
+        i = i + 1
+    }
+    if !has_dig { return (false, 0.0) }
+    let v = whole + frac
+    if neg { (true, 0.0 - v) } else { (true, v) }
+}
+
+fn csv_col_bounds(s: string, pos: i64, lend: i64, col: i64) -> (bool, i64, i64) with Mut, Panic {
+    var c: i64 = 0
+    var st = pos
+    var i = pos
+    while i <= lend {
+        if i == lend || u8_at(s, i) == 44 {
+            if c == col { return (true, st, i) }
+            c = c + 1
+            st = i + 1
+        }
+        i = i + 1
+    }
+    (false, 0, 0)
+}
+
+fn lcg_next(seed: i64) -> i64 {
+    (seed * 1103515245 + 12345) & 2147483647
+}
+
+fn sort3(a: i64, b: i64, c: i64) -> (i64, i64, i64) with Mut {
+    var x = a
+    var y = b
+    var z = c
+    if x > y { let t = x; x = y; y = t }
+    if x > z { let t = x; x = z; z = t }
+    if y > z { let t = y; y = z; z = t }
+    (x, y, z)
+}
+
+fn pow2_i64(k: i64) -> i64 with Mut {
+    var r: i64 = 1
+    var i: i64 = 0
+    while i < k { r = r * 2; i = i + 1 }
+    r
+}
+
+fn popcount_i64(m: i64) -> i64 with Mut {
+    var x = m
+    var c: i64 = 0
+    while x > 0 {
+        c = c + (x & 1)
+        x = x / 2
+    }
+    c
+}
+
+fn init_triples_and_cd() with Mut, Panic {
+    var i: i64 = 0
+    while i < 512 { T_IDX[i as usize] = 0 - 1; i = i + 1 }
+    var idx: i64 = 0
+    var a: i64 = 1
+    while a <= 7 {
+        var b = a + 1
+        while b <= 7 {
+            var c = b + 1
+            while c <= 7 {
+                T_A[idx as usize] = a
+                T_B[idx as usize] = b
+                T_C[idx as usize] = c
+                T_IDX[(a * 64 + b * 8 + c) as usize] = idx
+                idx = idx + 1
+                c = c + 1
+            }
+            b = b + 1
+        }
+        a = a + 1
+    }
+    assert(idx == 35)
+    // Cayley-Dickson XOR Fano lines (i ^ j ^ k == 0)
+    CD_A[0] = 1; CD_B[0] = 2; CD_C[0] = 3
+    CD_A[1] = 1; CD_B[1] = 4; CD_C[1] = 5
+    CD_A[2] = 1; CD_B[2] = 6; CD_C[2] = 7
+    CD_A[3] = 2; CD_B[3] = 4; CD_C[3] = 6
+    CD_A[4] = 2; CD_B[4] = 5; CD_C[4] = 7
+    CD_A[5] = 3; CD_B[5] = 4; CD_C[5] = 7
+    CD_A[6] = 3; CD_B[6] = 5; CD_C[6] = 6
+}
+
+fn is_steiner_pg22(orbit_idx: i64) -> bool with Mut, Panic {
+    var u: i64 = 1
+    while u <= 7 {
+        var v = u + 1
+        while v <= 7 {
+            var cnt: i64 = 0
+            var l: i64 = 0
+            while l < 7 {
+                let ti = O_LINES[(orbit_idx * 7 + l) as usize]
+                let a = T_A[ti as usize]
+                let b = T_B[ti as usize]
+                let c = T_C[ti as usize]
+                let has_u = (a == u) || (b == u) || (c == u)
+                let has_v = (a == v) || (b == v) || (c == v)
+                if has_u && has_v { cnt = cnt + 1 }
+                l = l + 1
+            }
+            if cnt != 1 { return false }
+            v = v + 1
+        }
+        u = u + 1
+    }
+    true
+}
+
+fn next_perm7(p: &![i64; 8]) -> bool with Mut, Panic {
+    var i: i64 = 5
+    while i >= 0 && (*p)[i as usize] >= (*p)[(i + 1) as usize] {
+        i = i - 1
+    }
+    if i < 0 { return false }
+    var j: i64 = 6
+    while (*p)[j as usize] <= (*p)[i as usize] {
+        j = j - 1
+    }
+    let tmp = (*p)[i as usize]
+    (*p)[i as usize] = (*p)[j as usize]
+    (*p)[j as usize] = tmp
+    var l = i + 1
+    var r: i64 = 6
+    while l < r {
+        let t2 = (*p)[l as usize]
+        (*p)[l as usize] = (*p)[r as usize]
+        (*p)[r as usize] = t2
+        l = l + 1
+        r = r - 1
+    }
+    true
+}
+
+fn enumerate_fano_orbits() -> (i64, i64, i64, i64) with Mut, Panic {
+    // Returns (total_perms, aut_count, n_orbits, steiner_ok_count)
+    var p: [i64; 8] = [0; 8]
+    var i: i64 = 0
+    while i < 7 { p[i as usize] = i + 1; i = i + 1 }
+    var total_perms: i64 = 0
+    var n_orb: i64 = 0
+    var lines_tmp: [i64; 8] = [0; 8]
+
+    var cont = true
+    while cont {
+        var mask: i64 = 0
+        var l: i64 = 0
+        while l < 7 {
+            let x = p[(CD_A[l as usize] - 1) as usize]
+            let y = p[(CD_B[l as usize] - 1) as usize]
+            let z = p[(CD_C[l as usize] - 1) as usize]
+            let (sx, sy, sz) = sort3(x, y, z)
+            let ti = T_IDX[(sx * 64 + sy * 8 + sz) as usize]
+            lines_tmp[l as usize] = ti
+            mask = mask | pow2_i64(ti)
+            l = l + 1
+        }
+        var found: i64 = 0 - 1
+        var o: i64 = 0
+        while o < n_orb {
+            if O_MASK[o as usize] == mask { found = o; break }
+            o = o + 1
+        }
+        if found >= 0 {
+            O_MULT[found as usize] = O_MULT[found as usize] + 1
+        } else {
+            if n_orb >= 64 { return (total_perms, 0, n_orb, 0) }
+            O_MASK[n_orb as usize] = mask
+            O_MULT[n_orb as usize] = 1
+            l = 0
+            while l < 7 {
+                O_LINES[(n_orb * 7 + l) as usize] = lines_tmp[l as usize]
+                O_REP[(n_orb * 7 + l) as usize] = p[l as usize]
+                l = l + 1
+            }
+            n_orb = n_orb + 1
+        }
+        total_perms = total_perms + 1
+        cont = next_perm7(&!p)
+    }
+
+    var steiner_ok: i64 = 0
+    var o: i64 = 0
+    while o < n_orb {
+        if popcount_i64(O_MASK[o as usize]) == 7 && is_steiner_pg22(o) {
+            steiner_ok = steiner_ok + 1
+        }
+        o = o + 1
+    }
+    (total_perms, O_MULT[0], n_orb, steiner_ok)
+}
+
+fn lookup_cyp_basis(s: string, st: i64, en: i64, n_cyp: i64) -> i64 with Mut, Panic {
+    let n = en - st
+    var i: i64 = 0
+    while i < n_cyp {
+        if C_NAME_LEN[i as usize] == n {
+            let off = i * 32
+            var eq = true
+            var k: i64 = 0
+            while k < n {
+                if C_NAME_BUF[(off + k) as usize] != u8_at(s, st + k) { eq = false; break }
+                k = k + 1
+            }
+            if eq { return C_BASIS[i as usize] }
+        }
+        i = i + 1
+    }
+    0 - 1
+}
+
+fn load_cyp_mapping(path: string) -> (bool, i64) with IO, Mut, Panic {
+    if file_size(path) <= 0 {
+        print("FAERS_FANO30_REFUSED_BAD_INPUT reason=missing_cyp_map\n")
+        return (false, 0)
+    }
+    let raw = read_file(path)
+    let total = str_len(raw)
+    var pos: i64 = 0
+    var line_no: i64 = 0
+    var n_cyp: i64 = 0
+    while pos < total {
+        var le = pos
+        while le < total && u8_at(raw, le) != 10 { le = le + 1 }
+        var lend = le
+        if lend > pos && u8_at(raw, lend - 1) == 13 { lend = lend - 1 }
+        if line_no == 0 {
+            if !slice_eq_lit(raw, pos, lend, "drug,generic_name,primary_cyp,role,cyp_basis") {
+                print("FAERS_FANO30_REFUSED_BAD_INPUT reason=bad_cyp_header\n")
+                return (false, 0)
+            }
+        } else if lend > pos {
+            let (ok_n, nst, nen) = csv_col_bounds(raw, pos, lend, 2)
+            let (ok_b, bst, ben) = csv_col_bounds(raw, pos, lend, 4)
+            if !ok_n || !ok_b { return (false, 0) }
+            let (ok_bi, bi) = parse_i64_slice(raw, bst, ben)
+            if !ok_bi || bi < 1 || bi > 7 { return (false, 0) }
+            let cur = lookup_cyp_basis(raw, nst, nen, n_cyp)
+            if cur >= 0 {
+                if cur != bi {
+                    print("FAERS_FANO30_REFUSED_BAD_INPUT reason=cyp_basis_conflict\n")
+                    return (false, 0)
+                }
+            } else {
+                if n_cyp >= 32 || nen - nst > 32 { return (false, 0) }
+                let off = n_cyp * 32
+                var k: i64 = 0
+                while k < nen - nst {
+                    C_NAME_BUF[(off + k) as usize] = u8_at(raw, nst + k)
+                    k = k + 1
+                }
+                C_NAME_LEN[n_cyp as usize] = nen - nst
+                C_BASIS[n_cyp as usize] = bi
+                n_cyp = n_cyp + 1
+            }
+        }
+        line_no = line_no + 1
+        pos = le + 1
+    }
+    if n_cyp != 7 {
+        print("FAERS_FANO30_REFUSED_BAD_INPUT reason=expected_7_cyps\n")
+        return (false, 0)
+    }
+    (true, n_cyp)
+}
+
+fn load_faers_by_triple(path: string, want_hdr: string, col_cases: i64, col_temp: i64, col_asym: i64, n_cyp: i64) -> (bool, i64, i64) with IO, Mut, Div, Panic {
+    // Returns (ok, csv_fano_mask, total_cases)
+    if file_size(path) <= 0 {
+        print("FAERS_FANO30_REFUSED_BAD_INPUT reason=missing path=") print(path) print("\n")
+        return (false, 0, 0)
+    }
+    var i: i64 = 0
+    while i < 35 { TBL_SEEN[i as usize] = 0; i = i + 1 }
+    let raw = read_file(path)
+    let total = str_len(raw)
+    var pos: i64 = 0
+    var line_no: i64 = 0
+    var rows: i64 = 0
+    var csv_mask: i64 = 0
+    var total_cases: i64 = 0
+    while pos < total {
+        var le = pos
+        while le < total && u8_at(raw, le) != 10 { le = le + 1 }
+        var lend = le
+        if lend > pos && u8_at(raw, lend - 1) == 13 { lend = lend - 1 }
+        if line_no == 0 {
+            if !slice_eq_lit(raw, pos, lend, want_hdr) {
+                print("FAERS_FANO30_REFUSED_BAD_INPUT reason=bad_header path=") print(path) print("\n")
+                return (false, 0, 0)
+            }
+        } else if lend > pos {
+            let (oa, ast, aen) = csv_col_bounds(raw, pos, lend, 0)
+            let (ob, bst, ben) = csv_col_bounds(raw, pos, lend, 1)
+            let (oc, cst, cen) = csv_col_bounds(raw, pos, lend, 2)
+            let (of, fst, fen) = csv_col_bounds(raw, pos, lend, 3)
+            let (okc, kst, ken) = csv_col_bounds(raw, pos, lend, col_cases)
+            let (okt, tst, ten) = csv_col_bounds(raw, pos, lend, col_temp)
+            let (okm, mst, men) = csv_col_bounds(raw, pos, lend, col_asym)
+            if !oa || !ob || !oc || !of || !okc || !okt || !okm {
+                print("FAERS_FANO30_REFUSED_BAD_INPUT reason=missing_cols path=") print(path) print("\n")
+                return (false, 0, 0)
+            }
+            let ba = lookup_cyp_basis(raw, ast, aen, n_cyp)
+            let bb = lookup_cyp_basis(raw, bst, ben, n_cyp)
+            let bc = lookup_cyp_basis(raw, cst, cen, n_cyp)
+            if ba < 1 || bb < 1 || bc < 1 || ba == bb || ba == bc || bb == bc {
+                print("FAERS_FANO30_REFUSED_BAD_INPUT reason=bad_cyp_triple path=") print(path) print("\n")
+                return (false, 0, 0)
+            }
+            let (sa, sb, sc) = sort3(ba, bb, bc)
+            let ti = T_IDX[(sa * 64 + sb * 8 + sc) as usize]
+            if ti < 0 || ti >= 35 || TBL_SEEN[ti as usize] != 0 {
+                print("FAERS_FANO30_REFUSED_BAD_INPUT reason=dup_or_bad_triple path=") print(path) print("\n")
+                return (false, 0, 0)
+            }
+            let is_f = if slice_eq_lit(raw, fst, fen, "True") { 1 }
+                       else if slice_eq_lit(raw, fst, fen, "False") { 0 }
+                       else { print("FAERS_FANO30_REFUSED_BAD_INPUT reason=bad_fano\n"); return (false, 0, 0) }
+            let (ocv, cases_v) = parse_i64_slice(raw, kst, ken)
+            let (otv, temp_v) = parse_i64_slice(raw, tst, ten)
+            let (omv, asym_v) = parse_f64_slice(raw, mst, men)
+            if !ocv || !otv || !omv {
+                print("FAERS_FANO30_REFUSED_BAD_INPUT reason=bad_num path=") print(path) print("\n")
+                return (false, 0, 0)
+            }
+            TBL_SEEN[ti as usize] = 1
+            TBL_FANO[ti as usize] = is_f
+            TBL_CASES[ti as usize] = cases_v
+            TBL_TEMP[ti as usize] = temp_v
+            TBL_ASYM[ti as usize] = asym_v
+            if is_f == 1 { csv_mask = csv_mask | pow2_i64(ti) }
+            total_cases = total_cases + cases_v
+            rows = rows + 1
+        }
+        line_no = line_no + 1
+        pos = le + 1
+    }
+    if rows != N_ROWS {
+        print("FAERS_FANO30_REFUSED_BAD_INPUT reason=expected_35_rows\n")
+        return (false, 0, 0)
+    }
+    (true, csv_mask, total_cases)
+}
+
+fn find_orbit_by_mask(mask: i64) -> i64 with Mut, Panic {
+    var o: i64 = 0
+    while o < N_ORBITS {
+        if O_MASK[o as usize] == mask { return o }
+        o = o + 1
+    }
+    0 - 1
+}
+
+fn run_fano30_perm_test(label: string, o_csv: i64, use_cases: bool, seed_init: i64) -> (i64, i64, f64, f64, i64, i64, i64) with IO, Mut, Div, Panic {
+    // Populates W_TRIPLE, W_VAL with valid rows of TBL_*
+    var n_v: i64 = 0
+    var total_s: f64 = 0.0
+    var ti: i64 = 0
+    while ti < 35 {
+        W_TVALID[ti as usize] = 0
+        W_TVAL[ti as usize] = 0.0
+        if use_cases {
+            let y = TBL_CASES[ti as usize] as f64
+            W_TRIPLE[n_v as usize] = ti
+            W_VAL[n_v as usize] = y
+            W_TVAL[ti as usize] = y
+            W_TVALID[ti as usize] = 1
+            total_s = total_s + y
+            n_v = n_v + 1
+        } else if TBL_TEMP[ti as usize] > 0 && TBL_ASYM[ti as usize] >= 0.0 {
+            let y = TBL_ASYM[ti as usize]
+            W_TRIPLE[n_v as usize] = ti
+            W_VAL[n_v as usize] = y
+            W_TVAL[ti as usize] = y
+            W_TVALID[ti as usize] = 1
+            total_s = total_s + y
+            n_v = n_v + 1
+        }
+        ti = ti + 1
+    }
+
+    // Observed diff across all 30 orbits
+    var best_o: i64 = 0
+    var best_d: f64 = 0.0 - 1.0e30
+    var o: i64 = 0
+    while o < N_ORBITS {
+        var sf: f64 = 0.0
+        var cf: i64 = 0
+        var l: i64 = 0
+        while l < 7 {
+            let t = O_LINES[(o * 7 + l) as usize]
+            if W_TVALID[t as usize] == 1 {
+                sf = sf + W_TVAL[t as usize]
+                cf = cf + 1
+            }
+            l = l + 1
+        }
+        let cnf = n_v - cf
+        let snf = total_s - sf
+        let mnf = if cnf > 0 { snf / (cnf as f64) } else { 0.0 }
+        let mf = if cf > 0 { sf / (cf as f64) } else { 0.0 }
+        let d = mnf - mf
+        W_OBS_DIFF[o as usize] = d
+        if d > best_d {
+            best_d = d
+            best_o = o
+        }
+        o = o + 1
+    }
+    let obs_cd = W_OBS_DIFF[0]
+    let obs_csv = W_OBS_DIFF[o_csv as usize]
+
+    // Westfall-Young max-T permutation loop across all 30 orbits simultaneously
+    var seed = seed_init
+    var ge_cd: i64 = 0
+    var ge_csv: i64 = 0
+    var ge_max30: i64 = 0
+    var b: i64 = 0
+    while b < B_PERM {
+        var i: i64 = 0
+        while i < n_v { W_PERM[i as usize] = W_VAL[i as usize]; i = i + 1 }
+        var k = n_v - 1
+        while k > 0 {
+            seed = lcg_next(seed)
+            let j = seed % (k + 1)
+            let tmp = W_PERM[k as usize]
+            W_PERM[k as usize] = W_PERM[j as usize]
+            W_PERM[j as usize] = tmp
+            k = k - 1
+        }
+        i = 0
+        while i < n_v {
+            W_TVAL[W_TRIPLE[i as usize] as usize] = W_PERM[i as usize]
+            i = i + 1
+        }
+        var p_max: f64 = 0.0 - 1.0e30
+        var p_cd: f64 = 0.0
+        var p_csv: f64 = 0.0
+        o = 0
+        while o < N_ORBITS {
+            var sf: f64 = 0.0
+            var cf: i64 = 0
+            var l: i64 = 0
+            while l < 7 {
+                let t = O_LINES[(o * 7 + l) as usize]
+                if W_TVALID[t as usize] == 1 {
+                    sf = sf + W_TVAL[t as usize]
+                    cf = cf + 1
+                }
+                l = l + 1
+            }
+            let cnf = n_v - cf
+            let snf = total_s - sf
+            let mnf = if cnf > 0 { snf / (cnf as f64) } else { 0.0 }
+            let mf = if cf > 0 { sf / (cf as f64) } else { 0.0 }
+            let d = mnf - mf
+            if o == 0 { p_cd = d }
+            if o == o_csv { p_csv = d }
+            if d > p_max { p_max = d }
+            o = o + 1
+        }
+        if p_cd >= obs_cd - 1.0e-12 { ge_cd = ge_cd + 1 }
+        if p_csv >= obs_csv - 1.0e-12 { ge_csv = ge_csv + 1 }
+        if p_max >= best_d - 1.0e-12 { ge_max30 = ge_max30 + 1 }
+        b = b + 1
+    }
+
+    let p_cd_val = ((ge_cd + 1) as f64) / ((B_PERM + 1) as f64)
+    let p_csv_val = ((ge_csv + 1) as f64) / ((B_PERM + 1) as f64)
+    let fwer_p = ((ge_max30 + 1) as f64) / ((B_PERM + 1) as f64)
+    print(label)
+    print(" n_valid=") print_int(n_v)
+    print(" diff_cd=") print_fixed6(obs_cd)
+    print(" ge_cd=") print_int(ge_cd)
+    print(" p_cd=") print_fixed6(p_cd_val)
+    print(" diff_csv=") print_fixed6(obs_csv)
+    print(" ge_csv=") print_int(ge_csv)
+    print(" p_csv=") print_fixed6(p_csv_val)
+    print(" best_o=") print_int(best_o)
+    print(" max_diff=") print_fixed6(best_d)
+    print(" ge_max30=") print_int(ge_max30)
+    print(" fwer_p=") print_fixed6(fwer_p)
+    print("\n")
+    (n_v, best_o, obs_csv, best_d, ge_cd, ge_csv, ge_max30)
+}
+
+fn v4_ok_val(id: i64, w: FiniteEvidence<FValidation, RuntimeStudy>) -> i64 with Epistemic {
+    let p = freeze_payload(w)
+    if study_id(w) != id || study_id(p) != id { return 0 - 99 }
+    payload_i64(p)
+}
+
+fn v4_fail_val(id: i64, e: EvidenceFailure<FValidation, RuntimeStudy>) -> i64 with Epistemic {
+    let _id = id
+    0 - failure_code(e)
+}
+
+fn main() -> i64 with IO, Mut, Div, Panic, Epistemic {
+    init_triples_and_cd()
+    let (total_perms, aut_cnt, n_orbits, steiner_ok) = enumerate_fano_orbits()
+    if total_perms != 5040 || aut_cnt != 168 || n_orbits != 30 || steiner_ok != 30 {
+        print("FAERS_FANO30_REFUSED_BAD_INPUT reason=orbit_enum_failed\n")
+        return 1
+    }
+    var mult_all_168 = true
+    var o: i64 = 0
+    while o < 30 {
+        if O_MULT[o as usize] != 168 { mult_all_168 = false }
+        o = o + 1
+    }
+    assert(mult_all_168)
+
+    let (ok_c, n_cyp) = load_cyp_mapping("data/cyp_drug_mapping.csv")
+    if !ok_c { return 1 }
+
+    let (ok1, mask1, _c1) = load_faers_by_triple(
+        "data/faers_168_results.csv",
+        "cyp_a,cyp_b,cyp_c,fano,drugs,cases,a_first,b_first,temporal,asymmetry",
+        5, 8, 9, n_cyp
+    )
+    if !ok1 { return 1 }
+    let o_csv1 = find_orbit_by_mask(mask1)
+
+    let (ok2, mask2, c_db) = load_faers_by_triple(
+        "data/faers_drugbank.csv",
+        "cyp_a,cyp_b,cyp_c,fano,n_drug_triples,n_positive_triples,cases,a_first,b_first,temporal,asymmetry",
+        6, 9, 10, n_cyp
+    )
+    if !ok2 { return 1 }
+    let o_csv2 = find_orbit_by_mask(mask2)
+    assert(o_csv1 >= 0 && o_csv1 == o_csv2 && o_csv1 != 0)
+    let shared_cd_csv = popcount_i64(O_MASK[0] & O_MASK[o_csv2 as usize])
+
+    print("FANO30_ALGEBRA perms=") print_int(total_perms)
+    print(" aut=") print_int(aut_cnt)
+    print(" orbits=") print_int(n_orbits)
+    print(" steiner_ok=") print_int(steiner_ok)
+    print(" o_cd=0 o_csv=") print_int(o_csv2)
+    print(" shared_lines=") print_int(shared_cd_csv)
+    print(" csv_rep=")
+    var k: i64 = 0
+    while k < 7 {
+        if k > 0 { print(",") }
+        print_int(O_REP[(o_csv2 * 7 + k) as usize])
+        k = k + 1
+    }
+    print("\n")
+
+    // DrugBank H2a-30 & H2b-30
+    let (_ndba, _bodba, _ocdba, _mdba, _g0a, _g1a, gma_db) = run_fano30_perm_test("FANO30_DRUGBANK_ASYM", o_csv2, false, 20270103)
+    let (_ndbc, _bodbc, _ocdbc, _mdbc, _g0c, _g1c, gmc_db) = run_fano30_perm_test("FANO30_DRUGBANK_CASES", o_csv2, true, 20270104)
+
+    // Expanded H2c-30 replication
+    let (ok3, mask3, c_exp) = load_faers_by_triple(
+        "data/faers_expanded.csv",
+        "cyp_a,cyp_b,cyp_c,fano,drugs,total_openFDA,cases,a_first,b_first,temporal,asymmetry",
+        6, 9, 10, n_cyp
+    )
+    if !ok3 { return 1 }
+    let o_csv3 = find_orbit_by_mask(mask3)
+    assert(o_csv3 == o_csv2)
+    let (_nepa, _boepa, _ocepa, _mepa, _ge0a, _ge1a, gma_exp) = run_fano30_perm_test("FANO30_EXPANDED_ASYM", o_csv3, false, 20270105)
+    let (_nepc, _boepc, _ocepc, _mepc, _ge0c, _ge1c, gmc_exp) = run_fano30_perm_test("FANO30_EXPANDED_CASES", o_csv3, true, 20270106)
+
+    // V4 atomic records: Study 1919 (30 verified orbits), Study 2020 (70 triples across DrugBank+Expanded)
+    var sid: i64 = 1919
+    let rec1919 = resolve_study(try_record_study(sid, "FValidation", "study1919_fano30_disc.evd", 0, n_orbits), v4_ok_val, v4_fail_val)
+    sid = 2020
+    let rec2020 = resolve_study(try_record_study(sid, "FValidation", "study2020_fano30_heldout.evd", 0, 70), v4_ok_val, v4_fail_val)
+    assert(rec1919 == 30 && rec2020 == 70)
+
+    print("FANO30_SUMMARY orbits=") print_int(n_orbits)
+    print(" o_csv=") print_int(o_csv2)
+    print(" shared=") print_int(shared_cd_csv)
+    print(" db_cases=") print_int(c_db)
+    print(" exp_cases=") print_int(c_exp)
+    print(" ge_max_dba=") print_int(gma_db)
+    print(" ge_max_dbc=") print_int(gmc_db)
+    print(" ge_max_expa=") print_int(gma_exp)
+    print(" ge_max_expc=") print_int(gmc_exp)
+    print(" V4_1919=") print_int(rec1919)
+    print(" V4_2020=") print_int(rec2020)
+    print("\n")
+    0
+}

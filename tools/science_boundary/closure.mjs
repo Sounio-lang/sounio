@@ -302,13 +302,14 @@ export function load_raw_ast_closure_report(file, source, root) {
   // The real V1 emitter writes all four controls exactly once. Incomplete or
   // contradictory metadata must not inherit a false/default authority state.
   const required_controls = new Set(['status', 'capacity', 'saturated', 'parse_failed']);
+  const optional_controls = new Set(['edge_capacity']);
   const seen_controls = new Set();
   for (let i = 1; i < lines.length; i++) {
     const line = lines[i],
       fields = line.split('\t'),
       kind = fields[0] || '',
       line_number = i + 1;
-    if (required_controls.has(kind)) {
+    if (required_controls.has(kind) || optional_controls.has(kind)) {
       if (seen_controls.has(kind)) {
         closure.parse_failures.push([
           source,
@@ -324,6 +325,16 @@ export function load_raw_ast_closure_report(file, source, root) {
         closure.capacity = bounded_capacity(fields[1]);
       } catch {
         closure.parse_failures.push([source, 'invalid capacity on report line ' + line_number]);
+      }
+    } else if (kind === 'edge_capacity' && fields.length === 2) {
+      try {
+        const edge_cap = capacity_integer(fields[1]);
+        if (edge_cap < 1 || edge_cap > 65536) throw new Error('out of range');
+      } catch {
+        closure.parse_failures.push([
+          source,
+          'invalid edge_capacity on report line ' + line_number,
+        ]);
       }
     } else if (kind === 'saturated' && fields.length === 2) {
       if (!['true', 'false'].includes(fields[1]))

@@ -44,7 +44,7 @@ ln -s "$ROOT/data" "$TMP/run/data"
 ln -s "$ROOT/datasets" "$TMP/run/datasets"
 
 echo "=== [1/5] Frozen Pre-Registrations & Dataset SHA-256 ==="
-(cd "$ROOT/demos/faers_cyp_ddi_verdict" && sha256sum -c protocol.sha256)
+(cd "$ROOT/demos/faers_cyp_ddi_verdict" && sha256sum -c protocol.sha256 && sha256sum -c protocol_fano30.sha256)
 (cd "$ROOT/demos/chbmit_epilepsy_verdict" && sha256sum -c protocol.sha256)
 
 if [[ -n "${MADAROS_RAW_BIN:-}" && -x "${MADAROS_RAW_BIN:-}" ]]; then
@@ -66,6 +66,26 @@ souc_compile "$RAW_BIN" tests/run-pass/global_array_list_gt16_region_growth.sio 
 cat "$TMP/lut32.out"
 grep -qF "GLOBAL_ARRAY_GT16_OK sum=528 mutated=596" "$TMP/lut32.out" || gate_fail "lut32 output mismatch"
 
+souc_compile "$RAW_BIN" tests/run-pass/global_array_multibinade_region_growth.sio "$TMP/lutmb" >"$TMP/lutmb_build.log" 2>&1 || {
+    cat "$TMP/lutmb_build.log" >&2; gate_fail "global_array_multibinade_region_growth.sio failed to compile"
+}
+"$TMP/lutmb" >"$TMP/lutmb.out"
+cat "$TMP/lutmb.out"
+grep -qF "GLOBAL_ARRAY_MULTIBINADE_OK i64=153 f64=561 i8=65" "$TMP/lutmb.out" || gate_fail "lutmb output mismatch"
+
+# Zero-Node auto fast-path proof: poison `node` on PATH for a standalone /tmp source
+mkdir -p "$TMP/poison_bin" "$TMP/standalone"
+printf '#!/usr/bin/env bash\necho "NODE_SHOULD_NOT_BE_CALLED" >&2\nexit 99\n' >"$TMP/poison_bin/node"
+chmod +x "$TMP/poison_bin/node"
+printf 'fn main() -> i64 with IO { print("ZERO_NODE_OK\\n"); 0 }\n' >"$TMP/standalone/hello.sio"
+PATH="$TMP/poison_bin:$PATH" MADAROS_RAW_BIN="$RAW_BIN" ./bin/madaros check "$TMP/standalone/hello.sio" >"$TMP/zn_check.out" 2>&1 || {
+    cat "$TMP/zn_check.out" >&2; gate_fail "bin/madaros auto fast-path invoked node on standalone source"
+}
+PATH="$TMP/poison_bin:$PATH" MADAROS_RAW_BIN="$RAW_BIN" ./bin/madaros run "$TMP/standalone/hello.sio" >"$TMP/zn_run.out" 2>&1 || {
+    cat "$TMP/zn_run.out" >&2; gate_fail "bin/madaros run auto fast-path invoked node on standalone source"
+}
+grep -qF "ZERO_NODE_OK" "$TMP/zn_run.out" || gate_fail "zero-Node run output mismatch"
+
 set +e
 SOUNIO_SCIENCE_BOUNDARY_MODE=bogus ./bin/madaros --version >"$TMP/bm.out" 2>&1
 bm_rc=$?
@@ -75,17 +95,31 @@ set -e
 souc_compile "$RAW_BIN" tools/science_boundary/sounio_boundary_probe.sio "$TMP/sbp" >"$TMP/sbp_build.log" 2>&1 || {
     cat "$TMP/sbp_build.log" >&2; gate_fail "sounio_boundary_probe.sio failed to compile"
 }
-mkdir -p "$TMP/sbp_ok" "$TMP/sbp_bad"
+mkdir -p "$TMP/sbp_ok" "$TMP/sbp_bad" "$TMP/sbp_repo" "$TMP/sbp_inv"
 printf 'path\tring\tevidence_status\tcontext_of_use\tvisibility\tenforcement\tnext_gate\tallowed_claim_classes\tevidence_refs\tdeclared_by\tdeclared_at\treview_state\ndemos/faers_cyp_ddi_verdict\tR1\tprospective\tddi\tpublic\tadvisory\tg1\tclaim\tref\tdemetrios\t2027-01-01\tapproved\n' >"$TMP/sbp_ok/science-rings.tsv"
 (cd "$TMP/sbp_ok" && "$TMP/sbp") >"$TMP/sbp_ok.out"
 grep -qF "SOUNIO_BOUNDARY_PROBE_OK rows=1" "$TMP/sbp_ok.out" || gate_fail "sounio_boundary_probe valid TSV failed"
+# Real repo science-rings.tsv + allowed edge query
+cp "$ROOT/science-rings.tsv" "$TMP/sbp_repo/science-rings.tsv"
+printf 'edge\texamples/hello.sio\tself-hosted/compiler/main.sio\nedge\tpackages/sounio-units/src/lib.sio\tself-hosted/core/types.sio\n' >"$TMP/sbp_repo/boundary-query.tsv"
+(cd "$TMP/sbp_repo" && "$TMP/sbp") >"$TMP/sbp_repo.out"
+grep -qF "SOUNIO_BOUNDARY_PROBE_OK rows=7 edges=2" "$TMP/sbp_repo.out" || gate_fail "sounio_boundary_probe repo TSV+edges failed"
+# Forbidden ring inversion: pl-core -> research must fail with E-SRB-001 (rc=20)
+cp "$ROOT/science-rings.tsv" "$TMP/sbp_inv/science-rings.tsv"
+printf 'edge\tself-hosted/compiler/main.sio\texamples/hello.sio\n' >"$TMP/sbp_inv/boundary-query.tsv"
+set +e
+(cd "$TMP/sbp_inv" && "$TMP/sbp") >"$TMP/sbp_inv.out" 2>&1
+sbp_inv_rc=$?
+set -e
+[[ "$sbp_inv_rc" -eq 20 ]] || gate_fail "sounio_boundary_probe ring inversion expected rc=20, got $sbp_inv_rc"
+grep -qF "E-SRB-001" "$TMP/sbp_inv.out" || gate_fail "sounio_boundary_probe missing E-SRB-001"
 printf 'wrong\theader\n' >"$TMP/sbp_bad/science-rings.tsv"
 set +e
 (cd "$TMP/sbp_bad" && "$TMP/sbp") >"$TMP/sbp_bad.out" 2>&1
 sbp_rc=$?
 set -e
 [[ "$sbp_rc" -ne 0 ]] || gate_fail "sounio_boundary_probe accepted malformed header"
-echo "  PASS: >16-elem global array fix, SOUNIO_SCIENCE_BOUNDARY_MODE, and native boundary probe verified"
+echo "  PASS: multi-binade global array fix, zero-Node auto fast-path, SOUNIO_SCIENCE_BOUNDARY_MODE, and upgraded native boundary probe verified"
 
 echo "=== [3/5] FAERS/CYP Verdict + C++23 Twin + Layer-3 Sporos 4-Way & x86run ==="
 souc_compile "$RAW_BIN" demos/faers_cyp_ddi_verdict/faers_cyp_ddi_verdict.sio "$TMP/faers_eval" >"$TMP/faers_build.log" 2>&1 || {
@@ -101,6 +135,20 @@ g++ -std=c++23 -O2 -Wall -Wextra -Werror tests/oracles/faers_cyp_ddi_verdict_twi
 cat "$TMP/faers_twin.out"
 grep -qF "FAERS_TWIN_PASS" "$TMP/faers_twin.out" || gate_fail "FAERS C++23 twin failed"
 
+# Exhaustive All-30 Fano-Plane Labelling Orbits (S_7 / PSL(2,7)) Audit + C++23 Twin
+souc_compile "$RAW_BIN" demos/faers_cyp_ddi_verdict/faers_fano30_orbits_verdict.sio "$TMP/fano30_eval" >"$TMP/fano30_build.log" 2>&1 || {
+    cat "$TMP/fano30_build.log" >&2; gate_fail "faers_fano30_orbits_verdict.sio failed to compile"
+}
+(cd "$TMP/run" && "$TMP/fano30_eval") >"$TMP/fano30_report.txt" 2>"$TMP/fano30_run.err" || {
+    cat "$TMP/fano30_run.err" >&2 || true; gate_fail "faers_fano30_orbits_verdict failed"
+}
+cat "$TMP/fano30_report.txt"
+grep -qF "FANO30_SUMMARY orbits=30" "$TMP/fano30_report.txt" || gate_fail "FANO30 summary mismatch"
+g++ -std=c++23 -O2 -Wall -Wextra -Werror tests/oracles/faers_fano30_orbits_twin.cpp -o "$TMP/fano30_twin" -lm
+(cd "$TMP/run" && "$TMP/fano30_twin" "$TMP/fano30_report.txt") >"$TMP/fano30_twin.out"
+cat "$TMP/fano30_twin.out"
+grep -qF "FAERS_FANO30_TWIN_PASS" "$TMP/fano30_twin.out" || gate_fail "FAERS Fano-30 C++23 twin failed"
+
 # Fail-closed bad header
 mkdir -p "$TMP/bad_faers/data"
 printf 'bad,header\n' >"$TMP/bad_faers/data/cyp_drug_mapping.csv"
@@ -110,6 +158,12 @@ bf_rc=$?
 set -e
 [[ "$bf_rc" -ne 0 ]] || gate_fail "corrupted cyp_drug_mapping.csv not refused"
 grep -qF "FAERS_REFUSED_BAD_INPUT" "$TMP/bad_faers.out" || gate_fail "missing FAERS_REFUSED_BAD_INPUT"
+set +e
+(cd "$TMP/bad_faers" && "$TMP/fano30_eval") >"$TMP/bad_fano30.out" 2>&1
+bf30_rc=$?
+set -e
+[[ "$bf30_rc" -ne 0 ]] || gate_fail "corrupted cyp_drug_mapping.csv not refused by fano30"
+grep -qF "FAERS_FANO30_REFUSED_BAD_INPUT" "$TMP/bad_fano30.out" || gate_fail "missing FAERS_FANO30_REFUSED_BAD_INPUT"
 
 SPB="$ROOT/demos/faers_cyp_ddi_verdict/cyp_ddi_guardrail_verify.spb"
 g++ -std=c++23 -O2 -Wall -Wextra -Werror -o "$TMP/sporos_fast" "$ROOT/bootstrap/model/sporos_fast.cpp"
@@ -227,6 +281,6 @@ open(sys.argv[2], "wb").write(b)
     cat "$TMP/router.out" >&2; gate_fail "year2_wave2_federation_router failed"
 }
 cat "$TMP/router.out"
-grep -qF "GRAND_FEDERATION_YEAR2_WAVE2_OK cohorts=18 domains=8 evd_records=20 human_subjects=1819 chbmit_seizures=58 semantic_edges=2837 drugbank_cases=85042" "$TMP/router.out" || gate_fail "missing GRAND_FEDERATION_YEAR2_WAVE2_OK"
+grep -qF "GRAND_FEDERATION_YEAR2_WAVE2_OK cohorts=20 domains=8 evd_records=22 human_subjects=1819 chbmit_seizures=58 semantic_edges=2837 drugbank_cases=85042 fano_orbits=30" "$TMP/router.out" || gate_fail "missing GRAND_FEDERATION_YEAR2_WAVE2_OK"
 
 echo "YEAR2_WAVE2_DDI_CHBMIT_COMPILER_GATE_OK"

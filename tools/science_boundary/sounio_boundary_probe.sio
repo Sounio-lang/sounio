@@ -1,15 +1,34 @@
 // tools/science_boundary/sounio_boundary_probe.sio
 //
 // Zero-Node, single-threaded native Sounio verifier for `science-rings.tsv`
-// schema & ring classification integrity. Checks:
-//   - Canonical 12-column TSV header starting with `path\tring\tevidence_status`
-//   - Valid ring labels (`R0`, `R1`, `R2`, `unclassified`, or known package names)
-//   - Non-empty, non-duplicate `path` column entries across all data rows
-// Prints `SOUNIO_BOUNDARY_PROBE_OK rows=<N>` and exits 0 on valid TSV,
-// or prints `SOUNIO_BOUNDARY_PROBE_FAIL ...` and exits 1 on malformed TSV.
+// schema, ring/visibility metadata, and optional dependency edge classification
+// (`boundary-query.tsv`), matching `tools/science_boundary/core.mjs` &
+// `policy.mjs`.
+//
+// Prints:
+//   `SOUNIO_BOUNDARY_PROBE_OK rows=<N>` (when no `boundary-query.tsv` exists)
+//   `SOUNIO_BOUNDARY_PROBE_OK rows=<N> edges=<M>` (when `boundary-query.tsv` passes)
+//   `SOUNIO_BOUNDARY_PROBE_FAIL reason=<...>` (exit 1 on malformed TSV,
+//    exit 20 on E-SRB-001/E-SRB-002/E-SRB-003 policy violations).
 
 var BP_PATH_BUF: [i64; 32768] = [0; 32768]  // up to 256 paths * 128 bytes
 var BP_PATH_LEN: [i64; 256] = [0; 256]
+var BP_RING_CODE: [i64; 256] = [0; 256]
+var BP_VIS_CODE: [i64; 256] = [0; 256]
+var BP_COL_START: [i64; 16] = [0; 16]
+var BP_COL_END: [i64; 16] = [0; 16]
+
+// Ring codes:
+//   0 = unclassified
+//   1 = pl-core              (conclusive)
+//   2 = scientific-package   (conclusive)
+//   3 = research             (conclusive)
+//   4 = scientific-package-candidate (auditable)
+//   5 = mixed-unresolved     (auditable)
+//   6 = legacy fixture ring  (R0/R1/R2/exploratory/confirmatory/regulatory)
+//
+// Visibility codes:
+//   1 = public, 2 = protected, 3 = embargoed
 
 fn u8_at(s: string, i: i64) -> i64 with Panic {
     let b = str_char_at(s, i)
@@ -27,19 +46,67 @@ fn slice_eq_lit(s: string, start: i64, end_pos: i64, lit: string) -> bool with M
     true
 }
 
-fn is_valid_ring(s: string, start: i64, end_pos: i64) -> bool with Mut, Panic {
-    if slice_eq_lit(s, start, end_pos, "R0") { return true }
-    if slice_eq_lit(s, start, end_pos, "R1") { return true }
-    if slice_eq_lit(s, start, end_pos, "R2") { return true }
-    if slice_eq_lit(s, start, end_pos, "R0-exploratory") { return true }
-    if slice_eq_lit(s, start, end_pos, "R1-prospective") { return true }
-    if slice_eq_lit(s, start, end_pos, "R2-regulated") { return true }
-    if slice_eq_lit(s, start, end_pos, "unclassified") { return true }
-    if slice_eq_lit(s, start, end_pos, "exploratory") { return true }
-    if slice_eq_lit(s, start, end_pos, "confirmatory") { return true }
-    if slice_eq_lit(s, start, end_pos, "regulatory") { return true }
-    if slice_eq_lit(s, start, end_pos, "scientific-package-candidate") { return true }
+fn is_blank_slice(s: string, start: i64, end_pos: i64) -> bool with Mut, Panic {
+    var i = start
+    while i < end_pos {
+        let c = u8_at(s, i)
+        if c != 32 && c != 9 && c != 13 { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn classify_ring(s: string, start: i64, end_pos: i64) -> i64 with Mut, Panic {
+    if slice_eq_lit(s, start, end_pos, "pl-core") { return 1 }
+    if slice_eq_lit(s, start, end_pos, "scientific-package") { return 2 }
+    if slice_eq_lit(s, start, end_pos, "research") { return 3 }
+    if slice_eq_lit(s, start, end_pos, "scientific-package-candidate") { return 4 }
+    if slice_eq_lit(s, start, end_pos, "mixed-unresolved") { return 5 }
+    if slice_eq_lit(s, start, end_pos, "unclassified") { return 0 }
+    if slice_eq_lit(s, start, end_pos, "R0") { return 6 }
+    if slice_eq_lit(s, start, end_pos, "R1") { return 6 }
+    if slice_eq_lit(s, start, end_pos, "R2") { return 6 }
+    if slice_eq_lit(s, start, end_pos, "R0-exploratory") { return 6 }
+    if slice_eq_lit(s, start, end_pos, "R1-prospective") { return 6 }
+    if slice_eq_lit(s, start, end_pos, "R2-regulated") { return 6 }
+    if slice_eq_lit(s, start, end_pos, "exploratory") { return 6 }
+    if slice_eq_lit(s, start, end_pos, "confirmatory") { return 6 }
+    if slice_eq_lit(s, start, end_pos, "regulatory") { return 6 }
+    0 - 1
+}
+
+fn classify_visibility(s: string, start: i64, end_pos: i64) -> i64 with Mut, Panic {
+    if slice_eq_lit(s, start, end_pos, "public") { return 1 }
+    if slice_eq_lit(s, start, end_pos, "protected") { return 2 }
+    if slice_eq_lit(s, start, end_pos, "embargoed") { return 3 }
+    0 - 1
+}
+
+fn is_valid_enforcement(s: string, start: i64, end_pos: i64) -> bool with Mut, Panic {
+    if slice_eq_lit(s, start, end_pos, "off") { return true }
+    if slice_eq_lit(s, start, end_pos, "advisory") { return true }
+    if slice_eq_lit(s, start, end_pos, "strict") { return true }
     false
+}
+
+fn is_safe_rel_path(s: string, start: i64, end_pos: i64) -> bool with Mut, Panic {
+    let plen = end_pos - start
+    if plen <= 0 || plen > 128 { return false }
+    if u8_at(s, start) == 47 { return false }  // leading '/'
+    // Reject any ".." path segment
+    var seg_start = start
+    var i = start
+    while i <= end_pos {
+        if i == end_pos || u8_at(s, i) == 47 {
+            let slen = i - seg_start
+            if slen == 2 && u8_at(s, seg_start) == 46 && u8_at(s, seg_start + 1) == 46 {
+                return false
+            }
+            seg_start = i + 1
+        }
+        i = i + 1
+    }
+    true
 }
 
 fn path_seen(s: string, start: i64, end_pos: i64, count: i64) -> bool with Mut, Panic {
@@ -59,6 +126,120 @@ fn path_seen(s: string, start: i64, end_pos: i64, count: i64) -> bool with Mut, 
         r = r + 1
     }
     false
+}
+
+// Returns row index (0..rows-1) of the deepest matching policy prefix, or -1.
+fn classify_query_path(s: string, start: i64, end_pos: i64, rows: i64) -> i64 with Mut, Panic {
+    let qlen = end_pos - start
+    var best_row: i64 = 0 - 1
+    var best_depth: i64 = 0 - 1
+    var r: i64 = 0
+    while r < rows {
+        let plen = BP_PATH_LEN[r as usize]
+        let off = r * 128
+        var matched = false
+        var depth: i64 = 0 - 1
+        if plen == 1 && BP_PATH_BUF[off as usize] == 46 {
+            // "." matches any relative path at depth 0
+            matched = true
+            depth = 0
+        } else if qlen >= plen {
+            var eq = true
+            var k: i64 = 0
+            while k < plen {
+                if BP_PATH_BUF[(off + k) as usize] != u8_at(s, start + k) { eq = false; break }
+                k = k + 1
+            }
+            if eq {
+                if qlen == plen || u8_at(s, start + plen) == 47 {
+                    matched = true
+                    depth = plen
+                }
+            }
+        }
+        if matched && depth > best_depth {
+            best_depth = depth
+            best_row = r
+        }
+        r = r + 1
+    }
+    best_row
+}
+
+fn ring_dep_allowed(caller_ring: i64, dep_ring: i64) -> bool {
+    if caller_ring == 1 { return dep_ring == 1 }
+    if caller_ring == 2 { return dep_ring == 1 || dep_ring == 2 }
+    if caller_ring == 3 { return dep_ring == 1 || dep_ring == 2 || dep_ring == 3 }
+    true
+}
+
+fn is_conclusive_ring(rc: i64) -> bool {
+    rc == 1 || rc == 2 || rc == 3
+}
+
+fn check_boundary_queries(rows: i64) -> (i64, i64) with IO, Mut, Panic {
+    let qpath = "boundary-query.tsv"
+    let qsz = file_size(qpath)
+    if qsz <= 0 { return (0, 0) }
+    let raw = read_file(qpath)
+    let total = str_len(raw)
+    var pos: i64 = 0
+    var line_no: i64 = 0
+    var edges: i64 = 0
+    while pos < total {
+        var le = pos
+        while le < total && u8_at(raw, le) != 10 { le = le + 1 }
+        var lend = le
+        if lend > pos && u8_at(raw, lend - 1) == 13 { lend = lend - 1 }
+        if lend > pos && u8_at(raw, pos) != 35 {
+            var tabs: i64 = 0
+            var t1: i64 = 0 - 1
+            var t2: i64 = 0 - 1
+            var i = pos
+            while i < lend {
+                if u8_at(raw, i) == 9 {
+                    if tabs == 0 { t1 = i }
+                    else if tabs == 1 { t2 = i }
+                    tabs = tabs + 1
+                }
+                i = i + 1
+            }
+            if tabs != 2 || !slice_eq_lit(raw, pos, t1, "edge") {
+                print("SOUNIO_BOUNDARY_PROBE_FAIL reason=bad_query line=")
+                print_int(line_no)
+                print("\n")
+                return (1, edges)
+            }
+            let c_row = classify_query_path(raw, t1 + 1, t2, rows)
+            let d_row = classify_query_path(raw, t2 + 1, lend, rows)
+            if c_row < 0 || d_row < 0 {
+                print("SOUNIO_BOUNDARY_PROBE_FAIL reason=E-SRB-000 unclassified_edge line=")
+                print_int(line_no)
+                print("\n")
+                return (20, edges)
+            }
+            let cr = BP_RING_CODE[c_row as usize]
+            let dr = BP_RING_CODE[d_row as usize]
+            let cv = BP_VIS_CODE[c_row as usize]
+            let dv = BP_VIS_CODE[d_row as usize]
+            if is_conclusive_ring(cr) && is_conclusive_ring(dr) && !ring_dep_allowed(cr, dr) {
+                print("SOUNIO_BOUNDARY_PROBE_FAIL reason=E-SRB-001 forbidden_ring_dep line=")
+                print_int(line_no)
+                print("\n")
+                return (20, edges)
+            }
+            if cv == 1 && (dv == 2 || dv == 3) && !(cr == 3 && dr == 4) {
+                print("SOUNIO_BOUNDARY_PROBE_FAIL reason=E-SRB-002 visibility_leak line=")
+                print_int(line_no)
+                print("\n")
+                return (20, edges)
+            }
+            edges = edges + 1
+        }
+        line_no = line_no + 1
+        pos = le + 1
+    }
+    (0, edges)
 }
 
 fn main() -> i64 with IO, Mut, Panic {
@@ -84,55 +265,109 @@ fn main() -> i64 with IO, Mut, Panic {
                 print("SOUNIO_BOUNDARY_PROBE_FAIL reason=bad_header\n")
                 return 1
             }
-        } else if lend > pos {
-            var tabs: i64 = 0
-            var t1: i64 = 0 - 1
-            var t2: i64 = 0 - 1
+        } else if lend > pos && u8_at(raw, pos) != 35 {
+            var col: i64 = 0
+            var cstart = pos
             var i = pos
-            while i < lend {
-                if u8_at(raw, i) == 9 {
-                    if tabs == 0 { t1 = i }
-                    else if tabs == 1 { t2 = i }
-                    tabs = tabs + 1
+            var tabs: i64 = 0
+            while i <= lend {
+                if i == lend || u8_at(raw, i) == 9 {
+                    if col < 12 {
+                        BP_COL_START[col as usize] = cstart
+                        BP_COL_END[col as usize] = i
+                    }
+                    if i < lend { tabs = tabs + 1 }
+                    col = col + 1
+                    cstart = i + 1
                 }
                 i = i + 1
             }
-            if tabs != 11 || t1 <= pos || t2 <= t1 + 1 {
+            if tabs != 11 {
                 print("SOUNIO_BOUNDARY_PROBE_FAIL reason=bad_columns line=")
                 print_int(line_no)
                 print("\n")
                 return 1
             }
-            let plen = t1 - pos
-            if plen <= 0 || plen > 128 || rows >= 256 {
+            let p_st = BP_COL_START[0]
+            let p_en = BP_COL_END[0]
+            if !is_safe_rel_path(raw, p_st, p_en) || rows >= 256 {
                 print("SOUNIO_BOUNDARY_PROBE_FAIL reason=path_bounds line=")
                 print_int(line_no)
                 print("\n")
                 return 1
             }
-            if !is_valid_ring(raw, t1 + 1, t2) {
+            let rc = classify_ring(raw, BP_COL_START[1], BP_COL_END[1])
+            if rc < 0 {
                 print("SOUNIO_BOUNDARY_PROBE_FAIL reason=bad_ring line=")
                 print_int(line_no)
                 print("\n")
                 return 1
             }
-            if path_seen(raw, pos, t1, rows) {
+            let vc = classify_visibility(raw, BP_COL_START[4], BP_COL_END[4])
+            if vc < 0 {
+                print("SOUNIO_BOUNDARY_PROBE_FAIL reason=bad_visibility line=")
+                print_int(line_no)
+                print("\n")
+                return 1
+            }
+            if !is_valid_enforcement(raw, BP_COL_START[5], BP_COL_END[5]) {
+                print("SOUNIO_BOUNDARY_PROBE_FAIL reason=bad_enforcement line=")
+                print_int(line_no)
+                print("\n")
+                return 1
+            }
+            if is_conclusive_ring(rc) && is_blank_slice(raw, BP_COL_START[8], BP_COL_END[8]) {
+                print("SOUNIO_BOUNDARY_PROBE_FAIL reason=E-SRB-003 missing_evidence_refs line=")
+                print_int(line_no)
+                print("\n")
+                return 20
+            }
+            if is_blank_slice(raw, BP_COL_START[2], BP_COL_END[2]) ||
+               is_blank_slice(raw, BP_COL_START[3], BP_COL_END[3]) ||
+               is_blank_slice(raw, BP_COL_START[6], BP_COL_END[6]) ||
+               is_blank_slice(raw, BP_COL_START[9], BP_COL_END[9]) ||
+               is_blank_slice(raw, BP_COL_START[10], BP_COL_END[10]) ||
+               is_blank_slice(raw, BP_COL_START[11], BP_COL_END[11]) {
+                print("SOUNIO_BOUNDARY_PROBE_FAIL reason=missing_metadata line=")
+                print_int(line_no)
+                print("\n")
+                return 1
+            }
+            if path_seen(raw, p_st, p_en, rows) {
                 print("SOUNIO_BOUNDARY_PROBE_FAIL reason=duplicate_path line=")
                 print_int(line_no)
                 print("\n")
                 return 1
             }
+            let plen = p_en - p_st
             let off = rows * 128
             var k: i64 = 0
             while k < plen {
-                BP_PATH_BUF[(off + k) as usize] = u8_at(raw, pos + k)
+                BP_PATH_BUF[(off + k) as usize] = u8_at(raw, p_st + k)
                 k = k + 1
             }
             BP_PATH_LEN[rows as usize] = plen
+            BP_RING_CODE[rows as usize] = rc
+            BP_VIS_CODE[rows as usize] = vc
             rows = rows + 1
         }
         line_no = line_no + 1
         pos = le + 1
+    }
+    if rows == 0 {
+        print("SOUNIO_BOUNDARY_PROBE_FAIL reason=no_rows\n")
+        return 1
+    }
+    let has_q = file_size("boundary-query.tsv") > 0
+    if has_q {
+        let (qrc, edges) = check_boundary_queries(rows)
+        if qrc != 0 { return qrc }
+        print("SOUNIO_BOUNDARY_PROBE_OK rows=")
+        print_int(rows)
+        print(" edges=")
+        print_int(edges)
+        print("\n")
+        return 0
     }
     print("SOUNIO_BOUNDARY_PROBE_OK rows=")
     print_int(rows)
