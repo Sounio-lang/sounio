@@ -1129,18 +1129,18 @@ fn main() -> i64 with IO, Panic {
 SIO
 # Compare against the backend's ordinary checked cast. Linux AArch64
 # exits with status 1 silently on overflow. x86-64 also prints the cause.
-overflow() {
+expect_runtime_refusal() {
     local rc=0
     build || { cat "$tmp/log"; exit 1; }
     timeout 12 "${runner[@]}" "$tmp/main" >"$tmp/got" 2>"$1" || rc=$?
     [[ $rc == 1 && ! -s "$tmp/got" ]]
 }
-overflow "$tmp/panic"
+expect_runtime_refusal "$tmp/panic"
 sed -i 's/4294967295/4294967294/' "$file"
 check 4294967295
 sed -i 's/4294967294/4294967295/;s/let z = .* + 1$/let z = (p.inner.n as u32) + 1/' "$file"
 grep -Fq 'let z = (p.inner.n as u32) + 1' "$file"
-overflow "$tmp/control"
+expect_runtime_refusal "$tmp/control"
 cmp "$tmp/control" "$tmp/panic"
 if [[ ${1:---native} == --native && $(uname -m) == x86_64 ]]; then
     grep -Fx 'sounio: integer overflow (u32 +)' "$tmp/panic"
@@ -1192,10 +1192,23 @@ fn main() -> i64 with IO, Epistemic {
     let p = Outer { inner:Inner { k:k } }
     let v = match p { Outer { inner:Inner { k:x } } => x }
     let Outer { inner:Inner { k:w } } = p
-    print_int(match p { Outer { inner:Inner { k:x } } => (x.value * 2.0) as i64 }) print(" ")
-    print_int((v.value * 2.0) as i64) print(" ") print_int((w.value * 2.0) as i64) print(" ")
-    print_int(((match p { Outer { inner:Inner { k:x } } => x }).value * 2.0) as i64) print("\n") 0
+    println(match p { Outer { inner:Inner { k:x } } => x.value * 2.0 })
+    println(v.value * 2.0)
+    println(w.value * 2.0)
+    println((match p { Outer { inner:Inner { k:x } } => x }).value * 2.0)
+    0
 }
 SIO
-check '7 7 7 7'
+check $'7.000000\n7.000000\n7.000000\n7.000000'
+# Truncation must check the selected measurement, including match
+# results used directly as a field base. Exact controls can proceed.
+for operand in 'match p { Outer { inner:Inner { k:x } } => x.value }' \
+               '(match p { Outer { inner:Inner { k:x } } => x }).value' 'v.value' 'w.value'; do
+    sed -i '/^    println/,$d' "$file"
+    printf '    println(((%s) * 2.0) as i64)\n    0\n}\n' "$operand" >>"$file"
+    expect_runtime_refusal "$tmp/uncertain"
+    sed -i 's/uncertainty:1.0/uncertainty:0.0/' "$file"
+    check 7
+    sed -i 's/uncertainty:0.0/uncertainty:1.0/' "$file"
+done
 echo "LINEAR_PATTERN_OK accepted=$yes rejected=$no module_visibility=passed"

@@ -5138,6 +5138,7 @@ struct Lowerer {
     fo_nchan: i64,
     fo_sigma2: [i64; 64],
     // Insertion point before the outermost conditional and first arm-local reg.
+    d22_operand: Option<Box<Expr>>,
     fo_pair_entry: i64,
     fo_pair_first: i64,
     fo_expr_sens: [i64; 64],
@@ -5703,6 +5704,7 @@ fn lowerer_new() -> Lowerer with Alloc, Mut, Panic, Div {
         pending_variance_reg: -1,
         fo_nchan: 0,
         fo_sigma2: [-1; 64],
+        d22_operand: None,
         fo_pair_entry: -1,
         fo_pair_first: -1,
         fo_expr_sens: [-1; 64],
@@ -6333,6 +6335,7 @@ fn lowerer_new_from_program_summary(summary: &IrProgramSummary, epistemic: &IrEp
         pending_variance_reg: -1,
         fo_nchan: 0,
         fo_sigma2: [-1; 64],
+        d22_operand: None,
         fo_pair_entry: -1,
         fo_pair_first: -1,
         fo_expr_sens: [-1; 64],
@@ -6401,6 +6404,7 @@ fn lowerer_new_from_program_summary_owned(summary: IrProgramSummary, epistemic: 
         pending_variance_reg: -1,
         fo_nchan: 0,
         fo_sigma2: [-1; 64],
+        d22_operand: None,
         fo_pair_entry: -1,
         fo_pair_first: -1,
         fo_expr_sens: [-1; 64],
@@ -6468,6 +6472,7 @@ fn lowerer_from_acc_module(module: Box<IrModule>) -> Lowerer with Alloc, Mut, Pa
         pending_variance_reg: -1,
         fo_nchan: 0,
         fo_sigma2: [-1; 64],
+        d22_operand: None,
         fo_pair_entry: -1,
         fo_pair_first: -1,
         fo_expr_sens: [-1; 64],
@@ -16124,6 +16129,69 @@ fn lower_binding_ptr(opt: Option<Box<CheckedBinding>>) -> *mut CheckedBinding wi
         Some(facts) => facts as *mut CheckedBinding
         None => 0 as *mut CheckedBinding
     }
+}
+
+// Does this exact .value base feed the current truncation? Copies of
+// Expr share their boxed children. Follow result positions only, never
+// subjects, guards, earlier statements or calls (including with_method).
+fn d22_uses_base(e: &Expr, base: *mut Expr) -> bool with Mut, Panic, Div, Alloc {
+    let k = (*e).kind
+    if k == ExprKind::ExprFieldAccess && ir_name_eq_lit((*e).name,"value") {
+        match (*e).left {
+            Some(b) => return (b as *mut Expr) == base
+            None => return false
+        }
+    }
+    if k == ExprKind::ExprBinary || k == ExprKind::ExprUnary || k == ExprKind::ExprCast {
+        match (*e).left {
+            Some(x) => { if d22_uses_base(&(*x),base) { return true } }
+            None => {}
+        }
+        match (*e).right {
+            Some(x) => return d22_uses_base(&(*x),base)
+            None => {}
+        }
+    }
+    if k == ExprKind::ExprMatch {
+        var arms = (*e).arms
+        while true {
+            match arms {
+                Some(a) => {
+                    if d22_uses_base(&(*a).head.body,base) { return true }
+                    arms = (*a).tail
+                }
+                None => break
+            }
+        }
+    }
+    if k == ExprKind::ExprBlock || k == ExprKind::ExprIf {
+        match (*e).else_expr {
+            Some(other) => { if d22_uses_base(&(*other),base) { return true } }
+            None => {}
+        }
+        match (*e).block {
+            Some(block) => {
+                var cur = (*block).stmts
+                while true {
+                    match cur {
+                        Some(st) => match (*st).tail {
+                            Some(next) => cur = Some(next)
+                            None => {
+                                if (*st).head.kind != StmtKind::StmtExpr { return false }
+                                match (*st).head.expr {
+                                    Some(tail) => return d22_uses_base(&(*tail),base)
+                                    None => return false
+                                }
+                            }
+                        }
+                        None => break
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    false
 }
 
 fn lower_match_result_node(e: &Expr) -> *mut CheckedBinding with Mut, Panic, Div, Alloc {
@@ -51490,51 +51558,24 @@ impl Lowerer {
         }
     }
 
-    // Run-time check for a truncation whose sources the checker could not decide:
-    // every Knowledge handle read through `.value` in the operand must carry no
-    // uncertainty (variance 0) or the program stops. Operands under a D22 builtin
-    // or any other call are not walked: a declared method or a discard is the
-    // program's answer there.
-    fn d22_emit_guard(self, e: &Expr, depth: i64) -> Lowerer with Mut, Panic, Div, Alloc, IO {
+    // Guard the selected handle at its actual load. Re-evaluating a match
+    // here would duplicate effects and read bindings outside their arm.
+    fn d22_guard_handle(self, handle: i64) -> Lowerer with Mut, Panic, Div, Alloc, IO {
         var lo = self
-        if depth > 16 { return lo }
-        let k = (*e).kind
-        if k == ExprKind::ExprFieldAccess && ir_name_eq_lit((*e).name, "value") {
-            match (*e).left {
-                Some(b) => {
-                    if (*b).kind == ExprKind::ExprIdent && lo.expr_is_knowledge_operand_ref(&(*b)) {
-                        let hp = lo.lower_expr_ref(&(*b))
-                        lo = hp.0
-                        let vp = lo.kn_fget(hp.1, 1, make_name("variance"))
-                        lo = vp.0
-                        let zp = lo.emit_f64_const(0.0)
-                        lo = zp.0
-                        let gt = lo.fresh_reg()
-                        lo = gt.0
-                        lo = lo.emit(ir_binop_typed(gt.1, vp.1, BinaryOp::OpGt, zp.1, true, true))
-                        let lbl_fail = lowerer_fresh_label_mut(&! lo)
-                        let lbl_ok = lowerer_fresh_label_mut(&! lo)
-                        lo = lo.emit(ir_branch_true(gt.1, lbl_fail))
-                        lo = lo.emit(ir_jump(lbl_ok))
-                        lo = lo.emit(ir_label(lbl_fail))
-                        lo = lo.fo_merge_panic(make_name("truncation of a value that carries uncertainty, with no declared method (ADR-032 decision 22)"))
-                        lo = lo.emit(ir_label(lbl_ok))
-                    }
-                }
-                None => {}
-            }
-            return lo
-        }
-        if k == ExprKind::ExprBinary || k == ExprKind::ExprUnary || k == ExprKind::ExprCast {
-            match (*e).left {
-                Some(x) => { lo = lo.d22_emit_guard(&(*x), depth + 1) }
-                None => {}
-            }
-            match (*e).right {
-                Some(x) => { lo = lo.d22_emit_guard(&(*x), depth + 1) }
-                None => {}
-            }
-        }
+        let vp = lo.kn_fget(handle, 1, make_name("variance"))
+        lo = vp.0
+        let zp = lo.emit_f64_const(0.0)
+        lo = zp.0
+        let gt = lo.fresh_reg()
+        lo = gt.0
+        lo = lo.emit(ir_binop_typed(gt.1, vp.1, BinaryOp::OpGt, zp.1, true, true))
+        let lbl_fail = lowerer_fresh_label_mut(&! lo)
+        let lbl_ok = lowerer_fresh_label_mut(&! lo)
+        lo = lo.emit(ir_branch_true(gt.1, lbl_fail))
+        lo = lo.emit(ir_jump(lbl_ok))
+        lo = lo.emit(ir_label(lbl_fail))
+        lo = lo.fo_merge_panic(make_name("truncation of a value that carries uncertainty, with no declared method (ADR-032 decision 22)"))
+        lo = lo.emit(ir_label(lbl_ok))
         lo
     }
 
@@ -52375,6 +52416,25 @@ impl Lowerer {
     }
 
     fn lower_call_expr_ref(self, e: &Expr) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
+        var lo = self
+        match (*e).left {
+            Some(d22_c) => {
+                if (*d22_c).kind == ExprKind::ExprIdent && (ir_name_eq_lit((*d22_c).name, "floor") || ir_name_eq_lit((*d22_c).name, "ceil") || ir_name_eq_lit((*d22_c).name, "trunc") || ir_name_eq_lit((*d22_c).name, "round")) {
+                    match (*e).args {
+                        Some(d22_ta) => { lo.d22_operand = Some(Box::new((*d22_ta).head)) }
+                        None => {}
+                    }
+                }
+            }
+            None => {}
+        }
+        let pair = lo.lower_call_body_ref(e)
+        var after = pair.0
+        after.d22_operand = self.d22_operand
+        (after,pair.1)
+    }
+
+    fn lower_call_body_ref(self, e: &Expr) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
         match (*e).left {
             Some(f) => {
                 if (*f).kind == ExprKind::ExprIdent {
@@ -52408,17 +52468,6 @@ impl Lowerer {
                 }
                 None => {}
             }
-        }
-        match (*e).left {
-            Some(d22_c) => {
-                if (*d22_c).kind == ExprKind::ExprIdent && (ir_name_eq_lit((*d22_c).name, "floor") || ir_name_eq_lit((*d22_c).name, "ceil") || ir_name_eq_lit((*d22_c).name, "trunc") || ir_name_eq_lit((*d22_c).name, "round")) {
-                    match (*e).args {
-                        Some(d22_ta) => { lo = lo.d22_emit_guard(&(*d22_ta).head, 0) }
-                        None => {}
-                    }
-                }
-            }
-            None => {}
         }
         var gum_args = &e.args
         while true {
@@ -53349,8 +53398,22 @@ impl Lowerer {
         } else {
             self.lower_opt_expr_ref(&e.left)
         }
-        let lo1_pre = pair_b.0
+        var lo1_pre = pair_b.0
         let base_pre = pair_b.1
+        if ir_name_eq_lit(e.name,"value") {
+            match lo1_pre.d22_operand {
+                Some(root) => match e.left {
+                    Some(base) => {
+                        if d22_uses_base(&(*root),base as *mut Expr) &&
+                            (lo1_pre.field_base_kn_value_float_ref(&e.left) >= 0 || lo1_pre.expr_is_knowledge_operand_ref(&(*base))) {
+                            lo1_pre = lo1_pre.d22_guard_handle(base_pre)
+                        }
+                    }
+                    None => {}
+                }
+                None => {}
+            }
+        }
         if raw_mut_deref {
             let inline_n = lo1_pre.raw_payload_field_array_len(&e.left, e.name)
             if inline_n > 0 {
@@ -53892,12 +53955,12 @@ impl Lowerer {
             None => false,
         }
         if d22_to_int && d22_lo.opt_expr_result_is_float_ref(&e.left) {
-            match e.left {
-                Some(d22_x) => { d22_lo = d22_lo.d22_emit_guard(&(*d22_x), 0) }
-                None => {}
-            }
+            d22_lo.d22_operand = e.left
         }
-        d22_lo.lower_cast_expr_inner_ref(e)
+        let pair = d22_lo.lower_cast_expr_inner_ref(e)
+        var after = pair.0
+        after.d22_operand = self.d22_operand
+        (after,pair.1)
     }
 
     fn lower_cast_expr_inner_ref(self, e: &Expr) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
