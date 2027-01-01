@@ -110,6 +110,7 @@ struct LowerLocalStack {
     // Two slots and not one packed value because the slot number is what a `.K`
     // access has to match -- applying the layout to any K is how `pair.0.x`
     // would read a bool as a struct.
+    checked_tuple_slots: Box<LowerLocalI64Slots>,
     tuple_struct_layout: Box<LowerLocalI64Slots>,
     tuple_struct_slot: Box<LowerLocalI64Slots>,
     // A second named-struct slot of the same tuple, -1 when absent. The pair
@@ -1763,6 +1764,7 @@ fn empty_lower_local_stack() -> LowerLocalStack with Alloc, Mut {
         tuple_arr_mask: lowerer_box_local_i64_slots(0),
         tuple_int_mask: lowerer_box_local_i64_slots(0),
         tuple0_array_elem_layout: lowerer_box_local_i64_slots(-1),
+        checked_tuple_slots: lowerer_box_local_i64_slots(0),
         tuple_struct_layout: lowerer_box_local_i64_slots(-1),
         tuple_struct_slot: lowerer_box_local_i64_slots(-1),
         tuple_struct_layout2: lowerer_box_local_i64_slots(-1),
@@ -9761,6 +9763,7 @@ fn lowerer_bind_local_mut(
         (*(*locals_box).tuple_int_mask).values[idx as usize] = 0
         // Post-#2084: tuple0_array_elem_layout was added on main to track when a
         // tuple slot-0 is a fixed array, which gates the aggregate-shallow-copy path.
+        (*(*locals_box).checked_tuple_slots).values[idx as usize] = 0
         (*(*locals_box).tuple0_array_elem_layout).values[idx as usize] = 0 - 1
         (*(*locals_box).variance_regs).values[idx as usize] = -1
         // Explicit -1: the locals stack is REUSED across functions (count is
@@ -16163,6 +16166,26 @@ fn d22_first_input(ins: &IrInstr, slot: i64) -> i64 with Mut, Panic, Div {
         return ir_arena_arg_at(slot,0)
     }
     (*ins).src1
+}
+
+fn lower_checked_slots(binding: *mut CheckedBinding) -> i64 with Mut, Panic, Div, Alloc {
+    if binding as i64 == 0 { return 0 }
+    match (*binding).tuple_slots {
+        Some(head) => head as i64
+        None => 0
+    }
+}
+
+fn lower_checked_slot(head: i64, index: i64) -> *mut CheckedTupleSlot with Mut, Panic, Div, Alloc {
+    var cur = head as *mut CheckedTupleSlot
+    while cur as i64 != 0 {
+        if (*cur).index == index { return cur }
+        match (*cur).next {
+            Some(next) => cur = next as *mut CheckedTupleSlot
+            None => break
+        }
+    }
+    0 as *mut CheckedTupleSlot
 }
 
 fn lower_match_result_node(e: &Expr) -> *mut CheckedBinding with Mut, Panic, Div, Alloc {
@@ -24519,6 +24542,7 @@ impl Lowerer {
                 (*(*stk).tuple_float_mask).values[idx as usize] = 0
                 (*(*stk).tuple_arr_mask).values[idx as usize] = 0
                 (*(*stk).tuple_int_mask).values[idx as usize] = 0
+                (*(*stk).checked_tuple_slots).values[idx as usize] = 0
                 (*(*stk).tuple0_array_elem_layout).values[idx as usize] = 0 - 1
                 (*(*stk).tuple_struct_layout).values[idx as usize] = 0 - 1
                 (*(*stk).tuple_struct_slot).values[idx as usize] = 0 - 1
@@ -24808,10 +24832,45 @@ impl Lowerer {
     // Layout index of the struct in tuple slot `slot` of `name`, or -1 -- which
     // includes the case where the local records a DIFFERENT slot, so asking for
     // `.0` on `(bool, Result)` answers -1 rather than the Result.
+    fn checked_tuple_slots_ref(self, expr: &Expr) -> i64 with Mut, Panic, Div, Alloc {
+        if (*expr).kind == ExprKind::ExprIdent {
+            var i = (*self.locals).count - 1
+            while i >= 0 {
+                if (*(*self.locals).depths).values[i as usize] <= self.scope_depth &&
+                    ir_name_eq((*(*self.locals).names).values[i as usize],(*expr).name) {
+                    return (*(*self.locals).checked_tuple_slots).values[i as usize]
+                }
+                i = i - 1
+            }
+            return 0
+        }
+        lower_checked_slots(lower_match_result_node(expr))
+    }
+
+    fn bind_checked_tuple_slots(self, name: Name, slots: i64) -> Lowerer with Mut, Panic, Div, Alloc {
+        var stk = self.locals
+        var i = (*self.locals).count - 1
+        while i >= 0 {
+            if (*(*self.locals).depths).values[i as usize] <= self.scope_depth &&
+                ir_name_eq((*(*self.locals).names).values[i as usize],name) {
+                (*(*stk).checked_tuple_slots).values[i as usize] = slots
+                break
+            }
+            i = i - 1
+        }
+        self
+    }
+
     fn lookup_local_tuple_struct_layout(self, name: Name, slot: i64) -> i64 with Mut, Panic, Div, Alloc {
         var i = (*self.locals).count - 1
         while i >= 0 {
             if (*(*self.locals).depths).values[i as usize] <= self.scope_depth && ir_name_eq((*(*self.locals).names).values[i as usize], name) {
+                let head = (*(*self.locals).checked_tuple_slots).values[i as usize]
+                if head != 0 {
+                    let item = lower_checked_slot(head,slot)
+                    if item as i64 == 0 { return -1 }
+                    return lower_struct_layout_index_of(&(*self.struct_layouts),(*item).layout)
+                }
                 if (*(*self.locals).tuple_struct_slot).values[i as usize] == slot {
                     return (*(*self.locals).tuple_struct_layout).values[i as usize]
                 }
@@ -36346,6 +36405,8 @@ impl Lowerer {
             if tix >= 0 {
                 match (*expr).left {
                     Some(tb) => {
+                        let item = lower_checked_slot(self.checked_tuple_slots_ref(&(*tb)),tix)
+                        if item as i64 != 0 { return (*item).layout }
                         if (*tb).kind == ExprKind::ExprIdent {
                             let tl = self.lookup_local_tuple_struct_layout((*tb).name, tix)
                             if tl >= 0 && tl < (*self.struct_layouts).count {
@@ -37788,6 +37849,12 @@ impl Lowerer {
     // left `var lo = pair.0` untyped whenever `pair` came from a branch, and an
     // untyped receiver lowers its calls against the bare method name.
     fn expr_tuple0_struct_name(self, e: &Expr) -> Name with Mut, Panic, Div, Alloc {
+        let checked = lower_match_result_node(e)
+        if checked as i64 != 0 {
+            let item = lower_checked_slot(lower_checked_slots(checked),0)
+            if item as i64 != 0 { return (*item).layout }
+            return ir_empty_name()
+        }
         if (*e).kind == ExprKind::ExprBlock {
             return self.opt_block_tail_tuple0_struct_name(&(*e).block)
         }
@@ -41495,7 +41562,13 @@ impl Lowerer {
         }
         // An implicit record loan carries the owner's aggregate handle.
         // Taking the address of this temporary would escape a stack slot.
+        // Capture aliases before the new name shadows the old binding.
+        let tuple_slots = match s.expr {
+            Some(rhs) => lo.checked_tuple_slots_ref(&(*rhs))
+            None => 0
+        }
         lo = lo.bind_local(s.name, bind_reg, is_mut)
+        if tuple_slots != 0 { lo = lo.bind_checked_tuple_slots(s.name,tuple_slots) }
         if has_option_payload {
             lo = lo.bind_local_box_inner_layout(s.name, option_payload_layout)
         }
@@ -41594,6 +41667,8 @@ impl Lowerer {
         var lo = self
         match opt {
             Some(facts) => {
+                let slots = lower_checked_slots(facts as *mut CheckedBinding)
+                if slots != 0 { lo = lo.bind_checked_tuple_slots(name,slots) }
                 if (*facts).kn_value_float >= 0 {
                     lowerer_bind_kn_value_float_mut(&! lo, name, (*facts).kn_value_float)
                 }
@@ -53677,6 +53752,15 @@ impl Lowerer {
             Some(base_expr_ref) => {
                 if (*base_expr_ref).kind == ExprKind::ExprIdent {
                     lo1.lookup_local_is_ref((*base_expr_ref).name)
+                } else if (*base_expr_ref).kind == ExprKind::ExprFieldAccess && lower_name_tuple_index((*base_expr_ref).name) >= 0 {
+                    let index = lower_name_tuple_index((*base_expr_ref).name)
+                    match (*base_expr_ref).left {
+                        Some(tuple) => {
+                            let item = lower_checked_slot(lo1.checked_tuple_slots_ref(&(*tuple)),index)
+                            item as i64 != 0 && (*item).borrowed
+                        }
+                        None => false
+                    }
                 } else {
                     // `f(..).field` with `f -> &S`: the call yields a reference,
                     // read through it exactly as through a `&S` local. Without

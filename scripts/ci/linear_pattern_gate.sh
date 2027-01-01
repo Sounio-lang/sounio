@@ -1384,4 +1384,18 @@ sed -i 's/i < 2/i < 1/' "$file"
 expect_runtime_refusal "$tmp/uncertain"
 sed -i 's/uncertainty:1.0/uncertainty:0.0/' "$file"
 check 3
+cat >"$file" <<'SIO'
+struct Wrong { n:i64, pad:i64 }
+struct Value { pad:i64, n:i64 }
+struct Holder { value:Value }
+fn main() -> i64 with IO {
+    let h = Holder { value:Value { pad:13, n:42 } }
+    let x = Wrong { n:19, pad:7 }
+    let t = match h { Holder { value:x } => (x,0) }
+    print_int(t.0.n) print(" ") print_int(x.n) print("\n") 0
+}
+SIO
+check '42 19'
+sed -i 's/(x,0)/(x,x,x)/;s/print_int(t.0.n)/let a = t print_int(a.2.n)/' "$file"
+check '42 19'
 echo "LINEAR_PATTERN_OK accepted=$yes rejected=$no module_visibility=passed"
