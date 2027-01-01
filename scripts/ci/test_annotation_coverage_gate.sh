@@ -2,7 +2,7 @@
 # Refuses a test file that the suite would silently skip.
 #
 # scripts/dev/run_sio_test_suite_v2.sh executes a file only if it carries one of
-# the mode annotations, and skips it — reporting "no-annotation" — otherwise. A
+# the mode annotations or a valid .stdout sidecar, and skips it — reporting "no-annotation" — otherwise. A
 # file sitting in tests/run-pass/ or tests/compile-fail/ with no //@ line
 # therefore looks like coverage and runs nothing.
 #
@@ -42,9 +42,9 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT_DIR"
 
-# Kept in sync with the case arms in run_sio_test_suite_v2.sh: the four mode
+# Kept in sync with the case arms in run_sio_test_suite_v2.sh: the five mode
 # annotations that make a file execute, plus the two that declare a skip.
-ANNOT_RE='^//@ *(run-pass|compile-fail|check-only|typecheck-fail|ignore|known-failure)'
+ANNOT_RE='^//@ ((run-pass|compile-fail|check-only|typecheck-fail|ignore|known-failure:?)([[:space:]]|$)|run-refusal: [A-Z][A-Z0-9_]+[[:space:]]*$)'
 
 # The harness reads a bounded header, not the whole file; matching that keeps a
 # stray mention deep in a fixture from counting as an annotation.
@@ -57,11 +57,14 @@ scan_dir() {
     # no -q: grep -q exits at the first match, head then dies of SIGPIPE while writing a long
     # header (tests/run-pass/builtin_trig_double_precision.sio: 74,970 bytes in 20 lines), and
     # under pipefail the file was reported as unannotated about 3% of the time.
+    if [[ -f "$f.stdout" && -s "$f.stdout" && ! -L "$f.stdout" ]]; then
+      continue
+    fi
     if ! head -n "$HEADER_LINES" "$f" | grep -E "$ANNOT_RE" >/dev/null; then
       echo "$f: no //@ annotation in the first $HEADER_LINES lines." >&2
       echo "  The suite will skip this file and report it as \"no-annotation\"," >&2
       echo "  so it looks like coverage and runs nothing. Add the mode it needs" >&2
-      echo "  (//@ run-pass, //@ compile-fail, //@ check-only, //@ typecheck-fail)" >&2
+      echo "  (//@ run-pass, //@ run-refusal: MARKER, //@ compile-fail, //@ check-only, //@ typecheck-fail)" >&2
       echo "  or declare the skip (//@ ignore, //@ known-failure) with a reason." >&2
       fail=1
     fi
@@ -105,7 +108,28 @@ selftest() {
     echo "selftest FAILED: an unannotated test file was accepted" >&2
     return 1
   fi
-  rm -f "$tmp/bare.sio"
+  : > "$tmp/bare.sio.stdout"
+  if scan_dir "$tmp" 2>/dev/null; then
+    echo "selftest FAILED: empty stdout sidecar accepted" >&2
+    return 1
+  fi
+  printf 'OK\n' > "$tmp/oracle"
+  rm "$tmp/bare.sio.stdout"
+  ln -s oracle "$tmp/bare.sio.stdout"
+  if scan_dir "$tmp" 2>/dev/null; then
+    echo "selftest FAILED: symlink stdout sidecar accepted" >&2
+    return 1
+  fi
+  rm "$tmp/bare.sio.stdout"
+  mv "$tmp/oracle" "$tmp/bare.sio.stdout"
+  scan_dir "$tmp" || return 1
+  rm -f "$tmp/bare.sio" "$tmp/bare.sio.stdout"
+  printf '//@ run-refusal: invalid\n' > "$tmp/invalid.sio"
+  if scan_dir "$tmp" 2>/dev/null; then
+    echo "selftest FAILED: invalid refusal marker accepted" >&2
+    return 1
+  fi
+  rm "$tmp/invalid.sio"
 
   # 2. an annotation buried past the header must NOT rescue the file, or the
   #    check could be satisfied by a mention the harness never reads
@@ -118,7 +142,7 @@ selftest() {
 
   # 3. each accepted annotation must actually be accepted
   local a
-  for a in run-pass compile-fail check-only typecheck-fail ignore known-failure; do
+  for a in run-pass "run-refusal: REQUIRED_MARKER" compile-fail check-only typecheck-fail ignore known-failure; do
     printf '//@ %s\nfn main() -> i64 { 0 }\n' "$a" > "$tmp/ok.sio"
     if ! scan_dir "$tmp" 2>/dev/null; then
       echo "selftest FAILED: //@ $a was refused" >&2
@@ -168,7 +192,7 @@ selftest() {
     return 1
   fi
 
-  echo "test annotation selftest passed (3 refusals + 8 accepted forms + null control)."
+  echo "test annotation selftest passed (modes, stdout files, refusal markers and header boundaries)."
 }
 
 selftest
