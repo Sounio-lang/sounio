@@ -1,0 +1,102 @@
+// Emit the inputs, actual result and response to every unit vector as
+// binary64 bit patterns. Only this instrument replays the readings.
+use epistemic::correlation::{correlated_from_source, correlated_set_residual, scale_correlated}
+use epistemic::fusion_stream::{fusion_stream, stream_open, stream_open_drift, stream_add, stream_close, stream_fuse, stream_result, StreamResult}
+
+fn bits(x: f64) with IO {
+    print(" ")
+    if x == 0.0 { print_int(0) } else { print_int(f64_to_bits(x)) }
+}
+
+fn advance(seed: i64) -> i64 with Div, Panic { (seed * 48271) % 2147483647 }
+
+fn replay(case_id: i64, n: i64, basis: i64) -> StreamResult with IO, Mut, Div, Panic {
+    var seed = 3491 + case_id * 1117
+    var count = 1
+    var phi = ((case_id % 9) as f64) / 8.0
+    var d = ((case_id % 7 + 1) as f64) / 4.0
+    if case_id % 2 == 0 {
+        count = 1 + (case_id / 2) % 4
+        phi = 1.0
+        d = 1.0
+    }
+    if case_id == 97 { phi = 0.97 }
+    if basis < 0 {
+        print("CASE ")
+        print_int(case_id)
+        print(" ")
+        print_int(n)
+        bits(phi)
+        bits(d)
+        println("")
+    }
+    var s = fusion_stream()
+    var j = 1
+    while j <= count {
+        if case_id % 2 == 0 { s = stream_open(s, j) }
+        else { s = stream_open_drift(s, j, phi, d) }
+        j = j + 1
+    }
+    var tick = 0
+    var i = 0
+    while i < n {
+        let id = 1 + i % count
+        seed = advance(seed)
+        tick = tick + seed % 5
+        seed = advance(seed)
+        var a = ((seed % 33 - 16) as f64) / 8.0
+        if i % 7 == 0 { a = 0.0 }
+        seed = advance(seed)
+        let r = ((seed % 255 + 1) as f64) / 64.0
+        seed = advance(seed)
+        var y = ((seed % 401 - 200) as f64) / 16.0
+        if basis < 0 {
+            print_int(id)
+            print(" ")
+            print_int(tick)
+            bits(y)
+            bits(a)
+            bits(r)
+            println("")
+        } else {
+            y = 0.0
+            if i == basis { y = 1.0 }
+        }
+        var cv = scale_correlated(correlated_from_source(0.0, id, 1.0, 1.0), a)
+        cv.value = y
+        s = stream_add(s, id, i, tick, correlated_set_residual(cv, r))
+        i = i + 1
+    }
+    j = 1
+    while j <= count {
+        s = stream_fuse(stream_close(s, j), j)
+        j = j + 1
+    }
+    let x = stream_result(s)
+    assert(x.status == 0 && !x.solver.is_bound)
+    x
+}
+
+fn main() -> i32 with IO, Mut, Div, Panic {
+    var c = 0
+    while c < 98 {
+        var n = 6 + c % 19
+        if c >= 96 { n = 400 }
+        let result = replay(c, n, -1)
+        print("RESULT")
+        bits(result.mean)
+        bits(result.variance)
+        bits(result.solver.value)
+        var i = 0
+        while i < n {
+            let w = replay(c, n, i)
+            assert(w.variance == result.variance)
+            bits(w.mean)
+            i = i + 1
+        }
+        println("")
+        c = c + 1
+    }
+    println("END")
+    0
+}
