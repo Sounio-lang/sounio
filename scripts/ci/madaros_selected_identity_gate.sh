@@ -98,7 +98,7 @@ check_ir "$work/shadow/main.sio" 'P2_INCOMPLETE reason=4'
 cp -R "$fixtures/single" "$work/dead"
 cat >> "$work/dead/pfi_a.sio" <<'SIO'
 fn unused() -> i64 { select::<i64>(1, 2) }
-fn parked<T>(x: T) -> T { x }
+fn parked<T>(x: T) -> i64 { select::<i64>(1, 2) }
 SIO
 check_ir "$work/dead/main.sio" 'P2_VERIFIED count=2'
 run --native-compile "$fixtures/single/main.sio" -o "$work/single" -O
