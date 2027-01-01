@@ -1,0 +1,103 @@
+//@ run-pass
+//@ expect-stdout: STREAM PASS
+use epistemic::correlation::{CorrelatedValue, correlated_independent, correlated_from_source, correlated_set_residual, add_correlated}
+use epistemic::fusion_stream::{FusionStream, fusion_stream, stream_open, stream_open_drift, stream_add, stream_close, stream_fuse, stream_result}
+
+fn sample(id: i64) -> CorrelatedValue with Mut, Div, Panic {
+    correlated_set_residual(correlated_from_source(7.0, id, 2.0, 1.0), 1.0)
+}
+
+fn groups(n: i64, size: i64, expected: f64) with Mut, Div, Panic {
+    var s = fusion_stream()
+    var i = 1
+    while i <= n {
+        s = stream_open(s, i)
+        var j = 0
+        while j < size {
+            s = stream_add(s, i, i * size + j, 0, sample(i))
+            j = j + 1
+        }
+        s = stream_close(s, i)
+        s = stream_fuse(s, i)
+        i = i + 1
+    }
+    let x = stream_result(s)
+    assert(x.status == 0 && x.mean > 6.999999999 && x.mean < 7.000000001)
+    assert(x.variance > expected - 1.0e-10 && x.variance < expected + 1.0e-10)
+    assert(!x.solver.is_bound && x.solver.value > 0.0)
+    if n == 64 {
+        assert(stream_open(s, 65).status == 5)
+        assert(stream_open(s, 1).status == 3)
+    }
+}
+
+fn refusals() with Mut, Div, Panic {
+    let z = fusion_stream()
+    assert(stream_result(z).status == 4)
+    assert(stream_open_drift(z, 1, 1.01, 1.0).status == 4)
+    assert(stream_open_drift(z, 1, 0.9, -1.0).status == 4)
+    let a = stream_open(z, 1)
+    assert(stream_close(a, 1).status == 4)
+    assert(stream_add(a, 1, 0, 0, correlated_independent(1.0, 0.0, 1.0)).status == 4)
+    let b = stream_add(a, 1, 1, 2, sample(1))
+    assert(stream_add(b, 1, 2, 1, sample(1)).status == 4)
+    assert(stream_add(b, 1, 1, 2, sample(1)).status == 2)
+    let c = stream_open(b, 2)
+    let shared = correlated_from_source(0.0, 99, 1.0, 1.0)
+    assert(stream_add(c, 1, 2, 2, add_correlated(sample(1), shared)).status == 3)
+    assert(stream_add(c, 2, 2, 0, add_correlated(sample(2), shared)).status == 3)
+    assert(stream_add(c, 2, 2, 0, sample(1)).status == 3)
+    let four = stream_open(stream_open(c, 3), 4)
+    assert(four.status == 0 && stream_open(four, 5).status == 5)
+    let pending = stream_close(c, 1)
+    assert(stream_result(pending).status == 4)
+    assert(stream_fuse(pending, 2).status == 3)
+    let done = stream_fuse(pending, 1)
+    assert(done.status == 0 && stream_result(done).status == 4)
+    assert(stream_open(done, 1).status == 3)
+    assert(stream_fuse(done, 1).status == 3)
+    assert(stream_add(done, 2, 1, 0, sample(2)).status == 2)
+    assert(stream_add(done, 2, 0, 0, sample(2)).status == 2)
+    let late = stream_add(done, 1, 2, 3, sample(1))
+    assert(late.status == 3 && late.offending == 1)
+    assert(stream_add(late, 2, 3, 0, sample(2)).status == 3)
+}
+
+fn drift(phi: f64, expected: f64) with IO, Mut, Div, Panic {
+    var s = stream_open_drift(fusion_stream(), 7, phi, 0.5)
+    s = stream_add(s, 7, 0, 1, sample(7))
+    s = stream_add(s, 7, 1, 4, sample(7))
+    let x = stream_result(stream_fuse(stream_close(s, 7), 7))
+    assert(x.status == 0)
+    let gap = f64_to_bits(x.variance) - f64_to_bits(expected)
+    print("drift ulps ")
+    print_int(gap)
+    println("")
+    assert(gap >= -2 && gap <= 2)
+}
+
+fn common_floor() with Mut, Div, Panic {
+    var s = stream_open(fusion_stream(), 1)
+    var i = 1
+    while i <= 40 {
+        let cv = correlated_from_source(7.0, 1, 1.0e16, 1.0)
+        s = stream_add(s, 1, i, 0, correlated_set_residual(cv, i as f64))
+        i = i + 1
+    }
+    let x = stream_result(stream_fuse(stream_close(s, 1), 1))
+    assert(x.status == 0 && x.variance > 0.999999999999e32 && x.variance < 1.000000000001e32)
+}
+
+fn main() -> i32 with IO, Mut, Div, Panic {
+    refusals()
+    common_floor()
+    groups(1, 400, 4.0025)
+    groups(8, 50, 0.5025)
+    groups(64, 1, 0.078125)
+    drift(0.0, 1.5)
+    drift(0.5, 1.625)
+    drift(1.0, 2.5)
+    drift(-0.5, 1.375)
+    println("STREAM PASS")
+    0
+}
