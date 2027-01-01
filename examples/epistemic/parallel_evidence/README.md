@@ -182,6 +182,9 @@ constant. A generic record can use its registered template name. A qualified
 record name must resolve to its defining module through an import.
 A field named with `field:_` still requires visibility and a valid field name.
 An omitted field in `..` requires no read.
+A nested record pattern uses the checked scalar and reference types of
+its fields. Nested named enum variants are rejected with E478. Match
+the enum in a separate step so its tag is tested before the payload.
 
 Run `bash scripts/ci/linear_pattern_gate.sh --native` and
 `bash scripts/ci/linear_pattern_gate.sh --arm64` with the pinned Lean

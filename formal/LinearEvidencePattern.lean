@@ -168,6 +168,13 @@ theorem result_defined_iff {α β : Type} (arms : List (α → Option β)) (x : 
   | cons a rest ih =>
     cases h : a x <;> simp [List.findSome?, h, ih]
 
+-- Complementary tests use one snapshot. If a failed guard can flip
+-- the observed field between those tests, both tests can miss.
+theorem guard_can_invalidate_split (path : List Nat) (b : Bool) :
+    ∃ before after, hit before path b = false ∧ hit after path (!b) = false := by
+  refine ⟨fun _ => !b, fun _ => b, ?_⟩
+  cases b <;> simp [hit]
+
 end LinearEvidencePattern
 #print axioms LinearEvidencePattern.complete
 #print axioms LinearEvidencePattern.exactly
@@ -187,3 +194,4 @@ end LinearEvidencePattern
 #print axioms LinearEvidencePattern.different_may_miss
 #print axioms LinearEvidencePattern.miss_cannot_consume
 #print axioms LinearEvidencePattern.result_defined_iff
+#print axioms LinearEvidencePattern.guard_can_invalidate_split

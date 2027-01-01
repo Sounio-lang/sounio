@@ -16493,20 +16493,12 @@ fn checker_patterns_irrefutable(env: &TypeEnv, opt: Option<Box<PatternList> >) -
     true
 }
 
-fn checker_pattern_is_irrefutable_inplace(c: *mut Checker, pat: Pattern) -> bool with Mut, Panic, Div, Alloc, IO {
-    checker_pattern_irrefutable(&(*c).env,pat)
-}
-
-fn checker_pattern_list_all_irrefutable_inplace(c: *mut Checker, opt: Option<Box<PatternList> >) -> bool with Mut, Panic, Div, Alloc, IO {
-    checker_patterns_irrefutable(&(*c).env,opt)
-}
-
-fn checker_pat_field_list_all_irrefutable_inplace(c: *mut Checker, opt: Option<Box<PatFieldList> >) -> bool with Mut, Panic, Div, Alloc, IO {
+fn checker_pat_fields_irrefutable(env: &TypeEnv, opt: Option<Box<PatFieldList> >) -> bool with Mut, Panic, Div, Alloc, IO {
     var cur = opt
     while true {
         match cur {
             Some(list) => {
-                if !checker_pattern_is_irrefutable_inplace(c, (*list).head.pattern) {
+                if !checker_pattern_irrefutable(env, (*list).head.pattern) {
                     return false
                 }
                 cur = (*list).tail
@@ -16522,28 +16514,28 @@ fn checker_pat_field_list_all_irrefutable_inplace(c: *mut Checker, opt: Option<B
 // or-pattern covers it when one alternative does. Conservative: a variant split
 // across several arms by refutable sub-patterns (`V(0)`, `V(_)` aside) counts
 // as uncovered, so such a match needs a final `_` arm.
-fn checker_pattern_covers_variant_inplace(c: *mut Checker, pat: Pattern, vname: Name) -> bool with Mut, Panic, Div, Alloc, IO {
-    if checker_pattern_is_irrefutable_inplace(c, pat) {
+fn checker_pattern_covers_variant(env: &TypeEnv, pat: Pattern, vname: Name) -> bool with Mut, Panic, Div, Alloc, IO {
+    if checker_pattern_irrefutable(env, pat) {
         return true
     }
     if pat.kind == PatternKind::PatEnum {
         if !name_eq(checker_copy_string_list_tail_to_name(pat.path.segments), vname) {
             return false
         }
-        return checker_pattern_list_all_irrefutable_inplace(c, pat.sub_patterns)
+        return checker_patterns_irrefutable(env, pat.sub_patterns)
     }
     if pat.kind == PatternKind::PatStruct {
         if !name_eq(checker_copy_string_list_tail_to_name(pat.path.segments), vname) {
             return false
         }
-        return checker_pat_field_list_all_irrefutable_inplace(c, pat.pat_fields)
+        return checker_pat_fields_irrefutable(env, pat.pat_fields)
     }
     if pat.kind == PatternKind::PatOr {
         var cur = pat.sub_patterns
         while true {
             match cur {
                 Some(list) => {
-                    if checker_pattern_covers_variant_inplace(c, (*list).head, vname) {
+                    if checker_pattern_covers_variant(env, (*list).head, vname) {
                         return true
                     }
                     cur = (*list).tail
@@ -16602,18 +16594,8 @@ fn checker_standard_sum_missing(arms: Option<Box<MatchArmList> >, ty: TypeEntry)
     missing
 }
 
-// Every user enum variant needs an exhaustive arm or an unconditional catch-all.
-fn checker_check_enum_match_exhaustive_inplace(c: *mut Checker, e: Expr, scrut_ty: TypeEntry) with Mut, Panic, Div, Alloc, IO {
-    let enum_idx = checker_scrut_user_enum_idx_inplace(c, scrut_ty)
-    if enum_idx < 0 {
-        let owner = call_ref_inner_or_self(scrut_ty)
-        if checker_is_linear_type_inplace(c, owner) {
-            let missing_builtin = checker_standard_sum_missing(e.arms, owner)
-            if missing_builtin > 0 { checker_report_error_at_inplace(c, e.span, 280, missing_builtin, 0, 0) }
-        }
-        return
-    }
-    let ei = enum_table_get((*c).enums, enum_idx)
+fn checker_missing_variants(env: &TypeEnv, enums: *mut EnumTable, enum_idx: i64, arms: Option<Box<MatchArmList> >) -> i64 with Mut, Panic, Div, Alloc, IO {
+    let ei = enum_table_get(enums, enum_idx)
     var missing: i64 = 0
     var vcur = ei.variants
     while true {
@@ -16621,7 +16603,7 @@ fn checker_check_enum_match_exhaustive_inplace(c: *mut Checker, e: Expr, scrut_t
             Some(vl) => {
                 let vname = (*vl).head.name
                 var covered = false
-                var acur = e.arms
+                var acur = arms
                 while !covered {
                     match acur {
                         Some(al) => {
@@ -16630,7 +16612,7 @@ fn checker_check_enum_match_exhaustive_inplace(c: *mut Checker, e: Expr, scrut_t
                                 Some(_) => { guarded = true }
                                 None => {}
                             }
-                            if !guarded && checker_pattern_covers_variant_inplace(c, (*al).head.pattern, vname) {
+                            if !guarded && checker_pattern_covers_variant(env, (*al).head.pattern, vname) {
                                 covered = true
                             }
                             acur = (*al).tail
@@ -16646,6 +16628,21 @@ fn checker_check_enum_match_exhaustive_inplace(c: *mut Checker, e: Expr, scrut_t
             None => break
         }
     }
+    missing
+}
+
+// Every user enum variant needs an exhaustive arm or an unconditional catch-all.
+fn checker_check_enum_match_exhaustive_inplace(c: *mut Checker, e: Expr, scrut_ty: TypeEntry) with Mut, Panic, Div, Alloc, IO {
+    let enum_idx = checker_scrut_user_enum_idx_inplace(c, scrut_ty)
+    if enum_idx < 0 {
+        let owner = call_ref_inner_or_self(scrut_ty)
+        if checker_is_linear_type_inplace(c, owner) {
+            let missing_builtin = checker_standard_sum_missing(e.arms, owner)
+            if missing_builtin > 0 { checker_report_error_at_inplace(c, e.span, 280, missing_builtin, 0, 0) }
+        }
+        return
+    }
+    let missing = checker_missing_variants(&(*c).env,(*c).enums,enum_idx,e.arms)
     if missing > 0 {
         checker_report_error_at_inplace(c, e.span, 280, missing, 0, 0)
     }
@@ -32451,17 +32448,23 @@ fn checker_bind_user_variant_struct_pattern_inplace(c: *mut Checker, pat: Patter
     }
 }
 
+fn checker_pattern_owner_ok(st: *mut StructTable, enums: *mut EnumTable, sigs: *mut FnSigTable, kind: PatternKind, ty: TypeEntry) -> bool with Mut, Panic, Div, Alloc, IO {
+    if kind == PatternKind::PatBinding || kind == PatternKind::PatWildcard { return true }
+    let subject = call_ref_inner_or_self(ty)
+    if subject.kind == TypeKind::TyEvidenceAttempt || subject.kind == TypeKind::TyEvidenceFailure { return false }
+    if kind == PatternKind::PatStruct { return true }
+    if subject.kind == TypeKind::TyNamed && struct_table_find(st,subject.name) >= 0 {
+        return checker_owned_mode(st,enums,sigs,subject,-1) == 0
+    }
+    true
+}
+
 fn checker_bind_pattern_inplace(c: *mut Checker, pat: Pattern, scrut_ty: TypeEntry) with Mut, Panic, Div, Alloc, IO {
     // The representation of an attempt or its failure is opaque.
     // Binding it transfers the obligation. Testing its bits cannot do so.
-    let subject = call_ref_inner_or_self(scrut_ty)
-    if pat.kind != PatternKind::PatBinding && pat.kind != PatternKind::PatWildcard {
-        let opaque_evidence = subject.kind == TypeKind::TyEvidenceAttempt || subject.kind == TypeKind::TyEvidenceFailure
-        let product = subject.kind == TypeKind::TyNamed && struct_table_find((*c).structs,subject.name) >= 0
-        if opaque_evidence || (product && checker_is_linear_type_inplace(c,subject) && pat.kind != PatternKind::PatStruct) {
-            checker_report_error_at_inplace(c,pat.span,478,0,0,0)
-            return
-        }
+    if !checker_pattern_owner_ok((*c).structs,(*c).enums,(*c).fn_sigs,pat.kind,scrut_ty) {
+        checker_report_error_at_inplace(c,pat.span,478,0,0,0)
+        return
     }
     if pat.kind == PatternKind::PatWildcard && checker_is_strict_linear_type_inplace(c, scrut_ty) {
         checker_report_unconsumed_count_inplace(c, 1)
@@ -52287,7 +52290,11 @@ impl Checker {
         c.projection_depth = saved_depth
         let scrut_ty = scrut_pair.1
         let owner = call_ref_inner_or_self(scrut_ty)
-        if c.is_linear_type(owner) && enum_table_find(c.enums, owner.name) < 0 {
+        let idx = enum_table_find(c.enums,owner.name)
+        if owner.kind == TypeKind::TyNamed && idx >= 0 && struct_table_find(c.structs,owner.name) < 0 {
+            let missing = checker_missing_variants(&c.env,c.enums,idx,e.arms)
+            if missing > 0 { c = c.report_error_at(e.span,280,missing,0,0) }
+        } else if c.is_linear_type(owner) {
             let missing = checker_standard_sum_missing(e.arms, owner)
             if missing > 0 { c = c.report_error_at(e.span, 280, missing, 0, 0) }
         }
@@ -52338,20 +52345,9 @@ impl Checker {
         c.borrows = c.borrows.push_scope()
         c = c.push_const_scope()
         // #2377: a module-level let/const named by a bare arm is a value pattern.
-        var arm_is_const_value = false
-        if arm.pattern.kind == PatternKind::PatBinding && ast_is_global_const_name(arm.pattern.name) {
-            var bi = c.env.count - 1
-            var found = false
-            while bi >= 0 && !found {
-                let b = type_env_get_binding(&c.env, bi)
-                if name_eq(b.name, arm.pattern.name) {
-                    found = true
-                    arm_is_const_value = b.scope_depth == 0
-                }
-                bi = bi - 1
-            }
-        }
-        if !arm_is_const_value {
+        if arm.pattern.kind == PatternKind::PatBinding && checker_pattern_global(&c.env,arm.pattern.name) {
+            if c.is_linear_type(scrut_ty) { c = c.report_error_at(arm.span,478,0,0,0) }
+        } else {
             c = c.bind_pattern(arm.pattern, scrut_ty)
         }
         match arm.guard {
@@ -52431,9 +52427,7 @@ impl Checker {
     }
 
     fn bind_pattern(self, pat: Pattern, scrut_ty: TypeEntry) -> Checker with Mut, Panic, Div, Alloc, IO {
-        let subject = call_ref_inner_or_self(scrut_ty)
-        if pat.kind != PatternKind::PatBinding && pat.kind != PatternKind::PatWildcard &&
-            (subject.kind == TypeKind::TyEvidenceAttempt || subject.kind == TypeKind::TyEvidenceFailure) {
+        if !checker_pattern_owner_ok(self.structs,self.enums,self.fn_sigs,pat.kind,scrut_ty) {
             return self.report_error_at(pat.span,478,0,0,0)
         }
         match pat.kind {

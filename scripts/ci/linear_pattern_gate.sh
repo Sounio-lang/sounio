@@ -17,7 +17,7 @@ version=$(sed 's/.*:v//' formal/lean-toolchain)
 lean4 -o "$tmp/LinearEvidencePattern.olean" formal/LinearEvidencePattern.lean | tee "$tmp/audit"
 require_nonempty_file "$tmp/audit" "empty Lean report for LinearEvidencePattern"
 reports=$(count_matches "^'LinearEvidencePattern\." "$tmp/audit")
-[[ $reports -eq 18 ]] || gate_fail "expected 18 LinearEvidencePattern axiom reports, got $reports"
+[[ $reports -eq 19 ]] || gate_fail "expected 19 LinearEvidencePattern axiom reports, got $reports"
 if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/audit";then exit 1;fi
 printf 'import LinearEvidencePattern\n#eval LinearEvidencePattern.rows\n' >"$tmp/rows.lean"
 lean4 "$tmp/rows.lean" >"$tmp/reference"
@@ -402,4 +402,142 @@ reject E478
 sed 's/items::Item { id:i, ../Item { id:i, secret:_/' "$tmp/qualified" >"$file"
 reject E259
 echo 'Tuple coverage, guard mutation, generic records, imports and epistemic blocks passed'
+# Lower projections from their checked field types, including generic
+# instantiations and the slot indirection of a borrowed record.
+cat >"$file" <<'SIO'
+struct Inner<T> { n:T }
+struct Outer { inner:Inner<f64> }
+fn test(p:Outer) -> i64 {
+    match p { Outer { inner:Inner { n:x } } => (x+x) as i64 }
+}
+fn main() -> i64 with IO {
+    let i:Inner<f64> = Inner { n:3.5 }
+    let w = Outer { inner:i }
+    print_int(test(w)) print("\n") 0
+}
+SIO
+check 7
+cat >"$file" <<'SIO'
+struct Inner { n:i64 }
+struct Outer { inner:&Inner }
+fn test(p:Outer) -> i64 {
+    match p { Outer { inner:Inner { n:x } } => x }
+}
+fn main() -> i64 with IO {
+    let i = Inner { n:7 }
+    let w = Outer { inner:&i }
+    print_int(test(w)) print("\n") 0
+}
+SIO
+check 7
+cat >"$file" <<'SIO'
+enum E { A { n:i64 }, B { n:i64 } }
+struct A { n:i64 }
+struct Holder { e:E }
+fn test(h:Holder) -> i64 {
+    match h { Holder { e:E::A { n:x } } => x, _ => 7 }
+}
+fn main() -> i64 with IO {
+    let h = Holder { e:E::B { n:42 } }
+    print_int(test(h)) print("\n") 0
+}
+SIO
+reject E478
+cat >"$file" <<'SIO'
+struct Tag { ok:bool }
+linear struct Resource { n:i64 }
+fn take(r:Resource) -> i64 { r.n }
+fn main() -> i64 with Mut {
+    var t = false
+    let r = Resource { n:3 }
+    match t {
+      true => take(r),
+      false if { t = true; false } => take(r),
+      false => take(r),
+    }
+}
+SIO
+reject E040
+cat >"$file" <<'SIO'
+struct Other { n:i64 }
+struct Inner { n:i64 }
+struct Outer { f:Inner }
+fn main() -> i64 with Epistemic {
+    let c = deferral_reason({
+        let o = Outer { f:Inner { n:2 } }
+        let x = match o { Outer { f:Other { n:v } } => v }
+        measure(x, uncertainty: 0.0)
+    })
+    0
+}
+SIO
+reject E478
+cat >"$file" <<'SIO'
+use items::*
+struct Outer { f:Item }
+fn bad(d:Deferred<i64>) -> i64 with Epistemic {
+    let c = deferral_reason({
+        let o = Outer { f:issue(3) }
+        let x = match o { Outer { f:Item { secret:n, .. } } => n }
+        d
+    })
+    0
+}
+fn main() -> i64 { 0 }
+SIO
+reject E259
+cat >"$file" <<'SIO'
+struct P { flag:&bool }
+fn pick(p:P) -> i64 {
+    match p { P { flag:x } => match x { true => 3, false => 7 } }
+}
+fn main() -> i64 with IO {
+    let a = false
+    print_int(pick(P { flag:&a })) print("\n") 0
+}
+SIO
+check 7
+cat >"$file" <<'SIO'
+const A:i64 = 1
+fn rate(x:i64,y:i64) -> i64 { x/y }
+enum Tag { A, B }
+linear struct Resource { n:i64 }
+fn bad(r:EvidenceAttempt<rate,S42>,d:Deferred<i64>) -> i64 with Epistemic {
+    let c = deferral_reason({
+        let i = match r { A => 42 }
+        d
+    })
+    0
+}
+fn main() -> i64 { 0 }
+SIO
+reject E478
+cat >"$file" <<'SIO'
+enum Tag { A, B }
+linear struct Resource { n:i64 }
+fn bad(d:Deferred<i64>) -> i64 with Epistemic {
+    let c = deferral_reason({
+        let r = match Tag::B { Tag::A => Resource { n:42 } }
+        let i = r.n
+        d
+    })
+    0
+}
+fn main() -> i64 { 0 }
+SIO
+reject E280
+cat >"$file" <<'SIO'
+enum Tag { A, B }
+linear struct Resource { n:i64 }
+fn bad(d:Deferred<i64>) -> i64 with Epistemic {
+    let c = deferral_reason({
+        let r = Resource { n:42 }
+        let i = match r { (x,) => 42 }
+        d
+    })
+    0
+}
+fn main() -> i64 { 0 }
+SIO
+reject E478
 echo "LINEAR_PATTERN_OK accepted=$yes rejected=$no module_visibility=passed"
