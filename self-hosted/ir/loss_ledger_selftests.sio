@@ -10,6 +10,7 @@ module ir::loss_ledger_selftests
 use ir::ir::*
 use parser::ast::*
 use ir::loss_ledger::*
+use lexer::span::{srcmap_begin_file}
 
 // ============================================================================
 // Self-tests
@@ -857,6 +858,106 @@ fn ll_test_literal_notes() -> i64 with IO, Mut, Panic, Div, Alloc {
     0
 }
 
+// The note the parser makes: by source-map id, without a string.  A file that
+// is lexed again gets a new id and the same path, and is the same file.
+fn ll_test_literal_src() -> i64 with IO, Mut, Panic, Div, Alloc {
+    let hex = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+    let head = "pharos-ledger\t2\ncompiler\tv\noptimize\t0\ncache\tbypassed\nelf_sha256\t" + hex + "\nstage\t100\tfrontend\tcensus\tloss-free\t53\nstage\t110\tlowering\tcensus\tloss-free\t53\nstage\t130\tcodegen\tcensus\tloss-free\t53\n"
+    let a1 = srcmap_begin_file("t8/src_a.sio")
+    let b1 = srcmap_begin_file("t8/src_b.sio")
+    let a2 = srcmap_begin_file("t8/src_a.sio")
+    if a1 <= 0 || b1 <= 0 || a2 <= 0 || a1 == a2 { return ll_test_fail("literal src: the source map gave no ids") }
+    // inactive: nothing is counted
+    ll_configure("", -1, 0)
+    ll_note_literal_src(1, a1, 1, 1)
+    if LL_LIT_INEXACT != 0 || LL_LF_N != 0 { return ll_test_fail("literal src: inactive recorded something") }
+    ll_configure("x", -1, 0)
+    ll_note_literal_src(1, a1, 3, 7)
+    ll_note_literal_src(0, a1, 4, 7)
+    ll_note_literal_src(1, b1, 3, 7)
+    // the second parse of a, and a consumer that notes the same token twice
+    ll_note_literal_src(1, a2, 3, 7)
+    ll_note_literal_src(1, a2, 3, 7)
+    ll_note_literal_src(0, a2, 4, 7)
+    ll_note_literal_src(2, a2, 9, 2)
+    // the same file through the string interface is the same file
+    ll_note_literal(1, "t8/src_a.sio", 3, 7)
+    // an id the source map does not hold: an unknown file, never merged
+    ll_note_literal_src(1, 0, 5, 5)
+    ll_note_literal_src(1, 0, 5, 5)
+    ll_note_literal_src(1, 999999, 5, 5)
+    if LL_LIT_EXACT != 1 || LL_LIT_INEXACT != 5 || LL_LIT_UNDET != 1 || LL_LF_N != 3 || ll_overflowed() {
+        return ll_test_fail("literal src: counts")
+    }
+    ll_record_route_stages(false)
+    let s = ll_render(hex, false, "v")
+    let want = head + "literal\tinexact\t<unknown>\t5\t5\nliteral\tinexact\t<unknown>\t5\t5\nliteral\tinexact\t<unknown>\t5\t5\nliteral\tinexact\tt8/src_a.sio\t3\t7\nliteral\tundetermined\tt8/src_a.sio\t9\t2\nliteral\tinexact\tt8/src_b.sio\t3\t7\nliterals\texact=1\tinexact=5\tundetermined=1\tlisted=6\nverdict\tloss-free\t53\tbasis=census\tbudget=none\tADMITTED\n"
+    if !str_eq(s, want) {
+        print(s)
+        return ll_test_fail("literal src: rendered section")
+    }
+    0
+}
+
+// The note under error[E448] names the structure that overflowed first.
+fn ll_test_overflow_note(m: &! IrModule) -> i64 with IO, Mut, Panic, Div, Alloc {
+    ll_configure("x", -1, 0)
+    if str_len(ll_overflow_note()) != 0 { return ll_test_fail("overflow note: nothing overflowed") }
+    // the event list
+    ll_set_event_capacity(1)
+    ll_stage_event(111, -1, -1, 1, 53)
+    ll_stage_event(113, -1, -1, 4, 0)
+    if !str_eq(ll_overflow_note(), "the loss ledger overflowed its capacity of 1 event(s)") {
+        print(ll_overflow_note())
+        return ll_test_fail("overflow note: event list")
+    }
+    // the first cause stays: a literal overflow after it does not rename it
+    LL_LIT_SEEN_CAP = 0
+    ll_note_literal(1, "a.sio", 1, 1)
+    if !str_eq(ll_overflow_note(), "the loss ledger overflowed its capacity of 1 event(s)") { return ll_test_fail("overflow note: first cause") }
+    // the set of literal positions: full at its capacity, refused, and named
+    ll_configure("x", 5, 0)
+    if LL_LIT_SEEN_CAP != 786432 { return ll_test_fail("overflow note: ll_configure must restore the position capacity") }
+    LL_LIT_SEEN_CAP = 2
+    ll_note_literal(1, "a.sio", 1, 1)
+    ll_note_literal(0, "a.sio", 1, 2)
+    ll_note_literal(1, "a.sio", 1, 1)
+    if ll_overflowed() { return ll_test_fail("overflow note: a full set still knows its members") }
+    ll_note_literal(1, "a.sio", 1, 3)
+    ll_record_route_stages(false)
+    if !ll_capacity_overflowed() || !ll_refused() || LL_LIT_INEXACT != 1 { return ll_test_fail("overflow note: a third position must overflow a set of two") }
+    if !str_eq(ll_overflow_note(), "the loss ledger overflowed its set of float-literal positions (capacity 2)") {
+        print(ll_overflow_note())
+        return ll_test_fail("overflow note: literal positions")
+    }
+    if !str_eq(ll_refusal_text(), "composed unaccounted-silence, budget unaccounted-silence; first offending event pass=ledger_overflow fn=-1 site=-1") {
+        return ll_test_fail("overflow note: refusal text")
+    }
+    // the bracket stack
+    ll_configure("x", -1, 0)
+    var d: i64 = 0
+    while d < 17 {
+        ll_pass_begin(3, &(*m), 0)
+        d = d + 1
+    }
+    if !str_eq(ll_overflow_note(), "the loss ledger overflowed its stack of 16 open pass brackets") {
+        print(ll_overflow_note())
+        return ll_test_fail("overflow note: bracket stack")
+    }
+    // a file name that does not fit the table
+    ll_configure("x", -1, 0)
+    var long = "0123456789abcdef"
+    while str_len(long) <= 8192 { long = long + long }
+    ll_note_literal(1, long, 1, 1)
+    if LL_LIT_INEXACT != 0 || !str_eq(ll_overflow_note(), "the loss ledger overflowed its table of float-literal file names (8192 names, 2097152 bytes, 8192 bytes a name)") {
+        print(ll_overflow_note())
+        return ll_test_fail("overflow note: file names")
+    }
+    ll_configure("x", -1, 0)
+    if ll_overflowed() { return ll_test_fail("overflow note: ll_configure must clear the cause") }
+    0
+}
+
 pub fn ll_run_self_tests() -> i64 with IO, Mut, Panic, Div, Alloc {
     var failures: i64 = 0
     failures = failures + ll_test_compose()
@@ -873,6 +974,8 @@ pub fn ll_run_self_tests() -> i64 with IO, Mut, Panic, Div, Alloc {
     failures = failures + ll_test_sha256()
     failures = failures + ll_test_literal_class()
     failures = failures + ll_test_literal_notes()
+    failures = failures + ll_test_literal_src()
+    failures = failures + ll_test_overflow_note(&! m)
     ll_configure("", -1, 0)
     failures
 }

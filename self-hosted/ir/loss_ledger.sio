@@ -18,6 +18,9 @@
 // Capacity overflow, a stack overflow of brackets, an unbalanced bracket, or
 // an event that belongs to no stage sets a flag that ll_overflowed() reports;
 // the caller must refuse the compilation.  Nothing is ever truncated silently.
+// LL_OVERFLOW holds the structure that overflowed first: 1 the event list,
+// 2 the bracket stack, 3 the stage table, 4 the table of literal file names,
+// 5 the set of literal positions (ll_overflow_note names it).
 //
 // The ledger names the ELF by SHA-256.  The digest is computed here, by
 // reading the finished file back in 256 KiB blocks: the backend has four ELF
@@ -34,6 +37,7 @@ module ir::loss_ledger
 
 use ir::ir::*
 use parser::ast::*
+use lexer::span::{srcmap_path_len, srcmap_path_byte}
 use crypto::sha256::{SHA256State, SHA256Digest, sha256_init, sha256_update_byte, sha256_finalize, sha256_digest_byte}
 
 // ============================================================================
@@ -82,6 +86,7 @@ pub var LL_MISUSE: i64 = 0
 // file * 2^50 + line * 2^25 + col, 0 = empty, at most 3/4 full).
 pub var LL_LIT_SEEN: [i64; 1048576] = [0; 1048576]
 pub var LL_LIT_SEEN_N: i64 = 0
+pub var LL_LIT_SEEN_CAP: i64 = 786432
 pub var LL_LIT_EXACT: i64 = 0
 pub var LL_LIT_INEXACT: i64 = 0
 pub var LL_LIT_UNDET: i64 = 0
@@ -91,12 +96,16 @@ pub var LL_LIT_FILE: [i64; 65536] = [0; 65536]
 pub var LL_LIT_LINE: [i64; 65536] = [0; 65536]
 pub var LL_LIT_COL: [i64; 65536] = [0; 65536]
 pub var LL_LF_N: i64 = 0
-pub var LL_LF_LAST: i64 = -1
 pub var LL_LF_OFF: [i64; 8192] = [0; 8192]
 pub var LL_LF_LEN: [i64; 8192] = [0; 8192]
 pub var LL_LF_RANK: [i64; 8192] = [0; 8192]
 pub var LL_LF_BYTES: [i8; 2097152] = [0; 2097152]
 pub var LL_LF_USED: i64 = 0
+// The name being interned, and the source-map id whose file was interned last
+// (LL_LF_SRC_F: its index, or -2 when the source map has no path for it).
+pub var LL_LF_TMP: [i8; 8192] = [0; 8192]
+pub var LL_LF_SRC: i64 = -1
+pub var LL_LF_SRC_F: i64 = -1
 
 // Render buffer and merge-sort scratch.
 pub var LL_OUT: [i8; 16777216] = [0; 16777216]
@@ -320,9 +329,10 @@ pub fn ll_reset() with Mut, Panic, Div {
     LL_LIT_UNDET = 0
     LL_LIT_N = 0
     LL_LF_N = 0
-    LL_LF_LAST = -1
     LL_LF_USED = 0
+    LL_LF_SRC = -1
     LL_LIT_SEEN_N = 0
+    LL_LIT_SEEN_CAP = 786432
     i = 0
     while i < 1048576 {
         LL_LIT_SEEN[i as usize] = 0
@@ -356,6 +366,11 @@ pub fn ll_event_count() -> i64 { LL_EV_N }
 
 pub fn ll_overflowed() -> bool { LL_OVERFLOW != 0 || LL_MISUSE != 0 }
 
+// Records a capacity overflow; the first cause is the one reported.
+fn ll_set_overflow(cause: i64) with Mut {
+    if LL_OVERFLOW == 0 { LL_OVERFLOW = cause }
+}
+
 // The capacity part of ll_overflowed(): events, bracket depth or stage table.
 pub fn ll_capacity_overflowed() -> bool { LL_OVERFLOW != 0 }
 
@@ -374,7 +389,7 @@ pub fn ll_set_event_capacity(n: i64) with Mut {
 
 fn ll_append_event(pass_id: i64, fi: i64, site: i64, count: i64, rank: i64, bits: i64) -> i64 with Mut, Panic, Div {
     if LL_EV_N >= LL_EV_CAP {
-        LL_OVERFLOW = 1
+        ll_set_overflow(1)
         return -1
     }
     let e = LL_EV_N
@@ -434,7 +449,7 @@ fn ll_frame_push(pass_id: i64, fi: i64, dig: i64) with Mut, Panic, Div {
         LL_S_FREE[sp as usize] = 0
         LL_S_LOSSY[sp as usize] = 0
     } else {
-        LL_OVERFLOW = 1
+        ll_set_overflow(2)
     }
     LL_SP = sp + 1
 }
@@ -595,46 +610,43 @@ pub fn ll_literal_class(mantissa: i64, exp10: i64, tail_nonzero: bool) -> i64 wi
     0
 }
 
-fn ll_lf_is(f: i64, file: string, n: i64) -> bool with Mut, Panic, Div {
-    if LL_LF_LEN[f as usize] != n { return false }
-    let off = LL_LF_OFF[f as usize]
-    var i: i64 = 0
-    while i < n {
-        var c = (str_char_at(file, i) as i64) & 255
-        if c < 32 || c == 127 { c = 63 }
-        if ((LL_LF_BYTES[(off + i) as usize] as i64) & 255) != c { return false }
-        i = i + 1
-    }
-    true
-}
-
-// Index of the file name in the table, interning it; -1 when the table is
-// full, which is a capacity overflow.  A control byte is stored as `?`, so
-// that a name cannot break a line.
-fn ll_lf_intern(file: string) -> i64 with Mut, Panic, Div {
-    let n = str_len(file)
-    if LL_LF_LAST >= 0 && ll_lf_is(LL_LF_LAST, file, n) { return LL_LF_LAST }
+// Index of the name LL_LF_TMP[0..n) in the file table, interning it; -1 when
+// the table is full, which is a capacity overflow.
+fn ll_lf_intern(n: i64) -> i64 with Mut, Panic, Div {
     var f: i64 = 0
-    while f < LL_LF_N && !ll_lf_is(f, file, n) { f = f + 1 }
-    if f == LL_LF_N {
-        if f >= 8192 || LL_LF_USED + n > 2097152 {
-            LL_OVERFLOW = 1
-            return -1
-        }
-        LL_LF_OFF[f as usize] = LL_LF_USED
-        LL_LF_LEN[f as usize] = n
+    var found: bool = false
+    while f < LL_LF_N && !found {
+        found = LL_LF_LEN[f as usize] == n
         var i: i64 = 0
-        while i < n {
-            var c = (str_char_at(file, i) as i64) & 255
-            if c < 32 || c == 127 { c = 63 }
-            LL_LF_BYTES[(LL_LF_USED + i) as usize] = c as i8
+        while found && i < n {
+            if LL_LF_BYTES[(LL_LF_OFF[f as usize] + i) as usize] != LL_LF_TMP[i as usize] { found = false }
             i = i + 1
         }
-        LL_LF_USED = LL_LF_USED + n
-        LL_LF_N = f + 1
+        if !found { f = f + 1 }
     }
-    LL_LF_LAST = f
+    if found { return f }
+    if f >= 8192 || LL_LF_USED + n > 2097152 {
+        ll_set_overflow(4)
+        return -1
+    }
+    LL_LF_OFF[f as usize] = LL_LF_USED
+    LL_LF_LEN[f as usize] = n
+    var k: i64 = 0
+    while k < n {
+        LL_LF_BYTES[(LL_LF_USED + k) as usize] = LL_LF_TMP[k as usize]
+        k = k + 1
+    }
+    LL_LF_USED = LL_LF_USED + n
+    LL_LF_N = f + 1
     f
+}
+
+// One byte of a file name into LL_LF_TMP.  A control byte is stored as `?`,
+// so that a name cannot break a line.
+fn ll_lf_tmp_put(i: i64, byte: i64) with Mut, Panic, Div {
+    var c = byte & 255
+    if c < 32 || c == 127 { c = 63 }
+    LL_LF_TMP[i as usize] = c as i8
 }
 
 // True when this position was counted before; otherwise remembers it.  A set
@@ -645,8 +657,8 @@ fn ll_lit_seen(key: i64) -> bool with Mut, Panic, Div {
         if LL_LIT_SEEN[p as usize] == key { return true }
         p = (p + 1) & 1048575
     }
-    if LL_LIT_SEEN_N >= 786432 {
-        LL_OVERFLOW = 1
+    if LL_LIT_SEEN_N >= LL_LIT_SEEN_CAP {
+        ll_set_overflow(5)
         return true
     }
     LL_LIT_SEEN[p as usize] = key
@@ -654,28 +666,26 @@ fn ll_lit_seen(key: i64) -> bool with Mut, Panic, Div {
     false
 }
 
-// One float literal.  cls: 0 exact, 1 inexact, 2 undetermined.  All three are
-// counted; 1 and 2 get a line, up to 65536 lines (the first noted).
-//
-// A literal is its position: the compiler parses a file more than once in one
-// compilation (measured 2027-01-01: the main file three times, or twice when
-// it has imports), and a position noted again is not counted again.  An empty
-// file name says the caller does not know the file: it is written `<unknown>`
-// and its notes are never merged, because two such files can share a position
-// (so a literal there may be counted once per parse).  The same holds for a
-// line or column outside 1..2^25-1 and 0..2^25-1, which no file the lexer
-// accepts (at most 2^24 bytes) can produce.
-pub fn ll_note_literal(cls: i64, file: string, line: i64, col: i64) with Mut, Panic, Div {
-    if LL_ACTIVE == 0 { return }
+// Counts the literal of class cls at (file f, line, col).  f = -1: the file
+// table is full, nothing is counted and the compilation is refused.  f = -2:
+// the file is not known; it is written `<unknown>` and never merged.
+fn ll_lit_count(cls: i64, f0: i64, line: i64, col: i64) with Mut, Panic, Div {
     if cls < 0 || cls > 2 {
         LL_MISUSE = 1
         return
     }
-    let known = str_len(file) > 0
-    var f: i64 = 0
-    if known { f = ll_lf_intern(file) } else { f = ll_lf_intern("<unknown>") }
+    var f = f0
+    if f == -2 {
+        let u = "<unknown>"
+        var i: i64 = 0
+        while i < 9 {
+            ll_lf_tmp_put(i, str_char_at(u, i) as i64)
+            i = i + 1
+        }
+        f = ll_lf_intern(9)
+    }
     if f < 0 { return }
-    if known && line >= 1 && line < 33554432 && col >= 0 && col < 33554432 {
+    if f0 >= 0 && line >= 1 && line < 33554432 && col >= 0 && col < 33554432 {
         if ll_lit_seen(f * 1125899906842624 + line * 33554432 + col) { return }
     }
     if cls == 0 {
@@ -690,6 +700,62 @@ pub fn ll_note_literal(cls: i64, file: string, line: i64, col: i64) with Mut, Pa
     LL_LIT_LINE[k as usize] = line
     LL_LIT_COL[k as usize] = col
     LL_LIT_N = k + 1
+}
+
+// One float literal.  cls: 0 exact, 1 inexact, 2 undetermined.  All three are
+// counted; 1 and 2 get a line, up to 65536 lines (the first noted).
+//
+// A literal is its position: the compiler parses a file more than once in one
+// compilation (measured 2027-01-01: the main file three times, or twice when
+// it has imports), and the parser notes a literal wherever it converts one, so
+// a position noted again is not counted again.  An empty file name says the
+// caller does not know the file: it is written `<unknown>` and its notes are
+// never merged, because two such files can share a position (so a literal
+// there may be counted once per parse).  The same holds for a line or column
+// outside 1..2^25-1 and 0..2^25-1, which no file the lexer accepts (at most
+// 2^24 bytes) can produce.  A name longer than 8192 bytes does not fit the
+// file table and is a capacity overflow.
+pub fn ll_note_literal(cls: i64, file: string, line: i64, col: i64) with Mut, Panic, Div {
+    if LL_ACTIVE == 0 { return }
+    let n = str_len(file)
+    var f: i64 = -2
+    if n > 8192 {
+        ll_set_overflow(4)
+        f = -1
+    } else if n > 0 {
+        var i: i64 = 0
+        while i < n {
+            ll_lf_tmp_put(i, str_char_at(file, i) as i64)
+            i = i + 1
+        }
+        f = ll_lf_intern(n)
+    }
+    ll_lit_count(cls, f, line, col)
+}
+
+// The same note for the parser, which must not allocate where it converts a
+// token: the file is the path the source map (lexer::span) holds for id `src`,
+// exactly as the compiler opened it, so that every parse of a file names it
+// alike.  An id without a path, or a path longer than 8192 bytes, is an
+// unknown file.  The id of the last note is remembered; ids are not reused
+// while recording (only the warm-cache route rolls the source map back, and a
+// recording compilation does not take it).
+pub fn ll_note_literal_src(cls: i64, src: i64, line: i64, col: i64) with Mut, Panic, Div {
+    if LL_ACTIVE == 0 { return }
+    if src != LL_LF_SRC {
+        LL_LF_SRC = src
+        LL_LF_SRC_F = -2
+        let n = srcmap_path_len(src)
+        if n > 0 && n <= 8192 {
+            var i: i64 = 0
+            while i < n {
+                ll_lf_tmp_put(i, srcmap_path_byte(src, i))
+                i = i + 1
+            }
+            LL_LF_SRC_F = ll_lf_intern(n)
+        }
+    }
+    ll_lit_count(cls, LL_LF_SRC_F, line, col)
 }
 
 // ============================================================================
@@ -719,7 +785,7 @@ pub fn ll_stage_record(stage_id: i64, basis: i64, rank: i64, bits: i64) with Mut
         i = i + 1
     }
     if LL_ST_N >= 32 {
-        LL_OVERFLOW = 1
+        ll_set_overflow(3)
         return
     }
     let n = LL_ST_N
@@ -1035,6 +1101,30 @@ pub fn ll_refusal_text() -> string with Mut, Panic, Div, Alloc {
         ll_put_i64(LL_EV_FN[off as usize])
         ll_put_str(" site=")
         ll_put_i64(LL_EV_SITE[off as usize])
+    }
+    str_from_bytes(LL_OUT, LL_OUT_N)
+}
+
+// What overflowed, for the note under error[E448]: "the loss ledger overflowed
+// its ..."; "" when no capacity was exceeded.
+pub fn ll_overflow_note() -> string with Mut, Panic, Div, Alloc {
+    if LL_OVERFLOW == 0 { return "" }
+    LL_OUT_N = 0
+    ll_put_str("the loss ledger overflowed its ")
+    if LL_OVERFLOW == 1 {
+        ll_put_str("capacity of ")
+        ll_put_i64(LL_EV_CAP)
+        ll_put_str(" event(s)")
+    } else if LL_OVERFLOW == 2 {
+        ll_put_str("stack of 16 open pass brackets")
+    } else if LL_OVERFLOW == 3 {
+        ll_put_str("table of 32 stage records")
+    } else if LL_OVERFLOW == 4 {
+        ll_put_str("table of float-literal file names (8192 names, 2097152 bytes, 8192 bytes a name)")
+    } else {
+        ll_put_str("set of float-literal positions (capacity ")
+        ll_put_i64(LL_LIT_SEEN_CAP)
+        ll_put_str(")")
     }
     str_from_bytes(LL_OUT, LL_OUT_N)
 }

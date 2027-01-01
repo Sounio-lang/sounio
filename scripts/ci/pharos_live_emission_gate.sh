@@ -34,7 +34,13 @@
 #      float literals are `0.5` and `2.0` lists none; a literal of an imported
 #      module is listed with that module's file; two runs give the same
 #      section, and so does a recording build that hits the typecheck-clean
-#      cache (step 6); tools/pharos/pharos_ledger.sio accepts the ledgers.
+#      cache (step 6); tools/pharos/pharos_ledger.sio accepts the ledgers;
+#  11. the literal census: a float literal is counted wherever the parser
+#      converts one, not only in an expression -- a refinement bound (first and
+#      second), a Knowledge epsilon (`epsilon` and the glyph), an ontology
+#      property bound, the three numbers of a study, a `require` threshold, an
+#      audit metric; and the parser sources still have the float-literal sites
+#      this gate knows, so that a new consumer cannot appear unnoticed.
 #
 # Usage: bash scripts/ci/pharos_live_emission_gate.sh [--madaros PATH]
 # PATH is a raw Madaros binary (bin/madaros refuses -O, bin/madaros:682).
@@ -491,5 +497,129 @@ want_two="$(printf 'literal\tinexact\t%s\t6\t%s\nliterals\texact=2\tinexact=1\tu
   || gate_fail "two.rec: with warm caches the literal section differs"
 accepted two "${TMP}/two.ref.ledger" "${TMP}/two.ref.elf"
 
-echo "PHAROS_LIVE_EMISSION_GATE_OK ledgers=10 usage_errors=10 lowering_events=3 cache_bypass=1 literal_sections=4 small_elf_mode_without_flag=${TINY_PLAIN_MODE} madaros=${MADAROS}"
+# --- 11. The literal census ---------------------------------------------------------
+#
+# Parser::current() is the one place a FloatLit token is converted, and it
+# notes the literal in the ledger; every consumer that reads
+# `current().float_value` is covered there. This program has one inexact
+# literal, with a text of its own, in each position outside an expression that
+# an ordinary program can reach, in source order:
+#   0.11        refinement bound                      parser/types.sio
+#   0.22 0.33   refinement, first and second bound    parser/types.sio
+#   0.44        Knowledge epsilon, `epsilon`          parser/types.sio
+#   0.55        Knowledge epsilon, the glyph          parser/types.sio
+#   0.66 0.77   ontology property bound, also negated parser/items.sio
+#   0.88 0.99 0.13  study power, effect size, alpha   parser/items.sio, which
+#               converts them with its own reader (study_parse_name_f64) and
+#               notes them itself
+#   0.17        `require` threshold of a policy       parser/items.sio
+#   0.19        audit metric                          parser/items.sio
+# Not reachable from a program that builds (measured 2027-01-01): the
+# threshold of `Knowledge[T where { .. }]` (parser/types.sio,
+# parse_knowledge_constraint) -- the checker refuses every such type with E269.
+# It converts through current() like the others.
+# Not conversions, and not counted: the float value of a `claim` field is kept
+# as text, and the body of a `validation` item is skipped token by token.
+cat > "${TMP}/sites.sio" <<'EOF'
+fn keep(x: { v: f64 | v >= 0.11 }) -> f64 { x }
+fn unit(x: { p: f64 | p >= 0.22 && p <= 0.33 }) -> f64 { x }
+fn eps_ascii(v: Knowledge[f64, epsilon < 0.44]) -> f64 with Epistemic { v.value }
+fn eps_glyph(v: Knowledge[f64, ε < 0.55]) -> f64 with Epistemic { v.value }
+
+ontology SiteOntology {
+    class Compound {
+        property potency: f64 where potency > 0.66
+        property shift: f64 where shift > -0.77
+    }
+}
+
+study SiteStudy {
+    title: "literal sites"
+    design: parallel_rct
+    participants {
+        sample_size: 60
+        power: 0.88
+    }
+    outcomes {
+        primary: endpoint_a
+    }
+    analysis {
+        hypothesis H1 {
+            outcome: endpoint_a
+            direction: greater
+            effect_size: 0.99
+        }
+        alpha: 0.13
+        correction: bonferroni
+    }
+}
+
+deferral_policy SitePolicy for i64 route pharmacy_review {
+    require max_tail_risk >= 0.17
+}
+
+audit SiteAudit for i64 {
+    metrics {
+        max_tail_risk: 0.19
+    }
+}
+
+fn main() -> i64 with IO, Mut, Panic, Div {
+    let y: f64 = keep(0.5) + unit(0.25)
+    print_int(f64_to_bits(y) as i64)
+    print("\n")
+    0
+}
+EOF
+ok_build sites.plain "${TMP}/sites.sio" "${TMP}/sites.plain.elf"
+ok_build sites.rec "${TMP}/sites.sio" "${TMP}/sites.elf" --emit-loss-ledger "${TMP}/sites.ledger"
+bound "${TMP}/sites.ledger" "${TMP}/sites.elf" sites
+cmp -s "${TMP}/sites.elf" "${TMP}/sites.plain.elf" || gate_fail "sites: the ELF differs when --emit-loss-ledger is given"
+want_sites=""
+for lit in 0.11 0.22 0.33 0.44 0.55 0.66 0.77 0.88 0.99 0.13 0.17 0.19; do
+  s_line="$(grep -n -m1 -F "${lit}" "${TMP}/sites.sio" | cut -d: -f1)"
+  # Byte column: the glyph line has a two-byte character before its literal.
+  s_col="$(LC_ALL=C awk -v n="${s_line}" -v t="${lit}" 'NR==n {print index($0, t)}' "${TMP}/sites.sio")"
+  want_sites+="$(printf 'literal\tinexact\t%s\t%s\t%s' "${TMP}/sites.sio" "${s_line}" "${s_col}")"$'\n'
+done
+want_sites+=$'literals\texact=2\tinexact=12\tundetermined=0\tlisted=12'
+[[ "$(literal_section "${TMP}/sites.ledger")" == "${want_sites}" ]] \
+  || { diff <(printf '%s\n' "${want_sites}") <(literal_section "${TMP}/sites.ledger") >&2 || true
+       gate_fail "sites: a float literal outside an expression is not counted (expected on the left, ledger on the right)"; }
+accepted sites "${TMP}/sites.ledger" "${TMP}/sites.elf"
+
+# The sources. Each number is the count of lines of code (not comments) that
+# match, as of the commit that wrote this step. A different count means a
+# float-literal site was added or removed: check that the new site converts
+# through Parser::current() or calls parser_ll_note_float, add it to the
+# program above if a program can reach it, and then update the number.
+#   exprs.sio  FloatLit 3: parse_primary -> parse_float_literal, and two
+#              lookaheads inside parse_c99_hex_float_literal
+#   types.sio  FloatLit 5: two refinement bounds, the Knowledge constraint, two
+#              epsilon bounds -- all read current().float_value
+#   items.sio  FloatLit 5: audit value, `require` threshold, property bound
+#              (current().float_value); study value (own reader, noted);
+#              claim value (text, not converted)
+#   parser.sio parser_parse_float_token( 3: its definition, Parser::current(),
+#              and parser_ll_note_float
+#   items.sio  study_parse_name_f64( 2: its definition and its one caller
+site_census() {
+  local file="self-hosted/parser/$1" pattern="$2" want="$3" got
+  require_file "${file}"
+  got="$(grep -v '^[[:space:]]*//' "${file}" | grep -c -F -- "${pattern}" || true)"
+  [[ "${got}" == "${want}" ]] \
+    || gate_fail "literal census: ${file} has ${got} line(s) with '${pattern}', this gate knows ${want}; a float-literal site was added or removed (see the comment above site_census in ${BASH_SOURCE[0]})"
+}
+site_census exprs.sio 'TokenKind::FloatLit' 3
+site_census types.sio 'TokenKind::FloatLit' 5
+site_census items.sio 'TokenKind::FloatLit' 5
+for f in patterns.sio stmts.sio mod.sio projections.sio recovery.sio ast.sio f128_literal.sio; do
+  site_census "${f}" 'TokenKind::FloatLit' 0
+done
+site_census parser.sio 'parser_parse_float_token(' 3
+site_census items.sio 'study_parse_name_f64(' 2
+grep -v '^[[:space:]]*//' self-hosted/parser/parser.sio | grep -A3 -F 'tok.float_value = parser_parse_float_token(' | grep -qF 'parser_ll_note_float(self.pos, true)' \
+  || gate_fail "literal census: Parser::current() no longer notes the literal right after it converts the token"
+
+echo "PHAROS_LIVE_EMISSION_GATE_OK ledgers=10 usage_errors=10 lowering_events=3 cache_bypass=1 literal_sections=4 literal_sites=12 small_elf_mode_without_flag=${TINY_PLAIN_MODE} madaros=${MADAROS}"
 gate_pass "pharos_live_emission_gate"

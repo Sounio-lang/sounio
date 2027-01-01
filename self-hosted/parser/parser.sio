@@ -6,8 +6,8 @@ use parser::ast::*
 use lexer::token::*
 use lexer::cursor::*
 use lexer::tables::{keyword_lookup}
-use lexer::span::{srcmap_current, srcmap_path_len, srcmap_path_byte}
-use ir::loss_ledger::{ll_active, ll_literal_class, ll_note_literal}
+use lexer::span::{srcmap_current}
+use ir::loss_ledger::{ll_active, ll_literal_class, ll_note_literal_src}
 
 // Token storage lives in the parallel scalar arrays below, outside Parser state.
 // (A `[Token; 2097152]` global, PARSER_TOKENS, used to sit here unread: nothing
@@ -2094,17 +2094,13 @@ fn parser_parse_float_token_big(start: i64, end: i64) -> f64 with Mut, Panic, Di
 // Pharos Live: what the last call of parser_parse_float_token read -- the
 // token's start offset, the decimal significand, the decimal exponent, and 1
 // when the pair is not the literal's value (digits the significand could not
-// hold, an exponent too long to trust, or a hex-float). The function runs more
-// than once for one literal, so it only leaves these; parser_ll_note_float
-// reports them, once, and only for the token they were read from.
+// hold, an exponent too long to trust, or a hex-float). The function only
+// leaves these; parser_ll_note_float reports them, for the token they were
+// read from.
 var PARSER_LL_AT: i64 = -1
 var PARSER_LL_SIG: i64 = 0
 var PARSER_LL_DEXP: i64 = 0
 var PARSER_LL_TAIL: i64 = 0
-// The source-map id the file name below was read for, and that name.
-var PARSER_LL_SRC: i64 = -1
-var PARSER_LL_FILE: string = ""
-var PARSER_LL_NAME: [i8; 8192] = [0; 8192]
 
 // Decimal -> binary64 (#1626). Exact significand + decimal exponent, scaled in
 // as few roundings as possible.
@@ -2478,47 +2474,41 @@ pub fn parser_hex_float_tail_ahead(p: Parser) -> bool with Mut, Panic, Div {
 }
 
 // Pharos Live: reports the float literal at token `pos` to the loss ledger.
-// Called once per parse of a literal, by parse_float_literal right after the
-// conversion (decimal = true: the class comes from what
-// parser_parse_float_token left for this token, and is undetermined if it left
-// nothing) and by parse_c99_hex_float_literal (decimal = false: the decimal
-// classifier does not apply, the literal is undetermined).
 //
-// The file is the path the source map holds for the token stream being
-// parsed, exactly as the compiler opened it: the ledger identifies a literal
-// by file, line and column, so the name must be the same on every parse of the
-// file. (srcmap_embed_len would give `stdlib/...`, but it caches per-file
-// state the code generator reads later.) Without an id, or with a path longer
-// than the buffer, the parser knows the line and the column only and passes an
-// empty name.
-pub fn parser_ll_note_float(pos: i64, decimal: bool) with Mut, Panic, Div, Alloc {
+// Parser::current() calls it where it converts a FloatLit token, so every
+// consumer that reads `current().float_value` is covered by construction: an
+// expression literal, a refinement bound, a Knowledge threshold or epsilon, an
+// audit value, a `require` threshold, a property bound. Two consumers do not
+// convert through current() and call it themselves: parse_c99_hex_float_literal
+// (decimal = false: the decimal classifier does not apply, the literal is
+// undetermined) and study_parse_f64_value, which reads the token's text with
+// its own reader. For a decimal token whose digits were not the last ones
+// read, the function reads them itself.
+//
+// A site that notes twice, or a file that is parsed again, is harmless: the
+// ledger counts a position once. It does not allocate (current() has no Alloc
+// effect): the ledger takes the source-map id of the token stream and reads
+// the path from the source map.
+pub fn parser_ll_note_float(pos: i64, decimal: bool) with Mut, Panic, Div {
     if !ll_active() { return }
-    let id = srcmap_current()
-    if id != PARSER_LL_SRC {
-        PARSER_LL_SRC = id
-        PARSER_LL_FILE = ""
-        let n = srcmap_path_len(id)
-        if n > 0 && n <= 8192 {
-            var i: i64 = 0
-            while i < n {
-                PARSER_LL_NAME[i as usize] = srcmap_path_byte(id, i) as i8
-                i = i + 1
-            }
-            PARSER_LL_FILE = str_from_bytes(PARSER_LL_NAME, n)
-        }
-    }
     var cls: i64 = 2
     var line: i64 = 0
     var col: i64 = 0
     if pos >= 0 && pos < 2097152 {
         line = PT_LINE[pos as usize]
         col = PT_COL[pos as usize]
-        if decimal && PARSER_LL_AT == PT_START[pos as usize] {
-            cls = ll_literal_class(PARSER_LL_SIG, PARSER_LL_DEXP, PARSER_LL_TAIL != 0)
+        if decimal {
+            let start = PT_START[pos as usize]
+            if PARSER_LL_AT != start {
+                let _v = parser_parse_float_token(start, PT_END[pos as usize])
+            }
+            if PARSER_LL_AT == start {
+                cls = ll_literal_class(PARSER_LL_SIG, PARSER_LL_DEXP, PARSER_LL_TAIL != 0)
+            }
         }
     }
     PARSER_LL_AT = -1
-    ll_note_literal(cls, PARSER_LL_FILE, line, col)
+    ll_note_literal_src(cls, srcmap_current(), line, col)
 }
 
 impl Parser {
@@ -2531,6 +2521,8 @@ impl Parser {
             tok.int_value = PT_INT_VALUE[self.pos as usize]
             if pt_read_kind(self.pos) == TokenKind::FloatLit {
                 tok.float_value = parser_parse_float_token(PT_START[self.pos as usize], PT_END[self.pos as usize])
+                // Pharos Live: the one place a FloatLit token is converted.
+                parser_ll_note_float(self.pos, true)
             }
             tok.text_len = PT_TEXT_LEN[self.pos as usize]
         }
