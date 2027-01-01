@@ -61,6 +61,8 @@ case ${1:-} in
         sed -n '/^pub struct Span {/,/^}/p' self-hosted/lexer/span.sio
         awk '/^pub (struct|enum) / { printing=1 } printing { print } /^}|^pub struct NodeId / { printing=0 }' self-hosted/parser/ast.sio
         sed -n '/^pub fn empty_path(/,/^}/p; /^pub fn name_eq_lit(/,/^}/p; /^pub fn name_eq(/,/^}/p; /^pub fn empty_name(/,/^}/p; /^pub fn make_name(/,/^}/p; /^pub fn ast_tuple_index(/,/^}/p' self-hosted/parser/ast.sio self-hosted/parser/projections.sio
+        # The record-let marker retains the full constructor path and its terminal name.
+        sed -n '/^fn ast_string_list_nth_name(/,/^}/p; /^var AST_PATH_RANGE_NAME_OVERFLOWED:/p; /^pub fn ast_path_range_name(/,/^}/p' self-hosted/parser/ast.sio
         sed -n '/^pub fn mk_expr(/,/^}/p' self-hosted/parser/parser.sio
         sed -n '/^fn empty_pattern(/,/^}/p' self-hosted/parser/patterns.sio
         sed -n '/^var TPLET_PENDING:/,/^impl Parser {/ { /^impl Parser {/!p; }' self-hosted/parser/stmts.sio

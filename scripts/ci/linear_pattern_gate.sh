@@ -334,6 +334,25 @@ fn main() -> i64 with IO {
 }
 SIO
 check '7 34'
+# Non-integer selectors and standard sums still require a result on every path.
+for selector in '1.0' "'a'";do
+    sed "s/match t { Tag { ok:true }/match $selector { _ if false/" "$tmp/miss" >"$file"
+    reject E477
+done
+sed 's/match t { Tag { ok:true }/match Some(1) { Some(x)/' "$tmp/miss" >"$file"
+reject E477
+cat >"$file" <<'SIO'
+struct Inner { n:i64 }
+struct Wrap<T> { value:T }
+fn test(p:Wrap<Inner>) -> i64 {
+    match p { Wrap { value:Inner { n:x } } => x }
+}
+fn main() -> i64 with IO {
+    let w:Wrap<Inner> = Wrap { value:Inner { n:17 } }
+    print_int(test(w)) print("\n") 0
+}
+SIO
+check 17
 # The epistemic builtins must use the same pattern checker as ordinary blocks.
 cat >"$tmp/lift" <<'SIO'
 struct Other { n:i64 }
