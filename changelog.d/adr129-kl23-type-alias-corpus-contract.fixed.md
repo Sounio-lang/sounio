@@ -1,0 +1,1 @@
+Expand non-generic top-level type aliases during `KL-23` specializer mangling (`specializer.sio`), restore `madaros_operational_contract_gate.sh` markers (`docs/MADAROS_STATUS.md`, `CLAUDE.md`), build `kl14d` `.so` fixtures in `madaros_corpus_regression_gate.sh`, fix 7 `tests/run-pass/` exit codes, and shrink `tests/madaros_corpus_baseline.txt` from 103 to 3. (ADR-129)

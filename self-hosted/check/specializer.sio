@@ -201,6 +201,22 @@ var SPEC_MENTION_SKIP: i64 = 0
 // impl targets). A signature like `fn f(v: &S<i64>)` cannot produce an S;
 // every S value comes from some expression that names S.
 var SPEC_MENTION_EXPR_ONLY: bool = false
+// Non-generic top-level type alias table (KL-23 closure).
+// Uses the proven *mut heap-node spine because global Name/Option<Box<T>>
+// arrays are miscompiled by the lean_single bootstrap seed.
+struct SpecTaNode {
+    name_hash: i64,
+    name: Name,
+    ty: TypeExpr,
+}
+let SPEC_TA_MAX: i64 = 512
+var SPEC_TA_COUNT: i64 = 0
+var SPEC_TA_PTRS: [i64; 512] = [0; 512]
+var SPEC_TA_AMBIGUOUS: [bool; 512] = [false; 512]
+var SPEC_TA_OVERFLOW: bool = false
+var SPEC_TA_HIT_LIMIT: bool = false
+var SPEC_TA_ACTIVE_CTX: i64 = 0
+
 var SPEC_ST_COUNT: i64 = 0
 var SPEC_ST_PTRS: [i64; 256] = [0; 256]
 var SPEC_EMITTED_HASHES: [i64; 64] = [0; 64]
@@ -316,6 +332,16 @@ fn spec_reset_state() with Mut {
     SPEC_BOUND_UNSATISFIED = false
     SPEC_DROPPED_TEMPLATES = 0
     SPEC_DROPPED_SOURCE = 0
+    SPEC_TA_COUNT = 0
+    SPEC_TA_OVERFLOW = false
+    SPEC_TA_HIT_LIMIT = false
+    SPEC_TA_ACTIVE_CTX = 0
+    var ti: i64 = 0
+    while ti < SPEC_TA_MAX {
+        SPEC_TA_PTRS[ti as usize] = 0
+        SPEC_TA_AMBIGUOUS[ti as usize] = false
+        ti = ti + 1
+    }
 }
 
 // True when this pass poisoned a template whose instantiations cannot survive
@@ -1382,42 +1408,274 @@ fn spec_mg_lp(s: string) -> string with Mut, Panic, Div, Alloc {
     str_concat(str_concat(spec_mg_decimal(n), "_"), s)
 }
 
-fn spec_render_type_string(te: TypeExpr) -> string with Mut, Panic, Div, Alloc {
-    if te.kind == TypeExprKind::TypeUnit {
-        return "_Mu"
+fn spec_ta_find(name: Name) -> i64 with Mut, Panic, Div {
+    let h = ast_name_hash(name)
+    var i: i64 = 0
+    while i < SPEC_TA_COUNT {
+        let p = SPEC_TA_PTRS[i as usize] as *mut SpecTaNode
+        if (*p).name_hash == h && name_eq((*p).name, name) {
+            return i
+        }
+        i = i + 1
+    }
+    0 - 1
+}
+
+fn spec_ta_type_eq(a: TypeExpr, b: TypeExpr) -> bool with Mut, Panic, Div {
+    if a.kind != b.kind { return false }
+    if a.kind == TypeExprKind::TypeUnit { return true }
+    if a.kind == TypeExprKind::TypeReference || a.kind == TypeExprKind::TypeRefMut {
+        match a.inner {
+            None => {
+                match b.inner {
+                    None => true
+                    Some(_) => false
+                }
+            }
+            Some(ai) => {
+                match b.inner {
+                    None => false
+                    Some(bi) => spec_ta_type_eq(*ai, *bi)
+                }
+            }
+        }
+    } else if a.kind == TypeExprKind::TypeNamed {
+        if a.path.seg_count != 1 || b.path.seg_count != 1 { return false }
+        if !name_eq(spec_path_single_name(a.path), spec_path_single_name(b.path)) { return false }
+        spec_ta_type_list_eq(a.type_args, b.type_args)
+    } else {
+        false
+    }
+}
+
+fn spec_ta_type_list_eq(a: Option<Box<TypeExprList>>, b: Option<Box<TypeExprList>>) -> bool with Mut, Panic, Div {
+    match a {
+        None => {
+            match b {
+                None => true
+                Some(_) => false
+            }
+        }
+        Some(al) => {
+            match b {
+                None => false
+                Some(bl) => {
+                    if !spec_ta_type_eq((*al).head, (*bl).head) { return false }
+                    spec_ta_type_list_eq((*al).tail, (*bl).tail)
+                }
+            }
+        }
+    }
+}
+
+fn spec_ta_note(name: Name, ty: TypeExpr) with Mut, Panic, Div, Alloc {
+    if spec_name_is_empty(name) { return }
+    if spec_ta_is_builtin(name) { return }
+    if ty.kind == TypeExprKind::TypeRefinement { return }
+    let idx = spec_ta_find(name)
+    if idx >= 0 {
+        if !SPEC_TA_AMBIGUOUS[idx as usize] {
+            let p = SPEC_TA_PTRS[idx as usize] as *mut SpecTaNode
+            if !spec_ta_type_eq((*p).ty, ty) {
+                SPEC_TA_AMBIGUOUS[idx as usize] = true
+            }
+        }
+        return
+    }
+    if SPEC_TA_COUNT >= SPEC_TA_MAX {
+        SPEC_TA_OVERFLOW = true
+        return
+    }
+    let p = heap_alloc(32768) as *mut SpecTaNode
+    (*p).name_hash = ast_name_hash(name)
+    (*p).name = name
+    (*p).ty = ty
+    SPEC_TA_PTRS[SPEC_TA_COUNT as usize] = p as i64
+    SPEC_TA_AMBIGUOUS[SPEC_TA_COUNT as usize] = false
+    SPEC_TA_COUNT = SPEC_TA_COUNT + 1
+}
+
+fn spec_collect_type_aliases(items: Option<Box<ItemList>>) with Mut, Panic, Div, Alloc {
+    var cur = items
+    var done = false
+    while !done {
+        match cur {
+            None => { done = true }
+            Some(list) => {
+                let it = (*list).head
+                if it.kind == ItemKind::ItemTypeAlias {
+                    match it.type_alias_ty {
+                        Some(b) => { spec_ta_note(it.name, *b) }
+                        None => {}
+                    }
+                }
+                cur = (*list).tail
+            }
+        }
+    }
+}
+
+fn spec_ta_is_builtin(name: Name) -> bool with Mut, Panic, Div {
+    name_eq_lit(name, "i8") || name_eq_lit(name, "i16") || name_eq_lit(name, "i32")
+        || name_eq_lit(name, "i64") || name_eq_lit(name, "i128") || name_eq_lit(name, "isize")
+        || name_eq_lit(name, "u8") || name_eq_lit(name, "u16") || name_eq_lit(name, "u32")
+        || name_eq_lit(name, "u64") || name_eq_lit(name, "u128") || name_eq_lit(name, "usize")
+        || name_eq_lit(name, "f32") || name_eq_lit(name, "f64") || name_eq_lit(name, "f128")
+        || name_eq_lit(name, "f256") || name_eq_lit(name, "bool") || name_eq_lit(name, "char")
+        || name_eq_lit(name, "str") || name_eq_lit(name, "string") || name_eq_lit(name, "unit")
+        || name_eq_lit(name, "never") || name_eq_lit(name, "DsepProof")
+}
+
+fn spec_ta_can_expand(name: Name) -> i64 with Mut, Panic, Div {
+    if spec_ta_is_builtin(name) { return 0 - 1 }
+    let idx = spec_ta_find(name)
+    if idx < 0 { return 0 - 1 }
+    if SPEC_TA_AMBIGUOUS[idx as usize] { return 0 - 1 }
+    if SPEC_TA_ACTIVE_CTX != 0 && spec_ctx_tp_index(SPEC_TA_ACTIVE_CTX, ast_name_hash(name)) >= 0 {
+        return 0 - 1
+    }
+    if spec_struct_table_find(name) >= 0 {
+        return 0 - 1
+    }
+    idx
+}
+
+fn spec_ta_needs_expand(te: TypeExpr, depth: i64) -> bool with Mut, Panic, Div {
+    if SPEC_TA_COUNT == 0 || depth > 16 { return false }
+    if te.kind == TypeExprKind::TypeReference || te.kind == TypeExprKind::TypeRefMut {
+        match te.inner {
+            None => false
+            Some(inner) => spec_ta_needs_expand(*inner, depth + 1)
+        }
+    } else if te.kind == TypeExprKind::TypeNamed && te.path.seg_count == 1 {
+        match te.type_args {
+            None => spec_ta_can_expand(spec_path_single_name(te.path)) >= 0
+            Some(args) => spec_ta_list_needs_expand(Some(args), depth + 1)
+        }
+    } else {
+        false
+    }
+}
+
+fn spec_ta_list_needs_expand(opt: Option<Box<TypeExprList>>, depth: i64) -> bool with Mut, Panic, Div {
+    if SPEC_TA_COUNT == 0 || depth > 16 { return false }
+    match opt {
+        None => false
+        Some(list) => {
+            if spec_ta_needs_expand((*list).head, depth) { return true }
+            spec_ta_list_needs_expand((*list).tail, depth)
+        }
+    }
+}
+
+fn spec_expand_type_alias_inner(te: TypeExpr, depth: i64) -> TypeExpr with Mut, Panic, Div, Alloc {
+    if SPEC_TA_COUNT == 0 { return te }
+    if depth > 16 {
+        SPEC_TA_HIT_LIMIT = true
+        return te
     }
     if te.kind == TypeExprKind::TypeReference || te.kind == TypeExprKind::TypeRefMut {
         match te.inner {
+            None => { return te }
+            Some(inner) => {
+                let exp = spec_expand_type_alias_inner(*inner, depth + 1)
+                let out = heap_alloc(32768) as *mut SpecTypeStage
+                (*out).ty = te
+                (*out).ty.inner = Some(Box::new(exp))
+                return (*out).ty
+            }
+        }
+    }
+    if te.kind == TypeExprKind::TypeNamed && te.path.seg_count == 1 {
+        match te.type_args {
+            None => {
+                let idx = spec_ta_can_expand(spec_path_single_name(te.path))
+                if idx >= 0 {
+                    let p = SPEC_TA_PTRS[idx as usize] as *mut SpecTaNode
+                    return spec_expand_type_alias_inner((*p).ty, depth + 1)
+                }
+                return te
+            }
+            Some(args) => {
+                let exp_args = spec_expand_type_alias_list_inner(Some(args), depth + 1)
+                let out = heap_alloc(32768) as *mut SpecTypeStage
+                (*out).ty = te
+                (*out).ty.type_args = exp_args
+                return (*out).ty
+            }
+        }
+    }
+    te
+}
+
+fn spec_expand_type_alias_list_inner(opt: Option<Box<TypeExprList>>, depth: i64) -> Option<Box<TypeExprList>> with Mut, Panic, Div, Alloc {
+    if depth > 16 {
+        SPEC_TA_HIT_LIMIT = true
+        return opt
+    }
+    match opt {
+        None => None
+        Some(list) => Some(Box::new(TypeExprList {
+            head: spec_expand_type_alias_inner((*list).head, depth),
+            tail: spec_expand_type_alias_list_inner((*list).tail, depth),
+        }))
+    }
+}
+
+fn spec_expand_type_alias(te: TypeExpr, depth: i64) -> TypeExpr with Mut, Panic, Div, Alloc {
+    SPEC_TA_HIT_LIMIT = false
+    if !spec_ta_needs_expand(te, depth) { return te }
+    spec_expand_type_alias_inner(te, depth)
+}
+
+fn spec_expand_type_alias_list(opt: Option<Box<TypeExprList>>, depth: i64) -> Option<Box<TypeExprList>> with Mut, Panic, Div, Alloc {
+    SPEC_TA_HIT_LIMIT = false
+    if !spec_ta_list_needs_expand(opt, depth) { return opt }
+    spec_expand_type_alias_list_inner(opt, depth)
+}
+
+fn spec_render_type_string_canon(ety: TypeExpr) -> string with Mut, Panic, Div, Alloc {
+    if ety.kind == TypeExprKind::TypeUnit {
+        return "_Mu"
+    }
+    if ety.kind == TypeExprKind::TypeReference || ety.kind == TypeExprKind::TypeRefMut {
+        match ety.inner {
             None => { return "" }
             Some(b) => {
-                let s = spec_mg_lp(spec_render_type_string(*b))
+                let s = spec_mg_lp(spec_render_type_string_canon(*b))
                 if str_len(s) == 0 { return "" }
-                let tag = if te.kind == TypeExprKind::TypeReference { "_Mr" } else { "_Mw" }
+                let tag = if ety.kind == TypeExprKind::TypeReference { "_Mr" } else { "_Mw" }
                 let out = str_concat(tag, s)
                 if str_len(out) > 380 { return "" }
                 return out
             }
         }
     }
-    if te.kind != TypeExprKind::TypeNamed {
+    if ety.kind != TypeExprKind::TypeNamed {
         return ""
     }
-    if te.path.seg_count != 1 {
+    if ety.path.seg_count != 1 {
         return ""
     }
-    let base = spec_path_single_name(te.path)
-    match te.type_args {
+    let base = spec_path_single_name(ety.path)
+    match ety.type_args {
         None => {
             let s = spec_name_to_string(base)
             if str_len(s) > 380 { return "" }
             return s
         }
         Some(_args) => {
-            let m = spec_mangle_name(base, te.type_args)
+            let m = spec_mangle_name_canon(base, ety.type_args)
             if spec_name_is_empty(m) { return "" }
             return spec_name_to_string(m)
         }
     }
+}
+
+fn spec_render_type_string(te: TypeExpr) -> string with Mut, Panic, Div, Alloc {
+    let ety = spec_expand_type_alias(te, 0)
+    if SPEC_TA_HIT_LIMIT { return "" }
+    spec_render_type_string_canon(ety)
 }
 
 // Source spelling of a type for diagnostics (`()`, `&T`, `&!T`, `B<a, b>`);
@@ -1469,7 +1727,7 @@ fn spec_render_type_name(te: TypeExpr) -> Name with Mut, Panic, Div, Alloc {
 // cannot be named (an unrenderable argument, or past 380 bytes; Name.buf is
 // 384 and make_name would otherwise produce a Name whose `len` runs past its
 // buffer). Callers must check.
-fn spec_mangle_name(base: Name, targs: Option<Box<TypeExprList>>) -> Name with Mut, Panic, Div, Alloc {
+fn spec_mangle_name_canon(base: Name, targs: Option<Box<TypeExprList>>) -> Name with Mut, Panic, Div, Alloc {
     let b = spec_name_to_string(base)
     if str_len(b) == 0 { return empty_name() }
     match targs {
@@ -1485,7 +1743,7 @@ fn spec_mangle_name(base: Name, targs: Option<Box<TypeExprList>>) -> Name with M
         match cur {
             None => { going = false }
             Some(list) => {
-                let arg = spec_mg_lp(spec_render_type_string((*list).head))
+                let arg = spec_mg_lp(spec_render_type_string_canon((*list).head))
                 if str_len(arg) == 0 { return empty_name() }
                 s = str_concat(s, arg)
                 if str_len(s) > 380 { return empty_name() }
@@ -1494,6 +1752,12 @@ fn spec_mangle_name(base: Name, targs: Option<Box<TypeExprList>>) -> Name with M
         }
     }
     make_name(s)
+}
+
+fn spec_mangle_name(base: Name, targs: Option<Box<TypeExprList>>) -> Name with Mut, Panic, Div, Alloc {
+    let etargs = spec_expand_type_alias_list(targs, 0)
+    if SPEC_TA_HIT_LIMIT { return empty_name() }
+    spec_mangle_name_canon(base, etargs)
 }
 
 // Length-prefix every source name; tag every constructor and delimit every
@@ -1517,49 +1781,118 @@ fn spec_key_name(n: Name) -> string with Mut, Panic, Div {
     str_concat(length, spelling)
 }
 
-fn spec_fn_type_key(te: TypeExpr) -> string with Mut, Panic, Div, Alloc {
-    if te.kind == TypeExprKind::TypeUnit { return "U" }
-    if te.kind == TypeExprKind::TypeReference || te.kind == TypeExprKind::TypeRefMut {
-        match te.inner {
+fn spec_key_uint(n: i64) -> string with Mut, Panic, Div {
+    var b: [i8; 384] = [0; 384]
+    var tmp: [i8; 32] = [0; 32]
+    var v = n
+    if v < 0 { return "" }
+    var ti: i64 = 0
+    if v == 0 {
+        tmp[0] = 48 as i8
+        ti = 1
+    } else {
+        while v > 0 && ti < 32 {
+            tmp[ti as usize] = (48 + (v % 10)) as i8
+            v = v / 10
+            ti = ti + 1
+        }
+    }
+    var bi: i64 = 0
+    while ti > 0 {
+        ti = ti - 1
+        b[bi as usize] = tmp[ti as usize]
+        bi = bi + 1
+    }
+    let view = str_from_bytes(b, bi)
+    str_concat(view, "")
+}
+
+// Canonical key encoders: never restart alias expansion inside recursion so
+// cyclic aliases (`type Loop = &Loop`) terminate deterministically.
+fn spec_fn_type_key_canon(ety: TypeExpr) -> string with Mut, Panic, Div, Alloc {
+    if ety.kind == TypeExprKind::TypeUnit { return "U" }
+    if ety.kind == TypeExprKind::TypeReference || ety.kind == TypeExprKind::TypeRefMut {
+        match ety.inner {
             None => { return "" }
             Some(t) => {
-                let inner = spec_fn_type_key(*t)
+                let inner = spec_fn_type_key_canon(*t)
                 if str_len(inner) == 0 { return "" }
-                if te.kind == TypeExprKind::TypeRefMut { return str_concat("M", inner) }
+                if ety.kind == TypeExprKind::TypeRefMut { return str_concat("M", inner) }
                 return str_concat("R", inner)
             }
         }
     }
-    if te.kind != TypeExprKind::TypeNamed || te.path.seg_count != 1 { return "" }
-    let name = spec_path_single_name(te.path)
+    if ety.kind == TypeExprKind::TypeTuple {
+        let elems = spec_fn_args_key_canon(ety.type_args)
+        if str_len(elems) == 0 { return "" }
+        return str_concat("T", elems)
+    }
+    if ety.kind == TypeExprKind::TypeArray {
+        match ety.inner {
+            None => { return "" }
+            Some(elem_b) => {
+                let elem_k = spec_fn_type_key_canon(*elem_b)
+                if str_len(elem_k) == 0 { return "" }
+                match ety.array_size {
+                    None => { return "" }
+                    Some(sz_b) => {
+                        if (*sz_b).kind != ExprKind::ExprIntLit { return "" }
+                        let len_s = spec_key_uint((*sz_b).int_val)
+                        if str_len(len_s) == 0 { return "" }
+                        return str_concat(str_concat("Y", len_s), str_concat("_", elem_k))
+                    }
+                }
+            }
+        }
+    }
+    if ety.kind != TypeExprKind::TypeNamed || ety.path.seg_count != 1 { return "" }
+    let name = spec_path_single_name(ety.path)
     if name.len <= 0 || name.len > 384 { return "" }
     let spelling = spec_key_name(name)
     let prefix = str_concat("N", spelling)
-    let args = spec_fn_args_key(te.type_args)
+    let args = spec_fn_args_key_canon(ety.type_args)
     if str_len(args) == 0 { return "" }
     str_concat(prefix, args)
 }
 
-fn spec_fn_args_key(args: Option<Box<TypeExprList>>) -> string with Mut, Panic, Div, Alloc {
+fn spec_fn_args_key_canon(args: Option<Box<TypeExprList>>) -> string with Mut, Panic, Div, Alloc {
     match args {
         None => "E"
         Some(list) => {
-            let head = spec_fn_type_key((*list).head)
-            let tail = spec_fn_args_key((*list).tail)
+            let head = spec_fn_type_key_canon((*list).head)
+            let tail = spec_fn_args_key_canon((*list).tail)
             if str_len(head) == 0 || str_len(tail) == 0 { return "" }
             str_concat(str_concat("A", head), tail)
         }
     }
 }
 
-fn spec_fn_key(base: Name, args: Option<Box<TypeExprList>>) -> Name with Mut, Panic, Div, Alloc {
+fn spec_fn_type_key(te: TypeExpr) -> string with Mut, Panic, Div, Alloc {
+    let ety = spec_expand_type_alias(te, 0)
+    if SPEC_TA_HIT_LIMIT { return "" }
+    spec_fn_type_key_canon(ety)
+}
+
+fn spec_fn_args_key(args: Option<Box<TypeExprList>>) -> string with Mut, Panic, Div, Alloc {
+    let eargs = spec_expand_type_alias_list(args, 0)
+    if SPEC_TA_HIT_LIMIT { return "" }
+    spec_fn_args_key_canon(eargs)
+}
+
+fn spec_fn_key_canon(base: Name, args: Option<Box<TypeExprList>>) -> Name with Mut, Panic, Div, Alloc {
     let template = spec_key_name(base)
-    let types = spec_fn_args_key(args)
+    let types = spec_fn_args_key_canon(args)
     if str_len(types) == 0 { return empty_name() }
     let key = str_concat(template, types)
     // Keep both key and emitted name inside the conservative backend limit.
     if str_len(key) > 110 { return empty_name() }
     make_name(key)
+}
+
+fn spec_fn_key(base: Name, args: Option<Box<TypeExprList>>) -> Name with Mut, Panic, Div, Alloc {
+    let eargs = spec_expand_type_alias_list(args, 0)
+    if SPEC_TA_HIT_LIMIT { return empty_name() }
+    spec_fn_key_canon(base, eargs)
 }
 
 fn spec_fn_instance_find(slot: i64, key: Name) -> i64 with Mut, Panic, Div {
@@ -1627,13 +1960,14 @@ fn spec_name_is_empty(n: Name) -> bool {
 // committed binary as well as this one. The second shape is a pre-existing
 // wrong-code path on the default engine, not a consequence of the mangling fix.
 pub fn spec_type_arg_is_scalar(te: TypeExpr) -> bool with Mut, Panic, Div, Alloc {
-    if te.kind != TypeExprKind::TypeNamed { return false }
-    if te.path.seg_count != 1 { return false }
-    match te.type_args {
+    let ety = spec_expand_type_alias(te, 0)
+    if ety.kind != TypeExprKind::TypeNamed { return false }
+    if ety.path.seg_count != 1 { return false }
+    match ety.type_args {
         Some(_a) => { return false }
         None => {}
     }
-    let n = spec_name_to_string(spec_path_single_name(te.path))
+    let n = spec_name_to_string(spec_path_single_name(ety.path))
     if str_eq(n, "i8") { return true }
     if str_eq(n, "i16") { return true }
     if str_eq(n, "i32") { return true }
@@ -1693,7 +2027,7 @@ fn spec_subst_type(te: TypeExpr, ctx: i64, targs: Option<Box<TypeExprList>>) -> 
     if te.kind == TypeExprKind::TypeNamed && te.path.seg_count == 1 {
         let idx = spec_ctx_tp_index(ctx, ast_name_hash(spec_path_single_name(te.path)))
         if idx >= 0 {
-            return spec_type_args_nth(targs, idx)
+            return spec_expand_type_alias(spec_type_args_nth(targs, idx), 0)
         }
     }
     // The nested fn(T)->T case must retain BOTH substituted fields across
@@ -1974,7 +2308,8 @@ fn spec_extra_push_item(it: Item) with Mut, Panic, Div, Alloc {
 // generic-struct fields recurse through spec_subst_type (terminating via
 // the same cache).
 fn spec_get_or_create_struct_instance(st_idx: i64, base: Name, targs: Option<Box<TypeExprList>>) -> Name with Mut, Panic, Div, Alloc {
-    let mangled = spec_mangle_name(base, targs)
+    let exp_targs = spec_expand_type_alias_list(targs, 0)
+    let mangled = spec_mangle_name(base, exp_targs)
     // Unnameable instantiation: emit nothing and hand back the template name.
     // The checker's signature lowering then erases the generic args, which is
     // the pre-existing baseline — wrong-but-uniform, not two distinct types
@@ -1985,7 +2320,7 @@ fn spec_get_or_create_struct_instance(st_idx: i64, base: Name, targs: Option<Box
     // MI owner: queue this instance's impls (emitted after the scan by
     // spec_mi_process_instances; never from inside this deep call).
     if st_idx >= 0 && st_idx < 256 && SPEC_ST_HAS_MI[st_idx as usize] {
-        spec_mi_enqueue_instance(st_idx, ast_name_hash(mangled), targs)
+        spec_mi_enqueue_instance(st_idx, ast_name_hash(mangled), exp_targs)
     }
 
     match spec_struct_table_sd(st_idx) {
@@ -2000,7 +2335,7 @@ fn spec_get_or_create_struct_instance(st_idx: i64, base: Name, targs: Option<Box
             (*sp).sd.name = mangled
             (*sp).sd.type_params = None
             let st_ctx = spec_ctx_from_struct_slot(st_idx)
-            (*sp).sd.fields = spec_subst_field_list_opt((*sp).sd.fields, st_ctx, targs)
+            (*sp).sd.fields = spec_subst_field_list_opt((*sp).sd.fields, st_ctx, exp_targs)
             spec_extra_push_item(spec_make_struct_item((*sp).sd.name, (*sp).sd, spec_struct_table_visibility(st_idx)))
             // Copilot review (PR #2515): mirrors spec_finish_fn_item's own
             // registration for synthesized FUNCTION symbols (see its own
@@ -2189,8 +2524,14 @@ fn spec_check_instance_bounds(base_name: Name, gt_idx: i64, targs: Option<Box<Ty
 fn spec_ensure_instance(base_name: Name, targs: Option<Box<TypeExprList>>) with IO, Mut, Panic, Div, Alloc {
     let gt_idx = spec_generic_table_find(base_name)
     if gt_idx < 0 { return }
-    if spec_type_args_count(targs) != spec_generic_table_tp_count(gt_idx) { return }
-    let key = spec_fn_key(base_name, targs)
+    let exp_targs = spec_expand_type_alias_list(targs, 0)
+    if SPEC_TA_HIT_LIMIT {
+        SPEC_GF_POISONED[gt_idx as usize] = true
+        SPEC_UNSOUND_POISON = true
+        return
+    }
+    if spec_type_args_count(exp_targs) != spec_generic_table_tp_count(gt_idx) { return }
+    let key = spec_fn_key_canon(base_name, exp_targs)
     if spec_name_is_empty(key) {
         SPEC_GF_POISONED[gt_idx as usize] = true
         SPEC_UNSOUND_POISON = true
@@ -2200,7 +2541,7 @@ fn spec_ensure_instance(base_name: Name, targs: Option<Box<TypeExprList>>) with 
     // A broken bound is reported (E315) and not instantiated: the call keeps
     // its template and turbofish, and no clone body is checked against a type
     // that lacks the bound.
-    if !spec_check_instance_bounds(base_name, gt_idx, targs) { return }
+    if !spec_check_instance_bounds(base_name, gt_idx, exp_targs) { return }
     // Method dispatch still relies on the receiver's original method name.
     if SPEC_GF_IS_METHOD[gt_idx as usize] && SPEC_GF_INST_COUNT[gt_idx as usize] > 0 {
         SPEC_GF_POISONED[gt_idx as usize] = true
@@ -2232,9 +2573,9 @@ fn spec_ensure_instance(base_name: Name, targs: Option<Box<TypeExprList>>) with 
             let tmp_fd = (*fd_box)
             (*fp).fd = tmp_fd
             let fn_ctx = spec_ctx_from_fn_slot(gt_idx)
-            (*fp).fd.params = spec_subst_param_list_opt((*fp).fd.params, fn_ctx, targs)
-            (*fp).fd.return_type = spec_subst_type_opt((*fp).fd.return_type, fn_ctx, targs)
-            (*fp).fd.body = spec_subst_block((*fp).fd.body, fn_ctx, targs)
+            (*fp).fd.params = spec_subst_param_list_opt((*fp).fd.params, fn_ctx, exp_targs)
+            (*fp).fd.return_type = spec_subst_type_opt((*fp).fd.return_type, fn_ctx, exp_targs)
+            (*fp).fd.body = spec_subst_block((*fp).fd.body, fn_ctx, exp_targs)
             // Round 10 (review comment 4099549090, closing the residual gap
             // specialize_generics_multi's own comment already documented):
             // this clone's body can itself contain qualified calls, and
@@ -3046,7 +3387,8 @@ fn spec_mi_clone_methods(opt: Option<Box<ItemList>>, ctx: i64, targs: Option<Box
 fn spec_mi_emit_impl(m: i64, st: i64, targs: Option<Box<TypeExprList>>) with IO, Mut, Panic, Div, Alloc {
     let src = SPEC_MI_ITEM_PTR[m as usize] as *mut SpecItemNode
     let base = spec_mi_struct_name(st)
-    let mangled = spec_mangle_name(base, targs)
+    let exp_targs = spec_expand_type_alias_list(targs, 0)
+    let mangled = spec_mangle_name(base, exp_targs)
     if spec_name_is_empty(mangled) { return }
     let caller_module_id = SPEC_CURRENT_MODULE_ID
     SPEC_CURRENT_MODULE_ID = spec_item_module_lookup(spec_mi_struct_name(st))
@@ -3062,7 +3404,7 @@ fn spec_mi_emit_impl(m: i64, st: i64, targs: Option<Box<TypeExprList>>) with IO,
             (*tp).ty.type_args = None
             (*ip).id.target_type = (*tp).ty
             let ctx = spec_ctx_from_struct_slot(st)
-            (*ip).id.methods = spec_mi_clone_methods((*ip).id.methods, ctx, targs)
+            (*ip).id.methods = spec_mi_clone_methods((*ip).id.methods, ctx, exp_targs)
             let np = heap_alloc(16384) as *mut SpecItemNode
             (*np).it = (*src).it
             (*np).it.impl_def = Some(Box::new((*ip).id))
@@ -3070,7 +3412,7 @@ fn spec_mi_emit_impl(m: i64, st: i64, targs: Option<Box<TypeExprList>>) with IO,
             // (ir_mangle_method_name in lower.sio): keeping the template's
             // `S` would give every instance the same `S_push`. Recomputed
             // here, after the deep clone call (Name locals do not survive it).
-            (*np).it.name = spec_mangle_name(spec_mi_struct_name(st), targs)
+            (*np).it.name = spec_mangle_name(spec_mi_struct_name(st), exp_targs)
             (*np).next = SPEC_II_ITEM_HEAD
             SPEC_II_ITEM_HEAD = np as i64
         }
@@ -4246,6 +4588,7 @@ pub fn specialize_generics(items: Option<Box<ItemList>>) -> Option<Box<ItemList>
     spec_use_module_reset()
     spec_item_module_reset()
     spec_use_modules_collect(items, 0)
+    spec_collect_type_aliases(items)
     let known = spec_collect_known_names(items, SpecKnownNames { names: [empty_name(); 32], count: 0 })
     // Structs first: MI detection (spec_mi_collect) needs the struct table,
     // and generic-method collection skips MI impls.
@@ -4316,6 +4659,7 @@ pub fn specialize_generics_multi(items: Option<Box<ItemList>>, programs: &! [Pro
         spec_item_module_collect((*programs)[i as usize].items, i)
         i = i + 1
     }
+    spec_collect_type_aliases(items)
     let known = spec_collect_known_names(items, SpecKnownNames { names: [empty_name(); 32], count: 0 })
     // Structs first: MI detection (spec_mi_collect) needs the struct table,
     // and generic-method collection skips MI impls.
