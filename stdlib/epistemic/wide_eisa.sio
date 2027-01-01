@@ -1,0 +1,499 @@
+//! stdlib/epistemic/wide_eisa.sio — High-precision EISA (val, err, u) & GUM over f128 and F256Bits (KL-15b)
+//!
+//! Semantic-Lane-ID: WS-G-V0E-STDLIB-GUM-SURFACE
+//! Claim clock: ADR-008 / ADR-009 — no host f64 on any payload path.
+//!
+//! Honors FOUNDER_INTENT.md:
+//!   "In EISA, `val`, `err`, and `u` are different facts. Do not merge them."
+//!
+//! - `val`: point estimate (binary128 or binary256)
+//! - `err`: deterministic numerical rounding/truncation bound >= 0
+//! - `u`:   JCGM 100:2008 GUM physical/statistical standard uncertainty >= 0
+//! - `dof`: effective degrees of freedom (>= 10000 => infinite / Type B)
+//! - `confidence`: epistemic confidence [0, 1000]
+//!
+//! Non-dyadic `t95` quantiles are written as exact integer-literal `f128`
+//! quotients (e.g. `196.0 / 100.0`) to respect V0-E.5.9 exact-literal rules.
+
+use math::wide_float::{F128Bits, F256Bits, f256_bits_zero, f256_bits_one, f256_bits_two}
+use math::softfloat_f128::{f128_to_lo, f128_to_hi}
+use math::softfloat_f256::{
+    f256_bits_soft_add,
+    f256_bits_soft_sub,
+    f256_bits_soft_mul,
+    f256_bits_soft_div,
+    f256_bits_soft_sqrt,
+    f256_bits_soft_abs,
+    f256_bits_soft_lt,
+    f256_bits_soft_gt,
+    f256_bits_soft_eq,
+    f256_bits_soft_le,
+    f256_bits_from_i64,
+    f256_bits_from_f128_bits,
+    f256_bits_scale_pow2,
+}
+use algebra::sedenion_verdict::{Verdict, verdict_measured_f256}
+
+fn eisa_min_i64(a: i64, b: i64) -> i64 {
+    if a < b { a } else { b }
+}
+
+fn eisa_clamp_conf(c: i64) -> i64 {
+    if c < 0 { return 0 }
+    if c > 1000 { return 1000 }
+    c
+}
+
+fn eisa_combine_dof(dof_a: i64, dof_b: i64) -> i64 {
+    if dof_a >= 10000 && dof_b >= 10000 { return 10000 }
+    if dof_a >= 10000 { return dof_b }
+    if dof_b >= 10000 { return dof_a }
+    eisa_min_i64(dof_a, dof_b)
+}
+
+fn eisa_t95_num_den(dof: i64) -> (i64, i64) {
+    if dof <= 1 { return (1271, 100) }
+    if dof == 2 { return (4303, 1000) }
+    if dof == 3 { return (3182, 1000) }
+    if dof == 4 { return (2776, 1000) }
+    if dof == 5 { return (2571, 1000) }
+    if dof == 6 { return (2447, 1000) }
+    if dof == 7 { return (2365, 1000) }
+    if dof == 8 { return (2306, 1000) }
+    if dof == 9 { return (2262, 1000) }
+    if dof == 10 { return (2228, 1000) }
+    if dof == 11 { return (2201, 1000) }
+    if dof == 12 { return (2179, 1000) }
+    if dof == 13 { return (2160, 1000) }
+    if dof == 14 { return (2145, 1000) }
+    if dof == 15 { return (2131, 1000) }
+    if dof == 16 { return (2120, 1000) }
+    if dof == 17 { return (2110, 1000) }
+    if dof == 18 { return (2101, 1000) }
+    if dof == 19 { return (2093, 1000) }
+    if dof < 30 { return (2086, 1000) }
+    if dof < 60 { return (2042, 1000) }
+    if dof < 120 { return (2000, 1000) }
+    (196, 100)
+}
+
+// ============================================================================
+// EisaF128 — Native binary128 EISA triad (val, err, u)
+// ============================================================================
+
+pub struct EisaF128 {
+    pub val: f128,
+    pub err: f128,
+    pub u: f128,
+    pub dof: i64,
+    pub confidence: i64,
+}
+
+pub fn abs_f128(x: f128) -> f128 {
+    let z: f128 = 0.0
+    if x < z { z - x } else { x }
+}
+
+pub fn max_f128(a: f128, b: f128) -> f128 {
+    if a > b { a } else { b }
+}
+
+/// Range-reduced Newton-Heron square root in binary128 (zero f64).
+pub fn sqrt_f128(x: f128) -> f128 with Mut, Div, Panic {
+    let z: f128 = 0.0
+    if x <= z { return z }
+    let one: f128 = 1.0
+    let two: f128 = 2.0
+    let four: f128 = 4.0
+    let quarter: f128 = 0.25
+    let half: f128 = 0.5
+    var scaled: f128 = x
+    var scale_back: f128 = one
+    var guard: i64 = 0
+    while scaled < one && guard < 17000 {
+        scaled = scaled * four
+        scale_back = scale_back * two
+        guard = guard + 1
+    }
+    guard = 0
+    while scaled > four && guard < 17000 {
+        scaled = scaled * quarter
+        scale_back = scale_back * half
+        guard = guard + 1
+    }
+    var y: f128 = 1.5
+    var k: i64 = 0
+    while k < 12 {
+        y = half * (y + scaled / y)
+        k = k + 1
+    }
+    y / scale_back
+}
+
+/// Conservative binary128 single-step RNE error envelope: |v| * 2^-113 + 2^-16494.
+pub fn ulp_bound_f128(v: f128) -> f128 {
+    let u128: f128 = 0x1p-113
+    let min_sub: f128 = 0x1p-16494
+    abs_f128(v) * u128 + min_sub
+}
+
+pub fn eisa_f128_exact(val: f128) -> EisaF128 {
+    let z: f128 = 0.0
+    EisaF128 { val: val, err: z, u: z, dof: 10000, confidence: 1000 }
+}
+
+pub fn eisa_f128_measured(val: f128, err: f128, u: f128, dof: i64, confidence: i64) -> EisaF128 {
+    EisaF128 {
+        val: val,
+        err: abs_f128(err),
+        u: abs_f128(u),
+        dof: dof,
+        confidence: eisa_clamp_conf(confidence),
+    }
+}
+
+pub fn eisa_f128_add(a: EisaF128, b: EisaF128) -> EisaF128 with Mut, Div, Panic {
+    let v: f128 = a.val + b.val
+    let e: f128 = a.err + b.err + ulp_bound_f128(v)
+    let u_c: f128 = sqrt_f128(a.u * a.u + b.u * b.u)
+    EisaF128 {
+        val: v,
+        err: e,
+        u: u_c,
+        dof: eisa_combine_dof(a.dof, b.dof),
+        confidence: eisa_clamp_conf(eisa_min_i64(a.confidence, b.confidence) * 99 / 100),
+    }
+}
+
+pub fn eisa_f128_sub(a: EisaF128, b: EisaF128) -> EisaF128 with Mut, Div, Panic {
+    let v: f128 = a.val - b.val
+    let e: f128 = a.err + b.err + ulp_bound_f128(v)
+    let u_c: f128 = sqrt_f128(a.u * a.u + b.u * b.u)
+    EisaF128 {
+        val: v,
+        err: e,
+        u: u_c,
+        dof: eisa_combine_dof(a.dof, b.dof),
+        confidence: eisa_clamp_conf(eisa_min_i64(a.confidence, b.confidence) * 99 / 100),
+    }
+}
+
+pub fn eisa_f128_mul(a: EisaF128, b: EisaF128) -> EisaF128 with Mut, Div, Panic {
+    let v: f128 = a.val * b.val
+    let aa: f128 = abs_f128(a.val)
+    let ab: f128 = abs_f128(b.val)
+    let e: f128 = aa * b.err + ab * a.err + a.err * b.err + ulp_bound_f128(v)
+    let ta: f128 = ab * a.u
+    let tb: f128 = aa * b.u
+    let u_c: f128 = sqrt_f128(ta * ta + tb * tb)
+    EisaF128 {
+        val: v,
+        err: e,
+        u: u_c,
+        dof: eisa_combine_dof(a.dof, b.dof),
+        confidence: eisa_clamp_conf(eisa_min_i64(a.confidence, b.confidence) * 99 / 100),
+    }
+}
+
+pub fn eisa_f128_div(a: EisaF128, b: EisaF128) -> EisaF128 with Mut, Div, Panic {
+    let v: f128 = a.val / b.val
+    let ab: f128 = abs_f128(b.val)
+    let av: f128 = abs_f128(v)
+    let one: f128 = 1.0
+    let e: f128 = (a.err + av * b.err) / ab + ulp_bound_f128(v)
+    let ta: f128 = a.u / ab
+    let tb: f128 = (av * b.u) / ab
+    let u_c: f128 = sqrt_f128(ta * ta + tb * tb)
+    EisaF128 {
+        val: v,
+        err: e,
+        u: u_c,
+        dof: eisa_combine_dof(a.dof, b.dof),
+        confidence: eisa_clamp_conf(eisa_min_i64(a.confidence, b.confidence) * 99 / 100),
+    }
+}
+
+/// Exact integer-quotient t95 coverage factor in binary128 (V0-E.5.9 safe).
+pub fn eisa_f128_t95(dof: i64) -> f128 with Div, Panic {
+    let nd = eisa_t95_num_den(dof)
+    let d100: f128 = 100.0
+    let d1000: f128 = 1000.0
+    if nd.0 == 1271 {
+        let n: f128 = 1271.0
+        return n / d100
+    }
+    if nd.0 == 4303 {
+        let n: f128 = 4303.0
+        return n / d1000
+    }
+    if nd.0 == 3182 {
+        let n: f128 = 3182.0
+        return n / d1000
+    }
+    if nd.0 == 2776 {
+        let n: f128 = 2776.0
+        return n / d1000
+    }
+    if nd.0 == 2571 {
+        let n: f128 = 2571.0
+        return n / d1000
+    }
+    if nd.0 == 2447 {
+        let n: f128 = 2447.0
+        return n / d1000
+    }
+    if nd.0 == 2365 {
+        let n: f128 = 2365.0
+        return n / d1000
+    }
+    if nd.0 == 2306 {
+        let n: f128 = 2306.0
+        return n / d1000
+    }
+    if nd.0 == 2262 {
+        let n: f128 = 2262.0
+        return n / d1000
+    }
+    if nd.0 == 2228 {
+        let n: f128 = 2228.0
+        return n / d1000
+    }
+    if nd.0 == 2201 {
+        let n: f128 = 2201.0
+        return n / d1000
+    }
+    if nd.0 == 2179 {
+        let n: f128 = 2179.0
+        return n / d1000
+    }
+    if nd.0 == 2160 {
+        let n: f128 = 2160.0
+        return n / d1000
+    }
+    if nd.0 == 2145 {
+        let n: f128 = 2145.0
+        return n / d1000
+    }
+    if nd.0 == 2131 {
+        let n: f128 = 2131.0
+        return n / d1000
+    }
+    if nd.0 == 2120 {
+        let n: f128 = 2120.0
+        return n / d1000
+    }
+    if nd.0 == 2110 {
+        let n: f128 = 2110.0
+        return n / d1000
+    }
+    if nd.0 == 2101 {
+        let n: f128 = 2101.0
+        return n / d1000
+    }
+    if nd.0 == 2093 {
+        let n: f128 = 2093.0
+        return n / d1000
+    }
+    if nd.0 == 2086 {
+        let n: f128 = 2086.0
+        return n / d1000
+    }
+    if nd.0 == 2042 {
+        let n: f128 = 2042.0
+        return n / d1000
+    }
+    if nd.0 == 2000 {
+        let n: f128 = 2.0
+        return n
+    }
+    let n: f128 = 196.0
+    n / d100
+}
+
+pub fn eisa_f128_u95(x: EisaF128) -> f128 with Div, Panic {
+    eisa_f128_t95(x.dof) * x.u
+}
+
+pub fn eisa_f128_outer_lo_95(x: EisaF128) -> f128 with Div, Panic {
+    x.val - x.err - eisa_f128_u95(x)
+}
+
+pub fn eisa_f128_outer_hi_95(x: EisaF128) -> f128 with Div, Panic {
+    x.val + x.err + eisa_f128_u95(x)
+}
+
+pub fn eisa_f128_sign_certified_95(x: EisaF128) -> i64 with Div, Panic {
+    let z: f128 = 0.0
+    if eisa_f128_outer_lo_95(x) > z { return 1 }
+    if eisa_f128_outer_hi_95(x) < z { return 0 - 1 }
+    0
+}
+
+/// 0 = exact, 1 = precision-limited (err > u), 2 = measurement-limited (u >= err > 0 or u > 0).
+pub fn eisa_f128_dominant_regime(x: EisaF128) -> i64 {
+    let z: f128 = 0.0
+    if x.err == z && x.u == z { return 0 }
+    if x.err > x.u { return 1 }
+    2
+}
+
+// ============================================================================
+// MeasuredF256Eisa — Binary256 EISA triad (val, err, u) over F256Bits
+// ============================================================================
+
+pub struct MeasuredF256Eisa {
+    pub val: F256Bits,
+    pub err: F256Bits,
+    pub u: F256Bits,
+    pub dof: i64,
+    pub confidence: i64,
+}
+
+fn ulp_bound_f256(v: F256Bits) -> F256Bits with Mut, Panic, Div {
+    let min_sub = F256Bits { l0: 1, l1: 0, l2: 0, l3: 0 }
+    let rel = f256_bits_scale_pow2(f256_bits_soft_abs(v), 0 - 237)
+    f256_bits_soft_add(rel, min_sub)
+}
+
+pub fn eisa_f256_exact(val: F256Bits) -> MeasuredF256Eisa {
+    let z = f256_bits_zero()
+    MeasuredF256Eisa { val: val, err: z, u: z, dof: 10000, confidence: 1000 }
+}
+
+pub fn eisa_f256_measured(
+    val: F256Bits,
+    err: F256Bits,
+    u: F256Bits,
+    dof: i64,
+    confidence: i64,
+) -> MeasuredF256Eisa {
+    MeasuredF256Eisa {
+        val: val,
+        err: f256_bits_soft_abs(err),
+        u: f256_bits_soft_abs(u),
+        dof: dof,
+        confidence: eisa_clamp_conf(confidence),
+    }
+}
+
+pub fn eisa_f256_from_eisa_f128(x: EisaF128) -> MeasuredF256Eisa with Mut {
+    let vb = f256_bits_from_f128_bits(F128Bits { lo: f128_to_lo(x.val), hi: f128_to_hi(x.val) })
+    let eb = f256_bits_from_f128_bits(F128Bits { lo: f128_to_lo(x.err), hi: f128_to_hi(x.err) })
+    let ub = f256_bits_from_f128_bits(F128Bits { lo: f128_to_lo(x.u), hi: f128_to_hi(x.u) })
+    MeasuredF256Eisa { val: vb, err: eb, u: ub, dof: x.dof, confidence: x.confidence }
+}
+
+pub fn eisa_f256_add(a: MeasuredF256Eisa, b: MeasuredF256Eisa) -> MeasuredF256Eisa with Mut, Panic, Div {
+    let v = f256_bits_soft_add(a.val, b.val)
+    let e = f256_bits_soft_add(f256_bits_soft_add(a.err, b.err), ulp_bound_f256(v))
+    let u2 = f256_bits_soft_add(f256_bits_soft_mul(a.u, a.u), f256_bits_soft_mul(b.u, b.u))
+    MeasuredF256Eisa {
+        val: v,
+        err: e,
+        u: f256_bits_soft_sqrt(u2),
+        dof: eisa_combine_dof(a.dof, b.dof),
+        confidence: eisa_clamp_conf(eisa_min_i64(a.confidence, b.confidence) * 99 / 100),
+    }
+}
+
+pub fn eisa_f256_sub(a: MeasuredF256Eisa, b: MeasuredF256Eisa) -> MeasuredF256Eisa with Mut, Panic, Div {
+    let v = f256_bits_soft_sub(a.val, b.val)
+    let e = f256_bits_soft_add(f256_bits_soft_add(a.err, b.err), ulp_bound_f256(v))
+    let u2 = f256_bits_soft_add(f256_bits_soft_mul(a.u, a.u), f256_bits_soft_mul(b.u, b.u))
+    MeasuredF256Eisa {
+        val: v,
+        err: e,
+        u: f256_bits_soft_sqrt(u2),
+        dof: eisa_combine_dof(a.dof, b.dof),
+        confidence: eisa_clamp_conf(eisa_min_i64(a.confidence, b.confidence) * 99 / 100),
+    }
+}
+
+pub fn eisa_f256_mul(a: MeasuredF256Eisa, b: MeasuredF256Eisa) -> MeasuredF256Eisa with Mut, Panic, Div {
+    let v = f256_bits_soft_mul(a.val, b.val)
+    let aa = f256_bits_soft_abs(a.val)
+    let ab = f256_bits_soft_abs(b.val)
+    let e1 = f256_bits_soft_add(f256_bits_soft_mul(aa, b.err), f256_bits_soft_mul(ab, a.err))
+    let e2 = f256_bits_soft_add(e1, f256_bits_soft_mul(a.err, b.err))
+    let e = f256_bits_soft_add(e2, ulp_bound_f256(v))
+    let ta = f256_bits_soft_mul(ab, a.u)
+    let tb = f256_bits_soft_mul(aa, b.u)
+    let u2 = f256_bits_soft_add(f256_bits_soft_mul(ta, ta), f256_bits_soft_mul(tb, tb))
+    MeasuredF256Eisa {
+        val: v,
+        err: e,
+        u: f256_bits_soft_sqrt(u2),
+        dof: eisa_combine_dof(a.dof, b.dof),
+        confidence: eisa_clamp_conf(eisa_min_i64(a.confidence, b.confidence) * 99 / 100),
+    }
+}
+
+pub fn eisa_f256_div(a: MeasuredF256Eisa, b: MeasuredF256Eisa) -> MeasuredF256Eisa with Mut, Panic, Div {
+    let v = f256_bits_soft_div(a.val, b.val)
+    let ab = f256_bits_soft_abs(b.val)
+    let av = f256_bits_soft_abs(v)
+    let e_num = f256_bits_soft_add(a.err, f256_bits_soft_mul(av, b.err))
+    let e = f256_bits_soft_add(f256_bits_soft_div(e_num, ab), ulp_bound_f256(v))
+    let ta = f256_bits_soft_div(a.u, ab)
+    let tb = f256_bits_soft_div(f256_bits_soft_mul(av, b.u), ab)
+    let u2 = f256_bits_soft_add(f256_bits_soft_mul(ta, ta), f256_bits_soft_mul(tb, tb))
+    MeasuredF256Eisa {
+        val: v,
+        err: e,
+        u: f256_bits_soft_sqrt(u2),
+        dof: eisa_combine_dof(a.dof, b.dof),
+        confidence: eisa_clamp_conf(eisa_min_i64(a.confidence, b.confidence) * 99 / 100),
+    }
+}
+
+pub fn eisa_f256_t95(dof: i64) -> F256Bits with Mut, Panic, Div {
+    let nd = eisa_t95_num_den(dof)
+    f256_bits_soft_div(f256_bits_from_i64(nd.0), f256_bits_from_i64(nd.1))
+}
+
+pub fn eisa_f256_u95(x: MeasuredF256Eisa) -> F256Bits with Mut, Panic, Div {
+    f256_bits_soft_mul(eisa_f256_t95(x.dof), x.u)
+}
+
+pub fn eisa_f256_outer_lo_95(x: MeasuredF256Eisa) -> F256Bits with Mut, Panic, Div {
+    f256_bits_soft_sub(f256_bits_soft_sub(x.val, x.err), eisa_f256_u95(x))
+}
+
+pub fn eisa_f256_outer_hi_95(x: MeasuredF256Eisa) -> F256Bits with Mut, Panic, Div {
+    f256_bits_soft_add(f256_bits_soft_add(x.val, x.err), eisa_f256_u95(x))
+}
+
+pub fn eisa_f256_sign_certified_95(x: MeasuredF256Eisa) -> i64 with Mut, Panic, Div {
+    let z = f256_bits_zero()
+    if f256_bits_soft_gt(eisa_f256_outer_lo_95(x), z) { return 1 }
+    if f256_bits_soft_lt(eisa_f256_outer_hi_95(x), z) { return 0 - 1 }
+    0
+}
+
+pub fn eisa_f256_dominant_regime(x: MeasuredF256Eisa) -> i64 {
+    let z = f256_bits_zero()
+    if f256_bits_soft_eq(x.err, z) && f256_bits_soft_eq(x.u, z) { return 0 }
+    if f256_bits_soft_gt(x.err, x.u) { return 1 }
+    2
+}
+
+/// Tag every `MeasuredF256Eisa` value with `Verdict::MeasuredF256` (never `Proved`).
+pub fn eisa_f256_verdict() -> Verdict {
+    verdict_measured_f256()
+}
+
+/// Audit a binary128 EISA value against a binary256 reference computation:
+/// numerical error `err` becomes `|widen(x128.val) - ref256.val| + ref256.err`,
+/// while physical measurement uncertainty `u` stays strictly separate.
+pub fn eisa_audit_f128_with_f256(x128: EisaF128, ref256: MeasuredF256Eisa) -> MeasuredF256Eisa with Mut, Panic, Div {
+    let w = eisa_f256_from_eisa_f128(x128)
+    let disc = f256_bits_soft_abs(f256_bits_soft_sub(w.val, ref256.val))
+    let audited_err = f256_bits_soft_add(disc, ref256.err)
+    MeasuredF256Eisa {
+        val: w.val,
+        err: audited_err,
+        u: w.u,
+        dof: w.dof,
+        confidence: eisa_min_i64(w.confidence, ref256.confidence),
+    }
+}

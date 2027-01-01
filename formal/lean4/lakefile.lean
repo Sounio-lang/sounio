@@ -866,3 +866,9 @@ lean_lib «SounioIntervalExtendedMulDivAxiomAudit» where
 @[default_target]
 lean_lib Fusion where
   roots := #[`fusion.Binary, `fusion.GLS, `fusion.Reassociation, `fusion.Witness]
+
+-- KL-15b / Route B: constructive IEEE-754 binary128/binary256 RNE bounds,
+-- Tacrolimus DDI counterexample resolution, Rump 1988 precision threshold,
+-- and EISA (val, err, u) soundness and non-conflation (zero custom axioms).
+@[default_target]
+lean_lib «SounioWideFloatEISA» where

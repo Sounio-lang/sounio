@@ -1,0 +1,249 @@
+//@ run-pass
+//@ description: V0-F.6 / KL-15b — IEEE binary256 mul/div/sqrt/neg/abs/cmp/fmt/widen in sio
+//@ ladder-stage: V0-F.6
+//@ semantic-lane: WS-G-V0E-STDLIB-GUM-SURFACE
+//@ claim-clock: sounio_native_expected + external MPFR 4.2.1 corpora (ADR-008 / ADR-009)
+//@ note: language f256 Madaros-run remains V0-E.4.1 fail-closed
+//
+// Gate: scripts/ci/madaros_f128_f256_ladder_gate.sh --stage v0f6
+
+use math::wide_float::{
+    F128Bits,
+    F256Bits,
+    f256_bits_zero,
+    f256_bits_one,
+    f256_bits_two,
+    f256_bits_half,
+    f256_bits_approx_1e_neg20,
+    f256_bits_eq,
+    print_f256_bits_hex_wire,
+}
+use math::softfloat_f256::{
+    f256_bits_soft_add,
+    f256_bits_soft_sub,
+    f256_bits_soft_mul,
+    f256_bits_soft_div,
+    f256_bits_soft_sqrt,
+    f256_bits_soft_neg,
+    f256_bits_soft_abs,
+    f256_bits_soft_cmp,
+    f256_bits_soft_lt,
+    f256_bits_soft_eq,
+    f256_bits_soft_unord,
+    f256_bits_is_nan,
+    f256_bits_from_i64,
+    f256_bits_from_f128_bits,
+    f256_bits_scale_pow2,
+}
+use math::softfloat_f256_fmt::{f256_bits_to_hex_string}
+
+fn rump1988_f256(a_i: i64, b_i: i64) -> F256Bits with Mut, Panic, Div {
+    let a = f256_bits_from_i64(a_i)
+    let b = f256_bits_from_i64(b_i)
+    let b2 = f256_bits_soft_mul(b, b)
+    let b4 = f256_bits_soft_mul(b2, b2)
+    let b6 = f256_bits_soft_mul(b4, b2)
+    let b8 = f256_bits_soft_mul(b4, b4)
+    let a2 = f256_bits_soft_mul(a, a)
+    let c333_75 = f256_bits_soft_div(f256_bits_from_i64(1335), f256_bits_from_i64(4))
+    let c5_5 = f256_bits_soft_div(f256_bits_from_i64(11), f256_bits_from_i64(2))
+    let c11 = f256_bits_from_i64(11)
+    let c121 = f256_bits_from_i64(121)
+    let c2 = f256_bits_from_i64(2)
+    let term1 = f256_bits_soft_mul(c333_75, b6)
+    let inner1 = f256_bits_soft_mul(f256_bits_soft_mul(c11, a2), b2)
+    let inner2 = f256_bits_soft_sub(inner1, b6)
+    let inner3 = f256_bits_soft_sub(inner2, f256_bits_soft_mul(c121, b4))
+    let inner4 = f256_bits_soft_sub(inner3, c2)
+    let term2 = f256_bits_soft_mul(a2, inner4)
+    let term3 = f256_bits_soft_mul(c5_5, b8)
+    let term4 = f256_bits_soft_div(a, f256_bits_soft_mul(c2, b))
+    let s1 = f256_bits_soft_add(term1, term2)
+    let s2 = f256_bits_soft_add(s1, term3)
+    f256_bits_soft_add(s2, term4)
+}
+
+fn main() -> i32 with IO, Mut, Panic, Div {
+    let z = f256_bits_zero()
+    let nz = f256_bits_soft_neg(z)
+    let one = f256_bits_one()
+    let two = f256_bits_two()
+    let three = f256_bits_from_i64(3)
+    let four = f256_bits_from_i64(4)
+    let ten = f256_bits_from_i64(10)
+    let qnan = F256Bits { l0: 0, l1: 0, l2: 0, l3: 9223363240761753600 }
+    let snan = F256Bits { l0: 1, l1: 0, l2: 0, l3: 9223354444668731392 }
+
+    // 1. sNaN quieting regression (f256.jsonl row 4410)
+    let snan_add = f256_bits_soft_add(snan, one)
+    if !f256_bits_eq(snan_add, qnan) {
+        println("FAIL snan_quieting_add")
+        return 1
+    }
+    let snan_sub = f256_bits_soft_sub(one, snan)
+    if !f256_bits_eq(snan_sub, qnan) {
+        println("FAIL snan_quieting_sub")
+        return 2
+    }
+
+    // 2. f256_only_0001: (1 + 2^-116)^2 catches f128_cascade_mul
+    let trap_a = F256Bits { l0: 0, l1: 72057594037927936, l2: 0, l3: 4611668426241343488 }
+    let trap_want = F256Bits { l0: 16, l1: 144115188075855872, l2: 0, l3: 4611668426241343488 }
+    let trap_got = f256_bits_soft_mul(trap_a, trap_a)
+    if !f256_bits_eq(trap_got, trap_want) {
+        println("FAIL f256_only_0001")
+        return 3
+    }
+
+    // 3. arith_hard_f256 mul pins (halfway, sticky, overflow, subnormal)
+    let h59_a = F256Bits { l0: 0, l1: 18014398509481984, l2: 0, l3: 4611668426241343488 }
+    let h59_want = F256Bits { l0: 1, l1: 36028797018963968, l2: 0, l3: 4611668426241343488 }
+    if !f256_bits_eq(f256_bits_soft_mul(h59_a, h59_a), h59_want) {
+        println("FAIL arith_0059")
+        return 4
+    }
+    let h94_a = F256Bits { l0: 0, l1: 0, l2: 0, l3: 9223336852482686976 }
+    let h94_want = F256Bits { l0: 0, l1: 0, l2: 0, l3: 9223354444668731392 }
+    if !f256_bits_eq(f256_bits_soft_mul(h94_a, two), h94_want) {
+        println("FAIL arith_0094_overflow")
+        return 5
+    }
+    let h95_a = F256Bits { l0: 0, l1: 0, l2: 0, l3: 17592186044416 }
+    let h95_b = F256Bits { l0: 0, l1: 0, l2: 0, l3: 4611316582520455168 }
+    let h95_want = F256Bits { l0: 0, l1: 0, l2: 0, l3: 16777216 }
+    if !f256_bits_eq(f256_bits_soft_mul(h95_a, h95_b), h95_want) {
+        println("FAIL arith_0095_subnormal")
+        return 6
+    }
+
+    // 4. arith_hard_f256 div pins (1/3, 1/10, sticky, anti-f64)
+    let third_want = F256Bits {
+        l0: 6148914691236517205, l1: 6148914691236517205,
+        l2: 6148914691236517205, l3: 4611639105931269461,
+    }
+    let third = f256_bits_soft_div(one, three)
+    if !f256_bits_eq(third, third_want) {
+        println("FAIL arith_0101_div_1_3")
+        return 7
+    }
+    let tenth_want = F256Bits {
+        l0: -7378697629483820646, l1: -7378697629483820647,
+        l2: -7378697629483820647, l3: 4611608612808792473,
+    }
+    if !f256_bits_eq(f256_bits_soft_div(one, ten), tenth_want) {
+        println("FAIL arith_0102_div_1_10")
+        return 8
+    }
+    let h62_b = F256Bits { l0: -8, l1: -1, l2: -1, l3: 4611668426241343487 }
+    let h62_want = F256Bits { l0: 4, l1: 0, l2: 0, l3: 4611668426241343488 }
+    if !f256_bits_eq(f256_bits_soft_div(one, h62_b), h62_want) {
+        println("FAIL arith_0062_div_sticky")
+        return 9
+    }
+    let tiny = f256_bits_approx_1e_neg20()
+    let inv_one_plus_tiny = f256_bits_soft_div(one, f256_bits_soft_add(one, tiny))
+    if f256_bits_soft_eq(inv_one_plus_tiny, one) {
+        println("FAIL anti_f64_div")
+        return 10
+    }
+
+    // 5. arith_hard_f256 sqrt pins
+    if !f256_bits_eq(f256_bits_soft_sqrt(four), two) {
+        println("FAIL sqrt_4")
+        return 11
+    }
+    let sqrt2_want = F256Bits {
+        l0: 8433445100458127462, l1: 6328652237515477287,
+        l2: -3706309456373059927, l3: 4611675713163394875,
+    }
+    if !f256_bits_eq(f256_bits_soft_sqrt(two), sqrt2_want) {
+        println("FAIL sqrt_2")
+        return 12
+    }
+    let min_sub = F256Bits { l0: 1, l1: 0, l2: 0, l3: 0 }
+    let sqrt_min_sub_want = F256Bits { l0: 0, l1: 0, l2: 0, l3: 2303767131260452864 }
+    if !f256_bits_eq(f256_bits_soft_sqrt(min_sub), sqrt_min_sub_want) {
+        println("FAIL sqrt_min_subnormal")
+        return 13
+    }
+    let one_plus_ulp = F256Bits { l0: 1, l1: 0, l2: 0, l3: 4611668426241343488 }
+    if !f256_bits_eq(f256_bits_soft_sqrt(one_plus_ulp), one) {
+        println("FAIL sqrt_1_plus_ulp")
+        return 14
+    }
+    if !f256_bits_eq(f256_bits_soft_sqrt(nz), nz) {
+        println("FAIL sqrt_neg_zero")
+        return 15
+    }
+    if !f256_bits_is_nan(f256_bits_soft_sqrt(f256_bits_soft_neg(one))) {
+        println("FAIL sqrt_neg_one")
+        return 16
+    }
+
+    // 6. cmp / unordered / widen / scale_pow2 / abs
+    if !f256_bits_soft_eq(z, nz) {
+        println("FAIL cmp_signed_zero")
+        return 17
+    }
+    if !f256_bits_soft_unord(qnan, one) || f256_bits_soft_cmp(qnan, qnan) != 2 {
+        println("FAIL cmp_nan_unord")
+        return 18
+    }
+    let w_one = f256_bits_from_f128_bits(F128Bits { lo: 0, hi: 4611404543450677248 })
+    if !f256_bits_eq(w_one, one) {
+        println("FAIL widen_f128_one")
+        return 19
+    }
+    let w_half = f256_bits_scale_pow2(one, 0 - 1)
+    if !f256_bits_eq(w_half, f256_bits_half()) {
+        println("FAIL scale_pow2_half")
+        return 20
+    }
+    if !f256_bits_eq(f256_bits_soft_abs(f256_bits_soft_neg(two)), two) {
+        println("FAIL abs_neg_two")
+        return 21
+    }
+
+    // 7. Rump (1988) stepwise in F256Bits vs exact -54767 / 66192
+    let rump = rump1988_f256(77617, 33096)
+    let rump_exact = f256_bits_soft_div(f256_bits_soft_neg(f256_bits_from_i64(54767)), f256_bits_from_i64(66192))
+    let rump_diff = f256_bits_soft_abs(f256_bits_soft_sub(rump, rump_exact))
+    let tol = f256_bits_scale_pow2(one, 0 - 110)
+    if !f256_bits_soft_lt(rump, z) || !f256_bits_soft_lt(rump_diff, tol) {
+        println("FAIL rump1988_f256")
+        print("got=")
+        print_f256_bits_hex_wire(rump)
+        println("")
+        return 22
+    }
+
+    // 8. Exact hex-float formatting
+    let hex_one = f256_bits_to_hex_string(one)
+    if !str_eq(hex_one, "0x1.00000000000000000000000000000000000000000000000000000000000p+0") {
+        println("FAIL hex_fmt_one")
+        println(hex_one)
+        return 23
+    }
+    let hex_nz = f256_bits_to_hex_string(nz)
+    if !str_eq(hex_nz, "-0x0p+0") {
+        println("FAIL hex_fmt_neg_zero")
+        return 24
+    }
+    let hex_nan = f256_bits_to_hex_string(qnan)
+    if !str_eq(hex_nan, "nan") {
+        println("FAIL hex_fmt_nan")
+        return 25
+    }
+
+    print("wire_trap_0001=")
+    print_f256_bits_hex_wire(trap_got)
+    println("")
+    print("wire_sqrt2=")
+    print_f256_bits_hex_wire(f256_bits_soft_sqrt(two))
+    println("")
+    print("wire_rump=")
+    print_f256_bits_hex_wire(rump)
+    println("")
+    println("PASS f256_v0f6_softfloat_mul_div_sqrt_cmp ops=add/sub/mul/div/sqrt/neg/abs/cmp/fmt/widen rump=negative_exact")
+    return 0
+}

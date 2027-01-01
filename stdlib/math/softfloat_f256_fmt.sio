@@ -1,0 +1,100 @@
+//! stdlib/math/softfloat_f256_fmt.sio — exact C99 hex-float formatting of `F256Bits` (V0-F.6 / KL-15b)
+//!
+//! Semantic-Lane-ID: WS-G-V0E-STDLIB-GUM-SURFACE
+//! Claim clock: ADR-008 / ADR-009 — integer-limb formatting only; host f64 is
+//! never touched on the payload path.
+//!
+//! Hex float (`f256_bits_to_hex_string` / `print_f256_bits_hex`):
+//!   `[-]0x1.<59 hex digits>p<±dec exp>`   normal (exp in -262142..262143)
+//!   `[-]0x0.<59 hex digits>p-262142`      subnormal
+//!   `0x0p+0` / `-0x0p+0`                  zeros
+//!   `inf` / `-inf` / `nan`
+//! Exact by construction (the 236 fraction bits are the 59 lowercase hex digits).
+
+use math::wide_float::{F256Bits}
+
+fn ff256_u32_lo(x: i64) -> i64 { x & 4294967295 }
+fn ff256_u32_hi(x: i64) -> i64 { (x >> 32) & 4294967295 }
+fn ff256_sign(l3: i64) -> i64 { if l3 < 0 { 1 } else { 0 } }
+fn ff256_exp(l3: i64) -> i64 { (ff256_u32_hi(l3) >> 12) & 524287 }
+
+fn ff256_frac_is_zero(x: F256Bits) -> bool {
+    x.l0 == 0 && x.l1 == 0 && x.l2 == 0
+        && ff256_u32_lo(x.l3) == 0
+        && (ff256_u32_hi(x.l3) & 4095) == 0
+}
+
+fn ff256_digit(d: i64) -> string with Mut, Panic, Div {
+    str_slice("0123456789abcdef", d, d + 1)
+}
+
+fn ff256_u_to_string(n0: i64) -> string with Mut, Panic, Div {
+    if n0 == 0 { return "0" }
+    var n = n0
+    var out = ""
+    while n > 0 {
+        out = str_concat(ff256_digit(n % 10), out)
+        n = n / 10
+    }
+    out
+}
+
+fn ff256_hex_word(acc: string, w: i64, ndig: i64) -> string with Mut, Panic, Div {
+    var out = acc
+    var shift = (ndig - 1) * 4
+    while shift >= 0 {
+        out = str_concat(out, ff256_digit((w >> shift) & 15))
+        shift = shift - 4
+    }
+    out
+}
+
+/// Exact C99-style hex float rendering of an IEEE binary256 value (`F256Bits`).
+pub fn f256_bits_to_hex_string(x: F256Bits) -> string with Mut, Panic, Div {
+    let s = ff256_sign(x.l3)
+    let e = ff256_exp(x.l3)
+    let frac_zero = ff256_frac_is_zero(x)
+    if e == 524287 {
+        if !frac_zero { return "nan" }
+        if s == 1 { return "-inf" }
+        return "inf"
+    }
+    var out = ""
+    if s == 1 { out = "-" }
+    if e == 0 && frac_zero {
+        return str_concat(out, "0x0p+0")
+    }
+    var exp_u: i64 = 0
+    if e == 0 {
+        out = str_concat(out, "0x0.")
+        exp_u = 0 - 262142
+    } else {
+        out = str_concat(out, "0x1.")
+        exp_u = e - 262143
+    }
+    out = ff256_hex_word(out, ff256_u32_hi(x.l3) & 4095, 3)
+    out = ff256_hex_word(out, ff256_u32_lo(x.l3), 8)
+    out = ff256_hex_word(out, ff256_u32_hi(x.l2), 8)
+    out = ff256_hex_word(out, ff256_u32_lo(x.l2), 8)
+    out = ff256_hex_word(out, ff256_u32_hi(x.l1), 8)
+    out = ff256_hex_word(out, ff256_u32_lo(x.l1), 8)
+    out = ff256_hex_word(out, ff256_u32_hi(x.l0), 8)
+    out = ff256_hex_word(out, ff256_u32_lo(x.l0), 8)
+    out = str_concat(out, "p")
+    if exp_u >= 0 {
+        out = str_concat(out, "+")
+        out = str_concat(out, ff256_u_to_string(exp_u))
+    } else {
+        out = str_concat(out, "-")
+        out = str_concat(out, ff256_u_to_string(0 - exp_u))
+    }
+    out
+}
+
+pub fn print_f256_bits_hex(x: F256Bits) with IO, Mut, Panic, Div {
+    print(f256_bits_to_hex_string(x))
+}
+
+pub fn println_f256_bits_hex(x: F256Bits) with IO, Mut, Panic, Div {
+    println(f256_bits_to_hex_string(x))
+}

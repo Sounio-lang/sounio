@@ -23,8 +23,49 @@
 #include <string.h>
 #include <stdlib.h>
 #include <inttypes.h>
-#include <mpfr.h>
 #include <gmp.h>
+#if defined(__has_include) && __has_include(<mpfr.h>)
+#include <mpfr.h>
+#else
+typedef long mpfr_prec_t;
+typedef int mpfr_sign_t;
+typedef long mpfr_exp_t;
+typedef enum { MPFR_RNDN = 0 } mpfr_rnd_t;
+typedef struct {
+    mpfr_prec_t _mpfr_prec;
+    mpfr_sign_t _mpfr_sign;
+    mpfr_exp_t  _mpfr_exp;
+    mp_limb_t  *_mpfr_d;
+} __mpfr_struct;
+typedef __mpfr_struct mpfr_t[1];
+typedef __mpfr_struct *mpfr_ptr;
+typedef const __mpfr_struct *mpfr_srcptr;
+extern const char *mpfr_get_version(void);
+extern mpfr_exp_t mpfr_get_emin_min(void);
+extern mpfr_exp_t mpfr_get_emax_max(void);
+extern int mpfr_set_emin(mpfr_exp_t);
+extern int mpfr_set_emax(mpfr_exp_t);
+extern void mpfr_inits2(mpfr_prec_t, mpfr_ptr, ...);
+extern void mpfr_clears(mpfr_ptr, ...);
+extern void mpfr_set_nan(mpfr_ptr);
+extern void mpfr_set_inf(mpfr_ptr, int);
+extern void mpfr_set_zero(mpfr_ptr, int);
+extern int mpfr_set_z_2exp(mpfr_ptr, mpz_srcptr, mpfr_exp_t, mpfr_rnd_t);
+extern int mpfr_neg(mpfr_ptr, mpfr_srcptr, mpfr_rnd_t);
+extern int mpfr_nan_p(mpfr_srcptr);
+extern int mpfr_inf_p(mpfr_srcptr);
+extern int mpfr_zero_p(mpfr_srcptr);
+extern int mpfr_signbit(mpfr_srcptr);
+extern mpfr_exp_t mpfr_get_z_2exp(mpz_ptr, mpfr_srcptr);
+extern int mpfr_cmp(mpfr_srcptr, mpfr_srcptr);
+extern int mpfr_add(mpfr_ptr, mpfr_srcptr, mpfr_srcptr, mpfr_rnd_t);
+extern int mpfr_sub(mpfr_ptr, mpfr_srcptr, mpfr_srcptr, mpfr_rnd_t);
+extern int mpfr_mul(mpfr_ptr, mpfr_srcptr, mpfr_srcptr, mpfr_rnd_t);
+extern int mpfr_div(mpfr_ptr, mpfr_srcptr, mpfr_srcptr, mpfr_rnd_t);
+extern void mpfr_free_cache(void);
+#define MPFR_EMIN_MIN (mpfr_get_emin_min())
+#define MPFR_EMAX_MAX (mpfr_get_emax_max())
+#endif
 
 /* -------------------------------------------------------------------------
  * IEEE-754 binaryN parameters
@@ -42,6 +83,7 @@
 #define F256_BIAS          262143
 #define F256_EMAX          262143
 #define F256_TRAIL_BITS    236
+#define F256_HI_TRAIL_MASK 0x00000FFFFFFFFFFFULL /* 44 bits (bits 192..235) */
 
 #define EXT_PREC_MULT 8   /* extended precision = MULT * target_p */
 
@@ -118,7 +160,7 @@ static void f256_decode(f256_bits *out,
                         uint64_t l0, uint64_t l1, uint64_t l2, uint64_t l3) {
     uint64_t sign   = (l3 >> 63) & 1ULL;
     uint64_t biased = (l3 >> 44) & 0x7FFFFULL;             /* 19 bits */
-    uint64_t t_hi   = l3 & 0x000FFFFFFFFFFFFFULL;           /* 44 bits */
+    uint64_t t_hi   = l3 & F256_HI_TRAIL_MASK;             /* 44 bits */
     out->sign       = (int)sign;
     out->exponent   = biased;
     out->tra_limbs[0] = l0;
@@ -138,7 +180,7 @@ static void f256_encode(uint64_t *l0, uint64_t *l1, uint64_t *l2, uint64_t *l3,
     *l2 = v->tra_limbs[2];
     uint64_t hi = ((uint64_t)v->sign & 1ULL) << 63;
     hi |= (v->exponent & 0x7FFFFULL) << 44;
-    hi |= v->tra_limbs[3] & 0x000FFFFFFFFFFFFFULL;
+    hi |= v->tra_limbs[3] & F256_HI_TRAIL_MASK;
     *l3 = hi;
 }
 
@@ -181,6 +223,27 @@ static inline void pack_trailing(int p, mpz_srcptr z, uint64_t out_limbs[4]) {
     out_limbs[3] = t3;
 }
 
+static void rne_shr_mpz(mpz_ptr out, mpz_srcptr s, size_t shift) {
+    if (shift == 0) {
+        mpz_set(out, s);
+        return;
+    }
+    uint64_t half_bit = mpz_tstbit(s, (mp_bitcnt_t)(shift - 1)) ? 1 : 0;
+    uint64_t sticky = 0;
+    if (shift > 1) {
+        mpz_t low;
+        mpz_init(low);
+        mpz_fdiv_r_2exp(low, s, (mp_bitcnt_t)(shift - 1));
+        sticky = (mpz_sgn(low) != 0) ? 1 : 0;
+        mpz_clear(low);
+    }
+    mpz_fdiv_q_2exp(out, s, (mp_bitcnt_t)shift);
+    uint64_t lsb = mpz_tstbit(out, 0) ? 1 : 0;
+    if (half_bit && (sticky || lsb)) {
+        mpz_add_ui(out, out, 1);
+    }
+}
+
 static void round_to_binaryN(int p, int bias, int emax,
                              int sign,
                              bool *out_nan, bool *out_inf, bool *out_zero,
@@ -192,10 +255,12 @@ static void round_to_binaryN(int p, int bias, int emax,
 {
     *out_nan = *out_inf = *out_zero = false;
     *out_sign = sign;
+    *out_exp = 0;
     out_tra_limbs[0] = out_tra_limbs[1] = out_tra_limbs[2] = out_tra_limbs[3] = 0;
 
     if (mpfr_nan_p(exact)) {
         *out_nan = true;
+        *out_sign = 0;
         *out_exp = (uint64_t)(2 * emax + 1);
         /* qNaN payload: set the top bit of the trailing field. The trailing
          * field occupies bits 0..(p-2) of the wire, so the top bit is at
@@ -211,71 +276,58 @@ static void round_to_binaryN(int p, int bias, int emax,
     }
     if (mpfr_zero_p(exact)) {
         *out_zero = true;
+        *out_exp = 0;
         return;
     }
 
-    /* Get exact integer significand and binary exponent. */
+    /* Get exact non-negative integer significand and binary exponent. */
     mpz_t sig;
     mpz_init(sig);
     mpfr_exp_t e = mpfr_get_z_2exp(sig, exact);
+    mpz_abs(sig, sig);
     size_t sig_bits = mpz_sizeinbase(sig, 2);
+    int64_t emin = 1 - (int64_t)bias;
     int64_t E_unbiased = (int64_t)sig_bits - 1 + (int64_t)e;
 
-    /* Helper: round sig to `target_bits` bits with RNE, write to `rounded`.
-     * If after rounding `rounded` has `target_bits + 1` bits (i.e., = 2^target_bits),
-     * returns true; otherwise false. */
-    #define ROUND_SIG_TO(target_bits, rounded) do {                              \
-        if (sig_bits <= (size_t)(target_bits)) {                                \
-            mpz_set(rounded, sig);                                              \
-        } else {                                                                \
-            size_t rp = sig_bits - (target_bits);                               \
-            uint64_t rb = mpz_tstbit(sig, (mp_bitcnt_t)rp) ? 1 : 0;             \
-            mpz_t bl; mpz_init(bl);                                             \
-            mpz_fdiv_r_2exp(bl, sig, (mp_bitcnt_t)rp);                          \
-            uint64_t st = (mpz_sgn(bl) != 0) ? 1 : 0;                           \
-            mpz_fdiv_q_2exp(rounded, sig, (mp_bitcnt_t)rp);                     \
-            uint64_t tb = mpz_tstbit(rounded, 0);                               \
-            if (rb && (st || tb)) mpz_add_ui(rounded, rounded, 1);              \
-            mpz_clear(bl);                                                      \
-        }                                                                       \
-    } while (0)
+    mpz_t rounded;
+    mpz_init(rounded);
 
-    if (E_unbiased >= 1 - bias) {
+    if (E_unbiased >= emin) {
         /* === NORMAL range (or overflow) === */
-        mpz_t rounded; mpz_init(rounded);
-        ROUND_SIG_TO(p, rounded);
-        /* If rounding up overflowed to 2^p, bump exponent and divide. */
+        if (sig_bits <= (size_t)p) {
+            mpz_mul_2exp(rounded, sig, (mp_bitcnt_t)((size_t)p - sig_bits));
+        } else {
+            rne_shr_mpz(rounded, sig, sig_bits - (size_t)p);
+        }
         int64_t new_E = E_unbiased;
-        if (mpz_sizeinbase(rounded, 2) > (size_t)p) {
+        if (mpz_tstbit(rounded, (mp_bitcnt_t)p)) {
             mpz_fdiv_q_2exp(rounded, rounded, 1);
             new_E += 1;
         }
-        if (new_E - bias >= (int64_t)(2 * emax + 1)) {
+        if (new_E > (int64_t)emax) {
             *out_inf = true;
             *out_exp = (uint64_t)(2 * emax + 1);
             mpz_clear(rounded); mpz_clear(sig);
             return;
         }
-        /* Extract trailing = rounded - 2^(p-1). Compute 2^(p-1) in an mpz
-         * to avoid undefined shift behavior on systems where mp_bitcnt_t is
-         * narrower than (p-1). */
-        mpz_t two_pow; mpz_init(two_pow);
-        mpz_setbit(two_pow, (mp_bitcnt_t)(p - 1));
-        mpz_t trailing; mpz_init(trailing);
-        mpz_sub(trailing, rounded, two_pow);
-        mpz_clear(two_pow);
+        mpz_clrbit(rounded, (mp_bitcnt_t)(p - 1));
         *out_exp = (uint64_t)(new_E + bias);
-        pack_trailing(p, trailing, out_tra_limbs);
-        mpz_clear(trailing); mpz_clear(rounded); mpz_clear(sig);
+        pack_trailing(p, rounded, out_tra_limbs);
+        mpz_clear(rounded); mpz_clear(sig);
         return;
     }
 
-    /* === SUBNORMAL range === */
-    mpz_t rounded; mpz_init(rounded);
-    ROUND_SIG_TO(p - 1, rounded);
-    /* If rounding up overflowed to 2^(p-1), we landed on the smallest
-     * normal (trailing = 0, E_biased = 1). Otherwise subnormal. */
-    if (mpz_sizeinbase(rounded, 2) == (size_t)p) {
+    /* === SUBNORMAL range (or underflow / round-up to smallest normal) === */
+    int64_t q_exp = emin - (int64_t)(p - 1);
+    if ((int64_t)e >= q_exp) {
+        mpz_mul_2exp(rounded, sig, (mp_bitcnt_t)((int64_t)e - q_exp));
+    } else {
+        rne_shr_mpz(rounded, sig, (size_t)(q_exp - (int64_t)e));
+    }
+    if (mpz_sgn(rounded) == 0) {
+        *out_zero = true;
+        *out_exp = 0;
+    } else if (mpz_tstbit(rounded, (mp_bitcnt_t)(p - 1))) {
         *out_exp = 1;
         /* trailing stays all-zero */
     } else {
@@ -283,7 +335,6 @@ static void round_to_binaryN(int p, int bias, int emax,
         pack_trailing(p, rounded, out_tra_limbs);
     }
     mpz_clear(rounded); mpz_clear(sig);
-    #undef ROUND_SIG_TO
 }
 
 /* -------------------------------------------------------------------------
@@ -305,11 +356,15 @@ static void f128_to_mpfr(mpfr_t x, const f128_bits *v) {
     mpz_import(sig, 2, /*order=*/-1, /*size=*/8, /*endian=*/-1, /*nails=*/0, buf);
     /* Mask to the 112-bit trailing field. */
     mpz_fdiv_r_2exp(sig, sig, F128_TRAIL_BITS);
-    /* Insert the implicit leading 1 at bit P-1 = 112. */
-    mpz_setbit(sig, F128_P - 1);
-    /* Numerical value = sig * 2^E_unbiased = (1 + trailing/2^112) * 2^E_unbiased.
-     * So mpfr_set_z_2exp(x, sig, E_unbiased - (P-1)). */
-    mpfr_exp_t E_unbiased = (mpfr_exp_t)v->exponent - (mpfr_exp_t)F128_BIAS;
+    mpfr_exp_t E_unbiased;
+    if (v->exponent == 0) {
+        E_unbiased = 1 - (mpfr_exp_t)F128_BIAS;
+    } else {
+        /* Insert the implicit leading 1 at bit P-1 = 112. */
+        mpz_setbit(sig, F128_P - 1);
+        E_unbiased = (mpfr_exp_t)v->exponent - (mpfr_exp_t)F128_BIAS;
+    }
+    /* Numerical value = sig * 2^(E_unbiased - (P-1)). */
     mpfr_set_z_2exp(x, sig, E_unbiased - (F128_P - 1), MPFR_RNDN);
     if (v->sign) mpfr_neg(x, x, MPFR_RNDN);
     mpz_clear(sig);
@@ -350,10 +405,14 @@ static void f256_to_mpfr(mpfr_t x, const f256_bits *v) {
     mpz_import(sig, 4, /*order=*/-1, /*size=*/8, /*endian=*/-1, /*nails=*/0, buf);
     /* Mask to 236 bits. */
     mpz_fdiv_r_2exp(sig, sig, F256_TRAIL_BITS);
-    /* Insert the implicit leading 1 at bit P-1 = 236. */
-    mpz_setbit(sig, F256_P - 1);
-    /* mpfr_set_z_2exp(x, sig, E_unbiased - (P-1)). */
-    mpfr_exp_t E_unbiased = (mpfr_exp_t)v->exponent - (mpfr_exp_t)F256_BIAS;
+    mpfr_exp_t E_unbiased;
+    if (v->exponent == 0) {
+        E_unbiased = 1 - (mpfr_exp_t)F256_BIAS;
+    } else {
+        /* Insert the implicit leading 1 at bit P-1 = 236. */
+        mpz_setbit(sig, F256_P - 1);
+        E_unbiased = (mpfr_exp_t)v->exponent - (mpfr_exp_t)F256_BIAS;
+    }
     mpfr_set_z_2exp(x, sig, E_unbiased - (F256_P - 1), MPFR_RNDN);
     if (v->sign) mpfr_neg(x, x, MPFR_RNDN);
     mpz_clear(sig);
@@ -371,7 +430,7 @@ static void f256_round_from_mpfr(f256_bits *out, const mpfr_t exact) {
     out->tra_limbs[0] = limbs[0];
     out->tra_limbs[1] = limbs[1];
     out->tra_limbs[2] = limbs[2];
-    out->tra_limbs[3] = limbs[3] & 0x000FFFFFFFFFFFFFULL;
+    out->tra_limbs[3] = limbs[3] & F256_HI_TRAIL_MASK;
 }
 
 /* -------------------------------------------------------------------------
@@ -462,7 +521,7 @@ static void f256_inf(f256_bits *v, int sign) {
 static void f256_qnan(f256_bits *v, int sign) {
     memset(v, 0, sizeof(*v)); v->sign = sign;
     v->exponent = (uint64_t)(2*F256_EMAX + 1);
-    v->tra_limbs[0] = (uint64_t)1 << 63; /* top bit of low 64 bits of trailing */
+    v->tra_limbs[3] = (uint64_t)1 << 43; /* bit 235: IEEE binary256 quiet NaN bit */
     v->is_nan = true;
 }
 static void f256_snan(f256_bits *v, int sign) {
@@ -477,7 +536,7 @@ static void f256_max_normal(f256_bits *v, int sign) {
     v->tra_limbs[0] = 0xFFFFFFFFFFFFFFFFULL;
     v->tra_limbs[1] = 0xFFFFFFFFFFFFFFFFULL;
     v->tra_limbs[2] = 0xFFFFFFFFFFFFFFFFULL;
-    v->tra_limbs[3] = 0x000FFFFFFFFFFFFFULL;
+    v->tra_limbs[3] = F256_HI_TRAIL_MASK;
 }
 static void f256_min_normal(f256_bits *v, int sign) {
     memset(v, 0, sizeof(*v)); v->sign = sign;
@@ -488,7 +547,7 @@ static void f256_max_subnormal(f256_bits *v, int sign) {
     v->tra_limbs[0] = 0xFFFFFFFFFFFFFFFFULL;
     v->tra_limbs[1] = 0xFFFFFFFFFFFFFFFFULL;
     v->tra_limbs[2] = 0xFFFFFFFFFFFFFFFFULL;
-    v->tra_limbs[3] = 0x000FFFFFFFFFFFFFULL;
+    v->tra_limbs[3] = F256_HI_TRAIL_MASK;
 }
 static void f256_min_subnormal(f256_bits *v, int sign) {
     memset(v, 0, sizeof(*v)); v->sign = sign;
@@ -518,7 +577,7 @@ static void random_f256_normal(f256_bits *v) {
     v->tra_limbs[0] = pcg64();
     v->tra_limbs[1] = pcg64();
     v->tra_limbs[2] = pcg64();
-    v->tra_limbs[3] = pcg64() & 0x000FFFFFFFFFFFFFULL;
+    v->tra_limbs[3] = pcg64() & F256_HI_TRAIL_MASK;
     v->is_nan = v->is_inf = v->is_zero = false;
 }
 static void random_f256_subnormal(f256_bits *v) {
@@ -527,7 +586,7 @@ static void random_f256_subnormal(f256_bits *v) {
     v->tra_limbs[0] = pcg64();
     v->tra_limbs[1] = pcg64();
     v->tra_limbs[2] = pcg64();
-    v->tra_limbs[3] = pcg64() & 0x000FFFFFFFFFFFFFULL;
+    v->tra_limbs[3] = pcg64() & F256_HI_TRAIL_MASK;
     v->is_nan = v->is_inf = v->is_zero = false;
 }
 
@@ -548,11 +607,11 @@ static const char *cmp_name(cmp_kind k) {
     return "?";
 }
 
-/* ordered comparison: NaN input → false for EQ/NE/LT/LE/GT/GE; UNORD is the inverse. */
+/* ordered comparison: NaN input → false for EQ/LT/LE/GT/GE; true for NE/UNORD. */
 static bool cmp_ordered(mpfr_t a, mpfr_t b, cmp_kind k) {
     bool an = mpfr_nan_p(a), bn = mpfr_nan_p(b);
     if (k == CMP_UNORD) return an || bn;
-    if (an || bn) return false;
+    if (an || bn) return (k == CMP_NE);
     int sgn = mpfr_cmp(a, b);
     switch (k) {
         case CMP_EQ: return sgn == 0;
@@ -574,7 +633,9 @@ static void do_f128_binary(FILE *f, const char *op, const f128_bits *a, const f1
     f128_to_mpfr(x, a);
     f128_to_mpfr(y, b);
 
-    if (!strcmp(op, "add"))      mpfr_add(r, x, y, MPFR_RNDN);
+    if (mpfr_nan_p(x) || mpfr_nan_p(y)) {
+        mpfr_set_nan(r);
+    } else if (!strcmp(op, "add"))      mpfr_add(r, x, y, MPFR_RNDN);
     else if (!strcmp(op, "sub")) mpfr_sub(r, x, y, MPFR_RNDN);
     else if (!strcmp(op, "mul")) {
         /* 0*Inf = NaN per IEEE */

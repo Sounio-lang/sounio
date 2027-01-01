@@ -373,14 +373,27 @@ it fixes anything. Line numbers are as measured at `3868c1805`.
 
 - Engine: `madaros`. **KL-15a partial CLOSED**: IEEE binary256 add/sub over
   `F256Bits` in `stdlib/math/softfloat_f256.sio` (ladder `--stage v0f5`).
-  Residual: language `f256` arithmetic stays V0-E.4.1 fail-closed; fields,
-  params, arrays, printing, `Knowledge<f128>`, GUM over `f128`, and
-  `MeasuredF256` are not implemented. Consequence:
-  `benchmarks/chemistry/RESULTS.md` §7.7 stays blocked on a genuine reference
-  integration path.
+- **KL-15b CLOSED**: complete IEEE-754 binary256 RNE `mul`/`div`/`sqrt`/
+  `neg`/`abs`/`cmp`/classify/`from_i64`/`from_f128_bits`/`scale_pow2` + `sNaN`
+  quieting fix + C99 hex-float formatting (`stdlib/math/softfloat_f256_fmt.sio`)
+  verified against all 4,489 external MPFR binary256 vectors (`f256.jsonl`
+  4,411 after fixing 10 defects in `gen/mpfr_vector_gen.c`,
+  `arith_hard_f256.jsonl` 50, `f256_only_traps.jsonl` 28); plus high-precision
+  EISA `(val, err, u)` GUM bridge (`stdlib/epistemic/wide_eisa.sio`:
+  `EisaF128` and `MeasuredF256Eisa`) matching the C++23 `__float128` twin
+  oracle and zero-axiom Lean 4 proofs (`formal/lean4/SounioWideFloatEISA.lean`).
+  Private helper structs in `softfloat_f256.sio` were disambiguated
+  (`Sf256U256`, `Sf256U512`, `Sf256Shift`, `Sf256Grs`) so `softfloat_f128` and
+  `softfloat_f256` compose in one program.
+- Residual: language `f256` arithmetic stays V0-E.4.1 fail-closed; `f256`
+  fields, params, arrays, decimal printing, and compiler-builtin
+  `Knowledge<f128>` lowering are not implemented. Consequence:
+  `benchmarks/chemistry/RESULTS.md` §7.7 stays blocked on a genuine language-level
+  reference integration path.
 - Pin: `scripts/ci/madaros_f128_f256_ladder_gate.sh --stage v0f5` (add/sub);
-  `--stage v0e57` pins the `[f256; N]` refusal; `--stage v0e41` pins the
-  no-greenwash rule.
+  `--stage v0f6` (complete `F256Bits` softfloat + 4,489 MPFR vectors + wide
+  EISA + C++23 twin); `--stage v0e57` pins the `[f256; N]` refusal;
+  `--stage v0e41` pins the no-greenwash rule.
 
 ### KL-16 — Hessian Tier-4 on the seed
 

@@ -42,7 +42,7 @@ elif [[ "${1:-}" == --stage=* ]]; then
   STAGE="${1#--stage=}"
   shift || true
 elif [[ $# -gt 0 ]]; then
-  echo "usage: $0 --stage v0b|v0c|v0d|v0e|v0e2|v0e3|v0e4|v0e41|v0e5|v0e51|v0e52|v0e53|v0e54|v0e55|v0e56|v0e57|v0e58|v0e59|v0e510|v0f5" >&2
+  echo "usage: $0 --stage v0b|v0c|v0d|v0e|v0e2|v0e3|v0e4|v0e41|v0e5|v0e51|v0e52|v0e53|v0e54|v0e55|v0e56|v0e57|v0e58|v0e59|v0e510|v0f5|v0f6" >&2
   exit 64
 fi
 
@@ -122,8 +122,94 @@ if [[ "$STAGE" == "v0f5" ]]; then
   exec bash "$ROOT_DIR/scripts/ci/madaros_f128_f256_v0f5_softfloat_add_gate.sh" "$@"
 fi
 
+if [[ "$STAGE" == "v0f6" ]]; then
+  set -euo pipefail
+  unset SOUC_BIN SOUNIO_SOUC_BIN || true
+  export SOUNIO_STDLIB_PATH="${SOUNIO_STDLIB_PATH:-$ROOT_DIR/stdlib}"
+  SOUC="${MADAROS_RAW_BIN:-${SOUC:-$ROOT_DIR/bin/souc}}"
+  SEED_COMPILER="$(realpath "${SOUNIO_F128_SEED_COMPILER:-$ROOT_DIR/bin/souc-lean-single-x86_64}")"
+  TMP_V0F6="$(mktemp -d "${TMPDIR:-/tmp}/f256-ladder-v0f6.XXXXXX")"
+  trap 'rm -rf "$TMP_V0F6"' EXIT
+  echo "=== madaros_f128_f256_ladder_gate stage=v0f6 ==="
+  echo "slice=v0f6_complete_f256_softfloat_and_wide_eisa"
+  echo "claim_clock=mpfr_4_2_2_corpora+cpp23_float128_twin+sounio_native_expected"
+
+  # 1. Surface checks
+  for req in \
+    "stdlib/math/softfloat_f256.sio:pub fn f256_bits_soft_mul" \
+    "stdlib/math/softfloat_f256.sio:pub fn f256_bits_soft_div" \
+    "stdlib/math/softfloat_f256.sio:pub fn f256_bits_soft_sqrt" \
+    "stdlib/math/softfloat_f256.sio:pub fn f256_bits_soft_cmp" \
+    "stdlib/math/softfloat_f256.sio:pub fn f256_bits_from_f128_bits" \
+    "stdlib/math/softfloat_f256_fmt.sio:pub fn f256_bits_to_hex_string" \
+    "stdlib/epistemic/wide_eisa.sio:pub struct EisaF128" \
+    "stdlib/epistemic/wide_eisa.sio:pub struct MeasuredF256Eisa" \
+    "stdlib/epistemic/wide_eisa.sio:pub fn eisa_audit_f128_with_f256"; do
+    file="${req%%:*}"
+    pat="${req#*:}"
+    if [[ ! -f "$ROOT_DIR/$file" ]] || ! grep -Fq "$pat" "$ROOT_DIR/$file"; then
+      echo "FAIL v0f6_surface_missing file=$file pat=$pat" >&2
+      exit 1
+    fi
+  done
+  echo "PASS v0f6_surface_checks"
+
+  # 2. Smoke test on both seed and Madaros
+  SMOKE_V0F6="$ROOT_DIR/tests/run-pass/f256_v0f6_softfloat_mul_div_sqrt_cmp.sio"
+  "$SEED_COMPILER" "$SMOKE_V0F6" "$TMP_V0F6/smoke.elf" >"$TMP_V0F6/seed.build.log" 2>&1
+  chmod +x "$TMP_V0F6/smoke.elf"
+  "$TMP_V0F6/smoke.elf" >"$TMP_V0F6/seed.run.log" 2>&1
+  grep -Fq "PASS f256_v0f6_softfloat_mul_div_sqrt_cmp" "$TMP_V0F6/seed.run.log"
+  echo "PASS v0f6_seed_smoke"
+  "$SOUC" run "$SMOKE_V0F6" >"$TMP_V0F6/madaros.run.log" 2>&1
+  grep -Fq "PASS f256_v0f6_softfloat_mul_div_sqrt_cmp" "$TMP_V0F6/madaros.run.log"
+  echo "PASS v0f6_madaros_smoke"
+
+  # 3. All 4,489 external MPFR binary256 vectors in compiled Sounio
+  python3 "$ROOT_DIR/scripts/dev/verify_sounio_f256_mpfr_corpora.py" >"$TMP_V0F6/mpfr.log" 2>&1
+  grep -Fq "PASS verify_sounio_f256_mpfr_corpora vectors=4489" "$TMP_V0F6/mpfr.log"
+  echo "PASS v0f6_mpfr_corpora_4489"
+
+  # 4. Wide EISA witness + independent C++23 __float128 twin parity
+  "$SOUC" run "$ROOT_DIR/tests/run-pass/wide_eisa_tacrolimus_rump_witness.sio" >"$TMP_V0F6/eisa.sio.log" 2>&1
+  grep -Fq "PASS wide_eisa_tacrolimus_rump_witness" "$TMP_V0F6/eisa.sio.log"
+  g++ -std=c++23 -O2 -o "$TMP_V0F6/cpp23_oracle" "$ROOT_DIR/tests/oracles/wide_eisa_cpp23_oracle.cpp"
+  "$TMP_V0F6/cpp23_oracle" >"$TMP_V0F6/eisa.cpp.log" 2>&1
+  for key in ddi_f128_fb1_hex ddi_f128_fb2_hex rump_f128_hex ddi_f128_width_hex; do
+    sv="$(grep "^${key}=" "$TMP_V0F6/eisa.sio.log" | tail -n 1)"
+    cv="$(grep "^${key}=" "$TMP_V0F6/eisa.cpp.log" | tail -n 1)"
+    if [[ -z "$sv" || "$sv" != "$cv" ]]; then
+      echo "FAIL v0f6_cpp23_twin_mismatch key=$key sounio='$sv' cpp23='$cv'" >&2
+      exit 1
+    fi
+  done
+  echo "PASS v0f6_wide_eisa_cpp23_twin"
+
+  # 5. Language f256 compile stays V0-E.4.1 fail-closed
+  cat >"$TMP_V0F6/lang_f256_arith.sio" <<'EOF'
+fn main() -> i32 with IO, Mut, Panic, Div {
+    let x: f256 = 1.0
+    let y: f256 = 2.0
+    let z: f256 = x + y
+    return 0
+}
+EOF
+  set +e
+  "$SOUC" compile "$TMP_V0F6/lang_f256_arith.sio" -o "$TMP_V0F6/lang.elf" >"$TMP_V0F6/lang.log" 2>&1
+  set -e
+  if ! grep -Fq 'f128/f256 Madaros-run softfloat lowering is not implemented (V0-E.4.1 fail-closed; no f64 greenwash)' "$TMP_V0F6/lang.log"; then
+    echo "FAIL v0f6_lang_f256_fail_closed_regression" >&2
+    exit 1
+  fi
+  echo "PASS v0f6_language_f256_still_fail_closed"
+
+  echo "PASS f128_f256_v0f6_softfloat_complete_and_wide_eisa ops=add/sub/mul/div/sqrt/cmp/fmt mpfr_vectors=4489 wide_eisa=val_err_u_distinct cpp23_twin=green"
+  echo "PASS madaros_f128_f256_ladder_gate stage=v0f6"
+  exit 0
+fi
+
 if [[ "$STAGE" != "v0b" ]]; then
-  echo "FAIL unsupported stage='$STAGE' (implemented: v0b, v0c, v0d, v0e, v0e2, v0e3, v0e4, v0e41, v0e5, v0e51, v0e52, v0e53, v0e54, v0e55, v0e56, v0e57, v0e58, v0e59, v0e510, v0f5)" >&2
+  echo "FAIL unsupported stage='$STAGE' (implemented: v0b, v0c, v0d, v0e, v0e2, v0e3, v0e4, v0e41, v0e5, v0e51, v0e52, v0e53, v0e54, v0e55, v0e56, v0e57, v0e58, v0e59, v0e510, v0f5, v0f6)" >&2
   exit 64
 fi
 

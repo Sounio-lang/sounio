@@ -27,12 +27,23 @@ if [[ ! -f "$GEN_SRC" ]]; then
     exit 2
 fi
 
+MPFR_DESC="-lmpfr -lgmp"
 # Build if missing or if source is newer than binary
 if [[ ! -x "$GEN_BIN" ]] || [[ "$GEN_SRC" -nt "$GEN_BIN" ]]; then
     echo "[run.sh] building generator: $GEN_SRC" >&2
+    if [[ -f /usr/include/mpfr.h ]]; then
+        MPFR_LINK=(-lmpfr -lgmp)
+        MPFR_DESC="-lmpfr -lgmp"
+    elif [[ -f /usr/lib/x86_64-linux-gnu/libmpfr.so.6 ]]; then
+        MPFR_LINK=(/usr/lib/x86_64-linux-gnu/libmpfr.so.6 -lgmp)
+        MPFR_DESC="/usr/lib/x86_64-linux-gnu/libmpfr.so.6 -lgmp"
+    else
+        echo "FATAL: neither /usr/include/mpfr.h nor /usr/lib/x86_64-linux-gnu/libmpfr.so.6 found" >&2
+        exit 2
+    fi
     gcc -O2 -Wall -Wextra -Wno-unused-function -Wno-unused-parameter \
         -Wno-shift-count-overflow \
-        -o "$GEN_BIN" "$GEN_SRC" -lmpfr -lgmp
+        -o "$GEN_BIN" "$GEN_SRC" "${MPFR_LINK[@]}"
 fi
 
 mkdir -p "$OUT_DIR"
@@ -60,7 +71,7 @@ cat <<RECEIPT
   pcg_state = 0x853c49e6748fea9b
   pcg_inc   = 0xda3e39cb94b95bdb
   gcc       = $(gcc --version | head -1)
-  mpfr      = $(dpkg -s libmpfr-dev 2>/dev/null | awk '/^Version:/ {print $2}')
-  gmp       = $(dpkg -s libgmp-dev  2>/dev/null | awk '/^Version:/ {print $2}')
-  build cmd = gcc -O2 -Wall -Wextra -Wno-unused-function -Wno-unused-parameter -Wno-shift-count-overflow -o mpfr_vector_gen mpfr_vector_gen.c -lmpfr -lgmp
+  mpfr      = $(dpkg -s libmpfr6 2>/dev/null | awk '/^Version:/ {print $2}')
+  gmp       = $(dpkg -s libgmp-dev 2>/dev/null | awk '/^Version:/ {print $2}')
+  build cmd = gcc -O2 -Wall -Wextra -Wno-unused-function -Wno-unused-parameter -Wno-shift-count-overflow -o mpfr_vector_gen mpfr_vector_gen.c $MPFR_DESC
 RECEIPT

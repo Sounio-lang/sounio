@@ -328,3 +328,54 @@ Re-check: `md5sum tests/vectors/f128_f256/literal_boundary_*.jsonl`
 - SoftFloat / libbid cross-check of the arithmetic corpora (still future).
 - Regeneration of minimax arithmetic JSONL (left frozen at `8ce767f33b` hashes).
 - Sounio probes or ladder gate scripts (grok-cli3 ownership).
+
+---
+
+## Addendum (2027-01-01) — Generator Defects Fixed & Arithmetic Corpora Regenerated
+
+During Wave 8 / KL-15b verification of `stdlib/math/softfloat_f256.sio` against
+`f256.jsonl`, compiled Sounio caught severe encoding/rounding defects in the
+original `gen/mpfr_vector_gen.c` (from `8ce767f33b`), which had corrupted
+`1,924/2,104` arithmetic rows in `f128.jsonl` and `2,075/2,101` in `f256.jsonl`.
+
+### Defects fixed in `gen/mpfr_vector_gen.c`
+
+1. Replaced 52-bit `0x000FFFFFFFFFFFFFULL` mask with 44-bit `F256_HI_TRAIL_MASK`
+   (`0x00000FFFFFFFFFFFULL`) at all 7 binary256 encode/decode/generator sites.
+2. Initialized `*out_exp = 0` on entry to `round_to_binaryN` (and on zero exit),
+   eliminating stack garbage on `0.0 ± 0.0`.
+3. Took `mpz_abs(sig, sig)` after `mpfr_get_z_2exp` before unsigned RNE shifting.
+4. Replaced `ROUND_SIG_TO` with exact `rne_shr_mpz` testing half-bit `shift - 1`
+   and sticky remainder mod `2^(shift - 1)`.
+5. Fixed overflow check from `new_E - bias >= 2*emax + 1` to `new_E > emax`
+   and subnormal scaling at quantum `emin - (p - 1)`.
+6. Canonicalized NaN sign to `0` (`+qNaN`) and fixed `f256_qnan` to set bit
+   `235` (`tra_limbs[3] = 1ULL << 43`) rather than bit `63` (an sNaN).
+7. Fixed `f128_to_mpfr` and `f256_to_mpfr` for subnormals (`exponent == 0`:
+   no implicit leading bit, `E_unbiased = 1 - BIAS`).
+8. Added NaN short-circuit in `do_f128_binary` matching `do_f256_binary`.
+9. Fixed `cmp_ordered` so `CMP_NE` returns `true` when either operand is NaN
+   (IEEE-754 §5.11).
+10. Added a `<mpfr.h>` ABI shim guarded by `__has_include(<mpfr.h>)` so hosts
+    with `libmpfr.so.6` and `<gmp.h>` (without `libmpfr-dev`) can rebuild cleanly.
+
+### Regenerated hashes (`bash tests/vectors/f128_f256/gen/run.sh`)
+
+- Environment: `gcc (Debian 14.2.0-19) 14.2.0`, `libmpfr6 4.2.2-1`, `gmp 2:6.3.0+dfsg-3`
+- PCG seed unchanged: `pcg_state = 0x853c49e6748fea9b`, `pcg_inc = 0xda3e39cb94b95bdb`
+
+| File | Lines | MD5 | SHA256 |
+|---|---:|---|---|
+| `f128.jsonl` | 4414 | `f47e57454c8a230b56731a24d23a6a84` | `e2e4f86866ad9f82e78efb451cf9d17fd7f32ba8f27ffbf8d220be07e68b8b6e` |
+| `f256.jsonl` | 4411 | `3a96e1436ef40fa573c52717f28943d7` | `73b94ad49b7f4e682b24a1442ff5d9a73e1a984ed6fc3df4765ec98619a1edf7` |
+
+### Independent verification
+
+- `scripts/dev/verify_sounio_f256_mpfr_corpora.py`: **4,489 / 4,489 PASS**
+  (`f256.jsonl` 4,411 + `arith_hard_f256.jsonl` 50 + `f256_only_traps.jsonl` 28)
+  compiled with `./bin/souc` using `stdlib/math/softfloat_f256.sio`.
+- Cross-check against `scripts/dev/softfloat_limb.py`: 0 mismatches on all
+  non-sNaN arithmetic rows across `f128.jsonl` (2,103/2,103) and `f256.jsonl`
+  (2,100/2,100); the single remaining difference in each file is the sNaN
+  quieting row (`f128.jsonl[4413]`, `f256.jsonl[4410]`), where
+  `softfloat_f128.sio` and `softfloat_f256.sio` match MPFR canonical qNaN.
