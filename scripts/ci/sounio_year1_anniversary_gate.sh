@@ -297,8 +297,8 @@ g++ -std=c++23 -O2 -Wall -Wextra -Werror \
     demos/anniversary_year1/sporos_step_audit.cpp -o "$WORK/sporos_step_audit"
 
 "$WORK/sporos_step_audit" --selftest "$SPB" >"$WORK/sporos_selftest.out"
-grep -q "SELFTEST_SUMMARY=6/6 passed" "$WORK/sporos_selftest.out" || {
-    echo "FAIL: sporos_step_audit --selftest did not pass 6/6" >&2
+grep -q "SELFTEST_SUMMARY=7/7 passed" "$WORK/sporos_selftest.out" || {
+    echo "FAIL: sporos_step_audit --selftest did not pass 7/7" >&2
     cat "$WORK/sporos_selftest.out" >&2
     exit 1
 }

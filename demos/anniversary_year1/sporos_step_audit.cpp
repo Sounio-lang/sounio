@@ -373,6 +373,11 @@ RunResult run_prog(const Prog& pr, const std::vector<u8>& input, u64 msize = (1u
   pool.emplace_back();  // 0 = empty set
   std::vector<OriginKey> origins;
   auto intern_origin = [&](int32_t inp, uint32_t word, uint32_t ins) -> std::size_t {
+    for (std::size_t i = 0; i < origins.size(); ++i) {
+      if (origins[i].inp == inp && origins[i].word == word && origins[i].ins == ins) {
+        return i;
+      }
+    }
     std::size_t id = origins.size();
     origins.push_back({inp, word, ins});
     return id;
@@ -978,8 +983,52 @@ int run_selftest(const Prog& pr) {
       ++failures;
     }
   }
+  // Case 7: loop origin deduplication (formal/Sporos/Core.lean:25-34 set semantics).
+  // Executes word 0 instructions across 4 loop iterations and checks distinct_origins
+  // does not grow with iteration count (stays bounded by static bytecode instructions).
+  Prog loop_pr;
+  loop_pr.main = 0;
+  Word lw;
+  lw.ins = 0;
+  lw.outs = 0;
+  lw.locals = 0;
+  lw.code = {
+      {Op::lit, Prim::dup, 4},       // 0: counter = 4
+      {Op::prim, Prim::dup, 0},      // 1: dup counter
+      {Op::jz, Prim::dup, 6},        // 2: if 0 -> exit block
+      {Op::lit, Prim::dup, 1},       // 3: 1
+      {Op::prim, Prim::sub, 0},      // 4: counter - 1
+      {Op::jmp, Prim::dup, 1},       // 5: loop back to pc=1
+      {Op::prim, Prim::provget, 0},  // 6: capture final provenance & len
+      {Op::prim, Prim::drop, 0},     // 7: drop value
+      {Op::prim, Prim::drop, 0},     // 8: drop prov_len
+      {Op::lit, Prim::dup, 0},       // 9: exit 0
+      {Op::prim, Prim::exit_, 0},    // 10: exit
+  };
+  loop_pr.words.push_back(lw);
+  RunResult lrr = run_prog(loop_pr, {});
+  loop_pr.words[0].code[0].n = 8;
+  RunResult lrr8 = run_prog(loop_pr, {});
+  // Only pc=0..4 (lit 4/8, dup, jz, lit 1, sub) contribute origins to a0.oid;
+  // pc=5 (jmp) adds no origin and pc=6 (provget) reads pool[a0.oid] before tagging.
+  const bool dedup_ok = lrr.ok && lrr.exit_code == 0 && lrr.saw_provget &&
+                        lrr.distinct_origins == 5 && lrr.last_prov_len > lrr.distinct_origins &&
+                        lrr8.ok && lrr8.exit_code == 0 && lrr8.saw_provget &&
+                        lrr8.distinct_origins == 5 && lrr8.last_prov_len > lrr.last_prov_len;
+  if (!dedup_ok) {
+    std::fprintf(stderr,
+                 "SELFTEST FAIL 7_loop_origin_dedup: iter4(ok=%d exit=%d distinct=%" PRIu64 " prov_len=%" PRIu64
+                 ") iter8(ok=%d exit=%d distinct=%" PRIu64 " prov_len=%" PRIu64 ")\n",
+                 lrr.ok, lrr.exit_code, lrr.distinct_origins, lrr.last_prov_len,
+                 lrr8.ok, lrr8.exit_code, lrr8.distinct_origins, lrr8.last_prov_len);
+    ++failures;
+  } else {
+    std::printf("SELFTEST PASS 7_loop_origin_dedup: iter4(distinct_origins=%" PRIu64 ", prov_len=%" PRIu64
+                ") iter8(distinct_origins=%" PRIu64 ", prov_len=%" PRIu64 ")\n",
+                lrr.distinct_origins, lrr.last_prov_len, lrr8.distinct_origins, lrr8.last_prov_len);
+  }
   std::printf("SELFTEST_SUMMARY=%d/%zu passed\n",
-              static_cast<int>(cases.size()) - failures, cases.size());
+              static_cast<int>(cases.size()) + 1 - failures, cases.size() + 1);
   return failures == 0 ? 0 : 1;
 }
 

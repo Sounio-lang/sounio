@@ -37,6 +37,87 @@ MIN_AVAIL_MIB="${SOUNIO_CROSS_ATTRACTOR_MIN_AVAIL_MIB:-15360}"
 MADAROS_TIMEOUT_S="${SOUNIO_CROSS_ATTRACTOR_MADAROS_TIMEOUT_S:-1800}"
 SEED_TIMEOUT_S="${SOUNIO_CROSS_ATTRACTOR_SEED_TIMEOUT_S:-600}"
 
+# Script-level state so EXIT traps still see paths after run_full returns normally.
+_FULL_WORK_BASE=""
+_FULL_CREATED_BASE=0
+_FULL_RUN_WORK=""
+
+_cleanup_full_work() {
+  if [[ -n "$_FULL_RUN_WORK" ]]; then
+    rm -rf -- "$_FULL_RUN_WORK"
+    _FULL_RUN_WORK=""
+  fi
+  if [[ "$_FULL_CREATED_BASE" -eq 1 && -n "$_FULL_WORK_BASE" ]]; then
+    rmdir "$_FULL_WORK_BASE" 2>/dev/null || true
+    _FULL_CREATED_BASE=0
+  fi
+}
+
+_verify_smdc_diff() {
+  local a_path="$1" d_path="$2" am_path="$3" dm_path="$4"
+  python3 - "$a_path" "$d_path" "$am_path" "$dm_path" <<'PY'
+import os, re, struct, subprocess, sys
+
+a_path, d_path, am_path, dm_path = sys.argv[1:]
+size = os.path.getsize(a_path)
+if size != os.path.getsize(d_path):
+    sys.stderr.write(f"FAIL: madaros_direct size {os.path.getsize(d_path)} != madaros_A {size}\n")
+    sys.exit(1)
+
+def parse_smdc(mp):
+    vals = {}
+    with open(mp, "r", encoding="utf-8") as f:
+        for line in f:
+            m = re.match(r"pub let (SMDC_(?:PRODUCER|CHECKER|LOWER|TC_DOMAIN|IR_DOMAIN)): i64 = (\d+)", line)
+            if m:
+                vals[m.group(1)] = int(m.group(2))
+    return vals
+
+sA, sD = parse_smdc(am_path), parse_smdc(dm_path)
+mapA = {v: ("CHECKER" if "CHECKER" in k or "TC_" in k else "LOWER" if "LOWER" in k or "IR_" in k else "PRODUCER") for k, v in sA.items()}
+mapD = {v: ("CHECKER" if "CHECKER" in k or "TC_" in k else "LOWER" if "LOWER" in k or "IR_" in k else "PRODUCER") for k, v in sD.items()}
+
+p = subprocess.run(["cmp", "-l", d_path, a_path], text=True, capture_output=True)
+if p.returncode == 0:
+    print("[cross-attractor] madaros_direct == madaros_A (0 diff bytes)")
+    sys.exit(0)
+if p.returncode != 1:
+    sys.stderr.write(f"FAIL: cmp exited {p.returncode}: {p.stderr}\n")
+    sys.exit(1)
+
+pairs = [(int(l.split()[0]) - 1, int(l.split()[1], 8), int(l.split()[2], 8)) for l in p.stdout.strip().splitlines()]
+with open(a_path, "rb") as fA, open(d_path, "rb") as fD:
+    i = 0
+    prev_end = 0
+    groups = 0
+    while i < len(pairs):
+        b0 = pairs[i][0]
+        matched = None
+        lo = max(prev_end, b0 - 7)
+        hi = min(size - 8, b0)
+        for cand in range(lo, hi + 1):
+            fA.seek(cand); vA = struct.unpack("<Q", fA.read(8))[0]
+            fD.seek(cand); vD = struct.unpack("<Q", fD.read(8))[0]
+            if vA == vD:
+                continue
+            tA, tD = mapA.get(vA), mapD.get(vD)
+            if tA is not None and tA == tD:
+                matched = (cand, vA, vD, tA)
+                break
+        if matched is None:
+            fA.seek(b0); rawA = fA.read(min(8, size - b0))
+            fD.seek(b0); rawD = fD.read(min(8, size - b0))
+            sys.stderr.write(f"FAIL: non-SMDC diff at byte {b0}: A={rawA.hex()} direct={rawD.hex()}\n")
+            sys.exit(1)
+        cand_end = matched[0] + 8
+        while i < len(pairs) and pairs[i][0] < cand_end:
+            i += 1
+        prev_end = cand_end
+        groups += 1
+print(f"[cross-attractor] madaros_direct vs madaros_A: {len(pairs)} diff bytes across {groups} words — ALL SMDC v3 producer stamps; {size - len(pairs)} bytes bit-identical")
+PY
+}
+
 AUDIT_DOC="$ROOT_DIR/docs/audit/CROSS_COMPILER_ATTRACTOR_2026-12-21.md"
 LEAN_SRC="$ROOT_DIR/self-hosted/compiler/lean_single.sio"
 MAIN_SRC="$ROOT_DIR/self-hosted/compiler/main.sio"
@@ -192,8 +273,66 @@ run_selftest() {
     exit 1
   fi
 
+  # Case 4: normal return 0 from run_full (no KEEP_WORK) MUST clean up run.* and fresh base dir.
+  local existing_ok="$st_tmp/existing_dir_ok"
+  mkdir -p "$existing_ok"
+  printf 'preserve-me-ok\n' > "$existing_ok/notes.txt"
+  local fresh2="$st_tmp/fresh_dir_ok"
+  set +e
+  SOUNIO_CROSS_ATTRACTOR_SELFTEST_RETURN0=1 \
+    bash "${BASH_SOURCE[0]}" --full --work "$existing_ok" >"$st_tmp/t4a.log" 2>&1
+  rc=$?
+  set -e
+  if [[ "$rc" -ne 0 ]]; then
+    cat "$st_tmp/t4a.log" >&2
+    rm -rf -- "$st_tmp"
+    echo "FAIL: selftest case 4a expected rc=0, got $rc" >&2
+    exit 1
+  fi
+  if [[ ! -f "$existing_ok/notes.txt" || "$(cat "$existing_ok/notes.txt")" != "preserve-me-ok" || "$(find "$existing_ok" -mindepth 1 -maxdepth 1 -name 'run.*' | wc -l)" -ne 0 ]]; then
+    rm -rf -- "$st_tmp"
+    echo "FAIL: selftest case 4a leaked run.* dir or damaged existing file after rc=0" >&2
+    exit 1
+  fi
+  set +e
+  SOUNIO_CROSS_ATTRACTOR_SELFTEST_RETURN0=1 \
+    bash "${BASH_SOURCE[0]}" --full --work "$fresh2" >"$st_tmp/t4b.log" 2>&1
+  rc=$?
+  set -e
+  if [[ "$rc" -ne 0 || -e "$fresh2" ]]; then
+    cat "$st_tmp/t4b.log" >&2
+    rm -rf -- "$st_tmp"
+    echo "FAIL: selftest case 4b expected rc=0 and removed fresh2 (rc=$rc)" >&2
+    exit 1
+  fi
+
+  # Case 5: SMDC 8-byte stamp span with equal low byte (256=0x0100 vs 512=0x0200).
+  python3 - "$st_tmp" <<'PY' || { rm -rf -- "$st_tmp"; echo "FAIL: selftest case 5 fixture generation failed" >&2; exit 1; }
+import os, struct, sys
+d = sys.argv[1]
+ba = bytearray(64)
+bd = bytearray(64)
+ba[16:24] = struct.pack("<Q", 256)
+bd[16:24] = struct.pack("<Q", 512)
+open(os.path.join(d, "binA"), "wb").write(ba)
+open(os.path.join(d, "binD"), "wb").write(bd)
+open(os.path.join(d, "manA"), "w").write("pub let SMDC_PRODUCER: i64 = 256\n")
+open(os.path.join(d, "manD"), "w").write("pub let SMDC_PRODUCER: i64 = 512\n")
+# Negative control: flip non-stamp byte 30
+bb = bytearray(bd)
+bb[30] ^= 0x01
+open(os.path.join(d, "binBad"), "wb").write(bb)
+PY
+  _verify_smdc_diff "$st_tmp/binA" "$st_tmp/binD" "$st_tmp/manA" "$st_tmp/manD" >"$st_tmp/t5.log" 2>&1 \
+    || { cat "$st_tmp/t5.log" >&2; rm -rf -- "$st_tmp"; echo "FAIL: selftest case 5 rejected valid low-byte-equal SMDC stamp" >&2; exit 1; }
+  if _verify_smdc_diff "$st_tmp/binA" "$st_tmp/binBad" "$st_tmp/manA" "$st_tmp/manD" >"$st_tmp/t6.log" 2>&1; then
+    rm -rf -- "$st_tmp"
+    echo "FAIL: selftest case 6 accepted non-SMDC diff byte" >&2
+    exit 1
+  fi
+
   rm -rf -- "$st_tmp"
-  echo "[cross-attractor] work-dir cleanup selftest: PASS"
+  echo "[cross-attractor] work-dir cleanup & SMDC span selftest: PASS"
 }
 
 run_fast() {
@@ -431,28 +570,25 @@ run_full() {
     exit 1
   }
 
-  local work_base="$WORK"
-  local created_base=0
-  if [[ ! -e "$work_base" ]]; then
-    created_base=1
-  elif [[ ! -d "$work_base" ]]; then
-    echo "FAIL: --work path exists and is not a directory: $work_base" >&2
+  _FULL_WORK_BASE="$WORK"
+  _FULL_CREATED_BASE=0
+  if [[ ! -e "$_FULL_WORK_BASE" ]]; then
+    _FULL_CREATED_BASE=1
+  elif [[ ! -d "$_FULL_WORK_BASE" ]]; then
+    echo "FAIL: --work path exists and is not a directory: $_FULL_WORK_BASE" >&2
     exit 1
   fi
-  mkdir -p "$work_base"
-  local run_work
-  run_work="$(mktemp -d "$work_base/run.XXXXXX")"
-  WORK="$run_work"
+  mkdir -p "$_FULL_WORK_BASE"
+  _FULL_RUN_WORK="$(mktemp -d "$_FULL_WORK_BASE/run.XXXXXX")"
+  WORK="$_FULL_RUN_WORK"
   if [[ "${KEEP_WORK:-0}" == "1" ]]; then
     echo "[cross-attractor] KEEP_WORK=1: retaining run directory $WORK"
   else
-    _cleanup_full_work() {
-      rm -rf -- "$run_work"
-      if [[ "$created_base" -eq 1 ]]; then
-        rmdir "$work_base" 2>/dev/null || true
-      fi
-    }
     trap _cleanup_full_work EXIT
+  fi
+  if [[ "${SOUNIO_CROSS_ATTRACTOR_SELFTEST_RETURN0:-0}" == "1" ]]; then
+    printf 'ok\n' > "$WORK/probe.txt"
+    return 0
   fi
 
   # Never silently point at a foreign stdlib or write into the shared cache.
@@ -543,54 +679,7 @@ run_full() {
     env SOUC_BIN="$WORK/ls_from_madaros.elf" SOUNIO_MADAROS_NOCACHE=1 SOUNIO_MADAROS_CACHE_READONLY=1 \
     bash "$ROOT_DIR/scripts/ci/build_modular_madaros.sh" "$WORK/madaros_direct.elf"
 
-  python3 - "$WORK/madaros_A.elf" "$WORK/madaros_direct.elf" "$WORK/madaros_A.elf.manifest" "$WORK/madaros_direct.elf.manifest" <<'PY' || {
-import os, re, struct, subprocess, sys
-
-a_path, d_path, am_path, dm_path = sys.argv[1:]
-if os.path.getsize(a_path) != os.path.getsize(d_path):
-    sys.stderr.write(f"FAIL: madaros_direct size {os.path.getsize(d_path)} != madaros_A {os.path.getsize(a_path)}\n")
-    sys.exit(1)
-
-def parse_smdc(mp):
-    vals = {}
-    with open(mp, "r", encoding="utf-8") as f:
-        for line in f:
-            m = re.match(r"pub let (SMDC_(?:PRODUCER|CHECKER|LOWER|TC_DOMAIN|IR_DOMAIN)): i64 = (\d+)", line)
-            if m:
-                vals[m.group(1)] = int(m.group(2))
-    return vals
-
-sA, sD = parse_smdc(am_path), parse_smdc(dm_path)
-mapA = {v: ("CHECKER" if "CHECKER" in k or "TC_" in k else "LOWER" if "LOWER" in k or "IR_" in k else "PRODUCER") for k, v in sA.items()}
-mapD = {v: ("CHECKER" if "CHECKER" in k or "TC_" in k else "LOWER" if "LOWER" in k or "IR_" in k else "PRODUCER") for k, v in sD.items()}
-
-p = subprocess.run(["cmp", "-l", d_path, a_path], text=True, capture_output=True)
-if p.returncode == 0:
-    print("[cross-attractor] madaros_direct == madaros_A (0 diff bytes)")
-    sys.exit(0)
-if p.returncode != 1:
-    sys.stderr.write(f"FAIL: cmp exited {p.returncode}: {p.stderr}\n")
-    sys.exit(1)
-
-pairs = [(int(l.split()[0]) - 1, int(l.split()[1], 8), int(l.split()[2], 8)) for l in p.stdout.strip().splitlines()]
-with open(a_path, "rb") as fA, open(d_path, "rb") as fD:
-    i = 0
-    groups = 0
-    while i < len(pairs):
-        off = pairs[i][0]
-        fA.seek(off); vA = struct.unpack("<Q", fA.read(8))[0]
-        fD.seek(off); vD = struct.unpack("<Q", fD.read(8))[0]
-        end = i
-        while end < len(pairs) and pairs[end][0] < off + 8:
-            end += 1
-        tA, tD = mapA.get(vA), mapD.get(vD)
-        if not tA or tA != tD:
-            sys.stderr.write(f"FAIL: non-SMDC diff at byte {off}: A={vA} ({tA}) direct={vD} ({tD})\n")
-            sys.exit(1)
-        i = end
-        groups += 1
-print(f"[cross-attractor] madaros_direct vs madaros_A: {len(pairs)} diff bytes across {groups} words — ALL SMDC v3 producer stamps; {os.path.getsize(a_path) - len(pairs)} bytes bit-identical")
-PY
+  _verify_smdc_diff "$WORK/madaros_A.elf" "$WORK/madaros_direct.elf" "$WORK/madaros_A.elf.manifest" "$WORK/madaros_direct.elf.manifest" || {
     _emit_receipt_json "$tree_key" "$commit_sha" "DIVERGED_MADAROS_DIRECT_VS_A"
     echo "FAIL: madaros_direct differs from madaros_A outside SMDC v3 producer stamps" >&2
     exit 1

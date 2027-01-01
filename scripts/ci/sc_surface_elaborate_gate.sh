@@ -27,6 +27,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"
 
 . "$ROOT/scripts/lib/gate_assert.sh"
+. "$ROOT/scripts/lib/classify_compile.sh"
 gate_name "sc_surface_elaborate_gate"
 
 REQUIRE_3WAY="${SC_LINT_REQUIRE_3WAY:-0}"
@@ -123,6 +124,58 @@ verify_scg_all() {
     done
 }
 
+verify_souc_verdict() {
+    local souc_bin="$1"
+    local label="$2"
+    local souc_expect="$3"
+    local entry="$4"
+    local src_rc=0
+    local log="$TMP/${label}.souc.log"
+    sounio_capture_rc src_rc "$log" -- "$souc_bin" check "$entry"
+    if [[ "$souc_expect" == "ok" ]]; then
+        sounio_classify_compile "$src_rc" "$log" "$log"
+        if [[ "$src_rc" -ne 0 || "$SOUNIO_CC_CLASS" != "ACCEPTED" ]] || ! grep -qF "check: OK" "$log"; then
+            cat "$log" >&2
+            echo "[$label] souc check failed on positive control $entry (rc=$src_rc cls=$SOUNIO_CC_CLASS detail=$SOUNIO_CC_DETAIL)" >&2
+            return 1
+        fi
+    else
+        if ! sounio_expect_refusal "$src_rc" "$log" "" "$souc_expect" || ! grep -qF "error[${souc_expect}]" "$log"; then
+            cat "$log" >&2
+            echo "[$label] souc check did not cleanly refuse error[${souc_expect}] on $entry (rc=$src_rc): $(sounio_refusal_reason)" >&2
+            return 1
+        fi
+    fi
+}
+
+# Selftest: verify_souc_verdict rejects nonzero "check: OK", crashing E315 (rc=139), and rc=0 E315.
+cat >"$TMP/mock_ok_nz" <<'MOCK'
+#!/usr/bin/env bash
+echo "check: OK"
+exit 1
+MOCK
+cat >"$TMP/mock_e315_crash" <<'MOCK'
+#!/usr/bin/env bash
+echo "error[E315]: bound mismatch"
+exit 139
+MOCK
+cat >"$TMP/mock_e315_zero" <<'MOCK'
+#!/usr/bin/env bash
+echo "error[E315]: bound mismatch"
+exit 0
+MOCK
+chmod +x "$TMP/mock_ok_nz" "$TMP/mock_e315_crash" "$TMP/mock_e315_zero"
+if verify_souc_verdict "$TMP/mock_ok_nz" "st_ok_nz" "ok" "$TMP/mock_ok_nz" >/dev/null 2>&1; then
+    gate_fail "verify_souc_verdict accepted rc=1 with check: OK"
+fi
+if verify_souc_verdict "$TMP/mock_e315_crash" "st_e315_crash" "E315" "$TMP/mock_e315_crash" >/dev/null 2>&1; then
+    gate_fail "verify_souc_verdict accepted rc=139 crash with error[E315]" # refusal-classifier-exempt: selftest of verify_souc_verdict harness
+fi
+if verify_souc_verdict "$TMP/mock_e315_zero" "st_e315_zero" "E315" "$TMP/mock_e315_zero" >/dev/null 2>&1; then
+    gate_fail "verify_souc_verdict accepted rc=0 with error[E315]" # refusal-classifier-exempt: selftest of verify_souc_verdict harness
+fi
+echo "  PASS [verdict_harness_selftest]: rejects rc=1 ok, rc=139 E315, rc=0 E315"
+
 cases=0
 elab_case() {
     local label="$1"
@@ -153,21 +206,8 @@ elab_case() {
 
     if [[ "$souc_expect" != "skip" ]]; then
         local entry="${@: -1}"
-        set +e
-        "$SOUC" check "$entry" >"$TMP/${label}.souc.log" 2>&1
-        local src_rc=$?
-        set -e
-        if [[ "$souc_expect" == "ok" ]]; then
-            grep -qF "check: OK" "$TMP/${label}.souc.log" || {
-                cat "$TMP/${label}.souc.log" >&2
-                gate_fail "[$label] souc check failed on positive control $entry (rc=$src_rc)"
-            }
-        else
-            grep -qE "error\[${souc_expect}\]" "$TMP/${label}.souc.log" || {
-                cat "$TMP/${label}.souc.log" >&2
-                gate_fail "[$label] souc check missed error[${souc_expect}] on $entry (rc=$src_rc)"
-            }
-        fi
+        verify_souc_verdict "$SOUC" "$label" "$souc_expect" "$entry" \
+            || gate_fail "[$label] souc check verdict failed for $entry"
     fi
     cases=$((cases + 1))
 }
@@ -195,6 +235,22 @@ elab_case "n4_unsolved_phantom_bound"   "elab_refused E315" "skip" tests/sc_elab
 elab_case "patient_a_clinical_gate"     "refused E314" "skip" demos/anniversary_year1/surface/patient_a_clinical_gate.sio
 elab_case "patient_b_clinical_gate"     "typed num"    "skip" demos/anniversary_year1/surface/patient_b_clinical_gate.sio
 
-require_min_count "$cases" 15 "elaborator cases"
+# Regression controls covering multi-field structs, arity > 3, impl params, non-generic hygiene,
+# rigid-bound method validation, and exact raw affine Knightian forms.
+elab_case "p1_knight_generic_passthrough" "typed num"         "skip" tests/sc_elaborate/p1_knight_generic_passthrough_ok.sio
+elab_case "p1_multifield_arity4_impl"     "typed num"         "ok"   tests/sc_elaborate/p1_multifield_arity4_impl_ok.sio
+elab_case "n6_multifield_knight_leak"     "refused E314"      "skip" tests/sc_elaborate/n6_multifield_knight_leak.sio
+elab_case "n7a_nongeneric_dropped_arg"    "refused E314"      "skip" tests/sc_elaborate/n7a_nongeneric_dropped_arg.sio
+elab_case "n7b_nongeneric_caller_capture" "elab_refused E315" "skip" tests/sc_elaborate/n7b_nongeneric_caller_capture.sio
+elab_case "n8_rigid_method_bad_arity"     "elab_refused E315" "skip" tests/sc_elaborate/n8_rigid_method_bad_arity.sio
+
+# Malformed EOF regression: unclosed block must terminate cleanly with exit 2 (never hang).
+printf 'fn main() -> i32 { 0\n' >"$TMP/eof_unclosed.sio"
+eof_rc=0
+timeout 5 "$ELAB_BIN" "$TMP/eof_unclosed.sio" >"$TMP/eof.out" 2>"$TMP/eof.err" || eof_rc=$?
+[[ "$eof_rc" -eq 2 ]] || gate_fail "unclosed block expected exit 2, got rc=$eof_rc"
+echo "  PASS [eof_unclosed_block]: sc_elaborate exited rc=2 immediately"
+
+require_min_count "$cases" 21 "elaborator cases"
 engines_csv="$(IFS=,; echo "${ENGINES[*]}")"
-echo "SC_SURFACE_ELABORATE_GATE_OK (${cases}/15 cases; engines=${engines_csv})"
+echo "SC_SURFACE_ELABORATE_GATE_OK (${cases}/21 cases; engines=${engines_csv})"
