@@ -20843,46 +20843,17 @@ fn checker_struct_visible_inplace(c: *mut Checker, struct_idx: i64) -> bool with
 }
 
 fn checker_field_visible_inplace(c: *mut Checker, struct_idx: i64, field_name: Name) -> bool with Mut, Panic, Div, Alloc, IO {
-    let si = struct_table_get((*c).structs, struct_idx)
-    if field_info_list_is_pub(si.fields, field_name) {
-        return true
-    }
-    // An impl of the struct sees its private fields only inside the module that
-    // defines the struct. Matching the impl target by name alone let any program
-    // declare `impl S { fn forge() -> S { S { .. } } }` for an imported S and
-    // build or read private fields from outside, which undid every constructor-only
-    // guarantee (capability tokens, sealed models). Same-module impls are covered
-    // by the module-id test below as well.
-    let impl_ty = (*c).current_impl_type
-    if impl_ty.kind == TypeKind::TyNamed && name_eq(impl_ty.name, si.name)
-        && si.defining_module_id == (*c).current_module_id {
-        return true
-    }
-    // Match the module-ID fast path used for functions, structs and enums.
-    // Keep path comparison for callers that only supply module paths.
-    if si.defining_module_id == (*c).current_module_id {
-        return true
-    }
-    // Copilot review (PR #2515), comment 4109848820: this now matches
-    // checker_fn_sig_visible_inplace/checker_struct_visible_inplace/
-    // checker_enum_visible_inplace's identical rule -- a real, valid
-    // module-id mismatch is authoritative and must not fall through to a
-    // path check that reads empty on the module_map/specialized path.
-    // tests/run-pass/{gen_dep_summary_min,madaros_module_qualified_generic_call}.sio
-    // used to read GBig<F>'s `c`/`bits` fields as non-pub, relying on
-    // exactly the bypass this whole review is closing; both fields are
-    // now `pub` (stdlib/testmod/gen_big.sio) so this tightening does not
-    // regress them. Depends on spec_make_struct_item propagating the
-    // template's real visibility (see its own comment).
-    if si.defining_module_id >= 0 && (*c).current_module_id >= 0 {
-        return false
-    }
-    visibility_allows_access(
-        visibility_private(),
-        si.defining_module,
-        (*c).current_module,
-        (*c).crate_root,
-    )
+    checker_field_visible_from((*c).structs,struct_idx,field_name,(*c).current_module_id,(*c).current_module,(*c).crate_root)
+}
+
+fn checker_field_visible_from(st: *mut StructTable, struct_idx: i64, field_name: Name, module_id: i64, current: AstPath, root: AstPath) -> bool with Mut, Panic, Div, Alloc, IO {
+    let si = struct_table_get(st,struct_idx)
+    if field_info_list_is_pub(si.fields,field_name) { return true }
+    // An impl only has private access in its owner's defining module.
+    // A known module ID takes precedence over empty specialized paths.
+    if si.defining_module_id == module_id { return true }
+    if si.defining_module_id >= 0 && module_id >= 0 { return false }
+    visibility_allows_access(visibility_private(),si.defining_module,current,root)
 }
 
 fn checker_enum_visible_inplace(c: *mut Checker, enum_idx: i64) -> bool with Mut, Panic, Div, Alloc, IO {
@@ -32529,7 +32500,7 @@ fn checker_bind_pattern_inplace(c: *mut Checker, pat: Pattern, scrut_ty: TypeEnt
             checker_bind_user_variant_struct_pattern_inplace(c, pat, scrut_enum_idx_s, scrut_ty)
         } else {
             let struct_owner = call_ref_inner_or_self(scrut_ty)
-            if !is_error_or_unknown(struct_owner) && !checker_record_constructor(c,struct_owner,pat.path) {
+            if !is_error_or_unknown(struct_owner) && !checker_record_constructor((*c).structs,(*c).current_module_id,struct_owner,pat.path) {
                 checker_report_error_at_inplace(c,pat.span,478,0,0,0)
             }
             let code = checker_product_transfer((*c).structs, (*c).enums, (*c).fn_sigs, scrut_ty, empty_name(), None, pat.pat_fields, empty_name())
@@ -32606,7 +32577,7 @@ fn checker_bind_tuple_pattern_list_idx_inplace(c: *mut Checker, opt: Option<Box<
 
 // A specialization is identified by its registered template, never by a
 // textual prefix of a user-defined name. Qualifiers must name the owner.
-fn checker_record_constructor(c: *mut Checker, owner: TypeEntry, path: AstPath) -> bool with Mut, Panic, Div, Alloc, IO {
+fn checker_record_constructor(st: *mut StructTable, module_id: i64, owner: TypeEntry, path: AstPath) -> bool with Mut, Panic, Div, Alloc, IO {
     if owner.kind != TypeKind::TyNamed || path.seg_count < 1 { return false }
     let ctor = ast_path_range_name(path,path.seg_count-1,path.seg_count-1)
     if !name_eq(owner.name,ctor) {
@@ -32615,11 +32586,33 @@ fn checker_record_constructor(c: *mut Checker, owner: TypeEntry, path: AstPath) 
         let entry = origin as *mut S3bOrigin
         if !name_eq((*entry).tmpl_name,ctor) { return false }
     }
-    let idx = struct_table_find((*c).structs,ctor)
+    let idx = struct_table_find(st,ctor)
     if idx < 0 { return false }
     if path.seg_count == 1 { return true }
-    let info = struct_table_get((*c).structs,idx)
-    return evidence_record_import((*c).current_module_id,path,info.defining_module_id)
+    let info = struct_table_get(st,idx)
+    return evidence_record_import(module_id,path,info.defining_module_id)
+}
+
+// Both checker entry points consume the same constructor and wildcard
+// metadata. Pass the tables directly to avoid a raw cast of a Checker value.
+fn checker_record_let_issue(st: *mut StructTable, module_id: i64, current: AstPath, root: AstPath, enforce: bool, actual: TypeEntry, marker: &Expr) -> (i64,Name) with Mut, Panic, Div, Alloc, IO {
+    if !checker_record_constructor(st,module_id,actual,(*marker).path) { return (478,empty_name()) }
+    let idx = struct_table_find(st,actual.name)
+    if idx < 0 { return (478,empty_name()) }
+    let info = struct_table_get(st,idx)
+    var skipped = (*marker).args
+    while true {
+        match skipped {
+            Some(item) => {
+                let key = (*item).head.name
+                if !field_info_list_has(info.fields,key) { return (12,key) }
+                if enforce && !checker_field_visible_from(st,idx,key,module_id,current,root) { return (259,key) }
+                skipped = (*item).tail
+            }
+            None => break
+        }
+    }
+    (0,empty_name())
 }
 
 fn checker_bind_struct_pat_fields_inplace(c: *mut Checker, opt: Option<Box<PatFieldList> >, scrut_ty: TypeEntry) with Mut, Panic, Div, Alloc, IO {
@@ -33004,29 +32997,9 @@ fn checker_check_let_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with Mu
                 }
                 if (*marker).kind == ExprKind::ExprIdent {
                     let actual = call_ref_inner_or_self(init_ty)
-                    if !checker_record_constructor(c,actual,(*marker).path) {
-                        checker_report_error_at_inplace(c,s.span,478,0,0,0)
-                    } else {
-                        let idx = struct_table_find((*c).structs,actual.name)
-                        if idx >= 0 {
-                            let info = struct_table_get((*c).structs,idx)
-                            var skipped = (*marker).args
-                            while true {
-                                match skipped {
-                                    Some(item) => {
-                                        let key = (*item).head.name
-                                        if !field_info_list_has(info.fields,key) {
-                                            checker_report_no_field_inplace(c,s.span,key,actual)
-                                        } else if (*c).enforce_visibility && !checker_field_visible_inplace(c,idx,key) {
-                                            checker_report_error_at_inplace(c,s.span,259,0,0,0)
-                                        }
-                                        skipped = (*item).tail
-                                    }
-                                    None => break
-                                }
-                            }
-                        }
-                    }
+                    let issue = checker_record_let_issue((*c).structs,(*c).current_module_id,(*c).current_module,(*c).crate_root,(*c).enforce_visibility,actual,&(*marker))
+                    if issue.0 == 12 { checker_report_no_field_inplace(c,s.span,issue.1,actual) }
+                    else if issue.0 != 0 { checker_report_error_at_inplace(c,s.span,issue.0,0,0,0) }
                 }
             }
             None => {}
@@ -47417,6 +47390,22 @@ impl Checker {
         let init_pair = c.check_binding_init_expr(s.expr, ann_ty)
         c = init_pair.0
         let init_ty = init_pair.1
+        if checker_name_is_destructure_temp(s.name) {
+            match s.target {
+                Some(marker) => {
+                    if (*marker).kind == ExprKind::ExprIntLit && init_ty.kind != TypeKind::TyTuple && c.is_linear_type(init_ty) {
+                        c = c.report_error_at(s.span,478,0,0,0)
+                    }
+                    if (*marker).kind == ExprKind::ExprIdent {
+                        let actual = call_ref_inner_or_self(init_ty)
+                        let issue = checker_record_let_issue(c.structs,c.current_module_id,c.current_module,c.crate_root,c.enforce_visibility,actual,&(*marker))
+                        if issue.0 == 12 { c = c.report_no_field(s.span,issue.1,actual) }
+                        else if issue.0 != 0 { c = c.report_error_at(s.span,issue.0,0,0,0) }
+                    }
+                }
+                None => {}
+            }
+        }
         // Determine binding type: annotation if present, else init type
         var bind_ty = init_ty
         if ann_ty.kind != TypeKind::TyUnknown {

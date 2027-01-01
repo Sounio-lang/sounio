@@ -137,6 +137,9 @@ fn main() -> i64 with IO {
 }
 SIO
 check '7 3'
+sed 's/true => 3, false => 7/true | false => 42, _ => 7/' "$file" >"$tmp/or"
+cp "$tmp/or" "$file"
+check '42 42'
 sed 's/seq:i }/seq:2 }/' "$tmp/let" >"$file"
 reject E478
 sed 's/sample:Sample {/sample:Packet {/' "$tmp/let" >"$file"
@@ -367,6 +370,8 @@ fn main() -> i64 with Epistemic {
     0
 }
 SIO
+sed 's/lift_knowledge/deferral_reason/' "$tmp/lift" >"$file"
+reject E478
 cp "$tmp/lift" "$file"
 reject E478
 sed 's/let Outer { f:Other { n:x } } = o/let x = match o { Outer { f:Inner { n:v } } if 7 => v, _ => 2 }/' "$tmp/lift" >"$file"
