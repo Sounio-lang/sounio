@@ -1,0 +1,425 @@
+// demos/openesm_population_verdict/openesm_population_core.sio
+//
+// Concatenated after examples/hyperbolic_semantic_networks/openesm_<cohort>_data.sio.
+// Tier 1 (confirmatory reproducibility, NOT blind): weighted Forman-Ricci partial
+//   Spearman controlling for density + B=1000 permutation test (seed=20260527).
+// Tier 2 H2a (unseen blind): exact log-Sinkhorn Ollivier-Ricci partial Spearman
+//   controlling for density + B=1000 permutation test (seed=20270101).
+// Tier 2 H2b (unseen blind, K>=6): exhaustive C(K,4) subject-level Gromov 4-point
+//   delta-hyperbolicity over weighted shortest-path distances l_ij = -ln(max(|r_ij|, 1e-6)),
+//   partial Spearman controlling for density + B=1000 two-sided permutation (seed=20270102).
+
+// Module-global flat BSS arrays (pure [0; N])
+var OE_US: [i64; 1024] = [0; 1024]
+var OE_UN: [i64; 1024] = [0; 1024]
+var OE_EI: [i64; 65536] = [0; 65536]
+var OE_EJ: [i64; 65536] = [0; 65536]
+var OE_EW: [f64; 65536] = [0.0; 65536]
+var OE_DEP: [f64; 1024] = [0.0; 1024]
+var OE_DENS: [f64; 1024] = [0.0; 1024]
+var OE_FORMAN: [f64; 1024] = [0.0; 1024]
+var OE_ORC: [f64; 1024] = [0.0; 1024]
+var OE_DELTA4: [f64; 1024] = [0.0; 1024]
+var OE_RX: [f64; 1024] = [0.0; 1024]
+var OE_RY: [f64; 1024] = [0.0; 1024]
+var OE_DEPP: [f64; 1024] = [0.0; 1024]
+
+fn oe_abs(x: f64) -> f64 { if x < 0.0 { 0.0 - x } else { x } }
+
+fn oe_sqrt(x: f64) -> f64 with Mut, Div, Panic {
+    if x <= 0.0 { return 0.0 }
+    var y = x
+    var i: i64 = 0
+    while i < 36 { y = 0.5 * (y + x / y); i = i + 1 }
+    y
+}
+
+fn oe_ln(x: f64) -> f64 with Mut, Div, Panic {
+    if x <= 0.0 { return 0.0 - 1.0e9 }
+    let ln2 = 0.6931471805599453
+    var v = x
+    var k: i64 = 0
+    while v > 2.0 { v = v / 2.0; k = k + 1 }
+    while v < 1.0 { v = v * 2.0; k = k - 1 }
+    let y = (v - 1.0) / (v + 1.0)
+    let yy = y * y
+    var r = 0.0
+    var p = y
+    var i: i64 = 1
+    while i <= 29 { r = r + p / (i as f64); p = p * yy; i = i + 2 }
+    2.0 * r + (k as f64) * ln2
+}
+
+fn oe_exp(x: f64) -> f64 with Mut, Div, Panic {
+    if x < 0.0 - 700.0 { return 0.0 }
+    let ln2 = 0.6931471805599453
+    var v = x
+    if v > 700.0 { v = 700.0 }
+    let k = (v / ln2) as i64
+    let r = v - (k as f64) * ln2
+    var res = 1.0
+    var term = 1.0
+    var i: i64 = 1
+    while i <= 15 { term = term * r / (i as f64); res = res + term; i = i + 1 }
+    if k >= 0 { var j: i64 = 0; while j < k { res = res * 2.0; j = j + 1 } }
+    else { var j: i64 = 0; while j < (0 - k) { res = res / 2.0; j = j + 1 } }
+    res
+}
+
+fn floor_f64_i64(x: f64) -> i64 with Mut, Panic {
+    var n = x as i64
+    if (n as f64) > x { n = n - 1 }
+    n
+}
+
+fn print_fixed6(x: f64) with IO, Mut, Div, Panic {
+    var ax = x
+    if ax < 0.0 { print("-"); ax = 0.0 - ax }
+    let ip = floor_f64_i64(ax)
+    let fp = floor_f64_i64((ax - (ip as f64)) * 1000000.0 + 0.5)
+    var w = ip
+    var f = fp
+    if f >= 1000000 { f = f - 1000000; w = w + 1 }
+    print_int(w)
+    print(".")
+    var div: i64 = 100000
+    while div > 0 { print_int((f / div) % 10); div = div / 10 }
+}
+
+fn sinkhorn_w1(a: &[f64; 24], b: &[f64; 24], C: &[f64; 576], n: i64, eps: f64, iters: i64) -> f64 with Mut, Div, Panic {
+    var la: [f64; 24] = [0.0; 24]
+    var lb: [f64; 24] = [0.0; 24]
+    var f: [f64; 24] = [0.0; 24]
+    var g: [f64; 24] = [0.0; 24]
+    var i: i64 = 0
+    while i < n { la[i as usize] = oe_ln((*a)[i as usize]); lb[i as usize] = oe_ln((*b)[i as usize]); i = i + 1 }
+    var it: i64 = 0
+    while it < iters {
+        i = 0
+        while i < n {
+            var m = 0.0 - 1.0e30
+            var j: i64 = 0
+            while j < n {
+                let z = (0.0 - (*C)[(i * n + j) as usize]) / eps + g[j as usize]
+                if z > m { m = z }
+                j = j + 1
+            }
+            var s = 0.0
+            j = 0
+            while j < n {
+                s = s + oe_exp(((0.0 - (*C)[(i * n + j) as usize]) / eps + g[j as usize]) - m)
+                j = j + 1
+            }
+            f[i as usize] = la[i as usize] - (m + oe_ln(s))
+            i = i + 1
+        }
+        var j: i64 = 0
+        while j < n {
+            var m = 0.0 - 1.0e30
+            var ii: i64 = 0
+            while ii < n {
+                let z = (0.0 - (*C)[(ii * n + j) as usize]) / eps + f[ii as usize]
+                if z > m { m = z }
+                ii = ii + 1
+            }
+            var s = 0.0
+            ii = 0
+            while ii < n {
+                s = s + oe_exp(((0.0 - (*C)[(ii * n + j) as usize]) / eps + f[ii as usize]) - m)
+                ii = ii + 1
+            }
+            g[j as usize] = lb[j as usize] - (m + oe_ln(s))
+            j = j + 1
+        }
+        it = it + 1
+    }
+    var w1 = 0.0
+    i = 0
+    while i < n {
+        var j: i64 = 0
+        while j < n {
+            let t = oe_exp(f[i as usize] + (0.0 - (*C)[(i * n + j) as usize]) / eps + g[j as usize])
+            w1 = w1 + t * (*C)[(i * n + j) as usize]
+            j = j + 1
+        }
+        i = i + 1
+    }
+    w1
+}
+
+fn rank_into(x: &[f64; 1024], n: i64, r: &![f64; 1024]) with Mut, Div, Panic {
+    let tie_eps = 1.0e-9
+    var i: i64 = 0
+    while i < n {
+        var less = 0.0
+        var eq = 0.0
+        var j: i64 = 0
+        while j < n {
+            let diff = (*x)[j as usize] - (*x)[i as usize]
+            if oe_abs(diff) <= tie_eps { eq = eq + 1.0 }
+            else if diff < 0.0 { less = less + 1.0 }
+            j = j + 1
+        }
+        (*r)[i as usize] = less + (eq + 1.0) / 2.0
+        i = i + 1
+    }
+}
+
+fn pear(a: &[f64; 1024], b: &[f64; 1024], n: i64) -> f64 with Mut, Div, Panic {
+    var sa = 0.0
+    var sb = 0.0
+    var saa = 0.0
+    var sbb = 0.0
+    var sab = 0.0
+    var i: i64 = 0
+    while i < n {
+        sa = sa + (*a)[i as usize]
+        sb = sb + (*b)[i as usize]
+        saa = saa + (*a)[i as usize] * (*a)[i as usize]
+        sbb = sbb + (*b)[i as usize] * (*b)[i as usize]
+        sab = sab + (*a)[i as usize] * (*b)[i as usize]
+        i = i + 1
+    }
+    let nf = n as f64
+    let cov = nf * sab - sa * sb
+    let da = oe_sqrt(nf * saa - sa * sa)
+    let db = oe_sqrt(nf * sbb - sb * sb)
+    if da <= 0.0 || db <= 0.0 { return 0.0 }
+    cov / (da * db)
+}
+
+fn spear(x: &[f64; 1024], y: &[f64; 1024], n: i64) -> f64 with Mut, Div, Panic {
+    rank_into(x, n, &!OE_RX)
+    rank_into(y, n, &!OE_RY)
+    pear(&OE_RX, &OE_RY, n)
+}
+
+fn partial3(rxy: f64, rxz: f64, ryz: f64) -> f64 with Mut, Div, Panic {
+    let den = oe_sqrt((1.0 - rxz * rxz) * (1.0 - ryz * ryz))
+    if den <= 0.0 { return 0.0 }
+    (rxy - rxz * ryz) / den
+}
+
+fn perm_test_partial(x: &[f64; 1024], r_x_den: f64, obs_p: f64, n: i64, init_seed: i64) -> (i64, i64) with Mut, Div, Panic {
+    // Returns (ge_two_sided, le_one_sided_neg) over B=1000 permutations
+    var seed = init_seed
+    let B: i64 = 1000
+    var ge: i64 = 0
+    var ge_one: i64 = 0
+    var bi: i64 = 0
+    while bi < B {
+        var t: i64 = 0
+        while t < n { OE_DEPP[t as usize] = OE_DEP[t as usize]; t = t + 1 }
+        var k: i64 = n - 1
+        while k > 0 {
+            seed = (seed * 1103515245 + 12345) & 2147483647
+            let jj = seed % (k + 1)
+            let tmp = OE_DEPP[k as usize]
+            OE_DEPP[k as usize] = OE_DEPP[jj as usize]
+            OE_DEPP[jj as usize] = tmp
+            k = k - 1
+        }
+        let rxd = spear(x, &OE_DEPP, n)
+        let rdd = spear(&OE_DENS, &OE_DEPP, n)
+        let pp = partial3(rxd, r_x_den, rdd)
+        if oe_abs(pp) >= oe_abs(obs_p) { ge = ge + 1 }
+        if pp <= obs_p { ge_one = ge_one + 1 }
+        bi = bi + 1
+    }
+    (ge, ge_one)
+}
+
+fn main() -> i64 with IO, Mut, Div, Panic {
+    let K = fx_n_nodes()
+    let U = fx_n_units()
+    load_u_start(&!OE_US)
+    load_u_nedge(&!OE_UN)
+    load_ei(&!OE_EI)
+    load_ej(&!OE_EJ)
+    load_ew(&!OE_EW)
+    load_depression(&!OE_DEP)
+    load_density(&!OE_DENS)
+
+    var active_units: i64 = 0
+    var total_quads: i64 = 0
+    var disc_quads: i64 = 0
+    var zero_quad_units: i64 = 0
+
+    var u: i64 = 0
+    while u < U {
+        let s0 = OE_US[u as usize]
+        let ne = OE_UN[u as usize]
+        if ne > 0 { active_units = active_units + 1 }
+        var A: [f64; 576] = [0.0; 576]
+        var e: i64 = 0
+        while e < ne {
+            let a = OE_EI[(s0 + e) as usize]
+            let b = OE_EJ[(s0 + e) as usize]
+            let w = OE_EW[(s0 + e) as usize]
+            A[(a * K + b) as usize] = w
+            A[(b * K + a) as usize] = w
+            e = e + 1
+        }
+        var deg: [f64; 24] = [0.0; 24]
+        var i: i64 = 0
+        while i < K {
+            var d = 0.0
+            var j: i64 = 0
+            while j < K { d = d + A[(i * K + j) as usize]; j = j + 1 }
+            deg[i as usize] = d
+            i = i + 1
+        }
+        // Unweighted hop distance for log-Sinkhorn ORC (exact match with openesm_curv.sio)
+        var D: [f64; 576] = [0.0; 576]
+        // Weighted distance l_ij = -ln(max(|r_ij|, 1e-6)) for Gromov delta_4
+        var Dw: [f64; 576] = [0.0; 576]
+        i = 0
+        while i < K {
+            var j: i64 = 0
+            while j < K {
+                if i == j {
+                    D[(i * K + j) as usize] = 0.0
+                    Dw[(i * K + j) as usize] = 0.0
+                } else if A[(i * K + j) as usize] > 0.0 {
+                    D[(i * K + j) as usize] = 1.0
+                    let ww = if A[(i * K + j) as usize] > 1.0e-6 { A[(i * K + j) as usize] } else { 1.0e-6 }
+                    Dw[(i * K + j) as usize] = 0.0 - oe_ln(ww)
+                } else {
+                    D[(i * K + j) as usize] = 1.0e6
+                    Dw[(i * K + j) as usize] = 1.0e6
+                }
+                j = j + 1
+            }
+            i = i + 1
+        }
+        var kk: i64 = 0
+        while kk < K {
+            i = 0
+            while i < K {
+                var j: i64 = 0
+                while j < K {
+                    let alt = D[(i * K + kk) as usize] + D[(kk * K + j) as usize]
+                    if alt < D[(i * K + j) as usize] { D[(i * K + j) as usize] = alt }
+                    let altw = Dw[(i * K + kk) as usize] + Dw[(kk * K + j) as usize]
+                    if altw < Dw[(i * K + j) as usize] { Dw[(i * K + j) as usize] = altw }
+                    j = j + 1
+                }
+                i = i + 1
+            }
+            kk = kk + 1
+        }
+
+        var osum = 0.0
+        var fsum = 0.0
+        e = 0
+        while e < ne {
+            let a = OE_EI[(s0 + e) as usize]
+            let b = OE_EJ[(s0 + e) as usize]
+            let we = OE_EW[(s0 + e) as usize]
+            var mu: [f64; 24] = [0.0; 24]
+            var mv: [f64; 24] = [0.0; 24]
+            var y: i64 = 0
+            while y < K {
+                mu[y as usize] = if deg[a as usize] > 0.0 { A[(a * K + y) as usize] / deg[a as usize] } else { 0.0 }
+                mv[y as usize] = if deg[b as usize] > 0.0 { A[(b * K + y) as usize] / deg[b as usize] } else { 0.0 }
+                y = y + 1
+            }
+            let w1 = sinkhorn_w1(&mu, &mv, &D, K, 0.05, 150)
+            osum = osum + (1.0 - w1 / D[(a * K + b) as usize])
+            var acc = 0.0
+            var x: i64 = 0
+            while x < K { if x != b && A[(a * K + x) as usize] > 0.0 { acc = acc + oe_sqrt(we / A[(a * K + x) as usize]) }; x = x + 1 }
+            x = 0
+            while x < K { if x != a && A[(b * K + x) as usize] > 0.0 { acc = acc + oe_sqrt(we / A[(b * K + x) as usize]) }; x = x + 1 }
+            fsum = fsum + (2.0 - acc)
+            e = e + 1
+        }
+        OE_FORMAN[u as usize] = if ne > 0 { fsum / (ne as f64) } else { 0.0 }
+        OE_ORC[u as usize] = if ne > 0 { osum / (ne as f64) } else { 0.0 }
+
+        // Exhaustive C(K, 4) Gromov 4-point delta on K >= 6 cohorts
+        if K >= 6 {
+            var qsum = 0.0
+            var qcnt: i64 = 0
+            var a: i64 = 0
+            while a < K {
+                var b = a + 1
+                while b < K {
+                    let dab = Dw[(a * K + b) as usize]
+                    var c = b + 1
+                    while c < K {
+                        let dac = Dw[(a * K + c) as usize]
+                        let dbc = Dw[(b * K + c) as usize]
+                        var d = c + 1
+                        while d < K {
+                            let dad = Dw[(a * K + d) as usize]
+                            let dbd = Dw[(b * K + d) as usize]
+                            let dcd = Dw[(c * K + d) as usize]
+                            total_quads = total_quads + 1
+                            if dab >= 1.0e5 || dac >= 1.0e5 || dbc >= 1.0e5 || dad >= 1.0e5 || dbd >= 1.0e5 || dcd >= 1.0e5 {
+                                disc_quads = disc_quads + 1
+                            } else {
+                                var s1 = dab + dcd
+                                var s2 = dac + dbd
+                                var s3 = dad + dbc
+                                if s1 < s2 { let t = s1; s1 = s2; s2 = t }
+                                if s2 < s3 { let t = s2; s2 = s3; s3 = t }
+                                if s1 < s2 { let t = s1; s1 = s2; s2 = t }
+                                qsum = qsum + 0.5 * (s1 - s2)
+                                qcnt = qcnt + 1
+                            }
+                            d = d + 1
+                        }
+                        c = c + 1
+                    }
+                    b = b + 1
+                }
+                a = a + 1
+            }
+            if qcnt > 0 { OE_DELTA4[u as usize] = qsum / (qcnt as f64) }
+            else { OE_DELTA4[u as usize] = 0.0; zero_quad_units = zero_quad_units + 1 }
+        }
+        u = u + 1
+    }
+
+    let r_den_dep = spear(&OE_DENS, &OE_DEP, U)
+    let r_F_dep = spear(&OE_FORMAN, &OE_DEP, U)
+    let r_F_den = spear(&OE_FORMAN, &OE_DENS, U)
+    let pF = partial3(r_F_dep, r_F_den, r_den_dep)
+    let (f_ge, f_one) = perm_test_partial(&OE_FORMAN, r_F_den, pF, U, 20260527)
+    let pF_one = ((f_one + 1) as f64) / 1001.0
+
+    let r_O_dep = spear(&OE_ORC, &OE_DEP, U)
+    let r_O_den = spear(&OE_ORC, &OE_DENS, U)
+    let pO = partial3(r_O_dep, r_O_den, r_den_dep)
+    let (o_ge, o_one) = perm_test_partial(&OE_ORC, r_O_den, pO, U, 20270101)
+    let pO_one = ((o_one + 1) as f64) / 1001.0
+
+    print("COHORT U=") print_int(U)
+    print(" active=") print_int(active_units)
+    print(" K=") print_int(K)
+    print(" pF=") print_fixed6(pF)
+    print(" f_ge=") print_int(f_ge)
+    print(" f_one=") print_int(f_one)
+    print(" pF_one=") print_fixed6(pF_one)
+    print(" pO=") print_fixed6(pO)
+    print(" o_ge=") print_int(o_ge)
+    print(" o_one=") print_int(o_one)
+    print(" pO_one=") print_fixed6(pO_one)
+
+    if K >= 6 {
+        let r_D_dep = spear(&OE_DELTA4, &OE_DEP, U)
+        let r_D_den = spear(&OE_DELTA4, &OE_DENS, U)
+        let pD = partial3(r_D_dep, r_D_den, r_den_dep)
+        let (d_ge, _d_one) = perm_test_partial(&OE_DELTA4, r_D_den, pD, U, 20270102)
+        let pD_two = ((d_ge + 1) as f64) / 1001.0
+        print(" pD=") print_fixed6(pD)
+        print(" d_ge=") print_int(d_ge)
+        print(" pD_two=") print_fixed6(pD_two)
+        print(" disc_quads=") print_int(disc_quads)
+        print(" total_quads=") print_int(total_quads)
+        print(" zero_q_units=") print_int(zero_quad_units)
+    }
+    print("\n")
+    0
+}

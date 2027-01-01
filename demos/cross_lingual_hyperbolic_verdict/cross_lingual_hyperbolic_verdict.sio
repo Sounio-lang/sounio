@@ -1,0 +1,840 @@
+// demos/cross_lingual_hyperbolic_verdict/cross_lingual_hyperbolic_verdict.sio
+//
+// Pre-registered Cross-Lingual 4-Language Human Semantic Network Hyperbolic
+// & Forman-Ricci Curvature Verdict (Studies 1111 Discovery / 1212 Held-Out).
+//   Pre-registration: demos/cross_lingual_hyperbolic_verdict/PREREGISTRATION_2027-01-01.md
+//   Frozen SHA-256:   feaba6b2cb4b2e1b687f28ef646c20de83e7a5413eed899dae57a3bcb61935a8
+//
+// Pure native Sounio:
+//   - Byte-exact UTF-8 node interning & unsigned-byte canonical sorting
+//     (handles English, Spanish accented UTF-8, Dutch CRLF counts, Mandarin hanzi)
+//   - Fail-closed CSV intake (refuses empty/truncated/bad-header/non-positive weights)
+//   - Exact 1D Forman-Ricci (F1), 2D triangle-augmented Forman-Ricci (Faug),
+//     and weighted Forman-Ricci (Fw) in both Dd64 and f64 with drift audit
+//   - BFS Largest Connected Component + all-pairs shortest-path metric
+//   - Exact integer Gromov 4-point doubled defect (2 * delta = M1 - M2) over
+//     Q = 10,000 deterministic Fisher-Yates draws (seed = 20270101)
+//   - B = 20 Maslov-Sneppen degree-preserving rewirings (10 * E swaps, seed = 20270102)
+//   - Emits Layer-3 Sporos certificate quad_study1212_mandarin.cert (9 integers)
+//   - Emits V4 atomic records study1111_sem_disc.evd and study1212_sem_heldout.evd
+
+use math::dd64::{Dd64, dd_zero, dd_from_f64, dd_add, dd_div, dd_to_f64}
+use epistemic::sound_enclosure::*
+
+const MAX_V: i64 = 600
+const MAX_E: i64 = 2048
+const MAX_NAME_BYTES: i64 = 64
+const MAX_ADJ: i64 = 360000    // 600 * 600
+const Q_SAMPLES: i64 = 10000
+const MS_REPS: i64 = 20
+const INF_DIST: i64 = 1000000
+
+// Module-global flat BSS arrays (pure [0; N] repeat-zero initializers)
+var G_RAW_NAME_BUF: [i64; 38400] = [0; 38400]  // 600 * 64
+var G_RAW_NAME_LEN: [i64; 600] = [0; 600]
+var G_NAME_ORDER: [i64; 600] = [0; 600]
+var G_RAW_TO_SORT: [i64; 600] = [0; 600]
+
+var G_RAW_ADJ_W: [f64; 360000] = [0.0; 360000]
+var G_ADJ_W: [f64; 360000] = [0.0; 360000]
+var G_ADJ_HAS: [i64; 360000] = [0; 360000]
+var G_DEG: [i64; 600] = [0; 600]
+var G_NBR: [i64; 38400] = [0; 38400]           // 600 * 64 neighbor list
+var G_NBR_W: [f64; 38400] = [0.0; 38400]
+
+var G_EU: [i64; 2048] = [0; 2048]
+var G_EV: [i64; 2048] = [0; 2048]
+var G_EW: [f64; 2048] = [0.0; 2048]
+
+var G_MS_U: [i64; 2048] = [0; 2048]
+var G_MS_V: [i64; 2048] = [0; 2048]
+var G_MS_ADJ: [i64; 360000] = [0; 360000]
+var G_MS_DEG: [i64; 600] = [0; 600]
+var G_MS_NBR: [i64; 38400] = [0; 38400]
+
+var G_SEEN: [i64; 600] = [0; 600]
+var G_QUEUE: [i64; 600] = [0; 600]
+var G_COMP: [i64; 600] = [0; 600]
+var G_LCC: [i64; 600] = [0; 600]
+var G_LCC_MAP: [i64; 600] = [0; 600]
+var G_DIST: [i64; 360000] = [0; 360000]
+var G_PERM: [i64; 600] = [0; 600]
+
+var G_TMP_U: [i64; 64] = [0; 64]
+var G_TMP_V: [i64; 64] = [0; 64]
+var G_CERT_BUF: [i8; 1024] = [0; 1024]
+
+fn abs_f64(x: f64) -> f64 {
+    if x < 0.0 { return 0.0 - x }
+    return x
+}
+
+fn floor_f64_i64(x: f64) -> i64 with Mut, Panic {
+    var n = x as i64
+    if (n as f64) > x { n = n - 1 }
+    return n
+}
+
+fn sqrt_f64(x: f64) -> f64 with Mut, Div, Panic {
+    if x <= 0.0 { return 0.0 }
+    var y = x
+    var i: i64 = 0
+    while i < 40 {
+        y = 0.5 * (y + x / y)
+        i = i + 1
+    }
+    return y
+}
+
+fn dd_sqrt(x: f64) -> Dd64 with Mut, Div, Panic {
+    if x <= 0.0 { return dd_zero() }
+    var y = dd_from_f64(sqrt_f64(x))
+    let xdd = dd_from_f64(x)
+    let half = dd_from_f64(0.5)
+    var i: i64 = 0
+    while i < 3 {
+        y = dd_add(dd_div(y, dd_from_f64(2.0)), dd_div(dd_div(xdd, y), dd_from_f64(2.0)))
+        i = i + 1
+    }
+    let _h = half
+    return y
+}
+
+fn print_fixed6(x: f64) with IO, Mut, Div, Panic {
+    var ax = x
+    if ax < 0.0 { print("-"); ax = 0.0 - ax }
+    let scale_i: i64 = 1000000
+    let scale_f: f64 = 1000000.0
+    let ip = floor_f64_i64(ax)
+    let rem = ax - (ip as f64)
+    var fp = floor_f64_i64(rem * scale_f + 0.5)
+    var whole = ip
+    if fp >= scale_i { fp = fp - scale_i; whole = whole + 1 }
+    print_int(whole)
+    print(".")
+    var div: i64 = 100000
+    while div > 0 { print_int((fp / div) % 10); div = div / 10 }
+}
+
+fn print_fixed10(x: f64) with IO, Mut, Div, Panic {
+    var ax = x
+    if ax < 0.0 { print("-"); ax = 0.0 - ax }
+    let scale_i: i64 = 10000000000
+    let scale_f: f64 = 10000000000.0
+    let ip = floor_f64_i64(ax)
+    let rem = ax - (ip as f64)
+    var fp = floor_f64_i64(rem * scale_f + 0.5)
+    var whole = ip
+    if fp >= scale_i { fp = fp - scale_i; whole = whole + 1 }
+    print_int(whole)
+    print(".")
+    var div: i64 = 1000000000
+    while div > 0 { print_int((fp / div) % 10); div = div / 10 }
+}
+
+fn raw_u8(s: string, pos: i64) -> i64 with Panic {
+    let b = str_char_at(s, pos)
+    if b < 0 { return b + 256 }
+    return b
+}
+
+fn parse_pos_f64(s: string, start: i64, end_pos: i64) -> (bool, f64) with Mut, Div, Panic {
+    if start >= end_pos { return (false, 0.0) }
+    var i = start
+    var has_digit = false
+    var whole: f64 = 0.0
+    var frac: f64 = 0.0
+    var div: f64 = 1.0
+    var in_frac = false
+    var seen_exp = false
+    var exp_neg = false
+    var exp_val: i64 = 0
+    while i < end_pos {
+        let c = raw_u8(s, i)
+        if c >= 48 && c <= 57 {
+            has_digit = true
+            let d = (c - 48) as f64
+            if seen_exp {
+                exp_val = exp_val * 10 + (c - 48)
+                if exp_val > 300 { return (false, 0.0) }
+            } else if in_frac {
+                div = div * 10.0
+                frac = frac + d / div
+            } else {
+                whole = whole * 10.0 + d
+            }
+        } else if c == 46 && !in_frac && !seen_exp {
+            in_frac = true
+        } else if (c == 101 || c == 69) && has_digit && !seen_exp {
+            seen_exp = true
+            if i + 1 < end_pos {
+                let nc = raw_u8(s, i + 1)
+                if nc == 45 { exp_neg = true; i = i + 1 }
+                else if nc == 43 { i = i + 1 }
+            }
+        } else {
+            return (false, 0.0)
+        }
+        i = i + 1
+    }
+    if !has_digit { return (false, 0.0) }
+    var v = whole + frac
+    if seen_exp {
+        var e: i64 = 0
+        while e < exp_val {
+            if exp_neg { v = v * 0.1 } else { v = v * 10.0 }
+            e = e + 1
+        }
+    }
+    if v <= 0.0 { return (false, 0.0) }
+    return (true, v)
+}
+
+fn name_eq(id: i64, buf: &[i64; 64], blen: i64) -> bool with Mut, Panic {
+    if G_RAW_NAME_LEN[id as usize] != blen { return false }
+    let off = id * MAX_NAME_BYTES
+    var i: i64 = 0
+    while i < blen {
+        if G_RAW_NAME_BUF[(off + i) as usize] != (*buf)[i as usize] { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn name_less_raw(a: i64, b: i64) -> bool with Mut, Panic {
+    let la = G_RAW_NAME_LEN[a as usize]
+    let lb = G_RAW_NAME_LEN[b as usize]
+    let m = if la < lb { la } else { lb }
+    let oa = a * MAX_NAME_BYTES
+    let ob = b * MAX_NAME_BYTES
+    var i: i64 = 0
+    while i < m {
+        let ba = G_RAW_NAME_BUF[(oa + i) as usize]
+        let bb = G_RAW_NAME_BUF[(ob + i) as usize]
+        if ba != bb { return ba < bb }
+        i = i + 1
+    }
+    return la < lb
+}
+
+fn intern_raw(buf: &[i64; 64], blen: i64, v_count: &!i64) -> i64 with Mut, Panic {
+    var i: i64 = 0
+    let vc = *v_count
+    while i < vc {
+        if name_eq(i, buf, blen) { return i }
+        i = i + 1
+    }
+    if vc >= MAX_V { return 0 - 1 }
+    let off = vc * MAX_NAME_BYTES
+    var k: i64 = 0
+    while k < blen {
+        G_RAW_NAME_BUF[(off + k) as usize] = (*buf)[k as usize]
+        k = k + 1
+    }
+    G_RAW_NAME_LEN[vc as usize] = blen
+    *v_count = vc + 1
+    return vc
+}
+
+fn header_matches(raw: string, start: i64, end_pos: i64) -> bool with Mut, Panic {
+    let want = "source,target,weight"
+    let wn = str_len(want)
+    if end_pos - start != wn { return false }
+    var i: i64 = 0
+    while i < wn {
+        if raw_u8(raw, start + i) != raw_u8(want, i) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn lcg_next(seed: i64) -> i64 with Mut {
+    return (seed * 1103515245 + 12345) & 2147483647
+}
+
+fn buf_push_byte(pos: i64, b: i64) -> i64 with Mut, Panic {
+    G_CERT_BUF[pos as usize] = b as i8
+    return pos + 1
+}
+
+fn buf_push_i64(pos: i64, v_in: i64) -> i64 with Mut, Div, Panic {
+    var p = pos
+    var v = v_in
+    if v == 0 { return buf_push_byte(p, 48) }
+    if v < 0 { p = buf_push_byte(p, 45); v = 0 - v }
+    var dig: [i64; 24] = [0; 24]
+    var n: i64 = 0
+    while v > 0 { dig[n as usize] = v % 10; v = v / 10; n = n + 1 }
+    while n > 0 { n = n - 1; p = buf_push_byte(p, 48 + dig[n as usize]) }
+    return p
+}
+
+fn clear_graph_globals() with Mut, Panic {
+    var i: i64 = 0
+    while i < MAX_V {
+        G_RAW_NAME_LEN[i as usize] = 0
+        G_DEG[i as usize] = 0
+        G_SEEN[i as usize] = 0
+        i = i + 1
+    }
+    i = 0
+    while i < MAX_ADJ {
+        G_RAW_ADJ_W[i as usize] = 0.0
+        G_ADJ_W[i as usize] = 0.0
+        G_ADJ_HAS[i as usize] = 0
+        i = i + 1
+    }
+}
+
+fn load_and_canonicalize(path: string) -> (bool, i64, i64) with IO, Mut, Div, Panic {
+    let fsz = file_size(path)
+    if fsz <= 0 {
+        print("SEM_REFUSED_BAD_INPUT reason=empty_or_missing path=") print(path) print("\n")
+        return (false, 0, 0)
+    }
+    let raw = read_file(path)
+    let total = str_len(raw)
+    if total <= 0 {
+        print("SEM_REFUSED_BAD_INPUT reason=unreadable path=") print(path) print("\n")
+        return (false, 0, 0)
+    }
+    clear_graph_globals()
+    var v_count: i64 = 0
+    var pos: i64 = 0
+    var line_no: i64 = 0
+    while pos < total {
+        var le = pos
+        while le < total && raw_u8(raw, le) != 10 { le = le + 1 }
+        var lend = le
+        if lend > pos && raw_u8(raw, lend - 1) == 13 { lend = lend - 1 }
+        if line_no == 0 {
+            if !header_matches(raw, pos, lend) {
+                print("SEM_REFUSED_BAD_INPUT reason=bad_header path=") print(path) print("\n")
+                return (false, 0, 0)
+            }
+        } else if lend > pos {
+            var c1 = pos
+            while c1 < lend && raw_u8(raw, c1) != 44 { c1 = c1 + 1 }
+            if c1 >= lend {
+                print("SEM_REFUSED_BAD_INPUT reason=missing_comma1 line=") print_int(line_no) print("\n")
+                return (false, 0, 0)
+            }
+            var c2 = c1 + 1
+            while c2 < lend && raw_u8(raw, c2) != 44 { c2 = c2 + 1 }
+            if c2 >= lend {
+                print("SEM_REFUSED_BAD_INPUT reason=missing_comma2 line=") print_int(line_no) print("\n")
+                return (false, 0, 0)
+            }
+            let ul = c1 - pos
+            let vl = c2 - (c1 + 1)
+            if ul <= 0 || vl <= 0 || ul > MAX_NAME_BYTES || vl > MAX_NAME_BYTES {
+                print("SEM_REFUSED_BAD_INPUT reason=bad_node_len line=") print_int(line_no) print("\n")
+                return (false, 0, 0)
+            }
+            var k: i64 = 0
+            while k < ul { G_TMP_U[k as usize] = raw_u8(raw, pos + k); k = k + 1 }
+            k = 0
+            while k < vl { G_TMP_V[k as usize] = raw_u8(raw, c1 + 1 + k); k = k + 1 }
+            let (wok, w) = parse_pos_f64(raw, c2 + 1, lend)
+            if !wok {
+                print("SEM_REFUSED_BAD_INPUT reason=bad_weight line=") print_int(line_no) print("\n")
+                return (false, 0, 0)
+            }
+            let ru = intern_raw(&G_TMP_U, ul, &!v_count)
+            let rv = intern_raw(&G_TMP_V, vl, &!v_count)
+            if ru < 0 || rv < 0 {
+                print("SEM_REFUSED_BAD_INPUT reason=too_many_nodes\n")
+                return (false, 0, 0)
+            }
+            if ru != rv {
+                let idx1 = ru * MAX_V + rv
+                let idx2 = rv * MAX_V + ru
+                if w > G_RAW_ADJ_W[idx1 as usize] {
+                    G_RAW_ADJ_W[idx1 as usize] = w
+                    G_RAW_ADJ_W[idx2 as usize] = w
+                }
+            }
+        }
+        line_no = line_no + 1
+        pos = le + 1
+    }
+    if v_count < 4 {
+        print("SEM_REFUSED_BAD_INPUT reason=too_few_nodes path=") print(path) print("\n")
+        return (false, 0, 0)
+    }
+
+    // Insertion sort raw vertex IDs by unsigned UTF-8 byte sequence
+    var i: i64 = 0
+    while i < v_count { G_NAME_ORDER[i as usize] = i; i = i + 1 }
+    i = 1
+    while i < v_count {
+        let key = G_NAME_ORDER[i as usize]
+        var j = i - 1
+        while j >= 0 && name_less_raw(key, G_NAME_ORDER[j as usize]) {
+            G_NAME_ORDER[(j + 1) as usize] = G_NAME_ORDER[j as usize]
+            j = j - 1
+        }
+        G_NAME_ORDER[(j + 1) as usize] = key
+        i = i + 1
+    }
+    i = 0
+    while i < v_count {
+        G_RAW_TO_SORT[G_NAME_ORDER[i as usize] as usize] = i
+        i = i + 1
+    }
+
+    // Build canonical undirected edge list & adjacency arrays
+    var e_count: i64 = 0
+    i = 0
+    while i < v_count {
+        let ri = G_NAME_ORDER[i as usize]
+        var j = i + 1
+        while j < v_count {
+            let rj = G_NAME_ORDER[j as usize]
+            let w = G_RAW_ADJ_W[(ri * MAX_V + rj) as usize]
+            if w > 0.0 {
+                if e_count >= MAX_E {
+                    print("SEM_REFUSED_BAD_INPUT reason=too_many_edges\n")
+                    return (false, 0, 0)
+                }
+                G_EU[e_count as usize] = i
+                G_EV[e_count as usize] = j
+                G_EW[e_count as usize] = w
+                e_count = e_count + 1
+                G_ADJ_W[(i * MAX_V + j) as usize] = w
+                G_ADJ_W[(j * MAX_V + i) as usize] = w
+                G_ADJ_HAS[(i * MAX_V + j) as usize] = 1
+                G_ADJ_HAS[(j * MAX_V + i) as usize] = 1
+                let di = G_DEG[i as usize]
+                let dj = G_DEG[j as usize]
+                if di >= 64 || dj >= 64 {
+                    print("SEM_REFUSED_BAD_INPUT reason=degree_overflow\n")
+                    return (false, 0, 0)
+                }
+                G_NBR[(i * 64 + di) as usize] = j
+                G_NBR_W[(i * 64 + di) as usize] = w
+                G_DEG[i as usize] = di + 1
+                G_NBR[(j * 64 + dj) as usize] = i
+                G_NBR_W[(j * 64 + dj) as usize] = w
+                G_DEG[j as usize] = dj + 1
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    if e_count <= 0 {
+        print("SEM_REFUSED_BAD_INPUT reason=no_edges path=") print(path) print("\n")
+        return (false, 0, 0)
+    }
+    return (true, v_count, e_count)
+}
+
+fn eval_gromov_on_adj(v_count: i64, use_ms: bool, want_witness: bool, out_cert: &!bool) -> (i64, i64, i64, i64, i64, i64) with IO, Mut, Div, Panic {
+    // Returns (lcc_n, comps, diam, sum_2delta, max_2delta, count_2delta_le2)
+    var i: i64 = 0
+    while i < v_count { G_SEEN[i as usize] = 0; i = i + 1 }
+    var comps: i64 = 0
+    var best_len: i64 = 0
+    var s: i64 = 0
+    while s < v_count {
+        if G_SEEN[s as usize] == 0 {
+            comps = comps + 1
+            var qh: i64 = 0
+            var qt: i64 = 0
+            G_QUEUE[qt as usize] = s
+            qt = qt + 1
+            G_SEEN[s as usize] = 1
+            while qh < qt {
+                let x = G_QUEUE[qh as usize]
+                qh = qh + 1
+                G_COMP[(qh - 1) as usize] = x
+                let dx = if use_ms { G_MS_DEG[x as usize] } else { G_DEG[x as usize] }
+                var ni: i64 = 0
+                while ni < dx {
+                    let y = if use_ms { G_MS_NBR[(x * 64 + ni) as usize] } else { G_NBR[(x * 64 + ni) as usize] }
+                    if G_SEEN[y as usize] == 0 {
+                        G_SEEN[y as usize] = 1
+                        G_QUEUE[qt as usize] = y
+                        qt = qt + 1
+                    }
+                    ni = ni + 1
+                }
+            }
+            if qt > best_len {
+                best_len = qt
+                var k: i64 = 0
+                while k < qt { G_LCC[k as usize] = G_COMP[k as usize]; k = k + 1 }
+            }
+        }
+        s = s + 1
+    }
+    // Sort G_LCC ascending (canonical vertex ID order)
+    i = 1
+    while i < best_len {
+        let key = G_LCC[i as usize]
+        var j = i - 1
+        while j >= 0 && G_LCC[j as usize] > key {
+            G_LCC[(j + 1) as usize] = G_LCC[j as usize]
+            j = j - 1
+        }
+        G_LCC[(j + 1) as usize] = key
+        i = i + 1
+    }
+    i = 0
+    while i < v_count { G_LCC_MAP[i as usize] = 0 - 1; i = i + 1 }
+    i = 0
+    while i < best_len { G_LCC_MAP[G_LCC[i as usize] as usize] = i; i = i + 1 }
+
+    // All-pairs BFS shortest-path distances inside LCC
+    var diam: i64 = 0
+    i = 0
+    while i < best_len {
+        let row = i * MAX_V
+        var j: i64 = 0
+        while j < best_len { G_DIST[(row + j) as usize] = INF_DIST; j = j + 1 }
+        G_DIST[(row + i) as usize] = 0
+        var qh: i64 = 0
+        var qt: i64 = 0
+        G_QUEUE[qt as usize] = G_LCC[i as usize]
+        qt = qt + 1
+        while qh < qt {
+            let x = G_QUEUE[qh as usize]
+            qh = qh + 1
+            let xi = G_LCC_MAP[x as usize]
+            let dx = if use_ms { G_MS_DEG[x as usize] } else { G_DEG[x as usize] }
+            let next_d = G_DIST[(row + xi) as usize] + 1
+            var ni: i64 = 0
+            while ni < dx {
+                let y = if use_ms { G_MS_NBR[(x * 64 + ni) as usize] } else { G_NBR[(x * 64 + ni) as usize] }
+                let yi = G_LCC_MAP[y as usize]
+                if yi >= 0 && G_DIST[(row + yi) as usize] > next_d {
+                    G_DIST[(row + yi) as usize] = next_d
+                    if next_d > diam { diam = next_d }
+                    G_QUEUE[qt as usize] = y
+                    qt = qt + 1
+                }
+                ni = ni + 1
+            }
+        }
+        i = i + 1
+    }
+
+    // Fisher-Yates LCG Q_SAMPLES 4-tuples (seed = 20270101)
+    i = 0
+    while i < best_len { G_PERM[i as usize] = i; i = i + 1 }
+    var seed: i64 = 20270101
+    var sum_2d: i64 = 0
+    var max_2d: i64 = 0
+    var le2: i64 = 0
+    var w_dxy: i64 = 0
+    var w_dzw: i64 = 0
+    var w_dxz: i64 = 0
+    var w_dyw: i64 = 0
+    var w_dxw: i64 = 0
+    var w_dyz: i64 = 0
+
+    var q_i: i64 = 0
+    while q_i < Q_SAMPLES {
+        var k: i64 = 0
+        while k < 4 {
+            seed = lcg_next(seed)
+            let j = k + (seed % (best_len - k))
+            let tmp = G_PERM[k as usize]
+            G_PERM[k as usize] = G_PERM[j as usize]
+            G_PERM[j as usize] = tmp
+            k = k + 1
+        }
+        let a = G_PERM[0]
+        let b = G_PERM[1]
+        let c = G_PERM[2]
+        let d = G_PERM[3]
+        let dab = G_DIST[(a * MAX_V + b) as usize]
+        let dcd = G_DIST[(c * MAX_V + d) as usize]
+        let dac = G_DIST[(a * MAX_V + c) as usize]
+        let dbd = G_DIST[(b * MAX_V + d) as usize]
+        let dad = G_DIST[(a * MAX_V + d) as usize]
+        let dbc = G_DIST[(b * MAX_V + c) as usize]
+        var s1 = dab + dcd
+        var s2 = dac + dbd
+        var s3 = dad + dbc
+        if s1 < s2 { let t = s1; s1 = s2; s2 = t }
+        if s2 < s3 { let t = s2; s2 = s3; s3 = t }
+        if s1 < s2 { let t = s1; s1 = s2; s2 = t }
+        let td = s1 - s2
+        sum_2d = sum_2d + td
+        if td > max_2d {
+            max_2d = td
+            w_dxy = dab; w_dzw = dcd
+            w_dxz = dac; w_dyw = dbd
+            w_dxw = dad; w_dyz = dbc
+        }
+        if td <= 2 { le2 = le2 + 1 }
+        q_i = q_i + 1
+    }
+
+    if want_witness && max_2d > 0 {
+        var p: i64 = 0
+        p = buf_push_i64(p, w_dxy); p = buf_push_byte(p, 32)
+        p = buf_push_i64(p, w_dzw); p = buf_push_byte(p, 32)
+        p = buf_push_i64(p, w_dxz); p = buf_push_byte(p, 32)
+        p = buf_push_i64(p, w_dyw); p = buf_push_byte(p, 32)
+        p = buf_push_i64(p, w_dxw); p = buf_push_byte(p, 32)
+        p = buf_push_i64(p, w_dyz); p = buf_push_byte(p, 32)
+        p = buf_push_i64(p, max_2d); p = buf_push_byte(p, 32)
+        p = buf_push_i64(p, diam); p = buf_push_byte(p, 32)
+        p = buf_push_i64(p, 1212); p = buf_push_byte(p, 10)
+        if write_file("quad_study1212_mandarin.cert", G_CERT_BUF, p) >= 0 {
+            *out_cert = true
+        }
+    }
+    return (best_len, comps, diam, sum_2d, max_2d, le2)
+}
+
+fn evaluate_language(label: string, path: string, emit_mandarin_cert: bool) -> (bool, i64, i64, i64, f64, f64, f64, f64, f64, f64, i64) with IO, Mut, Div, Panic {
+    let (ok, v_count, e_count) = load_and_canonicalize(path)
+    if !ok { return (false, 0, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0) }
+
+    var sum_f1: i64 = 0
+    var neg_f1: i64 = 0
+    var sum_faug: i64 = 0
+    var sum_fw: f64 = 0.0
+    var sum_fw_dd = dd_zero()
+    var max_dd_drift: f64 = 0.0
+
+    var e: i64 = 0
+    while e < e_count {
+        let u = G_EU[e as usize]
+        let v = G_EV[e as usize]
+        let w = G_EW[e as usize]
+        let du = G_DEG[u as usize]
+        let dv = G_DEG[v as usize]
+        var tri: i64 = 0
+        var ni: i64 = 0
+        while ni < du {
+            let x = G_NBR[(u * 64 + ni) as usize]
+            if x != v && G_ADJ_HAS[(v * MAX_V + x) as usize] == 1 { tri = tri + 1 }
+            ni = ni + 1
+        }
+        let f1 = 4 - du - dv
+        sum_f1 = sum_f1 + f1
+        if f1 < 0 { neg_f1 = neg_f1 + 1 }
+        sum_faug = sum_faug + (f1 + 3 * tri)
+
+        var acc: f64 = 0.0
+        var acc_dd = dd_zero()
+        ni = 0
+        while ni < du {
+            let x = G_NBR[(u * 64 + ni) as usize]
+            if x != v {
+                let ratio = w / G_NBR_W[(u * 64 + ni) as usize]
+                acc = acc + sqrt_f64(ratio)
+                acc_dd = dd_add(acc_dd, dd_sqrt(ratio))
+            }
+            ni = ni + 1
+        }
+        ni = 0
+        while ni < dv {
+            let y = G_NBR[(v * 64 + ni) as usize]
+            if y != u {
+                let ratio = w / G_NBR_W[(v * 64 + ni) as usize]
+                acc = acc + sqrt_f64(ratio)
+                acc_dd = dd_add(acc_dd, dd_sqrt(ratio))
+            }
+            ni = ni + 1
+        }
+        let fw = 2.0 - acc
+        let fw_dd = dd_add(dd_from_f64(2.0), dd_from_f64(0.0 - dd_to_f64(acc_dd)))
+        let dr = abs_f64(fw - dd_to_f64(fw_dd))
+        if dr > max_dd_drift { max_dd_drift = dr }
+        sum_fw = sum_fw + fw
+        sum_fw_dd = dd_add(sum_fw_dd, fw_dd)
+        e = e + 1
+    }
+
+    let mean_f1 = (sum_f1 as f64) / (e_count as f64)
+    let neg_frac = (neg_f1 as f64) / (e_count as f64)
+    let mean_faug = (sum_faug as f64) / (e_count as f64)
+    let mean_fw = sum_fw / (e_count as f64)
+
+    var cert_wrote = false
+    let (lcc_n, comps, diam, sum_2d, max_2d, le2) = eval_gromov_on_adj(v_count, false, emit_mandarin_cert, &!cert_wrote)
+    if emit_mandarin_cert && !cert_wrote {
+        print("SEM_REFUSED_BAD_INPUT reason=cert_write_failed\n")
+        return (false, 0, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0)
+    }
+    let mean_2d = (sum_2d as f64) / (Q_SAMPLES as f64)
+    let frac_le2 = (le2 as f64) / (Q_SAMPLES as f64)
+
+    // B = 20 Maslov-Sneppen degree-preserving rewirings (10 * E attempts each, seed = 20270102)
+    var ms_seed: i64 = 20270102
+    var ms_f1_sum: f64 = 0.0
+    var ms_faug_sum: f64 = 0.0
+    var ms_2d_sum: f64 = 0.0
+
+    var rep: i64 = 0
+    while rep < MS_REPS {
+        var i: i64 = 0
+        while i < e_count {
+            G_MS_U[i as usize] = G_EU[i as usize]
+            G_MS_V[i as usize] = G_EV[i as usize]
+            i = i + 1
+        }
+        i = 0
+        while i < MAX_ADJ { G_MS_ADJ[i as usize] = G_ADJ_HAS[i as usize]; i = i + 1 }
+        let attempts = 10 * e_count
+        var att: i64 = 0
+        while att < attempts {
+            ms_seed = lcg_next(ms_seed)
+            let e1 = ms_seed % e_count
+            ms_seed = lcg_next(ms_seed)
+            let e2 = ms_seed % e_count
+            if e1 != e2 {
+                let a = G_MS_U[e1 as usize]
+                let b = G_MS_V[e1 as usize]
+                let c = G_MS_U[e2 as usize]
+                let d = G_MS_V[e2 as usize]
+                if a != c && a != d && b != c && b != d {
+                    ms_seed = lcg_next(ms_seed)
+                    var nu = c
+                    var nv = d
+                    if (ms_seed & 1) == 1 { nu = d; nv = c }
+                    if G_MS_ADJ[(a * MAX_V + nv) as usize] == 0 && G_MS_ADJ[(nu * MAX_V + b) as usize] == 0 {
+                        G_MS_ADJ[(a * MAX_V + b) as usize] = 0
+                        G_MS_ADJ[(b * MAX_V + a) as usize] = 0
+                        G_MS_ADJ[(c * MAX_V + d) as usize] = 0
+                        G_MS_ADJ[(d * MAX_V + c) as usize] = 0
+                        G_MS_ADJ[(a * MAX_V + nv) as usize] = 1
+                        G_MS_ADJ[(nv * MAX_V + a) as usize] = 1
+                        G_MS_ADJ[(nu * MAX_V + b) as usize] = 1
+                        G_MS_ADJ[(b * MAX_V + nu) as usize] = 1
+                        G_MS_U[e1 as usize] = a
+                        G_MS_V[e1 as usize] = nv
+                        G_MS_U[e2 as usize] = nu
+                        G_MS_V[e2 as usize] = b
+                    }
+                }
+            }
+            att = att + 1
+        }
+        // Rebuild MS neighbor lists
+        i = 0
+        while i < v_count { G_MS_DEG[i as usize] = 0; i = i + 1 }
+        i = 0
+        while i < e_count {
+            let u = G_MS_U[i as usize]
+            let v = G_MS_V[i as usize]
+            let du = G_MS_DEG[u as usize]
+            let dv = G_MS_DEG[v as usize]
+            G_MS_NBR[(u * 64 + du) as usize] = v
+            G_MS_DEG[u as usize] = du + 1
+            G_MS_NBR[(v * 64 + dv) as usize] = u
+            G_MS_DEG[v as usize] = dv + 1
+            i = i + 1
+        }
+        var rf1: i64 = 0
+        var rfaug: i64 = 0
+        i = 0
+        while i < e_count {
+            let u = G_MS_U[i as usize]
+            let v = G_MS_V[i as usize]
+            let du = G_MS_DEG[u as usize]
+            let dv = G_MS_DEG[v as usize]
+            var tri: i64 = 0
+            var ni: i64 = 0
+            while ni < du {
+                let x = G_MS_NBR[(u * 64 + ni) as usize]
+                if x != v && G_MS_ADJ[(v * MAX_V + x) as usize] == 1 { tri = tri + 1 }
+                ni = ni + 1
+            }
+            let f1 = 4 - du - dv
+            rf1 = rf1 + f1
+            rfaug = rfaug + (f1 + 3 * tri)
+            i = i + 1
+        }
+        ms_f1_sum = ms_f1_sum + (rf1 as f64) / (e_count as f64)
+        ms_faug_sum = ms_faug_sum + (rfaug as f64) / (e_count as f64)
+        var dummy_cw = false
+        let (_ml, _mc, _md, msum2d, _mmax, _mle2) = eval_gromov_on_adj(v_count, true, false, &!dummy_cw)
+        ms_2d_sum = ms_2d_sum + (msum2d as f64) / (Q_SAMPLES as f64)
+        rep = rep + 1
+    }
+    let ms_f1 = ms_f1_sum / (MS_REPS as f64)
+    let ms_faug = ms_faug_sum / (MS_REPS as f64)
+    let ms_2d = ms_2d_sum / (MS_REPS as f64)
+
+    print("LANG ") print(label)
+    print(" V=") print_int(v_count)
+    print(" E=") print_int(e_count)
+    print(" LCC=") print_int(lcc_n)
+    print(" comps=") print_int(comps)
+    print(" diam=") print_int(diam)
+    print(" mean_F1=") print_fixed6(mean_f1)
+    print(" neg_F1=") print_fixed6(neg_frac)
+    print(" mean_Faug=") print_fixed6(mean_faug)
+    print(" mean_Fw=") print_fixed6(mean_fw)
+    print(" sum_2d=") print_int(sum_2d)
+    print(" max_2d=") print_int(max_2d)
+    print(" le2=") print_int(le2)
+    print(" mean_2d=") print_fixed6(mean_2d)
+    print(" frac_le2=") print_fixed6(frac_le2)
+    print(" ms_F1=") print_fixed6(ms_f1)
+    print(" ms_Faug=") print_fixed6(ms_faug)
+    print(" ms_mean_2d=") print_fixed6(ms_2d)
+    print(" dd64_drift=") print_fixed10(max_dd_drift)
+    print("\n")
+
+    let h1_ok = mean_f1 < (0.0 - 1.5) && neg_frac > 0.6 && mean_faug < (0.0 - 1.0) && mean_fw < (0.0 - 1.5)
+    let h2_ok = (2 * max_2d) <= diam && mean_2d < 2.0 && frac_le2 >= 0.75
+    let h3a_ok = abs_f64(mean_f1 - ms_f1) < 1.0e-12 && mean_faug > (ms_faug + 0.5)
+    let h3b_ok = mean_2d <= (0.95 * ms_2d)
+    print("VERDICT ") print(label)
+    print(" H1=") print_int(if h1_ok { 1 } else { 0 })
+    print(" H2=") print_int(if h2_ok { 1 } else { 0 })
+    print(" H3a=") print_int(if h3a_ok { 1 } else { 0 })
+    print(" H3b=") print_int(if h3b_ok { 1 } else { 0 })
+    print("\n")
+
+    return (true, v_count, e_count, lcc_n, mean_f1, mean_faug, mean_fw, mean_2d, ms_faug, ms_2d, max_2d)
+}
+
+fn v4_ok_val(id: i64, w: FiniteEvidence<FValidation, RuntimeStudy>) -> i64 with Epistemic {
+    let p = freeze_payload(w)
+    if study_id(w) != id || study_id(p) != id { return 0 - 99 }
+    return payload_i64(p)
+}
+
+fn v4_fail_val(id: i64, e: EvidenceFailure<FValidation, RuntimeStudy>) -> i64 with Epistemic {
+    let _id = id
+    return 0 - failure_code(e)
+}
+
+fn main() -> i64 with IO, Mut, Div, Panic, Epistemic {
+    let (ok_en, _ve, ee, _le, _f1e, _fae, _fwe, _2de, _mfe, _m2e, _mxe) =
+        evaluate_language("english", "data/processed/english_edges_FINAL.csv", false)
+    if !ok_en { return 1 }
+    let (ok_es, _vs, es, _ls, _f1s, _fas, _fws, _2ds, _mfs, _m2s, _mxs) =
+        evaluate_language("spanish", "data/processed/spanish_edges_FINAL.csv", false)
+    if !ok_es { return 1 }
+    let (ok_nl, _vn, en, _ln, _f1n, _fan, _fwn, _2dn, _mfn, _m2n, _mxn) =
+        evaluate_language("dutch", "data/processed/dutch_edges_thresholded_recon.csv", false)
+    if !ok_nl { return 1 }
+    let (ok_zh, _vz, ez, _lz, _f1z, _faz, _fwz, _2dz, _mfz, _m2z, _mxz) =
+        evaluate_language("chinese", "data/processed/chinese_edges_FINAL.csv", true)
+    if !ok_zh { return 1 }
+
+    let disc_edges = ee + es
+    let eval_edges = en + ez
+    var sid: i64 = 1111
+    let rec1111 = resolve_study(try_record_study(sid, "FValidation", "study1111_sem_disc.evd", 0, disc_edges), v4_ok_val, v4_fail_val)
+    sid = 1212
+    let rec1212 = resolve_study(try_record_study(sid, "FValidation", "study1212_sem_heldout.evd", 0, eval_edges), v4_ok_val, v4_fail_val)
+    assert(rec1111 == disc_edges && rec1212 == eval_edges)
+
+    print("CROSS_LINGUAL_SUMMARY disc_edges=") print_int(disc_edges)
+    print(" eval_edges=") print_int(eval_edges)
+    print(" total_edges=") print_int(disc_edges + eval_edges)
+    print(" V4_1111=") print_int(rec1111)
+    print(" V4_1212=") print_int(rec1212)
+    print("\n")
+    0
+}

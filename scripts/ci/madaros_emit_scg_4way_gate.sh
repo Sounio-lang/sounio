@@ -241,6 +241,12 @@ run_case "esm_na_imputed_zero"        "demos/esm_psychiatric_verdict/gates/esm_n
 run_case "esm_scl90_timescale_clash"  "demos/esm_psychiatric_verdict/gates/esm_scl90_timescale_clash_gate.sio"      "refused E314" "E314"
 run_case "eeg_motor_imagery_clash"    "demos/eeg_octonion_verdict/gates/eeg_motor_imagery_clash_gate.sio"           "refused E314" "E314"
 
-require_min_count "$cases" 34 "madaros_emit_scg cases"
+# Cross-Lingual Semantic Networks (Studies 1111/1212) & Multi-Patient OpenESM (Studies 1313/1414)
+run_case "sem_bilingual_anchor_cal"   "demos/cross_lingual_hyperbolic_verdict/gates/semantic_bilingual_anchor_calibrated_gate.sio" "typed num"    "ok"
+run_case "sem_cross_corpus_clash"     "demos/cross_lingual_hyperbolic_verdict/gates/semantic_cross_corpus_weight_clash_gate.sio"   "refused E314" "E314"
+run_case "openesm_within_subj_cal"    "demos/openesm_population_verdict/gates/openesm_within_subject_centered_gate.sio"            "typed num"    "ok"
+run_case "openesm_excl_min_obs_imp"   "demos/openesm_population_verdict/gates/openesm_excluded_min_obs_imputed_gate.sio"           "refused E230" "E314"
+
+require_min_count "$cases" 38 "madaros_emit_scg cases"
 engines_csv="$(IFS=,; echo "${ENGINES[*]}")"
-echo "MADAROS_EMIT_SCG_4WAY_GATE_OK (${cases}/34 cases; engines=${engines_csv}+inproc)"
+echo "MADAROS_EMIT_SCG_4WAY_GATE_OK (${cases}/38 cases; engines=${engines_csv}+inproc)"

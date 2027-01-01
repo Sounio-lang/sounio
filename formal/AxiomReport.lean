@@ -47,6 +47,7 @@ import CorrelationPSD
 import TypeCheckerSoundness
 import OctonionAlgebra
 import OctonionGraph
+import GromovHyperbolicity
 import FreeConvolveRTransform
 import GradientTopologyBridge
 import N26FactorModel
@@ -610,3 +611,11 @@ run_cmd do
 #print axioms Sounio.OctonionAlgebra.oct_detailed_balance_pair_cancel
 #print axioms Sounio.OctonionAlgebra.oct_assoc_time_reversal_norm_eq
 #print axioms Sounio.OctonionAlgebra.kossakowski_relapse_triad_verified
+#print axioms Sounio.GromovHyperbolicity.gromovTwoDelta_nonneg
+#print axioms Sounio.GromovHyperbolicity.gromovTwoDelta_swap_xy
+#print axioms Sounio.GromovHyperbolicity.gromovTwoDelta_perm_sums
+#print axioms Sounio.GromovHyperbolicity.gromovTwoDelta_tree_metric_zero
+#print axioms Sounio.GromovHyperbolicity.gromovTwoDelta_star_zero
+#print axioms Sounio.GromovHyperbolicity.gromovTwoDelta_triangle_upper_bound
+#print axioms Sounio.GromovHyperbolicity.mandarin_semantic_quad_verified
+#print axioms Sounio.GromovHyperbolicity.dutch_semantic_quad_verified
