@@ -598,6 +598,115 @@ fn pure_fn_reg_record(
     }
 }
 
+// Value kind of a global-init expression, derived structurally (no checker
+// types exist at parse time). The folder works on one i64 word per value, and
+// an IEEE-754 bit word must never go through integer arithmetic:
+//   0 unknown (pure-fn local/param, call, anything else)
+//   1 integer / bool
+//   2 f64
+//   3 other float (f32): never folded, a fold would have to round to f32
+// Earlier module-level globals contribute the kind of their declared type, or
+// of their initialiser when unannotated. The table is keyed by (name hash,
+// module) like GLOBAL_VAR_INIT; when full, an unrecorded name reads as kind 3
+// so that nothing is folded wrongly.
+var ITEMS_GK_N: i64 = 0
+var ITEMS_GK_FULL: i64 = 0
+var ITEMS_GK_HASH: [i64; 2048] = [0; 2048]
+var ITEMS_GK_MOD: [i64; 2048] = [0; 2048]
+var ITEMS_GK_KIND: [i64; 2048] = [0; 2048]
+
+fn items_gk_record(name: Name, kind: i64) with Mut, Div {
+    if kind == 0 { return }
+    if ITEMS_GK_N >= 2048 {
+        ITEMS_GK_FULL = 1
+        return
+    }
+    ITEMS_GK_HASH[ITEMS_GK_N as usize] = ast_name_hash(name)
+    ITEMS_GK_MOD[ITEMS_GK_N as usize] = GLOBAL_VAR_INIT_CUR_MOD
+    ITEMS_GK_KIND[ITEMS_GK_N as usize] = kind
+    ITEMS_GK_N = ITEMS_GK_N + 1
+}
+
+fn items_gk_lookup(name: Name, m: i64) -> i64 with Div {
+    let h = ast_name_hash(name)
+    var i = ITEMS_GK_N
+    while i > 0 {
+        i = i - 1
+        if ITEMS_GK_HASH[i as usize] == h && ITEMS_GK_MOD[i as usize] == m {
+            return ITEMS_GK_KIND[i as usize]
+        }
+    }
+    if ITEMS_GK_FULL == 1 { return 3 }
+    0
+}
+
+// Kind named by a single-segment type: f64 -> 2, f32 -> 3, integers and bool -> 1.
+fn items_type_name_kind(n: Name) -> i64 with Mut, Div {
+    if name_eq_lit(n, "f64") { return 2 }
+    if name_eq_lit(n, "f32") { return 3 }
+    if name_eq_lit(n, "i8") || name_eq_lit(n, "i16") || name_eq_lit(n, "i32") || name_eq_lit(n, "i64")
+        || name_eq_lit(n, "u8") || name_eq_lit(n, "u16") || name_eq_lit(n, "u32") || name_eq_lit(n, "u64")
+        || name_eq_lit(n, "isize") || name_eq_lit(n, "usize") || name_eq_lit(n, "bool") {
+        return 1
+    }
+    0
+}
+
+fn items_cast_kind(e: &Expr) -> i64 with Mut, Panic, Div {
+    match (*e).cast_type {
+        Some(t) => {
+            if (*t).kind != TypeExprKind::TypeNamed || (*t).path.seg_count != 1 { return 0 }
+            items_type_name_kind(ast_path_prefix_name((*t).path, 0))
+        }
+        None => 0,
+    }
+}
+
+fn items_gi_kind(e: &Expr) -> i64 with Mut, Panic, Div {
+    let k = (*e).kind
+    if k == ExprKind::ExprIntLit || k == ExprKind::ExprBoolTrue || k == ExprKind::ExprBoolFalse { return 1 }
+    if k == ExprKind::ExprFloatLit { return 2 }
+    if k == ExprKind::ExprCast { return items_cast_kind(e) }
+    if k == ExprKind::ExprUnary && (*e).un_op == UnaryOp::OpNeg {
+        match (*e).left {
+            Some(x) => { return items_gi_kind(&(*x)) }
+            _ => { return 0 }
+        }
+    }
+    if k == ExprKind::ExprBinary {
+        match (*e).left {
+            Some(l) => {
+                match (*e).right {
+                    Some(r) => {
+                        let kl = items_gi_kind(&(*l))
+                        if kl != 0 && kl == items_gi_kind(&(*r)) { return kl }
+                        return 0
+                    }
+                    _ => { return 0 }
+                }
+            }
+            _ => { return 0 }
+        }
+    }
+    if k == ExprKind::ExprIdent {
+        if pure_fn_local_lookup((*e).name).0 { return 0 }
+        return items_gk_lookup((*e).name, ast_gvi_scope((*e).name))
+    }
+    0
+}
+
+// Kind recorded for a module-level global: its declared scalar type, else the
+// kind of its initialiser.
+fn items_global_decl_kind(ty: &Option<Box<TypeExpr>>, init: &Expr) -> i64 with Mut, Panic, Div {
+    match *ty {
+        Some(t) => {
+            if (*t).kind != TypeExprKind::TypeNamed || (*t).path.seg_count != 1 { return 0 }
+            items_type_name_kind(ast_path_prefix_name((*t).path, 0))
+        }
+        None => items_gi_kind(init),
+    }
+}
+
 // Const-fold a global-init expression to one i64 word (int value or f64 bits).
 // Returns (ok, word). Covers the Sounio negative idiom `0 - n` (no unary-minus
 // in the style guide) so element-list packing does not silently drop slots and
@@ -629,15 +738,43 @@ fn items_eval_global_init_word(e: &Expr) -> (bool, i64) with Mut, Div {
     if (*e).kind == ExprKind::ExprBoolFalse {
         return (true, 0)
     }
-    // Cast of a const word keeps the init word (identity on BSS fill bits).
-    // Unblocks `[1 as i64, 2 as i64]` which wave8 still dropped entirely.
+    // Cast of a const word. Integer -> integer keeps the word (identity on BSS
+    // fill bits, as before). A cast that changes representation (int <-> f64)
+    // is converted here, the way it is at run time; anything whose result the
+    // folder cannot reproduce (f32, float -> narrower int, unknown source
+    // kind) is left unfolded so it runs at `main`'s entry or is refused.
     if (*e).kind == ExprKind::ExprCast {
         match (*e).left {
             Some(operand) => {
                 let pair = items_eval_global_init_word(&(*operand))
-                if pair.0 {
-                    return (true, pair.1)
+                if !pair.0 { return (false, 0) }
+                let ks = items_gi_kind(&(*operand))
+                let kt = items_cast_kind(e)
+                if kt == 2 {
+                    if ks == 1 { return (true, f64_to_bits(pair.1 as f64)) }
+                    if ks == 2 { return (true, pair.1) }
+                    return (false, 0)
                 }
+                if kt == 3 { return (false, 0) }
+                if ks >= 2 {
+                    // float -> i64 truncates toward zero; NaN and out-of-range
+                    // values are not folded.
+                    if ks == 2 && kt == 1 {
+                        match (*e).cast_type {
+                            Some(t) => {
+                                if name_eq_lit(ast_path_prefix_name((*t).path, 0), "i64") {
+                                    let x = bits_to_f64(pair.1)
+                                    if x != x { return (false, 0) }
+                                    if x >= 9223372036854775808.0 || x < 0.0 - 9223372036854775808.0 { return (false, 0) }
+                                    return (true, x as i64)
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                    return (false, 0)
+                }
+                return (true, pair.1)
             }
             _ => {}
         }
@@ -904,11 +1041,13 @@ fn items_eval_global_init_word(e: &Expr) -> (bool, i64) with Mut, Div {
             Some(operand) => {
                 let pair = items_eval_global_init_word(&(*operand))
                 if pair.0 {
-                    // Integers: arithmetic negate. Floats: re-negate via bits
-                    // only when the operand was a float lit (bits path above).
-                    if (*operand).kind == ExprKind::ExprFloatLit {
-                        return (true, f64_to_bits(0.0 - (*operand).float_val))
-                    }
+                    // Floats negate by flipping the sign bit (also right for
+                    // 0.0 and NaN); integer negation of the bit word is not
+                    // float negation. f32 is not folded.
+                    let kn = items_gi_kind(&(*operand))
+                    if kn == 2 { return (true, pair.1 ^ (0 - 9223372036854775807 - 1)) }
+                    if kn == 3 { return (false, 0) }
+                    // Integers: arithmetic negate.
                     // -MIN does not fit (ADR-031 R1). The one exception is the
                     // MIN spelling itself, -9223372036854775808, whose 2^63
                     // token already folds to MIN; any other MIN operand is
@@ -934,10 +1073,16 @@ fn items_eval_global_init_word(e: &Expr) -> (bool, i64) with Mut, Div {
                         if !lp.0 || !rp.0 {
                             return (false, 0)
                         }
-                        // Float binary: both sides float lits → fold bits.
-                        if (*lhs).kind == ExprKind::ExprFloatLit && (*rhs).kind == ExprKind::ExprFloatLit {
-                            let a = (*lhs).float_val
-                            let b = (*rhs).float_val
+                        // Float binary: both sides f64 (literal, earlier f64 global or
+                        // nested f64 expression) -> IEEE arithmetic on the values.
+                        // A float next to a non-f64 operand (type error reported by
+                        // the checker) or an f32 operand is left unfolded.
+                        let kl = items_gi_kind(&(*lhs))
+                        let kr = items_gi_kind(&(*rhs))
+                        if kl >= 2 || kr >= 2 {
+                            if kl != 2 || kr != 2 { return (false, 0) }
+                            let a = bits_to_f64(lp.1)
+                            let b = bits_to_f64(rp.1)
                             if (*e).bin_op == BinaryOp::OpAdd {
                                 return (true, f64_to_bits(a + b))
                             }
@@ -1561,14 +1706,20 @@ fn items_const_word_type(ty: &Option<Box<TypeExpr>>, init: &Expr) -> i64 with Mu
     0
 }
 
-fn items_record_global_init_or_defer(name: Name, init: Box<Expr>, deferrable: bool) -> bool with Mut, Panic, Div, Alloc {
+fn items_record_global_init_or_defer(name: Name, init: Box<Expr>, deferrable: bool, ty: &Option<Box<TypeExpr>>) -> bool with Mut, Panic, Div, Alloc {
     if (*init).kind == ExprKind::ExprStringLit {
         items_record_global_int_init(name, &(*init))
         return false
     }
     let before = ast_gvi_count_in(name, GLOBAL_VAR_INIT_CUR_MOD)
     items_record_global_int_init(name, &(*init))
-    if ast_gvi_count_in(name, GLOBAL_VAR_INIT_CUR_MOD) != before { return false }
+    if ast_gvi_count_in(name, GLOBAL_VAR_INIT_CUR_MOD) != before {
+        // Scalar fill word recorded: remember its kind for later initialisers.
+        if (*init).kind != ExprKind::ExprArrayLit {
+            items_gk_record(name, items_global_decl_kind(ty, &(*init)))
+        }
+        return false
+    }
     if deferrable && items_expr_is_closed(&(*init)) {
         ast_record_global_deferred_init(name, init)
         return false
@@ -3288,7 +3439,7 @@ impl Parser {
             }
         }
         let let_dropped = if alias_hash != 0 { true } else {
-            items_record_global_init_or_defer(name, init_let_box, items_global_init_deferrable(&global_ty))
+            items_record_global_init_or_defer(name, init_let_box, items_global_init_deferrable(&global_ty), &global_ty)
         }
         ast_record_global_const_name(name, word_type, visibility_to_bool(visibility), alias_hash, local_only)
         if parser_peek(p) == TokenKind::Semi {
@@ -3361,7 +3512,7 @@ impl Parser {
             var_ovf = items_global_init_overflows(&(*init_var_box), &global_ty)
             var_ovf_start = ITEMS_GINIT_OVF_START
             var_ovf_end = ITEMS_GINIT_OVF_END
-            var_dropped = items_record_global_init_or_defer(name, init_var_box, items_global_init_deferrable(&global_ty))
+            var_dropped = items_record_global_init_or_defer(name, init_var_box, items_global_init_deferrable(&global_ty), &global_ty)
         }
         if parser_peek(p) == TokenKind::Semi {
             p = p.advance()
