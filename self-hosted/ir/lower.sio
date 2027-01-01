@@ -15282,6 +15282,36 @@ fn lower_resolve_result_kind(packed: i64, ok: bool, layouts: &StructLayoutTable)
     lower_opt_payload_struct_base() + li
 }
 
+// Result descriptors store interned names until the arm is selected.
+// Option payloads use the concrete layout index immediately.
+fn lower_checked_payload(opt: Option<Box<CheckedBinding>>, result: bool, layouts: &StructLayoutTable) -> i64 with Mut, Panic, Div, Alloc {
+    match opt {
+        Some(facts) => {
+            if (*facts).scalar >= 1 && (*facts).scalar <= 3 { return (*facts).scalar }
+            let name = (*facts).layout
+            if name.len <= 0 || (*facts).borrowed { return 0 }
+            let idx = lower_struct_layout_index_of(layouts,name)
+            if idx < 0 { return 0 }
+            if result { return lower_opt_payload_struct_base() + ir_intern_name(name) }
+            lower_opt_payload_struct_base() + idx
+        }
+        None => 0
+    }
+}
+
+fn lower_checked_sum_kind(facts: *mut CheckedBinding, layouts: &StructLayoutTable) -> i64 with Mut, Panic, Div, Alloc {
+    if facts as i64 == 0 { return 0 }
+    if ir_name_eq_lit((*facts).layout,"Option") {
+        return lower_checked_payload((*facts).payload,false,layouts)
+    }
+    if ir_name_eq_lit((*facts).layout,"Result") {
+        let ok = lower_checked_payload((*facts).payload,true,layouts)
+        let err = lower_checked_payload((*facts).error_payload,true,layouts)
+        if ok != 0 || err != 0 { return lower_pack_result_kinds(ok,err) }
+    }
+    0
+}
+
 fn lower_result_payload_kinds(ty: &TypeExpr) -> i64 with Mut, Panic, Div {
     if (*ty).kind != TypeExprKind::TypeNamed || !ir_name_eq_lit(ir_path_first_name((*ty).path), "Result") { return 0 }
     match (*ty).type_args {
@@ -25376,6 +25406,10 @@ impl Lowerer {
     fn opt_expr_option_payload_kind_ref(self, e_opt: &Option<Box<Expr>>) -> i64 with Mut, Panic, Div, Alloc {
         match *e_opt {
             Some(e) => {
+                if (*e).kind == ExprKind::ExprMatch || (*e).kind == ExprKind::ExprBlock {
+                    let checked = lower_checked_sum_kind(lower_match_result_node(&(*e)),&(*self.struct_layouts))
+                    if checked > 0 { return checked }
+                }
                 if (*e).kind == ExprKind::ExprUnary && ((*e).un_op == UnaryOp::OpRef || (*e).un_op == UnaryOp::OpRefMut) {
                     let inner_k = self.opt_expr_option_payload_kind_ref(&(*e).left)
                     if inner_k > 0 { return inner_k }
@@ -36881,6 +36915,13 @@ impl Lowerer {
     }
 
     fn expr_narrow32_kind_ref(self, e: &Expr) -> i64 with Mut, Panic, Div, Alloc {
+        if e.kind == ExprKind::ExprMatch || e.kind == ExprKind::ExprBlock {
+            let facts = lower_match_result_node(e)
+            if facts as i64 != 0 {
+                if !(*facts).narrow32 { return 0 }
+                return if (*facts).unsigned_word { 2 } else { 1 }
+            }
+        }
         if (*e).kind == ExprKind::ExprCast {
             return lower_cast_narrow32_kind(&(*e).cast_type)
         }
@@ -36938,6 +36979,12 @@ impl Lowerer {
     }
 
     fn expr_is_int_compatible_ref(self, e: &Expr) -> bool with Mut, Panic, Div, Alloc {
+        if e.kind == ExprKind::ExprMatch || e.kind == ExprKind::ExprBlock {
+            let facts = lower_match_result_node(e)
+            if facts as i64 != 0 {
+                return (*facts).scalar == 1
+            }
+        }
         if (*e).kind == ExprKind::ExprIntLit {
             return true
         }
@@ -37012,6 +37059,15 @@ impl Lowerer {
     fn deref_operand_pointee_kind_ref(self, operand_opt: &Option<Box<Expr>>) -> i64 with Mut, Panic, Div, Alloc {
         match *operand_opt {
             Some(operand) => {
+                let result = lower_match_result_node(&(*operand))
+                if result as i64 != 0 && (*result).borrowed {
+                    let pointee = (*result).layout
+                    if lower_name_is_f64_scalar_type(pointee) { return 2 }
+                    if lower_name_is_wide_float_type(pointee) { return 5 }
+                    if lower_name_is_integer_type(pointee) || lower_name_is_bool_type(pointee) ||
+                        lower_name_is_string_type(pointee) { return 1 }
+                    return 0
+                }
                 if (*operand).kind == ExprKind::ExprIdent {
                     // SIO-556: raw-pointer locals/params (`p: *mut f64`) carry
                     // their pointee in the same slot as borrows; only floats
@@ -41493,6 +41549,8 @@ impl Lowerer {
         var lo = self
         match opt {
             Some(facts) => {
+                let opk = lower_checked_sum_kind(facts as *mut CheckedBinding,&(*lo.struct_layouts))
+                if opk > 0 { lo = lo.bind_local_opt_payload_kind(name,opk) }
                 if (*facts).borrowed { lo = lo.bind_local_ref(name) }
                 if (*facts).layout.len > 0 { lo = lo.bind_local_struct_type(name,(*facts).layout,false) }
                 if (*facts).scalar > 0 { lo = lo.bind_local_scalar_kind(name,(*facts).scalar) }
@@ -55717,13 +55775,13 @@ impl Lowerer {
             Some(list) => (*list).checked_unit_enum
             None => false
         }
-        let checked_ref = match e.arms {
-            Some(list) => {
-                let facts = lower_binding_ptr((*list).subject_binding)
-                facts as i64 != 0 && (*facts).borrowed
-            }
-            None => false
+        let binding = match e.arms {
+            Some(list) => lower_binding_ptr((*list).subject_binding)
+            None => 0 as *mut CheckedBinding
         }
+        let checked_ref = binding as i64 != 0 && (*binding).borrowed
+        let cell_sum = binding as i64 != 0 && (ir_name_eq_lit((*binding).layout,"Result") ||
+            ir_name_eq_lit((*binding).layout,"Option"))
         let scrut_is_ref = match *subject {
             Some(se) => checked_ref || ((*se).kind == ExprKind::ExprIdent && self.lookup_local_is_ref((*se).name))
                 || ((*se).kind == ExprKind::ExprUnary && ((*se).un_op == UnaryOp::OpRef || (*se).un_op == UnaryOp::OpRefMut)),
@@ -55741,7 +55799,7 @@ impl Lowerer {
         if scrut_is_ref || explicit_option_ref {
             match *subject {
                 Some(se) => {
-                    if unit_enum || ir_name_eq_lit(lo.lookup_local_struct_type((*se).name), "Option") || lo.match_has_option_tag(&(*e).arms) || lo.match_tests_scalar(&(*e).arms) {
+                    if unit_enum || cell_sum || ir_name_eq_lit(lo.lookup_local_struct_type((*se).name), "Option") || lo.match_has_option_tag(&(*e).arms) || lo.match_tests_scalar(&(*e).arms) {
                         let loaded = lo.fresh_reg()
                         lo = loaded.0
                         lo = lo.emit(ir_unaryop(loaded.1, UnaryOp::OpDeref, scrut))
@@ -55758,7 +55816,8 @@ impl Lowerer {
         let pair_end = lo.fresh_label()
         lo = pair_end.0
         let l_end = pair_end.1
-        let scrut_opk = lo.opt_expr_option_payload_kind_ref(subject)
+        let checked_opk = lower_checked_sum_kind(binding,&(*lo.struct_layouts))
+        let scrut_opk = if checked_opk > 0 { checked_opk } else { lo.opt_expr_option_payload_kind_ref(subject) }
         let scrut_tuple_float_mask = match *subject {
             Some(se) => lo.expr_result_tuple_float_mask_ref(&(*se)),
             None => 0,

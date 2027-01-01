@@ -1054,4 +1054,82 @@ fn main() -> i64 with IO {
 }
 SIO
 check 42
+cat >"$file" <<'SIO'
+fn pick(p:&Result<i64,i64>) -> i64 { match p { Ok(x) => x, Err(e) => e } }
+fn main() -> i64 with IO {
+    let r:Result<i64,i64> = Ok(42)
+    let b:Result<i64,i64> = Err(17)
+    print_int(pick(&r)) print(" ")
+    print_int(match &b { Ok(x) => x, Err(e) => e }) print("\n") 0
+}
+SIO
+check '42 17'
+cat >"$file" <<'SIO'
+struct Inner { n:Option<f64> }
+struct Outer { inner:Inner }
+fn main() -> i64 with IO {
+    let u:Option<f64> = Some(3.5)
+    let p = Outer { inner:Inner { n:u } }
+    let v = match p { Outer { inner:Inner { n:x } } => x }
+    let Outer { inner:Inner { n:w } } = p
+    print_int(match v { Some(x) => (x * 2.0) as i64, None => 0 }) print(" ")
+    print_int(match w { Some(x) => (x * 2.0) as i64, None => 0 }) print("\n") 0
+}
+SIO
+check '7 7'
+cat >"$file" <<'SIO'
+struct Inner { n:Result<f64,i64> }
+struct Outer { inner:Inner }
+fn main() -> i64 with IO {
+    let u:Result<f64,i64> = Ok(3.5)
+    let p = Outer { inner:Inner { n:u } }
+    let v = match p { Outer { inner:Inner { n:x } } => x }
+    let Outer { inner:Inner { n:w } } = p
+    print_int(match v { Ok(x) => (x * 2.0) as i64, Err(e) => 0 }) print(" ")
+    print_int(match w { Ok(x) => (x * 2.0) as i64, Err(e) => 0 }) print("\n") 0
+}
+SIO
+check '7 7'
+cat >"$file" <<'SIO'
+struct Inner { pad:i64, flag:&f64 }
+struct Outer { inner:&Inner }
+fn pick(p:Outer) -> i64 {
+
+    ((*(match p { Outer { inner:Inner { flag:x, .. } } => x }) + 1.0) * 10.0) as i64
+}
+fn main() -> i64 with IO {
+    let a = 3.5
+    let i = Inner { pad:13, flag:&a }
+    print_int(pick(Outer { inner:&i })) print("\n") 0
+}
+SIO
+check '45'
+cat >"$file" <<'SIO'
+struct Inner { pad:i64, flag:&f64 }
+struct Outer { inner:&Inner }
+fn pick(p:Outer) -> i64 {
+
+    ((*({ match p { Outer { inner:Inner { flag:x, .. } } => x } }) + 1.0) * 10.0) as i64
+}
+fn main() -> i64 with IO {
+    let a = 3.5
+    let i = Inner { pad:13, flag:&a }
+    print_int(pick(Outer { inner:&i })) print("\n") 0
+}
+SIO
+check 45
+cat >"$file" <<'SIO'
+struct Inner { n:u32 }
+struct Outer { inner:Inner }
+fn main() -> i64 with IO, Panic {
+    let p = Outer { inner:Inner { n:4294967295 as u32 } }
+    let z = (match p { Outer { inner:Inner { n:x } } => x }) + 1
+    print_int(z as i64) print("\n") 0
+}
+SIO
+build || { cat "$tmp/log"; exit 1; }
+rc=0
+timeout 12 "${runner[@]}" "$tmp/main" >"$tmp/got" 2>"$tmp/panic" || rc=$?
+[[ $rc == 1 && ! -s "$tmp/got" ]]
+grep -Fx 'sounio: integer overflow (u32 +)' "$tmp/panic"
 echo "LINEAR_PATTERN_OK accepted=$yes rejected=$no module_visibility=passed"
