@@ -438,3 +438,28 @@ One more decision for the founder, with the author's call in the plan:
    rounding and does not get it. No bit is lost, but the numerical meaning changes.
    The author grades each elided `as f32` as `rounding-shift`.
 
+## Addendum, 2027-01-01: what building it changed
+
+The result is in [`docs/audit/PHAROS_LIVE_DOSSIER_2027-01-01.md`](../../audit/PHAROS_LIVE_DOSSIER_2027-01-01.md).
+Where the built thing differs from this design:
+
+- The refusal code is E448. E446 and E447 belong to ADR-034.
+- The prediction was wrong in two of its three sentences. The first ("every
+  optimiser rewrite under `-O` is lossless") was falsified by an independent
+  reviewer's program: `cse` merges a floating-point `a + b` with `b + a`, which
+  changes a NaN payload. It is now reported as `rounding-shift`. The second
+  named "a corpus program" where the difference shows only on the research
+  pass's own fixture.
+- Lowering reports an `f32` value carried as `f64` wherever the type is
+  classified, not only at an `as f32` cast. With that, the compiler's own
+  self-compile ledger is `rounding-shift`, not `loss-free`.
+- After a refusal nothing exists at the output or ledger path, including files
+  left by an earlier run. The plan had said "untouched"; this section's
+  "neither the ELF nor the ledger exists afterwards" is what is implemented.
+- With a ledger flag the launcher refuses a compiler binary that predates the
+  ledger, because such a binary ignores the flag.
+- The verifier pins each stage's basis. A version-1 ledger never has a verdict
+  basis of `event`.
+- Two miscompiles were found in census-basis stages and fixed (#4182, #4183).
+  A `census` basis is not a correctness claim.
+

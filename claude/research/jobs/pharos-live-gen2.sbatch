@@ -27,7 +27,7 @@
 # byte-identical, gate rc 0, IR parity pass. Model: every ledger call returns at
 # its first line when recording is off, and the fixed-point gate does not pass
 # --emit-loss-ledger or --max-loss, so the compiler's own compilation takes the
-# same route as before; measured on this tree, 30 of 30 user-program ELFs are
+# same route as before; measured on this tree, 32 of 32 user-program ELFs are
 # byte-identical to a main-built compiler's with no ledger flag. The two fixes
 # (parse-time fold of module-level initialisers, f64 alias classification)
 # change what the compiler emits for programs that use those constructs; the
@@ -36,6 +36,9 @@
 # parity failure, missing artifacts.
 # Anchors: receipt da3a20b3 wall 4693 s, MaxRSS 33 GiB; Slurm 35964 wall
 # 01:53:20, MaxRSS 42456384 KiB.
+# An earlier run of this job, Slurm 65416 at e699b692d4, was submitted before an
+# independent review changed the compiler; its result is evidence for that
+# commit only. This file is resubmitted for the reviewed head.
 
 pin=@COMMIT@
 set -euo pipefail
