@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 
 MANIFEST = Path("tests/known_failures/madaros_coverage.tsv")
 
@@ -22,6 +23,8 @@ def header(path):
 
 def classify(path, controls):
     tags = list(header(path))
+    if any(tag.startswith("skip-if") for tag in tags):
+        raise ValueError(f"{path} conditional skip is not a mandatory route")
     if path in controls:
         return "ns-pair"
     if any(re.match(r"ignore\b", tag) for tag in tags):
@@ -84,6 +87,18 @@ def verify(paths, controls):
 if __name__ == "__main__":
     def lines(*args):
         return subprocess.check_output(args, text=True).splitlines()
+
+    with tempfile.TemporaryDirectory() as tmp:
+        witness = Path(tmp) / "conditional.sio"
+        for condition in ("ci-only", "no-gpu", "no-llvm"):
+            witness.write_text(f"//@ run-pass\n//@ skip-if: {condition}\nfn main() {{}}\n")
+            try:
+                classify(str(witness), set())
+            except ValueError as error:
+                if "conditional skip" not in str(error):
+                    raise
+            else:
+                raise ValueError(f"accepted a conditional skip: {condition}")
 
     verify(lines("bash", "scripts/run_sio_test_suite.sh", "--list-tests"),
            set(lines(sys.executable, "scripts/ci/engine_parity_pairs.py", "--suite-controls")))

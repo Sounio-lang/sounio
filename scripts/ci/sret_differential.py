@@ -19,7 +19,7 @@ def program(case, rows):
     body = f"return ({value}, a0)" if case % 3 else f"let p = {value}\n    return (p, a0)"
     code = [f"""struct Item {{ tag: i64, sample: f64 }}
 fn ctor({params}) -> Item with Mut {{
-    var p: Item = Item {{ tag: {expr}, sample: {case}.25 }}
+    var p: Item = Item {{ tag: {expr}, sample: (a0 as f64) + 0.25 }}
     return p
 }}
 fn pair({params}) -> (Item, i64) with Mut {{
@@ -31,10 +31,13 @@ fn main() -> i32 with IO, Mut {{
         vals = [case * 101 + row * 19 + j * 11 + 1 for j in range(width)]
         want = sum((j + 1) * v for j, v in enumerate(vals))
         code.append(f"    let t{row} = pair({', '.join(map(str, vals))})\n")
-        code.append(f"    let u{row} = pair({', '.join(map(str, reversed(vals)))})\n")
-        reverse = sum((j + 1) * v for j, v in enumerate(reversed(vals)))
-        for var, tag, adjacent in [(f't{row}', want, vals[0]), (f'u{row}', reverse, vals[-1])]:
-            code.append(f"    if {var}.0.tag != {tag} || {var}.0.sample != {case}.25 "
+        second = [v + 7 for v in reversed(vals)]
+        code.append(f"    let u{row} = pair({', '.join(map(str, second))})\n")
+        reverse = sum((j + 1) * v for j, v in enumerate(second))
+        if want == reverse or vals[0] == second[0]:
+            raise ValueError("live returns must have distinct tags and adjacent fields")
+        for var, tag, adjacent in [(f't{row}', want, vals[0]), (f'u{row}', reverse, second[0])]:
+            code.append(f"    if {var}.0.tag != {tag} || {var}.0.sample != {adjacent}.25 "
                         f"|| {var}.1 != {adjacent} {{ return 1 }}\n")
     code.append(f'    println("SRET {case} OK")\n    0\n}}\n')
     return ''.join(code)
