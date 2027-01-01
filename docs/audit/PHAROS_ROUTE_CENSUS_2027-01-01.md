@@ -254,3 +254,13 @@ the table altogether.
 - Anything about `lean_single`, AArch64, macOS, GPU or FPGA.
 - Completeness below the granularity of a pass for R1 and R2, and everything about
   the thin-unit route.
+
+## Update, same day: what changed after the census was written
+
+The census above describes the base `ba87c0955b`. Three things changed on this branch afterwards; the text above is left as measured.
+
+- **Table sites.** `tests/pharos_live/route_census.tsv` now keys a site by `file:enclosing_function`, not `file:line`. The line numbers quoted in the prose above are those of the base and have moved.
+- **Section 3, the global-initialiser fold.** The defect is fixed on this branch (and proposed for `main` in #4182): the folder carries a value kind with every word, folds `f64` arithmetic with IEEE operations, evaluates call arguments in the caller's environment, and declines what it cannot reproduce. `MEASURED` on a compiler built from this branch: `tests/run-pass/global_float_init_fold.sio` and `tests/run-pass/global_init_pure_fn_fold.sio`, which compare each global with the run-time value of its initialiser, both exit 0; on a compiler built from `main` the first is refused and the second reports 11 mismatches. Row 102 of the table is therefore `loss-free` on a `census` basis instead of `unaccounted-silence` with no basis. What the fix does not establish is listed in that pull request.
+- **Section 4, lowering.** A fourth finding, not in the census: the lowerer classifies a type as float by its spelling, so a parameter, return type, field or global typed by an alias of `f64`, or by an `f64` refinement, was compiled with integer arithmetic on the bit words (`type Real = f64; fn twice(x: Real) -> Real { x + x }` returned +inf for 1.5). This is a miscompile, not a loss the ledger grades. It is fixed for scalar, array and reference uses on this branch (and proposed for `main` in #4183); five cases remain wrong and are recorded as KL-24 in `docs/compiler/KNOWN_LIMITATIONS.md`.
+
+A `census` basis on a stage means the census searched that stage for the listed transformations and found none. The two findings above show what it does not mean: that the stage is correct.

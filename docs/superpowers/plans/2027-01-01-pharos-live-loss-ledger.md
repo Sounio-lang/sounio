@@ -254,20 +254,20 @@ verdict	<grade>	<bits>	basis=<none|census|event>	budget=<grade|none>	ADMITTED
 
 **Files:**
 - Modify: `self-hosted/compiler/main.sio`, `self-hosted/native/codegen_x86_linux.sio`, `bin/madaros`
-- Modify: `docs/llm-guide/error-catalog.md` (new code `E446`)
+- Modify: `docs/llm-guide/error-catalog.md` (new code `E448`; the plan first said `E446`, which with `E447` belongs to ADR-034)
 - Create: `tests/compile-fail/pharos_live_max_loss_silence.sio`
 - Test: `scripts/ci/pharos_live_refusal_gate.sh`
 
 **Interfaces:**
 - Consumes: `ll_over_budget`, `ll_overflowed`, `ll_parse_grade`.
-- Produces: `--max-loss=<grade>` and `--max-loss <grade>`. Diagnostic `error[E446]: loss budget exceeded: composed <grade>, budget <grade>; first offending event pass=<name> fn=<index> site=<site>`. Exit code 1.
+- Produces: `--max-loss=<grade>` and `--max-loss <grade>`. Diagnostic `error[E448]: loss budget exceeded: composed <grade>, budget <grade>; first offending event pass=<name> fn=<index> site=<site>`. Exit code 1.
 
 - [ ] **Step 1: Write the gate**, using `scripts/lib/classify_compile.sh` for every refusal:
   - `-O --max-loss=loss-free` on a corpus program that composes to `loss-free` is admitted; the ELF equals the ELF without the flag.
-  - the same with `SOUNIO_LOSS_LEDGER_SILENCE_PASS=11` is refused with `E446`; afterwards neither the ELF nor the ledger path exists, including when a file already existed at the output path before the run (the old file must be gone or untouched — the gate requires untouched).
+  - the same with `SOUNIO_LOSS_LEDGER_SILENCE_PASS=11` is refused with `E448`; afterwards neither the ELF nor the ledger path exists, including when a file already existed at the output path before the run (the old file must be gone or untouched — the gate requires untouched).
   - `--max-loss=unaccounted-silence` admits the silenced build.
   - Review Focus 2: `--max-loss=bogus` exits non-zero with a usage error before compiling.
-  - Review Focus 3: a generated program with more than 65,536 lossy events is not needed if none can be produced; instead the self-test `overflow` of Task 3 covers the core, and this gate checks that `ll_overflowed()` maps to `E446` by setting `SOUNIO_LOSS_LEDGER_TEST_CAPACITY=1` (test-only, lowers the capacity) on an `-O` build with two or more events.
+  - Review Focus 3: a generated program with more than 65,536 lossy events is not needed if none can be produced; instead the self-test `overflow` of Task 3 covers the core, and this gate checks that `ll_overflowed()` maps to `E448` by setting `SOUNIO_LOSS_LEDGER_TEST_CAPACITY=1` (test-only, lowers the capacity) on an `-O` build with two or more events.
 - [ ] **Step 2: Run.** Expected: FAIL, unknown option.
 - [ ] **Step 3: Implement.** Code generation writes to `<out>.pharos-tmp`; on admission it is renamed to `<out>`; on refusal it is removed. If no rename primitive is available to compiler code (the route-map census says which exist), write to the temporary path, then copy and remove. The refusal is decided after the optimiser and before code generation when the budget is already exceeded, so the common refusal writes nothing at all.
 - [ ] **Step 4: Build, run all gates.**
