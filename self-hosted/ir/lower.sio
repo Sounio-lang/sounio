@@ -16089,6 +16089,40 @@ fn lower_expr_mentions_root_name(e: &Expr, name: Name) -> bool with Mut, Panic, 
     true
 }
 
+fn lower_match_result_is_ref(e: &Expr) -> bool with Mut, Panic, Div, Alloc {
+    if e.kind == ExprKind::ExprMatch {
+        match e.arms {
+            Some(list) => return (*list).checked_ref
+            None => {}
+        }
+    } else if e.kind == ExprKind::ExprBlock {
+        match e.block {
+            Some(blk) => {
+                var cur = (*blk).stmts
+                while true {
+                    match cur {
+                        Some(node) => {
+                            match (*node).tail {
+                                Some(next) => cur = Some(next)
+                                None => {
+                                    if (*node).head.kind != StmtKind::StmtExpr { return false }
+                                    match (*node).head.expr {
+                                        Some(tail) => return lower_match_result_is_ref(&(*tail))
+                                        None => return false
+                                    }
+                                }
+                            }
+                        }
+                        None => break
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    false
+}
+
 fn lower_type_expr_is_ref_like(ty: &TypeExpr) -> bool {
     (*ty).kind == TypeExprKind::TypeReference || (*ty).kind == TypeExprKind::TypeRefMut
 }
@@ -35882,8 +35916,14 @@ impl Lowerer {
     }
 
     fn expr_receiver_struct_type_ref(self, expr: &Expr) -> Name with Mut, Panic, Div, Alloc {
-        if expr.kind == ExprKind::ExprMatch && expr.op_name.len > 0 {
-            if lower_struct_layout_index_of(&(*self.struct_layouts), expr.op_name) >= 0 { return expr.op_name }
+        if expr.kind == ExprKind::ExprMatch {
+            match expr.arms {
+                Some(list) => {
+                    let layout = (*list).checked_layout
+                    if layout.len > 0 && lower_struct_layout_index_of(&(*self.struct_layouts),layout) >= 0 { return layout }
+                }
+                None => {}
+            }
         }
         if expr.kind == ExprKind::ExprFieldAccess && expr.op_name.len > 0 { return expr.op_name }
         if (*expr).kind == ExprKind::ExprFieldAccess && (name_eq_lit((*expr).name, "0") || name_eq_lit((*expr).name, "1")) {
@@ -41430,7 +41470,9 @@ impl Lowerer {
         if !bind_as_ref {
             match s.expr {
                 Some(rhs_ref) => {
-                    if (*rhs_ref).kind == ExprKind::ExprUnary {
+                    if lower_match_result_is_ref(&(*rhs_ref)) {
+                        bind_as_ref = true
+                    } else if (*rhs_ref).kind == ExprKind::ExprUnary {
                         if (*rhs_ref).un_op == UnaryOp::OpRef || (*rhs_ref).un_op == UnaryOp::OpRefMut {
                             bind_as_ref = true
                         }
@@ -45554,7 +45596,8 @@ impl Lowerer {
                             if lo.field_array_elem_is_float_for_struct(struct_name, fname) {
                                 lo = lo.bind_local_array_elem_float((*sub).name)
                             }
-                            let ftype = lo.field_named_type_for_struct(struct_name, fname)
+                            let layout = (*list).head.checked_layout
+                            let ftype = if layout.len > 0 { layout } else { lo.field_named_type_for_struct(struct_name, fname) }
                             if ftype.len > 0 && (ir_name_is_box(ftype) || lower_struct_layout_index_of(&(*lo.struct_layouts), ftype) >= 0) {
                                 lo = lo.bind_local_struct_type((*sub).name, ftype, false)
                             }
@@ -55565,7 +55608,7 @@ impl Lowerer {
             None => {}
         }
         let scrut_is_ref = match *subject {
-            Some(se) => ((*se).kind == ExprKind::ExprIdent && self.lookup_local_is_ref((*se).name))
+            Some(se) => lower_match_result_is_ref(&(*se)) || ((*se).kind == ExprKind::ExprIdent && self.lookup_local_is_ref((*se).name))
                 || ((*se).kind == ExprKind::ExprUnary && ((*se).un_op == UnaryOp::OpRef || (*se).un_op == UnaryOp::OpRefMut)),
             None => false,
         }

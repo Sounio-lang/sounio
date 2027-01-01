@@ -559,6 +559,40 @@ for binding in let var; do
     sed "s/let v = match/$binding v = match/" "$tmp/layout" >"$file"
     check 42
 done
+sed '/let v = match/s/= \(match.*\)/= { \1 }/' "$tmp/layout" >"$file"
+check 42
+sed '/let v = match/s/let v = \(.*\)/(\1).n/; /^    v.n/d' "$tmp/layout" >"$file"
+check 42
+cat >"$file" <<'SIO'
+struct Value { pad:i64, n:i64 }
+struct One { n:i64 }
+struct Two { n:i64 }
+struct Wrap<T> { payload:T }
+struct Holder { wrap:Wrap<Value> }
+fn test(p:Holder) -> i64 {
+    match p { Holder { wrap:Wrap { payload:x } } => x.n }
+}
+fn main() -> i64 with IO {
+    let h = Holder { wrap:Wrap { payload:Value { pad:13, n:42 } } }
+    print_int(test(h)) print("\n") 0
+}
+SIO
+check 42
+cat >"$tmp/refresult" <<'SIO'
+struct P { flag:&bool }
+fn pick(p:P) -> i64 {
+    let v = match p { P { flag:x } => x }
+    match v { true => 3, false => 7 }
+}
+fn main() -> i64 with IO {
+    let a = false
+    print_int(pick(P { flag:&a })) print("\n") 0
+}
+SIO
+cp "$tmp/refresult" "$file"
+check 7
+sed '/let v = match/s/= \(match.*\)/= { \1 }/' "$tmp/refresult" >"$file"
+check 7
 # A synthetic Deferred parameter has no recorded certificate. Only the
 # unrelated deferral error should remain after the valid destructure.
 cat >"$tmp/generic" <<'SIO'
