@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <array>
+#include <compare>
 #include <cstdint>
 #include <fstream>
 #include <iomanip>
@@ -150,16 +151,22 @@ std::string_view basis_name(int b) {
 // and 30 are reserved for routes that are not instrumented and are absent.
 // ---------------------------------------------------------------------------
 
+// `basis` is the basis the compiler has for the stage. Schema 2 fixes it by
+// what is instrumented: the optimizer reports events for every pass it runs;
+// the front end, lowering and code generation are argued by the route census.
+// A stage line carries this basis or none, nothing else: a census stage
+// rewritten to `event` is not a ledger the compiler wrote.
 struct StageDef {
   std::int64_t id;
   std::string_view name;
+  int basis;
 };
 
 constexpr auto kStages = std::to_array<StageDef>({
-    {100, "frontend"},
-    {110, "lowering"},
-    {120, "optimizer"},
-    {130, "codegen"},
+    {100, "frontend", kBasisCensus},
+    {110, "lowering", kBasisCensus},
+    {120, "optimizer", kBasisEvent},
+    {130, "codegen", kBasisCensus},
 });
 
 constexpr int kSlotLowering = 1;
@@ -179,6 +186,9 @@ struct PassDef {
   int ceiling_rank;
 };
 
+// Pass 10 (cse) may merge a floating-point + or * with one whose operands are
+// in the other order, which can change a NaN payload: rounding-shift. The other
+// peels 2..13 are bit-exact.
 constexpr auto kPasses = std::to_array<PassDef>({
     {1, "integral_center", kSlotOptimizer, kReassociation},
     {2, "dedup_imm", kSlotOptimizer, kLossFree},
@@ -189,11 +199,11 @@ constexpr auto kPasses = std::to_array<PassDef>({
     {7, "jump_to_return", kSlotOptimizer, kLossFree},
     {8, "dead_after_jump", kSlotOptimizer, kLossFree},
     {9, "dead_label", kSlotOptimizer, kLossFree},
-    {10, "cse", kSlotOptimizer, kLossFree},
+    {10, "cse", kSlotOptimizer, kRoundingShift},
     {11, "dce", kSlotOptimizer, kLossFree},
     {12, "sccp", kSlotOptimizer, kLossFree},
     {13, "compact_nops", kSlotOptimizer, kLossFree},
-    {111, "f32_cast_elided", kSlotLowering, kRoundingShift},
+    {111, "f32_carried_as_f64", kSlotLowering, kRoundingShift},
     {112, "knowledge_binop_provenance_dropped", kSlotLowering, kProvenanceCollapse},
     {113, "knowledge_ctor_prov_discarded", kSlotLowering, kProvenanceCollapse},
 });
@@ -287,24 +297,45 @@ std::string budget_text(const std::optional<LossGrade>& b) {
   return out;
 }
 
-struct Event {
+// The key of the renderer's order on events (ll_ev_less): fn, pass, site. The
+// renderer keeps one summary line (site -1) per (pass, fn) and a lossy rewrite
+// has its own instruction index, so a key never occurs twice in a ledger it
+// writes.
+struct EventKey {
   std::int64_t fn = 0;
   std::int64_t pass = 0;
   std::int64_t site = 0;
-  std::int64_t count = 0;
-  int rank = 0;
-  std::int64_t bits = 0;
+
+  auto operator<=>(const EventKey&) const = default;
 };
 
-// The renderer's total order on events (ll_ev_less).
-bool event_less(const Event& a, const Event& b) {
-  if (a.fn != b.fn) return a.fn < b.fn;
-  if (a.pass != b.pass) return a.pass < b.pass;
-  if (a.site != b.site) return a.site < b.site;
-  if (a.count != b.count) return a.count < b.count;
-  if (a.rank != b.rank) return a.rank < b.rank;
-  return a.bits < b.bits;
+// File names as the renderer orders them (ll_lf_less): by unsigned bytes, a
+// prefix before the longer name.
+std::strong_ordering bytes_cmp(std::string_view a, std::string_view b) {
+  const std::size_t n = std::min(a.size(), b.size());
+  for (std::size_t i = 0; i < n; ++i) {
+    const auto x = static_cast<unsigned char>(a[i]);
+    const auto y = static_cast<unsigned char>(b[i]);
+    if (x != y) return x <=> y;
+  }
+  return a.size() <=> b.size();
 }
+
+// Positions the compiler counts once per note instead of once per position
+// (ll_lit_count): a file it does not know, written `<unknown>`, and a line or
+// column outside 1..2^25-1 and 0..2^25-1. Only there can two literal lines
+// have the same file, line and column.
+bool literal_position_unmerged(std::string_view file, std::int64_t line, std::int64_t col) {
+  constexpr std::int64_t kPositionLimit = 33554432;
+  return file == "<unknown>" || line < 1 || line >= kPositionLimit || col >= kPositionLimit;
+}
+
+struct LiteralLine {
+  std::string_view file;
+  std::int64_t line = 0;
+  std::int64_t col = 0;
+  int cls = 0;  // 1 inexact, 2 undetermined
+};
 
 // SHA-256 (FIPS 180-4) of a byte string, as 64 lowercase hex digits.
 std::string sha256_hex(std::string_view msg) {
@@ -418,10 +449,11 @@ int cmd_verify_ledger(const std::string& ledger_path, const std::string& elf_pat
   std::int64_t stage_count = 0;
 
   std::int64_t event_count = 0;
-  Event prev{};
+  EventKey prev{};
 
   std::int64_t lit_lines = 0, lit_inexact_lines = 0, lit_undet_lines = 0;
   std::int64_t lit_exact = 0, lit_inexact = 0, lit_undet = 0, lit_listed = 0;
+  LiteralLine prev_lit{};
 
   std::int64_t v_line = 0;
   LossGrade v_grade{};
@@ -487,6 +519,9 @@ int cmd_verify_ledger(const std::string& ledger_path, const std::string& elf_pat
         if (*sid == 120 && optimize == 0) return fail(2, line_no, "optimizer-stage-without-optimize");
         const int basis = basis_rank_of_name(f[3]);
         if (basis < 0) return fail(3, line_no, "bad-basis");
+        if (basis != kBasisNone && basis != kStages[static_cast<std::size_t>(slot)].basis) {
+          return fail(3, line_no, "basis-not-allowed-for-stage");
+        }
         const int rank = grade_rank_of_name(f[4]);
         if (rank < 0) return fail(4, line_no, "bad-grade");
         const auto bits = parse_int_canon(f[5]);
@@ -510,6 +545,14 @@ int cmd_verify_ledger(const std::string& ledger_path, const std::string& elf_pat
         if (!fn.has_value() || *fn < -1) return fail(5, line_no, "bad-fn-index");
         const auto site = parse_int_canon(f[4]);
         if (!site.has_value() || *site < -1) return fail(5, line_no, "bad-site");
+        if (pass->stage_slot == kSlotOptimizer) {
+          // The optimizer brackets every pass per function.
+          if (*fn < 0) return fail(5, line_no, "optimizer-event-without-function");
+        } else if (*fn != -1 || *site != -1) {
+          // Lowering reports without a function or a site; the renderer merges
+          // its reports into one line per pass.
+          return fail(5, line_no, "lowering-event-with-function-or-site");
+        }
         const auto count = parse_int_canon(f[5]);
         if (!count.has_value() || *count < 0) return fail(5, line_no, "bad-count");
         const int rank = grade_rank_of_name(f[6]);
@@ -521,17 +564,22 @@ int cmd_verify_ledger(const std::string& ledger_path, const std::string& elf_pat
           if (*count < 1) return fail(5, line_no, "zero-count");
           if (!loss_le(grade, ceiling_of(*pass))) return fail(5, line_no, "above-pass-ceiling");
         }
-        const Event ev{*fn, *pid, *site, *count, rank, *bits};
-        if (event_count > 0 && event_less(ev, prev)) return fail(5, line_no, "events-not-sorted");
-        prev = ev;
+        const EventKey key{*fn, *pid, *site};
+        if (event_count > 0) {
+          if (key < prev) return fail(5, line_no, "events-not-sorted");
+          if (key == prev) return fail(5, line_no, "duplicate-event-key");
+        }
+        prev = key;
         st.events = loss_compose(st.events, grade);
         ++event_count;
       } else if (kind == kLiteralLine) {
         if (f.size() != 5) return fail(7, line_no, "bad-literal-line");
+        int cls = 1;
         if (f[1] == "inexact") {
           ++lit_inexact_lines;
         } else if (f[1] == "undetermined") {
           ++lit_undet_lines;
+          cls = 2;
         } else {
           return fail(7, line_no, "bad-literal-class");
         }
@@ -541,6 +589,21 @@ int cmd_verify_ledger(const std::string& ledger_path, const std::string& elf_pat
         if (!lline.has_value() || *lline < 0 || !lcol.has_value() || *lcol < 0) {
           return fail(7, line_no, "bad-literal-position");
         }
+        const LiteralLine lit{f[2], *lline, *lcol, cls};
+        if (lit_lines > 0) {
+          // The renderer's order (ll_lit_less): file, line, column, class.
+          auto order = bytes_cmp(lit.file, prev_lit.file);
+          if (order == 0) order = lit.line <=> prev_lit.line;
+          if (order == 0) order = lit.col <=> prev_lit.col;
+          if (order < 0) return fail(7, line_no, "literals-not-sorted");
+          if (order == 0) {
+            if (!literal_position_unmerged(lit.file, lit.line, lit.col)) {
+              return fail(7, line_no, "duplicate-literal-position");
+            }
+            if (lit.cls < prev_lit.cls) return fail(7, line_no, "literals-not-sorted");
+          }
+        }
+        prev_lit = lit;
         ++lit_lines;
       } else if (kind == kLiteralsLine) {
         if (f.size() != 5) return fail(7, line_no, "bad-literals-line");

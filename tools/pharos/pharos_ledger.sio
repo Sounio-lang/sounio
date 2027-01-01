@@ -9,6 +9,9 @@
 // the executable it names by SHA-256. The checker trusts nothing the ledger
 // says about itself: it re-reads every line, recomputes every stage grade from
 // the events, the verdict from the stages, and the digest from the ELF bytes.
+// It also refuses a ledger the compiler cannot write, so that editing the text
+// cannot turn a census into a measurement or slip in a line the renderer would
+// have merged.
 //
 // Exit codes (stdout and exit code are byte-identical to the C++23 twin,
 // tests/oracles/pharos/pharos_ledger_twin.cpp):
@@ -24,14 +27,22 @@
 //      control byte, nothing after the verdict line
 //   2  stage lines: ids 100 frontend, 110 lowering, 120 optimizer, 130 codegen,
 //      strictly ascending; 100, 110, 130 required; 120 exactly when optimize=1
-//   3  basis is none, census or event; a stage with basis none is graded
+//   3  basis is none, census or event; a stage carries the basis the compiler
+//      has for it, or none: event for 120 (instrumented), census for 100, 110
+//      and 130 (argued by the route census); a stage with basis none is graded
 //      unaccounted-silence
 //   4  grade and bits form a valid pair
 //   5  event lines: pass id and name from the table below, the pass's stage has
-//      a stage line, renderer sort order, count, ceiling of the pass
+//      a stage line, count, ceiling of the pass; an optimiser event (1..13)
+//      names a function (fn >= 0), a lowering event (111..113) has fn = -1 and
+//      site = -1; lines strictly increasing in (fn, pass, site), so no key
+//      occurs twice
 //   6  recomputation: stage grade = composition of its events; verdict grade =
 //      composition of the stage grades; verdict basis = weakest stage basis
-//   7  literal lines and the literals line (literals do not enter the grade)
+//   7  literal lines and the literals line (literals do not enter the grade);
+//      lines strictly increasing in (file by unsigned bytes, line, column),
+//      except at a position the compiler does not merge (see
+//      literal_position_unmerged)
 //   8  verdict line: budget field, ADMITTED, grade within the ledger's budget
 //   9  SHA-256 of <elf> equals elf_sha256
 // Rule 10 is the [budget] argument: exit 1, not a malformed ledger.
@@ -197,6 +208,16 @@ fn stage_slot(id: i64) -> i64 {
     -1
 }
 
+// Basis the compiler has for a stage (basis_rank_of_name numbering). Schema 2
+// fixes it by what is instrumented: the optimizer reports events for every
+// pass it runs; the front end, lowering and code generation are argued by the
+// route census. A stage line carries this basis or none, nothing else: a
+// census stage rewritten to `event` is not a ledger the compiler wrote.
+fn stage_basis(id: i64) -> i64 {
+    if id == 120 { return 2 }
+    1
+}
+
 fn pass_name(id: i64) -> string {
     if id == 1 { return "integral_center" }
     if id == 2 { return "dedup_imm" }
@@ -211,7 +232,7 @@ fn pass_name(id: i64) -> string {
     if id == 11 { return "dce" }
     if id == 12 { return "sccp" }
     if id == 13 { return "compact_nops" }
-    if id == 111 { return "f32_cast_elided" }
+    if id == 111 { return "f32_carried_as_f64" }
     if id == 112 { return "knowledge_binop_provenance_dropped" }
     if id == 113 { return "knowledge_ctor_prov_discarded" }
     ""
@@ -226,9 +247,12 @@ fn pass_stage_slot(id: i64) -> i64 {
 }
 
 // Highest rank the pass may report. No ceiling is a demotion, so the bits of a
-// ceiling are 53 (ranks 0..2) or 0 (rank 4).
+// ceiling are 53 (ranks 0..2) or 0 (rank 4). Pass 10 (cse) may merge a
+// floating-point + or * with one whose operands are in the other order, which
+// can change a NaN payload: rounding-shift. The other peels 2..13 are bit-exact.
 fn pass_ceiling_rank(id: i64) -> i64 {
     if id == 1 { return 2 }
+    if id == 10 { return 1 }
     if id == 111 { return 1 }
     if id == 112 || id == 113 { return 4 }
     0
@@ -350,16 +374,41 @@ fn print_budget(rank: i64, bits: i64) with IO, Alloc, Div, Mut, Panic {
     }
 }
 
-// The renderer's total order on events (ll_ev_less): fn, pass, site, count,
-// rank, bits.
-fn event_less(fa: i64, pa: i64, sa: i64, ca: i64, ra: i64, ba: i64,
-              fb: i64, pb: i64, sb: i64, cb: i64, rb: i64, bb: i64) -> bool {
-    if fa != fb { return fa < fb }
-    if pa != pb { return pa < pb }
-    if sa != sb { return sa < sb }
-    if ca != cb { return ca < cb }
-    if ra != rb { return ra < rb }
-    ba < bb
+// The key of the renderer's order on events (ll_ev_less): fn, pass, site.
+// -1 when a is before b, 0 when the keys are equal, 1 otherwise. The renderer
+// keeps one summary line (site -1) per (pass, fn) and a lossy rewrite has its
+// own instruction index, so a key never occurs twice in a ledger it writes.
+fn event_key_cmp(fa: i64, pa: i64, sa: i64, fb: i64, pb: i64, sb: i64) -> i64 {
+    if fa != fb { return if fa < fb { -1 } else { 1 } }
+    if pa != pb { return if pa < pb { -1 } else { 1 } }
+    if sa != sb { return if sa < sb { -1 } else { 1 } }
+    0
+}
+
+// File names as the renderer orders them (ll_lf_less): by unsigned bytes, a
+// prefix before the longer name. -1, 0 or 1.
+fn bytes_cmp(a: string, b: string) -> i64 with Mut, Panic {
+    let na = str_len(a)
+    let nb = str_len(b)
+    var i: i64 = 0
+    while i < na && i < nb {
+        let x = byte_at(a, i)
+        let y = byte_at(b, i)
+        if x != y { return if x < y { -1 } else { 1 } }
+        i = i + 1
+    }
+    if na == nb { return 0 }
+    if na < nb { return -1 }
+    1
+}
+
+// Positions the compiler counts once per note instead of once per position
+// (ll_lit_count): a file it does not know, written `<unknown>`, and a line or
+// column outside 1..2^25-1 and 0..2^25-1. Only there can two literal lines
+// have the same file, line and column.
+fn literal_position_unmerged(file: string, line: i64, col: i64) -> bool {
+    if str_eq(file, "<unknown>") { return true }
+    line < 1 || line >= 33554432 || col >= 33554432
 }
 
 // ---------------------------------------------------------------------------
@@ -461,9 +510,6 @@ fn cmd_verify_ledger(ledger_path: string, elf_path: string, has_budget: bool, bu
     var p_fn: i64 = 0
     var p_pass: i64 = 0
     var p_site: i64 = 0
-    var p_count: i64 = 0
-    var p_rank: i64 = 0
-    var p_bits: i64 = 0
 
     // Literals.
     var lit_lines: i64 = 0
@@ -473,6 +519,10 @@ fn cmd_verify_ledger(ledger_path: string, elf_path: string, has_budget: bool, bu
     var lit_inexact: i64 = 0
     var lit_undet: i64 = 0
     var lit_listed: i64 = 0
+    var pl_file = ""
+    var pl_line: i64 = 0
+    var pl_col: i64 = 0
+    var pl_class: i64 = 0
 
     // Verdict line.
     var v_line: i64 = 0
@@ -554,6 +604,7 @@ fn cmd_verify_ledger(ledger_path: string, elf_path: string, has_budget: bool, bu
                 if sid.1 == 120 && optimize == 0 { return fail(2, line_no, "optimizer-stage-without-optimize") }
                 let sb = basis_rank_of_name(field_at(line, 3))
                 if sb < 0 { return fail(3, line_no, "bad-basis") }
+                if sb != 0 && sb != stage_basis(sid.1) { return fail(3, line_no, "basis-not-allowed-for-stage") }
                 let sr = grade_rank_of_name(field_at(line, 4))
                 if sr < 0 { return fail(4, line_no, "bad-grade") }
                 let sbits = parse_int_canon(field_at(line, 5))
@@ -577,6 +628,14 @@ fn cmd_verify_ledger(ledger_path: string, elf_path: string, has_budget: bool, bu
                 if !efn.0 || efn.1 < -1 { return fail(5, line_no, "bad-fn-index") }
                 let esite = parse_int_canon(field_at(line, 4))
                 if !esite.0 || esite.1 < -1 { return fail(5, line_no, "bad-site") }
+                if eslot == 2 {
+                    // The optimizer brackets every pass per function.
+                    if efn.1 < 0 { return fail(5, line_no, "optimizer-event-without-function") }
+                } else {
+                    // Lowering reports without a function or a site; the
+                    // renderer merges its reports into one line per pass.
+                    if efn.1 != -1 || esite.1 != -1 { return fail(5, line_no, "lowering-event-with-function-or-site") }
+                }
                 let ecount = parse_int_canon(field_at(line, 5))
                 if !ecount.0 || ecount.1 < 0 { return fail(5, line_no, "bad-count") }
                 let er = grade_rank_of_name(field_at(line, 6))
@@ -589,17 +648,13 @@ fn cmd_verify_ledger(ledger_path: string, elf_path: string, has_budget: bool, bu
                     if !loss_le(er, ebits.1, cr, ceiling_bits(cr)) { return fail(5, line_no, "above-pass-ceiling") }
                 }
                 if event_count > 0 {
-                    if event_less(efn.1, pid.1, esite.1, ecount.1, er, ebits.1,
-                                  p_fn, p_pass, p_site, p_count, p_rank, p_bits) {
-                        return fail(5, line_no, "events-not-sorted")
-                    }
+                    let kc = event_key_cmp(efn.1, pid.1, esite.1, p_fn, p_pass, p_site)
+                    if kc < 0 { return fail(5, line_no, "events-not-sorted") }
+                    if kc == 0 { return fail(5, line_no, "duplicate-event-key") }
                 }
                 p_fn = efn.1
                 p_pass = pid.1
                 p_site = esite.1
-                p_count = ecount.1
-                p_rank = er
-                p_bits = ebits.1
                 let comp = loss_compose(ev_rank[eslot as usize], ev_bits[eslot as usize], er, ebits.1)
                 ev_rank[eslot as usize] = comp.0
                 ev_bits[eslot as usize] = comp.1
@@ -607,17 +662,37 @@ fn cmd_verify_ledger(ledger_path: string, elf_path: string, has_budget: bool, bu
             } else if kind == 3 {
                 if nf != 5 { return fail(7, line_no, "bad-literal-line") }
                 let cls = field_at(line, 1)
+                var cls_rank: i64 = 1
                 if str_eq(cls, "inexact") {
                     lit_inexact_lines = lit_inexact_lines + 1
                 } else if str_eq(cls, "undetermined") {
                     lit_undet_lines = lit_undet_lines + 1
+                    cls_rank = 2
                 } else {
                     return fail(7, line_no, "bad-literal-class")
                 }
-                if str_len(field_at(line, 2)) == 0 { return fail(7, line_no, "bad-literal-file") }
+                let lfile = field_at(line, 2)
+                if str_len(lfile) == 0 { return fail(7, line_no, "bad-literal-file") }
                 let lline = parse_int_canon(field_at(line, 3))
                 let lcol = parse_int_canon(field_at(line, 4))
                 if !lline.0 || lline.1 < 0 || !lcol.0 || lcol.1 < 0 { return fail(7, line_no, "bad-literal-position") }
+                if lit_lines > 0 {
+                    // The renderer's order (ll_lit_less): file, line, column, class.
+                    var lc = bytes_cmp(lfile, pl_file)
+                    if lc == 0 && lline.1 != pl_line { lc = if lline.1 < pl_line { -1 } else { 1 } }
+                    if lc == 0 && lcol.1 != pl_col { lc = if lcol.1 < pl_col { -1 } else { 1 } }
+                    if lc < 0 { return fail(7, line_no, "literals-not-sorted") }
+                    if lc == 0 {
+                        if !literal_position_unmerged(lfile, lline.1, lcol.1) {
+                            return fail(7, line_no, "duplicate-literal-position")
+                        }
+                        if cls_rank < pl_class { return fail(7, line_no, "literals-not-sorted") }
+                    }
+                }
+                pl_file = lfile
+                pl_line = lline.1
+                pl_col = lcol.1
+                pl_class = cls_rank
                 lit_lines = lit_lines + 1
             } else if kind == 4 {
                 if nf != 5 { return fail(7, line_no, "bad-literals-line") }

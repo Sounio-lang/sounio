@@ -15,6 +15,8 @@
 #        - the `stage 110` line deleted           -> exit 3 (rule 2)
 #        - one stage rewritten to basis `none`,
 #          with the verdict line kept consistent  -> exit 2
+#        - the three `census` stages and the verdict
+#          rewritten to `event` (basis swap)      -> exit 3 (rule 3)
 #   5. over budget: the research fixture built with -O and
 #      SOUNIO_RESEARCH_EXACT_INTEGRAL_CENTER=1, whose ledger must compose above
 #      loss-free; verified under the budget `loss-free` -> exit 1, and under its
@@ -22,10 +24,15 @@
 #
 # On the edited grade: it gives exit 3, not exit 1, and that is the right
 # answer. A ledger with one grade raised no longer recomputes (its stage line
-# and its verdict line still carry the old grade), and every pass whose events
-# are loss-free has a loss-free ceiling. Exit 1 means "a consistent ledger whose
-# grade is above the budget", so it is shown in step 5 on a ledger the compiler
-# really wrote.
+# and its verdict line still carry the old grade), and no pass that reports
+# loss-free events (2..13) may report `reassociation`. Exit 1 means "a
+# consistent ledger whose grade is above the budget", so it is shown in step 5
+# on a ledger the compiler really wrote.
+#
+# On the basis swap: it needs no other edit to be self-consistent (the weakest
+# basis of three `event` stages and an `event` optimizer is `event`), so only
+# the rule that a stage carries the basis the compiler has for it refuses it.
+# Without that rule a census could be turned into a measurement by editing text.
 #
 # There is no hand-written ledger and no placeholder digest in this gate: every
 # ledger comes from a compilation, and every tamper starts from one.
@@ -227,6 +234,26 @@ require_line "tamper.none" "verdict	REFUSED_SILENCE"
 verify_both "tamper.none.budget" 2 "${TMP}/tamper.none.ledger" "${V_ELF}" unaccounted-silence
 require_line "tamper.none.budget" "verdict	REFUSED_SILENCE"
 
+# 4e. Basis swap: front end, lowering and code generation rewritten from
+# `census` to `event`, and the verdict line with them. Nothing else changes, and
+# nothing else needs to: the ledger recomputes. It is refused because those
+# stages are not instrumented, so the compiler never writes `event` for them.
+census_stages="$(grep -cE '^stage	(100|110|130)	[a-z]+	census	' "${V_LEDGER}" || true)"
+[[ "${census_stages}" -eq 3 ]] || gate_fail "expected three census stages in ${VICTIM}.ledger, found ${census_stages}"
+grep -qE '^verdict	.*	basis=census	' "${V_LEDGER}" || gate_fail "${VICTIM}.ledger: the verdict basis is not census"
+awk -F'\t' -v OFS='\t' '
+  $1 == "stage" && $4 == "census" { $4 = "event" }
+  $1 == "verdict" && $4 == "basis=census" { $4 = "basis=event" }
+  { print }' "${V_LEDGER}" > "${TMP}/tamper.basis.ledger"
+if grep -q 'census' "${TMP}/tamper.basis.ledger"; then gate_fail "basis swap left a census in the ledger"; fi
+[[ "$(grep -cE '^stage	[0-9]+	[a-z]+	event	' "${TMP}/tamper.basis.ledger" || true)" -eq 4 ]] \
+  || gate_fail "basis swap did not produce four event stages"
+grep -qE '^verdict	.*	basis=event	' "${TMP}/tamper.basis.ledger" || gate_fail "basis swap did not change the verdict line"
+verify_both "tamper.basis" 3 "${TMP}/tamper.basis.ledger" "${V_ELF}"
+require_failed_rule "tamper.basis" 3
+verify_both "tamper.basis.budget" 3 "${TMP}/tamper.basis.ledger" "${V_ELF}" loss-free
+require_failed_rule "tamper.basis.budget" 3
+
 # --- 5. Over budget, on a ledger the compiler wrote ------------------------------
 
 FIXTURE="scripts/ci/fixtures/sco_exact_integral_center/enforce.sio"
@@ -244,5 +271,5 @@ require_line "center.over" "verdict	REFUSED_BUDGET"
 verify_both "center.within" 0 "${TMP}/center.O1.ledger" "${TMP}/center.O1.elf" "${center_grade}"
 require_line "center.within" "verdict	ADMITTED"
 
-echo "PHAROS_LOSS_LEDGER_GATE_OK ledgers=${ledgers} tampers=4 over_budget=${center_grade} victim=${VICTIM} madaros=${MADAROS}"
+echo "PHAROS_LOSS_LEDGER_GATE_OK ledgers=${ledgers} tampers=5 basis_swap=refused over_budget=${center_grade} victim=${VICTIM} madaros=${MADAROS}"
 gate_pass "pharos_loss_ledger_gate"
