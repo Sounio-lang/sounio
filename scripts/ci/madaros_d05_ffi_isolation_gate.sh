@@ -275,4 +275,35 @@ for ext in obj so; do
     grep -Eq "FUNC +GLOBAL .* $name$" "$WORK/symbols"
   done
 done
+cat >"$WORK/imported_dep_struct_leak.sio" <<'SIO'
+use darwin_pbpk::core::pbpk28_params::*
+
+pub fn pbpk28_kp_double() -> f64 {
+    let _s = pbpk28_state_zero()
+    pbpk28_rapamycin_fullvd_kp_factor() * 2.0
+}
+SIO
+cat >"$WORK/dep_leak_client.c" <<'C'
+#include <math.h>
+extern double pbpk28_kp_double(void);
+int main(void) {
+    double v = pbpk28_kp_double();
+    return fabs(v - 41.630128) < 1e-6 ? 0 : 1;
+}
+C
+for ext in obj so; do
+  dep_out="$WORK/imported_dep_struct_leak.$ext"
+  if ! timeout 60 "$RAW" "--emit-$ext" "$WORK/imported_dep_struct_leak.sio" -o "$dep_out" >"$WORK/dep_leak.log" 2>&1; then
+    cat "$WORK/dep_leak.log" >&2
+    fail "into_acc leaked non-scalar dependency export into --emit-$ext"
+  fi
+  readelf -Ws "$dep_out" >"$WORK/dep_leak.syms"
+  grep -Eq 'FUNC +GLOBAL .* pbpk28_kp_double$' "$WORK/dep_leak.syms" || fail "missing global pbpk28_kp_double in $ext"
+  if grep -Eq 'FUNC +GLOBAL .* pbpk28_state_zero$' "$WORK/dep_leak.syms"; then
+    fail "dependency pub fn pbpk28_state_zero leaked as GLOBAL export in $ext"
+  fi
+  "$cc" -Wl,-z,noexecstack "$WORK/dep_leak_client.c" "$dep_out" -o "$WORK/dep_leak_client"
+  timeout 10 "$WORK/dep_leak_client" || fail "dep_leak_client failed for $ext"
+done
+echo "D05_DEP_EXPORT_ISOLATION_PASS"
 echo "MADAROS_D05_FFI_ISOLATION_GATE_OK"

@@ -51,6 +51,65 @@ class LintResult:
 
 # ─── Rules ───────────────────────────────────────────────────────────────────
 
+def _invalid_semicolon_cols(line: str) -> list[int]:
+    """Return 0-based column indices of invalid semicolons in a single line.
+
+    Sounio uses `;` inside fixed-size array types (`[T; N]`) and repeat
+    literals (`[expr; N]`), while disallowing statement semicolons.
+    Stops at `//` line comments and skips string literals and single-char
+    literals (without swallowing Rust lifetime annotations like `'a`).
+    """
+    bad: list[int] = []
+    stack: list[list] = []
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if ch == "/" and i + 1 < n and line[i + 1] == "/":
+            break
+        if ch == '"':
+            i += 1
+            while i < n:
+                if line[i] == "\\":
+                    i += 2
+                    continue
+                if line[i] == '"':
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "'":
+            if i + 2 < n and line[i + 1] != "\\" and line[i + 2] == "'":
+                i += 3
+                continue
+            if i + 3 < n and line[i + 1] == "\\" and line[i + 3] == "'":
+                i += 4
+                continue
+            i += 1
+            continue
+        if ch in "([{":
+            stack.append([ch, 0])
+        elif ch in ")]}":
+            expected = {")": "(", "]": "[", "}": "{"}[ch]
+            if stack and stack[-1][0] == expected:
+                stack.pop()
+        elif ch == ";":
+            if stack and stack[-1][0] == "[" and stack[-1][1] == 0:
+                stack[-1][1] = 1
+            else:
+                bad.append(i)
+        i += 1
+    return bad
+
+
+def _strip_invalid_semicolons(line: str) -> tuple[str, int]:
+    bad = _invalid_semicolon_cols(line)
+    if not bad:
+        return line, 0
+    bad_set = set(bad)
+    return "".join(ch for idx, ch in enumerate(line) if idx not in bad_set), len(bad)
+
+
 def check_line(line: str, lineno: int, source: str) -> list[Diagnostic]:
     """Run all per-line checks. Returns a list of diagnostics."""
     diags = []
@@ -62,21 +121,18 @@ def check_line(line: str, lineno: int, source: str) -> list[Diagnostic]:
         return []
 
     # ── Rule 1: No semicolons ──────────────────────────────────────────────
-    # Allow semicolons inside string literals
-    # Strip string content before checking
-    code_no_strings = re.sub(r'"[^"]*"', '""', stripped)
-    if ";" in code_no_strings:
-        # Exception: inside extern "C" { } blocks, inside //@ annotations
-        if not content.startswith("//"):
-            diags.append(Diagnostic(
-                rule="no_semicolons",
-                severity="error",
-                line=lineno, col=stripped.index(";") + 1,
-                message="Semicolons are not valid in Sounio.",
-                fix=stripped.replace(";", ""),
-                explanation="Remove all semicolons. Sounio has no statement terminators. "
-                            "The last expression in a block is the return value.",
-            ))
+    # Allow fixed-size array separators ([T; N], [expr; N]), string literals,
+    # character literals, and trailing // line comments.
+    bad_semi = _invalid_semicolon_cols(stripped)
+    if bad_semi:
+        diags.append(Diagnostic(
+            rule="no_semicolons",
+            severity="error",
+            line=lineno, col=bad_semi[0] + 1,
+            message="Semicolons are not valid in Sounio.",
+            fix=_strip_invalid_semicolons(stripped)[0],
+            explanation="Remove all statement semicolons. Sounio only uses `;` inside fixed-size array syntax `[T; N]` / `[val; N]`. The last expression in a block is the return value.",
+        ))
 
     # ── Rule 2: `let mut` → `var` ──────────────────────────────────────────
     m = re.search(r'\blet\s+mut\b', stripped)
@@ -437,7 +493,6 @@ def apply_fixes(source: str) -> tuple[str, int]:
     n_fixes = 0
 
     simple_rules = [
-        (r';(?=\s*$)', '', "remove semicolons"),
         (r'\blet\s+mut\b', 'var', "let mut → var"),
         (r'&\s*mut\b', '&!', "&mut → &!"),
         (r'\b(assert|println|print|eprintln|eprint)!\s*\(', r'\1(', "macro → fn"),
@@ -448,7 +503,8 @@ def apply_fixes(source: str) -> tuple[str, int]:
 
     new_lines = []
     for line in lines:
-        new_line = line
+        new_line, semi_fixes = _strip_invalid_semicolons(line)
+        n_fixes += semi_fixes
         for pattern, replacement, _ in simple_rules:
             if re.search(r'"[^"]*"', new_line):
                 # Apply only outside strings
