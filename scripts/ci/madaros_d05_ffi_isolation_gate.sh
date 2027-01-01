@@ -241,10 +241,12 @@ pub fn conversion() -> f64 with Mut { converted }
 fn at(a: &[i64; 3], i: i64) -> i64 with Panic { a[i] }
 var store: [i64; 3] = [3, 7, 13]
 var repeat: [i64; 3] = [5; 3]
+var singleton: [i64; 1] = [29]
 var after: i64 = 19
 var initial: i64 = (4.5 > 2.0) as i64
 pub fn borrowed(i: i64) -> i64 with Mut, Panic { at(store, i) }
 pub fn get(i: i64) -> i64 with Mut, Panic { store[i] }
+pub fn single(i: i64) -> i64 with Mut, Panic { singleton[i] }
 pub fn put(i: i64, v: i64) -> i64 with Mut, Panic {
     store[i] = v
     before + after + store[i] + repeat[2] + initial
@@ -258,7 +260,7 @@ cat >"$WORK/copy.c" <<'C'
 #include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
-extern long get(long), put(long, long), escape(long), borrowed(long);
+extern long get(long), put(long, long), escape(long), borrowed(long), single(long);
 extern double conversion(void), truncated(void);
 static int trapped(int mode, long i) {
     pid_t pid = fork();
@@ -267,6 +269,7 @@ static int trapped(int mode, long i) {
         if (mode == 0) get(i);
         else if (mode == 1) put(i, 20);
         else if (mode == 2) borrowed(i);
+        else if (mode == 3) single(i);
         else _exit(1);
         _exit(1);
     }
@@ -277,8 +280,10 @@ int main(void) {
     if (truncated() != 1.0) return 12;
     if (conversion() != 1.0) return 4;
     if (borrowed(1) != 7) return 5;
+    if (single(0) != 29) return 16;
     for (int mode = 0; mode < 3; ++mode)
         if (!trapped(mode,-1) || !trapped(mode,3)) return 6 + mode;
+    if (!trapped(3,-1) || !trapped(3,1)) return 17;
     if (get(0) != 3 || get(1) != 7 || get(2) != 13) return 1;
     if (put(1,42) != 78 || get(1) != 42 || get(2) != 13) return 2;
     if (escape(-52) != -52 || escape(INT64_MAX) != INT64_MAX) return 3;
@@ -292,6 +297,22 @@ for ext in obj so; do
   timeout 15 "$WORK/copy"
   echo "HOSTED_WORDS_PASS format=$ext"
 done
+
+# Hosted C entry points intentionally refuse raw pointer parameters. There is
+# no declared extent or object-header contract to make `p[i]` bounds-safe.
+cat >"$WORK/raw_pointer.sio" <<'SIO'
+pub fn raw(p: *mut i64) -> i64 { *p }
+SIO
+for ext in obj so; do
+  rc=0
+  timeout 60 "$RAW" "--emit-$ext" "$WORK/raw_pointer.sio" -o "$WORK/raw_pointer.$ext" >"$WORK/raw_pointer.reject" 2>&1 || rc=$?
+  if ! sounio_expect_refusal "$rc" "$WORK/raw_pointer.reject" "$WORK/raw_pointer.$ext"; then
+    cat "$WORK/raw_pointer.reject" >&2
+    fail "raw pointer export was not refused for $ext"
+  fi
+done
+echo "HOSTED_RAW_POINTER_REFUSAL_PASS"
+
 cat >"$WORK/aggregate.sio" <<'SIO'
 var store: [i64; 1025] = [0; 1025]
 pub fn first() -> i64 with Mut, Panic { store[0] }
