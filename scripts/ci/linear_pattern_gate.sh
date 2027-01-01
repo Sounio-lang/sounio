@@ -17,7 +17,7 @@ version=$(sed 's/.*:v//' formal/lean-toolchain)
 lean4 -o "$tmp/LinearEvidencePattern.olean" formal/LinearEvidencePattern.lean | tee "$tmp/audit"
 require_nonempty_file "$tmp/audit" "empty Lean report for LinearEvidencePattern"
 reports=$(count_matches "^'LinearEvidencePattern\." "$tmp/audit")
-[[ $reports -eq 19 ]] || gate_fail "expected 19 LinearEvidencePattern axiom reports, got $reports"
+[[ $reports -eq 21 ]] || gate_fail "expected 21 LinearEvidencePattern axiom reports, got $reports"
 if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/audit";then exit 1;fi
 printf 'import LinearEvidencePattern\n#eval LinearEvidencePattern.rows\n' >"$tmp/rows.lean"
 lean4 "$tmp/rows.lean" >"$tmp/reference"
@@ -1028,4 +1028,30 @@ fn main() -> i64 with IO {
 }
 SIO
 check '7 7'
+cat >"$file" <<'SIO'
+const A:i64 = 1
+fn rate(x:i64,y:i64) -> i64 { x/y }
+enum Tag { A, B }
+linear struct Resource { n:i64 }
+fn bad(r:EvidenceAttempt<rate,S42>,d:Deferred<i64>) -> i64 with Epistemic {
+    let c = deferral_reason({
+        let i = match r {}
+        d
+    })
+    0
+}
+fn main() -> i64 { 0 }
+SIO
+reject E477
+cat >"$file" <<'SIO'
+struct P { values:&[i64;2] }
+fn pick(p:P) -> i64 {
+    (match p { P { values:x } => x })[0]
+}
+fn main() -> i64 with IO {
+    let a:[i64;2] = [42,17]
+    print_int(pick(P { values:&a })) print("\n") 0
+}
+SIO
+check 42
 echo "LINEAR_PATTERN_OK accepted=$yes rejected=$no module_visibility=passed"
