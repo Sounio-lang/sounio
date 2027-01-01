@@ -47,6 +47,7 @@ use check::ontology_side_table_cache::{
     ontology_side_table_cache_verdict_reject,
 }
 use check::mod::{check_policy_requirements_to_ir}
+use parser::selected::*
 use parser::ast::*
 use parser::projections::*
 use parser::parser::{mk_expr}
@@ -2828,7 +2829,7 @@ fn ns_summary_has_def(sig_id: i64) -> bool with Mut, Panic, Div {
 
 fn ns_summary_find_def(sig_id: i64) -> FnDef with Mut, Panic, Div {
     var fd = FnDef {
-        record_storage: None, persistent_mhz: 0,
+        record_storage: None, selected_identity: 0, persistent_mhz: 0,
         name: empty_name(),
         params: None,
         return_type: None,
@@ -6782,6 +6783,9 @@ fn checker_collect_fn_def_inplace(c: *mut Checker, opt: Option<Box<FnDef> >, vis
             // FnSigTable by value (one of the large-aggregate copies the *mut
             // conversion eliminates).
             let sig_id = fn_sig_table_add((*c).fn_sigs, sig)
+            if SEL_ON {
+                sel_bind((*fd).selected_identity, sig_id, false)
+            }
             if sig_id >= 0 && !(*fd).is_extern && ret_ty.kind == TypeKind::TyI64 {
                 match (*fd).effects {
                     None => {
@@ -13287,9 +13291,13 @@ fn checker_check_continue_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry wi
 // The nearest binding decides lexical shadowing. Function items are depth0;
 // parameters and local function values are bound inside a function scope.
 fn checker_binding_is_local_function(c:*mut Checker,name:Name)->bool with Mut,Div,Panic {
-    var i=(*c).env.count-1
+    checker_env_local_fn(&(*c).env, name)
+}
+
+fn checker_env_local_fn(env: &TypeEnv, name: Name) -> bool with Mut, Div, Panic {
+    var i=env.count-1
     while i>=0 {
-        let binding=type_env_get_binding(&(*c).env, i)
+        let binding=type_env_get_binding(env, i)
         if name_eq(binding.name,name) {
             return binding.scope_depth>0 && binding.ty.kind==TypeKind::TyFn
         }
@@ -21576,6 +21584,7 @@ fn checker_check_call_direct_sig_inplace(c: *mut Checker, e: Expr, direct_sig_id
     if (*c).enforce_visibility && !checker_fn_sig_visible_inplace(c, direct_sig_id) {
         checker_report_private_fn_inplace(c, e.span, direct_sig_id)
     }
+    if SEL_ON && e.selected_site > 0 { sel_checked(e.selected_site, direct_sig_id) }
     let direct_sig = fn_sig_table_get((*c).fn_sigs, direct_sig_id)
     // #1622: calling an `extern "C"` name the native backend does not
     // implement. This is the live arm -- a plain ident callee resolves via
@@ -21659,6 +21668,8 @@ fn checker_check_call_indirect_inplace(c: *mut Checker, e: Expr, callee_is_local
 }
 
 fn checker_check_call_indirect_with_ctx_inplace(c: *mut Checker, e: Expr, callee_is_local_fn: bool, ctx_mono_idx: i64) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
+    // A local function value may have been reassigned since its initializer.
+    if SEL_ON && callee_is_local_fn { sel_incomplete(8) }
     // D-17 / KL-20: resolve enum variant constructors (`E::V(args)` / `E::<T>::V(args)`)
     // before evaluating `*callee_expr` as a standalone path expression.
     if !callee_is_local_fn {
@@ -21755,6 +21766,9 @@ fn checker_check_call_indirect_with_ctx_inplace(c: *mut Checker, e: Expr, callee
         }
     }
     if callee_ty.kind == TypeKind::TyFn && callee_ty.fn_sig_id >= 0 {
+        if SEL_ON && e.selected_site > 0 {
+            sel_checked(e.selected_site, callee_ty.fn_sig_id)
+        }
         let sig = fn_sig_table_get((*c).fn_sigs, callee_ty.fn_sig_id)
         if (*c).enforce_visibility && !callee_is_local_fn && !checker_fn_sig_visible_inplace(c, callee_ty.fn_sig_id) {
             checker_report_private_fn_inplace(c, e.span, callee_ty.fn_sig_id)
@@ -49945,6 +49959,16 @@ impl Checker {
                 }
             }
         }
+        if SEL_ON {
+            match e.left {
+                Some(local) => {
+                    if (*local).kind == ExprKind::ExprIdent && checker_env_local_fn(&c.env, (*local).name) {
+                        sel_incomplete(8)
+                    }
+                }
+                None => {}
+            }
+        }
         let callee_pair = c.check_opt_expr(e.left)
         c = callee_pair.0
         let callee_ty = callee_pair.1
@@ -49997,6 +50021,9 @@ impl Checker {
             }
         }
         if callee_ty.kind == TypeKind::TyFn && callee_ty.fn_sig_id >= 0 {
+            if SEL_ON && e.selected_site > 0 {
+                sel_checked(e.selected_site, callee_ty.fn_sig_id)
+            }
             let sig = fn_sig_table_get(c.fn_sigs, callee_ty.fn_sig_id)
             if c.enforce_visibility && !visibility_allows_access(sig.visibility, sig.defining_module, c.current_module, c.crate_root) {
                 c = c.report_private_fn(e.span, callee_ty.fn_sig_id)
