@@ -70,14 +70,17 @@ if grep -q P2_VERIFIED "$work/log"; then exit 1; fi
 # The knowledge bridge can leave empty stubs. Even when native emission
 # refuses those stubs, the preceding IR witness must reject reassignment.
 check_ir() {
-    local src=$1 expected=$2 stubs=$3
-    timeout 120 "$raw" --native-compile "$src" -o "$work/probe" >"$work/log" 2>&1 || {
-        grep -Fxq "NATIVE_REFUSAL_SUMMARY empty_stub_ud2=$stubs" "$work/log" || { cat "$work/log"; exit 1; }
-    }
+    local src=$1 expected=$2 rc=0
+    timeout 120 "$raw" --native-compile "$src" -o "$work/probe" >"$work/log" 2>&1 || rc=$?
+    if (( rc != 0 )); then
+        [[ $rc == 1 && $src == "$fixtures/direct/bridge.sio" ]] || { cat "$work/log"; exit 1; }
+        grep -Fxq 'NATIVE_REFUSAL_SUMMARY empty_stub_ud2=2' "$work/log"
+        grep -Fxq "Error: Failed to write native binary to $work/probe rc=12" "$work/log"
+    fi
     grep -Fx "$expected" "$work/log" || { cat "$work/log"; exit 1; }
     [[ $(grep -Ec '^P2_(VERIFIED|INCOMPLETE)' "$work/log") == 1 ]]
 }
-check_ir "$fixtures/direct/bridge.sio" 'P2_INCOMPLETE reason=8' 2
+check_ir "$fixtures/direct/bridge.sio" 'P2_INCOMPLETE reason=8'
 cp -R "$fixtures/direct" "$work/method"
 cat > "$work/method/pfi_a.sio" <<'SIO'
 fn select<T>(a: T, b: T) -> T { a }
@@ -88,16 +91,16 @@ impl Picker {
 pub fn pick_a_int() -> i64 { let p = Picker { id: 1 } p.pick() }
 pub fn pick_a_bool() -> bool { select::<bool>(true, false) }
 SIO
-check_ir "$work/method/main.sio" 'P2_VERIFIED count=4' 2
+check_ir "$work/method/main.sio" 'P2_VERIFIED count=4'
 cp -R "$fixtures/direct" "$work/shadow"
 echo 'fn unrelated(select: i64) -> i64 { select }' >> "$work/shadow/pfi_a.sio"
-check_ir "$work/shadow/main.sio" 'P2_INCOMPLETE reason=4' 3
+check_ir "$work/shadow/main.sio" 'P2_INCOMPLETE reason=4'
 cp -R "$fixtures/single" "$work/dead"
 cat >> "$work/dead/pfi_a.sio" <<'SIO'
 fn unused() -> i64 { select::<i64>(1, 2) }
 fn parked<T>(x: T) -> T { x }
 SIO
-check_ir "$work/dead/main.sio" 'P2_VERIFIED count=2' 2
+check_ir "$work/dead/main.sio" 'P2_VERIFIED count=2'
 run --native-compile "$fixtures/single/main.sio" -o "$work/single" -O
 grep -Fx 'P2_VERIFIED count=2' "$work/log"
 if grep -q P2_INCOMPLETE "$work/log"; then exit 1; fi
