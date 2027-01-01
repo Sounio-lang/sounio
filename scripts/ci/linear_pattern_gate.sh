@@ -887,4 +887,30 @@ fn main() -> i64 with IO {
 }
 SIO
 check '42 42'
+# A checked zero mask is authoritative even when an outer float array
+# has the same name as the expired integer-array pattern binding.
+cat >"$file" <<'SIO'
+struct S { values:[i64;1] }
+fn f(s:S) -> f64 {
+    let x:[f64;1] = [3.5]
+    let a = match s { S { values:x } => x }
+    a[0] as f64 + 1.0
+}
+fn main() -> i64 with IO {
+    print_int(f(S { values:[42] }) as i64) print("\n") 0
+}
+SIO
+check 43
+cat >"$file" <<'SIO'
+struct S { values:[i64;1] }
+fn f(s:S) -> f64 {
+    let x:[f64;1] = [3.5]
+    let t = match s { S { values:x } => (x,0) }
+    t.0[0] as f64 + 1.0
+}
+fn main() -> i64 with IO {
+    print_int(f(S { values:[42] }) as i64) print("\n") 0
+}
+SIO
+check 43
 echo "LINEAR_PATTERN_OK accepted=$yes rejected=$no module_visibility=passed"
