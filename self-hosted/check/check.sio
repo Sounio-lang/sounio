@@ -16280,7 +16280,7 @@ fn checker_opposite_tests(p: &Pattern, q: &Pattern) -> bool with Mut, Panic, Div
     found
 }
 
-fn checker_product_covered(c: *mut Checker, arms: Option<Box<MatchArmList> >) -> bool with Mut, Panic, Div, Alloc, IO {
+fn checker_product_covered(env: &TypeEnv, arms: Option<Box<MatchArmList> >) -> bool with Mut, Panic, Div, Alloc, IO {
     var left = arms
     while true {
         match left {
@@ -16289,7 +16289,7 @@ fn checker_product_covered(c: *mut Checker, arms: Option<Box<MatchArmList> >) ->
                     let pat = (*a).head.pattern
                     if pat.kind == PatternKind::PatStruct {
                         if checker_product_fallback(&pat) { return true }
-                    } else if checker_pattern_is_irrefutable_inplace(c,pat) { return true }
+                    } else if checker_pattern_irrefutable(env,pat) { return true }
                     var right = (*a).tail
                     while true {
                         match right {
@@ -16331,12 +16331,10 @@ fn checker_check_match_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
     // User enums have a separate exhaustive variant check below. Standard
     // sums also need coverage when only the result is linear.
     var may_miss = false
-    if checker_scrut_user_enum_idx_inplace(c,scrut_ty) < 0 && !checker_product_covered(c,e.arms) {
+    if checker_scrut_user_enum_idx_inplace(c,scrut_ty) < 0 && !checker_product_covered(&(*c).env,e.arms) {
         if owner.kind == TypeKind::TyNamed && (name_eq_lit(owner.name,"Option") || name_eq_lit(owner.name,"Result")) {
             // Linear sums already require exhaustive variants (E280).
             may_miss = !checker_is_linear_type_inplace(c,owner) && checker_standard_sum_missing(e.arms,owner) > 0
-        } else if is_bool_type(owner) {
-            may_miss = checker_scalar_match_may_miss(e.arms,owner)
         } else {
             may_miss = true
         }
@@ -16466,25 +16464,25 @@ fn checker_check_match_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
 
 // KL-20: a pattern that matches every value of its type: `_`, a binding that is
 // not a module-level constant, or a tuple of such.
-fn checker_pattern_is_irrefutable_inplace(c: *mut Checker, pat: Pattern) -> bool with Mut, Panic, Div, Alloc, IO {
+fn checker_pattern_irrefutable(env: &TypeEnv, pat: Pattern) -> bool with Mut, Panic, Div, Alloc, IO {
     if pat.kind == PatternKind::PatWildcard {
         return true
     }
     if pat.kind == PatternKind::PatBinding {
-        return !checker_pattern_names_global_const_inplace(c, pat.name)
+        return !checker_pattern_global(env, pat.name)
     }
     if pat.kind == PatternKind::PatTuple {
-        return checker_pattern_list_all_irrefutable_inplace(c, pat.sub_patterns)
+        return checker_patterns_irrefutable(env, pat.sub_patterns)
     }
     false
 }
 
-fn checker_pattern_list_all_irrefutable_inplace(c: *mut Checker, opt: Option<Box<PatternList> >) -> bool with Mut, Panic, Div, Alloc, IO {
+fn checker_patterns_irrefutable(env: &TypeEnv, opt: Option<Box<PatternList> >) -> bool with Mut, Panic, Div, Alloc, IO {
     var cur = opt
     while true {
         match cur {
             Some(list) => {
-                if !checker_pattern_is_irrefutable_inplace(c, (*list).head) {
+                if !checker_pattern_irrefutable(env, (*list).head) {
                     return false
                 }
                 cur = (*list).tail
@@ -16493,6 +16491,14 @@ fn checker_pattern_list_all_irrefutable_inplace(c: *mut Checker, opt: Option<Box
         }
     }
     true
+}
+
+fn checker_pattern_is_irrefutable_inplace(c: *mut Checker, pat: Pattern) -> bool with Mut, Panic, Div, Alloc, IO {
+    checker_pattern_irrefutable(&(*c).env,pat)
+}
+
+fn checker_pattern_list_all_irrefutable_inplace(c: *mut Checker, opt: Option<Box<PatternList> >) -> bool with Mut, Panic, Div, Alloc, IO {
+    checker_patterns_irrefutable(&(*c).env,opt)
 }
 
 fn checker_pat_field_list_all_irrefutable_inplace(c: *mut Checker, opt: Option<Box<PatFieldList> >) -> bool with Mut, Panic, Div, Alloc, IO {
@@ -32152,17 +32158,21 @@ fn checker_check_cast_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with M
 // (a value pattern) rather than a fresh binding? Only when no local of that
 // name is in scope: a local (scope_depth >= 1) shadows the constant, as in an
 // expression. Must agree with lower_match_arm_ref and lean_single.
-fn checker_pattern_names_global_const_inplace(c: *mut Checker, name: Name) -> bool with Mut, Panic, Div {
+fn checker_pattern_global(env: &TypeEnv, name: Name) -> bool with Mut, Panic, Div {
     if !ast_is_global_const_name(name) { return false }
-    var i = (*c).env.count - 1
+    var i = (*env).count - 1
     while i >= 0 {
-        let b = type_env_get_binding(&(*c).env, i)
+        let b = type_env_get_binding(env, i)
         if name_eq(b.name, name) {
             return b.scope_depth == 0
         }
         i = i - 1
     }
     false
+}
+
+fn checker_pattern_names_global_const_inplace(c: *mut Checker, name: Name) -> bool with Mut, Panic, Div {
+    checker_pattern_global(&(*c).env,name)
 }
 
 fn checker_check_match_arm_inplace(c: *mut Checker, arm: MatchArm, scrut_ty: TypeEntry) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
@@ -32615,6 +32625,16 @@ fn checker_record_let_issue(st: *mut StructTable, module_id: i64, current: AstPa
     (0,empty_name())
 }
 
+// A nested variant requires a tag check. Never read one as a record,
+// even if a record shares its constructor's terminal name.
+fn checker_note_pattern_field(node: *mut PatFieldList, ty: TypeEntry, enums: *mut EnumTable) -> bool with Mut, Panic, Div, Alloc {
+    (*node).head.checked_float = is_float_type(ty)
+    (*node).head.checked_ref = checker_borrowed_container(ty)
+    if (*node).head.pattern.kind != PatternKind::PatStruct { return true }
+    let inner = call_ref_inner_or_self(ty)
+    inner.kind == TypeKind::TyNamed && enum_table_find(enums,inner.name) < 0
+}
+
 fn checker_bind_struct_pat_fields_inplace(c: *mut Checker, opt: Option<Box<PatFieldList> >, scrut_ty: TypeEntry) with Mut, Panic, Div, Alloc, IO {
     var cur = opt
     while true {
@@ -32633,7 +32653,8 @@ fn checker_bind_struct_pat_fields_inplace(c: *mut Checker, opt: Option<Box<PatFi
                             checker_report_no_field_inplace(c, sub.span, key, owner)
                         } else if (*c).enforce_visibility && !checker_field_visible_inplace(c, struct_idx, key) {
                             checker_report_error_at_inplace(c, sub.span, 259, 0, 0, 0)
-                        } else if (sub.kind == PatternKind::PatIntLit && !is_integer_type(field_ty)) ||
+                        } else if !checker_note_pattern_field(list as *mut PatFieldList,field_ty,(*c).enums) ||
+                            (sub.kind == PatternKind::PatIntLit && !is_integer_type(field_ty)) ||
                             ((sub.kind == PatternKind::PatBoolTrue || sub.kind == PatternKind::PatBoolFalse) && !is_bool_type(field_ty)) ||
                             (checker_split_count(key,-1,empty_name(),None,(*list).tail,empty_name()) > 0 && !checker_is_linear_type_inplace(c,field_ty)) {
                             checker_report_error_at_inplace(c, sub.span, 478, 0, 0, 0)
@@ -52280,7 +52301,16 @@ impl Checker {
                 let before = borrow_loop_entry(&self.borrows)
                 let rewind = checker_record_exit(self.fn_sigs, &self.borrows, before)
                 var paths = before
-                if checker_scalar_match_may_miss(opt, scrut_ty) { paths = rewind }
+                let owner = call_ref_inner_or_self(scrut_ty)
+                var miss = !checker_product_covered(&self.env,opt)
+                if owner.kind == TypeKind::TyNamed {
+                    if name_eq_lit(owner.name,"Option") || name_eq_lit(owner.name,"Result") {
+                        miss = miss && !self.is_linear_type(owner) && checker_standard_sum_missing(opt,owner) > 0
+                    } else if enum_table_find(self.enums,owner.name) >= 0 {
+                        miss = false
+                    }
+                }
+                if miss { paths = rewind }
                 let pair = self.check_match_arm(first_arm, scrut_ty)
                 var c = pair.0
                 let first_ty = pair.1
@@ -52290,7 +52320,13 @@ impl Checker {
                 let first_lit_mag = checker_arm_body_float_literal_magnitude(first_arm.body)
                 let first_is_lit = first_lit_mag >= 0.0
                 let first_fits_f32 = !first_is_lit || first_lit_mag <= 3.4028235e38
-                c.check_remaining_arms((*list).tail, scrut_ty, first_ty, first_is_lit, first_fits_f32, rewind, paths)
+                let joined = c.check_remaining_arms((*list).tail, scrut_ty, first_ty, first_is_lit, first_fits_f32, rewind, paths)
+                var done = joined.0
+                if miss && (checker_owned_mode(done.structs,done.enums,done.fn_sigs,scrut_ty,-1) == 2 ||
+                    checker_owned_mode(done.structs,done.enums,done.fn_sigs,joined.1,-1) == 2) {
+                    done = done.report_error_at(first_arm.span,477,0,0,0)
+                }
+                (done,joined.1)
             }
             None => (self, ty_unit())
         }
@@ -52323,6 +52359,9 @@ impl Checker {
                 let guard_entry = borrow_loop_entry(&c.borrows)
                 let guard_pair = c.check_expr(*g)
                 c = guard_pair.0
+                if !is_error_or_unknown(guard_pair.1) && !is_bool_type(guard_pair.1) {
+                    c = c.report_mismatch(arm.span,6,ty_bool(),guard_pair.1)
+                }
                 let saved_entry = c.loop_entry
                 c.loop_entry = guard_entry
                 c = c.require_loop_edge(arm.span, false)
@@ -52392,6 +52431,11 @@ impl Checker {
     }
 
     fn bind_pattern(self, pat: Pattern, scrut_ty: TypeEntry) -> Checker with Mut, Panic, Div, Alloc, IO {
+        let subject = call_ref_inner_or_self(scrut_ty)
+        if pat.kind != PatternKind::PatBinding && pat.kind != PatternKind::PatWildcard &&
+            (subject.kind == TypeKind::TyEvidenceAttempt || subject.kind == TypeKind::TyEvidenceFailure) {
+            return self.report_error_at(pat.span,478,0,0,0)
+        }
         match pat.kind {
             PatternKind::PatWildcard => {
                 var c = self
@@ -52440,6 +52484,9 @@ impl Checker {
                 let idx = enum_table_find(self.enums, owner.name)
                 if owner.kind == TypeKind::TyNamed && idx >= 0 {
                     return self.bind_variant_fields(pat, idx, scrut_ty)
+                }
+                if !is_error_or_unknown(owner) && !checker_record_constructor(self.structs,self.current_module_id,owner,pat.path) {
+                    return self.report_error_at(pat.span,478,0,0,0)
                 }
                 // Struct destructuring — bind field patterns with their field types
                 let code = checker_product_transfer(self.structs, self.enums, self.fn_sigs, scrut_ty, empty_name(), None, pat.pat_fields, empty_name())
@@ -52515,7 +52562,18 @@ impl Checker {
                     let struct_idx = struct_table_find(c.structs, owner.name)
                     if struct_idx >= 0 {
                         let si = struct_table_get(c.structs, struct_idx)
-                        field_ty = field_info_list_find(si.fields, (*list).head.name)
+                        let key = (*list).head.name
+                        let sub = (*list).head.pattern
+                        field_ty = field_info_list_find(si.fields,key)
+                        if !field_info_list_has(si.fields,key) {
+                            c = c.report_no_field(sub.span,key,owner)
+                        } else if c.enforce_visibility && !checker_field_visible_from(c.structs,struct_idx,key,c.current_module_id,c.current_module,c.crate_root) {
+                            c = c.report_error_at(sub.span,259,0,0,0)
+                        } else if !checker_note_pattern_field(list as *mut PatFieldList,field_ty,c.enums) ||
+                            (sub.kind == PatternKind::PatIntLit && !is_integer_type(field_ty)) ||
+                            ((sub.kind == PatternKind::PatBoolTrue || sub.kind == PatternKind::PatBoolFalse) && !is_bool_type(field_ty)) {
+                            c = c.report_error_at(sub.span,478,0,0,0)
+                        }
                     } else {
                         // Second try: look up as enum — find which variant has this field
                         let enum_idx = enum_table_find(c.enums, owner.name)
