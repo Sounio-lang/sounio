@@ -15,6 +15,7 @@ run() {
 run --native-compile self-hosted/test_selected_identity.sio -o "$work/ledger"
 "$work/ledger" > "$work/neg"
 grep -Fx P2_LEDGER_NEGATIVES_PASS "$work/neg"
+if grep -Eq "P2_CALL|P2_VERIFIED" "$work/neg"; then exit 1; fi
 export SOUNIO_SELECTED_TRACE=1
 for kind in direct nested; do
     printf 'P2_SELECTED_%s_OUTPUT_PASS\n' "${kind^^}" >"$work/expect"
@@ -66,4 +67,15 @@ done
 run --native-compile "$fixtures/direct/indirect.sio" -o "$work/indirect"
 grep -Fx 'P2_INCOMPLETE reason=8' "$work/log"
 if grep -q P2_VERIFIED "$work/log"; then exit 1; fi
+# The knowledge bridge can leave empty stubs. Even when native emission
+# refuses those stubs, the preceding IR witness must reject reassignment.
+timeout 120 "$raw" --native-compile "$fixtures/direct/bridge.sio" -o "$work/bridge" >"$work/log" 2>&1 || {
+    grep -Fxq 'NATIVE_REFUSAL_SUMMARY empty_stub_ud2=2' "$work/log"
+}
+grep -Fx 'P2_INCOMPLETE reason=8' "$work/log"
+if grep -q P2_VERIFIED "$work/log"; then exit 1; fi
+run --native-compile "$fixtures/single/main.sio" -O -o "$work/single"
+grep -Fx 'P2_VERIFIED count=2' "$work/log"
+if grep -q P2_INCOMPLETE "$work/log"; then exit 1; fi
+timeout 10 "$work/single"
 echo MADAROS_SELECTED_IDENTITY_OK
