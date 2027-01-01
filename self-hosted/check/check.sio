@@ -16225,15 +16225,16 @@ fn checker_match_projection(ex: Expr) -> bool with Mut, Panic, Div, Alloc {
 
 // A failed test leaves the whole scrutinee available. A guarded arm
 // cannot discharge the obligation on the fall-through edge.
-fn checker_product_fallback(p: &Pattern) -> bool with Mut, Panic, Div, Alloc, IO {
+fn checker_product_fallback(p: &Pattern, field: bool) -> bool with Mut, Panic, Div, Alloc, IO {
     if (*p).kind == PatternKind::PatWildcard { return true }
-    if (*p).kind == PatternKind::PatBinding { return !ast_is_global_const_name((*p).name) }
+    // Only a bare arm can test a global constant. Field names bind locals.
+    if (*p).kind == PatternKind::PatBinding { return field || !ast_is_global_const_name((*p).name) }
     if (*p).kind != PatternKind::PatStruct { return false }
     var rest = (*p).pat_fields
     while true {
         match rest {
             Some(f) => {
-                if !checker_product_fallback(&(*f).head.pattern) { return false }
+                if !checker_product_fallback(&(*f).head.pattern, true) { return false }
                 rest = (*f).tail
             }
             None => break
@@ -16255,13 +16256,13 @@ fn checker_opposite_tests(p: &Pattern, q: &Pattern) -> bool with Mut, Panic, Div
     while true {
         match left {
             Some(a) => {
-                if !checker_product_fallback(&(*a).head.pattern) {
+                if !checker_product_fallback(&(*a).head.pattern, true) {
                     if key.len != 0 { return false }
                     key = (*a).head.name
                     while true {
                         match right {
                             Some(b) => {
-                                if !checker_product_fallback(&(*b).head.pattern) {
+                                if !checker_product_fallback(&(*b).head.pattern, true) {
                                     if found || !name_eq((*b).head.name,key) { return false }
                                     if !checker_opposite_tests(&(*a).head.pattern,&(*b).head.pattern) { return false }
                                     found = true
@@ -16286,7 +16287,7 @@ fn checker_product_covered(arms: Option<Box<MatchArmList> >) -> bool with Mut, P
         match left {
             Some(a) => {
                 if expr_opt_get((*a).head.guard) == 0 as *mut Expr {
-                    if checker_product_fallback(&(*a).head.pattern) { return true }
+                    if checker_product_fallback(&(*a).head.pattern, false) { return true }
                     var right = (*a).tail
                     while true {
                         match right {
@@ -16325,14 +16326,10 @@ fn checker_check_match_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
     let owner = call_ref_inner_or_self(scrut_ty)
     let record = owner.kind == TypeKind::TyNamed && struct_table_find((*c).structs, owner.name) >= 0
     let opaque_evidence = owner.kind == TypeKind::TyEvidenceAttempt || owner.kind == TypeKind::TyEvidenceFailure
-    if (record || opaque_evidence) && !checker_product_covered(e.arms) {
-        // The implicit miss edge preserves every live outer obligation.
-        paths = rewind
-        if checker_is_strict_linear_type_inplace(c,scrut_ty) {
-            checker_report_error_at_inplace(c,e.span,477,0,0,0)
-        }
-    }
-    if checker_scalar_match_may_miss(e.arms, scrut_ty) { paths = rewind }
+    // The implicit miss edge preserves every live outer obligation.
+    let may_miss = ((record || opaque_evidence) && !checker_product_covered(e.arms))
+        || checker_scalar_match_may_miss(e.arms, scrut_ty)
+    if may_miss { paths = rewind }
     var cursor = e.arms
     var result_ty = ty_unit()
     var seen_first = false
@@ -16432,6 +16429,11 @@ fn checker_check_match_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
             }
             None => break
         }
+    }
+    // An unmatched path cannot supply a linear result, even for a
+    // copyable input. Check after the arm join, including leading never arms.
+    if may_miss && (checker_is_strict_linear_type_inplace(c,scrut_ty) || checker_is_strict_linear_type_inplace(c,result_ty)) {
+        checker_report_error_at_inplace(c,e.span,477,0,0,0)
     }
     if result_ty.kind == TypeKind::TyKnowledge {
         checker_ns_trace_emit("match_join", result_ty.noise_set_id)
@@ -32488,7 +32490,7 @@ fn checker_bind_pattern_inplace(c: *mut Checker, pat: Pattern, scrut_ty: TypeEnt
             checker_bind_user_variant_struct_pattern_inplace(c, pat, scrut_enum_idx_s, scrut_ty)
         } else {
             let struct_owner = call_ref_inner_or_self(scrut_ty)
-            if struct_owner.kind == TypeKind::TyNamed && struct_table_find((*c).structs, struct_owner.name) >= 0 && !name_eq(struct_owner.name, checker_unit_path_first_name(pat.path)) {
+            if struct_owner.kind == TypeKind::TyNamed && struct_table_find((*c).structs, struct_owner.name) >= 0 && (pat.path.seg_count != 1 || !name_eq(struct_owner.name, checker_unit_path_first_name(pat.path))) {
                 checker_report_error_at_inplace(c,pat.span,478,0,0,0)
             }
             let code = checker_product_transfer((*c).structs, (*c).enums, (*c).fn_sigs, scrut_ty, empty_name(), None, pat.pat_fields, empty_name())

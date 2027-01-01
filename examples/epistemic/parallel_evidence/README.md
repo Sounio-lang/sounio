@@ -174,6 +174,10 @@ same field path. For more elaborate partitions include a fallback
 tests. Use `let Packet { sample:Sample { attempt:t, .. }, .. } = p`
 for an unconditional transfer. A refutable record let is rejected
 (E478). Use match when the field value affects the decision.
+The coverage check also applies when matching a copyable record or
+scalar to produce a strict linear result. A missing arm cannot supply
+an acquisition. Field names bind locals even if they shadow a global
+constant. Use a single record name at each level of a record let.
 
 Run `bash scripts/ci/linear_pattern_gate.sh --native` and
 `bash scripts/ci/linear_pattern_gate.sh --arm64` with the pinned Lean

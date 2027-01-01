@@ -16,7 +16,7 @@ version=$(sed 's/.*:v//' formal/lean-toolchain)
 lean4 -o "$tmp/LinearEvidencePattern.olean" formal/LinearEvidencePattern.lean | tee "$tmp/audit"
 require_nonempty_file "$tmp/audit" "empty Lean report for LinearEvidencePattern"
 reports=$(count_matches "^'LinearEvidencePattern\." "$tmp/audit")
-[[ $reports -eq 17 ]] || gate_fail "expected 17 LinearEvidencePattern axiom reports, got $reports"
+[[ $reports -eq 18 ]] || gate_fail "expected 18 LinearEvidencePattern axiom reports, got $reports"
 if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/audit";then exit 1;fi
 printf 'import LinearEvidencePattern\n#eval LinearEvidencePattern.rows\n' >"$tmp/rows.lean"
 lean4 "$tmp/rows.lean" >"$tmp/reference"
@@ -76,6 +76,49 @@ echo 'Opaque acquisitions and failures transferred only through whole-value bind
 sed '/^fn route/,/^}/c\fn route(p:Packet, allow:bool) -> i64 with Epistemic {\n    let Packet { sample:Sample { attempt:t, seq:i }, ready:r } = p\n    resolve_evidence(t,good,bad) + i\n}' "$src" >"$tmp/let"
 cp "$tmp/let" "$file"
 check '10 10 10 2'
+sed 's/sample:Sample {/sample:Sample::Missing {/' "$tmp/let" >"$file"
+reject E478
+sed 's/let Packet {/let Packet::Missing {/' "$tmp/let" >"$file"
+reject E478
+sed 's/sample:Sample {/sample:Sample::Missing {/' "$src" >"$file"
+reject E478
+# Field binders are local even when a constant has the same name.
+sed '1i const LAST: i64 = 11
+s/attempt:c, \.\./attempt:c, seq:LAST/' "$src" >"$file"
+check '108 308 208 302'
+# A copyable selector cannot fabricate a linear result on a miss.
+sed '/^fn route/,$d' "$src" >"$tmp/miss"
+cat >>"$tmp/miss" <<'SIO'
+struct Tag { ok:bool }
+fn main() -> i64 with Epistemic {
+    let t = Tag { ok:false }
+    let a = match t { Tag { ok:true } => try_evidence(42,rate,16,2) }
+    resolve_evidence(a,good,bad)
+}
+SIO
+cp "$tmp/miss" "$file"
+reject E477
+sed 's/match t { Tag { ok:true }/match t.ok { true/' "$tmp/miss" >"$file"
+reject E477
+# Inline and named references must test the same fields on both paths.
+cat >"$tmp/inline" <<'SIO'
+struct Packet { n:i64, ready:bool }
+fn test(flag:bool) -> i64 {
+    let packet = Packet { n:42, ready:flag }
+    match &packet { Packet { ready:true, n:i } => i, _ => 7 }
+}
+fn main() -> i64 with IO {
+    print_int(test(true)) print(" ") print_int(test(false)) print("\n")
+    0
+}
+SIO
+cp "$tmp/inline" "$file"
+check '42 7'
+sed 's/match \&packet/let b = \&packet\n    match b/' "$tmp/inline" >"$file"
+check '42 7'
+sed 's/let packet/var packet/;s/match \&packet/match \&!packet/' "$tmp/inline" >"$file"
+check '42 7'
+echo 'Linear results, field shadowing, constructor paths and record borrows passed'
 sed 's/seq:i }/seq:2 }/' "$tmp/let" >"$file"
 reject E478
 sed 's/sample:Sample {/sample:Packet {/' "$tmp/let" >"$file"

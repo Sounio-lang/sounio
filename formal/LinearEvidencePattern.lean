@@ -157,6 +157,17 @@ theorem miss_cannot_consume {live spent : List Nat} {k : Nat}
   subst spent
   exact no_partial_move mem step
 
+-- A match without an implicit default produces a value exactly when
+-- some arm passes both its field tests and its guard. This condition
+-- depends on the result obligation even if the selector is copyable.
+theorem result_defined_iff {α β : Type} (arms : List (α → Option β)) (x : α) :
+    (arms.findSome? (fun arm => arm x)).isSome = true ↔
+      ∃ arm ∈ arms, (arm x).isSome = true := by
+  induction arms with
+  | nil => simp
+  | cons a rest ih =>
+    cases h : a x <;> simp [List.findSome?, h, ih]
+
 end LinearEvidencePattern
 #print axioms LinearEvidencePattern.complete
 #print axioms LinearEvidencePattern.exactly
@@ -175,3 +186,4 @@ end LinearEvidencePattern
 #print axioms LinearEvidencePattern.opposite_covers
 #print axioms LinearEvidencePattern.different_may_miss
 #print axioms LinearEvidencePattern.miss_cannot_consume
+#print axioms LinearEvidencePattern.result_defined_iff
