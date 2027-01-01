@@ -232,27 +232,56 @@ for ext in obj so; do
   timeout 15 env LD_PRELOAD="$WORK/libd05_a.so" "$WORK/host"
   echo "D05_HOST_PASS format=$ext"
 done
-cat >"$WORK/aggregate.sio" <<'SIO'
-var store: [i64; 3] = [0; 3]
-pub fn first() -> i64 with Mut, Panic { store[0] }
+cat >"$WORK/words.sio" <<'SIO'
+var before: i64 = 11
+var store: [i64; 3] = [3, 7, 13]
+var repeat: [i64; 3] = [5; 3]
+var after: i64 = 19
+var initial: i64 = (4.5 > 2.0) as i64
+pub fn get(i: i64) -> i64 with Mut, Panic { store[i] }
+pub fn put(i: i64, v: i64) -> i64 with Mut, Panic {
+    store[i] = v
+    before + after + store[i] + repeat[2] + initial
+}
 SIO
 cat >"$WORK/escape.sio" <<'SIO'
 pub fn escape(x: i64) -> Box<i64> with Alloc, Mut { Box::new(x) }
 SIO
+cat >"$WORK/copy.c" <<'C'
+#include <stdint.h>
+extern long get(long), put(long, long), escape(long);
+int main(void) {
+    if (get(0) != 3 || get(1) != 7 || get(2) != 13) return 1;
+    if (put(1,42) != 78 || get(1) != 42 || get(2) != 13) return 2;
+    if (escape(-52) != -52 || escape(INT64_MAX) != INT64_MAX) return 3;
+    return 0;
+}
+C
+for ext in obj so; do
+  "$RAW" "--emit-$ext" "$WORK/words.sio" -o "$WORK/words.$ext"
+  "$RAW" "--emit-$ext" "$WORK/escape.sio" --copy-box-i64 -o "$WORK/copy.$ext"
+  "$cc" -O2 -Wl,-z,noexecstack "$WORK/copy.c" "$WORK/words.$ext" "$WORK/copy.$ext" -o "$WORK/copy"
+  timeout 15 "$WORK/copy"
+  echo "HOSTED_WORDS_PASS format=$ext"
+done
+cat >"$WORK/aggregate.sio" <<'SIO'
+var store: [i64; 1025] = [0; 1025]
+pub fn first() -> i64 with Mut, Panic { store[0] }
+SIO
 cat >"$WORK/deferred.sio" <<'SIO'
-var counter: i64 = (4.5 > 2.0) as i64
+var counter: i64 = 3 ** 2
 pub fn initial() -> i64 with Mut { counter }
 SIO
-cat >"$WORK/checked.sio" <<'SIO'
-pub fn checked(x: i32, y: i32) -> i32 { x + y }
+cat >"$WORK/wrong_box.sio" <<'SIO'
+pub fn escape(x: f64) -> Box<f64> with Alloc, Mut { Box::new(x) }
 SIO
-for kind in aggregate escape deferred checked; do
+for kind in aggregate escape deferred wrong_box; do
   target=()
   reason="error: hosted ELF cannot"
   if [[ $kind == deferred ]]; then reason="error: hosted ELF cannot run deferred global initializers"; fi
-  if [[ $kind == checked ]]; then
-    target=(--target aarch64-linux)
-    reason="error: hosted AArch64 cannot represent checked i32 arithmetic"
+  if [[ $kind == wrong_box ]]; then
+    target=(--copy-box-i64)
+    reason="error: unsupported hosted ELF export signature"
   fi
   if [[ $kind == escape ]]; then reason="error: unsupported hosted ELF export signature"; fi
   for ext in obj so; do
@@ -275,4 +304,13 @@ for ext in obj so; do
     grep -Eq "FUNC +GLOBAL .* $name$" "$WORK/symbols"
   done
 done
+for ext in obj so; do
+  "$RAW" "--emit-$ext" tests/fixtures/hosted/checked.sio --target aarch64-linux -o "$WORK/checked.$ext"
+  readelf -Ws "$WORK/checked.$ext" >"$WORK/symbols"
+  for name in checked times diff ninth mixed; do
+    grep -Eq "FUNC +GLOBAL .* $name$" "$WORK/symbols"
+  done
+done
+"$RAW" --emit-obj tests/fixtures/hosted/abi.sio --target aarch64-macos -o "$WORK/darwin.o"
+[[ $(od -An -tx1 -N8 "$WORK/darwin.o" | tr -d ' \n') == cffaedfe0c000001 ]] || fail "wrong Mach-O architecture"
 echo "MADAROS_D05_FFI_ISOLATION_GATE_OK"
