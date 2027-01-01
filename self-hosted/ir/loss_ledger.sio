@@ -1,0 +1,1229 @@
+// self-hosted::ir::loss_ledger -- Pharos Live: the compiler's own loss ledger.
+//
+// Holds the state for ONE compilation: an append-only list of events
+// (pass_id, fn_index, site, count, grade, bits), one record per stage of the
+// route, and a stack of pass brackets.  A bracket digests the IR a pass may
+// touch before and after it runs.  If the digests differ and the pass reported
+// nothing, the ledger records (pass, fn, -1, 0, unaccounted-silence, 0): a
+// rewrite that the ledger cannot account for is never read as loss-free.
+//
+// Grade lattice (must agree with tools/pharos/pharos_ledger.sio, which agrees
+// with formal/SCPharosLossLedger.lean):
+//   0 loss-free(53)  1 rounding-shift(53)  2 reassociation(53)
+//   3 precision-demotion(bits 1..113)  4 provenance-collapse  5 unaccounted-silence
+//
+// Cost when not recording: every ll_* recording function reads one global
+// (LL_ACTIVE) and returns.  No allocation, no digest.
+//
+// Capacity overflow, a stack overflow of brackets, or an unbalanced bracket
+// sets a flag that ll_overflowed() reports; the caller must refuse the
+// compilation.  Nothing is ever truncated silently.
+
+module ir::loss_ledger
+
+use ir::ir::*
+use parser::ast::*
+
+// ============================================================================
+// State
+// ============================================================================
+
+pub var LL_EV_CAP: i64 = 65536
+pub var LL_EV_PASS: [i64; 65536] = [0; 65536]
+pub var LL_EV_FN: [i64; 65536] = [0; 65536]
+pub var LL_EV_SITE: [i64; 65536] = [0; 65536]
+pub var LL_EV_COUNT: [i64; 65536] = [0; 65536]
+pub var LL_EV_RANK: [i64; 65536] = [0; 65536]
+pub var LL_EV_BITS: [i64; 65536] = [0; 65536]
+pub var LL_EV_N: i64 = 0
+
+// Open-addressing index of summary events (site = -1), keyed (pass, fn).
+// 131072 slots for at most 65536 events: never full.
+pub var LL_HT: [i64; 131072] = [-1; 131072]
+
+pub var LL_ST_ID: [i64; 32] = [0; 32]
+pub var LL_ST_BASIS: [i64; 32] = [0; 32]
+pub var LL_ST_RANK: [i64; 32] = [0; 32]
+pub var LL_ST_BITS: [i64; 32] = [0; 32]
+pub var LL_ST_N: i64 = 0
+
+// Bracket stack.  LL_SP counts open brackets; only the first 16 are stored.
+pub var LL_S_PASS: [i64; 16] = [0; 16]
+pub var LL_S_FN: [i64; 16] = [0; 16]
+pub var LL_S_DIG: [i64; 16] = [0; 16]
+pub var LL_S_FREE: [i64; 16] = [0; 16]
+pub var LL_S_LOSSY: [i64; 16] = [0; 16]
+pub var LL_SP: i64 = 0
+
+pub var LL_ACTIVE: i64 = 0
+pub var LL_EMIT_PATH: string = ""
+pub var LL_BUD_RANK: i64 = -1
+pub var LL_BUD_BITS: i64 = 0
+pub var LL_SILENCED: i64 = 0
+pub var LL_OVERFLOW: i64 = 0
+pub var LL_MISUSE: i64 = 0
+
+// Render buffer and merge-sort scratch.
+pub var LL_OUT: [i8; 16777216] = [0; 16777216]
+pub var LL_OUT_N: i64 = 0
+pub var LL_OUT_BAD: i64 = 0
+pub var LL_SORT_A: [i64; 65536] = [0; 65536]
+pub var LL_SORT_B: [i64; 65536] = [0; 65536]
+pub var LL_SAVED_F64: f64 = 0.0
+
+// ============================================================================
+// Identifier tables (one function each; mirrored by the verifier)
+// ============================================================================
+
+pub fn ll_pass_name(id: i64) -> string {
+    if id == 1 { return "integral_center" }
+    if id == 2 { return "dedup_imm" }
+    if id == 3 { return "const_fold" }
+    if id == 4 { return "copy_prop" }
+    if id == 5 { return "dse" }
+    if id == 6 { return "redundant_jump" }
+    if id == 7 { return "jump_to_return" }
+    if id == 8 { return "dead_after_jump" }
+    if id == 9 { return "dead_label" }
+    if id == 10 { return "cse" }
+    if id == 11 { return "dce" }
+    if id == 12 { return "sccp" }
+    if id == 13 { return "compact_nops" }
+    if id == 20 { return "inline" }
+    if id == 21 { return "loop_opt" }
+    if id == 22 { return "tailcall" }
+    if id == 30 { return "cleanup_by_value" }
+    "unknown"
+}
+
+pub fn ll_stage_name(id: i64) -> string {
+    if id == 110 { return "lowering" }
+    if id == 120 { return "optimizer" }
+    if id == 130 { return "codegen" }
+    "unknown"
+}
+
+pub fn ll_basis_name(b: i64) -> string {
+    if b == 0 { return "none" }
+    if b == 1 { return "census" }
+    if b == 2 { return "event" }
+    "unknown"
+}
+
+pub fn ll_grade_name(rank: i64) -> string {
+    if rank == 0 { return "loss-free" }
+    if rank == 1 { return "rounding-shift" }
+    if rank == 2 { return "reassociation" }
+    if rank == 3 { return "precision-demotion" }
+    if rank == 4 { return "provenance-collapse" }
+    if rank == 5 { return "unaccounted-silence" }
+    "unknown"
+}
+
+// ============================================================================
+// Grade lattice
+// ============================================================================
+
+fn ll_parse_decimal(s: string, start: i64, end_pos: i64) -> i64 with Mut, Panic, Div {
+    if start >= end_pos { return -1 }
+    var i = start
+    var acc: i64 = 0
+    while i < end_pos {
+        let d = str_char_at(s, i) - 48
+        if d < 0 || d > 9 || acc > 214748364 { return -1 }
+        acc = acc * 10 + d
+        i = i + 1
+    }
+    acc
+}
+
+// (rank, bits), or (-1, 0) when invalid.  Accepts exactly what the checker's
+// parse_grade(s, 0) accepts, including "precision-demotion:<bits>".
+pub fn ll_parse_grade(s: string) -> (i64, i64) with Mut, Panic, Div {
+    if str_eq(s, "loss-free") { return (0, 53) }
+    if str_eq(s, "rounding-shift") { return (1, 53) }
+    if str_eq(s, "reassociation") { return (2, 53) }
+    let n = str_len(s)
+    if n > 19 && str_eq(str_slice(s, 0, 19), "precision-demotion:") {
+        let v = ll_parse_decimal(s, 19, n)
+        if v <= 0 || v > 113 { return (-1, 0) }
+        return (3, v)
+    }
+    if str_eq(s, "provenance-collapse") { return (4, 0) }
+    if str_eq(s, "unaccounted-silence") { return (5, 0) }
+    (-1, 0)
+}
+
+pub fn ll_le(ra: i64, ba: i64, rb: i64, bb: i64) -> bool {
+    if ra == 3 && rb == 3 { return bb <= ba }
+    ra <= rb
+}
+
+pub fn ll_compose(ra: i64, ba: i64, rb: i64, bb: i64) -> (i64, i64) {
+    if ra == 5 || rb == 5 { return (5, 0) }
+    if ra == 4 || rb == 4 { return (4, 0) }
+    if ra == 3 && rb == 3 {
+        let m = if ba < bb { ba } else { bb }
+        return (3, m)
+    }
+    if ra == 3 { return (3, ba) }
+    if rb == 3 { return (3, bb) }
+    if ra == 2 || rb == 2 { return (2, 53) }
+    if ra == 1 || rb == 1 { return (1, 53) }
+    (0, 53)
+}
+
+// ============================================================================
+// Digest: 64-bit FNV-style hash over one word at a time
+// ============================================================================
+//
+// h' = (h ^ v) * FNV_PRIME, then a xorshift so that high-word differences reach
+// the low bits.  Word-at-a-time rather than byte-at-a-time: eight times fewer
+// multiplies, and the multiply by an odd constant is a bijection, so two inputs
+// that differ in exactly one word always give different digests.
+
+fn ll_mix(h: i64, v: i64) -> i64 {
+    var x = wrapping_mul(h ^ v, 1099511628211)
+    x = x ^ ((x >> 29) & 34359738367)
+    x
+}
+
+fn ll_digest_offset() -> i64 { -3750763034362895579 }
+
+// Digest of one instruction slot: every per-instruction array a pass could
+// write, plus the call-argument registers that live in the flat pool.
+fn ll_mix_slot(h0: i64, at: i64) -> i64 with Mut, Panic, Div {
+    let a = at as usize
+    var h = h0
+    h = ll_mix(h, IR_A_OP[a])
+    h = ll_mix(h, IR_A_DST[a])
+    h = ll_mix(h, IR_A_SRC1[a])
+    h = ll_mix(h, IR_A_SRC2[a])
+    h = ll_mix(h, IR_A_IMM_I64[a])
+    h = ll_mix(h, f64_to_bits(IR_A_IMM_F64[a]))
+    h = ll_mix(h, IR_A_IMM_FLAGS[a])
+    h = ll_mix(h, IR_A_BIN_OP[a])
+    h = ll_mix(h, IR_A_UN_OP[a])
+    h = ll_mix(h, IR_A_LABEL_ID[a])
+    h = ll_mix(h, IR_A_FN_ID[a])
+    h = ll_mix(h, IR_A_FIELD_IDX[a])
+    h = ll_mix(h, IR_A_ARG_COUNT[a])
+    h = ll_mix(h, IR_A_ARG_BASE[a])
+    h = ll_mix(h, IR_A_NAME_ID[a])
+    h = ll_mix(h, IR_A_SRC_SITE[a])
+    var k: i64 = 0
+    let ac = IR_A_ARG_COUNT[a]
+    while k < ac {
+        h = ll_mix(h, ir_arena_arg_at(at, k))
+        k = k + 1
+    }
+    h
+}
+
+pub fn ll_fn_digest(module: &IrModule, fi: i64) -> i64 with Mut, Panic, Div {
+    let f = ir_fn_get(&(*module), fi)
+    var h = ll_digest_offset()
+    h = ll_mix(h, f.instr_count)
+    var i: i64 = 0
+    while i < f.instr_count {
+        let at = ir_region_slot_r(f.region, i)
+        h = ll_mix_slot(h, at)
+        i = i + 1
+    }
+    h
+}
+
+pub fn ll_module_digest(module: &IrModule) -> i64 with Mut, Panic, Div {
+    var h = ll_digest_offset()
+    h = ll_mix(h, (*module).fn_count)
+    var fi: i64 = 0
+    while fi < (*module).fn_count {
+        h = ll_mix(h, ll_fn_digest(&(*module), fi))
+        fi = fi + 1
+    }
+    h
+}
+
+// ============================================================================
+// Configuration and state
+// ============================================================================
+
+pub fn ll_reset() with Mut, Panic, Div {
+    LL_EV_N = 0
+    var i: i64 = 0
+    while i < 131072 {
+        LL_HT[i as usize] = -1
+        i = i + 1
+    }
+    LL_ST_N = 0
+    LL_SP = 0
+    LL_SILENCED = 0
+    LL_OVERFLOW = 0
+    LL_MISUSE = 0
+}
+
+// budget_rank = -1 means no budget.  Recording is active when an emit path or a
+// budget is given.
+pub fn ll_configure(emit_path: string, budget_rank: i64, budget_bits: i64) with Mut, Panic, Div {
+    LL_EMIT_PATH = emit_path
+    LL_BUD_RANK = budget_rank
+    LL_BUD_BITS = budget_bits
+    if str_len(emit_path) > 0 || budget_rank >= 0 { LL_ACTIVE = 1 } else { LL_ACTIVE = 0 }
+    ll_reset()
+}
+
+pub fn ll_active() -> bool { LL_ACTIVE != 0 }
+
+pub fn ll_emit_path() -> string { LL_EMIT_PATH }
+
+// Test-only: notes reported by this pass are dropped.  0 means none.
+pub fn ll_set_silenced_pass(pass_id: i64) with Mut { LL_SILENCED = pass_id }
+
+pub fn ll_event_count() -> i64 { LL_EV_N }
+
+pub fn ll_overflowed() -> bool { LL_OVERFLOW != 0 || LL_MISUSE != 0 }
+
+// ============================================================================
+// Events
+// ============================================================================
+
+fn ll_append_event(pass_id: i64, fi: i64, site: i64, count: i64, rank: i64, bits: i64) -> i64 with Mut, Panic, Div {
+    if LL_EV_N >= LL_EV_CAP {
+        LL_OVERFLOW = 1
+        return -1
+    }
+    let e = LL_EV_N
+    LL_EV_PASS[e as usize] = pass_id
+    LL_EV_FN[e as usize] = fi
+    LL_EV_SITE[e as usize] = site
+    LL_EV_COUNT[e as usize] = count
+    LL_EV_RANK[e as usize] = rank
+    LL_EV_BITS[e as usize] = bits
+    LL_EV_N = e + 1
+    e
+}
+
+fn ll_ht_start(pass_id: i64, fi: i64) -> i64 {
+    ((pass_id * 1000003) ^ (fi * 998244353)) & 131071
+}
+
+// One event per (pass, fn) with site = -1: counts add, grades compose.
+fn ll_add_summary(pass_id: i64, fi: i64, count: i64, rank: i64, bits: i64) with Mut, Panic, Div {
+    var p = ll_ht_start(pass_id, fi)
+    var found: i64 = -1
+    var scanning: bool = true
+    while scanning {
+        let e = LL_HT[p as usize]
+        if e < 0 {
+            scanning = false
+        } else {
+            if LL_EV_PASS[e as usize] == pass_id && LL_EV_FN[e as usize] == fi {
+                found = e
+                scanning = false
+            } else {
+                p = (p + 1) & 131071
+            }
+        }
+    }
+    if found >= 0 {
+        let c = ll_compose(LL_EV_RANK[found as usize], LL_EV_BITS[found as usize], rank, bits)
+        LL_EV_COUNT[found as usize] = LL_EV_COUNT[found as usize] + count
+        LL_EV_RANK[found as usize] = c.0
+        LL_EV_BITS[found as usize] = c.1
+        return
+    }
+    let e2 = ll_append_event(pass_id, fi, -1, count, rank, bits)
+    if e2 >= 0 { LL_HT[p as usize] = e2 }
+}
+
+// ============================================================================
+// Brackets and notes
+// ============================================================================
+
+fn ll_frame_push(pass_id: i64, fi: i64, dig: i64) with Mut, Panic, Div {
+    let sp = LL_SP
+    if sp < 16 {
+        LL_S_PASS[sp as usize] = pass_id
+        LL_S_FN[sp as usize] = fi
+        LL_S_DIG[sp as usize] = dig
+        LL_S_FREE[sp as usize] = 0
+        LL_S_LOSSY[sp as usize] = 0
+    } else {
+        LL_OVERFLOW = 1
+    }
+    LL_SP = sp + 1
+}
+
+// Closes the innermost bracket.  `now` is the digest after the pass.
+fn ll_frame_pop(pass_id: i64, fi: i64, now: i64) with Mut, Panic, Div {
+    if LL_SP <= 0 {
+        LL_MISUSE = 1
+        return
+    }
+    let sp = LL_SP - 1
+    LL_SP = sp
+    if sp >= 16 { return }
+    if LL_S_PASS[sp as usize] != pass_id || LL_S_FN[sp as usize] != fi {
+        LL_MISUSE = 1
+        return
+    }
+    let free = LL_S_FREE[sp as usize]
+    let lossy = LL_S_LOSSY[sp as usize]
+    let changed = now != LL_S_DIG[sp as usize]
+    if free > 0 { ll_add_summary(pass_id, fi, free, 0, 53) }
+    if changed && free == 0 && lossy == 0 {
+        ll_add_summary(pass_id, fi, 0, 5, 0)
+    }
+}
+
+pub fn ll_pass_begin(pass_id: i64, module: &IrModule, fi: i64) with Mut, Panic, Div {
+    if LL_ACTIVE == 0 { return }
+    ll_frame_push(pass_id, fi, ll_fn_digest(&(*module), fi))
+}
+
+pub fn ll_pass_end(pass_id: i64, module: &IrModule, fi: i64) with Mut, Panic, Div {
+    if LL_ACTIVE == 0 { return }
+    ll_frame_pop(pass_id, fi, ll_fn_digest(&(*module), fi))
+}
+
+// Whole-module pass: function index -1.
+pub fn ll_module_pass_begin(pass_id: i64, module: &IrModule) with Mut, Panic, Div {
+    if LL_ACTIVE == 0 { return }
+    ll_frame_push(pass_id, -1, ll_module_digest(&(*module)))
+}
+
+pub fn ll_module_pass_end(pass_id: i64, module: &IrModule) with Mut, Panic, Div {
+    if LL_ACTIVE == 0 { return }
+    ll_frame_pop(pass_id, -1, ll_module_digest(&(*module)))
+}
+
+// Index of the innermost stored frame, or -1 outside a bracket.
+fn ll_top() -> i64 {
+    if LL_SP <= 0 || LL_SP > 16 { return -1 }
+    LL_SP - 1
+}
+
+fn ll_note_dropped(top: i64) -> bool {
+    if LL_SILENCED == 0 { return false }
+    if top < 0 { return false }
+    LL_S_PASS[top as usize] == LL_SILENCED
+}
+
+pub fn ll_note_lossfree() with Mut, Panic, Div {
+    if LL_ACTIVE == 0 { return }
+    let t = ll_top()
+    if t < 0 { return }
+    if ll_note_dropped(t) { return }
+    LL_S_FREE[t as usize] = LL_S_FREE[t as usize] + 1
+}
+
+pub fn ll_note_lossy(site: i64, rank: i64, bits: i64) with Mut, Panic, Div {
+    if LL_ACTIVE == 0 { return }
+    let t = ll_top()
+    if ll_note_dropped(t) { return }
+    var pass_id: i64 = 0
+    var fi: i64 = -1
+    if t >= 0 {
+        pass_id = LL_S_PASS[t as usize]
+        fi = LL_S_FN[t as usize]
+        LL_S_LOSSY[t as usize] = LL_S_LOSSY[t as usize] + 1
+    }
+    let _e = ll_append_event(pass_id, fi, site, 1, rank, bits)
+}
+
+// ============================================================================
+// Stages
+// ============================================================================
+
+// One record per stage id; a repeated id composes grades and keeps the weaker
+// basis.  basis 0 (none) is stored as unaccounted-silence: a stage with neither
+// events nor a census citation is not measured.
+pub fn ll_stage_record(stage_id: i64, basis: i64, rank: i64, bits: i64) with Mut, Panic, Div {
+    if LL_ACTIVE == 0 { return }
+    var r = rank
+    var b = bits
+    if basis == 0 {
+        r = 5
+        b = 0
+    }
+    var i: i64 = 0
+    while i < LL_ST_N {
+        if LL_ST_ID[i as usize] == stage_id {
+            let c = ll_compose(LL_ST_RANK[i as usize], LL_ST_BITS[i as usize], r, b)
+            LL_ST_RANK[i as usize] = c.0
+            LL_ST_BITS[i as usize] = c.1
+            if basis < LL_ST_BASIS[i as usize] { LL_ST_BASIS[i as usize] = basis }
+            return
+        }
+        i = i + 1
+    }
+    if LL_ST_N >= 32 {
+        LL_OVERFLOW = 1
+        return
+    }
+    let n = LL_ST_N
+    LL_ST_ID[n as usize] = stage_id
+    LL_ST_BASIS[n as usize] = basis
+    LL_ST_RANK[n as usize] = r
+    LL_ST_BITS[n as usize] = b
+    LL_ST_N = n + 1
+}
+
+// Weakest basis over the stage records; 0 (none) when nothing was recorded.
+pub fn ll_weakest_basis() -> i64 {
+    if LL_ST_N == 0 { return 0 }
+    var w: i64 = 2
+    var i: i64 = 0
+    while i < LL_ST_N {
+        if LL_ST_BASIS[i as usize] < w { w = LL_ST_BASIS[i as usize] }
+        i = i + 1
+    }
+    w
+}
+
+// ============================================================================
+// Verdict
+// ============================================================================
+
+// Composition of every event and every stage record; (0, 53) when empty.
+pub fn ll_composed() -> (i64, i64) with Mut, Panic, Div {
+    var r: i64 = 0
+    var b: i64 = 53
+    var i: i64 = 0
+    while i < LL_EV_N {
+        let c = ll_compose(r, b, LL_EV_RANK[i as usize], LL_EV_BITS[i as usize])
+        r = c.0
+        b = c.1
+        i = i + 1
+    }
+    i = 0
+    while i < LL_ST_N {
+        let c2 = ll_compose(r, b, LL_ST_RANK[i as usize], LL_ST_BITS[i as usize])
+        r = c2.0
+        b = c2.1
+        i = i + 1
+    }
+    (r, b)
+}
+
+pub fn ll_over_budget() -> bool with Mut, Panic, Div {
+    if LL_BUD_RANK < 0 { return false }
+    let c = ll_composed()
+    !ll_le(c.0, c.1, LL_BUD_RANK, LL_BUD_BITS)
+}
+
+// ============================================================================
+// Rendering (schema 2, tab-separated, LF)
+// ============================================================================
+
+fn ll_put_str(s: string) with Mut, Panic, Div {
+    let n = str_len(s)
+    var i: i64 = 0
+    while i < n {
+        if LL_OUT_N >= 16777216 {
+            LL_OUT_BAD = 1
+            return
+        }
+        LL_OUT[LL_OUT_N as usize] = str_char_at(s, i) as i8
+        LL_OUT_N = LL_OUT_N + 1
+        i = i + 1
+    }
+}
+
+fn ll_put_i64(v: i64) with Mut, Panic, Div {
+    if v == 0 {
+        ll_put_str("0")
+        return
+    }
+    var n = v
+    if n < 0 {
+        ll_put_str("-")
+        n = 0 - n
+    }
+    var rev: [i8; 24] = [0; 24]
+    var len: i64 = 0
+    while n > 0 && len < 23 {
+        rev[len as usize] = (48 + n % 10) as i8
+        len = len + 1
+        n = n / 10
+    }
+    var k = len - 1
+    while k >= 0 {
+        if LL_OUT_N >= 16777216 {
+            LL_OUT_BAD = 1
+            return
+        }
+        LL_OUT[LL_OUT_N as usize] = rev[k as usize]
+        LL_OUT_N = LL_OUT_N + 1
+        k = k - 1
+    }
+}
+
+// Total order on events: fn, pass, site, then the remaining fields, so that the
+// output cannot depend on insertion order.
+fn ll_ev_less(a: i64, b: i64) -> bool {
+    let x = a as usize
+    let y = b as usize
+    if LL_EV_FN[x] != LL_EV_FN[y] { return LL_EV_FN[x] < LL_EV_FN[y] }
+    if LL_EV_PASS[x] != LL_EV_PASS[y] { return LL_EV_PASS[x] < LL_EV_PASS[y] }
+    if LL_EV_SITE[x] != LL_EV_SITE[y] { return LL_EV_SITE[x] < LL_EV_SITE[y] }
+    if LL_EV_COUNT[x] != LL_EV_COUNT[y] { return LL_EV_COUNT[x] < LL_EV_COUNT[y] }
+    if LL_EV_RANK[x] != LL_EV_RANK[y] { return LL_EV_RANK[x] < LL_EV_RANK[y] }
+    LL_EV_BITS[x] < LL_EV_BITS[y]
+}
+
+// Bottom-up merge sort of event indices into LL_SORT_A.
+fn ll_sort_events() with Mut, Panic, Div {
+    let n = LL_EV_N
+    var i: i64 = 0
+    while i < n {
+        LL_SORT_A[i as usize] = i
+        i = i + 1
+    }
+    var width: i64 = 1
+    while width < n {
+        var lo: i64 = 0
+        while lo < n {
+            var mid = lo + width
+            if mid > n { mid = n }
+            var hi = lo + 2 * width
+            if hi > n { hi = n }
+            var l = lo
+            var r = mid
+            var o = lo
+            while l < mid && r < hi {
+                if ll_ev_less(LL_SORT_A[r as usize], LL_SORT_A[l as usize]) {
+                    LL_SORT_B[o as usize] = LL_SORT_A[r as usize]
+                    r = r + 1
+                } else {
+                    LL_SORT_B[o as usize] = LL_SORT_A[l as usize]
+                    l = l + 1
+                }
+                o = o + 1
+            }
+            while l < mid {
+                LL_SORT_B[o as usize] = LL_SORT_A[l as usize]
+                l = l + 1
+                o = o + 1
+            }
+            while r < hi {
+                LL_SORT_B[o as usize] = LL_SORT_A[r as usize]
+                r = r + 1
+                o = o + 1
+            }
+            lo = lo + 2 * width
+        }
+        i = 0
+        while i < n {
+            LL_SORT_A[i as usize] = LL_SORT_B[i as usize]
+            i = i + 1
+        }
+        width = width * 2
+    }
+}
+
+fn ll_put_budget() with Mut, Panic, Div {
+    if LL_BUD_RANK < 0 {
+        ll_put_str("none")
+        return
+    }
+    ll_put_str(ll_grade_name(LL_BUD_RANK))
+    if LL_BUD_RANK == 3 {
+        ll_put_str(":")
+        ll_put_i64(LL_BUD_BITS)
+    }
+}
+
+// Literal support is Task 7; until then the literal counters are zero and no
+// `literal` lines are written.
+pub fn ll_render(elf_sha256_hex: string, optimize: bool, version: string) -> string with Mut, Panic, Div, Alloc {
+    LL_OUT_N = 0
+    LL_OUT_BAD = 0
+    ll_put_str("pharos-ledger\t2\n")
+    ll_put_str("compiler\t")
+    ll_put_str(version)
+    ll_put_str("\n")
+    ll_put_str("optimize\t")
+    if optimize { ll_put_str("1") } else { ll_put_str("0") }
+    ll_put_str("\n")
+    ll_put_str("cache\tbypassed\n")
+    ll_put_str("elf_sha256\t")
+    ll_put_str(elf_sha256_hex)
+    ll_put_str("\n")
+
+    // Stage lines in ascending stage id: emit the smallest id above the last.
+    var last: i64 = -1
+    var emitted: i64 = 0
+    while emitted < LL_ST_N {
+        var best: i64 = -1
+        var i: i64 = 0
+        while i < LL_ST_N {
+            let id = LL_ST_ID[i as usize]
+            if id > last && (best < 0 || id < LL_ST_ID[best as usize]) { best = i }
+            i = i + 1
+        }
+        if best < 0 { emitted = LL_ST_N } else {
+            last = LL_ST_ID[best as usize]
+            ll_put_str("stage\t")
+            ll_put_i64(last)
+            ll_put_str("\t")
+            ll_put_str(ll_stage_name(last))
+            ll_put_str("\t")
+            ll_put_str(ll_basis_name(LL_ST_BASIS[best as usize]))
+            ll_put_str("\t")
+            ll_put_str(ll_grade_name(LL_ST_RANK[best as usize]))
+            ll_put_str("\t")
+            ll_put_i64(LL_ST_BITS[best as usize])
+            ll_put_str("\n")
+            emitted = emitted + 1
+        }
+    }
+
+    ll_sort_events()
+    var k: i64 = 0
+    while k < LL_EV_N {
+        let e = LL_SORT_A[k as usize] as usize
+        ll_put_str("event\t")
+        ll_put_i64(LL_EV_PASS[e])
+        ll_put_str("\t")
+        ll_put_str(ll_pass_name(LL_EV_PASS[e]))
+        ll_put_str("\t")
+        ll_put_i64(LL_EV_FN[e])
+        ll_put_str("\t")
+        ll_put_i64(LL_EV_SITE[e])
+        ll_put_str("\t")
+        ll_put_i64(LL_EV_COUNT[e])
+        ll_put_str("\t")
+        ll_put_str(ll_grade_name(LL_EV_RANK[e]))
+        ll_put_str("\t")
+        ll_put_i64(LL_EV_BITS[e])
+        ll_put_str("\n")
+        k = k + 1
+    }
+
+    ll_put_str("literals\texact=0\tinexact=0\tundetermined=0\n")
+
+    let c = ll_composed()
+    ll_put_str("verdict\t")
+    ll_put_str(ll_grade_name(c.0))
+    ll_put_str("\t")
+    ll_put_i64(c.1)
+    ll_put_str("\tbasis=")
+    ll_put_str(ll_basis_name(ll_weakest_basis()))
+    ll_put_str("\tbudget=")
+    ll_put_budget()
+    ll_put_str("\tADMITTED\n")
+    str_from_bytes(LL_OUT, LL_OUT_N)
+}
+
+// ============================================================================
+// Self-tests
+// ============================================================================
+
+// Independent copy of the checker's lattice (tools/pharos/pharos_ledger.sio
+// loss_le / loss_compose) for cross-checking ll_le / ll_compose.
+fn ll_ref_le(ra: i64, ba: i64, rb: i64, bb: i64) -> bool {
+    if ra == 3 && rb == 3 { return bb <= ba }
+    ra <= rb
+}
+
+fn ll_ref_compose(ra: i64, ba: i64, rb: i64, bb: i64) -> (i64, i64) {
+    if ra == 5 || rb == 5 { return (5, 0) }
+    if ra == 4 || rb == 4 { return (4, 0) }
+    if ra == 3 && rb == 3 {
+        let m = if ba < bb { ba } else { bb }
+        return (3, m)
+    }
+    if ra == 3 { return (3, ba) }
+    if rb == 3 { return (3, bb) }
+    if ra == 2 || rb == 2 { return (2, 53) }
+    if ra == 1 || rb == 1 { return (1, 53) }
+    (0, 53)
+}
+
+fn ll_test_fail(name: string) -> i64 with IO, Mut, Panic, Div {
+    print("loss_ledger_self_test: FAIL ")
+    print(name)
+    print("\n")
+    1
+}
+
+// Canonical bits for a rank, and the 4 bit-widths tried for precision-demotion.
+fn ll_test_bits(rank: i64, variant: i64) -> i64 {
+    if rank == 3 {
+        if variant == 0 { return 1 }
+        if variant == 1 { return 24 }
+        if variant == 2 { return 53 }
+        return 113
+    }
+    if rank >= 4 { return 0 }
+    53
+}
+
+fn ll_test_compose() -> i64 with IO, Mut, Panic, Div {
+    var ra: i64 = 0
+    while ra < 6 {
+        var va: i64 = 0
+        while va < 4 {
+            var rb: i64 = 0
+            while rb < 6 {
+                var vb: i64 = 0
+                while vb < 4 {
+                    let ba = ll_test_bits(ra, va)
+                    let bb = ll_test_bits(rb, vb)
+                    let x = ll_compose(ra, ba, rb, bb)
+                    let y = ll_ref_compose(ra, ba, rb, bb)
+                    if x.0 != y.0 || x.1 != y.1 { return ll_test_fail("compose: differs from checker") }
+                    if ll_le(ra, ba, rb, bb) != ll_ref_le(ra, ba, rb, bb) { return ll_test_fail("compose: le differs from checker") }
+                    vb = vb + 1
+                }
+                rb = rb + 1
+            }
+            va = va + 1
+        }
+        ra = ra + 1
+    }
+    let p = ll_compose(3, 24, 3, 53)
+    if p.0 != 3 || p.1 != 24 { return ll_test_fail("compose: demotion 24 with demotion 53") }
+    let q = ll_compose(3, 24, 0, 53)
+    if q.0 != 3 || q.1 != 24 { return ll_test_fail("compose: demotion 24 with loss-free") }
+    let r = ll_compose(0, 53, 2, 53)
+    if r.0 != 2 || r.1 != 53 { return ll_test_fail("compose: free with reassociation") }
+    let s = ll_compose(2, 53, 3, 24)
+    if s.0 != 3 || s.1 != 24 { return ll_test_fail("compose: reassociation with demotion") }
+    let t = ll_compose(4, 0, 3, 24)
+    if t.0 != 4 { return ll_test_fail("compose: collapse dominates demotion") }
+    let u = ll_compose(5, 0, 4, 0)
+    if u.0 != 5 { return ll_test_fail("compose: silence dominates") }
+    if !ll_le(3, 53, 3, 24) { return ll_test_fail("le: more bits is below fewer bits") }
+    if ll_le(3, 24, 3, 53) { return ll_test_fail("le: fewer bits is not below more bits") }
+    if ll_le(2, 53, 1, 53) { return ll_test_fail("le: reassociation is above rounding-shift") }
+    0
+}
+
+fn ll_test_parse() -> i64 with IO, Mut, Panic, Div {
+    let a = ll_parse_grade("loss-free")
+    if a.0 != 0 || a.1 != 53 { return ll_test_fail("parse: loss-free") }
+    let b = ll_parse_grade("rounding-shift")
+    if b.0 != 1 || b.1 != 53 { return ll_test_fail("parse: rounding-shift") }
+    let c = ll_parse_grade("reassociation")
+    if c.0 != 2 || c.1 != 53 { return ll_test_fail("parse: reassociation") }
+    let d = ll_parse_grade("precision-demotion:24")
+    if d.0 != 3 || d.1 != 24 { return ll_test_fail("parse: demotion:24") }
+    let d2 = ll_parse_grade("precision-demotion:113")
+    if d2.0 != 3 || d2.1 != 113 { return ll_test_fail("parse: demotion:113") }
+    let d3 = ll_parse_grade("precision-demotion:1")
+    if d3.0 != 3 || d3.1 != 1 { return ll_test_fail("parse: demotion:1") }
+    let e = ll_parse_grade("provenance-collapse")
+    if e.0 != 4 || e.1 != 0 { return ll_test_fail("parse: provenance-collapse") }
+    let f = ll_parse_grade("unaccounted-silence")
+    if f.0 != 5 || f.1 != 0 { return ll_test_fail("parse: unaccounted-silence") }
+    if ll_parse_grade("precision-demotion").0 != -1 { return ll_test_fail("parse: bare demotion is invalid") }
+    if ll_parse_grade("precision-demotion:0").0 != -1 { return ll_test_fail("parse: demotion:0") }
+    if ll_parse_grade("precision-demotion:114").0 != -1 { return ll_test_fail("parse: demotion:114") }
+    if ll_parse_grade("precision-demotion:").0 != -1 { return ll_test_fail("parse: demotion: empty") }
+    if ll_parse_grade("precision-demotion:2x").0 != -1 { return ll_test_fail("parse: demotion:2x") }
+    if ll_parse_grade("").0 != -1 { return ll_test_fail("parse: empty") }
+    if ll_parse_grade("bogus").0 != -1 { return ll_test_fail("parse: bogus") }
+    var k: i64 = 0
+    while k < 6 {
+        if k != 3 {
+            if ll_parse_grade(ll_grade_name(k)).0 != k { return ll_test_fail("parse: name round trip") }
+        }
+        k = k + 1
+    }
+    if !str_eq(ll_grade_name(9), "unknown") { return ll_test_fail("grade_name: unknown") }
+    if !str_eq(ll_pass_name(99), "unknown") { return ll_test_fail("pass_name: unknown") }
+    if !str_eq(ll_stage_name(99), "unknown") { return ll_test_fail("stage_name: unknown") }
+    0
+}
+
+// Fills `m` with two functions (4 and 3 instructions).
+fn ll_test_fill(m: &! IrModule) with Mut, Panic, Div, Alloc {
+    var fi: i64 = 0
+    while fi < 2 {
+        var f = ir_empty_function()
+        let rc = ir_function_alloc_region(&! f)
+        var n: i64 = 4 - fi
+        var j: i64 = 0
+        while j < n {
+            let rp = ir_region_push(&! f.region, ir_load_imm(j, 10 * (fi + 1) + j))
+            j = j + 1
+        }
+        f.instr_count = n
+        f.reg_count = n
+        ir_fn_set(&! (*m), fi, f)
+        fi = fi + 1
+    }
+    (*m).fn_count = 2
+}
+
+// There are 16 per-instruction arrays in the digest; `which` 0..15 pokes one.
+pub fn ll_poke(which: i64, at: i64, d: i64) with Mut, Panic, Div {
+    let a = at as usize
+    if which == 0 { IR_A_OP[a] = IR_A_OP[a] + d }
+    if which == 1 { IR_A_DST[a] = IR_A_DST[a] + d }
+    if which == 2 { IR_A_SRC1[a] = IR_A_SRC1[a] + d }
+    if which == 3 { IR_A_SRC2[a] = IR_A_SRC2[a] + d }
+    if which == 4 { IR_A_IMM_I64[a] = IR_A_IMM_I64[a] + d }
+    if which == 5 {
+        // Assign and restore rather than add and subtract: a float
+        // read-modify-write on a global array element miscompiles here.
+        if d > 0 {
+            LL_SAVED_F64 = IR_A_IMM_F64[a]
+            IR_A_IMM_F64[a] = 7.25
+        } else {
+            IR_A_IMM_F64[a] = LL_SAVED_F64
+        }
+    }
+    if which == 6 { IR_A_IMM_FLAGS[a] = IR_A_IMM_FLAGS[a] + d }
+    if which == 7 { IR_A_BIN_OP[a] = IR_A_BIN_OP[a] + d }
+    if which == 8 { IR_A_UN_OP[a] = IR_A_UN_OP[a] + d }
+    if which == 9 { IR_A_LABEL_ID[a] = IR_A_LABEL_ID[a] + d }
+    if which == 10 { IR_A_FN_ID[a] = IR_A_FN_ID[a] + d }
+    if which == 11 { IR_A_FIELD_IDX[a] = IR_A_FIELD_IDX[a] + d }
+    if which == 12 { IR_A_ARG_COUNT[a] = IR_A_ARG_COUNT[a] + d }
+    if which == 13 { IR_A_ARG_BASE[a] = IR_A_ARG_BASE[a] + d }
+    if which == 14 { IR_A_NAME_ID[a] = IR_A_NAME_ID[a] + d }
+    if which == 15 { IR_A_SRC_SITE[a] = IR_A_SRC_SITE[a] + d }
+}
+
+// The slot of instruction 1 of function `fi`.
+fn ll_test_slot(m: &IrModule, fi: i64, idx: i64) -> i64 with Mut, Panic, Div {
+    ir_region_slot_r(ir_fn_get(&(*m), fi).region, idx)
+}
+
+fn ll_test_digest_covers(m: &! IrModule) -> i64 with IO, Mut, Panic, Div {
+    let at = ll_test_slot(&(*m), 0, 1)
+    let d0 = ll_fn_digest(&(*m), 0)
+    let e0 = ll_fn_digest(&(*m), 1)
+    if d0 != ll_fn_digest(&(*m), 0) { return ll_test_fail("digest: not deterministic") }
+    if d0 == e0 { return ll_test_fail("digest: different functions collide") }
+    var w: i64 = 0
+    while w < 16 {
+        ll_poke(w, at, 1)
+        let d1 = ll_fn_digest(&(*m), 0)
+        let e1 = ll_fn_digest(&(*m), 1)
+        ll_poke(w, at, -1)
+        let d2 = ll_fn_digest(&(*m), 0)
+        if d1 == d0 {
+            print("loss_ledger_self_test: digest does not cover array index ")
+            print_int(w)
+            print("\n")
+            return 1
+        }
+        if e1 != e0 { return ll_test_fail("digest: poke leaked into another function") }
+        if d2 != d0 {
+            print("loss_ledger_self_test: digest not restored after undo, array index ")
+            print_int(w)
+            print("\n")
+            return 1
+        }
+        w = w + 1
+    }
+    // call-argument registers live in the flat pool, not in the slot arrays
+    let saved_count = IR_A_ARG_COUNT[at as usize]
+    IR_A_ARG_COUNT[at as usize] = 1
+    let base = IR_A_ARG_BASE[at as usize]
+    let da = ll_fn_digest(&(*m), 0)
+    IR_ARG_POOL[base as usize] = IR_ARG_POOL[base as usize] + 1
+    let db = ll_fn_digest(&(*m), 0)
+    IR_ARG_POOL[base as usize] = IR_ARG_POOL[base as usize] - 1
+    IR_A_ARG_COUNT[at as usize] = saved_count
+    if da == db { return ll_test_fail("digest: call argument pool not covered") }
+    if ll_fn_digest(&(*m), 0) != d0 { return ll_test_fail("digest: not restored after arg test") }
+    // instr_count
+    var f = ir_fn_get(&(*m), 0)
+    let saved = f.instr_count
+    f.instr_count = saved - 1
+    ir_fn_set(&! (*m), 0, f)
+    let dc = ll_fn_digest(&(*m), 0)
+    f.instr_count = saved
+    ir_fn_set(&! (*m), 0, f)
+    if dc == d0 { return ll_test_fail("digest: instr_count not covered") }
+    if ll_fn_digest(&(*m), 0) != d0 { return ll_test_fail("digest: not restored after count test") }
+    // module digest: fn_count and per-function change
+    let m0 = ll_module_digest(&(*m))
+    (*m).fn_count = 1
+    let m1 = ll_module_digest(&(*m))
+    (*m).fn_count = 2
+    if m0 == m1 { return ll_test_fail("module digest: fn_count not covered") }
+    let at1 = ll_test_slot(&(*m), 1, 0)
+    ll_poke(4, at1, 1)
+    let m2 = ll_module_digest(&(*m))
+    ll_poke(4, at1, -1)
+    if m2 == m0 { return ll_test_fail("module digest: function body not covered") }
+    if ll_module_digest(&(*m)) != m0 { return ll_test_fail("module digest: not restored") }
+    0
+}
+
+fn ll_test_event(i: i64, pass_id: i64, fi: i64, site: i64, count: i64, rank: i64, bits: i64) -> bool {
+    if i < 0 || i >= LL_EV_N { return false }
+    let e = i as usize
+    LL_EV_PASS[e] == pass_id && LL_EV_FN[e] == fi && LL_EV_SITE[e] == site && LL_EV_COUNT[e] == count && LL_EV_RANK[e] == rank && LL_EV_BITS[e] == bits
+}
+
+fn ll_test_brackets(m: &! IrModule) -> i64 with IO, Mut, Panic, Div {
+    let at = ll_test_slot(&(*m), 0, 1)
+
+    // silence: changed, nothing reported
+    ll_configure("t.ledger", -1, 0)
+    ll_pass_begin(3, &(*m), 0)
+    ll_poke(4, at, 1)
+    ll_pass_end(3, &(*m), 0)
+    ll_poke(4, at, -1)
+    if ll_event_count() != 1 || !ll_test_event(0, 3, 0, -1, 0, 5, 0) { return ll_test_fail("silence") }
+
+    // a second silent invocation of the same pass and function merges
+    ll_pass_begin(3, &(*m), 0)
+    ll_poke(4, at, 1)
+    ll_pass_end(3, &(*m), 0)
+    ll_poke(4, at, -1)
+    if ll_event_count() != 1 || !ll_test_event(0, 3, 0, -1, 0, 5, 0) { return ll_test_fail("silence: merge per pass and function") }
+
+    // lossfree_summary
+    ll_configure("t.ledger", -1, 0)
+    ll_pass_begin(4, &(*m), 0)
+    ll_note_lossfree()
+    ll_note_lossfree()
+    ll_note_lossfree()
+    ll_poke(4, at, 1)
+    ll_pass_end(4, &(*m), 0)
+    ll_poke(4, at, -1)
+    if ll_event_count() != 1 || !ll_test_event(0, 4, 0, -1, 3, 0, 53) { return ll_test_fail("lossfree_summary") }
+
+    // lossy_itemised
+    ll_configure("t.ledger", -1, 0)
+    ll_pass_begin(2, &(*m), 1)
+    ll_note_lossy(7, 2, 53)
+    ll_poke(4, ll_test_slot(&(*m), 1, 0), 1)
+    ll_pass_end(2, &(*m), 1)
+    ll_poke(4, ll_test_slot(&(*m), 1, 0), -1)
+    if ll_event_count() != 1 || !ll_test_event(0, 2, 1, 7, 1, 2, 53) { return ll_test_fail("lossy_itemised") }
+
+    // no_change
+    ll_configure("t.ledger", -1, 0)
+    ll_pass_begin(5, &(*m), 0)
+    ll_pass_end(5, &(*m), 0)
+    if ll_event_count() != 0 { return ll_test_fail("no_change") }
+
+    // silenced_reporter
+    ll_configure("t.ledger", -1, 0)
+    ll_set_silenced_pass(3)
+    ll_pass_begin(3, &(*m), 0)
+    ll_note_lossfree()
+    ll_note_lossy(1, 1, 53)
+    ll_poke(4, at, 1)
+    ll_pass_end(3, &(*m), 0)
+    ll_poke(4, at, -1)
+    if ll_event_count() != 1 || !ll_test_event(0, 3, 0, -1, 0, 5, 0) { return ll_test_fail("silenced_reporter: silent pass") }
+    ll_pass_begin(4, &(*m), 0)
+    ll_note_lossfree()
+    ll_poke(4, at, 1)
+    ll_pass_end(4, &(*m), 0)
+    ll_poke(4, at, -1)
+    if ll_event_count() != 2 || !ll_test_event(1, 4, 0, -1, 1, 0, 53) { return ll_test_fail("silenced_reporter: other pass still reports") }
+    ll_set_silenced_pass(0)
+
+    // whole-module brackets
+    ll_configure("t.ledger", -1, 0)
+    ll_module_pass_begin(20, &(*m))
+    ll_poke(4, ll_test_slot(&(*m), 1, 0), 1)
+    ll_module_pass_end(20, &(*m))
+    ll_poke(4, ll_test_slot(&(*m), 1, 0), -1)
+    if ll_event_count() != 1 || !ll_test_event(0, 20, -1, -1, 0, 5, 0) { return ll_test_fail("module bracket: silence") }
+    ll_module_pass_begin(21, &(*m))
+    ll_note_lossfree()
+    ll_poke(4, ll_test_slot(&(*m), 1, 0), 1)
+    ll_module_pass_end(21, &(*m))
+    ll_poke(4, ll_test_slot(&(*m), 1, 0), -1)
+    if ll_event_count() != 2 || !ll_test_event(1, 21, -1, -1, 1, 0, 53) { return ll_test_fail("module bracket: reported") }
+
+    // unbalanced and mismatched brackets refuse
+    ll_configure("t.ledger", -1, 0)
+    ll_pass_end(3, &(*m), 0)
+    if !ll_overflowed() { return ll_test_fail("end without begin must refuse") }
+    ll_configure("t.ledger", -1, 0)
+    ll_pass_begin(3, &(*m), 0)
+    ll_pass_end(4, &(*m), 0)
+    if !ll_overflowed() { return ll_test_fail("mismatched end must refuse") }
+
+    // nested brackets keep their own state
+    ll_configure("t.ledger", -1, 0)
+    ll_pass_begin(30, &(*m), 0)
+    ll_pass_begin(11, &(*m), 0)
+    ll_note_lossfree()
+    ll_poke(4, at, 1)
+    ll_pass_end(11, &(*m), 0)
+    ll_note_lossfree()
+    ll_note_lossfree()
+    ll_pass_end(30, &(*m), 0)
+    ll_poke(4, at, -1)
+    if ll_overflowed() { return ll_test_fail("nesting: balanced") }
+    if ll_event_count() != 2 || !ll_test_event(0, 11, 0, -1, 1, 0, 53) || !ll_test_event(1, 30, 0, -1, 2, 0, 53) { return ll_test_fail("nesting: frames") }
+    0
+}
+
+fn ll_test_capacity_and_inactive(m: &! IrModule) -> i64 with IO, Mut, Panic, Div {
+    let at = ll_test_slot(&(*m), 0, 1)
+    ll_configure("t.ledger", -1, 0)
+    var i: i64 = 0
+    while i < 65537 {
+        ll_note_lossy(i, 1, 53)
+        i = i + 1
+    }
+    if !ll_overflowed() { return ll_test_fail("overflow: flag") }
+    if ll_event_count() != 65536 { return ll_test_fail("overflow: count") }
+    ll_reset()
+    if ll_overflowed() || ll_event_count() != 0 { return ll_test_fail("reset") }
+
+    // inactive: nothing is recorded
+    ll_configure("", -1, 0)
+    if ll_active() { return ll_test_fail("inactive: ll_active") }
+    ll_pass_begin(3, &(*m), 0)
+    ll_note_lossfree()
+    ll_note_lossy(1, 2, 53)
+    ll_poke(4, at, 1)
+    ll_pass_end(3, &(*m), 0)
+    ll_module_pass_begin(20, &(*m))
+    ll_module_pass_end(20, &(*m))
+    ll_stage_record(120, 2, 2, 53)
+    ll_poke(4, at, -1)
+    if ll_event_count() != 0 || LL_ST_N != 0 || LL_SP != 0 || ll_overflowed() { return ll_test_fail("inactive: recorded something") }
+    if ll_weakest_basis() != 0 { return ll_test_fail("inactive: basis") }
+    0
+}
+
+fn ll_test_verdict(m: &! IrModule) -> i64 with IO, Mut, Panic, Div {
+    // budget
+    ll_configure("", 1, 53)
+    if !ll_active() { return ll_test_fail("budget: a budget activates recording") }
+    ll_pass_begin(3, &(*m), 0)
+    ll_note_lossy(4, 2, 53)
+    ll_pass_end(3, &(*m), 0)
+    if !ll_over_budget() { return ll_test_fail("budget: reassociation over rounding-shift") }
+    ll_configure("", 2, 53)
+    ll_pass_begin(3, &(*m), 0)
+    ll_note_lossy(4, 2, 53)
+    ll_pass_end(3, &(*m), 0)
+    if ll_over_budget() { return ll_test_fail("budget: reassociation within reassociation") }
+    ll_configure("", 3, 53)
+    ll_pass_begin(3, &(*m), 0)
+    ll_note_lossy(4, 3, 24)
+    ll_pass_end(3, &(*m), 0)
+    if !ll_over_budget() { return ll_test_fail("budget: demotion 24 over demotion 53") }
+    ll_configure("", 3, 24)
+    ll_pass_begin(3, &(*m), 0)
+    ll_note_lossy(4, 3, 53)
+    ll_pass_end(3, &(*m), 0)
+    if ll_over_budget() { return ll_test_fail("budget: demotion 53 within demotion 24") }
+    ll_configure("", -1, 0)
+    ll_configure("x", -1, 0)
+    ll_pass_begin(3, &(*m), 0)
+    ll_note_lossy(4, 5, 0)
+    ll_pass_end(3, &(*m), 0)
+    if ll_over_budget() { return ll_test_fail("budget: no budget never refuses") }
+
+    // stages: none reads as silence, nothing recorded reads as basis none
+    ll_configure("x", -1, 0)
+    if ll_weakest_basis() != 0 { return ll_test_fail("stage: nothing recorded") }
+    ll_stage_record(110, 2, 0, 53)
+    ll_stage_record(120, 0, 0, 53)
+    let c = ll_composed()
+    if c.0 != 5 { return ll_test_fail("stage: basis none must compose to silence") }
+    if ll_weakest_basis() != 0 { return ll_test_fail("stage: weakest basis none") }
+    ll_configure("x", -1, 0)
+    ll_stage_record(110, 2, 0, 53)
+    ll_stage_record(130, 1, 0, 53)
+    if ll_weakest_basis() != 1 { return ll_test_fail("stage: weakest basis census") }
+    let c2 = ll_composed()
+    if c2.0 != 0 || c2.1 != 53 { return ll_test_fail("stage: loss-free stages compose loss-free") }
+    ll_stage_record(110, 2, 1, 53)
+    if ll_composed().0 != 1 { return ll_test_fail("stage: repeated id composes") }
+    0
+}
+
+fn ll_test_fill_render(m: &! IrModule, order: i64) with Mut, Panic, Div {
+    ll_configure("x", -1, 0)
+    // stages in a scrambled order too
+    if order == 0 {
+        ll_stage_record(130, 1, 0, 53)
+        ll_stage_record(110, 2, 0, 53)
+        ll_stage_record(120, 2, 2, 53)
+    } else {
+        ll_stage_record(120, 2, 2, 53)
+        ll_stage_record(110, 2, 0, 53)
+        ll_stage_record(130, 1, 0, 53)
+    }
+    var n: i64 = 0
+    while n < 4 {
+        var k = n
+        if order != 0 { k = 3 - n }
+        if k == 0 {
+            ll_pass_begin(3, &(*m), 1)
+            ll_note_lossy(5, 2, 53)
+            ll_pass_end(3, &(*m), 1)
+        }
+        if k == 1 {
+            ll_pass_begin(1, &(*m), 0)
+            ll_note_lossy(9, 1, 53)
+            ll_pass_end(1, &(*m), 0)
+        }
+        if k == 2 {
+            ll_pass_begin(3, &(*m), 0)
+            ll_note_lossy(2, 2, 53)
+            ll_pass_end(3, &(*m), 0)
+        }
+        if k == 3 {
+            ll_pass_begin(10, &(*m), 1)
+            ll_note_lossy(1, 1, 53)
+            ll_pass_end(10, &(*m), 1)
+        }
+        n = n + 1
+    }
+}
+
+fn ll_test_render(m: &! IrModule) -> i64 with IO, Mut, Panic, Div, Alloc {
+    let hex = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    ll_test_fill_render(&! (*m), 0)
+    let s1 = ll_render(hex, true, "v-test")
+    ll_test_fill_render(&! (*m), 1)
+    let s2 = ll_render(hex, true, "v-test")
+    if !str_eq(s1, s2) { return ll_test_fail("render: depends on insertion order") }
+    let h1 = "pharos-ledger\t2\ncompiler\tv-test\noptimize\t1\ncache\tbypassed\n"
+    let h2 = "elf_sha256\t" + hex + "\n"
+    let st = "stage\t110\tlowering\tevent\tloss-free\t53\nstage\t120\toptimizer\tevent\treassociation\t53\nstage\t130\tcodegen\tcensus\tloss-free\t53\n"
+    let ev1 = "event\t1\tintegral_center\t0\t9\t1\trounding-shift\t53\nevent\t3\tconst_fold\t0\t2\t1\treassociation\t53\n"
+    let ev2 = "event\t3\tconst_fold\t1\t5\t1\treassociation\t53\nevent\t10\tcse\t1\t1\t1\trounding-shift\t53\n"
+    let tail = "literals\texact=0\tinexact=0\tundetermined=0\nverdict\treassociation\t53\tbasis=census\tbudget=none\tADMITTED\n"
+    let expected = h1 + h2 + st + ev1 + ev2 + tail
+    if !str_eq(s1, expected) {
+        print(s1)
+        return ll_test_fail("render: text differs from the schema-2 layout")
+    }
+    // a budget and an optimize=0 header
+    ll_configure("x", 3, 24)
+    let h1a = "pharos-ledger\t2\ncompiler\tv\noptimize\t0\ncache\tbypassed\n"
+    let s3 = ll_render(hex, false, "v")
+    let e3 = h1a + h2 + "literals\texact=0\tinexact=0\tundetermined=0\nverdict\tloss-free\t53\tbasis=none\tbudget=precision-demotion:24\tADMITTED\n"
+    if !str_eq(s3, e3) {
+        print(s3)
+        return ll_test_fail("render: empty ledger")
+    }
+    0
+}
+
+pub fn ll_run_self_tests() -> i64 with IO, Mut, Panic, Div, Alloc {
+    var failures: i64 = 0
+    failures = failures + ll_test_compose()
+    failures = failures + ll_test_parse()
+    var m = ir_empty_module()
+    ll_test_fill(&! m)
+    failures = failures + ll_test_digest_covers(&! m)
+    failures = failures + ll_test_brackets(&! m)
+    failures = failures + ll_test_capacity_and_inactive(&! m)
+    failures = failures + ll_test_verdict(&! m)
+    failures = failures + ll_test_render(&! m)
+    ll_configure("", -1, 0)
+    failures
+}

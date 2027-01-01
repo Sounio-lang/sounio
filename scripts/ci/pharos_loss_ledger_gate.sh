@@ -35,7 +35,7 @@ chmod +x "${TMP}/pharos_sio"
   || { cat "${TMP}/crime.compile.log" >&2; gate_fail "souc compile failed on pharos_calibrated_crime.sio"; }
 chmod +x "${TMP}/crime_sio"
 
-# 1. Closed-world census of live self-hosted/ir/*.sio (50/50)
+# 1. Closed-world census of live self-hosted/ir/*.sio (52/52)
 git -c core.preloadIndex=false ls-files 'self-hosted/ir/*.sio' | sort > "${TMP}/ir_files.txt"
 ir_count="$(wc -l < "${TMP}/ir_files.txt" | tr -d ' ')"
 [[ "${ir_count}" -ge 50 ]] || gate_fail "unexpectedly few IR files: ${ir_count}"
@@ -43,7 +43,7 @@ ir_count="$(wc -l < "${TMP}/ir_files.txt" | tr -d ' ')"
 "${TMP}/pharos_sio" census "${TMP}/ir_files.txt" > "${TMP}/census.sio.out"
 "${TMP}/pharos_cpp" census "${TMP}/ir_files.txt" > "${TMP}/census.cpp.out"
 cmp "${TMP}/census.sio.out" "${TMP}/census.cpp.out" || gate_fail "census output mismatch Sounio vs C++23"
-grep -q "PHAROS_CENSUS	OK	total=${ir_count}	registered=50	unaccounted=0" "${TMP}/census.sio.out" \
+grep -q "PHAROS_CENSUS	OK	total=${ir_count}	registered=52	unaccounted=0" "${TMP}/census.sio.out" \
   || { cat "${TMP}/census.sio.out" >&2; gate_fail "live IR census not clean"; }
 
 # Negative control: synthetic rogue unaccounted pass MUST fail with exit 2 (REFUSED_SILENCE)
@@ -108,5 +108,5 @@ grep -q '^verdict	REFUSED_SILENCE$' "${TMP}/silence.sio.cert" || gate_fail "ceil
 grep -q "PHAROS_CALIBRATED_CRIME_WITNESS_PASS" "${TMP}/crime.run.out" \
   || { cat "${TMP}/crime.run.out" >&2; gate_fail "missing PHAROS_CALIBRATED_CRIME_WITNESS_PASS"; }
 
-echo "PHAROS_LOSS_LEDGER_GATE_OK census=${ir_count}/50 planted_diff=1/1 cert_sha=$(grep '^cert_sha256' "${TMP}/planted.sio.cert" | cut -f2)"
+echo "PHAROS_LOSS_LEDGER_GATE_OK census=${ir_count}/52 planted_diff=1/1 cert_sha=$(grep '^cert_sha256' "${TMP}/planted.sio.cert" | cut -f2)"
 gate_pass "pharos_loss_ledger_gate"
