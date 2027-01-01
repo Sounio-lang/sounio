@@ -1127,9 +1127,22 @@ fn main() -> i64 with IO, Panic {
     print_int(z as i64) print("\n") 0
 }
 SIO
-build || { cat "$tmp/log"; exit 1; }
-rc=0
-timeout 12 "${runner[@]}" "$tmp/main" >"$tmp/got" 2>"$tmp/panic" || rc=$?
-[[ $rc == 1 && ! -s "$tmp/got" ]]
-grep -Fx 'sounio: integer overflow (u32 +)' "$tmp/panic"
+# Compare against the backend's ordinary checked cast. Linux AArch64
+# exits with status 1 silently on overflow. x86-64 also prints the cause.
+overflow() {
+    local rc=0
+    build || { cat "$tmp/log"; exit 1; }
+    timeout 12 "${runner[@]}" "$tmp/main" >"$tmp/got" 2>"$1" || rc=$?
+    [[ $rc == 1 && ! -s "$tmp/got" ]]
+}
+overflow "$tmp/panic"
+sed -i 's/4294967295/4294967294/' "$file"
+check 4294967295
+sed -i 's/4294967294/4294967295/;s/let z = .* + 1$/let z = (p.inner.n as u32) + 1/' "$file"
+grep -Fq 'let z = (p.inner.n as u32) + 1' "$file"
+overflow "$tmp/control"
+cmp "$tmp/control" "$tmp/panic"
+if [[ ${1:---native} == --native && $(uname -m) == x86_64 ]]; then
+    grep -Fx 'sounio: integer overflow (u32 +)' "$tmp/panic"
+fi
 echo "LINEAR_PATTERN_OK accepted=$yes rejected=$no module_visibility=passed"
