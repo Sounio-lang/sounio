@@ -9,7 +9,8 @@ source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.superpowers.sp
 
 # Pharos Live: the compiler writes its own loss ledger
 
-Status: design, awaiting founder approval. Nothing here is built.
+Status: approved by the founder on 2027-01-01 with the four author's
+recommendations. The census (step 1) is done; see the addendum at the end.
 Date: 2027-01-01
 Base: stacked on PR #4170 (`feat/year2-four-pillars-pharos-ddc-unknown-silicon`), branch `feat/pharos-live-loss-ledger`.
 
@@ -395,3 +396,45 @@ the diagnostic code number, per the registry; where the census script lives.
 - That a `loss-free` ledger implies the program computes what its author meant.
   It says the compiler's rewrites did not change the numerical meaning the lowered
   IR had.
+
+## Addendum, 2027-01-01: what the census changed
+
+The census is `docs/audit/PHAROS_ROUTE_CENSUS_2027-01-01.md`. It changes this
+design in these ways; the plan carries them.
+
+- **Scope is routes R1 and R2**, the `build` verb. `souc compile` is the same
+  route. The legacy route R5 and the thin-unit route, where `inl_run_pass`,
+  `lopt_optimize_module` and `tco_run_pass` run, are not instrumented, and the
+  ledger flags are refused on them.
+- **`-O` is not reachable from `souc compile` or `souc build`**: the wrapper refuses
+  it. The ledger flags are added to the wrapper; `-O` is not. Exposing `-O` is a
+  separate decision.
+- **Lowering is not silent.** It reports three kinds of event: an elided `as f32`
+  (`rounding-shift`), a `Knowledge` operation whose result has no provenance, and a
+  constructor whose `prov` is discarded (both `provenance-collapse`). A program
+  that does epistemic arithmetic therefore composes to `provenance-collapse` today.
+  That is what the compiler does, and the ledger says so.
+- **A front-end stage (100) is added**, on a census basis, for literal conversion
+  and the parser's fold of module-level initialisers.
+- **The positive control exists.** The research pass changes a float result on an
+  existing fixture, from `0.000000` to `1.000000`.
+
+What happened to the prediction so far: on twelve programs, `-O` changes the ELF and
+no `f64` bit (first part holds on that corpus); the research pass produces a real
+difference (second part holds on one fixture). The third part and the fixed point
+are not yet measured.
+
+Two defects were found by the census and are not part of this design:
+
+1. The parser folds float module-level initialisers with integer arithmetic on the
+   bit patterns: `let A: f64 = 1.0` and `let B: f64 = A + 2.0` store `+inf` in `B`,
+   with `check: OK`. Fixed on `fix/global-float-init-fold`, from `origin/main`.
+2. The legacy route with `-O` writes a non-executable file that prints nothing for
+   `examples/hello.sio`. Not fixed; the responsible pass is not established.
+
+One more decision for the founder, with the author's call in the plan:
+
+5. **How is "`f32` is carried as `f64`" graded?** The source asks for binary32
+   rounding and does not get it. No bit is lost, but the numerical meaning changes.
+   The author grades each elided `as f32` as `rounding-shift`.
+

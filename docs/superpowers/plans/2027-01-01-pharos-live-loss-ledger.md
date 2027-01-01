@@ -52,7 +52,15 @@ ulimit -S -s unlimited
 These are inputs to the tasks, not claims of the feature.
 
 - `./bin/souc compile X.sio -o Y -O` is refused by the wrapper: `error: madaros build: unsupported option: -O` (`bin/madaros:682`). On the public entry point no optimiser pass runs. The raw binary accepts `-O`.
-- Twelve corpus programs in `tests/pharos_live/corpus/`, built by `/tmp/pharos-live/madaros.base` with and without `-O`: the ELFs differ, and the printed `f64` bits are identical in all twelve. `SOUNIO_RESEARCH_EXACT_INTEGRAL_CENTER=1` changed no ELF.
+- Twelve corpus programs in `tests/pharos_live/corpus/`, built by `/tmp/pharos-live/madaros.base` with and without `-O`: the ELFs differ, and the printed `f64` bits are identical in all twelve. `SOUNIO_RESEARCH_EXACT_INTEGRAL_CENTER=1` changed no ELF of the twelve.
+- The census is done: `docs/audit/PHAROS_ROUTE_CENSUS_2027-01-01.md` and `tests/pharos_live/route_census.tsv`. What it fixes for the tasks below:
+  - Version 1 instruments routes R1 and R2 only (the `build` verb; `compile` is the same route). Their only optimiser entry is `opt_cleanup_module_inplace`. Passes 20, 21, 22 and 30 run only on the legacy route R5 and the thin-unit route and are **not instrumented**; the ledger flags are refused there.
+  - Flags for `build` are parsed inline with `compiler_mode_*` helpers near `main.sio:3267`–`3310`. `CompilerOptions` serves only the verb-less form and is not changed.
+  - Passes 2–13 are bit-exact on floats. Pass 1 reassociates and is the positive control: `scripts/ci/fixtures/sco_exact_integral_center/enforce.sio` prints `0.000000` without the research variable and `1.000000` with it.
+  - Lowering has three event sites: an elided `as f32` (`lower_cast_expr_inner_ref`), a `Knowledge` binary operation whose result gets no provenance (`lower_knowledge_binary_arith_with_exprs`), a constructor whose `prov` is discarded (`lower_knowledge_ctor_call_ref`).
+  - The ELF is streamed to disk in pieces (`codegen_x86_linux.sio:24921`–`25027`), or written whole by `write_file` at `:25197`. Rename and unlink are raw syscalls 82 and 87, as used at `:24814`.
+  - Caches are off unless `SOUNIO_MODULE_IR_CACHE_DIR` or `SOUNIO_NATIVE_CODE_CACHE_DIR` is set; the consult points are `module_frontend.sio:7128`, `codegen_x86_linux.sio:25684`, `main.sio:3137`.
+  - The parser's fold of float module-level initialisers is wrong (`parser/items.sio:619`). The fix is built on `fix/global-float-init-fold` and is cherry-picked into this branch before Task 5, so that the front end can be recorded on a census basis.
 
 ## Pass and stage identifiers
 
@@ -73,12 +81,15 @@ Fixed here; every task uses these numbers.
 | 11 | `dce` | `ocp_mfi_dce_once` (all invocations) |
 | 12 | `sccp` | `ocp_mfi_sccp` |
 | 13 | `compact_nops` | `ocp_mfi_compact_nops` |
-| 20 | `inline` | `inl_run_pass` |
-| 21 | `loop_opt` | `lopt_optimize_module` |
-| 22 | `tailcall` | `tco_run_pass` |
-| 30 | `cleanup_by_value` | `opt_cleanup_module` / `opt_cleanup_function` |
+| 20 | `inline` | `inl_run_pass` — reserved, not instrumented |
+| 21 | `loop_opt` | `lopt_optimize_module` — reserved, not instrumented |
+| 22 | `tailcall` | `tco_run_pass` — reserved, not instrumented |
+| 30 | `cleanup_by_value` | `opt_cleanup_module` on R5 — reserved, not instrumented |
+| 111 | `f32_cast_elided` | `lower_cast_expr_inner_ref`; grade `rounding-shift` |
+| 112 | `knowledge_binop_provenance_dropped` | `lower_knowledge_binary_arith_with_exprs`; grade `provenance-collapse` |
+| 113 | `knowledge_ctor_prov_discarded` | `lower_knowledge_ctor_call_ref`; grade `provenance-collapse` |
 
-Stages: `110 lowering`, `120 optimizer`, `130 codegen`. Basis: `0 none`, `1 census`, `2 event`.
+Stages: `100 frontend`, `110 lowering`, `120 optimizer`, `130 codegen`. Basis: `0 none`, `1 census`, `2 event`. Events 111–113 belong to stage 110; events 1–13 to stage 120. A stage's grade is the composition of its events. Stage 120 has basis `event`. Stages 100, 110 and 130 have basis `census`: lowering reports three kinds of event and is otherwise argued by the census.
 
 ## Sidecar format (schema 2)
 
@@ -92,12 +103,12 @@ cache	bypassed
 elf_sha256	<64 lowercase hex>
 stage	<stage_id>	<name>	<none|census|event>	<grade>	<bits>
 event	<pass_id>	<pass_name>	<fn_index>	<site>	<count>	<grade>	<bits>
-literal	<exact|inexact|undetermined>	<line>	<col>
-literals	exact=<n>	inexact=<n>	undetermined=<n>
+literal	<inexact|undetermined>	<file>	<line>	<col>
+literals	exact=<n>	inexact=<n>	undetermined=<n>	listed=<n>
 verdict	<grade>	<bits>	basis=<none|census|event>	budget=<grade|none>	ADMITTED
 ```
 
-`literal` lines are written for `inexact` and `undetermined` only. A refused compilation writes no file.
+`literal` lines are written for `inexact` and `undetermined` only, for every module parsed, up to 65,536 lines; the counts are always complete and `listed` says how many lines were written. A refused compilation writes no file.
 
 ## Review Focus
 
@@ -135,7 +146,7 @@ verdict	<grade>	<bits>	basis=<none|census|event>	budget=<grade|none>	ADMITTED
 - Produces: `pharos_live_differential_gate.sh [--madaros PATH]`, default `PATH` from `scripts/lib/resolve_madaros.sh`. For each corpus program it builds without `-O` and with `-O`, runs both, and compares stdout. Prints `PHAROS_LIVE_DIFFERENTIAL_GATE_OK programs=<n>`. Task 9 extends it to read ledgers.
 
 - [ ] **Step 1: Write the gate** so that a program whose two outputs differ fails with the program name and the first differing line.
-- [ ] **Step 2: Prove it can fail.** Add a temporary corpus file whose output depends on an environment variable read at run time, run with the variable set differently for the two runs inside a `--self-test` mode of the gate. Expected: the self-test reports the mismatch and the gate's self-test exits 0 only because it saw the failure.
+- [ ] **Step 2: Prove it can fail.** `--self-test` builds two programs that print the bits of `0.1 + 0.2` and of `0.3` and requires the comparison to see the one-ulp difference, then builds the first twice and requires identical output.
 - [ ] **Step 3: Run on the base compiler.** `bash scripts/ci/pharos_live_differential_gate.sh --madaros /tmp/pharos-live/madaros.base`. Expected: `PHAROS_LIVE_DIFFERENTIAL_GATE_OK programs=12`.
 - [ ] **Step 4: Commit.**
 
@@ -183,9 +194,8 @@ verdict	<grade>	<bits>	basis=<none|census|event>	budget=<grade|none>	ADMITTED
 ### Task 4: Brackets and notes in the optimiser
 
 **Files:**
-- Modify: `self-hosted/ir/opt_cleanup.sio` (`opt_cleanup_function_mfi` near `:10567`, each `ocp_mfi_*` peel, and the by-value spine)
-- Modify: `self-hosted/compiler/main.sio` (the `-O` block near `:5615`–`5650`)
-- Modify: `self-hosted/ir/inline.sio`, `self-hosted/ir/loop_opt.sio`, `self-hosted/ir/tailcall.sio`
+- Modify: `self-hosted/ir/opt_cleanup.sio` (`opt_cleanup_function_mfi` at `:10567` and each `ocp_mfi_*` peel)
+- Modify: `self-hosted/compiler/module_frontend.sio` (after `opt_cleanup_module_inplace` at `:8797` and `:8931`)
 - Test: `tests/pharos_live/ledger_events_gate_cases/` and `scripts/ci/pharos_live_events_gate.sh`
 
 **Interfaces:**
@@ -194,12 +204,13 @@ verdict	<grade>	<bits>	basis=<none|census|event>	budget=<grade|none>	ADMITTED
 
 - [ ] **Step 1: Write the gate** `scripts/ci/pharos_live_events_gate.sh`. Until Task 5 gives the flag, it drives recording through the environment variable `SOUNIO_LOSS_LEDGER_DEBUG=<path>`, which Task 4 adds and Task 5 removes: when set, the compiler configures the ledger with that path and writes `ll_render("", optimize, "debug")` after the optimiser. Assertions, on corpus programs built with `-O`:
   - no `unaccounted-silence` event on any of the twelve;
-  - at least one event from passes 3, 4, 11 and 13 somewhere in the corpus;
+  - events from at least three distinct pass ids across the corpus, all graded `loss-free`;
   - every event's `pass_id` is in the identifier table;
-  - with `SOUNIO_LOSS_LEDGER_SILENCE_PASS=11`, the same build has an `unaccounted-silence` event for pass 11 and its ELF equals the unsilenced ELF.
+  - the fixture `scripts/ci/fixtures/sco_exact_integral_center/enforce.sio` built with `-O` has no pass-1 event; built with `-O` and `SOUNIO_RESEARCH_EXACT_INTEGRAL_CENTER=1` it has exactly one event `pass_id = 1`, `count = 1`, grade `reassociation`, with `site >= 0`;
+  - take the pass id `P` of the first event of `c04_div_const`'s ledger; with `SOUNIO_LOSS_LEDGER_SILENCE_PASS=P` the same build has an `unaccounted-silence` event for `P` in the same function and its ELF equals the unsilenced ELF.
 - [ ] **Step 2: Run it.** Expected: FAIL, no ledger written.
-- [ ] **Step 3: Bracket.** In `opt_cleanup_function_mfi`, wrap each peel call in `ll_pass_begin(id, module, fi)` / `ll_pass_end(id, module, fi)`. The `dce` loop is one bracket around the whole loop; the later single `dce_once` is a second bracket with the same id. Bracket the three driver-level passes with the module form.
-- [ ] **Step 4: Note.** After each IR write listed for a pass in the census, call `ll_note_lossfree()`, except where the census row says `float_capable = yes`: there the note is chosen by the operand kind at that site, `ll_note_lossy(site, rank, bits)` with the row's `ceiling_grade` when the rewritten instruction is floating point and the rewrite is not bit-exact, `ll_note_lossfree()` otherwise. The census document gives, per such site, which identities are bit-exact.
+- [ ] **Step 3: Bracket.** In `opt_cleanup_function_mfi`, wrap each peel call in `ll_pass_begin(id, module, fi)` / `ll_pass_end(id, module, fi)`. The `dce` loop is one bracket around the whole loop; the later single `dce_once` is a second bracket with the same id. `sccp` calls `const_fold` and `dead_after_jump` internally; their notes then belong to the open `sccp` bracket, which is intended.
+- [ ] **Step 4: Note.** In passes 2–13, call `ll_note_lossfree()` after each IR write the peel makes (every `ir_arena_store` and direct `IR_A_*` assignment inside the peel and its helper `ocp_mfi_instr_move_fields`). At the two unconditional nop writes (`opt_cleanup.sio:9497`, `:10098`) note only when the slot was not already a nop. In pass 1, at the application (`:10559`–`10562`), call `ll_note_lossy(<instruction index of the outer add>, 2, 53)` once.
 - [ ] **Step 5: Read `SOUNIO_LOSS_LEDGER_SILENCE_PASS`** once, memoised in the style of `module_frontend_rebracket_trace_enabled`, into `ll_set_silenced_pass`.
 - [ ] **Step 6: Build, run the gate.** Expected: `PHAROS_LIVE_EVENTS_GATE_OK`. Run Task 3 Step 5 again; both must hold.
 - [ ] **Step 7: Commit.**
@@ -207,15 +218,17 @@ verdict	<grade>	<bits>	basis=<none|census|event>	budget=<grade|none>	ADMITTED
 ### Task 5: Flags, cache bypass, emission and stage records
 
 **Files:**
-- Modify: `self-hosted/compiler/main.sio` (`CompilerOptions` at `:1261`; the `build` flag site near `:3268`; the options parser near `:3955`; `compiler_build_native_target` at `:3131`)
-- Modify: `self-hosted/compiler/module_frontend.sio` (warm route near `:8982`)
-- Modify: `self-hosted/native/codegen_x86_linux.sio` (`compile_native_v2_preview_to_file`, near `:25631`)
+- Modify: `self-hosted/compiler/main.sio` (the `build` flag site near `:3267`–`3310`; `compiler_build_native_target` at `:3131`; the verb-less parser near `:3955` only to refuse the flags)
+- Modify: `self-hosted/compiler/module_frontend.sio` (cache consult at `:7128`)
+- Modify: `self-hosted/native/codegen_x86_linux.sio` (cache consult at `:25684`; the ELF writers at `:24921` and `:25197`)
+- Modify: `self-hosted/ir/lower.sio` (the three event sites of ids 111–113)
+- Modify: `self-hosted/ir/loss_ledger.sio` (adds `ll_stage_event`)
 - Modify: `bin/madaros` (the `build` option list near `:640`)
 - Test: `scripts/ci/pharos_live_emission_gate.sh`
 
 **Interfaces:**
 - Consumes: Task 3 API; Task 1 TSV rows 110 and 130 for the basis of lowering and codegen.
-- Produces: `--emit-loss-ledger <path>` on `build` and `compile`, through the raw binary and through `bin/souc`. The sidecar in the format section. `ll_sha256_hex_of_file(path: string) -> string` in `ir::loss_ledger`, or an import of `crypto::sha256` if Step 2 shows the seed builds it.
+- Produces: `--emit-loss-ledger <path>` on the raw `build` verb and through `bin/souc compile|build`. The sidecar in the format section. `ll_stage_event(pass_id: i64, fn_index: i64, site: i64, rank: i64, bits: i64)` in `ir::loss_ledger`: appends an itemised event outside any bracket (`fn_index` and `site` are `-1` when the site has none). An ELF SHA-256 computed inside the compiler.
 
 - [ ] **Step 1: Write the gate.** Assertions:
   - `madaros.new build c01 -o X --emit-loss-ledger L` exits 0; `L` line 1 is `pharos-ledger	2`; its `elf_sha256` equals `sha256sum X`.
@@ -224,10 +237,13 @@ verdict	<grade>	<bits>	basis=<none|census|event>	budget=<grade|none>	ADMITTED
   - with `-O`: stage 120 has basis `event`.
   - two runs give identical `L` (`cmp`).
   - Review Focus 1: `--emit-loss-ledger /nonexistent-dir/l` and `--emit-loss-ledger X` (same as `-o X`) each exit non-zero and leave no `X`.
-  - Review Focus 5: build a two-module program once without the flag (warming caches), then with `-O --emit-loss-ledger`; the ledger has events and `cache	bypassed`.
+  - Review Focus 5: with `SOUNIO_MODULE_IR_CACHE_DIR` and `SOUNIO_NATIVE_CODE_CACHE_DIR` set to a scratch directory, build a two-module program once without the flag (warming caches), then with `-O --emit-loss-ledger`; the ledger has events and `cache	bypassed`.
   - `./bin/souc compile c01.sio -o X --emit-loss-ledger L` works through the wrapper.
+  - a program with `let n: f32 = big as f32` has an event `111` graded `rounding-shift`, and stage 110 is `rounding-shift`.
+  - a program that adds two `measure(...)` values has an event `112` graded `provenance-collapse`; one that uses `Knowledge(value: v ε: e prov: "x")` has an event `113`.
+  - the verb-less form with `--emit-loss-ledger` exits non-zero with a message naming `build`.
 - [ ] **Step 2: Decide the SHA-256 source by measurement.** Add `use crypto::sha256::*` to a scratch copy of `loss_ledger.sio` and run the build script. If the seed builds it, use it. If not, write a local SHA-256 in `loss_ledger.sio` and test it against the three FIPS 180-4 vectors (`""`, `"abc"`, the 448-bit message).
-- [ ] **Step 3: Implement.** Add `emit_loss_ledger: string` to `CompilerOptions`; parse the flag at both sites; call `ll_configure` once before lowering. Where `verify_claims` skips the warm route (`main.sio:3137`) and the native-code cache, skip also when `ll_active()`. After the optimiser, record stage 120 from the composed events with basis `event` when `-O` ran, and stages 110 and 130 with the basis the census TSV gives them. After the ELF is on disk, hash it and write the sidecar with `write_file`. Remove `SOUNIO_LOSS_LEDGER_DEBUG` and move Task 4's gate to the flag.
+- [ ] **Step 3: Implement.** Parse the flag at the `build` site and call `ll_configure` once, before the source is parsed. AND `!ll_active()` into the three cache consult points. Call `ll_stage_event` at the three lowering sites. After the optimiser step (run or not), record stage 120 with basis `event`; record stages 100, 110 and 130 with basis `census`; each stage's grade is the composition of its events. Hash the ELF as it is written (both writers) or by reading it back, whichever the available primitives allow, and write the sidecar with `write_file` after the ELF is complete. Remove `SOUNIO_LOSS_LEDGER_DEBUG` and move Task 4's gate to the flag.
 - [ ] **Step 4: Add the two options to `bin/madaros`**, forwarded through `native_extra`.
 - [ ] **Step 5: Build, run this gate and the gates of Tasks 2, 3 and 4.** Expected: all OK.
 - [ ] **Step 6: Commit.**
@@ -258,11 +274,11 @@ verdict	<grade>	<bits>	basis=<none|census|event>	budget=<grade|none>	ADMITTED
 ### Task 7: Literal section
 
 **Files:**
-- Modify: `self-hosted/ir/loss_ledger.sio`, and the literal conversion site the census names (leads: `self-hosted/lexer/numparse.sio`, `self-hosted/parser/exprs.sio`)
+- Modify: `self-hosted/ir/loss_ledger.sio`; `self-hosted/parser/parser.sio` (`parser_parse_float_token` at `:2114`, which has `sig`, `dexp` and `sig_tail_nonzero`); `self-hosted/parser/exprs.sio` (`parse_float_literal` at `:539`, called once per literal)
 - Test: self-tests in `loss_ledger.sio`; `scripts/ci/pharos_live_emission_gate.sh`
 
 **Interfaces:**
-- Produces: `ll_literal_class(mantissa: i64, exp10: i64) -> i64` (`0` exact, `1` inexact, `2` undetermined) and `ll_note_literal(class: i64, line: i64, col: i64)`. Literals do not enter the composed grade.
+- Produces: `ll_literal_class(mantissa: i64, exp10: i64, tail_nonzero: bool) -> i64` (`0` exact, `1` inexact, `2` undetermined; a nonzero tail is always `2`) and `ll_note_literal(class: i64, file: string, line: i64, col: i64)`. Literals do not enter the composed grade. `parser_parse_float_token` may run several times for one literal, so it only leaves its last `(sig, dexp, tail)` in module state; the note is made in `parse_float_literal`.
 
 - [ ] **Step 1: Self-tests.** The value is `mantissa × 10^exp10`. Exact: `(5, -1)`, `(25, -2)`, `(1, 0)`, `(1, 22)`, `(9007199254740992, 0)`, `(0, -5)`. Inexact: `(1, -1)`, `(3, -1)`, `(9007199254740993, 0)`, `(1, 23)`. Undetermined: a mantissa that did not fit in `i64` is passed as `(-1, 0)` with class forced to 2 by the caller; `exp10` beyond ±400.
 - [ ] **Step 2: Run; expect failure.**
@@ -295,7 +311,7 @@ verdict	<grade>	<bits>	basis=<none|census|event>	budget=<grade|none>	ADMITTED
 - Create: `scripts/ci/sounio_pharos_live_gate.sh` (runs every Pharos Live gate)
 
 - [ ] **Step 1: Condition the differential on the ledger.** For each corpus program the gate reads the `-O` ledger; if the optimiser events compose to `loss-free` the two outputs must match, otherwise the program is reported as `GRADED <grade>` and its outputs are printed without failing. A mismatch with a `loss-free` ledger prints `PHAROS_LEDGER_FALSIFIED` and fails.
-- [ ] **Step 2: Positive control.** If the census found a switch and a source pattern that makes pass 1 change float bits, add that program to the corpus and require `GRADED` with a real output difference. If the census found none, record that in the dossier as `NOT ESTABLISHED: no lossy rewrite reachable on the route` and do not invent one.
+- [ ] **Step 2: Positive control.** Add `--research-center` to the gate: it builds `scripts/ci/fixtures/sco_exact_integral_center/enforce.sio` without `-O` and with `-O` under `SOUNIO_RESEARCH_EXACT_INTEGRAL_CENTER=1`, and requires both that the outputs differ (`0.000000` against `1.000000`) and that the ledger grades the optimiser stage `reassociation`. A difference with a `loss-free` ledger is `PHAROS_LEDGER_FALSIFIED`; no difference is a failure of the control.
 - [ ] **Step 3: Unchanged bytes.** `pharos_live_unchanged_bytes_gate.sh --base /tmp/pharos-live/madaros.base --new /tmp/pharos-live/madaros.new` builds the corpus and `examples/hello.sio`, `examples/epistemic_bmi.sio` with both, with and without `-O`, no ledger flags, and requires identical ELFs. If ELFs embed compiler identity (the census answers this), compare after masking exactly the bytes the census names, and say so in the output.
 - [ ] **Step 4: Run the umbrella gate. Commit.**
 
