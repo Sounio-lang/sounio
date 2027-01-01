@@ -637,11 +637,29 @@ fn fused_pair(x: Fused, y: Fused, a: f64, b: f64, low: f64, swapped: bool) -> Fu
     if repeated || x.has_contrast || y.has_contrast || correlated_residual_variance(cv) == 0.0 {
         let conf = correlated_confidence(cv)
         var base = correlated_independent(mean,0.0,conf)
+        // The preliminary merge rounds each product first and can drop a
+        // tagged error whose exact contribution survives. Sum the originals.
+        var tags: [i64; 16] = [0; 16]
+        var tagged = 0
         var j = 0
-        while j < cv.source_count {
-            let id = get_source_id(cv,j)
-            if id >= FUSION_ERROR_BASE && id <= FUSION_SOLVER_ID {
-                base = combine_correlated(base,correlated_fusion_axis(id,conf),1.0,source_amplitude(cv,id),mean)
+        while j < x.cv.source_count + y.cv.source_count {
+            let id = if j < x.cv.source_count { get_source_id(x.cv,j) } else { get_source_id(y.cv,j-x.cv.source_count) }
+            if id >= FUSION_ERROR_BASE && id <= FUSION_SOLVER_ID { add_difference_source(&!tags,&!tagged,id) }
+            j = j + 1
+        }
+        j = 0
+        while j < tagged {
+            let id = tags[j]
+            var sum = SignedSum { words: [0.0; 16], count: 0 }
+            if same {
+                accumulate_word(&!sum,source_amplitude(cv,id))
+            } else {
+                accumulate_product(&!sum,a,source_amplitude(x.cv,id))
+                accumulate_product(&!sum,b,source_amplitude(y.cv,id))
+            }
+            if sum.count != 0 {
+                if base.source_count == 4 { return refusal(out,5,id,out.ob0.id) }
+                base = combine_correlated(base,correlated_fusion_axis(id,conf),1.0,signed_total(sum),mean)
             }
             j = j + 1
         }
