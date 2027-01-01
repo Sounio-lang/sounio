@@ -12,11 +12,10 @@
 
 #SBATCH --job-name=gen2-gate-s35
 #SBATCH --no-requeue
-#SBATCH --partition=gpu-orangefs
-#SBATCH --nodelist=gpuorangefs-5860-proxmox
-#SBATCH --gres=gpu:rtx4000ada:1
-#SBATCH --cpus-per-task=4
-#SBATCH --mem=54G
+#SBATCH --partition=cpu-hpc
+#SBATCH --nodelist=r740b-r740b-proxmox
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=96G
 #SBATCH --time=08:00:00
 #SBATCH --chdir=/tmp
 #SBATCH --output=/orangefs/training/sounio/gen2-gate-s35-%j.log
