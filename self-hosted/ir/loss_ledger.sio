@@ -77,6 +77,11 @@ pub var LL_BUD_RANK: i64 = -1
 pub var LL_BUD_BITS: i64 = 0
 pub var LL_SILENCED: i64 = 0
 pub var LL_OVERFLOW: i64 = 0
+// LL_MISUSE holds the first inconsistency: 1 a bracket closed that was not
+// open, or closed for another pass or function; 2 a note outside any bracket;
+// 3 an event that belongs to no recorded stage; 4 a bracket still open when
+// the stages were recorded; 5 a literal of no class (ll_incomplete_line names
+// it).
 pub var LL_MISUSE: i64 = 0
 
 // Float literals.  Counts are complete; only the first 65536 inexact or
@@ -144,7 +149,7 @@ pub fn ll_pass_name(id: i64) -> string {
     if id == 21 { return "loop_opt" }
     if id == 22 { return "tailcall" }
     if id == 30 { return "cleanup_by_value" }
-    if id == 111 { return "f32_cast_elided" }
+    if id == 111 { return "f32_carried_as_f64" }
     if id == 112 { return "knowledge_binop_provenance_dropped" }
     if id == 113 { return "knowledge_ctor_prov_discarded" }
     "unknown"
@@ -281,6 +286,17 @@ fn ll_mix_slot(h0: i64, at: i64) -> i64 with Mut, Panic, Div {
         h = ll_mix(h, ir_arena_arg_at(at, k))
         k = k + 1
     }
+    // The instruction's own name (callee, field, string literal): its length
+    // and its bytes.  The offset into the name pool is not mixed as a number:
+    // two equal names stored at different offsets are the same instruction.
+    let nlen = IR_A_NAME_LEN[a]
+    h = ll_mix(h, nlen)
+    let noff = IR_A_NAME_OFF[a]
+    var nb: i64 = 0
+    while nb < nlen {
+        h = ll_mix(h, (IR_NAME_POOL[(noff + nb) as usize] as i64) & 255)
+        nb = nb + 1
+    }
     h
 }
 
@@ -288,6 +304,19 @@ pub fn ll_fn_digest(module: &IrModule, fi: i64) -> i64 with Mut, Panic, Div {
     let f = ir_fn_get(&(*module), fi)
     var h = ll_digest_offset()
     h = ll_mix(h, f.instr_count)
+    // What a pass could change outside the instruction slots, and code
+    // generation reads: the register count, the float class of the result, the
+    // sret convention, the compile strategy and the parameter registers.
+    h = ll_mix(h, f.reg_count)
+    h = ll_mix(h, f.returns_float)
+    h = ll_mix(h, f.is_sret)
+    h = ll_mix(h, f.compile_strategy)
+    h = ll_mix(h, f.param_count)
+    var pr: i64 = 0
+    while pr < 64 {
+        h = ll_mix(h, f.param_regs[pr as usize])
+        pr = pr + 1
+    }
     var i: i64 = 0
     while i < f.instr_count {
         let at = ir_region_slot_r(f.region, i)
@@ -369,6 +398,11 @@ pub fn ll_overflowed() -> bool { LL_OVERFLOW != 0 || LL_MISUSE != 0 }
 // Records a capacity overflow; the first cause is the one reported.
 fn ll_set_overflow(cause: i64) with Mut {
     if LL_OVERFLOW == 0 { LL_OVERFLOW = cause }
+}
+
+// Records an inconsistency; the first cause is the one reported.
+fn ll_set_misuse(cause: i64) with Mut {
+    if LL_MISUSE == 0 { LL_MISUSE = cause }
 }
 
 // The capacity part of ll_overflowed(): events, bracket depth or stage table.
@@ -457,14 +491,14 @@ fn ll_frame_push(pass_id: i64, fi: i64, dig: i64) with Mut, Panic, Div {
 // Closes the innermost bracket.  `now` is the digest after the pass.
 fn ll_frame_pop(pass_id: i64, fi: i64, now: i64) with Mut, Panic, Div {
     if LL_SP <= 0 {
-        LL_MISUSE = 1
+        ll_set_misuse(1)
         return
     }
     let sp = LL_SP - 1
     LL_SP = sp
     if sp >= 16 { return }
     if LL_S_PASS[sp as usize] != pass_id || LL_S_FN[sp as usize] != fi {
-        LL_MISUSE = 1
+        ll_set_misuse(1)
         return
     }
     let free = LL_S_FREE[sp as usize]
@@ -509,10 +543,17 @@ fn ll_note_dropped(top: i64) -> bool {
     LL_S_PASS[top as usize] == LL_SILENCED
 }
 
+// A note belongs to the innermost open bracket.  Outside any bracket it has
+// no pass to be charged to, so the ledger is inconsistent and the compilation
+// is refused (ll_note_lossy there leaves an event of no stage, with the same
+// outcome).  Past the 16 stored brackets the overflow is already recorded.
 pub fn ll_note_lossfree() with Mut, Panic, Div {
     if LL_ACTIVE == 0 { return }
     let t = ll_top()
-    if t < 0 { return }
+    if t < 0 {
+        if LL_SP <= 0 { ll_set_misuse(2) }
+        return
+    }
     if ll_note_dropped(t) { return }
     LL_S_FREE[t as usize] = LL_S_FREE[t as usize] + 1
 }
@@ -671,7 +712,7 @@ fn ll_lit_seen(key: i64) -> bool with Mut, Panic, Div {
 // the file is not known; it is written `<unknown>` and never merged.
 fn ll_lit_count(cls: i64, f0: i64, line: i64, col: i64) with Mut, Panic, Div {
     if cls < 0 || cls > 2 {
-        LL_MISUSE = 1
+        ll_set_misuse(5)
         return
     }
     var f = f0
@@ -829,17 +870,21 @@ fn ll_stage_events_grade(stage_id: i64) -> (i64, i64) with Mut, Panic, Div {
 // lowering and code generation are argued by the census; lowering also reports
 // events 111..113.  The optimizer stage exists only when the optimiser ran, and
 // its basis is its events.  Every stage's grade is the composition of its own
-// events.  An event that belongs to none of these stages is a wiring error and
-// is reported through ll_overflowed().
+// events.  An event that belongs to none of these stages, and a pass bracket
+// that is still open, are wiring errors and are reported through
+// ll_overflowed().
 pub fn ll_record_route_stages(optimize: bool) with Mut, Panic, Div {
     if LL_ACTIVE == 0 { return }
     var i: i64 = 0
     while i < LL_EV_N {
         let st = ll_pass_stage(LL_EV_PASS[i as usize])
-        if st < 0 { LL_MISUSE = 1 }
-        if st == 120 && !optimize { LL_MISUSE = 1 }
+        if st < 0 { ll_set_misuse(3) }
+        if st == 120 && !optimize { ll_set_misuse(3) }
         i = i + 1
     }
+    // Every bracket must be closed by now: an open one has not compared its
+    // digests, so what its pass did is not in the ledger.
+    if LL_SP != 0 { ll_set_misuse(4) }
     LL_ST_N = 0
     ll_stage_record(100, 1, 0, 53)
     let lo = ll_stage_events_grade(110)
@@ -1071,29 +1116,23 @@ fn ll_first_offender() -> i64 with Mut, Panic, Div {
     -1
 }
 
-// The refusal, as the text that follows `error[E448]: loss budget exceeded: `
-// (the driver prints that head as one literal, which is what the diagnostic
-// identity gate reads as the meaning of the code):
+// The refusal of a COMPLETE ledger over its budget, as the text that follows
+// `error[E448]: loss budget exceeded: ` (the driver prints that head as one
+// literal, which is what the diagnostic identity gate reads as the meaning of
+// the code):
 //   composed <grade>, budget <grade>; first offending event pass=<name>
 //   fn=<index> site=<site>
-// An incomplete ledger is reported as composed unaccounted-silence with the
-// pseudo-pass ledger_overflow (capacity) or ledger_inconsistent (brackets,
-// stages).
+// An incomplete ledger has its own first line: ll_incomplete_line.
 pub fn ll_refusal_text() -> string with Mut, Panic, Div, Alloc {
-    var c = ll_composed()
-    var off: i64 = -1
-    if ll_overflowed() { c = (5, 0) } else { off = ll_first_offender() }
+    let c = ll_composed()
+    let off = ll_first_offender()
     LL_OUT_N = 0
     ll_put_str("composed ")
     ll_put_grade(c.0, c.1)
     ll_put_str(", budget ")
     ll_put_budget()
     ll_put_str("; first offending event pass=")
-    if LL_OVERFLOW != 0 {
-        ll_put_str("ledger_overflow fn=-1 site=-1")
-    } else if LL_MISUSE != 0 {
-        ll_put_str("ledger_inconsistent fn=-1 site=-1")
-    } else if off < 0 {
+    if off < 0 {
         ll_put_str("none fn=-1 site=-1")
     } else {
         ll_put_str(ll_pass_name(LL_EV_PASS[off as usize]))
@@ -1126,6 +1165,38 @@ pub fn ll_overflow_note() -> string with Mut, Panic, Div, Alloc {
         ll_put_i64(LL_LIT_SEEN_CAP)
         ll_put_str(")")
     }
+    str_from_bytes(LL_OUT, LL_OUT_N)
+}
+
+// The whole first line of the refusal of an INCOMPLETE ledger, which is not a
+// budget decision: it says what happened to the ledger, which structure, and
+// its capacity.  It carries the same code as the budget refusal (one code for
+// "the loss ledger refuses this compilation") and is assembled here rather than
+// printed as a literal.  "" when the ledger is complete.
+pub fn ll_incomplete_line() -> string with Mut, Panic, Div, Alloc {
+    if LL_OVERFLOW == 0 && LL_MISUSE == 0 { return "" }
+    if LL_OVERFLOW != 0 {
+        let note = ll_overflow_note()
+        LL_OUT_N = 0
+        ll_put_str("error[E448]: ")
+        ll_put_str(note)
+        ll_put_str("; the ledger is incomplete and the compilation is refused")
+        return str_from_bytes(LL_OUT, LL_OUT_N)
+    }
+    LL_OUT_N = 0
+    ll_put_str("error[E448]: the loss ledger is inconsistent: ")
+    if LL_MISUSE == 1 {
+        ll_put_str("a pass bracket was closed that was not open, or for another pass or function")
+    } else if LL_MISUSE == 2 {
+        ll_put_str("a rewrite was noted outside any pass bracket")
+    } else if LL_MISUSE == 3 {
+        ll_put_str("an event belongs to no stage of the route")
+    } else if LL_MISUSE == 4 {
+        ll_put_str("a pass bracket was still open when the stages were recorded")
+    } else {
+        ll_put_str("a float literal was noted with no class")
+    }
+    ll_put_str("; the compilation is refused")
     str_from_bytes(LL_OUT, LL_OUT_N)
 }
 

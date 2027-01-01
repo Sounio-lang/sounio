@@ -3383,10 +3383,14 @@ fn compiler_ll_is_ledger_option(arg: string) -> bool with Mut, Panic, Div {
     compiler_ll_has_prefix(arg, "--emit-loss") || compiler_ll_has_prefix(arg, "--max-loss")
 }
 
+// Arguments after `--` belong to the program that `run` starts, not to the
+// compiler: `run x.sio -- --max-loss=3` is not a ledger request.
 fn compiler_ll_any_option(args: ArgList) -> bool with Mut, Panic, Div {
     var i: i64 = 0
     while i < args.len {
-        if compiler_ll_is_ledger_option(arg_list_get(args, i)) { return true }
+        let arg = arg_list_get(args, i)
+        if arg == "--" { return false }
+        if compiler_ll_is_ledger_option(arg) { return true }
         i = i + 1
     }
     false
@@ -3409,17 +3413,66 @@ fn compiler_ll_same_file(a: string, b: string) -> bool with IO, Mut, Panic, Div 
     COMPILER_LL_STAT_A[0] == COMPILER_LL_STAT_B[0] && COMPILER_LL_STAT_A[1] == COMPILER_LL_STAT_B[1]
 }
 
-// The ledger path must be creatable and must not be the output file, by name
-// or under another spelling. The probe leaves nothing behind: an existing file
-// is opened for writing without truncation; otherwise a file is created
-// exclusively and removed at once. The ELF and the ledger are first written to
-// `<path>.pharos-tmp`, so those names must not collide either.
-fn compiler_ll_check_paths(emit_path: string, out_path: string) with IO, Mut, Panic, Div, Alloc {
-    let same_msg = "--emit-loss-ledger: the ledger path is the output path (" + out_path + ")"
-    if str_eq(emit_path, out_path) { compiler_ll_usage_exit(same_msg) }
+// The same name, or two names of one file.
+fn compiler_ll_clash(a: string, b: string) -> bool with IO, Mut, Panic, Div {
+    str_eq(a, b) || compiler_ll_same_file(a, b)
+}
+
+// What is at a path, without following a symbolic link (lstat): -1 nothing,
+// 1 a regular file, 2 a symbolic link, 3 anything else (a directory, a device,
+// a FIFO, a socket). st_mode is the low half of the fourth word of struct stat.
+fn compiler_ll_path_kind(path: string) -> i64 with IO, Mut, Panic, Div {
+    if syscall6(6, path, &! COMPILER_LL_STAT_A, 0, 0, 0, 0) != 0 { return 0 - 1 }
+    let file_type = COMPILER_LL_STAT_A[3] & 61440
+    if file_type == 32768 { return 1 }
+    if file_type == 40960 { return 2 }
+    3
+}
+
+// While recording, the ELF and the ledger are written to `<path>.pharos-tmp`
+// and renamed into place. A rename replaces a symbolic link instead of writing
+// through it and cannot write a device such as /dev/null, so what already
+// exists at such a path must be a regular file; anything else is refused here,
+// before compiling, instead of failing after the whole compilation.
+fn compiler_ll_require_regular(path: string, what: string) with IO, Mut, Panic, Div, Alloc {
+    let kind = compiler_ll_path_kind(path)
+    if kind == 2 {
+        compiler_ll_usage_exit("the " + what + " path " + path + " is a symbolic link; with a loss-ledger option the file is written by rename, which would replace the link and not its target")
+    }
+    if kind == 3 {
+        compiler_ll_usage_exit("the " + what + " path " + path + " exists and is not a regular file (a directory or a device); with a loss-ledger option the file is written by rename")
+    }
+}
+
+// Every path of a recording compilation is checked before anything is
+// compiled. The output (and the ledger, when one is asked for) must be a
+// regular file or absent, and the output must not be the source. The ledger
+// must be creatable, and must not be the output or the source file, by name or
+// under another spelling (device and inode); nor may a `.pharos-tmp` name be
+// one of them. The creatability probe
+// leaves nothing behind: an existing file is opened for writing without
+// truncation; otherwise a file is created exclusively and removed at once.
+// Files the source imports are not known here and are not checked.
+fn compiler_ll_check_paths(emit_path: string, out_path: string, source_path: string) with IO, Mut, Panic, Div, Alloc {
     let tmp_elf = out_path + ".pharos-tmp"
+    compiler_ll_require_regular(out_path, "output")
+    // What is at the output path is removed before compiling (see
+    // compiler_ll_clear_outputs), so it must not be the source.
+    if compiler_ll_clash(out_path, source_path) {
+        compiler_ll_usage_exit("the output path is the source file (" + source_path + ")")
+    }
+    if compiler_ll_clash(tmp_elf, source_path) {
+        compiler_ll_usage_exit("the temporary output " + tmp_elf + " of a recording build is the source file")
+    }
+    if str_len(emit_path) == 0 { return }
+    let same_msg = "--emit-loss-ledger: the ledger path is the output path (" + out_path + ")"
     let tmp_ledger = emit_path + ".pharos-tmp"
-    if str_eq(emit_path, tmp_elf) || str_eq(tmp_ledger, out_path) {
+    if str_eq(emit_path, out_path) { compiler_ll_usage_exit(same_msg) }
+    compiler_ll_require_regular(emit_path, "ledger")
+    if compiler_ll_clash(emit_path, source_path) {
+        compiler_ll_usage_exit("--emit-loss-ledger: the ledger path is the source file (" + source_path + "); the ledger would overwrite it")
+    }
+    if str_eq(emit_path, tmp_elf) || str_eq(tmp_ledger, out_path) || str_eq(tmp_ledger, tmp_elf) || compiler_ll_clash(tmp_ledger, source_path) {
         compiler_ll_usage_exit("--emit-loss-ledger: the ledger path collides with a temporary file of this build (.pharos-tmp)")
     }
     let out_existed = syscall6(21, out_path, 0, 0, 0, 0, 0) == 0
@@ -3442,9 +3495,24 @@ fn compiler_ll_check_paths(emit_path: string, out_path: string) with IO, Mut, Pa
     }
 }
 
+// The command line is accepted and the source is readable: from here on the
+// compilation either delivers its ELF (and its ledger) or leaves nothing. What
+// an earlier build left at the output path, at the ledger path and at the two
+// `.pharos-tmp` paths is removed now, so that a refusal, a compile error or a
+// crash cannot leave an old ELF beside an old ledger that still verify
+// together. A usage error never reaches this point and touches nothing.
+fn compiler_ll_clear_outputs(emit_path: string, out_path: string, source_path: string) with IO, Mut, Panic, Div, Alloc {
+    if syscall6(21, source_path, 4, 0, 0, 0, 0) != 0 { return }
+    let _u0 = syscall6(87, out_path, 0, 0, 0, 0, 0)
+    let _u1 = syscall6(87, out_path + ".pharos-tmp", 0, 0, 0, 0, 0)
+    if str_len(emit_path) == 0 { return }
+    let _u2 = syscall6(87, emit_path, 0, 0, 0, 0, 0)
+    let _u3 = syscall6(87, emit_path + ".pharos-tmp", 0, 0, 0, 0, 0)
+}
+
 // Parses the ledger options of `build`, refuses every misuse, and turns
 // recording on. Called once, before the source is read.
-fn compiler_ll_configure_build(args: ArgList, flag_index: i64, out_path: string, requested_target: string) with IO, Mut, Panic, Div, Alloc {
+fn compiler_ll_configure_build(args: ArgList, flag_index: i64, out_path: string, requested_target: string, source_path: string) with IO, Mut, Panic, Div, Alloc {
     var emit_path = ""
     var emit_seen = false
     var budget_text = ""
@@ -3452,7 +3520,9 @@ fn compiler_ll_configure_build(args: ArgList, flag_index: i64, out_path: string,
     var i: i64 = flag_index + 1
     while i < args.len {
         let arg = arg_list_get(args, i)
-        if arg == "--emit-loss-ledger" {
+        if arg == "--" {
+            i = args.len
+        } else if arg == "--emit-loss-ledger" {
             if emit_seen { compiler_ll_usage_exit("--emit-loss-ledger given more than once") }
             if i + 1 >= args.len { compiler_ll_usage_exit("--emit-loss-ledger requires a path") }
             emit_path = arg_list_get(args, i + 1)
@@ -3496,7 +3566,8 @@ fn compiler_ll_configure_build(args: ArgList, flag_index: i64, out_path: string,
     if compiler_fpga_target(requested_target) || !(spec.arch_id == ARCH_X86_64() && spec.os_id == OS_LINUX()) {
         compiler_ll_usage_exit("--emit-loss-ledger and --max-loss: the loss ledger is recorded for the native x86-64 Linux target only, not for --target " + requested_target)
     }
-    if emit_seen { compiler_ll_check_paths(emit_path, out_path) }
+    compiler_ll_check_paths(emit_path, out_path, source_path)
+    compiler_ll_clear_outputs(emit_path, out_path, source_path)
     ll_set_version(compiler_version_line())
     ll_configure(emit_path, budget_rank, budget_bits)
 }
@@ -3515,7 +3586,7 @@ fn run_native_v2_compile_mode(args: ArgList, flag_index: i64) with IO, Mut, Pani
     let requested_target = compiler_mode_option_string(args, "-t", "--target", "native")
     // Pharos Live: configure recording once, before the source is read.
     if compiler_ll_any_option(args) {
-        compiler_ll_configure_build(args, flag_index, out_path, requested_target)
+        compiler_ll_configure_build(args, flag_index, out_path, requested_target, source_path)
     }
     let lean_cert_path = compiler_mode_option_string(args, "--emit-lean-cert", "--emit-lean-cert", "")
     compiler_storage_target(requested_target, lean_cert_path)

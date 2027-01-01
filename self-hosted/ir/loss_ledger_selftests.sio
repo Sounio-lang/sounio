@@ -554,7 +554,7 @@ fn ll_test_route(m: &! IrModule) -> i64 with IO, Mut, Panic, Div, Alloc {
     let c = ll_composed()
     if c.0 != 1 || c.1 != 53 { return ll_test_fail("route: composed grade must be rounding-shift") }
     let s1 = ll_render(hex, true, "v")
-    let e1 = "pharos-ledger\t2\ncompiler\tv\noptimize\t1\ncache\tbypassed\n" + h2 + "stage\t100\tfrontend\tcensus\tloss-free\t53\nstage\t110\tlowering\tcensus\trounding-shift\t53\nstage\t120\toptimizer\tevent\tloss-free\t53\nstage\t130\tcodegen\tcensus\tloss-free\t53\n" + "event\t111\tf32_cast_elided\t-1\t-1\t2\trounding-shift\t53\nevent\t3\tconst_fold\t0\t-1\t1\tloss-free\t53\n" + lits + "verdict\trounding-shift\t53\tbasis=census\tbudget=none\tADMITTED\n"
+    let e1 = "pharos-ledger\t2\ncompiler\tv\noptimize\t1\ncache\tbypassed\n" + h2 + "stage\t100\tfrontend\tcensus\tloss-free\t53\nstage\t110\tlowering\tcensus\trounding-shift\t53\nstage\t120\toptimizer\tevent\tloss-free\t53\nstage\t130\tcodegen\tcensus\tloss-free\t53\n" + "event\t111\tf32_carried_as_f64\t-1\t-1\t2\trounding-shift\t53\nevent\t3\tconst_fold\t0\t-1\t1\tloss-free\t53\n" + lits + "verdict\trounding-shift\t53\tbasis=census\tbudget=none\tADMITTED\n"
     if !str_eq(s1, e1) {
         print(s1)
         return ll_test_fail("route: ledger of a build with -O and a lowering event")
@@ -628,24 +628,123 @@ fn ll_test_refusal(m: &! IrModule) -> i64 with IO, Mut, Panic, Div, Alloc {
     ll_stage_event(113, -1, -1, 4, 0)
     ll_record_route_stages(false)
     if !ll_capacity_overflowed() || !ll_refused() { return ll_test_fail("refusal: overflow under unaccounted-silence") }
-    let t3 = ll_refusal_text()
-    if !str_eq(t3, "composed unaccounted-silence, budget unaccounted-silence; first offending event pass=ledger_overflow fn=-1 site=-1") {
+    // its first line says what happened, not "budget exceeded"
+    let t3 = ll_incomplete_line()
+    if !str_eq(t3, "error[E448]: the loss ledger overflowed its capacity of 1 event(s); the ledger is incomplete and the compilation is refused") {
         print(t3)
-        return ll_test_fail("refusal: overflow text")
+        return ll_test_fail("refusal: overflow line")
     }
     ll_configure("x", -1, 0)
     if ll_event_capacity() != 65536 { return ll_test_fail("refusal: ll_configure must restore the capacity") }
     ll_set_event_capacity(0)
     ll_set_event_capacity(65537)
     if ll_event_capacity() != 65536 { return ll_test_fail("refusal: out-of-range capacities are ignored") }
-    // an inconsistent ledger is refused too
+    if str_len(ll_incomplete_line()) != 0 { return ll_test_fail("refusal: a complete ledger has no incomplete line") }
+    // an inconsistent ledger is refused too: a lossy note outside any bracket
+    // leaves an event of no stage
     ll_note_lossy(1, 2, 53)
     ll_record_route_stages(true)
-    let t4 = ll_refusal_text()
-    if !ll_refused() || !str_eq(t4, "composed unaccounted-silence, budget none; first offending event pass=ledger_inconsistent fn=-1 site=-1") {
+    let t4 = ll_incomplete_line()
+    if !ll_refused() || !str_eq(t4, "error[E448]: the loss ledger is inconsistent: an event belongs to no stage of the route; the compilation is refused") {
         print(t4)
         return ll_test_fail("refusal: inconsistent ledger")
     }
+    // a loss-free note outside any bracket refuses as well
+    ll_configure("x", -1, 0)
+    ll_note_lossfree()
+    ll_record_route_stages(true)
+    let t5 = ll_incomplete_line()
+    if !ll_refused() || !str_eq(t5, "error[E448]: the loss ledger is inconsistent: a rewrite was noted outside any pass bracket; the compilation is refused") {
+        print(t5)
+        return ll_test_fail("refusal: loss-free note outside a bracket")
+    }
+    // a bracket that is opened and never closed
+    ll_configure("x", -1, 0)
+    ll_pass_begin(3, &(*m), 0)
+    ll_note_lossfree()
+    ll_record_route_stages(true)
+    let t6 = ll_incomplete_line()
+    if !ll_refused() || !str_eq(t6, "error[E448]: the loss ledger is inconsistent: a pass bracket was still open when the stages were recorded; the compilation is refused") {
+        print(t6)
+        return ll_test_fail("refusal: bracket left open")
+    }
+    // a bracket closed for another function
+    ll_configure("x", -1, 0)
+    ll_pass_begin(3, &(*m), 0)
+    ll_pass_end(3, &(*m), 1)
+    ll_record_route_stages(true)
+    let t7 = ll_incomplete_line()
+    if !ll_refused() || !str_eq(t7, "error[E448]: the loss ledger is inconsistent: a pass bracket was closed that was not open, or for another pass or function; the compilation is refused") {
+        print(t7)
+        return ll_test_fail("refusal: mismatched bracket")
+    }
+    ll_configure("", -1, 0)
+    0
+}
+
+// What the digest covers outside the sixteen slot arrays: the instruction's
+// name (length and bytes) and the function metadata a pass could change.  One
+// field at a time is changed between begin and end with no note; the result
+// must be unaccounted-silence for that pass and function.
+fn ll_poke_meta(m: &! IrModule, which: i64, at: i64, d: i64) with Mut, Panic, Div {
+    if which <= 6 {
+        var f = ir_fn_get(&(*m), 0)
+        if which == 0 { f.reg_count = f.reg_count + d }
+        if which == 1 { f.returns_float = f.returns_float + d }
+        if which == 2 { f.is_sret = f.is_sret + d }
+        if which == 3 { f.compile_strategy = f.compile_strategy + d }
+        if which == 4 { f.param_count = f.param_count + d }
+        if which == 5 { f.param_regs[0] = f.param_regs[0] + d }
+        if which == 6 { f.param_regs[63] = f.param_regs[63] + d }
+        ir_fn_set(&! (*m), 0, f)
+        return
+    }
+    let a = at as usize
+    if which == 7 { IR_A_NAME_LEN[a] = IR_A_NAME_LEN[a] + d }
+    if which == 8 {
+        let off = IR_A_NAME_OFF[a] as usize
+        IR_NAME_POOL[off] = ((IR_NAME_POOL[off] as i64) + d) as i8
+    }
+    if which == 9 { IR_A_NAME_OFF[a] = IR_A_NAME_OFF[a] + d }
+}
+
+fn ll_test_digest_meta(m: &! IrModule) -> i64 with IO, Mut, Panic, Div {
+    let at = ll_test_slot(&(*m), 0, 1)
+    let clean = ll_fn_digest(&(*m), 0)
+    ir_arena_put_name(at, make_name("abc"))
+    let named = ll_fn_digest(&(*m), 0)
+    if named == clean { return ll_test_fail("digest: giving an instruction a name must change it") }
+    var w: i64 = 0
+    while w < 10 {
+        ll_configure("t.ledger", -1, 0)
+        ll_pass_begin(3, &(*m), 0)
+        ll_poke_meta(&! (*m), w, at, 1)
+        ll_pass_end(3, &(*m), 0)
+        ll_poke_meta(&! (*m), w, at, -1)
+        if ll_event_count() != 1 || !ll_test_event(0, 3, 0, -1, 0, 5, 0) {
+            print("loss_ledger_self_test: a silent change of metadata field ")
+            print_int(w)
+            print(" is not unaccounted-silence\n")
+            return 1
+        }
+        if ll_fn_digest(&(*m), 0) != named {
+            print("loss_ledger_self_test: digest not restored after metadata field ")
+            print_int(w)
+            print("\n")
+            return 1
+        }
+        w = w + 1
+    }
+    // the same name written again at another pool offset is the same instruction
+    ll_configure("t.ledger", -1, 0)
+    ll_pass_begin(3, &(*m), 0)
+    IR_A_NAME_LEN[at as usize] = 0
+    ir_arena_put_name(at, make_name("abc"))
+    ll_pass_end(3, &(*m), 0)
+    if ll_event_count() != 0 { return ll_test_fail("digest: an equal name at another offset must not read as a change") }
+    IR_A_NAME_LEN[at as usize] = 0
+    if ll_fn_digest(&(*m), 0) != clean { return ll_test_fail("digest: not restored after the name tests") }
+    ll_configure("", -1, 0)
     0
 }
 
@@ -930,8 +1029,8 @@ fn ll_test_overflow_note(m: &! IrModule) -> i64 with IO, Mut, Panic, Div, Alloc 
         print(ll_overflow_note())
         return ll_test_fail("overflow note: literal positions")
     }
-    if !str_eq(ll_refusal_text(), "composed unaccounted-silence, budget unaccounted-silence; first offending event pass=ledger_overflow fn=-1 site=-1") {
-        return ll_test_fail("overflow note: refusal text")
+    if !str_eq(ll_incomplete_line(), "error[E448]: the loss ledger overflowed its set of float-literal positions (capacity 2); the ledger is incomplete and the compilation is refused") {
+        return ll_test_fail("overflow note: refusal line")
     }
     // the bracket stack
     ll_configure("x", -1, 0)
@@ -965,6 +1064,7 @@ pub fn ll_run_self_tests() -> i64 with IO, Mut, Panic, Div, Alloc {
     var m = ir_empty_module()
     ll_test_fill(&! m)
     failures = failures + ll_test_digest_covers(&! m)
+    failures = failures + ll_test_digest_meta(&! m)
     failures = failures + ll_test_brackets(&! m)
     failures = failures + ll_test_capacity_and_inactive(&! m)
     failures = failures + ll_test_verdict(&! m)

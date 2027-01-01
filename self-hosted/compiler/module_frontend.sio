@@ -10,7 +10,7 @@ use parser::parser::{parser_last_error_count, parser_reset_last_errors}
 use ir::ir::*
 use ir::opt_cleanup::{OcpCleanupModuleReceipt, opt_cleanup_module_inplace, OCP_SKIP_MASK, OCP_RESEARCH_EXACT_INTEGRAL_CENTER, OCP_RESEARCH_EXACT_CENTER_APPLICATIONS, OCP_RESEARCH_EXACT_CENTER_LAST_FUNCTION}
 use io::env::{read_env}
-use ir::loss_ledger::{ll_active, ll_set_silenced_pass, ll_render, ll_overflowed, ll_emit_path, ll_version, ll_events_clear, ll_record_route_stages, ll_sha256_file_hex, ll_refused, ll_refusal_text, ll_capacity_overflowed, ll_overflow_note, ll_set_event_capacity, LL_OUT_BAD}
+use ir::loss_ledger::{ll_active, ll_set_silenced_pass, ll_render, ll_overflowed, ll_emit_path, ll_version, ll_events_clear, ll_record_route_stages, ll_sha256_file_hex, ll_refused, ll_refusal_text, ll_incomplete_line, ll_set_event_capacity, LL_OUT_BAD}
 use lexer::span::{srcmap_note_stdlib_root, SRCMAP_N, SRCMAP_PATH_USED, SRCMAP_LS_USED, SRCMAP_STDROOT_LEN}
 use io::trace::{io_trace_i64_string}
 use check::evidence_rules::{evidence_import_reset, evidence_import_note}
@@ -296,26 +296,28 @@ fn module_frontend_ll_begin() with IO, Mut, Panic, Div, Alloc {
 
 // After the optimiser, before code generation: the stage records of the route,
 // and the decision. No event is reported after this point, so a compilation
-// over its budget (`--max-loss`), or one whose ledger is incomplete (capacity,
-// unbalanced brackets, an event that belongs to no stage), is refused here with
-// error[E448], before anything is written. False means refused; the caller
-// returns 1 and the process exits with status 1.
+// over its budget (`--max-loss`), or one whose ledger is incomplete (a capacity
+// exceeded, unbalanced brackets, an event that belongs to no stage), is refused
+// here with error[E448], before anything is written. The two cases have
+// different first lines: an incomplete ledger is not a budget decision, and its
+// line (assembled by the ledger) says what happened to the ledger. False means
+// refused; the caller returns 1 and the process exits with status 1. The driver
+// removed whatever was at the output and ledger paths before compiling, so a
+// refusal leaves neither file.
 fn module_frontend_ll_after_optimizer(optimize: bool) -> bool with IO, Mut, Panic, Div, Alloc {
     if !ll_active() { return true }
     ll_record_route_stages(optimize)
+    if ll_overflowed() {
+        print(ll_incomplete_line())
+        print("\n")
+        print("note: an incomplete ledger is unaccounted-silence; it is refused under every budget and without one, and nothing was written\n")
+        return false
+    }
     if ll_refused() {
         print("error[E448]: loss budget exceeded: ")
         print(ll_refusal_text())
         print("\n")
-        if ll_capacity_overflowed() {
-            print("note: ")
-            print(ll_overflow_note())
-            print("; an incomplete ledger is unaccounted-silence and is refused under every budget\n")
-        } else if ll_overflowed() {
-            print("note: the pass brackets of the loss ledger were unbalanced, or an event belongs to no stage; such a ledger is refused under every budget\n")
-        } else {
-            print("help: nothing was written; raise --max-loss to admit this loss, or remove its cause\n")
-        }
+        print("help: nothing was written; raise --max-loss to admit this loss, or remove its cause\n")
         return false
     }
     true
@@ -338,13 +340,17 @@ fn module_frontend_ll_abort(output_path: string) with IO, Mut, Panic, Div, Alloc
 
 // After code generation succeeded. Hashes the ELF by reading the finished file
 // back (whichever of the backend's writers produced it), renders the ledger,
-// and moves both files into place. On false nothing new is left on disk and the
-// files that were at the two paths before are untouched.
+// and moves both files into place. On false nothing is left at the output
+// path, at the ledger path or at either temporary path.
 fn module_frontend_ll_finish(output_path: string, optimize: bool) -> bool with IO, Mut, Panic, Div, Alloc {
     if !ll_active() { return true }
     let tmp_elf = output_path + ".pharos-tmp"
-    // The buffered writers leave mode 644; a recorded ELF is always 755.
-    let _mode = syscall6(90, tmp_elf, 493, 0, 0, 0, 0)
+    // The buffered writers leave mode 644; a recorded ELF is always executable:
+    // 755 under the process umask, as the streamed writer's open(2) gives it.
+    // umask(2) only swaps the mask, so it is read by setting it and put back.
+    let mask = syscall6(95, 0, 0, 0, 0, 0, 0)
+    let _restored = syscall6(95, mask, 0, 0, 0, 0, 0)
+    let _mode = syscall6(90, tmp_elf, 493 & (511 - (mask & 511)), 0, 0, 0, 0)
     let ledger_path = ll_emit_path()
     if str_len(ledger_path) == 0 {
         if syscall6(82, tmp_elf, output_path, 0, 0, 0, 0) != 0 {
@@ -370,6 +376,8 @@ fn module_frontend_ll_finish(output_path: string, optimize: bool) -> bool with I
     }
     let tmp_ledger = ledger_path + ".pharos-tmp"
     let text_len = str_len(text)
+    // A stale temporary would lend the ledger its mode.
+    let _stale = syscall6(87, tmp_ledger, 0, 0, 0, 0, 0)
     let wr = write_file(tmp_ledger, text, text_len)
     if wr < 0 || file_size(tmp_ledger) != text_len {
         let _u3 = syscall6(87, tmp_ledger, 0, 0, 0, 0, 0)

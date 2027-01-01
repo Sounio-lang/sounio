@@ -20,7 +20,9 @@
 #      an ordinary build has warmed both, a recording build writes the same
 #      ledger as a build with no cache, and does not touch the cache directory
 #      (Review Focus 5);
-#   7. the three lowering events: an `as f32` cast (111, rounding-shift), a
+#   7. the three lowering events: the type f32 carried as f64 (111,
+#      rounding-shift; here through an `as f32` cast, in section 12 through
+#      declarations with no cast), a
 #      Knowledge binary operation (112) and a Knowledge constructor with a
 #      provenance argument (113), both provenance-collapse; the grade of stage
 #      110 is the composition of its events;
@@ -41,6 +43,16 @@
 #      property bound, the three numbers of a study, a `require` threshold, an
 #      audit metric; and the parser sources still have the float-literal sites
 #      this gate knows, so that a new consumer cannot appear unnoticed.
+#
+#  12. findings of the independent review of 2027-01-01: every f32 declaration
+#      reports event 111, not only `as f32`; arguments after `--` are the
+#      program's and are not read as ledger options; the ledger path is not
+#      the source file; while recording, an existing output or ledger path
+#      must be a regular file (no symbolic link, no device); the recorded ELF
+#      honours the umask; stale .pharos-tmp files are not reused; the launcher
+#      refuses a ledger option for a compiler binary that would ignore it, for
+#      the legacy engine and for `run`, applies the path rules before it
+#      removes anything, and leaves no old ledger behind a failed build.
 #
 # Usage: bash scripts/ci/pharos_live_emission_gate.sh [--madaros PATH]
 # PATH is a raw Madaros binary (bin/madaros refuses -O, bin/madaros:682).
@@ -284,7 +296,7 @@ lowering_event() {
   [[ "${n}" -ge 1 ]] || { cat "${L}" >&2; gate_fail "${tag}: no event ${pass} (${pname}) graded ${grade} ${bits}"; }
 }
 
-lowering_event f32 111 f32_cast_elided rounding-shift 53
+lowering_event f32 111 f32_carried_as_f64 rounding-shift 53
 [[ "$(stages "${TMP}/f32.ledger" | awk -F'\t' '$2==110 {print $4 "\t" $5 "\t" $6}')" == $'census\trounding-shift\t53' ]] \
   || { stages "${TMP}/f32.ledger" >&2; gate_fail "f32: stage 110 must be census, rounding-shift, 53"; }
 [[ "$(tail -n1 "${TMP}/f32.ledger")" == $'verdict\trounding-shift\t53\tbasis=census\tbudget=none\tADMITTED' ]] \
@@ -621,5 +633,202 @@ site_census items.sio 'study_parse_name_f64(' 2
 grep -v '^[[:space:]]*//' self-hosted/parser/parser.sio | grep -A3 -F 'tok.float_value = parser_parse_float_token(' | grep -qF 'parser_ll_note_float(self.pos, true)' \
   || gate_fail "literal census: Parser::current() no longer notes the literal right after it converts the token"
 
-echo "PHAROS_LIVE_EMISSION_GATE_OK ledgers=10 usage_errors=10 lowering_events=3 cache_bypass=1 literal_sections=4 literal_sites=12 small_elf_mode_without_flag=${TINY_PLAIN_MODE} madaros=${MADAROS}"
+# --- 12. Review findings: f32 without a cast, arguments after --, paths, launcher ---
+
+# R3. The type f32 is carried as f64 wherever it is declared, not only where it
+# is spelled `as f32`: a binding, a parameter, arithmetic, a struct field. This
+# program has no `as f32`; each line prints the f64 bits of 0.1 (or of
+# 0.1 + 0.1 + 0.1 in f64), which binary32 rounding would have changed.
+cat > "${TMP}/f32decl.sio" <<'EOF'
+fn show(tag: i64, x: f64) with IO, Mut, Panic, Div {
+    print_int(tag)
+    print(" ")
+    print_int(f64_to_bits(x) as i64)
+    print("\n")
+}
+
+fn narrow(x: f32) -> f32 { x }
+
+struct P { a: f32 }
+
+fn main() -> i64 with IO, Mut, Panic, Div {
+    let x: f32 = 0.1
+    show(1, x as f64)
+    let y: f32 = narrow(0.1)
+    show(2, y as f64)
+    let s: f32 = x + x + x
+    show(3, s as f64)
+    let p = P { a: 0.1 }
+    show(4, p.a as f64)
+    0
+}
+EOF
+lowering_event f32decl 111 f32_carried_as_f64 rounding-shift 53
+chmod +x "${TMP}/f32decl.elf"
+[[ "$("${TMP}/f32decl.elf" | head -n1)" == "1 4591870180066957722" ]] \
+  || gate_fail "f32decl: the program no longer prints the f64 bits of 0.1 for an f32 binding; the event 111 may be stale"
+# One declaration shape at a time.
+f32_shape() {  # TAG BODY...
+  local tag="$1"; shift
+  printf '%s\n' "$@" > "${TMP}/${tag}.sio"
+  ok_build "${tag}" "${TMP}/${tag}.sio" "${TMP}/${tag}.elf" --emit-loss-ledger "${TMP}/${tag}.ledger"
+  [[ -n "$(events "${TMP}/${tag}.ledger" | awk -F'\t' '$2==111 && $3=="f32_carried_as_f64" && $7=="rounding-shift"')" ]] \
+    || { cat "${TMP}/${tag}.ledger" >&2; gate_fail "${tag}: an f32 declaration produced no event 111"; }
+}
+f32_shape f32.let    'fn main() -> i64 {' '    let x: f32 = 0.1' '    if (x as f64) > 0.0 { return 0 }' '    1' '}'
+f32_shape f32.param  'fn pos(x: f32) -> i64 { if (x as f64) > 0.0 { 0 } else { 1 } }' 'fn main() -> i64 {' '    pos(0.1)' '}'
+f32_shape f32.field  'struct P { a: f32 }' 'fn main() -> i64 {' '    let p = P { a: 0.1 }' '    if (p.a as f64) > 0.0 { return 0 }' '    1' '}'
+f32_shape f32.array  'fn main() -> i64 {' '    let a: [f32; 2] = [0.1, 0.2]' '    if (a[0] as f64) > 0.0 { return 0 }' '    1' '}'
+f32_shape f32.alias  'type R = f32' 'fn main() -> i64 {' '    let x: R = 0.1' '    if (x as f64) > 0.0 { return 0 }' '    1' '}'
+f32_shape f32.global 'var G: f32 = 0.1' 'fn main() -> i64 {' '    if (G as f64) > 0.0 { return 0 }' '    1' '}'
+# A program with no f32 anywhere reports none.
+[[ -z "$(events "${TMP}/c01.ledger" | awk -F'\t' '$2==111')" ]] || gate_fail "c01: an event 111 in a program without f32"
+
+# R5. Arguments after `--` belong to the program that `run` starts.
+cat > "${TMP}/args.sio" <<'EOF'
+fn main() -> i64 with IO, Mut, Panic, Div, Alloc {
+    print_int(arg_count())
+    print("\n")
+    var i: i64 = 0
+    while i < arg_count() {
+        print(get_arg(i))
+        print("\n")
+        i = i + 1
+    }
+    0
+}
+EOF
+raw r5.run run "${TMP}/args.sio" -o "${TMP}/args.elf" -- --max-loss=3 hello
+[[ "${RC}" -eq 0 ]] || { tail -6 "${TMP}/r5.run.log" >&2; gate_fail "r5: 'run SRC -- --max-loss=3 hello' was refused (exit ${RC}); arguments after -- are the program's"; }
+[[ "$(tail -n3 "${TMP}/r5.run.log")" == $'2\n--max-loss=3\nhello' ]] \
+  || { tail -6 "${TMP}/r5.run.log" >&2; gate_fail "r5: the program did not receive its two arguments"; }
+# Before `--` it is still a ledger option, and `run` has none.
+usage_error r5.before "" "build" run "${TMP}/args.sio" -o "${TMP}/args2.elf" --max-loss=loss-free -- hello
+
+# R6a. The ledger path is not the source file, by name or by another name.
+cp "${C01}" "${TMP}/src6.sio"
+ln "${TMP}/src6.sio" "${TMP}/src6.hardlink"
+usage_error r6a.name "${TMP}/r6.elf" "source file" build "${TMP}/src6.sio" --target native -o "${TMP}/r6.elf" --emit-loss-ledger "${TMP}/src6.sio"
+usage_error r6a.link "${TMP}/r6.elf" "source file" build "${TMP}/src6.sio" --target native -o "${TMP}/r6.elf" --emit-loss-ledger "${TMP}/src6.hardlink"
+# Nor is the output: while recording, what is at the output path is removed
+# before compiling.
+usage_error r6a.out "" "source file" build "${TMP}/src6.sio" --target native -o "${TMP}/src6.sio" --max-loss=loss-free
+usage_error r6a.outlink "" "source file" build "${TMP}/src6.sio" --target native -o "${TMP}/src6.hardlink" --emit-loss-ledger "${TMP}/r6.ledger"
+cmp -s "${TMP}/src6.sio" "${C01}" || gate_fail "r6a: the source file was changed by a refused command line"
+
+# R6b. While recording, files are written by rename: an existing output or
+# ledger path must be a regular file.
+printf 'target\n' > "${TMP}/real6.out"
+ln -s real6.out "${TMP}/link6.out"
+ln -s nowhere6 "${TMP}/dangling6"
+usage_error r6b.outlink "" "symbolic link" build "${C01}" --target native -o "${TMP}/link6.out" --max-loss=loss-free
+usage_error r6b.ledlink "${TMP}/r6.elf" "symbolic link" build "${C01}" --target native -o "${TMP}/r6.elf" --emit-loss-ledger "${TMP}/link6.out"
+usage_error r6b.dangling "" "symbolic link" build "${C01}" --target native -o "${TMP}/dangling6" --max-loss=loss-free
+usage_error r6b.devnull "" "not a regular file" build "${C01}" --target native -o /dev/null --max-loss=loss-free
+usage_error r6b.devnull.l "${TMP}/r6.elf" "not a regular file" build "${C01}" --target native -o "${TMP}/r6.elf" --emit-loss-ledger /dev/null
+usage_error r6b.dir "" "not a regular file" build "${C01}" --target native -o "${TMP}/adir" --max-loss=loss-free
+[[ -L "${TMP}/link6.out" && "$(cat "${TMP}/real6.out")" == "target" && -L "${TMP}/dangling6" && ! -e "${TMP}/nowhere6" ]] \
+  || gate_fail "r6b: a refused command line changed a symbolic link or its target"
+# Without a ledger option the rule does not apply: nothing about an ordinary
+# build changes.
+raw r6b.plain build "${C01}" --target native -o /dev/null
+[[ "${RC}" -eq 0 ]] || gate_fail "r6b: an ordinary build to /dev/null fails (exit ${RC}); the path rule must apply to recording builds only"
+
+# R6c. The recorded ELF gets mode 755 under the process umask, as an ordinary
+# streamed ELF does; the small (buffered) one too, which unrecorded is 644.
+(
+  umask 027
+  timeout 300 "${MADAROS}" build "${C01}" --target native -o "${TMP}/um.plain.elf" > "${TMP}/um.plain.log" 2>&1
+  timeout 300 "${MADAROS}" build "${C01}" --target native -o "${TMP}/um.rec.elf" --emit-loss-ledger "${TMP}/um.rec.ledger" > "${TMP}/um.rec.log" 2>&1
+  timeout 300 "${MADAROS}" build "${TMP}/tiny.sio" --target native -o "${TMP}/um.tiny.elf" --max-loss=loss-free > "${TMP}/um.tiny.log" 2>&1
+) || gate_fail "r6c: a build under umask 027 failed"
+[[ "$(stat -c %a "${TMP}/um.plain.elf")" == "750" ]] || gate_fail "r6c: the premise changed: an ordinary streamed ELF under umask 027 has mode $(stat -c %a "${TMP}/um.plain.elf"), expected 750"
+[[ "$(stat -c %a "${TMP}/um.rec.elf")" == "750" ]] || gate_fail "r6c: a recorded ELF under umask 027 has mode $(stat -c %a "${TMP}/um.rec.elf"), expected 750"
+[[ "$(stat -c %a "${TMP}/um.tiny.elf")" == "750" ]] || gate_fail "r6c: a small recorded ELF under umask 027 has mode $(stat -c %a "${TMP}/um.tiny.elf"), expected 750"
+[[ "$(stat -c %a "${TMP}/um.rec.ledger")" == "640" ]] || gate_fail "r6c: the ledger under umask 027 has mode $(stat -c %a "${TMP}/um.rec.ledger"), expected 640"
+
+# R6d. Stale temporaries are removed, not reused: the ledger does not inherit
+# the mode of an old <ledger>.pharos-tmp.
+printf 'stale\n' > "${TMP}/st.elf.pharos-tmp"; chmod 600 "${TMP}/st.elf.pharos-tmp"
+printf 'stale\n' > "${TMP}/st.ledger.pharos-tmp"; chmod 600 "${TMP}/st.ledger.pharos-tmp"
+( umask 022; timeout 300 "${MADAROS}" build "${C01}" --target native -o "${TMP}/st.elf" --emit-loss-ledger "${TMP}/st.ledger" > "${TMP}/st.log" 2>&1 ) \
+  || gate_fail "r6d: the build failed over stale temporaries"
+bound "${TMP}/st.ledger" "${TMP}/st.elf" r6d
+[[ "$(stat -c %a "${TMP}/st.ledger")" == "644" ]] || gate_fail "r6d: the ledger has mode $(stat -c %a "${TMP}/st.ledger"); it inherited a stale temporary's mode"
+[[ ! -e "${TMP}/st.elf.pharos-tmp" && ! -e "${TMP}/st.ledger.pharos-tmp" ]] || gate_fail "r6d: a temporary file was left behind"
+
+# R2. The launcher forwards a ledger option only to a compiler that implements
+# it. A binary that predates the ledger ignores unknown options: it would
+# compile, exit 0, write no ledger and refuse nothing. OLD is the compiler
+# under test with the two messages the launcher probes for made unfindable; it
+# stands for any binary without them.
+OLD="${TMP}/old_raw"
+perl -0pe 's/--emit-loss-ledger requires a path/--emit-loss-ledger requires_a_path/g; s/is not a loss grade; the grades are loss-free/is_not a loss grade; the grades are loss-free/g' "${MADAROS}" > "${OLD}"
+chmod +x "${OLD}"
+[[ "$(stat -c %s "${OLD}")" == "$(stat -c %s "${MADAROS}")" ]] || gate_fail "r2: could not prepare the stand-in for an old compiler"
+if grep -aqF -- '--emit-loss-ledger requires a path' "${OLD}"; then gate_fail "r2: the stand-in still carries the probed message"; fi
+# launcher TAG WANT_RC RAW ARGS...  (bin/souc)
+launcher() {
+  local tag="$1" want="$2" rawbin="$3"; shift 3
+  local rc=0
+  MADAROS_RAW_BIN="${rawbin}" ./bin/souc "$@" > "${TMP}/${tag}.log" 2>&1 || rc=$?
+  [[ "${rc}" -eq "${want}" ]] || { tail -8 "${TMP}/${tag}.log" >&2; gate_fail "${tag}: bin/souc $* exited ${rc}, expected ${want}"; }
+}
+launcher r2.emit 2 "${OLD}" compile "${C01}" -o "${TMP}/r2.elf" --emit-loss-ledger "${TMP}/r2.ledger"
+grep -qF "predates the loss ledger" "${TMP}/r2.emit.log" && grep -qF "${OLD}" "${TMP}/r2.emit.log" \
+  || { tail -4 "${TMP}/r2.emit.log" >&2; gate_fail "r2.emit: the refusal must name the binary and say it predates the loss ledger"; }
+launcher r2.budget 2 "${OLD}" compile "${C01}" -o "${TMP}/r2.elf" --max-loss=loss-free
+launcher r2.both 2 "${OLD}" build "${C01}" -o "${TMP}/r2.elf" --emit-loss-ledger "${TMP}/r2.ledger" --max-loss loss-free
+[[ ! -e "${TMP}/r2.elf" && ! -e "${TMP}/r2.ledger" ]] || gate_fail "r2: a refused launcher call wrote a file"
+# The raw pass-through of bin/madaros is guarded the same way.
+prc=0
+MADAROS_RAW_BIN="${OLD}" ./bin/madaros --native-v2-compile "${C01}" -o "${TMP}/r2.pt.elf" --max-loss=loss-free > "${TMP}/r2.pt.log" 2>&1 || prc=$?
+[[ "${prc}" -eq 2 && ! -e "${TMP}/r2.pt.elf" ]] || { tail -4 "${TMP}/r2.pt.log" >&2; gate_fail "r2.pt: the pass-through handed a ledger option to a binary without the ledger (exit ${prc})"; }
+# Without a ledger option the same binary is used as before.
+launcher r2.plain 0 "${OLD}" compile "${C01}" -o "${TMP}/r2.plain.elf"
+cmp -s "${TMP}/r2.plain.elf" "${TMP}/c01.plain.elf" || gate_fail "r2.plain: the stand-in compiler does not build the same ELF"
+# The committed prebuilt, when it is one that predates the ledger.
+PREBUILT="${REPO_ROOT}/bin/madaros-linux-x86_64"
+prebuilt_checked=0
+if [[ -x "${PREBUILT}" ]] && ! grep -aqF -- '--emit-loss-ledger requires a path' "${PREBUILT}"; then
+  launcher r2.prebuilt 2 "${PREBUILT}" compile "${C01}" -o "${TMP}/r2.pre.elf" --emit-loss-ledger "${TMP}/r2.pre.ledger" --max-loss=loss-free
+  [[ ! -e "${TMP}/r2.pre.elf" && ! -e "${TMP}/r2.pre.ledger" ]] || gate_fail "r2.prebuilt: a refused launcher call wrote a file"
+  prebuilt_checked=1
+fi
+# The legacy engine has no ledger; its option loop used to drop the options.
+LEAN="${REPO_ROOT}/bin/souc-lean-single-x86_64"
+lean_checked=0
+if [[ -x "${LEAN}" ]]; then
+  for opt in "--max-loss=loss-free" "--emit-loss-ledger ${TMP}/r2.lean.ledger"; do
+    lrc=0
+    # shellcheck disable=SC2086
+    SOUNIO_SOUC_ENGINE=lean_single ./bin/souc compile "${C01}" -o "${TMP}/r2.lean.elf" ${opt} > "${TMP}/r2.lean.log" 2>&1 || lrc=$?
+    [[ "${lrc}" -ne 0 && ! -e "${TMP}/r2.lean.elf" && ! -e "${TMP}/r2.lean.ledger" ]] \
+      || { tail -4 "${TMP}/r2.lean.log" >&2; gate_fail "r2.lean: the legacy engine accepted '${opt}' (exit ${lrc}) and ignored it"; }
+    grep -qF "loss-ledger option" "${TMP}/r2.lean.log" || gate_fail "r2.lean: the refusal of '${opt}' does not say why"
+  done
+  lean_checked=1
+fi
+# `run` through the launcher: a ledger option before -- is refused, naming
+# build; after -- it is the program's argument.
+launcher r2.run 2 "${MADAROS}" run "${TMP}/args.sio" --max-loss=3
+grep -qF "build" "${TMP}/r2.run.log" || gate_fail "r2.run: the refusal does not name the build verb"
+launcher r2.run.ok 0 "${MADAROS}" run "${TMP}/args.sio" -- --max-loss=3 hello
+[[ "$(tail -n3 "${TMP}/r2.run.ok.log")" == $'2\n--max-loss=3\nhello' ]] \
+  || { tail -6 "${TMP}/r2.run.ok.log" >&2; gate_fail "r2.run.ok: the program did not receive its arguments through the launcher"; }
+# The launcher removes the output before every build, so it applies the path
+# rules itself, before it removes anything.
+launcher r6.l.link 2 "${MADAROS}" compile "${C01}" -o "${TMP}/link6.out" --max-loss=loss-free
+[[ -L "${TMP}/link6.out" && "$(cat "${TMP}/real6.out")" == "target" ]] || gate_fail "r6.l.link: the launcher removed or replaced a symbolic link given as output"
+launcher r6.l.src 2 "${MADAROS}" compile "${TMP}/src6.sio" -o "${TMP}/r6.l.elf" --emit-loss-ledger "${TMP}/src6.hardlink"
+cmp -s "${TMP}/src6.sio" "${C01}" && [[ -e "${TMP}/src6.hardlink" ]] || gate_fail "r6.l.src: the launcher removed or changed the source file given as ledger path"
+# And it cannot leave an old ledger beside a missing ELF.
+printf 'old\n' > "${TMP}/r4.l.elf"; printf 'old\n' > "${TMP}/r4.l.ledger"
+lrc=0
+MADAROS_RAW_BIN="${MADAROS}" ./bin/souc compile "${C01}" -o "${TMP}/r4.l.elf" --emit-loss-ledger "${TMP}/r4.l.ledger" --max-loss=bogus \
+  > "${TMP}/r4.l.log" 2>&1 || lrc=$?
+[[ "${lrc}" -ne 0 ]] || gate_fail "r4.l: the launcher accepted --max-loss=bogus"
+[[ ! -e "${TMP}/r4.l.elf" && ! -e "${TMP}/r4.l.ledger" ]] || gate_fail "r4.l: after a failed launcher build an old ELF or an old ledger is still there"
+
+echo "PHAROS_LIVE_EMISSION_GATE_OK ledgers=10 usage_errors=10 lowering_events=3 cache_bypass=1 literal_sections=4 literal_sites=12 small_elf_mode_without_flag=${TINY_PLAIN_MODE} f32_shapes=7 path_rules=11 launcher_checks=11 prebuilt_checked=${prebuilt_checked} lean_single_checked=${lean_checked} madaros=${MADAROS}"
 gate_pass "pharos_live_emission_gate"

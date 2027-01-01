@@ -14,20 +14,27 @@
 #      (--max-loss=<g>, --max-loss <g>);
 #   2. a budget without --emit-loss-ledger records and writes no ledger;
 #   3. a silenced reporter (SOUNIO_LOSS_LEDGER_SILENCE_PASS, which changes the
-#      report only) is refused under --max-loss=loss-free; no ELF, no ledger,
-#      no temporary file; a file that was at the output path, and a ledger that
-#      was at the ledger path, are untouched (bytes and mode);
+#      report only) is refused under --max-loss=loss-free; afterwards there is
+#      no ELF, no ledger and no temporary file, ALSO when an ELF, a ledger or
+#      both were there before: an old pair left in place would still verify
+#      together after the refusal (independent review, 2027-01-01). The same
+#      holds for a compilation that fails for another reason once the command
+#      line was accepted (a type error). A usage error touches nothing;
 #   4. --max-loss=unaccounted-silence admits the silenced build;
-#   5. real losses: an `as f32` cast is refused under loss-free and admitted
-#      under rounding-shift and under precision-demotion:24; the research
+#   5. real losses: an `as f32` cast, and f32 declarations with no cast, are
+#      refused under loss-free and admitted under rounding-shift and under
+#      precision-demotion:24; a float `b + a` merged into `a + b` by cse is
+#      refused under loss-free and admitted under rounding-shift; the research
 #      reassociation is refused under rounding-shift and admitted under
 #      reassociation; the diagnostic names the pass;
 #   6. a grade the checker's parse_grade rejects is a usage error before
 #      anything is compiled (Review Focus 2), as are a missing value, a
 #      misspelt option and the option given twice;
-#   7. ledger overflow refuses with E448 and names the capacity, with and
-#      without a budget (Review Focus 3), shown by lowering the capacity with
-#      SOUNIO_LOSS_LEDGER_TEST_CAPACITY=1;
+#   7. ledger overflow refuses with E448, with and without a budget (Review
+#      Focus 3), shown by lowering the capacity with
+#      SOUNIO_LOSS_LEDGER_TEST_CAPACITY=1; its first line says that the ledger
+#      overflowed, which structure and its capacity, and does not say "budget
+#      exceeded";
 #   8. the option is forwarded by bin/souc compile and refused outside `build`.
 #
 # Usage: bash scripts/ci/pharos_live_refusal_gate.sh [--madaros PATH]
@@ -98,8 +105,9 @@ DIAG_RE="^error\\[${CODE}\\]: loss budget exceeded: composed [a-z-]+(:[0-9]+)?, 
 # refused TAG OUT [ENV=VAL ...] -- ARGS...
 #   A refusal by the loss budget: class REFUSED (exit 1..123, a diagnostic, no
 #   artifact at OUT), the code, exit status 1 exactly, and the diagnostic line
-#   in the documented shape. OUT may be empty when a file is expected to remain
-#   at the output path; the caller then checks that file itself.
+#   in the documented shape (REFUSAL_RE; the budget shape unless a section
+#   sets the shape of an incomplete ledger).
+REFUSAL_RE="${DIAG_RE}"
 refused() {
   local tag="$1" out="$2"; shift 2
   raw "${tag}" "$@"
@@ -108,7 +116,9 @@ refused() {
     gate_fail "${tag}: expected a refusal with ${CODE}, got $(sounio_refusal_reason)"
   fi
   [[ "${RC}" -eq 1 ]] || gate_fail "${tag}: a budget refusal must exit 1, got ${RC}"
-  [[ "$(grep -cE "${DIAG_RE}" "${TMP}/${tag}.log")" -eq 1 ]] \
+  [[ "$(grep -c "error\[${CODE}\]" "${TMP}/${tag}.log")" -eq 1 ]] \
+    || { grep -n "${CODE}" "${TMP}/${tag}.log" >&2 || true; gate_fail "${tag}: expected exactly one ${CODE} line"; }
+  [[ "$(grep -cE "${REFUSAL_RE}" "${TMP}/${tag}.log")" -eq 1 ]] \
     || { grep -n "${CODE}" "${TMP}/${tag}.log" >&2 || true; gate_fail "${tag}: expected exactly one ${CODE} line in the documented shape"; }
   # The decision is taken before code generation: nothing was emitted.
   if grep -qE 'native_v2_compile: emitted|^Written to |Loss ledger written' "${TMP}/${tag}.log"; then
@@ -192,16 +202,47 @@ diag sil | grep -q 'composed unaccounted-silence, budget loss-free; first offend
 # The same without a ledger path.
 refused sil.nol "${X}" SOUNIO_LOSS_LEDGER_SILENCE_PASS=11 -- build "${C04}" --target native -o "${X}" -O --max-loss=loss-free
 nothing_left sil.nol "${X}" "${X}.pharos-tmp"
-# Files that were there before the refused run are untouched.
-printf 'old elf bytes\n' > "${X}"; chmod 640 "${X}"
-printf 'old ledger bytes\n' > "${L}"; chmod 600 "${L}"
-old_elf="$(sha_of "${X}")"; old_ledger="$(sha_of "${L}")"
-refused sil.keep "" SOUNIO_LOSS_LEDGER_SILENCE_PASS=11 -- build "${C04}" --target native -o "${X}" -O --max-loss=loss-free --emit-loss-ledger "${L}"
-[[ "$(sha_of "${X}")" == "${old_elf}" && "$(stat -c %a "${X}")" == "640" ]] \
-  || gate_fail "sil.keep: the file at the output path was changed by a refused compilation"
-[[ "$(sha_of "${L}")" == "${old_ledger}" && "$(stat -c %a "${L}")" == "600" ]] \
-  || gate_fail "sil.keep: the file at the ledger path was changed by a refused compilation"
-nothing_left sil.keep "${X}.pharos-tmp" "${L}.pharos-tmp"
+# A refused compilation leaves neither file, whatever was there before. The
+# pair planted here is a real one (an admitted ELF and its ledger): left in
+# place it would still verify as ADMITTED after the refusal.
+plant_pair() {  # which: elf | ledger | both
+  rm -f "${X}" "${L}"
+  case "$1" in
+    elf)    cp "${TMP}/c04.eq.elf" "${X}" ;;
+    ledger) cp "${TMP}/c04.eq.ledger" "${L}" ;;
+    both)   cp "${TMP}/c04.eq.elf" "${X}"; cp "${TMP}/c04.eq.ledger" "${L}" ;;
+  esac
+}
+for which in elf ledger both; do
+  plant_pair "${which}"
+  refused "sil.old.${which}" "${X}" SOUNIO_LOSS_LEDGER_SILENCE_PASS=11 -- build "${C04}" --target native -o "${X}" -O --max-loss=loss-free --emit-loss-ledger "${L}"
+  nothing_left "sil.old.${which}" "${X}" "${L}" "${X}.pharos-tmp" "${L}.pharos-tmp"
+done
+# With a budget and no ledger path, the old ELF goes; a file the command line
+# does not name is not touched.
+plant_pair both
+refused sil.old.nol "${X}" SOUNIO_LOSS_LEDGER_SILENCE_PASS=11 -- build "${C04}" --target native -o "${X}" -O --max-loss=loss-free
+nothing_left sil.old.nol "${X}" "${X}.pharos-tmp"
+cmp -s "${L}" "${TMP}/c04.eq.ledger" || gate_fail "sil.old.nol: a file that is not named on the command line was changed"
+# A compilation that fails for another reason after the command line was
+# accepted leaves neither file either.
+cat > "${TMP}/typeerr.sio" <<'EOF'
+fn main() -> i64 with IO {
+    let x: i64 = 1.5
+    0
+}
+EOF
+plant_pair both
+raw typeerr -- build "${TMP}/typeerr.sio" --target native -o "${X}" --emit-loss-ledger "${L}" --max-loss=loss-free
+sounio_classify_compile "${RC}" "${TMP}/typeerr.log" "${X}"
+[[ "${SOUNIO_CC_CLASS}" == "REFUSED" ]] || gate_fail "typeerr: expected the type error to be refused, got $(sounio_refusal_reason)"
+nothing_left typeerr "${X}" "${L}" "${X}.pharos-tmp" "${L}.pharos-tmp"
+# A usage error touches nothing: bytes and modes stay.
+plant_pair both
+chmod 640 "${X}"; chmod 600 "${L}"
+usage_error sil.usage "" "bogus" build "${C04}" --target native -o "${X}" -O --max-loss=bogus --emit-loss-ledger "${L}"
+cmp -s "${X}" "${TMP}/c04.eq.elf" && cmp -s "${L}" "${TMP}/c04.eq.ledger" && [[ "$(stat -c %a "${X}")" == "640" && "$(stat -c %a "${L}")" == "600" ]] \
+  || gate_fail "sil.usage: a usage error changed a file at the output or ledger path"
 rm -f "${X}" "${L}"
 
 # --- 4. unaccounted-silence admits it -------------------------------------------------
@@ -229,12 +270,51 @@ admitted f32.plain "${TMP}/f32.plain.elf" -- build "${TMP}/f32.sio" --target nat
 X="${TMP}/f32.elf"; L="${TMP}/f32.ledger"
 refused f32 "${X}" -- build "${TMP}/f32.sio" --target native -o "${X}" --max-loss=loss-free --emit-loss-ledger "${L}"
 nothing_left f32 "${X}" "${L}" "${X}.pharos-tmp" "${L}.pharos-tmp"
-[[ "$(diag f32)" == "error[${CODE}]: loss budget exceeded: composed rounding-shift, budget loss-free; first offending event pass=f32_cast_elided fn=-1 site=-1" ]] \
+[[ "$(diag f32)" == "error[${CODE}]: loss budget exceeded: composed rounding-shift, budget loss-free; first offending event pass=f32_carried_as_f64 fn=-1 site=-1" ]] \
   || { diag f32 >&2; gate_fail "f32: unexpected diagnostic"; }
 admitted f32.pd "${X}" -- build "${TMP}/f32.sio" --target native -o "${X}" --max-loss=precision-demotion:24 --emit-loss-ledger "${L}"
 [[ "$(verdict "${L}")" == $'verdict\trounding-shift\t53\tbasis=census\tbudget=precision-demotion:24\tADMITTED' ]] \
   || gate_fail "f32.pd: verdict line is '$(verdict "${L}")'"
 cmp -s "${X}" "${TMP}/f32.plain.elf" || gate_fail "f32.pd: the ELF differs between two admitted builds"
+rm -f "${X}" "${L}"
+
+# f32 declared, never cast to f32: the same loss, the same refusal.
+cat > "${TMP}/f32decl.sio" <<'EOF'
+fn narrow(x: f32) -> f32 { x }
+
+struct P { a: f32 }
+
+fn main() -> i64 with IO, Mut, Panic, Div {
+    let x: f32 = 0.1
+    let y: f32 = narrow(0.1)
+    let s: f32 = x + x + y
+    let p = P { a: 0.1 }
+    print_int(f64_to_bits((s as f64) + (p.a as f64)) as i64)
+    print("\n")
+    0
+}
+EOF
+X="${TMP}/f32decl.elf"; L="${TMP}/f32decl.ledger"
+refused f32decl "${X}" -- build "${TMP}/f32decl.sio" --target native -o "${X}" --max-loss=loss-free --emit-loss-ledger "${L}"
+nothing_left f32decl "${X}" "${L}"
+diag f32decl | grep -q 'composed rounding-shift, budget loss-free; first offending event pass=f32_carried_as_f64 fn=-1 site=-1$' \
+  || { diag f32decl >&2; gate_fail "f32decl: unexpected diagnostic"; }
+admitted f32decl.adm "${X}" -- build "${TMP}/f32decl.sio" --target native -o "${X}" --max-loss=rounding-shift
+rm -f "${X}"
+
+# A float `b + a` merged into an earlier `a + b` by the common-subexpression
+# pass: the bits of a NaN result change, and the ledger says so.
+C13=tests/pharos_live/corpus/c13_nan_payload_commute.sio
+require_file "${C13}"
+X="${TMP}/c13.elf"; L="${TMP}/c13.ledger"
+refused c13 "${X}" -- build "${C13}" --target native -o "${X}" -O --max-loss=loss-free --emit-loss-ledger "${L}"
+nothing_left c13 "${X}" "${L}"
+diag c13 | grep -qE 'composed rounding-shift, budget loss-free; first offending event pass=cse fn=[0-9]+ site=[0-9]+$' \
+  || { diag c13 >&2; gate_fail "c13: the diagnostic does not name cse with its site"; }
+admitted c13.adm "${X}" -- build "${C13}" --target native -o "${X}" -O --max-loss=rounding-shift --emit-loss-ledger "${L}"
+[[ "$(verdict "${L}" | cut -f2,5)" == $'rounding-shift\tbudget=rounding-shift' ]] || gate_fail "c13.adm: verdict line is '$(verdict "${L}")'"
+# Without -O the merge does not happen and the program is within loss-free.
+admitted c13.noopt "${TMP}/c13.noopt.elf" -- build "${C13}" --target native -o "${TMP}/c13.noopt.elf" --max-loss=loss-free
 rm -f "${X}" "${L}"
 
 X="${TMP}/fix.elf"; L="${TMP}/fix.ledger"
@@ -267,15 +347,23 @@ nothing_left usage "${X}" "${X}.pharos-tmp"
 
 # --- 7. Overflow (Review Focus 3) ---------------------------------------------------------
 
+# An overflowed ledger is not a budget decision. Its first line says what
+# happened to the ledger, which structure overflowed and its capacity; it does
+# not say "budget exceeded" (a real overflow used to read "loss budget
+# exceeded: composed unaccounted-silence, budget none").
 X="${TMP}/ovf.elf"; L="${TMP}/ovf.ledger"
+REFUSAL_RE="^error\\[${CODE}\\]: the loss ledger overflowed its capacity of 1 event\\(s\\); the ledger is incomplete and the compilation is refused\$"
 refused ovf "${X}" SOUNIO_LOSS_LEDGER_TEST_CAPACITY=1 -- build "${C04}" --target native -o "${X}" -O --max-loss=unaccounted-silence --emit-loss-ledger "${L}"
 nothing_left ovf "${X}" "${L}" "${X}.pharos-tmp" "${L}.pharos-tmp"
-grep -qE 'capacity of 1 event' "${TMP}/ovf.log" || { tail -6 "${TMP}/ovf.log" >&2; gate_fail "ovf: the refusal does not name the capacity"; }
-diag ovf | grep -q 'composed unaccounted-silence, budget unaccounted-silence; first offending event pass=ledger_overflow fn=-1 site=-1$' \
-  || { diag ovf >&2; gate_fail "ovf: unexpected diagnostic"; }
 refused ovf.nobudget "${X}" SOUNIO_LOSS_LEDGER_TEST_CAPACITY=1 -- build "${C04}" --target native -o "${X}" -O --emit-loss-ledger "${L}"
 nothing_left ovf.nobudget "${X}" "${L}" "${X}.pharos-tmp" "${L}.pharos-tmp"
-diag ovf.nobudget | grep -q 'budget none; ' || { diag ovf.nobudget >&2; gate_fail "ovf.nobudget: the diagnostic must say 'budget none'"; }
+for t in ovf ovf.nobudget; do
+  if grep -qE 'budget exceeded|budget none' "${TMP}/${t}.log"; then
+    grep -n "${CODE}" "${TMP}/${t}.log" >&2
+    gate_fail "${t}: an overflow is reported as a budget decision"
+  fi
+done
+REFUSAL_RE="${DIAG_RE}"
 # The capacity variable does nothing when nothing is recorded, and a capacity
 # that is large enough changes nothing.
 admitted ovf.off "${TMP}/ovf.off.elf" SOUNIO_LOSS_LEDGER_TEST_CAPACITY=1 -- build "${C04}" --target native -o "${TMP}/ovf.off.elf" -O
@@ -304,5 +392,5 @@ wrc=0
 MADAROS_RAW_BIN="${MADAROS}" ./bin/souc compile "${C01}" -o "${TMP}/w4.elf" --max-loss=bogus > "${TMP}/w4.log" 2>&1 || wrc=$?
 [[ "${wrc}" -ne 0 && ! -e "${TMP}/w4.elf" ]] || gate_fail "wrapper: --max-loss=bogus was accepted"
 
-echo "PHAROS_LIVE_REFUSAL_GATE_OK code=${CODE} admitted=12 refused=8 usage_errors=12 madaros=${MADAROS}"
+echo "PHAROS_LIVE_REFUSAL_GATE_OK code=${CODE} admitted=15 refused=13 usage_errors=13 old_files_removed=5 madaros=${MADAROS}"
 gate_pass "pharos_live_refusal_gate"

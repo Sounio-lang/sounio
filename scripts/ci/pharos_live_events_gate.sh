@@ -3,8 +3,16 @@
 #
 # Builds each corpus program with -O and --emit-loss-ledger <file> and checks
 # what the optimiser's brackets and notes recorded:
-#   - schema line, no unaccounted-silence, pass ids and names from the table,
-#     every corpus event graded loss-free;
+#   - schema line, no unaccounted-silence, pass ids and names from the table;
+#   - every corpus event is graded loss-free, with one exception that is
+#     required exactly where it occurs: the common-subexpression pass (id 10)
+#     replacing a floating-point `b + a` or `b * a` by a copy of an earlier
+#     `a + b` or `a * b`. That merge can change the payload of a NaN result, so
+#     it is an itemised event (site = instruction index, count 1) graded
+#     rounding-shift: two in c13_nan_payload_commute, one in
+#     c07_common_subexpr, none anywhere else. An integer merge with swapped
+#     operands and a float merge in the same operand order stay loss-free
+#     (control program);
 #   - events from at least three distinct passes across the corpus;
 #   - the research pass (id 1) is silent by default and, with
 #     SOUNIO_RESEARCH_EXACT_INTEGRAL_CENTER=1, reports exactly one
@@ -73,9 +81,10 @@ build() {
 events() { awk -F'\t' '$1=="event"' "$1"; }
 
 mapfile -t CORPUS < <(git -c core.preloadIndex=false ls-files --cached --others --exclude-standard 'tests/pharos_live/corpus/*.sio' | sort)
-[[ "${#CORPUS[@]}" -ge 12 ]] || gate_fail "corpus has ${#CORPUS[@]} programs, expected at least 12"
+[[ "${#CORPUS[@]}" -ge 13 ]] || gate_fail "corpus has ${#CORPUS[@]} programs, expected at least 13"
 
 declare -A SEEN=()
+declare -A SWAPPED=()
 for src in "${CORPUS[@]}"; do
   name="$(basename "${src}" .sio)"
   L="${TMP}/${name}.ledger"
@@ -87,9 +96,19 @@ for src in "${CORPUS[@]}"; do
     [[ "${grade}" != "unaccounted-silence" ]] || gate_fail "${name}: unaccounted-silence event for pass ${pid} (${pname}) in fn ${fn}"
     [[ "${pid}" =~ ^[0-9]+$ ]] && (( pid >= 1 && pid <= 13 )) || gate_fail "${name}: pass id out of range: ${pid}"
     [[ "${PASS_NAME[${pid}]}" == "${pname}" ]] || gate_fail "${name}: pass ${pid} is named '${pname}', table says '${PASS_NAME[${pid}]}'"
-    [[ "${grade}" == "loss-free" ]] || gate_fail "${name}: event of pass ${pid} graded '${grade}', expected loss-free"
+    if [[ "${grade}" == "rounding-shift" ]]; then
+      [[ "${pid}" == "10" && "${site}" =~ ^[0-9]+$ && "${count}" == "1" && "${bits}" == "53" ]] \
+        || gate_fail "${name}: a rounding-shift event must be an itemised cse merge (pass 10, site >= 0, count 1, bits 53); got pass ${pid} site ${site} count ${count} bits ${bits}"
+      SWAPPED[${name}]=$(( ${SWAPPED[${name}]:-0} + 1 ))
+    else
+      [[ "${grade}" == "loss-free" ]] || gate_fail "${name}: event of pass ${pid} graded '${grade}', expected loss-free"
+    fi
     SEEN[${pid}]=$(( ${SEEN[${pid}]:-0} + 1 ))
   done < "${L}"
+  want120="loss-free"
+  [[ -z "${SWAPPED[${name}]:-}" ]] || want120="rounding-shift"
+  got120="$(awk -F'\t' '$1=="stage" && $2=="120" {print $5}' "${L}")"
+  [[ "${got120}" == "${want120}" ]] || gate_fail "${name}: optimiser stage graded '${got120}', its events compose to ${want120}"
 
   # Recording must not change the ELF.
   build "${src}" "${TMP}/${name}.plain.elf" "" -- -O
@@ -101,6 +120,50 @@ for src in "${CORPUS[@]}"; do
   [[ -s "${TMP}/${name}.noopt.ledger" ]] || gate_fail "${name}: no ledger without -O"
   [[ -z "$(events "${TMP}/${name}.noopt.ledger")" ]] || gate_fail "${name}: event lines in a build without -O"
 done
+
+# The swapped float merges are exactly these.
+swapped_list="$(for k in "${!SWAPPED[@]}"; do echo "${k}=${SWAPPED[${k}]}"; done | LC_ALL=C sort | tr '\n' ' ')"
+[[ "${swapped_list}" == "c07_common_subexpr=1 c13_nan_payload_commute=2 " ]] \
+  || gate_fail "swapped float cse merges are '${swapped_list}', expected 'c07_common_subexpr=1 c13_nan_payload_commute=2 '"
+
+# Control: integer merges with swapped operands, and a float merge in the same
+# operand order, are exact and stay loss-free.
+cat > "${TMP}/cse_control.sio" <<'EOF'
+fn show(tag: i64, x: f64) with IO, Mut, Panic, Div {
+    print_int(tag)
+    print(" ")
+    print_int(f64_to_bits(x) as i64)
+    print("\n")
+}
+
+fn int_swapped(a: i64, b: i64) -> i64 {
+    let x = a + b
+    let y = b + a
+    let p = a * b
+    let q = b * a
+    if x == 0 { return p }
+    y + q
+}
+
+fn float_same_order(a: f64, b: f64) -> f64 {
+    let x = a + b
+    let y = a + b
+    if f64_to_bits(x) == 0 { return x }
+    y
+}
+
+fn main() -> i64 with IO, Mut, Panic, Div {
+    print_int(int_swapped(3, 4))
+    print("\n")
+    show(1, float_same_order(1.5, 2.25))
+    0
+}
+EOF
+build "${TMP}/cse_control.sio" "${TMP}/cse_control.elf" "${TMP}/cse_control.ledger" -- -O
+n_cse="$(events "${TMP}/cse_control.ledger" | awk -F'\t' '$2==10 {s+=$6} END{print s+0}')"
+[[ "${n_cse}" -ge 3 ]] || gate_fail "cse control: expected at least 3 merges (two integer, one float), counted ${n_cse}"
+n_bad="$(events "${TMP}/cse_control.ledger" | awk -F'\t' '$7!="loss-free"' | wc -l)"
+[[ "${n_bad}" -eq 0 ]] || { events "${TMP}/cse_control.ledger" >&2; gate_fail "cse control: an integer merge or a same-order float merge was graded above loss-free"; }
 
 passes_seen="${#SEEN[@]}"
 (( passes_seen >= 3 )) || gate_fail "events from only ${passes_seen} distinct pass id(s) across the corpus (need >= 3): ${!SEEN[*]}"

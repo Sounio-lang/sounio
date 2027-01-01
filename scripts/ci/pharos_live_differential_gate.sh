@@ -13,6 +13,16 @@
 # being required to match, and a mismatch under a loss-free ledger is
 # PHAROS_LEDGER_FALSIFIED.
 #
+# One corpus program is known to print different bits with -O, by a rewrite the
+# ledger grades: c13_nan_payload_commute (the common-subexpression pass merges
+# `b + a` into `a + b`, which changes the payload of a NaN result; found by an
+# independent review). Such programs are listed in GRADED_EXPECTED with the
+# grade the optimiser stage must have. With --ledger the program must differ
+# AND be graded exactly so; if it stops differing it has lost its subject and
+# the gate fails. Without --ledger it cannot be judged, and it is not skipped
+# silently: the gate prints a NEEDS_LEDGER line for it and counts it in the
+# final line (needs_ledger=).
+#
 # --research-center adds the positive control (it implies --ledger). The
 # compiler already contains one rewrite that changes float bits: the research
 # pass behind SOUNIO_RESEARCH_EXACT_INTEGRAL_CENTER=1 turns (a+b)+c into
@@ -149,12 +159,37 @@ EOF
 fi
 
 mapfile -t CORPUS < <(git -c core.preloadIndex=false ls-files --cached --others --exclude-standard 'tests/pharos_live/corpus/*.sio' | sort)
-[[ "${#CORPUS[@]}" -ge 12 ]] || gate_fail "corpus has ${#CORPUS[@]} programs, expected at least 12"
+[[ "${#CORPUS[@]}" -ge 13 ]] || gate_fail "corpus has ${#CORPUS[@]} programs, expected at least 13"
 
-same=0; graded=0; failed=0
+# Programs whose -O output is known to differ, and the grade their optimiser
+# stage must carry. Every other program must print the same bits.
+declare -A GRADED_EXPECTED=(
+  [c13_nan_payload_commute]=rounding-shift
+)
+for name in "${!GRADED_EXPECTED[@]}"; do
+  [[ -f "tests/pharos_live/corpus/${name}.sio" ]] || gate_fail "GRADED_EXPECTED names ${name}, which is not in the corpus"
+done
+
+same=0; graded=0; failed=0; needs_ledger=0
 for src in "${CORPUS[@]}"; do
+  name="$(basename "${src}" .sio)"
+  want="${GRADED_EXPECTED[${name}]:-}"
+  if [[ -n "${want}" && "${USE_LEDGER}" -eq 0 ]]; then
+    echo "NEEDS_LEDGER ${name}: not compared in this run; its -O output differs by a rewrite the ledger grades ${want}, which only --ledger can check"
+    needs_ledger=$((needs_ledger + 1))
+    continue
+  fi
   rc=0
   compare_program "${src}" || rc=$?
+  if [[ -n "${want}" ]]; then
+    if [[ "${rc}" -eq 0 ]]; then
+      gate_fail "${name}: the -O and non -O builds print the same bits; the program is listed as differing (${want}) and has lost its subject"
+    fi
+    if [[ "${rc}" -eq 2 ]]; then
+      got="$(optimiser_grade "${TMP}/${name}.O1.ledger")"
+      [[ "${got}" == "${want}" ]] || gate_fail "${name}: optimiser stage graded '${got}', expected ${want}"
+    fi
+  fi
   case "${rc}" in
     0) same=$((same + 1)) ;;
     2) graded=$((graded + 1)) ;;
@@ -210,5 +245,5 @@ if [[ "${RESEARCH_CENTER}" -eq 1 ]]; then
   positive_control=1
 fi
 
-echo "PHAROS_LIVE_DIFFERENTIAL_GATE_OK programs=${#CORPUS[@]} same=${same} graded=${graded} ledger=${USE_LEDGER} positive_control=${positive_control}"
+echo "PHAROS_LIVE_DIFFERENTIAL_GATE_OK programs=${#CORPUS[@]} same=${same} graded=${graded} ledger=${USE_LEDGER} positive_control=${positive_control} needs_ledger=${needs_ledger}"
 gate_pass "pharos_live_differential_gate"
