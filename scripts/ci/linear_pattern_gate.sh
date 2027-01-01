@@ -1238,4 +1238,21 @@ rc=0
 timeout 12 "${runner[@]}" "$tmp/main" >"$tmp/got" 2>"$tmp/panic" || rc=$?
 [[ $rc == 1 ]]
 printf 'once ' | cmp - "$tmp/got"
+cat >"$tmp/borrowed_measurement" <<'SIO'
+struct Holder { k:&Knowledge<f64> }
+fn read(h:Holder) -> i64 with Epistemic, Panic {
+    (match h { Holder { k:x } => x }).value as i64
+}
+fn main() -> i64 with IO, Epistemic, Panic {
+    let k:Knowledge<f64> = measure(3.5, uncertainty:1.0)
+    print_int(read(Holder { k:&k })) print("\n") 0
+}
+SIO
+for read in '(match h { Holder { k:x } => x }).value as i64' \
+            'match h { Holder { k:x } => x.value as i64 }'; do
+    sed "s/^    (match h .*/    $read/" "$tmp/borrowed_measurement" >"$file"
+    expect_runtime_refusal "$tmp/uncertain"
+    sed -i 's/uncertainty:1.0/uncertainty:0.0/' "$file"
+    check 3
+done
 echo "LINEAR_PATTERN_OK accepted=$yes rejected=$no module_visibility=passed"

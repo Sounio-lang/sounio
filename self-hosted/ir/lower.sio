@@ -51560,10 +51560,14 @@ impl Lowerer {
 
     // Guard the selected handle at its actual load. Re-evaluating a match
     // here would duplicate effects and read bindings outside their arm.
-    fn d22_guard_handle(self, handle: i64) -> Lowerer with Mut, Panic, Div, Alloc, IO {
+    fn d22_guard_handle(self, handle: i64, addressing: i64) -> Lowerer with Mut, Panic, Div, Alloc, IO {
         var lo = self
-        let vp = lo.kn_fget(handle, 1, make_name("variance"))
-        lo = vp.0
+        let vp = lo.fresh_reg()
+        var variance = ir_field_get(vp.1, handle, 1, make_name("variance"))
+        variance.label_id = addressing
+        variance.imm_flags = IR_FLOAT_REG_MARKER_FLAG
+        lo = vp.0.emit(variance)
+        lo = lo.emit(ir_mark_float_reg(vp.1))
         let zp = lo.emit_f64_const(0.0)
         lo = zp.0
         let gt = lo.fresh_reg()
@@ -53398,22 +53402,8 @@ impl Lowerer {
         } else {
             self.lower_opt_expr_ref(&e.left)
         }
-        var lo1_pre = pair_b.0
+        let lo1_pre = pair_b.0
         let base_pre = pair_b.1
-        if ir_name_eq_lit(e.name,"value") {
-            match lo1_pre.d22_operand {
-                Some(root) => match e.left {
-                    Some(base) => {
-                        if d22_uses_base(&(*root),base as *mut Expr) &&
-                            (lo1_pre.field_base_kn_value_float_ref(&e.left) >= 0 || lo1_pre.expr_is_knowledge_operand_ref(&(*base))) {
-                            lo1_pre = lo1_pre.d22_guard_handle(base_pre)
-                        }
-                    }
-                    None => {}
-                }
-                None => {}
-            }
-        }
         if raw_mut_deref {
             let inline_n = lo1_pre.raw_payload_field_array_len(&e.left, e.name)
             if inline_n > 0 {
@@ -53648,7 +53638,7 @@ impl Lowerer {
             }
         }
         let pair_d = lo1.fresh_reg()
-        let lo2 = pair_d.0
+        var lo2 = pair_d.0
         let dst = pair_d.1
         let field_word = if raw_mut_deref { lo1.raw_payload_word_offset(&e.left, e.name, fidx) } else { fidx }
         var instr = ir_field_get(dst, base, field_word, e.name)
@@ -53673,6 +53663,22 @@ impl Lowerer {
         }
         if field_is_float || field_array_elem_is_float {
             instr.imm_flags = IR_FLOAT_REG_MARKER_FLAG
+        }
+        // A borrowed Knowledge is a reference to a handle slot. Read
+        // variance through exactly the same base and indirection as value.
+        if ir_name_eq_lit(e.name,"value") {
+            match lo2.d22_operand {
+                Some(root) => match e.left {
+                    Some(base) => {
+                        if d22_uses_base(&(*root),base as *mut Expr) &&
+                            (lo2.field_base_kn_value_float_ref(&e.left) >= 0 || lo2.expr_is_knowledge_operand_ref(&(*base))) {
+                            lo2 = lo2.d22_guard_handle(base, instr.label_id)
+                        }
+                    }
+                    None => {}
+                }
+                None => {}
+            }
         }
         var lo3 = lo2.emit(instr)
         if instr.imm_flags == IR_FLOAT_REG_MARKER_FLAG {
