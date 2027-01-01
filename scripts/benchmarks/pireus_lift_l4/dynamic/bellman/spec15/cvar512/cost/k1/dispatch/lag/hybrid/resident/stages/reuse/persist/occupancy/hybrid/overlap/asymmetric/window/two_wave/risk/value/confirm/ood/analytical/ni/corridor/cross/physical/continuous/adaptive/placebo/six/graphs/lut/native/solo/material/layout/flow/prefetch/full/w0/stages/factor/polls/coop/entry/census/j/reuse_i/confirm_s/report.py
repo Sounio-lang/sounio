@@ -18,6 +18,12 @@ def read_panel(c, seen, device="NVIDIA L4"):
     assert {(i-7471104)//1048576 for i in seeds} == set(range(1500,1820))
     assert all(0 <= (i-7471104)%1048576-1026048-4096*c < 1024 for i in seeds)
     seen.update(seeds)
+    return audit_panel(c, seeds, device)
+
+
+def audit_panel(c, seeds, device):
+    """Shared graph audit after the caller validates the cohort manifest."""
+    p = Path(str(c))
     job = (p/"jobid").read_text().strip()
     log = gzip.decompress((p/"job.log.gz").read_bytes()).decode().splitlines()
     assert log[0]=="JOB="+job and device in log[2] and log[-1]=="PASS"
