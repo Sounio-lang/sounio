@@ -302,7 +302,7 @@ export function load_raw_ast_closure_report(file, source, root) {
   // The real V1 emitter writes all four controls exactly once. Incomplete or
   // contradictory metadata must not inherit a false/default authority state.
   const required_controls = new Set(['status', 'capacity', 'saturated', 'parse_failed']);
-  const optional_controls = new Set(['edge_capacity']);
+  const optional_controls = new Set(['edge_capacity', 'failed_path']);
   const seen_controls = new Set();
   for (let i = 1; i < lines.length; i++) {
     const line = lines[i],
@@ -351,6 +351,13 @@ export function load_raw_ast_closure_report(file, source, root) {
         ]);
       else if (fields[1] === 'true')
         closure.parse_failures.push([source, 'raw AST parser reported failure']);
+    } else if (kind === 'failed_path' && fields.length === 2) {
+      if (!fields[1]) {
+        closure.parse_failures.push([
+          source,
+          'invalid failed_path on report line ' + line_number,
+        ]);
+      }
     } else if (kind === 'node' && fields.length === 2) {
       const node = closure_report_path(fields[1], root);
       if (node === null || !is_file(node))
@@ -365,7 +372,12 @@ export function load_raw_ast_closure_report(file, source, root) {
           'raw AST edge escapes root on report line ' + line_number,
         ]);
       else declared_edges.push([caller, dependency]);
-    } else if (kind === 'unresolved' && fields.length === 3) {
+    } else if (
+      kind === 'unresolved' &&
+      (fields.length === 3 || fields.length === 4) &&
+      Boolean(fields[2]) &&
+      (fields.length === 3 || Boolean(fields[3]))
+    ) {
       const caller = closure_report_path(fields[1], root);
       if (caller === null)
         closure.parse_failures.push([

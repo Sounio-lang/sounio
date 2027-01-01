@@ -727,6 +727,7 @@ def load_raw_ast_closure_report(path: Path, source: Path, root: Path) -> tuple[C
     declared_nodes: list[Path] = []
     declared_edges: list[tuple[Path, Path]] = []
     seen_edge_capacity = False
+    seen_failed_path = False
     for line_number, line in enumerate(lines[1:], start=2):
         fields = line.split("\t")
         kind = fields[0] if fields else ""
@@ -753,6 +754,13 @@ def load_raw_ast_closure_report(path: Path, source: Path, root: Path) -> tuple[C
         elif kind == "parse_failed" and len(fields) == 2:
             if fields[1] == "true":
                 closure.parse_failures.append((source, "raw AST parser reported failure"))
+        elif kind == "failed_path" and len(fields) == 2:
+            if seen_failed_path:
+                closure.parse_failures.append((source, f"duplicate raw AST control record: failed_path on report line {line_number}"))
+                continue
+            seen_failed_path = True
+            if not fields[1]:
+                closure.parse_failures.append((source, f"invalid failed_path on report line {line_number}"))
         elif kind == "node" and len(fields) == 2:
             node = closure_report_path(fields[1], root)
             if node is None or not node.is_file():
@@ -766,7 +774,12 @@ def load_raw_ast_closure_report(path: Path, source: Path, root: Path) -> tuple[C
                 closure.parse_failures.append((source, f"raw AST edge escapes root on report line {line_number}"))
             else:
                 declared_edges.append((caller, dependency))
-        elif kind == "unresolved" and len(fields) == 3:
+        elif (
+            kind == "unresolved"
+            and len(fields) in {3, 4}
+            and bool(fields[2])
+            and (len(fields) == 3 or bool(fields[3]))
+        ):
             caller = closure_report_path(fields[1], root)
             if caller is None:
                 closure.parse_failures.append((source, f"raw AST unresolved caller escapes root on report line {line_number}"))

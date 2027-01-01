@@ -1211,8 +1211,25 @@ fn module_frontend_named_import_terminal_is_type(parent_file_path: string, termi
 }
 
 fn module_frontend_bare_import_file(path: AstPath, caller: string) -> string with IO, Mut, Panic, Div, Alloc {
-    if path.seg_count != 1 { return "" }
-    resolve_import_file_path(path, module_frontend_path_directory_slice(caller))
+    let rel_path = module_frontend_ast_import_relpath(path)
+    if str_len(rel_path) == 0 {
+        return ""
+    }
+    let cur_dir = module_frontend_path_directory_slice(caller)
+    let resolved = module_frontend_resolve_ast_import_relpath(rel_path, cur_dir)
+    if file_exists(resolved) {
+        return ""
+    }
+    if path.seg_count >= 2 {
+        let parent_rel = module_frontend_relpath_strip_last_segment(rel_path)
+        if str_len(parent_rel) > 0 {
+            let parent_resolved = module_frontend_resolve_ast_import_relpath(parent_rel, cur_dir)
+            if file_exists(parent_resolved) {
+                return ""
+            }
+        }
+    }
+    resolved
 }
 
 fn resolve_import_file_path(path: AstPath, cur_dir: string) -> string with IO, Mut, Panic, Div, Alloc {
@@ -3831,6 +3848,7 @@ pub fn module_frontend_collect_ast_closure_programs_into(
                             if str_len(dep) > 0 && !file_exists(dep) && !import_path_list_contains(imports, dep) {
                                 if imports.count < 256 {
                                     imports.paths[imports.count] = dep
+                                    imports.specs[imports.count] = use_path_to_string((*list).head.use_path)
                                     imports.count = imports.count + 1
                                 } else {
                                     imports.overflowed = true
@@ -3849,40 +3867,42 @@ pub fn module_frontend_collect_ast_closure_programs_into(
             var i: i64 = 0
             while i < imports.count && !(*out).parse_failed {
                 let dependency_path = imports.paths[i]
-                if (*out).edge_count < 1024 {
-                    let edge_index = (*out).edge_count
-                    (*out).edge_callers[edge_index] = caller_path
-                    (*out).edge_dependencies[edge_index] = dependency_path
-                    (*out).edge_count = edge_index + 1
-                } else {
-                    (*out).saturated = true
-                }
-
                 if !file_exists(dependency_path) {
                     if (*out).unresolved_count < 256 {
                         let unresolved_index = (*out).unresolved_count
+                        let import_spec = imports.specs[i]
                         (*out).unresolved_callers[unresolved_index] = caller_path
-                        (*out).unresolved_imports[unresolved_index] = dependency_path
+                        (*out).unresolved_imports[unresolved_index] = if str_len(import_spec) > 0 { import_spec } else { dependency_path }
                         (*out).unresolved_paths[unresolved_index] = dependency_path
                         (*out).unresolved_count = unresolved_index + 1
                     } else {
                         (*out).saturated = true
                     }
-                } else if !visited_contains((*out).paths, (*out).node_count, dependency_path) {
-                    if (*out).node_count >= 256 {
-                        (*out).saturated = true
+                } else {
+                    if (*out).edge_count < 1024 {
+                        let edge_index = (*out).edge_count
+                        (*out).edge_callers[edge_index] = caller_path
+                        (*out).edge_dependencies[edge_index] = dependency_path
+                        (*out).edge_count = edge_index + 1
                     } else {
-                        let node_index = (*out).node_count
-                        (*out).paths[node_index] = dependency_path
-                        parser_reset_last_errors()
-                        let dependency_prog = load_module_file(dependency_path)
-                        if parser_last_error_count() > 0 {
-                            (*out).parse_failed = true
-                            (*out).parse_failed_path = dependency_path
+                        (*out).saturated = true
+                    }
+                    if !visited_contains((*out).paths, (*out).node_count, dependency_path) {
+                        if (*out).node_count >= 256 {
+                            (*out).saturated = true
                         } else {
-                            mf_preflight_set_program(node_index, dependency_prog)
+                            let node_index = (*out).node_count
+                            (*out).paths[node_index] = dependency_path
+                            parser_reset_last_errors()
+                            let dependency_prog = load_module_file(dependency_path)
+                            if parser_last_error_count() > 0 {
+                                (*out).parse_failed = true
+                                (*out).parse_failed_path = dependency_path
+                            } else {
+                                mf_preflight_set_program(node_index, dependency_prog)
+                            }
+                            (*out).node_count = node_index + 1
                         }
-                        (*out).node_count = node_index + 1
                     }
                 }
                 i = i + 1
@@ -3980,6 +4000,7 @@ pub fn module_frontend_collect_ast_closure_into(
 
 pub struct ImportPathList {
     pub paths: [string; 256],
+    pub specs: [string; 256],
     pub count: i64,
     pub overflowed: bool,
     pub named: [bool; 256],
@@ -3988,6 +4009,7 @@ pub struct ImportPathList {
 fn import_path_list_empty() -> ImportPathList {
     ImportPathList {
         paths: [""; 256],
+        specs: [""; 256],
         count: 0,
         overflowed: false,
         named: [false; 256],
