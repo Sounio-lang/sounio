@@ -8,8 +8,6 @@ source scripts/lib/resolve_souc.sh
 source scripts/lib/classify_compile.sh
 sounio_require_souc
 export SOUNIO_STDLIB_PATH=$PWD/stdlib
-# The same bare atan call must be accepted on the supported Linux target.
-"$SOUC_BIN" check tests/compile-fail/native_math_without_backend_builtin.sio --target aarch64-linux
 
 # 65 x 64 blocks give 4,160 function references, 8,320 string
 # references or 16,640 calls, plus entry and reporting instructions.
@@ -95,6 +93,10 @@ done
 for mode in mixed calls data refs power declared direct imported;do
     "$SOUC_BIN" build "$dest/$mode.sio" --target aarch64-linux -o "$dest/$mode"
 done
+
+# This same atan call must be accepted on Linux AArch64. The direct and
+# imported programs above also exercise the result under QEMU below.
+"$SOUC_BIN" check tests/compile-fail/native_math_without_backend_builtin.sio --target aarch64-linux
 
 # A 4 KiB guest run alone misses overlapping PT_LOAD mappings on
 # larger pages. Check the actual emitted offsets and memory extents.
