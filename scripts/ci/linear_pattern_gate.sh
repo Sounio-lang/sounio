@@ -653,4 +653,33 @@ fn main() -> i64 {
 }
 SIO
 reject E478
+cat >"$file" <<'SIO'
+linear struct Resource { n:i64 }
+fn acquire() -> Resource { Resource { n:42 } }
+fn main() -> i64 with Mut {
+    var t:Option<i64> = None
+    let r = match t {
+        Some(x) => acquire(),
+        None if { t = Some(1); false } => acquire(),
+        None => acquire(),
+    }
+    r.n
+}
+SIO
+reject E477
+cat >"$file" <<'SIO'
+enum Tag { A, B }
+linear struct Resource { n:i64 }
+fn acquire() -> Resource { Resource { n:42 } }
+fn main() -> i64 with Mut {
+    var t:Tag = Tag::B
+    let r = match t {
+        Tag::A => acquire(),
+        Tag::B if { t = Tag::A; false } => acquire(),
+        Tag::B => acquire(),
+    }
+    r.n
+}
+SIO
+reject E280
 echo "LINEAR_PATTERN_OK accepted=$yes rejected=$no module_visibility=passed"

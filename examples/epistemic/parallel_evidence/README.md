@@ -176,7 +176,8 @@ tests. Use `let Packet { sample:Sample { attempt:t, .. }, .. } = p`
 for an unconditional transfer. A refutable record let is rejected
 (E478). Use match when the field value affects the decision.
 The coverage check also applies when matching a copyable record, tuple,
-scalar or borrowed Boolean to produce a strict linear result. A missing arm cannot supply
+scalar or borrowed Boolean to produce a strict linear result. A guard can change the tag of a mutable sum. Cover all tags in a contiguous
+sequence of unguarded arms or add an unguarded fallback. A missing arm cannot supply
 an acquisition. Field names bind locals even if they shadow a global
 constant. A generic record can use its registered template name. A qualified
 record name must resolve to its defining module through an import.

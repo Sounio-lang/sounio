@@ -25,7 +25,7 @@ use check::units::*
 use check::traits::*
 use check::ownership::*
 use check::hyper::{check_hyper_binary}
-use check::specializer::{spec_infer_call_type_args, spec_literal_scalar_type, spec_type_arg_is_scalar}
+use check::specializer::{spec_struct_instance_of, spec_infer_call_type_args, spec_literal_scalar_type, spec_type_arg_is_scalar}
 use check::compat::*
 use check::invariance::*
 use check::epistemic::*
@@ -16565,7 +16565,11 @@ fn checker_standard_sum_missing(arms: Option<Box<MatchArmList> >, ty: TypeEntry)
             Some(node) => {
                 let pat = (*node).head.pattern
                 match (*node).head.guard {
-                    Some(_) => {}
+                    Some(_) => {
+                        // A failed guard can change the tag tested by later arms.
+                        seen_left = false
+                        seen_right = false
+                    }
                     None => {
                         if pat.kind == PatternKind::PatWildcard { return 0 }
                         if pat.kind == PatternKind::PatBinding && !ast_is_global_const_name(pat.name) { return 0 }
@@ -16581,6 +16585,7 @@ fn checker_standard_sum_missing(arms: Option<Box<MatchArmList> >, ty: TypeEntry)
                             }
                             if total && name_eq(tag, left) { seen_left = true }
                             if total && name_eq(tag, right) { seen_right = true }
+                            if seen_left && seen_right { return 0 }
                         }
                     }
                 }
@@ -16595,7 +16600,7 @@ fn checker_standard_sum_missing(arms: Option<Box<MatchArmList> >, ty: TypeEntry)
     missing
 }
 
-fn checker_missing_variants(env: &TypeEnv, enums: *mut EnumTable, enum_idx: i64, arms: Option<Box<MatchArmList> >) -> i64 with Mut, Panic, Div, Alloc, IO {
+fn checker_missing_in_segment(env: &TypeEnv, enums: *mut EnumTable, enum_idx: i64, arms: Option<Box<MatchArmList> >) -> i64 with Mut, Panic, Div, Alloc, IO {
     let ei = enum_table_get(enums, enum_idx)
     var missing: i64 = 0
     var vcur = ei.variants
@@ -16608,12 +16613,8 @@ fn checker_missing_variants(env: &TypeEnv, enums: *mut EnumTable, enum_idx: i64,
                 while !covered {
                     match acur {
                         Some(al) => {
-                            var guarded = false
-                            match (*al).head.guard {
-                                Some(_) => { guarded = true }
-                                None => {}
-                            }
-                            if !guarded && checker_pattern_covers_variant(env, (*al).head.pattern, vname) {
+                            if expr_opt_get((*al).head.guard) != 0 as *mut Expr { break }
+                            if checker_pattern_covers_variant(env, (*al).head.pattern, vname) {
                                 covered = true
                             }
                             acur = (*al).tail
@@ -16625,6 +16626,25 @@ fn checker_missing_variants(env: &TypeEnv, enums: *mut EnumTable, enum_idx: i64,
                     missing = missing + 1
                 }
                 vcur = (*vl).tail
+            }
+            None => break
+        }
+    }
+    missing
+}
+
+// Tags seen on opposite sides of a guard need not describe the same
+// value. One contiguous unguarded segment must cover every variant.
+fn checker_missing_variants(env: &TypeEnv, enums: *mut EnumTable, enum_idx: i64, arms: Option<Box<MatchArmList> >) -> i64 with Mut, Panic, Div, Alloc, IO {
+    var missing = checker_missing_in_segment(env,enums,enum_idx,arms)
+    var cur = arms
+    while missing > 0 {
+        match cur {
+            Some(node) => {
+                if expr_opt_get((*node).head.guard) != 0 as *mut Expr {
+                    missing = checker_missing_in_segment(env,enums,enum_idx,(*node).tail)
+                }
+                cur = (*node).tail
             }
             None => break
         }
@@ -32600,13 +32620,13 @@ fn checker_bind_tuple_pattern_list_idx_inplace(c: *mut Checker, opt: Option<Box<
 fn checker_record_constructor(st: *mut StructTable, module_id: i64, owner: TypeEntry, path: AstPath) -> bool with Mut, Panic, Div, Alloc, IO {
     if owner.kind != TypeKind::TyNamed || path.seg_count < 1 { return false }
     let ctor = ast_path_range_name(path,path.seg_count-1,path.seg_count-1)
-    if !name_eq(owner.name,ctor) {
+    if !name_eq(owner.name,ctor) && !spec_struct_instance_of(owner.name,ctor) {
         let origin = s3b_origin_find(owner.name)
         if origin == 0 { return false }
         let entry = origin as *mut S3bOrigin
         if !name_eq((*entry).tmpl_name,ctor) { return false }
     }
-    let idx = struct_table_find(st,ctor)
+    let idx = struct_table_find(st,owner.name)
     if idx < 0 { return false }
     if path.seg_count == 1 { return true }
     let info = struct_table_get(st,idx)
