@@ -233,6 +233,10 @@ for ext in obj so; do
   echo "D05_HOST_PASS format=$ext"
 done
 cat >"$WORK/words.sio" <<'SIO'
+var single: [i64; 1] = [17]
+pub fn singleton(i:i64) -> i64 with Mut, Panic { single[i] }
+var roundtrip: f64 = ((1.75 as i64) as f64)
+pub fn truncated() -> f64 with Mut { roundtrip }
 var before: i64 = 11
 var converted: f64 = ((4.5 > 2.0) as i64) as f64
 pub fn conversion() -> f64 with Mut { converted }
@@ -257,20 +261,24 @@ cat >"$WORK/copy.c" <<'C'
 #include <sys/wait.h>
 #include <unistd.h>
 extern long get(long), put(long, long), escape(long), borrowed(long);
-extern double conversion(void);
+extern long singleton(long);
+extern double conversion(void), truncated(void);
 static int trapped(int mode, long i) {
     pid_t pid = fork();
     if (pid < 0) return 0;
     if (pid == 0) {
         if (mode == 0) get(i);
         else if (mode == 1) put(i, 20);
-        else borrowed(i);
+        else if (mode == 2) borrowed(i);
+        else singleton(i);
         _exit(1);
     }
     int s;
     return waitpid(pid,&s,0) == pid && WIFSIGNALED(s) && WTERMSIG(s) == SIGILL;
 }
 int main(void) {
+    if (singleton(0) != 17 || truncated() != 1.0) return 12;
+    if (!trapped(5,-1) || !trapped(5,1)) return 13;
     if (conversion() != 1.0) return 4;
     if (borrowed(1) != 7) return 5;
     for (int mode = 0; mode < 3; ++mode)
