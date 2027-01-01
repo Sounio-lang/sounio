@@ -5,7 +5,8 @@
 # numerical meaning of a program on the Madaros compile routes, and where they
 # are called. This gate fails when the source has drifted from that table:
 #
-#   (a) a row's site (file:line) no longer names the row's function;
+#   (a) a row's site (file:enclosing function) no longer calls or defines the
+#       row's function the number of times the table says;
 #   (b) opt_cleanup_function_mfi calls an ocp_mfi_* peel that has no row;
 #   (c) a compiler driver calls a module-level optimiser pass at a site that
 #       has no row and is not inside a test function.
@@ -35,6 +36,7 @@ command -v python3 >/dev/null 2>&1 || gate_fail "python3 not found"
 rc=0
 python3 - "${TSV}" <<'PY' || rc=$?
 import re, sys, glob
+from collections import Counter
 
 tsv = sys.argv[1]
 rows = []
@@ -62,60 +64,70 @@ def src(path):
             cache[path] = fh.read().split('\n')
     return cache[path]
 
-problems = []
-sites = set()
+FN_AT_COL0 = re.compile(r'(?:pub(?:\([a-z]+\))? )?fn ([A-Za-z0-9_]+)')
 
-# (a) every site names its function
+def calls(path, callee_re):
+    """Count (enclosing top-level fn, callee) over non-comment lines of path."""
+    out = Counter()
+    enclosing = ''
+    for l in src(path):
+        m = FN_AT_COL0.match(l)
+        if m:
+            enclosing = m.group(1)
+            continue
+        if l.lstrip().startswith('//'):
+            continue
+        for m in re.finditer(callee_re, l):
+            out[(enclosing, m.group(1))] += 1
+    return out
+
+problems = []
+# A site is file:enclosing_function. Line numbers are not part of the table:
+# they move with every edit of these files, and a gate keyed on them fails on
+# changes that have nothing to do with the route.
+want_rows = Counter()
 for r in rows:
-    path, _, lineno = r['site'].rpartition(':')
+    path, _, enclosing = r['site'].rpartition(':')
+    want_rows[(path, enclosing, r['function'])] += 1
+
+# (a) every row exists in the source
+for (path, enclosing, fn), n in sorted(want_rows.items()):
     try:
-        line = src(path)[int(lineno) - 1]
-    except (OSError, IndexError, ValueError):
-        problems.append(f"(a) {r['site']}: cannot read this line")
+        lines = src(path)
+    except OSError:
+        problems.append(f"(a) {path}: cannot read")
         continue
-    if not re.search(r'\b' + re.escape(r['function']) + r'\(', line):
-        problems.append(f"(a) {r['site']}: does not call or define {r['function']}")
-    sites.add(r['site'])
+    if enclosing == fn:
+        pat = re.compile(r'\s*(?:pub(?:\([a-z]+\))? )?fn ' + re.escape(fn) + r'\b')
+        if not any(pat.match(l) for l in lines):
+            problems.append(f"(a) {path}: fn {fn} is not defined here")
+        continue
+    have = calls(path, r'\b(' + re.escape(fn) + r')\(')[(enclosing, fn)]
+    if have != n:
+        problems.append(f"(a) {path}: {enclosing} calls {fn} {have} time(s), the census has {n} row(s)")
 
 # (b) every peel called by opt_cleanup_function_mfi has a row
 OC = 'self-hosted/ir/opt_cleanup.sio'
-oc = src(OC)
-start = next((i for i, l in enumerate(oc) if l.startswith('fn opt_cleanup_function_mfi(')), None)
-if start is None:
-    problems.append(f"(b) {OC}: fn opt_cleanup_function_mfi not found")
-else:
-    end = next(i for i in range(start, len(oc)) if oc[i] == '}')
-    for i in range(start + 1, end):
-        if oc[i].lstrip().startswith('//'):
-            continue
-        for m in re.finditer(r'\b(ocp_mfi_[a-z0-9_]+)\(', oc[i]):
-            site = f"{OC}:{i + 1}"
-            if site not in sites:
-                problems.append(f"(b) {site}: peel {m.group(1)} has no census row")
+DRIVER = 'opt_cleanup_function_mfi'
+peels = {k[1]: v for k, v in calls(OC, r'\b(ocp_mfi_[a-z0-9_]+)\(').items() if k[0] == DRIVER}
+if not peels:
+    problems.append(f"(b) {OC}: fn {DRIVER} not found or calls no peel")
+for peel, have in sorted(peels.items()):
+    n = want_rows[(OC, DRIVER, peel)]
+    if n == 0:
+        problems.append(f"(b) {OC}: {DRIVER} calls peel {peel}, which has no census row")
 
 # (c) module-level pass calls in the compiler drivers
 PASSES = r'\b(inl_run_pass|lopt_optimize_module|tco_run_pass|opt_cleanup_module_inplace|opt_cleanup_module)\('
 for path in sorted(glob.glob('self-hosted/compiler/*.sio')):
     if path.endswith('lean_single.sio'):
         continue
-    lines = src(path)
-    enclosing = ''
-    for i, l in enumerate(lines):
-        m = re.match(r'(?:pub(?:\([a-z]+\))? )?fn ([A-Za-z0-9_]+)', l)
-        if m:
-            enclosing = m.group(1)
-            continue
-        if l.lstrip().startswith('//'):
-            continue
-        m = re.search(PASSES, l)
-        if not m:
-            continue
-        site = f"{path}:{i + 1}"
-        if site in sites:
-            continue
+    for (enclosing, callee), have in sorted(calls(path, PASSES).items()):
         if 'test' in enclosing:
             continue
-        problems.append(f"(c) {site}: {m.group(1)} called in {enclosing} with no census row")
+        n = want_rows[(path, enclosing, callee)]
+        if n != have:
+            problems.append(f"(c) {path}: {enclosing} calls {callee} {have} time(s), the census has {n} row(s)")
 
 if problems:
     for p in problems:
