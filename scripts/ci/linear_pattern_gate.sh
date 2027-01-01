@@ -1398,6 +1398,25 @@ SIO
 check '42 19'
 sed -i 's/(x,0)/(x,x,x)/;s/print_int(t.0.n)/let a = t print_int(a.2.n)/' "$file"
 check '42 19'
+# Compile the actual tuple metadata readers with a minimal schema. Gen2
+# traverses the chain through an integer slot in the lowerer's locals.
+cat >"$file" <<'SIO'
+struct CheckedTupleSlot { index: i64, layout:i64, borrowed:bool, next: Option<Box<CheckedTupleSlot>> }
+struct CheckedBinding { tuple_slots: Option<Box<CheckedTupleSlot>> }
+SIO
+sed -n '/^fn lower_checked_slots(/,/^}/p; /^fn lower_checked_slot(/,/^}/p' self-hosted/ir/lower.sio >>"$file"
+cat >>"$file" <<'SIO'
+fn main() -> i64 with IO, Mut, Alloc, Div, Panic {
+    let t = Box::new(CheckedTupleSlot { index: 1, layout: 42, borrowed: false, next: None })
+    let h = Box::new(CheckedTupleSlot { index: 0, layout: 19, borrowed: false, next: Some(t) })
+    let b = Box::new(CheckedBinding { tuple_slots: Some(h) })
+    let slots = lower_checked_slots(b as *mut CheckedBinding)
+    let slot = lower_checked_slot(slots,1)
+    print_int((*slot).layout) print("\n")
+    0
+}
+SIO
+check 42
 # The self-hosted compiler selects an optional CheckedBinding pointer
 # with this shape. Conflicting field offsets prohibit a name-only guess.
 cat >"$tmp/raw" <<'SIO'
