@@ -89,6 +89,7 @@ case ${1:-} in
         sed -n -E '/^const (PROVENANCE_KIND_|VALIDITY_KIND_)/p; /^pub struct (Provenance|Validity|KnowledgeMeta) \{/,/^}/p; /^pub fn (knowledge_meta_from_ty|knowledge_meta_default|knowledge_meta_validity|knowledge_meta_provenance|provenance_subsumes|provenance_is_trusted|provenance_new|validity_subsumes|validity_from_type_entry|validity_always|validity_unsatisfiable|validity_duration|validity_until|validity_while_pred)\(/,/^}/p' self-hosted/check/epistemic.sio
         sed -n -E '/^pub struct FnParamListHandle \{/,/^}/p; /^fn (fn_param_list_handle|fn_param_list_handle_get|checker_types_compatible_table_deep|checker_fn_sig_params_compatible_table_deep|checker_fn_types_structurally_compatible_table|checker_store_callable)\(/,/^}/p' self-hosted/check/check.sio
         sed -n '/^pub fn empty_fn_param_info(/,/^}/p' self-hosted/check/defs.sio
+        sed -n '/^fn mk_match_arm_list(/,/^}/p' self-hosted/parser/exprs.sio
         cat "$dir/projections.sio"
     } >"$tmp/projections.sio"
     "$SOUC_BIN" build "$tmp/projections.sio" -o "$tmp/projections"

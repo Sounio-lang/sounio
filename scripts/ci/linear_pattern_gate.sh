@@ -827,4 +827,64 @@ fn main() -> i64 with IO {
 }
 SIO
 check 45
+cat >"$file" <<'SIO'
+struct Value { pad:i64, n:i64 }
+struct One { n:i64 }
+struct Two { n:i64 }
+struct Holder { value:&Value }
+fn test(p:Holder) -> i64 {
+    ({ match p { Holder { value:x } => x } }).n
+}
+fn main() -> i64 with IO {
+    let a = Value { pad:13, n:42 }
+    let h = Holder { value:&a }
+    print_int(test(h)) print("\n") 0
+}
+SIO
+check '42'
+cat >"$file" <<'SIO'
+struct Inner { pad:i64, flag:&f64 }
+struct Outer { inner:&Inner }
+fn pick(p:Outer) -> i64 {
+    let r = match p { Outer { inner:Inner { flag:x, .. } } => x }
+    ((*r + 1.0) * 10.0) as i64
+}
+fn main() -> i64 with IO {
+    let a = 3.5
+    let i = Inner { pad:13, flag:&a }
+    print_int(pick(Outer { inner:&i })) print("\n") 0
+}
+SIO
+check '45'
+cat >"$file" <<'SIO'
+struct S { values:[f64;2] }
+fn f(s:S) -> f64 {
+    let t = match s { S { values:x } => (x,0) }
+    t.0[0] * 2.0
+}
+fn main() -> i64 with IO {
+    print_int(f(S { values:[3.5,2.0] }) as i64) print("\n") 0
+}
+SIO
+check '7'
+cat >"$file" <<'SIO'
+enum Tag { A, B }
+fn f(t:&Tag) -> i64 { match t { Tag::A => 10, Tag::B => 20 } }
+fn main() -> i64 with IO {
+    let t = Tag::B
+    print_int(f(&t)) print(" ")
+    print_int(match &t { Tag::A => 10, Tag::B => 20 }) print("\n") 0
+}
+SIO
+check '20 20'
+cat >"$file" <<'SIO'
+enum Flag { A(i64), B }
+fn f(t:&Flag) -> i64 { match t { Flag::A(x) => x, Flag::B => 20 } }
+fn main() -> i64 with IO {
+    let t = Flag::A(42)
+    print_int(f(&t)) print(" ")
+    print_int(match &t { Flag::A(x) => x, Flag::B => 20 }) print("\n") 0
+}
+SIO
+check '42 42'
 echo "LINEAR_PATTERN_OK accepted=$yes rejected=$no module_visibility=passed"

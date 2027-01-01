@@ -16458,7 +16458,7 @@ fn checker_check_match_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
     }
     CHECK_EXPECTED_MONO_ENUM_IDX = saved_match_ctx
     if paths.seen_exit && result_ty.kind == TypeKind::TyNever { return ty_unit() }
-    checker_note_match_result(e.arms,scrut_ty,result_ty)
+    checker_note_match_result((*c).enums,e.arms,scrut_ty,result_ty)
     result_ty
 }
 
@@ -32678,12 +32678,35 @@ fn checker_pattern_layout(ty: TypeEntry) -> Name with Mut, Panic, Div, Alloc {
     (*entry).tmpl_name
 }
 
-fn checker_note_match_result(arms: Option<Box<MatchArmList> >, subject: TypeEntry, ty: TypeEntry) with Mut, Panic, Div, Alloc {
+fn checker_note_match_result(enums: *mut EnumTable, arms: Option<Box<MatchArmList> >, subject: TypeEntry, ty: TypeEntry) with Mut, Panic, Div, Alloc {
     match arms {
         Some(list) => {
             let node = list as *mut MatchArmList
             (*node).checked_array_float = checker_pattern_float_array(ty)
             (*node).checked_subject_ref = checker_borrowed_container(subject)
+            let owner = call_ref_inner_or_self(subject)
+            (*node).checked_unit_enum = owner.kind == TypeKind::TyNamed &&
+                enum_table_find(enums,owner.name) >= 0 && !enum_type_has_payload(enums,owner)
+            // Mirror the native tuple layout's 32 tracked slots. Arm locals
+            // are out of scope by the time a receiving binding is lowered.
+            if ty.kind == TypeKind::TyTuple {
+                var slots = ty.tuple_elems
+                var i: i64 = 0
+                while i < 32 {
+                    match slots {
+                        Some(slot) => {
+                            let bit: i64 = 1 << (i as i32)
+                            let item = (*slot).head
+                            if checker_pattern_float_array(item) { (*node).checked_tuple_arrays = (*node).checked_tuple_arrays | bit }
+                            if is_float_type(item) { (*node).checked_tuple_floats = (*node).checked_tuple_floats | bit }
+                            if is_integer_type(item) { (*node).checked_tuple_ints = (*node).checked_tuple_ints | bit }
+                            slots = (*slot).tail
+                            i = i + 1
+                        }
+                        None => break
+                    }
+                }
+            }
             (*node).checked_scalar = if is_float_type(ty) { 2 } else if is_integer_type(ty) { 1 } else { 0 }
             (*node).checked_ref = checker_borrowed_container(ty)
             (*node).checked_layout = checker_pattern_layout(ty)
@@ -52345,7 +52368,7 @@ impl Checker {
             if missing > 0 { c = c.report_error_at(e.span, 280, missing, 0, 0) }
         }
         let result = c.check_match_arms(e.arms, scrut_ty)
-        checker_note_match_result(e.arms,scrut_ty,result.1)
+        checker_note_match_result(c.enums,e.arms,scrut_ty,result.1)
         result
     }
 
