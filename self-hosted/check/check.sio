@@ -6170,23 +6170,41 @@ fn checker_const_name_write_raw(c: *mut Checker, idx: i64, name: Name) with Mut,
     }
 }
 
-fn checker_const_name_eq_raw(c: *mut Checker, idx: i64, name: Name) -> bool with Mut, Panic, Div {
+fn checker_const_name_eq_raw(t: *mut ConstIntTable, idx: i64, name: Name) -> bool with Mut, Panic, Div {
     if idx < 0 || idx >= 128 {
         return false
     }
     let clamped_len = if name.len > 128 { 128 } else { name.len }
-    if (*(*c).const_ints).name_lens[idx as usize] != clamped_len {
+    if (*t).name_lens[idx as usize] != clamped_len {
         return false
     }
     let base = idx * 128
     var j: i64 = 0
     while j < clamped_len {
-        if (*(*c).const_ints).name_bufs[(base + j) as usize] != name.buf[j as usize] {
+        if (*t).name_bufs[(base + j) as usize] != name.buf[j as usize] {
             return false
         }
         j = j + 1
     }
     true
+}
+
+// Both assignment paths must invalidate the fact that would otherwise be
+// restored on scope exit. A nearer local binding shields an outer namesake.
+fn checker_invalidate_outer_const_int(t: *mut ConstIntTable, name: Name) with Mut, Panic, Div {
+    let depth = (*t).scope_depth
+    if depth <= 0 { return }
+    let mark = (*t).scope_marks[(depth - 1) as usize]
+    var slot = (*t).count - 1
+    while slot >= 0 {
+        if checker_const_name_eq_raw(t, slot, name) {
+            if slot < mark {
+                (*t).known[slot as usize] = 0
+            }
+            return
+        }
+        slot = slot - 1
+    }
 }
 
 fn checker_const_int_bind_unknown_inplace(c: *mut Checker, name: Name) with Mut, Div, Panic {
@@ -32587,7 +32605,7 @@ fn checker_global_const_int(env: &TypeEnv, name: Name) -> (bool, i64) with Mut, 
 fn checker_const_int_lookup_mut(c: *mut Checker, name: Name) -> (bool, i64) with Mut, Panic, Div {
     var i = (*(*c).const_ints).count - 1
     while i >= 0 {
-        if checker_const_name_eq_raw(c, i, name) {
+        if checker_const_name_eq_raw((*c).const_ints, i, name) {
             if (*(*c).const_ints).known[i as usize] == 1 {
                 return (true, (*(*c).const_ints).values[i as usize])
             }
@@ -33539,23 +33557,7 @@ fn checker_check_assign_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with
         Some(target) => {
             if (*target).kind == ExprKind::ExprIdent {
                 let rhs_pair = checker_eval_const_int_opt_expr_mut(c, s.expr)
-                // A nested assignment can outlive the block's const table
-                // entries. Do not resurrect a stale outer constant on pop.
-                // Stop at the nearest binding so shadowing stays local.
-                let depth = (*(*c).const_ints).scope_depth
-                if depth > 0 {
-                    let mark = (*(*c).const_ints).scope_marks[(depth - 1) as usize]
-                    var slot = (*(*c).const_ints).count - 1
-                    while slot >= 0 {
-                        if checker_const_name_eq_raw(c, slot, (*target).name) {
-                            if slot < mark {
-                                (*(*c).const_ints).known[slot as usize] = 0
-                            }
-                            break
-                        }
-                        slot = slot - 1
-                    }
-                }
+                checker_invalidate_outer_const_int((*c).const_ints, (*target).name)
                 if rhs_pair.0 != 0 {
                     checker_const_int_bind_value_inplace(c, (*target).name, rhs_pair.1)
                 } else {
@@ -47585,6 +47587,7 @@ impl Checker {
             Some(target) => {
                 if (*target).kind == ExprKind::ExprIdent {
                     let rhs_pair = eval_const_int_opt_expr(c, s.expr)
+                    checker_invalidate_outer_const_int(c.const_ints, (*target).name)
                     if rhs_pair.0 != 0 {
                         c = c.const_int_bind_value((*target).name, rhs_pair.1)
                     } else {
