@@ -1,0 +1,141 @@
+// tools/science_boundary/sounio_boundary_probe.sio
+//
+// Zero-Node, single-threaded native Sounio verifier for `science-rings.tsv`
+// schema & ring classification integrity. Checks:
+//   - Canonical 12-column TSV header starting with `path\tring\tevidence_status`
+//   - Valid ring labels (`R0`, `R1`, `R2`, `unclassified`, or known package names)
+//   - Non-empty, non-duplicate `path` column entries across all data rows
+// Prints `SOUNIO_BOUNDARY_PROBE_OK rows=<N>` and exits 0 on valid TSV,
+// or prints `SOUNIO_BOUNDARY_PROBE_FAIL ...` and exits 1 on malformed TSV.
+
+var BP_PATH_BUF: [i64; 32768] = [0; 32768]  // up to 256 paths * 128 bytes
+var BP_PATH_LEN: [i64; 256] = [0; 256]
+
+fn u8_at(s: string, i: i64) -> i64 with Panic {
+    let b = str_char_at(s, i)
+    if b < 0 { b + 256 } else { b }
+}
+
+fn slice_eq_lit(s: string, start: i64, end_pos: i64, lit: string) -> bool with Mut, Panic {
+    let n = str_len(lit)
+    if end_pos - start != n { return false }
+    var i: i64 = 0
+    while i < n {
+        if u8_at(s, start + i) != u8_at(lit, i) { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn is_valid_ring(s: string, start: i64, end_pos: i64) -> bool with Mut, Panic {
+    if slice_eq_lit(s, start, end_pos, "R0") { return true }
+    if slice_eq_lit(s, start, end_pos, "R1") { return true }
+    if slice_eq_lit(s, start, end_pos, "R2") { return true }
+    if slice_eq_lit(s, start, end_pos, "R0-exploratory") { return true }
+    if slice_eq_lit(s, start, end_pos, "R1-prospective") { return true }
+    if slice_eq_lit(s, start, end_pos, "R2-regulated") { return true }
+    if slice_eq_lit(s, start, end_pos, "unclassified") { return true }
+    if slice_eq_lit(s, start, end_pos, "exploratory") { return true }
+    if slice_eq_lit(s, start, end_pos, "confirmatory") { return true }
+    if slice_eq_lit(s, start, end_pos, "regulatory") { return true }
+    if slice_eq_lit(s, start, end_pos, "scientific-package-candidate") { return true }
+    false
+}
+
+fn path_seen(s: string, start: i64, end_pos: i64, count: i64) -> bool with Mut, Panic {
+    let plen = end_pos - start
+    var r: i64 = 0
+    while r < count {
+        if BP_PATH_LEN[r as usize] == plen {
+            let off = r * 128
+            var eq = true
+            var k: i64 = 0
+            while k < plen {
+                if BP_PATH_BUF[(off + k) as usize] != u8_at(s, start + k) { eq = false; break }
+                k = k + 1
+            }
+            if eq { return true }
+        }
+        r = r + 1
+    }
+    false
+}
+
+fn main() -> i64 with IO, Mut, Panic {
+    let path = "science-rings.tsv"
+    let fsz = file_size(path)
+    if fsz <= 0 {
+        print("SOUNIO_BOUNDARY_PROBE_FAIL reason=missing_or_empty\n")
+        return 1
+    }
+    let raw = read_file(path)
+    let total = str_len(raw)
+    var pos: i64 = 0
+    var line_no: i64 = 0
+    var rows: i64 = 0
+    while pos < total {
+        var le = pos
+        while le < total && u8_at(raw, le) != 10 { le = le + 1 }
+        var lend = le
+        if lend > pos && u8_at(raw, lend - 1) == 13 { lend = lend - 1 }
+        if line_no == 0 {
+            let hdr = "path\tring\tevidence_status\tcontext_of_use\tvisibility\tenforcement\tnext_gate\tallowed_claim_classes\tevidence_refs\tdeclared_by\tdeclared_at\treview_state"
+            if !slice_eq_lit(raw, pos, lend, hdr) {
+                print("SOUNIO_BOUNDARY_PROBE_FAIL reason=bad_header\n")
+                return 1
+            }
+        } else if lend > pos {
+            var tabs: i64 = 0
+            var t1: i64 = 0 - 1
+            var t2: i64 = 0 - 1
+            var i = pos
+            while i < lend {
+                if u8_at(raw, i) == 9 {
+                    if tabs == 0 { t1 = i }
+                    else if tabs == 1 { t2 = i }
+                    tabs = tabs + 1
+                }
+                i = i + 1
+            }
+            if tabs != 11 || t1 <= pos || t2 <= t1 + 1 {
+                print("SOUNIO_BOUNDARY_PROBE_FAIL reason=bad_columns line=")
+                print_int(line_no)
+                print("\n")
+                return 1
+            }
+            let plen = t1 - pos
+            if plen <= 0 || plen > 128 || rows >= 256 {
+                print("SOUNIO_BOUNDARY_PROBE_FAIL reason=path_bounds line=")
+                print_int(line_no)
+                print("\n")
+                return 1
+            }
+            if !is_valid_ring(raw, t1 + 1, t2) {
+                print("SOUNIO_BOUNDARY_PROBE_FAIL reason=bad_ring line=")
+                print_int(line_no)
+                print("\n")
+                return 1
+            }
+            if path_seen(raw, pos, t1, rows) {
+                print("SOUNIO_BOUNDARY_PROBE_FAIL reason=duplicate_path line=")
+                print_int(line_no)
+                print("\n")
+                return 1
+            }
+            let off = rows * 128
+            var k: i64 = 0
+            while k < plen {
+                BP_PATH_BUF[(off + k) as usize] = u8_at(raw, pos + k)
+                k = k + 1
+            }
+            BP_PATH_LEN[rows as usize] = plen
+            rows = rows + 1
+        }
+        line_no = line_no + 1
+        pos = le + 1
+    }
+    print("SOUNIO_BOUNDARY_PROBE_OK rows=")
+    print_int(rows)
+    print("\n")
+    0
+}

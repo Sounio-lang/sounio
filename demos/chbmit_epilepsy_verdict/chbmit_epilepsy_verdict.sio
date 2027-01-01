@@ -1,0 +1,569 @@
+// demos/chbmit_epilepsy_verdict/chbmit_epilepsy_verdict.sio
+//
+// Pre-registered Pediatric Intractable Epilepsy Continuous Scalp-EEG Verdict
+// (CHB-MIT Database, Studies 1717 Discovery chb01..05 / 1818 Held-Out chb06..11).
+//   Pre-registration: demos/chbmit_epilepsy_verdict/PREREGISTRATION_2027-01-01.md
+//   Frozen SHA-256:   0e8fdd08af2f1fc96bab2f2c8b535e47fbbf85a40daef3e20ba4721b4d339f5e
+//
+// Pure native Sounio:
+//   - Parses all 11 clinical annotation summary files with fail-closed checks
+//     (refuses mismatched seizure counts, end <= start, or missing File Name blocks)
+//   - Tests H1 (ILAE 300s status epilepticus bound), H2 (super-Poissonian normalized
+//     ISI burstiness vs B=2000 uniform-arrival surrogates, seed=20270101), and
+//     H3 (bipolar 10-20 scalp-electrode montage graph F1 curvature + 4-point Gromov)
+//   - Emits V4 atomic records study1717_chbmit_disc.evd and study1818_chbmit_heldout.evd
+
+use math::dd64::{Dd64, dd_zero, dd_from_f64, dd_add, dd_to_f64}
+
+const B_MC: i64 = 2000
+const MAX_V: i64 = 64
+const MAX_E: i64 = 256
+const INF_D: i64 = 1000000
+
+// Per-patient summary globals (pure BSS [0; N])
+var C_NODE_BUF: [i64; 1024] = [0; 1024]   // 64 * 16 bytes
+var C_NODE_LEN: [i64; 64] = [0; 64]
+var C_ADJ: [i64; 4096] = [0; 4096]        // 64 * 64
+var C_DEG: [i64; 64] = [0; 64]
+var C_EU: [i64; 256] = [0; 256]
+var C_EV: [i64; 256] = [0; 256]
+var C_DIST: [i64; 4096] = [0; 4096]
+var C_QUEUE: [i64; 64] = [0; 64]
+
+var C_SEIZ_T: [i64; 128] = [0; 128]
+var C_SEIZ_D: [i64; 128] = [0; 128]
+var C_HELD_TP: [i64; 16] = [0; 16]
+var C_HELD_SP: [i64; 16] = [0; 16]
+var C_HELD_NORM_ISI: [f64; 256] = [0.0; 256]
+var C_SIM_TS: [f64; 64] = [0.0; 64]
+var C_SIM_ISI: [f64; 256] = [0.0; 256]
+
+fn u8_at(s: string, i: i64) -> i64 with Panic {
+    let b = str_char_at(s, i)
+    if b < 0 { b + 256 } else { b }
+}
+
+fn abs_f64(x: f64) -> f64 { if x < 0.0 { 0.0 - x } else { x } }
+
+fn sqrt_f64(x: f64) -> f64 with Mut, Div, Panic {
+    if x <= 0.0 { return 0.0 }
+    var y = x
+    var i: i64 = 0
+    while i < 40 { y = 0.5 * (y + x / y); i = i + 1 }
+    y
+}
+
+fn floor_f64_i64(x: f64) -> i64 with Mut, Panic {
+    var n = x as i64
+    if (n as f64) > x { n = n - 1 }
+    n
+}
+
+fn print_fixed6(x: f64) with IO, Mut, Div, Panic {
+    var ax = x
+    if ax < 0.0 { print("-"); ax = 0.0 - ax }
+    let ip = floor_f64_i64(ax)
+    var fp = floor_f64_i64((ax - (ip as f64)) * 1000000.0 + 0.5)
+    var w = ip
+    if fp >= 1000000 { fp = fp - 1000000; w = w + 1 }
+    print_int(w) print(".")
+    var div: i64 = 100000
+    while div > 0 { print_int((fp / div) % 10); div = div / 10 }
+}
+
+fn print_fixed10(x: f64) with IO, Mut, Div, Panic {
+    var ax = x
+    if ax < 0.0 { print("-"); ax = 0.0 - ax }
+    let ip = floor_f64_i64(ax)
+    var fp = floor_f64_i64((ax - (ip as f64)) * 10000000000.0 + 0.5)
+    var w = ip
+    if fp >= 10000000000 { fp = fp - 10000000000; w = w + 1 }
+    print_int(w) print(".")
+    var div: i64 = 1000000000
+    while div > 0 { print_int((fp / div) % 10); div = div / 10 }
+}
+
+fn trim_bounds(s: string, st0: i64, en0: i64) -> (i64, i64) with Mut, Panic {
+    var st = st0
+    var en = en0
+    while st < en && (u8_at(s, st) == 32 || u8_at(s, st) == 9) { st = st + 1 }
+    while en > st && (u8_at(s, en - 1) == 32 || u8_at(s, en - 1) == 9 || u8_at(s, en - 1) == 13) { en = en - 1 }
+    (st, en)
+}
+
+fn starts_with_lit(s: string, st: i64, en: i64, lit: string) -> bool with Mut, Panic {
+    let n = str_len(lit)
+    if en - st < n { return false }
+    var i: i64 = 0
+    while i < n { if u8_at(s, st + i) != u8_at(lit, i) { return false }; i = i + 1 }
+    true
+}
+
+fn find_lit(s: string, st: i64, en: i64, lit: string) -> i64 with Mut, Panic {
+    let n = str_len(lit)
+    if n <= 0 || en - st < n { return 0 - 1 }
+    var i = st
+    while i + n <= en {
+        var ok = true
+        var k: i64 = 0
+        while k < n { if u8_at(s, i + k) != u8_at(lit, k) { ok = false; break }; k = k + 1 }
+        if ok { return i }
+        i = i + 1
+    }
+    0 - 1
+}
+
+fn parse_first_uint(s: string, st: i64, en: i64) -> (bool, i64) with Mut, Panic {
+    var i = st
+    while i < en && (u8_at(s, i) < 48 || u8_at(s, i) > 57) { i = i + 1 }
+    if i >= en { return (false, 0) }
+    var v: i64 = 0
+    while i < en && u8_at(s, i) >= 48 && u8_at(s, i) <= 57 {
+        v = v * 10 + (u8_at(s, i) - 48)
+        i = i + 1
+    }
+    (true, v)
+}
+
+fn parse_hhmmss(s: string, st: i64, en: i64) -> (bool, i64) with Mut, Panic {
+    var i = st
+    while i < en && (u8_at(s, i) < 48 || u8_at(s, i) > 57) { i = i + 1 }
+    var hh: i64 = 0
+    var d1: i64 = 0
+    while i < en && u8_at(s, i) >= 48 && u8_at(s, i) <= 57 { hh = hh * 10 + (u8_at(s, i) - 48); i = i + 1; d1 = d1 + 1 }
+    if d1 == 0 || i >= en || u8_at(s, i) != 58 { return (false, 0) }
+    i = i + 1
+    var mm: i64 = 0
+    var d2: i64 = 0
+    while i < en && u8_at(s, i) >= 48 && u8_at(s, i) <= 57 { mm = mm * 10 + (u8_at(s, i) - 48); i = i + 1; d2 = d2 + 1 }
+    if d2 == 0 || i >= en || u8_at(s, i) != 58 { return (false, 0) }
+    i = i + 1
+    var ss: i64 = 0
+    var d3: i64 = 0
+    while i < en && u8_at(s, i) >= 48 && u8_at(s, i) <= 57 { ss = ss * 10 + (u8_at(s, i) - 48); i = i + 1; d3 = d3 + 1 }
+    if d3 == 0 { return (false, 0) }
+    (true, hh * 3600 + mm * 60 + ss)
+}
+
+fn intern_elec(s: string, st: i64, en: i64, v_cnt: &!i64) -> i64 with Mut, Panic {
+    let n = en - st
+    if n <= 0 || n > 16 { return 0 - 1 }
+    var i: i64 = 0
+    while i < *v_cnt {
+        if C_NODE_LEN[i as usize] == n {
+            let off = i * 16
+            var eq = true
+            var k: i64 = 0
+            while k < n { if C_NODE_BUF[(off + k) as usize] != u8_at(s, st + k) { eq = false; break }; k = k + 1 }
+            if eq { return i }
+        }
+        i = i + 1
+    }
+    if *v_cnt >= MAX_V { return 0 - 1 }
+    let id = *v_cnt
+    let off = id * 16
+    var k: i64 = 0
+    while k < n { C_NODE_BUF[(off + k) as usize] = u8_at(s, st + k); k = k + 1 }
+    C_NODE_LEN[id as usize] = n
+    *v_cnt = id + 1
+    id
+}
+
+fn lcg_next(seed: i64) -> i64 with Mut { (seed * 1103515245 + 12345) & 2147483647 }
+
+fn sample_sd(vals: &[f64; 256], n: i64) -> f64 with Mut, Div, Panic {
+    if n <= 1 { return 0.0 }
+    var sum = 0.0
+    var i: i64 = 0
+    while i < n { sum = sum + (*vals)[i as usize]; i = i + 1 }
+    let mean = sum / (n as f64)
+    var s2 = 0.0
+    i = 0
+    while i < n {
+        let d = (*vals)[i as usize] - mean
+        s2 = s2 + d * d
+        i = i + 1
+    }
+    sqrt_f64(s2 / ((n - 1) as f64))
+}
+
+fn parse_patient(path: string, tag: string) -> (bool, i64, i64, i64, i64, i64, i64, i64, f64, i64, f64) with IO, Mut, Div, Panic {
+    // Returns (ok, n_files, total_sec, n_seiz, sum_dur, lt300, dummy_ch, miss_clk, mean_F1, max_2d, dd64_drift)
+    if file_size(path) <= 0 {
+        print("CHBMIT_REFUSED_BAD_INPUT reason=missing path=") print(path) print("\n")
+        return (false, 0, 0, 0, 0, 0, 0, 0, 0.0, 0, 0.0)
+    }
+    let raw = read_file(path)
+    let total = str_len(raw)
+
+    // Reset per-patient montage
+    var v_cnt: i64 = 0
+    var e_cnt: i64 = 0
+    var i: i64 = 0
+    while i < MAX_V { C_DEG[i as usize] = 0; C_NODE_LEN[i as usize] = 0; i = i + 1 }
+    i = 0
+    while i < 4096 { C_ADJ[i as usize] = 0; i = i + 1 }
+
+    var pos: i64 = 0
+    var seen_first_file = false
+    var in_file = false
+    var have_sclk = false
+    var have_eclk = false
+    var sclk: i64 = 0
+    var eclk: i64 = 0
+    var decl_ns: i64 = 0
+    var got_ns: i64 = 0
+    var got_ne: i64 = 0
+    var cum_sec: i64 = 0
+    var n_files: i64 = 0
+    var n_seiz: i64 = 0
+    var sum_dur: i64 = 0
+    var lt300: i64 = 0
+    var dummy_ch: i64 = 0
+    var miss_clk: i64 = 0
+    var cur_starts: [i64; 32] = [0; 32]
+    var cur_ends: [i64; 32] = [0; 32]
+
+    while pos <= total {
+        var le = pos
+        while le < total && u8_at(raw, le) != 10 { le = le + 1 }
+        let (st, en) = trim_bounds(raw, pos, le)
+        let is_new_file = (pos >= total) || starts_with_lit(raw, st, en, "File Name:")
+        if is_new_file && in_file {
+            if got_ns != decl_ns || got_ne != decl_ns {
+                print("CHBMIT_REFUSED_BAD_INPUT reason=seizure_count_mismatch path=") print(path) print("\n")
+                return (false, 0, 0, 0, 0, 0, 0, 0, 0.0, 0, 0.0)
+            }
+            var fdur: i64 = 3600
+            if have_sclk && have_eclk {
+                fdur = if eclk >= sclk { eclk - sclk } else { (eclk + 86400) - sclk }
+            } else {
+                miss_clk = miss_clk + 1
+            }
+            var si: i64 = 0
+            while si < decl_ns {
+                let s0 = cur_starts[si as usize]
+                let e0 = cur_ends[si as usize]
+                if e0 <= s0 {
+                    print("CHBMIT_REFUSED_BAD_INPUT reason=bad_seizure_interval path=") print(path) print("\n")
+                    return (false, 0, 0, 0, 0, 0, 0, 0, 0.0, 0, 0.0)
+                }
+                let dur = e0 - s0
+                C_SEIZ_T[n_seiz as usize] = cum_sec + s0
+                C_SEIZ_D[n_seiz as usize] = dur
+                sum_dur = sum_dur + dur
+                if dur < 300 { lt300 = lt300 + 1 }
+                n_seiz = n_seiz + 1
+                si = si + 1
+            }
+            cum_sec = cum_sec + fdur
+            n_files = n_files + 1
+        }
+        if pos >= total { break }
+        if starts_with_lit(raw, st, en, "File Name:") {
+            seen_first_file = true
+            in_file = true
+            have_sclk = false
+            have_eclk = false
+            decl_ns = 0
+            got_ns = 0
+            got_ne = 0
+        } else if !seen_first_file && starts_with_lit(raw, st, en, "Channel ") {
+            let cp = find_lit(raw, st, en, ":")
+            if cp >= 0 {
+                let (lst, len) = trim_bounds(raw, cp + 1, en)
+                let dp = find_lit(raw, lst, len, "-")
+                if dp <= lst || dp + 1 >= len || (len - lst == 1) {
+                    dummy_ch = dummy_ch + 1
+                } else {
+                    let u = intern_elec(raw, lst, dp, &!v_cnt)
+                    let v = intern_elec(raw, dp + 1, len, &!v_cnt)
+                    if u >= 0 && v >= 0 && u != v && C_ADJ[(u * MAX_V + v) as usize] == 0 {
+                        C_ADJ[(u * MAX_V + v) as usize] = 1
+                        C_ADJ[(v * MAX_V + u) as usize] = 1
+                        C_DEG[u as usize] = C_DEG[u as usize] + 1
+                        C_DEG[v as usize] = C_DEG[v as usize] + 1
+                        if e_cnt < MAX_E {
+                            C_EU[e_cnt as usize] = u
+                            C_EV[e_cnt as usize] = v
+                            e_cnt = e_cnt + 1
+                        }
+                    }
+                }
+            }
+        } else if in_file {
+            if starts_with_lit(raw, st, en, "File Start Time:") {
+                let (ok, sec) = parse_hhmmss(raw, st + 16, en)
+                if ok { have_sclk = true; sclk = sec }
+            } else if starts_with_lit(raw, st, en, "File End Time:") {
+                let (ok, sec) = parse_hhmmss(raw, st + 14, en)
+                if ok { have_eclk = true; eclk = sec }
+            } else if starts_with_lit(raw, st, en, "Number of Seizures in File:") {
+                let (ok, v) = parse_first_uint(raw, st + 27, en)
+                if ok { decl_ns = v }
+            } else if starts_with_lit(raw, st, en, "Seizure ") {
+                let sp = find_lit(raw, st, en, "Start Time:")
+                if sp >= 0 {
+                    let (ok, v) = parse_first_uint(raw, sp + 11, en)
+                    if ok && got_ns < 32 { cur_starts[got_ns as usize] = v; got_ns = got_ns + 1 }
+                } else {
+                    let ep = find_lit(raw, st, en, "End Time:")
+                    if ep >= 0 {
+                        let (ok, v) = parse_first_uint(raw, ep + 9, en)
+                        if ok && got_ne < 32 { cur_ends[got_ne as usize] = v; got_ne = got_ne + 1 }
+                    }
+                }
+            }
+        }
+        pos = le + 1
+    }
+    if n_files <= 0 {
+        print("CHBMIT_REFUSED_BAD_INPUT reason=no_files path=") print(path) print("\n")
+        return (false, 0, 0, 0, 0, 0, 0, 0, 0.0, 0, 0.0)
+    }
+
+    // H3: bipolar 10-20 montage Forman-Ricci F1 (f64 vs Dd64 drift) + Gromov max 2*delta
+    var f1_sum = 0.0
+    var f1_dd = dd_zero()
+    i = 0
+    while i < e_cnt {
+        let f1 = (4 - C_DEG[C_EU[i as usize] as usize] - C_DEG[C_EV[i as usize] as usize]) as f64
+        f1_sum = f1_sum + f1
+        f1_dd = dd_add(f1_dd, dd_from_f64(f1))
+        i = i + 1
+    }
+    let mean_f1 = if e_cnt > 0 { f1_sum / (e_cnt as f64) } else { 0.0 }
+    let dd_drift = abs_f64(f1_sum - dd_to_f64(f1_dd))
+
+    // All-pairs BFS distances on montage graph
+    i = 0
+    while i < v_cnt {
+        let row = i * MAX_V
+        var j: i64 = 0
+        while j < v_cnt { C_DIST[(row + j) as usize] = INF_D; j = j + 1 }
+        C_DIST[(row + i) as usize] = 0
+        var qh: i64 = 0
+        var qt: i64 = 0
+        C_QUEUE[qt as usize] = i; qt = qt + 1
+        while qh < qt {
+            let x = C_QUEUE[qh as usize]; qh = qh + 1
+            let nd = C_DIST[(row + x) as usize] + 1
+            var y: i64 = 0
+            while y < v_cnt {
+                if C_ADJ[(x * MAX_V + y) as usize] == 1 && C_DIST[(row + y) as usize] > nd {
+                    C_DIST[(row + y) as usize] = nd
+                    C_QUEUE[qt as usize] = y; qt = qt + 1
+                }
+                y = y + 1
+            }
+        }
+        i = i + 1
+    }
+    var max_2d: i64 = 0
+    var a: i64 = 0
+    while a < v_cnt {
+        var b = a + 1
+        while b < v_cnt {
+            var c = b + 1
+            while c < v_cnt {
+                var d = c + 1
+                while d < v_cnt {
+                    let dab = C_DIST[(a * MAX_V + b) as usize]
+                    let dcd = C_DIST[(c * MAX_V + d) as usize]
+                    let dac = C_DIST[(a * MAX_V + c) as usize]
+                    let dbd = C_DIST[(b * MAX_V + d) as usize]
+                    let dad = C_DIST[(a * MAX_V + d) as usize]
+                    let dbc = C_DIST[(b * MAX_V + c) as usize]
+                    if dab < INF_D && dcd < INF_D && dac < INF_D && dbd < INF_D && dad < INF_D && dbc < INF_D {
+                        var s1 = dab + dcd
+                        var s2 = dac + dbd
+                        var s3 = dad + dbc
+                        if s1 < s2 { let t = s1; s1 = s2; s2 = t }
+                        if s2 < s3 { let t = s2; s2 = s3; s3 = t }
+                        if s1 < s2 { let t = s1; s1 = s2; s2 = t }
+                        if s1 - s2 > max_2d { max_2d = s1 - s2 }
+                    }
+                    d = d + 1
+                }
+                c = c + 1
+            }
+            b = b + 1
+        }
+        a = a + 1
+    }
+
+    print("PATIENT ") print(tag)
+    print(" files=") print_int(n_files)
+    print(" total_sec=") print_int(cum_sec)
+    print(" seiz=") print_int(n_seiz)
+    print(" sum_dur=") print_int(sum_dur)
+    print(" lt300=") print_int(lt300)
+    print(" V=") print_int(v_cnt)
+    print(" E=") print_int(e_cnt)
+    print(" dummy_ch=") print_int(dummy_ch)
+    print(" miss_clk=") print_int(miss_clk)
+    print(" mean_F1=") print_fixed6(mean_f1)
+    print(" max_2d=") print_int(max_2d)
+    print(" dd64_drift=") print_fixed10(dd_drift)
+    print("\n")
+    (true, n_files, cum_sec, n_seiz, sum_dur, lt300, dummy_ch, miss_clk, mean_f1, max_2d, dd_drift)
+}
+
+fn v4_ok_val(id: i64, w: FiniteEvidence<FValidation, RuntimeStudy>) -> i64 with Epistemic {
+    let p = freeze_payload(w)
+    if study_id(w) != id || study_id(p) != id { return 0 - 99 }
+    payload_i64(p)
+}
+
+fn v4_fail_val(id: i64, e: EvidenceFailure<FValidation, RuntimeStudy>) -> i64 with Epistemic {
+    let _id = id
+    0 - failure_code(e)
+}
+
+fn main() -> i64 with IO, Mut, Div, Panic, Epistemic {
+    var disc_files: i64 = 0
+    var disc_seiz: i64 = 0
+    var disc_dur: i64 = 0
+    var disc_lt300: i64 = 0
+    var p_idx: i64 = 1
+    while p_idx <= 5 {
+        let path = if p_idx == 1 { "data/chbmit/chb01-summary.txt" }
+                   else if p_idx == 2 { "data/chbmit/chb02-summary.txt" }
+                   else if p_idx == 3 { "data/chbmit/chb03-summary.txt" }
+                   else if p_idx == 4 { "data/chbmit/chb04-summary.txt" }
+                   else { "data/chbmit/chb05-summary.txt" }
+        let tag = if p_idx == 1 { "chb01" } else if p_idx == 2 { "chb02" }
+                  else if p_idx == 3 { "chb03" } else if p_idx == 4 { "chb04" } else { "chb05" }
+        let (ok, nf, _ts, ns, sd, lt, _dc, _mc, _mf, _m2, _dr) = parse_patient(path, tag)
+        if !ok { return 1 }
+        disc_files = disc_files + nf
+        disc_seiz = disc_seiz + ns
+        disc_dur = disc_dur + sd
+        disc_lt300 = disc_lt300 + lt
+        p_idx = p_idx + 1
+    }
+
+    var eval_files: i64 = 0
+    var eval_seiz: i64 = 0
+    var eval_dur: i64 = 0
+    var eval_lt300: i64 = 0
+    var n_norm_isi: i64 = 0
+    var n_held_p: i64 = 0
+    var h3_ok = true
+    p_idx = 6
+    while p_idx <= 11 {
+        let path = if p_idx == 6 { "data/chbmit/chb06-summary.txt" }
+                   else if p_idx == 7 { "data/chbmit/chb07-summary.txt" }
+                   else if p_idx == 8 { "data/chbmit/chb08-summary.txt" }
+                   else if p_idx == 9 { "data/chbmit/chb09-summary.txt" }
+                   else if p_idx == 10 { "data/chbmit/chb10-summary.txt" }
+                   else { "data/chbmit/chb11-summary.txt" }
+        let tag = if p_idx == 6 { "chb06" } else if p_idx == 7 { "chb07" }
+                  else if p_idx == 8 { "chb08" } else if p_idx == 9 { "chb09" }
+                  else if p_idx == 10 { "chb10" } else { "chb11" }
+        let (ok, nf, ts, ns, sd, lt, _dc, _mc, mf1, m2d, _dr) = parse_patient(path, tag)
+        if !ok { return 1 }
+        if !(mf1 < 0.0 && m2d > 0) { h3_ok = false }
+        eval_files = eval_files + nf
+        eval_seiz = eval_seiz + ns
+        eval_dur = eval_dur + sd
+        eval_lt300 = eval_lt300 + lt
+        if ns >= 2 {
+            C_HELD_TP[n_held_p as usize] = ts
+            C_HELD_SP[n_held_p as usize] = ns
+            n_held_p = n_held_p + 1
+            var sum_isi = 0.0
+            var k: i64 = 0
+            while k < ns - 1 {
+                sum_isi = sum_isi + ((C_SEIZ_T[(k + 1) as usize] - C_SEIZ_T[k as usize]) as f64)
+                k = k + 1
+            }
+            let mean_isi = sum_isi / ((ns - 1) as f64)
+            k = 0
+            while k < ns - 1 {
+                C_HELD_NORM_ISI[n_norm_isi as usize] = ((C_SEIZ_T[(k + 1) as usize] - C_SEIZ_T[k as usize]) as f64) / mean_isi
+                n_norm_isi = n_norm_isi + 1
+                k = k + 1
+            }
+        }
+        p_idx = p_idx + 1
+    }
+
+    let cv_obs = sample_sd(&C_HELD_NORM_ISI, n_norm_isi)
+    // B=2000 homogeneous uniform-arrival surrogates on [0, T_p] per held-out patient
+    var seed: i64 = 20270101
+    var ge_cv: i64 = 0
+    var b: i64 = 0
+    while b < B_MC {
+        var sim_n: i64 = 0
+        var pi: i64 = 0
+        while pi < n_held_p {
+            let tp = C_HELD_TP[pi as usize] as f64
+            let sp = C_HELD_SP[pi as usize]
+            var k: i64 = 0
+            while k < sp {
+                seed = lcg_next(seed)
+                C_SIM_TS[k as usize] = ((seed as f64) / 2147483647.0) * tp
+                k = k + 1
+            }
+            // Insertion sort simulated timestamps
+            k = 1
+            while k < sp {
+                let key = C_SIM_TS[k as usize]
+                var j = k - 1
+                while j >= 0 && C_SIM_TS[j as usize] > key {
+                    C_SIM_TS[(j + 1) as usize] = C_SIM_TS[j as usize]
+                    j = j - 1
+                }
+                C_SIM_TS[(j + 1) as usize] = key
+                k = k + 1
+            }
+            var sum_isi = 0.0
+            k = 0
+            while k < sp - 1 {
+                sum_isi = sum_isi + (C_SIM_TS[(k + 1) as usize] - C_SIM_TS[k as usize])
+                k = k + 1
+            }
+            let mean_isi = if sum_isi > 0.0 { sum_isi / ((sp - 1) as f64) } else { 1.0 }
+            k = 0
+            while k < sp - 1 {
+                C_SIM_ISI[sim_n as usize] = (C_SIM_TS[(k + 1) as usize] - C_SIM_TS[k as usize]) / mean_isi
+                sim_n = sim_n + 1
+                k = k + 1
+            }
+            pi = pi + 1
+        }
+        let cv_sim = sample_sd(&C_SIM_ISI, sim_n)
+        if cv_sim >= cv_obs { ge_cv = ge_cv + 1 }
+        b = b + 1
+    }
+    let perm_p = ((ge_cv + 1) as f64) / ((B_MC + 1) as f64)
+    let eval_mean_dur = (eval_dur as f64) / (eval_seiz as f64)
+    let eval_lt300_frac = (eval_lt300 as f64) / (eval_seiz as f64)
+    let h1_ok = eval_mean_dur >= 20.0 && eval_mean_dur <= 180.0 && eval_lt300_frac >= 0.90
+    let h2_ok = cv_obs > 1.0 && perm_p < 0.05
+
+    var sid: i64 = 1717
+    let rec1717 = resolve_study(try_record_study(sid, "FValidation", "study1717_chbmit_disc.evd", 0, disc_seiz), v4_ok_val, v4_fail_val)
+    sid = 1818
+    let rec1818 = resolve_study(try_record_study(sid, "FValidation", "study1818_chbmit_heldout.evd", 0, eval_seiz), v4_ok_val, v4_fail_val)
+    assert(rec1717 == disc_seiz && rec1818 == eval_seiz)
+
+    print("CHBMIT_SUMMARY disc_files=") print_int(disc_files)
+    print(" disc_seiz=") print_int(disc_seiz)
+    print(" eval_files=") print_int(eval_files)
+    print(" eval_seiz=") print_int(eval_seiz)
+    print(" eval_mean_dur=") print_fixed6(eval_mean_dur)
+    print(" eval_lt300=") print_int(eval_lt300)
+    print(" cv_norm=") print_fixed6(cv_obs)
+    print(" n_isi=") print_int(n_norm_isi)
+    print(" ge_cv=") print_int(ge_cv)
+    print(" perm_p=") print_fixed6(perm_p)
+    print(" H1=") print_int(if h1_ok { 1 } else { 0 })
+    print(" H2=") print_int(if h2_ok { 1 } else { 0 })
+    print(" H3=") print_int(if h3_ok { 1 } else { 0 })
+    print(" V4_1717=") print_int(rec1717)
+    print(" V4_1818=") print_int(rec1818)
+    print("\n")
+    0
+}

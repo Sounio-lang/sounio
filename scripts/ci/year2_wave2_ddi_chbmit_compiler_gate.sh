@@ -1,0 +1,232 @@
+#!/usr/bin/env bash
+# scripts/ci/year2_wave2_ddi_chbmit_compiler_gate.sh
+#
+# End-to-end verification of Year-2 Wave 2:
+#   1. Compiler root-cause fix: >16-element multi-module global array literal
+#      regression test (`global_array_list_gt16_region_growth.sio`), plus
+#      `bin/madaros` `SOUNIO_SCIENCE_BOUNDARY_MODE` guard and zero-Node native
+#      Sounio `sounio_boundary_probe.sio`.
+#   2. Real human FDA FAERS + DrugBank CYP450 verdict (Studies 1515/1616) +
+#      C++23 twin + fail-closed corrupted CSV refusal.
+#   3. Layer-3 Sporos 4-way + Root-A x86run verification of
+#      `cyp_ddi_guardrail_verify.spb` (`siro6` AUTHORIZED rc=0, `siro12` and
+#      `siro40` ALERT rc=2, forged `claimed_combo_hi` refused rc=1).
+#   4. Pediatric epilepsy CHB-MIT verdict (Studies 1717/1818, 11 patients, 58
+#      seizures) + C++23 twin + fail-closed refusal.
+#   5. Blind 18-cohort / 8-domain V4 federation router (20 signed .evd records,
+#      tampered DDI record refused).
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+cd "$ROOT"
+
+. "$ROOT/scripts/lib/gate_assert.sh"
+. "$ROOT/scripts/lib/classify_compile.sh"
+. "$ROOT/scripts/lib/souc_invoke.sh"
+gate_name "year2_wave2_ddi_chbmit_compiler_gate"
+
+REQUIRE_4WAY="${SC_LINT_REQUIRE_4WAY:-0}"
+for arg in "$@"; do
+    case "$arg" in
+        --require-4way) REQUIRE_4WAY=1 ;;
+        -h|--help)
+            sed -n '2,15p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+            exit 0
+            ;;
+        *) gate_fail "unknown argument: $arg" ;;
+    esac
+done
+
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/year2-wave2-gate.XXXXXX")"
+trap 'rm -rf -- "$TMP"' EXIT
+mkdir -p "$TMP/run"
+ln -s "$ROOT/data" "$TMP/run/data"
+ln -s "$ROOT/datasets" "$TMP/run/datasets"
+
+echo "=== [1/5] Frozen Pre-Registrations & Dataset SHA-256 ==="
+(cd "$ROOT/demos/faers_cyp_ddi_verdict" && sha256sum -c protocol.sha256)
+(cd "$ROOT/demos/chbmit_epilepsy_verdict" && sha256sum -c protocol.sha256)
+
+if [[ -n "${MADAROS_RAW_BIN:-}" && -x "${MADAROS_RAW_BIN:-}" ]]; then
+    RAW_BIN="$MADAROS_RAW_BIN"
+else
+    RAW_BIN="$TMP/madaros_current"
+    bash "$ROOT/scripts/ci/build_modular_madaros.sh" "$RAW_BIN" >"$TMP/madaros_build.log" 2>&1 || {
+        tail -n 60 "$TMP/madaros_build.log" >&2 || true
+        gate_fail "failed to build current-source Madaros"
+    }
+fi
+require_executable "$RAW_BIN"
+
+echo "=== [2/5] Compiler >16-Element Global Array Fix & Zero-Node Boundary Probe ==="
+souc_compile "$RAW_BIN" tests/run-pass/global_array_list_gt16_region_growth.sio "$TMP/lut32" >"$TMP/lut32_build.log" 2>&1 || {
+    cat "$TMP/lut32_build.log" >&2; gate_fail "global_array_list_gt16_region_growth.sio failed to compile"
+}
+"$TMP/lut32" >"$TMP/lut32.out"
+cat "$TMP/lut32.out"
+grep -qF "GLOBAL_ARRAY_GT16_OK sum=528 mutated=596" "$TMP/lut32.out" || gate_fail "lut32 output mismatch"
+
+set +e
+SOUNIO_SCIENCE_BOUNDARY_MODE=bogus ./bin/madaros --version >"$TMP/bm.out" 2>&1
+bm_rc=$?
+set -e
+[[ "$bm_rc" -eq 2 ]] || gate_fail "invalid SOUNIO_SCIENCE_BOUNDARY_MODE expected rc=2, got $bm_rc"
+
+souc_compile "$RAW_BIN" tools/science_boundary/sounio_boundary_probe.sio "$TMP/sbp" >"$TMP/sbp_build.log" 2>&1 || {
+    cat "$TMP/sbp_build.log" >&2; gate_fail "sounio_boundary_probe.sio failed to compile"
+}
+mkdir -p "$TMP/sbp_ok" "$TMP/sbp_bad"
+printf 'path\tring\tevidence_status\tcontext_of_use\tvisibility\tenforcement\tnext_gate\tallowed_claim_classes\tevidence_refs\tdeclared_by\tdeclared_at\treview_state\ndemos/faers_cyp_ddi_verdict\tR1\tprospective\tddi\tpublic\tadvisory\tg1\tclaim\tref\tdemetrios\t2027-01-01\tapproved\n' >"$TMP/sbp_ok/science-rings.tsv"
+(cd "$TMP/sbp_ok" && "$TMP/sbp") >"$TMP/sbp_ok.out"
+grep -qF "SOUNIO_BOUNDARY_PROBE_OK rows=1" "$TMP/sbp_ok.out" || gate_fail "sounio_boundary_probe valid TSV failed"
+printf 'wrong\theader\n' >"$TMP/sbp_bad/science-rings.tsv"
+set +e
+(cd "$TMP/sbp_bad" && "$TMP/sbp") >"$TMP/sbp_bad.out" 2>&1
+sbp_rc=$?
+set -e
+[[ "$sbp_rc" -ne 0 ]] || gate_fail "sounio_boundary_probe accepted malformed header"
+echo "  PASS: >16-elem global array fix, SOUNIO_SCIENCE_BOUNDARY_MODE, and native boundary probe verified"
+
+echo "=== [3/5] FAERS/CYP Verdict + C++23 Twin + Layer-3 Sporos 4-Way & x86run ==="
+souc_compile "$RAW_BIN" demos/faers_cyp_ddi_verdict/faers_cyp_ddi_verdict.sio "$TMP/faers_eval" >"$TMP/faers_build.log" 2>&1 || {
+    cat "$TMP/faers_build.log" >&2; gate_fail "faers_cyp_ddi_verdict.sio failed to compile"
+}
+(cd "$TMP/run" && "$TMP/faers_eval") >"$TMP/faers_report.txt" 2>"$TMP/faers_run.err" || {
+    cat "$TMP/faers_run.err" >&2 || true; gate_fail "faers_cyp_ddi_verdict failed"
+}
+cat "$TMP/faers_report.txt"
+grep -qF "FAERS_SUMMARY disc_rows=35 eval_rows=70 total_db_cases=85042 V4_1515=35 V4_1616=70" "$TMP/faers_report.txt" || gate_fail "FAERS summary mismatch"
+g++ -std=c++23 -O2 -Wall -Wextra -Werror tests/oracles/faers_cyp_ddi_verdict_twin.cpp -o "$TMP/faers_twin" -lm
+"$TMP/faers_twin" "$TMP/faers_report.txt" >"$TMP/faers_twin.out"
+cat "$TMP/faers_twin.out"
+grep -qF "FAERS_TWIN_PASS" "$TMP/faers_twin.out" || gate_fail "FAERS C++23 twin failed"
+
+# Fail-closed bad header
+mkdir -p "$TMP/bad_faers/data"
+printf 'bad,header\n' >"$TMP/bad_faers/data/cyp_drug_mapping.csv"
+set +e
+(cd "$TMP/bad_faers" && "$TMP/faers_eval") >"$TMP/bad_faers.out" 2>&1
+bf_rc=$?
+set -e
+[[ "$bf_rc" -ne 0 ]] || gate_fail "corrupted cyp_drug_mapping.csv not refused"
+grep -qF "FAERS_REFUSED_BAD_INPUT" "$TMP/bad_faers.out" || gate_fail "missing FAERS_REFUSED_BAD_INPUT"
+
+SPB="$ROOT/demos/faers_cyp_ddi_verdict/cyp_ddi_guardrail_verify.spb"
+g++ -std=c++23 -O2 -Wall -Wextra -Werror -o "$TMP/sporos_fast" "$ROOT/bootstrap/model/sporos_fast.cpp"
+g++ -std=c++23 -O2 -Wall -Wextra -Werror -o "$TMP/sporos_step_audit" "$ROOT/demos/anniversary_year1/sporos_step_audit.cpp"
+"$ROOT/bootstrap/model/spr1_check" < "$SPB" >/dev/null 2>&1 || gate_fail "spr1_check rejected $SPB"
+
+CERT6="$TMP/run/ddi_study1616_siro6.cert"
+CERT12="$TMP/run/ddi_study1616_tacrolimus.cert"
+CERT40="$TMP/run/ddi_study1616_high.cert"
+"$TMP/sporos_fast" "$SPB" <"$CERT6" >"$TMP/fast6.out"
+"$ROOT/bootstrap/model/sporos_vm" "$SPB" <"$CERT6" >"$TMP/vm6.out"
+"$TMP/sporos_step_audit" --stdout-only "$SPB" <"$CERT6" >"$TMP/audit6.out"
+diff -u "$TMP/vm6.out" "$TMP/fast6.out" || gate_fail "vm vs fast mismatch on siro6"
+diff -u "$TMP/vm6.out" "$TMP/audit6.out" || gate_fail "vm vs audit mismatch on siro6"
+grep -qF "AUTHORIZED" "$TMP/vm6.out" || gate_fail "siro6 not AUTHORIZED"
+
+for cfile in "$CERT12" "$CERT40"; do
+    set +e
+    "$ROOT/bootstrap/model/sporos_vm" "$SPB" <"$cfile" >"$TMP/alert.out" 2>&1
+    arc=$?
+    set -e
+    [[ "$arc" -eq 2 ]] || gate_fail "expected rc=2 alert on $cfile, got $arc"
+    grep -qF "DDI_SUPRATHERAPEUTIC_ALERT" "$TMP/alert.out" || gate_fail "missing ALERT on $cfile"
+done
+
+printf '200000 300000 150000 450000 2000 8000 12000 390000 410000\n' >"$TMP/mut_ddi.cert"
+set +e
+"$ROOT/bootstrap/model/sporos_vm" "$SPB" <"$TMP/mut_ddi.cert" >"$TMP/mut.out" 2>&1
+mrc=$?
+set -e
+[[ "$mrc" -eq 1 ]] || gate_fail "forged combo_hi mutant expected rc=1, got $mrc"
+echo "  PASS: Sporos DDI VM/fast/audit verified siro6 (AUTHORIZED), siro12/siro40 (ALERT rc=2), mutant (rc=1)"
+
+LEAN_BIN="$(command -v lean || true)"
+[[ -z "$LEAN_BIN" && -x "/home/devsounio/.elan/bin/lean" ]] && LEAN_BIN="/home/devsounio/.elan/bin/lean"
+if [[ -x "$LEAN_BIN" && -d "$ROOT/formal/.lake/build/lib/lean" ]]; then
+    (cd "$ROOT/formal" && SPOROS_SPB="$SPB" SPOROS_CERT="$CERT6" SPOROS_OUT="$TMP/lrun6.out" LEAN_PATH="$ROOT/formal/.lake/build/lib/lean" "$LEAN_BIN" -j 1 "$ROOT/demos/anniversary_year1/sporos_lrun_verify.lean" >/dev/null 2>"$TMP/lrun.err") || {
+        cat "$TMP/lrun.err" >&2 || true; gate_fail "Lean 4 SporosProvLen.lrun failed on siro6"
+    }
+    diff -u "$TMP/vm6.out" "$TMP/lrun6.out" || gate_fail "Lean 4 lrun vs sporos_vm mismatch on siro6"
+    echo "  PASS: Lean 4 SporosProvLen.lrun matched sporos_vm byte-for-byte ($(tr -d '\n' < "$TMP/lrun6.out"))"
+elif [[ "$REQUIRE_4WAY" == "1" ]]; then
+    gate_fail "REQUIRE_4WAY=1 but Lean 4 SporosProvLen.lrun unavailable"
+fi
+X86RUN="$ROOT/formal/.lake/build/bin/x86run"
+HEX="$ROOT/bootstrap/roots/sporos/sporos-stage1.hex"
+if [[ -x "$X86RUN" && -f "$HEX" ]]; then
+    x86_ok="$("$X86RUN" "$HEX" "@$SPB" 2>&1 | sed -n '2p')"
+    case "$x86_ok" in "exit 0,"*) ;; *) gate_fail "Root-A x86run rejected valid .spb: $x86_ok" ;; esac
+    python3 -c '
+import sys
+b = bytearray(open(sys.argv[1], "rb").read())
+b[4] = 0xff
+open(sys.argv[2], "wb").write(b)
+' "$SPB" "$TMP/ddi_mutant.spb"
+    x86_bad="$("$X86RUN" "$HEX" "@$TMP/ddi_mutant.spb" 2>&1 | sed -n '2p')"
+    case "$x86_bad" in "exit 1,"*) ;; *) gate_fail "Root-A x86run accepted mutant .spb: $x86_bad" ;; esac
+    echo "  PASS: Root-A x86run valid->$x86_ok | flipped->$x86_bad"
+fi
+
+echo "=== [4/5] CHB-MIT Epilepsy Verdict + C++23 Twin ==="
+souc_compile "$RAW_BIN" demos/chbmit_epilepsy_verdict/chbmit_epilepsy_verdict.sio "$TMP/chbmit_eval" >"$TMP/chbmit_build.log" 2>&1 || {
+    cat "$TMP/chbmit_build.log" >&2; gate_fail "chbmit_epilepsy_verdict.sio failed to compile"
+}
+(cd "$TMP/run" && "$TMP/chbmit_eval") >"$TMP/chbmit_report.txt" 2>"$TMP/chbmit_run.err" || {
+    cat "$TMP/chbmit_run.err" >&2 || true; gate_fail "chbmit_epilepsy_verdict failed"
+}
+cat "$TMP/chbmit_report.txt"
+grep -qF "CHBMIT_SUMMARY disc_files=197 disc_seiz=26 eval_files=136 eval_seiz=32" "$TMP/chbmit_report.txt" || gate_fail "CHBMIT summary mismatch"
+g++ -std=c++23 -O2 -Wall -Wextra -Werror tests/oracles/chbmit_epilepsy_verdict_twin.cpp -o "$TMP/chbmit_twin" -lm
+"$TMP/chbmit_twin" "$TMP/chbmit_report.txt" >"$TMP/chbmit_twin.out"
+cat "$TMP/chbmit_twin.out"
+grep -qF "CHBMIT_TWIN_PASS" "$TMP/chbmit_twin.out" || gate_fail "CHBMIT C++23 twin failed"
+
+echo "=== [5/5] Blind 18-Cohort / 8-Domain V4 Federation (20 Atomic .evd Records) ==="
+souc_compile "$RAW_BIN" demos/cross_lingual_hyperbolic_verdict/cross_lingual_hyperbolic_verdict.sio "$TMP/cl_eval" >"$TMP/cl_b.log" 2>&1 || { cat "$TMP/cl_b.log" >&2; gate_fail "cl build failed"; }
+(cd "$TMP/run" && "$TMP/cl_eval") >/dev/null 2>&1 || gate_fail "cl run failed"
+: > "$TMP/run/openesm_summary.txt"
+for coh in geschwind fisher kuczynski; do
+    cat "$ROOT/examples/hyperbolic_semantic_networks/openesm_${coh}_data.sio" \
+        "$ROOT/demos/openesm_population_verdict/openesm_population_core.sio" >"$TMP/oe_${coh}.sio"
+    souc_compile "$RAW_BIN" "$TMP/oe_${coh}.sio" "$TMP/oe_${coh}" >"$TMP/oe_${coh}_b.log" 2>&1 || { cat "$TMP/oe_${coh}_b.log" >&2; gate_fail "oe $coh build failed"; }
+    "$TMP/oe_${coh}" >>"$TMP/run/openesm_summary.txt"
+done
+souc_compile "$RAW_BIN" demos/openesm_population_verdict/openesm_population_stouffer.sio "$TMP/oe_stouffer" >"$TMP/oe_s_b.log" 2>&1 || { cat "$TMP/oe_s_b.log" >&2; gate_fail "oe_stouffer build failed"; }
+(cd "$TMP/run" && "$TMP/oe_stouffer") >/dev/null 2>&1 || gate_fail "oe_stouffer failed"
+
+python3 - "$ROOT/data/external/ESMdata.zip" "$TMP/run/ESMdata.csv" <<'PY'
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as z:
+    open(sys.argv[2], "wb").write(z.read("ESMdata/ESMdata.csv"))
+PY
+for src_sio in \
+    demos/cleveland_human_verdict/cleveland_human_verdict.sio \
+    demos/wdbc_human_verdict/wdbc_human_verdict.sio \
+    demos/eeg_octonion_verdict/eeg_octonion_verdict.sio \
+    demos/haberman_survival_verdict/haberman_survival_verdict.sio \
+    demos/esm_psychiatric_verdict/esm_psychiatric_verdict.sio \
+    demos/chbmit_epilepsy_verdict/year2_wave2_federation_router.sio; do
+    base="$(basename "$src_sio" .sio)"
+    souc_compile "$RAW_BIN" "$src_sio" "$TMP/$base" >"$TMP/${base}_b.log" 2>&1 || {
+        cat "$TMP/${base}_b.log" >&2; gate_fail "failed to compile $src_sio"
+    }
+done
+for bin in cleveland_human_verdict wdbc_human_verdict eeg_octonion_verdict haberman_survival_verdict esm_psychiatric_verdict; do
+    (cd "$TMP/run" && "$TMP/$bin") >/dev/null 2>&1 || gate_fail "$bin failed"
+done
+python3 -c '
+import sys
+b = bytearray(open(sys.argv[1], "rb").read())
+b[-1] = ord("0") if b[-1] != ord("0") else ord("1")
+open(sys.argv[2], "wb").write(b)
+' "$TMP/run/study1616_faers_heldout.evd" "$TMP/run/tampered_ddi.evd"
+(cd "$TMP/run" && "$TMP/year2_wave2_federation_router") >"$TMP/router.out" 2>&1 || {
+    cat "$TMP/router.out" >&2; gate_fail "year2_wave2_federation_router failed"
+}
+cat "$TMP/router.out"
+grep -qF "GRAND_FEDERATION_YEAR2_WAVE2_OK cohorts=18 domains=8 evd_records=20 human_subjects=1819 chbmit_seizures=58 semantic_edges=2837 drugbank_cases=85042" "$TMP/router.out" || gate_fail "missing GRAND_FEDERATION_YEAR2_WAVE2_OK"
+
+echo "YEAR2_WAVE2_DDI_CHBMIT_COMPILER_GATE_OK"

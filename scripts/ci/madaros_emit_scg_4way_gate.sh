@@ -247,6 +247,12 @@ run_case "sem_cross_corpus_clash"     "demos/cross_lingual_hyperbolic_verdict/ga
 run_case "openesm_within_subj_cal"    "demos/openesm_population_verdict/gates/openesm_within_subject_centered_gate.sio"            "typed num"    "ok"
 run_case "openesm_excl_min_obs_imp"   "demos/openesm_population_verdict/gates/openesm_excluded_min_obs_imputed_gate.sio"           "refused E230" "E314"
 
-require_min_count "$cases" 38 "madaros_emit_scg cases"
+# Year-2 Wave 2: FAERS/CYP3A4 DDI (Studies 1515/1616) & CHB-MIT Epilepsy (Studies 1717/1818)
+run_case "cyp3a4_paired_trough_cal"   "demos/faers_cyp_ddi_verdict/gates/cyp3a4_paired_trough_calibrated_gate.sio"                 "typed num"    "ok"
+run_case "cyp3a4_uncal_inhib_exact"   "demos/faers_cyp_ddi_verdict/gates/cyp3a4_uncalibrated_inhibitor_exact_gate.sio"             "refused E230" "E314"
+run_case "chbmit_bipolar_cancel"      "demos/chbmit_epilepsy_verdict/gates/chbmit_bipolar_montage_cancel_gate.sio"                  "typed num"    "ok"
+run_case "chbmit_clock_clash"         "demos/chbmit_epilepsy_verdict/gates/chbmit_cross_montage_clock_clash_gate.sio"              "refused E314" "E314"
+
+require_min_count "$cases" 42 "madaros_emit_scg cases"
 engines_csv="$(IFS=,; echo "${ENGINES[*]}")"
-echo "MADAROS_EMIT_SCG_4WAY_GATE_OK (${cases}/38 cases; engines=${engines_csv}+inproc)"
+echo "MADAROS_EMIT_SCG_4WAY_GATE_OK (${cases}/42 cases; engines=${engines_csv}+inproc)"
