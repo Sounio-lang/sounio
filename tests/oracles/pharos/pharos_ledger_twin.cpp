@@ -1,11 +1,25 @@
 // tests/oracles/pharos/pharos_ledger_twin.cpp
-// Independent C++23 oracle for Pillar I (Pharos Loss Ledger).
-// Matches tools/pharos/pharos_ledger.sio byte-for-byte on certificates and exit codes.
+//
+// C++23 twin of tools/pharos/pharos_ledger.sio: the checker for the loss ledger
+// the compiler writes.
+//
+//   pharos_ledger_twin verify-ledger <ledger> <elf> [budget]
+//
+// Stdout and exit code are byte-identical to the Sounio tool on every input:
+//   0 = ADMITTED
+//   1 = REFUSED_BUDGET   the recomputed grade is not within [budget]
+//   2 = REFUSED_SILENCE  the recomputed grade is unaccounted-silence, or the
+//                        weakest basis is none; reported whatever the budget
+//   3 = MALFORMED        a rule is violated, the digest does not match, or the
+//                        command line is wrong
+//
+// The rules and their numbers are listed at the top of the Sounio tool. Both
+// programs apply them in the same order, so the first violation they report is
+// the same one.
 
 #include <algorithm>
 #include <array>
 #include <cstdint>
-#include <cstdlib>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -13,7 +27,6 @@
 #include <sstream>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -26,19 +39,22 @@ constexpr int kPrecisionDemotion = 3;
 constexpr int kProvenanceCollapse = 4;
 constexpr int kUnaccountedSilence = 5;
 
+// Basis ranks: none < census < event.
+constexpr int kBasisNone = 0;
+constexpr int kBasisCensus = 1;
+constexpr int kBasisEvent = 2;
+
+constexpr std::int64_t kLiteralLineCap = 65536;
+
 struct LossGrade {
   int rank = kLossFree;
-  int mantissa_bits = 53;  // meaningful only when rank == kPrecisionDemotion
+  std::int64_t bits = 53;
 
-  bool operator==(const LossGrade& o) const {
-    if (rank != o.rank) return false;
-    if (rank == kPrecisionDemotion) return mantissa_bits == o.mantissa_bits;
-    return true;
-  }
+  bool operator==(const LossGrade&) const = default;
 };
 
-std::string grade_name(const LossGrade& g) {
-  switch (g.rank) {
+std::string grade_name(int rank) {
+  switch (rank) {
     case kLossFree: return "loss-free";
     case kRoundingShift: return "rounding-shift";
     case kReassociation: return "reassociation";
@@ -48,20 +64,29 @@ std::string grade_name(const LossGrade& g) {
   }
 }
 
-std::optional<LossGrade> parse_grade(std::string_view s, int bits_override = 24) {
+// Digits only, with the same overflow guard as the Sounio parse_decimal.
+std::optional<std::int64_t> parse_decimal(std::string_view s) {
+  if (s.empty()) return std::nullopt;
+  std::int64_t acc = 0;
+  for (char ch : s) {
+    const int d = ch - '0';
+    if (d < 0 || d > 9 || acc > 214748364) return std::nullopt;
+    acc = acc * 10 + d;
+  }
+  return acc;
+}
+
+// A grade as a budget is written: a name, or precision-demotion:<bits>. The
+// bare name precision-demotion carries no bits and is not a budget.
+std::optional<LossGrade> parse_grade(std::string_view s) {
   if (s == "loss-free") return LossGrade{kLossFree, 53};
   if (s == "rounding-shift") return LossGrade{kRoundingShift, 53};
   if (s == "reassociation") return LossGrade{kReassociation, 53};
-  if (s == "precision-demotion") {
-    if (bits_override <= 0 || bits_override > 113) return std::nullopt;
-    return LossGrade{kPrecisionDemotion, bits_override};
-  }
-  if (s.rfind("precision-demotion:", 0) == 0) {
-    std::string tail(s.substr(19));
-    char* end = nullptr;
-    long v = std::strtol(tail.c_str(), &end, 10);
-    if (end == tail.c_str() || *end != '\0' || v <= 0 || v > 113) return std::nullopt;
-    return LossGrade{kPrecisionDemotion, static_cast<int>(v)};
+  constexpr std::string_view kDemotion = "precision-demotion:";
+  if (s.size() > kDemotion.size() && s.substr(0, kDemotion.size()) == kDemotion) {
+    const auto v = parse_decimal(s.substr(kDemotion.size()));
+    if (!v.has_value() || *v <= 0 || *v > 113) return std::nullopt;
+    return LossGrade{kPrecisionDemotion, *v};
   }
   if (s == "provenance-collapse") return LossGrade{kProvenanceCollapse, 0};
   if (s == "unaccounted-silence") return LossGrade{kUnaccountedSilence, 0};
@@ -70,7 +95,7 @@ std::optional<LossGrade> parse_grade(std::string_view s, int bits_override = 24)
 
 bool loss_le(const LossGrade& a, const LossGrade& b) {
   if (a.rank == kPrecisionDemotion && b.rank == kPrecisionDemotion) {
-    return b.mantissa_bits <= a.mantissa_bits;
+    return b.bits <= a.bits;
   }
   return a.rank <= b.rank;
 }
@@ -83,7 +108,7 @@ LossGrade loss_compose(const LossGrade& a, const LossGrade& b) {
     return LossGrade{kProvenanceCollapse, 0};
   }
   if (a.rank == kPrecisionDemotion && b.rank == kPrecisionDemotion) {
-    return LossGrade{kPrecisionDemotion, std::min(a.mantissa_bits, b.mantissa_bits)};
+    return LossGrade{kPrecisionDemotion, std::min(a.bits, b.bits)};
   }
   if (a.rank == kPrecisionDemotion) return a;
   if (b.rank == kPrecisionDemotion) return b;
@@ -92,76 +117,196 @@ LossGrade loss_compose(const LossGrade& a, const LossGrade& b) {
   return LossGrade{kLossFree, 53};
 }
 
-// Factual closed-world census of all 52 self-hosted/ir/*.sio modules (50 on origin/main 9304ba4433, plus the two loss_ledger files; temporary until the checker moves to pass ids).
-struct CensusEntry {
-  const char* path;
-  int max_rank;
-  int min_bits;
-};
-
-constexpr auto kIrCensus = std::to_array<CensusEntry>({
-    {"self-hosted/ir/algebra.sio", kLossFree, 53},
-    {"self-hosted/ir/alias_analysis.sio", kLossFree, 53},
-    {"self-hosted/ir/arena_v2_shadow.sio", kLossFree, 53},
-    {"self-hosted/ir/arena_v2_soir_bridge.sio", kLossFree, 53},
-    {"self-hosted/ir/async_lower.sio", kLossFree, 53},
-    {"self-hosted/ir/auto_vectorize.sio", kReassociation, 53},
-    {"self-hosted/ir/cfg.sio", kLossFree, 53},
-    {"self-hosted/ir/closure.sio", kLossFree, 53},
-    {"self-hosted/ir/const_prop.sio", kRoundingShift, 53},
-    {"self-hosted/ir/constant_fold.sio", kRoundingShift, 53},
-    {"self-hosted/ir/dce.sio", kLossFree, 53},
-    {"self-hosted/ir/dead_code.sio", kLossFree, 53},
-    {"self-hosted/ir/dep_graph.sio", kLossFree, 53},
-    {"self-hosted/ir/disasm.sio", kLossFree, 53},
-    {"self-hosted/ir/effects.sio", kLossFree, 53},
-    {"self-hosted/ir/effects_self_test_runner.sio", kLossFree, 53},
-    {"self-hosted/ir/effects_t03_probe.sio", kLossFree, 53},
-    {"self-hosted/ir/egraph.sio", kReassociation, 53},
-    {"self-hosted/ir/incremental.sio", kLossFree, 53},
-    {"self-hosted/ir/inline.sio", kLossFree, 53},
-    {"self-hosted/ir/ir.sio", kLossFree, 53},
-    {"self-hosted/ir/knight_ir.sio", kLossFree, 53},
-    {"self-hosted/ir/layout.sio", kLossFree, 53},
-    {"self-hosted/ir/locality.sio", kLossFree, 53},
-    {"self-hosted/ir/loop_opt.sio", kReassociation, 53},
-    {"self-hosted/ir/loss_ledger.sio", kLossFree, 53},
-    {"self-hosted/ir/loss_ledger_self_test_runner.sio", kLossFree, 53},
-    {"self-hosted/ir/lower.sio", kLossFree, 53},
-    {"self-hosted/ir/memory_analysis.sio", kLossFree, 53},
-    {"self-hosted/ir/mod.sio", kLossFree, 53},
-    {"self-hosted/ir/module_cache.sio", kLossFree, 53},
-    {"self-hosted/ir/normalize.sio", kLossFree, 53},
-    {"self-hosted/ir/numeric_payload.sio", kLossFree, 53},
-    {"self-hosted/ir/numeric_payload_wire.sio", kLossFree, 53},
-    {"self-hosted/ir/opt_cleanup.sio", kReassociation, 53},
-    {"self-hosted/ir/opt_strategy.sio", kLossFree, 53},
-    {"self-hosted/ir/optimize.sio", kLossFree, 53},
-    {"self-hosted/ir/profile.sio", kLossFree, 53},
-    {"self-hosted/ir/reach_probe_runner.sio", kLossFree, 53},
-    {"self-hosted/ir/reach_self_test_runner.sio", kLossFree, 53},
-    {"self-hosted/ir/reachability.sio", kLossFree, 53},
-    {"self-hosted/ir/rebracket_authority_self_test_runner.sio", kReassociation, 53},
-    {"self-hosted/ir/serialize.sio", kLossFree, 53},
-    {"self-hosted/ir/soir_reader.sio", kLossFree, 53},
-    {"self-hosted/ir/soir_v6_reader.sio", kLossFree, 53},
-    {"self-hosted/ir/soir_v6_writer.sio", kLossFree, 53},
-    {"self-hosted/ir/soir_writer.sio", kLossFree, 53},
-    {"self-hosted/ir/ssa.sio", kLossFree, 53},
-    {"self-hosted/ir/stream_reach.sio", kLossFree, 53},
-    {"self-hosted/ir/stream_reach_self_test_runner.sio", kLossFree, 53},
-    {"self-hosted/ir/tailcall.sio", kLossFree, 53},
-    {"self-hosted/ir/verify.sio", kLossFree, 53},
-});
-
-std::unordered_map<std::string, LossGrade> build_registry() {
-  std::unordered_map<std::string, LossGrade> reg;
-  for (const auto& e : kIrCensus) {
-    reg.emplace(e.path, LossGrade{e.max_rank, e.min_bits});
+// Names only: the ledger writes the bits of a grade in a column of their own.
+int grade_rank_of_name(std::string_view s) {
+  for (int r = kLossFree; r <= kUnaccountedSilence; ++r) {
+    if (s == grade_name(r)) return r;
   }
-  return reg;
+  return -1;
 }
 
+bool grade_bits_ok(int rank, std::int64_t bits) {
+  if (rank <= kReassociation) return bits == 53;
+  if (rank == kPrecisionDemotion) return bits >= 1 && bits <= 113;
+  return bits == 0;
+}
+
+int basis_rank_of_name(std::string_view s) {
+  if (s == "none") return kBasisNone;
+  if (s == "census") return kBasisCensus;
+  if (s == "event") return kBasisEvent;
+  return -1;
+}
+
+std::string_view basis_name(int b) {
+  if (b == kBasisNone) return "none";
+  if (b == kBasisCensus) return "census";
+  return "event";
+}
+
+// ---------------------------------------------------------------------------
+// Identifier tables: the plan's "Pass and stage identifiers" and the
+// ceiling_grade column of tests/pharos_live/route_census.tsv. Ids 20, 21, 22
+// and 30 are reserved for routes that are not instrumented and are absent.
+// ---------------------------------------------------------------------------
+
+struct StageDef {
+  std::int64_t id;
+  std::string_view name;
+};
+
+constexpr auto kStages = std::to_array<StageDef>({
+    {100, "frontend"},
+    {110, "lowering"},
+    {120, "optimizer"},
+    {130, "codegen"},
+});
+
+constexpr int kSlotLowering = 1;
+constexpr int kSlotOptimizer = 2;
+
+int stage_slot(std::int64_t id) {
+  for (std::size_t i = 0; i < kStages.size(); ++i) {
+    if (kStages[i].id == id) return static_cast<int>(i);
+  }
+  return -1;
+}
+
+struct PassDef {
+  std::int64_t id;
+  std::string_view name;
+  int stage_slot;
+  int ceiling_rank;
+};
+
+constexpr auto kPasses = std::to_array<PassDef>({
+    {1, "integral_center", kSlotOptimizer, kReassociation},
+    {2, "dedup_imm", kSlotOptimizer, kLossFree},
+    {3, "const_fold", kSlotOptimizer, kLossFree},
+    {4, "copy_prop", kSlotOptimizer, kLossFree},
+    {5, "dse", kSlotOptimizer, kLossFree},
+    {6, "redundant_jump", kSlotOptimizer, kLossFree},
+    {7, "jump_to_return", kSlotOptimizer, kLossFree},
+    {8, "dead_after_jump", kSlotOptimizer, kLossFree},
+    {9, "dead_label", kSlotOptimizer, kLossFree},
+    {10, "cse", kSlotOptimizer, kLossFree},
+    {11, "dce", kSlotOptimizer, kLossFree},
+    {12, "sccp", kSlotOptimizer, kLossFree},
+    {13, "compact_nops", kSlotOptimizer, kLossFree},
+    {111, "f32_cast_elided", kSlotLowering, kRoundingShift},
+    {112, "knowledge_binop_provenance_dropped", kSlotLowering, kProvenanceCollapse},
+    {113, "knowledge_ctor_prov_discarded", kSlotLowering, kProvenanceCollapse},
+});
+
+const PassDef* find_pass(std::int64_t id) {
+  for (const auto& p : kPasses) {
+    if (p.id == id) return &p;
+  }
+  return nullptr;
+}
+
+// No ceiling is a demotion, so its bits are 53 (ranks 0..2) or 0 (rank 4).
+LossGrade ceiling_of(const PassDef& p) {
+  return LossGrade{p.ceiling_rank, p.ceiling_rank >= kProvenanceCollapse ? 0 : 53};
+}
+
+// ---------------------------------------------------------------------------
+// Reading
+// ---------------------------------------------------------------------------
+
+// Contents of a file, or nothing when it cannot be opened.
+std::optional<std::string> read_file_all(const std::string& path) {
+  std::ifstream ifs(path, std::ios::binary);
+  if (!ifs) return std::nullopt;
+  std::ostringstream oss;
+  oss << ifs.rdbuf();
+  if (ifs.bad()) return std::nullopt;
+  return oss.str();
+}
+
+std::vector<std::string_view> split_tab(std::string_view line) {
+  std::vector<std::string_view> cols;
+  std::size_t start = 0;
+  while (true) {
+    const std::size_t pos = line.find('\t', start);
+    if (pos == std::string_view::npos) {
+      cols.push_back(line.substr(start));
+      break;
+    }
+    cols.push_back(line.substr(start, pos - start));
+    start = pos + 1;
+  }
+  return cols;
+}
+
+bool is_hex64(std::string_view s) {
+  if (s.size() != 64) return false;
+  for (char c : s) {
+    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+  }
+  return true;
+}
+
+// A decimal integer exactly as the renderer writes one: an optional '-', no
+// leading zero, no "-0", at most 18 digits.
+std::optional<std::int64_t> parse_int_canon(std::string_view s) {
+  if (s.empty()) return std::nullopt;
+  const bool neg = s.front() == '-';
+  const std::string_view digits = neg ? s.substr(1) : s;
+  if (digits.empty() || digits.size() > 18) return std::nullopt;
+  if (digits.front() == '0' && (digits.size() > 1 || neg)) return std::nullopt;
+  std::int64_t acc = 0;
+  for (char ch : digits) {
+    if (ch < '0' || ch > '9') return std::nullopt;
+    acc = acc * 10 + (ch - '0');
+  }
+  return neg ? -acc : acc;
+}
+
+// `<key><non-negative integer>`, for the fields of the literals line.
+std::optional<std::int64_t> keyed_count(std::string_view field, std::string_view key) {
+  if (!field.starts_with(key)) return std::nullopt;
+  const auto v = parse_int_canon(field.substr(key.size()));
+  if (!v.has_value() || *v < 0) return std::nullopt;
+  return v;
+}
+
+// A budget as the renderer writes one: the bits of a demotion in canonical
+// decimal.
+std::optional<LossGrade> parse_budget_field(std::string_view s) {
+  const auto g = parse_grade(s);
+  if (!g.has_value()) return std::nullopt;
+  if (g->rank == kPrecisionDemotion && !parse_int_canon(s.substr(19)).has_value()) return std::nullopt;
+  return g;
+}
+
+std::string budget_text(const std::optional<LossGrade>& b) {
+  if (!b.has_value()) return "none";
+  std::string out = grade_name(b->rank);
+  if (b->rank == kPrecisionDemotion) out += ":" + std::to_string(b->bits);
+  return out;
+}
+
+struct Event {
+  std::int64_t fn = 0;
+  std::int64_t pass = 0;
+  std::int64_t site = 0;
+  std::int64_t count = 0;
+  int rank = 0;
+  std::int64_t bits = 0;
+};
+
+// The renderer's total order on events (ll_ev_less).
+bool event_less(const Event& a, const Event& b) {
+  if (a.fn != b.fn) return a.fn < b.fn;
+  if (a.pass != b.pass) return a.pass < b.pass;
+  if (a.site != b.site) return a.site < b.site;
+  if (a.count != b.count) return a.count < b.count;
+  if (a.rank != b.rank) return a.rank < b.rank;
+  return a.bits < b.bits;
+}
+
+// SHA-256 (FIPS 180-4) of a byte string, as 64 lowercase hex digits.
 std::string sha256_hex(std::string_view msg) {
   static constexpr std::array<uint32_t, 64> K = {
       0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
@@ -217,189 +362,298 @@ std::string sha256_hex(std::string_view msg) {
   return oss.str();
 }
 
-std::vector<std::string> split_lines(const std::string& content) {
-  std::vector<std::string> lines;
-  std::string cur;
-  for (char ch : content) {
-    if (ch == '\r') continue;
-    if (ch == '\n') {
-      if (!cur.empty()) lines.push_back(cur);
-      cur.clear();
-    } else {
-      cur.push_back(ch);
-    }
-  }
-  if (!cur.empty()) lines.push_back(cur);
-  return lines;
+// ---------------------------------------------------------------------------
+// Report
+// ---------------------------------------------------------------------------
+
+int fail(int rule, std::int64_t line, std::string_view reason) {
+  std::cout << "PHAROS_LEDGER_VERIFY_V2\nfailed\trule=" << rule << "\tline=" << line << "\t" << reason
+            << "\nverdict\tMALFORMED\n";
+  return 3;
 }
 
-std::vector<std::string> split_tab(const std::string& line) {
-  std::vector<std::string> cols;
-  size_t start = 0;
-  while (true) {
-    size_t pos = line.find('\t', start);
-    if (pos == std::string::npos) {
-      cols.push_back(line.substr(start));
-      break;
-    }
-    cols.push_back(line.substr(start, pos - start));
-    start = pos + 1;
-  }
-  return cols;
-}
-
-bool read_file_all(const std::string& path, std::string& out) {
-  std::ifstream ifs(path, std::ios::binary);
-  if (!ifs) return false;
-  std::ostringstream oss;
-  oss << ifs.rdbuf();
-  out = oss.str();
-  return true;
-}
-
-bool is_hex64(std::string_view s) {
-  if (s.size() != 64) return false;
-  for (char c : s) {
-    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
-  }
-  return true;
-}
-
-struct TraceStep {
-  std::string pass_path;
-  int site_id = 0;
-  LossGrade effective{};
+struct Stage {
+  std::int64_t line = 0;  // 0: no stage line
+  int basis = kBasisNone;
+  LossGrade grade{};
+  LossGrade events{kLossFree, 53};  // composition of the events of this stage
 };
 
-bool parse_int(std::string_view s, int& out) {
-  if (s.empty()) return false;
-  std::string tmp(s);
-  char* end = nullptr;
-  long v = std::strtol(tmp.c_str(), &end, 10);
-  if (end == tmp.c_str() || *end != '\0' || v < 0 || v > 1000000000L) return false;
-  out = static_cast<int>(v);
-  return true;
+enum Kind { kNoLine = 0, kStageLine = 1, kEventLine = 2, kLiteralLine = 3, kLiteralsLine = 4, kVerdictLine = 5 };
+
+int line_kind(std::string_view f0) {
+  if (f0 == "stage") return kStageLine;
+  if (f0 == "event") return kEventLine;
+  if (f0 == "literal") return kLiteralLine;
+  if (f0 == "literals") return kLiteralsLine;
+  if (f0 == "verdict") return kVerdictLine;
+  return kNoLine;
 }
 
-int cmd_census(const std::string& list_path) {
-  std::string content;
-  if (!read_file_all(list_path, content)) return 3;
-  auto reg = build_registry();
-  auto lines = split_lines(content);
-  if (lines.empty()) return 3;
-  int unaccounted = 0;
-  int counted = 0;
-  for (const auto& p : lines) {
-    if (reg.find(p) == reg.end()) {
-      ++unaccounted;
-      std::cout << "UNACCOUNTED\t" << p << "\n";
+// ---------------------------------------------------------------------------
+// verify-ledger
+// ---------------------------------------------------------------------------
+
+int cmd_verify_ledger(const std::string& ledger_path, const std::string& elf_path,
+                      const std::optional<std::string>& budget_arg) {
+  std::optional<LossGrade> arg_budget;
+  if (budget_arg.has_value()) {
+    arg_budget = parse_grade(*budget_arg);
+    if (!arg_budget.has_value()) {
+      std::cout << "PHAROS_LEDGER_VERIFY_V2\nfailed\trule=0\tline=0\tbad-budget-argument\nverdict\tUSAGE\n";
+      return 3;
     }
-    ++counted;
   }
-  if (unaccounted > 0) {
-    std::cout << "PHAROS_CENSUS\tREFUSED_SILENCE\ttotal=" << counted << "\tregistered=" << reg.size()
-              << "\tunaccounted=" << unaccounted << "\n";
-    return 2;
-  }
-  std::cout << "PHAROS_CENSUS\tOK\ttotal=" << counted << "\tregistered=" << reg.size() << "\tunaccounted=0\n";
-  return 0;
-}
 
-bool load_trace(const std::string& path, const std::unordered_map<std::string, LossGrade>& reg,
-                std::vector<TraceStep>& steps) {
-  std::string content;
-  if (!read_file_all(path, content)) return false;
-  auto lines = split_lines(content);
-  for (const auto& line : lines) {
-    auto cols = split_tab(line);
-    if (cols.size() != 4) return false;
-    int site = 0, bits = 0;
-    if (!parse_int(cols[1], site) || !parse_int(cols[3], bits)) return false;
-    auto obs = parse_grade(cols[2], bits);
-    if (!obs.has_value()) return false;
-    auto it = reg.find(cols[0]);
-    LossGrade eff{kUnaccountedSilence, 0};
-    if (it != reg.end() && loss_le(*obs, it->second)) {
-      eff = *obs;
+  const auto ledger = read_file_all(ledger_path);
+  if (!ledger.has_value() || ledger->empty()) return fail(1, 0, "ledger-empty-or-unreadable");
+  const std::string_view data = *ledger;
+
+  std::string_view version;
+  int optimize = 0;
+  std::string_view elf_hex;
+
+  std::array<Stage, 4> stages{};
+  std::int64_t last_stage_id = 0;
+  std::int64_t stage_count = 0;
+
+  std::int64_t event_count = 0;
+  Event prev{};
+
+  std::int64_t lit_lines = 0, lit_inexact_lines = 0, lit_undet_lines = 0;
+  std::int64_t lit_exact = 0, lit_inexact = 0, lit_undet = 0, lit_listed = 0;
+
+  std::int64_t v_line = 0;
+  LossGrade v_grade{};
+  int v_basis = kBasisNone;
+  std::optional<LossGrade> ledger_budget;
+
+  int sec = kNoLine;
+  bool done = false;
+  std::int64_t line_no = 0;
+  std::size_t pos = 0;
+
+  while (pos < data.size()) {
+    ++line_no;
+    const std::size_t eol = data.find('\n', pos);
+    if (eol == std::string_view::npos) return fail(1, line_no, "missing-final-newline");
+    const std::string_view line = data.substr(pos, eol - pos);
+    for (char ch : line) {
+      const auto c = static_cast<unsigned char>(ch);
+      if ((c < 32 && c != '\t') || c == 127) return fail(1, line_no, "control-byte");
     }
-    steps.push_back(TraceStep{cols[0], site, eff});
+    if (line.empty()) return fail(1, line_no, "blank-line");
+    if (done) return fail(1, line_no, "trailing-bytes");
+    const auto f = split_tab(line);
+
+    if (line_no == 1) {
+      if (line != "pharos-ledger\t2") return fail(1, line_no, "bad-magic");
+    } else if (line_no == 2) {
+      if (f.size() != 2 || f[0] != "compiler" || f[1].empty()) return fail(1, line_no, "bad-compiler-line");
+      version = f[1];
+    } else if (line_no == 3) {
+      if (line == "optimize\t0") {
+        optimize = 0;
+      } else if (line == "optimize\t1") {
+        optimize = 1;
+      } else {
+        return fail(1, line_no, "bad-optimize-line");
+      }
+    } else if (line_no == 4) {
+      if (line != "cache\tbypassed") return fail(1, line_no, "bad-cache-line");
+    } else if (line_no == 5) {
+      if (f.size() != 2 || f[0] != "elf_sha256" || !is_hex64(f[1])) return fail(1, line_no, "bad-elf-sha256-line");
+      elf_hex = f[1];
+    } else {
+      const int kind = line_kind(f[0]);
+      if (kind == kNoLine) return fail(1, line_no, "unknown-line-kind");
+      if (kind < sec || (kind == sec && kind >= kLiteralsLine)) return fail(1, line_no, "line-out-of-order");
+      if (sec <= kStageLine && kind >= kEventLine) {
+        // The stage section ends here.
+        if (stages[0].line == 0 || stages[1].line == 0 || stages[3].line == 0) {
+          return fail(2, line_no, "required-stage-missing");
+        }
+        if (optimize == 1 && stages[kSlotOptimizer].line == 0) return fail(2, line_no, "optimizer-stage-missing");
+      }
+      if (kind == kVerdictLine && sec != kLiteralsLine) return fail(1, line_no, "literals-line-missing");
+
+      if (kind == kStageLine) {
+        if (f.size() != 6) return fail(1, line_no, "bad-stage-line");
+        const auto sid = parse_int_canon(f[1]);
+        if (!sid.has_value() || stage_slot(*sid) < 0) return fail(2, line_no, "unknown-stage-id");
+        const int slot = stage_slot(*sid);
+        if (f[2] != kStages[static_cast<std::size_t>(slot)].name) return fail(2, line_no, "stage-name-mismatch");
+        if (*sid <= last_stage_id) return fail(2, line_no, "stage-ids-not-ascending");
+        if (*sid == 120 && optimize == 0) return fail(2, line_no, "optimizer-stage-without-optimize");
+        const int basis = basis_rank_of_name(f[3]);
+        if (basis < 0) return fail(3, line_no, "bad-basis");
+        const int rank = grade_rank_of_name(f[4]);
+        if (rank < 0) return fail(4, line_no, "bad-grade");
+        const auto bits = parse_int_canon(f[5]);
+        if (!bits.has_value() || !grade_bits_ok(rank, *bits)) return fail(4, line_no, "bad-grade-bits");
+        if (basis == kBasisNone && rank != kUnaccountedSilence) return fail(3, line_no, "none-basis-not-silence");
+        Stage& st = stages[static_cast<std::size_t>(slot)];
+        st.line = line_no;
+        st.basis = basis;
+        st.grade = LossGrade{rank, *bits};
+        last_stage_id = *sid;
+        ++stage_count;
+      } else if (kind == kEventLine) {
+        if (f.size() != 8) return fail(1, line_no, "bad-event-line");
+        const auto pid = parse_int_canon(f[1]);
+        const PassDef* pass = pid.has_value() ? find_pass(*pid) : nullptr;
+        if (pass == nullptr) return fail(5, line_no, "unknown-pass-id");
+        if (f[2] != pass->name) return fail(5, line_no, "pass-name-mismatch");
+        Stage& st = stages[static_cast<std::size_t>(pass->stage_slot)];
+        if (st.line == 0) return fail(5, line_no, "event-stage-missing");
+        const auto fn = parse_int_canon(f[3]);
+        if (!fn.has_value() || *fn < -1) return fail(5, line_no, "bad-fn-index");
+        const auto site = parse_int_canon(f[4]);
+        if (!site.has_value() || *site < -1) return fail(5, line_no, "bad-site");
+        const auto count = parse_int_canon(f[5]);
+        if (!count.has_value() || *count < 0) return fail(5, line_no, "bad-count");
+        const int rank = grade_rank_of_name(f[6]);
+        if (rank < 0) return fail(4, line_no, "bad-grade");
+        const auto bits = parse_int_canon(f[7]);
+        if (!bits.has_value() || !grade_bits_ok(rank, *bits)) return fail(4, line_no, "bad-grade-bits");
+        const LossGrade grade{rank, *bits};
+        if (rank != kUnaccountedSilence) {
+          if (*count < 1) return fail(5, line_no, "zero-count");
+          if (!loss_le(grade, ceiling_of(*pass))) return fail(5, line_no, "above-pass-ceiling");
+        }
+        const Event ev{*fn, *pid, *site, *count, rank, *bits};
+        if (event_count > 0 && event_less(ev, prev)) return fail(5, line_no, "events-not-sorted");
+        prev = ev;
+        st.events = loss_compose(st.events, grade);
+        ++event_count;
+      } else if (kind == kLiteralLine) {
+        if (f.size() != 5) return fail(7, line_no, "bad-literal-line");
+        if (f[1] == "inexact") {
+          ++lit_inexact_lines;
+        } else if (f[1] == "undetermined") {
+          ++lit_undet_lines;
+        } else {
+          return fail(7, line_no, "bad-literal-class");
+        }
+        if (f[2].empty()) return fail(7, line_no, "bad-literal-file");
+        const auto lline = parse_int_canon(f[3]);
+        const auto lcol = parse_int_canon(f[4]);
+        if (!lline.has_value() || *lline < 0 || !lcol.has_value() || *lcol < 0) {
+          return fail(7, line_no, "bad-literal-position");
+        }
+        ++lit_lines;
+      } else if (kind == kLiteralsLine) {
+        if (f.size() != 5) return fail(7, line_no, "bad-literals-line");
+        const auto le = keyed_count(f[1], "exact=");
+        const auto li = keyed_count(f[2], "inexact=");
+        const auto lu = keyed_count(f[3], "undetermined=");
+        const auto ll = keyed_count(f[4], "listed=");
+        if (!le.has_value() || !li.has_value() || !lu.has_value() || !ll.has_value()) {
+          return fail(7, line_no, "bad-literals-line");
+        }
+        lit_exact = *le;
+        lit_inexact = *li;
+        lit_undet = *lu;
+        lit_listed = *ll;
+        if (lit_listed != lit_lines) return fail(7, line_no, "listed-is-not-the-number-of-literal-lines");
+        if (lit_listed != std::min(lit_inexact + lit_undet, kLiteralLineCap)) {
+          return fail(7, line_no, "listed-is-not-min-of-total-and-cap");
+        }
+        if (lit_inexact_lines > lit_inexact || lit_undet_lines > lit_undet) {
+          return fail(7, line_no, "more-literal-lines-than-counted");
+        }
+      } else {
+        if (f.size() != 6) return fail(1, line_no, "bad-verdict-line");
+        const int rank = grade_rank_of_name(f[1]);
+        if (rank < 0) return fail(4, line_no, "bad-grade");
+        const auto bits = parse_int_canon(f[2]);
+        if (!bits.has_value() || !grade_bits_ok(rank, *bits)) return fail(4, line_no, "bad-grade-bits");
+        constexpr std::string_view kBasisKey = "basis=";
+        if (!f[3].starts_with(kBasisKey)) return fail(3, line_no, "bad-basis");
+        const int basis = basis_rank_of_name(f[3].substr(kBasisKey.size()));
+        if (basis < 0) return fail(3, line_no, "bad-basis");
+        constexpr std::string_view kBudgetKey = "budget=";
+        if (!f[4].starts_with(kBudgetKey)) return fail(8, line_no, "bad-budget-field");
+        const std::string_view bud_text = f[4].substr(kBudgetKey.size());
+        if (bud_text != "none") {
+          ledger_budget = parse_budget_field(bud_text);
+          if (!ledger_budget.has_value()) return fail(8, line_no, "bad-budget-field");
+        }
+        if (f[5] != "ADMITTED") return fail(8, line_no, "verdict-not-admitted");
+        v_line = line_no;
+        v_grade = LossGrade{rank, *bits};
+        v_basis = basis;
+        done = true;
+      }
+      sec = kind;
+    }
+    pos = eol + 1;
   }
-  return true;
-}
+  if (!done) return fail(1, line_no + 1, "unexpected-end-of-file");
 
-int cmd_verify(const std::string& trace_path, const std::string& budget_str, const std::string& elf_sha) {
-  if (!is_hex64(elf_sha)) return 3;
-  auto budget = parse_grade(budget_str, 53);
-  if (!budget.has_value()) return 3;
-  auto reg = build_registry();
-  std::vector<TraceStep> steps;
-  if (!load_trace(trace_path, reg, steps)) return 3;
-
+  // Rule 6: recompute. A stage with basis none composes to silence; any other
+  // stage composes its events, starting from loss-free.
   LossGrade total{kLossFree, 53};
-  int first_breach = -1;
-  LossGrade breach_grade{kLossFree, 53};
-  for (size_t i = 0; i < steps.size(); ++i) {
-    total = loss_compose(total, steps[i].effective);
-    if (first_breach < 0 && !loss_le(steps[i].effective, *budget)) {
-      first_breach = static_cast<int>(i);
-      breach_grade = steps[i].effective;
-    }
+  int weakest = kBasisEvent;
+  for (const Stage& st : stages) {
+    if (st.line == 0) continue;
+    const LossGrade want = st.basis == kBasisNone ? LossGrade{kUnaccountedSilence, 0} : st.events;
+    if (!(st.grade == want)) return fail(6, st.line, "stage-grade-is-not-the-composition-of-its-events");
+    total = loss_compose(total, want);
+    weakest = std::min(weakest, st.basis);
+  }
+  if (!(v_grade == total)) return fail(6, v_line, "verdict-grade-is-not-the-composition-of-the-stages");
+  if (v_basis != weakest) return fail(6, v_line, "verdict-basis-is-not-the-weakest-stage-basis");
+
+  // Rule 8: a ledger that says ADMITTED under a budget must be within it.
+  if (ledger_budget.has_value() && !loss_le(total, *ledger_budget)) {
+    return fail(8, v_line, "admitted-over-its-own-budget");
   }
 
-  std::string verdict = "ADMITTED";
+  // Rule 9: the ELF the ledger names is the ELF on disk.
+  const auto elf = read_file_all(elf_path);
+  if (!elf.has_value() || elf->empty()) return fail(9, 5, "elf-empty-or-unreadable");
+  const std::string elf_actual = sha256_hex(*elf);
+  if (elf_actual != elf_hex) {
+    std::cout << "PHAROS_LEDGER_VERIFY_V2\nfailed\trule=9\tline=5\telf-digest-mismatch\tledger=" << elf_hex
+              << "\tfile=" << elf_actual << "\nverdict\tMALFORMED\n";
+    return 3;
+  }
+
+  std::string_view verdict = "ADMITTED";
   int rc = 0;
-  if (budget->rank >= kUnaccountedSilence || total.rank == kUnaccountedSilence) {
+  if (total.rank == kUnaccountedSilence || weakest == kBasisNone) {
     verdict = "REFUSED_SILENCE";
     rc = 2;
-  } else if (!loss_le(total, *budget)) {
+  } else if (arg_budget.has_value() && !loss_le(total, *arg_budget)) {
     verdict = "REFUSED_BUDGET";
     rc = 1;
   }
 
-  std::ostringstream body;
-  body << "PHAROS_CERT_V1\n";
-  body << "elf_sha256\t" << elf_sha << "\n";
-  body << "pass_count\t" << steps.size() << "\n";
-  body << "max_budget\t" << grade_name(*budget) << "\n";
-  body << "accumulated_loss\t" << grade_name(total) << "\n";
-  body << "dominant_mantissa_bits\t" << (total.rank == kPrecisionDemotion ? total.mantissa_bits : 53) << "\n";
-  body << "breach_index\t" << (rc == 1 ? first_breach : -1) << "\n";
-  body << "breach_grade\t" << (rc == 1 ? grade_name(breach_grade) : "none") << "\n";
-  body << "verdict\t" << verdict << "\n";
-  std::string body_str = body.str();
-  std::cout << body_str << "cert_sha256\t" << sha256_hex(body_str) << "\n";
+  std::cout << "PHAROS_LEDGER_VERIFY_V2\n"
+            << "ledger_sha256\t" << sha256_hex(data) << "\n"
+            << "compiler\t" << version << "\n"
+            << "optimize\t" << optimize << "\n"
+            << "elf_sha256\t" << elf_hex << "\n"
+            << "stages\t" << stage_count << "\n"
+            << "events\t" << event_count << "\n"
+            << "literals\texact=" << lit_exact << "\tinexact=" << lit_inexact << "\tundetermined=" << lit_undet
+            << "\tlisted=" << lit_listed << "\n"
+            << "recomputed\t" << grade_name(total.rank) << "\t" << total.bits << "\tbasis=" << basis_name(weakest)
+            << "\n"
+            << "ledger_budget\t" << budget_text(ledger_budget) << "\n"
+            << "checker_budget\t" << budget_text(arg_budget) << "\n"
+            << "verdict\t" << verdict << "\n";
   return rc;
-}
-
-int cmd_diff(const std::string& clean_path, const std::string& planted_path) {
-  auto reg = build_registry();
-  std::vector<TraceStep> a, b;
-  if (!load_trace(clean_path, reg, a) || !load_trace(planted_path, reg, b)) return 3;
-  if (a.size() != b.size()) return 3;
-  int diffs = 0;
-  for (size_t i = 0; i < a.size(); ++i) {
-    if (!(a[i].effective == b[i].effective)) {
-      ++diffs;
-      std::cout << "DIFF\tindex=" << i << "\tsite=" << b[i].site_id << "\tpass=" << b[i].pass_path
-                << "\tclean=" << grade_name(a[i].effective)
-                << "\tplanted=" << grade_name(b[i].effective) << "\n";
-    }
-  }
-  std::cout << "PHAROS_DIFF_COUNT\t" << diffs << "\n";
-  return (diffs == 0) ? 0 : 1;
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc == 3 && std::string_view(argv[1]) == "census") {
-    return cmd_census(argv[2]);
-  }
-  if (argc == 5 && std::string_view(argv[1]) == "verify") {
-    return cmd_verify(argv[2], argv[3], argv[4]);
-  }
-  if (argc == 4 && std::string_view(argv[1]) == "diff") {
-    return cmd_diff(argv[2], argv[3]);
+  if ((argc == 4 || argc == 5) && std::string_view(argv[1]) == "verify-ledger") {
+    std::optional<std::string> budget;
+    if (argc == 5) budget = argv[4];
+    return cmd_verify_ledger(argv[2], argv[3], budget);
   }
   return 3;
 }

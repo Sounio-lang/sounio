@@ -21,6 +21,9 @@ import Init.Data.List.Basic
     4. `unaccounted_pass_refused`
     5. `max_loss_budget_sound_complete`
     6. `calibrated_crime_exact_localization`
+    7. `verdict_basis_is_weakest`, `census_is_not_event`, `silence_never_admitted`
+       (Pharos Live: stage records, their basis, and the verdict line of the
+       ledger the compiler writes; see the last section)
 -/
 
 namespace Sounio.SCPharosLossLedger
@@ -337,6 +340,295 @@ theorem calibrated_crime_refused_at_index_1 :
       ⟨0, 30, some .lossFree⟩
     ]
     checkMaxLoss reg .roundingShift planted = .refusedBudget 1 .reassociation := by
+  decide
+
+/-! ## Stage records, basis, and the verdict line (Pharos Live, ledger schema 2)
+
+  The compiler's ledger carries one record per stage of the route (`100 frontend`,
+  `110 lowering`, `120 optimizer`, `130 codegen`). Each record states on what
+  basis its grade rests:
+
+    * `event`  — the stage is instrumented; the grade is composed from what the
+                 stage reported in this compilation;
+    * `census` — the stage is not instrumented; a stated static search found no
+                 lossy transformation in it;
+    * `none`   — neither. Such a stage counts as `unaccountedSilence` whatever
+                 grade is written next to it.
+
+  The verdict line carries the composition of the stage grades and the weakest
+  basis among the stages (`none < census < event`). This section models exactly
+  that rule and the three outcomes of `pharos_ledger verify-ledger` that depend
+  on it (exit 0 admitted, 1 over budget, 2 silence). It does not model the file
+  syntax, the pass-id table, or the ELF digest; those are checked by the two
+  executables only. -/
+
+/-- On what a stage's grade rests. -/
+inductive Basis where
+  | none
+  | census
+  | event
+deriving DecidableEq, Repr
+
+/-- `none < census < event`. -/
+def basisRank : Basis → Nat
+  | .none   => 0
+  | .census => 1
+  | .event  => 2
+
+/-- `a ≤ b`: basis `a` is at most as strong as basis `b`. -/
+def basisLe (a b : Basis) : Prop := basisRank a ≤ basisRank b
+
+instance (a b : Basis) : Decidable (basisLe a b) := by
+  unfold basisLe; infer_instance
+
+/-- The weaker of two bases (meet in `none < census < event`). -/
+def weakest (a b : Basis) : Basis :=
+  if basisRank a ≤ basisRank b then a else b
+
+theorem basisLe_refl (a : Basis) : basisLe a a := Nat.le_refl _
+
+theorem basisLe_trans {a b c : Basis} (hab : basisLe a b) (hbc : basisLe b c) :
+    basisLe a c := Nat.le_trans hab hbc
+
+theorem weakest_le_left (a b : Basis) : basisLe (weakest a b) a := by
+  cases a <;> cases b <;> decide
+
+theorem weakest_le_right (a b : Basis) : basisLe (weakest a b) b := by
+  cases a <;> cases b <;> decide
+
+theorem weakest_eq_or (a b : Basis) : weakest a b = a ∨ weakest a b = b := by
+  cases a <;> cases b <;> decide
+
+theorem weakest_comm (a b : Basis) : weakest a b = weakest b a := by
+  cases a <;> cases b <;> rfl
+
+theorem weakest_assoc (a b c : Basis) :
+    weakest (weakest a b) c = weakest a (weakest b c) := by
+  cases a <;> cases b <;> cases c <;> rfl
+
+theorem weakest_event_right (a : Basis) : weakest a .event = a := by
+  cases a <;> rfl
+
+theorem weakest_eq_event_iff (a b : Basis) :
+    weakest a b = .event ↔ a = .event ∧ b = .event := by
+  cases a <;> cases b <;> decide
+
+theorem weakest_eq_none_iff (a b : Basis) :
+    weakest a b = .none ↔ a = .none ∨ b = .none := by
+  cases a <;> cases b <;> decide
+
+/-- One `stage` line of the ledger. -/
+structure StageRecord where
+  stageId : Nat
+  basis : Basis
+  grade : LossGrade
+deriving DecidableEq, Repr
+
+/-- The grade a stage contributes: a stage with basis `none` is not measured,
+    so it contributes `unaccountedSilence` whatever grade it carries. -/
+def stageGrade (s : StageRecord) : LossGrade :=
+  match s.basis with
+  | .none => .unaccountedSilence
+  | _ => s.grade
+
+/-- Composition of the stage grades, starting from `lossFree`. -/
+def verdictGrade : List StageRecord → LossGrade
+  | [] => .lossFree
+  | s :: rest => lossCompose (stageGrade s) (verdictGrade rest)
+
+/-- Weakest basis of a list, starting from the strongest (`event`). -/
+def weakestOf : List StageRecord → Basis
+  | [] => .event
+  | s :: rest => weakest s.basis (weakestOf rest)
+
+/-- Basis of the verdict line: the weakest basis among the stages. A ledger
+    with no stage record has measured nothing, so its basis is `none`
+    (`ll_weakest_basis` in `self-hosted/ir/loss_ledger.sio` returns `0` there). -/
+def verdictBasis : List StageRecord → Basis
+  | [] => .none
+  | s :: rest => weakestOf (s :: rest)
+
+/-- The verdict line: composed grade and weakest basis. -/
+structure Verdict where
+  grade : LossGrade
+  basis : Basis
+deriving DecidableEq, Repr
+
+def verdict (stages : List StageRecord) : Verdict :=
+  ⟨verdictGrade stages, verdictBasis stages⟩
+
+theorem weakestOf_le (stages : List StageRecord) :
+    ∀ s ∈ stages, basisLe (weakestOf stages) s.basis := by
+  induction stages with
+  | nil => intro s hs; cases hs
+  | cons hd tl ih =>
+    intro s hs
+    simp only [List.mem_cons] at hs
+    simp only [weakestOf]
+    rcases hs with rfl | htl
+    · exact weakest_le_left _ _
+    · exact basisLe_trans (weakest_le_right _ _) (ih s htl)
+
+theorem weakestOf_attained (stages : List StageRecord) (hne : stages ≠ []) :
+    ∃ s ∈ stages, s.basis = weakestOf stages := by
+  induction stages with
+  | nil => exact absurd rfl hne
+  | cons hd tl ih =>
+    cases tl with
+    | nil =>
+      exact ⟨hd, List.mem_cons_self, by simp [weakestOf, weakest_event_right]⟩
+    | cons hd2 tl2 =>
+      have ih' := ih (by simp)
+      rcases ih' with ⟨s, hs, hseq⟩
+      rcases weakest_eq_or hd.basis (weakestOf (hd2 :: tl2)) with h | h
+      · exact ⟨hd, List.mem_cons_self, by simp only [weakestOf] at h ⊢; exact h.symm⟩
+      · refine ⟨s, List.mem_cons_of_mem _ hs, ?_⟩
+        simp only [weakestOf] at h hseq ⊢
+        rw [h]; exact hseq
+
+theorem verdictBasis_eq_weakestOf (stages : List StageRecord) (hne : stages ≠ []) :
+    verdictBasis stages = weakestOf stages := by
+  cases stages with
+  | nil => exact absurd rfl hne
+  | cons _ _ => rfl
+
+/-- **The basis on the verdict line is the weakest basis among the stages.**
+    It is a lower bound of every stage's basis; when there is at least one stage
+    it is the basis of one of them; and with no stage at all it is `none`. -/
+theorem verdict_basis_is_weakest (stages : List StageRecord) :
+    (∀ s ∈ stages, basisLe (verdict stages).basis s.basis) ∧
+    (stages ≠ [] → ∃ s ∈ stages, s.basis = (verdict stages).basis) ∧
+    (stages = [] → (verdict stages).basis = .none) := by
+  refine ⟨?_, ?_, ?_⟩
+  · cases stages with
+    | nil => intro s hs; cases hs
+    | cons hd tl => exact weakestOf_le (hd :: tl)
+  · intro hne
+    have h := weakestOf_attained stages hne
+    rw [← verdictBasis_eq_weakestOf stages hne] at h
+    exact h
+  · rintro rfl; rfl
+
+/-- **A census is not a measurement.** If any stage rests on a census, or on
+    nothing, the verdict's basis is not `event`. -/
+theorem census_is_not_event (stages : List StageRecord)
+    (h : ∃ s ∈ stages, s.basis = .census ∨ s.basis = .none) :
+    (verdict stages).basis ≠ .event := by
+  rcases h with ⟨s, hs, hb⟩
+  have hle : basisLe (verdict stages).basis s.basis :=
+    (verdict_basis_is_weakest stages).1 s hs
+  intro heq
+  rw [heq] at hle
+  rcases hb with hb | hb <;> rw [hb] at hle <;> exact absurd hle (by decide)
+
+/-- The converse reading: the verdict's basis is `event` exactly when there is
+    at least one stage and every stage has basis `event`. -/
+theorem verdict_basis_event_iff (stages : List StageRecord) :
+    (verdict stages).basis = .event ↔
+      stages ≠ [] ∧ ∀ s ∈ stages, s.basis = .event := by
+  constructor
+  · intro h
+    have hne : stages ≠ [] := by
+      rintro rfl
+      exact absurd h (by decide)
+    refine ⟨hne, fun s hs => ?_⟩
+    have hle : basisLe (verdict stages).basis s.basis :=
+      (verdict_basis_is_weakest stages).1 s hs
+    rw [h] at hle
+    cases hb : s.basis with
+    | event => rfl
+    | none => rw [hb] at hle; exact absurd hle (by decide)
+    | census => rw [hb] at hle; exact absurd hle (by decide)
+  · rintro ⟨hne, hall⟩
+    rcases (verdict_basis_is_weakest stages).2.1 hne with ⟨s, hs, hseq⟩
+    rw [← hseq]; exact hall s hs
+
+theorem verdictGrade_silence_of_mem (stages : List StageRecord) (s : StageRecord)
+    (hs : s ∈ stages) (hg : stageGrade s = .unaccountedSilence) :
+    verdictGrade stages = .unaccountedSilence := by
+  induction stages with
+  | nil => cases hs
+  | cons hd tl ih =>
+    simp only [List.mem_cons] at hs
+    simp only [verdictGrade]
+    rcases hs with rfl | htl
+    · rw [hg, lossCompose_silence_left]
+    · rw [ih htl, lossCompose_silence_right]
+
+/-- A stage with basis `none` makes the composed grade `unaccountedSilence`. -/
+theorem none_basis_stage_is_silence (stages : List StageRecord) (s : StageRecord)
+    (hs : s ∈ stages) (hb : s.basis = .none) :
+    (verdict stages).grade = .unaccountedSilence :=
+  verdictGrade_silence_of_mem stages s hs (by simp [stageGrade, hb])
+
+/-- Outcome of checking a well-formed ledger, as the executables report it:
+    exit 0, exit 1, exit 2. (Exit 3, malformed or digest mismatch, is outside
+    this model.) -/
+inductive LedgerOutcome where
+  | admitted (v : Verdict)
+  | overBudget (v : Verdict)
+  | silence
+deriving DecidableEq, Repr
+
+/-- Silence is decided first and does not look at the budget; then the budget,
+    if one is given. -/
+def checkLedger (budget : Option LossGrade) (stages : List StageRecord) : LedgerOutcome :=
+  let v := verdict stages
+  if v.grade = .unaccountedSilence ∨ v.basis = .none then
+    .silence
+  else
+    match budget with
+    | none => .admitted v
+    | some b => if lossLe v.grade b then .admitted v else .overBudget v
+
+/-- **Silence is never admitted**, under any budget or none: an admitted
+    verdict is the recomputed one, its grade is not `unaccountedSilence`, its
+    basis is not `none`, and it is within the budget when there is one. -/
+theorem silence_never_admitted (budget : Option LossGrade) (stages : List StageRecord)
+    (v : Verdict) (h : checkLedger budget stages = .admitted v) :
+    v = verdict stages ∧
+    v.grade ≠ .unaccountedSilence ∧
+    v.basis ≠ .none ∧
+    (∀ b, budget = some b → lossLe v.grade b) := by
+  unfold checkLedger at h
+  dsimp only at h
+  split at h
+  · cases h
+  · rename_i hns
+    have hg : (verdict stages).grade ≠ .unaccountedSilence := fun e => hns (Or.inl e)
+    have hb : (verdict stages).basis ≠ .none := fun e => hns (Or.inr e)
+    cases budget with
+    | none =>
+      simp only at h
+      injection h with hv
+      subst hv
+      exact ⟨rfl, hg, hb, fun b hbud => by cases hbud⟩
+    | some b =>
+      simp only at h
+      split at h
+      · rename_i hle
+        injection h with hv
+        subst hv
+        refine ⟨rfl, hg, hb, fun b' hbud => ?_⟩
+        injection hbud with hbb
+        subst hbb
+        exact hle
+      · cases h
+
+/-- Concrete witness, the shape of a ledger built without `-O`: three stages on
+    a census basis, all `lossFree`. Admitted, and the basis is `census`, not
+    `event`. -/
+theorem no_optimizer_ledger_is_census :
+    checkLedger none [⟨100, .census, .lossFree⟩, ⟨110, .census, .lossFree⟩,
+                      ⟨130, .census, .lossFree⟩] =
+      .admitted ⟨.lossFree, .census⟩ := by
+  decide
+
+/-- Concrete witness: one stage with basis `none` is silence even when the
+    grade written next to it says `lossFree`, and even with no budget. -/
+theorem none_basis_ledger_is_silence :
+    checkLedger none [⟨100, .census, .lossFree⟩, ⟨110, .none, .lossFree⟩,
+                      ⟨130, .census, .lossFree⟩] = .silence := by
   decide
 
 end Sounio.SCPharosLossLedger

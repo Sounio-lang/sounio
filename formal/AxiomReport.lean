@@ -571,6 +571,12 @@ run_cmd do
 #print axioms Sounio.SCPharosLossLedger.max_loss_budget_sound_complete
 #print axioms Sounio.SCPharosLossLedger.calibrated_crime_exact_localization
 #print axioms Sounio.SCPharosLossLedger.calibrated_crime_refused_at_index_1
+-- Pharos Live: stage records, basis (none < census < event) and the verdict line of the compiler's ledger.
+#print axioms Sounio.SCPharosLossLedger.verdict_basis_is_weakest
+#print axioms Sounio.SCPharosLossLedger.census_is_not_event
+#print axioms Sounio.SCPharosLossLedger.verdict_basis_event_iff
+#print axioms Sounio.SCPharosLossLedger.none_basis_stage_is_silence
+#print axioms Sounio.SCPharosLossLedger.silence_never_admitted
 
 -- Year-2 Pillar III: Unknown<Cause> typed ignorance, Manski bounds, Rung-3 discharge & 51-bit quiet-NaN codec (0 custom axioms, 0 sorry, 0 native_decide).
 #print axioms Sounio.SCUnknownTypedByCause.causeOfCode_causeCode
