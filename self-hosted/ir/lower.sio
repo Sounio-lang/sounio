@@ -6224,6 +6224,7 @@ fn lowerer_seed_module_from_summary(lo_in: Lowerer, summary: &IrProgramSummary) 
         func.hyper_algebra_kind = ir_fn_get(&(*summary.module), i as usize).hyper_algebra_kind
         func.bss_size = ir_fn_get(&(*summary.module), i as usize).bss_size
         func.first_param_is_ref = ir_fn_get(&(*summary.module), i as usize).first_param_is_ref
+        if func.region.slot < 0 { ir_function_alloc_region(&! func) }
         // Preserve element-list init words packed into BSS slot instrs[]
         // (count>1 → per-element stores in emit_global_var_inits_into).
         let ic = ir_fn_get(&(*summary.module), i as usize).instr_count
@@ -6235,7 +6236,6 @@ fn lowerer_seed_module_from_summary(lo_in: Lowerer, summary: &IrProgramSummary) 
             }
             func.instr_count = ic
         }
-        if func.region.slot < 0 { ir_function_alloc_region(&! func) }
         ir_fn_set(&! (*module_box), i as usize, func)
         i = i + 1
     }
@@ -7035,6 +7035,7 @@ fn lowerer_new_from_program_summary_flat(summary: &IrProgramSummaryFlat, epistem
         func.hyper_algebra_kind = ir_fn_get(&summary.module, i as usize).hyper_algebra_kind
         func.bss_size = ir_fn_get(&summary.module, i as usize).bss_size
         func.first_param_is_ref = ir_fn_get(&summary.module, i as usize).first_param_is_ref
+        if func.region.slot < 0 { ir_function_alloc_region(&! func) }
         // Preserve element-list init words packed into BSS slot instrs[].
         let ic = ir_fn_get(&summary.module, i as usize).instr_count
         if ic > 0 {
@@ -7045,7 +7046,6 @@ fn lowerer_new_from_program_summary_flat(summary: &IrProgramSummaryFlat, epistem
             }
             func.instr_count = ic
         }
-        if func.region.slot < 0 { ir_function_alloc_region(&! func) }
         ir_fn_set(&! (*module_box), i as usize, func)
         i = i + 1
     }
@@ -8657,9 +8657,12 @@ fn lower_apply_global_var_init(slot: &! IrFunction, name: Name) with Mut, Panic,
     (*slot).returns_float = 1
     (*slot).prof_counter_id = ast_global_var_init_nth(name, 0)
     if count > 1 {
+        // A fresh BSS slot can still have an invalid region at this point.
+        // Allocate before writing the list, never read an unwritten slot.
+        if (*slot).region.slot < 0 { ir_function_alloc_region(slot) }
         var j: i64 = 0
         while j < count && j < IR_MAX_INSTRS {
-            var instr = ir_arena_load(ir_region_slot_r((*slot).region, (j)))
+            var instr = ir_instr_new(IrOpcode::IrNop)
             instr.imm_i64 = ast_global_var_init_nth(name, j)
             ir_arena_store(ir_region_slot_w((*slot).region, (j)), instr)
             j = j + 1
@@ -12166,6 +12169,19 @@ fn lowerer_lower_fn_item_mut(
     (*strategy_func_box).wide_return_bits = lower_opt_type_wide_bits(&fd.return_type)
     (*strategy_func_box).wide_return_signed = lower_opt_type_wide_signed(&fd.return_type)
     lower_record_option_box_return((*strategy_func_box).name, &fd.return_type)
+    (*strategy_func_box).hosted_i32_params = 0
+    (*strategy_func_box).hosted_box_word = false
+    if IR_HOSTED_WORD_STORAGE {
+        (*strategy_func_box).hosted_i32_params = lower_hosted_i32_params(&fd.params)
+        if IR_HOSTED_BOX_COPY {
+            match fd.return_type {
+                Some(rt) => {
+                    (*strategy_func_box).hosted_box_word = lower_type_expr_is_box(&(*rt)) && ir_name_eq_lit(lower_box_inner_type_name(&(*rt)), "i64")
+                }
+                None => {}
+            }
+        }
+    }
     (*strategy_func_box).first_param_is_ref = lower_fn_first_param_is_ref(&fd.params)
     (*strategy_func_box).f128_param_mask = lower_f128_param_mask_of(&fd.params)
     (*strategy_func_box).wide_param_limbs = lower_wide_param_limbs_of(&fd.params)
@@ -13019,6 +13035,26 @@ fn lower_opt_type_is_array_of_f128(opt: &Option<Box<TypeExpr>>) -> bool with Mut
 // f128, so a bare `1.0` argument lowers as binary128 and never as f64 bits —
 // lives on the callee's IrFunction (f128_param_mask, next to return_struct_name
 // which already says `-> f128`), stamped by every signature pre-seed site.
+fn lower_hosted_i32_params(params: &Option<Box<ParamList>>) -> i64 with Mut, Panic, Div {
+    var cur = params
+    var mask: i64 = 0
+    var idx: i64 = 0
+    while idx < 64 {
+        match *cur {
+            Some(list) => {
+                if (*list).head.ty.kind == TypeExprKind::TypeNamed &&
+                   ir_name_eq_lit(ir_path_first_name((*list).head.ty.path), "i32") {
+                    mask = mask | (1 << idx)
+                }
+                cur = &(*list).tail
+            }
+            None => { return mask }
+        }
+        idx = idx + 1
+    }
+    mask
+}
+
 fn lower_f128_param_mask_of(params: &Option<Box<ParamList>>) -> i64 with Mut, Panic, Div {
     var mask: i64 = 0
     var bit: i64 = 1
