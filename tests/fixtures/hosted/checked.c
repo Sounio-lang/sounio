@@ -3,7 +3,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-extern int checked(int, int), diff(int, int), times(int, int);
+extern int quotient(int, int), checked(int, int), diff(int, int), times(int, int);
 extern long ninth(long,long,long,long,long,long,long,long,long);
 extern double mixed(double,long,double,long,double,long,double,long,double,long,
                     double,long,long,double,double,double,long,long);
@@ -27,5 +27,6 @@ int main(void) {
     if (mixed(1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16.25,17,18) != 223.5) return 4;
     if (!traps(checked,INT_MAX,1) || !traps(diff,INT_MIN,1) ||
         !traps(times,65536,65536)) return 5;
+    if (quotient(-42,6) != -7 || !traps(quotient,1,0) || !traps(quotient,INT_MIN,-1)) return 6;
     return 0;
 }
