@@ -1488,6 +1488,8 @@ let HLIR_GPU_REFUSE_ALLOCA: i64 = 6
 let HLIR_GPU_REFUSE_PHI: i64 = 7
 let HLIR_GPU_REFUSE_CALL: i64 = 8
 let HLIR_GPU_REFUSE_OP: i64 = 9
+let HLIR_GPU_REFUSE_BINARY: i64 = 13
+let HLIR_GPU_REFUSE_SHIFT_COUNT: i64 = 14
 let HLIR_GPU_REFUSE_SWITCH: i64 = 10
 let HLIR_GPU_REFUSE_EMPTY_KERNEL: i64 = 11
 let HLIR_GPU_REFUSE_UNLOWERED_STMT: i64 = 12
@@ -1510,6 +1512,7 @@ pub fn hlir_gpu_refusal_is_kernel() -> bool { HLIR_GPU_REFUSE_IS_KERNEL }
 
 pub fn hlir_gpu_clear_refusal() with Mut {
     HLIR_GPU_REFUSE_REASON = 0
+    HLIR_GPU_CONST_SHIFT_SEEN = false
     HLIR_GPU_REFUSE_NAME_LEN = 0
     HLIR_GPU_REFUSE_IS_KERNEL = false
     HLIR_GPU_REFUSE_OP_KIND = 0 - 1
@@ -1571,12 +1574,19 @@ pub fn hlir_gpu_refusal_op_kind() -> i64 { HLIR_GPU_REFUSE_OP_KIND }
 // GpuKernelIr. Only the PTX renderer (gpu/lower_to_ptx.sio) understands that
 // encoding; the Metal, SPIR-V, K-AXI and Tile renderers read rhs_imm as an
 // integer addend, so the driver refuses those targets when this is set.
+// Constant-count shifts currently have an emission contract only in PTX.
+var HLIR_GPU_CONST_SHIFT_SEEN: bool = false
+pub fn hlir_gpu_const_shift_seen() -> bool { HLIR_GPU_CONST_SHIFT_SEEN }
 var HLIR_GPU_FLOAT_IMM_SEEN: bool = false
 
 pub fn hlir_gpu_float_imm_seen() -> bool { HLIR_GPU_FLOAT_IMM_SEEN }
 
 pub fn hlir_gpu_refusal_message(reason: i64) -> string {
-    if reason == HLIR_GPU_REFUSE_BOOL_CONST {
+    if reason == HLIR_GPU_REFUSE_BINARY {
+        "this binary operator has no faithful GPU lowering (refusing an implicit add fallback)"
+    } else if reason == HLIR_GPU_REFUSE_SHIFT_COUNT {
+        "GPU shifts currently require an integer operand and a constant count in [0, operand width)"
+    } else if reason == HLIR_GPU_REFUSE_BOOL_CONST {
         "a bool constant in a kernel body has no PTX lowering (predicate materialisation is not implemented)"
     } else if reason == HLIR_GPU_REFUSE_FLOAT_LIT_INT_SLOT {
         "a floating-point literal reached an integer-typed slot in a kernel body"
@@ -1704,7 +1714,7 @@ fn hlir_gpu_tag_to_type(tag: i64) -> GpuType {
 }
 
 // Map an HLIR v2 binary op tag (HLIR_BIN_*) to a GpuOpcode.
-fn hlir_bin_op_to_gpu_opcode(bin_op: i64) -> GpuOpcode {
+fn hlir_bin_op_to_gpu_opcode(bin_op: i64) -> GpuOpcode with Mut {
     if bin_op == HLIR_BIN_ADD || bin_op == HLIR_BIN_FADD { GpuOpcode::GpuAdd }
     else if bin_op == HLIR_BIN_SUB || bin_op == HLIR_BIN_FSUB { GpuOpcode::GpuSub }
     else if bin_op == HLIR_BIN_MUL || bin_op == HLIR_BIN_FMUL { GpuOpcode::GpuMul }
@@ -1721,7 +1731,10 @@ fn hlir_bin_op_to_gpu_opcode(bin_op: i64) -> GpuOpcode {
     else if bin_op == HLIR_BIN_SGE || bin_op == HLIR_BIN_UGE || bin_op == HLIR_BIN_FOGE { GpuOpcode::GpuSetpGe }
     else if bin_op == HLIR_BIN_EQ || bin_op == HLIR_BIN_FOEQ { GpuOpcode::GpuSetpEq }
     else if bin_op == HLIR_BIN_NE || bin_op == HLIR_BIN_FONE { GpuOpcode::GpuSetpNe }
-    else { GpuOpcode::GpuAdd }
+    else {
+        hlir_gpu_refuse(HLIR_GPU_REFUSE_BINARY)
+        GpuOpcode::GpuAdd // Placeholder only; the driver refuses the whole output.
+    }
 }
 
 // Map a binary op tag to a GpuType.
@@ -1878,7 +1891,7 @@ fn hlir_gpu_intrinsic_axis(n: HlirName, prefix_len: i64) -> i64 {
     0 - 1
 }
 
-fn hlir_instr_to_gpu_ops(kernel: GpuKernelIr, instr: HlirInstr) -> GpuKernelIr with Mut, Panic {
+fn hlir_instr_to_gpu_ops(kernel: GpuKernelIr, instr: HlirInstr, shift_amount: i64) -> GpuKernelIr with Mut, Panic {
     var k = kernel
     let op_kind = instr.op_kind
 
@@ -1914,25 +1927,21 @@ fn hlir_instr_to_gpu_ops(kernel: GpuKernelIr, instr: HlirInstr) -> GpuKernelIr w
             k = gpu_kernel_append_op(k, sop)
         } else if instr.bin_op == HLIR_BIN_SHL || instr.bin_op == HLIR_BIN_ASHR || instr.bin_op == HLIR_BIN_LSHR {
             let shift_ty = hlir_type_kind_to_gpu(instr.ty.kind)
-            var amt_reg = instr.rhs
-            if shift_ty == GpuType::GpuI64 || shift_ty == GpuType::GpuU64 || shift_ty == GpuType::GpuB64 {
-                amt_reg = HLIR_GPU_TEMP_REG
-                HLIR_GPU_TEMP_REG = HLIR_GPU_TEMP_REG + 1
-                var cvt = gpu_op_new()
-                cvt.opcode = GpuOpcode::GpuCvt
-                cvt.dst_reg = amt_reg
-                cvt.src_reg = instr.rhs
-                cvt.dst_ty = GpuType::GpuU32
-                cvt.src_ty = GpuType::GpuU64
-                cvt.ty = GpuType::GpuU32
-                k = gpu_kernel_append_op(k, cvt)
-            }
             var op = gpu_op_new()
             op.opcode = hlir_bin_op_to_gpu_opcode(instr.bin_op)
             op.dst_reg = instr.result
             op.lhs_reg = instr.lhs
-            op.rhs_reg = amt_reg
             op.ty = shift_ty
+            let is32 = op.ty == GpuType::GpuI32 || op.ty == GpuType::GpuU32
+            let is64 = op.ty == GpuType::GpuI64 || op.ty == GpuType::GpuU64
+            let width: i64 = if is32 { 32 } else { 64 }
+            if (!is32 && !is64) || shift_amount < 0 || shift_amount >= width {
+                hlir_gpu_refuse(HLIR_GPU_REFUSE_SHIFT_COUNT)
+                return k
+            }
+            HLIR_GPU_CONST_SHIFT_SEEN = true
+            op.rhs_reg = 0 - 1
+            op.rhs_imm = shift_amount
             k = gpu_kernel_append_op(k, op)
         } else {
             var op = gpu_op_new()
@@ -2783,6 +2792,25 @@ pub(crate) fn hlir_name_to_name(hn: HlirName) -> Name {
 
 // Build a GpuKernelIr from an HlirFunction marked as kernel.
 // MVP: handles basic blocks with arithmetic, loads, stores, comparisons, GPU intrinsics.
+// A literal count has a target-independent meaning within the operand width.
+// Dynamic/invalid counts await a language contract; never silently narrow them.
+fn hlir_gpu_constant_shift_count(func: HlirFunction, value: i64) -> i64 with Mut, Panic {
+    var b: i64 = 0
+    while b < func.block_count {
+        let block = func.blocks[b as usize]
+        var i: i64 = 0
+        while i < block.instr_count {
+            let instr = block.instrs[i as usize]
+            if instr.result == value && instr.op_kind == HLIR_OP_CONST && instr.constant.kind == HlirConstKind::HlirConstInt {
+                return instr.constant.int_val
+            }
+            i = i + 1
+        }
+        b = b + 1
+    }
+    0 - 1
+}
+
 pub(crate) fn hlir_function_to_gpu_kernel(func: HlirFunction) -> GpuKernelIr with Mut, Panic, Div {
     if func.ast_stmt_error_count > 0 {
         hlir_gpu_refuse_kernel(HLIR_GPU_REFUSE_UNLOWERED_STMT, func.name)
@@ -2868,7 +2896,11 @@ pub(crate) fn hlir_function_to_gpu_kernel(func: HlirFunction) -> GpuKernelIr wit
                     instr.ty = lhs_ty
                 }
             }
-            kernel = hlir_instr_to_gpu_ops(kernel, instr)
+            var shift_amount: i64 = 0 - 1
+            if instr.op_kind == HLIR_OP_BINARY && (instr.bin_op == HLIR_BIN_SHL || instr.bin_op == HLIR_BIN_ASHR || instr.bin_op == HLIR_BIN_LSHR) {
+                shift_amount = hlir_gpu_constant_shift_count(func, instr.rhs)
+            }
+            kernel = hlir_instr_to_gpu_ops(kernel, instr, shift_amount)
             ii = ii + 1
         }
 

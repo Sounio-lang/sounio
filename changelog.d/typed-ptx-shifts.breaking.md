@@ -1,0 +1,1 @@
+PTX preserves unsigned global memory operations and the signedness of integer shifts. GPU targets reject unsupported binary operators and shifts with dynamic or out-of-range counts. Use integer literal counts within the operand width for PTX.
