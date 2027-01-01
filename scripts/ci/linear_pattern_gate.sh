@@ -17,7 +17,7 @@ version=$(sed 's/.*:v//' formal/lean-toolchain)
 lean4 -o "$tmp/LinearEvidencePattern.olean" formal/LinearEvidencePattern.lean | tee "$tmp/audit"
 require_nonempty_file "$tmp/audit" "empty Lean report for LinearEvidencePattern"
 reports=$(count_matches "^'LinearEvidencePattern\." "$tmp/audit")
-[[ $reports -eq 21 ]] || gate_fail "expected 21 LinearEvidencePattern axiom reports, got $reports"
+[[ $reports -eq 23 ]] || gate_fail "expected 23 LinearEvidencePattern axiom reports, got $reports"
 if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/audit";then exit 1;fi
 printf 'import LinearEvidencePattern\n#eval LinearEvidencePattern.rows\n' >"$tmp/rows.lean"
 lean4 "$tmp/rows.lean" >"$tmp/reference"
@@ -1211,4 +1211,31 @@ for operand in 'match p { Outer { inner:Inner { k:x } } => x.value }' \
     check 7
     sed -i 's/uncertainty:0.0/uncertainty:1.0/' "$file"
 done
+# A failed truncation stops the selected arm. The subject runs once.
+cat >"$file" <<'SIO'
+struct Record { value1:Knowledge<f64>, value2:Knowledge<f64>, exact:bool }
+fn once(p:Record) -> Record with IO {
+    print("once ")
+    p
+}
+fn choose(p:Record) -> i64 with IO, Epistemic, Panic {
+    (match once(p) {
+        Record { value1:x, exact:true, .. } => x.value,
+        Record { value2:y, exact:false, .. } => y.value,
+        _ => 99.0,
+    }) as i64
+}
+fn main() -> i64 with IO, Epistemic, Panic {
+    let a:Knowledge<f64> = measure(3.5, uncertainty:0.0)
+    let b:Knowledge<f64> = measure(6.5, uncertainty:1.0)
+    print_int(choose(Record { value1:a, value2:b, exact:true })) print("\n") 0
+}
+SIO
+check 'once 3'
+sed -i 's/value2:b, exact:true/value2:b, exact:false/' "$file"
+build || { cat "$tmp/log"; exit 1; }
+rc=0
+timeout 12 "${runner[@]}" "$tmp/main" >"$tmp/got" 2>"$tmp/panic" || rc=$?
+[[ $rc == 1 ]]
+printf 'once ' | cmp - "$tmp/got"
 echo "LINEAR_PATTERN_OK accepted=$yes rejected=$no module_visibility=passed"

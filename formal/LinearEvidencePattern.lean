@@ -216,6 +216,30 @@ theorem guard_prefix_total {σ β : Type} (prefixArms suffix : List (σ → Opti
     | mk out next =>
       cases out <;> simp [dispatch, h, ih]
 
+-- A guard on the selected result must not turn refusal into a pattern
+-- miss. The outer Option models selection and the inner one permission.
+def guardResult {σ β γ : Type} (permit : β → Option γ)
+    (arm : σ → Option β × σ) (x : σ) : Option (Option γ) × σ :=
+  let (out, next) := arm x
+  (out.map permit, next)
+
+theorem check_selected {σ β γ : Type} (permit : β → Option γ)
+    (arms : List (σ → Option β × σ)) (x : σ) :
+    dispatch (arms.map (guardResult permit)) x = (dispatch arms x).map permit := by
+  induction arms generalizing x with
+  | nil => rfl
+  | cons arm rest ih =>
+    cases h : arm x with
+    | mk out next =>
+      cases out <;> simp [dispatch, guardResult, h, ih]
+
+theorem refusal_stops {σ β γ : Type} (permit : β → Option γ)
+    (arm : σ → Option β × σ) (rest : List (σ → Option β × σ)) (x next : σ)
+    (v : β) (selected : arm x = (some v, next)) (refused : permit v = none) :
+    dispatch ((arm :: rest).map (guardResult permit)) x = some none := by
+  rw [check_selected]
+  simp [dispatch, selected, refused]
+
 end LinearEvidencePattern
 #print axioms LinearEvidencePattern.complete
 #print axioms LinearEvidencePattern.exactly
@@ -238,3 +262,5 @@ end LinearEvidencePattern
 #print axioms LinearEvidencePattern.guard_can_invalidate_split
 #print axioms LinearEvidencePattern.segment_hit
 #print axioms LinearEvidencePattern.guard_prefix_total
+#print axioms LinearEvidencePattern.check_selected
+#print axioms LinearEvidencePattern.refusal_stops

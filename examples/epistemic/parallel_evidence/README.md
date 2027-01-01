@@ -207,6 +207,22 @@ positions. Generic instances have distinct pattern trees. When lowering
 rebuilds an imported function, the compiler associates each checked arm
 and projection with its source node and type arguments.
 
+Matching a shared reference to a linear record borrows its owned
+fields. For a field binder `x` of type `&R`, both `x.n` and `(*x).n`
+read the same field. The original owner remains available after the
+loan. A field already declared as a reference keeps its existing depth.
+Direct match operands also retain checked `u32` overflow behavior.
+
+A field of type `Knowledge<i64>` keeps an integer `.value` through
+destructuring and match results. For a measured `f64` whose uncertainty
+is unknown at compile time, casting the selected `.value` to an integer
+without a declared method checks the variance at runtime. Positive
+variance stops execution. The subject runs once and unselected arms
+do not trigger this check. The Lean theorems `check_selected` and
+`refusal_stops` model this distinction between a miss and a refusal
+for an abstract permission check. They assume the runtime supplies
+the correct measurement and do not model floating-point arithmetic.
+
 Run `bash scripts/ci/linear_pattern_gate.sh --native` and
 `bash scripts/ci/linear_pattern_gate.sh --arm64` with the pinned Lean
 toolchain and QEMU on x86-64. The [Lean model](../../../formal/LinearEvidencePattern.lean)
