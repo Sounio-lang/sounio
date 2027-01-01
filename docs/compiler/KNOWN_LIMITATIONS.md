@@ -40,7 +40,7 @@ it fixes anything. Line numbers are as measured at `3868c1805`.
 | KL-14 | FFI: 14a–14d3 CLOSED | madaros |
 | KL-15 | `f256` surface (15a softfloat add/sub partial), `Knowledge<f128>`/GUM | madaros |
 | KL-16 | Hessian Tier-4 (16a–16f CLOSED; residual H-multi/non-H00 if/a64 atan2) | lean_single |
-| KL-20 | enum variants with payloads: Madaros CLOSED for non-generic enums (tagged cells, 2026-10-30); generic enums do not parse; lean_single unchanged | lean_single (+ generic enums) |
+| KL-20 | enum variants with payloads: Madaros CLOSED for non-generic enums (tagged cells, 2026-10-30), D-17 generic enums, and builtin `Result<T, E>` 1-word scalar slice (ADR-132); generic multi-param/non-1-word payloads and lean_single remain open | lean_single (+ non-1-word/multi-variant generic enums) |
 | KL-21 | user fns named like compiler builtins: `pub` residual on Madaros; seed hijacks or rejects | both |
 | KL-22 | Madaros x86-64 `tan(x)` for `|x| >= 2^50` returns NaN (no Payne-Hanek reduction); atan, atan2, asin, acos, tanh, ln are total | madaros |
 | KL-18 | `Hyper<…>` CPU values: Madaros fail-closed; lean_single prints a wrong value (seed) | both |
@@ -484,12 +484,33 @@ it fixes anything. Line numbers are as measured at `3868c1805`.
   report **E264**. Pins: `tests/run-pass/enum_generic_payload_basic.sio`,
   `tests/compile-fail/enum_generic_payload_*.sio`,
   `scripts/ci/madaros_d17_generic_enum_payload_gate.sh`.
+- **Madaros builtin `Result<T, E>` 1-word scalar slice: CLOSED (ADR-132, 2026-12-29).**
+  Bare (`Ok(v)`, `Err(e)`), qualified (`Result::Ok(v)`, `Result::Err(e)`), and
+  turbofish (`Result::<T, E>::Ok(v)`, `Result::<T, E>::Err(e)`) constructors
+  type-check (wrong turbofish arity or bare `Result` type annotation reports
+  **E318**, payload mismatch reports **E009**) and lower to the 2-word
+  `[payload, tag]` tagged cell (`tag=0` Ok, `tag=1` Err) for 1-word scalar
+  payloads (`i8..i64`, `u8..u64`, `bool`, `f32`/`f64`, `string`). Borrowed
+  `&Result<T, E>` / `&!Result<T, E>` scrutinees propagate payload kinds into
+  `match`, `LOWER_OPTION_RETURN_SCALAR_KIND` lookup bound matches its
+  `262144`-slot allocation, and `if cond { Ok(a) } else { Err(b) }` joins
+  `Result<T, TyUnknown>` with `Result<TyUnknown, E>` into `Result<T, E>`
+  (including block-wrapped arms and direct `match if ...`). Safety refusals
+  match user payload enums: wrong pattern arity reports **E278**, `==`/`!=`
+  and numeric/bool `as` casts report **E279**, non-exhaustive `match` reports
+  **E280** (`if let Ok(v) = r` desugars to a wildcard arm and passes), and
+  non-1-word payloads (tuples, struct literals/locals, arrays, `f128`/`f256`)
+  are refused cleanly at lowering rather than miscompiled. User `enum Result`
+  and `struct Result` definitions remain unshadowed. Pins:
+  `tests/run-pass/result_builtin_scalar_slice.sio`,
+  `tests/compile-fail/result_{pat_arity_e278,eq_e279,non_exhaustive_e280,turbofish_mismatch,non_scalar_payload}.sio`,
+  `scripts/ci/madaros_result_payload_gate.sh`.
 - **Still open:** broader multi-parameter / multi-variant / nested generic
   enums and generic enum `impl`s (explicitly refused with E264/E317/E318);
-  unconstrained constructor type inference; builtin `Result<T, E>`
-  (`Ok(..)`/`Err(..)` are untyped in the checker and lower to a trapping stub);
-  lean_single (seed) has no payload representation. History of the refusal
-  follows.
+  unconstrained constructor type inference; non-1-word builtin `Result<T, E>`
+  payloads (tuples, structs, arrays, `f128`/`f256`, `Knowledge<T>` — refused
+  cleanly); lean_single (seed) has no payload representation. History of the
+  refusal follows.
 
 - Engine: `both`. Repro (measured 2026-10-06, `origin/main` `fa695abaa`):
 
