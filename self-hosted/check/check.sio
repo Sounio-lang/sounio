@@ -16225,16 +16225,15 @@ fn checker_match_projection(ex: Expr) -> bool with Mut, Panic, Div, Alloc {
 
 // A failed test leaves the whole scrutinee available. A guarded arm
 // cannot discharge the obligation on the fall-through edge.
-fn checker_product_fallback(p: &Pattern, field: bool) -> bool with Mut, Panic, Div, Alloc, IO {
+fn checker_product_fallback(p: &Pattern) -> bool with Mut, Panic, Div, Alloc, IO {
     if (*p).kind == PatternKind::PatWildcard { return true }
-    // Only a bare arm can test a global constant. Field names bind locals.
-    if (*p).kind == PatternKind::PatBinding { return field || !ast_is_global_const_name((*p).name) }
+    if (*p).kind == PatternKind::PatBinding { return true }
     if (*p).kind != PatternKind::PatStruct { return false }
     var rest = (*p).pat_fields
     while true {
         match rest {
             Some(f) => {
-                if !checker_product_fallback(&(*f).head.pattern, true) { return false }
+                if !checker_product_fallback(&(*f).head.pattern) { return false }
                 rest = (*f).tail
             }
             None => break
@@ -16256,13 +16255,13 @@ fn checker_opposite_tests(p: &Pattern, q: &Pattern) -> bool with Mut, Panic, Div
     while true {
         match left {
             Some(a) => {
-                if !checker_product_fallback(&(*a).head.pattern, true) {
+                if !checker_product_fallback(&(*a).head.pattern) {
                     if key.len != 0 { return false }
                     key = (*a).head.name
                     while true {
                         match right {
                             Some(b) => {
-                                if !checker_product_fallback(&(*b).head.pattern, true) {
+                                if !checker_product_fallback(&(*b).head.pattern) {
                                     if found || !name_eq((*b).head.name,key) { return false }
                                     if !checker_opposite_tests(&(*a).head.pattern,&(*b).head.pattern) { return false }
                                     found = true
@@ -16281,19 +16280,23 @@ fn checker_opposite_tests(p: &Pattern, q: &Pattern) -> bool with Mut, Panic, Div
     found
 }
 
-fn checker_product_covered(arms: Option<Box<MatchArmList> >) -> bool with Mut, Panic, Div, Alloc, IO {
+fn checker_product_covered(c: *mut Checker, arms: Option<Box<MatchArmList> >) -> bool with Mut, Panic, Div, Alloc, IO {
     var left = arms
     while true {
         match left {
             Some(a) => {
                 if expr_opt_get((*a).head.guard) == 0 as *mut Expr {
-                    if checker_product_fallback(&(*a).head.pattern, false) { return true }
+                    let pat = (*a).head.pattern
+                    if pat.kind == PatternKind::PatStruct {
+                        if checker_product_fallback(&pat) { return true }
+                    } else if checker_pattern_is_irrefutable_inplace(c,pat) { return true }
                     var right = (*a).tail
                     while true {
                         match right {
                             Some(b) => {
-                                if expr_opt_get((*b).head.guard) == 0 as *mut Expr &&
-                                    checker_opposite_tests(&(*a).head.pattern,&(*b).head.pattern) { return true }
+                                // A guard can mutate the subject before the next test.
+                                if expr_opt_get((*b).head.guard) != 0 as *mut Expr { break }
+                                if checker_opposite_tests(&(*a).head.pattern,&(*b).head.pattern) { return true }
                                 right = (*b).tail
                             }
                             None => break
@@ -16327,7 +16330,7 @@ fn checker_check_match_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
     let record = owner.kind == TypeKind::TyNamed && struct_table_find((*c).structs, owner.name) >= 0
     let opaque_evidence = owner.kind == TypeKind::TyEvidenceAttempt || owner.kind == TypeKind::TyEvidenceFailure
     // The implicit miss edge preserves every live outer obligation.
-    let may_miss = ((record || opaque_evidence) && !checker_product_covered(e.arms))
+    let may_miss = ((record || opaque_evidence || owner.kind == TypeKind::TyTuple) && !checker_product_covered(c,e.arms))
         || checker_scalar_match_may_miss(e.arms, scrut_ty)
     if may_miss { paths = rewind }
     var cursor = e.arms
@@ -29006,6 +29009,30 @@ fn epi40_check_call_post_args_inplace(c: *mut Checker, e: Expr) with Mut, Panic,
     }
 }
 
+// Never send user blocks through the legacy by-value match and let
+// walkers. Infer the acquisition path once, before attaching metadata.
+fn checker_lift_knowledge_inplace(c: *mut Checker, e: Expr, expected: TypeEntry) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
+    let k = checker_check_opt_expr_inplace(c,expr_list_head(e.args))
+    if k.kind != TypeKind::TyKnowledge {
+        checker_report_error_at_inplace(c,e.span,63,0,0,0)
+        return ty_error()
+    }
+    let inner = knowledge_inner(k)
+    if expected.kind != TypeKind::TyContest { return ty_contest(inner,k.epistemic_meta_id) }
+    let want = knowledge_inner(expected)
+    if !types_compatible(inner,want) {
+        checker_report_mismatch_inplace(c,e.span,1,want,inner)
+        return ty_error()
+    }
+    let id = expected.epistemic_meta_id
+    if id >= 0 && id < (*c).contests.count {
+        let info = (*c).contests.entries[id as usize]
+        (*c).contests.entries[id as usize] = contest_info_attach_span(info,e.span)
+        return ty_contest(want,id)
+    }
+    expected
+}
+
 fn checker_check_call_bridge_forms_inplace(c: *mut Checker, e: Expr) -> (bool, TypeEntry) with Mut, Panic, Div, Alloc, IO {
     let rev_res = checker_check_rev_call_inplace(c, e)
     if rev_res.0 {
@@ -29019,6 +29046,9 @@ fn checker_check_call_bridge_forms_inplace(c: *mut Checker, e: Expr) -> (bool, T
     // after the diagnostic has already printed).
     if call_expr_is_builtin_defer_action(e.left) {
         return (true, checker_check_defer_action_expr_inplace(c, e))
+    }
+    if call_expr_is_builtin_lift_knowledge(e.left) {
+        return (true, checker_lift_knowledge_inplace(c,e,ty_unknown()))
     }
     if call_expr_should_bridge_by_value(e) {
         // These calls are checked only by the by-value check_call_expr guards
@@ -32490,7 +32520,7 @@ fn checker_bind_pattern_inplace(c: *mut Checker, pat: Pattern, scrut_ty: TypeEnt
             checker_bind_user_variant_struct_pattern_inplace(c, pat, scrut_enum_idx_s, scrut_ty)
         } else {
             let struct_owner = call_ref_inner_or_self(scrut_ty)
-            if struct_owner.kind == TypeKind::TyNamed && struct_table_find((*c).structs, struct_owner.name) >= 0 && (pat.path.seg_count != 1 || !name_eq(struct_owner.name, checker_unit_path_first_name(pat.path))) {
+            if !is_error_or_unknown(struct_owner) && !checker_record_constructor(c,struct_owner,pat.path) {
                 checker_report_error_at_inplace(c,pat.span,478,0,0,0)
             }
             let code = checker_product_transfer((*c).structs, (*c).enums, (*c).fn_sigs, scrut_ty, empty_name(), None, pat.pat_fields, empty_name())
@@ -32565,6 +32595,27 @@ fn checker_bind_tuple_pattern_list_idx_inplace(c: *mut Checker, opt: Option<Box<
     }
 }
 
+// A specialization is identified by its registered template, never by a
+// textual prefix of a user-defined name. Qualifiers must name the owner.
+fn checker_record_constructor(c: *mut Checker, owner: TypeEntry, path: AstPath) -> bool with Mut, Panic, Div, Alloc, IO {
+    if owner.kind != TypeKind::TyNamed || path.seg_count < 1 { return false }
+    let ctor = ast_path_range_name(path,path.seg_count-1,path.seg_count-1)
+    if !name_eq(owner.name,ctor) {
+        let origin = s3b_origin_find(owner.name)
+        if origin == 0 { return false }
+        let entry = origin as *mut S3bOrigin
+        if !name_eq((*entry).tmpl_name,ctor) { return false }
+    }
+    let idx = struct_table_find((*c).structs,ctor)
+    if idx < 0 { return false }
+    if path.seg_count == 1 { return true }
+    let defining = struct_table_get_defining_module((*c).structs,idx)
+    let count = path.seg_count - 1
+    if defining.seg_count < count { return false }
+    let prefix = ast_path_range_name(path,0,count-1)
+    return name_eq(prefix,ast_path_range_name(defining,defining.seg_count-count,defining.seg_count-1))
+}
+
 fn checker_bind_struct_pat_fields_inplace(c: *mut Checker, opt: Option<Box<PatFieldList> >, scrut_ty: TypeEntry) with Mut, Panic, Div, Alloc, IO {
     var cur = opt
     while true {
@@ -32585,7 +32636,6 @@ fn checker_bind_struct_pat_fields_inplace(c: *mut Checker, opt: Option<Box<PatFi
                             checker_report_error_at_inplace(c, sub.span, 259, 0, 0, 0)
                         } else if (sub.kind == PatternKind::PatIntLit && !is_integer_type(field_ty)) ||
                             ((sub.kind == PatternKind::PatBoolTrue || sub.kind == PatternKind::PatBoolFalse) && !is_bool_type(field_ty)) ||
-                            (sub.kind == PatternKind::PatStruct && (field_ty.kind != TypeKind::TyNamed || !name_eq(field_ty.name,checker_unit_path_first_name(sub.path)))) ||
                             (checker_split_count(key,-1,empty_name(),None,(*list).tail,empty_name()) > 0 && !checker_is_linear_type_inplace(c,field_ty)) {
                             checker_report_error_at_inplace(c, sub.span, 478, 0, 0, 0)
                         }
@@ -32864,6 +32914,12 @@ fn checker_check_binding_init_expr_bridge(c: *mut Checker, opt: Option<Box<Expr>
     pair.1
 }
 
+fn checker_contest_metadata_bridge(c: *mut Checker, e: Expr, expected: TypeEntry, subject: TypeEntry) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
+    let pair = (*c).check_contest_metadata(e,expected,subject)
+    checker_store_from_value(c,pair.0)
+    pair.1
+}
+
 // *mut binding-init dispatch: simple exprs run on the *mut expr spine (which
 // handles IntLit inline and sets last_literal_*); epistemic cases bridge.
 fn checker_check_binding_init_expr_inplace(c: *mut Checker, opt: Option<Box<Expr> >, ann_ty: TypeEntry) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
@@ -32886,22 +32942,26 @@ fn checker_check_binding_init_expr_inplace(c: *mut Checker, opt: Option<Box<Expr
                     path_ty
                 }
             } else if (*e).kind == ExprKind::ExprContest && ann_ty.kind == TypeKind::TyContest {
-                // The ref-safe helper currently owns the identifier-subject
-                // slice. Preserve the legacy checker for richer subjects until
-                // their recursive expression checking is ported in-place.
+                // Only metadata validation needs the by-value bridge.
                 CHECK_EXPECTED_MONO_ENUM_IDX = 0 - 1
                 let r_contest = match (*e).left {
                     Some(subject) => {
                         if (*subject).kind == ExprKind::ExprIdent {
                             checker_check_contest_expr_expected_mut(c, *e, ann_ty)
                         } else {
-                            checker_check_binding_init_expr_bridge(c, opt, ann_ty)
+                            let ty = checker_check_expr_inplace(c,*subject)
+                            checker_contest_metadata_bridge(c,*e,ann_ty,ty)
                         }
                     }
                     None => checker_check_binding_init_expr_bridge(c, opt, ann_ty)
                 }
                 CHECK_EXPECTED_MONO_ENUM_IDX = saved_bind_ctx
                 r_contest
+            } else if (*e).kind == ExprKind::ExprCall && call_expr_is_builtin_lift_knowledge((*e).left) {
+                CHECK_EXPECTED_MONO_ENUM_IDX = 0 - 1
+                let lifted = checker_lift_knowledge_inplace(c,*e,ann_ty)
+                CHECK_EXPECTED_MONO_ENUM_IDX = saved_bind_ctx
+                lifted
             } else if checker_binding_init_is_special(*e, ann_ty) {
                 CHECK_EXPECTED_MONO_ENUM_IDX = 0 - 1
                 let r_special = checker_check_binding_init_expr_bridge(c, opt, ann_ty)
@@ -32938,8 +32998,28 @@ fn checker_check_let_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with Mu
                 }
                 if (*marker).kind == ExprKind::ExprIdent {
                     let actual = call_ref_inner_or_self(init_ty)
-                    if actual.kind != TypeKind::TyNamed || !name_eq(actual.name, (*marker).name) {
+                    if !checker_record_constructor(c,actual,(*marker).path) {
                         checker_report_error_at_inplace(c,s.span,478,0,0,0)
+                    } else {
+                        let idx = struct_table_find((*c).structs,actual.name)
+                        if idx >= 0 {
+                            let info = struct_table_get((*c).structs,idx)
+                            var skipped = (*marker).args
+                            while true {
+                                match skipped {
+                                    Some(item) => {
+                                        let key = (*item).head.name
+                                        if !field_info_list_has(info.fields,key) {
+                                            checker_report_no_field_inplace(c,s.span,key,actual)
+                                        } else if (*c).enforce_visibility && !checker_field_visible_inplace(c,idx,key) {
+                                            checker_report_error_at_inplace(c,s.span,259,0,0,0)
+                                        }
+                                        skipped = (*item).tail
+                                    }
+                                    None => break
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -49507,7 +49587,11 @@ impl Checker {
         var c = self
         let subject_pair = c.check_opt_expr(e.left)
         c = subject_pair.0
-        let subject_ty = subject_pair.1
+        c.check_contest_metadata(e,expected_contest_ty,subject_pair.1)
+    }
+
+    fn check_contest_metadata(self, e: Expr, expected_contest_ty: TypeEntry, subject_ty: TypeEntry) -> (Checker, TypeEntry) with Mut, Panic, Div, Alloc, IO {
+        var c = self
         if !contest_model_list_present(e.args) {
             c = c.report_error_at(e.span, 58, 0, 0, 0)
         }

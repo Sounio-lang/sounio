@@ -35,7 +35,9 @@ build() {
     "$SOUC_BIN" build "$file" "${target[@]}" -o "$tmp/main" >"$tmp/log" 2>&1
 }
 reject() {
-    if build || [[ -e "$tmp/main" ]] || ! grep -Fq "error[$1]" "$tmp/log"; then
+    local rc=0
+    build || rc=$?
+    if [[ $rc != 1 || -e "$tmp/main" ]] || ! grep -Fq "error[$1]" "$tmp/log"; then
         cat "$file" "$tmp/log"
         echo "expected $1" >&2
         exit 1
