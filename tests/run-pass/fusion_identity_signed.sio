@@ -1,0 +1,91 @@
+//@ run-pass
+//@ expect-stdout: SIGNED RECONSTRUCTION PASS
+use epistemic::correlation::{correlated_set_residual, correlated_from_source, correlated_independent, combine_correlated, correlated_variance, correlated_residual_variance, get_source_sens, get_source_id}
+use epistemic::fusion_identity::{Fused, fusion_weight, fusion_observation, fusion_add_error, derive_value, fuse_joint2, fuse_seq, fuse_seq_overlap, ERROR_VILLE}
+
+fn retained(r: Fused) -> bool with Mut, Div, Panic {
+    if r.status != 0 || r.cv.source_count != 2 || correlated_residual_variance(r.cv) != 0.0 { return false }
+    let i = if get_source_id(r.cv,0) == 41 { 0 } else { 1 }
+    let v = correlated_variance(r.cv)
+    get_source_sens(r.cv,i) > 0.0 && get_source_sens(r.cv,1-i) < 0.0 && v > 9.86e-32 && v < 2.0e-31
+}
+
+// ADR-034 instrument S, case 6982. Rounding each inner observation
+// weight before forming the next contrast moves the outer mean.
+fn leaf(id: i64, v: i64, q: i64, s: i64, u: i64) -> Fused with Mut, Div, Panic {
+    let value = bits_to_f64(v)
+    let cv = correlated_independent(value,0.0,1.0)
+    let source = correlated_from_source(0.0,1,bits_to_f64(u),1.0)
+    let reading = combine_correlated(cv,source,1.0,bits_to_f64(s),value)
+    fusion_observation(id,correlated_set_residual(reading,bits_to_f64(q)))
+}
+
+fn second_weight_ok(r: Fused, a: Fused, b: Fused) -> bool with Mut, Div, Panic {
+    let expected = -4675976893006252808
+    let w = fusion_weight(r,2)
+    if f64_to_bits(w) == expected { return true }
+    // On c43ae8a373 stage 2 already rounded b's variance two ulps
+    // above Madaros. Only that input and the corresponding one-ulp
+    // shift in the inner weight permit a different outer product.
+    if f64_to_bits(correlated_variance(b.cv)) != 4589801759921639425 { return false }
+    let ab = fuse_joint2(a,b)
+    if ab.status != 0 || f64_to_bits(fusion_weight(ab,2)) != -4634187404459241661 { return false }
+    if !r.solver.is_bound || !r.input.is_bound { return false }
+    // Moving weight from a to b changes the mean by dw * (b - a).
+    // Require that movement to fit the reported mean error budget,
+    // capped independently at the two ulps observed on main.
+    let movement = (w - bits_to_f64(expected)) * (b.cv.value - a.cv.value)
+    let budget = r.solver.value + r.input.value
+    f64_to_bits(w) >= expected - 2 && f64_to_bits(w) <= expected + 2 &&
+        movement >= 0.0 - budget && movement <= budget
+}
+
+fn stable_fit() -> bool with Mut, Div, Panic {
+    let a = leaf(1,-4537415073123008512,4522884185148358656,-4628216170728652800,4602678819172646912)
+    let b = leaf(2,-4638027551069962240,4588136077088260096,-4611638644938113024,4589168020290535424)
+    let c = leaf(3,4554829292902547456,4534365105176969216,4603252214486532096,4625196817309499392)
+    let d = leaf(4,4580313550072840192,4527055242637869056,4603897249854914560,4616189618054758400)
+    let r = fuse_seq(fuse_joint2(a,b),fuse_joint2(c,d))
+    r.status == 0 && f64_to_bits(r.cv.value) == -4578532219938685290 &&
+        f64_to_bits(fusion_weight(r,1)) == 4565866419068528630 &&
+        second_weight_ok(r,a,b) &&
+        f64_to_bits(fusion_weight(r,3)) == -4622645278088017979 &&
+        f64_to_bits(fusion_weight(r,4)) == 4608938646699531758
+}
+
+fn main() -> i32 with IO, Mut, Div, Panic {
+    let p = correlated_from_source(0.0,41,1.0,1.0)
+    let q = correlated_from_source(0.0,42,1.0,1.0)
+    let u = fusion_observation(1,combine_correlated(p,q,1.0,1.0,0.0))
+    let v = fusion_observation(2,combine_correlated(p,q,-1.0 + 8.881784197001252e-16,-1.0,1.0))
+    let joint = fuse_joint2(u,v)
+    // Commit the same coefficients as a transformation. The next solve
+    // must see the signed axis, even if the parent had a private QR fit.
+    let direct = derive_value(u,v,fusion_weight(joint,1),fusion_weight(joint,2),joint.cv.value,false,0.0)
+    let copy = derive_value(joint,joint,1.0,0.0,joint.cv.value,false,0.0)
+    assert(retained(direct) && retained(copy))
+    assert(correlated_variance(copy.cv) == correlated_variance(direct.cv))
+    assert(retained(fuse_seq(copy,u)) && retained(fuse_joint2(copy,u)))
+    let c = fusion_observation(3,correlated_independent(1.0,1.0,0.9))
+    let a = fusion_observation(4,correlated_independent(1.1,1.0,0.9))
+    let b = fusion_observation(5,correlated_independent(1.2,1.0,0.9))
+    let w = fusion_add_error(c,ERROR_VILLE,0.5,false)
+    let x = fuse_seq(w,a)
+    let y = fuse_seq(w,b)
+    let good = fuse_seq_overlap(x,y,w)
+    let variance = correlated_variance(good.cv)
+    if good.status != 0 || variance < 0.35714285714285 || variance > 0.35714285714287 { return 1 }
+    var failures = 0
+    if fuse_seq_overlap(x,y,c).status != 3 || fuse_seq_overlap(y,x,c).status != 3 {
+        println("missing shared addition accepted")
+        failures = failures + 1
+    }
+    if !retained(joint) || !retained(fuse_seq(joint,u)) || !retained(fuse_joint2(joint,u)) {
+        println("lost signed sources")
+        failures = failures + 1
+    }
+    if !stable_fit() { return 3 }
+    if failures != 0 { return 2 }
+    println("SIGNED RECONSTRUCTION PASS")
+    0
+}

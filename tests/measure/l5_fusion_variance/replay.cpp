@@ -20,7 +20,6 @@ static Real read_number() {
 }
 struct Reading {
     Real a, b, p, added;
-    Real norm() const { return mag(a)+mag(b)+p; }
 };
 static Reading reading() {
     return {read_number(),read_number(),read_number(),read_number()};
@@ -40,7 +39,8 @@ struct Maximum {
     }
 };
 int main() {
-    Maximum floor_ratio, relative_ratio, combined;
+    Maximum relative_ratio;
+    int failures[8]{};
     int status[8]{}, accepted[8]{}, refused = 0;
     Real baseline[8]{};
     for (int i=0; i<768; ++i) for (int v=0; v<4; ++v) {
@@ -65,28 +65,23 @@ int main() {
                                     : square(a*x.added)+square(b*y.added);
             const Real direct=square(a*x.a+b*y.a)+square(a*x.b+b*y.b)
                              +square(a*x.p)+square(b*y.p)+square(c)+extra;
-            const Real S=mag(a)*x.norm()+mag(b)*y.norm()+mag(c);
-            const Real eps=0x1p-53, A=64*square(eps*S), B=64*eps*direct;
+            const Real bound=64*Real(0x1p-53)*direct;
             const Real error=mag(got-direct);
-            floor_ratio.observe(ratio(error,A),i,v,k);
-            relative_ratio.observe(ratio(error,B),i,v,k);
-            combined.observe(ratio(error,A+B),i,v,k);
-            if (error>A+B) {
-                std::printf("FAIL id=%d variant=%d kind=%d w=(%.17g,%.17g,%.17g) got=%.17g direct=%.17g S=%.17g A=%.17g B=%.17g error=%.17g\n",
-                    i,v,k,double(a),double(b),double(c),double(got),double(direct),
-                    double(S),double(A),double(B),double(error));
-                floor_ratio.show("error/A"); relative_ratio.show("error/B"); combined.show("error/(A+B)");
-                return 1;
+            relative_ratio.observe(ratio(error,bound),i,v,k);
+            if (error>bound && ++failures[k]==1) {
+                std::printf("FAIL id=%d variant=%d kind=%d got=%.17g direct=%.17g bound=%.17g\n",
+                    i,v,k,double(got),double(direct),double(bound));
             }
         }
     }
     char trailing;
     if (std::scanf(" %c",&trailing)==1) return 2;
     for (int k=0; k<8; ++k) {
-        std::printf("kind %d accepted %d\n",k,accepted[k]);
+        std::printf("kind %d accepted %d violations %d\n",k,accepted[k],failures[k]);
         if (!accepted[k]) return 2;
     }
     std::printf("refused %d\n",refused);
-    floor_ratio.show("error/A"); relative_ratio.show("error/B"); combined.show("error/(A+B)");
+    relative_ratio.show("error/bound");
+    if (refused || relative_ratio.value>1) return 1;
     std::puts("VARIANCE REPLAY PASS");
 }

@@ -440,6 +440,7 @@ pub struct Checker {
     // checker_check_measure_expr_inplace's comment below). Shared by pointer
     // across every by-value copy of Checker, exactly like fn_sigs.
     pub ns_table: *mut NoiseSetTable,
+    pub origin_table: *mut NoiseSetTable,
     // Counter of measurement SOURCES issued this checker run. Deliberately
     // SEPARATE from ns_table's interned SET count: many distinct sources can
     // union into fewer distinct interned sets, so the two counters diverge on
@@ -2978,6 +2979,7 @@ pub fn checker_new() -> Checker with Mut, Panic, Div, Alloc {
         refine_cond_env: refine_static_env_new(),
         ontology_items: None,
         ns_table: ns_table_alloc(),
+        origin_table: ns_table_alloc(),
         ns_source_issued: 0,
         last_call_arg_ns: ns_arg_sentinel(),
         ns_proj: ns_proj_table_alloc(),
@@ -3134,6 +3136,7 @@ pub fn checker_init_in_place(raw: *mut Checker) with Mut, Panic, Div, Alloc {
     (*raw).refine_cond_env = refine_static_env_new()
     (*raw).ontology_items = None
     (*raw).ns_table = ns_table_alloc()
+    (*raw).origin_table = ns_table_alloc()
     (*raw).ns_source_issued = 0
     (*raw).last_call_arg_ns = ns_arg_sentinel()
     (*raw).ns_proj = ns_proj_table_alloc()
@@ -3255,6 +3258,7 @@ fn checker_store_from_value(dst: *mut Checker, src: Checker) with Mut, Panic, Di
     (*dst).refine_cond_env = src.refine_cond_env
     (*dst).ontology_items = src.ontology_items
     (*dst).ns_table = src.ns_table
+    (*dst).origin_table = src.origin_table
     (*dst).ns_source_issued = src.ns_source_issued
     (*dst).last_call_arg_ns = src.last_call_arg_ns
     (*dst).ns_proj = src.ns_proj
@@ -7252,6 +7256,7 @@ pub fn checker_validate_selective_imports_inplace(c: *mut Checker) with Mut, Pan
 }
 
 fn checker_use_module_reset() with Mut {
+    ORIGIN_IMPORT_COUNT = 0
     CHECKER_USE_MODULE_COUNT = 0
     CHECKER_USE_MODULE_OVERFLOWED = false
     CHECKER_USE_MODULE_OVERFLOW_REPORTED = false
@@ -7521,6 +7526,12 @@ fn checker_collect_known_module_backing_imports_inplace(c: *mut Checker, path: A
 }
 
 fn checker_collect_use_item_inplace(c: *mut Checker, item: Item) with Mut, Panic, Div, Alloc, IO {
+    if item.use_path.seg_count >= 2 && name_eq_lit(ast_path_range_name(item.use_path, 0, 0), "epistemic") && name_eq_lit(ast_path_range_name(item.use_path, 1, 1), "fusion_identity") {
+        if ORIGIN_IMPORT_COUNT < 256 && !origin_enabled(c) {
+            ORIGIN_IMPORTS[ORIGIN_IMPORT_COUNT as usize] = (*c).current_module_id
+            ORIGIN_IMPORT_COUNT = ORIGIN_IMPORT_COUNT + 1
+        }
+    }
     checker_collect_import_item_list_inplace(c, item.use_items)
     // SIO-346: record braced names for post-collect validation (the binding
     // above is import-unknown by design; whether the name is real can only be
@@ -26104,7 +26115,7 @@ struct Epi40Info {
                     // bit19=524288:MEAN_ONLY_SEAL, bit20=1048576:ENDOGENOUS_CLOCK, bit21=2097152:PREFERENTIAL_CLOCK_BIASED, bit22=4194304:LOWER_SEAL_CERT
     moral_mask: i64,
     strat_ns: i64,
-    group_id: i64,
+    group_mask: i64,
     q_frac: i64,
     refused_kind: i64,
     syndrome_order: i64,
@@ -26126,7 +26137,7 @@ var EPI40_LOC_STOP_NS: [i64; 128]
 var EPI40_LOC_FLAGS: [i64; 128]
 var EPI41_LOC_MORAL_MASK: [i64; 128] = [0; 128]
 var EPI41_LOC_STRAT_NS: [i64; 128] = [0; 128]
-var EPI41_LOC_GROUP_ID: [i64; 128] = [-1; 128]
+var EPI41_LOC_GROUP_MASK: [i64; 128] = [0; 128]
 var EPI41_LOC_Q_FRAC: [i64; 128] = [-1; 128]
 var EPI42_LOC_REFUSED_KIND: [i64; 128] = [0; 128]
 var EPI42_LOC_SYNDROME_ORD: [i64; 128] = [0; 128]
@@ -26149,7 +26160,7 @@ var EPI41_FLD_STOP_NS: [i64; 128] = [0; 128]
 var EPI41_FLD_FLAGS: [i64; 128] = [0; 128]
 var EPI41_FLD_MORAL_MASK: [i64; 128] = [0; 128]
 var EPI41_FLD_STRAT_NS: [i64; 128] = [0; 128]
-var EPI41_FLD_GROUP_ID: [i64; 128] = [-1; 128]
+var EPI41_FLD_GROUP_MASK: [i64; 128] = [0; 128]
 var EPI41_FLD_Q_FRAC: [i64; 128] = [-1; 128]
 var EPI41_FLD_N: i64 = 0
 
@@ -26159,8 +26170,11 @@ var EPI41_ACTIVE_CLIQUE_STACK: [i64; 32] = [0; 32]
 var EPI41_GUARD_CLIQUE_MASK: i64 = 0
 var EPI41_CUR_FN_RET_CLIQUE_MASK: i64 = 0
 
-var EPI41_SEALED_GROUPS: [i64; 32] = [-1; 32]
-var EPI41_SEALED_N: i64 = 0
+// Intern literal IDs per function. Bit 62 conservatively aliases overflow
+// groups and cannot be discharged by folding just one of them.
+var EPI41_GROUP_IDS: [i64; 62] = [0; 62]
+var EPI41_GROUP_N: i64 = 0
+var EPI41_SEALED_MASK: i64 = 0
 
 var EPI41_CUR_FN_RET_FLD_NAME: [Name; 4]
 var EPI41_CUR_FN_RET_FLD_NS: [i64; 4] = [0; 4]
@@ -26202,7 +26216,7 @@ fn epi40_zero() -> Epi40Info {
         flags: 0,
         moral_mask: 0,
         strat_ns: 0,
-        group_id: 0 - 1,
+        group_mask: 0,
         q_frac: 0 - 1,
         refused_kind: 0,
         syndrome_order: 0,
@@ -26222,13 +26236,15 @@ fn epi40_class_join(a: i64, b: i64) -> i64 {
 }
 
 fn epi40_loc_reset() with Mut {
+    ORIGIN_NEXT = 0
     EPI40_LOC_N = 0
     EPI41_FLD_N = 0
     EPI41_CLIQUE_N = 0
     EPI41_GUARD_CLIQUE_MASK = 0
     EPI41_CUR_FN_RET_CLIQUE_MASK = 0
     EPI41_CUR_FN_RET_FLD_N = 0
-    EPI41_SEALED_N = 0
+    EPI41_GROUP_N = 0
+    EPI41_SEALED_MASK = 0
     EPI42_PEND_N = 0
     EPI42_CUR_FN_RET_REFUSED_KIND = 0
     EPI42_CONST_N = 0
@@ -26253,20 +26269,294 @@ fn epi40_in_epistemic_stdlib(c: *mut Checker) -> bool with Mut, Panic, Div {
     false
 }
 
+fn fusion_seq_name(n: Name) -> bool with Mut, Panic, Div {
+    name_eq_lit(n, "fuse_seq") || name_eq_lit(n, "fuse_seq_first_order")
+        || name_eq_lit(n, "fuse_seq_overlap") || name_eq_lit(n, "fuse_seq_overlap_at")
+}
+
+fn fusion_counted_name(n: Name) -> bool with Mut, Panic, Div {
+    name_eq_lit(n, "fuse_joint") || name_eq_lit(n, "fuse_joint_first_order")
+}
+
+fn fusion_joint_name(n: Name) -> bool with Mut, Panic, Div {
+    fusion_counted_name(n) || name_eq_lit(n, "fuse_joint2")
+        || name_eq_lit(n, "fuse_joint3") || name_eq_lit(n, "fuse_joint4")
+}
+
+fn fusion_external_name(n: Name) -> bool with Mut, Panic, Div {
+    name_eq_lit(n, "fusion_observation") || name_eq_lit(n, "fusion_observation_external")
+}
+
+fn fusion_derived_name(n: Name) -> bool with Mut, Panic, Div {
+    name_eq_lit(n, "derive_value") || name_eq_lit(n, "derive_with_floor")
+}
+// ADR-034. Keep creation-site sets separate from correlation source sets.
+// A slot denotes a single immutable reading evaluation, not the name holding it.
+// No modulo hashing. Unknown and capacity loss cannot prove an overlap.
+var ORIGIN_NEXT: i64 = 0
+var ORIGIN_IMPORTS: [i64; 256]
+var ORIGIN_IMPORT_COUNT: i64 = 0
+
+fn origin_enabled(c: *mut Checker) -> bool with Mut, Panic, Div {
+    var i = 0
+    while i < ORIGIN_IMPORT_COUNT {
+        if ORIGIN_IMPORTS[i as usize] == (*c).current_module_id { return true }
+        i = i + 1
+    }
+    false
+}
+
+fn origin_join(t: *mut NoiseSetTable, a: FusionOrigins, b: FusionOrigins, branch: bool) -> FusionOrigins with Mut, Panic, Div {
+    var must = ns_union(t, a.must, b.must)
+    var nonlinear = ns_union(t, a.nonlinear, b.nonlinear)
+    if branch {
+        // A intersect B = A minus (A minus B). Only may takes a union.
+        must = ns_without(t, a.must, ns_without(t, a.must, b.must))
+        nonlinear = ns_without(t, a.nonlinear, ns_without(t, a.nonlinear, b.nonlinear))
+    }
+    if must < 0 || nonlinear < 0 { return unknown_origins() }
+    FusionOrigins { must: must, may: ns_union(t, a.may, b.may), nonlinear: nonlinear }
+}
+
+fn origin_opt(c: *mut Checker, opt: Option<Box<Expr> >, depth: i64) -> FusionOrigins with Mut, Panic, Div, Alloc {
+    match opt {
+        Some(x) => origin_eval(c, *x, depth + 1),
+        None => unknown_origins(),
+    }
+}
+
+// Do not resolve a branch-local name in the enclosing environment after
+// its scope has popped. Only inspect a block with a single expression.
+fn origin_block(c: *mut Checker, blk: Option<Box<Block> >, depth: i64) -> FusionOrigins with Mut, Panic, Div, Alloc {
+    match blk {
+        Some(b) => {
+            match (*b).stmts {
+                Some(st) => {
+                    match (*st).tail {
+                        Some(_) => return unknown_origins(),
+                        None => {}
+                    }
+                    if (*st).head.kind == StmtKind::StmtExpr {
+                        return origin_opt(c, (*st).head.expr, depth)
+                    }
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    unknown_origins()
+}
+
+// A leaf spelling alone cannot prove identity (including a local homonym).
+fn origin_resolved(c: *mut Checker, n: Name) -> bool with Mut, Panic, Div {
+    if type_env_lookup_scope(&(*c).env, n) > 0 { return false }
+    let sid = fn_sig_table_find((*c).fn_sigs, n)
+    if sid < 0 { return false }
+    let sig = fn_sig_table_get((*c).fn_sigs, sid)
+    if sig.defining_module_id == (*c).current_module_id { return false }
+    let unit = checker_unit_path_first_name(sig.defining_module)
+    name_eq_lit(unit, "epistemic/fusion_identity")
+        || name_eq_lit(unit, "epistemic/noncommutative_triad")
+        || name_eq_lit(unit, "epistemic/reversible_affine_doob")
+        || name_eq_lit(unit, "epistemic/selective_fusion")
+}
+
+// E364 proof shape on immutable bindings: (id,-1) is a raw reading,
+// (id1,id2) a plain sequential pair. No propagation through transforms.
+fn blue_arg(c: *mut Checker, arg: Option<Box<Expr> >) -> (i64, i64) with Mut, Panic, Div {
+    match arg {
+        Some(x) => {
+            if (*x).kind == ExprKind::ExprIdent { return type_env_blue(&(*c).env, (*x).name) }
+        }
+        None => {}
+    }
+    (-1, -1)
+}
+
+fn blue_binding(c: *mut Checker, init: Option<Box<Expr> >) -> (i64, i64) with Mut, Panic, Div, Alloc {
+    match init {
+        Some(x) => {
+            if (*x).kind != ExprKind::ExprCall { return (-1, -1) }
+            var n = empty_name()
+            match (*x).left {
+                Some(f) => { n = rev_callee_leaf_name(&(*f)) }
+                None => return (-1, -1),
+            }
+            if !origin_resolved(c, n) { return (-1, -1) }
+            let a = expr_list_head((*x).args)
+            if fusion_external_name(n) {
+                let id = epi41_int_lit_val(a)
+                if id.0 && id.1 >= 0 { return (id.1, -1) }
+            }
+            if name_eq_lit(n, "fuse_seq") {
+                let l = blue_arg(c, a)
+                let r = blue_arg(c, expr_list_head(expr_list_tail((*x).args)))
+                if l.0 >= 0 && r.0 >= 0 && l.0 != r.0 && l.1 < 0 && r.1 < 0 { return (l.0, r.0) }
+            }
+        }
+        None => {}
+    }
+    (-1, -1)
+}
+
+// Exactly {z,x}, {z,y}, {z}, with three distinct IDs. On success
+// solve_overlap checks equal readings and independent origins, so the
+// two pair precisions minus z's count each reading once (ADR-034).
+fn blue_separator(c: *mut Checker, a: Option<Box<Expr> >, b: Option<Box<Expr> >, common: Option<Box<Expr> >) -> bool with Mut, Panic, Div {
+    let l = blue_arg(c, a)
+    let r = blue_arg(c, b)
+    let z = blue_arg(c, common)
+    if l.1 < 0 || r.1 < 0 || z.0 < 0 || z.1 >= 0 { return false }
+    if (l.0 != z.0 && l.1 != z.0) || (r.0 != z.0 && r.1 != z.0) { return false }
+    let x = if l.0 == z.0 { l.1 } else { l.0 }
+    let y = if r.0 == z.0 { r.1 } else { r.0 }
+    x != y
+}
+
+fn origin_eval(c: *mut Checker, e: Expr, depth: i64) -> FusionOrigins with Mut, Panic, Div, Alloc {
+    if depth > 24 { return unknown_origins() }
+    let t = (*c).origin_table
+    if e.kind == ExprKind::ExprIdent { return type_env_origins(&(*c).env, e.name) }
+    if e.kind == ExprKind::ExprBlock { return origin_block(c, e.block, depth) }
+    if e.kind == ExprKind::ExprIf {
+        let yes = origin_block(c, e.block, depth)
+        let no = origin_opt(c, e.else_expr, depth)
+        return origin_join(t, yes, no, true)
+    }
+    if e.kind == ExprKind::ExprMatch {
+        var arms = e.arms
+        var first = true
+        var acc = unknown_origins()
+        while true {
+            match arms {
+                Some(node) => {
+                    let k = (*node).head.pattern.kind
+                    if k != PatternKind::PatWildcard && k != PatternKind::PatBoolTrue &&
+                       k != PatternKind::PatBoolFalse && k != PatternKind::PatIntLit { return unknown_origins() }
+                    let arm = origin_eval(c, (*node).head.body, depth + 1)
+                    if first { acc = arm } else { acc = origin_join(t, acc, arm, true) }
+                    first = false
+                    arms = (*node).tail
+                }
+                None => break,
+            }
+        }
+        return acc
+    }
+    if e.kind != ExprKind::ExprCall { return unknown_origins() }
+    var n = empty_name()
+    match e.left {
+        Some(f) => { n = rev_callee_leaf_name(&(*f)) }
+        None => return unknown_origins(),
+    }
+    if !origin_resolved(c, n) { return unknown_origins() }
+    if name_eq_lit(n, "reading") {
+        if (*c).loop_depth > 0 || ORIGIN_NEXT >= ns_source_cap() { return unknown_origins() }
+        let site = ns_singleton(t, ORIGIN_NEXT)
+        ORIGIN_NEXT = ORIGIN_NEXT + 1
+        if site <= 0 { return unknown_origins() }
+        return FusionOrigins { must: site, may: site, nonlinear: 0 }
+    }
+    let a = expr_list_head(e.args)
+    let r = expr_list_tail(e.args)
+    let b = expr_list_head(r)
+    let rest = expr_list_tail(r)
+    let d = expr_list_head(rest)
+    if name_eq_lit(n, "fusion_add_error") || name_eq_lit(n, "justify_conditional_covariance")
+        || name_eq_lit(n, "numerical_source") || name_eq_lit(n, "derive_marginal") {
+        return origin_opt(c, a, depth)
+    }
+    if name_eq_lit(n, "nonlinear_reciprocal_exposure") || name_eq_lit(n, "map_groups_nonlinear_inv") {
+        var z = origin_opt(c, b, depth)
+        if name_eq_lit(n, "map_groups_nonlinear_inv") { z = origin_join(t, z, origin_opt(c, d, depth), false) }
+        z.nonlinear = z.must
+        return z
+    }
+    if fusion_derived_name(n) || name_eq_lit(n, "mean_across_groups") || name_eq_lit(n, "project_doob_innovation") {
+        var z = origin_join(t, origin_opt(c, a, depth), origin_opt(c, b, depth), false)
+        if fusion_derived_name(n) {
+            match expr_list_head(expr_list_tail(expr_list_tail(expr_list_tail(rest)))) {
+                Some(flag) => { if (*flag).kind == ExprKind::ExprBoolTrue { z.nonlinear = z.must } }
+                None => {}
+            }
+        }
+        return z
+    }
+    if fusion_seq_name(n) || fusion_joint_name(n) {
+        var args = e.args
+        var count = 4
+        if fusion_seq_name(n) { count = 2 }
+        if name_eq_lit(n, "fuse_seq_overlap_at") { args = r }
+        if fusion_counted_name(n) {
+            let arity = epi41_int_lit_val(a)
+            if !arity.0 || arity.1 < 2 || arity.1 > 4 { return unknown_origins() }
+            count = arity.1
+            args = r
+        }
+        var acc = FusionOrigins { must: 0, may: 0, nonlinear: 0 }
+        while count > 0 {
+            match args {
+                Some(node) => {
+                    acc = origin_join(t, acc, origin_eval(c, (*node).head, depth + 1), false)
+                    args = (*node).tail
+                }
+                None => break,
+            }
+            count = count - 1
+        }
+        return acc
+    }
+    unknown_origins()
+}
+
+fn origin_check(c: *mut Checker, e: Expr, n: Name) -> i64 with Mut, Panic, Div, Alloc {
+    if !origin_enabled(c) || !origin_resolved(c, n) { return 0 }
+    let seq = name_eq_lit(n, "fuse_seq")
+    if !seq && (!fusion_joint_name(n) || name_eq_lit(n, "fuse_joint_first_order")) { return 0 }
+    let t = (*c).origin_table
+    var args = e.args
+    var count = 4
+    if fusion_counted_name(n) {
+        let arity = epi41_int_lit_val(expr_list_head(args))
+        if !arity.0 || arity.1 < 2 || arity.1 > 4 { return 0 }
+        count = arity.1
+        args = expr_list_tail(args)
+    }
+    var seen = FusionOrigins { must: 0, may: 0, nonlinear: 0 }
+    while count > 0 {
+        match args {
+            Some(node) => {
+                let next = origin_eval(c, (*node).head, 0)
+                if !ns_disjoint(t, seen.nonlinear, next.must) || !ns_disjoint(t, next.nonlinear, seen.must) {
+                    return 447
+                }
+                // Each private witness must be absent even from the other
+                // operand's MAY set. An unknown upper set proves no absence.
+                if seq && !ns_disjoint(t, seen.must, next.must)
+                    && ns_without(t, seen.must, next.may) > 0
+                    && ns_without(t, next.must, seen.may) > 0 { return 446 }
+                seen = origin_join(t, seen, next, false)
+                args = (*node).tail
+            }
+            None => break,
+        }
+        count = count - 1
+    }
+    0
+}
+
+
 fn epi40_is_intrinsic_boundary_fn(n: Name) -> bool with Mut, Panic, Div {
     name_eq_lit(n, "correlated_from_source")
         || name_eq_lit(n, "correlated_independent")
         || name_eq_lit(n, "correlated_set_residual")
         || name_eq_lit(n, "add_correlated")
         || name_eq_lit(n, "combine_correlated")
-        || name_eq_lit(n, "fusion_observation")
-        || name_eq_lit(n, "fuse_seq")
-        || name_eq_lit(n, "fuse_seq_overlap")
-        || name_eq_lit(n, "fuse_seq_overlap_at")
-        || name_eq_lit(n, "fuse_joint")
-        || name_eq_lit(n, "fuse_joint2")
-        || name_eq_lit(n, "fuse_joint3")
-        || name_eq_lit(n, "fuse_joint4")
+        || fusion_external_name(n) || name_eq_lit(n, "reading")
+        || fusion_seq_name(n) || fusion_joint_name(n)
+        || fusion_derived_name(n) || name_eq_lit(n, "derive_marginal")
+        || name_eq_lit(n, "fusion_add_error")
         || name_eq_lit(n, "drop_selection")
         || name_eq_lit(n, "selective_fuse_polyhedral")
         || name_eq_lit(n, "contrast_orthogonal")
@@ -26379,21 +26669,18 @@ fn epi41_cur_clique_mask() -> i64 with Mut, Panic, Div {
     top | EPI41_GUARD_CLIQUE_MASK
 }
 
-fn epi41_seal_find(gid: i64) -> bool with Mut, Panic, Div {
-    if gid < 0 { return false }
+fn epi41_group_bit(gid: i64) -> i64 with Mut, Panic, Div {
+    if gid < 0 { return 0 }
     var i: i64 = 0
-    while i < EPI41_SEALED_N {
-        if EPI41_SEALED_GROUPS[i as usize] == gid { return true }
+    while i < EPI41_GROUP_N {
+        if EPI41_GROUP_IDS[i as usize] == gid { return ((1 as i64) << (i as u8)) as i64 }
         i = i + 1
     }
-    false
-}
-
-fn epi41_seal_add(gid: i64) with Mut, Panic, Div {
-    if gid < 0 || epi41_seal_find(gid) { return }
-    if EPI41_SEALED_N >= 32 { return }
-    EPI41_SEALED_GROUPS[EPI41_SEALED_N as usize] = gid
-    EPI41_SEALED_N = EPI41_SEALED_N + 1
+    if i < 62 {
+        EPI41_GROUP_IDS[i as usize] = gid
+        EPI41_GROUP_N = i + 1
+    }
+    ((1 as i64) << (i as u8)) as i64
 }
 
 fn epi41_int_lit_val(opt: Option<Box<Expr> >) -> (bool, i64) with Mut, Panic, Div {
@@ -26607,7 +26894,7 @@ fn epi41_fld_set(vname: Name, fname: Name, info: Epi40Info) with Mut, Panic, Div
         EPI41_FLD_FLAGS[idx as usize] = info.flags
         EPI41_FLD_MORAL_MASK[idx as usize] = info.moral_mask
         EPI41_FLD_STRAT_NS[idx as usize] = info.strat_ns
-        EPI41_FLD_GROUP_ID[idx as usize] = info.group_id
+        EPI41_FLD_GROUP_MASK[idx as usize] = info.group_mask
         EPI41_FLD_Q_FRAC[idx as usize] = info.q_frac
         return
     }
@@ -26622,7 +26909,7 @@ fn epi41_fld_set(vname: Name, fname: Name, info: Epi40Info) with Mut, Panic, Div
     EPI41_FLD_FLAGS[k as usize] = info.flags
     EPI41_FLD_MORAL_MASK[k as usize] = info.moral_mask
     EPI41_FLD_STRAT_NS[k as usize] = info.strat_ns
-    EPI41_FLD_GROUP_ID[k as usize] = info.group_id
+    EPI41_FLD_GROUP_MASK[k as usize] = info.group_mask
     EPI41_FLD_Q_FRAC[k as usize] = info.q_frac
     EPI41_FLD_N = k + 1
 }
@@ -26636,7 +26923,7 @@ fn epi41_fld_get(idx: i64) -> Epi40Info with Mut, Panic, Div {
         flags: EPI41_FLD_FLAGS[idx as usize],
         moral_mask: EPI41_FLD_MORAL_MASK[idx as usize],
         strat_ns: EPI41_FLD_STRAT_NS[idx as usize],
-        group_id: EPI41_FLD_GROUP_ID[idx as usize],
+        group_mask: EPI41_FLD_GROUP_MASK[idx as usize],
         q_frac: EPI41_FLD_Q_FRAC[idx as usize],
         refused_kind: 0,
         syndrome_order: 0,
@@ -26808,7 +27095,7 @@ fn epi40_loc_set(n: Name, info: Epi40Info) with Mut, Panic, Div {
         EPI40_LOC_FLAGS[idx as usize] = info.flags
         EPI41_LOC_MORAL_MASK[idx as usize] = info.moral_mask
         EPI41_LOC_STRAT_NS[idx as usize] = info.strat_ns
-        EPI41_LOC_GROUP_ID[idx as usize] = info.group_id
+        EPI41_LOC_GROUP_MASK[idx as usize] = info.group_mask
         EPI41_LOC_Q_FRAC[idx as usize] = info.q_frac
         EPI42_LOC_REFUSED_KIND[idx as usize] = info.refused_kind
         EPI42_LOC_SYNDROME_ORD[idx as usize] = info.syndrome_order
@@ -26832,7 +27119,7 @@ fn epi40_loc_set(n: Name, info: Epi40Info) with Mut, Panic, Div {
     EPI40_LOC_FLAGS[k as usize] = info.flags
     EPI41_LOC_MORAL_MASK[k as usize] = info.moral_mask
     EPI41_LOC_STRAT_NS[k as usize] = info.strat_ns
-    EPI41_LOC_GROUP_ID[k as usize] = info.group_id
+    EPI41_LOC_GROUP_MASK[k as usize] = info.group_mask
     EPI41_LOC_Q_FRAC[k as usize] = info.q_frac
     EPI42_LOC_REFUSED_KIND[k as usize] = info.refused_kind
     EPI42_LOC_SYNDROME_ORD[k as usize] = info.syndrome_order
@@ -26860,7 +27147,7 @@ fn epi40_bind_param(c: *mut Checker, n: Name, param_index: i64) with Mut, Panic,
         info.flags = EPI40_LOC_FLAGS[li as usize]
         info.moral_mask = EPI41_LOC_MORAL_MASK[li as usize]
         info.strat_ns = EPI41_LOC_STRAT_NS[li as usize]
-        info.group_id = EPI41_LOC_GROUP_ID[li as usize]
+        info.group_mask = EPI41_LOC_GROUP_MASK[li as usize]
         info.q_frac = EPI41_LOC_Q_FRAC[li as usize]
         info.refused_kind = EPI42_LOC_REFUSED_KIND[li as usize]
         info.syndrome_order = EPI42_LOC_SYNDROME_ORD[li as usize]
@@ -26884,9 +27171,18 @@ fn epi40_ns_join(c: *mut Checker, a: i64, b: i64) -> i64 with Mut, Panic, Div {
     ns_union((*c).ns_table, a, b)
 }
 
+// Projections and casts carry scales and obligation times through Fused.
+// -1 is absent. A disagreement (-2) must survive later joins and be
+// refused by the scale or prescription check in either operand order.
+fn epi40_join_literal(a: i64, b: i64) -> i64 {
+    if a == -1 { return b }
+    if b == -1 || a == b { return a }
+    0 - 2
+}
+
 fn epi40_join(c: *mut Checker, a: Epi40Info, b: Epi40Info) -> Epi40Info with Mut, Panic, Div {
-    let a_empty = a.ns == 0 && a.sel_ns == 0 && a.stop_ns == 0 && a.flags == 0 && a.moral_mask == 0 && a.group_id < 0 && a.q_frac < 0 && a.refused_kind == 0 && a.syndrome_order == 0 && a.filt_ns == 0 && a.persist_ns == 0 && a.seal_lo < 0
-    let b_empty = b.ns == 0 && b.sel_ns == 0 && b.stop_ns == 0 && b.flags == 0 && b.moral_mask == 0 && b.group_id < 0 && b.q_frac < 0 && b.refused_kind == 0 && b.syndrome_order == 0 && b.filt_ns == 0 && b.persist_ns == 0 && b.seal_lo < 0
+    let a_empty = a.ns == 0 && a.sel_ns == 0 && a.stop_ns == 0 && a.flags == 0 && a.moral_mask == 0 && a.group_mask == 0 && a.q_frac == -1 && a.refused_kind == 0 && a.syndrome_order == 0 && a.filt_ns == 0 && a.persist_ns == 0 && a.seal_lo < 0
+    let b_empty = b.ns == 0 && b.sel_ns == 0 && b.stop_ns == 0 && b.flags == 0 && b.moral_mask == 0 && b.group_mask == 0 && b.q_frac == -1 && b.refused_kind == 0 && b.syndrome_order == 0 && b.filt_ns == 0 && b.persist_ns == 0 && b.seal_lo < 0
     let taint = (a.flags | b.flags) & 45834151
     let clear = if a_empty { b.flags & 21274712 } else if b_empty { a.flags & 21274712 } else { (a.flags & b.flags) & 21274712 }
     Epi40Info {
@@ -26897,12 +27193,12 @@ fn epi40_join(c: *mut Checker, a: Epi40Info, b: Epi40Info) -> Epi40Info with Mut
         flags: taint | clear,
         moral_mask: a.moral_mask | b.moral_mask,
         strat_ns: epi40_ns_join(c, a.strat_ns, b.strat_ns),
-        group_id: if a.group_id >= 0 { a.group_id } else { b.group_id },
-        q_frac: if a.q_frac >= 0 { a.q_frac } else { b.q_frac },
+        group_mask: a.group_mask | b.group_mask,
+        q_frac: epi40_join_literal(a.q_frac, b.q_frac),
         refused_kind: if a.refused_kind > 0 { a.refused_kind } else { b.refused_kind },
         syndrome_order: if a.syndrome_order > b.syndrome_order { a.syndrome_order } else { b.syndrome_order },
-        t_now: if a.t_now >= 0 { a.t_now } else { b.t_now },
-        t_seal: if a.t_seal >= 0 { a.t_seal } else { b.t_seal },
+        t_now: epi40_join_literal(a.t_now, b.t_now),
+        t_seal: epi40_join_literal(a.t_seal, b.t_seal),
         clarke_lo: if a.has_clarke_bounds { a.clarke_lo } else { b.clarke_lo },
         clarke_hi: if a.has_clarke_bounds { a.clarke_hi } else { b.clarke_hi },
         has_clarke_bounds: a.has_clarke_bounds && b.has_clarke_bounds,
@@ -26985,7 +27281,7 @@ fn epi40_cond_is_nonlinear(c: *mut Checker, e: Expr, depth: i64) -> i64 with Mut
             if name_eq_lit(cname, "abs") {
                 return epi40_cond_is_nonlinear_opt(c, expr_list_head(e.args), depth + 1)
             }
-            if name_eq_lit(cname, "fusion_observation")
+            if fusion_external_name(cname) || name_eq_lit(cname, "reading")
                 || name_eq_lit(cname, "drop_uncertainty")
                 || name_eq_lit(cname, "with_method") {
                 return 0
@@ -27172,12 +27468,12 @@ fn epi40_eval(c: *mut Checker, e: Expr, depth: i64) -> Epi40Info with Mut, Panic
             info.flags = info.flags | EPI40_LOC_FLAGS[li as usize]
             info.moral_mask = info.moral_mask | EPI41_LOC_MORAL_MASK[li as usize]
             info.strat_ns = epi40_ns_join(c, info.strat_ns, EPI41_LOC_STRAT_NS[li as usize])
-            if EPI41_LOC_GROUP_ID[li as usize] >= 0 { info.group_id = EPI41_LOC_GROUP_ID[li as usize] }
-            if EPI41_LOC_Q_FRAC[li as usize] >= 0 { info.q_frac = EPI41_LOC_Q_FRAC[li as usize] }
+            info.group_mask = EPI41_LOC_GROUP_MASK[li as usize]
+            info.q_frac = EPI41_LOC_Q_FRAC[li as usize]
             if EPI42_LOC_REFUSED_KIND[li as usize] > 0 { info.refused_kind = EPI42_LOC_REFUSED_KIND[li as usize] }
             if EPI42_LOC_SYNDROME_ORD[li as usize] > 0 { info.syndrome_order = EPI42_LOC_SYNDROME_ORD[li as usize] }
-            if EPI42_LOC_T_NOW[li as usize] >= 0 { info.t_now = EPI42_LOC_T_NOW[li as usize] }
-            if EPI42_LOC_T_SEAL[li as usize] >= 0 { info.t_seal = EPI42_LOC_T_SEAL[li as usize] }
+            info.t_now = EPI42_LOC_T_NOW[li as usize]
+            info.t_seal = EPI42_LOC_T_SEAL[li as usize]
             if EPI42_LOC_HAS_CLARKE[li as usize] {
                 info.clarke_lo = EPI42_LOC_CLARKE_LO[li as usize]
                 info.clarke_hi = EPI42_LOC_CLARKE_HI[li as usize]
@@ -27328,8 +27624,15 @@ fn epi40_eval(c: *mut Checker, e: Expr, depth: i64) -> Epi40Info with Mut, Panic
                 i0.ns = epi40_ns_join(c, i0.ns, sns)
                 return i0
             }
-            if name_eq_lit(cname, "fusion_observation") {
+            if fusion_external_name(cname) {
                 return epi40_eval_opt(c, a1_opt, depth + 1)
+            }
+            if name_eq_lit(cname, "reading") || name_eq_lit(cname, "fusion_add_error")
+                || name_eq_lit(cname, "derive_marginal") {
+                return epi40_eval_opt(c, a0_opt, depth + 1)
+            }
+            if fusion_derived_name(cname) {
+                return epi40_join(c, epi40_eval_opt(c, a0_opt, depth + 1), epi40_eval_opt(c, a1_opt, depth + 1))
             }
             if name_eq_lit(cname, "numerical_source") {
                 var i0 = epi40_eval_opt(c, a0_opt, depth + 1)
@@ -27363,13 +27666,17 @@ fn epi40_eval(c: *mut Checker, e: Expr, depth: i64) -> Epi40Info with Mut, Panic
                 i0.flags = i0.flags | 16
                 return i0
             }
-            if name_eq_lit(cname, "fuse_seq") {
-                let ia = epi40_eval_opt(c, a0_opt, depth + 1)
-                let ib = epi40_eval_opt(c, a1_opt, depth + 1)
+            if fusion_seq_name(cname) {
+                let labeled = name_eq_lit(cname, "fuse_seq_overlap_at")
+                let ia = epi40_eval_opt(c, if labeled { a1_opt } else { a0_opt }, depth + 1)
+                let ib = epi40_eval_opt(c, if labeled { a2_opt } else { a1_opt }, depth + 1)
                 var joined = epi40_join(c, ia, ib)
                 var nonlam: i64 = 0
-                if (ia.flags & 4) != 0 || (ib.flags & 4) != 0 {
-                    nonlam = 4
+                if labeled || name_eq_lit(cname, "fuse_seq_overlap") {
+                    let proved = if labeled { blue_separator(c, a1_opt, a2_opt, a3_opt) }
+                        else { blue_separator(c, a0_opt, a1_opt, a2_opt) }
+                    // epi40_join already retains any inherited nonlaminar flag.
+                    if !proved || !origin_resolved(c, cname) { nonlam = 4 }
                 } else if ia.ns != 0 && ib.ns != 0 && !ns_disjoint((*c).ns_table, ia.ns, ib.ns) {
                     if ((ia.flags | ib.flags) & 32) != 0 {
                         nonlam = 4
@@ -27378,13 +27685,17 @@ fn epi40_eval(c: *mut Checker, e: Expr, depth: i64) -> Epi40Info with Mut, Panic
                 joined.flags = joined.flags | 32 | nonlam
                 return joined
             }
-            if name_eq_lit(cname, "fuse_joint")
-                || name_eq_lit(cname, "fuse_joint2")
-                || name_eq_lit(cname, "fuse_joint3")
-                || name_eq_lit(cname, "fuse_joint4") {
+            if fusion_joint_name(cname) {
                 var acc = epi40_zero()
                 var al = e.args
-                while true {
+                var remaining = 4
+                if fusion_counted_name(cname) {
+                    al = r1
+                    let count = epi41_int_lit_val(a0_opt)
+                    if count.0 { remaining = count.1 }
+                }
+                while remaining > 0 {
+                    remaining = remaining - 1
                     match al {
                         None => break,
                         Some(node) => {
@@ -27413,20 +27724,24 @@ fn epi40_eval(c: *mut Checker, e: Expr, depth: i64) -> Epi40Info with Mut, Panic
                 si.flags = si.flags | 512
                 let gpair = epi41_int_lit_val(a3_opt)
                 if gpair.0 && gpair.1 >= 0 {
-                    si.group_id = gpair.1
+                    si.group_mask = si.group_mask | epi41_group_bit(gpair.1)
                 }
                 return si
             }
             if name_eq_lit(cname, "seal_fold_group") {
                 var oi = epi40_eval_opt(c, a0_opt, depth + 1)
-                oi.group_id = 0 - 1
+                let gid = epi41_int_lit_val(a1_opt)
+                if gid.0 {
+                    let bit = epi41_group_bit(gid.1)
+                    if bit < 4611686018427387904 { oi.group_mask = oi.group_mask & (0 - 1 - bit) }
+                }
                 oi.flags = oi.flags | 512
                 return oi
             }
             if name_eq_lit(cname, "mean_across_groups") {
                 var joined = epi40_join(c, epi40_eval_opt(c, a0_opt, depth + 1), epi40_eval_opt(c, a1_opt, depth + 1))
                 joined.flags = joined.flags | 128 | 256
-                joined.group_id = 0 - 1
+                joined.group_mask = 0
                 return joined
             }
             if name_eq_lit(cname, "map_groups_nonlinear_inv") {
@@ -27440,8 +27755,9 @@ fn epi40_eval(c: *mut Checker, e: Expr, depth: i64) -> Epi40Info with Mut, Panic
                 return xi
             }
             if name_eq_lit(cname, "stratify_ontology_evsi") {
-                var ti = epi40_eval_opt(c, a0_opt, depth + 1)
+                // The result keeps both pedigrees, so it keeps both obligations.
                 let mi = epi40_eval_opt(c, a1_opt, depth + 1)
+                var ti = epi40_join(c, epi40_eval_opt(c, a0_opt, depth + 1), mi)
                 ti.strat_ns = epi40_ns_join(c, ti.strat_ns, mi.ns)
                 ti.flags = ti.flags & (0 - 1 - 896)
                 return ti
@@ -27638,8 +27954,10 @@ fn epi40_eval(c: *mut Checker, e: Expr, depth: i64) -> Epi40Info with Mut, Panic
             }
             if name_eq_lit(cname, "project_doob_innovation") {
                 var si = epi40_eval_opt(c, a0_opt, depth + 1)
+                // Only the sampled clock is discharged. Keep history even
+                // at literal zero persistence, like other derived operands.
                 si.flags = si.flags & (0 - 1 - 2097152)
-                return si
+                return epi40_join(c, si, epi40_eval_opt(c, a1_opt, depth + 1))
             }
             if name_eq_lit(cname, "mean_only_seal_horizon") {
                 var si = epi40_zero()
@@ -28234,7 +28552,7 @@ fn epi40_note_stmt(c: *mut Checker, s: Stmt) with Mut, Panic, Div, Alloc, IO {
                 flags: EPI40_LOC_FLAGS[prev_i as usize],
                 moral_mask: EPI41_LOC_MORAL_MASK[prev_i as usize],
                 strat_ns: EPI41_LOC_STRAT_NS[prev_i as usize],
-                group_id: EPI41_LOC_GROUP_ID[prev_i as usize],
+                group_mask: EPI41_LOC_GROUP_MASK[prev_i as usize],
                 q_frac: EPI41_LOC_Q_FRAC[prev_i as usize],
                 refused_kind: EPI42_LOC_REFUSED_KIND[prev_i as usize],
                 syndrome_order: EPI42_LOC_SYNDROME_ORD[prev_i as usize],
@@ -28391,7 +28709,7 @@ fn epi40_check_fusion_operand_inplace(c: *mut Checker, span: Span, ai: Epi40Info
 }
 
 fn epi41_check_sealed_arg_inplace(c: *mut Checker, span: Span, ai: Epi40Info) -> bool with Mut, Panic, Div, Alloc, IO {
-    if ai.group_id >= 0 && epi41_seal_find(ai.group_id) {
+    if (ai.group_mask & EPI41_SEALED_MASK) != 0 {
         checker_report_error_at_inplace(c, span, 378, 0, 0, 0)
         return true
     }
@@ -28496,23 +28814,23 @@ fn epi40_check_call_post_args_inplace(c: *mut Checker, e: Expr) with Mut, Panic,
         let oi = epi40_eval_opt(c, a0, 0)
         let gpair = epi41_int_lit_val(a1)
         if epi41_check_sealed_arg_inplace(c, e.span, oi) { return }
-        if gpair.0 && epi41_seal_find(gpair.1) {
+        if gpair.0 && (EPI41_SEALED_MASK & epi41_group_bit(gpair.1)) != 0 {
             checker_report_error_at_inplace(c, e.span, 378, 0, 0, 0)
             return
         }
-        if gpair.0 { epi41_seal_add(gpair.1) }
+        if gpair.0 { EPI41_SEALED_MASK = EPI41_SEALED_MASK | epi41_group_bit(gpair.1) }
         return
     }
     if name_eq_lit(cname, "group_unit_observation") {
         let gpair = epi41_int_lit_val(a3)
-        if gpair.0 && epi41_seal_find(gpair.1) {
+        if gpair.0 && (EPI41_SEALED_MASK & epi41_group_bit(gpair.1)) != 0 {
             checker_report_error_at_inplace(c, e.span, 378, 0, 0, 0)
         }
         return
     }
     if name_eq_lit(cname, "add_correlated")
         || name_eq_lit(cname, "combine_correlated")
-        || name_eq_lit(cname, "mean_across_groups") {
+        || name_eq_lit(cname, "mean_across_groups") || fusion_derived_name(cname) {
         let ai = epi40_eval_opt(c, a0, 0)
         let bi = epi40_eval_opt(c, a1, 0)
         if epi41_check_sealed_arg_inplace(c, e.span, ai) { return }
@@ -28521,13 +28839,17 @@ fn epi40_check_call_post_args_inplace(c: *mut Checker, e: Expr) with Mut, Panic,
     }
 
     // E361 / E365 / E378: post-selection unconditioned fusion & sealed-group check
-    if name_eq_lit(cname, "fuse_seq")
-        || name_eq_lit(cname, "fuse_joint")
-        || name_eq_lit(cname, "fuse_joint2")
-        || name_eq_lit(cname, "fuse_joint3")
-        || name_eq_lit(cname, "fuse_joint4") {
+    if fusion_seq_name(cname) || fusion_joint_name(cname) {
         var al = e.args
-        while true {
+        var remaining = 4
+        if name_eq_lit(cname, "fuse_seq_overlap_at") { al = r1 }
+        if fusion_counted_name(cname) {
+            al = r1
+            let count = epi41_int_lit_val(a0)
+            if count.0 { remaining = count.1 }
+        }
+        while remaining > 0 {
+            remaining = remaining - 1
             match al {
                 None => break,
                 Some(node) => {
@@ -28540,6 +28862,8 @@ fn epi40_check_call_post_args_inplace(c: *mut Checker, e: Expr) with Mut, Panic,
                 }
             }
         }
+        let code = origin_check(c, e, cname)
+        if code != 0 { checker_report_error_at_inplace(c, e.span, code, 0, 0, 0) }
         return
     }
 
@@ -28677,7 +29001,7 @@ fn epi40_check_call_post_args_inplace(c: *mut Checker, e: Expr) with Mut, Panic,
         let lf = epi41_int_lit_val(a1)
         let ii = epi40_eval_opt(c, a2, 0)
         let inf = epi41_int_lit_val(a3)
-        if !lf.0 || !inf.0 || (lf.1 != inf.1) || (li.q_frac >= 0 && li.q_frac != lf.1) || (ii.q_frac >= 0 && ii.q_frac != inf.1) {
+        if !lf.0 || !inf.0 || (lf.1 != inf.1) || (li.q_frac != -1 && li.q_frac != lf.1) || (ii.q_frac != -1 && ii.q_frac != inf.1) {
             checker_report_error_at_inplace(c, e.span, 379, 0, 0, 0)
         }
         return
@@ -32964,7 +33288,19 @@ fn checker_check_let_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with Mu
         }
         None => {}
     }
-    type_env_bind_mut(&!(*c).env, s.name, bind_ty, false)
+    // Evaluate before binding so a shadowing let reads its outer initializer.
+    if origin_enabled(c) {
+        let slot = (*c).env.count
+        let facts = origin_opt(c, s.expr, 0)
+        let blue = blue_binding(c, s.expr)
+        type_env_bind_mut(&!(*c).env, s.name, bind_ty, false)
+        if (*c).env.count > slot {
+            type_env_set_origins(slot, facts)
+            type_env_set_blue(slot, blue.0, blue.1)
+        }
+    } else {
+        type_env_bind_mut(&!(*c).env, s.name, bind_ty, false)
+    }
     type_env_set_last_conf(&(*c).env, let_conf)
     ns_field_clear_var_at_scope(s.name, (*c).env.scope_depth)
     if bind_ty.kind == TypeKind::TyNamed {
@@ -38062,6 +38398,8 @@ fn print_error_message_epi40(code: i64) with IO, Mut, Panic, Div {
     else if code == 442 { print("selective hardware censoring filters CorrectedSEU runs by status == 0 before fusion without conditioning selection") }
     else if code == 443 { print("SplitBrain (status == 2) value or raw_bits extracted without fail-closed RefusedHardwareSplitBrain guard") }
     else if code == 445 { print("hardware exactness requires a verified voter and two replicas matching an independent reference") }
+    else if code == 446 { print("partial observation overlap in fuse_seq") }
+    else if code == 447 { print("shared reading through a nonlinear transformation") }
     else if code == 444 { print("parallel Kulisch136Acc shard merge (kulisch136_merge_*) omits homomorphic syndrome_join lattice reduction") }
 }
 
@@ -38235,6 +38573,8 @@ fn print_error_help_epi40(code: i64) with IO, Mut, Panic, Div {
         print("   |\n   = help: extract via `unwrap_silicon_safe` or guard `.value`/`.raw_bits` with an explicit fail-closed `status == 2` -> `RefusedHardwareSplitBrain` refusal\n")
     }
     else if code == 445 { print("   |\n   = help: use silicon_claim_exact(vote, &a, &b, &c, &reference, condition_on_hardware_syndrome(obs, vote, prior, bound)) with distinct bindings\n") }
+    else if code == 446 { print("   |\n   = help: use fuse_joint2 or supply the common readings to fuse_seq_overlap when correction is justified\n") }
+    else if code == 447 { print("   |\n   = help: use fuse_seq_first_order or fuse_joint_first_order to accept approximate covariance\n") }
     else if code == 444 {
         print("   |\n   = help: pair parallel SLR/GPU shard merges with homomorphic `syndrome_join` / `syndrome_join_votes` or call `kulisch136_merge_with_syndrome`\n")
     }
@@ -38410,6 +38750,8 @@ fn print_error_note_epi40(code: i64) with IO, Mut, Panic, Div {
         print("   = note: `status = 2` SplitBrain means three-lane TMR lost majority agreement; reading `.value` or `.raw_bits` without `RefusedHardwareSplitBrain` leaks uncertified garbage\n")
     }
     else if code == 445 { print("   = note: two replicas can agree on the same error even when status is 1 and the syndrome is conditioned\n") }
+    else if code == 446 { print("   = note: both operands contain a common reading and each has a reading absent from the other\n") }
+    else if code == 447 { print("   = note: a first-order covariance uses local derivatives and marks the fusion approximate\n") }
     else if code == 444 {
         print("   = note: parallel SLR/GPU Kulisch136 reduction must satisfy the homomorphism `merge(a, b)` <-> `syndrome_join(syn_a, syn_b)` to conserve fault provenance across tiles\n")
     }
@@ -38434,7 +38776,7 @@ fn print_error_message(code: i64) with IO, Mut, Panic, Div {
     if code == 425 { print("only one @persistent or @storage service per compilation"); return }
     if code == 426 { print("@persistent or @storage target or certificate unavailable, use native or U250 without --emit-lean-cert"); return }
     if code >= 355 && code <= 359 { print_error_message_rev(code); return }
-    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 389) || (code >= 391 && code <= 420) || (code >= 441 && code <= 445) { print_error_message_epi40(code); return }
+    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 389) || (code >= 391 && code <= 420) || (code >= 441 && code <= 447) { print_error_message_epi40(code); return }
     // Basic types (1-10)
     if code == 1 { print("this binding expects a different type") }
     else if code == 2 { print("cannot assign this value to the target") }
@@ -38717,7 +39059,7 @@ fn print_error_message(code: i64) with IO, Mut, Panic, Div {
 // Print help text for error codes (actionable fix suggestions)
 fn print_error_help(code: i64) with IO, Mut, Panic, Div {
     if code >= 355 && code <= 359 { print_error_help_rev(code); return }
-    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 389) || (code >= 391 && code <= 420) || (code >= 441 && code <= 445) { print_error_help_epi40(code); return }
+    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 389) || (code >= 391 && code <= 420) || (code >= 441 && code <= 447) { print_error_help_epi40(code); return }
     // Basic types (1-10) - top 10 most common errors
     if code == 1 {
         print("   |\n   = help: the variable declaration and assigned value have incompatible types\n")
@@ -39124,7 +39466,7 @@ fn print_error_help(code: i64) with IO, Mut, Panic, Div {
 // Print note text for error codes (additional context)
 fn print_error_note(code: i64) with IO, Mut, Panic, Div {
     if code >= 355 && code <= 359 { print_error_note_rev(code); return }
-    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 389) || (code >= 391 && code <= 420) || (code >= 441 && code <= 445) { print_error_note_epi40(code); return }
+    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 389) || (code >= 391 && code <= 420) || (code >= 441 && code <= 447) { print_error_note_epi40(code); return }
     // Basic types (1-10)
     if code == 1 {
         print("   = note: Sounio requires explicit type conversions—use `as` to convert between compatible types\n")
