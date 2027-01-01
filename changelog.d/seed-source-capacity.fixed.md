@@ -1,0 +1,1 @@
+The Linux x86-64 bootstrap compiler now accepts up to 24 MiB of combined source, including import markers and synthesized tokens. External stub names use the same capacity and flag incomplete writes. Oversized imports still report E227.

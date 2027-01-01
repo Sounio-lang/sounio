@@ -27,6 +27,20 @@ grep -qx "elf_sha256=$elf_before" "$receipt" || { echo 'FAIL: compiler mismatch'
 mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"
 MADAROS="$(cd "$(dirname "$MADAROS")" && pwd)/$(basename "$MADAROS")"
+# The hosted runner discards the private build tree at job exit.
+# Keep the failing line and bounded compiler diagnostics in the job log.
+report_center_failure() {
+    local status=$1 line=$2 log
+    printf 'SCO_EXACT_CENTER_FAIL line=%s rc=%s\n' "$line" "$status" >&2
+    for log in "$OUT"/{private-build,real-controls.compile}.log; do
+        if [[ -f $log ]]; then
+            printf '%s\n' "${log##*/}" >&2
+            tail -n 20 "$log" >&2 || true
+        fi
+    done
+    exit "$status"
+}
+trap 'report_center_failure "$?" "$LINENO"' ERR
 export TMPDIR="$OUT" SOUNIO_STDLIB_PATH="$ROOT/stdlib"
 unset SOUNIO_TARGET_OVERRIDE SOUNIO_MATRIX_OVERRIDE SOUNIO_PRIVATE_MFI_GUARD_CONTROLS SOUNIO_SCO_ABLATION SOUNIO_RESEARCH_EXACT_INTEGRAL_CENTER
 find "$FIX" -type f -print0 | sort -z | xargs -0 sha256sum >"$OUT/fixtures.sha256"
