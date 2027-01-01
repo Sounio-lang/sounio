@@ -22,6 +22,7 @@ use ir::normalize::*
 use parser::ast::*
 use ir::egraph::*
 use ir::const_prop::*
+use ir::loss_ledger::*
 
 struct OcpCseTables {
     op: [i64; 128],
@@ -9185,6 +9186,24 @@ pub(crate) fn ocp_compact_nops(func: IrFunction) -> IrFunction with Mut, Div, Pa
 // stack-local path used by main.sio self-tests. Const-fold / SCCP-lite /
 // compact_nops are now field-wise (never by-value IrFunction).
 
+// Loss-ledger helper: true when the slot already holds exactly what
+// ir_arena_store(slot, ir_nop()) would write, so that store changes nothing.
+// A nop that carries a float-register marker or a name is NOT a plain nop.
+fn ocp_ll_slot_is_plain_nop(at: i64) -> bool with Mut, Panic, Div {
+    let n = ir_nop()
+    let a = at as usize
+    if IR_A_OP[a] != (n.op as i64) { return false }
+    if IR_A_DST[a] != n.dst || IR_A_SRC1[a] != n.src1 || IR_A_SRC2[a] != n.src2 { return false }
+    if IR_A_IMM_I64[a] != n.imm_i64 { return false }
+    if f64_to_bits(IR_A_IMM_F64[a]) != f64_to_bits(n.imm_f64) { return false }
+    if IR_A_LABEL_ID[a] != n.label_id || IR_A_FN_ID[a] != n.fn_id || IR_A_FIELD_IDX[a] != n.field_idx { return false }
+    if IR_A_IMM_FLAGS[a] != n.imm_flags { return false }
+    if IR_A_BIN_OP[a] != (n.bin_op as i64) || IR_A_UN_OP[a] != (n.un_op as i64) { return false }
+    if IR_A_NAME_ID[a] != n.name_id || IR_A_SRC_SITE[a] != n.src_site { return false }
+    if IR_A_ARG_COUNT[a] != 0 { return false }
+    true
+}
+
 // Dedup IrLoadImm → IrCopy when an earlier reg already holds the same imm.
 fn ocp_mfi_dedup_imm(module: &! IrModule, fi: i64) with Mut, Div, Panic {
     var seen_const: [bool; 256] = [false; 256]
@@ -9235,6 +9254,7 @@ fn ocp_mfi_dedup_imm(module: &! IrModule, fi: i64) with Mut, Div, Panic {
             }
             if found >= 0 {
                 ir_arena_store(ir_region_slot_w(ir_fn_get(&(*module), fi as usize).region, (i)), ir_copy(dst, found))
+                ll_note_lossfree()
             } else {
                 seen_const[dst as usize] = true
                 seen_val[dst as usize] = imm
@@ -9265,8 +9285,12 @@ fn ocp_mfi_copy_prop(module: &! IrModule, fi: i64) with Mut, Div, Panic {
         // at a register whose FOLLOWING limbs are unrelated, so wide reads are
         // left alone -- the copy is still correct, it is only not propagated.
         let wide_here = ocp_is_wide_limb_op(here_op)
+        // Loss ledger: one note per rewritten instruction, and only when a
+        // register actually changes (a self-mapped entry rewrites to itself).
+        var ll_touched = false
         let s1 = IR_A_SRC1[here as usize]
         if !wide_here && s1 >= 0 && s1 < 256 && copy_target[s1 as usize] >= 0 {
+            if copy_target[s1 as usize] != s1 { ll_touched = true }
             IR_A_SRC1[(ir_region_slot_w(ir_fn_get(&(*module), fi as usize).region, (i))) as usize] = copy_target[s1 as usize]
         }
         let s2 = IR_A_SRC2[here as usize]
@@ -9274,6 +9298,7 @@ fn ocp_mfi_copy_prop(module: &! IrModule, fi: i64) with Mut, Div, Panic {
         // shift amount. Rewriting it substitutes a register number for a shift
         // count, and small shift counts collide with low register numbers.
         if !wide_here && ocp_src2_is_register(here_op) && s2 >= 0 && s2 < 256 && copy_target[s2 as usize] >= 0 {
+            if copy_target[s2 as usize] != s2 { ll_touched = true }
             IR_A_SRC2[(ir_region_slot_w(ir_fn_get(&(*module), fi as usize).region, (i))) as usize] = copy_target[s2 as usize]
         }
         let op = (IR_A_OP[(ir_region_slot_r(ir_fn_get(&(*module), fi as usize).region, (i))) as usize] as IrOpcode)
@@ -9337,6 +9362,7 @@ fn ocp_mfi_copy_prop(module: &! IrModule, fi: i64) with Mut, Div, Panic {
                 if copy_target[cur_s1 as usize] < 256 {
                     copy_is_source[copy_target[cur_s1 as usize] as usize] = true
                 }
+                if copy_target[cur_s1 as usize] != cur_s1 { ll_touched = true }
                 IR_A_SRC1[(ir_region_slot_w(ir_fn_get(&(*module), fi as usize).region, (i))) as usize] = copy_target[cur_s1 as usize]
             } else {
                 copy_target[dst as usize] = cur_s1
@@ -9350,6 +9376,7 @@ fn ocp_mfi_copy_prop(module: &! IrModule, fi: i64) with Mut, Div, Panic {
             var bb: i64 = 0
             while bb < 256 { copy_target[bb as usize] = 0 - 1  bb = bb + 1 }
         }
+        if ll_touched { ll_note_lossfree() }
         i = i + 1
     }
 }
@@ -9391,6 +9418,7 @@ fn ocp_mfi_dse(module: &! IrModule, fi: i64) with Mut, Div, Panic {
                     let at_prev = ir_region_slot_r(ir_fn_get(&(*module), fi as usize).region, (prev))
                     if ocp_dst_limb_count(at_prev) == 1 {
                         ir_arena_store(ir_region_slot_w(ir_fn_get(&(*module), fi as usize).region, (prev)), ir_nop())
+                        ll_note_lossfree()
                     }
                 }
                 // Limbs above the base are written here too, but recording them
@@ -9436,12 +9464,15 @@ fn ocp_mfi_redundant_jump(module: &! IrModule, fi: i64) with Mut, Div, Panic {
         if next_op == IrOpcode::IrLabel {
             if cur_op == IrOpcode::IrJump && cur_lab == next_lab {
                 ir_arena_store(ir_region_slot_w(ir_fn_get(&(*module), fi as usize).region, (i)), ir_nop())
+                ll_note_lossfree()
             }
             if cur_op == IrOpcode::IrBranchTrue && cur_lab == next_lab {
                 ir_arena_store(ir_region_slot_w(ir_fn_get(&(*module), fi as usize).region, (i)), ir_nop())
+                ll_note_lossfree()
             }
             if cur_op == IrOpcode::IrBranchFalse && cur_lab == next_lab {
                 ir_arena_store(ir_region_slot_w(ir_fn_get(&(*module), fi as usize).region, (i)), ir_nop())
+                ll_note_lossfree()
             }
         }
         i = i + 1
@@ -9469,6 +9500,7 @@ fn ocp_mfi_jump_to_return(module: &! IrModule, fi: i64) with Mut, Div, Panic {
                             if kop == IrOpcode::IrReturn {
                                 let rsrc = IR_A_SRC1[(ir_region_slot_r(ir_fn_get(&(*module), fi as usize).region, (k))) as usize]
                                 ir_arena_store(ir_region_slot_w(ir_fn_get(&(*module), fi as usize).region, (i)), ir_return(rsrc))
+                                ll_note_lossfree()
                             }
                             k = ir_fn_get(&(*module), fi as usize).instr_count
                         }
@@ -9494,7 +9526,12 @@ fn ocp_mfi_dead_after_jump(module: &! IrModule, fi: i64) with Mut, Div, Panic {
                 if jop == IrOpcode::IrLabel {
                     j = ir_fn_get(&(*module), fi as usize).instr_count
                 } else {
+                    // Unconditional store: note only if it changes the slot (a slot that
+                    // is already a plain nop is rewritten with itself).
+                    var ll_real = true
+                    if ll_active() { ll_real = !ocp_ll_slot_is_plain_nop(ir_region_slot_r(ir_fn_get(&(*module), fi as usize).region, (j))) }
                     ir_arena_store(ir_region_slot_w(ir_fn_get(&(*module), fi as usize).region, (j)), ir_nop())
+                    if ll_real { ll_note_lossfree() }
                     j = j + 1
                 }
             }
@@ -9524,6 +9561,7 @@ fn ocp_mfi_dead_label(module: &! IrModule, fi: i64) with Mut, Div, Panic {
         if op == IrOpcode::IrLabel && lab >= 0 && lab < 256 {
             if !targeted[lab as usize] {
                 ir_arena_store(ir_region_slot_w(ir_fn_get(&(*module), fi as usize).region, (i)), ir_nop())
+                ll_note_lossfree()
             }
         }
         i = i + 1
@@ -9582,6 +9620,7 @@ fn ocp_mfi_cse(module: &! IrModule, fi: i64) with Mut, Div, Panic {
                 }
                 if found >= 0 {
                     ir_arena_store(ir_region_slot_w(ir_fn_get(&(*module), fi as usize).region, (i)), ir_copy(dst, cse_dst[found as usize]))
+                    ll_note_lossfree()
                 } else {
                     if cse_len < 128 {
                         cse_op[cse_len as usize] = op_key
@@ -9692,6 +9731,7 @@ fn ocp_mfi_dce_once(module: &! IrModule, fi: i64) -> i64 with Mut, Div, Panic {
                 }
                 if !any_used {
                     ir_arena_store(ir_region_slot_w(ir_fn_get(&(*module), fi as usize).region, (i)), ir_nop())
+                    ll_note_lossfree()
                     removed = removed + 1
                 }
             }
@@ -9744,6 +9784,7 @@ fn ocp_mfi_const_fold(module: &! IrModule, fi: i64) with Mut, Div, Panic {
                 if dst >= 0 && dst < 256 {
                     let v = const_val[s1 as usize]
                     ir_arena_store(ir_region_slot_w(ir_fn_get(&(*module), fi as usize).region, (i)), ir_load_imm(dst, v))
+                    ll_note_lossfree()
                     is_const[dst as usize] = true
                     const_val[dst as usize] = v
                 }
@@ -9837,6 +9878,7 @@ fn ocp_mfi_const_fold(module: &! IrModule, fi: i64) with Mut, Div, Panic {
                 }
                 if did_fold && dst >= 0 && dst < 256 {
                     ir_arena_store(ir_region_slot_w(ir_fn_get(&(*module), fi as usize).region, (i)), ir_load_imm(dst, fold_val))
+                    ll_note_lossfree()
                     is_const[dst as usize] = true
                     const_val[dst as usize] = fold_val
                 }
@@ -9848,12 +9890,15 @@ fn ocp_mfi_const_fold(module: &! IrModule, fi: i64) with Mut, Div, Panic {
                 if bin == BinaryOp::OpMul {
                     if s2_known && v2 == 1 {
                         ir_arena_store(ir_region_slot_w(ir_fn_get(&(*module), fi as usize).region, (i)), ir_copy(dst, s1))
+                        ll_note_lossfree()
                     }
                     if s1_known && v1 == 1 {
                         ir_arena_store(ir_region_slot_w(ir_fn_get(&(*module), fi as usize).region, (i)), ir_copy(dst, s2))
+                        ll_note_lossfree()
                     }
                     if s2_known && v2 == 0 {
                         ir_arena_store(ir_region_slot_w(ir_fn_get(&(*module), fi as usize).region, (i)), ir_load_imm(dst, 0))
+                        ll_note_lossfree()
                         if dst >= 0 && dst < 256 {
                             is_const[dst as usize] = true
                             const_val[dst as usize] = 0
@@ -9861,6 +9906,7 @@ fn ocp_mfi_const_fold(module: &! IrModule, fi: i64) with Mut, Div, Panic {
                     }
                     if s1_known && v1 == 0 {
                         ir_arena_store(ir_region_slot_w(ir_fn_get(&(*module), fi as usize).region, (i)), ir_load_imm(dst, 0))
+                        ll_note_lossfree()
                         if dst >= 0 && dst < 256 {
                             is_const[dst as usize] = true
                             const_val[dst as usize] = 0
@@ -9870,27 +9916,33 @@ fn ocp_mfi_const_fold(module: &! IrModule, fi: i64) with Mut, Div, Panic {
                 if bin == BinaryOp::OpAdd {
                     if s2_known && v2 == 0 {
                         ir_arena_store(ir_region_slot_w(ir_fn_get(&(*module), fi as usize).region, (i)), ir_copy(dst, s1))
+                        ll_note_lossfree()
                     }
                     if s1_known && v1 == 0 {
                         ir_arena_store(ir_region_slot_w(ir_fn_get(&(*module), fi as usize).region, (i)), ir_copy(dst, s2))
+                        ll_note_lossfree()
                     }
                 }
                 if bin == BinaryOp::OpSub {
                     if s2_known && v2 == 0 {
                         ir_arena_store(ir_region_slot_w(ir_fn_get(&(*module), fi as usize).region, (i)), ir_copy(dst, s1))
+                        ll_note_lossfree()
                     }
                 }
                 if bin == BinaryOp::OpBitOr {
                     if s2_known && v2 == 0 {
                         ir_arena_store(ir_region_slot_w(ir_fn_get(&(*module), fi as usize).region, (i)), ir_copy(dst, s1))
+                        ll_note_lossfree()
                     }
                     if s1_known && v1 == 0 {
                         ir_arena_store(ir_region_slot_w(ir_fn_get(&(*module), fi as usize).region, (i)), ir_copy(dst, s2))
+                        ll_note_lossfree()
                     }
                 }
                 if bin == BinaryOp::OpBitAnd {
                     if (s2_known && v2 == 0) || (s1_known && v1 == 0) {
                         ir_arena_store(ir_region_slot_w(ir_fn_get(&(*module), fi as usize).region, (i)), ir_load_imm(dst, 0))
+                        ll_note_lossfree()
                         if dst >= 0 && dst < 256 {
                             is_const[dst as usize] = true
                             const_val[dst as usize] = 0
@@ -9900,9 +9952,11 @@ fn ocp_mfi_const_fold(module: &! IrModule, fi: i64) with Mut, Div, Panic {
                 if bin == BinaryOp::OpBitXor {
                     if s2_known && v2 == 0 {
                         ir_arena_store(ir_region_slot_w(ir_fn_get(&(*module), fi as usize).region, (i)), ir_copy(dst, s1))
+                        ll_note_lossfree()
                     }
                     if s1_known && v1 == 0 {
                         ir_arena_store(ir_region_slot_w(ir_fn_get(&(*module), fi as usize).region, (i)), ir_copy(dst, s2))
+                        ll_note_lossfree()
                     }
                 }
             }
@@ -9917,6 +9971,7 @@ fn ocp_mfi_const_fold(module: &! IrModule, fi: i64) with Mut, Div, Panic {
                 if dst >= 0 && dst < 256 && !ocp_rebracket_has_float_marker_before(&mfi_fn, s1, i) {
                     let v = 0 - const_val[s1 as usize]
                     ir_arena_store(ir_region_slot_w(ir_fn_get(&(*module), fi as usize).region, (i)), ir_load_imm(dst, v))
+                    ll_note_lossfree()
                     is_const[dst as usize] = true
                     const_val[dst as usize] = v
                 }
@@ -9983,8 +10038,10 @@ fn ocp_mfi_sccp(module: &! IrModule, fi: i64) with Mut, Div, Panic {
             if cond >= 0 && cond < 256 && is_const[cond as usize] {
                 if const_val[cond as usize] != 0 {
                     ir_arena_store(ir_region_slot_w(ir_fn_get(&(*module), fi as usize).region, (i)), ir_jump(lab))
+                    ll_note_lossfree()
                 } else {
                     ir_arena_store(ir_region_slot_w(ir_fn_get(&(*module), fi as usize).region, (i)), ir_nop())
+                    ll_note_lossfree()
                 }
             }
         }
@@ -9994,8 +10051,10 @@ fn ocp_mfi_sccp(module: &! IrModule, fi: i64) with Mut, Div, Panic {
             if cond >= 0 && cond < 256 && is_const[cond as usize] {
                 if const_val[cond as usize] == 0 {
                     ir_arena_store(ir_region_slot_w(ir_fn_get(&(*module), fi as usize).region, (i)), ir_jump(lab))
+                    ll_note_lossfree()
                 } else {
                     ir_arena_store(ir_region_slot_w(ir_fn_get(&(*module), fi as usize).region, (i)), ir_nop())
+                    ll_note_lossfree()
                 }
             }
         }
@@ -10087,6 +10146,8 @@ fn ocp_mfi_compact_nops(module: &! IrModule, fi: i64) with Alloc, Mut, Div, Pani
         if op != IrOpcode::IrNop || marker == IR_FLOAT_REG_MARKER_FLAG {
             if write != read {
                 ocp_mfi_instr_move_fields(module, fi, write, read)
+                // One note per instruction moved (not per field written).
+                ll_note_lossfree()
             }
             write = write + 1
         }
@@ -10100,6 +10161,9 @@ fn ocp_mfi_compact_nops(module: &! IrModule, fi: i64) with Alloc, Mut, Div, Pani
     }
     fn_slot.instr_count = write
     ir_fn_set(&! (*module), fi as usize, fn_slot)
+    // The instruction count shrank: one more rewrite. (The tail fill above only
+    // blanks slots past the new count, which the digest and codegen never read.)
+    if write < ic { ll_note_lossfree() }
 }
 
 // Safe multi-module function cleanup via module+fi field access only.
@@ -10560,6 +10624,9 @@ fn ocp_mfi_integral_center_pass(module: &! IrModule, fi: i64) with Mut, Div, Pan
     IR_A_SRC2[inner_write as usize] = pending_c
     IR_A_SRC1[outer_write as usize] = pending_a
     IR_A_SRC2[outer_write as usize] = pending_middle
+    // One grade-reassociation application: (a+b)+c -> a+(b+c). The site is the
+    // instruction index of the outer add within the function.
+    ll_note_lossy(pending_outer, 2, 53)
     OCP_RESEARCH_EXACT_CENTER_APPLICATIONS = OCP_RESEARCH_EXACT_CENTER_APPLICATIONS + 1
     OCP_RESEARCH_EXACT_CENTER_LAST_FUNCTION = fi
 }
@@ -10569,17 +10636,21 @@ fn opt_cleanup_function_mfi(module: &! IrModule, fi: i64) with Alloc, Mut, Div, 
     if ic <= 0 {
         return
     }
+    ll_pass_begin(1, &(*module), fi)
     ocp_mfi_integral_center_pass(module, fi)
-    if !ocp_skip(1)    { ocp_mfi_dedup_imm(module, fi) }
-    if !ocp_skip(2)    { ocp_mfi_const_fold(module, fi) }
-    if !ocp_skip(4)    { ocp_mfi_copy_prop(module, fi) }
-    if !ocp_skip(8)    { ocp_mfi_dse(module, fi) }
-    if !ocp_skip(16)   { ocp_mfi_redundant_jump(module, fi) }
-    if !ocp_skip(32)   { ocp_mfi_jump_to_return(module, fi) }
-    if !ocp_skip(64)   { ocp_mfi_dead_after_jump(module, fi) }
-    if !ocp_skip(128)  { ocp_mfi_dead_label(module, fi) }
-    if !ocp_skip(256)  { ocp_mfi_cse(module, fi) }
+    ll_pass_end(1, &(*module), fi)
+    if !ocp_skip(1)    { ll_pass_begin(2, &(*module), fi)  ocp_mfi_dedup_imm(module, fi)  ll_pass_end(2, &(*module), fi) }
+    if !ocp_skip(2)    { ll_pass_begin(3, &(*module), fi)  ocp_mfi_const_fold(module, fi)  ll_pass_end(3, &(*module), fi) }
+    if !ocp_skip(4)    { ll_pass_begin(4, &(*module), fi)  ocp_mfi_copy_prop(module, fi)  ll_pass_end(4, &(*module), fi) }
+    if !ocp_skip(8)    { ll_pass_begin(5, &(*module), fi)  ocp_mfi_dse(module, fi)  ll_pass_end(5, &(*module), fi) }
+    if !ocp_skip(16)   { ll_pass_begin(6, &(*module), fi)  ocp_mfi_redundant_jump(module, fi)  ll_pass_end(6, &(*module), fi) }
+    if !ocp_skip(32)   { ll_pass_begin(7, &(*module), fi)  ocp_mfi_jump_to_return(module, fi)  ll_pass_end(7, &(*module), fi) }
+    if !ocp_skip(64)   { ll_pass_begin(8, &(*module), fi)  ocp_mfi_dead_after_jump(module, fi)  ll_pass_end(8, &(*module), fi) }
+    if !ocp_skip(128)  { ll_pass_begin(9, &(*module), fi)  ocp_mfi_dead_label(module, fi)  ll_pass_end(9, &(*module), fi) }
+    if !ocp_skip(256)  { ll_pass_begin(10, &(*module), fi)  ocp_mfi_cse(module, fi)  ll_pass_end(10, &(*module), fi) }
     if !ocp_skip(512) {
+        // One bracket (id 11) around the whole dce loop.
+        ll_pass_begin(11, &(*module), fi)
         var iter: i64 = 0
         while iter < 8 {
             let removed = ocp_mfi_dce_once(module, fi)
@@ -10588,11 +10659,13 @@ fn opt_cleanup_function_mfi(module: &! IrModule, fi: i64) with Alloc, Mut, Div, 
             }
             iter = iter + 1
         }
+        ll_pass_end(11, &(*module), fi)
     }
     // SCCP-lite + compact: previously deferred (by-value path only).
-    if !ocp_skip(1024) { ocp_mfi_sccp(module, fi) }
-    if !ocp_skip(2048) { let _ = ocp_mfi_dce_once(module, fi) }
-    if !ocp_skip(4096) { ocp_mfi_compact_nops(module, fi) }
+    // sccp re-enters const_fold and dead_after_jump; their notes land in this bracket.
+    if !ocp_skip(1024) { ll_pass_begin(12, &(*module), fi)  ocp_mfi_sccp(module, fi)  ll_pass_end(12, &(*module), fi) }
+    if !ocp_skip(2048) { ll_pass_begin(11, &(*module), fi)  let _ = ocp_mfi_dce_once(module, fi)  ll_pass_end(11, &(*module), fi) }
+    if !ocp_skip(4096) { ll_pass_begin(13, &(*module), fi)  ocp_mfi_compact_nops(module, fi)  ll_pass_end(13, &(*module), fi) }
 }
 
 // Run safe field-wise cleanup on every function without copying IrModule or

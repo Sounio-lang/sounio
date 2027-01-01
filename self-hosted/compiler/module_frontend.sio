@@ -10,6 +10,7 @@ use parser::parser::{parser_last_error_count, parser_reset_last_errors}
 use ir::ir::*
 use ir::opt_cleanup::{OcpCleanupModuleReceipt, opt_cleanup_module_inplace, OCP_SKIP_MASK, OCP_RESEARCH_EXACT_INTEGRAL_CENTER, OCP_RESEARCH_EXACT_CENTER_APPLICATIONS, OCP_RESEARCH_EXACT_CENTER_LAST_FUNCTION}
 use io::env::{read_env}
+use ir::loss_ledger::{ll_configure, ll_active, ll_set_silenced_pass, ll_render, ll_overflowed, LL_OUT_BAD}
 use lexer::span::{srcmap_note_stdlib_root, SRCMAP_N, SRCMAP_PATH_USED, SRCMAP_LS_USED, SRCMAP_STDROOT_LEN}
 use io::trace::{io_trace_i64_string}
 use check::evidence_rules::{evidence_import_reset, evidence_import_note}
@@ -263,6 +264,51 @@ fn module_frontend_rebracket_trace_enabled() -> bool with IO, Mut, Panic, Div {
         }
     }
     MODULE_FRONTEND_REBRACKET_TRACE_ENABLED_ON == 1
+}
+
+// Pharos Live, TEMPORARY (Task 5 replaces it with --emit-loss-ledger).
+// SOUNIO_LOSS_LEDGER_DEBUG=<path> turns recording on and names the file that
+// receives the ledger after the optimiser. SOUNIO_LOSS_LEDGER_SILENCE_PASS=<id>
+// drops the notes of that pass (test control: it silences the REPORTING only).
+// Memoised: read_env allocates and the runtime allocator never reclaims.
+var MODULE_FRONTEND_LL_DEBUG_PATH: string = ""
+var MODULE_FRONTEND_LL_DEBUG_CHECKED: i64 = 0
+var MODULE_FRONTEND_LL_SILENCE_PASS: i64 = 0
+
+fn module_frontend_ll_debug_begin() with IO, Mut, Panic, Div, Alloc {
+    if MODULE_FRONTEND_LL_DEBUG_CHECKED == 0 {
+        MODULE_FRONTEND_LL_DEBUG_CHECKED = 1
+        MODULE_FRONTEND_LL_DEBUG_PATH = read_env("SOUNIO_LOSS_LEDGER_DEBUG")
+        MODULE_FRONTEND_LL_SILENCE_PASS = smdc_parse_i64_env("SOUNIO_LOSS_LEDGER_SILENCE_PASS", 0)
+    }
+    if str_len(MODULE_FRONTEND_LL_DEBUG_PATH) > 0 {
+        ll_configure(MODULE_FRONTEND_LL_DEBUG_PATH, 0 - 1, 0)
+        ll_set_silenced_pass(MODULE_FRONTEND_LL_SILENCE_PASS)
+    }
+}
+
+// True when nothing went wrong (or recording is off). On false the caller
+// refuses the compilation; a truncated or unbalanced ledger is never written.
+fn module_frontend_ll_debug_end(optimize: bool) -> bool with IO, Mut, Panic, Div, Alloc {
+    if !ll_active() { return true }
+    if ll_overflowed() {
+        print("Error: loss ledger overflowed its capacity or its pass brackets were unbalanced; refusing to write a partial ledger\n")
+        return false
+    }
+    let text = ll_render("", optimize, "debug")
+    if ll_overflowed() || LL_OUT_BAD != 0 {
+        print("Error: loss ledger could not be rendered within its buffer; refusing to write a partial ledger\n")
+        return false
+    }
+    let ledger_path: string = MODULE_FRONTEND_LL_DEBUG_PATH
+    let wr = write_file(ledger_path, text, str_len(text))
+    if wr < 0 {
+        print("Error: could not write the loss ledger to ")
+        print(ledger_path)
+        print("\n")
+        return false
+    }
+    true
 }
 
 // Memoised: read_env allocates and the runtime allocator never reclaims,
@@ -8792,6 +8838,7 @@ fn module_frontend_compile_imported_to_file_target_impl(
             module_frontend_global_init_compile_end()
             return 1
         }
+        module_frontend_ll_debug_begin()
         if optimize {
             module_frontend_load_ocp_skip_mask()
             let cleanup_receipt = opt_cleanup_module_inplace(&! (*module_box))
@@ -8799,6 +8846,10 @@ fn module_frontend_compile_imported_to_file_target_impl(
             module_frontend_print_exact_center_research_receipt(&(*module_box))
         } else {
             module_frontend_print_rebracket_disabled("single-disabled", fn_count)
+        }
+        if !module_frontend_ll_debug_end(optimize) {
+            module_frontend_global_init_compile_end()
+            return 1
         }
         // Cleanup is the final mutable IR pass on this route; codegen receives
         // only an immutable module reference after this audit snapshot.
@@ -8926,6 +8977,7 @@ fn module_frontend_finalize_and_emit_multimod_box(
         ir_module_dump_merge_calls(&(*module_box))
     }
     print("compile_stage: merged_cleanup_begin\n")
+    module_frontend_ll_debug_begin()
     if optimize {
         module_frontend_load_ocp_skip_mask()
         let cleanup_receipt = opt_cleanup_module_inplace(&! (*module_box))
@@ -8933,6 +8985,9 @@ fn module_frontend_finalize_and_emit_multimod_box(
         module_frontend_print_exact_center_research_receipt(&(*module_box))
     } else {
         module_frontend_print_rebracket_disabled("merged-disabled", fn_count)
+    }
+    if !module_frontend_ll_debug_end(optimize) {
+        return 1
     }
     print("compile_stage: merged_seal_begin\n")
     let merged_sealed = ir_module_seal_functions(&(*module_box))
