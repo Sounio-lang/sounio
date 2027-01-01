@@ -176,9 +176,10 @@ tests. Use `let Packet { sample:Sample { attempt:t, .. }, .. } = p`
 for an unconditional transfer. A refutable record let is rejected
 (E478). Use match when the field value affects the decision.
 The coverage check also applies when matching a copyable record, tuple,
-scalar or borrowed Boolean to produce a strict linear result. A guard can change the tag of a mutable sum. Cover all tags in a contiguous
-sequence of unguarded arms or add an unguarded fallback. A missing arm cannot supply
-an acquisition. Field names bind locals even if they shadow a global
+scalar or borrowed Boolean to produce a strict linear result. A guard
+can change the tag of a mutable sum. Cover all tags in a contiguous
+sequence of unguarded arms or add an unguarded fallback. A missing arm
+cannot supply an acquisition. Field names bind locals even if they shadow a global
 constant. A generic record can use its registered template name. A qualified
 record name must resolve to its defining module through an import.
 A field named with `field:_` still requires visibility and a valid field name.
@@ -187,11 +188,32 @@ A nested record pattern uses the checked scalar and reference types of
 its fields. Nested named enum variants are rejected with E478. Match
 the enum in a separate step so its tag is tested before the payload.
 
+The checker records the instantiated type of each generated projection,
+whole-subject binder, field binder and match result. For example, if
+`p.inner.values` has type `[[f64; 2]; 2]`, both routes below keep the
+two dimensions when loading a scalar.
+
+```sio
+let Outer { inner:Inner { values:x } } = p
+let y = match p { Outer { inner:Inner { values:a } } => a }
+let total = x[0][0] + y[0][0]
+```
+
+This example uses a copyable record. A linear record must be transferred
+once. A field binder exists only inside its arm. A checked result keeps
+its own layout, signedness and reference status even if the name of an
+outer local matches the binder. Tuple element masks track the first 32
+positions. Generic instances have distinct pattern trees. When lowering
+rebuilds an imported function, the compiler associates each checked arm
+and projection with its source node and type arguments.
+
 Run `bash scripts/ci/linear_pattern_gate.sh --native` and
 `bash scripts/ci/linear_pattern_gate.sh --arm64` with the pinned Lean
 toolchain and QEMU on x86-64. The [Lean model](../../../formal/LinearEvidencePattern.lean)
 uses distinct positions for owners, even with identical family and study
 types. It verifies the permutation criterion and the guard and coverage
-rules. The gate compares all 27 three-use sequences with the compiler.
+rules. The theorem `guard_prefix_total` allows failed guards to change the
+state arbitrarily before a contiguous segment of pure tests covering
+every state. The gate compares all 27 three-use sequences with the compiler.
 Tests exercise the parser and emitted branches. The model assumes a
 faithful assignment of positions to fields.

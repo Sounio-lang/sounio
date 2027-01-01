@@ -175,6 +175,47 @@ theorem guard_can_invalidate_split (path : List Nat) (b : Bool) :
   refine ⟨fun _ => !b, fun _ => b, ?_⟩
   cases b <;> simp [hit]
 
+-- A failed guard can change the tag. In contrast, plain tag tests
+-- preserve the current state until one accepts. Covering one contiguous
+-- segment suffices regardless of mutations in earlier arms.
+def dispatch {σ β : Type} : List (σ → Option β × σ) → σ → Option β
+  | [], _ => none
+  | arm :: rest, x =>
+    match arm x with
+    | (some value, _) => some value
+    | (none, next) => dispatch rest next
+
+def plain {σ β : Type} (test : σ → Option β) (x : σ) : Option β × σ :=
+  (test x, x)
+
+theorem segment_hit {σ β : Type} (tests : List (σ → Option β))
+    (suffix : List (σ → Option β × σ)) (x : σ)
+    (covered : ∃ test ∈ tests, (test x).isSome = true) :
+    (dispatch (tests.map plain ++ suffix) x).isSome = true := by
+  induction tests with
+  | nil => simp at covered
+  | cons test rest ih =>
+    cases h : test x with
+    | some y => simp [dispatch, plain, h]
+    | none =>
+      simp [dispatch, plain, h]
+      apply ih
+      obtain ⟨t, ht, ok⟩ := covered
+      rcases List.mem_cons.mp ht with rfl | member
+      · simp [h] at ok
+      · exact ⟨t, member, ok⟩
+
+theorem guard_prefix_total {σ β : Type} (prefixArms suffix : List (σ → Option β × σ))
+    (tests : List (σ → Option β)) (covered : ∀ x, ∃ t ∈ tests, (t x).isSome = true)
+    (x : σ) :
+    (dispatch (prefixArms ++ (tests.map plain ++ suffix)) x).isSome = true := by
+  induction prefixArms generalizing x with
+  | nil => simpa using segment_hit tests suffix x (covered x)
+  | cons arm rest ih =>
+    cases h : arm x with
+    | mk out next =>
+      cases out <;> simp [dispatch, h, ih]
+
 end LinearEvidencePattern
 #print axioms LinearEvidencePattern.complete
 #print axioms LinearEvidencePattern.exactly
@@ -195,3 +236,5 @@ end LinearEvidencePattern
 #print axioms LinearEvidencePattern.miss_cannot_consume
 #print axioms LinearEvidencePattern.result_defined_iff
 #print axioms LinearEvidencePattern.guard_can_invalidate_split
+#print axioms LinearEvidencePattern.segment_hit
+#print axioms LinearEvidencePattern.guard_prefix_total
