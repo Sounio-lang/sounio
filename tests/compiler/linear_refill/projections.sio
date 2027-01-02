@@ -32,10 +32,10 @@ fn forward_fixture(i: i64, span: Span) -> FnDef with Mut, Panic, Div, Alloc {
         result = mk_expr(ExprKind::ExprReturn, span)
         result.left = Some(Box::new(invoke))
     }
-    let stmt = Stmt { kind: StmtKind::StmtExpr, span: span, name: empty_name(), ty: None, expr: Some(Box::new(result)), target: None, assign_op: AssignOp::AssignEq }
+    let stmt = Stmt { projection: None, kind: StmtKind::StmtExpr, span: span, name: empty_name(), ty: None, expr: Some(Box::new(result)), target: None, assign_op: AssignOp::AssignEq }
     var stmts = Some(Box::new(StmtList { head: stmt, tail: None }))
     if flags / 16 % 2 == 1 { stmts = Some(Box::new(StmtList { head: stmt, tail: stmts })) }
-    FnDef { record_storage: None, persistent_mhz: 0, name: make_name("invoke"), params: parameters, return_type: None, effects: None, body: Block { stmts: stmts, span: span }, span: span, is_kernel: false, is_extern: false, ffi_binding: 0, type_params: None }
+    FnDef { record_storage: None, selected_identity: 0, persistent_mhz: 0, name: make_name("invoke"), params: parameters, return_type: None, effects: None, body: Block { stmts: stmts, span: span }, span: span, is_kernel: false, is_extern: false, ffi_binding: 0, type_params: None }
 }
 
 // Execute the parser's split emission and the checker's actual projection walk.
@@ -62,7 +62,7 @@ fn main() -> i64 with Mut, Panic, Div, Alloc, IO {
     if checker_split_count(empty_name(), 0, nested, generated, None, empty_name()) != 1 { return 4 }
     if checker_split_count(empty_name(), 1, nested, generated, None, empty_name()) != 0 { return 5 }
     TPLET_PENDING = None
-    let field = PatField { name: make_name("payload"), pattern: first }
+    let field = PatField { name: make_name("payload"), pattern: first, binding: None }
     let fields = PatFieldList { head: field, tail: None }
     let twice = PatFieldList { head: field, tail: Some(Box::new(fields)) }
     tplet_emit_struct_fields(Some(Box::new(twice)), temp, span)
@@ -189,13 +189,13 @@ fn main() -> i64 with Mut, Panic, Div, Alloc, IO {
     none_pat.path = AstPath { segments: StringList { head_buf: tag_none.buf, head_len: tag_none.len, tail: None }, seg_count: 1 }
     let body = mk_expr(ExprKind::ExprIntLit, span)
     let missing = MatchArm { pattern: none_pat, guard: None, body: body, span: span }
-    let fallback = Some(Box::new(MatchArmList { head: missing, tail: None }))
+    let fallback = Some(Box::new(mk_match_arm_list(missing, None)))
     var present = MatchArm { pattern: some_pat, guard: None, body: body, span: span }
-    let complete = Some(Box::new(MatchArmList { head: present, tail: fallback }))
+    let complete = Some(Box::new(mk_match_arm_list(present, fallback)))
     if checker_standard_sum_missing(fallback, opt) != 1 { return 32 }
     if checker_standard_sum_missing(complete, opt) != 0 { return 33 }
     present.guard = Some(Box::new(body))
-    let conditional = Some(Box::new(MatchArmList { head: present, tail: fallback }))
+    let conditional = Some(Box::new(mk_match_arm_list(present, fallback)))
     if checker_standard_sum_missing(conditional, opt) != 1 { return 34 }
     let shared = ty_ref(packet)
     let view = checker_payload_view(structs, enums, sigs, shared, strict)
@@ -333,6 +333,21 @@ fn main() -> i64 with Mut, Panic, Div, Alloc, IO {
     let owner_b = make_name("owner_b")
     if borrow_track_mut(&!reads, owner_a, true) != 0 { return 97 }
     if borrow_track_mut(&!reads, owner_b, true) != 0 { return 98 }
+    // An unused closure must not leak a field observation into its
+    // parent. Calling it later retains the original creation clock.
+    let enclosing_fields = borrow_read_snapshot(&!reads)
+    let field_origin = borrow_read_snapshot(&!reads)
+    let left_place = Some(Box::new(ObservedPlace { name: make_name("owner_a.left"), path: moved_update(0,0,-1) }))
+    borrow_observe_field(&!reads,0,false,left_place)
+    let inner_fields = borrow_finish_closure_reads(&!reads,&field_origin,None)
+    let isolated = borrow_finish_closure_reads(&!reads,&enclosing_fields,None)
+    match isolated { Some(_) => return 241, None => {} }
+    let wrapper_fields = borrow_read_snapshot(&!reads)
+    if borrow_validate_reads(&!reads,inner_fields) != 0 { return 242 }
+    let inherited = borrow_finish_closure_reads(&!reads,&wrapper_fields,None)
+    let wanted = BorrowObservation { projection: left_place, created: wrapper_fields.created,
+        slot: 0, generation: reads.entries[0].generation, exclusive: false, tail: None }
+    if borrow_cover_clock(inherited,&wanted) != field_origin.created { return 243 }
     let before_read = borrow_read_snapshot(&!reads)
     if borrow_try_shared_borrow_mut(&!reads, owner_a) != 0 { return 99 }
     borrow_release_borrow_mut(&!reads, owner_a)

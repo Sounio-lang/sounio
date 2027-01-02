@@ -74,12 +74,18 @@ constants. Only the locally compiled relation is executed.
 Linux x86-64 and AArch64 writers stage an unnamed file in the destination
 directory, sync it, link it into the same directory without replacement,
 then sync the directory and close the descriptors. The filesystem must
-support O_TMPFILE and linkat. A failure before linking leaves the name
+support O_TMPFILE and linkat. If the initial AT_EMPTY_PATH link returns
+ENOENT or EPERM, the writer retries through `/proc/self/fd/<fd>` with
+AT_SYMLINK_FOLLOW. This needs procfs. Both paths keep the original file
+and directory open and refuse to replace an existing name. A failure before linking leaves the name
 unpublished. A failure after linking can leave a complete record with an
 unconfirmed write. Inspect it with a reader before deciding how to recover.
 
-Use stable regular files in a controlled directory. The reader checks size
-and content through separate calls. Concurrent external replacement,
+Use stable regular files in a controlled directory. The reader opens once,
+reads at most the expected size plus one byte and requires exact length
+and EOF. It closes the descriptor and releases the temporary buffer on
+success or rejection. It validates the signed claim before testing a
+model premise, so a malformed claim always selects failure 1. Concurrent external replacement,
 physical instrument identity, time of collection, freshness and calibration
 are outside this contract. A consistent replacement of inputs and result
 can pass recomputation. The sign word encodes an integer's sign and supplies
@@ -94,6 +100,11 @@ SOUNIO_TRACE_RECORDS=1 bash scripts/ci/evidence_records_gate.sh
 Run on x86-64 Linux with QEMU user mode, strace and the Lean version from
 formal/lean-toolchain. LEAN_BIN can name the pinned executable. Omit
 SOUNIO_TRACE_RECORDS for the suite without fault injection.
+The [repeat client](repeat.sio) runs 64 attempts per file. On x86-64 the
+trace pairs buffer mappings and releases by address for valid, malformed
+and false-premise inputs. This checks temporary file buffers only. Both
+targets exercise injected link errors, including a second writer that
+must leave the first record in place.
 
 [BuiltinRecord](../../../formal/BuiltinRecord.lean) proves checked digit
 accumulation, canonical sign and magnitude, and agreement on the local
@@ -102,3 +113,11 @@ models complete publication, unconfirmed outcomes and competing writers
 without external unlink. The executable gate compares independently built
 readers and writers across both targets. The proofs assume the specified
 file operations and do not verify the native instruction encoders or kernel.
+
+### Argument evaluation
+
+[The snapshot example](snapshot.sio) passes a mutable destination path and
+a first reading of 12. Evaluating the second reading changes both local
+variables and yields 5. The writer still publishes to `contrast.evd` and
+returns −7. The reader recomputes 5 − 12 from the same record. The gate
+checks both results and verifies that no `later.evd` was published.

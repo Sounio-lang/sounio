@@ -24,6 +24,7 @@ const BRANCH_SNAP_PLANE: i64 = 4096   // 128 entries * MAX_BRANCH_SNAP
 // A closure may inspect an owner without consuming it. Retain the lexical
 // slot and its incarnation, independent of temporary loan release and names.
 pub struct BorrowUse {
+    pub projected: bool,
     pub slot: i64,
     pub generation: i64,
     pub created: i64,
@@ -904,6 +905,7 @@ pub fn borrow_begin_receiver(env: &!BorrowEnv, name: Name, action: i64) -> i64 w
 // Snapshot only the counters. Ownership is still determined by the normal
 // move checker. A moved capture is owned by the closure, not a live loan.
 pub struct BorrowReadSnapshot {
+    pub prior_fields: Option<Box<BorrowObservation>>,
     pub created: i64,
     pub count: i64,
     pub reads: [i64; 128],
@@ -913,7 +915,10 @@ pub struct BorrowReadSnapshot {
 
 pub fn borrow_read_snapshot(env: &!BorrowEnv) -> BorrowReadSnapshot with Mut, Panic, Div {
     env.watch_clock = env.watch_clock + 1
-    var snap = BorrowReadSnapshot { created: env.watch_clock, count: env.count, reads: [0; 128], writes: [0; 128], generation: [0; 128] }
+    var snap = BorrowReadSnapshot { prior_fields: env.field_reads, created: env.watch_clock, count: env.count, reads: [0; 128], writes: [0; 128], generation: [0; 128] }
+    // Calls in a nested closure may predate this snapshot. Isolate its
+    // field log so creation time never doubles as the event-list delimiter.
+    env.field_reads = None
     var i: i64 = 0
     while i < env.count {
         let entry = env.entries[i]
@@ -959,6 +964,23 @@ pub fn borrow_observe_field(env: &!BorrowEnv, slot: i64, exclusive: bool, place:
 }
 
 pub fn borrow_read_dependencies(env: &BorrowEnv, snap: &BorrowReadSnapshot) -> Option<Box<BorrowObservation>> with Mut, Panic, Div, Alloc {
+    var first: [i64; 128] = [0; 128]
+    var events = env.uses
+    while true {
+        match events {
+            None => break,
+            Some(event) => {
+                if (*event).called <= snap.created { break }
+                let i = (*event).slot
+                let created = (*event).created
+                if !(*event).projected && i >= 0 && i < snap.count && (*event).generation == snap.generation[i] &&
+                   (first[i] == 0 || created < first[i]) {
+                    first[i] = created
+                }
+                events = (*event).tail
+            }
+        }
+    }
     var result: Option<Box<BorrowObservation>> = None
     var i = snap.count
     while i > 0 {
@@ -966,25 +988,42 @@ pub fn borrow_read_dependencies(env: &BorrowEnv, snap: &BorrowReadSnapshot) -> O
         let entry = env.entries[i]
         let exclusive = entry.mutations != snap.writes[i]
         if entry.is_linear && !entry.consumed && (exclusive || entry.observations != snap.reads[i]) {
-            result = Some(Box::new(BorrowObservation { projection: None, created: snap.created, slot: i, generation: snap.generation[i], exclusive: exclusive, tail: result }))
+            let created = if first[i] > 0 && first[i] < snap.created { first[i] } else { snap.created }
+            result = Some(Box::new(BorrowObservation { projection: None, created: created, slot: i, generation: snap.generation[i], exclusive: exclusive, tail: result }))
         }
     }
-    var events = env.field_reads
+    var fields = env.field_reads
     while true {
-        match events {
+        match fields {
             None => break,
             Some(event) => {
-                if (*event).created <= snap.created { break }
                 let slot = (*event).slot
                 if slot < snap.count && slot < env.count && snap.generation[slot] == (*event).generation &&
                    env.entries[slot].generation == (*event).generation && !env.entries[slot].consumed {
-                    let dep = BorrowObservation { projection: (*event).projection, created: snap.created, slot: slot,
+                    let origin = if (*event).created < snap.created { (*event).created } else { snap.created }
+                    let dep = BorrowObservation { projection: (*event).projection, created: origin, slot: slot,
                         generation: (*event).generation, exclusive: (*event).exclusive, tail: result }
                     if !borrow_has_read(result,&dep) { result = Some(Box::new(dep)) }
                 }
-                events = (*event).tail
+                fields = (*event).tail
             }
         }
+    }
+    result
+}
+
+// Checking a closure is not a call. Its own loops see local events, but
+// an enclosing loop receives them only through a subsequent invocation.
+// Collapse calls on the same incarnation to the earliest creation clock.
+pub fn borrow_finish_closure_reads(env: &!BorrowEnv, snap: &BorrowReadSnapshot, prior: Option<Box<BorrowUse>>) -> Option<Box<BorrowObservation>> with Mut, Panic, Div, Alloc {
+    let result = borrow_read_dependencies(env, snap)
+    env.uses = prior
+    env.field_reads = snap.prior_fields
+    var i = snap.count
+    while i > 0 {
+        i = i - 1
+        env.entries[i].observations = snap.reads[i]
+        env.entries[i].mutations = snap.writes[i]
     }
     result
 }
@@ -1046,7 +1085,8 @@ pub fn borrow_cover_clock(reads: Option<Box<BorrowObservation>>, item: &BorrowOb
 
 pub fn borrow_record_observation_use(env: &!BorrowEnv, dep: &BorrowObservation) with Mut, Panic, Div, Alloc {
     env.watch_clock = env.watch_clock + 1
-    let event = BorrowUse { slot: dep.slot, generation: dep.generation, created: dep.created, called: env.watch_clock, tail: env.uses }
+    let projected = match dep.projection { Some(_) => true, None => false }
+    let event = BorrowUse { projected: projected, slot: dep.slot, generation: dep.generation, created: dep.created, called: env.watch_clock, tail: env.uses }
     env.uses = Some(Box::new(event))
 }
 
@@ -1094,7 +1134,12 @@ pub fn borrow_validate_reads(env: &!BorrowEnv, deps: Option<Box<BorrowObservatio
                 if code != 0 { return code }
                 borrow_record_observation_use(env, &(*node))
                 if projected {
-                    borrow_observe_field(env,i,(*node).exclusive,(*node).projection)
+                    // The wrapper inherits the field dependency's original
+                    // creation clock. A later call does not refresh the owner.
+                    env.field_reads = Some(Box::new(BorrowObservation {
+                        projection: (*node).projection, created: (*node).created,
+                        slot: i, generation: entry.generation, exclusive: (*node).exclusive,
+                        tail: env.field_reads }))
                 } else if (*node).exclusive {
                     env.entries[i].mutations = entry.mutations + 1
                 } else {

@@ -22,6 +22,8 @@
 // Math Helpers
 // =============================================================================
 
+use stats::distributions::{standard_normal_cdf, inverse_standard_normal_cdf}
+
 struct _BetaConfidence {
     alpha: f64,
     beta: f64
@@ -327,6 +329,14 @@ fn sample_size_correlation(
 // EQUIVALENCE / NON-INFERIORITY (TOST)
 // =============================================================================
 
+fn equivalence_normal_power(n: i64, sigma: f64, near: f64, far: f64, z: f64) -> f64 with Mut, Div, Panic {
+    let scale = pow_sqrt((n as f64) / 2.0) / sigma
+    let prob = standard_normal_cdf(near * scale - z)
+        + standard_normal_cdf(far * scale - z) - 1.0
+    if prob < 0.0 { return 0.0 }
+    prob
+}
+
 fn sample_size_equivalence(
     delta: f64,        // Equivalence margin
     true_diff: f64,    // Expected true difference (usually 0)
@@ -334,12 +344,6 @@ fn sample_size_equivalence(
     alpha: f64,        // One-sided alpha (typically 0.05)
     power: f64
 ) -> PowerResult with Mut, Div, Panic {
-    // TOST: n = 2·((z_{1-α} + z_{1-β})·σ / (δ - |d|))²
-    // where δ = equivalence margin, d = true difference
-
-    let z_alpha = qnorm(1.0 - alpha)  // One-sided!
-    let z_beta = qnorm(power)
-
     let margin = delta - pow_abs(true_diff)
     if margin <= 0.0 || sigma <= 0.0 {
         return PowerResult {
@@ -352,13 +356,37 @@ fn sample_size_equivalence(
         }
     }
 
-    let n_exact = 2.0 * ((z_alpha + z_beta) * sigma / margin) * ((z_alpha + z_beta) * sigma / margin)
-    let n = (n_exact + 1.0) as i64
+    // For known sigma the two tests must reject together. Their acceptance
+    // interval has probability Phi(near) + Phi(far) - 1 when nonempty.
+    // At true_diff = 0 this splits beta equally (Lakens 2017,
+    // doi:10.1177/1948550617697177). Search integer sizes to avoid a
+    // discontinuity at zero or rounding up an already integral solution.
+    assert(alpha > 0.0 && alpha < 0.5 && power > 0.0 && power < 1.0)
+    let z_alpha = inverse_standard_normal_cdf(1.0 - alpha)
+    let far_margin = delta + pow_abs(true_diff)
+    var lo: i64 = 1
+    var hi: i64 = 2
+    var achieved = 0.0
+    while achieved < power {
+        achieved = equivalence_normal_power(hi, sigma, margin, far_margin, z_alpha)
+        if achieved < power {
+            // Refuse an unbounded search before exceeding the i32 group-size range.
+            assert(hi < 1073741824)
+            lo = hi + 1
+            hi = hi * 2
+        }
+    }
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let prob = equivalence_normal_power(mid, sigma, margin, far_margin, z_alpha)
+        if prob < power { lo = mid + 1 } else { hi = mid }
+    }
+    let n = hi
 
     PowerResult {
         sample_size_per_group: n,
         total_sample_size: 2 * n,
-        achieved_power: power,
+        achieved_power: equivalence_normal_power(n, sigma, margin, far_margin, z_alpha),
         alpha: alpha,
         effect_size: delta,
         method: "TOST_equivalence"
@@ -450,8 +478,13 @@ fn test_equivalence_sample_size() -> bool with Mut, Div, Panic {
     // δ = 0.5, true_diff = 0, σ = 1, α = 0.05, power = 0.80
     let result = sample_size_equivalence(0.5, 0.0, 1.0, 0.05, 0.80)
 
-    // Expected: ~70 per group
-    let n_ok = result.sample_size_per_group >= 50 && result.sample_size_per_group <= 100
+    // ceil(2 * ((1.644854 + 1.281552) / 0.5)^2) = 69 per group.
+    let near = sample_size_equivalence(0.5, 1.0e-9, 1.0, 0.05, 0.80)
+    let offset = sample_size_equivalence(0.5, 0.1, 1.0, 0.05, 0.80)
+    let mirror = sample_size_equivalence(0.5, 0.0 - 0.1, 1.0, 0.05, 0.80)
+    let n_ok = result.sample_size_per_group == 69 && result.total_sample_size == 138
+        && near.sample_size_per_group == 69
+        && offset.sample_size_per_group == 81 && mirror.sample_size_per_group == 81
 
     n_ok
 }

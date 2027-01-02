@@ -77,6 +77,11 @@ pub struct VariantDefList {
 }
 
 pub struct MatchArmList {
+    // The first list node is shared by copies of an ExprMatch. The checker
+    // writes its result here before lowering discards the arm-local bindings.
+    pub result_binding: Option<Box<CheckedBinding>>,
+    pub subject_binding: Option<Box<CheckedBinding>>,
+    pub checked_unit_enum: bool,
     pub head: MatchArm,
     pub tail: Option<Box<MatchArmList> >,
 }
@@ -323,7 +328,12 @@ pub struct Expr {
     // closed. Carried here, on the node — never in a side table.
     pub f128_lit_lo: i64,
     pub f128_lit_hi: i64,
+    // For ExprIntLit this otherwise unused flag records a decimal in
+    // (2^63, 2^64-1]. The expression kind distinguishes the two uses.
     pub f128_lit_exact: bool,
+    // Opaque epoch handle. Callee references carry a source site, call nodes
+    // carry the occurrence within a particular enclosing specialization.
+    pub selected_site: i64,
 
     // For StringLit, Ident, FieldAccess (field name), MethodCall (method name)
     pub name: Name,
@@ -413,7 +423,40 @@ pub enum AssignOp {
     AssignBitXor,
 }
 
+// Per-instantiation facts for generated projections and whole-subject
+// bindings. An unnamed pointee (for example an array) is still borrowed.
+pub struct CheckedTupleSlot {
+    pub index: i64,
+    pub layout: Name,
+    pub borrowed: bool,
+    pub next: Option<Box<CheckedTupleSlot>>,
+}
+
+pub struct CheckedBinding {
+    // A raw record address uses payload offsets. A shared loan can
+    // instead point to a slot containing an aggregate handle.
+    pub raw_record: bool,
+    pub tuple_slots: Option<Box<CheckedTupleSlot>>,
+    // The field stores an owner but the binder receives a shared view.
+    pub implicit_view: bool,
+    // Same classification as Knowledge parameters and function results.
+    pub kn_value_float: i64,
+    pub layout: Name,
+    pub borrowed: bool,
+    pub scalar: i64,
+    pub float_depth: i64,
+    // Option::Some or Result::Ok, and Result::Err respectively.
+    pub payload: Option<Box<CheckedBinding>>,
+    pub error_payload: Option<Box<CheckedBinding>>,
+    pub unsigned_word: bool,
+    pub narrow32: bool,
+    pub tuple_arrays: i64,
+    pub tuple_floats: i64,
+    pub tuple_ints: i64,
+}
+
 pub struct Stmt {
+    pub projection: Option<Box<CheckedBinding>>,
     pub kind: StmtKind,
     pub span: Span,
 
@@ -494,6 +537,8 @@ pub struct Pattern {
 }
 
 pub struct PatField {
+    // Populated from the instantiated field before IR generation.
+    pub binding: Option<Box<CheckedBinding>>,
     pub name: Name,
     pub pattern: Pattern,
 }
@@ -1195,6 +1240,8 @@ pub struct RecordStorage {
 pub struct FnDef {
     pub record_storage: Option<Box<RecordStorage> >,
     // Storage belongs to this declaration, independent of spatial tier or offsets.
+    // Original declaration or its concrete instance in the selection ledger.
+    pub selected_identity: i64,
     pub persistent_mhz: i64,  // zero for ordinary functions
     pub name: Name,
     pub params: Option<Box<ParamList> >,
@@ -1616,7 +1663,7 @@ pub fn natr_prepend_int_lit(span: Span, val: i64, tail: Option<Box<ExprList> >) 
             float_val: 0.0,
             f128_lit_lo: 0,
             f128_lit_hi: 0,
-            f128_lit_exact: false,
+            f128_lit_exact: false, selected_site: 0,
             name: empty_name(),
             path: empty_path(),
             bin_op: BinaryOp::OpAdd,
@@ -4386,7 +4433,7 @@ pub fn ast_if_ensure_find(span: Span) -> AstIfEnsureLookup with Mut, Panic, Div 
         float_val: 0.0,
         f128_lit_lo: 0,
         f128_lit_hi: 0,
-        f128_lit_exact: false,
+        f128_lit_exact: false, selected_site: 0,
         name: empty_name(),
         path: empty_path(),
         bin_op: BinaryOp::OpAdd,

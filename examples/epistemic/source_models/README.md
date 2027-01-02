@@ -23,6 +23,12 @@ pub fn loss(missing: i64, scheduled: i64) -> i64 {
 }
 ```
 
+[snapshot.sio](snapshot.sio) starts with three missing observations. The
+last argument changes that local variable to four and returns the scheduled
+count of twenty. The model uses the original three, so both the writer
+and the two independent read paths return 150 parts per thousand. The
+record matches the literal-input writer byte for byte.
+
 [main.sio](main.sio) imports both declarations. A literal proof
 `finite_evidence(42,loss,1,20)` yields a `FiniteEvidence<loss,S42>`.
 Freezing gives `EvidencePayload<loss,Result,i64,S42>`. A different model
@@ -37,6 +43,9 @@ The certified fragment supports integer literals, parameters, immutable
 local bindings, addition, subtraction, multiplication, division and
 remainder. You can also use unary minus, bitwise AND, OR and XOR,
 nested conditional expressions and direct calls to pure integer helpers.
+A module import such as `use rules` permits `rules::recover(x,y)` when
+the target exports that function. Each helper uses its own imports.
+A matching name in a different module cannot satisfy the qualifier.
 Comparisons support short-circuit conjunction and disjunction. A terminal
 guard with an explicit `-1` alternative preserves the original instruction
 encoding. Other alternatives compute ordinary integers. Names cannot
@@ -168,6 +177,14 @@ do not establish full compiler correctness.
 
 ## Large programs on Linux AArch64
 
+Linux AArch64 ELF writers separate load segments at 64 KiB boundaries.
+The inline writer keeps its first text mapping at offset 4096. The large
+writer maps its headers separately and starts text at offset 65536.
+The extra padding counts toward the file limit. ADRP instructions still
+use 4 KiB units. The gate checks page separation for 4, 16 and 64 KiB
+using the emitted program headers. These layout checks do not require
+a kernel configured for each of the three page sizes.
+
 Calls, function references, string addresses and global offset table
 loads are recorded in pages of 256 relocations. Each entry names its
 kind, instruction offset and target. The backend resolves the entries
@@ -184,7 +201,9 @@ the AArch64 Linux loader, libc and libm.
 QEMU_LD_PREFIX=/usr/aarch64-linux-gnu bash scripts/ci/arm64_relocations_gate.sh
 ```
 
-On Linux AArch64 omit the prefix. The gate compares output for 16,640
+Install clang and lld for the hosted client. It calls an exported function
+that invokes a private helper. Both the relocatable object and the shared
+library must return 42 for input 39. On Linux AArch64 omit the prefix. The gate compares output for 16,640
 calls, 8,320 string references, 4,160 function references and a mixed
 case. It also checks dynamic imports with readelf and executes both a
 direct power calculation and explicit C declarations of pow and tgamma.
@@ -202,3 +221,16 @@ proofs assume fresh allocation. The reverse-order patch theorem assumes
 disjoint writes. It does not prove that the emitter always generates
 disjoint sites. Mach-O preview applies only the call fixups and has
 separate layout rules.
+
+## Model bodies and compilation
+
+Negative integer constants in a model use subtraction from zero in the V4
+instruction stream. Observations still have to be nonnegative. The ontology
+checker shares the current compilation’s model registry during validation.
+
+An imported formula can change without changing its signature. For programs
+using evidence operations, the compiler includes the module graph’s bodies
+in the shared type-checking and IR cache keys. This can rebuild unrelated
+consumers in the same graph. Ordinary programs retain signature-based
+invalidation. The gate changes the imported scale from 1000 to 2000 and
+checks that an unchanged caller moves from 150 to 300 on the same cache.

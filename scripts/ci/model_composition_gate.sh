@@ -52,7 +52,7 @@ SIO
 lean4 formal/Arm64LabelFixups.lean | tee "$tmp/labels.audit"
 require_nonempty_file "$tmp/labels.audit" "empty Lean report for Arm64LabelFixups"
 reports=$(count_matches "^'Arm64LabelFixups\." "$tmp/labels.audit")
-[[ $reports -eq 15 ]] || gate_fail "expected 15 Arm64LabelFixups axiom reports, got $reports"
+[[ $reports -eq 16 ]] || gate_fail "expected 16 Arm64LabelFixups axiom reports, got $reports"
 if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/labels.audit";then exit 1;fi
 lean4 -o "$tmp/ModelComposition.olean" formal/ModelComposition.lean | tee "$tmp/composition.audit"
 require_nonempty_file "$tmp/composition.audit" "empty Lean report for ModelComposition"
@@ -85,7 +85,7 @@ if [[ ${1:-} == --arm64 ]];then
     # measured from the first word, is outside signed imm19 reach.
     read -r start size < <(LC_ALL=C readelf -lW "$tmp/long_split" |
         awk '$1=="LOAD" && $7=="R" && $8=="E" {print $2, $5}')
-    (( start == 4096 && size > 1048576 && size % 4 == 0 ))
+    (( start == 65536 && size > 1048576 && size % 4 == 0 ))
     od -j "$((start))" -N "$((size))" -An -v -tu4 --endian=little "$tmp/long_split" | awk '
         {
             for (i=1; i<=NF; i++) {
@@ -260,3 +260,28 @@ SIO
 build bits || { tail -12 "$tmp/log";exit 1; }
 [[ $(timeout 8 "${runner[@]}" "$tmp/bits") == '21 5' ]]
 echo 'Bitwise helper and inactive branch passed'
+
+# A qualifier must resolve through the imports of the helper's caller.
+cat >"$tmp/nested.sio" <<'SIO'
+use rules
+use models
+pub fn indirect_rate(x:i64,y:i64) -> i64 { rules::recover(x,y) }
+SIO
+cat >"$tmp/qualified.sio" <<'SIO'
+use nested
+fn qualified_rate(x:i64,y:i64) -> i64 { nested::indirect_rate(x,y) }
+fn main() -> i64 with IO, Epistemic, Panic {
+    let a = finite_evidence(42,qualified_rate,9,3)
+    let b = checked_evidence(42,qualified_rate,8,3)
+    print_int(payload_i64(freeze_payload(a))) print(" ")
+    print_int(payload_i64(freeze_payload(b))) print("\n")
+    0
+}
+SIO
+build qualified || { tail -15 "$tmp/log";exit 1; }
+[[ $(timeout 8 "${runner[@]}" "$tmp/qualified") == '3 11' ]]
+sed -i 's/rules::recover/models::recover/' "$tmp/nested.sio"
+if build qualified; then gate_fail 'wrong module supplied the helper'; fi
+[[ ! -e "$tmp/qualified" ]]
+grep -Fq 'error[E468]' "$tmp/log"
+echo 'Qualified calls followed both module edges and rejected the wrong owner'

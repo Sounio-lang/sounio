@@ -3,6 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 source scripts/lib/gate_assert.sh
+source scripts/lib/classify_compile.sh
 gate_name linear_projection
 source scripts/lib/resolve_souc.sh
 sounio_require_souc
@@ -16,7 +17,7 @@ version=$(sed 's/.*:v//' formal/lean-toolchain)
 lean4 -o "$tmp/LinearEvidenceProjection.olean" formal/LinearEvidenceProjection.lean | tee "$tmp/audit"
 require_nonempty_file "$tmp/audit" "empty Lean report for LinearEvidenceProjection"
 reports=$(count_matches "^'LinearEvidenceProjection\." "$tmp/audit")
-[[ $reports -eq 14 ]] || gate_fail "expected 14 LinearEvidenceProjection axiom reports, got $reports"
+[[ $reports -eq 17 ]] || gate_fail "expected 17 LinearEvidenceProjection axiom reports, got $reports"
 if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/audit";then exit 1;fi
 printf 'import LinearEvidenceProjection\n#eval LinearEvidenceProjection.rows\n' >"$tmp/rows.lean"
 lean4 "$tmp/rows.lean" >"$tmp/reference"
@@ -40,7 +41,9 @@ check() {
     printf '%s\n' "$1" | cmp - "$tmp/got"
 }
 reject() {
-    if build || [[ -e "$tmp/main" ]] || ! grep -Fq "error[$1]" "$tmp/log"; then
+    local rc=0
+    build || rc=$?
+    if [[ $rc != 1 ]] || ! sounio_expect_refusal "$rc" "$tmp/log" "$tmp/main" "$1"; then
         cat "$file" "$tmp/log"
         echo "expected $1" >&2
         exit 1

@@ -686,6 +686,28 @@ def optionRow (i : Nat) : String :=
   let n := (readOption mem (mem 100)).getD 99
   s!"{n} {n} {n} {n}"
 
+-- A whole binding retains the slot. Tags and payloads inspect its contents.
+def matchWords (mem : Nat → Nat) (slot : Nat) := (mem slot, slot)
+
+theorem whole_binding (mem : Nat → Nat) (slot : Nat) (v : Option Nat)
+    (valid : represents mem slot v) :
+    readOption mem (matchWords mem slot).1 = v ∧
+    represents mem (matchWords mem slot).2 v :=
+  ⟨(borrowed_option_exact ..).mpr valid, valid⟩
+
+def invoke (used : Bool) (own older cut callAt gen back : Nat) : Bool :=
+  used && replayed (min own older) cut callAt gen back
+
+theorem dormant (own older cut callAt gen back : Nat) :
+    invoke false own older cut callAt gen back = false := rfl
+
+theorem invoked (own older cut callAt gen back : Nat) :
+    invoke true own older cut callAt gen back =
+      (replayed own cut callAt gen back || replayed older cut callAt gen back) := by
+  apply Bool.eq_iff_iff.mpr
+  simp [invoke, replayed]
+  omega
+
 end LinearRefill
 
 #print axioms LinearRefill.borrowed_option_exact
@@ -750,3 +772,6 @@ end LinearRefill
 #print axioms LinearRefill.sum_least_bound
 #print axioms LinearRefill.result_roundtrip
 #print axioms LinearRefill.result_fits_i64
+#print axioms LinearRefill.whole_binding
+#print axioms LinearRefill.dormant
+#print axioms LinearRefill.invoked

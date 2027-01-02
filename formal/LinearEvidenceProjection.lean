@@ -115,7 +115,30 @@ theorem replay_after_move (spent reads : List Path) (p : Path) :
   exact ⟨fun h => ⟨fun q hq => (h q hq).2, fun q hq => (h q hq).1⟩,
     fun ⟨h, disjoint⟩ q hq => ⟨disjoint q hq, h q hq⟩⟩
 
+-- Replaying an observation inside a wrapper preserves the earlier clock.
+def replayRisk (origin entered called captured back : Nat) : Prop :=
+  origin ≤ entered ∧ entered < called ∧ captured < back
+
+theorem wrap_risk (origin wrapper entered called captured back : Nat) :
+    replayRisk (min origin wrapper) entered called captured back ↔
+    replayRisk origin entered called captured back ∨
+    replayRisk wrapper entered called captured back := by
+  unfold replayRisk
+  omega
+
+theorem wrap_chain (origin first second : Nat) :
+    min (min origin first) second = min origin (min first second) := by
+  omega
+
+theorem unused_closure (spent outer inner : List Path)
+    (ok : callable spent outer = true) (invalid : callable spent inner = false) :
+    callable spent outer = true ∧ callable spent (outer ++ inner) = false := by
+  simp [compose_reads, ok, invalid]
+
 end LinearEvidenceProjection
+#print axioms LinearEvidenceProjection.wrap_risk
+#print axioms LinearEvidenceProjection.wrap_chain
+#print axioms LinearEvidenceProjection.unused_closure
 #print axioms LinearEvidenceProjection.compose_reads
 #print axioms LinearEvidenceProjection.replay_after_move
 #print axioms LinearEvidenceProjection.extend

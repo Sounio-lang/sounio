@@ -30,6 +30,7 @@
 #                            If the hard limit forbids it, compile commands refuse
 #                            with rc 75 (#2813); a smaller value is the opt-in to try.
 #   MADAROS_VMEM_LIMIT_KB  — virtual-memory guard (Linux 64 GiB, otherwise 32 GiB)
+#   MADAROS_CHECK_TIMEOUT_SECONDS — raw check deadline, 1..900 (default 120)
 #   MADAROS_NATIVE_COMPILE_TIMEOUT_SECONDS — native compile deadline, 1..600
 #                            seconds (default 300); does not change GPU/check deadlines.
 #
@@ -581,23 +582,22 @@ _run_raw_check() {
   local src="$1"
   shift
   _check_source_arg "$src"
+  local check_timeout="${MADAROS_CHECK_TIMEOUT_SECONDS-120}"
+  if [[ ! "$check_timeout" =~ ^[1-9][0-9]{0,2}$ ]] || (( check_timeout > 900 )); then
+    echo "error: madaros check: MADAROS_CHECK_TIMEOUT_SECONDS must be an integer from 1 to 900" >&2
+    return 2
+  fi
+  local tmp_empty="" rc=0
   if [[ ! -s "$src" ]]; then
-    local tmp_empty
     tmp_empty="$(mktemp "${TMPDIR:-/tmp}/madaros-empty-check.sio.XXXXXX")"
     printf '\n' > "$tmp_empty"
-    "$RAW_MADAROS" --check "$tmp_empty" "$@"
-    local rc=$?
-    rm -f "$tmp_empty"
-    return "$rc"
+    src="$tmp_empty"
   fi
-  # Guard: bounded vmem + 120 s timeout. Current Madaros pre-maps a large arena;
-  # older 8/16 GB caps trip the arena guard before larger checks can run.
-  # Lane A1: surface the raw status instead of relying on set -e alone.
-  local rc=0
-  set +e
-  ( ulimit -v "$MADAROS_VMEM_LIMIT_KB" 2>/dev/null || true; exec timeout 120 "$RAW_MADAROS" --check "$src" "$@" )
-  rc=$?
-  set -e
+  # Bound both paths and preserve the status of timeout or the compiler.
+  ( ulimit -v "$MADAROS_VMEM_LIMIT_KB" 2>/dev/null || true
+    exec timeout "$check_timeout" "$RAW_MADAROS" --check "$src" "$@"
+  ) || rc=$?
+  if [[ -n "$tmp_empty" ]]; then rm -f "$tmp_empty"; fi
   return "$rc"
 }
 
