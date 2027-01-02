@@ -25,6 +25,8 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT_DIR"
+# shellcheck source=../lib/classify_compile.sh
+source "$ROOT_DIR/scripts/lib/classify_compile.sh"
 
 unset SOUC_BIN SOUNIO_SOUC_BIN || true
 export SOUNIO_STDLIB_PATH="${SOUNIO_STDLIB_PATH:-$ROOT_DIR/stdlib}"
@@ -121,6 +123,34 @@ fi
 
 # Language f256 compile remains fail-closed
 REFUSE_SENTINEL='f128/f256 Madaros-run softfloat lowering is not implemented (V0-E.4.1 fail-closed; no f64 greenwash)'
+language_f256_expect_refusal() {
+  local rc="$1" log="$2" out="$3"
+  if [[ -e "$out" || -L "$out" ]]; then
+    SOUNIO_CC_CLASS="REFUSED_WITH_ARTIFACT"
+    SOUNIO_CC_DETAIL="output_artifact_exists:$out"
+    return 1
+  fi
+  sounio_expect_refusal "$rc" "$log" "$out" "$REFUSE_SENTINEL"
+}
+
+language_f256_refusal_self_test() {
+  local log="$TMP_DIR/refusal-selftest.log"
+  local out="$TMP_DIR/refusal-selftest.elf"
+  printf 'error: %s\n' "$REFUSE_SENTINEL" >"$log"
+  : >"$out"
+  if language_f256_expect_refusal 1 "$log" "$out"; then
+    note_fail "language_f256_refusal_accepts_empty_artifact"
+  else
+    note_pass "language_f256_refusal_rejects_empty_artifact"
+  fi
+  rm -f "$out"
+  if language_f256_expect_refusal 1 "$log" "$out"; then
+    note_pass "language_f256_refusal_accepts_clean_sentinel"
+  else
+    note_fail "language_f256_refusal_rejects_clean_sentinel"
+  fi
+}
+
 cat >"$TMP_DIR/lang_f256_arith.sio" <<'EOF'
 fn main() -> i32 with IO, Mut, Panic, Div {
     let x: f256 = 1.0
@@ -130,14 +160,17 @@ fn main() -> i32 with IO, Mut, Panic, Div {
 }
 EOF
 
+language_f256_refusal_self_test
+
 if [[ -x "$SOUC" ]]; then
-  set +e
-  "$SOUC" compile "$TMP_DIR/lang_f256_arith.sio" -o "$TMP_DIR/lang.elf" >"$TMP_DIR/lang.compile.log" 2>&1
-  set -e
-  if grep -Fq "$REFUSE_SENTINEL" "$TMP_DIR/lang.compile.log"; then
+  lang_rc=0
+  sounio_capture_rc lang_rc "$TMP_DIR/lang.compile.log" -- \
+    "$SOUC" compile "$TMP_DIR/lang_f256_arith.sio" -o "$TMP_DIR/lang.elf"
+  if language_f256_expect_refusal "$lang_rc" "$TMP_DIR/lang.compile.log" "$TMP_DIR/lang.elf"; then
     note_pass "language_f256_arith_still_fail_closed"
   else
     note_fail "language_f256_arith_fail_closed_regression"
+    echo "refusal: $(sounio_refusal_reason)" >&2
     tail -30 "$TMP_DIR/lang.compile.log" >&2 || true
   fi
 
