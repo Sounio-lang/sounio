@@ -1,0 +1,362 @@
+// Signed integers with dynamically sized magnitudes. Each result owns its
+// allocation. Inputs are borrowed, including copies stored in a HeapVec.
+// Release each result once with big_free after its last use. Zero owns no memory.
+//
+// Word zero is the signed limb count. Little-endian limbs use 30 bits so a
+// multiply, accumulated digit and carry fit in signed i64. Only private
+// builders write limbs. A normalized nonzero number has a nonzero top limb.
+pub struct BigInt { data: *mut i64 }
+pub struct BigDivRes { pub q: BigInt, pub r: BigInt }
+
+fn zero() -> BigInt {
+    BigInt { data: 0 as *mut i64 }
+}
+
+pub fn big_free(x: BigInt) with Alloc {
+    if (x.data as i64) != 0 { heap_free(x.data as *mut i8) }
+}
+
+fn buffer(n: i64) -> BigInt with Alloc, Panic {
+    assert(n > 0 && n < 1152921504606846975)
+    let data = heap_alloc((n + 1) * 8) as *mut i64
+    assert((data as i64) != 0)
+    BigInt { data: data }
+}
+
+fn size(x: BigInt) -> i64 {
+    if (x.data as i64) == 0 { return 0 }
+    let n = read_i64(x.data, 0)
+    if n < 0 { return 0 - n }
+    n
+}
+
+pub fn big_is_zero(x: BigInt) -> bool {
+    (x.data as i64) == 0
+}
+
+fn negative(x: BigInt) -> bool {
+    if big_is_zero(x) { return false }
+    read_i64(x.data, 0) < 0
+}
+
+fn finish(x: BigInt, count: i64, neg: bool) -> BigInt with Alloc, Mut {
+    var n = count
+    while n > 0 {
+        if read_i64(x.data, n) != 0 { break }
+        n = n - 1
+    }
+    if n == 0 {
+        big_free(x)
+        return zero()
+    }
+    write_i64(x.data, 0, if neg { 0 - n } else { n })
+    x
+}
+
+pub fn big_from_i64(value: i64) -> BigInt with Alloc, Mut, Panic, Div {
+    if value == 0 { return zero() }
+    let x = buffer(3)
+    // Work in the negative half of the range to include INT64_MIN.
+    var v = if value > 0 { 0 - value } else { value }
+    var i: i64 = 0
+    while v != 0 {
+        i = i + 1
+        let q = v / 1073741824
+        write_i64(x.data, i, q * 1073741824 - v)
+        v = q
+    }
+    finish(x, i, value < 0)
+}
+
+fn magnitude_cmp(a: BigInt, b: BigInt) -> i64 {
+    var i = size(a)
+    if i < size(b) { return -1 }
+    if i > size(b) { return 1 }
+    while i > 0 {
+        let x = read_i64(a.data, i)
+        let y = read_i64(b.data, i)
+        if x < y { return -1 }
+        if x > y { return 1 }
+        i = i - 1
+    }
+    0
+}
+
+pub fn big_cmp(a: BigInt, b: BigInt) -> i64 {
+    if negative(a) != negative(b) {
+        if negative(a) { return -1 }
+        return 1
+    }
+    let cmp = magnitude_cmp(a, b)
+    if negative(a) { return 0 - cmp }
+    cmp
+}
+
+pub fn big_eq(a: BigInt, b: BigInt) -> bool {
+    big_cmp(a, b) == 0
+}
+
+fn combine(a: BigInt, b: BigInt, subtract: bool, neg: bool) -> BigInt with Alloc, Mut, Panic {
+    // The caller orders operands by magnitude.
+    let n = size(a)
+    let m = size(b)
+    if n == 0 { return zero() }
+    let x = buffer(n + 1)
+    var carry: i64 = 0
+    var i: i64 = 1
+    while i <= n {
+        var v = read_i64(a.data, i) + carry
+        if i <= m {
+            let digit = read_i64(b.data, i)
+            if subtract { v = v - digit } else { v = v + digit }
+        }
+        carry = 0
+        if v < 0 { v = v + 1073741824; carry = -1 }
+        if v >= 1073741824 { v = v - 1073741824; carry = 1 }
+        write_i64(x.data, i, v)
+        i = i + 1
+    }
+    write_i64(x.data, n + 1, carry)
+    finish(x, n + 1, neg)
+}
+
+pub fn big_neg(x: BigInt) -> BigInt with Alloc, Mut, Panic {
+    combine(x, zero(), false, !negative(x))
+}
+
+fn signed_add(a: BigInt, b: BigInt, flip: bool) -> BigInt with Alloc, Mut, Panic {
+    let sa = negative(a)
+    let sb = negative(b) != flip
+    if magnitude_cmp(a,b) < 0 { return combine(b, a, sa != sb, sb) }
+    combine(a, b, sa != sb, sa)
+}
+
+pub fn big_add(a: BigInt, b: BigInt) -> BigInt with Alloc, Mut, Panic {
+    signed_add(a, b, false)
+}
+
+pub fn big_sub(a: BigInt, b: BigInt) -> BigInt with Alloc, Mut, Panic {
+    signed_add(a, b, true)
+}
+
+pub fn big_mul(a: BigInt, b: BigInt) -> BigInt with Alloc, Mut, Panic {
+    let n = size(a)
+    let m = size(b)
+    if n == 0 || m == 0 { return zero() }
+    let x = buffer(n + m)
+    var i: i64 = 1
+    while i <= n {
+        var carry: i64 = 0
+        var j: i64 = 1
+        while j <= m {
+            let k = i + j - 1
+            let v = read_i64(x.data,k) + read_i64(a.data,i) * read_i64(b.data,j) + carry
+            write_i64(x.data, k, v & 1073741823)
+            carry = v >> 30
+            j = j + 1
+        }
+        write_i64(x.data, i + m, carry)
+        i = i + 1
+    }
+    finish(x, n + m, negative(a) != negative(b))
+}
+
+// Shift in one dividend bit. Before the shift r < b, so at most one
+// subtraction is needed. The high carry stays in a register.
+fn step(r: BigInt, b: BigInt, n: i64, bit: i64) -> i64 with Mut {
+    var carry = bit
+    var i: i64 = 1
+    while i <= n {
+        let t = read_i64(r.data, i) * 2 + carry
+        write_i64(r.data, i, t & 1073741823)
+        carry = t >> 30
+        i = i + 1
+    }
+    if carry == 0 {
+        i = n
+        while i > 0 {
+            let d = read_i64(r.data, i) - read_i64(b.data, i)
+            if d < 0 { return 0 }
+            if d > 0 { break }
+            i = i - 1
+        }
+    }
+    i = 1
+    var borrow: i64 = 0
+    while i <= n {
+        var d = read_i64(r.data, i) - read_i64(b.data, i) - borrow
+        borrow = 0
+        if d < 0 { d = d + 1073741824; borrow = 1 }
+        write_i64(r.data, i, d)
+        i = i + 1
+    }
+    1
+}
+
+// Floor division: a == b*q + r, with r zero or the same sign as b.
+pub fn big_divmod(a: BigInt, b: BigInt) -> BigDivRes with Alloc, Mut, Panic {
+    let n = size(a)
+    let m = size(b)
+    assert(m != 0)
+    if n == 0 { return BigDivRes { q: zero(), r: zero() } }
+    let q = buffer(n + 1)
+    let r = buffer(m)
+    var i = n
+    while i > 0 {
+        let digit = read_i64(a.data, i)
+        var v: i64 = 0
+        var j: i64 = 30
+        while j > 0 {
+            j = j - 1
+            v = v * 2 + step(r, b, m, (digit >> j) & 1)
+        }
+        write_i64(q.data, i, v)
+        i = i - 1
+    }
+    let flip = negative(a) != negative(b)
+    var rem = finish(r, m, negative(b))
+    if flip && !big_is_zero(rem) {
+        let adjusted = big_sub(b, rem)
+        big_free(rem)
+        rem = adjusted
+        i = 1
+        while read_i64(q.data, i) == 1073741823 {
+            write_i64(q.data, i, 0)
+            i = i + 1
+        }
+        write_i64(q.data, i, read_i64(q.data, i) + 1)
+    }
+    let quot = finish(q, n + 1, flip)
+    BigDivRes { q: quot, r: rem }
+}
+
+pub fn big_floordiv(a: BigInt, b: BigInt) -> BigInt with Alloc, Mut, Panic {
+    let qr = big_divmod(a,b)
+    big_free(qr.r)
+    qr.q
+}
+
+pub fn big_mod(a: BigInt, b: BigInt) -> BigInt with Alloc, Mut, Panic {
+    let qr = big_divmod(a,b)
+    big_free(qr.q)
+    qr.r
+}
+
+pub fn big_gcd(a: BigInt, b: BigInt) -> BigInt with Alloc, Mut, Panic {
+    var x = combine(a, zero(), false, false)
+    var y = combine(b, zero(), false, false)
+    while !big_is_zero(y) {
+        let r = big_mod(x,y)
+        big_free(x)
+        x = y
+        y = r
+    }
+    x
+}
+
+pub fn big_pow10(n: i64) -> BigInt with Alloc, Mut, Panic, Div {
+    assert(n >= 0)
+    var result = big_from_i64(1)
+    var power = big_from_i64(10)
+    var k = n
+    while k > 0 {
+        if (k & 1) == 1 {
+            let product = big_mul(result, power)
+            big_free(result)
+            result = product
+        }
+        k = k >> 1
+        if k > 0 {
+            let square = big_mul(power, power)
+            big_free(power)
+            power = square
+        }
+    }
+    big_free(power)
+    result
+}
+
+pub fn big_fits_i64(x: BigInt) -> bool {
+    let n = size(x)
+    if n < 3 { return true }
+    if n > 3 { return false }
+    let top = read_i64(x.data, 3)
+    if top < 8 { return true }
+    top == 8 && negative(x) && read_i64(x.data, 2) == 0 && read_i64(x.data, 1) == 0
+}
+
+pub fn big_to_i64(x: BigInt) -> i64 with Panic {
+    assert(big_fits_i64(x))
+    var value: i64 = 0
+    var i = size(x)
+    while i > 0 {
+        value = value * 1073741824 - read_i64(x.data, i)
+        i = i - 1
+    }
+    if negative(x) { return value }
+    0 - value
+}
+
+// Retain 53 significant bits and round once, ties to even. Refuse infinity.
+pub fn big_to_f64(x: BigInt) -> f64 with Panic {
+    var i = size(x)
+    assert(i <= 35)
+    var mantissa: i64 = 0
+    var bits: i64 = 0
+    var guard = false
+    var sticky = false
+    while i > 0 {
+        let digit = read_i64(x.data, i)
+        var j: i64 = 30
+        while j > 0 {
+            j = j - 1
+            let bit = (digit >> j) & 1
+            if bits > 0 || bit != 0 {
+                bits = bits + 1
+                if bits <= 53 { mantissa = mantissa * 2 + bit }
+                if bits == 54 { guard = bit != 0 }
+                if bits > 54 && bit != 0 { sticky = true }
+            }
+        }
+        i = i - 1
+    }
+    if guard && (sticky || (mantissa & 1) != 0) { mantissa = mantissa + 1 }
+    assert(bits < 1024 || (bits == 1024 && mantissa < 9007199254740992))
+    var result = mantissa as f64
+    while bits > 53 {
+        result = result * 2.0
+        bits = bits - 1
+    }
+    if negative(x) { return 0.0 - result }
+    result
+}
+
+// Parse an optional sign and decimal digits without narrowing through i64.
+// Nine decimal digits fit in one limb. Reserve once, then update in place.
+pub fn big_from_decimal(text: string) -> BigInt with Alloc, Mut, Panic, Div {
+    let length = str_len(text) as i64
+    assert(length > 0)
+    let first = str_char_at(text, 0) as i64
+    var i: i64 = 0
+    if first == 45 || first == 43 { i = 1 }
+    assert(i < length)
+    let x = buffer((length - i) / 9 + 1)
+    var n: i64 = 0
+    while i < length {
+        var carry = (str_char_at(text, i) as i64) - 48
+        assert(carry >= 0 && carry <= 9)
+        var j: i64 = 1
+        while j <= n {
+            let v = read_i64(x.data,j) * 10 + carry
+            write_i64(x.data, j, v & 1073741823)
+            carry = v >> 30
+            j = j + 1
+        }
+        if carry > 0 {
+            n = n + 1
+            write_i64(x.data, n, carry)
+        }
+        i = i + 1
+    }
+    finish(x, n, first == 45)
+}
