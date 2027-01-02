@@ -185,7 +185,7 @@ For example, [forwardchain.sio](forwardchain.sio) returns 79 for the
 captured value 42 and ordered arguments 3 and 7. The forwarder is
 
 ```sio
-fn invoke(f: fn(i64,i64) -> i64, x:i64, y:i64) -> i64 {
+fn invoke(f: fn(i64,i64) -> i64 with (), x:i64, y:i64) -> i64 {
     let g = f
     let h = g
     h(x,y)
