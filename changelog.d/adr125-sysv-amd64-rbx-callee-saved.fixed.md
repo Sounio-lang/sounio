@@ -1,0 +1,1 @@
+Preserve System V AMD64 callee-saved `rbx` across `native_v2` `x86_64` function prologues/epilogues and leaf builtins (`frame.sio`, `codegen.sio`, `codegen_x86_linux.sio`), and add a 2,000-vector canary gate (`madaros_sysv_rbx_callee_saved_abi_gate.sh`). (ADR-125)
