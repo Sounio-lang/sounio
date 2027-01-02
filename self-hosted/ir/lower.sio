@@ -3420,6 +3420,38 @@ fn lower_unit_float_type_known(te: &TypeExpr) -> bool with Mut, Panic, Div {
     }
 }
 
+// `type V2 = [f64; 2]` (or `[Real; 2]`, `Seq<f64>`, an alias of such an alias):
+// names whose target lower_type_expr_is_array_of_f64 accepts, per declaring
+// module, filled by lower_use_modules_collect. Only the element kind is
+// resolved through the alias; the length and layout classifiers still read
+// the spelling (docs/compiler/KNOWN_LIMITATIONS.md).
+var LOWER_F64_ARRAY_ALIAS_COUNT: i64 = 0
+var LOWER_F64_ARRAY_ALIAS_MODULE_ID: [i64; 256] = [0 - 1; 256]
+var LOWER_F64_ARRAY_ALIAS_NAME_ID: [i64; 256] = [0; 256]
+
+fn lower_f64_array_alias_known(n: Name, module_id: i64) -> bool with Mut, Panic, Div {
+    if LOWER_F64_ARRAY_ALIAS_COUNT == 0 || n.len <= 0 { return false }
+    let id = ir_intern_name(n)
+    var i: i64 = 0
+    while i < LOWER_F64_ARRAY_ALIAS_COUNT {
+        if LOWER_F64_ARRAY_ALIAS_MODULE_ID[i as usize] == module_id && LOWER_F64_ARRAY_ALIAS_NAME_ID[i as usize] == id { return true }
+        i = i + 1
+    }
+    false
+}
+
+fn lower_f64_array_alias_note(n: Name, module_id: i64) with Mut, Panic, Div {
+    if n.len <= 0 || lower_f64_array_alias_known(n, module_id) { return }
+    if LOWER_F64_ARRAY_ALIAS_COUNT >= 256 {
+        // Refuse the compilation rather than lower the 257th alias as integers.
+        LOWER_UNIT_FLOAT_OVERFLOWED = true
+        return
+    }
+    LOWER_F64_ARRAY_ALIAS_MODULE_ID[LOWER_F64_ARRAY_ALIAS_COUNT as usize] = module_id
+    LOWER_F64_ARRAY_ALIAS_NAME_ID[LOWER_F64_ARRAY_ALIAS_COUNT as usize] = ir_intern_name(n)
+    LOWER_F64_ARRAY_ALIAS_COUNT = LOWER_F64_ARRAY_ALIAS_COUNT + 1
+}
+
 // #2504: the `.value` kind (lower_type_expr_knowledge_value_float: 1 float,
 // 0 integer, 2 unknown payload) of a struct field declared `Knowledge<T>`,
 // keyed by interned (struct name, field name). Read by
@@ -3741,6 +3773,7 @@ var LOWER_USE_MODULE_OVERFLOWED: bool = false
 
 pub fn lower_use_module_reset() with Mut {
     LOWER_UNIT_FLOAT_COUNT = 0
+    LOWER_F64_ARRAY_ALIAS_COUNT = 0
     LOWER_UNIT_FLOAT_OVERFLOWED = false
     LOWER_USE_MODULE_COUNT = 0
     LOWER_USE_MODULE_OVERFLOWED = false
@@ -3869,6 +3902,7 @@ pub fn lower_use_modules_collect(items: &Option<Box<ItemList>>, module_id: i64) 
     // set before any call site is resolved.
     lower_impl_methods_collect(items)
     lower_kn_alias_collect(items)
+    let saved_alias_module_id = LOWER_CURRENT_MODULE_ID
     var current = items
     while true {
         match *current {
@@ -3967,6 +4001,46 @@ pub fn lower_use_modules_collect(items: &Option<Box<ItemList>>, module_id: i64) 
             _ => break
         }
     }
+    // The lowerer classifies a type by its spelling and has no alias
+    // resolution, so `type Real = f64` was an unknown named type: a parameter,
+    // return type, field, array element or global declared with it was lowered
+    // as an integer word and `x + x` added the IEEE-754 bit patterns. An alias
+    // whose target has the f64 representation (f64, f32, a unit, a refinement
+    // of one of those, or another such alias) is registered beside the units,
+    // which is where lower_type_expr_is_f64 already looks; an alias of an
+    // array of such elements is registered for lower_type_expr_is_array_of_f64.
+    // Runs after the loop above so every unit and every shadowing declaration
+    // of this module is known. Repeated until a pass registers nothing new, so
+    // an alias chain resolves whatever its length and declaration order.
+    LOWER_CURRENT_MODULE_ID = module_id
+    var alias_grew = true
+    while alias_grew {
+        let alias_before = LOWER_UNIT_FLOAT_COUNT + LOWER_F64_ARRAY_ALIAS_COUNT
+        var alias_cur = items
+        var alias_more = true
+        while alias_more {
+            match *alias_cur {
+                Some(alist) => {
+                    if (*alist).head.kind == ItemKind::ItemTypeAlias {
+                        match (*alist).head.type_alias_ty {
+                            Some(target) => {
+                                if lower_type_expr_is_f64(&(*target)) {
+                                    lower_unit_float_note((*alist).head.name, module_id)
+                                } else if lower_type_expr_is_array_of_f64(&(*target)) {
+                                    lower_f64_array_alias_note((*alist).head.name, module_id)
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                    alias_cur = &(*alist).tail
+                }
+                None => { alias_more = false }
+            }
+        }
+        alias_grew = LOWER_UNIT_FLOAT_COUNT + LOWER_F64_ARRAY_ALIAS_COUNT > alias_before
+    }
+    LOWER_CURRENT_MODULE_ID = saved_alias_module_id
 }
 
 
@@ -12892,6 +12966,20 @@ fn lower_cast_type_is_i64(ct: &Option<Box<TypeExpr>>) -> bool with Mut, Panic, D
 }
 
 fn lower_type_expr_is_f64(te: &TypeExpr) -> bool with Mut, Panic, Div {
+    // `{ p: f64 | p >= 0.0 }` is its base type at run time. It is not a
+    // TypeNamed, so it used to answer false here and a parameter declared with
+    // it was lowered as an integer word.
+    if (*te).kind == TypeExprKind::TypeRefinement {
+        match (*te).refinement_info {
+            Some(ri) => {
+                match (*ri).base_type {
+                    Some(bt) => { return lower_type_expr_is_f64(&(*bt)) }
+                    None => { return false }
+                }
+            }
+            None => { return false }
+        }
+    }
     if (*te).kind != TypeExprKind::TypeNamed { return false }
     if ir_name_eq_lit(ir_path_first_name((*te).path), "Unobserved") {
         match (*te).type_args {
@@ -13265,7 +13353,13 @@ fn lower_name_is_i64_type(n: Name) -> bool with Div {
 // `f64` or `f32` as a type NAME (the backend carries f32 as f64; see
 // lower_type_expr_is_f64). Used to read the pointee of a `&f64` / `&!f64`
 // local, whose struct_types slot holds the inner named type.
-fn lower_name_is_f64_scalar_type(n: Name) -> bool with Div {
+fn lower_name_is_f64_scalar_type(n: Name) -> bool with Mut, Panic, Div {
+    // A unit or an f64 alias is the same f64 word, by the rule
+    // lower_unit_float_type_known applies to a by-value type: `*x` for
+    // `x: &Real` or `x: &kg` is a float read.
+    let unit_module_id = lower_effective_current_module_id()
+    if lower_unit_float_name_known(n, unit_module_id) { return true }
+    if lower_builtin_unit_name(n) && !lower_unit_shadowed(n, unit_module_id) { return true }
     if n.len != 3 { return false }
     if n.buf[0] != 102 as i8 { return false }   // 'f'
     let is_64 = n.buf[1] == 54 as i8 && n.buf[2] == 52 as i8
@@ -13876,6 +13970,8 @@ fn lower_type_expr_is_array_of_f64(te: &TypeExpr) -> bool with Mut, Panic, Div {
                 Some(args) => { return lower_type_expr_is_f64(&(*args).head) }
             }
         }
+        // An alias of an array of floats, registered by lower_use_modules_collect.
+        if lower_f64_array_alias_known(ir_path_first_name((*te).path), lower_effective_current_module_id()) { return true }
     }
     if (*te).kind != TypeExprKind::TypeArray { return false }
     match (*te).inner {

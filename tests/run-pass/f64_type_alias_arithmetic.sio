@@ -1,0 +1,155 @@
+//@ run-pass
+//@ requires: madaros
+//@ expect-stdout-contains: f64 type alias arithmetic: OK
+//
+// `type Real = f64` is transparent to the checker, so arithmetic on a value
+// whose declared type is the alias must be float arithmetic. The lowerer
+// classifies a type by its spelling and matched only f64, f32 and unit names:
+// a parameter, return type, field, array element or global typed by the alias
+// was an integer word, and `x + x` added the IEEE-754 bit patterns (1.5 + 1.5
+// gave the bits of +inf, 9218868437227405312, instead of those of 3.0,
+// 4613937818241073152). A refinement of f64 had the same defect with no alias
+// involved. Every case compares the alias-typed computation with the same
+// computation written in plain f64, by bit pattern; a failing case prints its
+// number and main returns 1.
+
+type Real = f64
+type Scalar = Real
+type Single = f32
+type Prob = { p: f64 | p >= 0.0 }
+type V2 = [f64; 2]
+type W2 = [Real; 2]
+type Idx = i64
+
+let GA: Real = 1.5
+var GB: Real = 1.5
+
+struct PA { a: Real, b: Real }
+struct PF { a: f64, b: f64 }
+
+fn a_add(x: Real, y: Real) -> Real { x + y }
+fn f_add(x: f64, y: f64) -> f64 { x + y }
+fn a_sub(x: Real, y: Real) -> Real { x - y }
+fn f_sub(x: f64, y: f64) -> f64 { x - y }
+fn a_mul(x: Real, y: Real) -> Real { x * y }
+fn f_mul(x: f64, y: f64) -> f64 { x * y }
+fn a_div(x: Real, y: Real) -> Real with Div { x / y }
+fn f_div(x: f64, y: f64) -> f64 with Div { x / y }
+fn a_neg(x: Real) -> Real { -x }
+fn f_neg(x: f64) -> f64 { -x }
+fn a_lt(x: Real, y: Real) -> i64 { if x < y { 1 } else { 0 } }
+fn f_lt(x: f64, y: f64) -> i64 { if x < y { 1 } else { 0 } }
+fn a_toi(x: Real) -> i64 { x as i64 }
+fn a_mk(x: f64) -> Real { x }
+fn a2_add(x: Scalar, y: Scalar) -> Scalar { x + y }
+fn s_add(x: Single, y: Single) -> Single { x + y }
+fn p_add(x: f32, y: f32) -> f32 { x + y }
+fn a_mixed(x: Real, k: f64) -> f64 { x * k + 1.0 }
+fn f_mixed(x: f64, k: f64) -> f64 { x * k + 1.0 }
+fn a_field(p: PA) -> f64 { p.a + p.b }
+fn f_field(p: PF) -> f64 { p.a + p.b }
+fn a_mkp(x: f64) -> PA { PA { a: x, b: x } }
+fn a_elems(xs: [Real; 2]) -> f64 { xs[0] + xs[1] }
+fn a_fill(x: f64) -> [Real; 2] { [x, x] }
+fn r_add(x: Prob, y: Prob) -> f64 { x + y }
+fn d_add(x: { p: f64 | p >= 0.0 }, y: f64) -> f64 { x + y }
+fn ref_add(x: &Real, y: &Real) -> f64 { *x + *y }
+fn ref_lt(x: &Real, y: &Real) -> i64 { if *x < *y { 1 } else { 0 } }
+fn v_sum(v: V2) -> f64 { v[0] + v[1] }
+fn v_mk(x: f64) -> V2 { [x, x] }
+fn w_sum(v: W2) -> Real { v[0] + v[1] }
+fn i_add(x: Idx, y: Idx) -> Idx { x + y }
+
+fn same(x: f64, y: f64) -> bool { f64_to_bits(x) == f64_to_bits(y) }
+
+fn main() -> i32 with IO, Mut, Div, Panic {
+    var bad: i64 = 0
+
+    // 1-5: the arithmetic operators on alias-typed parameters. The operands
+    // of case 3 are subnormal (bit word 2024): the float product underflows
+    // to 0.0, while a product of the two bit words is 4096576 and does not
+    // trap on overflow the way the bit words of ordinary values do.
+    if !same(a_add(1.5, 1.5), f_add(1.5, 1.5)) { println(1); bad = bad + 1 }
+    if !same(a_sub(4.5, 1.5), f_sub(4.5, 1.5)) { println(2); bad = bad + 1 }
+    let tiny: f64 = 1.0e-300 * 1.0e-20
+    if !same(a_mul(tiny, tiny), f_mul(tiny, tiny)) { println(3); bad = bad + 1 }
+    if !same(a_div(4.5, 1.5), f_div(4.5, 1.5)) { println(4); bad = bad + 1 }
+    if !same(a_neg(1.5), f_neg(1.5)) { println(5); bad = bad + 1 }
+
+    // 6-7: two negatives order one way as floats and the other way as the
+    // signed integers their bit words are.
+    if a_lt(-1.5, -0.5) != f_lt(-1.5, -0.5) { println(6); bad = bad + 1 }
+    if a_lt(-0.5, -1.5) != f_lt(-0.5, -1.5) { println(7); bad = bad + 1 }
+
+    // 8-9: casts out of and into the alias.
+    if a_toi(3.75) != 3 { println(8); bad = bad + 1 }
+    let n: i64 = 3
+    let from_int: f64 = n as Real
+    if !same(from_int, 3.0) { println(9); bad = bad + 1 }
+
+    // 10: alias as a return type, used by the caller.
+    let r10: f64 = a_mk(1.5) + a_mk(1.5)
+    if !same(r10, 3.0) { println(10); bad = bad + 1 }
+
+    // 11: local annotated with the alias, no literal initialiser.
+    let c: Real = a_mk(1.5)
+    let r11: f64 = c + c
+    if !same(r11, 3.0) { println(11); bad = bad + 1 }
+
+    // 12: alias of an alias.
+    if !same(a2_add(1.5, 1.5), 3.0) { println(12); bad = bad + 1 }
+
+    // 13: alias of f32.
+    let h: f32 = 1.5 as f32
+    if !same(s_add(h, h) as f64, p_add(h, h) as f64) { println(13); bad = bad + 1 }
+
+    // 14: alias operand mixed with plain f64 and a literal (an ordinary
+    // multiplication, 1.5 * 2.0 + 1.0).
+    if !same(a_mixed(1.5, 2.0), f_mixed(1.5, 2.0)) { println(14); bad = bad + 1 }
+
+    // 15: struct fields typed by the alias, read in another function.
+    if !same(a_field(a_mkp(1.5)), f_field(PF { a: 1.5, b: 1.5 })) { println(15); bad = bad + 1 }
+
+    // 16: array element type.
+    if !same(a_elems(a_fill(1.5)), 3.0) { println(16); bad = bad + 1 }
+
+    // 17-18: module-level globals typed by the alias, used at run time.
+    let ga = GA
+    let r17: f64 = ga + ga
+    if !same(r17, 3.0) { println(17); bad = bad + 1 }
+    GB = GB + 1.5
+    let r18: f64 = GB
+    if !same(r18, 3.0) { println(18); bad = bad + 1 }
+
+    // 19-20: a refinement of f64, through an alias and written in place.
+    let pr: Prob = 1.5
+    if !same(r_add(pr, pr), 3.0) { println(19); bad = bad + 1 }
+    if !same(d_add(1.5, 1.5), 3.0) { println(20); bad = bad + 1 }
+
+    // 21-22: dereference of a reference to the alias.
+    let pos: f64 = 1.5
+    let m: f64 = -1.5
+    let q: f64 = -0.5
+    if !same(ref_add(&pos, &pos), 3.0) { println(21); bad = bad + 1 }
+    if ref_lt(&m, &q) != 1 { println(22); bad = bad + 1 }
+
+    // 23-25: an alias of an array of floats as a parameter and a return type,
+    // and an array of the scalar alias behind another alias.
+    let arr: [f64; 2] = [1.5, 1.5]
+    if !same(v_sum(arr), 3.0) { println(23); bad = bad + 1 }
+    let made = v_mk(1.5)
+    let r24: f64 = made[0] + made[1]
+    if !same(r24, 3.0) { println(24); bad = bad + 1 }
+    if !same(w_sum(arr), 3.0) { println(25); bad = bad + 1 }
+
+    // 26: control -- an integer alias keeps integer arithmetic.
+    let i26: i64 = i_add(20, 22)
+    if i26 != 42 { println(26); bad = bad + 1 }
+
+    if bad != 0 {
+        println("f64 type alias arithmetic: FAILED (case numbers above)")
+        return 1
+    }
+    println("f64 type alias arithmetic: OK")
+    0
+}
