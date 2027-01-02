@@ -61,6 +61,57 @@ theorem position (ss : List Step) (live result : List Nat) (ok : run live ss = s
     · simpa [List.map_map, Function.comp_def] using ih _ ok
     · contradiction
 
+-- Each parameter scan contributes one hit for every assignment it follows.
+def hits (x : Nat) : List Step → Nat
+  | [] => 0
+  | s :: ss => (if x = s.1 then 1 else 0) + hits (rename s x) ss
+
+def total (xs : List Nat) (ss : List Step) := (xs.map (fun x => hits x ss)).sum
+
+theorem total_step (xs : List Nat) (s : Step) (ss : List Step) :
+    total xs (s :: ss) = xs.count s.1 + total (xs.map (rename s)) ss := by
+  induction xs with
+  | nil => simp [total]
+  | cons x xs ih =>
+    unfold total at *
+    simp only [List.map_cons, List.sum_cons, ih, List.count_cons]
+    rw [hits]
+    by_cases h : x = s.1 <;> simp [h] <;> omega
+
+theorem count_live (xs : List Nat) (x : Nat) (d : xs.Nodup) :
+    xs.count x = if x ∈ xs then 1 else 0 := by
+  induction xs with
+  | nil => simp
+  | cons y ys ih =>
+    obtain ⟨absent, rest⟩ := List.nodup_cons.mp d
+    by_cases h : y = x
+    · subst y
+      simp [ih rest, absent]
+    · simp [ih rest, h, Ne.symm h]
+
+def freshTrace (xs : List Nat) : List Step → Prop
+  | [] => True
+  | s :: ss => s.2 ∉ xs ∧ freshTrace (xs.map (rename s)) ss
+
+theorem scan_exact (ss : List Step) (xs : List Nat) (d : xs.Nodup)
+    (fresh : freshTrace xs ss) :
+    total xs ss ≤ ss.length ∧ (total xs ss = ss.length ↔ (run xs ss).isSome) := by
+  induction ss generalizing xs with
+  | nil =>
+    have z : total xs [] = 0 := by
+      clear fresh d
+      induction xs with
+      | nil => rfl
+      | cons a l ih => unfold total at *; simp only [List.map_cons, List.sum_cons, ih]; rfl
+    simp [z, run]
+  | cons s ss ih =>
+    rw [freshTrace] at fresh
+    have tail := ih _ (renamed_distinct xs s fresh.1 d) fresh.2
+    rw [total_step, count_live xs _ d, List.length_cons, run]
+    by_cases h : s.1 ∈ xs
+    · simp [h, fresh.1, ← tail.2]; omega
+    · simp [h]; omega
+
 -- Independent state updates in statement order. The compiler instead
 -- traverses all statements once per parameter and counts matched steps.
 def row (source target : Nat) (order : List Nat) : Bool :=
@@ -73,3 +124,6 @@ end LinearForwardAlias
 #print axioms LinearForwardAlias.renamed_distinct
 #print axioms LinearForwardAlias.preserve
 #print axioms LinearForwardAlias.position
+#print axioms LinearForwardAlias.total_step
+#print axioms LinearForwardAlias.count_live
+#print axioms LinearForwardAlias.scan_exact

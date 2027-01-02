@@ -205,7 +205,10 @@ Run `bash scripts/ci/linear_forward_alias_gate.sh --native` or use
 `--arm64`. [LinearForwardAlias.lean](../../../formal/LinearForwardAlias.lean)
 updates the ordered list of names one statement at a time and proves
 preservation of distinctness, length and position across arbitrary valid
-sequences. The gate compares 60 generated programs with this reference
+sequences. The theorem `scan_exact` relates the per-parameter hit count
+to those updates. With distinct inputs and no destination overwriting a
+live name, the count equals the number of steps exactly when every
+source was live at its step. The gate compares 60 generated programs with this reference
 and checks additional rejection and execution cases. The correspondence
 between AST names and Lean identifiers is tested on these examples.
 

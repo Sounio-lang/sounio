@@ -3,6 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 source scripts/lib/gate_assert.sh
+source scripts/lib/classify_compile.sh
 gate_name linear_forward_alias
 source scripts/lib/resolve_souc.sh
 sounio_require_souc
@@ -24,7 +25,7 @@ version=$(sed 's/.*:v//' formal/lean-toolchain)
 lean4 -o "$tmp/LinearForwardAlias.olean" formal/LinearForwardAlias.lean | tee "$tmp/audit"
 require_nonempty_file "$tmp/audit" "empty Lean report for LinearForwardAlias"
 reports=$(count_matches "^'LinearForwardAlias\." "$tmp/audit")
-[[ $reports -eq 6 ]] || gate_fail "expected 6 LinearForwardAlias axiom reports, got $reports"
+[[ $reports -eq 9 ]] || gate_fail "expected 9 LinearForwardAlias axiom reports, got $reports"
 if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/audit";then exit 1;fi
 cat >"$tmp/rows.lean" <<'LEAN'
 import LinearForwardAlias
@@ -52,8 +53,9 @@ test_client() {
         printf %s "${2:-79}" | cmp - "$tmp/out" || fail
         passed=$((passed+1))
     else
-        [[ $1 == false && ! -e "$tmp/run" ]] || fail
-        grep -Fq "error[${2:-E009}]" "$tmp/log" || fail
+        local rc=$?
+        [[ $1 == false && $rc == 1 && ! -e "$tmp/run" ]] || fail
+        sounio_expect_refusal "$rc" "$tmp/log" "$tmp/run" "${2:-E009}" || fail
         if [[ $# == 1 ]];then grep -Fq 'a closure with linear captures' "$tmp/log" || fail;fi
         rejected=$((rejected+1))
     fi
