@@ -6995,9 +6995,18 @@ fn tc_effect_violation(tok: i64, callee_eff: i64, caller_eff: i64) -> i64 with I
     return 0
 }
 
+// Generated extern stubs and the native prelude can overstate effects
+// (malloc forwards to heap_alloc). Check imported source declarations.
+fn check_source_call_effects(fi: i64) -> bool with Mut, Panic {
+    if (FN_EFFECTS[CURRENT_FN as usize] & 2048) == 0 { return true }
+    return FN_NS[fi as usize] < LMR_PRELUDE_SRC_START && FN_NS[CURRENT_FN as usize] < LMR_PRELUDE_SRC_START
+}
+
 // Call-site version — callee requires effects caller doesn't have.
 fn tc_effect_call_violation(tok: i64, callee_eff: i64, caller_eff: i64) -> i64 with IO, Mut, Panic {
-    if (FN_EFFECTS[CURRENT_FN as usize] & 2048) != 0 { return 0 }
+    // Keep the legacy import policy for effects other than IO. A resolved
+    // call across an IO boundary needs the same declaration in imported code.
+    if (FN_EFFECTS[CURRENT_FN as usize] & 2048) != 0 && ((callee_eff & 1) == 0 || (caller_eff & 1) != 0) { return 0 }
     tc_mark_failed()
     print("error[E035]: effect not declared in function signature at line ")
     print_int(TL[tok as usize])
@@ -28305,7 +28314,7 @@ fn compile_primary() with IO, Mut, Panic, Div {
                 let caller_eff = effect_call_mask(FN_EFFECTS[CURRENT_FN as usize])
                 let callee_is_import = (FN_EFFECTS[fi as usize] & 2048) != 0
                 let caller_is_import = (FN_EFFECTS[CURRENT_FN as usize] & 2048) != 0
-                if bitset_is_subset(callee_eff, caller_eff) == false && !(callee_is_import && caller_is_import) {
+                if bitset_is_subset(callee_eff, caller_eff) == false && check_source_call_effects(fi) {
                     tc_effect_call_violation(call_tok, callee_eff, caller_eff)
                 }
                 // Approx effect check (bit 18) — above & 1023 mask
@@ -33615,9 +33624,7 @@ fn compile_gpu_launch_stmt_x86() with IO, Mut, Panic, Div {
         if FN_ARITY[fi as usize] != argc { tc_wrong_arity(call_tok, FN_ARITY[fi as usize], argc) }
         let callee_eff = effect_call_mask(FN_EFFECTS[fi as usize])
         let caller_eff = effect_call_mask(FN_EFFECTS[CURRENT_FN as usize])
-        let gpu_callee_imp = (FN_EFFECTS[fi as usize] & 2048) != 0
-        let gpu_caller_imp = (FN_EFFECTS[CURRENT_FN as usize] & 2048) != 0
-        if bitset_is_subset(callee_eff, caller_eff) == false && !(gpu_callee_imp && gpu_caller_imp) {
+        if bitset_is_subset(callee_eff, caller_eff) == false && check_source_call_effects(fi) {
             tc_effect_call_violation(call_tok, callee_eff, caller_eff)
         }
         emit_kernel_dispatch_x86(fi, abi_argc)
@@ -51843,9 +51850,7 @@ fn compile_primary_a64() with IO, Mut, Panic, Div {
                 // like they "require" effects the caller lacks -> false effect errors.
                 let callee_eff = effect_call_mask(FN_EFFECTS[fi as usize])
                 let caller_eff = effect_call_mask(FN_EFFECTS[CURRENT_FN as usize])
-                let a64_callee_imp = (FN_EFFECTS[fi as usize] & 2048) != 0
-                let a64_caller_imp = (FN_EFFECTS[CURRENT_FN as usize] & 2048) != 0
-                if bitset_is_subset(callee_eff, caller_eff) == false && !(a64_callee_imp && a64_caller_imp) { tc_effect_call_violation(call_tok, callee_eff, caller_eff) }
+                if bitset_is_subset(callee_eff, caller_eff) == false && check_source_call_effects(fi) { tc_effect_call_violation(call_tok, callee_eff, caller_eff) }
                 // The three effects carried above the & 1023 mask are checked
                 // individually on the x86 path and were absent here, so a call
                 // needing Approx, Causal or NaturalityG2 from a caller that does
