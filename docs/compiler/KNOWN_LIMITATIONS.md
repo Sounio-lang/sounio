@@ -371,16 +371,16 @@ it fixes anything. Line numbers are as measured at `3868c1805`.
 
 ### KL-15 — `f256` surface and epistemic `f128`
 
-- Engine: `madaros`. **KL-15a partial CLOSED**: IEEE binary256 add/sub over
-  `F256Bits` in `stdlib/math/softfloat_f256.sio` (ladder `--stage v0f5`).
-  Residual: language `f256` arithmetic stays V0-E.4.1 fail-closed; fields,
-  params, arrays, printing, `Knowledge<f128>`, GUM over `f128`, and
-  `MeasuredF256` are not implemented. Consequence:
-  `benchmarks/chemistry/RESULTS.md` §7.7 stays blocked on a genuine reference
-  integration path.
-- Pin: `scripts/ci/madaros_f128_f256_ladder_gate.sh --stage v0f5` (add/sub);
-  `--stage v0e57` pins the `[f256; N]` refusal; `--stage v0e41` pins the
-  no-greenwash rule.
+- Engine: `madaros`. **KL-15a partial CLOSED**: IEEE binary256 add/sub
+  (ladder `--stage v0f5`) and mul/div (`--stage v0f6`) over `F256Bits` in
+  `stdlib/math/softfloat_f256.sio`. Residual: language `f256` arithmetic
+  stays V0-E.4.1 fail-closed; fields, params, arrays, printing, sqrt,
+  `Knowledge<f128>`, GUM over `f128`, and `MeasuredF256` are not implemented.
+  Consequence: `benchmarks/chemistry/RESULTS.md` §7.7 stays blocked on a
+  genuine reference integration path.
+- Pin: `scripts/ci/madaros_f128_f256_ladder_gate.sh --stage v0f5` (add/sub),
+  `--stage v0f6` (mul/div); `--stage v0e57` pins the `[f256; N]` refusal;
+  `--stage v0e41` pins the no-greenwash rule.
 
 ### KL-16 — Hessian Tier-4 on the seed
 
