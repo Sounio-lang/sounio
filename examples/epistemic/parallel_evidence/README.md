@@ -267,7 +267,11 @@ The ordinary borrow table still limits concurrent tracked slots. Loans
 use the existing dotted place names and fail if a full path cannot be
 represented. For a closure that calls `inspect(&b.group.left)`, moving
 `b.control` still permits the call. Moving `b.group.left` or `b.group`
-invalidates it (E039), including through an enclosing closure. A read
+invalidates it (E039), including through an enclosing closure.
+Creating an unused nested closure keeps its field reads private. Calling
+it from a wrapper carries the earlier creation time of the two closures.
+The loop check uses this time to detect observations from a previous
+generation of the owner. A read
 of the entire owner requires the entire owner to remain intact. Dynamic indices and indirect pointer
 dereferences do not identify independent fields.
 
