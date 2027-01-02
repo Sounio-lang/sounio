@@ -247,6 +247,12 @@ Usage:
                                       compile source to native ELF or GPU artifact
   madaros compile <source.sio|project-dir> [-o OUT]
                                       alias for build
+  madaros build <source.sio> -o OUT --emit-loss-ledger <path>
+                                      also write the loss ledger of the compilation,
+                                      bound to the ELF by SHA-256 (native backend)
+  madaros build <source.sio> -o OUT --max-loss=<grade>
+                                      refuse (error[E448], exit 1) when the ledger
+                                      composes above <grade>; nothing is written
   madaros run <source.sio|project-dir> [-- program-args...]
                                       compile to a temp ELF and run it
   madaros pkg <subcommand>...           package-manager commands
@@ -391,6 +397,74 @@ _science_engine_identity() {
 
 _science_raw_closure_supported() {
   grep -aqF -- '--science-boundary-closure' "$RAW_MADAROS"
+}
+
+# Pharos Live. A raw compiler that predates the loss ledger ignores options it
+# does not know: it would compile, exit 0, write no ledger and refuse nothing.
+# So before a ledger option is forwarded, the resolved binary must contain a
+# message that only a compiler implementing that option carries (its own usage
+# error for it). $1 is the option as the user wrote it.
+_loss_ledger_require_support() {
+  local opt="$1" marker
+  case "$opt" in
+    --emit-loss*) marker='--emit-loss-ledger requires a path' ;;
+    --max-loss*)  marker='is not a loss grade; the grades are loss-free' ;;
+    *) return 0 ;;
+  esac
+  if ! grep -aqF -- "$marker" "$RAW_MADAROS"; then
+    echo "error: madaros: $opt is not supported by the compiler binary $RAW_MADAROS" >&2
+    echo "error: madaros: that binary predates the loss ledger and would ignore the option; build a current compiler ('make build-madaros') or point MADAROS_RAW_BIN at one" >&2
+    return 2
+  fi
+}
+
+# Every loss-ledger option among the arguments before `--` must be supported by
+# the resolved binary.
+_loss_ledger_require_support_in() {
+  local arg
+  for arg in "$@"; do
+    [[ "$arg" == "--" ]] && break
+    case "$arg" in
+      --emit-loss*|--max-loss*) _loss_ledger_require_support "$arg" || return 2 ;;
+    esac
+  done
+}
+
+# With a loss-ledger option the raw compiler writes its files by rename and
+# removes what was at the output and ledger paths once it has accepted the
+# command line. This launcher removes the output before every build, so it must
+# apply the compiler's path rules first, or it would delete what the compiler
+# would have refused to touch: an existing output or ledger path must be a
+# regular file (not a symbolic link, a directory or a device), and the ledger
+# must not be the source or the output.
+_loss_ledger_check_paths() {
+  local src="$1" out="$2" ledger="$3"
+  local p what
+  for what in output ledger; do
+    p="$out"; [[ "$what" == "ledger" ]] && p="$ledger"
+    [[ -n "$p" ]] || continue
+    if [[ -L "$p" ]]; then
+      echo "error: madaros build: the $what path $p is a symbolic link; with a loss-ledger option the file is written by rename, which would replace the link and not its target" >&2
+      return 2
+    fi
+    if [[ -e "$p" && ! -f "$p" ]]; then
+      echo "error: madaros build: the $what path $p exists and is not a regular file; with a loss-ledger option the file is written by rename" >&2
+      return 2
+    fi
+  done
+  if [[ "$out" == "$src" || "$out" -ef "$src" ]]; then
+    echo "error: madaros build: the output path is the source file ($src)" >&2
+    return 2
+  fi
+  [[ -n "$ledger" ]] || return 0
+  if [[ "$ledger" == "$src" || "$ledger" -ef "$src" ]]; then
+    echo "error: madaros build: --emit-loss-ledger: the ledger path is the source file ($src); the ledger would overwrite it" >&2
+    return 2
+  fi
+  if [[ "$ledger" == "$out" || "$ledger" -ef "$out" ]]; then
+    echo "error: madaros build: --emit-loss-ledger: the ledger path is the output path ($out)" >&2
+    return 2
+  fi
 }
 
 _science_raw_closure_report() {
@@ -609,6 +683,9 @@ _parse_build_options() {
   BUILD_GPU_BINARY_FORMAT=""
   BUILD_GPU_LAUNCH_REPORT=0
   BUILD_EMIT_LEAN_CERT=""
+  BUILD_EMIT_LOSS_LEDGER=""
+  BUILD_MAX_LOSS=""
+  BUILD_MAX_LOSS_SEEN=0
   while [[ $# -gt 0 ]]; do
     case "$1" in
       -t|--target)
@@ -663,6 +740,42 @@ _parse_build_options() {
         BUILD_EMIT_LEAN_CERT="$2"
         shift 2
         ;;
+      --emit-loss-ledger)
+        # Pharos Live: the raw compiler writes the loss ledger of this
+        # compilation to the path and names the ELF in it by SHA-256. The raw
+        # compiler validates the path; this only forwards it.
+        if [[ $# -lt 2 || -z "${2:-}" || "${2:-}" == -* ]]; then
+          echo "error: madaros build: --emit-loss-ledger requires a path" >&2
+          return 2
+        fi
+        if [[ -n "$BUILD_EMIT_LOSS_LEDGER" ]]; then
+          echo "error: madaros build: --emit-loss-ledger given more than once" >&2
+          return 2
+        fi
+        BUILD_EMIT_LOSS_LEDGER="$2"
+        shift 2
+        ;;
+      --max-loss|--max-loss=*)
+        # Pharos Live: the raw compiler refuses the compilation with
+        # error[E448] (exit 1) when its loss ledger composes above the grade.
+        # The raw compiler validates the grade; this only forwards it.
+        if [[ "$BUILD_MAX_LOSS_SEEN" == "1" ]]; then
+          echo "error: madaros build: --max-loss given more than once" >&2
+          return 2
+        fi
+        if [[ "$1" == "--max-loss" ]]; then
+          if [[ $# -lt 2 ]]; then
+            echo "error: madaros build: --max-loss requires a grade" >&2
+            return 2
+          fi
+          BUILD_MAX_LOSS="$2"
+          shift 2
+        else
+          BUILD_MAX_LOSS="${1#--max-loss=}"
+          shift
+        fi
+        BUILD_MAX_LOSS_SEEN=1
+        ;;
       --gpu-precision)
         if [[ $# -lt 2 ]]; then
           echo "error: madaros build: --gpu-precision requires f32 or f64" >&2
@@ -692,6 +805,16 @@ _parse_build_options() {
       return 2
       ;;
   esac
+  if [[ "$BUILD_BACKEND" == "gpu" ]] && [[ -n "$BUILD_EMIT_LOSS_LEDGER" || "$BUILD_MAX_LOSS_SEEN" == "1" ]]; then
+    echo "error: madaros build: --emit-loss-ledger and --max-loss are supported by the native backend only" >&2
+    return 2
+  fi
+  if [[ -n "$BUILD_EMIT_LOSS_LEDGER" ]]; then
+    _loss_ledger_require_support --emit-loss-ledger || return 2
+  fi
+  if [[ "$BUILD_MAX_LOSS_SEEN" == "1" ]]; then
+    _loss_ledger_require_support --max-loss || return 2
+  fi
 }
 
 _compile_source_to_artifact() {
@@ -739,6 +862,12 @@ _compile_source_to_artifact() {
   fi
   if [[ -n "$BUILD_EMIT_LEAN_CERT" ]]; then
     native_extra+=(--emit-lean-cert "$BUILD_EMIT_LEAN_CERT")
+  fi
+  if [[ -n "$BUILD_EMIT_LOSS_LEDGER" ]]; then
+    native_extra+=(--emit-loss-ledger "$BUILD_EMIT_LOSS_LEDGER")
+  fi
+  if [[ "$BUILD_MAX_LOSS_SEEN" == "1" ]]; then
+    native_extra+=("--max-loss=$BUILD_MAX_LOSS")
   fi
   if [[ "$BUILD_GPU_LAUNCH_REPORT" == "1" ]] || grep -qE '(^|[[:space:]])((kernel([[:space:]]+reversible)?|reversible[[:space:]]+kernel)[[:space:]]+fn[[:space:]])' "$src" 2>/dev/null; then
     # Launch preparation lowers kernels to HLIR, and HlirModule is returned by
@@ -789,8 +918,15 @@ _build_source() {
   local receipt="$SCIENCE_BOUNDARY_RECEIPT"
   local preflight_receipt=""
   local temporary_preflight=""
+  if [[ -n "$BUILD_EMIT_LOSS_LEDGER" || "$BUILD_MAX_LOSS_SEEN" == "1" ]]; then
+    _loss_ledger_check_paths "$src" "$out" "$BUILD_EMIT_LOSS_LEDGER" || return 2
+  fi
   mkdir -p "$(dirname "$out")"
   rm -f "$out"
+  # A build that fails must not leave an old ledger beside a missing ELF.
+  if [[ -n "$BUILD_EMIT_LOSS_LEDGER" ]]; then
+    rm -f "$BUILD_EMIT_LOSS_LEDGER"
+  fi
 
   if [[ "$SCIENCE_BOUNDARY_MODE" == "strict" && -z "$receipt" ]]; then
     receipt="${out}.boundary.json"
@@ -959,6 +1095,19 @@ case "$1" in
     if [[ -n "$candidate" ]]; then
       shift
     fi
+    # Pharos Live: `run` records no ledger. A ledger option here would be handed
+    # to the program as an argument and the build would be neither recorded nor
+    # refused; arguments meant for the program go after `--`.
+    for _run_arg in "$@"; do
+      [[ "$_run_arg" == "--" ]] && break
+      case "$_run_arg" in
+        --emit-loss*|--max-loss*)
+          echo "error: madaros run: $_run_arg is a loss-ledger option of the build verb and is not accepted by run; use: madaros build <source.sio> -o <out> $_run_arg" >&2
+          echo "error: madaros run: to pass it to the program as an argument, put it after --" >&2
+          exit 2
+          ;;
+      esac
+    done
     if [[ "${1:-}" == -- ]]; then shift; fi
     _run_source "$src" "$@"
     ;;
@@ -1032,6 +1181,8 @@ case "$1" in
           ;;
       esac
     fi
+    # A binary without the loss ledger would ignore its options silently.
+    _loss_ledger_require_support_in "$@" || exit 2
     # Pass everything through to the raw ELF unchanged (guarded).
     ( ulimit -v "$MADAROS_VMEM_LIMIT_KB" 2>/dev/null || true; exec timeout 300 "$RAW_MADAROS" "$@" )
     ;;

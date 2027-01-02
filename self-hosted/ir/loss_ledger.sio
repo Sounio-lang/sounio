@@ -1,0 +1,1389 @@
+// self-hosted::ir::loss_ledger -- Pharos Live: the compiler's own loss ledger.
+//
+// Holds the state for ONE compilation: an append-only list of events
+// (pass_id, fn_index, site, count, grade, bits), one record per stage of the
+// route, and a stack of pass brackets.  A bracket digests the IR a pass may
+// touch before and after it runs.  If the digests differ and the pass reported
+// nothing, the ledger records (pass, fn, -1, 0, unaccounted-silence, 0): a
+// rewrite that the ledger cannot account for is never read as loss-free.
+//
+// Grade lattice (must agree with tools/pharos/pharos_ledger.sio, which agrees
+// with formal/SCPharosLossLedger.lean):
+//   0 loss-free(53)  1 rounding-shift(53)  2 reassociation(53)
+//   3 precision-demotion(bits 1..113)  4 provenance-collapse  5 unaccounted-silence
+//
+// Cost when not recording: every ll_* recording function reads one global
+// (LL_ACTIVE) and returns.  No allocation, no digest.
+//
+// Capacity overflow, a stack overflow of brackets, an unbalanced bracket, or
+// an event that belongs to no stage sets a flag that ll_overflowed() reports;
+// the caller must refuse the compilation.  Nothing is ever truncated silently.
+// LL_OVERFLOW holds the structure that overflowed first: 1 the event list,
+// 2 the bracket stack, 3 the stage table, 4 the table of literal file names,
+// 5 the set of literal positions (ll_overflow_note names it).
+//
+// The ledger names the ELF by SHA-256.  The digest is computed here, by
+// reading the finished file back in 256 KiB blocks: the backend has four ELF
+// writers and a hook in one of them would miss the others.  The hash is
+// stdlib/crypto/sha256.sio, which the seed compiler builds (measured
+// 2027-01-01: digest of a 20 MB file correct in 0.7 s, no growth per block).
+//
+// Float literals are a separate section: the parser reports each one as exact,
+// inexact or undetermined in binary64, and the ledger lists the positions of
+// the last two.  They are reported, not graded: no literal changes a stage, the
+// verdict or the budget decision.
+
+module ir::loss_ledger
+
+use ir::ir::*
+use parser::ast::*
+use lexer::span::{srcmap_path_len, srcmap_path_byte}
+use crypto::sha256::{SHA256State, SHA256Digest, sha256_init, sha256_update_byte, sha256_finalize, sha256_digest_byte}
+
+// ============================================================================
+// State
+// ============================================================================
+
+pub var LL_EV_CAP: i64 = 65536
+pub var LL_EV_PASS: [i64; 65536] = [0; 65536]
+pub var LL_EV_FN: [i64; 65536] = [0; 65536]
+pub var LL_EV_SITE: [i64; 65536] = [0; 65536]
+pub var LL_EV_COUNT: [i64; 65536] = [0; 65536]
+pub var LL_EV_RANK: [i64; 65536] = [0; 65536]
+pub var LL_EV_BITS: [i64; 65536] = [0; 65536]
+pub var LL_EV_N: i64 = 0
+
+// Open-addressing index of summary events (site = -1), keyed (pass, fn).
+// 131072 slots for at most 65536 events: never full.
+pub var LL_HT: [i64; 131072] = [-1; 131072]
+
+pub var LL_ST_ID: [i64; 32] = [0; 32]
+pub var LL_ST_BASIS: [i64; 32] = [0; 32]
+pub var LL_ST_RANK: [i64; 32] = [0; 32]
+pub var LL_ST_BITS: [i64; 32] = [0; 32]
+pub var LL_ST_N: i64 = 0
+
+// Bracket stack.  LL_SP counts open brackets; only the first 16 are stored.
+pub var LL_S_PASS: [i64; 16] = [0; 16]
+pub var LL_S_FN: [i64; 16] = [0; 16]
+pub var LL_S_DIG: [i64; 16] = [0; 16]
+pub var LL_S_FREE: [i64; 16] = [0; 16]
+pub var LL_S_LOSSY: [i64; 16] = [0; 16]
+pub var LL_SP: i64 = 0
+
+pub var LL_ACTIVE: i64 = 0
+pub var LL_EMIT_PATH: string = ""
+pub var LL_BUD_RANK: i64 = -1
+pub var LL_BUD_BITS: i64 = 0
+pub var LL_SILENCED: i64 = 0
+pub var LL_OVERFLOW: i64 = 0
+// LL_MISUSE holds the first inconsistency: 1 a bracket closed that was not
+// open, or closed for another pass or function; 2 a note outside any bracket;
+// 3 an event that belongs to no recorded stage; 4 a bracket still open when
+// the stages were recorded; 5 a literal of no class (ll_incomplete_line names
+// it).
+pub var LL_MISUSE: i64 = 0
+
+// Float literals.  Counts are complete; only the first 65536 inexact or
+// undetermined ones have a line.  File names are interned in first-seen order
+// (every file that had a literal of any class), ranked by bytes at render.
+// LL_LIT_SEEN is the set of positions already counted (open addressing, key
+// file * 2^50 + line * 2^25 + col, 0 = empty, at most 3/4 full).
+pub var LL_LIT_SEEN: [i64; 1048576] = [0; 1048576]
+pub var LL_LIT_SEEN_N: i64 = 0
+pub var LL_LIT_SEEN_CAP: i64 = 786432
+pub var LL_LIT_EXACT: i64 = 0
+pub var LL_LIT_INEXACT: i64 = 0
+pub var LL_LIT_UNDET: i64 = 0
+pub var LL_LIT_N: i64 = 0
+pub var LL_LIT_CLASS: [i64; 65536] = [0; 65536]
+pub var LL_LIT_FILE: [i64; 65536] = [0; 65536]
+pub var LL_LIT_LINE: [i64; 65536] = [0; 65536]
+pub var LL_LIT_COL: [i64; 65536] = [0; 65536]
+pub var LL_LF_N: i64 = 0
+pub var LL_LF_OFF: [i64; 8192] = [0; 8192]
+pub var LL_LF_LEN: [i64; 8192] = [0; 8192]
+pub var LL_LF_RANK: [i64; 8192] = [0; 8192]
+pub var LL_LF_BYTES: [i8; 2097152] = [0; 2097152]
+pub var LL_LF_USED: i64 = 0
+// The name being interned, and the source-map id whose file was interned last
+// (LL_LF_SRC_F: its index, or -2 when the source map has no path for it).
+pub var LL_LF_TMP: [i8; 8192] = [0; 8192]
+pub var LL_LF_SRC: i64 = -1
+pub var LL_LF_SRC_F: i64 = -1
+
+// Render buffer and merge-sort scratch.
+pub var LL_OUT: [i8; 16777216] = [0; 16777216]
+pub var LL_OUT_N: i64 = 0
+pub var LL_OUT_BAD: i64 = 0
+pub var LL_SORT_A: [i64; 65536] = [0; 65536]
+pub var LL_SORT_B: [i64; 65536] = [0; 65536]
+pub var LL_SAVED_F64: f64 = 0.0
+
+// Version line of the running compiler (what --version prints first).
+pub var LL_VERSION: string = ""
+
+// SHA-256: the block the ELF is read back through, and the digest in hex.
+pub var LL_SHA_IO: [i8; 262144] = [0; 262144]
+pub var LL_SHA_HEX: [i8; 64] = [0; 64]
+
+// ============================================================================
+// Identifier tables (one function each; mirrored by the verifier)
+// ============================================================================
+
+pub fn ll_pass_name(id: i64) -> string {
+    if id == 1 { return "integral_center" }
+    if id == 2 { return "dedup_imm" }
+    if id == 3 { return "const_fold" }
+    if id == 4 { return "copy_prop" }
+    if id == 5 { return "dse" }
+    if id == 6 { return "redundant_jump" }
+    if id == 7 { return "jump_to_return" }
+    if id == 8 { return "dead_after_jump" }
+    if id == 9 { return "dead_label" }
+    if id == 10 { return "cse" }
+    if id == 11 { return "dce" }
+    if id == 12 { return "sccp" }
+    if id == 13 { return "compact_nops" }
+    if id == 20 { return "inline" }
+    if id == 21 { return "loop_opt" }
+    if id == 22 { return "tailcall" }
+    if id == 30 { return "cleanup_by_value" }
+    if id == 111 { return "f32_carried_as_f64" }
+    if id == 112 { return "knowledge_binop_provenance_dropped" }
+    if id == 113 { return "knowledge_ctor_prov_discarded" }
+    "unknown"
+}
+
+// Stage an event of this pass belongs to, or -1: the optimizer for 1..13,
+// lowering for 111..113.  Ids 20, 21, 22 and 30 are reserved for routes that
+// are not instrumented and belong to no stage.
+pub fn ll_pass_stage(id: i64) -> i64 {
+    if id >= 1 && id <= 13 { return 120 }
+    if id >= 111 && id <= 113 { return 110 }
+    -1
+}
+
+pub fn ll_stage_name(id: i64) -> string {
+    if id == 100 { return "frontend" }
+    if id == 110 { return "lowering" }
+    if id == 120 { return "optimizer" }
+    if id == 130 { return "codegen" }
+    "unknown"
+}
+
+pub fn ll_basis_name(b: i64) -> string {
+    if b == 0 { return "none" }
+    if b == 1 { return "census" }
+    if b == 2 { return "event" }
+    "unknown"
+}
+
+pub fn ll_grade_name(rank: i64) -> string {
+    if rank == 0 { return "loss-free" }
+    if rank == 1 { return "rounding-shift" }
+    if rank == 2 { return "reassociation" }
+    if rank == 3 { return "precision-demotion" }
+    if rank == 4 { return "provenance-collapse" }
+    if rank == 5 { return "unaccounted-silence" }
+    "unknown"
+}
+
+// ============================================================================
+// Grade lattice
+// ============================================================================
+
+fn ll_parse_decimal(s: string, start: i64, end_pos: i64) -> i64 with Mut, Panic, Div {
+    if start >= end_pos { return -1 }
+    var i = start
+    var acc: i64 = 0
+    while i < end_pos {
+        let d = str_char_at(s, i) - 48
+        if d < 0 || d > 9 || acc > 214748364 { return -1 }
+        acc = acc * 10 + d
+        i = i + 1
+    }
+    acc
+}
+
+// (rank, bits), or (-1, 0) when invalid.  Accepts exactly what the checker's
+// parse_grade(s, 0) accepts, including "precision-demotion:<bits>".
+pub fn ll_parse_grade(s: string) -> (i64, i64) with Mut, Panic, Div {
+    if str_eq(s, "loss-free") { return (0, 53) }
+    if str_eq(s, "rounding-shift") { return (1, 53) }
+    if str_eq(s, "reassociation") { return (2, 53) }
+    let n = str_len(s)
+    if n > 19 && str_eq(str_slice(s, 0, 19), "precision-demotion:") {
+        let v = ll_parse_decimal(s, 19, n)
+        if v <= 0 || v > 113 { return (-1, 0) }
+        return (3, v)
+    }
+    if str_eq(s, "provenance-collapse") { return (4, 0) }
+    if str_eq(s, "unaccounted-silence") { return (5, 0) }
+    (-1, 0)
+}
+
+pub fn ll_le(ra: i64, ba: i64, rb: i64, bb: i64) -> bool {
+    if ra == 3 && rb == 3 { return bb <= ba }
+    ra <= rb
+}
+
+pub fn ll_compose(ra: i64, ba: i64, rb: i64, bb: i64) -> (i64, i64) {
+    if ra == 5 || rb == 5 { return (5, 0) }
+    if ra == 4 || rb == 4 { return (4, 0) }
+    if ra == 3 && rb == 3 {
+        let m = if ba < bb { ba } else { bb }
+        return (3, m)
+    }
+    if ra == 3 { return (3, ba) }
+    if rb == 3 { return (3, bb) }
+    if ra == 2 || rb == 2 { return (2, 53) }
+    if ra == 1 || rb == 1 { return (1, 53) }
+    (0, 53)
+}
+
+// ============================================================================
+// Digest: 64-bit FNV-style hash over one word at a time
+// ============================================================================
+//
+// h' = (h ^ v) * FNV_PRIME, then a xorshift so that high-word differences reach
+// the low bits.  Word-at-a-time rather than byte-at-a-time: eight times fewer
+// multiplies, and the multiply by an odd constant is a bijection, so two inputs
+// that differ in exactly one word always give different digests.
+
+fn ll_mix(h: i64, v: i64) -> i64 {
+    var x = wrapping_mul(h ^ v, 1099511628211)
+    x = x ^ ((x >> 29) & 34359738367)
+    x
+}
+
+fn ll_digest_offset() -> i64 { -3750763034362895579 }
+
+// Digest of one instruction slot: every per-instruction array a pass could
+// write, plus the call-argument registers that live in the flat pool.
+fn ll_mix_slot(h0: i64, at: i64) -> i64 with Mut, Panic, Div {
+    let a = at as usize
+    var h = h0
+    h = ll_mix(h, IR_A_OP[a])
+    h = ll_mix(h, IR_A_DST[a])
+    h = ll_mix(h, IR_A_SRC1[a])
+    h = ll_mix(h, IR_A_SRC2[a])
+    h = ll_mix(h, IR_A_IMM_I64[a])
+    h = ll_mix(h, f64_to_bits(IR_A_IMM_F64[a]))
+    h = ll_mix(h, IR_A_IMM_FLAGS[a])
+    h = ll_mix(h, IR_A_BIN_OP[a])
+    h = ll_mix(h, IR_A_UN_OP[a])
+    h = ll_mix(h, IR_A_LABEL_ID[a])
+    h = ll_mix(h, IR_A_FN_ID[a])
+    h = ll_mix(h, IR_A_FIELD_IDX[a])
+    h = ll_mix(h, IR_A_ARG_COUNT[a])
+    h = ll_mix(h, IR_A_ARG_BASE[a])
+    h = ll_mix(h, IR_A_NAME_ID[a])
+    h = ll_mix(h, IR_A_SRC_SITE[a])
+    var k: i64 = 0
+    let ac = IR_A_ARG_COUNT[a]
+    while k < ac {
+        h = ll_mix(h, ir_arena_arg_at(at, k))
+        k = k + 1
+    }
+    // The instruction's own name (callee, field, string literal): its length
+    // and its bytes.  The offset into the name pool is not mixed as a number:
+    // two equal names stored at different offsets are the same instruction.
+    let nlen = IR_A_NAME_LEN[a]
+    h = ll_mix(h, nlen)
+    let noff = IR_A_NAME_OFF[a]
+    var nb: i64 = 0
+    while nb < nlen {
+        h = ll_mix(h, (IR_NAME_POOL[(noff + nb) as usize] as i64) & 255)
+        nb = nb + 1
+    }
+    h
+}
+
+pub fn ll_fn_digest(module: &IrModule, fi: i64) -> i64 with Mut, Panic, Div {
+    let f = ir_fn_get(&(*module), fi)
+    var h = ll_digest_offset()
+    h = ll_mix(h, f.instr_count)
+    // What a pass could change outside the instruction slots, and code
+    // generation reads: the register count, the float class of the result, the
+    // sret convention, the compile strategy and the parameter registers.
+    h = ll_mix(h, f.reg_count)
+    h = ll_mix(h, f.returns_float)
+    h = ll_mix(h, f.is_sret)
+    h = ll_mix(h, f.compile_strategy)
+    h = ll_mix(h, f.param_count)
+    var pr: i64 = 0
+    while pr < 64 {
+        h = ll_mix(h, f.param_regs[pr as usize])
+        pr = pr + 1
+    }
+    var i: i64 = 0
+    while i < f.instr_count {
+        let at = ir_region_slot_r(f.region, i)
+        h = ll_mix_slot(h, at)
+        i = i + 1
+    }
+    h
+}
+
+pub fn ll_module_digest(module: &IrModule) -> i64 with Mut, Panic, Div {
+    var h = ll_digest_offset()
+    h = ll_mix(h, (*module).fn_count)
+    var fi: i64 = 0
+    while fi < (*module).fn_count {
+        h = ll_mix(h, ll_fn_digest(&(*module), fi))
+        fi = fi + 1
+    }
+    h
+}
+
+// ============================================================================
+// Configuration and state
+// ============================================================================
+
+pub fn ll_reset() with Mut, Panic, Div {
+    LL_EV_N = 0
+    var i: i64 = 0
+    while i < 131072 {
+        LL_HT[i as usize] = -1
+        i = i + 1
+    }
+    LL_ST_N = 0
+    LL_SP = 0
+    LL_SILENCED = 0
+    LL_OVERFLOW = 0
+    LL_MISUSE = 0
+    LL_LIT_EXACT = 0
+    LL_LIT_INEXACT = 0
+    LL_LIT_UNDET = 0
+    LL_LIT_N = 0
+    LL_LF_N = 0
+    LL_LF_USED = 0
+    LL_LF_SRC = -1
+    LL_LIT_SEEN_N = 0
+    LL_LIT_SEEN_CAP = 786432
+    i = 0
+    while i < 1048576 {
+        LL_LIT_SEEN[i as usize] = 0
+        i = i + 1
+    }
+}
+
+// budget_rank = -1 means no budget.  Recording is active when an emit path or a
+// budget is given.
+pub fn ll_configure(emit_path: string, budget_rank: i64, budget_bits: i64) with Mut, Panic, Div {
+    LL_EMIT_PATH = emit_path
+    LL_BUD_RANK = budget_rank
+    LL_BUD_BITS = budget_bits
+    LL_EV_CAP = 65536
+    if str_len(emit_path) > 0 || budget_rank >= 0 { LL_ACTIVE = 1 } else { LL_ACTIVE = 0 }
+    ll_reset()
+}
+
+pub fn ll_active() -> bool { LL_ACTIVE != 0 }
+
+pub fn ll_emit_path() -> string { LL_EMIT_PATH }
+
+pub fn ll_set_version(version: string) with Mut { LL_VERSION = version }
+
+pub fn ll_version() -> string { LL_VERSION }
+
+// Test-only: notes reported by this pass are dropped.  0 means none.
+pub fn ll_set_silenced_pass(pass_id: i64) with Mut { LL_SILENCED = pass_id }
+
+pub fn ll_event_count() -> i64 { LL_EV_N }
+
+pub fn ll_overflowed() -> bool { LL_OVERFLOW != 0 || LL_MISUSE != 0 }
+
+// Records a capacity overflow; the first cause is the one reported.
+fn ll_set_overflow(cause: i64) with Mut {
+    if LL_OVERFLOW == 0 { LL_OVERFLOW = cause }
+}
+
+// Records an inconsistency; the first cause is the one reported.
+fn ll_set_misuse(cause: i64) with Mut {
+    if LL_MISUSE == 0 { LL_MISUSE = cause }
+}
+
+// The capacity part of ll_overflowed(): events, bracket depth or stage table.
+pub fn ll_capacity_overflowed() -> bool { LL_OVERFLOW != 0 }
+
+pub fn ll_event_capacity() -> i64 { LL_EV_CAP }
+
+// Test-only: lowers the event capacity, so that a small program can show that
+// overflow refuses.  Values outside 1..65536 are ignored; ll_configure restores
+// the full capacity.
+pub fn ll_set_event_capacity(n: i64) with Mut {
+    if n >= 1 && n <= 65536 { LL_EV_CAP = n }
+}
+
+// ============================================================================
+// Events
+// ============================================================================
+
+fn ll_append_event(pass_id: i64, fi: i64, site: i64, count: i64, rank: i64, bits: i64) -> i64 with Mut, Panic, Div {
+    if LL_EV_N >= LL_EV_CAP {
+        ll_set_overflow(1)
+        return -1
+    }
+    let e = LL_EV_N
+    LL_EV_PASS[e as usize] = pass_id
+    LL_EV_FN[e as usize] = fi
+    LL_EV_SITE[e as usize] = site
+    LL_EV_COUNT[e as usize] = count
+    LL_EV_RANK[e as usize] = rank
+    LL_EV_BITS[e as usize] = bits
+    LL_EV_N = e + 1
+    e
+}
+
+fn ll_ht_start(pass_id: i64, fi: i64) -> i64 {
+    ((pass_id * 1000003) ^ (fi * 998244353)) & 131071
+}
+
+// One event per (pass, fn) with site = -1: counts add, grades compose.
+fn ll_add_summary(pass_id: i64, fi: i64, count: i64, rank: i64, bits: i64) with Mut, Panic, Div {
+    var p = ll_ht_start(pass_id, fi)
+    var found: i64 = -1
+    var scanning: bool = true
+    while scanning {
+        let e = LL_HT[p as usize]
+        if e < 0 {
+            scanning = false
+        } else {
+            if LL_EV_PASS[e as usize] == pass_id && LL_EV_FN[e as usize] == fi {
+                found = e
+                scanning = false
+            } else {
+                p = (p + 1) & 131071
+            }
+        }
+    }
+    if found >= 0 {
+        let c = ll_compose(LL_EV_RANK[found as usize], LL_EV_BITS[found as usize], rank, bits)
+        LL_EV_COUNT[found as usize] = LL_EV_COUNT[found as usize] + count
+        LL_EV_RANK[found as usize] = c.0
+        LL_EV_BITS[found as usize] = c.1
+        return
+    }
+    let e2 = ll_append_event(pass_id, fi, -1, count, rank, bits)
+    if e2 >= 0 { LL_HT[p as usize] = e2 }
+}
+
+// ============================================================================
+// Brackets and notes
+// ============================================================================
+
+fn ll_frame_push(pass_id: i64, fi: i64, dig: i64) with Mut, Panic, Div {
+    let sp = LL_SP
+    if sp < 16 {
+        LL_S_PASS[sp as usize] = pass_id
+        LL_S_FN[sp as usize] = fi
+        LL_S_DIG[sp as usize] = dig
+        LL_S_FREE[sp as usize] = 0
+        LL_S_LOSSY[sp as usize] = 0
+    } else {
+        ll_set_overflow(2)
+    }
+    LL_SP = sp + 1
+}
+
+// Closes the innermost bracket.  `now` is the digest after the pass.
+fn ll_frame_pop(pass_id: i64, fi: i64, now: i64) with Mut, Panic, Div {
+    if LL_SP <= 0 {
+        ll_set_misuse(1)
+        return
+    }
+    let sp = LL_SP - 1
+    LL_SP = sp
+    if sp >= 16 { return }
+    if LL_S_PASS[sp as usize] != pass_id || LL_S_FN[sp as usize] != fi {
+        ll_set_misuse(1)
+        return
+    }
+    let free = LL_S_FREE[sp as usize]
+    let lossy = LL_S_LOSSY[sp as usize]
+    let changed = now != LL_S_DIG[sp as usize]
+    if free > 0 { ll_add_summary(pass_id, fi, free, 0, 53) }
+    if changed && free == 0 && lossy == 0 {
+        ll_add_summary(pass_id, fi, 0, 5, 0)
+    }
+}
+
+pub fn ll_pass_begin(pass_id: i64, module: &IrModule, fi: i64) with Mut, Panic, Div {
+    if LL_ACTIVE == 0 { return }
+    ll_frame_push(pass_id, fi, ll_fn_digest(&(*module), fi))
+}
+
+pub fn ll_pass_end(pass_id: i64, module: &IrModule, fi: i64) with Mut, Panic, Div {
+    if LL_ACTIVE == 0 { return }
+    ll_frame_pop(pass_id, fi, ll_fn_digest(&(*module), fi))
+}
+
+// Whole-module pass: function index -1.
+pub fn ll_module_pass_begin(pass_id: i64, module: &IrModule) with Mut, Panic, Div {
+    if LL_ACTIVE == 0 { return }
+    ll_frame_push(pass_id, -1, ll_module_digest(&(*module)))
+}
+
+pub fn ll_module_pass_end(pass_id: i64, module: &IrModule) with Mut, Panic, Div {
+    if LL_ACTIVE == 0 { return }
+    ll_frame_pop(pass_id, -1, ll_module_digest(&(*module)))
+}
+
+// Index of the innermost stored frame, or -1 outside a bracket.
+fn ll_top() -> i64 {
+    if LL_SP <= 0 || LL_SP > 16 { return -1 }
+    LL_SP - 1
+}
+
+fn ll_note_dropped(top: i64) -> bool {
+    if LL_SILENCED == 0 { return false }
+    if top < 0 { return false }
+    LL_S_PASS[top as usize] == LL_SILENCED
+}
+
+// A note belongs to the innermost open bracket.  Outside any bracket it has
+// no pass to be charged to, so the ledger is inconsistent and the compilation
+// is refused (ll_note_lossy there leaves an event of no stage, with the same
+// outcome).  Past the 16 stored brackets the overflow is already recorded.
+pub fn ll_note_lossfree() with Mut, Panic, Div {
+    if LL_ACTIVE == 0 { return }
+    let t = ll_top()
+    if t < 0 {
+        if LL_SP <= 0 { ll_set_misuse(2) }
+        return
+    }
+    if ll_note_dropped(t) { return }
+    LL_S_FREE[t as usize] = LL_S_FREE[t as usize] + 1
+}
+
+pub fn ll_note_lossy(site: i64, rank: i64, bits: i64) with Mut, Panic, Div {
+    if LL_ACTIVE == 0 { return }
+    let t = ll_top()
+    if ll_note_dropped(t) { return }
+    var pass_id: i64 = 0
+    var fi: i64 = -1
+    if t >= 0 {
+        pass_id = LL_S_PASS[t as usize]
+        fi = LL_S_FN[t as usize]
+        LL_S_LOSSY[t as usize] = LL_S_LOSSY[t as usize] + 1
+    }
+    let _e = ll_append_event(pass_id, fi, site, 1, rank, bits)
+}
+
+// An event reported outside any bracket, by a stage that has no pass driver
+// (lowering).  fn_index and site are -1 when the reporting site has none; such
+// events are merged into one line per (pass, fn) whose count is the number of
+// reports.  That count is the number of times the reporting site ran, not the
+// number of source constructs: on the merged-modules route a construct can be
+// lowered more than once (measured 2027-01-01: two `as f32` casts in a
+// two-module program give count 3).  The grade does not depend on the count.
+pub fn ll_stage_event(pass_id: i64, fn_index: i64, site: i64, rank: i64, bits: i64) with Mut, Panic, Div {
+    if LL_ACTIVE == 0 { return }
+    if site < 0 {
+        ll_add_summary(pass_id, fn_index, 1, rank, bits)
+        return
+    }
+    let _e = ll_append_event(pass_id, fn_index, site, 1, rank, bits)
+}
+
+// Forgets every event, keeping the configuration and the overflow flags.  The
+// driver calls it when lowering starts (and again before it lowers a second
+// time after a failed attempt), so that the events are those of the IR that
+// reaches code generation.  The literals stay: they were noted while parsing,
+// which is over when lowering starts.
+pub fn ll_events_clear() with Mut, Panic, Div {
+    if LL_ACTIVE == 0 { return }
+    LL_EV_N = 0
+    var i: i64 = 0
+    while i < 131072 {
+        LL_HT[i as usize] = -1
+        i = i + 1
+    }
+}
+
+// ============================================================================
+// Float literals (reported, never graded)
+// ============================================================================
+
+// Whether the decimal value mantissa * 10^exp10 is a binary64 value:
+// 0 exact, 1 inexact, 2 undetermined.  tail_nonzero says the literal had
+// digits the mantissa could not hold; the answer is then always 2, as it is
+// for a negative mantissa and for an exponent beyond +-400 (the parser does
+// not bound the exponent it reads).  Zero is exact whatever the exponent.
+//
+// Otherwise the answer is decided, never guessed.  With the factors of ten
+// moved into the exponent: for e < 0 the value is m / (2^-e * 5^-e), a binary
+// fraction only when 5^-e divides m; for e >= 0 its odd part is odd(m) * 5^e.
+// It is exact when that odd part is below 2^53.  No step overflows: the
+// product is tested against 2^53 before each multiplication by 5.
+//
+// No range test is needed.  An exact answer has |e| <= 27 here (5^28 exceeds
+// i64, and 5^23 exceeds 2^53), so its magnitude lies between 2^-27 and 2^137:
+// normal, never subnormal, never near the largest finite double.  A value that
+// is exact only as a subnormal, or the largest finite double written out in
+// full, needs more digits than the mantissa holds and arrives with the tail
+// set; their short spellings (4.9406564584124654e-324,
+// 1.7976931348623157e308) are not those values and are inexact.
+pub fn ll_literal_class(mantissa: i64, exp10: i64, tail_nonzero: bool) -> i64 with Mut, Panic, Div {
+    if tail_nonzero || mantissa < 0 { return 2 }
+    if mantissa == 0 { return 0 }
+    if exp10 > 400 || exp10 < -400 { return 2 }
+    var m = mantissa
+    var e = exp10
+    while m % 10 == 0 {
+        m = m / 10
+        e = e + 1
+    }
+    while e < 0 {
+        if m % 5 != 0 { return 1 }
+        m = m / 5
+        e = e + 1
+    }
+    while m % 2 == 0 { m = m / 2 }
+    while e > 0 {
+        if m >= 9007199254740992 { return 1 }
+        m = m * 5
+        e = e - 1
+    }
+    if m >= 9007199254740992 { return 1 }
+    0
+}
+
+// Index of the name LL_LF_TMP[0..n) in the file table, interning it; -1 when
+// the table is full, which is a capacity overflow.
+fn ll_lf_intern(n: i64) -> i64 with Mut, Panic, Div {
+    var f: i64 = 0
+    var found: bool = false
+    while f < LL_LF_N && !found {
+        found = LL_LF_LEN[f as usize] == n
+        var i: i64 = 0
+        while found && i < n {
+            if LL_LF_BYTES[(LL_LF_OFF[f as usize] + i) as usize] != LL_LF_TMP[i as usize] { found = false }
+            i = i + 1
+        }
+        if !found { f = f + 1 }
+    }
+    if found { return f }
+    if f >= 8192 || LL_LF_USED + n > 2097152 {
+        ll_set_overflow(4)
+        return -1
+    }
+    LL_LF_OFF[f as usize] = LL_LF_USED
+    LL_LF_LEN[f as usize] = n
+    var k: i64 = 0
+    while k < n {
+        LL_LF_BYTES[(LL_LF_USED + k) as usize] = LL_LF_TMP[k as usize]
+        k = k + 1
+    }
+    LL_LF_USED = LL_LF_USED + n
+    LL_LF_N = f + 1
+    f
+}
+
+// One byte of a file name into LL_LF_TMP.  A control byte is stored as `?`,
+// so that a name cannot break a line.
+fn ll_lf_tmp_put(i: i64, byte: i64) with Mut, Panic, Div {
+    var c = byte & 255
+    if c < 32 || c == 127 { c = 63 }
+    LL_LF_TMP[i as usize] = c as i8
+}
+
+// True when this position was counted before; otherwise remembers it.  A set
+// that is 3/4 full is a capacity overflow.
+fn ll_lit_seen(key: i64) -> bool with Mut, Panic, Div {
+    var p = ll_mix(ll_digest_offset(), key) & 1048575
+    while LL_LIT_SEEN[p as usize] != 0 {
+        if LL_LIT_SEEN[p as usize] == key { return true }
+        p = (p + 1) & 1048575
+    }
+    if LL_LIT_SEEN_N >= LL_LIT_SEEN_CAP {
+        ll_set_overflow(5)
+        return true
+    }
+    LL_LIT_SEEN[p as usize] = key
+    LL_LIT_SEEN_N = LL_LIT_SEEN_N + 1
+    false
+}
+
+// Counts the literal of class cls at (file f, line, col).  f = -1: the file
+// table is full, nothing is counted and the compilation is refused.  f = -2:
+// the file is not known; it is written `<unknown>` and never merged.
+fn ll_lit_count(cls: i64, f0: i64, line: i64, col: i64) with Mut, Panic, Div {
+    if cls < 0 || cls > 2 {
+        ll_set_misuse(5)
+        return
+    }
+    var f = f0
+    if f == -2 {
+        let u = "<unknown>"
+        var i: i64 = 0
+        while i < 9 {
+            ll_lf_tmp_put(i, str_char_at(u, i) as i64)
+            i = i + 1
+        }
+        f = ll_lf_intern(9)
+    }
+    if f < 0 { return }
+    if f0 >= 0 && line >= 1 && line < 33554432 && col >= 0 && col < 33554432 {
+        if ll_lit_seen(f * 1125899906842624 + line * 33554432 + col) { return }
+    }
+    if cls == 0 {
+        LL_LIT_EXACT = LL_LIT_EXACT + 1
+        return
+    }
+    if cls == 1 { LL_LIT_INEXACT = LL_LIT_INEXACT + 1 } else { LL_LIT_UNDET = LL_LIT_UNDET + 1 }
+    let k = LL_LIT_N
+    if k >= 65536 { return }
+    LL_LIT_CLASS[k as usize] = cls
+    LL_LIT_FILE[k as usize] = f
+    LL_LIT_LINE[k as usize] = line
+    LL_LIT_COL[k as usize] = col
+    LL_LIT_N = k + 1
+}
+
+// One float literal.  cls: 0 exact, 1 inexact, 2 undetermined.  All three are
+// counted; 1 and 2 get a line, up to 65536 lines (the first noted).
+//
+// A literal is its position: the compiler parses a file more than once in one
+// compilation (measured 2027-01-01: the main file three times, or twice when
+// it has imports), and the parser notes a literal wherever it converts one, so
+// a position noted again is not counted again.  An empty file name says the
+// caller does not know the file: it is written `<unknown>` and its notes are
+// never merged, because two such files can share a position (so a literal
+// there may be counted once per parse).  The same holds for a line or column
+// outside 1..2^25-1 and 0..2^25-1, which no file the lexer accepts (at most
+// 2^24 bytes) can produce.  A name longer than 8192 bytes does not fit the
+// file table and is a capacity overflow.
+pub fn ll_note_literal(cls: i64, file: string, line: i64, col: i64) with Mut, Panic, Div {
+    if LL_ACTIVE == 0 { return }
+    let n = str_len(file)
+    var f: i64 = -2
+    if n > 8192 {
+        ll_set_overflow(4)
+        f = -1
+    } else if n > 0 {
+        var i: i64 = 0
+        while i < n {
+            ll_lf_tmp_put(i, str_char_at(file, i) as i64)
+            i = i + 1
+        }
+        f = ll_lf_intern(n)
+    }
+    ll_lit_count(cls, f, line, col)
+}
+
+// The same note for the parser, which must not allocate where it converts a
+// token: the file is the path the source map (lexer::span) holds for id `src`,
+// exactly as the compiler opened it, so that every parse of a file names it
+// alike.  An id without a path, or a path longer than 8192 bytes, is an
+// unknown file.  The id of the last note is remembered; ids are not reused
+// while recording (only the warm-cache route rolls the source map back, and a
+// recording compilation does not take it).
+pub fn ll_note_literal_src(cls: i64, src: i64, line: i64, col: i64) with Mut, Panic, Div {
+    if LL_ACTIVE == 0 { return }
+    if src != LL_LF_SRC {
+        LL_LF_SRC = src
+        LL_LF_SRC_F = -2
+        let n = srcmap_path_len(src)
+        if n > 0 && n <= 8192 {
+            var i: i64 = 0
+            while i < n {
+                ll_lf_tmp_put(i, srcmap_path_byte(src, i))
+                i = i + 1
+            }
+            LL_LF_SRC_F = ll_lf_intern(n)
+        }
+    }
+    ll_lit_count(cls, LL_LF_SRC_F, line, col)
+}
+
+// ============================================================================
+// Stages
+// ============================================================================
+
+// One record per stage id; a repeated id composes grades and keeps the weaker
+// basis.  basis 0 (none) is stored as unaccounted-silence: a stage with neither
+// events nor a census citation is not measured.
+pub fn ll_stage_record(stage_id: i64, basis: i64, rank: i64, bits: i64) with Mut, Panic, Div {
+    if LL_ACTIVE == 0 { return }
+    var r = rank
+    var b = bits
+    if basis == 0 {
+        r = 5
+        b = 0
+    }
+    var i: i64 = 0
+    while i < LL_ST_N {
+        if LL_ST_ID[i as usize] == stage_id {
+            let c = ll_compose(LL_ST_RANK[i as usize], LL_ST_BITS[i as usize], r, b)
+            LL_ST_RANK[i as usize] = c.0
+            LL_ST_BITS[i as usize] = c.1
+            if basis < LL_ST_BASIS[i as usize] { LL_ST_BASIS[i as usize] = basis }
+            return
+        }
+        i = i + 1
+    }
+    if LL_ST_N >= 32 {
+        ll_set_overflow(3)
+        return
+    }
+    let n = LL_ST_N
+    LL_ST_ID[n as usize] = stage_id
+    LL_ST_BASIS[n as usize] = basis
+    LL_ST_RANK[n as usize] = r
+    LL_ST_BITS[n as usize] = b
+    LL_ST_N = n + 1
+}
+
+// Weakest basis over the stage records; 0 (none) when nothing was recorded.
+pub fn ll_weakest_basis() -> i64 {
+    if LL_ST_N == 0 { return 0 }
+    var w: i64 = 2
+    var i: i64 = 0
+    while i < LL_ST_N {
+        if LL_ST_BASIS[i as usize] < w { w = LL_ST_BASIS[i as usize] }
+        i = i + 1
+    }
+    w
+}
+
+// Composition of the events that belong to one stage; (0, 53) when it has none.
+fn ll_stage_events_grade(stage_id: i64) -> (i64, i64) with Mut, Panic, Div {
+    var r: i64 = 0
+    var b: i64 = 53
+    var i: i64 = 0
+    while i < LL_EV_N {
+        if ll_pass_stage(LL_EV_PASS[i as usize]) == stage_id {
+            let c = ll_compose(r, b, LL_EV_RANK[i as usize], LL_EV_BITS[i as usize])
+            r = c.0
+            b = c.1
+        }
+        i = i + 1
+    }
+    (r, b)
+}
+
+// The stage records of the instrumented route (R1 and R2 of the census),
+// written once, after the optimiser and before code generation.  Front end,
+// lowering and code generation are argued by the census; lowering also reports
+// events 111..113.  The optimizer stage exists only when the optimiser ran, and
+// its basis is its events.  Every stage's grade is the composition of its own
+// events.  An event that belongs to none of these stages, and a pass bracket
+// that is still open, are wiring errors and are reported through
+// ll_overflowed().
+pub fn ll_record_route_stages(optimize: bool) with Mut, Panic, Div {
+    if LL_ACTIVE == 0 { return }
+    var i: i64 = 0
+    while i < LL_EV_N {
+        let st = ll_pass_stage(LL_EV_PASS[i as usize])
+        if st < 0 { ll_set_misuse(3) }
+        if st == 120 && !optimize { ll_set_misuse(3) }
+        i = i + 1
+    }
+    // Every bracket must be closed by now: an open one has not compared its
+    // digests, so what its pass did is not in the ledger.
+    if LL_SP != 0 { ll_set_misuse(4) }
+    LL_ST_N = 0
+    ll_stage_record(100, 1, 0, 53)
+    let lo = ll_stage_events_grade(110)
+    ll_stage_record(110, 1, lo.0, lo.1)
+    if optimize {
+        let op = ll_stage_events_grade(120)
+        ll_stage_record(120, 2, op.0, op.1)
+    }
+    ll_stage_record(130, 1, 0, 53)
+}
+
+// ============================================================================
+// Verdict
+// ============================================================================
+
+// Composition of every event and every stage record; (0, 53) when empty.
+pub fn ll_composed() -> (i64, i64) with Mut, Panic, Div {
+    var r: i64 = 0
+    var b: i64 = 53
+    var i: i64 = 0
+    while i < LL_EV_N {
+        let c = ll_compose(r, b, LL_EV_RANK[i as usize], LL_EV_BITS[i as usize])
+        r = c.0
+        b = c.1
+        i = i + 1
+    }
+    i = 0
+    while i < LL_ST_N {
+        let c2 = ll_compose(r, b, LL_ST_RANK[i as usize], LL_ST_BITS[i as usize])
+        r = c2.0
+        b = c2.1
+        i = i + 1
+    }
+    (r, b)
+}
+
+pub fn ll_over_budget() -> bool with Mut, Panic, Div {
+    if LL_BUD_RANK < 0 { return false }
+    let c = ll_composed()
+    !ll_le(c.0, c.1, LL_BUD_RANK, LL_BUD_BITS)
+}
+
+// ============================================================================
+// Rendering (schema 2, tab-separated, LF)
+// ============================================================================
+
+fn ll_put_str(s: string) with Mut, Panic, Div {
+    let n = str_len(s)
+    var i: i64 = 0
+    while i < n {
+        if LL_OUT_N >= 16777216 {
+            LL_OUT_BAD = 1
+            return
+        }
+        LL_OUT[LL_OUT_N as usize] = str_char_at(s, i) as i8
+        LL_OUT_N = LL_OUT_N + 1
+        i = i + 1
+    }
+}
+
+fn ll_put_i64(v: i64) with Mut, Panic, Div {
+    if v == 0 {
+        ll_put_str("0")
+        return
+    }
+    var n = v
+    if n < 0 {
+        ll_put_str("-")
+        n = 0 - n
+    }
+    var rev: [i8; 24] = [0; 24]
+    var len: i64 = 0
+    while n > 0 && len < 23 {
+        rev[len as usize] = (48 + n % 10) as i8
+        len = len + 1
+        n = n / 10
+    }
+    var k = len - 1
+    while k >= 0 {
+        if LL_OUT_N >= 16777216 {
+            LL_OUT_BAD = 1
+            return
+        }
+        LL_OUT[LL_OUT_N as usize] = rev[k as usize]
+        LL_OUT_N = LL_OUT_N + 1
+        k = k - 1
+    }
+}
+
+// Total order on events: fn, pass, site, then the remaining fields, so that the
+// output cannot depend on insertion order.
+fn ll_ev_less(a: i64, b: i64) -> bool {
+    let x = a as usize
+    let y = b as usize
+    if LL_EV_FN[x] != LL_EV_FN[y] { return LL_EV_FN[x] < LL_EV_FN[y] }
+    if LL_EV_PASS[x] != LL_EV_PASS[y] { return LL_EV_PASS[x] < LL_EV_PASS[y] }
+    if LL_EV_SITE[x] != LL_EV_SITE[y] { return LL_EV_SITE[x] < LL_EV_SITE[y] }
+    if LL_EV_COUNT[x] != LL_EV_COUNT[y] { return LL_EV_COUNT[x] < LL_EV_COUNT[y] }
+    if LL_EV_RANK[x] != LL_EV_RANK[y] { return LL_EV_RANK[x] < LL_EV_RANK[y] }
+    LL_EV_BITS[x] < LL_EV_BITS[y]
+}
+
+// File names by bytes (unsigned), a prefix before the longer name.
+fn ll_lf_less(a: i64, b: i64) -> bool with Mut, Panic, Div {
+    let na = LL_LF_LEN[a as usize]
+    let nb = LL_LF_LEN[b as usize]
+    var i: i64 = 0
+    while i < na && i < nb {
+        let x = (LL_LF_BYTES[(LL_LF_OFF[a as usize] + i) as usize] as i64) & 255
+        let y = (LL_LF_BYTES[(LL_LF_OFF[b as usize] + i) as usize] as i64) & 255
+        if x != y { return x < y }
+        i = i + 1
+    }
+    na < nb
+}
+
+// Total order on literal lines: file rank, line, column, class.
+fn ll_lit_less(a: i64, b: i64) -> bool {
+    let x = a as usize
+    let y = b as usize
+    let fx = LL_LF_RANK[LL_LIT_FILE[x] as usize]
+    let fy = LL_LF_RANK[LL_LIT_FILE[y] as usize]
+    if fx != fy { return fx < fy }
+    if LL_LIT_LINE[x] != LL_LIT_LINE[y] { return LL_LIT_LINE[x] < LL_LIT_LINE[y] }
+    if LL_LIT_COL[x] != LL_LIT_COL[y] { return LL_LIT_COL[x] < LL_LIT_COL[y] }
+    LL_LIT_CLASS[x] < LL_LIT_CLASS[y]
+}
+
+// what: 0 events, 1 literal lines, 2 file names.
+fn ll_less(what: i64, a: i64, b: i64) -> bool with Mut, Panic, Div {
+    if what == 0 { return ll_ev_less(a, b) }
+    if what == 1 { return ll_lit_less(a, b) }
+    ll_lf_less(a, b)
+}
+
+// Bottom-up merge sort of the indices 0..n-1 into LL_SORT_A.
+fn ll_sort(n: i64, what: i64) with Mut, Panic, Div {
+    var i: i64 = 0
+    while i < n {
+        LL_SORT_A[i as usize] = i
+        i = i + 1
+    }
+    var width: i64 = 1
+    while width < n {
+        var lo: i64 = 0
+        while lo < n {
+            var mid = lo + width
+            if mid > n { mid = n }
+            var hi = lo + 2 * width
+            if hi > n { hi = n }
+            var l = lo
+            var r = mid
+            var o = lo
+            while l < mid && r < hi {
+                if ll_less(what, LL_SORT_A[r as usize], LL_SORT_A[l as usize]) {
+                    LL_SORT_B[o as usize] = LL_SORT_A[r as usize]
+                    r = r + 1
+                } else {
+                    LL_SORT_B[o as usize] = LL_SORT_A[l as usize]
+                    l = l + 1
+                }
+                o = o + 1
+            }
+            while l < mid {
+                LL_SORT_B[o as usize] = LL_SORT_A[l as usize]
+                l = l + 1
+                o = o + 1
+            }
+            while r < hi {
+                LL_SORT_B[o as usize] = LL_SORT_A[r as usize]
+                r = r + 1
+                o = o + 1
+            }
+            lo = lo + 2 * width
+        }
+        i = 0
+        while i < n {
+            LL_SORT_A[i as usize] = LL_SORT_B[i as usize]
+            i = i + 1
+        }
+        width = width * 2
+    }
+}
+
+fn ll_sort_events() with Mut, Panic, Div {
+    ll_sort(LL_EV_N, 0)
+}
+
+fn ll_put_budget() with Mut, Panic, Div {
+    if LL_BUD_RANK < 0 {
+        ll_put_str("none")
+        return
+    }
+    ll_put_str(ll_grade_name(LL_BUD_RANK))
+    if LL_BUD_RANK == 3 {
+        ll_put_str(":")
+        ll_put_i64(LL_BUD_BITS)
+    }
+}
+
+fn ll_put_grade(rank: i64, bits: i64) with Mut, Panic, Div {
+    ll_put_str(ll_grade_name(rank))
+    if rank == 3 {
+        ll_put_str(":")
+        ll_put_i64(bits)
+    }
+}
+
+// True when the compilation must be refused: the ledger is incomplete (it is
+// then unaccounted-silence whatever it holds, and no budget admits it), or it
+// composes above the declared budget.
+pub fn ll_refused() -> bool with Mut, Panic, Div {
+    ll_overflowed() || ll_over_budget()
+}
+
+// The first event, in ledger order, whose own grade is above the budget; -1
+// when there is none.  Composition is the least upper bound of the order the
+// budget is compared in, so a ledger over budget has such an event unless the
+// excess comes from a stage record alone.
+fn ll_first_offender() -> i64 with Mut, Panic, Div {
+    if LL_BUD_RANK < 0 { return -1 }
+    ll_sort_events()
+    var k: i64 = 0
+    while k < LL_EV_N {
+        let e = LL_SORT_A[k as usize]
+        if !ll_le(LL_EV_RANK[e as usize], LL_EV_BITS[e as usize], LL_BUD_RANK, LL_BUD_BITS) { return e }
+        k = k + 1
+    }
+    -1
+}
+
+// The refusal of a COMPLETE ledger over its budget, as the text that follows
+// `error[E448]: loss budget exceeded: ` (the driver prints that head as one
+// literal, which is what the diagnostic identity gate reads as the meaning of
+// the code):
+//   composed <grade>, budget <grade>; first offending event pass=<name>
+//   fn=<index> site=<site>
+// An incomplete ledger has its own first line: ll_incomplete_line.
+pub fn ll_refusal_text() -> string with Mut, Panic, Div, Alloc {
+    let c = ll_composed()
+    let off = ll_first_offender()
+    LL_OUT_N = 0
+    ll_put_str("composed ")
+    ll_put_grade(c.0, c.1)
+    ll_put_str(", budget ")
+    ll_put_budget()
+    ll_put_str("; first offending event pass=")
+    if off < 0 {
+        ll_put_str("none fn=-1 site=-1")
+    } else {
+        ll_put_str(ll_pass_name(LL_EV_PASS[off as usize]))
+        ll_put_str(" fn=")
+        ll_put_i64(LL_EV_FN[off as usize])
+        ll_put_str(" site=")
+        ll_put_i64(LL_EV_SITE[off as usize])
+    }
+    str_from_bytes(LL_OUT, LL_OUT_N)
+}
+
+// What overflowed, for the note under error[E448]: "the loss ledger overflowed
+// its ..."; "" when no capacity was exceeded.
+pub fn ll_overflow_note() -> string with Mut, Panic, Div, Alloc {
+    if LL_OVERFLOW == 0 { return "" }
+    LL_OUT_N = 0
+    ll_put_str("the loss ledger overflowed its ")
+    if LL_OVERFLOW == 1 {
+        ll_put_str("capacity of ")
+        ll_put_i64(LL_EV_CAP)
+        ll_put_str(" event(s)")
+    } else if LL_OVERFLOW == 2 {
+        ll_put_str("stack of 16 open pass brackets")
+    } else if LL_OVERFLOW == 3 {
+        ll_put_str("table of 32 stage records")
+    } else if LL_OVERFLOW == 4 {
+        ll_put_str("table of float-literal file names (8192 names, 2097152 bytes, 8192 bytes a name)")
+    } else {
+        ll_put_str("set of float-literal positions (capacity ")
+        ll_put_i64(LL_LIT_SEEN_CAP)
+        ll_put_str(")")
+    }
+    str_from_bytes(LL_OUT, LL_OUT_N)
+}
+
+// The whole first line of the refusal of an INCOMPLETE ledger, which is not a
+// budget decision: it says what happened to the ledger, which structure, and
+// its capacity.  It carries the same code as the budget refusal (one code for
+// "the loss ledger refuses this compilation") and is assembled here rather than
+// printed as a literal.  "" when the ledger is complete.
+pub fn ll_incomplete_line() -> string with Mut, Panic, Div, Alloc {
+    if LL_OVERFLOW == 0 && LL_MISUSE == 0 { return "" }
+    if LL_OVERFLOW != 0 {
+        let note = ll_overflow_note()
+        LL_OUT_N = 0
+        ll_put_str("error[E448]: ")
+        ll_put_str(note)
+        ll_put_str("; the ledger is incomplete and the compilation is refused")
+        return str_from_bytes(LL_OUT, LL_OUT_N)
+    }
+    LL_OUT_N = 0
+    ll_put_str("error[E448]: the loss ledger is inconsistent: ")
+    if LL_MISUSE == 1 {
+        ll_put_str("a pass bracket was closed that was not open, or for another pass or function")
+    } else if LL_MISUSE == 2 {
+        ll_put_str("a rewrite was noted outside any pass bracket")
+    } else if LL_MISUSE == 3 {
+        ll_put_str("an event belongs to no stage of the route")
+    } else if LL_MISUSE == 4 {
+        ll_put_str("a pass bracket was still open when the stages were recorded")
+    } else {
+        ll_put_str("a float literal was noted with no class")
+    }
+    ll_put_str("; the compilation is refused")
+    str_from_bytes(LL_OUT, LL_OUT_N)
+}
+
+// The `literal` lines and the `literals` line.  Lines are ordered by file name
+// (bytes), then line, then column: an order that does not depend on the order
+// the modules were parsed in.
+fn ll_put_literals() with Mut, Panic, Div {
+    ll_sort(LL_LF_N, 2)
+    var k: i64 = 0
+    while k < LL_LF_N {
+        LL_LF_RANK[LL_SORT_A[k as usize] as usize] = k
+        k = k + 1
+    }
+    ll_sort(LL_LIT_N, 1)
+    k = 0
+    while k < LL_LIT_N {
+        let e = LL_SORT_A[k as usize] as usize
+        if LL_LIT_CLASS[e] == 1 { ll_put_str("literal\tinexact\t") } else { ll_put_str("literal\tundetermined\t") }
+        let f = LL_LIT_FILE[e] as usize
+        var i: i64 = 0
+        while i < LL_LF_LEN[f] && LL_OUT_N < 16777216 {
+            LL_OUT[LL_OUT_N as usize] = LL_LF_BYTES[(LL_LF_OFF[f] + i) as usize]
+            LL_OUT_N = LL_OUT_N + 1
+            i = i + 1
+        }
+        if i < LL_LF_LEN[f] { LL_OUT_BAD = 1 }
+        ll_put_str("\t")
+        ll_put_i64(LL_LIT_LINE[e])
+        ll_put_str("\t")
+        ll_put_i64(LL_LIT_COL[e])
+        ll_put_str("\n")
+        k = k + 1
+    }
+    ll_put_str("literals\texact=")
+    ll_put_i64(LL_LIT_EXACT)
+    ll_put_str("\tinexact=")
+    ll_put_i64(LL_LIT_INEXACT)
+    ll_put_str("\tundetermined=")
+    ll_put_i64(LL_LIT_UNDET)
+    ll_put_str("\tlisted=")
+    ll_put_i64(LL_LIT_N)
+    ll_put_str("\n")
+}
+
+pub fn ll_render(elf_sha256_hex: string, optimize: bool, version: string) -> string with Mut, Panic, Div, Alloc {
+    LL_OUT_N = 0
+    LL_OUT_BAD = 0
+    ll_put_str("pharos-ledger\t2\n")
+    ll_put_str("compiler\t")
+    ll_put_str(version)
+    ll_put_str("\n")
+    ll_put_str("optimize\t")
+    if optimize { ll_put_str("1") } else { ll_put_str("0") }
+    ll_put_str("\n")
+    ll_put_str("cache\tbypassed\n")
+    ll_put_str("elf_sha256\t")
+    ll_put_str(elf_sha256_hex)
+    ll_put_str("\n")
+
+    // Stage lines in ascending stage id: emit the smallest id above the last.
+    var last: i64 = -1
+    var emitted: i64 = 0
+    while emitted < LL_ST_N {
+        var best: i64 = -1
+        var i: i64 = 0
+        while i < LL_ST_N {
+            let id = LL_ST_ID[i as usize]
+            if id > last && (best < 0 || id < LL_ST_ID[best as usize]) { best = i }
+            i = i + 1
+        }
+        if best < 0 { emitted = LL_ST_N } else {
+            last = LL_ST_ID[best as usize]
+            ll_put_str("stage\t")
+            ll_put_i64(last)
+            ll_put_str("\t")
+            ll_put_str(ll_stage_name(last))
+            ll_put_str("\t")
+            ll_put_str(ll_basis_name(LL_ST_BASIS[best as usize]))
+            ll_put_str("\t")
+            ll_put_str(ll_grade_name(LL_ST_RANK[best as usize]))
+            ll_put_str("\t")
+            ll_put_i64(LL_ST_BITS[best as usize])
+            ll_put_str("\n")
+            emitted = emitted + 1
+        }
+    }
+
+    ll_sort_events()
+    var k: i64 = 0
+    while k < LL_EV_N {
+        let e = LL_SORT_A[k as usize] as usize
+        ll_put_str("event\t")
+        ll_put_i64(LL_EV_PASS[e])
+        ll_put_str("\t")
+        ll_put_str(ll_pass_name(LL_EV_PASS[e]))
+        ll_put_str("\t")
+        ll_put_i64(LL_EV_FN[e])
+        ll_put_str("\t")
+        ll_put_i64(LL_EV_SITE[e])
+        ll_put_str("\t")
+        ll_put_i64(LL_EV_COUNT[e])
+        ll_put_str("\t")
+        ll_put_str(ll_grade_name(LL_EV_RANK[e]))
+        ll_put_str("\t")
+        ll_put_i64(LL_EV_BITS[e])
+        ll_put_str("\n")
+        k = k + 1
+    }
+
+    ll_put_literals()
+
+    // A ledger without a stage record measured nothing: it never reads as
+    // loss-free.
+    var c = ll_composed()
+    if LL_ST_N == 0 { c = (5, 0) }
+    ll_put_str("verdict\t")
+    ll_put_str(ll_grade_name(c.0))
+    ll_put_str("\t")
+    ll_put_i64(c.1)
+    ll_put_str("\tbasis=")
+    ll_put_str(ll_basis_name(ll_weakest_basis()))
+    ll_put_str("\tbudget=")
+    ll_put_budget()
+    ll_put_str("\tADMITTED\n")
+    str_from_bytes(LL_OUT, LL_OUT_N)
+}
+
+// ============================================================================
+// SHA-256 of the ELF
+// ============================================================================
+
+fn ll_sha_hex_digit(v: i64) -> i64 {
+    if v < 10 { return 48 + v }
+    87 + v
+}
+
+// The digest as 64 lowercase hex digits.
+fn ll_sha_hex(digest: &SHA256Digest) -> string with Mut, Panic, Div, Alloc {
+    var k: i32 = 0
+    var pos: i64 = 0
+    while k < 32 {
+        let b = sha256_digest_byte(digest, k)
+        LL_SHA_HEX[pos as usize] = ll_sha_hex_digit((b >> 4) & 15) as i8
+        LL_SHA_HEX[(pos + 1) as usize] = ll_sha_hex_digit(b & 15) as i8
+        pos = pos + 2
+        k = k + 1
+    }
+    str_from_bytes(LL_SHA_HEX, 64)
+}
+
+// SHA-256 of the first `len` bytes of a string (self-tests: FIPS 180-4 vectors).
+pub fn ll_sha256_text_hex(text: string, len: i64) -> string with Mut, Panic, Div, Alloc {
+    var st: SHA256State = sha256_init()
+    var i: i64 = 0
+    while i < len {
+        sha256_update_byte(&! st, (str_char_at(text, i) as i64) & 255)
+        i = i + 1
+    }
+    let digest: SHA256Digest = sha256_finalize(st)
+    ll_sha_hex(&digest)
+}
+
+// SHA-256 of a file read back from disk, as 64 lowercase hex digits; "" when
+// the file cannot be opened or a read fails.
+pub fn ll_sha256_file_hex(path: string) -> string with IO, Mut, Panic, Div, Alloc {
+    let fd = syscall6(2, path, 0, 0, 0, 0, 0)
+    if fd < 0 { return "" }
+    var st: SHA256State = sha256_init()
+    var reading: bool = true
+    var failed: bool = false
+    while reading {
+        let got = syscall6(0, fd, &! LL_SHA_IO, 262144, 0, 0, 0)
+        if got < 0 || got > 262144 {
+            failed = true
+            reading = false
+        } else if got == 0 {
+            reading = false
+        } else {
+            var i: i64 = 0
+            while i < got {
+                sha256_update_byte(&! st, (LL_SHA_IO[i as usize] as i64) & 255)
+                i = i + 1
+            }
+        }
+    }
+    let _closed = syscall6(3, fd, 0, 0, 0, 0, 0)
+    if failed { return "" }
+    let digest: SHA256Digest = sha256_finalize(st)
+    ll_sha_hex(&digest)
+}

@@ -1,0 +1,1081 @@
+// self-hosted::ir::loss_ledger_selftests -- self-tests for ir::loss_ledger.
+//
+// Split out of loss_ledger.sio: the compiler imports loss_ledger, and the lean_single
+// seed that builds it has a fixed 16 MiB source buffer for the whole import
+// closure, so test code must not ride along into every compiler build.
+// Run through self-hosted/ir/loss_ledger_self_test_runner.sio.
+
+module ir::loss_ledger_selftests
+
+use ir::ir::*
+use parser::ast::*
+use ir::loss_ledger::*
+use lexer::span::{srcmap_begin_file}
+
+// ============================================================================
+// Self-tests
+// ============================================================================
+
+// Independent copy of the checker's lattice (tools/pharos/pharos_ledger.sio
+// loss_le / loss_compose) for cross-checking ll_le / ll_compose.
+fn ll_ref_le(ra: i64, ba: i64, rb: i64, bb: i64) -> bool {
+    if ra == 3 && rb == 3 { return bb <= ba }
+    ra <= rb
+}
+
+fn ll_ref_compose(ra: i64, ba: i64, rb: i64, bb: i64) -> (i64, i64) {
+    if ra == 5 || rb == 5 { return (5, 0) }
+    if ra == 4 || rb == 4 { return (4, 0) }
+    if ra == 3 && rb == 3 {
+        let m = if ba < bb { ba } else { bb }
+        return (3, m)
+    }
+    if ra == 3 { return (3, ba) }
+    if rb == 3 { return (3, bb) }
+    if ra == 2 || rb == 2 { return (2, 53) }
+    if ra == 1 || rb == 1 { return (1, 53) }
+    (0, 53)
+}
+
+fn ll_test_fail(name: string) -> i64 with IO, Mut, Panic, Div {
+    print("loss_ledger_self_test: FAIL ")
+    print(name)
+    print("\n")
+    1
+}
+
+// Canonical bits for a rank, and the 4 bit-widths tried for precision-demotion.
+fn ll_test_bits(rank: i64, variant: i64) -> i64 {
+    if rank == 3 {
+        if variant == 0 { return 1 }
+        if variant == 1 { return 24 }
+        if variant == 2 { return 53 }
+        return 113
+    }
+    if rank >= 4 { return 0 }
+    53
+}
+
+fn ll_test_compose() -> i64 with IO, Mut, Panic, Div {
+    var ra: i64 = 0
+    while ra < 6 {
+        var va: i64 = 0
+        while va < 4 {
+            var rb: i64 = 0
+            while rb < 6 {
+                var vb: i64 = 0
+                while vb < 4 {
+                    let ba = ll_test_bits(ra, va)
+                    let bb = ll_test_bits(rb, vb)
+                    let x = ll_compose(ra, ba, rb, bb)
+                    let y = ll_ref_compose(ra, ba, rb, bb)
+                    if x.0 != y.0 || x.1 != y.1 { return ll_test_fail("compose: differs from checker") }
+                    if ll_le(ra, ba, rb, bb) != ll_ref_le(ra, ba, rb, bb) { return ll_test_fail("compose: le differs from checker") }
+                    vb = vb + 1
+                }
+                rb = rb + 1
+            }
+            va = va + 1
+        }
+        ra = ra + 1
+    }
+    let p = ll_compose(3, 24, 3, 53)
+    if p.0 != 3 || p.1 != 24 { return ll_test_fail("compose: demotion 24 with demotion 53") }
+    let q = ll_compose(3, 24, 0, 53)
+    if q.0 != 3 || q.1 != 24 { return ll_test_fail("compose: demotion 24 with loss-free") }
+    let r = ll_compose(0, 53, 2, 53)
+    if r.0 != 2 || r.1 != 53 { return ll_test_fail("compose: free with reassociation") }
+    let s = ll_compose(2, 53, 3, 24)
+    if s.0 != 3 || s.1 != 24 { return ll_test_fail("compose: reassociation with demotion") }
+    let t = ll_compose(4, 0, 3, 24)
+    if t.0 != 4 { return ll_test_fail("compose: collapse dominates demotion") }
+    let u = ll_compose(5, 0, 4, 0)
+    if u.0 != 5 { return ll_test_fail("compose: silence dominates") }
+    if !ll_le(3, 53, 3, 24) { return ll_test_fail("le: more bits is below fewer bits") }
+    if ll_le(3, 24, 3, 53) { return ll_test_fail("le: fewer bits is not below more bits") }
+    if ll_le(2, 53, 1, 53) { return ll_test_fail("le: reassociation is above rounding-shift") }
+    0
+}
+
+fn ll_test_parse() -> i64 with IO, Mut, Panic, Div {
+    let a = ll_parse_grade("loss-free")
+    if a.0 != 0 || a.1 != 53 { return ll_test_fail("parse: loss-free") }
+    let b = ll_parse_grade("rounding-shift")
+    if b.0 != 1 || b.1 != 53 { return ll_test_fail("parse: rounding-shift") }
+    let c = ll_parse_grade("reassociation")
+    if c.0 != 2 || c.1 != 53 { return ll_test_fail("parse: reassociation") }
+    let d = ll_parse_grade("precision-demotion:24")
+    if d.0 != 3 || d.1 != 24 { return ll_test_fail("parse: demotion:24") }
+    let d2 = ll_parse_grade("precision-demotion:113")
+    if d2.0 != 3 || d2.1 != 113 { return ll_test_fail("parse: demotion:113") }
+    let d3 = ll_parse_grade("precision-demotion:1")
+    if d3.0 != 3 || d3.1 != 1 { return ll_test_fail("parse: demotion:1") }
+    let e = ll_parse_grade("provenance-collapse")
+    if e.0 != 4 || e.1 != 0 { return ll_test_fail("parse: provenance-collapse") }
+    let f = ll_parse_grade("unaccounted-silence")
+    if f.0 != 5 || f.1 != 0 { return ll_test_fail("parse: unaccounted-silence") }
+    if ll_parse_grade("precision-demotion").0 != -1 { return ll_test_fail("parse: bare demotion is invalid") }
+    if ll_parse_grade("precision-demotion:0").0 != -1 { return ll_test_fail("parse: demotion:0") }
+    if ll_parse_grade("precision-demotion:114").0 != -1 { return ll_test_fail("parse: demotion:114") }
+    if ll_parse_grade("precision-demotion:").0 != -1 { return ll_test_fail("parse: demotion: empty") }
+    if ll_parse_grade("precision-demotion:2x").0 != -1 { return ll_test_fail("parse: demotion:2x") }
+    if ll_parse_grade("").0 != -1 { return ll_test_fail("parse: empty") }
+    if ll_parse_grade("bogus").0 != -1 { return ll_test_fail("parse: bogus") }
+    var k: i64 = 0
+    while k < 6 {
+        if k != 3 {
+            if ll_parse_grade(ll_grade_name(k)).0 != k { return ll_test_fail("parse: name round trip") }
+        }
+        k = k + 1
+    }
+    if !str_eq(ll_grade_name(9), "unknown") { return ll_test_fail("grade_name: unknown") }
+    if !str_eq(ll_pass_name(99), "unknown") { return ll_test_fail("pass_name: unknown") }
+    if !str_eq(ll_stage_name(99), "unknown") { return ll_test_fail("stage_name: unknown") }
+    0
+}
+
+// Fills `m` with two functions (4 and 3 instructions).
+fn ll_test_fill(m: &! IrModule) with Mut, Panic, Div, Alloc {
+    var fi: i64 = 0
+    while fi < 2 {
+        var f = ir_empty_function()
+        let rc = ir_function_alloc_region(&! f)
+        var n: i64 = 4 - fi
+        var j: i64 = 0
+        while j < n {
+            let rp = ir_region_push(&! f.region, ir_load_imm(j, 10 * (fi + 1) + j))
+            j = j + 1
+        }
+        f.instr_count = n
+        f.reg_count = n
+        ir_fn_set(&! (*m), fi, f)
+        fi = fi + 1
+    }
+    (*m).fn_count = 2
+}
+
+// There are 16 per-instruction arrays in the digest; `which` 0..15 pokes one.
+fn ll_poke(which: i64, at: i64, d: i64) with Mut, Panic, Div {
+    let a = at as usize
+    if which == 0 { IR_A_OP[a] = IR_A_OP[a] + d }
+    if which == 1 { IR_A_DST[a] = IR_A_DST[a] + d }
+    if which == 2 { IR_A_SRC1[a] = IR_A_SRC1[a] + d }
+    if which == 3 { IR_A_SRC2[a] = IR_A_SRC2[a] + d }
+    if which == 4 { IR_A_IMM_I64[a] = IR_A_IMM_I64[a] + d }
+    if which == 5 {
+        // Assign and restore rather than add and subtract: a float
+        // read-modify-write on a global array element miscompiles here.
+        if d > 0 {
+            LL_SAVED_F64 = IR_A_IMM_F64[a]
+            IR_A_IMM_F64[a] = 7.25
+        } else {
+            IR_A_IMM_F64[a] = LL_SAVED_F64
+        }
+    }
+    if which == 6 { IR_A_IMM_FLAGS[a] = IR_A_IMM_FLAGS[a] + d }
+    if which == 7 { IR_A_BIN_OP[a] = IR_A_BIN_OP[a] + d }
+    if which == 8 { IR_A_UN_OP[a] = IR_A_UN_OP[a] + d }
+    if which == 9 { IR_A_LABEL_ID[a] = IR_A_LABEL_ID[a] + d }
+    if which == 10 { IR_A_FN_ID[a] = IR_A_FN_ID[a] + d }
+    if which == 11 { IR_A_FIELD_IDX[a] = IR_A_FIELD_IDX[a] + d }
+    if which == 12 { IR_A_ARG_COUNT[a] = IR_A_ARG_COUNT[a] + d }
+    if which == 13 { IR_A_ARG_BASE[a] = IR_A_ARG_BASE[a] + d }
+    if which == 14 { IR_A_NAME_ID[a] = IR_A_NAME_ID[a] + d }
+    if which == 15 { IR_A_SRC_SITE[a] = IR_A_SRC_SITE[a] + d }
+}
+
+// The slot of instruction 1 of function `fi`.
+fn ll_test_slot(m: &IrModule, fi: i64, idx: i64) -> i64 with Mut, Panic, Div {
+    ir_region_slot_r(ir_fn_get(&(*m), fi).region, idx)
+}
+
+fn ll_test_digest_covers(m: &! IrModule) -> i64 with IO, Mut, Panic, Div {
+    let at = ll_test_slot(&(*m), 0, 1)
+    let d0 = ll_fn_digest(&(*m), 0)
+    let e0 = ll_fn_digest(&(*m), 1)
+    if d0 != ll_fn_digest(&(*m), 0) { return ll_test_fail("digest: not deterministic") }
+    if d0 == e0 { return ll_test_fail("digest: different functions collide") }
+    var w: i64 = 0
+    while w < 16 {
+        ll_poke(w, at, 1)
+        let d1 = ll_fn_digest(&(*m), 0)
+        let e1 = ll_fn_digest(&(*m), 1)
+        ll_poke(w, at, -1)
+        let d2 = ll_fn_digest(&(*m), 0)
+        if d1 == d0 {
+            print("loss_ledger_self_test: digest does not cover array index ")
+            print_int(w)
+            print("\n")
+            return 1
+        }
+        if e1 != e0 { return ll_test_fail("digest: poke leaked into another function") }
+        if d2 != d0 {
+            print("loss_ledger_self_test: digest not restored after undo, array index ")
+            print_int(w)
+            print("\n")
+            return 1
+        }
+        w = w + 1
+    }
+    // call-argument registers live in the flat pool, not in the slot arrays
+    let saved_count = IR_A_ARG_COUNT[at as usize]
+    IR_A_ARG_COUNT[at as usize] = 1
+    let base = IR_A_ARG_BASE[at as usize]
+    let da = ll_fn_digest(&(*m), 0)
+    IR_ARG_POOL[base as usize] = IR_ARG_POOL[base as usize] + 1
+    let db = ll_fn_digest(&(*m), 0)
+    IR_ARG_POOL[base as usize] = IR_ARG_POOL[base as usize] - 1
+    IR_A_ARG_COUNT[at as usize] = saved_count
+    if da == db { return ll_test_fail("digest: call argument pool not covered") }
+    if ll_fn_digest(&(*m), 0) != d0 { return ll_test_fail("digest: not restored after arg test") }
+    // instr_count
+    var f = ir_fn_get(&(*m), 0)
+    let saved = f.instr_count
+    f.instr_count = saved - 1
+    ir_fn_set(&! (*m), 0, f)
+    let dc = ll_fn_digest(&(*m), 0)
+    f.instr_count = saved
+    ir_fn_set(&! (*m), 0, f)
+    if dc == d0 { return ll_test_fail("digest: instr_count not covered") }
+    if ll_fn_digest(&(*m), 0) != d0 { return ll_test_fail("digest: not restored after count test") }
+    // module digest: fn_count and per-function change
+    let m0 = ll_module_digest(&(*m))
+    (*m).fn_count = 1
+    let m1 = ll_module_digest(&(*m))
+    (*m).fn_count = 2
+    if m0 == m1 { return ll_test_fail("module digest: fn_count not covered") }
+    let at1 = ll_test_slot(&(*m), 1, 0)
+    ll_poke(4, at1, 1)
+    let m2 = ll_module_digest(&(*m))
+    ll_poke(4, at1, -1)
+    if m2 == m0 { return ll_test_fail("module digest: function body not covered") }
+    if ll_module_digest(&(*m)) != m0 { return ll_test_fail("module digest: not restored") }
+    0
+}
+
+fn ll_test_event(i: i64, pass_id: i64, fi: i64, site: i64, count: i64, rank: i64, bits: i64) -> bool {
+    if i < 0 || i >= LL_EV_N { return false }
+    let e = i as usize
+    LL_EV_PASS[e] == pass_id && LL_EV_FN[e] == fi && LL_EV_SITE[e] == site && LL_EV_COUNT[e] == count && LL_EV_RANK[e] == rank && LL_EV_BITS[e] == bits
+}
+
+fn ll_test_brackets(m: &! IrModule) -> i64 with IO, Mut, Panic, Div {
+    let at = ll_test_slot(&(*m), 0, 1)
+
+    // silence: changed, nothing reported
+    ll_configure("t.ledger", -1, 0)
+    ll_pass_begin(3, &(*m), 0)
+    ll_poke(4, at, 1)
+    ll_pass_end(3, &(*m), 0)
+    ll_poke(4, at, -1)
+    if ll_event_count() != 1 || !ll_test_event(0, 3, 0, -1, 0, 5, 0) { return ll_test_fail("silence") }
+
+    // a second silent invocation of the same pass and function merges
+    ll_pass_begin(3, &(*m), 0)
+    ll_poke(4, at, 1)
+    ll_pass_end(3, &(*m), 0)
+    ll_poke(4, at, -1)
+    if ll_event_count() != 1 || !ll_test_event(0, 3, 0, -1, 0, 5, 0) { return ll_test_fail("silence: merge per pass and function") }
+
+    // lossfree_summary
+    ll_configure("t.ledger", -1, 0)
+    ll_pass_begin(4, &(*m), 0)
+    ll_note_lossfree()
+    ll_note_lossfree()
+    ll_note_lossfree()
+    ll_poke(4, at, 1)
+    ll_pass_end(4, &(*m), 0)
+    ll_poke(4, at, -1)
+    if ll_event_count() != 1 || !ll_test_event(0, 4, 0, -1, 3, 0, 53) { return ll_test_fail("lossfree_summary") }
+
+    // lossy_itemised
+    ll_configure("t.ledger", -1, 0)
+    ll_pass_begin(2, &(*m), 1)
+    ll_note_lossy(7, 2, 53)
+    ll_poke(4, ll_test_slot(&(*m), 1, 0), 1)
+    ll_pass_end(2, &(*m), 1)
+    ll_poke(4, ll_test_slot(&(*m), 1, 0), -1)
+    if ll_event_count() != 1 || !ll_test_event(0, 2, 1, 7, 1, 2, 53) { return ll_test_fail("lossy_itemised") }
+
+    // no_change
+    ll_configure("t.ledger", -1, 0)
+    ll_pass_begin(5, &(*m), 0)
+    ll_pass_end(5, &(*m), 0)
+    if ll_event_count() != 0 { return ll_test_fail("no_change") }
+
+    // silenced_reporter
+    ll_configure("t.ledger", -1, 0)
+    ll_set_silenced_pass(3)
+    ll_pass_begin(3, &(*m), 0)
+    ll_note_lossfree()
+    ll_note_lossy(1, 1, 53)
+    ll_poke(4, at, 1)
+    ll_pass_end(3, &(*m), 0)
+    ll_poke(4, at, -1)
+    if ll_event_count() != 1 || !ll_test_event(0, 3, 0, -1, 0, 5, 0) { return ll_test_fail("silenced_reporter: silent pass") }
+    ll_pass_begin(4, &(*m), 0)
+    ll_note_lossfree()
+    ll_poke(4, at, 1)
+    ll_pass_end(4, &(*m), 0)
+    ll_poke(4, at, -1)
+    if ll_event_count() != 2 || !ll_test_event(1, 4, 0, -1, 1, 0, 53) { return ll_test_fail("silenced_reporter: other pass still reports") }
+    ll_set_silenced_pass(0)
+
+    // whole-module brackets
+    ll_configure("t.ledger", -1, 0)
+    ll_module_pass_begin(20, &(*m))
+    ll_poke(4, ll_test_slot(&(*m), 1, 0), 1)
+    ll_module_pass_end(20, &(*m))
+    ll_poke(4, ll_test_slot(&(*m), 1, 0), -1)
+    if ll_event_count() != 1 || !ll_test_event(0, 20, -1, -1, 0, 5, 0) { return ll_test_fail("module bracket: silence") }
+    ll_module_pass_begin(21, &(*m))
+    ll_note_lossfree()
+    ll_poke(4, ll_test_slot(&(*m), 1, 0), 1)
+    ll_module_pass_end(21, &(*m))
+    ll_poke(4, ll_test_slot(&(*m), 1, 0), -1)
+    if ll_event_count() != 2 || !ll_test_event(1, 21, -1, -1, 1, 0, 53) { return ll_test_fail("module bracket: reported") }
+
+    // unbalanced and mismatched brackets refuse
+    ll_configure("t.ledger", -1, 0)
+    ll_pass_end(3, &(*m), 0)
+    if !ll_overflowed() { return ll_test_fail("end without begin must refuse") }
+    ll_configure("t.ledger", -1, 0)
+    ll_pass_begin(3, &(*m), 0)
+    ll_pass_end(4, &(*m), 0)
+    if !ll_overflowed() { return ll_test_fail("mismatched end must refuse") }
+
+    // nested brackets keep their own state
+    ll_configure("t.ledger", -1, 0)
+    ll_pass_begin(30, &(*m), 0)
+    ll_pass_begin(11, &(*m), 0)
+    ll_note_lossfree()
+    ll_poke(4, at, 1)
+    ll_pass_end(11, &(*m), 0)
+    ll_note_lossfree()
+    ll_note_lossfree()
+    ll_pass_end(30, &(*m), 0)
+    ll_poke(4, at, -1)
+    if ll_overflowed() { return ll_test_fail("nesting: balanced") }
+    if ll_event_count() != 2 || !ll_test_event(0, 11, 0, -1, 1, 0, 53) || !ll_test_event(1, 30, 0, -1, 2, 0, 53) { return ll_test_fail("nesting: frames") }
+    0
+}
+
+fn ll_test_capacity_and_inactive(m: &! IrModule) -> i64 with IO, Mut, Panic, Div {
+    let at = ll_test_slot(&(*m), 0, 1)
+    ll_configure("t.ledger", -1, 0)
+    var i: i64 = 0
+    while i < 65537 {
+        ll_note_lossy(i, 1, 53)
+        i = i + 1
+    }
+    if !ll_overflowed() { return ll_test_fail("overflow: flag") }
+    if ll_event_count() != 65536 { return ll_test_fail("overflow: count") }
+    ll_reset()
+    if ll_overflowed() || ll_event_count() != 0 { return ll_test_fail("reset") }
+
+    // inactive: nothing is recorded
+    ll_configure("", -1, 0)
+    if ll_active() { return ll_test_fail("inactive: ll_active") }
+    ll_pass_begin(3, &(*m), 0)
+    ll_note_lossfree()
+    ll_note_lossy(1, 2, 53)
+    ll_poke(4, at, 1)
+    ll_pass_end(3, &(*m), 0)
+    ll_module_pass_begin(20, &(*m))
+    ll_module_pass_end(20, &(*m))
+    ll_stage_record(120, 2, 2, 53)
+    ll_poke(4, at, -1)
+    if ll_event_count() != 0 || LL_ST_N != 0 || LL_SP != 0 || ll_overflowed() { return ll_test_fail("inactive: recorded something") }
+    if ll_weakest_basis() != 0 { return ll_test_fail("inactive: basis") }
+    0
+}
+
+fn ll_test_verdict(m: &! IrModule) -> i64 with IO, Mut, Panic, Div {
+    // budget
+    ll_configure("", 1, 53)
+    if !ll_active() { return ll_test_fail("budget: a budget activates recording") }
+    ll_pass_begin(3, &(*m), 0)
+    ll_note_lossy(4, 2, 53)
+    ll_pass_end(3, &(*m), 0)
+    if !ll_over_budget() { return ll_test_fail("budget: reassociation over rounding-shift") }
+    ll_configure("", 2, 53)
+    ll_pass_begin(3, &(*m), 0)
+    ll_note_lossy(4, 2, 53)
+    ll_pass_end(3, &(*m), 0)
+    if ll_over_budget() { return ll_test_fail("budget: reassociation within reassociation") }
+    ll_configure("", 3, 53)
+    ll_pass_begin(3, &(*m), 0)
+    ll_note_lossy(4, 3, 24)
+    ll_pass_end(3, &(*m), 0)
+    if !ll_over_budget() { return ll_test_fail("budget: demotion 24 over demotion 53") }
+    ll_configure("", 3, 24)
+    ll_pass_begin(3, &(*m), 0)
+    ll_note_lossy(4, 3, 53)
+    ll_pass_end(3, &(*m), 0)
+    if ll_over_budget() { return ll_test_fail("budget: demotion 53 within demotion 24") }
+    ll_configure("", -1, 0)
+    ll_configure("x", -1, 0)
+    ll_pass_begin(3, &(*m), 0)
+    ll_note_lossy(4, 5, 0)
+    ll_pass_end(3, &(*m), 0)
+    if ll_over_budget() { return ll_test_fail("budget: no budget never refuses") }
+
+    // stages: none reads as silence, nothing recorded reads as basis none
+    ll_configure("x", -1, 0)
+    if ll_weakest_basis() != 0 { return ll_test_fail("stage: nothing recorded") }
+    ll_stage_record(110, 2, 0, 53)
+    ll_stage_record(120, 0, 0, 53)
+    let c = ll_composed()
+    if c.0 != 5 { return ll_test_fail("stage: basis none must compose to silence") }
+    if ll_weakest_basis() != 0 { return ll_test_fail("stage: weakest basis none") }
+    ll_configure("x", -1, 0)
+    ll_stage_record(110, 2, 0, 53)
+    ll_stage_record(130, 1, 0, 53)
+    if ll_weakest_basis() != 1 { return ll_test_fail("stage: weakest basis census") }
+    let c2 = ll_composed()
+    if c2.0 != 0 || c2.1 != 53 { return ll_test_fail("stage: loss-free stages compose loss-free") }
+    ll_stage_record(110, 2, 1, 53)
+    if ll_composed().0 != 1 { return ll_test_fail("stage: repeated id composes") }
+    0
+}
+
+fn ll_test_fill_render(m: &! IrModule, order: i64) with Mut, Panic, Div {
+    ll_configure("x", -1, 0)
+    // stages in a scrambled order too
+    if order == 0 {
+        ll_stage_record(130, 1, 0, 53)
+        ll_stage_record(110, 2, 0, 53)
+        ll_stage_record(120, 2, 2, 53)
+    } else {
+        ll_stage_record(120, 2, 2, 53)
+        ll_stage_record(110, 2, 0, 53)
+        ll_stage_record(130, 1, 0, 53)
+    }
+    var n: i64 = 0
+    while n < 4 {
+        var k = n
+        if order != 0 { k = 3 - n }
+        if k == 0 {
+            ll_pass_begin(3, &(*m), 1)
+            ll_note_lossy(5, 2, 53)
+            ll_pass_end(3, &(*m), 1)
+        }
+        if k == 1 {
+            ll_pass_begin(1, &(*m), 0)
+            ll_note_lossy(9, 1, 53)
+            ll_pass_end(1, &(*m), 0)
+        }
+        if k == 2 {
+            ll_pass_begin(3, &(*m), 0)
+            ll_note_lossy(2, 2, 53)
+            ll_pass_end(3, &(*m), 0)
+        }
+        if k == 3 {
+            ll_pass_begin(10, &(*m), 1)
+            ll_note_lossy(1, 1, 53)
+            ll_pass_end(10, &(*m), 1)
+        }
+        n = n + 1
+    }
+}
+
+fn ll_test_render(m: &! IrModule) -> i64 with IO, Mut, Panic, Div, Alloc {
+    let hex = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    ll_test_fill_render(&! (*m), 0)
+    let s1 = ll_render(hex, true, "v-test")
+    ll_test_fill_render(&! (*m), 1)
+    let s2 = ll_render(hex, true, "v-test")
+    if !str_eq(s1, s2) { return ll_test_fail("render: depends on insertion order") }
+    let h1 = "pharos-ledger\t2\ncompiler\tv-test\noptimize\t1\ncache\tbypassed\n"
+    let h2 = "elf_sha256\t" + hex + "\n"
+    let st = "stage\t110\tlowering\tevent\tloss-free\t53\nstage\t120\toptimizer\tevent\treassociation\t53\nstage\t130\tcodegen\tcensus\tloss-free\t53\n"
+    let ev1 = "event\t1\tintegral_center\t0\t9\t1\trounding-shift\t53\nevent\t3\tconst_fold\t0\t2\t1\treassociation\t53\n"
+    let ev2 = "event\t3\tconst_fold\t1\t5\t1\treassociation\t53\nevent\t10\tcse\t1\t1\t1\trounding-shift\t53\n"
+    let tail = "literals\texact=0\tinexact=0\tundetermined=0\tlisted=0\nverdict\treassociation\t53\tbasis=census\tbudget=none\tADMITTED\n"
+    let expected = h1 + h2 + st + ev1 + ev2 + tail
+    if !str_eq(s1, expected) {
+        print(s1)
+        return ll_test_fail("render: text differs from the schema-2 layout")
+    }
+    // a budget and an optimize=0 header; with no stage record nothing was
+    // measured, and the verdict line must not say loss-free
+    ll_configure("x", 3, 24)
+    let h1a = "pharos-ledger\t2\ncompiler\tv\noptimize\t0\ncache\tbypassed\n"
+    let s3 = ll_render(hex, false, "v")
+    let e3 = h1a + h2 + "literals\texact=0\tinexact=0\tundetermined=0\tlisted=0\nverdict\tunaccounted-silence\t0\tbasis=none\tbudget=precision-demotion:24\tADMITTED\n"
+    if !str_eq(s3, e3) {
+        print(s3)
+        return ll_test_fail("render: empty ledger")
+    }
+    0
+}
+
+// Stage events, the stage records of the route, and the ledger they render to.
+fn ll_test_route(m: &! IrModule) -> i64 with IO, Mut, Panic, Div, Alloc {
+    let hex = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let h2 = "elf_sha256\t" + hex + "\n"
+    let lits = "literals\texact=0\tinexact=0\tundetermined=0\tlisted=0\n"
+
+    // inactive: a stage event records nothing
+    ll_configure("", -1, 0)
+    ll_stage_event(111, -1, -1, 1, 53)
+    ll_record_route_stages(true)
+    if ll_event_count() != 0 || LL_ST_N != 0 { return ll_test_fail("route: inactive recorded something") }
+
+    // no optimiser, no event: three census stages, and the verdict says census
+    ll_configure("x", -1, 0)
+    ll_record_route_stages(false)
+    if LL_ST_N != 3 || ll_weakest_basis() != 1 || ll_overflowed() { return ll_test_fail("route: three census stages without -O") }
+    let s0 = ll_render(hex, false, "v")
+    let e0 = "pharos-ledger\t2\ncompiler\tv\noptimize\t0\ncache\tbypassed\n" + h2 + "stage\t100\tfrontend\tcensus\tloss-free\t53\nstage\t110\tlowering\tcensus\tloss-free\t53\nstage\t130\tcodegen\tcensus\tloss-free\t53\n" + lits + "verdict\tloss-free\t53\tbasis=census\tbudget=none\tADMITTED\n"
+    if !str_eq(s0, e0) {
+        print(s0)
+        return ll_test_fail("route: ledger of a build without -O")
+    }
+
+    // lowering events merge per pass; each stage is graded by its own events
+    ll_configure("x", -1, 0)
+    ll_stage_event(111, -1, -1, 1, 53)
+    ll_stage_event(113, -1, -1, 4, 0)
+    ll_stage_event(111, -1, -1, 1, 53)
+    if ll_event_count() != 2 { return ll_test_fail("route: stage events without a site must merge per pass") }
+    ll_stage_event(112, 4, 7, 4, 0)
+    if ll_event_count() != 3 { return ll_test_fail("route: a stage event with a site is itemised") }
+    ll_events_clear()
+    if ll_event_count() != 0 { return ll_test_fail("route: ll_events_clear") }
+    ll_stage_event(111, -1, -1, 1, 53)
+    ll_stage_event(111, -1, -1, 1, 53)
+    ll_pass_begin(3, &(*m), 0)
+    ll_note_lossfree()
+    ll_pass_end(3, &(*m), 0)
+    ll_record_route_stages(true)
+    if ll_overflowed() { return ll_test_fail("route: a well-formed route set a refusal flag") }
+    if LL_ST_N != 4 || ll_weakest_basis() != 1 { return ll_test_fail("route: four stages with -O, weakest basis census") }
+    let c = ll_composed()
+    if c.0 != 1 || c.1 != 53 { return ll_test_fail("route: composed grade must be rounding-shift") }
+    let s1 = ll_render(hex, true, "v")
+    let e1 = "pharos-ledger\t2\ncompiler\tv\noptimize\t1\ncache\tbypassed\n" + h2 + "stage\t100\tfrontend\tcensus\tloss-free\t53\nstage\t110\tlowering\tcensus\trounding-shift\t53\nstage\t120\toptimizer\tevent\tloss-free\t53\nstage\t130\tcodegen\tcensus\tloss-free\t53\n" + "event\t111\tf32_carried_as_f64\t-1\t-1\t2\trounding-shift\t53\nevent\t3\tconst_fold\t0\t-1\t1\tloss-free\t53\n" + lits + "verdict\trounding-shift\t53\tbasis=census\tbudget=none\tADMITTED\n"
+    if !str_eq(s1, e1) {
+        print(s1)
+        return ll_test_fail("route: ledger of a build with -O and a lowering event")
+    }
+    // recording the stages twice does not compose them twice or duplicate them
+    ll_record_route_stages(true)
+    if LL_ST_N != 4 { return ll_test_fail("route: stages recorded twice") }
+
+    // an optimiser event without the optimiser, and an event of no stage, are
+    // wiring errors: the caller must refuse
+    ll_configure("x", -1, 0)
+    ll_pass_begin(3, &(*m), 0)
+    ll_note_lossfree()
+    ll_pass_end(3, &(*m), 0)
+    ll_record_route_stages(false)
+    if !ll_overflowed() { return ll_test_fail("route: optimiser event without -O must refuse") }
+    ll_configure("x", -1, 0)
+    ll_note_lossy(1, 2, 53)
+    ll_record_route_stages(true)
+    if !ll_overflowed() { return ll_test_fail("route: an event outside every stage must refuse") }
+    ll_configure("x", -1, 0)
+    ll_stage_event(20, -1, -1, 0, 53)
+    ll_record_route_stages(true)
+    if !ll_overflowed() { return ll_test_fail("route: a reserved pass id must refuse") }
+    0
+}
+
+// The refusal decision and its text (error[E448]).
+fn ll_test_refusal(m: &! IrModule) -> i64 with IO, Mut, Panic, Div, Alloc {
+    // within budget: not refused
+    ll_configure("", 1, 53)
+    ll_stage_event(111, -1, -1, 1, 53)
+    ll_record_route_stages(false)
+    if ll_refused() { return ll_test_fail("refusal: rounding-shift within rounding-shift") }
+    // over budget: the first offending event in ledger order is named
+    ll_configure("", 1, 53)
+    ll_pass_begin(1, &(*m), 2)
+    ll_note_lossy(9, 2, 53)
+    ll_pass_end(1, &(*m), 2)
+    ll_pass_begin(1, &(*m), 0)
+    ll_note_lossy(4, 2, 53)
+    ll_pass_end(1, &(*m), 0)
+    ll_stage_event(111, -1, -1, 1, 53)
+    ll_record_route_stages(true)
+    if !ll_refused() { return ll_test_fail("refusal: reassociation over rounding-shift") }
+    let t1 = ll_refusal_text()
+    if !str_eq(t1, "composed reassociation, budget rounding-shift; first offending event pass=integral_center fn=0 site=4") {
+        print(t1)
+        return ll_test_fail("refusal: text")
+    }
+    // a demotion budget is compared by bits and printed with them
+    ll_configure("", 3, 24)
+    ll_stage_event(113, -1, -1, 4, 0)
+    ll_record_route_stages(false)
+    let t2 = ll_refusal_text()
+    if !ll_refused() || !str_eq(t2, "composed provenance-collapse, budget precision-demotion:24; first offending event pass=knowledge_ctor_prov_discarded fn=-1 site=-1") {
+        print(t2)
+        return ll_test_fail("refusal: demotion budget")
+    }
+    // no budget: nothing is over it
+    ll_configure("x", -1, 0)
+    ll_stage_event(113, -1, -1, 4, 0)
+    ll_record_route_stages(false)
+    if ll_refused() { return ll_test_fail("refusal: no budget never refuses a complete ledger") }
+    // overflow refuses under every budget and without one, and never reads as
+    // the grade of the events that did fit
+    ll_configure("x", 5, 0)
+    ll_set_event_capacity(1)
+    if ll_event_capacity() != 1 { return ll_test_fail("refusal: test capacity") }
+    ll_stage_event(111, -1, -1, 1, 53)
+    ll_stage_event(113, -1, -1, 4, 0)
+    ll_record_route_stages(false)
+    if !ll_capacity_overflowed() || !ll_refused() { return ll_test_fail("refusal: overflow under unaccounted-silence") }
+    // its first line says what happened, not "budget exceeded"
+    let t3 = ll_incomplete_line()
+    if !str_eq(t3, "error[E448]: the loss ledger overflowed its capacity of 1 event(s); the ledger is incomplete and the compilation is refused") {
+        print(t3)
+        return ll_test_fail("refusal: overflow line")
+    }
+    ll_configure("x", -1, 0)
+    if ll_event_capacity() != 65536 { return ll_test_fail("refusal: ll_configure must restore the capacity") }
+    ll_set_event_capacity(0)
+    ll_set_event_capacity(65537)
+    if ll_event_capacity() != 65536 { return ll_test_fail("refusal: out-of-range capacities are ignored") }
+    if str_len(ll_incomplete_line()) != 0 { return ll_test_fail("refusal: a complete ledger has no incomplete line") }
+    // an inconsistent ledger is refused too: a lossy note outside any bracket
+    // leaves an event of no stage
+    ll_note_lossy(1, 2, 53)
+    ll_record_route_stages(true)
+    let t4 = ll_incomplete_line()
+    if !ll_refused() || !str_eq(t4, "error[E448]: the loss ledger is inconsistent: an event belongs to no stage of the route; the compilation is refused") {
+        print(t4)
+        return ll_test_fail("refusal: inconsistent ledger")
+    }
+    // a loss-free note outside any bracket refuses as well
+    ll_configure("x", -1, 0)
+    ll_note_lossfree()
+    ll_record_route_stages(true)
+    let t5 = ll_incomplete_line()
+    if !ll_refused() || !str_eq(t5, "error[E448]: the loss ledger is inconsistent: a rewrite was noted outside any pass bracket; the compilation is refused") {
+        print(t5)
+        return ll_test_fail("refusal: loss-free note outside a bracket")
+    }
+    // a bracket that is opened and never closed
+    ll_configure("x", -1, 0)
+    ll_pass_begin(3, &(*m), 0)
+    ll_note_lossfree()
+    ll_record_route_stages(true)
+    let t6 = ll_incomplete_line()
+    if !ll_refused() || !str_eq(t6, "error[E448]: the loss ledger is inconsistent: a pass bracket was still open when the stages were recorded; the compilation is refused") {
+        print(t6)
+        return ll_test_fail("refusal: bracket left open")
+    }
+    // a bracket closed for another function
+    ll_configure("x", -1, 0)
+    ll_pass_begin(3, &(*m), 0)
+    ll_pass_end(3, &(*m), 1)
+    ll_record_route_stages(true)
+    let t7 = ll_incomplete_line()
+    if !ll_refused() || !str_eq(t7, "error[E448]: the loss ledger is inconsistent: a pass bracket was closed that was not open, or for another pass or function; the compilation is refused") {
+        print(t7)
+        return ll_test_fail("refusal: mismatched bracket")
+    }
+    ll_configure("", -1, 0)
+    0
+}
+
+// What the digest covers outside the sixteen slot arrays: the instruction's
+// name (length and bytes) and the function metadata a pass could change.  One
+// field at a time is changed between begin and end with no note; the result
+// must be unaccounted-silence for that pass and function.
+fn ll_poke_meta(m: &! IrModule, which: i64, at: i64, d: i64) with Mut, Panic, Div {
+    if which <= 6 {
+        var f = ir_fn_get(&(*m), 0)
+        if which == 0 { f.reg_count = f.reg_count + d }
+        if which == 1 { f.returns_float = f.returns_float + d }
+        if which == 2 { f.is_sret = f.is_sret + d }
+        if which == 3 { f.compile_strategy = f.compile_strategy + d }
+        if which == 4 { f.param_count = f.param_count + d }
+        if which == 5 { f.param_regs[0] = f.param_regs[0] + d }
+        if which == 6 { f.param_regs[63] = f.param_regs[63] + d }
+        ir_fn_set(&! (*m), 0, f)
+        return
+    }
+    let a = at as usize
+    if which == 7 { IR_A_NAME_LEN[a] = IR_A_NAME_LEN[a] + d }
+    if which == 8 {
+        let off = IR_A_NAME_OFF[a] as usize
+        IR_NAME_POOL[off] = ((IR_NAME_POOL[off] as i64) + d) as i8
+    }
+    if which == 9 { IR_A_NAME_OFF[a] = IR_A_NAME_OFF[a] + d }
+}
+
+fn ll_test_digest_meta(m: &! IrModule) -> i64 with IO, Mut, Panic, Div {
+    let at = ll_test_slot(&(*m), 0, 1)
+    let clean = ll_fn_digest(&(*m), 0)
+    ir_arena_put_name(at, make_name("abc"))
+    let named = ll_fn_digest(&(*m), 0)
+    if named == clean { return ll_test_fail("digest: giving an instruction a name must change it") }
+    var w: i64 = 0
+    while w < 10 {
+        ll_configure("t.ledger", -1, 0)
+        ll_pass_begin(3, &(*m), 0)
+        ll_poke_meta(&! (*m), w, at, 1)
+        ll_pass_end(3, &(*m), 0)
+        ll_poke_meta(&! (*m), w, at, -1)
+        if ll_event_count() != 1 || !ll_test_event(0, 3, 0, -1, 0, 5, 0) {
+            print("loss_ledger_self_test: a silent change of metadata field ")
+            print_int(w)
+            print(" is not unaccounted-silence\n")
+            return 1
+        }
+        if ll_fn_digest(&(*m), 0) != named {
+            print("loss_ledger_self_test: digest not restored after metadata field ")
+            print_int(w)
+            print("\n")
+            return 1
+        }
+        w = w + 1
+    }
+    // the same name written again at another pool offset is the same instruction
+    ll_configure("t.ledger", -1, 0)
+    ll_pass_begin(3, &(*m), 0)
+    IR_A_NAME_LEN[at as usize] = 0
+    ir_arena_put_name(at, make_name("abc"))
+    ll_pass_end(3, &(*m), 0)
+    if ll_event_count() != 0 { return ll_test_fail("digest: an equal name at another offset must not read as a change") }
+    IR_A_NAME_LEN[at as usize] = 0
+    if ll_fn_digest(&(*m), 0) != clean { return ll_test_fail("digest: not restored after the name tests") }
+    ll_configure("", -1, 0)
+    0
+}
+
+// FIPS 180-4 vectors through the digest routine the ledger uses.
+fn ll_test_sha256() -> i64 with IO, Mut, Panic, Div, Alloc {
+    if !str_eq(ll_sha256_text_hex("", 0), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") {
+        return ll_test_fail("sha256: empty message")
+    }
+    if !str_eq(ll_sha256_text_hex("abc", 3), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") {
+        return ll_test_fail("sha256: abc")
+    }
+    let m448 = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+    if str_len(m448) != 56 { return ll_test_fail("sha256: 448-bit message length") }
+    if !str_eq(ll_sha256_text_hex(m448, 56), "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1") {
+        return ll_test_fail("sha256: 448-bit message")
+    }
+    if str_len(ll_sha256_file_hex("/nonexistent-dir-pharos/no-such-file")) != 0 {
+        return ll_test_fail("sha256: an unreadable file must give the empty string")
+    }
+    0
+}
+
+// The literal classifier: the value is mantissa * 10^exp10.
+// 0 exact in binary64, 1 inexact, 2 undetermined.
+fn ll_test_literal_class() -> i64 with IO, Mut, Panic, Div {
+    // exact
+    if ll_literal_class(5, -1, false) != 0 { return ll_test_fail("literal: 0.5 is exact") }
+    if ll_literal_class(25, -2, false) != 0 { return ll_test_fail("literal: 0.25 is exact") }
+    if ll_literal_class(1, 0, false) != 0 { return ll_test_fail("literal: 1 is exact") }
+    if ll_literal_class(1, 22, false) != 0 { return ll_test_fail("literal: 1e22 is exact") }
+    if ll_literal_class(9007199254740992, 0, false) != 0 { return ll_test_fail("literal: 2^53 is exact") }
+    if ll_literal_class(0, -5, false) != 0 { return ll_test_fail("literal: 0.00000 is exact") }
+    if ll_literal_class(20, -1, false) != 0 { return ll_test_fail("literal: 2.0 is exact") }
+    if ll_literal_class(50, -2, false) != 0 { return ll_test_fail("literal: 0.50 is exact") }
+    if ll_literal_class(125, -3, false) != 0 { return ll_test_fail("literal: 0.125 is exact") }
+    if ll_literal_class(9007199254740991, 0, false) != 0 { return ll_test_fail("literal: 2^53 - 1 is exact") }
+    if ll_literal_class(4611686018427387904, 0, false) != 0 { return ll_test_fail("literal: 2^62 is exact") }
+    if ll_literal_class(1000000000000000000, 4, false) != 0 { return ll_test_fail("literal: 10^18 * 10^4 is exact") }
+    // 5^27 * 10^-27 = 2^-27: the deepest negative exponent an i64 mantissa can make exact
+    if ll_literal_class(7450580596923828125, -27, false) != 0 { return ll_test_fail("literal: 2^-27 is exact") }
+    // zero is exact whatever the exponent
+    if ll_literal_class(0, 0, false) != 0 { return ll_test_fail("literal: 0 is exact") }
+    if ll_literal_class(0, 999, false) != 0 { return ll_test_fail("literal: 0e999 is exact") }
+    if ll_literal_class(0, -999, false) != 0 { return ll_test_fail("literal: 0e-999 is exact") }
+    // inexact
+    if ll_literal_class(1, -1, false) != 1 { return ll_test_fail("literal: 0.1 is inexact") }
+    if ll_literal_class(3, -1, false) != 1 { return ll_test_fail("literal: 0.3 is inexact") }
+    if ll_literal_class(2, -1, false) != 1 { return ll_test_fail("literal: 0.2 is inexact") }
+    if ll_literal_class(9007199254740993, 0, false) != 1 { return ll_test_fail("literal: 2^53 + 1 is inexact") }
+    if ll_literal_class(1, 23, false) != 1 { return ll_test_fail("literal: 1e23 is inexact") }
+    if ll_literal_class(9223372036854775807, 0, false) != 1 { return ll_test_fail("literal: 2^63 - 1 is inexact") }
+    if ll_literal_class(1, -28, false) != 1 { return ll_test_fail("literal: 1e-28 is inexact") }
+    // beyond the finite range the text is not a binary64 value
+    if ll_literal_class(1, 400, false) != 1 { return ll_test_fail("literal: 1e400 is inexact") }
+    if ll_literal_class(1, -400, false) != 1 { return ll_test_fail("literal: 1e-400 is inexact") }
+    // the 17-digit spellings of the largest finite double, of the smallest
+    // normal one and of the smallest subnormal are not those values
+    if ll_literal_class(17976931348623157, 292, false) != 1 { return ll_test_fail("literal: 1.7976931348623157e308 is inexact") }
+    if ll_literal_class(22250738585072014, -324, false) != 1 { return ll_test_fail("literal: 2.2250738585072014e-308 is inexact") }
+    if ll_literal_class(49406564584124654, -340, false) != 1 { return ll_test_fail("literal: 4.9406564584124654e-324 is inexact") }
+    if ll_literal_class(5, -324, false) != 1 { return ll_test_fail("literal: 5e-324 is inexact") }
+    // undetermined: digits the mantissa could not hold, an exponent beyond
+    // +-400, a mantissa that is not one
+    if ll_literal_class(5, -1, true) != 2 { return ll_test_fail("literal: a non-zero tail is undetermined") }
+    if ll_literal_class(0, 0, true) != 2 { return ll_test_fail("literal: a non-zero tail is undetermined for mantissa 0") }
+    if ll_literal_class(17976931348623157, 292, true) != 2 { return ll_test_fail("literal: a non-zero tail is undetermined for an inexact head") }
+    if ll_literal_class(1, 401, false) != 2 { return ll_test_fail("literal: exp10 above 400 is undetermined") }
+    if ll_literal_class(1, -401, false) != 2 { return ll_test_fail("literal: exp10 below -400 is undetermined") }
+    if ll_literal_class(5, 9223372036854775807, false) != 2 { return ll_test_fail("literal: exp10 at i64 max is undetermined") }
+    if ll_literal_class(-1, 0, false) != 2 { return ll_test_fail("literal: a negative mantissa is undetermined") }
+    0
+}
+
+// Notes, the rendered section, the cap on listed lines and the counts beyond it.
+fn ll_test_literal_notes() -> i64 with IO, Mut, Panic, Div, Alloc {
+    let hex = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    let head = "pharos-ledger\t2\ncompiler\tv\noptimize\t0\ncache\tbypassed\nelf_sha256\t" + hex + "\nstage\t100\tfrontend\tcensus\tloss-free\t53\nstage\t110\tlowering\tcensus\tloss-free\t53\nstage\t130\tcodegen\tcensus\tloss-free\t53\n"
+    // inactive: nothing is counted
+    ll_configure("", -1, 0)
+    ll_note_literal(1, "a.sio", 1, 1)
+    if LL_LIT_EXACT != 0 || LL_LIT_INEXACT != 0 || LL_LIT_UNDET != 0 || LL_LIT_N != 0 || LL_LF_N != 0 || LL_LIT_SEEN_N != 0 {
+        return ll_test_fail("literal: inactive recorded something")
+    }
+    // all three classes are counted, two are listed; the lines are sorted by
+    // file (bytes), line, column, whatever the order of the notes
+    var order: i64 = 0
+    var first = ""
+    while order < 2 {
+        ll_configure("x", 0, 53)
+        if order == 0 {
+            ll_note_literal(0, "lib/a.sio", 1, 1)
+            ll_note_literal(1, "lib/b.sio", 3, 9)
+            ll_note_literal(2, "lib/a.sio", 7, 2)
+            ll_note_literal(1, "lib/a.sio", 7, 1)
+            ll_note_literal(1, "lib/a.sio", 2, 30)
+            ll_note_literal(1, "lib/a", 9, 9)
+            ll_note_literal(0, "z.sio", 5, 5)
+        } else {
+            ll_note_literal(0, "z.sio", 5, 5)
+            ll_note_literal(1, "lib/a", 9, 9)
+            ll_note_literal(1, "lib/a.sio", 2, 30)
+            ll_note_literal(1, "lib/a.sio", 7, 1)
+            ll_note_literal(2, "lib/a.sio", 7, 2)
+            ll_note_literal(1, "lib/b.sio", 3, 9)
+            ll_note_literal(0, "lib/a.sio", 1, 1)
+        }
+        if LL_LIT_EXACT != 2 || LL_LIT_INEXACT != 4 || LL_LIT_UNDET != 1 || LL_LIT_N != 5 { return ll_test_fail("literal: counts") }
+        // a file is parsed more than once: a position noted again, of any
+        // class, is the same literal and is not counted again
+        ll_note_literal(1, "lib/a.sio", 7, 1)
+        ll_note_literal(0, "lib/a.sio", 1, 1)
+        ll_note_literal(2, "lib/a.sio", 7, 2)
+        ll_note_literal(1, "lib/a", 9, 9)
+        ll_note_literal(0, "z.sio", 5, 5)
+        if LL_LIT_EXACT != 2 || LL_LIT_INEXACT != 4 || LL_LIT_UNDET != 1 || LL_LIT_N != 5 || LL_LF_N != 4 || LL_LIT_SEEN_N != 7 {
+            return ll_test_fail("literal: a position noted twice must count once")
+        }
+        // clearing the events for a second lowering keeps the literals
+        ll_events_clear()
+        ll_record_route_stages(false)
+        // literals are reported, not graded: a loss-free budget admits them
+        if ll_refused() || ll_overflowed() { return ll_test_fail("literal: an inexact literal must not refuse") }
+        let s = ll_render(hex, false, "v")
+        let want = head + "literal\tinexact\tlib/a\t9\t9\nliteral\tinexact\tlib/a.sio\t2\t30\nliteral\tinexact\tlib/a.sio\t7\t1\nliteral\tundetermined\tlib/a.sio\t7\t2\nliteral\tinexact\tlib/b.sio\t3\t9\nliterals\texact=2\tinexact=4\tundetermined=1\tlisted=5\nverdict\tloss-free\t53\tbasis=census\tbudget=loss-free\tADMITTED\n"
+        if !str_eq(s, want) {
+            print(s)
+            return ll_test_fail("literal: rendered section")
+        }
+        if order == 0 { first = s } else if !str_eq(first, s) { return ll_test_fail("literal: render depends on the order of the notes") }
+        order = order + 1
+    }
+    // a class outside 0..2 is a wiring error
+    ll_configure("x", -1, 0)
+    ll_note_literal(3, "a.sio", 1, 1)
+    if !ll_overflowed() { return ll_test_fail("literal: a class outside 0..2 must refuse") }
+    // the same line and column in two files are two literals; so are two
+    // columns of one line and two lines of one column
+    ll_configure("x", -1, 0)
+    ll_note_literal(1, "p.sio", 4, 8)
+    ll_note_literal(1, "q.sio", 4, 8)
+    ll_note_literal(1, "p.sio", 4, 9)
+    ll_note_literal(1, "p.sio", 5, 8)
+    ll_note_literal(0, "p.sio", 33554431, 33554431)
+    ll_note_literal(0, "p.sio", 33554431, 33554431)
+    if LL_LIT_INEXACT != 4 || LL_LIT_EXACT != 1 || LL_LIT_N != 4 { return ll_test_fail("literal: distinct positions") }
+    // an empty name is a file the caller does not know: written <unknown>, and
+    // never merged, because two unknown files can share a position
+    ll_configure("x", -1, 0)
+    ll_note_literal(1, "", 3, 4)
+    ll_note_literal(1, "", 3, 4)
+    ll_note_literal(0, "", 3, 9)
+    ll_note_literal(0, "", 3, 9)
+    ll_note_literal(2, "k.sio", 0, 0)
+    ll_note_literal(2, "k.sio", 0, 0)
+    ll_record_route_stages(false)
+    let su = ll_render(hex, false, "v")
+    if !str_eq(su, head + "literal\tinexact\t<unknown>\t3\t4\nliteral\tinexact\t<unknown>\t3\t4\nliteral\tundetermined\tk.sio\t0\t0\nliteral\tundetermined\tk.sio\t0\t0\nliterals\texact=2\tinexact=2\tundetermined=2\tlisted=4\nverdict\tloss-free\t53\tbasis=census\tbudget=none\tADMITTED\n") {
+        print(su)
+        return ll_test_fail("literal: unknown file or position")
+    }
+    // a control byte in a file name cannot break a line
+    ll_configure("x", -1, 0)
+    ll_note_literal(1, "a\tb\nc", 1, 2)
+    ll_record_route_stages(false)
+    let sc = ll_render(hex, false, "v")
+    if !str_eq(sc, head + "literal\tinexact\ta?b?c\t1\t2\nliterals\texact=0\tinexact=1\tundetermined=0\tlisted=1\nverdict\tloss-free\t53\tbasis=census\tbudget=none\tADMITTED\n") {
+        print(sc)
+        return ll_test_fail("literal: control bytes in a file name")
+    }
+    // the cap: 65,536 lines are listed, the counts go on, nothing overflows
+    ll_configure("x", -1, 0)
+    var i: i64 = 0
+    while i < 65546 {
+        ll_note_literal(1, "big.sio", 65546 - i, 4)
+        i = i + 1
+    }
+    i = 0
+    while i < 5 {
+        ll_note_literal(2, "big.sio", 70000 + i, 1)
+        i = i + 1
+    }
+    ll_note_literal(0, "big.sio", 1, 1)
+    ll_note_literal(0, "big.sio", 1, 2)
+    ll_note_literal(0, "big.sio", 1, 3)
+    if LL_LIT_N != 65536 || LL_LIT_EXACT != 3 || LL_LIT_INEXACT != 65546 || LL_LIT_UNDET != 5 { return ll_test_fail("literal: cap and counts beyond it") }
+    if ll_overflowed() { return ll_test_fail("literal: the cap on listed lines is not an overflow") }
+    ll_record_route_stages(false)
+    let sb = ll_render(hex, false, "v")
+    if LL_OUT_BAD != 0 { return ll_test_fail("literal: render buffer") }
+    // the first 65,536 notes are the ones listed (lines 65546 down to 11),
+    // sorted: the section starts at line 11 and ends at line 65546
+    let lead = head + "literal\tinexact\tbig.sio\t11\t4\nliteral\tinexact\tbig.sio\t12\t4\n"
+    let trail = "literal\tinexact\tbig.sio\t65546\t4\nliterals\texact=3\tinexact=65546\tundetermined=5\tlisted=65536\nverdict\tloss-free\t53\tbasis=census\tbudget=none\tADMITTED\n"
+    let nb = str_len(sb)
+    if nb < str_len(lead) + str_len(trail) { return ll_test_fail("literal: capped section is too short") }
+    if !str_eq(str_slice(sb, 0, str_len(lead)), lead) { return ll_test_fail("literal: capped section, first lines") }
+    if !str_eq(str_slice(sb, nb - str_len(trail), nb), trail) { return ll_test_fail("literal: capped section, last lines") }
+    var lines: i64 = 0
+    i = 0
+    while i < nb {
+        if str_char_at(sb, i) == 10 { lines = lines + 1 }
+        i = i + 1
+    }
+    if lines != 5 + 3 + 65536 + 2 { return ll_test_fail("literal: capped section, line count") }
+    // ll_configure starts a new compilation
+    ll_configure("x", -1, 0)
+    if LL_LIT_N != 0 || LL_LIT_INEXACT != 0 || LL_LF_N != 0 || LL_LIT_SEEN_N != 0 { return ll_test_fail("literal: ll_configure must reset") }
+    ll_note_literal(1, "big.sio", 11, 4)
+    if LL_LIT_INEXACT != 1 || LL_LIT_N != 1 { return ll_test_fail("literal: a position of an earlier compilation is not remembered") }
+    0
+}
+
+// The note the parser makes: by source-map id, without a string.  A file that
+// is lexed again gets a new id and the same path, and is the same file.
+fn ll_test_literal_src() -> i64 with IO, Mut, Panic, Div, Alloc {
+    let hex = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+    let head = "pharos-ledger\t2\ncompiler\tv\noptimize\t0\ncache\tbypassed\nelf_sha256\t" + hex + "\nstage\t100\tfrontend\tcensus\tloss-free\t53\nstage\t110\tlowering\tcensus\tloss-free\t53\nstage\t130\tcodegen\tcensus\tloss-free\t53\n"
+    let a1 = srcmap_begin_file("t8/src_a.sio")
+    let b1 = srcmap_begin_file("t8/src_b.sio")
+    let a2 = srcmap_begin_file("t8/src_a.sio")
+    if a1 <= 0 || b1 <= 0 || a2 <= 0 || a1 == a2 { return ll_test_fail("literal src: the source map gave no ids") }
+    // inactive: nothing is counted
+    ll_configure("", -1, 0)
+    ll_note_literal_src(1, a1, 1, 1)
+    if LL_LIT_INEXACT != 0 || LL_LF_N != 0 { return ll_test_fail("literal src: inactive recorded something") }
+    ll_configure("x", -1, 0)
+    ll_note_literal_src(1, a1, 3, 7)
+    ll_note_literal_src(0, a1, 4, 7)
+    ll_note_literal_src(1, b1, 3, 7)
+    // the second parse of a, and a consumer that notes the same token twice
+    ll_note_literal_src(1, a2, 3, 7)
+    ll_note_literal_src(1, a2, 3, 7)
+    ll_note_literal_src(0, a2, 4, 7)
+    ll_note_literal_src(2, a2, 9, 2)
+    // the same file through the string interface is the same file
+    ll_note_literal(1, "t8/src_a.sio", 3, 7)
+    // an id the source map does not hold: an unknown file, never merged
+    ll_note_literal_src(1, 0, 5, 5)
+    ll_note_literal_src(1, 0, 5, 5)
+    ll_note_literal_src(1, 999999, 5, 5)
+    if LL_LIT_EXACT != 1 || LL_LIT_INEXACT != 5 || LL_LIT_UNDET != 1 || LL_LF_N != 3 || ll_overflowed() {
+        return ll_test_fail("literal src: counts")
+    }
+    ll_record_route_stages(false)
+    let s = ll_render(hex, false, "v")
+    let want = head + "literal\tinexact\t<unknown>\t5\t5\nliteral\tinexact\t<unknown>\t5\t5\nliteral\tinexact\t<unknown>\t5\t5\nliteral\tinexact\tt8/src_a.sio\t3\t7\nliteral\tundetermined\tt8/src_a.sio\t9\t2\nliteral\tinexact\tt8/src_b.sio\t3\t7\nliterals\texact=1\tinexact=5\tundetermined=1\tlisted=6\nverdict\tloss-free\t53\tbasis=census\tbudget=none\tADMITTED\n"
+    if !str_eq(s, want) {
+        print(s)
+        return ll_test_fail("literal src: rendered section")
+    }
+    0
+}
+
+// The note under error[E448] names the structure that overflowed first.
+fn ll_test_overflow_note(m: &! IrModule) -> i64 with IO, Mut, Panic, Div, Alloc {
+    ll_configure("x", -1, 0)
+    if str_len(ll_overflow_note()) != 0 { return ll_test_fail("overflow note: nothing overflowed") }
+    // the event list
+    ll_set_event_capacity(1)
+    ll_stage_event(111, -1, -1, 1, 53)
+    ll_stage_event(113, -1, -1, 4, 0)
+    if !str_eq(ll_overflow_note(), "the loss ledger overflowed its capacity of 1 event(s)") {
+        print(ll_overflow_note())
+        return ll_test_fail("overflow note: event list")
+    }
+    // the first cause stays: a literal overflow after it does not rename it
+    LL_LIT_SEEN_CAP = 0
+    ll_note_literal(1, "a.sio", 1, 1)
+    if !str_eq(ll_overflow_note(), "the loss ledger overflowed its capacity of 1 event(s)") { return ll_test_fail("overflow note: first cause") }
+    // the set of literal positions: full at its capacity, refused, and named
+    ll_configure("x", 5, 0)
+    if LL_LIT_SEEN_CAP != 786432 { return ll_test_fail("overflow note: ll_configure must restore the position capacity") }
+    LL_LIT_SEEN_CAP = 2
+    ll_note_literal(1, "a.sio", 1, 1)
+    ll_note_literal(0, "a.sio", 1, 2)
+    ll_note_literal(1, "a.sio", 1, 1)
+    if ll_overflowed() { return ll_test_fail("overflow note: a full set still knows its members") }
+    ll_note_literal(1, "a.sio", 1, 3)
+    ll_record_route_stages(false)
+    if !ll_capacity_overflowed() || !ll_refused() || LL_LIT_INEXACT != 1 { return ll_test_fail("overflow note: a third position must overflow a set of two") }
+    if !str_eq(ll_overflow_note(), "the loss ledger overflowed its set of float-literal positions (capacity 2)") {
+        print(ll_overflow_note())
+        return ll_test_fail("overflow note: literal positions")
+    }
+    if !str_eq(ll_incomplete_line(), "error[E448]: the loss ledger overflowed its set of float-literal positions (capacity 2); the ledger is incomplete and the compilation is refused") {
+        return ll_test_fail("overflow note: refusal line")
+    }
+    // the bracket stack
+    ll_configure("x", -1, 0)
+    var d: i64 = 0
+    while d < 17 {
+        ll_pass_begin(3, &(*m), 0)
+        d = d + 1
+    }
+    if !str_eq(ll_overflow_note(), "the loss ledger overflowed its stack of 16 open pass brackets") {
+        print(ll_overflow_note())
+        return ll_test_fail("overflow note: bracket stack")
+    }
+    // a file name that does not fit the table
+    ll_configure("x", -1, 0)
+    var long = "0123456789abcdef"
+    while str_len(long) <= 8192 { long = long + long }
+    ll_note_literal(1, long, 1, 1)
+    if LL_LIT_INEXACT != 0 || !str_eq(ll_overflow_note(), "the loss ledger overflowed its table of float-literal file names (8192 names, 2097152 bytes, 8192 bytes a name)") {
+        print(ll_overflow_note())
+        return ll_test_fail("overflow note: file names")
+    }
+    ll_configure("x", -1, 0)
+    if ll_overflowed() { return ll_test_fail("overflow note: ll_configure must clear the cause") }
+    0
+}
+
+pub fn ll_run_self_tests() -> i64 with IO, Mut, Panic, Div, Alloc {
+    var failures: i64 = 0
+    failures = failures + ll_test_compose()
+    failures = failures + ll_test_parse()
+    var m = ir_empty_module()
+    ll_test_fill(&! m)
+    failures = failures + ll_test_digest_covers(&! m)
+    failures = failures + ll_test_digest_meta(&! m)
+    failures = failures + ll_test_brackets(&! m)
+    failures = failures + ll_test_capacity_and_inactive(&! m)
+    failures = failures + ll_test_verdict(&! m)
+    failures = failures + ll_test_render(&! m)
+    failures = failures + ll_test_route(&! m)
+    failures = failures + ll_test_refusal(&! m)
+    failures = failures + ll_test_sha256()
+    failures = failures + ll_test_literal_class()
+    failures = failures + ll_test_literal_notes()
+    failures = failures + ll_test_literal_src()
+    failures = failures + ll_test_overflow_note(&! m)
+    ll_configure("", -1, 0)
+    failures
+}

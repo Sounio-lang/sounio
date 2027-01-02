@@ -7,6 +7,7 @@ use lexer::token::*
 use lexer::cursor::*
 use lexer::tables::{keyword_lookup}
 use lexer::span::{srcmap_current}
+use ir::loss_ledger::{ll_active, ll_literal_class, ll_note_literal_src}
 
 // Token storage lives in the parallel scalar arrays below, outside Parser state.
 // (A `[Token; 2097152]` global, PARSER_TOKENS, used to sit here unread: nothing
@@ -2090,6 +2091,17 @@ fn parser_parse_float_token_big(start: i64, end: i64) -> f64 with Mut, Panic, Di
     pfl_slow_prepared(first_pow - (retained - 1), sticky)
 }
 
+// Pharos Live: what the last call of parser_parse_float_token read -- the
+// token's start offset, the decimal significand, the decimal exponent, and 1
+// when the pair is not the literal's value (digits the significand could not
+// hold, an exponent too long to trust, or a hex-float). The function only
+// leaves these; parser_ll_note_float reports them, for the token they were
+// read from.
+var PARSER_LL_AT: i64 = -1
+var PARSER_LL_SIG: i64 = 0
+var PARSER_LL_DEXP: i64 = 0
+var PARSER_LL_TAIL: i64 = 0
+
 // Decimal -> binary64 (#1626). Exact significand + decimal exponent, scaled in
 // as few roundings as possible.
 //
@@ -2119,12 +2131,15 @@ fn parser_parse_float_token(start: i64, end: i64) -> f64 with Mut, Panic, Div {
         let hb0 = CURSOR_SOURCE[start as usize]
         let hb1 = CURSOR_SOURCE[(start + 1) as usize]
         if hb0 == (48 as i8) && (hb1 == (120 as i8) || hb1 == (88 as i8)) {
+            PARSER_LL_AT = start
+            PARSER_LL_TAIL = 1
             return f64_hex_literal_from_source(start, end)
         }
     }
     var sig: i64 = 0
     var dexp: i64 = 0
     var sig_tail_nonzero = false
+    var exp_untrusted = false
     var seen_dot = false
     var i = start
     while i < end {
@@ -2177,6 +2192,7 @@ fn parser_parse_float_token(start: i64, end: i64) -> f64 with Mut, Panic, Div {
             }
             if ch2 >= (48 as i8) && ch2 <= (57 as i8) {
                 exp_value = exp_value * 10 + ((ch2 - (48 as i8)) as i64)
+                if exp_value > 99999999 { exp_untrusted = true }
             } else {
                 break
             }
@@ -2188,6 +2204,11 @@ fn parser_parse_float_token(start: i64, end: i64) -> f64 with Mut, Panic, Div {
             dexp = dexp + exp_value
         }
     }
+    PARSER_LL_AT = start
+    PARSER_LL_SIG = sig
+    PARSER_LL_DEXP = dexp
+    PARSER_LL_TAIL = 0
+    if sig_tail_nonzero || (exp_untrusted && sig != 0) { PARSER_LL_TAIL = 1 }
     if sig == 0 {
         return 0.0
     }
@@ -2452,6 +2473,44 @@ pub fn parser_hex_float_tail_ahead(p: Parser) -> bool with Mut, Panic, Div {
     false
 }
 
+// Pharos Live: reports the float literal at token `pos` to the loss ledger.
+//
+// Parser::current() calls it where it converts a FloatLit token, so every
+// consumer that reads `current().float_value` is covered by construction: an
+// expression literal, a refinement bound, a Knowledge threshold or epsilon, an
+// audit value, a `require` threshold, a property bound. Two consumers do not
+// convert through current() and call it themselves: parse_c99_hex_float_literal
+// (decimal = false: the decimal classifier does not apply, the literal is
+// undetermined) and study_parse_f64_value, which reads the token's text with
+// its own reader. For a decimal token whose digits were not the last ones
+// read, the function reads them itself.
+//
+// A site that notes twice, or a file that is parsed again, is harmless: the
+// ledger counts a position once. It does not allocate (current() has no Alloc
+// effect): the ledger takes the source-map id of the token stream and reads
+// the path from the source map.
+pub fn parser_ll_note_float(pos: i64, decimal: bool) with Mut, Panic, Div {
+    if !ll_active() { return }
+    var cls: i64 = 2
+    var line: i64 = 0
+    var col: i64 = 0
+    if pos >= 0 && pos < 2097152 {
+        line = PT_LINE[pos as usize]
+        col = PT_COL[pos as usize]
+        if decimal {
+            let start = PT_START[pos as usize]
+            if PARSER_LL_AT != start {
+                let _v = parser_parse_float_token(start, PT_END[pos as usize])
+            }
+            if PARSER_LL_AT == start {
+                cls = ll_literal_class(PARSER_LL_SIG, PARSER_LL_DEXP, PARSER_LL_TAIL != 0)
+            }
+        }
+    }
+    PARSER_LL_AT = -1
+    ll_note_literal_src(cls, srcmap_current(), line, col)
+}
+
 impl Parser {
     fn current(self: Parser) -> Token with Panic, Div, Mut {
         // Construct from parallel scalar arrays (boot4-compatible)
@@ -2462,6 +2521,8 @@ impl Parser {
             tok.int_value = PT_INT_VALUE[self.pos as usize]
             if pt_read_kind(self.pos) == TokenKind::FloatLit {
                 tok.float_value = parser_parse_float_token(PT_START[self.pos as usize], PT_END[self.pos as usize])
+                // Pharos Live: the one place a FloatLit token is converted.
+                parser_ll_note_float(self.pos, true)
             }
             tok.text_len = PT_TEXT_LEN[self.pos as usize]
         }

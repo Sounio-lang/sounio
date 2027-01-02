@@ -1,12 +1,56 @@
 // tools/pharos/pharos_ledger.sio
 //
-// Pillar I (Year-2): Pharos Executable Loss Ledger & Certificate Emitter.
-// Matches tests/oracles/pharos/pharos_ledger_twin.cpp and formal/SCPharosLossLedger.lean
-// byte-for-byte on verdicts, SHA-256-bound certificates, and exit codes:
-//   0 = ADMITTED / census OK / diff clean
-//   1 = REFUSED_BUDGET / diff non-empty
-//   2 = REFUSED_SILENCE (unregistered pass or observed loss exceeding pass ceiling)
-//   3 = malformed input / CLI usage error
+// Pharos: checker for the loss ledger the compiler writes.
+//
+//   pharos_ledger verify-ledger <ledger> <elf> [budget]
+//
+// <ledger> is the sidecar written by `madaros build ... --emit-loss-ledger`
+// (schema 2, rendered by ll_render in self-hosted/ir/loss_ledger.sio); <elf> is
+// the executable it names by SHA-256. The checker trusts nothing the ledger
+// says about itself: it re-reads every line, recomputes every stage grade from
+// the events, the verdict from the stages, and the digest from the ELF bytes.
+// It also refuses a ledger the compiler cannot write, so that editing the text
+// cannot turn a census into a measurement or slip in a line the renderer would
+// have merged.
+//
+// Exit codes (stdout and exit code are byte-identical to the C++23 twin,
+// tests/oracles/pharos/pharos_ledger_twin.cpp):
+//   0 = ADMITTED
+//   1 = REFUSED_BUDGET   the recomputed grade is not within [budget]
+//   2 = REFUSED_SILENCE  the recomputed grade is unaccounted-silence, or the
+//                        weakest basis is none; reported whatever the budget
+//   3 = MALFORMED        a rule below is violated, the digest does not match,
+//                        or the command line is wrong
+//
+// Rules, by the number printed in `failed\trule=<n>\tline=<n>\t<reason>`:
+//   1  file layout: header lines, section order, LF, tabs, no blank line, no
+//      control byte, nothing after the verdict line
+//   2  stage lines: ids 100 frontend, 110 lowering, 120 optimizer, 130 codegen,
+//      strictly ascending; 100, 110, 130 required; 120 exactly when optimize=1
+//   3  basis is none, census or event; a stage carries the basis the compiler
+//      has for it, or none: event for 120 (instrumented), census for 100, 110
+//      and 130 (argued by the route census); a stage with basis none is graded
+//      unaccounted-silence
+//   4  grade and bits form a valid pair
+//   5  event lines: pass id and name from the table below, the pass's stage has
+//      a stage line, count, ceiling of the pass; an optimiser event (1..13)
+//      names a function (fn >= 0), a lowering event (111..113) has fn = -1 and
+//      site = -1; lines strictly increasing in (fn, pass, site), so no key
+//      occurs twice
+//   6  recomputation: stage grade = composition of its events; verdict grade =
+//      composition of the stage grades; verdict basis = weakest stage basis
+//   7  literal lines and the literals line (literals do not enter the grade);
+//      lines strictly increasing in (file by unsigned bytes, line, column),
+//      except at a position the compiler does not merge (see
+//      literal_position_unmerged)
+//   8  verdict line: budget field, ADMITTED, grade within the ledger's budget
+//   9  SHA-256 of <elf> equals elf_sha256
+// Rule 10 is the [budget] argument: exit 1, not a malformed ledger.
+//
+// The lattice (grade_name, parse_grade, loss_le, loss_compose) agrees with
+// formal/SCPharosLossLedger.lean; the basis order and the verdict rule are
+// `verdict_basis_is_weakest` and `census_is_not_event` there. The Lean file
+// does not model the file syntax, the pass table or the digest.
 
 use crypto::sha256::{
     SHA256State, SHA256Digest,
@@ -26,35 +70,6 @@ fn print_i64(v: i64) with IO, Alloc, Div, Mut, Panic {
     if v >= 10 { print_i64(v / 10) }
     let d = v % 10
     print(str_slice("0123456789", d, d + 1))
-}
-
-fn hash_str(st: &!SHA256State, text: string) with Mut, Panic, Div {
-    let n = str_len(text)
-    var i: i64 = 0
-    while i < n {
-        sha256_update_byte(&!(*st), byte_at(text, i))
-        i = i + 1
-    }
-}
-
-fn hash_i64(st: &!SHA256State, v: i64) with Mut, Panic, Div {
-    if v < 0 {
-        sha256_update_byte(&!(*st), 45)
-        hash_i64(&!(*st), 0 - v)
-        return
-    }
-    if v >= 10 { hash_i64(&!(*st), v / 10) }
-    sha256_update_byte(&!(*st), 48 + (v % 10))
-}
-
-fn emit_and_hash_str(st: &!SHA256State, text: string) with IO, Mut, Panic, Div {
-    print(text)
-    hash_str(&!(*st), text)
-}
-
-fn emit_and_hash_i64(st: &!SHA256State, v: i64) with IO, Alloc, Mut, Panic, Div {
-    print_i64(v)
-    hash_i64(&!(*st), v)
 }
 
 fn print_hex_byte(b: i64) with IO, Alloc, Div {
@@ -137,61 +152,120 @@ fn loss_compose(ra: i64, ba: i64, rb: i64, bb: i64) -> (i64, i64) {
     (0, 53)
 }
 
-// Factual closed-world census of all 50 self-hosted/ir/*.sio modules on origin/main (9304ba4433).
-// Returns (max_rank, min_bits) or (-1, 0) if unregistered.
-fn ir_census_lookup(p: string) -> (i64, i64) {
-    if str_eq(p, "self-hosted/ir/algebra.sio") { return (0, 53) }
-    if str_eq(p, "self-hosted/ir/alias_analysis.sio") { return (0, 53) }
-    if str_eq(p, "self-hosted/ir/arena_v2_shadow.sio") { return (0, 53) }
-    if str_eq(p, "self-hosted/ir/arena_v2_soir_bridge.sio") { return (0, 53) }
-    if str_eq(p, "self-hosted/ir/async_lower.sio") { return (0, 53) }
-    if str_eq(p, "self-hosted/ir/auto_vectorize.sio") { return (2, 53) }
-    if str_eq(p, "self-hosted/ir/cfg.sio") { return (0, 53) }
-    if str_eq(p, "self-hosted/ir/closure.sio") { return (0, 53) }
-    if str_eq(p, "self-hosted/ir/const_prop.sio") { return (1, 53) }
-    if str_eq(p, "self-hosted/ir/constant_fold.sio") { return (1, 53) }
-    if str_eq(p, "self-hosted/ir/dce.sio") { return (0, 53) }
-    if str_eq(p, "self-hosted/ir/dead_code.sio") { return (0, 53) }
-    if str_eq(p, "self-hosted/ir/dep_graph.sio") { return (0, 53) }
-    if str_eq(p, "self-hosted/ir/disasm.sio") { return (0, 53) }
-    if str_eq(p, "self-hosted/ir/effects.sio") { return (0, 53) }
-    if str_eq(p, "self-hosted/ir/effects_self_test_runner.sio") { return (0, 53) }
-    if str_eq(p, "self-hosted/ir/effects_t03_probe.sio") { return (0, 53) }
-    if str_eq(p, "self-hosted/ir/egraph.sio") { return (2, 53) }
-    if str_eq(p, "self-hosted/ir/incremental.sio") { return (0, 53) }
-    if str_eq(p, "self-hosted/ir/inline.sio") { return (0, 53) }
-    if str_eq(p, "self-hosted/ir/ir.sio") { return (0, 53) }
-    if str_eq(p, "self-hosted/ir/knight_ir.sio") { return (0, 53) }
-    if str_eq(p, "self-hosted/ir/layout.sio") { return (0, 53) }
-    if str_eq(p, "self-hosted/ir/locality.sio") { return (0, 53) }
-    if str_eq(p, "self-hosted/ir/loop_opt.sio") { return (2, 53) }
-    if str_eq(p, "self-hosted/ir/lower.sio") { return (0, 53) }
-    if str_eq(p, "self-hosted/ir/memory_analysis.sio") { return (0, 53) }
-    if str_eq(p, "self-hosted/ir/mod.sio") { return (0, 53) }
-    if str_eq(p, "self-hosted/ir/module_cache.sio") { return (0, 53) }
-    if str_eq(p, "self-hosted/ir/normalize.sio") { return (0, 53) }
-    if str_eq(p, "self-hosted/ir/numeric_payload.sio") { return (0, 53) }
-    if str_eq(p, "self-hosted/ir/numeric_payload_wire.sio") { return (0, 53) }
-    if str_eq(p, "self-hosted/ir/opt_cleanup.sio") { return (2, 53) }
-    if str_eq(p, "self-hosted/ir/opt_strategy.sio") { return (0, 53) }
-    if str_eq(p, "self-hosted/ir/optimize.sio") { return (0, 53) }
-    if str_eq(p, "self-hosted/ir/profile.sio") { return (0, 53) }
-    if str_eq(p, "self-hosted/ir/reach_probe_runner.sio") { return (0, 53) }
-    if str_eq(p, "self-hosted/ir/reach_self_test_runner.sio") { return (0, 53) }
-    if str_eq(p, "self-hosted/ir/reachability.sio") { return (0, 53) }
-    if str_eq(p, "self-hosted/ir/rebracket_authority_self_test_runner.sio") { return (2, 53) }
-    if str_eq(p, "self-hosted/ir/serialize.sio") { return (0, 53) }
-    if str_eq(p, "self-hosted/ir/soir_reader.sio") { return (0, 53) }
-    if str_eq(p, "self-hosted/ir/soir_v6_reader.sio") { return (0, 53) }
-    if str_eq(p, "self-hosted/ir/soir_v6_writer.sio") { return (0, 53) }
-    if str_eq(p, "self-hosted/ir/soir_writer.sio") { return (0, 53) }
-    if str_eq(p, "self-hosted/ir/ssa.sio") { return (0, 53) }
-    if str_eq(p, "self-hosted/ir/stream_reach.sio") { return (0, 53) }
-    if str_eq(p, "self-hosted/ir/stream_reach_self_test_runner.sio") { return (0, 53) }
-    if str_eq(p, "self-hosted/ir/tailcall.sio") { return (0, 53) }
-    if str_eq(p, "self-hosted/ir/verify.sio") { return (0, 53) }
-    (-1, 0)
+// Names only: the ledger writes the bits of a grade in a column of their own.
+fn grade_rank_of_name(s: string) -> i64 {
+    if str_eq(s, "loss-free") { return 0 }
+    if str_eq(s, "rounding-shift") { return 1 }
+    if str_eq(s, "reassociation") { return 2 }
+    if str_eq(s, "precision-demotion") { return 3 }
+    if str_eq(s, "provenance-collapse") { return 4 }
+    if str_eq(s, "unaccounted-silence") { return 5 }
+    -1
 }
+
+// The bits column that goes with a rank: 53 for the three grades that keep the
+// mantissa, 1..113 for a demotion, 0 for collapse and silence.
+fn grade_bits_ok(rank: i64, bits: i64) -> bool {
+    if rank <= 2 { return bits == 53 }
+    if rank == 3 { return bits >= 1 && bits <= 113 }
+    bits == 0
+}
+
+fn basis_rank_of_name(s: string) -> i64 {
+    if str_eq(s, "none") { return 0 }
+    if str_eq(s, "census") { return 1 }
+    if str_eq(s, "event") { return 2 }
+    -1
+}
+
+fn basis_name(b: i64) -> string {
+    if b == 0 { return "none" }
+    if b == 1 { return "census" }
+    "event"
+}
+
+// ---------------------------------------------------------------------------
+// Identifier tables. These mirror the plan's "Pass and stage identifiers" and
+// the ceiling_grade column of tests/pharos_live/route_census.tsv. Ids 20, 21,
+// 22 and 30 are reserved for routes that are not instrumented and are not
+// accepted here.
+// ---------------------------------------------------------------------------
+
+fn stage_name(id: i64) -> string {
+    if id == 100 { return "frontend" }
+    if id == 110 { return "lowering" }
+    if id == 120 { return "optimizer" }
+    if id == 130 { return "codegen" }
+    ""
+}
+
+// Slot 0..3 of a stage id, or -1.
+fn stage_slot(id: i64) -> i64 {
+    if id == 100 { return 0 }
+    if id == 110 { return 1 }
+    if id == 120 { return 2 }
+    if id == 130 { return 3 }
+    -1
+}
+
+// Basis the compiler has for a stage (basis_rank_of_name numbering). Schema 2
+// fixes it by what is instrumented: the optimizer reports events for every
+// pass it runs; the front end, lowering and code generation are argued by the
+// route census. A stage line carries this basis or none, nothing else: a
+// census stage rewritten to `event` is not a ledger the compiler wrote.
+fn stage_basis(id: i64) -> i64 {
+    if id == 120 { return 2 }
+    1
+}
+
+fn pass_name(id: i64) -> string {
+    if id == 1 { return "integral_center" }
+    if id == 2 { return "dedup_imm" }
+    if id == 3 { return "const_fold" }
+    if id == 4 { return "copy_prop" }
+    if id == 5 { return "dse" }
+    if id == 6 { return "redundant_jump" }
+    if id == 7 { return "jump_to_return" }
+    if id == 8 { return "dead_after_jump" }
+    if id == 9 { return "dead_label" }
+    if id == 10 { return "cse" }
+    if id == 11 { return "dce" }
+    if id == 12 { return "sccp" }
+    if id == 13 { return "compact_nops" }
+    if id == 111 { return "f32_carried_as_f64" }
+    if id == 112 { return "knowledge_binop_provenance_dropped" }
+    if id == 113 { return "knowledge_ctor_prov_discarded" }
+    ""
+}
+
+// Stage slot an event of this pass belongs to: the optimizer for 1..13,
+// lowering for 111..113.
+fn pass_stage_slot(id: i64) -> i64 {
+    if id >= 1 && id <= 13 { return 2 }
+    if id >= 111 && id <= 113 { return 1 }
+    -1
+}
+
+// Highest rank the pass may report. No ceiling is a demotion, so the bits of a
+// ceiling are 53 (ranks 0..2) or 0 (rank 4). Pass 10 (cse) may merge a
+// floating-point + or * with one whose operands are in the other order, which
+// can change a NaN payload: rounding-shift. The other peels 2..13 are bit-exact.
+fn pass_ceiling_rank(id: i64) -> i64 {
+    if id == 1 { return 2 }
+    if id == 10 { return 1 }
+    if id == 111 { return 1 }
+    if id == 112 || id == 113 { return 4 }
+    0
+}
+
+fn ceiling_bits(rank: i64) -> i64 {
+    if rank >= 4 { return 0 }
+    53
+}
+
+// ---------------------------------------------------------------------------
+// Line reading
+// ---------------------------------------------------------------------------
 
 fn find_char(s: string, start: i64, end_pos: i64, target: i64) -> i64 with Mut, Panic {
     var i = start
@@ -202,228 +276,576 @@ fn find_char(s: string, start: i64, end_pos: i64, target: i64) -> i64 with Mut, 
     -1
 }
 
-fn cmd_census(list_path: string) -> i64 with IO, Alloc, Mut, Panic, Div {
-    if file_size(list_path) < 0 { return 3 }
-    let data = read_file(list_path)
-    let len = str_len(data)
-    if len == 0 { return 3 }
-    var pos: i64 = 0
-    var total: i64 = 0
-    var unaccounted: i64 = 0
-    while pos < len {
-        var eol = find_char(data, pos, len, 10)
-        if eol < 0 { eol = len }
-        var line_end = eol
-        if line_end > pos && byte_at(data, line_end - 1) == 13 {
-            line_end = line_end - 1
-        }
-        if line_end > pos {
-            let path = str_slice(data, pos, line_end)
-            let entry = ir_census_lookup(path)
-            if entry.0 < 0 {
-                unaccounted = unaccounted + 1
-                print("UNACCOUNTED\t")
-                print(path)
-                print("\n")
-            }
-            total = total + 1
-        }
-        pos = eol + 1
+fn field_count(line: string) -> i64 with Mut, Panic {
+    let n = str_len(line)
+    var c: i64 = 1
+    var i: i64 = 0
+    while i < n {
+        if byte_at(line, i) == 9 { c = c + 1 }
+        i = i + 1
     }
-    if total == 0 { return 3 }
-    if unaccounted > 0 {
-        print("PHAROS_CENSUS\tREFUSED_SILENCE\ttotal=")
-        print_i64(total)
-        print("\tregistered=50\tunaccounted=")
-        print_i64(unaccounted)
-        print("\n")
-        return 2
+    c
+}
+
+// The k-th tab-separated field (0-based), or "" when there is none.
+fn field_at(line: string, k: i64) -> string with Alloc, Mut, Panic {
+    let n = str_len(line)
+    var start: i64 = 0
+    var idx: i64 = 0
+    var i: i64 = 0
+    while i < n {
+        if byte_at(line, i) == 9 {
+            if idx == k { return str_slice(line, start, i) }
+            idx = idx + 1
+            start = i + 1
+        }
+        i = i + 1
     }
-    print("PHAROS_CENSUS\tOK\ttotal=")
-    print_i64(total)
-    print("\tregistered=50\tunaccounted=0\n")
+    if idx == k { return str_slice(line, start, n) }
+    ""
+}
+
+// A decimal integer exactly as the renderer writes one: an optional '-', no
+// leading zero, no "-0", at most 18 digits. Returns (ok, value).
+fn parse_int_canon(s: string) -> (bool, i64) with Mut, Panic {
+    let n = str_len(s)
+    if n == 0 { return (false, 0) }
+    var start: i64 = 0
+    var neg = false
+    if byte_at(s, 0) == 45 {
+        neg = true
+        start = 1
+    }
+    let digits = n - start
+    if digits < 1 || digits > 18 { return (false, 0) }
+    if byte_at(s, start) == 48 && (digits > 1 || neg) { return (false, 0) }
+    var acc: i64 = 0
+    var i = start
+    while i < n {
+        let d = byte_at(s, i) - 48
+        if d < 0 || d > 9 { return (false, 0) }
+        acc = acc * 10 + d
+        i = i + 1
+    }
+    if neg { return (true, 0 - acc) }
+    (true, acc)
+}
+
+fn has_prefix(s: string, prefix: string) -> bool with Alloc, Mut, Panic {
+    let n = str_len(s)
+    let m = str_len(prefix)
+    if n < m { return false }
+    str_eq(str_slice(s, 0, m), prefix)
+}
+
+fn after_prefix(s: string, prefix: string) -> string with Alloc, Mut, Panic {
+    str_slice(s, str_len(prefix), str_len(s))
+}
+
+// `<key><non-negative integer>`, for the fields of the literals line.
+fn keyed_count(field: string, key: string) -> (bool, i64) with Alloc, Mut, Panic {
+    if !has_prefix(field, key) { return (false, 0) }
+    let v = parse_int_canon(after_prefix(field, key))
+    if !v.0 || v.1 < 0 { return (false, 0) }
+    (true, v.1)
+}
+
+// A budget as the renderer writes one: a grade name, or precision-demotion:<bits>
+// with the bits in canonical decimal. (rank, bits), or (-1, 0).
+fn parse_budget_field(s: string) -> (i64, i64) with Alloc, Mut, Panic, Div {
+    let g = parse_grade(s, 0)
+    if g.0 < 0 { return (-1, 0) }
+    if g.0 == 3 {
+        let tail = parse_int_canon(str_slice(s, 19, str_len(s)))
+        if !tail.0 { return (-1, 0) }
+    }
+    g
+}
+
+fn print_budget(rank: i64, bits: i64) with IO, Alloc, Div, Mut, Panic {
+    if rank < 0 {
+        print("none")
+        return
+    }
+    print(grade_name(rank))
+    if rank == 3 {
+        print(":")
+        print_i64(bits)
+    }
+}
+
+// The key of the renderer's order on events (ll_ev_less): fn, pass, site.
+// -1 when a is before b, 0 when the keys are equal, 1 otherwise. The renderer
+// keeps one summary line (site -1) per (pass, fn) and a lossy rewrite has its
+// own instruction index, so a key never occurs twice in a ledger it writes.
+fn event_key_cmp(fa: i64, pa: i64, sa: i64, fb: i64, pb: i64, sb: i64) -> i64 {
+    if fa != fb { return if fa < fb { -1 } else { 1 } }
+    if pa != pb { return if pa < pb { -1 } else { 1 } }
+    if sa != sb { return if sa < sb { -1 } else { 1 } }
     0
 }
 
-// Parse one TSV line: pass_path \t site_id \t observed_grade \t bits
-// Returns (ok, site_id, eff_rank, eff_bits)
-fn eval_trace_line(line: string) -> (bool, i64, i64, i64) with Alloc, Mut, Panic, Div {
-    let n = str_len(line)
-    let t1 = find_char(line, 0, n, 9)
-    if t1 < 0 { return (false, 0, 0, 0) }
-    let t2 = find_char(line, t1 + 1, n, 9)
-    if t2 < 0 { return (false, 0, 0, 0) }
-    let t3 = find_char(line, t2 + 1, n, 9)
-    if t3 < 0 { return (false, 0, 0, 0) }
-    if find_char(line, t3 + 1, n, 9) >= 0 { return (false, 0, 0, 0) }
-
-    let pass_path = str_slice(line, 0, t1)
-    let site_id = parse_decimal(line, t1 + 1, t2)
-    let grade_str = str_slice(line, t2 + 1, t3)
-    let bits = parse_decimal(line, t3 + 1, n)
-    if site_id < 0 || bits < 0 { return (false, 0, 0, 0) }
-    let obs = parse_grade(grade_str, bits)
-    if obs.0 < 0 { return (false, 0, 0, 0) }
-
-    let ceil = ir_census_lookup(pass_path)
-    if ceil.0 >= 0 && loss_le(obs.0, obs.1, ceil.0, ceil.1) {
-        return (true, site_id, obs.0, obs.1)
+// File names as the renderer orders them (ll_lf_less): by unsigned bytes, a
+// prefix before the longer name. -1, 0 or 1.
+fn bytes_cmp(a: string, b: string) -> i64 with Mut, Panic {
+    let na = str_len(a)
+    let nb = str_len(b)
+    var i: i64 = 0
+    while i < na && i < nb {
+        let x = byte_at(a, i)
+        let y = byte_at(b, i)
+        if x != y { return if x < y { -1 } else { 1 } }
+        i = i + 1
     }
-    (true, site_id, 5, 0)
+    if na == nb { return 0 }
+    if na < nb { return -1 }
+    1
 }
 
-fn cmd_verify(trace_path: string, budget_str: string, elf_sha: string) -> i64 with IO, Alloc, Mut, Panic, Div {
-    if !is_hex64(elf_sha) { return 3 }
-    let budget = parse_grade(budget_str, 53)
-    if budget.0 < 0 { return 3 }
-    if file_size(trace_path) < 0 { return 3 }
-    let data = read_file(trace_path)
-    let len = str_len(data)
+// Positions the compiler counts once per note instead of once per position
+// (ll_lit_count): a file it does not know, written `<unknown>`, and a line or
+// column outside 1..2^25-1 and 0..2^25-1. Only there can two literal lines
+// have the same file, line and column.
+fn literal_position_unmerged(file: string, line: i64, col: i64) -> bool {
+    if str_eq(file, "<unknown>") { return true }
+    line < 1 || line >= 33554432 || col >= 33554432
+}
+
+// ---------------------------------------------------------------------------
+// Digests
+// ---------------------------------------------------------------------------
+
+// SHA-256 of the first n bytes of a file's contents. n comes from file_size:
+// an ELF contains zero bytes, so the length of the string is not usable.
+fn sha256_of_bytes(raw: string, n: i64) -> SHA256Digest with Mut, Panic, Div {
+    var st = sha256_init()
+    var i: i64 = 0
+    while i < n {
+        sha256_update_byte(&!st, byte_at(raw, i))
+        i = i + 1
+    }
+    sha256_finalize(st)
+}
+
+fn hex_digit(v: i64) -> i64 {
+    if v < 10 { return 48 + v }
+    87 + v
+}
+
+fn digest_equals_hex(dig: &SHA256Digest, hex: string) -> bool with Mut, Panic {
+    if str_len(hex) != 64 { return false }
+    var k: i32 = 0
     var pos: i64 = 0
-    var pass_count: i64 = 0
-    var tot_rank: i64 = 0
-    var tot_bits: i64 = 53
-    var first_breach: i64 = -1
-    var breach_rank: i64 = 0
+    while k < 32 {
+        let b = sha256_digest_byte(dig, k)
+        if byte_at(hex, pos) != hex_digit((b >> 4) & 15) { return false }
+        if byte_at(hex, pos + 1) != hex_digit(b & 15) { return false }
+        pos = pos + 2
+        k = k + 1
+    }
+    true
+}
+
+fn print_digest(dig: &SHA256Digest) with IO, Alloc, Mut, Panic, Div {
+    var k: i32 = 0
+    while k < 32 {
+        print_hex_byte(sha256_digest_byte(dig, k))
+        k = k + 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Report
+// ---------------------------------------------------------------------------
+
+fn fail(rule: i64, line: i64, reason: string) -> i64 with IO, Alloc, Div, Mut, Panic {
+    print("PHAROS_LEDGER_VERIFY_V2\nfailed\trule=")
+    print_i64(rule)
+    print("\tline=")
+    print_i64(line)
+    print("\t")
+    print(reason)
+    print("\nverdict\tMALFORMED\n")
+    3
+}
+
+// ---------------------------------------------------------------------------
+// verify-ledger
+// ---------------------------------------------------------------------------
+
+fn cmd_verify_ledger(ledger_path: string, elf_path: string, has_budget: bool, budget_str: string) -> i64 with IO, Alloc, Mut, Panic, Div {
+    var arg_rank: i64 = -1
+    var arg_bits: i64 = 0
+    if has_budget {
+        let ab = parse_grade(budget_str, 0)
+        if ab.0 < 0 {
+            print("PHAROS_LEDGER_VERIFY_V2\nfailed\trule=0\tline=0\tbad-budget-argument\nverdict\tUSAGE\n")
+            return 3
+        }
+        arg_rank = ab.0
+        arg_bits = ab.1
+    }
+
+    let len = file_size(ledger_path)
+    if len <= 0 { return fail(1, 0, "ledger-empty-or-unreadable") }
+    let data = read_file(ledger_path)
+
+    // Header.
+    var version = ""
+    var optimize: i64 = 0
+    var elf_hex = ""
+
+    // Stage slots 0..3 = ids 100, 110, 120, 130.
+    var st_line: [i64; 4] = [0; 4]
+    var st_basis: [i64; 4] = [0; 4]
+    var st_rank: [i64; 4] = [0; 4]
+    var st_bits: [i64; 4] = [0; 4]
+    var ev_rank: [i64; 4] = [0; 4]
+    var ev_bits: [i64; 4] = [53; 4]
+    var last_stage_id: i64 = 0
+    var stage_count: i64 = 0
+
+    // Events.
+    var event_count: i64 = 0
+    var p_fn: i64 = 0
+    var p_pass: i64 = 0
+    var p_site: i64 = 0
+
+    // Literals.
+    var lit_lines: i64 = 0
+    var lit_inexact_lines: i64 = 0
+    var lit_undet_lines: i64 = 0
+    var lit_exact: i64 = 0
+    var lit_inexact: i64 = 0
+    var lit_undet: i64 = 0
+    var lit_listed: i64 = 0
+    var pl_file = ""
+    var pl_line: i64 = 0
+    var pl_col: i64 = 0
+    var pl_class: i64 = 0
+
+    // Verdict line.
+    var v_line: i64 = 0
+    var v_rank: i64 = 0
+    var v_bits: i64 = 0
+    var v_basis: i64 = 0
+    var bud_rank: i64 = -1
+    var bud_bits: i64 = 0
+
+    // Kind of the last body line: 0 none, 1 stage, 2 event, 3 literal,
+    // 4 literals, 5 verdict.
+    var sec: i64 = 0
+    var done = false
+    var line_no: i64 = 0
+    var pos: i64 = 0
 
     while pos < len {
-        var eol = find_char(data, pos, len, 10)
-        if eol < 0 { eol = len }
-        var line_end = eol
-        if line_end > pos && byte_at(data, line_end - 1) == 13 {
-            line_end = line_end - 1
+        line_no = line_no + 1
+        let eol = find_char(data, pos, len, 10)
+        if eol < 0 { return fail(1, line_no, "missing-final-newline") }
+        var ci = pos
+        while ci < eol {
+            let c = byte_at(data, ci)
+            if (c < 32 && c != 9) || c == 127 { return fail(1, line_no, "control-byte") }
+            ci = ci + 1
         }
-        if line_end > pos {
-            let line = str_slice(data, pos, line_end)
-            let ev = eval_trace_line(line)
-            if !ev.0 { return 3 }
-            let comp = loss_compose(tot_rank, tot_bits, ev.2, ev.3)
-            tot_rank = comp.0
-            tot_bits = comp.1
-            if first_breach < 0 && !loss_le(ev.2, ev.3, budget.0, budget.1) {
-                first_breach = pass_count
-                breach_rank = ev.2
+        if eol == pos { return fail(1, line_no, "blank-line") }
+        if done { return fail(1, line_no, "trailing-bytes") }
+        let line = str_slice(data, pos, eol)
+        let nf = field_count(line)
+        let f0 = field_at(line, 0)
+
+        if line_no == 1 {
+            if !str_eq(line, "pharos-ledger\t2") { return fail(1, line_no, "bad-magic") }
+        } else if line_no == 2 {
+            if nf != 2 || !str_eq(f0, "compiler") { return fail(1, line_no, "bad-compiler-line") }
+            version = field_at(line, 1)
+            if str_len(version) == 0 { return fail(1, line_no, "bad-compiler-line") }
+        } else if line_no == 3 {
+            if str_eq(line, "optimize\t0") {
+                optimize = 0
+            } else if str_eq(line, "optimize\t1") {
+                optimize = 1
+            } else {
+                return fail(1, line_no, "bad-optimize-line")
             }
-            pass_count = pass_count + 1
+        } else if line_no == 4 {
+            if !str_eq(line, "cache\tbypassed") { return fail(1, line_no, "bad-cache-line") }
+        } else if line_no == 5 {
+            if nf != 2 || !str_eq(f0, "elf_sha256") { return fail(1, line_no, "bad-elf-sha256-line") }
+            elf_hex = field_at(line, 1)
+            if !is_hex64(elf_hex) { return fail(1, line_no, "bad-elf-sha256-line") }
+        } else {
+            var kind: i64 = 0
+            if str_eq(f0, "stage") { kind = 1 }
+            if str_eq(f0, "event") { kind = 2 }
+            if str_eq(f0, "literal") { kind = 3 }
+            if str_eq(f0, "literals") { kind = 4 }
+            if str_eq(f0, "verdict") { kind = 5 }
+            if kind == 0 { return fail(1, line_no, "unknown-line-kind") }
+            if kind < sec || (kind == sec && kind >= 4) { return fail(1, line_no, "line-out-of-order") }
+            if sec <= 1 && kind >= 2 {
+                // The stage section ends here.
+                if st_line[0] == 0 || st_line[1] == 0 || st_line[3] == 0 {
+                    return fail(2, line_no, "required-stage-missing")
+                }
+                if optimize == 1 && st_line[2] == 0 {
+                    return fail(2, line_no, "optimizer-stage-missing")
+                }
+            }
+            if kind == 5 && sec != 4 { return fail(1, line_no, "literals-line-missing") }
+
+            if kind == 1 {
+                if nf != 6 { return fail(1, line_no, "bad-stage-line") }
+                let sid = parse_int_canon(field_at(line, 1))
+                if !sid.0 || stage_slot(sid.1) < 0 { return fail(2, line_no, "unknown-stage-id") }
+                if !str_eq(field_at(line, 2), stage_name(sid.1)) { return fail(2, line_no, "stage-name-mismatch") }
+                if sid.1 <= last_stage_id { return fail(2, line_no, "stage-ids-not-ascending") }
+                if sid.1 == 120 && optimize == 0 { return fail(2, line_no, "optimizer-stage-without-optimize") }
+                let sb = basis_rank_of_name(field_at(line, 3))
+                if sb < 0 { return fail(3, line_no, "bad-basis") }
+                if sb != 0 && sb != stage_basis(sid.1) { return fail(3, line_no, "basis-not-allowed-for-stage") }
+                let sr = grade_rank_of_name(field_at(line, 4))
+                if sr < 0 { return fail(4, line_no, "bad-grade") }
+                let sbits = parse_int_canon(field_at(line, 5))
+                if !sbits.0 || !grade_bits_ok(sr, sbits.1) { return fail(4, line_no, "bad-grade-bits") }
+                if sb == 0 && sr != 5 { return fail(3, line_no, "none-basis-not-silence") }
+                let slot = stage_slot(sid.1)
+                st_line[slot as usize] = line_no
+                st_basis[slot as usize] = sb
+                st_rank[slot as usize] = sr
+                st_bits[slot as usize] = sbits.1
+                last_stage_id = sid.1
+                stage_count = stage_count + 1
+            } else if kind == 2 {
+                if nf != 8 { return fail(1, line_no, "bad-event-line") }
+                let pid = parse_int_canon(field_at(line, 1))
+                if !pid.0 || pass_stage_slot(pid.1) < 0 { return fail(5, line_no, "unknown-pass-id") }
+                if !str_eq(field_at(line, 2), pass_name(pid.1)) { return fail(5, line_no, "pass-name-mismatch") }
+                let eslot = pass_stage_slot(pid.1)
+                if st_line[eslot as usize] == 0 { return fail(5, line_no, "event-stage-missing") }
+                let efn = parse_int_canon(field_at(line, 3))
+                if !efn.0 || efn.1 < -1 { return fail(5, line_no, "bad-fn-index") }
+                let esite = parse_int_canon(field_at(line, 4))
+                if !esite.0 || esite.1 < -1 { return fail(5, line_no, "bad-site") }
+                if eslot == 2 {
+                    // The optimizer brackets every pass per function.
+                    if efn.1 < 0 { return fail(5, line_no, "optimizer-event-without-function") }
+                } else {
+                    // Lowering reports without a function or a site; the
+                    // renderer merges its reports into one line per pass.
+                    if efn.1 != -1 || esite.1 != -1 { return fail(5, line_no, "lowering-event-with-function-or-site") }
+                }
+                let ecount = parse_int_canon(field_at(line, 5))
+                if !ecount.0 || ecount.1 < 0 { return fail(5, line_no, "bad-count") }
+                let er = grade_rank_of_name(field_at(line, 6))
+                if er < 0 { return fail(4, line_no, "bad-grade") }
+                let ebits = parse_int_canon(field_at(line, 7))
+                if !ebits.0 || !grade_bits_ok(er, ebits.1) { return fail(4, line_no, "bad-grade-bits") }
+                if er != 5 {
+                    if ecount.1 < 1 { return fail(5, line_no, "zero-count") }
+                    let cr = pass_ceiling_rank(pid.1)
+                    if !loss_le(er, ebits.1, cr, ceiling_bits(cr)) { return fail(5, line_no, "above-pass-ceiling") }
+                }
+                if event_count > 0 {
+                    let kc = event_key_cmp(efn.1, pid.1, esite.1, p_fn, p_pass, p_site)
+                    if kc < 0 { return fail(5, line_no, "events-not-sorted") }
+                    if kc == 0 { return fail(5, line_no, "duplicate-event-key") }
+                }
+                p_fn = efn.1
+                p_pass = pid.1
+                p_site = esite.1
+                let comp = loss_compose(ev_rank[eslot as usize], ev_bits[eslot as usize], er, ebits.1)
+                ev_rank[eslot as usize] = comp.0
+                ev_bits[eslot as usize] = comp.1
+                event_count = event_count + 1
+            } else if kind == 3 {
+                if nf != 5 { return fail(7, line_no, "bad-literal-line") }
+                let cls = field_at(line, 1)
+                var cls_rank: i64 = 1
+                if str_eq(cls, "inexact") {
+                    lit_inexact_lines = lit_inexact_lines + 1
+                } else if str_eq(cls, "undetermined") {
+                    lit_undet_lines = lit_undet_lines + 1
+                    cls_rank = 2
+                } else {
+                    return fail(7, line_no, "bad-literal-class")
+                }
+                let lfile = field_at(line, 2)
+                if str_len(lfile) == 0 { return fail(7, line_no, "bad-literal-file") }
+                let lline = parse_int_canon(field_at(line, 3))
+                let lcol = parse_int_canon(field_at(line, 4))
+                if !lline.0 || lline.1 < 0 || !lcol.0 || lcol.1 < 0 { return fail(7, line_no, "bad-literal-position") }
+                if lit_lines > 0 {
+                    // The renderer's order (ll_lit_less): file, line, column, class.
+                    var lc = bytes_cmp(lfile, pl_file)
+                    if lc == 0 && lline.1 != pl_line { lc = if lline.1 < pl_line { -1 } else { 1 } }
+                    if lc == 0 && lcol.1 != pl_col { lc = if lcol.1 < pl_col { -1 } else { 1 } }
+                    if lc < 0 { return fail(7, line_no, "literals-not-sorted") }
+                    if lc == 0 {
+                        if !literal_position_unmerged(lfile, lline.1, lcol.1) {
+                            return fail(7, line_no, "duplicate-literal-position")
+                        }
+                        if cls_rank < pl_class { return fail(7, line_no, "literals-not-sorted") }
+                    }
+                }
+                pl_file = lfile
+                pl_line = lline.1
+                pl_col = lcol.1
+                pl_class = cls_rank
+                lit_lines = lit_lines + 1
+            } else if kind == 4 {
+                if nf != 5 { return fail(7, line_no, "bad-literals-line") }
+                let le = keyed_count(field_at(line, 1), "exact=")
+                let li = keyed_count(field_at(line, 2), "inexact=")
+                let lu = keyed_count(field_at(line, 3), "undetermined=")
+                let ll = keyed_count(field_at(line, 4), "listed=")
+                if !le.0 || !li.0 || !lu.0 || !ll.0 { return fail(7, line_no, "bad-literals-line") }
+                lit_exact = le.1
+                lit_inexact = li.1
+                lit_undet = lu.1
+                lit_listed = ll.1
+                if lit_listed != lit_lines { return fail(7, line_no, "listed-is-not-the-number-of-literal-lines") }
+                var want = lit_inexact + lit_undet
+                if want > 65536 { want = 65536 }
+                if lit_listed != want { return fail(7, line_no, "listed-is-not-min-of-total-and-cap") }
+                if lit_inexact_lines > lit_inexact || lit_undet_lines > lit_undet {
+                    return fail(7, line_no, "more-literal-lines-than-counted")
+                }
+            } else {
+                if nf != 6 { return fail(1, line_no, "bad-verdict-line") }
+                let vr = grade_rank_of_name(field_at(line, 1))
+                if vr < 0 { return fail(4, line_no, "bad-grade") }
+                let vbits = parse_int_canon(field_at(line, 2))
+                if !vbits.0 || !grade_bits_ok(vr, vbits.1) { return fail(4, line_no, "bad-grade-bits") }
+                let fb = field_at(line, 3)
+                if !has_prefix(fb, "basis=") { return fail(3, line_no, "bad-basis") }
+                let vb = basis_rank_of_name(after_prefix(fb, "basis="))
+                if vb < 0 { return fail(3, line_no, "bad-basis") }
+                let fbud = field_at(line, 4)
+                if !has_prefix(fbud, "budget=") { return fail(8, line_no, "bad-budget-field") }
+                let bud_text = after_prefix(fbud, "budget=")
+                if !str_eq(bud_text, "none") {
+                    let lb = parse_budget_field(bud_text)
+                    if lb.0 < 0 { return fail(8, line_no, "bad-budget-field") }
+                    bud_rank = lb.0
+                    bud_bits = lb.1
+                }
+                if !str_eq(field_at(line, 5), "ADMITTED") { return fail(8, line_no, "verdict-not-admitted") }
+                v_line = line_no
+                v_rank = vr
+                v_bits = vbits.1
+                v_basis = vb
+                done = true
+            }
+            sec = kind
         }
         pos = eol + 1
+    }
+    if !done { return fail(1, line_no + 1, "unexpected-end-of-file") }
+
+    // Rule 6: recompute. A stage with basis none composes to silence; any
+    // other stage composes its events, starting from loss-free.
+    var tot_rank: i64 = 0
+    var tot_bits: i64 = 53
+    var weakest: i64 = 2
+    var s: i64 = 0
+    while s < 4 {
+        if st_line[s as usize] != 0 {
+            var want_rank = ev_rank[s as usize]
+            var want_bits = ev_bits[s as usize]
+            if st_basis[s as usize] == 0 {
+                want_rank = 5
+                want_bits = 0
+            }
+            if st_rank[s as usize] != want_rank || st_bits[s as usize] != want_bits {
+                return fail(6, st_line[s as usize], "stage-grade-is-not-the-composition-of-its-events")
+            }
+            let tc = loss_compose(tot_rank, tot_bits, want_rank, want_bits)
+            tot_rank = tc.0
+            tot_bits = tc.1
+            if st_basis[s as usize] < weakest { weakest = st_basis[s as usize] }
+        }
+        s = s + 1
+    }
+    if v_rank != tot_rank || v_bits != tot_bits {
+        return fail(6, v_line, "verdict-grade-is-not-the-composition-of-the-stages")
+    }
+    if v_basis != weakest { return fail(6, v_line, "verdict-basis-is-not-the-weakest-stage-basis") }
+
+    // Rule 8: a ledger that says ADMITTED under a budget must be within it.
+    if bud_rank >= 0 && !loss_le(tot_rank, tot_bits, bud_rank, bud_bits) {
+        return fail(8, v_line, "admitted-over-its-own-budget")
+    }
+
+    // Rule 9: the ELF the ledger names is the ELF on disk.
+    let elf_len = file_size(elf_path)
+    if elf_len <= 0 { return fail(9, 5, "elf-empty-or-unreadable") }
+    let elf_raw = read_file(elf_path)
+    let elf_dig: SHA256Digest = sha256_of_bytes(elf_raw, elf_len)
+    if !digest_equals_hex(&elf_dig, elf_hex) {
+        print("PHAROS_LEDGER_VERIFY_V2\nfailed\trule=9\tline=5\telf-digest-mismatch\tledger=")
+        print(elf_hex)
+        print("\tfile=")
+        print_digest(&elf_dig)
+        print("\nverdict\tMALFORMED\n")
+        return 3
     }
 
     var verdict = "ADMITTED"
     var rc: i64 = 0
-    if budget.0 >= 5 || tot_rank == 5 {
+    if tot_rank == 5 || weakest == 0 {
         verdict = "REFUSED_SILENCE"
         rc = 2
-    } else if !loss_le(tot_rank, tot_bits, budget.0, budget.1) {
+    } else if has_budget && !loss_le(tot_rank, tot_bits, arg_rank, arg_bits) {
         verdict = "REFUSED_BUDGET"
         rc = 1
     }
 
-    var st = sha256_init()
-    emit_and_hash_str(&!st, "PHAROS_CERT_V1\n")
-    emit_and_hash_str(&!st, "elf_sha256\t")
-    emit_and_hash_str(&!st, elf_sha)
-    emit_and_hash_str(&!st, "\npass_count\t")
-    emit_and_hash_i64(&!st, pass_count)
-    emit_and_hash_str(&!st, "\nmax_budget\t")
-    emit_and_hash_str(&!st, grade_name(budget.0))
-    emit_and_hash_str(&!st, "\naccumulated_loss\t")
-    emit_and_hash_str(&!st, grade_name(tot_rank))
-    emit_and_hash_str(&!st, "\ndominant_mantissa_bits\t")
-    let dom_bits = if tot_rank == 3 { tot_bits } else { 53 }
-    emit_and_hash_i64(&!st, dom_bits)
-    emit_and_hash_str(&!st, "\nbreach_index\t")
-    let bi = if rc == 1 { first_breach } else { -1 }
-    emit_and_hash_i64(&!st, bi)
-    emit_and_hash_str(&!st, "\nbreach_grade\t")
-    let bg = if rc == 1 { grade_name(breach_rank) } else { "none" }
-    emit_and_hash_str(&!st, bg)
-    emit_and_hash_str(&!st, "\nverdict\t")
-    emit_and_hash_str(&!st, verdict)
-    emit_and_hash_str(&!st, "\n")
-
-    let dig: SHA256Digest = sha256_finalize(st)
-    print("cert_sha256\t")
-    var k: i32 = 0
-    while k < 32 {
-        print_hex_byte(sha256_digest_byte(&dig, k))
-        k = k + 1
-    }
+    let ledger_dig: SHA256Digest = sha256_of_bytes(data, len)
+    print("PHAROS_LEDGER_VERIFY_V2\nledger_sha256\t")
+    print_digest(&ledger_dig)
+    print("\ncompiler\t")
+    print(version)
+    print("\noptimize\t")
+    print_i64(optimize)
+    print("\nelf_sha256\t")
+    print(elf_hex)
+    print("\nstages\t")
+    print_i64(stage_count)
+    print("\nevents\t")
+    print_i64(event_count)
+    print("\nliterals\texact=")
+    print_i64(lit_exact)
+    print("\tinexact=")
+    print_i64(lit_inexact)
+    print("\tundetermined=")
+    print_i64(lit_undet)
+    print("\tlisted=")
+    print_i64(lit_listed)
+    print("\nrecomputed\t")
+    print(grade_name(tot_rank))
+    print("\t")
+    print_i64(tot_bits)
+    print("\tbasis=")
+    print(basis_name(weakest))
+    print("\nledger_budget\t")
+    print_budget(bud_rank, bud_bits)
+    print("\nchecker_budget\t")
+    print_budget(arg_rank, arg_bits)
+    print("\nverdict\t")
+    print(verdict)
     print("\n")
     rc
 }
 
-fn cmd_diff(clean_path: string, planted_path: string) -> i64 with IO, Alloc, Mut, Panic, Div {
-    if file_size(clean_path) < 0 || file_size(planted_path) < 0 { return 3 }
-    let dc = read_file(clean_path)
-    let dp = read_file(planted_path)
-    let nc = str_len(dc)
-    let np = str_len(dp)
-
-    var pc: i64 = 0
-    var pp: i64 = 0
-    var idx: i64 = 0
-    var diffs: i64 = 0
-
-    while true {
-        while pc < nc && (byte_at(dc, pc) == 10 || byte_at(dc, pc) == 13) { pc = pc + 1 }
-        while pp < np && (byte_at(dp, pp) == 10 || byte_at(dp, pp) == 13) { pp = pp + 1 }
-        if pc >= nc && pp >= np { break }
-        if pc >= nc || pp >= np { return 3 }
-
-        var ec = find_char(dc, pc, nc, 10)
-        if ec < 0 { ec = nc }
-        var lc_end = ec
-        if lc_end > pc && byte_at(dc, lc_end - 1) == 13 { lc_end = lc_end - 1 }
-        var ep = find_char(dp, pp, np, 10)
-        if ep < 0 { ep = np }
-        var lp_end = ep
-        if lp_end > pp && byte_at(dp, lp_end - 1) == 13 { lp_end = lp_end - 1 }
-
-        let lc = str_slice(dc, pc, lc_end)
-        let lp = str_slice(dp, pp, lp_end)
-        let evc = eval_trace_line(lc)
-        let evp = eval_trace_line(lp)
-        if !evc.0 || !evp.0 { return 3 }
-
-        let same_rank = evc.2 == evp.2
-        let same_bits = if evc.2 == 3 { evc.3 == evp.3 } else { true }
-        if !same_rank || !same_bits {
-            let t1 = find_char(lp, 0, str_len(lp), 9)
-            let p_path = str_slice(lp, 0, t1)
-            print("DIFF\tindex=")
-            print_i64(idx)
-            print("\tsite=")
-            print_i64(evp.1)
-            print("\tpass=")
-            print(p_path)
-            print("\tclean=")
-            print(grade_name(evc.2))
-            print("\tplanted=")
-            print(grade_name(evp.2))
-            print("\n")
-            diffs = diffs + 1
-        }
-        idx = idx + 1
-        pc = ec + 1
-        pp = ep + 1
-    }
-    print("PHAROS_DIFF_COUNT\t")
-    print_i64(diffs)
-    print("\n")
-    if diffs == 0 { 0 } else { 1 }
-}
-
 fn main() -> i64 with IO, Alloc, Mut, Panic, Div {
     let ac = arg_count()
-    if ac == 2 && str_eq(get_arg(0), "census") {
-        return cmd_census(get_arg(1))
+    if ac == 3 && str_eq(get_arg(0), "verify-ledger") {
+        return cmd_verify_ledger(get_arg(1), get_arg(2), false, "")
     }
-    if ac == 4 && str_eq(get_arg(0), "verify") {
-        return cmd_verify(get_arg(1), get_arg(2), get_arg(3))
-    }
-    if ac == 3 && str_eq(get_arg(0), "diff") {
-        return cmd_diff(get_arg(1), get_arg(2))
+    if ac == 4 && str_eq(get_arg(0), "verify-ledger") {
+        return cmd_verify_ledger(get_arg(1), get_arg(2), true, get_arg(3))
     }
     3
 }

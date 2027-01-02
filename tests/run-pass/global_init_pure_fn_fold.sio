@@ -1,0 +1,86 @@
+//@ run-pass
+//@ requires: madaros
+//@ expect-stdout-contains: all pure-fn global initialisers match run time
+//
+// Module-level initialisers that call pure functions are folded at parse
+// time. Each global is compared with the same call evaluated inside `main`.
+// Before the fix the folder (1) bound a callee's parameters while it was still
+// evaluating the arguments, so `f(1, a)` read f's own `a`, and (2) did integer
+// arithmetic on the bit words of f64 values that reached it through locals,
+// parameters and call results (`k() + k()` stored +inf, `-a` of 1.5 stored -3.0).
+
+fn f1(a: i64, b: i64) -> i64 { a + b }
+fn g1(a: i64) -> i64 { let r = f1(1, a); r }
+
+fn f2(a: i64, b: i64) -> i64 { let s = a + b; s }
+fn g2(b: i64) -> i64 { let r = f2(b, 1); r }
+
+fn f3(x: i64, y: i64) -> i64 { let s = x - y; s }
+fn g3(y: i64, x: i64) -> i64 { let r = f3(y, x); r }
+
+fn k2() -> f64 { let x = 1.5; x + x }
+fn n1(a: f64) -> f64 { -a }
+fn p1(a: f64, b: f64) -> f64 { a + b }
+fn k1() -> f64 { 1.5 }
+fn q1(a: f64) -> f64 { a }
+fn z1(a: f64) -> i64 { let t = a as i64; t }
+fn w1(a: f64) -> f64 { let b = a + a; b }
+
+type Real = f64
+
+let I1: i64 = g1(5)
+let I2: i64 = g2(5)
+let I3: i64 = g3(10, 3)
+let F1: f64 = k2()
+let F2: f64 = n1(1.5)
+let F3: f64 = p1(1.5, 2.5)
+let F4: f64 = k1() + k1()
+let F6: f64 = q1(1.5) + q1(2.5)
+let F7: i64 = z1(2.75)
+let H1: f64 = w1(1.5)
+let RA: Real = 1.5
+let RB: Real = RA + RA
+
+fn fbits(x: f64) -> i64 {
+    f64_to_bits(x) as i64
+}
+
+fn cmp(tag: i64, g: i64, r: i64) -> i64 with IO {
+    if g == r {
+        return 0
+    }
+    print("MISMATCH case ")
+    print_int(tag)
+    print(" global=")
+    print_int(g)
+    print(" runtime=")
+    print_int(r)
+    print("\n")
+    1
+}
+
+fn main() -> i32 with IO, Mut, Panic, Div {
+    var bad: i64 = 0
+    bad = bad + cmp(1, I1, g1(5))
+    bad = bad + cmp(2, I2, g2(5))
+    bad = bad + cmp(3, I3, g3(10, 3))
+    bad = bad + cmp(4, fbits(F1), fbits(k2()))
+    bad = bad + cmp(5, fbits(F2), fbits(n1(1.5)))
+    bad = bad + cmp(6, fbits(F3), fbits(p1(1.5, 2.5)))
+    bad = bad + cmp(7, fbits(F4), fbits(k1() + k1()))
+    bad = bad + cmp(8, fbits(F6), fbits(q1(1.5) + q1(2.5)))
+    bad = bad + cmp(9, F7, z1(2.75))
+    bad = bad + cmp(10, fbits(H1), fbits(w1(1.5)))
+    // The alias global is compared with the literal value: how `Real` itself
+    // lowers at run time is a separate matter.
+    let three: f64 = 3.0
+    bad = bad + cmp(11, fbits(RB), fbits(three))
+    if bad != 0 {
+        print("FAILED cases: ")
+        print_int(bad)
+        print("\n")
+        return 1
+    }
+    print("all pure-fn global initialisers match run time\n")
+    0
+}

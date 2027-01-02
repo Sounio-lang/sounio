@@ -1,6 +1,49 @@
 #!/usr/bin/env bash
-# Pillar I Gate (Year-2): Pharos Executable Loss Ledger, Closed-World IR Census,
-# Precision-Demotion Dominance, Calibrated Crime Localization, and Sounio/C++23 Parity.
+# Pillar I gate (Year-2), Pharos Live: the checker verifies ledgers the compiler
+# wrote, bound to the ELF the compiler wrote.
+#
+# What it does:
+#   1. builds tools/pharos/pharos_ledger.sio and its C++23 twin;
+#   2. compiles three corpus programs with the raw Madaros binary, without -O
+#      and with -O, each with --emit-loss-ledger;
+#   3. verifies each ledger against its ELF with both executables and requires
+#      exit 0 and byte-identical stdout;
+#   4. tampers, each on a copy of a real ledger or ELF, and requires the same
+#      exit code and the same stdout from both executables:
+#        - one byte of the ELF flipped            -> exit 3 (rule 9)
+#        - one event's grade edited upward        -> exit 3 (rule 5)
+#        - the `stage 110` line deleted           -> exit 3 (rule 2)
+#        - one stage rewritten to basis `none`,
+#          with the verdict line kept consistent  -> exit 2
+#        - the three `census` stages and the verdict
+#          rewritten to `event` (basis swap)      -> exit 3 (rule 3)
+#   5. over budget: the research fixture built with -O and
+#      SOUNIO_RESEARCH_EXACT_INTEGRAL_CENTER=1, whose ledger must compose above
+#      loss-free; verified under the budget `loss-free` -> exit 1, and under its
+#      own grade -> exit 0.
+#
+# On the edited grade: it gives exit 3, not exit 1, and that is the right
+# answer. A ledger with one grade raised no longer recomputes (its stage line
+# and its verdict line still carry the old grade), and no pass that reports
+# loss-free events (2..13) may report `reassociation`. Exit 1 means "a
+# consistent ledger whose grade is above the budget", so it is shown in step 5
+# on a ledger the compiler really wrote.
+#
+# On the basis swap: it needs no other edit to be self-consistent (the weakest
+# basis of three `event` stages and an `event` optimizer is `event`), so only
+# the rule that a stage carries the basis the compiler has for it refuses it.
+# Without that rule a census could be turned into a measurement by editing text.
+#
+# There is no hand-written ledger and no placeholder digest in this gate: every
+# ledger comes from a compilation, and every tamper starts from one.
+#
+# Usage:
+#   bash scripts/ci/pharos_loss_ledger_gate.sh [--madaros PATH]
+#
+# PATH is a raw Madaros binary. bin/madaros cannot be used: it refuses -O
+# (bin/madaros:682). Without --madaros the gate takes MADAROS_RAW_BIN,
+# SOUNIO_MADAROS_BIN, artifacts/self-hosted/madaros, bin/madaros-linux-x86_64,
+# in that order, which is the order bin/madaros uses.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -9,6 +52,14 @@ cd "${REPO_ROOT}"
 
 . "${SCRIPT_DIR}/../lib/gate_assert.sh"
 gate_name "pharos_loss_ledger_gate"
+
+MADAROS=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --madaros) [[ $# -ge 2 ]] || gate_fail "--madaros needs a path"; MADAROS="$2"; shift 2 ;;
+    *) gate_fail "unknown argument: $1" ;;
+  esac
+done
 
 export SOUNIO_STDLIB_PATH="${SOUNIO_STDLIB_PATH:-${REPO_ROOT}/stdlib}"
 unset SOUNIO_NV2_HANDLE_LOG2 MADAROS_STACK_KB || true
@@ -20,130 +71,220 @@ command -v "${CXX_BIN}" >/dev/null 2>&1 || gate_fail "C++ compiler not found: ${
 TMP="$(mktemp -d)"
 trap 'rm -rf "${TMP}"' EXIT
 
+# --- 1. The two checkers ------------------------------------------------------
+
 ./bin/souc check tools/pharos/pharos_ledger.sio > "${TMP}/ledger.check.log" 2>&1 \
   || { cat "${TMP}/ledger.check.log" >&2; gate_fail "souc check failed on tools/pharos/pharos_ledger.sio"; }
 ./bin/souc compile tools/pharos/pharos_ledger.sio -o "${TMP}/pharos_sio" > "${TMP}/ledger.compile.log" 2>&1 \
   || { cat "${TMP}/ledger.compile.log" >&2; gate_fail "souc compile failed on tools/pharos/pharos_ledger.sio"; }
 chmod +x "${TMP}/pharos_sio"
+require_elf "${TMP}/pharos_sio" "the Sounio checker did not compile to an ELF"
 
 "${CXX_BIN}" -std=c++23 -O2 -Wall -Wextra -Werror tests/oracles/pharos/pharos_ledger_twin.cpp -o "${TMP}/pharos_cpp" \
   || gate_fail "C++23 twin build failed"
 
+# The lattice witness of Pillar I (composition, dominance, IEEE-754 facts). It
+# does not read a ledger; it is run here because no other gate runs it.
 ./bin/souc check demos/year2_four_pillars/pharos_calibrated_crime.sio > "${TMP}/crime.check.log" 2>&1 \
   || { cat "${TMP}/crime.check.log" >&2; gate_fail "souc check failed on pharos_calibrated_crime.sio"; }
 ./bin/souc compile demos/year2_four_pillars/pharos_calibrated_crime.sio -o "${TMP}/crime_sio" > "${TMP}/crime.compile.log" 2>&1 \
   || { cat "${TMP}/crime.compile.log" >&2; gate_fail "souc compile failed on pharos_calibrated_crime.sio"; }
 chmod +x "${TMP}/crime_sio"
-
-# 1. Closed-world census of live self-hosted/ir/*.sio (50/50)
-git -c core.preloadIndex=false ls-files 'self-hosted/ir/*.sio' | sort > "${TMP}/ir_files.txt"
-ir_count="$(wc -l < "${TMP}/ir_files.txt" | tr -d ' ')"
-[[ "${ir_count}" -ge 50 ]] || gate_fail "unexpectedly few IR files: ${ir_count}"
-
-"${TMP}/pharos_sio" census "${TMP}/ir_files.txt" > "${TMP}/census.sio.out"
-"${TMP}/pharos_cpp" census "${TMP}/ir_files.txt" > "${TMP}/census.cpp.out"
-cmp "${TMP}/census.sio.out" "${TMP}/census.cpp.out" || gate_fail "census output mismatch Sounio vs C++23"
-grep -q "PHAROS_CENSUS	OK	total=${ir_count}	registered=50	unaccounted=0" "${TMP}/census.sio.out" \
-  || { cat "${TMP}/census.sio.out" >&2; gate_fail "live IR census not clean"; }
-
-# Negative control: synthetic rogue unaccounted pass MUST fail with exit 2 (REFUSED_SILENCE)
-cp "${TMP}/ir_files.txt" "${TMP}/ir_rogue.txt"
-printf 'self-hosted/ir/rogue_unaccounted_pass.sio\n' >> "${TMP}/ir_rogue.txt"
-rc_sio=0; "${TMP}/pharos_sio" census "${TMP}/ir_rogue.txt" > "${TMP}/rogue.sio.out" || rc_sio=$?
-rc_cpp=0; "${TMP}/pharos_cpp" census "${TMP}/ir_rogue.txt" > "${TMP}/rogue.cpp.out" || rc_cpp=$?
-[[ "${rc_sio}" -eq 2 && "${rc_cpp}" -eq 2 ]] || gate_fail "expected rc=2 for rogue pass (sio=${rc_sio}, cpp=${rc_cpp})"
-cmp "${TMP}/rogue.sio.out" "${TMP}/rogue.cpp.out" || gate_fail "rogue census output mismatch"
-
-ELF_SHA="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-
-# 2. Clean LossFree trace under --max-loss=loss-free -> ADMITTED (rc=0)
-cat > "${TMP}/clean.tsv" <<'EOF'
-self-hosted/ir/optimize.sio	100	loss-free	53
-self-hosted/ir/dce.sio	101	loss-free	53
-self-hosted/ir/inline.sio	102	loss-free	53
-self-hosted/ir/numeric_payload.sio	103	loss-free	53
-EOF
-"${TMP}/pharos_sio" verify "${TMP}/clean.tsv" loss-free "${ELF_SHA}" > "${TMP}/clean.sio.cert"
-"${TMP}/pharos_cpp" verify "${TMP}/clean.tsv" loss-free "${ELF_SHA}" > "${TMP}/clean.cpp.cert"
-cmp "${TMP}/clean.sio.cert" "${TMP}/clean.cpp.cert" || gate_fail "clean cert mismatch Sounio vs C++23"
-grep -q '^verdict	ADMITTED$' "${TMP}/clean.sio.cert" || gate_fail "clean trace not ADMITTED"
-
-# 3. Calibrated crime: plant EXACTLY ONE reassociation at index 2 (site 202)
-cat > "${TMP}/planted.tsv" <<'EOF'
-self-hosted/ir/optimize.sio	100	loss-free	53
-self-hosted/ir/dce.sio	101	loss-free	53
-self-hosted/ir/egraph.sio	202	reassociation	53
-self-hosted/ir/numeric_payload.sio	103	loss-free	53
-EOF
-rc_sio=0; "${TMP}/pharos_sio" verify "${TMP}/planted.tsv" rounding-shift "${ELF_SHA}" > "${TMP}/planted.sio.cert" || rc_sio=$?
-rc_cpp=0; "${TMP}/pharos_cpp" verify "${TMP}/planted.tsv" rounding-shift "${ELF_SHA}" > "${TMP}/planted.cpp.cert" || rc_cpp=$?
-[[ "${rc_sio}" -eq 1 && "${rc_cpp}" -eq 1 ]] || gate_fail "expected rc=1 for planted reassociation (sio=${rc_sio}, cpp=${rc_cpp})"
-cmp "${TMP}/planted.sio.cert" "${TMP}/planted.cpp.cert" || gate_fail "planted cert mismatch Sounio vs C++23"
-grep -q '^breach_index	2$' "${TMP}/planted.sio.cert" || gate_fail "planted breach_index != 2"
-grep -q '^verdict	REFUSED_BUDGET$' "${TMP}/planted.sio.cert" || gate_fail "planted trace not REFUSED_BUDGET"
-
-# Diff must catch ONLY index 2 (missed=0, hallucinated=0)
-rc_sio=0; "${TMP}/pharos_sio" diff "${TMP}/clean.tsv" "${TMP}/planted.tsv" > "${TMP}/diff.sio.out" || rc_sio=$?
-rc_cpp=0; "${TMP}/pharos_cpp" diff "${TMP}/clean.tsv" "${TMP}/planted.tsv" > "${TMP}/diff.cpp.out" || rc_cpp=$?
-[[ "${rc_sio}" -eq 1 && "${rc_cpp}" -eq 1 ]] || gate_fail "expected rc=1 for non-empty diff"
-cmp "${TMP}/diff.sio.out" "${TMP}/diff.cpp.out" || gate_fail "diff output mismatch Sounio vs C++23"
-grep -q 'DIFF	index=2	site=202	pass=self-hosted/ir/egraph.sio	clean=loss-free	planted=reassociation' "${TMP}/diff.sio.out" \
-  || { cat "${TMP}/diff.sio.out" >&2; gate_fail "diff missed planted site 202"; }
-grep -q '^PHAROS_DIFF_COUNT	1$' "${TMP}/diff.sio.out" || gate_fail "diff hallucinated extra sites"
-
-# 4. Ceiling breach / unregistered pass inside trace -> REFUSED_SILENCE (rc=2)
-cat > "${TMP}/silence.tsv" <<'EOF'
-self-hosted/ir/optimize.sio	100	loss-free	53
-self-hosted/ir/dce.sio	999	reassociation	53
-EOF
-rc_sio=0; "${TMP}/pharos_sio" verify "${TMP}/silence.tsv" reassociation "${ELF_SHA}" > "${TMP}/silence.sio.cert" || rc_sio=$?
-rc_cpp=0; "${TMP}/pharos_cpp" verify "${TMP}/silence.tsv" reassociation "${ELF_SHA}" > "${TMP}/silence.cpp.cert" || rc_cpp=$?
-[[ "${rc_sio}" -eq 2 && "${rc_cpp}" -eq 2 ]] || gate_fail "expected rc=2 for ceiling-violating pass"
-cmp "${TMP}/silence.sio.cert" "${TMP}/silence.cpp.cert" || gate_fail "silence cert mismatch Sounio vs C++23"
-grep -q '^verdict	REFUSED_SILENCE$' "${TMP}/silence.sio.cert" || gate_fail "ceiling breach not REFUSED_SILENCE"
-
-# 4b. Missing-file, directory-path (rc=3), and genuinely empty 0-byte file (rc=0) parity
-MISSING="${TMP}/does_not_exist.tsv"
-: > "${TMP}/empty.tsv"
-
-for cmd_name in census verify diff_a diff_b; do
-  case "${cmd_name}" in
-    census)
-      rc_sio=0; "${TMP}/pharos_sio" census "${MISSING}" >/dev/null 2>&1 || rc_sio=$?
-      rc_cpp=0; "${TMP}/pharos_cpp" census "${MISSING}" >/dev/null 2>&1 || rc_cpp=$?
-      ;;
-    verify)
-      rc_sio=0; "${TMP}/pharos_sio" verify "${MISSING}" loss-free "${ELF_SHA}" >/dev/null 2>&1 || rc_sio=$?
-      rc_cpp=0; "${TMP}/pharos_cpp" verify "${MISSING}" loss-free "${ELF_SHA}" >/dev/null 2>&1 || rc_cpp=$?
-      ;;
-    diff_a)
-      rc_sio=0; "${TMP}/pharos_sio" diff "${MISSING}" "${TMP}/clean.tsv" >/dev/null 2>&1 || rc_sio=$?
-      rc_cpp=0; "${TMP}/pharos_cpp" diff "${MISSING}" "${TMP}/clean.tsv" >/dev/null 2>&1 || rc_cpp=$?
-      ;;
-    diff_b)
-      rc_sio=0; "${TMP}/pharos_sio" diff "${TMP}/clean.tsv" "${MISSING}" >/dev/null 2>&1 || rc_sio=$?
-      rc_cpp=0; "${TMP}/pharos_cpp" diff "${TMP}/clean.tsv" "${MISSING}" >/dev/null 2>&1 || rc_cpp=$?
-      ;;
-  esac
-  [[ "${rc_sio}" -eq 3 && "${rc_cpp}" -eq 3 ]] || gate_fail "expected rc=3 for missing path on ${cmd_name} (sio=${rc_sio}, cpp=${rc_cpp})"
-done
-
-rc_sio=0; "${TMP}/pharos_sio" verify "${TMP}" loss-free "${ELF_SHA}" >/dev/null 2>&1 || rc_sio=$?
-rc_cpp=0; "${TMP}/pharos_cpp" verify "${TMP}" loss-free "${ELF_SHA}" >/dev/null 2>&1 || rc_cpp=$?
-[[ "${rc_sio}" -eq 3 && "${rc_cpp}" -eq 3 ]] || gate_fail "expected rc=3 for directory path (sio=${rc_sio}, cpp=${rc_cpp})"
-
-rc_sio=0; "${TMP}/pharos_sio" verify "${TMP}/empty.tsv" loss-free "${ELF_SHA}" > "${TMP}/empty.sio.cert" || rc_sio=$?
-rc_cpp=0; "${TMP}/pharos_cpp" verify "${TMP}/empty.tsv" loss-free "${ELF_SHA}" > "${TMP}/empty.cpp.cert" || rc_cpp=$?
-[[ "${rc_sio}" -eq 0 && "${rc_cpp}" -eq 0 ]] || gate_fail "expected rc=0 for empty 0-byte trace (sio=${rc_sio}, cpp=${rc_cpp})"
-cmp "${TMP}/empty.sio.cert" "${TMP}/empty.cpp.cert" || gate_fail "empty trace cert mismatch Sounio vs C++23"
-grep -q '^verdict	ADMITTED$' "${TMP}/empty.sio.cert" || gate_fail "empty trace not ADMITTED"
-grep -q '^pass_count	0$' "${TMP}/empty.sio.cert" || gate_fail "empty trace pass_count != 0"
-
-# 5. Live algebraic + IEEE-754 + dominance witness execution
 "${TMP}/crime_sio" > "${TMP}/crime.run.out" 2>&1 \
   || { cat "${TMP}/crime.run.out" >&2; gate_fail "pharos_calibrated_crime.sio failed at runtime"; }
 grep -q "PHAROS_CALIBRATED_CRIME_WITNESS_PASS" "${TMP}/crime.run.out" \
   || { cat "${TMP}/crime.run.out" >&2; gate_fail "missing PHAROS_CALIBRATED_CRIME_WITNESS_PASS"; }
 
-echo "PHAROS_LOSS_LEDGER_GATE_OK census=${ir_count}/50 planted_diff=1/1 cert_sha=$(grep '^cert_sha256' "${TMP}/planted.sio.cert" | cut -f2)"
+# --- 2. The compiler under test ------------------------------------------------
+
+if [[ -z "${MADAROS}" ]]; then
+  # bin/souc above has materialised bin/madaros-linux-x86_64 from its .gz.
+  for cand in "${MADAROS_RAW_BIN:-}" "${SOUNIO_MADAROS_BIN:-}" \
+              "${REPO_ROOT}/artifacts/self-hosted/madaros" "${REPO_ROOT}/bin/madaros-linux-x86_64"; do
+    if [[ -n "${cand}" && -x "${cand}" ]]; then MADAROS="${cand}"; break; fi
+  done
+fi
+[[ -n "${MADAROS}" && -x "${MADAROS}" ]] || gate_fail "no raw Madaros binary (pass --madaros PATH)"
+ulimit -S -s unlimited 2>/dev/null || true
+
+# build_with_ledger SRC TAG [compiler options...]
+#   -> ${TMP}/TAG.elf and ${TMP}/TAG.ledger, both written by the compiler.
+build_with_ledger() {
+  local src="$1" tag="$2"; shift 2
+  local elf="${TMP}/${tag}.elf" ledger="${TMP}/${tag}.ledger" log="${TMP}/${tag}.build.log"
+  local rc=0
+  timeout 600 "${MADAROS}" build "${src}" --target native -o "${elf}" --emit-loss-ledger "${ledger}" "$@" \
+    > "${log}" 2>&1 || rc=$?
+  if [[ "${rc}" -ne 0 ]]; then
+    tail -20 "${log}" >&2
+    gate_fail "build failed (exit ${rc}): ${MADAROS} build ${src} --emit-loss-ledger ... $*"
+  fi
+  require_elf "${elf}" "no ELF from: build ${src} $*"
+  # The raw binary does not reject an option it does not know: it compiles and
+  # exits 0. A missing ledger is therefore the only sign that this compiler has
+  # no --emit-loss-ledger, and it must not pass as "nothing to verify".
+  if [[ ! -s "${ledger}" ]]; then
+    grep -i -m3 -E 'unknown|unsupported|unrecogni[sz]ed' "${log}" >&2 || true
+    gate_fail "no ledger written: ${MADAROS} build ${src} --emit-loss-ledger ${ledger} $* exited 0 and left no ledger. Unknown or unsupported option --emit-loss-ledger: this compiler does not implement it (the raw binary ignores options it does not know)"
+  fi
+  chmod +x "${elf}"
+}
+
+# verify_both TAG WANT_RC LEDGER ELF [BUDGET]
+#   Runs both checkers, requires exit code WANT_RC from each and identical
+#   stdout. Leaves the Sounio checker's stdout in ${TMP}/TAG.verify.out.
+verify_both() {
+  local tag="$1" want="$2"; shift 2
+  local rc_sio=0 rc_cpp=0
+  "${TMP}/pharos_sio" verify-ledger "$@" > "${TMP}/${tag}.verify.out" 2> "${TMP}/${tag}.verify.err" || rc_sio=$?
+  "${TMP}/pharos_cpp" verify-ledger "$@" > "${TMP}/${tag}.verify.cpp.out" 2> "${TMP}/${tag}.verify.cpp.err" || rc_cpp=$?
+  if [[ "${rc_sio}" -ne "${want}" || "${rc_cpp}" -ne "${want}" ]]; then
+    cat "${TMP}/${tag}.verify.out" "${TMP}/${tag}.verify.err" "${TMP}/${tag}.verify.cpp.err" >&2
+    gate_fail "${tag}: expected exit ${want} from both checkers (sio=${rc_sio}, cpp=${rc_cpp})"
+  fi
+  cmp "${TMP}/${tag}.verify.out" "${TMP}/${tag}.verify.cpp.out" \
+    || gate_fail "${tag}: stdout differs between the Sounio checker and the C++23 twin"
+  require_nonempty_file "${TMP}/${tag}.verify.out" "${tag}: the checker printed nothing"
+}
+
+require_line() {  # TAG LINE: the checker's stdout has exactly this line
+  grep -qxF -- "$2" "${TMP}/$1.verify.out" \
+    || { cat "${TMP}/$1.verify.out" >&2; gate_fail "$1: checker output has no line '$2'"; }
+}
+
+require_failed_rule() {  # TAG RULE: the failure names this rule
+  grep -qE "^failed	rule=$2	line=[0-9]+	" "${TMP}/$1.verify.out" \
+    || { cat "${TMP}/$1.verify.out" >&2; gate_fail "$1: expected a failure of rule $2"; }
+}
+
+# --- 3. Real ledgers of real compilations --------------------------------------
+
+PROGRAMS=(c02_literal_fold c04_div_const c07_common_subexpr)
+ledgers=0
+for name in "${PROGRAMS[@]}"; do
+  src="tests/pharos_live/corpus/${name}.sio"
+  require_file "${src}"
+
+  build_with_ledger "${src}" "${name}.O0"
+  verify_both "${name}.O0" 0 "${TMP}/${name}.O0.ledger" "${TMP}/${name}.O0.elf"
+  require_line "${name}.O0" "optimize	0"
+  require_line "${name}.O0" "stages	3"
+  require_line "${name}.O0" "verdict	ADMITTED"
+  # No optimiser pass ran, so nothing on this route was measured by events.
+  if grep -qE '^recomputed	.*	basis=event$' "${TMP}/${name}.O0.verify.out"; then
+    gate_fail "${name}.O0: a compilation without -O must not have basis=event"
+  fi
+  ledgers=$((ledgers + 1))
+
+  build_with_ledger "${src}" "${name}.O1" -O
+  verify_both "${name}.O1" 0 "${TMP}/${name}.O1.ledger" "${TMP}/${name}.O1.elf"
+  require_line "${name}.O1" "optimize	1"
+  require_line "${name}.O1" "stages	4"
+  require_line "${name}.O1" "verdict	ADMITTED"
+  ledgers=$((ledgers + 1))
+done
+
+# --- 4. Tampers -----------------------------------------------------------------
+
+# The tampers start from the first -O ledger that has a loss-free event.
+VICTIM=""
+for name in "${PROGRAMS[@]}"; do
+  if grep -qE '^event	.*	loss-free	53$' "${TMP}/${name}.O1.ledger"; then VICTIM="${name}.O1"; break; fi
+done
+[[ -n "${VICTIM}" ]] || gate_fail "no -O ledger of ${PROGRAMS[*]} has a loss-free event; nothing to tamper with"
+V_LEDGER="${TMP}/${VICTIM}.ledger"
+V_ELF="${TMP}/${VICTIM}.elf"
+# The budget the untouched ledger is admitted under.
+verify_both "victim.budget" 0 "${V_LEDGER}" "${V_ELF}" loss-free
+
+# 4a. One byte of the ELF flipped.
+cp "${V_ELF}" "${TMP}/flipped.elf"
+elf_size="$(stat -c %s "${V_ELF}")"
+off=$((elf_size / 2))
+orig="$(od -An -tu1 -j "${off}" -N1 "${V_ELF}" | tr -d ' \n')"
+printf "$(printf '\\%03o' $((orig ^ 1)))" | dd of="${TMP}/flipped.elf" bs=1 seek="${off}" conv=notrunc status=none
+[[ "$(stat -c %s "${TMP}/flipped.elf")" == "${elf_size}" ]] || gate_fail "byte flip changed the ELF size"
+if cmp -s "${V_ELF}" "${TMP}/flipped.elf"; then gate_fail "byte flip did not change the ELF"; fi
+verify_both "tamper.elf" 3 "${V_LEDGER}" "${TMP}/flipped.elf" loss-free
+require_failed_rule "tamper.elf" 9
+
+# 4b. The grade of one event edited upward. The bits stay 53, so the pair is
+# still a valid grade and the refusal is about the claim, not the syntax.
+awk -F'\t' -v OFS='\t' '!done && $1 == "event" && $7 == "loss-free" { $7 = "reassociation"; done = 1 } { print }' \
+  "${V_LEDGER}" > "${TMP}/tamper.grade.ledger"
+if cmp -s "${V_LEDGER}" "${TMP}/tamper.grade.ledger"; then gate_fail "grade edit did not change the ledger"; fi
+verify_both "tamper.grade" 3 "${TMP}/tamper.grade.ledger" "${V_ELF}" loss-free
+require_failed_rule "tamper.grade" 5
+
+# 4c. A stage line deleted.
+grep -v '^stage	110	' "${V_LEDGER}" > "${TMP}/tamper.stage.ledger"
+if cmp -s "${V_LEDGER}" "${TMP}/tamper.stage.ledger"; then gate_fail "the ledger had no stage 110 line to delete"; fi
+verify_both "tamper.stage" 3 "${TMP}/tamper.stage.ledger" "${V_ELF}" loss-free
+require_failed_rule "tamper.stage" 2
+
+# 4d. Code generation rewritten to basis none, with its grade and the verdict
+# line made consistent with that. Every rule holds; the ledger then says that a
+# stage was not measured, and that is refused whatever the budget.
+awk -F'\t' -v OFS='\t' '
+  $1 == "stage" && $2 == "130" { $4 = "none"; $5 = "unaccounted-silence"; $6 = "0" }
+  $1 == "verdict" { $2 = "unaccounted-silence"; $3 = "0"; $4 = "basis=none" }
+  { print }' "${V_LEDGER}" > "${TMP}/tamper.none.ledger"
+verify_both "tamper.none" 2 "${TMP}/tamper.none.ledger" "${V_ELF}"
+require_line "tamper.none" "verdict	REFUSED_SILENCE"
+verify_both "tamper.none.budget" 2 "${TMP}/tamper.none.ledger" "${V_ELF}" unaccounted-silence
+require_line "tamper.none.budget" "verdict	REFUSED_SILENCE"
+
+# 4e. Basis swap: front end, lowering and code generation rewritten from
+# `census` to `event`, and the verdict line with them. Nothing else changes, and
+# nothing else needs to: the ledger recomputes. It is refused because those
+# stages are not instrumented, so the compiler never writes `event` for them.
+census_stages="$(grep -cE '^stage	(100|110|130)	[a-z]+	census	' "${V_LEDGER}" || true)"
+[[ "${census_stages}" -eq 3 ]] || gate_fail "expected three census stages in ${VICTIM}.ledger, found ${census_stages}"
+grep -qE '^verdict	.*	basis=census	' "${V_LEDGER}" || gate_fail "${VICTIM}.ledger: the verdict basis is not census"
+awk -F'\t' -v OFS='\t' '
+  $1 == "stage" && $4 == "census" { $4 = "event" }
+  $1 == "verdict" && $4 == "basis=census" { $4 = "basis=event" }
+  { print }' "${V_LEDGER}" > "${TMP}/tamper.basis.ledger"
+if grep -q 'census' "${TMP}/tamper.basis.ledger"; then gate_fail "basis swap left a census in the ledger"; fi
+[[ "$(grep -cE '^stage	[0-9]+	[a-z]+	event	' "${TMP}/tamper.basis.ledger" || true)" -eq 4 ]] \
+  || gate_fail "basis swap did not produce four event stages"
+grep -qE '^verdict	.*	basis=event	' "${TMP}/tamper.basis.ledger" || gate_fail "basis swap did not change the verdict line"
+verify_both "tamper.basis" 3 "${TMP}/tamper.basis.ledger" "${V_ELF}"
+require_failed_rule "tamper.basis" 3
+verify_both "tamper.basis.budget" 3 "${TMP}/tamper.basis.ledger" "${V_ELF}" loss-free
+require_failed_rule "tamper.basis.budget" 3
+
+# 4f. Paths that are not a ledger or not an ELF (carried over from the
+# missing-file checks of the earlier checker, a45d157fc8): a missing ledger, a
+# directory where the ledger should be, a missing ELF and a directory where the
+# ELF should be are all refused as malformed by both executables. So is an empty
+# ledger. The earlier trace format admitted an empty file (a trace with no
+# pass); a ledger with no stage line says that nothing was measured, and that is
+# never admitted.
+: > "${TMP}/empty.ledger"
+verify_both "path.missing_ledger" 3 "${TMP}/does_not_exist.ledger" "${V_ELF}"
+verify_both "path.dir_as_ledger" 3 "${TMP}" "${V_ELF}"
+verify_both "path.missing_elf" 3 "${V_LEDGER}" "${TMP}/does_not_exist.elf"
+verify_both "path.dir_as_elf" 3 "${V_LEDGER}" "${TMP}"
+verify_both "path.empty_ledger" 3 "${TMP}/empty.ledger" "${V_ELF}"
+verify_both "path.empty_ledger.budget" 3 "${TMP}/empty.ledger" "${V_ELF}" unaccounted-silence
+
+# --- 5. Over budget, on a ledger the compiler wrote ------------------------------
+
+FIXTURE="scripts/ci/fixtures/sco_exact_integral_center/enforce.sio"
+require_file "${FIXTURE}"
+export SOUNIO_RESEARCH_EXACT_INTEGRAL_CENTER=1
+build_with_ledger "${FIXTURE}" "center.O1" -O
+unset SOUNIO_RESEARCH_EXACT_INTEGRAL_CENTER
+verify_both "center" 0 "${TMP}/center.O1.ledger" "${TMP}/center.O1.elf"
+center_grade="$(awk -F'\t' '$1 == "recomputed" { print ($2 == "precision-demotion") ? $2 ":" $3 : $2 }' "${TMP}/center.verify.out")"
+require_nonempty "${center_grade}" "center: no recomputed line in the checker output"
+[[ "${center_grade}" != "loss-free" ]] \
+  || gate_fail "center: the research pass was on and the ledger composes to loss-free; there is no loss to be over budget with"
+verify_both "center.over" 1 "${TMP}/center.O1.ledger" "${TMP}/center.O1.elf" loss-free
+require_line "center.over" "verdict	REFUSED_BUDGET"
+verify_both "center.within" 0 "${TMP}/center.O1.ledger" "${TMP}/center.O1.elf" "${center_grade}"
+require_line "center.within" "verdict	ADMITTED"
+
+echo "PHAROS_LOSS_LEDGER_GATE_OK ledgers=${ledgers} tampers=5 basis_swap=refused bad_paths=6 over_budget=${center_grade} victim=${VICTIM} madaros=${MADAROS}"
 gate_pass "pharos_loss_ledger_gate"

@@ -9,6 +9,7 @@ Evidence labels follow `FOUNDER_INTENT.md` strictly: `MEASURED`, `DERIVED`, `OBS
 
 ## Pillar I — Pharos Executable Loss Ledger (`--max-loss` + Closed-World Census)
 
+- **Superseded in part on 2027-01-01.** The census, certificate and `diff` results below were measured on `ba87c0955b` and are kept as that day's record. They describe a checker that graded compiler *file names* from a table typed into the tool, and traces written inside the gate with a placeholder ELF digest; no compilation produced them. The `census`, `verify` and `diff` subcommands no longer exist. The compiler now emits the ledger itself and the checker verifies that file: see `docs/audit/PHAROS_LIVE_DOSSIER_2027-01-01.md`. The Lean theorems listed below still hold and are still in the module.
 - **Lean 4 formalization (`MEASURED`, 0 custom axioms, 0 `sorry`, 0 `native_decide`):**
   - Module: `formal/SCPharosLossLedger.lean`
   - Headline theorems verified via `#print axioms`: `lossCompose_assoc`, `lossCompose_comm`, `lossCompose_idem`, `precisionDemotion_dominance`, `f64_f32_widening_does_not_launder`, `unaccounted_pass_refused`, `max_loss_budget_sound_complete`, `calibrated_crime_exact_localization`, `calibrated_crime_refused_at_index_1`.
