@@ -4,6 +4,7 @@
 // Keeps frontend probes off the native/wasm/optimizer/thin-link backend surface.
 
 use linker::ffi_library::{ffi_reset_declared_libraries, ffi_declared_bindings_present}
+use parser::selected::*
 use parser::ast::{AstPath, empty_path, Item, ItemKind, ItemList, Name, ParamList, Program, StringList, make_name, ast_reset_global_var_inits, GLOBAL_VAR_INIT_SUPPRESS_RESET, lower_named_item_terminal_note, ast_path_prefix_name, ast_path_range_name_reset, ast_named_item_terminal_reset}
 use parser::mod::{count_items}
 use parser::parser::{parser_last_error_count, parser_reset_last_errors}
@@ -24,7 +25,7 @@ use gpu::native_metal::{native_metal_begin, native_metal_collect_program, native
 use resolve::mod::{resolve_modules}
 use module_parse::{extract_imports_from_ast, file_exists, file_path_to_module_path, load_module_file}
 use private_fn_identity::{private_fn_identity_apply, module_struct_identity_check, pfi_use_map_reset, pfi_use_map_module_begin, pfi_use_map_note}
-use check::specializer::{specialize_generics, specialize_generics_multi, spec_last_instantiated, spec_mono_marker_count, spec_append_item_lists, spec_dce_unreachable_item_fns, spec_dce_mark_across_programs, spec_dce_filter_with_global_marks, spec_dce_live_item_fns, spec_report_any_specializer_failure, spec_program_mentions_f128}
+use check::specializer::{spec_arm_begin, spec_arm_replay, spec_arm_finish, specialize_generics, specialize_generics_multi, spec_last_instantiated, spec_mono_marker_count, spec_append_item_lists, spec_dce_unreachable_item_fns, spec_dce_mark_across_programs, spec_dce_filter_with_global_marks, spec_dce_live_item_fns, spec_report_any_specializer_failure, spec_program_mentions_f128}
 use check::mod::{check_items_verdict_boot4_with_module_path}
 use ir::lower::{lower_program_to_ir_summary_box_with_epistemic_ref, lower_program_to_ir_summary_box_with_externs_ref}
 use ir::module_cache::{SmdcHash128, smdc_hash_init, smdc_reset_context, smdc_set_module_paths, smdc_set_target, smdc_set_host_linux_x86, smdc_prepare_signature_begin, smdc_prepare_signature_module, smdc_prepare_signature_finish, smdc_compute_module_key, smdc_compute_seed_key, smdc_capture_pre_into_acc, smdc_record_into_acc_delta, smdc_try_replay_into_acc, smdc_record_dep_box, smdc_try_load_dep_box, smdc_record_seed_acc, smdc_try_load_seed_acc, smdc_last_fail_reason, smdc_parse_i64_env, smdc_cache_entry_exists, smdc_note_fe_mod_key, smdc_record_clean_frontend, smdc_try_load_clean_frontend, smdc_fe_loaded_count, smdc_fe_seed_key, smdc_fe_mod_key, smdc_fe_path, smdc_srcmap_rollback}
@@ -7897,7 +7898,7 @@ fn module_frontend_pfi_note_use_targets(
                         }
                         pfi_use_map_note(x, tgt, named)
                         if !named && tgt >= 0 && tgt < loaded && tgt < 256 {
-                            evidence_import_note(prog.items, (*list).head.use_path, tgt, (*programs)[tgt as usize].items)
+                            evidence_import_note(x, prog.items, (*list).head.use_path, tgt, (*programs)[tgt as usize].items)
                         }
                     }
                     cur = (*list).tail
@@ -7968,11 +7969,14 @@ fn module_frontend_specialized_prepare(
     // spine, which would leave body lower seeing only main with live clones
     // stripped (measured: body_fn_count 4 but only main body-lowered → ZD FAIL
     // / SEGV on empty mono stubs).
+    spec_arm_begin()
+    if SEL_ON { SEL_PHASE = 1 }
     let specialized_tc = specialize_generics_multi(module_frontend_merge_program_items(programs, count), programs, count)
     // Seed-safe i64 mono markers. Leave specialized_items_out as None when
     // mono_n==0 so Option occupancy stays the sole collapse arm.
     let mono_n: i64 = spec_mono_marker_count()
     if mono_n <= 0 {
+        let unused = spec_arm_finish()
         return 0
     }
     if str_eq(read_env("SOUNIO_MM_SPEC_TRACE"), "1") {
@@ -7994,7 +7998,10 @@ fn module_frontend_specialized_prepare(
     // Monomorphized + retained non-generic items from every module live in
     // one list under same-name mono. Multi-mod template body lower SEGV'd on
     // cd_add_exact / trait-method array loops (Wave12 residual).
+    spec_arm_replay()
+    if SEL_ON { SEL_PHASE = 2 }
     let specialized_raw = specialize_generics_multi(module_frontend_merge_program_items_for_lowering(programs, count), programs, count)
+    let transferred = spec_arm_finish()
     let mono_n2: i64 = spec_mono_marker_count()
     if mono_n2 <= 0 {
         return 0
@@ -8017,6 +8024,10 @@ fn module_frontend_specialized_prepare(
     // Out-param handoff (lean_single-safe). No programs[] mutation.
     // Some(...) is the authoritative "handled / collapse" signal for callers.
     *specialized_items_out = specialized_ir
+    if !transferred {
+        print("error: missing checked match metadata for a specialized arm\n")
+        return 1
+    }
     verdict
 }
 
@@ -8074,6 +8085,51 @@ fn module_frontend_module_has_main_body(module: &IrModule) -> bool with Div, Mut
 // no-externs freestanding failed dual with ir_summary_failed; with-externs
 // + hollow-main guard is the green path (cd_exact body-lowers, dual falls
 // back to multi-mod when main stays ic=0).
+// Verify against the final resolved instructions, even for forward targets.
+fn module_selected_verify(m: &IrModule) with IO, Mut, Panic, Div, Alloc {
+    var row: i64 = 1
+    var seen: i64 = 0
+    let rows = sel_count()
+    while row <= rows {
+        if sel_is_call(row) {
+            let caller = SEL_CALLER[row as usize]
+            let idx = SEL_INDEX[row as usize]
+            if caller >= 0 && caller < m.fn_count {
+                let f = ir_fn_get(m, caller as usize)
+                if idx >= 0 && idx < f.instr_count {
+                    let at = ir_region_slot_r(f.region, idx)
+                    if (IR_A_OP[at as usize] as IrOpcode) == IrOpcode::IrCall {
+                        sel_verify(row, IR_A_FN_ID[at as usize], IR_A_DST[at as usize])
+                        seen = seen + 1
+                    } else { sel_incomplete(7) }
+                } else { sel_incomplete(7) }
+            } else { sel_incomplete(7) }
+        }
+        row = row + 1
+    }
+    // Independently enumerate resolved calls. A missing occurrence must
+    // not turn the surviving subset into a successful certificate.
+    var fi: i64 = 0
+    while fi < m.fn_count {
+        let body = ir_fn_get(m, fi as usize)
+        var ii: i64 = 0
+        while ii < body.instr_count {
+            let at = ir_region_slot_r(body.region, ii)
+            if (IR_A_OP[at as usize] as IrOpcode) == IrOpcode::IrCall {
+                sel_cover(fi, ii, IR_A_FN_ID[at as usize])
+            }
+            ii = ii + 1
+        }
+        fi = fi + 1
+    }
+    if seen == 0 { sel_incomplete(3) }
+    if SEL_ERROR != 0 {
+        print("P2_INCOMPLETE reason=") print_int(SEL_ERROR) print("\n")
+    } else {
+        print("P2_VERIFIED count=") print_int(seen) print("\n")
+    }
+}
+
 fn module_frontend_lower_specialized_items_box(
     items: &Option<Box<ItemList>>,
     programs: &! [Program; 256],
@@ -8808,6 +8864,7 @@ fn module_frontend_compile_imported_to_file_target_impl(
         // #1649: that sentence used to be a comment. Sealing makes it checked --
         // any write past this point lands in quarantine and latches, and the
         // barriers below refuse the binary.
+        if SEL_ON { module_selected_verify(&(*module_box)) }
         let single_sealed = ir_module_seal_functions(&(*module_box))
         module_frontend_print_seal_receipt("single", single_sealed, fn_count)
         module_frontend_print_ordered_path_receipt("single-final", optimize, &(*module_box))
@@ -8937,6 +8994,7 @@ fn module_frontend_finalize_and_emit_multimod_box(
         module_frontend_print_rebracket_disabled("merged-disabled", fn_count)
     }
     print("compile_stage: merged_seal_begin\n")
+    if SEL_ON { module_selected_verify(&(*module_box)) }
     let merged_sealed = ir_module_seal_functions(&(*module_box))
     module_frontend_print_seal_receipt("merged", merged_sealed, fn_count)
     print("compile_stage: merged_ordered_audit_begin\n")

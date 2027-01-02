@@ -1,17 +1,25 @@
 //@ run-pass
 //@ expect-stdout: TAGGED RECONSTRUCTION PASS
-use epistemic::correlation::{correlated_from_source, correlated_independent, correlated_variance}
+use epistemic::correlation::{correlated_from_source, correlated_independent, correlated_set_residual, correlated_variance}
 use epistemic::fusion_identity::{Fused, fusion_observation, fusion_add_error, fuse_seq, fuse_joint2, ERROR_SOLVER}
 
 // Zero-residual readings that share one error with amplitudes 1.1 and 1.0.
 // The stored weights leave a contribution that vanishes if each product
 // rounds first. It must not depend on whether the error carries a tag.
+fn tagged_noise(id: i64, v: f64, s: f64, q: f64) -> Fused with Mut, Div, Panic {
+    fusion_add_error(fusion_observation(id, correlated_set_residual(correlated_independent(v, 0.0, 1.0), q)), ERROR_SOLVER, s, false)
+}
+
 fn tagged(id: i64, v: f64, s: f64) -> Fused with Mut, Div, Panic {
-    fusion_add_error(fusion_observation(id, correlated_independent(v, 0.0, 1.0)), ERROR_SOLVER, s, false)
+    tagged_noise(id, v, s, 0.0)
+}
+
+fn plain_noise(id: i64, v: f64, s: f64, q: f64) -> Fused with Mut, Div, Panic {
+    fusion_observation(id, correlated_set_residual(correlated_from_source(v, 41, s, 1.0), q))
 }
 
 fn plain(id: i64, v: f64, s: f64) -> Fused with Mut, Div, Panic {
-    fusion_observation(id, correlated_from_source(v, 41, s, 1.0))
+    plain_noise(id, v, s, 0.0)
 }
 
 fn same_variance(r: Fused, bits: i64) -> bool with Mut, Div, Panic {
@@ -31,6 +39,13 @@ fn main() -> i32 with IO, Mut, Div, Panic {
     // An identical error on both sides is a constant and survives exactly.
     let c = fuse_seq(tagged(1, 0.0, 0.5), tagged(2, 1.0, 0.5))
     if !same_variance(c, f64_to_bits(0.25)) { return 5 }
+    // A tiny private variance must not hide the same surviving contribution.
+    let q = 1.0e-65
+    let noisy = fuse_joint2(plain_noise(1, 0.0, 1.1, q), plain_noise(2, 1.0, 1.0, q))
+    let n = correlated_variance(noisy.cv)
+    if noisy.status != 0 || n < 6.24e-61 || n > 6.25e-61 { return 6 }
+    if !same_variance(fuse_seq(tagged_noise(1, 0.0, 1.1, q), tagged_noise(2, 1.0, 1.0, q)), f64_to_bits(n)) { return 7 }
+    if !same_variance(fuse_seq(plain_noise(2, 1.0, 1.0, q), plain_noise(1, 0.0, 1.1, q)), f64_to_bits(n)) { return 8 }
     println("TAGGED RECONSTRUCTION PASS")
     0
 }
