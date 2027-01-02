@@ -1,12 +1,13 @@
-//! stdlib/math/softfloat_f256.sio — IEEE binary256 add/sub in sio (V0-F.5 / KL-15a)
+//! stdlib/math/softfloat_f256.sio — IEEE binary256 add/sub/mul/div in sio (V0-F.5 / V0-F.6 / KL-15a)
 //!
 //! Semantic-Lane-ID: WS-G-V0E-STDLIB-GUM-SURFACE
 //! Claim clock: ADR-008 / ADR-009 — callers must judge with sounio_native_expected
 //! hex wires, never Python/Rust as authority.
 //!
-//! General finite-domain IEEE-754 binary256 add/sub (RNE) over `F256Bits`
-//! (4×i64 LSW-first limbs). Language `f256` Madaros-run arithmetic stays
-//! V0-E.4.1 fail-closed — this module is the limb softfloat surface only.
+//! General finite-domain IEEE-754 binary256 add/sub (V0-F.5) and mul/div
+//! (V0-F.6), round-to-nearest-even, over `F256Bits` (4×i64 LSW-first limbs).
+//! Language `f256` Madaros-run arithmetic stays V0-E.4.1 fail-closed — this
+//! module is the limb softfloat surface only.
 //!
 //! Working store: eight unsigned 32-bit words in i64 containers (256-bit
 //! significand + GRS). Host f64 is never used on the payload path.
@@ -22,6 +23,27 @@ struct SfU256 {
     w5: i64,
     w6: i64,
     w7: i64,
+}
+
+/// 512-bit product store (u32 words in i64 containers). The exact product of
+/// two 237-bit significands needs 474 bits; the 256-bit store cannot hold it.
+struct SfU512 {
+    w0: i64,
+    w1: i64,
+    w2: i64,
+    w3: i64,
+    w4: i64,
+    w5: i64,
+    w6: i64,
+    w7: i64,
+    w8: i64,
+    w9: i64,
+    w10: i64,
+    w11: i64,
+    w12: i64,
+    w13: i64,
+    w14: i64,
+    w15: i64,
 }
 
 struct SfShift {
@@ -238,6 +260,157 @@ fn sf_u256_bit(a: SfU256, bit: i64) -> i64 {
     if bit < 192 { return (a.w5 >> (bit - 160)) & 1 }
     if bit < 224 { return (a.w6 >> (bit - 192)) & 1 }
     (a.w7 >> (bit - 224)) & 1
+}
+
+fn sf_u512_zero() -> SfU512 {
+    SfU512 {
+        w0: 0, w1: 0, w2: 0, w3: 0, w4: 0, w5: 0, w6: 0, w7: 0,
+        w8: 0, w9: 0, w10: 0, w11: 0, w12: 0, w13: 0, w14: 0, w15: 0,
+    }
+}
+
+fn sf_u512_add(a: SfU512, b: SfU512) -> SfU512 {
+    let s0 = a.w0 + b.w0
+    let c0 = s0 >> 32
+    let s1 = a.w1 + b.w1 + c0
+    let c1 = s1 >> 32
+    let s2 = a.w2 + b.w2 + c1
+    let c2 = s2 >> 32
+    let s3 = a.w3 + b.w3 + c2
+    let c3 = s3 >> 32
+    let s4 = a.w4 + b.w4 + c3
+    let c4 = s4 >> 32
+    let s5 = a.w5 + b.w5 + c4
+    let c5 = s5 >> 32
+    let s6 = a.w6 + b.w6 + c5
+    let c6 = s6 >> 32
+    let s7 = a.w7 + b.w7 + c6
+    let c7 = s7 >> 32
+    let s8 = a.w8 + b.w8 + c7
+    let c8 = s8 >> 32
+    let s9 = a.w9 + b.w9 + c8
+    let c9 = s9 >> 32
+    let s10 = a.w10 + b.w10 + c9
+    let c10 = s10 >> 32
+    let s11 = a.w11 + b.w11 + c10
+    let c11 = s11 >> 32
+    let s12 = a.w12 + b.w12 + c11
+    let c12 = s12 >> 32
+    let s13 = a.w13 + b.w13 + c12
+    let c13 = s13 >> 32
+    let s14 = a.w14 + b.w14 + c13
+    let c14 = s14 >> 32
+    let s15 = a.w15 + b.w15 + c14
+    // The final carry is dropped: a 237x237 product is < 2^474 < 2^512.
+    SfU512 {
+        w0: s0 & 4294967295, w1: s1 & 4294967295, w2: s2 & 4294967295, w3: s3 & 4294967295,
+        w4: s4 & 4294967295, w5: s5 & 4294967295, w6: s6 & 4294967295, w7: s7 & 4294967295,
+        w8: s8 & 4294967295, w9: s9 & 4294967295, w10: s10 & 4294967295, w11: s11 & 4294967295,
+        w12: s12 & 4294967295, w13: s13 & 4294967295, w14: s14 & 4294967295, w15: s15 & 4294967295,
+    }
+}
+
+fn sf_u512_shl16(a: SfU512) -> SfU512 {
+    SfU512 {
+        w0: (a.w0 << 16) & 4294967295,
+        w1: ((a.w1 << 16) & 4294967295) | (a.w0 >> 16),
+        w2: ((a.w2 << 16) & 4294967295) | (a.w1 >> 16),
+        w3: ((a.w3 << 16) & 4294967295) | (a.w2 >> 16),
+        w4: ((a.w4 << 16) & 4294967295) | (a.w3 >> 16),
+        w5: ((a.w5 << 16) & 4294967295) | (a.w4 >> 16),
+        w6: ((a.w6 << 16) & 4294967295) | (a.w5 >> 16),
+        w7: ((a.w7 << 16) & 4294967295) | (a.w6 >> 16),
+        w8: ((a.w8 << 16) & 4294967295) | (a.w7 >> 16),
+        w9: ((a.w9 << 16) & 4294967295) | (a.w8 >> 16),
+        w10: ((a.w10 << 16) & 4294967295) | (a.w9 >> 16),
+        w11: ((a.w11 << 16) & 4294967295) | (a.w10 >> 16),
+        w12: ((a.w12 << 16) & 4294967295) | (a.w11 >> 16),
+        w13: ((a.w13 << 16) & 4294967295) | (a.w12 >> 16),
+        w14: ((a.w14 << 16) & 4294967295) | (a.w13 >> 16),
+        w15: ((a.w15 << 16) & 4294967295) | (a.w14 >> 16),
+    }
+}
+
+/// 256 x 16 -> 272-bit partial product. Each u32 x u16 limb product is
+/// < 2^48, so i64 holds it without overflow.
+fn sf_u256_mul_u16(a: SfU256, h: i64) -> SfU512 {
+    let m = h & 65535
+    let p0 = a.w0 * m
+    let p1 = a.w1 * m + (p0 >> 32)
+    let p2 = a.w2 * m + (p1 >> 32)
+    let p3 = a.w3 * m + (p2 >> 32)
+    let p4 = a.w4 * m + (p3 >> 32)
+    let p5 = a.w5 * m + (p4 >> 32)
+    let p6 = a.w6 * m + (p5 >> 32)
+    let p7 = a.w7 * m + (p6 >> 32)
+    SfU512 {
+        w0: p0 & 4294967295, w1: p1 & 4294967295, w2: p2 & 4294967295, w3: p3 & 4294967295,
+        w4: p4 & 4294967295, w5: p5 & 4294967295, w6: p6 & 4294967295, w7: p7 & 4294967295,
+        w8: p7 >> 32, w9: 0, w10: 0, w11: 0, w12: 0, w13: 0, w14: 0, w15: 0,
+    }
+}
+
+/// Exact 256x256 -> 512 product: Horner over the 16-bit halves of b, MSB first.
+fn sf_u256_mul_wide(a: SfU256, b: SfU256) -> SfU512 with Mut {
+    var acc = sf_u512_zero()
+    acc = sf_u512_add(sf_u512_shl16(acc), sf_u256_mul_u16(a, b.w7 >> 16))
+    acc = sf_u512_add(sf_u512_shl16(acc), sf_u256_mul_u16(a, b.w7))
+    acc = sf_u512_add(sf_u512_shl16(acc), sf_u256_mul_u16(a, b.w6 >> 16))
+    acc = sf_u512_add(sf_u512_shl16(acc), sf_u256_mul_u16(a, b.w6))
+    acc = sf_u512_add(sf_u512_shl16(acc), sf_u256_mul_u16(a, b.w5 >> 16))
+    acc = sf_u512_add(sf_u512_shl16(acc), sf_u256_mul_u16(a, b.w5))
+    acc = sf_u512_add(sf_u512_shl16(acc), sf_u256_mul_u16(a, b.w4 >> 16))
+    acc = sf_u512_add(sf_u512_shl16(acc), sf_u256_mul_u16(a, b.w4))
+    acc = sf_u512_add(sf_u512_shl16(acc), sf_u256_mul_u16(a, b.w3 >> 16))
+    acc = sf_u512_add(sf_u512_shl16(acc), sf_u256_mul_u16(a, b.w3))
+    acc = sf_u512_add(sf_u512_shl16(acc), sf_u256_mul_u16(a, b.w2 >> 16))
+    acc = sf_u512_add(sf_u512_shl16(acc), sf_u256_mul_u16(a, b.w2))
+    acc = sf_u512_add(sf_u512_shl16(acc), sf_u256_mul_u16(a, b.w1 >> 16))
+    acc = sf_u512_add(sf_u512_shl16(acc), sf_u256_mul_u16(a, b.w1))
+    acc = sf_u512_add(sf_u512_shl16(acc), sf_u256_mul_u16(a, b.w0 >> 16))
+    acc = sf_u512_add(sf_u512_shl16(acc), sf_u256_mul_u16(a, b.w0))
+    acc
+}
+
+/// Drop the low 233 bits of the 474-bit product into sticky; keep the top
+/// 240 bits as the wide significand (GRS in the low 3 bits, leading bit 239
+/// or 240). 233 = 7*32 + 9: words w0..w6 and the low 9 bits of w7 are dropped.
+fn sf_u512_shr233_sticky(p: SfU512) -> SfU256 {
+    var sticky: i64 = 0
+    if (p.w0 | p.w1 | p.w2 | p.w3 | p.w4 | p.w5 | p.w6) != 0 { sticky = 1 }
+    if (p.w7 & 511) != 0 { sticky = 1 }
+    let r0 = ((p.w7 >> 9) | (p.w8 << 23)) & 4294967295
+    let r1 = ((p.w8 >> 9) | (p.w9 << 23)) & 4294967295
+    let r2 = ((p.w9 >> 9) | (p.w10 << 23)) & 4294967295
+    let r3 = ((p.w10 >> 9) | (p.w11 << 23)) & 4294967295
+    let r4 = ((p.w11 >> 9) | (p.w12 << 23)) & 4294967295
+    let r5 = ((p.w12 >> 9) | (p.w13 << 23)) & 4294967295
+    let r6 = ((p.w13 >> 9) | (p.w14 << 23)) & 4294967295
+    let r7 = ((p.w14 >> 9) | (p.w15 << 23)) & 4294967295
+    SfU256 { w0: r0 | sticky, w1: r1, w2: r2, w3: r3, w4: r4, w5: r5, w6: r6, w7: r7 }
+}
+
+/// Restoring long division of two 237-bit significands (bit 236 set).
+/// Q = floor(sig_a * 2^240 / sig_b): 241 quotient bits, leading bit 239 or
+/// 240 (the ratio lies in (1/2, 2)); a non-zero remainder becomes sticky.
+/// Invariant rem < 2*sig_b < 2^238, so the 256-bit store never overflows.
+fn sf_u256_div_wide(sig_a: SfU256, sig_b: SfU256) -> SfU256 with Mut {
+    var q = sf_u256_zero()
+    var rem = sig_a
+    var i: i64 = 0
+    while i < 241 {
+        q = sf_u256_shl1(q)
+        if sf_u256_cmp(rem, sig_b) >= 0 {
+            rem = sf_u256_sub(rem, sig_b)
+            q = SfU256 { w0: q.w0 | 1, w1: q.w1, w2: q.w2, w3: q.w3, w4: q.w4, w5: q.w5, w6: q.w6, w7: q.w7 }
+        }
+        rem = sf_u256_shl1(rem)
+        i = i + 1
+    }
+    if !sf_u256_is_zero(rem) {
+        q = SfU256 { w0: q.w0 | 1, w1: q.w1, w2: q.w2, w3: q.w3, w4: q.w4, w5: q.w5, w6: q.w6, w7: q.w7 }
+    }
+    q
 }
 
 fn sf_unpack_sign(l3: i64) -> i64 {
@@ -486,4 +659,86 @@ pub fn f256_bits_soft_sub(a: F256Bits, b: F256Bits) -> F256Bits with Mut, Panic,
     }
     let bneg = sf_pack(1 - sb, eb, fb)
     f256_bits_soft_add(a, bneg)
+}
+
+/// IEEE binary256 multiplication, round-to-nearest-even (V0-F.6 / KL-15a).
+/// The 237x237 significand product is exact in 512 bits; its low 233 bits
+/// fold into sticky and the top 240 bits carry GRS, so exp_u = ea_u + eb_u
+/// under the sf_pack_wide convention (bit 239 = 2^exp_u). 0*inf -> qNaN.
+pub fn f256_bits_soft_mul(a: F256Bits, b: F256Bits) -> F256Bits with Mut, Panic, Div {
+    let sa = sf_unpack_sign(a.l3)
+    let ea = sf_unpack_exp(a.l3)
+    let fa = sf_unpack_frac(a.l0, a.l1, a.l2, a.l3)
+    let sb = sf_unpack_sign(b.l3)
+    let eb = sf_unpack_exp(b.l3)
+    let fb = sf_unpack_frac(b.l0, b.l1, b.l2, b.l3)
+    let exp_ones: i64 = 524287
+    let sign = sa ^ sb
+    if sf_is_nan(ea, fa) {
+        var f = fa
+        if sf_u256_is_zero(f) { f = sf_qnan_frac() }
+        return sf_pack(0, exp_ones, f)
+    }
+    if sf_is_nan(eb, fb) {
+        var f2 = fb
+        if sf_u256_is_zero(f2) { f2 = sf_qnan_frac() }
+        return sf_pack(0, exp_ones, f2)
+    }
+    if sf_is_inf(ea, fa) && sf_is_zero(eb, fb) {
+        return sf_pack(0, exp_ones, sf_qnan_frac())
+    }
+    if sf_is_inf(eb, fb) && sf_is_zero(ea, fa) {
+        return sf_pack(0, exp_ones, sf_qnan_frac())
+    }
+    if sf_is_inf(ea, fa) { return sf_pack(sign, exp_ones, sf_u256_zero()) }
+    if sf_is_inf(eb, fb) { return sf_pack(sign, exp_ones, sf_u256_zero()) }
+    if sf_is_zero(ea, fa) || sf_is_zero(eb, fb) {
+        return sf_pack(sign, 0, sf_u256_zero())
+    }
+    let pair_a = sf_sig_from(ea, fa)
+    let pair_b = sf_sig_from(eb, fb)
+    let prod = sf_u256_mul_wide(pair_a.1, pair_b.1)
+    let wide = sf_u512_shr233_sticky(prod)
+    sf_pack_wide(sign, pair_a.0 + pair_b.0, wide)
+}
+
+/// IEEE binary256 division, round-to-nearest-even (V0-F.6 / KL-15a).
+/// x/0 -> +/-inf; 0/0 and inf/inf -> qNaN. The 241-bit restoring quotient
+/// has leading bit 239 or 240, so exp_u = ea_u - eb_u - 1 under the
+/// sf_pack_wide convention.
+pub fn f256_bits_soft_div(a: F256Bits, b: F256Bits) -> F256Bits with Mut, Panic, Div {
+    let sa = sf_unpack_sign(a.l3)
+    let ea = sf_unpack_exp(a.l3)
+    let fa = sf_unpack_frac(a.l0, a.l1, a.l2, a.l3)
+    let sb = sf_unpack_sign(b.l3)
+    let eb = sf_unpack_exp(b.l3)
+    let fb = sf_unpack_frac(b.l0, b.l1, b.l2, b.l3)
+    let exp_ones: i64 = 524287
+    let sign = sa ^ sb
+    if sf_is_nan(ea, fa) {
+        var f = fa
+        if sf_u256_is_zero(f) { f = sf_qnan_frac() }
+        return sf_pack(0, exp_ones, f)
+    }
+    if sf_is_nan(eb, fb) {
+        var f2 = fb
+        if sf_u256_is_zero(f2) { f2 = sf_qnan_frac() }
+        return sf_pack(0, exp_ones, f2)
+    }
+    if sf_is_inf(ea, fa) && sf_is_inf(eb, fb) {
+        return sf_pack(0, exp_ones, sf_qnan_frac())
+    }
+    if sf_is_zero(ea, fa) && sf_is_zero(eb, fb) {
+        return sf_pack(0, exp_ones, sf_qnan_frac())
+    }
+    if sf_is_inf(ea, fa) || sf_is_zero(eb, fb) {
+        return sf_pack(sign, exp_ones, sf_u256_zero())
+    }
+    if sf_is_zero(ea, fa) || sf_is_inf(eb, fb) {
+        return sf_pack(sign, 0, sf_u256_zero())
+    }
+    let pair_a = sf_sig_from(ea, fa)
+    let pair_b = sf_sig_from(eb, fb)
+    let q = sf_u256_div_wide(pair_a.1, pair_b.1)
+    sf_pack_wide(sign, pair_a.0 - pair_b.0 - 1, q)
 }
