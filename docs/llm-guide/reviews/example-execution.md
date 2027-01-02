@@ -43,6 +43,31 @@ each was actually invoked again. These aliases are not additional independent
 programs. `cook-while` has its own final command/stdout/stderr and exit `0`.
 No second job was submitted.
 
+## Post-hoc Observation — `cook-vec` (2026-12-25)
+
+The 50-case ledger above is the immutable job `14651` record of the
+pre-annotation sources at `f5b2c5850be9f3d3995719ffcade44a6d851658a`. After
+`tests/stdlib/collections/test_vec_stdlib.sio` gained two suite-annotation
+comment lines (`//@ run-pass`, `//@ expect-stdout`) at
+`9187eb31e06a6ea5e1468306359f2826facbb2aa`, the manifest, catalog, and receipt
+baselines advanced to that commit. The other 49 sources are byte-identical
+across the move (verified by Git blob comparison), so their job-`14651`
+observations above still describe the current bytes.
+
+The `cook-vec` row in [example-results.json](../example-results.json) is **not**
+the job-`14651` observation: the annotated bytes
+(`1fe4a41309fc895a0497a5ec8b4110e6aa35b261891c1b2cfa6080bcada484dd`) were
+re-executed locally on 2026-12-25 as observation
+`local-2026-12-25-cook-vec-annotation` (exit `0`, `VEC_STDLIB_OK`) with the
+checkout's committed prebuilt
+(`cc3afc78fd0f8533b2c7a674e571eb9d986b6850f48ba3c91b758bbdcab3eb71`), because the
+job-`14651` profile binary (`125c25703ac4…`) cannot execute the current
+checkout's standard library. The case carries `observation_id` naming that run,
+and the task-context generator attributes the case to it with its own compiler
+identity; host, timing, and compiler notes are disclosed under
+`execution.post_hoc_observations` in the JSON receipt. No other case is
+re-attributed and no job-`14651` record above is altered.
+
 ## Profile, Isolation, and Custody
 
 | Field | Observed value |

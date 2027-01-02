@@ -38,6 +38,23 @@ export function validateCatalog(catalog, manifest, receipt) {
     if (observations.has(observation.id)) errors.push(`duplicate receipt ${observation.id}`);
     observations.set(observation.id, observation);
   }
+  const postHocById = new Map();
+  const postHoc = receipt?.execution?.post_hoc_observations;
+  if (postHoc !== undefined) {
+    if (!Array.isArray(postHoc)) errors.push('invalid post-hoc observations');
+    else for (const entry of postHoc) {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry) || typeof entry.id !== 'string' || !entry.id.trim() || postHocById.has(entry.id)) { errors.push('invalid or duplicate post-hoc observation'); continue; }
+      postHocById.set(entry.id, entry);
+      if (!/^[a-f0-9]{64}$/.test(entry.compiler_raw_sha256 ?? '')) errors.push(`post-hoc ${entry.id}: invalid compiler identity`);
+      if (entry.baseline_revision !== receipt?.source_revision) errors.push(`post-hoc ${entry.id}: baseline mismatch`);
+      if (!Array.isArray(entry.cases)) { errors.push(`post-hoc ${entry.id}: invalid case list`); continue; }
+      for (const id of entry.cases) {
+        const attributed = observations.get(id);
+        if (!attributed) { errors.push(`post-hoc ${entry.id}: unknown case ${id}`); continue; }
+        if (attributed.observation_id !== entry.id) errors.push(`${id}: post-hoc attribution mismatch`);
+      }
+    }
+  }
   if (!Array.isArray(catalog?.tasks) || !catalog.tasks.length) errors.push('missing tasks');
   const taskIds = new Set();
   for (const task of Array.isArray(catalog?.tasks) ? catalog.tasks : []) {
@@ -54,6 +71,7 @@ export function validateCatalog(catalog, manifest, receipt) {
       if (!example || !observation) { errors.push(`${task.id}: missing example or receipt ${id}`); continue; }
       if (!safePath(example.source) || !example.source.endsWith('.sio') || !/^[a-f0-9]{64}$/.test(example.source_sha256 ?? '')) errors.push(`${id}: invalid source identity`);
       if (observation.source_sha256 !== example.source_sha256 || observation.source !== example.source) errors.push(`${id}: receipt source mismatch`);
+      if (observation.observation_id !== undefined && !postHocById.has(observation.observation_id)) errors.push(`${id}: unknown observation attribution`);
       const state = example.verification?.state;
       if (observation.state !== state) errors.push(`${id}: verification state mismatch`);
       if (observation.reason !== 'ok') errors.push(`${id}: recorded failure reason`);
@@ -138,14 +156,20 @@ export function selectTasks(tasks, query) {
 
 export function contextPack(task, state, language) {
   if (!languages.includes(language)) throw new Error('Unsupported language');
+  const postHoc = new Map((state.receipt.execution?.post_hoc_observations ?? []).map(entry => [entry.id, entry]));
+  const jobObservation = `slurm-job-${state.receipt.execution?.job_id ?? 'unknown'}`;
   const selected = [task.reference, ...task.controls].map(id => {
     const example = state.manifest.examples.find(entry => entry.id === id);
     const observation = state.receipt.cases.find(entry => entry.id === id);
     if (!example || !observation || typeof state.sources.get(example.source) !== 'string') throw new Error(`Context requires validated example and source: ${id}`);
+    const attribution = observation.observation_id === undefined ? null : postHoc.get(observation.observation_id);
+    if (observation.observation_id !== undefined && !attribution) throw new Error(`Unknown observation attribution: ${id}`);
     return {
       id, role: id === task.reference ? 'reference' : example.kind === 'negative' ? 'refusal-control-not-a-template' : 'positive-control',
       source: example.source, source_sha256: example.source_sha256, code: state.sources.get(example.source),
       recorded_state: observation.state, recorded_mode: example.mode, recorded_exit: observation.actual_exit,
+      recorded_observation: attribution ? attribution.id : jobObservation,
+      recorded_compiler_sha256: attribution ? attribution.compiler_raw_sha256 : state.manifest.compiler_profile.raw_sha256,
       expected_exit: example.expected_exit, stdout_contains: example.stdout_contains, stderr_contains: example.stderr_contains,
       diagnostic: example.diagnostic,
     };
@@ -177,8 +201,8 @@ export function contextPack(task, state, language) {
 export function renderPack(pack) {
   const greek = pack.language === 'el';
   const labels = greek
-    ? { task: 'Εργασία', baseline: 'Αναθεώρηση αναφοράς', profile: 'Προφίλ μεταγλωττιστή', receipt: 'Ιστορικό τεκμήριο', steps: 'Βήματα', acceptance: 'Κριτήρια αποδοχής', pitfalls: 'Παγίδες', source: 'Πηγή', recorded: 'Καταγεγραμμένο', expected: 'Αναμενόμενο', delivery: 'Παράδοση' }
-    : { task: 'Task / tarefa', baseline: 'Source baseline', profile: 'Compiler profile', receipt: 'Historical receipt', steps: 'Steps / passos', acceptance: 'Acceptance / aceitacao', pitfalls: 'Pitfalls / armadilhas', source: 'Source', recorded: 'Recorded', expected: 'Expected', delivery: 'Delivery / entrega' };
+    ? { task: 'Εργασία', baseline: 'Αναθεώρηση αναφοράς', profile: 'Προφίλ μεταγλωττιστή', receipt: 'Ιστορικό τεκμήριο', steps: 'Βήματα', acceptance: 'Κριτήρια αποδοχής', pitfalls: 'Παγίδες', source: 'Πηγή', recorded: 'Καταγεγραμμένο', observation: 'Παρατήρηση', expected: 'Αναμενόμενο', delivery: 'Παράδοση' }
+    : { task: 'Task / tarefa', baseline: 'Source baseline', profile: 'Compiler profile', receipt: 'Historical receipt', steps: 'Steps / passos', acceptance: 'Acceptance / aceitacao', pitfalls: 'Pitfalls / armadilhas', source: 'Source', recorded: 'Recorded', observation: 'Observation / observacao', expected: 'Expected', delivery: 'Delivery / entrega' };
   const lines = [`# ${pack.title}`, '', pack.authority, '', pack.evidence_boundary, '', `${labels.task}: ${pack.intent}`, '',
     `${labels.baseline}: ${pack.source_revision}`, `${labels.profile}: ${JSON.stringify(pack.compiler_profile)}`, `${labels.receipt}: ${pack.receipt}`, '',
     `## ${labels.steps}`, ...pack.steps.map((step, index) => `${index + 1}. ${step}`), '',
@@ -187,8 +211,12 @@ export function renderPack(pack) {
   for (const example of pack.examples) {
     const delimiter = '`'.repeat(Math.max(3, ...(example.code.match(/`+/g) ?? []).map(run => run.length + 1)));
     const role = greek ? { reference: 'Αναφορά', 'positive-control': 'Θετικός έλεγχος', 'refusal-control-not-a-template': 'Αρνητικός έλεγχος — όχι πρότυπο' }[example.role] : example.role;
+    const profileDeviation = example.recorded_compiler_sha256 && example.recorded_compiler_sha256 !== pack.compiler_profile.raw_sha256
+      ? greek ? ' — διαφέρει από το προφίλ μεταγλωττιστή του μανιφέστου' : ' — differs from the manifest compiler profile / difere do perfil de compilador do manifesto'
+      : '';
     lines.push(`## ${role}: ${example.id}`, `${labels.source}: ${example.source}`, `SHA-256: ${example.source_sha256}`,
       `${labels.recorded}: ${example.recorded_state}; mode=${example.recorded_mode}; exit=${example.recorded_exit}`,
+      `${labels.observation}: ${example.recorded_observation}; compiler_sha256=${example.recorded_compiler_sha256}${profileDeviation}`,
       `${labels.expected}: ${JSON.stringify({ exit: example.expected_exit, stdout_contains: example.stdout_contains, stderr_contains: example.stderr_contains, diagnostic: example.diagnostic })}`,
       ...(example.role === 'refusal-control-not-a-template' ? [greek ? 'ΑΡΝΗΤΙΚΟΣ ΕΛΕΓΧΟΣ: σκόπιμη απόρριψη· ποτέ μην τον χρησιμοποιείτε ως λειτουργικό πρότυπο.' : 'NEGATIVE CONTROL: intentionally refused; never use as a working template. / CONTROLE NEGATIVO: recusa intencional; nao copiar como receita funcional.'] : []),
       `${delimiter}sio`, example.code.replace(/\n$/, ''), delimiter, '');
@@ -208,7 +236,7 @@ function selfTest() {
   const state = {
     catalog: { schema: 'sounio.llm-task-map.v1', source_revision: 'b'.repeat(40), tasks: [task] },
     manifest: { schema: 'sounio.llm-guide.examples.v1', source_revision: 'b'.repeat(40), compiler_profile: { raw_sha256: hash }, examples: [example, { ...example, id: 'control' }] },
-    receipt: { schema: 'sounio.llm-guide.example-results.v1', source_revision: 'b'.repeat(40), execution: { raw_compiler_sha256: hash }, cases: [observation, { ...observation, id: 'control' }] },
+    receipt: { schema: 'sounio.llm-guide.example-results.v1', source_revision: 'b'.repeat(40), execution: { job_id: '14651', raw_compiler_sha256: hash }, cases: [observation, { ...observation, id: 'control' }] },
     sources: new Map([[example.source, source]]),
   };
   let cases = 0;
@@ -270,6 +298,27 @@ function selfTest() {
   assert.ok(validateCatalog(unasserted.catalog, unasserted.manifest, unasserted.receipt).some(error => error.includes('not asserted'))); cases += 1;
   refusal.receipt.cases[1].actual_exit = 139;
   assert.ok(validateCatalog(refusal.catalog, refusal.manifest, refusal.receipt).some(error => error.includes('refusal state'))); cases += 1;
+  const attributed = structuredClone(state);
+  attributed.receipt.execution.post_hoc_observations = [{ id: 'local-posthoc-1', baseline_revision: 'b'.repeat(40), compiler_raw_sha256: 'e'.repeat(64), cases: ['control'] }];
+  attributed.receipt.cases[1].observation_id = 'local-posthoc-1';
+  assert.deepEqual(validateCatalog(attributed.catalog, attributed.manifest, attributed.receipt), []); cases += 1;
+  const attributedPack = contextPack(task, attributed, 'en');
+  assert.equal(attributedPack.examples[0].recorded_observation, 'slurm-job-14651');
+  assert.equal(attributedPack.examples[0].recorded_compiler_sha256, hash);
+  assert.equal(attributedPack.examples[1].recorded_observation, 'local-posthoc-1');
+  assert.equal(attributedPack.examples[1].recorded_compiler_sha256, 'e'.repeat(64));
+  assert.match(renderPack(attributedPack), /local-posthoc-1; compiler_sha256=e{64} — differs from the manifest compiler profile/);
+  assert.match(renderPack(attributedPack), /slurm-job-14651; compiler_sha256=a{64}\n/); cases += 1;
+  check('unknown observation attribution', value => value.receipt.cases[0].observation_id = 'ghost', 'unknown observation attribution');
+  check('post-hoc case without attribution', value => value.receipt.execution.post_hoc_observations = [{ id: 'x', baseline_revision: 'b'.repeat(40), compiler_raw_sha256: 'e'.repeat(64), cases: ['control'] }], 'post-hoc attribution mismatch');
+  check('post-hoc compiler identity required', value => { value.receipt.execution.post_hoc_observations = [{ id: 'x', baseline_revision: 'b'.repeat(40), compiler_raw_sha256: 'not-a-hash', cases: [] }]; }, 'invalid compiler identity');
+  check('post-hoc baseline must match receipt', value => { value.receipt.execution.post_hoc_observations = [{ id: 'x', baseline_revision: 'c'.repeat(40), compiler_raw_sha256: 'e'.repeat(64), cases: [] }]; }, 'baseline mismatch');
+  check('post-hoc unknown case rejected', value => { value.receipt.execution.post_hoc_observations = [{ id: 'x', baseline_revision: 'b'.repeat(40), compiler_raw_sha256: 'e'.repeat(64), cases: ['ghost'] }]; }, 'unknown case');
+  check('duplicate post-hoc observation rejected', value => { value.receipt.execution.post_hoc_observations = [{ id: 'x', baseline_revision: 'b'.repeat(40), compiler_raw_sha256: 'e'.repeat(64), cases: [] }, { id: 'x', baseline_revision: 'b'.repeat(40), compiler_raw_sha256: 'e'.repeat(64), cases: [] }]; }, 'duplicate post-hoc');
+  check('non-array post-hoc observations rejected', value => value.receipt.execution.post_hoc_observations = 'local-posthoc-1', 'invalid post-hoc observations');
+  const ghostAttribution = structuredClone(state);
+  ghostAttribution.receipt.cases[0].observation_id = 'ghost';
+  assert.throws(() => contextPack(task, ghostAttribution, 'en'), /Unknown observation attribution/); cases += 1;
   for (const language of languages) {
     const pack = contextPack(task, state, language);
     assert.equal(pack.examples[0].code, source);
