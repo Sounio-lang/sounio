@@ -2248,6 +2248,10 @@ pub struct IrFunction {
     // rest of its signature (return_struct_name says `-> f128`) — rather than
     // in a name-keyed side table, so two same-named fns or a table capacity
     // can never swap or drop the semantic ABI.
+    // Derived from source for hosted entry thunks only. Cached IR does not
+    // establish a C ABI and must not opt in to managed return conversion.
+    pub hosted_i32_params: i64,
+    pub hosted_box_word: bool,
     pub f128_param_mask: i64,
     // Wide-integer parameter ABI: 4 bits per declared param i (i < 15), the
     // limb count (2..15) of an iN/uN param wider than 64 bits, 0 for a word
@@ -6136,6 +6140,8 @@ pub fn ir_empty_function() -> IrFunction {
         sret_dest_reg: -1,
         bss_size: 0,
         first_param_is_ref: 0,
+        hosted_i32_params: 0,
+        hosted_box_word: false,
         f128_param_mask: 0,
         wide_param_limbs: 0,
         wide_return_bits: 0,
@@ -6460,7 +6466,20 @@ pub fn ir_bss_packed_header_needed(kind: i64, bss_size: i64) -> bool {
     (kind == 1 || kind == 17) && bss_size > 1
 }
 
+// Keep array identity even when the payload is exactly one word.
+pub let IR_HOSTED_WORD_ARRAY: i64 = 24
+// On hosted raw word index operations, field_idx identifies a global with a
+// header or carries the positive extent of a headerless fixed array field.
+pub let IR_HOSTED_GLOBAL_INDEX: i64 = -2
+pub var IR_HOSTED_WORD_STORAGE: bool = false
+pub var IR_HOSTED_BOX_COPY: bool = false
+
 pub fn ir_bss_packed_header_pad(kind: i64, bss_size: i64) -> i64 {
+    // Hosted word arrays live in relocatable .data. Reserve a real header
+    // so their bounds can be read without the standalone address window.
+    if IR_HOSTED_WORD_STORAGE && ((kind == 8 && bss_size > 8) || (kind == IR_HOSTED_WORD_ARRAY && bss_size > 0)) {
+        return IR_NATIVE_V2_OBJECT_HEADER_SIZE
+    }
     if ir_bss_packed_header_needed(kind, bss_size) { IR_NATIVE_V2_OBJECT_HEADER_SIZE } else { 0 }
 }
 

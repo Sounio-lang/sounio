@@ -636,6 +636,91 @@ fn items_eval_global_init_word(e: &Expr) -> (bool, i64) with Mut, Div {
             Some(operand) => {
                 let pair = items_eval_global_init_word(&(*operand))
                 if pair.0 {
+                    // An integer-to-f64 conversion changes the stored bits.
+                    // Defer ambiguous operands rather than reinterpret words.
+                    match (*e).cast_type {
+                        Some(target) => {
+                            let t = (*target).path.segments
+                            if t.head_len == 3 && t.head_buf[0] == 105 as i8 && t.head_buf[1] == 54 as i8 && t.head_buf[2] == 52 as i8 {
+                                if (*operand).kind == ExprKind::ExprFloatLit {
+                                    let value = (*operand).float_val
+                                    if value >= -9223372036854775808.0 && value < 9223372036854775808.0 { return (true, value as i64) }
+                                    return (false, 0)
+                                }
+                                // The inner cast stores f64 bits. Decode those bits
+                                // before the numeric f64-to-i64 conversion instead of
+                                // treating the IEEE word as an integer value.
+                                match (*operand).cast_type {
+                                    Some(inner_i64) => {
+                                        let src_i64 = (*inner_i64).path.segments
+                                        if (*operand).kind == ExprKind::ExprCast && src_i64.head_len == 3 && src_i64.head_buf[0] == 102 as i8 && src_i64.head_buf[1] == 54 as i8 && src_i64.head_buf[2] == 52 as i8 {
+                                            let value = bits_to_f64(pair.1)
+                                            if value >= -9223372036854775808.0 && value < 9223372036854775808.0 { return (true, value as i64) }
+                                            return (false, 0)
+                                        }
+                                    }
+                                    None => {}
+                                }
+                            }
+                            if t.head_len == 3 && t.head_buf[0] == 102 as i8 && t.head_buf[1] == 54 as i8 && t.head_buf[2] == 52 as i8 {
+                                if (*operand).kind == ExprKind::ExprFloatLit { return pair }
+                                if (*operand).kind == ExprKind::ExprUnary {
+                                    match (*operand).left {
+                                        Some(source) => {
+                                            if (*source).kind == ExprKind::ExprFloatLit && (*operand).un_op == UnaryOp::OpNeg { return pair }
+                                        }
+                                        None => {}
+                                    }
+                                }
+                                if (*operand).kind == ExprKind::ExprBinary &&
+                                   ((*operand).bin_op == BinaryOp::OpAdd || (*operand).bin_op == BinaryOp::OpSub ||
+                                    (*operand).bin_op == BinaryOp::OpMul || (*operand).bin_op == BinaryOp::OpDiv) {
+                                    match (*operand).left {
+                                        Some(lhs) => {
+                                            match (*operand).right {
+                                                Some(rhs) => {
+                                                    if (*lhs).kind == ExprKind::ExprFloatLit || (*rhs).kind == ExprKind::ExprFloatLit { return pair }
+                                                }
+                                                None => {}
+                                            }
+                                        }
+                                        None => {}
+                                    }
+                                }
+                                if (*operand).kind == ExprKind::ExprIntLit { return (true, f64_to_bits(pair.1 as f64)) }
+                                match (*operand).cast_type {
+                                    Some(inner) => {
+                                        let src = (*inner).path.segments
+                                        if (*operand).kind == ExprKind::ExprCast && src.head_len == 3 && src.head_buf[0] == 102 as i8 && src.head_buf[1] == 54 as i8 && src.head_buf[2] == 52 as i8 {
+                                            return pair
+                                        }
+                                        if (*operand).kind == ExprKind::ExprCast && src.head_len == 3 && src.head_buf[0] == 105 as i8 && src.head_buf[1] == 54 as i8 && src.head_buf[2] == 52 as i8 {
+                                            // Only known integer words can be converted numerically.
+                                            match (*operand).left {
+                                                Some(source) => {
+                                                    if (*source).kind == ExprKind::ExprIntLit || (*source).kind == ExprKind::ExprFloatLit {
+                                                        return (true, f64_to_bits(pair.1 as f64))
+                                                    }
+                                                    if (*source).kind == ExprKind::ExprBinary {
+                                                        let op = (*source).bin_op
+                                                        if op == BinaryOp::OpEq || op == BinaryOp::OpNe || op == BinaryOp::OpLt ||
+                                                            op == BinaryOp::OpLe || op == BinaryOp::OpGt || op == BinaryOp::OpGe {
+                                                            return (true, f64_to_bits(pair.1 as f64))
+                                                        }
+                                                    }
+                                                }
+                                                None => {}
+                                            }
+                                            return (false, 0)
+                                        }
+                                    }
+                                    None => {}
+                                }
+                                return (false, 0)
+                            }
+                        }
+                        None => {}
+                    }
                     return (true, pair.1)
                 }
             }
@@ -938,6 +1023,12 @@ fn items_eval_global_init_word(e: &Expr) -> (bool, i64) with Mut, Div {
                         if (*lhs).kind == ExprKind::ExprFloatLit && (*rhs).kind == ExprKind::ExprFloatLit {
                             let a = (*lhs).float_val
                             let b = (*rhs).float_val
+                            if (*e).bin_op == BinaryOp::OpEq { return (true, if a == b { 1 } else { 0 }) }
+                            if (*e).bin_op == BinaryOp::OpNe { return (true, if a != b { 1 } else { 0 }) }
+                            if (*e).bin_op == BinaryOp::OpLt { return (true, if a < b { 1 } else { 0 }) }
+                            if (*e).bin_op == BinaryOp::OpLe { return (true, if a <= b { 1 } else { 0 }) }
+                            if (*e).bin_op == BinaryOp::OpGt { return (true, if a > b { 1 } else { 0 }) }
+                            if (*e).bin_op == BinaryOp::OpGe { return (true, if a >= b { 1 } else { 0 }) }
                             if (*e).bin_op == BinaryOp::OpAdd {
                                 return (true, f64_to_bits(a + b))
                             }

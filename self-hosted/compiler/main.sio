@@ -2305,19 +2305,27 @@ fn run_native_compile_mode(args: ArgList, flag_index: i64) with IO, Mut, Panic, 
     panic("native-compile failed")
 }
 
-fn compiler_hosted_a64(args: ArgList) -> bool with IO, Mut, Panic, Div, Alloc {
+fn compiler_hosted_target(args: ArgList, shared: bool) -> i64 with IO, Mut, Panic, Div, Alloc {
     let requested = compiler_mode_option_string(args, "-t", "--target", "native")
     let target = native_resolve_target(requested, "auto", !str_eq(requested, "native"))
+    if target.fallback_reason != "invalid_target" && target.os_id == OS_MACOS() && target.arch_id == ARCH_AARCH64() {
+        if shared { panic("use --emit-obj and link with clang -dynamiclib on macOS") }
+        return 2
+    }
     if target.fallback_reason == "invalid_target" || target.os_id != OS_LINUX() ||
        (target.arch_id != ARCH_X86_64() && target.arch_id != ARCH_AARCH64()) {
         panic("hosted ELF requires a Linux x86-64 or AArch64 target")
     }
-    target.arch_id == ARCH_AARCH64()
+    if target.arch_id == ARCH_AARCH64() { return 1 }
+    0
 }
 
 fn run_emit_obj_mode(args: ArgList, flag_index: i64) with IO, Mut, Panic, Div, Alloc {
     let source_path = compiler_mode_source_arg(args, flag_index, "--emit-obj")
     let output_path = compiler_mode_output_path(args, "output.o")
+    let hosted_target = compiler_hosted_target(args, false)
+    IR_HOSTED_WORD_STORAGE = true
+    IR_HOSTED_BOX_COPY = hosted_target == 0 && compiler_mode_has_flag(args, "--copy-box-i64")
     let ir_result = load_multimodule_ir(source_path)
     if !ir_result.ok {
         panic("emit-obj: frontend failed")
@@ -2328,8 +2336,8 @@ fn run_emit_obj_mode(args: ArgList, flag_index: i64) with IO, Mut, Panic, Div, A
         panic("hosted initializer unavailable")
     }
     var obj = elf_binary_new()
-    if compiler_hosted_a64(args) {
-        obj = compile_a64_hosted(&(*ir_result.module), false)
+    if hosted_target != 0 {
+        obj = compile_a64_hosted(&(*ir_result.module), false, hosted_target == 2)
     } else {
         obj = compile_to_obj(&(*ir_result.module))
     }
@@ -2348,6 +2356,9 @@ fn run_emit_obj_mode(args: ArgList, flag_index: i64) with IO, Mut, Panic, Div, A
 fn run_emit_so_mode(args: ArgList, flag_index: i64) with IO, Mut, Panic, Div, Alloc {
     let source_path = compiler_mode_source_arg(args, flag_index, "--emit-so")
     let output_path = compiler_mode_output_path(args, "output.so")
+    let hosted_target = compiler_hosted_target(args, true)
+    IR_HOSTED_WORD_STORAGE = true
+    IR_HOSTED_BOX_COPY = hosted_target == 0 && compiler_mode_has_flag(args, "--copy-box-i64")
     let ir_result = load_multimodule_ir(source_path)
     if !ir_result.ok { panic("emit-so: frontend failed") }
     // Hosted clients may call exports without ever entering Sounio main.
@@ -2356,8 +2367,8 @@ fn run_emit_so_mode(args: ArgList, flag_index: i64) with IO, Mut, Panic, Div, Al
         panic("hosted initializer unavailable")
     }
     var so = elf_binary_new()
-    if compiler_hosted_a64(args) {
-        so = compile_a64_hosted(&(*ir_result.module), true)
+    if hosted_target != 0 {
+        so = compile_a64_hosted(&(*ir_result.module), true, false)
     } else {
         so = compile_to_shared(&(*ir_result.module))
     }

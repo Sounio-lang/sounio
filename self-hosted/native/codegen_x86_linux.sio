@@ -41,7 +41,7 @@ use ir::opt_strategy::{ir_opt_apply_strategy}
 // with the 18 native:: module imports already present here (~2000+ symbols).
 use io::trace::{io_trace_append_byte, io_trace_append_string, io_trace_append_json_string, io_trace_bool_string, io_trace_i64_string, io_write_bytes_to_file}
 use io::env::{read_env}
-use ir::ir::{ir_arena_arg_at, ir_arena_load, ir_arena_name, ir_arena_report_violation, ir_arena_store, ir_binop, ir_call, ir_float_bits_capacity, ir_float_bits_get, ir_fn_get, ir_function_name_at, ir_instr_new, ir_intern_name, ir_load_imm, ir_name_at, ir_name_from_bytes, ir_reg_list_single, ir_region_slot_r, ir_region_slot_w, ir_return, IR_A_OP, IR_A_DST, IR_A_SRC1, IR_A_SRC2, IR_A_IMM_I64, IR_A_IMM_F64, IR_A_LABEL_ID, IR_A_FN_ID, IR_A_FIELD_IDX, IR_A_IMM_FLAGS, IR_A_BIN_OP, IR_A_UN_OP, IR_A_NAME_ID, IR_A_NAME_LEN, IR_A_ARG_COUNT, IR_A_ARG_BASE, IR_ARG_POOL, IR_FLOAT_BITS_TRUSTED}
+use ir::ir::{ir_region_len, ir_arena_arg_at, ir_arena_load, ir_arena_name, ir_arena_report_violation, ir_arena_store, ir_binop, ir_call, ir_float_bits_capacity, ir_float_bits_get, ir_fn_get, ir_function_name_at, ir_instr_new, ir_intern_name, ir_load_imm, ir_name_at, ir_name_from_bytes, ir_reg_list_single, ir_region_slot_r, ir_region_slot_w, ir_return, IR_A_OP, IR_A_DST, IR_A_SRC1, IR_A_SRC2, IR_A_IMM_I64, IR_A_IMM_F64, IR_A_LABEL_ID, IR_A_FN_ID, IR_A_FIELD_IDX, IR_A_IMM_FLAGS, IR_A_BIN_OP, IR_A_UN_OP, IR_A_NAME_ID, IR_A_NAME_LEN, IR_A_ARG_COUNT, IR_A_ARG_BASE, IR_ARG_POOL, IR_FLOAT_BITS_TRUSTED}
 use native::lower_ir::{emit_evex_pd_rr_full}
 use parser::ast::{empty_name, make_name, name_eq, name_eq_lit}
 use gpu::gpu_launch_plan::{gpu_launch_role_extent, gpu_launch_role_scalar_f64, gpu_launch_role_slice_in, gpu_launch_role_slice_out, gpu_launch_table_eligible_count, gpu_launch_lookup_eligible_row, gpu_launch_row_param_count, gpu_launch_row_param_role, gpu_launch_row_extent_idx, gpu_launch_row_name_len, gpu_launch_row_name_byte, gpu_launch_row_ptx_len, gpu_launch_row_ptx_byte}
@@ -3461,6 +3461,12 @@ fn nc_emit_cmp_rbx_rax(nc: &! NativeCompiler) with Mut, Panic, Div {
     nc_emit_byte(nc, 0x48)
     nc_emit_byte(nc, 0x39)
     nc_emit_byte(nc, 0xc3)
+}
+
+fn nc_emit_cmp_rax_imm32(nc: &! NativeCompiler, imm: i64) with Mut, Panic, Div {
+    nc_emit_byte(nc, 0x48)
+    nc_emit_byte(nc, 0x3d)
+    nc_emit_u32_le(nc, imm & 0xFFFFFFFF)
 }
 
 fn nc_emit_setl_al(nc: &! NativeCompiler) with Mut, Panic, Div {
@@ -16770,11 +16776,25 @@ pub fn native_v2_core_emit_param_array_store_into(nc: &! NativeCompiler, base_re
     nc_emit_tagged_array_store_rdx_rbx_into(nc, src)
 }
 
+// RDX points to the payload for direct globals and the header for refs.
+// Compare unsigned so a negative index traps too. Keep both address registers.
+fn hosted_word_bounds(nc: &! NativeCompiler, payload: bool) with Mut, Panic, Div {
+    if !(*nc).hosted_output { return }
+    var disp = native_v2_object_header_field_flags()
+    if payload { disp = disp - native_v2_object_header_size() }
+    nc_emit_mov_reg_reg(nc, 0, 2)
+    nc_emit_load_rax_mem_rax_disp32(nc, disp)
+    nc_emit_cmp_rbx_rax(nc)
+    nc_emit_byte(nc, 0x72); nc_emit_byte(nc, 2) // jb past ud2
+    nc_emit_byte(nc, 0x0f); nc_emit_byte(nc, 0x0b)
+}
+
 pub fn native_v2_core_emit_raw_array_load_into(nc: &! NativeCompiler, dst: i64, base_reg: i64, idx_reg: i64) with Mut, Panic, Div {
     nc_core_load_temp_to_rax(nc, base_reg)
     nc_emit_mov_reg_reg(nc, 2, 0)
     nc_core_load_temp_to_rax(nc, idx_reg)
     nc_emit_mov_reg_reg(nc, 3, 0)
+    hosted_word_bounds(nc, true)
     nc_emit_load_rax_mem_rdx_rbx8(nc)
     nc_core_store_rax_to_temp(nc, dst)
 }
@@ -16784,6 +16804,7 @@ pub fn native_v2_core_emit_raw_array_store_into(nc: &! NativeCompiler, base_reg:
     nc_emit_mov_reg_reg(nc, 2, 0)
     nc_core_load_temp_to_rax(nc, idx_reg)
     nc_emit_mov_reg_reg(nc, 3, 0)
+    hosted_word_bounds(nc, true)
     nc_core_load_temp_to_rax(nc, src)
     nc_emit_store_rax_mem_rdx_rbx8(nc)
 }
@@ -16851,20 +16872,18 @@ fn native_v2_ref_array_resolve_base_rax_into(nc: &! NativeCompiler, base_ref: i6
     nc_patch_u32_le(nc, not_handle_jnz + 2, not_handle - (not_handle_jnz + 6))
     nc_emit_mov_rax_imm(nc, BSS_BASE_LINUX)
     nc_emit_cmp_rbx_rax(nc)
-    nc_emit_setae_al(nc)                                     // V >= BSS_BASE ?
+    nc_emit_setae_al(nc)
     nc_emit_movzx_rax_al(nc)
     nc_emit_test_rax_rax(nc)
     let below_bss_jz = (*nc).code.len
-    nc_emit_jz_rel32(nc)                                     // V < BSS_BASE -> deref
+    nc_emit_jz_rel32(nc)
     nc_emit_mov_rax_imm(nc, native_v2_ref_array_bss_window_end())
     nc_emit_cmp_rbx_rax(nc)
-    nc_emit_setae_al(nc)                                     // V >= window end ?
+    nc_emit_setae_al(nc)
     nc_emit_movzx_rax_al(nc)
     nc_emit_test_rax_rax(nc)
     let above_bss_jnz = (*nc).code.len
-    nc_emit_jnz_rel32(nc)                                    // V >= window end -> deref
-    // raw BSS aggregate (implicit borrow of a global array): the data has no
-    // object header, so base = V - header makes the +header step land on V.
+    nc_emit_jnz_rel32(nc)
     nc_emit_mov_rax_rbx(nc)
     nc_emit_sub_rax_imm8(nc, native_v2_object_header_size())
     let done_jmp2 = (*nc).code.len
@@ -16960,6 +16979,7 @@ pub fn native_v2_core_emit_ref_array_load_into(nc: &! NativeCompiler, dst: i64, 
     nc_emit_mov_reg_reg(nc, 2, 0)
     nc_core_load_temp_to_rax(nc, idx_reg)
     nc_emit_mov_reg_reg(nc, 3, 0)
+    hosted_word_bounds(nc, false)
     nc_emit_tagged_array_load_rdx_rbx_into(nc)
     nc_core_store_rax_to_temp(nc, dst)
 }
@@ -16971,6 +16991,7 @@ pub fn native_v2_core_emit_ref_array_store_into(nc: &! NativeCompiler, base_ref:
     nc_emit_mov_reg_reg(nc, 2, 0)
     nc_core_load_temp_to_rax(nc, idx_reg)
     nc_emit_mov_reg_reg(nc, 3, 0)
+    hosted_word_bounds(nc, false)
     nc_emit_tagged_array_store_rdx_rbx_into(nc, src)
 }
 
@@ -23282,6 +23303,14 @@ fn a64_preview_compile_ir_function(c: A64PreviewCompiler, func: IrFunction, fn_i
                     return (out, "aarch64_float_binop_pending:" + a64_preview_binop_name(instr.bin_op))
                 }
             } else {
+                // The freestanding path has checked integer lowering; hosted
+                // exports still need an explicit zero-divisor trap because
+                // their ABI does not carry the panic runtime.
+                if !checked_arith && (instr.bin_op == BinaryOp::OpDiv || instr.bin_op == BinaryOp::OpUDiv ||
+                    instr.bin_op == BinaryOp::OpRem || instr.bin_op == BinaryOp::OpURem) {
+                    out.code = a64_emit_cbnz(out.code, A64_X10, 8)
+                    out.code = a64_emit_brk(out.code, 1)
+                }
                 var handled_checked = false
                 if checked_arith {
                     let cres = a64_preview_emit_checked_int_binop(out, instr)
@@ -23290,11 +23319,13 @@ fn a64_preview_compile_ir_function(c: A64PreviewCompiler, func: IrFunction, fn_i
                     handled_checked = cres.handled
                 }
                 if !handled_checked {
-                if instr.bin_op == BinaryOp::OpAdd || instr.bin_op == BinaryOp::OpUAdd || instr.bin_op == BinaryOp::OpAddI32 {
+                    if !checked_arith && (instr.bin_op == BinaryOp::OpAddI32 || instr.bin_op == BinaryOp::OpSubI32 || instr.bin_op == BinaryOp::OpMulI32) {
+                        out.code = hosted_checked_i32(out.code, instr.bin_op)
+                    } else if instr.bin_op == BinaryOp::OpAdd || instr.bin_op == BinaryOp::OpUAdd || instr.bin_op == BinaryOp::OpAddI32 {
                     out.code = a64_emit_add(out.code, A64_X9, A64_X9, A64_X10)
-                } else if instr.bin_op == BinaryOp::OpSub || instr.bin_op == BinaryOp::OpUSub || instr.bin_op == BinaryOp::OpSubI32 {
+                } else if instr.bin_op == BinaryOp::OpSub || instr.bin_op == BinaryOp::OpUSub {
                     out.code = a64_emit_sub(out.code, A64_X9, A64_X9, A64_X10)
-                } else if instr.bin_op == BinaryOp::OpMul || instr.bin_op == BinaryOp::OpUMul || instr.bin_op == BinaryOp::OpMulI32 {
+                } else if instr.bin_op == BinaryOp::OpMul || instr.bin_op == BinaryOp::OpUMul {
                     out.code = a64_emit_mul(out.code, A64_X9, A64_X9, A64_X10)
                 } else if instr.bin_op == BinaryOp::OpDiv {
                     out.code = a64_emit_sdiv(out.code, A64_X9, A64_X9, A64_X10)
@@ -27727,6 +27758,14 @@ fn hosted_arg_reg(i: i64) -> i64 {
 // Each invocation owns a separate anonymous mapping, including reentrant
 // callbacks. The mapping holds the context, handle table and 64 MiB of data.
 // Never expose a managed result to the caller after releasing that mapping.
+fn hosted_store_word(c: &! NativeCompiler, at: i64, word: i64) with Mut, Panic, Div {
+    var k: i64 = 0
+    while k < 8 {
+        (*c).data.bytes[(at + k) as usize] = ((word >> (8 * k)) & 255) as i8
+        k = k + 1
+    }
+}
+
 fn hosted_map_size() -> i64 with Mut, Panic, Div {
     runtime_context_size() + nc_handle_table_bytes() + 67108864
 }
@@ -27764,10 +27803,12 @@ fn hosted_unmap(c: &! NativeCompiler) with Mut, Panic, Div {
 
 fn hosted_scalar_signature(f: &IrFunction) -> bool with Mut, Panic, Div {
     if (*f).param_count < 0 || (*f).param_count > 64 || (*f).is_sret != 0 ||
+       (*f).hosted_i32_params < 0 ||
        (*f).wide_param_limbs != 0 || (*f).wide_return_bits != 0 || (*f).f128_param_mask != 0 ||
        (*f).return_fixed_array_len > 0 || (*f).returns_float > 1 || (*f).returns_float < 0 ||
        (*f).ffi_binding > 0 || (*f).compile_strategy == IR_STRATEGY_EXTERN { return false }
     let result = (*f).return_struct_name
+    if (*f).hosted_box_word && ir_name_eq_lit(result, "Box") { return true }
     if result.len > 0 && !ir_name_eq_lit(result, "i64") && !ir_name_eq_lit(result, "u64") &&
        !ir_name_eq_lit(result, "i32") && !ir_name_eq_lit(result, "u32") &&
        !ir_name_eq_lit(result, "bool") && !ir_name_eq_lit(result, "f64") { return false }
@@ -27835,8 +27876,12 @@ fn hosted_entry(c: &! NativeCompiler, f: &IrFunction, fi: i64) -> bool with Mut,
             nc_emit_byte(c, 0x84); nc_emit_byte(c, 0x24)
             nc_emit_u32_le(c, 48 + stack * 8)
         }
+        if (((*f).hosted_i32_params >> i) & 1) != 0 {
+            nc_emit_byte(c, 0x48); nc_emit_byte(c, 0x63); nc_emit_byte(c, 0xc0) // movsxd rax,eax
+        }
         nc_emit_push_rax(c)
     }
+    if (*f).hosted_box_word && !(*c).hosted_context { return false }
     if (*c).hosted_context { hosted_map(c) }
     while i < n && i < 6 {
         let reg = hosted_arg_reg(i)
@@ -27847,6 +27892,11 @@ fn hosted_entry(c: &! NativeCompiler, f: &IrFunction, fi: i64) -> bool with Mut,
     nc_emit_byte(c, 0xe8)
     let disp = target - (*c).code.len - 4
     nc_emit_u32_le(c, disp)
+    // A handle belongs to this call. Copy the scalar while its arena is live.
+    if (*f).hosted_box_word {
+        native_v2_resolve_handle_to_object_base_rax_into(c)
+        nc_emit_load_rax_mem_rax_disp32(c, native_v2_object_header_size())
+    }
     if (*c).hosted_context { hosted_unmap(c) }
     if spills > 0 { nc_emit_add_rsp_imm32(c, (spills + spills % 2) * 8) }
     if (*f).returns_float == 1 { nc_emit_movq_xmm0_rax(c) }
@@ -27880,18 +27930,31 @@ fn compile_module_for_obj(nc: NativeCompiler, module: &IrModule, include_main: b
         if f.compile_strategy == IR_STRATEGY_BSS_GLOBAL {
             // Scalar globals live in the writable segment of this ELF.
             let off = f.param_count
-            if f.bss_size != 8 || off < 0 || off > c.bss_total_size - 8 ||
-               f.instr_count != 0 || f.return_struct_name.len != 0 {
+            let words = f.bss_size / 8
+            let array = f.hyper_algebra_kind == IR_HOSTED_WORD_ARRAY
+            if words < 1 || (!array && (words != 1 || f.hyper_algebra_kind != 8)) || f.bss_size % 8 != 0 || off < 0 || off > c.bss_total_size - f.bss_size ||
+               f.return_struct_name.len != 0 || f.instr_count < 0 ||
+               (f.instr_count != 0 && (f.instr_count != words || ir_region_len(&f.region) < words)) ||
+               (array && (!IR_HOSTED_WORD_STORAGE || off < native_v2_object_header_size())) {
                 println("error: hosted ELF cannot represent this global layout")
                 c.ir_validation_failed = true
                 return c
             }
-            if f.returns_float == 1 {
-                var k: i64 = 0
-                while k < 8 {
-                    c.data.bytes[(c.hosted_global_base + off + k) as usize] = ((f.prof_counter_id >> (8 * k)) & 255) as i8
-                    k = k + 1
-                }
+            let base = c.hosted_global_base + off
+            if array {
+                let header = base - native_v2_object_header_size()
+                hosted_store_word(&! c, header + native_v2_object_header_field_payload_size(), f.bss_size)
+                hosted_store_word(&! c, header + native_v2_object_header_field_flags(), words)
+            }
+            var j: i64 = 0
+            while j < words {
+                var word: i64 = 0
+                if f.instr_count > 0 {
+                    let item = ir_arena_load(ir_region_slot_r(f.region, j))
+                    word = item.imm_i64
+                } else if f.returns_float == 1 { word = f.prof_counter_id }
+                hosted_store_word(&! c, base + j * 8, word)
+                j = j + 1
             }
         }
         if include_main && name_is_main(f.name) { main_idx = fi }
@@ -28250,7 +28313,7 @@ pub(crate) fn compile_to_shared(module: &IrModule) -> Elf64Binary with IO, Mut, 
 
 // Linux AAPCS64 leaf and local-call libraries. No startup trampoline, fixed
 // image addresses, imports or implicit allocation registers in this profile.
-pub(crate) fn compile_a64_hosted(module: &IrModule, shared: bool) -> Elf64Binary with IO, Mut, Panic, Div, Alloc {
+pub(crate) fn compile_a64_hosted(module: &IrModule, shared: bool, darwin: bool) -> Elf64Binary with IO, Mut, Panic, Div, Alloc {
     if (*module).bss_total_size != 0 || (*module).export_count > 64 ||
        (*module).fn_count <= 0 || (*module).fn_count > IR_MAX_FUNCS { println("error: hosted AArch64 cannot represent module layout"); return elf_binary_new() }
     ELF_STRTAB_OVERFLOW = 0
@@ -28265,16 +28328,21 @@ pub(crate) fn compile_a64_hosted(module: &IrModule, shared: bool) -> Elf64Binary
     var i: i64 = 0
     while i < c.fn_count {
         let f = ir_fn_get(module, i)
-        if !hosted_scalar_signature(&f) || f.instr_count <= 0 || f.param_count > 8 { println("error: hosted AArch64 cannot represent function signature"); return elf_binary_new() }
+        // Checked integer lowering registers this private panic target even
+        // when the fused operation already traps in line.
+        if f.instr_count == 0 && ir_name_eq_lit(f.name, "__int_overflow") && f.ffi_binding <= 0 {
+            symbols = symbol_data_add_name(symbols, i, f.name.buf, f.name.len)
+            A64L_FN_OFFSETS[i as usize] = c.code.len
+            NC_FN_OFFSETS[i as usize] = c.code.len
+            c.code = a64_emit_brk(c.code, 1)
+            i = i + 1
+            continue
+        }
+        if !hosted_scalar_signature(&f) || f.instr_count <= 0 || f.hosted_box_word || (darwin && f.param_count > 8) { println("error: hosted AArch64 cannot represent function signature"); return elf_binary_new() }
         var j: i64 = 0
         while j < f.instr_count {
             let ins = ir_arena_load(ir_region_slot_r(f.region, j))
             let op = ins.op
-            if op == IrOpcode::IrBinOp && (ins.bin_op == BinaryOp::OpAddI32 ||
-                ins.bin_op == BinaryOp::OpSubI32 || ins.bin_op == BinaryOp::OpMulI32) {
-                println("error: hosted AArch64 cannot represent checked i32 arithmetic")
-                return elf_binary_new()
-            }
             if !(op == IrOpcode::IrNop || op == IrOpcode::IrLoadImm || op == IrOpcode::IrLoadBool ||
                 op == IrOpcode::IrLoadFloat || op == IrOpcode::IrIntToFloat || op == IrOpcode::IrFloatToInt ||
                 op == IrOpcode::IrCopy || op == IrOpcode::IrBinOp || op == IrOpcode::IrUnaryOp ||
@@ -28315,29 +28383,48 @@ pub(crate) fn compile_a64_hosted(module: &IrModule, shared: bool) -> Elf64Binary
             e = e + 1
         }
         if visible {
-            if NC_HOST_COUNT >= 65 { println("error: hosted AArch64 cannot represent export count"); return elf_binary_new() }
+            if f.instr_count == 0 || NC_HOST_COUNT >= 65 { println("error: hosted AArch64 cannot represent export count"); return elf_binary_new() }
             NC_HOST_INDEX[NC_HOST_COUNT as usize] = i
             NC_HOST_ENTRY[NC_HOST_COUNT as usize] = c.code.len
             NC_HOST_COUNT = NC_HOST_COUNT + 1
             c.code = a64_emit_stp_pre(c.code, A64_FP, A64_LR, A64_SP, -16)
+            // Stage in reverse order so integer and FP banks can be interleaved.
+            // The internal convention uses X0..X7 then consecutive stack words.
             var floats: i64 = 0
             var k: i64 = 0
             while k < f.param_count {
                 if ir_float_bits_get(&f, f.param_regs[k as usize]) { floats = floats + 1 }
                 k = k + 1
             }
+            var ints = k - floats
+            var incoming: i64 = 0
+            if ints > 8 { incoming = ints - 8 }
+            if floats > 8 { incoming = incoming + floats - 8 }
+            var space: i64 = 0
+            if k > 8 {
+                space = ((k - 8 + 1) / 2) * 16
+                c.code = a64_emit_sub_imm(c.code, A64_SP, A64_SP, space)
+            }
             while k > 0 {
                 k = k - 1
-                if ir_float_bits_get(&f, f.param_regs[k as usize]) {
-                    floats = floats - 1
-                    c.code = a64_emit_fmov_d_to_x(c.code, k, floats)
-                } else if floats > 0 {
-                    c.code = a64_emit_mov(c.code, k, k - floats)
+                let dst = if k < 8 { k } else { 9 }
+                let fp = ir_float_bits_get(&f, f.param_regs[k as usize])
+                if fp { floats = floats - 1 } else { ints = ints - 1 }
+                let src = if fp { floats } else { ints }
+                if src >= 8 {
+                    incoming = incoming - 1
+                    c.code = a64_emit_ldr(c.code, dst, A64_SP, space + 16 + incoming * 8)
+                } else if fp { c.code = a64_emit_fmov_d_to_x(c.code, dst, src) }
+                else if dst != src { c.code = a64_emit_mov(c.code, dst, src) }
+                if ((f.hosted_i32_params >> k) & 1) != 0 {
+                    c.code = a64_emit_instr(c.code, 0x93407c00 + dst * 33) // sxtw xd, wd
                 }
+                if k >= 8 { c.code = a64_emit_str(c.code, dst, A64_SP, (k - 8) * 8) }
             }
             let disp = A64L_FN_OFFSETS[i as usize] - c.code.len
             if disp < -134217728 || disp >= 134217728 { println("error: hosted AArch64 cannot represent branch displacement"); return elf_binary_new() }
             c.code = a64_emit_bl(c.code, disp)
+            if space > 0 { c.code = a64_emit_add_imm(c.code, A64_SP, A64_SP, space) }
             if f.returns_float == 1 { c.code = a64_emit_fmov_x_to_d(c.code, 0, 0) }
             c.code = a64_emit_ldp_post(c.code, A64_FP, A64_LR, A64_SP, 16)
             c.code = a64_emit_ret(c.code)
@@ -28345,6 +28432,7 @@ pub(crate) fn compile_a64_hosted(module: &IrModule, shared: bool) -> Elf64Binary
         i = i + 1
     }
     if NC_HOST_COUNT == 0 || c.code.len >= nc_code_capacity_bytes() { println("error: hosted AArch64 cannot represent text or export table"); return elf_binary_new() }
+    if darwin { return hosted_darwin_object(module, c.code.len) }
     // All branch displacements are local. Reuse only the ELF layout and
     // symbol writers, with empty relocation tables and the AArch64 machine ID.
     nc.fn_count = c.fn_count
@@ -28357,4 +28445,132 @@ pub(crate) fn compile_a64_hosted(module: &IrModule, shared: bool) -> Elf64Binary
     }
     if image.len > 0 { elf_patch_u16_ref(&! image, 18, elf_machine_aarch64()) }
     image
+}
+
+// Check both full-width overflow and the final signed 32-bit range. A
+// freestanding hosted function cannot assume a Linux panic runtime.
+fn hosted_checked_i32(buf: CodeBuffer, op: BinaryOp) -> CodeBuffer with Mut, Panic, Div {
+    var out = buf
+    if op == BinaryOp::OpMulI32 {
+        out = a64_emit_instr(out, 0x9b4a7d2b) // smulh x11,x9,x10
+        out = a64_emit_mul(out, 9, 9, 10)
+        out = a64_emit_instr(out, 0xeb89fd7f) // cmp x11,x9,asr #63
+        out = a64_emit_b_cond(out, 0, 8) // eq
+    } else {
+        if op == BinaryOp::OpAddI32 { out = a64_emit_instr(out, 0xab0a0129) }
+        else { out = a64_emit_instr(out, 0xeb0a0129) }
+        out = a64_emit_b_cond(out, 7, 8) // vc
+    }
+    out = a64_emit_brk(out, 1)
+    out = a64_emit_instr(out, 0xeb29c13f) // cmp x9,w9,sxtw
+    out = a64_emit_b_cond(out, 0, 8)
+    a64_emit_brk(out, 1)
+}
+
+fn hosted_macho_name(out: &! Elf64Binary, name: string) with Mut, Panic, Div {
+    var i: i64 = 0
+    while i < 16 {
+        if i < str_len(name) { elf_emit_byte_ref(out, str_char_at(name, i) as i64) }
+        else { elf_emit_byte_ref(out, 0) }
+        i = i + 1
+    }
+}
+
+// MH_OBJECT with a single __TEXT,__text section. Only local BL fixups
+// reach this writer. Darwin's system linker provides the final image.
+fn hosted_darwin_object(module: &IrModule, size: i64) -> Elf64Binary with Mut, Panic, Div, Alloc {
+    var out = elf_binary_new()
+    let text = 312 // mach_header_64 + segment/section + build + symtab + dysymtab
+    let sym = ((text + size + 7) / 8) * 8
+    let strings = sym + NC_HOST_COUNT * 16
+    var bytes: i64 = 1
+    var i: i64 = 0
+    while i < NC_HOST_COUNT {
+        let f = ir_fn_get(module, NC_HOST_INDEX[i as usize])
+        if f.name.len <= 0 || f.name.len > 128 { return elf_binary_new() }
+        bytes = bytes + f.name.len + 2
+        i = i + 1
+    }
+    let padded = ((bytes + 7) / 8) * 8
+    elf_emit_u32_ref(&! out, 0xfeedfacf)
+    elf_emit_u32_ref(&! out, 0x0100000c)
+    elf_emit_u32_ref(&! out, 0)
+    elf_emit_u32_ref(&! out, 1)
+    elf_emit_u32_ref(&! out, 4)
+    elf_emit_u32_ref(&! out, text - 32)
+    elf_emit_u64_ref(&! out, 0)
+    // LC_SEGMENT_64 and section_64
+    elf_emit_u32_ref(&! out, 0x19)
+    elf_emit_u32_ref(&! out, 152)
+    hosted_macho_name(&! out, "")
+    elf_emit_u64_ref(&! out, 0)
+    elf_emit_u64_ref(&! out, size)
+    elf_emit_u64_ref(&! out, text)
+    elf_emit_u64_ref(&! out, size)
+    elf_emit_u32_ref(&! out, 7)
+    elf_emit_u32_ref(&! out, 5)
+    elf_emit_u32_ref(&! out, 1)
+    elf_emit_u32_ref(&! out, 0)
+    hosted_macho_name(&! out, "__text")
+    hosted_macho_name(&! out, "__TEXT")
+    elf_emit_u64_ref(&! out, 0)
+    elf_emit_u64_ref(&! out, size)
+    elf_emit_u32_ref(&! out, text)
+    elf_emit_u32_ref(&! out, 2)
+    elf_emit_u64_ref(&! out, 0)
+    elf_emit_u32_ref(&! out, 0x80000400)
+    elf_emit_u64_ref(&! out, 0)
+    elf_emit_u32_ref(&! out, 0)
+    // LC_BUILD_VERSION, macOS 11
+    elf_emit_u32_ref(&! out, 0x32)
+    elf_emit_u32_ref(&! out, 24)
+    elf_emit_u32_ref(&! out, 1)
+    elf_emit_u32_ref(&! out, 0x000b0000)
+    elf_emit_u64_ref(&! out, 0)
+    elf_emit_u32_ref(&! out, 2)
+    elf_emit_u32_ref(&! out, 24)
+    elf_emit_u32_ref(&! out, sym)
+    elf_emit_u32_ref(&! out, NC_HOST_COUNT)
+    elf_emit_u32_ref(&! out, strings)
+    elf_emit_u32_ref(&! out, padded)
+    elf_emit_u32_ref(&! out, 11)
+    elf_emit_u32_ref(&! out, 80)
+    elf_emit_u64_ref(&! out, 0)
+    elf_emit_u32_ref(&! out, 0)
+    elf_emit_u32_ref(&! out, NC_HOST_COUNT)
+    elf_emit_u32_ref(&! out, NC_HOST_COUNT)
+    elf_emit_u32_ref(&! out, 0)
+    i = 0
+    while i < 6 { elf_emit_u64_ref(&! out, 0); i = i + 1 }
+    if out.len != text { return elf_binary_new() }
+    elf_emit_text_ref(&! out, size)
+    if out.len != text + size { return elf_binary_new() }
+    if out.len < sym { elf_emit_u32_ref(&! out, 0) }
+    var offset: i64 = 1
+    i = 0
+    while i < NC_HOST_COUNT {
+        let f = ir_fn_get(module, NC_HOST_INDEX[i as usize])
+        elf_emit_u32_ref(&! out, offset)
+        elf_emit_u32_ref(&! out, 0x010f) // external N_SECT, section 1
+        elf_emit_u64_ref(&! out, NC_HOST_ENTRY[i as usize])
+        offset = offset + f.name.len + 2
+        i = i + 1
+    }
+    elf_emit_byte_ref(&! out, 0)
+    i = 0
+    while i < NC_HOST_COUNT {
+        let f = ir_fn_get(module, NC_HOST_INDEX[i as usize])
+        elf_emit_byte_ref(&! out, 95)
+        var j: i64 = 0
+        while j < f.name.len {
+            elf_emit_byte_ref(&! out, f.name.buf[j as usize] as i64)
+            j = j + 1
+        }
+        elf_emit_byte_ref(&! out, 0)
+        i = i + 1
+    }
+    i = bytes
+    while i < padded { elf_emit_byte_ref(&! out, 0); i = i + 1 }
+    if out.len != strings + padded { return elf_binary_new() }
+    out
 }
