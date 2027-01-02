@@ -17,7 +17,7 @@ Evidence labels follow `FOUNDER_INTENT.md` strictly: `MEASURED`, `DERIVED`, `OBS
   - Native Sounio: `tools/pharos/pharos_ledger.sio` + `demos/year2_four_pillars/pharos_calibrated_crime.sio`.
   - Independent C++23 oracle: `tests/oracles/pharos/pharos_ledger_twin.cpp` (`-std=c++23 -O2 -Wall -Wextra -Werror`).
   - Gate: `scripts/ci/pharos_loss_ledger_gate.sh` -> `PHAROS_LOSS_LEDGER_GATE_OK`.
-  - Closed-world census of live `self-hosted/ir/*.sio`: **`50/50`** accounted; synthetic `rogue_unaccounted_pass.sio` refused with `exit 2` (`REFUSED_SILENCE`) identically in Sounio and C++23.
+  - Closed-world census of live `self-hosted/ir/*.sio`: **`51/51`** registered across `origin/main` (including `self-hosted/ir/soir_v6_module.sio`; `50/50` on branch base `9304ba4433`); synthetic `rogue_unaccounted_pass.sio` refused with `exit 2` (`REFUSED_SILENCE`) identically in Sounio and C++23.
   - Clean `LossFree` trace under `--max-loss=loss-free`: `ADMITTED` (`exit 0`), byte-identical certificate Sounio == C++23.
   - Calibrated crime (single planted `reassociation` at index `2`, site `202` under `--max-loss=rounding-shift`): `REFUSED_BUDGET` (`exit 1`), `diff=1/1` (`missed=0`, `hallucinated=0`), `cert_sha256=96a4df06fcea2519d679d61000b1aaad3b31acdbbffe7669dbd59c1790b7fa68` (byte-identical Sounio == C++23).
   - Non-associativity & dominance witness (`pharos_calibrated_crime.sio`): Cayley-Dickson octonion `||[e1, e2, e4]||_2^2 = 4`, IEEE-754 cancellation `((1e16 + -1e16) + 1.0) = 1.0` vs `(1e16 + (-1e16 + 1.0)) = 0.0`, precision demotion dominance `f64(53) -> f32(24) -> f64(53) = PrecisionDemotion(24)`.

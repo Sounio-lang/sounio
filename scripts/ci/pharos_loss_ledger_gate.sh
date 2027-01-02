@@ -40,11 +40,23 @@ git -c core.preloadIndex=false ls-files 'self-hosted/ir/*.sio' | sort > "${TMP}/
 ir_count="$(wc -l < "${TMP}/ir_files.txt" | tr -d ' ')"
 [[ "${ir_count}" -ge 50 ]] || gate_fail "unexpectedly few IR files: ${ir_count}"
 
-"${TMP}/pharos_sio" census "${TMP}/ir_files.txt" > "${TMP}/census.sio.out"
-"${TMP}/pharos_cpp" census "${TMP}/ir_files.txt" > "${TMP}/census.cpp.out"
+"${TMP}/pharos_sio" census "${TMP}/ir_files.txt" > "${TMP}/census.sio.out" \
+  || { cat "${TMP}/census.sio.out" >&2; gate_fail "pharos_sio census refused live IR list"; }
+"${TMP}/pharos_cpp" census "${TMP}/ir_files.txt" > "${TMP}/census.cpp.out" \
+  || { cat "${TMP}/census.cpp.out" >&2; gate_fail "pharos_cpp census refused live IR list"; }
 cmp "${TMP}/census.sio.out" "${TMP}/census.cpp.out" || gate_fail "census output mismatch Sounio vs C++23"
-grep -q "PHAROS_CENSUS	OK	total=${ir_count}	registered=50	unaccounted=0" "${TMP}/census.sio.out" \
+grep -q "PHAROS_CENSUS	OK	total=${ir_count}	registered=51	unaccounted=0" "${TMP}/census.sio.out" \
   || { cat "${TMP}/census.sio.out" >&2; gate_fail "live IR census not clean"; }
+
+# Verify 51-module merge-commit parity including self-hosted/ir/soir_v6_module.sio on origin/main
+{ cat "${TMP}/ir_files.txt"; printf 'self-hosted/ir/soir_v6_module.sio\n'; } | sort -u > "${TMP}/ir_merge51.txt"
+"${TMP}/pharos_sio" census "${TMP}/ir_merge51.txt" > "${TMP}/census51.sio.out" \
+  || { cat "${TMP}/census51.sio.out" >&2; gate_fail "pharos_sio census refused 51-module merge IR list"; }
+"${TMP}/pharos_cpp" census "${TMP}/ir_merge51.txt" > "${TMP}/census51.cpp.out" \
+  || { cat "${TMP}/census51.cpp.out" >&2; gate_fail "pharos_cpp census refused 51-module merge IR list"; }
+cmp "${TMP}/census51.sio.out" "${TMP}/census51.cpp.out" || gate_fail "51-module census mismatch Sounio vs C++23"
+grep -q "PHAROS_CENSUS	OK	total=51	registered=51	unaccounted=0" "${TMP}/census51.sio.out" \
+  || { cat "${TMP}/census51.sio.out" >&2; gate_fail "51-module merge IR census not clean"; }
 
 # Negative control: synthetic rogue unaccounted pass MUST fail with exit 2 (REFUSED_SILENCE)
 cp "${TMP}/ir_files.txt" "${TMP}/ir_rogue.txt"
@@ -145,5 +157,5 @@ grep -q '^pass_count	0$' "${TMP}/empty.sio.cert" || gate_fail "empty trace pass_
 grep -q "PHAROS_CALIBRATED_CRIME_WITNESS_PASS" "${TMP}/crime.run.out" \
   || { cat "${TMP}/crime.run.out" >&2; gate_fail "missing PHAROS_CALIBRATED_CRIME_WITNESS_PASS"; }
 
-echo "PHAROS_LOSS_LEDGER_GATE_OK census=${ir_count}/50 planted_diff=1/1 cert_sha=$(grep '^cert_sha256' "${TMP}/planted.sio.cert" | cut -f2)"
+echo "PHAROS_LOSS_LEDGER_GATE_OK census=${ir_count}/51 planted_diff=1/1 cert_sha=$(grep '^cert_sha256' "${TMP}/planted.sio.cert" | cut -f2)"
 gate_pass "pharos_loss_ledger_gate"

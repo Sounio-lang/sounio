@@ -93,7 +93,7 @@ LossGrade loss_compose(const LossGrade& a, const LossGrade& b) {
   return LossGrade{kLossFree, 53};
 }
 
-// Factual closed-world census of all 50 self-hosted/ir/*.sio modules on origin/main (9304ba4433).
+// Factual closed-world census of all 51 self-hosted/ir/*.sio modules through origin/main.
 struct CensusEntry {
   const char* path;
   int max_rank;
@@ -143,6 +143,7 @@ constexpr auto kIrCensus = std::to_array<CensusEntry>({
     {"self-hosted/ir/rebracket_authority_self_test_runner.sio", kReassociation, 53},
     {"self-hosted/ir/serialize.sio", kLossFree, 53},
     {"self-hosted/ir/soir_reader.sio", kLossFree, 53},
+    {"self-hosted/ir/soir_v6_module.sio", kLossFree, 53},
     {"self-hosted/ir/soir_v6_reader.sio", kLossFree, 53},
     {"self-hosted/ir/soir_v6_writer.sio", kLossFree, 53},
     {"self-hosted/ir/soir_writer.sio", kLossFree, 53},
