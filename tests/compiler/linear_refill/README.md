@@ -166,8 +166,10 @@ and subsequent lifetime inference remain outside this check.
 [fnargreuse.sio](fnargreuse.sio) attempts a second transfer and requires
 E039. A separate obligation arises when the *function itself* owns evidence.
 The signature stores a fact inferred from the declaration body. A first
-parameter of function type is a direct forward when its sole expression
-is a call to that parameter with all remaining parameters in order. An
+parameter of function type is forwarded once when the final expression
+calls that parameter with all remaining parameters in order. The prefix
+may rename the callback or its arguments through unannotated immutable
+bindings of bare identifiers. An
 explicit return is allowed. This includes [once.sio](once.sio) with no
 additional arguments and [forward.sio](forward.sio) with one argument.
 
@@ -178,6 +180,37 @@ by [forwardreuse.sio](forwardreuse.sio). [freecb.sio](freecb.sio) calls
 a capture-free callback twice. Both lowering scans use the same AST rule.
 Preregistration compares the full interned name on hash hits. The older
 IR fallback for already lowered multi-parameter functions remains available.
+
+For example, [forwardchain.sio](forwardchain.sio) returns 79 for the
+captured value 42 and ordered arguments 3 and 7. The forwarder is
+
+```sio
+fn invoke(f: fn(i64,i64) -> i64 with (), x:i64, y:i64) -> i64 {
+    let g = f
+    let h = g
+    h(x,y)
+}
+```
+
+Each parameter has one current name. The checker follows these names
+individually, rejects overwriting a live name and counts how many bindings
+it traversed. Distinct initial names and fresh destinations ensure a
+binding can affect at most one path. All bindings must be accounted for.
+This prevents the optimizer from eliding extra work in a callback wrapper.
+[forwardfield.sio](forwardfield.sio) transfers an owned argument while
+the callback reads a sibling. The gate also transfers the observed field
+instead and requires E039 after argument evaluation.
+
+Run `bash scripts/ci/linear_forward_alias_gate.sh --native` or use
+`--arm64`. [LinearForwardAlias.lean](../../../formal/LinearForwardAlias.lean)
+updates the ordered list of names one statement at a time and proves
+preservation of distinctness, length and position across arbitrary valid
+sequences. The theorem `scan_exact` relates the per-parameter hit count
+to those updates. With distinct inputs and no destination overwriting a
+live name, the count equals the number of steps exactly when every
+source was live at its step. The gate compares 60 generated programs with this reference
+and checks additional rejection and execution cases. The correspondence
+between AST names and Lean identifiers is tested on these examples.
 
 This rule is conservative. It does not infer a once-only contract for
 transformed, labelled or reordered arguments, conditional calls, or arbitrary
@@ -471,9 +504,9 @@ forwarding and arity for arbitrary lists. The finite comparisons check the
 AST recognizer, both IR scans and the decision for a captured owner.
 
 Both language commands require a rebuilt compiler to validate the revision.
-Each executes 73 valid programs (native or AArch64 under QEMU)
+Each executes 75 valid programs (native or AArch64 under QEMU)
 and requires the expected diagnostic (E002, E003, E008, E009, E038, E039, E040, E047, E268 or E280) and no
-executable for 93 negative programs. The consuming guard requires E039 and
+executable for 94 negative programs. The consuming guard requires E039 and
 may also leave a strict slot unconsumed (E040). The gate reports all cases.
 
 [replisolated.sio](replisolated.sio) requires only E002 for assigning a
