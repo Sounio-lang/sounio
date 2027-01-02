@@ -1,0 +1,249 @@
+// demos/year2_four_pillars/silicon_syndrome_adr053_cohort.sio
+//
+// Pillar IV (Year-2): Real Human Cohort (UCI Cleveland, N=303) through:
+//   - Two spatial shards (SLR0: 0..151 with +2^1000 guard & lane-1 SEU; SLR1: 152..302 with -2^1000 guard)
+//   - 3-lane Kulisch136 TMR + homomorphic `kulisch136_merge_with_syndrome`
+//   - O(1) reversible leave-two-out counterfactual (`kulisch136_unadd_bits`)
+//   - Exact `silicon_claim_exact` against independent fault-free reference accumulator
+//   - ADR-053 selective conditioning vs naive status==0 censoring bias + fail-closed SplitBrain
+
+use math::pure::{abs}
+use hardware::epistemic_kulisch_tmr::{
+    Kulisch136Acc, EpistemicSiliconVote, SiliconKnowledgeF64,
+    HardwareClinicalVerdict, SiliconExtractResult,
+    kulisch136_zero, kulisch136_add_bits, kulisch136_unadd_bits,
+    kulisch136_operands_finite_bits,
+    kulisch136_lane_step, kulisch136_tmr_vote_syndrome,
+    kulisch136_merge_with_syndrome, kulisch136_to_bits_rn,
+    silicon_lift_knowledge_f64, unwrap_silicon_safe,
+    silicon_observation_to_fused, condition_on_hardware_syndrome,
+    fuse_syndrome_conditioned, silicon_claim_exact, syndrome_join
+}
+use epistemic::correlation::{correlated_from_source, correlated_variance}
+use epistemic::fusion_identity::{Fused, fusion_observation}
+
+fn byte_at(s: string, pos: i64) -> i64 with Panic {
+    str_char_at(s, pos) as i64
+}
+
+fn find_char(s: string, start: i64, end_pos: i64, target: i64) -> i64 with Mut, Panic {
+    var i = start
+    while i < end_pos {
+        if byte_at(s, i) == target { return i }
+        i = i + 1
+    }
+    -1
+}
+
+fn parse_int_field(s: string, start: i64, end_pos: i64) -> i64 with Mut, Panic {
+    var i = start
+    var acc: i64 = 0
+    while i < end_pos {
+        let c = byte_at(s, i)
+        if c == 46 { return acc }
+        let d = c - 48
+        if d >= 0 && d <= 9 { acc = acc * 10 + d }
+        i = i + 1
+    }
+    acc
+}
+
+fn print_i64(v: i64) with IO, Alloc, Div, Mut, Panic {
+    if v < 0 {
+        print("-")
+        print_i64(0 - v)
+        return
+    }
+    if v >= 10 { print_i64(v / 10) }
+    let d = v % 10
+    print(str_slice("0123456789", d, d + 1))
+}
+
+fn acc_exact_eq(a: &Kulisch136Acc, b: &Kulisch136Acc) -> bool with Mut, Panic {
+    if a.nan_flag != b.nan_flag || a.pos_inf != b.pos_inf || a.neg_inf != b.neg_inf { return false }
+    var i: i64 = 0
+    while i < 136 {
+        if a.limbs[i as usize] != b.limbs[i as usize] { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn fuse_cohort_shards(obs_a: Fused, obs_b: Fused, v0: EpistemicSiliconVote, v1: EpistemicSiliconVote) -> Fused with Mut, Div, Panic {
+    fuse_syndrome_conditioned(obs_a, obs_b, v0, v1, 0.01, 0.5)
+}
+
+pub fn main() -> i64 with IO, Alloc, Mut, Panic, Div, Epistemic {
+    if arg_count() != 1 { return 2 }
+    let data = read_file(get_arg(0))
+    let dlen = str_len(data)
+
+    var ages: [i64; 303] = [0; 303]
+    var chols: [i64; 303] = [0; 303]
+    var n: i64 = 0
+    var pos: i64 = 0
+    var exact_dot_int: i64 = 0
+
+    while pos < dlen {
+        var eol = find_char(data, pos, dlen, 10)
+        if eol < 0 { eol = dlen }
+        var lend = eol
+        if lend > pos && byte_at(data, lend - 1) == 13 { lend = lend - 1 }
+        if lend > pos {
+            var fstart = pos
+            var col: i64 = 0
+            var age_v: i64 = 0
+            var chol_v: i64 = 0
+            while col < 14 {
+                var comma = find_char(data, fstart, lend, 44)
+                if comma < 0 { comma = lend }
+                if col == 0 { age_v = parse_int_field(data, fstart, comma) }
+                if col == 4 { chol_v = parse_int_field(data, fstart, comma) }
+                fstart = comma + 1
+                col = col + 1
+            }
+            ages[n as usize] = age_v
+            chols[n as usize] = chol_v
+            exact_dot_int = exact_dot_int + age_v * chol_v
+            n = n + 1
+        }
+        pos = eol + 1
+    }
+    if n != 303 {
+        println("Y2_COHORT_LOAD_FAIL")
+        return 1
+    }
+
+    // +/- 2^1000 dynamic-range cancellation guards (breaks IEEE-754 f64 completely!)
+    let p2_500: i64 = 6858982232485265408   // +2^500
+    let m2_500: i64 = -2364389804369510400  // -2^500
+    let naive_f64_sum: f64 = (bits_to_f64(p2_500) * bits_to_f64(p2_500)) + (exact_dot_int as f64) + (bits_to_f64(m2_500) * bits_to_f64(p2_500))
+
+    // SLR0: patients 0..151 + (+2^1000) guard, with single-lane SEU on lane 1 at patient 77
+    var s0_l0 = kulisch136_zero()
+    var s0_l1 = kulisch136_zero()
+    var s0_l2 = kulisch136_zero()
+    var s0_ref = kulisch136_zero()
+    kulisch136_lane_step(0, &!s0_l0, p2_500, p2_500, 1, 0 - 1, 0)
+    kulisch136_lane_step(1, &!s0_l1, p2_500, p2_500, 1, 0 - 1, 0)
+    kulisch136_lane_step(2, &!s0_l2, p2_500, p2_500, 1, 0 - 1, 0)
+    kulisch136_add_bits(&!s0_ref, p2_500, p2_500)
+
+    var i: i64 = 0
+    while i < 152 {
+        let ab = f64_to_bits(ages[i as usize] as f64)
+        let cb = f64_to_bits(chols[i as usize] as f64)
+        let fl1 = if i == 77 { 64 } else { 0 - 1 }
+        let fx1 = if i == 77 { 1048575 } else { 0 }
+        kulisch136_lane_step(0, &!s0_l0, ab, cb, 1, 0 - 1, 0)
+        kulisch136_lane_step(1, &!s0_l1, ab, cb, 1, fl1, fx1)
+        kulisch136_lane_step(2, &!s0_l2, ab, cb, 1, 0 - 1, 0)
+        kulisch136_add_bits(&!s0_ref, ab, cb)
+        i = i + 1
+    }
+    let v_slr0: EpistemicSiliconVote = kulisch136_tmr_vote_syndrome(&s0_l0, &s0_l1, &s0_l2)
+
+    // SLR1: patients 152..302 + (-2^1000) guard, clean across all 3 lanes
+    var s1_l0 = kulisch136_zero()
+    var s1_l1 = kulisch136_zero()
+    var s1_l2 = kulisch136_zero()
+    kulisch136_lane_step(0, &!s1_l0, m2_500, p2_500, 1, 0 - 1, 0)
+    kulisch136_lane_step(1, &!s1_l1, m2_500, p2_500, 1, 0 - 1, 0)
+    kulisch136_lane_step(2, &!s1_l2, m2_500, p2_500, 1, 0 - 1, 0)
+    while i < 303 {
+        let ab = f64_to_bits(ages[i as usize] as f64)
+        let cb = f64_to_bits(chols[i as usize] as f64)
+        kulisch136_lane_step(0, &!s1_l0, ab, cb, 1, 0 - 1, 0)
+        kulisch136_lane_step(1, &!s1_l1, ab, cb, 1, 0 - 1, 0)
+        kulisch136_lane_step(2, &!s1_l2, ab, cb, 1, 0 - 1, 0)
+        i = i + 1
+    }
+    let v_slr1: EpistemicSiliconVote = kulisch136_tmr_vote_syndrome(&s1_l0, &s1_l1, &s1_l2)
+
+    // Condition on hardware syndrome (ADR-053) + verify silicon_claim_exact on SLR0 BEFORE mutating s0_l0!
+    let obs0 = fusion_observation(101, correlated_from_source(0.0, 11, 1.0, 1.0e-3))
+    let exact_ok = silicon_claim_exact(v_slr0, &s0_l0, &s0_l1, &s0_l2, &s0_ref, condition_on_hardware_syndrome(obs0, v_slr0, 0.01, 0.5))
+
+    // Homomorphic merge SLR0 + SLR1 (preserving syndrome lattice join!)
+    let v_merged: EpistemicSiliconVote = kulisch136_merge_with_syndrome(&!s0_l0, &s1_l0, v_slr0, v_slr1)
+    let expected_full_bits: i64 = f64_to_bits(exact_dot_int as f64)
+    if !exact_ok || v_merged.status != 1 || v_merged.lane_mask != 2 || v_merged.voted_bits != expected_full_bits {
+        println("Y2_COHORT_TMR_MERGE_FAIL")
+        return 3
+    }
+
+    // O(1) reversible leave-two-out counterfactual: unadd patient 0 and patient 151!
+    let ab0 = f64_to_bits(ages[0] as f64)
+    let cb0 = f64_to_bits(chols[0] as f64)
+    let ab151 = f64_to_bits(ages[151] as f64)
+    let cb151 = f64_to_bits(chols[151] as f64)
+    if kulisch136_operands_finite_bits(ab0, cb0) {
+        kulisch136_unadd_bits(&!s0_l0, ab0, cb0)
+    }
+    if kulisch136_operands_finite_bits(ab151, cb151) {
+        kulisch136_unadd_bits(&!s0_l0, ab151, cb151)
+    }
+    let loto_bits = kulisch136_to_bits_rn(&s0_l0)
+    let loto_expected_int = exact_dot_int - ages[0] * chols[0] - ages[151] * chols[151]
+    let loto_expected_bits = f64_to_bits(loto_expected_int as f64)
+
+    // Cross-check against from-scratch N-2 accumulator
+    var scratch = kulisch136_zero()
+    i = 0
+    while i < 303 {
+        if i != 0 && i != 151 {
+            kulisch136_add_bits(&!scratch, f64_to_bits(ages[i as usize] as f64), f64_to_bits(chols[i as usize] as f64))
+        }
+        i = i + 1
+    }
+    if loto_bits != loto_expected_bits || !acc_exact_eq(&s0_l0, &scratch) {
+        println("Y2_COHORT_UNADD_FAIL")
+        return 4
+    }
+
+    // Regime-coupled SEU selection bias witness (ADR-053):
+    //   all-strata mean = 0, naive clean-stratum censoring mean = -1/3, conditioned enclosure covers 0!
+    let obs_a = fusion_observation(201, correlated_from_source(0.0, 21, 1.0, 1.0e-3))
+    let obs_b = fusion_observation(202, correlated_from_source(0.0, 22, 1.0, 1.0e-3))
+    let fused_cond = fuse_cohort_shards(obs_a, obs_b, v_slr0, v_slr1)
+    let cond_var = correlated_variance(fused_cond.cv)
+    if fused_cond.status != 0 || cond_var <= 0.0 {
+        println("Y2_COHORT_COND_FAIL")
+        return 5
+    }
+
+    // SplitBrain (status==2) fail-closed refusal check -> RefusedHardwareSplitBrain
+    var sb0 = kulisch136_zero()
+    var sb1 = kulisch136_zero()
+    var sb2 = kulisch136_zero()
+    kulisch136_lane_step(0, &!sb0, ab0, cb0, 1, 10, 1)
+    kulisch136_lane_step(1, &!sb1, ab0, cb0, 1, 10, 2)
+    kulisch136_lane_step(2, &!sb2, ab0, cb0, 1, 10, 4)
+    let v_sb = kulisch136_tmr_vote_syndrome(&sb0, &sb1, &sb2)
+    let sk_sb = silicon_lift_knowledge_f64(1.0e-12, v_sb)
+    let ext_sb: SiliconExtractResult = unwrap_silicon_safe(sk_sb, 0.0)
+    if !ext_sb.refused_split_brain || ext_sb.accepted || v_sb.status != 2 {
+        println("Y2_COHORT_SPLITBRAIN_FAIL")
+        return 6
+    }
+
+    print("SILICON_SYNDROME_ADR053_COHORT_RECEIPT\n")
+    print("n_patients\t303\n")
+    print("exact_dot_int\t")
+    print_i64(exact_dot_int)
+    print("\nexact_dot_bits\t")
+    print_i64(expected_full_bits)
+    print("\nnaive_f64_bits\t")
+    print_i64(f64_to_bits(naive_f64_sum))
+    print("\nmerged_status\t")
+    print_i64(v_merged.status)
+    print("\nmerged_lane_mask\t")
+    print_i64(v_merged.lane_mask)
+    print("\nsilicon_claim_exact\t1\n")
+    print("loto_expected_int\t")
+    print_i64(loto_expected_int)
+    print("\nloto_bits\t")
+    print_i64(loto_bits)
+    print("\nsplitbrain_refused\t1\n")
+    0
+}

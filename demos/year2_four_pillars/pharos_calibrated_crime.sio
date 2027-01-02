@@ -1,0 +1,115 @@
+// demos/year2_four_pillars/pharos_calibrated_crime.sio
+//
+// Executable numerical & algebraic witnesses for Pillar I (Pharos Loss Ledger):
+//   1. Cayley-Dickson octonion non-associativity (Fano triple (e1, e2, e4)):
+//        (e1 * e2) * e4 = e3 * e4 = +e7
+//        e1 * (e2 * e4) = e1 * (-e6) = -e7
+//        ||[e1, e2, e4]||_2 = 2 != 0  (reassociation flips algebraic sign!)
+//   2. IEEE-754 binary64 catastrophic cancellation reassociation:
+//        ((1e16 + (-1e16)) + 1.0) = 1.0
+//        (1e16 + ((-1e16) + 1.0)) = 0.0  (100% signal erasure!)
+//   3. Precision-demotion dominance (loss semiring join):
+//        f64(53) -> f32(24) -> f64(53) stays PrecisionDemotion(24), never 53.
+
+struct Oct {
+    c0: f64,
+    c1: f64,
+    c2: f64,
+    c3: f64,
+    c4: f64,
+    c5: f64,
+    c6: f64,
+    c7: f64,
+}
+
+fn oct_basis(idx: i64) -> Oct {
+    Oct {
+        c0: if idx == 0 { 1.0 } else { 0.0 },
+        c1: if idx == 1 { 1.0 } else { 0.0 },
+        c2: if idx == 2 { 1.0 } else { 0.0 },
+        c3: if idx == 3 { 1.0 } else { 0.0 },
+        c4: if idx == 4 { 1.0 } else { 0.0 },
+        c5: if idx == 5 { 1.0 } else { 0.0 },
+        c6: if idx == 6 { 1.0 } else { 0.0 },
+        c7: if idx == 7 { 1.0 } else { 0.0 },
+    }
+}
+
+// Cayley-Dickson octonion multiplication using standard Fano lines:
+// (1,2,3), (1,4,5), (1,7,6), (2,4,6), (2,5,7), (3,4,7), (3,6,5).
+fn oct_mul(a: Oct, b: Oct) -> Oct {
+    let r0 = a.c0 * b.c0 - a.c1 * b.c1 - a.c2 * b.c2 - a.c3 * b.c3 - a.c4 * b.c4 - a.c5 * b.c5 - a.c6 * b.c6 - a.c7 * b.c7
+    let r1 = a.c0 * b.c1 + a.c1 * b.c0 + a.c2 * b.c3 - a.c3 * b.c2 + a.c4 * b.c5 - a.c5 * b.c4 - a.c6 * b.c7 + a.c7 * b.c6
+    let r2 = a.c0 * b.c2 - a.c1 * b.c3 + a.c2 * b.c0 + a.c3 * b.c1 + a.c4 * b.c6 + a.c5 * b.c7 - a.c6 * b.c4 - a.c7 * b.c5
+    let r3 = a.c0 * b.c3 + a.c1 * b.c2 - a.c2 * b.c1 + a.c3 * b.c0 + a.c4 * b.c7 - a.c5 * b.c6 + a.c6 * b.c5 - a.c7 * b.c4
+    let r4 = a.c0 * b.c4 - a.c1 * b.c5 - a.c2 * b.c6 - a.c3 * b.c7 + a.c4 * b.c0 + a.c5 * b.c1 + a.c6 * b.c2 + a.c7 * b.c3
+    let r5 = a.c0 * b.c5 + a.c1 * b.c4 - a.c2 * b.c7 + a.c3 * b.c6 - a.c4 * b.c1 + a.c5 * b.c0 - a.c6 * b.c3 + a.c7 * b.c2
+    let r6 = a.c0 * b.c6 + a.c1 * b.c7 + a.c2 * b.c4 - a.c3 * b.c5 - a.c4 * b.c2 + a.c5 * b.c3 + a.c6 * b.c0 - a.c7 * b.c1
+    let r7 = a.c0 * b.c7 - a.c1 * b.c6 + a.c2 * b.c5 + a.c3 * b.c4 - a.c4 * b.c3 - a.c5 * b.c2 + a.c6 * b.c1 + a.c7 * b.c0
+    Oct { c0: r0, c1: r1, c2: r2, c3: r3, c4: r4, c5: r5, c6: r6, c7: r7 }
+}
+
+fn oct_sub(a: Oct, b: Oct) -> Oct {
+    Oct {
+        c0: a.c0 - b.c0,
+        c1: a.c1 - b.c1,
+        c2: a.c2 - b.c2,
+        c3: a.c3 - b.c3,
+        c4: a.c4 - b.c4,
+        c5: a.c5 - b.c5,
+        c6: a.c6 - b.c6,
+        c7: a.c7 - b.c7,
+    }
+}
+
+fn oct_norm_sq(a: Oct) -> f64 {
+    a.c0 * a.c0 + a.c1 * a.c1 + a.c2 * a.c2 + a.c3 * a.c3 + a.c4 * a.c4 + a.c5 * a.c5 + a.c6 * a.c6 + a.c7 * a.c7
+}
+
+fn demotion_compose(rank_a: i64, bits_a: i64, rank_b: i64, bits_b: i64) -> (i64, i64) {
+    if rank_a == 3 && rank_b == 3 {
+        let m = if bits_a < bits_b { bits_a } else { bits_b }
+        return (3, m)
+    }
+    if rank_a > rank_b { return (rank_a, bits_a) }
+    if rank_b > rank_a { return (rank_b, bits_b) }
+    (rank_a, bits_a)
+}
+
+fn main() -> i64 with IO {
+    let e1 = oct_basis(1)
+    let e2 = oct_basis(2)
+    let e4 = oct_basis(4)
+
+    let lhs = oct_mul(oct_mul(e1, e2), e4)
+    let rhs = oct_mul(e1, oct_mul(e2, e4))
+    let assoc = oct_sub(lhs, rhs)
+    let assoc_nsq = oct_norm_sq(assoc)
+    // Exact check: lhs.c7 == 1.0, rhs.c7 == -1.0, ||[e1,e2,e4]||^2 == 4.0
+    if lhs.c7 != 1.0 || rhs.c7 != -1.0 || assoc_nsq != 4.0 {
+        println("PHAROS_OCTONION_WITNESS_FAIL")
+        return 1
+    }
+
+    // IEEE-754 binary64 cancellation reassociation (prevent constant folding via parameter-free var)
+    let big_pos: f64 = 1.0e16
+    let big_neg: f64 = -1.0e16
+    let one: f64 = 1.0
+    let left_assoc = (big_pos + big_neg) + one
+    let right_assoc = big_pos + (big_neg + one)
+    if left_assoc != 1.0 || right_assoc != 0.0 {
+        println("PHAROS_IEEE754_REASSOC_FAIL")
+        return 2
+    }
+
+    // Precision demotion dominance: f64(53) -> f32(24) -> f64(53) == (3, 24)
+    let s1 = demotion_compose(3, 53, 3, 24)
+    let s2 = demotion_compose(s1.0, s1.1, 3, 53)
+    if s2.0 != 3 || s2.1 != 24 {
+        println("PHAROS_DEMOTION_DOMINANCE_FAIL")
+        return 3
+    }
+
+    println("PHAROS_CALIBRATED_CRIME_WITNESS_PASS octonion_assoc_norm_sq=4 ieee754_left=1 ieee754_right=0 dom_bits=24")
+    0
+}

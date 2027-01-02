@@ -1,0 +1,95 @@
+// demos/year2_four_pillars/silicon_syndrome_clinical_krnl.sio
+//
+// Pillar IV (Year-2): Epistemic Silicon Triad FPGA Kernel (Alveo U250 target, 250 MHz, II=1)
+// for real human cohort inner-product accumulation + reversible O(1) counterfactual unadd
+// + hardware TMR majority vote with explicit syndrome and fail-closed split-brain refusal.
+//
+// Compiled BOTH ways by scripts/ci/silicon_syndrome_adr053_vertical_gate.sh:
+//   1. Native x86-64 ELF (`./bin/souc compile`)
+//   2. U250 HLS C++ + pure-kernel Lean 4 certificate (`./bin/madaros build -t fpga-u250 --emit-lean-cert`)
+
+use hardware::epistemic_kulisch_tmr::Kulisch136Acc
+use hardware::epistemic_kulisch_tmr::EpistemicSiliconVote
+use hardware::epistemic_kulisch_tmr::kulisch136_zero
+use hardware::epistemic_kulisch_tmr::kulisch136_lane_step
+use hardware::epistemic_kulisch_tmr::kulisch136_tmr_vote_syndrome
+
+@pipeline(ii = 1)
+@clock(mhz = 250)
+@memory_ports(ports = 9)
+@epistemic_silicon
+pub fn krnl_year2_clinical_kulisch136_tmr(xs: [i64; 2048], ys: [i64; 2048], op_signs: [i64; 2048], fl0: [i64; 2048], fx0: [i64; 2048], fl1: [i64; 2048], fx1: [i64; 2048], fl2: [i64; 2048], fx2: [i64; 2048], out_pkt: &![i64; 5], n: i64) with Mut, Panic {
+    var acc0 = kulisch136_zero()
+    var acc1 = kulisch136_zero()
+    var acc2 = kulisch136_zero()
+    for i in 0..n {
+        kulisch136_lane_step(0, &!acc0, xs[i as usize], ys[i as usize], op_signs[i as usize], fl0[i as usize], fx0[i as usize])
+        kulisch136_lane_step(1, &!acc1, xs[i as usize], ys[i as usize], op_signs[i as usize], fl1[i as usize], fx1[i as usize])
+        kulisch136_lane_step(2, &!acc2, xs[i as usize], ys[i as usize], op_signs[i as usize], fl2[i as usize], fx2[i as usize])
+    }
+    let vote = kulisch136_tmr_vote_syndrome(&acc0, &acc1, &acc2)
+    if vote.status == 2 {
+        out_pkt[0] = 0
+    } else {
+        out_pkt[0] = vote.voted_bits
+    }
+    out_pkt[1] = vote.syndrome
+    out_pkt[2] = vote.status
+    out_pkt[3] = vote.disagree_limbs
+    out_pkt[4] = vote.lane_mask
+}
+
+pub fn main() -> i64 with IO, Mut, Panic {
+    var xs: [i64; 2048] = [0; 2048]
+    var ys: [i64; 2048] = [0; 2048]
+    var ops: [i64; 2048] = [1; 2048]
+    var fl0: [i64; 2048] = [-1; 2048]
+    var fx0: [i64; 2048] = [0; 2048]
+    var fl1: [i64; 2048] = [-1; 2048]
+    var fx1: [i64; 2048] = [0; 2048]
+    var fl2: [i64; 2048] = [-1; 2048]
+    var fx2: [i64; 2048] = [0; 2048]
+    var pkt: [i64; 5] = [0; 5]
+
+    let p2_500: i64 = 6858982232485265408
+    let p2_m537: i64 = 2188749418902061056
+    let p3_m537: i64 = 2195504818343116800
+
+    xs[0] = p2_500
+    ys[0] = p2_500
+    ops[0] = 1
+    xs[1] = p3_m537
+    ys[1] = p2_m537
+    ops[1] = 1
+    xs[2] = p2_500
+    ys[2] = p2_500
+    ops[2] = 0 - 1
+    krnl_year2_clinical_kulisch136_tmr(xs, ys, ops, fl0, fx0, fl1, fx1, fl2, fx2, &!pkt, 3)
+    if pkt[0] != 3 || pkt[1] != 0 || pkt[2] != 0 {
+        println("Y2_KRNL_CLEAN_FAIL")
+        return 1
+    }
+
+    // Single-lane SEU during reversible unadd -> exact 3*2^-1074 + status=1, lane_mask=2
+    fl1[2] = 61
+    fx1[2] = 524287
+    krnl_year2_clinical_kulisch136_tmr(xs, ys, ops, fl0, fx0, fl1, fx1, fl2, fx2, &!pkt, 3)
+    if pkt[0] != 3 || pkt[1] == 0 || pkt[2] != 1 || pkt[4] != 2 {
+        println("Y2_KRNL_SEU_FAIL")
+        return 2
+    }
+
+    // 3-way Split-Brain -> fail-closed status=2, voted_bits=0, lane_mask=7
+    fl0[2] = 61
+    fx0[2] = 131071
+    fl2[2] = 61
+    fx2[2] = 262143
+    krnl_year2_clinical_kulisch136_tmr(xs, ys, ops, fl0, fx0, fl1, fx1, fl2, fx2, &!pkt, 3)
+    if pkt[0] != 0 || pkt[2] != 2 || pkt[4] != 7 || pkt[1] == 0 {
+        println("Y2_KRNL_SPLIT_FAIL")
+        return 3
+    }
+
+    println("YEAR2_CLINICAL_KULISCH136_KRNL_SELFTEST_PASS")
+    0
+}

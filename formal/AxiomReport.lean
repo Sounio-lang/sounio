@@ -41,6 +41,8 @@ import SCZeroAxiomDotSyndrome
 import SCEpistemicSiliconTriad
 import SCPureKernelTCB
 import SCSyndromeSelectiveEpistemic
+import SCPharosLossLedger
+import SCUnknownTypedByCause
 import Epistemic
 import SecondOrderGUM
 import CorrelationPSD
@@ -558,6 +560,30 @@ run_cmd do
 #print axioms Sounio.SCSyndromeSelectiveEpistemic.corrected_vote_evidence_sound
 #print axioms Sounio.SCSyndromeSelectiveEpistemic.correlated_majority_counterexample
 #print axioms Sounio.SCSyndromeSelectiveEpistemic.conditioned_43_43_42
+
+-- Year-2 Pillar I: Pharos loss semiring & closed-world budget enforcement (0 custom axioms, 0 sorry, 0 native_decide).
+#print axioms Sounio.SCPharosLossLedger.lossCompose_assoc
+#print axioms Sounio.SCPharosLossLedger.lossCompose_comm
+#print axioms Sounio.SCPharosLossLedger.lossCompose_idem
+#print axioms Sounio.SCPharosLossLedger.precisionDemotion_dominance
+#print axioms Sounio.SCPharosLossLedger.f64_f32_widening_does_not_launder
+#print axioms Sounio.SCPharosLossLedger.unaccounted_pass_refused
+#print axioms Sounio.SCPharosLossLedger.max_loss_budget_sound_complete
+#print axioms Sounio.SCPharosLossLedger.calibrated_crime_exact_localization
+#print axioms Sounio.SCPharosLossLedger.calibrated_crime_refused_at_index_1
+
+-- Year-2 Pillar III: Unknown<Cause> typed ignorance, Manski bounds, Rung-3 discharge & 51-bit quiet-NaN codec (0 custom axioms, 0 sorry, 0 native_decide).
+#print axioms Sounio.SCUnknownTypedByCause.causeOfCode_causeCode
+#print axioms Sounio.SCUnknownTypedByCause.causeJoin_never_downgrades_mnar
+#print axioms Sounio.SCUnknownTypedByCause.causeJoin_never_downgrades_neverExisted
+#print axioms Sounio.SCUnknownTypedByCause.liftBinOp_never_launders
+#print axioms Sounio.SCUnknownTypedByCause.completeCase_refused_iff_has_nonignorable
+#print axioms Sounio.SCUnknownTypedByCause.completeCase_mnar_sign_flip_witness
+#print axioms Sounio.SCUnknownTypedByCause.manski_sum_sound
+#print axioms Sounio.SCUnknownTypedByCause.neverExisted_refuses_measurement_and_revalidation
+#print axioms Sounio.SCUnknownTypedByCause.rung3_abduct_roundtrip_exact
+#print axioms Sounio.SCUnknownTypedByCause.qnan51_pack_unpack_exact
+
 #print axioms SCCore.Generic.precise_require
 #print axioms SCCore.Generic.precise_subst_require
 #print axioms SCCore.Generic.allPrecise_subst
