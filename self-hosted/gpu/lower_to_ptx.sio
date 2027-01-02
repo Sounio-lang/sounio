@@ -4,6 +4,7 @@
 // This is "phase 1" of GPU codegen: structured IR-driven lowering.
 
 use gpu::kernel_ir::*
+use gpu::kernel_ir::{GpuMemorySpace}
 use gpu::ptx::*
 use gpu::gpu_param_plan::*
 
@@ -298,6 +299,13 @@ fn gpu_emit_reg_decls(buf: PtxBuf, kernel: GpuKernelIr) -> PtxBuf with Mut, Pani
 
     if kernel.shared_bytes > 0 {
         out = ptx_emit_shared_decl(out, kernel.shared_bytes)
+    }
+
+    // Per-thread frame for array literals. One symbol; element addresses are offsets.
+    if kernel.local_bytes > 0 {
+        out = ptx_push_str(out, "    .local .align 8 .b8 __frame[")
+        out = gpu_push_i64_signed(out, kernel.local_bytes)
+        out = ptx_push_str(out, "];\n")
     }
 
     // .reg .f32 %f<N> — the post-add needs %f1..%f3; the full cell needs %f1..%f6.
@@ -1753,6 +1761,53 @@ fn gpu_refuse_unlowered(buf: PtxBuf, opcode_name: string) -> PtxBuf with IO, Mut
 }
 
 // Lower a single GPU operation to PTX
+// Load/store opcode for a type, in the global or the local address space.
+fn ptx_ld_opcode(ty: GpuType, lcl: bool) -> string {
+    if lcl {
+        if ty == GpuType::GpuF32 { return ptx_opcode_ld_local_f32() }
+        if ty == GpuType::GpuF64 { return ptx_opcode_ld_local_f64() }
+        if ty == GpuType::GpuI32 { return ptx_opcode_ld_local_s32() }
+        if ty == GpuType::GpuI64 { return ptx_opcode_ld_local_s64() }
+        if ty == GpuType::GpuU32 { return ptx_opcode_ld_local_u32() }
+        if ty == GpuType::GpuU64 { return ptx_opcode_ld_local_u64() }
+        return ptx_opcode_ld_local_f32()
+    }
+    if ty == GpuType::GpuF32 { return ptx_opcode_ld_global_f32() }
+    if ty == GpuType::GpuF64 { return ptx_opcode_ld_global_f64() }
+    if ty == GpuType::GpuI32 { return ptx_opcode_ld_global_s32() }
+    if ty == GpuType::GpuI64 { return ptx_opcode_ld_global_s64() }
+    if ty == GpuType::GpuU32 { return ptx_opcode_ld_global_u32() }
+    if ty == GpuType::GpuU64 { return ptx_opcode_ld_global_u64() }
+    ptx_opcode_ld_global_f32()
+}
+
+fn ptx_st_opcode(ty: GpuType, lcl: bool) -> string {
+    if lcl {
+        if ty == GpuType::GpuF32 { return ptx_opcode_st_local_f32() }
+        if ty == GpuType::GpuF64 { return ptx_opcode_st_local_f64() }
+        if ty == GpuType::GpuI32 { return ptx_opcode_st_local_s32() }
+        if ty == GpuType::GpuI64 { return ptx_opcode_st_local_s64() }
+        if ty == GpuType::GpuU32 { return ptx_opcode_st_local_u32() }
+        if ty == GpuType::GpuU64 { return ptx_opcode_st_local_u64() }
+        return ptx_opcode_st_local_f32()
+    }
+    if ty == GpuType::GpuF32 { return ptx_opcode_st_global_f32() }
+    if ty == GpuType::GpuF64 { return ptx_opcode_st_global_f64() }
+    if ty == GpuType::GpuI32 { return ptx_opcode_st_global_s32() }
+    if ty == GpuType::GpuI64 { return ptx_opcode_st_global_s64() }
+    if ty == GpuType::GpuU32 { return ptx_opcode_st_global_u32() }
+    if ty == GpuType::GpuU64 { return ptx_opcode_st_global_u64() }
+    ptx_opcode_st_global_f32()
+}
+
+// Whether a load/store addresses the per-thread local frame.
+fn gpu_op_is_local(op: GpuOp) -> bool {
+    match op.memory_space {
+        GpuMemorySpace::GpuMemLocal => true,
+        _ => false,
+    }
+}
+
 fn gpu_lower_op(buf: PtxBuf, op: GpuOp, kernel: GpuKernelIr) -> PtxBuf with IO, Mut, Panic, Div, Alloc {
     // Struct-first representation avoids enum field destructuring in the
     // self-hosted IR; switch on opcode and use struct fields explicitly.
@@ -2405,6 +2460,10 @@ fn gpu_lower_op(buf: PtxBuf, op: GpuOp, kernel: GpuKernelIr) -> PtxBuf with IO, 
             ptx_push_setp2(buf, opcode, gpu_pred_reg(op.dst_reg), lhs_str, rhs_str)
         }
 
+        GpuOpcode::GpuLocalFrame => {
+            ptx_push_binary2(buf, "mov.u64", gpu_reg_u64(op.dst_reg), "__frame")
+        }
+
         GpuOpcode::GpuSelp => {
             let opcode = match op.ty {
                 GpuType::GpuF32 => ptx_opcode_selp_f32(),
@@ -2628,16 +2687,8 @@ fn gpu_lower_op(buf: PtxBuf, op: GpuOp, kernel: GpuKernelIr) -> PtxBuf with IO, 
         }
 
         GpuOpcode::GpuLoadGlobal => {
-            // ld.global.ty %regN, [%rdM]
-            let opcode = match op.ty {
-                GpuType::GpuF32 => ptx_opcode_ld_global_f32(),
-                GpuType::GpuF64 => ptx_opcode_ld_global_f64(),
-                GpuType::GpuI32 => ptx_opcode_ld_global_s32(),
-                GpuType::GpuI64 => ptx_opcode_ld_global_s64(),
-                GpuType::GpuU32 => ptx_opcode_ld_global_u32(),
-                GpuType::GpuU64 => ptx_opcode_ld_global_u64(),
-                _ => ptx_opcode_ld_global_f32(),
-            }
+            // ld.<space>.ty %regN, [%rdM]; the space is local for a frame address.
+            let opcode = ptx_ld_opcode(op.ty, gpu_op_is_local(op))
             let dst_str = match op.ty {
                 GpuType::GpuF32 => gpu_reg_f32(op.dst_reg),
                 GpuType::GpuF64 => gpu_reg_f64(op.dst_reg),
@@ -2652,15 +2703,7 @@ fn gpu_lower_op(buf: PtxBuf, op: GpuOp, kernel: GpuKernelIr) -> PtxBuf with IO, 
 
         GpuOpcode::GpuStoreGlobal => {
             // st.global.ty [%rdN], %regM
-            let opcode = match op.ty {
-                GpuType::GpuF32 => ptx_opcode_st_global_f32(),
-                GpuType::GpuF64 => ptx_opcode_st_global_f64(),
-                GpuType::GpuI32 => ptx_opcode_st_global_s32(),
-                GpuType::GpuI64 => ptx_opcode_st_global_s64(),
-                GpuType::GpuU32 => ptx_opcode_st_global_u32(),
-                GpuType::GpuU64 => ptx_opcode_st_global_u64(),
-                _ => ptx_opcode_st_global_f32(),
-            }
+            let opcode = ptx_st_opcode(op.ty, gpu_op_is_local(op))
             let src_str = match op.ty {
                 GpuType::GpuF32 => gpu_reg_f32(op.src_reg),
                 GpuType::GpuF64 => gpu_reg_f64(op.src_reg),
@@ -2762,6 +2805,17 @@ fn gpu_lower_op(buf: PtxBuf, op: GpuOp, kernel: GpuKernelIr) -> PtxBuf with IO, 
                 aout = ptx_push_str(aout, gpu_reg_i32(op.dst_reg))
                 aout = ptx_push_str(aout, ", ")
                 aout = gpu_push_i64_signed(aout, op.rhs_imm)
+                aout = ptx_push_str(aout, ";\n")
+                return aout
+            }
+            if op.lhs_reg < 0 && op.ty == GpuType::GpuBool {
+                // A predicate is not an integer register: materialise the immediate as
+                // `mov.pred %pD, 1|0`. Without this a bool constant had no lowering and
+                // the whole kernel refused (KL-22).
+                aout = ptx_push_str(aout, "    mov.pred %p")
+                aout = ptx_push_str(aout, i64_to_string(op.dst_reg))
+                aout = ptx_push_str(aout, ", ")
+                aout = ptx_push_str(aout, if op.rhs_imm != 0 { "1" } else { "0" })
                 aout = ptx_push_str(aout, ";\n")
                 return aout
             }

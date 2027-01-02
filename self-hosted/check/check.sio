@@ -34265,6 +34265,15 @@ fn checker_type_has_ref(c: *mut Checker, ty: TypeEntry, depth: i64) -> bool with
     false
 }
 
+// Whether a compound assignment's right-hand side is a bare float literal, which takes
+// the target's width instead of defaulting to f64.
+fn checker_assign_rhs_is_float_lit(e: Option<Box<Expr>>) -> bool {
+    match e {
+        Some(x) => (*x).kind == ExprKind::ExprFloatLit,
+        None => false,
+    }
+}
+
 fn checker_check_assign_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
     // A plain binding target is a place, not a read that consumes its value.
     // Check the RHS before testing the old obligation: `t = transfer(t)`
@@ -34302,10 +34311,19 @@ fn checker_check_assign_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with
     }
     if s.assign_op != AssignOp::AssignEq {
         if !is_error_or_unknown(target_ty) && !is_error_or_unknown(val_ty) {
+            // A float literal takes the target's width: `acc *= 2.0` on an f32 was
+            // refused because the literal defaults to f64. This is the same contextual
+            // rule the binary expression path applies to literals; a non-literal f64
+            // operand is still a mismatch.
+            var eff_val = val_ty
+            if target_ty.kind == TypeKind::TyF32 && val_ty.kind == TypeKind::TyF64 &&
+               checker_assign_rhs_is_float_lit(s.expr) {
+                eff_val = target_ty
+            }
             // Same operator rules as the written-out `t = t op e` (E048-E051);
             // binary_result_type alone accepted `x %= 2.0` on f64.
-            checker_check_binary_op_types_inplace(c, s.span, compound_assign_to_binop(s.assign_op), target_ty, val_ty)
-            let compound_result = binary_result_type(compound_assign_to_binop(s.assign_op), target_ty, val_ty)
+            checker_check_binary_op_types_inplace(c, s.span, compound_assign_to_binop(s.assign_op), target_ty, eff_val)
+            let compound_result = binary_result_type(compound_assign_to_binop(s.assign_op), target_ty, eff_val)
             if compound_result.kind == TypeKind::TyError {
                 checker_report_mismatch_inplace(c, s.span, 21, target_ty, val_ty)
             }
