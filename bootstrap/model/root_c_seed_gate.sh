@@ -185,6 +185,18 @@ elif [[ "$OS" == "Linux" && "$ARCH" == "x86_64" ]]; then
   else
     echo "FAIL [linux-x86_64] seed-b < seed-c.oct: rc=$rc_b"; fail=1
   fi
+  if command -v qemu-aarch64 >/dev/null 2>&1; then
+    check_runner "qemu-aarch64" qemu-aarch64
+  fi
+elif [[ "$OS" == "Linux" && "$ARCH" == "aarch64" ]]; then
+  cp "$C/seed-c" "$OUT/seed-c_exec"
+  chmod +x "$OUT/seed-c_exec"
+  exec_native_c() {
+    local bin="$1"
+    shift
+    "$bin" "$@"
+  }
+  check_runner "linux-aarch64" exec_native_c
 else
   echo "note: native runner skipped on $OS $ARCH (aarch64run checks already passed)"
 fi

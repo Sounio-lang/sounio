@@ -41,6 +41,10 @@ import SCZeroAxiomDotSyndrome
 import SCEpistemicSiliconTriad
 import SCPureKernelTCB
 import SCSyndromeSelectiveEpistemic
+import SCTriRootCrossISATrust
+import SCMetrologicalCompilationArena
+import SCAssociatorEvidenceSynthesis
+import SCGardenPromotionLattice
 import Epistemic
 import SecondOrderGUM
 import CorrelationPSD
@@ -590,3 +594,36 @@ run_cmd do
 #print axioms SCCore.Generic.certified_run_safe
 #print axioms SCCore.Generic.bind_truncation_iff
 #print axioms SCCore.Generic.eval_truncation_iff
+
+-- Year-2 Wave-3 Pillar IX: Tri-Root Cross-ISA Thompson Triangle (pure kernel).
+#print axioms SCTriRootCrossISATrust.tri_root_spans_two_isas
+#print axioms SCTriRootCrossISATrust.triangle_nine_edges_commute
+#print axioms SCTriRootCrossISATrust.one_byte_sabotage_refutes_triangle
+#print axioms SCTriRootCrossISATrust.single_root_trojan_masked_and_attributed
+#print axioms SCTriRootCrossISATrust.dual_x86_collusion_refused_by_arm64_unanimity
+#print axioms SCTriRootCrossISATrust.decoders_agree_all_256
+#print axioms SCTriRootCrossISATrust.malformed_uppercase_hex_refused
+#print axioms SCTriRootCrossISATrust.malformed_octal_400_refused
+
+-- Year-2 Wave-3 Pillar X: Hostile-Reviewer Metrological Compilation Arena (pure kernel).
+#print axioms SCMetrologicalCompilationArena.gum1_stationary_blindness
+#print axioms SCMetrologicalCompilationArena.refinement_only_loses_source_identity
+#print axioms SCMetrologicalCompilationArena.uncertain_seed_aliasing_collapses_variance
+#print axioms SCMetrologicalCompilationArena.pbpk_var_full_strictly_exceeds_omitted
+#print axioms SCMetrologicalCompilationArena.pbpk_covariance_omission_flips_safety_gate
+#print axioms SCMetrologicalCompilationArena.sounio_typed_collapse_gate_iff
+
+-- Year-2 Wave-3 Pillar XI: Associators for Evidence Synthesis / NMA (pure kernel).
+#print axioms SCAssociatorEvidenceSynthesis.fano_168_nonassociative_triples
+#print axioms SCAssociatorEvidenceSynthesis.fano_175_associative_triples
+#print axioms SCAssociatorEvidenceSynthesis.parenthesized_design_detected_where_bucher_is_zero
+#print axioms SCAssociatorEvidenceSynthesis.anti_hype_coplanar_loop_falsifier
+#print axioms SCAssociatorEvidenceSynthesis.constellation4_parenthesization_rupture
+
+-- Year-2 Wave-3 Pillar XII: Garden Weather Radar & Promotion Lattice (pure kernel).
+#print axioms SCGardenPromotionLattice.protected_philosophy_never_leaves_garden_or_hypothesis
+#print axioms SCGardenPromotionLattice.clinical_trajectory_requires_no_advice_boundary
+#print axioms SCGardenPromotionLattice.llm_review_only_cannot_promote
+#print axioms SCGardenPromotionLattice.llm_review_respects_admissible_ceiling
+#print axioms SCGardenPromotionLattice.parent_hash_drift_demotes_below_frozen
+#print axioms SCGardenPromotionLattice.claim_ready_iff_full_chain

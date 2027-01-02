@@ -128,6 +128,7 @@ else
     case "$path" in stdlib/*) mark stdlib; recognized=true ;; esac
     # The SCO examples and their expected stdout are scientific regression fixtures.
     case "$path" in tests/*|examples/sco_corpus/*|check_sounio.sh|scripts/ci/fusion_multiarm_twin_gate.sh) mark tests; recognized=true ;; esac
+    case "$path" in demos/year2_wave3_pillars/*|tools/garden/*|tools/nma_associator/*|scripts/ci/tri_root_cross_isa_trust_gate.sh|scripts/ci/metrological_compilation_arena_gate.sh|scripts/ci/nma_associator_benchmark_gate.sh|scripts/ci/garden_weather_radar_gate.sh|scripts/ci/sounio_year2_wave3_four_pillars_gate.sh) mark tests; recognized=true ;; esac
     case "$path" in scripts/ci/arm64_indirect_gate.sh|scripts/ci/linear_refill_gate.sh|formal/LinearRefill.lean|tests/compiler/linear_refill/*) mark compiler; recognized=true ;; esac
     case "$path" in scripts/ci/evidence_rules_gate.sh|scripts/ci/evidence_workers_gate.sh|examples/epistemic/parallel_evidence/*|examples/epistemic/runtime_evidence/*|formal/EvidenceArithmetic.lean|formal/EvidenceReach.lean|formal/EvidenceTransport.lean|formal/LiveCancellation.lean|formal/OperationalPayload.lean|formal/ParallelEvidence.lean|formal/WorkerGroup.lean|tests/compiler/finite_evidence.txt|tests/compiler/evidence_families.txt) mark compiler; recognized=true ;; esac
     case "$path" in scripts/ci/history_polynomial_gate.sh|formal/HistoryPolynomial.lean|tests/compiler/history_polynomial/*) mark compiler; recognized=true ;; esac

@@ -51,6 +51,93 @@ class LintResult:
 
 # ─── Rules ───────────────────────────────────────────────────────────────────
 
+def _find_offending_semicolons(stripped: str) -> list[int]:
+    """Return 1-based columns of semicolons outside valid [T; N]/[val; N] brackets."""
+    chars = list(stripped)
+    n = len(chars)
+    i = 0
+    in_str = False
+    in_chr = False
+    while i < n:
+        ch = chars[i]
+        if in_str:
+            if ch == "\\" and i + 1 < n:
+                chars[i] = " "
+                chars[i + 1] = " "
+                i += 2
+                continue
+            chars[i] = " "
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if in_chr:
+            if ch == "\\" and i + 1 < n:
+                chars[i] = " "
+                chars[i + 1] = " "
+                i += 2
+                continue
+            chars[i] = " "
+            if ch == "'":
+                in_chr = False
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and chars[i + 1] == "/":
+            for j in range(i, n):
+                chars[j] = " "
+            break
+        if ch == '"':
+            chars[i] = " "
+            in_str = True
+            i += 1
+            continue
+        if ch == "'":
+            chars[i] = " "
+            in_chr = True
+            i += 1
+            continue
+        i += 1
+
+    match_close = {"[": "]", "{": "}", "(": ")"}
+    bad_cols: list[int] = []
+    # Each frame: [delim, semi_count, has_tok_before, has_tok_after, semi_col]
+    stack: list[list] = []
+
+    def mark_tok() -> None:
+        if stack:
+            if stack[-1][1] == 0:
+                stack[-1][2] = True
+            else:
+                stack[-1][3] = True
+
+    for idx, ch in enumerate(chars):
+        if ch in " \t":
+            continue
+        if ch in "({[":
+            mark_tok()
+            stack.append([ch, 0, False, False, 0])
+        elif ch in ")}]":
+            if stack and match_close[stack[-1][0]] == ch:
+                frame = stack.pop()
+                if frame[0] == "[" and frame[1] == 1 and not (frame[2] and frame[3]):
+                    bad_cols.append(frame[4])
+            mark_tok()
+        elif ch == ";":
+            if stack and stack[-1][0] == "[" and stack[-1][1] == 0 and stack[-1][2]:
+                stack[-1][1] = 1
+                stack[-1][4] = idx + 1
+            else:
+                bad_cols.append(idx + 1)
+        else:
+            mark_tok()
+
+    for frame in stack:
+        if frame[0] == "[" and frame[1] == 1:
+            bad_cols.append(frame[4])
+
+    return sorted(bad_cols)
+
+
 def check_line(line: str, lineno: int, source: str) -> list[Diagnostic]:
     """Run all per-line checks. Returns a list of diagnostics."""
     diags = []
@@ -62,16 +149,17 @@ def check_line(line: str, lineno: int, source: str) -> list[Diagnostic]:
         return []
 
     # ── Rule 1: No semicolons ──────────────────────────────────────────────
-    # Allow semicolons inside string literals
-    # Strip string content before checking
-    code_no_strings = re.sub(r'"[^"]*"', '""', stripped)
-    if ";" in code_no_strings:
+    # Allow semicolons inside string/char literals, trailing line comments, and
+    # directly inside Sounio fixed-size array brackets (`[T; N]` / `[val; N]`),
+    # including nested forms like `[[f64; 2]; 2]` and `[b[0]; 4]`.
+    bad_semi_cols = _find_offending_semicolons(stripped)
+    if bad_semi_cols:
         # Exception: inside extern "C" { } blocks, inside //@ annotations
         if not content.startswith("//"):
             diags.append(Diagnostic(
                 rule="no_semicolons",
                 severity="error",
-                line=lineno, col=stripped.index(";") + 1,
+                line=lineno, col=bad_semi_cols[0],
                 message="Semicolons are not valid in Sounio.",
                 fix=stripped.replace(";", ""),
                 explanation="Remove all semicolons. Sounio has no statement terminators. "
