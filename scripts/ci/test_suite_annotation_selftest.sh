@@ -307,7 +307,7 @@ if [[ "$(uname -sm)" == "Linux x86_64" ]]; then
         seed="$ROOT_DIR/bin/souc-lean-single-x86_64"
         modular="$ROOT_DIR/bin/madaros-linux-x86_64"
         madaros_case=a1_3_release_r1_self_cancel.sio
-        seed_case=diagnostic_codes_refinement.sio
+        seed_case=lean_single_compound_assign_rejected.sio
         printf '%s\n' "tests/run-pass/$madaros_case" "tests/compile-fail/$seed_case" \
             tests/run-pass/hello.sio > "$TMP/family.list"
         log="$TMP/family.log"

@@ -1,14 +1,9 @@
 #!/usr/bin/env bash
 # Pireus material tests that need argv are RUN, with their argv.
 #
-# tests/stdlib/hardware/test_pireus_*.sio.args names, one per line, the
-# evidence and tamper fixtures a test ingests (get_arg(0..n)). The run-pass
-# harness (scripts/dev/run_sio_test_suite.sh) has no argv channel: `souc run`
-# takes exactly one argument. Run there, these tests can only print their usage
-# line or return their own arg_count() refusal (rc 2 / rc 100) -- which is what
-# the full suite measured on #2821. So the harness type-checks them
-# (//@ check-only) and this gate executes them the way they were written:
-# compile once, run the ELF with the sidecar's arguments, require rc 0.
+# Sidecars name one input per line. Exercise the compiled ELF directly with
+# and without argv. Set PIREUS_VENDOR_DIR to a directory containing intel.pdf
+# and xed.txt for a mandatory, hash-checked replay without global /tmp files.
 #
 # Selection is by sidecar, not by a list in this script: every
 # test_pireus_*.sio with a .args file is run unless its header declares
@@ -41,30 +36,36 @@ for args in tests/stdlib/hardware/test_pireus_*.sio.args; do
     printf 'PIREUS_ARGV_SKIP %s (declares //@ known-failure)\n' "$tag"
     continue
   fi
-  # `//@ requires: vendor-material`: the sidecar names third-party material the
-  # repository cannot carry (vendor PDFs, datafiles). Skip, naming the missing
-  # path, when it is absent; run as usual when every path is present (#2820).
+  vendor=false
   if head -n 20 "$src" | grep -qE '^//@ *requires: *vendor-material'; then
-    vm_missing=""
-    while IFS= read -r a || [[ -n "$a" ]]; do
-      [[ -z "$a" ]] && continue
-      if [[ ! -e "$a" ]]; then vm_missing="$a"; break; fi
-    done < "$args"
-    if [[ -n "$vm_missing" ]]; then
-      printf 'PIREUS_ARGV_SKIP %s (requires: vendor-material, not in the repo: %s)\n' "$tag" "$vm_missing"
-      continue
-    fi
+    vendor=true
   fi
-  selected=$((selected + 1))
   argv=()
   while IFS= read -r a || [[ -n "$a" ]]; do
     [[ -z "$a" ]] && continue
-    if [[ ! -e "$a" ]]; then
+    digest=""
+    case "$a" in
+      /tmp/intel-sdm-vol-2c-326018-092.pdf)
+        digest=939c9543ff98eefb80f5c5a517bf6f08e864497ea8e032334849f3e39a7b3b07
+        [[ -z "${PIREUS_VENDOR_DIR:-}" ]] || a="$PIREUS_VENDOR_DIR/intel.pdf" ;;
+      /tmp/pireus-xed-v2026.08.23-20260827/datafiles/avx512f/avx512-foundation-isa.xed.txt)
+        digest=e9bc0522be4c1a3a3d938eab334c47e306fe759cccf376b9dfb2b9cf7aee0038
+        [[ -z "${PIREUS_VENDOR_DIR:-}" ]] || a="$PIREUS_VENDOR_DIR/xed.txt" ;;
+    esac
+    if [[ ! -f "$a" ]]; then
+      if $vendor && [[ -n "$digest" && -z "${PIREUS_VENDOR_DIR:-}" ]]; then
+        printf 'PIREUS_ARGV_SKIP %s (requires: vendor-material, not in the repo: %s)\n' "$tag" "$a"
+        continue 2
+      fi
       printf 'PIREUS_ARGV_FAIL %s: sidecar names a missing file: %s\n' "$tag" "$a" >&2
+      failed=$((failed + 1)); continue 2
+    fi
+    if [[ -n "$digest" ]] && ! printf '%s  %s\n' "$digest" "$a" | sha256sum -c -; then
       failed=$((failed + 1)); continue 2
     fi
     argv+=("$a")
   done < "$args"
+  selected=$((selected + 1))
   elf="$work/$tag.elf"
   if ! timeout "$RUN_TIMEOUT" "$SOUC" compile "$src" -o "$elf" >"$work/$tag.compile.log" 2>&1 || [[ ! -s "$elf" ]]; then
     printf 'PIREUS_ARGV_FAIL %s: did not compile\n' "$tag" >&2
@@ -90,6 +91,9 @@ done
 # Non-vacuity: #2821 brought six such tests. A glob that matches nothing
 # reports zero failures and is not a pass.
 require_min_count "$selected" 6 "argv-driven Pireus tests selected"
+if [[ -n "${PIREUS_VENDOR_DIR:-}" ]]; then
+  require_min_count "$passed" 11 "including all four material tests"
+fi
 if [[ "$failed" -ne 0 ]]; then
   gate_fail "$failed of $selected argv-driven Pireus test(s) failed"
 fi

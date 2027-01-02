@@ -19633,6 +19633,31 @@ var EXPR_TY_HASH: i64 = 0
 var LAST_ALEN: i64 = 0
 var LAST_STMT_TY: i64 = 0
 var LAST_STMT_TY_HASH: i64 = 0
+// Record the end of an actual control transfer, not just a missing value.
+// A unit call (including a user-defined panic) can still reach an if join.
+var LAST_EXIT_END: i64 = -1
+
+fn arm_tail_exits(stop: i64) -> bool with Mut, Panic, Div {
+    var end = stop
+    while end > 0 && TK[(end - 1) as usize] == 27 { end = end - 1 }
+    end == LAST_EXIT_END
+}
+
+// When then exits, else is already the current expression. Preserve its
+// shadows and channel metadata. Two exits propagate to the enclosing arm.
+fn join_after_then_exit(else_exits: bool) with Mut {
+    if else_exits { LAST_EXIT_END = EP }
+    if else_exits || LAST_STMT_HAS_VALUE == 0 || LAST_STMT_TY == 5 {
+        LAST_STMT_HAS_VALUE = 0
+        LAST_STMT_TY = 0
+        LAST_STMT_TY_HASH = 0
+    }
+    EXPR_TY = LAST_STMT_TY
+    EXPR_TY_HASH = LAST_STMT_TY_HASH
+    EXPR_IS_F64 = if EXPR_TY == 2 { 1 } else { 0 }
+    LAST_IS_LITERAL_F64 = 0
+}
+
 var CURRENT_RET_TY: i64 = 0
 var CURRENT_RET_HASH: i64 = 0
 var CURRENT_SRET_SLOT: i64 = 0
@@ -25241,6 +25266,7 @@ fn compile_primary() with IO, Mut, Panic, Div {
                     while TK[EP as usize] != 7 && TK[EP as usize] != 0 { EP = EP + 1 }
                 }
                 if TK[EP as usize] == 7 { EP = EP + 1 }
+                LAST_EXIT_END = EP
                 emit_assert_fail()
                 em(0x31); em(0xc0)
                 EXPR_IS_F64 = 0
@@ -39230,6 +39256,8 @@ fn compile_stmt() with IO, Mut, Panic, Div {
             if fsh_rn > 0 { fsh_emit_set_tag_x86(fsh_ret_tag_off(), CURRENT_FN) }
             em(0x58)
         }
+        LAST_EXIT_END = EP
+        LAST_STMT_HAS_VALUE = 0
         if KERNEL_NEXT_LANE >= 0 && CURRENT_RET_TY == 5 {
             em(0xe9)
             em32(KERNEL_NEXT_LANE - (CL + 4))
@@ -39444,6 +39472,7 @@ fn compile_stmt() with IO, Mut, Panic, Div {
             LAST_STMT_HAS_VALUE = 0; LAST_STMT_TY = 0; LAST_STMT_TY_HASH = 0
             if TK[EP as usize] == 8 { EP = EP + 1 }
             while ep_before_body_close() && TK[EP as usize] != 9 && TK[EP as usize] != 0 { compile_stmt() }
+            let il_then_exits = arm_tail_exits(EP)
             let il_then_has_value = LAST_STMT_HAS_VALUE
             let il_then_ty = LAST_STMT_TY
             let il_then_hash = LAST_STMT_TY_HASH
@@ -39463,18 +39492,24 @@ fn compile_stmt() with IO, Mut, Panic, Div {
                     LIN_SNAP_USED[(lin_base + il_lthen) as usize] = tused; LIN_SNAP_MUT[(lin_base + il_lthen) as usize] = tmov
                     il_lthen = il_lthen + 1
                 }
-                if TK[EP as usize] == 13 { compile_stmt() }
+                let il_else_if = TK[EP as usize] == 13
+                if il_else_if { compile_stmt() }
                 else {
                     LAST_STMT_HAS_VALUE = 0; LAST_STMT_TY = 0; LAST_STMT_TY_HASH = 0
                     if TK[EP as usize] == 8 { EP = EP + 1 }
                     while ep_before_body_close() && TK[EP as usize] != 9 && TK[EP as usize] != 0 { compile_stmt() }
                     if TK[EP as usize] == 9 { EP = EP + 1 }
                 }
+                let il_else_exits = arm_tail_exits(if il_else_if { EP } else { EP - 1 })
                 let il_else_has_value = LAST_STMT_HAS_VALUE
                 let il_else_ty = LAST_STMT_TY
                 let il_else_hash = LAST_STMT_TY_HASH
                 patch32(il_jmp_off, CL)
-                if il_then_has_value == 1 && il_else_has_value == 1 && il_then_ty != 5 && il_else_ty != 5 {
+                // A final ret in else must not suppress the live then path's epilogue.
+                if !il_then_exits && il_else_exits { em(0x90) }
+                if il_then_exits {
+                    join_after_then_exit(il_else_exits)
+                } else if il_then_has_value == 1 && il_then_ty != 5 && (il_else_exits || (il_else_has_value == 1 && il_else_ty != 5)) {
                     LAST_STMT_HAS_VALUE = 1; LAST_STMT_TY = il_then_ty; LAST_STMT_TY_HASH = il_then_hash
                     EXPR_TY = il_then_ty; EXPR_TY_HASH = il_then_hash
                 }
@@ -39516,6 +39551,7 @@ fn compile_stmt() with IO, Mut, Panic, Div {
         // β⁹ GTT week-6 stage-2: capture then-body's tail channel-set topology.
         let then_width = handled_float_arm(EP)
         let if_then_ch_set = EXPR_CH_SET
+        let then_exits = arm_tail_exits(EP)
         let then_has_value = LAST_STMT_HAS_VALUE
         let then_ty = LAST_STMT_TY
         var then_hash = LAST_STMT_TY_HASH
@@ -39609,7 +39645,8 @@ fn compile_stmt() with IO, Mut, Panic, Div {
                 lthen = lthen + 1
             }
             // else if: recurse into compile_stmt which handles 'if'
-            if TK[EP as usize] == 13 {
+            let else_if = TK[EP as usize] == 13
+            if else_if {
                 compile_stmt()
             } else {
                 LAST_STMT_HAS_VALUE = 0
@@ -39662,6 +39699,7 @@ fn compile_stmt() with IO, Mut, Panic, Div {
                 }
                 lchk = lchk + 1
             }
+            let else_exits = arm_tail_exits(if else_if { EP } else { EP - 1 })
             let else_has_value = LAST_STMT_HAS_VALUE
             let else_ty = LAST_STMT_TY
             let else_hash = LAST_STMT_TY_HASH
@@ -39686,14 +39724,19 @@ fn compile_stmt() with IO, Mut, Panic, Div {
                 kl16g_spill_htri(merge_h_base)
             }
             patch32(jmp_off, CL)
-            if then_has_value == 1 && else_has_value == 1 && then_ty != 5 && else_ty != 5 {
+            // A final ret in else must not suppress the live then path's epilogue.
+            if !then_exits && else_exits { em(0x90) }
+            if then_exits {
+                join_after_then_exit(else_exits)
+                EXPR_CH_SET = if_cond_ch_set | if_then_ch_set | if_else_ch_set
+            } else if then_has_value == 1 && then_ty != 5 && (else_exits || (else_has_value == 1 && else_ty != 5)) {
                 // After a control-flow join rax may come from either arm.
                 LAST_IS_LITERAL_F64 = 0
-                if then_ty == 0 && else_ty == 0 && knowledge_hash_is(then_hash) && knowledge_hash_is(else_hash)
+                if !else_exits && then_ty == 0 && else_ty == 0 && knowledge_hash_is(then_hash) && knowledge_hash_is(else_hash)
                     && ty_eq(0, else_hash, 0, then_hash) {
                     then_hash = else_hash
                 }
-                if ty_eq(then_ty, then_hash, else_ty, else_hash) == false {
+                if !else_exits && ty_eq(then_ty, then_hash, else_ty, else_hash) == false {
                     tc_error_hard(EP - 1, "if arm type does not match else arm")
                 }
                 LAST_STMT_HAS_VALUE = 1
@@ -39709,7 +39752,7 @@ fn compile_stmt() with IO, Mut, Panic, Div {
                 // KL-16e/16g: FO join slots stay. Hessian triangle points at
                 // merge_h_base + index (H00 is index 0, same slot as merge_h00).
                 if do_shadow_merge == 1 {
-                    if then_v >= 0 || else_v >= 0 { EXPR_VSHADOW = merge_v } else { EXPR_VSHADOW = -1 }
+                    if then_v >= 0 || (!else_exits && else_v >= 0) { EXPR_VSHADOW = merge_v } else { EXPR_VSHADOW = -1 }
                     EXPR_SSHADOW = merge_s0
                     EXPR_SSHADOW_1 = merge_s1
                     EXPR_SSHADOW_2 = merge_s2
@@ -50496,6 +50539,7 @@ fn compile_primary_a64() with IO, Mut, Panic, Div {
                     while TK[EP as usize] != 7 && TK[EP as usize] != 0 { EP = EP + 1 }
                 }
                 if TK[EP as usize] == 7 { EP = EP + 1 }
+                LAST_EXIT_END = EP
                 emit_assert_fail_a64()
                 em32(0xD2800000)
                 EXPR_IS_F64 = 0
@@ -56115,6 +56159,8 @@ fn compile_stmt_a64_body() with IO, Mut, Panic, Div {
             em32(0xF900016A)
             emit_pop_x0_a64()  // ldr x0, [sp], #16 (restore return value)
         }
+        LAST_EXIT_END = EP
+        LAST_STMT_HAS_VALUE = 0
         // Restore sp from the frame pointer so any transient expression-stack
         // imbalance cannot make the epilogue pop x29/x30 from the wrong address.
         em32(0x910003BF)  // mov sp, x29
@@ -56259,6 +56305,7 @@ fn compile_stmt_a64_body() with IO, Mut, Panic, Div {
             LAST_STMT_HAS_VALUE = 0; LAST_STMT_TY = 0; LAST_STMT_TY_HASH = 0
             if TK[EP as usize] == 8 { EP = EP + 1 }
             while ep_before_body_close() && TK[EP as usize] != 9 && TK[EP as usize] != 0 { compile_stmt_a64() }
+            let il_then_exits = arm_tail_exits(EP)
             let il_then_has_value = LAST_STMT_HAS_VALUE
             let il_then_ty = LAST_STMT_TY; let il_then_hash = LAST_STMT_TY_HASH
             if TK[EP as usize] == 9 { EP = EP + 1 }
@@ -56275,17 +56322,23 @@ fn compile_stmt_a64_body() with IO, Mut, Panic, Div {
                     LIN_SNAP_USED[(lin_base + il_lt) as usize] = tu; LIN_SNAP_MUT[(lin_base + il_lt) as usize] = tm
                     il_lt = il_lt + 1
                 }
-                if TK[EP as usize] == 13 { compile_stmt_a64() }
+                let il_else_if = TK[EP as usize] == 13
+                if il_else_if { compile_stmt_a64() }
                 else {
                     LAST_STMT_HAS_VALUE = 0; LAST_STMT_TY = 0; LAST_STMT_TY_HASH = 0
                     if TK[EP as usize] == 8 { EP = EP + 1 }
                     while ep_before_body_close() && TK[EP as usize] != 9 && TK[EP as usize] != 0 { compile_stmt_a64() }
                     if TK[EP as usize] == 9 { EP = EP + 1 }
                 }
+                let il_else_exits = arm_tail_exits(if il_else_if { EP } else { EP - 1 })
                 let il_else_has_value = LAST_STMT_HAS_VALUE
                 let il_else_ty = LAST_STMT_TY; let il_else_hash = LAST_STMT_TY_HASH
                 patch_branch_a64(il_b_end_off, CL)
-                if il_then_has_value == 1 && il_else_has_value == 1 && il_then_ty != 5 && il_else_ty != 5 {
+                // A final ret in else must not suppress the live then path's epilogue.
+                if !il_then_exits && il_else_exits { em32(0xD503201F) }
+                if il_then_exits {
+                    join_after_then_exit(il_else_exits)
+                } else if il_then_has_value == 1 && il_then_ty != 5 && (il_else_exits || (il_else_has_value == 1 && il_else_ty != 5)) {
                     LAST_STMT_HAS_VALUE = 1; LAST_STMT_TY = il_then_ty; LAST_STMT_TY_HASH = il_then_hash
                     EXPR_TY = il_then_ty; EXPR_TY_HASH = il_then_hash
                 }
@@ -56327,6 +56380,7 @@ fn compile_stmt_a64_body() with IO, Mut, Panic, Div {
         while ep_before_body_close() && TK[EP as usize] != 9 && TK[EP as usize] != 0 { compile_stmt_a64() }
         // β⁹ GTT week-6 stage-2: capture then-body's tail channel-set topology.
         let if_then_ch_set_a = EXPR_CH_SET
+        let then_exits = arm_tail_exits(EP)
         let then_has_value = LAST_STMT_HAS_VALUE
         let then_ty = LAST_STMT_TY
         var then_hash = LAST_STMT_TY_HASH
@@ -56402,7 +56456,8 @@ fn compile_stmt_a64_body() with IO, Mut, Panic, Div {
                 LIN_SNAP_MUT[(lin_base + lthen_a) as usize] = then_moved_a
                 lthen_a = lthen_a + 1
             }
-            if TK[EP as usize] == 13 { compile_stmt_a64() }
+            let else_if = TK[EP as usize] == 13
+            if else_if { compile_stmt_a64() }
             else {
                 LAST_STMT_HAS_VALUE = 0
                 LAST_STMT_TY = 0
@@ -56449,6 +56504,7 @@ fn compile_stmt_a64_body() with IO, Mut, Panic, Div {
                 }
                 lchk_a = lchk_a + 1
             }
+            let else_exits = arm_tail_exits(if else_if { EP } else { EP - 1 })
             let else_has_value = LAST_STMT_HAS_VALUE
             let else_ty = LAST_STMT_TY
             let else_hash = LAST_STMT_TY_HASH
@@ -56464,12 +56520,17 @@ fn compile_stmt_a64_body() with IO, Mut, Panic, Div {
                 kl16g_spill_htri_a64(merge_h_base_a)
             }
             patch_branch_a64(b_end_off, CL)
-            if then_has_value == 1 && else_has_value == 1 && then_ty != 5 && else_ty != 5 {
-                if then_ty == 0 && else_ty == 0 && knowledge_hash_is(then_hash) && knowledge_hash_is(else_hash)
+            // A final ret in else must not suppress the live then path's epilogue.
+            if !then_exits && else_exits { em32(0xD503201F) }
+            if then_exits {
+                join_after_then_exit(else_exits)
+                EXPR_CH_SET = if_cond_ch_set_a | if_then_ch_set_a | if_else_ch_set_a
+            } else if then_has_value == 1 && then_ty != 5 && (else_exits || (else_has_value == 1 && else_ty != 5)) {
+                if !else_exits && then_ty == 0 && else_ty == 0 && knowledge_hash_is(then_hash) && knowledge_hash_is(else_hash)
                     && ty_eq(0, else_hash, 0, then_hash) {
                     then_hash = else_hash
                 }
-                if ty_eq(then_ty, then_hash, else_ty, else_hash) == false {
+                if !else_exits && ty_eq(then_ty, then_hash, else_ty, else_hash) == false {
                     tc_error(EP - 1, "if arm type does not match else arm")
                 }
                 LAST_STMT_HAS_VALUE = 1
@@ -56483,7 +56544,7 @@ fn compile_stmt_a64_body() with IO, Mut, Panic, Div {
                 // `Sc ∪ (S1 ∪ S2)` in formal/GradientTopology.lean §3.
                 EXPR_CH_SET = if_cond_ch_set_a | if_then_ch_set_a | if_else_ch_set_a
                 if do_shadow_merge_a == 1 {
-                    if then_v_a >= 0 || else_v_a >= 0 { EXPR_VSHADOW = merge_v_a } else { EXPR_VSHADOW = -1 }
+                    if then_v_a >= 0 || (!else_exits && else_v_a >= 0) { EXPR_VSHADOW = merge_v_a } else { EXPR_VSHADOW = -1 }
                     EXPR_SSHADOW = merge_s0_a
                     EXPR_SSHADOW_1 = merge_s1_a
                     EXPR_SSHADOW_2 = merge_s2_a
