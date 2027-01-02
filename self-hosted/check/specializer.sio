@@ -204,6 +204,13 @@ var SPEC_MENTION_SKIP: i64 = 0
 var SPEC_MENTION_EXPR_ONLY: bool = false
 var SPEC_ST_COUNT: i64 = 0
 var SPEC_ST_PTRS: [i64; 256] = [0; 256]
+// Exact constructor identity for this specialization pass. Use the same
+// lifetime and slots as the emitted struct list, never a textual prefix.
+struct SpecStructOrigin {
+    instance: Name,
+    template_name: Name,
+}
+var SPEC_STRUCT_ORIGINS: [i64; 64] = [0; 64]
 var SPEC_EMITTED_HASHES: [i64; 64] = [0; 64]
 var SPEC_EMITTED_COUNT: i64 = 0
 var SPEC_EXTRA_HEAD: i64 = 0
@@ -1756,6 +1763,7 @@ fn spec_subst_stmt_list_opt(opt: Option<Box<StmtList>>, ctx: i64, targs: Option<
             let sp = heap_alloc(16384) as *mut SpecStmtStage
             let tmp = (*list).head
             (*sp).s = tmp
+            (*sp).s.projection = spec_clone_projection((*sp).s.projection,targs)
             (*sp).s.ty = spec_subst_type_opt((*sp).s.ty, ctx, targs)
             (*sp).s.expr = spec_subst_expr_opt((*sp).s.expr, ctx, targs)
             if ctx == 0 - 1 && SPEC_II_COUNT > 0 {
@@ -1780,6 +1788,133 @@ fn spec_subst_expr_list_opt(opt: Option<Box<ExprList>>, ctx: i64, targs: Option<
     }
 }
 
+// Checked field metadata belongs to one instantiation. Only immutable
+// paths may be shared between clones of a generic function.
+fn spec_clone_pattern(source: Pattern) -> Pattern with Mut, Panic, Div, Alloc {
+    var pat = source
+    pat.pat_fields = spec_clone_pattern_fields(source.pat_fields)
+    pat.sub_patterns = spec_clone_pattern_list(source.sub_patterns)
+    pat
+}
+
+fn spec_clone_pattern_fields(fields: Option<Box<PatFieldList>>) -> Option<Box<PatFieldList>> with Mut, Panic, Div, Alloc {
+    match fields {
+        None => None
+        Some(node) => {
+            let field = PatField {
+                binding: None,
+                name: (*node).head.name,
+                pattern: spec_clone_pattern((*node).head.pattern),
+            }
+            Some(Box::new(PatFieldList { head: field, tail: spec_clone_pattern_fields((*node).tail) }))
+        }
+    }
+}
+
+fn spec_clone_pattern_list(patterns: Option<Box<PatternList>>) -> Option<Box<PatternList>> with Mut, Panic, Div, Alloc {
+    match patterns {
+        None => None
+        Some(node) => {
+            let pat = spec_clone_pattern((*node).head)
+            Some(Box::new(PatternList { head: pat, tail: spec_clone_pattern_list((*node).tail) }))
+        }
+    }
+}
+
+// Multi-module lowering rebuilds the item spine after checking. Associate
+// each arm with the original boxed syntax and the full type argument key.
+// Keep only the pattern and annotations from checking. Rebuild guards and
+// bodies independently, since the lowering merge excludes dependency mains.
+struct SpecCheckedArm {
+    source: i64,
+    args: string,
+    checked: i64,
+    replay: i64,
+    next: i64,
+}
+
+var SPEC_ARM_PHASE: i64 = 0
+var SPEC_ARM_HEAD: i64 = 0
+var SPEC_ARM_MISSING: bool = false
+
+pub fn spec_arm_begin() with Mut {
+    SPEC_ARM_HEAD = 0
+    SPEC_ARM_MISSING = false
+    SPEC_ARM_PHASE = 1
+}
+
+pub fn spec_arm_replay() with Mut { SPEC_ARM_PHASE = 2 }
+
+pub fn spec_arm_finish() -> bool with Mut {
+    SPEC_ARM_PHASE = 0
+    SPEC_ARM_HEAD = 0
+    !SPEC_ARM_MISSING
+}
+
+// Keys that follow a clone and pointers read back during replay must
+// both be addresses. A direct Box-to-i64 cast gives a handle in Gen2.
+fn spec_checked_peer(source: i64, target: i64, targs: Option<Box<TypeExprList>>) -> i64 with Mut, Panic, Div, Alloc {
+    if SPEC_ARM_PHASE == 0 { return 0 }
+    let key = spec_fn_args_key(targs)
+    if str_len(key) == 0 {
+        SPEC_ARM_MISSING = true
+        return 0
+    }
+    // spec_finish_fn_item can rebuild an already specialized body to
+    // rename its calls. Follow that clone on each pass. Its pointer differs
+    // between passes and its empty type arguments cannot identify it.
+    var cur = SPEC_ARM_HEAD
+    while cur != 0 {
+        let entry = cur as *mut SpecCheckedArm
+        if SPEC_ARM_PHASE == 1 {
+            if (*entry).checked == source {
+                (*entry).checked = target
+                return 0
+            }
+        } else if (*entry).replay == source || ((*entry).source == source && str_eq((*entry).args,key)) {
+            (*entry).replay = target
+            return (*entry).checked
+        }
+        cur = (*entry).next
+    }
+    if SPEC_ARM_PHASE == 1 {
+        let entry = Box::new(SpecCheckedArm {
+            source: source, args: key, checked: target,
+            replay: 0, next: SPEC_ARM_HEAD,
+        })
+        SPEC_ARM_HEAD = (entry as *mut SpecCheckedArm) as i64
+        return 0
+    }
+    SPEC_ARM_MISSING = true
+    0
+}
+
+fn spec_transfer_arm(source: i64, target: *mut MatchArmList, targs: Option<Box<TypeExprList>>) with Mut, Panic, Div, Alloc {
+    let peer = spec_checked_peer(source,target as i64,targs)
+    if peer == 0 { return }
+    let node = peer as *mut MatchArmList
+    (*target).subject_binding = (*node).subject_binding
+    (*target).result_binding = (*node).result_binding
+    (*target).checked_unit_enum = (*node).checked_unit_enum
+    (*target).head.pattern = (*node).head.pattern
+}
+
+fn spec_clone_projection(opt: Option<Box<CheckedBinding>>, targs: Option<Box<TypeExprList>>) -> Option<Box<CheckedBinding>> with Mut, Panic, Div, Alloc {
+    match opt {
+        None => None
+        Some(binding) => {
+            let clone = Box::new(*binding)
+            let peer = spec_checked_peer((binding as *mut CheckedBinding) as i64,(clone as *mut CheckedBinding) as i64,targs)
+            if peer != 0 {
+                let target = clone as *mut CheckedBinding
+                let checked = peer as *mut CheckedBinding;
+                *target = *checked
+            }
+            Some(clone)
+        }
+    }
+}
+
 fn spec_subst_match_arm_list_opt(opt: Option<Box<MatchArmList>>, ctx: i64, targs: Option<Box<TypeExprList>>) -> Option<Box<MatchArmList>> with Mut, Panic, Div, Alloc {
     match opt {
         None => None
@@ -1789,12 +1924,17 @@ fn spec_subst_match_arm_list_opt(opt: Option<Box<MatchArmList>>, ctx: i64, targs
             (*q).e = tmp
             spec_subst_expr_mut(q, ctx, targs)
             let new_arm = MatchArm {
-                pattern: (*list).head.pattern,
+                pattern: spec_clone_pattern((*list).head.pattern),
                 guard: spec_subst_expr_opt((*list).head.guard, ctx, targs),
                 body: (*q).e,
                 span: (*list).head.span,
             }
-            Some(Box::new(MatchArmList { head: new_arm, tail: spec_subst_match_arm_list_opt((*list).tail, ctx, targs) }))
+            let result = Box::new(MatchArmList {
+                result_binding: None, subject_binding: None, checked_unit_enum: false,
+                head: new_arm, tail: spec_subst_match_arm_list_opt((*list).tail, ctx, targs),
+            })
+            spec_transfer_arm((list as *mut MatchArmList) as i64,result as *mut MatchArmList,targs)
+            Some(result)
         }
     }
 }
@@ -1895,7 +2035,7 @@ fn spec_get_or_create_struct_instance(st_idx: i64, base: Name, targs: Option<Box
     // silently sharing one emitted struct.
     if spec_name_is_empty(mangled) { return base }
     if spec_emitted_has(mangled) { return mangled }
-    if !spec_emitted_push(mangled) { return base }
+    if !spec_emitted_push(mangled,base) { return base }
     // MI owner: queue this instance's impls (emitted after the scan by
     // spec_mi_process_instances; never from inside this deep call).
     if st_idx >= 0 && st_idx < 256 && SPEC_ST_HAS_MI[st_idx as usize] {
@@ -1956,8 +2096,23 @@ fn spec_emitted_has(n: Name) -> bool with Mut, Panic, Div {
     false
 }
 
-fn spec_emitted_push(n: Name) -> bool with Mut, Panic, Div {
+pub fn spec_struct_instance_of(instance: Name, template_name: Name) -> bool with Mut, Panic, Div {
+    let h = ast_name_hash(instance)
+    var i: i64 = 0
+    while i < SPEC_EMITTED_COUNT {
+        if SPEC_EMITTED_HASHES[i as usize] == h {
+            let entry = SPEC_STRUCT_ORIGINS[i as usize] as *mut SpecStructOrigin
+            return name_eq((*entry).instance,instance) && name_eq((*entry).template_name,template_name)
+        }
+        i = i + 1
+    }
+    false
+}
+
+fn spec_emitted_push(n: Name, base: Name) -> bool with Mut, Panic, Div, Alloc {
     if SPEC_EMITTED_COUNT < 64 {
+        let ptr = Box::new(SpecStructOrigin { instance:n, template_name:base })
+        SPEC_STRUCT_ORIGINS[SPEC_EMITTED_COUNT as usize] = (ptr as *mut SpecStructOrigin) as i64
         SPEC_EMITTED_HASHES[SPEC_EMITTED_COUNT as usize] = ast_name_hash(n)
         SPEC_EMITTED_COUNT = SPEC_EMITTED_COUNT + 1
         return true

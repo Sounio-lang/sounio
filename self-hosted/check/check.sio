@@ -25,7 +25,7 @@ use check::units::*
 use check::traits::*
 use check::ownership::*
 use check::hyper::{check_hyper_binary}
-use check::specializer::{spec_infer_call_type_args, spec_literal_scalar_type, spec_type_arg_is_scalar}
+use check::specializer::{spec_struct_instance_of, spec_infer_call_type_args, spec_literal_scalar_type, spec_type_arg_is_scalar}
 use check::compat::*
 use check::invariance::*
 use check::epistemic::*
@@ -5015,8 +5015,7 @@ fn checker_check_contest_expr_expected_mut(c: *mut Checker, e: Expr, expected_co
             if (*subject_expr).kind == ExprKind::ExprIdent {
                 subject_ty = type_env_lookup(&(*c).env, (*subject_expr).name)
             } else {
-                checker_note_type_error_mut(c)
-                return ty_error()
+                subject_ty = checker_check_expr_inplace(c,*subject_expr)
             }
         }
         None => {
@@ -16242,6 +16241,94 @@ fn checker_match_projection(ex: Expr) -> bool with Mut, Panic, Div, Alloc {
         ex.kind == ExprKind::ExprBoolFalse
 }
 
+// A failed test leaves the whole scrutinee available. A guarded arm
+// cannot discharge the obligation on the fall-through edge.
+fn checker_product_fallback(p: &Pattern) -> bool with Mut, Panic, Div, Alloc, IO {
+    if (*p).kind == PatternKind::PatWildcard { return true }
+    if (*p).kind == PatternKind::PatBinding { return true }
+    if (*p).kind != PatternKind::PatStruct { return false }
+    var rest = (*p).pat_fields
+    while true {
+        match rest {
+            Some(f) => {
+                if !checker_product_fallback(&(*f).head.pattern) { return false }
+                rest = (*f).tail
+            }
+            None => break
+        }
+    }
+    true
+}
+
+// Two unguarded arms cover a Boolean split when each has exactly one
+// test and they disagree at the same field path, regardless of order.
+fn checker_opposite_tests(p: &Pattern, q: &Pattern) -> bool with Mut, Panic, Div, Alloc, IO {
+    if (*p).kind == PatternKind::PatBoolTrue { return (*q).kind == PatternKind::PatBoolFalse }
+    if (*p).kind == PatternKind::PatBoolFalse { return (*q).kind == PatternKind::PatBoolTrue }
+    if (*p).kind != PatternKind::PatStruct || (*q).kind != PatternKind::PatStruct { return false }
+    var left = (*p).pat_fields
+    var right = (*q).pat_fields
+    var key = empty_name()
+    var found = false
+    while true {
+        match left {
+            Some(a) => {
+                if !checker_product_fallback(&(*a).head.pattern) {
+                    if key.len != 0 { return false }
+                    key = (*a).head.name
+                    while true {
+                        match right {
+                            Some(b) => {
+                                if !checker_product_fallback(&(*b).head.pattern) {
+                                    if found || !name_eq((*b).head.name,key) { return false }
+                                    if !checker_opposite_tests(&(*a).head.pattern,&(*b).head.pattern) { return false }
+                                    found = true
+                                }
+                                right = (*b).tail
+                            }
+                            None => break
+                        }
+                    }
+                }
+                left = (*a).tail
+            }
+            None => break
+        }
+    }
+    found
+}
+
+fn checker_product_covered(env: &TypeEnv, arms: Option<Box<MatchArmList> >) -> bool with Mut, Panic, Div, Alloc, IO {
+    var left = arms
+    while true {
+        match left {
+            Some(a) => {
+                if expr_opt_get((*a).head.guard) == 0 as *mut Expr {
+                    let pat = (*a).head.pattern
+                    if pat.kind == PatternKind::PatStruct {
+                        if checker_product_fallback(&pat) { return true }
+                    } else if checker_pattern_irrefutable(env,pat) { return true }
+                    var right = (*a).tail
+                    while true {
+                        match right {
+                            Some(b) => {
+                                // A guard can mutate the subject before the next test.
+                                if expr_opt_get((*b).head.guard) != 0 as *mut Expr { break }
+                                if checker_opposite_tests(&(*a).head.pattern,&(*b).head.pattern) { return true }
+                                right = (*b).tail
+                            }
+                            None => break
+                        }
+                    }
+                }
+                left = (*a).tail
+            }
+            None => break
+        }
+    }
+    false
+}
+
 fn checker_check_match_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
     // Scrutinee via the *mut spine (faithful to check_match_expr's self.check_opt_expr(e.left)).
     let saved_match_ctx = CHECK_EXPECTED_MONO_ENUM_IDX
@@ -16257,7 +16344,20 @@ fn checker_check_match_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
     let before = borrow_loop_entry(&(*c).borrows)
     let rewind = checker_record_exit((*c).fn_sigs, &(*c).borrows, before)
     var paths = before
-    if checker_scalar_match_may_miss(e.arms, scrut_ty) { paths = rewind }
+    let owner = call_ref_inner_or_self(scrut_ty)
+    // Every selector has a miss edge unless its coverage is proved.
+    // User enums have a separate exhaustive variant check below. Standard
+    // sums also need coverage when only the result is linear.
+    var may_miss = false
+    if checker_scrut_user_enum_idx_inplace(c,scrut_ty) < 0 && !checker_product_covered(&(*c).env,e.arms) {
+        if owner.kind == TypeKind::TyNamed && (name_eq_lit(owner.name,"Option") || name_eq_lit(owner.name,"Result")) {
+            // Linear sums already require exhaustive variants (E280).
+            may_miss = !checker_is_linear_type_inplace(c,owner) && checker_standard_sum_missing(e.arms,owner) > 0
+        } else {
+            may_miss = true
+        }
+    }
+    if may_miss { paths = rewind }
     var cursor = e.arms
     var result_ty = ty_unit()
     var seen_first = false
@@ -16358,6 +16458,11 @@ fn checker_check_match_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
             None => break
         }
     }
+    // An unmatched path cannot supply a linear result, even for a
+    // copyable input. Check after the arm join, including leading never arms.
+    if may_miss && (checker_is_strict_linear_type_inplace(c,scrut_ty) || checker_is_strict_linear_type_inplace(c,result_ty)) {
+        checker_report_error_at_inplace(c,e.span,477,0,0,0)
+    }
     if result_ty.kind == TypeKind::TyKnowledge {
         checker_ns_trace_emit("match_join", result_ty.noise_set_id)
     }
@@ -16372,30 +16477,34 @@ fn checker_check_match_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
     }
     CHECK_EXPECTED_MONO_ENUM_IDX = saved_match_ctx
     if paths.seen_exit && result_ty.kind == TypeKind::TyNever { return ty_unit() }
+    checker_note_match_result((*c).enums,e.arms,scrut_ty,result_ty)
     result_ty
 }
 
 // KL-20: a pattern that matches every value of its type: `_`, a binding that is
 // not a module-level constant, or a tuple of such.
-fn checker_pattern_is_irrefutable_inplace(c: *mut Checker, pat: Pattern) -> bool with Mut, Panic, Div, Alloc, IO {
+fn checker_pattern_irrefutable(env: &TypeEnv, pat: Pattern) -> bool with Mut, Panic, Div, Alloc, IO {
     if pat.kind == PatternKind::PatWildcard {
         return true
     }
     if pat.kind == PatternKind::PatBinding {
-        return !checker_pattern_names_global_const_inplace(c, pat.name)
+        return !checker_pattern_global(env, pat.name)
     }
     if pat.kind == PatternKind::PatTuple {
-        return checker_pattern_list_all_irrefutable_inplace(c, pat.sub_patterns)
+        return checker_patterns_irrefutable(env, pat.sub_patterns, true)
     }
     false
 }
 
-fn checker_pattern_list_all_irrefutable_inplace(c: *mut Checker, opt: Option<Box<PatternList> >) -> bool with Mut, Panic, Div, Alloc, IO {
+fn checker_patterns_irrefutable(env: &TypeEnv, opt: Option<Box<PatternList> >, tuple: bool) -> bool with Mut, Panic, Div, Alloc, IO {
     var cur = opt
     while true {
         match cur {
             Some(list) => {
-                if !checker_pattern_is_irrefutable_inplace(c, (*list).head) {
+                // A tuple element introduces a local, even when the
+                // same name denotes a constant at the top of a pattern.
+                let binder = tuple && (*list).head.kind == PatternKind::PatBinding
+                if !binder && !checker_pattern_irrefutable(env, (*list).head) {
                     return false
                 }
                 cur = (*list).tail
@@ -16406,12 +16515,12 @@ fn checker_pattern_list_all_irrefutable_inplace(c: *mut Checker, opt: Option<Box
     true
 }
 
-fn checker_pat_field_list_all_irrefutable_inplace(c: *mut Checker, opt: Option<Box<PatFieldList> >) -> bool with Mut, Panic, Div, Alloc, IO {
+fn checker_pat_fields_irrefutable(env: &TypeEnv, opt: Option<Box<PatFieldList> >) -> bool with Mut, Panic, Div, Alloc, IO {
     var cur = opt
     while true {
         match cur {
             Some(list) => {
-                if !checker_pattern_is_irrefutable_inplace(c, (*list).head.pattern) {
+                if !checker_pattern_irrefutable(env, (*list).head.pattern) {
                     return false
                 }
                 cur = (*list).tail
@@ -16427,28 +16536,28 @@ fn checker_pat_field_list_all_irrefutable_inplace(c: *mut Checker, opt: Option<B
 // or-pattern covers it when one alternative does. Conservative: a variant split
 // across several arms by refutable sub-patterns (`V(0)`, `V(_)` aside) counts
 // as uncovered, so such a match needs a final `_` arm.
-fn checker_pattern_covers_variant_inplace(c: *mut Checker, pat: Pattern, vname: Name) -> bool with Mut, Panic, Div, Alloc, IO {
-    if checker_pattern_is_irrefutable_inplace(c, pat) {
+fn checker_pattern_covers_variant(env: &TypeEnv, pat: Pattern, vname: Name) -> bool with Mut, Panic, Div, Alloc, IO {
+    if checker_pattern_irrefutable(env, pat) {
         return true
     }
     if pat.kind == PatternKind::PatEnum {
         if !name_eq(checker_copy_string_list_tail_to_name(pat.path.segments), vname) {
             return false
         }
-        return checker_pattern_list_all_irrefutable_inplace(c, pat.sub_patterns)
+        return checker_patterns_irrefutable(env, pat.sub_patterns, false)
     }
     if pat.kind == PatternKind::PatStruct {
         if !name_eq(checker_copy_string_list_tail_to_name(pat.path.segments), vname) {
             return false
         }
-        return checker_pat_field_list_all_irrefutable_inplace(c, pat.pat_fields)
+        return checker_pat_fields_irrefutable(env, pat.pat_fields)
     }
     if pat.kind == PatternKind::PatOr {
         var cur = pat.sub_patterns
         while true {
             match cur {
                 Some(list) => {
-                    if checker_pattern_covers_variant_inplace(c, (*list).head, vname) {
+                    if checker_pattern_covers_variant(env, (*list).head, vname) {
                         return true
                     }
                     cur = (*list).tail
@@ -16477,7 +16586,11 @@ fn checker_standard_sum_missing(arms: Option<Box<MatchArmList> >, ty: TypeEntry)
             Some(node) => {
                 let pat = (*node).head.pattern
                 match (*node).head.guard {
-                    Some(_) => {}
+                    Some(_) => {
+                        // A failed guard can change the tag tested by later arms.
+                        seen_left = false
+                        seen_right = false
+                    }
                     None => {
                         if pat.kind == PatternKind::PatWildcard { return 0 }
                         if pat.kind == PatternKind::PatBinding && !ast_is_global_const_name(pat.name) { return 0 }
@@ -16493,6 +16606,7 @@ fn checker_standard_sum_missing(arms: Option<Box<MatchArmList> >, ty: TypeEntry)
                             }
                             if total && name_eq(tag, left) { seen_left = true }
                             if total && name_eq(tag, right) { seen_right = true }
+                            if seen_left && seen_right { return 0 }
                         }
                     }
                 }
@@ -16507,18 +16621,8 @@ fn checker_standard_sum_missing(arms: Option<Box<MatchArmList> >, ty: TypeEntry)
     missing
 }
 
-// Every user enum variant needs an exhaustive arm or an unconditional catch-all.
-fn checker_check_enum_match_exhaustive_inplace(c: *mut Checker, e: Expr, scrut_ty: TypeEntry) with Mut, Panic, Div, Alloc, IO {
-    let enum_idx = checker_scrut_user_enum_idx_inplace(c, scrut_ty)
-    if enum_idx < 0 {
-        let owner = call_ref_inner_or_self(scrut_ty)
-        if checker_is_linear_type_inplace(c, owner) {
-            let missing_builtin = checker_standard_sum_missing(e.arms, owner)
-            if missing_builtin > 0 { checker_report_error_at_inplace(c, e.span, 280, missing_builtin, 0, 0) }
-        }
-        return
-    }
-    let ei = enum_table_get((*c).enums, enum_idx)
+fn checker_missing_in_segment(env: &TypeEnv, enums: *mut EnumTable, enum_idx: i64, arms: Option<Box<MatchArmList> >) -> i64 with Mut, Panic, Div, Alloc, IO {
+    let ei = enum_table_get(enums, enum_idx)
     var missing: i64 = 0
     var vcur = ei.variants
     while true {
@@ -16526,16 +16630,12 @@ fn checker_check_enum_match_exhaustive_inplace(c: *mut Checker, e: Expr, scrut_t
             Some(vl) => {
                 let vname = (*vl).head.name
                 var covered = false
-                var acur = e.arms
+                var acur = arms
                 while !covered {
                     match acur {
                         Some(al) => {
-                            var guarded = false
-                            match (*al).head.guard {
-                                Some(_) => { guarded = true }
-                                None => {}
-                            }
-                            if !guarded && checker_pattern_covers_variant_inplace(c, (*al).head.pattern, vname) {
+                            if expr_opt_get((*al).head.guard) != 0 as *mut Expr { break }
+                            if checker_pattern_covers_variant(env, (*al).head.pattern, vname) {
                                 covered = true
                             }
                             acur = (*al).tail
@@ -16551,6 +16651,40 @@ fn checker_check_enum_match_exhaustive_inplace(c: *mut Checker, e: Expr, scrut_t
             None => break
         }
     }
+    missing
+}
+
+// Tags seen on opposite sides of a guard need not describe the same
+// value. One contiguous unguarded segment must cover every variant.
+fn checker_missing_variants(env: &TypeEnv, enums: *mut EnumTable, enum_idx: i64, arms: Option<Box<MatchArmList> >) -> i64 with Mut, Panic, Div, Alloc, IO {
+    var missing = checker_missing_in_segment(env,enums,enum_idx,arms)
+    var cur = arms
+    while missing > 0 {
+        match cur {
+            Some(node) => {
+                if expr_opt_get((*node).head.guard) != 0 as *mut Expr {
+                    missing = checker_missing_in_segment(env,enums,enum_idx,(*node).tail)
+                }
+                cur = (*node).tail
+            }
+            None => break
+        }
+    }
+    missing
+}
+
+// Every user enum variant needs an exhaustive arm or an unconditional catch-all.
+fn checker_check_enum_match_exhaustive_inplace(c: *mut Checker, e: Expr, scrut_ty: TypeEntry) with Mut, Panic, Div, Alloc, IO {
+    let enum_idx = checker_scrut_user_enum_idx_inplace(c, scrut_ty)
+    if enum_idx < 0 {
+        let owner = call_ref_inner_or_self(scrut_ty)
+        if checker_is_linear_type_inplace(c, owner) {
+            let missing_builtin = checker_standard_sum_missing(e.arms, owner)
+            if missing_builtin > 0 { checker_report_error_at_inplace(c, e.span, 280, missing_builtin, 0, 0) }
+        }
+        return
+    }
+    let missing = checker_missing_variants(&(*c).env,(*c).enums,enum_idx,e.arms)
     if missing > 0 {
         checker_report_error_at_inplace(c, e.span, 280, missing, 0, 0)
     }
@@ -20754,46 +20888,17 @@ fn checker_struct_visible_inplace(c: *mut Checker, struct_idx: i64) -> bool with
 }
 
 fn checker_field_visible_inplace(c: *mut Checker, struct_idx: i64, field_name: Name) -> bool with Mut, Panic, Div, Alloc, IO {
-    let si = struct_table_get((*c).structs, struct_idx)
-    if field_info_list_is_pub(si.fields, field_name) {
-        return true
-    }
-    // An impl of the struct sees its private fields only inside the module that
-    // defines the struct. Matching the impl target by name alone let any program
-    // declare `impl S { fn forge() -> S { S { .. } } }` for an imported S and
-    // build or read private fields from outside, which undid every constructor-only
-    // guarantee (capability tokens, sealed models). Same-module impls are covered
-    // by the module-id test below as well.
-    let impl_ty = (*c).current_impl_type
-    if impl_ty.kind == TypeKind::TyNamed && name_eq(impl_ty.name, si.name)
-        && si.defining_module_id == (*c).current_module_id {
-        return true
-    }
-    // Match the module-ID fast path used for functions, structs and enums.
-    // Keep path comparison for callers that only supply module paths.
-    if si.defining_module_id == (*c).current_module_id {
-        return true
-    }
-    // Copilot review (PR #2515), comment 4109848820: this now matches
-    // checker_fn_sig_visible_inplace/checker_struct_visible_inplace/
-    // checker_enum_visible_inplace's identical rule -- a real, valid
-    // module-id mismatch is authoritative and must not fall through to a
-    // path check that reads empty on the module_map/specialized path.
-    // tests/run-pass/{gen_dep_summary_min,madaros_module_qualified_generic_call}.sio
-    // used to read GBig<F>'s `c`/`bits` fields as non-pub, relying on
-    // exactly the bypass this whole review is closing; both fields are
-    // now `pub` (stdlib/testmod/gen_big.sio) so this tightening does not
-    // regress them. Depends on spec_make_struct_item propagating the
-    // template's real visibility (see its own comment).
-    if si.defining_module_id >= 0 && (*c).current_module_id >= 0 {
-        return false
-    }
-    visibility_allows_access(
-        visibility_private(),
-        si.defining_module,
-        (*c).current_module,
-        (*c).crate_root,
-    )
+    checker_field_visible_from((*c).structs,struct_idx,field_name,(*c).current_module_id,(*c).current_module,(*c).crate_root)
+}
+
+fn checker_field_visible_from(st: *mut StructTable, struct_idx: i64, field_name: Name, module_id: i64, current: AstPath, root: AstPath) -> bool with Mut, Panic, Div, Alloc, IO {
+    let si = struct_table_get(st,struct_idx)
+    if field_info_list_is_pub(si.fields,field_name) { return true }
+    // An impl only has private access in its owner's defining module.
+    // A known module ID takes precedence over empty specialized paths.
+    if si.defining_module_id == module_id { return true }
+    if si.defining_module_id >= 0 && module_id >= 0 { return false }
+    visibility_allows_access(visibility_private(),si.defining_module,current,root)
 }
 
 fn checker_enum_visible_inplace(c: *mut Checker, enum_idx: i64) -> bool with Mut, Panic, Div, Alloc, IO {
@@ -29248,6 +29353,30 @@ fn epi40_check_call_post_args_inplace(c: *mut Checker, e: Expr) with Mut, Panic,
     }
 }
 
+// Never send user blocks through the legacy by-value match and let
+// walkers. Infer the acquisition path once, before attaching metadata.
+fn checker_lift_knowledge_inplace(c: *mut Checker, e: Expr, expected: TypeEntry) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
+    let k = checker_check_opt_expr_inplace(c,expr_list_head(e.args))
+    if k.kind != TypeKind::TyKnowledge {
+        checker_report_error_at_inplace(c,e.span,63,0,0,0)
+        return ty_error()
+    }
+    let inner = knowledge_inner(k)
+    if expected.kind != TypeKind::TyContest { return ty_contest(inner,k.epistemic_meta_id) }
+    let want = knowledge_inner(expected)
+    if !types_compatible(inner,want) {
+        checker_report_mismatch_inplace(c,e.span,1,want,inner)
+        return ty_error()
+    }
+    let id = expected.epistemic_meta_id
+    if id >= 0 && id < (*c).contests.count {
+        let info = (*c).contests.entries[id as usize]
+        (*c).contests.entries[id as usize] = contest_info_attach_span(info,e.span)
+        return ty_contest(want,id)
+    }
+    expected
+}
+
 fn checker_check_call_bridge_forms_inplace(c: *mut Checker, e: Expr) -> (bool, TypeEntry) with Mut, Panic, Div, Alloc, IO {
     let rev_res = checker_check_rev_call_inplace(c, e)
     if rev_res.0 {
@@ -29261,6 +29390,9 @@ fn checker_check_call_bridge_forms_inplace(c: *mut Checker, e: Expr) -> (bool, T
     // after the diagnostic has already printed).
     if call_expr_is_builtin_defer_action(e.left) {
         return (true, checker_check_defer_action_expr_inplace(c, e))
+    }
+    if call_expr_is_builtin_lift_knowledge(e.left) {
+        return (true, checker_lift_knowledge_inplace(c,e,ty_unknown()))
     }
     if call_expr_should_bridge_by_value(e) {
         // These calls are checked only by the by-value check_call_expr guards
@@ -32384,11 +32516,11 @@ fn checker_check_cast_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with M
 // (a value pattern) rather than a fresh binding? Only when no local of that
 // name is in scope: a local (scope_depth >= 1) shadows the constant, as in an
 // expression. Must agree with lower_match_arm_ref and lean_single.
-fn checker_pattern_names_global_const_inplace(c: *mut Checker, name: Name) -> bool with Mut, Panic, Div {
+fn checker_pattern_global(env: &TypeEnv, name: Name) -> bool with Mut, Panic, Div {
     if !ast_is_global_const_name(name) { return false }
-    var i = (*c).env.count - 1
+    var i = (*env).count - 1
     while i >= 0 {
-        let b = type_env_get_binding(&(*c).env, i)
+        let b = type_env_get_binding(env, i)
         if name_eq(b.name, name) {
             return b.scope_depth == 0
         }
@@ -32397,12 +32529,19 @@ fn checker_pattern_names_global_const_inplace(c: *mut Checker, name: Name) -> bo
     false
 }
 
+fn checker_pattern_names_global_const_inplace(c: *mut Checker, name: Name) -> bool with Mut, Panic, Div {
+    checker_pattern_global(&(*c).env,name)
+}
+
 fn checker_check_match_arm_inplace(c: *mut Checker, arm: MatchArm, scrut_ty: TypeEntry) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
     type_env_push_scope_mut(&!(*c).env)
     borrow_push_scope_mut(&!(*c).borrows)
     checker_push_const_scope_inplace(c)
     if arm.pattern.kind == PatternKind::PatBinding && checker_pattern_names_global_const_inplace(c, arm.pattern.name) {
         // #2377: value pattern -- binds nothing; the arm compares against the constant.
+        if !checker_pattern_owner_ok((*c).structs,(*c).enums,(*c).fn_sigs,PatternKind::PatIntLit,scrut_ty) {
+            checker_report_error_at_inplace(c,arm.span,478,0,0,0)
+        }
     } else {
         checker_bind_pattern_inplace(c, arm.pattern, scrut_ty)
     }
@@ -32414,7 +32553,10 @@ fn checker_check_match_arm_inplace(c: *mut Checker, arm: MatchArm, scrut_ty: Typ
             // A failed guard resumes matching. It cannot spend a capability
             // that the next arm still owns, including a pattern binding.
             let guard_entry = borrow_loop_entry(&(*c).borrows)
-            let _guard_ty = checker_check_expr_inplace(c, *g)
+            let guard_ty = checker_check_expr_inplace(c, *g)
+            if !is_error_or_unknown(guard_ty) && !is_bool_type(guard_ty) {
+                checker_report_mismatch_inplace(c, arm.span, 6, ty_bool(), guard_ty)
+            }
             let code = borrow_loop_edge(&(*c).borrows, &guard_entry, false)
             if code == 39 {
                 checker_report_error_at_inplace(c, arm.span, 39, 0, 0, 0)
@@ -32667,7 +32809,31 @@ fn checker_bind_user_variant_struct_pattern_inplace(c: *mut Checker, pat: Patter
     }
 }
 
+fn checker_pattern_owner_ok(st: *mut StructTable, enums: *mut EnumTable, sigs: *mut FnSigTable, kind: PatternKind, ty: TypeEntry) -> bool with Mut, Panic, Div, Alloc, IO {
+    if kind == PatternKind::PatBinding || kind == PatternKind::PatWildcard { return true }
+    let subject = call_ref_inner_or_self(ty)
+    // Ownership is hidden by every reference layer. Inspect the ultimate
+    // referent even though pattern lowering only auto-dereferences once.
+    var owner = subject
+    while checker_borrowed_container(owner) {
+        owner = call_ref_inner_or_self(owner)
+    }
+    if checker_owned_mode(st,enums,sigs,owner,-1) == 0 { return true }
+    if checker_borrowed_container(subject) { return false }
+    if subject.kind == TypeKind::TyTuple { return kind == PatternKind::PatTuple }
+    if subject.kind != TypeKind::TyNamed { return false }
+    if struct_table_find(st,subject.name) >= 0 { return kind == PatternKind::PatStruct }
+    if kind == PatternKind::PatStruct { return enum_table_find(enums,subject.name) >= 0 }
+    kind == PatternKind::PatEnum || kind == PatternKind::PatOr
+}
+
 fn checker_bind_pattern_inplace(c: *mut Checker, pat: Pattern, scrut_ty: TypeEntry) with Mut, Panic, Div, Alloc, IO {
+    // The representation of an attempt or its failure is opaque.
+    // Binding it transfers the obligation. Testing its bits cannot do so.
+    if !checker_pattern_owner_ok((*c).structs,(*c).enums,(*c).fn_sigs,pat.kind,scrut_ty) {
+        checker_report_error_at_inplace(c,pat.span,478,0,0,0)
+        return
+    }
     if pat.kind == PatternKind::PatWildcard && checker_is_strict_linear_type_inplace(c, scrut_ty) {
         checker_report_unconsumed_count_inplace(c, 1)
     } else if pat.kind == PatternKind::PatBinding {
@@ -32714,6 +32880,10 @@ fn checker_bind_pattern_inplace(c: *mut Checker, pat: Pattern, scrut_ty: TypeEnt
         if scrut_enum_idx_s >= 0 {
             checker_bind_user_variant_struct_pattern_inplace(c, pat, scrut_enum_idx_s, scrut_ty)
         } else {
+            let struct_owner = call_ref_inner_or_self(scrut_ty)
+            if !is_error_or_unknown(struct_owner) && !checker_record_constructor((*c).structs,(*c).current_module_id,struct_owner,pat.path) {
+                checker_report_error_at_inplace(c,pat.span,478,0,0,0)
+            }
             let code = checker_product_transfer((*c).structs, (*c).enums, (*c).fn_sigs, scrut_ty, empty_name(), None, pat.pat_fields, empty_name())
             checker_report_transfer(c, pat.span, code)
             checker_bind_struct_pat_fields_inplace(c, pat.pat_fields, scrut_ty)
@@ -32741,7 +32911,11 @@ fn checker_bind_pattern_inplace(c: *mut Checker, pat: Pattern, scrut_ty: TypeEnt
             match alt_cur {
                 Some(alts) => {
                     let alt = (*alts).head
-                    if !(alt.kind == PatternKind::PatBinding && checker_pattern_names_global_const_inplace(c, alt.name)) {
+                    if alt.kind == PatternKind::PatBinding && checker_pattern_names_global_const_inplace(c, alt.name) {
+                        if !checker_pattern_owner_ok((*c).structs,(*c).enums,(*c).fn_sigs,PatternKind::PatIntLit,scrut_ty) {
+                            checker_report_error_at_inplace(c,alt.span,478,0,0,0)
+                        }
+                    } else {
                         checker_bind_pattern_inplace(c, alt, scrut_ty)
                     }
                     alt_cur = (*alts).tail
@@ -32786,6 +32960,205 @@ fn checker_bind_tuple_pattern_list_idx_inplace(c: *mut Checker, opt: Option<Box<
     }
 }
 
+// A specialization is identified by its registered template, never by a
+// textual prefix of a user-defined name. Qualifiers must name the owner.
+fn checker_record_constructor(st: *mut StructTable, module_id: i64, owner: TypeEntry, path: AstPath) -> bool with Mut, Panic, Div, Alloc, IO {
+    if owner.kind != TypeKind::TyNamed || path.seg_count < 1 { return false }
+    let ctor = ast_path_range_name(path,path.seg_count-1,path.seg_count-1)
+    if !name_eq(owner.name,ctor) && !spec_struct_instance_of(owner.name,ctor) {
+        let origin = s3b_origin_find(owner.name)
+        if origin == 0 { return false }
+        let entry = origin as *mut S3bOrigin
+        if !name_eq((*entry).tmpl_name,ctor) { return false }
+    }
+    let idx = struct_table_find(st,owner.name)
+    if idx < 0 { return false }
+    if path.seg_count == 1 { return true }
+    let info = struct_table_get(st,idx)
+    return evidence_record_import(module_id,path,info.defining_module_id)
+}
+
+// Both checker entry points consume the same constructor and wildcard
+// metadata. Pass the tables directly to avoid a raw cast of a Checker value.
+fn checker_record_let_issue(st: *mut StructTable, module_id: i64, current: AstPath, root: AstPath, enforce: bool, actual: TypeEntry, marker: &Expr) -> (i64,Name) with Mut, Panic, Div, Alloc, IO {
+    if !checker_record_constructor(st,module_id,actual,(*marker).path) { return (478,empty_name()) }
+    let idx = struct_table_find(st,actual.name)
+    if idx < 0 { return (478,empty_name()) }
+    let info = struct_table_get(st,idx)
+    var skipped = (*marker).args
+    while true {
+        match skipped {
+            Some(item) => {
+                let key = (*item).head.name
+                if !field_info_list_has(info.fields,key) { return (12,key) }
+                if enforce && !checker_field_visible_from(st,idx,key,module_id,current,root) { return (259,key) }
+                skipped = (*item).tail
+            }
+            None => break
+        }
+    }
+    (0,empty_name())
+}
+
+// Record the resolved layout while type substitutions are still available.
+// A specialized record shares its template's physical field order.
+fn checker_pattern_float_array(ty: TypeEntry) -> bool with Mut, Panic, Div, Alloc {
+    let value = call_ref_inner_or_self(ty)
+    if value.kind != TypeKind::TyArray && value.kind != TypeKind::TySlice && value.kind != TypeKind::TySliceMut { return false }
+    match value.inner {
+        Some(elem) => is_float_type(*elem)
+        None => false
+    }
+}
+
+fn checker_pattern_layout(ty: TypeEntry) -> Name with Mut, Panic, Div, Alloc {
+    let inner = call_ref_inner_or_self(ty)
+    if checker_borrowed_container(ty) && (is_float_type(inner) || is_wide_float_type(inner) ||
+        is_integer_type(inner) || inner.kind == TypeKind::TyBool) {
+        return mangle_type_component(&inner)
+    }
+    if inner.kind != TypeKind::TyNamed { return empty_name() }
+    let origin = s3b_origin_find(inner.name)
+    if origin == 0 { return inner.name }
+    let entry = origin as *mut S3bOrigin
+    (*entry).tmpl_name
+}
+
+// Native value kinds shared by field bindings and match results. Zero
+// denotes a checked non-scalar. Negative is reserved for unchecked fields.
+fn checker_pattern_scalar_kind(ty: TypeEntry) -> i64 {
+    if is_integer_type(ty) || is_bool_type(ty) { return 1 }
+    if is_float_type(ty) { return 2 }
+    if ty.kind == TypeKind::TyString { return 3 }
+    if is_wide_float_type(ty) { return 5 }
+    0
+}
+
+fn checker_binding_facts(ty: TypeEntry) -> CheckedBinding with Mut, Panic, Div, Alloc {
+    var facts = CheckedBinding {
+        raw_record: false, implicit_view: false, kn_value_float: -1, tuple_slots: None, payload: None, error_payload: None,
+        layout: checker_pattern_layout(ty), borrowed: checker_borrowed_container(ty),
+        scalar: checker_pattern_scalar_kind(ty), float_depth: 0,
+        unsigned_word: ty.kind == TypeKind::TyU8 || ty.kind == TypeKind::TyU32 || ty.kind == TypeKind::TyU64,
+        narrow32: ty.kind == TypeKind::TyI32 || ty.kind == TypeKind::TyU32,
+        tuple_arrays: 0, tuple_floats: 0, tuple_ints: 0,
+    }
+    if ty.kind == TypeKind::TyRawPtr {
+        match ty.inner {
+            Some(pointee) => {
+                if (*pointee).kind == TypeKind::TyNamed {
+                    facts.layout = checker_pattern_layout(*pointee)
+                    facts.raw_record = true
+                }
+            }
+            None => {}
+        }
+    }
+    var elem = call_ref_inner_or_self(ty)
+    if elem.kind == TypeKind::TyKnowledge {
+        let payload = knowledge_inner(elem)
+        facts.layout = make_name("Knowledge")
+        facts.kn_value_float = if is_float_type(payload) { 1 } else if is_integer_type(payload) { 0 } else { 2 }
+    } else if elem.kind == TypeKind::TyNamed && name_eq_lit(elem.name,"Option") {
+        match elem.inner {
+            Some(inner) => { facts.payload = Some(Box::new(checker_binding_facts(*inner))) }
+            None => {}
+        }
+    } else if elem.kind == TypeKind::TyNamed && name_eq_lit(elem.name,"Result") {
+        match elem.type_args {
+            Some(ok) => {
+                facts.payload = Some(Box::new(checker_binding_facts((*ok).head)))
+                match (*ok).tail {
+                    Some(err) => { facts.error_payload = Some(Box::new(checker_binding_facts((*err).head))) }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+    }
+    var depth: i64 = 0
+    while elem.kind == TypeKind::TyArray || elem.kind == TypeKind::TySlice || elem.kind == TypeKind::TySliceMut {
+        match elem.inner {
+            Some(inner) => { depth = depth + 1; elem = *inner }
+            None => break
+        }
+    }
+    if is_float_type(elem) { facts.float_depth = depth }
+    // Mirror the native tuple layout's 32 tracked slots. Arm locals
+    // are out of scope by the time a receiving binding is lowered.
+    if ty.kind == TypeKind::TyTuple {
+        var slots = ty.tuple_elems
+        var i: i64 = 0
+        while true {
+            match slots {
+                Some(slot) => {
+                    let item = (*slot).head
+                    let layout = checker_pattern_layout(item)
+                    if layout.len > 0 {
+                        facts.tuple_slots = Some(Box::new(CheckedTupleSlot {
+                            index: i, layout: layout, borrowed: checker_borrowed_container(item),
+                            next: facts.tuple_slots,
+                        }))
+                    }
+                    if i < 32 {
+                        let bit: i64 = 1 << (i as i32)
+                        if checker_pattern_float_array(item) { facts.tuple_arrays = facts.tuple_arrays | bit }
+                        if is_float_type(item) { facts.tuple_floats = facts.tuple_floats | bit }
+                        if is_integer_type(item) { facts.tuple_ints = facts.tuple_ints | bit }
+                    }
+                    slots = (*slot).tail
+                    i = i + 1
+                }
+                None => break
+            }
+        }
+    }
+    facts
+}
+
+fn checker_note_projection(opt: Option<Box<CheckedBinding>>, ty: TypeEntry) with Mut, Panic, Div, Alloc {
+    match opt {
+        Some(binding) => {
+            let node = binding as *mut CheckedBinding;
+            *node = checker_binding_facts(ty)
+        }
+        None => {}
+    }
+}
+
+fn checker_note_match_result(enums: *mut EnumTable, arms: Option<Box<MatchArmList> >, subject: TypeEntry, ty: TypeEntry) with Mut, Panic, Div, Alloc {
+    match arms {
+        Some(list) => {
+            let node = list as *mut MatchArmList
+            let owner = call_ref_inner_or_self(subject)
+            (*node).checked_unit_enum = owner.kind == TypeKind::TyNamed &&
+                enum_table_find(enums,owner.name) >= 0 && !enum_type_has_payload(enums,owner)
+            (*node).subject_binding = Some(Box::new(checker_binding_facts(subject)))
+            if is_error_or_unknown(ty) { (*node).result_binding = None }
+            else { (*node).result_binding = Some(Box::new(checker_binding_facts(ty))) }
+        }
+        None => {}
+    }
+}
+
+// A nested variant requires a tag check. Never read one as a record,
+// even if a record shares its constructor's terminal name.
+fn checker_note_pattern_field(node: *mut PatFieldList, container: TypeEntry, ty: TypeEntry, st: *mut StructTable, enums: *mut EnumTable, sigs: *mut FnSigTable) -> bool with Mut, Panic, Div, Alloc {
+    let kind = (*node).head.pattern.kind
+    if kind == PatternKind::PatIntLit && !is_integer_type(ty) { return false }
+    if (kind == PatternKind::PatBoolTrue || kind == PatternKind::PatBoolFalse) && !is_bool_type(ty) { return false }
+    // Owned duplicates have a separate transfer diagnostic.
+    if checker_split_count((*node).head.name,-1,empty_name(),None,(*node).tail,empty_name()) > 0 &&
+        checker_owned_mode(st,enums,sigs,ty,-1) == 0 { return false }
+    let view = checker_payload_view(st,enums,sigs,container,ty)
+    var facts = checker_binding_facts(view)
+    facts.implicit_view = facts.borrowed && !checker_borrowed_container(ty)
+    (*node).head.binding = Some(Box::new(facts))
+    if (*node).head.pattern.kind != PatternKind::PatStruct { return true }
+    let inner = call_ref_inner_or_self(ty)
+    inner.kind == TypeKind::TyNamed && enum_table_find(enums,inner.name) < 0
+}
+
 fn checker_bind_struct_pat_fields_inplace(c: *mut Checker, opt: Option<Box<PatFieldList> >, scrut_ty: TypeEntry) with Mut, Panic, Div, Alloc, IO {
     var cur = opt
     while true {
@@ -32797,7 +33170,16 @@ fn checker_bind_struct_pat_fields_inplace(c: *mut Checker, opt: Option<Box<PatFi
                     let struct_idx = struct_table_find((*c).structs, owner.name)
                     if struct_idx >= 0 {
                         let si = struct_table_get((*c).structs, struct_idx)
-                        field_ty = field_info_list_find(si.fields, (*list).head.name)
+                        let key = (*list).head.name
+                        let sub = (*list).head.pattern
+                        field_ty = field_info_list_find(si.fields, key)
+                        if !field_info_list_has(si.fields,key) {
+                            checker_report_no_field_inplace(c, sub.span, key, owner)
+                        } else if (*c).enforce_visibility && !checker_field_visible_inplace(c, struct_idx, key) {
+                            checker_report_error_at_inplace(c, sub.span, 259, 0, 0, 0)
+                        } else if !checker_note_pattern_field(list as *mut PatFieldList,scrut_ty,field_ty,(*c).structs,(*c).enums,(*c).fn_sigs) {
+                            checker_report_error_at_inplace(c, sub.span, 478, 0, 0, 0)
+                        }
                     } else {
                         let enum_idx = enum_table_find((*c).enums, owner.name)
                         if enum_idx >= 0 {
@@ -33095,22 +33477,15 @@ fn checker_check_binding_init_expr_inplace(c: *mut Checker, opt: Option<Box<Expr
                     path_ty
                 }
             } else if (*e).kind == ExprKind::ExprContest && ann_ty.kind == TypeKind::TyContest {
-                // The ref-safe helper currently owns the identifier-subject
-                // slice. Preserve the legacy checker for richer subjects until
-                // their recursive expression checking is ported in-place.
                 CHECK_EXPECTED_MONO_ENUM_IDX = 0 - 1
-                let r_contest = match (*e).left {
-                    Some(subject) => {
-                        if (*subject).kind == ExprKind::ExprIdent {
-                            checker_check_contest_expr_expected_mut(c, *e, ann_ty)
-                        } else {
-                            checker_check_binding_init_expr_bridge(c, opt, ann_ty)
-                        }
-                    }
-                    None => checker_check_binding_init_expr_bridge(c, opt, ann_ty)
-                }
+                let r_contest = checker_check_contest_expr_expected_mut(c, *e, ann_ty)
                 CHECK_EXPECTED_MONO_ENUM_IDX = saved_bind_ctx
                 r_contest
+            } else if (*e).kind == ExprKind::ExprCall && call_expr_is_builtin_lift_knowledge((*e).left) {
+                CHECK_EXPECTED_MONO_ENUM_IDX = 0 - 1
+                let lifted = checker_lift_knowledge_inplace(c,*e,ann_ty)
+                CHECK_EXPECTED_MONO_ENUM_IDX = saved_bind_ctx
+                lifted
             } else if checker_binding_init_is_special(*e, ann_ty) {
                 CHECK_EXPECTED_MONO_ENUM_IDX = 0 - 1
                 let r_special = checker_check_binding_init_expr_bridge(c, opt, ann_ty)
@@ -33139,6 +33514,23 @@ fn checker_check_let_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with Mu
     (*c).last_literal_kind = 0  // reset before checking init expr
     let ann_ty = checker_lower_opt_type_inplace(c, s.ty)
     let init_ty = checker_check_binding_init_expr_inplace(c, s.expr, ann_ty)
+    checker_note_projection(s.projection,init_ty)
+    if checker_name_is_destructure_temp(s.name) {
+        match s.target {
+            Some(marker) => {
+                if (*marker).kind == ExprKind::ExprIntLit && !checker_pattern_owner_ok((*c).structs,(*c).enums,(*c).fn_sigs,PatternKind::PatTuple,init_ty) {
+                    checker_report_error_at_inplace(c,s.span,478,0,0,0)
+                }
+                if (*marker).kind == ExprKind::ExprIdent {
+                    let actual = call_ref_inner_or_self(init_ty)
+                    let issue = checker_record_let_issue((*c).structs,(*c).current_module_id,(*c).current_module,(*c).crate_root,(*c).enforce_visibility,actual,&(*marker))
+                    if issue.0 == 12 { checker_report_no_field_inplace(c,s.span,issue.1,actual) }
+                    else if issue.0 != 0 { checker_report_error_at_inplace(c,s.span,issue.0,0,0,0) }
+                }
+            }
+            None => {}
+        }
+    }
     if init_ty.kind == TypeKind::TyTuple {
         match s.target {
             Some(arity) => {
@@ -33343,6 +33735,7 @@ fn checker_check_var_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with Mu
     (*c).last_literal_kind = 0
     let ann_ty = checker_lower_opt_type_inplace(c, s.ty)
     let init_ty = checker_check_binding_init_expr_inplace(c, s.expr, ann_ty)
+    checker_note_projection(s.projection,init_ty)
     var bind_ty = init_ty
     if ann_ty.kind != TypeKind::TyUnknown {
         let int_lit_narrow = (*c).last_literal_kind == 1
@@ -38768,6 +39161,8 @@ fn print_error_message(code: i64) with IO, Mut, Panic, Div {
     if code == 466 { print("invalid evidence family, study, metric or projection") return }
     if code == 467 { print("checked evidence requires Panic") return }
     if code == 468 { print("invalid checked evidence shape or input type") return }
+    if code == 477 { print("linear match needs complete coverage of its owners, add an unguarded fallback") return }
+    if code == 478 { print("invalid pattern for this owner, field or literal type") return }
     if code == 476 { print("invalid filtration transition, escaped handle or unconsumed prefix") return }
     if code == 475 { print("invalid test martingale: require Epistemic, null in 1..999 and three stakes in 0..1000") return }
     if code == 422 { print("@persistent requires &![i64; N] with literal N in 1..16"); return }
@@ -43532,6 +43927,7 @@ impl Checker {
 
                         // Build mangled name: Name__arg1__arg2
                         let mangled = mangle_generic_name(&tmpl_name, &lowered_args)
+                        s3b_origin_record(mangled,tmpl_name,type_entry_list_clone(&lowered_args))
 
                         // Check if already monomorphized
                         let existing_idx = struct_table_find(c.structs, mangled)
@@ -47540,6 +47936,23 @@ impl Checker {
         let init_pair = c.check_binding_init_expr(s.expr, ann_ty)
         c = init_pair.0
         let init_ty = init_pair.1
+        checker_note_projection(s.projection,init_ty)
+        if checker_name_is_destructure_temp(s.name) {
+            match s.target {
+                Some(marker) => {
+                    if (*marker).kind == ExprKind::ExprIntLit && !checker_pattern_owner_ok(c.structs,c.enums,c.fn_sigs,PatternKind::PatTuple,init_ty) {
+                        c = c.report_error_at(s.span,478,0,0,0)
+                    }
+                    if (*marker).kind == ExprKind::ExprIdent {
+                        let actual = call_ref_inner_or_self(init_ty)
+                        let issue = checker_record_let_issue(c.structs,c.current_module_id,c.current_module,c.crate_root,c.enforce_visibility,actual,&(*marker))
+                        if issue.0 == 12 { c = c.report_no_field(s.span,issue.1,actual) }
+                        else if issue.0 != 0 { c = c.report_error_at(s.span,issue.0,0,0,0) }
+                    }
+                }
+                None => {}
+            }
+        }
         // Determine binding type: annotation if present, else init type
         var bind_ty = init_ty
         if ann_ty.kind != TypeKind::TyUnknown {
@@ -47635,6 +48048,7 @@ impl Checker {
         let init_pair = c.check_binding_init_expr(s.expr, ann_ty)
         c = init_pair.0
         var init_ty = init_pair.1
+        checker_note_projection(s.projection,init_ty)
         if ann_ty.kind == TypeKind::TyRawPtr {
             match s.expr {
                 None => { init_ty = ann_ty }
@@ -52409,11 +52823,26 @@ impl Checker {
         c.projection_depth = saved_depth
         let scrut_ty = scrut_pair.1
         let owner = call_ref_inner_or_self(scrut_ty)
-        if c.is_linear_type(owner) && enum_table_find(c.enums, owner.name) < 0 {
+        let idx = enum_table_find(c.enums,owner.name)
+        if owner.kind == TypeKind::TyNamed && idx >= 0 && struct_table_find(c.structs,owner.name) < 0 {
+            let missing = checker_missing_variants(&c.env,c.enums,idx,e.arms)
+            if missing > 0 { c = c.report_error_at(e.span,280,missing,0,0) }
+        } else if c.is_linear_type(owner) {
             let missing = checker_standard_sum_missing(e.arms, owner)
             if missing > 0 { c = c.report_error_at(e.span, 280, missing, 0, 0) }
         }
-        c.check_match_arms(e.arms, scrut_ty)
+        // An empty match has no first arm to run the usual miss check.
+        match e.arms {
+            None => {
+                if checker_owned_mode(c.structs,c.enums,c.fn_sigs,scrut_ty,-1) == 2 {
+                    return (c.report_error_at(e.span,477,0,0,0),ty_error())
+                }
+            }
+            Some(_) => {}
+        }
+        let result = c.check_match_arms(e.arms, scrut_ty)
+        checker_note_match_result(c.enums,e.arms,scrut_ty,result.1)
+        result
     }
 
     fn check_match_arms(self, opt: Option<Box<MatchArmList> >, scrut_ty: TypeEntry) -> (Checker, TypeEntry) with Mut, Panic, Div, Alloc, IO {
@@ -52423,7 +52852,16 @@ impl Checker {
                 let before = borrow_loop_entry(&self.borrows)
                 let rewind = checker_record_exit(self.fn_sigs, &self.borrows, before)
                 var paths = before
-                if checker_scalar_match_may_miss(opt, scrut_ty) { paths = rewind }
+                let owner = call_ref_inner_or_self(scrut_ty)
+                var miss = !checker_product_covered(&self.env,opt)
+                if owner.kind == TypeKind::TyNamed {
+                    if name_eq_lit(owner.name,"Option") || name_eq_lit(owner.name,"Result") {
+                        miss = miss && !self.is_linear_type(owner) && checker_standard_sum_missing(opt,owner) > 0
+                    } else if enum_table_find(self.enums,owner.name) >= 0 {
+                        miss = false
+                    }
+                }
+                if miss { paths = rewind }
                 let pair = self.check_match_arm(first_arm, scrut_ty)
                 var c = pair.0
                 let first_ty = pair.1
@@ -52433,7 +52871,13 @@ impl Checker {
                 let first_lit_mag = checker_arm_body_float_literal_magnitude(first_arm.body)
                 let first_is_lit = first_lit_mag >= 0.0
                 let first_fits_f32 = !first_is_lit || first_lit_mag <= 3.4028235e38
-                c.check_remaining_arms((*list).tail, scrut_ty, first_ty, first_is_lit, first_fits_f32, rewind, paths)
+                let joined = c.check_remaining_arms((*list).tail, scrut_ty, first_ty, first_is_lit, first_fits_f32, rewind, paths)
+                var done = joined.0
+                if miss && (checker_owned_mode(done.structs,done.enums,done.fn_sigs,scrut_ty,-1) == 2 ||
+                    checker_owned_mode(done.structs,done.enums,done.fn_sigs,joined.1,-1) == 2) {
+                    done = done.report_error_at(first_arm.span,477,0,0,0)
+                }
+                (done,joined.1)
             }
             None => (self, ty_unit())
         }
@@ -52445,20 +52889,11 @@ impl Checker {
         c.borrows = c.borrows.push_scope()
         c = c.push_const_scope()
         // #2377: a module-level let/const named by a bare arm is a value pattern.
-        var arm_is_const_value = false
-        if arm.pattern.kind == PatternKind::PatBinding && ast_is_global_const_name(arm.pattern.name) {
-            var bi = c.env.count - 1
-            var found = false
-            while bi >= 0 && !found {
-                let b = type_env_get_binding(&c.env, bi)
-                if name_eq(b.name, arm.pattern.name) {
-                    found = true
-                    arm_is_const_value = b.scope_depth == 0
-                }
-                bi = bi - 1
+        if arm.pattern.kind == PatternKind::PatBinding && checker_pattern_global(&c.env,arm.pattern.name) {
+            if !checker_pattern_owner_ok(c.structs,c.enums,c.fn_sigs,PatternKind::PatIntLit,scrut_ty) {
+                c = c.report_error_at(arm.span,478,0,0,0)
             }
-        }
-        if !arm_is_const_value {
+        } else {
             c = c.bind_pattern(arm.pattern, scrut_ty)
         }
         match arm.guard {
@@ -52466,6 +52901,9 @@ impl Checker {
                 let guard_entry = borrow_loop_entry(&c.borrows)
                 let guard_pair = c.check_expr(*g)
                 c = guard_pair.0
+                if !is_error_or_unknown(guard_pair.1) && !is_bool_type(guard_pair.1) {
+                    c = c.report_mismatch(arm.span,6,ty_bool(),guard_pair.1)
+                }
                 let saved_entry = c.loop_entry
                 c.loop_entry = guard_entry
                 c = c.require_loop_edge(arm.span, false)
@@ -52535,6 +52973,9 @@ impl Checker {
     }
 
     fn bind_pattern(self, pat: Pattern, scrut_ty: TypeEntry) -> Checker with Mut, Panic, Div, Alloc, IO {
+        if !checker_pattern_owner_ok(self.structs,self.enums,self.fn_sigs,pat.kind,scrut_ty) {
+            return self.report_error_at(pat.span,478,0,0,0)
+        }
         match pat.kind {
             PatternKind::PatWildcard => {
                 var c = self
@@ -52584,13 +53025,36 @@ impl Checker {
                 if owner.kind == TypeKind::TyNamed && idx >= 0 {
                     return self.bind_variant_fields(pat, idx, scrut_ty)
                 }
+                if !is_error_or_unknown(owner) && !checker_record_constructor(self.structs,self.current_module_id,owner,pat.path) {
+                    return self.report_error_at(pat.span,478,0,0,0)
+                }
                 // Struct destructuring — bind field patterns with their field types
                 let code = checker_product_transfer(self.structs, self.enums, self.fn_sigs, scrut_ty, empty_name(), None, pat.pat_fields, empty_name())
                 let checked = self.report_transfer(pat.span, code)
                 checked.bind_struct_pat_fields(pat.pat_fields, scrut_ty)
             }
             PatternKind::PatTuple => self.bind_tuple_pattern_list(pat.sub_patterns, scrut_ty)
-            PatternKind::PatOr => self.bind_pattern_list(pat.sub_patterns, scrut_ty)
+            PatternKind::PatOr => {
+                var c = self
+                var cur = pat.sub_patterns
+                while true {
+                    match cur {
+                        Some(node) => {
+                            let alt = (*node).head
+                            if alt.kind == PatternKind::PatBinding && checker_pattern_global(&c.env,alt.name) {
+                                if !checker_pattern_owner_ok(c.structs,c.enums,c.fn_sigs,PatternKind::PatIntLit,scrut_ty) {
+                                    c = c.report_error_at(alt.span,478,0,0,0)
+                                }
+                            } else {
+                                c = c.bind_pattern(alt,scrut_ty)
+                            }
+                            cur = (*node).tail
+                        }
+                        None => break
+                    }
+                }
+                c
+            }
         }
     }
 
@@ -52658,7 +53122,16 @@ impl Checker {
                     let struct_idx = struct_table_find(c.structs, owner.name)
                     if struct_idx >= 0 {
                         let si = struct_table_get(c.structs, struct_idx)
-                        field_ty = field_info_list_find(si.fields, (*list).head.name)
+                        let key = (*list).head.name
+                        let sub = (*list).head.pattern
+                        field_ty = field_info_list_find(si.fields,key)
+                        if !field_info_list_has(si.fields,key) {
+                            c = c.report_no_field(sub.span,key,owner)
+                        } else if c.enforce_visibility && !checker_field_visible_from(c.structs,struct_idx,key,c.current_module_id,c.current_module,c.crate_root) {
+                            c = c.report_error_at(sub.span,259,0,0,0)
+                        } else if !checker_note_pattern_field(list as *mut PatFieldList,scrut_ty,field_ty,c.structs,c.enums,c.fn_sigs) {
+                            c = c.report_error_at(sub.span,478,0,0,0)
+                        }
                     } else {
                         // Second try: look up as enum — find which variant has this field
                         let enum_idx = enum_table_find(c.enums, owner.name)
@@ -53103,6 +53576,7 @@ impl Checker {
                 let tmpl_defining_module = tmpl.defining_module
                 // Build mangled name
                 let mangled = mangle_generic_name(&tmpl_name, &args)
+                s3b_origin_record(mangled,tmpl_name,type_entry_list_clone(&args))
 
                 // Check if already monomorphized
                 var c = self
