@@ -1991,6 +1991,9 @@ let LOWER_GLOBAL_SCALAR_STRING: i64 = 5
 let LOWER_GLOBAL_ARRAY_WORD: i64 = 6
 // Boolean scalar global. It is a word value, never a managed handle.
 let LOWER_GLOBAL_SCALAR_BOOL: i64 = 7
+// The sum occupies one slot but can contain a managed handle. Keep
+// normal store barriers even when a reference targets the slot itself.
+let LOWER_GLOBAL_SUM: i64 = 8
 
 // Inter-procedural FO transfer table (module-global so it survives Lowerer
 // by-value churn). Reset at each program-items lower start.
@@ -13910,6 +13913,10 @@ fn lower_global_elem_kind(ty_opt: &Option<Box<TypeExpr>>) -> i64 with Mut, Panic
             if lower_type_expr_is_integer(&(*ty)) { return LOWER_GLOBAL_SCALAR_I64 }
             if lower_type_expr_is_bool(&(*ty)) { return LOWER_GLOBAL_SCALAR_BOOL }
             if lower_type_expr_is_string(&(*ty)) { return LOWER_GLOBAL_SCALAR_STRING }
+            if (*ty).kind == TypeExprKind::TypeNamed {
+                let name = ir_path_first_name((*ty).path)
+                if ir_name_eq_lit(name,"Option") || ir_name_eq_lit(name,"Result") { return LOWER_GLOBAL_SUM }
+            }
             0
         }
         _ => 0,
@@ -54634,7 +54641,7 @@ impl Lowerer {
                     if (*operand).kind == ExprKind::ExprIdent {
                         var bss_off: i64 = -1
                         var is_agg = false
-                        var is_scalar = false
+                        var borrow_slot = false
                         if self.lookup_local_is_global((*operand).name) {
                             let gsize = self.lookup_local_global_bss_size((*operand).name)
                             var hyper_kind: i64 = 8
@@ -54644,7 +54651,7 @@ impl Lowerer {
                                 hyper_kind = ir_fn_get(&(*self.module), gfn as usize).hyper_algebra_kind
                                 local_g_kind = lower_global_type_table_lookup(&(*self.global_types), gfn)
                             }
-                            is_scalar = local_g_kind == LOWER_GLOBAL_SCALAR_I64 || local_g_kind == LOWER_GLOBAL_SCALAR_F64 || local_g_kind == LOWER_GLOBAL_SCALAR_BOOL
+                            borrow_slot = local_g_kind == LOWER_GLOBAL_SCALAR_I64 || local_g_kind == LOWER_GLOBAL_SCALAR_F64 || local_g_kind == LOWER_GLOBAL_SCALAR_BOOL || local_g_kind == LOWER_GLOBAL_SUM
                             bss_off = self.lookup_local_global_bss_offset((*operand).name)
                             if lower_bss_slot_is_aggregate(gsize, hyper_kind) || lower_global_kind_is_array_base(local_g_kind) {
                                 is_agg = true
@@ -54656,7 +54663,7 @@ impl Lowerer {
                                     let gsize = ir_fn_get(&(*self.module), fn_id as usize).bss_size
                                     let hyper_kind = ir_fn_get(&(*self.module), fn_id as usize).hyper_algebra_kind
                                     let global_elem_kind = lower_global_type_table_lookup(&(*self.global_types), fn_id)
-                                    is_scalar = global_elem_kind == LOWER_GLOBAL_SCALAR_I64 || global_elem_kind == LOWER_GLOBAL_SCALAR_F64 || global_elem_kind == LOWER_GLOBAL_SCALAR_BOOL
+                                    borrow_slot = global_elem_kind == LOWER_GLOBAL_SCALAR_I64 || global_elem_kind == LOWER_GLOBAL_SCALAR_F64 || global_elem_kind == LOWER_GLOBAL_SCALAR_BOOL || global_elem_kind == LOWER_GLOBAL_SUM
                                     bss_off = ir_fn_get(&(*self.module), fn_id as usize).param_count
                                     if lower_bss_slot_is_aggregate(gsize, hyper_kind) || lower_global_kind_is_array_base(global_elem_kind) {
                                         is_agg = true
@@ -54664,10 +54671,10 @@ impl Lowerer {
                                 }
                             }
                         }
-                        // Primitive scalar references point at the BSS word itself.
+                        // Primitive scalars and sums borrow the BSS word itself.
                         // A struct global also has a word-sized BSS slot, but that
                         // slot holds a handle and keeps the generic cell borrow.
-                        if is_scalar && bss_off >= 0 {
+                        if borrow_slot && bss_off >= 0 {
                             let pair = self.fresh_reg()
                             let lo = pair.0
                             let dst = pair.1

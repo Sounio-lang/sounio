@@ -1401,6 +1401,41 @@ SIO
 check '42 19'
 sed -i 's/(x,0)/(x,x,x)/;s/print_int(t.0.n)/let a = t print_int(a.2.n)/' "$file"
 check '42 19'
+# A specialized item list is published through a forwarded global
+# Option out-parameter. A copy of the BSS slot loses the checked AST.
+cat >"$file" <<'SIO'
+struct P { n:i64 }
+var GLOBAL:Option<Box<P>> = None
+fn fill(out:&! Option<Box<P>>) with Mut, Alloc {
+    *out = None
+    let made = Some(Box::new(P { n:42 }))
+    *out = made
+}
+fn outer(out:&! Option<Box<P>>) with Mut, Alloc,IO {
+    fill(out)
+    match *out { Some(_) => print("yes ") None => print("no ") }
+}
+fn main() -> i64 with Mut, Alloc, IO {
+    outer(&! GLOBAL)
+    var items:Option<Box<P>> = None
+    items = GLOBAL
+    match items { Some(p) => print_int((*p).n) None => print("missing") }
+    print("\n")
+    0
+}
+SIO
+check 'yes 42'
+cat >"$file" <<'SIO'
+var SIGNAL:Result<i64,i64>
+fn fill(out:&! Result<i64,i64>) with Mut, Alloc { *out = Ok(42) }
+fn main() -> i64 with Mut, Alloc, IO {
+    SIGNAL = Err(7)
+    fill(&! SIGNAL)
+    match SIGNAL { Ok(x) => print_int(x) Err(y) => print_int(y) }
+    print("\n") 0
+}
+SIO
+check 42
 # Compile the actual tuple metadata readers with a minimal schema. Gen2
 # traverses the chain through an integer slot in the lowerer's locals.
 cat >"$file" <<'SIO'
