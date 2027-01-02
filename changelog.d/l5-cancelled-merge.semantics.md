@@ -1,0 +1,1 @@
+`fuse_seq` now keeps a shared error that nearly cancels even when each reading has a small variance of its own. Amplitudes 1.1 and 1.0 with private variance 1e-65 give 6.2e-61 (previously 2.2e-63), the same as `fuse_joint2`.
