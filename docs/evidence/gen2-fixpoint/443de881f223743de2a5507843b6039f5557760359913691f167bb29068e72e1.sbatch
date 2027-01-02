@@ -9,11 +9,11 @@
 #SBATCH --no-requeue
 #SBATCH --partition=cpu-hpc
 # The r740b lane is saturated by long-running foundry jobs. This equivalent
-# CPU lane uses the six free cores on gpuorangefs-5860 and keeps the run below
-# the scheduler's backfill window.
-#SBATCH --nodelist=gpuorangefs-5860-proxmox
-#SBATCH --cpus-per-task=6
-#SBATCH --mem=96G
+# CPU lane uses the available memory on dl380p; the prior gate peaked at
+# 35,716,076 KiB, so 48G preserves headroom without reserving the whole node.
+#SBATCH --nodelist=dl380p-dl380p-proxmox
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=48G
 #SBATCH --time=02:30:00
 #SBATCH --chdir=/tmp
 #SBATCH --output=/orangefs/training/sounio/gen2-gate-s35c-%j.log
@@ -52,7 +52,7 @@ rec "r-head-${HEAD_C:0:10}-gen1-$(sha "$WORK/madaros.gen1")"
 
 t0=$SECONDS
 rc=0
-( cd "$SRC" && srun --ntasks=1 --cpus-per-task=6 --mem=0 --job-name=s35c-gen2-gate --export=ALL \
+( cd "$SRC" && srun --ntasks=1 --cpus-per-task=8 --mem=0 --job-name=s35c-gen2-gate --export=ALL \
     env MADAROS_BIN="$WORK/madaros.gen1" SOUNIO_MADAROS_FP_DIR="$WORK/fp" \
         SOUNIO_MADAROS_FP_MIN_INTO_ACC_DONE=122 \
         bash scripts/ci/madaros_fixed_point_gate.sh < /dev/null > "$WORK/gate.log" 2>&1 ) || rc=$?
