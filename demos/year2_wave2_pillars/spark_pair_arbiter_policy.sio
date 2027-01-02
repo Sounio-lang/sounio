@@ -1,0 +1,229 @@
+// demos/year2_wave2_pillars/spark_pair_arbiter_policy.sio
+//
+// Pillar VIII — Spark Pair Arbiter 11-state mutual-exclusion policy.
+// Mirrors formal/SCSparkPairArbiter.lean and executes 24 transition/refusal
+// test vectors, including the live 2026-12-31 asymmetric cluster observation
+// (gpuorangefs-multi-spark-3c59=mix, gpuorangefs-multi-spark-8e54=drain)
+// which MUST refuse K8s TP2 acquisition and refuse silent TP1 fallback.
+
+fn st_refused_unknown() -> i64 { -1 }
+fn st_uninit() -> i64 { 0 }
+fn st_slurm_owned() -> i64 { 1 }
+fn st_draining_slurm() -> i64 { 2 }
+fn st_slurm_quiescent() -> i64 { 3 }
+fn st_detaching_slurmd() -> i64 { 4 }
+fn st_k8s_reserving() -> i64 { 5 }
+fn st_k8s_owned() -> i64 { 6 }
+fn st_k8s_releasing() -> i64 { 7 }
+fn st_verifying_gpu_clean() -> i64 { 8 }
+fn st_slurm_restoring() -> i64 { 9 }
+fn st_recovery_required() -> i64 { 10 }
+
+fn disp_none() -> i64 { 0 }
+fn disp_slurm() -> i64 { 1 }
+fn disp_k8s() -> i64 { 2 }
+
+fn disposition(s: i64) -> i64 {
+    if s == st_slurm_owned() { return disp_slurm() }
+    if s == st_k8s_owned() { return disp_k8s() }
+    disp_none()
+}
+
+fn k8s_tp2_ready(
+    d3c59: i64, d8e54: i64, jobs: i64, pods_abs: i64, receipts: i64,
+    wd: i64, bpf: i64, cg_empty: i64, res_pods: i64, cas_ok: i64, lease_exp: i64
+) -> i64 {
+    if d3c59 == 1 && d8e54 == 1 && jobs == 0 && pods_abs == 1 && receipts == 1 &&
+       wd == 1 && bpf == 1 && cg_empty == 1 && res_pods == 2 && cas_ok == 1 && lease_exp == 0 {
+        1
+    } else {
+        0
+    }
+}
+
+fn slurm_pair_ready(
+    d3c59: i64, d8e54: i64, pods_pres: i64, receipts: i64, wd: i64, cas_ok: i64, lease_exp: i64
+) -> i64 {
+    if d3c59 == 0 && d8e54 == 0 && pods_pres == 1 && receipts == 1 &&
+       wd == 1 && cas_ok == 1 && lease_exp == 0 {
+        1
+    } else {
+        0
+    }
+}
+
+fn step_state(
+    s: i64, cur_epoch: i64, f_epoch: i64, ambig: i64, lease_exp: i64,
+    d3c59: i64, d8e54: i64, jobs: i64, pods_abs: i64, pods_pres: i64,
+    receipts: i64, wd: i64, bpf: i64, cg_empty: i64, res_pods: i64,
+    cas_ok: i64, req_k8s: i64, req_slurm: i64, rec_clean: i64
+) -> i64 {
+    if s < 0 || s > 10 {
+        return st_refused_unknown()
+    }
+    if f_epoch < cur_epoch || ambig == 1 {
+        return st_recovery_required()
+    }
+    if s == st_uninit() {
+        if slurm_pair_ready(d3c59, d8e54, pods_pres, receipts, wd, cas_ok, lease_exp) == 1 {
+            return st_slurm_owned()
+        }
+        return st_uninit()
+    }
+    if s == st_slurm_owned() {
+        if slurm_pair_ready(d3c59, d8e54, pods_pres, receipts, wd, cas_ok, lease_exp) == 0 {
+            return st_recovery_required()
+        }
+        if req_k8s == 1 { return st_draining_slurm() }
+        return st_slurm_owned()
+    }
+    if s == st_draining_slurm() {
+        if d3c59 == 1 && d8e54 == 1 && jobs == 0 { return st_slurm_quiescent() }
+        return st_draining_slurm()
+    }
+    if s == st_slurm_quiescent() {
+        if d3c59 == 1 && d8e54 == 1 && jobs == 0 && bpf == 1 { return st_detaching_slurmd() }
+        return st_recovery_required()
+    }
+    if s == st_detaching_slurmd() {
+        if pods_abs == 1 && cg_empty == 1 && receipts == 1 { return st_k8s_reserving() }
+        return st_recovery_required()
+    }
+    if s == st_k8s_reserving() {
+        if k8s_tp2_ready(d3c59, d8e54, jobs, pods_abs, receipts, wd, bpf, cg_empty, res_pods, cas_ok, lease_exp) == 1 {
+            return st_k8s_owned()
+        }
+        return st_recovery_required()
+    }
+    if s == st_k8s_owned() {
+        if lease_exp == 1 { return st_recovery_required() }
+        if req_slurm == 1 { return st_k8s_releasing() }
+        if k8s_tp2_ready(d3c59, d8e54, jobs, pods_abs, receipts, wd, bpf, cg_empty, res_pods, cas_ok, lease_exp) == 1 {
+            return st_k8s_owned()
+        }
+        return st_recovery_required()
+    }
+    if s == st_k8s_releasing() {
+        if res_pods == 0 && bpf == 1 { return st_verifying_gpu_clean() }
+        return st_recovery_required()
+    }
+    if s == st_verifying_gpu_clean() {
+        if cg_empty == 1 && receipts == 1 { return st_slurm_restoring() }
+        return st_recovery_required()
+    }
+    if s == st_slurm_restoring() {
+        if slurm_pair_ready(d3c59, d8e54, pods_pres, receipts, wd, cas_ok, lease_exp) == 1 {
+            return st_slurm_owned()
+        }
+        return st_recovery_required()
+    }
+    if s == st_recovery_required() {
+        if f_epoch > cur_epoch && rec_clean == 1 &&
+           slurm_pair_ready(d3c59, d8e54, pods_pres, receipts, wd, cas_ok, lease_exp) == 1 {
+            return st_slurm_owned()
+        }
+        return st_recovery_required()
+    }
+    st_refused_unknown()
+}
+
+fn next_epoch(cur_epoch: i64, f_epoch: i64) -> i64 {
+    if f_epoch < cur_epoch { cur_epoch } else { f_epoch }
+}
+
+fn main() -> i32 with IO, Mut {
+    var passed: i64 = 0
+    let total: i64 = 30
+
+    // 1..11: disposition checks (mutual exclusion + transient/recovery grant nothing)
+    var st: i64 = 0
+    while st <= 10 {
+        let d = disposition(st)
+        let ok: i64 = if st == st_slurm_owned() {
+            if d == disp_slurm() { 1 } else { 0 }
+        } else if st == st_k8s_owned() {
+            if d == disp_k8s() { 1 } else { 0 }
+        } else {
+            if d == disp_none() { 1 } else { 0 }
+        }
+        passed = passed + ok
+        st = st + 1
+    }
+
+    // 12: UNINIT -> SLURM_OWNED
+    if step_state(st_uninit(), 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 1, 0, 0, 0) == st_slurm_owned() { passed = passed + 1 }
+    // 13: SLURM_OWNED -> DRAINING_SLURM on K8s request
+    if step_state(st_slurm_owned(), 1, 2, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 1, 1, 0, 0) == st_draining_slurm() { passed = passed + 1 }
+    // 14: DRAINING_SLURM stays draining while active job remains
+    if step_state(st_draining_slurm(), 2, 2, 0, 0, 1, 1, 1, 0, 1, 1, 1, 0, 0, 0, 1, 1, 0, 0) == st_draining_slurm() { passed = passed + 1 }
+    // 15: DRAINING_SLURM -> SLURM_QUIESCENT when both drained and 0 jobs
+    if step_state(st_draining_slurm(), 2, 2, 0, 0, 1, 1, 0, 0, 1, 1, 1, 0, 0, 0, 1, 1, 0, 0) == st_slurm_quiescent() { passed = passed + 1 }
+    // 16: SLURM_QUIESCENT -> DETACHING_SLURMD with BPF fenced
+    if step_state(st_slurm_quiescent(), 2, 3, 0, 0, 1, 1, 0, 0, 1, 1, 1, 1, 0, 0, 1, 1, 0, 0) == st_detaching_slurmd() { passed = passed + 1 }
+    // 17: DETACHING_SLURMD -> K8S_RESERVING
+    if step_state(st_detaching_slurmd(), 3, 3, 0, 0, 1, 1, 0, 1, 0, 1, 1, 1, 1, 0, 1, 1, 0, 0) == st_k8s_reserving() { passed = passed + 1 }
+    // 18: K8S_RESERVING -> K8S_OWNED when full TP2 ready
+    if step_state(st_k8s_reserving(), 3, 4, 0, 0, 1, 1, 0, 1, 0, 1, 1, 1, 1, 2, 1, 1, 0, 0) == st_k8s_owned() { passed = passed + 1 }
+    // 19: Live 2026-12-31 asymmetric Spark pair (3c59=mix/not-drained, 8e54=drain) MUST refuse K8s TP2
+    let live_asym = step_state(st_k8s_reserving(), 4, 5, 0, 0, 0, 1, 0, 1, 0, 1, 1, 1, 1, 2, 1, 1, 0, 0)
+    if live_asym == st_recovery_required() { passed = passed + 1 }
+    // 20: Silent TP1 fallback (reservationPods=1) MUST be refused
+    let tp1_refused = step_state(st_k8s_reserving(), 4, 5, 0, 0, 1, 1, 0, 1, 0, 1, 1, 1, 1, 1, 1, 1, 0, 0)
+    if tp1_refused == st_recovery_required() { passed = passed + 1 }
+    // 21: Lease expiry in K8S_OWNED -> RECOVERY_REQUIRED (never SLURM_OWNED)
+    let exp_res = step_state(st_k8s_owned(), 5, 5, 0, 1, 1, 1, 0, 1, 0, 1, 1, 1, 1, 2, 1, 0, 1, 0)
+    if exp_res == st_recovery_required() && exp_res != st_slurm_owned() { passed = passed + 1 }
+    // 22: Stale epoch forces RECOVERY_REQUIRED and preserves epoch monotonicity
+    let stale_res = step_state(st_k8s_owned(), 7, 6, 0, 0, 1, 1, 0, 1, 0, 1, 1, 1, 1, 2, 1, 0, 0, 0)
+    if stale_res == st_recovery_required() && next_epoch(7, 6) == 7 { passed = passed + 1 }
+    // 23: Ambiguous observation forces RECOVERY_REQUIRED
+    if step_state(st_slurm_owned(), 7, 8, 1, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 1, 0, 0, 0) == st_recovery_required() { passed = passed + 1 }
+    // 24: Clean release cycle K8S_OWNED -> K8S_RELEASING -> VERIFYING -> SLURM_RESTORING -> SLURM_OWNED
+    let r1 = step_state(st_k8s_owned(), 8, 9, 0, 0, 1, 1, 0, 1, 0, 1, 1, 1, 1, 2, 1, 0, 1, 0)
+    let r2 = step_state(r1, 9, 9, 0, 0, 1, 1, 0, 1, 0, 1, 1, 1, 1, 0, 1, 0, 1, 0)
+    let r3 = step_state(r2, 9, 9, 0, 0, 1, 1, 0, 1, 0, 1, 1, 1, 1, 0, 1, 0, 1, 0)
+    let r4 = step_state(r3, 9, 10, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 1, 0, 1, 0)
+    if r1 == st_k8s_releasing() && r2 == st_verifying_gpu_clean() && r3 == st_slurm_restoring() && r4 == st_slurm_owned() {
+        passed = passed + 1
+    }
+    // 25: RECOVERY_REQUIRED with same epoch (f_epoch == cur_epoch) MUST stay in recovery
+    let rec_same = step_state(st_recovery_required(), 12, 12, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1)
+    if rec_same == st_recovery_required() { passed = passed + 1 }
+    // 26: RECOVERY_REQUIRED with strictly newer epoch (f_epoch > cur_epoch) and healthy pair restores SLURM_OWNED
+    let rec_new = step_state(st_recovery_required(), 12, 13, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1)
+    if rec_new == st_slurm_owned() { passed = passed + 1 }
+    // 27: SLURM_OWNED with expired lease (req_k8s=0) MUST fail closed to RECOVERY_REQUIRED
+    let slurm_exp = step_state(st_slurm_owned(), 13, 13, 0, 1, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 1, 0, 0, 0)
+    if slurm_exp == st_recovery_required() { passed = passed + 1 }
+    // 28: SLURM_OWNED with invalid CAS authority on K8s handoff request MUST fail closed to RECOVERY_REQUIRED
+    let slurm_bad_cas = step_state(st_slurm_owned(), 13, 14, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 1, 0, 0)
+    if slurm_bad_cas == st_recovery_required() { passed = passed + 1 }
+    // 29: Unknown state s=99 with clean recovery facts and newer epoch MUST be refused (-1)
+    let unk_hi = step_state(99, 12, 13, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1)
+    if unk_hi == st_refused_unknown() && disposition(unk_hi) == disp_none() { passed = passed + 1 }
+    // 30: Negative unknown state s=-5 with stale epoch MUST be refused (-1) before epoch branch
+    let unk_neg = step_state(-5, 12, 11, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1)
+    if unk_neg == st_refused_unknown() && disposition(unk_neg) == disp_none() { passed = passed + 1 }
+
+    print("ARBITER_PASSED=")
+    print_int(passed)
+    print("\n")
+    print("ARBITER_TOTAL=")
+    print_int(total)
+    print("\n")
+    print("LIVE_ASYM_3C59_MIX_8E54_DRAIN_STATE=")
+    print_int(live_asym)
+    print("\n")
+    print("TP1_FALLBACK_STATE=")
+    print_int(tp1_refused)
+    print("\n")
+    print("LEASE_EXPIRY_STATE=")
+    print_int(exp_res)
+    print("\n")
+    if passed == total {
+        println("SPARK_PAIR_ARBITER PASS")
+        return 0
+    }
+    println("SPARK_PAIR_ARBITER FAIL")
+    1
+}

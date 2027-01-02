@@ -1,0 +1,324 @@
+// demos/year2_wave2_pillars/xor_zero_encounter_vertical.sio
+//
+// Pillar VI — XorConvolution(bits, twist) + Native Madaros Zero of Encounter.
+// Exercises pure native Madaros execution (no lean_single fallback):
+//   1. bits = 1..5 direct pair form vs displacement-indexed reduction
+//      r[d] = sum_i cd_sigma(i, i ^ d, bits) * a[i] * b[i ^ d].
+//   2. Separate twist predicates: left-square law vs group 2-cocycle law,
+//      exhibiting the first non-associative counterexample at bits >= 3.
+//   3. Five distinct ZeroReceiptF64 encounters sharing surface 0.0:
+//      Absent, Cancelled, Annihilated (sedenion (e3+e10)*(e6-e15)),
+//      BelowResolution, and Rounded (TwoSum absorption (1.0 + 2^-100) - 1.0 == 0.0
+//      with exact f64 residual 2^-100); separately verifies exact Kulisch136Acc
+//      sub-f64 underflow 2^-538 * 2^-538 = 2^-1076 -> limb[33] = 65536.
+
+use algebra::cayley_dickson::cd_sigma
+use epistemic::zero_event::{
+    ze_absent_f64,
+    ze_cancelled_f64,
+    ze_annihilated_norms_f64,
+    ze_below_resolution_f64,
+    ze_rounded_f64,
+    ze_flag_absent,
+    ze_flag_cancelled,
+    ze_flag_annihilated,
+    ze_flag_below_resolution,
+    ze_flag_rounded,
+    ze_invalid_discharge_reason,
+    ze_discharge_reason_export,
+    ze_value_f64,
+    ze_evidence_flags,
+    ze_residual_f64,
+    ze_same_surface,
+    ze_same_provenance,
+    ze_discharge_f64,
+    ze_erased_value_f64,
+    ze_erased_source_flags,
+    ze_erased_reason_tag,
+}
+use hardware::epistemic_kulisch_tmr::{
+    Kulisch136Acc,
+    kulisch136_zero,
+    kulisch136_add_bits,
+    kulisch136_to_bits_rn,
+}
+
+fn main() -> i32 with IO, Mut, Panic, Div {
+    var all_ok: i64 = 1
+
+    var bits: i32 = 1
+    while bits <= 5 {
+        let dim: i32 = 1 << bits
+        var a: [f64; 32] = [0.0; 32]
+        var b: [f64; 32] = [0.0; 32]
+        var direct: [f64; 32] = [0.0; 32]
+        var disp: [f64; 32] = [0.0; 32]
+        var i: i32 = 0
+        while i < dim {
+            a[i as usize] = (i + 1) as f64
+            let bv: i32 = ((i * 3) % 7) - 3
+            b[i as usize] = bv as f64
+            i = i + 1
+        }
+        // Direct pair form
+        i = 0
+        while i < dim {
+            var j: i32 = 0
+            while j < dim {
+                let d = i ^ j
+                let s = cd_sigma(i, j, bits) as f64
+                direct[d as usize] = direct[d as usize] + s * a[i as usize] * b[j as usize]
+                j = j + 1
+            }
+            i = i + 1
+        }
+        // Displacement-indexed horizontal form (j derived strictly as i ^ d)
+        var d: i32 = 0
+        while d < dim {
+            var sum: f64 = 0.0
+            i = 0
+            while i < dim {
+                let j = i ^ d
+                let s = cd_sigma(i, j, bits) as f64
+                sum = sum + s * a[i as usize] * b[j as usize]
+                i = i + 1
+            }
+            disp[d as usize] = sum
+            d = d + 1
+        }
+        var mismatches: i32 = 0
+        d = 0
+        while d < dim {
+            if f64_to_bits(direct[d as usize]) != f64_to_bits(disp[d as usize]) {
+                mismatches = mismatches + 1
+            }
+            d = d + 1
+        }
+        if mismatches != 0 { all_ok = 0 }
+
+        // Twist census: negative signs, left-square law, group 2-cocycle law
+        var neg_signs: i32 = 0
+        var left_sq_ok: i32 = 1
+        i = 0
+        while i < dim {
+            var j: i32 = 0
+            while j < dim {
+                let s = cd_sigma(i, j, bits)
+                if s < 0 { neg_signs = neg_signs + 1 }
+                if i > 0 {
+                    let s2 = cd_sigma(i, i ^ j, bits)
+                    if s * s2 != -1 { left_sq_ok = 0 }
+                }
+                j = j + 1
+            }
+            i = i + 1
+        }
+        var cocycle_ok: i32 = 1
+        var cex_i: i32 = -1
+        var cex_j: i32 = -1
+        var cex_k: i32 = -1
+        if bits <= 4 {
+            i = 0
+            while i < dim && cocycle_ok == 1 {
+                var j: i32 = 0
+                while j < dim && cocycle_ok == 1 {
+                    var k: i32 = 0
+                    while k < dim && cocycle_ok == 1 {
+                        let lhs = cd_sigma(i, j, bits) * cd_sigma(i ^ j, k, bits)
+                        let rhs = cd_sigma(j, k, bits) * cd_sigma(i, j ^ k, bits)
+                        if lhs != rhs {
+                            cocycle_ok = 0
+                            cex_i = i
+                            cex_j = j
+                            cex_k = k
+                        }
+                        k = k + 1
+                    }
+                    j = j + 1
+                }
+                i = i + 1
+            }
+        } else {
+            // Check canonical witness (1, 2, 4) at level 5 without O(32^3) scan
+            let lhs5 = cd_sigma(1, 2, 5) * cd_sigma(3, 4, 5)
+            let rhs5 = cd_sigma(2, 4, 5) * cd_sigma(1, 6, 5)
+            if lhs5 != rhs5 {
+                cocycle_ok = 0
+                cex_i = 1
+                cex_j = 2
+                cex_k = 4
+            }
+        }
+        if left_sq_ok != 1 { all_ok = 0 }
+        if bits <= 2 && cocycle_ok != 1 { all_ok = 0 }
+        if bits >= 3 && cocycle_ok != 0 { all_ok = 0 }
+
+        print("BITS=")
+        print_int(bits as i64)
+        print(" DIM=")
+        print_int(dim as i64)
+        print(" MISMATCHES=")
+        print_int(mismatches as i64)
+        print(" NEG_SIGNS=")
+        print_int(neg_signs as i64)
+        print(" LEFT_SQ=")
+        print_int(left_sq_ok as i64)
+        print(" COCYCLE=")
+        print_int(cocycle_ok as i64)
+        print(" CEX=")
+        print_int(cex_i as i64)
+        print(",")
+        print_int(cex_j as i64)
+        print(",")
+        print_int(cex_k as i64)
+        print("\n")
+        bits = bits + 1
+    }
+
+    // Sedenion zero divisor (e3 + e10) * (e6 - e15) computed via cd_sigma
+    var z: [f64; 16] = [0.0; 16]
+    var w: [f64; 16] = [0.0; 16]
+    var prod: [f64; 16] = [0.0; 16]
+    z[3] = 1.0
+    z[10] = 1.0
+    w[6] = 1.0
+    w[15] = 0.0 - 1.0
+    var d2: i32 = 0
+    while d2 < 16 {
+        var acc: f64 = 0.0
+        var i2: i32 = 0
+        while i2 < 16 {
+            acc = acc + (cd_sigma(i2, i2 ^ d2, 4) as f64) * z[i2 as usize] * w[(i2 ^ d2) as usize]
+            i2 = i2 + 1
+        }
+        prod[d2 as usize] = acc
+        d2 = d2 + 1
+    }
+    var zn2: f64 = 0.0
+    var wn2: f64 = 0.0
+    var pn2: f64 = 0.0
+    d2 = 0
+    while d2 < 16 {
+        zn2 = zn2 + z[d2 as usize] * z[d2 as usize]
+        wn2 = wn2 + w[d2 as usize] * w[d2 as usize]
+        pn2 = pn2 + prod[d2 as usize] * prod[d2 as usize]
+        d2 = d2 + 1
+    }
+
+    // Exact Kulisch136Acc subnormal underflow: 2^-538 * 2^-538 = 2^-1076 -> f64 +0.0
+    let pow2_neg538_bits: i64 = (485 as i64) << 52
+    var kacc: Kulisch136Acc = kulisch136_zero()
+    kulisch136_add_bits(&!kacc, pow2_neg538_bits, pow2_neg538_bits)
+    let rounded_bits: i64 = kulisch136_to_bits_rn(&kacc)
+    var nz_limb_idx: i64 = -1
+    var nz_limb_val: i64 = 0
+    var li: i64 = 0
+    while li < 136 {
+        if kacc.limbs[li as usize] != 0 {
+            nz_limb_idx = li
+            nz_limb_val = kacc.limbs[li as usize]
+        }
+        li = li + 1
+    }
+    // Exact f64-representable TwoSum absorption witness for ze_rounded_f64:
+    // (1.0 + 2^-100) rounds to 1.0, so surface (s - 1.0) == 0.0 while the exact
+    // lost residual is err == 2^-100 (bits 923 << 52 = 4156821690837794816).
+    let pow2_neg100_bits: i64 = (923 as i64) << 52
+    let pow2_neg100: f64 = bits_to_f64(pow2_neg100_bits)
+    let ts_sum: f64 = 1.0 + pow2_neg100
+    let ts_bv: f64 = ts_sum - 1.0
+    let ts_err: f64 = (1.0 - (ts_sum - ts_bv)) + (pow2_neg100 - ts_bv)
+    let ts_err_bits: i64 = f64_to_bits(ts_err)
+
+    let ze_abs = ze_absent_f64()
+    let ze_can = ze_cancelled_f64(3.25, 0.0 - 3.25)
+    let ze_ann = ze_annihilated_norms_f64(zn2, wn2, pn2)
+    let ze_res = ze_below_resolution_f64(0.0004, 0.001)
+    let ze_rnd = ze_rounded_f64(ts_bv, ts_err)
+
+    let all_zero_surface: i64 = if
+        ze_value_f64(ze_abs) == 0.0 &&
+        ze_value_f64(ze_can) == 0.0 &&
+        ze_value_f64(ze_ann) == 0.0 &&
+        ze_value_f64(ze_res) == 0.0 &&
+        ze_value_f64(ze_rnd) == 0.0 &&
+        ze_same_surface(ze_abs, ze_ann) &&
+        ze_same_surface(ze_can, ze_rnd)
+    { 1 } else { 0 }
+
+    let distinct_prov: i64 = if
+        !ze_same_provenance(ze_abs, ze_can) &&
+        !ze_same_provenance(ze_abs, ze_ann) &&
+        !ze_same_provenance(ze_abs, ze_res) &&
+        !ze_same_provenance(ze_abs, ze_rnd) &&
+        !ze_same_provenance(ze_can, ze_ann) &&
+        !ze_same_provenance(ze_can, ze_res) &&
+        !ze_same_provenance(ze_can, ze_rnd) &&
+        !ze_same_provenance(ze_ann, ze_res) &&
+        !ze_same_provenance(ze_ann, ze_rnd) &&
+        !ze_same_provenance(ze_res, ze_rnd)
+    { 1 } else { 0 }
+
+    let erased = ze_discharge_f64(ze_ann, ze_discharge_reason_export())
+    let discharge_ok: i64 = if
+        ze_invalid_discharge_reason() == 0 &&
+        ze_erased_value_f64(erased) == 0.0 &&
+        ze_erased_source_flags(erased) == ze_flag_annihilated() &&
+        ze_erased_reason_tag(erased) == ze_discharge_reason_export()
+    { 1 } else { 0 }
+
+    print("ZD_NORM_Z=")
+    print_int(zn2 as i64)
+    print(" ZD_NORM_W=")
+    print_int(wn2 as i64)
+    print(" ZD_NORM_PROD=")
+    print_int(pn2 as i64)
+    print("\n")
+    print("KULISCH_ROUNDED_BITS=")
+    print_int(rounded_bits)
+    print(" LIMB_IDX=")
+    print_int(nz_limb_idx)
+    print(" LIMB_VAL=")
+    print_int(nz_limb_val)
+    print("\n")
+    print("ZE_ROUNDED_RESIDUAL_BITS=")
+    print_int(f64_to_bits(ze_residual_f64(ze_rnd)))
+    print("\n")
+    print("ZE_FLAGS=")
+    print_int(ze_evidence_flags(ze_abs))
+    print(",")
+    print_int(ze_evidence_flags(ze_can))
+    print(",")
+    print_int(ze_evidence_flags(ze_ann))
+    print(",")
+    print_int(ze_evidence_flags(ze_res))
+    print(",")
+    print_int(ze_evidence_flags(ze_rnd))
+    print("\n")
+    print("ALL_ZERO_SURFACE=")
+    print_int(all_zero_surface)
+    print("\n")
+    print("DISTINCT_PROVENANCE=")
+    print_int(distinct_prov)
+    print("\n")
+    print("DISCHARGE_OK=")
+    print_int(discharge_ok)
+    print("\n")
+
+    if all_ok == 1 &&
+       zn2 == 2.0 && wn2 == 2.0 && pn2 == 0.0 &&
+       rounded_bits == 0 && nz_limb_idx >= 0 && nz_limb_val != 0 &&
+       ts_bv == 0.0 && ts_err_bits == pow2_neg100_bits &&
+       f64_to_bits(ze_residual_f64(ze_rnd)) == pow2_neg100_bits &&
+       all_zero_surface == 1 && distinct_prov == 1 && discharge_ok == 1 &&
+       ze_evidence_flags(ze_abs) == ze_flag_absent() &&
+       ze_evidence_flags(ze_can) == ze_flag_cancelled() &&
+       ze_evidence_flags(ze_ann) == ze_flag_annihilated() &&
+       ze_evidence_flags(ze_res) == ze_flag_below_resolution() &&
+       ze_evidence_flags(ze_rnd) == ze_flag_rounded() {
+        println("XOR_ZERO_ENCOUNTER PASS")
+        return 0
+    }
+    println("XOR_ZERO_ENCOUNTER FAIL")
+    1
+}

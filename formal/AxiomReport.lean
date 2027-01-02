@@ -41,6 +41,10 @@ import SCZeroAxiomDotSyndrome
 import SCEpistemicSiliconTriad
 import SCPureKernelTCB
 import SCSyndromeSelectiveEpistemic
+import SCConvergenceDetector
+import SCXorZeroEncounter
+import SCEpistemicFermentation
+import SCSparkPairArbiter
 import Epistemic
 import SecondOrderGUM
 import CorrelationPSD
@@ -590,3 +594,70 @@ run_cmd do
 #print axioms SCCore.Generic.certified_run_safe
 #print axioms SCCore.Generic.bind_truncation_iff
 #print axioms SCCore.Generic.eval_truncation_iff
+
+-- Year-2 Wave-2 Pillar V: Executable Convergence Detector (pure kernel).
+#print axioms SCConvergenceDetector.sameOrbit_refl
+#print axioms SCConvergenceDetector.sameOrbit_symm
+#print axioms SCConvergenceDetector.sameOrbit_trans
+#print axioms SCConvergenceDetector.sameOrbit_equivalence
+#print axioms SCConvergenceDetector.invariant_eq_of_sameOrbit
+#print axioms SCConvergenceDetector.invariant_mismatch_falsifies_orbit
+#print axioms SCConvergenceDetector.blindCollision_capped_at_hypothesis
+#print axioms SCConvergenceDetector.promote_blocks_llm
+#print axioms SCConvergenceDetector.promote_blocks_missing_witness
+#print axioms SCConvergenceDetector.promote_witnessed_iff_prover
+#print axioms SCConvergenceDetector.promote_sound_and_blocks_llm
+#print axioms SCConvergenceDetector.zdPairPred_level4_eq_crown
+#print axioms SCConvergenceDetector.crown7_zd_edge_count
+#print axioms SCConvergenceDetector.crown7_vertex8_isolated
+#print axioms SCConvergenceDetector.crown7_active_vertices_regular6
+#print axioms SCConvergenceDetector.crown7_triangles_zero
+#print axioms SCConvergenceDetector.crown7_four_cycles_210
+#print axioms SCConvergenceDetector.sabotage_edge_count_drops
+#print axioms SCConvergenceDetector.sabotage_refutes_orbit
+#print axioms SCConvergenceDetector.swapSide_involution
+#print axioms SCConvergenceDetector.swapSide_preserves_crown
+#print axioms SCConvergenceDetector.level5_triangle_witness_2_11_26
+#print axioms SCConvergenceDetector.octonion_e1_e2_e4_not_associative
+#print axioms SCConvergenceDetector.octonion_left_alternative_basis
+#print axioms SCConvergenceDetector.octonion_right_alternative_basis
+#print axioms SCConvergenceDetector.crown7_zd_design_invariants
+
+-- Year-2 Wave-2 Pillar VI: XorConvolution + Zero of Encounter (pure kernel).
+#print axioms SCXorZeroEncounter.xor_partner_involutive
+#print axioms SCXorZeroEncounter.xor_reindex_iff
+#print axioms SCXorZeroEncounter.cdSigma_bits1_group_two_cocycle
+#print axioms SCXorZeroEncounter.cdSigma_bits2_group_two_cocycle
+#print axioms SCXorZeroEncounter.cdSigma_bits2_leftSquare
+#print axioms SCXorZeroEncounter.cdSigma_bits3_leftSquare
+#print axioms SCXorZeroEncounter.cdSigma_bits3_counterexample_1_2_4
+#print axioms SCXorZeroEncounter.cdSigma_bits3_leftSquare_not_two_cocycle
+#print axioms SCXorZeroEncounter.cdSigma_bits4_leftSquare_not_two_cocycle
+#print axioms SCXorZeroEncounter.cdSigma_bits4_sedenion_zd_encounter
+#print axioms SCXorZeroEncounter.zeroKind_flag_injective
+#print axioms SCXorZeroEncounter.same_surface_distinct_provenance
+#print axioms SCXorZeroEncounter.dischargeZero_refuses_zero_reason
+#print axioms SCXorZeroEncounter.dischargeZero_preserves_flag
+
+-- Year-2 Wave-2 Pillar VII: Generic PathKnowledge & Epistemic Fermentation (pure kernel).
+#print axioms SCEpistemicFermentation.join_comm
+#print axioms SCEpistemicFermentation.join_assoc
+#print axioms SCEpistemicFermentation.join_idem
+#print axioms SCEpistemicFermentation.no_fermentation_upgrading
+#print axioms SCEpistemicFermentation.same_surface_distinct_admissibility
+#print axioms SCEpistemicFermentation.dischargePath_sound_complete
+#print axioms SCEpistemicFermentation.dischargePath_preserves_source
+#print axioms SCEpistemicFermentation.verifySeal_iff_eq
+#print axioms SCEpistemicFermentation.tampered_seal_rejected
+
+-- Year-2 Wave-2 Pillar VIII: Spark Pair Arbiter Mutual Exclusion (pure kernel).
+#print axioms SCSparkPairArbiter.material_mutual_exclusion
+#print axioms SCSparkPairArbiter.transient_and_recovery_grant_nothing
+#print axioms SCSparkPairArbiter.fencing_epoch_monotone
+#print axioms SCSparkPairArbiter.stale_epoch_or_ambiguous_forces_recovery
+#print axioms SCSparkPairArbiter.lease_expiry_never_resumes_slurm
+#print axioms SCSparkPairArbiter.asymmetric_spark_pair_refuses_k8s_tp2
+#print axioms SCSparkPairArbiter.no_silent_tp1_fallback
+#print axioms SCSparkPairArbiter.k8sReserving_refuses_tp1_and_asymmetric
+#print axioms SCSparkPairArbiter.slurmOwned_invalid_authority_forces_recovery
+#print axioms SCSparkPairArbiter.recovery_exit_requires_newer_epoch

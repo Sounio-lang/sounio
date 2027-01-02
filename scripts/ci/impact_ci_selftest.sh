@@ -58,6 +58,15 @@ expect "$(classify_pr tests/compiler/finite_evidence.txt)" compiler true
 expect "$(classify_pr tests/compiler/evidence_families.txt)" compiler true
 expect "$(classify_pr scripts/ci/history_polynomial_gate.sh)" compiler true
 expect "$(classify_pr formal/HistoryPolynomial.lean)" compiler true
+
+for w2_path in demos/year2_wave2_pillars/spark_pair_arbiter_policy.sio tools/convergence/convergence_detector.sio scripts/ci/sounio_year2_wave2_four_pillars_gate.sh; do
+  w2_out="$(classify_pr "$w2_path")"
+  expect "$w2_out" tests true
+  expect "$w2_out" full false
+  w2_mg="$(CI_EVENT_NAME=merge_group "$CLASSIFIER" "$w2_path")"
+  expect "$w2_mg" tests true
+  expect "$w2_mg" full false
+done
 expect "$(classify_pr scripts/ci/evidence_records_gate.sh)" compiler true
 expect "$(classify_pr formal/AtomicRecord.lean)" compiler true
 expect "$(classify_pr formal/BuiltinRecord.lean)" compiler true

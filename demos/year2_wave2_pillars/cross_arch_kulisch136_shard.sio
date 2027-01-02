@@ -1,0 +1,176 @@
+// demos/year2_wave2_pillars/cross_arch_kulisch136_shard.sio
+//
+// Pillar VIII — Cross-Architecture x86-64 <-> ARM64 GB10 Spark Kulisch136 Shard.
+// Compiled both natively for x86-64 and cross-compiled via `-t aarch64-linux`,
+// executed identically on x86-64 and physical ARM64 GB10 (gpuorangefs-multi-spark-3c59).
+// Uses stdlib/hardware/epistemic_kulisch_tmr.sio with catastrophic cancellation
+// (1e16 + 1.0 + 42.5) + (-1e16 + 1337.25 + 0.5) = 1381.25 exact and distinct
+// single-lane SEU fault injections:
+//   - Shard 0: lane 0 flipped on limb 34 (fault_xor=1) => lane_mask = 1
+//   - Shard 1: lane 2 flipped on limb 35 (fault_xor=2) => lane_mask = 4
+//   - Fused:   lane_mask = 1 | 4 = 5, status = 1, exact bits = f64_to_bits(1381.25).
+
+use hardware::epistemic_kulisch_tmr::{
+    Kulisch136Acc,
+    EpistemicSiliconVote,
+    kulisch136_zero,
+    kulisch136_lane_step,
+    kulisch136_tmr_vote_syndrome,
+    kulisch136_merge_with_syndrome,
+    kulisch136_to_bits_rn,
+}
+
+fn run_shard0(out_vote: &!EpistemicSiliconVote, out_acc: &!Kulisch136Acc) with Mut, Panic {
+    let b_pos_big = f64_to_bits(1.0e16)
+    let b_one = f64_to_bits(1.0)
+    let b_42_5 = f64_to_bits(42.5)
+    var l0 = kulisch136_zero()
+    var l1 = kulisch136_zero()
+    var l2 = kulisch136_zero()
+
+    kulisch136_lane_step(0, &!l0, b_pos_big, b_one, 1, 34, 1)
+    kulisch136_lane_step(1, &!l1, b_pos_big, b_one, 1, -1, 0)
+    kulisch136_lane_step(2, &!l2, b_pos_big, b_one, 1, -1, 0)
+
+    kulisch136_lane_step(0, &!l0, b_one, b_one, 1, -1, 0)
+    kulisch136_lane_step(1, &!l1, b_one, b_one, 1, -1, 0)
+    kulisch136_lane_step(2, &!l2, b_one, b_one, 1, -1, 0)
+
+    kulisch136_lane_step(0, &!l0, b_42_5, b_one, 1, -1, 0)
+    kulisch136_lane_step(1, &!l1, b_42_5, b_one, 1, -1, 0)
+    kulisch136_lane_step(2, &!l2, b_42_5, b_one, 1, -1, 0)
+
+    *out_vote = kulisch136_tmr_vote_syndrome(&l0, &l1, &l2)
+    // Healthy majority accumulator for merge (l1 matches l2)
+    *out_acc = l1
+}
+
+fn run_shard1(out_vote: &!EpistemicSiliconVote, out_acc: &!Kulisch136Acc) with Mut, Panic {
+    let b_neg_big = f64_to_bits(0.0 - 1.0e16)
+    let b_one = f64_to_bits(1.0)
+    let b_1337_25 = f64_to_bits(1337.25)
+    let b_0_5 = f64_to_bits(0.5)
+    var l0 = kulisch136_zero()
+    var l1 = kulisch136_zero()
+    var l2 = kulisch136_zero()
+
+    kulisch136_lane_step(0, &!l0, b_neg_big, b_one, 1, -1, 0)
+    kulisch136_lane_step(1, &!l1, b_neg_big, b_one, 1, -1, 0)
+    kulisch136_lane_step(2, &!l2, b_neg_big, b_one, 1, 35, 2)
+
+    kulisch136_lane_step(0, &!l0, b_1337_25, b_one, 1, -1, 0)
+    kulisch136_lane_step(1, &!l1, b_1337_25, b_one, 1, -1, 0)
+    kulisch136_lane_step(2, &!l2, b_1337_25, b_one, 1, -1, 0)
+
+    kulisch136_lane_step(0, &!l0, b_0_5, b_one, 1, -1, 0)
+    kulisch136_lane_step(1, &!l1, b_0_5, b_one, 1, -1, 0)
+    kulisch136_lane_step(2, &!l2, b_0_5, b_one, 1, -1, 0)
+
+    *out_vote = kulisch136_tmr_vote_syndrome(&l0, &l1, &l2)
+    // Healthy majority accumulator for merge (l0 matches l1)
+    *out_acc = l0
+}
+
+fn dump_nonzero_limbs(prefix: i64, acc: &Kulisch136Acc) with IO, Mut, Panic {
+    var i: i64 = 0
+    while i < 136 {
+        let v = acc.limbs[i as usize]
+        if v != 0 {
+            if prefix == 0 {
+                print("S0_LIMB_")
+            } else {
+                print("S1_LIMB_")
+            }
+            print_int(i)
+            print("=")
+            print_int(v)
+            print("\n")
+        }
+        i = i + 1
+    }
+}
+
+fn main() -> i32 with IO, Mut, Panic {
+    var v0 = EpistemicSiliconVote { voted_bits: 0, syndrome: 0, status: 0, disagree_limbs: 0, lane_mask: 0 }
+    var v1 = EpistemicSiliconVote { voted_bits: 0, syndrome: 0, status: 0, disagree_limbs: 0, lane_mask: 0 }
+    var a0 = kulisch136_zero()
+    var a1 = kulisch136_zero()
+
+    run_shard0(&!v0, &!a0)
+    run_shard1(&!v1, &!a1)
+
+    let naive_s0: f64 = (1.0e16 + 1.0) + 42.5
+    let naive_s1: f64 = ((0.0 - 1.0e16) + 1337.25) + 0.5
+    let naive_sum_bits: i64 = f64_to_bits(naive_s0 + naive_s1)
+    let exact_expected_bits: i64 = f64_to_bits(1381.25)
+
+    print("S0_VOTED_BITS=")
+    print_int(v0.voted_bits)
+    print("\n")
+    print("S0_STATUS=")
+    print_int(v0.status)
+    print("\n")
+    print("S0_LANE_MASK=")
+    print_int(v0.lane_mask)
+    print("\n")
+    print("S0_DISAGREE=")
+    print_int(v0.disagree_limbs)
+    print("\n")
+    print("S0_SYNDROME=")
+    print_int(v0.syndrome)
+    print("\n")
+    dump_nonzero_limbs(0, &a0)
+
+    print("S1_VOTED_BITS=")
+    print_int(v1.voted_bits)
+    print("\n")
+    print("S1_STATUS=")
+    print_int(v1.status)
+    print("\n")
+    print("S1_LANE_MASK=")
+    print_int(v1.lane_mask)
+    print("\n")
+    print("S1_DISAGREE=")
+    print_int(v1.disagree_limbs)
+    print("\n")
+    print("S1_SYNDROME=")
+    print_int(v1.syndrome)
+    print("\n")
+    dump_nonzero_limbs(1, &a1)
+
+    let fused = kulisch136_merge_with_syndrome(&!a0, &a1, v0, v1)
+    let fused_check_bits = kulisch136_to_bits_rn(&a0)
+
+    print("FUSED_VOTED_BITS=")
+    print_int(fused.voted_bits)
+    print("\n")
+    print("FUSED_STATUS=")
+    print_int(fused.status)
+    print("\n")
+    print("FUSED_LANE_MASK=")
+    print_int(fused.lane_mask)
+    print("\n")
+    print("FUSED_DISAGREE=")
+    print_int(fused.disagree_limbs)
+    print("\n")
+    print("FUSED_SYNDROME=")
+    print_int(fused.syndrome)
+    print("\n")
+    print("EXACT_EXPECTED_BITS=")
+    print_int(exact_expected_bits)
+    print("\n")
+    print("NAIVE_F64_BITS=")
+    print_int(naive_sum_bits)
+    print("\n")
+
+    if fused.voted_bits == exact_expected_bits &&
+       fused_check_bits == exact_expected_bits &&
+       fused.voted_bits != naive_sum_bits &&
+       fused.status == 1 &&
+       fused.lane_mask == 5 {
+        println("CROSS_ARCH_KULISCH136 PASS")
+        return 0
+    }
+    println("CROSS_ARCH_KULISCH136 FAIL")
+    1
+}

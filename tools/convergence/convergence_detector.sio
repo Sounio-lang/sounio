@@ -1,0 +1,677 @@
+// tools/convergence/convergence_detector.sio
+//
+// Executable Convergence Detector (Pillar V).
+// Implements docs/internal/garden/seeds/2026-08-30-convergence-detector.md:
+//   1. Blind calibration replay: derives the level-4 sedenion ZD design directly
+//      from stdlib/algebra/cayley_dickson.sio::cd_sigma(i, j, 4) and compares
+//      it against a scrambled H_7 ⊔ K_1 crown graph under a declared vertex
+//      permutation gauge, computing GF(2) cycle-code rank [42, 29, 4],
+//      recovering an explicit isomorphism witness blindly from adjacency, and
+//      capping blind collisions at EvidenceTier::Hypothesis until witnessed.
+//   2. 1-edge sabotage falsifier (42 -> 41 edges, min degree 6 -> 5, refused).
+//   3. Level-5 Cayley-Dickson collapse from cd_sigma(i, j, 5)
+//      (294 edges, 1092 triangles, witness triangle (2, 11, 26), distance 3).
+//   4. Anti-Eurisko promotion ceiling: ROLE_LLM_REVIEW_ONLY and missing-witness
+//      requests cannot promote past Hypothesis.
+//   5. Cross-domain order-dependence probe: octonion associativity/alternativity
+//      vs a saturable sequential CYP3A4-like order model killed by alternativity.
+
+use algebra::cayley_dickson::cd_sigma
+
+fn role_detector() -> i64 { 0 }
+fn role_prover() -> i64 { 1 }
+fn role_llm_review_only() -> i64 { 2 }
+
+fn tier_garden() -> i64 { 0 }
+fn tier_hypothesis() -> i64 { 1 }
+fn tier_witnessed_iso() -> i64 { 2 }
+
+fn promote_tier(role: i64, has_witness: i64, claimed: i64) -> i64 {
+    if claimed == tier_garden() { return tier_garden() }
+    if role == role_prover() && has_witness == 1 && claimed == tier_witnessed_iso() {
+        return tier_witnessed_iso()
+    }
+    tier_hypothesis()
+}
+
+fn edge_idx(n: i32, i: i32, j: i32) -> usize {
+    (i * n + j) as usize
+}
+
+fn zd_edge_pred(i: i32, j: i32, bits: i32) -> i32 with Mut, Panic, Div {
+    let dim: i32 = 1 << bits
+    if i < 1 || j <= i || j >= dim { return 0 }
+    let ell = i ^ j
+    var k: i32 = 1
+    while k < dim {
+        if k != i && k != j && k != ell {
+            let s1 = cd_sigma(i, k, bits)
+            let s2 = cd_sigma(j, k, bits)
+            let s3 = cd_sigma(i, k ^ ell, bits)
+            let s4 = cd_sigma(j, k ^ ell, bits)
+            if s1 * s2 * s3 * s4 == 1 {
+                return 1
+            }
+        }
+        k = k + 1
+    }
+    0
+}
+
+fn build_zd4(adj: &![i32; 256]) with Mut, Panic, Div {
+    var i: i32 = 0
+    while i < 256 {
+        (*adj)[i as usize] = 0
+        i = i + 1
+    }
+    i = 1
+    while i < 16 {
+        var j: i32 = i + 1
+        while j < 16 {
+            if zd_edge_pred(i, j, 4) == 1 {
+                (*adj)[edge_idx(16, i, j)] = 1
+                (*adj)[edge_idx(16, j, i)] = 1
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+}
+
+fn build_zd5(adj: &![i32; 1024]) with Mut, Panic, Div {
+    var i: i32 = 0
+    while i < 1024 {
+        (*adj)[i as usize] = 0
+        i = i + 1
+    }
+    i = 1
+    while i < 32 {
+        var j: i32 = i + 1
+        while j < 32 {
+            if zd_edge_pred(i, j, 5) == 1 {
+                (*adj)[edge_idx(32, i, j)] = 1
+                (*adj)[edge_idx(32, j, i)] = 1
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+}
+
+fn build_scrambled_crown(adj: &![i32; 256]) with Mut, Panic {
+    // Explicit bijection on 0..15 fixing 0 and scrambling {1..15}, moving
+    // isolated vertex 8 -> 3 so the detector cannot assume label positions.
+    let perm: [i32; 16] = [0, 11, 14, 10, 15, 9, 13, 12, 3, 7, 1, 6, 4, 8, 5, 2]
+    var i: i32 = 0
+    while i < 256 {
+        (*adj)[i as usize] = 0
+        i = i + 1
+    }
+    var a: i32 = 1
+    while a <= 7 {
+        var b: i32 = 1
+        while b <= 7 {
+            if a != b {
+                let u = perm[a as usize]
+                let v = perm[(8 + b) as usize]
+                (*adj)[edge_idx(16, u, v)] = 1
+                (*adj)[edge_idx(16, v, u)] = 1
+            }
+            b = b + 1
+        }
+        a = a + 1
+    }
+}
+
+fn gf2_incidence_rank16(adj: [i32; 256]) -> i32 with Mut, Panic {
+    // Compute rank over GF(2) of the 16 x 42 (<= 64 cols packed in i64) vertex-edge
+    // incidence matrix of a graph on 1..15.
+    var rows: [i64; 16] = [0; 16]
+    var col: i32 = 0
+    var i: i32 = 1
+    while i < 16 {
+        var j: i32 = i + 1
+        while j < 16 {
+            if adj[edge_idx(16, i, j)] == 1 {
+                if col < 62 {
+                    let bit: i64 = (1 as i64) << col
+                    rows[i as usize] = rows[i as usize] ^ bit
+                    rows[j as usize] = rows[j as usize] ^ bit
+                }
+                col = col + 1
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    var rank: i32 = 0
+    var c: i32 = 0
+    while c < col && c < 62 && rank < 16 {
+        let mask: i64 = (1 as i64) << c
+        var pivot: i32 = -1
+        var r: i32 = rank
+        while r < 16 {
+            if (rows[r as usize] & mask) != 0 {
+                pivot = r
+                r = 16
+            } else {
+                r = r + 1
+            }
+        }
+        if pivot >= 0 {
+            let tmp = rows[rank as usize]
+            rows[rank as usize] = rows[pivot as usize]
+            rows[pivot as usize] = tmp
+            var r2: i32 = 0
+            while r2 < 16 {
+                if r2 != rank && (rows[r2 as usize] & mask) != 0 {
+                    rows[r2 as usize] = rows[r2 as usize] ^ rows[rank as usize]
+                }
+                r2 = r2 + 1
+            }
+            rank = rank + 1
+        }
+        c = c + 1
+    }
+    rank
+}
+
+fn graph16_stats(adj: [i32; 256], out: &![i32; 8]) with Mut, Panic {
+    // out: [active, isolated, edges, min_deg, max_deg, triangles, four_cycles, rank]
+    var active: i32 = 0
+    var isolated: i32 = 0
+    var edges: i32 = 0
+    var min_deg: i32 = 999
+    var max_deg: i32 = 0
+    var v: i32 = 1
+    while v < 16 {
+        var deg: i32 = 0
+        var u: i32 = 1
+        while u < 16 {
+            if adj[edge_idx(16, v, u)] == 1 {
+                deg = deg + 1
+                if u > v { edges = edges + 1 }
+            }
+            u = u + 1
+        }
+        if deg == 0 {
+            isolated = isolated + 1
+        } else {
+            active = active + 1
+            if deg < min_deg { min_deg = deg }
+            if deg > max_deg { max_deg = deg }
+        }
+        v = v + 1
+    }
+    if active == 0 { min_deg = 0 }
+    var triangles: i32 = 0
+    var i: i32 = 1
+    while i < 16 {
+        var j: i32 = i + 1
+        while j < 16 {
+            if adj[edge_idx(16, i, j)] == 1 {
+                var k: i32 = j + 1
+                while k < 16 {
+                    if adj[edge_idx(16, j, k)] == 1 && adj[edge_idx(16, i, k)] == 1 {
+                        triangles = triangles + 1
+                    }
+                    k = k + 1
+                }
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    // Count unordered 4-cycles: each C_4 has 2 non-adjacent pairs; count pairs
+    // of vertices (a < b) and pairs of common neighbors (c < d) with c > a,
+    // dividing by 2 since each 4-cycle appears for both opposite pairs.
+    var c4_twice: i32 = 0
+    var a: i32 = 1
+    while a < 16 {
+        var b: i32 = a + 1
+        while b < 16 {
+            var c: i32 = 1
+            while c < 16 {
+                if c != a && c != b && adj[edge_idx(16, a, c)] == 1 && adj[edge_idx(16, b, c)] == 1 {
+                    var d: i32 = c + 1
+                    while d < 16 {
+                        if d != a && d != b && adj[edge_idx(16, a, d)] == 1 && adj[edge_idx(16, b, d)] == 1 {
+                            c4_twice = c4_twice + 1
+                        }
+                        d = d + 1
+                    }
+                }
+                c = c + 1
+            }
+            b = b + 1
+        }
+        a = a + 1
+    }
+    let rank = gf2_incidence_rank16(adj)
+    (*out)[0] = active
+    (*out)[1] = isolated
+    (*out)[2] = edges
+    (*out)[3] = min_deg
+    (*out)[4] = max_deg
+    (*out)[5] = triangles
+    (*out)[6] = c4_twice / 2
+    (*out)[7] = rank
+}
+
+fn find_unique_non_neighbor(adj: [i32; 256], v: i32, iso: i32) -> i32 with Mut, Panic {
+    var found: i32 = -1
+    var count: i32 = 0
+    var u: i32 = 1
+    while u < 16 {
+        if u != v && u != iso && adj[edge_idx(16, v, u)] == 0 {
+            // Check whether u is in the opposite bipartition side by seeing if
+            // u shares zero neighbors with v (in H_7 opposite non-neighbors share all 6 neighbors).
+            var shared: i32 = 0
+            var w: i32 = 1
+            while w < 16 {
+                if adj[edge_idx(16, v, w)] == 1 && adj[edge_idx(16, u, w)] == 1 {
+                    shared = shared + 1
+                }
+                w = w + 1
+            }
+            if shared == 0 {
+                found = u
+                count = count + 1
+            }
+        }
+        u = u + 1
+    }
+    if count == 1 { found } else { -1 }
+}
+
+fn recover_crown_bijection(zd: [i32; 256], cr: [i32; 256], mapping: &![i32; 16]) -> i32 with Mut, Panic {
+    var i: i32 = 0
+    while i < 16 {
+        (*mapping)[i as usize] = -1
+        i = i + 1
+    }
+    (*mapping)[0] = 0
+    // Locate isolated vertex in each graph
+    var zd_iso: i32 = -1
+    var cr_iso: i32 = -1
+    var v: i32 = 1
+    while v < 16 {
+        var zd_d: i32 = 0
+        var cr_d: i32 = 0
+        var u: i32 = 1
+        while u < 16 {
+            zd_d = zd_d + zd[edge_idx(16, v, u)]
+            cr_d = cr_d + cr[edge_idx(16, v, u)]
+            u = u + 1
+        }
+        if zd_d == 0 { zd_iso = v }
+        if cr_d == 0 { cr_iso = v }
+        v = v + 1
+    }
+    if zd_iso < 0 || cr_iso < 0 { return 0 }
+    (*mapping)[zd_iso as usize] = cr_iso
+
+    // Pick first active vertex in ZD and first active vertex in Crown
+    var z0: i32 = -1
+    var c0: i32 = -1
+    v = 1
+    while v < 16 {
+        if z0 < 0 && v != zd_iso { z0 = v }
+        if c0 < 0 && v != cr_iso { c0 = v }
+        v = v + 1
+    }
+    let z0_mate = find_unique_non_neighbor(zd, z0, zd_iso)
+    let c0_mate = find_unique_non_neighbor(cr, c0, cr_iso)
+    if z0_mate < 0 || c0_mate < 0 { return 0 }
+
+    (*mapping)[z0 as usize] = c0
+    (*mapping)[z0_mate as usize] = c0_mate
+
+    // Collect neighbors of z0_mate (same side as z0) and neighbors of c0_mate (same side as c0)
+    var z_nbrs: [i32; 6] = [0; 6]
+    var c_nbrs: [i32; 6] = [0; 6]
+    var zn: i32 = 0
+    var cn: i32 = 0
+    v = 1
+    while v < 16 {
+        if zd[edge_idx(16, z0_mate, v)] == 1 && zn < 6 {
+            z_nbrs[zn as usize] = v
+            zn = zn + 1
+        }
+        if cr[edge_idx(16, c0_mate, v)] == 1 && cn < 6 {
+            c_nbrs[cn as usize] = v
+            cn = cn + 1
+        }
+        v = v + 1
+    }
+    if zn != 6 || cn != 6 { return 0 }
+    var idx: i32 = 0
+    while idx < 6 {
+        let zu = z_nbrs[idx as usize]
+        let cu = c_nbrs[idx as usize]
+        let zum = find_unique_non_neighbor(zd, zu, zd_iso)
+        let cum = find_unique_non_neighbor(cr, cu, cr_iso)
+        if zum < 0 || cum < 0 { return 0 }
+        (*mapping)[zu as usize] = cu
+        (*mapping)[zum as usize] = cum
+        idx = idx + 1
+    }
+
+    // Verify bijection and exact edge preservation across all 16 x 16 pairs.
+    var seen: [i32; 16] = [0; 16]
+    i = 0
+    while i < 16 {
+        let m = (*mapping)[i as usize]
+        if m < 0 || m >= 16 { return 0 }
+        if seen[m as usize] != 0 { return 0 }
+        seen[m as usize] = 1
+        i = i + 1
+    }
+    i = 0
+    while i < 16 {
+        var j: i32 = 0
+        while j < 16 {
+            let mi = (*mapping)[i as usize]
+            let mj = (*mapping)[j as usize]
+            if zd[edge_idx(16, i, j)] != cr[edge_idx(16, mi, mj)] {
+                return 0
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    1
+}
+
+fn fnv1a_step(h: i64, x: i64) -> i64 {
+    // Overflow-safe rolling hash inside signed i64:
+    // h < 4294967291 (< 2^32), mult = 1315423911 (< 2^31) => h * mult + 65535 < 2^63.
+    let modp: i64 = 4294967291
+    let mult: i64 = 1315423911
+    ((h % modp) * mult + (x & 65535)) % modp
+}
+
+fn main() -> i32 with IO, Mut, Panic, Div {
+    var zd4: [i32; 256] = [0; 256]
+    var cr4: [i32; 256] = [0; 256]
+    var sab4: [i32; 256] = [0; 256]
+    var zd5: [i32; 1024] = [0; 1024]
+    var zd_st: [i32; 8] = [0; 8]
+    var cr_st: [i32; 8] = [0; 8]
+    var sab_st: [i32; 8] = [0; 8]
+    var mapping: [i32; 16] = [0; 16]
+
+    build_zd4(&!zd4)
+    build_scrambled_crown(&!cr4)
+    graph16_stats(zd4, &!zd_st)
+    graph16_stats(cr4, &!cr_st)
+
+    var blind_collision: i64 = 1
+    var k: i32 = 0
+    while k < 8 {
+        if zd_st[k as usize] != cr_st[k as usize] {
+            blind_collision = 0
+        }
+        k = k + 1
+    }
+
+    let blind_tier = if blind_collision == 1 {
+        promote_tier(role_detector(), 0, tier_witnessed_iso())
+    } else {
+        tier_garden()
+    }
+    let llm_tier = promote_tier(role_llm_review_only(), 1, tier_witnessed_iso())
+    let no_wit_tier = promote_tier(role_prover(), 0, tier_witnessed_iso())
+
+    let bij_ok = recover_crown_bijection(zd4, cr4, &!mapping)
+    let proved_tier = promote_tier(role_prover(), bij_ok as i64, tier_witnessed_iso())
+
+    // 1-edge sabotage falsifier: drop edge (1, 10)
+    var i: i32 = 0
+    while i < 256 {
+        sab4[i as usize] = zd4[i as usize]
+        i = i + 1
+    }
+    sab4[edge_idx(16, 1, 10)] = 0
+    sab4[edge_idx(16, 10, 1)] = 0
+    graph16_stats(sab4, &!sab_st)
+    var sab_collision: i64 = 1
+    k = 0
+    while k < 8 {
+        if sab_st[k as usize] != cr_st[k as usize] {
+            sab_collision = 0
+        }
+        k = k + 1
+    }
+
+    // Level-5 CD collapse
+    build_zd5(&!zd5)
+    var zd5_edges: i32 = 0
+    var zd5_tris: i32 = 0
+    i = 1
+    while i < 32 {
+        var j: i32 = i + 1
+        while j < 32 {
+            if zd5[edge_idx(32, i, j)] == 1 {
+                zd5_edges = zd5_edges + 1
+                var m: i32 = j + 1
+                while m < 32 {
+                    if zd5[edge_idx(32, j, m)] == 1 && zd5[edge_idx(32, i, m)] == 1 {
+                        zd5_tris = zd5_tris + 1
+                    }
+                    m = m + 1
+                }
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    let w2_11_26 = if zd5[edge_idx(32, 2, 11)] == 1 && zd5[edge_idx(32, 2, 26)] == 1 && zd5[edge_idx(32, 11, 26)] == 1 { 1 } else { 0 }
+
+    // Cross-domain order-dependence probe:
+    // Octonion basis triples (1..7)^3: count associativity failures & alternativity failures
+    var oct_assoc_fails: i32 = 0
+    var oct_alt_fails: i32 = 0
+    var a: i32 = 1
+    while a < 8 {
+        var b: i32 = 1
+        while b < 8 {
+            var c: i32 = 1
+            while c < 8 {
+                let s_l = cd_sigma(a, b, 3) * cd_sigma(a ^ b, c, 3)
+                let s_r = cd_sigma(b, c, 3) * cd_sigma(a, b ^ c, 3)
+                if s_l != s_r {
+                    oct_assoc_fails = oct_assoc_fails + 1
+                    if a == b || b == c {
+                        oct_alt_fails = oct_alt_fails + 1
+                    }
+                }
+                c = c + 1
+            }
+            b = b + 1
+        }
+        a = a + 1
+    }
+
+    // Binary saturable CYP3A4-style composition operator (fixed-point milli-units):
+    //   compose(a, b) = (a * 750) / 1000 + b - (a * b) / 5000
+    // Under an operation-preserving algebra isomorphism gauge phi(a * b) = phi(a) . phi(b),
+    // left alternativity (x * x) * y = x * (x * y) is a genuine gauge invariant.
+    let d1: i64 = 400
+    let d2: i64 = 900
+    let ab: i64 = (d1 * 750) / 1000 + d2 - (d1 * d2) / 5000
+    let ba: i64 = (d2 * 750) / 1000 + d1 - (d2 * d1) / 5000
+    let ddi_order_diff: i64 = if ab != ba { 1 } else { 0 }
+    let c_x: i64 = 500
+    let c_y: i64 = 300
+    let xx: i64 = (c_x * 750) / 1000 + c_x - (c_x * c_x) / 5000
+    let left_alt_lhs: i64 = (xx * 750) / 1000 + c_y - (xx * c_y) / 5000
+    let xy: i64 = (c_x * 750) / 1000 + c_y - (c_x * c_y) / 5000
+    let left_alt_rhs: i64 = (c_x * 750) / 1000 + xy - (c_x * xy) / 5000
+    let ddi_alt_fails: i64 = if left_alt_lhs != left_alt_rhs { 1 } else { 0 }
+    let cross_domain_refused: i64 = if oct_alt_fails != ddi_alt_fails { 1 } else { 0 }
+
+    let zd_code_k = zd_st[2] - zd_st[7]
+    let cr_code_k = cr_st[2] - cr_st[7]
+    let zd_code_d: i32 = if zd_st[5] == 0 { 4 } else { 3 }
+    let cr_code_d: i32 = if cr_st[5] == 0 { 4 } else { 3 }
+    let zd5_dist: i32 = if zd5_tris > 0 { 3 } else { 4 }
+
+    var h: i64 = 2166136261
+    k = 0
+    while k < 8 {
+        h = fnv1a_step(h, zd_st[k as usize] as i64)
+        h = fnv1a_step(h, cr_st[k as usize] as i64)
+        k = k + 1
+    }
+    h = fnv1a_step(h, sab_st[2] as i64)
+    h = fnv1a_step(h, zd5_edges as i64)
+    h = fnv1a_step(h, zd5_tris as i64)
+    h = fnv1a_step(h, oct_assoc_fails as i64)
+    h = fnv1a_step(h, oct_alt_fails as i64)
+    h = fnv1a_step(h, ddi_alt_fails as i64)
+
+    print("ZD4_ACTIVE=")
+    print_int(zd_st[0] as i64)
+    print("\n")
+    print("ZD4_ISOLATED=")
+    print_int(zd_st[1] as i64)
+    print("\n")
+    print("ZD4_EDGES=")
+    print_int(zd_st[2] as i64)
+    print("\n")
+    print("ZD4_MIN_DEG=")
+    print_int(zd_st[3] as i64)
+    print("\n")
+    print("ZD4_MAX_DEG=")
+    print_int(zd_st[4] as i64)
+    print("\n")
+    print("ZD4_TRIANGLES=")
+    print_int(zd_st[5] as i64)
+    print("\n")
+    print("ZD4_FOUR_CYCLES=")
+    print_int(zd_st[6] as i64)
+    print("\n")
+    print("ZD4_CODE_N=")
+    print_int(zd_st[2] as i64)
+    print("\n")
+    print("ZD4_CODE_K=")
+    print_int(zd_code_k as i64)
+    print("\n")
+    print("ZD4_CODE_D=")
+    print_int(zd_code_d as i64)
+    print("\n")
+
+    print("CROWN_ACTIVE=")
+    print_int(cr_st[0] as i64)
+    print("\n")
+    print("CROWN_ISOLATED=")
+    print_int(cr_st[1] as i64)
+    print("\n")
+    print("CROWN_EDGES=")
+    print_int(cr_st[2] as i64)
+    print("\n")
+    print("CROWN_MIN_DEG=")
+    print_int(cr_st[3] as i64)
+    print("\n")
+    print("CROWN_MAX_DEG=")
+    print_int(cr_st[4] as i64)
+    print("\n")
+    print("CROWN_TRIANGLES=")
+    print_int(cr_st[5] as i64)
+    print("\n")
+    print("CROWN_FOUR_CYCLES=")
+    print_int(cr_st[6] as i64)
+    print("\n")
+    print("CROWN_CODE_N=")
+    print_int(cr_st[2] as i64)
+    print("\n")
+    print("CROWN_CODE_K=")
+    print_int(cr_code_k as i64)
+    print("\n")
+    print("CROWN_CODE_D=")
+    print_int(cr_code_d as i64)
+    print("\n")
+
+    print("BLIND_COLLISION=")
+    print_int(blind_collision)
+    print("\n")
+    print("BLIND_TIER=")
+    print_int(blind_tier)
+    print("\n")
+    print("LLM_TIER=")
+    print_int(llm_tier)
+    print("\n")
+    print("NO_WITNESS_TIER=")
+    print_int(no_wit_tier)
+    print("\n")
+    print("BIJECTION_VERIFIED=")
+    print_int(bij_ok as i64)
+    print("\n")
+    print("PROVED_TIER=")
+    print_int(proved_tier)
+    print("\n")
+
+    print("SABOTAGE_EDGES=")
+    print_int(sab_st[2] as i64)
+    print("\n")
+    print("SABOTAGE_MIN_DEG=")
+    print_int(sab_st[3] as i64)
+    print("\n")
+    print("SABOTAGE_COLLISION=")
+    print_int(sab_collision)
+    print("\n")
+
+    print("ZD5_EDGES=")
+    print_int(zd5_edges as i64)
+    print("\n")
+    print("ZD5_TRIANGLES=")
+    print_int(zd5_tris as i64)
+    print("\n")
+    print("ZD5_WITNESS_2_11_26=")
+    print_int(w2_11_26 as i64)
+    print("\n")
+    print("ZD5_DISTANCE=")
+    print_int(zd5_dist as i64)
+    print("\n")
+
+    print("OCT_ASSOC_FAILS=")
+    print_int(oct_assoc_fails as i64)
+    print("\n")
+    print("OCT_ALT_FAILS=")
+    print_int(oct_alt_fails as i64)
+    print("\n")
+    print("ALGEBRA_GAUGE=OPERATION_PRESERVING_ISOMORPHISM\n")
+    print("DDI_ORDER_DIFF=")
+    print_int(ddi_order_diff)
+    print("\n")
+    print("DDI_ALT_FAILS=")
+    print_int(ddi_alt_fails)
+    print("\n")
+    print("CROSS_DOMAIN_ORBIT_REFUSED=")
+    print_int(cross_domain_refused)
+    print("\n")
+    print("DIGEST=")
+    print_int(h)
+    print("\n")
+
+    if blind_collision == 1 &&
+       blind_tier == tier_hypothesis() &&
+       llm_tier == tier_hypothesis() &&
+       no_wit_tier == tier_hypothesis() &&
+       bij_ok == 1 &&
+       proved_tier == tier_witnessed_iso() &&
+       sab_collision == 0 &&
+       zd5_edges == 294 &&
+       zd5_tris == 1092 &&
+       w2_11_26 == 1 &&
+       oct_alt_fails == 0 &&
+       ddi_order_diff == 1 &&
+       ddi_alt_fails == 1 &&
+       cross_domain_refused == 1 {
+        println("CONVERGENCE_DETECTOR PASS")
+        return 0
+    }
+    println("CONVERGENCE_DETECTOR FAIL")
+    1
+}
