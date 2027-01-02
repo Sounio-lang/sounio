@@ -11917,8 +11917,16 @@ fn checker_check_unary_fields(c: *mut Checker, span: Span, op: UnaryOp, operand:
 }
 
 fn checker_check_field_fields(c: *mut Checker, span: Span, base: Option<Box<Expr> >, name: Name) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
+    var partial_code: i64 = -1
+    if (*c).suppress_linear_consume_depth == 0 {
+        partial_code = checker_project_local((*c).structs,(*c).enums,(*c).fn_sigs,&(*c).env,&!(*c).borrows,base,name,0)
+    }
+    if partial_code >= 0 { (*c).suppress_linear_consume_depth = (*c).suppress_linear_consume_depth + 1 }
     let base_ty = checker_project_base_inplace(c, base)
-    if (*c).suppress_linear_consume_depth == 0 && !checker_is_split_base(base) {
+    if partial_code >= 0 {
+        (*c).suppress_linear_consume_depth = (*c).suppress_linear_consume_depth - 1
+        checker_report_transfer(c,span,partial_code)
+    } else if (*c).suppress_linear_consume_depth == 0 && !checker_is_split_base(base) {
         let projection_code = checker_product_transfer((*c).structs, (*c).enums, (*c).fn_sigs, base_ty, empty_name(), None, None, name)
         checker_report_transfer(c, span, projection_code)
     }
@@ -15762,7 +15770,7 @@ fn checker_borrow_place_name(c: *mut Checker, opt: Option<Box<Expr> >) -> Name w
     // 3 KB [Name; 8] local is a known stack hazard on this spine).
     var depth: i64 = 0
     var cur = place
-    while cur.kind == ExprKind::ExprFieldAccess && depth < 8 {
+    while cur.kind == ExprKind::ExprFieldAccess {
         depth = depth + 1
         let b = expr_opt_get(cur.left)
         if b == 0 as *mut Expr { return empty_type_name() }
@@ -15823,12 +15831,18 @@ fn checker_check_unary_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
         return checker_check_slice_borrow_expr_inplace(c, e)
     }
     // A direct named borrow observes the owner; typing its place must not move it.
-    // Restrict suppression to an identifier, never arbitrary expressions with calls.
+    // Suppress only a verified local place, never a call or index expression.
     let place = expr_opt_get(e.left)
+    var field_loan: i64 = -1
     var named_borrow = false
     if place != 0 as *mut Expr {
         if e.un_op == UnaryOp::OpRef || e.un_op == UnaryOp::OpRefMut {
             named_borrow = (*place).kind == ExprKind::ExprIdent
+            if (*place).kind == ExprKind::ExprFieldAccess {
+                let mode = if e.un_op == UnaryOp::OpRef { 1 } else { 2 }
+                field_loan = checker_project_local((*c).structs,(*c).enums,(*c).fn_sigs,&(*c).env,&!(*c).borrows,(*place).left,(*place).name,mode)
+                named_borrow = field_loan >= 0
+            }
         }
     }
     if named_borrow { (*c).suppress_linear_consume_depth = (*c).suppress_linear_consume_depth + 1 }
@@ -15854,7 +15868,9 @@ fn checker_check_unary_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
         checker_report_error_at_inplace(c, e.span, 5, 0, 0, 0)
     }
     // Borrow checking for &x / &!x on a named variable.
-    if e.un_op == UnaryOp::OpRef || e.un_op == UnaryOp::OpRefMut {
+    if field_loan > 0 {
+        checker_report_error_at_inplace(c,e.span,field_loan,0,0,0)
+    } else if field_loan < 0 && (e.un_op == UnaryOp::OpRef || e.un_op == UnaryOp::OpRefMut) {
         let borrow_name = checker_borrow_place_name(c, e.left)
         if borrow_name.len > 0 {
             if e.un_op == UnaryOp::OpRefMut {
@@ -16017,7 +16033,19 @@ fn checker_check_field_access_inplace(c: *mut Checker, e: Expr) -> TypeEntry wit
     if checker_expr_is_gpu_axis_field(e) {
         return ty_i64()
     }
+    var partial_code: i64 = -1
+    if (*c).suppress_linear_consume_depth == 0 {
+        partial_code = checker_project_local((*c).structs,(*c).enums,(*c).fn_sigs,&(*c).env,&!(*c).borrows,e.left,e.name,0)
+    }
+    if partial_code >= 0 { (*c).suppress_linear_consume_depth = (*c).suppress_linear_consume_depth + 1 }
     let base_ty = checker_project_base_inplace(c, e.left)
+    if partial_code >= 0 {
+        (*c).suppress_linear_consume_depth = (*c).suppress_linear_consume_depth - 1
+        checker_report_transfer(c,e.span,partial_code)
+    } else if (*c).suppress_linear_consume_depth == 0 && !checker_is_split_base(e.left) {
+        let projection_code = checker_product_transfer((*c).structs, (*c).enums, (*c).fn_sigs, base_ty, empty_name(), None, None, e.name)
+        checker_report_transfer(c, e.span, projection_code)
+    }
     // Projecting a scalar from a temporary refusal loses its only owner.
     // A named base remains tracked by EPI42_PEND until its prescription.
     if base_ty.kind == TypeKind::TyNamed && name_eq_lit(base_ty.name, "RefusedObligation") && !epi40_in_epistemic_stdlib(c) {
@@ -16032,10 +16060,6 @@ fn checker_check_field_access_inplace(c: *mut Checker, e: Expr) -> TypeEntry wit
             }
             None => {}
         }
-    }
-    if (*c).suppress_linear_consume_depth == 0 && !checker_is_split_base(e.left) {
-        let projection_code = checker_product_transfer((*c).structs, (*c).enums, (*c).fn_sigs, base_ty, empty_name(), None, None, e.name)
-        checker_report_transfer(c, e.span, projection_code)
     }
     if base_ty.kind == TypeKind::TyNamed && name_eq_lit(base_ty.name, "$LinuxSleep") && name_eq_lit(e.name, "await") {
         return ty_unit()
@@ -17632,10 +17656,12 @@ fn checker_check_closure_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry wit
     checker_push_const_scope_inplace(c)
 
     checker_bind_closure_params_inplace(c, resolved_params)
+    var capture_moved: [i64; 128] = [0; 128]
     var capture_candidates: [bool; 128] = [false; 128]
     var capture_seed_i: i64 = 0
     while capture_seed_i < outer_borrow_count {
         let entry = (*c).borrows.entries[capture_seed_i as usize]
+        capture_moved[capture_seed_i as usize] = entry.moved
         capture_candidates[capture_seed_i as usize] = entry.is_linear && !entry.consumed
         capture_seed_i = capture_seed_i + 1
     }
@@ -17695,7 +17721,7 @@ fn checker_check_closure_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry wit
     var capture_i: i64 = 0
     while capture_i < outer_borrow_count {
         let after = (*c).borrows.entries[capture_i as usize]
-        if capture_candidates[capture_i as usize] && after.consumed {
+        if capture_candidates[capture_i as usize] && (after.consumed || !moved_equal(capture_moved[capture_i as usize],after.moved)) {
             capture_linear = true
             capture_linear_count = capture_linear_count + 1
         }
@@ -32241,6 +32267,176 @@ fn checker_product_transfer(structs: *mut StructTable, enums: *mut EnumTable, si
         }
     }
     0
+}
+
+// A field chain rooted in a local is checked once, from the root down.
+// The ordinary expression walk still checks visibility, types and layout.
+struct OwnerStep {
+    field: Name,
+    rest: Option<Box<OwnerStep>>,
+}
+
+fn checker_move_inside(structs: *mut StructTable, enums: *mut EnumTable, sigs: *mut FnSigTable,
+    ty: TypeEntry, steps: Option<Box<OwnerStep>>, old: i64) -> (i64,i64) with Mut, Panic, Div, Alloc {
+    if old < 0 { return (old,39) }
+    var key = empty_name()
+    var rest: Option<Box<OwnerStep>> = None
+    match steps {
+        None => {
+            if old != 0 { return (old,39) }
+            return (-1,0)
+        }
+        Some(s) => { key = (*s).field; rest = (*s).rest }
+    }
+    var fields: Option<Box<FieldInfoList>> = None
+    var tuple = ty.tuple_elems
+    var owner: i64 = -1
+    if ty.kind == TypeKind::TyNamed {
+        owner = struct_table_find(structs,ty.name)
+        if owner < 0 { return (old,39) }
+        fields = (*structs).entries[owner as usize].fields
+    } else if ty.kind != TypeKind::TyTuple { return (old,39) }
+    var i: i64 = 0
+    var selected: i64 = -1
+    var result = old
+    var live = false
+    var has_parts = false
+    while true {
+        var field_ty = ty_unknown()
+        var hit = false
+        if owner >= 0 {
+            match fields {
+                Some(f) => {
+                    field_ty = (*f).head.ty
+                    hit = name_eq((*f).head.name,key)
+                    fields = (*f).tail
+                }
+                None => break
+            }
+        } else {
+            match tuple {
+                Some(t) => {
+                    field_ty = (*t).head
+                    hit = ast_tuple_index(key) == i
+                    tuple = (*t).tail
+                }
+                None => break
+            }
+        }
+        if hit { selected = i }
+        let mode = checker_owned_mode(structs,enums,sigs,field_ty,owner)
+        if mode != 0 {
+            has_parts = true
+            var child = moved_child(old,i)
+            if hit {
+                let move_result = checker_move_inside(structs,enums,sigs,field_ty,rest,child)
+                if move_result.1 != 0 { return (old,move_result.1) }
+                if child != move_result.0 {
+                    child = move_result.0
+                    result = moved_update(old,i,child)
+                }
+            }
+            if child >= 0 && (mode == 2 || checker_owned_mode(structs,enums,sigs,ty,-1) == 1) { live = true }
+        }
+        i = i+1
+    }
+    // A scalar projection of a leaf consumes the leaf. Metadata of a
+    // product with owned fields does not itself discharge an obligation.
+    if selected < 0 { return (old,0) }
+    if !has_parts || !live { return (-1,0) }
+    (result,0)
+}
+
+// Loans reserve a path without moving it. A sibling can still move.
+// Use the same dotted name as the existing call-site release logic.
+fn checker_projection_loan(borrows: &!BorrowEnv, slot:i64, steps: Option<Box<OwnerStep>>, loan:i64, observed:i64) -> i64 with Mut, Panic, Div, Alloc {
+    let root = borrows.entries[slot].name
+    var place = root
+    var rest = steps
+    while true {
+        match rest {
+            Some(step) => {
+                let next = borrow_name_append_field(place,(*step).field)
+                if next.len == place.len {
+                    // Never record a truncated path. On a move the ancestor
+                    // is a conservative overlap test for existing loans.
+                    if loan != 0 { return 275 }
+                    break
+                }
+                place = next
+                rest = (*step).rest
+            }
+            None => break
+        }
+    }
+    var i: i64 = 0
+    while i < borrows.count {
+        if borrows.entries[i].state != 0 && borrow_paths_overlap(place,borrows.entries[i].name) {
+            if loan != 1 { return 38 }
+            if borrows.entries[i].state == 2 { return 37 }
+        }
+        i = i+1
+    }
+    if loan == 0 { return 0 }
+    if borrow_find_idx(borrows,place) < 0 {
+        if borrows.count >= 128 { return 275 }
+        let tracked = borrow_track_mut(borrows,place,false)
+        if tracked != 0 { return tracked }
+    }
+    let target = Some(Box::new(ObservedPlace { name: place, path: observed }))
+    borrow_observe_field(borrows,slot,loan == 2,target)
+    if loan == 2 { return borrow_try_exclusive_borrow_mut(borrows,place) }
+    borrow_try_shared_borrow_mut(borrows,place)
+}
+
+// -1 delegates nonlocal expressions and desugared splits to the usual
+// product transfer. A nonnegative result owns the complete field walk.
+fn checker_project_local(structs: *mut StructTable, enums: *mut EnumTable, sigs: *mut FnSigTable,
+    env: &TypeEnv, borrows: &!BorrowEnv, base: Option<Box<Expr>>, field: Name, loan: i64) -> i64 with Mut, Panic, Div, Alloc {
+    var cursor = base
+    var steps: Option<Box<OwnerStep>> = None
+    var key = field
+    while true {
+        match cursor {
+            Some(e) => {
+                if (*e).kind == ExprKind::ExprIdent {
+                    let name = (*e).name
+                    if checker_name_is_destructure_temp(name) { return -1 }
+                    let slot = borrow_find_idx(borrows,name)
+                    if slot < 0 || !borrows.entries[slot].is_linear { return -1 }
+                    let ty = type_env_lookup(env,name)
+                    if ty.kind != TypeKind::TyNamed && ty.kind != TypeKind::TyTuple { return -1 }
+                    if ty.kind == TypeKind::TyNamed && struct_table_find(structs,ty.name) < 0 { return -1 }
+                    let entry = borrows.entries[slot]
+                    if entry.consumed { if entry.is_affine { return 268 } return 39 }
+                    let path = Some(Box::new(OwnerStep { field: key, rest: steps }))
+                    let result = checker_move_inside(structs,enums,sigs,ty,path,entry.moved)
+                    if result.1 != 0 { if entry.is_affine { return 268 } return result.1 }
+                    var observed = result.0
+                    if loan != 0 && entry.moved != 0 {
+                        let fresh = checker_move_inside(structs,enums,sigs,ty,path,0)
+                        if fresh.1 != 0 { return fresh.1 }
+                        observed = fresh.0
+                    }
+                    let conflict = checker_projection_loan(borrows,slot,path,loan,observed)
+                    if conflict != 0 || loan != 0 { return conflict }
+                    if result.0 < 0 {
+                        borrows.entries[slot].consumed = true
+                        borrows.entries[slot].moved = 0
+                    } else {
+                        borrows.entries[slot].moved = result.0
+                    }
+                    return 0
+                }
+                if (*e).kind != ExprKind::ExprFieldAccess { return -1 }
+                steps = Some(Box::new(OwnerStep { field: key, rest: steps }))
+                key = (*e).name
+                cursor = (*e).left
+            }
+            None => return -1
+        }
+    }
+    -1
 }
 
 fn checker_is_split_base(base: Option<Box<Expr> >) -> bool with Mut, Panic, Div {
@@ -49137,13 +49333,19 @@ impl Checker {
             return self.check_slice_borrow_expr(e)
         }
         let place = expr_opt_get(e.left)
+        var for_operand = self
+        var field_loan: i64 = -1
         var named_borrow = false
         if place != 0 as *mut Expr {
             if e.un_op == UnaryOp::OpRef || e.un_op == UnaryOp::OpRefMut {
                 named_borrow = (*place).kind == ExprKind::ExprIdent
+                if (*place).kind == ExprKind::ExprFieldAccess {
+                    let mode = if e.un_op == UnaryOp::OpRef { 1 } else { 2 }
+                    field_loan = checker_project_local(for_operand.structs,for_operand.enums,for_operand.fn_sigs,&for_operand.env,&!for_operand.borrows,(*place).left,(*place).name,mode)
+                    named_borrow = field_loan >= 0
+                }
             }
         }
-        var for_operand = self
         if named_borrow { for_operand.suppress_linear_consume_depth = for_operand.suppress_linear_consume_depth + 1 }
         for_operand.reborrow_depth = checker_reborrow_depth(e.un_op, self.expr_depth)
         let pair = for_operand.check_opt_expr(e.left)
@@ -49164,7 +49366,9 @@ impl Checker {
             c = c.report_error_at(e.span, 5, 0, 0, 0)
         }
         // Borrow checking: if this is &x or &!x on a named variable
-        if e.un_op == UnaryOp::OpRef || e.un_op == UnaryOp::OpRefMut {
+        if field_loan > 0 {
+            c = c.report_error_at(e.span,field_loan,0,0,0)
+        } else if field_loan < 0 && (e.un_op == UnaryOp::OpRef || e.un_op == UnaryOp::OpRefMut) {
             let borrow_name = unary_operand_name(e.left)
             if borrow_name.len > 0 {
                 if e.un_op == UnaryOp::OpRef {
@@ -49194,13 +49398,21 @@ impl Checker {
             return (self, ty_i64())
         }
         var root = self
+        var partial_code: i64 = -1
+        if root.suppress_linear_consume_depth == 0 {
+            partial_code = checker_project_local(root.structs,root.enums,root.fn_sigs,&root.env,&!root.borrows,e.left,e.name,0)
+        }
+        if partial_code >= 0 { root.suppress_linear_consume_depth = root.suppress_linear_consume_depth + 1 }
         let saved_depth = root.projection_depth
         root.projection_depth = root.expr_depth + 1
         let pair = root.check_opt_expr(e.left)
         var c = pair.0
         c.projection_depth = saved_depth
         let base_ty = pair.1
-        if c.suppress_linear_consume_depth == 0 && !checker_is_split_base(e.left) {
+        if partial_code >= 0 {
+            c.suppress_linear_consume_depth = c.suppress_linear_consume_depth - 1
+            c = c.report_transfer(e.span,partial_code)
+        } else if c.suppress_linear_consume_depth == 0 && !checker_is_split_base(e.left) {
             let projection_code = checker_product_transfer(c.structs, c.enums, c.fn_sigs, base_ty, empty_name(), None, None, e.name)
             c = c.report_transfer(e.span, projection_code)
         }
@@ -54077,10 +54289,12 @@ impl Checker {
 
         // Bind closure params in environment
         c = c.bind_closure_params(resolved_params)
+        var capture_moved: [i64; 128] = [0; 128]
         var capture_candidates: [bool; 128] = [false; 128]
         var capture_seed_i: i64 = 0
         while capture_seed_i < outer_borrow_count {
             let entry = c.borrows.entries[capture_seed_i as usize]
+            capture_moved[capture_seed_i as usize] = entry.moved
             capture_candidates[capture_seed_i as usize] = entry.is_linear && !entry.consumed
             capture_seed_i = capture_seed_i + 1
         }
@@ -54141,7 +54355,7 @@ impl Checker {
         var capture_i: i64 = 0
         while capture_i < outer_borrow_count {
             let after = c.borrows.entries[capture_i as usize]
-            if capture_candidates[capture_i as usize] && after.consumed {
+            if capture_candidates[capture_i as usize] && (after.consumed || !moved_equal(capture_moved[capture_i as usize],after.moved)) {
                 capture_linear = true
                 capture_linear_count = capture_linear_count + 1
             }
