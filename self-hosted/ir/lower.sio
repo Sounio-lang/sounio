@@ -111,6 +111,7 @@ struct LowerLocalStack {
     // Two slots and not one packed value because the slot number is what a `.K`
     // access has to match -- applying the layout to any K is how `pair.0.x`
     // would read a bool as a struct.
+    checked_tuple_slots: Box<LowerLocalI64Slots>,
     tuple_struct_layout: Box<LowerLocalI64Slots>,
     tuple_struct_slot: Box<LowerLocalI64Slots>,
     // A second named-struct slot of the same tuple, -1 when absent. The pair
@@ -1764,6 +1765,7 @@ fn empty_lower_local_stack() -> LowerLocalStack with Alloc, Mut {
         tuple_arr_mask: lowerer_box_local_i64_slots(0),
         tuple_int_mask: lowerer_box_local_i64_slots(0),
         tuple0_array_elem_layout: lowerer_box_local_i64_slots(-1),
+        checked_tuple_slots: lowerer_box_local_i64_slots(0),
         tuple_struct_layout: lowerer_box_local_i64_slots(-1),
         tuple_struct_slot: lowerer_box_local_i64_slots(-1),
         tuple_struct_layout2: lowerer_box_local_i64_slots(-1),
@@ -1989,6 +1991,9 @@ let LOWER_GLOBAL_SCALAR_STRING: i64 = 5
 let LOWER_GLOBAL_ARRAY_WORD: i64 = 6
 // Boolean scalar global. It is a word value, never a managed handle.
 let LOWER_GLOBAL_SCALAR_BOOL: i64 = 7
+// The sum occupies one slot but can contain a managed handle. Keep
+// normal store barriers even when a reference targets the slot itself.
+let LOWER_GLOBAL_SUM: i64 = 8
 
 // Inter-procedural FO transfer table (module-global so it survives Lowerer
 // by-value churn). Reset at each program-items lower start.
@@ -5051,6 +5056,12 @@ fn lowerer_box_empty_big_arrays() -> Box<LowerBigArrays> with Alloc, Mut {
     })
 }
 
+struct D22Read {
+    value: i64,
+    flag: i64,
+    next: Option<Box<D22Read>>,
+}
+
 struct Lowerer {
     module: Box<IrModule>,
     epistemic_contests: Box<LowerEpistemicContestIndex>,
@@ -5096,6 +5107,8 @@ struct Lowerer {
     fo_nchan: i64,
     fo_sigma2: [i64; 64],
     // Insertion point before the outermost conditional and first arm-local reg.
+    d22_active: bool,
+    d22_reads: Option<Box<D22Read>>,
     fo_pair_entry: i64,
     fo_pair_first: i64,
     fo_expr_sens: [i64; 64],
@@ -5661,6 +5674,7 @@ fn lowerer_new() -> Lowerer with Alloc, Mut, Panic, Div {
         pending_variance_reg: -1,
         fo_nchan: 0,
         fo_sigma2: [-1; 64],
+        d22_active: false, d22_reads: None,
         fo_pair_entry: -1,
         fo_pair_first: -1,
         fo_expr_sens: [-1; 64],
@@ -6291,6 +6305,7 @@ fn lowerer_new_from_program_summary(summary: &IrProgramSummary, epistemic: &IrEp
         pending_variance_reg: -1,
         fo_nchan: 0,
         fo_sigma2: [-1; 64],
+        d22_active: false, d22_reads: None,
         fo_pair_entry: -1,
         fo_pair_first: -1,
         fo_expr_sens: [-1; 64],
@@ -6359,6 +6374,7 @@ fn lowerer_new_from_program_summary_owned(summary: IrProgramSummary, epistemic: 
         pending_variance_reg: -1,
         fo_nchan: 0,
         fo_sigma2: [-1; 64],
+        d22_active: false, d22_reads: None,
         fo_pair_entry: -1,
         fo_pair_first: -1,
         fo_expr_sens: [-1; 64],
@@ -6426,6 +6442,7 @@ fn lowerer_from_acc_module(module: Box<IrModule>) -> Lowerer with Alloc, Mut, Pa
         pending_variance_reg: -1,
         fo_nchan: 0,
         fo_sigma2: [-1; 64],
+        d22_active: false, d22_reads: None,
         fo_pair_entry: -1,
         fo_pair_first: -1,
         fo_expr_sens: [-1; 64],
@@ -9707,6 +9724,7 @@ fn lowerer_bind_local_mut(
         (*(*locals_box).tuple_int_mask).values[idx as usize] = 0
         // Post-#2084: tuple0_array_elem_layout was added on main to track when a
         // tuple slot-0 is a fixed array, which gates the aggregate-shallow-copy path.
+        (*(*locals_box).checked_tuple_slots).values[idx as usize] = 0
         (*(*locals_box).tuple0_array_elem_layout).values[idx as usize] = 0 - 1
         (*(*locals_box).variance_regs).values[idx as usize] = -1
         // Explicit -1: the locals stack is REUSED across functions (count is
@@ -13852,6 +13870,10 @@ fn lower_global_elem_kind(ty_opt: &Option<Box<TypeExpr>>) -> i64 with Mut, Panic
             if lower_type_expr_is_integer(&(*ty)) { return LOWER_GLOBAL_SCALAR_I64 }
             if lower_type_expr_is_bool(&(*ty)) { return LOWER_GLOBAL_SCALAR_BOOL }
             if lower_type_expr_is_string(&(*ty)) { return LOWER_GLOBAL_SCALAR_STRING }
+            if (*ty).kind == TypeExprKind::TypeNamed {
+                let name = ir_path_first_name((*ty).path)
+                if ir_name_eq_lit(name,"Option") || ir_name_eq_lit(name,"Result") { return LOWER_GLOBAL_SUM }
+            }
             0
         }
         _ => 0,
@@ -15241,6 +15263,36 @@ fn lower_resolve_result_kind(packed: i64, ok: bool, layouts: &StructLayoutTable)
     lower_opt_payload_struct_base() + li
 }
 
+// Result descriptors store interned names until the arm is selected.
+// Option payloads use the concrete layout index immediately.
+fn lower_checked_payload(opt: Option<Box<CheckedBinding>>, result: bool, layouts: &StructLayoutTable) -> i64 with Mut, Panic, Div, Alloc {
+    match opt {
+        Some(facts) => {
+            if (*facts).scalar >= 1 && (*facts).scalar <= 3 { return (*facts).scalar }
+            let name = (*facts).layout
+            if name.len <= 0 || (*facts).borrowed { return 0 }
+            let idx = lower_struct_layout_index_of(layouts,name)
+            if idx < 0 { return 0 }
+            if result { return lower_opt_payload_struct_base() + ir_intern_name(name) }
+            lower_opt_payload_struct_base() + idx
+        }
+        None => 0
+    }
+}
+
+fn lower_checked_sum_kind(facts: *mut CheckedBinding, layouts: &StructLayoutTable) -> i64 with Mut, Panic, Div, Alloc {
+    if facts as i64 == 0 || (*facts).raw_record { return 0 }
+    if ir_name_eq_lit((*facts).layout,"Option") {
+        return lower_checked_payload((*facts).payload,false,layouts)
+    }
+    if ir_name_eq_lit((*facts).layout,"Result") {
+        let ok = lower_checked_payload((*facts).payload,true,layouts)
+        let err = lower_checked_payload((*facts).error_payload,true,layouts)
+        if ok != 0 || err != 0 { return lower_pack_result_kinds(ok,err) }
+    }
+    0
+}
+
 fn lower_result_payload_kinds(ty: &TypeExpr) -> i64 with Mut, Panic, Div {
     if (*ty).kind != TypeExprKind::TypeNamed || !ir_name_eq_lit(ir_path_first_name((*ty).path), "Result") { return 0 }
     match (*ty).type_args {
@@ -16046,6 +16098,101 @@ fn lower_expr_mentions_root_name(e: &Expr, name: Name) -> bool with Mut, Panic, 
     // Any other shape (call, literal, block): no fresh-slot hazard is tracked
     // here, so answer conservatively.
     true
+}
+
+fn lower_binding_ptr(opt: Option<Box<CheckedBinding>>) -> *mut CheckedBinding with Mut, Panic, Div, Alloc {
+    match opt {
+        Some(facts) => facts as *mut CheckedBinding
+        None => 0 as *mut CheckedBinding
+    }
+}
+
+fn d22_transfers(ins: &IrInstr, trunc_call: bool) -> bool {
+    let op = (*ins).op
+    op == IrOpcode::IrCopy || op == IrOpcode::IrUnaryOp || op == IrOpcode::IrBinOp ||
+        op == IrOpcode::IrIntToFloat || op == IrOpcode::IrFloatToInt ||
+        (trunc_call && (op == IrOpcode::IrCall || op == IrOpcode::IrCallExtern))
+}
+
+// A write of an exact value kills the old source bit. In particular
+// a missed match writes zero to the same result slot on each iteration.
+// Float marker nops do not write values. Source reads already set their
+// own predicate immediately before the corresponding field load.
+fn d22_updates_flag(ins: &IrInstr, trunc_call: bool, seed: bool) -> bool {
+    let op = (*ins).op
+    d22_transfers(ins,trunc_call) || op == IrOpcode::IrLoadImm ||
+        op == IrOpcode::IrLoadFloat || op == IrOpcode::IrLoadBool ||
+        op == IrOpcode::IrLoadGlobal || op == IrOpcode::IrIndexGet ||
+        op == IrOpcode::IrCall || op == IrOpcode::IrCallExtern ||
+        op == IrOpcode::IrCallIndirect || (op == IrOpcode::IrFieldGet && !seed)
+}
+
+fn d22_first_input(ins: &IrInstr, slot: i64) -> i64 with Mut, Panic, Div {
+    if (*ins).op == IrOpcode::IrCall || (*ins).op == IrOpcode::IrCallExtern {
+        return ir_arena_arg_at(slot,0)
+    }
+    (*ins).src1
+}
+
+fn lower_checked_slots(binding: *mut CheckedBinding) -> i64 with Mut, Panic, Div, Alloc {
+    if binding as i64 == 0 { return 0 }
+    match (*binding).tuple_slots {
+        // A managed Box cast directly to i64 preserves the handle.
+        // Resolve its address before storing it in the raw slot table.
+        Some(head) => (head as *mut CheckedTupleSlot) as i64
+        None => 0
+    }
+}
+
+fn lower_checked_slot(head: i64, index: i64) -> *mut CheckedTupleSlot with Mut, Panic, Div, Alloc {
+    var cur = head as *mut CheckedTupleSlot
+    while cur as i64 != 0 {
+        if (*cur).index == index { return cur }
+        match (*cur).next {
+            Some(next) => cur = next as *mut CheckedTupleSlot
+            None => break
+        }
+    }
+    0 as *mut CheckedTupleSlot
+}
+
+fn lower_match_result_node(e: &Expr) -> *mut CheckedBinding with Mut, Panic, Div, Alloc {
+    if e.kind == ExprKind::ExprMatch {
+        match e.arms {
+            Some(list) => return lower_binding_ptr((*list).result_binding)
+            None => {}
+        }
+    } else if e.kind == ExprKind::ExprBlock {
+        match e.block {
+            Some(blk) => {
+                var cur = (*blk).stmts
+                while true {
+                    match cur {
+                        Some(node) => {
+                            match (*node).tail {
+                                Some(next) => cur = Some(next)
+                                None => {
+                                    if (*node).head.kind != StmtKind::StmtExpr { return 0 as *mut CheckedBinding }
+                                    match (*node).head.expr {
+                                        Some(tail) => return lower_match_result_node(&(*tail))
+                                        None => return 0 as *mut CheckedBinding
+                                    }
+                                }
+                            }
+                        }
+                        None => break
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    0 as *mut CheckedBinding
+}
+
+fn lower_match_result_is_ref(e: &Expr) -> bool with Mut, Panic, Div, Alloc {
+    let node = lower_match_result_node(e)
+    node as i64 != 0 && (*node).borrowed
 }
 
 fn lower_type_expr_is_ref_like(ty: &TypeExpr) -> bool {
@@ -19932,6 +20079,7 @@ fn rev_lower_mk_step_call(step_name: Name, state_e: Expr, arr_e: Expr, idx_name:
     call.args = arg_all
 
     Stmt {
+        projection: None,
         kind: StmtKind::StmtExpr,
         span: span,
         name: empty_name(),
@@ -19955,6 +20103,7 @@ fn rev_lower_mk_while_step(t_name: Name, bound_name: Name, dir_down: bool, body_
     var one_e = rev_lower_mk_expr(ExprKind::ExprIntLit, span)
     one_e.int_val = 1
     var step_assign = Stmt {
+        projection: None,
         kind: StmtKind::StmtAssign,
         span: span,
         name: empty_name(),
@@ -19969,6 +20118,7 @@ fn rev_lower_mk_while_step(t_name: Name, bound_name: Name, dir_down: bool, body_
     while_e.left = Some(Box::new(cond_e))
     while_e.block = Some(Box::new(Block { stmts: l1, span: span }))
     Stmt {
+        projection: None,
         kind: StmtKind::StmtExpr,
         span: span,
         name: empty_name(),
@@ -24360,6 +24510,7 @@ impl Lowerer {
                 (*(*stk).tuple_float_mask).values[idx as usize] = 0
                 (*(*stk).tuple_arr_mask).values[idx as usize] = 0
                 (*(*stk).tuple_int_mask).values[idx as usize] = 0
+                (*(*stk).checked_tuple_slots).values[idx as usize] = 0
                 (*(*stk).tuple0_array_elem_layout).values[idx as usize] = 0 - 1
                 (*(*stk).tuple_struct_layout).values[idx as usize] = 0 - 1
                 (*(*stk).tuple_struct_slot).values[idx as usize] = 0 - 1
@@ -24500,6 +24651,10 @@ impl Lowerer {
     // (declared return type), an alias of a tracked tuple local, or a tuple
     // literal whose element is positively an integer.
     fn expr_result_tuple_int_mask_ref(self, e: &Expr) -> i64 with Mut, Panic, Div, Alloc {
+        if e.kind == ExprKind::ExprMatch || e.kind == ExprKind::ExprBlock {
+            let node = lower_match_result_node(e)
+            if node as i64 != 0 { return (*node).tuple_ints }
+        }
         if (*e).kind == ExprKind::ExprIdent {
             return self.lookup_local_tuple_int_mask((*e).name)
         }
@@ -24645,10 +24800,45 @@ impl Lowerer {
     // Layout index of the struct in tuple slot `slot` of `name`, or -1 -- which
     // includes the case where the local records a DIFFERENT slot, so asking for
     // `.0` on `(bool, Result)` answers -1 rather than the Result.
+    fn checked_tuple_slots_ref(self, expr: &Expr) -> i64 with Mut, Panic, Div, Alloc {
+        if (*expr).kind == ExprKind::ExprIdent {
+            var i = (*self.locals).count - 1
+            while i >= 0 {
+                if (*(*self.locals).depths).values[i as usize] <= self.scope_depth &&
+                    ir_name_eq((*(*self.locals).names).values[i as usize],(*expr).name) {
+                    return (*(*self.locals).checked_tuple_slots).values[i as usize]
+                }
+                i = i - 1
+            }
+            return 0
+        }
+        lower_checked_slots(lower_match_result_node(expr))
+    }
+
+    fn bind_checked_tuple_slots(self, name: Name, slots: i64) -> Lowerer with Mut, Panic, Div, Alloc {
+        var stk = self.locals
+        var i = (*self.locals).count - 1
+        while i >= 0 {
+            if (*(*self.locals).depths).values[i as usize] <= self.scope_depth &&
+                ir_name_eq((*(*self.locals).names).values[i as usize],name) {
+                (*(*stk).checked_tuple_slots).values[i as usize] = slots
+                break
+            }
+            i = i - 1
+        }
+        self
+    }
+
     fn lookup_local_tuple_struct_layout(self, name: Name, slot: i64) -> i64 with Mut, Panic, Div, Alloc {
         var i = (*self.locals).count - 1
         while i >= 0 {
             if (*(*self.locals).depths).values[i as usize] <= self.scope_depth && ir_name_eq((*(*self.locals).names).values[i as usize], name) {
+                let head = (*(*self.locals).checked_tuple_slots).values[i as usize]
+                if head != 0 {
+                    let item = lower_checked_slot(head,slot)
+                    if item as i64 == 0 { return -1 }
+                    return lower_struct_layout_index_of(&(*self.struct_layouts),(*item).layout)
+                }
                 if (*(*self.locals).tuple_struct_slot).values[i as usize] == slot {
                     return (*(*self.locals).tuple_struct_layout).values[i as usize]
                 }
@@ -25282,6 +25472,10 @@ impl Lowerer {
     fn opt_expr_option_payload_kind_ref(self, e_opt: &Option<Box<Expr>>) -> i64 with Mut, Panic, Div, Alloc {
         match *e_opt {
             Some(e) => {
+                if (*e).kind == ExprKind::ExprMatch || (*e).kind == ExprKind::ExprBlock {
+                    let checked = lower_checked_sum_kind(lower_match_result_node(&(*e)),&(*self.struct_layouts))
+                    if checked > 0 { return checked }
+                }
                 if (*e).kind == ExprKind::ExprUnary && ((*e).un_op == UnaryOp::OpRef || (*e).un_op == UnaryOp::OpRefMut) {
                     let inner_k = self.opt_expr_option_payload_kind_ref(&(*e).left)
                     if inner_k > 0 { return inner_k }
@@ -35441,6 +35635,10 @@ impl Lowerer {
     fn field_base_kn_value_float_ref(self, base_opt: &Option<Box<Expr>>) -> i64 with Mut, Panic, Div, Alloc {
         match *base_opt {
             Some(be) => {
+                if (*be).kind == ExprKind::ExprMatch || (*be).kind == ExprKind::ExprBlock {
+                    let facts = lower_match_result_node(&(*be))
+                    if facts as i64 != 0 { return (*facts).kn_value_float }
+                }
                 if ((*be).kind == ExprKind::ExprCall || (*be).kind == ExprKind::ExprMethodCall) {
                     return self.expr_call_return_knowledge_value_float_ref(&(*be))
                 }
@@ -35772,6 +35970,22 @@ impl Lowerer {
     }
 
     fn expr_receiver_struct_type_ref(self, expr: &Expr) -> Name with Mut, Panic, Div, Alloc {
+        if expr.kind == ExprKind::ExprUnary && expr.un_op == UnaryOp::OpDeref {
+            match expr.left {
+                Some(ptr) => {
+                    let facts = lower_match_result_node(&(*ptr))
+                    if facts as i64 != 0 && (*facts).raw_record { return (*facts).layout }
+                }
+                None => {}
+            }
+        }
+        if expr.kind == ExprKind::ExprMatch {
+            let facts = lower_match_result_node(expr)
+            if facts as i64 != 0 {
+                let layout = (*facts).layout
+                if layout.len == 0 || lower_struct_layout_index_of(&(*self.struct_layouts),layout) >= 0 { return layout }
+            }
+        }
         if expr.kind == ExprKind::ExprFieldAccess && expr.op_name.len > 0 { return expr.op_name }
         if (*expr).kind == ExprKind::ExprFieldAccess && (name_eq_lit((*expr).name, "0") || name_eq_lit((*expr).name, "1")) {
             match (*expr).left {
@@ -36099,6 +36313,8 @@ impl Lowerer {
             if tix >= 0 {
                 match (*expr).left {
                     Some(tb) => {
+                        let item = lower_checked_slot(self.checked_tuple_slots_ref(&(*tb)),tix)
+                        if item as i64 != 0 { return (*item).layout }
                         if (*tb).kind == ExprKind::ExprIdent {
                             let tl = self.lookup_local_tuple_struct_layout((*tb).name, tix)
                             if tl >= 0 && tl < (*self.struct_layouts).count {
@@ -36227,6 +36443,10 @@ impl Lowerer {
     }
 
     fn expr_result_is_wide_float_ref(self, e: &Expr) -> bool with Mut, Panic, Div, Alloc {
+        if e.kind == ExprKind::ExprMatch || e.kind == ExprKind::ExprBlock {
+            let facts = lower_match_result_node(e)
+            if facts as i64 != 0 { return (*facts).scalar == 5 }
+        }
         if (*e).kind == ExprKind::ExprIdent {
             return self.lookup_local_scalar_kind((*e).name) == 5
         }
@@ -36395,6 +36615,10 @@ impl Lowerer {
     }
 
     fn expr_result_is_string_ref(self, e: &Expr) -> bool with Mut, Panic, Div, Alloc {
+        if e.kind == ExprKind::ExprMatch || e.kind == ExprKind::ExprBlock {
+            let facts = lower_match_result_node(e)
+            if facts as i64 != 0 { return (*facts).scalar == 3 }
+        }
         if (*e).kind == ExprKind::ExprStringLit {
             return true
         }
@@ -36619,6 +36843,10 @@ impl Lowerer {
     }
 
     fn expr_is_unsigned_int_ref(self, e: &Expr) -> bool with Mut, Panic, Div, Alloc {
+        if e.kind == ExprKind::ExprMatch || e.kind == ExprKind::ExprBlock {
+            let facts = lower_match_result_node(e)
+            if facts as i64 != 0 { return (*facts).unsigned_word }
+        }
         if (*e).kind == ExprKind::ExprIntLit {
             if (*e).name.len > 0 && (*e).name.buf[0] == (117 as i8) {
                 return true
@@ -36699,6 +36927,13 @@ impl Lowerer {
     }
 
     fn expr_narrow32_kind_ref(self, e: &Expr) -> i64 with Mut, Panic, Div, Alloc {
+        if e.kind == ExprKind::ExprMatch || e.kind == ExprKind::ExprBlock {
+            let facts = lower_match_result_node(e)
+            if facts as i64 != 0 {
+                if !(*facts).narrow32 { return 0 }
+                return if (*facts).unsigned_word { 2 } else { 1 }
+            }
+        }
         if (*e).kind == ExprKind::ExprCast {
             return lower_cast_narrow32_kind(&(*e).cast_type)
         }
@@ -36756,6 +36991,12 @@ impl Lowerer {
     }
 
     fn expr_is_int_compatible_ref(self, e: &Expr) -> bool with Mut, Panic, Div, Alloc {
+        if e.kind == ExprKind::ExprMatch || e.kind == ExprKind::ExprBlock {
+            let facts = lower_match_result_node(e)
+            if facts as i64 != 0 {
+                return (*facts).scalar == 1
+            }
+        }
         if (*e).kind == ExprKind::ExprIntLit {
             return true
         }
@@ -36830,6 +37071,15 @@ impl Lowerer {
     fn deref_operand_pointee_kind_ref(self, operand_opt: &Option<Box<Expr>>) -> i64 with Mut, Panic, Div, Alloc {
         match *operand_opt {
             Some(operand) => {
+                let result = lower_match_result_node(&(*operand))
+                if result as i64 != 0 && (*result).borrowed {
+                    let pointee = (*result).layout
+                    if lower_name_is_f64_scalar_type(pointee) { return 2 }
+                    if lower_name_is_wide_float_type(pointee) { return 5 }
+                    if lower_name_is_integer_type(pointee) || lower_name_is_bool_type(pointee) ||
+                        lower_name_is_string_type(pointee) { return 1 }
+                    return 0
+                }
                 if (*operand).kind == ExprKind::ExprIdent {
                     // SIO-556: raw-pointer locals/params (`p: *mut f64`) carry
                     // their pointee in the same slot as borrows; only floats
@@ -36944,6 +37194,10 @@ impl Lowerer {
     }
 
     fn expr_result_is_float_ref(self, e: &Expr) -> bool with Mut, Panic, Div, Alloc {
+        if e.kind == ExprKind::ExprMatch || e.kind == ExprKind::ExprBlock {
+            let facts = lower_match_result_node(e)
+            if facts as i64 != 0 { return (*facts).scalar == 2 }
+        }
         if (*e).kind == ExprKind::ExprIntLit {
             return false
         }
@@ -37503,6 +37757,12 @@ impl Lowerer {
     // left `var lo = pair.0` untyped whenever `pair` came from a branch, and an
     // untyped receiver lowers its calls against the bare method name.
     fn expr_tuple0_struct_name(self, e: &Expr) -> Name with Mut, Panic, Div, Alloc {
+        let checked = lower_match_result_node(e)
+        if checked as i64 != 0 {
+            let item = lower_checked_slot(lower_checked_slots(checked),0)
+            if item as i64 != 0 { return (*item).layout }
+            return ir_empty_name()
+        }
         if (*e).kind == ExprKind::ExprBlock {
             return self.opt_block_tail_tuple0_struct_name(&(*e).block)
         }
@@ -37886,6 +38146,10 @@ impl Lowerer {
 
 
     fn expr_result_scalar_kind_ref(self, e: &Expr) -> i64 with Mut, Panic, Div, Alloc {
+        if e.kind == ExprKind::ExprMatch || e.kind == ExprKind::ExprBlock {
+            let node = lower_match_result_node(e)
+            if node as i64 != 0 { return (*node).scalar }
+        }
         if (*e).kind == ExprKind::ExprIntLit {
             return 1
         }
@@ -40042,6 +40306,10 @@ impl Lowerer {
     }
 
     fn expr_result_is_f64_array_ref(self, e: &Expr) -> bool with Mut, Panic, Div, Alloc {
+        if e.kind == ExprKind::ExprMatch || e.kind == ExprKind::ExprBlock {
+            let facts = lower_match_result_node(e)
+            if facts as i64 != 0 { return (*facts).float_depth == 1 }
+        }
         if (*e).kind == ExprKind::ExprIndex {
             return self.expr_float_array_depth_ref(e) == 1
         }
@@ -40253,6 +40521,10 @@ impl Lowerer {
     // (bit 63) of the combined value -- see that function's history for the bug
     // this split fixes.
     fn expr_result_tuple_float_mask_ref(self, e: &Expr) -> i64 with Mut, Panic, Div, Alloc {
+        if e.kind == ExprKind::ExprMatch || e.kind == ExprKind::ExprBlock {
+            let node = lower_match_result_node(e)
+            if node as i64 != 0 { return (*node).tuple_floats }
+        }
         if (*e).kind == ExprKind::ExprTupleLit {
             return self.expr_list_tuple_float_mask_ref(&(*e).args, 0)
         }
@@ -40424,6 +40696,10 @@ impl Lowerer {
     // (self.lower_method_recv_type + ir_mangle_method_name) and look it up in
     // the same per-fn declared-array-return table the ExprCall branch uses.
     fn expr_result_tuple_arr_mask_ref(self, e: &Expr) -> i64 with Mut, Panic, Div, Alloc {
+        if e.kind == ExprKind::ExprMatch || e.kind == ExprKind::ExprBlock {
+            let node = lower_match_result_node(e)
+            if node as i64 != 0 { return (*node).tuple_arrays }
+        }
         if (*e).kind == ExprKind::ExprTupleLit {
             return self.expr_list_tuple_f64_array_mask_ref(&(*e).args, 0)
         }
@@ -41192,7 +41468,15 @@ impl Lowerer {
             }
             _ => {}
         }
+        // An implicit record loan carries the owner's aggregate handle.
+        // Taking the address of this temporary would escape a stack slot.
+        // Capture aliases before the new name shadows the old binding.
+        let tuple_slots = match s.expr {
+            Some(rhs) => lo.checked_tuple_slots_ref(&(*rhs))
+            None => 0
+        }
         lo = lo.bind_local(s.name, bind_reg, is_mut)
+        if tuple_slots != 0 { lo = lo.bind_checked_tuple_slots(s.name,tuple_slots) }
         if has_option_payload {
             lo = lo.bind_local_box_inner_layout(s.name, option_payload_layout)
         }
@@ -41265,6 +41549,13 @@ impl Lowerer {
             _ => {}
         }
         let final_pair = lo.lower_let_stmt_finalize_ref(s, is_mut, reg, fixed_array_len, fixed_array_word_scalar, rhs_array_elem_is_float, rhs_ident_is_ref, rhs_ident_is_borrow_handle)
+        match s.projection {
+            Some(_) => {
+                let bound = final_pair.0
+                return (bound.bind_checked_pattern(s.name,s.projection),final_pair.1)
+            }
+            None => {}
+        }
         if !has_option_payload { return final_pair }
         var final_lo = final_pair.0
         if has_option_payload {
@@ -41278,6 +41569,33 @@ impl Lowerer {
             print("\n")
         }
         (final_lo, final_pair.1)
+    }
+
+    fn bind_checked_pattern(self, name: Name, opt: Option<Box<CheckedBinding>>) -> Lowerer with Mut, Panic, Div, Alloc {
+        var lo = self
+        match opt {
+            Some(facts) => {
+                let slots = lower_checked_slots(facts as *mut CheckedBinding)
+                if slots != 0 { lo = lo.bind_checked_tuple_slots(name,slots) }
+                if (*facts).kn_value_float >= 0 {
+                    lowerer_bind_kn_value_float_mut(&! lo, name, (*facts).kn_value_float)
+                }
+                let opk = lower_checked_sum_kind(facts as *mut CheckedBinding,&(*lo.struct_layouts))
+                if opk > 0 { lo = lo.bind_local_opt_payload_kind(name,opk) }
+                if (*facts).borrowed { lo = lo.bind_local_ref(name) }
+                if (*facts).raw_record { lo = lo.bind_local_raw_ptr(name) }
+                if (*facts).layout.len > 0 { lo = lo.bind_local_struct_type(name,(*facts).layout,false) }
+                if (*facts).scalar > 0 { lo = lo.bind_local_scalar_kind(name,(*facts).scalar) }
+                if (*facts).unsigned_word { lo = lo.bind_local_is_unsigned_int(name) }
+                if (*facts).narrow32 { lo = lo.bind_local_narrow32(name) }
+                if (*facts).float_depth > 0 { lo = lo.bind_local_float_array_depth(name,(*facts).float_depth) }
+                if (*facts).tuple_arrays != 0 { lo = lo.bind_local_tuple_arr_mask(name,(*facts).tuple_arrays) }
+                if (*facts).tuple_floats != 0 { lo = lo.bind_local_tuple_float_mask(name,(*facts).tuple_floats) }
+                if (*facts).tuple_ints != 0 { lo = lo.bind_local_tuple_int_mask(name,(*facts).tuple_ints) }
+            }
+            None => {}
+        }
+        lo
     }
 
     fn lower_let_stmt_finalize_ref(
@@ -41313,11 +41631,28 @@ impl Lowerer {
         // is_ref so IndexGet/Set use the ref_array path. Params already get this from
         // their type; let/var bindings previously did not — so `var p = &!GG; p[i]=v`
         // wrote through the GC-handle path and missed BSS (Defect B alias form).
+        var projected_ref = ir_empty_name()
         var bind_as_ref = lower_opt_type_is_ref_like(&s.ty)
+        match s.projection {
+            Some(facts) => {
+                if (*facts).borrowed {
+                    bind_as_ref = true
+                    projected_ref = (*facts).layout
+                }
+            }
+            None => {}
+        }
         if !bind_as_ref {
             match s.expr {
                 Some(rhs_ref) => {
-                    if (*rhs_ref).kind == ExprKind::ExprUnary {
+                    let match_node = lower_match_result_node(&(*rhs_ref))
+                    if match_node as i64 != 0 && (*match_node).borrowed {
+                        projected_ref = (*match_node).layout
+                        bind_as_ref = true
+                    } else if lo.expr_is_ref_returning_call(&(*rhs_ref)) {
+                        projected_ref = lo.expr_receiver_struct_type_ref(&(*rhs_ref))
+                        bind_as_ref = true
+                    } else if (*rhs_ref).kind == ExprKind::ExprUnary {
                         if (*rhs_ref).un_op == UnaryOp::OpRef || (*rhs_ref).un_op == UnaryOp::OpRefMut {
                             bind_as_ref = true
                         }
@@ -41386,7 +41721,7 @@ impl Lowerer {
             // or array pointee keeps whatever the metadata pass recorded.
             //   `let r: &f64 = ...` / `let r: &!f64 = ...`  -> the annotation
             //   `let r = &x` / `&!x` with x an f64 local     -> f64
-            var pointee_name = ir_empty_name()
+            var pointee_name = projected_ref
             match s.ty {
                 Some(ty_box) => {
                     if lower_type_expr_is_ref_like(&(*ty_box)) {
@@ -42020,6 +42355,10 @@ impl Lowerer {
     }
 
     fn expr_float_array_depth_ref(self, e: &Expr) -> i64 with Mut, Panic, Div, Alloc {
+        if e.kind == ExprKind::ExprMatch || e.kind == ExprKind::ExprBlock {
+            let facts = lower_match_result_node(e)
+            if facts as i64 != 0 { return (*facts).float_depth }
+        }
         if (*e).kind == ExprKind::ExprIdent {
             var i = (*self.locals).count - 1
             while i >= 0 {
@@ -42231,7 +42570,18 @@ impl Lowerer {
         } else {
             match s.expr {
                 Some(expr_box_sk) => {
-                    if (*expr_box_sk).kind == ExprKind::ExprIdent && lo.lookup_local_scalar_kind((*expr_box_sk).name) != 0 {
+                    let checked_match = lower_match_result_node(&(*expr_box_sk))
+                    if checked_match as i64 != 0 {
+                        if (*checked_match).raw_record {
+                            lo = lo.bind_local_struct_type(s.name,(*checked_match).layout,false)
+                            lo = lo.bind_local_raw_ptr(s.name)
+                        }
+                        if (*checked_match).kn_value_float >= 0 {
+                            lowerer_bind_kn_value_float_mut(&! lo, s.name, (*checked_match).kn_value_float)
+                        }
+                        lo = lo.bind_local_scalar_kind(s.name,(*checked_match).scalar)
+                        if (*checked_match).narrow32 { lo = lo.bind_local_narrow32(s.name) }
+                    } else if (*expr_box_sk).kind == ExprKind::ExprIdent && lo.lookup_local_scalar_kind((*expr_box_sk).name) != 0 {
                         // println scalar-kind fix (2026-08-17): `let b = a` copies a
                         // scalar. The recorded scalar-kind of `a` is authoritative
                         // (int/bool->1, float->2, string->3); propagate it so a later
@@ -43181,6 +43531,7 @@ impl Lowerer {
                         bin_expr.left = s.target
                         bin_expr.right = s.expr
                         let desugared = Stmt {
+                            projection: None,
                             kind: s.kind,
                             span: s.span,
                             name: s.name,
@@ -43514,7 +43865,7 @@ impl Lowerer {
                                 if (*target_base_expr).kind == ExprKind::ExprIdent {
                                     lo.lookup_local_is_ref((*target_base_expr).name)
                                 } else {
-                                    false
+                                    lower_match_result_is_ref(&(*target_base_expr))
                                 }
                             }
                             _ => false,
@@ -44935,13 +45286,26 @@ impl Lowerer {
     // Lower match arms as a linear if/else chain
     // `opk` is the scrutinee's Option payload kind (opt_expr_option_payload_kind_ref),
     // 0 when unknown or when the scrutinee is not an Option.
-    fn lower_match_arms_ref(self, scrut: i64, whole: i64, res: i64, l_end: i64, arms: &Option<Box<MatchArmList>>, payload_layout: i64, opk: i64) -> Lowerer with Mut, Panic, Div, Alloc, IO {
+    fn lower_match_arms_ref(self, reload: bool, whole: i64, res: i64, l_end: i64, arms: &Option<Box<MatchArmList>>, payload_layout: i64, opk: i64) -> Lowerer with Mut, Panic, Div, Alloc, IO {
         var lo = self
+        let subject = match *arms {
+            Some(first) => (*first).subject_binding
+            None => None
+        }
         var current = arms
         while true {
             match *current {
                 Some(list) => {
-                    lo = lo.lower_match_arm_ref(scrut, whole, res, l_end, &(*list).head, payload_layout, opk)
+                    // A failed guard may mutate the borrowed cell. Reuse the
+                    // original address, never the previous arm's loaded word.
+                    var tested = whole
+                    if reload {
+                        let loaded = lo.fresh_reg()
+                        lo = loaded.0
+                        lo = lo.emit(ir_unaryop(loaded.1, UnaryOp::OpDeref, whole))
+                        tested = loaded.1
+                    }
+                    lo = lo.lower_match_arm_ref(tested, whole, res, l_end, &(*list).head, payload_layout, opk, subject)
                     current = &(*list).tail
                 }
                 _ => break
@@ -44951,7 +45315,7 @@ impl Lowerer {
     }
 
     fn lower_match_arms(self, scrut: i64, res: i64, l_end: i64, arms: Option<Box<MatchArmList>>) -> Lowerer with Mut, Panic, Div, Alloc, IO {
-        self.lower_match_arms_ref(scrut, scrut, res, l_end, &arms, 0 - 1, 0)
+        self.lower_match_arms_ref(false, scrut, res, l_end, &arms, 0 - 1, 0)
     }
 
     // Lower a single match arm: test pattern, conditionally execute body
@@ -44968,7 +45332,7 @@ impl Lowerer {
         }
     }
 
-    fn lower_match_arm_ref(self, scrut: i64, whole: i64, res: i64, l_end: i64, arm: &MatchArm, payload_layout: i64, opk: i64) -> Lowerer with Mut, Panic, Div, Alloc, IO {
+    fn lower_match_arm_ref(self, scrut: i64, whole: i64, res: i64, l_end: i64, arm: &MatchArm, payload_layout: i64, opk: i64, subject: Option<Box<CheckedBinding>>) -> Lowerer with Mut, Panic, Div, Alloc, IO {
         let pat = &arm.pattern
         if pat.kind == PatternKind::PatWildcard {
             // Wildcard matches the pattern unconditionally; an `if` guard can still reject it,
@@ -45012,7 +45376,8 @@ impl Lowerer {
         } else if pat.kind == PatternKind::PatBinding {
             // Binding matches the pattern; bind the scrutinee, then a guard may reject it.
             var lo = self.bind_local(pat.name, whole, pat.is_mut)
-            if whole != scrut { lo = lo.bind_local_ref(pat.name) }
+            lo = lo.bind_checked_pattern(pat.name,subject)
+            if LOWER_MATCH_SCRUT_IS_REF || whole != scrut { lo = lo.bind_local_ref(pat.name) }
             let pair_l = lo.fresh_label()
             lo = pair_l.0
             let l_skip = pair_l.1
@@ -45247,10 +45612,7 @@ impl Lowerer {
             lo = lo.emit(ir_label(l_skip))
             lo
         } else if pat.kind == PatternKind::PatStruct {
-            // #2766: `S { a, b: y, c: _ } => body` on a struct scrutinee is
-            // irrefutable: bind each field from the scrutinee and run the arm.
-            // This arm used to fall to "unsupported -- skip", so the match produced
-            // the 0 the end label loads (0.000000 for an f64 body) with check: OK.
+            // Failed field tests and guards resume at the next arm.
             // KL-20: `E::V { f, .. }` over a payload-carrying enum is a variant test.
             if pat.path.seg_count >= 2 {
                 let pe_slot_s = lower_pe_slot_for_path(pat.path)
@@ -45258,11 +45620,11 @@ impl Lowerer {
                     return self.lower_pe_match_arm(scrut, res, l_end, arm, pe_slot_s)
                 }
             }
-            var lo = self.bind_struct_pattern_fields(scrut, ir_path_first_name(pat.path), &pat.pat_fields)
-            if lo.had_error { return lo }
-            let pair_l = lo.fresh_label()
-            lo = pair_l.0
+            let saved_locals = (*self.locals).count
+            let pair_l = self.fresh_label()
             let l_skip = pair_l.1
+            var lo = pair_l.0.bind_struct_pattern_fields(scrut, tg_path_last_name(&pat.path), &pat.pat_fields, l_skip)
+            if lo.had_error { return lo }
             lo = lo.lower_arm_guard(&arm.guard, l_skip)
             let pair_b = lo.lower_expr_ref(&arm.body)
             lo = pair_b.0
@@ -45270,6 +45632,7 @@ impl Lowerer {
             lo = lo.emit(ir_copy(res, body_reg))
             lo = lo.emit(ir_jump(l_end))
             lo = lo.emit(ir_label(l_skip))
+            (*lo.locals).count = saved_locals
             lo
         } else {
             // SIO-322: an unhandled pattern kind used to land here and the arm
@@ -45374,19 +45737,16 @@ impl Lowerer {
         }
     }
 
-    // Refuse a struct pattern Madaros cannot lower (fail-closed, #2766): an
-    // unregistered struct name, an unknown field, or a field sub-pattern other
-    // than a binding or `_` (nested struct, literal, enum).
     fn refuse_struct_pattern(self, why: string) -> Lowerer with Mut, Panic, Div, IO {
         print("error: Madaros cannot lower this struct pattern (")
         print(why)
-        print("); only `field`, `field: name` and `field: _` over a struct are supported -- bind the field and match on it instead (fail-closed, #2766)\n")
+        print(")\n")
         var lo = self
         lowerer_mark_hard_error(&! lo)
         lo
     }
 
-    fn bind_struct_pattern_fields(self, scrut: i64, struct_name: Name, fields: &Option<Box<PatFieldList>>) -> Lowerer with Mut, Panic, Div, Alloc, IO {
+    fn bind_struct_pattern_fields(self, scrut: i64, struct_name: Name, fields: &Option<Box<PatFieldList>>, l_skip: i64) -> Lowerer with Mut, Panic, Div, Alloc, IO {
         if lower_struct_layout_index_of(&(*self.struct_layouts), struct_name) < 0 {
             return self.refuse_struct_pattern("pattern does not name a struct")
         }
@@ -45397,15 +45757,18 @@ impl Lowerer {
                 Some(list) => {
                     let fname = (*list).head.name
                     let sub = &(*list).head.pattern
+                    let literal = (*sub).kind == PatternKind::PatIntLit || (*sub).kind == PatternKind::PatBoolTrue || (*sub).kind == PatternKind::PatBoolFalse
                     if (*sub).kind == PatternKind::PatWildcard {
                         // nothing to bind
-                    } else if (*sub).kind == PatternKind::PatBinding {
+                    } else if literal || (*sub).kind == PatternKind::PatStruct || (*sub).kind == PatternKind::PatBinding {
                         if !lo.struct_has_field(struct_name, fname) {
                             return lo.refuse_struct_pattern("unknown field")
                         }
                         let fidx = lo.field_idx_from_name(struct_name, fname)
                         if LOWER_STRICT_FIELD_ON != 0 && LOWER_FIELD_GUESS_WHY != 0 { lower_strict_field_note(lo.current_fn_name_for_trace(), fname, LOWER_FIELD_GUESS_WHY) }
-                        let is_float = lo.field_is_float_for_struct(struct_name, fname)
+                        let facts = lower_binding_ptr((*list).head.binding)
+                        let checked_kind = if facts as i64 == 0 { -1 } else { (*facts).scalar }
+                        let is_float = checked_kind == 2 || (checked_kind < 0 && lo.field_is_float_for_struct(struct_name, fname))
                         let pair_d = lo.fresh_reg()
                         lo = pair_d.0
                         let dst = pair_d.1
@@ -45414,21 +45777,46 @@ impl Lowerer {
                         if is_float { instr.imm_flags = IR_FLOAT_REG_MARKER_FLAG }
                         lo = lo.emit(instr)
                         if is_float { lo = lo.emit(ir_mark_float_reg(dst)) }
-                        lo = lo.bind_local((*sub).name, dst, (*sub).is_mut)
-                        if is_float {
-                            lo = lo.bind_local_scalar_kind((*sub).name, 2)
-                        } else if lo.field_is_integer_scalar_for_struct(struct_name, fname) {
-                            lo = lo.bind_local_scalar_kind((*sub).name, 1)
-                        }
-                        if lo.field_array_elem_is_float_for_struct(struct_name, fname) {
-                            lo = lo.bind_local_array_elem_float((*sub).name)
-                        }
-                        let ftype = lo.field_named_type_for_struct(struct_name, fname)
-                        if ftype.len > 0 && (ir_name_is_box(ftype) || lower_struct_layout_index_of(&(*lo.struct_layouts), ftype) >= 0) {
-                            lo = lo.bind_local_struct_type((*sub).name, ftype, false)
+                        if literal {
+                            let test = lo.lower_tuple_subpattern(dst, sub, l_skip, is_float)
+                            lo = test.0
+                            if !test.1 { return lo.refuse_struct_pattern("invalid scalar test") }
+                        } else if (*sub).kind == PatternKind::PatStruct {
+                            // The checker resolved this constructor against the instantiated
+                            // field. The template layout alone may still name a parameter T.
+                            let nested = tg_path_last_name(&(*sub).path)
+                            if nested.len == 0 {
+                                return lo.refuse_struct_pattern("nested field type mismatch")
+                            }
+                            let saved_ref = LOWER_MATCH_SCRUT_IS_REF
+                            // Recursion reads the stored field directly. Only a leaf
+                            // binder needs a reference to an implicitly borrowed owner.
+                            LOWER_MATCH_SCRUT_IS_REF = facts as i64 != 0 && (*facts).borrowed && !(*facts).implicit_view
+                            lo = lo.bind_struct_pattern_fields(dst, nested, &(*sub).pat_fields, l_skip)
+                            LOWER_MATCH_SCRUT_IS_REF = saved_ref
+                            if lo.had_error { return lo }
+                        } else {
+                            // The reference-field ABI accepts the owner's handle
+                            // directly, including across calls and returns.
+                            lo = lo.bind_local((*sub).name, dst, (*sub).is_mut)
+                            if facts as i64 != 0 {
+                                lo = lo.bind_checked_pattern((*sub).name,(*list).head.binding)
+                            } else {
+                                if is_float { lo = lo.bind_local_scalar_kind((*sub).name,2) }
+                                else if lo.field_is_integer_scalar_for_struct(struct_name,fname) {
+                                    lo = lo.bind_local_scalar_kind((*sub).name,1)
+                                }
+                                if lo.field_array_elem_is_float_for_struct(struct_name,fname) {
+                                    lo = lo.bind_local_array_elem_float((*sub).name)
+                                }
+                                let ftype = lo.field_named_type_for_struct(struct_name,fname)
+                                if ftype.len > 0 && (ir_name_is_box(ftype) || lower_struct_layout_index_of(&(*lo.struct_layouts),ftype) >= 0) {
+                                    lo = lo.bind_local_struct_type((*sub).name,ftype,false)
+                                }
+                            }
                         }
                     } else {
-                        return lo.refuse_struct_pattern("nested or literal field sub-pattern")
+                        return lo.refuse_struct_pattern("unsupported field pattern")
                     }
                     cur = &(*list).tail
                 }
@@ -45466,7 +45854,7 @@ impl Lowerer {
     }
 
     fn lower_match_arm(self, scrut: i64, res: i64, l_end: i64, arm: MatchArm) -> Lowerer with Mut, Panic, Div, Alloc, IO {
-        self.lower_match_arm_ref(scrut, scrut, res, l_end, &arm, 0 - 1, 0)
+        self.lower_match_arm_ref(scrut, scrut, res, l_end, &arm, 0 - 1, 0, None)
     }
 
     // Evaluate the first call argument (no longer used for Some(x); see lower_option_some_cell)
@@ -51126,51 +51514,138 @@ impl Lowerer {
         }
     }
 
-    // Run-time check for a truncation whose sources the checker could not decide:
-    // every Knowledge handle read through `.value` in the operand must carry no
-    // uncertainty (variance 0) or the program stops. Operands under a D22 builtin
-    // or any other call are not walked: a declared method or a discard is the
-    // program's answer there.
-    fn d22_emit_guard(self, e: &Expr, depth: i64) -> Lowerer with Mut, Panic, Div, Alloc, IO {
+    // Guard the selected handle at its actual load. Re-evaluating a match
+    // here would duplicate effects and read bindings outside their arm.
+    fn d22_note_handle(self, handle: i64, addressing: i64, value_reg: i64) -> Lowerer with Mut, Panic, Div, Alloc, IO {
         var lo = self
-        if depth > 16 { return lo }
-        let k = (*e).kind
-        if k == ExprKind::ExprFieldAccess && ir_name_eq_lit((*e).name, "value") {
-            match (*e).left {
-                Some(b) => {
-                    if (*b).kind == ExprKind::ExprIdent && lo.expr_is_knowledge_operand_ref(&(*b)) {
-                        let hp = lo.lower_expr_ref(&(*b))
-                        lo = hp.0
-                        let vp = lo.kn_fget(hp.1, 1, make_name("variance"))
-                        lo = vp.0
-                        let zp = lo.emit_f64_const(0.0)
-                        lo = zp.0
-                        let gt = lo.fresh_reg()
-                        lo = gt.0
-                        lo = lo.emit(ir_binop_typed(gt.1, vp.1, BinaryOp::OpGt, zp.1, true, true))
-                        let lbl_fail = lowerer_fresh_label_mut(&! lo)
-                        let lbl_ok = lowerer_fresh_label_mut(&! lo)
-                        lo = lo.emit(ir_branch_true(gt.1, lbl_fail))
-                        lo = lo.emit(ir_jump(lbl_ok))
-                        lo = lo.emit(ir_label(lbl_fail))
-                        lo = lo.fo_merge_panic(make_name("truncation of a value that carries uncertainty, with no declared method (ADR-032 decision 22)"))
-                        lo = lo.emit(ir_label(lbl_ok))
+        let vp = lo.fresh_reg()
+        var variance = ir_field_get(vp.1, handle, 1, make_name("variance"))
+        variance.label_id = addressing
+        variance.imm_flags = IR_FLOAT_REG_MARKER_FLAG
+        lo = vp.0.emit(variance)
+        lo = lo.emit(ir_mark_float_reg(vp.1))
+        let zp = lo.emit_f64_const(0.0)
+        lo = zp.0
+        let gt = lo.fresh_reg()
+        lo = gt.0
+        lo = lo.emit(ir_binop_typed(gt.1, vp.1, BinaryOp::OpGt, zp.1, true, true))
+        lo.d22_reads = Some(Box::new(D22Read { value: value_reg, flag: gt.1, next: lo.d22_reads }))
+        lo
+    }
+
+    // Emit one bit of runtime provenance per affected value register.
+    // Copies into mutable locals and branch results write that bit on
+    // the same control-flow edge as the value, including exact overwrites.
+    fn d22_finish(self, start: i64, result: i64, call: bool) -> Lowerer with Mut, Panic, Div, Alloc, IO {
+        match self.d22_reads {
+            None => return self
+            Some(_) => {}
+        }
+        var lo = self
+        if result < 0 || result >= (*lo.current_func).reg_count { return lo.report_error_at(8959) }
+        let region = (*lo.current_func).region
+        let limit = (*lo.current_func).instr_count
+        let regs = (*lo.current_func).reg_count
+        var flags: [i64; 65536]
+        var i: i64 = 0
+        while i < regs { flags[i as usize] = -1 i = i + 1 }
+        var reads = lo.d22_reads
+        while true {
+            match reads {
+                Some(read) => {
+                    let value = (*read).value
+                    if value < 0 || value >= regs { return lo.report_error_at(8959) }
+                    flags[value as usize] = (*read).flag
+                    reads = (*read).next
+                }
+                None => break
+            }
+        }
+        // Reach a fixed point over register dependencies, including
+        // loop backedges. The actual selected path is decided at runtime.
+        var changed = true
+        var added: i64 = 0
+        while changed {
+            changed = false
+            i = start
+            while i < limit {
+                let slot = ir_region_slot_r(region,i)
+                let ins = ir_arena_load(slot)
+                let dst = ins.dst
+                if dst >= 0 && dst < regs && flags[dst as usize] < 0 && d22_transfers(&ins,call && dst == result) {
+                    let lhs = d22_first_input(&ins,slot)
+                    let rhs = if ins.op == IrOpcode::IrBinOp { ins.src2 } else { -1 }
+                    if (lhs >= 0 && lhs < regs && flags[lhs as usize] >= 0) ||
+                        (rhs >= 0 && rhs < regs && flags[rhs as usize] >= 0) {
+                        let shadow = lowerer_fresh_reg_mut(&!lo)
+                        flags[dst as usize] = shadow
+                        changed = true
+                        added = added + 1
                     }
                 }
-                None => {}
+                i = i + 1
             }
+        }
+        let checked = flags[result as usize]
+        if checked < 0 { return lo }
+        i = start
+        while i < limit {
+            let slot = ir_region_slot_r(region,i)
+                let ins = ir_arena_load(slot)
+            if ins.dst >= 0 && ins.dst < regs && flags[ins.dst as usize] >= 0 &&
+                d22_updates_flag(&ins,call && ins.dst == result,flags[ins.dst as usize] < regs) { added = added + 1 }
+            i = i + 1
+        }
+        if limit + added > IR_MAX_INSTRS {
+            lowerer_mark_hard_error(&!lo)
             return lo
         }
-        if k == ExprKind::ExprBinary || k == ExprKind::ExprUnary || k == ExprKind::ExprCast {
-            match (*e).left {
-                Some(x) => { lo = lo.d22_emit_guard(&(*x), depth + 1) }
-                None => {}
+        // Grow before reading slot addresses. Calls retain their arena
+        // argument slices. Branches target labels, never instruction offsets.
+        var out = limit + added
+        if added > 0 {
+            let reserved = ir_region_slot_w(region,out - 1)
+            i = limit
+            while i > start {
+                i = i - 1
+                let slot = ir_region_slot_r(region,i)
+                let ins = ir_arena_load(slot)
+                let dst = ins.dst
+                if dst >= 0 && dst < regs && flags[dst as usize] >= 0 && d22_updates_flag(&ins,call && dst == result,flags[dst as usize] < regs) {
+                    let lhs = if d22_transfers(&ins,call && dst == result) { d22_first_input(&ins,slot) } else { -1 }
+                    let rhs = if ins.op == IrOpcode::IrBinOp { ins.src2 } else { -1 }
+                    let a = if lhs >= 0 && lhs < regs { flags[lhs as usize] } else { -1 }
+                    let b = if rhs >= 0 && rhs < regs { flags[rhs as usize] } else { -1 }
+                    let mark = flags[dst as usize]
+                    var update = ir_load_imm(mark,0)
+                    if a >= 0 && b >= 0 { update = ir_binop(mark,a,BinaryOp::OpBitOr,b) }
+                    else if a >= 0 { update = ir_copy(mark,a) }
+                    else if b >= 0 { update = ir_copy(mark,b) }
+                    out = out - 1
+                    ir_arena_store(ir_region_slot_w(region,out),update)
+                }
+                out = out - 1
+                if out != i { ir_arena_copy_slot(ir_region_slot_w(region,out),slot) }
             }
-            match (*e).right {
-                Some(x) => { lo = lo.d22_emit_guard(&(*x), depth + 1) }
-                None => {}
+            i = 0
+            while i < regs {
+                let mark = flags[i as usize]
+                if mark >= regs {
+                    out = out - 1
+                    ir_arena_store(ir_region_slot_w(region,out),ir_load_imm(mark,0))
+                }
+                i = i + 1
             }
+            if out != start { lowerer_mark_hard_error(&!lo) return lo }
+            (*lo.current_func).instr_count = limit + added
         }
+        let lbl_fail = lowerer_fresh_label_mut(&! lo)
+        let lbl_ok = lowerer_fresh_label_mut(&! lo)
+        lo = lo.emit(ir_branch_true(checked, lbl_fail))
+        lo = lo.emit(ir_jump(lbl_ok))
+        lo = lo.emit(ir_label(lbl_fail))
+        lo = lo.fo_merge_panic(make_name("truncation of a value that carries uncertainty, with no declared method (ADR-032 decision 22)"))
+        lo = lo.emit(ir_label(lbl_ok))
         lo
     }
 
@@ -52011,6 +52486,25 @@ impl Lowerer {
     }
 
     fn lower_call_expr_ref(self, e: &Expr) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
+        var lo = self
+        let trunc = match (*e).left {
+            Some(c) => (*c).kind == ExprKind::ExprIdent && (ir_name_eq_lit((*c).name,"floor") ||
+                ir_name_eq_lit((*c).name,"ceil") || ir_name_eq_lit((*c).name,"trunc") || ir_name_eq_lit((*c).name,"round"))
+            None => false
+        }
+        if !trunc && !lo.d22_active { return lo.lower_call_body_ref(e) }
+        let start = (*lo.current_func).instr_count
+        lo.d22_active = trunc
+        lo.d22_reads = None
+        let pair = lo.lower_call_body_ref(e)
+        var after = pair.0
+        if trunc { after = after.d22_finish(start,pair.1,true) }
+        after.d22_active = self.d22_active
+        after.d22_reads = self.d22_reads
+        (after,pair.1)
+    }
+
+    fn lower_call_body_ref(self, e: &Expr) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
         match (*e).left {
             Some(f) => {
                 if (*f).kind == ExprKind::ExprIdent {
@@ -52044,17 +52538,6 @@ impl Lowerer {
                 }
                 None => {}
             }
-        }
-        match (*e).left {
-            Some(d22_c) => {
-                if (*d22_c).kind == ExprKind::ExprIdent && (ir_name_eq_lit((*d22_c).name, "floor") || ir_name_eq_lit((*d22_c).name, "ceil") || ir_name_eq_lit((*d22_c).name, "trunc") || ir_name_eq_lit((*d22_c).name, "round")) {
-                    match (*e).args {
-                        Some(d22_ta) => { lo = lo.d22_emit_guard(&(*d22_ta).head, 0) }
-                        None => {}
-                    }
-                }
-            }
-            None => {}
         }
         var gum_args = &e.args
         while true {
@@ -52216,6 +52699,7 @@ impl Lowerer {
         var id_b = rev_lower_mk_expr(ExprKind::ExprIdent, sp)
         id_b.name = name_b
         let asg_a = Stmt {
+            projection: None,
             kind: StmtKind::StmtAssign,
             span: sp,
             name: empty_name(),
@@ -52225,6 +52709,7 @@ impl Lowerer {
             assign_op: AssignOp::AssignEq,
         }
         let asg_b = Stmt {
+            projection: None,
             kind: StmtKind::StmtAssign,
             span: sp,
             name: empty_name(),
@@ -52291,7 +52776,7 @@ impl Lowerer {
         var obs_e = obs_unw
         if obs_unw.kind != ExprKind::ExprIdent {
             let obs_name = rev_lower_unique_name("__cf_obs_", ctr)
-            let s_obs = Stmt { kind: StmtKind::StmtLet, span: sp, name: obs_name, ty: None, expr: Some(Box::new(obs_raw)), target: None, assign_op: AssignOp::AssignEq }
+            let s_obs = Stmt { projection: None, kind: StmtKind::StmtLet, span: sp, name: obs_name, ty: None, expr: Some(Box::new(obs_raw)), target: None, assign_op: AssignOp::AssignEq }
             lo = lo.lower_stmt_ref(&s_obs).0
             obs_e = rev_lower_mk_expr(ExprKind::ExprIdent, sp)
             obs_e.name = obs_name
@@ -52300,15 +52785,15 @@ impl Lowerer {
         var intv_e = intv_unw
         if intv_unw.kind != ExprKind::ExprIdent {
             let intv_name = rev_lower_unique_name("__cf_intv_", ctr)
-            let s_intv = Stmt { kind: StmtKind::StmtLet, span: sp, name: intv_name, ty: None, expr: Some(Box::new(intv_raw)), target: None, assign_op: AssignOp::AssignEq }
+            let s_intv = Stmt { projection: None, kind: StmtKind::StmtLet, span: sp, name: intv_name, ty: None, expr: Some(Box::new(intv_raw)), target: None, assign_op: AssignOp::AssignEq }
             lo = lo.lower_stmt_ref(&s_intv).0
             intv_e = rev_lower_mk_expr(ExprKind::ExprIdent, sp)
             intv_e.name = intv_name
         }
 
-        let s_from = Stmt { kind: StmtKind::StmtLet, span: sp, name: from_name, ty: None, expr: Some(Box::new(from_e)), target: None, assign_op: AssignOp::AssignEq }
+        let s_from = Stmt { projection: None, kind: StmtKind::StmtLet, span: sp, name: from_name, ty: None, expr: Some(Box::new(from_e)), target: None, assign_op: AssignOp::AssignEq }
         lo = lo.lower_stmt_ref(&s_from).0
-        let s_horiz = Stmt { kind: StmtKind::StmtLet, span: sp, name: horiz_name, ty: None, expr: Some(Box::new(horiz_e)), target: None, assign_op: AssignOp::AssignEq }
+        let s_horiz = Stmt { projection: None, kind: StmtKind::StmtLet, span: sp, name: horiz_name, ty: None, expr: Some(Box::new(horiz_e)), target: None, assign_op: AssignOp::AssignEq }
         lo = lo.lower_stmt_ref(&s_horiz).0
 
         // Init loop index `var __cf_t = __cf_T - 1`
@@ -52320,7 +52805,7 @@ impl Lowerer {
         init_t_e.bin_op = BinaryOp::OpSub
         init_t_e.left = Some(Box::new(horiz_id))
         init_t_e.right = Some(Box::new(one_e))
-        let s_t_init = Stmt { kind: StmtKind::StmtVar, span: sp, name: t_name, ty: None, expr: Some(Box::new(init_t_e)), target: None, assign_op: AssignOp::AssignEq }
+        let s_t_init = Stmt { projection: None, kind: StmtKind::StmtVar, span: sp, name: t_name, ty: None, expr: Some(Box::new(init_t_e)), target: None, assign_op: AssignOp::AssignEq }
         lo = lo.lower_stmt_ref(&s_t_init).0
 
         // Phase 1: Abduction Invert[T -> k]
@@ -52333,7 +52818,7 @@ impl Lowerer {
         from_id.name = from_name
         var t_id = rev_lower_mk_expr(ExprKind::ExprIdent, sp)
         t_id.name = t_name
-        let s_t_reset1 = Stmt { kind: StmtKind::StmtAssign, span: sp, name: empty_name(), ty: None, expr: Some(Box::new(from_id)), target: Some(Box::new(t_id)), assign_op: AssignOp::AssignEq }
+        let s_t_reset1 = Stmt { projection: None, kind: StmtKind::StmtAssign, span: sp, name: empty_name(), ty: None, expr: Some(Box::new(from_id)), target: Some(Box::new(t_id)), assign_op: AssignOp::AssignEq }
         lo = lo.lower_stmt_ref(&s_t_reset1).0
         let fwd_intv_call = rev_lower_mk_step_call(step_name, state_e, intv_e, t_name, use_time_arg, sp)
         let w_action = rev_lower_mk_while_step(t_name, horiz_name, false, fwd_intv_call, sp)
@@ -52343,19 +52828,19 @@ impl Lowerer {
         var probe_call = rev_lower_mk_expr(ExprKind::ExprCall, sp)
         probe_call.left = Some(Box::new(probe_e))
         probe_call.args = Some(Box::new(ExprList { label: empty_name(), head: state_e, tail: None }))
-        let s_probe = Stmt { kind: StmtKind::StmtLet, span: sp, name: res_name, ty: None, expr: Some(Box::new(probe_call)), target: None, assign_op: AssignOp::AssignEq }
+        let s_probe = Stmt { projection: None, kind: StmtKind::StmtLet, span: sp, name: res_name, ty: None, expr: Some(Box::new(probe_call)), target: None, assign_op: AssignOp::AssignEq }
         lo = lo.lower_stmt_ref(&s_probe).0
         let res_reg = lo.lookup_local(res_name)
         let res_is_float = lo.lookup_local_scalar_kind(res_name) == 2
 
         // Phase 4: Uncompute intervention [T -> k] and replay observed [k -> T]
-        let s_t_reset2 = Stmt { kind: StmtKind::StmtAssign, span: sp, name: empty_name(), ty: None, expr: Some(Box::new(init_t_e)), target: Some(Box::new(t_id)), assign_op: AssignOp::AssignEq }
+        let s_t_reset2 = Stmt { projection: None, kind: StmtKind::StmtAssign, span: sp, name: empty_name(), ty: None, expr: Some(Box::new(init_t_e)), target: Some(Box::new(t_id)), assign_op: AssignOp::AssignEq }
         lo = lo.lower_stmt_ref(&s_t_reset2).0
         let inv_intv_call = rev_lower_mk_step_call(inv_step_name, state_e, intv_e, t_name, use_time_arg, sp)
         let w_uncomp = rev_lower_mk_while_step(t_name, from_name, true, inv_intv_call, sp)
         lo = lo.lower_stmt_ref(&w_uncomp).0
 
-        let s_t_reset3 = Stmt { kind: StmtKind::StmtAssign, span: sp, name: empty_name(), ty: None, expr: Some(Box::new(from_id)), target: Some(Box::new(t_id)), assign_op: AssignOp::AssignEq }
+        let s_t_reset3 = Stmt { projection: None, kind: StmtKind::StmtAssign, span: sp, name: empty_name(), ty: None, expr: Some(Box::new(from_id)), target: Some(Box::new(t_id)), assign_op: AssignOp::AssignEq }
         lo = lo.lower_stmt_ref(&s_t_reset3).0
         let fwd_obs_call = rev_lower_mk_step_call(step_name, state_e, obs_e, t_name, use_time_arg, sp)
         let w_replay = rev_lower_mk_while_step(t_name, horiz_name, false, fwd_obs_call, sp)
@@ -52426,6 +52911,8 @@ impl Lowerer {
         if (*e).un_op != UnaryOp::OpDeref { return false }
         match (*e).left {
             Some(operand) => {
+                let checked = lower_match_result_node(&(*operand))
+                if checked as i64 != 0 && (*checked).raw_record { return true }
                 if (*operand).kind == ExprKind::ExprIdent { return self.lookup_local_is_raw_ptr((*operand).name) }
                 if (*operand).kind == ExprKind::ExprFieldAccess { return self.expr_is_raw_mut_deref_ref(e) }
                 false
@@ -52439,6 +52926,8 @@ impl Lowerer {
         if (*e).un_op != UnaryOp::OpDeref { return false }
         match (*e).left {
             Some(operand) => {
+                let checked = lower_match_result_node(&(*operand))
+                if checked as i64 != 0 && (*checked).raw_record { return true }
                 // `(*(*c).structs).entries[i]`: the operand is a field declared
                 // `*mut S`, so it holds a payload address exactly like a raw
                 // local. Untyped, the generic OpDeref loaded word 0 of the table
@@ -52975,7 +53464,25 @@ impl Lowerer {
             Some(base_expr_raw) => self.expr_is_raw_mut_deref_ref(&(*base_expr_raw)),
             None => false,
         }
-        let pair_b = if raw_mut_deref {
+        // (*loan).field and loan.field use the same reference-field
+        // instruction. It accepts both an explicit address of a caller
+        // slot and an implicit aggregate handle, unlike a raw load.
+        let record_loan = match e.left {
+            Some(deref) => {
+                if !raw_mut_deref && (*deref).kind == ExprKind::ExprUnary && (*deref).un_op == UnaryOp::OpDeref {
+                    match (*deref).left {
+                        Some(arg) => {
+                            let named = (*arg).kind == ExprKind::ExprIdent && self.lookup_local_is_ref((*arg).name)
+                            let borrowed = named || lower_match_result_is_ref(&(*arg)) || self.expr_is_ref_returning_call(&(*arg))
+                            borrowed && lower_struct_layout_index_of(&(*self.struct_layouts),self.expr_receiver_struct_type_ref(&(*arg))) >= 0
+                        }
+                        None => false
+                    }
+                } else { false }
+            }
+            None => false
+        }
+        let pair_b = if raw_mut_deref || record_loan {
             match e.left {
                 Some(deref_expr) => self.lower_opt_expr_ref(&(*deref_expr).left),
                 None => self.lower_opt_expr_ref(&e.left),
@@ -53157,12 +53664,21 @@ impl Lowerer {
             Some(base_expr_ref) => {
                 if (*base_expr_ref).kind == ExprKind::ExprIdent {
                     lo1.lookup_local_is_ref((*base_expr_ref).name)
+                } else if (*base_expr_ref).kind == ExprKind::ExprFieldAccess && lower_name_tuple_index((*base_expr_ref).name) >= 0 {
+                    let index = lower_name_tuple_index((*base_expr_ref).name)
+                    match (*base_expr_ref).left {
+                        Some(tuple) => {
+                            let item = lower_checked_slot(lo1.checked_tuple_slots_ref(&(*tuple)),index)
+                            item as i64 != 0 && (*item).borrowed
+                        }
+                        None => false
+                    }
                 } else {
                     // `f(..).field` with `f -> &S`: the call yields a reference,
                     // read through it exactly as through a `&S` local. Without
                     // this the field was read at the reference's own address
                     // (`same(&x).n` printed a stack address).
-                    lo1.expr_is_ref_returning_call(&(*base_expr_ref))
+                    lower_match_result_is_ref(&(*base_expr_ref)) || lo1.expr_is_ref_returning_call(&(*base_expr_ref))
                 }
             }
             _ => false,
@@ -53219,7 +53735,7 @@ impl Lowerer {
             }
         }
         let pair_d = lo1.fresh_reg()
-        let lo2 = pair_d.0
+        var lo2 = pair_d.0
         let dst = pair_d.1
         let field_word = if raw_mut_deref { lo1.raw_payload_word_offset(&e.left, e.name, fidx) } else { fidx }
         var instr = ir_field_get(dst, base, field_word, e.name)
@@ -53232,7 +53748,7 @@ impl Lowerer {
         }
         if raw_mut_deref {
             instr.label_id = 2
-        } else if base_is_ref {
+        } else if base_is_ref || record_loan {
             instr.label_id = 1
         } else if field_is_enum_tag {
             // label 5: result is a raw integer tag, not a handle. Emit skips
@@ -53244,6 +53760,12 @@ impl Lowerer {
         }
         if field_is_float || field_array_elem_is_float {
             instr.imm_flags = IR_FLOAT_REG_MARKER_FLAG
+        }
+        // A borrowed Knowledge is a reference to a handle slot. Read
+        // variance through exactly the same base and indirection as value.
+        if lo2.d22_active && ir_name_eq_lit(e.name,"value") &&
+            (lo2.field_base_kn_value_float_ref(&e.left) >= 0 || lo2.opt_expr_is_knowledge_operand_ref(&e.left)) {
+            lo2 = lo2.d22_note_handle(base, instr.label_id, dst)
         }
         var lo3 = lo2.emit(instr)
         if instr.imm_flags == IR_FLOAT_REG_MARKER_FLAG {
@@ -53375,7 +53897,7 @@ impl Lowerer {
                 if (*base_expr_ref).kind == ExprKind::ExprIdent {
                     self.lookup_local_is_ref((*base_expr_ref).name)
                 } else {
-                    false
+                    lower_match_result_is_ref(&(*base_expr_ref))
                 }
             }
             _ => false,
@@ -53520,21 +54042,6 @@ impl Lowerer {
     }
 
     fn lower_cast_expr_ref(self, e: &Expr) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
-        var d22_lo = self
-        let d22_to_int = match e.cast_type {
-            Some(d22_ct) => lower_type_expr_is_integer(&(*d22_ct)),
-            None => false,
-        }
-        if d22_to_int && d22_lo.opt_expr_result_is_float_ref(&e.left) {
-            match e.left {
-                Some(d22_x) => { d22_lo = d22_lo.d22_emit_guard(&(*d22_x), 0) }
-                None => {}
-            }
-        }
-        d22_lo.lower_cast_expr_inner_ref(e)
-    }
-
-    fn lower_cast_expr_inner_ref(self, e: &Expr) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
         if lower_opt_type_is_hyper(&e.cast_type) {
             print("error: Hyper<...> values (e.g. Hyper<Octonion, f64>) are not implemented on the native CPU path of this engine\n")
             print("  construction by `as`, arithmetic including multiplication, and component access would compute wrong results (P0.8.2 fail-closed)\n")
@@ -53601,9 +54108,21 @@ impl Lowerer {
                 return lo_m.rgn_call("__ptr_of_ref", obj_reg, 0, 0, 1)
             }
         }
-        let sub = self.lower_opt_expr_ref(&e.left)
+        let trunc = lower_cast_type_is_integer(&e.cast_type) && self.opt_expr_result_is_float_ref(&e.left)
+        var before = self
+        let start = (*self.current_func).instr_count
+        if trunc {
+            before.d22_active = true
+            before.d22_reads = None
+        }
+        let sub = before.lower_opt_expr_ref(&e.left)
         var lo1 = sub.0
         let src_reg = sub.1
+        if trunc {
+            lo1 = lo1.d22_finish(start,src_reg,false)
+            lo1.d22_active = self.d22_active
+            lo1.d22_reads = self.d22_reads
+        }
         let wide_bits = lower_opt_type_wide_bits(&e.cast_type)
         let source_is_float = lo1.opt_expr_result_is_float_ref(&e.left)
         // Region cast hook (LOWER_RGN_CAST_BARRIER_ID): unless the source is
@@ -54002,7 +54521,7 @@ impl Lowerer {
                     if (*operand).kind == ExprKind::ExprIdent {
                         var bss_off: i64 = -1
                         var is_agg = false
-                        var is_scalar = false
+                        var borrow_slot = false
                         if self.lookup_local_is_global((*operand).name) {
                             let gsize = self.lookup_local_global_bss_size((*operand).name)
                             var hyper_kind: i64 = 8
@@ -54012,7 +54531,7 @@ impl Lowerer {
                                 hyper_kind = ir_fn_get(&(*self.module), gfn as usize).hyper_algebra_kind
                                 local_g_kind = lower_global_type_table_lookup(&(*self.global_types), gfn)
                             }
-                            is_scalar = local_g_kind == LOWER_GLOBAL_SCALAR_I64 || local_g_kind == LOWER_GLOBAL_SCALAR_F64 || local_g_kind == LOWER_GLOBAL_SCALAR_BOOL
+                            borrow_slot = local_g_kind == LOWER_GLOBAL_SCALAR_I64 || local_g_kind == LOWER_GLOBAL_SCALAR_F64 || local_g_kind == LOWER_GLOBAL_SCALAR_BOOL || local_g_kind == LOWER_GLOBAL_SUM
                             bss_off = self.lookup_local_global_bss_offset((*operand).name)
                             if lower_bss_slot_is_aggregate(gsize, hyper_kind) || lower_global_kind_is_array_base(local_g_kind) {
                                 is_agg = true
@@ -54024,7 +54543,7 @@ impl Lowerer {
                                     let gsize = ir_fn_get(&(*self.module), fn_id as usize).bss_size
                                     let hyper_kind = ir_fn_get(&(*self.module), fn_id as usize).hyper_algebra_kind
                                     let global_elem_kind = lower_global_type_table_lookup(&(*self.global_types), fn_id)
-                                    is_scalar = global_elem_kind == LOWER_GLOBAL_SCALAR_I64 || global_elem_kind == LOWER_GLOBAL_SCALAR_F64 || global_elem_kind == LOWER_GLOBAL_SCALAR_BOOL
+                                    borrow_slot = global_elem_kind == LOWER_GLOBAL_SCALAR_I64 || global_elem_kind == LOWER_GLOBAL_SCALAR_F64 || global_elem_kind == LOWER_GLOBAL_SCALAR_BOOL || global_elem_kind == LOWER_GLOBAL_SUM
                                     bss_off = ir_fn_get(&(*self.module), fn_id as usize).param_count
                                     if lower_bss_slot_is_aggregate(gsize, hyper_kind) || lower_global_kind_is_array_base(global_elem_kind) {
                                         is_agg = true
@@ -54032,10 +54551,10 @@ impl Lowerer {
                                 }
                             }
                         }
-                        // Primitive scalar references point at the BSS word itself.
+                        // Primitive scalars and sums borrow the BSS word itself.
                         // A struct global also has a word-sized BSS slot, but that
                         // slot holds a handle and keeps the generic cell borrow.
-                        if is_scalar && bss_off >= 0 {
+                        if borrow_slot && bss_off >= 0 {
                             let pair = self.fresh_reg()
                             let lo = pair.0
                             let dst = pair.1
@@ -54184,7 +54703,7 @@ impl Lowerer {
                 if (*recv).kind == ExprKind::ExprIdent {
                     self.lookup_local_is_ref((*recv).name)
                 } else {
-                    false
+                    lower_match_result_is_ref(&(*recv))
                 }
             }
             None => false,
@@ -55311,6 +55830,39 @@ impl Lowerer {
         (lo, res)
     }
 
+    // Literal tests inspect the borrowed word. Keep the original address
+    // for whole-value bindings, even when an earlier literal missed.
+    fn match_tests_scalar(self, arms: &Option<Box<MatchArmList>>) -> bool with Mut, Panic, Div, Alloc, IO {
+        var current = arms
+        while true {
+            match *current {
+                Some(list) => {
+                    let kind = (*list).head.pattern.kind
+                    if kind == PatternKind::PatBoolTrue || kind == PatternKind::PatBoolFalse ||
+                        kind == PatternKind::PatIntLit || kind == PatternKind::PatStringLit { return true }
+                    if kind == PatternKind::PatBinding && self.pattern_names_global_const_ref((*list).head.pattern.name) { return true }
+                    if kind == PatternKind::PatOr {
+                        var alternatives = &(*list).head.pattern.sub_patterns
+                        while true {
+                            match *alternatives {
+                                Some(alt) => {
+                                    let k = (*alt).head.kind
+                                    if k == PatternKind::PatIntLit || k == PatternKind::PatBoolTrue ||
+                                        k == PatternKind::PatBoolFalse || k == PatternKind::PatBinding { return true }
+                                    alternatives = &(*alt).tail
+                                }
+                                None => break
+                            }
+                        }
+                    }
+                    current = &(*list).tail
+                }
+                None => return false,
+            }
+        }
+        false
+    }
+
     // Scalar and inferred Option locals can lack a named structure layout.
     // Use the same bare constructor rule as lower_match_arm_ref. Qualified
     // variants may belong to a user enum and retain their own representation.
@@ -55398,8 +55950,20 @@ impl Lowerer {
                 } }
             None => {}
         }
+        let unit_enum = match e.arms {
+            Some(list) => (*list).checked_unit_enum
+            None => false
+        }
+        let binding = match e.arms {
+            Some(list) => lower_binding_ptr((*list).subject_binding)
+            None => 0 as *mut CheckedBinding
+        }
+        let checked_ref = binding as i64 != 0 && (*binding).borrowed
+        let cell_sum = binding as i64 != 0 && (ir_name_eq_lit((*binding).layout,"Result") ||
+            ir_name_eq_lit((*binding).layout,"Option"))
         let scrut_is_ref = match *subject {
-            Some(se) => (*se).kind == ExprKind::ExprIdent && self.lookup_local_is_ref((*se).name),
+            Some(se) => checked_ref || ((*se).kind == ExprKind::ExprIdent && self.lookup_local_is_ref((*se).name))
+                || ((*se).kind == ExprKind::ExprUnary && ((*se).un_op == UnaryOp::OpRef || (*se).un_op == UnaryOp::OpRefMut)),
             None => false,
         }
         // Evaluate the original expression exactly once. A whole-subject
@@ -55407,18 +55971,15 @@ impl Lowerer {
         let pair_scrut = self.lower_opt_expr_ref(&(*e).left)
         var lo = pair_scrut.0
         let whole = pair_scrut.1
-        var scrut = whole
+        var reload = false
         // An Option reference addresses a slot holding either zero or a
         // cell handle. Test that word, never the address of the slot.
         // A payload can itself be zero. Extract it only in the Some arm.
         if scrut_is_ref || explicit_option_ref {
             match *subject {
                 Some(se) => {
-                    if ir_name_eq_lit(lo.lookup_local_struct_type((*se).name), "Option") || lo.match_has_option_tag(&(*e).arms) {
-                        let loaded = lo.fresh_reg()
-                        lo = loaded.0
-                        lo = lo.emit(ir_unaryop(loaded.1, UnaryOp::OpDeref, scrut))
-                        scrut = loaded.1
+                    if unit_enum || cell_sum || ir_name_eq_lit(lo.lookup_local_struct_type((*se).name), "Option") || lo.match_has_option_tag(&(*e).arms) || lo.match_tests_scalar(&(*e).arms) {
+                        reload = true
                     }
                 }
                 None => {}
@@ -55431,7 +55992,8 @@ impl Lowerer {
         let pair_end = lo.fresh_label()
         lo = pair_end.0
         let l_end = pair_end.1
-        let scrut_opk = lo.opt_expr_option_payload_kind_ref(subject)
+        let checked_opk = lower_checked_sum_kind(binding,&(*lo.struct_layouts))
+        let scrut_opk = if checked_opk > 0 { checked_opk } else { lo.opt_expr_option_payload_kind_ref(subject) }
         let scrut_tuple_float_mask = match *subject {
             Some(se) => lo.expr_result_tuple_float_mask_ref(&(*se)),
             None => 0,
@@ -55446,7 +56008,7 @@ impl Lowerer {
             lo.fo_pair_entry = (*lo.current_func).instr_count
             lo.fo_pair_first = (*lo.current_func).reg_count
         }
-        lo = lo.lower_match_arms_ref(scrut, whole, res, l_end, &e.arms, payload_layout, scrut_opk)
+        lo = lo.lower_match_arms_ref(reload, whole, res, l_end, &e.arms, payload_layout, scrut_opk)
         lo.fo_pair_entry = outer_pair_entry
         LOWER_MATCH_SCRUT_IS_REF = saved_scrut_is_ref
         LOWER_MATCH_SCRUT_TUPLE_FLOAT_MASK = saved_tuple_float_mask

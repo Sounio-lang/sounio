@@ -1077,6 +1077,7 @@ fn model_mask(rule: &! EvidenceRule, frame: ModelFrame, slot: i64) -> i64 with M
 // declarations during identity resolution. Keep the item lists themselves
 // so a qualified call sees the same post-identity names as bare calls.
 struct EvidenceImport {
+    caller_id: i64,
     caller: Option<Box<ItemList> >,
     qualifier: AstPath,
     target: i64,
@@ -1087,14 +1088,38 @@ var EVIDENCE_IMPORTS: i64 = 0
 
 pub fn evidence_import_reset() with Mut { EVIDENCE_IMPORTS = 0 }
 
-pub fn evidence_import_note(caller: Option<Box<ItemList> >, qualifier: AstPath, target: i64, items: Option<Box<ItemList> >) with Mut, Alloc {
+pub fn evidence_import_note(caller_id: i64, caller: Option<Box<ItemList> >, qualifier: AstPath, target: i64, items: Option<Box<ItemList> >) with Mut, Alloc {
     let p = heap_alloc(1024) as *mut EvidenceImport
+    (*p).caller_id = caller_id
     (*p).caller = caller
     (*p).qualifier = qualifier
     (*p).target = target
     (*p).items = items
     (*p).next = EVIDENCE_IMPORTS
     EVIDENCE_IMPORTS = p as i64
+}
+
+// Files without an explicit module declaration have an empty module
+// path. Resolve a qualified record through the actual import edge.
+pub fn evidence_record_import(caller_id: i64, path: AstPath, owner_id: i64) -> bool with Mut, Panic, Div {
+    if path.seg_count < 2 { return false }
+    let q = ast_path_range_name(path,0,path.seg_count-2)
+    var edge = EVIDENCE_IMPORTS
+    var found = false
+    while edge != 0 {
+        let p = edge as *mut EvidenceImport
+        if (*p).caller_id == caller_id {
+            let imp = (*p).qualifier
+            let last = imp.seg_count-1
+            if last >= 0 && (name_eq(q,ast_path_range_name(imp,0,last)) ||
+                (path.seg_count == 2 && name_eq(q,ast_path_range_name(imp,last,last)))) {
+                if (*p).target != owner_id { return false }
+                found = true
+            }
+        }
+        edge = (*p).next
+    }
+    found
 }
 
 fn model_declared_in(items: Option<Box<ItemList> >, n: Name, exported: bool) -> bool with Mut, Panic, Div {
