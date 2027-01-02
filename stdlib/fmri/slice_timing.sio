@@ -1,0 +1,322 @@
+// fmri::slice_timing — slice timing correction (line 11, station B2).
+//
+// Acquisition times come from the BIDS sidecar `SliceTiming` array: one
+// onset per slice in seconds from the start of the volume. Multiband needs
+// no special case — slices excited together carry the same onset, so they
+// receive the same shift. Correction resamples every voxel series of a
+// slice onto the reference time t_ref: out[k] = S(k + (t_ref - t_slice)/TR),
+// evaluated by interpolation (linear, or Catmull-Rom cubic — the default,
+// exact at sample nodes). Samples outside the series hold the edge value;
+// the first and last volumes of a run are conventionally discarded by later
+// stations, and this module does not invent data beyond the edges.
+//
+// Why not the Fourier phase shift SPM uses: the checked FFT in math:: is
+// radix-2 only, and real runs (ds003720: 410 volumes) are not powers of
+// two; cubic interpolation (AFNI 3dTshift's -cubic) is local, deterministic
+// for any length, and twin-verifiable. B7 parity tolerances will judge the
+// choice against fMRIPrep.
+//
+// Every entry point returns a status; on a non-zero status the output
+// buffer content is undefined (the fmri convention).
+
+use math::pure::{is_finite}
+use collections::numeric_buffer::{
+    NumericBuffer, numeric_buffer_new, numeric_buffer_resize, numeric_buffer_len,
+    numeric_buffer_status, numeric_buffer_at, numeric_buffer_set, numeric_buffer_close
+}
+use fmri::tabular_ingest::{parse_f64_exact}
+use fmri::nifti::{
+    NiftiVolume, nifti_volume_status, nifti_volume_at, nifti_volume_set
+}
+
+unit s
+
+pub const STC_OK: i64 = 0
+pub const STC_ERR_SIDECAR: i64 = 1   // SliceTiming missing, duplicated or malformed
+pub const STC_ERR_SHAPE: i64 = 2     // slice count or buffer length mismatch
+pub const STC_ERR_TIMING: i64 = 3    // non-finite, negative or out-of-TR times
+pub const STC_ERR_BUFFER: i64 = 4    // caller buffer budget or allocation
+pub const STC_ERR_METHOD: i64 = 5    // unknown interpolation method or bad shift
+
+pub const STC_LINEAR: i64 = 0
+pub const STC_CUBIC: i64 = 1
+
+pub struct SliceTimingInfo {
+    pub status: i64,
+    pub n_slices: i64,
+    pub n_unique_times: i64,
+    pub first_s: f64,
+    pub last_s: f64,
+}
+
+// ============================================================================
+// BIDS SIDECAR SCAN (SliceTiming only; refusal over guessing)
+// ============================================================================
+
+fn stc_byte(text: string, i: i64) -> i64 {
+    if i < 0 || i >= str_len(text) { return 0 }
+    str_char_at(text, i) as i64
+}
+
+fn stc_is_space(c: i64) -> bool {
+    c == 32 || c == 9 || c == 10 || c == 13
+}
+
+// Count of "\"SliceTiming\"" key tokens, and the bracket span of the first
+// one's array value. A duplicated key is refused, like the surface reader.
+fn stc_slice_timing_span(json: string) -> (i64, i64, i64) with Mut {
+    let key = "\"SliceTiming\""
+    let klen = str_len(key)
+    let n = str_len(json)
+    var count: i64 = 0
+    var arr_a: i64 = 0 - 1
+    var arr_b: i64 = 0 - 1
+    var i: i64 = 0
+    while i + klen <= n {
+        var hit = true
+        var j: i64 = 0
+        while j < klen {
+            if stc_byte(json, i + j) != stc_byte(key, j) {
+                hit = false
+            }
+            j = j + 1
+        }
+        if hit {
+            count = count + 1
+            var k = i + klen
+            while k < n && stc_is_space(stc_byte(json, k)) { k = k + 1 }
+            if k < n && stc_byte(json, k) == 58 {
+                k = k + 1
+                while k < n && stc_is_space(stc_byte(json, k)) { k = k + 1 }
+                if k < n && stc_byte(json, k) == 91 {
+                    arr_a = k + 1
+                    var depth: i64 = 1
+                    k = k + 1
+                    while k < n && depth > 0 {
+                        let c = stc_byte(json, k)
+                        if c == 91 { depth = depth + 1 }
+                        if c == 93 { depth = depth - 1 }
+                        k = k + 1
+                    }
+                    if depth == 0 {
+                        arr_b = k - 1
+                    }
+                }
+            }
+            i = i + klen
+        } else {
+            i = i + 1
+        }
+    }
+    (count, arr_a, arr_b)
+}
+
+fn stc_span_is_number(json: string, a: i64, b: i64) -> bool {
+    if a >= b { return false }
+    var digits: i64 = 0
+    var i = a
+    while i < b {
+        let c = stc_byte(json, i)
+        if c >= 48 && c <= 57 {
+            digits = digits + 1
+        } else if c != 46 && c != 101 && c != 69 && c != 43 && c != 45 {
+            return false
+        }
+        i = i + 1
+    }
+    digits > 0
+}
+
+// Parse the SliceTiming array (seconds, one onset per slice, slice order as
+// stored in the volume) into `times`, resized to nz. Relative order is NOT
+// interpreted: BIDS gives explicit onsets, multiband included.
+pub fn slice_timing_from_sidecar(json: string, nz: i64, times: &!NumericBuffer) -> SliceTimingInfo with Alloc, Mut, Div, Panic {
+    let bad = SliceTimingInfo { status: STC_ERR_SIDECAR, n_slices: 0, n_unique_times: 0, first_s: 0.0, last_s: 0.0 }
+    if nz <= 0 {
+        return SliceTimingInfo { status: STC_ERR_SHAPE, n_slices: 0, n_unique_times: 0, first_s: 0.0, last_s: 0.0 }
+    }
+    let (count, a, b) = stc_slice_timing_span(json)
+    if count != 1 || a < 0 || b < a { return bad }
+    if numeric_buffer_resize(times, nz) != 0 {
+        return SliceTimingInfo { status: STC_ERR_BUFFER, n_slices: 0, n_unique_times: 0, first_s: 0.0, last_s: 0.0 }
+    }
+    var idx: i64 = 0
+    var i = a
+    while i < b {
+        while i < b && (stc_is_space(stc_byte(json, i)) || stc_byte(json, i) == 44) { i = i + 1 }
+        if i >= b { break }
+        var j = i
+        while j < b && stc_byte(json, j) != 44 && !stc_is_space(stc_byte(json, j)) { j = j + 1 }
+        if !stc_span_is_number(json, i, j) { return bad }
+        if idx >= nz {
+            return SliceTimingInfo { status: STC_ERR_SHAPE, n_slices: 0, n_unique_times: 0, first_s: 0.0, last_s: 0.0 }
+        }
+        let v = parse_f64_exact(json, i, j)
+        if !is_finite(v) || v < 0.0 {
+            return SliceTimingInfo { status: STC_ERR_TIMING, n_slices: 0, n_unique_times: 0, first_s: 0.0, last_s: 0.0 }
+        }
+        if numeric_buffer_set(times, idx, v) != 0 {
+            return SliceTimingInfo { status: STC_ERR_BUFFER, n_slices: 0, n_unique_times: 0, first_s: 0.0, last_s: 0.0 }
+        }
+        idx = idx + 1
+        i = j
+    }
+    if idx != nz {
+        return SliceTimingInfo { status: STC_ERR_SHAPE, n_slices: 0, n_unique_times: 0, first_s: 0.0, last_s: 0.0 }
+    }
+    var lo = numeric_buffer_at(times, 0)
+    var hi = lo
+    var unique: i64 = 0
+    var p: i64 = 0
+    while p < nz {
+        let v = numeric_buffer_at(times, p)
+        if v < lo { lo = v }
+        if v > hi { hi = v }
+        var seen = false
+        var q: i64 = 0
+        while q < p {
+            if numeric_buffer_at(times, q) == v { seen = true }
+            q = q + 1
+        }
+        if !seen { unique = unique + 1 }
+        p = p + 1
+    }
+    SliceTimingInfo { status: STC_OK, n_slices: nz, n_unique_times: unique, first_s: lo, last_s: hi }
+}
+
+// Mid-acquisition reference (the fMRIPrep default): halfway between the
+// first and last slice onsets. 0 when the timing buffer is empty.
+pub fn slice_timing_reference_time(times: &NumericBuffer) -> s with Mut, Panic, Div {
+    let n = numeric_buffer_len(times)
+    var mid = 0.0
+    if n > 0 {
+        var lo = numeric_buffer_at(times, 0)
+        var hi = lo
+        var i: i64 = 1
+        while i < n {
+            let v = numeric_buffer_at(times, i)
+            if v < lo { lo = v }
+            if v > hi { hi = v }
+            i = i + 1
+        }
+        mid = (lo + hi) * 0.5
+    }
+    let v: s = mid
+    v
+}
+
+// ============================================================================
+// INTERPOLATION
+// ============================================================================
+
+fn stc_floor(x: f64) -> i64 {
+    let i = x as i64
+    if (i as f64) > x { i - 1 } else { i }
+}
+
+fn stc_at(input: &NumericBuffer, i: i64, n: i64) -> f64 with Panic {
+    var idx = i
+    if idx < 0 { idx = 0 }
+    if idx > n - 1 { idx = n - 1 }
+    numeric_buffer_at(input, idx)
+}
+
+// The series read as a function of a real sample position. Catmull-Rom:
+// exact at nodes (fraction 0 returns the sample), C1, local (4 taps).
+fn stc_interp(input: &NumericBuffer, n: i64, x: f64, method: i64) -> f64 with Mut, Panic, Div {
+    let i = stc_floor(x)
+    let f = x - (i as f64)
+    let p1 = stc_at(input, i, n)
+    let p2 = stc_at(input, i + 1, n)
+    if method == STC_LINEAR {
+        return p1 + (p2 - p1) * f
+    }
+    let p0 = stc_at(input, i - 1, n)
+    let p3 = stc_at(input, i + 2, n)
+    let f2 = f * f
+    let f3 = f2 * f
+    0.5 * ((2.0 * p1) + (p2 - p0) * f + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * f2 + (3.0 * p1 - p0 - 3.0 * p2 + p3) * f3)
+}
+
+// out[k] = input read at position k + shift_samples. Input and output must
+// be distinct buffers of equal length. A zero shift copies exactly.
+pub fn slice_timing_shift_series(input: &NumericBuffer, output: &!NumericBuffer, shift_samples: f64, method: i64) -> i64 with Mut, Panic, Div {
+    if method != STC_LINEAR && method != STC_CUBIC { return STC_ERR_METHOD }
+    if !is_finite(shift_samples) { return STC_ERR_METHOD }
+    let n = numeric_buffer_len(input)
+    if n <= 0 || numeric_buffer_len(output) != n { return STC_ERR_SHAPE }
+    var k: i64 = 0
+    while k < n {
+        let v = stc_interp(input, n, (k as f64) + shift_samples, method)
+        if numeric_buffer_set(output, k, v) != 0 { return STC_ERR_BUFFER }
+        k = k + 1
+    }
+    STC_OK
+}
+
+// ============================================================================
+// VOLUME CORRECTION
+// ============================================================================
+
+// Resample every slice of `vol` onto t_ref_s, in place. times_s holds one
+// onset per slice (from slice_timing_from_sidecar); TR is the volume's own
+// (B1, already unit-converted). Slices whose onset equals t_ref_s are left
+// bit-identical. max_bytes budgets the two scratch series.
+pub fn slice_timing_correct_volume(vol: &!NiftiVolume, times_s: &NumericBuffer, t_ref_s: f64, method: i64, max_bytes: i64) -> i64 with Alloc, Mut, Panic, Div {
+    if method != STC_LINEAR && method != STC_CUBIC { return STC_ERR_METHOD }
+    if nifti_volume_status(vol) != 0 { return STC_ERR_SHAPE }
+    if numeric_buffer_len(times_s) != vol.nz { return STC_ERR_SHAPE }
+    let tr = vol.tr_s
+    if !is_finite(tr) || !(tr > 0.0) { return STC_ERR_TIMING }
+    if !is_finite(t_ref_s) || t_ref_s < 0.0 || t_ref_s >= tr { return STC_ERR_TIMING }
+    var z: i64 = 0
+    while z < vol.nz {
+        let t = numeric_buffer_at(times_s, z)
+        if !is_finite(t) || t < 0.0 || t >= tr { return STC_ERR_TIMING }
+        z = z + 1
+    }
+
+    let nt = vol.nt
+    let slice_vox = vol.nx * vol.ny
+    let vol_vox = slice_vox * vol.nz
+    var ser_in = numeric_buffer_new(nt, max_bytes)
+    var ser_out = numeric_buffer_new(nt, max_bytes)
+    var failed = numeric_buffer_status(&ser_in) != 0 || numeric_buffer_status(&ser_out) != 0
+    var code = STC_OK
+    if failed { code = STC_ERR_BUFFER }
+
+    z = 0
+    while z < vol.nz && !failed {
+        let t_z = numeric_buffer_at(times_s, z)
+        let shift = (t_ref_s - t_z) / tr
+        if shift != 0.0 {
+            var xy: i64 = 0
+            while xy < slice_vox && !failed {
+                var t: i64 = 0
+                while t < nt {
+                    let v = nifti_volume_at(vol, xy + slice_vox * z + vol_vox * t)
+                    if numeric_buffer_set(&!ser_in, t, v) != 0 { failed = true }
+                    t = t + 1
+                }
+                if !failed && slice_timing_shift_series(&ser_in, &!ser_out, shift, method) != STC_OK {
+                    failed = true
+                    code = STC_ERR_BUFFER
+                }
+                t = 0
+                while t < nt && !failed {
+                    let v = numeric_buffer_at(&ser_out, t)
+                    if nifti_volume_set(vol, xy + slice_vox * z + vol_vox * t, v) != 0 {
+                        failed = true
+                        code = STC_ERR_BUFFER
+                    }
+                    t = t + 1
+                }
+                xy = xy + 1
+            }
+        }
+        z = z + 1
+    }
+    numeric_buffer_close(ser_in)
+    numeric_buffer_close(ser_out)
+    code
+}

@@ -1,0 +1,573 @@
+// fmri::motion — rigid 6-DOF motion correction + FD/DVARS (line 11, B3).
+//
+// Parameters follow the house convention (pipeline_real::MotionParams6PR):
+// translations in mm, rotations in radians, stored per volume in a
+// NumericBuffer of 6*nt (tx, ty, tz, rx, ry, rz). A volume at reference
+// voxel x (mm, relative to the grid centre c) samples the moving volume at
+// x' = R (x - c) + c + t with R = Rz Ry Rx. Read physically: the head moved
+// by (R, t), so the scanner acquired M(y) = F(R^T (y - c - t) + c) of the
+// head-fixed field F; the estimated parameters are that head motion, and
+// resampling M at x' puts the volume back into reference space. Estimation
+// is Gauss-Newton on
+// the sum of squared differences against a reference volume (the SPM
+// realign scheme, without smoothing or B-spline interpolation): analytic
+// Jacobian from central-difference image gradients, Levenberg damping only
+// as a fallback when the normal equations go singular. Resampling is
+// trilinear with edge hold, one pass, in place.
+//
+// Scope refusals, stated plainly: the volume affine must be axis-aligned
+// (raw BOLD is; spacing comes from the B1 pixdim in mm), and the estimator
+// is a local optimizer — it is run volume-by-volume starting from the
+// previous estimate and is expected to converge for the few-mm,
+// few-degree regime of head motion, not for arbitrary misalignment.
+//
+// External corroboration target (station spec): fMRIPrep/mcflirt
+// parameters on ds003720 — that comparison belongs to B7 parity; here the
+// anchors are analytic ground truth and the C++23 twin.
+
+use math::pure::{sin, cos, sqrt, abs, is_finite}
+use collections::numeric_buffer::{
+    NumericBuffer, numeric_buffer_new, numeric_buffer_resize, numeric_buffer_len,
+    numeric_buffer_status, numeric_buffer_at, numeric_buffer_set, numeric_buffer_close
+}
+use fmri::nifti::{
+    NiftiVolume, nifti_volume_status, nifti_volume_at, nifti_volume_set,
+    nifti_volume_affine_at
+}
+use fmri::pipeline_real::{MotionParams6PR, motion_params6_new_pr, framewise_displacement}
+
+pub const MOT_OK: i64 = 0
+pub const MOT_ERR_SHAPE: i64 = 1     // volume or params shape mismatch
+pub const MOT_ERR_BUFFER: i64 = 2    // caller buffer budget or allocation
+pub const MOT_ERR_NUMERIC: i64 = 3   // singular normal equations, non-finite cost
+pub const MOT_ERR_AFFINE: i64 = 4    // affine not axis-aligned
+
+pub struct MotionEstimateInfo {
+    pub status: i64,
+    pub iterations: i64,
+    pub cost_initial: f64,
+    pub cost_final: f64,
+}
+
+// ============================================================================
+// RIGID GEOMETRY (3x3 as [f64; 9], row-major)
+// ============================================================================
+
+fn mot_rot(rx: f64, ry: f64, rz: f64, out: &![f64; 9]) with Mut, Panic, Div {
+    let ca = cos(rx)
+    let sa = sin(rx)
+    let cb = cos(ry)
+    let sb = sin(ry)
+    let cc = cos(rz)
+    let sc = sin(rz)
+    // R = Rz * Ry * Rx
+    out[0] = cc * cb
+    out[1] = cc * sb * sa - sc * ca
+    out[2] = cc * sb * ca + sc * sa
+    out[3] = sc * cb
+    out[4] = sc * sb * sa + cc * ca
+    out[5] = sc * sb * ca - cc * sa
+    out[6] = 0.0 - sb
+    out[7] = cb * sa
+    out[8] = cb * ca
+}
+
+// dR/dparam for param 3,4,5 (rx, ry, rz), by the product rule on Rz*Ry*Rx.
+fn mot_rot_deriv(rx: f64, ry: f64, rz: f64, which: i64, out: &![f64; 9]) with Mut, Panic, Div {
+    let ca = cos(rx)
+    let sa = sin(rx)
+    let cb = cos(ry)
+    let sb = sin(ry)
+    let cc = cos(rz)
+    let sc = sin(rz)
+    if which == 3 {
+        out[0] = 0.0
+        out[1] = cc * sb * ca + sc * sa
+        out[2] = sc * ca - cc * sb * sa
+        out[3] = 0.0
+        out[4] = sc * sb * ca - cc * sa
+        out[5] = 0.0 - (sc * sb * sa + cc * ca)
+        out[6] = 0.0
+        out[7] = cb * ca
+        out[8] = 0.0 - cb * sa
+    } else if which == 4 {
+        out[0] = 0.0 - cc * sb
+        out[1] = cc * cb * sa
+        out[2] = cc * cb * ca
+        out[3] = 0.0 - sc * sb
+        out[4] = sc * cb * sa
+        out[5] = sc * cb * ca
+        out[6] = 0.0 - cb
+        out[7] = 0.0 - sb * sa
+        out[8] = 0.0 - sb * ca
+    } else {
+        out[0] = 0.0 - sc * cb
+        out[1] = 0.0 - (sc * sb * sa + cc * ca)
+        out[2] = cc * sa - sc * sb * ca
+        out[3] = cc * cb
+        out[4] = cc * sb * sa - sc * ca
+        out[5] = cc * sb * ca + sc * sa
+        out[6] = 0.0
+        out[7] = 0.0
+        out[8] = 0.0
+    }
+}
+
+// Sample position (voxel coordinates) for reference voxel (x, y, z) under
+// params p (mm/rad) with spacing d and centre c (both mm).
+fn mot_map_point(rot: [f64; 9], p: [f64; 6], cx: f64, cy: f64, cz: f64, dx: f64, dy: f64, dz: f64, x: i64, y: i64, z: i64, out: &![f64; 3]) with Mut {
+    let mx = (x as f64) * dx - cx
+    let my = (y as f64) * dy - cy
+    let mz = (z as f64) * dz - cz
+    let wx = rot[0] * mx + rot[1] * my + rot[2] * mz + cx + p[0]
+    let wy = rot[3] * mx + rot[4] * my + rot[5] * mz + cy + p[1]
+    let wz = rot[6] * mx + rot[7] * my + rot[8] * mz + cz + p[2]
+    out[0] = wx / dx
+    out[1] = wy / dy
+    out[2] = wz / dz
+}
+
+// ============================================================================
+// SAMPLING
+// ============================================================================
+
+fn mot_clamp(v: f64, hi: i64) -> f64 {
+    if v < 0.0 { return 0.0 }
+    let h = (hi - 1) as f64
+    if v > h { return h }
+    v
+}
+
+// Trilinear sample of timepoint t at real voxel coordinates, edge hold.
+fn mot_sample(vol: &NiftiVolume, t: i64, x: f64, y: f64, z: f64) -> f64 with Mut, Panic, Div {
+    let cx = mot_clamp(x, vol.nx)
+    let cy = mot_clamp(y, vol.ny)
+    let cz = mot_clamp(z, vol.nz)
+    let x0 = cx as i64
+    let y0 = cy as i64
+    let z0 = cz as i64
+    var x1 = x0 + 1
+    var y1 = y0 + 1
+    var z1 = z0 + 1
+    if x1 > vol.nx - 1 { x1 = vol.nx - 1 }
+    if y1 > vol.ny - 1 { y1 = vol.ny - 1 }
+    if z1 > vol.nz - 1 { z1 = vol.nz - 1 }
+    let fx = cx - (x0 as f64)
+    let fy = cy - (y0 as f64)
+    let fz = cz - (z0 as f64)
+    let base = vol.nx * vol.ny * vol.nz * t
+    let sx = vol.nx
+    let sy = vol.nx * vol.ny
+    let c000 = nifti_volume_at(vol, base + x0 + sx * y0 + sy * z0)
+    let c100 = nifti_volume_at(vol, base + x1 + sx * y0 + sy * z0)
+    let c010 = nifti_volume_at(vol, base + x0 + sx * y1 + sy * z0)
+    let c110 = nifti_volume_at(vol, base + x1 + sx * y1 + sy * z0)
+    let c001 = nifti_volume_at(vol, base + x0 + sx * y0 + sy * z1)
+    let c101 = nifti_volume_at(vol, base + x1 + sx * y0 + sy * z1)
+    let c011 = nifti_volume_at(vol, base + x0 + sx * y1 + sy * z1)
+    let c111 = nifti_volume_at(vol, base + x1 + sx * y1 + sy * z1)
+    let v00 = c000 + (c100 - c000) * fx
+    let v10 = c010 + (c110 - c010) * fx
+    let v01 = c001 + (c101 - c001) * fx
+    let v11 = c011 + (c111 - c011) * fx
+    let v0 = v00 + (v10 - v00) * fy
+    let v1 = v01 + (v11 - v01) * fy
+    v0 + (v1 - v0) * fz
+}
+
+fn mot_inside(vol: &NiftiVolume, x: f64, y: f64, z: f64) -> bool {
+    x >= 0.0 && x <= ((vol.nx - 1) as f64) && y >= 0.0 && y <= ((vol.ny - 1) as f64) && z >= 0.0 && z <= ((vol.nz - 1) as f64)
+}
+
+// Axis-aligned check on the B1 affine: off-diagonals negligible against the
+// diagonal they share a row with.
+fn mot_affine_axis_aligned(vol: &NiftiVolume) -> bool {
+    var r: i64 = 0
+    while r < 3 {
+        let diag = abs(nifti_volume_affine_at(vol, r, r))
+        if !(diag > 0.0) { return false }
+        var c: i64 = 0
+        while c < 3 {
+            if c != r && abs(nifti_volume_affine_at(vol, r, c)) > 0.001 * diag { return false }
+            c = c + 1
+        }
+        r = r + 1
+    }
+    true
+}
+
+// Spacing is the B1 pixdim in mm (vol.dx_mm et al.), not the affine
+// diagonal: a synthetic volume's affine starts as the identity, and for a
+// loaded volume the two agree by construction. Reading the affine here
+// once cost a factor of exactly 2 in every translation (measured
+// 2026-12-29 against the twin).
+fn mot_volume_spacing(vol: &NiftiVolume) -> (f64, f64, f64) {
+    (vol.dx_mm, vol.dy_mm, vol.dz_mm)
+}
+
+fn mot_spacing_ok(vol: &NiftiVolume) -> bool {
+    let (dx, dy, dz) = mot_volume_spacing(vol)
+    is_finite(dx) && is_finite(dy) && is_finite(dz) && dx > 0.0 && dy > 0.0 && dz > 0.0
+}
+
+// ============================================================================
+// GAUSS-NEWTON ESTIMATION
+// ============================================================================
+
+// Solve A x = b for symmetric positive definite 6x6 A (row-major [36]) by
+// Cholesky. Returns false without touching x when a pivot is not positive.
+fn mot_solve6(a: [f64; 36], b: [f64; 6], x: &![f64; 6]) -> bool with Mut, Panic, Div {
+    var l: [f64; 36] = [0.0; 36]
+    var i: i64 = 0
+    while i < 6 {
+        var j: i64 = 0
+        while j <= i {
+            var s = a[(i * 6 + j) as usize]
+            var k: i64 = 0
+            while k < j {
+                s = s - l[(i * 6 + k) as usize] * l[(j * 6 + k) as usize]
+                k = k + 1
+            }
+            if i == j {
+                if !(s > 0.0) || !is_finite(s) { return false }
+                l[(i * 6 + i) as usize] = sqrt(s)
+            } else {
+                l[(i * 6 + j) as usize] = s / l[(j * 6 + j) as usize]
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    var y: [f64; 6] = [0.0; 6]
+    i = 0
+    while i < 6 {
+        var s = b[i as usize]
+        var k: i64 = 0
+        while k < i {
+            s = s - l[(i * 6 + k) as usize] * y[k as usize]
+            k = k + 1
+        }
+        y[i as usize] = s / l[(i * 6 + i) as usize]
+        i = i + 1
+    }
+    i = 5
+    while i >= 0 {
+        var s = y[i as usize]
+        var k: i64 = i + 1
+        while k < 6 {
+            s = s - l[(k * 6 + i) as usize] * x[k as usize]
+            k = k + 1
+        }
+        x[i as usize] = s / l[(i * 6 + i) as usize]
+        i = i - 1
+    }
+    true
+}
+
+// One Gauss-Newton estimation of volume t against reference ref_t, starting
+// from p (updated in place). Returns (status, iterations, cost0, cost1);
+// cost is mean squared residual over in-bounds voxels.
+fn mot_estimate_one(vol: &NiftiVolume, t: i64, ref_t: i64, p: &![f64; 6], max_iter: i64) -> (i64, i64, f64, f64) with Mut, Panic, Div {
+    let (dx, dy, dz) = mot_volume_spacing(vol)
+    let cx = ((vol.nx - 1) as f64) * 0.5 * dx
+    let cy = ((vol.ny - 1) as f64) * 0.5 * dy
+    let cz = ((vol.nz - 1) as f64) * 0.5 * dz
+    var rot: [f64; 9] = [0.0; 9]
+    var cost0 = 0.0
+    var cost = 0.0
+    var iter: i64 = 0
+    var status = MOT_OK
+
+    while iter < max_iter && status == MOT_OK {
+        mot_rot(p[3], p[4], p[5], &!rot)
+        var d0: [f64; 9] = [0.0; 9]
+        var d1: [f64; 9] = [0.0; 9]
+        var d2: [f64; 9] = [0.0; 9]
+        mot_rot_deriv(p[3], p[4], p[5], 3, &!d0)
+        mot_rot_deriv(p[3], p[4], p[5], 4, &!d1)
+        mot_rot_deriv(p[3], p[4], p[5], 5, &!d2)
+        let pc: [f64; 6] = [p[0], p[1], p[2], p[3], p[4], p[5]]
+        var a: [f64; 36] = [0.0; 36]
+        var g: [f64; 6] = [0.0; 6]
+        var ssr = 0.0
+        var used: i64 = 0
+        var z: i64 = 0
+        while z < vol.nz {
+            var y: i64 = 0
+            while y < vol.ny {
+                var x: i64 = 0
+                while x < vol.nx {
+                    var w: [f64; 3] = [0.0; 3]
+                    mot_map_point(rot, pc, cx, cy, cz, dx, dy, dz, x, y, z, &!w)
+                    if mot_inside(vol, w[0], w[1], w[2]) {
+                        let ref_v = nifti_volume_at(vol, x + vol.nx * y + vol.nx * vol.ny * z + vol.nx * vol.ny * vol.nz * ref_t)
+                        let mov_v = mot_sample(vol, t, w[0], w[1], w[2])
+                        let r = mov_v - ref_v
+                        let gx = (mot_sample(vol, t, w[0] + 1.0, w[1], w[2]) - mot_sample(vol, t, w[0] - 1.0, w[1], w[2])) * 0.5
+                        let gy = (mot_sample(vol, t, w[0], w[1] + 1.0, w[2]) - mot_sample(vol, t, w[0], w[1] - 1.0, w[2])) * 0.5
+                        let gz = (mot_sample(vol, t, w[0], w[1], w[2] + 1.0) - mot_sample(vol, t, w[0], w[1], w[2] - 1.0)) * 0.5
+                        let mx = (x as f64) * dx - cx
+                        let my = (y as f64) * dy - cy
+                        let mz = (z as f64) * dz - cz
+                        var jac: [f64; 6] = [0.0; 6]
+                        jac[0] = gx / dx
+                        jac[1] = gy / dy
+                        jac[2] = gz / dz
+                        jac[3] = gx * ((d0[0] * mx + d0[1] * my + d0[2] * mz) / dx) + gy * ((d0[3] * mx + d0[4] * my + d0[5] * mz) / dy) + gz * ((d0[6] * mx + d0[7] * my + d0[8] * mz) / dz)
+                        jac[4] = gx * ((d1[0] * mx + d1[1] * my + d1[2] * mz) / dx) + gy * ((d1[3] * mx + d1[4] * my + d1[5] * mz) / dy) + gz * ((d1[6] * mx + d1[7] * my + d1[8] * mz) / dz)
+                        jac[5] = gx * ((d2[0] * mx + d2[1] * my + d2[2] * mz) / dx) + gy * ((d2[3] * mx + d2[4] * my + d2[5] * mz) / dy) + gz * ((d2[6] * mx + d2[7] * my + d2[8] * mz) / dz)
+                        ssr = ssr + r * r
+                        used = used + 1
+                        var r1: i64 = 0
+                        while r1 < 6 {
+                            g[r1 as usize] = g[r1 as usize] + jac[r1 as usize] * r
+                            var c1: i64 = 0
+                            while c1 < 6 {
+                                a[(r1 * 6 + c1) as usize] = a[(r1 * 6 + c1) as usize] + jac[r1 as usize] * jac[c1 as usize]
+                                c1 = c1 + 1
+                            }
+                            r1 = r1 + 1
+                        }
+                    }
+                    x = x + 1
+                }
+                y = y + 1
+            }
+            z = z + 1
+        }
+        if used == 0 || !is_finite(ssr) {
+            status = MOT_ERR_NUMERIC
+        } else {
+            cost = ssr / (used as f64)
+            if iter == 0 { cost0 = cost }
+            var neg_g: [f64; 6] = [0.0; 6]
+            var gi: i64 = 0
+            while gi < 6 {
+                neg_g[gi as usize] = 0.0 - g[gi as usize]
+                gi = gi + 1
+            }
+            var delta: [f64; 6] = [0.0; 6]
+            var solved = mot_solve6(a, neg_g, &!delta)
+            if !solved {
+                // Levenberg fallback: 1e-3 of the diagonal scale.
+                var di: i64 = 0
+                while di < 6 {
+                    a[(di * 6 + di) as usize] = a[(di * 6 + di) as usize] * 1.001 + 0.000000001
+                    di = di + 1
+                }
+                solved = mot_solve6(a, neg_g, &!delta)
+            }
+            if !solved {
+                status = MOT_ERR_NUMERIC
+            } else {
+                var step_t = 0.0
+                var step_r = 0.0
+                var pi2: i64 = 0
+                while pi2 < 6 {
+                    p[pi2 as usize] = p[pi2 as usize] + delta[pi2 as usize]
+                    let ad = abs(delta[pi2 as usize])
+                    if pi2 < 3 && ad > step_t { step_t = ad }
+                    if pi2 >= 3 && ad > step_r { step_r = ad }
+                    pi2 = pi2 + 1
+                }
+                iter = iter + 1
+                if step_t < 0.0001 && step_r < 0.00001 {
+                    iter = max_iter
+                }
+            }
+        }
+    }
+    (status, iter, cost0, cost)
+}
+
+// Estimate 6-DOF parameters for every volume against ref_t (identity there,
+// exactly). params_out is resized to 6*nt. Each volume starts from the
+// previous volume's estimate.
+pub fn motion_estimate(vol: &NiftiVolume, ref_t: i64, params_out: &!NumericBuffer, max_iter: i64) -> MotionEstimateInfo with Alloc, Mut, Panic, Div {
+    let bad_shape = MotionEstimateInfo { status: MOT_ERR_SHAPE, iterations: 0, cost_initial: 0.0, cost_final: 0.0 }
+    if nifti_volume_status(vol) != 0 || vol.nt <= 0 || ref_t < 0 || ref_t >= vol.nt { return bad_shape }
+    if !mot_spacing_ok(vol) { return bad_shape }
+    if !mot_affine_axis_aligned(vol) {
+        return MotionEstimateInfo { status: MOT_ERR_AFFINE, iterations: 0, cost_initial: 0.0, cost_final: 0.0 }
+    }
+    if numeric_buffer_resize(params_out, 6 * vol.nt) != 0 {
+        return MotionEstimateInfo { status: MOT_ERR_BUFFER, iterations: 0, cost_initial: 0.0, cost_final: 0.0 }
+    }
+    let iters = if max_iter > 0 { max_iter } else { 24 }
+    var p: [f64; 6] = [0.0; 6]
+    var total_iter: i64 = 0
+    var sum0 = 0.0
+    var sum1 = 0.0
+    var counted: i64 = 0
+    var status = MOT_OK
+    var t: i64 = 0
+    while t < vol.nt && status == MOT_OK {
+        if t == ref_t {
+            p = [0.0; 6]
+        } else {
+            let (st, it, c0, c1) = mot_estimate_one(vol, t, ref_t, &!p, iters)
+            status = st
+            total_iter = total_iter + it
+            sum0 = sum0 + c0
+            sum1 = sum1 + c1
+            counted = counted + 1
+        }
+        var j: i64 = 0
+        while j < 6 && status == MOT_OK {
+            if numeric_buffer_set(params_out, t * 6 + j, p[j as usize]) != 0 { status = MOT_ERR_BUFFER }
+            if !is_finite(p[j as usize]) { status = MOT_ERR_NUMERIC }
+            j = j + 1
+        }
+        t = t + 1
+    }
+    let denom = if counted > 0 { counted as f64 } else { 1.0 }
+    MotionEstimateInfo { status: status, iterations: total_iter, cost_initial: sum0 / denom, cost_final: sum1 / denom }
+}
+
+// ============================================================================
+// RESAMPLING AND QC SERIES
+// ============================================================================
+
+// Trilinear sample of a flat single-volume buffer (edge hold).
+fn mot_sample_flat(src: &NumericBuffer, nx: i64, ny: i64, nz: i64, x: f64, y: f64, z: f64) -> f64 with Mut, Panic, Div {
+    let cx = mot_clamp(x, nx)
+    let cy = mot_clamp(y, ny)
+    let cz = mot_clamp(z, nz)
+    let x0 = cx as i64
+    let y0 = cy as i64
+    let z0 = cz as i64
+    var x1 = x0 + 1
+    var y1 = y0 + 1
+    var z1 = z0 + 1
+    if x1 > nx - 1 { x1 = nx - 1 }
+    if y1 > ny - 1 { y1 = ny - 1 }
+    if z1 > nz - 1 { z1 = nz - 1 }
+    let fx = cx - (x0 as f64)
+    let fy = cy - (y0 as f64)
+    let fz = cz - (z0 as f64)
+    let sy = nx * ny
+    let c000 = numeric_buffer_at(src, x0 + nx * y0 + sy * z0)
+    let c100 = numeric_buffer_at(src, x1 + nx * y0 + sy * z0)
+    let c010 = numeric_buffer_at(src, x0 + nx * y1 + sy * z0)
+    let c110 = numeric_buffer_at(src, x1 + nx * y1 + sy * z0)
+    let c001 = numeric_buffer_at(src, x0 + nx * y0 + sy * z1)
+    let c101 = numeric_buffer_at(src, x1 + nx * y0 + sy * z1)
+    let c011 = numeric_buffer_at(src, x0 + nx * y1 + sy * z1)
+    let c111 = numeric_buffer_at(src, x1 + nx * y1 + sy * z1)
+    let v00 = c000 + (c100 - c000) * fx
+    let v10 = c010 + (c110 - c010) * fx
+    let v01 = c001 + (c101 - c001) * fx
+    let v11 = c011 + (c111 - c011) * fx
+    let v0 = v00 + (v10 - v00) * fy
+    let v1 = v01 + (v11 - v01) * fy
+    v0 + (v1 - v0) * fz
+}
+
+// Resample every volume into reference space with the given parameters
+// (6*nt, MotionParams6PR order), in place, one trilinear pass.
+pub fn motion_apply(vol: &!NiftiVolume, params: &NumericBuffer, max_bytes: i64) -> i64 with Alloc, Mut, Panic, Div {
+    if nifti_volume_status(vol) != 0 { return MOT_ERR_SHAPE }
+    if numeric_buffer_len(params) != 6 * vol.nt { return MOT_ERR_SHAPE }
+    if !mot_spacing_ok(vol) { return MOT_ERR_SHAPE }
+    if !mot_affine_axis_aligned(vol) { return MOT_ERR_AFFINE }
+    let (dx, dy, dz) = mot_volume_spacing(vol)
+    let cx = ((vol.nx - 1) as f64) * 0.5 * dx
+    let cy = ((vol.ny - 1) as f64) * 0.5 * dy
+    let cz = ((vol.nz - 1) as f64) * 0.5 * dz
+    let vol_vox = vol.nx * vol.ny * vol.nz
+    var src = numeric_buffer_new(vol_vox, max_bytes)
+    var failed = numeric_buffer_status(&src) != 0
+    var code = if failed { MOT_ERR_BUFFER } else { MOT_OK }
+    var t: i64 = 0
+    while t < vol.nt && !failed {
+        var p: [f64; 6] = [0.0; 6]
+        var j: i64 = 0
+        while j < 6 {
+            p[j as usize] = numeric_buffer_at(params, t * 6 + j)
+            j = j + 1
+        }
+        let identity = p[0] == 0.0 && p[1] == 0.0 && p[2] == 0.0 && p[3] == 0.0 && p[4] == 0.0 && p[5] == 0.0
+        if !identity {
+            var i: i64 = 0
+            while i < vol_vox {
+                if numeric_buffer_set(&!src, i, nifti_volume_at(vol, vol_vox * t + i)) != 0 { failed = true }
+                i = i + 1
+            }
+            var rot: [f64; 9] = [0.0; 9]
+            mot_rot(p[3], p[4], p[5], &!rot)
+            var z: i64 = 0
+            while z < vol.nz && !failed {
+                var y: i64 = 0
+                while y < vol.ny && !failed {
+                    var x: i64 = 0
+                    while x < vol.nx && !failed {
+                        var w: [f64; 3] = [0.0; 3]
+                        mot_map_point(rot, p, cx, cy, cz, dx, dy, dz, x, y, z, &!w)
+                        let v = mot_sample_flat(&src, vol.nx, vol.ny, vol.nz, w[0], w[1], w[2])
+                        if nifti_volume_set(vol, vol_vox * t + x + vol.nx * y + vol.nx * vol.ny * z, v) != 0 {
+                            failed = true
+                            code = MOT_ERR_BUFFER
+                        }
+                        x = x + 1
+                    }
+                    y = y + 1
+                }
+                z = z + 1
+            }
+        }
+        t = t + 1
+    }
+    numeric_buffer_close(src)
+    code
+}
+
+fn mot_params_at(params: &NumericBuffer, t: i64) -> MotionParams6PR with Panic {
+    var m = motion_params6_new_pr()
+    m.tx = numeric_buffer_at(params, t * 6 + 0)
+    m.ty = numeric_buffer_at(params, t * 6 + 1)
+    m.tz = numeric_buffer_at(params, t * 6 + 2)
+    m.rx = numeric_buffer_at(params, t * 6 + 3)
+    m.ry = numeric_buffer_at(params, t * 6 + 4)
+    m.rz = numeric_buffer_at(params, t * 6 + 5)
+    m
+}
+
+// Framewise displacement (Power et al.) per volume; fd[0] = 0. Reuses the
+// pipeline_real definition so the number cannot drift between stations.
+pub fn motion_fd_series(params: &NumericBuffer, nt: i64, head_radius_mm: f64, fd_out: &!NumericBuffer) -> i64 with Alloc, Mut, Panic, Div {
+    if nt <= 0 || numeric_buffer_len(params) != 6 * nt { return MOT_ERR_SHAPE }
+    if numeric_buffer_resize(fd_out, nt) != 0 { return MOT_ERR_BUFFER }
+    if numeric_buffer_set(fd_out, 0, 0.0) != 0 { return MOT_ERR_BUFFER }
+    var t: i64 = 1
+    while t < nt {
+        let prev = mot_params_at(params, t - 1)
+        let curr = mot_params_at(params, t)
+        if numeric_buffer_set(fd_out, t, framewise_displacement(prev, curr, head_radius_mm)) != 0 {
+            return MOT_ERR_BUFFER
+        }
+        t = t + 1
+    }
+    MOT_OK
+}
+
+// DVARS per volume: RMS over voxels of the temporal difference;
+// dvars[0] = 0. Unscaled (not the mean-intensity-normalized variant).
+pub fn motion_dvars_series(vol: &NiftiVolume, dvars_out: &!NumericBuffer) -> i64 with Alloc, Mut, Panic, Div {
+    if nifti_volume_status(vol) != 0 || vol.nt <= 0 { return MOT_ERR_SHAPE }
+    if numeric_buffer_resize(dvars_out, vol.nt) != 0 { return MOT_ERR_BUFFER }
+    if numeric_buffer_set(dvars_out, 0, 0.0) != 0 { return MOT_ERR_BUFFER }
+    let vol_vox = vol.nx * vol.ny * vol.nz
+    var t: i64 = 1
+    while t < vol.nt {
+        var ss = 0.0
+        var i: i64 = 0
+        while i < vol_vox {
+            let d = nifti_volume_at(vol, vol_vox * t + i) - nifti_volume_at(vol, vol_vox * (t - 1) + i)
+            ss = ss + d * d
+            i = i + 1
+        }
+        if numeric_buffer_set(dvars_out, t, sqrt(ss / (vol_vox as f64))) != 0 { return MOT_ERR_BUFFER }
+        t = t + 1
+    }
+    MOT_OK
+}

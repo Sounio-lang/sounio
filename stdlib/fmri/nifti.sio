@@ -1,17 +1,66 @@
-// fmri::nifti — Native NIfTI parsing for tiny real-pipeline fixtures.
+// fmri::nifti — Native NIfTI-1/2 reader and writer (line 11, station B1).
 //
-// This implementation is intentionally strict and small-scope for reliability gates:
-// - NIfTI-1 (.nii) and NIfTI-2 (.nii)
-// - uint8 voxel payload only (datatype=2, bitpix=8)
-// - bounded image sizes for deterministic CI/runtime behavior
+// Two layers live in this module:
+//
+// 1. The bounded fixture layer (`NiftiImage`, `[f64; 4096]`, 64 KiB file cap,
+//    uint8 payload only) that the ADR-036 S0 reliability gates were built on.
+//    Its public signatures are unchanged.
+//
+// 2. The B1 volume layer (`NiftiVolume`): header fields in full — pixdim,
+//    scl_slope/scl_inter, qform quaternion, sform rows — with header units
+//    typed and converted: voxel sizes are reported in mm and the repetition
+//    time in s, whatever `xyzt_units` the file declares. Voxel payloads are
+//    decoded to f64 (datatype 2, 4, 8, 16, 64, 256, 512, 768, 1024, 1280)
+//    with integer scaling applied per the NIfTI rule (slope 0 or NaN means
+//    slope 1, inter 0). The writer emits little-endian NIfTI-1 or NIfTI-2,
+//    normalizes header units to mm/s, and stores the volume affine as the
+//    sform (plus the qform when the affine is a positive diagonal).
+//
+// Reader scope: single-file `.nii` (magic `n+1` / `n+2`); header/image pairs
+// (`ni1`) are refused by the volume loader. Writer scope: datatype 2, 4, 16
+// or 64 and a bounded output buffer (NIFTI_WRITE_CAP); larger volumes return
+// UnsupportedFeature rather than truncating.
+
+use math::pure::{sqrt, abs}
+use tensor2::convert::{f64_to_f32_bits, f32_bits_to_f64}
+use collections::numeric_buffer::{
+    NumericBuffer, numeric_buffer_new, numeric_buffer_len, numeric_buffer_status,
+    numeric_buffer_at, numeric_buffer_set, numeric_buffer_close
+}
+
+unit mm
+unit s
 
 // ============================================================================
 // NIFTI PARSE TYPES
 // ============================================================================
 
-enum NiftiVersion {
+pub enum NiftiVersion {
     Nifti1,
     Nifti2,
+}
+
+// Spatial part of `xyzt_units` (bits 0-2). 0 = unknown: the raw pixdim is
+// kept verbatim and the unit stays visible in the type instead of being
+// silently assumed to be mm.
+pub enum NiftiSpaceUnit {
+    SpaceUnknown,
+    Meter,
+    Mm,
+    Micron,
+}
+
+// Temporal part of `xyzt_units` (bits 3-5). Hz counts as a duration through
+// its reciprocal; Ppm and Rads are not durations, so a volume carrying them
+// reports a NaN repetition time in seconds rather than a fabricated value.
+pub enum NiftiTimeUnit {
+    TimeUnknown,
+    Sec,
+    Msec,
+    Microsec,
+    Hz,
+    Ppm,
+    Rads,
 }
 
 enum NiftiEndian {
@@ -49,6 +98,7 @@ struct NiftiHeader {
     sizeof_hdr: i64,
     datatype: i64,
     bitpix: i64,
+    ndim: i64,
     nx: i64,
     ny: i64,
     nz: i64,
@@ -56,6 +106,21 @@ struct NiftiHeader {
     vox_offset: i64,
     qform_code: i64,
     sform_code: i64,
+    // Raw header spacing in the units declared by xyzt_units; pixdim[0] is
+    // the qfac sign carrier and pixdim[4] is the repetition time.
+    pixdim: [f64; 8],
+    scl_slope: f64,
+    scl_inter: f64,
+    xyzt_units: i64,
+    quatern_b: f64,
+    quatern_c: f64,
+    quatern_d: f64,
+    qoffset_x: f64,
+    qoffset_y: f64,
+    qoffset_z: f64,
+    srow_x: [f64; 4],
+    srow_y: [f64; 4],
+    srow_z: [f64; 4],
 }
 
 pub fn nifti_header_new() -> NiftiHeader {
@@ -65,6 +130,7 @@ pub fn nifti_header_new() -> NiftiHeader {
         sizeof_hdr: 0,
         datatype: 0,
         bitpix: 0,
+        ndim: 0,
         nx: 0,
         ny: 0,
         nz: 0,
@@ -72,6 +138,19 @@ pub fn nifti_header_new() -> NiftiHeader {
         vox_offset: 0,
         qform_code: 0,
         sform_code: 0,
+        pixdim: [0.0; 8],
+        scl_slope: 0.0,
+        scl_inter: 0.0,
+        xyzt_units: 0,
+        quatern_b: 0.0,
+        quatern_c: 0.0,
+        quatern_d: 0.0,
+        qoffset_x: 0.0,
+        qoffset_y: 0.0,
+        qoffset_z: 0.0,
+        srow_x: [0.0; 4],
+        srow_y: [0.0; 4],
+        srow_z: [0.0; 4],
     }
 }
 
@@ -140,8 +219,12 @@ pub fn nifti_file_buffer_new() -> NiftiFileBuffer {
     }
 }
 
+// Byte at idx of a read_file payload. Deliberately NOT bounded by str_len:
+// str_len is NUL-terminated (it returns 2 for a NIfTI-1 header, whose third
+// byte is 0), while string indexing reaches every file byte. Callers bound
+// idx by file_size instead.
 fn nifti_str_byte_u8(src: string, idx: i64) -> i64 {
-    if idx < 0 || idx >= str_len(src) {
+    if idx < 0 {
         return 0
     }
     let raw = src[idx as usize] as i64
@@ -158,10 +241,6 @@ fn nifti_read_file_buffer_into(path: string, out: &!NiftiFileBuffer) -> i64 with
     }
 
     let raw = read_file(path)
-    let raw_len = str_len(raw)
-    if raw_len < size {
-        return nifti_error_code(NiftiError::TruncatedFile)
-    }
 
     out.len = size
     var i: i64 = 0
@@ -367,75 +446,61 @@ fn has_nifti2_magic_file(buf: &NiftiFileBuffer) -> bool {
     file_byte_u8(buf, 7) == 0
 }
 
+fn read_f32_file(buf: &NiftiFileBuffer, off: i64, endian: NiftiEndian) -> f64 with Mut {
+    let bits = if endian == NiftiEndian::Little {
+        read_u32_le_file(buf, off)
+    } else {
+        read_u32_be_file(buf, off)
+    }
+    f32_bits_to_f64(bits)
+}
+
+fn read_f64_file(buf: &NiftiFileBuffer, off: i64, endian: NiftiEndian) -> f64 {
+    bits_to_f64(read_i64_file(buf, off, endian))
+}
+
+// Datatypes the volume layer decodes, with the bitpix each one requires:
+// 2 uint8, 4 int16, 8 int32, 16 float32, 64 float64, 256 int8,
+// 512 uint16, 768 uint32, 1024 int64, 1280 uint64.
+fn nifti_datatype_bitpix(datatype: i64) -> i64 {
+    if datatype == 2 || datatype == 256 { return 8 }
+    if datatype == 4 || datatype == 512 { return 16 }
+    if datatype == 8 || datatype == 16 || datatype == 768 { return 32 }
+    if datatype == 64 || datatype == 1024 || datatype == 1280 { return 64 }
+    0
+}
+
+fn nifti_datatype_supported(datatype: i64, bitpix: i64) -> bool {
+    let want = nifti_datatype_bitpix(datatype)
+    want > 0 && want == bitpix
+}
+
+fn nifti_datatype_is_integer(datatype: i64) -> bool {
+    datatype == 2 || datatype == 4 || datatype == 8 || datatype == 256 ||
+    datatype == 512 || datatype == 768 || datatype == 1024 || datatype == 1280
+}
+
+// Effective scaling per the NIfTI rule: slope 0 or NaN means no scaling at
+// all (slope 1, inter 0); scaling never applies to floating point payloads.
+fn nifti_effective_slope(header: &NiftiHeader) -> f64 {
+    if !nifti_datatype_is_integer(header.datatype) { return 1.0 }
+    if header.scl_slope == 0.0 || header.scl_slope != header.scl_slope { return 1.0 }
+    header.scl_slope
+}
+
+fn nifti_effective_inter(header: &NiftiHeader) -> f64 {
+    if !nifti_datatype_is_integer(header.datatype) { return 0.0 }
+    if header.scl_slope == 0.0 || header.scl_slope != header.scl_slope { return 0.0 }
+    header.scl_inter
+}
+
 // ============================================================================
 // HEADER PARSE
 // ============================================================================
 
-fn nifti_parse_header(bytes: &[u8]) -> Result<NiftiHeader, NiftiError> {
-    if bytes.len() < 352 {
-        return Err(NiftiError::TruncatedFile)
-    }
-
-    // Detect header size and endianness.
-    let sz_le = read_i32(bytes, 0, NiftiEndian::Little)
-    let sz_be = read_i32(bytes, 0, NiftiEndian::Big)
-
-    var header = nifti_header_new()
-    if sz_le == 348 || sz_le == 540 {
-        header.endian = NiftiEndian::Little
-        header.sizeof_hdr = sz_le
-    } else if sz_be == 348 || sz_be == 540 {
-        header.endian = NiftiEndian::Big
-        header.sizeof_hdr = sz_be
-    } else {
-        return Err(NiftiError::BadMagic)
-    }
-
-    if header.sizeof_hdr == 348 {
-        if !has_nifti1_magic(bytes) {
-            return Err(NiftiError::BadMagic)
-        }
-        header.version = NiftiVersion::Nifti1
-        header.datatype = read_i16(bytes, 70, header.endian)
-        header.bitpix = read_i16(bytes, 72, header.endian)
-        header.nx = read_i16(bytes, 42, header.endian)
-        header.ny = read_i16(bytes, 44, header.endian)
-        header.nz = read_i16(bytes, 46, header.endian)
-        header.nt = read_i16(bytes, 48, header.endian)
-        header.vox_offset = 352
-        header.qform_code = read_i16(bytes, 252, header.endian)
-        header.sform_code = read_i16(bytes, 254, header.endian)
-    } else {
-        if !has_nifti2_magic(bytes) {
-            return Err(NiftiError::BadMagic)
-        }
-        header.version = NiftiVersion::Nifti2
-        header.datatype = read_i16(bytes, 12, header.endian)
-        header.bitpix = read_i16(bytes, 14, header.endian)
-        header.nx = read_i64(bytes, 24, header.endian)
-        header.ny = read_i64(bytes, 32, header.endian)
-        header.nz = read_i64(bytes, 40, header.endian)
-        header.nt = read_i64(bytes, 48, header.endian)
-        header.vox_offset = read_i64(bytes, 168, header.endian)
-        header.qform_code = read_i32(bytes, 344, header.endian)
-        header.sform_code = read_i32(bytes, 348, header.endian)
-    }
-
-    if header.nx <= 0 || header.ny <= 0 || header.nz <= 0 {
-        return Err(NiftiError::InvalidDims)
-    }
-    if header.nt <= 0 {
-        header.nt = 1
-    }
-    if header.vox_offset <= 0 {
-        return Err(NiftiError::UnsupportedFeature)
-    }
-    if header.datatype != 2 || header.bitpix != 8 {
-        return Err(NiftiError::UnsupportedDatatype)
-    }
-
-    Ok(header)
-}
+// The slice entry point (below the buffer parser) delegates to
+// nifti_parse_header_buffer over a copy of the header region, so both paths
+// share one field-by-field implementation.
 
 pub fn nifti_parse_header_buffer_into(buf: &NiftiFileBuffer, out: &!NiftiHeader) -> i64 with Mut {
     if buf.len < 352 {
@@ -463,13 +528,39 @@ pub fn nifti_parse_header_buffer_into(buf: &NiftiFileBuffer, out: &!NiftiHeader)
         header.version = NiftiVersion::Nifti1
         header.datatype = read_i16_file(buf, 70, header.endian)
         header.bitpix = read_i16_file(buf, 72, header.endian)
+        header.ndim = read_i16_file(buf, 40, header.endian)
         header.nx = read_i16_file(buf, 42, header.endian)
         header.ny = read_i16_file(buf, 44, header.endian)
         header.nz = read_i16_file(buf, 46, header.endian)
         header.nt = read_i16_file(buf, 48, header.endian)
-        header.vox_offset = 352
+        var pd: i64 = 0
+        while pd < 8 {
+            header.pixdim[pd as usize] = read_f32_file(buf, 76 + pd * 4, header.endian)
+            pd = pd + 1
+        }
+        let vox_off_f = read_f32_file(buf, 108, header.endian)
+        header.vox_offset = vox_off_f as i64
+        if header.vox_offset < 352 {
+            header.vox_offset = 352
+        }
+        header.scl_slope = read_f32_file(buf, 112, header.endian)
+        header.scl_inter = read_f32_file(buf, 116, header.endian)
+        header.xyzt_units = file_byte_u8(buf, 123)
         header.qform_code = read_i16_file(buf, 252, header.endian)
         header.sform_code = read_i16_file(buf, 254, header.endian)
+        header.quatern_b = read_f32_file(buf, 256, header.endian)
+        header.quatern_c = read_f32_file(buf, 260, header.endian)
+        header.quatern_d = read_f32_file(buf, 264, header.endian)
+        header.qoffset_x = read_f32_file(buf, 268, header.endian)
+        header.qoffset_y = read_f32_file(buf, 272, header.endian)
+        header.qoffset_z = read_f32_file(buf, 276, header.endian)
+        var sc: i64 = 0
+        while sc < 4 {
+            header.srow_x[sc as usize] = read_f32_file(buf, 280 + sc * 4, header.endian)
+            header.srow_y[sc as usize] = read_f32_file(buf, 296 + sc * 4, header.endian)
+            header.srow_z[sc as usize] = read_f32_file(buf, 312 + sc * 4, header.endian)
+            sc = sc + 1
+        }
     } else {
         if buf.len < 540 {
             return nifti_error_code(NiftiError::TruncatedFile)
@@ -480,17 +571,42 @@ pub fn nifti_parse_header_buffer_into(buf: &NiftiFileBuffer, out: &!NiftiHeader)
         header.version = NiftiVersion::Nifti2
         header.datatype = read_i16_file(buf, 12, header.endian)
         header.bitpix = read_i16_file(buf, 14, header.endian)
+        header.ndim = read_i64_file(buf, 16, header.endian)
         header.nx = read_i64_file(buf, 24, header.endian)
         header.ny = read_i64_file(buf, 32, header.endian)
         header.nz = read_i64_file(buf, 40, header.endian)
         header.nt = read_i64_file(buf, 48, header.endian)
+        var pd2: i64 = 0
+        while pd2 < 8 {
+            header.pixdim[pd2 as usize] = read_f64_file(buf, 104 + pd2 * 8, header.endian)
+            pd2 = pd2 + 1
+        }
         header.vox_offset = read_i64_file(buf, 168, header.endian)
+        header.scl_slope = read_f64_file(buf, 176, header.endian)
+        header.scl_inter = read_f64_file(buf, 184, header.endian)
         header.qform_code = read_i32_file(buf, 344, header.endian)
         header.sform_code = read_i32_file(buf, 348, header.endian)
+        header.quatern_b = read_f64_file(buf, 352, header.endian)
+        header.quatern_c = read_f64_file(buf, 360, header.endian)
+        header.quatern_d = read_f64_file(buf, 368, header.endian)
+        header.qoffset_x = read_f64_file(buf, 376, header.endian)
+        header.qoffset_y = read_f64_file(buf, 384, header.endian)
+        header.qoffset_z = read_f64_file(buf, 392, header.endian)
+        var sc2: i64 = 0
+        while sc2 < 4 {
+            header.srow_x[sc2 as usize] = read_f64_file(buf, 400 + sc2 * 8, header.endian)
+            header.srow_y[sc2 as usize] = read_f64_file(buf, 432 + sc2 * 8, header.endian)
+            header.srow_z[sc2 as usize] = read_f64_file(buf, 464 + sc2 * 8, header.endian)
+            sc2 = sc2 + 1
+        }
+        header.xyzt_units = read_i32_file(buf, 500, header.endian)
     }
 
     if header.nx <= 0 || header.ny <= 0 || header.nz <= 0 {
         return nifti_error_code(NiftiError::InvalidDims)
+    }
+    if header.ndim < 4 {
+        header.nt = 1
     }
     if header.nt <= 0 {
         header.nt = 1
@@ -498,7 +614,7 @@ pub fn nifti_parse_header_buffer_into(buf: &NiftiFileBuffer, out: &!NiftiHeader)
     if header.vox_offset <= 0 {
         return nifti_error_code(NiftiError::UnsupportedFeature)
     }
-    if header.datatype != 2 || header.bitpix != 8 {
+    if !nifti_datatype_supported(header.datatype, header.bitpix) {
         return nifti_error_code(NiftiError::UnsupportedDatatype)
     }
 
@@ -507,6 +623,7 @@ pub fn nifti_parse_header_buffer_into(buf: &NiftiFileBuffer, out: &!NiftiHeader)
     out.sizeof_hdr = header.sizeof_hdr
     out.datatype = header.datatype
     out.bitpix = header.bitpix
+    out.ndim = header.ndim
     out.nx = header.nx
     out.ny = header.ny
     out.nz = header.nz
@@ -514,6 +631,19 @@ pub fn nifti_parse_header_buffer_into(buf: &NiftiFileBuffer, out: &!NiftiHeader)
     out.vox_offset = header.vox_offset
     out.qform_code = header.qform_code
     out.sform_code = header.sform_code
+    out.pixdim = header.pixdim
+    out.scl_slope = header.scl_slope
+    out.scl_inter = header.scl_inter
+    out.xyzt_units = header.xyzt_units
+    out.quatern_b = header.quatern_b
+    out.quatern_c = header.quatern_c
+    out.quatern_d = header.quatern_d
+    out.qoffset_x = header.qoffset_x
+    out.qoffset_y = header.qoffset_y
+    out.qoffset_z = header.qoffset_z
+    out.srow_x = header.srow_x
+    out.srow_y = header.srow_y
+    out.srow_z = header.srow_z
     0
 }
 
@@ -525,6 +655,164 @@ fn nifti_parse_header_buffer(buf: &NiftiFileBuffer) -> Result<NiftiHeader, Nifti
     } else {
         Err(nifti_error_from_code(code))
     }
+}
+
+fn nifti_parse_header(bytes: &[u8]) -> Result<NiftiHeader, NiftiError> with Mut {
+    var buf = nifti_file_buffer_new()
+    let want = if bytes.len() as i64 > 540 { 540 } else { bytes.len() as i64 }
+    var i: i64 = 0
+    while i < want {
+        buf.data[i as usize] = byte_u8(bytes, i) as u8
+        i = i + 1
+    }
+    buf.len = want
+    nifti_parse_header_buffer(&buf)
+}
+
+// ============================================================================
+// TYPED UNITS AND AFFINES
+// ============================================================================
+
+pub fn nifti_space_unit(header: &NiftiHeader) -> NiftiSpaceUnit {
+    let code = header.xyzt_units & 7
+    if code == 1 { return NiftiSpaceUnit::Meter }
+    if code == 2 { return NiftiSpaceUnit::Mm }
+    if code == 3 { return NiftiSpaceUnit::Micron }
+    NiftiSpaceUnit::SpaceUnknown
+}
+
+pub fn nifti_time_unit(header: &NiftiHeader) -> NiftiTimeUnit {
+    let code = header.xyzt_units & 56
+    if code == 8 { return NiftiTimeUnit::Sec }
+    if code == 16 { return NiftiTimeUnit::Msec }
+    if code == 24 { return NiftiTimeUnit::Microsec }
+    if code == 32 { return NiftiTimeUnit::Hz }
+    if code == 40 { return NiftiTimeUnit::Ppm }
+    if code == 48 { return NiftiTimeUnit::Rads }
+    NiftiTimeUnit::TimeUnknown
+}
+
+fn nifti_space_to_mm_factor(unit: NiftiSpaceUnit) -> f64 {
+    if unit == NiftiSpaceUnit::Meter { return 1000.0 }
+    if unit == NiftiSpaceUnit::Micron { return 0.001 }
+    1.0
+}
+
+// Voxel size along axis 1..3 (x, y, z), converted to mm. The stored value is
+// reported as-is apart from the factor, including a stored 0.
+pub fn nifti_pixdim_mm(header: &NiftiHeader, axis: i64) -> f64 {
+    if axis < 1 || axis > 3 { return 0.0 }
+    header.pixdim[axis as usize] * nifti_space_to_mm_factor(nifti_space_unit(header))
+}
+
+fn nifti_nan() -> f64 {
+    bits_to_f64(9221120237041090560)
+}
+
+// Repetition time in seconds: pixdim[4] read through the declared time unit.
+// NaN when the declared unit is not a duration (ppm, rad/s) or a Hz value is
+// not positive. An unknown unit reports the stored value, assumed seconds.
+pub fn nifti_tr_seconds_raw(header: &NiftiHeader) -> f64 with Div {
+    let p4 = header.pixdim[4]
+    let unit = nifti_time_unit(header)
+    if unit == NiftiTimeUnit::Msec { return p4 * 0.001 }
+    if unit == NiftiTimeUnit::Microsec { return p4 * 0.000001 }
+    if unit == NiftiTimeUnit::Hz {
+        if p4 > 0.0 { return 1.0 / p4 }
+        return nifti_nan()
+    }
+    if unit == NiftiTimeUnit::Ppm || unit == NiftiTimeUnit::Rads { return nifti_nan() }
+    p4
+}
+
+// Affine from the qform: quaternion rotation (nifti1.h method), columns
+// scaled by pixdim in mm, third column flipped by the qfac sign of pixdim[0],
+// translation from qoffset in mm.
+pub fn nifti_qform_affine(header: &NiftiHeader) -> [[f64; 4]; 4] with Mut, Div, Panic {
+    var b = header.quatern_b
+    var c = header.quatern_c
+    var d = header.quatern_d
+    var a = 1.0 - (b * b + c * c + d * d)
+    if a > 0.0000001 {
+        a = sqrt(a)
+    } else {
+        let s = sqrt(b * b + c * c + d * d)
+        if s > 0.0 {
+            b = b / s
+            c = c / s
+            d = d / s
+        }
+        a = 0.0
+    }
+    let factor = nifti_space_to_mm_factor(nifti_space_unit(header))
+    let dx = header.pixdim[1] * factor
+    let dy = header.pixdim[2] * factor
+    var dz = header.pixdim[3] * factor
+    if header.pixdim[0] < 0.0 {
+        dz = 0.0 - dz
+    }
+    var m: [[f64; 4]; 4] = [[0.0; 4]; 4]
+    m[0][0] = (a * a + b * b - c * c - d * d) * dx
+    m[0][1] = (2.0 * b * c - 2.0 * a * d) * dy
+    m[0][2] = (2.0 * b * d + 2.0 * a * c) * dz
+    m[0][3] = header.qoffset_x * factor
+    m[1][0] = (2.0 * b * c + 2.0 * a * d) * dx
+    m[1][1] = (a * a + c * c - b * b - d * d) * dy
+    m[1][2] = (2.0 * c * d - 2.0 * a * b) * dz
+    m[1][3] = header.qoffset_y * factor
+    m[2][0] = (2.0 * b * d - 2.0 * a * c) * dx
+    m[2][1] = (2.0 * c * d + 2.0 * a * b) * dy
+    m[2][2] = (a * a + d * d - b * b - c * c) * dz
+    m[2][3] = header.qoffset_z * factor
+    m[3][3] = 1.0
+    m
+}
+
+pub fn nifti_sform_affine(header: &NiftiHeader) -> [[f64; 4]; 4] with Mut {
+    let factor = nifti_space_to_mm_factor(nifti_space_unit(header))
+    var m: [[f64; 4]; 4] = [[0.0; 4]; 4]
+    var j: i64 = 0
+    while j < 4 {
+        m[0][j as usize] = header.srow_x[j as usize] * factor
+        m[1][j as usize] = header.srow_y[j as usize] * factor
+        m[2][j as usize] = header.srow_z[j as usize] * factor
+        j = j + 1
+    }
+    m[3][3] = 1.0
+    m
+}
+
+fn nifti_sform_is_zero(header: &NiftiHeader) -> bool {
+    var j: i64 = 0
+    while j < 4 {
+        if header.srow_x[j as usize] != 0.0 { return false }
+        if header.srow_y[j as usize] != 0.0 { return false }
+        if header.srow_z[j as usize] != 0.0 { return false }
+        j = j + 1
+    }
+    true
+}
+
+// Precedence per the format: sform, then qform, then a pixdim-scaled
+// identity (stored 0 spacing falls back to 1 mm so the map stays usable).
+// An sform coded as present but carrying all-zero rows counts as unset —
+// real files in the wild (and this repo's tiny fixtures) do this.
+pub fn nifti_best_affine(header: &NiftiHeader) -> [[f64; 4]; 4] with Mut, Div, Panic {
+    if header.sform_code > 0 && !nifti_sform_is_zero(header) {
+        return nifti_sform_affine(header)
+    }
+    if header.qform_code > 0 {
+        return nifti_qform_affine(header)
+    }
+    var m: [[f64; 4]; 4] = [[0.0; 4]; 4]
+    let dx = nifti_pixdim_mm(header, 1)
+    let dy = nifti_pixdim_mm(header, 2)
+    let dz = nifti_pixdim_mm(header, 3)
+    m[0][0] = if dx != 0.0 { dx } else { 1.0 }
+    m[1][1] = if dy != 0.0 { dy } else { 1.0 }
+    m[2][2] = if dz != 0.0 { dz } else { 1.0 }
+    m[3][3] = 1.0
+    m
 }
 
 fn nifti_load_file_into(path: string, out_img: &!NiftiImage, out_header: &!NiftiHeader) -> i64 with Div, Mut, Div, Panic, IO {
@@ -543,6 +831,11 @@ fn nifti_load_file_into(path: string, out_img: &!NiftiImage, out_header: &!Nifti
     let parse_code = nifti_parse_header_buffer_into(&buf, &!header)
     if parse_code != 0 {
         return parse_code
+    }
+    // The bounded fixture layer copies raw bytes; other datatypes go through
+    // the volume layer below.
+    if header.datatype != 2 {
+        return nifti_error_code(NiftiError::UnsupportedDatatype)
     }
 
     let nvox_3d = header.nx * header.ny * header.nz
@@ -568,14 +861,11 @@ fn nifti_load_file_into(path: string, out_img: &!NiftiImage, out_header: &!Nifti
     img.nt = header.nt
     img.nvox_3d = nvox_3d
     img.nvox_total = nvox_total
-    img.dx = 2.0
-    img.dy = 2.0
-    img.dz = 2.0
-    img.tr = 1.0
-    img.xform[0][0] = 1.0
-    img.xform[1][1] = 1.0
-    img.xform[2][2] = 1.0
-    img.xform[3][3] = 1.0
+    img.dx = nifti_pixdim_mm(&header, 1)
+    img.dy = nifti_pixdim_mm(&header, 2)
+    img.dz = nifti_pixdim_mm(&header, 3)
+    img.tr = nifti_tr_seconds_raw(&header)
+    img.xform = nifti_best_affine(&header)
 
     var i: i64 = 0
     while i < nvox_total {
@@ -601,6 +891,7 @@ fn nifti_load_file_into(path: string, out_img: &!NiftiImage, out_header: &!Nifti
     out_header.sizeof_hdr = header.sizeof_hdr
     out_header.datatype = header.datatype
     out_header.bitpix = header.bitpix
+    out_header.ndim = header.ndim
     out_header.nx = header.nx
     out_header.ny = header.ny
     out_header.nz = header.nz
@@ -608,6 +899,19 @@ fn nifti_load_file_into(path: string, out_img: &!NiftiImage, out_header: &!Nifti
     out_header.vox_offset = header.vox_offset
     out_header.qform_code = header.qform_code
     out_header.sform_code = header.sform_code
+    out_header.pixdim = header.pixdim
+    out_header.scl_slope = header.scl_slope
+    out_header.scl_inter = header.scl_inter
+    out_header.xyzt_units = header.xyzt_units
+    out_header.quatern_b = header.quatern_b
+    out_header.quatern_c = header.quatern_c
+    out_header.quatern_d = header.quatern_d
+    out_header.qoffset_x = header.qoffset_x
+    out_header.qoffset_y = header.qoffset_y
+    out_header.qoffset_z = header.qoffset_z
+    out_header.srow_x = header.srow_x
+    out_header.srow_y = header.srow_y
+    out_header.srow_z = header.srow_z
     0
 }
 
@@ -645,10 +949,20 @@ fn get_voxel(img: &NiftiImage, x: i64, y: i64, z: i64) -> f64 {
     img.data[idx as usize]
 }
 
+// Reading a [[f64; 4]; 4] element through a call is load-bearing: measured
+// 2026-12-29 on Madaros v0.80.0, a nested-array field element used directly
+// in an arithmetic expression arrives as its i64 bit pattern converted to
+// f64 (affine[0][0] - 2.0 evaluated to 4611686018427387904.0), while the
+// same element passed as a call argument — or returned by a helper like
+// this one — is exact. One-dimensional array fields are unaffected.
+fn nifti_xform_at(img: &NiftiImage, r: i64, c: i64) -> f64 {
+    img.xform[r as usize][c as usize]
+}
+
 fn voxel_to_world(img: &NiftiImage, i: f64, j: f64, k: f64) -> (f64, f64, f64) {
-    let x = img.xform[0][0] * i + img.xform[0][3]
-    let y = img.xform[1][1] * j + img.xform[1][3]
-    let z = img.xform[2][2] * k + img.xform[2][3]
+    let x = nifti_xform_at(img, 0, 0) * i + nifti_xform_at(img, 0, 1) * j + nifti_xform_at(img, 0, 2) * k + nifti_xform_at(img, 0, 3)
+    let y = nifti_xform_at(img, 1, 0) * i + nifti_xform_at(img, 1, 1) * j + nifti_xform_at(img, 1, 2) * k + nifti_xform_at(img, 1, 3)
+    let z = nifti_xform_at(img, 2, 0) * i + nifti_xform_at(img, 2, 1) * j + nifti_xform_at(img, 2, 2) * k + nifti_xform_at(img, 2, 3)
     (x, y, z)
 }
 
@@ -683,4 +997,497 @@ fn nifti_get_voxel_ts(img: &NiftiImage, x: i64, y: i64, z: i64) -> [f64; 128] {
         t = t + 1
     }
     out
+}
+
+// ============================================================================
+// VOLUME LAYER (B1): multi-datatype load, typed spacing, writer
+// ============================================================================
+
+fn nifti_str_u16(src: string, off: i64, endian: NiftiEndian) -> i64 {
+    let b0 = nifti_str_byte_u8(src, off)
+    let b1 = nifti_str_byte_u8(src, off + 1)
+    if endian == NiftiEndian::Little { b0 | (b1 << 8) } else { (b0 << 8) | b1 }
+}
+
+fn nifti_str_u32(src: string, off: i64, endian: NiftiEndian) -> i64 {
+    let lo = nifti_str_u16(src, off, endian)
+    let hi = nifti_str_u16(src, off + 2, endian)
+    if endian == NiftiEndian::Little { lo | (hi << 16) } else { (lo << 16) | hi }
+}
+
+fn nifti_str_u64(src: string, off: i64, endian: NiftiEndian) -> i64 {
+    let lo = nifti_str_u32(src, off, endian)
+    let hi = nifti_str_u32(src, off + 4, endian)
+    if endian == NiftiEndian::Little { lo | (hi << 32) } else { (lo << 32) | hi }
+}
+
+// One stored voxel as f64. slope/inter are the effective pair (see
+// nifti_effective_slope): integers are scaled, floats pass through.
+fn nifti_decode_voxel(src: string, off: i64, datatype: i64, endian: NiftiEndian, slope: f64, inter: f64) -> f64 with Mut {
+    if datatype == 2 {
+        return (nifti_str_byte_u8(src, off) as f64) * slope + inter
+    }
+    if datatype == 256 {
+        let u = nifti_str_byte_u8(src, off)
+        let v = if u >= 128 { u - 256 } else { u }
+        return (v as f64) * slope + inter
+    }
+    if datatype == 4 {
+        let u = nifti_str_u16(src, off, endian)
+        let v = if u >= 32768 { u - 65536 } else { u }
+        return (v as f64) * slope + inter
+    }
+    if datatype == 512 {
+        return (nifti_str_u16(src, off, endian) as f64) * slope + inter
+    }
+    if datatype == 8 {
+        let u = nifti_str_u32(src, off, endian)
+        let v = if u >= 2147483648 { u - 4294967296 } else { u }
+        return (v as f64) * slope + inter
+    }
+    if datatype == 768 {
+        return (nifti_str_u32(src, off, endian) as f64) * slope + inter
+    }
+    if datatype == 1024 {
+        return (nifti_str_u64(src, off, endian) as f64) * slope + inter
+    }
+    if datatype == 1280 {
+        let first = nifti_str_u32(src, off, endian) as f64
+        let second = nifti_str_u32(src, off + 4, endian) as f64
+        let v = if endian == NiftiEndian::Little {
+            second * 4294967296.0 + first
+        } else {
+            first * 4294967296.0 + second
+        }
+        return v * slope + inter
+    }
+    if datatype == 16 {
+        return f32_bits_to_f64(nifti_str_u32(src, off, endian))
+    }
+    if datatype == 64 {
+        return bits_to_f64(nifti_str_u64(src, off, endian))
+    }
+    0.0
+}
+
+// A decoded volume: f64 voxel data on the heap, voxel sizes in mm, TR in s,
+// affine from voxel indices to mm in the header's best transform.
+// `status` is 0 on success, otherwise a nifti_error_code value (the volume
+// then holds an empty buffer and is still safe to close). Status-carrying
+// structs are the fmri convention for heap values; a Result<NiftiVolume, _>
+// pattern is also refused by the backend (KL-20 payload rule).
+pub struct NiftiVolume {
+    pub nx: i64,
+    pub ny: i64,
+    pub nz: i64,
+    pub nt: i64,
+    pub datatype: i64,
+    pub dx_mm: f64,
+    pub dy_mm: f64,
+    pub dz_mm: f64,
+    pub tr_s: f64,
+    pub space_unit: NiftiSpaceUnit,
+    pub time_unit: NiftiTimeUnit,
+    pub affine: [[f64; 4]; 4],
+    pub status: i64,
+    data: NumericBuffer,
+}
+
+pub fn nifti_volume_new(nx: i64, ny: i64, nz: i64, nt: i64, max_bytes: i64) -> NiftiVolume with Alloc, Mut, Div {
+    let nvox = nx * ny * nz * nt
+    let buffer = numeric_buffer_new(nvox, max_bytes)
+    let buffer_ok = numeric_buffer_status(&buffer) == 0
+    var affine: [[f64; 4]; 4] = [[0.0; 4]; 4]
+    affine[0][0] = 1.0
+    affine[1][1] = 1.0
+    affine[2][2] = 1.0
+    affine[3][3] = 1.0
+    NiftiVolume {
+        nx: nx,
+        ny: ny,
+        nz: nz,
+        nt: nt,
+        datatype: 16,
+        dx_mm: 1.0,
+        dy_mm: 1.0,
+        dz_mm: 1.0,
+        tr_s: 0.0,
+        space_unit: NiftiSpaceUnit::Mm,
+        time_unit: NiftiTimeUnit::Sec,
+        affine: affine,
+        status: if buffer_ok { 0 } else { nifti_error_code(NiftiError::UnsupportedFeature) },
+        data: buffer,
+    }
+}
+
+// The failed-load volume: no voxels, close-safe, status carries the refusal.
+fn nifti_volume_error(code: i64) -> NiftiVolume with Alloc, Mut, Div {
+    let buffer = numeric_buffer_new(0, 8)
+    var affine: [[f64; 4]; 4] = [[0.0; 4]; 4]
+    affine[0][0] = 1.0
+    affine[1][1] = 1.0
+    affine[2][2] = 1.0
+    affine[3][3] = 1.0
+    NiftiVolume {
+        nx: 0,
+        ny: 0,
+        nz: 0,
+        nt: 0,
+        datatype: 0,
+        dx_mm: 0.0,
+        dy_mm: 0.0,
+        dz_mm: 0.0,
+        tr_s: 0.0,
+        space_unit: NiftiSpaceUnit::SpaceUnknown,
+        time_unit: NiftiTimeUnit::TimeUnknown,
+        affine: affine,
+        status: code,
+        data: buffer,
+    }
+}
+
+pub fn nifti_volume_status(vol: &NiftiVolume) -> i64 {
+    vol.status
+}
+
+pub fn nifti_volume_len(vol: &NiftiVolume) -> i64 {
+    numeric_buffer_len(&vol.data)
+}
+
+pub fn nifti_volume_at(vol: &NiftiVolume, idx: i64) -> f64 with Panic {
+    numeric_buffer_at(&vol.data, idx)
+}
+
+pub fn nifti_volume_set(vol: &!NiftiVolume, idx: i64, value: f64) -> i64 with Mut {
+    numeric_buffer_set(&!vol.data, idx, value)
+}
+
+// Affine element (row r, column c), 0-based. Prefer this over indexing
+// vol.affine directly in expressions: see nifti_xform_at for the measured
+// nested-array load footgun it routes around.
+pub fn nifti_volume_affine_at(vol: &NiftiVolume, r: i64, c: i64) -> f64 {
+    if r < 0 || r > 3 || c < 0 || c > 3 { return 0.0 }
+    vol.affine[r as usize][c as usize]
+}
+
+pub fn nifti_volume_voxel(vol: &NiftiVolume, x: i64, y: i64, z: i64, t: i64) -> f64 with Panic {
+    if x < 0 || x >= vol.nx || y < 0 || y >= vol.ny || z < 0 || z >= vol.nz || t < 0 || t >= vol.nt {
+        return 0.0
+    }
+    let idx = x + vol.nx * (y + vol.ny * (z + vol.nz * t))
+    numeric_buffer_at(&vol.data, idx)
+}
+
+pub fn nifti_volume_close(vol: NiftiVolume) with Alloc, Mut {
+    let NiftiVolume { nx, ny, nz, nt, datatype, dx_mm, dy_mm, dz_mm, tr_s, space_unit, time_unit, affine, status, data } = vol
+    numeric_buffer_close(data)
+}
+
+// Set spacing on a synthetic volume (loaded volumes carry the header's).
+// Field writes go through this call because the volume is linear: writing
+// its fields directly at the call site would consume it.
+pub fn nifti_volume_set_spacing(vol: &!NiftiVolume, dx_mm: f64, dy_mm: f64, dz_mm: f64, tr_s: f64) with Mut {
+    vol.dx_mm = dx_mm
+    vol.dy_mm = dy_mm
+    vol.dz_mm = dz_mm
+    vol.tr_s = tr_s
+    vol.affine[0][0] = dx_mm
+    vol.affine[1][1] = dy_mm
+    vol.affine[2][2] = dz_mm
+}
+
+// Repetition time with its unit in the type.
+pub fn nifti_volume_tr(vol: &NiftiVolume) -> s {
+    let v: s = vol.tr_s
+    v
+}
+
+// Voxel sizes with their unit in the type.
+pub fn nifti_volume_voxel_size(vol: &NiftiVolume) -> (mm, mm, mm) {
+    let x: mm = vol.dx_mm
+    let y: mm = vol.dy_mm
+    let z: mm = vol.dz_mm
+    (x, y, z)
+}
+
+// Load and decode a whole single-file .nii. max_bytes bounds the decoded f64
+// payload (NumericBuffer budget); exceeding it is UnsupportedFeature, never
+// a silent truncation. The refusal travels in the volume status.
+pub fn nifti_load_volume(path: string, max_bytes: i64) -> NiftiVolume with IO, Alloc, Mut, Div, Panic {
+    let size = file_size(path)
+    if size < 352 {
+        return nifti_volume_error(nifti_error_code(NiftiError::TruncatedFile))
+    }
+    let raw = read_file(path)
+    // file_size is the byte count; str_len would stop at the first NUL.
+    let raw_len = size
+
+    var buf = nifti_file_buffer_new()
+    let copied = if raw_len > 540 { 540 } else { raw_len }
+    var ci: i64 = 0
+    while ci < copied {
+        buf.data[ci as usize] = nifti_str_byte_u8(raw, ci) as u8
+        ci = ci + 1
+    }
+    buf.len = copied
+
+    var header = nifti_header_new()
+    let parse_code = nifti_parse_header_buffer_into(&buf, &!header)
+    if parse_code != 0 {
+        return nifti_volume_error(parse_code)
+    }
+    // Header/image pairs (ni1) keep their voxels in a second file.
+    if header.version == NiftiVersion::Nifti1 && nifti_str_byte_u8(raw, 345) != 43 {
+        return nifti_volume_error(nifti_error_code(NiftiError::UnsupportedFeature))
+    }
+
+    let nvox = header.nx * header.ny * header.nz * header.nt
+    if nvox <= 0 {
+        return nifti_volume_error(nifti_error_code(NiftiError::InvalidDims))
+    }
+    let bytes_per_voxel = header.bitpix / 8
+    if header.vox_offset + nvox * bytes_per_voxel > raw_len {
+        return nifti_volume_error(nifti_error_code(NiftiError::TruncatedFile))
+    }
+
+    // The buffer is a linear value: fill it under a failure flag (no early
+    // return while it is live), then consume it exactly once — closed on
+    // failure, moved into the volume on success.
+    var data = numeric_buffer_new(nvox, max_bytes)
+    var failed = numeric_buffer_status(&data) != 0
+    let slope = nifti_effective_slope(&header)
+    let inter = nifti_effective_inter(&header)
+    var i: i64 = 0
+    while i < nvox && !failed {
+        let off = header.vox_offset + i * bytes_per_voxel
+        let value = nifti_decode_voxel(raw, off, header.datatype, header.endian, slope, inter)
+        if numeric_buffer_set(&!data, i, value) != 0 {
+            failed = true
+        }
+        i = i + 1
+    }
+    if failed {
+        numeric_buffer_close(data)
+        nifti_volume_error(nifti_error_code(NiftiError::UnsupportedFeature))
+    } else {
+        NiftiVolume {
+            nx: header.nx,
+            ny: header.ny,
+            nz: header.nz,
+            nt: header.nt,
+            datatype: header.datatype,
+            dx_mm: nifti_pixdim_mm(&header, 1),
+            dy_mm: nifti_pixdim_mm(&header, 2),
+            dz_mm: nifti_pixdim_mm(&header, 3),
+            tr_s: nifti_tr_seconds_raw(&header),
+            space_unit: nifti_space_unit(&header),
+            time_unit: nifti_time_unit(&header),
+            affine: nifti_best_affine(&header),
+            status: 0,
+            data: data,
+        }
+    }
+}
+
+// Total file size bound for the writer (fixed output buffer, same pattern as
+// image::pure::png). Larger volumes fail with UnsupportedFeature.
+pub const NIFTI_WRITE_CAP: i64 = 8388608
+
+fn nifti_put_byte(buf: &![i8; 8388608], off: i64, v: i64) with Mut, Panic {
+    buf[off] = (v & 255) as i8
+}
+
+fn nifti_put_i16(buf: &![i8; 8388608], off: i64, v: i64) with Mut, Panic {
+    nifti_put_byte(buf, off, v)
+    nifti_put_byte(buf, off + 1, v >> 8)
+}
+
+fn nifti_put_i32(buf: &![i8; 8388608], off: i64, v: i64) with Mut, Panic {
+    nifti_put_i16(buf, off, v)
+    nifti_put_i16(buf, off + 2, v >> 16)
+}
+
+fn nifti_put_i64(buf: &![i8; 8388608], off: i64, v: i64) with Mut, Panic {
+    nifti_put_i32(buf, off, v)
+    nifti_put_i32(buf, off + 4, v >> 32)
+}
+
+fn nifti_put_f32(buf: &![i8; 8388608], off: i64, v: f64) with Mut, Panic {
+    nifti_put_i32(buf, off, f64_to_f32_bits(v))
+}
+
+fn nifti_put_f64(buf: &![i8; 8388608], off: i64, v: f64) with Mut, Panic {
+    nifti_put_i64(buf, off, f64_to_bits(v))
+}
+
+fn nifti_put_str(buf: &![i8; 8388608], off: i64, text: string) with Mut, Panic {
+    var i: i64 = 0
+    while i < str_len(text) {
+        nifti_put_byte(buf, off + i, nifti_str_byte_u8(text, i))
+        i = i + 1
+    }
+}
+
+// Round half away from zero; NaN stores as 0 in integer payloads.
+fn nifti_round_to_i64(v: f64) -> i64 {
+    if v != v { return 0 }
+    if v >= 0.0 { return (v + 0.5) as i64 }
+    0 - ((0.0 - v + 0.5) as i64)
+}
+
+fn nifti_encode_voxel(buf: &![i8; 8388608], off: i64, datatype: i64, v: f64) with Mut, Panic {
+    if datatype == 16 {
+        nifti_put_f32(buf, off, v)
+    } else if datatype == 64 {
+        nifti_put_f64(buf, off, v)
+    } else if datatype == 2 {
+        var r = nifti_round_to_i64(v)
+        if r < 0 { r = 0 }
+        if r > 255 { r = 255 }
+        nifti_put_byte(buf, off, r)
+    } else if datatype == 4 {
+        var r = nifti_round_to_i64(v)
+        if r < -32768 { r = -32768 }
+        if r > 32767 { r = 32767 }
+        nifti_put_i16(buf, off, r)
+    }
+}
+
+fn nifti_affine_is_positive_diagonal(vol: &NiftiVolume) -> bool {
+    let a01 = nifti_volume_affine_at(vol, 0, 1)
+    let a02 = nifti_volume_affine_at(vol, 0, 2)
+    let a10 = nifti_volume_affine_at(vol, 1, 0)
+    let a12 = nifti_volume_affine_at(vol, 1, 2)
+    let a20 = nifti_volume_affine_at(vol, 2, 0)
+    let a21 = nifti_volume_affine_at(vol, 2, 1)
+    let a00 = nifti_volume_affine_at(vol, 0, 0)
+    let a11 = nifti_volume_affine_at(vol, 1, 1)
+    let a22 = nifti_volume_affine_at(vol, 2, 2)
+    a01 == 0.0 && a02 == 0.0 && a10 == 0.0 && a12 == 0.0 &&
+    a20 == 0.0 && a21 == 0.0 && a00 > 0.0 && a11 > 0.0 && a22 > 0.0
+}
+
+// Write a volume as little-endian NIfTI-1 or NIfTI-2, datatype 2, 4, 16 or
+// 64. Header units are normalized to mm and s (xyzt_units = 2 | 8); the
+// volume affine goes in the sform, and in the qform too when it is a
+// positive diagonal. Returns 0 on success, a nifti_error_code value on a
+// refused request, and 6 when the file write itself fails.
+pub fn nifti_save_volume(path: string, vol: &NiftiVolume, version: NiftiVersion, datatype: i64) -> i64 with IO, Mut, Div, Panic {
+    if vol.status != 0 || vol.nx <= 0 || vol.ny <= 0 || vol.nz <= 0 || vol.nt <= 0 {
+        return nifti_error_code(NiftiError::InvalidDims)
+    }
+    if datatype != 2 && datatype != 4 && datatype != 16 && datatype != 64 {
+        return nifti_error_code(NiftiError::UnsupportedDatatype)
+    }
+    let nvox = vol.nx * vol.ny * vol.nz * vol.nt
+    if nifti_volume_len(vol) != nvox {
+        return nifti_error_code(NiftiError::InvalidDims)
+    }
+    let bitpix = nifti_datatype_bitpix(datatype)
+    let bytes_per_voxel = bitpix / 8
+    let is_v2 = version == NiftiVersion::Nifti2
+    let vox_offset = if is_v2 { 544 } else { 352 }
+    let total = vox_offset + nvox * bytes_per_voxel
+    if total > NIFTI_WRITE_CAP {
+        return nifti_error_code(NiftiError::UnsupportedFeature)
+    }
+    let ndim = if vol.nt > 1 { 4 } else { 3 }
+    let qform_code = if nifti_affine_is_positive_diagonal(vol) { 1 } else { 0 }
+
+    var buf: [i8; 8388608] = [0; 8388608]
+    if is_v2 {
+        nifti_put_i32(&!buf, 0, 540)
+        // magic "n+2\0\r\n\x1a\n"
+        nifti_put_byte(&!buf, 4, 110)
+        nifti_put_byte(&!buf, 5, 43)
+        nifti_put_byte(&!buf, 6, 50)
+        nifti_put_byte(&!buf, 8, 13)
+        nifti_put_byte(&!buf, 9, 10)
+        nifti_put_byte(&!buf, 10, 26)
+        nifti_put_byte(&!buf, 11, 10)
+        nifti_put_i16(&!buf, 12, datatype)
+        nifti_put_i16(&!buf, 14, bitpix)
+        nifti_put_i64(&!buf, 16, ndim)
+        nifti_put_i64(&!buf, 24, vol.nx)
+        nifti_put_i64(&!buf, 32, vol.ny)
+        nifti_put_i64(&!buf, 40, vol.nz)
+        nifti_put_i64(&!buf, 48, vol.nt)
+        nifti_put_i64(&!buf, 56, 1)
+        nifti_put_i64(&!buf, 64, 1)
+        nifti_put_i64(&!buf, 72, 1)
+        nifti_put_f64(&!buf, 104, 1.0)
+        nifti_put_f64(&!buf, 112, vol.dx_mm)
+        nifti_put_f64(&!buf, 120, vol.dy_mm)
+        nifti_put_f64(&!buf, 128, vol.dz_mm)
+        nifti_put_f64(&!buf, 136, vol.tr_s)
+        nifti_put_i64(&!buf, 168, vox_offset)
+        nifti_put_f64(&!buf, 176, 1.0)
+        nifti_put_f64(&!buf, 184, 0.0)
+        nifti_put_str(&!buf, 240, "Sounio fmri::nifti B1")
+        nifti_put_i32(&!buf, 344, qform_code)
+        nifti_put_i32(&!buf, 348, 1)
+        if qform_code == 1 {
+            nifti_put_f64(&!buf, 376, nifti_volume_affine_at(vol, 0, 3))
+            nifti_put_f64(&!buf, 384, nifti_volume_affine_at(vol, 1, 3))
+            nifti_put_f64(&!buf, 392, nifti_volume_affine_at(vol, 2, 3))
+        }
+        var j2: i64 = 0
+        while j2 < 4 {
+            nifti_put_f64(&!buf, 400 + j2 * 8, nifti_volume_affine_at(vol, 0, j2))
+            nifti_put_f64(&!buf, 432 + j2 * 8, nifti_volume_affine_at(vol, 1, j2))
+            nifti_put_f64(&!buf, 464 + j2 * 8, nifti_volume_affine_at(vol, 2, j2))
+            j2 = j2 + 1
+        }
+        nifti_put_i32(&!buf, 500, 10)
+    } else {
+        nifti_put_i32(&!buf, 0, 348)
+        nifti_put_i16(&!buf, 40, ndim)
+        nifti_put_i16(&!buf, 42, vol.nx)
+        nifti_put_i16(&!buf, 44, vol.ny)
+        nifti_put_i16(&!buf, 46, vol.nz)
+        nifti_put_i16(&!buf, 48, vol.nt)
+        nifti_put_i16(&!buf, 50, 1)
+        nifti_put_i16(&!buf, 52, 1)
+        nifti_put_i16(&!buf, 54, 1)
+        nifti_put_i16(&!buf, 70, datatype)
+        nifti_put_i16(&!buf, 72, bitpix)
+        nifti_put_f32(&!buf, 76, 1.0)
+        nifti_put_f32(&!buf, 80, vol.dx_mm)
+        nifti_put_f32(&!buf, 84, vol.dy_mm)
+        nifti_put_f32(&!buf, 88, vol.dz_mm)
+        nifti_put_f32(&!buf, 92, vol.tr_s)
+        nifti_put_f32(&!buf, 108, vox_offset as f64)
+        nifti_put_f32(&!buf, 112, 1.0)
+        nifti_put_f32(&!buf, 116, 0.0)
+        nifti_put_byte(&!buf, 123, 10)
+        nifti_put_str(&!buf, 148, "Sounio fmri::nifti B1")
+        nifti_put_i16(&!buf, 252, qform_code)
+        nifti_put_i16(&!buf, 254, 1)
+        if qform_code == 1 {
+            nifti_put_f32(&!buf, 268, nifti_volume_affine_at(vol, 0, 3))
+            nifti_put_f32(&!buf, 272, nifti_volume_affine_at(vol, 1, 3))
+            nifti_put_f32(&!buf, 276, nifti_volume_affine_at(vol, 2, 3))
+        }
+        var j1: i64 = 0
+        while j1 < 4 {
+            nifti_put_f32(&!buf, 280 + j1 * 4, nifti_volume_affine_at(vol, 0, j1))
+            nifti_put_f32(&!buf, 296 + j1 * 4, nifti_volume_affine_at(vol, 1, j1))
+            nifti_put_f32(&!buf, 312 + j1 * 4, nifti_volume_affine_at(vol, 2, j1))
+            j1 = j1 + 1
+        }
+        // magic "n+1\0"
+        nifti_put_byte(&!buf, 344, 110)
+        nifti_put_byte(&!buf, 345, 43)
+        nifti_put_byte(&!buf, 346, 49)
+    }
+
+    var i: i64 = 0
+    while i < nvox {
+        nifti_encode_voxel(&!buf, vox_offset + i * bytes_per_voxel, datatype, nifti_volume_at(vol, i))
+        i = i + 1
+    }
+    if write_file(path, buf, total) < 0 {
+        return 6
+    }
+    0
 }

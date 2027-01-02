@@ -1,0 +1,241 @@
+//@ run-pass
+//@ requires: madaros
+//@ expect-stdout: B2_SLICE_TIMING_OK
+// L11/B2: slice timing correction from the BIDS SliceTiming array.
+// Closed-form anchors: integer and zero shifts are exact, a constant series
+// is invariant, a ramp is exact under linear interpolation, and the cubic
+// resampling of S(u) = sin(2 pi u/16) + 0.3 sin(2 pi 2.7 u/16 + 0.7) stays
+// within 0.02 of the analytic signal (measured worst interior error
+// 8.7e-3, dominated by the 2.7x harmonic). End to end, slices sampled from
+// S at their multiband onsets must re-align onto S(k + t_ref), and the
+// reference slice itself must come out bit-identical.
+
+use math::pure::{sin, abs}
+use collections::numeric_buffer::{
+    NumericBuffer, numeric_buffer_new, numeric_buffer_len, numeric_buffer_status,
+    numeric_buffer_at, numeric_buffer_set, numeric_buffer_close
+}
+use fmri::nifti::{
+    NiftiVolume, nifti_volume_new, nifti_volume_set_spacing, nifti_volume_status,
+    nifti_volume_at, nifti_volume_set, nifti_volume_close
+}
+use fmri::slice_timing::{
+    SliceTimingInfo, slice_timing_from_sidecar, slice_timing_reference_time,
+    slice_timing_shift_series, slice_timing_correct_volume,
+    STC_OK, STC_ERR_SIDECAR, STC_ERR_SHAPE, STC_ERR_TIMING, STC_ERR_METHOD,
+    STC_LINEAR, STC_CUBIC
+}
+
+unit s
+
+fn expect(ok: bool, id: i64) -> i64 with IO {
+    if ok { return 0 }
+    print("B2_FAIL check=")
+    println(id)
+    1
+}
+
+// pi as a literal, not the math::pure import: measured 2026-12-29, the
+// imported constant loads as 0.0 in argument position on this Madaros build
+// (same lowering family as the nested-array load in the B1 receipt).
+fn signal(u: f64) -> f64 with Mut, Panic, Div {
+    let pi = 3.141592653589793
+    sin(2.0 * pi * u / 16.0) + 0.3 * sin(2.0 * pi * 2.7 * u / 16.0 + 0.7)
+}
+
+fn fill_series(buf: &!NumericBuffer, mode: i64, phase: f64) with Mut, Panic, Div {
+    var k: i64 = 0
+    let n = numeric_buffer_len(buf)
+    while k < n {
+        var v = 0.0
+        if mode == 0 { v = k as f64 }
+        if mode == 1 { v = 3.25 }
+        if mode == 2 { v = signal((k as f64) + phase) }
+        let _u = numeric_buffer_set(buf, k, v)
+        k = k + 1
+    }
+}
+
+fn max_abs_diff(a: &NumericBuffer, b: &NumericBuffer, lo: i64, hi: i64) -> f64 with Mut, Panic, Div {
+    var m = 0.0
+    var k = lo
+    while k < hi {
+        let d = abs(numeric_buffer_at(a, k) - numeric_buffer_at(b, k))
+        if d > m { m = d }
+        k = k + 1
+    }
+    m
+}
+
+fn check_sidecar_parse() -> i64 with IO, Alloc, Mut, Panic, Div {
+    var bad = 0
+    var times = numeric_buffer_new(0, 1048576)
+    let json = read_file("tests/fixtures/fmri/stc_sidecar_mb2.json")
+    let info = slice_timing_from_sidecar(json, 6, &!times)
+    bad = bad + expect(info.status == STC_OK && info.n_slices == 6, 1)
+    bad = bad + expect(info.n_unique_times == 3, 2)
+    bad = bad + expect(info.first_s == 0.0 && info.last_s == 0.6, 3)
+    bad = bad + expect(numeric_buffer_at(&times, 1) == 0.3 && numeric_buffer_at(&times, 4) == 0.3, 4)
+    let tref: s = slice_timing_reference_time(&times)
+    bad = bad + expect(tref as f64 == 0.3, 5)
+    let json2 = read_file("tests/fixtures/fmri/stc_sidecar_seq.json")
+    let info2 = slice_timing_from_sidecar(json2, 4, &!times)
+    bad = bad + expect(info2.status == STC_OK && info2.n_unique_times == 4 && info2.last_s == 1.5, 6)
+    numeric_buffer_close(times)
+    bad
+}
+
+fn check_sidecar_refusals() -> i64 with IO, Alloc, Mut, Panic, Div {
+    var bad = 0
+    var times = numeric_buffer_new(0, 1048576)
+    let missing = slice_timing_from_sidecar("{\"RepetitionTime\": 1.0}", 4, &!times)
+    bad = bad + expect(missing.status == STC_ERR_SIDECAR, 11)
+    let dup = slice_timing_from_sidecar("{\"SliceTiming\": [0.0], \"SliceTiming\": [0.0]}", 1, &!times)
+    bad = bad + expect(dup.status == STC_ERR_SIDECAR, 12)
+    let malformed = slice_timing_from_sidecar("{\"SliceTiming\": [0.0, soon]}", 2, &!times)
+    bad = bad + expect(malformed.status == STC_ERR_SIDECAR, 13)
+    let wrong_count = slice_timing_from_sidecar("{\"SliceTiming\": [0.0, 0.5]}", 4, &!times)
+    bad = bad + expect(wrong_count.status == STC_ERR_SHAPE, 14)
+    let negative = slice_timing_from_sidecar("{\"SliceTiming\": [0.0, -0.5]}", 2, &!times)
+    bad = bad + expect(negative.status == STC_ERR_TIMING, 15)
+    numeric_buffer_close(times)
+    bad
+}
+
+fn check_shift_exact() -> i64 with IO, Alloc, Mut, Panic, Div {
+    var bad = 0
+    var inp = numeric_buffer_new(64, 1048576)
+    var out = numeric_buffer_new(64, 1048576)
+    // Zero shift is an exact copy under both methods.
+    fill_series(&!inp, 2, 0.0)
+    bad = bad + expect(slice_timing_shift_series(&inp, &!out, 0.0, STC_CUBIC) == STC_OK, 21)
+    bad = bad + expect(max_abs_diff(&inp, &out, 0, 64) == 0.0, 22)
+    // Ramp under linear interpolation: out[k] = k + shift, exact interior.
+    fill_series(&!inp, 0, 0.0)
+    bad = bad + expect(slice_timing_shift_series(&inp, &!out, 0.25, STC_LINEAR) == STC_OK, 23)
+    var ramp_ok = true
+    var k: i64 = 0
+    while k < 63 {
+        if numeric_buffer_at(&out, k) != (k as f64) + 0.25 { ramp_ok = false }
+        k = k + 1
+    }
+    bad = bad + expect(ramp_ok, 24)
+    // Edge hold: shifting the ramp by -0.25 clamps the first sample to in[0].
+    bad = bad + expect(slice_timing_shift_series(&inp, &!out, -0.25, STC_LINEAR) == STC_OK, 25)
+    bad = bad + expect(numeric_buffer_at(&out, 0) == 0.0, 26)
+    // Constant series invariant under cubic shifts.
+    fill_series(&!inp, 1, 0.0)
+    bad = bad + expect(slice_timing_shift_series(&inp, &!out, 0.4, STC_CUBIC) == STC_OK, 27)
+    bad = bad + expect(max_abs_diff(&inp, &out, 0, 64) == 0.0, 28)
+    // Errors.
+    bad = bad + expect(slice_timing_shift_series(&inp, &!out, 0.1, 9) == STC_ERR_METHOD, 29)
+    numeric_buffer_close(inp)
+    numeric_buffer_close(out)
+    bad
+}
+
+fn check_shift_sinusoid() -> i64 with IO, Alloc, Mut, Panic, Div {
+    var bad = 0
+    var inp = numeric_buffer_new(64, 1048576)
+    var out = numeric_buffer_new(64, 1048576)
+    var want = numeric_buffer_new(64, 1048576)
+    fill_series(&!inp, 2, 0.0)
+    fill_series(&!want, 2, 0.5)
+    bad = bad + expect(slice_timing_shift_series(&inp, &!out, 0.5, STC_CUBIC) == STC_OK, 31)
+    bad = bad + expect(max_abs_diff(&out, &want, 3, 60) <= 0.02, 32)
+    fill_series(&!want, 2, -0.3)
+    bad = bad + expect(slice_timing_shift_series(&inp, &!out, -0.3, STC_CUBIC) == STC_OK, 33)
+    bad = bad + expect(max_abs_diff(&out, &want, 3, 60) <= 0.02, 34)
+    numeric_buffer_close(inp)
+    numeric_buffer_close(out)
+    numeric_buffer_close(want)
+    bad
+}
+
+fn build_volume(times: &NumericBuffer) -> NiftiVolume with IO, Alloc, Mut, Panic, Div {
+    var vol = nifti_volume_new(2, 1, 6, 64, 1048576)
+    nifti_volume_set_spacing(&!vol, 2.0, 2.0, 2.0, 1.0)
+    var z: i64 = 0
+    while z < 6 {
+        let tz = numeric_buffer_at(times, z)
+        var t: i64 = 0
+        while t < 64 {
+            let v = signal((t as f64) + tz)
+            let _a = nifti_volume_set(&!vol, 0 + 2 * (z + 6 * t), v)
+            let _b = nifti_volume_set(&!vol, 1 + 2 * (z + 6 * t), 2.0 * v + 1.0)
+            t = t + 1
+        }
+        z = z + 1
+    }
+    vol
+}
+
+fn check_volume() -> i64 with IO, Alloc, Mut, Panic, Div {
+    var bad = 0
+    var times = numeric_buffer_new(0, 1048576)
+    var before = numeric_buffer_new(64, 1048576)
+    var want = numeric_buffer_new(64, 1048576)
+    let json = read_file("tests/fixtures/fmri/stc_sidecar_mb2.json")
+    let info = slice_timing_from_sidecar(json, 6, &!times)
+    bad = bad + expect(info.status == STC_OK, 41)
+    var vol = build_volume(&times)
+    bad = bad + expect(nifti_volume_status(&vol) == 0, 42)
+    // Snapshot slice z=1 (onset 0.3 == t_ref): must survive bit-identical.
+    var k: i64 = 0
+    while k < 64 {
+        let _u = numeric_buffer_set(&!before, k, nifti_volume_at(&vol, 0 + 2 * (1 + 6 * k)))
+        k = k + 1
+    }
+    let tref: s = slice_timing_reference_time(&times)
+    bad = bad + expect(slice_timing_correct_volume(&!vol, &times, tref as f64, STC_CUBIC, 1048576) == STC_OK, 43)
+    var same = true
+    k = 0
+    while k < 64 {
+        if nifti_volume_at(&vol, 0 + 2 * (1 + 6 * k)) != numeric_buffer_at(&before, k) { same = false }
+        k = k + 1
+    }
+    bad = bad + expect(same, 44)
+    // Every slice now approximates S(k + 0.3) at x=0 and 2*S+1 at x=1.
+    fill_series(&!want, 2, 0.3)
+    var worst = 0.0
+    var z: i64 = 0
+    while z < 6 {
+        k = 3
+        while k < 60 {
+            let d0 = abs(nifti_volume_at(&vol, 0 + 2 * (z + 6 * k)) - numeric_buffer_at(&want, k))
+            let d1 = abs(nifti_volume_at(&vol, 1 + 2 * (z + 6 * k)) - (2.0 * numeric_buffer_at(&want, k) + 1.0))
+            if d0 > worst { worst = d0 }
+            if d1 > worst { worst = d1 }
+            k = k + 1
+        }
+        z = z + 1
+    }
+    bad = bad + expect(worst <= 0.04, 45)
+    // Refusals: t_ref outside the TR, bad method, wrong slice count.
+    bad = bad + expect(slice_timing_correct_volume(&!vol, &times, 1.0, STC_CUBIC, 1048576) == STC_ERR_TIMING, 46)
+    bad = bad + expect(slice_timing_correct_volume(&!vol, &times, 0.3, 9, 1048576) == STC_ERR_METHOD, 47)
+    var short_times = numeric_buffer_new(3, 1048576)
+    bad = bad + expect(slice_timing_correct_volume(&!vol, &short_times, 0.3, STC_CUBIC, 1048576) == STC_ERR_SHAPE, 48)
+    numeric_buffer_close(short_times)
+    nifti_volume_close(vol)
+    numeric_buffer_close(times)
+    numeric_buffer_close(before)
+    numeric_buffer_close(want)
+    bad
+}
+
+fn main() -> i32 with IO, Alloc, Mut, Panic, Div {
+    var bad = 0
+    bad = bad + check_sidecar_parse()
+    bad = bad + check_sidecar_refusals()
+    bad = bad + check_shift_exact()
+    bad = bad + check_shift_sinusoid()
+    bad = bad + check_volume()
+    if bad != 0 {
+        print("B2_FAIL total=")
+        println(bad)
+        return 1
+    }
+    print("B2_SLICE_TIMING_OK\n")
+    0
+}
