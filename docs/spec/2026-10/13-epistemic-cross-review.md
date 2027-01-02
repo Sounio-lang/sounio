@@ -52,6 +52,12 @@ counterexample is not represented as a fresh executable failure receipt.
 
 ## Finding 1 — MAJOR: the compiler has an omitted distribution-specific override
 
+**Resolved in January 2027.** The override was removed. `variance_of(exp(z))` is
+first order and `second_order_mean(exp(z))` is the quadratic-surrogate mean,
+with or without a second-order query in the function. Witnesses:
+`knowledge_exp_lognormal.sio`, `gum_exp_lognormal_variance.sio` and
+`gum_variance_self_covariance.sio`. The text below is the original finding.
+
 ### Contract discrepancy
 
 The `EPI-015` metric table describes `variance_of` as first-order propagated

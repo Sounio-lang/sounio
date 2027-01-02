@@ -323,9 +323,8 @@ which branch is taken. At a discontinuity or nondifferentiable point there is no
 automatic first-order variance contract for the whole distribution.
 
 This affine model does not itself license a distribution-specific moment
-replacement. The compiler's exponential/lognormal override described under
-`EPI-015` is an additional implemented branch with additional model assumptions;
-it is not derived from measurement variance alone.
+replacement, and the compiler makes none: `exp` is propagated like every other
+function (see `EPI-015`).
 
 The formulas in this section and section 4.5 have parent-reported symbolic
 review dispositions in section 4.10.4. They are not asserted to have been proved
@@ -342,47 +341,25 @@ and scalar variance. The observed scalar intrinsic interface is:
 
 | Expression | Meaning on the tracked, supported path |
 |---|---|
-| `variance_of(expr)` | First-order propagated variance, stored variance for recognized direct `Knowledge` returns, or the qualifying exponential/lognormal override described below |
+| `variance_of(expr)` | First-order propagated variance, or the stored variance for recognized direct `Knowledge` returns |
 | `uncertainty_of(expr)` | Square root of the variance returned by the lowering path |
 | `sensitivity_of(expr, channel)` | Partial derivative with respect to a tracked source channel |
-| `covariance_of(left, right)` | Bilinear covariance from the two sensitivity vectors and the source covariance state; it does not generally share the exponential/lognormal variance override |
+| `covariance_of(left, right)` | Bilinear covariance from the two sensitivity vectors and the source covariance state; `covariance_of(z, z)` equals `variance_of(z)` |
 
-**Implemented distribution-specific exception.** In `fo_apply_transfer_kind`,
-kind 6 records `exp_affine` when the derivative name is `exp` and
-`fo_hess_is_clear()` finds no live Hessian registers. When its nominal and
-variance registers are available, the branch retains the ordinary exponential
-derivative sensitivities, sets `FO_LOGN_ACTIVE`, and returns
-`fo_emit_lognormal_var` instead of `fo_emit_var_from_sens`. With exponent
-nominal value `m_z` and variance `v_z`, the emitted expression is
+**No implicit distribution.** `measure` supplies a value and a standard
+uncertainty. It does not state a law. `variance_of(exp(z))` is therefore the
+tangent expression `exp(2*m_z) * v_z`, for an affine or a curved exponent, and
+it does not depend on whether the same function also asks for
+`second_order_mean` or `hessian_of`. Until January 2027 the compiler returned the lognormal
+variance `exp(2*m_z + v_z) * (exp(v_z) - 1)` when such a query was present and
+no Hessian was live. That value assumes a Gaussian exponent, which no source had
+declared, and it disagreed with `covariance_of`. Code that wants the lognormal
+moments writes the formula, so the assumption is visible.
 
-\[
- \exp(2m_z+v_z)\bigl(\exp(v_z)-1\bigr).
-\]
-
-This is the lognormal variance expression for a Gaussian exponent, rather than
-the tangent expression `exp(2*m_z) * v_z`. `fo_logn_note` and
-`fo_logn_activate` preserve the recorded state for recognized local bindings,
-so the exception is not limited to an immediately nested exponential call.
-The corresponding mean override is described under `EPI-021`.
-
-This is descriptive current-source behavior, not an approved inference that
-every measured exponent is Gaussian or affine. `measure` supplies moments and
-source identity without a distribution certificate. `fo_hess_is_clear` checks
-absent registers, which can reflect disabled or incomplete Hessian tracking
-rather than an affine exponent. Because tracking is activated syntactically,
-a nonlinear exponent with no second-order metric in its function needs a
-separate discriminating witness. `knowledge_exp_lognormal.sio` contains a
-second-order mean request and compares qualifying exponential and curved
-exponent cases, but does not cover that tracking-disabled distinction.
-
-`covariance_of` still uses the retained derivative sensitivities through
-`fo_emit_cov_from_sens`. Its self-covariance formula can therefore differ from
-the lognormal `variance_of` formula. A common-moment interpretation of those
-metrics is not established on this mixed path. Missing acceptance evidence
-includes identical-expression variance/self-covariance comparison, a nonlinear
-exponent with and without second-order activation, a non-Gaussian model with
-the same first two moments, and direct versus locally bound exponential
-expressions. All such witnesses remain unrun here.
+`knowledge_exp_lognormal.sio` and `gum_exp_lognormal_variance.sio` pin the
+first-order values with and without the query.
+`gum_variance_self_covariance.sio` compares `variance_of(z)` with
+`covariance_of(z, z)` over the transfer table.
 
 Sensitivity storage has 32 channels in this Madaros implementation. The inplace
 checker reports E242 for recognized literal indices outside `[0,32)`;
@@ -499,20 +476,17 @@ of that gate would certify the named witness, not close arbitrary call or
 power-domain coverage.
 
 `EPI-021` — **target-contract**. `second_order_mean(expr)` is a separate
-lowering, `lower_second_order_mean_call_ref`. Its ordinary branch forms the
-nominal value plus the Hessian-covariance mean correction, including registered
-off-diagonal covariances. When the expression walk activates `FO_LOGN_ACTIVE`,
-however, it returns `fo_emit_lognormal_mean(FO_LOGN_U, FO_LOGN_V)` instead of
-that computed correction. For the exponent quantities defined under `EPI-015`,
-the emitted expression is `exp(m_z + v_z/2)`, not the quadratic-surrogate mean
-`exp(m_z) * (1 + v_z/2)`. That Gaussian-exponent model assumption is not
-certified by the constructor or by absent Hessian registers.
+lowering, `lower_second_order_mean_call_ref`. It forms the nominal value plus
+the Hessian-covariance mean correction, including registered off-diagonal
+covariances. For `exp(z)` with an affine exponent that is
+`exp(m_z) * (1 + v_z/2)`, the quadratic-surrogate mean. It is not the lognormal
+mean `exp(m_z + v_z/2)`, which needs a Gaussian exponent.
 
-The ordinary Hessian-covariance branch has the eight-source domain. The
+The Hessian-covariance sum has the eight-source domain. The
 intrinsic's existence does not imply that ordinary expression evaluation
 returns a corrected mean or that `variance_of` includes a general second-order
-variance correction. Its exponential exception remains a distinct model path.
-`knowledge_exp_lognormal.sio` is the relevant existing override fixture;
+variance correction.
+`knowledge_exp_lognormal.sio` covers the exponential;
 `madaros_gum_fo_second_order_mean.sio` covers another mean path. Neither is
 reported as executed here. Correlation changes
 in `knowledge_claim_meet.sio` exercise separate mean and variance readouts;
@@ -1052,7 +1026,7 @@ claim that every probe exists as a checked-in standalone file.
 | Extraction | `self-hosted/check/check.sio`: `Checker.check_field_access`, `checker_check_acknowledge_expr_inplace` | `tests/run-pass/knowledge_value_with_epistemic.sio`; `tests/run-pass/knowledge_acknowledge.sio` | `tests/compile-fail/knowledge_value_requires_epistemic.sio`; `tests/compile-fail/knowledge_no_silent_unwrap.sio` | Field permission and explicit discharge differ; free-function reason typing needs separate evidence |
 | Observation | `self-hosted/check/check.sio`: `checker_unobserved_cast_allowed`; `stdlib/epistemic/observe.sio`: `observe_with_prior` | `tests/run-pass/observe_pattern_ok.sio` | `tests/compile-fail/unobserved_no_observe.sio`; `tests/compile-fail/observe_print_boundary.sio`; `tests/compile-fail/observe_return_boundary.sio` | Declaration success does not execute Bayesian update; `observe_contraction.sio` is a separate unresolved route expectation |
 | First-order covariance | `self-hosted/ir/lower.sio`: `fo_emit_var_from_sens`, `lower_covariance_of_call_ref` | `tests/run-pass/gum_fo_correlation_and_call_variance_2776.sio`; `tests/run-pass/knowledge_runtime_rho.sio` | `tests/compile-fail/epistemic_index_must_refuse.sio` | Runtime index, rho-domain, full PSD, and multisource registration coverage remain open |
-| Exponential model override | `self-hosted/ir/lower.sio`: `fo_apply_transfer_kind`, `fo_emit_lognormal_var`, `fo_emit_lognormal_mean`, `fo_hess_is_clear` | `tests/run-pass/knowledge_exp_lognormal.sio` | No dedicated self-covariance, non-Gaussian-model, or tracking-toggle negative identified | Gaussian-exponent expressions replace tangent variance/quadratic mean on a register-state test; distribution and affinity are not certified |
+| Exponential without a declared law | `self-hosted/ir/lower.sio`: `fo_apply_transfer_kind`, `fo_emit_var_from_sens` | `tests/run-pass/knowledge_exp_lognormal.sio`, `gum_exp_lognormal_variance.sio`, `gum_variance_self_covariance.sio` | Lognormal moments written out in the first two and required to differ | No way yet to declare a Gaussian law and ask for the exact moments |
 | Calls and controls | `self-hosted/ir/lower.sio`: `fo_inline_call_variance_ex` | `tests/run-pass/gum_fo_across_call.sio`; `tests/run-pass/gum_fo_runtime_if_1706.sio`; `tests/run-pass/gum_fo_while_call.sio`; `tests/run-pass/gum_fo_for_loop_call.sio`; `tests/run-pass/gum_fo_match_call.sio`; `tests/run-pass/gum_fo_closure_call.sio` | Inline depth/body/budget and effectful-condition gaps in source; no single complete refusal fixture | Current fixtures supersede obsolete blanket known-failure wording; none executed here |
 | Returned Knowledge | `self-hosted/ir/lower.sio`: `fo_ctor_chain_apply`, `lower_direct_knowledge_call_variance_ref` | `tests/run-pass/knowledge_branded_return.sio`; `tests/run-pass/knowledge_returned_expr.sio`; `tests/run-pass/knowledge_direct_call_variance_issue2827.sio` | Unknown-return fixtures for issue 2504 | Stored variance, re-lowered sensitivities, and static annotations have different mechanisms |
 | Hessians | `self-hosted/ir/lower.sio`: `lower_hessian_of_call_ref`, `fo_apply_transfer_kind` | `tests/run-pass/epistemic_hessian_8inputs.sio`; `tests/run-pass/gum_so_analytic_hessian_two_points.sio`; `tests/run-pass/kl11_pow_fo_hessian.sio` | `scripts/ci/madaros_kl11_pow_fo_gate.sh` sabotage; `tests/compile-fail/epistemic_arity_must_refuse.sio` | Eight-source Hessian domain; no complete uncertain-exponent Hessian contract |
@@ -1085,7 +1059,7 @@ requirements silently added to the language:
 | How are correlations validated? | Runtime rho storage exists; full PSD is not enforced there | Invalid-rho and non-PSD-matrix refusals, zero-variance behavior, composite-expression semantics, and branch/state scope |
 | What calls preserve epistemic information? | Multiple bounded re-lowering/field/return mechanisms | Source-built differential receipts at caps, effectful branches, recursion, aliases, imports, and arbitrary unsupported calls |
 | What is higher-order uncertainty? | Hessian extraction and corrected means exist separately from first-order variance | Approved order/distribution model, non-Gaussian policy, remainder/validity boundaries, and independently reviewed nonzero-Hessian cases |
-| When may lognormal moments replace local propagation? | Exponential transfer uses absent Hessian registers and saved `FO_LOGN_*` state without a Gaussian certificate | Explicit model/affinity contract, variance/self-covariance coherence, nonlinear tracking-toggle and locally bound-expression witnesses |
+| When may lognormal moments replace local propagation? | Never implicitly: the override was removed in January 2027 | A named query for exact moments under a declared law |
 | May source compaction erase small uncertainty? | `combine_correlated` drops contributions below an absolute cutoff before residual accounting | Exact-zero/refusal/visible-approximation decision, unit-scale policy, and cutoff/rescaling/later-covariance witnesses |
 | What can expire? | Static date/duration/predicate subsumption exists | Clock origin, timestamp units, scope/mutation rules, monitoring semantics, and explicit runtime enforcement evidence |
 | Where are refinements enforced? | Ordinary E269, source expanders, and native-v2 row guards are different routes | Route-specific complete-obligation and exact-threshold receipts, no silent fallback, and a decision on unsupported shapes |
@@ -1121,7 +1095,7 @@ repair.
 
 | Review finding | Disposition and updated requirements | Remaining acceptance boundary |
 |---|---|---|
-| 1: omitted lognormal override | Accepted. `EPI-014`, `EPI-015`, `EPI-020`, and `EPI-021` distinguish affine/tangent propagation, syntactically activated Hessians, and distribution-specific variance/mean overrides. Catalog rows identify the override and `knowledge_exp_lognormal.sio`. | Gaussian/affinity certification, metric coherence, non-Gaussian and tracking-toggle/local-binding witnesses remain missing or unrun. |
+| 1: omitted lognormal override | Accepted, then resolved in January 2027 by removing the override. `EPI-015` and `EPI-021` state the first-order variance and the quadratic-surrogate mean. | A query for exact moments under a declared law does not exist. |
 | 2: below-cap source pruning | Accepted. `EPI-028` documents absolute-threshold removal without residual accounting, separately from capacity overflow; the catalog names `combine_correlated`. | Magnitude/identity preservation below/equal/above cutoff and after rescaling/covariance queries need a policy and unrun regressions. |
 | 3: sqrt2 exact-zero early return | Accepted. `EPI-041` limits reconstruction wording to the applicable branches and names correction/uncertainty erasure on the nominal-nonpositive branch; the catalog names `esqrt2`. | Direct-core domain cases and interpreter/bridge comparisons remain unrun; no semantic repair is claimed. |
 
@@ -1150,7 +1124,7 @@ conformance, or probabilistic calibration.
 | Both providers: the Gaussian reduction needs joint Gaussianity and the general quadratic moments need finite fourth moments with a fixed symmetric Hessian | Accepted as a clarification of the stated model. | `EPI-022` fixes deterministic finite coefficients, a deterministic symmetric `H`, and a centered perturbation; distinguishes joint Gaussianity from Gaussian marginals; and states finite component fourth moments for the general variance expression. |
 | xAI fallback: the general third-moment cross term is missing a factor two | Rejected. | `EPI-022` retains coefficient one and explains cancellation in `2 Cov(g^T delta, (1/2) delta^T H delta)`. An additional two would double-count the existing contraction. No compiler/source repair follows from the rejected suggestion. |
 
-The lognormal override's uncertified distribution/affinity assumption, source
+Source
 pruning, EISA sqrt domain loss, missing numerical regressions, and nonlinear
 remainder obligations remain open. Symbolic review does not close these
 implementation or scientific-accuracy boundaries. All existing EPI IDs and
