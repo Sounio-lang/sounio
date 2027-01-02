@@ -3181,49 +3181,6 @@ fn fo_field_sens_reset() with Mut {
     fo_ref_alias_reset()
     FO_CL_HEAD = None
     FO_LETCALL_HEAD = None
-    FO_LOGN_ACTIVE = 0
-    FO_LOGN_COUNT = 0
-}
-
-// Exact moments of exp(u) when u is affine in the gaussian channels.
-// FO_LOGN_ACTIVE is set by that exp and cleared when a later let consumes it.
-// The registers are the exponent value and its variance.
-var FO_LOGN_ACTIVE: i64 = 0
-var FO_LOGN_U: i64 = 0 - 1
-var FO_LOGN_V: i64 = 0 - 1
-var FO_LOGN_COUNT: i64 = 0
-var FO_LOGN_NAME: [Name; 64]
-var FO_LOGN_LU: [i64; 64] = [0 - 1; 64]
-var FO_LOGN_LV: [i64; 64] = [0 - 1; 64]
-
-fn fo_logn_note(name: Name, u: i64, v: i64) with Mut, Panic, Div {
-    if FO_LOGN_COUNT >= 64 { return }
-    var i: i64 = 0
-    while i < FO_LOGN_COUNT {
-        if ir_name_eq(FO_LOGN_NAME[i as usize], name) {
-            FO_LOGN_LU[i as usize] = u
-            FO_LOGN_LV[i as usize] = v
-            return
-        }
-        i = i + 1
-    }
-    FO_LOGN_NAME[FO_LOGN_COUNT as usize] = name
-    FO_LOGN_LU[FO_LOGN_COUNT as usize] = u
-    FO_LOGN_LV[FO_LOGN_COUNT as usize] = v
-    FO_LOGN_COUNT = FO_LOGN_COUNT + 1
-}
-
-fn fo_logn_activate(name: Name) with Mut, Panic, Div {
-    var i: i64 = 0
-    while i < FO_LOGN_COUNT {
-        if ir_name_eq(FO_LOGN_NAME[i as usize], name) {
-            FO_LOGN_ACTIVE = 1
-            FO_LOGN_U = FO_LOGN_LU[i as usize]
-            FO_LOGN_V = FO_LOGN_LV[i as usize]
-            return
-        }
-        i = i + 1
-    }
 }
 
 struct FoLetCallNode {
@@ -28897,61 +28854,6 @@ impl Lowerer {
         print("\n")
     }
 
-    fn fo_hess_is_clear(self) -> bool with Mut, Div {
-        var i: i64 = 0
-        while i < 2080 {
-            if (*self.so_hess).h[i as usize] >= 0 { return false }
-            i = i + 1
-        }
-        true
-    }
-
-    // Var(exp(u)) = exp(2u + v) * (exp(v) - 1), u affine, v = Var(u).
-    fn fo_emit_lognormal_var(self, u: i64, v: i64) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
-        var lo = self
-        let two = lo.emit_f64_const(2.0)
-        lo = two.0
-        let tp = lo.fresh_reg()
-        lo = tp.0
-        lo = lo.emit(ir_binop_typed(tp.1, two.1, BinaryOp::OpMul, u, true, true))
-        lo = lo.emit(ir_mark_float_reg(tp.1))
-        let sp = lo.fresh_reg()
-        lo = sp.0
-        lo = lo.emit(ir_binop_typed(sp.1, tp.1, BinaryOp::OpAdd, v, true, true))
-        lo = lo.emit(ir_mark_float_reg(sp.1))
-        let e2 = lo.fo_emit_math_call(make_name("exp"), sp.1)
-        lo = e2.0
-        let ev = lo.fo_emit_math_call(make_name("exp"), v)
-        lo = ev.0
-        let one = lo.emit_f64_const(1.0)
-        lo = one.0
-        let dm = lo.fresh_reg()
-        lo = dm.0
-        lo = lo.emit(ir_binop_typed(dm.1, ev.1, BinaryOp::OpSub, one.1, true, true))
-        lo = lo.emit(ir_mark_float_reg(dm.1))
-        let out = lo.fresh_reg()
-        lo = out.0
-        lo = lo.emit(ir_binop_typed(out.1, e2.1, BinaryOp::OpMul, dm.1, true, true))
-        lo = lo.emit(ir_mark_float_reg(out.1))
-        (lo, out.1)
-    }
-
-    // E[exp(u)] = exp(u + v/2).
-    fn fo_emit_lognormal_mean(self, u: i64, v: i64) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
-        var lo = self
-        let half = lo.emit_f64_const(0.5)
-        lo = half.0
-        let hp = lo.fresh_reg()
-        lo = hp.0
-        lo = lo.emit(ir_binop_typed(hp.1, half.1, BinaryOp::OpMul, v, true, true))
-        lo = lo.emit(ir_mark_float_reg(hp.1))
-        let sp = lo.fresh_reg()
-        lo = sp.0
-        lo = lo.emit(ir_binop_typed(sp.1, u, BinaryOp::OpAdd, hp.1, true, true))
-        lo = lo.emit(ir_mark_float_reg(sp.1))
-        lo.fo_emit_math_call(make_name("exp"), sp.1)
-    }
-
     fn fo_emit_math_call(self, nm: Name, argv: i64) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
         var lo = self
         let fid = lowerer_find_or_add_fn_id_mut(&! lo, nm)
@@ -29708,8 +29610,6 @@ impl Lowerer {
             if dname.len == 0 {
                 return (lo.fo_clear_expr_sens(), -1)
             }
-            // An untracked Hessian cannot certify an affine exponent.
-            let exp_affine = lo.so_enabled && ir_name_eq_lit(dname, "exp") && lo.fo_hess_is_clear()
             // SIO-146: same re-lowering hazard as kind 8 (exp(BinOp) evaluated
             // its argument twice). Bail when arg0 is not relower-safe.
             if !lower_expr_list_relower_safe(args) {
@@ -29858,13 +29758,6 @@ impl Lowerer {
             }
             var sZ: [i64; 64] = [-1; 64]
             lo = lo.fo_combine_sens_mul(sZ, s0, factor, factor)
-            if exp_affine && v0 >= 0 && argv >= 0 {
-                FO_LOGN_ACTIVE = 1
-                FO_LOGN_U = argv
-                FO_LOGN_V = v0
-                return lo.fo_emit_lognormal_var(argv, v0)
-            }
-            FO_LOGN_ACTIVE = 0
             return lo.fo_emit_var_from_sens()
         }
         // kind 3 add / 4 mul need arg1
@@ -32149,7 +32042,6 @@ impl Lowerer {
             FO_STEP_ARGH[i as usize] = hess[i as usize]
             i = i + 1
         }
-        FO_LOGN_ACTIVE = 0
         let zf = lo.emit_f64_const(0.0)
         lo = zf.0
         FO_STEP_ZERO = zf.1
@@ -32341,7 +32233,6 @@ impl Lowerer {
                 None => break
             }
         }
-        FO_LOGN_ACTIVE = 0
         let zf = lo.emit_f64_const(0.0)
         lo = zf.0
         FO_STEP_ZERO = zf.1
@@ -33845,7 +33736,6 @@ impl Lowerer {
             sR: lo.fo_snapshot_expr_sens(),
             hR: lo.so_snapshot_expr_hess(),
         }
-        FO_LOGN_ACTIVE = 0
         lo.lower_expr_variance_binary_combine_ref(e, &snaps)
     }
 
@@ -34092,7 +33982,6 @@ impl Lowerer {
         if (*e).kind == ExprKind::ExprIdent {
             let local_v = self.lookup_local_variance_reg((*e).name)
             if local_v >= 0 {
-                fo_logn_activate((*e).name)
                 // Prefer bound multi-channel sens; else seed a channel from σ².
                 var lo = self.fo_load_local_sens((*e).name).so_load_local_hess((*e).name)
                 if !lo.fo_expr_has_sens() {
@@ -34322,7 +34211,6 @@ impl Lowerer {
             }
             var lo = pair_in.0
             let vin = pair_in.1
-            FO_LOGN_ACTIVE = 0
             var hi: i64 = 0
             while hi < 2080 && lo.so_enabled {
                 let hk = (*lo.so_hess).h[hi as usize]
@@ -42380,10 +42268,6 @@ impl Lowerer {
         }
         lo.tg_note_struct_let(s.name, &s.expr)
         lo.tg_note_fn_alias(s.name, &s.expr)
-        if FO_LOGN_ACTIVE != 0 {
-            fo_logn_note(s.name, FO_LOGN_U, FO_LOGN_V)
-            FO_LOGN_ACTIVE = 0
-        }
         // #2827: the variance re-lowering just above walks the RHS again, and a
         // `k.value` inside it (`let z = k.value * 2.0`) sets the pending
         // variance/sensitivities a second time. Nothing in this statement
@@ -48444,7 +48328,6 @@ impl Lowerer {
 
     fn lower_second_order_mean_call_ref(self, args: &Option<Box<ExprList>>) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
         fo_require_uncertainty_tracking()
-        FO_LOGN_ACTIVE = 0
         match *args {
             Some(list) => {
                 // First-order mean: the expression evaluated at the seed means.
@@ -48545,9 +48428,6 @@ impl Lowerer {
                         oj = oj + 1
                     }
                     oi = oi + 1
-                }
-                if FO_LOGN_ACTIVE != 0 {
-                    return lo.fo_emit_lognormal_mean(FO_LOGN_U, FO_LOGN_V)
                 }
                 let dp = lo.fresh_reg()
                 lo = dp.0
