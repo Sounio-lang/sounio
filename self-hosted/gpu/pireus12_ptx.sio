@@ -1,0 +1,209 @@
+// Fast controller specialization. The first four logical fields are EMA,
+// followed by four dyad sums, four signed differences and optional evidence.
+// Use the same access description for liveness and load/store addressing.
+fn p12_coord(field: i64) -> i64 {
+    if field < 4 { return field }
+    if field >= 12 { return field - 4 }
+    let axis = field & 3
+    var i: i64 = 7
+    if axis == 0 { i = 6 }
+    if axis == 1 { i = 4 }
+    if axis == 2 { i = 5 }
+    if field >= 8 { return i ^ 9 }
+    i
+}
+
+pub fn p12_live(gate: bool) -> i64 {
+    var count: i64 = 12
+    if gate { count = 16 }
+    var mask: i64 = 0
+    var f: i64 = 0
+    while f < count {
+        let c = p12_coord(f)
+        if c < 0 || c >= 16 { return 0 }
+        mask = mask | (1 << c)
+        f = f + 1
+    }
+    mask
+}
+
+pub fn p12_rank(mask: i64, c: i64) -> i64 {
+    var i: i64 = 0
+    var rank: i64 = 0
+    while i < c {
+        rank = rank + ((mask >> i) & 1)
+        i = i + 1
+    }
+    rank
+}
+
+fn p12_address(mask: i64, field: i64, base: string) with IO {
+    print("mad.lo.u32 idx,B,"); print_int(p12_rank(mask,p12_coord(field))); println(",off;")
+    print("mul.wide.u32 delta,idx,4; add.u64 addr,delta,"); print(base); println(";")
+}
+
+fn p12_load(mask: i64, base: string, dst: string) with IO {
+    var i: i64 = 0
+    while i < 12 {
+        p12_address(mask,i,base)
+        print("ld.global.s32 "); print(dst); print_int(i); println(",[addr];")
+        i = i + 1
+    }
+}
+
+fn p12_store(mask: i64) with IO {
+    var i: i64 = 0
+    while i < 12 {
+        p12_address(mask,i,"state")
+        print("cvt.s32.s64 word,x"); print_int(i); println("; cvt.s64.s32 check,word;")
+        print("setp.ne.s64 bad,check,x"); print_int(i); println("; @bad atom.global.add.u32 tmp,[fail],1;")
+        println("st.global.u32 [addr],word;")
+        i = i + 1
+    }
+}
+
+// Decode both members before either one advances. Exact signed division
+// follows from the equal parity of the sum and difference in each dyad.
+fn p12_decode(src: string, dst: string) with IO {
+    var i: i64 = 0
+    while i < 4 {
+        let r = (i & 2) * 3 + (i & 1)
+        print("mov.b64 a,"); print(src); print_int(4+i); println(";")
+        print("mov.b64 b,"); print(src); print_int(8+i); println(";")
+        if (i & 1) == 0 { println("neg.s64 b,b;") }
+        print("add.s64 u,a,b; sub.s64 v,a,b; shr.s64 "); print(dst); print_int(r); println(",u,1;")
+        print("shr.s64 "); print(dst); print_int(r+3); println(",v,1;")
+        print("mov.b64 "); print(dst); print_int(3*i+2); print(","); print(src); print_int(i); println(";")
+        i = i + 1
+    }
+}
+
+fn p12_encode() with IO {
+    var i: i64 = 0
+    while i < 4 {
+        let r = (i & 2) * 3 + (i & 1)
+        print("mov.b64 a,y"); print_int(r); print("; mov.b64 b,y"); print_int(r+3); println(";")
+        print("add.s64 x"); print_int(i+4); println(",a,b;")
+        print("sub.s64 x"); print_int(i+8)
+        if (i & 1) == 0 { println(",b,a;") } else { println(",a,b;") }
+        print("mov.b64 x"); print_int(i); print(",y"); print_int(3*i+2); println(";")
+        i = i + 1
+    }
+}
+
+fn p12_drive(r: i64, t: i64) with IO {
+    print("mad.lo.u32 idx,B,"); print_int(9*r+t); println(",driveOff;")
+    println("mul.wide.u32 delta,idx,2; add.u64 addr,drive,delta;")
+}
+
+fn p12_init() with IO {
+    println("ld.param.u64 pool,[pPool]; mad.lo.u32 tmp,g,7,bank; rem.u32 tmp,tmp,26;")
+    println("div.u32 idx,bank,26; mad.lo.u32 idx,g,3,idx; and.b32 idx,idx,15;")
+    println("mad.lo.u32 idx,tmp,16,idx; mul.wide.u32 delta,idx,384; add.u64 pool,pool,delta;")
+    var r: i64 = 0
+    while r < 4 {
+        var q: i64 = 0
+        while q < 3 {
+            print("ld.global.s64 y"); print_int(3*r+q); print(",[pool+"); print_int(96*r+8*q); println("];")
+            q = q + 1
+        }
+        var t: i64 = 0
+        while t < 9 {
+            p12_drive(r,t)
+            print("ld.global.s64 a,[pool+"); print_int(96*r+24+8*t); println("];")
+            println("cvt.s32.s64 word,a; st.global.u16 [addr],word;")
+            t = t + 1
+        }
+        r = r + 1
+    }
+    // Zero the optional matched-stride padding. No padding in production.
+    println("mov.u32 tmp,12;")
+    println("PAD: setp.ge.u32 bad,tmp,stride; @bad bra FILLED;")
+    println("mad.lo.u32 idx,B,tmp,off; mul.wide.u32 delta,idx,4; add.u64 addr,state,delta;")
+    println("mov.u32 word,0; st.global.u32 [addr],word; add.u32 tmp,tmp,1; bra PAD; FILLED:")
+}
+
+fn p12_advance() with IO {
+    println("ld.param.u32 shock,[pShock]; rem.u32 target,bank,N;")
+    var r: i64 = 0
+    while r < 4 {
+        print("mad.lo.u32 tmp,g,4,"); print_int(r); println("; setp.eq.u32 hit,tmp,target;")
+        println("setp.ne.u32 bad,shock,0; and.pred hit,hit,bad;")
+        print("mov.s64 fast,y"); print_int(3*r); print("; mov.s64 v,y"); print_int(3*r+1)
+        print("; mov.s64 ema,y"); print_int(3*r+2); println(";")
+        p12_drive(r,0)
+        println("ld.global.s16 cap,[addr];")
+        var t: i64 = 1
+        while t <= 8 {
+            p12_drive(r,t)
+            println("ld.global.s16 err,[addr]; sub.s64 err,err,fast;")
+            if t == 1 { println("@hit add.s64 err,err,512;") }
+            println("abs.s64 mag,err; mul.lo.s64 lim,ema,3; shr.s64 lim,lim,8;")
+            println("max.s64 lim,lim,4; min.s64 lim,lim,128; setp.le.s64 small,mag,lim;")
+            println("add.s64 a,err,8; shr.s64 a,a,4; shl.b64 b,v,2; add.s64 b,b,err;")
+            println("add.s64 b,b,4; shr.s64 b,b,3; add.s64 fast,fast,v; selp.s64 v,a,b,small; add.s64 fast,fast,v;")
+            println("min.s64 mag,mag,cap; shl.b64 mag,mag,8; mul.lo.s64 ema,ema,63;")
+            println("add.s64 ema,ema,mag; add.s64 ema,ema,32; shr.s64 ema,ema,6;")
+            t = t + 1
+        }
+        print("mov.b64 y"); print_int(r*3); print(",fast; mov.b64 y"); print_int(r*3+1)
+        print(",v; mov.b64 y"); print_int(r*3+2); println(",ema;")
+        r = r + 1
+    }
+}
+
+fn p12_kernel(mask: i64, kind: i64) with IO {
+    if kind == 0 {
+        println(".visible .entry init2(.param .u64 pState,.param .u64 pDrive,.param .u64 pPool,.param .u32 pB,.param .u32 pStride,.param .u64 pFail) {")
+    } else if kind == 1 {
+        println(".visible .entry step2(.param .u64 pState,.param .u64 pDrive,.param .u32 pB,.param .u32 pStride,.param .u32 pN,.param .u32 pShock,.param .u64 pFail) {")
+    } else {
+        println(".visible .entry undo2(.param .u64 pState,.param .u64 pSnap,.param .u32 pB,.param .u32 pStride,.param .u32 pN,.param .u64 pFail) {")
+    }
+    println(".reg .b64 state,drive,pool,snap,fail,addr,delta,x<12>,y<12>,z<12>,a,b,u,v,fast,ema,mag,cap,lim,err,check;")
+    println(".reg .b32 bank,g,off,driveOff,idx,tmp,word,B,N,stride,target,shock; .reg .pred bad,hit,small;")
+    println("ld.param.u64 state,[pState]; ld.param.u64 fail,[pFail]; ld.param.u32 B,[pB]; ld.param.u32 stride,[pStride];")
+    println("mov.u32 idx,%ctaid.x; mov.u32 tmp,%ntid.x; mov.u32 bank,%tid.x; mad.lo.u32 bank,idx,tmp,bank;")
+    println("setp.lt.u32 bad,stride,12; @bad trap;")
+    if kind != 0 { println("ld.param.u32 N,[pN];") }
+    if kind == 2 {
+        println("ld.param.u64 snap,[pSnap]; rem.u32 target,bank,N; shr.u32 g,target,2; and.b32 target,target,3;")
+    } else {
+        println("ld.param.u64 drive,[pDrive]; div.u32 g,bank,B; rem.u32 bank,bank,B;")
+        println("mul.lo.u32 tmp,g,36; mad.lo.u32 driveOff,tmp,B,bank;")
+    }
+    println("mul.lo.u32 tmp,g,stride; mad.lo.u32 off,tmp,B,bank;")
+    if kind == 0 { p12_init() } else {
+        p12_load(mask,"state","x")
+        p12_decode("x","y")
+        if kind == 1 { p12_advance() } else {
+            p12_load(mask,"snap","x")
+            p12_decode("x","z")
+            var j: i64 = 0
+            while j < 12 {
+                print("setp.eq.u32 hit,target,"); print_int(j/3); print("; @hit mov.b64 y")
+                print_int(j); print(",z"); print_int(j); println(";")
+                j = j + 1
+            }
+        }
+    }
+    p12_encode()
+    p12_store(mask)
+    println("ret; }")
+}
+
+pub fn gpu_emit_pireus12(gate: bool) with IO, Mut, Panic, Div {
+    let mask = p12_live(gate)
+    if p12_rank(mask,16) != 12 || gate {
+        println("error: PIREUS-12 requires twelve distinct live coordinates and no gate")
+        panic("error: PIREUS-12 requires twelve distinct live coordinates and no gate")
+        return
+    }
+    println(".version 7.8")
+    println(".target sm_89")
+    println(".address_size 64")
+    print("// live mask "); print_int(mask); println("")
+    p12_kernel(mask,0)
+    p12_kernel(mask,1)
+    p12_kernel(mask,2)
+}
