@@ -14,7 +14,7 @@
 #SBATCH --nodelist=gpuorangefs-5860-proxmox
 #SBATCH --cpus-per-task=6
 #SBATCH --mem=96G
-#SBATCH --time=03:00:00
+#SBATCH --time=02:30:00
 #SBATCH --chdir=/tmp
 #SBATCH --output=/orangefs/training/sounio/gen2-gate-s35c-%j.log
 
