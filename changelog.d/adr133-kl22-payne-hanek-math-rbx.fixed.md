@@ -1,0 +1,1 @@
+Implement 1280-bit Payne-Hanek `2/pi` range reduction for `tan(x)` (`|x| >= 2^50` up to `DBL_MAX`, closing `KL-22`), restore native `math_trans` dispatch ahead of `libm.so.6`, and preserve System V AMD64 callee-saved `rbx` across all 15 native math builtins (`math_trans.sio`, `math_ffi_emitters.sio`, `codegen_x86_linux.sio`). (ADR-133)

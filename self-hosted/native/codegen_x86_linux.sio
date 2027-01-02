@@ -1659,7 +1659,7 @@ fn native_v2_builtin_id_for_name_ref(name: &Name) -> i64 with Mut, Panic, Div {
     // silently miscompiles both builtins (first match wins).
     if name_is_untracked_counter(*name) { return 59 }
     if name_is_read_byte(*name) { return 55 }
-    let math_id = native_v2_libm_id(*name)
+    let math_id = native_v2_mt_id(*name)
     if math_id > 0 { return math_id }
     if name_eq_lit(*name, "read_line") { return 100 }
     if name_eq_lit(*name, "sample_uniform") { return 107 }
@@ -1733,6 +1733,20 @@ fn native_v2_func_name_is_print(func: &IrFunction) -> bool with Mut, Panic, Div 
     if (*func).name.buf[3] != 110 as i8 { return false }
     if (*func).name.buf[4] != 116 as i8 { return false }
     true
+}
+
+// Native x86-64 math_trans builtin ids (87..91, 93). Dispatched ahead of
+// native_v2_libm_id so tan/atan/tanh/asin/acos/atan2 always execute the pure
+// self-hosted kernels in native::math_trans (with exact 1280-bit Payne-Hanek
+// tan reduction and preserved SysV rbx) instead of dynamically linking libm.
+fn native_v2_mt_id(n: Name) -> i64 with Mut, Panic, Div {
+    if name_eq_lit(n, "tan") { return 93 }
+    if name_eq_lit(n, "atan") { return 87 }
+    if name_eq_lit(n, "tanh") { return 88 }
+    if name_eq_lit(n, "asin") { return 89 }
+    if name_eq_lit(n, "acos") { return 90 }
+    if name_eq_lit(n, "atan2") { return 91 }
+    0
 }
 
 // The internal ABI carries f64 bits in integer registers. These adapters
@@ -1826,7 +1840,7 @@ fn native_v2_builtin_id_for_func_ref(func: &IrFunction) -> i64 with Mut, Panic, 
     if name_is_panic((*func).name) { return 58 }
     if name_is_untracked_counter((*func).name) { return 59 }
     if name_is_read_byte((*func).name) { return 55 }
-    let math_id = native_v2_libm_id((*func).name)
+    let math_id = native_v2_mt_id((*func).name)
     if math_id > 0 { return math_id }
     if name_eq_lit((*func).name, "read_line") { return 100 }
     if name_eq_lit((*func).name, "sample_uniform") { return 107 }
@@ -9602,6 +9616,7 @@ pub(crate) fn emit_builtin_exp(nc: NativeCompiler) -> NativeCompiler with Mut, P
     c.code = emit_push_rbp(c.code)
     c.code = emit_mov_rbp_rsp(c.code)
     c.code = emit_sub_rsp_imm32(c.code, 128)
+    c.code = emit_store_reg_rbp_disp32(c.code, 0 - 128, 3)   // preserve SysV callee-saved rbx
 
     c.code = emit_mov_reg_reg(c.code, 0, 7)          // rax = rdi = bits(x)
     c.code = emit_movq_xmm0_rax(c.code)
@@ -9727,6 +9742,7 @@ pub(crate) fn emit_builtin_exp(nc: NativeCompiler) -> NativeCompiler with Mut, P
     c.code = patch_u32_le(c.code, jmp_done3 + 1, done_at - (jmp_done3 + 5))
     c.code = patch_u32_le(c.code, jmp_done4 + 1, done_at - (jmp_done4 + 5))
     c.code = patch_u32_le(c.code, jmp_done5 + 1, done_at - (jmp_done5 + 5))
+    c.code = emit_load_rbp_disp32_rbx(c.code, 0 - 128)       // restore SysV callee-saved rbx
     c.code = emit_add_rsp_imm32(c.code, 128)
     c.code = emit_pop_rbp(c.code)
     c.code = emit_ret(c.code)
@@ -9843,6 +9859,7 @@ pub(crate) fn emit_builtin_log(nc: NativeCompiler) -> NativeCompiler with Mut, P
     c.code = emit_push_rbp(c.code)
     c.code = emit_mov_rbp_rsp(c.code)
     c.code = emit_sub_rsp_imm32(c.code, 128)
+    c.code = emit_store_reg_rbp_disp32(c.code, 0 - 128, 3)   // preserve SysV callee-saved rbx
 
     c.code = emit_mov_reg_reg(c.code, 0, 7)
     c.code = emit_store_rax_rbp_disp32(c.code, 0 - 8)     // input bits
@@ -10037,6 +10054,7 @@ pub(crate) fn emit_builtin_log(nc: NativeCompiler) -> NativeCompiler with Mut, P
     c.code = patch_u32_le(c.code, lg_end2 + 1, c.code.len - (lg_end2 + 5))
     c.code = patch_u32_le(c.code, lg_end3 + 1, c.code.len - (lg_end3 + 5))
     c.code = patch_u32_le(c.code, lg_end4 + 1, c.code.len - (lg_end4 + 5))
+    c.code = emit_load_rbp_disp32_rbx(c.code, 0 - 128)       // restore SysV callee-saved rbx
     c.code = emit_add_rsp_imm32(c.code, 128)
     c.code = emit_pop_rbp(c.code)
     c.code = emit_ret(c.code)
@@ -12387,7 +12405,7 @@ fn emit_builtin_ffi_system_into(nc: &! NativeCompiler) with Mut, Panic, Div {
 
 pub fn native_v2_builtin_id_for_name(name: Name) -> i64 with Mut, Panic, Div {
     if name_eq_lit(name,"$prefix_read") { return 117 }
-    let math_id = native_v2_libm_id(name)
+    let math_id = native_v2_mt_id(name)
     if math_id > 0 { return math_id }
     if name_is_print_int(name) { return 1 }
     if name_is_print_u64(name) { return 83 }

@@ -224,8 +224,8 @@ def emit_emitter(K, d2b, *, fname, kernel, spec, nargs, ntemps, frame,
         L.append("// emit_builtin_ffi_sqrt). The result goes back in")
     L.append("// rax the same way, via movq.")
     L.append("//")
-    L.append("// GPRs the kernel clobbers: rax, rbx, rcx, rdx, rsi. rbx is not preserved,")
-    L.append("// matching emit_builtin_exp, which clobbers it the same way.")
+    L.append("// GPRs the kernel clobbers: rax, rcx, rdx, rsi. Callee-saved rbx is")
+    L.append("// preserved at [rbp-%d]." % frame)
     L.append("pub fn emit_builtin_%s(nc: NativeCompiler) -> NativeCompiler with Mut, Panic, Div {"
              % fname)
     L.append("    var c = nc")
@@ -236,6 +236,7 @@ def emit_emitter(K, d2b, *, fname, kernel, spec, nargs, ntemps, frame,
     L.append("    c.code = emit_push_rbp(c.code)")
     L.append("    c.code = emit_mov_rbp_rsp(c.code)")
     L.append("    c.code = emit_sub_rsp_imm32(c.code, %d)" % frame)
+    L.append("    c.code = emit_store_reg_rbp_disp32(c.code, 0 - %d, 3)  // save rbx" % frame)
     L.append("")
     L.append("    c.code = emit_mov_reg_reg(c.code, 0, 7)              // rax = rdi = bits(x)")
     L.append("    c.code = emit_store_rax_rbp_disp32(c.code, 0 - %d)" % slots["xs"])
@@ -255,6 +256,7 @@ def emit_emitter(K, d2b, *, fname, kernel, spec, nargs, ntemps, frame,
     L.append("    // ---- epilogue -----------------------------------------------------")
     L.append("    c.code = emit_movsd_xmm0_rbp_disp32(c.code, 0 - %d)" % slots["out"])
     L.append("    c.code = emit_movq_rax_xmm0(c.code)                  // movq rax, xmm0")
+    L.append("    c.code = emit_load_rbp_disp32_rbx(c.code, 0 - %d)    // restore rbx" % frame)
     L.append("    c.code = emit_add_rsp_imm32(c.code, %d)" % frame)
     L.append("    c.code = emit_pop_rbp(c.code)")
     L.append("    c.code = emit_ret(c.code)")
@@ -327,12 +329,12 @@ def build():
     lines.extend(emit_emitter(
         K, d2b,
         fname="ffi_pow", kernel="mf_pow", spec=POW_RODATA,
-        nargs=2, ntemps=72, frame=1024, header=POW_HEADER))
+        nargs=2, ntemps=72, frame=1040, header=POW_HEADER))
     lines.append("")
     lines.extend(emit_emitter(
         K, d2b,
         fname="ffi_tgamma", kernel="mf_tgamma", spec=TGAMMA_RODATA,
-        nargs=1, ntemps=100, frame=1280, header=TGAMMA_HEADER))
+        nargs=1, ntemps=100, frame=1296, header=TGAMMA_HEADER))
     lines.append("")
     return "\n".join(lines)
 

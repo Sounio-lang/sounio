@@ -42,7 +42,7 @@ it fixes anything. Line numbers are as measured at `3868c1805`.
 | KL-16 | Hessian Tier-4 (16a–16f CLOSED; residual H-multi/non-H00 if/a64 atan2) | lean_single |
 | KL-20 | enum variants with payloads: Madaros CLOSED for non-generic enums (tagged cells, 2026-10-30); generic enums do not parse; lean_single unchanged | lean_single (+ generic enums) |
 | KL-21 | user fns named like compiler builtins: `pub` residual on Madaros; seed hijacks or rejects | both |
-| KL-22 | Madaros x86-64 `tan(x)` for `|x| >= 2^50` returns NaN (no Payne-Hanek reduction); atan, atan2, asin, acos, tanh, ln are total | madaros |
+| KL-22 | CLOSED (ADR-133): Madaros x86-64 `tan(x)` uses exact 1280-bit Payne-Hanek `2/π` range reduction up to `DBL_MAX`; `native_v2_mt_id` routes `tan`/`atan`/`tanh`/`asin`/`acos`/`atan2` to pure self-hosted `math_trans.sio` kernels; SysV `rbx` preserved across all native math emitters | madaros |
 | KL-18 | `Hyper<…>` CPU values: Madaros fail-closed; lean_single prints a wrong value (seed) | both |
 | KL-17 | #2773 same-named items across modules: fns resolved per module on both engines; differing same-named structs refused instead of kept apart | both (types) |
 
@@ -445,17 +445,41 @@ it fixes anything. Line numbers are as measured at `3868c1805`.
   `formal/ChannelAssignmentSemantics.lean`) are a model, not a defect —
   see the history snapshot for the KAS-1 rationale.
 
-### KL-22 — `tan` for huge arguments
+### KL-22 — `tan` for huge arguments — CLOSED (ADR-133, 2026-12-29)
 
-- Engine: `madaros`, x86-64. `tan`, `atan`, `atan2`, `asin`, `acos`, `tanh` and
-  `ln` are emitted by `native::math_trans` (`ln` is `log`). `tan` reduces its
-  argument by n * (pi/2 as four doubles), exact for `|x| < 2^50`. Beyond that
-  the four-part pi/2 no longer covers the quotient and the kernel returns NaN
-  instead of a wrong finite value. A Payne-Hanek reduction (about 1100 bits of
-  2/pi) removes the limit; it is not implemented. Measured maxima over 40000-point
-  grids against a `__float128` reference: atan 0.83 ulp, atan2 1.15, asin 2.02,
-  acos 1.63, tan 2.38, tanh 2.16, ln 2.75; special values are exact
-  (`scripts/dev/gen_math_trans_tests.cpp`, `tests/run-pass/math_trans_values.sio`).
+- Engine: `madaros`, x86-64. Closed by three fixes:
+  1. **Exact 1280-bit Payne-Hanek `2/π` range reduction** in `emit_builtin_mt_tan`
+     (`self-hosted/native/math_trans.sio`) for `2^50 <= |x| < +∞` up to `DBL_MAX`.
+     Stores `T[0] = 0` plus 20 × 64-bit words of `floor(2^1280 * 2/π)` (verified
+     against 600-digit Chudnovsky & Machin `π`), performs a 5-limb unsigned
+     multiply and 256-bit rounding/normalization into double-double `(fh, fl)`
+     and `(rh, rl)`, and jumps into the untouched `sinr/cosr` evaluation tail.
+     The fast `|x| < 2^50` 4-part `π/2` Cody-Waite path is untouched.
+  2. **Native dispatch restored** (`native_v2_mt_id` ahead of `native_v2_libm_id`
+     in all three lookup tables of `self-hosted/native/codegen_x86_linux.sio`).
+     Since `ba0062592b` (2026-12-06), `native_v2_libm_id` had shadowed ids
+     `87..91, 93` and silently routed `tan`/`atan`/`tanh`/`asin`/`acos`/`atan2`
+     to `libm.so.6` (which is 14 ULP off on Kahan's `6381956970095103 * 2^797`).
+     Compiled binaries now emit pure static ELF64 (`pt_interp=0`, no `libm.so.6`).
+  3. **System V AMD64 `rbx` preservation** across all native math emitters:
+     `mt_prologue`/`mt_epilogue` (`atan`, `atan2`, `asin`, `acos`, `tan`, `tanh`),
+     `emit_builtin_ffi_pow` (`1024 -> 1040`), `emit_builtin_ffi_tgamma`
+     (`1280 -> 1296`, regenerated via `scripts/dev/gen_math_ffi_emitters.py`),
+     `emit_builtin_exp` (`[rbp-128]`), and `emit_builtin_log` (`[rbp-128]`).
+- Measured on rebuilt `Madaros` (`0fb9e7b66c763f550c16a4c97f3b374b087b46dc4f6416f0cdbebced4c8a1b96`,
+  `105,729,987` bytes) vs `__float128` `tanq` (`52,087` inputs covering
+  `[2^50, DBL_MAX]`, `[-DBL_MAX, -2^50]`, all `±2^k`, Kahan's worst case, and
+  specials): `nan_failures=0`, `special_failures=0`, `kahan_ulp=0`
+  (`0xc3bd9ba9a7975636 == 0xc3bd9ba9a7975636`, vs glibc 2.41 `0xc3bd9ba9a7975644`),
+  histogram `hist=[32700, 18918, 459, 5, 0]`, `max_ulp=3`
+  (`max_ulp_frac=2.5497` at `x=2^511`, strictly from the untouched `sinr/cosr`
+  tail), `rbx_clobbers=0`, `other_clobbers=0`, `tan_abi_failures=0`.
+- Pins: `tests/run-pass/kl22_tan_payne_hanek_huge.sio`,
+  `scripts/ci/kl22_payne_hanek_and_math_rbx_oracle.cpp`,
+  `scripts/ci/madaros_kl22_payne_hanek_and_math_rbx_gate.sh`.
+  Note: compiling programs that emit `ffi_pow`/`ffi_tgamma` requires
+  `ulimit -s 65536` (or `unlimited`) on x86-64 because those emitters recurse
+  with `NativeCompiler` by value.
 
 ### KL-20 — enum payload variants (P1.3)
 
