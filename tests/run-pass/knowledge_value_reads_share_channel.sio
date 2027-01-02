@@ -1,0 +1,71 @@
+//@ run-pass
+//@ requires: madaros
+//@ description: two `.value` reads of one Knowledge binding are one source (GUM, h = 1.78 +/- 0.01: u(h+h)=0.02, u(h-h)=0, u(h*h)=2*1.78*0.01=0.0356, u(h/h)=0)
+//@ expect-stdout: p_add=0.020000
+//@ expect-stdout: p_sub=0.000000
+//@ expect-stdout: p_mul=0.035600
+//@ expect-stdout: p_div=0.000000
+//@ expect-stdout: p_two=0.014142
+//@ expect-stdout: p_branch_skipped=0.020000
+//@ expect-stdout: p_locals=0.000000
+//@ expect-stdout: c_add=0.020000
+//@ expect-stdout: c_sub=0.000000
+//@ expect-stdout: c_mul=0.035600
+//@ expect-stdout: c_div=0.000000
+//@ expect-stdout: KNOWLEDGE_SHARED_CHANNEL_OK
+//
+// Before the fix every `.value` read of a Knowledge parameter, or of a local
+// bound to a call returning measure(..), loaded the variance into a fresh
+// register, and each register was seeded as an independent source:
+// h+h and h-h both read 0.014142, h*h 0.025173, h/h 0.007945.
+
+fn src() -> Knowledge<f64> with Epistemic {
+    measure(1.78, uncertainty: 0.01)
+}
+
+fn close(a: f64, b: f64) -> bool {
+    let d = a - b
+    d < 1.0e-9 && d > 0.0 - 1.0e-9
+}
+
+fn check(label: string, got: f64, want: f64) -> i64 with IO {
+    print(label)
+    print_f64(got)
+    print("\n")
+    if close(got, want) { 0 } else { 1 }
+}
+
+fn params(h: Knowledge<f64>, g: Knowledge<f64>, pick: bool) -> i64 with IO, Mut, Div, Panic, Alloc, Epistemic {
+    var fails: i64 = 0
+    fails = fails + check("p_add=", uncertainty_of(h.value + h.value), 0.02)
+    fails = fails + check("p_sub=", uncertainty_of(h.value - h.value), 0.0)
+    fails = fails + check("p_mul=", uncertainty_of(h.value * h.value), 0.0356)
+    fails = fails + check("p_div=", uncertainty_of(h.value / h.value), 0.0)
+    // two separate measurements stay independent: sqrt(2) * 0.01
+    fails = fails + check("p_two=", uncertainty_of(h.value - g.value), 0.01414213562373095)
+    // a read inside a branch that does not run must not leave later reads
+    // depending on a register that was never loaded
+    if pick {
+        fails = fails + check("p_branch_taken=", uncertainty_of(g.value), 0.01)
+    }
+    fails = fails + check("p_branch_skipped=", uncertainty_of(g.value + g.value), 0.02)
+    let x = h.value
+    let y = h.value
+    fails = fails + check("p_locals=", uncertainty_of(x - y), 0.0)
+    fails
+}
+
+fn main() -> i32 with IO, Mut, Div, Panic, Alloc, Epistemic {
+    var fails: i64 = params(measure(1.78, uncertainty: 0.01), measure(1.78, uncertainty: 0.01), false)
+    let h = src()
+    fails = fails + check("c_add=", uncertainty_of(h.value + h.value), 0.02)
+    fails = fails + check("c_sub=", uncertainty_of(h.value - h.value), 0.0)
+    fails = fails + check("c_mul=", uncertainty_of(h.value * h.value), 0.0356)
+    fails = fails + check("c_div=", uncertainty_of(h.value / h.value), 0.0)
+    if fails != 0 {
+        println("KNOWLEDGE_SHARED_CHANNEL_FAIL")
+        return 1
+    }
+    println("KNOWLEDGE_SHARED_CHANNEL_OK")
+    0
+}
