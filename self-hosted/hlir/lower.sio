@@ -14,8 +14,10 @@
 //   Source -> Lexer -> Parser -> AST -> Check -> [HIR] -> **HLIR** -> Backend
 
 use hlir::opt_strategy::*
-use hlir::builder::{hlir_builder_add_param, hlir_builder_bind_var, hlir_builder_bind_var_with_slot, hlir_builder_current_block, hlir_builder_emit, hlir_builder_emit_alloca, hlir_builder_emit_binary, hlir_builder_emit_branch, hlir_builder_emit_call_direct, hlir_builder_emit_cast, hlir_builder_emit_cond_branch, hlir_builder_emit_const_bool, hlir_builder_emit_const_float, hlir_builder_emit_const_int, hlir_builder_emit_get_element_ptr, hlir_builder_emit_get_field_ptr, hlir_builder_emit_load, hlir_builder_emit_return, hlir_builder_emit_return_void, hlir_builder_emit_select, hlir_builder_emit_store, hlir_builder_emit_unary, hlir_builder_emit_xor_convolution, hlir_builder_enter_scope, hlir_builder_exit_scope, hlir_builder_finish, hlir_builder_fresh_block, hlir_builder_fresh_value, hlir_builder_lookup_slot, hlir_builder_lookup_var, hlir_builder_new, hlir_builder_set_current_block, hlir_builder_set_terminator, hlir_module_builder_add_function, hlir_module_builder_add_global, hlir_module_builder_add_typedef, hlir_module_builder_finish, hlir_module_builder_fresh_func_id, hlir_module_builder_new}
-use hlir::ir::{hlir_cayley_dickson_xor_convolution, hlir_const_null, hlir_const_string, hlir_const_unit, hlir_empty_name, hlir_function_add_effect, hlir_function_lookup_local_type, hlir_function_register_local, hlir_global_new, hlir_instr_const, hlir_instr_copy, hlir_instr_extract_value, hlir_instr_insert_value, hlir_instr_new, hlir_name_eq, hlir_name_from_str, hlir_phi_entry_empty, hlir_term_unreachable, hlir_type_array, hlir_type_bool, hlir_type_contest, hlir_type_f32, hlir_type_f64, hlir_type_i16, hlir_type_i32, hlir_type_i64, hlir_type_i8, hlir_type_knowledge, hlir_type_octonion, hlir_type_ptr, hlir_type_robust, hlir_type_sedenion, hlir_type_u16, hlir_type_u32, hlir_type_u64, hlir_type_u8, hlir_type_validated, hlir_type_void, hlir_typedef_struct}
+use lexer::span::{Span}
+use parser::parser::{mk_expr}
+use hlir::builder::{hlir_builder_add_param, hlir_builder_bind_var, hlir_builder_bind_var_with_slot, hlir_builder_current_block, hlir_builder_emit, hlir_builder_emit_alloca, hlir_builder_emit_binary, hlir_builder_emit_branch, hlir_builder_emit_call_direct, hlir_builder_emit_cast, hlir_builder_emit_cond_branch, hlir_builder_emit_const_bool, hlir_builder_emit_const_float, hlir_builder_emit_const_int, hlir_builder_emit_get_element_ptr, hlir_builder_emit_get_field_ptr, hlir_builder_emit_load, hlir_builder_emit_return, hlir_builder_emit_return_void, hlir_builder_emit_select, hlir_builder_emit_store, hlir_builder_emit_unary, hlir_builder_emit_xor_convolution, hlir_builder_enter_scope, hlir_builder_exit_scope, hlir_builder_finish, hlir_builder_fresh_block, hlir_builder_fresh_value, hlir_builder_lookup_slot, hlir_builder_lookup_slot_type, hlir_builder_lookup_var, hlir_builder_new, hlir_builder_set_current_block, hlir_builder_set_terminator, hlir_module_builder_add_function, hlir_module_builder_add_global, hlir_module_builder_add_typedef, hlir_module_builder_finish, hlir_module_builder_fresh_func_id, hlir_module_builder_new}
+use hlir::ir::{hlir_cayley_dickson_xor_convolution, hlir_const_null, hlir_const_string, hlir_const_unit, hlir_empty_name, hlir_function_add_effect, hlir_function_lookup_local_type, hlir_function_register_local, hlir_global_new, hlir_instr_const, hlir_instr_copy, hlir_instr_extract_value, hlir_instr_insert_value, hlir_instr_new, hlir_name_eq, hlir_name_from_str, hlir_phi_entry_empty, hlir_switch_case_empty, hlir_term_switch, hlir_term_unreachable, HlirSwitchCase, hlir_type_array, hlir_type_bool, hlir_type_contest, hlir_type_f32, hlir_type_f64, hlir_type_i16, hlir_type_i32, hlir_type_i64, hlir_type_i8, hlir_type_knowledge, hlir_type_octonion, hlir_type_ptr, hlir_type_robust, hlir_type_sedenion, hlir_type_u16, hlir_type_u32, hlir_type_u64, hlir_type_u8, hlir_type_validated, hlir_type_void, hlir_typedef_struct}
 
 // ============================================================================
 // Constants
@@ -830,14 +832,14 @@ pub fn hlir_lower_insert_value(state: HlirLowerState, base_val: i64, insert_val:
 pub fn hlir_lower_let(state: HlirLowerState, name: string, ty: HlirType, init_val: i64) -> HlirLowerState with Mut, Panic, Div, Alloc {
     var s = state
     let var_name = hlir_name_from_str(name)
-    s.builder = hlir_builder_bind_var(s.builder, var_name, init_val)
+    s.builder = hlir_builder_bind_var(s.builder, var_name, init_val, ty)
     s
 }
 
 // Lower a `let` binding using an HlirName directly.
 pub fn hlir_lower_let_named(state: HlirLowerState, name: HlirName, ty: HlirType, init_val: i64) -> HlirLowerState with Mut, Alloc {
     var s = state
-    s.builder = hlir_builder_bind_var(s.builder, name, init_val)
+    s.builder = hlir_builder_bind_var(s.builder, name, init_val, ty)
     s
 }
 
@@ -858,7 +860,7 @@ pub fn hlir_lower_var(state: HlirLowerState, name: string, ty: HlirType, init_va
     s.builder = hlir_builder_emit_store(s.builder, slot, init_val)
     // Bind name to the slot (not the value) for later load/store
     let var_name = hlir_name_from_str(name)
-    s.builder = hlir_builder_bind_var_with_slot(s.builder, var_name, init_val, slot)
+    s.builder = hlir_builder_bind_var_with_slot(s.builder, var_name, init_val, slot, ty)
     s
 }
 
@@ -872,7 +874,7 @@ pub fn hlir_lower_var_named(state: HlirLowerState, name: HlirName, ty: HlirType,
     // Store the initial value
     s.builder = hlir_builder_emit_store(s.builder, slot, init_val)
     // Bind name to the slot for later load/store
-    s.builder = hlir_builder_bind_var_with_slot(s.builder, name, init_val, slot)
+    s.builder = hlir_builder_bind_var_with_slot(s.builder, name, init_val, slot, ty)
     s
 }
 
@@ -911,8 +913,17 @@ pub fn hlir_lower_assign_named(state: HlirLowerState, name: HlirName, val: i64) 
 // Statement lowering — variable read
 // ============================================================================
 
+// Type a read out of `name` produces. A `var` slot carries its declared type; anything
+// else is a direct SSA read where the type is unused, so i64 keeps the old behaviour.
+fn hlir_lower_read_var_type(state: HlirLowerState, name: HlirName) -> HlirType {
+    if hlir_builder_lookup_slot(state.builder, name) == HLIR_INVALID_VALUE {
+        return hlir_type_i64()
+    }
+    let ty = hlir_builder_lookup_slot_type(state.builder, name)
+    if ty.kind == HlirTypeKind::HlirTypeVoid { hlir_type_i64() } else { ty }
+}
+
 // Read the current value of a variable. For mutable vars, loads from the alloca slot.
-// For immutable bindings, returns the bound SSA value directly.
 pub fn hlir_lower_read_var(state: HlirLowerState, name: string, ty: HlirType) -> (HlirLowerState, i64) with Mut, Panic, Div {
     var s = state
     let var_name = hlir_name_from_str(name)
@@ -2041,7 +2052,7 @@ pub fn hlir_scope_pop(state: HlirLowerState) -> HlirLowerState with Mut {
 pub fn hlir_scope_insert(state: HlirLowerState, name_hash: i64, value_id: i64) -> HlirLowerState with Mut, Panic, Div, Alloc {
     var s = state
     let pseudo_name = hlir_name_from_str("v_" ++ hlir_i64_to_string(name_hash))
-    s.builder = hlir_builder_bind_var(s.builder, pseudo_name, value_id)
+    s.builder = hlir_builder_bind_var(s.builder, pseudo_name, value_id, hlir_type_void())
     s
 }
 
@@ -2457,13 +2468,166 @@ fn hlir_gpu_axis_flat_name(e: Expr) -> string with Mut, Panic, Div, Alloc {
     ""
 }
 
+// Classification of a match's arms, collected before any block is created because the
+// switch terminator needs every target up front.
+struct HlirMatchPlan {
+    kinds: [i64; 64],   // 1 = wildcard, 2 = literal
+    vals: [i64; 64],    // literal value for kind 2
+    count: i64,
+    wildcard: i64,      // arm index of the wildcard, or -1
+    bad: bool,          // an arm shape this lowering does not handle
+}
+
+fn hlir_match_plan_new() -> HlirMatchPlan {
+    HlirMatchPlan { kinds: [0; 64], vals: [0; 64], count: 0, wildcard: 0 - 1, bad: false }
+}
+
+fn hlir_match_plan_walk(plan: &!HlirMatchPlan, arms: Option<Box<MatchArmList>>) with Mut {
+    match arms {
+        Some(l) => {
+            let a = (*l).head
+            match a.guard {
+                Some(_) => { plan.bad = true }
+                None => {}
+            }
+            if plan.count >= 64 {
+                plan.bad = true
+            } else {
+                let i = plan.count
+                if a.pattern.kind == PatternKind::PatWildcard {
+                    plan.kinds[i as usize] = 1
+                    plan.wildcard = i
+                } else if a.pattern.kind == PatternKind::PatIntLit {
+                    plan.kinds[i as usize] = 2
+                    plan.vals[i as usize] = a.pattern.int_val
+                } else if a.pattern.kind == PatternKind::PatBoolTrue {
+                    plan.kinds[i as usize] = 2
+                    plan.vals[i as usize] = 1
+                } else if a.pattern.kind == PatternKind::PatBoolFalse {
+                    plan.kinds[i as usize] = 2
+                    plan.vals[i as usize] = 0
+                } else {
+                    // Binding, enum, struct, tuple, or, string.
+                    plan.bad = true
+                }
+            }
+            plan.count = plan.count + 1
+            hlir_match_plan_walk(plan, (*l).tail)
+        }
+        None => {}
+    }
+}
+
+// Lower a `match` on literal patterns (int / bool) with an optional wildcard arm.
+// Each arm gets a block, dispatch is a switch terminator, and the arm values merge
+// through a phi. Guards, bindings and compound patterns refuse (fail closed).
 pub fn hlir_lower_match(state: HlirLowerState, scrutinee: i64, arms: Option<Box<MatchArmList>>) -> (HlirLowerState, i64) with Mut, Panic, Div, Alloc {
-    // This used to lower the FIRST arm's body unconditionally ("minimal bridge"):
-    // no comparison, no other arm, so every thread ran arm 0. Pattern dispatch is
-    // not wired (match_begin/match_merge are unused), so a match is a lowering
-    // error until it is.
-    let _unused_arms = arms
-    (hlir_lower_refuse_named(state, 1), HLIR_INVALID_VALUE)
+    var s = state
+    var plan = hlir_match_plan_new()
+    hlir_match_plan_walk(&!plan, arms)
+    if plan.bad || plan.count == 0 {
+        return (hlir_lower_refuse_named(s, 1), HLIR_INVALID_VALUE)
+    }
+
+    // One block per arm, then the merge block.
+    var arm_blocks: [i64; 64] = [0 - 1; 64]
+    var i: i64 = 0
+    while i < plan.count {
+        let bp = hlir_lower_new_block(s, "match.arm")
+        s = bp.0
+        arm_blocks[i as usize] = bp.1
+        i = i + 1
+    }
+    let mp = hlir_lower_new_block(s, "match.merge")
+    s = mp.0
+    let merge_block = mp.1
+
+    // Dispatch. A missing wildcard falls through to the merge block.
+    var cases: [HlirSwitchCase; 256] = [hlir_switch_case_empty(); 256]
+    var case_count: i64 = 0
+    i = 0
+    while i < plan.count {
+        if plan.kinds[i as usize] == 2 {
+            cases[case_count as usize] = HlirSwitchCase {
+                value: plan.vals[i as usize],
+                target: arm_blocks[i as usize],
+            }
+            case_count = case_count + 1
+        }
+        i = i + 1
+    }
+    let default_block = if plan.wildcard >= 0 { arm_blocks[plan.wildcard as usize] } else { merge_block }
+    s.builder = hlir_builder_set_terminator(s.builder, hlir_term_switch(scrutinee, default_block, cases, case_count))
+
+    // Arm bodies.
+    var arm_vals: [i64; 64] = [HLIR_INVALID_VALUE; 64]
+    var arm_exits: [i64; 64] = [0 - 1; 64]
+    i = 0
+    while i < plan.count {
+        s = hlir_lower_switch_to_block(s, arm_blocks[i as usize])
+        arm_exits[i as usize] = hlir_lower_current_block(s)
+        let body_pair = hlir_lower_expr(s, hlir_match_arm_body(arms, i))
+        s = body_pair.0
+        arm_vals[i as usize] = body_pair.1
+        s = hlir_lower_branch(s, merge_block)
+        i = i + 1
+    }
+
+    // Merge. A value match gets a phi over the arm values.
+    s = hlir_lower_switch_to_block(s, merge_block)
+    var ty = hlir_type_void()
+    i = 0
+    while i < plan.count {
+        if ty.kind == HlirTypeKind::HlirTypeVoid {
+            ty = hlir_lower_value_type(s, arm_vals[i as usize])
+        }
+        i = i + 1
+    }
+    if ty.kind == HlirTypeKind::HlirTypeVoid {
+        return (s, HLIR_INVALID_VALUE)
+    }
+    let val_pair = hlir_builder_fresh_value(s.builder)
+    s.builder = val_pair.0
+    let phi_result = val_pair.1
+    s.builder.func = hlir_function_register_local(s.builder.func, phi_result, ty)
+    var phi_instr = hlir_instr_new(HLIR_OP_PHI)
+    phi_instr.result = phi_result
+    phi_instr.ty = ty
+    var pc: i64 = 0
+    i = 0
+    while i < plan.count {
+        if arm_vals[i as usize] != HLIR_INVALID_VALUE {
+            phi_instr.phi_incoming[pc as usize] = HlirPhiEntry {
+                block_id: arm_exits[i as usize],
+                value_id: arm_vals[i as usize],
+            }
+            pc = pc + 1
+        }
+        i = i + 1
+    }
+    phi_instr.phi_count = pc
+    s.builder = hlir_builder_emit(s.builder, phi_instr)
+    (s, phi_result)
+}
+
+// Body expression of the n-th arm. The plan walk already validated the list shape, so
+// the None branches are unreachable; they return an error expression rather than
+// inventing a value.
+fn hlir_match_arm_body(arms: Option<Box<MatchArmList>>, n: i64) -> Expr {
+    let zero = Span { file_id: 0, start: 0, end: 0 }
+    var i: i64 = 0
+    var walk = arms
+    while i < n {
+        match walk {
+            Some(l) => { walk = (*l).tail }
+            None => { return mk_expr(ExprKind::ExprError, zero) }
+        }
+        i = i + 1
+    }
+    match walk {
+        Some(l) => (*l).head.body
+        None => mk_expr(ExprKind::ExprError, zero)
+    }
 }
 
 pub fn hlir_lower_assign_target(state: HlirLowerState, target: Expr, value_id: i64) -> HlirLowerState with Mut, Panic, Div, Alloc {
@@ -2521,7 +2685,13 @@ pub fn hlir_lower_stmt(state: HlirLowerState, stmt: Stmt) -> HlirLowerState with
         let init_pair = hlir_lower_expr_opt(s, stmt.expr)
         s = init_pair.0
         let name = hlir_ast_name_to_string(stmt.name)
-        let ty = hlir_type_from_ast_opt(stmt.ty)
+        var ty = hlir_type_from_ast_opt(stmt.ty)
+        // An omitted annotation takes the initializer's type. Without this the slot kept
+        // a void type, the GPU alloca fell back to the slot's pointer type, and
+        // `var acc = 0.5` stored 0 -- the value was converted to an integer slot.
+        if ty.kind == HlirTypeKind::HlirTypeVoid {
+            ty = hlir_lower_value_type(s, init_pair.1)
+        }
         return hlir_lower_var(s, name, ty, init_pair.1)
     }
     if stmt.kind == StmtKind::StmtAssign {
@@ -2585,7 +2755,10 @@ pub fn hlir_lower_stmt(state: HlirLowerState, stmt: Stmt) -> HlirLowerState with
                 var rhs_val = rhs_pair.1
                 if is_compound && target_expr.kind == ExprKind::ExprIdent {
                     let tname = hlir_ast_name_to_string(target_expr.name)
-                    let cur_pair = hlir_lower_read_var(s, tname, hlir_type_i64())
+                    // The target's declared type, not a blanket i64: the read is a load
+                    // and the load lands in the slot's register class.
+                    let tname_hn = hlir_name_from_str(tname)
+                    let cur_pair = hlir_lower_read_var(s, tname, hlir_lower_read_var_type(s, tname_hn))
                     s = cur_pair.0
                     var cur_ty = hlir_lower_value_type(s, cur_pair.1)
                     if cur_ty.kind == HlirTypeKind::HlirTypeVoid { cur_ty = hlir_type_i64() }
@@ -2680,12 +2853,14 @@ pub fn hlir_lower_expr(state: HlirLowerState, expr: Expr) -> (HlirLowerState, i6
 
     if expr.kind == ExprKind::ExprIdent {
         let name = hlir_name_from_str(hlir_ast_name_to_string(expr.name))
-        return hlir_lower_read_var_named(s, name, hlir_type_i64())
+        // The binding's declared type, not a blanket i64: a read out of a `var` slot
+        // is a load, and the load's type decides the register class it lands in.
+        return hlir_lower_read_var_named(s, name, hlir_lower_read_var_type(s, name))
     }
 
     if expr.kind == ExprKind::ExprPath {
         let path_name = hlir_name_from_str(hlir_ast_path_head_to_string(expr.path))
-        return hlir_lower_read_var_named(s, path_name, hlir_type_i64())
+        return hlir_lower_read_var_named(s, path_name, hlir_lower_read_var_type(s, path_name))
     }
 
     if expr.kind == ExprKind::ExprBinary {
@@ -2911,11 +3086,19 @@ pub fn hlir_lower_expr(state: HlirLowerState, expr: Expr) -> (HlirLowerState, i6
         s = cond_pair.0
         let ifb = hlir_lower_if_begin(s, cond_pair.1)
         s = hlir_lower_switch_to_block(ifb.state, ifb.then_block)
+        // The then-block's tail value is the branch's result. It used to be dropped
+        // here (INVALID passed to then_done), so the merge never saw both sides and
+        // never emitted the phi: `let v = if c { 1 } else { 2 }` produced no value.
+        var then_val: i64 = HLIR_INVALID_VALUE
         match expr.block {
-            Some(then_block) => { s = hlir_lower_block_from_ast(s, *then_block) }
+            Some(then_block) => {
+                let tv = hlir_lower_stmt_list_value(s, (*then_block).stmts)
+                s = tv.0
+                then_val = tv.1
+            }
             None => {}
         }
-        let then_done = hlir_lower_if_then_done(s, ifb.merge_block, HLIR_INVALID_VALUE)
+        let then_done = hlir_lower_if_then_done(s, ifb.merge_block, then_val)
         s = hlir_lower_switch_to_block(then_done.0, ifb.else_block)
         var else_val: i64 = HLIR_INVALID_VALUE
         match expr.else_expr {
@@ -2927,14 +3110,19 @@ pub fn hlir_lower_expr(state: HlirLowerState, expr: Expr) -> (HlirLowerState, i6
             None => {}
         }
         let else_done = hlir_lower_if_else_done(s, ifb.merge_block, else_val)
+        // The merged value's type comes from the branches, not from a blanket void.
+        var merged_ty = hlir_lower_value_type(else_done.0, then_val)
+        if merged_ty.kind == HlirTypeKind::HlirTypeVoid {
+            merged_ty = hlir_lower_value_type(else_done.0, else_val)
+        }
         return hlir_lower_if_finish(
             else_done.0,
             ifb.merge_block,
             then_done.1,
-            HLIR_INVALID_VALUE,
+            then_val,
             else_done.1,
             else_val,
-            hlir_type_void(),
+            merged_ty,
         )
     }
 

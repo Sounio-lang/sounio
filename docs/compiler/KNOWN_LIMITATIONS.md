@@ -669,18 +669,48 @@ it fixes anything. Line numbers are as measured at `3868c1805`.
   founder-run step. Until then: do not use `Hyper<…>` values under
   `SOUNIO_SOUC_ENGINE=lean_single`.
 
-### KL-22 — `--backend gpu` emits only empty kernel bodies
+### KL-22 — `--backend gpu` lowers scalars, slots and branches, not calls or aggregates
 
 - Engine: Madaros (`lean_single` has no GPU CLI and rejects the invocation).
-  Measured 2026-10-30. `souc build SRC -o OUT.ptx --backend gpu` is an
-  emission skeleton, not a backend: it writes PTX for a `kernel fn` whose
-  body is empty, and refuses fail-closed as soon as the body holds a `var`.
+  Measured 2026-10-30; `var` locals closed 2026-12-27; `bool` closed 2026-12-29.
+  `souc build SRC -o OUT.ptx --backend gpu` is an emission skeleton, not a
+  backend. It writes PTX for a `kernel fn` whose body is empty and refuses
+  fail-closed on every shape it cannot lower faithfully.
+- **What lowers today.** Scalar parameters and locals of `i64`/`f64`/`f32`/
+  `i32`/`bool`, arithmetic and comparisons over them, `if`/`while` and their
+  branches, `gpu_thread_id_*`/`gpu_block_id_*`/`gpu_block_dim_*`/`gpu_grid_dim_*`,
+  and global load/store through a slice parameter. Every one of those is pinned
+  by a golden in `tests/gpu/gate_ptx_scalar_literals.sh` or
+  `tests/gpu/gate_ptx_codegen.sh`.
+- **What still refuses.** A call to a user function, aggregate literals (array,
+  struct, tuple), `select`, and algebraic-effect operations. Codegen refusals
+  name the construct; the aggregate and `select` shapes are refused earlier, at
+  HLIR lowering, as `HLIR_LOWERING_REFUSED`. Either way no PTX is written.
+- **`match` — CLOSED for literal patterns (2026-12-29).** `match` used to lower
+  only its first arm, unconditionally, for every thread. It is now a comparison
+  chain: one `setp.eq` plus a predicated branch per case, then a branch to the
+  wildcard, and a value match merges through a phi. A predicate scrutinee is
+  widened with `selp` first, because `setp.eq` has no predicate form. Guards,
+  bindings and compound patterns (enum, struct, tuple, or, string) still
+  refuse. Pins: `match_stmt`, `match_value`, `match_bool` in
+  `tests/gpu/gate_ptx_scalar_literals.sh`; all three refused before.
+- **`if`-expression values — CLOSED (2026-12-29).** A value merged at a
+  control-flow join is a phi, and a phi is eliminated by copy insertion: the
+  merged register is written at the end of each predecessor, before its branch,
+  and read in the merge block. Registers are global in this emitter, so no
+  renaming and no predicate is involved. The HLIR side had been dropping the
+  then-branch's tail value and typing the merge `void`, so the phi was never
+  even built. Pins: `if_value` and `if_value_nested` in
+  `tests/gpu/gate_ptx_scalar_literals.sh`; both refused before.
 - **Empty body — emits.** `kernel fn step(n: i64) with GPU { }` writes 159
-  bytes of PTX. Every `kernel fn` in the tree has an empty body, including
+  bytes of PTX. Every `kernel fn` in `examples/` has an empty body, including
   the epistemically named ones in `examples/gpu_epistemic_showcase.sio`
   (`pharmacokinetic_dilution`, `pharmacokinetic_clearance`,
   `sensor_fusion_weighted`), so nothing in `examples/` exercises more.
-- **One `var` local — refused, no output.** Build
+- **`var` locals — CLOSED for `i64`/`f64`/`f32`/`i32` (2026-12-27).** A `var`
+  local is a register slot in the slot's own class; a value of another class is
+  converted into it (`cvt`) instead of being moved across register files. This
+  used to refuse:
 
   ```sounio
   kernel fn step(n: i64, k: f64) with GPU, Div, Panic {
@@ -691,12 +721,34 @@ it fixes anything. Line numbers are as measured at `3868c1805`.
   fn main() -> i32 with IO { 0 }
   ```
 
-  and the compiler prints `GPU codegen refused: a `var` local (stack slot)
-  in a kernel body has no PTX storage: the emitter does not allocate it, so
-  its loads and stores would address an unwritten register; no output
-  written (a wrong kernel is worse than none)`. This is the correct
-  behaviour, and it is also the ceiling: a kernel that computes needs stack
-  slots.
+  The refusal it replaced was not the whole defect. The slot's class was
+  tagged from the *pointer* type of the slot (`hlir_type_ptr(-1)`) rather than
+  the allocated type, and the read site passed a blanket `hlir_type_i64()` for
+  every identifier, so an f64 `var` was stored to `%fd` and loaded from `%rd`:
+  the arithmetic and the global store then read registers nothing ever wrote,
+  and the kernel still assembled. Fixed in `self-hosted/gpu/hlir_to_gpu.sio`
+  (alloca/load/store class) and `self-hosted/hlir/{builder,lower}.sio` (the
+  binding carries its declared type; reads use it).
+- **Operands of another class — CLOSED (2026-12-27).** A binary or comparison
+  operand whose class differs from the operation's is converted into it before
+  the opcode reads it. Integer arithmetic is typed `i64` by the checker
+  whatever the operand widths, so `acc + 2` on an `i32` local read the unwritten
+  `%rd` half of the pair; a compound `acc *= 2.0` on an `f32` local read an
+  unwritten `%fd`. The operand classes travel to the emitter in
+  `cast_source`/`cast_target`, which a binary op does not otherwise use.
+- **An omitted annotation takes the initializer's type.** `var acc = 0.5` used
+  to reach the slot as `void`, the alloca fell back to the slot's pointer type,
+  and the store truncated `0.5` to an integer slot: the kernel stored 0.
+- Pins for all of the above: `tests/gpu/gate_ptx_scalar_literals.sh` —
+  `var_local_f64`, `var_local_f32`, `var_local_i32`, `var_local_compound_i32`,
+  `var_local_compound_f64` and `var_local_inferred` goldens, with the `var_local`
+  i64 golden unchanged. Each fails on the compiler before the fix.
+- **`bool` `var` — CLOSED (2026-12-29).** A predicate slot: the literal
+  materialises with `mov.pred %pN, 1|0`, the slot moves with `mov.pred`, and a
+  bool cast goes through `selp` between materialised 1 and 0 because `cvt` has
+  no predicate form. A bool stored to global memory is widened to a word first
+  (`st.global.pred` does not exist). Pins: `bool_lit`, `var_local_bool` and
+  `bool_to_int` in the same gate; all three refused before this.
 - **Target divergence.** The dispatch line announces `target=cuda-sm80`
   while the emitted PTX carries `.target sm_50`. Relevant on its own to any
   parity claim that compares a GPU artifact against a CPU reference.
@@ -740,8 +792,7 @@ it fixes anything. Line numbers are as measured at `3868c1805`.
   closed with a diagnostic code (`no_extent`, `extent_not_first`,
   `arity_over_cap`, `no_output_slice`, `unsupported_param_type`,
   `multiple_extents`). Gate: `tests/gpu/param_plan/gate_param_plan.sh`. The
-  body limit above (`var` locals) is unchanged, and so is the CPU lowering of
-  `perform GPU.launch`.
+  CPU lowering of `perform GPU.launch` is still open.
 
 ### KL-17 — #2773: same-named items in different modules
 

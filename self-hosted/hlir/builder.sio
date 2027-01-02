@@ -12,12 +12,13 @@
 // Variable binding (name -> ValueId mapping)
 // ============================================================================
 
-use hlir::ir::{hlir_block_append_instr, hlir_block_new, hlir_block_set_terminator, hlir_const_bool, hlir_const_float, hlir_const_int, hlir_empty_name, hlir_function_add_block, hlir_function_add_param, hlir_function_new, hlir_function_register_local, hlir_instr_alloca, hlir_instr_binary, hlir_instr_call_direct, hlir_instr_cast, hlir_instr_const, hlir_instr_get_element_ptr, hlir_instr_get_field_ptr, hlir_instr_load, hlir_instr_select, hlir_instr_store, hlir_instr_unary, hlir_instr_xor_convolution_call_direct, hlir_module_add_function, hlir_module_add_global, hlir_module_add_typedef, hlir_module_new, hlir_name_eq, hlir_term_branch, hlir_term_cond_branch, hlir_term_return, hlir_type_bool, hlir_type_ptr}
+use hlir::ir::{hlir_block_append_instr, hlir_block_new, hlir_block_set_terminator, hlir_const_bool, hlir_const_float, hlir_const_int, hlir_empty_name, hlir_function_add_block, hlir_function_add_param, hlir_function_new, hlir_function_register_local, hlir_instr_alloca, hlir_instr_binary, hlir_instr_call_direct, hlir_instr_cast, hlir_instr_const, hlir_instr_get_element_ptr, hlir_instr_get_field_ptr, hlir_instr_load, hlir_instr_select, hlir_instr_store, hlir_instr_unary, hlir_instr_xor_convolution_call_direct, hlir_module_add_function, hlir_module_add_global, hlir_module_add_typedef, hlir_module_new, hlir_name_eq, hlir_term_branch, hlir_term_cond_branch, hlir_term_return, hlir_type_bool, hlir_type_ptr, hlir_type_void}
 pub struct HlirVarBinding {
     pub name: HlirName,
     pub value_id: i64,         // Current SSA value for this variable
     pub slot_id: i64,          // Alloca slot (-1 = no slot, value is direct SSA)
     pub depth: i64,            // Scope depth at which this binding was created
+    pub ty: HlirType,          // Declared type: what a read out of the slot produces
 }
 
 pub fn hlir_var_binding_empty() -> HlirVarBinding {
@@ -26,6 +27,7 @@ pub fn hlir_var_binding_empty() -> HlirVarBinding {
         value_id: HLIR_INVALID_VALUE,
         slot_id: HLIR_INVALID_VALUE,
         depth: 0,
+        ty: hlir_type_void(),
     }
 }
 
@@ -67,6 +69,24 @@ pub fn hlir_env_lookup_slot(env: Option<Box<HlirEnvList>>, name: HlirName) -> i6
             }
         }
         _ => HLIR_INVALID_VALUE,
+    }
+}
+
+// Declared type of the binding, or void when the name is not bound. A read out of a
+// `var` slot must carry the slot's declared type: the read site used to pass i64 for
+// every identifier, so an f64/f32/i32 `var` was loaded into an integer register while
+// its store wrote a float or 32-bit one.
+pub fn hlir_env_lookup_slot_type(env: Option<Box<HlirEnvList>>, name: HlirName) -> HlirType {
+    match env {
+        Some(list) => {
+            let b = (*list).head
+            if hlir_name_eq(b.name, name) {
+                b.ty
+            } else {
+                hlir_env_lookup_slot_type((*list).tail, name)
+            }
+        }
+        _ => hlir_type_void(),
     }
 }
 
@@ -325,25 +345,27 @@ pub fn hlir_builder_exit_scope(builder: HlirFunctionBuilder) -> HlirFunctionBuil
     b
 }
 
-pub fn hlir_builder_bind_var(builder: HlirFunctionBuilder, name: HlirName, value_id: i64) -> HlirFunctionBuilder with Mut, Alloc {
+pub fn hlir_builder_bind_var(builder: HlirFunctionBuilder, name: HlirName, value_id: i64, ty: HlirType) -> HlirFunctionBuilder with Mut, Alloc {
     var b = builder
     let binding = HlirVarBinding {
         name: name,
         value_id: value_id,
         slot_id: HLIR_INVALID_VALUE,
         depth: b.scope_depth,
+        ty: ty,
     }
     b.env = hlir_env_push(b.env, binding)
     b
 }
 
-pub fn hlir_builder_bind_var_with_slot(builder: HlirFunctionBuilder, name: HlirName, value_id: i64, slot_id: i64) -> HlirFunctionBuilder with Mut, Alloc {
+pub fn hlir_builder_bind_var_with_slot(builder: HlirFunctionBuilder, name: HlirName, value_id: i64, slot_id: i64, ty: HlirType) -> HlirFunctionBuilder with Mut, Alloc {
     var b = builder
     let binding = HlirVarBinding {
         name: name,
         value_id: value_id,
         slot_id: slot_id,
         depth: b.scope_depth,
+        ty: ty,
     }
     b.env = hlir_env_push(b.env, binding)
     b
@@ -357,6 +379,10 @@ pub fn hlir_builder_lookup_slot(builder: HlirFunctionBuilder, name: HlirName) ->
     hlir_env_lookup_slot(builder.env, name)
 }
 
+pub fn hlir_builder_lookup_slot_type(builder: HlirFunctionBuilder, name: HlirName) -> HlirType {
+    hlir_env_lookup_slot_type(builder.env, name)
+}
+
 // ============================================================================
 // Parameter setup
 // ============================================================================
@@ -368,7 +394,7 @@ pub fn hlir_builder_add_param(builder: HlirFunctionBuilder, name: HlirName, ty: 
     let param = HlirParam { value_id: param_val, name: name, ty: ty }
     b.func = hlir_function_add_param(b.func, param)
     b.func = hlir_function_register_local(b.func, param_val, ty)
-    b = hlir_builder_bind_var(b, name, param_val)
+    b = hlir_builder_bind_var(b, name, param_val, ty)
     (b, param_val)
 }
 
