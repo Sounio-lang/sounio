@@ -371,6 +371,62 @@ evidence about thirteen programs and one reviewer's fuzzing. It is not a proof
 that the ledger is complete, and the way this section was reached is the reason
 to believe the next counterexample exists.
 
+## The differential on the whole test corpus: `-O` miscompiles
+
+Run on 2027-01-02, after the sections above were written, to decide whether `-O`
+should be exposed on the public entry point. Every program in `tests/run-pass/`
+was built twice by the raw compiler at `466993fa30`, without `-O` and with `-O
+--emit-loss-ledger`, and both were run.
+
+`MEASURED`, 3,117 programs:
+
+| Result | Programs |
+|---|---|
+| same output and exit status | 3,057 (3,040 under a `loss-free` optimiser stage, 17 under `rounding-shift`) |
+| neither build succeeds | 35 |
+| `-O` build does not finish in 120 s (`lorenz_i256_*`), or fails | 9 |
+| output or exit status differs, optimiser stage `loss-free` | 16 |
+
+Of the 16, six are dynamic-link tests that cannot run here under either build
+(exit 127 both ways) and one prints wall-clock timings. **Nine programs behave
+differently under `-O`:**
+
+| Program | Without `-O` | With `-O` | Skipping this peel restores it |
+|---|---|---|---|
+| `async_join`, `async_sleep`, `async_stress_nested` | PASS, exit 0 | no output, exit 125 | `dedup_imm` or `copy_prop` |
+| `madaros_f64_deref_compound_assign` | expected output | different output | `dedup_imm` |
+| `deref_byte_load` | `…:-5:5` | `…:5:-5` | no single peel |
+| `let_cast_snapshot` | `-495:507:…` | `505:507:…` | no single peel |
+| `adr037_declared_swap` | exit 0 | exit 1 | no single peel |
+| `paren_deref_whole_store` | exit 0 | exit 1 | no single peel |
+| `madaros_soir_ffi` | exit 0 | exit 2 | no single peel |
+
+For the last five, the `-O` ELF equals the plain ELF when all thirteen peels are
+skipped, so the cause is inside the peels and more than one of them breaks each
+program. The `-O` ELFs of the programs re-checked by hand equal those of a
+`main`-built compiler: these are defects of the optimiser on `main`, not of this
+branch. They are not fixed here.
+
+What this means for the ledger:
+
+- In all nine the ledger says `loss-free`, because each peel notes its rewrites
+  as `loss-free`. **A note is the pass's own claim.** The closure check
+  guarantees that a rewrite is noted; it cannot know that a noted rewrite is
+  wrong. A pass with a bug reports a miscompile as a lossless rewrite.
+- One of the nine changes a floating-point result
+  (`madaros_f64_deref_compound_assign`). By the letter of G6 that is a second
+  falsification, of a different kind from `c13`: not a lossy transformation
+  reported with the wrong grade, but an incorrect one.
+- The ledger is therefore not evidence that the optimiser is correct. The
+  differential is, on the programs it runs, and on this corpus it says the
+  optimiser is not.
+- **`-O` should not be exposed on `bin/souc` as it stands.** The launcher's
+  refusal of `-O` is, measured, the right call.
+
+The corpus gate keeps its thirteen programs; this sweep is recorded here, not
+gated, because it takes several minutes and nine of its results are open
+defects.
+
 ## G7. Self-application
 
 ### The compiler compiling itself, with the ledger
@@ -431,15 +487,20 @@ verdict	rounding-shift	53	basis=census	budget=none	ADMITTED
 falsifiers are written in that file before submission). The commit is read from
 a one-commit clone on the shared filesystem, because the branch is not pushed.
 
-- `MEASURED`, partial, Slurm 65416 at `e699b692d4` (the head before the review's
-  fixes): gen1 type-checks the compiler source with 0 errors, gen1 builds gen2,
-  and `[madaros-ir-parity] PASS: gen1 and gen2 lower 6 programs to identical
-  IR`. The gen3 rung was still running when this was written.
-- `NOT ESTABLISHED` when this was written: `gen2 == gen3` at the reviewed head
-  `466993fa30`. Slurm 65518 is queued for it behind the receipt jobs of #4182
-  and #4183. The receipt, or the failure, is recorded in
-  `docs/evidence/gen2-fixpoint/` and in this section when the job ends. A
-  failure is a result and is recorded as one.
+- `MEASURED`, Slurm 65518 at the reviewed head `466993fa30`: `MADAROS_FIXED_POINT_OK:
+  Madaros compiles Madaros to a fixed point: gen2 == gen3`, both
+  `3fa6a261e72b8fccef4b5e8e725578b20c09e1831954d0d605e5b52e77036bf2`, and
+  `[madaros-ir-parity] PASS: gen1 and gen2 lower 6 programs to identical IR`.
+  Fixed-point step: 5,745 s, peak 35,979,528 KiB, on `gpuorangefs-5860-proxmox`.
+  The prediction held. Receipt:
+  `docs/evidence/gen2-fixpoint/01d17b206c5573291221aad8f26ce6bbbc46f9da3990ecd4a3c7e6a278bc2f7e.receipt`.
+- `MEASURED`, Slurm 65416 at `e699b692d4` (before the review's fixes): also a
+  fixed point, both `f50eeaced9b56d56ba845e3f7fe0b59815e679dc5e4cb5bc3f7c12d2538a031d`,
+  6,666 s, peak 35,963,160 KiB. Its gen1 is byte-identical to the compiler
+  built from that commit on the development machine, so the build reproduces
+  across the two machines.
+- The two fixes carried on this branch have their own receipts in #4182 (Slurm
+  65469) and #4183 (Slurm 65470), both fixed points with IR parity.
 
 The first job was submitted before the independent review, which then changed
 the compiler. The order should have been the reverse; it cost one extra job.
@@ -574,7 +635,7 @@ Taken by the author, for review:
 
 Open:
 
-- Whether `-O` should be reachable from `bin/souc`.
+- Whether `-O` should be reachable from `bin/souc`. The whole-corpus differential argues no, until the nine programs above agree.
 - Whether the raw binary should refuse every unknown option.
 - Whether the lowerer should take types from the checker instead of classifying
   them by spelling (the cause of defect 2 and of KL-24).
