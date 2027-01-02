@@ -254,6 +254,21 @@ require_failed_rule "tamper.basis" 3
 verify_both "tamper.basis.budget" 3 "${TMP}/tamper.basis.ledger" "${V_ELF}" loss-free
 require_failed_rule "tamper.basis.budget" 3
 
+# 4f. Paths that are not a ledger or not an ELF (carried over from the
+# missing-file checks of the earlier checker, a45d157fc8): a missing ledger, a
+# directory where the ledger should be, a missing ELF and a directory where the
+# ELF should be are all refused as malformed by both executables. So is an empty
+# ledger. The earlier trace format admitted an empty file (a trace with no
+# pass); a ledger with no stage line says that nothing was measured, and that is
+# never admitted.
+: > "${TMP}/empty.ledger"
+verify_both "path.missing_ledger" 3 "${TMP}/does_not_exist.ledger" "${V_ELF}"
+verify_both "path.dir_as_ledger" 3 "${TMP}" "${V_ELF}"
+verify_both "path.missing_elf" 3 "${V_LEDGER}" "${TMP}/does_not_exist.elf"
+verify_both "path.dir_as_elf" 3 "${V_LEDGER}" "${TMP}"
+verify_both "path.empty_ledger" 3 "${TMP}/empty.ledger" "${V_ELF}"
+verify_both "path.empty_ledger.budget" 3 "${TMP}/empty.ledger" "${V_ELF}" unaccounted-silence
+
 # --- 5. Over budget, on a ledger the compiler wrote ------------------------------
 
 FIXTURE="scripts/ci/fixtures/sco_exact_integral_center/enforce.sio"
@@ -271,5 +286,5 @@ require_line "center.over" "verdict	REFUSED_BUDGET"
 verify_both "center.within" 0 "${TMP}/center.O1.ledger" "${TMP}/center.O1.elf" "${center_grade}"
 require_line "center.within" "verdict	ADMITTED"
 
-echo "PHAROS_LOSS_LEDGER_GATE_OK ledgers=${ledgers} tampers=5 basis_swap=refused over_budget=${center_grade} victim=${VICTIM} madaros=${MADAROS}"
+echo "PHAROS_LOSS_LEDGER_GATE_OK ledgers=${ledgers} tampers=5 basis_swap=refused bad_paths=6 over_budget=${center_grade} victim=${VICTIM} madaros=${MADAROS}"
 gate_pass "pharos_loss_ledger_gate"

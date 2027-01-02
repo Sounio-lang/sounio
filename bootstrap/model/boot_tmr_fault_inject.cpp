@@ -282,11 +282,25 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  // 3. Single-bit fault sweep across all 3 independently decoded arenas (code1, code2, code3)
+  // 3. Single-bit fault sweep across all 3 independently decoded arenas (code1, code2, code3),
+  //    explicitly covering the pre-checkProg header and word-metadata fields validated by checkProg
+  //    (main, nw, nd, tot_instrs, words[main].ins, words[0].nc, words[0].na, words[0].ann_file_off).
+  std::string spb_bytes;
+  if (!read_all_file(spb, spb_bytes) || spb_bytes.size() < 16) {
+    std::fprintf(stderr, "FAIL: cannot read .spb header from %s\n", spb);
+    return 1;
+  }
+  uint32_t spb_main = 0, spb_nd = 0;
+  std::memcpy(&spb_main, spb_bytes.data() + 4, 4);
+  std::memcpy(&spb_nd, spb_bytes.data() + 12, 4);
+  const uint64_t w0_off = 32ULL + static_cast<uint64_t>(spb_nd) * 16ULL;
+  const uint64_t main_ins_off = w0_off + static_cast<uint64_t>(spb_main) * 64ULL;
+
   int total_single = 0;
   int masked_ok = 0;
   int sdc = 0;
-  const std::array<uint64_t, 6> word_offsets = {0, 8, 16, 24, 32, 64};
+  const std::array<uint64_t, 10> word_offsets = {
+      0, 8, 16, 24, 32, 64, main_ins_off, w0_off + 24ULL, w0_off + 40ULL, w0_off + 48ULL};
   const std::array<uint64_t, 4> bit_masks = {0x1ULL, 0x80ULL, 0x10000ULL, 0x8000000000000000ULL};
   for (int arena = 0; arena < 3; ++arena) {
     for (uint64_t off : word_offsets) {
