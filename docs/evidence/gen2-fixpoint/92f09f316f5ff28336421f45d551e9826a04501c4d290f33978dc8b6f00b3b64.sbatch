@@ -74,6 +74,7 @@ arm() {
       env MADAROS_BIN="$WORK/$n.gen1" SOUNIO_MADAROS_FP_DIR="$WORK/$n.fp" SOUNIO_MADAROS_FP_MIN_INTO_ACC_DONE=122 \
       bash scripts/ci/madaros_fixed_point_gate.sh < /dev/null > "$WORK/$n.gate.log" 2>&1 ) || rc=$?
   rec "r-$n-gate-rc$rc-s$((SECONDS - t0))"
+  [[ "$rc" -eq 0 ]] || exit "$rc"
   rec "r-$n-gen2-$(sha "$WORK/$n.fp/madaros.gen2")"
   rec "r-$n-gen3-$(sha "$WORK/$n.fp/madaros.gen3")"
   grep -m 2 -iE "ir parity|parity" "$WORK/$n.gate.log" | while read -r l; do
