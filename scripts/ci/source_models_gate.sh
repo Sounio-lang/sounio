@@ -132,10 +132,43 @@ echo "Failed checked model stopped before publication (exit $rc)"
 build identity || { tail -15 "$tmp/log"; exit 1; }
 timeout 15 "${runner[@]}" "$tmp/identity" | cmp - "$tmp/identity.expected"
 echo '257 locally indexed models matched Lean'
-cp "$src"/{reader,writer}.sio "$tmp/"
-for name in reader writer;do
+cp "$src"/{adjust,onto}.sio "$tmp/"
+for name in adjust onto;do
     build "$name" || { tail -15 "$tmp/log"; exit 1; }
 done
+[[ $(timeout 10 "${runner[@]}" "$tmp/adjust") == 44 ]]
+[[ $(timeout 10 "${runner[@]}" "$tmp/onto") == 4 ]]
+echo 'Negative literal and ontology cohabitation passed'
+if [[ ${1:-} == --native ]];then
+    # Change only an imported body, preserving its length and signature.
+    mkdir "$tmp/rebuild"
+    cp "$src"/{models,writer}.sio "$tmp/rebuild/"
+    (
+        cd "$tmp/rebuild"
+        export SOUNIO_MODULE_IR_CACHE_DIR=$PWD/cache SOUNIO_MODULE_IR_CACHE_TRACE=1
+        mkdir cache
+        for scale in 1000 2000 2000;do
+            sed -i "s/missing \\* [12]000/missing * $scale/" models.sio
+            rm -f loss.evd writer
+            "$SOUC_BIN" build "$PWD/writer.sio" -o "$PWD/writer" >log 2>&1 || { tail -15 log; exit 1; }
+            [[ $(timeout 10 ./writer) == $((scale*3/20)) ]]
+        done
+        grep -q 'module_ir_cache: hit mode=seed' log || { cat log; exit 1; }
+    )
+    echo 'Imported model body invalidated cached IR and an identical rebuild hit the cache'
+fi
+cp "$src"/{reader,writer,snapshot}.sio "$tmp/"
+for name in reader writer snapshot;do
+    build "$name" || { tail -15 "$tmp/log"; exit 1; }
+done
+mkdir "$tmp/mutable"
+(
+    cd "$tmp/mutable"
+    [[ $(timeout 10 "${runner[@]}" ../snapshot) == 150 ]]
+    cmp ../reference.evd loss.evd
+    [[ $(timeout 10 "${runner[@]}" ../reader) == '150 150' ]]
+)
+echo 'The source model, V4 bytes and both consumers retained the first observation'
 # Preserve the result at (3,20), changing only an instruction literal.
 sed -i 's/missing \* 1000/missing * 1001/' "$tmp/models.sio"
 cp "$tmp/reader.sio" "$tmp/changed.sio"

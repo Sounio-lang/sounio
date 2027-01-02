@@ -123,7 +123,16 @@ theorem reverse_patches (ps : List Patch) (code : Code)
     simp only [List.reverse_cons, List.foldl_append, List.foldl_cons, List.foldl_nil, ih t]
     exact (slide rest p code h).symm
 
+-- Offsets in the load image. The base address is a multiple of 65536.
+-- Every byte before the exclusive end of one segment lies on an
+-- earlier page than the first byte of the next segment.
+theorem load_separation (i stop page : Nat) (inside : i < stop)
+    (supported : page = 4096 ∨ page = 16384 ∨ page = 65536) :
+    i / page < ((stop + 65535) / 65536 * 65536) / page := by
+  rcases supported with rfl | rfl | rfl <;> omega
+
 end Arm64LabelFixups
+#print axioms Arm64LabelFixups.load_separation
 #print axioms Arm64LabelFixups.disjoint
 #print axioms Arm64LabelFixups.insert_label
 #print axioms Arm64LabelFixups.insert_patch

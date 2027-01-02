@@ -33,7 +33,7 @@ Read on main `ace9aa30`, 2026-12-21.
 - `stdlib/epistemic/correlation.sio`: `CorrelatedValue` with up to four error sources. **A fifth surviving source is refused**, no longer absorbed into `residual_u2`.
 - C++23 twin `tests/oracles/fusion/fuse_identity_twin.cpp` (defaults to correction and models truncated input as R1). The stdlib run-pass tests are `tests/run-pass/fusion_identity_*.sio`.
 - Lean: `formal/lean4/fusion/{Binary,GLS,Reassociation,Witness}.lean` (lib `Fusion` of `formal/lean4`) and `formal/lean4/fusion/joint/` (separate Mathlib project, see "Owed").
-- The stdlib checks overlap at run time. The compiler checks and diagnostics described below are proposed.
+- Madaros diagnoses proven overlap (E446, E447). The stdlib checks dynamic identities at run time.
 
 ### Measurements
 
@@ -79,14 +79,63 @@ Founder decision, 2026-12-21 (replaces the 2026-12-05 "correct and declare").
 
 A **partially overlapping node** is a `fuse_seq` node whose children share some observation identities without one containing the other.
 
-- **Default: refused.** Today R2 carries offending IDs. The proposed diagnostic names the shared reading(s) and suggests `fuse_joint` or a laminar rewrite of the tree.
-- **Opt-in: the Chong–Mori correction.** The program asks for it explicitly at the node (`fuse_seq_overlap` in the stdlib today; the surface form is fixed when the compiler check lands). The node is then computed as I = I_a + I_b − I_c, so that the common information is counted once, and the rewrite is recorded in the provenance of the resulting `Knowledge`: the node, the common observations subtracted, and the use of a correction in place of literal binary evaluation. Today `Fused` records the node and subtracted IDs, without comparing numerical values.
+- **Default refusal.** E446 points to the call and suggests `fuse_joint2` or explicit correction. R2 carries the offending IDs at run time.
+- **Opt-in: the Chong–Mori correction.** The program asks for it explicitly at the node (using `fuse_seq_overlap` or `fuse_seq_overlap_at`). The node is then computed as I = I_a + I_b − I_c, so that the common information is counted once, and the rewrite is recorded in the provenance of the resulting `Knowledge`: the node, the common observations subtracted, and the use of a correction in place of literal binary evaluation. Today `Fused` records the node and subtracted IDs, without comparing numerical values.
 - **What the opt-in asserts.** For Gaussian likelihoods, conditional independence of the private parts given the common readings and the unknown mean suffices for exact information subtraction. Today the run time conservatively rejects any shared nonzero source ID between distinct readings in the union (R3). It cannot see undeclared sources. Writing the opt-in is therefore a declared assertion of conditional independence. It is to use the mechanism modelled for declared independence assertions in N-26 (scoped, listed in the `used` set of a `decide` certificate, removal refuses the verdict). Wiring it into that certificate is owed by N-26 (§7) and does not block this ADR.
-- **Where the refusal happens.** Observation identity is a run-time value; the proposed type carries creation-site may-sets and scope.
+- **Where the refusal happens.** Observation identity is a run-time value. Madaros tracks local creation sites through immutable bindings.
   - Certain partial overlap (e.g. witness 3 with z bound once): compile error.
   - Possible partial overlap (e.g. readings created at one site inside a loop): compiles; the run time refuses (status R2 today) if partial overlap occurs.
   - Must-disjoint: accepted.
   - Invariant: no value leaves a partially overlapping node without the opt-in. This ADR does not claim the check is purely static.
+
+#### Certifying a corrected pair
+
+For `certify_blue_sufficient`, Madaros recognizes two immutable plain
+`fuse_seq` pairs {z,x} and {z,y} in either order, with z supplied as the
+separator to either overlap operator. Each leaf must be an immutable
+`fusion_observation` or `fusion_observation_external` with a nonnegative
+literal ID. The three IDs must be distinct. This proves proper partial
+overlap. Success at run time additionally requires equal readings for
+repeated IDs and independent source sets across IDs.
+
+In that model, write p for precision. The pair precisions are p_z + p_x
+and p_z + p_y. Subtracting p_z leaves the joint precision, and the same
+identity holds for the precision-weighted observations. A private reading
+of zero variance gives the exact-reading limit on success. The common
+variance must be positive. This argument concerns the estimator in exact
+arithmetic, subject to §8 for floating point. E364 remains for an inherited
+nonlaminar result, a fallback to ordinary fusion, or an unproved separator.
+
+#### What counts as certain
+
+The checker assigns a fresh singleton to a `reading` evaluation outside
+a loop. Copies retain the set. These sets use a separate instance of the
+noise-set table. Two readings from the same noise source still have distinct
+identities. At a fusion or derivation, take the union of operand origins.
+At a branch, intersect the guaranteed origins and union the possible ones.
+Track guaranteed nonlinear paths separately, intersecting them at branches
+too. A literal nonlinear derivative flag or a reciprocal operation marks
+its input origins, including origins with zero derivative.
+
+For valid operands L and R, E446 on `fuse_seq` requires **all three** sets
+below to be nonempty.
+
+* `must(L) ∩ must(R)`
+* `must(L) ∖ may(R)`
+* `must(R) ∖ may(L)`
+
+E447 requires an origin guaranteed nonlinear on one side and guaranteed
+present on the other, including pairs in joint fusion. Linear containment
+is legal. The explicit correction and first-order calls have their own
+runtime checks. Their operands still have to meet selection, sealed-group,
+sampling and hardware requirements. Counted joint calls with literal arity
+ignore unused padding.
+
+For external IDs, loop-created readings, mutable bindings, parameters,
+unsupported expressions or exhausted capacity, use an empty lower bound
+and an unknown upper bound. In particular a possible origin can never
+prove absence. The analysis handles single-expression branch blocks and
+nonbinding match arms. Dynamic cases retain the runtime check.
 
 ### 5. What the compiler may rewrite
 
@@ -121,13 +170,130 @@ Founder decision, 2026-12-21.
 
 ### 8. Floating-point contract of the weights
 
-Measured on 2026-12-21 with a C++23 model of the stdlib formulas at `ace9aa30` and a `__float128` reference (seed 20261221; the predictions were written before the run; one did not hold and one held in part). The numbers below are **observed maxima over the sampled domains**, not proved uniform bounds. A Madaros run of the same cases is owed.
+Under binary64 round-to-nearest-even arithmetic with correctly rounded square root and no contraction, `fuse_joint` works with differences of source amplitudes and private error components. It chooses an anchor and solves for the coefficients of the contrasts by column-pivoted Householder QR. The affine constraint determines the remaining weight. This keeps small differences visible when subtracting rounded covariance entries would erase them. The Jacobi iteration in `solve_joint` checks the covariance matrix for admissibility. It does not determine the joint weights.
 
-1. Arithmetic is binary64, round-to-nearest-even, no contraction to FMA, correctly rounded `sqrt`. Every branch (guards, small-D switch, Jacobi stop and cap) is then a deterministic function of the inputs on any backend that honours the numeric-contract floor. Cross-backend bit identity of fusion is not yet measured.
-2. The correlation guard `s*s <= u*v*(1 + 4e-15)` (and `|h| <= 1 + 4e-15` after equilibration in `solve_joint`) admits rounding. Sampled domain: exactly proportional amplitude vectors with one to five terms, amplitudes spanning about e^±3, ratio λ in [0.1, 10]; 10⁷ pairs gave no refusal and a largest observed excess of 1.33·10⁻¹⁵. Within that domain an R4 from the guard means the correlation exceeds 1 by more than the rounding observed there. Outside it (more terms, wider dynamic range) no bound is claimed. (The prediction of rare false refusals, from a worst-case bound of about 6·10⁻¹⁵, did not hold.)
-3. Weight accuracy, relative to max(1, |w|), observed maxima: about 1·10⁻⁸ for D/scale > 10⁻⁷, where `fuse_seq` uses the direct formula (observed error about 8·10⁻¹⁶/(D/scale)), and about 3·10⁻¹¹ for D/scale ≤ 10⁻⁷, where it uses amplitude differences. The amplitude-difference formula used everywhere showed at most 2·10⁻¹³ above the switch; adopting it is a stdlib change for a train, not decided here. Where |w| is large (e.g. a = 1, b = 1 + 3·2⁻⁵² on one shared source gives w ≈ 1.5·10¹⁵), the relative bound still holds but the absolute weight error can be of order 0.1.
-4. Rounding is not yet part of the reported uncertainty. The numeric contract makes kernel rounding a GUM Type B component of `Knowledge`. The weight error alone contributes |Δw|·|x − y|; with item 3 that is about 1·10⁻⁸·max(1, |w|)·|x − y| above the small-D switch (3·10⁻¹¹ below), as an observed deterministic magnitude, not a standard uncertainty. A Type B component must also cover the rounding of the rest of the arithmetic and state its distribution; designing it belongs with the compiler station.
-5. Jacobi in `solve_joint` (n ≤ 4): at most 25 rotations observed in 1.2·10⁶ random equilibrated SPD/PSD matrices with condition numbers up to 10¹⁶, against a cap of 128. R6 at the cap means the stopping criterion (largest off-diagonal ≤ 2.3·10⁻¹⁶) was not met within 128 rotations; it does not by itself establish intrinsic non-convergence.
+The rule of 2026-12-24 applies when the uncertainty vectors cannot resolve a contrast. The solver compares the corresponding value difference with the combination predicted by the retained directions, allowing for rounding in the reconstruction. If the values agree within that allowance, it computes the fusion in the resolved directions. Identical uncertainty vectors share weight equally whether or not the readings agree. For other unresolved contrasts, a contradiction beyond the rounding allowance returns R6 (status 6). A failed covariance validation or a numerical failure can also prevent a result.
+
+Each successful fusion reports two absolute rounding numbers in the units of the mean.
+
+- `solver` covers numerical error in the computed mean for the supplied binary64 inputs, including error carried by earlier fusions.
+- `input` covers movement of the mean under rounding of the inputs, including the effect of changing weights on previously computed means.
+
+Read each `value` together with its `is_bound` flag. When the enclosure checks succeed, the flag marks a bound under the arithmetic assumptions above. The bound has no Lean proof yet. When a certificate is unavailable, the flag is false and the number is a sensitivity estimate with no enclosure guarantee. Neither number changes the reported standard uncertainty. The Sounio instrument and C++ twin in `tests/measure/l5_section8` and `tests/measure/l5_section8_twin` provide reproducible numerical comparisons over sampled inputs.
+
+#### Resolution near cancellation
+
+The reported joint uncertainty uses the returned observation weights. For each ordinary source, sum weight × sensitivity × unit over the original readings, retaining the sign. For a named addition, sum its signed loading times the corresponding operand weight at the level where the addition was committed. Count each reading's private variance once, multiplied by the square of its total weight. Neither a reverse QR projection nor the QR tail norm supplies private variance.
+
+The products are split into high and low parts and accumulated with error-free sums, dropping only zero words. An empty expansion denotes cancellation. Every nonempty component keeps its ID and sign, even when it is smaller than a rounding allowance for the original terms. This rule assumes the product splitting and intermediate operations stay in range. In particular the splitter can overflow for extreme factors and products can underflow. A joint with more than four surviving IDs returns R5. An anonymous remainder cannot supply the covariance with a repeated reading. Even two nominally equal thirds can differ in storage, leaving five surviving sources in the capacity regression.
+
+A later weight solve uses the same affine contrasts and numerical residual as before. They are private solver state. This preserves the estimator even when its fitted QR residual is a poor approximation to the uncertainty at the rounded weights. In particular, a weight computed this way need not minimize the variance reconstructed at stored precision. The solver can still use reverse projections and a tail norm for weighting. The public source list, private reading variance and reported uncertainty come from the signed replay. Repeated readings, purely shared sequential pairs and sequential descendants of a joint also reconstruct ordinary loadings from the pedigree. Named additions travel with the summary that received them.
+
+In `tests/measure/l5_fusion_variance`, the binary128 replay requires absolute variance error at most 64 × 2⁻⁵³ times the direct variance, including exact zero for a zero reference. This is an empirical criterion at the returned weights. For (1, 1) and (−1 + 2⁻⁵⁰, −1), the minimum over real affine weights is about 9.86 × 10⁻³². The returned binary64 weights give about 1.54 × 10⁻³¹ both before and after sequentially repeating the first reading. The sweep of 24,576 operations had no R5 refusals and uses at most four IDs. A separate enumeration over six IDs with positive loadings and private variance 16 gave 1,340 R5 refusals among 3,136 ordered pairs. These rates depend on the support distribution.
+
+#### Additions to a computed uncertainty
+
+A subsequent fusion must see the added uncertainty even when it encounters the same reading again. `fusion_add_error` leaves a zero addition unchanged. A nonzero addition attaches a unit-scale named source to the summary and commits its weights. A later joint fusion uses this summary as one operand. Reopening the earlier axes would discard the addition. Original observations keep their identities and private variances. A fifth surviving source returns R5.
+
+At a partial overlap, if both summaries carry a nonzero loading for a tagged addition, the common operand must carry that ID with nonzero loading too. Otherwise the correction returns R3. For example, when both children include a common unit-variance reading widened by 0.5, the unmodified reading cannot stand in for the widened one. Matching IDs are necessary but cannot establish that the entire common calculation matches. The stored net loadings do not record each contribution before aggregation.
+
+`numerical_source` uses one solver source across trajectories, as required by ADR-039. At a partial overlap, a solver source present on both sides triggers R3 because its contribution cannot be attributed to the common readings alone. An explicit second addition combines the magnitudes in quadrature. `fuse_trajectory_numerical` supplies the floor only to operands that lack it. For two independent unit-variance readings with a common floor of 0.25, the variance is 0.5 + 0.25² = 0.5625.
+
+Ville widening, polyhedral inflation, conditional covariance adjustment, and nonfatal hardware syndrome conditioning each have a distinct operation tag. The tag and sorted observation IDs determine the source ID. Two copies widened by the same operation share their added error. The label cannot distinguish different computations over the same observations. Hash collision is also possible within a tag. `correlated_from_source` raises a panic on an external source ID in the inclusive range 6000000000000000000 through 6288230376151711744.
+
+### 9. Derived values (founder decision of 2026-12-26)
+
+A transformation commits one axis. Its nonzero `derived_id` comes from the
+same allocator as `reading`. Copies retain it. Zero in this field means no
+transformation label, including on ordinary fusion nodes. The observation
+slots still name **origins**. Use `fusion_observation_id` to enumerate them
+and `fusion_weight` for their signed coefficients. A transformation label
+does not grant an extra independent measurement.
+
+For a function of X and Y with slopes a and b, store a·wᵢ(X) + b·wᵢ(Y)
+once per immutable origin i. Keep zero coefficients for overlap checks.
+An origin's private variance vᵢ contributes wᵢ²vᵢ to the variance and
+wᵢ(X)wᵢ(Y)vᵢ to a later covariance. Shared source amplitudes combine
+with the same slopes. Thus the mean of independent unit-error readings
+has covariance 1/2 with either parent. Fusing it with either parent
+returns the mean with u = √(1/2). The old mean reused the first ID,
+so pairing it with the second reading reported √(1/3) for an estimate
+whose actual uncertainty was √(5/9).
+
+| Case | Rule |
+|---|---|
+| `mean_across_groups` | Coefficients (1/2, 1/2) propagate the input variances and covariance into the uncertainty of the mean, including any heterogeneity already in the inputs. The result neither adds nor stores `var_het_preserved` and does not estimate individual spread. ADR-041 flags the collapse through E376 and E377. |
+| Doob innovation | Exact linear coefficients (1, −persist_weight). Ordinary partial overlap still requires joint fusion or refusal. |
+| Reciprocal or mean of reciprocals | Propagate signed derivatives. A shared origin on a nonlinear path gives R2 by default, even if the coefficient cancels. For `map_groups_nonlinear_inv`, the squared half-spread of the two mapped values sets a floor on the propagated variance. |
+| Explicit `fuse_seq_first_order` or `fuse_joint_first_order` | Use the derivative covariance for that shared path. The sequential operation commits the literal pair even for partial overlap. The result carries `approximate = true`, inherited downstream. |
+| Group unit with a supplied marginal | Retain the source reading as provenance. No slope was supplied, so refuse reuse of that origin even with first-order consent. |
+| Jensen midpoint and stratified wild-type constant | Fixed shifts have slope one. The supplied constant has slope zero on both target and mediator. |
+| Conditional widening | Keep the same reading. The unchanged value and residual plus a named `ERROR_CONDITIONAL` amplitude √max(0, shift) give the specified diagonal variance increment. |
+
+ADR-041 marks a group mean as `HET_COLLAPSED` and `POP_MEAN_ESTIMAND`.
+E376 refuses direct reciprocal exposure on that mean. E377 refuses
+individual safety and Gaussian-tail decisions on it. These checks preserve
+the distinction statically. Callers must carry the numeric heterogeneity
+separately for later use.
+
+Ordinary derivations retain the union of both operands’ group IDs for E378.
+`seal_fold_group` discharges only its named group on the returned value.
+The population mean retains its separate ADR-041 collapse rule. The checker
+tracks nonnegative literal IDs within a function. After 62 distinct IDs,
+additional groups share a conservative bit that a single fold cannot clear.
+
+`project_doob_innovation(sampled, history_obs, persist_weight)` discharges
+the endogenous clock on `sampled` alone. The checker then joins the
+history’s provenance, including selection, hardware and group obligations.
+It retains history even for a literal zero weight, so a zero contribution
+can still cause a conservative refusal.
+
+Field projections and numeric casts can carry a Q scale or an obligation
+time through a derived value. A join of two different known scales, current
+times or seal times retains the conflict. A subsequent scale check (E379)
+or prescription check (E384) rejects the conflicting metadata in either
+operand order.
+
+At the stored coefficients, replay each ordinary source from the original
+readings by the signed rule in §8. For a named error added to an input
+summary, use its two signed amplitudes with the transformation slopes.
+The resulting loadings and private variance define the next solver axis.
+Discard both parents’ open axes and private QR coordinates. A later joint
+can reopen that single axis with its committed coefficients intact.
+
+Each origin retains the strongest path used to reach it (raw, linear,
+nonlinear, unspecified). A subsequent joint solve can reopen joint axes,
+but cannot reopen a transformation. A partial Chong–Mori subtraction
+involving a transformed axis returns R2 because its origin list alone
+does not establish the likelihood being subtracted. The approximation
+flag records consent used at fusion. Reciprocal marginal uncertainties
+themselves are first-order. Transformation rounding numbers are estimates.
+Reopening keeps the strongest path per origin. A refusal retains inherited
+approximation flags and the paths that fit in the four observation slots.
+
+For two mapped groups, squared half-spread is the squared standard error
+of their mean estimated from the two values. With scale 16 and independent
+unit errors at 2 and 8, the slopes −2 and −0.125 propagate variance
+4.015625. The half-spread is 3, so the excess 4.984375 brings the
+variance to 9. Equal mapped values retain all propagated uncertainty.
+
+A supplied group variance and any positive excess of the squared mapped
+half-spread or squared Jensen half-width over propagated variance are
+modelled as independent private errors keyed by
+the fresh ID. Each positive term consumes one observation slot. A fifth
+origin, fifth surviving named source, or exhausted allocator returns R5.
+The label and coefficients describe library constructors. Hand edits to
+`cv` can still disagree with the pedigree.
+
+The run-pass witness is `tests/run-pass/fusion_identity_derived.sio`.
+For the invariant check, feed the compiled `tests/oracles/fusion/derived.sio`
+program's stdout to the C++23 executable built from the sibling
+`derived.cpp`. It reconstructs the original error components from the seed
+and checks the variance of the returned weights independently of optimality.
+Run `derived_cross.sio` and `derived_cross.cpp` the same way. For 256
+seeded triples they check transformed joints, repeated origins, reopened
+axes, and additions on both readings and summaries. The binary128
+comparison uses the relative criterion in §8, including exact zero.
 
 ## Witnesses
 
@@ -170,4 +336,4 @@ Accepted by the founder on 2026-12-21. The items owed before acceptance are met:
    - In `formal/lean4/fusion/joint/` (Mathlib, rev `db584cd6`): for positive definite Σ, `fuse_joint` optimality and regrouping with axes retained (`FuseJoint.lean`); laminar trees equal the joint GLS (`laminar_joint`, the "if" direction only, for covariances with a common term k plus strictly positive private variances, k = 0 being the independent case); the Chong–Mori-corrected node equals the joint GLS under the scalar separator or block innovation precision factorisation for Gaussian conditional independence (`chong_mori`, `chong_mori_blocks`). Built from source and axiom-audited at commit `ace9aa3014787f48cf45ad19a06ff613ff3eeaac` (DARWIN Slurm job 47531, Lean v4.33.0, Mathlib `db584cd6`): 39 theorem reports, 38 with exactly `[propext, Classical.choice, Quot.sound]` and `weight_equation` with none. No CI job builds `formal/lean4/fusion/joint`, so this holds for that commit only; a CI gate is a follow-up, not a condition of acceptance.
 2. **Numerics:** §8. Open: a Madaros run of the §8 cases under the diversity rule, cross-backend identity, and a designed Type B rounding component (§8.4).
 3. **Novelty, which does not block:** Birch and delayed sampling were read on 2026-12-21. They treat the program as a posterior (reading A), mark by type (`Random<Real>`) which variables may be treated analytically, restrict analytic treatment to forests (one parent per node) and fall back silently to sampling otherwise; they do not treat shared evidence or provenance. A five-angle search is still owed before any novelty claim about §4 or §7.
-4. The compile-time half of §4 (must-overlap error) is the compiler station of line 5; open.
+4. Madaros implements the local compile-time check in §4. The runtime guard remains necessary for uncertain identities.

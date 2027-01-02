@@ -157,6 +157,89 @@ theorem miss_cannot_consume {live spent : List Nat} {k : Nat}
   subst spent
   exact no_partial_move mem step
 
+-- A match without an implicit default produces a value exactly when
+-- some arm passes both its field tests and its guard. This condition
+-- depends on the result obligation even if the selector is copyable.
+theorem result_defined_iff {α β : Type} (arms : List (α → Option β)) (x : α) :
+    (arms.findSome? (fun arm => arm x)).isSome = true ↔
+      ∃ arm ∈ arms, (arm x).isSome = true := by
+  induction arms with
+  | nil => simp
+  | cons a rest ih =>
+    cases h : a x <;> simp [List.findSome?, h, ih]
+
+-- Complementary tests use one snapshot. If a failed guard can flip
+-- the observed field between those tests, both tests can miss.
+theorem guard_can_invalidate_split (path : List Nat) (b : Bool) :
+    ∃ before after, hit before path b = false ∧ hit after path (!b) = false := by
+  refine ⟨fun _ => !b, fun _ => b, ?_⟩
+  cases b <;> simp [hit]
+
+-- A failed guard can change the tag. In contrast, plain tag tests
+-- preserve the current state until one accepts. Covering one contiguous
+-- segment suffices regardless of mutations in earlier arms.
+def dispatch {σ β : Type} : List (σ → Option β × σ) → σ → Option β
+  | [], _ => none
+  | arm :: rest, x =>
+    match arm x with
+    | (some value, _) => some value
+    | (none, next) => dispatch rest next
+
+def plain {σ β : Type} (test : σ → Option β) (x : σ) : Option β × σ :=
+  (test x, x)
+
+theorem segment_hit {σ β : Type} (tests : List (σ → Option β))
+    (suffix : List (σ → Option β × σ)) (x : σ)
+    (covered : ∃ test ∈ tests, (test x).isSome = true) :
+    (dispatch (tests.map plain ++ suffix) x).isSome = true := by
+  induction tests with
+  | nil => simp at covered
+  | cons test rest ih =>
+    cases h : test x with
+    | some y => simp [dispatch, plain, h]
+    | none =>
+      simp [dispatch, plain, h]
+      apply ih
+      obtain ⟨t, ht, ok⟩ := covered
+      rcases List.mem_cons.mp ht with rfl | member
+      · simp [h] at ok
+      · exact ⟨t, member, ok⟩
+
+theorem guard_prefix_total {σ β : Type} (prefixArms suffix : List (σ → Option β × σ))
+    (tests : List (σ → Option β)) (covered : ∀ x, ∃ t ∈ tests, (t x).isSome = true)
+    (x : σ) :
+    (dispatch (prefixArms ++ (tests.map plain ++ suffix)) x).isSome = true := by
+  induction prefixArms generalizing x with
+  | nil => simpa using segment_hit tests suffix x (covered x)
+  | cons arm rest ih =>
+    cases h : arm x with
+    | mk out next =>
+      cases out <;> simp [dispatch, h, ih]
+
+-- A guard on the selected result must not turn refusal into a pattern
+-- miss. The outer Option models selection and the inner one permission.
+def guardResult {σ β γ : Type} (permit : β → Option γ)
+    (arm : σ → Option β × σ) (x : σ) : Option (Option γ) × σ :=
+  let (out, next) := arm x
+  (out.map permit, next)
+
+theorem check_selected {σ β γ : Type} (permit : β → Option γ)
+    (arms : List (σ → Option β × σ)) (x : σ) :
+    dispatch (arms.map (guardResult permit)) x = (dispatch arms x).map permit := by
+  induction arms generalizing x with
+  | nil => rfl
+  | cons arm rest ih =>
+    cases h : arm x with
+    | mk out next =>
+      cases out <;> simp [dispatch, guardResult, h, ih]
+
+theorem refusal_stops {σ β γ : Type} (permit : β → Option γ)
+    (arm : σ → Option β × σ) (rest : List (σ → Option β × σ)) (x next : σ)
+    (v : β) (selected : arm x = (some v, next)) (refused : permit v = none) :
+    dispatch ((arm :: rest).map (guardResult permit)) x = some none := by
+  rw [check_selected]
+  simp [dispatch, selected, refused]
+
 end LinearEvidencePattern
 #print axioms LinearEvidencePattern.complete
 #print axioms LinearEvidencePattern.exactly
@@ -175,3 +258,9 @@ end LinearEvidencePattern
 #print axioms LinearEvidencePattern.opposite_covers
 #print axioms LinearEvidencePattern.different_may_miss
 #print axioms LinearEvidencePattern.miss_cannot_consume
+#print axioms LinearEvidencePattern.result_defined_iff
+#print axioms LinearEvidencePattern.guard_can_invalidate_split
+#print axioms LinearEvidencePattern.segment_hit
+#print axioms LinearEvidencePattern.guard_prefix_total
+#print axioms LinearEvidencePattern.check_selected
+#print axioms LinearEvidencePattern.refusal_stops

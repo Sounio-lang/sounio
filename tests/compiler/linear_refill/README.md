@@ -543,3 +543,23 @@ self-parse and source-to-ELF checks before the artifact-only job ended.
 The [job log](https://github.com/Sounio-lang/sounio/actions/runs/52217428665/job/161475207137)
 records the final source-to-ELF pass. The kernel extraction list includes
 the shared helper `checker_explicit_loan_name` used by the receiver checks.
+
+### Whole Option bindings and deferred calls
+
+In a borrowed Option match, tag tests and payload extraction read the
+slot's word. A binding such as `rest` in `None => 0, rest => read(rest)`
+keeps the original slot address. `optionfallback.sio` exercises parameter,
+guarded, nested and explicit borrows with both full and empty slots.
+
+A closure body has a private call log. Defining a callback in a loop
+does not execute the calls inside it. Its observation summary retains the
+earliest creation clock for the same owner and generation. Calling that
+callback publishes the summary into the caller's log. The five
+`cbdeferred*.sio` cases separate dormant definitions, indirect calls
+across one or two wrappers and calls preceding a definition.
+
+The language gate now checks 76 positive and 96 negative programs per
+target in addition to both phonon clients. The kernel checks 58 Lean axiom
+reports. The new lemmas cover the abstract pair of match words and the
+replay rule for two clocks. They do not prove the register allocator or
+the full closure conversion.

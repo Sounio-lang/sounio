@@ -11,28 +11,22 @@ source_of_truth: docs/governance/topic-registry.v1.json#website.docs.getting-sta
 
 > **See also**: [Root Getting Started](../GETTING_STARTED.md) | [Language Tutorial](tutorial.md) | [Diagnostics Reference](../reference/diagnostics.md)
 
-This walkthrough targets commit `faa353fb53626fba3c6ee585a7a82ea5dd52f205` using the default **Madaros** compiler via `./bin/souc`.
+## 1. Set up Madaros
 
-## 1. Materialize and Check
-
-On Linux x86-64, `./bin/souc` materializes and verifies `bin/madaros-linux-x86_64` from `bin/madaros-linux-x86_64.gz` and `bin/madaros-linux-x86_64.sha256` on first use (`scripts/lib/materialize_madaros_prebuilt.sh`). For Apple Silicon, follow [`MADAROS_MACOS_ARM64.md`](../compiler/MADAROS_MACOS_ARM64.md).
+On **Linux x86-64**, start in a writable directory with Git, HTTPS CA certificates, Bash, gzip and GNU coreutils. Install Node.js for the launcher’s advisory checks. The first invocation unpacks and verifies the bundled Madaros compiler. Keep the checkout intact and run the remaining commands from its root.
 
 ```bash
-git clone https://github.com/Sounio-lang/sounio.git
+git clone --depth 1 https://github.com/Sounio-lang/sounio.git
 cd sounio
-bash scripts/lib/materialize_madaros_prebuilt.sh
-
-./bin/souc --version
 ./bin/souc info
-./bin/souc check examples/hello.sio
-./bin/souc run examples/hello.sio
+./bin/souc --version
 ```
 
-When invoking `./bin/souc` outside the repository root, set `export SOUNIO_STDLIB_PATH=/path/to/sounio/stdlib`.
+For Apple Silicon, use the [native ARM64 guide](../compiler/MADAROS_MACOS_ARM64.md) instead.
 
 ## 2. First Program
 
-Snippet [`docs/snippets/guide/hello.sio`](../snippets/guide/hello.sio):
+Save this program as `hello.sio` beside the `bin/` directory, not inside it. It matches the [Hello snippet](../snippets/guide/hello.sio).
 
 ```sio
 fn main() -> i32 with IO {
@@ -40,6 +34,19 @@ fn main() -> i32 with IO {
     return 0
 }
 ```
+
+`main` is the entry point. `with IO` allows the call to `println`, and `return 0` signals success. Run these commands in order, stopping on failure:
+
+```bash
+./bin/souc check hello.sio
+./bin/souc compile hello.sio -o hello.elf
+./hello.elf
+./bin/souc run hello.sio
+```
+
+Look for `check: OK`. `compile` writes the executable without running it. `./hello.elf` prints `Hello, Sounio` and exits with status 0. `run` builds a temporary executable and prints the same greeting after the compiler logs.
+
+An `E-SRB-000` warning with `mode=advisory verdict=UNKNOWN` means the science boundary could not be classified. It is separate from the type check and program output.
 
 ## 3. Core Differences from Rust
 

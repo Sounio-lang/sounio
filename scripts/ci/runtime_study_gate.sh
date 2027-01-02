@@ -86,7 +86,7 @@ for arch in host arm;do
     mkdir "$dir"
     opts=() run=()
     if [[ $arch == arm ]];then opts=(--target aarch64-linux);run=(qemu-aarch64);fi
-    for name in writer reader contrast_writer contrast_reader builtin_writer builtin_reader pair local order promote matrix builtin_discover discover policy;do
+    for name in writer reader contrast_writer contrast_reader builtin_writer builtin_reader pair local order promote matrix identity builtin_discover discover policy;do
         "$SOUC_BIN" build "$tmp/$name.sio" "${opts[@]}" -o "$dir/$name" >"$tmp/log" 2>&1 ||
             { echo "$arch failed to compile $name";tail -18 "$tmp/log";exit 1; }
     done
@@ -138,8 +138,14 @@ for arch in host arm;do
         corrupt $((words-2)) 1 1
         corrupt $((words-1)) 5 1
         corrupt $((words-3)) 0 2
+        # Keep the false premise and also corrupt the sign. Wire errors take priority.
+        printf '%019d' 2 | dd of=policy.evd bs=1 seek=$((19*(words-2))) conv=notrunc status=none
+        expect policy '0 -1'
         rm policy.evd
-        echo "$arch discovered 54 records and six IDs, withheld identity on $((words+2)) failures"
+        echo "$arch discovered 54 records and six IDs, withheld identity on $((words+3)) failures"
+        expect identity 'study 42 contrast -7
+study 42 contrast -7
+study 0 failure 1'
         : >study.dat
         expect writer 'study 0 failure 1'
         [[ ! -e contrast.evd ]]

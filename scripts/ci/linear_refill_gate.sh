@@ -11,7 +11,7 @@ case ${1:-} in
 --kernel)
     (cd formal
      "${LEAN_BIN:-lean}" -DwarningAsError=true -o "$tmp/LinearRefill.olean" LinearRefill.lean | tee "$tmp/audit"
-     [[ $(grep -c "^'LinearRefill\." "$tmp/audit") == 55 ]]
+     [[ $(grep -c "^'LinearRefill\." "$tmp/audit") == 58 ]]
      if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/audit"; then exit 1; fi
      echo 'import LinearRefill' >"$tmp/option.lean"
      echo '#eval (List.range 65).forM fun i => IO.println (LinearRefill.optionRow i)' >>"$tmp/option.lean"
@@ -61,6 +61,8 @@ case ${1:-} in
         sed -n '/^pub struct Span {/,/^}/p' self-hosted/lexer/span.sio
         awk '/^pub (struct|enum) / { printing=1 } printing { print } /^}|^pub struct NodeId / { printing=0 }' self-hosted/parser/ast.sio
         sed -n '/^pub fn empty_path(/,/^}/p; /^pub fn name_eq_lit(/,/^}/p; /^pub fn name_eq(/,/^}/p; /^pub fn empty_name(/,/^}/p; /^pub fn make_name(/,/^}/p; /^pub fn ast_tuple_index(/,/^}/p' self-hosted/parser/ast.sio self-hosted/parser/projections.sio
+        # The record-let marker retains the full constructor path and its terminal name.
+        sed -n '/^fn ast_string_list_nth_name(/,/^}/p; /^var AST_PATH_RANGE_NAME_OVERFLOWED:/p; /^pub fn ast_path_range_name(/,/^}/p' self-hosted/parser/ast.sio
         sed -n '/^pub fn mk_expr(/,/^}/p' self-hosted/parser/parser.sio
         sed -n '/^fn empty_pattern(/,/^}/p' self-hosted/parser/patterns.sio
         sed -n '/^var TPLET_PENDING:/,/^impl Parser {/ { /^impl Parser {/!p; }' self-hosted/parser/stmts.sio
@@ -87,6 +89,7 @@ case ${1:-} in
         sed -n -E '/^const (PROVENANCE_KIND_|VALIDITY_KIND_)/p; /^pub struct (Provenance|Validity|KnowledgeMeta) \{/,/^}/p; /^pub fn (knowledge_meta_from_ty|knowledge_meta_default|knowledge_meta_validity|knowledge_meta_provenance|provenance_subsumes|provenance_is_trusted|provenance_new|validity_subsumes|validity_from_type_entry|validity_always|validity_unsatisfiable|validity_duration|validity_until|validity_while_pred)\(/,/^}/p' self-hosted/check/epistemic.sio
         sed -n -E '/^pub struct FnParamListHandle \{/,/^}/p; /^fn (fn_param_list_handle|fn_param_list_handle_get|checker_types_compatible_table_deep|checker_fn_sig_params_compatible_table_deep|checker_fn_types_structurally_compatible_table|checker_store_callable)\(/,/^}/p' self-hosted/check/check.sio
         sed -n '/^pub fn empty_fn_param_info(/,/^}/p' self-hosted/check/defs.sio
+        sed -n '/^fn mk_match_arm_list(/,/^}/p' self-hosted/parser/exprs.sio
         cat "$dir/projections.sio"
     } >"$tmp/projections.sio"
     "$SOUC_BIN" build "$tmp/projections.sio" -o "$tmp/projections"
@@ -288,6 +291,12 @@ case ${1:-} in
     reject "$dir/replisolated.sio" E002
     accept "$dir/readoptzero.sio" 42099
     accept "$dir/readoptinline.sio" 42994299
+    accept "$dir/optionfallback.sio" 42042994299
+    accept "$dir/cbdeferred.sio" 44
+    accept "$dir/cbdeferredinner.sio" 7744
+    for kind in cbdeferredcall cbdeferredchain cbdeferredprior;do
+        reject "$dir/$kind.sio" E039
+    done
     accept "$dir/optionrows.sio" "$(cat "$dir/optionrows.expected")"
     accept "$dir/matchloan.sio" 4242
     reject "$dir/matchalias.sio" E038
@@ -315,7 +324,7 @@ case ${1:-} in
         reject "$dir/$kind.sio" E039
     done
     echo "linear refill cases=$cases failures=$failures target=$arch positive=$positives negative=$negatives"
-    [[ $cases == 166 && $positives == 73 && $negatives == 93 && $failures == 0 ]]
+    [[ $cases == 172 && $positives == 76 && $negatives == 96 && $failures == 0 ]]
     echo LINEAR_REFILL_LANGUAGE_OK
     ;;
 *) exit 2 ;;

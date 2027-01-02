@@ -9,7 +9,7 @@ source_of_truth: docs/governance/topic-registry.v1.json#repo.examples.epistemic.
 
 # Checking a measurement and joining evidence in Sounio
 
-The acquisition example in [main.sio](main.sio) uses the byte count in
+The acquisition example in [main.sio](main.sio) uses the file size in bytes, including embedded zeros, of
 `samples.dat` as an input. It skips one round, stops early, and keeps a
 separate reference alive through the loop. With three bytes the first pair
 costs 8 + 9. The next three exceed the first instrument's budget. The last
@@ -85,6 +85,18 @@ and compares the results with that formula. A separate test imports a receipt
 with a private field. Its constructor and accessor return a cost of 6 while
 an integer cast to the same receipt fails with E466.
 
+## Evaluation and ownership
+
+Each model input retains its value at the point of evaluation. Updating a
+local in a later argument cannot change an earlier operand. When one arm
+of an `if` returns early, only the surviving arm supplies the evidence.
+Two returning arms must still agree on study and family.
+
+A loop discards its body result. Consume each attempt before the end of
+the iteration. Array reads can repeat, so storing strict linear values in
+array literals or extracting them by index is rejected with E470. Use
+separate bindings and pass them to the workers in order.
+
 ## Order, deadlines and cancellation
 
 [Group](group.sio) passes four distinct attempt bindings, four corresponding
@@ -100,7 +112,9 @@ success, timeout, cancellation and unavailability. Timed groups run all
 workers in children. [Watch](watch.sio) uses `parallel_evidence_poll`
 with a caller-owned descriptor in place of the flag. Readiness or hangup
 cancels the group without consuming the request. An invalid descriptor
-selects unavailability. Both forms require Async and Epistemic. Polling
+selects unavailability. The initial poll precedes expiration even at zero
+milliseconds. A quiet descriptor then selects timeout before worker launch.
+Both forms require Async and Epistemic. Polling
 also requires IO. Native worker support targets Linux x86-64 and AArch64.
 The AArch64 gate uses QEMU user mode.
 
@@ -155,18 +169,73 @@ error. A missed arm also leaves resources from the enclosing scope live.
 
 For a strict linear record the checker accepts an unguarded fallback
 or two unguarded arms whose only tests are opposite Booleans on the
-same field path. For more elaborate partitions include a fallback
+same field path. A guard between these tests can change the subject.
+In that case or for more elaborate partitions include a fallback
 (E477). Nested struct patterns support integer and Boolean literal
 tests. Use `let Packet { sample:Sample { attempt:t, .. }, .. } = p`
 for an unconditional transfer. A refutable record let is rejected
 (E478). Use match when the field value affects the decision.
+The coverage check also applies when matching a copyable record, tuple,
+scalar or borrowed Boolean to produce a strict linear result. A guard
+can change the tag of a mutable sum. Cover all tags in a contiguous
+sequence of unguarded arms or add an unguarded fallback. A missing arm
+cannot supply an acquisition. Field names bind locals even if they shadow a global
+constant. A generic record can use its registered template name. A qualified
+record name must resolve to its defining module through an import.
+A field named with `field:_` still requires visibility and a valid field name.
+An omitted field in `..` requires no read.
+A nested record pattern uses the checked scalar and reference types of
+its fields. Nested named enum variants are rejected with E478. Match
+the enum in a separate step so its tag is tested before the payload.
+
+The checker records the instantiated type of each generated projection,
+whole-subject binder, field binder and match result. For example, if
+`p.inner.values` has type `[[f64; 2]; 2]`, both routes below keep the
+two dimensions when loading a scalar.
+
+```sio
+let Outer { inner:Inner { values:x } } = p
+let y = match p { Outer { inner:Inner { values:a } } => a }
+let total = x[0][0] + y[0][0]
+```
+
+This example uses a copyable record. A linear record must be transferred
+once. A field binder exists only inside its arm. A checked result keeps
+its own layout, signedness and reference status even if the name of an
+outer local matches the binder. Tuple element masks track the first 32
+positions. Generic instances have distinct pattern trees. When lowering
+rebuilds an imported function, the compiler associates each checked arm
+and projection with its source node and type arguments.
+
+Extra references do not expose the representation of an opaque
+attempt or failure. Scalar tests and tuple destructuring of such a
+loan produce E478. Record patterns automatically follow one reference
+to an owner. Dereference additional layers explicitly before matching.
+
+Matching a shared reference to a linear record borrows its owned
+fields. For a field binder `x` of type `&R`, both `x.n` and `(*x).n`
+read the same field. The original owner remains available after the
+loan. A field already declared as a reference keeps its existing depth.
+Direct match operands also retain checked `u32` overflow behavior.
+
+A field of type `Knowledge<i64>` keeps an integer `.value` through
+destructuring and match results. For a measured `f64` whose uncertainty
+is unknown at compile time, casting the selected `.value` to an integer
+without a declared method checks the variance at runtime. Positive
+variance stops execution. The subject runs once and unselected arms
+do not trigger this check. The Lean theorems `check_selected` and
+`refusal_stops` model this distinction between a miss and a refusal
+for an abstract permission check. They assume the runtime supplies
+the correct measurement and do not model floating-point arithmetic.
 
 Run `bash scripts/ci/linear_pattern_gate.sh --native` and
 `bash scripts/ci/linear_pattern_gate.sh --arm64` with the pinned Lean
 toolchain and QEMU on x86-64. The [Lean model](../../../formal/LinearEvidencePattern.lean)
 uses distinct positions for owners, even with identical family and study
 types. It verifies the permutation criterion and the guard and coverage
-rules. The gate compares all 27 three-use sequences with the compiler.
+rules. The theorem `guard_prefix_total` allows failed guards to change the
+state arbitrarily before a contiguous segment of pure tests covering
+every state. The gate compares all 27 three-use sequences with the compiler.
 Tests exercise the parser and emitted branches. The model assumes a
 faithful assignment of positions to fields.
 

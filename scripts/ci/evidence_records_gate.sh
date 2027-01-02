@@ -14,12 +14,13 @@ for mod in EvidenceTransport OperationalPayload AtomicRecord BuiltinRecord; do
     lean4 -o "$tmp/$mod.olean" "formal/$mod.lean" >"$tmp/$mod.log" || { cat "$tmp/$mod.log";exit 1; }
     if grep -Eq 'sorryAx|Lean.ofReduceBool' "$tmp/$mod.log";then exit 1;fi
 done
-[[ $(grep -c "^'" "$tmp/AtomicRecord.log") == 11 && $(grep -c "^'" "$tmp/BuiltinRecord.log") == 8 ]]
+[[ $(grep -c "^'" "$tmp/AtomicRecord.log") == 11 && $(grep -c "^'" "$tmp/BuiltinRecord.log") == 10 ]]
 printf 'import BuiltinRecord\n#eval BuiltinRecord.generate "%s"\n#eval BuiltinRecord.fixtures "%s"\n' "$tmp" "$tmp" >"$tmp/Generate.lean"
 lean4 "$tmp/Generate.lean"
 [[ $(wc -l <"$tmp/builtin.expected") == 54 ]]
 example=examples/epistemic/evidence_records
 cp "$example"/contrast_{writer,reader}.sio "$tmp/"
+cp "$example/snapshot.sio" "$example/repeat.sio" "$tmp/"
 cat >"$tmp/policy.sio" <<'SIO'
 fn accept(w:FiniteEvidence<FAcquisitionPolicy,S42>) -> i64 with Epistemic {
     payload_i64(freeze_payload(w))
@@ -34,12 +35,16 @@ fn main() -> i64 with Epistemic, IO {
 }
 SIO
 sed 's/,"contrast.evd",12,5/,"contrast.evd",5,12/' "$tmp/contrast_writer.sio" >"$tmp/opposite.sio"
+# The x86-64 scalar math table already assigns 93 to tan. Exercise both
+# return conventions in the same build of the compiler.
+"$SOUC_BIN" build tests/run-pass/native_libm_scalar_values.sio -o "$tmp/scalars" >"$tmp/log" 2>&1 || { tail -18 "$tmp/log";exit 1; }
+timeout 8 "$tmp/scalars"
 for arch in host arm;do
     dir=$tmp/$arch
     mkdir "$dir"
     opts=() run=()
     if [[ $arch == arm ]];then opts=(--target aarch64-linux);run=(qemu-aarch64);fi
-    for name in builtin_writer builtin_reader contrast_writer contrast_reader policy opposite;do
+    for name in builtin_writer builtin_reader contrast_writer contrast_reader policy opposite snapshot repeat;do
         "$SOUC_BIN" build "$tmp/$name.sio" "${opts[@]}" -o "$dir/$name" >"$tmp/log" 2>&1 || { tail -18 "$tmp/log";exit 1; }
     done
     (
@@ -56,8 +61,26 @@ for arch in host arm;do
             [[ $(timeout 8 "${run[@]}" ./policy) == -1 ]] || { echo "accepted $f";exit 1; }
         done
         [[ $(find .. -maxdepth 1 -name 'policy.changed*' | wc -l) == 74 ]]
+        for sample in reference changed0 premise;do
+            cp "../policy.$sample" policy.evd
+            case $sample in reference) want=256;; changed0) want=-64;; premise) want=-128;;esac
+            [[ $(timeout 10 "${run[@]}" ./repeat) == "$want" ]]
+            if [[ $arch == host && ${SOUNIO_TRACE_RECORDS:-0} == 1 ]];then
+                timeout 10 strace -e trace=mmap,munmap,openat,close -o reads ./repeat >out
+                [[ $(cat out) == "$want" ]]
+                [[ $(grep -c '^openat(.*"policy.evd"' reads) == 64 ]]
+                [[ $(grep -c '^close(.*= 0' reads) == 64 ]]
+                # Exclude only the process-wide runtime arena and check every address.
+                awk '/^mmap\(/ && !/MAP_NORESERVE/ { live[$NF]++; n++ }
+                     /^munmap\(/ { split($1,a,"[,()]"); if ($NF != 0 || --live[a[2]] != 0) bad=1; freed++ }
+                     END { exit (bad || n != 64 || freed != n) }' reads
+            fi
+        done
+        echo "$arch replayed 64 valid, malformed and premise-failing records each"
         cp ../policy.premise policy.evd
         [[ $(timeout 8 "${run[@]}" ./policy) == -2 ]]
+        printf '%019d' 2 | dd of=policy.evd bs=19 seek=76 conv=notrunc status=none
+        [[ $(timeout 8 "${run[@]}" ./policy) == -1 ]]
         cp ../policy.updated policy.evd
         [[ $(timeout 8 "${run[@]}" ./policy) == 5 ]]
         cp ../policy.zero policy.evd
@@ -74,6 +97,35 @@ for arch in host arm;do
             esac
             [[ $(timeout 8 "${run[@]}" ./policy) == -1 ]] || { echo "accepted $form";exit 1; }
         done
+        (
+            mkdir snapshot_case
+            cd snapshot_case
+            [[ $(timeout 8 "${run[@]}" ../snapshot) == -7 ]]
+            [[ -f contrast.evd && ! -e later.evd ]]
+            [[ $(timeout 8 "${run[@]}" ../contrast_reader) == "contrast -7" ]]
+            echo "$arch preserved the path and both inputs through publication and replay"
+        )
+        if [[ ${SOUNIO_TRACE_RECORDS:-0} == 1 ]];then
+            for err in ENOENT EPERM;do
+                (
+                    mkdir "$err"
+                    cd "$err"
+                    # Keep extra descriptors open to exercise multi-digit fd paths.
+                    exec 10</dev/null 11</dev/null 12</dev/null 13</dev/null 14</dev/null
+                    exec 3</dev/null 4</dev/null 5</dev/null 6</dev/null 7</dev/null 8</dev/null 9</dev/null
+                    timeout 10 strace -o trace -e trace=linkat -e inject=linkat:error="$err":when=1 "${run[@]}" ../contrast_writer >out
+                    grep -q "$err .*INJECTED" trace
+                    grep -Eq '"/proc/self/fd/[0-9]{2,}".*AT_SYMLINK_FOLLOW.*= 0' trace
+                    [[ $(cat out) == -7 && $(timeout 8 "${run[@]}" ../contrast_reader) == "contrast -7" ]]
+                    rc=0
+                    timeout 10 strace -o second -e inject=linkat:error="$err":when=1 "${run[@]}" ../opposite >out || rc=$?
+                    [[ $rc == 1 && ! -s out ]]
+                    grep -q 'AT_SYMLINK_FOLLOW.*EEXIST' second
+                    [[ $(timeout 8 "${run[@]}" ../contrast_reader) == "contrast -7" ]]
+                )
+            done
+            echo "$arch preserved exclusive publication with restricted AT_EMPTY_PATH"
+        fi
         mkdir race
         cd race
         pids=()
